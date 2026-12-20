@@ -1,10 +1,13 @@
+use serde_json::{json, Value};
 use std::fs;
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tky_cli::{
-    cmd_build, cmd_build_wasm, cmd_build_with_options, cmd_check, cmd_prove, cmd_run_wasm,
-    cmd_test, find_node_bin,
+    cmd_build, cmd_build_cranelift, cmd_build_wasm, cmd_build_with_options, cmd_check, cmd_prove,
+    cmd_run_wasm, cmd_test, find_node_bin,
 };
+use tky_lsp::protocol::{path_to_uri, read_message, uri_to_path, write_message};
 use tky_runtime::{runtime_include_dir, runtime_lib_path};
 
 fn repo_root() -> PathBuf {
@@ -637,5 +640,143 @@ fn e2e_ibex_sideload_demo_no_node() {
     assert!(
         p_size < i_size / 10,
         "non-TS binary ({p_size} B) should not link Ibex ({i_size} B)"
+    );
+}
+
+#[test]
+fn e2e_cranelift_parallel_demo_1_and_4_workers() {
+    let demo_dir = repo_root().join("examples/parallel_demo");
+    let built = cmd_build_cranelift(&demo_dir).expect("tky build --backend cranelift should succeed");
+    assert!(built.object_path.is_file());
+    assert!(built.binary_path.is_file());
+    assert!(built.object_size_bytes > 0);
+
+    let out1 = Command::new(&built.binary_path)
+        .env("TKY_WORKERS", "1")
+        .output()
+        .expect("run cranelift binary with TKY_WORKERS=1");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        out1.status.success(),
+        "Cranelift TKY_WORKERS=1 failed: stdout={}\nstderr={}",
+        stdout1,
+        stderr1
+    );
+    assert!(stdout1.contains("[Demo B] auto-yield fib(31)=1346269 interleaved_ticks_before_A_done=20"));
+    assert!(stdout1.contains("worker_ids=[1,1,1,1]"));
+    assert!(stdout1.contains("recovered=42 acquired=1 released=1"));
+
+    let out4 = Command::new(&built.binary_path)
+        .env("TKY_WORKERS", "4")
+        .output()
+        .expect("run cranelift binary with TKY_WORKERS=4");
+    let stdout4 = String::from_utf8_lossy(&out4.stdout);
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert!(
+        out4.status.success(),
+        "Cranelift TKY_WORKERS=4 failed: stdout={}\nstderr={}",
+        stdout4,
+        stderr4
+    );
+    assert!(stdout4.contains("[Demo C] parallel_cpu total=5391076"));
+    assert!(stdout4.contains("recovered=42 acquired=1 released=1"));
+}
+
+#[test]
+fn e2e_lsp_stdio_pipe_hover_definition_and_diagnostics() {
+    let demo = repo_root().join("examples/parallel_demo");
+    let main_file = demo.join("cmd/main/main.tky");
+    let amount_file = demo.join("domain/amount.tky");
+    let main_src = fs::read_to_string(&main_file).expect("read main.tky");
+
+    let (make_amt_line, make_amt_col) = main_src
+        .lines()
+        .enumerate()
+        .find_map(|(i, l)| l.find("@dom.makeAmount").map(|c| (i as u32, (c + 6) as u32)))
+        .expect("find @dom.makeAmount");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tky"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn `tky lsp`");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        let send = |stdin: &mut std::process::ChildStdin, msg: Value| {
+            write_message(stdin, &msg).expect("write JSON-RPC to tky lsp");
+        };
+        send(&mut stdin, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+        send(&mut stdin, json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": path_to_uri(&main_file),
+                        "languageId": "tsukuyomi",
+                        "version": 1,
+                        "text": main_src
+                    }
+                }
+            }),
+        );
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/hover",
+                "params": {
+                    "textDocument": { "uri": path_to_uri(&main_file) },
+                    "position": { "line": make_amt_line, "character": make_amt_col }
+                }
+            }),
+        );
+        send(
+            &mut stdin,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": path_to_uri(&main_file) },
+                    "position": { "line": make_amt_line, "character": make_amt_col }
+                }
+            }),
+        );
+        send(&mut stdin, json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null }));
+        send(&mut stdin, json!({ "jsonrpc": "2.0", "method": "exit", "params": null }));
+        stdin.flush().expect("flush stdin");
+    }
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut msgs = Vec::new();
+    while let Some(m) = read_message(&mut reader).expect("read JSON-RPC from tky lsp") {
+        msgs.push(m);
+    }
+
+    let status = child.wait().expect("wait for tky lsp");
+    assert!(status.success(), "tky lsp should exit 0");
+
+    let hover = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).expect("hover resp");
+    let hover_val = hover["result"]["contents"]["value"].as_str().unwrap();
+    assert!(
+        hover_val.contains("pub fn makeAmount : Int -> Amount ! [InvalidAmount]"),
+        "unexpected stdio hover: {}",
+        hover_val
+    );
+
+    let def = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).expect("def resp");
+    let def_path = uri_to_path(def["result"]["uri"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        fs::canonicalize(&def_path).unwrap(),
+        fs::canonicalize(&amount_file).unwrap()
     );
 }

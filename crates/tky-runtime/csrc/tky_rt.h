@@ -258,6 +258,49 @@ void tky_test_assert_true(bool cond);
 typedef TkyStatus (*TkyMainFn)(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out);
 int tky_runtime_run(TkyMainFn entry);
 
+/* ---- Pointer/Scalar ABI Wrappers for Direct Native Codegen (Cranelift) ---- */
+void tky_cl_retain_into(TkyVal* dst, const TkyVal* src);
+void tky_cl_move_into(TkyVal* dst, TkyVal* src);
+void tky_cl_release(TkyVal* v);
+TkyStatus tky_cl_safepoint(TkyFiberCtx* ctx);
+void tky_cl_str_new(TkyVal* dst, const char* data, size_t len);
+void tky_cl_str_from_cstr(TkyVal* dst, const char* s);
+const char* tky_cl_str_cstr(const TkyVal* v);
+void tky_cl_str_concat(TkyVal* dst, const TkyVal* a, const TkyVal* b);
+uint8_t tky_cl_str_eq_lit(const TkyVal* v, const char* lit);
+void tky_cl_int_to_string(TkyVal* dst, int64_t x);
+uint8_t tky_cl_val_eq(const TkyVal* a, const TkyVal* b);
+void tky_cl_box_new(TkyVal* dst, uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields);
+void tky_cl_box_get(TkyVal* dst, const TkyVal* target, uint32_t idx);
+uint32_t tky_cl_box_tag(const TkyVal* target);
+void tky_cl_list_new(TkyVal* dst, uint32_t len, const TkyVal* elems);
+int64_t tky_cl_list_len(const TkyVal* list);
+void tky_cl_list_get(TkyVal* dst, const TkyVal* list, int64_t idx);
+TkyStatus tky_cl_list_map(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* list, TkyOutcome* out);
+TkyStatus tky_cl_list_fold(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* init, const TkyVal* list, TkyOutcome* out);
+void tky_cl_closure_new(TkyVal* dst, TkyClosureFn fn, uint32_t ncaptures, const TkyVal* captures);
+TkyStatus tky_cl_closure_call(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* closure, uint32_t argc, const TkyVal* argv, TkyOutcome* out);
+void tky_cl_env_get_cap_op(TkyVal* dst, const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx);
+void tky_cl_layer_single(TkyVal* dst, uint32_t cap_slot, const TkyVal* vtable);
+void tky_cl_layer_merge(TkyVal* dst, const TkyVal* base, const TkyVal* other);
+void tky_cl_env_apply_layer(TkyEnv* dst, const TkyEnv* src, const TkyVal* layer);
+void tky_cl_slab_from_list(TkyVal* dst, const TkyVal* list);
+int64_t tky_cl_slab_len(const TkyVal* slab);
+int64_t tky_cl_slab_get(const TkyVal* slab, int64_t idx);
+void tky_cl_ref_new(TkyVal* dst, int64_t init);
+int64_t tky_cl_ref_get(const TkyVal* r);
+void tky_cl_ref_set(const TkyVal* r, int64_t v);
+int64_t tky_cl_ref_inc(const TkyVal* r);
+void tky_cl_io_println(const TkyVal* s);
+TkyStatus tky_cl_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk, TkyOutcome* out);
+TkyStatus tky_cl_fiber_join(TkyFiberCtx* ctx, const TkyVal* fiber_val, TkyOutcome* out);
+TkyStatus tky_cl_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out);
+TkyStatus tky_cl_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk_list, TkyOutcome* out);
+TkyStatus tky_cl_scope_acquire_release(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* acquire_thunk, const TkyVal* release_fn, const TkyVal* use_fn, TkyOutcome* out);
+void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b);
+void tky_cl_test_assert_true(uint8_t cond);
+int tky_cl_main(TkyMainFn entry);
+
 #ifdef __cplusplus
 }
 #endif

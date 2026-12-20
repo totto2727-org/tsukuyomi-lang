@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tky_codegen_c::{emit_and_compile, emit_and_compile_with_options, BuildOutput};
+use tky_codegen_cranelift::{emit_and_link, CraneliftBuildOutput};
 use tky_codegen_wasm::{emit_wasm, WasmBuildOutput};
+use tky_lsp::LspServer;
 use tky_mir::{lower_workspace, sanitize_ident, LowerMode};
 use tky_pkg::discover_workspace;
 use tky_prove::{prove_workspace, ProofReport};
@@ -64,6 +66,24 @@ pub fn cmd_build_with_options(dir: &Path, emit_header: bool) -> Result<BuildOutp
     emit_and_compile_with_options(&mir, &build_dir, &bin_name, emit_header)
 }
 
+pub fn cmd_build_cranelift(dir: &Path) -> Result<CraneliftBuildOutput, String> {
+    let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
+    let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
+    let has_main = checked
+        .packages
+        .iter()
+        .any(|p| p.is_main && p.functions.contains_key("main"));
+    let mode = if has_main {
+        LowerMode::Main
+    } else {
+        LowerMode::Library
+    };
+    let mir = lower_workspace(&checked, mode)?;
+    let build_dir = dir.join("_build");
+    let bin_name = sanitize_ident(graph.module.name.rsplit('/').next().unwrap_or(&graph.module.name));
+    emit_and_link(&mir, &build_dir, &bin_name)
+}
+
 pub fn cmd_build_wasm(dir: &Path) -> Result<WasmBuildOutput, String> {
     let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
     let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
@@ -79,6 +99,19 @@ pub fn cmd_run(dir: &Path, args: &[String]) -> Result<i32, String> {
         .status()
         .map_err(|e| format!("failed to run {}: {}", out.binary_path.display(), e))?;
     Ok(status.code().unwrap_or(1))
+}
+
+pub fn cmd_run_cranelift(dir: &Path, args: &[String]) -> Result<i32, String> {
+    let out = cmd_build_cranelift(dir)?;
+    let status = Command::new(&out.binary_path)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to run {}: {}", out.binary_path.display(), e))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn cmd_lsp() -> Result<(), String> {
+    LspServer::run_stdio()
 }
 
 pub fn cmd_run_wasm(dir: &Path, args: &[String]) -> Result<i32, String> {

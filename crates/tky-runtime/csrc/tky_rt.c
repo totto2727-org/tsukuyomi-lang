@@ -1315,3 +1315,188 @@ int tky_runtime_run(TkyMainFn entry) {
 
     return exit_code;
 }
+
+/* ============================================================================
+ * 5. Pointer/Scalar ABI Wrappers for Direct Native Codegen (Cranelift)
+ * ========================================================================== */
+
+static inline void tky_cl_store(TkyVal* dst, TkyVal nv) {
+    tky_release(*dst);
+    *dst = nv;
+}
+
+void tky_cl_retain_into(TkyVal* dst, const TkyVal* src) {
+    TkyVal nv = tky_retain(*src);
+    tky_release(*dst);
+    *dst = nv;
+}
+
+void tky_cl_move_into(TkyVal* dst, TkyVal* src) {
+    if (dst == src) return;
+    tky_release(*dst);
+    *dst = *src;
+    *src = tky_unit();
+}
+
+void tky_cl_release(TkyVal* v) {
+    tky_release(*v);
+    *v = tky_unit();
+}
+
+TkyStatus tky_cl_safepoint(TkyFiberCtx* ctx) {
+    return tky_safepoint(ctx);
+}
+
+void tky_cl_str_new(TkyVal* dst, const char* data, size_t len) {
+    tky_cl_store(dst, tky_str_new(data, len));
+}
+
+void tky_cl_str_from_cstr(TkyVal* dst, const char* s) {
+    tky_cl_store(dst, tky_str_from_cstr(s));
+}
+
+const char* tky_cl_str_cstr(const TkyVal* v) {
+    return tky_str_cstr(*v);
+}
+
+void tky_cl_str_concat(TkyVal* dst, const TkyVal* a, const TkyVal* b) {
+    tky_cl_store(dst, tky_str_concat(*a, *b));
+}
+
+uint8_t tky_cl_str_eq_lit(const TkyVal* v, const char* lit) {
+    return strcmp(tky_str_cstr(*v), lit) == 0 ? 1 : 0;
+}
+
+void tky_cl_int_to_string(TkyVal* dst, int64_t x) {
+    tky_cl_store(dst, tky_int_to_string(x));
+}
+
+uint8_t tky_cl_val_eq(const TkyVal* a, const TkyVal* b) {
+    return tky_val_eq(*a, *b) ? 1 : 0;
+}
+
+void tky_cl_box_new(TkyVal* dst, uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields) {
+    tky_cl_store(dst, tky_box_new(kind, tag, nfields, fields));
+}
+
+void tky_cl_box_get(TkyVal* dst, const TkyVal* target, uint32_t idx) {
+    tky_cl_store(dst, tky_box_get(*target, idx));
+}
+
+uint32_t tky_cl_box_tag(const TkyVal* target) {
+    return tky_box_tag(*target);
+}
+
+void tky_cl_list_new(TkyVal* dst, uint32_t len, const TkyVal* elems) {
+    tky_cl_store(dst, tky_list_new(len, elems));
+}
+
+int64_t tky_cl_list_len(const TkyVal* list) {
+    return tky_list_len(*list);
+}
+
+void tky_cl_list_get(TkyVal* dst, const TkyVal* list, int64_t idx) {
+    tky_cl_store(dst, tky_list_get(*list, idx));
+}
+
+TkyStatus tky_cl_list_map(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* list, TkyOutcome* out) {
+    return tky_list_map(ctx, env, *fn_val, *list, out);
+}
+
+TkyStatus tky_cl_list_fold(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* init, const TkyVal* list, TkyOutcome* out) {
+    return tky_list_fold(ctx, env, *fn_val, *init, *list, out);
+}
+
+void tky_cl_closure_new(TkyVal* dst, TkyClosureFn fn, uint32_t ncaptures, const TkyVal* captures) {
+    tky_cl_store(dst, tky_closure_new(fn, ncaptures, captures));
+}
+
+TkyStatus tky_cl_closure_call(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* closure, uint32_t argc, const TkyVal* argv, TkyOutcome* out) {
+    return tky_closure_call(ctx, env, *closure, argc, argv, out);
+}
+
+void tky_cl_env_get_cap_op(TkyVal* dst, const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx) {
+    tky_cl_store(dst, tky_env_get_cap_op(env, cap_slot, op_idx));
+}
+
+void tky_cl_layer_single(TkyVal* dst, uint32_t cap_slot, const TkyVal* vtable) {
+    tky_cl_store(dst, tky_layer_single(cap_slot, *vtable));
+}
+
+void tky_cl_layer_merge(TkyVal* dst, const TkyVal* base, const TkyVal* other) {
+    tky_cl_store(dst, tky_layer_merge(*base, *other));
+}
+
+void tky_cl_env_apply_layer(TkyEnv* dst, const TkyEnv* src, const TkyVal* layer) {
+    tky_env_apply_layer(dst, src, *layer);
+}
+
+void tky_cl_slab_from_list(TkyVal* dst, const TkyVal* list) {
+    tky_cl_store(dst, tky_slab_from_list(*list));
+}
+
+int64_t tky_cl_slab_len(const TkyVal* slab) {
+    return tky_slab_len(*slab);
+}
+
+int64_t tky_cl_slab_get(const TkyVal* slab, int64_t idx) {
+    return tky_slab_get(*slab, idx);
+}
+
+void tky_cl_ref_new(TkyVal* dst, int64_t init) {
+    tky_cl_store(dst, tky_ref_new(init));
+}
+
+int64_t tky_cl_ref_get(const TkyVal* r) {
+    return tky_ref_get(*r);
+}
+
+void tky_cl_ref_set(const TkyVal* r, int64_t v) {
+    tky_ref_set(*r, v);
+}
+
+int64_t tky_cl_ref_inc(const TkyVal* r) {
+    return tky_ref_inc(*r);
+}
+
+void tky_cl_io_println(const TkyVal* s) {
+    tky_io_println(*s);
+}
+
+TkyStatus tky_cl_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk, TkyOutcome* out) {
+    return tky_fiber_fork(ctx, env, *thunk, out);
+}
+
+TkyStatus tky_cl_fiber_join(TkyFiberCtx* ctx, const TkyVal* fiber_val, TkyOutcome* out) {
+    return tky_fiber_join(ctx, *fiber_val, out);
+}
+
+TkyStatus tky_cl_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out) {
+    return tky_fiber_zip(ctx, env, *left_thunk, *right_thunk, out);
+}
+
+TkyStatus tky_cl_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk_list, TkyOutcome* out) {
+    return tky_fiber_all(ctx, env, *thunk_list, out);
+}
+
+TkyStatus tky_cl_scope_acquire_release(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* acquire_thunk, const TkyVal* release_fn, const TkyVal* use_fn, TkyOutcome* out) {
+    return tky_scope_acquire_release(ctx, env, *acquire_thunk, *release_fn, *use_fn, out);
+}
+
+void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b) {
+    tky_test_assert_eq(*a, *b);
+}
+
+void tky_cl_test_assert_true(uint8_t cond) {
+    tky_test_assert_true(cond != 0);
+}
+
+int tky_cl_main(TkyMainFn entry) {
+    int rc = tky_runtime_run(entry);
+    int64_t leaks = tky_live_allocations();
+    if (rc == 0 && leaks != 0) {
+        fprintf(stderr, "PERCEUS RC LEAK DETECTED: %" PRId64 " live allocations remaining\n", leaks);
+        return 2;
+    }
+    return rc;
+}

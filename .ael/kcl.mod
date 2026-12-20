@@ -11,8 +11,10 @@ packs = { path = ".gen/packs" }
 ignore = [
   "crates/tky-cli/**",
   "crates/tky-codegen-c/**",
+  "crates/tky-codegen-cranelift/**",
   "crates/tky-codegen-wasm/**",
   "crates/tky-ibex-bridge/**",
+  "crates/tky-lsp/**",
   "crates/tky-mir/**",
   "crates/tky-pkg/**",
   "crates/tky-prove/**",
