@@ -318,6 +318,80 @@ fn e2e_wasm_generated_js_dts_zero_unused_code() {
     );
 }
 
+#[test]
+fn e2e_wasm_minimal_pure_project_zero_unused_code() {
+    let dir = std::env::temp_dir().join(format!("tky_e2e_wasm_minimal_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        let repo_nm = repo_root().join("node_modules");
+        if repo_nm.is_dir() {
+            let _ = std::os::unix::fs::symlink(&repo_nm, dir.join("node_modules"));
+        }
+    }
+    fs::write(dir.join("tky.mod"), "module \"pure_min\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(dir.join("tky.pkg"), "is_main true\n").unwrap();
+    fs::write(
+        dir.join("main.tky"),
+        r#"
+pub fn add : Int -> Int -> Int
+pub fn add x y = x + y
+
+pub fn main () =
+  let res = add 20 22
+  @test.assertEq res 42
+"#,
+    )
+    .unwrap();
+
+    let built = cmd_build_wasm(&dir).expect("tky build --target wasm on minimal pure project");
+    let mjs = fs::read_to_string(&built.mjs_path).expect("read minimal .mjs");
+    let dts = fs::read_to_string(&built.dts_path).expect("read minimal .d.ts");
+
+    assert_js_or_dts_zero_unused("pure_min.mjs", &mjs);
+    assert_js_or_dts_zero_unused("pure_min.d.ts", &dts);
+
+    assert!(
+        mjs.contains("import { Effect } from \"effect\";"),
+        "minimal .mjs should import only Effect from effect"
+    );
+    assert!(
+        dts.contains("import { Effect } from \"effect\";"),
+        "minimal .d.ts should import only Effect from effect"
+    );
+
+    for forbidden in [
+        "SlabView",
+        "slabHelpers",
+        "TKY_OBJ_SLAB",
+        "TKY_OBJ_ERROR",
+        "ERROR_META",
+        "ERROR_CLASSES",
+        "CAP_META",
+        "TkyTaggedError",
+        "capabilities",
+    ] {
+        assert!(
+            !mjs.contains(forbidden),
+            "minimal pure .mjs must omit `{}`",
+            forbidden
+        );
+    }
+
+    for forbidden in ["SlabView", "TkyTaggedError", "capabilities", "Layer", "Scope"] {
+        assert!(
+            !dts.contains(forbidden),
+            "minimal pure .d.ts must omit `{}`",
+            forbidden
+        );
+    }
+
+    let code = cmd_run_wasm(&dir, &[]).expect("run minimal pure wasm project");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "minimal pure wasm project must exit 0");
+}
+
 fn ensure_advanced_demo_rust_helper(demo_dir: &std::path::Path) {
     let manifest = demo_dir.join("rust_helper/Cargo.toml");
     let st = Command::new("/Users/totto2727/.cargo/bin/cargo")

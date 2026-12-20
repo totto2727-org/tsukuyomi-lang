@@ -3,33 +3,145 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use tky_mir::{sanitize_ident, MirProgram};
+use tky_mir::{sanitize_ident, BuiltinOp, ForeignTy, MirProgram, MirStmt};
 use tky_syntax::ast::Visibility;
 use tky_types::{CapId, CheckedWorkspace, Ty};
+
+struct WrapperFeatures {
+    has_user_caps: bool,
+    has_user_errors: bool,
+    needs_generic_error: bool,
+    has_errors: bool,
+    uses_slab: bool,
+}
+
+impl WrapperFeatures {
+    fn detect(program: &MirProgram, ws: Option<&CheckedWorkspace>) -> Self {
+        let has_user_caps = ws
+            .map(|w| w.packages.iter().any(|p| !p.capabilities.is_empty()))
+            .unwrap_or(false);
+        let has_user_errors = ws
+            .map(|w| w.packages.iter().any(|p| !p.errors.is_empty()))
+            .unwrap_or(false);
+        let has_refinements = ws
+            .map(|w| w.packages.iter().any(|p| !p.refinements.is_empty()))
+            .unwrap_or(false);
+        let needs_generic_error = ws.is_none();
+        let has_errors = has_user_errors || has_refinements || needs_generic_error;
+        let uses_slab = ws.is_none() || workspace_uses_slab(ws) || mir_uses_slab(program);
+        Self {
+            has_user_caps,
+            has_user_errors,
+            needs_generic_error,
+            has_errors,
+            uses_slab,
+        }
+    }
+}
+
+fn ty_contains_slab(ty: &Ty) -> bool {
+    match ty {
+        Ty::Slab(_) => true,
+        Ty::List(inner) | Ty::Fiber(inner, _) | Ty::Refined(_, inner) => {
+            ty_contains_slab(inner)
+        }
+        Ty::Tuple(elems) => elems.iter().any(ty_contains_slab),
+        Ty::Fn { params, ret, .. } => params.iter().any(ty_contains_slab) || ty_contains_slab(ret),
+        _ => false,
+    }
+}
+
+fn workspace_uses_slab(ws: Option<&CheckedWorkspace>) -> bool {
+    let Some(ws) = ws else {
+        return true;
+    };
+    ws.packages.iter().any(|pkg| {
+        pkg.functions.values().any(|f| {
+            f.params.iter().any(|(_, t)| ty_contains_slab(t)) || ty_contains_slab(&f.ret)
+        }) || pkg
+            .records
+            .values()
+            .any(|r| r.fields.iter().any(|(_, t)| ty_contains_slab(t)))
+            || pkg
+                .adts
+                .values()
+                .any(|a| a.variants.iter().any(|v| v.fields.iter().any(ty_contains_slab)))
+            || pkg
+                .errors
+                .values()
+                .any(|e| e.fields.iter().any(|(_, t)| ty_contains_slab(t)))
+            || pkg
+                .capabilities
+                .values()
+                .any(|c| c.ops.iter().any(|(_, t)| ty_contains_slab(t)))
+    })
+}
+
+fn stmts_use_slab(stmts: &[MirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        MirStmt::CallBuiltin {
+            builtin: BuiltinOp::SlabFromList | BuiltinOp::SlabLen | BuiltinOp::SlabGet,
+            ..
+        } => true,
+        MirStmt::CallForeign { args, ret, .. } => {
+            *ret == ForeignTy::SlabInt || args.iter().any(|(_, t)| *t == ForeignTy::SlabInt)
+        }
+        MirStmt::WithLayerEnv { body, .. } => stmts_use_slab(body),
+        MirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_use_slab(then_body) || stmts_use_slab(else_body),
+        MirStmt::Catch { try_body, arms, .. } => {
+            stmts_use_slab(try_body) || arms.iter().any(|a| stmts_use_slab(&a.body))
+        }
+        MirStmt::Match { arms, .. } => arms.iter().any(|a| stmts_use_slab(&a.body)),
+        _ => false,
+    })
+}
+
+fn mir_uses_slab(program: &MirProgram) -> bool {
+    program
+        .foreign_decls
+        .iter()
+        .any(|f| f.ret == ForeignTy::SlabInt || f.params.contains(&ForeignTy::SlabInt))
+        || program.functions.iter().any(|f| stmts_use_slab(&f.body))
+        || program.closures.iter().any(|c| stmts_use_slab(&c.body))
+}
 
 pub fn generate_js_and_dts(
     program: &MirProgram,
     ws: Option<&CheckedWorkspace>,
     wasm_filename: &str,
 ) -> (String, String) {
-    let error_meta_js = build_error_meta_js(ws);
-    let error_classes_js = build_error_classes_js(ws);
-    let cap_meta_js = build_cap_meta_js(ws);
-    let cap_exports_js = build_cap_exports_js(ws);
+    let feat = WrapperFeatures::detect(program, ws);
+    let error_meta_decl_js = if feat.has_user_errors {
+        format!("const ERROR_META = {};\n", build_error_meta_js(ws))
+    } else {
+        String::new()
+    };
+    let error_classes_js = if feat.has_user_errors {
+        build_error_classes_js(ws)
+    } else {
+        String::new()
+    };
+    let cap_meta_decl_js = if feat.has_user_caps {
+        format!("const CAP_META = {};\n", build_cap_meta_js(ws))
+    } else {
+        String::new()
+    };
+    let cap_exports_js = if feat.has_user_caps {
+        build_cap_exports_js(ws)
+    } else {
+        String::new()
+    };
     let cap_map_entries_js = build_cap_map_entries_js(ws);
     let fn_exports_js = build_fn_exports_js(program, ws);
 
-    let has_user_caps = ws
-        .map(|w| w.packages.iter().any(|p| !p.capabilities.is_empty()))
-        .unwrap_or(false);
-    let has_user_errors = ws
-        .map(|w| w.packages.iter().any(|p| !p.errors.is_empty()))
-        .unwrap_or(false);
-    let needs_generic_error = ws.is_none();
-    let has_data = has_user_errors || needs_generic_error;
+    let has_data = feat.has_user_errors || feat.needs_generic_error;
 
     let mut mjs_imports = Vec::new();
-    if has_user_caps {
+    if feat.has_user_caps {
         mjs_imports.push("Context");
     }
     if has_data {
@@ -38,15 +150,256 @@ pub fn generate_js_and_dts(
     mjs_imports.push("Effect");
     let mjs_effect_imports = mjs_imports.join(", ");
 
-    let generic_error_decl_js = if needs_generic_error {
+    let slab_const_js = if feat.uses_slab {
+        "const TKY_OBJ_SLAB = 7;\n"
+    } else {
+        ""
+    };
+    let error_const_js = if feat.has_errors {
+        "const TKY_OBJ_ERROR = 8;\n"
+    } else {
+        ""
+    };
+
+    let generic_error_decl_js = if feat.needs_generic_error {
         "export class TkyTaggedError extends Data.TaggedError(\"TkyTaggedError\") {}\n\n"
     } else {
         ""
     };
-    let generic_error_fallback_js = if needs_generic_error {
-        "return new TkyTaggedError({ tag: meta?.tag ?? `Error#${objTag}`, ...fields });"
+
+    let slab_class_js = if feat.uses_slab {
+        r#"/**
+ * Zero-copy IBSL v1 Slab view directly over Wasm linear memory (64-byte aligned header).
+ * Layout: [0..24] TkyObjHeader+pad, [24..28] "IBSL", [28..32] version=1,
+ *         [32..40] len (u64), [40..48] elem_size=8 (u64), [48..64] pad, [64..] Int64 payload.
+ */
+export class SlabView {
+  constructor(rt, ptr, owned = true) {
+    this._rt = rt;
+    this.ptr = ptr >>> 0;
+    this._owned = owned;
+    this._released = false;
+  }
+
+  get byteOffset() {
+    return this.ptr;
+  }
+
+  get dataOffset() {
+    return this.ptr + 64;
+  }
+
+  get magic() {
+    const bytes = new Uint8Array(this._rt.memory.buffer, this.ptr + 24, 4);
+    return utf8Dec.decode(bytes);
+  }
+
+  get version() {
+    return new DataView(this._rt.memory.buffer).getUint32(this.ptr + 28, true);
+  }
+
+  get length() {
+    return Number(new DataView(this._rt.memory.buffer).getBigUint64(this.ptr + 32, true));
+  }
+
+  get elemSize() {
+    return Number(new DataView(this._rt.memory.buffer).getBigUint64(this.ptr + 40, true));
+  }
+
+  /** Live zero-copy BigInt64Array directly backed by wasm.exports.memory.buffer! */
+  get data() {
+    return new BigInt64Array(this._rt.memory.buffer, this.ptr + 64, this.length);
+  }
+
+  get(index) {
+    return this.data[index];
+  }
+
+  set(index, value) {
+    this.data[index] = BigInt(value);
+  }
+
+  toArray() {
+    return Array.from(this.data);
+  }
+
+  release() {
+    if (this._owned && !this._released) {
+      this._released = true;
+      this._rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(this.ptr));
+    }
+  }
+}
+
+"#
     } else {
-        "return Object.assign(new Error(meta?.tag ?? `Error#${objTag}`), { _tag: meta?.tag ?? `Error#${objTag}`, ...fields });"
+        ""
+    };
+
+    let decode_slab_js = if feat.uses_slab {
+        r#"      if (kind === TKY_OBJ_SLAB) {
+        // Retain so SlabView owns its own reference independently of caller release
+        rt.exports.tky_wasm_retain(TKY_TAG_OBJ, BigInt(ptr));
+        return new SlabView(rt, ptr, true);
+      }
+"#
+    } else {
+        ""
+    };
+
+    let encode_slab_js = if feat.uses_slab {
+        r#"    if (jsVal instanceof SlabView) {
+      rt.exports.tky_wasm_retain(TKY_TAG_OBJ, BigInt(jsVal.ptr));
+      return { tag: TKY_TAG_OBJ, val: BigInt(jsVal.ptr) };
+    }
+"#
+    } else {
+        ""
+    };
+
+    let decode_error_js = if !feat.has_errors {
+        ""
+    } else if feat.has_user_errors {
+        r#"      if (kind === TKY_OBJ_ERROR) {
+        const meta = ERROR_META[objTag];
+        const len = view.getUint32(ptr + 16, true);
+        const fields = {};
+        for (let i = 0; i < len; i++) {
+          const f = readVal(ptr + 24 + i * 16);
+          const fname = meta?.fields?.[i] ?? `field_${i}`;
+          fields[fname] = decodeVal(f.tag, f.val);
+        }
+        const ErrClass = ERROR_CLASSES[objTag];
+        if (ErrClass) {
+          return new ErrClass(fields);
+        }
+        return Object.assign(new Error(meta?.tag ?? `Error#${objTag}`), { _tag: meta?.tag ?? `Error#${objTag}`, ...fields });
+      }
+"#
+    } else if feat.needs_generic_error {
+        r#"      if (kind === TKY_OBJ_ERROR) {
+        const len = view.getUint32(ptr + 16, true);
+        const fields = {};
+        for (let i = 0; i < len; i++) {
+          const f = readVal(ptr + 24 + i * 16);
+          fields[`field_${i}`] = decodeVal(f.tag, f.val);
+        }
+        return new TkyTaggedError({ tag: `Error#${objTag}`, ...fields });
+      }
+"#
+    } else {
+        r#"      if (kind === TKY_OBJ_ERROR) {
+        const len = view.getUint32(ptr + 16, true);
+        const fields = {};
+        for (let i = 0; i < len; i++) {
+          const f = readVal(ptr + 24 + i * 16);
+          fields[`field_${i}`] = decodeVal(f.tag, f.val);
+        }
+        return Object.assign(new Error(`Error#${objTag}`), { _tag: `Error#${objTag}`, ...fields });
+      }
+"#
+    };
+
+    let build_env_js = if feat.has_user_caps {
+        r#"  function buildEnvWithCaps(capBindings) {
+    const env = rt.exports.tky_wasm_env_new();
+    const cleanupFns = [];
+    if (Array.isArray(capBindings)) {
+      for (const { capName, impl } of capBindings) {
+        const meta = CAP_META[capName];
+        if (!meta) throw new Error(`Unknown capability in Effect Context: ${capName}`);
+        const cbIds = [];
+        const opPtrs = [];
+        for (const opName of meta.ops) {
+          const fn = impl[opName];
+          if (typeof fn !== "function") {
+            throw new Error(`Missing op "${opName}" in service for capability "${capName}"`);
+          }
+          const id = rt.nextJsClosureId++;
+          rt.jsClosures.set(id, fn);
+          cbIds.push(id);
+          opPtrs.push(rt.exports.tky_wasm_make_js_closure(id));
+        }
+        const vtBuf = opPtrs.length > 0 ? rt.exports.tky_wasm_alloc_raw(opPtrs.length * 16, 8) : 0;
+        for (let i = 0; i < opPtrs.length; i++) {
+          writeVal(vtBuf + i * 16, TKY_TAG_OBJ, BigInt(opPtrs[i]));
+        }
+        const vtable = rt.exports.tky_wasm_box_new(TKY_OBJ_RECORD, 0, opPtrs.length, vtBuf);
+        if (vtBuf) rt.exports.tky_wasm_free_raw(vtBuf);
+        for (const p of opPtrs) rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(p));
+        const layerObj = rt.exports.tky_wasm_layer_single(meta.capSlot, TKY_TAG_OBJ, BigInt(vtable));
+        rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(vtable));
+        rt.exports.tky_wasm_env_apply_layer(env, env, TKY_TAG_OBJ, BigInt(layerObj));
+        cleanupFns.push(() => {
+          rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(layerObj));
+          for (const id of cbIds) rt.jsClosures.delete(id);
+        });
+      }
+    }
+    return {
+      env,
+      cleanup() {
+        rt.exports.tky_wasm_free_raw(env);
+        for (const fn of cleanupFns) fn();
+      },
+    };
+  }"#
+    } else {
+        r#"  function buildEnvWithCaps(_capBindings) {
+    const env = rt.exports.tky_wasm_env_new();
+    return {
+      env,
+      cleanup() {
+        rt.exports.tky_wasm_free_raw(env);
+      },
+    };
+  }"#
+    };
+
+    let slab_helpers_js = if feat.uses_slab {
+        r#"  const slabHelpers = {
+    fromBigInts(values) {
+      const arr = Array.from(values, (v) => BigInt(v));
+      const ptr = rt.exports.tky_wasm_slab_alloc(BigInt(arr.length));
+      const view = new BigInt64Array(rt.memory.buffer, ptr + 64, arr.length);
+      for (let i = 0; i < arr.length; i++) view[i] = arr[i];
+      return new SlabView(rt, ptr, true);
+    },
+    scopedFromBigInts(values) {
+      return Effect.acquireRelease(
+        Effect.sync(() => slabHelpers.fromBigInts(values)),
+        (slab) => Effect.sync(() => slab.release())
+      );
+    },
+    scoped(effectReturningSlab) {
+      return Effect.acquireRelease(
+        effectReturningSlab,
+        (slab) => Effect.sync(() => slab.release())
+      );
+    },
+  };
+
+"#
+    } else {
+        ""
+    };
+
+    let slab_return_prop_js = if feat.uses_slab {
+        "    SlabView: slabHelpers,\n"
+    } else {
+        ""
+    };
+
+    let caps_decl_js = if feat.has_user_caps {
+        format!("  const capabilities = {{{cap_map_entries_js}}};\n")
+    } else {
+        String::new()
+    };
+
+    let caps_return_prop_js = if feat.has_user_caps {
+        "    capabilities,\n"
+    } else {
+        ""
     };
 
     let mjs = format!(
@@ -71,82 +424,13 @@ const TKY_OBJ_RECORD = 2;
 const TKY_OBJ_ADT = 3;
 const TKY_OBJ_TUPLE = 4;
 const TKY_OBJ_LIST = 5;
-const TKY_OBJ_SLAB = 7;
-const TKY_OBJ_ERROR = 8;
-
-const ERROR_META = {error_meta_js};
-const CAP_META = {cap_meta_js};
-const ENTRY_FN = {entry_fn:?};
+{slab_const_js}{error_const_js}
+{error_meta_decl_js}{cap_meta_decl_js}const ENTRY_FN = {entry_fn:?};
 
 const utf8Dec = new TextDecoder("utf-8");
 const utf8Enc = new TextEncoder();
 
-{generic_error_decl_js}{error_classes_js}
-{cap_exports_js}
-/**
- * Zero-copy IBSL v1 Slab view directly over Wasm linear memory (64-byte aligned header).
- * Layout: [0..24] TkyObjHeader+pad, [24..28] "IBSL", [28..32] version=1,
- *         [32..40] len (u64), [40..48] elem_size=8 (u64), [48..64] pad, [64..] Int64 payload.
- */
-export class SlabView {{
-  constructor(rt, ptr, owned = true) {{
-    this._rt = rt;
-    this.ptr = ptr >>> 0;
-    this._owned = owned;
-    this._released = false;
-  }}
-
-  get byteOffset() {{
-    return this.ptr;
-  }}
-
-  get dataOffset() {{
-    return this.ptr + 64;
-  }}
-
-  get magic() {{
-    const bytes = new Uint8Array(this._rt.memory.buffer, this.ptr + 24, 4);
-    return utf8Dec.decode(bytes);
-  }}
-
-  get version() {{
-    return new DataView(this._rt.memory.buffer).getUint32(this.ptr + 28, true);
-  }}
-
-  get length() {{
-    return Number(new DataView(this._rt.memory.buffer).getBigUint64(this.ptr + 32, true));
-  }}
-
-  get elemSize() {{
-    return Number(new DataView(this._rt.memory.buffer).getBigUint64(this.ptr + 40, true));
-  }}
-
-  /** Live zero-copy BigInt64Array directly backed by wasm.exports.memory.buffer! */
-  get data() {{
-    return new BigInt64Array(this._rt.memory.buffer, this.ptr + 64, this.length);
-  }}
-
-  get(index) {{
-    return this.data[index];
-  }}
-
-  set(index, value) {{
-    this.data[index] = BigInt(value);
-  }}
-
-  toArray() {{
-    return Array.from(this.data);
-  }}
-
-  release() {{
-    if (this._owned && !this._released) {{
-      this._released = true;
-      this._rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(this.ptr));
-    }}
-  }}
-}}
-
-export async function loadModule(wasmBytesOrPath = null) {{
+{generic_error_decl_js}{error_classes_js}{cap_exports_js}{slab_class_js}export async function loadModule(wasmBytesOrPath = null) {{
   if (typeof WebAssembly.promising !== "function" || typeof WebAssembly.Suspending !== "function") {{
     throw new Error("V8 JSPI (WebAssembly.promising / WebAssembly.Suspending) is required (Node v22+ / v26+).");
   }}
@@ -212,12 +496,7 @@ export async function loadModule(wasmBytesOrPath = null) {{
       const kind = view.getUint32(ptr + 8, true);
       const objTag = view.getUint32(ptr + 12, true);
       if (kind === TKY_OBJ_STRING) return readStringObj(ptr);
-      if (kind === TKY_OBJ_SLAB) {{
-        // Retain so SlabView owns its own reference independently of caller release
-        rt.exports.tky_wasm_retain(TKY_TAG_OBJ, BigInt(ptr));
-        return new SlabView(rt, ptr, true);
-      }}
-      if (kind === TKY_OBJ_LIST || kind === TKY_OBJ_TUPLE) {{
+{decode_slab_js}      if (kind === TKY_OBJ_LIST || kind === TKY_OBJ_TUPLE) {{
         const len = view.getUint32(ptr + 16, true);
         const arr = [];
         for (let i = 0; i < len; i++) {{
@@ -226,22 +505,7 @@ export async function loadModule(wasmBytesOrPath = null) {{
         }}
         return arr;
       }}
-      if (kind === TKY_OBJ_ERROR) {{
-        const meta = ERROR_META[objTag];
-        const len = view.getUint32(ptr + 16, true);
-        const fields = {{}};
-        for (let i = 0; i < len; i++) {{
-          const f = readVal(ptr + 24 + i * 16);
-          const fname = meta?.fields?.[i] ?? `field_${{i}}`;
-          fields[fname] = decodeVal(f.tag, f.val);
-        }}
-        const ErrClass = ERROR_CLASSES[objTag];
-        if (ErrClass) {{
-          return new ErrClass(fields);
-        }}
-        {generic_error_fallback_js}
-      }}
-      if (kind === TKY_OBJ_RECORD || kind === TKY_OBJ_ADT) {{
+{decode_error_js}      if (kind === TKY_OBJ_RECORD || kind === TKY_OBJ_ADT) {{
         const len = view.getUint32(ptr + 16, true);
         const fields = [];
         for (let i = 0; i < len; i++) {{
@@ -273,11 +537,7 @@ export async function loadModule(wasmBytesOrPath = null) {{
       const ptr = allocStringObj(jsVal);
       return {{ tag: TKY_TAG_OBJ, val: BigInt(ptr) }};
     }}
-    if (jsVal instanceof SlabView) {{
-      rt.exports.tky_wasm_retain(TKY_TAG_OBJ, BigInt(jsVal.ptr));
-      return {{ tag: TKY_TAG_OBJ, val: BigInt(jsVal.ptr) }};
-    }}
-    if (Array.isArray(jsVal)) {{
+{encode_slab_js}    if (Array.isArray(jsVal)) {{
       const encoded = jsVal.map((x) => encodeVal(x));
       const buf = encoded.length > 0 ? rt.exports.tky_wasm_alloc_raw(encoded.length * 16, 8) : 0;
       for (let i = 0; i < encoded.length; i++) {{
@@ -598,49 +858,7 @@ export async function loadModule(wasmBytesOrPath = null) {{
   rt.memory = instance.exports.memory;
   rt.runThunkPromising = WebAssembly.promising(instance.exports.tky_wasm_run_thunk);
 
-  function buildEnvWithCaps(capBindings) {{
-    const env = rt.exports.tky_wasm_env_new();
-    const cleanupFns = [];
-    if (Array.isArray(capBindings)) {{
-      for (const {{ capName, impl }} of capBindings) {{
-        const meta = CAP_META[capName];
-        if (!meta) throw new Error(`Unknown capability in Effect Context: ${{capName}}`);
-        const cbIds = [];
-        const opPtrs = [];
-        for (const opName of meta.ops) {{
-          const fn = impl[opName];
-          if (typeof fn !== "function") {{
-            throw new Error(`Missing op "${{opName}}" in service for capability "${{capName}}"`);
-          }}
-          const id = rt.nextJsClosureId++;
-          rt.jsClosures.set(id, fn);
-          cbIds.push(id);
-          opPtrs.push(rt.exports.tky_wasm_make_js_closure(id));
-        }}
-        const vtBuf = opPtrs.length > 0 ? rt.exports.tky_wasm_alloc_raw(opPtrs.length * 16, 8) : 0;
-        for (let i = 0; i < opPtrs.length; i++) {{
-          writeVal(vtBuf + i * 16, TKY_TAG_OBJ, BigInt(opPtrs[i]));
-        }}
-        const vtable = rt.exports.tky_wasm_box_new(TKY_OBJ_RECORD, 0, opPtrs.length, vtBuf);
-        if (vtBuf) rt.exports.tky_wasm_free_raw(vtBuf);
-        for (const p of opPtrs) rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(p));
-        const layerObj = rt.exports.tky_wasm_layer_single(meta.capSlot, TKY_TAG_OBJ, BigInt(vtable));
-        rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(vtable));
-        rt.exports.tky_wasm_env_apply_layer(env, env, TKY_TAG_OBJ, BigInt(layerObj));
-        cleanupFns.push(() => {{
-          rt.exports.tky_wasm_release(TKY_TAG_OBJ, BigInt(layerObj));
-          for (const id of cbIds) rt.jsClosures.delete(id);
-        }});
-      }}
-    }}
-    return {{
-      env,
-      cleanup() {{
-        rt.exports.tky_wasm_free_raw(env);
-        for (const fn of cleanupFns) fn();
-      }},
-    }};
-  }}
+{build_env_js}
 
   const promisingCache = new Map();
   function getPromisingExport(symbol) {{
@@ -726,39 +944,14 @@ export async function loadModule(wasmBytesOrPath = null) {{
     }});
   }}
 
-  const slabHelpers = {{
-    fromBigInts(values) {{
-      const arr = Array.from(values, (v) => BigInt(v));
-      const ptr = rt.exports.tky_wasm_slab_alloc(BigInt(arr.length));
-      const view = new BigInt64Array(rt.memory.buffer, ptr + 64, arr.length);
-      for (let i = 0; i < arr.length; i++) view[i] = arr[i];
-      return new SlabView(rt, ptr, true);
-    }},
-    scopedFromBigInts(values) {{
-      return Effect.acquireRelease(
-        Effect.sync(() => slabHelpers.fromBigInts(values)),
-        (slab) => Effect.sync(() => slab.release())
-      );
-    }},
-    scoped(effectReturningSlab) {{
-      return Effect.acquireRelease(
-        effectReturningSlab,
-        (slab) => Effect.sync(() => slab.release())
-      );
-    }},
-  }};
-
-  const capabilities = {{{cap_map_entries_js}}};
-  const fn = {{}};
+{slab_helpers_js}{caps_decl_js}  const fn = {{}};
   const effects = {{}};
 {fn_exports_js}
 
   return {{
     exports: rt.exports,
     memory: rt.memory,
-    SlabView: slabHelpers,
-    capabilities,
-    fn,
+{slab_return_prop_js}{caps_return_prop_js}    fn,
     effects,
     invokeEffect,
     invoke(symbol, jsArgs = [], capBindings = [], expectedParams = null) {{
@@ -790,19 +983,29 @@ if (isDirectRun) {{
   }}
 }}
 "#,
-        error_meta_js = error_meta_js,
+        mjs_effect_imports = mjs_effect_imports,
+        slab_const_js = slab_const_js,
+        error_const_js = error_const_js,
+        error_meta_decl_js = error_meta_decl_js,
+        cap_meta_decl_js = cap_meta_decl_js,
         generic_error_decl_js = generic_error_decl_js,
-        generic_error_fallback_js = generic_error_fallback_js,
         error_classes_js = error_classes_js,
-        cap_meta_js = cap_meta_js,
         cap_exports_js = cap_exports_js,
-        cap_map_entries_js = cap_map_entries_js,
+        slab_class_js = slab_class_js,
+        decode_slab_js = decode_slab_js,
+        decode_error_js = decode_error_js,
+        encode_slab_js = encode_slab_js,
+        build_env_js = build_env_js,
+        slab_helpers_js = slab_helpers_js,
+        caps_decl_js = caps_decl_js,
+        slab_return_prop_js = slab_return_prop_js,
+        caps_return_prop_js = caps_return_prop_js,
         entry_fn = program.entry_fn,
         wasm_filename = wasm_filename,
         fn_exports_js = fn_exports_js,
     );
 
-    let dts = generate_dts(program, ws);
+    let dts = generate_dts(program, ws, &feat);
     (mjs, dts)
 }
 
@@ -1064,24 +1267,27 @@ fn format_fn_params_ts(params: &[(String, Ty)]) -> String {
         .join(", ")
 }
 
-fn generate_dts(_program: &MirProgram, ws: Option<&CheckedWorkspace>) -> String {
-    let has_user_caps = ws
-        .map(|w| w.packages.iter().any(|p| !p.capabilities.is_empty()))
-        .unwrap_or(false);
-    let has_user_errors = ws
-        .map(|w| w.packages.iter().any(|p| !p.errors.is_empty()))
-        .unwrap_or(false);
-    let needs_generic_error = ws.is_none();
-    let has_data = has_user_errors || needs_generic_error;
+fn generate_dts(
+    _program: &MirProgram,
+    ws: Option<&CheckedWorkspace>,
+    feat: &WrapperFeatures,
+) -> String {
+    let has_data = feat.has_user_errors || feat.needs_generic_error;
 
     let mut dts_imports = Vec::new();
-    if has_user_caps {
+    if feat.has_user_caps {
         dts_imports.push("Context");
     }
     if has_data {
         dts_imports.push("Data");
     }
-    dts_imports.extend(["Effect", "Layer", "Scope"]);
+    dts_imports.push("Effect");
+    if feat.has_user_caps {
+        dts_imports.push("Layer");
+    }
+    if feat.uses_slab {
+        dts_imports.push("Scope");
+    }
     let dts_effect_imports = dts_imports.join(", ");
 
     let mut dts = String::new();
@@ -1091,28 +1297,30 @@ fn generate_dts(_program: &MirProgram, ws: Option<&CheckedWorkspace>) -> String 
     );
     let _ = writeln!(dts, "import {{ {dts_effect_imports} }} from \"effect\";");
     let _ = writeln!(dts);
-    if needs_generic_error {
+    if feat.needs_generic_error {
         let _ = writeln!(
             dts,
             "export class TkyTaggedError extends Data.TaggedError(\"TkyTaggedError\")<Record<string, unknown>> {{}}"
         );
         let _ = writeln!(dts);
     }
-    let _ = writeln!(dts, "export class SlabView {{");
-    let _ = writeln!(dts, "  ptr: number;");
-    let _ = writeln!(dts, "  byteOffset: number;");
-    let _ = writeln!(dts, "  dataOffset: number;");
-    let _ = writeln!(dts, "  magic: string;");
-    let _ = writeln!(dts, "  version: number;");
-    let _ = writeln!(dts, "  length: number;");
-    let _ = writeln!(dts, "  elemSize: number;");
-    let _ = writeln!(dts, "  data: BigInt64Array;");
-    let _ = writeln!(dts, "  get(index: number): bigint;");
-    let _ = writeln!(dts, "  set(index: number, value: bigint | number): void;");
-    let _ = writeln!(dts, "  toArray(): bigint[];");
-    let _ = writeln!(dts, "  release(): void;");
-    let _ = writeln!(dts, "}}");
-    let _ = writeln!(dts);
+    if feat.uses_slab {
+        let _ = writeln!(dts, "export class SlabView {{");
+        let _ = writeln!(dts, "  ptr: number;");
+        let _ = writeln!(dts, "  byteOffset: number;");
+        let _ = writeln!(dts, "  dataOffset: number;");
+        let _ = writeln!(dts, "  magic: string;");
+        let _ = writeln!(dts, "  version: number;");
+        let _ = writeln!(dts, "  length: number;");
+        let _ = writeln!(dts, "  elemSize: number;");
+        let _ = writeln!(dts, "  data: BigInt64Array;");
+        let _ = writeln!(dts, "  get(index: number): bigint;");
+        let _ = writeln!(dts, "  set(index: number, value: bigint | number): void;");
+        let _ = writeln!(dts, "  toArray(): bigint[];");
+        let _ = writeln!(dts, "  release(): void;");
+        let _ = writeln!(dts, "}}");
+        let _ = writeln!(dts);
+    }
 
     let mut emitted_errors = BTreeSet::new();
     let mut emitted_caps = BTreeSet::new();
@@ -1184,22 +1392,26 @@ fn generate_dts(_program: &MirProgram, ws: Option<&CheckedWorkspace>) -> String 
     let _ = writeln!(dts, "export interface TkyModule {{");
     let _ = writeln!(dts, "  exports: WebAssembly.Exports;");
     let _ = writeln!(dts, "  memory: WebAssembly.Memory;");
-    let _ = writeln!(dts, "  SlabView: {{");
-    let _ = writeln!(dts, "    fromBigInts(values: Iterable<bigint | number>): SlabView;");
-    let _ = writeln!(
-        dts,
-        "    scopedFromBigInts(values: Iterable<bigint | number>): Effect.Effect<SlabView, never, Scope.Scope>;"
-    );
-    let _ = writeln!(
-        dts,
-        "    scoped<E, R>(effectReturningSlab: Effect.Effect<SlabView, E, R>): Effect.Effect<SlabView, E, R | Scope.Scope>;"
-    );
-    let _ = writeln!(dts, "  }};");
-    let _ = writeln!(dts, "  capabilities: {{");
-    for cname in &emitted_caps {
-        let _ = writeln!(dts, "    {}: typeof {};", cname, cname);
+    if feat.uses_slab {
+        let _ = writeln!(dts, "  SlabView: {{");
+        let _ = writeln!(dts, "    fromBigInts(values: Iterable<bigint | number>): SlabView;");
+        let _ = writeln!(
+            dts,
+            "    scopedFromBigInts(values: Iterable<bigint | number>): Effect.Effect<SlabView, never, Scope.Scope>;"
+        );
+        let _ = writeln!(
+            dts,
+            "    scoped<E, R>(effectReturningSlab: Effect.Effect<SlabView, E, R>): Effect.Effect<SlabView, E, R | Scope.Scope>;"
+        );
+        let _ = writeln!(dts, "  }};");
     }
-    let _ = writeln!(dts, "  }};");
+    if feat.has_user_caps {
+        let _ = writeln!(dts, "  capabilities: {{");
+        for cname in &emitted_caps {
+            let _ = writeln!(dts, "    {}: typeof {};", cname, cname);
+        }
+        let _ = writeln!(dts, "  }};");
+    }
     let _ = writeln!(dts, "  fn: {{");
     if let Some(ws) = ws {
         for pkg in &ws.packages {
@@ -1288,10 +1500,14 @@ fn generate_dts(_program: &MirProgram, ws: Option<&CheckedWorkspace>) -> String 
         "  invoke(symbol: string, args?: unknown[], capBindings?: Array<{{ capName: string; impl: Record<string, (...args: unknown[]) => unknown> }}>, expectedParams?: number | null): Promise<unknown>;"
     );
     let _ = writeln!(dts, "  liveAllocations(): bigint;");
-    let _ = writeln!(
-        dts,
-        "  runMain<E = never>(layer?: Layer.Layer<never, E, never> | null): Promise<void>;"
-    );
+    if feat.has_user_caps {
+        let _ = writeln!(
+            dts,
+            "  runMain<E = never>(layer?: Layer.Layer<never, E, never> | null): Promise<void>;"
+        );
+    } else {
+        let _ = writeln!(dts, "  runMain(): Promise<void>;");
+    }
     let _ = writeln!(dts, "}}");
     let _ = writeln!(dts);
     let _ = writeln!(
