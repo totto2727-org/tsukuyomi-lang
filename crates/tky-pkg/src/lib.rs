@@ -307,7 +307,16 @@ fn collect_pkg_dirs(current: &Path, out: &mut Vec<PathBuf>) -> Result<(), PkgErr
         let p = entry.path();
         if p.is_dir() {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with('.') || name == "target" || name == "_build" {
+            if name.starts_with('.')
+                || name == "target"
+                || name == "_build"
+                || name == "node_modules"
+                || name == "std"
+                || name == "crates"
+                || name == "specs"
+                || name == "scripts"
+                || p.join("tky.mod").is_file()
+            {
                 continue;
             }
             subdirs.push(p);

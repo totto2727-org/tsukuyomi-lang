@@ -1,0 +1,4202 @@
+-- In-Wasm linear memory runtime: allocator, Perceus RC, IBSL v1 Slab,
+-- Box/List/String/Closure/Layer/Ref, Scope, Schedule, Sync, and safepoints.
+
+pub fn declareRt : WasmMod -> Int -> WasmStdlibFeatures -> WasmRt
+pub fn declareRt m heapBase feat =
+  let i32 = vtI32 ()
+  let i64 = vtI64 ()
+  let gHeap = addGlobalI32 m true heapBase
+  let gFree = addGlobalI32 m true 0
+  let gLive = addGlobalI64 m true 0
+  let closTypeIdx = internType m [i32, i32, i32, i32, i32, i32] [i32]
+
+  -- Always-present host imports
+  let hostPrintln = addImportFunc m "tky_host" "io_println" [i32, i32] []
+  let hostNowMs = addImportFunc m "tky_host" "clock_now_ms" [] [i64]
+  let hostSleepMs = addImportFunc m "tky_host" "clock_sleep_ms" [i32, i64] []
+  let hostSafepointYield = addImportFunc m "tky_host" "safepoint_yield" [i32] []
+  let hostFiberFork = addImportFunc m "tky_host" "fiber_fork" [i32, i32, i32, i64, i32] [i32]
+  let hostFiberJoin = addImportFunc m "tky_host" "fiber_join" [i32, i32, i64, i32] [i32]
+  let hostFiberZip = addImportFunc m "tky_host" "fiber_zip" [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let hostFiberAll = addImportFunc m "tky_host" "fiber_all" [i32, i32, i32, i64, i32] [i32]
+  let hostFiberHandleDrop = addImportFunc m "tky_host" "fiber_handle_drop" [i32] []
+  let hostCallJsClosure = addImportFunc m "tky_host" "call_js_closure" [i32, i32, i32, i32, i32, i32] [i32]
+  let hostAssertFail = addImportFunc m "tky_host" "assert_fail" [i32, i32, i64, i32, i64] []
+
+  -- Conditional host imports
+  let hostFsReadFile = if feat.usesFs then addImportFunc m "tky_host" "fs_read_file" [i32, i32, i32] [i32] else (-1)
+  let hostFsWriteFile = if feat.usesFs then addImportFunc m "tky_host" "fs_write_file" [i32, i32, i32, i32, i32] [i32] else (-1)
+  let hostFsWriteBuf = if feat.usesFs then addImportFunc m "tky_host" "fs_write_buf" [i32, i32, i32, i32] [i32] else (-1)
+  let hostFsListDir = if feat.usesFs then addImportFunc m "tky_host" "fs_list_dir" [i32, i32, i32] [i32] else (-1)
+  let hostFsIsDir = if feat.usesFs then addImportFunc m "tky_host" "fs_is_dir" [i32, i32] [i32] else (-1)
+  let hostFsExists = if feat.usesFs then addImportFunc m "tky_host" "fs_exists" [i32, i32] [i32] else (-1)
+  let hostFsMkdirAll = if feat.usesFs then addImportFunc m "tky_host" "fs_mkdir_all" [i32, i32, i32] [i32] else (-1)
+
+  let hostEnvArgs = if feat.usesEnv then addImportFunc m "tky_host" "env_args" [] [i32] else (-1)
+  let hostEnvGetOr = if feat.usesEnv then addImportFunc m "tky_host" "env_get_or" [i32, i32, i32, i64, i32] [] else (-1)
+
+  let hostProcRun = if feat.usesProc then addImportFunc m "tky_host" "proc_run" [i32, i32, i32, i32] [i32] else (-1)
+
+  let hostFiberRace = if feat.usesFiberRace then addImportFunc m "tky_host" "fiber_race" [i32, i32, i32, i64, i32, i64, i32] [i32] else (-1)
+
+  let hostClockTimeout = if feat.usesClockTimeout then addImportFunc m "tky_host" "clock_timeout" [i32, i32, i64, i32, i64, i32] [i32] else (-1)
+
+  let hostSyncHandleDrop = if feat.usesSync then addImportFunc m "tky_host" "sync_handle_drop" [i32, i32] [] else (-1)
+  let hostDeferredMake = if feat.usesSync then addImportFunc m "tky_host" "deferred_make" [] [i32] else (-1)
+  let hostDeferredSucceed = if feat.usesSync then addImportFunc m "tky_host" "deferred_succeed" [i32, i32, i64] [i32] else (-1)
+  let hostDeferredAwait = if feat.usesSync then addImportFunc m "tky_host" "deferred_await" [i32, i32, i32] [i32] else (-1)
+  let hostQueueBounded = if feat.usesSync then addImportFunc m "tky_host" "queue_bounded" [i64] [i32] else (-1)
+  let hostQueueUnbounded = if feat.usesSync then addImportFunc m "tky_host" "queue_unbounded" [] [i32] else (-1)
+  let hostQueueOffer = if feat.usesSync then addImportFunc m "tky_host" "queue_offer" [i32, i32, i32, i64] [i32] else (-1)
+  let hostQueueTake = if feat.usesSync then addImportFunc m "tky_host" "queue_take" [i32, i32, i32] [i32] else (-1)
+  let hostQueueSize = if feat.usesSync then addImportFunc m "tky_host" "queue_size" [i32] [i64] else (-1)
+  let hostSemaphoreMake = if feat.usesSync then addImportFunc m "tky_host" "semaphore_make" [i64] [i32] else (-1)
+  let hostSemaphoreAcquire = if feat.usesSync then addImportFunc m "tky_host" "semaphore_acquire" [i32, i32, i64] [i32] else (-1)
+  let hostSemaphoreRelease = if feat.usesSync then addImportFunc m "tky_host" "semaphore_release" [i32, i64] [] else (-1)
+
+  -- Core runtime defined functions
+  let allocRaw = declareFunc m [i32, i32] [i32]
+  let freeRaw = declareFunc m [i32] []
+  let memzero = declareFunc m [i32, i32] []
+  let memcopy = declareFunc m [i32, i32, i32] []
+  let allocObj = declareFunc m [i32, i32, i32, i32] [i32]
+  let retain = declareFunc m [i32, i64] []
+  let release = declareFunc m [i32, i64] []
+  let isUnique = declareFunc m [i32, i64] [i32]
+  let objDropSlow = declareFunc m [i32] []
+  let liveAllocs = declareFunc m [] [i64]
+  let safepoint = declareFunc m [i32] [i32]
+  let ctxNew = declareFunc m [] [i32]
+  let ctxFree = declareFunc m [i32] []
+  let envNew = declareFunc m [] [i32]
+  let envClone = declareFunc m [i32] [i32]
+  let envFree = declareFunc m [i32] []
+  let strNew = declareFunc m [i32, i32] [i32]
+  let strConcat = declareFunc m [i32, i64, i32, i64] [i32]
+  let intToStr = declareFunc m [i64] [i32]
+  let valEq = declareFunc m [i32, i64, i32, i64] [i32]
+  let boxNew = declareFunc m [i32, i32, i32, i32] [i32]
+  let boxTag = declareFunc m [i32, i64] [i32]
+  let boxLen = declareFunc m [i32, i64] [i32]
+  let boxGet = declareFunc m [i32, i64, i32, i32] []
+  let closNew = declareFunc m [i32, i32, i32] [i32]
+  let closCall = declareFunc m [i32, i32, i32, i64, i32, i32, i32] [i32]
+  let layerSingle = declareFunc m [i32, i32, i64] [i32]
+  let layerEffect = declareFunc m [i32, i32, i64] [i32]
+  let layerScoped = declareFunc m [i32, i32, i64, i32, i64, i32, i64] [i32]
+  let layerMerge = declareFunc m [i32, i64, i32, i64] [i32]
+  let layerProvide = declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let envApplyLayer = declareFunc m [i32, i32, i32, i64] []
+  let envGetCapOp = declareFunc m [i32, i32, i32, i32] []
+  let slabAlloc = declareFunc m [i64] [i32]
+  let slabFromList = declareFunc m [i32, i64] [i32]
+  let slabLen = declareFunc m [i32, i64] [i64]
+  let slabGet = declareFunc m [i32, i64, i64] [i64]
+  let refNew = declareFunc m [i64] [i32]
+  let refGet = declareFunc m [i32, i64] [i64]
+  let refSet = declareFunc m [i32, i64, i64] []
+  let refInc = declareFunc m [i32, i64] [i64]
+  let listMap = declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let listFold = declareFunc m [i32, i32, i32, i64, i32, i64, i32, i64, i32] [i32]
+  let scopeAcquireRelease = declareFunc m [i32, i32, i32, i64, i32, i64, i32, i64, i32] [i32]
+  let scopeEnsuring = declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let scopeOnInterrupt = declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let scheduleRecurs = declareFunc m [i64] [i32]
+  let scheduleSpaced = declareFunc m [i64] [i32]
+  let scheduleExponential = declareFunc m [i64] [i32]
+  let scheduleMaxRetries = declareFunc m [i64, i32, i64] [i32]
+  let scheduleRetry = declareFunc m [i32, i32, i32, i64, i32, i64, i32] [i32]
+  let makeSyncHandle = if feat.usesSync then declareFunc m [i32, i32] [i32] else (-1)
+  let semaphoreWithPermits = if feat.usesSync then declareFunc m [i32, i32, i32, i64, i64, i32, i64, i32] [i32] else (-1)
+  let runThunk = declareFunc m [i32, i32, i32, i64, i32] [i32]
+  let makeFiberHandle = declareFunc m [i32] [i32]
+  let makeJsClosure = declareFunc m [i32] [i32]
+  let testAssertEq = declareFunc m [i32, i64, i32, i64] []
+  let testAssertTrue = declareFunc m [i32] []
+
+  -- Self-hosting stdlib functions
+  let strLen = declareFunc m [i32, i64] [i64]
+  let strByteAt = declareFunc m [i32, i64, i64] [i64]
+  let strSlice = declareFunc m [i32, i64, i64, i64] [i32]
+  let strFromByte = declareFunc m [i64] [i32]
+  let strParseInt = declareFunc m [i32, i64] [i64]
+  let strContains = declareFunc m [i32, i64, i32, i64] [i32]
+  let strStartsWith = declareFunc m [i32, i64, i32, i64] [i32]
+  let strEndsWith = declareFunc m [i32, i64, i32, i64] [i32]
+  let strTrim = declareFunc m [i32, i64] [i32]
+  let strSplit = declareFunc m [i32, i64, i32, i64] [i32]
+  let bufNew = declareFunc m [] [i32]
+  let bufReserve = declareFunc m [i32, i32] []
+  let bufPushStr = declareFunc m [i32, i64, i32, i64] []
+  let bufPushByte = declareFunc m [i32, i64, i64] []
+  let bufLen = declareFunc m [i32, i64] [i64]
+  let bufToString = declareFunc m [i32, i64] [i32]
+  let vecNew = declareFunc m [] [i32]
+  let vecPush = declareFunc m [i32, i64, i32, i64] []
+  let vecGet = declareFunc m [i32, i64, i64, i32] []
+  let vecSet = declareFunc m [i32, i64, i64, i32, i64] []
+  let vecLen = declareFunc m [i32, i64] [i64]
+  let vecToList = declareFunc m [i32, i64] [i32]
+  let strHash = declareFunc m [i32] [i32]
+  let strCmp = declareFunc m [i32, i32] [i32]
+  let mapNew = declareFunc m [] [i32]
+  let mapRehash = declareFunc m [i32, i32] []
+  let mapSet = declareFunc m [i32, i64, i32, i64, i32, i64] []
+  let mapGetOr = declareFunc m [i32, i64, i32, i64, i32, i64, i32] []
+  let mapHas = declareFunc m [i32, i64, i32, i64] [i32]
+  let mapRemove = declareFunc m [i32, i64, i32, i64] []
+  let mapKeys = declareFunc m [i32, i64] [i32]
+
+  -- Export memory and JS runtime helpers
+  let _ = addExport m "memory" 2 0
+  let _ = addExport m "tky_live_allocations" 0 liveAllocs
+  let _ = addExport m "tky_wasm_alloc_raw" 0 allocRaw
+  let _ = addExport m "tky_wasm_free_raw" 0 freeRaw
+  let _ = addExport m "tky_wasm_retain" 0 retain
+  let _ = addExport m "tky_wasm_release" 0 release
+  let _ = addExport m "tky_wasm_is_unique" 0 isUnique
+  let _ = addExport m "tky_wasm_fiber_ctx_new" 0 ctxNew
+  let _ = addExport m "tky_wasm_fiber_ctx_free" 0 ctxFree
+  let _ = addExport m "tky_wasm_env_new" 0 envNew
+  let _ = addExport m "tky_wasm_env_clone" 0 envClone
+  let _ = addExport m "tky_wasm_env_free" 0 envFree
+  let _ = addExport m "tky_wasm_env_apply_layer" 0 envApplyLayer
+  let _ = addExport m "tky_wasm_run_thunk" 0 runThunk
+  let _ = addExport m "tky_wasm_slab_alloc" 0 slabAlloc
+  let _ = addExport m "tky_wasm_str_new" 0 strNew
+  let _ = addExport m "tky_wasm_box_new" 0 boxNew
+  let _ = addExport m "tky_wasm_box_get" 0 boxGet
+  let _ = addExport m "tky_wasm_layer_single" 0 layerSingle
+  let _ = addExport m "tky_wasm_layer_merge" 0 layerMerge
+  let _ = addExport m "tky_wasm_make_fiber_handle" 0 makeFiberHandle
+  let _ = addExport m "tky_wasm_make_js_closure" 0 makeJsClosure
+
+  WasmRt {
+    gHeap = gHeap, gFree = gFree, gLive = gLive, closTypeIdx = closTypeIdx,
+    hostPrintln = hostPrintln, hostNowMs = hostNowMs, hostSleepMs = hostSleepMs,
+    hostSafepointYield = hostSafepointYield, hostFiberFork = hostFiberFork,
+    hostFiberJoin = hostFiberJoin, hostFiberZip = hostFiberZip, hostFiberAll = hostFiberAll,
+    hostFiberHandleDrop = hostFiberHandleDrop, hostCallJsClosure = hostCallJsClosure,
+    hostAssertFail = hostAssertFail,
+    hostFsReadFile = hostFsReadFile, hostFsWriteFile = hostFsWriteFile,
+    hostFsWriteBuf = hostFsWriteBuf, hostFsListDir = hostFsListDir,
+    hostFsIsDir = hostFsIsDir, hostFsExists = hostFsExists, hostFsMkdirAll = hostFsMkdirAll,
+    hostEnvArgs = hostEnvArgs, hostEnvGetOr = hostEnvGetOr,
+    hostProcRun = hostProcRun, hostFiberRace = hostFiberRace,
+    hostClockTimeout = hostClockTimeout,
+    hostSyncHandleDrop = hostSyncHandleDrop,
+    hostDeferredMake = hostDeferredMake, hostDeferredSucceed = hostDeferredSucceed,
+    hostDeferredAwait = hostDeferredAwait,
+    hostQueueBounded = hostQueueBounded, hostQueueUnbounded = hostQueueUnbounded,
+    hostQueueOffer = hostQueueOffer, hostQueueTake = hostQueueTake, hostQueueSize = hostQueueSize,
+    hostSemaphoreMake = hostSemaphoreMake, hostSemaphoreAcquire = hostSemaphoreAcquire,
+    hostSemaphoreRelease = hostSemaphoreRelease,
+    allocRaw = allocRaw, freeRaw = freeRaw, memzero = memzero, memcopy = memcopy,
+    allocObj = allocObj, isUnique = isUnique, retain = retain, release = release,
+    objDropSlow = objDropSlow, liveAllocs = liveAllocs, safepoint = safepoint,
+    ctxNew = ctxNew, ctxFree = ctxFree, envNew = envNew, envClone = envClone,
+    envFree = envFree, envApplyLayer = envApplyLayer, envGetCapOp = envGetCapOp,
+    runThunk = runThunk, makeFiberHandle = makeFiberHandle, makeJsClosure = makeJsClosure,
+    strNew = strNew, strConcat = strConcat, strLen = strLen, intToStr = intToStr,
+    valEq = valEq, boxNew = boxNew, boxTag = boxTag, boxLen = boxLen, boxGet = boxGet,
+    closNew = closNew, closCall = closCall,
+    slabAlloc = slabAlloc, slabFromList = slabFromList, slabLen = slabLen, slabGet = slabGet,
+    refNew = refNew, refGet = refGet, refSet = refSet, refInc = refInc,
+    layerSingle = layerSingle, layerEffect = layerEffect, layerScoped = layerScoped,
+    layerMerge = layerMerge, layerProvide = layerProvide,
+    scopeAcquireRelease = scopeAcquireRelease, scopeEnsuring = scopeEnsuring,
+    scopeOnInterrupt = scopeOnInterrupt,
+    scheduleRecurs = scheduleRecurs, scheduleSpaced = scheduleSpaced,
+    scheduleExponential = scheduleExponential, scheduleMaxRetries = scheduleMaxRetries,
+    scheduleRetry = scheduleRetry,
+    makeSyncHandle = makeSyncHandle, semaphoreWithPermits = semaphoreWithPermits,
+    listMap = listMap, listFold = listFold,
+    testAssertEq = testAssertEq, testAssertTrue = testAssertTrue,
+    strByteAt = strByteAt, strSlice = strSlice, strFromByte = strFromByte,
+    strParseInt = strParseInt, strContains = strContains, strStartsWith = strStartsWith,
+    strEndsWith = strEndsWith, strTrim = strTrim, strSplit = strSplit,
+    bufNew = bufNew, bufReserve = bufReserve, bufPushStr = bufPushStr,
+    bufPushByte = bufPushByte, bufLen = bufLen, bufToString = bufToString,
+    vecNew = vecNew, vecPush = vecPush, vecGet = vecGet, vecSet = vecSet,
+    vecLen = vecLen, vecToList = vecToList,
+    strHash = strHash, strCmp = strCmp,
+    mapNew = mapNew, mapRehash = mapRehash, mapSet = mapSet, mapGetOr = mapGetOr,
+    mapHas = mapHas, mapRemove = mapRemove, mapKeys = mapKeys
+  }
+
+pub fn emitRtBodies : WasmMod -> WasmRt -> WasmStdlibFeatures -> Unit
+pub fn emitRtBodies m rt feat =
+  let _ = emitAllocRaw m rt
+  let _ = emitFreeRaw m rt
+  let _ = emitMemzero m rt
+  let _ = emitMemcopy m rt
+  let _ = emitAllocObj m rt
+  let _ = emitRetain m rt
+  let _ = emitRelease m rt
+  let _ = emitIsUnique m rt
+  let _ = emitObjDropSlow m rt
+  let _ = emitLiveAllocs m rt
+  let _ = emitSafepoint m rt
+  let _ = emitCtxNew m rt
+  let _ = emitCtxFree m rt
+  let _ = emitEnvNew m rt
+  let _ = emitEnvClone m rt
+  let _ = emitEnvFree m rt
+  let _ = emitStrNew m rt
+  let _ = emitStrConcat m rt
+  let _ = emitStrLen m rt
+  let _ = emitIntToStr m rt
+  let _ = emitValEq m rt
+  let _ = emitBoxNew m rt
+  let _ = emitBoxTag m rt
+  let _ = emitBoxLen m rt
+  let _ = emitBoxGet m rt
+  let _ = emitClosNew m rt
+  let _ = emitClosCall m rt
+  let _ = emitLayerSingle m rt
+  let _ = emitLayerEffect m rt
+  let _ = emitLayerScoped m rt
+  let _ = emitLayerMerge m rt
+  let _ = emitLayerProvide m rt
+  let _ = emitEnvApplyLayer m rt
+  let _ = emitEnvGetCapOp m rt
+  let _ = emitSlabAlloc m rt
+  let _ = emitSlabFromList m rt
+  let _ = emitSlabLen m rt
+  let _ = emitSlabGet m rt
+  let _ = emitRefNew m rt
+  let _ = emitRefGet m rt
+  let _ = emitRefSet m rt
+  let _ = emitRefInc m rt
+  let _ = emitListMap m rt
+  let _ = emitListFold m rt
+  let _ = emitScopeAcquireRelease m rt
+  let _ = emitScopeEnsuring m rt
+  let _ = emitScopeOnInterrupt m rt
+  let _ = emitScheduleRecurs m rt
+  let _ = emitScheduleSpaced m rt
+  let _ = emitScheduleExponential m rt
+  let _ = emitScheduleMaxRetries m rt
+  let _ = emitScheduleRetry m rt
+  let _ =
+    if feat.usesSync then
+      let _ = emitMakeSyncHandle m rt
+      emitSemaphoreWithPermits m rt
+    else
+      ()
+  let _ = emitRunThunk m rt
+  let _ = emitMakeFiberHandle m rt
+  let _ = emitMakeJsClosure m rt
+  let _ = emitTestAssertEq m rt
+  let _ = emitTestAssertTrue m rt
+  emitRtStdlibBodies m rt
+
+-- ---- Allocator: alloc_raw(size: i32, align: i32) -> i32 ----
+fn emitAllocRaw : WasmMod -> WasmRt -> Unit
+fn emitAllocRaw m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 2
+  let effSize = addLocal b i32
+  let prev = addLocal b i32
+  let cur = addLocal b i32
+  let steps = addLocal b i32
+  let blkSize = addLocal b i32
+  let ptr = addLocal b i32
+  let endPtr = addLocal b i32
+  let memBytes = addLocal b i32
+  let pagesNeeded = addLocal b i32
+
+  -- effSize = max(16, (size + 7) & ~7)
+  let _ = localGet b 0
+  let _ = i32Const b 7
+  let _ = op b 106
+  let _ = i32Const b (-8)
+  let _ = op b 113
+  let _ = localTee b effSize
+  let _ = i32Const b 16
+  let _ = op b 73
+  let _ = ifEmpty b
+  let _ = i32Const b 16
+  let _ = localSet b effSize
+  let _ = endOp b
+
+  -- Free-list scan (bounded to 64 steps)
+  let _ = i32Const b 0
+  let _ = localSet b prev
+  let _ = globalGet b rt.gFree
+  let _ = localSet b cur
+  let _ = i32Const b 0
+  let _ = localSet b steps
+
+  let scanDone = blockEmpty b
+  let scanLoop = loopEmpty b
+  let _ = localGet b cur
+  let _ = op b 69
+  let _ = brIfTo b scanDone
+  let _ = localGet b steps
+  let _ = i32Const b 64
+  let _ = op b 79
+  let _ = brIfTo b scanDone
+
+  let _ = localGet b cur
+  let _ = i32Const b 8
+  let _ = op b 107
+  let _ = i32Load b 2 0
+  let _ = localSet b blkSize
+
+  let _ = localGet b blkSize
+  let _ = localGet b effSize
+  let _ = op b 79
+  let _ = ifEmpty b
+  let _ = localGet b blkSize
+  let _ = localGet b effSize
+  let _ = i32Const b 1
+  let _ = op b 116
+  let _ = i32Const b 64
+  let _ = op b 106
+  let _ = op b 77
+  let _ = ifEmpty b
+  let _ = localGet b cur
+  let _ = localGet b 1
+  let _ = i32Const b 1
+  let _ = op b 107
+  let _ = op b 113
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = localGet b prev
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = localGet b cur
+  let _ = i32Load b 2 0
+  let _ = globalSet b rt.gFree
+  let _ = elseOp b
+  let _ = localGet b prev
+  let _ = localGet b cur
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = endOp b
+  let _ = localGet b cur
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b cur
+  let _ = localSet b prev
+  let _ = localGet b cur
+  let _ = i32Load b 2 0
+  let _ = localSet b cur
+  let _ = localGet b steps
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b steps
+  let _ = brTo b scanLoop
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Bump allocate: ptr = ((gHeap + 8) + (align - 1)) & ~(align - 1)
+  let _ = globalGet b rt.gHeap
+  let _ = i32Const b 8
+  let _ = op b 106
+  let _ = localGet b 1
+  let _ = i32Const b 1
+  let _ = op b 107
+  let _ = op b 106
+  let _ = i32Const b 0
+  let _ = localGet b 1
+  let _ = op b 107
+  let _ = op b 113
+  let _ = localSet b ptr
+
+  let _ = localGet b ptr
+  let _ = localGet b effSize
+  let _ = op b 106
+  let _ = localSet b endPtr
+
+  let _ = memSize b
+  let _ = i32Const b 16
+  let _ = op b 116
+  let _ = localSet b memBytes
+
+  let _ = localGet b endPtr
+  let _ = localGet b memBytes
+  let _ = op b 75
+  let _ = ifEmpty b
+  let _ = localGet b endPtr
+  let _ = localGet b memBytes
+  let _ = op b 107
+  let _ = i32Const b 65535
+  let _ = op b 106
+  let _ = i32Const b 16
+  let _ = op b 118
+  let _ = localTee b pagesNeeded
+  let _ = memGrow b
+  let _ = i32Const b (-1)
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = op b 0
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b endPtr
+  let _ = globalSet b rt.gHeap
+
+  let _ = localGet b ptr
+  let _ = i32Const b 8
+  let _ = op b 107
+  let _ = localGet b effSize
+  let _ = i32Store b 2 0
+
+  let _ = localGet b ptr
+  let _ = i32Const b 4
+  let _ = op b 107
+  let _ = i32Const b 0
+  let _ = i32Store b 2 0
+
+  let _ = localGet b ptr
+  defineFunc m rt.allocRaw b
+
+-- ---- free_raw(ptr: i32) ----
+fn emitFreeRaw : WasmMod -> WasmRt -> Unit
+fn emitFreeRaw m rt =
+  let b = newFuncBuf 1
+  let _ = localGet b 0
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = localGet b 0
+  let _ = globalGet b rt.gFree
+  let _ = i32Store b 2 0
+  let _ = localGet b 0
+  let _ = globalSet b rt.gFree
+  defineFunc m rt.freeRaw b
+
+-- ---- memzero(ptr: i32, len: i32) ----
+fn emitMemzero : WasmMod -> WasmRt -> Unit
+fn emitMemzero m rt =
+  let b = newFuncBuf 2
+  let i = addLocal b (vtI32 ())
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b 1
+  let _ = op b 79
+  let _ = brIfTo b done
+  let _ = localGet b 0
+  let _ = localGet b i
+  let _ = op b 106
+  let _ = i32Const b 0
+  let _ = i32Store8 b 0
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+  defineFunc m rt.memzero b
+
+-- ---- memcpy(dst: i32, src: i32, len: i32) ----
+fn emitMemcopy : WasmMod -> WasmRt -> Unit
+fn emitMemcopy m rt =
+  let b = newFuncBuf 3
+  let i = addLocal b (vtI32 ())
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b 2
+  let _ = op b 79
+  let _ = brIfTo b done
+  let _ = localGet b 0
+  let _ = localGet b i
+  let _ = op b 106
+  let _ = localGet b 1
+  let _ = localGet b i
+  let _ = op b 106
+  let _ = i32Load8U b 0
+  let _ = i32Store8 b 0
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+  defineFunc m rt.memcopy b
+
+-- ---- alloc_obj(size: i32, align: i32, kind: i32, tag: i32) -> i32 ----
+fn emitAllocObj : WasmMod -> WasmRt -> Unit
+fn emitAllocObj m rt =
+  let b = newFuncBuf 4
+  let ptr = addLocal b (vtI32 ())
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b ptr
+
+  let _ = localGet b ptr
+  let _ = localGet b 0
+  let _ = callFn b rt.memzero
+
+  -- rc = 1
+  let _ = localGet b ptr
+  let _ = i64Const b 1
+  let _ = i64Store b 3 0
+  -- kind
+  let _ = localGet b ptr
+  let _ = localGet b 2
+  let _ = i32Store b 2 8
+  -- tag
+  let _ = localGet b ptr
+  let _ = localGet b 3
+  let _ = i32Store b 2 12
+
+  -- gLive += 1
+  let _ = globalGet b rt.gLive
+  let _ = i64Const b 1
+  let _ = op b 124
+  let _ = globalSet b rt.gLive
+
+  let _ = localGet b ptr
+  defineFunc m rt.allocObj b
+
+-- ---- retain(tag: i32, val: i64) ----
+fn emitRetain : WasmMod -> WasmRt -> Unit
+fn emitRetain m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = localGet b ptr
+  let _ = i64Load b 3 0
+  let _ = i64Const b 1
+  let _ = op b 124
+  let _ = i64Store b 3 0
+  let _ = endOp b
+  let _ = endOp b
+  defineFunc m rt.retain b
+
+-- ---- release(tag: i32, val: i64) ----
+fn emitRelease : WasmMod -> WasmRt -> Unit
+fn emitRelease m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let newRc = addLocal b (vtI64 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i64Load b 3 0
+  let _ = i64Const b 1
+  let _ = op b 125
+  let _ = localSet b newRc
+  let _ = localGet b ptr
+  let _ = localGet b newRc
+  let _ = i64Store b 3 0
+  let _ = localGet b newRc
+  let _ = op b 80
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = callFn b rt.objDropSlow
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  defineFunc m rt.release b
+
+-- ---- is_unique(tag: i32, val: i64) -> i32 ----
+fn emitIsUnique : WasmMod -> WasmRt -> Unit
+fn emitIsUnique m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i64Load b 3 0
+  let _ = i64Const b 1
+  let _ = op b 81
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i32Const b 0
+  defineFunc m rt.isUnique b
+
+-- ---- obj_drop_slow(ptr: i32) ----
+fn emitObjDropSlow : WasmMod -> WasmRt -> Unit
+fn emitObjDropSlow m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 1
+  let kind = addLocal b i32
+  let len = addLocal b i32
+  let i = addLocal b i32
+  let elemPtr = addLocal b i32
+
+  let _ = localGet b 0
+  let _ = i32Load b 2 8
+  let _ = localSet b kind
+
+  -- Box kinds: RECORD(2), ADT(3), TUPLE(4), LIST(5), ERROR(8)
+  let _ = localGet b kind
+  let _ = i32Const b 2
+  let _ = op b 70
+  let _ = localGet b kind
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = op b 114
+  let _ = localGet b kind
+  let _ = i32Const b 4
+  let _ = op b 70
+  let _ = op b 114
+  let _ = localGet b kind
+  let _ = i32Const b 5
+  let _ = op b 70
+  let _ = op b 114
+  let _ = localGet b kind
+  let _ = i32Const b 8
+  let _ = op b 70
+  let _ = op b 114
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 16
+  let _ = localSet b len
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let bDone = blockEmpty b
+  let bLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b bDone
+  let _ = localGet b 0
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b elemPtr
+  let _ = i32Load b 2 0
+  let _ = localGet b elemPtr
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b bLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Closure(6): ncaptures@20, captures[]@24
+  let _ = localGet b kind
+  let _ = i32Const b 6
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 20
+  let _ = localSet b len
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let cDone = blockEmpty b
+  let cLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b cDone
+  let _ = localGet b 0
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b elemPtr
+  let _ = i32Load b 2 0
+  let _ = localGet b elemPtr
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b cLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Layer(10): count@16, entries[]@24 (each 72B: vtable@8, build@24, release@40, make@56)
+  let _ = localGet b kind
+  let _ = i32Const b 10
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 16
+  let _ = localSet b len
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let lDone = blockEmpty b
+  let lLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b lDone
+  let _ = localGet b 0
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b elemPtr
+  -- Release vtable@8, build_fn@24, release_fn@40, make_fn@56
+  let _ = localGet b elemPtr
+  let _ = i32Load b 2 8
+  let _ = localGet b elemPtr
+  let _ = i64Load b 3 16
+  let _ = callFn b rt.release
+  let _ = localGet b elemPtr
+  let _ = i32Load b 2 24
+  let _ = localGet b elemPtr
+  let _ = i64Load b 3 32
+  let _ = callFn b rt.release
+  let _ = localGet b elemPtr
+  let _ = i32Load b 2 40
+  let _ = localGet b elemPtr
+  let _ = i64Load b 3 48
+  let _ = callFn b rt.release
+  let _ = localGet b elemPtr
+  let _ = i32Load b 2 56
+  let _ = localGet b elemPtr
+  let _ = i64Load b 3 64
+  let _ = callFn b rt.release
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Fiber(9): js_fiber_id@16
+  let _ = localGet b kind
+  let _ = i32Const b 9
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 16
+  let _ = callFn b rt.hostFiberHandleDrop
+  let _ = endOp b
+
+  -- Deferred(15) / Queue(16) / Semaphore(17): handle_id@16
+  let _ =
+    if rt.hostSyncHandleDrop >= 0 then
+      let _ = localGet b kind
+      let _ = i32Const b 15
+      let _ = op b 70
+      let _ = localGet b kind
+      let _ = i32Const b 16
+      let _ = op b 70
+      let _ = op b 114
+      let _ = localGet b kind
+      let _ = i32Const b 17
+      let _ = op b 70
+      let _ = op b 114
+      let _ = ifEmpty b
+      let _ = localGet b kind
+      let _ = localGet b 0
+      let _ = i32Load b 2 16
+      let _ = callFn b rt.hostSyncHandleDrop
+      endOp b
+    else
+      ()
+
+  -- Buf(12): data_ptr@24
+  let _ = localGet b kind
+  let _ = i32Const b 12
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 24
+  let _ = localTee b elemPtr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b elemPtr
+  let _ = callFn b rt.freeRaw
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Vec(13): len@16, data_ptr@24
+  let _ = localGet b kind
+  let _ = i32Const b 13
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 16
+  let _ = localSet b len
+  let _ = localGet b 0
+  let _ = i32Load b 2 24
+  let _ = localSet b elemPtr
+  let _ = localGet b elemPtr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let vDone = blockEmpty b
+  let vLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b vDone
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Load b 2 0
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b vLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = localGet b elemPtr
+  let _ = callFn b rt.freeRaw
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Map(14): cap@24, slots_ptr@28 (each 40B)
+  let _ = localGet b kind
+  let _ = i32Const b 14
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 24
+  let _ = localSet b len
+  let _ = localGet b 0
+  let _ = i32Load b 2 28
+  let _ = localSet b elemPtr
+  let _ = localGet b elemPtr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let mDone = blockEmpty b
+  let mLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b mDone
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 40
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Load b 2 0
+  let _ = i32Const b 1
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 40
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Load b 2 8
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 40
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i64Load b 3 16
+  let _ = callFn b rt.release
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 40
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Load b 2 24
+  let _ = localGet b elemPtr
+  let _ = localGet b i
+  let _ = i32Const b 40
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i64Load b 3 32
+  let _ = callFn b rt.release
+  let _ = endOp b
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b mLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = localGet b elemPtr
+  let _ = callFn b rt.freeRaw
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Free memory & decrement gLive
+  let _ = localGet b 0
+  let _ = callFn b rt.freeRaw
+  let _ = globalGet b rt.gLive
+  let _ = i64Const b 1
+  let _ = op b 125
+  let _ = globalSet b rt.gLive
+
+  defineFunc m rt.objDropSlow b
+
+-- ---- live_allocations() -> i64 ----
+fn emitLiveAllocs : WasmMod -> WasmRt -> Unit
+fn emitLiveAllocs m rt =
+  let b = newFuncBuf 0
+  let _ = globalGet b rt.gLive
+  defineFunc m rt.liveAllocs b
+
+-- ---- safepoint(ctx: i32) -> i32 ----
+fn emitSafepoint : WasmMod -> WasmRt -> Unit
+fn emitSafepoint m rt =
+  let b = newFuncBuf 1
+  let red = addLocal b (vtI32 ())
+
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 2
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = localGet b 0
+  let _ = i32Load b 2 0
+  let _ = i32Const b 1
+  let _ = op b 107
+  let _ = localTee b red
+  let _ = localGet b 0
+  let _ = localGet b red
+  let _ = i32Store b 2 0
+
+  let _ = i32Const b 0
+  let _ = op b 76
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Const b 2048
+  let _ = i32Store b 2 0
+  let _ = localGet b 0
+  let _ = callFn b rt.hostSafepointYield
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 2
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = i32Const b 0
+  defineFunc m rt.safepoint b
+
+-- ---- fiber_ctx_new() -> i32 ----
+fn emitCtxNew : WasmMod -> WasmRt -> Unit
+fn emitCtxNew m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 0
+  let ctx = addLocal b i32
+  let stack = addLocal b i32
+
+  let _ = i32Const b 32
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b ctx
+  let _ = localGet b ctx
+  let _ = i32Const b 32
+  let _ = callFn b rt.memzero
+
+  let _ = i32Const b 524288
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b stack
+
+  let _ = localGet b ctx
+  let _ = i32Const b 2048
+  let _ = i32Store b 2 0
+  let _ = localGet b ctx
+  let _ = i32Const b 0
+  let _ = i32Store b 2 4
+  let _ = localGet b ctx
+  let _ = i32Const b 1
+  let _ = i32Store b 2 8
+  let _ = localGet b ctx
+  let _ = localGet b stack
+  let _ = i32Store b 2 16
+  let _ = localGet b ctx
+  let _ = localGet b stack
+  let _ = i32Store b 2 20
+  let _ = localGet b ctx
+  let _ = i32Const b 524288
+  let _ = i32Store b 2 24
+
+  let _ = localGet b ctx
+  defineFunc m rt.ctxNew b
+
+-- ---- fiber_ctx_free(ctx: i32) ----
+fn emitCtxFree : WasmMod -> WasmRt -> Unit
+fn emitCtxFree m rt =
+  let b = newFuncBuf 1
+  let _ = localGet b 0
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = retOp b
+  let _ = endOp b
+  let _ = localGet b 0
+  let _ = i32Load b 2 20
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b 0
+  let _ = callFn b rt.freeRaw
+  defineFunc m rt.ctxFree b
+
+-- ---- env_new() -> i32 ----
+fn emitEnvNew : WasmMod -> WasmRt -> Unit
+fn emitEnvNew m rt =
+  let b = newFuncBuf 0
+  let env = addLocal b (vtI32 ())
+  let _ = i32Const b 1024
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b env
+  let _ = localGet b env
+  let _ = i32Const b 1024
+  let _ = callFn b rt.memzero
+  let _ = localGet b env
+  defineFunc m rt.envNew b
+
+-- ---- env_clone(src: i32) -> i32 ----
+fn emitEnvClone : WasmMod -> WasmRt -> Unit
+fn emitEnvClone m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 1
+  let dst = addLocal b i32
+  let i = addLocal b i32
+  let slotPtr = addLocal b i32
+
+  let _ = callFn b rt.envNew
+  let _ = localSet b dst
+
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b dst
+  let _ = localGet b 0
+  let _ = i32Const b 1024
+  let _ = callFn b rt.memcopy
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = i32Const b 64
+  let _ = op b 79
+  let _ = brIfTo b done
+  let _ = localGet b dst
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b slotPtr
+  let _ = i32Load b 2 0
+  let _ = localGet b slotPtr
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.retain
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b dst
+  defineFunc m rt.envClone b
+
+-- ---- env_free(env: i32) ----
+fn emitEnvFree : WasmMod -> WasmRt -> Unit
+fn emitEnvFree m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 1
+  let i = addLocal b i32
+  let slotPtr = addLocal b i32
+
+  let _ = localGet b 0
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = i32Const b 64
+  let _ = op b 79
+  let _ = brIfTo b done
+  let _ = localGet b 0
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b slotPtr
+  let _ = i32Load b 2 0
+  let _ = localGet b slotPtr
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b 0
+  let _ = callFn b rt.freeRaw
+  defineFunc m rt.envFree b
+
+-- ---- str_new(src_ptr: i32, len: i32) -> i32 ----
+fn emitStrNew : WasmMod -> WasmRt -> Unit
+fn emitStrNew m rt =
+  let b = newFuncBuf 2
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 21
+  let _ = localGet b 1
+  let _ = op b 106
+  let _ = i32Const b 8
+  let _ = i32Const b 1
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = localGet b 1
+  let _ = i32Store b 2 16
+
+  let _ = localGet b 1
+  let _ = i32Const b 0
+  let _ = op b 75
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b obj
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = callFn b rt.memcopy
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b obj
+  defineFunc m rt.strNew b
+
+-- ---- str_concat(a_tag, a_val, b_tag, b_val) -> i32 ----
+fn emitStrConcat : WasmMod -> WasmRt -> Unit
+fn emitStrConcat m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 4
+  let pa = addLocal b i32
+  let pb = addLocal b i32
+  let la = addLocal b i32
+  let lb = addLocal b i32
+  let out = addLocal b i32
+
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b pa
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b pa
+  let _ = i32Load b 2 16
+  let _ = localSet b la
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b 2
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localTee b pb
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b pb
+  let _ = i32Load b 2 16
+  let _ = localSet b lb
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = i32Const b 21
+  let _ = localGet b la
+  let _ = op b 106
+  let _ = localGet b lb
+  let _ = op b 106
+  let _ = i32Const b 8
+  let _ = i32Const b 1
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b out
+
+  let _ = localGet b out
+  let _ = localGet b la
+  let _ = localGet b lb
+  let _ = op b 106
+  let _ = i32Store b 2 16
+
+  let _ = localGet b la
+  let _ = i32Const b 0
+  let _ = op b 75
+  let _ = ifEmpty b
+  let _ = localGet b out
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b pa
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b la
+  let _ = callFn b rt.memcopy
+  let _ = endOp b
+
+  let _ = localGet b lb
+  let _ = i32Const b 0
+  let _ = op b 75
+  let _ = ifEmpty b
+  let _ = localGet b out
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b la
+  let _ = op b 106
+  let _ = localGet b pb
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b lb
+  let _ = callFn b rt.memcopy
+  let _ = endOp b
+
+  let _ = localGet b out
+  defineFunc m rt.strConcat b
+
+-- ---- str_len(tag: i32, val: i64) -> i64 ----
+fn emitStrLen : WasmMod -> WasmRt -> Unit
+fn emitStrLen m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i32Load b 2 16
+  let _ = op b 173
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i64Const b 0
+  defineFunc m rt.strLen b
+
+-- ---- int_to_string(x: i64) -> i32 ----
+fn emitIntToStr : WasmMod -> WasmRt -> Unit
+fn emitIntToStr m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 1
+  let buf = addLocal b i32
+  let pos = addLocal b i32
+  let isNeg = addLocal b i32
+  let uval = addLocal b (vtI64 ())
+  let digit = addLocal b i32
+  let len = addLocal b i32
+  let out = addLocal b i32
+
+  let _ = i32Const b 32
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b buf
+  let _ = i32Const b 32
+  let _ = localSet b pos
+
+  let _ = localGet b 0
+  let _ = op b 80
+  let _ = ifEmpty b
+  let _ = localGet b buf
+  let _ = i32Const b 31
+  let _ = op b 106
+  let _ = i32Const b 48
+  let _ = i32Store8 b 0
+  let _ = i32Const b 31
+  let _ = localSet b pos
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = i64Const b 0
+  let _ = op b 83
+  let _ = ifEmpty b
+  let _ = i32Const b 1
+  let _ = localSet b isNeg
+  let _ = i64Const b 0
+  let _ = localGet b 0
+  let _ = op b 125
+  let _ = localSet b uval
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = localSet b uval
+  let _ = endOp b
+
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b uval
+  let _ = op b 80
+  let _ = brIfTo b done
+  let _ = localGet b uval
+  let _ = i64Const b 10
+  let _ = op b 130
+  let _ = op b 167
+  let _ = i32Const b 48
+  let _ = op b 106
+  let _ = localSet b digit
+
+  let _ = localGet b pos
+  let _ = i32Const b 1
+  let _ = op b 107
+  let _ = localSet b pos
+  let _ = localGet b buf
+  let _ = localGet b pos
+  let _ = op b 106
+  let _ = localGet b digit
+  let _ = i32Store8 b 0
+
+  let _ = localGet b uval
+  let _ = i64Const b 10
+  let _ = op b 128
+  let _ = localSet b uval
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b isNeg
+  let _ = ifEmpty b
+  let _ = localGet b pos
+  let _ = i32Const b 1
+  let _ = op b 107
+  let _ = localSet b pos
+  let _ = localGet b buf
+  let _ = localGet b pos
+  let _ = op b 106
+  let _ = i32Const b 45
+  let _ = i32Store8 b 0
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = i32Const b 32
+  let _ = localGet b pos
+  let _ = op b 107
+  let _ = localSet b len
+
+  let _ = localGet b buf
+  let _ = localGet b pos
+  let _ = op b 106
+  let _ = localGet b len
+  let _ = callFn b rt.strNew
+  let _ = localSet b out
+
+  let _ = localGet b buf
+  let _ = callFn b rt.freeRaw
+
+  let _ = localGet b out
+  defineFunc m rt.intToStr b
+
+-- ---- val_eq(a_tag, a_val, b_tag, b_val) -> i32 ----
+fn emitValEq : WasmMod -> WasmRt -> Unit
+fn emitValEq m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 4
+  let pa = addLocal b i32
+  let pb = addLocal b i32
+  let kind = addLocal b i32
+  let len = addLocal b i32
+  let i = addLocal b i32
+  let fa = addLocal b i32
+  let fb = addLocal b i32
+
+  -- Different tags -> false
+  let _ = localGet b 0
+  let _ = localGet b 2
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+
+  -- UNIT -> true
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = i32Const b 1
+  let _ = retOp b
+  let _ = endOp b
+
+  -- INT or BOOL -> a_val == b_val
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = localGet b 3
+  let _ = op b 81
+  let _ = retOp b
+  let _ = endOp b
+
+  -- OBJ: pointer equality
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localSet b pa
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localSet b pb
+
+  let _ = localGet b pa
+  let _ = localGet b pb
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = i32Const b 1
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = localGet b pa
+  let _ = op b 69
+  let _ = localGet b pb
+  let _ = op b 69
+  let _ = op b 114
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+
+  -- Compare kind and tag
+  let _ = localGet b pa
+  let _ = i32Load b 2 8
+  let _ = localTee b kind
+  let _ = localGet b pb
+  let _ = i32Load b 2 8
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = localGet b pa
+  let _ = i32Load b 2 12
+  let _ = localGet b pb
+  let _ = i32Load b 2 12
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+
+  -- String comparison
+  let _ = localGet b kind
+  let _ = i32Const b 1
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b pa
+  let _ = i32Load b 2 16
+  let _ = localTee b len
+  let _ = localGet b pb
+  let _ = i32Load b 2 16
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let sDone = blockEmpty b
+  let sLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b sDone
+  let _ = localGet b pa
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = op b 106
+  let _ = i32Load8U b 0
+  let _ = localGet b pb
+  let _ = i32Const b 20
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = op b 106
+  let _ = i32Load8U b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b sLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i32Const b 1
+  let _ = retOp b
+  let _ = endOp b
+
+  -- Structural Box comparison: RECORD(2), ADT(3), TUPLE(4), LIST(5), ERROR(8)
+  let _ = localGet b kind
+  let _ = i32Const b 2
+  let _ = op b 70
+  let _ = localGet b kind
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = op b 114
+  let _ = localGet b kind
+  let _ = i32Const b 4
+  let _ = op b 70
+  let _ = op b 114
+  let _ = localGet b kind
+  let _ = i32Const b 5
+  let _ = op b 70
+  let _ = op b 114
+  let _ = localGet b kind
+  let _ = i32Const b 8
+  let _ = op b 70
+  let _ = op b 114
+  let _ = ifEmpty b
+  let _ = localGet b pa
+  let _ = i32Load b 2 16
+  let _ = localTee b len
+  let _ = localGet b pb
+  let _ = i32Load b 2 16
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let bDone = blockEmpty b
+  let bLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b len
+  let _ = op b 79
+  let _ = brIfTo b bDone
+  let _ = localGet b pa
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b fa
+  let _ = localGet b pb
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b fb
+  let _ = localGet b fa
+  let _ = i32Load b 2 0
+  let _ = localGet b fa
+  let _ = i64Load b 3 8
+  let _ = localGet b fb
+  let _ = i32Load b 2 0
+  let _ = localGet b fb
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.valEq
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = retOp b
+  let _ = endOp b
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b bLp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i32Const b 1
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = i32Const b 0
+  defineFunc m rt.valEq b
+
+-- ---- box_new(kind: i32, tag: i32, nfields: i32, fields_ptr: i32) -> i32 ----
+fn emitBoxNew : WasmMod -> WasmRt -> Unit
+fn emitBoxNew m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 4
+  let obj = addLocal b i32
+  let i = addLocal b i32
+  let src = addLocal b i32
+  let dst = addLocal b i32
+
+  let _ = i32Const b 24
+  let _ = localGet b 2
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Const b 8
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = localGet b 2
+  let _ = i32Store b 2 16
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b 2
+  let _ = op b 79
+  let _ = brIfTo b done
+
+  let _ = localGet b 3
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b src
+
+  let _ = localGet b obj
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b dst
+
+  let _ = localGet b dst
+  let _ = localGet b src
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b dst
+  let _ = localGet b src
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+
+  let _ = localGet b dst
+  let _ = i32Load b 2 0
+  let _ = localGet b dst
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.retain
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b obj
+  defineFunc m rt.boxNew b
+
+-- ---- box_tag(tag: i32, val: i64) -> i32 ----
+fn emitBoxTag : WasmMod -> WasmRt -> Unit
+fn emitBoxTag m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i32Load b 2 12
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i32Const b 0
+  defineFunc m rt.boxTag b
+
+-- ---- box_len(tag: i32, val: i64) -> i32 ----
+fn emitBoxLen : WasmMod -> WasmRt -> Unit
+fn emitBoxLen m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i32Load b 2 16
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i32Const b 0
+  defineFunc m rt.boxLen b
+
+-- ---- box_get(tag: i32, val: i64, idx: i32, out_ptr: i32) ----
+fn emitBoxGet : WasmMod -> WasmRt -> Unit
+fn emitBoxGet m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 4
+  let ptr = addLocal b i32
+  let fp = addLocal b i32
+  let ft = addLocal b i32
+  let fv = addLocal b (vtI64 ())
+
+  let _ = localGet b 3
+  let _ = i32Const b 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 3
+  let _ = i64Const b 0
+  let _ = i64Store b 3 8
+
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 2
+  let _ = localGet b ptr
+  let _ = i32Load b 2 16
+  let _ = op b 73
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b 2
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b fp
+
+  let _ = localGet b fp
+  let _ = i32Load b 2 0
+  let _ = localSet b ft
+  let _ = localGet b fp
+  let _ = i64Load b 3 8
+  let _ = localSet b fv
+
+  let _ = localGet b ft
+  let _ = localGet b fv
+  let _ = callFn b rt.retain
+
+  let _ = localGet b 3
+  let _ = localGet b ft
+  let _ = i32Store b 2 0
+  let _ = localGet b 3
+  let _ = localGet b fv
+  let _ = i64Store b 3 8
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  defineFunc m rt.boxGet b
+
+-- ---- closure_new(table_idx: i32, ncaptures: i32, captures_ptr: i32) -> i32 ----
+fn emitClosNew : WasmMod -> WasmRt -> Unit
+fn emitClosNew m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 3
+  let obj = addLocal b i32
+  let i = addLocal b i32
+  let src = addLocal b i32
+  let dst = addLocal b i32
+
+  let _ = i32Const b 24
+  let _ = localGet b 1
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Const b 8
+  let _ = i32Const b 6
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i32Store b 2 16
+  let _ = localGet b obj
+  let _ = localGet b 1
+  let _ = i32Store b 2 20
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b 1
+  let _ = op b 79
+  let _ = brIfTo b done
+
+  let _ = localGet b 2
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b src
+
+  let _ = localGet b obj
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b dst
+
+  let _ = localGet b dst
+  let _ = localGet b src
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b dst
+  let _ = localGet b src
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+
+  let _ = localGet b dst
+  let _ = i32Load b 2 0
+  let _ = localGet b dst
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.retain
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b obj
+  defineFunc m rt.closNew b
+
+-- ---- closure_call(ctx, env, cl_tag, cl_val, argc, argv_ptr, out_ptr) -> i32 ----
+fn emitClosCall : WasmMod -> WasmRt -> Unit
+fn emitClosCall m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 7
+  let ptr = addLocal b i32
+  let tidx = addLocal b i32
+
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localSet b ptr
+  let _ = localGet b ptr
+  let _ = i32Load b 2 16
+  let _ = localSet b tidx
+
+  -- If high bit set -> JS-provided host closure (js_cb_id = tidx & 0x7FFF_FFFF)
+  let _ = localGet b tidx
+  let _ = i32Const b 0
+  let _ = op b 72
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b tidx
+  let _ = i32Const b 2147483647
+  let _ = op b 113
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = localGet b 6
+  let _ = callFn b rt.hostCallJsClosure
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b ptr
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = localGet b 6
+  let _ = localGet b tidx
+  let _ = callIndirect b rt.closTypeIdx
+  defineFunc m rt.closCall b
+
+-- ---- layer_single(cap_slot: i32, vt_tag: i32, vt_val: i64) -> i32 ----
+fn emitLayerSingle : WasmMod -> WasmRt -> Unit
+fn emitLayerSingle m rt =
+  let b = newFuncBuf 3
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 96
+  let _ = i32Const b 8
+  let _ = i32Const b 10
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = i32Const b 1
+  let _ = i32Store b 2 16
+
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i32Store b 2 24
+  let _ = localGet b obj
+  let _ = localGet b 1
+  let _ = i32Store b 2 32
+  let _ = localGet b obj
+  let _ = localGet b 2
+  let _ = i64Store b 3 40
+
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = callFn b rt.retain
+
+  let _ = localGet b obj
+  defineFunc m rt.layerSingle b
+
+-- ---- layer_effect(cap_slot: i32, bf_tag: i32, bf_val: i64) -> i32 ----
+fn emitLayerEffect : WasmMod -> WasmRt -> Unit
+fn emitLayerEffect m rt =
+  let b = newFuncBuf 3
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 96
+  let _ = i32Const b 8
+  let _ = i32Const b 10
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = i32Const b 1
+  let _ = i32Store b 2 16
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i32Store b 2 24
+  let _ = localGet b obj
+  let _ = localGet b 1
+  let _ = i32Store b 2 48
+  let _ = localGet b obj
+  let _ = localGet b 2
+  let _ = i64Store b 3 56
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = callFn b rt.retain
+
+  let _ = localGet b obj
+  defineFunc m rt.layerEffect b
+
+-- ---- layer_scoped(cap_slot, acq_tag, acq_val, rel_tag, rel_val, mk_tag, mk_val) -> i32 ----
+fn emitLayerScoped : WasmMod -> WasmRt -> Unit
+fn emitLayerScoped m rt =
+  let b = newFuncBuf 7
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 96
+  let _ = i32Const b 8
+  let _ = i32Const b 10
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = i32Const b 1
+  let _ = i32Store b 2 16
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i32Store b 2 24
+  -- build_fn = acquire_fn @ 48
+  let _ = localGet b obj
+  let _ = localGet b 1
+  let _ = i32Store b 2 48
+  let _ = localGet b obj
+  let _ = localGet b 2
+  let _ = i64Store b 3 56
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = callFn b rt.retain
+  -- release_fn @ 64
+  let _ = localGet b obj
+  let _ = localGet b 3
+  let _ = i32Store b 2 64
+  let _ = localGet b obj
+  let _ = localGet b 4
+  let _ = i64Store b 3 72
+  let _ = localGet b 3
+  let _ = localGet b 4
+  let _ = callFn b rt.retain
+  -- make_fn @ 80
+  let _ = localGet b obj
+  let _ = localGet b 5
+  let _ = i32Store b 2 80
+  let _ = localGet b obj
+  let _ = localGet b 6
+  let _ = i64Store b 3 88
+  let _ = localGet b 5
+  let _ = localGet b 6
+  let _ = callFn b rt.retain
+
+  let _ = localGet b obj
+  defineFunc m rt.layerScoped b
+
+-- ---- layer_merge(a_tag, a_val, b_tag, b_val) -> i32 ----
+fn emitLayerMerge : WasmMod -> WasmRt -> Unit
+fn emitLayerMerge m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 4
+  let la = addLocal b i32
+  let lb = addLocal b i32
+  let ca = addLocal b i32
+  let cb = addLocal b i32
+  let out = addLocal b i32
+  let i = addLocal b i32
+  let src = addLocal b i32
+  let dst = addLocal b i32
+
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localSet b la
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localSet b lb
+
+  let _ = localGet b la
+  let _ = i32Load b 2 16
+  let _ = localSet b ca
+  let _ = localGet b lb
+  let _ = i32Load b 2 16
+  let _ = localSet b cb
+
+  let _ = i32Const b 24
+  let _ = localGet b ca
+  let _ = localGet b cb
+  let _ = op b 106
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Const b 8
+  let _ = i32Const b 10
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b out
+
+  let _ = localGet b out
+  let _ = localGet b ca
+  let _ = localGet b cb
+  let _ = op b 106
+  let _ = i32Store b 2 16
+
+  -- Copy entries from la
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let d1 = blockEmpty b
+  let l1 = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b ca
+  let _ = op b 79
+  let _ = brIfTo b d1
+  let _ = localGet b la
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b src
+  let _ = localGet b out
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b dst
+  let _ = localGet b dst
+  let _ = localGet b src
+  let _ = i32Const b 72
+  let _ = callFn b rt.memcopy
+  let _ = localGet b dst
+  let _ = i32Load b 2 8
+  let _ = localGet b dst
+  let _ = i64Load b 3 16
+  let _ = callFn b rt.retain
+  let _ = localGet b dst
+  let _ = i32Load b 2 24
+  let _ = localGet b dst
+  let _ = i64Load b 3 32
+  let _ = callFn b rt.retain
+  let _ = localGet b dst
+  let _ = i32Load b 2 40
+  let _ = localGet b dst
+  let _ = i64Load b 3 48
+  let _ = callFn b rt.retain
+  let _ = localGet b dst
+  let _ = i32Load b 2 56
+  let _ = localGet b dst
+  let _ = i64Load b 3 64
+  let _ = callFn b rt.retain
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b l1
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Copy entries from lb
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let d2 = blockEmpty b
+  let l2 = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b cb
+  let _ = op b 79
+  let _ = brIfTo b d2
+  let _ = localGet b lb
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b src
+  let _ = localGet b out
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b ca
+  let _ = localGet b i
+  let _ = op b 106
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b dst
+  let _ = localGet b dst
+  let _ = localGet b src
+  let _ = i32Const b 72
+  let _ = callFn b rt.memcopy
+  let _ = localGet b dst
+  let _ = i32Load b 2 8
+  let _ = localGet b dst
+  let _ = i64Load b 3 16
+  let _ = callFn b rt.retain
+  let _ = localGet b dst
+  let _ = i32Load b 2 24
+  let _ = localGet b dst
+  let _ = i64Load b 3 32
+  let _ = callFn b rt.retain
+  let _ = localGet b dst
+  let _ = i32Load b 2 40
+  let _ = localGet b dst
+  let _ = i64Load b 3 48
+  let _ = callFn b rt.retain
+  let _ = localGet b dst
+  let _ = i32Load b 2 56
+  let _ = localGet b dst
+  let _ = i64Load b 3 64
+  let _ = callFn b rt.retain
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b l2
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b out
+  defineFunc m rt.layerMerge b
+
+-- ---- layer_provide(ctx, env, layer_tag, layer_val, body_tag, body_val, out) -> status ----
+fn emitLayerProvide : WasmMod -> WasmRt -> Unit
+fn emitLayerProvide m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 7
+  let lptr = addLocal b i32
+  let n = addLocal b i32
+  let curEnv = addLocal b i32
+  let scratch = addLocal b i32
+  let stepOut = addLocal b i32
+  let bodyOut = addLocal b i32
+  let relOut = addLocal b i32
+  let arr = addLocal b i32
+  let i = addLocal b i32
+  let acquired = addLocal b i32
+  let st = addLocal b i32
+  let entry = addLocal b i32
+  let rec = addLocal b i32
+  let slot = addLocal b i32
+  let envSlot = addLocal b i32
+  let prevCancel = addLocal b i32
+
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localSet b lptr
+
+  let _ = localGet b lptr
+  let _ = i32Load b 2 16
+  let _ = localSet b n
+
+  let _ = i32Const b 1024
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b curEnv
+  let _ = localGet b curEnv
+  let _ = localGet b 1
+  let _ = i32Const b 1024
+  let _ = callFn b rt.memcopy
+
+  let _ = i32Const b 64
+  let _ = localGet b n
+  let _ = i32Const b 64
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b scratch
+  let _ = localGet b scratch
+  let _ = i32Const b 64
+  let _ = localGet b n
+  let _ = i32Const b 64
+  let _ = op b 108
+  let _ = op b 106
+  let _ = callFn b rt.memzero
+
+  let _ = localGet b scratch
+  let _ = i32Const b 16
+  let _ = op b 106
+  let _ = localSet b stepOut
+  let _ = localGet b scratch
+  let _ = i32Const b 32
+  let _ = op b 106
+  let _ = localSet b bodyOut
+  let _ = localGet b scratch
+  let _ = i32Const b 48
+  let _ = op b 106
+  let _ = localSet b relOut
+  let _ = localGet b scratch
+  let _ = i32Const b 64
+  let _ = op b 106
+  let _ = localSet b arr
+
+  let _ = i32Const b 0
+  let _ = localSet b st
+  let _ = i32Const b 0
+  let _ = localSet b acquired
+  let _ = i32Const b 0
+  let _ = localSet b i
+
+  let acqDone = blockEmpty b
+  let acqLp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b n
+  let _ = op b 79
+  let _ = brIfTo b acqDone
+
+  let _ = localGet b lptr
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b entry
+
+  let _ = localGet b arr
+  let _ = localGet b i
+  let _ = i32Const b 64
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b rec
+
+  let _ = localGet b entry
+  let _ = i32Load b 2 0
+  let _ = localTee b slot
+  let _ = i32Const b 64
+  let _ = op b 73
+  let _ = ifEmpty b
+  let _ = localGet b curEnv
+  let _ = localGet b slot
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b envSlot
+  let _ = localGet b rec
+  let _ = localGet b envSlot
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b rec
+  let _ = localGet b envSlot
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = endOp b
+
+  -- Check build_fn.tag @ 24
+  let _ = localGet b entry
+  let _ = i32Load b 2 24
+  let _ = i32Const b 0
+  let _ = op b 70
+  let _ = ifEmpty b
+  -- Pure layer: built_vt = retain(vtable)
+  let _ = localGet b rec
+  let _ = localGet b entry
+  let _ = i32Load b 2 8
+  let _ = i32Store b 2 16
+  let _ = localGet b rec
+  let _ = localGet b entry
+  let _ = i64Load b 3 16
+  let _ = i64Store b 3 24
+  let _ = localGet b entry
+  let _ = i32Load b 2 8
+  let _ = localGet b entry
+  let _ = i64Load b 3 16
+  let _ = callFn b rt.retain
+  let _ = elseOp b
+  -- Check make_fn.tag @ 56
+  let _ = localGet b entry
+  let _ = i32Load b 2 56
+  let _ = i32Const b 0
+  let _ = op b 70
+  let _ = ifEmpty b
+  -- Effect layer: built_vt = build_fn(())
+  let _ = localGet b 0
+  let _ = localGet b curEnv
+  let _ = localGet b entry
+  let _ = i32Load b 2 24
+  let _ = localGet b entry
+  let _ = i64Load b 3 32
+  let _ = i32Const b 1
+  let _ = localGet b scratch
+  let _ = localGet b stepOut
+  let _ = callFn b rt.closCall
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b bodyOut
+  let _ = localGet b stepOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b bodyOut
+  let _ = localGet b stepOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = brTo b acqDone
+  let _ = endOp b
+  let _ = localGet b rec
+  let _ = localGet b stepOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 16
+  let _ = localGet b rec
+  let _ = localGet b stepOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 24
+  let _ = elseOp b
+  -- Scoped layer: 1) res = acquire_fn(())
+  let _ = localGet b 0
+  let _ = localGet b curEnv
+  let _ = localGet b entry
+  let _ = i32Load b 2 24
+  let _ = localGet b entry
+  let _ = i64Load b 3 32
+  let _ = i32Const b 1
+  let _ = localGet b scratch
+  let _ = localGet b stepOut
+  let _ = callFn b rt.closCall
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b bodyOut
+  let _ = localGet b stepOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b bodyOut
+  let _ = localGet b stepOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = brTo b acqDone
+  let _ = endOp b
+  -- Store res in rec[32..48]
+  let _ = localGet b rec
+  let _ = localGet b stepOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 32
+  let _ = localGet b rec
+  let _ = localGet b stepOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 40
+  -- 2) vt = make_fn(res)
+  let _ = localGet b 0
+  let _ = localGet b curEnv
+  let _ = localGet b entry
+  let _ = i32Load b 2 56
+  let _ = localGet b entry
+  let _ = i64Load b 3 64
+  let _ = i32Const b 1
+  let _ = localGet b rec
+  let _ = i32Const b 32
+  let _ = op b 106
+  let _ = localGet b stepOut
+  let _ = callFn b rt.closCall
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b bodyOut
+  let _ = localGet b stepOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b bodyOut
+  let _ = localGet b stepOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  -- Run release_fn(res) with cancel masked
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = localSet b prevCancel
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = i32Store b 2 4
+  let _ = localGet b 0
+  let _ = localGet b curEnv
+  let _ = localGet b entry
+  let _ = i32Load b 2 40
+  let _ = localGet b entry
+  let _ = i64Load b 3 48
+  let _ = i32Const b 1
+  let _ = localGet b rec
+  let _ = i32Const b 32
+  let _ = op b 106
+  let _ = localGet b relOut
+  let _ = callFn b rt.closCall
+  let _ = op b 26
+  let _ = localGet b relOut
+  let _ = i32Load b 2 0
+  let _ = localGet b relOut
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b 0
+  let _ = localGet b prevCancel
+  let _ = i32Store b 2 4
+  let _ = localGet b rec
+  let _ = i32Load b 2 32
+  let _ = localGet b rec
+  let _ = i64Load b 3 40
+  let _ = callFn b rt.release
+  let _ = brTo b acqDone
+  let _ = endOp b
+  -- Store built_vt in rec[16..32] and retain release_fn in rec[48..64]
+  let _ = localGet b rec
+  let _ = localGet b stepOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 16
+  let _ = localGet b rec
+  let _ = localGet b stepOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 24
+  let _ = localGet b rec
+  let _ = localGet b entry
+  let _ = i32Load b 2 40
+  let _ = i32Store b 2 48
+  let _ = localGet b rec
+  let _ = localGet b entry
+  let _ = i64Load b 3 48
+  let _ = i64Store b 3 56
+  let _ = localGet b entry
+  let _ = i32Load b 2 40
+  let _ = localGet b entry
+  let _ = i64Load b 3 48
+  let _ = callFn b rt.retain
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Install built_vt into curEnv[slot]
+  let _ = localGet b slot
+  let _ = i32Const b 64
+  let _ = op b 73
+  let _ = ifEmpty b
+  let _ = localGet b curEnv
+  let _ = localGet b slot
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b envSlot
+  let _ = localGet b envSlot
+  let _ = localGet b rec
+  let _ = i32Load b 2 16
+  let _ = i32Store b 2 0
+  let _ = localGet b envSlot
+  let _ = localGet b rec
+  let _ = i64Load b 3 24
+  let _ = i64Store b 3 8
+  let _ = endOp b
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localTee b i
+  let _ = localSet b acquired
+  let _ = brTo b acqLp
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Run body_thunk(()) if all layers acquired
+  let _ = localGet b st
+  let _ = i32Const b 0
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = localGet b curEnv
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = i32Const b 1
+  let _ = localGet b scratch
+  let _ = localGet b bodyOut
+  let _ = callFn b rt.closCall
+  let _ = localSet b st
+  let _ = endOp b
+
+  -- LIFO unwind acquired..1
+  let _ = localGet b acquired
+  let _ = localSet b i
+  let relDone = blockEmpty b
+  let relLp = loopEmpty b
+  let _ = localGet b i
+  let _ = op b 69
+  let _ = brIfTo b relDone
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 107
+  let _ = localSet b i
+
+  let _ = localGet b lptr
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b entry
+
+  let _ = localGet b arr
+  let _ = localGet b i
+  let _ = i32Const b 64
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b rec
+
+  -- Restore curEnv[slot] = prev_cap
+  let _ = localGet b entry
+  let _ = i32Load b 2 0
+  let _ = localTee b slot
+  let _ = i32Const b 64
+  let _ = op b 73
+  let _ = ifEmpty b
+  let _ = localGet b curEnv
+  let _ = localGet b slot
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b envSlot
+  let _ = localGet b envSlot
+  let _ = localGet b rec
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b envSlot
+  let _ = localGet b rec
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = endOp b
+
+  -- If acq_rel != unit, run release_fn(res) with cancel masked
+  let _ = localGet b rec
+  let _ = i32Load b 2 48
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = localSet b prevCancel
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = i32Store b 2 4
+  let _ = localGet b 0
+  let _ = localGet b curEnv
+  let _ = localGet b rec
+  let _ = i32Load b 2 48
+  let _ = localGet b rec
+  let _ = i64Load b 3 56
+  let _ = i32Const b 1
+  let _ = localGet b rec
+  let _ = i32Const b 32
+  let _ = op b 106
+  let _ = localGet b relOut
+  let _ = callFn b rt.closCall
+  let _ = op b 26
+  let _ = localGet b relOut
+  let _ = i32Load b 2 0
+  let _ = localGet b relOut
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b 0
+  let _ = localGet b prevCancel
+  let _ = i32Store b 2 4
+  let _ = localGet b rec
+  let _ = i32Load b 2 48
+  let _ = localGet b rec
+  let _ = i64Load b 3 56
+  let _ = callFn b rt.release
+  let _ = localGet b rec
+  let _ = i32Load b 2 32
+  let _ = localGet b rec
+  let _ = i64Load b 3 40
+  let _ = callFn b rt.release
+  let _ = endOp b
+
+  -- Release built_vt
+  let _ = localGet b rec
+  let _ = i32Load b 2 16
+  let _ = localGet b rec
+  let _ = i64Load b 3 24
+  let _ = callFn b rt.release
+
+  let _ = brTo b relLp
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Copy bodyOut to out
+  let _ = localGet b 6
+  let _ = localGet b bodyOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 6
+  let _ = localGet b bodyOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+
+  let _ = localGet b scratch
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b curEnv
+  let _ = callFn b rt.freeRaw
+
+  let _ = localGet b st
+  defineFunc m rt.layerProvide b
+
+-- ---- env_apply_layer(dst_env: i32, src_env: i32, layer_tag: i32, layer_val: i64) ----
+fn emitEnvApplyLayer : WasmMod -> WasmRt -> Unit
+fn emitEnvApplyLayer m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 4
+  let lptr = addLocal b i32
+  let count = addLocal b i32
+  let i = addLocal b i32
+  let entry = addLocal b i32
+  let slot = addLocal b i32
+  let dslot = addLocal b i32
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = i32Const b 1024
+  let _ = callFn b rt.memcopy
+
+  let _ = localGet b 2
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localTee b lptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b lptr
+  let _ = i32Load b 2 8
+  let _ = i32Const b 10
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b lptr
+  let _ = i32Load b 2 16
+  let _ = localSet b count
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b count
+  let _ = op b 79
+  let _ = brIfTo b done
+  let _ = localGet b lptr
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 72
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b entry
+
+  let _ = localGet b entry
+  let _ = i32Load b 2 0
+  let _ = localTee b slot
+  let _ = i32Const b 64
+  let _ = op b 73
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = localGet b slot
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b dslot
+  let _ = localGet b dslot
+  let _ = localGet b entry
+  let _ = i32Load b 2 8
+  let _ = i32Store b 2 0
+  let _ = localGet b dslot
+  let _ = localGet b entry
+  let _ = i64Load b 3 16
+  let _ = i64Store b 3 8
+  let _ = endOp b
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  defineFunc m rt.envApplyLayer b
+
+-- ---- env_get_cap_op(env: i32, cap_slot: i32, op_idx: i32, out_ptr: i32) ----
+fn emitEnvGetCapOp : WasmMod -> WasmRt -> Unit
+fn emitEnvGetCapOp m rt =
+  let b = newFuncBuf 4
+  let sp = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b sp
+
+  let _ = localGet b sp
+  let _ = i32Load b 2 0
+  let _ = localGet b sp
+  let _ = i64Load b 3 8
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = callFn b rt.boxGet
+  defineFunc m rt.envGetCapOp b
+
+-- ---- slab_alloc(len: i64) -> i32 ----
+fn emitSlabAlloc : WasmMod -> WasmRt -> Unit
+fn emitSlabAlloc m rt =
+  let b = newFuncBuf 1
+  let ptr = addLocal b (vtI32 ())
+  let _ = i32Const b 64
+  let _ = localGet b 0
+  let _ = op b 167
+  let _ = i32Const b 8
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i32Const b 64
+  let _ = i32Const b 7
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b ptr
+
+  let _ = localGet b ptr
+  let _ = i32Const b 1280524873
+  let _ = i32Store b 2 24
+  let _ = localGet b ptr
+  let _ = i32Const b 1
+  let _ = i32Store b 2 28
+  let _ = localGet b ptr
+  let _ = localGet b 0
+  let _ = i64Store b 3 32
+  let _ = localGet b ptr
+  let _ = i64Const b 8
+  let _ = i64Store b 3 40
+
+  let _ = localGet b ptr
+  defineFunc m rt.slabAlloc b
+
+-- ---- slab_from_list(list_tag: i32, list_val: i64) -> i32 ----
+fn emitSlabFromList : WasmMod -> WasmRt -> Unit
+fn emitSlabFromList m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 2
+  let n = addLocal b i32
+  let slab = addLocal b i32
+  let lptr = addLocal b i32
+  let i = addLocal b i32
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = callFn b rt.boxLen
+  let _ = localSet b n
+
+  let _ = localGet b n
+  let _ = op b 173
+  let _ = callFn b rt.slabAlloc
+  let _ = localSet b slab
+
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localSet b lptr
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b n
+  let _ = op b 79
+  let _ = brIfTo b done
+
+  let _ = localGet b slab
+  let _ = i32Const b 64
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 8
+  let _ = op b 108
+  let _ = op b 106
+
+  let _ = localGet b lptr
+  let _ = i32Const b 24
+  let _ = op b 106
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i64Load b 3 8
+
+  let _ = i64Store b 3 0
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b slab
+  defineFunc m rt.slabFromList b
+
+-- ---- slab_len(slab_tag: i32, slab_val: i64) -> i64 ----
+fn emitSlabLen : WasmMod -> WasmRt -> Unit
+fn emitSlabLen m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i64Load b 3 32
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i64Const b 0
+  defineFunc m rt.slabLen b
+
+-- ---- slab_get(slab_tag: i32, slab_val: i64, idx: i64) -> i64 ----
+fn emitSlabGet : WasmMod -> WasmRt -> Unit
+fn emitSlabGet m rt =
+  let b = newFuncBuf 3
+  let ptr = addLocal b (vtI32 ())
+  let _ = localGet b 0
+  let _ = i32Const b 3
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localTee b ptr
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 2
+  let _ = i64Const b 0
+  let _ = op b 89
+  let _ = ifEmpty b
+  let _ = localGet b 2
+  let _ = localGet b ptr
+  let _ = i64Load b 3 32
+  let _ = op b 84
+  let _ = ifEmpty b
+  let _ = localGet b ptr
+  let _ = i32Const b 64
+  let _ = op b 106
+  let _ = localGet b 2
+  let _ = op b 167
+  let _ = i32Const b 8
+  let _ = op b 108
+  let _ = op b 106
+  let _ = i64Load b 3 0
+  let _ = retOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = endOp b
+  let _ = i64Const b 0
+  defineFunc m rt.slabGet b
+
+-- ---- ref_new(init: i64) -> i32 ----
+fn emitRefNew : WasmMod -> WasmRt -> Unit
+fn emitRefNew m rt =
+  let b = newFuncBuf 1
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 24
+  let _ = i32Const b 8
+  let _ = i32Const b 11
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i64Store b 3 16
+  let _ = localGet b obj
+  defineFunc m rt.refNew b
+
+-- ---- ref_get(r_tag: i32, r_val: i64) -> i64 ----
+fn emitRefGet : WasmMod -> WasmRt -> Unit
+fn emitRefGet m rt =
+  let b = newFuncBuf 2
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = i64Load b 3 16
+  defineFunc m rt.refGet b
+
+-- ---- ref_set(r_tag: i32, r_val: i64, v: i64) ----
+fn emitRefSet : WasmMod -> WasmRt -> Unit
+fn emitRefSet m rt =
+  let b = newFuncBuf 3
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localGet b 2
+  let _ = i64Store b 3 16
+  defineFunc m rt.refSet b
+
+-- ---- ref_inc(r_tag: i32, r_val: i64) -> i64 ----
+fn emitRefInc : WasmMod -> WasmRt -> Unit
+fn emitRefInc m rt =
+  let b = newFuncBuf 2
+  let ptr = addLocal b (vtI32 ())
+  let nv = addLocal b (vtI64 ())
+  let _ = localGet b 1
+  let _ = op b 167
+  let _ = localSet b ptr
+  let _ = localGet b ptr
+  let _ = i64Load b 3 16
+  let _ = i64Const b 1
+  let _ = op b 124
+  let _ = localSet b nv
+  let _ = localGet b ptr
+  let _ = localGet b nv
+  let _ = i64Store b 3 16
+  let _ = localGet b nv
+  defineFunc m rt.refInc b
+
+-- ---- list_map(ctx, env, fn_tag, fn_val, list_tag, list_val, out_ptr) -> i32 ----
+fn emitListMap : WasmMod -> WasmRt -> Unit
+fn emitListMap m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 7
+  let n = addLocal b i32
+  let resBuf = addLocal b i32
+  let argBuf = addLocal b i32
+  let itemOut = addLocal b i32
+  let i = addLocal b i32
+  let j = addLocal b i32
+  let st = addLocal b i32
+  let slot = addLocal b i32
+  let listObj = addLocal b i32
+
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = callFn b rt.boxLen
+  let _ = localSet b n
+
+  let _ = localGet b n
+  let _ = i32Const b 0
+  let _ = op b 75
+  let _ = ifEmpty b
+  let _ = localGet b n
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b resBuf
+  let _ = endOp b
+
+  let _ = i32Const b 32
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b argBuf
+  let _ = localGet b argBuf
+  let _ = i32Const b 16
+  let _ = op b 106
+  let _ = localSet b itemOut
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b n
+  let _ = op b 79
+  let _ = brIfTo b done
+
+  let _ = localGet b 0
+  let _ = callFn b rt.safepoint
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = localSet b j
+  let rDone1 = blockEmpty b
+  let rLp1 = loopEmpty b
+  let _ = localGet b j
+  let _ = localGet b i
+  let _ = op b 79
+  let _ = brIfTo b rDone1
+  let _ = localGet b resBuf
+  let _ = localGet b j
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b slot
+  let _ = i32Load b 2 0
+  let _ = localGet b slot
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b j
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b j
+  let _ = brTo b rLp1
+  let _ = endOp b
+  let _ = endOp b
+  let _ = localGet b resBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b argBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  -- elem = box_get(list, i) -> argBuf
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = localGet b i
+  let _ = localGet b argBuf
+  let _ = callFn b rt.boxGet
+
+  -- call closure
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = i32Const b 1
+  let _ = localGet b argBuf
+  let _ = localGet b itemOut
+  let _ = callFn b rt.closCall
+  let _ = localSet b st
+
+  -- release argBuf[0]
+  let _ = localGet b argBuf
+  let _ = i32Load b 2 0
+  let _ = localGet b argBuf
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+
+  let _ = localGet b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = localSet b j
+  let rDone2 = blockEmpty b
+  let rLp2 = loopEmpty b
+  let _ = localGet b j
+  let _ = localGet b i
+  let _ = op b 79
+  let _ = brIfTo b rDone2
+  let _ = localGet b resBuf
+  let _ = localGet b j
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b slot
+  let _ = i32Load b 2 0
+  let _ = localGet b slot
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b j
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b j
+  let _ = brTo b rLp2
+  let _ = endOp b
+  let _ = endOp b
+  let _ = localGet b 6
+  let _ = localGet b itemOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 6
+  let _ = localGet b itemOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = localGet b resBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b argBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  -- resBuf[i] = itemOut
+  let _ = localGet b resBuf
+  let _ = localGet b i
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localSet b slot
+  let _ = localGet b slot
+  let _ = localGet b itemOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b slot
+  let _ = localGet b itemOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  -- Build list box, then release resBuf elements
+  let _ = i32Const b 5
+  let _ = i32Const b 0
+  let _ = localGet b n
+  let _ = localGet b resBuf
+  let _ = callFn b rt.boxNew
+  let _ = localSet b listObj
+
+  let _ = i32Const b 0
+  let _ = localSet b j
+  let rDone3 = blockEmpty b
+  let rLp3 = loopEmpty b
+  let _ = localGet b j
+  let _ = localGet b n
+  let _ = op b 79
+  let _ = brIfTo b rDone3
+  let _ = localGet b resBuf
+  let _ = localGet b j
+  let _ = i32Const b 16
+  let _ = op b 108
+  let _ = op b 106
+  let _ = localTee b slot
+  let _ = i32Load b 2 0
+  let _ = localGet b slot
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b j
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b j
+  let _ = brTo b rLp3
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b resBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b argBuf
+  let _ = callFn b rt.freeRaw
+
+  let _ = localGet b 6
+  let _ = i32Const b 3
+  let _ = i32Store b 2 0
+  let _ = localGet b 6
+  let _ = localGet b listObj
+  let _ = op b 173
+  let _ = i64Store b 3 8
+  let _ = i32Const b 0
+  defineFunc m rt.listMap b
+
+-- ---- list_fold(ctx, env, fn_t, fn_v, init_t, init_v, list_t, list_v, out_ptr) -> i32 ----
+fn emitListFold : WasmMod -> WasmRt -> Unit
+fn emitListFold m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 9
+  let n = addLocal b i32
+  let accT = addLocal b i32
+  let accV = addLocal b (vtI64 ())
+  let argBuf = addLocal b i32
+  let nextOut = addLocal b i32
+  let i = addLocal b i32
+  let st = addLocal b i32
+
+  let _ = localGet b 6
+  let _ = localGet b 7
+  let _ = callFn b rt.boxLen
+  let _ = localSet b n
+
+  let _ = localGet b 4
+  let _ = localSet b accT
+  let _ = localGet b 5
+  let _ = localSet b accV
+  let _ = localGet b accT
+  let _ = localGet b accV
+  let _ = callFn b rt.retain
+
+  let _ = i32Const b 48
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b argBuf
+  let _ = localGet b argBuf
+  let _ = i32Const b 32
+  let _ = op b 106
+  let _ = localSet b nextOut
+
+  let _ = i32Const b 0
+  let _ = localSet b i
+  let done = blockEmpty b
+  let lp = loopEmpty b
+  let _ = localGet b i
+  let _ = localGet b n
+  let _ = op b 79
+  let _ = brIfTo b done
+
+  let _ = localGet b 0
+  let _ = callFn b rt.safepoint
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b accT
+  let _ = localGet b accV
+  let _ = callFn b rt.release
+  let _ = localGet b argBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  -- argBuf[0] = acc
+  let _ = localGet b argBuf
+  let _ = localGet b accT
+  let _ = i32Store b 2 0
+  let _ = localGet b argBuf
+  let _ = localGet b accV
+  let _ = i64Store b 3 8
+  -- argBuf[1] = box_get(list, i)
+  let _ = localGet b 6
+  let _ = localGet b 7
+  let _ = localGet b i
+  let _ = localGet b argBuf
+  let _ = i32Const b 16
+  let _ = op b 106
+  let _ = callFn b rt.boxGet
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = i32Const b 2
+  let _ = localGet b argBuf
+  let _ = localGet b nextOut
+  let _ = callFn b rt.closCall
+  let _ = localSet b st
+
+  let _ = localGet b accT
+  let _ = localGet b accV
+  let _ = callFn b rt.release
+  let _ = localGet b argBuf
+  let _ = i32Load b 2 16
+  let _ = localGet b argBuf
+  let _ = i64Load b 3 24
+  let _ = callFn b rt.release
+
+  let _ = localGet b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 8
+  let _ = localGet b nextOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 8
+  let _ = localGet b nextOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = localGet b argBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  let _ = localGet b nextOut
+  let _ = i32Load b 2 0
+  let _ = localSet b accT
+  let _ = localGet b nextOut
+  let _ = i64Load b 3 8
+  let _ = localSet b accV
+
+  let _ = localGet b i
+  let _ = i32Const b 1
+  let _ = op b 106
+  let _ = localSet b i
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b argBuf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b 8
+  let _ = localGet b accT
+  let _ = i32Store b 2 0
+  let _ = localGet b 8
+  let _ = localGet b accV
+  let _ = i64Store b 3 8
+  let _ = i32Const b 0
+  defineFunc m rt.listFold b
+
+-- ---- scope_acquire_release(ctx, env, acq_t, acq_v, rel_t, rel_v, use_t, use_v, out_ptr) -> i32 ----
+fn emitScopeAcquireRelease : WasmMod -> WasmRt -> Unit
+fn emitScopeAcquireRelease m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 9
+  let buf = addLocal b i32
+  let acqOut = addLocal b i32
+  let useOut = addLocal b i32
+  let relOut = addLocal b i32
+  let st = addLocal b i32
+  let useSt = addLocal b i32
+  let prevCancel = addLocal b i32
+
+  let _ = i32Const b 64
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b buf
+  let _ = localGet b buf
+  let _ = i32Const b 64
+  let _ = callFn b rt.memzero
+  let _ = localGet b buf
+  let _ = i32Const b 16
+  let _ = op b 106
+  let _ = localSet b acqOut
+  let _ = localGet b buf
+  let _ = i32Const b 32
+  let _ = op b 106
+  let _ = localSet b useOut
+  let _ = localGet b buf
+  let _ = i32Const b 48
+  let _ = op b 106
+  let _ = localSet b relOut
+
+  -- 1. acquire_thunk(())
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = i32Const b 1
+  let _ = localGet b buf
+  let _ = localGet b acqOut
+  let _ = callFn b rt.closCall
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 8
+  let _ = localGet b acqOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 8
+  let _ = localGet b acqOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+  let _ = localGet b buf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  -- 2. use_fn(resource)
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 6
+  let _ = localGet b 7
+  let _ = i32Const b 1
+  let _ = localGet b acqOut
+  let _ = localGet b useOut
+  let _ = callFn b rt.closCall
+  let _ = localSet b useSt
+
+  -- 3. Unconditionally run release_fn(resource), masking cancellation
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = localSet b prevCancel
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = i32Store b 2 4
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = i32Const b 1
+  let _ = localGet b acqOut
+  let _ = localGet b relOut
+  let _ = callFn b rt.closCall
+  let _ = op b 26
+
+  let _ = localGet b relOut
+  let _ = i32Load b 2 0
+  let _ = localGet b relOut
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+
+  let _ = localGet b prevCancel
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = localGet b prevCancel
+  let _ = i32Store b 2 4
+  let _ = endOp b
+
+  let _ = localGet b acqOut
+  let _ = i32Load b 2 0
+  let _ = localGet b acqOut
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+
+  let _ = localGet b 8
+  let _ = localGet b useOut
+  let _ = i32Load b 2 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 8
+  let _ = localGet b useOut
+  let _ = i64Load b 3 8
+  let _ = i64Store b 3 8
+
+  let _ = localGet b buf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b useSt
+  defineFunc m rt.scopeAcquireRelease b
+
+-- ---- scope_ensuring(ctx, env, body_tag, body_val, fin_tag, fin_val, out) -> status ----
+fn emitScopeEnsuring : WasmMod -> WasmRt -> Unit
+fn emitScopeEnsuring m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 7
+  let buf = addLocal b i32
+  let finOut = addLocal b i32
+  let bodySt = addLocal b i32
+  let prevCancel = addLocal b i32
+
+  let _ = i32Const b 32
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b buf
+  let _ = localGet b buf
+  let _ = i32Const b 32
+  let _ = callFn b rt.memzero
+  let _ = localGet b buf
+  let _ = i32Const b 16
+  let _ = op b 106
+  let _ = localSet b finOut
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = i32Const b 1
+  let _ = localGet b buf
+  let _ = localGet b 6
+  let _ = callFn b rt.closCall
+  let _ = localSet b bodySt
+
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = localSet b prevCancel
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = i32Store b 2 4
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = i32Const b 1
+  let _ = localGet b buf
+  let _ = localGet b finOut
+  let _ = callFn b rt.closCall
+  let _ = op b 26
+
+  let _ = localGet b finOut
+  let _ = i32Load b 2 0
+  let _ = localGet b finOut
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+
+  let _ = localGet b 0
+  let _ = localGet b prevCancel
+  let _ = i32Store b 2 4
+
+  let _ = localGet b buf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b bodySt
+  defineFunc m rt.scopeEnsuring b
+
+-- ---- scope_on_interrupt(ctx, env, body_tag, body_val, int_tag, int_val, out) -> status ----
+fn emitScopeOnInterrupt : WasmMod -> WasmRt -> Unit
+fn emitScopeOnInterrupt m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 7
+  let buf = addLocal b i32
+  let intOut = addLocal b i32
+  let bodySt = addLocal b i32
+  let prevCancel = addLocal b i32
+
+  let _ = i32Const b 32
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b buf
+  let _ = localGet b buf
+  let _ = i32Const b 32
+  let _ = callFn b rt.memzero
+  let _ = localGet b buf
+  let _ = i32Const b 16
+  let _ = op b 106
+  let _ = localSet b intOut
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = i32Const b 1
+  let _ = localGet b buf
+  let _ = localGet b 6
+  let _ = callFn b rt.closCall
+  let _ = localTee b bodySt
+  let _ = i32Const b 2
+  let _ = op b 70
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = localSet b prevCancel
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = i32Store b 2 4
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = i32Const b 1
+  let _ = localGet b buf
+  let _ = localGet b intOut
+  let _ = callFn b rt.closCall
+  let _ = op b 26
+
+  let _ = localGet b intOut
+  let _ = i32Load b 2 0
+  let _ = localGet b intOut
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+
+  let _ = localGet b 0
+  let _ = localGet b prevCancel
+  let _ = i32Store b 2 4
+  let _ = endOp b
+
+  let _ = localGet b buf
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b bodySt
+  defineFunc m rt.scopeOnInterrupt b
+
+-- ---- TkySchedule: 40B (hdr@0..16, delay_kind:i64@16, max_retries:i64@24, base_ms:i64@32) ----
+fn emitScheduleRecurs : WasmMod -> WasmRt -> Unit
+fn emitScheduleRecurs m rt =
+  let b = newFuncBuf 1
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 40
+  let _ = i32Const b 8
+  let _ = i32Const b 18
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+  let _ = localGet b obj
+  let _ = i64Const b 0
+  let _ = i64Store b 3 16
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i64Const b 0
+  let _ = op b 83
+  let _ = ifI64 b
+  let _ = i64Const b 0
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = endOp b
+  let _ = i64Store b 3 24
+  let _ = localGet b obj
+  let _ = i64Const b 0
+  let _ = i64Store b 3 32
+  let _ = localGet b obj
+  defineFunc m rt.scheduleRecurs b
+
+fn emitScheduleSpaced : WasmMod -> WasmRt -> Unit
+fn emitScheduleSpaced m rt =
+  let b = newFuncBuf 1
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 40
+  let _ = i32Const b 8
+  let _ = i32Const b 18
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+  let _ = localGet b obj
+  let _ = i64Const b 1
+  let _ = i64Store b 3 16
+  let _ = localGet b obj
+  let _ = i64Const b (-1)
+  let _ = i64Store b 3 24
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i64Const b 0
+  let _ = op b 83
+  let _ = ifI64 b
+  let _ = i64Const b 0
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = endOp b
+  let _ = i64Store b 3 32
+  let _ = localGet b obj
+  defineFunc m rt.scheduleSpaced b
+
+fn emitScheduleExponential : WasmMod -> WasmRt -> Unit
+fn emitScheduleExponential m rt =
+  let b = newFuncBuf 1
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 40
+  let _ = i32Const b 8
+  let _ = i32Const b 18
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+  let _ = localGet b obj
+  let _ = i64Const b 2
+  let _ = i64Store b 3 16
+  let _ = localGet b obj
+  let _ = i64Const b (-1)
+  let _ = i64Store b 3 24
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i64Const b 0
+  let _ = op b 83
+  let _ = ifI64 b
+  let _ = i64Const b 0
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = endOp b
+  let _ = i64Store b 3 32
+  let _ = localGet b obj
+  defineFunc m rt.scheduleExponential b
+
+-- ---- schedule_max_retries(n: i64, sched_tag: i32, sched_val: i64) -> i32 ----
+fn emitScheduleMaxRetries : WasmMod -> WasmRt -> Unit
+fn emitScheduleMaxRetries m rt =
+  let i32 = vtI32 ()
+  let i64 = vtI64 ()
+  let b = newFuncBuf 3
+  let old = addLocal b i32
+  let obj = addLocal b i32
+  let limit = addLocal b i64
+  let oldMax = addLocal b i64
+
+  let _ = localGet b 2
+  let _ = op b 167
+  let _ = localSet b old
+
+  let _ = localGet b 0
+  let _ = i64Const b 0
+  let _ = op b 83
+  let _ = ifI64 b
+  let _ = i64Const b 0
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = endOp b
+  let _ = localSet b limit
+
+  let _ = localGet b old
+  let _ = i64Load b 3 24
+  let _ = localTee b oldMax
+  let _ = i64Const b 0
+  let _ = op b 89
+  let _ = localGet b oldMax
+  let _ = localGet b limit
+  let _ = op b 83
+  let _ = op b 113
+  let _ = ifEmpty b
+  let _ = localGet b oldMax
+  let _ = localSet b limit
+  let _ = endOp b
+
+  let _ = i32Const b 40
+  let _ = i32Const b 8
+  let _ = i32Const b 18
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+
+  let _ = localGet b obj
+  let _ = localGet b old
+  let _ = i64Load b 3 16
+  let _ = i64Store b 3 16
+  let _ = localGet b obj
+  let _ = localGet b limit
+  let _ = i64Store b 3 24
+  let _ = localGet b obj
+  let _ = localGet b old
+  let _ = i64Load b 3 32
+  let _ = i64Store b 3 32
+
+  let _ = localGet b obj
+  defineFunc m rt.scheduleMaxRetries b
+
+-- ---- schedule_retry(ctx, env, sched_tag, sched_val, thunk_tag, thunk_val, out) -> status ----
+fn emitScheduleRetry : WasmMod -> WasmRt -> Unit
+fn emitScheduleRetry m rt =
+  let i32 = vtI32 ()
+  let i64 = vtI64 ()
+  let b = newFuncBuf 7
+  let sptr = addLocal b i32
+  let delayKind = addLocal b i64
+  let maxRetries = addLocal b i64
+  let baseMs = addLocal b i64
+  let attempt = addLocal b i64
+  let unitArg = addLocal b i32
+  let st = addLocal b i32
+  let delayMs = addLocal b i64
+  let shift = addLocal b i64
+
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = localSet b sptr
+  let _ = localGet b sptr
+  let _ = i64Load b 3 16
+  let _ = localSet b delayKind
+  let _ = localGet b sptr
+  let _ = i64Load b 3 24
+  let _ = localSet b maxRetries
+  let _ = localGet b sptr
+  let _ = i64Load b 3 32
+  let _ = localSet b baseMs
+
+  let _ = i32Const b 16
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b unitArg
+  let _ = localGet b unitArg
+  let _ = i32Const b 16
+  let _ = callFn b rt.memzero
+
+  let _ = i64Const b 0
+  let _ = localSet b attempt
+
+  let done = blockEmpty b
+  let lp = loopEmpty b
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 4
+  let _ = localGet b 5
+  let _ = i32Const b 1
+  let _ = localGet b unitArg
+  let _ = localGet b 6
+  let _ = callFn b rt.closCall
+  let _ = localTee b st
+  let _ = i32Const b 1
+  let _ = op b 71
+  let _ = brIfTo b done
+
+  -- st == TKY_DONE_ERR: check maxRetries
+  let _ = localGet b maxRetries
+  let _ = i64Const b 0
+  let _ = op b 89
+  let _ = localGet b attempt
+  let _ = localGet b maxRetries
+  let _ = op b 89
+  let _ = op b 113
+  let _ = brIfTo b done
+
+  -- Release previous error in out
+  let _ = localGet b 6
+  let _ = i32Load b 2 0
+  let _ = localGet b 6
+  let _ = i64Load b 3 8
+  let _ = callFn b rt.release
+  let _ = localGet b 6
+  let _ = i32Const b 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 6
+  let _ = i64Const b 0
+  let _ = i64Store b 3 8
+
+  -- Compute delayMs
+  let _ = i64Const b 0
+  let _ = localSet b delayMs
+  let _ = localGet b delayKind
+  let _ = i64Const b 1
+  let _ = op b 81
+  let _ = ifEmpty b
+  let _ = localGet b baseMs
+  let _ = localSet b delayMs
+  let _ = elseOp b
+  let _ = localGet b delayKind
+  let _ = i64Const b 2
+  let _ = op b 81
+  let _ = ifEmpty b
+  let _ = localGet b attempt
+  let _ = i64Const b 30
+  let _ = op b 83
+  let _ = ifI64 b
+  let _ = localGet b attempt
+  let _ = elseOp b
+  let _ = i64Const b 30
+  let _ = endOp b
+  let _ = localSet b shift
+  let _ = localGet b baseMs
+  let _ = i64Const b 1
+  let _ = localGet b shift
+  let _ = op b 134
+  let _ = op b 126
+  let _ = localSet b delayMs
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b delayMs
+  let _ = i64Const b 0
+  let _ = op b 85
+  let _ = ifI32 b
+  let _ = localGet b 0
+  let _ = localGet b delayMs
+  let _ = callFn b rt.hostSleepMs
+  let _ = localGet b 0
+  let _ = i32Load b 2 4
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifI32 b
+  let _ = i32Const b 2
+  let _ = elseOp b
+  let _ = i32Const b 0
+  let _ = endOp b
+  let _ = elseOp b
+  let _ = localGet b 0
+  let _ = callFn b rt.safepoint
+  let _ = endOp b
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = brIfTo b done
+
+  let _ = localGet b attempt
+  let _ = i64Const b 1
+  let _ = op b 124
+  let _ = localSet b attempt
+  let _ = brTo b lp
+  let _ = endOp b
+  let _ = endOp b
+
+  let _ = localGet b unitArg
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  defineFunc m rt.scheduleRetry b
+
+-- ---- make_sync_handle(kind: i32, handle_id: i32) -> i32 ----
+fn emitMakeSyncHandle : WasmMod -> WasmRt -> Unit
+fn emitMakeSyncHandle m rt =
+  let b = newFuncBuf 2
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 24
+  let _ = i32Const b 8
+  let _ = localGet b 0
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+  let _ = localGet b obj
+  let _ = localGet b 1
+  let _ = i32Store b 2 16
+  let _ = localGet b obj
+  defineFunc m rt.makeSyncHandle b
+
+-- ---- semaphore_with_permits(ctx, env, sem_tag, sem_val, permits: i64, thunk_tag, thunk_val, out) -> status ----
+fn emitSemaphoreWithPermits : WasmMod -> WasmRt -> Unit
+fn emitSemaphoreWithPermits m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 8
+  let handleId = addLocal b i32
+  let unitArg = addLocal b i32
+  let st = addLocal b i32
+
+  let _ = localGet b 3
+  let _ = op b 167
+  let _ = i32Load b 2 16
+  let _ = localSet b handleId
+
+  let _ = i32Const b 16
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b unitArg
+  let _ = localGet b unitArg
+  let _ = i32Const b 16
+  let _ = callFn b rt.memzero
+
+  let _ = localGet b 4
+  let _ = i64Const b 0
+  let _ = op b 87
+  let _ = ifEmpty b
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 5
+  let _ = localGet b 6
+  let _ = i32Const b 1
+  let _ = localGet b unitArg
+  let _ = localGet b 7
+  let _ = callFn b rt.closCall
+  let _ = localSet b st
+  let _ = localGet b unitArg
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  -- Acquire permits (JSPI suspending)
+  let _ = localGet b 0
+  let _ = localGet b handleId
+  let _ = localGet b 4
+  let _ = callFn b rt.hostSemaphoreAcquire
+  let _ = localTee b st
+  let _ = i32Const b 0
+  let _ = op b 71
+  let _ = ifEmpty b
+  let _ = localGet b 7
+  let _ = i32Const b 0
+  let _ = i32Store b 2 0
+  let _ = localGet b 7
+  let _ = i64Const b 0
+  let _ = i64Store b 3 8
+  let _ = localGet b unitArg
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  let _ = retOp b
+  let _ = endOp b
+
+  -- Call thunk(())
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 5
+  let _ = localGet b 6
+  let _ = i32Const b 1
+  let _ = localGet b unitArg
+  let _ = localGet b 7
+  let _ = callFn b rt.closCall
+  let _ = localSet b st
+
+  -- Unconditionally release permits
+  let _ = localGet b handleId
+  let _ = localGet b 4
+  let _ = callFn b rt.hostSemaphoreRelease
+
+  let _ = localGet b unitArg
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  defineFunc m rt.semaphoreWithPermits b
+
+-- ---- run_thunk(ctx, env, thunk_tag, thunk_val, out_ptr) -> i32 ----
+fn emitRunThunk : WasmMod -> WasmRt -> Unit
+fn emitRunThunk m rt =
+  let i32 = vtI32 ()
+  let b = newFuncBuf 5
+  let unitArg = addLocal b i32
+  let st = addLocal b i32
+
+  let _ = i32Const b 16
+  let _ = i32Const b 8
+  let _ = callFn b rt.allocRaw
+  let _ = localSet b unitArg
+  let _ = localGet b unitArg
+  let _ = i32Const b 0
+  let _ = i32Store b 2 0
+  let _ = localGet b unitArg
+  let _ = i64Const b 0
+  let _ = i64Store b 3 8
+
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = i32Const b 1
+  let _ = localGet b unitArg
+  let _ = localGet b 4
+  let _ = callFn b rt.closCall
+  let _ = localSet b st
+
+  let _ = localGet b unitArg
+  let _ = callFn b rt.freeRaw
+  let _ = localGet b st
+  defineFunc m rt.runThunk b
+
+-- ---- make_fiber_handle(js_fiber_id: i32) -> i32 ----
+fn emitMakeFiberHandle : WasmMod -> WasmRt -> Unit
+fn emitMakeFiberHandle m rt =
+  let b = newFuncBuf 1
+  let obj = addLocal b (vtI32 ())
+  let _ = i32Const b 24
+  let _ = i32Const b 8
+  let _ = i32Const b 9
+  let _ = i32Const b 0
+  let _ = callFn b rt.allocObj
+  let _ = localSet b obj
+  let _ = localGet b obj
+  let _ = localGet b 0
+  let _ = i32Store b 2 16
+  let _ = localGet b obj
+  defineFunc m rt.makeFiberHandle b
+
+-- ---- make_js_closure(js_cb_id: i32) -> i32 ----
+fn emitMakeJsClosure : WasmMod -> WasmRt -> Unit
+fn emitMakeJsClosure m rt =
+  let b = newFuncBuf 1
+  let _ = localGet b 0
+  let _ = i32Const b (-2147483648)
+  let _ = op b 114
+  let _ = i32Const b 0
+  let _ = i32Const b 0
+  let _ = callFn b rt.closNew
+  defineFunc m rt.makeJsClosure b
+
+-- ---- test_assert_eq(a_t, a_v, b_t, b_v) ----
+fn emitTestAssertEq : WasmMod -> WasmRt -> Unit
+fn emitTestAssertEq m rt =
+  let b = newFuncBuf 4
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = callFn b rt.valEq
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = i32Const b 0
+  let _ = localGet b 0
+  let _ = localGet b 1
+  let _ = localGet b 2
+  let _ = localGet b 3
+  let _ = callFn b rt.hostAssertFail
+  let _ = endOp b
+  defineFunc m rt.testAssertEq b
+
+-- ---- test_assert_true(cond: i32) ----
+fn emitTestAssertTrue : WasmMod -> WasmRt -> Unit
+fn emitTestAssertTrue m rt =
+  let b = newFuncBuf 1
+  let _ = localGet b 0
+  let _ = op b 69
+  let _ = ifEmpty b
+  let _ = i32Const b 1
+  let _ = i32Const b 0
+  let _ = i64Const b 0
+  let _ = i32Const b 0
+  let _ = i64Const b 0
+  let _ = callFn b rt.hostAssertFail
+  let _ = endOp b
+  defineFunc m rt.testAssertTrue b
