@@ -1,0 +1,380 @@
+-- Native platform implementations backed by @fs, @proc, @env, and in-memory state (@platform_native)
+
+fn classifyIoError : String -> @platform.PlatformErrorKind
+fn classifyIoError msg =
+  if @str.contains msg "No such file" || @str.contains msg "not found" || @str.contains msg "ENOENT" then
+    @platform.NotFound
+  else if @str.contains msg "Permission denied" || @str.contains msg "EACCES" then
+    @platform.PermissionDenied
+  else if @str.contains msg "File exists" || @str.contains msg "EEXIST" then
+    @platform.AlreadyExists
+  else
+    @platform.Other
+
+fn ioToPlatformError : String -> @platform.PlatformError
+fn ioToPlatformError msg =
+  @platform.PlatformError {
+    kind = classifyIoError msg,
+    message = msg
+  }
+
+fn nativeReadFile : String -> String ! [@platform.PlatformError] with { Fs }
+fn nativeReadFile path =
+  @fs.readFile path
+    |> catch
+      | IoError { message } -> raise (ioToPlatformError message)
+
+fn nativeWriteFile : String -> String -> Unit ! [@platform.PlatformError] with { Fs }
+fn nativeWriteFile path content =
+  @fs.writeFile path content
+    |> catch
+      | IoError { message } -> raise (ioToPlatformError message)
+
+fn nativeListDir : String -> Array String ! [@platform.PlatformError] with { Fs }
+fn nativeListDir path =
+  let entries =
+    @fs.listDir path
+      |> catch
+        | IoError { message } -> raise (ioToPlatformError message)
+  @array.fromList entries
+
+fn nativeMkdirAll : String -> Unit ! [@platform.PlatformError] with { Fs }
+fn nativeMkdirAll path =
+  @fs.mkdirAll path
+    |> catch
+      | IoError { message } -> raise (ioToPlatformError message)
+
+fn nativeRemove : String -> Unit ! [@platform.PlatformError] with { Proc }
+fn nativeRemove path =
+  if @str.len path == 0 || path == "/" then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "refusing to remove empty or root path: " ++ path
+    })
+  else
+    let code =
+      @proc.run "/bin/rm" ["-rf", "--", path]
+        |> catch
+          | IoError { message } -> raise (ioToPlatformError message)
+    if code != 0 then
+      raise (@platform.PlatformError {
+        kind = @platform.ExecutionFailed,
+        message = "rm failed with exit code " ++ @int.toString code
+      })
+    else
+      ()
+
+pub layer NativeFileSystem : @platform.FileSystem with { Fs, Proc } = {
+  readFile = \path -> nativeReadFile path,
+  writeFile = \path content -> nativeWriteFile path content,
+  exists = \path -> @fs.exists path,
+  isDir = \path -> @fs.isDir path,
+  listDir = \path -> nativeListDir path,
+  mkdirAll = \path -> nativeMkdirAll path,
+  remove = \path -> nativeRemove path
+}
+
+fn nativeRun : String -> Array String -> Int ! [@platform.PlatformError] with { Proc }
+fn nativeRun cmd args =
+  @proc.run cmd (@array.toList args)
+    |> catch
+      | IoError { message } ->
+        raise (@platform.PlatformError {
+          kind = @platform.ExecutionFailed,
+          message = message
+        })
+
+fn nativeCapture : String -> Array String -> @platform.CommandOutput ! [@platform.PlatformError] with { Proc }
+fn nativeCapture cmd args =
+  let (exitCode, stdout, stderr) =
+    @proc.capture cmd (@array.toList args)
+      |> catch
+        | IoError { message } ->
+          raise (@platform.PlatformError {
+            kind = @platform.ExecutionFailed,
+            message = message
+          })
+  @platform.CommandOutput {
+    exitCode = exitCode,
+    stdout = stdout,
+    stderr = stderr
+  }
+
+pub layer NativeCommandExecutor : @platform.CommandExecutor with { Proc } = {
+  run = \cmd args -> nativeRun cmd args,
+  capture = \cmd args -> nativeCapture cmd args
+}
+
+fn acquireMemoryKv : Unit -> (Semaphore, MutableMap String String)
+fn acquireMemoryKv () =
+  (@semaphore.make 1, @mutableMap.new ())
+
+fn releaseMemoryKv : (Semaphore, MutableMap String String) -> Unit
+fn releaseMemoryKv state =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.clear store)
+
+fn memoryKvGet : (Semaphore, MutableMap String String) -> String -> Option String ! [@platform.PlatformError]
+fn memoryKvGet state key =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.getOpt store key)
+
+fn memoryKvSet : (Semaphore, MutableMap String String) -> String -> String -> Unit ! [@platform.PlatformError]
+fn memoryKvSet state key value =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.set store key value)
+
+fn memoryKvRemove : (Semaphore, MutableMap String String) -> String -> Unit ! [@platform.PlatformError]
+fn memoryKvRemove state key =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.remove store key)
+
+fn memoryKvHas : (Semaphore, MutableMap String String) -> String -> Bool ! [@platform.PlatformError]
+fn memoryKvHas state key =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.has store key)
+
+fn memoryKvKeys : (Semaphore, MutableMap String String) -> Array String ! [@platform.PlatformError]
+fn memoryKvKeys state =
+  let (sem, store) = state
+  let ks = @semaphore.withPermits sem 1 (\() -> @mutableMap.keys store)
+  @array.fromList ks
+
+pub scoped layer MemoryKeyValueStore : @platform.KeyValueStore = {
+  acquire = acquireMemoryKv (),
+  release = \state -> releaseMemoryKv state,
+  make = \state -> {
+    get = \key -> memoryKvGet state key,
+    set = \key value -> memoryKvSet state key value,
+    remove = \key -> memoryKvRemove state key,
+    has = \key -> memoryKvHas state key,
+    keys = \_ -> memoryKvKeys state
+  }
+}
+
+fn hexDigit : Int -> String
+fn hexDigit d =
+  @str.slice "0123456789abcdef" d (d + 1)
+
+fn hexEncodeLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn hexEncodeLoop s i n buf =
+  if i >= n then
+    ()
+  else
+    let b = @str.byteAt s i
+    let _ = @mutableBuffer.pushStr buf (hexDigit (b / 16))
+    let _ = @mutableBuffer.pushStr buf (hexDigit (b % 16))
+    hexEncodeLoop s (i + 1) n buf
+
+fn hexEncode : String -> String
+fn hexEncode s =
+  let buf = @mutableBuffer.new ()
+  let _ = hexEncodeLoop s 0 (@str.len s) buf
+  let out = @mutableBuffer.toString buf
+  let _ = @mutableBuffer.clear buf
+  out
+
+fn hexValue : Int -> Int
+fn hexValue c =
+  if c >= 48 && c <= 57 then
+    c - 48
+  else if c >= 97 && c <= 102 then
+    c - 87
+  else if c >= 65 && c <= 70 then
+    c - 55
+  else
+    -1
+
+fn hexDecodeLoop : String -> Int -> Int -> MutableBuffer -> Bool
+fn hexDecodeLoop s i n buf =
+  if i >= n then
+    true
+  else
+    let hi = hexValue (@str.byteAt s i)
+    let lo = hexValue (@str.byteAt s (i + 1))
+    if hi < 0 || lo < 0 then
+      false
+    else
+      let _ = @mutableBuffer.pushByte buf (hi * 16 + lo)
+      hexDecodeLoop s (i + 2) n buf
+
+fn hexDecode : String -> Option String
+fn hexDecode s =
+  let n = @str.len s
+  if n % 2 != 0 then
+    None
+  else
+    let buf = @mutableBuffer.new ()
+    let ok = hexDecodeLoop s 0 n buf
+    if ok then
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      Some out
+    else
+      let _ = @mutableBuffer.clear buf
+      None
+
+fn fileKvKeyPath : String -> String -> String
+fn fileKvKeyPath dir key =
+  @platform.pathJoin dir (hexEncode key ++ ".kv")
+
+pub fn fileKvGet : String -> String -> Option String ! [@platform.PlatformError] with { Fs }
+pub fn fileKvGet dir key =
+  let p = fileKvKeyPath dir key
+  if not (@fs.exists p) then
+    None
+  else
+    Some (nativeReadFile p)
+
+pub fn fileKvSet : String -> String -> String -> Unit ! [@platform.PlatformError] with { Fs }
+pub fn fileKvSet dir key value =
+  let _ = nativeMkdirAll dir
+  nativeWriteFile (fileKvKeyPath dir key) value
+
+pub fn fileKvRemove : String -> String -> Unit ! [@platform.PlatformError] with { Fs, Proc }
+pub fn fileKvRemove dir key =
+  let p = fileKvKeyPath dir key
+  if @fs.exists p then
+    nativeRemove p
+  else
+    ()
+
+pub fn fileKvHas : String -> String -> Bool ! [@platform.PlatformError] with { Fs }
+pub fn fileKvHas dir key =
+  @fs.exists (fileKvKeyPath dir key)
+
+fn collectFileKvKeys : List String -> Int -> Int -> MutableArray String -> Unit
+fn collectFileKvKeys entries i n out =
+  if i >= n then
+    ()
+  else
+    let name = @list.get entries i
+    let _ =
+      if @str.endsWith name ".kv" then
+        let hexPart = @str.slice name 0 (@str.len name - 3)
+        match hexDecode hexPart with
+          | Some k -> @mutableArray.push out k
+          | None -> ()
+      else
+        ()
+    collectFileKvKeys entries (i + 1) n out
+
+pub fn fileKvKeys : String -> Array String ! [@platform.PlatformError] with { Fs }
+pub fn fileKvKeys dir =
+  if not (@fs.exists dir) then
+    @array.empty ()
+  else
+    let entries =
+      @fs.listDir dir
+        |> catch
+          | IoError { message } -> raise (ioToPlatformError message)
+    let out = @mutableArray.new ()
+    let _ = collectFileKvKeys entries 0 (@list.len entries) out
+    let arr = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    arr
+
+pub scoped layer FileKeyValueStore : @platform.KeyValueStore with { Fs, Env, Proc } = {
+  acquire = @env.getOr "TKY_KV_DIR" "/tmp/tky-kv-store",
+  release = \_ -> (),
+  make = \dir -> {
+    get = \key -> fileKvGet dir key,
+    set = \key value -> fileKvSet dir key value,
+    remove = \key -> fileKvRemove dir key,
+    has = \key -> fileKvHas dir key,
+    keys = \_ -> fileKvKeys dir
+  }
+}
+
+fn nativeHttpSend : @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError]
+fn nativeHttpSend req =
+  let @platform.HttpRequest { headers = _headers, body = _body, method = _method, url = _url } = req
+  raise (@platform.HttpError {
+    kind = @platform.HttpUnsupported,
+    status = 0,
+    message = "NativeHttpClient: raw TLS/HTTP transport is not yet linked into libtky_rt; use MockHttpClient for tests"
+  })
+
+pub layer NativeHttpClient : @platform.HttpClient = {
+  send = \req -> nativeHttpSend req
+}
+
+pub type MockHttpRegistry =
+  | MockHttpRegistry Semaphore (MutableMap String @platform.HttpResponse)
+
+pub fn makeMockHttp : Unit -> MockHttpRegistry
+pub fn makeMockHttp () =
+  MockHttpRegistry (@semaphore.make 1) (@mutableMap.new ())
+
+fn clearMockHttp : MockHttpRegistry -> Unit
+fn clearMockHttp reg =
+  match reg with
+    | MockHttpRegistry sem routes ->
+      @semaphore.withPermits sem 1 (\() -> @mutableMap.clear routes)
+
+pub fn mockRegister : MockHttpRegistry -> String -> String -> @platform.HttpResponse -> Unit
+pub fn mockRegister reg method url resp =
+  match reg with
+    | MockHttpRegistry sem routes ->
+      let key = method ++ " " ++ url
+      @semaphore.withPermits sem 1 (\() -> @mutableMap.set routes key resp)
+
+fn mockDefaultResponse : String -> String -> String -> @platform.HttpResponse ! [@platform.HttpError]
+fn mockDefaultResponse method url body =
+  if url == "https://mock.local/fail" then
+    raise (@platform.HttpError {
+      kind = @platform.ConnectionFailed,
+      status = 0,
+      message = "mock connection failed"
+    })
+  else if method == "GET" && url == "https://mock.local/health" then
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = "ok",
+      status = 200
+    }
+  else if method == "POST" && url == "https://mock.local/echo" then
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = body,
+      status = 200
+    }
+  else if method == "GET" && url == "https://mock.local/not-found" then
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = "not found",
+      status = 404
+    }
+  else
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = method ++ " " ++ url,
+      status = 200
+    }
+
+pub fn mockSend : MockHttpRegistry -> @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError]
+pub fn mockSend reg req =
+  let @platform.HttpRequest { headers = _headers, body, method, url } = req
+  let key = method ++ " " ++ url
+  let found =
+    match reg with
+      | MockHttpRegistry sem routes ->
+        @semaphore.withPermits sem 1 (\() -> @mutableMap.getOpt routes key)
+  match found with
+    | Some resp -> resp
+    | None -> mockDefaultResponse method url body
+
+pub scoped layer MockHttpClient : @platform.HttpClient = {
+  acquire = makeMockHttp (),
+  release = \reg -> clearMockHttp reg,
+  make = \reg -> {
+    send = \req -> mockSend reg req
+  }
+}
+
+pub fn nativeLayer u =
+  let () = u
+  NativeFileSystem
+    |> Layer.provideMerge NativeCommandExecutor
+    |> Layer.provideMerge MemoryKeyValueStore
+    |> Layer.provideMerge MockHttpClient

@@ -1,0 +1,138 @@
+-- Pure Tsukuyomi bounded TTL coalescing cache (@cache)
+
+type CacheEntry v e =
+  | EntryReady v Int Int
+  | EntryInFlight (Deferred (Result v e))
+
+type LookupAction v e =
+  | ActHit v
+  | ActWait (Deferred (Result v e))
+  | ActLoad (Deferred (Result v e))
+
+pub type Cache k v e =
+  | Cache Int Int Semaphore (MutableMap k (CacheEntry v e)) Ref (k -> Result v e)
+
+fn purgeExpired : MutableMap k (CacheEntry v e) -> List k -> Int -> Int -> Int -> Unit
+fn purgeExpired entries ks i n now =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let _ =
+      match @mutableMap.getOpt entries k with
+        | Some entry ->
+          match entry with
+            | EntryReady _ exp _ ->
+              if now >= exp then @mutableMap.remove entries k else ()
+            | EntryInFlight _ -> ()
+        | None -> ()
+    purgeExpired entries ks (i + 1) n now
+
+fn findEvictKey : MutableMap k (CacheEntry v e) -> k -> List k -> Int -> Int -> Option k -> Int -> Option k
+fn findEvictKey entries skipKey ks i n bestKey bestSeq =
+  if i >= n then
+    bestKey
+  else
+    let k = @list.get ks i
+    if k == skipKey then
+      findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+    else
+      match @mutableMap.getOpt entries k with
+        | Some entry ->
+          match entry with
+            | EntryReady _ _ seq ->
+              match bestKey with
+                | None ->
+                  findEvictKey entries skipKey ks (i + 1) n (Some k) seq
+                | Some _ ->
+                  if seq < bestSeq then
+                    findEvictKey entries skipKey ks (i + 1) n (Some k) seq
+                  else
+                    findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+            | EntryInFlight _ ->
+              findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+        | None ->
+          findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+
+fn evictToFit : MutableMap k (CacheEntry v e) -> k -> Int -> Unit
+fn evictToFit entries key cap =
+  let projected = if @mutableMap.has entries key then @mutableMap.len entries else @mutableMap.len entries + 1
+  if projected > cap then
+    let remKeys = @mutableMap.keys entries
+    match findEvictKey entries key remKeys 0 (@list.len remKeys) None 0 with
+      | Some victim ->
+        let _ = @mutableMap.remove entries victim
+        evictToFit entries key cap
+      | None -> ()
+  else
+    ()
+
+pub fn make : Int -> @duration.Duration -> (k -> Result v e) -> Cache k v e
+pub fn make capacity ttl loader =
+  let cap = if capacity < 1 then 1 else capacity
+  let rawTtl = @duration.toMillis ttl
+  let ttlMs = if rawTtl < 0 then 0 else rawTtl
+  Cache cap ttlMs (@semaphore.make 1) (@mutableMap.new ()) (@ref.new 0) loader
+
+pub fn get : Cache k v e -> k -> Result v e ! Never with { Clock }
+pub fn get cache key =
+  match cache with
+    | Cache cap ttlMs mu entries seqRef loader ->
+      let action =
+        @semaphore.withPermits mu 1 (\() ->
+          let now = @clock.nowMs ()
+          match @mutableMap.getOpt entries key with
+            | Some entry ->
+              match entry with
+                | EntryReady val exp _ ->
+                  if now < exp then
+                    let nextSeq = @ref.inc seqRef
+                    let _ = @mutableMap.set entries key (EntryReady val exp nextSeq)
+                    ActHit val
+                  else
+                    let d = @deferred.make ()
+                    let _ = @mutableMap.set entries key (EntryInFlight d)
+                    ActLoad d
+                | EntryInFlight d ->
+                  ActWait d
+            | None ->
+              let d = @deferred.make ()
+              let _ = @mutableMap.set entries key (EntryInFlight d)
+              ActLoad d)
+      match action with
+        | ActHit val -> Ok val
+        | ActWait d -> @deferred.await d
+        | ActLoad d ->
+          let res = loader key
+          let _ =
+            @semaphore.withPermits mu 1 (\() ->
+              match res with
+                | Ok val ->
+                  let now2 = @clock.nowMs ()
+                  let allKeys = @mutableMap.keys entries
+                  let _ = purgeExpired entries allKeys 0 (@list.len allKeys) now2
+                  let _ = evictToFit entries key cap
+                  let seq = @ref.inc seqRef
+                  @mutableMap.set entries key (EntryReady val (now2 + ttlMs) seq)
+                | Err _ ->
+                  @mutableMap.remove entries key)
+          let _ = @deferred.succeed d res
+          res
+
+pub fn invalidate : Cache k v e -> k -> Unit
+pub fn invalidate cache key =
+  match cache with
+    | Cache _ _ mu entries _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @mutableMap.remove entries key)
+
+pub fn invalidateAll : Cache k v e -> Unit
+pub fn invalidateAll cache =
+  match cache with
+    | Cache _ _ mu entries _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @mutableMap.clear entries)
+
+pub fn size : Cache k v e -> Int
+pub fn size cache =
+  match cache with
+    | Cache _ _ mu entries _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @mutableMap.len entries)

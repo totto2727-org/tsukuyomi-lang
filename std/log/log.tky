@@ -1,0 +1,223 @@
+-- Pure Tsukuyomi structured logging and span context (@log)
+
+pub(all) type LogLevel =
+  | Debug
+  | Info
+  | Warn
+  | Error
+
+pub(all) record LogRecord {
+  level : LogLevel,
+  message : String,
+  span : String,
+  fields : Map String String
+}
+
+pub capability Logger {
+  log : LogRecord -> Unit ! Never,
+  pushSpan : String -> Int ! Never,
+  popSpan : Int -> Unit ! Never,
+  currentSpan : Unit -> String ! Never,
+  records : Unit -> Array LogRecord ! Never
+}
+
+pub fn levelToString : LogLevel -> String
+pub fn levelToString level =
+  match level with
+    | Debug -> "DEBUG"
+    | Info -> "INFO"
+    | Warn -> "WARN"
+    | Error -> "ERROR"
+
+fn appendFields : Map String String -> List String -> Int -> Int -> MutableBuffer -> Unit
+fn appendFields fields ks i n buf =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let v = @map.getOr fields k ""
+    let _ = @mutableBuffer.pushStr buf " "
+    let _ = @mutableBuffer.pushStr buf k
+    let _ = @mutableBuffer.pushStr buf "="
+    let _ = @mutableBuffer.pushStr buf v
+    appendFields fields ks (i + 1) n buf
+
+pub fn formatRecord : LogRecord -> String
+pub fn formatRecord rec =
+  let LogRecord { level, message, span, fields } = rec
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf "["
+  let _ = @mutableBuffer.pushStr buf (levelToString level)
+  let _ = @mutableBuffer.pushStr buf "] "
+  let _ =
+    if @str.len span > 0 then
+      let _ = @mutableBuffer.pushStr buf "["
+      let _ = @mutableBuffer.pushStr buf span
+      let _ = @mutableBuffer.pushStr buf "] "
+      ()
+    else
+      ()
+  let _ = @mutableBuffer.pushStr buf message
+  let ks = @map.keys fields
+  let _ = appendFields fields ks 0 (@list.len ks) buf
+  @mutableBuffer.toString buf
+
+fn joinSpanEntries : MutableArray (Int, String) -> Int -> Int -> MutableBuffer -> String
+fn joinSpanEntries spans i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let (_, name) = @mutableArray.get spans i
+    let _ =
+      if @str.len name > 0 then
+        let _ = if @mutableBuffer.len buf > 0 then @mutableBuffer.pushStr buf "/" else ()
+        @mutableBuffer.pushStr buf name
+      else
+        ()
+    joinSpanEntries spans (i + 1) n buf
+
+fn copySpanEntriesExcept : MutableArray (Int, String) -> Int -> Int -> Int -> MutableArray (Int, String) -> Unit
+fn copySpanEntriesExcept src i n targetId dst =
+  if i >= n then
+    ()
+  else
+    let (entryId, name) = @mutableArray.get src i
+    let _ = if entryId != targetId then @mutableArray.push dst (entryId, name) else ()
+    copySpanEntriesExcept src (i + 1) n targetId dst
+
+fn copyAllSpanEntries : MutableArray (Int, String) -> Int -> Int -> MutableArray (Int, String) -> Unit
+fn copyAllSpanEntries src i n dst =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    copyAllSpanEntries src (i + 1) n dst
+
+fn popSpanEntry : MutableArray (Int, String) -> Int -> Unit
+fn popSpanEntry spans targetId =
+  let kept : MutableArray (Int, String) = @mutableArray.new ()
+  let _ = copySpanEntriesExcept spans 0 (@mutableArray.len spans) targetId kept
+  let _ = @mutableArray.clear spans
+  let _ = copyAllSpanEntries kept 0 (@mutableArray.len kept) spans
+  @mutableArray.clear kept
+
+fn enrichRecord : LogRecord -> MutableArray (Int, String) -> LogRecord
+fn enrichRecord rec spans =
+  let LogRecord { level, message, span, fields } = rec
+  let resolvedSpan =
+    if @str.len span > 0 then
+      span
+    else
+      joinSpanEntries spans 0 (@mutableArray.len spans) (@mutableBuffer.new ())
+  LogRecord { level = level, message = message, span = resolvedSpan, fields = fields }
+
+pub scoped layer ConsoleLayer : Logger with { Io } = {
+  acquire = (
+    let sem = @semaphore.make 1
+    let spans : MutableArray (Int, String) = @mutableArray.new ()
+    let nextId = @ref.new 0
+    (sem, spans, nextId)
+  ),
+  release = \state -> (
+    let (sem, spans, _) = state
+    @semaphore.withPermits sem 1 (\() -> @mutableArray.clear spans)
+  ),
+  make = \state -> (
+    let (sem, spans, nextId) = state
+    {
+      log = \rec -> (
+        let enriched = @semaphore.withPermits sem 1 (\() -> enrichRecord rec spans)
+        @io.println (formatRecord enriched)
+      ),
+      pushSpan = \name ->
+        @semaphore.withPermits sem 1 (\() -> (
+          let id = @ref.inc nextId
+          let _ = @mutableArray.push spans (id, name)
+          id
+        )),
+      popSpan = \id ->
+        @semaphore.withPermits sem 1 (\() -> popSpanEntry spans id),
+      currentSpan = \_ ->
+        @semaphore.withPermits sem 1 (\() -> joinSpanEntries spans 0 (@mutableArray.len spans) (@mutableBuffer.new ())),
+      records = \_ -> @array.empty ()
+    }
+  )
+}
+
+pub scoped layer MemoryLayer : Logger = {
+  acquire = (
+    let sem = @semaphore.make 1
+    let recs : MutableArray LogRecord = @mutableArray.new ()
+    let spans : MutableArray (Int, String) = @mutableArray.new ()
+    let nextId = @ref.new 0
+    (sem, recs, spans, nextId)
+  ),
+  release = \state -> (
+    let (sem, recs, spans, _) = state
+    @semaphore.withPermits sem 1 (\() -> (
+      let _ = @mutableArray.clear recs
+      @mutableArray.clear spans
+    ))
+  ),
+  make = \state -> (
+    let (sem, recs, spans, nextId) = state
+    {
+      log = \rec ->
+        @semaphore.withPermits sem 1 (\() -> (
+          let enriched = enrichRecord rec spans
+          @mutableArray.push recs enriched
+        )),
+      pushSpan = \name ->
+        @semaphore.withPermits sem 1 (\() -> (
+          let id = @ref.inc nextId
+          let _ = @mutableArray.push spans (id, name)
+          id
+        )),
+      popSpan = \id ->
+        @semaphore.withPermits sem 1 (\() -> popSpanEntry spans id),
+      currentSpan = \_ ->
+        @semaphore.withPermits sem 1 (\() -> joinSpanEntries spans 0 (@mutableArray.len spans) (@mutableBuffer.new ())),
+      records = \_ ->
+        @semaphore.withPermits sem 1 (\() -> @mutableArray.toArray recs)
+    }
+  )
+}
+
+pub fn layerConsole u =
+  let () = u
+  ConsoleLayer
+
+pub fn layerMemory u =
+  let () = u
+  MemoryLayer
+
+pub fn log : LogLevel -> String -> Map String String -> Unit ! Never with { Logger }
+pub fn log level message fields =
+  Logger.log (LogRecord { level = level, message = message, span = "", fields = fields })
+
+pub fn debug : String -> Map String String -> Unit ! Never with { Logger }
+pub fn debug message fields =
+  log Debug message fields
+
+pub fn info : String -> Map String String -> Unit ! Never with { Logger }
+pub fn info message fields =
+  log Info message fields
+
+pub fn warn : String -> Map String String -> Unit ! Never with { Logger }
+pub fn warn message fields =
+  log Warn message fields
+
+pub fn logError : String -> Map String String -> Unit ! Never with { Logger }
+pub fn logError message fields =
+  log Error message fields
+
+pub fn withSpan : String -> (Unit -> a ! Never with { Logger }) -> a ! Never with { Logger }
+pub fn withSpan name body =
+  @scope.acquireRelease
+    (\() -> Logger.pushSpan name)
+    (\id -> Logger.popSpan id)
+    (\_ -> body ())
+
+pub fn captured : Unit -> Array LogRecord ! Never with { Logger }
+pub fn captured () =
+  Logger.records ()

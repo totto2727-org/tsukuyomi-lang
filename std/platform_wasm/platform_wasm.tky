@@ -1,0 +1,329 @@
+-- In-memory virtual platform implementations with zero OS syscalls (@platform_wasm)
+
+fn toVfsPath : String -> String
+fn toVfsPath path =
+  if @platform.pathIsAbsolute path then
+    @platform.pathNormalize path
+  else
+    @platform.pathJoin "/" path
+
+fn findFirstSlash : String -> Int -> Int -> Int
+fn findFirstSlash s i n =
+  if i >= n then
+    -1
+  else if @str.byteAt s i == 47 then
+    i
+  else
+    findFirstSlash s (i + 1) n
+
+fn firstSegment : String -> String
+fn firstSegment rest =
+  let idx = findFirstSlash rest 0 (@str.len rest)
+  if idx < 0 then
+    rest
+  else
+    @str.slice rest 0 idx
+
+fn ensureDirRecursive : MutableMap String String -> MutableSet String -> String -> Bool
+fn ensureDirRecursive files dirs norm =
+  if @mutableMap.has files norm then
+    false
+  else if @mutableSet.has dirs norm then
+    true
+  else
+    let parent = @platform.pathDirname norm
+    let ok = if parent != norm then ensureDirRecursive files dirs parent else true
+    if ok then
+      let _ = @mutableSet.add dirs norm
+      true
+    else
+      false
+
+fn collectDirectChildren : List String -> Int -> Int -> String -> String -> Int -> MutableSet String -> Unit
+fn collectDirectChildren items i n selfDir prefix plen out =
+  if i >= n then
+    ()
+  else
+    let item = @list.get items i
+    let _ =
+      if item != selfDir && @str.startsWith item prefix then
+        let rest = @str.slice item plen (@str.len item)
+        if @str.len rest > 0 then
+          @mutableSet.add out (firstSegment rest)
+        else
+          ()
+      else
+        ()
+    collectDirectChildren items (i + 1) n selfDir prefix plen out
+
+fn removeFilesWithPrefix : List String -> Int -> Int -> String -> MutableMap String String -> Unit
+fn removeFilesWithPrefix keys i n prefix files =
+  if i >= n then
+    ()
+  else
+    let k = @list.get keys i
+    let _ = if @str.startsWith k prefix then @mutableMap.remove files k else ()
+    removeFilesWithPrefix keys (i + 1) n prefix files
+
+fn removeDirsWithPrefix : List String -> Int -> Int -> String -> MutableSet String -> Unit
+fn removeDirsWithPrefix allDirs i n prefix dirs =
+  if i >= n then
+    ()
+  else
+    let d = @list.get allDirs i
+    let _ = if @str.startsWith d prefix then @mutableSet.remove dirs d else ()
+    removeDirsWithPrefix allDirs (i + 1) n prefix dirs
+
+fn acquireWasmFs : Unit -> (Semaphore, MutableMap String String, MutableSet String)
+fn acquireWasmFs () =
+  let dirs = @mutableSet.new ()
+  let _ = @mutableSet.add dirs "/"
+  (@semaphore.make 1, @mutableMap.new (), dirs)
+
+fn releaseWasmFs : (Semaphore, MutableMap String String, MutableSet String) -> Unit
+fn releaseWasmFs state =
+  let (sem, files, dirs) = state
+  @semaphore.withPermits sem 1 (\() ->
+    let _ = @mutableMap.clear files
+    @mutableSet.clear dirs)
+
+fn wasmReadFile : (Semaphore, MutableMap String String, MutableSet String) -> String -> String ! [@platform.PlatformError]
+fn wasmReadFile state path =
+  let (sem, files, _dirs) = state
+  let norm = toVfsPath path
+  let found = @semaphore.withPermits sem 1 (\() -> @mutableMap.getOpt files norm)
+  match found with
+    | Some content -> content
+    | None ->
+      raise (@platform.PlatformError {
+        kind = @platform.NotFound,
+        message = "file not found: " ++ norm
+      })
+
+fn wasmWriteFile : (Semaphore, MutableMap String String, MutableSet String) -> String -> String -> Unit ! [@platform.PlatformError]
+fn wasmWriteFile state path content =
+  let (sem, files, dirs) = state
+  let norm = toVfsPath path
+  let status =
+    @semaphore.withPermits sem 1 (\() ->
+      if norm == "/" || @mutableSet.has dirs norm then
+        1
+      else
+        let parent = @platform.pathDirname norm
+        let ok = if parent != norm then ensureDirRecursive files dirs parent else true
+        if not ok then
+          2
+        else
+          let _ = @mutableMap.set files norm content
+          0)
+  if status == 1 then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "cannot write to directory: " ++ norm
+    })
+  else if status == 2 then
+    raise (@platform.PlatformError {
+      kind = @platform.AlreadyExists,
+      message = "parent path is a file: " ++ norm
+    })
+  else
+    ()
+
+fn wasmExists : (Semaphore, MutableMap String String, MutableSet String) -> String -> Bool
+fn wasmExists state path =
+  let (sem, files, dirs) = state
+  let norm = toVfsPath path
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.has files norm || @mutableSet.has dirs norm)
+
+fn wasmIsDir : (Semaphore, MutableMap String String, MutableSet String) -> String -> Bool
+fn wasmIsDir state path =
+  let (sem, _files, dirs) = state
+  let norm = toVfsPath path
+  @semaphore.withPermits sem 1 (\() -> @mutableSet.has dirs norm)
+
+fn wasmListDir : (Semaphore, MutableMap String String, MutableSet String) -> String -> Array String ! [@platform.PlatformError]
+fn wasmListDir state path =
+  let (sem, files, dirs) = state
+  let norm = toVfsPath path
+  let (status, result) =
+    @semaphore.withPermits sem 1 (\() ->
+      if not (@mutableSet.has dirs norm) then
+        if @mutableMap.has files norm then
+          (2, @array.empty ())
+        else
+          (1, @array.empty ())
+      else
+        let prefix = if norm == "/" then "/" else norm ++ "/"
+        let plen = @str.len prefix
+        let children = @mutableSet.new ()
+        let fkeys = @mutableMap.keys files
+        let _ = collectDirectChildren fkeys 0 (@list.len fkeys) norm prefix plen children
+        let dlist = @mutableSet.toList dirs
+        let _ = collectDirectChildren dlist 0 (@list.len dlist) norm prefix plen children
+        let arr = @array.fromList (@mutableSet.toList children)
+        let _ = @mutableSet.clear children
+        (0, arr))
+  if status == 1 then
+    raise (@platform.PlatformError {
+      kind = @platform.NotFound,
+      message = "directory not found: " ++ norm
+    })
+  else if status == 2 then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "not a directory: " ++ norm
+    })
+  else
+    result
+
+fn wasmMkdirAll : (Semaphore, MutableMap String String, MutableSet String) -> String -> Unit ! [@platform.PlatformError]
+fn wasmMkdirAll state path =
+  let (sem, files, dirs) = state
+  let norm = toVfsPath path
+  let ok = @semaphore.withPermits sem 1 (\() -> ensureDirRecursive files dirs norm)
+  if not ok then
+    raise (@platform.PlatformError {
+      kind = @platform.AlreadyExists,
+      message = "path or ancestor is already a file: " ++ norm
+    })
+  else
+    ()
+
+fn wasmRemove : (Semaphore, MutableMap String String, MutableSet String) -> String -> Unit ! [@platform.PlatformError]
+fn wasmRemove state path =
+  let (sem, files, dirs) = state
+  let norm = toVfsPath path
+  if norm == "/" then
+    raise (@platform.PlatformError {
+      kind = @platform.InvalidInput,
+      message = "cannot remove root directory"
+    })
+  else
+    @semaphore.withPermits sem 1 (\() ->
+      if @mutableMap.has files norm then
+        @mutableMap.remove files norm
+      else if @mutableSet.has dirs norm then
+        let _ = @mutableSet.remove dirs norm
+        let prefix = norm ++ "/"
+        let fkeys = @mutableMap.keys files
+        let _ = removeFilesWithPrefix fkeys 0 (@list.len fkeys) prefix files
+        let dlist = @mutableSet.toList dirs
+        removeDirsWithPrefix dlist 0 (@list.len dlist) prefix dirs
+      else
+        ())
+
+pub scoped layer WasmFileSystem : @platform.FileSystem = {
+  acquire = acquireWasmFs (),
+  release = \state -> releaseWasmFs state,
+  make = \state -> {
+    readFile = \path -> wasmReadFile state path,
+    writeFile = \path content -> wasmWriteFile state path content,
+    exists = \path -> wasmExists state path,
+    isDir = \path -> wasmIsDir state path,
+    listDir = \path -> wasmListDir state path,
+    mkdirAll = \path -> wasmMkdirAll state path,
+    remove = \path -> wasmRemove state path
+  }
+}
+
+fn acquireWasmKv : Unit -> (Semaphore, MutableMap String String)
+fn acquireWasmKv () =
+  (@semaphore.make 1, @mutableMap.new ())
+
+fn releaseWasmKv : (Semaphore, MutableMap String String) -> Unit
+fn releaseWasmKv state =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.clear store)
+
+fn wasmKvGet : (Semaphore, MutableMap String String) -> String -> Option String ! [@platform.PlatformError]
+fn wasmKvGet state key =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.getOpt store key)
+
+fn wasmKvSet : (Semaphore, MutableMap String String) -> String -> String -> Unit ! [@platform.PlatformError]
+fn wasmKvSet state key value =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.set store key value)
+
+fn wasmKvRemove : (Semaphore, MutableMap String String) -> String -> Unit ! [@platform.PlatformError]
+fn wasmKvRemove state key =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.remove store key)
+
+fn wasmKvHas : (Semaphore, MutableMap String String) -> String -> Bool ! [@platform.PlatformError]
+fn wasmKvHas state key =
+  let (sem, store) = state
+  @semaphore.withPermits sem 1 (\() -> @mutableMap.has store key)
+
+fn wasmKvKeys : (Semaphore, MutableMap String String) -> Array String ! [@platform.PlatformError]
+fn wasmKvKeys state =
+  let (sem, store) = state
+  let ks = @semaphore.withPermits sem 1 (\() -> @mutableMap.keys store)
+  @array.fromList ks
+
+pub scoped layer WasmKeyValueStore : @platform.KeyValueStore = {
+  acquire = acquireWasmKv (),
+  release = \state -> releaseWasmKv state,
+  make = \state -> {
+    get = \key -> wasmKvGet state key,
+    set = \key value -> wasmKvSet state key value,
+    remove = \key -> wasmKvRemove state key,
+    has = \key -> wasmKvHas state key,
+    keys = \_ -> wasmKvKeys state
+  }
+}
+
+fn wasmCommandUnsupported : String -> Never ! [@platform.PlatformError]
+fn wasmCommandUnsupported _cmd =
+  raise (@platform.PlatformError {
+    kind = @platform.Unsupported,
+    message = "CommandExecutor is not available in Wasm target"
+  })
+
+pub layer WasmCommandExecutor : @platform.CommandExecutor = {
+  run = \cmd _args -> wasmCommandUnsupported cmd,
+  capture = \cmd _args -> wasmCommandUnsupported cmd
+}
+
+fn wasmHttpSend : @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError]
+fn wasmHttpSend req =
+  let @platform.HttpRequest { headers = _headers, body, method, url } = req
+  if url == "https://wasm.local/error" then
+    raise (@platform.HttpError {
+      kind = @platform.ConnectionFailed,
+      status = 0,
+      message = "simulated wasm network error"
+    })
+  else if method == "GET" && url == "https://wasm.local/ping" then
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = "pong",
+      status = 200
+    }
+  else if method == "POST" && url == "https://wasm.local/echo" then
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = body,
+      status = 200
+    }
+  else
+    raise (@platform.HttpError {
+      kind = @platform.HttpUnsupported,
+      status = 0,
+      message = "WasmHttpClient: live fetch adapter not bound for URL " ++ url
+    })
+
+pub scoped layer WasmHttpClient : @platform.HttpClient = {
+  acquire = (),
+  release = \_ -> (),
+  make = \_ -> {
+    send = \req -> wasmHttpSend req
+  }
+}
+
+pub fn wasmLayer u =
+  let () = u
+  WasmFileSystem
+    |> Layer.provideMerge WasmKeyValueStore
+    |> Layer.provideMerge WasmCommandExecutor
+    |> Layer.provideMerge WasmHttpClient
