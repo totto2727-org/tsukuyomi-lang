@@ -80,9 +80,23 @@ pub fn cmd_run(dir: &Path, args: &[String]) -> Result<i32, String> {
 pub fn cmd_run_wasm(dir: &Path, args: &[String]) -> Result<i32, String> {
     let out = cmd_build_wasm(dir)?;
     let node = find_node_bin();
-    let status = Command::new(&node)
-        .arg(&out.mjs_path)
-        .args(args)
+    let mut cmd = Command::new(&node);
+    cmd.arg(&out.mjs_path).args(args);
+    if let Some(repo_node_modules) = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("node_modules"))
+        .filter(|p| p.is_dir())
+    {
+        let node_path = match std::env::var("NODE_PATH") {
+            Ok(existing) if !existing.is_empty() => {
+                format!("{}:{}", existing, repo_node_modules.display())
+            }
+            _ => repo_node_modules.display().to_string(),
+        };
+        cmd.env("NODE_PATH", node_path);
+    }
+    let status = cmd
         .status()
         .map_err(|e| format!("failed to run {} {}: {}", node.display(), out.mjs_path.display(), e))?;
     Ok(status.code().unwrap_or(1))
