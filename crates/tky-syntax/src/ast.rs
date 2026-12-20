@@ -87,12 +87,15 @@ pub struct FlowInvariant {
 pub enum ForeignAbi {
     C,
     Rust,
+    Ts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignFnDecl {
     pub vis: Visibility,
     pub abi: ForeignAbi,
+    /// Relative module path for `foreign ts "./mod.ts" "exportName"` (None for `c`/`rust`).
+    pub module_path: Option<String>,
     pub symbol: String,
     pub name: String,
     pub ty: TypeExpr,

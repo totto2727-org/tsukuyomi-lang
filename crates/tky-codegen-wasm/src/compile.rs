@@ -873,7 +873,7 @@ impl<'a> FnEmitter<'a> {
                 args,
                 env_var,
             } => self.emit_builtin(*dst, *builtin, args, env_var),
-            MirStmt::CallForeign { .. } => {
+            MirStmt::CallForeign { .. } | MirStmt::CallForeignTs { .. } => {
                 self.b.unreachable();
             }
             MirStmt::CapGetOp {

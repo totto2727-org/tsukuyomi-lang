@@ -219,6 +219,7 @@ typedef struct __attribute__((aligned(64))) {
 _Static_assert(sizeof(TkySlab) == 64, "IBSL v1 header must be 64 bytes");
 
 TkyVal tky_slab_from_list(TkyVal list);
+TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len);
 int64_t tky_slab_len(TkyVal slab);
 int64_t tky_slab_get(TkyVal slab, int64_t idx);
 

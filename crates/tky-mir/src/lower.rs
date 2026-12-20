@@ -1,8 +1,10 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use tky_syntax::ast::*;
 use tky_types::{
     CapId, CheckedWorkspace, DefId, FnInfo, PkgId, Ty, BUILTIN_REFINEMENT_ERROR_TAG,
+    BUILTIN_TS_EVAL_ERROR_TAG,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +63,11 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         next_closure_id: 0,
         next_env_id: 0,
         fn_wrappers: BTreeMap::new(),
+        ts_foreign_map: BTreeMap::new(),
     };
 
     let mut foreign_decls = Vec::new();
+    let mut ts_foreign_decls = Vec::new();
     let mut seen_foreign = BTreeSet::new();
     let mut c_sources = Vec::new();
     let mut native_libs = Vec::new();
@@ -73,8 +77,85 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
     for pkg in &ws.packages {
         c_sources.extend(pkg.c_sources.iter().cloned());
         native_libs.extend(pkg.native_libs.iter().cloned());
-        for ff in pkg.foreign_fns.values() {
-            if seen_foreign.insert(ff.symbol.clone()) {
+        for (fname, ff) in &pkg.foreign_fns {
+            if ff.abi == ForeignAbi::Ts {
+                let rel_path = ff.module_path.as_deref().unwrap_or("");
+                let base_dir = ff.file.parent().unwrap_or(pkg.dir.as_path());
+                let resolved_path = base_dir.join(rel_path);
+                let ts_source = fs::read_to_string(&resolved_path).map_err(|e| {
+                    format!(
+                        "failed to read foreign ts module `{}` (resolved `{}`): {}",
+                        rel_path,
+                        resolved_path.display(),
+                        e
+                    )
+                })?;
+                let mut allowed_caps = Vec::new();
+                for cap in &ff.effects.caps {
+                    match cap {
+                        CapId::Builtin(bname) if bname == "Clock" => {
+                            allowed_caps.push(MirTsCapDesc {
+                                name: "Clock".to_string(),
+                                kind: MirTsCapKind::BuiltinClock,
+                            });
+                        }
+                        CapId::Builtin(bname) if bname == "Io" => {
+                            allowed_caps.push(MirTsCapDesc {
+                                name: "Io".to_string(),
+                                kind: MirTsCapKind::BuiltinIo,
+                            });
+                        }
+                        CapId::Builtin(_) => {}
+                        CapId::User(def_id) => {
+                            let cinfo = &ws.packages[def_id.pkg].capabilities[&def_id.name];
+                            let mut ops = Vec::new();
+                            for (op_idx, (op_name, op_ty)) in cinfo.ops.iter().enumerate() {
+                                let (param_tys, ret_ty) = match op_ty {
+                                    Ty::Fn { params, ret, .. } => {
+                                        let pts: Vec<ForeignTy> = params
+                                            .iter()
+                                            .filter(|p| !matches!(p, Ty::Unit))
+                                            .map(ty_to_foreign)
+                                            .collect();
+                                        (pts, ty_to_foreign(ret))
+                                    }
+                                    other => (Vec::new(), ty_to_foreign(other)),
+                                };
+                                ops.push(MirTsCapOpDesc {
+                                    name: op_name.clone(),
+                                    op_idx: op_idx as u32,
+                                    param_tys,
+                                    ret_ty,
+                                });
+                            }
+                            allowed_caps.push(MirTsCapDesc {
+                                name: def_id.name.clone(),
+                                kind: MirTsCapKind::User {
+                                    cap_slot: cinfo.cap_slot,
+                                    ops,
+                                },
+                            });
+                        }
+                    }
+                }
+                let ts_eval_error_tag = pkg
+                    .errors
+                    .get("TsEvalError")
+                    .map(|e| e.tag)
+                    .unwrap_or(BUILTIN_TS_EVAL_ERROR_TAG);
+                let decl_id = ts_foreign_decls.len();
+                ts_foreign_decls.push(MirTsForeignDecl {
+                    id: decl_id,
+                    filename: rel_path.to_string(),
+                    ts_source,
+                    export_name: ff.symbol.clone(),
+                    params: ff.params.iter().map(ty_to_foreign).collect(),
+                    ret: ty_to_foreign(&ff.ret),
+                    allowed_caps,
+                    ts_eval_error_tag,
+                });
+                ctx.ts_foreign_map.insert((pkg.pkg_id, fname.clone()), decl_id);
+            } else if seen_foreign.insert(ff.symbol.clone()) {
                 foreign_decls.push(MirForeignDecl {
                     c_symbol: ff.symbol.clone(),
                     params: ff.params.iter().map(ty_to_foreign).collect(),
@@ -285,6 +366,7 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         functions: ctx.functions,
         closures: ctx.closures,
         foreign_decls,
+        ts_foreign_decls,
         exports,
         c_sources,
         native_libs,
@@ -299,6 +381,7 @@ struct WorkspaceLowerer<'a> {
     next_closure_id: usize,
     next_env_id: usize,
     fn_wrappers: BTreeMap<(PkgId, String), String>,
+    ts_foreign_map: BTreeMap<(PkgId, String), usize>,
 }
 
 impl<'a> WorkspaceLowerer<'a> {
@@ -719,15 +802,22 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             (None, Some(bl), Vec::new())
                         }
                         Pattern::Record { name, fields, .. } => {
-                            let (tag, einfo_fields) = if name.alias.is_none() && name.name == "RefinementError" {
+                            let (tag, einfo_fields) = if name.alias.is_none()
+                                && (name.name == "RefinementError" || name.name == "TsEvalError")
+                            {
+                                let default_tag = if name.name == "TsEvalError" {
+                                    BUILTIN_TS_EVAL_ERROR_TAG
+                                } else {
+                                    BUILTIN_REFINEMENT_ERROR_TAG
+                                };
                                 if let Some(pid) = self.resolve_pkg(name) {
                                     if let Some(ei) = self.ctx.ws.packages[pid].errors.get(&name.name) {
                                         (ei.tag, ei.fields.clone())
                                     } else {
-                                        (BUILTIN_REFINEMENT_ERROR_TAG, vec![("message".to_string(), Ty::String)])
+                                        (default_tag, vec![("message".to_string(), Ty::String)])
                                     }
                                 } else {
-                                    (BUILTIN_REFINEMENT_ERROR_TAG, vec![("message".to_string(), Ty::String)])
+                                    (default_tag, vec![("message".to_string(), Ty::String)])
                                 }
                             } else {
                                 let pid = self.resolve_pkg(name).unwrap();
@@ -752,11 +842,18 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             (Some(tag), None, fbinds)
                         }
                         Pattern::Ctor { name, .. } => {
-                            let tag = if name.alias.is_none() && name.name == "RefinementError" {
+                            let tag = if name.alias.is_none()
+                                && (name.name == "RefinementError" || name.name == "TsEvalError")
+                            {
+                                let default_tag = if name.name == "TsEvalError" {
+                                    BUILTIN_TS_EVAL_ERROR_TAG
+                                } else {
+                                    BUILTIN_REFINEMENT_ERROR_TAG
+                                };
                                 self.resolve_pkg(name)
                                     .and_then(|pid| self.ctx.ws.packages[pid].errors.get(&name.name))
                                     .map(|e| e.tag)
-                                    .unwrap_or(BUILTIN_REFINEMENT_ERROR_TAG)
+                                    .unwrap_or(default_tag)
                             } else {
                                 let pid = self.resolve_pkg(name).unwrap();
                                 self.ctx.ws.packages[pid].errors[&name.name].tag
@@ -1491,7 +1588,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             return Ok(d);
                         }
                     }
-                    // Foreign C / Rust function?
+                    // Foreign C / Rust / TypeScript function?
                     if let Some(ff) = pkg.foreign_fns.get(&q.name).cloned() {
                         let mut arg_pairs = Vec::new();
                         for (a, pty) in args.iter().zip(ff.params.iter()) {
@@ -1499,12 +1596,23 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             arg_pairs.push((l, ty_to_foreign(pty)));
                         }
                         let d = self.alloc_local();
-                        self.emit(MirStmt::CallForeign {
-                            dst: d,
-                            c_symbol: ff.symbol.clone(),
-                            args: arg_pairs,
-                            ret: ty_to_foreign(&ff.ret),
-                        });
+                        if ff.abi == ForeignAbi::Ts {
+                            let decl_id = self.ctx.ts_foreign_map[&(pid, q.name.clone())];
+                            self.emit(MirStmt::CallForeignTs {
+                                dst: d,
+                                decl_id,
+                                args: arg_pairs,
+                                ret: ty_to_foreign(&ff.ret),
+                                env_var: env_var.map(|s| s.to_string()),
+                            });
+                        } else {
+                            self.emit(MirStmt::CallForeign {
+                                dst: d,
+                                c_symbol: ff.symbol.clone(),
+                                args: arg_pairs,
+                                ret: ty_to_foreign(&ff.ret),
+                            });
+                        }
                         return Ok(d);
                     }
                     // Direct top-level function?

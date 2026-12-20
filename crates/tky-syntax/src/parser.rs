@@ -393,22 +393,48 @@ impl Parser {
         let abi = match abi_str.as_str() {
             "c" => ForeignAbi::C,
             "rust" => ForeignAbi::Rust,
+            "ts" => ForeignAbi::Ts,
             other => {
                 return Err(ParseError {
                     span: abi_span,
-                    message: format!("expected foreign ABI `c` or `rust`, found `{}`", other),
+                    message: format!("expected foreign ABI `c`, `rust`, or `ts`, found `{}`", other),
                 });
             }
         };
-        let sym_tok = self.bump();
-        let symbol = match sym_tok.kind {
-            TokenKind::String(s) => s,
-            _ => {
-                return Err(ParseError {
-                    span: sym_tok.span,
-                    message: "expected quoted foreign symbol string".to_string(),
-                });
-            }
+        let (module_path, symbol) = if abi == ForeignAbi::Ts {
+            let mod_tok = self.bump();
+            let mod_path = match mod_tok.kind {
+                TokenKind::String(s) => s,
+                _ => {
+                    return Err(ParseError {
+                        span: mod_tok.span,
+                        message: "expected quoted TypeScript module path string".to_string(),
+                    });
+                }
+            };
+            let sym_tok = self.bump();
+            let export_name = match sym_tok.kind {
+                TokenKind::String(s) => s,
+                _ => {
+                    return Err(ParseError {
+                        span: sym_tok.span,
+                        message: "expected quoted TypeScript export name string".to_string(),
+                    });
+                }
+            };
+            (Some(mod_path), export_name)
+        } else {
+            let sym_tok = self.bump();
+            let symbol = match sym_tok.kind {
+                TokenKind::String(s) => s,
+                _ => {
+                    return Err(ParseError {
+                        span: sym_tok.span,
+                        message: "expected quoted foreign symbol string".to_string(),
+                    });
+                }
+            };
+            (None, symbol)
         };
         self.expect(&TokenKind::KwFn)?;
         let (name, _) = self.expect_lower_ident()?;
@@ -417,6 +443,7 @@ impl Parser {
         Ok(Decl::ForeignFn(ForeignFnDecl {
             vis,
             abi,
+            module_path,
             symbol,
             name,
             ty,

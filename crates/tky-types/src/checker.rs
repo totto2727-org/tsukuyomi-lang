@@ -96,9 +96,11 @@ pub struct ForeignFnInfo {
     pub id: DefId,
     pub vis: Visibility,
     pub abi: ForeignAbi,
+    pub module_path: Option<String>,
     pub symbol: String,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    pub effects: EffectRow,
     pub file: PathBuf,
     pub span: Span,
 }
@@ -167,6 +169,7 @@ pub struct CheckedWorkspace {
     /// Global capability slot mapping
     pub cap_slots: BTreeMap<DefId, u32>,
     pub builtin_refinement_error: ErrorInfo,
+    pub builtin_ts_eval_error: ErrorInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +267,13 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         fields: vec![("message".to_string(), Ty::String)],
     };
     error_tags.insert(builtin_refinement_error.id.clone(), BUILTIN_REFINEMENT_ERROR_TAG);
+    let builtin_ts_eval_error = ErrorInfo {
+        id: builtin_ts_eval_error_id(),
+        vis: Visibility::PubAll,
+        tag: BUILTIN_TS_EVAL_ERROR_TAG,
+        fields: vec![("message".to_string(), Ty::String)],
+    };
+    error_tags.insert(builtin_ts_eval_error.id.clone(), BUILTIN_TS_EVAL_ERROR_TAG);
 
     // Parse and initialize all packages in topological order
     let mut parsed_pkg_files: Vec<Vec<(PathBuf, ModuleFile)>> = Vec::with_capacity(graph.packages.len());
@@ -543,19 +553,22 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     }
                     Decl::ForeignFn(d) => {
                         let ty = resolve_type_expr(&packages, pkg_id, &packages[pkg_id].imports, file, &d.ty)?;
-                        let (params, ret) = match ty {
-                            Ty::Fn { params, ret, .. } => (params, *ret),
-                            other => (Vec::new(), other),
+                        let (params, ret, mut effects) = match ty {
+                            Ty::Fn { params, ret, effects } => (params, *ret, effects),
+                            other => (Vec::new(), other, EffectRow::pure()),
                         };
+                        effects.has_linear_resource = true;
                         packages[pkg_id].foreign_fns.insert(
                             d.name.clone(),
                             ForeignFnInfo {
                                 id: DefId { pkg: pkg_id, name: d.name.clone() },
                                 vis: d.vis,
                                 abi: d.abi,
+                                module_path: d.module_path.clone(),
                                 symbol: d.symbol.clone(),
                                 params,
                                 ret,
+                                effects,
                                 file: file.clone(),
                                 span: d.span,
                             },
@@ -683,6 +696,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 unifier: &mut unifier,
                 locals,
                 builtin_refinement_error: &builtin_refinement_error,
+                builtin_ts_eval_error: &builtin_ts_eval_error,
             };
             let (pred_ty, pred_eff) = ctx.check_expr(&rdef.predicate)?;
             ctx.unifier.unify(&Ty::Bool, &pred_ty).map_err(|m| TypeError {
@@ -730,6 +744,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     unifier: &mut unifier,
                     locals: BTreeMap::new(),
                     builtin_refinement_error: &builtin_refinement_error,
+                    builtin_ts_eval_error: &builtin_ts_eval_error,
                 };
                 let (actual_ty, actual_eff) = ctx.check_expr(&impl_op.body)?;
                 ctx.unifier.unify(op_ty, &actual_ty).map_err(|m| TypeError {
@@ -776,6 +791,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     unifier: &mut unifier,
                     locals: locals.clone(),
                     builtin_refinement_error: &builtin_refinement_error,
+                    builtin_ts_eval_error: &builtin_ts_eval_error,
                 };
                 // Type-check `requires` clauses
                 for req in &finfo.requires {
@@ -931,6 +947,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 unifier: &mut unifier,
                 locals: BTreeMap::new(),
                 builtin_refinement_error: &builtin_refinement_error,
+                builtin_ts_eval_error: &builtin_ts_eval_error,
             };
             let (_, eff) = ctx.check_expr(&tdecl.body)?;
             if !eff.errors.is_empty() {
@@ -986,6 +1003,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             unifier: &mut unifier,
                             locals: BTreeMap::new(),
                             builtin_refinement_error: &builtin_refinement_error,
+                            builtin_ts_eval_error: &builtin_ts_eval_error,
                         };
                         let (_, eff) = ctx.check_expr(&tdecl.body)?;
                         if !eff.errors.is_empty() {
@@ -1017,6 +1035,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         error_tags,
         cap_slots,
         builtin_refinement_error,
+        builtin_ts_eval_error,
     })
 }
 
@@ -1138,6 +1157,12 @@ fn resolve_error_name(
             return Ok(err.id.clone());
         }
         return Ok(builtin_refinement_error_id());
+    }
+    if q.alias.is_none() && q.name == "TsEvalError" {
+        if let Some(err) = packages[current_pkg].errors.get(&q.name) {
+            return Ok(err.id.clone());
+        }
+        return Ok(builtin_ts_eval_error_id());
     }
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
     let Some(err) = packages[pid].errors.get(&q.name) else {
@@ -1274,6 +1299,7 @@ struct ExprChecker<'a> {
     unifier: &'a mut Unifier,
     locals: BTreeMap<String, Ty>,
     builtin_refinement_error: &'a ErrorInfo,
+    builtin_ts_eval_error: &'a ErrorInfo,
 }
 
 impl<'a> ExprChecker<'a> {
@@ -1697,6 +1723,14 @@ impl<'a> ExprChecker<'a> {
             }
             return Ok(self.builtin_refinement_error);
         }
+        if q.alias.is_none() && q.name == "TsEvalError" {
+            if let Some(pid) = self.current_pkg {
+                if let Some(err) = self.packages[pid].errors.get(&q.name) {
+                    return Ok(err);
+                }
+            }
+            return Ok(self.builtin_ts_eval_error);
+        }
         let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, q, self.file)?;
         let Some(err) = self.packages[pid].errors.get(&q.name) else {
             return Err(self.err(span, format!("unknown error `{}`", q.name)));
@@ -1749,7 +1783,7 @@ impl<'a> ExprChecker<'a> {
                 Ty::Fn {
                     params: ff.params.clone(),
                     ret: Box::new(ff.ret.clone()),
-                    effects: EffectRow::linear(),
+                    effects: ff.effects.clone(),
                 },
                 EffectRow::pure(),
             ));

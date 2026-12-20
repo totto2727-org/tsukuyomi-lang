@@ -26,11 +26,19 @@ impl fmt::Display for CapId {
 }
 
 pub const BUILTIN_REFINEMENT_ERROR_TAG: u32 = 900_001;
+pub const BUILTIN_TS_EVAL_ERROR_TAG: u32 = 900_002;
 
 pub fn builtin_refinement_error_id() -> DefId {
     DefId {
         pkg: usize::MAX,
         name: "RefinementError".to_string(),
+    }
+}
+
+pub fn builtin_ts_eval_error_id() -> DefId {
+    DefId {
+        pkg: usize::MAX,
+        name: "TsEvalError".to_string(),
     }
 }
 
