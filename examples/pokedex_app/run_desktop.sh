@@ -65,7 +65,11 @@ C_BUILD="${WS_DIR}/_build/c"
   -c "${SCRIPT_DIR}/desktop/pokedex_desktop_bridge.c" \
   -o "${BUILD_DIR}/pokedex_desktop_bridge.o"
 
+MACOS_MIN="${MACOSX_DEPLOYMENT_TARGET:-$(xcrun --show-sdk-version)}"
+ARCH="$(uname -m)"
+
 /usr/bin/swiftc -swift-version 6 -O \
+  -target "${ARCH}-apple-macosx${MACOS_MIN}" \
   -import-objc-header "${SCRIPT_DIR}/desktop/pokedex_desktop_bridge.h" \
   -I"${RT_INC}" \
   -I"${SWIFT_BRIDGE_INC}" \
