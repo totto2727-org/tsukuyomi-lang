@@ -37,10 +37,15 @@ typedef enum {
     TKY_OBJ_REF     = 11,
     TKY_OBJ_BUF     = 12,
     TKY_OBJ_VEC     = 13,
-    TKY_OBJ_MAP     = 14
+    TKY_OBJ_MAP     = 14,
+    TKY_OBJ_DEFERRED  = 15,
+    TKY_OBJ_QUEUE     = 16,
+    TKY_OBJ_SEMAPHORE = 17,
+    TKY_OBJ_SCHEDULE  = 18
 } TkyObjKind;
 
 #define TKY_BUILTIN_IO_ERROR_TAG 900002U
+#define TKY_BUILTIN_TIMEOUT_ERROR_TAG 900004U
 
 typedef struct TkyObjHeader TkyObjHeader;
 
@@ -252,8 +257,11 @@ TkyStatus tky_closure_call(
 
 /* Layer & Evidence Passing */
 TkyVal tky_layer_single(uint32_t cap_slot, TkyVal vtable);
+TkyVal tky_layer_effect(uint32_t cap_slot, TkyVal build_fn);
+TkyVal tky_layer_scoped(uint32_t cap_slot, TkyVal acquire_fn, TkyVal release_fn, TkyVal make_fn);
 TkyVal tky_layer_merge(TkyVal base, TkyVal other);
 void tky_env_apply_layer(TkyEnv* dst, const TkyEnv* src, TkyVal layer);
+TkyStatus tky_layer_provide(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal layer, TkyVal body_thunk, TkyOutcome* out);
 TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx);
 
 /* Slab (IBSL v1: 64-byte aligned header + 8-byte aligned payload) */
@@ -292,6 +300,8 @@ TkyStatus tky_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk, TkyO
 TkyStatus tky_fiber_join(TkyFiberCtx* ctx, TkyVal fiber_val, TkyOutcome* out);
 TkyStatus tky_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk, TkyOutcome* out);
 TkyStatus tky_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk_list, TkyOutcome* out);
+TkyStatus tky_fiber_race(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk, TkyOutcome* out);
+TkyStatus tky_clock_timeout(TkyFiberCtx* ctx, const TkyEnv* env, int64_t ms, TkyVal thunk, TkyOutcome* out);
 
 TkyStatus tky_scope_acquire_release(
     TkyFiberCtx* ctx,
@@ -299,6 +309,48 @@ TkyStatus tky_scope_acquire_release(
     TkyVal acquire_thunk,
     TkyVal release_fn,
     TkyVal use_fn,
+    TkyOutcome* out
+);
+TkyStatus tky_scope_ensuring(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal body_thunk,
+    TkyVal finalizer_thunk,
+    TkyOutcome* out
+);
+TkyStatus tky_scope_on_interrupt(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal body_thunk,
+    TkyVal interrupt_thunk,
+    TkyOutcome* out
+);
+
+/* Schedule & Retry */
+TkyVal tky_schedule_recurs(int64_t n);
+TkyVal tky_schedule_spaced(int64_t ms);
+TkyVal tky_schedule_exponential(int64_t base_ms);
+TkyVal tky_schedule_max_retries(int64_t n, TkyVal sched);
+TkyStatus tky_schedule_retry(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal sched, TkyVal thunk, TkyOutcome* out);
+
+/* Fiber-parking Synchronization Primitives */
+TkyVal tky_deferred_make(void);
+bool tky_deferred_succeed(TkyVal d, TkyVal v);
+TkyStatus tky_deferred_await(TkyFiberCtx* ctx, TkyVal d, TkyOutcome* out);
+
+TkyVal tky_queue_bounded(int64_t cap);
+TkyVal tky_queue_unbounded(void);
+TkyStatus tky_queue_offer(TkyFiberCtx* ctx, TkyVal q, TkyVal v);
+TkyStatus tky_queue_take(TkyFiberCtx* ctx, TkyVal q, TkyOutcome* out);
+int64_t tky_queue_size(TkyVal q);
+
+TkyVal tky_semaphore_make(int64_t permits);
+TkyStatus tky_semaphore_with_permits(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal sem,
+    int64_t permits,
+    TkyVal thunk,
     TkyOutcome* out
 );
 
@@ -370,8 +422,11 @@ void tky_cl_closure_new(TkyVal* dst, TkyClosureFn fn, uint32_t ncaptures, const 
 TkyStatus tky_cl_closure_call(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* closure, uint32_t argc, const TkyVal* argv, TkyOutcome* out);
 void tky_cl_env_get_cap_op(TkyVal* dst, const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx);
 void tky_cl_layer_single(TkyVal* dst, uint32_t cap_slot, const TkyVal* vtable);
+void tky_cl_layer_effect(TkyVal* dst, uint32_t cap_slot, const TkyVal* build_fn);
+void tky_cl_layer_scoped(TkyVal* dst, uint32_t cap_slot, const TkyVal* acquire_fn, const TkyVal* release_fn, const TkyVal* make_fn);
 void tky_cl_layer_merge(TkyVal* dst, const TkyVal* base, const TkyVal* other);
 void tky_cl_env_apply_layer(TkyEnv* dst, const TkyEnv* src, const TkyVal* layer);
+TkyStatus tky_cl_layer_provide(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* layer, const TkyVal* body_thunk, TkyOutcome* out);
 void tky_cl_slab_from_list(TkyVal* dst, const TkyVal* list);
 int64_t tky_cl_slab_len(const TkyVal* slab);
 int64_t tky_cl_slab_get(const TkyVal* slab, int64_t idx);
@@ -384,7 +439,26 @@ TkyStatus tky_cl_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* t
 TkyStatus tky_cl_fiber_join(TkyFiberCtx* ctx, const TkyVal* fiber_val, TkyOutcome* out);
 TkyStatus tky_cl_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out);
 TkyStatus tky_cl_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk_list, TkyOutcome* out);
+TkyStatus tky_cl_fiber_race(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out);
+TkyStatus tky_cl_clock_timeout(TkyFiberCtx* ctx, const TkyEnv* env, int64_t ms, const TkyVal* thunk, TkyOutcome* out);
 TkyStatus tky_cl_scope_acquire_release(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* acquire_thunk, const TkyVal* release_fn, const TkyVal* use_fn, TkyOutcome* out);
+TkyStatus tky_cl_scope_ensuring(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* body_thunk, const TkyVal* finalizer_thunk, TkyOutcome* out);
+TkyStatus tky_cl_scope_on_interrupt(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* body_thunk, const TkyVal* interrupt_thunk, TkyOutcome* out);
+void tky_cl_schedule_recurs(TkyVal* dst, int64_t n);
+void tky_cl_schedule_spaced(TkyVal* dst, int64_t ms);
+void tky_cl_schedule_exponential(TkyVal* dst, int64_t base_ms);
+void tky_cl_schedule_max_retries(TkyVal* dst, int64_t n, const TkyVal* sched);
+TkyStatus tky_cl_schedule_retry(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* sched, const TkyVal* thunk, TkyOutcome* out);
+void tky_cl_deferred_make(TkyVal* dst);
+uint8_t tky_cl_deferred_succeed(const TkyVal* d, const TkyVal* v);
+TkyStatus tky_cl_deferred_await(TkyFiberCtx* ctx, const TkyVal* d, TkyOutcome* out);
+void tky_cl_queue_bounded(TkyVal* dst, int64_t cap);
+void tky_cl_queue_unbounded(TkyVal* dst);
+TkyStatus tky_cl_queue_offer(TkyFiberCtx* ctx, const TkyVal* q, const TkyVal* v);
+TkyStatus tky_cl_queue_take(TkyFiberCtx* ctx, const TkyVal* q, TkyOutcome* out);
+int64_t tky_cl_queue_size(const TkyVal* q);
+void tky_cl_semaphore_make(TkyVal* dst, int64_t permits);
+TkyStatus tky_cl_semaphore_with_permits(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* sem, int64_t permits, const TkyVal* thunk, TkyOutcome* out);
 void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b);
 void tky_cl_test_assert_true(uint8_t cond);
 int tky_cl_main(int argc, char** argv, TkyMainFn entry);

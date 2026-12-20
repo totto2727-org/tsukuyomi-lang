@@ -106,6 +106,7 @@ pub struct ForeignFnDecl {
 pub struct TypeAdtDecl {
     pub vis: Visibility,
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -157,12 +158,28 @@ pub struct CapOpDecl {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerKind {
+    Pure {
+        ops: Vec<LayerOpImpl>,
+    },
+    Effect {
+        body: Expr,
+    },
+    Scoped {
+        acquire: Box<Expr>,
+        release: Box<Expr>,
+        make: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerDecl {
     pub vis: Visibility,
     pub name: String,
     pub provides: QualifiedName,
+    pub errors: Vec<QualifiedName>,
     pub requires: Vec<QualifiedName>,
-    pub ops: Vec<LayerOpImpl>,
+    pub kind: LayerKind,
     pub span: Span,
 }
 
@@ -214,6 +231,7 @@ pub struct TestDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
     Named(QualifiedName),
+    Var(String, Span),
     App {
         head: QualifiedName,
         args: Vec<TypeExpr>,
@@ -316,6 +334,11 @@ pub enum Expr {
         op: String,
         span: Span,
     },
+    /// Anonymous capability op map `{ op1 = ..., op2 = ... }` for effect/scoped layers
+    OpTable {
+        ops: Vec<LayerOpImpl>,
+        span: Span,
+    },
     RecordLit {
         name: QualifiedName,
         fields: Vec<(String, Expr)>,
@@ -396,6 +419,7 @@ impl Expr {
             | Expr::String(_, s)
             | Expr::Unit(s)
             | Expr::CapOp { span: s, .. }
+            | Expr::OpTable { span: s, .. }
             | Expr::RecordLit { span: s, .. }
             | Expr::FieldAccess { span: s, .. }
             | Expr::Tuple(_, s)

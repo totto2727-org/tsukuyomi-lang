@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tky_pkg::{discover_workspace, PkgError};
 use tky_prove::contracts::verify_contracts;
-use tky_syntax::ast::{BinOp, Decl, Expr, QualifiedName, Span, UnOp, Visibility};
+use tky_syntax::ast::{BinOp, Decl, Expr, LayerKind, QualifiedName, Span, UnOp, Visibility};
 use tky_syntax::parse_source;
 use tky_types::{
     check_workspace, CheckMode, CheckedPackage, CheckedWorkspace, EffectRow, FnInfo, PkgId, Ty,
@@ -415,6 +415,17 @@ impl WorkspaceAnalyzer {
         }
         if let Some(layer) = target_pkg.layers.get(&sym.name) {
             let vis = format_vis(layer.vis);
+            let kind_kw = match layer.kind {
+                LayerKind::Pure { .. } => "layer",
+                LayerKind::Effect { .. } => "effect layer",
+                LayerKind::Scoped { .. } => "scoped layer",
+            };
+            let errs = if layer.errors.is_empty() {
+                String::new()
+            } else {
+                let es: Vec<String> = layer.errors.iter().map(|e| e.name.clone()).collect();
+                format!(" ! [{}]", es.join(" | "))
+            };
             let reqs = if layer.requires.is_empty() {
                 String::new()
             } else {
@@ -422,8 +433,8 @@ impl WorkspaceAnalyzer {
                 format!(" with {{ {} }}", rs.join(", "))
             };
             return Some(format!(
-                "```tsukuyomi\n{} layer {} : {}{}\n```",
-                vis, layer.id.name, layer.provides, reqs
+                "```tsukuyomi\n{} {} {} : {}{}{}\n```",
+                vis, kind_kw, layer.id.name, layer.provides, errs, reqs
             ));
         }
         if let Some(ff) = target_pkg.foreign_fns.get(&sym.name) {
@@ -858,7 +869,10 @@ fn format_ty(ty: &Ty) -> String {
         Ty::Never => "Never".to_string(),
         Ty::Ref => "Ref".to_string(),
         Ty::Buf => "Buf".to_string(),
+        Ty::Schedule => "Schedule".to_string(),
+        Ty::Semaphore => "Semaphore".to_string(),
         Ty::Var(id) => format!("?t{}", id),
+        Ty::Param(name) => name.clone(),
         Ty::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(format_ty).collect();
             format!("({})", parts.join(", "))
@@ -867,15 +881,31 @@ fn format_ty(ty: &Ty) -> String {
         Ty::Vec(t) => format!("Vec {}", format_ty(t)),
         Ty::Map(t) => format!("Map {}", format_ty(t)),
         Ty::Slab(t) => format!("Slab {}", format_ty(t)),
+        Ty::Deferred(t) => format!("Deferred {}", format_ty(t)),
+        Ty::Queue(t) => format!("Queue {}", format_ty(t)),
         Ty::Fiber(t, eff) => format!("Fiber ({}) {}", format_ty(t), format_effects(eff)),
         Ty::Named(d) | Ty::Refined(d, _) | Ty::Error(d) => d.name.clone(),
-        Ty::Layer { provides, requires } => {
+        Ty::Applied(d, args) => {
+            let parts: Vec<String> = args.iter().map(format_ty).collect();
+            format!("{} {}", d.name, parts.join(" "))
+        }
+        Ty::OpTable(ops) => {
+            let names: Vec<String> = ops.keys().cloned().collect();
+            format!("{{ {} }}", names.join(", "))
+        }
+        Ty::Layer { provides, errors, requires } => {
             let p: Vec<String> = provides.iter().map(|c| c.to_string()).collect();
+            let err_str = if errors.is_empty() {
+                String::new()
+            } else {
+                let es: Vec<String> = errors.iter().map(|e| e.name.clone()).collect();
+                format!(" ! [{}]", es.join(" | "))
+            };
             if requires.is_empty() {
-                format!("Layer {{{}}}", p.join(", "))
+                format!("Layer {{{}}}{}", p.join(", "), err_str)
             } else {
                 let r: Vec<String> = requires.iter().map(|c| c.to_string()).collect();
-                format!("Layer {{{}}} with {{{}}}", p.join(", "), r.join(", "))
+                format!("Layer {{{}}}{} with {{{}}}", p.join(", "), err_str, r.join(", "))
             }
         }
         Ty::Fn { params, ret, effects } => {
@@ -1074,6 +1104,7 @@ fn format_expr(expr: &Expr) -> String {
         | Expr::Block(_, _)
         | Expr::Provide { .. }
         | Expr::ProvideMerge { .. }
+        | Expr::OpTable { .. }
         | Expr::Handle { .. } => "<expr>".to_string(),
     }
 }

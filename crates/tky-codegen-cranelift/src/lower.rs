@@ -905,6 +905,26 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let fref = self.get_extern_fref("tky_cl_layer_single", &[p, types::I32, p], None);
                 self.builder.ins().call(fref, &[dst_ptr, cs, vt_ptr]);
             }
+            MirStmt::MakeLayerEffect { dst, cap_slot, build_fn } => {
+                let dst_ptr = self.local_ptr(*dst);
+                let bf_ptr = self.local_ptr(*build_fn);
+                let cs = self.builder.ins().iconst(types::I32, i64::from(*cap_slot));
+                let fref = self.get_extern_fref("tky_cl_layer_effect", &[p, types::I32, p], None);
+                self.builder.ins().call(fref, &[dst_ptr, cs, bf_ptr]);
+            }
+            MirStmt::MakeLayerScoped { dst, cap_slot, acquire_fn, release_fn, make_fn } => {
+                let dst_ptr = self.local_ptr(*dst);
+                let acq_ptr = self.local_ptr(*acquire_fn);
+                let rel_ptr = self.local_ptr(*release_fn);
+                let mk_ptr = self.local_ptr(*make_fn);
+                let cs = self.builder.ins().iconst(types::I32, i64::from(*cap_slot));
+                let fref = self.get_extern_fref(
+                    "tky_cl_layer_scoped",
+                    &[p, types::I32, p, p, p],
+                    None,
+                );
+                self.builder.ins().call(fref, &[dst_ptr, cs, acq_ptr, rel_ptr, mk_ptr]);
+            }
             MirStmt::LayerMerge { dst, base, other } => {
                 let dst_ptr = self.local_ptr(*dst);
                 let bp = self.local_ptr(*base);
@@ -1428,6 +1448,173 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let call = self.builder.ins().call(fref, &[a0]);
                 let v = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, v);
+            }
+            BuiltinOp::FiberRace => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_fiber_race", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ClockTimeout => {
+                let env_p = self.env_ptr(env_var);
+                let ms = self.load_i64(args[0]);
+                let thunk = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_clock_timeout",
+                    &[p, p, types::I64, p, p],
+                    Some(types::I32),
+                );
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, ms, thunk, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ScopeEnsuring => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_scope_ensuring", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ScopeOnInterrupt => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_scope_on_interrupt", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::LayerProvide => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_layer_provide", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ScheduleRecurs => {
+                let dst_ptr = self.local_ptr(dst);
+                let n = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_schedule_recurs", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[dst_ptr, n]);
+            }
+            BuiltinOp::ScheduleSpaced => {
+                let dst_ptr = self.local_ptr(dst);
+                let ms = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_schedule_spaced", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[dst_ptr, ms]);
+            }
+            BuiltinOp::ScheduleExponential => {
+                let dst_ptr = self.local_ptr(dst);
+                let ms = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_schedule_exponential", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[dst_ptr, ms]);
+            }
+            BuiltinOp::ScheduleMaxRetries => {
+                let dst_ptr = self.local_ptr(dst);
+                let n = self.load_i64(args[0]);
+                let s = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_schedule_max_retries", &[p, types::I64, p], None);
+                self.builder.ins().call(fref, &[dst_ptr, n, s]);
+            }
+            BuiltinOp::ScheduleRetry => {
+                let env_p = self.env_ptr(env_var);
+                let s = self.local_ptr(args[0]);
+                let thunk = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_schedule_retry", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, s, thunk, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::DeferredMake => {
+                let dst_ptr = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_deferred_make", &[p], None);
+                self.builder.ins().call(fref, &[dst_ptr]);
+            }
+            BuiltinOp::DeferredSucceed => {
+                let d = self.local_ptr(args[0]);
+                let v = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_deferred_succeed", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[d, v]);
+                let b = self.builder.inst_results(call)[0];
+                let b64 = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, b64);
+            }
+            BuiltinOp::DeferredAwait => {
+                let d = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_deferred_await", &[p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, d, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::QueueBounded => {
+                let dst_ptr = self.local_ptr(dst);
+                let cap = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_queue_bounded", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[dst_ptr, cap]);
+            }
+            BuiltinOp::QueueUnbounded => {
+                let dst_ptr = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_queue_unbounded", &[p], None);
+                self.builder.ins().call(fref, &[dst_ptr]);
+            }
+            BuiltinOp::QueueOffer => {
+                let q = self.local_ptr(args[0]);
+                let v = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_queue_offer", &[p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, q, v]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, None);
+                self.store_unit(dst);
+            }
+            BuiltinOp::QueueTake => {
+                let q = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_queue_take", &[p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, q, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::QueueSize => {
+                let q = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_queue_size", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[q]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::SemaphoreMake => {
+                let dst_ptr = self.local_ptr(dst);
+                let permits = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_semaphore_make", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[dst_ptr, permits]);
+            }
+            BuiltinOp::SemaphoreWithPermits => {
+                let env_p = self.env_ptr(env_var);
+                let sem = self.local_ptr(args[0]);
+                let permits = self.load_i64(args[1]);
+                let thunk = self.local_ptr(args[2]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_semaphore_with_permits",
+                    &[p, p, p, types::I64, p, p],
+                    Some(types::I32),
+                );
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, sem, permits, thunk, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
             }
             BuiltinOp::StrLen => {
                 let a0 = self.local_ptr(args[0]);

@@ -97,11 +97,26 @@ fn check_unused_package(
                 }
                 Decl::Layer(d) => {
                     collect_qname_ref(&d.provides, &mut decl_aliases, &mut decl_locals);
+                    for err in &d.errors {
+                        collect_qname_ref(err, &mut decl_aliases, &mut decl_locals);
+                    }
                     for req in &d.requires {
                         collect_qname_ref(req, &mut decl_aliases, &mut decl_locals);
                     }
-                    for op in &d.ops {
-                        collect_expr_refs(&op.body, &mut decl_aliases, &mut decl_locals);
+                    match &d.kind {
+                        LayerKind::Pure { ops } => {
+                            for op in ops {
+                                collect_expr_refs(&op.body, &mut decl_aliases, &mut decl_locals);
+                            }
+                        }
+                        LayerKind::Effect { body } => {
+                            collect_expr_refs(body, &mut decl_aliases, &mut decl_locals);
+                        }
+                        LayerKind::Scoped { acquire, release, make } => {
+                            collect_expr_refs(acquire, &mut decl_aliases, &mut decl_locals);
+                            collect_expr_refs(release, &mut decl_aliases, &mut decl_locals);
+                            collect_expr_refs(make, &mut decl_aliases, &mut decl_locals);
+                        }
                     }
                     Some(d.name.as_str())
                 }
@@ -185,11 +200,21 @@ fn check_unused_package(
                         .unwrap_or((&[], &[]));
                     local_checker.check_fn_def(d, sig_reqs, sig_enss)?;
                 }
-                Decl::Layer(d) => {
-                    for op in &d.ops {
-                        local_checker.check_expr(&op.body)?;
+                Decl::Layer(d) => match &d.kind {
+                    LayerKind::Pure { ops } => {
+                        for op in ops {
+                            local_checker.check_expr(&op.body)?;
+                        }
                     }
-                }
+                    LayerKind::Effect { body } => {
+                        local_checker.check_expr(body)?;
+                    }
+                    LayerKind::Scoped { acquire, release, make } => {
+                        local_checker.check_expr(acquire)?;
+                        local_checker.check_expr(release)?;
+                        local_checker.check_expr(make)?;
+                    }
+                },
                 Decl::TypeRefinement(d) => {
                     local_checker.check_expr(&d.predicate)?;
                 }
@@ -354,7 +379,7 @@ fn collect_type_refs(
                 collect_qname_ref(c, aliases, locals);
             }
         }
-        TypeExpr::Unit(_) => {}
+        TypeExpr::Unit(_) | TypeExpr::Var(_, _) => {}
     }
 }
 
@@ -401,6 +426,11 @@ fn collect_expr_refs(
         Expr::Int(_, _) | Expr::Bool(_, _) | Expr::String(_, _) | Expr::Unit(_) => {}
         Expr::Var(q) => collect_qname_ref(q, aliases, locals),
         Expr::CapOp { cap, .. } => collect_qname_ref(cap, aliases, locals),
+        Expr::OpTable { ops, .. } => {
+            for op in ops {
+                collect_expr_refs(&op.body, aliases, locals);
+            }
+        }
         Expr::RecordLit { name, fields, .. } => {
             collect_qname_ref(name, aliases, locals);
             for (_, v) in fields {
@@ -593,6 +623,12 @@ impl<'a> LocalUnusedChecker<'a> {
                 Ok(())
             }
             Expr::CapOp { .. } => Ok(()),
+            Expr::OpTable { ops, .. } => {
+                for op in ops {
+                    self.check_expr(&op.body)?;
+                }
+                Ok(())
+            }
             Expr::RecordLit { fields, .. } => {
                 for (_, v) in fields {
                     self.check_expr(v)?;

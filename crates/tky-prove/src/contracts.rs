@@ -427,6 +427,11 @@ impl<'a> FnContractChecker<'a> {
                     self.check_expr_calls(rb, hyps, env);
                 }
             }
+            Expr::OpTable { ops, .. } => {
+                for op in ops {
+                    self.check_expr_calls(&op.body, hyps, env);
+                }
+            }
             Expr::Int(_, _) | Expr::Bool(_, _) | Expr::String(_, _) | Expr::Unit(_) | Expr::Var(_) | Expr::CapOp { .. } => {}
         }
     }

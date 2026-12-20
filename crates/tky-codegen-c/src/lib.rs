@@ -967,6 +967,117 @@ impl<'a> CEmitter<'a> {
                     BuiltinOp::RefInc => {
                         self.emit_set_local(indent, *dst, &format!("tky_int(tky_ref_inc(v[{}]))", args[0]));
                     }
+                    BuiltinOp::FiberRace => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_fiber_race(ctx, {}, v[{}], v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::ClockTimeout => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_clock_timeout(ctx, {}, v[{}].i64, v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::ScopeEnsuring => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_scope_ensuring(ctx, {}, v[{}], v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::ScopeOnInterrupt => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_scope_on_interrupt(ctx, {}, v[{}], v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::LayerProvide => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_layer_provide(ctx, {}, v[{}], v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::ScheduleRecurs => {
+                        self.emit_set_local(indent, *dst, &format!("tky_schedule_recurs(v[{}].i64)", args[0]));
+                    }
+                    BuiltinOp::ScheduleSpaced => {
+                        self.emit_set_local(indent, *dst, &format!("tky_schedule_spaced(v[{}].i64)", args[0]));
+                    }
+                    BuiltinOp::ScheduleExponential => {
+                        self.emit_set_local(indent, *dst, &format!("tky_schedule_exponential(v[{}].i64)", args[0]));
+                    }
+                    BuiltinOp::ScheduleMaxRetries => {
+                        self.emit_set_local(indent, *dst, &format!("tky_schedule_max_retries(v[{}].i64, v[{}])", args[0], args[1]));
+                    }
+                    BuiltinOp::ScheduleRetry => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_schedule_retry(ctx, {}, v[{}], v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::DeferredMake => {
+                        self.emit_set_local(indent, *dst, "tky_deferred_make()");
+                    }
+                    BuiltinOp::DeferredSucceed => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_deferred_succeed(v[{}], v[{}]))", args[0], args[1]));
+                    }
+                    BuiltinOp::DeferredAwait => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_deferred_await(ctx, v[{}], &tmp_out);",
+                            indent, args[0]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::QueueBounded => {
+                        self.emit_set_local(indent, *dst, &format!("tky_queue_bounded(v[{}].i64)", args[0]));
+                    }
+                    BuiltinOp::QueueUnbounded => {
+                        self.emit_set_local(indent, *dst, "tky_queue_unbounded()");
+                    }
+                    BuiltinOp::QueueOffer => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_queue_offer(ctx, v[{}], v[{}]);",
+                            indent, args[0], args[1]
+                        );
+                        self.emit_check_status(indent, None);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::QueueTake => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_queue_take(ctx, v[{}], &tmp_out);",
+                            indent, args[0]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::QueueSize => {
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_queue_size(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::SemaphoreMake => {
+                        self.emit_set_local(indent, *dst, &format!("tky_semaphore_make(v[{}].i64)", args[0]));
+                    }
+                    BuiltinOp::SemaphoreWithPermits => {
+                        let _ = writeln!(
+                            self.out,
+                            "{}st = tky_semaphore_with_permits(ctx, {}, v[{}], v[{}].i64, v[{}], &tmp_out);",
+                            indent, env_ptr, args[0], args[1], args[2]
+                        );
+                        self.emit_check_status(indent, Some(*dst));
+                    }
                 }
             }
             MirStmt::CallForeign { dst, c_symbol, args, ret } => {
@@ -1046,6 +1157,19 @@ impl<'a> CEmitter<'a> {
             }
             MirStmt::MakeLayerSingle { dst, cap_slot, vtable } => {
                 self.emit_set_local(indent, *dst, &format!("tky_layer_single({}, v[{}])", cap_slot, vtable));
+            }
+            MirStmt::MakeLayerEffect { dst, cap_slot, build_fn } => {
+                self.emit_set_local(indent, *dst, &format!("tky_layer_effect({}, v[{}])", cap_slot, build_fn));
+            }
+            MirStmt::MakeLayerScoped { dst, cap_slot, acquire_fn, release_fn, make_fn } => {
+                self.emit_set_local(
+                    indent,
+                    *dst,
+                    &format!(
+                        "tky_layer_scoped({}, v[{}], v[{}], v[{}])",
+                        cap_slot, acquire_fn, release_fn, make_fn
+                    ),
+                );
             }
             MirStmt::LayerMerge { dst, base, other } => {
                 self.emit_set_local(indent, *dst, &format!("tky_layer_merge(v[{}], v[{}])", base, other));

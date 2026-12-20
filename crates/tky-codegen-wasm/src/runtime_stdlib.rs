@@ -12,6 +12,9 @@ pub struct WasmStdlibFeatures {
     pub uses_fs: bool,
     pub uses_env: bool,
     pub uses_proc: bool,
+    pub uses_fiber_race: bool,
+    pub uses_clock_timeout: bool,
+    pub uses_sync: bool,
 }
 
 fn scan_stmts_features(stmts: &[MirStmt], f: &mut WasmStdlibFeatures) {
@@ -27,6 +30,18 @@ fn scan_stmts_features(stmts: &[MirStmt], f: &mut WasmStdlibFeatures) {
                 | BuiltinOp::FsMkdirAll => f.uses_fs = true,
                 BuiltinOp::EnvArgs | BuiltinOp::EnvGetOr => f.uses_env = true,
                 BuiltinOp::ProcRun => f.uses_proc = true,
+                BuiltinOp::FiberRace => f.uses_fiber_race = true,
+                BuiltinOp::ClockTimeout => f.uses_clock_timeout = true,
+                BuiltinOp::DeferredMake
+                | BuiltinOp::DeferredSucceed
+                | BuiltinOp::DeferredAwait
+                | BuiltinOp::QueueBounded
+                | BuiltinOp::QueueUnbounded
+                | BuiltinOp::QueueOffer
+                | BuiltinOp::QueueTake
+                | BuiltinOp::QueueSize
+                | BuiltinOp::SemaphoreMake
+                | BuiltinOp::SemaphoreWithPermits => f.uses_sync = true,
                 _ => {}
             },
             MirStmt::WithLayerEnv { body, .. } => scan_stmts_features(body, f),

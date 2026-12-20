@@ -33,6 +33,7 @@ impl std::error::Error for TypeError {}
 pub struct AdtInfo {
     pub id: DefId,
     pub vis: Visibility,
+    pub type_params: Vec<String>,
     pub variants: Vec<VariantInfo>,
 }
 
@@ -110,8 +111,9 @@ pub struct LayerInfo {
     pub id: DefId,
     pub vis: Visibility,
     pub provides: CapId,
+    pub errors: BTreeSet<DefId>,
     pub requires: BTreeSet<CapId>,
-    pub ops: Vec<(String, Expr)>,
+    pub kind: LayerKind,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,7 @@ pub struct CheckedPackage {
     pub path: String,
     pub dir: PathBuf,
     pub is_main: bool,
+    pub is_std: bool,
     pub c_sources: Vec<PathBuf>,
     pub native_libs: Vec<PathBuf>,
     pub imports: BTreeMap<String, PkgId>,
@@ -171,6 +174,7 @@ pub struct CheckedWorkspace {
     pub builtin_refinement_error: ErrorInfo,
     pub builtin_io_error: ErrorInfo,
     pub builtin_ts_eval_error: ErrorInfo,
+    pub builtin_timeout_error: ErrorInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,13 +213,73 @@ impl Unifier {
             Ty::Vec(inner) => Ty::Vec(Box::new(self.resolve(inner))),
             Ty::Map(inner) => Ty::Map(Box::new(self.resolve(inner))),
             Ty::Slab(inner) => Ty::Slab(Box::new(self.resolve(inner))),
+            Ty::Deferred(inner) => Ty::Deferred(Box::new(self.resolve(inner))),
+            Ty::Queue(inner) => Ty::Queue(Box::new(self.resolve(inner))),
             Ty::Fiber(inner, eff) => Ty::Fiber(Box::new(self.resolve(inner)), eff.clone()),
+            Ty::Applied(d, args) => {
+                Ty::Applied(d.clone(), args.iter().map(|a| self.resolve(a)).collect())
+            }
+            Ty::OpTable(ops) => Ty::OpTable(
+                ops.iter()
+                    .map(|(k, v)| (k.clone(), self.resolve(v)))
+                    .collect(),
+            ),
             Ty::Fn { params, ret, effects } => Ty::Fn {
                 params: params.iter().map(|p| self.resolve(p)).collect(),
                 ret: Box::new(self.resolve(ret)),
                 effects: effects.clone(),
             },
             Ty::Refined(d, inner) => Ty::Refined(d.clone(), Box::new(self.resolve(inner))),
+            other => other.clone(),
+        }
+    }
+
+    fn instantiate_params(&mut self, ty: &Ty, map: &mut BTreeMap<String, Ty>) -> Ty {
+        match ty {
+            Ty::Param(name) => map
+                .entry(name.clone())
+                .or_insert_with(|| self.fresh())
+                .clone(),
+            Ty::Tuple(es) => Ty::Tuple(
+                es.iter()
+                    .map(|e| self.instantiate_params(e, map))
+                    .collect(),
+            ),
+            Ty::List(inner) => Ty::List(Box::new(self.instantiate_params(inner, map))),
+            Ty::Vec(inner) => Ty::Vec(Box::new(self.instantiate_params(inner, map))),
+            Ty::Map(inner) => Ty::Map(Box::new(self.instantiate_params(inner, map))),
+            Ty::Slab(inner) => Ty::Slab(Box::new(self.instantiate_params(inner, map))),
+            Ty::Deferred(inner) => Ty::Deferred(Box::new(self.instantiate_params(inner, map))),
+            Ty::Queue(inner) => Ty::Queue(Box::new(self.instantiate_params(inner, map))),
+            Ty::Fiber(inner, eff) => {
+                Ty::Fiber(Box::new(self.instantiate_params(inner, map)), eff.clone())
+            }
+            Ty::Applied(d, args) => Ty::Applied(
+                d.clone(),
+                args.iter()
+                    .map(|a| self.instantiate_params(a, map))
+                    .collect(),
+            ),
+            Ty::OpTable(ops) => Ty::OpTable(
+                ops.iter()
+                    .map(|(k, v)| (k.clone(), self.instantiate_params(v, map)))
+                    .collect(),
+            ),
+            Ty::Fn {
+                params,
+                ret,
+                effects,
+            } => Ty::Fn {
+                params: params
+                    .iter()
+                    .map(|p| self.instantiate_params(p, map))
+                    .collect(),
+                ret: Box::new(self.instantiate_params(ret, map)),
+                effects: effects.clone(),
+            },
+            Ty::Refined(d, inner) => {
+                Ty::Refined(d.clone(), Box::new(self.instantiate_params(inner, map)))
+            }
             other => other.clone(),
         }
     }
@@ -243,7 +307,24 @@ impl Unifier {
             (Ty::Vec(x), Ty::Vec(y)) => self.unify(&x, &y),
             (Ty::Map(x), Ty::Map(y)) => self.unify(&x, &y),
             (Ty::Slab(x), Ty::Slab(y)) => self.unify(&x, &y),
+            (Ty::Deferred(x), Ty::Deferred(y)) => self.unify(&x, &y),
+            (Ty::Queue(x), Ty::Queue(y)) => self.unify(&x, &y),
             (Ty::Fiber(x, _), Ty::Fiber(y, _)) => self.unify(&x, &y),
+            (Ty::Applied(d1, xs), Ty::Applied(d2, ys)) if d1 == d2 && xs.len() == ys.len() => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
+            }
+            (Ty::OpTable(m1), Ty::OpTable(m2)) if m1.len() == m2.len() => {
+                for (k, v1) in &m1 {
+                    let Some(v2) = m2.get(k) else {
+                        return Err(format!("op table mismatch: missing op `{}`", k));
+                    };
+                    self.unify(v1, v2)?;
+                }
+                Ok(())
+            }
             (
                 Ty::Fn { params: p1, ret: r1, .. },
                 Ty::Fn { params: p2, ret: r2, .. },
@@ -286,6 +367,13 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         fields: vec![("message".to_string(), Ty::String)],
     };
     error_tags.insert(builtin_ts_eval_error.id.clone(), BUILTIN_TS_EVAL_ERROR_TAG);
+    let builtin_timeout_error = ErrorInfo {
+        id: builtin_timeout_error_id(),
+        vis: Visibility::PubAll,
+        tag: BUILTIN_TIMEOUT_ERROR_TAG,
+        fields: vec![("message".to_string(), Ty::String)],
+    };
+    error_tags.insert(builtin_timeout_error.id.clone(), BUILTIN_TIMEOUT_ERROR_TAG);
 
     // Parse and initialize all packages in topological order
     let mut parsed_pkg_files: Vec<Vec<(PathBuf, ModuleFile)>> = Vec::with_capacity(graph.packages.len());
@@ -295,6 +383,14 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         for imp in &pkg.manifest.imports {
             let target_id = *graph.by_path.get(&imp.path).unwrap();
             imports.insert(imp.alias.clone(), target_id);
+        }
+        if !pkg.is_std {
+            for (std_id, std_pkg) in graph.packages.iter().enumerate() {
+                if std_pkg.is_std {
+                    let alias = std_pkg.path.rsplit('/').next().unwrap_or(&std_pkg.path);
+                    imports.entry(alias.to_string()).or_insert(std_id);
+                }
+            }
         }
 
         let mut files = Vec::new();
@@ -337,6 +433,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
             path: pkg.path.clone(),
             dir: pkg.dir.clone(),
             is_main: pkg.manifest.is_main,
+            is_std: pkg.is_std,
             c_sources,
             native_libs,
             imports,
@@ -370,6 +467,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             AdtInfo {
                                 id: DefId { pkg: pkg_id, name: d.name.clone() },
                                 vis: d.vis,
+                                type_params: d.type_params.clone(),
                                 variants: Vec::new(),
                             },
                         );
@@ -486,6 +584,10 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     }
                     Decl::Layer(d) => {
                         let provides = resolve_cap_name(&packages, pkg_id, &packages[pkg_id].imports, file, &d.provides)?;
+                        let mut errors = BTreeSet::new();
+                        for err in &d.errors {
+                            errors.insert(resolve_error_name(&packages, pkg_id, &packages[pkg_id].imports, file, err)?);
+                        }
                         let mut requires = BTreeSet::new();
                         for req in &d.requires {
                             requires.insert(resolve_cap_name(&packages, pkg_id, &packages[pkg_id].imports, file, req)?);
@@ -496,8 +598,9 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                                 id: DefId { pkg: pkg_id, name: d.name.clone() },
                                 vis: d.vis,
                                 provides,
+                                errors,
                                 requires,
-                                ops: d.ops.iter().map(|o| (o.name.clone(), o.body.clone())).collect(),
+                                kind: d.kind.clone(),
                             },
                         );
                         layer_defs.push((file.clone(), d.clone()));
@@ -711,6 +814,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 builtin_refinement_error: &builtin_refinement_error,
                 builtin_io_error: &builtin_io_error,
                 builtin_ts_eval_error: &builtin_ts_eval_error,
+                builtin_timeout_error: &builtin_timeout_error,
             };
             let (pred_ty, pred_eff) = ctx.check_expr(&rdef.predicate)?;
             ctx.unifier.unify(&Ty::Bool, &pred_ty).map_err(|m| TypeError {
@@ -741,47 +845,234 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     message: format!("layer `{}` cannot implement unknown or builtin capability", ldef.name),
                 });
             };
-            for (op_name, op_ty) in &cap_info.ops {
-                let impl_op = ldef.ops.iter().find(|o| &o.name == op_name);
-                let Some(impl_op) = impl_op else {
-                    return Err(TypeError {
+            let check_op_map = |unifier: &mut Unifier, op_map: &BTreeMap<String, Ty>, span: Span| -> Result<(), TypeError> {
+                for (op_name, op_ty) in &cap_info.ops {
+                    let Some(actual_ty) = op_map.get(op_name) else {
+                        return Err(TypeError {
+                            file: file.clone(),
+                            span,
+                            message: format!("layer `{}` is missing implementation for `{}.{}`", ldef.name, cap_info.id.name, op_name),
+                        });
+                    };
+                    unifier.unify(op_ty, actual_ty).map_err(|m| TypeError {
                         file: file.clone(),
-                        span: ldef.span,
-                        message: format!("layer `{}` is missing implementation for `{}.{}`", ldef.name, cap_info.id.name, op_name),
-                    });
-                };
-                let mut ctx = ExprChecker {
-                    packages: &packages,
-                    current_pkg: Some(pkg_id),
-                    imports: &packages[pkg_id].imports,
-                    file,
-                    unifier: &mut unifier,
-                    locals: BTreeMap::new(),
-                    builtin_refinement_error: &builtin_refinement_error,
-                    builtin_io_error: &builtin_io_error,
-                    builtin_ts_eval_error: &builtin_ts_eval_error,
-                };
-                let (actual_ty, actual_eff) = ctx.check_expr(&impl_op.body)?;
-                ctx.unifier.unify(op_ty, &actual_ty).map_err(|m| TypeError {
-                    file: file.clone(),
-                    span: impl_op.span,
-                    message: format!("layer op `{}` type error: {}", op_name, m),
-                })?;
-                // Check op body caps are covered by layer's `requires`
-                let mut op_caps = actual_eff.caps.clone();
-                if let Ty::Fn { effects, .. } = &actual_ty {
-                    op_caps.extend(effects.caps.iter().cloned());
+                        span,
+                        message: format!("layer op `{}` type error: {}", op_name, m),
+                    })?;
+                    if let Ty::Fn { effects, .. } = unifier.resolve(actual_ty) {
+                        for cap in &effects.caps {
+                            if !linfo.requires.contains(cap) {
+                                return Err(TypeError {
+                                    file: file.clone(),
+                                    span,
+                                    message: format!(
+                                        "layer `{}` operation `{}` requires capability `{}` not declared in layer `with {{ ... }}`",
+                                        ldef.name, op_name, cap
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
-                for cap in &op_caps {
+                Ok(())
+            };
+            let check_layer_effects = |eff: &EffectRow, span: Span, stage: &str| -> Result<(), TypeError> {
+                for err_id in &eff.errors {
+                    if !linfo.errors.contains(err_id) {
+                        return Err(TypeError {
+                            file: file.clone(),
+                            span,
+                            message: format!(
+                                "layer `{}` {} may raise unhandled error `{}` (declare `! [{}]` on layer)",
+                                ldef.name, stage, err_id.name, err_id.name
+                            ),
+                        });
+                    }
+                }
+                for cap in &eff.caps {
                     if !linfo.requires.contains(cap) {
                         return Err(TypeError {
                             file: file.clone(),
-                            span: impl_op.span,
+                            span,
                             message: format!(
-                                "layer `{}` operation `{}` requires capability `{}` not declared in layer `with {{ ... }}`",
-                                ldef.name, op_name, cap
+                                "layer `{}` {} requires capability `{}` not declared in layer `with {{ ... }}`",
+                                ldef.name, stage, cap
                             ),
                         });
+                    }
+                }
+                Ok(())
+            };
+
+            match &ldef.kind {
+                LayerKind::Pure { ops } => {
+                    for (op_name, op_ty) in &cap_info.ops {
+                        let impl_op = ops.iter().find(|o| &o.name == op_name);
+                        let Some(impl_op) = impl_op else {
+                            return Err(TypeError {
+                                file: file.clone(),
+                                span: ldef.span,
+                                message: format!("layer `{}` is missing implementation for `{}.{}`", ldef.name, cap_info.id.name, op_name),
+                            });
+                        };
+                        let mut ctx = ExprChecker {
+                            packages: &packages,
+                            current_pkg: Some(pkg_id),
+                            imports: &packages[pkg_id].imports,
+                            file,
+                            unifier: &mut unifier,
+                            locals: BTreeMap::new(),
+                            builtin_refinement_error: &builtin_refinement_error,
+                            builtin_io_error: &builtin_io_error,
+                            builtin_ts_eval_error: &builtin_ts_eval_error,
+                            builtin_timeout_error: &builtin_timeout_error,
+                        };
+                        let (actual_ty, actual_eff) = ctx.check_expr(&impl_op.body)?;
+                        ctx.unifier.unify(op_ty, &actual_ty).map_err(|m| TypeError {
+                            file: file.clone(),
+                            span: impl_op.span,
+                            message: format!("layer op `{}` type error: {}", op_name, m),
+                        })?;
+                        let mut op_caps = actual_eff.caps.clone();
+                        if let Ty::Fn { effects, .. } = &actual_ty {
+                            op_caps.extend(effects.caps.iter().cloned());
+                        }
+                        for cap in &op_caps {
+                            if !linfo.requires.contains(cap) {
+                                return Err(TypeError {
+                                    file: file.clone(),
+                                    span: impl_op.span,
+                                    message: format!(
+                                        "layer `{}` operation `{}` requires capability `{}` not declared in layer `with {{ ... }}`",
+                                        ldef.name, op_name, cap
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                LayerKind::Effect { body } => {
+                    let mut ctx = ExprChecker {
+                        packages: &packages,
+                        current_pkg: Some(pkg_id),
+                        imports: &packages[pkg_id].imports,
+                        file,
+                        unifier: &mut unifier,
+                        locals: BTreeMap::new(),
+                        builtin_refinement_error: &builtin_refinement_error,
+                        builtin_io_error: &builtin_io_error,
+                        builtin_ts_eval_error: &builtin_ts_eval_error,
+                        builtin_timeout_error: &builtin_timeout_error,
+                    };
+                    let (body_ty, body_eff) = ctx.check_expr(body)?;
+                    check_layer_effects(&body_eff, body.span(), "body")?;
+                    match ctx.unifier.resolve(&body_ty) {
+                        Ty::OpTable(op_map) => {
+                            check_op_map(ctx.unifier, &op_map, body.span())?;
+                        }
+                        other => {
+                            return Err(TypeError {
+                                file: file.clone(),
+                                span: body.span(),
+                                message: format!(
+                                    "effect layer `{}` must evaluate to an operation map `{{ op = ... }}`, found `{}`",
+                                    ldef.name, other
+                                ),
+                            });
+                        }
+                    }
+                }
+                LayerKind::Scoped { acquire, release, make } => {
+                    let mut ctx = ExprChecker {
+                        packages: &packages,
+                        current_pkg: Some(pkg_id),
+                        imports: &packages[pkg_id].imports,
+                        file,
+                        unifier: &mut unifier,
+                        locals: BTreeMap::new(),
+                        builtin_refinement_error: &builtin_refinement_error,
+                        builtin_io_error: &builtin_io_error,
+                        builtin_ts_eval_error: &builtin_ts_eval_error,
+                        builtin_timeout_error: &builtin_timeout_error,
+                    };
+                    let (res_ty, acq_eff) = ctx.check_expr(acquire)?;
+                    check_layer_effects(&acq_eff, acquire.span(), "acquire")?;
+
+                    let (rel_ty, rel_eff) = ctx.check_expr(release)?;
+                    check_layer_effects(&rel_eff, release.span(), "release")?;
+                    match ctx.unifier.resolve(&rel_ty) {
+                        Ty::Fn { params, ret, effects } if params.len() == 1 => {
+                            ctx.unifier.unify(&res_ty, &params[0]).map_err(|m| TypeError {
+                                file: file.clone(),
+                                span: release.span(),
+                                message: format!("scoped layer `{}` release param mismatch: {}", ldef.name, m),
+                            })?;
+                            ctx.unifier.unify(&Ty::Unit, &ret).map_err(|m| TypeError {
+                                file: file.clone(),
+                                span: release.span(),
+                                message: format!("scoped layer `{}` release must return Unit: {}", ldef.name, m),
+                            })?;
+                            for cap in &effects.caps {
+                                if !linfo.requires.contains(cap) {
+                                    return Err(TypeError {
+                                        file: file.clone(),
+                                        span: release.span(),
+                                        message: format!(
+                                            "scoped layer `{}` release requires capability `{}` not declared in layer `with {{ ... }}`",
+                                            ldef.name, cap
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(TypeError {
+                                file: file.clone(),
+                                span: release.span(),
+                                message: format!(
+                                    "scoped layer `{}` release must be a 1-arg function `res -> Unit`, found `{}`",
+                                    ldef.name, other
+                                ),
+                            });
+                        }
+                    }
+
+                    let (make_ty, make_eff) = ctx.check_expr(make)?;
+                    check_layer_effects(&make_eff, make.span(), "make")?;
+                    match ctx.unifier.resolve(&make_ty) {
+                        Ty::Fn { params, ret, effects } if params.len() == 1 => {
+                            ctx.unifier.unify(&res_ty, &params[0]).map_err(|m| TypeError {
+                                file: file.clone(),
+                                span: make.span(),
+                                message: format!("scoped layer `{}` make param mismatch: {}", ldef.name, m),
+                            })?;
+                            check_layer_effects(&effects, make.span(), "make")?;
+                            match ctx.unifier.resolve(&ret) {
+                                Ty::OpTable(op_map) => {
+                                    check_op_map(ctx.unifier, &op_map, make.span())?;
+                                }
+                                other => {
+                                    return Err(TypeError {
+                                        file: file.clone(),
+                                        span: make.span(),
+                                        message: format!(
+                                            "scoped layer `{}` make must return an operation map `{{ op = ... }}`, found `{}`",
+                                            ldef.name, other
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(TypeError {
+                                file: file.clone(),
+                                span: make.span(),
+                                message: format!(
+                                    "scoped layer `{}` make must be a 1-arg function `res -> {{ ... }}`, found `{}`",
+                                    ldef.name, other
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -808,6 +1099,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     builtin_refinement_error: &builtin_refinement_error,
                     builtin_io_error: &builtin_io_error,
                     builtin_ts_eval_error: &builtin_ts_eval_error,
+                    builtin_timeout_error: &builtin_timeout_error,
                 };
                 // Type-check `requires` clauses
                 for req in &finfo.requires {
@@ -969,6 +1261,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 builtin_refinement_error: &builtin_refinement_error,
                 builtin_io_error: &builtin_io_error,
                 builtin_ts_eval_error: &builtin_ts_eval_error,
+                builtin_timeout_error: &builtin_timeout_error,
             };
             let (_, eff) = ctx.check_expr(&tdecl.body)?;
             if !eff.errors.is_empty() {
@@ -1026,6 +1319,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             builtin_refinement_error: &builtin_refinement_error,
                             builtin_io_error: &builtin_io_error,
                             builtin_ts_eval_error: &builtin_ts_eval_error,
+                            builtin_timeout_error: &builtin_timeout_error,
                         };
                         let (_, eff) = ctx.check_expr(&tdecl.body)?;
                         if !eff.errors.is_empty() {
@@ -1062,6 +1356,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         builtin_refinement_error,
         builtin_io_error,
         builtin_ts_eval_error,
+        builtin_timeout_error,
     })
 }
 
@@ -1198,6 +1493,12 @@ fn resolve_error_name(
         }
         return Ok(builtin_ts_eval_error_id());
     }
+    if q.alias.is_none() && q.name == "TimeoutError" {
+        if let Some(err) = packages[current_pkg].errors.get(&q.name) {
+            return Ok(err.id.clone());
+        }
+        return Ok(builtin_timeout_error_id());
+    }
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
     let Some(err) = packages[pid].errors.get(&q.name) else {
         return Err(TypeError {
@@ -1225,6 +1526,7 @@ fn resolve_type_expr(
 ) -> Result<Ty, TypeError> {
     match te {
         TypeExpr::Unit(_) => Ok(Ty::Unit),
+        TypeExpr::Var(name, _) => Ok(Ty::Param(name.clone())),
         TypeExpr::Tuple(es, _) => {
             let mut out = Vec::new();
             for e in es {
@@ -1242,6 +1544,8 @@ fn resolve_type_expr(
                     "Never" => return Ok(Ty::Never),
                     "Ref" => return Ok(Ty::Ref),
                     "Buf" => return Ok(Ty::Buf),
+                    "Schedule" => return Ok(Ty::Schedule),
+                    "Semaphore" => return Ok(Ty::Semaphore),
                     _ => {}
                 }
             }
@@ -1300,8 +1604,50 @@ fn resolve_type_expr(
                     "Vec" => return Ok(Ty::Vec(Box::new(inner))),
                     "Map" => return Ok(Ty::Map(Box::new(inner))),
                     "Slab" => return Ok(Ty::Slab(Box::new(inner))),
+                    "Deferred" => return Ok(Ty::Deferred(Box::new(inner))),
+                    "Queue" => return Ok(Ty::Queue(Box::new(inner))),
                     "Fiber" => return Ok(Ty::Fiber(Box::new(inner), EffectRow::pure())),
                     _ => {}
+                }
+            }
+            if let Ok((pid, is_same)) = resolve_target_pkg(Some(current_pkg), imports, head, file) {
+                let target_adt = packages[pid].adts.get(&head.name).map(|a| (a, is_same)).or_else(|| {
+                    if head.alias.is_none() {
+                        for alias in ["option", "result"] {
+                            if let Some(&spid) = imports.get(alias) {
+                                if let Some(a) = packages[spid].adts.get(&head.name) {
+                                    return Some((a, false));
+                                }
+                            }
+                        }
+                    }
+                    None
+                });
+                if let Some((adt, same)) = target_adt {
+                    if !same && adt.vis == Visibility::Private {
+                        return Err(TypeError {
+                            file: file.clone(),
+                            span: *span,
+                            message: format!("type `{}` is private", head.name),
+                        });
+                    }
+                    if adt.type_params.len() != args.len() {
+                        return Err(TypeError {
+                            file: file.clone(),
+                            span: *span,
+                            message: format!(
+                                "type `{}` expects {} type argument(s), got {}",
+                                head.name,
+                                adt.type_params.len(),
+                                args.len()
+                            ),
+                        });
+                    }
+                    let mut resolved_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        resolved_args.push(resolve_type_expr(packages, current_pkg, imports, file, a)?);
+                    }
+                    return Ok(Ty::Applied(adt.id.clone(), resolved_args));
                 }
             }
             Err(TypeError {
@@ -1338,6 +1684,7 @@ struct ExprChecker<'a> {
     builtin_refinement_error: &'a ErrorInfo,
     builtin_io_error: &'a ErrorInfo,
     builtin_ts_eval_error: &'a ErrorInfo,
+    builtin_timeout_error: &'a ErrorInfo,
 }
 
 impl<'a> ExprChecker<'a> {
@@ -1381,6 +1728,16 @@ impl<'a> ExprChecker<'a> {
             }
             Expr::Var(q) => self.check_var(q),
             Expr::CapOp { cap, op, span } => self.check_cap_op(cap, op, *span),
+            Expr::OpTable { ops, .. } => {
+                let mut map = BTreeMap::new();
+                let mut eff = EffectRow::pure();
+                for op in ops {
+                    let (ty, e) = self.check_expr(&op.body)?;
+                    eff.union(&e);
+                    map.insert(op.name.clone(), ty);
+                }
+                Ok((Ty::OpTable(map), eff))
+            }
             Expr::RecordLit { name, fields, span } => self.check_record_or_error_lit(name, fields, *span),
             Expr::FieldAccess { target, field, span } => self.check_field_access(target, field, *span),
             Expr::Block(stmts, _) => {
@@ -1531,7 +1888,7 @@ impl<'a> ExprChecker<'a> {
                                 return Err(self.err(*span, "non-exhaustive match on Bool (missing `true` or `false`)"));
                             }
                         }
-                        Ty::Named(def_id) => {
+                        Ty::Named(def_id) | Ty::Applied(def_id, _) => {
                             if let Some(adt) = self.packages[def_id.pkg].adts.get(&def_id.name) {
                                 let missing: Vec<&str> = adt
                                     .variants
@@ -1624,18 +1981,19 @@ impl<'a> ExprChecker<'a> {
             }
             Expr::Provide { layer, body, span } => {
                 let (lty, mut eff) = self.check_expr(layer)?;
-                let (provides, requires) = match self.unifier.resolve(&lty) {
-                    Ty::Layer { provides, requires } => (provides, requires),
+                let (provides, layer_errors, requires) = match self.unifier.resolve(&lty) {
+                    Ty::Layer { provides, errors, requires } => (provides, errors, requires),
                     other => {
                         return Err(self.err(*span, format!("`Effect.provide` expects a Layer, found `{}`", other)));
                     }
                 };
                 let (bty, mut beff) = self.check_expr(body)?;
-                // Subtract provided capabilities from body's R, then add layer's requirements!
+                // Subtract provided capabilities from body's R, then add layer's requirements & construction errors!
                 for p in &provides {
                     beff.caps.remove(p);
                 }
                 beff.caps.extend(requires);
+                beff.errors.extend(layer_errors);
                 eff.union(&beff);
                 Ok((bty, eff))
             }
@@ -1645,18 +2003,20 @@ impl<'a> ExprChecker<'a> {
                 eff.union(&eff2);
                 match (self.unifier.resolve(&t1), self.unifier.resolve(&t2)) {
                     (
-                        Ty::Layer { provides: p1, requires: r1 },
-                        Ty::Layer { provides: p2, requires: r2 },
+                        Ty::Layer { provides: p1, errors: e1, requires: r1 },
+                        Ty::Layer { provides: p2, errors: e2, requires: r2 },
                     ) => {
                         let mut provides = p1.clone();
                         provides.extend(p2);
+                        let mut errors = e1;
+                        errors.extend(e2);
                         let mut requires = r1;
                         for r in r2 {
                             if !p1.contains(&r) {
                                 requires.insert(r);
                             }
                         }
-                        Ok((Ty::Layer { provides, requires }, eff))
+                        Ok((Ty::Layer { provides, errors, requires }, eff))
                     }
                     (a, b) => Err(self.err(
                         *span,
@@ -1777,6 +2137,14 @@ impl<'a> ExprChecker<'a> {
             }
             return Ok(self.builtin_ts_eval_error);
         }
+        if q.alias.is_none() && q.name == "TimeoutError" {
+            if let Some(pid) = self.current_pkg {
+                if let Some(err) = self.packages[pid].errors.get(&q.name) {
+                    return Ok(err);
+                }
+            }
+            return Ok(self.builtin_timeout_error);
+        }
         let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, q, self.file)?;
         let Some(err) = self.packages[pid].errors.get(&q.name) else {
             return Err(self.err(span, format!("unknown error `{}`", q.name)));
@@ -1810,14 +2178,14 @@ impl<'a> ExprChecker<'a> {
             if !is_same && f.vis == Visibility::Private {
                 return Err(self.err(q.span, format!("function `{}` is private to package `{}`", q.name, pkg.path)));
             }
-            return Ok((
-                Ty::Fn {
-                    params: f.params.iter().map(|(_, t)| t.clone()).collect(),
-                    ret: Box::new(f.ret.clone()),
-                    effects: f.effects.clone(),
-                },
-                EffectRow::pure(),
-            ));
+            let fn_ty = Ty::Fn {
+                params: f.params.iter().map(|(_, t)| t.clone()).collect(),
+                ret: Box::new(f.ret.clone()),
+                effects: f.effects.clone(),
+            };
+            let mut param_map = BTreeMap::new();
+            let inst_ty = self.unifier.instantiate_params(&fn_ty, &mut param_map);
+            return Ok((inst_ty, EffectRow::pure()));
         }
 
         // Foreign function (marks has_linear_resource = true for POPL 2024 control-flow linearity!)
@@ -1843,7 +2211,11 @@ impl<'a> ExprChecker<'a> {
             let mut provides = BTreeSet::new();
             provides.insert(l.provides.clone());
             return Ok((
-                Ty::Layer { provides, requires: l.requires.clone() },
+                Ty::Layer {
+                    provides,
+                    errors: l.errors.clone(),
+                    requires: l.requires.clone(),
+                },
                 EffectRow::pure(),
             ));
         }
@@ -1858,37 +2230,80 @@ impl<'a> ExprChecker<'a> {
             }
         }
 
-        // ADT constructor
-        for adt in pkg.adts.values() {
-            if let Some(v) = adt.variants.iter().find(|v| v.name == q.name) {
-                if !is_same {
-                    match adt.vis {
-                        Visibility::Private => {
-                            return Err(self.err(q.span, format!("type `{}` is private", adt.id.name)));
-                        }
-                        Visibility::Pub => {
-                            return Err(self.err(
-                                q.span,
-                                format!(
-                                    "cannot construct opaque `pub` type `{}` via constructor `{}` outside its defining package (declare `pub(all) type` or use a `pub fn` smart constructor)",
-                                    adt.id.name, v.name
-                                ),
-                            ));
-                        }
-                        Visibility::PubAll => {}
+        // ADT constructor (local / explicit alias, or implicit prelude fallback for Option/Result)
+        let mut search_pkgs: Vec<(PkgId, bool)> = vec![(pid, is_same)];
+        if q.alias.is_none() {
+            for alias in ["option", "result"] {
+                if let Some(&spid) = self.imports.get(alias) {
+                    if spid != pid {
+                        search_pkgs.push((spid, false));
                     }
                 }
-                if v.fields.is_empty() {
-                    return Ok((Ty::Named(adt.id.clone()), EffectRow::pure()));
-                } else {
-                    return Ok((
-                        Ty::Fn {
-                            params: v.fields.clone(),
-                            ret: Box::new(Ty::Named(adt.id.clone())),
-                            effects: EffectRow::pure(),
-                        },
-                        EffectRow::pure(),
-                    ));
+            }
+        }
+        for (spid, sp_same) in search_pkgs {
+            for adt in self.packages[spid].adts.values() {
+                if let Some(v) = adt.variants.iter().find(|v| v.name == q.name) {
+                    if !sp_same {
+                        match adt.vis {
+                            Visibility::Private => {
+                                return Err(self.err(q.span, format!("type `{}` is private", adt.id.name)));
+                            }
+                            Visibility::Pub => {
+                                return Err(self.err(
+                                    q.span,
+                                    format!(
+                                        "cannot construct opaque `pub` type `{}` via constructor `{}` outside its defining package (declare `pub(all) type` or use a `pub fn` smart constructor)",
+                                        adt.id.name, v.name
+                                    ),
+                                ));
+                            }
+                            Visibility::PubAll => {}
+                        }
+                    }
+                    if adt.type_params.is_empty() {
+                        if v.fields.is_empty() {
+                            return Ok((Ty::Named(adt.id.clone()), EffectRow::pure()));
+                        } else {
+                            return Ok((
+                                Ty::Fn {
+                                    params: v.fields.clone(),
+                                    ret: Box::new(Ty::Named(adt.id.clone())),
+                                    effects: EffectRow::pure(),
+                                },
+                                EffectRow::pure(),
+                            ));
+                        }
+                    } else {
+                        let mut param_map = BTreeMap::new();
+                        let type_args: Vec<Ty> = adt
+                            .type_params
+                            .iter()
+                            .map(|tp| {
+                                let fresh = self.unifier.fresh();
+                                param_map.insert(tp.clone(), fresh.clone());
+                                fresh
+                            })
+                            .collect();
+                        let ret_ty = Ty::Applied(adt.id.clone(), type_args);
+                        if v.fields.is_empty() {
+                            return Ok((ret_ty, EffectRow::pure()));
+                        } else {
+                            let inst_fields: Vec<Ty> = v
+                                .fields
+                                .iter()
+                                .map(|ft| self.unifier.instantiate_params(ft, &mut param_map))
+                                .collect();
+                            return Ok((
+                                Ty::Fn {
+                                    params: inst_fields,
+                                    ret: Box::new(ret_ty),
+                                    effects: EffectRow::pure(),
+                                },
+                                EffectRow::pure(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2083,6 +2498,81 @@ impl<'a> ExprChecker<'a> {
                 eff.union(&e1);
                 eff.union(&e2);
                 Ok(Some((Ty::Tuple(vec![r1, r2]), eff)))
+            }
+            ("fiber", "race") => {
+                if args.len() != 2 {
+                    return Err(self.err(span, "@fiber.race expects 2 thunk arguments"));
+                }
+                let (t1, mut eff) = self.check_expr(&args[0])?;
+                let (t2, eff2) = self.check_expr(&args[1])?;
+                eff.union(&eff2);
+                eff.has_linear_resource = true;
+                let (r1, e1) = self.expect_thunk(&t1, args[0].span())?;
+                let (r2, e2) = self.expect_thunk(&t2, args[1].span())?;
+                self.unifier.unify(&r1, &r2).map_err(|m| self.err(span, m))?;
+                eff.union(&e1);
+                eff.union(&e2);
+                Ok(Some((self.unifier.resolve(&r1), eff)))
+            }
+            ("clock", "timeout") => {
+                if args.len() != 2 {
+                    return Err(self.err(span, "@clock.timeout expects 2 arguments: ms and thunk"));
+                }
+                let (ms_ty, mut eff) = self.check_expr(&args[0])?;
+                self.unifier.unify(&Ty::Int, &ms_ty).map_err(|m| self.err(args[0].span(), m))?;
+                let (thunk_ty, teff) = self.check_expr(&args[1])?;
+                eff.union(&teff);
+                eff.has_linear_resource = true;
+                let (ret, thunk_eff) = self.expect_thunk(&thunk_ty, args[1].span())?;
+                eff.union(&thunk_eff);
+                eff.caps.insert(CapId::Builtin("Clock".to_string()));
+                eff.errors.insert(builtin_timeout_error_id());
+                Ok(Some((ret, eff)))
+            }
+            ("scope", "ensuring") | ("scope", "onInterrupt") => {
+                if args.len() != 2 {
+                    return Err(self.err(span, format!("@scope.{} expects 2 thunk arguments", name)));
+                }
+                let (body_ty, mut eff) = self.check_expr(&args[0])?;
+                let (fin_ty, feff) = self.check_expr(&args[1])?;
+                eff.union(&feff);
+                eff.has_linear_resource = true;
+                let (ret, body_eff) = self.expect_thunk(&body_ty, args[0].span())?;
+                let (fin_ret, fin_eff) = self.expect_thunk(&fin_ty, args[1].span())?;
+                self.unifier.unify(&Ty::Unit, &fin_ret).map_err(|m| self.err(args[1].span(), m))?;
+                eff.union(&body_eff);
+                eff.caps.extend(fin_eff.caps);
+                Ok(Some((ret, eff)))
+            }
+            ("schedule", "retry") => {
+                if args.len() != 2 {
+                    return Err(self.err(span, "Effect.retry / @schedule.retry expects 2 arguments: schedule and thunk"));
+                }
+                let (sched_ty, mut eff) = self.check_expr(&args[0])?;
+                self.unifier.unify(&Ty::Schedule, &sched_ty).map_err(|m| self.err(args[0].span(), m))?;
+                let (thunk_ty, teff) = self.check_expr(&args[1])?;
+                eff.union(&teff);
+                eff.has_linear_resource = true;
+                let (ret, thunk_eff) = self.expect_thunk(&thunk_ty, args[1].span())?;
+                eff.union(&thunk_eff);
+                eff.caps.insert(CapId::Builtin("Clock".to_string()));
+                Ok(Some((ret, eff)))
+            }
+            ("semaphore", "withPermits") => {
+                if args.len() != 3 {
+                    return Err(self.err(span, "@semaphore.withPermits expects 3 arguments: sem, permits, thunk"));
+                }
+                let (sem_ty, mut eff) = self.check_expr(&args[0])?;
+                self.unifier.unify(&Ty::Semaphore, &sem_ty).map_err(|m| self.err(args[0].span(), m))?;
+                let (n_ty, neff) = self.check_expr(&args[1])?;
+                eff.union(&neff);
+                self.unifier.unify(&Ty::Int, &n_ty).map_err(|m| self.err(args[1].span(), m))?;
+                let (thunk_ty, teff) = self.check_expr(&args[2])?;
+                eff.union(&teff);
+                eff.has_linear_resource = true;
+                let (ret, thunk_eff) = self.expect_thunk(&thunk_ty, args[2].span())?;
+                eff.union(&thunk_eff);
+                Ok(Some((ret, eff)))
             }
             ("fiber", "all") => {
                 if args.len() != 1 {
@@ -2561,6 +3051,95 @@ impl<'a> ExprChecker<'a> {
                 ret: Box::new(Ty::Int),
                 effects: EffectRow::linear(),
             }),
+            ("schedule", "recurs") => Some(Ty::Fn {
+                params: vec![Ty::Int],
+                ret: Box::new(Ty::Schedule),
+                effects: EffectRow::pure(),
+            }),
+            ("schedule", "spaced") => Some(Ty::Fn {
+                params: vec![Ty::Int],
+                ret: Box::new(Ty::Schedule),
+                effects: EffectRow::pure(),
+            }),
+            ("schedule", "exponential") => Some(Ty::Fn {
+                params: vec![Ty::Int],
+                ret: Box::new(Ty::Schedule),
+                effects: EffectRow::pure(),
+            }),
+            ("schedule", "maxRetries") => Some(Ty::Fn {
+                params: vec![Ty::Int, Ty::Schedule],
+                ret: Box::new(Ty::Schedule),
+                effects: EffectRow::pure(),
+            }),
+            ("deferred", "make") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Unit],
+                    ret: Box::new(Ty::Deferred(Box::new(a))),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("deferred", "succeed") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Deferred(Box::new(a.clone())), a],
+                    ret: Box::new(Ty::Bool),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("deferred", "await") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Deferred(Box::new(a.clone()))],
+                    ret: Box::new(a),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("queue", "bounded") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Int],
+                    ret: Box::new(Ty::Queue(Box::new(a))),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("queue", "unbounded") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Unit],
+                    ret: Box::new(Ty::Queue(Box::new(a))),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("queue", "offer") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Queue(Box::new(a.clone())), a],
+                    ret: Box::new(Ty::Unit),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("queue", "take") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Queue(Box::new(a.clone()))],
+                    ret: Box::new(a),
+                    effects: EffectRow::linear(),
+                })
+            }
+            ("queue", "size") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Queue(Box::new(a))],
+                    ret: Box::new(Ty::Int),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("semaphore", "make") => Some(Ty::Fn {
+                params: vec![Ty::Int],
+                ret: Box::new(Ty::Semaphore),
+                effects: EffectRow::linear(),
+            }),
             _ => None,
         }
     }
@@ -2590,31 +3169,70 @@ impl<'a> ExprChecker<'a> {
             }
             Pattern::Ctor { name, args, span: pspan } => {
                 let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, name, self.file)?;
-                let pkg = &self.packages[pid];
-                for adt in pkg.adts.values() {
-                    if let Some(v) = adt.variants.iter().find(|v| v.name == name.name) {
-                        if !is_same && adt.vis != Visibility::PubAll {
-                            return Err(self.err(
-                                *pspan,
-                                format!(
-                                    "cannot pattern-match constructor `{}` of opaque `pub` type `{}` outside its defining package",
-                                    v.name, adt.id.name
-                                ),
-                            ));
+                let mut search_pkgs: Vec<(PkgId, bool)> = vec![(pid, is_same)];
+                if name.alias.is_none() {
+                    for alias in ["option", "result"] {
+                        if let Some(&spid) = self.imports.get(alias) {
+                            if spid != pid {
+                                search_pkgs.push((spid, false));
+                            }
                         }
-                        self.unifier
-                            .unify(&Ty::Named(adt.id.clone()), &ty)
-                            .map_err(|m| self.err(*pspan, m))?;
-                        if v.fields.len() != args.len() {
-                            return Err(self.err(
-                                *pspan,
-                                format!("constructor `{}` expects {} field(s), got {}", v.name, v.fields.len(), args.len()),
-                            ));
+                    }
+                }
+                for (spid, sp_same) in search_pkgs {
+                    let pkg = &self.packages[spid];
+                    for adt in pkg.adts.values() {
+                        if let Some(v) = adt.variants.iter().find(|v| v.name == name.name) {
+                            if !sp_same && adt.vis != Visibility::PubAll {
+                                return Err(self.err(
+                                    *pspan,
+                                    format!(
+                                        "cannot pattern-match constructor `{}` of opaque `pub` type `{}` outside its defining package",
+                                        v.name, adt.id.name
+                                    ),
+                                ));
+                            }
+                            if adt.type_params.is_empty() {
+                                self.unifier
+                                    .unify(&Ty::Named(adt.id.clone()), &ty)
+                                    .map_err(|m| self.err(*pspan, m))?;
+                                if v.fields.len() != args.len() {
+                                    return Err(self.err(
+                                        *pspan,
+                                        format!("constructor `{}` expects {} field(s), got {}", v.name, v.fields.len(), args.len()),
+                                    ));
+                                }
+                                for (p, ft) in args.iter().zip(v.fields.iter()) {
+                                    self.bind_pattern(p, ft, *pspan)?;
+                                }
+                            } else {
+                                let mut param_map = BTreeMap::new();
+                                let type_args: Vec<Ty> = adt
+                                    .type_params
+                                    .iter()
+                                    .map(|tp| {
+                                        let fresh = self.unifier.fresh();
+                                        param_map.insert(tp.clone(), fresh.clone());
+                                        fresh
+                                    })
+                                    .collect();
+                                self.unifier
+                                    .unify(&Ty::Applied(adt.id.clone(), type_args), &ty)
+                                    .map_err(|m| self.err(*pspan, m))?;
+                                if v.fields.len() != args.len() {
+                                    return Err(self.err(
+                                        *pspan,
+                                        format!("constructor `{}` expects {} field(s), got {}", v.name, v.fields.len(), args.len()),
+                                    ));
+                                }
+                                for (p, ft) in args.iter().zip(v.fields.iter()) {
+                                    let inst_ft = self.unifier.instantiate_params(ft, &mut param_map);
+                                    let resolved_ft = self.unifier.resolve(&inst_ft);
+                                    self.bind_pattern(p, &resolved_ft, *pspan)?;
+                                }
+                            }
+                            return Ok(());
                         }
-                        for (p, ft) in args.iter().zip(v.fields.iter()) {
-                            self.bind_pattern(p, ft, *pspan)?;
-                        }
-                        return Ok(());
                     }
                 }
                 Err(self.err(*pspan, format!("unknown constructor `{}`", name.name)))

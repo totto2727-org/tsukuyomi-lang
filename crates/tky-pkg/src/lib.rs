@@ -28,6 +28,7 @@ pub struct PkgManifest {
 pub struct Package {
     pub path: String,
     pub dir: PathBuf,
+    pub is_std: bool,
     pub manifest: PkgManifest,
     pub source_files: Vec<PathBuf>,
     pub wbtest_files: Vec<PathBuf>,
@@ -319,6 +320,94 @@ fn collect_pkg_dirs(current: &Path, out: &mut Vec<PathBuf>) -> Result<(), PkgErr
     Ok(())
 }
 
+fn find_std_dir(root_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("TKY_STD_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("option").join("tky.pkg").is_file() {
+            return Some(p);
+        }
+    }
+    let mut cur = Some(root_dir);
+    while let Some(dir) = cur {
+        let candidate = dir.join("std");
+        if candidate.join("option").join("tky.pkg").is_file() {
+            return Some(candidate);
+        }
+        cur = dir.parent();
+    }
+    let manifest_std = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("std");
+    if manifest_std.join("option").join("tky.pkg").is_file() {
+        return Some(manifest_std);
+    }
+    None
+}
+
+fn load_package_dir(
+    dir: PathBuf,
+    pkg_path: String,
+    is_std: bool,
+) -> Result<Package, PkgError> {
+    let manifest_path = dir.join("tky.pkg");
+    let manifest_src = fs::read_to_string(&manifest_path).map_err(|e| PkgError::Io {
+        path: manifest_path.clone(),
+        message: e.to_string(),
+    })?;
+    let manifest = parse_pkg_manifest(&manifest_path, &manifest_src)?;
+
+    let mut seen_aliases = BTreeSet::new();
+    for imp in &manifest.imports {
+        if !seen_aliases.insert(imp.alias.clone()) {
+            return Err(PkgError::DuplicateAlias {
+                pkg: pkg_path,
+                alias: imp.alias.clone(),
+            });
+        }
+    }
+
+    let mut source_files = Vec::new();
+    let mut wbtest_files = Vec::new();
+    let mut bbtest_files = Vec::new();
+
+    let entries = fs::read_dir(&dir).map_err(|e| PkgError::Io {
+        path: dir.clone(),
+        message: e.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| PkgError::Io {
+            path: dir.clone(),
+            message: e.to_string(),
+        })?;
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                if fname.ends_with("_wbtest.tky") {
+                    wbtest_files.push(p);
+                } else if fname.ends_with("_test.tky") {
+                    bbtest_files.push(p);
+                } else if fname.ends_with(".tky") {
+                    source_files.push(p);
+                }
+            }
+        }
+    }
+    source_files.sort();
+    wbtest_files.sort();
+    bbtest_files.sort();
+
+    Ok(Package {
+        path: pkg_path,
+        dir,
+        is_std,
+        manifest,
+        source_files,
+        wbtest_files,
+        bbtest_files,
+    })
+}
+
 pub fn discover_workspace(root_dir: &Path) -> Result<WorkspaceGraph, PkgError> {
     let mod_path = root_dir.join("tky.mod");
     let mod_content = fs::read_to_string(&mod_path).map_err(|e| PkgError::Io {
@@ -334,14 +423,28 @@ pub fn discover_workspace(root_dir: &Path) -> Result<WorkspaceGraph, PkgError> {
     }
 
     let mut raw_pkgs: BTreeMap<String, Package> = BTreeMap::new();
-    for dir in pkg_dirs {
-        let manifest_path = dir.join("tky.pkg");
-        let manifest_src = fs::read_to_string(&manifest_path).map_err(|e| PkgError::Io {
-            path: manifest_path.clone(),
-            message: e.to_string(),
-        })?;
-        let manifest = parse_pkg_manifest(&manifest_path, &manifest_src)?;
 
+    // Auto-discover bundled std/ packages (std/option, std/result, std/core, ...)
+    if let Some(std_dir) = find_std_dir(root_dir) {
+        let mut std_pkg_dirs = Vec::new();
+        collect_pkg_dirs(&std_dir, &mut std_pkg_dirs)?;
+        for sdir in std_pkg_dirs {
+            let rel = sdir.strip_prefix(&std_dir).unwrap_or(Path::new(""));
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let pkg_path = format!("std/{}", rel_str);
+            let pkg = load_package_dir(sdir, pkg_path.clone(), true)?;
+            raw_pkgs.insert(pkg_path, pkg);
+        }
+    }
+
+    for dir in pkg_dirs {
         let rel = dir.strip_prefix(root_dir).unwrap_or(Path::new(""));
         let pkg_path = if rel.as_os_str().is_empty() {
             module.name.clone()
@@ -353,59 +456,8 @@ pub fn discover_workspace(root_dir: &Path) -> Result<WorkspaceGraph, PkgError> {
                 .join("/");
             format!("{}/{}", module.name, rel_str)
         };
-
-        // Check duplicate aliases
-        let mut seen_aliases = BTreeSet::new();
-        for imp in &manifest.imports {
-            if !seen_aliases.insert(imp.alias.clone()) {
-                return Err(PkgError::DuplicateAlias {
-                    pkg: pkg_path,
-                    alias: imp.alias.clone(),
-                });
-            }
-        }
-
-        let mut source_files = Vec::new();
-        let mut wbtest_files = Vec::new();
-        let mut bbtest_files = Vec::new();
-
-        let entries = fs::read_dir(&dir).map_err(|e| PkgError::Io {
-            path: dir.clone(),
-            message: e.to_string(),
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|e| PkgError::Io {
-                path: dir.clone(),
-                message: e.to_string(),
-            })?;
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if fname.ends_with("_wbtest.tky") {
-                        wbtest_files.push(p);
-                    } else if fname.ends_with("_test.tky") {
-                        bbtest_files.push(p);
-                    } else if fname.ends_with(".tky") {
-                        source_files.push(p);
-                    }
-                }
-            }
-        }
-        source_files.sort();
-        wbtest_files.sort();
-        bbtest_files.sort();
-
-        raw_pkgs.insert(
-            pkg_path.clone(),
-            Package {
-                path: pkg_path,
-                dir,
-                manifest,
-                source_files,
-                wbtest_files,
-                bbtest_files,
-            },
-        );
+        let pkg = load_package_dir(dir, pkg_path.clone(), false)?;
+        raw_pkgs.insert(pkg_path, pkg);
     }
 
     // Verify all imports exist and build adjacency / indegree for topological sort.
@@ -431,8 +483,19 @@ pub fn discover_workspace(root_dir: &Path) -> Result<WorkspaceGraph, PkgError> {
 
     let mut queue: VecDeque<String> = indegree
         .iter()
-        .filter_map(|(k, &deg)| if deg == 0 { Some(k.clone()) } else { None })
+        .filter_map(|(k, &deg)| {
+            if deg == 0 && raw_pkgs[k].is_std {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
         .collect();
+    for (k, &deg) in &indegree {
+        if deg == 0 && !raw_pkgs[k].is_std {
+            queue.push_back(k.clone());
+        }
+    }
 
     let mut sorted_paths = Vec::with_capacity(raw_pkgs.len());
     while let Some(node) = queue.pop_front() {
