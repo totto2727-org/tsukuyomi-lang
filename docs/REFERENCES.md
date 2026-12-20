@@ -35,6 +35,7 @@ Recorded on `2026-12-20`.
 | `bytecodealliance/wasm-tools` | https://github.com/bytecodealliance/wasm-tools | `HEAD` (2026-12-20) | `c42b6f1e79b4aa64cc5fa570d4bcaba3139a5f2c` | Reference check at design time |
 | `bytecodealliance/wasmtime` | https://github.com/bytecodealliance/wasmtime | tag `v45.0.2` | `a7c209dfb4fd584c65b532f82d98a19031cd49ec` | Component Model execution verification (`wasmtime 45.0.2` via Nix) |
 | `bytecodealliance/wasmtime` | https://github.com/bytecodealliance/wasmtime | `HEAD` (2026-12-20) | `150776ea0b44aca413f97aa259968c9c7da83649` | Reference check at design time |
+| `totto2727-org/admiral` | https://github.com/totto2727-org/admiral | `HEAD` (2026-12-20) | `ffbecd2e41b01b7779c05cfa1d9851f3e99b0092` | `std/cli` (`@cli`) declarative options, 4-stage `argv > env > config > default`, field-level interactive `Editor`, `renderSchema`, and `.gitignore`-aware target-file discovery |
 
 ## Local Toolchains Observed at Reference Time
 
