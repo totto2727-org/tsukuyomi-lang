@@ -13,7 +13,10 @@ ignore = [
   "compiler/**",
   "crates/tky-cranelift-bridge/**",
   "crates/tky-ibex-bridge/**",
+  "docs-site/**",
+  "editors/**",
   "examples/**",
   "scripts/**",
   "std/**",
+  "tools/**",
 ]
