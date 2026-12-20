@@ -1,0 +1,883 @@
+-- Canonical offside-rule formatter for Tsukuyomi (.tky and .tkyx)
+
+pub(all) record FormatDiag {
+  file : String,
+  line : Int,
+  col : Int,
+  endLine : Int,
+  endCol : Int,
+  code : String,
+  message : String,
+  expected : String,
+  actual : String
+}
+
+pub(all) record FormatEdit {
+  startLine : Int,
+  startCol : Int,
+  endLine : Int,
+  endCol : Int,
+  replacement : String
+}
+
+record IndentEntry {
+  srcIndent : Int,
+  canonIndent : Int
+}
+
+record FmtState {
+  indentStack : Array IndentEntry,
+  braceDepth : Int,
+  inLinkBlock : Bool,
+  linkBraceDepth : Int,
+  prevBlank : Bool,
+  emittedAny : Bool,
+  afterHeader : Bool
+}
+
+record LineSplit {
+  rawIndent : Int,
+  codePart : String,
+  commentPart : String,
+  ok : Bool,
+  errMsg : String
+}
+
+type TokKind =
+  | FmtStr
+  | FmtWord
+  | FmtNum
+  | FmtOp
+  | FmtPunct
+  | FmtAt
+  | FmtBackslash
+
+record FmtTok {
+  kind : TokKind,
+  text : String
+}
+
+-- ---- Character & String Helpers ----
+
+fn normalizeLineEndings : String -> String
+fn normalizeLineEndings src =
+  let n = @str.len src
+  let buf = @mutableBuffer.withCapacity n
+  let _ = normEolRange src 0 n buf
+  @mutableBuffer.toString buf
+
+fn normEolRange : String -> Int -> Int -> MutableBuffer -> Unit
+fn normEolRange src i n buf =
+  if i >= n then
+    ()
+  else
+    let b = @str.byteAt src i
+    if b == 13 then
+      let _ = @mutableBuffer.pushByte buf 10
+      let nextI = if i + 1 < n && @str.byteAt src (i + 1) == 10 then i + 2 else i + 1
+      normEolRange src nextI n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      normEolRange src (i + 1) n buf
+
+fn isHorizWs : Int -> Bool
+fn isHorizWs b = b == 32 || b == 9
+
+fn isDigit : Int -> Bool
+fn isDigit b = b >= 48 && b <= 57
+
+fn isAlpha : Int -> Bool
+fn isAlpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+fn isIdentChar : Int -> Bool
+fn isIdentChar b = isAlpha b || isDigit b
+
+fn trimRightHoriz : String -> String
+fn trimRightHoriz s =
+  let n = @str.len s
+  let endI = findTrimRight s n
+  @str.slice s 0 endI
+
+fn findTrimRight : String -> Int -> Int
+fn findTrimRight s endI =
+  if endI <= 0 then
+    0
+  else if isHorizWs (@str.byteAt s (endI - 1)) then
+    findTrimRight s (endI - 1)
+  else
+    endI
+
+fn trimLeftHoriz : String -> String
+fn trimLeftHoriz s =
+  let n = @str.len s
+  let startI = findTrimLeft s 0 n
+  @str.slice s startI n
+
+fn findTrimLeft : String -> Int -> Int -> Int
+fn findTrimLeft s i n =
+  if i >= n then
+    n
+  else if isHorizWs (@str.byteAt s i) then
+    findTrimLeft s (i + 1) n
+  else
+    i
+
+fn isAllWsLine : String -> Bool
+fn isAllWsLine line =
+  @str.len (trimLeftHoriz line) == 0
+
+fn computeLeadingIndent : String -> Int -> Int -> Int -> (Int, Int)
+fn computeLeadingIndent line i n cols =
+  if i >= n then
+    (i, cols)
+  else
+    let b = @str.byteAt line i
+    if b == 32 then
+      computeLeadingIndent line (i + 1) n (cols + 1)
+    else if b == 9 then
+      computeLeadingIndent line (i + 1) n (cols + 2)
+    else
+      (i, cols)
+
+fn pushSpaces : MutableBuffer -> Int -> Unit
+fn pushSpaces buf count =
+  if count <= 0 then
+    ()
+  else
+    let _ = @mutableBuffer.pushByte buf 32
+    pushSpaces buf (count - 1)
+
+-- ---- String-Aware Code / Comment Splitter ----
+
+fn findStringEnd : String -> Int -> Int -> Int
+fn findStringEnd line i n =
+  if i >= n then
+    -1
+  else
+    let b = @str.byteAt line i
+    if b == 92 then
+      if i + 1 >= n then -1 else findStringEnd line (i + 2) n
+    else if b == 34 then
+      i + 1
+    else
+      findStringEnd line (i + 1) n
+
+fn scanCodeComment : String -> Int -> Int -> Int
+fn scanCodeComment line i n =
+  if i >= n then
+    n
+  else
+    let b = @str.byteAt line i
+    if b == 34 then
+      let endS = findStringEnd line (i + 1) n
+      if endS < 0 then -1 else scanCodeComment line endS n
+    else if b == 45 && i + 1 < n && @str.byteAt line (i + 1) == 45 then
+      i
+    else
+      scanCodeComment line (i + 1) n
+
+fn splitLineCodeComment : String -> Int -> LineSplit
+fn splitLineCodeComment line lineNo =
+  let n = @str.len line
+  let (startIdx, rawIndent) = computeLeadingIndent line 0 n 0
+  if startIdx >= n then
+    LineSplit { rawIndent = 0, codePart = "", commentPart = "", ok = true, errMsg = "" }
+  else
+    let commentIdx = scanCodeComment line startIdx n
+    if commentIdx < 0 then
+      LineSplit {
+        rawIndent = rawIndent,
+        codePart = "",
+        commentPart = "",
+        ok = false,
+        errMsg = "unterminated string literal on line " ++ @int.toString lineNo
+      }
+    else
+      let codePart = trimRightHoriz (@str.slice line startIdx commentIdx)
+      let commentPart =
+        if commentIdx < n then
+          trimRightHoriz (@str.slice line commentIdx n)
+        else
+          ""
+      LineSplit {
+        rawIndent = rawIndent,
+        codePart = codePart,
+        commentPart = commentPart,
+        ok = true,
+        errMsg = ""
+      }
+
+-- ---- Line Tokenizer for Canonical Spacing ----
+
+fn scanWordEnd : String -> Int -> Int -> Int
+fn scanWordEnd s i n =
+  if i >= n then
+    i
+  else if isIdentChar (@str.byteAt s i) then
+    scanWordEnd s (i + 1) n
+  else
+    i
+
+fn scanNumEnd : String -> Int -> Int -> Int
+fn scanNumEnd s i n =
+  if i >= n then
+    i
+  else
+    let b = @str.byteAt s i
+    if isDigit b || b == 95 then
+      scanNumEnd s (i + 1) n
+    else
+      i
+
+fn isTwoCharOp : Int -> Int -> Bool
+fn isTwoCharOp b nextB =
+  (b == 45 && nextB == 62)
+    || (b == 124 && nextB == 62)
+    || (b == 43 && nextB == 43)
+    || (b == 61 && nextB == 61)
+    || (b == 33 && nextB == 61)
+    || (b == 60 && nextB == 61)
+    || (b == 62 && nextB == 61)
+    || (b == 38 && nextB == 38)
+    || (b == 124 && nextB == 124)
+
+fn isOneCharOp : Int -> Bool
+fn isOneCharOp b =
+  b == 58 || b == 61 || b == 43 || b == 45 || b == 42 || b == 47 || b == 37
+    || b == 60 || b == 62 || b == 124 || b == 33
+
+fn tokenizeCodeLoop : String -> Int -> Int -> MutableArray FmtTok -> Unit
+fn tokenizeCodeLoop s i n out =
+  if i >= n then
+    ()
+  else
+    let b = @str.byteAt s i
+    if isHorizWs b then
+      tokenizeCodeLoop s (i + 1) n out
+    else if b == 34 then
+      let endS = findStringEnd s (i + 1) n
+      let stop = if endS < 0 then n else endS
+      let _ = @mutableArray.push out (FmtTok { kind = FmtStr, text = @str.slice s i stop })
+      tokenizeCodeLoop s stop n out
+    else if isAlpha b then
+      let endW = scanWordEnd s (i + 1) n
+      let _ = @mutableArray.push out (FmtTok { kind = FmtWord, text = @str.slice s i endW })
+      tokenizeCodeLoop s endW n out
+    else if isDigit b then
+      let endN = scanNumEnd s (i + 1) n
+      let _ = @mutableArray.push out (FmtTok { kind = FmtNum, text = @str.slice s i endN })
+      tokenizeCodeLoop s endN n out
+    else if b == 64 then
+      let _ = @mutableArray.push out (FmtTok { kind = FmtAt, text = "@" })
+      tokenizeCodeLoop s (i + 1) n out
+    else if b == 92 then
+      let _ = @mutableArray.push out (FmtTok { kind = FmtBackslash, text = "\\" })
+      tokenizeCodeLoop s (i + 1) n out
+    else if i + 1 < n && isTwoCharOp b (@str.byteAt s (i + 1)) then
+      let _ = @mutableArray.push out (FmtTok { kind = FmtOp, text = @str.slice s i (i + 2) })
+      tokenizeCodeLoop s (i + 2) n out
+    else if isOneCharOp b then
+      let _ = @mutableArray.push out (FmtTok { kind = FmtOp, text = @str.slice s i (i + 1) })
+      tokenizeCodeLoop s (i + 1) n out
+    else
+      let _ = @mutableArray.push out (FmtTok { kind = FmtPunct, text = @str.slice s i (i + 1) })
+      tokenizeCodeLoop s (i + 1) n out
+
+fn tokenizeCode : String -> Array FmtTok
+fn tokenizeCode s =
+  let out = @mutableArray.new ()
+  let _ = tokenizeCodeLoop s 0 (@str.len s) out
+  @mutableArray.toArray out
+
+fn isKeywordSpacingBeforeParen : String -> Bool
+fn isKeywordSpacingBeforeParen w =
+  w == "if" || w == "then" || w == "else" || w == "let" || w == "match"
+    || w == "with" || w == "where" || w == "requires" || w == "ensures"
+    || w == "raise" || w == "catch" || w == "return" || w == "in"
+    || w == "and" || w == "or" || w == "not" || w == "deriving"
+    || w == "handle" || w == "as" || w == "fn"
+
+fn isBinaryOpText : String -> Bool
+fn isBinaryOpText t =
+  t == ":" || t == "=" || t == "->" || t == "|>" || t == "++"
+    || t == "==" || t == "!=" || t == "<=" || t == ">=" || t == "<" || t == ">"
+    || t == "&&" || t == "||" || t == "+" || t == "*" || t == "/" || t == "%"
+    || t == "|"
+
+fn isUnaryPrefixPrev : FmtTok -> Bool
+fn isUnaryPrefixPrev prev =
+  match prev.kind with
+    | FmtOp -> true
+    | FmtBackslash -> true
+    | FmtPunct -> prev.text == "(" || prev.text == "[" || prev.text == "{" || prev.text == ","
+    | FmtWord ->
+      prev.text == "if" || prev.text == "then" || prev.text == "else"
+        || prev.text == "let" || prev.text == "match" || prev.text == "with"
+        || prev.text == "where" || prev.text == "requires" || prev.text == "ensures"
+        || prev.text == "raise" || prev.text == "catch" || prev.text == "return"
+        || prev.text == "and" || prev.text == "or" || prev.text == "not"
+        || prev.text == "in"
+    | _ -> false
+
+fn isBangPrefixNegation : Array FmtTok -> Int -> Int -> Bool
+fn isBangPrefixNegation toks i n =
+  if i + 1 >= n then
+    false
+  else
+    let next = @array.get toks (i + 1)
+    if next.text != "(" then
+      false
+    else if i == 0 then
+      true
+    else
+      isUnaryPrefixPrev (@array.get toks (i - 1))
+
+fn isOriginalAdjacent : String -> Array FmtTok -> Int -> Bool
+fn isOriginalAdjacent rawCode toks i =
+  let prev = @array.get toks (i - 1)
+  let curr = @array.get toks i
+  let needle = prev.text ++ curr.text
+  @str.contains rawCode needle
+
+fn isWordLike : FmtTok -> Bool
+fn isWordLike tok =
+  match tok.kind with
+    | FmtWord -> true
+    | FmtNum -> true
+    | FmtStr -> true
+    | _ -> false
+
+fn needSpaceBetween : String -> Array FmtTok -> Int -> Int -> Bool -> Bool -> Bool
+fn needSpaceBetween rawCode toks i n inLinkBlock prevMinusUnary =
+  let prev = @array.get toks (i - 1)
+  let curr = @array.get toks i
+  -- Never put spaces around '.', '@', '\' prefix, or before ',' / ')' / ']'
+  if curr.text == "." || prev.text == "." then
+    false
+  else if prev.text == "@" || prev.text == "\\" then
+    false
+  else if curr.text == "," || curr.text == ")" || curr.text == "]" then
+    false
+  else if prev.text == "(" || prev.text == "[" then
+    false
+  else if prev.text == "{" && curr.text == "}" then
+    false
+  else if prev.text == "{" then
+    true
+  else if curr.text == "}" then
+    true
+  else if curr.text == "," then
+    false
+  else if prev.text == "," then
+    true
+  else if prev.text == "pub" && curr.text == "(" then
+    false
+  else if prev.text == "!" && isBangPrefixNegation toks (i - 1) n then
+    false
+  else if prev.text == "-" && prevMinusUnary then
+    false
+  else if inLinkBlock && (curr.text == "-" || prev.text == "-") then
+    false
+  else if isBinaryOpText prev.text || isBinaryOpText curr.text || prev.text == "!" || curr.text == "!" then
+    true
+  else if curr.text == "-" then
+    -- Binary minus gets spaces; unary minus after '(' / '[' / ',' / op already handled above
+    if prev.text == "(" || prev.text == "[" || prev.text == "{" || prev.text == "," then false else true
+  else if prev.text == "-" then
+    true
+  else if curr.text == "(" then
+    match prev.kind with
+      | FmtWord ->
+        if isKeywordSpacingBeforeParen prev.text then
+          true
+        else
+          not (isOriginalAdjacent rawCode toks i)
+      | _ ->
+        true
+  else if curr.text == "[" then
+    match prev.kind with
+      | FmtWord -> true
+      | _ -> true
+  else if curr.text == "{" then
+    true
+  else if isWordLike prev && isWordLike curr then
+    true
+  else if prev.text == ")" || prev.text == "]" || prev.text == "}" then
+    true
+  else if curr.text == "@" || curr.text == "\\" then
+    true
+  else
+    true
+
+fn formatToksLoop : String -> Array FmtTok -> Int -> Int -> Bool -> Bool -> MutableBuffer -> Unit
+fn formatToksLoop rawCode toks i n inLinkBlock prevMinusUnary buf =
+  if i >= n then
+    ()
+  else
+    let curr = @array.get toks i
+    let _ =
+      if i > 0 && needSpaceBetween rawCode toks i n inLinkBlock prevMinusUnary then
+        @mutableBuffer.pushByte buf 32
+      else
+        ()
+    let _ = @mutableBuffer.pushStr buf curr.text
+    let currMinusUnary =
+      if curr.text == "-" then
+        if inLinkBlock then
+          false
+        else if i == 0 then
+          true
+        else
+          isUnaryPrefixPrev (@array.get toks (i - 1))
+      else
+        false
+    formatToksLoop rawCode toks (i + 1) n inLinkBlock currMinusUnary buf
+
+fn formatCodePart : String -> Bool -> (String, Array FmtTok)
+fn formatCodePart rawCode inLinkBlock =
+  let toks = tokenizeCode rawCode
+  let n = @array.len toks
+  if n == 0 then
+    ("", toks)
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = formatToksLoop rawCode toks 0 n inLinkBlock false buf
+    (@mutableBuffer.toString buf, toks)
+
+-- ---- Block / Brace Depth & Offside-Rule Indentation ----
+
+fn countBraceDelta : Array FmtTok -> Int -> Int -> Int -> Int
+fn countBraceDelta toks i n acc =
+  if i >= n then
+    acc
+  else
+    let t = (@array.get toks i).text
+    let delta =
+      if t == "{" || t == "[" then 1
+      else if t == "}" || t == "]" then (-1)
+      else 0
+    countBraceDelta toks (i + 1) n (acc + delta)
+
+fn countLeadingClosers : Array FmtTok -> Int -> Int -> Int
+fn countLeadingClosers toks i n =
+  if i >= n then
+    i
+  else
+    let t = (@array.get toks i).text
+    if t == "}" || t == "]" then
+      countLeadingClosers toks (i + 1) n
+    else
+      i
+
+fn isLinkHeader : Array FmtTok -> Bool
+fn isLinkHeader toks =
+  let n = @array.len toks
+  if n >= 2 then
+    let first = (@array.get toks 0).text
+    let last = (@array.get toks (n - 1)).text
+    first == "link" && last == "{"
+  else
+    false
+
+fn popIndentFor : Array IndentEntry -> Int -> (Array IndentEntry, Int)
+fn popIndentFor stack rawIndent =
+  let len = @array.len stack
+  if len <= 1 then
+    (stack, 0)
+  else
+    let top = @array.get stack (len - 1)
+    if top.srcIndent > rawIndent then
+      popIndentFor (@array.slice stack 0 (len - 1)) rawIndent
+    else if top.srcIndent == rawIndent then
+      (stack, top.canonIndent)
+    else
+      let nextCanon = top.canonIndent + 2
+      (@array.push stack (IndentEntry { srcIndent = rawIndent, canonIndent = nextCanon }), nextCanon)
+
+fn computeLineIndent : FmtState -> Int -> Int -> (Array IndentEntry, Int)
+fn computeLineIndent st rawIndent leadingClosers =
+  let effDepth =
+    let d = st.braceDepth - leadingClosers
+    if d < 0 then 0 else d
+  if rawIndent == 0 && effDepth == 0 then
+    (@array.fromList [IndentEntry { srcIndent = 0, canonIndent = 0 }], 0)
+  else if leadingClosers > 0 && st.braceDepth > 0 then
+    let target = effDepth * 2
+    let baseStack = @array.fromList [IndentEntry { srcIndent = 0, canonIndent = 0 }]
+    let nextStack =
+      if target > 0 then
+        @array.push baseStack (IndentEntry { srcIndent = rawIndent, canonIndent = target })
+      else
+        baseStack
+    (nextStack, target)
+  else if st.braceDepth > 0 && rawIndent == 0 then
+    let target = st.braceDepth * 2
+    (st.indentStack, target)
+  else
+    let len = @array.len st.indentStack
+    if len == 0 then
+      (@array.fromList [IndentEntry { srcIndent = 0, canonIndent = 0 }], 0)
+    else
+      let top = @array.get st.indentStack (len - 1)
+      if rawIndent > top.srcIndent then
+        let nextCanon = top.canonIndent + 2
+        (@array.push st.indentStack (IndentEntry { srcIndent = rawIndent, canonIndent = nextCanon }), nextCanon)
+      else if rawIndent == top.srcIndent then
+        (st.indentStack, top.canonIndent)
+      else
+        popIndentFor st.indentStack rawIndent
+
+fn formatBodyLines : List String -> Int -> Int -> FmtState -> MutableBuffer -> Result String String
+fn formatBodyLines lines i n st buf =
+  if i >= n then
+    Ok (@mutableBuffer.toString buf)
+  else
+    let line = @list.get lines i
+    let split = splitLineCodeComment line (i + 1)
+    if not split.ok then
+      Err split.errMsg
+    else if @str.len split.codePart == 0 && @str.len split.commentPart == 0 then
+      if st.emittedAny && not st.prevBlank && not st.afterHeader then
+        let nextSt = FmtState {
+          indentStack = st.indentStack,
+          braceDepth = st.braceDepth,
+          inLinkBlock = st.inLinkBlock,
+          linkBraceDepth = st.linkBraceDepth,
+          prevBlank = true,
+          emittedAny = st.emittedAny,
+          afterHeader = false
+        }
+        formatBodyLines lines (i + 1) n nextSt buf
+      else if st.afterHeader then
+        let nextSt = FmtState {
+          indentStack = st.indentStack,
+          braceDepth = st.braceDepth,
+          inLinkBlock = st.inLinkBlock,
+          linkBraceDepth = st.linkBraceDepth,
+          prevBlank = true,
+          emittedAny = st.emittedAny,
+          afterHeader = false
+        }
+        formatBodyLines lines (i + 1) n nextSt buf
+      else
+        formatBodyLines lines (i + 1) n st buf
+    else
+      let (formattedCode, toks) = formatCodePart split.codePart st.inLinkBlock
+      let leadingClosers = countLeadingClosers toks 0 (@array.len toks)
+      let (nextStack, canonIndent) = computeLineIndent st split.rawIndent leadingClosers
+      let _ =
+        if st.prevBlank && st.emittedAny then
+          @mutableBuffer.pushByte buf 10
+        else
+          ()
+      let _ = pushSpaces buf canonIndent
+      let _ =
+        if @str.len formattedCode > 0 && @str.len split.commentPart > 0 then
+          let _ = @mutableBuffer.pushStr buf formattedCode
+          let _ = @mutableBuffer.pushByte buf 32
+          @mutableBuffer.pushStr buf split.commentPart
+        else if @str.len formattedCode > 0 then
+          @mutableBuffer.pushStr buf formattedCode
+        else
+          @mutableBuffer.pushStr buf split.commentPart
+      let _ = @mutableBuffer.pushByte buf 10
+      let delta = countBraceDelta toks 0 (@array.len toks) 0
+      let rawNextDepth = st.braceDepth + delta
+      let nextDepth = if rawNextDepth < 0 then 0 else rawNextDepth
+      let enteringLink = (not st.inLinkBlock) && isLinkHeader toks && nextDepth > st.braceDepth
+      let nextInLink =
+        if enteringLink then true
+        else if st.inLinkBlock && nextDepth <= st.linkBraceDepth then false
+        else st.inLinkBlock
+      let nextLinkDepth =
+        if enteringLink then st.braceDepth
+        else if nextInLink then st.linkBraceDepth
+        else (-1)
+      let nextSt = FmtState {
+        indentStack = nextStack,
+        braceDepth = nextDepth,
+        inLinkBlock = nextInLink,
+        linkBraceDepth = nextLinkDepth,
+        prevBlank = false,
+        emittedAny = true,
+        afterHeader = false
+      }
+      formatBodyLines lines (i + 1) n nextSt buf
+
+fn findFrontmatterEnd : List String -> Int -> Int -> Int
+fn findFrontmatterEnd lines i n =
+  if i >= n then
+    -1
+  else if @str.trim (@list.get lines i) == "---" then
+    i
+  else
+    findFrontmatterEnd lines (i + 1) n
+
+fn pushVerbatimLines : List String -> Int -> Int -> MutableBuffer -> Unit
+fn pushVerbatimLines lines i endIncl buf =
+  if i > endIncl then
+    ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@list.get lines i)
+    let _ = @mutableBuffer.pushByte buf 10
+    pushVerbatimLines lines (i + 1) endIncl buf
+
+fn skipBlankLines : List String -> Int -> Int -> Int
+fn skipBlankLines lines i n =
+  if i >= n then
+    i
+  else if isAllWsLine (@list.get lines i) then
+    skipBlankLines lines (i + 1) n
+  else
+    i
+
+fn hasNonBlankAfter : List String -> Int -> Int -> Bool
+fn hasNonBlankAfter lines i n =
+  skipBlankLines lines i n < n
+
+-- ---- Public API ----
+
+pub fn formatSource : String -> Result String String
+pub fn formatSource src =
+  let norm = normalizeLineEndings src
+  let lines = @str.split norm "\n"
+  let n = @list.len lines
+  if n == 0 then
+    Ok ""
+  else
+    let buf = @mutableBuffer.withCapacity (@str.len norm + 16)
+    let hasShebang = @str.startsWith (@list.get lines 0) "#!"
+    let _ =
+      if hasShebang then
+        let _ = @mutableBuffer.pushStr buf (@list.get lines 0)
+        @mutableBuffer.pushByte buf 10
+      else
+        ()
+    let afterShebang = if hasShebang then 1 else 0
+    let firstNonBlank = skipBlankLines lines afterShebang n
+    if firstNonBlank < n && @str.trim (@list.get lines firstNonBlank) == "---" then
+      let fmEnd = findFrontmatterEnd lines (firstNonBlank + 1) n
+      if fmEnd < 0 then
+        Err "unterminated frontmatter block"
+      else
+        let _ =
+          if hasShebang && firstNonBlank > afterShebang then
+            @mutableBuffer.pushByte buf 10
+          else
+            ()
+        let _ = pushVerbatimLines lines firstNonBlank fmEnd buf
+        let bodyStart = skipBlankLines lines (fmEnd + 1) n
+        let _ =
+          if bodyStart < n && bodyStart > fmEnd + 1 then
+            @mutableBuffer.pushByte buf 10
+          else
+            ()
+        let initSt = FmtState {
+          indentStack = @array.fromList [IndentEntry { srcIndent = 0, canonIndent = 0 }],
+          braceDepth = 0,
+          inLinkBlock = false,
+          linkBraceDepth = (-1),
+          prevBlank = false,
+          emittedAny = true,
+          afterHeader = bodyStart == fmEnd + 1 && bodyStart < n
+        }
+        formatBodyLines lines bodyStart n initSt buf
+    else
+      let bodyStart = if hasShebang then afterShebang else firstNonBlank
+      let sawHeader = hasShebang
+      let initSt = FmtState {
+        indentStack = @array.fromList [IndentEntry { srcIndent = 0, canonIndent = 0 }],
+        braceDepth = 0,
+        inLinkBlock = false,
+        linkBraceDepth = (-1),
+        prevBlank = false,
+        emittedAny = sawHeader,
+        afterHeader = sawHeader && hasNonBlankAfter lines bodyStart n
+      }
+      formatBodyLines lines bodyStart n initSt buf
+
+fn firstDiffPos : String -> String -> Int -> Int -> Int -> Int -> Int -> (Int, Int, Int)
+fn firstDiffPos expected actual i nExp nAct line col =
+  if i >= nExp || i >= nAct then
+    (i, line, col)
+  else
+    let be = @str.byteAt expected i
+    let ba = @str.byteAt actual i
+    if be != ba then
+      (i, line, col)
+    else if be == 10 then
+      firstDiffPos expected actual (i + 1) nExp nAct (line + 1) 1
+    else
+      firstDiffPos expected actual (i + 1) nExp nAct line (col + 1)
+
+fn lineAt : String -> Int -> String
+fn lineAt s targetLine =
+  let lines = @str.split s "\n"
+  if targetLine >= 1 && targetLine <= @list.len lines then
+    @list.get lines (targetLine - 1)
+  else
+    ""
+
+fn lastLineCol : String -> (Int, Int)
+fn lastLineCol s =
+  let lines = @str.split s "\n"
+  let n = @list.len lines
+  if n == 0 then
+    (1, 1)
+  else
+    let last = @list.get lines (n - 1)
+    (n, @str.len last + 1)
+
+pub fn checkFormat : String -> String -> Array FormatDiag
+pub fn checkFormat file src =
+  match formatSource src with
+    | Err msg ->
+      @array.fromList [FormatDiag {
+        file = file,
+        line = 1,
+        col = 1,
+        endLine = 1,
+        endCol = 1,
+        code = "TKY-FMT-ERR",
+        message = msg,
+        expected = "",
+        actual = ""
+      }]
+    | Ok formatted ->
+      if formatted == src then
+        @array.empty ()
+      else
+        let normSrc = normalizeLineEndings src
+        let (_, diffLine, diffCol) = firstDiffPos formatted normSrc 0 (@str.len formatted) (@str.len normSrc) 1 1
+        let expLine = lineAt formatted diffLine
+        let actLine = lineAt normSrc diffLine
+        let endCol = diffCol + 1
+        @array.fromList [FormatDiag {
+          file = file,
+          line = diffLine,
+          col = diffCol,
+          endLine = diffLine,
+          endCol = endCol,
+          code = "TKY-FMT-001",
+          message = "source is not canonically formatted",
+          expected = expLine,
+          actual = actLine
+        }]
+
+pub fn computeFormatEdits : String -> Result (Array FormatEdit) String
+pub fn computeFormatEdits src =
+  match formatSource src with
+    | Err msg -> Err msg
+    | Ok formatted ->
+      if formatted == src then
+        Ok (@array.empty ())
+      else
+        let (endLine, endCol) = lastLineCol src
+        Ok (@array.fromList [FormatEdit {
+          startLine = 1,
+          startCol = 1,
+          endLine = endLine,
+          endCol = endCol,
+          replacement = formatted
+        }])
+
+fn lineColToOffset : String -> Int -> Int -> Result Int String
+fn lineColToOffset src targetLine targetCol =
+  if targetLine < 1 || targetCol < 1 then
+    Err "line and column must be >= 1"
+  else
+    let n = @str.len src
+    lineColWalk src 0 n 1 1 targetLine targetCol
+
+fn lineColWalk : String -> Int -> Int -> Int -> Int -> Int -> Int -> Result Int String
+fn lineColWalk src i n curLine curCol targetLine targetCol =
+  if curLine == targetLine && curCol == targetCol then
+    Ok i
+  else if i >= n then
+    Err ("position out of range: " ++ @int.toString targetLine ++ ":" ++ @int.toString targetCol)
+  else
+    let b = @str.byteAt src i
+    if b == 10 then
+      if curLine == targetLine then
+        Err ("column out of range on line " ++ @int.toString targetLine)
+      else
+        lineColWalk src (i + 1) n (curLine + 1) 1 targetLine targetCol
+    else
+      lineColWalk src (i + 1) n curLine (curCol + 1) targetLine targetCol
+
+record ResolvedFormatEdit {
+  startByte : Int,
+  endByte : Int,
+  replacement : String
+}
+
+fn insertDescFormatEdit : MutableArray ResolvedFormatEdit -> Int -> ResolvedFormatEdit -> Unit
+fn insertDescFormatEdit arr j key =
+  if j <= 0 then
+    @mutableArray.set arr 0 key
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    let comesFirst =
+      key.startByte > prev.startByte
+        || (key.startByte == prev.startByte && key.endByte > prev.endByte)
+    if comesFirst then
+      let _ = @mutableArray.set arr j prev
+      insertDescFormatEdit arr (j - 1) key
+    else
+      @mutableArray.set arr j key
+
+fn sortDescFormatLoop : MutableArray ResolvedFormatEdit -> Int -> Int -> Unit
+fn sortDescFormatLoop arr i n =
+  if i >= n then
+    ()
+  else
+    let key = @mutableArray.get arr i
+    let _ = insertDescFormatEdit arr i key
+    sortDescFormatLoop arr (i + 1) n
+
+fn resolveFormatEdits : String -> Array FormatEdit -> Int -> Int -> MutableArray ResolvedFormatEdit -> Result (Array ResolvedFormatEdit) String
+fn resolveFormatEdits src edits i n out =
+  if i >= n then
+    let _ = sortDescFormatLoop out 1 (@mutableArray.len out)
+    Ok (@mutableArray.toArray out)
+  else
+    let e = @array.get edits i
+    match lineColToOffset src e.startLine e.startCol with
+      | Err msg -> Err msg
+      | Ok sByte ->
+        match lineColToOffset src e.endLine e.endCol with
+          | Err msg -> Err msg
+          | Ok eByte ->
+            if eByte < sByte then
+              Err "format edit end precedes start"
+            else
+              let _ = @mutableArray.push out (ResolvedFormatEdit {
+                startByte = sByte,
+                endByte = eByte,
+                replacement = e.replacement
+              })
+              resolveFormatEdits src edits (i + 1) n out
+
+fn applyResolvedFormatEdits : String -> Array ResolvedFormatEdit -> Int -> Int -> Int -> Result String String
+fn applyResolvedFormatEdits cur edits i n prevStart =
+  if i >= n then
+    Ok cur
+  else
+    let e = @array.get edits i
+    if e.endByte > prevStart then
+      Err "overlapping format edits"
+    else
+      let prefix = @str.slice cur 0 e.startByte
+      let suffix = @str.slice cur e.endByte (@str.len cur)
+      let nextCur = prefix ++ e.replacement ++ suffix
+      applyResolvedFormatEdits nextCur edits (i + 1) n e.startByte
+
+pub fn applyFormatEdits : String -> Array FormatEdit -> Result String String
+pub fn applyFormatEdits src edits =
+  let n = @array.len edits
+  if n == 0 then
+    Ok src
+  else
+    match resolveFormatEdits src edits 0 n (@mutableArray.new ()) with
+      | Err msg -> Err msg
+      | Ok sorted -> applyResolvedFormatEdits src sorted 0 (@array.len sorted) (@str.len src + 1)
