@@ -1,0 +1,267 @@
+-- Pure Tsukuyomi Resilience primitives: CircuitBreaker and RateLimiter (@resilience)
+
+pub error CircuitOpenError { message : String }
+pub error RateLimitError { message : String }
+
+pub(all) type CircuitState =
+  | Closed
+  | Open
+  | HalfOpen
+
+pub capability CircuitBreakerConfig {
+  failureThreshold : Unit -> Int ! Never,
+  resetTimeoutMs : Unit -> Int ! Never
+}
+
+pub layer DefaultCircuitBreakerConfig : CircuitBreakerConfig = {
+  failureThreshold = \_ -> 3,
+  resetTimeoutMs = \_ -> 50
+}
+
+record CbHandle {
+  mu : Semaphore,
+  stateRef : Ref,
+  failuresRef : Ref,
+  openedAtRef : Ref,
+  threshold : Int,
+  resetMs : Int
+}
+
+pub capability CircuitBreaker {
+  state : Unit -> CircuitState ! Never,
+  failures : Unit -> Int ! Never,
+  beforeCall : Unit -> Unit ! [CircuitOpenError],
+  recordSuccess : Unit -> Unit ! Never,
+  recordFailure : Unit -> Unit ! Never
+}
+
+fn cbDecodeState : Int -> CircuitState
+fn cbDecodeState code =
+  match code with
+    | 0 -> Closed
+    | 1 -> Open
+    | _ -> HalfOpen
+
+fn cbRefreshLocked : CbHandle -> Unit with { Clock }
+fn cbRefreshLocked h =
+  if @ref.get h.stateRef == 1 then
+    let elapsed = @clock.nowMs () - @ref.get h.openedAtRef
+    if elapsed >= h.resetMs then
+      @ref.set h.stateRef 2
+    else
+      ()
+  else
+    ()
+
+fn cbGetState : CbHandle -> CircuitState with { Clock }
+fn cbGetState h =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let _ = cbRefreshLocked h
+    cbDecodeState (@ref.get h.stateRef))
+
+fn cbGetFailures : CbHandle -> Int
+fn cbGetFailures h =
+  @semaphore.withPermits h.mu 1 (\() -> @ref.get h.failuresRef)
+
+fn cbBeforeCall : CbHandle -> Unit ! [CircuitOpenError] with { Clock }
+fn cbBeforeCall h =
+  let isOpen =
+    @semaphore.withPermits h.mu 1 (\() ->
+      let _ = cbRefreshLocked h
+      @ref.get h.stateRef == 1)
+  if isOpen then
+    raise (CircuitOpenError { message = "circuit breaker is open" })
+  else
+    ()
+
+fn cbRecordSuccess : CbHandle -> Unit
+fn cbRecordSuccess h =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let _ = @ref.set h.stateRef 0
+    let _ = @ref.set h.failuresRef 0
+    @ref.set h.openedAtRef 0)
+
+fn cbRecordFailure : CbHandle -> Unit with { Clock }
+fn cbRecordFailure h =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let st = @ref.get h.stateRef
+    let nextFails = @ref.get h.failuresRef + 1
+    if st == 2 then
+      let clamped = if nextFails < h.threshold then h.threshold else nextFails
+      let _ = @ref.set h.stateRef 1
+      let _ = @ref.set h.failuresRef clamped
+      @ref.set h.openedAtRef (@clock.nowMs ())
+    else if st == 1 then
+      let clamped = if nextFails < h.threshold then h.threshold else nextFails
+      let _ = @ref.set h.failuresRef clamped
+      @ref.set h.openedAtRef (@clock.nowMs ())
+    else
+      let _ = @ref.set h.failuresRef nextFails
+      if nextFails >= h.threshold then
+        let _ = @ref.set h.stateRef 1
+        @ref.set h.openedAtRef (@clock.nowMs ())
+      else
+        ())
+
+fn cbNewHandle : Int -> Int -> CbHandle
+fn cbNewHandle threshold resetMs =
+  CbHandle {
+    mu = @semaphore.make 1,
+    stateRef = @ref.new 0,
+    failuresRef = @ref.new 0,
+    openedAtRef = @ref.new 0,
+    threshold = if threshold < 1 then 1 else threshold,
+    resetMs = if resetMs < 0 then 0 else resetMs
+  }
+
+pub scoped layer CircuitBreakerLayer : CircuitBreaker with { CircuitBreakerConfig, Clock } = {
+  acquire = cbNewHandle (CircuitBreakerConfig.failureThreshold ()) (CircuitBreakerConfig.resetTimeoutMs ()),
+  release = \_ -> (),
+  make = \h -> {
+    state = \_ -> cbGetState h,
+    failures = \_ -> cbGetFailures h,
+    beforeCall = \_ -> cbBeforeCall h,
+    recordSuccess = \_ -> cbRecordSuccess h,
+    recordFailure = \_ -> cbRecordFailure h
+  }
+}
+
+pub scoped layer DefaultCircuitBreakerLayer : CircuitBreaker with { Clock } = {
+  acquire = cbNewHandle 3 50,
+  release = \_ -> (),
+  make = \h -> {
+    state = \_ -> cbGetState h,
+    failures = \_ -> cbGetFailures h,
+    beforeCall = \_ -> cbBeforeCall h,
+    recordSuccess = \_ -> cbRecordSuccess h,
+    recordFailure = \_ -> cbRecordFailure h
+  }
+}
+
+pub fn runWithCircuitBreaker : (Unit -> Result a e) -> Result a e ! [CircuitOpenError] with { CircuitBreaker }
+pub fn runWithCircuitBreaker thunk =
+  let _ = CircuitBreaker.beforeCall ()
+  match @scope.onInterrupt thunk (\() -> CircuitBreaker.recordFailure ()) with
+    | Ok v ->
+      let _ = CircuitBreaker.recordSuccess ()
+      Ok v
+    | Err e ->
+      let _ = CircuitBreaker.recordFailure ()
+      Err e
+
+pub capability RateLimiterConfig {
+  capacity : Unit -> Int ! Never,
+  refillTokens : Unit -> Int ! Never,
+  refillIntervalMs : Unit -> Int ! Never
+}
+
+pub layer DefaultRateLimiterConfig : RateLimiterConfig = {
+  capacity = \_ -> 5,
+  refillTokens = \_ -> 5,
+  refillIntervalMs = \_ -> 50
+}
+
+record RlHandle {
+  mu : Semaphore,
+  tokensRef : Ref,
+  lastRefillRef : Ref,
+  capacity : Int,
+  refillTokens : Int,
+  refillIntervalMs : Int
+}
+
+pub capability RateLimiter {
+  tryAcquire : Int -> Bool ! Never,
+  acquire : Int -> Unit ! [RateLimitError],
+  acquireWait : Int -> Unit ! Never,
+  availableTokens : Unit -> Int ! Never
+}
+
+fn rlNewHandle : Int -> Int -> Int -> RlHandle with { Clock }
+fn rlNewHandle capacity refillTokens refillIntervalMs =
+  let cap = if capacity < 1 then 1 else capacity
+  let refTok = if refillTokens < 1 then 1 else refillTokens
+  let interval = if refillIntervalMs <= 0 then 1 else refillIntervalMs
+  RlHandle {
+    mu = @semaphore.make 1,
+    tokensRef = @ref.new cap,
+    lastRefillRef = @ref.new (@clock.nowMs ()),
+    capacity = cap,
+    refillTokens = refTok,
+    refillIntervalMs = interval
+  }
+
+fn rlRefillLocked : RlHandle -> Unit with { Clock }
+fn rlRefillLocked h =
+  let now = @clock.nowMs ()
+  let last = @ref.get h.lastRefillRef
+  let elapsed = now - last
+  if elapsed >= h.refillIntervalMs then
+    let intervals = elapsed / h.refillIntervalMs
+    let add = intervals * h.refillTokens
+    let cur = @ref.get h.tokensRef
+    let rawNext = cur + add
+    let nextTokens = if rawNext > h.capacity then h.capacity else rawNext
+    let _ = @ref.set h.tokensRef nextTokens
+    @ref.set h.lastRefillRef (last + intervals * h.refillIntervalMs)
+  else
+    ()
+
+fn rlTryAcquire : RlHandle -> Int -> Bool with { Clock }
+fn rlTryAcquire h n =
+  if n <= 0 then
+    true
+  else
+    @semaphore.withPermits h.mu 1 (\() ->
+      let _ = rlRefillLocked h
+      let cur = @ref.get h.tokensRef
+      if cur >= n then
+        let _ = @ref.set h.tokensRef (cur - n)
+        true
+      else
+        false)
+
+fn rlAcquire : RlHandle -> Int -> Unit ! [RateLimitError] with { Clock }
+fn rlAcquire h n =
+  if rlTryAcquire h n then
+    ()
+  else
+    raise (RateLimitError { message = "rate limit exceeded" })
+
+fn rlAcquireWait : RlHandle -> Int -> Unit with { Clock }
+fn rlAcquireWait h n =
+  if rlTryAcquire h n then
+    ()
+  else
+    let sleepMs = if h.refillIntervalMs < 10 then h.refillIntervalMs else 10
+    let clamped = if sleepMs < 1 then 1 else sleepMs
+    let _ = @clock.sleepMs clamped
+    rlAcquireWait h n
+
+fn rlAvailableTokens : RlHandle -> Int with { Clock }
+fn rlAvailableTokens h =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let _ = rlRefillLocked h
+    @ref.get h.tokensRef)
+
+pub scoped layer RateLimiterLayer : RateLimiter with { RateLimiterConfig, Clock } = {
+  acquire = rlNewHandle (RateLimiterConfig.capacity ()) (RateLimiterConfig.refillTokens ()) (RateLimiterConfig.refillIntervalMs ()),
+  release = \_ -> (),
+  make = \h -> {
+    tryAcquire = \n -> rlTryAcquire h n,
+    acquire = \n -> rlAcquire h n,
+    acquireWait = \n -> rlAcquireWait h n,
+    availableTokens = \_ -> rlAvailableTokens h
+  }
+}
+
+pub scoped layer DefaultRateLimiterLayer : RateLimiter with { Clock } = {
+  acquire = rlNewHandle 5 5 50,
+  release = \_ -> (),
+  make = \h -> {
+    tryAcquire = \n -> rlTryAcquire h n,
+    acquire = \n -> rlAcquire h n,
+    acquireWait = \n -> rlAcquireWait h n,
+    availableTokens = \_ -> rlAvailableTokens h
+  }
+}

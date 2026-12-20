@@ -1,0 +1,1386 @@
+-- Pure-Tsukuyomi in-memory SQLite-compatible engine for @sql_sqlite.
+-- Contains ZERO foreign declarations so it works identically across C11, Cranelift, and Wasm.
+-- All match patterns stay strictly one level deep for full MIR lowering compatibility.
+
+type SqlTok =
+  | TokEof
+  | TokIdent String
+  | TokInt Int
+  | TokStr String
+  | TokParam
+  | TokLParen
+  | TokRParen
+  | TokComma
+  | TokSemi
+  | TokStar
+  | TokEq
+  | TokNeq
+  | TokLt
+  | TokLe
+  | TokGt
+  | TokGe
+  | TokPlus
+  | TokMinus
+  | TokDot
+
+record MemCol {
+  name : String,
+  key : String,
+  colType : String,
+  isPrimaryKey : Bool,
+  isAutoIncrement : Bool,
+  notNull : Bool,
+  isUnique : Bool,
+  hasDefault : Bool,
+  defaultVal : @sql.SqlValue
+}
+
+record MemRow {
+  rowId : Int,
+  values : Map String @sql.SqlValue
+}
+
+record MemTable {
+  name : String,
+  key : String,
+  cols : List MemCol,
+  rows : Array MemRow,
+  nextRowId : Int
+}
+
+record MemDb {
+  tables : MutableArray (Map String MemTable),
+  txStack : MutableArray (Map String MemTable),
+  mu : Semaphore
+}
+
+record SqlParser {
+  toks : List SqlTok,
+  n : Int,
+  pos : Ref,
+  params : List @sql.SqlParam,
+  paramCount : Int,
+  paramPos : Ref
+}
+
+type WhereOp =
+  | WOpEq
+  | WOpNeq
+  | WOpLt
+  | WOpLe
+  | WOpGt
+  | WOpGe
+  | WOpIsNull
+  | WOpIsNotNull
+
+record WhereCond {
+  colKey : String,
+  op : WhereOp,
+  val : @sql.SqlValue
+}
+
+record SelectItem {
+  isStar : Bool,
+  isCountStar : Bool,
+  colKey : String,
+  outName : String
+}
+
+record SetAssign {
+  colKey : String,
+  val : @sql.SqlValue
+}
+
+-- ---- ASCII & Comparison Helpers ----
+
+fn toLowerAsciiLoop : String -> Int -> Int -> MutableBuffer -> String
+fn toLowerAsciiLoop s i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    let out = if b >= 65 && b <= 90 then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf out
+    toLowerAsciiLoop s (i + 1) n buf
+
+fn toLowerAscii : String -> String
+fn toLowerAscii s =
+  toLowerAsciiLoop s 0 (@str.len s) (@mutableBuffer.new ())
+
+fn cmpInt : Int -> Int -> Int
+fn cmpInt a b =
+  if a < b then -1
+  else if a > b then 1
+  else 0
+
+fn cmpStrLoop : String -> String -> Int -> Int -> Int -> Int
+fn cmpStrLoop a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrLoop a b (i + 1) na nb
+
+fn cmpStr : String -> String -> Int
+fn cmpStr a b =
+  cmpStrLoop a b 0 (@str.len a) (@str.len b)
+
+fn boolToInt : Bool -> Int
+fn boolToInt b =
+  if b then 1 else 0
+
+fn isNullVal : @sql.SqlValue -> Bool
+fn isNullVal v =
+  match v with
+    | @sql.VNull -> true
+    | _ -> false
+
+fn sqlParamToValue : @sql.SqlParam -> @sql.SqlValue
+fn sqlParamToValue p =
+  match p with
+    | @sql.PNull -> @sql.VNull
+    | @sql.PInt n -> @sql.VInt n
+    | @sql.PBool b -> @sql.VBool b
+    | @sql.PString s -> @sql.VString s
+
+fn isIntColType : String -> Bool
+fn isIntColType t =
+  let k = toLowerAscii t
+  k == "integer" || k == "int" || k == "bigint" || k == "smallint" || k == "tinyint" || k == "mediumint"
+
+-- ---- SQL Tokenizer ----
+
+fn isSqlWs : Int -> Bool
+fn isSqlWs b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn isSqlDigit : Int -> Bool
+fn isSqlDigit b =
+  b >= 48 && b <= 57
+
+fn isSqlIdentStart : Int -> Bool
+fn isSqlIdentStart b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+fn isSqlIdentCont : Int -> Bool
+fn isSqlIdentCont b =
+  isSqlIdentStart b || isSqlDigit b
+
+fn skipLineComment : String -> Int -> Int -> Int
+fn skipLineComment s i n =
+  if i >= n then i
+  else if @str.byteAt s i == 10 then i + 1
+  else skipLineComment s (i + 1) n
+
+fn skipBlockComment : String -> Int -> Int -> Int ! [@sql.SqlError]
+fn skipBlockComment s i n =
+  if i + 1 >= n then
+    raise (@sql.SqlError { message = "unterminated SQL block comment" })
+  else if @str.byteAt s i == 42 && @str.byteAt s (i + 1) == 47 then
+    i + 2
+  else
+    skipBlockComment s (i + 1) n
+
+fn scanSqlStringLoop : String -> Int -> Int -> MutableBuffer -> Int ! [@sql.SqlError]
+fn scanSqlStringLoop s i n buf =
+  if i >= n then
+    raise (@sql.SqlError { message = "unterminated SQL string literal" })
+  else
+    let b = @str.byteAt s i
+    if b == 39 then
+      if i + 1 < n && @str.byteAt s (i + 1) == 39 then
+        let _ = @mutableBuffer.pushByte buf 39
+        scanSqlStringLoop s (i + 2) n buf
+      else
+        i + 1
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      scanSqlStringLoop s (i + 1) n buf
+
+fn scanQuotedIdentLoop : String -> Int -> Int -> Int -> MutableBuffer -> Int ! [@sql.SqlError]
+fn scanQuotedIdentLoop s i n quote buf =
+  if i >= n then
+    raise (@sql.SqlError { message = "unterminated SQL quoted identifier" })
+  else
+    let b = @str.byteAt s i
+    if b == quote then
+      if quote == 34 && i + 1 < n && @str.byteAt s (i + 1) == 34 then
+        let _ = @mutableBuffer.pushByte buf 34
+        scanQuotedIdentLoop s (i + 2) n quote buf
+      else
+        i + 1
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      scanQuotedIdentLoop s (i + 1) n quote buf
+
+fn scanSqlIntLoop : String -> Int -> Int -> Int -> (Int, Int)
+fn scanSqlIntLoop s i n acc =
+  if i < n && isSqlDigit (@str.byteAt s i) then
+    scanSqlIntLoop s (i + 1) n (acc * 10 + (@str.byteAt s i - 48))
+  else
+    (i, acc)
+
+fn scanSqlIdentEnd : String -> Int -> Int -> Int
+fn scanSqlIdentEnd s i n =
+  if i < n && isSqlIdentCont (@str.byteAt s i) then
+    scanSqlIdentEnd s (i + 1) n
+  else
+    i
+
+fn tokenizeSqlLoop : String -> Int -> Int -> MutableArray SqlTok -> List SqlTok ! [@sql.SqlError]
+fn tokenizeSqlLoop s i n out =
+  if i >= n then
+    @mutableArray.toList out
+  else
+    let b = @str.byteAt s i
+    if isSqlWs b then
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 45 && i + 1 < n && @str.byteAt s (i + 1) == 45 then
+      tokenizeSqlLoop s (skipLineComment s (i + 2) n) n out
+    else if b == 47 && i + 1 < n && @str.byteAt s (i + 1) == 42 then
+      let nextI = skipBlockComment s (i + 2) n
+      tokenizeSqlLoop s nextI n out
+    else if b == 39 then
+      let buf = @mutableBuffer.new ()
+      let nextI = scanSqlStringLoop s (i + 1) n buf
+      let _ = @mutableArray.push out (TokStr (@mutableBuffer.toString buf))
+      tokenizeSqlLoop s nextI n out
+    else if b == 34 || b == 96 then
+      let buf = @mutableBuffer.new ()
+      let nextI = scanQuotedIdentLoop s (i + 1) n b buf
+      let _ = @mutableArray.push out (TokIdent (@mutableBuffer.toString buf))
+      tokenizeSqlLoop s nextI n out
+    else if b == 91 then
+      let buf = @mutableBuffer.new ()
+      let nextI = scanQuotedIdentLoop s (i + 1) n 93 buf
+      let _ = @mutableArray.push out (TokIdent (@mutableBuffer.toString buf))
+      tokenizeSqlLoop s nextI n out
+    else if isSqlDigit b then
+      let (nextI, val) = scanSqlIntLoop s i n 0
+      let _ = @mutableArray.push out (TokInt val)
+      tokenizeSqlLoop s nextI n out
+    else if isSqlIdentStart b then
+      let endI = scanSqlIdentEnd s (i + 1) n
+      let _ = @mutableArray.push out (TokIdent (@str.slice s i endI))
+      tokenizeSqlLoop s endI n out
+    else if b == 63 then
+      let _ = @mutableArray.push out TokParam
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 40 then
+      let _ = @mutableArray.push out TokLParen
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 41 then
+      let _ = @mutableArray.push out TokRParen
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 44 then
+      let _ = @mutableArray.push out TokComma
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 59 then
+      let _ = @mutableArray.push out TokSemi
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 42 then
+      let _ = @mutableArray.push out TokStar
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 61 then
+      let _ = @mutableArray.push out TokEq
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 33 && i + 1 < n && @str.byteAt s (i + 1) == 61 then
+      let _ = @mutableArray.push out TokNeq
+      tokenizeSqlLoop s (i + 2) n out
+    else if b == 60 then
+      if i + 1 < n && @str.byteAt s (i + 1) == 61 then
+        let _ = @mutableArray.push out TokLe
+        tokenizeSqlLoop s (i + 2) n out
+      else if i + 1 < n && @str.byteAt s (i + 1) == 62 then
+        let _ = @mutableArray.push out TokNeq
+        tokenizeSqlLoop s (i + 2) n out
+      else
+        let _ = @mutableArray.push out TokLt
+        tokenizeSqlLoop s (i + 1) n out
+    else if b == 62 then
+      if i + 1 < n && @str.byteAt s (i + 1) == 61 then
+        let _ = @mutableArray.push out TokGe
+        tokenizeSqlLoop s (i + 2) n out
+      else
+        let _ = @mutableArray.push out TokGt
+        tokenizeSqlLoop s (i + 1) n out
+    else if b == 43 then
+      let _ = @mutableArray.push out TokPlus
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 45 then
+      let _ = @mutableArray.push out TokMinus
+      tokenizeSqlLoop s (i + 1) n out
+    else if b == 46 then
+      let _ = @mutableArray.push out TokDot
+      tokenizeSqlLoop s (i + 1) n out
+    else
+      raise (@sql.SqlError { message = "unexpected character in SQL at offset " ++ @int.toString i })
+
+fn tokenizeSql : String -> List SqlTok ! [@sql.SqlError]
+fn tokenizeSql sql =
+  tokenizeSqlLoop sql 0 (@str.len sql) (@mutableArray.new ())
+
+-- ---- Parser Primitives ----
+
+fn makeSqlParser : List SqlTok -> List @sql.SqlParam -> SqlParser
+fn makeSqlParser toks params =
+  SqlParser {
+    toks = toks,
+    n = @list.len toks,
+    pos = @ref.new 0,
+    params = params,
+    paramCount = @list.len params,
+    paramPos = @ref.new 0
+  }
+
+fn atEnd : SqlParser -> Bool
+fn atEnd p =
+  @ref.get p.pos >= p.n
+
+fn peekTok : SqlParser -> SqlTok
+fn peekTok p =
+  let i = @ref.get p.pos
+  if i >= p.n then TokEof else @list.get p.toks i
+
+fn advanceTok : SqlParser -> SqlTok
+fn advanceTok p =
+  let i = @ref.get p.pos
+  if i >= p.n then
+    TokEof
+  else
+    let tok = @list.get p.toks i
+    let _ = @ref.set p.pos (i + 1)
+    tok
+
+fn skipTrailingSemis : SqlParser -> Unit
+fn skipTrailingSemis p =
+  match peekTok p with
+    | TokSemi ->
+      let _ = advanceTok p
+      skipTrailingSemis p
+    | _ -> ()
+
+fn ensureDone : SqlParser -> Unit ! [@sql.SqlError]
+fn ensureDone p =
+  let _ = skipTrailingSemis p
+  if not (atEnd p) then
+    raise (@sql.SqlError { message = "unexpected trailing tokens in SQL statement" })
+  else if @ref.get p.paramPos != p.paramCount then
+    raise (@sql.SqlError { message = "SQL parameter count mismatch" })
+  else
+    ()
+
+fn matchKw : SqlParser -> String -> Bool
+fn matchKw p kw =
+  match peekTok p with
+    | TokIdent name ->
+      if toLowerAscii name == kw then
+        let _ = advanceTok p
+        true
+      else
+        false
+    | _ -> false
+
+fn expectKw : SqlParser -> String -> Unit ! [@sql.SqlError]
+fn expectKw p kw =
+  if matchKw p kw then
+    ()
+  else
+    raise (@sql.SqlError { message = "expected SQL keyword `" ++ kw ++ "`" })
+
+fn expectIdent : SqlParser -> String ! [@sql.SqlError]
+fn expectIdent p =
+  match advanceTok p with
+    | TokIdent name -> name
+    | _ -> raise (@sql.SqlError { message = "expected SQL identifier" })
+
+fn expectColIdent : SqlParser -> String ! [@sql.SqlError]
+fn expectColIdent p =
+  let first = expectIdent p
+  match peekTok p with
+    | TokDot ->
+      let _ = advanceTok p
+      expectIdent p
+    | _ -> first
+
+fn expectLParen : SqlParser -> Unit ! [@sql.SqlError]
+fn expectLParen p =
+  match advanceTok p with
+    | TokLParen -> ()
+    | _ -> raise (@sql.SqlError { message = "expected `(` in SQL" })
+
+fn expectRParen : SqlParser -> Unit ! [@sql.SqlError]
+fn expectRParen p =
+  match advanceTok p with
+    | TokRParen -> ()
+    | _ -> raise (@sql.SqlError { message = "expected `)` in SQL" })
+
+fn matchComma : SqlParser -> Bool
+fn matchComma p =
+  match peekTok p with
+    | TokComma ->
+      let _ = advanceTok p
+      true
+    | _ -> false
+
+fn nextParamValue : SqlParser -> @sql.SqlValue ! [@sql.SqlError]
+fn nextParamValue p =
+  let i = @ref.get p.paramPos
+  if i >= p.paramCount then
+    raise (@sql.SqlError { message = "missing SQL parameter for `?`" })
+  else
+    let _ = @ref.set p.paramPos (i + 1)
+    sqlParamToValue (@list.get p.params i)
+
+fn parseExprValue : SqlParser -> @sql.SqlValue ! [@sql.SqlError]
+fn parseExprValue p =
+  match advanceTok p with
+    | TokParam -> nextParamValue p
+    | TokInt v -> @sql.VInt v
+    | TokMinus ->
+      match advanceTok p with
+        | TokInt v -> @sql.VInt (0 - v)
+        | _ -> raise (@sql.SqlError { message = "expected integer literal after `-` in SQL" })
+    | TokStr s -> @sql.VString s
+    | TokIdent name ->
+      let k = toLowerAscii name
+      if k == "null" then @sql.VNull
+      else if k == "true" then @sql.VBool true
+      else if k == "false" then @sql.VBool false
+      else raise (@sql.SqlError { message = "unsupported SQL value expression `" ++ name ++ "`" })
+    | _ -> raise (@sql.SqlError { message = "expected SQL value expression" })
+
+fn parseDefaultValue : SqlParser -> @sql.SqlValue ! [@sql.SqlError]
+fn parseDefaultValue p =
+  match peekTok p with
+    | TokLParen ->
+      let _ = advanceTok p
+      let v = parseDefaultValue p
+      let _ = expectRParen p
+      v
+    | TokIdent name ->
+      let k = toLowerAscii name
+      if k == "null" then
+        let _ = advanceTok p
+        @sql.VNull
+      else if k == "true" then
+        let _ = advanceTok p
+        @sql.VBool true
+      else if k == "false" then
+        let _ = advanceTok p
+        @sql.VBool false
+      else
+        let _ = advanceTok p
+        @sql.VString name
+    | _ -> parseExprValue p
+
+-- ---- Snapshot & Schema Helpers ----
+
+fn newMemDb : Unit -> MemDb
+fn newMemDb () =
+  let tables = @mutableArray.new ()
+  let _ = @mutableArray.push tables (@map.empty ())
+  MemDb {
+    tables = tables,
+    txStack = @mutableArray.new (),
+    mu = @semaphore.make 1
+  }
+
+fn getSnapshot : MemDb -> Map String MemTable
+fn getSnapshot db =
+  @mutableArray.get db.tables 0
+
+fn setSnapshot : MemDb -> Map String MemTable -> Unit
+fn setSnapshot db snap =
+  @mutableArray.set db.tables 0 snap
+
+fn lookupTable : MemDb -> String -> MemTable ! [@sql.SqlError]
+fn lookupTable db tblName =
+  let key = toLowerAscii tblName
+  let snap = getSnapshot db
+  match @map.getOpt snap key with
+    | Some tbl -> tbl
+    | None -> raise (@sql.SqlError { message = "no such table: " ++ tblName })
+
+fn findColLoop : List MemCol -> String -> Int -> Int -> Option MemCol
+fn findColLoop cols key i n =
+  if i >= n then
+    None
+  else
+    let c = @list.get cols i
+    if c.key == key then Some c
+    else findColLoop cols key (i + 1) n
+
+fn requireCol : MemTable -> String -> MemCol ! [@sql.SqlError]
+fn requireCol tbl colName =
+  let key = toLowerAscii colName
+  match findColLoop tbl.cols key 0 (@list.len tbl.cols) with
+    | Some c -> c
+    | None -> raise (@sql.SqlError { message = "no such column `" ++ colName ++ "` in table `" ++ tbl.name ++ "`" })
+
+fn valueEqForUnique : @sql.SqlValue -> @sql.SqlValue -> Bool
+fn valueEqForUnique a b =
+  match a with
+    | @sql.VNull -> false
+    | @sql.VInt ia ->
+      match b with
+        | @sql.VInt ib -> ia == ib
+        | @sql.VBool bb -> ia == boolToInt bb
+        | _ -> false
+    | @sql.VBool ba ->
+      match b with
+        | @sql.VBool bb -> ba == bb
+        | @sql.VInt ib -> boolToInt ba == ib
+        | _ -> false
+    | @sql.VString sa ->
+      match b with
+        | @sql.VString sb -> sa == sb
+        | _ -> false
+
+fn checkNotNullLoop : List MemCol -> Map String @sql.SqlValue -> Int -> Int -> Unit ! [@sql.SqlError]
+fn checkNotNullLoop cols vals i n =
+  if i >= n then
+    ()
+  else
+    let c = @list.get cols i
+    let _ =
+      if c.notNull then
+        match @map.getOpt vals c.key with
+          | Some v ->
+            if isNullVal v then
+              raise (@sql.SqlError { message = "NOT NULL constraint failed: " ++ c.name })
+            else
+              ()
+          | None -> raise (@sql.SqlError { message = "NOT NULL constraint failed: " ++ c.name })
+      else
+        ()
+    checkNotNullLoop cols vals (i + 1) n
+
+fn checkRowUniqueAgainst : MemCol -> @sql.SqlValue -> Array MemRow -> Int -> Int -> Unit ! [@sql.SqlError]
+fn checkRowUniqueAgainst col v rows i n =
+  if i >= n then
+    ()
+  else
+    let other = @array.get rows i
+    let _ =
+      match @map.getOpt other.values col.key with
+        | Some ov ->
+          if valueEqForUnique v ov then
+            raise (@sql.SqlError { message = "UNIQUE constraint failed: " ++ col.name })
+          else
+            ()
+        | None -> ()
+    checkRowUniqueAgainst col v rows (i + 1) n
+
+fn checkColsUniqueAgainst : List MemCol -> Map String @sql.SqlValue -> Array MemRow -> Int -> Int -> Unit ! [@sql.SqlError]
+fn checkColsUniqueAgainst cols vals existing i n =
+  if i >= n then
+    ()
+  else
+    let c = @list.get cols i
+    let _ =
+      if c.isUnique || c.isPrimaryKey then
+        match @map.getOpt vals c.key with
+          | Some v -> checkRowUniqueAgainst c v existing 0 (@array.len existing)
+          | None -> ()
+      else
+        ()
+    checkColsUniqueAgainst cols vals existing (i + 1) n
+
+fn validateUniqueRowsLoop : List MemCol -> Array MemRow -> Int -> Int -> Unit ! [@sql.SqlError]
+fn validateUniqueRowsLoop cols rows i n =
+  if i >= n then
+    ()
+  else
+    let r = @array.get rows i
+    let _ = checkColsUniqueAgainst cols r.values rows (i + 1) n
+    validateUniqueRowsLoop cols rows (i + 1) n
+
+-- ---- CREATE TABLE / DROP TABLE ----
+
+fn skipBalancedParens : SqlParser -> Int -> Unit ! [@sql.SqlError]
+fn skipBalancedParens p depth =
+  match advanceTok p with
+    | TokEof -> raise (@sql.SqlError { message = "unterminated `(` in CREATE TABLE" })
+    | TokLParen -> skipBalancedParens p (depth + 1)
+    | TokRParen ->
+      if depth <= 1 then () else skipBalancedParens p (depth - 1)
+    | _ -> skipBalancedParens p depth
+
+fn skipTableConstraint : SqlParser -> Int -> Unit ! [@sql.SqlError]
+fn skipTableConstraint p depth =
+  match peekTok p with
+    | TokEof -> raise (@sql.SqlError { message = "unterminated CREATE TABLE constraint" })
+    | TokLParen ->
+      let _ = advanceTok p
+      skipTableConstraint p (depth + 1)
+    | TokRParen ->
+      if depth == 0 then ()
+      else
+        let _ = advanceTok p
+        skipTableConstraint p (depth - 1)
+    | TokComma ->
+      if depth == 0 then ()
+      else
+        let _ = advanceTok p
+        skipTableConstraint p depth
+    | _ ->
+      let _ = advanceTok p
+      skipTableConstraint p depth
+
+fn isTableConstraintStart : String -> Bool
+fn isTableConstraintStart kw =
+  kw == "constraint" || kw == "primary" || kw == "unique" || kw == "foreign" || kw == "check"
+
+fn parseColConstraintsLoop :
+  SqlParser -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool -> @sql.SqlValue -> MemCol ! [@sql.SqlError]
+fn parseColConstraintsLoop p name colType isPk isAuto notNull isUnique hasDef defVal =
+  match peekTok p with
+    | TokComma ->
+      MemCol {
+        name = name,
+        key = toLowerAscii name,
+        colType = colType,
+        isPrimaryKey = isPk,
+        isAutoIncrement = isAuto,
+        notNull = notNull,
+        isUnique = isUnique,
+        hasDefault = hasDef,
+        defaultVal = defVal
+      }
+    | TokRParen ->
+      MemCol {
+        name = name,
+        key = toLowerAscii name,
+        colType = colType,
+        isPrimaryKey = isPk,
+        isAutoIncrement = isAuto,
+        notNull = notNull,
+        isUnique = isUnique,
+        hasDefault = hasDef,
+        defaultVal = defVal
+      }
+    | TokIdent kwRaw ->
+      let kw = toLowerAscii kwRaw
+      let _ = advanceTok p
+      if kw == "primary" then
+        let _ = expectKw p "key"
+        let nextAuto = matchKw p "autoincrement"
+        parseColConstraintsLoop p name colType true (isAuto || nextAuto) notNull true hasDef defVal
+      else if kw == "autoincrement" then
+        parseColConstraintsLoop p name colType isPk true notNull isUnique hasDef defVal
+      else if kw == "not" then
+        let _ = expectKw p "null"
+        parseColConstraintsLoop p name colType isPk isAuto true isUnique hasDef defVal
+      else if kw == "null" then
+        parseColConstraintsLoop p name colType isPk isAuto notNull isUnique hasDef defVal
+      else if kw == "unique" then
+        parseColConstraintsLoop p name colType isPk isAuto notNull true hasDef defVal
+      else if kw == "default" then
+        let dv = parseDefaultValue p
+        parseColConstraintsLoop p name colType isPk isAuto notNull isUnique true dv
+      else if kw == "collate" then
+        let _ = expectIdent p
+        parseColConstraintsLoop p name colType isPk isAuto notNull isUnique hasDef defVal
+      else
+        raise (@sql.SqlError { message = "unsupported column constraint `" ++ kwRaw ++ "`" })
+    | _ -> raise (@sql.SqlError { message = "unexpected token in column definition `" ++ name ++ "`" })
+
+fn parseCreateColsLoop : SqlParser -> MutableArray MemCol -> List MemCol ! [@sql.SqlError]
+fn parseCreateColsLoop p acc =
+  match peekTok p with
+    | TokRParen -> @mutableArray.toList acc
+    | TokIdent name ->
+      if isTableConstraintStart (toLowerAscii name) then
+        let _ = skipTableConstraint p 0
+        let _ = matchComma p
+        parseCreateColsLoop p acc
+      else
+        let _ = advanceTok p
+        let colType =
+          match peekTok p with
+            | TokIdent tRaw ->
+              let tk = toLowerAscii tRaw
+              if tk == "primary" || tk == "autoincrement" || tk == "not" || tk == "null" || tk == "unique" || tk == "default" || tk == "collate" then
+                ""
+              else
+                let _ = advanceTok p
+                let _ =
+                  match peekTok p with
+                    | TokLParen ->
+                      let _ = advanceTok p
+                      skipBalancedParens p 1
+                    | _ -> ()
+                tk
+            | _ -> ""
+        let col = parseColConstraintsLoop p name colType false false false false false @sql.VNull
+        let _ = @mutableArray.push acc col
+        let _ = matchComma p
+        parseCreateColsLoop p acc
+    | _ -> raise (@sql.SqlError { message = "expected column definition in CREATE TABLE" })
+
+fn execCreateTable : MemDb -> SqlParser -> @sql.ExecResult ! [@sql.SqlError]
+fn execCreateTable db p =
+  let _ = expectKw p "table"
+  let ifNotExists =
+    if matchKw p "if" then
+      let _ = expectKw p "not"
+      let _ = expectKw p "exists"
+      true
+    else
+      false
+  let tblName = expectIdent p
+  let _ = expectLParen p
+  let cols = parseCreateColsLoop p (@mutableArray.new ())
+  let _ = expectRParen p
+  let _ = ensureDone p
+  let tblKey = toLowerAscii tblName
+  let snap = getSnapshot db
+  if @map.has snap tblKey then
+    if ifNotExists then
+      @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+    else
+      raise (@sql.SqlError { message = "table `" ++ tblName ++ "` already exists" })
+  else
+    let tbl = MemTable {
+      name = tblName,
+      key = tblKey,
+      cols = cols,
+      rows = @array.empty (),
+      nextRowId = 1
+    }
+    let _ = setSnapshot db (@map.set snap tblKey tbl)
+    @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+
+fn execDropTable : MemDb -> SqlParser -> @sql.ExecResult ! [@sql.SqlError]
+fn execDropTable db p =
+  let _ = expectKw p "table"
+  let ifExists =
+    if matchKw p "if" then
+      let _ = expectKw p "exists"
+      true
+    else
+      false
+  let tblName = expectIdent p
+  let _ = ensureDone p
+  let tblKey = toLowerAscii tblName
+  let snap = getSnapshot db
+  if not (@map.has snap tblKey) then
+    if ifExists then
+      @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+    else
+      raise (@sql.SqlError { message = "no such table: " ++ tblName })
+  else
+    let _ = setSnapshot db (@map.remove snap tblKey)
+    @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+
+-- ---- WHERE Evaluation & Parsing ----
+
+fn parseWhereOp : SqlParser -> (WhereOp, @sql.SqlValue) ! [@sql.SqlError]
+fn parseWhereOp p =
+  match advanceTok p with
+    | TokEq -> (WOpEq, parseExprValue p)
+    | TokNeq -> (WOpNeq, parseExprValue p)
+    | TokLt -> (WOpLt, parseExprValue p)
+    | TokLe -> (WOpLe, parseExprValue p)
+    | TokGt -> (WOpGt, parseExprValue p)
+    | TokGe -> (WOpGe, parseExprValue p)
+    | TokIdent kw ->
+      if toLowerAscii kw == "is" then
+        if matchKw p "not" then
+          let _ = expectKw p "null"
+          (WOpIsNotNull, @sql.VNull)
+        else
+          let _ = expectKw p "null"
+          (WOpIsNull, @sql.VNull)
+      else
+        raise (@sql.SqlError { message = "unsupported WHERE operator `" ++ kw ++ "`" })
+    | _ -> raise (@sql.SqlError { message = "expected comparison operator in WHERE clause" })
+
+fn parseWhereCondsLoop : SqlParser -> MemTable -> MutableArray WhereCond -> List WhereCond ! [@sql.SqlError]
+fn parseWhereCondsLoop p tbl acc =
+  let hasParen =
+    match peekTok p with
+      | TokLParen ->
+        let _ = advanceTok p
+        true
+      | _ -> false
+  let colName = expectColIdent p
+  let col = requireCol tbl colName
+  let (op, val) = parseWhereOp p
+  let _ = if hasParen then expectRParen p else ()
+  let _ = @mutableArray.push acc (WhereCond { colKey = col.key, op = op, val = val })
+  if matchKw p "and" then
+    parseWhereCondsLoop p tbl acc
+  else
+    @mutableArray.toList acc
+
+fn parseOptionalWhere : SqlParser -> MemTable -> List WhereCond ! [@sql.SqlError]
+fn parseOptionalWhere p tbl =
+  if matchKw p "where" then
+    parseWhereCondsLoop p tbl (@mutableArray.new ())
+  else
+    []
+
+fn compareSqlValues : @sql.SqlValue -> @sql.SqlValue -> (Bool, Int)
+fn compareSqlValues a b =
+  match a with
+    | @sql.VNull -> (false, 0)
+    | @sql.VInt ia ->
+      match b with
+        | @sql.VInt ib -> (true, cmpInt ia ib)
+        | @sql.VBool bb -> (true, cmpInt ia (boolToInt bb))
+        | _ -> (false, 0)
+    | @sql.VBool ba ->
+      match b with
+        | @sql.VBool bb -> (true, cmpInt (boolToInt ba) (boolToInt bb))
+        | @sql.VInt ib -> (true, cmpInt (boolToInt ba) ib)
+        | _ -> (false, 0)
+    | @sql.VString sa ->
+      match b with
+        | @sql.VString sb -> (true, cmpStr sa sb)
+        | _ -> (false, 0)
+
+fn evalWhereCond : WhereCond -> MemRow -> Bool
+fn evalWhereCond cond row =
+  let lhs = @map.getOr row.values cond.colKey @sql.VNull
+  match cond.op with
+    | WOpIsNull -> isNullVal lhs
+    | WOpIsNotNull -> not (isNullVal lhs)
+    | WOpEq ->
+      let (ok, ord) = compareSqlValues lhs cond.val
+      ok && ord == 0
+    | WOpNeq ->
+      if isNullVal lhs || isNullVal cond.val then
+        false
+      else
+        let (ok, ord) = compareSqlValues lhs cond.val
+        if ok then ord != 0 else true
+    | WOpLt ->
+      let (ok, ord) = compareSqlValues lhs cond.val
+      ok && ord < 0
+    | WOpLe ->
+      let (ok, ord) = compareSqlValues lhs cond.val
+      ok && ord <= 0
+    | WOpGt ->
+      let (ok, ord) = compareSqlValues lhs cond.val
+      ok && ord > 0
+    | WOpGe ->
+      let (ok, ord) = compareSqlValues lhs cond.val
+      ok && ord >= 0
+
+fn rowMatchesAllLoop : List WhereCond -> MemRow -> Int -> Int -> Bool
+fn rowMatchesAllLoop conds row i n =
+  if i >= n then true
+  else if evalWhereCond (@list.get conds i) row then
+    rowMatchesAllLoop conds row (i + 1) n
+  else
+    false
+
+fn rowMatches : List WhereCond -> MemRow -> Bool
+fn rowMatches conds row =
+  rowMatchesAllLoop conds row 0 (@list.len conds)
+
+-- ---- INSERT ----
+
+fn parseIdentListLoop : SqlParser -> MutableArray String -> List String ! [@sql.SqlError]
+fn parseIdentListLoop p acc =
+  let id = expectIdent p
+  let _ = @mutableArray.push acc id
+  if matchComma p then parseIdentListLoop p acc
+  else @mutableArray.toList acc
+
+fn parseValueListLoop : SqlParser -> MutableArray @sql.SqlValue -> List @sql.SqlValue ! [@sql.SqlError]
+fn parseValueListLoop p acc =
+  let v = parseExprValue p
+  let _ = @mutableArray.push acc v
+  if matchComma p then parseValueListLoop p acc
+  else @mutableArray.toList acc
+
+fn parseInsertTuplesLoop : SqlParser -> MutableArray (List @sql.SqlValue) -> List (List @sql.SqlValue) ! [@sql.SqlError]
+fn parseInsertTuplesLoop p acc =
+  let _ = expectLParen p
+  let tup = parseValueListLoop p (@mutableArray.new ())
+  let _ = expectRParen p
+  let _ = @mutableArray.push acc tup
+  if matchComma p then parseInsertTuplesLoop p acc
+  else @mutableArray.toList acc
+
+fn allColNamesLoop : List MemCol -> Int -> Int -> MutableArray String -> List String
+fn allColNamesLoop cols i n acc =
+  if i >= n then @mutableArray.toList acc
+  else
+    let _ = @mutableArray.push acc (@list.get cols i).name
+    allColNamesLoop cols (i + 1) n acc
+
+fn initDefaultRowMap : List MemCol -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue
+fn initDefaultRowMap cols i n acc =
+  if i >= n then acc
+  else
+    let c = @list.get cols i
+    let v = if c.hasDefault then c.defaultVal else @sql.VNull
+    initDefaultRowMap cols (i + 1) n (@map.set acc c.key v)
+
+fn resolveTargetCols : MemTable -> List String -> Int -> Int -> MutableArray MemCol -> List MemCol ! [@sql.SqlError]
+fn resolveTargetCols tbl names i n acc =
+  if i >= n then @mutableArray.toList acc
+  else
+    let c = requireCol tbl (@list.get names i)
+    let _ = @mutableArray.push acc c
+    resolveTargetCols tbl names (i + 1) n acc
+
+fn applyInsertVals : List MemCol -> List @sql.SqlValue -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue
+fn applyInsertVals targetCols vals i n acc =
+  if i >= n then acc
+  else
+    let c = @list.get targetCols i
+    let v = @list.get vals i
+    applyInsertVals targetCols vals (i + 1) n (@map.set acc c.key v)
+
+fn assignAutoPkLoop : List MemCol -> Int -> Int -> Map String @sql.SqlValue -> Int -> (Map String @sql.SqlValue, Int, Int)
+fn assignAutoPkLoop cols i n rowMap nextId =
+  if i >= n then
+    (rowMap, nextId, nextId + 1)
+  else
+    let c = @list.get cols i
+    if c.isPrimaryKey && isIntColType c.colType then
+      match @map.getOpt rowMap c.key with
+        | Some v ->
+          match v with
+            | @sql.VInt explicitId ->
+              let newNext = if explicitId >= nextId then explicitId + 1 else nextId
+              (rowMap, explicitId, newNext)
+            | _ ->
+              (@map.set rowMap c.key (@sql.VInt nextId), nextId, nextId + 1)
+        | None ->
+          (@map.set rowMap c.key (@sql.VInt nextId), nextId, nextId + 1)
+    else
+      assignAutoPkLoop cols (i + 1) n rowMap nextId
+
+fn insertRowsLoop :
+  MemTable -> List MemCol -> List (List @sql.SqlValue) -> Int -> Int ->
+  Array MemRow -> Int -> Int -> Int -> (Array MemRow, Int, Int, Int) ! [@sql.SqlError]
+fn insertRowsLoop tbl targetCols tuples i n rows nextId inserted lastId =
+  if i >= n then
+    (rows, nextId, inserted, lastId)
+  else
+    let vals = @list.get tuples i
+    if @list.len vals != @list.len targetCols then
+      raise (@sql.SqlError { message = "INSERT column count does not match value count" })
+    else
+      let baseMap = initDefaultRowMap tbl.cols 0 (@list.len tbl.cols) (@map.empty ())
+      let filledMap = applyInsertVals targetCols vals 0 (@list.len targetCols) baseMap
+      let (finalMap, assignedId, newNextId) = assignAutoPkLoop tbl.cols 0 (@list.len tbl.cols) filledMap nextId
+      let _ = checkNotNullLoop tbl.cols finalMap 0 (@list.len tbl.cols)
+      let _ = checkColsUniqueAgainst tbl.cols finalMap rows 0 (@array.len rows)
+      let nextRows = @array.push rows (MemRow { rowId = assignedId, values = finalMap })
+      insertRowsLoop tbl targetCols tuples (i + 1) n nextRows newNextId (inserted + 1) assignedId
+
+fn execInsert : MemDb -> SqlParser -> @sql.ExecResult ! [@sql.SqlError]
+fn execInsert db p =
+  let _ = expectKw p "into"
+  let tblName = expectIdent p
+  let tbl = lookupTable db tblName
+  let colNames =
+    match peekTok p with
+      | TokLParen ->
+        let _ = advanceTok p
+        let names = parseIdentListLoop p (@mutableArray.new ())
+        let _ = expectRParen p
+        names
+      | _ -> allColNamesLoop tbl.cols 0 (@list.len tbl.cols) (@mutableArray.new ())
+  let _ = expectKw p "values"
+  let tuples = parseInsertTuplesLoop p (@mutableArray.new ())
+  let _ = ensureDone p
+  let targetCols = resolveTargetCols tbl colNames 0 (@list.len colNames) (@mutableArray.new ())
+  let (nextRows, newNextId, inserted, lastId) =
+    insertRowsLoop tbl targetCols tuples 0 (@list.len tuples) tbl.rows tbl.nextRowId 0 0
+  let updated = MemTable {
+    name = tbl.name,
+    key = tbl.key,
+    cols = tbl.cols,
+    rows = nextRows,
+    nextRowId = newNextId
+  }
+  let _ = setSnapshot db (@map.set (getSnapshot db) tbl.key updated)
+  @sql.ExecResult { rowsAffected = inserted, lastInsertId = lastId }
+
+-- ---- SELECT ----
+
+fn parseOptionalAlias : SqlParser -> String -> String ! [@sql.SqlError]
+fn parseOptionalAlias p fallback =
+  if matchKw p "as" then expectIdent p
+  else fallback
+
+fn parseSelectItemsLoop : SqlParser -> MutableArray SelectItem -> List SelectItem ! [@sql.SqlError]
+fn parseSelectItemsLoop p acc =
+  let item =
+    match peekTok p with
+      | TokStar ->
+        let _ = advanceTok p
+        SelectItem { isStar = true, isCountStar = false, colKey = "", outName = "" }
+      | TokIdent name ->
+        if toLowerAscii name == "count" then
+          let _ = advanceTok p
+          let _ = expectLParen p
+          match advanceTok p with
+            | TokStar ->
+              let _ = expectRParen p
+              let alias = parseOptionalAlias p "COUNT(*)"
+              SelectItem { isStar = false, isCountStar = true, colKey = "", outName = alias }
+            | _ -> raise (@sql.SqlError { message = "only COUNT(*) is supported in in-memory SQLite" })
+        else
+          let colName = expectColIdent p
+          let alias = parseOptionalAlias p ""
+          SelectItem { isStar = false, isCountStar = false, colKey = toLowerAscii colName, outName = alias }
+      | _ -> raise (@sql.SqlError { message = "expected column expression in SELECT" })
+  let _ = @mutableArray.push acc item
+  if matchComma p then parseSelectItemsLoop p acc
+  else @mutableArray.toList acc
+
+fn filterRowsLoop : Array MemRow -> List WhereCond -> Int -> Int -> MutableArray MemRow -> Unit
+fn filterRowsLoop rows conds i n out =
+  if i >= n then ()
+  else
+    let r = @array.get rows i
+    let _ = if rowMatches conds r then @mutableArray.push out r else ()
+    filterRowsLoop rows conds (i + 1) n out
+
+fn sortKeyCmp : @sql.SqlValue -> @sql.SqlValue -> Int
+fn sortKeyCmp a b =
+  if isNullVal a && isNullVal b then 0
+  else if isNullVal a then -1
+  else if isNullVal b then 1
+  else
+    let (ok, ord) = compareSqlValues a b
+    if ok then ord else 0
+
+fn shiftInsertRow : MutableArray MemRow -> Int -> MemRow -> String -> Bool -> Unit
+fn shiftInsertRow arr j keyRow colKey desc =
+  if j <= 0 then
+    @mutableArray.set arr 0 keyRow
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    let rawCmp = sortKeyCmp (@map.getOr prev.values colKey @sql.VNull) (@map.getOr keyRow.values colKey @sql.VNull)
+    let outOfOrder = if desc then rawCmp < 0 else rawCmp > 0
+    if outOfOrder then
+      let _ = @mutableArray.set arr j prev
+      shiftInsertRow arr (j - 1) keyRow colKey desc
+    else
+      @mutableArray.set arr j keyRow
+
+fn sortRowsLoop : MutableArray MemRow -> Int -> Int -> String -> Bool -> Unit
+fn sortRowsLoop arr i n colKey desc =
+  if i >= n then ()
+  else
+    let keyRow = @mutableArray.get arr i
+    let _ = shiftInsertRow arr i keyRow colKey desc
+    sortRowsLoop arr (i + 1) n colKey desc
+
+fn addAllColsToMap : List MemCol -> Map String @sql.SqlValue -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue
+fn addAllColsToMap cols vals i n acc =
+  if i >= n then acc
+  else
+    let c = @list.get cols i
+    let v = @map.getOr vals c.key @sql.VNull
+    addAllColsToMap cols vals (i + 1) n (@map.set acc c.name v)
+
+fn projectOneRowLoop : MemTable -> List SelectItem -> MemRow -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue ! [@sql.SqlError]
+fn projectOneRowLoop tbl items row i n acc =
+  if i >= n then acc
+  else
+    let it = @list.get items i
+    let nextAcc =
+      if it.isStar then
+        addAllColsToMap tbl.cols row.values 0 (@list.len tbl.cols) acc
+      else
+        let col = requireCol tbl it.colKey
+        let outName = if @str.len it.outName > 0 then it.outName else col.name
+        let v = @map.getOr row.values col.key @sql.VNull
+        @map.set acc outName v
+    projectOneRowLoop tbl items row (i + 1) n nextAcc
+
+fn projectRowsLoop : MemTable -> List SelectItem -> List MemRow -> Int -> Int -> MutableArray @sql.SqlRow -> List @sql.SqlRow ! [@sql.SqlError]
+fn projectRowsLoop tbl items rows i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let m = projectOneRowLoop tbl items (@list.get rows i) 0 (@list.len items) (@map.empty ())
+    let _ = @mutableArray.push out (@sql.rowFromMap m)
+    projectRowsLoop tbl items rows (i + 1) n out
+
+fn validateSelectColsLoop : MemTable -> List SelectItem -> Int -> Int -> Unit ! [@sql.SqlError]
+fn validateSelectColsLoop tbl items i n =
+  if i >= n then ()
+  else
+    let it = @list.get items i
+    let _ =
+      if not it.isStar && not it.isCountStar then
+        let _ = requireCol tbl it.colKey
+        ()
+      else
+        ()
+    validateSelectColsLoop tbl items (i + 1) n
+
+fn takeRowsLoop : List @sql.SqlRow -> Int -> Int -> MutableArray @sql.SqlRow -> List @sql.SqlRow
+fn takeRowsLoop rows i lim out =
+  if i >= lim then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.get rows i)
+    takeRowsLoop rows (i + 1) lim out
+
+fn execSelect : MemDb -> SqlParser -> List @sql.SqlRow ! [@sql.SqlError]
+fn execSelect db p =
+  let items = parseSelectItemsLoop p (@mutableArray.new ())
+  let _ = expectKw p "from"
+  let tblName = expectIdent p
+  let tbl = lookupTable db tblName
+  let _ = validateSelectColsLoop tbl items 0 (@list.len items)
+  let conds = parseOptionalWhere p tbl
+  let (hasOrder, orderKey, orderDesc) =
+    if matchKw p "order" then
+      let _ = expectKw p "by"
+      let oc = requireCol tbl (expectColIdent p)
+      let desc =
+        if matchKw p "desc" then true
+        else
+          let _ = matchKw p "asc"
+          false
+      (true, oc.key, desc)
+    else
+      (false, "", false)
+  let (hasLimit, limitVal) =
+    if matchKw p "limit" then
+      match parseExprValue p with
+        | @sql.VInt lv -> (true, lv)
+        | _ -> raise (@sql.SqlError { message = "LIMIT must be an integer" })
+    else
+      (false, 0)
+  let _ = ensureDone p
+  let filtered = @mutableArray.new ()
+  let _ = filterRowsLoop tbl.rows conds 0 (@array.len tbl.rows) filtered
+  let projected =
+    if @list.len items == 1 && (@list.get items 0).isCountStar then
+      let it = @list.get items 0
+      [@sql.rowFromMap (@map.set (@map.empty ()) it.outName (@sql.VInt (@mutableArray.len filtered)))]
+    else
+      let _ = if hasOrder then sortRowsLoop filtered 1 (@mutableArray.len filtered) orderKey orderDesc else ()
+      let listRows = @mutableArray.toList filtered
+      projectRowsLoop tbl items listRows 0 (@list.len listRows) (@mutableArray.new ())
+  if hasLimit && limitVal >= 0 then
+    let cap = if limitVal < @list.len projected then limitVal else @list.len projected
+    takeRowsLoop projected 0 cap (@mutableArray.new ())
+  else
+    projected
+
+-- ---- UPDATE / DELETE ----
+
+fn parseSetAssignsLoop : SqlParser -> MemTable -> MutableArray SetAssign -> List SetAssign ! [@sql.SqlError]
+fn parseSetAssignsLoop p tbl acc =
+  let colName = expectIdent p
+  let col = requireCol tbl colName
+  let _ =
+    match advanceTok p with
+      | TokEq -> ()
+      | _ -> raise (@sql.SqlError { message = "expected `=` in UPDATE SET" })
+  let val = parseExprValue p
+  let _ = @mutableArray.push acc (SetAssign { colKey = col.key, val = val })
+  if matchComma p then parseSetAssignsLoop p tbl acc
+  else @mutableArray.toList acc
+
+fn applyAssignsLoop : List SetAssign -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue
+fn applyAssignsLoop assigns i n acc =
+  if i >= n then acc
+  else
+    let a = @list.get assigns i
+    applyAssignsLoop assigns (i + 1) n (@map.set acc a.colKey a.val)
+
+fn maxNextRowIdFromRow : List MemCol -> Map String @sql.SqlValue -> Int -> Int -> Int -> Int
+fn maxNextRowIdFromRow cols vals i n curNext =
+  if i >= n then curNext
+  else
+    let c = @list.get cols i
+    let nextVal =
+      if c.isPrimaryKey && isIntColType c.colType then
+        match @map.getOpt vals c.key with
+          | Some v ->
+            match v with
+              | @sql.VInt id -> if id >= curNext then id + 1 else curNext
+              | _ -> curNext
+          | None -> curNext
+      else
+        curNext
+    maxNextRowIdFromRow cols vals (i + 1) n nextVal
+
+fn updateRowsLoop :
+  MemTable -> List SetAssign -> List WhereCond -> Int -> Int ->
+  Array MemRow -> Int -> Int -> (Array MemRow, Int, Int) ! [@sql.SqlError]
+fn updateRowsLoop tbl assigns conds i n out changed nextId =
+  if i >= n then
+    (out, changed, nextId)
+  else
+    let row = @array.get tbl.rows i
+    if rowMatches conds row then
+      let updatedVals = applyAssignsLoop assigns 0 (@list.len assigns) row.values
+      let _ = checkNotNullLoop tbl.cols updatedVals 0 (@list.len tbl.cols)
+      let newNext = maxNextRowIdFromRow tbl.cols updatedVals 0 (@list.len tbl.cols) nextId
+      let nextOut = @array.push out (MemRow { rowId = row.rowId, values = updatedVals })
+      updateRowsLoop tbl assigns conds (i + 1) n nextOut (changed + 1) newNext
+    else
+      let nextOut = @array.push out row
+      updateRowsLoop tbl assigns conds (i + 1) n nextOut changed nextId
+
+fn execUpdate : MemDb -> SqlParser -> @sql.ExecResult ! [@sql.SqlError]
+fn execUpdate db p =
+  let tblName = expectIdent p
+  let tbl = lookupTable db tblName
+  let _ = expectKw p "set"
+  let assigns = parseSetAssignsLoop p tbl (@mutableArray.new ())
+  let conds = parseOptionalWhere p tbl
+  let _ = ensureDone p
+  let (nextRows, changed, newNextId) =
+    updateRowsLoop tbl assigns conds 0 (@array.len tbl.rows) (@array.empty ()) 0 tbl.nextRowId
+  let _ = validateUniqueRowsLoop tbl.cols nextRows 0 (@array.len nextRows)
+  let updated = MemTable {
+    name = tbl.name,
+    key = tbl.key,
+    cols = tbl.cols,
+    rows = nextRows,
+    nextRowId = newNextId
+  }
+  let _ = setSnapshot db (@map.set (getSnapshot db) tbl.key updated)
+  @sql.ExecResult { rowsAffected = changed, lastInsertId = 0 }
+
+fn deleteRowsLoop : Array MemRow -> List WhereCond -> Int -> Int -> Array MemRow -> Int -> (Array MemRow, Int)
+fn deleteRowsLoop rows conds i n out removed =
+  if i >= n then (out, removed)
+  else
+    let r = @array.get rows i
+    if rowMatches conds r then
+      deleteRowsLoop rows conds (i + 1) n out (removed + 1)
+    else
+      deleteRowsLoop rows conds (i + 1) n (@array.push out r) removed
+
+fn execDelete : MemDb -> SqlParser -> @sql.ExecResult ! [@sql.SqlError]
+fn execDelete db p =
+  let _ = expectKw p "from"
+  let tblName = expectIdent p
+  let tbl = lookupTable db tblName
+  let conds = parseOptionalWhere p tbl
+  let _ = ensureDone p
+  let (nextRows, removed) = deleteRowsLoop tbl.rows conds 0 (@array.len tbl.rows) (@array.empty ()) 0
+  let updated = MemTable {
+    name = tbl.name,
+    key = tbl.key,
+    cols = tbl.cols,
+    rows = nextRows,
+    nextRowId = tbl.nextRowId
+  }
+  let _ = setSnapshot db (@map.set (getSnapshot db) tbl.key updated)
+  @sql.ExecResult { rowsAffected = removed, lastInsertId = 0 }
+
+-- ---- Transactions & Public Layer ----
+
+fn beginTxUnlocked : MemDb -> Unit ! [@sql.SqlError]
+fn beginTxUnlocked db =
+  if @mutableArray.len db.txStack > 0 then
+    raise (@sql.SqlError { message = "cannot start a transaction within a transaction" })
+  else
+    @mutableArray.push db.txStack (getSnapshot db)
+
+fn commitTxUnlocked : MemDb -> Unit ! [@sql.SqlError]
+fn commitTxUnlocked db =
+  match @mutableArray.pop db.txStack with
+    | Some _ -> ()
+    | None -> raise (@sql.SqlError { message = "cannot commit - no transaction is active" })
+
+fn rollbackTxUnlocked : MemDb -> Unit ! [@sql.SqlError]
+fn rollbackTxUnlocked db =
+  match @mutableArray.pop db.txStack with
+    | Some snap -> setSnapshot db snap
+    | None -> raise (@sql.SqlError { message = "cannot rollback - no transaction is active" })
+
+fn memExecUnlocked : MemDb -> String -> List @sql.SqlParam -> @sql.ExecResult ! [@sql.SqlError]
+fn memExecUnlocked db sql params =
+  let toks = tokenizeSql sql
+  let p = makeSqlParser toks params
+  match advanceTok p with
+    | TokEof ->
+      let _ = ensureDone p
+      @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+    | TokIdent kwRaw ->
+      let kw = toLowerAscii kwRaw
+      if kw == "create" then execCreateTable db p
+      else if kw == "drop" then execDropTable db p
+      else if kw == "insert" then execInsert db p
+      else if kw == "update" then execUpdate db p
+      else if kw == "delete" then execDelete db p
+      else if kw == "begin" then
+        let _ =
+          if matchKw p "immediate" then ()
+          else if matchKw p "deferred" then ()
+          else if matchKw p "exclusive" then ()
+          else ()
+        let _ = matchKw p "transaction"
+        let _ = ensureDone p
+        let _ = beginTxUnlocked db
+        @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+      else if kw == "commit" || kw == "end" then
+        let _ = matchKw p "transaction"
+        let _ = ensureDone p
+        let _ = commitTxUnlocked db
+        @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+      else if kw == "rollback" then
+        let _ = matchKw p "transaction"
+        let _ = ensureDone p
+        let _ = rollbackTxUnlocked db
+        @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+      else if kw == "select" then
+        raise (@sql.SqlError { message = "SELECT statement is not supported in exec; use query" })
+      else
+        raise (@sql.SqlError { message = "unsupported SQL statement `" ++ kwRaw ++ "`" })
+    | _ ->
+      raise (@sql.SqlError { message = "expected SQL statement keyword" })
+
+fn memQueryUnlocked : MemDb -> String -> List @sql.SqlParam -> List @sql.SqlRow ! [@sql.SqlError]
+fn memQueryUnlocked db sql params =
+  let toks = tokenizeSql sql
+  let p = makeSqlParser toks params
+  let _ = expectKw p "select"
+  execSelect db p
+
+fn memExec : MemDb -> String -> List @sql.SqlParam -> @sql.ExecResult ! [@sql.SqlError]
+fn memExec db sql params =
+  @semaphore.withPermits db.mu 1 (\() -> memExecUnlocked db sql params)
+
+fn memQuery : MemDb -> String -> List @sql.SqlParam -> List @sql.SqlRow ! [@sql.SqlError]
+fn memQuery db sql params =
+  @semaphore.withPermits db.mu 1 (\() -> memQueryUnlocked db sql params)
+
+fn memBeginTx : MemDb -> Unit ! [@sql.SqlError]
+fn memBeginTx db =
+  @semaphore.withPermits db.mu 1 (\() -> beginTxUnlocked db)
+
+fn memCommitTx : MemDb -> Unit ! [@sql.SqlError]
+fn memCommitTx db =
+  @semaphore.withPermits db.mu 1 (\() -> commitTxUnlocked db)
+
+fn memRollbackTx : MemDb -> Unit ! [@sql.SqlError]
+fn memRollbackTx db =
+  @semaphore.withPermits db.mu 1 (\() -> rollbackTxUnlocked db)
+
+pub scoped layer LayerMemory : @sql.SqlClient ! [@sql.SqlError] = {
+  acquire = newMemDb (),
+  release = \_ -> (),
+  make = \db -> {
+    exec = \sql params -> memExec db sql params,
+    query = \sql params -> memQuery db sql params,
+    queryDecode = \sql params dec -> @sql.decodeRows (memQuery db sql params) dec,
+    beginTx = \_ -> memBeginTx db,
+    commitTx = \_ -> memCommitTx db,
+    rollbackTx = \_ -> memRollbackTx db
+  }
+}

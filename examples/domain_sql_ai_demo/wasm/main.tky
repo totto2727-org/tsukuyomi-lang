@@ -1,0 +1,280 @@
+-- Tsukuyomi Domain Extensions Demo (Wasm: zero foreign calls, pure-tky LayerMemory)
+-- Exercises: @stream, @resilience, @sql + @sql_sqlite.LayerMemory, @ai + @ai_openai (offline mock)
+
+pub(all) record TaskRow {
+  id : Int,
+  title : String,
+  done : Bool
+}
+
+pub(all) record AiSummary {
+  title : String,
+  score : Int,
+  ok : Bool
+}
+
+fn decodeTaskRow : @sql.SqlRow -> TaskRow ! [@sql.SqlError]
+fn decodeTaskRow row =
+  let id = @sql.rowGetInt row "id"
+  let title = @sql.rowGetString row "title"
+  let done = @sql.rowGetBool row "done"
+  TaskRow { id = id, title = title, done = done }
+
+fn taskTitle : TaskRow -> String
+fn taskTitle row = row.title
+
+fn decodeAiSummary : @ai.JsonVal -> AiSummary ! [@ai.AiError]
+fn decodeAiSummary j =
+  let title = @ai.decodeReqString j "title"
+  let score = @ai.decodeReqInt j "score"
+  let ok = @ai.decodeReqBool j "ok"
+  AiSummary { title = title, score = score, ok = ok }
+
+fn summaryTuple : AiSummary -> (String, Int, Bool)
+fn summaryTuple s = (s.title, s.score, s.ok)
+
+fn countRows : Unit -> Int ! [@sql.SqlError] with { @sql.SqlClient }
+fn countRows () =
+  let rows = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM tasks" []
+  let first = @list.get rows 0
+  @sql.rowGetInt first "cnt"
+
+fn demoStream : Unit -> Unit ! Never with { Io, Clock }
+fn demoStream () =
+  let taken =
+    @stream.range 0 100000
+      |> @stream.filter (\x -> x % 2 == 0)
+      |> @stream.map (\x -> x * 3)
+      |> @stream.flatMap (\x -> @stream.fromList [x, x + 1])
+      |> @stream.take 6
+      |> @stream.runCollect
+  let takenList =
+    match taken with
+      | Ok arr -> @array.toList arr
+      | Err _ -> []
+  @test.assertEq takenList [0, 1, 6, 7, 12, 13]
+
+  let mu = @semaphore.make 1
+  let active = @ref.new 0
+  let peak = @ref.new 0
+  let parRes =
+    @stream.fromList [1, 2, 3, 4, 5, 6]
+      |> @stream.mapPar 2 (\x ->
+        let _ =
+          @semaphore.withPermits mu 1 (\() ->
+            let cur = @ref.inc active
+            let prev = @ref.get peak
+            if cur > prev then @ref.set peak cur else ())
+        let _ = @clock.sleepMs 12
+        let _ =
+          @semaphore.withPermits mu 1 (\() ->
+            @ref.set active (@ref.get active - 1))
+        x * 10)
+      |> @stream.runCollect
+  let parList =
+    match parRes with
+      | Ok arr -> @array.toList arr
+      | Err _ -> []
+  @test.assertEq parList [10, 20, 30, 40, 50, 60]
+  @test.assertTrue (@ref.get peak <= 2)
+  @test.assertEq (@ref.get active) 0
+
+  let merged =
+    @stream.merge (@stream.fromList [1, 2, 3]) (@stream.fromList [4, 5, 6])
+      |> @stream.runCollect
+  let mergedStats =
+    match merged with
+      | Ok arr ->
+        let total = @array.fold (\acc x -> acc + x) 0 arr
+        (@array.len arr, total)
+      | Err _ -> (0, 0)
+  @test.assertEq mergedStats (6, 21)
+
+  let countBatches =
+    @stream.fromList [1, 2, 3, 4, 5, 6, 7]
+      |> @stream.groupedWithin 3 5000
+      |> @stream.runCollect
+  let batchLens =
+    match countBatches with
+      | Ok arr -> @list.map (\b -> @array.len b) (@array.toList arr)
+      | Err _ -> []
+  @test.assertEq batchLens [3, 3, 1]
+
+  @io.println "[Wasm Demo 1] @stream (lazy, mapPar, merge, groupedWithin) OK"
+  ()
+
+fn demoResilience : Unit -> Unit ! Never with { Io, Clock }
+fn demoResilience () =
+  let cbLayer = @resilience.DefaultCircuitBreakerConfig |> Layer.provideMerge @resilience.CircuitBreakerLayer
+  let _ =
+    (
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let rejected =
+        (
+          let _ = @resilience.CircuitBreaker.beforeCall ()
+          "ok"
+        )
+          |> catch
+            | @resilience.CircuitOpenError { message = _ } -> "open"
+      @test.assertEq rejected "open"
+      let _ = @clock.sleepMs 65
+      let _ = @resilience.CircuitBreaker.recordSuccess ()
+      let isClosed =
+        match @resilience.CircuitBreaker.state () with
+          | @resilience.Closed -> true
+          | _ -> false
+      @test.assertTrue isClosed
+    )
+      |> Effect.provide cbLayer
+
+  let rlLayer = @resilience.DefaultRateLimiterConfig |> Layer.provideMerge @resilience.RateLimiterLayer
+  let _ =
+    (
+      @test.assertTrue (@resilience.RateLimiter.tryAcquire 3)
+      @test.assertTrue (@resilience.RateLimiter.tryAcquire 2)
+      @test.assertTrue (not (@resilience.RateLimiter.tryAcquire 1))
+      let _ = @clock.sleepMs 65
+      @test.assertTrue (@resilience.RateLimiter.tryAcquire 1)
+    )
+      |> Effect.provide rlLayer
+
+  @io.println "[Wasm Demo 2] @resilience (CircuitBreaker & RateLimiter) OK"
+  ()
+
+fn demoSqlMemory : Unit -> Unit ! Never with { Io, Clock }
+fn demoSqlMemory () =
+  let status =
+    (
+      let _ =
+        @sql.SqlClient.exec
+          "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL)"
+          []
+      let _ =
+        @sql.withTransaction (\() ->
+          let res =
+            @sql.SqlClient.exec
+              "INSERT INTO tasks (title, done) VALUES (?, ?)"
+              [@sql.PString "committed", @sql.PBool true]
+          @test.assertEq res.rowsAffected 1
+          ())
+      @test.assertEq (countRows ()) 1
+
+      let decoded =
+        @sql.SqlClient.queryDecode
+          "SELECT id, title, done FROM tasks WHERE title = ?"
+          [@sql.PString "committed"]
+          decodeTaskRow
+      @test.assertEq (@list.len decoded) 1
+      @test.assertEq (taskTitle (@list.get decoded 0)) "committed"
+
+      let errHandled =
+        (
+          let _ =
+            @sql.withTransaction (\() ->
+              let _ =
+                @sql.SqlClient.exec
+                  "INSERT INTO tasks (title, done) VALUES (?, ?)"
+                  [@sql.PString "rolled_back_err", @sql.PBool false]
+              raise (@sql.SqlError { message = "simulated failure" }))
+          "ok"
+        )
+          |> catch
+            | @sql.SqlError { message = _ } -> "rolled-back"
+      @test.assertEq errHandled "rolled-back"
+      @test.assertEq (countRows ()) 1
+
+      let cancelHandled =
+        (
+          let _ =
+            @sql.withTransaction (\() ->
+              let _ =
+                @sql.SqlClient.exec
+                  "INSERT INTO tasks (title, done) VALUES (?, ?)"
+                  [@sql.PString "rolled_back_cancel", @sql.PBool false]
+              let _ = @clock.sleepMs 500
+              ())
+              |> Effect.timeout 25
+          "ok"
+        )
+          |> catch
+            | TimeoutError { message = _ } -> "cancelled"
+            | @sql.SqlError { message = _ } -> "sql-err"
+      @test.assertEq cancelHandled "cancelled"
+      @test.assertEq (countRows ()) 1
+      "ok"
+    )
+      |> Effect.provide @sql_sqlite.LayerMemory
+      |> catch
+        | @sql.SqlError { message } -> "mem-err:" ++ message
+  @test.assertEq status "ok"
+
+  @io.println "[Wasm Demo 3] @sql + @sql_sqlite.LayerMemory (commit/err-rollback/cancel-rollback) OK"
+  ()
+
+fn demoAi : Unit -> Unit ! Never with { Io }
+fn demoAi () =
+  let aiLayer =
+    @ai_openai.DefaultOpenAiConfig
+      |> Layer.provideMerge @ai_openai.OfflineMockTransport
+      |> Layer.provideMerge @ai_openai.OpenAiLayer
+  let _ =
+    (
+      let textRes =
+        @ai.LanguageModel.generateText [@ai.userMsg "hello"]
+          |> catch
+            | @ai.AiError { code = _, message } -> "ERR:" ++ message
+      @test.assertEq textRes "Mock reply: deterministic offline response"
+
+      let structRes =
+        (
+          let s = @ai.LanguageModel.generateStructured [@ai.userMsg "summarize"] decodeAiSummary
+          summaryTuple s
+        )
+          |> catch
+            | @ai.AiError { code = _, message = _ } -> ("", -1, false)
+      @test.assertEq structRes ("Tsukuyomi", 98, true)
+
+      let badJsonCode =
+        (
+          let _ = @ai.LanguageModel.generateStructured [@ai.userMsg "__MALFORMED_JSON__"] decodeAiSummary
+          "ok"
+        )
+          |> catch
+            | @ai.AiError { code, message = _ } -> code
+      @test.assertEq badJsonCode "invalid_json"
+
+      let missingCode =
+        (
+          let _ = @ai.LanguageModel.generateStructured [@ai.userMsg "__MISSING_FIELD__"] decodeAiSummary
+          "ok"
+        )
+          |> catch
+            | @ai.AiError { code, message = _ } -> code
+      @test.assertEq missingCode "schema_error"
+
+      let streamRes =
+        (
+          let st = @ai.LanguageModel.streamText [@ai.userMsg "stream please"]
+          match @stream.runCollect st with
+            | Ok chunks -> @array.toList chunks
+            | Err _ -> []
+        )
+          |> catch
+            | @ai.AiError { code = _, message = _ } -> []
+      @test.assertEq streamRes ["Hello", ", ", "Tsukuyomi!"]
+    )
+      |> Effect.provide aiLayer
+
+  @io.println "[Wasm Demo 4] @ai + @ai_openai offline mock (text, structured valid/invalid, stream) OK"
+  ()
+
+pub fn main () =
+  @io.println "=== Tsukuyomi Domain Extensions Demo (Wasm) ==="
+  let _ = demoStream ()
+  let _ = demoResilience ()
+  let _ = demoSqlMemory ()
+  let _ = demoAi ()
+  @io.println "=== All Wasm domain demos passed ==="
+  ()

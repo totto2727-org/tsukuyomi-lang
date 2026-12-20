@@ -1,0 +1,499 @@
+-- Pure-Tsukuyomi JSON encoder/decoder for the tky-sqlite-bridge protocol.
+-- All declarations are package-private so the public API of @sql_sqlite stays minimal.
+
+type Json =
+  | JNull
+  | JBool Bool
+  | JInt Int
+  | JStr String
+  | JArr (List Json)
+  | JObj (Map String Json)
+
+-- ---- JSON Encoding (SqlParam list) ----
+
+fn hexDigit : Int -> Int
+fn hexDigit v =
+  if v < 10 then 48 + v else 97 + (v - 10)
+
+fn pushEscapedRange : MutableBuffer -> String -> Int -> Int -> Unit
+fn pushEscapedRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if b == 34 then @mutableBuffer.pushStr buf "\\\""
+    else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+    else if b == 8 then @mutableBuffer.pushStr buf "\\b"
+    else if b == 12 then @mutableBuffer.pushStr buf "\\f"
+    else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+    else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+    else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+    else if b >= 0 && b < 32 then (
+      let _ = @mutableBuffer.pushStr buf "\\u00"
+      let _ = @mutableBuffer.pushByte buf (hexDigit (b / 16))
+      @mutableBuffer.pushByte buf (hexDigit (b % 16))
+    )
+    else
+      @mutableBuffer.pushByte buf b
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pushEscapedRange buf s lo mid
+    pushEscapedRange buf s mid hi
+  )
+
+fn pushJsonString : MutableBuffer -> String -> Unit
+fn pushJsonString buf s =
+  let _ = @mutableBuffer.pushByte buf 34
+  let _ = pushEscapedRange buf s 0 (@str.len s)
+  @mutableBuffer.pushByte buf 34
+
+fn encodeParamInto : MutableBuffer -> @sql.SqlParam -> Unit
+fn encodeParamInto buf param =
+  match param with
+    | @sql.PNull -> @mutableBuffer.pushStr buf "{\"t\":\"null\"}"
+    | @sql.PInt n ->
+      let _ = @mutableBuffer.pushStr buf "{\"t\":\"int\",\"v\":"
+      let _ = @mutableBuffer.pushStr buf (@int.toString n)
+      @mutableBuffer.pushByte buf 125
+    | @sql.PBool b ->
+      if b then @mutableBuffer.pushStr buf "{\"t\":\"bool\",\"v\":true}"
+      else @mutableBuffer.pushStr buf "{\"t\":\"bool\",\"v\":false}"
+    | @sql.PString s ->
+      let _ = @mutableBuffer.pushStr buf "{\"t\":\"str\",\"v\":"
+      let _ = pushJsonString buf s
+      @mutableBuffer.pushByte buf 125
+
+fn encodeParamsLoop : MutableBuffer -> List @sql.SqlParam -> Int -> Int -> Unit
+fn encodeParamsLoop buf params i n =
+  if i >= n then
+    ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = encodeParamInto buf (@list.get params i)
+    encodeParamsLoop buf params (i + 1) n
+
+fn encodeParamsJson : List @sql.SqlParam -> String
+fn encodeParamsJson params =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf 91
+  let _ = encodeParamsLoop buf params 0 (@list.len params)
+  let _ = @mutableBuffer.pushByte buf 93
+  @mutableBuffer.toString buf
+
+-- ---- Strict JSON Parser ----
+
+fn isJsonWs : Int -> Bool
+fn isJsonWs b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn skipJsonWs : String -> Int -> Int -> Int
+fn skipJsonWs s pos n =
+  if pos < n && isJsonWs (@str.byteAt s pos) then
+    skipJsonWs s (pos + 1) n
+  else
+    pos
+
+fn isJsonDigit : Int -> Bool
+fn isJsonDigit b =
+  b >= 48 && b <= 57
+
+fn hexVal : Int -> Int
+fn hexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else -1
+
+fn parseHex4 : String -> Int -> Int -> Int
+fn parseHex4 s pos n =
+  if pos + 4 > n then
+    -1
+  else
+    let h0 = hexVal (@str.byteAt s pos)
+    let h1 = hexVal (@str.byteAt s (pos + 1))
+    let h2 = hexVal (@str.byteAt s (pos + 2))
+    let h3 = hexVal (@str.byteAt s (pos + 3))
+    if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 then
+      -1
+    else
+      h0 * 4096 + h1 * 256 + h2 * 16 + h3
+
+fn pushUtf8CodePoint : MutableBuffer -> Int -> Unit
+fn pushUtf8CodePoint buf cp =
+  if cp < 128 then
+    @mutableBuffer.pushByte buf cp
+  else if cp < 2048 then (
+    let _ = @mutableBuffer.pushByte buf (192 + cp / 64)
+    @mutableBuffer.pushByte buf (128 + cp % 64)
+  ) else if cp < 65536 then (
+    let _ = @mutableBuffer.pushByte buf (224 + cp / 4096)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 64) % 64)
+    @mutableBuffer.pushByte buf (128 + cp % 64)
+  ) else (
+    let _ = @mutableBuffer.pushByte buf (240 + cp / 262144)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 4096) % 64)
+    let _ = @mutableBuffer.pushByte buf (128 + (cp / 64) % 64)
+    @mutableBuffer.pushByte buf (128 + cp % 64)
+  )
+
+fn findNextJsonSpecial : String -> Int -> Int -> Int
+fn findNextJsonSpecial s lo hi =
+  if lo >= hi then -1
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if b == 34 || b == 92 || (b >= 0 && b < 32) then lo else -1
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let left = findNextJsonSpecial s lo mid
+    if left >= 0 then left else findNextJsonSpecial s mid hi
+  )
+
+fn parseUnicodeEscape : String -> Int -> Int -> MutableBuffer -> (Int, String, String)
+fn parseUnicodeEscape s sp n buf =
+  let code = parseHex4 s (sp + 2) n
+  if code < 0 then
+    (-1, "", "invalid \\uXXXX escape")
+  else if code >= 55296 && code <= 56319 then
+    if sp + 12 > n || @str.byteAt s (sp + 6) != 92 || @str.byteAt s (sp + 7) != 117 then
+      (-1, "", "missing low surrogate in JSON escape")
+    else
+      let low = parseHex4 s (sp + 8) n
+      if low < 56320 || low > 57343 then
+        (-1, "", "invalid low surrogate in JSON escape")
+      else
+        let cp = 65536 + (code - 55296) * 1024 + (low - 56320)
+        let _ = pushUtf8CodePoint buf cp
+        parseStringLoop s (sp + 12) n buf
+  else if code >= 56320 && code <= 57343 then
+    (-1, "", "unexpected low surrogate in JSON escape")
+  else
+    let _ = pushUtf8CodePoint buf code
+    parseStringLoop s (sp + 6) n buf
+
+fn parseStringLoop : String -> Int -> Int -> MutableBuffer -> (Int, String, String)
+fn parseStringLoop s pos n buf =
+  if pos >= n then
+    (-1, "", "unterminated JSON string")
+  else
+    let sp = findNextJsonSpecial s pos n
+    if sp < 0 then
+      (-1, "", "unterminated JSON string")
+    else (
+      let _ = if sp > pos then @mutableBuffer.pushStr buf (@str.slice s pos sp) else ()
+      let b = @str.byteAt s sp
+      if b == 34 then
+        (sp + 1, @mutableBuffer.toString buf, "")
+      else if b >= 0 && b < 32 then
+        (-1, "", "unescaped control character in JSON string")
+      else
+        if sp + 1 >= n then
+          (-1, "", "unterminated JSON escape")
+        else
+          let esc = @str.byteAt s (sp + 1)
+          if esc == 34 then (
+            let _ = @mutableBuffer.pushByte buf 34
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 92 then (
+            let _ = @mutableBuffer.pushByte buf 92
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 47 then (
+            let _ = @mutableBuffer.pushByte buf 47
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 98 then (
+            let _ = @mutableBuffer.pushByte buf 8
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 102 then (
+            let _ = @mutableBuffer.pushByte buf 12
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 110 then (
+            let _ = @mutableBuffer.pushByte buf 10
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 114 then (
+            let _ = @mutableBuffer.pushByte buf 13
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 116 then (
+            let _ = @mutableBuffer.pushByte buf 9
+            parseStringLoop s (sp + 2) n buf
+          ) else if esc == 117 then
+            parseUnicodeEscape s sp n buf
+          else
+            (-1, "", "unknown JSON escape sequence")
+    )
+
+fn parseJsonString : String -> Int -> Int -> (Int, String, String)
+fn parseJsonString s pos n =
+  if pos >= n || @str.byteAt s pos != 34 then
+    (-1, "", "expected '\"'")
+  else
+    parseStringLoop s (pos + 1) n (@mutableBuffer.new ())
+
+fn parsePosDigits : String -> Int -> Int -> Int -> (Int, Int)
+fn parsePosDigits s pos n acc =
+  if pos < n && isJsonDigit (@str.byteAt s pos) then
+    let d = @str.byteAt s pos - 48
+    parsePosDigits s (pos + 1) n (acc * 10 + d)
+  else
+    (pos, acc)
+
+fn parseNegDigits : String -> Int -> Int -> Int -> (Int, Int)
+fn parseNegDigits s pos n acc =
+  if pos < n && isJsonDigit (@str.byteAt s pos) then
+    let d = @str.byteAt s pos - 48
+    parseNegDigits s (pos + 1) n (acc * 10 - d)
+  else
+    (pos, acc)
+
+fn parseJsonInt : String -> Int -> Int -> (Int, Json, String)
+fn parseJsonInt s pos n =
+  let neg = pos < n && @str.byteAt s pos == 45
+  let start = if neg then pos + 1 else pos
+  if start >= n || not (isJsonDigit (@str.byteAt s start)) then
+    (-1, JNull, "expected integer digit")
+  else if @str.byteAt s start == 48 && start + 1 < n && isJsonDigit (@str.byteAt s (start + 1)) then
+    (-1, JNull, "leading zero in JSON integer")
+  else if neg then
+    let (nextPos, val) = parseNegDigits s start n 0
+    (nextPos, JInt val, "")
+  else
+    let (nextPos, val) = parsePosDigits s start n 0
+    (nextPos, JInt val, "")
+
+fn parseArrayLoop : String -> Int -> Int -> MutableArray Json -> (Int, Json, String)
+fn parseArrayLoop s pos n acc =
+  let (p1, val, err) = parseJsonValue s pos n
+  if p1 < 0 then
+    (-1, JNull, err)
+  else
+    let _ = @mutableArray.push acc val
+    let p2 = skipJsonWs s p1 n
+    if p2 >= n then
+      (-1, JNull, "unterminated JSON array")
+    else
+      let b = @str.byteAt s p2
+      if b == 93 then
+        (p2 + 1, JArr (@mutableArray.toList acc), "")
+      else if b == 44 then
+        parseArrayLoop s (skipJsonWs s (p2 + 1) n) n acc
+      else
+        (-1, JNull, "expected ',' or ']' in JSON array")
+
+fn parseObjectLoop : String -> Int -> Int -> Map String Json -> (Int, Json, String)
+fn parseObjectLoop s pos n acc =
+  let (p1, key, kerr) = parseJsonString s pos n
+  if p1 < 0 then
+    (-1, JNull, kerr)
+  else
+    let p2 = skipJsonWs s p1 n
+    if p2 >= n || @str.byteAt s p2 != 58 then
+      (-1, JNull, "expected ':' after object key")
+    else
+      let (p3, val, verr) = parseJsonValue s (skipJsonWs s (p2 + 1) n) n
+      if p3 < 0 then
+        (-1, JNull, verr)
+      else
+        let nextAcc = @map.set acc key val
+        let p4 = skipJsonWs s p3 n
+        if p4 >= n then
+          (-1, JNull, "unterminated JSON object")
+        else
+          let b = @str.byteAt s p4
+          if b == 125 then
+            (p4 + 1, JObj nextAcc, "")
+          else if b == 44 then
+            parseObjectLoop s (skipJsonWs s (p4 + 1) n) n nextAcc
+          else
+            (-1, JNull, "expected ',' or '}' in JSON object")
+
+fn parseJsonValue : String -> Int -> Int -> (Int, Json, String)
+fn parseJsonValue s pos n =
+  let p = skipJsonWs s pos n
+  if p >= n then
+    (-1, JNull, "unexpected end of JSON input")
+  else
+    let b = @str.byteAt s p
+    if b == 34 then (
+      let (p1, strVal, err) = parseJsonString s p n
+      if p1 < 0 then (-1, JNull, err) else (p1, JStr strVal, "")
+    ) else if b == 91 then (
+      let p1 = skipJsonWs s (p + 1) n
+      if p1 < n && @str.byteAt s p1 == 93 then
+        (p1 + 1, JArr [], "")
+      else
+        parseArrayLoop s p1 n (@mutableArray.new ())
+    ) else if b == 123 then (
+      let p1 = skipJsonWs s (p + 1) n
+      if p1 < n && @str.byteAt s p1 == 125 then
+        (p1 + 1, JObj (@map.empty ()), "")
+      else
+        parseObjectLoop s p1 n (@map.empty ())
+    ) else if b == 116 then (
+      if p + 4 <= n && @str.slice s p (p + 4) == "true" then
+        (p + 4, JBool true, "")
+      else
+        (-1, JNull, "invalid JSON literal")
+    ) else if b == 102 then (
+      if p + 5 <= n && @str.slice s p (p + 5) == "false" then
+        (p + 5, JBool false, "")
+      else
+        (-1, JNull, "invalid JSON literal")
+    ) else if b == 110 then (
+      if p + 4 <= n && @str.slice s p (p + 4) == "null" then
+        (p + 4, JNull, "")
+      else
+        (-1, JNull, "invalid JSON literal")
+    ) else if b == 45 || isJsonDigit b then
+      parseJsonInt s p n
+    else
+      (-1, JNull, "unexpected character in JSON")
+
+fn parseJsonStrict : String -> Json ! [@sql.SqlError]
+fn parseJsonStrict s =
+  let n = @str.len s
+  let (p1, val, err) = parseJsonValue s 0 n
+  if p1 < 0 then
+    raise (@sql.SqlError { message = "invalid JSON from SQLite bridge: " ++ err })
+  else
+    let p2 = skipJsonWs s p1 n
+    if p2 != n then
+      raise (@sql.SqlError { message = "invalid JSON from SQLite bridge: trailing characters" })
+    else
+      val
+
+-- ---- Bridge Response Decoders ----
+
+fn requireObjInt : Map String Json -> String -> Int ! [@sql.SqlError]
+fn requireObjInt obj key =
+  match @map.getOpt obj key with
+    | Some v ->
+      match v with
+        | JInt n -> n
+        | _ -> raise (@sql.SqlError { message = "SQLite bridge response field `" ++ key ++ "` must be an integer" })
+    | None -> raise (@sql.SqlError { message = "SQLite bridge response missing field `" ++ key ++ "`" })
+
+fn requireObjBool : Map String Json -> String -> Bool ! [@sql.SqlError]
+fn requireObjBool obj key =
+  match @map.getOpt obj key with
+    | Some v ->
+      match v with
+        | JBool b -> b
+        | _ -> raise (@sql.SqlError { message = "SQLite bridge response field `" ++ key ++ "` must be a boolean" })
+    | None -> raise (@sql.SqlError { message = "SQLite bridge response missing field `" ++ key ++ "`" })
+
+fn requireObjStr : Map String Json -> String -> String ! [@sql.SqlError]
+fn requireObjStr obj key =
+  match @map.getOpt obj key with
+    | Some v ->
+      match v with
+        | JStr s -> s
+        | _ -> raise (@sql.SqlError { message = "SQLite bridge response field `" ++ key ++ "` must be a string" })
+    | None -> raise (@sql.SqlError { message = "SQLite bridge response missing field `" ++ key ++ "`" })
+
+fn requireObjArr : Map String Json -> String -> List Json ! [@sql.SqlError]
+fn requireObjArr obj key =
+  match @map.getOpt obj key with
+    | Some v ->
+      match v with
+        | JArr xs -> xs
+        | _ -> raise (@sql.SqlError { message = "SQLite bridge response field `" ++ key ++ "` must be an array" })
+    | None -> raise (@sql.SqlError { message = "SQLite bridge response missing field `" ++ key ++ "`" })
+
+fn decodeOkObj : String -> Map String Json ! [@sql.SqlError]
+fn decodeOkObj resp =
+  match parseJsonStrict resp with
+    | JObj obj ->
+      match @map.getOpt obj "ok" with
+        | Some v ->
+          match v with
+            | JBool ok ->
+              if ok then
+                obj
+              else
+                let msg =
+                  match @map.getOpt obj "error" with
+                    | Some ev ->
+                      match ev with
+                        | JStr s -> s
+                        | _ -> "SQLite bridge error"
+                    | None -> "SQLite bridge error"
+                raise (@sql.SqlError { message = msg })
+            | _ -> raise (@sql.SqlError { message = "SQLite bridge response missing boolean `ok` field" })
+        | None -> raise (@sql.SqlError { message = "SQLite bridge response missing boolean `ok` field" })
+    | _ -> raise (@sql.SqlError { message = "SQLite bridge response must be a JSON object" })
+
+fn decodeOpenResponse : String -> Int ! [@sql.SqlError]
+fn decodeOpenResponse resp =
+  let obj = decodeOkObj resp
+  requireObjInt obj "handle"
+
+fn decodeOkResponse : String -> Unit ! [@sql.SqlError]
+fn decodeOkResponse resp =
+  let _ = decodeOkObj resp
+  ()
+
+fn decodeExecResponse : String -> @sql.ExecResult ! [@sql.SqlError]
+fn decodeExecResponse resp =
+  let obj = decodeOkObj resp
+  let affected = requireObjInt obj "rows_affected"
+  let insertId = requireObjInt obj "last_insert_id"
+  @sql.ExecResult { rowsAffected = affected, lastInsertId = insertId }
+
+fn decodeColumnsLoop : List Json -> Int -> Int -> MutableArray String -> List String ! [@sql.SqlError]
+fn decodeColumnsLoop items i n out =
+  if i >= n then
+    @mutableArray.toList out
+  else
+    match @list.get items i with
+      | JStr name ->
+        let _ = @mutableArray.push out name
+        decodeColumnsLoop items (i + 1) n out
+      | _ -> raise (@sql.SqlError { message = "SQLite bridge column name must be a string" })
+
+fn decodeCell : Json -> @sql.SqlValue ! [@sql.SqlError]
+fn decodeCell cell =
+  match cell with
+    | JObj obj ->
+      let tag = requireObjStr obj "t"
+      if tag == "null" then
+        @sql.VNull
+      else if tag == "int" then
+        @sql.VInt (requireObjInt obj "v")
+      else if tag == "bool" then
+        @sql.VBool (requireObjBool obj "v")
+      else if tag == "str" then
+        @sql.VString (requireObjStr obj "v")
+      else
+        raise (@sql.SqlError { message = "unknown SQLite cell type tag `" ++ tag ++ "`" })
+    | _ -> raise (@sql.SqlError { message = "SQLite bridge cell must be a JSON object" })
+
+fn decodeRowCellsLoop : List String -> List Json -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue ! [@sql.SqlError]
+fn decodeRowCellsLoop cols cells i n acc =
+  if i >= n then
+    acc
+  else
+    let col = @list.get cols i
+    let val = decodeCell (@list.get cells i)
+    decodeRowCellsLoop cols cells (i + 1) n (@map.set acc col val)
+
+fn decodeRowsLoop : List String -> List Json -> Int -> Int -> MutableArray @sql.SqlRow -> List @sql.SqlRow ! [@sql.SqlError]
+fn decodeRowsLoop cols rows i n out =
+  if i >= n then
+    @mutableArray.toList out
+  else
+    match @list.get rows i with
+      | JArr cells ->
+        let colCount = @list.len cols
+        if @list.len cells != colCount then
+          raise (@sql.SqlError { message = "SQLite bridge row column count mismatch" })
+        else
+          let rowMap = decodeRowCellsLoop cols cells 0 colCount (@map.empty ())
+          let _ = @mutableArray.push out (@sql.rowFromMap rowMap)
+          decodeRowsLoop cols rows (i + 1) n out
+      | _ -> raise (@sql.SqlError { message = "SQLite bridge row must be a JSON array" })
+
+fn decodeQueryResponse : String -> List @sql.SqlRow ! [@sql.SqlError]
+fn decodeQueryResponse resp =
+  let obj = decodeOkObj resp
+  let colJson = requireObjArr obj "columns"
+  let rowJson = requireObjArr obj "rows"
+  let cols = decodeColumnsLoop colJson 0 (@list.len colJson) (@mutableArray.new ())
+  decodeRowsLoop cols rowJson 0 (@list.len rowJson) (@mutableArray.new ())
