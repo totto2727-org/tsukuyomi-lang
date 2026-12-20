@@ -1,0 +1,468 @@
+-- Target bundle planner and writer for Tsukuyomi apps (zero WebView/WebKit on iOS/Android)
+
+pub(all) record PackageRequest {
+  manifest : AppManifest,
+  target : ResolvedTarget,
+  outputRoot : String,
+  binaryBytes : String,
+  wasmBytes : String,
+  mjsWrapper : String,
+  nativeLibBytes : String,
+  assetContents : Map String String
+}
+
+pub(all) record BundleArtifact {
+  relPath : String,
+  content : String,
+  isExecutable : Bool
+}
+
+pub(all) record BundlePlan {
+  targetName : String,
+  bundleRoot : String,
+  entryArtifact : String,
+  artifacts : Array BundleArtifact
+}
+
+fn pkEscapeXmlRange : MutableBuffer -> String -> Int -> Int -> Unit
+fn pkEscapeXmlRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if b == 38 then @mutableBuffer.pushStr buf "&amp;"
+    else if b == 60 then @mutableBuffer.pushStr buf "&lt;"
+    else if b == 62 then @mutableBuffer.pushStr buf "&gt;"
+    else if b == 34 then @mutableBuffer.pushStr buf "&quot;"
+    else if b == 39 then @mutableBuffer.pushStr buf "&apos;"
+    else @mutableBuffer.pushByte buf b
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pkEscapeXmlRange buf s lo mid
+    pkEscapeXmlRange buf s mid hi
+  )
+
+fn pkEscapeXml : String -> String
+fn pkEscapeXml s =
+  let buf = @mutableBuffer.new ()
+  let _ = pkEscapeXmlRange buf s 0 (@str.len s)
+  @mutableBuffer.toString buf
+
+fn pkEscapeHtmlRange : MutableBuffer -> String -> Int -> Int -> Unit
+fn pkEscapeHtmlRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if b == 38 then @mutableBuffer.pushStr buf "&amp;"
+    else if b == 60 then @mutableBuffer.pushStr buf "&lt;"
+    else if b == 62 then @mutableBuffer.pushStr buf "&gt;"
+    else if b == 34 then @mutableBuffer.pushStr buf "&quot;"
+    else if b == 39 then @mutableBuffer.pushStr buf "&#39;"
+    else @mutableBuffer.pushByte buf b
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pkEscapeHtmlRange buf s lo mid
+    pkEscapeHtmlRange buf s mid hi
+  )
+
+fn pkEscapeHtml : String -> String
+fn pkEscapeHtml s =
+  let buf = @mutableBuffer.new ()
+  let _ = pkEscapeHtmlRange buf s 0 (@str.len s)
+  @mutableBuffer.toString buf
+
+fn pkEscapeStrLitRange : MutableBuffer -> String -> Int -> Int -> Unit
+fn pkEscapeStrLitRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+    else if b == 34 then @mutableBuffer.pushStr buf "\\\""
+    else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+    else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+    else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+    else @mutableBuffer.pushByte buf b
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pkEscapeStrLitRange buf s lo mid
+    pkEscapeStrLitRange buf s mid hi
+  )
+
+fn pkEscapeStrLit : String -> String
+fn pkEscapeStrLit s =
+  let buf = @mutableBuffer.new ()
+  let _ = pkEscapeStrLitRange buf s 0 (@str.len s)
+  @mutableBuffer.toString buf
+
+fn pkReplaceByteRange : MutableBuffer -> String -> Int -> Int -> Int -> Int -> Unit
+fn pkReplaceByteRange buf s targetByte replByte lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if b == targetByte then @mutableBuffer.pushByte buf replByte
+    else @mutableBuffer.pushByte buf b
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pkReplaceByteRange buf s targetByte replByte lo mid
+    pkReplaceByteRange buf s targetByte replByte mid hi
+  )
+
+fn pkReplaceByte : String -> Int -> Int -> String
+fn pkReplaceByte s targetByte replByte =
+  let buf = @mutableBuffer.new ()
+  let _ = pkReplaceByteRange buf s targetByte replByte 0 (@str.len s)
+  @mutableBuffer.toString buf
+
+fn pkIsPkgChar : Int -> Bool
+fn pkIsPkgChar b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 46
+
+fn pkSanitizePkgRange : MutableBuffer -> String -> Int -> Int -> Unit
+fn pkSanitizePkgRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then (
+    let b = @str.byteAt s lo
+    if pkIsPkgChar b then @mutableBuffer.pushByte buf b
+    else @mutableBuffer.pushByte buf 95
+  ) else (
+    let mid = lo + (hi - lo) / 2
+    let _ = pkSanitizePkgRange buf s lo mid
+    pkSanitizePkgRange buf s mid hi
+  )
+
+fn pkSanitizeKotlinPkg : String -> String
+fn pkSanitizeKotlinPkg bundleId =
+  let buf = @mutableBuffer.new ()
+  let _ = pkSanitizePkgRange buf bundleId 0 (@str.len bundleId)
+  @mutableBuffer.toString buf
+
+fn pkStripTrailingSlash : String -> String
+fn pkStripTrailingSlash p =
+  let n = @str.len p
+  if n > 1 && @str.byteAt p (n - 1) == 47 then
+    pkStripTrailingSlash (@str.slice p 0 (n - 1))
+  else
+    p
+
+fn pkStripLeadingSlashes : String -> String
+fn pkStripLeadingSlashes p =
+  let n = @str.len p
+  if n > 0 && @str.byteAt p 0 == 47 then
+    pkStripLeadingSlashes (@str.slice p 1 n)
+  else
+    p
+
+fn pkFindLastSlash : String -> Int -> Int
+fn pkFindLastSlash s i =
+  if i < 0 then
+    (-1)
+  else if @str.byteAt s i == 47 then
+    i
+  else
+    pkFindLastSlash s (i - 1)
+
+fn pkParentDir : String -> String
+fn pkParentDir p =
+  let idx = pkFindLastSlash p (@str.len p - 1)
+  if idx < 0 then
+    ""
+  else if idx == 0 then
+    "/"
+  else
+    @str.slice p 0 idx
+
+fn pkCollectManifestAssetsLoop : Array String -> Int -> Int -> Map String String -> Set String -> Set String
+fn pkCollectManifestAssetsLoop names i n contents acc =
+  if i >= n then
+    acc
+  else (
+    let key = @array.get names i
+    let nextAcc = if @map.has contents key then @set.add acc key else acc
+    pkCollectManifestAssetsLoop names (i + 1) n contents nextAcc
+  )
+
+fn pkAssetKeys : AppManifest -> Map String String -> Array String
+fn pkAssetKeys manifest contents =
+  if @array.len manifest.assets > 0 then (
+    let emptySet : Set String = @set.empty ()
+    let selected = pkCollectManifestAssetsLoop manifest.assets 0 (@array.len manifest.assets) contents emptySet
+    @set.toArray selected
+  ) else
+    @array.fromList (@map.keys contents)
+
+fn pkPushAssetsLoop : MutableArray BundleArtifact -> String -> Array String -> Int -> Int -> Map String String -> Unit
+fn pkPushAssetsLoop out prefix keys i n contents =
+  if i >= n then
+    ()
+  else (
+    let key = @array.get keys i
+    let cleanRel = pkStripLeadingSlashes key
+    let relPath = if @str.len prefix == 0 then cleanRel else prefix ++ "/" ++ cleanRel
+    let content = @map.getOr contents key ""
+    let _ = @mutableArray.push out (BundleArtifact { relPath = relPath, content = content, isExecutable = false })
+    pkPushAssetsLoop out prefix keys (i + 1) n contents
+  )
+
+fn pkMacOsInfoPlist : AppManifest -> String -> String
+fn pkMacOsInfoPlist m stem =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    ++ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    ++ "<plist version=\"1.0\">\n"
+    ++ "<dict>\n"
+    ++ "  <key>CFBundleName</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.name ++ "</string>\n"
+    ++ "  <key>CFBundleDisplayName</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.window.title ++ "</string>\n"
+    ++ "  <key>CFBundleIdentifier</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.bundleId ++ "</string>\n"
+    ++ "  <key>CFBundleVersion</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.version ++ "</string>\n"
+    ++ "  <key>CFBundleExecutable</key>\n"
+    ++ "  <string>" ++ pkEscapeXml stem ++ "</string>\n"
+    ++ "  <key>CFBundlePackageType</key>\n"
+    ++ "  <string>APPL</string>\n"
+    ++ "  <key>NSHighResolutionCapable</key>\n"
+    ++ "  <true/>\n"
+    ++ "</dict>\n"
+    ++ "</plist>\n"
+
+fn pkIosInfoPlist : AppManifest -> String -> String
+fn pkIosInfoPlist m stem =
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    ++ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+    ++ "<plist version=\"1.0\">\n"
+    ++ "<dict>\n"
+    ++ "  <key>CFBundleName</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.name ++ "</string>\n"
+    ++ "  <key>CFBundleDisplayName</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.window.title ++ "</string>\n"
+    ++ "  <key>CFBundleIdentifier</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.bundleId ++ "</string>\n"
+    ++ "  <key>CFBundleVersion</key>\n"
+    ++ "  <string>" ++ pkEscapeXml m.version ++ "</string>\n"
+    ++ "  <key>CFBundleExecutable</key>\n"
+    ++ "  <string>" ++ pkEscapeXml stem ++ "</string>\n"
+    ++ "  <key>CFBundlePackageType</key>\n"
+    ++ "  <string>APPL</string>\n"
+    ++ "  <key>UIRequiresFullScreen</key>\n"
+    ++ "  <true/>\n"
+    ++ "  <key>LSRequiresIPhoneOS</key>\n"
+    ++ "  <true/>\n"
+    ++ "</dict>\n"
+    ++ "</plist>\n"
+
+fn pkIosHostSwift : AppManifest -> String
+fn pkIosHostSwift m =
+  "import UIKit\n\n"
+    ++ "@MainActor\n"
+    ++ "public final class TkyIOSAppHost {\n"
+    ++ "    public let bundleIdentifier: String\n"
+    ++ "    public let appTitle: String\n"
+    ++ "    public let initialWidth: Int\n"
+    ++ "    public let initialHeight: Int\n"
+    ++ "    public private(set) var window: UIWindow?\n\n"
+    ++ "    public init(\n"
+    ++ "        bundleIdentifier: String = \"" ++ pkEscapeStrLit m.bundleId ++ "\",\n"
+    ++ "        appTitle: String = \"" ++ pkEscapeStrLit m.window.title ++ "\",\n"
+    ++ "        initialWidth: Int = " ++ @int.toString m.window.width ++ ",\n"
+    ++ "        initialHeight: Int = " ++ @int.toString m.window.height ++ "\n"
+    ++ "    ) {\n"
+    ++ "        self.bundleIdentifier = bundleIdentifier\n"
+    ++ "        self.appTitle = appTitle\n"
+    ++ "        self.initialWidth = initialWidth\n"
+    ++ "        self.initialHeight = initialHeight\n"
+    ++ "    }\n\n"
+    ++ "    public func attach(to window: UIWindow) {\n"
+    ++ "        self.window = window\n"
+    ++ "        let rootController = UIViewController()\n"
+    ++ "        rootController.title = self.appTitle\n"
+    ++ "        window.rootViewController = rootController\n"
+    ++ "        window.makeKeyAndVisible()\n"
+    ++ "    }\n"
+    ++ "}\n"
+
+fn pkLinuxDesktop : AppManifest -> String -> String
+fn pkLinuxDesktop m stem =
+  "[Desktop Entry]\n"
+    ++ "Type=Application\n"
+    ++ "Name=" ++ m.window.title ++ "\n"
+    ++ "Exec=" ++ stem ++ "\n"
+    ++ "Terminal=false\n"
+    ++ "Categories=Utility;\n"
+
+fn pkWebIndexHtml : AppManifest -> String -> String
+fn pkWebIndexHtml m stem =
+  "<!doctype html>\n"
+    ++ "<html lang=\"en\">\n"
+    ++ "<head>\n"
+    ++ "  <meta charset=\"utf-8\">\n"
+    ++ "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+    ++ "  <title>" ++ pkEscapeHtml m.window.title ++ "</title>\n"
+    ++ "</head>\n"
+    ++ "<body>\n"
+    ++ "  <div id=\"tky-app\" data-width=\"" ++ @int.toString m.window.width ++ "\" data-height=\"" ++ @int.toString m.window.height ++ "\"></div>\n"
+    ++ "  <script type=\"module\">\n"
+    ++ "    import \"./" ++ pkEscapeHtml stem ++ ".mjs\";\n"
+    ++ "  </script>\n"
+    ++ "</body>\n"
+    ++ "</html>\n"
+
+fn pkAndroidManifestXml : AppManifest -> String
+fn pkAndroidManifestXml m =
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    ++ "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+    ++ "    package=\"" ++ pkEscapeXml m.bundleId ++ "\">\n"
+    ++ "  <application\n"
+    ++ "      android:label=\"" ++ pkEscapeXml m.window.title ++ "\"\n"
+    ++ "      android:allowBackup=\"false\">\n"
+    ++ "    <activity\n"
+    ++ "        android:name=\".TkyMainActivity\"\n"
+    ++ "        android:exported=\"true\">\n"
+    ++ "      <intent-filter>\n"
+    ++ "        <action android:name=\"android.intent.action.MAIN\" />\n"
+    ++ "        <category android:name=\"android.intent.category.LAUNCHER\" />\n"
+    ++ "      </intent-filter>\n"
+    ++ "    </activity>\n"
+    ++ "  </application>\n"
+    ++ "</manifest>\n"
+
+fn pkAndroidMainActivityKt : AppManifest -> String -> String
+fn pkAndroidMainActivityKt m stem =
+  let pkgName = pkSanitizeKotlinPkg m.bundleId
+  "package " ++ pkgName ++ "\n\n"
+    ++ "import android.app.Activity\n"
+    ++ "import android.os.Bundle\n"
+    ++ "import dev.tsukuyomi.bridge.TkyAndroidViewHost\n"
+    ++ "import dev.tsukuyomi.bridge.TkyNative\n\n"
+    ++ "class TkyMainActivity : Activity() {\n"
+    ++ "    private lateinit var host: TkyAndroidViewHost\n\n"
+    ++ "    override fun onCreate(savedInstanceState: Bundle?) {\n"
+    ++ "        super.onCreate(savedInstanceState)\n"
+    ++ "        title = \"" ++ pkEscapeStrLit m.window.title ++ "\"\n"
+    ++ "        TkyNative.loadLibrary(\"tky_" ++ pkEscapeStrLit stem ++ "\")\n"
+    ++ "        host = TkyAndroidViewHost()\n"
+    ++ "    }\n"
+    ++ "}\n"
+
+pub fn planBundle : PackageRequest -> BundlePlan
+pub fn planBundle req =
+  let m = req.manifest
+  let outRoot = pkStripTrailingSlash req.outputRoot
+  let stem = @pkg.sanitizeIdent m.name
+  let assetKeys = pkAssetKeys m req.assetContents
+  let arts : MutableArray BundleArtifact = @mutableArray.new ()
+  match req.target.target with
+    | TargetMacOS ->
+      let safeAppName = pkReplaceByte m.name 47 95
+      let bundleRoot = outRoot ++ "/" ++ safeAppName ++ ".app"
+      let binRel = "Contents/MacOS/" ++ stem
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "Contents/Info.plist", content = pkMacOsInfoPlist m stem, isExecutable = false })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = binRel, content = req.binaryBytes, isExecutable = true })
+      let _ = pkPushAssetsLoop arts "Contents/Resources" assetKeys 0 (@array.len assetKeys) req.assetContents
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ binRel,
+        artifacts = @mutableArray.toArray arts
+      }
+    | TargetLinux ->
+      let bundleRoot = outRoot ++ "/" ++ stem ++ "-linux"
+      let binRel = "bin/" ++ stem
+      let safeDesktopId = pkReplaceByte m.bundleId 47 95
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = binRel, content = req.binaryBytes, isExecutable = true })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "share/applications/" ++ safeDesktopId ++ ".desktop", content = pkLinuxDesktop m stem, isExecutable = false })
+      let _ = pkPushAssetsLoop arts ("share/" ++ stem) assetKeys 0 (@array.len assetKeys) req.assetContents
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ binRel,
+        artifacts = @mutableArray.toArray arts
+      }
+    | TargetWeb ->
+      let bundleRoot = outRoot ++ "/web"
+      let entryRel = "index.html"
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = stem ++ ".wasm", content = req.wasmBytes, isExecutable = false })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = stem ++ ".mjs", content = req.mjsWrapper, isExecutable = false })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = entryRel, content = pkWebIndexHtml m stem, isExecutable = false })
+      let _ = pkPushAssetsLoop arts "" assetKeys 0 (@array.len assetKeys) req.assetContents
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ entryRel,
+        artifacts = @mutableArray.toArray arts
+      }
+    | TargetIOS ->
+      let bundleRoot = outRoot ++ "/" ++ stem ++ "-ios"
+      let entryRel = "Sources/TkyIOSAppHost.swift"
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "Info.plist", content = pkIosInfoPlist m stem, isExecutable = false })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = entryRel, content = pkIosHostSwift m, isExecutable = false })
+      let _ = pkPushAssetsLoop arts "Resources" assetKeys 0 (@array.len assetKeys) req.assetContents
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ entryRel,
+        artifacts = @mutableArray.toArray arts
+      }
+    | TargetAndroid ->
+      let bundleRoot = outRoot ++ "/" ++ stem ++ "-android"
+      let pkgPath = pkReplaceByte (pkSanitizeKotlinPkg m.bundleId) 46 47
+      let entryRel = "src/main/kotlin/" ++ pkgPath ++ "/TkyMainActivity.kt"
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "src/main/jniLibs/arm64-v8a/libtky_" ++ stem ++ ".so", content = req.nativeLibBytes, isExecutable = false })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "src/main/AndroidManifest.xml", content = pkAndroidManifestXml m, isExecutable = false })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = entryRel, content = pkAndroidMainActivityKt m stem, isExecutable = false })
+      let _ = pkPushAssetsLoop arts "src/main/assets" assetKeys 0 (@array.len assetKeys) req.assetContents
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ entryRel,
+        artifacts = @mutableArray.toArray arts
+      }
+    | TargetTui ->
+      let bundleRoot = outRoot ++ "/" ++ stem ++ "-tui"
+      let binRel = "bin/" ++ stem
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = binRel, content = req.binaryBytes, isExecutable = true })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "manifest.json", content = @json.stringify (manifestToJson m), isExecutable = false })
+      let _ = pkPushAssetsLoop arts "assets" assetKeys 0 (@array.len assetKeys) req.assetContents
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ binRel,
+        artifacts = @mutableArray.toArray arts
+      }
+    | TargetHeadless ->
+      let bundleRoot = outRoot ++ "/" ++ stem ++ "-headless"
+      let binRel = "bin/" ++ stem
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = binRel, content = req.binaryBytes, isExecutable = true })
+      let _ = @mutableArray.push arts (BundleArtifact { relPath = "manifest.json", content = @json.stringify (manifestToJson m), isExecutable = false })
+      BundlePlan {
+        targetName = req.target.canonicalName,
+        bundleRoot = bundleRoot,
+        entryArtifact = bundleRoot ++ "/" ++ binRel,
+        artifacts = @mutableArray.toArray arts
+      }
+
+fn pkWriteArtifactsLoop : String -> Array BundleArtifact -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs }
+fn pkWriteArtifactsLoop bundleRoot arts i n written =
+  if i >= n then
+    ()
+  else (
+    let art = @array.get arts i
+    let cleanRel = pkStripLeadingSlashes art.relPath
+    let fullPath = bundleRoot ++ "/" ++ cleanRel
+    let parent = pkParentDir fullPath
+    let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
+    let _ = @fs.writeFile fullPath art.content
+    let _ = @mutableArray.push written fullPath
+    pkWriteArtifactsLoop bundleRoot arts (i + 1) n written
+  )
+
+pub fn writeBundle : BundlePlan -> Array String ! [IoError] with { Fs }
+pub fn writeBundle plan =
+  let cleanRoot = pkStripTrailingSlash plan.bundleRoot
+  let written : MutableArray String = @mutableArray.new ()
+  let _ = pkWriteArtifactsLoop cleanRoot plan.artifacts 0 (@array.len plan.artifacts) written
+  @mutableArray.toArray written

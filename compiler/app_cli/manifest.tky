@@ -1,0 +1,823 @@
+-- App manifest loader and parser (`tky.app.json` and `tky.mod` `[app]` / `[app.window]`)
+
+pub(all) record WindowConfig {
+  width : Int,
+  height : Int,
+  title : String
+}
+
+pub(all) record AppManifest {
+  name : String,
+  bundleId : String,
+  version : String,
+  entry : String,
+  targets : Array String,
+  window : WindowConfig,
+  assets : Array String
+}
+
+pub(all) type ManifestResult =
+  | ManifestOk AppManifest
+  | ManifestErr String
+
+record MfModState {
+  sec : Int,
+  sawApp : Bool,
+  listMode : Int,
+  name : String,
+  bundleId : String,
+  hasBundleId : Bool,
+  version : String,
+  hasVersion : Bool,
+  entry : String,
+  hasEntry : Bool,
+  targets : Array String,
+  assets : Array String,
+  winWidth : Int,
+  winHeight : Int,
+  winTitle : String,
+  hasWinTitle : Bool
+}
+
+pub fn defaultWindowConfig : String -> WindowConfig
+pub fn defaultWindowConfig name =
+  WindowConfig { width = 1280, height = 720, title = name }
+
+fn mfIsDigit : Int -> Bool
+fn mfIsDigit b = b >= 48 && b <= 57
+
+fn mfLowerByte : Int -> Int
+fn mfLowerByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn mfLowerRange : MutableBuffer -> String -> Int -> Int -> Unit
+fn mfLowerRange buf s lo hi =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then
+    @mutableBuffer.pushByte buf (mfLowerByte (@str.byteAt s lo))
+  else (
+    let mid = lo + (hi - lo) / 2
+    let _ = mfLowerRange buf s lo mid
+    mfLowerRange buf s mid hi
+  )
+
+fn mfLowerAscii : String -> String
+fn mfLowerAscii s =
+  let buf = @mutableBuffer.new ()
+  let _ = mfLowerRange buf s 0 (@str.len s)
+  @mutableBuffer.toString buf
+
+fn mfDefaultBundleId : String -> String
+fn mfDefaultBundleId name =
+  "dev.tsukuyomi." ++ mfLowerAscii (@pkg.sanitizeIdent name)
+
+fn mfStripTrailingSlash : String -> String
+fn mfStripTrailingSlash dir =
+  let n = @str.len dir
+  if n > 1 && @str.byteAt dir (n - 1) == 47 then
+    mfStripTrailingSlash (@str.slice dir 0 (n - 1))
+  else
+    dir
+
+fn mfCheckAllDigits : String -> Int -> Int -> Bool
+fn mfCheckAllDigits s lo hi =
+  if lo >= hi then
+    true
+  else if hi - lo == 1 then
+    mfIsDigit (@str.byteAt s lo)
+  else (
+    let mid = lo + (hi - lo) / 2
+    if mfCheckAllDigits s lo mid then mfCheckAllDigits s mid hi else false
+  )
+
+fn mfParseStrictInt : String -> (Bool, Int)
+fn mfParseStrictInt raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then
+    (false, 0)
+  else (
+    let b0 = @str.byteAt s 0
+    let start = if b0 == 45 || b0 == 43 then 1 else 0
+    let digits = n - start
+    if digits <= 0 || digits > 18 then
+      (false, 0)
+    else if mfCheckAllDigits s start n then
+      (true, @str.parseInt s)
+    else
+      (false, 0)
+  )
+
+fn mfStripCommentLoop : String -> Int -> Int -> Bool -> Bool -> Int
+fn mfStripCommentLoop s i n inQuote escaped =
+  if i >= n then
+    n
+  else (
+    let b = @str.byteAt s i
+    if inQuote then (
+      if escaped then
+        mfStripCommentLoop s (i + 1) n true false
+      else if b == 92 then
+        mfStripCommentLoop s (i + 1) n true true
+      else if b == 34 then
+        mfStripCommentLoop s (i + 1) n false false
+      else
+        mfStripCommentLoop s (i + 1) n true false
+    ) else (
+      if b == 34 then
+        mfStripCommentLoop s (i + 1) n true false
+      else if b == 35 then
+        i
+      else if b == 45 && i + 1 < n && @str.byteAt s (i + 1) == 45 then
+        i
+      else
+        mfStripCommentLoop s (i + 1) n false false
+    )
+  )
+
+fn mfStripComment : String -> String
+fn mfStripComment line =
+  let n = @str.len line
+  let stop = mfStripCommentLoop line 0 n false false
+  @str.trim (@str.slice line 0 stop)
+
+fn mfDecodeQuotedLoop : String -> Int -> Int -> MutableBuffer -> (Bool, String)
+fn mfDecodeQuotedLoop s i n buf =
+  if i >= n then
+    (true, @mutableBuffer.toString buf)
+  else (
+    let b = @str.byteAt s i
+    if b == 92 then (
+      if i + 1 >= n then
+        (false, "unterminated escape sequence")
+      else (
+        let esc = @str.byteAt s (i + 1)
+        let _ =
+          if esc == 110 then @mutableBuffer.pushByte buf 10
+          else if esc == 116 then @mutableBuffer.pushByte buf 9
+          else if esc == 114 then @mutableBuffer.pushByte buf 13
+          else if esc == 34 then @mutableBuffer.pushByte buf 34
+          else if esc == 92 then @mutableBuffer.pushByte buf 92
+          else (
+            let _ = @mutableBuffer.pushByte buf 92
+            @mutableBuffer.pushByte buf esc
+          )
+        mfDecodeQuotedLoop s (i + 2) n buf
+      )
+    ) else (
+      let _ = @mutableBuffer.pushByte buf b
+      mfDecodeQuotedLoop s (i + 1) n buf
+    )
+  )
+
+fn mfUnquote : String -> (Bool, String)
+fn mfUnquote raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then
+    (true, "")
+  else if @str.byteAt s 0 == 34 then (
+    if n < 2 || @str.byteAt s (n - 1) != 34 then
+      (false, "unterminated quoted string")
+    else (
+      let buf = @mutableBuffer.new ()
+      mfDecodeQuotedLoop (@str.slice s 1 (n - 1)) 0 (n - 2) buf
+    )
+  ) else
+    (true, s)
+
+fn mfFindByteOutsideQuotes : String -> Int -> Int -> Int -> Bool -> Bool -> Int
+fn mfFindByteOutsideQuotes s target i n inQuote escaped =
+  if i >= n then
+    (-1)
+  else (
+    let b = @str.byteAt s i
+    if inQuote then (
+      if escaped then
+        mfFindByteOutsideQuotes s target (i + 1) n true false
+      else if b == 92 then
+        mfFindByteOutsideQuotes s target (i + 1) n true true
+      else if b == 34 then
+        mfFindByteOutsideQuotes s target (i + 1) n false false
+      else
+        mfFindByteOutsideQuotes s target (i + 1) n true false
+    ) else (
+      if b == 34 then
+        mfFindByteOutsideQuotes s target (i + 1) n true false
+      else if b == target then
+        i
+      else
+        mfFindByteOutsideQuotes s target (i + 1) n false false
+    )
+  )
+
+fn mfParseListChunkLoop : String -> Int -> Int -> Int -> Bool -> Bool -> MutableArray String -> (Bool, Array String, String)
+fn mfParseListChunkLoop s start i n inQuote escaped acc =
+  if i >= n then (
+    if inQuote then
+      (false, @array.empty (), "unterminated string in list")
+    else (
+      let tail = @str.trim (@str.slice s start n)
+      if @str.len tail == 0 then
+        (true, @mutableArray.toArray acc, "")
+      else (
+        let (ok, val) = mfUnquote tail
+        if not ok then
+          (false, @array.empty (), val)
+        else (
+          let _ = @mutableArray.push acc val
+          (true, @mutableArray.toArray acc, "")
+        )
+      )
+    )
+  ) else (
+    let b = @str.byteAt s i
+    if inQuote then (
+      if escaped then
+        mfParseListChunkLoop s start (i + 1) n true false acc
+      else if b == 92 then
+        mfParseListChunkLoop s start (i + 1) n true true acc
+      else if b == 34 then
+        mfParseListChunkLoop s start (i + 1) n false false acc
+      else
+        mfParseListChunkLoop s start (i + 1) n true false acc
+    ) else (
+      if b == 34 then
+        mfParseListChunkLoop s start (i + 1) n true false acc
+      else if b == 44 then (
+        let part = @str.trim (@str.slice s start i)
+        if @str.len part == 0 then
+          mfParseListChunkLoop s (i + 1) (i + 1) n false false acc
+        else (
+          let (ok, val) = mfUnquote part
+          if not ok then
+            (false, @array.empty (), val)
+          else (
+            let _ = @mutableArray.push acc val
+            mfParseListChunkLoop s (i + 1) (i + 1) n false false acc
+          )
+        )
+      ) else
+        mfParseListChunkLoop s start (i + 1) n false false acc
+    )
+  )
+
+fn mfParseListChunk : String -> (Bool, Array String, String)
+fn mfParseListChunk s =
+  let acc : MutableArray String = @mutableArray.new ()
+  mfParseListChunkLoop s 0 0 (@str.len s) false false acc
+
+fn mfSetListOnState : MfModState -> Int -> Array String -> Int -> MfModState
+fn mfSetListOnState st mode items nextMode =
+  let nextTargets = if mode == 1 then @array.concat st.targets items else st.targets
+  let nextAssets = if mode == 2 then @array.concat st.assets items else st.assets
+  MfModState {
+    sec = st.sec,
+    sawApp = st.sawApp,
+    listMode = nextMode,
+    name = st.name,
+    bundleId = st.bundleId,
+    hasBundleId = st.hasBundleId,
+    version = st.version,
+    hasVersion = st.hasVersion,
+    entry = st.entry,
+    hasEntry = st.hasEntry,
+    targets = nextTargets,
+    assets = nextAssets,
+    winWidth = st.winWidth,
+    winHeight = st.winHeight,
+    winTitle = st.winTitle,
+    hasWinTitle = st.hasWinTitle
+  }
+
+fn mfConsumeListBody : MfModState -> Int -> String -> (Bool, MfModState, String)
+fn mfConsumeListBody st mode body =
+  let closeIdx = mfFindByteOutsideQuotes body 93 0 (@str.len body) false false
+  if closeIdx >= 0 then (
+    let inside = @str.slice body 0 closeIdx
+    let after = @str.trim (@str.slice body (closeIdx + 1) (@str.len body))
+    if @str.len after > 0 then
+      (false, st, "unexpected trailing content after ']' in list")
+    else (
+      let (ok, items, err) = mfParseListChunk inside
+      if not ok then
+        (false, st, err)
+      else
+        (true, mfSetListOnState st mode items 0, "")
+    )
+  ) else (
+    let (ok, items, err) = mfParseListChunk body
+    if not ok then
+      (false, st, err)
+    else
+      (true, mfSetListOnState st mode items mode, "")
+  )
+
+fn mfApplyAppKey : MfModState -> String -> String -> (Bool, MfModState, String)
+fn mfApplyAppKey st key rawVal =
+  if key == "name" then (
+    let (ok, val) = mfUnquote rawVal
+    if not ok then (false, st, val)
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = val, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = st.winHeight,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "bundle_id" || key == "bundleId" then (
+    let (ok, val) = mfUnquote rawVal
+    if not ok then (false, st, val)
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = val, hasBundleId = true,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = st.winHeight,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "version" then (
+    let (ok, val) = mfUnquote rawVal
+    if not ok then (false, st, val)
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = val, hasVersion = true,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = st.winHeight,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "entry" then (
+    let (ok, val) = mfUnquote rawVal
+    if not ok then (false, st, val)
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = val, hasEntry = true,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = st.winHeight,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "targets" then (
+    let v = @str.trim rawVal
+    if @str.len v == 0 || @str.byteAt v 0 != 91 then
+      (false, st, "targets must be a list starting with '['")
+    else
+      mfConsumeListBody st 1 (@str.slice v 1 (@str.len v))
+  ) else if key == "assets" then (
+    let v = @str.trim rawVal
+    if @str.len v == 0 || @str.byteAt v 0 != 91 then
+      (false, st, "assets must be a list starting with '['")
+    else
+      mfConsumeListBody st 2 (@str.slice v 1 (@str.len v))
+  ) else if key == "window_width" then (
+    let (ok, n) = mfParseStrictInt rawVal
+    if not ok then (false, st, "window_width must be an integer")
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = n, winHeight = st.winHeight,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "window_height" then (
+    let (ok, n) = mfParseStrictInt rawVal
+    if not ok then (false, st, "window_height must be an integer")
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = n,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "window_title" then (
+    let (ok, val) = mfUnquote rawVal
+    if not ok then (false, st, val)
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = st.winHeight,
+      winTitle = val, hasWinTitle = true
+    }, "")
+  ) else
+    (true, st, "")
+
+fn mfApplyWindowKey : MfModState -> String -> String -> (Bool, MfModState, String)
+fn mfApplyWindowKey st key rawVal =
+  if key == "width" then (
+    let (ok, n) = mfParseStrictInt rawVal
+    if not ok then (false, st, "window width must be an integer")
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = n, winHeight = st.winHeight,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "height" then (
+    let (ok, n) = mfParseStrictInt rawVal
+    if not ok then (false, st, "window height must be an integer")
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = n,
+      winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+    }, "")
+  ) else if key == "title" then (
+    let (ok, val) = mfUnquote rawVal
+    if not ok then (false, st, val)
+    else (true, MfModState {
+      sec = st.sec, sawApp = st.sawApp, listMode = st.listMode,
+      name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+      version = st.version, hasVersion = st.hasVersion,
+      entry = st.entry, hasEntry = st.hasEntry,
+      targets = st.targets, assets = st.assets,
+      winWidth = st.winWidth, winHeight = st.winHeight,
+      winTitle = val, hasWinTitle = true
+    }, "")
+  ) else
+    (true, st, "")
+
+fn mfSetSection : MfModState -> Int -> Bool -> MfModState
+fn mfSetSection st nextSec nextSawApp =
+  MfModState {
+    sec = nextSec,
+    sawApp = nextSawApp,
+    listMode = 0,
+    name = st.name,
+    bundleId = st.bundleId,
+    hasBundleId = st.hasBundleId,
+    version = st.version,
+    hasVersion = st.hasVersion,
+    entry = st.entry,
+    hasEntry = st.hasEntry,
+    targets = st.targets,
+    assets = st.assets,
+    winWidth = st.winWidth,
+    winHeight = st.winHeight,
+    winTitle = st.winTitle,
+    hasWinTitle = st.hasWinTitle
+  }
+
+fn mfParseModLines : List String -> Int -> Int -> MfModState -> ManifestResult
+fn mfParseModLines lines i n st =
+  if i >= n then (
+    if st.listMode != 0 then
+      ManifestErr "unterminated list in [app] section"
+    else if not st.sawApp then
+      ManifestErr "missing [app] section in tky.mod"
+    else if @str.len (@str.trim st.name) == 0 then
+      ManifestErr "app name must not be empty"
+    else if st.winWidth <= 0 || st.winHeight <= 0 then
+      ManifestErr "window width and height must be positive integers"
+    else (
+      let defWin = defaultWindowConfig st.name
+      let finalBundleId =
+        if st.hasBundleId && @str.len (@str.trim st.bundleId) > 0 then st.bundleId
+        else mfDefaultBundleId st.name
+      let finalVersion =
+        if st.hasVersion && @str.len (@str.trim st.version) > 0 then st.version
+        else "0.1.0"
+      let finalEntry =
+        if st.hasEntry && @str.len (@str.trim st.entry) > 0 then st.entry
+        else "main.tky"
+      let finalTitle =
+        if st.hasWinTitle then st.winTitle else defWin.title
+      ManifestOk (AppManifest {
+        name = st.name,
+        bundleId = finalBundleId,
+        version = finalVersion,
+        entry = finalEntry,
+        targets = st.targets,
+        window = WindowConfig { width = st.winWidth, height = st.winHeight, title = finalTitle },
+        assets = st.assets
+      })
+    )
+  ) else (
+    let line = mfStripComment (@list.get lines i)
+    if @str.len line == 0 then
+      mfParseModLines lines (i + 1) n st
+    else if st.listMode != 0 then (
+      let (ok, nextSt, err) = mfConsumeListBody st st.listMode line
+      if not ok then ManifestErr err
+      else mfParseModLines lines (i + 1) n nextSt
+    ) else if @str.startsWith line "[" && @str.endsWith line "]" then (
+      let header = @str.trim (@str.slice line 1 (@str.len line - 1))
+      let nextSt =
+        if header == "app" then mfSetSection st 1 true
+        else if header == "app.window" then mfSetSection st 2 st.sawApp
+        else mfSetSection st 0 st.sawApp
+      mfParseModLines lines (i + 1) n nextSt
+    ) else if st.sec == 0 then
+      mfParseModLines lines (i + 1) n st
+    else (
+      let eqIdx = mfFindByteOutsideQuotes line 61 0 (@str.len line) false false
+      if eqIdx < 0 then
+        ManifestErr ("expected key = value in [app] section: " ++ line)
+      else (
+        let key = @str.trim (@str.slice line 0 eqIdx)
+        let rawVal = @str.trim (@str.slice line (eqIdx + 1) (@str.len line))
+        let (ok, nextSt, err) =
+          if st.sec == 1 then mfApplyAppKey st key rawVal
+          else mfApplyWindowKey st key rawVal
+        if not ok then ManifestErr err
+        else mfParseModLines lines (i + 1) n nextSt
+      )
+    )
+  )
+
+pub fn parseModAppBlock : String -> ManifestResult
+pub fn parseModAppBlock src =
+  let lines = @str.split src "\n"
+  let emptyArr : Array String = @array.empty ()
+  let init = MfModState {
+    sec = 0,
+    sawApp = false,
+    listMode = 0,
+    name = "",
+    bundleId = "",
+    hasBundleId = false,
+    version = "",
+    hasVersion = false,
+    entry = "",
+    hasEntry = false,
+    targets = emptyArr,
+    assets = emptyArr,
+    winWidth = 1280,
+    winHeight = 720,
+    winTitle = "",
+    hasWinTitle = false
+  }
+  mfParseModLines lines 0 (@list.len lines) init
+
+fn mfJsonArrToStrArrayLoop : List @json.Json -> Int -> Int -> String -> MutableArray String -> (Bool, Array String, String)
+fn mfJsonArrToStrArrayLoop items i n fieldName acc =
+  if i >= n then
+    (true, @mutableArray.toArray acc, "")
+  else (
+    match @list.get items i with
+      | @json.JStr s ->
+        let _ = @mutableArray.push acc s
+        mfJsonArrToStrArrayLoop items (i + 1) n fieldName acc
+      | _ ->
+        (false, @array.empty (), fieldName ++ " entries must be strings")
+  )
+
+fn mfJsonArrToStrArray : List @json.Json -> String -> (Bool, Array String, String)
+fn mfJsonArrToStrArray items fieldName =
+  let acc : MutableArray String = @mutableArray.new ()
+  mfJsonArrToStrArrayLoop items 0 (@list.len items) fieldName acc
+
+fn mfParseJsonWindowFields : List (String, @json.Json) -> Int -> Int -> Int -> Int -> String -> Bool -> (Bool, Int, Int, String, Bool, String)
+fn mfParseJsonWindowFields fields i n w h title hasTitle =
+  if i >= n then
+    (true, w, h, title, hasTitle, "")
+  else (
+    let (k, v) = @list.get fields i
+    if k == "width" then (
+      match v with
+        | @json.JInt nw -> mfParseJsonWindowFields fields (i + 1) n nw h title hasTitle
+        | _ -> (false, w, h, title, hasTitle, "window.width must be an integer")
+    ) else if k == "height" then (
+      match v with
+        | @json.JInt nh -> mfParseJsonWindowFields fields (i + 1) n w nh title hasTitle
+        | _ -> (false, w, h, title, hasTitle, "window.height must be an integer")
+    ) else if k == "title" then (
+      match v with
+        | @json.JStr nt -> mfParseJsonWindowFields fields (i + 1) n w h nt true
+        | _ -> (false, w, h, title, hasTitle, "window.title must be a string")
+    ) else
+      mfParseJsonWindowFields fields (i + 1) n w h title hasTitle
+  )
+
+fn mfParseJsonAppFields : List (String, @json.Json) -> Int -> Int -> MfModState -> ManifestResult
+fn mfParseJsonAppFields fields i n st =
+  if i >= n then (
+    if @str.len (@str.trim st.name) == 0 then
+      ManifestErr "app name must not be empty"
+    else if st.winWidth <= 0 || st.winHeight <= 0 then
+      ManifestErr "window width and height must be positive integers"
+    else (
+      let defWin = defaultWindowConfig st.name
+      let finalBundleId =
+        if st.hasBundleId && @str.len (@str.trim st.bundleId) > 0 then st.bundleId
+        else mfDefaultBundleId st.name
+      let finalVersion =
+        if st.hasVersion && @str.len (@str.trim st.version) > 0 then st.version
+        else "0.1.0"
+      let finalEntry =
+        if st.hasEntry && @str.len (@str.trim st.entry) > 0 then st.entry
+        else "main.tky"
+      let finalTitle =
+        if st.hasWinTitle then st.winTitle else defWin.title
+      ManifestOk (AppManifest {
+        name = st.name,
+        bundleId = finalBundleId,
+        version = finalVersion,
+        entry = finalEntry,
+        targets = st.targets,
+        window = WindowConfig { width = st.winWidth, height = st.winHeight, title = finalTitle },
+        assets = st.assets
+      })
+    )
+  ) else (
+    let (k, v) = @list.get fields i
+    if k == "name" then (
+      match v with
+        | @json.JStr s ->
+          let nextSt = MfModState {
+            sec = st.sec, sawApp = true, listMode = 0,
+            name = s, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+            version = st.version, hasVersion = st.hasVersion,
+            entry = st.entry, hasEntry = st.hasEntry,
+            targets = st.targets, assets = st.assets,
+            winWidth = st.winWidth, winHeight = st.winHeight,
+            winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+          }
+          mfParseJsonAppFields fields (i + 1) n nextSt
+        | _ -> ManifestErr "name must be a string"
+    ) else if k == "bundleId" then (
+      match v with
+        | @json.JStr s ->
+          let nextSt = MfModState {
+            sec = st.sec, sawApp = true, listMode = 0,
+            name = st.name, bundleId = s, hasBundleId = true,
+            version = st.version, hasVersion = st.hasVersion,
+            entry = st.entry, hasEntry = st.hasEntry,
+            targets = st.targets, assets = st.assets,
+            winWidth = st.winWidth, winHeight = st.winHeight,
+            winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+          }
+          mfParseJsonAppFields fields (i + 1) n nextSt
+        | _ -> ManifestErr "bundleId must be a string"
+    ) else if k == "version" then (
+      match v with
+        | @json.JStr s ->
+          let nextSt = MfModState {
+            sec = st.sec, sawApp = true, listMode = 0,
+            name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+            version = s, hasVersion = true,
+            entry = st.entry, hasEntry = st.hasEntry,
+            targets = st.targets, assets = st.assets,
+            winWidth = st.winWidth, winHeight = st.winHeight,
+            winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+          }
+          mfParseJsonAppFields fields (i + 1) n nextSt
+        | _ -> ManifestErr "version must be a string"
+    ) else if k == "entry" then (
+      match v with
+        | @json.JStr s ->
+          let nextSt = MfModState {
+            sec = st.sec, sawApp = true, listMode = 0,
+            name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+            version = st.version, hasVersion = st.hasVersion,
+            entry = s, hasEntry = true,
+            targets = st.targets, assets = st.assets,
+            winWidth = st.winWidth, winHeight = st.winHeight,
+            winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+          }
+          mfParseJsonAppFields fields (i + 1) n nextSt
+        | _ -> ManifestErr "entry must be a string"
+    ) else if k == "targets" then (
+      match v with
+        | @json.JArr xs ->
+          let (ok, arr, err) = mfJsonArrToStrArray xs "targets"
+          if not ok then
+            ManifestErr err
+          else (
+            let nextSt = MfModState {
+              sec = st.sec, sawApp = true, listMode = 0,
+              name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+              version = st.version, hasVersion = st.hasVersion,
+              entry = st.entry, hasEntry = st.hasEntry,
+              targets = arr, assets = st.assets,
+              winWidth = st.winWidth, winHeight = st.winHeight,
+              winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+            }
+            mfParseJsonAppFields fields (i + 1) n nextSt
+          )
+        | _ -> ManifestErr "targets must be an array of strings"
+    ) else if k == "assets" then (
+      match v with
+        | @json.JArr xs ->
+          let (ok, arr, err) = mfJsonArrToStrArray xs "assets"
+          if not ok then
+            ManifestErr err
+          else (
+            let nextSt = MfModState {
+              sec = st.sec, sawApp = true, listMode = 0,
+              name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+              version = st.version, hasVersion = st.hasVersion,
+              entry = st.entry, hasEntry = st.hasEntry,
+              targets = st.targets, assets = arr,
+              winWidth = st.winWidth, winHeight = st.winHeight,
+              winTitle = st.winTitle, hasWinTitle = st.hasWinTitle
+            }
+            mfParseJsonAppFields fields (i + 1) n nextSt
+          )
+        | _ -> ManifestErr "assets must be an array of strings"
+    ) else if k == "window" then (
+      match v with
+        | @json.JObj wfields ->
+          let (ok, nw, nh, nt, nHasTitle, err) =
+            mfParseJsonWindowFields wfields 0 (@list.len wfields) st.winWidth st.winHeight st.winTitle st.hasWinTitle
+          if not ok then
+            ManifestErr err
+          else (
+            let nextSt = MfModState {
+              sec = st.sec, sawApp = true, listMode = 0,
+              name = st.name, bundleId = st.bundleId, hasBundleId = st.hasBundleId,
+              version = st.version, hasVersion = st.hasVersion,
+              entry = st.entry, hasEntry = st.hasEntry,
+              targets = st.targets, assets = st.assets,
+              winWidth = nw, winHeight = nh,
+              winTitle = nt, hasWinTitle = nHasTitle
+            }
+            mfParseJsonAppFields fields (i + 1) n nextSt
+          )
+        | _ -> ManifestErr "window must be an object"
+    ) else
+      mfParseJsonAppFields fields (i + 1) n st
+  )
+
+pub fn parseAppJson : String -> ManifestResult
+pub fn parseAppJson src =
+  match @json.parse src with
+    | @json.JErr err -> ManifestErr ("invalid tky.app.json: " ++ err)
+    | @json.JOk root ->
+      match root with
+        | @json.JObj fields ->
+          let emptyArr : Array String = @array.empty ()
+          let init = MfModState {
+            sec = 1,
+            sawApp = true,
+            listMode = 0,
+            name = "",
+            bundleId = "",
+            hasBundleId = false,
+            version = "",
+            hasVersion = false,
+            entry = "",
+            hasEntry = false,
+            targets = emptyArr,
+            assets = emptyArr,
+            winWidth = 1280,
+            winHeight = 720,
+            winTitle = "",
+            hasWinTitle = false
+          }
+          mfParseJsonAppFields fields 0 (@list.len fields) init
+        | _ -> ManifestErr "tky.app.json root must be a JSON object"
+
+pub fn loadAppManifest : String -> ManifestResult ! [IoError] with { Fs }
+pub fn loadAppManifest dir =
+  let cleanDir = mfStripTrailingSlash dir
+  let jsonPath = cleanDir ++ "/tky.app.json"
+  if @fs.exists jsonPath then
+    parseAppJson (@fs.readFile jsonPath)
+  else (
+    let modPath = cleanDir ++ "/tky.mod"
+    if @fs.exists modPath then
+      parseModAppBlock (@fs.readFile modPath)
+    else
+      ManifestErr ("no tky.app.json or tky.mod found in " ++ cleanDir)
+  )
+
+fn mfStrArrayToJsonList : Array String -> List @json.Json
+fn mfStrArrayToJsonList arr =
+  let jArr = @array.map (\s -> @json.JStr s) arr
+  @array.toList jArr
+
+pub fn manifestToJson : AppManifest -> @json.Json
+pub fn manifestToJson m =
+  @json.JObj [
+    ("name", @json.JStr m.name),
+    ("bundleId", @json.JStr m.bundleId),
+    ("version", @json.JStr m.version),
+    ("entry", @json.JStr m.entry),
+    ("targets", @json.JArr (mfStrArrayToJsonList m.targets)),
+    ("window", @json.JObj [
+      ("width", @json.JInt m.window.width),
+      ("height", @json.JInt m.window.height),
+      ("title", @json.JStr m.window.title)
+    ]),
+    ("assets", @json.JArr (mfStrArrayToJsonList m.assets))
+  ]

@@ -1,0 +1,878 @@
+-- Swift 6 C-ABI wrapper & build-arg emitter for Tsukuyomi `foreign swift`
+
+pub fn swiftBridgeErrorTag : Unit -> Int
+pub fn swiftBridgeErrorTag () = 900005
+
+pub fn kotlinBridgeErrorTag : Unit -> Int
+pub fn kotlinBridgeErrorTag () = 900006
+
+pub(all) record ErrorMetaEntry {
+  tag : Int,
+  name : String
+}
+
+pub(all) record ForeignDeclDesc {
+  id : Int,
+  modulePath : String,
+  exportName : String,
+  isAsync : Bool,
+  params : Array @mir.ForeignTy,
+  ret : @mir.ForeignTy,
+  allowedCaps : Array @mir.MirTsCapDesc,
+  bridgeErrorTag : Int
+}
+
+pub(all) record SwiftBuildConfig {
+  rtIncDir : String,
+  repoRoot : String,
+  buildDir : String,
+  rtLibPath : String,
+  stem : String,
+  enableAppKitHost : Bool,
+  swiftOwnsMain : Bool,
+  userSwiftFiles : Array String,
+  outputBin : String
+}
+
+pub(all) record SwiftEmitOutput {
+  active : Bool,
+  cHeaderDecls : String,
+  cCallerGlue : String,
+  swiftWrapper : String,
+  generatedSwiftRelPath : String,
+  clangBridgeArgs : Array String,
+  swiftcArgs : Array String,
+  linkArgs : Array String
+}
+
+-- ---- Shared internal helpers (used by both swift_emit.tky and kotlin_emit.tky) ----
+
+fn feW : MutableBuffer -> String -> Unit
+fn feW b s = @mutableBuffer.pushStr b s
+
+fn feWl : MutableBuffer -> String -> Unit
+fn feWl b s =
+  let _ = @mutableBuffer.pushStr b s
+  @mutableBuffer.pushByte b 10
+
+fn feIsUnit : @mir.ForeignTy -> Bool
+fn feIsUnit ft =
+  match ft with
+    | @mir.FUnit -> true
+    | _ -> false
+
+fn feEscapeCLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn feEscapeCLoop s lo hi b =
+  if lo >= hi then
+    ()
+  else
+    if hi - lo == 1 then
+      let c = @str.byteAt s lo
+      if c == 92 then feW b "\\\\"
+      else if c == 34 then feW b "\\\""
+      else if c == 10 then feW b "\\n"
+      else if c == 13 then feW b "\\r"
+      else if c == 9 then feW b "\\t"
+      else @mutableBuffer.pushByte b c
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = feEscapeCLoop s lo mid b
+      feEscapeCLoop s mid hi b
+
+fn feEscapeC : String -> String
+fn feEscapeC s =
+  let b = @mutableBuffer.new ()
+  let _ = feEscapeCLoop s 0 (@str.len s) b
+  @mutableBuffer.toString b
+
+fn feCapitalizeStem : String -> String
+fn feCapitalizeStem s =
+  let n = @str.len s
+  if n == 0 then
+    ""
+  else
+    let c = @str.byteAt s 0
+    if c >= 97 && c <= 122 then
+      @str.fromByte (c - 32) ++ @str.slice s 1 n
+    else
+      s
+
+-- ---- Swift-specific helpers ----
+
+pub fn swiftThunkSymbol : ForeignDeclDesc -> String
+pub fn swiftThunkSymbol d =
+  "tky_swift_thunk_"
+    ++ @int.toString d.id
+    ++ "_"
+    ++ @pkg.sanitizeIdent d.exportName
+    ++ (if d.isAsync then "_async" else "")
+
+fn swResolvedErrTag : ForeignDeclDesc -> Int
+fn swResolvedErrTag d =
+  if d.bridgeErrorTag > 0 then d.bridgeErrorTag else swiftBridgeErrorTag ()
+
+fn swHasUserCapLoop : Array @mir.MirTsCapDesc -> Int -> Int -> Bool
+fn swHasUserCapLoop caps i n =
+  if i >= n then
+    false
+  else
+    let c = @array.get caps i
+    match c.kind with
+      | @mir.TsCapUser _ ops ->
+        if @list.len ops > 0 then true else swHasUserCapLoop caps (i + 1) n
+      | _ -> swHasUserCapLoop caps (i + 1) n
+
+fn swHasUserCap : ForeignDeclDesc -> Bool
+fn swHasUserCap d = swHasUserCapLoop d.allowedCaps 0 (@array.len d.allowedCaps)
+
+fn swSwiftParamTy : @mir.ForeignTy -> String
+fn swSwiftParamTy ft =
+  match ft with
+    | @mir.FInt -> "Int64"
+    | @mir.FBool -> "Bool"
+    | @mir.FString -> "String"
+    | @mir.FUnit -> "Void"
+    | @mir.FSlabInt -> "TkySwiftSlab"
+    | @mir.FVal -> "TkyOwnedVal"
+
+fn swEmitCParamTkyList : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitCParamTkyList b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitCParamTkyList b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b (", TkyVal arg_" ++ @int.toString nonUnitIdx)
+      swEmitCParamTkyList b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitCParamTkyFromList : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitCParamTkyFromList b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      swEmitCParamTkyFromList b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b (", TkyVal arg_" ++ @int.toString nonUnitIdx)
+      swEmitCParamTkyFromList b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitCArgPassList : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Bool -> Unit
+fn swEmitCArgPassList b ps i n nonUnitIdx needComma =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitCArgPassList b ps (i + 1) n nonUnitIdx needComma
+    else
+      let _ = if needComma then feW b ", " else ()
+      let _ = feW b ("arg_" ++ @int.toString nonUnitIdx)
+      swEmitCArgPassList b ps (i + 1) n (nonUnitIdx + 1) true
+
+fn swCountNonUnitList : List @mir.ForeignTy -> Int -> Int -> Int -> Int
+fn swCountNonUnitList ps i n acc =
+  if i >= n then
+    acc
+  else
+    let inc = if feIsUnit (@list.get ps i) then 0 else 1
+    swCountNonUnitList ps (i + 1) n (acc + inc)
+
+fn swEmitCArgvInit : MutableBuffer -> Int -> Int -> Unit
+fn swEmitCArgvInit b i n =
+  if i >= n then
+    ()
+  else
+    let _ = if i > 0 then feW b ", " else ()
+    let _ = feW b ("arg_" ++ @int.toString i)
+    swEmitCArgvInit b (i + 1) n
+
+fn swEmitCDeclProto : MutableBuffer -> ForeignDeclDesc -> Unit
+fn swEmitCDeclProto b d =
+  let sym = swiftThunkSymbol d
+  if d.isAsync then
+    let _ = feW b ("void " ++ sym ++ "(")
+    let _ = swEmitCAsyncProtoParams b d.params 0 (@array.len d.params) 0
+    wlOrCloseProto b
+  else
+    let _ = feW b ("TkyStatus " ++ sym ++ "(TkyFiberCtx* ctx, const TkyEnv* env")
+    let _ = swEmitCParamTkyList b d.params 0 (@array.len d.params) 0
+    feWl b ", TkyOutcome* out);"
+
+fn wlOrCloseProto : MutableBuffer -> Unit
+fn wlOrCloseProto b = feWl b "TkySwiftContinuation cont);"
+
+fn swEmitCAsyncProtoParams : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitCAsyncProtoParams b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitCAsyncProtoParams b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b ("TkyVal arg_" ++ @int.toString nonUnitIdx ++ ", ")
+      swEmitCAsyncProtoParams b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitCCapUserProtos : MutableBuffer -> Int -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn swEmitCCapUserProtos b declId slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let sym = "tky_swift_cap_" ++ @int.toString declId ++ "_user_" ++ @int.toString slot ++ "_" ++ @int.toString op.opIdx
+    let _ = feW b ("TkyStatus " ++ sym ++ "(TkyFiberCtx* ctx, const TkyEnv* env")
+    let _ = swEmitCParamTkyFromList b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feWl b ", TkyOutcome* out);"
+    swEmitCCapUserProtos b declId slot ops (i + 1) n
+
+fn swEmitCCapProtos : MutableBuffer -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn swEmitCCapProtos b declId caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          feWl b ("int64_t tky_swift_cap_" ++ @int.toString declId ++ "_clock_now_ms(void);")
+        | @mir.TsCapIo ->
+          feWl b ("void tky_swift_cap_" ++ @int.toString declId ++ "_io_println(const char* msg, size_t len);")
+        | @mir.TsCapUser slot ops ->
+          swEmitCCapUserProtos b declId slot ops 0 (@list.len ops)
+    swEmitCCapProtos b declId caps (i + 1) n
+
+fn swEmitHeaderDeclsLoop : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn swEmitHeaderDeclsLoop b decls i n =
+  if i >= n then
+    ()
+  else
+    let d = @array.get decls i
+    let _ = swEmitCDeclProto b d
+    let _ = swEmitCCapProtos b d.id d.allowedCaps 0 (@array.len d.allowedCaps)
+    swEmitHeaderDeclsLoop b decls (i + 1) n
+
+fn swBuildCHeaderDecls : Array ForeignDeclDesc -> String
+fn swBuildCHeaderDecls decls =
+  let b = @mutableBuffer.new ()
+  let _ = feWl b "/* Generated by tsukuyomi foreign_emit (Swift 6 C-ABI) */"
+  let _ = feWl b "#include \"tky_swift_bridge.h\""
+  let _ = feWl b ""
+  let _ = swEmitHeaderDeclsLoop b decls 0 (@array.len decls)
+  @mutableBuffer.toString b
+
+fn swEmitCCapUserDefs : MutableBuffer -> Int -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn swEmitCCapUserDefs b declId slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let sym = "tky_swift_cap_" ++ @int.toString declId ++ "_user_" ++ @int.toString slot ++ "_" ++ @int.toString op.opIdx
+    let argc = swCountNonUnitList op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feW b ("TkyStatus " ++ sym ++ "(TkyFiberCtx* ctx, const TkyEnv* env")
+    let _ = swEmitCParamTkyFromList b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feWl b ", TkyOutcome* out) {"
+    let _ = feWl b ("    TkyVal _cl = tky_env_get_cap_op(env, " ++ @int.toString slot ++ "U, " ++ @int.toString op.opIdx ++ "U);")
+    let _ =
+      if argc == 0 then
+        feWl b "    TkyStatus _st = tky_closure_call(ctx, env, _cl, 0U, NULL, out);"
+      else
+        let _ = feW b ("    TkyVal _argv[" ++ @int.toString argc ++ "] = { ")
+        let _ = swEmitCArgvInit b 0 argc
+        let _ = feWl b " };"
+        feWl b ("    TkyStatus _st = tky_closure_call(ctx, env, _cl, " ++ @int.toString argc ++ "U, _argv, out);")
+    let _ = feWl b "    tky_release(_cl);"
+    let _ = feWl b "    return _st;"
+    let _ = feWl b "}"
+    let _ = feWl b ""
+    swEmitCCapUserDefs b declId slot ops (i + 1) n
+
+fn swEmitCCapDefs : MutableBuffer -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn swEmitCCapDefs b declId caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          let _ = feWl b ("int64_t tky_swift_cap_" ++ @int.toString declId ++ "_clock_now_ms(void) {")
+          let _ = feWl b "    return tky_clock_now_ms();"
+          let _ = feWl b "}"
+          feWl b ""
+        | @mir.TsCapIo ->
+          let _ = feWl b ("void tky_swift_cap_" ++ @int.toString declId ++ "_io_println(const char* msg, size_t len) {")
+          let _ = feWl b "    TkyVal _s = tky_str_new(msg != NULL ? msg : \"\", len);"
+          let _ = feWl b "    tky_io_println(_s);"
+          let _ = feWl b "    tky_release(_s);"
+          let _ = feWl b "}"
+          feWl b ""
+        | @mir.TsCapUser slot ops ->
+          swEmitCCapUserDefs b declId slot ops 0 (@list.len ops)
+    swEmitCCapDefs b declId caps (i + 1) n
+
+fn swEmitCCallerLoop : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn swEmitCCallerLoop b decls i n =
+  if i >= n then
+    ()
+  else
+    let d = @array.get decls i
+    let sym = swiftThunkSymbol d
+    let safeExport = @pkg.sanitizeIdent d.exportName
+    let _ = swEmitCCapDefs b d.id d.allowedCaps 0 (@array.len d.allowedCaps)
+    let _ = feW b ("TkyStatus tky_call_swift_" ++ @int.toString d.id ++ "_" ++ safeExport ++ "(TkyFiberCtx* ctx, const TkyEnv* env")
+    let _ = swEmitCParamTkyList b d.params 0 (@array.len d.params) 0
+    let _ = feWl b ", TkyOutcome* out) {"
+    let _ =
+      if d.isAsync then
+        let _ = feWl b "    (void)env;"
+        let _ = feWl b "    TkySwiftAwaiter* _aw = tky_swift_awaiter_new(ctx);"
+        let _ = feWl b "    if (_aw == NULL) {"
+        let _ = feWl b "        if (out != NULL) {"
+        let _ = feWl b "            out->value = tky_swift_error_new(TKY_BUILTIN_SWIFT_BRIDGE_ERROR_TAG, \"swift awaiter alloc failed\", 26);"
+        let _ = feWl b "        }"
+        let _ = feWl b "        return TKY_DONE_ERR;"
+        let _ = feWl b "    }"
+        let _ = feW b ("    " ++ sym ++ "(")
+        let _ = swEmitCArgPassList b d.params 0 (@array.len d.params) 0 false
+        let hasNonUnit = swHasNonUnitArray d.params 0 (@array.len d.params)
+        let _ = if hasNonUnit then feW b ", " else ()
+        let _ = feWl b "tky_swift_awaiter_continuation(_aw));"
+        let _ = feWl b "    TkyStatus _st = tky_swift_awaiter_wait(_aw, out);"
+        let _ = feWl b "    tky_swift_awaiter_free(_aw);"
+        feWl b "    return _st;"
+      else
+        let _ = feW b ("    return " ++ sym ++ "(ctx, env")
+        let _ = swEmitCArgPassList b d.params 0 (@array.len d.params) 0 true
+        feWl b ", out);"
+    let _ = feWl b "}"
+    let _ = feWl b ""
+    swEmitCCallerLoop b decls (i + 1) n
+
+fn swHasNonUnitArray : Array @mir.ForeignTy -> Int -> Int -> Bool
+fn swHasNonUnitArray ps i n =
+  if i >= n then
+    false
+  else if feIsUnit (@array.get ps i) then
+    swHasNonUnitArray ps (i + 1) n
+  else
+    true
+
+fn swBuildCCallerGlue : Array ForeignDeclDesc -> String
+fn swBuildCCallerGlue decls =
+  let b = @mutableBuffer.new ()
+  let _ = feWl b "/* Generated by tsukuyomi foreign_emit (Swift 6 C11 caller & CapSec glue) */"
+  let _ = feWl b "#include \"tky_swift_bridge.h\""
+  let _ = feWl b ""
+  let _ = swEmitHeaderDeclsLoop b decls 0 (@array.len decls)
+  let _ = feWl b ""
+  let _ = swEmitCCallerLoop b decls 0 (@array.len decls)
+  @mutableBuffer.toString b
+
+-- ---- Swift 6 wrapper emitter ----
+
+fn swEmitErrorMetaEntries : MutableBuffer -> Array ErrorMetaEntry -> Int -> Int -> Unit
+fn swEmitErrorMetaEntries b meta i n =
+  if i >= n then
+    ()
+  else
+    let e = @array.get meta i
+    let _ = feWl b ("        " ++ @int.toString e.tag ++ ": \"" ++ feEscapeC e.name ++ "\",")
+    swEmitErrorMetaEntries b meta (i + 1) n
+
+fn swEmitCapUserMethodParamDecls : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Bool -> Unit
+fn swEmitCapUserMethodParamDecls b ps i n nonUnitIdx needComma =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      swEmitCapUserMethodParamDecls b ps (i + 1) n nonUnitIdx needComma
+    else
+      let _ = if needComma then feW b ", " else ()
+      let _ = feW b ("_ arg" ++ @int.toString nonUnitIdx ++ ": " ++ swSwiftParamTy ft)
+      swEmitCapUserMethodParamDecls b ps (i + 1) n (nonUnitIdx + 1) true
+
+fn swEmitCapUserMethodMarshals : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitCapUserMethodMarshals b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      swEmitCapUserMethodMarshals b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt ->
+            feWl b ("        let _val" ++ idxStr ++ " = tky_swift_val_int(arg" ++ idxStr ++ ")")
+          | @mir.FBool ->
+            feWl b ("        let _val" ++ idxStr ++ " = tky_swift_val_bool(arg" ++ idxStr ++ ")")
+          | @mir.FString ->
+            let _ = feWl b ("        let _val" ++ idxStr ++ " = tkyMakeOwnedString(arg" ++ idxStr ++ ")")
+            feWl b ("        defer { tky_swift_release(_val" ++ idxStr ++ ") }")
+          | @mir.FSlabInt ->
+            let _ = feWl b ("        let _val" ++ idxStr ++ " = arg" ++ idxStr ++ ".retainRaw()")
+            feWl b ("        defer { tky_swift_release(_val" ++ idxStr ++ ") }")
+          | @mir.FVal ->
+            let _ = feWl b ("        let _val" ++ idxStr ++ " = arg" ++ idxStr ++ ".retainCopy()")
+            feWl b ("        defer { tky_swift_release(_val" ++ idxStr ++ ") }")
+          | @mir.FUnit -> ()
+      swEmitCapUserMethodMarshals b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitCapUserCallArgs : MutableBuffer -> Int -> Int -> Unit
+fn swEmitCapUserCallArgs b i n =
+  if i >= n then
+    ()
+  else
+    let _ = feW b (", _val" ++ @int.toString i)
+    swEmitCapUserCallArgs b (i + 1) n
+
+fn swEmitCapUserMethods : MutableBuffer -> Int -> String -> Int -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn swEmitCapUserMethods b declId safeCapName errTag slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let safeOp = @pkg.sanitizeIdent op.name
+    let argc = swCountNonUnitList op.paramTys 0 (@list.len op.paramTys) 0
+    let sym = "tky_swift_cap_" ++ @int.toString declId ++ "_user_" ++ @int.toString slot ++ "_" ++ @int.toString op.opIdx
+    let retSuffix = if feIsUnit op.retTy then "" else " -> " ++ swSwiftParamTy op.retTy
+    let _ = feW b ("    public func " ++ safeCapName ++ "_" ++ safeOp ++ "(")
+    let _ = swEmitCapUserMethodParamDecls b op.paramTys 0 (@list.len op.paramTys) 0 false
+    let _ = feWl b (") throws" ++ retSuffix ++ " {")
+    let _ = feWl b "        guard let ctx = self.ctx, let env = self.env else {"
+    let _ = feWl b ("            throw TkyTypedError(tag: UInt32(" ++ @int.toString errTag ++ "), message: \"capability context unavailable\")")
+    let _ = feWl b "        }"
+    let _ = feWl b "        var _out = TkyOutcome(value: tky_swift_val_unit())"
+    let _ = swEmitCapUserMethodMarshals b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feW b ("        let _st = " ++ sym ++ "(ctx, env")
+    let _ = swEmitCapUserCallArgs b 0 argc
+    let _ = feWl b ", &_out)"
+    let _ = feWl b "        defer { tky_swift_release(_out.value) }"
+    let _ = feWl b "        if _st == TKY_DONE_CANCELLED {"
+    let _ = feWl b "            throw CancellationError()"
+    let _ = feWl b "        }"
+    let _ = feWl b "        if _st != TKY_DONE_OK {"
+    let _ = feWl b ("            throw TkyTypedError.fromTkyErrorVal(_out.value, fallbackTag: UInt32(" ++ @int.toString errTag ++ "))")
+    let _ = feWl b "        }"
+    let _ =
+      match op.retTy with
+        | @mir.FInt -> feWl b "        return tky_swift_val_as_int(_out.value)"
+        | @mir.FBool -> feWl b "        return tky_swift_val_as_bool(_out.value)"
+        | @mir.FString -> feWl b "        return tkyReadBorrowedString(_out.value)"
+        | @mir.FUnit -> ()
+        | @mir.FSlabInt -> feWl b "        return try TkySwiftSlab(retaining: _out.value)"
+        | @mir.FVal -> feWl b "        return TkyOwnedVal(retaining: _out.value)"
+    let _ = feWl b "    }"
+    swEmitCapUserMethods b declId safeCapName errTag slot ops (i + 1) n
+
+fn swEmitCapProxyMethods : MutableBuffer -> Int -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn swEmitCapProxyMethods b declId errTag caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          let _ = feWl b "    public func clockNowMs() -> Int64 {"
+          let _ = feWl b ("        return tky_swift_cap_" ++ @int.toString declId ++ "_clock_now_ms()")
+          feWl b "    }"
+        | @mir.TsCapIo ->
+          let _ = feWl b "    public func ioPrintln(_ msg: String) {"
+          let _ = feWl b "        let utf8 = Array(msg.utf8)"
+          let _ = feWl b "        utf8.withUnsafeBufferPointer { buf in"
+          let _ = feWl b "            let ptr = buf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) }"
+          let _ = feWl b ("            tky_swift_cap_" ++ @int.toString declId ++ "_io_println(ptr, buf.count)")
+          let _ = feWl b "        }"
+          feWl b "    }"
+        | @mir.TsCapUser slot ops ->
+          swEmitCapUserMethods b declId (@pkg.sanitizeIdent cap.name) errTag slot ops 0 (@list.len ops)
+    swEmitCapProxyMethods b declId errTag caps (i + 1) n
+
+fn swEmitCapProxy : MutableBuffer -> ForeignDeclDesc -> Unit
+fn swEmitCapProxy b d =
+  if @array.len d.allowedCaps == 0 then
+    ()
+  else
+    let errTag = swResolvedErrTag d
+    let proxyName = "TkyCapProxy_" ++ @int.toString d.id
+    let _ =
+      if swHasUserCap d then
+        let _ = feWl b ("public final class " ++ proxyName ++ ": @unchecked Sendable {")
+        let _ = feWl b "    private let ctx: UnsafeMutablePointer<TkyFiberCtx>?"
+        let _ = feWl b "    private let env: UnsafePointer<TkyEnv>?"
+        let _ = feWl b "    public init(ctx: UnsafeMutablePointer<TkyFiberCtx>? = nil, env: UnsafePointer<TkyEnv>? = nil) {"
+        let _ = feWl b "        self.ctx = ctx"
+        let _ = feWl b "        self.env = env"
+        feWl b "    }"
+      else
+        let _ = feWl b ("public struct " ++ proxyName ++ ": Sendable {")
+        feWl b "    public init() {}"
+    let _ = swEmitCapProxyMethods b d.id errTag d.allowedCaps 0 (@array.len d.allowedCaps)
+    let _ = feWl b "}"
+    feWl b ""
+
+fn swEmitSwiftSyncParams : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitSwiftSyncParams b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitSwiftSyncParams b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feWl b ("    _ arg" ++ @int.toString nonUnitIdx ++ ": TkyVal,")
+      swEmitSwiftSyncParams b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitSwiftAsyncParams : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitSwiftAsyncParams b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitSwiftAsyncParams b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feWl b ("    _ arg" ++ @int.toString nonUnitIdx ++ ": TkyVal,")
+      swEmitSwiftAsyncParams b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitSwiftSyncUnmarshal : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitSwiftSyncUnmarshal b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitSwiftSyncUnmarshal b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt -> feWl b ("        let unm" ++ idxStr ++ ": Int64 = tky_swift_val_as_int(arg" ++ idxStr ++ ")")
+          | @mir.FBool -> feWl b ("        let unm" ++ idxStr ++ ": Bool = tky_swift_val_as_bool(arg" ++ idxStr ++ ")")
+          | @mir.FString -> feWl b ("        let unm" ++ idxStr ++ ": String = tkyReadBorrowedString(arg" ++ idxStr ++ ")")
+          | @mir.FSlabInt -> feWl b ("        let unm" ++ idxStr ++ ": TkySwiftSlab = try TkySwiftSlab(retaining: arg" ++ idxStr ++ ")")
+          | @mir.FVal -> feWl b ("        let unm" ++ idxStr ++ ": TkyOwnedVal = TkyOwnedVal(retaining: arg" ++ idxStr ++ ")")
+          | @mir.FUnit -> ()
+      swEmitSwiftSyncUnmarshal b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitSwiftAsyncPreCapture : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitSwiftAsyncPreCapture b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitSwiftAsyncPreCapture b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt -> feWl b ("    let cap" ++ idxStr ++ ": Int64 = tky_swift_val_as_int(arg" ++ idxStr ++ ")")
+          | @mir.FBool -> feWl b ("    let cap" ++ idxStr ++ ": Bool = tky_swift_val_as_bool(arg" ++ idxStr ++ ")")
+          | @mir.FString -> feWl b ("    let cap" ++ idxStr ++ ": String = tkyReadBorrowedString(arg" ++ idxStr ++ ")")
+          | @mir.FSlabInt -> feWl b ("    let owned" ++ idxStr ++ " = TkyOwnedVal(retaining: arg" ++ idxStr ++ ")")
+          | @mir.FVal -> feWl b ("    let owned" ++ idxStr ++ " = TkyOwnedVal(retaining: arg" ++ idxStr ++ ")")
+          | @mir.FUnit -> ()
+      swEmitSwiftAsyncPreCapture b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitSwiftAsyncInnerUnmarshal : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn swEmitSwiftAsyncInnerUnmarshal b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitSwiftAsyncInnerUnmarshal b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt -> feWl b ("        let unm" ++ idxStr ++ ": Int64 = cap" ++ idxStr)
+          | @mir.FBool -> feWl b ("        let unm" ++ idxStr ++ ": Bool = cap" ++ idxStr)
+          | @mir.FString -> feWl b ("        let unm" ++ idxStr ++ ": String = cap" ++ idxStr)
+          | @mir.FSlabInt -> feWl b ("        let unm" ++ idxStr ++ ": TkySwiftSlab = try TkySwiftSlab(takingOwnershipOf: owned" ++ idxStr ++ ".retainCopy())")
+          | @mir.FVal -> feWl b ("        let unm" ++ idxStr ++ ": TkyOwnedVal = TkyOwnedVal(takingOwnershipOf: owned" ++ idxStr ++ ".retainCopy())")
+          | @mir.FUnit -> ()
+      swEmitSwiftAsyncInnerUnmarshal b ps (i + 1) n (nonUnitIdx + 1)
+
+fn swEmitSwiftCallArgs : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Bool -> Bool
+fn swEmitSwiftCallArgs b ps i n nonUnitIdx needComma =
+  if i >= n then
+    needComma
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      swEmitSwiftCallArgs b ps (i + 1) n nonUnitIdx needComma
+    else
+      let _ = if needComma then feW b ", " else ()
+      let _ = feW b ("unm" ++ @int.toString nonUnitIdx)
+      swEmitSwiftCallArgs b ps (i + 1) n (nonUnitIdx + 1) true
+
+fn swSwiftReturnExpr : @mir.ForeignTy -> String
+fn swSwiftReturnExpr ft =
+  match ft with
+    | @mir.FInt -> "tky_swift_val_int(result)"
+    | @mir.FBool -> "tky_swift_val_bool(result)"
+    | @mir.FString -> "tkyMakeOwnedString(result)"
+    | @mir.FUnit -> "tky_swift_val_unit()"
+    | @mir.FSlabInt -> "result.retainRaw()"
+    | @mir.FVal -> "result.takeRaw()"
+
+fn swEmitSwiftThunk : MutableBuffer -> ForeignDeclDesc -> Unit
+fn swEmitSwiftThunk b d =
+  let sym = swiftThunkSymbol d
+  let safeExport = @pkg.sanitizeIdent d.exportName
+  let errTag = swResolvedErrTag d
+  let hasCaps = @array.len d.allowedCaps > 0
+  let hasUserCap = swHasUserCap d
+  let _ = swEmitCapProxy b d
+  if d.isAsync then
+    let _ = feWl b ("@_cdecl(\"" ++ sym ++ "\")")
+    let _ = feWl b ("public func tkySwiftThunk_" ++ @int.toString d.id ++ "_" ++ safeExport ++ "Async(")
+    let _ = swEmitSwiftAsyncParams b d.params 0 (@array.len d.params) 0
+    let _ = feWl b "    _ cont: TkySwiftContinuation"
+    let _ = feWl b ") {"
+    let _ = swEmitSwiftAsyncPreCapture b d.params 0 (@array.len d.params) 0
+    let _ = feWl b "    tkyBridgeSwiftAsyncToC(cont) { isCancelled in"
+    let _ = feWl b "        if isCancelled() {"
+    let _ = feWl b "            throw CancellationError()"
+    let _ = feWl b "        }"
+    let _ = swEmitSwiftAsyncInnerUnmarshal b d.params 0 (@array.len d.params) 0
+    let _ =
+      if hasCaps then
+        feWl b ("        let caps = TkyCapProxy_" ++ @int.toString d.id ++ "()")
+      else ()
+    let _ =
+      if feIsUnit d.ret then
+        let _ = feW b ("        try await " ++ d.exportName ++ "(")
+        let needComma = swEmitSwiftCallArgs b d.params 0 (@array.len d.params) 0 false
+        let needComma2 =
+          if hasCaps then
+            let _ = if needComma then feW b ", " else ()
+            let _ = feW b "caps: caps"
+            true
+          else needComma
+        let _ = if needComma2 then feW b ", " else ()
+        let _ = feWl b "isCancelled: isCancelled)"
+        feWl b "        return tky_swift_val_unit()"
+      else
+        let _ = feW b ("        let result: " ++ swSwiftParamTy d.ret ++ " = try await " ++ d.exportName ++ "(")
+        let needComma = swEmitSwiftCallArgs b d.params 0 (@array.len d.params) 0 false
+        let needComma2 =
+          if hasCaps then
+            let _ = if needComma then feW b ", " else ()
+            let _ = feW b "caps: caps"
+            true
+          else needComma
+        let _ = if needComma2 then feW b ", " else ()
+        let _ = feWl b "isCancelled: isCancelled)"
+        feWl b ("        return " ++ swSwiftReturnExpr d.ret)
+    let _ = feWl b "    }"
+    let _ = feWl b "}"
+    feWl b ""
+  else
+    let _ = feWl b ("@_cdecl(\"" ++ sym ++ "\")")
+    let _ = feWl b ("public func tkySwiftThunk_" ++ @int.toString d.id ++ "_" ++ safeExport ++ "(")
+    let _ = feWl b "    _ ctx: UnsafeMutablePointer<TkyFiberCtx>?,"
+    let _ = feWl b "    _ env: UnsafePointer<TkyEnv>?,"
+    let _ = swEmitSwiftSyncParams b d.params 0 (@array.len d.params) 0
+    let _ = feWl b "    _ out: UnsafeMutablePointer<TkyOutcome>?"
+    let _ = feWl b ") -> TkyStatus {"
+    let _ = feWl b "    guard let out = out else {"
+    let _ = feWl b "        return TKY_DONE_ERR"
+    let _ = feWl b "    }"
+    let _ =
+      if hasUserCap then
+        feWl b ("    let caps = TkyCapProxy_" ++ @int.toString d.id ++ "(ctx: ctx, env: env)")
+      else if hasCaps then
+        let _ = feWl b "    _ = ctx"
+        let _ = feWl b "    _ = env"
+        feWl b ("    let caps = TkyCapProxy_" ++ @int.toString d.id ++ "()")
+      else
+        let _ = feWl b "    _ = ctx"
+        feWl b "    _ = env"
+    let _ = feWl b "    do {"
+    let _ = swEmitSwiftSyncUnmarshal b d.params 0 (@array.len d.params) 0
+    let _ =
+      if feIsUnit d.ret then
+        let _ = feW b ("        try " ++ d.exportName ++ "(")
+        let needComma = swEmitSwiftCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ =
+          if hasCaps then
+            let _ = if needComma then feW b ", " else ()
+            feW b "caps: caps"
+          else ()
+        let _ = feWl b ")"
+        feWl b "        out.pointee.value = tky_swift_val_unit()"
+      else
+        let _ = feW b ("        let result: " ++ swSwiftParamTy d.ret ++ " = try " ++ d.exportName ++ "(")
+        let needComma = swEmitSwiftCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ =
+          if hasCaps then
+            let _ = if needComma then feW b ", " else ()
+            feW b "caps: caps"
+          else ()
+        let _ = feWl b ")"
+        feWl b ("        out.pointee.value = " ++ swSwiftReturnExpr d.ret)
+    let _ = feWl b "        return TKY_DONE_OK"
+    let _ = feWl b "    } catch let err as TkyTypedError {"
+    let _ = feWl b "        out.pointee.value = err.toTkyErrorVal()"
+    let _ = feWl b "        return TKY_DONE_ERR"
+    let _ = feWl b "    } catch is CancellationError {"
+    let _ = feWl b "        out.pointee.value = tky_swift_val_unit()"
+    let _ = feWl b "        return TKY_DONE_CANCELLED"
+    let _ = feWl b "    } catch {"
+    let _ = feWl b "        let wrapped = TkyTypedError("
+    let _ = feWl b ("            tag: UInt32(" ++ @int.toString errTag ++ "),")
+    let _ = feWl b "            message: String(describing: error)"
+    let _ = feWl b "        )"
+    let _ = feWl b "        out.pointee.value = wrapped.toTkyErrorVal()"
+    let _ = feWl b "        return TKY_DONE_ERR"
+    let _ = feWl b "    }"
+    let _ = feWl b "}"
+    feWl b ""
+
+fn swEmitSwiftThunksLoop : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn swEmitSwiftThunksLoop b decls i n =
+  if i >= n then
+    ()
+  else
+    let _ = swEmitSwiftThunk b (@array.get decls i)
+    swEmitSwiftThunksLoop b decls (i + 1) n
+
+fn swBuildSwiftWrapper : String -> Array ForeignDeclDesc -> Array ErrorMetaEntry -> String
+fn swBuildSwiftWrapper safeStem decls errorMeta =
+  let b = @mutableBuffer.new ()
+  let _ = feWl b "// Generated by tsukuyomi foreign_emit (Swift 6 wrapper)"
+  let _ = feWl b "import Foundation"
+  let _ = feWl b ""
+  let _ = feWl b ("public enum TkySwiftErrorMeta_" ++ safeStem ++ " {")
+  let _ = feWl b "    public static let names: [UInt32: String] = ["
+  let _ = feWl b "        900001: \"RefinementError\","
+  let _ = feWl b "        900002: \"IoError\","
+  let _ = feWl b "        900003: \"TsEvalError\","
+  let _ = feWl b "        900004: \"TimeoutError\","
+  let _ = feWl b "        900005: \"SwiftBridgeError\","
+  let _ = feWl b "        900006: \"KotlinBridgeError\","
+  let _ = swEmitErrorMetaEntries b errorMeta 0 (@array.len errorMeta)
+  let _ = feWl b "    ]"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = feWl b "private func tkyReadBorrowedString(_ val: TkyVal) -> String {"
+  let _ = feWl b "    let len = tky_swift_str_len(val)"
+  let _ = feWl b "    if len == 0 { return \"\" }"
+  let _ = feWl b "    guard let cstr = tky_swift_str_cstr(val) else { return \"\" }"
+  let _ = feWl b "    return String(decoding: UnsafeRawBufferPointer(start: cstr, count: len), as: UTF8.self)"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = feWl b "private func tkyMakeOwnedString(_ s: String) -> TkyVal {"
+  let _ = feWl b "    let utf8 = Array(s.utf8)"
+  let _ = feWl b "    return utf8.withUnsafeBufferPointer { buf in"
+  let _ = feWl b "        let ptr = buf.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self) }"
+  let _ = feWl b "        return tky_swift_str_from_utf8(ptr, buf.count)"
+  let _ = feWl b "    }"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = swEmitSwiftThunksLoop b decls 0 (@array.len decls)
+  @mutableBuffer.toString b
+
+fn swBuildClangBridgeArgs : SwiftBuildConfig -> Array String
+fn swBuildClangBridgeArgs cfg =
+  @array.fromList [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-I" ++ cfg.rtIncDir,
+    "-I" ++ cfg.repoRoot ++ "/bridges/swift/include",
+    "-c",
+    cfg.repoRoot ++ "/bridges/swift/csrc/tky_swift_bridge.c",
+    "-o",
+    cfg.buildDir ++ "/swift/tky_swift_bridge.o"
+  ]
+
+fn swBuildSwiftcArgs : SwiftBuildConfig -> String -> Array String
+fn swBuildSwiftcArgs cfg genRelPath =
+  let base = @array.fromList [
+    "-swift-version",
+    "6",
+    "-O",
+    "-parse-as-library",
+    "-emit-object",
+    "-whole-module-optimization",
+    "-I",
+    cfg.rtIncDir,
+    "-I",
+    cfg.repoRoot ++ "/bridges/swift/include",
+    "-import-objc-header",
+    cfg.repoRoot ++ "/bridges/swift/include/tky_swift_bridge.h",
+    cfg.repoRoot ++ "/bridges/swift/src/TkySwiftBridge.swift"
+  ]
+  let withHost =
+    if cfg.enableAppKitHost then
+      @array.push base (cfg.repoRoot ++ "/bridges/swift/src/TkyAppKitHost.swift")
+    else
+      base
+  let withUser = @array.concat withHost cfg.userSwiftFiles
+  let withGen = @array.push withUser (cfg.buildDir ++ "/" ++ genRelPath)
+  @array.push (@array.push withGen "-o") (cfg.buildDir ++ "/swift/tky_swift_generated.o")
+
+fn swBuildLinkArgs : SwiftBuildConfig -> String -> Array String
+fn swBuildLinkArgs cfg safeStem =
+  let outBin =
+    if @str.len cfg.outputBin > 0 then
+      cfg.outputBin
+    else
+      cfg.buildDir ++ "/" ++ safeStem
+  let base = @array.fromList [
+    "-swift-version",
+    "6",
+    "-O",
+    cfg.buildDir ++ "/c/" ++ safeStem ++ ".o",
+    cfg.buildDir ++ "/swift/tky_swift_bridge.o",
+    cfg.buildDir ++ "/swift/tky_swift_generated.o",
+    cfg.rtLibPath,
+    "-lpthread"
+  ]
+  let withFrameworks =
+    if cfg.enableAppKitHost then
+      @array.push (@array.push base "-framework") "AppKit"
+    else
+      base
+  @array.push (@array.push withFrameworks "-o") outBin
+
+pub fn emitSwiftBridge : SwiftBuildConfig -> Array ForeignDeclDesc -> Array ErrorMetaEntry -> SwiftEmitOutput
+pub fn emitSwiftBridge cfg decls errorMeta =
+  if @array.len decls == 0 && not cfg.enableAppKitHost then
+    SwiftEmitOutput {
+      active = false,
+      cHeaderDecls = "",
+      cCallerGlue = "",
+      swiftWrapper = "",
+      generatedSwiftRelPath = "",
+      clangBridgeArgs = @array.empty (),
+      swiftcArgs = @array.empty (),
+      linkArgs = @array.empty ()
+    }
+  else
+    let rawStem = @pkg.sanitizeIdent cfg.stem
+    let safeStem = if @str.len rawStem == 0 then "generated" else rawStem
+    let genRelPath = "swift/TkySwiftGenerated_" ++ safeStem ++ ".swift"
+    let _ = cfg.swiftOwnsMain
+    SwiftEmitOutput {
+      active = true,
+      cHeaderDecls = swBuildCHeaderDecls decls,
+      cCallerGlue = swBuildCCallerGlue decls,
+      swiftWrapper = swBuildSwiftWrapper safeStem decls errorMeta,
+      generatedSwiftRelPath = genRelPath,
+      clangBridgeArgs = swBuildClangBridgeArgs cfg,
+      swiftcArgs = swBuildSwiftcArgs cfg genRelPath,
+      linkArgs = swBuildLinkArgs cfg safeStem
+    }
