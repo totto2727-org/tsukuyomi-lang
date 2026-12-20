@@ -1,0 +1,713 @@
+-- Fine-grained reactive primitives for pure-.tky UI (@ui)
+-- Uses integer node/owner IDs for subscriber edges so disposeOwner/disposeScope
+-- cleanly break all closure reference cycles for zero Perceus RC leaks.
+
+pub record ReactiveScope {
+  rsNextId : Ref,
+  rsRootOwner : Int,
+  rsAlive : Ref,
+  rsBatchDepth : Ref,
+  rsFlushing : Ref,
+  rsEffectCount : Ref,
+  rsComputedCount : Ref,
+  rsOwnerStack : MutableArray Int,
+  rsObserverStack : MutableArray Int,
+  rsPendingEffects : MutableArray Int,
+  rsPendingComputeds : MutableArray Int,
+  rsPendingSet : MutableSet Int,
+  rsPendingComputedSet : MutableSet Int,
+  rsDisposedOwners : MutableSet Int,
+  rsIsEffectNode : MutableSet Int,
+  rsIsComputedNode : MutableSet Int,
+  rsCleanupsByOwner : MutableMap Int (MutableArray (Unit -> Unit)),
+  rsRecomputeByNode : MutableMap Int (Unit -> Unit),
+  rsSubsByNode : MutableMap Int (MutableArray Int),
+  rsDepsByObserver : MutableMap Int (MutableArray Int),
+  rsOwnerChildren : MutableMap Int (MutableArray Int),
+  rsOwnedNodesByOwner : MutableMap Int (MutableArray Int),
+  rsNodeOwner : MutableMap Int Int,
+  rsOwnerParent : MutableMap Int Int
+}
+
+pub(all) type Signal a =
+  | Signal ReactiveScope Int (MutableArray a) (a -> a -> Bool)
+
+pub(all) type ReadSignal a =
+  | ReadSignal ReactiveScope Int (MutableArray a)
+
+pub(all) type Computed a =
+  | Computed ReactiveScope Int (MutableArray a)
+
+fn nextId : ReactiveScope -> Int
+fn nextId scope =
+  @ref.inc scope.rsNextId
+
+fn isAlive : ReactiveScope -> Bool
+fn isAlive scope =
+  @ref.get scope.rsAlive != 0
+
+fn isOwnerDisposed : ReactiveScope -> Int -> Bool
+fn isOwnerDisposed scope oid =
+  if not (isAlive scope) then true
+  else @mutableSet.has scope.rsDisposedOwners oid
+
+fn currentOwner : ReactiveScope -> Int
+fn currentOwner scope =
+  let n = @mutableArray.len scope.rsOwnerStack
+  if n == 0 then scope.rsRootOwner
+  else @mutableArray.get scope.rsOwnerStack (n - 1)
+
+fn currentObserver : ReactiveScope -> Int
+fn currentObserver scope =
+  let n = @mutableArray.len scope.rsObserverStack
+  if n == 0 then -1
+  else @mutableArray.get scope.rsObserverStack (n - 1)
+
+fn ensureIntArray : MutableMap Int (MutableArray Int) -> Int -> MutableArray Int
+fn ensureIntArray m key =
+  match @mutableMap.getOpt m key with
+    | Some arr -> arr
+    | None ->
+      let arr = @mutableArray.new ()
+      let _ = @mutableMap.set m key arr
+      arr
+
+fn ensureThunkArray : MutableMap Int (MutableArray (Unit -> Unit)) -> Int -> MutableArray (Unit -> Unit)
+fn ensureThunkArray m key =
+  match @mutableMap.getOpt m key with
+    | Some arr -> arr
+    | None ->
+      let arr = @mutableArray.new ()
+      let _ = @mutableMap.set m key arr
+      arr
+
+fn containsIntRange : MutableArray Int -> Int -> Int -> Int -> Bool
+fn containsIntRange arr target lo hi =
+  if lo >= hi then false
+  else if hi - lo == 1 then @mutableArray.get arr lo == target
+  else
+    let mid = lo + (hi - lo) / 2
+    if containsIntRange arr target lo mid then true
+    else containsIntRange arr target mid hi
+
+fn pushUniqueInt : MutableArray Int -> Int -> Unit
+fn pushUniqueInt arr x =
+  if containsIntRange arr x 0 (@mutableArray.len arr) then ()
+  else @mutableArray.push arr x
+
+fn copyIntsRange : MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Unit
+fn copyIntsRange src dst skipVal lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let v = @mutableArray.get src lo
+    if v == skipVal then () else @mutableArray.push dst v
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyIntsRange src dst skipVal lo mid
+    copyIntsRange src dst skipVal mid hi
+
+fn snapshotInts : MutableArray Int -> MutableArray Int
+fn snapshotInts src =
+  let n = @mutableArray.len src
+  let dst = @mutableArray.withCapacity n
+  let _ = copyIntsRange src dst (-999999999) 0 n
+  dst
+
+fn removeIntFromArr : MutableArray Int -> Int -> Unit
+fn removeIntFromArr arr target =
+  let n = @mutableArray.len arr
+  if n == 0 then ()
+  else if containsIntRange arr target 0 n then
+    let kept = @mutableArray.withCapacity n
+    let _ = copyIntsRange arr kept target 0 n
+    let _ = @mutableArray.clear arr
+    copyIntsRange kept arr (-999999999) 0 (@mutableArray.len kept)
+  else ()
+
+fn clearIntMapArrays : MutableMap Int (MutableArray Int) -> List Int -> Int -> Int -> Unit
+fn clearIntMapArrays m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let k = @list.get ks lo
+    match @mutableMap.getOpt m k with
+      | Some arr -> @mutableArray.clear arr
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearIntMapArrays m ks lo mid
+    clearIntMapArrays m ks mid hi
+
+fn clearThunkMapArrays : MutableMap Int (MutableArray (Unit -> Unit)) -> List Int -> Int -> Int -> Unit
+fn clearThunkMapArrays m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let k = @list.get ks lo
+    match @mutableMap.getOpt m k with
+      | Some arr -> @mutableArray.clear arr
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearThunkMapArrays m ks lo mid
+    clearThunkMapArrays m ks mid hi
+
+fn runThunksReverseRange : MutableArray (Unit -> Unit) -> Int -> Int -> Unit
+fn runThunksReverseRange arr lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let f = @mutableArray.get arr lo
+    f ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = runThunksReverseRange arr mid hi
+    runThunksReverseRange arr lo mid
+
+fn copyThunksRange : MutableArray (Unit -> Unit) -> MutableArray (Unit -> Unit) -> Int -> Int -> Unit
+fn copyThunksRange src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.push dst (@mutableArray.get src lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyThunksRange src dst lo mid
+    copyThunksRange src dst mid hi
+
+fn runOwnerCleanupsOnly : ReactiveScope -> Int -> Unit
+fn runOwnerCleanupsOnly scope oid =
+  match @mutableMap.getOpt scope.rsCleanupsByOwner oid with
+    | Some arr ->
+      let n = @mutableArray.len arr
+      let snap = @mutableArray.withCapacity n
+      let _ = copyThunksRange arr snap 0 n
+      let _ = @mutableArray.clear arr
+      let _ = @mutableMap.remove scope.rsCleanupsByOwner oid
+      let _ = runThunksReverseRange snap 0 n
+      @mutableArray.clear snap
+    | None -> ()
+
+fn detachDepsRange : ReactiveScope -> Int -> MutableArray Int -> Int -> Int -> Unit
+fn detachDepsRange scope obsId deps lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let depId = @mutableArray.get deps lo
+    match @mutableMap.getOpt scope.rsSubsByNode depId with
+      | Some subs -> removeIntFromArr subs obsId
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = detachDepsRange scope obsId deps lo mid
+    detachDepsRange scope obsId deps mid hi
+
+fn detachObserverDeps : ReactiveScope -> Int -> Unit
+fn detachObserverDeps scope obsId =
+  match @mutableMap.getOpt scope.rsDepsByObserver obsId with
+    | Some deps ->
+      let snap = snapshotInts deps
+      let _ = @mutableArray.clear deps
+      let _ = @mutableMap.remove scope.rsDepsByObserver obsId
+      let _ = detachDepsRange scope obsId snap 0 (@mutableArray.len snap)
+      @mutableArray.clear snap
+    | None -> ()
+
+fn removeOwnedNodesRange : ReactiveScope -> MutableArray Int -> Int -> Int -> Unit
+fn removeOwnedNodesRange scope nodes lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let nid = @mutableArray.get nodes lo
+    let _ =
+      match @mutableMap.getOpt scope.rsSubsByNode nid with
+        | Some subs -> @mutableArray.clear subs
+        | None -> ()
+    let _ = @mutableMap.remove scope.rsSubsByNode nid
+    @mutableMap.remove scope.rsNodeOwner nid
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = removeOwnedNodesRange scope nodes lo mid
+    removeOwnedNodesRange scope nodes mid hi
+
+fn disposeChildrenReverseRange : ReactiveScope -> MutableArray Int -> Int -> Int -> Unit
+fn disposeChildrenReverseRange scope children lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let childId = @mutableArray.get children lo
+    disposeOwner scope childId
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = disposeChildrenReverseRange scope children mid hi
+    disposeChildrenReverseRange scope children lo mid
+
+fn disposeOwnerChildren : ReactiveScope -> Int -> Unit
+fn disposeOwnerChildren scope oid =
+  match @mutableMap.getOpt scope.rsOwnerChildren oid with
+    | Some children ->
+      let snap = snapshotInts children
+      let _ = @mutableArray.clear children
+      let _ = @mutableMap.remove scope.rsOwnerChildren oid
+      let _ = disposeChildrenReverseRange scope snap 0 (@mutableArray.len snap)
+      @mutableArray.clear snap
+    | None -> ()
+
+fn trackRead : ReactiveScope -> Int -> Unit
+fn trackRead scope nodeId =
+  if not (isAlive scope) then ()
+  else
+    let obsId = currentObserver scope
+    if obsId < 0 then ()
+    else if isOwnerDisposed scope obsId then ()
+    else
+      let subs = ensureIntArray scope.rsSubsByNode nodeId
+      let _ = pushUniqueInt subs obsId
+      let deps = ensureIntArray scope.rsDepsByObserver obsId
+      pushUniqueInt deps nodeId
+
+fn registerOwnedNode : ReactiveScope -> Int -> Int -> Unit
+fn registerOwnedNode scope oid nid =
+  let _ = @mutableMap.set scope.rsNodeOwner nid oid
+  let owned = ensureIntArray scope.rsOwnedNodesByOwner oid
+  @mutableArray.push owned nid
+
+fn registerChildOwner : ReactiveScope -> Int -> Int -> Unit
+fn registerChildOwner scope parentId childId =
+  let _ = @mutableMap.set scope.rsOwnerParent childId parentId
+  let children = ensureIntArray scope.rsOwnerChildren parentId
+  @mutableArray.push children childId
+
+fn recomputeNodeNow : ReactiveScope -> Int -> Unit
+fn recomputeNodeNow scope nid =
+  if isOwnerDisposed scope nid then ()
+  else
+    match @mutableMap.getOpt scope.rsRecomputeByNode nid with
+      | Some thunk -> thunk ()
+      | None -> ()
+
+fn queueComputed : ReactiveScope -> Int -> Unit
+fn queueComputed scope cid =
+  if isOwnerDisposed scope cid then ()
+  else if @mutableSet.has scope.rsPendingComputedSet cid then ()
+  else
+    let _ = @mutableSet.add scope.rsPendingComputedSet cid
+    @mutableArray.push scope.rsPendingComputeds cid
+
+fn queueEffect : ReactiveScope -> Int -> Unit
+fn queueEffect scope eid =
+  if isOwnerDisposed scope eid then ()
+  else if @mutableSet.has scope.rsPendingSet eid then ()
+  else
+    let _ = @mutableSet.add scope.rsPendingSet eid
+    @mutableArray.push scope.rsPendingEffects eid
+
+fn notifySubRange : ReactiveScope -> MutableArray Int -> Int -> Int -> Unit
+fn notifySubRange scope subs lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let subId = @mutableArray.get subs lo
+    if isOwnerDisposed scope subId then ()
+    else if @mutableSet.has scope.rsIsEffectNode subId then
+      queueEffect scope subId
+    else if @mutableSet.has scope.rsIsComputedNode subId then
+      if @ref.get scope.rsBatchDepth > 0 || @ref.get scope.rsFlushing != 0 then
+        queueComputed scope subId
+      else
+        recomputeNodeNow scope subId
+    else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = notifySubRange scope subs lo mid
+    notifySubRange scope subs mid hi
+
+fn runIdsRange : ReactiveScope -> MutableArray Int -> Int -> Int -> Unit
+fn runIdsRange scope ids lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let id = @mutableArray.get ids lo
+    recomputeNodeNow scope id
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = runIdsRange scope ids lo mid
+    runIdsRange scope ids mid hi
+
+fn drainComputeds : ReactiveScope -> Unit
+fn drainComputeds scope =
+  if not (isAlive scope) then ()
+  else if @mutableArray.len scope.rsPendingComputeds == 0 then ()
+  else
+    let snap = snapshotInts scope.rsPendingComputeds
+    let _ = @mutableArray.clear scope.rsPendingComputeds
+    let _ = @mutableSet.clear scope.rsPendingComputedSet
+    let _ = runIdsRange scope snap 0 (@mutableArray.len snap)
+    let _ = @mutableArray.clear snap
+    drainComputeds scope
+
+fn drainEffects : ReactiveScope -> Unit
+fn drainEffects scope =
+  if not (isAlive scope) then ()
+  else
+    let _ = drainComputeds scope
+    if @mutableArray.len scope.rsPendingEffects == 0 then ()
+    else
+      let snap = snapshotInts scope.rsPendingEffects
+      let _ = @mutableArray.clear scope.rsPendingEffects
+      let _ = @mutableSet.clear scope.rsPendingSet
+      let _ = runIdsRange scope snap 0 (@mutableArray.len snap)
+      let _ = @mutableArray.clear snap
+      drainEffects scope
+
+fn flushPending : ReactiveScope -> Unit
+fn flushPending scope =
+  if not (isAlive scope) then ()
+  else if @ref.get scope.rsFlushing != 0 then ()
+  else if @mutableArray.len scope.rsPendingComputeds == 0 && @mutableArray.len scope.rsPendingEffects == 0 then ()
+  else
+    let _ = @ref.set scope.rsFlushing 1
+    let _ =
+      @scope.ensuring
+        (\() -> drainEffects scope)
+        (\() -> @ref.set scope.rsFlushing 0)
+    ()
+
+fn notifySubscribers : ReactiveScope -> Int -> Unit
+fn notifySubscribers scope nodeId =
+  if not (isAlive scope) then ()
+  else
+    match @mutableMap.getOpt scope.rsSubsByNode nodeId with
+      | Some subs ->
+        if @mutableArray.len subs == 0 then ()
+        else
+          let snap = snapshotInts subs
+          let _ = notifySubRange scope snap 0 (@mutableArray.len snap)
+          let _ = @mutableArray.clear snap
+          if @ref.get scope.rsBatchDepth == 0 && @ref.get scope.rsFlushing == 0 then
+            flushPending scope
+          else ()
+      | None -> ()
+
+fn popIntStack : MutableArray Int -> Unit
+fn popIntStack st =
+  match @mutableArray.pop st with
+    | Some _ -> ()
+    | None -> ()
+
+pub fn createScope : Unit -> ReactiveScope
+pub fn createScope () =
+  let ownerStack = @mutableArray.new ()
+  let _ = @mutableArray.push ownerStack 1
+  ReactiveScope {
+    rsNextId = @ref.new 1,
+    rsRootOwner = 1,
+    rsAlive = @ref.new 1,
+    rsBatchDepth = @ref.new 0,
+    rsFlushing = @ref.new 0,
+    rsEffectCount = @ref.new 0,
+    rsComputedCount = @ref.new 0,
+    rsOwnerStack = ownerStack,
+    rsObserverStack = @mutableArray.new (),
+    rsPendingEffects = @mutableArray.new (),
+    rsPendingComputeds = @mutableArray.new (),
+    rsPendingSet = @mutableSet.new (),
+    rsPendingComputedSet = @mutableSet.new (),
+    rsDisposedOwners = @mutableSet.new (),
+    rsIsEffectNode = @mutableSet.new (),
+    rsIsComputedNode = @mutableSet.new (),
+    rsCleanupsByOwner = @mutableMap.new (),
+    rsRecomputeByNode = @mutableMap.new (),
+    rsSubsByNode = @mutableMap.new (),
+    rsDepsByObserver = @mutableMap.new (),
+    rsOwnerChildren = @mutableMap.new (),
+    rsOwnedNodesByOwner = @mutableMap.new (),
+    rsNodeOwner = @mutableMap.new (),
+    rsOwnerParent = @mutableMap.new ()
+  }
+
+pub fn createChildOwnerUnder : ReactiveScope -> Int -> Int
+pub fn createChildOwnerUnder scope parentId =
+  if not (isAlive scope) then -1
+  else
+    let childId = nextId scope
+    let _ = registerChildOwner scope parentId childId
+    childId
+
+pub fn createChildOwner : ReactiveScope -> Int
+pub fn createChildOwner scope =
+  createChildOwnerUnder scope (currentOwner scope)
+
+pub fn disposeOwner : ReactiveScope -> Int -> Unit
+pub fn disposeOwner scope oid =
+  if oid < 0 then ()
+  else if @mutableSet.has scope.rsDisposedOwners oid then ()
+  else
+    let _ = @mutableSet.add scope.rsDisposedOwners oid
+    let _ = disposeOwnerChildren scope oid
+    let _ = runOwnerCleanupsOnly scope oid
+    let _ = detachObserverDeps scope oid
+    let _ =
+      match @mutableMap.getOpt scope.rsOwnedNodesByOwner oid with
+        | Some nodes ->
+          let snap = snapshotInts nodes
+          let _ = @mutableArray.clear nodes
+          let _ = @mutableMap.remove scope.rsOwnedNodesByOwner oid
+          let _ = removeOwnedNodesRange scope snap 0 (@mutableArray.len snap)
+          @mutableArray.clear snap
+        | None -> ()
+    let _ = @mutableMap.remove scope.rsRecomputeByNode oid
+    let _ = @mutableSet.remove scope.rsIsEffectNode oid
+    let _ = @mutableSet.remove scope.rsIsComputedNode oid
+    let _ = @mutableSet.remove scope.rsPendingSet oid
+    let _ = @mutableSet.remove scope.rsPendingComputedSet oid
+    let _ = @mutableMap.remove scope.rsNodeOwner oid
+    let _ =
+      match @mutableMap.getOpt scope.rsSubsByNode oid with
+        | Some subs -> @mutableArray.clear subs
+        | None -> ()
+    let _ = @mutableMap.remove scope.rsSubsByNode oid
+    let _ =
+      match @mutableMap.getOpt scope.rsOwnerParent oid with
+        | Some pid ->
+          let _ =
+            match @mutableMap.getOpt scope.rsOwnerChildren pid with
+              | Some siblings -> removeIntFromArr siblings oid
+              | None -> ()
+          @mutableMap.remove scope.rsOwnerParent oid
+        | None -> ()
+    ()
+
+pub fn disposeScope : ReactiveScope -> Unit
+pub fn disposeScope scope =
+  if @ref.get scope.rsAlive == 0 then ()
+  else
+    let _ = disposeOwner scope scope.rsRootOwner
+    let _ = @ref.set scope.rsAlive 0
+    let cks = @mutableMap.keys scope.rsCleanupsByOwner
+    let _ = clearThunkMapArrays scope.rsCleanupsByOwner cks 0 (@list.len cks)
+    let _ = @mutableMap.clear scope.rsCleanupsByOwner
+    let _ = @mutableMap.clear scope.rsRecomputeByNode
+    let sks = @mutableMap.keys scope.rsSubsByNode
+    let _ = clearIntMapArrays scope.rsSubsByNode sks 0 (@list.len sks)
+    let _ = @mutableMap.clear scope.rsSubsByNode
+    let dks = @mutableMap.keys scope.rsDepsByObserver
+    let _ = clearIntMapArrays scope.rsDepsByObserver dks 0 (@list.len dks)
+    let _ = @mutableMap.clear scope.rsDepsByObserver
+    let ochs = @mutableMap.keys scope.rsOwnerChildren
+    let _ = clearIntMapArrays scope.rsOwnerChildren ochs 0 (@list.len ochs)
+    let _ = @mutableMap.clear scope.rsOwnerChildren
+    let onds = @mutableMap.keys scope.rsOwnedNodesByOwner
+    let _ = clearIntMapArrays scope.rsOwnedNodesByOwner onds 0 (@list.len onds)
+    let _ = @mutableMap.clear scope.rsOwnedNodesByOwner
+    let _ = @mutableMap.clear scope.rsNodeOwner
+    let _ = @mutableMap.clear scope.rsOwnerParent
+    let _ = @mutableArray.clear scope.rsOwnerStack
+    let _ = @mutableArray.clear scope.rsObserverStack
+    let _ = @mutableArray.clear scope.rsPendingEffects
+    let _ = @mutableArray.clear scope.rsPendingComputeds
+    let _ = @mutableSet.clear scope.rsPendingSet
+    let _ = @mutableSet.clear scope.rsPendingComputedSet
+    let _ = @mutableSet.clear scope.rsDisposedOwners
+    let _ = @mutableSet.clear scope.rsIsEffectNode
+    @mutableSet.clear scope.rsIsComputedNode
+
+pub fn withScope : (ReactiveScope -> a) -> a
+pub fn withScope body =
+  @scope.acquireRelease
+    (\() -> createScope ())
+    (\s -> disposeScope s)
+    body
+
+pub fn runWithOwner : ReactiveScope -> Int -> (Unit -> a) -> a
+pub fn runWithOwner scope oid body =
+  let _ = @mutableArray.push scope.rsOwnerStack oid
+  @scope.ensuring
+    body
+    (\() -> popIntStack scope.rsOwnerStack)
+
+pub fn onCleanup : ReactiveScope -> (Unit -> Unit) -> Unit
+pub fn onCleanup scope cleanupFn =
+  if not (isAlive scope) then ()
+  else
+    let oid = currentOwner scope
+    if isOwnerDisposed scope oid then cleanupFn ()
+    else
+      let arr = ensureThunkArray scope.rsCleanupsByOwner oid
+      @mutableArray.push arr cleanupFn
+
+pub fn untrack : ReactiveScope -> (Unit -> a) -> a
+pub fn untrack scope body =
+  let _ = @mutableArray.push scope.rsObserverStack (-1)
+  @scope.ensuring
+    body
+    (\() -> popIntStack scope.rsObserverStack)
+
+pub fn batch : ReactiveScope -> (Unit -> a) -> a
+pub fn batch scope body =
+  let _ = @ref.inc scope.rsBatchDepth
+  @scope.ensuring
+    body
+    (\() ->
+      let nextDepth = @ref.get scope.rsBatchDepth - 1
+      let _ = @ref.set scope.rsBatchDepth (if nextDepth < 0 then 0 else nextDepth)
+      if nextDepth <= 0 && @ref.get scope.rsFlushing == 0 then
+        flushPending scope
+      else ())
+
+pub fn createSignalWithEq : ReactiveScope -> a -> (a -> a -> Bool) -> Signal a
+pub fn createSignalWithEq scope initial eqFn =
+  let id = nextId scope
+  let oid = currentOwner scope
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push cell initial
+  let _ = registerOwnedNode scope oid id
+  Signal scope id cell eqFn
+
+pub fn createSignal : ReactiveScope -> a -> Signal a
+pub fn createSignal scope initial =
+  createSignalWithEq scope initial (\a b -> a == b)
+
+pub fn readOnly : Signal a -> ReadSignal a
+pub fn readOnly sig =
+  match sig with
+    | Signal scope id cell _ -> ReadSignal scope id cell
+
+pub fn get : Signal a -> a
+pub fn get sig =
+  match sig with
+    | Signal scope id cell _ ->
+      let _ = trackRead scope id
+      @mutableArray.get cell 0
+
+pub fn readGet : ReadSignal a -> a
+pub fn readGet sig =
+  match sig with
+    | ReadSignal scope id cell ->
+      let _ = trackRead scope id
+      @mutableArray.get cell 0
+
+pub fn peek : Signal a -> a
+pub fn peek sig =
+  match sig with
+    | Signal _ _ cell _ -> @mutableArray.get cell 0
+
+pub fn readPeek : ReadSignal a -> a
+pub fn readPeek sig =
+  match sig with
+    | ReadSignal _ _ cell -> @mutableArray.get cell 0
+
+pub fn set : Signal a -> a -> Unit
+pub fn set sig nextVal =
+  match sig with
+    | Signal scope id cell eqFn ->
+      if not (isAlive scope) then ()
+      else
+        let prev = @mutableArray.get cell 0
+        if eqFn prev nextVal then ()
+        else
+          let _ = @mutableArray.set cell 0 nextVal
+          notifySubscribers scope id
+
+pub fn update : Signal a -> (a -> a) -> Unit
+pub fn update sig f =
+  let prev = peek sig
+  set sig (f prev)
+
+pub fn createComputedWithEq : ReactiveScope -> (Unit -> a) -> (a -> a -> Bool) -> Computed a
+pub fn createComputedWithEq scope computeFn eqFn =
+  let cid = nextId scope
+  let parentId = currentOwner scope
+  let _ = registerChildOwner scope parentId cid
+  let _ = @mutableMap.set scope.rsNodeOwner cid cid
+  let _ = @mutableSet.add scope.rsIsComputedNode cid
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push scope.rsObserverStack cid
+  let _ = @mutableArray.push scope.rsOwnerStack cid
+  let initial =
+    @scope.ensuring
+      computeFn
+      (\() ->
+        let _ = popIntStack scope.rsOwnerStack
+        popIntStack scope.rsObserverStack)
+  let _ = @mutableArray.push cell initial
+  let _ = @ref.inc scope.rsComputedCount
+  let recompute = \() ->
+    if isOwnerDisposed scope cid then ()
+    else
+      let _ = disposeOwnerChildren scope cid
+      let _ = runOwnerCleanupsOnly scope cid
+      let _ = detachObserverDeps scope cid
+      let _ = @mutableArray.push scope.rsObserverStack cid
+      let _ = @mutableArray.push scope.rsOwnerStack cid
+      let nextVal =
+        @scope.ensuring
+          computeFn
+          (\() ->
+            let _ = popIntStack scope.rsOwnerStack
+            popIntStack scope.rsObserverStack)
+      let _ = @ref.inc scope.rsComputedCount
+      let prev = @mutableArray.get cell 0
+      if eqFn prev nextVal then ()
+      else
+        let _ = @mutableArray.set cell 0 nextVal
+        notifySubscribers scope cid
+  let _ = @mutableMap.set scope.rsRecomputeByNode cid recompute
+  Computed scope cid cell
+
+pub fn createComputed : ReactiveScope -> (Unit -> a) -> Computed a
+pub fn createComputed scope computeFn =
+  createComputedWithEq scope computeFn (\a b -> a == b)
+
+pub fn computedGet : Computed a -> a
+pub fn computedGet comp =
+  match comp with
+    | Computed scope cid cell ->
+      let _ =
+        if @mutableSet.has scope.rsPendingComputedSet cid then
+          let _ = @mutableSet.remove scope.rsPendingComputedSet cid
+          recomputeNodeNow scope cid
+        else ()
+      let _ = trackRead scope cid
+      @mutableArray.get cell 0
+
+pub fn computedReadSignal : Computed a -> ReadSignal a
+pub fn computedReadSignal comp =
+  match comp with
+    | Computed scope cid cell -> ReadSignal scope cid cell
+
+pub fn createEffect : ReactiveScope -> (Unit -> Unit) -> Unit
+pub fn createEffect scope effFn =
+  if not (isAlive scope) then ()
+  else
+    let eid = nextId scope
+    let parentId = currentOwner scope
+    let _ = registerChildOwner scope parentId eid
+    let _ = @mutableMap.set scope.rsNodeOwner eid eid
+    let _ = @mutableSet.add scope.rsIsEffectNode eid
+    let runEff = \() ->
+      if isOwnerDisposed scope eid then ()
+      else
+        let _ = disposeOwnerChildren scope eid
+        let _ = runOwnerCleanupsOnly scope eid
+        let _ = detachObserverDeps scope eid
+        let _ = @mutableArray.push scope.rsObserverStack eid
+        let _ = @mutableArray.push scope.rsOwnerStack eid
+        let _ = @ref.inc scope.rsEffectCount
+        let _ = @ref.inc scope.rsBatchDepth
+        @scope.ensuring
+          effFn
+          (\() ->
+            let nextDepth = @ref.get scope.rsBatchDepth - 1
+            let _ = @ref.set scope.rsBatchDepth (if nextDepth < 0 then 0 else nextDepth)
+            let _ = popIntStack scope.rsOwnerStack
+            let _ = popIntStack scope.rsObserverStack
+            if nextDepth <= 0 && @ref.get scope.rsFlushing == 0 then
+              flushPending scope
+            else ())
+    let _ = @mutableMap.set scope.rsRecomputeByNode eid runEff
+    runEff ()
+
+pub fn scopeLiveNodes : ReactiveScope -> Int
+pub fn scopeLiveNodes scope =
+  if not (isAlive scope) then 0
+  else @mutableMap.len scope.rsNodeOwner
+
+pub fn scopeEffectRuns : ReactiveScope -> Int
+pub fn scopeEffectRuns scope =
+  @ref.get scope.rsEffectCount
+
+pub fn scopeComputedRuns : ReactiveScope -> Int
+pub fn scopeComputedRuns scope =
+  @ref.get scope.rsComputedCount

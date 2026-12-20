@@ -1,0 +1,870 @@
+-- TUI RendererHost capability & headless/Taffy/pure layers (@ui_tui)
+-- Exact capability budget (1): TuiScreen
+
+pub record TuiNodeEntry {
+  tnId : Int,
+  tnTag : String,
+  tnText : String,
+  tnStyle : @ui.LayoutStyle,
+  tnA11y : @ui.A11yProps,
+  tnProps : Map String String,
+  tnChildren : Array Int
+}
+
+pub record TuiScreenState {
+  tsNextId : Ref,
+  tsFocusedId : Ref,
+  tsWidth : Ref,
+  tsHeight : Ref,
+  tsTerm : MutableArray VirtualTerm,
+  tsNodes : MutableMap Int TuiNodeEntry,
+  tsParentOf : MutableMap Int Int,
+  tsRoots : MutableArray Int,
+  tsBounds : MutableMap Int @ui.LayoutRect,
+  tsHandlers : MutableMap Int (MutableMap String (String -> Unit)),
+  tsLastDiff : MutableArray String,
+  tsLastUseTaffy : Ref
+}
+
+pub capability TuiScreen {
+  allocTuiNode : Unit -> Int ! Never,
+  applyTuiPatch : @ui.RenderPatch -> Unit ! Never,
+  applyTuiBatch : Array @ui.RenderPatch -> Unit ! Never,
+  measureTuiNode : Int -> @ui.LayoutRect ! Never,
+  registerTuiHandler : Int -> String -> (String -> Unit) -> Unit ! Never,
+  clearTuiHandlers : Int -> Unit ! Never,
+  flushTui : Bool -> Unit ! Never,
+  getAnsiDiff : Unit -> String ! Never,
+  getPlainText : Unit -> String ! Never,
+  setViewport : Int -> Int -> Unit ! Never,
+  dispatchAnsiInput : String -> Int ! Never
+}
+
+fn emptyNodeEntry : Int -> String -> String -> TuiNodeEntry
+fn emptyNodeEntry nid tag txt =
+  TuiNodeEntry {
+    tnId = nid,
+    tnTag = tag,
+    tnText = txt,
+    tnStyle = @ui.defaultStyle (),
+    tnA11y = @ui.defaultA11y (),
+    tnProps = @map.empty (),
+    tnChildren = @array.empty ()
+  }
+
+fn findIntIdxRange : Array Int -> Int -> Int -> Int -> Int
+fn findIntIdxRange arr target lo hi =
+  if lo >= hi then (-1)
+  else if hi - lo == 1 then
+    if @array.get arr lo == target then lo else (-1)
+  else
+    let mid = lo + (hi - lo) / 2
+    let left = findIntIdxRange arr target lo mid
+    if left >= 0 then left else findIntIdxRange arr target mid hi
+
+fn pushWithoutRange : Array Int -> Int -> MutableArray Int -> Int -> Int -> Unit
+fn pushWithoutRange src exclude dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let v = @array.get src lo
+    if v != exclude then @mutableArray.push dst v else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = pushWithoutRange src exclude dst lo mid
+    pushWithoutRange src exclude dst mid hi
+
+fn arrayRemoveInt : Array Int -> Int -> Array Int
+fn arrayRemoveInt src target =
+  let n = @array.len src
+  if n == 0 then src
+  else if findIntIdxRange src target 0 n < 0 then src
+  else
+    let out : MutableArray Int = @mutableArray.withCapacity n
+    let _ = pushWithoutRange src target out 0 n
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+
+fn pushInsertBeforeRange : Array Int -> Int -> Int -> MutableArray Int -> Ref -> Int -> Int -> Unit
+fn pushInsertBeforeRange src childId beforeId dst inserted lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let v = @array.get src lo
+    let _ =
+      if v == beforeId then
+        if @ref.get inserted == 0 then
+          let _ = @mutableArray.push dst childId
+          @ref.set inserted 1
+        else ()
+      else ()
+    @mutableArray.push dst v
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = pushInsertBeforeRange src childId beforeId dst inserted lo mid
+    pushInsertBeforeRange src childId beforeId dst inserted mid hi
+
+fn arrayInsertBefore : Array Int -> Int -> Int -> Array Int
+fn arrayInsertBefore src childId beforeId =
+  let cleaned = arrayRemoveInt src childId
+  let n = @array.len cleaned
+  if n == 0 then
+    @array.push cleaned childId
+  else
+    let inserted = @ref.new 0
+    let out : MutableArray Int = @mutableArray.withCapacity (n + 1)
+    let _ = pushInsertBeforeRange cleaned childId beforeId out inserted 0 n
+    let _ =
+      if @ref.get inserted == 0 then
+        @mutableArray.push out childId
+      else ()
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+
+fn removeFromRoots : MutableArray Int -> Int -> Unit
+fn removeFromRoots roots target =
+  let snap = @mutableArray.toArray roots
+  let filtered = arrayRemoveInt snap target
+  let _ = @mutableArray.clear roots
+  let n = @array.len filtered
+  if n > 0 then
+    let _ = copyArrayToMut filtered roots 0 n
+    ()
+  else ()
+
+fn copyArrayToMut : Array Int -> MutableArray Int -> Int -> Int -> Unit
+fn copyArrayToMut src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.push dst (@array.get src lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyArrayToMut src dst lo mid
+    copyArrayToMut src dst mid hi
+
+fn addRootIfMissing : MutableArray Int -> Int -> Unit
+fn addRootIfMissing roots nid =
+  let snap = @mutableArray.toArray roots
+  if findIntIdxRange snap nid 0 (@array.len snap) < 0 then
+    @mutableArray.push roots nid
+  else ()
+
+fn detachChild : TuiScreenState -> Int -> Unit
+fn detachChild st childId =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes, tsParentOf, tsRoots, tsBounds = _, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  match @mutableMap.getOpt tsParentOf childId with
+    | Some oldPid ->
+      let _ = @mutableMap.remove tsParentOf childId
+      match @mutableMap.getOpt tsNodes oldPid with
+        | Some parent ->
+          let TuiNodeEntry { tnId, tnTag, tnText, tnStyle, tnA11y, tnProps, tnChildren } = parent
+          let nextKids = arrayRemoveInt tnChildren childId
+          @mutableMap.set tsNodes oldPid (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = tnText,
+            tnStyle = tnStyle,
+            tnA11y = tnA11y,
+            tnProps = tnProps,
+            tnChildren = nextKids
+          })
+        | None -> ()
+    | None -> removeFromRoots tsRoots childId
+
+fn clearOneHandlerMap : MutableMap Int (MutableMap String (String -> Unit)) -> Int -> Unit
+fn clearOneHandlerMap handlers nid =
+  match @mutableMap.getOpt handlers nid with
+    | Some inner ->
+      let _ = @mutableMap.clear inner
+      @mutableMap.remove handlers nid
+    | None -> ()
+
+fn clearAllHandlerMapsRange : MutableMap Int (MutableMap String (String -> Unit)) -> List Int -> Int -> Int -> Unit
+fn clearAllHandlerMapsRange handlers ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    clearOneHandlerMap handlers (@list.get ks lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearAllHandlerMapsRange handlers ks lo mid
+    clearAllHandlerMapsRange handlers ks mid hi
+
+fn removeSubtreeKidsRange : TuiScreenState -> Array Int -> MutableSet Int -> Int -> Int -> Unit
+fn removeSubtreeKidsRange st kids visited lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    removeSubtree st (@array.get kids lo) visited
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = removeSubtreeKidsRange st kids visited lo mid
+    removeSubtreeKidsRange st kids visited mid hi
+
+fn removeSubtree : TuiScreenState -> Int -> MutableSet Int -> Unit
+fn removeSubtree st nid visited =
+  if @mutableSet.has visited nid then ()
+  else
+    let _ = @mutableSet.add visited nid
+    let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes, tsParentOf, tsRoots = _, tsBounds, tsHandlers, tsLastDiff = _, tsLastUseTaffy = _ } = st
+    let kids =
+      match @mutableMap.getOpt tsNodes nid with
+        | Some entry ->
+          let TuiNodeEntry { tnId = _, tnTag = _, tnText = _, tnStyle = _, tnA11y = _, tnProps = _, tnChildren } = entry
+          tnChildren
+        | None -> @array.empty ()
+    let _ = @mutableMap.remove tsNodes nid
+    let _ = @mutableMap.remove tsParentOf nid
+    let _ = @mutableMap.remove tsBounds nid
+    let _ = clearOneHandlerMap tsHandlers nid
+    removeSubtreeKidsRange st kids visited 0 (@array.len kids)
+
+fn tsApplyPatch : TuiScreenState -> @ui.RenderPatch -> Unit
+fn tsApplyPatch st patch =
+  let TuiScreenState { tsNextId = _, tsFocusedId, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes, tsParentOf, tsRoots, tsBounds, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  match patch with
+    | @ui.PatchCreateNode nid tag txt ->
+      let _ = @mutableMap.set tsNodes nid (emptyNodeEntry nid tag txt)
+      let _ = @mutableMap.set tsBounds nid (@ui.rectZero ())
+      addRootIfMissing tsRoots nid
+    | @ui.PatchAppendChild parentId childId ->
+      let _ = detachChild st childId
+      let _ = @mutableMap.set tsParentOf childId parentId
+      match @mutableMap.getOpt tsNodes parentId with
+        | Some parent ->
+          let TuiNodeEntry { tnId, tnTag, tnText, tnStyle, tnA11y, tnProps, tnChildren } = parent
+          let nextKids =
+            if findIntIdxRange tnChildren childId 0 (@array.len tnChildren) < 0 then
+              @array.push tnChildren childId
+            else tnChildren
+          @mutableMap.set tsNodes parentId (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = tnText,
+            tnStyle = tnStyle,
+            tnA11y = tnA11y,
+            tnProps = tnProps,
+            tnChildren = nextKids
+          })
+        | None -> ()
+    | @ui.PatchInsertBefore parentId childId beforeId ->
+      let _ = detachChild st childId
+      let _ = @mutableMap.set tsParentOf childId parentId
+      match @mutableMap.getOpt tsNodes parentId with
+        | Some parent ->
+          let TuiNodeEntry { tnId, tnTag, tnText, tnStyle, tnA11y, tnProps, tnChildren } = parent
+          let nextKids = arrayInsertBefore tnChildren childId beforeId
+          @mutableMap.set tsNodes parentId (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = tnText,
+            tnStyle = tnStyle,
+            tnA11y = tnA11y,
+            tnProps = tnProps,
+            tnChildren = nextKids
+          })
+        | None -> ()
+    | @ui.PatchRemoveNode nid ->
+      let _ = detachChild st nid
+      let visited : MutableSet Int = @mutableSet.new ()
+      let _ = removeSubtree st nid visited
+      @mutableSet.clear visited
+    | @ui.PatchSetText nid txt ->
+      match @mutableMap.getOpt tsNodes nid with
+        | Some entry ->
+          let TuiNodeEntry { tnId, tnTag, tnText = _, tnStyle, tnA11y, tnProps, tnChildren } = entry
+          @mutableMap.set tsNodes nid (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = txt,
+            tnStyle = tnStyle,
+            tnA11y = tnA11y,
+            tnProps = tnProps,
+            tnChildren = tnChildren
+          })
+        | None -> ()
+    | @ui.PatchSetProp nid k v ->
+      match @mutableMap.getOpt tsNodes nid with
+        | Some entry ->
+          let TuiNodeEntry { tnId, tnTag, tnText, tnStyle, tnA11y, tnProps, tnChildren } = entry
+          @mutableMap.set tsNodes nid (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = tnText,
+            tnStyle = tnStyle,
+            tnA11y = tnA11y,
+            tnProps = @map.set tnProps k v,
+            tnChildren = tnChildren
+          })
+        | None -> ()
+    | @ui.PatchSetStyle nid style ->
+      match @mutableMap.getOpt tsNodes nid with
+        | Some entry ->
+          let TuiNodeEntry { tnId, tnTag, tnText, tnStyle = _, tnA11y, tnProps, tnChildren } = entry
+          @mutableMap.set tsNodes nid (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = tnText,
+            tnStyle = style,
+            tnA11y = tnA11y,
+            tnProps = tnProps,
+            tnChildren = tnChildren
+          })
+        | None -> ()
+    | @ui.PatchSetA11y nid a11y ->
+      match @mutableMap.getOpt tsNodes nid with
+        | Some entry ->
+          let TuiNodeEntry { tnId, tnTag, tnText, tnStyle, tnA11y = _, tnProps, tnChildren } = entry
+          @mutableMap.set tsNodes nid (TuiNodeEntry {
+            tnId = tnId,
+            tnTag = tnTag,
+            tnText = tnText,
+            tnStyle = tnStyle,
+            tnA11y = a11y,
+            tnProps = tnProps,
+            tnChildren = tnChildren
+          })
+        | None -> ()
+    | @ui.PatchSetBounds nid rect ->
+      @mutableMap.set tsBounds nid rect
+    | @ui.PatchFocus nid ->
+      @ref.set tsFocusedId nid
+    | @ui.PatchBatchCommit _ -> ()
+
+fn tsApplyBatchRange : TuiScreenState -> Array @ui.RenderPatch -> Int -> Int -> Unit
+fn tsApplyBatchRange st patches lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    tsApplyPatch st (@array.get patches lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = tsApplyBatchRange st patches lo mid
+    tsApplyBatchRange st patches mid hi
+
+fn tsAllocNode : TuiScreenState -> Int
+fn tsAllocNode st =
+  let TuiScreenState { tsNextId, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  @ref.inc tsNextId
+
+fn tsMeasureNode : TuiScreenState -> Int -> @ui.LayoutRect
+fn tsMeasureNode st nid =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  @option.getOrElse (@ui.rectZero ()) (@mutableMap.getOpt tsBounds nid)
+
+fn tsRegisterHandler : TuiScreenState -> Int -> String -> (String -> Unit) -> Unit
+fn tsRegisterHandler st nid evName cb =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  let inner =
+    match @mutableMap.getOpt tsHandlers nid with
+      | Some existing -> existing
+      | None ->
+        let fresh : MutableMap String (String -> Unit) = @mutableMap.new ()
+        let _ = @mutableMap.set tsHandlers nid fresh
+        fresh
+  @mutableMap.set inner evName cb
+
+fn tsClearHandlers : TuiScreenState -> Int -> Unit
+fn tsClearHandlers st nid =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  clearOneHandlerMap tsHandlers nid
+
+fn collectGraphEntriesRange :
+  MutableMap Int TuiNodeEntry -> List Int -> MutableArray (Int, @ui.LayoutStyle, Array Int) -> Int -> Int -> Unit
+fn collectGraphEntriesRange nodes ks out lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let nid = @list.get ks lo
+    match @mutableMap.getOpt nodes nid with
+      | Some entry ->
+        let TuiNodeEntry { tnId, tnTag = _, tnText = _, tnStyle, tnA11y = _, tnProps = _, tnChildren } = entry
+        @mutableArray.push out (tnId, tnStyle, tnChildren)
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = collectGraphEntriesRange nodes ks out lo mid
+    collectGraphEntriesRange nodes ks out mid hi
+
+fn copyRectsIntoBoundsRange : Map Int @ui.LayoutRect -> List Int -> Int -> MutableMap Int @ui.LayoutRect -> Int -> Int -> Unit
+fn copyRectsIntoBoundsRange rects ks skipId bounds lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let nid = @list.get ks lo
+    if nid != skipId then
+      @mutableMap.set bounds nid (@map.getOr rects nid (@ui.rectZero ()))
+    else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyRectsIntoBoundsRange rects ks skipId bounds lo mid
+    copyRectsIntoBoundsRange rects ks skipId bounds mid hi
+
+fn buildUiKidsRange :
+  MutableMap Int TuiNodeEntry -> Array Int -> Array Int -> MutableMap String Int -> MutableSet Int -> MutableArray @ui.UiNode -> Int -> Int -> Unit
+fn buildUiKidsRange nodes childIds parentPath pathToId visited out lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let cid = @array.get childIds lo
+    if @mutableSet.has visited cid then ()
+    else
+      let cPath = @array.push parentPath lo
+      @mutableArray.push out (buildUiTree nodes cid cPath pathToId visited)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = buildUiKidsRange nodes childIds parentPath pathToId visited out lo mid
+    buildUiKidsRange nodes childIds parentPath pathToId visited out mid hi
+
+fn buildUiTree :
+  MutableMap Int TuiNodeEntry -> Int -> Array Int -> MutableMap String Int -> MutableSet Int -> @ui.UiNode
+fn buildUiTree nodes nid path pathToId visited =
+  let _ = @mutableSet.add visited nid
+  let _ = @mutableMap.set pathToId (@ui.pathKey path) nid
+  match @mutableMap.getOpt nodes nid with
+    | None -> @ui.uiBox (@array.empty ())
+    | Some entry ->
+      let TuiNodeEntry { tnId = _, tnTag, tnText, tnStyle, tnA11y, tnProps, tnChildren } = entry
+      let nKids = @array.len tnChildren
+      let kids =
+        if nKids == 0 then @array.empty ()
+        else
+          let buf : MutableArray @ui.UiNode = @mutableArray.withCapacity nKids
+          let _ = buildUiKidsRange nodes tnChildren path pathToId visited buf 0 nKids
+          let arr = @mutableArray.toArray buf
+          let _ = @mutableArray.clear buf
+          arr
+      @ui.UiNode {
+        unTag = tnTag,
+        unText = tnText,
+        unStyle = tnStyle,
+        unA11y = tnA11y,
+        unProps = tnProps,
+        unChildren = kids,
+        unOnClick = None,
+        unOnInput = None,
+        unOnKeyDown = None,
+        unOnLayout = None
+      }
+
+fn transferPureRectsRange :
+  Map String @ui.LayoutRect -> MutableMap String Int -> List String -> MutableMap Int @ui.LayoutRect -> Int -> Int -> Unit
+fn transferPureRectsRange rects pathToId ks bounds lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let k = @list.get ks lo
+    match @mutableMap.getOpt pathToId k with
+      | Some nid -> @mutableMap.set bounds nid (@map.getOr rects k (@ui.rectZero ()))
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = transferPureRectsRange rects pathToId ks bounds lo mid
+    transferPureRectsRange rects pathToId ks bounds mid hi
+
+fn rgbaToAnsiColor : Int -> Int
+fn rgbaToAnsiColor packed =
+  if packed == 0 then (-1)
+  else
+    let c = @ui.unpackRgba packed
+    let @ui.ColorRgba { crR, crG, crB, crA } = c
+    if crA == 0 then (-1)
+    else
+      let rBit = if crR >= 128 then 1 else 0
+      let gBit = if crG >= 128 then 2 else 0
+      let bBit = if crB >= 128 then 4 else 0
+      rBit + gBit + bBit
+
+fn fillRectColsRange : VirtualTerm -> Int -> Int -> TermCell -> Int -> Int -> Unit
+fn fillRectColsRange term y startX cell lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    setCell term (startX + lo) y cell
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = fillRectColsRange term y startX cell lo mid
+    fillRectColsRange term y startX cell mid hi
+
+fn fillRectRowsRange : VirtualTerm -> Int -> Int -> Int -> TermCell -> Int -> Int -> Unit
+fn fillRectRowsRange term startX startY width cell lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let _ = fillRectColsRange term (startY + lo) startX cell 0 width
+    ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = fillRectRowsRange term startX startY width cell lo mid
+    fillRectRowsRange term startX startY width cell mid hi
+
+fn rasterKidsRange :
+  MutableMap Int TuiNodeEntry -> MutableMap Int @ui.LayoutRect -> VirtualTerm -> Array Int -> MutableSet Int -> Int -> Int -> Unit
+fn rasterKidsRange nodes bounds term kids visited lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    rasterSubtree nodes bounds term (@array.get kids lo) visited
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = rasterKidsRange nodes bounds term kids visited lo mid
+    rasterKidsRange nodes bounds term kids visited mid hi
+
+fn rasterSubtree :
+  MutableMap Int TuiNodeEntry -> MutableMap Int @ui.LayoutRect -> VirtualTerm -> Int -> MutableSet Int -> Unit
+fn rasterSubtree nodes bounds term nid visited =
+  if @mutableSet.has visited nid then ()
+  else
+    let _ = @mutableSet.add visited nid
+    match @mutableMap.getOpt nodes nid with
+      | None -> ()
+      | Some entry ->
+        let TuiNodeEntry { tnId = _, tnTag, tnText, tnStyle, tnA11y = _, tnProps = _, tnChildren } = entry
+        let rect = @option.getOrElse (@ui.rectZero ()) (@mutableMap.getOpt bounds nid)
+        let @ui.LayoutRect { lrX, lrY, lrW, lrH } = rect
+        let _ =
+          if lrW > 0 then
+            if lrH > 0 then
+              let @ui.LayoutStyle { lsDisplay = _, lsFlexDir = _, lsFlexWrap = _, lsJustify = _, lsAlign = _, lsWidth = _, lsHeight = _, lsMinW = _, lsMinH = _, lsMaxW = _, lsMaxH = _, lsFlexGrowMilli = _, lsFlexShrinkMilli = _, lsPadding, lsMargin = _, lsGapX = _, lsGapY = _, lsGridCols = _, lsGridRows = _, lsGridRowPx = _, lsGridColSpan = _, lsGridRowSpan = _, lsBgRgba, lsFgRgba, lsBorderRgba, lsBorderWidth, lsRadius = _, lsFontSize = _, lsFontWeight = _, lsOpacityPct = _ } = tnStyle
+              let bg = rgbaToAnsiColor lsBgRgba
+              let fg = rgbaToAnsiColor lsFgRgba
+              let borderCol = rgbaToAnsiColor lsBorderRgba
+              let hasBorder = lsBorderWidth > 0
+              let tw = termWidth term
+              let th = termHeight term
+              let clipX = @core.maxInt 0 lrX
+              let clipY = @core.maxInt 0 lrY
+              let clipRight = @core.minInt tw (lrX + lrW)
+              let clipBottom = @core.minInt th (lrY + lrH)
+              let _ =
+                if bg >= 0 then
+                  if clipRight > clipX then
+                    if clipBottom > clipY then
+                      let fillCell = TermCell { tcChar = " ", tcFg = fg, tcBg = bg, tcBold = false }
+                      fillRectRowsRange term clipX clipY (clipRight - clipX) fillCell 0 (clipBottom - clipY)
+                    else ()
+                  else ()
+                else ()
+              let _ =
+                if hasBorder then
+                  let bFg = if borderCol >= 0 then borderCol else fg
+                  drawBoxBorder term lrX lrY lrW lrH bFg bg
+                else ()
+              if @str.len tnText > 0 then
+                let @ui.EdgeInsets { eiTop = pTop, eiRight = pRight, eiBottom = _, eiLeft = pLeft } = lsPadding
+                let inset =
+                  if hasBorder then
+                    if lrW >= 3 then
+                      if lrH >= 3 then 1 else 0
+                    else 0
+                  else 0
+                let tx = lrX + inset + pLeft
+                let ty = lrY + inset + pTop
+                let availCols = @core.maxInt 0 (lrW - inset * 2 - pLeft - pRight)
+                let clipped =
+                  if availCols <= 0 then ""
+                  else if @str.len tnText > availCols then @str.slice tnText 0 availCols
+                  else tnText
+                let isBold = tnTag == "button"
+                drawText term tx ty clipped fg bg isBold
+              else ()
+            else ()
+          else ()
+        rasterKidsRange nodes bounds term tnChildren visited 0 (@array.len tnChildren)
+
+fn computeLayoutIntoBounds : TuiScreenState -> Int -> Int -> Bool -> Unit
+fn computeLayoutIntoBounds st w h useTaffy =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes, tsParentOf = _, tsRoots, tsBounds, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  let _ = @mutableMap.clear tsBounds
+  let roots = @mutableArray.toArray tsRoots
+  let nRoots = @array.len roots
+  if nRoots == 0 then ()
+  else if useTaffy then
+    let ks = @mutableMap.keys tsNodes
+    let graphBuf : MutableArray (Int, @ui.LayoutStyle, Array Int) = @mutableArray.withCapacity (@list.len ks + 1)
+    let _ = collectGraphEntriesRange tsNodes ks graphBuf 0 (@list.len ks)
+    let rootId =
+      if nRoots == 1 then
+        @array.get roots 0
+      else
+        let synthId = (-1000)
+        let synthStyle =
+          @ui.defaultStyle ()
+            |> @ui.withFlexDir @ui.DirColumn
+            |> @ui.withWidthPx w
+            |> @ui.withHeightPx h
+        let _ = @mutableArray.push graphBuf (synthId, synthStyle, roots)
+        synthId
+    let graphArr = @mutableArray.toArray graphBuf
+    let _ = @mutableArray.clear graphBuf
+    let rects = computeTaffyNodeRects graphArr rootId w h
+    let rks = @map.keys rects
+    let skipId = if nRoots == 1 then (-2000) else (-1000)
+    copyRectsIntoBoundsRange rects rks skipId tsBounds 0 (@list.len rks)
+  else
+    let pathToId : MutableMap String Int = @mutableMap.new ()
+    let visited : MutableSet Int = @mutableSet.new ()
+    let uiRoot =
+      if nRoots == 1 then
+        buildUiTree tsNodes (@array.get roots 0) (@array.empty ()) pathToId visited
+      else
+        let synthKids : MutableArray @ui.UiNode = @mutableArray.withCapacity nRoots
+        let _ = buildUiKidsRange tsNodes roots (@array.empty ()) pathToId visited synthKids 0 nRoots
+        let kidsArr = @mutableArray.toArray synthKids
+        let _ = @mutableArray.clear synthKids
+        let synthStyle =
+          @ui.defaultStyle ()
+            |> @ui.withFlexDir @ui.DirColumn
+            |> @ui.withWidthPx w
+            |> @ui.withHeightPx h
+        @ui.nodeWithStyle synthStyle (@ui.uiColumn kidsArr)
+    let rects = @ui.computePureTreeLayout uiRoot w h
+    let rks = @map.keys rects
+    let _ = transferPureRectsRange rects pathToId rks tsBounds 0 (@list.len rks)
+    let _ = @mutableMap.clear pathToId
+    @mutableSet.clear visited
+
+fn ensureTerm : TuiScreenState -> VirtualTerm
+fn ensureTerm st =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth, tsHeight, tsTerm, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  if @mutableArray.len tsTerm > 0 then
+    @mutableArray.get tsTerm 0
+  else
+    let t = createVirtualTerm (@ref.get tsWidth) (@ref.get tsHeight)
+    let _ = @mutableArray.push tsTerm t
+    t
+
+fn tsFlush : TuiScreenState -> Bool -> Unit
+fn tsFlush st useTaffy =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth, tsHeight, tsTerm = _, tsNodes, tsParentOf = _, tsRoots, tsBounds, tsHandlers = _, tsLastDiff, tsLastUseTaffy } = st
+  let _ = @ref.set tsLastUseTaffy (if useTaffy then 1 else 0)
+  let w = @ref.get tsWidth
+  let h = @ref.get tsHeight
+  let term = ensureTerm st
+  let _ = clearTerm term
+  let _ = computeLayoutIntoBounds st w h useTaffy
+  let roots = @mutableArray.toArray tsRoots
+  let visited : MutableSet Int = @mutableSet.new ()
+  let _ = rasterKidsRange tsNodes tsBounds term roots visited 0 (@array.len roots)
+  let _ = @mutableSet.clear visited
+  let diff = diffToAnsi term
+  if @mutableArray.len tsLastDiff > 0 then
+    @mutableArray.set tsLastDiff 0 diff
+  else
+    @mutableArray.push tsLastDiff diff
+
+fn tsGetAnsiDiff : TuiScreenState -> String
+fn tsGetAnsiDiff st =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers = _, tsLastDiff, tsLastUseTaffy = _ } = st
+  if @mutableArray.len tsLastDiff > 0 then
+    @mutableArray.get tsLastDiff 0
+  else ""
+
+fn tsGetPlainText : TuiScreenState -> String
+fn tsGetPlainText st =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers = _, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  if @mutableArray.len tsTerm > 0 then
+    renderPlainText (@mutableArray.get tsTerm 0)
+  else ""
+
+fn tsSetViewport : TuiScreenState -> Int -> Int -> Unit
+fn tsSetViewport st width height =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth, tsHeight, tsTerm, tsNodes = _, tsParentOf = _, tsRoots = _, tsBounds = _, tsHandlers = _, tsLastDiff, tsLastUseTaffy = _ } = st
+  let nw = @core.maxInt 0 width
+  let nh = @core.maxInt 0 height
+  let changed =
+    if nw != @ref.get tsWidth then true
+    else nh != @ref.get tsHeight
+  if not changed then ()
+  else
+    let _ = @ref.set tsWidth nw
+    let _ = @ref.set tsHeight nh
+    let _ =
+      if @mutableArray.len tsTerm > 0 then
+        let _ = releaseVirtualTerm (@mutableArray.get tsTerm 0)
+        @mutableArray.set tsTerm 0 (createVirtualTerm nw nh)
+      else
+        @mutableArray.push tsTerm (createVirtualTerm nw nh)
+    if @mutableArray.len tsLastDiff > 0 then
+      @mutableArray.set tsLastDiff 0 ""
+    else
+      @mutableArray.push tsLastDiff ""
+
+fn findHandlerUp :
+  MutableMap Int (MutableMap String (String -> Unit)) -> MutableMap Int Int ->
+  Int -> String -> MutableSet Int -> Option (String -> Unit)
+fn findHandlerUp handlers parentOf nid evName visited =
+  if @mutableSet.has visited nid then None
+  else
+    let _ = @mutableSet.add visited nid
+    let direct =
+      match @mutableMap.getOpt handlers nid with
+        | Some inner -> @mutableMap.getOpt inner evName
+        | None -> None
+    match direct with
+      | Some cb -> Some cb
+      | None ->
+        match @mutableMap.getOpt parentOf nid with
+          | Some pid -> findHandlerUp handlers parentOf pid evName visited
+          | None -> None
+
+fn findFirstHandlerRange :
+  MutableMap Int (MutableMap String (String -> Unit)) -> List Int -> String -> Int -> Int -> Option (String -> Unit)
+fn findFirstHandlerRange handlers ks evName lo hi =
+  if lo >= hi then None
+  else if hi - lo == 1 then
+    let nid = @list.get ks lo
+    match @mutableMap.getOpt handlers nid with
+      | Some inner -> @mutableMap.getOpt inner evName
+      | None -> None
+  else
+    let mid = lo + (hi - lo) / 2
+    let left = findFirstHandlerRange handlers ks evName lo mid
+    match left with
+      | Some cb -> Some cb
+      | None -> findFirstHandlerRange handlers ks evName mid hi
+
+fn invokePointerEvent : TuiScreenState -> Int -> Int -> String -> String -> Bool
+fn invokePointerEvent st x y evName payload =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf, tsRoots = _, tsBounds, tsHandlers, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  let boundsSnap = @mutableMap.toMap tsBounds
+  match hitTestNode boundsSnap x y with
+    | None -> false
+    | Some hitId ->
+      let visited : MutableSet Int = @mutableSet.new ()
+      let cbOpt = findHandlerUp tsHandlers tsParentOf hitId evName visited
+      let _ = @mutableSet.clear visited
+      match cbOpt with
+        | Some cb ->
+          let _ = cb payload
+          true
+        | None -> false
+
+fn invokeKeyEvent : TuiScreenState -> String -> Bool
+fn invokeKeyEvent st keyName =
+  let TuiScreenState { tsNextId = _, tsFocusedId, tsWidth = _, tsHeight = _, tsTerm = _, tsNodes = _, tsParentOf, tsRoots = _, tsBounds = _, tsHandlers, tsLastDiff = _, tsLastUseTaffy = _ } = st
+  let fid = @ref.get tsFocusedId
+  let keyCbOpt =
+    if fid >= 0 then
+      let visited : MutableSet Int = @mutableSet.new ()
+      let found = findHandlerUp tsHandlers tsParentOf fid "keydown" visited
+      let _ = @mutableSet.clear visited
+      found
+    else
+      let ks = @mutableMap.keys tsHandlers
+      findFirstHandlerRange tsHandlers ks "keydown" 0 (@list.len ks)
+  match keyCbOpt with
+    | Some cb ->
+      let _ = cb keyName
+      true
+    | None ->
+      if keyName == "Enter" then
+        if fid >= 0 then
+          let visited : MutableSet Int = @mutableSet.new ()
+          let clickOpt = findHandlerUp tsHandlers tsParentOf fid "click" visited
+          let _ = @mutableSet.clear visited
+          match clickOpt with
+            | Some cb ->
+              let _ = cb "Enter"
+              true
+            | None -> false
+        else false
+      else false
+
+fn dispatchEventsRange : TuiScreenState -> Array TuiInputEvent -> Ref -> Int -> Int -> Unit
+fn dispatchEventsRange st events count lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let ev = @array.get events lo
+    let handled =
+      match ev with
+        | TuiMouseClick _btn x y ->
+          invokePointerEvent st x y "click" (@int.toString x ++ "," ++ @int.toString y)
+        | TuiMouseRelease _btn x y ->
+          invokePointerEvent st x y "mouseup" (@int.toString x ++ "," ++ @int.toString y)
+        | TuiKey k ->
+          invokeKeyEvent st k
+        | TuiCtrl c ->
+          invokeKeyEvent st ("Ctrl+" ++ c)
+        | TuiUnknown _ -> false
+    if handled then
+      let _ = @ref.inc count
+      ()
+    else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = dispatchEventsRange st events count lo mid
+    dispatchEventsRange st events count mid hi
+
+fn tsDispatchAnsiInput : TuiScreenState -> String -> Int
+fn tsDispatchAnsiInput st raw =
+  let events = parseAnsiInput raw
+  let count = @ref.new 0
+  let _ = dispatchEventsRange st events count 0 (@array.len events)
+  @ref.get count
+
+fn tsAcquire : Unit -> TuiScreenState
+fn tsAcquire () =
+  let termCell : MutableArray VirtualTerm = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push termCell (createVirtualTerm 80 24)
+  let diffCell : MutableArray String = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push diffCell ""
+  TuiScreenState {
+    tsNextId = @ref.new 0,
+    tsFocusedId = @ref.new (-1),
+    tsWidth = @ref.new 80,
+    tsHeight = @ref.new 24,
+    tsTerm = termCell,
+    tsNodes = @mutableMap.new (),
+    tsParentOf = @mutableMap.new (),
+    tsRoots = @mutableArray.new (),
+    tsBounds = @mutableMap.new (),
+    tsHandlers = @mutableMap.new (),
+    tsLastDiff = diffCell,
+    tsLastUseTaffy = @ref.new 1
+  }
+
+fn tsRelease : TuiScreenState -> Unit
+fn tsRelease st =
+  let TuiScreenState { tsNextId = _, tsFocusedId = _, tsWidth = _, tsHeight = _, tsTerm, tsNodes, tsParentOf, tsRoots, tsBounds, tsHandlers, tsLastDiff, tsLastUseTaffy = _ } = st
+  let _ =
+    if @mutableArray.len tsTerm > 0 then
+      releaseVirtualTerm (@mutableArray.get tsTerm 0)
+    else ()
+  let _ = @mutableArray.clear tsTerm
+  let _ = @mutableMap.clear tsNodes
+  let _ = @mutableMap.clear tsParentOf
+  let _ = @mutableArray.clear tsRoots
+  let _ = @mutableMap.clear tsBounds
+  let ks = @mutableMap.keys tsHandlers
+  let _ = clearAllHandlerMapsRange tsHandlers ks 0 (@list.len ks)
+  let _ = @mutableMap.clear tsHandlers
+  @mutableArray.clear tsLastDiff
+
+pub scoped layer HeadlessTuiLayer : TuiScreen = {
+  acquire = tsAcquire (),
+  release = \st -> tsRelease st,
+  make = \st -> {
+    allocTuiNode = \_ -> tsAllocNode st,
+    applyTuiPatch = \p -> tsApplyPatch st p,
+    applyTuiBatch = \ps -> tsApplyBatchRange st ps 0 (@array.len ps),
+    measureTuiNode = \nid -> tsMeasureNode st nid,
+    registerTuiHandler = \nid evName cb -> tsRegisterHandler st nid evName cb,
+    clearTuiHandlers = \nid -> tsClearHandlers st nid,
+    flushTui = \useTaffy -> tsFlush st useTaffy,
+    getAnsiDiff = \_ -> tsGetAnsiDiff st,
+    getPlainText = \_ -> tsGetPlainText st,
+    setViewport = \w h -> tsSetViewport st w h,
+    dispatchAnsiInput = \raw -> tsDispatchAnsiInput st raw
+  }
+}
+
+pub layer TuiRendererLayer : @ui.RendererHost with { TuiScreen } = {
+  allocNodeId = \_ -> TuiScreen.allocTuiNode (),
+  applyPatch = \p -> TuiScreen.applyTuiPatch p,
+  applyBatch = \ps -> TuiScreen.applyTuiBatch ps,
+  measureNode = \nid -> TuiScreen.measureTuiNode nid,
+  registerHandler = \nid evName cb -> TuiScreen.registerTuiHandler nid evName cb,
+  clearHandlers = \nid -> TuiScreen.clearTuiHandlers nid,
+  flush = \_ -> TuiScreen.flushTui true
+}
+
+pub layer PureTuiRendererLayer : @ui.RendererHost with { TuiScreen } = {
+  allocNodeId = \_ -> TuiScreen.allocTuiNode (),
+  applyPatch = \p -> TuiScreen.applyTuiPatch p,
+  applyBatch = \ps -> TuiScreen.applyTuiBatch ps,
+  measureNode = \nid -> TuiScreen.measureTuiNode nid,
+  registerHandler = \nid evName cb -> TuiScreen.registerTuiHandler nid evName cb,
+  clearHandlers = \nid -> TuiScreen.clearTuiHandlers nid,
+  flush = \_ -> TuiScreen.flushTui false
+}

@@ -1,0 +1,490 @@
+-- Deterministic incremental frame video renderer driven by Signal Int (@ui_media)
+-- Zero foreign calls: fully Wasm-compatible.
+
+pub(all) record VideoRectSlot {
+  vrsId : Int,
+  vrsX : Int,
+  vrsY : Int,
+  vrsW : Int,
+  vrsH : Int,
+  vrsRgba : Int
+}
+
+pub(all) record VideoFrameResult {
+  vfrFrame : Int,
+  vfrWidth : Int,
+  vfrHeight : Int,
+  vfrDirtySlots : Int,
+  vfrDirtyPixels : Int,
+  vfrTotalPixels : Int,
+  vfrRgbaSlab : Slab Int,
+  vfrRgbaBuf : MutableBuffer,
+  vfrChecksum : Int
+}
+
+pub record VideoScene {
+  vsScope : @ui.ReactiveScope,
+  vsFrameSig : @ui.Signal Int,
+  vsPlan : @ui.TemplatePlan,
+  vsWidth : Int,
+  vsHeight : Int,
+  vsBgRgba : Int,
+  vsSlotsFn : Int -> Array VideoRectSlot,
+  vsPixels : MutableArray Int,
+  vsPrevSlots : MutableMap Int VideoRectSlot,
+  vsPrevOrder : MutableArray Int,
+  vsHasRendered : Ref,
+  vsDisposed : Ref,
+  vsDirtySlotsRef : Ref,
+  vsDirtyPixelsRef : Ref
+}
+
+fn hashMod : Unit -> Int
+fn hashMod () = 100000000000031
+
+fn sameVideoSlot : VideoRectSlot -> VideoRectSlot -> Bool
+fn sameVideoSlot a b =
+  let VideoRectSlot { vrsId = ai, vrsX = ax, vrsY = ay, vrsW = aw, vrsH = ah, vrsRgba = ac } = a
+  let VideoRectSlot { vrsId = bi, vrsX = bx, vrsY = by, vrsW = bw, vrsH = bh, vrsRgba = bc } = b
+  if ai != bi then false
+  else if ax != bx then false
+  else if ay != by then false
+  else if aw != bw then false
+  else if ah != bh then false
+  else ac == bc
+
+fn clipSlotBounds : VideoRectSlot -> Int -> Int -> (Int, Int, Int, Int)
+fn clipSlotBounds slot w h =
+  let VideoRectSlot { vrsId = _, vrsX, vrsY, vrsW, vrsH, vrsRgba = _ } = slot
+  if vrsW <= 0 then (0, 0, 0, 0)
+  else if vrsH <= 0 then (0, 0, 0, 0)
+  else
+    let x0 = @core.clampInt 0 w vrsX
+    let y0 = @core.clampInt 0 h vrsY
+    let x1 = @core.clampInt 0 w (vrsX + vrsW)
+    let y1 = @core.clampInt 0 h (vrsY + vrsH)
+    if x0 >= x1 then (0, 0, 0, 0)
+    else if y0 >= y1 then (0, 0, 0, 0)
+    else (x0, y0, x1, y1)
+
+fn slotsOverlap : VideoRectSlot -> VideoRectSlot -> Int -> Int -> Bool
+fn slotsOverlap a b w h =
+  let (ax0, ay0, ax1, ay1) = clipSlotBounds a w h
+  let (bx0, by0, bx1, by1) = clipSlotBounds b w h
+  if ax0 >= ax1 then false
+  else if bx0 >= bx1 then false
+  else if ax1 <= bx0 then false
+  else if bx1 <= ax0 then false
+  else if ay1 <= by0 then false
+  else if by1 <= ay0 then false
+  else true
+
+fn blendRgbaOver : Int -> Int -> Int
+fn blendRgbaOver src dst =
+  let @ui.ColorRgba { crR = sr, crG = sg, crB = sb, crA = sa } = @ui.unpackRgba src
+  if sa <= 0 then dst
+  else if sa >= 255 then src
+  else
+    let @ui.ColorRgba { crR = dr, crG = dg, crB = db, crA = da } = @ui.unpackRgba dst
+    if da <= 0 then src
+    else
+      let invSa = 255 - sa
+      let outA = @core.minInt 255 (sa + (da * invSa + 127) / 255)
+      if outA <= 0 then 0
+      else
+        let denom = outA * 255
+        let half = denom / 2
+        let r = @core.minInt 255 ((sr * sa * 255 + dr * da * invSa + half) / denom)
+        let g = @core.minInt 255 ((sg * sa * 255 + dg * da * invSa + half) / denom)
+        let b = @core.minInt 255 ((sb * sa * 255 + db * da * invSa + half) / denom)
+        @ui.packRgba (@ui.rgba r g b outA)
+
+fn fillArrayInitRange : MutableArray Int -> Int -> Int -> Int -> Unit
+fn fillArrayInitRange arr val lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.push arr val
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = fillArrayInitRange arr val lo mid
+    fillArrayInitRange arr val mid hi
+
+fn fillArraySetRange : MutableArray Int -> Int -> Int -> Int -> Unit
+fn fillArraySetRange arr val lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.set arr lo val
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = fillArraySetRange arr val lo mid
+    fillArraySetRange arr val mid hi
+
+fn fillRowDirectRange : MutableArray Int -> Int -> Int -> Int -> Int -> MutableSet Int -> Unit
+fn fillRowDirectRange pixels rowBase color lo hi dirtySet =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let idx = rowBase + lo
+    let _ = @mutableArray.set pixels idx color
+    @mutableSet.add dirtySet idx
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = fillRowDirectRange pixels rowBase color lo mid dirtySet
+    fillRowDirectRange pixels rowBase color mid hi dirtySet
+
+fn fillRectDirectRange : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> MutableSet Int -> Unit
+fn fillRectDirectRange pixels w color x0 x1 yLo yHi dirtySet =
+  if yLo >= yHi then ()
+  else if yHi - yLo == 1 then
+    fillRowDirectRange pixels (yLo * w) color x0 x1 dirtySet
+  else
+    let mid = yLo + (yHi - yLo) / 2
+    let _ = fillRectDirectRange pixels w color x0 x1 yLo mid dirtySet
+    fillRectDirectRange pixels w color x0 x1 mid yHi dirtySet
+
+fn fillRowBlendRange : MutableArray Int -> Int -> Int -> Int -> Int -> Bool -> MutableSet Int -> Unit
+fn fillRowBlendRange pixels rowBase color lo hi markDirty dirtySet =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let idx = rowBase + lo
+    let prev = @mutableArray.get pixels idx
+    let nextPx = blendRgbaOver color prev
+    let _ = @mutableArray.set pixels idx nextPx
+    if markDirty then @mutableSet.add dirtySet idx
+    else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = fillRowBlendRange pixels rowBase color lo mid markDirty dirtySet
+    fillRowBlendRange pixels rowBase color mid hi markDirty dirtySet
+
+fn fillRectBlendRange : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> Bool -> MutableSet Int -> Unit
+fn fillRectBlendRange pixels w color x0 x1 yLo yHi markDirty dirtySet =
+  if yLo >= yHi then ()
+  else if yHi - yLo == 1 then
+    fillRowBlendRange pixels (yLo * w) color x0 x1 markDirty dirtySet
+  else
+    let mid = yLo + (yHi - yLo) / 2
+    let _ = fillRectBlendRange pixels w color x0 x1 yLo mid markDirty dirtySet
+    fillRectBlendRange pixels w color x0 x1 mid yHi markDirty dirtySet
+
+fn paintSlotOnPixels : MutableArray Int -> Int -> Int -> VideoRectSlot -> Bool -> MutableSet Int -> Unit
+fn paintSlotOnPixels pixels w h slot markDirty dirtySet =
+  let (x0, y0, x1, y1) = clipSlotBounds slot w h
+  if x0 >= x1 then ()
+  else if y0 >= y1 then ()
+  else
+    let VideoRectSlot { vrsId = _, vrsX = _, vrsY = _, vrsW = _, vrsH = _, vrsRgba } = slot
+    fillRectBlendRange pixels w vrsRgba x0 x1 y0 y1 markDirty dirtySet
+
+fn paintAllSlotsRange : MutableArray Int -> Int -> Int -> Array VideoRectSlot -> MutableSet Int -> Int -> Int -> Unit
+fn paintAllSlotsRange pixels w h slots dirtySet lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    paintSlotOnPixels pixels w h (@array.get slots lo) false dirtySet
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = paintAllSlotsRange pixels w h slots dirtySet lo mid
+    paintAllSlotsRange pixels w h slots dirtySet mid hi
+
+fn populateNextSlotsRange : Array VideoRectSlot -> MutableMap Int VideoRectSlot -> MutableArray Int -> MutableSet Int -> Int -> Int -> Unit
+fn populateNextSlotsRange slots nextMap nextOrder seenIds lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let slot = @array.get slots lo
+    let VideoRectSlot { vrsId, vrsX = _, vrsY = _, vrsW = _, vrsH = _, vrsRgba = _ } = slot
+    let _ = @mutableMap.set nextMap vrsId slot
+    if @mutableSet.has seenIds vrsId then ()
+    else
+      let _ = @mutableSet.add seenIds vrsId
+      @mutableArray.push nextOrder vrsId
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = populateNextSlotsRange slots nextMap nextOrder seenIds lo mid
+    populateNextSlotsRange slots nextMap nextOrder seenIds mid hi
+
+fn collectRemovedOrChangedRange :
+  MutableMap Int VideoRectSlot -> MutableArray Int -> MutableMap Int VideoRectSlot ->
+  MutableSet Int -> MutableArray VideoRectSlot -> MutableArray VideoRectSlot -> Int -> Int -> Unit
+fn collectRemovedOrChangedRange prevMap prevOrder nextMap dirtyIds erasedRects dirtyRects lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let sid = @mutableArray.get prevOrder lo
+    match @mutableMap.getOpt prevMap sid with
+      | None -> ()
+      | Some prevSlot ->
+        match @mutableMap.getOpt nextMap sid with
+          | None ->
+            let _ = @mutableSet.add dirtyIds sid
+            let _ = @mutableArray.push erasedRects prevSlot
+            @mutableArray.push dirtyRects prevSlot
+          | Some nextSlot ->
+            if sameVideoSlot prevSlot nextSlot then ()
+            else
+              let _ = @mutableSet.add dirtyIds sid
+              let _ = @mutableArray.push erasedRects prevSlot
+              let _ = @mutableArray.push dirtyRects prevSlot
+              @mutableArray.push dirtyRects nextSlot
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = collectRemovedOrChangedRange prevMap prevOrder nextMap dirtyIds erasedRects dirtyRects lo mid
+    collectRemovedOrChangedRange prevMap prevOrder nextMap dirtyIds erasedRects dirtyRects mid hi
+
+fn collectAddedRange :
+  MutableMap Int VideoRectSlot -> MutableArray Int -> MutableMap Int VideoRectSlot ->
+  MutableSet Int -> MutableArray VideoRectSlot -> Int -> Int -> Unit
+fn collectAddedRange prevMap nextOrder nextMap dirtyIds dirtyRects lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let sid = @mutableArray.get nextOrder lo
+    if @mutableMap.has prevMap sid then ()
+    else
+      match @mutableMap.getOpt nextMap sid with
+        | Some nextSlot ->
+          let _ = @mutableSet.add dirtyIds sid
+          @mutableArray.push dirtyRects nextSlot
+        | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = collectAddedRange prevMap nextOrder nextMap dirtyIds dirtyRects lo mid
+    collectAddedRange prevMap nextOrder nextMap dirtyIds dirtyRects mid hi
+
+fn eraseRectsRange : MutableArray Int -> Int -> Int -> Int -> MutableArray VideoRectSlot -> MutableSet Int -> Int -> Int -> Unit
+fn eraseRectsRange pixels w h bgRgba erasedRects dirtyPixelSet lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let slot = @mutableArray.get erasedRects lo
+    let (x0, y0, x1, y1) = clipSlotBounds slot w h
+    if x0 >= x1 then ()
+    else if y0 >= y1 then ()
+    else fillRectDirectRange pixels w bgRgba x0 x1 y0 y1 dirtyPixelSet
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = eraseRectsRange pixels w h bgRgba erasedRects dirtyPixelSet lo mid
+    eraseRectsRange pixels w h bgRgba erasedRects dirtyPixelSet mid hi
+
+fn overlapsAnyRange : VideoRectSlot -> MutableArray VideoRectSlot -> Int -> Int -> Int -> Int -> Bool
+fn overlapsAnyRange slot rects w h lo hi =
+  if lo >= hi then false
+  else if hi - lo == 1 then
+    slotsOverlap slot (@mutableArray.get rects lo) w h
+  else
+    let mid = lo + (hi - lo) / 2
+    if overlapsAnyRange slot rects w h lo mid then true
+    else overlapsAnyRange slot rects w h mid hi
+
+fn repaintDirtySlotsRange :
+  MutableArray Int -> Int -> Int -> Array VideoRectSlot -> MutableSet Int ->
+  MutableArray VideoRectSlot -> MutableSet Int -> Int -> Int -> Unit
+fn repaintDirtySlotsRange pixels w h nextSlots dirtyIds erasedRects dirtyPixelSet lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let slot = @array.get nextSlots lo
+    let VideoRectSlot { vrsId, vrsX = _, vrsY = _, vrsW = _, vrsH = _, vrsRgba = _ } = slot
+    let isDirty = @mutableSet.has dirtyIds vrsId
+    let touchesErased =
+      if isDirty then false
+      else overlapsAnyRange slot erasedRects w h 0 (@mutableArray.len erasedRects)
+    if isDirty then
+      paintSlotOnPixels pixels w h slot true dirtyPixelSet
+    else if touchesErased then
+      paintSlotOnPixels pixels w h slot true dirtyPixelSet
+    else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = repaintDirtySlotsRange pixels w h nextSlots dirtyIds erasedRects dirtyPixelSet lo mid
+    repaintDirtySlotsRange pixels w h nextSlots dirtyIds erasedRects dirtyPixelSet mid hi
+
+fn copyOrderRange : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit
+fn copyOrderRange src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.push dst (@mutableArray.get src lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyOrderRange src dst lo mid
+    copyOrderRange src dst mid hi
+
+fn copyMapEntriesRange : MutableMap Int VideoRectSlot -> MutableArray Int -> MutableMap Int VideoRectSlot -> Int -> Int -> Unit
+fn copyMapEntriesRange src order dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let k = @mutableArray.get order lo
+    match @mutableMap.getOpt src k with
+      | Some v -> @mutableMap.set dst k v
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyMapEntriesRange src order dst lo mid
+    copyMapEntriesRange src order dst mid hi
+
+fn encodePixelsToBufRange : MutableArray Int -> MutableBuffer -> Int -> Int -> Unit
+fn encodePixelsToBufRange pixels buf lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let @ui.ColorRgba { crR, crG, crB, crA } = @ui.unpackRgba (@mutableArray.get pixels lo)
+    let _ = @mutableBuffer.pushByte buf crR
+    let _ = @mutableBuffer.pushByte buf crG
+    let _ = @mutableBuffer.pushByte buf crB
+    @mutableBuffer.pushByte buf crA
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = encodePixelsToBufRange pixels buf lo mid
+    encodePixelsToBufRange pixels buf mid hi
+
+fn hashPixelsRange : MutableArray Int -> Int -> Int -> Int
+fn hashPixelsRange pixels lo hi =
+  if lo >= hi then 0
+  else if hi - lo == 1 then
+    let m = hashMod ()
+    let px = @mutableArray.get pixels lo
+    let pxPart = ((px % m) * 257) % m
+    let idxPart = (((lo + 1) % m) * 131) % m
+    (pxPart + idxPart + 1) % m
+  else
+    let m = hashMod ()
+    let mid = lo + (hi - lo) / 2
+    let lh = hashPixelsRange pixels lo mid
+    let rh = hashPixelsRange pixels mid hi
+    (((lh * 65537) % m) + ((rh * 257) % m) + 17) % m
+
+fn computeFrameChecksum : MutableArray Int -> Int -> Int -> Int
+fn computeFrameChecksum pixels w h =
+  let m = hashMod ()
+  let body = hashPixelsRange pixels 0 (w * h)
+  let dims = ((w % m) * 1009 + (h % m) * 17) % m
+  (((body * 257) % m) + dims + 31) % m
+
+pub fn createVideoScene : Int -> Int -> Int -> (Int -> Array VideoRectSlot) -> VideoScene
+pub fn createVideoScene width height bgRgba slotsForFrame =
+  let safeW = @core.maxInt 1 width
+  let safeH = @core.maxInt 1 height
+  let total = safeW * safeH
+  let scope = @ui.createScope ()
+  let frameSig = @ui.createSignal scope 0
+  let rootStyle =
+    @ui.defaultStyle ()
+      |> @ui.withWidthPx safeW
+      |> @ui.withHeightPx safeH
+      |> @ui.withBg (@ui.unpackRgba bgRgba)
+  let rootNode = @ui.nodeWithStyle rootStyle (@ui.uiCanvas safeW safeH)
+  let bindings = @array.fromList [
+    @ui.BindIntSignal (@array.empty ()) "data-frame" (@ui.readOnly frameSig)
+  ]
+  let plan = @ui.templateWithBindings rootNode bindings
+  let pixels : MutableArray Int = @mutableArray.withCapacity total
+  let _ = fillArrayInitRange pixels bgRgba 0 total
+  VideoScene {
+    vsScope = scope,
+    vsFrameSig = frameSig,
+    vsPlan = plan,
+    vsWidth = safeW,
+    vsHeight = safeH,
+    vsBgRgba = bgRgba,
+    vsSlotsFn = slotsForFrame,
+    vsPixels = pixels,
+    vsPrevSlots = @mutableMap.new (),
+    vsPrevOrder = @mutableArray.new (),
+    vsHasRendered = @ref.new 0,
+    vsDisposed = @ref.new 0,
+    vsDirtySlotsRef = @ref.new 0,
+    vsDirtyPixelsRef = @ref.new 0
+  }
+
+pub fn videoFrameSignal : VideoScene -> @ui.ReadSignal Int
+pub fn videoFrameSignal scene =
+  let VideoScene { vsScope = _, vsFrameSig, vsPlan = _, vsWidth = _, vsHeight = _, vsBgRgba = _, vsSlotsFn = _, vsPixels = _, vsPrevSlots = _, vsPrevOrder = _, vsHasRendered = _, vsDisposed = _, vsDirtySlotsRef = _, vsDirtyPixelsRef = _ } = scene
+  @ui.readOnly vsFrameSig
+
+pub fn disposeVideoScene : VideoScene -> Unit
+pub fn disposeVideoScene scene =
+  let VideoScene { vsScope, vsFrameSig = _, vsPlan = _, vsWidth = _, vsHeight = _, vsBgRgba = _, vsSlotsFn = _, vsPixels, vsPrevSlots, vsPrevOrder, vsHasRendered = _, vsDisposed, vsDirtySlotsRef = _, vsDirtyPixelsRef = _ } = scene
+  if @ref.get vsDisposed != 0 then ()
+  else
+    let _ = @ref.set vsDisposed 1
+    let _ = @ui.disposeScope vsScope
+    let _ = @mutableArray.clear vsPixels
+    let _ = @mutableMap.clear vsPrevSlots
+    @mutableArray.clear vsPrevOrder
+
+pub fn stepVideoFrame : VideoScene -> Int -> VideoFrameResult
+pub fn stepVideoFrame scene frame =
+  let VideoScene { vsScope = _, vsFrameSig, vsPlan = _, vsWidth, vsHeight, vsBgRgba, vsSlotsFn, vsPixels, vsPrevSlots, vsPrevOrder, vsHasRendered, vsDisposed, vsDirtySlotsRef, vsDirtyPixelsRef } = scene
+  let totalPixels = vsWidth * vsHeight
+  if @ref.get vsDisposed != 0 then
+    VideoFrameResult {
+      vfrFrame = frame,
+      vfrWidth = vsWidth,
+      vfrHeight = vsHeight,
+      vfrDirtySlots = 0,
+      vfrDirtyPixels = 0,
+      vfrTotalPixels = 0,
+      vfrRgbaSlab = @slab.fromList [],
+      vfrRgbaBuf = @mutableBuffer.new (),
+      vfrChecksum = 0
+    }
+  else
+    let _ = @ui.set vsFrameSig frame
+    let nextSlots = vsSlotsFn frame
+    let nNext = @array.len nextSlots
+    let nextMap : MutableMap Int VideoRectSlot = @mutableMap.new ()
+    let nextOrder : MutableArray Int = @mutableArray.new ()
+    let seenIds : MutableSet Int = @mutableSet.new ()
+    let _ = populateNextSlotsRange nextSlots nextMap nextOrder seenIds 0 nNext
+    let _ = @mutableSet.clear seenIds
+    let (dirtySlots, dirtyPixels) =
+      if @ref.get vsHasRendered == 0 then
+        let _ = @ref.set vsHasRendered 1
+        let _ = fillArraySetRange vsPixels vsBgRgba 0 totalPixels
+        let dummyDirty : MutableSet Int = @mutableSet.new ()
+        let _ = paintAllSlotsRange vsPixels vsWidth vsHeight nextSlots dummyDirty 0 nNext
+        let _ = @mutableSet.clear dummyDirty
+        (@mutableArray.len nextOrder, totalPixels)
+      else
+        let dirtyIds : MutableSet Int = @mutableSet.new ()
+        let erasedRects : MutableArray VideoRectSlot = @mutableArray.new ()
+        let dirtyRects : MutableArray VideoRectSlot = @mutableArray.new ()
+        let _ = collectRemovedOrChangedRange vsPrevSlots vsPrevOrder nextMap dirtyIds erasedRects dirtyRects 0 (@mutableArray.len vsPrevOrder)
+        let _ = collectAddedRange vsPrevSlots nextOrder nextMap dirtyIds dirtyRects 0 (@mutableArray.len nextOrder)
+        let nDirtySlots = @mutableSet.len dirtyIds
+        let nDirtyPixels =
+          if nDirtySlots == 0 then 0
+          else
+            let dirtyPixelSet : MutableSet Int = @mutableSet.new ()
+            let _ = eraseRectsRange vsPixels vsWidth vsHeight vsBgRgba erasedRects dirtyPixelSet 0 (@mutableArray.len erasedRects)
+            let _ = repaintDirtySlotsRange vsPixels vsWidth vsHeight nextSlots dirtyIds dirtyRects dirtyPixelSet 0 nNext
+            let count = @mutableSet.len dirtyPixelSet
+            let _ = @mutableSet.clear dirtyPixelSet
+            count
+        let _ = @mutableArray.clear erasedRects
+        let _ = @mutableArray.clear dirtyRects
+        let _ = @mutableSet.clear dirtyIds
+        (nDirtySlots, nDirtyPixels)
+    let _ = @mutableMap.clear vsPrevSlots
+    let _ = @mutableArray.clear vsPrevOrder
+    let _ = copyOrderRange nextOrder vsPrevOrder 0 (@mutableArray.len nextOrder)
+    let _ = copyMapEntriesRange nextMap nextOrder vsPrevSlots 0 (@mutableArray.len nextOrder)
+    let _ = @mutableMap.clear nextMap
+    let _ = @mutableArray.clear nextOrder
+    let _ = @ref.set vsDirtySlotsRef dirtySlots
+    let _ = @ref.set vsDirtyPixelsRef dirtyPixels
+    let rgbaSlab = @slab.fromList (@mutableArray.toList vsPixels)
+    let rgbaBuf = @mutableBuffer.withCapacity (totalPixels * 4)
+    let _ = encodePixelsToBufRange vsPixels rgbaBuf 0 totalPixels
+    let checksum = computeFrameChecksum vsPixels vsWidth vsHeight
+    VideoFrameResult {
+      vfrFrame = frame,
+      vfrWidth = vsWidth,
+      vfrHeight = vsHeight,
+      vfrDirtySlots = dirtySlots,
+      vfrDirtyPixels = dirtyPixels,
+      vfrTotalPixels = totalPixels,
+      vfrRgbaSlab = rgbaSlab,
+      vfrRgbaBuf = rgbaBuf,
+      vfrChecksum = checksum
+    }
+
+pub fn withVideoScene : Int -> Int -> Int -> (Int -> Array VideoRectSlot) -> (VideoScene -> a) -> a
+pub fn withVideoScene width height bgRgba slotsForFrame body =
+  @scope.acquireRelease
+    (\() -> createVideoScene width height bgRgba slotsForFrame)
+    (\scene -> disposeVideoScene scene)
+    body
