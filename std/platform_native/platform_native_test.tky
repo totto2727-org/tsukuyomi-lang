@@ -180,16 +180,162 @@ test "fileKv helpers persist special-char keys and clean up temp dir" =
   let _ = @test.assertEq key0 specialKey
   @test.assertTrue (not hasAfter)
 
-test "NativeHttpClient raises Unsupported" =
-  let res =
-    (@platform.HttpClient.send (@platform.httpGet "https://example.com") |> (\_ -> "ok"))
+test "parseHttpResponse handles HTTP/1.1, HTTP/2 without reason phrase, redirects, 404, and malformed responses" =
+  let raw1 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test: val:1\r\n\r\n{\"name\":\"pikachu\"}"
+  let _ =
+    match @platform_native.parseHttpResponse raw1 with
+      | Ok resp ->
+        let @platform.HttpResponse { headers, body, status } = resp
+        let _ = @test.assertEq status 200
+        let _ = @test.assertEq body "{\"name\":\"pikachu\"}"
+        let _ = @test.assertEq (@map.getOr headers "content-type" "") "application/json"
+        @test.assertEq (@map.getOr headers "x-test" "") "val:1"
+      | Err _ -> @test.assertTrue false
+  let rawH2 = "HTTP/2 200 \r\ncontent-type: application/json; charset=utf-8\r\ncache-control: public, max-age=86400\r\n\r\n{\"id\":25,\"name\":\"pikachu\"}"
+  let _ =
+    match @platform_native.parseHttpResponse rawH2 with
+      | Ok resp ->
+        let @platform.HttpResponse { headers, body, status } = resp
+        let _ = @test.assertEq status 200
+        let _ = @test.assertTrue (@str.contains body "pikachu")
+        @test.assertEq (@map.getOr headers "cache-control" "") "public, max-age=86400"
+      | Err _ -> @test.assertTrue false
+  let rawRedir = "HTTP/2 301 \r\nlocation: https://pokeapi.co/api/v2/pokemon/25\r\n\r\nHTTP/2 200 \r\ncontent-type: text/plain\r\n\r\nfinal-body"
+  let _ =
+    match @platform_native.parseHttpResponse rawRedir with
+      | Ok resp ->
+        let @platform.HttpResponse { headers, body, status } = resp
+        let _ = @test.assertEq status 200
+        let _ = @test.assertEq body "final-body"
+        @test.assertEq (@map.getOr headers "content-type" "") "text/plain"
+      | Err _ -> @test.assertTrue false
+  let raw404 = "HTTP/1.1 404 Not Found\nContent-Type: text/plain\n\nline1\nline2"
+  let _ =
+    match @platform_native.parseHttpResponse raw404 with
+      | Ok resp ->
+        let @platform.HttpResponse { headers, body, status } = resp
+        let _ = @test.assertEq status 404
+        let _ = @test.assertEq body "line1\nline2"
+        @test.assertEq (@map.getOr headers "content-type" "") "text/plain"
+      | Err _ -> @test.assertTrue false
+  let bad = @platform_native.parseHttpResponse "not-an-http-response"
+  match bad with
+    | Err _ -> ()
+    | Ok _ -> @test.assertTrue false
+
+test "NativeHttpClient validates URLs, surfaces connection failures, and supports env-gated live HTTPS" =
+  let badUrlKind =
+    (@platform.HttpClient.send (@platform.httpGet "not-a-url") |> (\_ -> "ok"))
       |> Effect.provide @platform_native.NativeHttpClient
       |> catch
         | @platform.HttpError { kind, status, message = _m } ->
           match kind with
-            | @platform.HttpUnsupported -> "unsupported:" ++ @int.toString status
+            | @platform.InvalidUrl -> "invalid_url:" ++ @int.toString status
             | _ -> "other"
-  @test.assertEq res "unsupported:0"
+  let _ = @test.assertEq badUrlKind "invalid_url:0"
+  let connKind =
+    (@platform.HttpClient.send (@platform.httpGet "http://127.0.0.1:1/unreachable") |> (\_ -> "ok"))
+      |> Effect.provide @platform_native.NativeHttpClient
+      |> catch
+        | @platform.HttpError { kind, status, message = _m } ->
+          match kind with
+            | @platform.ConnectionFailed -> "conn_failed:" ++ @int.toString status
+            | @platform.Timeout -> "conn_failed:" ++ @int.toString status
+            | _ -> "other"
+  let _ = @test.assertEq connKind "conn_failed:0"
+  let liveFlag = @env.getOr "TKY_LIVE_HTTP_TEST" ""
+  if liveFlag == "1" then
+    let resp =
+      @platform.HttpClient.send (@platform.httpGet "https://pokeapi.co/api/v2/pokemon/25")
+        |> Effect.provide @platform_native.NativeHttpClient
+        |> catch
+          | @platform.HttpError { kind = _k, status = _s, message = _m } ->
+            @platform.HttpResponse { headers = @map.empty (), body = "", status = -1 }
+    let @platform.HttpResponse { headers = _h, body, status } = resp
+    let _ = @test.assertEq status 200
+    @test.assertTrue (@str.contains body "pikachu")
+  else
+    ()
+
+test "MemoryClipboard stores, reads, and overwrites clipboard text" =
+  let (initial, first, second) =
+    (
+      let a =
+        @platform.Clipboard.getText ()
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> "err"
+      let _ =
+        @platform.Clipboard.setText "hello-clip"
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ()
+      let b =
+        @platform.Clipboard.getText ()
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> "err"
+      let _ =
+        @platform.Clipboard.setText "updated"
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ()
+      let c =
+        @platform.Clipboard.getText ()
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> "err"
+      (a, b, c)
+    )
+      |> Effect.provide @platform_native.MemoryClipboard
+  let _ = @test.assertEq initial ""
+  let _ = @test.assertEq first "hello-clip"
+  @test.assertEq second "updated"
+
+test "resolveAppDirs and NativeAppDirs resolve macOS defaults, XDG overrides, and reject invalid names" =
+  let _ =
+    match @platform_native.resolveAppDirs "/Users/alice" "" "" "" "pokedex" with
+      | Ok triple ->
+        let (cfg, data, cache) = triple
+        let _ = @test.assertEq cfg "/Users/alice/Library/Application Support/pokedex"
+        let _ = @test.assertEq data "/Users/alice/Library/Application Support/pokedex"
+        @test.assertEq cache "/Users/alice/Library/Caches/pokedex"
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @platform_native.resolveAppDirs "/Users/alice" "/x/cfg" "/x/data" "/x/cache" "pokedex" with
+      | Ok triple ->
+        let (cfg, data, cache) = triple
+        let _ = @test.assertEq cfg "/x/cfg/pokedex"
+        let _ = @test.assertEq data "/x/data/pokedex"
+        @test.assertEq cache "/x/cache/pokedex"
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @platform_native.resolveAppDirs "/Users/alice" "" "" "" "" with
+      | Ok triple ->
+        let (cfg, _data, cache) = triple
+        let _ = @test.assertEq cfg "/Users/alice/Library/Application Support"
+        @test.assertEq cache "/Users/alice/Library/Caches"
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @platform_native.resolveAppDirs "/Users/alice" "" "" "" "../escape" with
+      | Err _ -> ()
+      | Ok _ -> @test.assertTrue false
+  let _ =
+    match @platform_native.resolveAppDirs "/Users/alice" "" "" "" "a/b" with
+      | Err _ -> ()
+      | Ok _ -> @test.assertTrue false
+  let _ =
+    match @platform_native.resolveAppDirs "" "" "" "" "app" with
+      | Err _ -> ()
+      | Ok _ -> @test.assertTrue false
+  let liveDirs =
+    (
+      let cfg =
+        @platform.AppDirs.configDir "tky-test"
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ""
+      let data =
+        @platform.AppDirs.dataDir "tky-test"
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ""
+      let cache =
+        @platform.AppDirs.cacheDir "tky-test"
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ""
+      (cfg, data, cache)
+    )
+      |> Effect.provide @platform_native.NativeAppDirs
+  let (liveCfg, liveData, liveCache) = liveDirs
+  let _ = @test.assertTrue (@str.endsWith liveCfg "tky-test")
+  let _ = @test.assertTrue (@str.endsWith liveData "tky-test")
+  @test.assertTrue (@str.endsWith liveCache "tky-test")
 
 test "MockHttpClient routes and MockHttpRegistry custom overrides" =
   let (hStatus, hBody, eStatus, eBody, nStatus, fKind, dBody) =
@@ -250,7 +396,7 @@ test "MockHttpClient routes and MockHttpRegistry custom overrides" =
 test "nativeLayer composes all platform capabilities" =
   let dir = "/tmp/tky-platform-native-layer-" ++ @int.toString (@clock.nowMs ())
   let file = @platform.pathJoin dir "data.txt"
-  let (fsVal, cmdOut, kvVal, httpBody) =
+  let (fsVal, cmdOut, kvVal, httpBody, clipVal) =
     (
       let _ =
         @platform.FileSystem.mkdirAll dir
@@ -288,7 +434,13 @@ test "nativeLayer composes all platform capabilities" =
             | @platform.HttpError { kind = _k, status = _s, message = _m } ->
               @platform.HttpResponse { headers = @map.empty (), body = "", status = -1 }
       let @platform.HttpResponse { headers = _rh, body, status = _rs } = resp
-      (rd, stdout, kv, body)
+      let _ =
+        @platform.Clipboard.setText "clip-ok"
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ()
+      let clip =
+        @platform.Clipboard.getText ()
+          |> catch | @platform.PlatformError { kind = _k, message = _m } -> ""
+      (rd, stdout, kv, body, clip)
     )
       |> Effect.provide (@platform_native.nativeLayer ())
   let _ = @test.assertEq fsVal "layer-ok"
@@ -297,4 +449,5 @@ test "nativeLayer composes all platform capabilities" =
     match kvVal with
       | Some v -> @test.assertEq v "kv-ok"
       | None -> @test.assertTrue false
-  @test.assertEq httpBody "ok"
+  let _ = @test.assertEq httpBody "ok"
+  @test.assertEq clipVal "clip-ok"
