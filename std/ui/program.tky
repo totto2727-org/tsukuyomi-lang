@@ -1,0 +1,161 @@
+-- MVU Program, Command, Query, Subscription, and @scope.acquireRelease runner (@ui)
+
+pub(all) type Command msg =
+  | CmdNone
+  | CmdMsg msg
+  | CmdBatch (Array (Command msg))
+  | CmdEffect (Unit -> Option msg)
+
+pub(all) type QueryState a =
+  | QueryIdle
+  | QueryLoading
+  | QuerySuccess a
+  | QueryError String
+
+pub(all) type Query a =
+  | Query String (Unit -> Result a String)
+
+pub fn runQuery : Query a -> QueryState a
+pub fn runQuery q =
+  match q with
+    | Query _ fetcher ->
+      let res = fetcher ()
+      match res with
+        | Ok v -> QuerySuccess v
+        | Err msg -> QueryError msg
+
+pub(all) type Subscription msg =
+  | SubNone
+  | SubCustom String ((msg -> Unit) -> (Unit -> Unit))
+  | SubBatch (Array (Subscription msg))
+
+pub(all) type Program model msg =
+  | Program (Unit -> (model, Command msg)) (msg -> model -> (model, Command msg)) (ReactiveScope -> ReadSignal model -> (msg -> Unit) -> TemplatePlan) (model -> Subscription msg)
+
+pub(all) type MountedApp model msg =
+  | MountedApp ReactiveScope (Signal model) (msg -> Unit) MountHandle (MutableArray (Unit -> Unit)) (MutableArray (msg -> Unit))
+
+pub fn makeProgram : (Unit -> (model, Command msg)) -> (msg -> model -> (model, Command msg)) -> (ReactiveScope -> ReadSignal model -> (msg -> Unit) -> TemplatePlan) -> (model -> Subscription msg) -> Program model msg
+pub fn makeProgram initFn updateFn viewFn subFn =
+  Program initFn updateFn viewFn subFn
+
+pub fn dispatchMsg : MountedApp model msg -> msg -> Unit
+pub fn dispatchMsg app msg =
+  match app with
+    | MountedApp _ _ dispatch _ _ _ -> dispatch msg
+
+pub fn currentModel : MountedApp model msg -> model
+pub fn currentModel app =
+  match app with
+    | MountedApp _ modelSig _ _ _ _ -> peek modelSig
+
+pub fn mountedHandle : MountedApp model msg -> MountHandle
+pub fn mountedHandle app =
+  match app with
+    | MountedApp _ _ _ mh _ _ -> mh
+
+fn runCmdBatchRange : (msg -> Unit) -> Array (Command msg) -> Int -> Int -> Unit
+fn runCmdBatchRange dispatch cmds lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    runCommand dispatch (@array.get cmds lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = runCmdBatchRange dispatch cmds lo mid
+    runCmdBatchRange dispatch cmds mid hi
+
+fn runCommand : (msg -> Unit) -> Command msg -> Unit
+fn runCommand dispatch cmd =
+  match cmd with
+    | CmdNone -> ()
+    | CmdMsg m -> dispatch m
+    | CmdBatch cmds -> runCmdBatchRange dispatch cmds 0 (@array.len cmds)
+    | CmdEffect effFn ->
+      match effFn () with
+        | Some m -> dispatch m
+        | None -> ()
+
+fn runCleanupsReverse : MutableArray (Unit -> Unit) -> Int -> Int -> Unit
+fn runCleanupsReverse cleanups lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let f = @mutableArray.get cleanups lo
+    f ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = runCleanupsReverse cleanups mid hi
+    runCleanupsReverse cleanups lo mid
+
+fn clearSubCleanups : MutableArray (Unit -> Unit) -> Unit
+fn clearSubCleanups cleanups =
+  let n = @mutableArray.len cleanups
+  if n == 0 then ()
+  else
+    let _ = runCleanupsReverse cleanups 0 n
+    @mutableArray.clear cleanups
+
+fn installSubBatchRange : Array (Subscription msg) -> (msg -> Unit) -> MutableArray (Unit -> Unit) -> Int -> Int -> Unit
+fn installSubBatchRange subs dispatch cleanups lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    installSubscription (@array.get subs lo) dispatch cleanups
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = installSubBatchRange subs dispatch cleanups lo mid
+    installSubBatchRange subs dispatch cleanups mid hi
+
+fn installSubscription : Subscription msg -> (msg -> Unit) -> MutableArray (Unit -> Unit) -> Unit
+fn installSubscription sub dispatch cleanups =
+  match sub with
+    | SubNone -> ()
+    | SubCustom _ installer ->
+      let cleanup = installer dispatch
+      @mutableArray.push cleanups cleanup
+    | SubBatch subs -> installSubBatchRange subs dispatch cleanups 0 (@array.len subs)
+
+fn dispatchStep :
+  Signal model -> (msg -> model -> (model, Command msg)) -> (model -> Subscription msg) ->
+  MutableArray (Unit -> Unit) -> MutableArray (msg -> Unit) -> Ref -> msg -> Unit
+fn dispatchStep modelSig updateFn subFn subCleanups dispatchCell aliveRef msg =
+  if @ref.get aliveRef == 0 then ()
+  else
+    let prev = peek modelSig
+    let (nextModel, cmd) = updateFn msg prev
+    let _ = set modelSig nextModel
+    let _ = clearSubCleanups subCleanups
+    let _ =
+      if @mutableArray.len dispatchCell > 0 then
+        let d = @mutableArray.get dispatchCell 0
+        let _ = installSubscription (subFn nextModel) d subCleanups
+        runCommand d cmd
+      else ()
+    ()
+
+pub fn withMountedProgram : Program model msg -> (MountedApp model msg -> a) -> a ! Never with { RendererHost }
+pub fn withMountedProgram prog body =
+  match prog with
+    | Program initFn updateFn viewFn subFn ->
+      let aliveRef = @ref.new 1
+      @scope.acquireRelease
+        (\() ->
+          let scope = createScope ()
+          let (initModel, initCmd) = initFn ()
+          let modelSig = createSignal scope initModel
+          let subCleanups : MutableArray (Unit -> Unit) = @mutableArray.new ()
+          let dispatchCell : MutableArray (msg -> Unit) = @mutableArray.new ()
+          let dispatch = \m -> dispatchStep modelSig updateFn subFn subCleanups dispatchCell aliveRef m
+          let _ = @mutableArray.push dispatchCell dispatch
+          let plan = viewFn scope (readOnly modelSig) dispatch
+          let mh = mountTemplate scope plan
+          let _ = installSubscription (subFn initModel) dispatch subCleanups
+          let _ = runCommand dispatch initCmd
+          MountedApp scope modelSig dispatch mh subCleanups dispatchCell)
+        (\app ->
+          match app with
+            | MountedApp scope _ _ mh subCleanups dispatchCell ->
+              let _ = @ref.set aliveRef 0
+              let _ = clearSubCleanups subCleanups
+              let _ = @mutableArray.clear dispatchCell
+              let _ = unmountHandle mh
+              disposeScope scope)
+        body

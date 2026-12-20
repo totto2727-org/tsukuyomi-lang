@@ -1,0 +1,515 @@
+-- DesktopBridge capability, macOS/Linux scoped layers, and RendererHost adapter (@ui_desktop)
+-- Exact capability budget (1): DesktopBridge
+
+pub(all) type DesktopPlatform =
+  | PlatformMacOs
+  | PlatformLinux
+
+pub(all) type DesktopCommand =
+  | DeskMacOs AppKitCommand
+  | DeskLinux LinuxCommand
+
+pub capability DesktopBridge {
+  platform : Unit -> DesktopPlatform ! Never,
+  allocDesktopNode : Unit -> Int ! Never,
+  applyDesktopPatch : @ui.RenderPatch -> Unit ! Never,
+  applyDesktopBatch : Array @ui.RenderPatch -> Unit ! Never,
+  measureDesktopNode : Int -> @ui.LayoutRect ! Never,
+  registerDesktopHandler : Int -> String -> (String -> Unit) -> Unit ! Never,
+  clearDesktopHandlers : Int -> Unit ! Never,
+  flushDesktop : Unit -> Unit ! Never,
+  drainCommands : Unit -> Array DesktopCommand ! Never,
+  commandLog : Unit -> Array String ! Never,
+  setViewport : Int -> Int -> Unit ! Never
+}
+
+pub record DesktopHostState {
+  dkhPlatform : DesktopPlatform,
+  dkhNextId : Ref,
+  dkhViewportW : Ref,
+  dkhViewportH : Ref,
+  dkhFlushSeq : Ref,
+  dkhTags : MutableMap Int String,
+  dkhTexts : MutableMap Int String,
+  dkhStyles : MutableMap Int @ui.LayoutStyle,
+  dkhProps : MutableMap Int (MutableMap String String),
+  dkhChildren : MutableMap Int (MutableArray Int),
+  dkhParents : MutableMap Int Int,
+  dkhBounds : MutableMap Int @ui.LayoutRect,
+  dkhHandlers : MutableMap Int (MutableMap String (String -> Unit)),
+  dkhCommands : MutableArray DesktopCommand,
+  dkhLog : MutableArray String
+}
+
+fn formatDesktopCommand : DesktopCommand -> String
+fn formatDesktopCommand cmd =
+  match cmd with
+    | DeskMacOs ak -> formatAppKitCommand ak
+    | DeskLinux ln -> formatLinuxCommand ln
+
+fn emitDesktopCommand : DesktopHostState -> DesktopCommand -> Unit
+fn emitDesktopCommand st cmd =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands, dkhLog } = st
+  let _ = @mutableArray.push dkhCommands cmd
+  @mutableArray.push dkhLog (formatDesktopCommand cmd)
+
+fn clearHandlerInnerMaps : MutableMap Int (MutableMap String (String -> Unit)) -> List Int -> Int -> Int -> Unit
+fn clearHandlerInnerMaps m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    match @mutableMap.getOpt m (@list.get ks lo) with
+      | Some inner -> @mutableMap.clear inner
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearHandlerInnerMaps m ks lo mid
+    clearHandlerInnerMaps m ks mid hi
+
+fn clearStringInnerMaps : MutableMap Int (MutableMap String String) -> List Int -> Int -> Int -> Unit
+fn clearStringInnerMaps m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    match @mutableMap.getOpt m (@list.get ks lo) with
+      | Some inner -> @mutableMap.clear inner
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearStringInnerMaps m ks lo mid
+    clearStringInnerMaps m ks mid hi
+
+fn clearIntInnerArrays : MutableMap Int (MutableArray Int) -> List Int -> Int -> Int -> Unit
+fn clearIntInnerArrays m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    match @mutableMap.getOpt m (@list.get ks lo) with
+      | Some arr -> @mutableArray.clear arr
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearIntInnerArrays m ks lo mid
+    clearIntInnerArrays m ks mid hi
+
+fn findIntIdxRange : MutableArray Int -> Int -> Int -> Int -> Int
+fn findIntIdxRange arr target lo hi =
+  if lo >= hi then -1
+  else if hi - lo == 1 then
+    if @mutableArray.get arr lo == target then lo else -1
+  else
+    let mid = lo + (hi - lo) / 2
+    let left = findIntIdxRange arr target lo mid
+    if left >= 0 then left
+    else findIntIdxRange arr target mid hi
+
+fn copyChildrenExcept : MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Unit
+fn copyChildrenExcept src dst skipVal lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let v = @mutableArray.get src lo
+    if v == skipVal then () else @mutableArray.push dst v
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyChildrenExcept src dst skipVal lo mid
+    copyChildrenExcept src dst skipVal mid hi
+
+fn copyChildrenInsertBefore : MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Unit
+fn copyChildrenInsertBefore src dst childId beforeId insertPos i n =
+  if i >= n then
+    if insertPos < 0 then @mutableArray.push dst childId else ()
+  else
+    let cur = @mutableArray.get src i
+    let _ =
+      if cur == beforeId then
+        @mutableArray.push dst childId
+      else ()
+    let _ = @mutableArray.push dst cur
+    let nextPos = if cur == beforeId then i else insertPos
+    copyChildrenInsertBefore src dst childId beforeId nextPos (i + 1) n
+
+fn copyAllIntsToMut : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit
+fn copyAllIntsToMut src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.push dst (@mutableArray.get src lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyAllIntsToMut src dst lo mid
+    copyAllIntsToMut src dst mid hi
+
+fn detachFromParent : DesktopHostState -> Int -> Unit
+fn detachFromParent st childId =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren, dkhParents, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  match @mutableMap.getOpt dkhParents childId with
+    | Some prevParent ->
+      let _ =
+        match @mutableMap.getOpt dkhChildren prevParent with
+          | Some kids ->
+            let n = @mutableArray.len kids
+            if n > 0 then
+              let kept = @mutableArray.withCapacity n
+              let _ = copyChildrenExcept kids kept childId 0 n
+              let _ = @mutableArray.clear kids
+              let _ = copyAllIntsToMut kept kids 0 (@mutableArray.len kept)
+              @mutableArray.clear kept
+            else ()
+          | None -> ()
+      @mutableMap.remove dkhParents childId
+    | None -> ()
+
+fn ensureChildArray : MutableMap Int (MutableArray Int) -> Int -> MutableArray Int
+fn ensureChildArray m parentId =
+  match @mutableMap.getOpt m parentId with
+    | Some existing -> existing
+    | None ->
+      let fresh = @mutableArray.new ()
+      let _ = @mutableMap.set m parentId fresh
+      fresh
+
+fn clearParentRefsForKids : MutableMap Int Int -> MutableArray Int -> Int -> Int -> Unit
+fn clearParentRefsForKids parents kids lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableMap.remove parents (@mutableArray.get kids lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearParentRefsForKids parents kids lo mid
+    clearParentRefsForKids parents kids mid hi
+
+fn newDesktopHostState : DesktopPlatform -> DesktopHostState
+fn newDesktopHostState plat =
+  DesktopHostState {
+    dkhPlatform = plat,
+    dkhNextId = @ref.new 0,
+    dkhViewportW = @ref.new 1280,
+    dkhViewportH = @ref.new 800,
+    dkhFlushSeq = @ref.new 0,
+    dkhTags = @mutableMap.new (),
+    dkhTexts = @mutableMap.new (),
+    dkhStyles = @mutableMap.new (),
+    dkhProps = @mutableMap.new (),
+    dkhChildren = @mutableMap.new (),
+    dkhParents = @mutableMap.new (),
+    dkhBounds = @mutableMap.new (),
+    dkhHandlers = @mutableMap.new (),
+    dkhCommands = @mutableArray.new (),
+    dkhLog = @mutableArray.new ()
+  }
+
+fn dkhRelease : DesktopHostState -> Unit
+fn dkhRelease st =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags, dkhTexts, dkhStyles, dkhProps, dkhChildren, dkhParents, dkhBounds, dkhHandlers, dkhCommands, dkhLog } = st
+  let hks = @mutableMap.keys dkhHandlers
+  let _ = clearHandlerInnerMaps dkhHandlers hks 0 (@list.len hks)
+  let _ = @mutableMap.clear dkhHandlers
+  let pks = @mutableMap.keys dkhProps
+  let _ = clearStringInnerMaps dkhProps pks 0 (@list.len pks)
+  let _ = @mutableMap.clear dkhProps
+  let cks = @mutableMap.keys dkhChildren
+  let _ = clearIntInnerArrays dkhChildren cks 0 (@list.len cks)
+  let _ = @mutableMap.clear dkhChildren
+  let _ = @mutableMap.clear dkhParents
+  let _ = @mutableMap.clear dkhTags
+  let _ = @mutableMap.clear dkhTexts
+  let _ = @mutableMap.clear dkhStyles
+  let _ = @mutableMap.clear dkhBounds
+  let _ = @mutableArray.clear dkhCommands
+  @mutableArray.clear dkhLog
+
+fn dkhAllocNode : DesktopHostState -> Int
+fn dkhAllocNode st =
+  let DesktopHostState { dkhPlatform = _, dkhNextId, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  @ref.inc dkhNextId
+
+fn dkhMeasure : DesktopHostState -> Int -> @ui.LayoutRect
+fn dkhMeasure st nid =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  @option.getOrElse (@ui.rectZero ()) (@mutableMap.getOpt dkhBounds nid)
+
+fn dkhRegisterHandler : DesktopHostState -> Int -> String -> (String -> Unit) -> Unit
+fn dkhRegisterHandler st nid evName cb =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers, dkhCommands = _, dkhLog = _ } = st
+  let inner =
+    match @mutableMap.getOpt dkhHandlers nid with
+      | Some existing -> existing
+      | None ->
+        let fresh = @mutableMap.new ()
+        let _ = @mutableMap.set dkhHandlers nid fresh
+        fresh
+  @mutableMap.set inner evName cb
+
+fn dkhClearHandlers : DesktopHostState -> Int -> Unit
+fn dkhClearHandlers st nid =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers, dkhCommands = _, dkhLog = _ } = st
+  match @mutableMap.getOpt dkhHandlers nid with
+    | Some inner ->
+      let _ = @mutableMap.clear inner
+      @mutableMap.remove dkhHandlers nid
+    | None -> ()
+
+fn dkhSetViewport : DesktopHostState -> Int -> Int -> Unit
+fn dkhSetViewport st w h =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW, dkhViewportH, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  let _ = @ref.set dkhViewportW (@core.maxInt 0 w)
+  @ref.set dkhViewportH (@core.maxInt 0 h)
+
+fn emitBoundsCommand : DesktopHostState -> Int -> @ui.LayoutRect -> Unit
+fn emitBoundsCommand st nid rect =
+  let DesktopHostState { dkhPlatform, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  let @ui.LayoutRect { lrX, lrY, lrW, lrH } = rect
+  match dkhPlatform with
+    | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkSetFrame nid lrX lrY lrW lrH))
+    | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnSetGeometry nid lrX lrY lrW lrH))
+
+fn dkhApplyOnePatch : DesktopHostState -> @ui.RenderPatch -> Unit
+fn dkhApplyOnePatch st patch =
+  let DesktopHostState { dkhPlatform, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags, dkhTexts, dkhStyles, dkhProps, dkhChildren, dkhParents, dkhBounds, dkhHandlers, dkhCommands = _, dkhLog = _ } = st
+  match patch with
+    | @ui.PatchCreateNode nid tag text ->
+      let _ = @mutableMap.set dkhTags nid tag
+      let _ = @mutableMap.set dkhTexts nid text
+      let _ = @mutableMap.set dkhStyles nid (@ui.defaultStyle ())
+      let _ = @mutableMap.set dkhBounds nid (@ui.rectZero ())
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkCreate nid (mapTagToAppKit tag) text))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnCreateSurfaceNode nid (mapTagToLinuxKind tag) text))
+    | @ui.PatchAppendChild parentId childId ->
+      let _ = detachFromParent st childId
+      let kids = ensureChildArray dkhChildren parentId
+      let _ = @mutableArray.push kids childId
+      let _ = @mutableMap.set dkhParents childId parentId
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkAddSubview parentId childId))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnAttachChild parentId childId))
+    | @ui.PatchInsertBefore parentId childId beforeId ->
+      let _ = detachFromParent st childId
+      let kids = ensureChildArray dkhChildren parentId
+      let n = @mutableArray.len kids
+      let foundIdx = findIntIdxRange kids beforeId 0 n
+      let insertIdx = if foundIdx >= 0 then foundIdx else n
+      let nextKids = @mutableArray.withCapacity (n + 1)
+      let _ = copyChildrenInsertBefore kids nextKids childId beforeId (-1) 0 n
+      let _ = @mutableArray.clear kids
+      let _ = copyAllIntsToMut nextKids kids 0 (@mutableArray.len nextKids)
+      let _ = @mutableArray.clear nextKids
+      let _ = @mutableMap.set dkhParents childId parentId
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkInsertSubview parentId childId insertIdx))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnInsertChild parentId childId insertIdx))
+    | @ui.PatchRemoveNode nid ->
+      let _ = detachFromParent st nid
+      let _ =
+        match @mutableMap.getOpt dkhChildren nid with
+          | Some kids ->
+            let _ = clearParentRefsForKids dkhParents kids 0 (@mutableArray.len kids)
+            let _ = @mutableArray.clear kids
+            @mutableMap.remove dkhChildren nid
+          | None -> ()
+      let _ =
+        match @mutableMap.getOpt dkhProps nid with
+          | Some pmap ->
+            let _ = @mutableMap.clear pmap
+            @mutableMap.remove dkhProps nid
+          | None -> ()
+      let _ =
+        match @mutableMap.getOpt dkhHandlers nid with
+          | Some hmap ->
+            let _ = @mutableMap.clear hmap
+            @mutableMap.remove dkhHandlers nid
+          | None -> ()
+      let _ = @mutableMap.remove dkhTags nid
+      let _ = @mutableMap.remove dkhTexts nid
+      let _ = @mutableMap.remove dkhStyles nid
+      let _ = @mutableMap.remove dkhBounds nid
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkRemoveFromSuperview nid))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnDetachNode nid))
+    | @ui.PatchSetText nid text ->
+      let _ = @mutableMap.set dkhTexts nid text
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkSetStringValue nid text))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnSetTextRun nid text))
+    | @ui.PatchSetProp nid k v ->
+      let pmap =
+        match @mutableMap.getOpt dkhProps nid with
+          | Some existing -> existing
+          | None ->
+            let fresh = @mutableMap.new ()
+            let _ = @mutableMap.set dkhProps nid fresh
+            fresh
+      let _ = @mutableMap.set pmap k v
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkSetProp nid k v))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnSetProp nid k v))
+    | @ui.PatchSetStyle nid style ->
+      @mutableMap.set dkhStyles nid style
+    | @ui.PatchSetA11y nid a11y ->
+      let @ui.A11yProps { a11yTestId, a11yLabel, a11yRole, a11yDisabled = _, a11ySelected = _, a11yChecked = _, a11yExpanded = _, a11yTabIndex = _ } = a11y
+      match dkhPlatform with
+        | PlatformMacOs ->
+          let _ =
+            if @str.len a11yTestId > 0 then
+              emitDesktopCommand st (DeskMacOs (AkSetAccessibilityId nid a11yTestId))
+            else ()
+          if @str.len a11yLabel > 0 then
+            emitDesktopCommand st (DeskMacOs (AkSetAccessibilityLabel nid a11yLabel))
+          else ()
+        | PlatformLinux ->
+          let desc = if @str.len a11yLabel > 0 then a11yLabel else a11yTestId
+          emitDesktopCommand st (DeskLinux (LnSetAccessibleRole nid (@ui.ariaRoleToStr a11yRole) desc))
+    | @ui.PatchSetBounds nid rect ->
+      let _ = @mutableMap.set dkhBounds nid rect
+      emitBoundsCommand st nid rect
+    | @ui.PatchFocus nid ->
+      match dkhPlatform with
+        | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkMakeFirstResponder nid))
+        | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnSetFocus nid))
+    | @ui.PatchBatchCommit _count -> ()
+
+fn dkhApplyBatchRange : DesktopHostState -> Array @ui.RenderPatch -> Int -> Int -> Unit
+fn dkhApplyBatchRange st patches lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    dkhApplyOnePatch st (@array.get patches lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = dkhApplyBatchRange st patches lo mid
+    dkhApplyBatchRange st patches mid hi
+
+fn buildGraphInputRange : DesktopHostState -> List Int -> MutableArray (Int, @ui.LayoutStyle, Array Int) -> MutableArray Int -> Int -> Int -> Unit
+fn buildGraphInputRange st nodeIds out roots lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles, dkhProps = _, dkhChildren, dkhParents, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+    let nid = @list.get nodeIds lo
+    let style = @option.getOrElse (@ui.defaultStyle ()) (@mutableMap.getOpt dkhStyles nid)
+    let kids =
+      match @mutableMap.getOpt dkhChildren nid with
+        | Some arr -> @mutableArray.toArray arr
+        | None -> @array.empty ()
+    let _ = @mutableArray.push out (nid, style, kids)
+    if @mutableMap.has dkhParents nid then ()
+    else @mutableArray.push roots nid
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = buildGraphInputRange st nodeIds out roots lo mid
+    buildGraphInputRange st nodeIds out roots mid hi
+
+fn emitRectsForKeysRange : DesktopHostState -> Map Int @ui.LayoutRect -> List Int -> Int -> Int -> Unit
+fn emitRectsForKeysRange st rects ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+    let nid = @list.get ks lo
+    match @map.getOpt rects nid with
+      | Some rect ->
+        let _ = @mutableMap.set dkhBounds nid rect
+        emitBoundsCommand st nid rect
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = emitRectsForKeysRange st rects ks lo mid
+    emitRectsForKeysRange st rects ks mid hi
+
+fn flushRootsRange : DesktopHostState -> Array (Int, @ui.LayoutStyle, Array Int) -> MutableArray Int -> Int -> Int -> Int -> Int -> Unit
+fn flushRootsRange st graph roots vw vh lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let DesktopHostState { dkhPlatform, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+    let rootId = @mutableArray.get roots lo
+    let rects = computeDesktopNodeRects graph rootId vw vh
+    let ks = @map.keys rects
+    let _ = emitRectsForKeysRange st rects ks 0 (@list.len ks)
+    match dkhPlatform with
+      | PlatformMacOs -> ()
+      | PlatformLinux ->
+        let rootRect = @option.getOrElse (@ui.LayoutRect { lrX = 0, lrY = 0, lrW = vw, lrH = vh }) (@map.getOpt rects rootId)
+        let @ui.LayoutRect { lrX, lrY, lrW, lrH } = rootRect
+        emitDesktopCommand st (DeskLinux (LnCommitDamageRect rootId lrX lrY lrW lrH))
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = flushRootsRange st graph roots vw vh lo mid
+    flushRootsRange st graph roots vw vh mid hi
+
+fn dkhFlush : DesktopHostState -> Unit
+fn dkhFlush st =
+  let DesktopHostState { dkhPlatform, dkhNextId = _, dkhViewportW, dkhViewportH, dkhFlushSeq, dkhTags, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  let vw = @ref.get dkhViewportW
+  let vh = @ref.get dkhViewportH
+  let nodeIds = @mutableMap.keys dkhTags
+  let nNodes = @list.len nodeIds
+  let _ =
+    if nNodes > 0 then
+      let graphBuf = @mutableArray.withCapacity nNodes
+      let roots = @mutableArray.new ()
+      let _ = buildGraphInputRange st nodeIds graphBuf roots 0 nNodes
+      let graph = @mutableArray.toArray graphBuf
+      let _ = flushRootsRange st graph roots vw vh 0 (@mutableArray.len roots)
+      let _ = @mutableArray.clear roots
+      @mutableArray.clear graphBuf
+    else ()
+  let seq = @ref.inc dkhFlushSeq
+  match dkhPlatform with
+    | PlatformMacOs -> emitDesktopCommand st (DeskMacOs (AkFlushTransaction seq))
+    | PlatformLinux -> emitDesktopCommand st (DeskLinux (LnCommitSurface seq))
+
+fn dkhDrainCommands : DesktopHostState -> Array DesktopCommand
+fn dkhDrainCommands st =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands, dkhLog = _ } = st
+  let out = @mutableArray.toArray dkhCommands
+  let _ = @mutableArray.clear dkhCommands
+  out
+
+fn dkhCommandLog : DesktopHostState -> Array String
+fn dkhCommandLog st =
+  let DesktopHostState { dkhPlatform = _, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog } = st
+  @mutableArray.toArray dkhLog
+
+fn dkhGetPlatform : DesktopHostState -> DesktopPlatform
+fn dkhGetPlatform st =
+  let DesktopHostState { dkhPlatform, dkhNextId = _, dkhViewportW = _, dkhViewportH = _, dkhFlushSeq = _, dkhTags = _, dkhTexts = _, dkhStyles = _, dkhProps = _, dkhChildren = _, dkhParents = _, dkhBounds = _, dkhHandlers = _, dkhCommands = _, dkhLog = _ } = st
+  dkhPlatform
+
+pub scoped layer MacOsAppKitLayer : DesktopBridge = {
+  acquire = newDesktopHostState PlatformMacOs,
+  release = \st -> dkhRelease st,
+  make = \st -> {
+    platform = \_ -> dkhGetPlatform st,
+    allocDesktopNode = \_ -> dkhAllocNode st,
+    applyDesktopPatch = \p -> dkhApplyOnePatch st p,
+    applyDesktopBatch = \ps -> dkhApplyBatchRange st ps 0 (@array.len ps),
+    measureDesktopNode = \nid -> dkhMeasure st nid,
+    registerDesktopHandler = \nid ev cb -> dkhRegisterHandler st nid ev cb,
+    clearDesktopHandlers = \nid -> dkhClearHandlers st nid,
+    flushDesktop = \_ -> dkhFlush st,
+    drainCommands = \_ -> dkhDrainCommands st,
+    commandLog = \_ -> dkhCommandLog st,
+    setViewport = \w h -> dkhSetViewport st w h
+  }
+}
+
+pub scoped layer LinuxNativeLayer : DesktopBridge = {
+  acquire = newDesktopHostState PlatformLinux,
+  release = \st -> dkhRelease st,
+  make = \st -> {
+    platform = \_ -> dkhGetPlatform st,
+    allocDesktopNode = \_ -> dkhAllocNode st,
+    applyDesktopPatch = \p -> dkhApplyOnePatch st p,
+    applyDesktopBatch = \ps -> dkhApplyBatchRange st ps 0 (@array.len ps),
+    measureDesktopNode = \nid -> dkhMeasure st nid,
+    registerDesktopHandler = \nid ev cb -> dkhRegisterHandler st nid ev cb,
+    clearDesktopHandlers = \nid -> dkhClearHandlers st nid,
+    flushDesktop = \_ -> dkhFlush st,
+    drainCommands = \_ -> dkhDrainCommands st,
+    commandLog = \_ -> dkhCommandLog st,
+    setViewport = \w h -> dkhSetViewport st w h
+  }
+}
+
+pub layer DesktopRendererLayer : @ui.RendererHost with { DesktopBridge } = {
+  allocNodeId = \_ -> DesktopBridge.allocDesktopNode (),
+  applyPatch = \p -> DesktopBridge.applyDesktopPatch p,
+  applyBatch = \ps -> DesktopBridge.applyDesktopBatch ps,
+  measureNode = \nid -> DesktopBridge.measureDesktopNode nid,
+  registerHandler = \nid ev cb -> DesktopBridge.registerDesktopHandler nid ev cb,
+  clearHandlers = \nid -> DesktopBridge.clearDesktopHandlers nid,
+  flush = \_ -> DesktopBridge.flushDesktop ()
+}

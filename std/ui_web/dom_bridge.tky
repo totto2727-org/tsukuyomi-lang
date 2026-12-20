@@ -1,0 +1,589 @@
+-- Linear-memory Wasm Perceus-linked JS DOM handle table and batched Slab Int bridge (@ui_web)
+-- Fixed op record stride: 5 ints [opCode, nodeId, arg1, arg2, strIdx] (strIdx = -1 when unused)
+
+pub(all) type DomOpCode =
+  | OpCreateElement
+  | OpAppendChild
+  | OpInsertBefore
+  | OpRemoveNode
+  | OpSetText
+  | OpSetProp
+  | OpSetStyle
+  | OpSetA11y
+  | OpSetBounds
+  | OpFocus
+  | OpBatchCommit
+
+pub fn domOpCodeToInt : DomOpCode -> Int
+pub fn domOpCodeToInt code =
+  match code with
+    | OpCreateElement -> 0
+    | OpAppendChild -> 1
+    | OpInsertBefore -> 2
+    | OpRemoveNode -> 3
+    | OpSetText -> 4
+    | OpSetProp -> 5
+    | OpSetStyle -> 6
+    | OpSetA11y -> 7
+    | OpSetBounds -> 8
+    | OpFocus -> 9
+    | OpBatchCommit -> 10
+
+pub fn intToDomOpCode : Int -> DomOpCode
+pub fn intToDomOpCode raw =
+  if raw == 0 then OpCreateElement
+  else if raw == 1 then OpAppendChild
+  else if raw == 2 then OpInsertBefore
+  else if raw == 3 then OpRemoveNode
+  else if raw == 4 then OpSetText
+  else if raw == 5 then OpSetProp
+  else if raw == 6 then OpSetStyle
+  else if raw == 7 then OpSetA11y
+  else if raw == 8 then OpSetBounds
+  else if raw == 9 then OpFocus
+  else OpBatchCommit
+
+pub(all) record DomOpBatch {
+  dobSlab : Slab Int,
+  dobStrings : Array String,
+  dobOpCount : Int
+}
+
+pub(all) record DomOpRecord {
+  dorCode : DomOpCode,
+  dorNodeId : Int,
+  dorArg1 : Int,
+  dorArg2 : Int,
+  dorStrIdx : Int
+}
+
+pub fn domBatchOpCount : DomOpBatch -> Int
+pub fn domBatchOpCount batch =
+  let DomOpBatch { dobSlab = _, dobStrings = _, dobOpCount } = batch
+  dobOpCount
+
+pub fn domBatchReadOp : DomOpBatch -> Int -> Option DomOpRecord
+pub fn domBatchReadOp batch idx =
+  let DomOpBatch { dobSlab, dobStrings = _, dobOpCount } = batch
+  if idx < 0 then None
+  else if idx >= dobOpCount then None
+  else
+    let base = idx * 5
+    if base + 4 >= @slab.len dobSlab then None
+    else
+      Some (DomOpRecord {
+        dorCode = intToDomOpCode (@slab.get dobSlab base),
+        dorNodeId = @slab.get dobSlab (base + 1),
+        dorArg1 = @slab.get dobSlab (base + 2),
+        dorArg2 = @slab.get dobSlab (base + 3),
+        dorStrIdx = @slab.get dobSlab (base + 4)
+      })
+
+pub fn domBatchString : DomOpBatch -> Int -> Option String
+pub fn domBatchString batch idx =
+  let DomOpBatch { dobSlab = _, dobStrings, dobOpCount = _ } = batch
+  if idx < 0 then None
+  else if idx >= @array.len dobStrings then None
+  else Some (@array.get dobStrings idx)
+
+pub record WebDomNode {
+  wdnId : Int,
+  wdnTag : MutableArray String,
+  wdnText : MutableArray String,
+  wdnStyle : MutableArray @ui.LayoutStyle,
+  wdnA11y : MutableArray @ui.A11yProps,
+  wdnProps : MutableMap String String,
+  wdnChildren : MutableArray Int,
+  wdnParent : Ref
+}
+
+pub record WebDomState {
+  wdNextId : Ref,
+  wdLiveHandles : Ref,
+  wdFocusedId : Ref,
+  wdFlushCount : Ref,
+  wdSsrMode : Ref,
+  wdFreeList : MutableArray Int,
+  wdHandleRc : MutableMap Int Int,
+  wdOpInts : MutableArray Int,
+  wdStrings : MutableArray String,
+  wdBounds : MutableMap Int @ui.LayoutRect,
+  wdHandlers : MutableMap Int (MutableMap String (String -> Unit)),
+  wdNodes : MutableMap Int WebDomNode,
+  wdRootOrder : MutableArray Int,
+  wdLastSsrHtml : MutableArray String
+}
+
+pub capability WebDomBridge {
+  allocDomNode : Unit -> Int ! Never,
+  applyDomPatch : @ui.RenderPatch -> Unit ! Never,
+  applyDomBatch : Array @ui.RenderPatch -> Unit ! Never,
+  measureDomNode : Int -> @ui.LayoutRect ! Never,
+  registerDomHandler : Int -> String -> (String -> Unit) -> Unit ! Never,
+  clearDomHandlers : Int -> Unit ! Never,
+  flushDom : Unit -> Unit ! Never,
+  flushOpSlab : Unit -> DomOpBatch ! Never,
+  liveDomHandles : Unit -> Int ! Never,
+  retainDomHandle : Int -> Unit ! Never,
+  releaseDomHandle : Int -> Unit ! Never,
+  renderSsrHtml : Unit -> String ! Never,
+  dispatchDomEvent : Int -> String -> String -> Unit ! Never
+}
+
+fn newSingleStrCell : String -> MutableArray String
+fn newSingleStrCell initial =
+  let c = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push c initial
+  c
+
+fn setSingleStrCell : MutableArray String -> String -> Unit
+fn setSingleStrCell cell v =
+  if @mutableArray.len cell > 0 then @mutableArray.set cell 0 v
+  else @mutableArray.push cell v
+
+fn getSingleStrCell : MutableArray String -> String
+fn getSingleStrCell cell =
+  if @mutableArray.len cell > 0 then @mutableArray.get cell 0
+  else ""
+
+fn newWebDomNode : Int -> String -> String -> WebDomNode
+fn newWebDomNode nid tag txt =
+  let styleCell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push styleCell (@ui.defaultStyle ())
+  let a11yCell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push a11yCell (@ui.defaultA11y ())
+  WebDomNode {
+    wdnId = nid,
+    wdnTag = newSingleStrCell tag,
+    wdnText = newSingleStrCell txt,
+    wdnStyle = styleCell,
+    wdnA11y = a11yCell,
+    wdnProps = @mutableMap.new (),
+    wdnChildren = @mutableArray.new (),
+    wdnParent = @ref.new (-1)
+  }
+
+fn clearWebDomNode : WebDomNode -> Unit
+fn clearWebDomNode nd =
+  let _ = @mutableArray.clear nd.wdnTag
+  let _ = @mutableArray.clear nd.wdnText
+  let _ = @mutableArray.clear nd.wdnStyle
+  let _ = @mutableArray.clear nd.wdnA11y
+  let _ = @mutableMap.clear nd.wdnProps
+  let _ = @mutableArray.clear nd.wdnChildren
+  @ref.set nd.wdnParent (-1)
+
+fn ensureDomNode : WebDomState -> Int -> String -> String -> WebDomNode
+fn ensureDomNode st nid tag txt =
+  match @mutableMap.getOpt st.wdNodes nid with
+    | Some existing ->
+      let _ = setSingleStrCell existing.wdnTag tag
+      let _ = setSingleStrCell existing.wdnText txt
+      existing
+    | None ->
+      let fresh = newWebDomNode nid tag txt
+      let _ = @mutableMap.set st.wdNodes nid fresh
+      let _ = @mutableArray.push st.wdRootOrder nid
+      fresh
+
+fn copyIntArrWithout : MutableArray Int -> Int -> MutableArray Int -> Int -> Int -> Unit
+fn copyIntArrWithout src target dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let v = @mutableArray.get src lo
+    if v == target then ()
+    else @mutableArray.push dst v
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyIntArrWithout src target dst lo mid
+    copyIntArrWithout src target dst mid hi
+
+fn copyIntArrAll : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit
+fn copyIntArrAll src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    @mutableArray.push dst (@mutableArray.get src lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyIntArrAll src dst lo mid
+    copyIntArrAll src dst mid hi
+
+fn removeIntFromArr : MutableArray Int -> Int -> Unit
+fn removeIntFromArr arr target =
+  let n = @mutableArray.len arr
+  if n == 0 then ()
+  else
+    let tmp = @mutableArray.withCapacity n
+    let _ = copyIntArrWithout arr target tmp 0 n
+    let _ = @mutableArray.clear arr
+    copyIntArrAll tmp arr 0 (@mutableArray.len tmp)
+
+fn copyInsertBefore : MutableArray Int -> Int -> Int -> MutableArray Int -> MutableArray Bool -> Int -> Int -> Unit
+fn copyInsertBefore src childId beforeId dst inserted lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let v = @mutableArray.get src lo
+    let _ =
+      if v == beforeId then
+        let _ = @mutableArray.push dst childId
+        @mutableArray.set inserted 0 true
+      else ()
+    @mutableArray.push dst v
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyInsertBefore src childId beforeId dst inserted lo mid
+    copyInsertBefore src childId beforeId dst inserted mid hi
+
+fn insertBeforeInArr : MutableArray Int -> Int -> Int -> Unit
+fn insertBeforeInArr arr childId beforeId =
+  let n = @mutableArray.len arr
+  let tmp = @mutableArray.withCapacity (n + 1)
+  let inserted = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push inserted false
+  let _ = copyInsertBefore arr childId beforeId tmp inserted 0 n
+  let _ =
+    if @mutableArray.get inserted 0 then ()
+    else @mutableArray.push tmp childId
+  let _ = @mutableArray.clear arr
+  copyIntArrAll tmp arr 0 (@mutableArray.len tmp)
+
+fn detachDomNode : WebDomState -> Int -> Unit
+fn detachDomNode st childId =
+  let _ = removeIntFromArr st.wdRootOrder childId
+  match @mutableMap.getOpt st.wdNodes childId with
+    | None -> ()
+    | Some child ->
+      let prevParentId = @ref.get child.wdnParent
+      let _ =
+        if prevParentId >= 0 then
+          match @mutableMap.getOpt st.wdNodes prevParentId with
+            | Some prevParent -> removeIntFromArr prevParent.wdnChildren childId
+            | None -> ()
+        else ()
+      @ref.set child.wdnParent (-1)
+
+fn internOpString : WebDomState -> String -> Int
+fn internOpString st s =
+  let idx = @mutableArray.len st.wdStrings
+  let _ = @mutableArray.push st.wdStrings s
+  idx
+
+fn pushOp : WebDomState -> DomOpCode -> Int -> Int -> Int -> Int -> Unit
+fn pushOp st code nid arg1 arg2 strIdx =
+  let _ = @mutableArray.push st.wdOpInts (domOpCodeToInt code)
+  let _ = @mutableArray.push st.wdOpInts nid
+  let _ = @mutableArray.push st.wdOpInts arg1
+  let _ = @mutableArray.push st.wdOpInts arg2
+  @mutableArray.push st.wdOpInts strIdx
+
+fn packA11yFlags : @ui.A11yProps -> Int
+fn packA11yFlags a =
+  let @ui.A11yProps { a11yTestId = _, a11yLabel = _, a11yRole = _, a11yDisabled, a11ySelected, a11yChecked, a11yExpanded, a11yTabIndex = _ } = a
+  let f0 = if a11yDisabled then 1 else 0
+  let f1 = if a11ySelected then 2 else 0
+  let f2 = if a11yChecked then 4 else 0
+  let f3 = if a11yExpanded then 8 else 0
+  f0 + f1 + f2 + f3
+
+fn clearNodeHandlers : WebDomState -> Int -> Unit
+fn clearNodeHandlers st nid =
+  match @mutableMap.getOpt st.wdHandlers nid with
+    | Some inner ->
+      let _ = @mutableMap.clear inner
+      @mutableMap.remove st.wdHandlers nid
+    | None -> ()
+
+fn ensureHandleLive : WebDomState -> Int -> Unit
+fn ensureHandleLive st nid =
+  if @mutableMap.has st.wdHandleRc nid then ()
+  else
+    let _ = @mutableMap.set st.wdHandleRc nid 1
+    let _ = @ref.inc st.wdLiveHandles
+    ()
+
+fn wdAllocNode : WebDomState -> Int
+fn wdAllocNode st =
+  let sid =
+    match @mutableArray.pop st.wdFreeList with
+      | Some reused -> reused
+      | None -> @ref.inc st.wdNextId
+  let _ =
+    if @mutableMap.has st.wdHandleRc sid then ()
+    else
+      let _ = @mutableMap.set st.wdHandleRc sid 1
+      let _ = @ref.inc st.wdLiveHandles
+      ()
+  sid
+
+fn wdRetainHandle : WebDomState -> Int -> Unit
+fn wdRetainHandle st nid =
+  match @mutableMap.getOpt st.wdHandleRc nid with
+    | Some rc -> @mutableMap.set st.wdHandleRc nid (rc + 1)
+    | None -> ()
+
+fn releaseChildIdsRange : WebDomState -> Array Int -> Int -> Int -> Unit
+fn releaseChildIdsRange st ids lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    wdReleaseHandle st (@array.get ids lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = releaseChildIdsRange st ids lo mid
+    releaseChildIdsRange st ids mid hi
+
+fn wdReleaseHandle : WebDomState -> Int -> Unit
+fn wdReleaseHandle st nid =
+  match @mutableMap.getOpt st.wdHandleRc nid with
+    | None -> ()
+    | Some rc ->
+      if rc > 1 then
+        @mutableMap.set st.wdHandleRc nid (rc - 1)
+      else
+        let _ = @mutableMap.remove st.wdHandleRc nid
+        let curLive = @ref.get st.wdLiveHandles
+        let _ = if curLive > 0 then @ref.set st.wdLiveHandles (curLive - 1) else ()
+        let _ = clearNodeHandlers st nid
+        let _ = @mutableMap.remove st.wdBounds nid
+        let _ = detachDomNode st nid
+        let childIds =
+          match @mutableMap.getOpt st.wdNodes nid with
+            | None -> @array.empty ()
+            | Some nd ->
+              let snapped = @mutableArray.toArray nd.wdnChildren
+              let _ = clearWebDomNode nd
+              let _ = @mutableMap.remove st.wdNodes nid
+              snapped
+        let _ = @mutableArray.push st.wdFreeList nid
+        releaseChildIdsRange st childIds 0 (@array.len childIds)
+
+fn wdApplyOnePatch : WebDomState -> @ui.RenderPatch -> Unit
+fn wdApplyOnePatch st patch =
+  match patch with
+    | @ui.PatchCreateNode nid tag txt ->
+      let _ = ensureHandleLive st nid
+      let _ = ensureDomNode st nid tag txt
+      let _ = @mutableMap.set st.wdBounds nid (@ui.rectZero ())
+      let tagIdx = internOpString st tag
+      let _ = pushOp st OpCreateElement nid 0 0 tagIdx
+      if @str.len txt > 0 then
+        let txtIdx = internOpString st txt
+        pushOp st OpSetText nid 0 0 txtIdx
+      else ()
+    | @ui.PatchAppendChild parentId childId ->
+      let _ = detachDomNode st childId
+      let _ =
+        match @mutableMap.getOpt st.wdNodes parentId with
+          | Some parentNd -> @mutableArray.push parentNd.wdnChildren childId
+          | None -> ()
+      let _ =
+        match @mutableMap.getOpt st.wdNodes childId with
+          | Some childNd -> @ref.set childNd.wdnParent parentId
+          | None -> ()
+      pushOp st OpAppendChild parentId childId 0 (-1)
+    | @ui.PatchInsertBefore parentId childId beforeId ->
+      let _ = detachDomNode st childId
+      let _ =
+        match @mutableMap.getOpt st.wdNodes parentId with
+          | Some parentNd -> insertBeforeInArr parentNd.wdnChildren childId beforeId
+          | None -> ()
+      let _ =
+        match @mutableMap.getOpt st.wdNodes childId with
+          | Some childNd -> @ref.set childNd.wdnParent parentId
+          | None -> ()
+      pushOp st OpInsertBefore parentId childId beforeId (-1)
+    | @ui.PatchRemoveNode nid ->
+      let _ = detachDomNode st nid
+      let _ = clearNodeHandlers st nid
+      let _ = wdReleaseHandle st nid
+      pushOp st OpRemoveNode nid 0 0 (-1)
+    | @ui.PatchSetText nid txt ->
+      let _ =
+        match @mutableMap.getOpt st.wdNodes nid with
+          | Some nd -> setSingleStrCell nd.wdnText txt
+          | None -> ()
+      let txtIdx = internOpString st txt
+      pushOp st OpSetText nid 0 0 txtIdx
+    | @ui.PatchSetProp nid key val ->
+      let _ =
+        match @mutableMap.getOpt st.wdNodes nid with
+          | Some nd -> @mutableMap.set nd.wdnProps key val
+          | None -> ()
+      let keyIdx = internOpString st key
+      let valIdx = internOpString st val
+      pushOp st OpSetProp nid valIdx 0 keyIdx
+    | @ui.PatchSetStyle nid style ->
+      let _ =
+        match @mutableMap.getOpt st.wdNodes nid with
+          | Some nd ->
+            if @mutableArray.len nd.wdnStyle > 0 then @mutableArray.set nd.wdnStyle 0 style
+            else @mutableArray.push nd.wdnStyle style
+          | None -> ()
+      let cssIdx = internOpString st (styleToCss style)
+      pushOp st OpSetStyle nid 0 0 cssIdx
+    | @ui.PatchSetA11y nid a11y ->
+      let _ =
+        match @mutableMap.getOpt st.wdNodes nid with
+          | Some nd ->
+            if @mutableArray.len nd.wdnA11y > 0 then @mutableArray.set nd.wdnA11y 0 a11y
+            else @mutableArray.push nd.wdnA11y a11y
+          | None -> ()
+      let @ui.A11yProps { a11yTestId, a11yLabel = _, a11yRole = _, a11yDisabled = _, a11ySelected = _, a11yChecked = _, a11yExpanded = _, a11yTabIndex } = a11y
+      let flags = packA11yFlags a11y
+      let strIdx = if @str.len a11yTestId > 0 then internOpString st a11yTestId else -1
+      pushOp st OpSetA11y nid flags a11yTabIndex strIdx
+    | @ui.PatchSetBounds nid rect ->
+      let _ = @mutableMap.set st.wdBounds nid rect
+      let @ui.LayoutRect { lrX, lrY, lrW, lrH } = rect
+      let enc = @int.toString lrX ++ "," ++ @int.toString lrY ++ "," ++ @int.toString lrW ++ "," ++ @int.toString lrH
+      let strIdx = internOpString st enc
+      pushOp st OpSetBounds nid lrW lrH strIdx
+    | @ui.PatchFocus nid ->
+      let _ = @ref.set st.wdFocusedId nid
+      pushOp st OpFocus nid 0 0 (-1)
+    | @ui.PatchBatchCommit seq ->
+      pushOp st OpBatchCommit seq 0 0 (-1)
+
+fn wdApplyPatchRange : WebDomState -> Array @ui.RenderPatch -> Int -> Int -> Unit
+fn wdApplyPatchRange st patches lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    wdApplyOnePatch st (@array.get patches lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = wdApplyPatchRange st patches lo mid
+    wdApplyPatchRange st patches mid hi
+
+fn wdMeasureNode : WebDomState -> Int -> @ui.LayoutRect
+fn wdMeasureNode st nid =
+  @option.getOrElse (@ui.rectZero ()) (@mutableMap.getOpt st.wdBounds nid)
+
+fn wdRegisterHandler : WebDomState -> Int -> String -> (String -> Unit) -> Unit
+fn wdRegisterHandler st nid evName cb =
+  let inner =
+    match @mutableMap.getOpt st.wdHandlers nid with
+      | Some existing -> existing
+      | None ->
+        let fresh = @mutableMap.new ()
+        let _ = @mutableMap.set st.wdHandlers nid fresh
+        fresh
+  @mutableMap.set inner evName cb
+
+fn wdDispatchEvent : WebDomState -> Int -> String -> String -> Unit
+fn wdDispatchEvent st nid evName payload =
+  match @mutableMap.getOpt st.wdHandlers nid with
+    | None -> ()
+    | Some inner ->
+      match @mutableMap.getOpt inner evName with
+        | Some cb -> cb payload
+        | None -> ()
+
+fn wdFlush : WebDomState -> Unit
+fn wdFlush st =
+  let _ = @ref.inc st.wdFlushCount
+  if @ref.get st.wdSsrMode != 0 then
+    setSingleStrCell st.wdLastSsrHtml (renderMountedTreeHtml st)
+  else ()
+
+fn wdFlushOpSlab : WebDomState -> DomOpBatch
+fn wdFlushOpSlab st =
+  let totalInts = @mutableArray.len st.wdOpInts
+  let opCount = totalInts / 5
+  let slab = @slab.fromList (@mutableArray.toList st.wdOpInts)
+  let strings = @mutableArray.toArray st.wdStrings
+  let _ = @mutableArray.clear st.wdOpInts
+  let _ = @mutableArray.clear st.wdStrings
+  DomOpBatch {
+    dobSlab = slab,
+    dobStrings = strings,
+    dobOpCount = opCount
+  }
+
+fn clearHandlerMapsRange : MutableMap Int (MutableMap String (String -> Unit)) -> List Int -> Int -> Int -> Unit
+fn clearHandlerMapsRange m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    match @mutableMap.getOpt m (@list.get ks lo) with
+      | Some inner -> @mutableMap.clear inner
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearHandlerMapsRange m ks lo mid
+    clearHandlerMapsRange m ks mid hi
+
+fn clearDomNodesRange : MutableMap Int WebDomNode -> List Int -> Int -> Int -> Unit
+fn clearDomNodesRange m ks lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    match @mutableMap.getOpt m (@list.get ks lo) with
+      | Some nd -> clearWebDomNode nd
+      | None -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = clearDomNodesRange m ks lo mid
+    clearDomNodesRange m ks mid hi
+
+fn wdRelease : WebDomState -> Unit
+fn wdRelease st =
+  let hks = @mutableMap.keys st.wdHandlers
+  let _ = clearHandlerMapsRange st.wdHandlers hks 0 (@list.len hks)
+  let _ = @mutableMap.clear st.wdHandlers
+  let nks = @mutableMap.keys st.wdNodes
+  let _ = clearDomNodesRange st.wdNodes nks 0 (@list.len nks)
+  let _ = @mutableMap.clear st.wdNodes
+  let _ = @mutableArray.clear st.wdRootOrder
+  let _ = @mutableArray.clear st.wdFreeList
+  let _ = @mutableMap.clear st.wdHandleRc
+  let _ = @mutableArray.clear st.wdOpInts
+  let _ = @mutableArray.clear st.wdStrings
+  let _ = @mutableMap.clear st.wdBounds
+  let _ = @mutableArray.clear st.wdLastSsrHtml
+  @ref.set st.wdLiveHandles 0
+
+fn newWebDomState : Int -> WebDomState
+fn newWebDomState ssrMode =
+  WebDomState {
+    wdNextId = @ref.new 0,
+    wdLiveHandles = @ref.new 0,
+    wdFocusedId = @ref.new (-1),
+    wdFlushCount = @ref.new 0,
+    wdSsrMode = @ref.new ssrMode,
+    wdFreeList = @mutableArray.new (),
+    wdHandleRc = @mutableMap.new (),
+    wdOpInts = @mutableArray.new (),
+    wdStrings = @mutableArray.new (),
+    wdBounds = @mutableMap.new (),
+    wdHandlers = @mutableMap.new (),
+    wdNodes = @mutableMap.new (),
+    wdRootOrder = @mutableArray.new (),
+    wdLastSsrHtml = newSingleStrCell ""
+  }
+
+pub scoped layer WebDomStateLayer : WebDomBridge = {
+  acquire = newWebDomState 0,
+  release = \st -> wdRelease st,
+  make = \st -> {
+    allocDomNode = \_ -> wdAllocNode st,
+    applyDomPatch = \p -> wdApplyOnePatch st p,
+    applyDomBatch = \ps -> wdApplyPatchRange st ps 0 (@array.len ps),
+    measureDomNode = \nid -> wdMeasureNode st nid,
+    registerDomHandler = \nid evName cb -> wdRegisterHandler st nid evName cb,
+    clearDomHandlers = \nid -> clearNodeHandlers st nid,
+    flushDom = \_ -> wdFlush st,
+    flushOpSlab = \_ -> wdFlushOpSlab st,
+    liveDomHandles = \_ -> @ref.get st.wdLiveHandles,
+    retainDomHandle = \nid -> wdRetainHandle st nid,
+    releaseDomHandle = \nid -> wdReleaseHandle st nid,
+    renderSsrHtml = \_ -> renderMountedTreeHtml st,
+    dispatchDomEvent = \nid evName payload -> wdDispatchEvent st nid evName payload
+  }
+}
+
+pub layer WebDomRendererLayer : @ui.RendererHost with { WebDomBridge } = {
+  allocNodeId = \_ -> WebDomBridge.allocDomNode (),
+  applyPatch = \p -> WebDomBridge.applyDomPatch p,
+  applyBatch = \ps -> WebDomBridge.applyDomBatch ps,
+  measureNode = \nid -> WebDomBridge.measureDomNode nid,
+  registerHandler = \nid evName cb -> WebDomBridge.registerDomHandler nid evName cb,
+  clearHandlers = \nid -> WebDomBridge.clearDomHandlers nid,
+  flush = \_ -> WebDomBridge.flushDom ()
+}
