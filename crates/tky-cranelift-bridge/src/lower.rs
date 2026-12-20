@@ -1,4 +1,10 @@
 use crate::obj_emit::NativeObjectEmitter;
+use crate::wire::{
+    LocalId, MirWireClosureFn as MirClosureFn, MirWireFn as MirFn, MirWireProgram as MirProgram,
+    WireBinOp as BinOp, WireBoxKind as BoxKind, WireBuiltinOp as BuiltinOp, WireForeignArg,
+    WireForeignTy as ForeignTy, WirePatCond as MirPatCond, WirePlace as MirPlace,
+    WireStmt as MirStmt, WireUnOp as UnOp,
+};
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -10,12 +16,6 @@ use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::collections::BTreeMap;
-use crate::wire::{
-    LocalId, MirWireClosureFn as MirClosureFn, MirWireFn as MirFn, MirWireProgram as MirProgram,
-    WireBinOp as BinOp, WireBoxKind as BoxKind, WireBuiltinOp as BuiltinOp, WireForeignArg,
-    WireForeignTy as ForeignTy, WirePatCond as MirPatCond, WirePlace as MirPlace,
-    WireStmt as MirStmt, WireUnOp as UnOp,
-};
 
 const NS_INTERNAL_FN: u32 = 0;
 const NS_EXTERN_FN: u32 = 1;
@@ -240,8 +240,13 @@ impl<'a> ProgramCompiler<'a> {
         let compiled = ctx
             .compile(self.isa.as_ref(), ctrl_plane)
             .map_err(|e| format!("Cranelift compile error in `{}`: {:?}", f.symbol, e))?;
-        self.obj
-            .define_function(&f.symbol, &user_named, compiled, &self.user_symbols, self.isa)
+        self.obj.define_function(
+            &f.symbol,
+            &user_named,
+            compiled,
+            &self.user_symbols,
+            self.isa,
+        )
     }
 
     fn compile_closure(
@@ -296,8 +301,13 @@ impl<'a> ProgramCompiler<'a> {
         let compiled = ctx
             .compile(self.isa.as_ref(), ctrl_plane)
             .map_err(|e| format!("Cranelift compile error in closure `{}`: {:?}", c.symbol, e))?;
-        self.obj
-            .define_function(&c.symbol, &user_named, compiled, &self.user_symbols, self.isa)
+        self.obj.define_function(
+            &c.symbol,
+            &user_named,
+            compiled,
+            &self.user_symbols,
+            self.isa,
+        )
     }
 }
 
@@ -312,8 +322,13 @@ fn snapshot_user_named(
 }
 
 enum FnKind {
-    TopLevel { param_ptrs: Vec<Value> },
-    Closure { captures_ptr: Value, argv_ptr: Value },
+    TopLevel {
+        param_ptrs: Vec<Value>,
+    },
+    Closure {
+        captures_ptr: Value,
+        argv_ptr: Value,
+    },
 }
 
 pub(crate) struct FnLower<'a, 'b, 'c> {
@@ -427,7 +442,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         }
     }
 
-    pub(crate) fn get_extern_fref(&mut self, name: &str, params: &[Type], ret: Option<Type>) -> FuncRef {
+    pub(crate) fn get_extern_fref(
+        &mut self,
+        name: &str,
+        params: &[Type],
+        ret: Option<Type>,
+    ) -> FuncRef {
         if let Some(&fref) = self.func_refs.get(name) {
             return fref;
         }
@@ -486,11 +506,19 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
     }
 
     pub(crate) fn call_release(&mut self, val_ptr: Value) {
-        let tag = self.builder.ins().load(types::I32, MachMemFlags::trusted(), val_ptr, 0);
-        let is_obj = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, TKY_TAG_OBJ);
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I32, MachMemFlags::trusted(), val_ptr, 0);
+        let is_obj = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tag, TKY_TAG_OBJ);
         let rel_block = self.builder.create_block();
         let cont_block = self.builder.create_block();
-        self.builder.ins().brif(is_obj, rel_block, &[], cont_block, &[]);
+        self.builder
+            .ins()
+            .brif(is_obj, rel_block, &[], cont_block, &[]);
 
         self.builder.switch_to_block(rel_block);
         self.builder.seal_block(rel_block);
@@ -520,9 +548,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.call_release(dst_ptr);
         let tag_v = self.builder.ins().iconst(types::I32, tag);
         let zero32 = self.builder.ins().iconst(types::I32, 0);
-        self.builder.ins().store(MachMemFlags::trusted(), tag_v, dst_ptr, 0);
-        self.builder.ins().store(MachMemFlags::trusted(), zero32, dst_ptr, 4);
-        self.builder.ins().store(MachMemFlags::trusted(), payload, dst_ptr, 8);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), tag_v, dst_ptr, 0);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), zero32, dst_ptr, 4);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), payload, dst_ptr, 8);
     }
 
     fn store_unit(&mut self, dst: LocalId) {
@@ -533,27 +567,46 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
     pub(crate) fn load_i64(&mut self, local: LocalId) -> Value {
         let p = self.ptr_ty();
         let off = (local as i32) * (VAL_SIZE as i32) + 8;
-        self.builder.ins().stack_load(p, types::I64, self.locals_slot, off)
+        self.builder
+            .ins()
+            .stack_load(p, types::I64, self.locals_slot, off)
     }
 
     fn load_bool(&mut self, local: LocalId) -> Value {
         let p = self.ptr_ty();
         let off = (local as i32) * (VAL_SIZE as i32) + 8;
-        let b = self.builder.ins().stack_load(p, types::I8, self.locals_slot, off);
+        let b = self
+            .builder
+            .ins()
+            .stack_load(p, types::I8, self.locals_slot, off);
         self.builder.ins().icmp_imm_s(IntCC::NotEqual, b, 0)
     }
 
     fn copy_val_raw(&mut self, dst_ptr: Value, src_ptr: Value) {
-        let lo = self.builder.ins().load(types::I64, MachMemFlags::trusted(), src_ptr, 0);
-        let hi = self.builder.ins().load(types::I64, MachMemFlags::trusted(), src_ptr, 8);
-        self.builder.ins().store(MachMemFlags::trusted(), lo, dst_ptr, 0);
-        self.builder.ins().store(MachMemFlags::trusted(), hi, dst_ptr, 8);
+        let lo = self
+            .builder
+            .ins()
+            .load(types::I64, MachMemFlags::trusted(), src_ptr, 0);
+        let hi = self
+            .builder
+            .ins()
+            .load(types::I64, MachMemFlags::trusted(), src_ptr, 8);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), lo, dst_ptr, 0);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), hi, dst_ptr, 8);
     }
 
     fn zero_val_raw(&mut self, ptr: Value) {
         let zero = self.builder.ins().iconst(types::I64, 0);
-        self.builder.ins().store(MachMemFlags::trusted(), zero, ptr, 0);
-        self.builder.ins().store(MachMemFlags::trusted(), zero, ptr, 8);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), zero, ptr, 0);
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), zero, ptr, 8);
     }
 
     fn pack_locals_array(&mut self, locals: &[LocalId]) -> Value {
@@ -569,8 +622,14 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         for (i, &loc) in locals.iter().enumerate() {
             let src_off = (loc as i32) * (VAL_SIZE as i32);
             let dst_off = (i as i32) * (VAL_SIZE as i32);
-            let lo = self.builder.ins().stack_load(p, types::I64, self.locals_slot, src_off);
-            let hi = self.builder.ins().stack_load(p, types::I64, self.locals_slot, src_off + 8);
+            let lo = self
+                .builder
+                .ins()
+                .stack_load(p, types::I64, self.locals_slot, src_off);
+            let hi = self
+                .builder
+                .ins()
+                .stack_load(p, types::I64, self.locals_slot, src_off + 8);
             self.builder.ins().stack_store(p, lo, slot, dst_off);
             self.builder.ins().stack_store(p, hi, slot, dst_off + 8);
         }
@@ -608,7 +667,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         let tmp_ptr = self.tmp_out_ptr();
 
         if let Some(&(catch_block, err_local)) = self.catch_stack.last() {
-            let is_err = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_ERR);
+            let is_err = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, TKY_DONE_ERR);
             let on_err = self.builder.create_block();
             let not_err = self.builder.create_block();
             self.builder.ins().brif(is_err, on_err, &[], not_err, &[]);
@@ -626,7 +688,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_OK);
             let ok_block = self.builder.create_block();
             let cancel_block = self.builder.create_block();
-            self.builder.ins().brif(is_ok, ok_block, &[], cancel_block, &[]);
+            self.builder
+                .ins()
+                .brif(is_ok, ok_block, &[], cancel_block, &[]);
 
             self.builder.switch_to_block(cancel_block);
             self.builder.seal_block(cancel_block);
@@ -639,7 +703,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_OK);
             let ok_block = self.builder.create_block();
             let fail_block = self.builder.create_block();
-            self.builder.ins().brif(is_ok, ok_block, &[], fail_block, &[]);
+            self.builder
+                .ins()
+                .brif(is_ok, ok_block, &[], fail_block, &[]);
 
             self.builder.switch_to_block(fail_block);
             self.builder.seal_block(fail_block);
@@ -663,7 +729,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.def_var(self.st_var, st);
         let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_OK);
         let ok_block = self.builder.create_block();
-        self.builder.ins().brif(is_ok, ok_block, &[], self.cleanup_block, &[]);
+        self.builder
+            .ins()
+            .brif(is_ok, ok_block, &[], self.cleanup_block, &[]);
         self.builder.switch_to_block(ok_block);
         self.builder.seal_block(ok_block);
     }
@@ -710,7 +778,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.store_primitive(*dst, TKY_TAG_INT, v);
             }
             MirStmt::ConstBool { dst, value } => {
-                let v = self.builder.ins().iconst(types::I64, if *value { 1 } else { 0 });
+                let v = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, if *value { 1 } else { 0 });
                 self.store_primitive(*dst, TKY_TAG_BOOL, v);
             }
             MirStmt::ConstString { dst, value } => {
@@ -723,7 +794,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             MirStmt::ConstUnit { dst } => {
                 self.store_unit(*dst);
             }
-            MirStmt::Unary { dst, unop: op, operand } => match op {
+            MirStmt::Unary {
+                dst,
+                unop: op,
+                operand,
+            } => match op {
                 UnOp::Neg => {
                     let v = self.load_i64(*operand);
                     let res = self.builder.ins().ineg(v);
@@ -737,7 +812,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     self.store_primitive(*dst, TKY_TAG_BOOL, ext);
                 }
             },
-            MirStmt::Binary { dst, binop: op, lhs, rhs } => match op {
+            MirStmt::Binary {
+                dst,
+                binop: op,
+                lhs,
+                rhs,
+            } => match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                     let lv = self.load_i64(*lhs);
                     let rv = self.load_i64(*rhs);
@@ -799,7 +879,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     self.builder.ins().call(fref, &[dst_ptr, lp, rp]);
                 }
             },
-            MirStmt::MakeBox { dst, kind, tag, fields } => {
+            MirStmt::MakeBox {
+                dst,
+                kind,
+                tag,
+                fields,
+            } => {
                 let kind_val: i64 = match kind {
                     BoxKind::Record => 2,
                     BoxKind::Adt => 3,
@@ -816,7 +901,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     &[p, types::I32, types::I32, types::I32, p],
                     None,
                 );
-                self.builder.ins().call(fref, &[dst_ptr, kv, tv, nf, arr_ptr]);
+                self.builder
+                    .ins()
+                    .call(fref, &[dst_ptr, kv, tv, nf, arr_ptr]);
             }
             MirStmt::BoxGet { dst, target, index } => {
                 let dst_ptr = self.local_ptr(*dst);
@@ -840,7 +927,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let fref = self.get_extern_fref("tky_cl_list_new", &[p, types::I32, p], None);
                 self.builder.ins().call(fref, &[dst_ptr, len_v, arr_ptr]);
             }
-            MirStmt::MakeClosure { dst, fn_symbol, captures } => {
+            MirStmt::MakeClosure {
+                dst,
+                fn_symbol,
+                captures,
+            } => {
                 let closure_fref = self.get_internal_fref(
                     fn_symbol,
                     &[p, p, p, types::I32, p, p],
@@ -851,9 +942,16 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let dst_ptr = self.local_ptr(*dst);
                 let ncap = self.builder.ins().iconst(types::I32, captures.len() as i64);
                 let fref = self.get_extern_fref("tky_cl_closure_new", &[p, p, types::I32, p], None);
-                self.builder.ins().call(fref, &[dst_ptr, fn_addr, ncap, arr_ptr]);
+                self.builder
+                    .ins()
+                    .call(fref, &[dst_ptr, fn_addr, ncap, arr_ptr]);
             }
-            MirStmt::CallDirect { dst, symbol, args, env_var } => {
+            MirStmt::CallDirect {
+                dst,
+                symbol,
+                args,
+                env_var,
+            } => {
                 let env_p = self.env_ptr(env_var);
                 let mut sig_tys = Vec::with_capacity(args.len() + 3);
                 sig_tys.push(p);
@@ -874,7 +972,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(*dst));
             }
-            MirStmt::CallClosure { dst, closure, args, env_var } => {
+            MirStmt::CallClosure {
+                dst,
+                closure,
+                args,
+                env_var,
+            } => {
                 let env_p = self.env_ptr(env_var);
                 let cls_ptr = self.local_ptr(*closure);
                 let arr_ptr = self.pack_locals_array(args);
@@ -885,17 +988,27 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     &[p, p, p, types::I32, p, p],
                     Some(types::I32),
                 );
-                let call = self
-                    .builder
-                    .ins()
-                    .call(fref, &[self.ctx_val, env_p, cls_ptr, argc, arr_ptr, tmp_ptr]);
+                let call = self.builder.ins().call(
+                    fref,
+                    &[self.ctx_val, env_p, cls_ptr, argc, arr_ptr, tmp_ptr],
+                );
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(*dst));
             }
-            MirStmt::CallBuiltin { dst, builtin, args, env_var } => {
+            MirStmt::CallBuiltin {
+                dst,
+                builtin,
+                args,
+                env_var,
+            } => {
                 self.lower_builtin(*dst, *builtin, args, env_var);
             }
-            MirStmt::CallForeign { dst, c_symbol, args, ret } => {
+            MirStmt::CallForeign {
+                dst,
+                c_symbol,
+                args,
+                ret,
+            } => {
                 self.lower_foreign(*dst, c_symbol, args, *ret)?;
             }
             MirStmt::CallForeignTs { .. } => {
@@ -904,7 +1017,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         .to_string(),
                 );
             }
-            MirStmt::CapGetOp { dst, cap_slot, op_idx, env_var } => {
+            MirStmt::CapGetOp {
+                dst,
+                cap_slot,
+                op_idx,
+                env_var,
+            } => {
                 let dst_ptr = self.local_ptr(*dst);
                 let env_p = self.env_ptr(env_var);
                 let cs = self.builder.ins().iconst(types::I32, i64::from(*cap_slot));
@@ -916,32 +1034,45 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 );
                 self.builder.ins().call(fref, &[dst_ptr, env_p, cs, oi]);
             }
-            MirStmt::MakeLayerSingle { dst, cap_slot, vtable } => {
+            MirStmt::MakeLayerSingle {
+                dst,
+                cap_slot,
+                vtable,
+            } => {
                 let dst_ptr = self.local_ptr(*dst);
                 let vt_ptr = self.local_ptr(*vtable);
                 let cs = self.builder.ins().iconst(types::I32, i64::from(*cap_slot));
                 let fref = self.get_extern_fref("tky_cl_layer_single", &[p, types::I32, p], None);
                 self.builder.ins().call(fref, &[dst_ptr, cs, vt_ptr]);
             }
-            MirStmt::MakeLayerEffect { dst, cap_slot, build_fn } => {
+            MirStmt::MakeLayerEffect {
+                dst,
+                cap_slot,
+                build_fn,
+            } => {
                 let dst_ptr = self.local_ptr(*dst);
                 let bf_ptr = self.local_ptr(*build_fn);
                 let cs = self.builder.ins().iconst(types::I32, i64::from(*cap_slot));
                 let fref = self.get_extern_fref("tky_cl_layer_effect", &[p, types::I32, p], None);
                 self.builder.ins().call(fref, &[dst_ptr, cs, bf_ptr]);
             }
-            MirStmt::MakeLayerScoped { dst, cap_slot, acquire_fn, release_fn, make_fn } => {
+            MirStmt::MakeLayerScoped {
+                dst,
+                cap_slot,
+                acquire_fn,
+                release_fn,
+                make_fn,
+            } => {
                 let dst_ptr = self.local_ptr(*dst);
                 let acq_ptr = self.local_ptr(*acquire_fn);
                 let rel_ptr = self.local_ptr(*release_fn);
                 let mk_ptr = self.local_ptr(*make_fn);
                 let cs = self.builder.ins().iconst(types::I32, i64::from(*cap_slot));
-                let fref = self.get_extern_fref(
-                    "tky_cl_layer_scoped",
-                    &[p, types::I32, p, p, p],
-                    None,
-                );
-                self.builder.ins().call(fref, &[dst_ptr, cs, acq_ptr, rel_ptr, mk_ptr]);
+                let fref =
+                    self.get_extern_fref("tky_cl_layer_scoped", &[p, types::I32, p, p, p], None);
+                self.builder
+                    .ins()
+                    .call(fref, &[dst_ptr, cs, acq_ptr, rel_ptr, mk_ptr]);
             }
             MirStmt::LayerMerge { dst, base, other } => {
                 let dst_ptr = self.local_ptr(*dst);
@@ -950,7 +1081,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let fref = self.get_extern_fref("tky_cl_layer_merge", &[p, p, p], None);
                 self.builder.ins().call(fref, &[dst_ptr, bp, op]);
             }
-            MirStmt::WithLayerEnv { env_name, parent_env, layer, body } => {
+            MirStmt::WithLayerEnv {
+                env_name,
+                parent_env,
+                layer,
+                body,
+            } => {
                 let env_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     ENV_SIZE,
@@ -960,7 +1096,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let parent_p = self.env_ptr(parent_env);
                 let layer_ptr = self.local_ptr(*layer);
                 let fref = self.get_extern_fref("tky_cl_env_apply_layer", &[p, p, p], None);
-                self.builder.ins().call(fref, &[child_env_ptr, parent_p, layer_ptr]);
+                self.builder
+                    .ins()
+                    .call(fref, &[child_env_ptr, parent_p, layer_ptr]);
 
                 let prev = self.env_map.insert(env_name.clone(), child_env_ptr);
                 for s in body {
@@ -990,12 +1128,21 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 }
                 self.terminated = true;
             }
-            MirStmt::If { cond, then_body, else_body, dst, then_val, else_val } => {
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                dst,
+                then_val,
+                else_val,
+            } => {
                 let cond_b = self.load_bool(*cond);
                 let then_block = self.builder.create_block();
                 let else_block = self.builder.create_block();
                 let merge_block = self.builder.create_block();
-                self.builder.ins().brif(cond_b, then_block, &[], else_block, &[]);
+                self.builder
+                    .ins()
+                    .brif(cond_b, then_block, &[], else_block, &[]);
 
                 self.builder.switch_to_block(then_block);
                 self.builder.seal_block(then_block);
@@ -1035,7 +1182,13 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.seal_block(merge_block);
                 self.terminated = then_term && else_term;
             }
-            MirStmt::Catch { try_body, try_val, err_local, arms, dst } => {
+            MirStmt::Catch {
+                try_body,
+                try_val,
+                err_local,
+                arms,
+                dst,
+            } => {
                 let catch_block = self.builder.create_block();
                 let done_block = self.builder.create_block();
                 let mut any_reaches_done = false;
@@ -1073,8 +1226,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     match arm.error_tag {
                         Some(tag) => {
                             let matched =
-                                self.builder.ins().icmp_imm_s(IntCC::Equal, etag, i64::from(tag));
-                            self.builder.ins().brif(matched, arm_block, &[], next_block, &[]);
+                                self.builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, etag, i64::from(tag));
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
                         }
                         None => {
                             self.builder.ins().jump(arm_block, &[]);
@@ -1134,7 +1291,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.seal_block(done_block);
                 self.terminated = !any_reaches_done;
             }
-            MirStmt::Match { scrutinee, arms, dst } => {
+            MirStmt::Match {
+                scrutinee,
+                arms,
+                dst,
+            } => {
                 let done_block = self.builder.create_block();
                 let mut any_reaches_done = false;
                 let mut fallthrough_reachable = true;
@@ -1150,7 +1311,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         MirPatCond::IntEq { value: v } => {
                             let sv = self.load_i64(*scrutinee);
                             let matched = self.builder.ins().icmp_imm_s(IntCC::Equal, sv, *v);
-                            self.builder.ins().brif(matched, arm_block, &[], next_block, &[]);
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
                         }
                         MirPatCond::BoolEq { value: b } => {
                             let sb = self.load_bool(*scrutinee);
@@ -1159,7 +1322,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                                 sb,
                                 if *b { 1 } else { 0 },
                             );
-                            self.builder.ins().brif(matched, arm_block, &[], next_block, &[]);
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
                         }
                         MirPatCond::StrEq { value: s } => {
                             let sp = self.local_ptr(*scrutinee);
@@ -1169,7 +1334,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                             let call = self.builder.ins().call(fref, &[sp, lit_p]);
                             let eq = self.builder.inst_results(call)[0];
                             let matched = self.builder.ins().icmp_imm_s(IntCC::NotEqual, eq, 0);
-                            self.builder.ins().brif(matched, arm_block, &[], next_block, &[]);
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
                         }
                         MirPatCond::TagEq { tag: t } => {
                             let sp = self.local_ptr(*scrutinee);
@@ -1178,8 +1345,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                             let call = self.builder.ins().call(fref, &[sp]);
                             let tag = self.builder.inst_results(call)[0];
                             let matched =
-                                self.builder.ins().icmp_imm_s(IntCC::Equal, tag, i64::from(*t));
-                            self.builder.ins().brif(matched, arm_block, &[], next_block, &[]);
+                                self.builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, tag, i64::from(*t));
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
                         }
                     }
 
@@ -1308,8 +1479,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::IoReadBytes => {
                 let n = self.load_i64(args[0]);
                 let tmp = self.tmp_out_ptr();
-                let fref =
-                    self.get_extern_fref("tky_cl_io_read_bytes", &[types::I64, p], Some(types::I32));
+                let fref = self.get_extern_fref(
+                    "tky_cl_io_read_bytes",
+                    &[types::I64, p],
+                    Some(types::I32),
+                );
                 let call = self.builder.ins().call(fref, &[n, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
@@ -1330,8 +1504,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.store_primitive(dst, TKY_TAG_INT, now);
             }
             BuiltinOp::FiberYieldNow => {
-                let fref =
-                    self.get_extern_fref("tky_fiber_yield_now", &[p], Some(types::I32));
+                let fref = self.get_extern_fref("tky_fiber_yield_now", &[p], Some(types::I32));
                 let call = self.builder.ins().call(fref, &[self.ctx_val]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_unit_status(st);
@@ -1348,15 +1521,17 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_fiber_fork", &[p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
             BuiltinOp::FiberJoin => {
                 let a0 = self.local_ptr(args[0]);
                 let tmp = self.tmp_out_ptr();
-                let fref =
-                    self.get_extern_fref("tky_cl_fiber_join", &[p, p, p], Some(types::I32));
+                let fref = self.get_extern_fref("tky_cl_fiber_join", &[p, p, p], Some(types::I32));
                 let call = self.builder.ins().call(fref, &[self.ctx_val, a0, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
@@ -1367,7 +1542,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_fiber_zip", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1376,7 +1554,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_fiber_all", &[p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1452,7 +1633,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_list_map", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1461,11 +1645,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a1 = self.local_ptr(args[1]);
                 let a2 = self.local_ptr(args[2]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref(
-                    "tky_cl_list_fold",
-                    &[p, p, p, p, p, p],
-                    Some(types::I32),
-                );
+                let fref =
+                    self.get_extern_fref("tky_cl_list_fold", &[p, p, p, p, p, p], Some(types::I32));
                 let call = self
                     .builder
                     .ins()
@@ -1524,8 +1705,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a0 = self.local_ptr(args[0]);
                 let a1 = self.local_ptr(args[1]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref("tky_cl_fiber_race", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let fref =
+                    self.get_extern_fref("tky_cl_fiber_race", &[p, p, p, p, p], Some(types::I32));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1539,7 +1724,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     &[p, p, types::I64, p, p],
                     Some(types::I32),
                 );
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, ms, thunk, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, ms, thunk, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1548,8 +1736,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a0 = self.local_ptr(args[0]);
                 let a1 = self.local_ptr(args[1]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref("tky_cl_scope_ensuring", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_scope_ensuring",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1558,8 +1753,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a0 = self.local_ptr(args[0]);
                 let a1 = self.local_ptr(args[1]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref("tky_cl_scope_on_interrupt", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_scope_on_interrupt",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1568,8 +1770,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a0 = self.local_ptr(args[0]);
                 let a1 = self.local_ptr(args[1]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref("tky_cl_layer_provide", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_layer_provide",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1588,14 +1797,16 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::ScheduleExponential => {
                 let dst_ptr = self.local_ptr(dst);
                 let ms = self.load_i64(args[0]);
-                let fref = self.get_extern_fref("tky_cl_schedule_exponential", &[p, types::I64], None);
+                let fref =
+                    self.get_extern_fref("tky_cl_schedule_exponential", &[p, types::I64], None);
                 self.builder.ins().call(fref, &[dst_ptr, ms]);
             }
             BuiltinOp::ScheduleMaxRetries => {
                 let dst_ptr = self.local_ptr(dst);
                 let n = self.load_i64(args[0]);
                 let s = self.local_ptr(args[1]);
-                let fref = self.get_extern_fref("tky_cl_schedule_max_retries", &[p, types::I64, p], None);
+                let fref =
+                    self.get_extern_fref("tky_cl_schedule_max_retries", &[p, types::I64, p], None);
                 self.builder.ins().call(fref, &[dst_ptr, n, s]);
             }
             BuiltinOp::ScheduleRetry => {
@@ -1603,8 +1814,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let s = self.local_ptr(args[0]);
                 let thunk = self.local_ptr(args[1]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref("tky_cl_schedule_retry", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, s, thunk, tmp]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_schedule_retry",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, s, thunk, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1616,7 +1834,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::DeferredSucceed => {
                 let d = self.local_ptr(args[0]);
                 let v = self.local_ptr(args[1]);
-                let fref = self.get_extern_fref("tky_cl_deferred_succeed", &[p, p], Some(types::I8));
+                let fref =
+                    self.get_extern_fref("tky_cl_deferred_succeed", &[p, p], Some(types::I8));
                 let call = self.builder.ins().call(fref, &[d, v]);
                 let b = self.builder.inst_results(call)[0];
                 let b64 = self.builder.ins().uextend(types::I64, b);
@@ -1625,7 +1844,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::DeferredAwait => {
                 let d = self.local_ptr(args[0]);
                 let tmp = self.tmp_out_ptr();
-                let fref = self.get_extern_fref("tky_cl_deferred_await", &[p, p, p], Some(types::I32));
+                let fref =
+                    self.get_extern_fref("tky_cl_deferred_await", &[p, p, p], Some(types::I32));
                 let call = self.builder.ins().call(fref, &[self.ctx_val, d, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
@@ -1682,7 +1902,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     &[p, p, p, types::I64, p, p],
                     Some(types::I32),
                 );
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, sem, permits, thunk, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, sem, permits, thunk, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1696,11 +1919,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::StrByteAt => {
                 let a0 = self.local_ptr(args[0]);
                 let idx = self.load_i64(args[1]);
-                let fref = self.get_extern_fref(
-                    "tky_cl_str_byte_at",
-                    &[p, types::I64],
-                    Some(types::I64),
-                );
+                let fref =
+                    self.get_extern_fref("tky_cl_str_byte_at", &[p, types::I64], Some(types::I64));
                 let call = self.builder.ins().call(fref, &[a0, idx]);
                 let v = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, v);
@@ -1710,11 +1930,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a0 = self.local_ptr(args[0]);
                 let start = self.load_i64(args[1]);
                 let end = self.load_i64(args[2]);
-                let fref = self.get_extern_fref(
-                    "tky_cl_str_slice",
-                    &[p, p, types::I64, types::I64],
-                    None,
-                );
+                let fref =
+                    self.get_extern_fref("tky_cl_str_slice", &[p, p, types::I64, types::I64], None);
                 self.builder.ins().call(fref, &[d, a0, start, end]);
             }
             BuiltinOp::StrFromByte => {
@@ -1742,8 +1959,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::StrStartsWith => {
                 let a0 = self.local_ptr(args[0]);
                 let a1 = self.local_ptr(args[1]);
-                let fref =
-                    self.get_extern_fref("tky_cl_str_starts_with", &[p, p], Some(types::I8));
+                let fref = self.get_extern_fref("tky_cl_str_starts_with", &[p, p], Some(types::I8));
                 let call = self.builder.ins().call(fref, &[a0, a1]);
                 let b = self.builder.inst_results(call)[0];
                 let ext = self.builder.ins().uextend(types::I64, b);
@@ -1947,7 +2163,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_array_map", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1962,8 +2181,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     &[p, p, p, p, p, p],
                     Some(types::I32),
                 );
-                let call =
-                    self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, a2, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, a2, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -1974,7 +2195,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_array_filter", &[p, p, p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
@@ -2134,7 +2358,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::MutArrayWithCapacity => {
                 let d = self.local_ptr(dst);
                 let cap = self.load_i64(args[0]);
-                let fref = self.get_extern_fref("tky_cl_mut_array_with_capacity", &[p, types::I64], None);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_array_with_capacity", &[p, types::I64], None);
                 self.builder.ins().call(fref, &[d, cap]);
             }
             BuiltinOp::MutArrayLen => {
@@ -2350,7 +2575,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::MutBufWithCapacity => {
                 let d = self.local_ptr(dst);
                 let cap = self.load_i64(args[0]);
-                let fref = self.get_extern_fref("tky_cl_mut_buf_with_capacity", &[p, types::I64], None);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_buf_with_capacity", &[p, types::I64], None);
                 self.builder.ins().call(fref, &[d, cap]);
             }
             BuiltinOp::MutBufLen => {
@@ -2363,7 +2589,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::MutBufByteAt => {
                 let a0 = self.local_ptr(args[0]);
                 let idx = self.load_i64(args[1]);
-                let fref = self.get_extern_fref("tky_cl_mut_buf_byte_at", &[p, types::I64], Some(types::I64));
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_byte_at",
+                    &[p, types::I64],
+                    Some(types::I64),
+                );
                 let call = self.builder.ins().call(fref, &[a0, idx]);
                 let n = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, n);
@@ -2442,13 +2672,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             BuiltinOp::MutBufResizeZero => {
                 let a0 = self.local_ptr(args[0]);
                 let n = self.load_i64(args[1]);
-                let fref = self.get_extern_fref("tky_cl_mut_buf_resize_zero", &[p, types::I64], None);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_buf_resize_zero", &[p, types::I64], None);
                 self.builder.ins().call(fref, &[a0, n]);
                 self.store_unit(dst);
             }
             BuiltinOp::MutBufIsAligned64 => {
                 let a0 = self.local_ptr(args[0]);
-                let fref = self.get_extern_fref("tky_cl_mut_buf_is_aligned64", &[p], Some(types::I8));
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_buf_is_aligned64", &[p], Some(types::I8));
                 let call = self.builder.ins().call(fref, &[a0]);
                 let b = self.builder.inst_results(call)[0];
                 let ext = self.builder.ins().uextend(types::I64, b);

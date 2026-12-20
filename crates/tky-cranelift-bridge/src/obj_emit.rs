@@ -8,7 +8,9 @@ use object::{
     SymbolFlags, SymbolKind, SymbolScope,
 };
 use std::collections::BTreeMap;
-use target_lexicon::{Architecture as LexArch, BinaryFormat as LexFormat, Endianness as LexEndian, Triple};
+use target_lexicon::{
+    Architecture as LexArch, BinaryFormat as LexFormat, Endianness as LexEndian, Triple,
+};
 
 pub struct NativeObjectEmitter {
     obj: Object<'static>,
@@ -71,7 +73,8 @@ impl NativeObjectEmitter {
             flags: SymbolFlags::None,
         });
         self.symbols.insert(sym_name.clone(), sym_id);
-        self.strings.insert(value.to_string(), (id, sym_name.clone()));
+        self.strings
+            .insert(value.to_string(), (id, sym_name.clone()));
         (id, sym_name)
     }
 
@@ -143,9 +146,7 @@ impl NativeObjectEmitter {
                             )
                         })?
                 }
-                FinalizedRelocTarget::ExternalName(ExternalName::LibCall(lc)) => {
-                    lc.to_string()
-                }
+                FinalizedRelocTarget::ExternalName(ExternalName::LibCall(lc)) => lc.to_string(),
                 FinalizedRelocTarget::Func(_) => {
                     return Err(format!("unexpected Func reloc target in {}", name));
                 }
@@ -155,7 +156,8 @@ impl NativeObjectEmitter {
             };
 
             let sym_id = self.get_or_declare_external(&target_name);
-            let (flags, addend) = map_reloc(self.binary_format, self.arch, reloc.kind, reloc.addend)?;
+            let (flags, addend) =
+                map_reloc(self.binary_format, self.arch, reloc.kind, reloc.addend)?;
             self.obj
                 .add_relocation(
                     section,

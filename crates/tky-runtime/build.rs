@@ -7,9 +7,18 @@ fn main() {
     let csrc_dir = manifest_dir.join("csrc");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
-    println!("cargo:rerun-if-changed={}", csrc_dir.join("tky_rt.h").display());
-    println!("cargo:rerun-if-changed={}", csrc_dir.join("tky_rt.c").display());
-    println!("cargo:rerun-if-changed={}", csrc_dir.join("tky_ctx_switch.S").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        csrc_dir.join("tky_rt.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        csrc_dir.join("tky_rt.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        csrc_dir.join("tky_ctx_switch.S").display()
+    );
 
     let rt_obj = out_dir.join("tky_rt.o");
     let ctx_obj = out_dir.join("tky_ctx_switch.o");

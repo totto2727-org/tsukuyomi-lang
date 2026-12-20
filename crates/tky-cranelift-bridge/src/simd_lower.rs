@@ -167,10 +167,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         let off = self.load_i64(byte_offset_local);
 
         let non_null = self.builder.ins().icmp_imm_s(IntCC::NotEqual, base_ptr, 0);
-        let len_ok = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, byte_len, access_bytes);
+        let len_ok =
+            self.builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, byte_len, access_bytes);
         let max_off = self.builder.ins().iadd_imm_s(byte_len, -access_bytes);
         let off_nonneg = self
             .builder
@@ -745,12 +745,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     .ins()
                     .store(MachMemFlags::new().with_notrap(), lv, addr, 0);
             }
-            WireStmt::SimdUnary {
-                dst,
-                ty,
-                unop,
-                src,
-            } => {
+            WireStmt::SimdUnary { dst, ty, unop, src } => {
                 let vty = simd_cl_type(*ty);
                 let v = self.use_simd(*src, vty)?;
                 let res = match unop {
@@ -907,8 +902,8 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let out_i64 = match reduceop {
                     WireSimdReduceOp::ReduceAdd => self.lower_simd_reduce_add(*ty, lv),
                     WireSimdReduceOp::Dot => {
-                        let rhs_id = rhs
-                            .ok_or_else(|| "SimdReduce::Dot requires rhs vector".to_string())?;
+                        let rhs_id =
+                            rhs.ok_or_else(|| "SimdReduce::Dot requires rhs vector".to_string())?;
                         let rv = self.use_simd(rhs_id, vty)?;
                         self.lower_simd_dot(*ty, lv, rv)
                     }
@@ -1068,13 +1063,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.emit_check_unit_status(sf_st);
                 let chunk_limit = self.builder.ins().iadd_imm_s(outer_idx_param, *chunk_elems);
                 let chunk_end = self.builder.ins().smin(chunk_limit, end_v);
-                self.builder.ins().jump(inner_hdr, &[outer_idx_param.into()]);
+                self.builder
+                    .ins()
+                    .jump(inner_hdr, &[outer_idx_param.into()]);
 
                 self.builder.switch_to_block(inner_hdr);
-                let icond = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedLessThan, inner_idx_param, chunk_end);
+                let icond =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::SignedLessThan, inner_idx_param, chunk_end);
                 self.builder
                     .ins()
                     .brif(icond, inner_body, &[], outer_latch, &[]);
@@ -1108,7 +1105,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
 
                 self.builder.switch_to_block(outer_latch);
                 self.builder.seal_block(outer_latch);
-                self.builder.ins().jump(outer_hdr, &[inner_idx_param.into()]);
+                self.builder
+                    .ins()
+                    .jump(outer_hdr, &[inner_idx_param.into()]);
                 self.builder.seal_block(outer_hdr);
 
                 self.builder.switch_to_block(after_loop);

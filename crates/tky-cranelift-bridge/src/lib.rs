@@ -108,8 +108,8 @@ pub fn emit_object(program: &MirWireProgram, object_path: &Path) -> Result<usize
 
 /// Parse a `MirWireProgram` JSON string and emit a native host `.o` object file at `object_path`.
 pub fn emit_object_from_json(mir_json: &str, object_path: &Path) -> Result<usize, String> {
-    let program: MirWireProgram =
-        serde_json::from_str(mir_json).map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    let program: MirWireProgram = serde_json::from_str(mir_json)
+        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
     emit_object(&program, object_path)
 }
 
@@ -212,10 +212,8 @@ mod tests {
 
     #[test]
     fn c_abi_emits_object_links_with_tky_rt_and_runs_zero_leaks() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tky_cranelift_bridge_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tky_cranelift_bridge_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
 
@@ -257,7 +255,9 @@ mod tests {
         let c_json = CString::new(mir_json).expect("c_json");
         let c_obj = CString::new(obj_path.to_str().expect("obj_path")).expect("c_obj");
         let err_ptr = unsafe { tky_cranelift_emit_object_cstr(c_json.as_ptr(), c_obj.as_ptr()) };
-        let err_msg = unsafe { CStr::from_ptr(err_ptr) }.to_str().expect("utf8 err");
+        let err_msg = unsafe { CStr::from_ptr(err_ptr) }
+            .to_str()
+            .expect("utf8 err");
         assert!(err_msg.is_empty(), "expected empty error, got: {}", err_msg);
         assert!(obj_path.is_file(), "object file must exist");
 
@@ -300,7 +300,9 @@ mod tests {
         let c_json = CString::new("{ not valid json").expect("c_json");
         let c_obj = CString::new("/tmp/never_written.o").expect("c_obj");
         let err_ptr = unsafe { tky_cranelift_emit_object_cstr(c_json.as_ptr(), c_obj.as_ptr()) };
-        let err_msg = unsafe { CStr::from_ptr(err_ptr) }.to_str().expect("utf8 err");
+        let err_msg = unsafe { CStr::from_ptr(err_ptr) }
+            .to_str()
+            .expect("utf8 err");
         assert!(
             err_msg.contains("invalid MirWireProgram JSON"),
             "expected JSON parse error, got: {}",
@@ -328,10 +330,8 @@ mod tests {
         let program: MirWireProgram =
             serde_json::from_str(legacy_json).expect("legacy json deserializes");
         assert_eq!(program.functions[0].simd_locals_count, 0);
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tky_cl_legacy_simd_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tky_cl_legacy_simd_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
         let obj_path = tmp_dir.join("legacy.o");
@@ -355,7 +355,10 @@ mod tests {
         push(r#"{"op":"CallBuiltin","dst":0,"builtin":"SlabAllocBytes","args":[6]}"#.to_string());
         push(r#"{"op":"CallBuiltin","dst":1,"builtin":"SlabAllocBytes","args":[6]}"#.to_string());
         push(r#"{"op":"CallBuiltin","dst":2,"builtin":"MutBufNew","args":[]}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"MutBufResizeZero","args":[2,6]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"MutBufResizeZero","args":[2,6]}"#
+                .to_string(),
+        );
         push(r#"{"op":"ConstInt","dst":3,"value":0}"#.to_string());
         push(r#"{"op":"ConstInt","dst":4,"value":4}"#.to_string());
         push(r#"{"op":"ConstInt","dst":5,"value":16}"#.to_string());
@@ -364,7 +367,9 @@ mod tests {
         // Check alignment
         push(r#"{"op":"CallBuiltin","dst":11,"builtin":"SlabIsAligned64","args":[0]}"#.to_string());
         push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertTrue","args":[11]}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":11,"builtin":"MutBufIsAligned64","args":[2]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":11,"builtin":"MutBufIsAligned64","args":[2]}"#.to_string(),
+        );
         push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertTrue","args":[11]}"#.to_string());
 
         // Check overlap (disjoint slabs & mutbuf -> false; self-overlap -> true)
@@ -420,182 +425,415 @@ mod tests {
         push(r#"{"op":"ConstInt","dst":16,"value":0}"#.to_string());
         push(r#"{"op":"SimdScalarLoad","dst":17,"ty":"I32x4","buf_kind":"MutBuf","buf":2,"byte_offset":16}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":4}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         push(r#"{"op":"ConstInt","dst":16,"value":10008}"#.to_string());
         push(r#"{"op":"SimdScalarLoad","dst":17,"ty":"I32x4","buf_kind":"MutBuf","buf":2,"byte_offset":16}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":7510}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // I8x16 / U8x16: add_sat, sub_sat, mul, swizzle, cmp, bitmask, any_true, all_true, bitselect, reduce_add, dot
         push(r#"{"op":"SimdConst","dst":0,"ty":"U8x16","bytes":[250,250,1,2,3,4,5,6,7,8,9,10,11,12,13,14]}"#.to_string());
         push(r#"{"op":"ConstInt","dst":16,"value":20}"#.to_string());
         push(r#"{"op":"SimdSplat","dst":1,"ty":"U8x16","scalar":16}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"U8x16","binop":"AddSat","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"U8x16","binop":"AddSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":2,"lane":0}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":255}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"U8x16","binop":"SubSat","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"U8x16","binop":"SubSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":2,"lane":2}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":0}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"U8x16","binop":"Mul","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"U8x16","binop":"Mul","lhs":0,"rhs":1}"#.to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":2,"lane":2}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":20}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdConst","dst":3,"ty":"U8x16","bytes":[15,0,1,2,200,0,0,0,0,0,0,0,0,0,0,0]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":4,"ty":"U8x16","binop":"Swizzle","lhs":0,"rhs":3}"#.to_string());
+        push(
+            r#"{"op":"SimdBinary","dst":4,"ty":"U8x16","binop":"Swizzle","lhs":0,"rhs":3}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":4,"lane":0}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":14}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":4,"lane":4}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":0}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdCmp","dst":5,"ty":"U8x16","cond":"Gt","lhs":0,"rhs":1}"#.to_string());
         push(r#"{"op":"SimdTest","dst":17,"ty":"U8x16","testop":"Bitmask","src":5}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":3}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdTest","dst":22,"ty":"U8x16","testop":"AnyTrue","src":5}"#.to_string());
         push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertTrue","args":[22]}"#.to_string());
         push(r#"{"op":"SimdTest","dst":22,"ty":"U8x16","testop":"AllTrue","src":5}"#.to_string());
         push(r#"{"op":"Unary","dst":22,"unop":"Not","operand":22}"#.to_string());
         push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertTrue","args":[22]}"#.to_string());
-        push(r#"{"op":"SimdBitselect","dst":6,"ty":"U8x16","mask":5,"on_true":0,"on_false":1}"#.to_string());
+        push(
+            r#"{"op":"SimdBitselect","dst":6,"ty":"U8x16","mask":5,"on_true":0,"on_false":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":6,"lane":0}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":250}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U8x16","vec":6,"lane":2}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":20}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // I8x16 signed add_sat, reduce_add, dot
         push(r#"{"op":"SimdConst","dst":0,"ty":"I8x16","bytes":[120,128,1,2,0,0,0,0,0,0,0,0,0,0,0,0]}"#.to_string());
         push(r#"{"op":"ConstInt","dst":16,"value":10}"#.to_string());
         push(r#"{"op":"SimdSplat","dst":1,"ty":"I8x16","scalar":16}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"I8x16","binop":"AddSat","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"I8x16","binop":"AddSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I8x16","vec":2,"lane":0}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":127}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"I8x16","reduceop":"ReduceAdd","lhs":0}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"I8x16","reduceop":"ReduceAdd","lhs":0}"#
+                .to_string(),
+        );
         push(r#"{"op":"ConstInt","dst":18,"value":-5}"#.to_string()); // 120 - 128 + 1 + 2 = -5
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"I8x16","reduceop":"Dot","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"I8x16","reduceop":"Dot","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"ConstInt","dst":18,"value":-50}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // I32x4 / U32x4: AddSat, SubSat, Min, Max, Abs, Neg, Shl, Sshr, Ushr, ReduceAdd, Dot, I32x4ToF32x4
-        let i32_a: Vec<u8> = [i32::MAX, -10i32, 3, 4].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let i32_b: Vec<u8> = [10i32, 20, -2, 5].iter().flat_map(|x| x.to_le_bytes()).collect();
-        push(format!(r#"{{"op":"SimdConst","dst":0,"ty":"I32x4","bytes":{:?}}}"#, i32_a));
-        push(format!(r#"{{"op":"SimdConst","dst":1,"ty":"I32x4","bytes":{:?}}}"#, i32_b));
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"I32x4","binop":"AddSat","lhs":0,"rhs":1}"#.to_string());
+        let i32_a: Vec<u8> = [i32::MAX, -10i32, 3, 4]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let i32_b: Vec<u8> = [10i32, 20, -2, 5]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        push(format!(
+            r#"{{"op":"SimdConst","dst":0,"ty":"I32x4","bytes":{:?}}}"#,
+            i32_a
+        ));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":1,"ty":"I32x4","bytes":{:?}}}"#,
+            i32_b
+        ));
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"I32x4","binop":"AddSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I32x4","vec":2,"lane":0}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, i32::MAX));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"I32x4","binop":"SubSat","lhs":0,"rhs":1}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            i32::MAX
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"I32x4","binop":"SubSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdUnary","dst":3,"ty":"I32x4","unop":"Abs","src":1}"#.to_string());
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I32x4","vec":3,"lane":2}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":2}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdUnary","dst":3,"ty":"I32x4","unop":"Neg","src":1}"#.to_string());
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I32x4","vec":3,"lane":0}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":-10}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"ConstInt","dst":20,"value":1}"#.to_string());
-        push(r#"{"op":"SimdShift","dst":4,"ty":"I32x4","shiftop":"Shl","vec":1,"shift":20}"#.to_string());
+        push(
+            r#"{"op":"SimdShift","dst":4,"ty":"I32x4","shiftop":"Shl","vec":1,"shift":20}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I32x4","vec":4,"lane":1}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":40}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdShift","dst":4,"ty":"I32x4","shiftop":"Sshr","vec":1,"shift":20}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdShift","dst":4,"ty":"I32x4","shiftop":"Sshr","vec":1,"shift":20}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I32x4","vec":4,"lane":2}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":-1}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdShift","dst":4,"ty":"U32x4","shiftop":"Ushr","vec":1,"shift":20}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdShift","dst":4,"ty":"U32x4","shiftop":"Ushr","vec":1,"shift":20}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U32x4","vec":4,"lane":2}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, ((-2i32) as u32) >> 1));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"I32x4","reduceop":"Dot","lhs":0,"rhs":1}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            ((-2i32) as u32) >> 1
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"I32x4","reduceop":"Dot","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         let expected_dot = (i32::MAX as i64) * 10 + (-10i64) * 20 + 3 * (-2) + 4 * 5;
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, expected_dot));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            expected_dot
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // U32x4 AddSat / SubSat
-        let u32_a: Vec<u8> = [u32::MAX - 5, 10u32, 0, 100].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let u32_b: Vec<u8> = [10u32, 20, 1, 25].iter().flat_map(|x| x.to_le_bytes()).collect();
-        push(format!(r#"{{"op":"SimdConst","dst":0,"ty":"U32x4","bytes":{:?}}}"#, u32_a));
-        push(format!(r#"{{"op":"SimdConst","dst":1,"ty":"U32x4","bytes":{:?}}}"#, u32_b));
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"U32x4","binop":"AddSat","lhs":0,"rhs":1}"#.to_string());
+        let u32_a: Vec<u8> = [u32::MAX - 5, 10u32, 0, 100]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let u32_b: Vec<u8> = [10u32, 20, 1, 25]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        push(format!(
+            r#"{{"op":"SimdConst","dst":0,"ty":"U32x4","bytes":{:?}}}"#,
+            u32_a
+        ));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":1,"ty":"U32x4","bytes":{:?}}}"#,
+            u32_b
+        ));
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"U32x4","binop":"AddSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U32x4","vec":2,"lane":0}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, u32::MAX));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"U32x4","binop":"SubSat","lhs":0,"rhs":1}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            u32::MAX
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"U32x4","binop":"SubSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U32x4","vec":2,"lane":1}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":0}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // I16x8 / U16x8 / I64x2 / U64x2 / Widen
-        let i16_a: Vec<u8> = [100i16, -200, 300, -400, 1, 2, 3, 4].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let i16_b: Vec<u8> = [2i16, 3, 4, 5, 6, 7, 8, 9].iter().flat_map(|x| x.to_le_bytes()).collect();
-        push(format!(r#"{{"op":"SimdConst","dst":0,"ty":"I16x8","bytes":{:?}}}"#, i16_a));
-        push(format!(r#"{{"op":"SimdConst","dst":1,"ty":"I16x8","bytes":{:?}}}"#, i16_b));
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"I16x8","binop":"Mul","lhs":0,"rhs":1}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"I16x8","reduceop":"ReduceAdd","lhs":2}"#.to_string());
+        let i16_a: Vec<u8> = [100i16, -200, 300, -400, 1, 2, 3, 4]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let i16_b: Vec<u8> = [2i16, 3, 4, 5, 6, 7, 8, 9]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        push(format!(
+            r#"{{"op":"SimdConst","dst":0,"ty":"I16x8","bytes":{:?}}}"#,
+            i16_a
+        ));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":1,"ty":"I16x8","bytes":{:?}}}"#,
+            i16_b
+        ));
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"I16x8","binop":"Mul","lhs":0,"rhs":1}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"I16x8","reduceop":"ReduceAdd","lhs":2}"#
+                .to_string(),
+        );
         let expected_i16_sum: i64 = 200 - 600 + 1200 - 2000 + 6 + 14 + 24 + 36;
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, expected_i16_sum));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            expected_i16_sum
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdConvert","dst":3,"cvtop":"I16x8WidenLowToI32x4","src":0}"#.to_string());
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I32x4","vec":3,"lane":1}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":-200}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
-        let i64_a: Vec<u8> = [i64::MAX - 1, -50i64].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let i64_b: Vec<u8> = [10i64, -20i64].iter().flat_map(|x| x.to_le_bytes()).collect();
-        push(format!(r#"{{"op":"SimdConst","dst":0,"ty":"I64x2","bytes":{:?}}}"#, i64_a));
-        push(format!(r#"{{"op":"SimdConst","dst":1,"ty":"I64x2","bytes":{:?}}}"#, i64_b));
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"I64x2","binop":"AddSat","lhs":0,"rhs":1}"#.to_string());
+        let i64_a: Vec<u8> = [i64::MAX - 1, -50i64]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let i64_b: Vec<u8> = [10i64, -20i64]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        push(format!(
+            r#"{{"op":"SimdConst","dst":0,"ty":"I64x2","bytes":{:?}}}"#,
+            i64_a
+        ));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":1,"ty":"I64x2","bytes":{:?}}}"#,
+            i64_b
+        ));
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"I64x2","binop":"AddSat","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I64x2","vec":2,"lane":0}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, i64::MAX));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"I64x2","binop":"Min","lhs":0,"rhs":1}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            i64::MAX
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"I64x2","binop":"Min","lhs":0,"rhs":1}"#.to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"I64x2","vec":2,"lane":1}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":-50}"#.to_string());
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":2,"ty":"U64x2","binop":"Max","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":2,"ty":"U64x2","binop":"Max","lhs":0,"rhs":1}"#.to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"U64x2","vec":2,"lane":1}"#.to_string());
         push(r#"{"op":"ConstInt","dst":18,"value":-20}"#.to_string()); // -20u64 > -50u64
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // F32x4 and F64x2: add, sub, mul, div, neg, abs, sqrt, min, max, fcmp, reduce_add, dot, convert
-        let f32_a: Vec<u8> = [1.0f32, 4.0, 9.0, 16.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let f32_b: Vec<u8> = [2.0f32, 2.0, 3.0, 4.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        push(format!(r#"{{"op":"SimdConst","dst":0,"ty":"F32x4","bytes":{:?}}}"#, f32_a));
-        push(format!(r#"{{"op":"SimdConst","dst":1,"ty":"F32x4","bytes":{:?}}}"#, f32_b));
+        let f32_a: Vec<u8> = [1.0f32, 4.0, 9.0, 16.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let f32_b: Vec<u8> = [2.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        push(format!(
+            r#"{{"op":"SimdConst","dst":0,"ty":"F32x4","bytes":{:?}}}"#,
+            f32_a
+        ));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":1,"ty":"F32x4","bytes":{:?}}}"#,
+            f32_b
+        ));
         push(r#"{"op":"SimdUnary","dst":2,"ty":"F32x4","unop":"Sqrt","src":0}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"F32x4","reduceop":"ReduceAdd","lhs":2}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, (10.0f32.to_bits() as u64)));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"F32x4","reduceop":"Dot","lhs":0,"rhs":1}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, (101.0f32.to_bits() as u64)));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":3,"ty":"F32x4","binop":"Div","lhs":0,"rhs":1}"#.to_string());
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"F32x4","reduceop":"ReduceAdd","lhs":2}"#
+                .to_string(),
+        );
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            (10.0f32.to_bits() as u64)
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"F32x4","reduceop":"Dot","lhs":0,"rhs":1}"#
+                .to_string(),
+        );
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            (101.0f32.to_bits() as u64)
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdBinary","dst":3,"ty":"F32x4","binop":"Div","lhs":0,"rhs":1}"#.to_string(),
+        );
         push(r#"{"op":"SimdExtractLane","dst":17,"ty":"F32x4","vec":3,"lane":3}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, (4.0f32.to_bits() as u64)));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            (4.0f32.to_bits() as u64)
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
         push(r#"{"op":"SimdConvert","dst":4,"cvtop":"F32x4ToI32x4Sat","src":2}"#.to_string());
         push(r#"{"op":"SimdConvert","dst":5,"cvtop":"I32x4ToF32x4","src":4}"#.to_string());
         push(r#"{"op":"SimdCmp","dst":6,"ty":"F32x4","cond":"Eq","lhs":2,"rhs":5}"#.to_string());
         push(r#"{"op":"SimdTest","dst":22,"ty":"F32x4","testop":"AllTrue","src":6}"#.to_string());
         push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertTrue","args":[22]}"#.to_string());
 
-        let f64_a: Vec<u8> = [9.0f64, 16.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let f64_a: Vec<u8> = [9.0f64, 16.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
         let f64_b: Vec<u8> = [2.0f64, 4.0].iter().flat_map(|x| x.to_le_bytes()).collect();
-        push(format!(r#"{{"op":"SimdConst","dst":0,"ty":"F64x2","bytes":{:?}}}"#, f64_a));
-        push(format!(r#"{{"op":"SimdConst","dst":1,"ty":"F64x2","bytes":{:?}}}"#, f64_b));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":0,"ty":"F64x2","bytes":{:?}}}"#,
+            f64_a
+        ));
+        push(format!(
+            r#"{{"op":"SimdConst","dst":1,"ty":"F64x2","bytes":{:?}}}"#,
+            f64_b
+        ));
         push(r#"{"op":"SimdUnary","dst":2,"ty":"F64x2","unop":"Sqrt","src":0}"#.to_string());
-        push(r#"{"op":"SimdBinary","dst":3,"ty":"F64x2","binop":"Max","lhs":2,"rhs":1}"#.to_string());
-        push(r#"{"op":"SimdReduce","dst":17,"ty":"F64x2","reduceop":"ReduceAdd","lhs":3}"#.to_string());
-        push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, 7.0f64.to_bits() as i64));
-        push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
+        push(
+            r#"{"op":"SimdBinary","dst":3,"ty":"F64x2","binop":"Max","lhs":2,"rhs":1}"#.to_string(),
+        );
+        push(
+            r#"{"op":"SimdReduce","dst":17,"ty":"F64x2","reduceop":"ReduceAdd","lhs":3}"#
+                .to_string(),
+        );
+        push(format!(
+            r#"{{"op":"ConstInt","dst":18,"value":{}}}"#,
+            7.0f64.to_bits() as i64
+        ));
+        push(
+            r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string(),
+        );
 
         // Bounds-checked OOB SimdLoad caught cleanly via Catch (tag 900007) with zero leaks
         push(r#"{"op":"ConstInt","dst":26,"value":10000}"#.to_string());
@@ -641,10 +879,8 @@ mod tests {
 
     #[test]
     fn simd_native_aarch64_vector_ops_parity_neon_disasm_and_zero_leaks() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tky_cl_simd_native_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tky_cl_simd_native_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
 
@@ -720,17 +956,16 @@ mod tests {
 
     #[test]
     fn simd_x86_64_cross_compile_lowering_succeeds() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tky_cl_simd_x64_{}",
-            std::process::id()
-        ));
+        let tmp_dir = std::env::temp_dir().join(format!("tky_cl_simd_x64_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
 
         let obj_path = tmp_dir.join("simd_x64.o");
         let json = simd_all_ops_program_json();
         let program: MirWireProgram = serde_json::from_str(&json).expect("parse simd json");
-        let triple: Triple = "x86_64-unknown-linux-gnu".parse().expect("parse x64 triple");
+        let triple: Triple = "x86_64-unknown-linux-gnu"
+            .parse()
+            .expect("parse x64 triple");
         let bytes = emit_object_for_triple(&program, &triple, &obj_path)
             .expect("x86_64 SIMD lowering must succeed");
         assert!(bytes > 0);

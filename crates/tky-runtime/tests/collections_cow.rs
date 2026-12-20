@@ -66,10 +66,16 @@ fn perceus_cow_in_place_reuse_and_shared_persistence_zero_leaks() {
         let a0 = tky_array_empty();
         let p0 = a0.payload;
         let a1 = tky_array_push(a0, tky_int(10));
-        assert_eq!(a1.payload, p0, "rc==1 array push must reuse object in place");
+        assert_eq!(
+            a1.payload, p0,
+            "rc==1 array push must reuse object in place"
+        );
         release(a0); // drop old local binding so a1 has rc == 1
         let a2 = tky_array_push(a1, tky_int(20));
-        assert_eq!(a2.payload, p0, "rc==1 array push must reuse object in place");
+        assert_eq!(
+            a2.payload, p0,
+            "rc==1 array push must reuse object in place"
+        );
         release(a1);
         let a3 = tky_array_set(a2, 0, tky_int(99));
         assert_eq!(a3.payload, p0, "rc==1 array set must reuse object in place");
@@ -111,7 +117,10 @@ fn perceus_cow_in_place_reuse_and_shared_persistence_zero_leaks() {
         release(m3);
         release(m_shared);
         let m4 = tky_imap_remove(m2, k2);
-        assert_eq!(m4.payload, mp0, "rc==1 map remove must reuse object in place");
+        assert_eq!(
+            m4.payload, mp0,
+            "rc==1 map remove must reuse object in place"
+        );
         release(m2);
         release(m4);
         assert!(tky_cow_reuses() >= cm0 + 3);
@@ -138,7 +147,10 @@ fn perceus_cow_in_place_reuse_and_shared_persistence_zero_leaks() {
         release(s3);
         release(s_shared);
         let s4 = tky_set_remove(s2, tky_int(8));
-        assert_eq!(s4.payload, sp0, "rc==1 set remove must reuse object in place");
+        assert_eq!(
+            s4.payload, sp0,
+            "rc==1 set remove must reuse object in place"
+        );
         release(s2);
         release(s4);
         assert!(tky_cow_reuses() >= cs0 + 3);
