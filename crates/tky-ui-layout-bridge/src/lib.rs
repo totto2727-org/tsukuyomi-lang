@@ -1,6 +1,7 @@
 //! Standalone C-ABI staticlib bridge exposing Taffy layout, RGBA8 rasterization,
 //! and pure-Rust PNG encoding for Tsukuyomi UI foundations.
 
+pub mod icon_resize;
 pub mod layout;
 mod png_enc;
 pub mod raster;
@@ -10,6 +11,7 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+pub use icon_resize::{tky_ui_icon_resize_png, tky_ui_icon_resize_rgba};
 pub use layout::{
     tky_ui_layout_active_handles, tky_ui_layout_add_node, tky_ui_layout_compute,
     tky_ui_layout_create, tky_ui_layout_destroy, tky_ui_layout_get_height,

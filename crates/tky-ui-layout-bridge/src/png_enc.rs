@@ -50,8 +50,7 @@ impl<'a> RgbaFrame<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_bytes(bytes: &[u8]) -> u32 {
     crc32_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
 }
 
@@ -266,7 +265,7 @@ mod tests {
 
     #[test]
     fn known_crc32_and_adler32_vectors() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_bytes(b"123456789"), 0xCBF4_3926);
         assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
     }
 

@@ -111,6 +111,22 @@ int64_t tky_ui_raster_png_byte_at(int64_t handle, int64_t index);
 int64_t tky_ui_raster_write_png(int64_t handle, const char* path);
 int64_t tky_ui_raster_active_handles(void);
 
+/* ---- Icon Resizer C-ABI ---- */
+
+int64_t tky_ui_icon_resize_rgba(
+    int64_t src_w,
+    int64_t src_h,
+    const TkyUiSlabHeader* rgba_slab,
+    int64_t dst_w,
+    int64_t dst_h
+);
+int64_t tky_ui_icon_resize_png(
+    const char* src_path,
+    int64_t dst_w,
+    int64_t dst_h,
+    const char* dst_path
+);
+
 #ifdef __cplusplus
 }
 #endif
