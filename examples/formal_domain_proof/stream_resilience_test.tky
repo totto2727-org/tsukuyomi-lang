@@ -1,0 +1,193 @@
+-- Blackbox conformance replay tests for @stream and @resilience
+
+test "FSL 5 testplan replay: StdStreamBackpressure (219 cases, positive setup + negative guards)" =
+  let (casesCount, totalSteps) = @formal_domain_proof.replayStreamPlan ()
+  let _ = @test.assertEq casesCount 219
+  @test.assertEq totalSteps 820
+
+test "real @stream pull laziness, ordering, mapPar bounded concurrency, merge, and groupedWithin" =
+  let counter = @ref.new 0
+  let pulled =
+    @stream.fromPull (\() ->
+      let cur = @ref.get counter
+      if cur >= 4 then None
+      else
+        let _ = @ref.set counter (cur + 1)
+        Some (cur + 10))
+      |> @stream.runCollect
+  let _ =
+    match pulled with
+      | Ok arr -> @test.assertEq (@array.toList arr) [10, 11, 12, 13]
+      | Err _ -> @test.assertTrue false
+
+  let lazyTaken =
+    @stream.range 0 1000000
+      |> @stream.filter (\x -> x % 2 == 0)
+      |> @stream.map (\x -> x * 3)
+      |> @stream.flatMap (\x -> @stream.fromList [x, x + 1])
+      |> @stream.take 6
+      |> @stream.runCollect
+  let _ =
+    match lazyTaken with
+      | Ok arr -> @test.assertEq (@array.toList arr) [0, 1, 6, 7, 12, 13]
+      | Err _ -> @test.assertTrue false
+
+  let foldRes = @stream.range 1 6 |> @stream.runFold (\acc x -> acc + x) 0
+  let _ =
+    match foldRes with
+      | Ok total -> @test.assertEq total 15
+      | Err _ -> @test.assertTrue false
+
+  let mu = @semaphore.make 1
+  let active = @ref.new 0
+  let peak = @ref.new 0
+  let parRes =
+    @stream.fromList [1, 2, 3, 4, 5, 6]
+      |> @stream.mapPar 2 (\x ->
+        let _ =
+          @semaphore.withPermits mu 1 (\() ->
+            let cur = @ref.inc active
+            let prevPeak = @ref.get peak
+            if cur > prevPeak then @ref.set peak cur else ())
+        let _ = @clock.sleepMs 12
+        let _ =
+          @semaphore.withPermits mu 1 (\() ->
+            @ref.set active (@ref.get active - 1))
+        x * 10)
+      |> @stream.runCollect
+  let _ =
+    match parRes with
+      | Ok arr -> @test.assertEq (@array.toList arr) [10, 20, 30, 40, 50, 60]
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertTrue (@ref.get peak <= 2)
+  let _ = @test.assertEq (@ref.get active) 0
+
+  let mergedErr =
+    @stream.merge (@stream.fail "left-boom") (@stream.range 0 25)
+      |> @stream.runCollect
+  let _ =
+    match mergedErr with
+      | Ok _ -> @test.assertTrue false
+      | Err e -> @test.assertEq e "left-boom"
+
+  let batches =
+    @stream.fromList [1, 2, 3, 4, 5, 6, 7]
+      |> @stream.groupedWithin 3 5000
+      |> @stream.runCollect
+  match batches with
+    | Ok arr ->
+      let sizes = @array.map (\b -> @array.len b) arr
+      @test.assertEq (@array.toList sizes) [3, 3, 1]
+    | Err _ -> @test.assertTrue false
+
+test "FSL 5 testplan replay: StdResilience (275 cases, positive setup + negative guards)" =
+  let (casesCount, totalSteps) = @formal_domain_proof.replayResiliencePlan ()
+  let _ = @test.assertEq casesCount 275
+  @test.assertEq totalSteps 1068
+
+test "real @resilience CircuitBreaker, RateLimiter, and @pool/@semaphore Bulkhead bounds" =
+  let cbLayer = @resilience.DefaultCircuitBreakerConfig |> Layer.provideMerge @resilience.CircuitBreakerLayer
+  let _ =
+    (
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ =
+        match @resilience.CircuitBreaker.state () with
+          | @resilience.Open -> ()
+          | _ -> @test.assertTrue false
+      let rejected =
+        (
+          let _ = @resilience.CircuitBreaker.beforeCall ()
+          false
+        )
+          |> catch
+            | @resilience.CircuitOpenError { message = _ } -> true
+      let _ = @test.assertTrue rejected
+      let _ = @clock.sleepMs 65
+      let _ =
+        match @resilience.CircuitBreaker.state () with
+          | @resilience.HalfOpen -> ()
+          | _ -> @test.assertTrue false
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ =
+        match @resilience.CircuitBreaker.state () with
+          | @resilience.Open -> ()
+          | _ -> @test.assertTrue false
+      let _ = @clock.sleepMs 65
+      let _ =
+        match @resilience.CircuitBreaker.state () with
+          | @resilience.HalfOpen -> ()
+          | _ -> @test.assertTrue false
+      let _ = @resilience.CircuitBreaker.recordSuccess ()
+      let _ = @test.assertEq (@resilience.CircuitBreaker.failures ()) 0
+      match @resilience.CircuitBreaker.state () with
+        | @resilience.Closed -> ()
+        | _ -> @test.assertTrue false
+    )
+      |> Effect.provide cbLayer
+
+  let calls = @ref.new 0
+  let _ =
+    (
+      let runErr = \() ->
+        @resilience.runWithCircuitBreaker (\() ->
+          let _ = @ref.inc calls
+          let r : Result Int String = Err "fail"
+          r)
+          |> catch
+            | @resilience.CircuitOpenError { message = _ } -> Err "open"
+      let _ = runErr ()
+      let _ = runErr ()
+      let _ = runErr ()
+      let shortCirc = runErr ()
+      let _ =
+        match shortCirc with
+          | Err m -> @test.assertEq m "open"
+          | Ok _ -> @test.assertTrue false
+      @test.assertEq (@ref.get calls) 3
+    )
+      |> Effect.provide @resilience.DefaultCircuitBreakerLayer
+
+  let rlLayer = @resilience.DefaultRateLimiterConfig |> Layer.provideMerge @resilience.RateLimiterLayer
+  let _ =
+    (
+      let _ = @test.assertEq (@resilience.RateLimiter.availableTokens ()) 5
+      let _ = @test.assertTrue (@resilience.RateLimiter.tryAcquire 3)
+      let _ = @test.assertTrue (@resilience.RateLimiter.tryAcquire 2)
+      let _ = @test.assertEq (@resilience.RateLimiter.availableTokens ()) 0
+      let _ = @test.assertTrue (not (@resilience.RateLimiter.tryAcquire 1))
+      let _ = @resilience.RateLimiter.acquireWait 2
+      let tokAfter = @resilience.RateLimiter.availableTokens ()
+      @test.assertTrue (tokAfter >= 0 && tokAfter <= 5)
+    )
+      |> Effect.provide rlLayer
+
+  let mu = @semaphore.make 1
+  let active = @ref.new 0
+  let peak = @ref.new 0
+  let created = @ref.new 0
+  let destroyed = @ref.new 0
+  let _ =
+    @pool.scoped
+      2
+      (\() -> @ref.inc created)
+      (\_id ->
+        let _ = @ref.inc destroyed
+        ())
+      (\p ->
+        let worker = \() ->
+          @pool.withResource p (\_res ->
+            let _ =
+              @semaphore.withPermits mu 1 (\() ->
+                let cur = @ref.inc active
+                let prev = @ref.get peak
+                if cur > prev then @ref.set peak cur else ())
+            let _ = @clock.sleepMs 15
+            @semaphore.withPermits mu 1 (\() ->
+              @ref.set active (@ref.get active - 1)))
+        let _ = @fiber.all [worker, worker, worker, worker, worker]
+        ())
+  let _ = @test.assertTrue (@ref.get peak <= 2)
+  let _ = @test.assertEq (@ref.get active) 0
+  @test.assertEq (@ref.get created) (@ref.get destroyed)
