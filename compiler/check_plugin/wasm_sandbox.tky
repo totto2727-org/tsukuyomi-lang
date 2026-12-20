@@ -1,0 +1,419 @@
+-- Zero-I/O Wasm binary & MIR sandbox validator for pure-sync check plugins
+
+pub(all) record WasmImportDesc {
+  modName : String,
+  fieldName : String,
+  kind : Int
+}
+
+pub(all) record WasmExportDesc {
+  name : String,
+  kind : Int,
+  index : Int
+}
+
+pub(all) record WasmModuleInfo {
+  imports : Array WasmImportDesc,
+  exports : Array WasmExportDesc,
+  entrySymbol : String,
+  hasMemoryExport : Bool
+}
+
+pub(all) record SandboxCheckResult {
+  ok : Bool,
+  entrySymbol : String,
+  violations : Array String,
+  imports : Array WasmImportDesc,
+  exports : Array WasmExportDesc
+}
+
+-- ---- Binary Readers (ULEB128, UTF-8 names, Wasm Sections 2 & 7) ----
+
+fn readUlebLoop : String -> Int -> Int -> Int -> Int -> (Int, Int, Bool)
+fn readUlebLoop bytes pos n shift acc =
+  if pos >= n || shift >= 63 then
+    (0, pos, false)
+  else
+    let b = @str.byteAt bytes pos
+    let low = b % 128
+    let mult =
+      if shift == 0 then 1
+      else if shift == 7 then 128
+      else if shift == 14 then 16384
+      else if shift == 21 then 2097152
+      else if shift == 28 then 268435456
+      else if shift == 35 then 34359738368
+      else 4398046511104
+    let nextAcc = acc + low * mult
+    if b < 128 then
+      (nextAcc, pos + 1, true)
+    else
+      readUlebLoop bytes (pos + 1) n (shift + 7) nextAcc
+
+fn readUleb : String -> Int -> Int -> (Int, Int, Bool)
+fn readUleb bytes pos n =
+  readUlebLoop bytes pos n 0 0
+
+fn readWasmName : String -> Int -> Int -> (String, Int, Bool)
+fn readWasmName bytes pos n =
+  let (len, p1, ok) = readUleb bytes pos n
+  if not ok || p1 + len > n then
+    ("", p1, false)
+  else
+    (@str.slice bytes p1 (p1 + len), p1 + len, true)
+
+fn skipLimits : String -> Int -> Int -> (Int, Bool)
+fn skipLimits bytes pos n =
+  if pos >= n then
+    (pos, false)
+  else
+    let flags = @str.byteAt bytes pos
+    let (minVal, p1, ok1) = readUleb bytes (pos + 1) n
+    let _ = minVal
+    if not ok1 then
+      (p1, false)
+    else if flags % 2 == 1 then
+      let (maxVal, p2, ok2) = readUleb bytes p1 n
+      let _ = maxVal
+      (p2, ok2)
+    else
+      (p1, true)
+
+fn parseImportEntries : String -> Int -> Int -> Int -> MutableArray WasmImportDesc -> Result Int String
+fn parseImportEntries bytes pos secEnd remaining out =
+  if remaining <= 0 then
+    Ok pos
+  else
+    let (modName, p1, okM) = readWasmName bytes pos secEnd
+    if not okM then
+      Err "truncated wasm import module name"
+    else
+      let (fieldName, p2, okF) = readWasmName bytes p1 secEnd
+      if not okF || p2 >= secEnd then
+        Err "truncated wasm import field name"
+      else
+        let kind = @str.byteAt bytes p2
+        let p3 = p2 + 1
+        let _ = @mutableArray.push out (WasmImportDesc {
+          modName = modName,
+          fieldName = fieldName,
+          kind = kind
+        })
+        if kind == 0 then
+          let (_, p4, okT) = readUleb bytes p3 secEnd
+          if not okT then Err "truncated wasm func import type index"
+          else parseImportEntries bytes p4 secEnd (remaining - 1) out
+        else if kind == 1 then
+          if p3 >= secEnd then Err "truncated wasm table import"
+          else
+            let (p4, okL) = skipLimits bytes (p3 + 1) secEnd
+            if not okL then Err "truncated wasm table import limits"
+            else parseImportEntries bytes p4 secEnd (remaining - 1) out
+        else if kind == 2 then
+          let (p4, okL) = skipLimits bytes p3 secEnd
+          if not okL then Err "truncated wasm memory import limits"
+          else parseImportEntries bytes p4 secEnd (remaining - 1) out
+        else if kind == 3 then
+          if p3 + 2 > secEnd then Err "truncated wasm global import"
+          else parseImportEntries bytes (p3 + 2) secEnd (remaining - 1) out
+        else
+          Err ("unsupported wasm import kind: " ++ @int.toString kind)
+
+fn parseExportEntries : String -> Int -> Int -> Int -> MutableArray WasmExportDesc -> Result Int String
+fn parseExportEntries bytes pos secEnd remaining out =
+  if remaining <= 0 then
+    Ok pos
+  else
+    let (name, p1, okN) = readWasmName bytes pos secEnd
+    if not okN || p1 >= secEnd then
+      Err "truncated wasm export name"
+    else
+      let kind = @str.byteAt bytes p1
+      let (idx, p2, okI) = readUleb bytes (p1 + 1) secEnd
+      if not okI then
+        Err "truncated wasm export index"
+      else
+        let _ = @mutableArray.push out (WasmExportDesc {
+          name = name,
+          kind = kind,
+          index = idx
+        })
+        parseExportEntries bytes p2 secEnd (remaining - 1) out
+
+fn scanSections : String -> Int -> Int -> MutableArray WasmImportDesc -> MutableArray WasmExportDesc -> Result Unit String
+fn scanSections bytes pos n imps exps =
+  if pos >= n then
+    Ok ()
+  else
+    let secId = @str.byteAt bytes pos
+    let (secLen, pBody, okL) = readUleb bytes (pos + 1) n
+    let secEnd = pBody + secLen
+    if not okL || secEnd > n then
+      Err "truncated wasm section"
+    else if secId == 2 then
+      let (cnt, p1, okC) = readUleb bytes pBody secEnd
+      if not okC then
+        Err "truncated wasm import section count"
+      else
+        match parseImportEntries bytes p1 secEnd cnt imps with
+          | Err msg -> Err msg
+          | Ok _ -> scanSections bytes secEnd n imps exps
+    else if secId == 7 then
+      let (cnt, p1, okC) = readUleb bytes pBody secEnd
+      if not okC then
+        Err "truncated wasm export section count"
+      else
+        match parseExportEntries bytes p1 secEnd cnt exps with
+          | Err msg -> Err msg
+          | Ok _ -> scanSections bytes secEnd n imps exps
+    else
+      scanSections bytes secEnd n imps exps
+
+fn findEntryExport : Array WasmExportDesc -> Int -> Int -> String
+fn findEntryExport exps i n =
+  if i >= n then
+    ""
+  else
+    let ex = @array.get exps i
+    if ex.kind == 0 && (ex.name == "tky_plugin_check" || @str.endsWith ex.name "_tky_plugin_check") then
+      ex.name
+    else
+      findEntryExport exps (i + 1) n
+
+fn hasMemoryExportScan : Array WasmExportDesc -> Int -> Int -> Bool
+fn hasMemoryExportScan exps i n =
+  if i >= n then
+    false
+  else
+    let ex = @array.get exps i
+    if ex.kind == 2 && ex.name == "memory" then true
+    else hasMemoryExportScan exps (i + 1) n
+
+pub fn inspectWasmBytes : String -> Result WasmModuleInfo String
+pub fn inspectWasmBytes bytes =
+  let n = @str.len bytes
+  if n < 8 then
+    Err "wasm binary shorter than 8-byte header"
+  else if @str.byteAt bytes 0 != 0 || @str.byteAt bytes 1 != 97 || @str.byteAt bytes 2 != 115 || @str.byteAt bytes 3 != 109 then
+    Err "invalid wasm magic header"
+  else if @str.byteAt bytes 4 != 1 || @str.byteAt bytes 5 != 0 || @str.byteAt bytes 6 != 0 || @str.byteAt bytes 7 != 0 then
+    Err "unsupported wasm binary version (expected core wasm version 1)"
+  else
+    let imps = @mutableArray.new ()
+    let exps = @mutableArray.new ()
+    match scanSections bytes 8 n imps exps with
+      | Err msg -> Err msg
+      | Ok () ->
+        let impArr = @mutableArray.toArray imps
+        let expArr = @mutableArray.toArray exps
+        Ok (WasmModuleInfo {
+          imports = impArr,
+          exports = expArr,
+          entrySymbol = findEntryExport expArr 0 (@array.len expArr),
+          hasMemoryExport = hasMemoryExportScan expArr 0 (@array.len expArr)
+        })
+
+-- ---- Zero-I/O Sandbox Policy ----
+
+fn isAllowedTkyHostStub : String -> Bool
+fn isAllowedTkyHostStub fieldName =
+  fieldName == "io_println"
+    || fieldName == "clock_now_ms"
+    || fieldName == "clock_sleep_ms"
+    || fieldName == "safepoint_yield"
+    || fieldName == "fiber_fork"
+    || fieldName == "fiber_join"
+    || fieldName == "fiber_zip"
+    || fieldName == "fiber_all"
+    || fieldName == "fiber_handle_drop"
+    || fieldName == "call_js_closure"
+    || fieldName == "assert_fail"
+
+fn isDisallowedImport : WasmImportDesc -> (Bool, String)
+fn isDisallowedImport imp =
+  let m = imp.modName
+  let f = imp.fieldName
+  if @str.startsWith m "wasi_" || @str.startsWith m "wasi:" then
+    (true, "disallowed WASI import '" ++ m ++ "." ++ f ++ "'")
+  else if m == "env" then
+    (true, "disallowed ambient env import '" ++ m ++ "." ++ f ++ "'")
+  else if m != "tky_host" then
+    (true, "disallowed host import module '" ++ m ++ "." ++ f ++ "'")
+  else if isAllowedTkyHostStub f then
+    (false, "")
+  else
+    (true, "disallowed tky_host import '" ++ m ++ "." ++ f ++ "' (plugins must be pure zero-I/O)")
+
+fn checkImportsSandbox : Array WasmImportDesc -> Int -> Int -> MutableArray String -> Unit
+fn checkImportsSandbox imps i n violations =
+  if i >= n then
+    ()
+  else
+    let (bad, msg) = isDisallowedImport (@array.get imps i)
+    let _ = if bad then @mutableArray.push violations msg else ()
+    checkImportsSandbox imps (i + 1) n violations
+
+pub fn validateWasmSandbox : String -> SandboxCheckResult
+pub fn validateWasmSandbox bytes =
+  match inspectWasmBytes bytes with
+    | Err msg ->
+      SandboxCheckResult {
+        ok = false,
+        entrySymbol = "",
+        violations = @array.fromList [msg],
+        imports = @array.empty (),
+        exports = @array.empty ()
+      }
+    | Ok info ->
+      let violations = @mutableArray.new ()
+      let _ = checkImportsSandbox info.imports 0 (@array.len info.imports) violations
+      let _ =
+        if @str.len info.entrySymbol == 0 then
+          @mutableArray.push violations "plugin wasm missing exported 'tky_plugin_check' entry function"
+        else
+          ()
+      let _ =
+        if not info.hasMemoryExport then
+          @mutableArray.push violations "plugin wasm missing exported 'memory'"
+        else
+          ()
+      let vArr = @mutableArray.toArray violations
+      SandboxCheckResult {
+        ok = @array.len vArr == 0,
+        entrySymbol = info.entrySymbol,
+        violations = vArr,
+        imports = info.imports,
+        exports = info.exports
+      }
+
+-- ---- MIR-Level Sandbox Validation (reuses @wasm_cm.checkMirProgramForWasmCore) ----
+
+fn isAmbientIoBuiltin : String -> Bool
+fn isAmbientIoBuiltin name =
+  @str.startsWith name "io."
+    || @str.startsWith name "fs."
+    || @str.startsWith name "proc."
+    || @str.startsWith name "env."
+    || @str.startsWith name "http."
+
+fn scanStmtIo : @mir.MirStmt -> String -> MutableMap String Int -> MutableArray String -> Unit
+fn scanStmtIo stmt fnSym seen violations =
+  match stmt with
+    | @mir.MCallBuiltin _ name _ _ ->
+      if isAmbientIoBuiltin name then
+        let key = fnSym ++ "::" ++ name
+        if @mutableMap.has seen key then ()
+        else
+          let _ = @mutableMap.set seen key 1
+          @mutableArray.push violations ("plugin function '" ++ fnSym ++ "' uses disallowed ambient I/O builtin '@" ++ name ++ "'")
+      else ()
+    | @mir.MConstStr _ s ->
+      if s == "__TKY_WASM_HTTP_FETCH_V1__:" then
+        @mutableArray.push violations ("plugin function '" ++ fnSym ++ "' uses disallowed HTTP fetch builtin")
+      else ()
+    | @mir.MWithLayerEnv _ _ _ body ->
+      scanStmtsIo body 0 (@list.len body) fnSym seen violations
+    | @mir.MIf _ tb eb _ _ _ ->
+      let _ = scanStmtsIo tb 0 (@list.len tb) fnSym seen violations
+      scanStmtsIo eb 0 (@list.len eb) fnSym seen violations
+    | @mir.MCatch tb _ _ arms _ ->
+      let _ = scanStmtsIo tb 0 (@list.len tb) fnSym seen violations
+      scanCatchArmsIo arms 0 (@list.len arms) fnSym seen violations
+    | @mir.MMatch _ arms _ ->
+      scanMatchArmsIo arms 0 (@list.len arms) fnSym seen violations
+    | _ -> ()
+
+fn scanStmtsIo : List @mir.MirStmt -> Int -> Int -> String -> MutableMap String Int -> MutableArray String -> Unit
+fn scanStmtsIo stmts i n fnSym seen violations =
+  if i >= n then ()
+  else
+    let _ = scanStmtIo (@list.get stmts i) fnSym seen violations
+    scanStmtsIo stmts (i + 1) n fnSym seen violations
+
+fn scanCatchArmsIo : List @mir.MirCatchArm -> Int -> Int -> String -> MutableMap String Int -> MutableArray String -> Unit
+fn scanCatchArmsIo arms i n fnSym seen violations =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = scanStmtsIo b 0 (@list.len b) fnSym seen violations
+    scanCatchArmsIo arms (i + 1) n fnSym seen violations
+
+fn scanMatchArmsIo : List @mir.MirMatchArm -> Int -> Int -> String -> MutableMap String Int -> MutableArray String -> Unit
+fn scanMatchArmsIo arms i n fnSym seen violations =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = scanStmtsIo b 0 (@list.len b) fnSym seen violations
+    scanMatchArmsIo arms (i + 1) n fnSym seen violations
+
+fn scanFnsIo : List @mir.MirFn -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit
+fn scanFnsIo fns i n seen violations =
+  if i >= n then ()
+  else
+    let f = @list.get fns i
+    let _ = scanStmtsIo f.body 0 (@list.len f.body) f.symbol seen violations
+    scanFnsIo fns (i + 1) n seen violations
+
+fn scanClosIo : List @mir.MirClosureFn -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit
+fn scanClosIo cs i n seen violations =
+  if i >= n then ()
+  else
+    let c = @list.get cs i
+    let _ = scanStmtsIo c.body 0 (@list.len c.body) c.symbol seen violations
+    scanClosIo cs (i + 1) n seen violations
+
+fn findMirPluginExport : List @mir.MirExport -> Int -> Int -> String
+fn findMirPluginExport exps i n =
+  if i >= n then
+    ""
+  else
+    let ex = @list.get exps i
+    if ex.fnName == "tky_plugin_check" then
+      if ex.paramCount == 1 then ex.cSymbol else ""
+    else
+      findMirPluginExport exps (i + 1) n
+
+fn pushSyncViolations : Array @wasm_cm.SyncViolation -> Int -> Int -> MutableArray String -> Unit
+fn pushSyncViolations vs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get vs i).message
+    pushSyncViolations vs (i + 1) n out
+
+pub fn validatePluginMir : @mir.MirProgram -> SandboxCheckResult
+pub fn validatePluginMir prog =
+  let violations = @mutableArray.new ()
+  let syncReport = @wasm_cm.checkMirProgramForWasmCore prog false
+  let _ =
+    if not syncReport.ok then
+      pushSyncViolations syncReport.violations 0 (@array.len syncReport.violations) violations
+    else
+      ()
+  let _ =
+    if @list.len prog.foreignDecls > 0 || @list.len prog.tsForeignDecls > 0 || @list.len prog.swiftForeignDecls > 0 || @list.len prog.kotlinForeignDecls > 0 then
+      @mutableArray.push violations "plugin must not declare native C/Rust/TS/Swift/Kotlin foreign functions"
+    else
+      ()
+  let stdFeat = @wgen.detectStdlibFeatures prog
+  let _ = if stdFeat.usesFs then @mutableArray.push violations "plugin must not use ambient filesystem (@fs)" else ()
+  let _ = if stdFeat.usesProc then @mutableArray.push violations "plugin must not use ambient process execution (@proc)" else ()
+  let _ = if stdFeat.usesEnv then @mutableArray.push violations "plugin must not use ambient environment (@env)" else ()
+  let _ = if stdFeat.usesStdio then @mutableArray.push violations "plugin must not use ambient stdio (@io)" else ()
+  let _ = if stdFeat.hasHttpFetch then @mutableArray.push violations "plugin must not use ambient HTTP fetch" else ()
+  let seenIo = @mutableMap.new ()
+  let _ = scanFnsIo prog.functions 0 (@list.len prog.functions) seenIo violations
+  let _ = scanClosIo prog.closures 0 (@list.len prog.closures) seenIo violations
+  let entrySym = findMirPluginExport prog.exports 0 (@list.len prog.exports)
+  let _ =
+    if @str.len entrySym == 0 then
+      @mutableArray.push violations "plugin must export `pub fn tky_plugin_check : String -> String`"
+    else
+      ()
+  let vArr = @mutableArray.toArray violations
+  SandboxCheckResult {
+    ok = @array.len vArr == 0,
+    entrySymbol = entrySym,
+    violations = vArr,
+    imports = @array.empty (),
+    exports = @array.empty ()
+  }

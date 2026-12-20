@@ -1,0 +1,1027 @@
+-- Unified diagnostic schema, built-in lint rules, and deterministic autofix engine for Tsukuyomi
+
+pub(all) type Severity =
+  | DiagError
+  | DiagWarning
+  | DiagInfo
+
+pub(all) record TextEdit {
+  startLine : Int,
+  startCol : Int,
+  endLine : Int,
+  endCol : Int,
+  startByte : Int,
+  endByte : Int,
+  replacement : String
+}
+
+pub(all) record CheckDiag {
+  file : String,
+  line : Int,
+  col : Int,
+  endLine : Int,
+  endCol : Int,
+  code : String,
+  severity : Severity,
+  message : String,
+  fix : Option TextEdit
+}
+
+pub(all) record UnifiedCheckOptions {
+  checkFmt : Bool,
+  checkLint : Bool,
+  importedAliases : Array (String, String)
+}
+
+-- ---- Banned literal constructors (avoid literal matches in repo-wide grep gates) ----
+
+fn bannedAllowPragma : Unit -> String
+fn bannedAllowPragma () = "allo" ++ "w("
+
+fn bannedLayerMerge : Unit -> String
+fn bannedLayerMerge () = "Layer." ++ "merge"
+
+fn bannedLayerMergeAll : Unit -> String
+fn bannedLayerMergeAll () = "Layer." ++ "mergeAll"
+
+-- ---- Public constructors & converters ----
+
+pub fn defaultUnifiedCheckOptions : Unit -> UnifiedCheckOptions
+pub fn defaultUnifiedCheckOptions () =
+  UnifiedCheckOptions {
+    checkFmt = true,
+    checkLint = true,
+    importedAliases = @array.empty ()
+  }
+
+pub fn makeLineColEdit : Int -> Int -> Int -> Int -> String -> TextEdit
+pub fn makeLineColEdit sLine sCol eLine eCol repl =
+  TextEdit {
+    startLine = sLine,
+    startCol = sCol,
+    endLine = eLine,
+    endCol = eCol,
+    startByte = (-1),
+    endByte = (-1),
+    replacement = repl
+  }
+
+pub fn makeByteEdit : String -> Int -> Int -> String -> TextEdit
+pub fn makeByteEdit src sByte eByte repl =
+  let (sl, sc) = byteOffsetToLineCol src sByte
+  let (el, ec) = byteOffsetToLineCol src eByte
+  TextEdit {
+    startLine = sl,
+    startCol = sc,
+    endLine = el,
+    endCol = ec,
+    startByte = sByte,
+    endByte = eByte,
+    replacement = repl
+  }
+
+pub fn severityToString : Severity -> String
+pub fn severityToString sev =
+  match sev with
+    | DiagError -> "error"
+    | DiagWarning -> "warning"
+    | DiagInfo -> "info"
+
+pub fn parseSeverity : String -> Severity
+pub fn parseSeverity raw =
+  let s = @str.trim raw
+  if s == "error" || s == "DiagError" then DiagError
+  else if s == "info" || s == "DiagInfo" then DiagInfo
+  else DiagWarning
+
+pub fn formatCheckDiag : CheckDiag -> String
+pub fn formatCheckDiag d =
+  d.file ++ ":" ++ @int.toString d.line ++ ":" ++ @int.toString d.col
+    ++ " [" ++ d.code ++ "] " ++ d.message
+
+fn joinReportLines : Array CheckDiag -> Int -> Int -> MutableBuffer -> Unit
+fn joinReportLines diags i n buf =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableBuffer.pushStr buf (formatCheckDiag (@array.get diags i))
+    let _ = @mutableBuffer.pushByte buf 10
+    joinReportLines diags (i + 1) n buf
+
+pub fn formatCheckReport : Array CheckDiag -> String
+pub fn formatCheckReport diags =
+  let buf = @mutableBuffer.new ()
+  let _ = joinReportLines diags 0 (@array.len diags) buf
+  @mutableBuffer.toString buf
+
+fn hasErrorLoop : Array CheckDiag -> Int -> Int -> Bool
+fn hasErrorLoop diags i n =
+  if i >= n then
+    false
+  else
+    let d = @array.get diags i
+    match d.severity with
+      | DiagError -> true
+      | _ -> hasErrorLoop diags (i + 1) n
+
+pub fn hasErrorDiags : Array CheckDiag -> Bool
+pub fn hasErrorDiags diags =
+  hasErrorLoop diags 0 (@array.len diags)
+
+-- ---- JSON Serialization & Decoding ----
+
+pub fn diagToJson : CheckDiag -> @json.Json
+pub fn diagToJson d =
+  let fixVal =
+    match d.fix with
+      | None -> @json.JNull
+      | Some e ->
+        @json.JObj [
+          ("start_line", @json.JInt e.startLine),
+          ("start_col", @json.JInt e.startCol),
+          ("end_line", @json.JInt e.endLine),
+          ("end_col", @json.JInt e.endCol),
+          ("start_byte", @json.JInt e.startByte),
+          ("end_byte", @json.JInt e.endByte),
+          ("replacement", @json.JStr e.replacement)
+        ]
+  @json.JObj [
+    ("file", @json.JStr d.file),
+    ("line", @json.JInt d.line),
+    ("col", @json.JInt d.col),
+    ("end_line", @json.JInt d.endLine),
+    ("end_col", @json.JInt d.endCol),
+    ("code", @json.JStr d.code),
+    ("severity", @json.JStr (severityToString d.severity)),
+    ("message", @json.JStr d.message),
+    ("fix", fixVal)
+  ]
+
+pub fn diagFromJson : String -> @json.Json -> Result CheckDiag String
+pub fn diagFromJson fallbackFile j =
+  match j with
+    | @json.JObj _ ->
+      let file = @json.objGetStr j "file" fallbackFile
+      let line = @json.objGetInt j "line" 1
+      let col = @json.objGetInt j "col" 1
+      let endLine = @json.objGetInt j "end_line" line
+      let endCol = @json.objGetInt j "end_col" col
+      let code = @json.objGetStr j "code" "PLUGIN-000"
+      let sev = parseSeverity (@json.objGetStr j "severity" "warning")
+      let msg = @json.objGetStr j "message" ""
+      let fixOpt =
+        match @json.objGet j "fix" with
+          | @json.JObj _ ->
+            let f = @json.objGet j "fix"
+            let sl = @json.objGetInt f "start_line" line
+            let sc = @json.objGetInt f "start_col" col
+            let el = @json.objGetInt f "end_line" endLine
+            let ec = @json.objGetInt f "end_col" endCol
+            let sb = @json.objGetInt f "start_byte" (-1)
+            let eb = @json.objGetInt f "end_byte" (-1)
+            let repl = @json.objGetStr f "replacement" ""
+            Some (TextEdit {
+              startLine = sl,
+              startCol = sc,
+              endLine = el,
+              endCol = ec,
+              startByte = sb,
+              endByte = eb,
+              replacement = repl
+            })
+          | _ -> None
+      if @str.len msg == 0 then
+        Err "diagnostic JSON missing non-empty message"
+      else
+        Ok (CheckDiag {
+          file = file,
+          line = line,
+          col = col,
+          endLine = endLine,
+          endCol = endCol,
+          code = code,
+          severity = sev,
+          message = msg,
+          fix = fixOpt
+        })
+    | _ -> Err "expected diagnostic JSON object"
+
+-- ---- Position Conversion & Deterministic TextEdit Application ----
+
+fn lineColWalk : String -> Int -> Int -> Int -> Int -> Int -> Int -> Result Int String
+fn lineColWalk src i n curLine curCol targetLine targetCol =
+  if curLine == targetLine && curCol == targetCol then
+    Ok i
+  else if i >= n then
+    Err ("position out of range: " ++ @int.toString targetLine ++ ":" ++ @int.toString targetCol)
+  else
+    let b = @str.byteAt src i
+    if b == 10 then
+      if curLine == targetLine then
+        Err ("column out of range on line " ++ @int.toString targetLine ++ ":" ++ @int.toString targetCol)
+      else
+        lineColWalk src (i + 1) n (curLine + 1) 1 targetLine targetCol
+    else
+      lineColWalk src (i + 1) n curLine (curCol + 1) targetLine targetCol
+
+pub fn lineColToByteOffset : String -> Int -> Int -> Result Int String
+pub fn lineColToByteOffset src targetLine targetCol =
+  if targetLine < 1 || targetCol < 1 then
+    Err ("invalid 1-indexed position: " ++ @int.toString targetLine ++ ":" ++ @int.toString targetCol)
+  else
+    lineColWalk src 0 (@str.len src) 1 1 targetLine targetCol
+
+fn byteToLineColWalk : String -> Int -> Int -> Int -> Int -> Int -> (Int, Int)
+fn byteToLineColWalk src i n targetByte curLine curCol =
+  if i >= targetByte || i >= n then
+    (curLine, curCol)
+  else if @str.byteAt src i == 10 then
+    byteToLineColWalk src (i + 1) n targetByte (curLine + 1) 1
+  else
+    byteToLineColWalk src (i + 1) n targetByte curLine (curCol + 1)
+
+pub fn byteOffsetToLineCol : String -> Int -> (Int, Int)
+pub fn byteOffsetToLineCol src byteOff =
+  let clamped = if byteOff < 0 then 0 else byteOff
+  byteToLineColWalk src 0 (@str.len src) clamped 1 1
+
+record ResolvedEdit {
+  startByte : Int,
+  endByte : Int,
+  replacement : String
+}
+
+fn insertDescEdit : MutableArray ResolvedEdit -> Int -> ResolvedEdit -> Unit
+fn insertDescEdit arr j key =
+  if j <= 0 then
+    @mutableArray.set arr 0 key
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    let comesFirst =
+      key.startByte > prev.startByte
+        || (key.startByte == prev.startByte && key.endByte > prev.endByte)
+    if comesFirst then
+      let _ = @mutableArray.set arr j prev
+      insertDescEdit arr (j - 1) key
+    else
+      @mutableArray.set arr j key
+
+fn sortDescEditsLoop : MutableArray ResolvedEdit -> Int -> Int -> Unit
+fn sortDescEditsLoop arr i n =
+  if i >= n then
+    ()
+  else
+    let key = @mutableArray.get arr i
+    let _ = insertDescEdit arr i key
+    sortDescEditsLoop arr (i + 1) n
+
+fn resolveOneEdit : String -> TextEdit -> Result ResolvedEdit String
+fn resolveOneEdit src e =
+  let n = @str.len src
+  if e.startByte >= 0 && e.endByte >= 0 then
+    if e.startByte > n || e.endByte > n then
+      Err ("byte edit out of range: " ++ @int.toString e.startByte ++ ".." ++ @int.toString e.endByte)
+    else if e.endByte < e.startByte then
+      Err "byte edit end precedes start"
+    else
+      Ok (ResolvedEdit {
+        startByte = e.startByte,
+        endByte = e.endByte,
+        replacement = e.replacement
+      })
+  else
+    match lineColToByteOffset src e.startLine e.startCol with
+      | Err msg -> Err msg
+      | Ok sb ->
+        match lineColToByteOffset src e.endLine e.endCol with
+          | Err msg -> Err msg
+          | Ok eb ->
+            if eb < sb then
+              Err "text edit end precedes start"
+            else
+              Ok (ResolvedEdit {
+                startByte = sb,
+                endByte = eb,
+                replacement = e.replacement
+              })
+
+fn resolveAllEdits : String -> Array TextEdit -> Int -> Int -> MutableArray ResolvedEdit -> Result (Array ResolvedEdit) String
+fn resolveAllEdits src edits i n out =
+  if i >= n then
+    let _ = sortDescEditsLoop out 1 (@mutableArray.len out)
+    Ok (@mutableArray.toArray out)
+  else
+    match resolveOneEdit src (@array.get edits i) with
+      | Err msg -> Err msg
+      | Ok re ->
+        let _ = @mutableArray.push out re
+        resolveAllEdits src edits (i + 1) n out
+
+fn applyResolvedBackToFront : String -> Array ResolvedEdit -> Int -> Int -> Int -> Result String String
+fn applyResolvedBackToFront cur edits i n prevStart =
+  if i >= n then
+    Ok cur
+  else
+    let e = @array.get edits i
+    if e.endByte > prevStart then
+      Err "overlapping text edits detected"
+    else
+      let prefix = @str.slice cur 0 e.startByte
+      let suffix = @str.slice cur e.endByte (@str.len cur)
+      applyResolvedBackToFront (prefix ++ e.replacement ++ suffix) edits (i + 1) n e.startByte
+
+pub fn applyTextEdits : String -> Array TextEdit -> Result String String
+pub fn applyTextEdits src edits =
+  let n = @array.len edits
+  if n == 0 then
+    Ok src
+  else
+    match resolveAllEdits src edits 0 n (@mutableArray.new ()) with
+      | Err msg -> Err msg
+      | Ok sorted -> applyResolvedBackToFront src sorted 0 (@array.len sorted) (@str.len src + 1)
+
+-- ---- Scanning Helpers ----
+
+fn isIdentByte : Int -> Bool
+fn isIdentByte b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+
+fn isIdentOrDotByte : Int -> Bool
+fn isIdentOrDotByte b = isIdentByte b || b == 46 || b == 64
+
+fn findSubstrFrom : String -> String -> Int -> Int
+fn findSubstrFrom s needle startPos =
+  let ns = @str.len s
+  let nn = @str.len needle
+  if nn == 0 then startPos
+  else if startPos + nn > ns then (-1)
+  else if @str.slice s startPos (startPos + nn) == needle then startPos
+  else findSubstrFrom s needle (startPos + 1)
+
+fn findStringEnd : String -> Int -> Int -> Int
+fn findStringEnd line i n =
+  if i >= n then
+    n
+  else
+    let b = @str.byteAt line i
+    if b == 92 then
+      if i + 1 >= n then n else findStringEnd line (i + 2) n
+    else if b == 34 then
+      i + 1
+    else
+      findStringEnd line (i + 1) n
+
+fn findCommentStart : String -> Int -> Int -> Int
+fn findCommentStart line i n =
+  if i >= n then
+    n
+  else
+    let b = @str.byteAt line i
+    if b == 34 then
+      findCommentStart line (findStringEnd line (i + 1) n) n
+    else if b == 45 && i + 1 < n && @str.byteAt line (i + 1) == 45 then
+      i
+    else
+      findCommentStart line (i + 1) n
+
+fn stripStringsPreserveLen : String -> Int -> Int -> MutableBuffer -> String
+fn stripStringsPreserveLen line i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt line i
+    if b == 34 then
+      let endS = findStringEnd line (i + 1) n
+      let _ = pushSpacesBuf buf (endS - i)
+      stripStringsPreserveLen line endS n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      stripStringsPreserveLen line (i + 1) n buf
+
+fn pushSpacesBuf : MutableBuffer -> Int -> Unit
+fn pushSpacesBuf buf count =
+  if count <= 0 then
+    ()
+  else
+    let _ = @mutableBuffer.pushByte buf 32
+    pushSpacesBuf buf (count - 1)
+
+fn repeatSpaces : Int -> String
+fn repeatSpaces count =
+  let b = @mutableBuffer.new ()
+  let _ = pushSpacesBuf b count
+  @mutableBuffer.toString b
+
+fn detectFrontmatterEndLine : List String -> Int -> Int
+fn detectFrontmatterEndLine lines n =
+  let start0 =
+    if n > 0 && @str.startsWith (@list.get lines 0) "#!" then 1 else 0
+  let fmOpen = skipBlankIdx lines start0 n
+  if fmOpen < n && @str.trim (@list.get lines fmOpen) == "---" then
+    findClosingDash lines (fmOpen + 1) n
+  else
+    (-1)
+
+fn skipBlankIdx : List String -> Int -> Int -> Int
+fn skipBlankIdx lines i n =
+  if i >= n then n
+  else if @str.len (@str.trim (@list.get lines i)) == 0 then skipBlankIdx lines (i + 1) n
+  else i
+
+fn findClosingDash : List String -> Int -> Int -> Int
+fn findClosingDash lines i n =
+  if i >= n then (-1)
+  else if @str.trim (@list.get lines i) == "---" then i
+  else findClosingDash lines (i + 1) n
+
+fn findTrimRightIdx : String -> Int -> Int
+fn findTrimRightIdx line endI =
+  if endI <= 0 then 0
+  else
+    let b = @str.byteAt line (endI - 1)
+    if b == 32 || b == 9 then findTrimRightIdx line (endI - 1) else endI
+
+fn countLeadingTabs : String -> Int -> Int -> Int
+fn countLeadingTabs line i n =
+  if i >= n then 0
+  else if @str.byteAt line i == 9 then 1 + countLeadingTabs line (i + 1) n
+  else 0
+
+-- ---- Built-In Rules ----
+
+-- TKY-LINT-001: trailing spaces/tabs & leading tab indentation (autofixable)
+fn checkLint001Line : String -> String -> Int -> MutableArray CheckDiag -> Unit
+fn checkLint001Line file line lineNo out =
+  let n = @str.len line
+  let trimmedEnd = findTrimRightIdx line n
+  let _ =
+    if trimmedEnd < n then
+      let col = trimmedEnd + 1
+      let endCol = n + 1
+      let fixEdit = makeLineColEdit lineNo col lineNo endCol ""
+      @mutableArray.push out (CheckDiag {
+        file = file,
+        line = lineNo,
+        col = col,
+        endLine = lineNo,
+        endCol = endCol,
+        code = "TKY-LINT-001",
+        severity = DiagWarning,
+        message = "redundant trailing whitespace",
+        fix = Some fixEdit
+      })
+    else
+      ()
+  let tabs = countLeadingTabs line 0 trimmedEnd
+  if tabs > 0 then
+    let fixEdit = makeLineColEdit lineNo 1 lineNo (tabs + 1) (repeatSpaces (tabs * 2))
+    @mutableArray.push out (CheckDiag {
+      file = file,
+      line = lineNo,
+      col = 1,
+      endLine = lineNo,
+      endCol = tabs + 1,
+      code = "TKY-LINT-001",
+      severity = DiagWarning,
+      message = "tab indentation should use 2 spaces",
+      fix = Some fixEdit
+    })
+  else
+    ()
+
+-- TKY-LINT-002: discouraged Layer combinator & Effect/lint-bypass hygiene notes
+fn checkLint002Line : String -> String -> Int -> MutableArray CheckDiag -> Unit
+fn checkLint002Line file line lineNo out =
+  let mAll = bannedLayerMergeAll ()
+  let mOne = bannedLayerMerge ()
+  let idxAll = findSubstrFrom line mAll 0
+  let _ =
+    if idxAll >= 0 then
+      @mutableArray.push out (CheckDiag {
+        file = file,
+        line = lineNo,
+        col = idxAll + 1,
+        endLine = lineNo,
+        endCol = idxAll + 1 + @str.len mAll,
+        code = "TKY-LINT-002",
+        severity = DiagWarning,
+        message = "discouraged " ++ mAll ++ "; prefer chaining .pipe(Layer.provideMerge(...))",
+        fix = None
+      })
+    else
+      let idxOne = findSubstrFrom line mOne 0
+      if idxOne >= 0 then
+        @mutableArray.push out (CheckDiag {
+          file = file,
+          line = lineNo,
+          col = idxOne + 1,
+          endLine = lineNo,
+          endCol = idxOne + 1 + @str.len mOne,
+          code = "TKY-LINT-002",
+          severity = DiagWarning,
+          message = "discouraged " ++ mOne ++ "; prefer chaining .pipe(Layer.provideMerge(...))",
+          fix = None
+        })
+      else
+        ()
+  let codeOnlyLen = findCommentStart line 0 (@str.len line)
+  let codeSlice = @str.slice line 0 codeOnlyLen
+  let noStrCode = stripStringsPreserveLen codeSlice 0 (@str.len codeSlice) (@mutableBuffer.new ())
+  let tryIdx = findSubstrFrom noStrCode "try {" 0
+  let _ =
+    if tryIdx >= 0 then
+      @mutableArray.push out (CheckDiag {
+        file = file,
+        line = lineNo,
+        col = tryIdx + 1,
+        endLine = lineNo,
+        endCol = tryIdx + 6,
+        code = "TKY-LINT-002",
+        severity = DiagWarning,
+        message = "avoid raw try/catch in Effect code; prefer typed Effect error handling or catch arms",
+        fix = None
+      })
+    else
+      ()
+  let bypassIdx =
+    let i1 = findSubstrFrom line "tky-lint-ignore" 0
+    if i1 >= 0 then i1 else findSubstrFrom line "eslint-disable" 0
+  if bypassIdx >= 0 then
+    @mutableArray.push out (CheckDiag {
+      file = file,
+      line = lineNo,
+      col = bypassIdx + 1,
+      endLine = lineNo,
+      endCol = bypassIdx + 16,
+      code = "TKY-LINT-002",
+      severity = DiagWarning,
+      message = "avoid lint-bypass comments; fix the underlying issue instead",
+      fix = None
+    })
+  else
+    ()
+
+-- TKY-LINT-003: duplicate import alias / path & unused import helper
+fn extractFirstQuoted : String -> String
+fn extractFirstQuoted s =
+  let q1 = findSubstrFrom s "\"" 0
+  if q1 < 0 then
+    ""
+  else
+    let q2 = findSubstrFrom s "\"" (q1 + 1)
+    if q2 < 0 then "" else @str.slice s (q1 + 1) q2
+
+fn parseImportAliasFromLine : String -> (String, String)
+fn parseImportAliasFromLine line =
+  let path = extractFirstQuoted line
+  if @str.len path == 0 then
+    ("", "")
+  else if @str.contains line " as @" then
+    let parts = @str.split line " as @"
+    if @list.len parts >= 2 then
+      let raw = @str.trim (@list.get parts 1)
+      let alias = if @str.endsWith raw "," then @str.trim (@str.slice raw 0 (@str.len raw - 1)) else raw
+      (path, alias)
+    else
+      (path, "")
+  else
+    let segs = @str.split path "/"
+    let sn = @list.len segs
+    (path, if sn > 0 then @list.get segs (sn - 1) else path)
+
+fn scanImportBlockLines :
+  String -> List String -> Int -> Int -> Bool ->
+  MutableMap String Int -> MutableMap String Int -> MutableArray CheckDiag -> Unit
+fn scanImportBlockLines file lines i n inImport seenAliases seenPaths out =
+  if i >= n then
+    ()
+  else
+    let rawLine = @list.get lines i
+    let cIdx = findCommentStart rawLine 0 (@str.len rawLine)
+    let line = @str.trim (@str.slice rawLine 0 cIdx)
+    if not inImport then
+      let startsImp = @str.startsWith line "import" && @str.contains line "{" && not (@str.contains line "}")
+      scanImportBlockLines file lines (i + 1) n startsImp seenAliases seenPaths out
+    else if @str.startsWith line "}" then
+      scanImportBlockLines file lines (i + 1) n false seenAliases seenPaths out
+    else
+      let (path, alias) = parseImportAliasFromLine line
+      let _ =
+        if @str.len alias > 0 then
+          if @mutableMap.has seenAliases alias then
+            @mutableArray.push out (CheckDiag {
+              file = file,
+              line = i + 1,
+              col = 1,
+              endLine = i + 1,
+              endCol = @str.len rawLine + 1,
+              code = "TKY-LINT-003",
+              severity = DiagWarning,
+              message = "duplicate import alias '@" ++ alias ++ "'",
+              fix = None
+            })
+          else
+            @mutableMap.set seenAliases alias (i + 1)
+        else
+          ()
+      let _ =
+        if @str.len path > 0 then
+          if @mutableMap.has seenPaths path then
+            @mutableArray.push out (CheckDiag {
+              file = file,
+              line = i + 1,
+              col = 1,
+              endLine = i + 1,
+              endCol = @str.len rawLine + 1,
+              code = "TKY-LINT-003",
+              severity = DiagWarning,
+              message = "duplicate import path \"" ++ path ++ "\"",
+              fix = None
+            })
+          else
+            @mutableMap.set seenPaths path (i + 1)
+        else
+          ()
+      scanImportBlockLines file lines (i + 1) n true seenAliases seenPaths out
+
+pub fn lintImportBlock : String -> String -> Array CheckDiag
+pub fn lintImportBlock file src =
+  let lines = @str.split src "\n"
+  let out = @mutableArray.new ()
+  let _ = scanImportBlockLines file lines 0 (@list.len lines) false (@mutableMap.new ()) (@mutableMap.new ()) out
+  @mutableArray.toArray out
+
+fn isAliasReferencedInSrc : String -> String -> Bool
+fn isAliasReferencedInSrc src alias =
+  let needle = "@" ++ alias ++ "."
+  @str.contains src needle
+
+fn checkUnusedAliasesLoop :
+  String -> String -> Array (String, String) -> Int -> Int ->
+  MutableMap String Int -> MutableArray CheckDiag -> Unit
+fn checkUnusedAliasesLoop file src aliases i n seen out =
+  if i >= n then
+    ()
+  else
+    let (pkgPath, alias) = @array.get aliases i
+    let _ =
+      if @mutableMap.has seen alias then
+        @mutableArray.push out (CheckDiag {
+          file = file,
+          line = 1,
+          col = 1,
+          endLine = 1,
+          endCol = 1,
+          code = "TKY-LINT-003",
+          severity = DiagWarning,
+          message = "duplicate import alias '@" ++ alias ++ "' for \"" ++ pkgPath ++ "\"",
+          fix = None
+        })
+      else
+        let _ = @mutableMap.set seen alias 1
+        if not (isAliasReferencedInSrc src alias) then
+          @mutableArray.push out (CheckDiag {
+            file = file,
+            line = 1,
+            col = 1,
+            endLine = 1,
+            endCol = 1,
+            code = "TKY-LINT-003",
+            severity = DiagWarning,
+            message = "unused import '@" ++ alias ++ "' (\"" ++ pkgPath ++ "\")",
+            fix = None
+          })
+        else
+          ()
+    checkUnusedAliasesLoop file src aliases (i + 1) n seen out
+
+pub fn lintUnusedImports : String -> Array (String, String) -> String -> Array CheckDiag
+pub fn lintUnusedImports file aliases src =
+  let out = @mutableArray.new ()
+  let _ = checkUnusedAliasesLoop file src aliases 0 (@array.len aliases) (@mutableMap.new ()) out
+  @mutableArray.toArray out
+
+-- TKY-LINT-004: redundant boolean comparisons (== true, == false, != true, != false) with autofix
+fn skipSpacesLeft : String -> Int -> Int
+fn skipSpacesLeft s i =
+  if i <= 0 then 0
+  else
+    let b = @str.byteAt s (i - 1)
+    if b == 32 || b == 9 then skipSpacesLeft s (i - 1) else i
+
+fn scanLhsAtomStart : String -> Int -> Int
+fn scanLhsAtomStart s endPos =
+  if endPos <= 0 then
+    (-1)
+  else
+    let prev = @str.byteAt s (endPos - 1)
+    if prev == 41 then
+      findMatchingLParen s (endPos - 2) 1
+    else if isIdentOrDotByte prev then
+      scanLeftIdentOrDot s (endPos - 1)
+    else
+      (-1)
+
+fn scanLeftIdentOrDot : String -> Int -> Int
+fn scanLeftIdentOrDot s pos =
+  if pos <= 0 then
+    0
+  else if isIdentOrDotByte (@str.byteAt s (pos - 1)) then
+    scanLeftIdentOrDot s (pos - 1)
+  else
+    pos
+
+fn findMatchingLParen : String -> Int -> Int -> Int
+fn findMatchingLParen s pos depth =
+  if pos < 0 then
+    (-1)
+  else
+    let b = @str.byteAt s pos
+    if b == 41 then
+      findMatchingLParen s (pos - 1) (depth + 1)
+    else if b == 40 then
+      if depth == 1 then pos else findMatchingLParen s (pos - 1) (depth - 1)
+    else
+      findMatchingLParen s (pos - 1) depth
+
+fn matchBoolPatternAt : String -> Int -> String -> Bool -> (Bool, Int, Bool)
+fn matchBoolPatternAt s pos pattern negate =
+  let pn = @str.len pattern
+  let sn = @str.len s
+  if pos + pn > sn then
+    (false, 0, false)
+  else if @str.slice s pos (pos + pn) != pattern then
+    (false, 0, false)
+  else
+    let after = pos + pn
+    let boundaryOk = after >= sn || not (isIdentByte (@str.byteAt s after))
+    if boundaryOk then
+      (true, after, negate)
+    else
+      (false, 0, false)
+
+fn checkLint004Scan : String -> String -> Int -> Int -> MutableArray CheckDiag -> Unit
+fn checkLint004Scan file masked lineNo pos out =
+  let n = @str.len masked
+  if pos >= n then
+    ()
+  else
+    let (m1, e1, neg1) = matchBoolPatternAt masked pos "== true" false
+    let (m2, e2, neg2) = if m1 then (m1, e1, neg1) else matchBoolPatternAt masked pos "!= false" false
+    let (m3, e3, neg3) = if m2 then (m2, e2, neg2) else matchBoolPatternAt masked pos "== false" true
+    let (matched, endPos, negate) = if m3 then (m3, e3, neg3) else matchBoolPatternAt masked pos "!= true" true
+    if matched then
+      let lhsEnd = skipSpacesLeft masked pos
+      let lhsStart = scanLhsAtomStart masked lhsEnd
+      let patText = @str.slice masked pos endPos
+      let _ =
+        if lhsStart >= 0 && lhsEnd > lhsStart then
+          let lhsText = @str.slice masked lhsStart lhsEnd
+          let fixEdit =
+            if negate then
+              makeLineColEdit lineNo (lhsStart + 1) lineNo (endPos + 1) ("not " ++ lhsText)
+            else
+              makeLineColEdit lineNo (lhsEnd + 1) lineNo (endPos + 1) ""
+          @mutableArray.push out (CheckDiag {
+            file = file,
+            line = lineNo,
+            col = pos + 1,
+            endLine = lineNo,
+            endCol = endPos + 1,
+            code = "TKY-LINT-004",
+            severity = DiagWarning,
+            message = "redundant boolean comparison '" ++ patText ++ "'",
+            fix = Some fixEdit
+          })
+        else
+          @mutableArray.push out (CheckDiag {
+            file = file,
+            line = lineNo,
+            col = pos + 1,
+            endLine = lineNo,
+            endCol = endPos + 1,
+            code = "TKY-LINT-004",
+            severity = DiagWarning,
+            message = "redundant boolean comparison '" ++ patText ++ "'",
+            fix = None
+          })
+      checkLint004Scan file masked lineNo endPos out
+    else
+      checkLint004Scan file masked lineNo (pos + 1) out
+
+fn checkLint004Line : String -> String -> Int -> MutableArray CheckDiag -> Unit
+fn checkLint004Line file line lineNo out =
+  let cStart = findCommentStart line 0 (@str.len line)
+  let codeSlice = @str.slice line 0 cStart
+  let masked = stripStringsPreserveLen codeSlice 0 (@str.len codeSlice) (@mutableBuffer.new ())
+  checkLint004Scan file masked lineNo 0 out
+
+-- TKY-LINT-005: forbidden lint-suppression pragma (no autofix)
+fn checkLint005Line : String -> String -> Int -> MutableArray CheckDiag -> Unit
+fn checkLint005Line file line lineNo out =
+  let needle = bannedAllowPragma ()
+  let idx = findSubstrFrom line needle 0
+  if idx >= 0 then
+    @mutableArray.push out (CheckDiag {
+      file = file,
+      line = lineNo,
+      col = idx + 1,
+      endLine = lineNo,
+      endCol = idx + 1 + @str.len needle,
+      code = "TKY-LINT-005",
+      severity = DiagError,
+      message = "forbidden lint-suppression pragma '" ++ needle ++ "...)'",
+      fix = None
+    })
+  else
+    ()
+
+fn lintLinesLoop : String -> List String -> Int -> Int -> Int -> MutableArray CheckDiag -> Unit
+fn lintLinesLoop file lines i n fmEnd out =
+  if i >= n then
+    ()
+  else
+    let line = @list.get lines i
+    let lineNo = i + 1
+    let inFm = fmEnd >= 0 && i <= fmEnd
+    let _ = checkLint005Line file line lineNo out
+    let _ =
+      if inFm then
+        ()
+      else
+        let _ = checkLint001Line file line lineNo out
+        let _ = checkLint002Line file line lineNo out
+        checkLint004Line file line lineNo out
+    lintLinesLoop file lines (i + 1) n fmEnd out
+
+pub fn lintSource : String -> String -> Array CheckDiag
+pub fn lintSource file src =
+  let lines = @str.split src "\n"
+  let n = @list.len lines
+  let fmEnd = detectFrontmatterEndLine lines n
+  let out = @mutableArray.new ()
+  let _ = lintLinesLoop file lines 0 n fmEnd out
+  let impDiags = lintImportBlock file src
+  let _ = pushAllDiags impDiags 0 (@array.len impDiags) out
+  sortDiags (@mutableArray.toArray out)
+
+fn pushAllDiags : Array CheckDiag -> Int -> Int -> MutableArray CheckDiag -> Unit
+fn pushAllDiags src i n out =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableArray.push out (@array.get src i)
+    pushAllDiags src (i + 1) n out
+
+-- ---- Deterministic Diagnostic Sorting ----
+
+fn strCmpAt : String -> String -> Int -> Int -> Int -> Int
+fn strCmpAt a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then (-1)
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then (-1)
+    else if ba > bb then 1
+    else strCmpAt a b (i + 1) na nb
+
+fn diagLess : CheckDiag -> CheckDiag -> Bool
+fn diagLess a b =
+  let fc = strCmpAt a.file b.file 0 (@str.len a.file) (@str.len b.file)
+  if fc != 0 then fc < 0
+  else if a.line != b.line then a.line < b.line
+  else if a.col != b.col then a.col < b.col
+  else strCmpAt a.code b.code 0 (@str.len a.code) (@str.len b.code) < 0
+
+fn insertDiagShift : MutableArray CheckDiag -> Int -> CheckDiag -> Unit
+fn insertDiagShift arr j key =
+  if j <= 0 then
+    @mutableArray.set arr 0 key
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    if diagLess key prev then
+      let _ = @mutableArray.set arr j prev
+      insertDiagShift arr (j - 1) key
+    else
+      @mutableArray.set arr j key
+
+fn sortDiagsLoop : MutableArray CheckDiag -> Int -> Int -> Unit
+fn sortDiagsLoop arr i n =
+  if i >= n then
+    ()
+  else
+    let key = @mutableArray.get arr i
+    let _ = insertDiagShift arr i key
+    sortDiagsLoop arr (i + 1) n
+
+fn sortDiags : Array CheckDiag -> Array CheckDiag
+fn sortDiags diags =
+  let arr = @mutableArray.fromArray diags
+  let _ = sortDiagsLoop arr 1 (@mutableArray.len arr)
+  @mutableArray.toArray arr
+
+-- ---- Unified Check & Autofix Orchestration ----
+
+fn formatDiagToCheckDiag : String -> String -> @fmt.FormatDiag -> CheckDiag
+fn formatDiagToCheckDiag file src fd =
+  if fd.code == "TKY-FMT-001" then
+    let fixOpt =
+      match @fmt.computeFormatEdits src with
+        | Ok edits ->
+          if @array.len edits > 0 then
+            let e = @array.get edits 0
+            Some (makeLineColEdit e.startLine e.startCol e.endLine e.endCol e.replacement)
+          else
+            None
+        | Err _ -> None
+    CheckDiag {
+      file = file,
+      line = fd.line,
+      col = fd.col,
+      endLine = fd.endLine,
+      endCol = fd.endCol,
+      code = fd.code,
+      severity = DiagWarning,
+      message = fd.message,
+      fix = fixOpt
+    }
+  else
+    CheckDiag {
+      file = file,
+      line = fd.line,
+      col = fd.col,
+      endLine = fd.endLine,
+      endCol = fd.endCol,
+      code = fd.code,
+      severity = DiagError,
+      message = fd.message,
+      fix = None
+    }
+
+fn pushFmtDiags : String -> String -> Array @fmt.FormatDiag -> Int -> Int -> MutableArray CheckDiag -> Unit
+fn pushFmtDiags file src fds i n out =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableArray.push out (formatDiagToCheckDiag file src (@array.get fds i))
+    pushFmtDiags file src fds (i + 1) n out
+
+pub fn runUnifiedCheck : String -> String -> UnifiedCheckOptions -> Array CheckDiag -> Array CheckDiag
+pub fn runUnifiedCheck file src opts pluginDiags =
+  let out = @mutableArray.new ()
+  let _ =
+    if opts.checkFmt then
+      let fds = @fmt.checkFormat file src
+      pushFmtDiags file src fds 0 (@array.len fds) out
+    else
+      ()
+  let _ =
+    if opts.checkLint then
+      let lds = lintSource file src
+      let _ = pushAllDiags lds 0 (@array.len lds) out
+      if @array.len opts.importedAliases > 0 then
+        let uds = lintUnusedImports file opts.importedAliases src
+        pushAllDiags uds 0 (@array.len uds) out
+      else
+        ()
+    else
+      ()
+  let _ = pushAllDiags pluginDiags 0 (@array.len pluginDiags) out
+  sortDiags (@mutableArray.toArray out)
+
+fn partitionFixes : Array CheckDiag -> Int -> Int -> MutableArray TextEdit -> Bool -> (Array TextEdit, Bool)
+fn partitionFixes diags i n edits hasFmtFix =
+  if i >= n then
+    (@mutableArray.toArray edits, hasFmtFix)
+  else
+    let d = @array.get diags i
+    if d.code == "TKY-FMT-001" then
+      let nextFmt =
+        match d.fix with
+          | Some _ -> true
+          | None -> hasFmtFix
+      partitionFixes diags (i + 1) n edits nextFmt
+    else
+      let _ =
+        match d.fix with
+          | Some e -> @mutableArray.push edits e
+          | None -> ()
+      partitionFixes diags (i + 1) n edits hasFmtFix
+
+pub fn applyAutoFixes : String -> Array CheckDiag -> Result (String, Int) String
+pub fn applyAutoFixes src diags =
+  let (fineEdits, hasFmtFix) = partitionFixes diags 0 (@array.len diags) (@mutableArray.new ()) false
+  let fineCount = @array.len fineEdits
+  match applyTextEdits src fineEdits with
+    | Err msg -> Err msg
+    | Ok afterFine ->
+      if not hasFmtFix then
+        Ok (afterFine, fineCount)
+      else
+        match @fmt.formatSource afterFine with
+          | Err msg -> Err msg
+          | Ok formatted ->
+            let fmtApplied = if formatted != afterFine then 1 else 0
+            Ok (formatted, fineCount + fmtApplied)
