@@ -26,6 +26,10 @@ record LowerCtx {
   kotlinForeignDecls : MutableArray MirKotlinForeignDecl,
   kotlinForeignIds : MutableMap String Int,
   exports : MutableArray MirExport,
+  refiDecoders : MutableArray MirRefiDecoderInfo,
+  fnProofs : MutableMap String MirFnProofMeta,
+  paramRetMeta : MutableMap String MirFnParamRetMeta,
+  mainDirectImports : MutableMap String Int,
   nextClosureId : Ref,
   nextEnvId : Ref,
   nextCpsVar : Ref
@@ -250,6 +254,59 @@ fn tyToForeign t =
     | @typ.TRefined _ inner -> tyToForeign inner
     | _ -> FVal
 
+fn tyToMirValTy : @typ.Ty -> MirValTy
+fn tyToMirValTy t =
+  match t with
+    | @typ.TInt -> MvInt
+    | @typ.TBool -> MvBool
+    | @typ.TUnit -> MvUnit
+    | @typ.TString -> MvObj
+    | @typ.TMutableBuffer -> MvObj
+    | @typ.TTuple _ -> MvObj
+    | @typ.TList _ -> MvObj
+    | @typ.TArray _ -> MvObj
+    | @typ.TMap _ _ -> MvObj
+    | @typ.TSet _ -> MvObj
+    | @typ.TMutableArray _ -> MvObj
+    | @typ.TMutableMap _ _ -> MvObj
+    | @typ.TMutableSet _ -> MvObj
+    | @typ.TSlab _ -> MvObj
+    | @typ.TNamed _ -> MvObj
+    | @typ.TApplied _ _ -> MvObj
+    | @typ.TRefined _ inner -> tyToMirValTy inner
+    | _ -> MvVal
+
+fn tyListToMirValTy : List @typ.Ty -> Int -> Int -> MutableArray MirValTy -> List MirValTy
+fn tyListToMirValTy xs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (tyToMirValTy (@list.get xs i))
+    tyListToMirValTy xs (i + 1) n out
+
+fn refiTagOfTy : @typ.Ty -> String
+fn refiTagOfTy t =
+  match t with
+    | @typ.TRefined defId _ -> @int.toString defId.pkg ++ ":" ++ defId.name
+    | _ -> ""
+
+fn paramRefiTagsLoop : List @typ.Ty -> Int -> Int -> MutableArray String -> List String
+fn paramRefiTagsLoop xs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (refiTagOfTy (@list.get xs i))
+    paramRefiTagsLoop xs (i + 1) n out
+
+fn anyNonEmptyStr : List String -> Int -> Int -> Bool
+fn anyNonEmptyStr xs i n =
+  if i >= n then false
+  else if @str.len (@list.get xs i) > 0 then true
+  else anyNonEmptyStr xs (i + 1) n
+
+fn isPureEffects : @typ.EffectRow -> Bool
+fn isPureEffects eff =
+  @list.len (@mutableMap.keys eff.errors) == 0 &&
+  @list.len (@mutableMap.keys eff.caps) == 0
+
 fn tyListToForeign : List @typ.Ty -> Int -> Int -> MutableArray ForeignTy -> List ForeignTy
 fn tyListToForeign xs i n out =
   if i >= n then
@@ -385,6 +442,106 @@ fn inferFnCallMirType st pid name args =
   else
     MtUnknown
 
+fn removeParamNames : List String -> Int -> Int -> MutableMap String MirType -> Unit
+fn removeParamNames ps i n m =
+  if i >= n then ()
+  else
+    let _ = @mutableMap.remove m (@list.get ps i)
+    removeParamNames ps (i + 1) n m
+
+fn inferBindPat : FnState -> @syn.Pattern -> MirType -> MutableMap String MirType -> Unit
+fn inferBindPat st pat ty tys =
+  match pat with
+    | @syn.PatVar name _ -> @mutableMap.set tys name ty
+    | @syn.PatTuple pats _ -> inferBindTuplePats st pats 0 (@list.len pats) ty tys
+    | @syn.PatRecord q fps _ ->
+      let pid = resolvePkg st q.alias
+      if pid >= 0 then
+        let pkg = @list.get st.ctx.ws.packages pid
+        if @mutableMap.has pkg.records q.name then
+          let rec = @mutableMap.getOr pkg.records q.name (dummyRec ())
+          inferBindFieldPats st fps 0 (@list.len fps) rec tys
+        else ()
+      else ()
+    | @syn.PatCtor q args _ ->
+      let (ok, cpid, cinfo) = lookupCtorWithPrelude st q
+      if ok then
+        let argMts =
+          match ty with
+            | MtApplied spid sname ts ->
+              if spid == cpid && sname == cinfo.adtName then ts else []
+            | _ -> []
+        inferBindCtorArgs st args 0 (@list.len args) cinfo.typeParams argMts cinfo.fieldTys tys
+      else ()
+    | _ -> ()
+
+fn inferBindTuplePats : FnState -> List @syn.Pattern -> Int -> Int -> MirType -> MutableMap String MirType -> Unit
+fn inferBindTuplePats st pats i n ty tys =
+  if i >= n then ()
+  else
+    let elemTy =
+      match ty with
+        | MtTuple ts -> if i < @list.len ts then @list.get ts i else MtUnknown
+        | _ -> MtUnknown
+    let _ = inferBindPat st (@list.get pats i) elemTy tys
+    inferBindTuplePats st pats (i + 1) n ty tys
+
+fn inferBindFieldPats : FnState -> List @syn.FieldPat -> Int -> Int -> @typ.RecordInfo -> MutableMap String MirType -> Unit
+fn inferBindFieldPats st fps i n rec tys =
+  if i >= n then ()
+  else
+    let fp = @list.get fps i
+    let fidx = @mutableMap.getOr rec.fieldIndex fp.name (-1)
+    let fty =
+      if fidx >= 0 && fidx < @list.len rec.fieldTys then tyToMirType (@list.get rec.fieldTys fidx)
+      else MtUnknown
+    let _ =
+      if fp.hasSub then inferBindPat st fp.sub fty tys
+      else @mutableMap.set tys fp.name fty
+    inferBindFieldPats st fps (i + 1) n rec tys
+
+fn inferBindCtorArgs : FnState -> List @syn.Pattern -> Int -> Int -> List String -> List MirType -> List @typ.Ty -> MutableMap String MirType -> Unit
+fn inferBindCtorArgs st args i n tparams argMts ftys tys =
+  if i >= n then ()
+  else
+    let rawFty = if i < @list.len ftys then tyToMirType (@list.get ftys i) else MtUnknown
+    let fty = if @list.len tparams > 0 && @list.len argMts > 0 then substMirType tparams argMts rawFty else rawFty
+    let _ = inferBindPat st (@list.get args i) fty tys
+    inferBindCtorArgs st args (i + 1) n tparams argMts ftys tys
+
+fn inferBlockExprType : FnState -> List @syn.Stmt -> Int -> Int -> MirType
+fn inferBlockExprType st stmts i n =
+  if i >= n then MtUnknown
+  else
+    let isLast = i + 1 == n
+    match @list.get stmts i with
+      | @syn.StmtLet pat rhs ->
+        let rhsTy = inferExprType st rhs
+        let _ = inferBindPat st pat rhsTy st.varTys
+        if isLast then rhsTy else inferBlockExprType st stmts (i + 1) n
+      | @syn.StmtExpr e ->
+        if isLast then inferExprType st e
+        else inferBlockExprType st stmts (i + 1) n
+
+fn inferMatchExprType : FnState -> MirType -> List @syn.MatchArm -> Int -> Int -> MirType
+fn inferMatchExprType st scrutTy arms i n =
+  if i >= n then MtUnknown
+  else
+    let arm = @list.get arms i
+    let subTys = cloneTypeMap st.varTys
+    let _ = inferBindPat st arm.pat scrutTy subTys
+    let sub = subState st st.stmts st.vars subTys
+    let bt = inferExprType sub arm.body
+    match bt with
+      | MtUnknown -> inferMatchExprType st scrutTy arms (i + 1) n
+      | _ -> bt
+
+fn wrapOptionMirType : FnState -> MirType -> MirType
+fn wrapOptionMirType st elemTy =
+  let optPid = @mutableMap.getOr st.imports "option" (-1)
+  if optPid >= 0 then MtApplied optPid "Option" [elemTy]
+  else MtUnknown
+
 fn inferExprType : FnState -> @syn.Expr -> MirType
 fn inferExprType st expr =
   match expr with
@@ -402,12 +559,35 @@ fn inferExprType st expr =
         else
           MtUnknown
       else
-        MtUnknown
+        let pid = resolvePkg st q.alias
+        if pid >= 0 then
+          let pkg = @list.get st.ctx.ws.packages pid
+          if op == "decode" && @mutableMap.has pkg.refinements q.name then
+            let refi = @mutableMap.getOr pkg.refinements q.name (dummyRefi ())
+            MtFn (tyToMirType refi.baseTy)
+          else if @mutableMap.has pkg.caps q.name then
+            let cap = @mutableMap.getOr pkg.caps q.name (dummyCap ())
+            let opIdx = @mutableMap.getOr cap.opIndex op (-1)
+            if opIdx >= 0 && opIdx < @list.len cap.opTys then
+              tyToMirType (@list.get cap.opTys opIdx)
+            else
+              MtUnknown
+          else
+            MtUnknown
+        else
+          MtUnknown
     | @syn.ERecordLit q _ _ ->
       let pid = resolvePkg st q.alias
       if pid >= 0 then MtNamed pid q.name else MtUnknown
     | @syn.ETuple elems _ ->
       MtTuple (inferExprTypeList st elems 0 (@list.len elems) (@mutableArray.new ()))
+    | @syn.EList elems _ ->
+      if @list.len elems > 0 then MtList (inferExprType st (@list.get elems 0))
+      else MtList MtUnknown
+    | @syn.ELam params body _ ->
+      let subTys = cloneTypeMap st.varTys
+      let _ = removeParamNames params 0 (@list.len params) subTys
+      MtFn (inferExprType (subState st st.stmts st.vars subTys) body)
     | @syn.EField target fname _ ->
       match inferExprType st target with
         | MtNamed rpid rname -> resolveRecordFieldMirType st.ctx rpid rname [] fname
@@ -426,6 +606,32 @@ fn inferExprType st expr =
                 | MtList inner -> inner
                 | MtArray inner -> inner
                 | MtMutArray inner -> inner
+                | _ -> MtUnknown
+            else if q.alias == "list" && q.name == "map" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtFn retMt -> MtList retMt
+                | _ -> MtList MtUnknown
+            else if q.alias == "array" && q.name == "map" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtFn retMt -> MtArray retMt
+                | _ -> MtArray MtUnknown
+            else if q.alias == "array" && q.name == "filter" && @list.len args >= 1 then
+              inferExprType st (@list.get args 0)
+            else if q.alias == "array" && q.name == "getOpt" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtArray inner -> wrapOptionMirType st inner
+                | _ -> MtUnknown
+            else if q.alias == "mutableArray" && q.name == "pop" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtMutArray inner -> wrapOptionMirType st inner
+                | _ -> MtUnknown
+            else if q.alias == "map" && q.name == "getOpt" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtImap _ inner -> wrapOptionMirType st inner
+                | _ -> MtUnknown
+            else if q.alias == "mutableMap" && q.name == "getOpt" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtMutMap _ inner -> wrapOptionMirType st inner
                 | _ -> MtUnknown
             else if q.alias == "map" && q.name == "empty" then
               MtImap MtUnknown MtUnknown
@@ -476,12 +682,34 @@ fn inferExprType st expr =
               else
                 let pid = resolvePkg st q.alias
                 if pid >= 0 then inferFnCallMirType st pid q.name args else MtUnknown
+            else if q.name == "Ok" && @list.len args == 1 then
+              let (ok, cpid, cinfo) = lookupCtorWithPrelude st q
+              if ok then MtApplied cpid cinfo.adtName [inferExprType st (@list.get args 0), MtUnknown]
+              else
+                let pid = resolvePkg st q.alias
+                if pid >= 0 then inferFnCallMirType st pid q.name args else MtUnknown
+            else if q.name == "Err" && @list.len args == 1 then
+              let (ok, cpid, cinfo) = lookupCtorWithPrelude st q
+              if ok then MtApplied cpid cinfo.adtName [MtUnknown, inferExprType st (@list.get args 0)]
+              else
+                let pid = resolvePkg st q.alias
+                if pid >= 0 then inferFnCallMirType st pid q.name args else MtUnknown
             else
               let pid = resolvePkg st q.alias
               if pid >= 0 then inferFnCallMirType st pid q.name args else MtUnknown
           else if (q.name == "Some" || q.name == "Value" || q.name == "Present") && @list.len args == 1 then
             let (ok, cpid, cinfo) = lookupCtorWithPrelude st q
             if ok then MtApplied cpid cinfo.adtName [inferExprType st (@list.get args 0)]
+            else if st.pkgId >= 0 then inferFnCallMirType st st.pkgId q.name args
+            else MtUnknown
+          else if q.name == "Ok" && @list.len args == 1 then
+            let (ok, cpid, cinfo) = lookupCtorWithPrelude st q
+            if ok then MtApplied cpid cinfo.adtName [inferExprType st (@list.get args 0), MtUnknown]
+            else if st.pkgId >= 0 then inferFnCallMirType st st.pkgId q.name args
+            else MtUnknown
+          else if q.name == "Err" && @list.len args == 1 then
+            let (ok, cpid, cinfo) = lookupCtorWithPrelude st q
+            if ok then MtApplied cpid cinfo.adtName [MtUnknown, inferExprType st (@list.get args 0)]
             else if st.pkgId >= 0 then inferFnCallMirType st st.pkgId q.name args
             else MtUnknown
           else if st.pkgId >= 0 then
@@ -498,14 +726,11 @@ fn inferExprType st expr =
         | MtUnknown -> inferExprType st e
         | _ -> tt
     | @syn.EBlock stmts _ ->
-      let n = @list.len stmts
-      if n == 0 then MtUnknown
-      else
-        match @list.get stmts (n - 1) with
-          | @syn.StmtExpr e -> inferExprType st e
-          | _ -> MtUnknown
-    | @syn.EMatch _ arms _ ->
-      if @list.len arms > 0 then inferExprType st (@list.get arms 0).body else MtUnknown
+      let sub = subState st st.stmts st.vars (cloneTypeMap st.varTys)
+      inferBlockExprType sub stmts 0 (@list.len stmts)
+    | @syn.EMatch scrut arms _ ->
+      let scrutTy = inferExprType st scrut
+      inferMatchExprType st scrutTy arms 0 (@list.len arms)
     | @syn.ECatch inner _ _ -> inferExprType st inner
     | @syn.EProvide _ body _ -> inferExprType st body
     | _ -> MtUnknown
@@ -1862,14 +2087,303 @@ fn bindCatchErrFields st fps i n einfo subVars out =
         @mutableMap.set subVars fp.name (PLocal bl)
     bindCatchErrFields st fps (i + 1) n einfo subVars out
 
+record PatOblig {
+  valLocal : Int,
+  valTy : MirType,
+  pat : @syn.Pattern
+}
+
+fn patHasNestedCond : @syn.Pattern -> Bool
+fn patHasNestedCond pat =
+  match pat with
+    | @syn.PatInt _ _ -> true
+    | @syn.PatBool _ _ -> true
+    | @syn.PatStr _ _ -> true
+    | @syn.PatCtor _ _ _ -> true
+    | @syn.PatTuple ps _ -> anyPatHasNestedCond ps 0 (@list.len ps)
+    | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+    | _ -> false
+
+fn anyPatHasNestedCond : List @syn.Pattern -> Int -> Int -> Bool
+fn anyPatHasNestedCond ps i n =
+  if i >= n then false
+  else if patHasNestedCond (@list.get ps i) then true
+  else anyPatHasNestedCond ps (i + 1) n
+
+fn anyFieldPatHasNestedCond : List @syn.FieldPat -> Int -> Int -> Bool
+fn anyFieldPatHasNestedCond fps i n =
+  if i >= n then false
+  else
+    let fp = @list.get fps i
+    if fp.hasSub && patHasNestedCond fp.sub then true
+    else anyFieldPatHasNestedCond fps (i + 1) n
+
+fn armNeedsCascade : @syn.Pattern -> Bool
+fn armNeedsCascade pat =
+  match pat with
+    | @syn.PatTuple ps _ -> anyPatHasNestedCond ps 0 (@list.len ps)
+    | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+    | @syn.PatCtor _ args _ -> anyPatHasNestedCond args 0 (@list.len args)
+    | _ -> false
+
+fn matchNeedsCascade : List @syn.MatchArm -> Int -> Int -> Bool
+fn matchNeedsCascade arms i n =
+  if i >= n then false
+  else if armNeedsCascade (@list.get arms i).pat then true
+  else matchNeedsCascade arms (i + 1) n
+
+fn isAlwaysTruePat : @syn.Pattern -> Bool
+fn isAlwaysTruePat pat =
+  match pat with
+    | @syn.PatWild _ -> true
+    | @syn.PatUnit _ -> true
+    | @syn.PatVar _ _ -> true
+    | _ -> false
+
+fn pushRestObligs : List PatOblig -> Int -> Int -> MutableArray PatOblig -> Unit
+fn pushRestObligs xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    pushRestObligs xs (i + 1) n out
+
+fn appendObligs : List PatOblig -> List PatOblig -> List PatOblig
+fn appendObligs front back =
+  let out = @mutableArray.new ()
+  let _ = pushRestObligs front 0 (@list.len front) out
+  let _ = pushRestObligs back 0 (@list.len back) out
+  @mutableArray.toList out
+
+fn sliceObligs : List PatOblig -> Int -> List PatOblig
+fn sliceObligs xs start =
+  let out = @mutableArray.new ()
+  let _ = pushRestObligs xs start (@list.len xs) out
+  @mutableArray.toList out
+
+fn extractTupleObligs : FnState -> Int -> MirType -> List @syn.Pattern -> Int -> Int -> MutableArray PatOblig -> List PatOblig
+fn extractTupleObligs st valLocal valTy pats i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal i)
+    let elemTy =
+      match valTy with
+        | MtTuple ts -> if i < @list.len ts then @list.get ts i else MtUnknown
+        | _ -> MtUnknown
+    let _ = @mutableArray.push out (PatOblig { valLocal = fl, valTy = elemTy, pat = @list.get pats i })
+    extractTupleObligs st valLocal valTy pats (i + 1) n out
+
+fn extractRecObligs : FnState -> Int -> @typ.RecordInfo -> List @syn.FieldPat -> Int -> Int -> MutableArray PatOblig -> List PatOblig
+fn extractRecObligs st valLocal rec fps i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fp = @list.get fps i
+    if fp.hasSub then
+      let fidx = @mutableMap.getOr rec.fieldIndex fp.name 0
+      let fl = allocLocal st
+      let _ = emit st (MBoxGet fl valLocal fidx)
+      let fty = if fidx < @list.len rec.fieldTys then tyToMirType (@list.get rec.fieldTys fidx) else MtUnknown
+      let _ = @mutableArray.push out (PatOblig { valLocal = fl, valTy = fty, pat = fp.sub })
+      extractRecObligs st valLocal rec fps (i + 1) n out
+    else
+      extractRecObligs st valLocal rec fps (i + 1) n out
+
+fn extractCtorObligs : FnState -> Int -> List @syn.Pattern -> Int -> Int -> List String -> List MirType -> List @typ.Ty -> MutableArray PatOblig -> List PatOblig
+fn extractCtorObligs st valLocal args i n tparams argMts ftys out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal i)
+    let rawFty = if i < @list.len ftys then tyToMirType (@list.get ftys i) else MtUnknown
+    let fty = if @list.len tparams > 0 && @list.len argMts > 0 then substMirType tparams argMts rawFty else rawFty
+    let _ = @mutableArray.push out (PatOblig { valLocal = fl, valTy = fty, pat = @list.get args i })
+    extractCtorObligs st valLocal args (i + 1) n tparams argMts ftys out
+
+fn buildPatCond : FnState -> List PatOblig -> Int
+fn buildPatCond st obligs =
+  if @list.len obligs == 0 then
+    let t = allocLocal st
+    let _ = emit st (MConstBool t true)
+    t
+  else
+    let head = @list.get obligs 0
+    let tail = sliceObligs obligs 1
+    match head.pat with
+      | @syn.PatWild _ -> buildPatCond st tail
+      | @syn.PatUnit _ -> buildPatCond st tail
+      | @syn.PatVar _ _ -> buildPatCond st tail
+      | @syn.PatInt k _ ->
+        let ck = allocLocal st
+        let _ = emit st (MConstInt ck k)
+        let eqL = allocLocal st
+        let _ = emit st (MBinary eqL @syn.OpEq head.valLocal ck)
+        let thenSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let tv = buildPatCond thenSub tail
+        let elseSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let ev = allocLocal elseSub
+        let _ = emit elseSub (MConstBool ev false)
+        let dst = allocLocal st
+        let _ = emit st (MIf eqL (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
+        dst
+      | @syn.PatBool b _ ->
+        let cb = allocLocal st
+        let _ = emit st (MConstBool cb b)
+        let eqL = allocLocal st
+        let _ = emit st (MBinary eqL @syn.OpEq head.valLocal cb)
+        let thenSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let tv = buildPatCond thenSub tail
+        let elseSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let ev = allocLocal elseSub
+        let _ = emit elseSub (MConstBool ev false)
+        let dst = allocLocal st
+        let _ = emit st (MIf eqL (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
+        dst
+      | @syn.PatStr s _ ->
+        let cs = allocLocal st
+        let _ = emit st (MConstStr cs s)
+        let eqL = allocLocal st
+        let _ = emit st (MBinary eqL @syn.OpEq head.valLocal cs)
+        let thenSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let tv = buildPatCond thenSub tail
+        let elseSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let ev = allocLocal elseSub
+        let _ = emit elseSub (MConstBool ev false)
+        let dst = allocLocal st
+        let _ = emit st (MIf eqL (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
+        dst
+      | @syn.PatTuple pats _ ->
+        let subObligs = extractTupleObligs st head.valLocal head.valTy pats 0 (@list.len pats) (@mutableArray.new ())
+        buildPatCond st (appendObligs subObligs tail)
+      | @syn.PatRecord q fps _ ->
+        let pid = resolvePkg st q.alias
+        let pkg = @list.get st.ctx.ws.packages pid
+        let rec = @mutableMap.getOr pkg.records q.name (dummyRec ())
+        let subObligs = extractRecObligs st head.valLocal rec fps 0 (@list.len fps) (@mutableArray.new ())
+        buildPatCond st (appendObligs subObligs tail)
+      | @syn.PatCtor q args _ ->
+        let (_, cpid, cinfo) = lookupCtorWithPrelude st q
+        let tagL = allocLocal st
+        let _ = emit st (MBoxTag tagL head.valLocal)
+        let ctag = allocLocal st
+        let _ = emit st (MConstInt ctag cinfo.tag)
+        let eqL = allocLocal st
+        let _ = emit st (MBinary eqL @syn.OpEq tagL ctag)
+        let argMts =
+          match head.valTy with
+            | MtApplied spid sname ts ->
+              if spid == cpid && sname == cinfo.adtName then ts else []
+            | _ -> []
+        let thenSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let subObligs = extractCtorObligs thenSub head.valLocal args 0 (@list.len args) cinfo.typeParams argMts cinfo.fieldTys (@mutableArray.new ())
+        let tv = buildPatCond thenSub (appendObligs subObligs tail)
+        let elseSub = subState st (@mutableArray.new ()) st.vars st.varTys
+        let ev = allocLocal elseSub
+        let _ = emit elseSub (MConstBool ev false)
+        let dst = allocLocal st
+        let _ = emit st (MIf eqL (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
+        dst
+
+fn bindPatForCascade : FnState -> Int -> MirType -> @syn.Pattern -> MutableMap String MirPlace -> MutableMap String MirType -> Unit
+fn bindPatForCascade st valLocal valTy pat subVars subTys =
+  match pat with
+    | @syn.PatVar v _ ->
+      let _ = @mutableMap.set subVars v (PLocal valLocal)
+      @mutableMap.set subTys v valTy
+    | @syn.PatTuple pats _ ->
+      bindTupleForCascade st valLocal valTy pats 0 (@list.len pats) subVars subTys
+    | @syn.PatRecord q fps _ ->
+      let pid = resolvePkg st q.alias
+      let pkg = @list.get st.ctx.ws.packages pid
+      let rec = @mutableMap.getOr pkg.records q.name (dummyRec ())
+      bindRecForCascade st valLocal rec fps 0 (@list.len fps) subVars subTys
+    | @syn.PatCtor q args _ ->
+      let (_, cpid, cinfo) = lookupCtorWithPrelude st q
+      let argMts =
+        match valTy with
+          | MtApplied spid sname ts ->
+            if spid == cpid && sname == cinfo.adtName then ts else []
+          | _ -> []
+      bindCtorForCascade st valLocal args 0 (@list.len args) cinfo.typeParams argMts cinfo.fieldTys subVars subTys
+    | _ -> ()
+
+fn bindTupleForCascade : FnState -> Int -> MirType -> List @syn.Pattern -> Int -> Int -> MutableMap String MirPlace -> MutableMap String MirType -> Unit
+fn bindTupleForCascade st valLocal valTy pats i n subVars subTys =
+  if i >= n then ()
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal i)
+    let elemTy =
+      match valTy with
+        | MtTuple ts -> if i < @list.len ts then @list.get ts i else MtUnknown
+        | _ -> MtUnknown
+    let _ = bindPatForCascade st fl elemTy (@list.get pats i) subVars subTys
+    bindTupleForCascade st valLocal valTy pats (i + 1) n subVars subTys
+
+fn bindRecForCascade : FnState -> Int -> @typ.RecordInfo -> List @syn.FieldPat -> Int -> Int -> MutableMap String MirPlace -> MutableMap String MirType -> Unit
+fn bindRecForCascade st valLocal rec fps i n subVars subTys =
+  if i >= n then ()
+  else
+    let fp = @list.get fps i
+    let fidx = @mutableMap.getOr rec.fieldIndex fp.name 0
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal fidx)
+    let fty = if fidx < @list.len rec.fieldTys then tyToMirType (@list.get rec.fieldTys fidx) else MtUnknown
+    let _ =
+      if fp.hasSub then bindPatForCascade st fl fty fp.sub subVars subTys
+      else
+        let _ = @mutableMap.set subVars fp.name (PLocal fl)
+        @mutableMap.set subTys fp.name fty
+    bindRecForCascade st valLocal rec fps (i + 1) n subVars subTys
+
+fn bindCtorForCascade : FnState -> Int -> List @syn.Pattern -> Int -> Int -> List String -> List MirType -> List @typ.Ty -> MutableMap String MirPlace -> MutableMap String MirType -> Unit
+fn bindCtorForCascade st valLocal args i n tparams argMts ftys subVars subTys =
+  if i >= n then ()
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal i)
+    let rawFty = if i < @list.len ftys then tyToMirType (@list.get ftys i) else MtUnknown
+    let fty = if @list.len tparams > 0 && @list.len argMts > 0 then substMirType tparams argMts rawFty else rawFty
+    let _ = bindPatForCascade st fl fty (@list.get args i) subVars subTys
+    bindCtorForCascade st valLocal args (i + 1) n tparams argMts ftys subVars subTys
+
+fn lowerMatchCascade : FnState -> Int -> MirType -> List @syn.MatchArm -> Int -> Int -> String -> Int ! [IoError]
+fn lowerMatchCascade st sl scrutTy arms i n envVar =
+  if i >= n then
+    let u = allocLocal st
+    let _ = emit st (MConstUnit u)
+    u
+  else
+    let arm = @list.get arms i
+    if i + 1 == n || isAlwaysTruePat arm.pat then
+      let subVars = clonePlaceMap st.vars
+      let subTys = cloneTypeMap st.varTys
+      let _ = bindPatForCascade st sl scrutTy arm.pat subVars subTys
+      let armSub = subState st st.stmts subVars subTys
+      lowerExpr armSub arm.body envVar
+    else
+      let condL = buildPatCond st [PatOblig { valLocal = sl, valTy = scrutTy, pat = arm.pat }]
+      let armVars = clonePlaceMap st.vars
+      let armTys = cloneTypeMap st.varTys
+      let armSub = subState st (@mutableArray.new ()) armVars armTys
+      let _ = bindPatForCascade armSub sl scrutTy arm.pat armVars armTys
+      let tv = lowerExpr armSub arm.body envVar
+      let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
+      let ev = lowerMatchCascade elseSub sl scrutTy arms (i + 1) n envVar
+      let dst = allocLocal st
+      let _ = emit st (MIf condL (@mutableArray.toList armSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
+      dst
+
 fn lowerMatch : FnState -> @syn.Expr -> List @syn.MatchArm -> String -> Int ! [IoError]
 fn lowerMatch st scrut arms envVar =
   let scrutTy = inferExprType st scrut
   let sl = lowerExpr st scrut envVar
-  let mirArms = lowerMatchArms st scrutTy arms 0 (@list.len arms) envVar (@mutableArray.new ())
-  let d = allocLocal st
-  let _ = emit st (MMatch sl mirArms d)
-  d
+  if matchNeedsCascade arms 0 (@list.len arms) then
+    lowerMatchCascade st sl scrutTy arms 0 (@list.len arms) envVar
+  else
+    let mirArms = lowerMatchArms st scrutTy arms 0 (@list.len arms) envVar (@mutableArray.new ())
+    let d = allocLocal st
+    let _ = emit st (MMatch sl mirArms d)
+    d
 
 fn bindSubPat : FnState -> @syn.Pattern -> List Int -> MirType -> MutableMap String MirPlace -> MutableMap String MirType -> MutableArray MirPatBind -> Unit
 fn bindSubPat st pat path ty subVars subTys binds =
@@ -2139,8 +2653,17 @@ fn lowerPkgRefinements ctx pkg names i n out =
     let _ = emit errSub (MConstUnit unitL)
     let dst = allocLocal st
     let _ = emit st (MIf predL (@mutableArray.toList okSub.stmts) (@mutableArray.toList errSub.stmts) dst okVal unitL)
+    let decSym = decodeSymbol pkg.pkgId rname
+    let (hasPred, predProp) = @prove.lookupRefinementPredicate ctx.ws refi.id (@prove.linVar "self")
+    let _ = @mutableArray.push ctx.refiDecoders (MirRefiDecoderInfo {
+      symbol = decSym,
+      pkgId = pkg.pkgId,
+      name = rname,
+      predicate = predProp,
+      hasPredicate = hasPred
+    })
     let _ = @mutableArray.push out (MirFn {
-      symbol = decodeSymbol pkg.pkgId rname,
+      symbol = decSym,
       paramCount = 1,
       localsCount = @ref.get st.nextLocal,
       body = @mutableArray.toList st.stmts,
@@ -2247,7 +2770,7 @@ fn lowerOnePkgFn ctx pkg fname out =
     let sym = fnSymbol pkg.pkgId fname
     let exportablePkg =
       if wsHasMainPkg ctx.ws.packages 0 (@list.len ctx.ws.packages) then
-        pkg.isMain
+        pkg.isMain || (not pkg.isStd && @mutableMap.has ctx.mainDirectImports pkg.path && @list.len pkg.foreignFnNames == 0)
       else
         not pkg.isStd
     let _ =
@@ -2260,6 +2783,24 @@ fn lowerOnePkgFn ctx pkg fname out =
         })
       else
         ()
+    let entryProps = @prove.collectFnEntryProps ctx.ws finfo
+    let pRefiTags = paramRefiTagsLoop finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+    let rRefiTag = refiTagOfTy finfo.retTy
+    let _ =
+      if @list.len entryProps > 0 || anyNonEmptyStr pRefiTags 0 (@list.len pRefiTags) || @str.len rRefiTag > 0 then
+        @mutableMap.set ctx.fnProofs sym (MirFnProofMeta {
+          entryProps = entryProps,
+          paramRefiTags = pRefiTags,
+          retRefiTag = rRefiTag
+        })
+      else ()
+    let _ =
+      if not isMs && isPureEffects finfo.effects then
+        @mutableMap.set ctx.paramRetMeta sym (MirFnParamRetMeta {
+          paramTys = tyListToMirValTy finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ()),
+          retTy = tyToMirValTy finfo.retTy
+        })
+      else ()
     let st = FnState {
       ctx = ctx,
       pkgId = pkg.pkgId,
@@ -2419,8 +2960,34 @@ fn seedSeenMap xs i n seen =
     let _ = @mutableMap.set seen (@list.get xs i) 1
     seedSeenMap xs (i + 1) n seen
 
-pub fn lowerWorkspaceWithMode : @typ.CheckedWorkspace -> LowerMode -> MirProgram ! [IoError] with { Fs }
-pub fn lowerWorkspaceWithMode ws mode =
+fn collectImportsFromKeys : List @typ.CheckedPkg -> MutableMap String Int -> List String -> Int -> Int -> MutableMap String Int -> Unit
+fn collectImportsFromKeys pkgs impMap ks i n out =
+  if i >= n then ()
+  else
+    let pid = @mutableMap.getOr impMap (@list.get ks i) (-1)
+    let _ =
+      if pid >= 0 && pid < @list.len pkgs then
+        let impPkg = @list.get pkgs pid
+        @mutableMap.set out impPkg.path 1
+      else ()
+    collectImportsFromKeys pkgs impMap ks (i + 1) n out
+
+fn collectMainDirectImports : List @typ.CheckedPkg -> Int -> Int -> MutableMap String Int -> Unit
+fn collectMainDirectImports pkgs i n out =
+  if i >= n then ()
+  else
+    let p = @list.get pkgs i
+    let _ =
+      if p.isMain then
+        let ks = @mutableMap.keys p.imports
+        collectImportsFromKeys pkgs p.imports ks 0 (@list.len ks) out
+      else ()
+    collectMainDirectImports pkgs (i + 1) n out
+
+pub fn lowerWorkspaceWithModeAndMeta : @typ.CheckedWorkspace -> LowerMode -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceWithModeAndMeta ws mode =
+  let mainImports = @mutableMap.new ()
+  let _ = collectMainDirectImports ws.packages 0 (@list.len ws.packages) mainImports
   let ctx = LowerCtx {
     ws = ws,
     closures = @mutableArray.new (),
@@ -2434,6 +3001,10 @@ pub fn lowerWorkspaceWithMode ws mode =
     kotlinForeignDecls = @mutableArray.new (),
     kotlinForeignIds = @mutableMap.new (),
     exports = @mutableArray.new (),
+    refiDecoders = @mutableArray.new (),
+    fnProofs = @mutableMap.new (),
+    paramRetMeta = @mutableMap.new (),
+    mainDirectImports = mainImports,
     nextClosureId = @ref.new 0,
     nextEnvId = @ref.new 0,
     nextCpsVar = @ref.new 0
@@ -2502,7 +3073,9 @@ pub fn lowerWorkspaceWithMode ws mode =
     nativeLibs = @mutableArray.toList nLibs,
     entryFn = entry
   }
-  let dceProg = eliminateDeadCode rawProg keepExports
+  let dceProg1 = eliminateDeadCode rawProg keepExports
+  let pgoProg = optimizeMirWithProofs dceProg1 ctx.fnProofs (@mutableArray.toList ctx.refiDecoders)
+  let dceProg = eliminateDeadCode pgoProg keepExports
   let seenC = @mutableMap.new ()
   let seenLib = @mutableMap.new ()
   let _ = seedSeenMap dceProg.cSources 0 (@list.len dceProg.cSources) seenC
@@ -2523,7 +3096,13 @@ pub fn lowerWorkspaceWithMode ws mode =
     nativeLibs = @mutableArray.toList liveLibs,
     entryFn = dceProg.entryFn
   }
-  insertPerceusReleases filteredProg
+  let optMeta = analyzeFastFunctions filteredProg ctx.paramRetMeta
+  (insertPerceusReleases filteredProg, optMeta)
+
+pub fn lowerWorkspaceWithMode : @typ.CheckedWorkspace -> LowerMode -> MirProgram ! [IoError] with { Fs }
+pub fn lowerWorkspaceWithMode ws mode =
+  let (prog, _) = lowerWorkspaceWithModeAndMeta ws mode
+  prog
 
 -- ---- Perceus Last-Use MRelease Pass (enables rc == 1 COW reuse across C11/Cranelift/Wasm) ----
 
@@ -2625,6 +3204,10 @@ fn collectSimpleStmtUsesDef s =
       let _ = pushUniqueUse out seen l
       let _ = pushUniqueUse out seen r
       (@mutableArray.toList out, dst)
+    | MBinarySafe dst _ l r ->
+      let _ = pushUniqueUse out seen l
+      let _ = pushUniqueUse out seen r
+      (@mutableArray.toList out, dst)
     | MMakeBox dst _ _ fs ->
       let _ = pushUniqueUsesList out seen fs 0 (@list.len fs)
       (@mutableArray.toList out, dst)
@@ -2648,6 +3231,9 @@ fn collectSimpleStmtUsesDef s =
       let _ = pushUniqueUsesList out seen args 0 (@list.len args)
       (@mutableArray.toList out, dst)
     | MCallBuiltin dst _ args _ ->
+      let _ = pushUniqueUsesList out seen args 0 (@list.len args)
+      (@mutableArray.toList out, dst)
+    | MCallBuiltinUnchecked dst _ args _ ->
       let _ = pushUniqueUsesList out seen args 0 (@list.len args)
       (@mutableArray.toList out, dst)
     | MCallForeign dst _ args _ ->

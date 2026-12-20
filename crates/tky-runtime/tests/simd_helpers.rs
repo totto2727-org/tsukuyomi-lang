@@ -17,7 +17,7 @@ struct TkyOutcome {
 #[link(name = "tky_rt", kind = "static")]
 unsafe extern "C" {
     fn tky_live_allocations() -> i64;
-    fn tky_obj_drop_slow(obj: *mut c_void);
+    fn tky_rt_release(v: TkyVal);
     fn tky_ptr_is_aligned(ptr: *const c_void, align: usize) -> bool;
     fn tky_ranges_overlap(
         ptr_a: *const c_void,
@@ -48,12 +48,7 @@ unsafe extern "C" {
 }
 
 unsafe fn release(v: TkyVal) {
-    if v.tag == 3 && v.payload != 0 {
-        let rc_ptr = v.payload as *mut std::sync::atomic::AtomicU64;
-        if unsafe { (*rc_ptr).fetch_sub(1, std::sync::atomic::Ordering::AcqRel) } == 1 {
-            unsafe { tky_obj_drop_slow(v.payload as *mut c_void) };
-        }
-    }
+    unsafe { tky_rt_release(v) };
 }
 
 #[test]
