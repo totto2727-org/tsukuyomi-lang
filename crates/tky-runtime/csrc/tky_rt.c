@@ -1575,7 +1575,20 @@ static void* timer_thread_main(void* arg) {
 static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk, const TkyEnv* env) {
     size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
     if (page_size == 0) page_size = 4096;
-    size_t usable_stack = is_main ? (8 * 1024 * 1024) : (512 * 1024);
+    size_t usable_stack = is_main ? (64ULL * 1024ULL * 1024ULL) : (2ULL * 1024ULL * 1024ULL);
+    if (is_main) {
+        const char* mb_env = getenv("TKY_MAIN_STACK_MB");
+        if (mb_env && mb_env[0] != '\0') {
+            long mb = strtol(mb_env, NULL, 10);
+            if (mb >= 8 && mb <= 1024) usable_stack = (size_t)mb * 1024ULL * 1024ULL;
+        }
+    } else {
+        const char* kb_env = getenv("TKY_FIBER_STACK_KB");
+        if (kb_env && kb_env[0] != '\0') {
+            long kb = strtol(kb_env, NULL, 10);
+            if (kb >= 256 && kb <= 65536) usable_stack = (size_t)kb * 1024ULL;
+        }
+    }
     size_t total_size = page_size + usable_stack;
 
     void* mem = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
