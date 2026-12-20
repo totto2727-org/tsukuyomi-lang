@@ -121,15 +121,15 @@ assert.ok(new RegExp(grammar.repository.comments.match, 'm').test('-- hello'))
 assert.ok(new RegExp(grammar.repository['qualified-alias'].patterns[0].match).test('@json.stringify'))
 console.log(`[VERIFY 1/6] Manifest, language-config & TextMate grammar OK (${regexList.length} regexes compiled)`)
 
-// 2. Build editors/vscode with tky build --target wasm
-const buildRes = spawnSync(tkyBin, ['build', '--target', 'wasm', extDir], {
+// 2. Build editors/vscode with tky build --target wasm-jspi --emit-js
+const buildRes = spawnSync(tkyBin, ['build', '--target', 'wasm-jspi', '--emit-js', extDir], {
   cwd: repoRoot,
   encoding: 'utf8',
 })
 assert.equal(
   buildRes.status,
   0,
-  `tky build --target wasm failed:\nstdout:\n${buildRes.stdout}\nstderr:\n${buildRes.stderr}`,
+  `tky build --target wasm-jspi --emit-js failed:\nstdout:\n${buildRes.stdout}\nstderr:\n${buildRes.stderr}`,
 )
 assert.ok(fs.existsSync(wasmPath) && fs.statSync(wasmPath).size > 0, 'missing generated .wasm')
 assert.ok(fs.existsSync(mjsPath) && fs.statSync(mjsPath).size > 0, 'missing generated .mjs')
