@@ -224,3 +224,55 @@ impl.Bind(ref.invariant("perceus_rc_safety_and_zero_leak")) {
         impl.file("crates/tky-runtime/tests/tsan_stress.c", "24-fiber concurrent Perceus retain/release/is_unique stress with live_allocations == 0"),
     ]
 }
+
+# ---- Optional Selectively-Linked Native Bridges ----
+
+ael.Interface("tky_optional_bridge_abi") {
+    title = "Optional Native Bridge C/JNI ABI"
+    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Caseyard VMs, and Taffy UI layout/raster/PNG."
+    mechanism = "api"
+    preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
+}
+
+ael.Component("tky_optional_bridges") {
+    title = "Selectively-Linked Optional Native Bridges"
+    statement = "Provides Swift, Kotlin/JNI, SQLite, unkernel-rs, and Taffy UI layout/PNG native static libraries linked only when imported by user programs."
+    implements = [ref.interface("tky_optional_bridge_abi")]
+    preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
+}
+
+ael.Decision("hotspot_jni_pthread_trampoline") {
+    title = "Trampoline JNI calls from M:N fibers onto an OS pthread"
+    statement = "Marshal HotSpot JNI calls originating from mmap-backed Tsukuyomi M:N fiber stacks through an OS pthread while parking the fiber on tky_jni_awaiter_wait."
+    rationale = "HotSpot rejects AttachCurrentThread from mmap-backed fiber stacks; trampolining onto an OS pthread preserves M:N concurrency and zero Perceus leaks."
+    governs = [ref.component("tky_optional_bridges")]
+    rejected_alternatives = {
+        direct_fiber_attach = "Rejected by HotSpot JVM when invoked from mmap-backed stackful fiber stacks."
+    }
+}
+
+ael.Decision("selective_optional_bridge_linking") {
+    title = "Link optional native bridges only when imported"
+    statement = "Keep Swift/Kotlin/SQLite/unkernel-rs/Taffy native libraries outside libtky_rt.a and link them only for programs importing the corresponding stdlib module."
+    rationale = "Guarantees zero unused native symbol leakage in minimal native binaries and pure tsukuyomi.wasm builds."
+    governs = [ref.component("tky_optional_bridges")]
+    rejected_alternatives = {
+        always_link_bridges = "Bloats minimal native executables and leaks unrequested native symbols into non-UI/non-DB/non-Caseyard builds."
+    }
+}
+
+impl.Bind(ref.component("tky_optional_bridges")) {
+    owns = [
+        impl.glob("bridges/**", "Swift 6.3 and Kotlin/JNI C-ABI runtime bridges"),
+        impl.glob("crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
+        impl.glob("crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Caseyard C-ABI bridge"),
+        impl.glob("crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
+    ]
+    verified_by = [
+        impl.file("examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh", "Swift 6.3 zero-copy IBSL v1 Slab, async throws, AppKit host, and live_allocations == 0 E2E"),
+        impl.file("examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh", "Kotlin/JNI DirectByteBuffer Slab, pthread trampoline, Android view host, and live_allocations == 0 E2E"),
+        impl.file("crates/tky-sqlite-bridge/src/lib.rs", "SQLite bridge unit and memory/file persistence tests"),
+        impl.file("crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs VM snapshot/clone/exec/tar/isolation integration tests"),
+        impl.file("crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
+    ]
+}
