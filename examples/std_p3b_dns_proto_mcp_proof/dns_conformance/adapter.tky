@@ -1,0 +1,238 @@
+-- Conformance adapter wiring DnsPointerLoopGuard directly to real @dns.decodeNameAt.
+
+record DnsAdapterState {
+  status : String,
+  jumps : Int,
+  labels : Int,
+  jumped : Bool,
+  visitedPtr : Bool
+}
+
+fn makeLabelChainPacket : Int -> Array Int
+fn makeLabelChainPacket count =
+  let out = @mutableArray.withCapacity 32
+  let _ = pushZeros out 12
+  let _ = pushLabels out count
+  let _ = @mutableArray.push out 0
+  @mutableArray.toArray out
+
+fn pushZeros : MutableArray Int -> Int -> Unit
+fn pushZeros out count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out 0
+    pushZeros out (count - 1)
+
+fn pushLabels : MutableArray Int -> Int -> Unit
+fn pushLabels out count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out 1
+    let _ = @mutableArray.push out 97
+    pushLabels out (count - 1)
+
+fn makeHopChainPacket : Int -> Array Int
+fn makeHopChainPacket hops =
+  -- Builds hops pointers at 12, 14, 16, ... terminating at label "a\0"
+  let out = @mutableArray.withCapacity (12 + hops * 2 + 3)
+  let _ = pushZeros out 12
+  let _ = pushHopPtrs out 0 hops
+  let _ = @mutableArray.push out 1
+  let _ = @mutableArray.push out 97
+  let _ = @mutableArray.push out 0
+  @mutableArray.toArray out
+
+fn pushHopPtrs : MutableArray Int -> Int -> Int -> Unit
+fn pushHopPtrs out i hops =
+  if i >= hops then ()
+  else
+    let target = 12 + (i + 1) * 2
+    let _ = @mutableArray.push out 192
+    let _ = @mutableArray.push out target
+    pushHopPtrs out (i + 1) hops
+
+fn makeOverlongLabelPacket : Unit -> Array Int
+fn makeOverlongLabelPacket () =
+  let out = @mutableArray.withCapacity 80
+  let _ = pushZeros out 12
+  let _ = @mutableArray.push out 64
+  let _ = pushZeros out 64
+  let _ = @mutableArray.push out 0
+  @mutableArray.toArray out
+
+fn checkDecodeOk : Array Int -> Int -> Bool
+fn checkDecodeOk pkt maxJ =
+  (
+    let _ = @dns.decodeNameAt pkt 12 maxJ
+    true
+  )
+    |> catch | @dns.DnsError { kind = _, offset = _, message = _ } -> false
+
+fn checkDecodeErr : Array Int -> Int -> @dns.DnsErrorKind -> Bool
+fn checkDecodeErr pkt maxJ want =
+  (
+    let _ = @dns.decodeNameAt pkt 12 maxJ
+    false
+  )
+    |> catch | @dns.DnsError { kind, offset = _, message = _ } -> kind == want
+
+fn initialDnsState : Unit -> DnsAdapterState
+fn initialDnsState () =
+  DnsAdapterState {
+    status = "Parsing",
+    jumps = 0,
+    labels = 0,
+    jumped = false,
+    visitedPtr = false
+  }
+
+fn observeDnsState : DnsAdapterState -> Map String @json.JsonValue
+fn observeDnsState st =
+  @map.fromList [
+    ("status", @json.JString st.status),
+    ("jumps", @json.JInt st.jumps),
+    ("labels", @json.JInt st.labels),
+    ("jumped", @json.JBool st.jumped),
+    ("visited_ptr", @json.JBool st.visitedPtr)
+  ]
+
+fn stepDnsState : MutableArray DnsAdapterState -> String -> @oracle.StepOutcome
+fn stepDnsState cell action =
+  let st = @mutableArray.get cell 0
+  match action with
+    | "read_label_ok" ->
+      if st.status != "Parsing" || st.labels >= 4 then
+        @oracle.stepRejected "requires_failed"
+      else if not (checkDecodeOk (makeLabelChainPacket (st.labels + 1)) 3) then
+        @oracle.stepRejected "decode_failed"
+      else
+        let _ = @mutableArray.set cell 0 (DnsAdapterState {
+          status = st.status,
+          jumps = st.jumps,
+          labels = st.labels + 1,
+          jumped = st.jumped,
+          visitedPtr = st.visitedPtr
+        })
+        @oracle.stepOk ()
+    | "read_label_too_long" ->
+      if st.status != "Parsing" then
+        @oracle.stepRejected "requires_failed"
+      else if not (checkDecodeErr (makeOverlongLabelPacket ()) 3 @dns.InvalidLabel) then
+        @oracle.stepRejected "expected_err"
+      else
+        let _ = @mutableArray.set cell 0 (DnsAdapterState {
+          status = "ErrNameTooLong",
+          jumps = st.jumps,
+          labels = st.labels,
+          jumped = st.jumped,
+          visitedPtr = st.visitedPtr
+        })
+        @oracle.stepOk ()
+    | "read_root_done" ->
+      if st.status != "Parsing" then
+        @oracle.stepRejected "requires_failed"
+      else if not (checkDecodeOk (makeHopChainPacket st.jumps) 3) then
+        @oracle.stepRejected "decode_failed"
+      else
+        let _ = @mutableArray.set cell 0 (DnsAdapterState {
+          status = "Done",
+          jumps = st.jumps,
+          labels = st.labels,
+          jumped = st.jumped,
+          visitedPtr = st.visitedPtr
+        })
+        @oracle.stepOk ()
+    | "follow_pointer_ok" ->
+      if st.status != "Parsing" || st.jumps >= 3 then
+        @oracle.stepRejected "requires_failed"
+      else if not (checkDecodeOk (makeHopChainPacket (st.jumps + 1)) 3) then
+        @oracle.stepRejected "decode_failed"
+      else
+        let _ = @mutableArray.set cell 0 (DnsAdapterState {
+          status = st.status,
+          jumps = st.jumps + 1,
+          labels = st.labels,
+          jumped = true,
+          visitedPtr = true
+        })
+        @oracle.stepOk ()
+    | "follow_self_loop" ->
+      if st.status != "Parsing" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let selfLoop = @array.fromList [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 12]
+        if not (checkDecodeErr selfLoop 3 @dns.PointerLoop) then
+          @oracle.stepRejected "expected_loop"
+        else
+          let _ = @mutableArray.set cell 0 (DnsAdapterState {
+            status = "ErrLoop",
+            jumps = st.jumps,
+            labels = st.labels,
+            jumped = st.jumped,
+            visitedPtr = true
+          })
+          @oracle.stepOk ()
+    | "follow_pointer_loop" ->
+      if st.status != "Parsing" || not st.visitedPtr then
+        @oracle.stepRejected "requires_failed"
+      else
+        let twoCycle = @array.fromList [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 14, 192, 12]
+        if not (checkDecodeErr twoCycle 3 @dns.PointerLoop) then
+          @oracle.stepRejected "expected_loop"
+        else
+          let _ = @mutableArray.set cell 0 (DnsAdapterState {
+            status = "ErrLoop",
+            jumps = st.jumps,
+            labels = st.labels,
+            jumped = st.jumped,
+            visitedPtr = true
+          })
+          @oracle.stepOk ()
+    | "follow_pointer_limit" ->
+      if st.status != "Parsing" || st.jumps != 3 then
+        @oracle.stepRejected "requires_failed"
+      else if not (checkDecodeErr (makeHopChainPacket 4) 3 @dns.JumpLimitExceeded) then
+        @oracle.stepRejected "expected_limit"
+      else
+        let _ = @mutableArray.set cell 0 (DnsAdapterState {
+          status = "ErrJumpLimit",
+          jumps = st.jumps,
+          labels = st.labels,
+          jumped = st.jumped,
+          visitedPtr = true
+        })
+        @oracle.stepOk ()
+    | "follow_pointer_oob" ->
+      if st.status != "Parsing" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let oob = @array.fromList [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 192, 200]
+        if not (checkDecodeErr oob 3 @dns.PointerOutOfBounds) then
+          @oracle.stepRejected "expected_oob"
+        else
+          let _ = @mutableArray.set cell 0 (DnsAdapterState {
+            status = "ErrOutOfBounds",
+            jumps = st.jumps,
+            labels = st.labels,
+            jumped = st.jumped,
+            visitedPtr = true
+          })
+          @oracle.stepOk ()
+    | "reset" ->
+      if st.status == "Parsing" && st.labels == 0 && st.jumps == 0 then
+        @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.set cell 0 (initialDnsState ())
+        @oracle.stepOk ()
+    | _ ->
+      @oracle.stepRejected "unknown_action"
+
+pub fn realAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn realAdapter () =
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push cell (initialDnsState ())
+  @oracle.ConformanceAdapter {
+    reset = \_ -> @mutableArray.set cell 0 (initialDnsState ()),
+    step = \action _params -> stepDnsState cell action,
+    observe = \_ -> observeDnsState (@mutableArray.get cell 0)
+  }

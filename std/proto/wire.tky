@@ -1,0 +1,610 @@
+-- Pure Sans-IO Protocol Buffers v3 wire encoder & decoder built atop @binary
+-- Supports varint, ZigZag sint32/sint64, fixed32/fixed64, length-delimited bytes/strings/submessages,
+-- packed repeated fields, recursion-depth limiting, and lossless unknown-field preservation.
+
+pub fn maxFieldNumber : Unit -> Int
+pub fn maxFieldNumber () = 536870911
+
+pub fn defaultMaxDepth : Unit -> Int
+pub fn defaultMaxDepth () = 64
+
+pub(all) type WireType =
+  | WireVarint
+  | WireFixed64
+  | WireLengthDelimited
+  | WireFixed32
+
+pub fn wireTypeToCode : WireType -> Int
+pub fn wireTypeToCode wt =
+  match wt with
+    | WireVarint -> 0
+    | WireFixed64 -> 1
+    | WireLengthDelimited -> 2
+    | WireFixed32 -> 5
+
+pub fn wireTypeFromCode : Int -> Int -> WireType ! [ProtoError]
+pub fn wireTypeFromCode code offset =
+  match code with
+    | 0 -> WireVarint
+    | 1 -> WireFixed64
+    | 2 -> WireLengthDelimited
+    | 5 -> WireFixed32
+    | _ -> protoFail InvalidWireType offset 0 ("unsupported protobuf wire type: " ++ @int.toString code)
+
+pub(all) record FieldTag {
+  fieldNumber : Int,
+  wireType : WireType
+}
+
+pub fn makeTag : Int -> WireType -> Int ! [ProtoError]
+pub fn makeTag fieldNumber wireType =
+  if fieldNumber < 1 || fieldNumber > maxFieldNumber () then
+    protoFail InvalidFieldNumber 0 fieldNumber ("protobuf field number out of range 1..536870911: " ++ @int.toString fieldNumber)
+  else
+    fieldNumber * 8 + wireTypeToCode wireType
+
+pub fn splitTag : Int -> Int -> FieldTag ! [ProtoError]
+pub fn splitTag rawTag offset =
+  let (hi, lo) = @binary.toLimbs64 rawTag
+  if hi != 0 then
+    protoFail InvalidTag offset 0 "protobuf tag exceeds 32-bit unsigned range"
+  else
+    let wtCode = lo % 8
+    let fnNum = lo / 8
+    if fnNum < 1 || fnNum > maxFieldNumber () then
+      protoFail InvalidFieldNumber offset fnNum ("invalid protobuf field number: " ++ @int.toString fnNum)
+    else
+      let wt = wireTypeFromCode wtCode offset
+      FieldTag { fieldNumber = fnNum, wireType = wt }
+
+-- ---- Overflow-Free ZigZag Codecs ----
+
+pub fn zigzagEncode32 : Int -> Int
+pub fn zigzagEncode32 raw =
+  let x = @binary.normI32 raw
+  if x >= 0 then
+    x * 2
+  else
+    (0 - x) * 2 - 1
+
+pub fn zigzagDecode32 : Int -> Int
+pub fn zigzagDecode32 raw =
+  let u = @binary.normU32 raw
+  if u % 2 == 0 then
+    u / 2
+  else
+    0 - (u / 2 + 1)
+
+pub fn zigzagEncode64 : Int -> Int
+pub fn zigzagEncode64 raw =
+  let (hi, lo) = @binary.toLimbs64 raw
+  let (lh, ll) = @binary.u64ShlLimbs hi lo 1
+  let isNeg = hi >= 2147483648
+  let (sh, sl) = if isNeg then (4294967295, 4294967295) else (0, 0)
+  let (rh, rl) = @binary.u64XorLimbs lh ll sh sl
+  @binary.fromLimbs64 rh rl
+
+pub fn zigzagDecode64 : Int -> Int
+pub fn zigzagDecode64 raw =
+  let (hi, lo) = @binary.toLimbs64 raw
+  let (rh, rl) = @binary.u64ShrLimbs hi lo 1
+  let isOdd = lo % 2 == 1
+  let (sh, sl) = if isOdd then (4294967295, 4294967295) else (0, 0)
+  let (xh, xl) = @binary.u64XorLimbs rh rl sh sl
+  @binary.fromLimbs64 xh xl
+
+-- ---- Wire AST for Raw & Unknown Fields ----
+
+pub(all) type WireValue =
+  | WVarint Int
+  | WFixed64 Int
+  | WBytes (Array Int)
+  | WFixed32 Int
+
+pub(all) record RawField {
+  fieldNumber : Int,
+  wireType : WireType,
+  value : WireValue
+}
+
+pub(all) record UnknownField {
+  fieldNumber : Int,
+  wireType : WireType,
+  value : WireValue
+}
+
+pub(all) record ProtoMessage {
+  fields : Array RawField
+}
+
+pub fn wireValueType : WireValue -> WireType
+pub fn wireValueType v =
+  match v with
+    | WVarint _ -> WireVarint
+    | WFixed64 _ -> WireFixed64
+    | WBytes _ -> WireLengthDelimited
+    | WFixed32 _ -> WireFixed32
+
+-- ---- Immutable Encoder (built on @binary.Writer) ----
+
+pub(all) record ProtoEncoder {
+  writer : @binary.Writer
+}
+
+pub fn encoderNew : Unit -> ProtoEncoder
+pub fn encoderNew () = ProtoEncoder { writer = @binary.writerNew () }
+
+pub fn encoderToBytes : ProtoEncoder -> Array Int
+pub fn encoderToBytes enc = @binary.writerToArray enc.writer
+
+pub fn encWriteTag : ProtoEncoder -> Int -> WireType -> ProtoEncoder ! [ProtoError]
+pub fn encWriteTag enc fieldNumber wireType =
+  let tag = makeTag fieldNumber wireType
+  ProtoEncoder { writer = @binary.writeUleb128 enc.writer tag }
+
+pub fn encWriteRawVarint : ProtoEncoder -> Int -> ProtoEncoder
+pub fn encWriteRawVarint enc v =
+  ProtoEncoder { writer = @binary.writeUleb128 enc.writer v }
+
+pub fn encWriteInt32 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteInt32 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 (@binary.normI32 v)
+
+pub fn encWriteInt64 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteInt64 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 v
+
+pub fn encWriteUint32 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteUint32 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 (@binary.normU32 v)
+
+pub fn encWriteUint64 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteUint64 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 v
+
+pub fn encWriteSint32 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteSint32 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 (zigzagEncode32 v)
+
+pub fn encWriteSint64 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteSint64 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 (zigzagEncode64 v)
+
+pub fn encWriteBool : ProtoEncoder -> Int -> Bool -> ProtoEncoder ! [ProtoError]
+pub fn encWriteBool enc fieldNumber b =
+  let e1 = encWriteTag enc fieldNumber WireVarint
+  encWriteRawVarint e1 (if b then 1 else 0)
+
+pub fn encWriteFixed32 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteFixed32 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireFixed32
+  ProtoEncoder { writer = @binary.writeU32LE e1.writer v }
+
+pub fn encWriteSfixed32 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteSfixed32 enc fieldNumber v =
+  encWriteFixed32 enc fieldNumber v
+
+pub fn encWriteFixed64 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteFixed64 enc fieldNumber v =
+  let e1 = encWriteTag enc fieldNumber WireFixed64
+  ProtoEncoder { writer = @binary.writeU64LE e1.writer v }
+
+pub fn encWriteSfixed64 : ProtoEncoder -> Int -> Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteSfixed64 enc fieldNumber v =
+  encWriteFixed64 enc fieldNumber v
+
+pub fn encWriteBytes : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteBytes enc fieldNumber data =
+  let e1 = encWriteTag enc fieldNumber WireLengthDelimited
+  let w1 = @binary.writeUleb128 e1.writer (@array.len data)
+  ProtoEncoder { writer = @binary.writeBytes w1 data }
+
+pub fn encWriteString : ProtoEncoder -> Int -> String -> ProtoEncoder ! [ProtoError]
+pub fn encWriteString enc fieldNumber s =
+  let e1 = encWriteTag enc fieldNumber WireLengthDelimited
+  let w1 = @binary.writeUleb128 e1.writer (@str.len s)
+  ProtoEncoder { writer = @binary.writeString w1 s }
+
+pub fn encWriteSubmessage : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWriteSubmessage enc fieldNumber payload =
+  encWriteBytes enc fieldNumber payload
+
+fn packVarintsLoop : @binary.Writer -> Array Int -> Int -> Int -> @binary.Writer
+fn packVarintsLoop w vals i n =
+  if i >= n then w
+  else packVarintsLoop (@binary.writeUleb128 w (@array.get vals i)) vals (i + 1) n
+
+fn packSint32Loop : @binary.Writer -> Array Int -> Int -> Int -> @binary.Writer
+fn packSint32Loop w vals i n =
+  if i >= n then w
+  else packSint32Loop (@binary.writeUleb128 w (zigzagEncode32 (@array.get vals i))) vals (i + 1) n
+
+fn packSint64Loop : @binary.Writer -> Array Int -> Int -> Int -> @binary.Writer
+fn packSint64Loop w vals i n =
+  if i >= n then w
+  else packSint64Loop (@binary.writeUleb128 w (zigzagEncode64 (@array.get vals i))) vals (i + 1) n
+
+fn packBoolLoop : @binary.Writer -> Array Bool -> Int -> Int -> @binary.Writer
+fn packBoolLoop w vals i n =
+  if i >= n then w
+  else packBoolLoop (@binary.writeUleb128 w (if @array.get vals i then 1 else 0)) vals (i + 1) n
+
+fn packFixed32Loop : @binary.Writer -> Array Int -> Int -> Int -> @binary.Writer
+fn packFixed32Loop w vals i n =
+  if i >= n then w
+  else packFixed32Loop (@binary.writeU32LE w (@array.get vals i)) vals (i + 1) n
+
+fn packFixed64Loop : @binary.Writer -> Array Int -> Int -> Int -> @binary.Writer
+fn packFixed64Loop w vals i n =
+  if i >= n then w
+  else packFixed64Loop (@binary.writeU64LE w (@array.get vals i)) vals (i + 1) n
+
+pub fn encWritePackedVarints : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWritePackedVarints enc fieldNumber vals =
+  if @array.len vals == 0 then enc
+  else
+    let payload = @binary.writerToArray (packVarintsLoop (@binary.writerNew ()) vals 0 (@array.len vals))
+    encWriteBytes enc fieldNumber payload
+
+pub fn encWritePackedSint32 : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWritePackedSint32 enc fieldNumber vals =
+  if @array.len vals == 0 then enc
+  else
+    let payload = @binary.writerToArray (packSint32Loop (@binary.writerNew ()) vals 0 (@array.len vals))
+    encWriteBytes enc fieldNumber payload
+
+pub fn encWritePackedSint64 : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWritePackedSint64 enc fieldNumber vals =
+  if @array.len vals == 0 then enc
+  else
+    let payload = @binary.writerToArray (packSint64Loop (@binary.writerNew ()) vals 0 (@array.len vals))
+    encWriteBytes enc fieldNumber payload
+
+pub fn encWritePackedBool : ProtoEncoder -> Int -> Array Bool -> ProtoEncoder ! [ProtoError]
+pub fn encWritePackedBool enc fieldNumber vals =
+  if @array.len vals == 0 then enc
+  else
+    let payload = @binary.writerToArray (packBoolLoop (@binary.writerNew ()) vals 0 (@array.len vals))
+    encWriteBytes enc fieldNumber payload
+
+pub fn encWritePackedFixed32 : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWritePackedFixed32 enc fieldNumber vals =
+  if @array.len vals == 0 then enc
+  else
+    let payload = @binary.writerToArray (packFixed32Loop (@binary.writerNew ()) vals 0 (@array.len vals))
+    encWriteBytes enc fieldNumber payload
+
+pub fn encWritePackedFixed64 : ProtoEncoder -> Int -> Array Int -> ProtoEncoder ! [ProtoError]
+pub fn encWritePackedFixed64 enc fieldNumber vals =
+  if @array.len vals == 0 then enc
+  else
+    let payload = @binary.writerToArray (packFixed64Loop (@binary.writerNew ()) vals 0 (@array.len vals))
+    encWriteBytes enc fieldNumber payload
+
+pub fn encWriteRawField : ProtoEncoder -> RawField -> ProtoEncoder ! [ProtoError]
+pub fn encWriteRawField enc rf =
+  match rf.value with
+    | WVarint v ->
+      let e1 = encWriteTag enc rf.fieldNumber WireVarint
+      encWriteRawVarint e1 v
+    | WFixed64 v -> encWriteFixed64 enc rf.fieldNumber v
+    | WBytes bs -> encWriteBytes enc rf.fieldNumber bs
+    | WFixed32 v -> encWriteFixed32 enc rf.fieldNumber v
+
+pub fn encWriteUnknownFields : ProtoEncoder -> Array UnknownField -> ProtoEncoder ! [ProtoError]
+pub fn encWriteUnknownFields enc unknowns =
+  writeUnknownsLoop enc unknowns 0 (@array.len unknowns)
+
+fn writeUnknownsLoop : ProtoEncoder -> Array UnknownField -> Int -> Int -> ProtoEncoder ! [ProtoError]
+fn writeUnknownsLoop enc unknowns i n =
+  if i >= n then enc
+  else
+    let u = @array.get unknowns i
+    let e1 = encWriteRawField enc (RawField {
+      fieldNumber = u.fieldNumber,
+      wireType = u.wireType,
+      value = u.value
+    })
+    writeUnknownsLoop e1 unknowns (i + 1) n
+
+pub fn encodeRawMessage : ProtoMessage -> Array Int ! [ProtoError]
+pub fn encodeRawMessage msg =
+  let enc = encodeRawFieldsLoop (encoderNew ()) msg.fields 0 (@array.len msg.fields)
+  encoderToBytes enc
+
+fn encodeRawFieldsLoop : ProtoEncoder -> Array RawField -> Int -> Int -> ProtoEncoder ! [ProtoError]
+fn encodeRawFieldsLoop enc fields i n =
+  if i >= n then enc
+  else
+    let e1 = encWriteRawField enc (@array.get fields i)
+    encodeRawFieldsLoop e1 fields (i + 1) n
+
+-- ---- Bounds-Checked Decoder (built on @binary.Reader) ----
+
+pub(all) record ProtoDecoder {
+  reader : @binary.Reader,
+  maxDepth : Int
+}
+
+pub fn decoderFromBytes : Array Int -> ProtoDecoder
+pub fn decoderFromBytes bytes =
+  ProtoDecoder {
+    reader = @binary.readerFromArray bytes,
+    maxDepth = defaultMaxDepth ()
+  }
+
+pub fn decoderWithMaxDepth : Array Int -> Int -> ProtoDecoder
+pub fn decoderWithMaxDepth bytes maxDepth =
+  ProtoDecoder {
+    reader = @binary.readerFromArray bytes,
+    maxDepth = if maxDepth < 1 then 1 else maxDepth
+  }
+
+pub fn decoderRemaining : ProtoDecoder -> Int
+pub fn decoderRemaining dec = @binary.readerRemaining dec.reader
+
+pub fn decoderIsEof : ProtoDecoder -> Bool
+pub fn decoderIsEof dec = @binary.readerIsEof dec.reader
+
+fn mapBinaryError : @binary.BinaryError -> Int -> ProtoError
+fn mapBinaryError be fieldNumber =
+  let k = @binary.binaryErrorKind be
+  let msg = @binary.binaryErrorMessage be
+  let pk =
+    match k with
+      | @binary.UnexpectedEof -> UnexpectedEof
+      | @binary.VarintOverflow -> VarintOverflow
+      | @binary.InvalidLength -> InvalidLength
+      | _ -> UnexpectedEof
+  ProtoError { kind = pk, offset = 0, fieldNumber = fieldNumber, message = msg }
+
+pub fn decReadVarint : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadVarint dec fieldNumber =
+  let pos = @binary.readerPos dec.reader
+  match @binary.readUleb128 dec.reader with
+    | @result.Ok pair ->
+      let (v, r2) = pair
+      (v, ProtoDecoder { reader = r2, maxDepth = dec.maxDepth })
+    | @result.Err be ->
+      let pe = mapBinaryError be fieldNumber
+      let info = toErrorInfo pe
+      protoFail info.kind pos fieldNumber info.message
+
+pub fn decReadTag : ProtoDecoder -> (FieldTag, ProtoDecoder) ! [ProtoError]
+pub fn decReadTag dec =
+  let pos = @binary.readerPos dec.reader
+  let (rawTag, d1) = decReadVarint dec 0
+  let tag = splitTag rawTag pos
+  (tag, d1)
+
+pub fn decReadSint32 : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadSint32 dec fieldNumber =
+  let (raw, d1) = decReadVarint dec fieldNumber
+  (zigzagDecode32 raw, d1)
+
+pub fn decReadSint64 : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadSint64 dec fieldNumber =
+  let (raw, d1) = decReadVarint dec fieldNumber
+  (zigzagDecode64 raw, d1)
+
+pub fn decReadBool : ProtoDecoder -> Int -> (Bool, ProtoDecoder) ! [ProtoError]
+pub fn decReadBool dec fieldNumber =
+  let (raw, d1) = decReadVarint dec fieldNumber
+  (raw != 0, d1)
+
+pub fn decReadFixed32 : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadFixed32 dec fieldNumber =
+  let pos = @binary.readerPos dec.reader
+  match @binary.readU32LE dec.reader with
+    | @result.Ok pair ->
+      let (v, r2) = pair
+      (v, ProtoDecoder { reader = r2, maxDepth = dec.maxDepth })
+    | @result.Err be ->
+      let pe = mapBinaryError be fieldNumber
+      let info = toErrorInfo pe
+      protoFail info.kind pos fieldNumber info.message
+
+pub fn decReadSfixed32 : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadSfixed32 dec fieldNumber =
+  let (u, d1) = decReadFixed32 dec fieldNumber
+  (@binary.normI32 u, d1)
+
+pub fn decReadFixed64 : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadFixed64 dec fieldNumber =
+  let pos = @binary.readerPos dec.reader
+  match @binary.readU64LE dec.reader with
+    | @result.Ok pair ->
+      let (v, r2) = pair
+      (v, ProtoDecoder { reader = r2, maxDepth = dec.maxDepth })
+    | @result.Err be ->
+      let pe = mapBinaryError be fieldNumber
+      let info = toErrorInfo pe
+      protoFail info.kind pos fieldNumber info.message
+
+pub fn decReadSfixed64 : ProtoDecoder -> Int -> (Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadSfixed64 dec fieldNumber =
+  decReadFixed64 dec fieldNumber
+
+pub fn decReadBytes : ProtoDecoder -> Int -> (Array Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadBytes dec fieldNumber =
+  let pos = @binary.readerPos dec.reader
+  let (len, d1) = decReadVarint dec fieldNumber
+  if len < 0 then
+    protoFail InvalidLength pos fieldNumber "negative protobuf length prefix"
+  else if len > @binary.readerRemaining d1.reader then
+    protoFail UnexpectedEof (@binary.readerPos d1.reader) fieldNumber "length-delimited payload exceeds remaining bytes"
+  else
+    match @binary.readBytes d1.reader len with
+      | @result.Ok pair ->
+        let (bs, r2) = pair
+        (bs, ProtoDecoder { reader = r2, maxDepth = dec.maxDepth })
+      | @result.Err be ->
+        let pe = mapBinaryError be fieldNumber
+        let info = toErrorInfo pe
+        protoFail info.kind (@binary.readerPos d1.reader) fieldNumber info.message
+
+pub fn decReadString : ProtoDecoder -> Int -> (String, ProtoDecoder) ! [ProtoError]
+pub fn decReadString dec fieldNumber =
+  let (bs, d1) = decReadBytes dec fieldNumber
+  (@binary.bytesToString bs, d1)
+
+pub fn decReadSubmessageBytes : ProtoDecoder -> Int -> (Array Int, ProtoDecoder) ! [ProtoError]
+pub fn decReadSubmessageBytes dec fieldNumber =
+  decReadBytes dec fieldNumber
+
+pub fn decReadPackedVarints : Array Int -> Int -> Array Int ! [ProtoError]
+pub fn decReadPackedVarints payload fieldNumber =
+  let d0 = decoderFromBytes payload
+  let out = @mutableArray.new ()
+  let _ = unpackVarintsLoop d0 fieldNumber out
+  @mutableArray.toArray out
+
+fn unpackVarintsLoop : ProtoDecoder -> Int -> MutableArray Int -> Unit ! [ProtoError]
+fn unpackVarintsLoop dec fieldNumber out =
+  if decoderIsEof dec then ()
+  else
+    let (v, d1) = decReadVarint dec fieldNumber
+    let _ = @mutableArray.push out v
+    unpackVarintsLoop d1 fieldNumber out
+
+pub fn decReadPackedSint32 : Array Int -> Int -> Array Int ! [ProtoError]
+pub fn decReadPackedSint32 payload fieldNumber =
+  let raw = decReadPackedVarints payload fieldNumber
+  let out = @mutableArray.withCapacity (@array.len raw)
+  let _ = mapSint32Loop raw 0 (@array.len raw) out
+  @mutableArray.toArray out
+
+fn mapSint32Loop : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn mapSint32Loop raw i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (zigzagDecode32 (@array.get raw i))
+    mapSint32Loop raw (i + 1) n out
+
+pub fn decReadPackedSint64 : Array Int -> Int -> Array Int ! [ProtoError]
+pub fn decReadPackedSint64 payload fieldNumber =
+  let raw = decReadPackedVarints payload fieldNumber
+  let out = @mutableArray.withCapacity (@array.len raw)
+  let _ = mapSint64Loop raw 0 (@array.len raw) out
+  @mutableArray.toArray out
+
+fn mapSint64Loop : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn mapSint64Loop raw i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (zigzagDecode64 (@array.get raw i))
+    mapSint64Loop raw (i + 1) n out
+
+pub fn decReadPackedBool : Array Int -> Int -> Array Bool ! [ProtoError]
+pub fn decReadPackedBool payload fieldNumber =
+  let raw = decReadPackedVarints payload fieldNumber
+  let out = @mutableArray.withCapacity (@array.len raw)
+  let _ = mapBoolLoop raw 0 (@array.len raw) out
+  @mutableArray.toArray out
+
+fn mapBoolLoop : Array Int -> Int -> Int -> MutableArray Bool -> Unit
+fn mapBoolLoop raw i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get raw i != 0)
+    mapBoolLoop raw (i + 1) n out
+
+pub fn decReadPackedFixed32 : Array Int -> Int -> Array Int ! [ProtoError]
+pub fn decReadPackedFixed32 payload fieldNumber =
+  let d0 = decoderFromBytes payload
+  let out = @mutableArray.new ()
+  let _ = unpackFixed32Loop d0 fieldNumber out
+  @mutableArray.toArray out
+
+fn unpackFixed32Loop : ProtoDecoder -> Int -> MutableArray Int -> Unit ! [ProtoError]
+fn unpackFixed32Loop dec fieldNumber out =
+  if decoderIsEof dec then ()
+  else
+    let (v, d1) = decReadFixed32 dec fieldNumber
+    let _ = @mutableArray.push out v
+    unpackFixed32Loop d1 fieldNumber out
+
+pub fn decReadPackedFixed64 : Array Int -> Int -> Array Int ! [ProtoError]
+pub fn decReadPackedFixed64 payload fieldNumber =
+  let d0 = decoderFromBytes payload
+  let out = @mutableArray.new ()
+  let _ = unpackFixed64Loop d0 fieldNumber out
+  @mutableArray.toArray out
+
+fn unpackFixed64Loop : ProtoDecoder -> Int -> MutableArray Int -> Unit ! [ProtoError]
+fn unpackFixed64Loop dec fieldNumber out =
+  if decoderIsEof dec then ()
+  else
+    let (v, d1) = decReadFixed64 dec fieldNumber
+    let _ = @mutableArray.push out v
+    unpackFixed64Loop d1 fieldNumber out
+
+pub fn decReadFieldValue : ProtoDecoder -> FieldTag -> (WireValue, ProtoDecoder) ! [ProtoError]
+pub fn decReadFieldValue dec tag =
+  match tag.wireType with
+    | WireVarint ->
+      let (v, d1) = decReadVarint dec tag.fieldNumber
+      (WVarint v, d1)
+    | WireFixed64 ->
+      let (v, d1) = decReadFixed64 dec tag.fieldNumber
+      (WFixed64 v, d1)
+    | WireLengthDelimited ->
+      let (bs, d1) = decReadBytes dec tag.fieldNumber
+      (WBytes bs, d1)
+    | WireFixed32 ->
+      let (v, d1) = decReadFixed32 dec tag.fieldNumber
+      (WFixed32 v, d1)
+
+pub fn decodeRawMessageWithDepth : Array Int -> Int -> ProtoMessage ! [ProtoError]
+pub fn decodeRawMessageWithDepth bytes maxDepth =
+  let d0 = decoderWithMaxDepth bytes maxDepth
+  let out = @mutableArray.new ()
+  let _ = decodeFieldsLoop d0 out
+  ProtoMessage { fields = @mutableArray.toArray out }
+
+fn decodeFieldsLoop : ProtoDecoder -> MutableArray RawField -> Unit ! [ProtoError]
+fn decodeFieldsLoop dec out =
+  if decoderIsEof dec then ()
+  else
+    let (tag, d1) = decReadTag dec
+    let (val, d2) = decReadFieldValue d1 tag
+    let _ = @mutableArray.push out (RawField {
+      fieldNumber = tag.fieldNumber,
+      wireType = tag.wireType,
+      value = val
+    })
+    decodeFieldsLoop d2 out
+
+pub fn decodeRawMessage : Array Int -> ProtoMessage ! [ProtoError]
+pub fn decodeRawMessage bytes =
+  decodeRawMessageWithDepth bytes (defaultMaxDepth ())
+
+pub fn partitionKnownAndUnknown : ProtoMessage -> Set Int -> (Array RawField, Array UnknownField)
+pub fn partitionKnownAndUnknown msg knownFieldNumbers =
+  let known = @mutableArray.new ()
+  let unknown = @mutableArray.new ()
+  let _ = partitionLoop msg.fields 0 (@array.len msg.fields) knownFieldNumbers known unknown
+  (@mutableArray.toArray known, @mutableArray.toArray unknown)
+
+fn partitionLoop :
+  Array RawField -> Int -> Int -> Set Int -> MutableArray RawField -> MutableArray UnknownField -> Unit
+fn partitionLoop fields i n knownSet known unknown =
+  if i >= n then ()
+  else
+    let rf = @array.get fields i
+    let _ =
+      if @set.has knownSet rf.fieldNumber then
+        @mutableArray.push known rf
+      else
+        @mutableArray.push unknown (UnknownField {
+          fieldNumber = rf.fieldNumber,
+          wireType = rf.wireType,
+          value = rf.value
+        })
+    partitionLoop fields (i + 1) n knownSet known unknown

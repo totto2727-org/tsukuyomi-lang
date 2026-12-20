@@ -1,0 +1,363 @@
+-- Effect capabilities and Clock-aware LRU TTL caching resolver for @dns
+
+pub capability DnsResolver {
+  resolve : String -> RecordType -> Array ResourceRecord ! [DnsError],
+  exchange : DnsMessage -> DnsMessage ! [DnsError]
+}
+
+pub capability DnsUpstream {
+  query : DnsMessage -> DnsMessage ! [DnsError]
+}
+
+pub capability DnsCacheConfig {
+  maxEntries : Unit -> Int ! Never,
+  minTtlSec : Unit -> Int ! Never,
+  maxTtlSec : Unit -> Int ! Never,
+  ttlScaleMs : Unit -> Int ! Never
+}
+
+pub capability DnsZoneConfig {
+  records : Unit -> Array ResourceRecord ! Never
+}
+
+pub layer DefaultDnsCacheConfig : DnsCacheConfig = {
+  maxEntries = \_ -> 256,
+  minTtlSec = \_ -> 0,
+  maxTtlSec = \_ -> 86400,
+  ttlScaleMs = \_ -> 1000
+}
+
+fn cacheKey : String -> RecordType -> String
+fn cacheKey name rtype =
+  normalizeDomainName name ++ "|" ++ @int.toString (recordTypeToCode rtype)
+
+fn filterZoneRecords : Array ResourceRecord -> String -> RecordType -> Array ResourceRecord
+fn filterZoneRecords allRecs qname qtype =
+  let normQ = normalizeDomainName qname
+  let qCode = recordTypeToCode qtype
+  let out = @mutableArray.new ()
+  let _ = filterZoneLoop allRecs 0 (@array.len allRecs) normQ qCode out
+  @mutableArray.toArray out
+
+fn filterZoneLoop : Array ResourceRecord -> Int -> Int -> String -> Int -> MutableArray ResourceRecord -> Unit
+fn filterZoneLoop allRecs i n normQ qCode out =
+  if i >= n then ()
+  else
+    let rr = @array.get allRecs i
+    let _ =
+      if normalizeDomainName rr.name == normQ && recordTypeToCode rr.rtype == qCode then
+        @mutableArray.push out rr
+      else
+        ()
+    filterZoneLoop allRecs (i + 1) n normQ qCode out
+
+fn resolveFromZone : Array ResourceRecord -> DnsMessage -> DnsMessage ! [DnsError]
+fn resolveFromZone allRecs req =
+  if @array.len req.questions == 0 then
+    dnsFail InvalidHeader 0 "DNS query contains no question"
+  else
+    let q = @array.get req.questions 0
+    let matched = filterZoneRecords allRecs q.name q.qtype
+    if @array.len matched == 0 then
+      makeResponse req RcodeNameError (@array.empty ())
+    else
+      makeResponse req RcodeNoError matched
+
+pub layer StaticZoneUpstreamLayer : DnsUpstream with { DnsZoneConfig } = {
+  query = \req ->
+    let recs = DnsZoneConfig.records ()
+    resolveFromZone recs req
+}
+
+pub layer StaticDnsResolverLayer : DnsResolver with { DnsZoneConfig } = {
+  resolve = \name qtype ->
+    let recs = DnsZoneConfig.records ()
+    let matched = filterZoneRecords recs name qtype
+    if @array.len matched == 0 then
+      dnsFail NxDomain 0 ("NXDOMAIN for " ++ name)
+    else
+      matched,
+  exchange = \req ->
+    let recs = DnsZoneConfig.records ()
+    resolveFromZone recs req
+}
+
+record DnsCacheEntry {
+  records : Array ResourceRecord,
+  expiresAtMs : Int,
+  insertedAtMs : Int,
+  lastSeq : Int
+}
+
+record DnsCacheHandle {
+  mu : Semaphore,
+  entries : MutableMap String DnsCacheEntry,
+  seqRef : Ref,
+  maxEntries : Int,
+  minTtlSec : Int,
+  maxTtlSec : Int,
+  ttlScaleMs : Int
+}
+
+fn clampTtlSec : Int -> Int -> Int -> Int
+fn clampTtlSec raw minSec maxSec =
+  let lo = if minSec < 0 then 0 else minSec
+  let hi = if maxSec < lo then lo else maxSec
+  if raw < lo then lo
+  else if raw > hi then hi
+  else raw
+
+fn computeMinTtlSec : Array ResourceRecord -> Int -> Int -> Int
+fn computeMinTtlSec recs minSec maxSec =
+  let n = @array.len recs
+  if n == 0 then 0
+  else
+    let r0 = @array.get recs 0
+    let rawMin = minTtlLoop recs 1 n r0.ttl
+    clampTtlSec rawMin minSec maxSec
+
+fn minTtlLoop : Array ResourceRecord -> Int -> Int -> Int -> Int
+fn minTtlLoop recs i n cur =
+  if i >= n then cur
+  else
+    let rr = @array.get recs i
+    let next = if rr.ttl < cur then rr.ttl else cur
+    minTtlLoop recs (i + 1) n next
+
+fn decrementRecordTtls : Array ResourceRecord -> Int -> Array ResourceRecord
+fn decrementRecordTtls recs elapsedSec =
+  let out = @mutableArray.withCapacity (@array.len recs)
+  let _ = decTtlLoop recs 0 (@array.len recs) elapsedSec out
+  @mutableArray.toArray out
+
+fn decTtlLoop : Array ResourceRecord -> Int -> Int -> Int -> MutableArray ResourceRecord -> Unit
+fn decTtlLoop recs i n elapsedSec out =
+  if i >= n then ()
+  else
+    let rr = @array.get recs i
+    let rem = if rr.ttl > elapsedSec then rr.ttl - elapsedSec else 0
+    let _ = @mutableArray.push out (ResourceRecord {
+      name = rr.name,
+      rtype = rr.rtype,
+      rclass = rr.rclass,
+      ttl = rem,
+      rdata = rr.rdata
+    })
+    decTtlLoop recs (i + 1) n elapsedSec out
+
+fn purgeExpiredEntries : MutableMap String DnsCacheEntry -> List String -> Int -> Int -> Int -> Unit
+fn purgeExpiredEntries entries ks i n nowMs =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ =
+      match @mutableMap.getOpt entries k with
+        | @option.Some e ->
+          if nowMs >= e.expiresAtMs then @mutableMap.remove entries k else ()
+        | @option.None -> ()
+    purgeExpiredEntries entries ks (i + 1) n nowMs
+
+fn findEvictKey : MutableMap String DnsCacheEntry -> String -> List String -> Int -> Int -> @option.Option String -> Int -> @option.Option String
+fn findEvictKey entries skipKey ks i n bestKey bestSeq =
+  if i >= n then bestKey
+  else
+    let k = @list.get ks i
+    if k == skipKey then
+      findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+    else
+      match @mutableMap.getOpt entries k with
+        | @option.Some e ->
+          match bestKey with
+            | @option.None -> findEvictKey entries skipKey ks (i + 1) n (@option.Some k) e.lastSeq
+            | @option.Some _ ->
+              if e.lastSeq < bestSeq then
+                findEvictKey entries skipKey ks (i + 1) n (@option.Some k) e.lastSeq
+              else
+                findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+        | @option.None -> findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
+
+fn evictToFit : MutableMap String DnsCacheEntry -> String -> Int -> Unit
+fn evictToFit entries key cap =
+  let projected = if @mutableMap.has entries key then @mutableMap.len entries else @mutableMap.len entries + 1
+  if projected > cap then
+    let ks = @mutableMap.keys entries
+    match findEvictKey entries key ks 0 (@list.len ks) @option.None 0 with
+      | @option.Some victim ->
+        let _ = @mutableMap.remove entries victim
+        evictToFit entries key cap
+      | @option.None -> ()
+  else
+    ()
+
+fn cacheLookup : DnsCacheHandle -> String -> @option.Option (Array ResourceRecord) with { Clock }
+fn cacheLookup h key =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let now = @clock.nowMs ()
+    match @mutableMap.getOpt h.entries key with
+      | @option.None -> @option.None
+      | @option.Some entry ->
+        if now >= entry.expiresAtMs then
+          let _ = @mutableMap.remove h.entries key
+          @option.None
+        else
+          let seq = @ref.inc h.seqRef
+          let _ = @mutableMap.set h.entries key (DnsCacheEntry {
+            records = entry.records,
+            expiresAtMs = entry.expiresAtMs,
+            insertedAtMs = entry.insertedAtMs,
+            lastSeq = seq
+          })
+          let elapsedSec = if h.ttlScaleMs > 0 then (now - entry.insertedAtMs) / h.ttlScaleMs else 0
+          @option.Some (decrementRecordTtls entry.records elapsedSec))
+
+fn cacheStore : DnsCacheHandle -> String -> Array ResourceRecord -> Unit with { Clock }
+fn cacheStore h key recs =
+  let effTtl = computeMinTtlSec recs h.minTtlSec h.maxTtlSec
+  if effTtl <= 0 || h.ttlScaleMs <= 0 then
+    ()
+  else
+    @semaphore.withPermits h.mu 1 (\() ->
+      let now = @clock.nowMs ()
+      let ks = @mutableMap.keys h.entries
+      let _ = purgeExpiredEntries h.entries ks 0 (@list.len ks) now
+      let _ = evictToFit h.entries key h.maxEntries
+      let seq = @ref.inc h.seqRef
+      let expires = now + effTtl * h.ttlScaleMs
+      @mutableMap.set h.entries key (DnsCacheEntry {
+        records = recs,
+        expiresAtMs = expires,
+        insertedAtMs = now,
+        lastSeq = seq
+      }))
+
+fn cachedExchange : DnsCacheHandle -> DnsMessage -> DnsMessage ! [DnsError] with { DnsUpstream, Clock }
+fn cachedExchange h req =
+  if @array.len req.questions == 0 then
+    DnsUpstream.query req
+  else
+    let q = @array.get req.questions 0
+    let key = cacheKey q.name q.qtype
+    match cacheLookup h key with
+      | @option.Some cached ->
+        makeResponse req RcodeNoError cached
+      | @option.None ->
+        let resp = DnsUpstream.query req
+        let rh = resp.header
+        let _ =
+          match rh.rcode with
+            | RcodeNoError ->
+              if @array.len resp.answers > 0 then
+                cacheStore h key resp.answers
+              else
+                ()
+            | _ -> ()
+        resp
+
+fn cachedResolve : DnsCacheHandle -> String -> RecordType -> Array ResourceRecord ! [DnsError] with { DnsUpstream, Clock }
+fn cachedResolve h name qtype =
+  let req = makeQuery 1 name qtype
+  let resp = cachedExchange h req
+  let rh = resp.header
+  match rh.rcode with
+    | RcodeNoError -> resp.answers
+    | RcodeNameError -> dnsFail NxDomain 0 ("NXDOMAIN for " ++ name)
+    | RcodeServerFailure -> dnsFail ServFail 0 ("SERVFAIL for " ++ name)
+    | _ -> dnsFail ResolutionFailed 0 ("DNS resolution failed for " ++ name)
+
+fn newCacheHandle : Int -> Int -> Int -> Int -> DnsCacheHandle
+fn newCacheHandle maxEntries minTtl maxTtl scaleMs =
+  DnsCacheHandle {
+    mu = @semaphore.make 1,
+    entries = @mutableMap.new (),
+    seqRef = @ref.new 0,
+    maxEntries = if maxEntries < 1 then 1 else maxEntries,
+    minTtlSec = if minTtl < 0 then 0 else minTtl,
+    maxTtlSec = if maxTtl < 0 then 0 else maxTtl,
+    ttlScaleMs = if scaleMs < 1 then 1 else scaleMs
+  }
+
+fn releaseCacheHandle : DnsCacheHandle -> Unit
+fn releaseCacheHandle h =
+  @semaphore.withPermits h.mu 1 (\() -> @mutableMap.clear h.entries)
+
+pub scoped layer CachedDnsResolverLayer : DnsResolver with { DnsUpstream, DnsCacheConfig, Clock } = {
+  acquire = newCacheHandle
+    (DnsCacheConfig.maxEntries ())
+    (DnsCacheConfig.minTtlSec ())
+    (DnsCacheConfig.maxTtlSec ())
+    (DnsCacheConfig.ttlScaleMs ()),
+  release = \h -> releaseCacheHandle h,
+  make = \h -> {
+    resolve = \name qtype -> cachedResolve h name qtype,
+    exchange = \req -> cachedExchange h req
+  }
+}
+
+pub fn resolve : String -> RecordType -> Array ResourceRecord ! [DnsError] with { DnsResolver }
+pub fn resolve name qtype = DnsResolver.resolve name qtype
+
+pub fn exchange : DnsMessage -> DnsMessage ! [DnsError] with { DnsResolver }
+pub fn exchange msg = DnsResolver.exchange msg
+
+pub fn resolveA : String -> Array String ! [DnsError] with { DnsResolver }
+pub fn resolveA name =
+  let recs = DnsResolver.resolve name TypeA
+  let out = @mutableArray.new ()
+  let _ = extractALoop recs 0 (@array.len recs) out
+  @mutableArray.toArray out
+
+fn extractALoop : Array ResourceRecord -> Int -> Int -> MutableArray String -> Unit ! [DnsError]
+fn extractALoop recs i n out =
+  if i >= n then ()
+  else
+    let rr = @array.get recs i
+    let _ =
+      match rr.rdata with
+        | RDataA bytes -> @mutableArray.push out (formatIpv4 bytes)
+        | _ -> ()
+    extractALoop recs (i + 1) n out
+
+pub fn resolveAaaa : String -> Array String ! [DnsError] with { DnsResolver }
+pub fn resolveAaaa name =
+  let recs = DnsResolver.resolve name TypeAaaa
+  let out = @mutableArray.new ()
+  let _ = extractAaaaLoop recs 0 (@array.len recs) out
+  @mutableArray.toArray out
+
+fn extractAaaaLoop : Array ResourceRecord -> Int -> Int -> MutableArray String -> Unit ! [DnsError]
+fn extractAaaaLoop recs i n out =
+  if i >= n then ()
+  else
+    let rr = @array.get recs i
+    let _ =
+      match rr.rdata with
+        | RDataAaaa bytes -> @mutableArray.push out (formatIpv6 bytes)
+        | _ -> ()
+    extractAaaaLoop recs (i + 1) n out
+
+pub fn resolveTxt : String -> Array String ! [DnsError] with { DnsResolver }
+pub fn resolveTxt name =
+  let recs = DnsResolver.resolve name TypeTxt
+  let out = @mutableArray.new ()
+  let _ = extractTxtLoop recs 0 (@array.len recs) out
+  @mutableArray.toArray out
+
+fn extractTxtLoop : Array ResourceRecord -> Int -> Int -> MutableArray String -> Unit
+fn extractTxtLoop recs i n out =
+  if i >= n then ()
+  else
+    let rr = @array.get recs i
+    let _ =
+      match rr.rdata with
+        | RDataTxt chunks ->
+          let _ = pushStrArr chunks 0 (@array.len chunks) out
+          ()
+        | _ -> ()
+    extractTxtLoop recs (i + 1) n out
+
+fn pushStrArr : Array String -> Int -> Int -> MutableArray String -> Unit
+fn pushStrArr arr i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get arr i)
+    pushStrArr arr (i + 1) n out
