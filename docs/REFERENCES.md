@@ -16,10 +16,16 @@ Recorded on `2026-12-20`.
 | `totto2727-org/e2e` (Caseyard) | https://github.com/totto2727-org/e2e | `main` (2026-12-20) | `43e2846302be924c31c66237eb4c5edd909308fc` | Baseline reference check at design time |
 | `totto2727-org/unkernel-nixos` | https://github.com/totto2727-org/unkernel-nixos | tag `v0.2.1` | `a42037596628c8487d413bf12d46b7b68cbb2034` | Default `nixos-kw-init-slim` EROFS guest image for Caseyard backend |
 | `totto2727-org/unkernel-nixos` | https://github.com/totto2727-org/unkernel-nixos | `main` (2026-12-20) | `9eb1031eaa63d7d0f6f1a941aa6dd38fe99af7f6` | Reference check at design time |
-| `unkernel-rs` (crates.io) | https://crates.io/crates/unkernel-rs | `0.12.0` | SHA-256 `4b8ff2b3e84a4e64701d0613cbfaaa3054b401bd2dbcfe92d8a2beac692b7254` | Planned `crates/tky-unkernel-bridge` dependency |
+| `unkernel-rs` (crates.io) | https://crates.io/crates/unkernel-rs | `0.12.0` | SHA-256 `4b8ff2b3e84a4e64701d0613cbfaaa3054b401bd2dbcfe92d8a2beac692b7254` | `crates/tky-unkernel-bridge` dependency |
 | `moonbitlang/core` | https://github.com/moonbitlang/core | `main` (2026-12-20) | `8b563c62242c4355d387a5471dd5adb74ddabc2e` | Module/package model, collection & stdlib compatibility reference |
 | `totto2727-org/oxlint-docs` | https://github.com/totto2727-org/oxlint-docs | `main` (2026-12-20) | `8a6a3e61bc55306d975ca5c793a9629c62a12fb5` | Alchemy + Effect Cloudflare Worker pattern for versioned `.wasm` distribution |
 | `totto2727-org/infra` | https://github.com/totto2727-org/infra | `main` (2026-12-20) | `b9df75e518af3dd789dcf63f4064ddeca2828882` | GitHub & Cloudflare infrastructure conventions |
+| `longbridge/nsh` | https://github.com/longbridge/nsh | tag `v0.6.0` | `554163758e30d2f62f814096a6327937dcb4fe49` | `std/ui*`, `compiler/ui_plan`, `compiler/app_cli` fine-grained Signal & multi-target CLI design |
+| `longbridge/nsh` | https://github.com/longbridge/nsh | `HEAD` (2026-12-20) | `5948d15538d68fde0154471c023848eef473e0c3` | Reference check at design time |
+| `totto2727-org/moonbit-nsh` | https://github.com/totto2727-org/moonbit-nsh | `HEAD` (2026-12-20) | `e464c953b5906737f2f5737c8cd66e02ec4eea0c` | MoonBit NSH Signal & native host architecture reference |
+| `totto2727-org/effect-ui-plugins` | https://github.com/totto2727-org/effect-ui-plugins | `HEAD` (2026-12-20) | `18f58497b65a3fac86f0245be4af1559ca8a954d` | Effect UI `Model/Msg/init/update/view` × NSH Signal integration reference |
+| `expo/exact` | https://github.com/expo/exact | `HEAD` (2026-12-20) | `318e91c83c92a653d2049b53cd9274f67922bf85` | Native Swift/Kotlin/TS capability-safe zero-copy bridge architecture reference |
+| `NixOS/nixpkgs` | https://github.com/NixOS/nixpkgs | `flake.lock` (2026-12-20) | `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c` | Nix toolchain pinning (`ghc 9.10.3`, reproducible benchmark & musl builds) |
 
 ## Local Toolchains Observed at Reference Time
 
@@ -33,6 +39,10 @@ Recorded on `2026-12-20`.
 | `bun` | `1.5.0` |
 | `clang` | `Apple clang version 21.0.0 (clang-2100.1.1.101)` |
 | `nix` | `Determinate Nix 3.16.0` (`2.33.3`) |
+| `ghc` | `9.10.3` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`) |
+| `swiftc` | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)`, `swift-driver 1.148.6` (`arm64-apple-macosx28.0`) |
+| `java` (JNI) | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`) |
+| `kotlinc-jvm` | `2.5.0` |
 
 ## Internal Tsukuyomi Bootstrap Anchors
 
