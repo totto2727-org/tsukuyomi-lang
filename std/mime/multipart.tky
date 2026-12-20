@@ -1,0 +1,828 @@
+-- Sans-IO multipart/form-data boundary framing state machine, builders, @stream, Scope, and Capability helpers (@mime)
+
+-- ---- RFC 2046 Boundary Validation ----
+
+fn isBoundaryChar : Int -> Bool
+fn isBoundaryChar b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+  b == 39 || b == 40 || b == 41 || b == 43 || b == 95 || b == 44 ||
+  b == 45 || b == 46 || b == 47 || b == 58 || b == 61 || b == 63 || b == 32
+
+fn allBoundaryChars : String -> Int -> Int -> Bool
+fn allBoundaryChars s i n =
+  if i >= n then true
+  else if isBoundaryChar (@str.byteAt s i) then allBoundaryChars s (i + 1) n
+  else false
+
+pub fn validateBoundary : String -> Unit ! [MimeError]
+pub fn validateBoundary boundary =
+  let n = @str.len boundary
+  if n == 0 || n > 70 then
+    mimeErr InvalidBoundary 0 "multipart boundary length must be between 1 and 70 bytes"
+  else if @str.byteAt boundary (n - 1) == 32 then
+    mimeErr InvalidBoundary (n - 1) "multipart boundary must not end with a space"
+  else if not (allBoundaryChars boundary 0 n) then
+    mimeErr InvalidBoundary 0 "multipart boundary contains invalid characters"
+  else ()
+
+-- ---- Substring Search Helpers ----
+
+fn findMpSubstr : String -> String -> Int -> Int -> Int
+fn findMpSubstr s needle pos n =
+  let nl = @str.len needle
+  if nl == 0 then pos
+  else if pos + nl > n then -1
+  else if @str.slice s pos (pos + nl) == needle then pos
+  else findMpSubstr s needle (pos + 1) n
+
+fn findLineEnd : String -> Int -> Int -> (Int, Int)
+fn findLineEnd s pos n =
+  let lf = findMimeByte s 10 pos n
+  if lf < 0 then (-1, -1)
+  else if lf > pos && @str.byteAt s (lf - 1) == 13 then
+    (lf - 1, lf + 1)
+  else
+    (lf, lf + 1)
+
+-- ---- Multipart Header Parsing ----
+
+fn parseHeaderLine : String -> Int -> MultipartHeader ! [MimeError]
+fn parseHeaderLine line offset =
+  let colon = findMimeByte line 58 0 (@str.len line)
+  if colon <= 0 then
+    mimeErr HeaderMalformed offset ("malformed multipart header line '" ++ line ++ "'")
+  else
+    let name = mimeLower (@str.trim (@str.slice line 0 colon))
+    let val = @str.trim (@str.slice line (colon + 1) (@str.len line))
+    if not (isValidToken name) then
+      mimeErr HeaderMalformed offset ("invalid header name '" ++ name ++ "'")
+    else
+      MultipartHeader { name = name, value = val }
+
+-- ---- Incremental Multipart Boundary Framing State Machine ----
+
+pub(all) type MpPhase =
+  | MpPreamble
+  | MpHeaders
+  | MpBody
+  | MpDone
+  | MpClosed
+
+pub(all) record MultipartParser {
+  boundary : String,
+  policy : MultipartPolicy,
+  phase : MpPhase,
+  buffer : String,
+  offset : Int,
+  partsSeen : Int,
+  emittedParts : Int,
+  partBytes : Int,
+  curHeaders : Array MultipartHeader
+}
+
+pub fn multipartNew : String -> MultipartPolicy -> MultipartParser ! [MimeError]
+pub fn multipartNew boundary policy =
+  let _ = validateBoundary boundary
+  MultipartParser {
+    boundary = boundary,
+    policy = policy,
+    phase = MpPreamble,
+    buffer = "",
+    offset = 0,
+    partsSeen = 0,
+    emittedParts = 0,
+    partBytes = 0,
+    curHeaders = @array.empty ()
+  }
+
+fn matchBoundaryTail : String -> Int -> Int -> (Int, Int)
+fn matchBoundaryTail s afterPos n =
+  if afterPos + 2 <= n && @str.slice s afterPos (afterPos + 2) == "--" then
+    let nextPos = afterPos + 2
+    if nextPos + 2 <= n && @str.slice s nextPos (nextPos + 2) == "\r\n" then
+      (2, nextPos + 2)
+    else if nextPos < n && @str.byteAt s nextPos == 10 then
+      (2, nextPos + 1)
+    else if nextPos == n then
+      (2, nextPos)
+    else
+      (0, afterPos)
+  else if afterPos + 2 <= n && @str.slice s afterPos (afterPos + 2) == "\r\n" then
+    (1, afterPos + 2)
+  else if afterPos < n && @str.byteAt s afterPos == 10 then
+    (1, afterPos + 1)
+  else if afterPos == n then
+    -- Need more bytes to know if this is '--', '\r\n', or '\n' (unless at EOF).
+    (-1, afterPos)
+  else if afterPos + 1 == n && (@str.byteAt s afterPos == 45 || @str.byteAt s afterPos == 13) then
+    (-1, afterPos)
+  else
+    (0, afterPos)
+
+fn stepMultipart :
+  MultipartParser -> Bool -> MutableArray MultipartEvent -> MultipartParser ! [MimeError]
+fn stepMultipart st isEof out =
+  let dashB = "--" ++ st.boundary
+  let dashLen = @str.len dashB
+  let buf = st.buffer
+  let bn = @str.len buf
+  match st.phase with
+    | MpClosed -> st
+    | MpDone -> st
+    | MpPreamble ->
+      let idx = findMpSubstr buf dashB 0 bn
+      if idx < 0 then
+        if isEof then
+          if st.policy.strictClosing then
+            mimeErr MissingBoundaryEnd st.offset "missing opening multipart boundary"
+          else
+            MultipartParser {
+              boundary = st.boundary,
+              policy = st.policy,
+              phase = MpDone,
+              buffer = "",
+              offset = st.offset + bn,
+              partsSeen = st.partsSeen,
+              emittedParts = st.emittedParts,
+              partBytes = 0,
+              curHeaders = @array.empty ()
+            }
+        else
+          let keep = if bn > dashLen + 4 then bn - (dashLen + 4) else 0
+          MultipartParser {
+            boundary = st.boundary,
+            policy = st.policy,
+            phase = MpPreamble,
+            buffer = @str.slice buf keep bn,
+            offset = st.offset + keep,
+            partsSeen = st.partsSeen,
+            emittedParts = st.emittedParts,
+            partBytes = 0,
+            curHeaders = @array.empty ()
+          }
+      else
+        let okStart = idx == 0 || @str.byteAt buf (idx - 1) == 10
+        if not okStart then
+          let nextSt = MultipartParser {
+            boundary = st.boundary,
+            policy = st.policy,
+            phase = MpPreamble,
+            buffer = @str.slice buf (idx + 1) bn,
+            offset = st.offset + idx + 1,
+            partsSeen = st.partsSeen,
+            emittedParts = st.emittedParts,
+            partBytes = 0,
+            curHeaders = @array.empty ()
+          }
+          stepMultipart nextSt isEof out
+        else
+          let (kind, nextPos) = matchBoundaryTail buf (idx + dashLen) bn
+          if kind == (-1) && not isEof then
+            st
+          else if kind == 2 then
+            let _ = @mutableArray.push out EvComplete
+            MultipartParser {
+              boundary = st.boundary,
+              policy = st.policy,
+              phase = MpDone,
+              buffer = @str.slice buf nextPos bn,
+              offset = st.offset + nextPos,
+              partsSeen = 0,
+              emittedParts = 0,
+              partBytes = 0,
+              curHeaders = @array.empty ()
+            }
+          else if kind == 1 then
+            if st.partsSeen + 1 > st.policy.maxParts then
+              mimeErr PartLimitExceeded (st.offset + idx) "multipart maxParts limit exceeded"
+            else
+              let nextSt = MultipartParser {
+                boundary = st.boundary,
+                policy = st.policy,
+                phase = MpHeaders,
+                buffer = @str.slice buf nextPos bn,
+                offset = st.offset + nextPos,
+                partsSeen = st.partsSeen + 1,
+                emittedParts = st.emittedParts,
+                partBytes = 0,
+                curHeaders = @array.empty ()
+              }
+              stepMultipart nextSt isEof out
+          else
+            mimeErr MalformedMultipart (st.offset + idx) "malformed opening boundary terminator"
+    | MpHeaders ->
+      let (lineEnd, nextPos) = findLineEnd buf 0 bn
+      if lineEnd < 0 then
+        if isEof then
+          mimeErr MalformedMultipart st.offset "unexpected EOF while reading part headers"
+        else st
+      else if lineEnd == 0 then
+        let _ = @mutableArray.push out (EvPartHeaders st.curHeaders)
+        let nextSt = MultipartParser {
+          boundary = st.boundary,
+          policy = st.policy,
+          phase = MpBody,
+          buffer = @str.slice buf nextPos bn,
+          offset = st.offset + nextPos,
+          partsSeen = st.partsSeen,
+          emittedParts = st.emittedParts,
+          partBytes = 0,
+          curHeaders = @array.empty ()
+        }
+        stepMultipart nextSt isEof out
+      else
+        let line = @str.slice buf 0 lineEnd
+        let hdr = parseHeaderLine line st.offset
+        let nextHdrs = @array.push st.curHeaders hdr
+        let nextSt = MultipartParser {
+          boundary = st.boundary,
+          policy = st.policy,
+          phase = MpHeaders,
+          buffer = @str.slice buf nextPos bn,
+          offset = st.offset + nextPos,
+          partsSeen = st.partsSeen,
+          emittedParts = st.emittedParts,
+          partBytes = 0,
+          curHeaders = nextHdrs
+        }
+        stepMultipart nextSt isEof out
+    | MpBody ->
+      let crMarker = "\r\n" ++ dashB
+      let lfMarker = "\n" ++ dashB
+      let idxCr = findMpSubstr buf crMarker 0 bn
+      let idxLf = findMpSubstr buf lfMarker 0 bn
+      let (hitIdx, markerLen) =
+        if idxCr >= 0 && (idxLf < 0 || idxCr <= idxLf) then
+          (idxCr, @str.len crMarker)
+        else if idxLf >= 0 then
+          (idxLf, @str.len lfMarker)
+        else if @str.startsWith buf dashB then
+          (0, dashLen)
+        else
+          (-1, 0)
+      if hitIdx >= 0 then
+        let (kind, nextPos) = matchBoundaryTail buf (hitIdx + markerLen) bn
+        if kind == (-1) && not isEof then
+          st
+        else if kind == 1 || kind == 2 then
+          let bodyChunk = @str.slice buf 0 hitIdx
+          let nextPartBytes = st.partBytes + @str.len bodyChunk
+          if nextPartBytes > st.policy.maxPartBytes then
+            mimeErr PartSizeExceeded (st.offset + hitIdx) "multipart part exceeds maxPartBytes"
+          else
+            let _ =
+              if @str.len bodyChunk > 0 then
+                @mutableArray.push out (EvPartChunk bodyChunk)
+              else ()
+            let _ = @mutableArray.push out EvPartEnd
+            if kind == 2 then
+              let _ = @mutableArray.push out EvComplete
+              MultipartParser {
+                boundary = st.boundary,
+                policy = st.policy,
+                phase = MpDone,
+                buffer = @str.slice buf nextPos bn,
+                offset = st.offset + nextPos,
+                partsSeen = st.partsSeen,
+                emittedParts = st.emittedParts + 1,
+                partBytes = 0,
+                curHeaders = @array.empty ()
+              }
+            else if st.partsSeen + 1 > st.policy.maxParts then
+              mimeErr PartLimitExceeded (st.offset + hitIdx) "multipart maxParts limit exceeded"
+            else
+              let nextSt = MultipartParser {
+                boundary = st.boundary,
+                policy = st.policy,
+                phase = MpHeaders,
+                buffer = @str.slice buf nextPos bn,
+                offset = st.offset + nextPos,
+                partsSeen = st.partsSeen + 1,
+                emittedParts = st.emittedParts + 1,
+                partBytes = 0,
+                curHeaders = @array.empty ()
+              }
+              stepMultipart nextSt isEof out
+        else
+          -- False positive match inside body: emit through hitIdx + 1 and keep scanning.
+          let safe = @str.slice buf 0 (hitIdx + 1)
+          let nextPartBytes = st.partBytes + @str.len safe
+          if nextPartBytes > st.policy.maxPartBytes then
+            mimeErr PartSizeExceeded (st.offset + hitIdx) "multipart part exceeds maxPartBytes"
+          else
+            let _ = @mutableArray.push out (EvPartChunk safe)
+            let nextSt = MultipartParser {
+              boundary = st.boundary,
+              policy = st.policy,
+              phase = MpBody,
+              buffer = @str.slice buf (hitIdx + 1) bn,
+              offset = st.offset + hitIdx + 1,
+              partsSeen = st.partsSeen,
+              emittedParts = st.emittedParts,
+              partBytes = nextPartBytes,
+              curHeaders = @array.empty ()
+            }
+            stepMultipart nextSt isEof out
+      else if isEof then
+        if st.policy.strictClosing then
+          mimeErr MissingBoundaryEnd st.offset "missing closing multipart boundary"
+        else
+          let nextPartBytes = st.partBytes + bn
+          if nextPartBytes > st.policy.maxPartBytes then
+            mimeErr PartSizeExceeded st.offset "multipart part exceeds maxPartBytes"
+          else
+            let _ = if bn > 0 then @mutableArray.push out (EvPartChunk buf) else ()
+            let _ = @mutableArray.push out EvPartEnd
+            let _ = @mutableArray.push out EvComplete
+            MultipartParser {
+              boundary = st.boundary,
+              policy = st.policy,
+              phase = MpDone,
+              buffer = "",
+              offset = st.offset + bn,
+              partsSeen = st.partsSeen,
+              emittedParts = st.emittedParts + 1,
+              partBytes = 0,
+              curHeaders = @array.empty ()
+            }
+      else
+        -- Keep enough trailing bytes so a boundary split across chunks is never missed.
+        let guardLen = dashLen + 6
+        if bn > guardLen then
+          let emitLen = bn - guardLen
+          let safe = @str.slice buf 0 emitLen
+          let nextPartBytes = st.partBytes + emitLen
+          if nextPartBytes > st.policy.maxPartBytes then
+            mimeErr PartSizeExceeded st.offset "multipart part exceeds maxPartBytes"
+          else
+            let _ = @mutableArray.push out (EvPartChunk safe)
+            MultipartParser {
+              boundary = st.boundary,
+              policy = st.policy,
+              phase = MpBody,
+              buffer = @str.slice buf emitLen bn,
+              offset = st.offset + emitLen,
+              partsSeen = st.partsSeen,
+              emittedParts = st.emittedParts,
+              partBytes = nextPartBytes,
+              curHeaders = @array.empty ()
+            }
+        else
+          st
+
+pub fn multipartFeed : MultipartParser -> String -> (MultipartParser, Array MultipartEvent) ! [MimeError]
+pub fn multipartFeed st chunk =
+  match st.phase with
+    | MpClosed -> mimeErr AlreadyClosed st.offset "cannot feed multipart parser after close"
+    | MpDone ->
+      if @str.len chunk == 0 then
+        (st, @array.empty ())
+      else
+        (st, @array.empty ())
+    | _ ->
+      let combined = MultipartParser {
+        boundary = st.boundary,
+        policy = st.policy,
+        phase = st.phase,
+        buffer = st.buffer ++ chunk,
+        offset = st.offset,
+        partsSeen = st.partsSeen,
+        emittedParts = st.emittedParts,
+        partBytes = st.partBytes,
+        curHeaders = st.curHeaders
+      }
+      let out = @mutableArray.new ()
+      let nextSt = stepMultipart combined false out
+      (nextSt, @mutableArray.toArray out)
+
+pub fn multipartFinish : MultipartParser -> (MultipartParser, Array MultipartEvent) ! [MimeError]
+pub fn multipartFinish st =
+  match st.phase with
+    | MpClosed -> (st, @array.empty ())
+    | MpDone ->
+      let closed = MultipartParser {
+        boundary = st.boundary,
+        policy = st.policy,
+        phase = MpClosed,
+        buffer = "",
+        offset = st.offset,
+        partsSeen = st.partsSeen,
+        emittedParts = st.emittedParts,
+        partBytes = 0,
+        curHeaders = @array.empty ()
+      }
+      (closed, @array.empty ())
+    | _ ->
+      let out = @mutableArray.new ()
+      let finished = stepMultipart st true out
+      let closed = MultipartParser {
+        boundary = finished.boundary,
+        policy = finished.policy,
+        phase = MpClosed,
+        buffer = "",
+        offset = finished.offset,
+        partsSeen = finished.partsSeen,
+        emittedParts = finished.emittedParts,
+        partBytes = 0,
+        curHeaders = @array.empty ()
+      }
+      (closed, @mutableArray.toArray out)
+
+-- ---- Event Aggregation & Batch Helpers ----
+
+fn assemblePartsFromEvents :
+  Array MultipartEvent -> Int -> Int -> Array MultipartHeader -> MutableBuffer -> MutableArray MultipartPart ->
+  Array MultipartPart
+fn assemblePartsFromEvents evs i n curHeaders bodyBuf out =
+  if i >= n then @mutableArray.toArray out
+  else
+    match @array.get evs i with
+      | EvPartHeaders hdrs ->
+        let _ = @mutableBuffer.clear bodyBuf
+        assemblePartsFromEvents evs (i + 1) n hdrs bodyBuf out
+      | EvPartChunk chunk ->
+        let _ = @mutableBuffer.pushStr bodyBuf chunk
+        assemblePartsFromEvents evs (i + 1) n curHeaders bodyBuf out
+      | EvPartEnd ->
+        let part = MultipartPart { headers = curHeaders, body = @mutableBuffer.toString bodyBuf }
+        let _ = @mutableArray.push out part
+        let _ = @mutableBuffer.clear bodyBuf
+        assemblePartsFromEvents evs (i + 1) n (@array.empty ()) bodyBuf out
+      | EvComplete ->
+        assemblePartsFromEvents evs (i + 1) n (@array.empty ()) bodyBuf out
+
+pub fn parseMultipartWith : MultipartPolicy -> String -> String -> Array MultipartPart ! [MimeError]
+pub fn parseMultipartWith policy boundary body =
+  let st0 = multipartNew boundary policy
+  let (st1, ev1) = multipartFeed st0 body
+  let (_, ev2) = multipartFinish st1
+  let allEvs = @array.concat ev1 ev2
+  assemblePartsFromEvents allEvs 0 (@array.len allEvs) (@array.empty ()) (@mutableBuffer.new ()) (@mutableArray.new ())
+
+pub fn parseMultipart : String -> String -> Array MultipartPart ! [MimeError]
+pub fn parseMultipart boundary body =
+  parseMultipartWith (defaultMultipartPolicy ()) boundary body
+
+pub fn extractBoundary : String -> String ! [MimeError]
+pub fn extractBoundary contentTypeHeader =
+  let mt = parseMediaType contentTypeHeader
+  if mt.mainType != "multipart" then
+    mimeErr InvalidMultipartContentType 0 ("expected multipart/* Content-Type, got '" ++ essence mt ++ "'")
+  else
+    match getParam mt "boundary" with
+      | @option.Some b ->
+        let _ = validateBoundary b
+        b
+      | @option.None ->
+        mimeErr InvalidBoundary 0 "missing boundary parameter in multipart Content-Type"
+
+pub fn parseMultipartFromContentType : MultipartPolicy -> String -> String -> Array MultipartPart ! [MimeError]
+pub fn parseMultipartFromContentType policy contentTypeHeader body =
+  let boundary = extractBoundary contentTypeHeader
+  parseMultipartWith policy boundary body
+
+pub fn partHeader : MultipartPart -> String -> @option.Option String
+pub fn partHeader part name =
+  let target = mimeLower name
+  findHeaderLoop part.headers target 0 (@array.len part.headers)
+
+fn findHeaderLoop : Array MultipartHeader -> String -> Int -> Int -> @option.Option String
+fn findHeaderLoop headers target i n =
+  if i >= n then @option.None
+  else
+    let h = @array.get headers i
+    if mimeLower h.name == target then @option.Some h.value
+    else findHeaderLoop headers target (i + 1) n
+
+fn classifyPartsLoop :
+  Array MultipartPart -> Int -> Int -> MutableArray FormField -> MutableArray FormFile -> FormData ! [MimeError]
+fn classifyPartsLoop parts i n fields files =
+  if i >= n then
+    FormData {
+      fields = @mutableArray.toArray fields,
+      files = @mutableArray.toArray files
+    }
+  else
+    let p = @array.get parts i
+    let _ =
+      match partHeader p "content-disposition" with
+        | @option.None -> ()
+        | @option.Some dispRaw ->
+          let disp = parseDisposition dispRaw
+          let fieldName =
+            match dispositionName disp with
+              | @option.Some nm -> nm
+              | @option.None -> ""
+          match dispositionFilename disp with
+            | @option.Some fnStr ->
+              let ct =
+                match partHeader p "content-type" with
+                  | @option.Some c -> c
+                  | @option.None -> "application/octet-stream"
+              @mutableArray.push files (FormFile {
+                name = fieldName,
+                filename = fnStr,
+                contentType = ct,
+                body = p.body,
+                headers = p.headers
+              })
+            | @option.None ->
+              @mutableArray.push fields (FormField { name = fieldName, value = p.body })
+    classifyPartsLoop parts (i + 1) n fields files
+
+pub fn parseFormDataWith : MultipartPolicy -> String -> String -> FormData ! [MimeError]
+pub fn parseFormDataWith policy contentTypeHeader body =
+  let parts = parseMultipartFromContentType policy contentTypeHeader body
+  classifyPartsLoop parts 0 (@array.len parts) (@mutableArray.new ()) (@mutableArray.new ())
+
+pub fn parseFormData : String -> String -> FormData ! [MimeError]
+pub fn parseFormData contentTypeHeader body =
+  parseFormDataWith (defaultMultipartPolicy ()) contentTypeHeader body
+
+pub fn formField : FormData -> String -> @option.Option String
+pub fn formField fd name =
+  findFormFieldLoop fd.fields name 0 (@array.len fd.fields)
+
+fn findFormFieldLoop : Array FormField -> String -> Int -> Int -> @option.Option String
+fn findFormFieldLoop fields name i n =
+  if i >= n then @option.None
+  else
+    let f = @array.get fields i
+    if f.name == name then @option.Some f.value
+    else findFormFieldLoop fields name (i + 1) n
+
+pub fn formFile : FormData -> String -> @option.Option FormFile
+pub fn formFile fd name =
+  findFormFileLoop fd.files name 0 (@array.len fd.files)
+
+fn findFormFileLoop : Array FormFile -> String -> Int -> Int -> @option.Option FormFile
+fn findFormFileLoop files name i n =
+  if i >= n then @option.None
+  else
+    let f = @array.get files i
+    if f.name == name then @option.Some f
+    else findFormFileLoop files name (i + 1) n
+
+-- ---- Multipart Builders ----
+
+pub fn multipartContentType : String -> String -> String ! [MimeError]
+pub fn multipartContentType subtype boundary =
+  let _ = validateBoundary boundary
+  let sub = mimeLower subtype
+  formatMediaType (MediaType {
+    mainType = "multipart",
+    subType = sub,
+    params = @array.fromList [MimeParam { name = "boundary", value = boundary }]
+  })
+
+fn emitHeadersInto : MutableBuffer -> Array MultipartHeader -> Int -> Int -> Unit
+fn emitHeadersInto buf hdrs i n =
+  if i >= n then ()
+  else
+    let h = @array.get hdrs i
+    let _ = @mutableBuffer.pushStr buf (stripCrLf h.name)
+    let _ = @mutableBuffer.pushStr buf ": "
+    let _ = @mutableBuffer.pushStr buf (stripCrLf h.value)
+    let _ = @mutableBuffer.pushStr buf "\r\n"
+    emitHeadersInto buf hdrs (i + 1) n
+
+fn emitPartsInto : MutableBuffer -> String -> Array MultipartPart -> Int -> Int -> Unit
+fn emitPartsInto buf boundary parts i n =
+  if i >= n then ()
+  else
+    let p = @array.get parts i
+    let _ = @mutableBuffer.pushStr buf "--"
+    let _ = @mutableBuffer.pushStr buf boundary
+    let _ = @mutableBuffer.pushStr buf "\r\n"
+    let _ = emitHeadersInto buf p.headers 0 (@array.len p.headers)
+    let _ = @mutableBuffer.pushStr buf "\r\n"
+    let _ = @mutableBuffer.pushStr buf p.body
+    let _ = @mutableBuffer.pushStr buf "\r\n"
+    emitPartsInto buf boundary parts (i + 1) n
+
+pub fn buildMultipart : String -> Array MultipartPart -> String ! [MimeError]
+pub fn buildMultipart boundary parts =
+  let _ = validateBoundary boundary
+  let buf = @mutableBuffer.new ()
+  let _ = emitPartsInto buf boundary parts 0 (@array.len parts)
+  let _ = @mutableBuffer.pushStr buf "--"
+  let _ = @mutableBuffer.pushStr buf boundary
+  let _ = @mutableBuffer.pushStr buf "--\r\n"
+  @mutableBuffer.toString buf
+
+fn appendFieldParts : Array FormField -> Int -> Int -> MutableArray MultipartPart -> Unit
+fn appendFieldParts fields i n out =
+  if i >= n then ()
+  else
+    let f = @array.get fields i
+    let disp = formatFormDataDisposition f.name @option.None
+    let hdrs = @array.fromList [MultipartHeader { name = "Content-Disposition", value = disp }]
+    let _ = @mutableArray.push out (MultipartPart { headers = hdrs, body = f.value })
+    appendFieldParts fields (i + 1) n out
+
+fn appendFileParts : Array FormFile -> Int -> Int -> MutableArray MultipartPart -> Unit
+fn appendFileParts files i n out =
+  if i >= n then ()
+  else
+    let f = @array.get files i
+    let disp = formatFormDataDisposition f.name (@option.Some f.filename)
+    let ct = if @str.len f.contentType > 0 then f.contentType else "application/octet-stream"
+    let hdrs = @array.fromList [
+      MultipartHeader { name = "Content-Disposition", value = disp },
+      MultipartHeader { name = "Content-Type", value = ct }
+    ]
+    let _ = @mutableArray.push out (MultipartPart { headers = hdrs, body = f.body })
+    appendFileParts files (i + 1) n out
+
+pub fn buildFormData : String -> FormData -> String ! [MimeError]
+pub fn buildFormData boundary fd =
+  let parts = @mutableArray.new ()
+  let _ = appendFieldParts fd.fields 0 (@array.len fd.fields) parts
+  let _ = appendFileParts fd.files 0 (@array.len fd.files) parts
+  buildMultipart boundary (@mutableArray.toArray parts)
+
+-- ---- @stream.Stream, Scope Session, and Capability Helpers ----
+
+fn pushEvsInto : Array MultipartEvent -> Int -> Int -> MutableArray MultipartEvent -> Unit
+fn pushEvsInto src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    pushEvsInto src (i + 1) n dst
+
+fn feedMpChunks :
+  MultipartParser -> Array String -> Int -> Int -> MutableArray MultipartEvent -> MultipartParser ! [MimeError]
+fn feedMpChunks st chunk i n out =
+  if i >= n then st
+  else
+    let (nextSt, evs) = multipartFeed st (@array.get chunk i)
+    let _ = pushEvsInto evs 0 (@array.len evs) out
+    feedMpChunks nextSt chunk (i + 1) n out
+
+fn streamMultipartStep :
+  MultipartParser -> @stream.StreamStep String MimeError -> @stream.StreamStep MultipartEvent MimeError
+fn streamMultipartStep st step =
+  match step with
+    | @stream.Fail e -> @stream.Fail e
+    | @stream.Done ->
+      let out = @mutableArray.new ()
+      let finErr =
+        (
+          let (_, evs) = multipartFinish st
+          let _ = pushEvsInto evs 0 (@array.len evs) out
+          @option.None
+        )
+          |> catch
+            | MimeError { kind, offset, message } ->
+              @option.Some (MimeError { kind = kind, offset = offset, message = message })
+      match finErr with
+        | @option.Some err -> @stream.Fail err
+        | @option.None ->
+          let arr = @mutableArray.toArray out
+          if @array.len arr == 0 then @stream.Done
+          else @stream.Emit arr (\() -> @stream.Done)
+    | @stream.Emit chunk next ->
+      let out = @mutableArray.new ()
+      let feedRes =
+        (
+          let ns = feedMpChunks st chunk 0 (@array.len chunk) out
+          (@option.Some ns, @option.None)
+        )
+          |> catch
+            | MimeError { kind, offset, message } ->
+              (@option.None, @option.Some (MimeError { kind = kind, offset = offset, message = message }))
+      let (nextOpt, errOpt) = feedRes
+      match errOpt with
+        | @option.Some err -> @stream.Fail err
+        | @option.None ->
+          let nextSt =
+            match nextOpt with
+              | @option.Some s -> s
+              | @option.None -> st
+          let arr = @mutableArray.toArray out
+          if @array.len arr == 0 then streamMultipartStep nextSt (next ())
+          else @stream.Emit arr (\() -> streamMultipartStep nextSt (next ()))
+
+pub fn streamMultipart :
+  String -> MultipartPolicy -> @stream.Stream String MimeError r ->
+  @stream.Stream MultipartEvent MimeError r ! [MimeError]
+pub fn streamMultipart boundary policy s =
+  let initSt = multipartNew boundary policy
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> streamMultipartStep initSt (pull ()))
+
+fn streamPartsStep :
+  Array MultipartHeader -> MutableBuffer -> @stream.StreamStep MultipartEvent MimeError ->
+  @stream.StreamStep MultipartPart MimeError
+fn streamPartsStep curHeaders bodyBuf step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail e -> @stream.Fail e
+    | @stream.Emit chunk next ->
+      let out = @mutableArray.new ()
+      let nextHdrs = collectPartsFromEvChunk chunk 0 (@array.len chunk) curHeaders bodyBuf out
+      let arr = @mutableArray.toArray out
+      if @array.len arr == 0 then streamPartsStep nextHdrs bodyBuf (next ())
+      else @stream.Emit arr (\() -> streamPartsStep nextHdrs bodyBuf (next ()))
+
+fn collectPartsFromEvChunk :
+  Array MultipartEvent -> Int -> Int -> Array MultipartHeader -> MutableBuffer ->
+  MutableArray MultipartPart -> Array MultipartHeader
+fn collectPartsFromEvChunk evs i n curHeaders bodyBuf out =
+  if i >= n then curHeaders
+  else
+    match @array.get evs i with
+      | EvPartHeaders hdrs ->
+        let _ = @mutableBuffer.clear bodyBuf
+        collectPartsFromEvChunk evs (i + 1) n hdrs bodyBuf out
+      | EvPartChunk chunk ->
+        let _ = @mutableBuffer.pushStr bodyBuf chunk
+        collectPartsFromEvChunk evs (i + 1) n curHeaders bodyBuf out
+      | EvPartEnd ->
+        let part = MultipartPart { headers = curHeaders, body = @mutableBuffer.toString bodyBuf }
+        let _ = @mutableArray.push out part
+        let _ = @mutableBuffer.clear bodyBuf
+        collectPartsFromEvChunk evs (i + 1) n (@array.empty ()) bodyBuf out
+      | EvComplete ->
+        collectPartsFromEvChunk evs (i + 1) n (@array.empty ()) bodyBuf out
+
+pub fn streamParts :
+  String -> MultipartPolicy -> @stream.Stream String MimeError r ->
+  @stream.Stream MultipartPart MimeError r ! [MimeError]
+pub fn streamParts boundary policy s =
+  let evStream = streamMultipart boundary policy s
+  let bodyBuf = @mutableBuffer.new ()
+  match evStream with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> streamPartsStep (@array.empty ()) bodyBuf (pull ()))
+
+fn pushAnyMpChunk : Array a -> Int -> Int -> MutableArray a -> Unit
+fn pushAnyMpChunk chunk i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get chunk i)
+    pushAnyMpChunk chunk (i + 1) n out
+
+fn drainMpStream : @stream.StreamStep a MimeError -> MutableArray a -> Array a ! [MimeError]
+fn drainMpStream step out =
+  match step with
+    | @stream.Done -> @mutableArray.toArray out
+    | @stream.Fail e -> raise e
+    | @stream.Emit chunk next ->
+      let _ = pushAnyMpChunk chunk 0 (@array.len chunk) out
+      drainMpStream (next ()) out
+
+pub fn collectStream : @stream.Stream a MimeError r -> Array a ! [MimeError]
+pub fn collectStream s =
+  match s with
+    | @stream.Stream pull -> drainMpStream (pull ()) (@mutableArray.new ())
+
+pub record MultipartSession {
+  closedRef : Ref,
+  stateRef : MutableArray MultipartParser
+}
+
+fn closeMultipartSession : MultipartSession -> Unit
+fn closeMultipartSession sess =
+  @ref.set sess.closedRef 1
+
+pub fn mpSessionFeed : MultipartSession -> String -> Array MultipartEvent ! [MimeError]
+pub fn mpSessionFeed sess chunk =
+  if @ref.get sess.closedRef != 0 then
+    mimeErr AlreadyClosed 0 "multipart session is closed"
+  else
+    let cur = @mutableArray.get sess.stateRef 0
+    let (nextSt, evs) = multipartFeed cur chunk
+    let _ = @mutableArray.set sess.stateRef 0 nextSt
+    evs
+
+pub fn mpSessionFinish : MultipartSession -> Array MultipartEvent ! [MimeError]
+pub fn mpSessionFinish sess =
+  if @ref.get sess.closedRef != 0 then
+    mimeErr AlreadyClosed 0 "multipart session is closed"
+  else
+    let cur = @mutableArray.get sess.stateRef 0
+    let (nextSt, evs) = multipartFinish cur
+    let _ = @mutableArray.set sess.stateRef 0 nextSt
+    evs
+
+pub fn withMultipartSession :
+  String -> MultipartPolicy -> (MultipartSession -> a ! [MimeError]) -> a ! [MimeError]
+pub fn withMultipartSession boundary policy body =
+  let initSt = multipartNew boundary policy
+  @scope.acquireRelease
+    (\() ->
+      let slot = @mutableArray.new ()
+      let _ = @mutableArray.push slot initSt
+      MultipartSession { closedRef = @ref.new 0, stateRef = slot })
+    (\sess -> closeMultipartSession sess)
+    (\sess -> @scope.onInterrupt (\() -> body sess) (\() -> closeMultipartSession sess))
+
+pub fn parseMultipartConfigured : String -> String -> Array MultipartPart ! [MimeError] with { MultipartLimits }
+pub fn parseMultipartConfigured contentTypeHeader body =
+  parseMultipartFromContentType (MultipartLimits.policy ()) contentTypeHeader body
+
+pub fn parseFormDataConfigured : String -> String -> FormData ! [MimeError] with { MultipartLimits }
+pub fn parseFormDataConfigured contentTypeHeader body =
+  parseFormDataWith (MultipartLimits.policy ()) contentTypeHeader body

@@ -1,0 +1,980 @@
+-- Pure Sans-IO CommonMark / GFM block parser and chunk-invariant streaming parser (@markdown)
+
+fn mdErr : MarkdownErrorKind -> Int -> String -> a ! [MarkdownError]
+fn mdErr kind line msg =
+  raise (MarkdownError { kind = kind, line = line, message = msg })
+
+-- ---- Line Helpers ----
+
+fn countLeadSpaces : String -> Int -> Int -> Int
+fn countLeadSpaces s i n =
+  if i < n && @str.byteAt s i == 32 then countLeadSpaces s (i + 1) n else i
+
+fn isBlankMdLine : String -> Bool
+fn isBlankMdLine line =
+  @str.len (@str.trim line) == 0
+
+fn stripUpToSpaces : String -> Int -> String
+fn stripUpToSpaces line count =
+  let n = @str.len line
+  let s = countLeadSpaces line 0 (if n < count then n else count)
+  @str.slice line s n
+
+fn isThematicBreak : String -> Bool
+fn isThematicBreak line =
+  let t = @str.trim line
+  let n = @str.len t
+  if n < 3 then false
+  else
+    let ch = @str.byteAt t 0
+    if ch != 42 && ch != 45 && ch != 95 then false
+    else checkThematicLoop t ch 0 n 0
+
+fn checkThematicLoop : String -> Int -> Int -> Int -> Int -> Bool
+fn checkThematicLoop s ch i n count =
+  if i >= n then count >= 3
+  else
+    let b = @str.byteAt s i
+    if b == ch then checkThematicLoop s ch (i + 1) n (count + 1)
+    else if b == 32 || b == 9 then checkThematicLoop s ch (i + 1) n count
+    else false
+
+fn parseAtxHeading : String -> @option.Option (Int, String)
+fn parseAtxHeading line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  if lead > 3 || lead >= n then @option.None
+  else if @str.byteAt line lead != 35 then @option.None
+  else
+    let level = countByteRun line 35 lead n
+    if level < 1 || level > 6 then @option.None
+    else
+      let after = lead + level
+      if after < n && @str.byteAt line after != 32 && @str.byteAt line after != 9 then
+        @option.None
+      else
+        let rest = @str.trim (@str.slice line after n)
+        let stripped = stripClosingHashes rest
+        @option.Some (level, stripped)
+
+fn stripClosingHashes : String -> String
+fn stripClosingHashes s =
+  let n = @str.len s
+  if n == 0 then ""
+  else
+    let endNoHash = skipRightHashes s n
+    if endNoHash < n && (endNoHash == 0 || @str.byteAt s (endNoHash - 1) == 32 || @str.byteAt s (endNoHash - 1) == 9) then
+      @str.trim (@str.slice s 0 endNoHash)
+    else s
+
+fn skipRightHashes : String -> Int -> Int
+fn skipRightHashes s i =
+  if i > 0 && @str.byteAt s (i - 1) == 35 then skipRightHashes s (i - 1) else i
+
+fn parseSetextUnderline : String -> Int
+fn parseSetextUnderline line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  if lead > 3 || lead >= n then 0
+  else
+    let ch = @str.byteAt line lead
+    if ch != 61 && ch != 45 then 0
+    else
+      let t = @str.trim line
+      if allSameByte t ch 0 (@str.len t) then
+        if ch == 61 then 1 else 2
+      else 0
+
+fn allSameByte : String -> Int -> Int -> Int -> Bool
+fn allSameByte s ch i n =
+  if i >= n then n > 0
+  else if @str.byteAt s i == ch then allSameByte s ch (i + 1) n
+  else false
+
+fn parseFenceOpen : String -> @option.Option (Int, Int, String)
+fn parseFenceOpen line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  if lead > 3 || lead >= n then @option.None
+  else
+    let ch = @str.byteAt line lead
+    if ch != 96 && ch != 126 then @option.None
+    else
+      let fenceLen = countByteRun line ch lead n
+      if fenceLen < 3 then @option.None
+      else
+        let info = @str.trim (@str.slice line (lead + fenceLen) n)
+        if ch == 96 && @str.contains info "`" then @option.None
+        else @option.Some (ch, fenceLen, info)
+
+fn isFenceClose : String -> Int -> Int -> Bool
+fn isFenceClose line fenceChar fenceLen =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  if lead > 3 || lead >= n then false
+  else if @str.byteAt line lead != fenceChar then false
+  else
+    let count = countByteRun line fenceChar lead n
+    if count < fenceLen then false
+    else @str.len (@str.trim (@str.slice line (lead + count) n)) == 0
+
+fn isBlockquoteLine : String -> Bool
+fn isBlockquoteLine line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  lead <= 3 && lead < n && @str.byteAt line lead == 62
+
+fn stripBlockquotePrefix : String -> String
+fn stripBlockquotePrefix line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  let after = lead + 1
+  if after < n && @str.byteAt line after == 32 then
+    @str.slice line (after + 1) n
+  else
+    @str.slice line after n
+
+fn parseListMarker : String -> @option.Option (ListKind, String)
+fn parseListMarker line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  if lead > 3 || lead >= n then @option.None
+  else
+    let b = @str.byteAt line lead
+    if b == 45 || b == 43 || b == 42 then
+      if lead + 1 < n && (@str.byteAt line (lead + 1) == 32 || @str.byteAt line (lead + 1) == 9) then
+        let marker = @str.fromByte b
+        let rest = @str.slice line (lead + 2) n
+        @option.Some (BulletList marker, rest)
+      else @option.None
+    else if b >= 48 && b <= 57 then
+      let endD = scanDigitsEnd line lead n
+      let dCount = endD - lead
+      if dCount >= 1 && dCount <= 9 && endD + 1 < n then
+        let delim = @str.byteAt line endD
+        if (delim == 46 || delim == 41) && (@str.byteAt line (endD + 1) == 32 || @str.byteAt line (endD + 1) == 9) then
+          let startNum = mdParseDec line lead endD 0
+          let delimStr = @str.fromByte delim
+          let rest = @str.slice line (endD + 2) n
+          @option.Some (OrderedList startNum delimStr, rest)
+        else @option.None
+      else @option.None
+    else @option.None
+
+fn scanDigitsEnd : String -> Int -> Int -> Int
+fn scanDigitsEnd s i n =
+  if i < n && @str.byteAt s i >= 48 && @str.byteAt s i <= 57 then
+    scanDigitsEnd s (i + 1) n
+  else i
+
+fn sameListKind : ListKind -> ListKind -> Bool
+fn sameListKind a b =
+  match a with
+    | BulletList ma ->
+      match b with
+        | BulletList mb -> ma == mb
+        | _ -> false
+    | OrderedList _ da ->
+      match b with
+        | OrderedList _ db -> da == db
+        | _ -> false
+
+fn parseTaskPrefix : MarkdownFlavor -> String -> (TaskState, String)
+fn parseTaskPrefix flavor text =
+  if not flavor.taskLists then (TaskNone, text)
+  else
+    let n = @str.len text
+    if n >= 4 && @str.byteAt text 0 == 91 && @str.byteAt text 2 == 93 && @str.byteAt text 3 == 32 then
+      let mark = @str.byteAt text 1
+      if mark == 32 then (TaskUnchecked, @str.slice text 4 n)
+      else if mark == 120 || mark == 88 then (TaskChecked, @str.slice text 4 n)
+      else (TaskNone, text)
+    else (TaskNone, text)
+
+fn isHtmlBlockStart : String -> Bool
+fn isHtmlBlockStart line =
+  let t = @str.trim line
+  if @str.len t < 2 || @str.byteAt t 0 != 60 then false
+  else
+    @str.startsWith t "<!--" || @str.startsWith t "<!DOCTYPE" ||
+    @str.startsWith t "<div" || @str.startsWith t "</div" ||
+    @str.startsWith t "<section" || @str.startsWith t "</section" ||
+    @str.startsWith t "<table" || @str.startsWith t "</table" ||
+    @str.startsWith t "<script" || @str.startsWith t "<style" ||
+    @str.startsWith t "<pre" || @str.startsWith t "<hr" ||
+    @str.startsWith t "<p>" || @str.startsWith t "</p>"
+
+fn parseLinkRefDef : String -> @option.Option (String, String, String)
+fn parseLinkRefDef line =
+  let n = @str.len line
+  let lead = countLeadSpaces line 0 n
+  if lead > 3 || lead >= n || @str.byteAt line lead != 91 then @option.None
+  else
+    let closeBr = findByteFrom line 93 (lead + 1) n
+    if closeBr < 0 || closeBr + 1 >= n || @str.byteAt line (closeBr + 1) != 58 then
+      @option.None
+    else
+      let label = normalizeRefLabel (@str.slice line (lead + 1) closeBr)
+      let rest = @str.trim (@str.slice line (closeBr + 2) n)
+      if @str.len label == 0 || @str.len rest == 0 then @option.None
+      else
+        let sp = findByteFrom rest 32 0 (@str.len rest)
+        if sp < 0 then
+          @option.Some (label, rest, "")
+        else
+          let dest = @str.slice rest 0 sp
+          let titleRaw = @str.trim (@str.slice rest (sp + 1) (@str.len rest))
+          let tn = @str.len titleRaw
+          let title =
+            if tn >= 2 && ((@str.byteAt titleRaw 0 == 34 && @str.byteAt titleRaw (tn - 1) == 34) || (@str.byteAt titleRaw 0 == 39 && @str.byteAt titleRaw (tn - 1) == 39)) then
+              @str.slice titleRaw 1 (tn - 1)
+            else ""
+          @option.Some (label, dest, title)
+
+-- ---- GFM Table Helpers ----
+
+fn splitTableCells : String -> Array String
+fn splitTableCells line =
+  let trimmed = @str.trim line
+  let tn = @str.len trimmed
+  let start = if tn > 0 && @str.byteAt trimmed 0 == 124 then 1 else 0
+  let stop = if tn > start && @str.byteAt trimmed (tn - 1) == 124 then tn - 1 else tn
+  let core = @str.slice trimmed start stop
+  splitEscapedPipes core 0 (@str.len core) (@mutableBuffer.new ()) (@mutableArray.new ())
+
+fn splitEscapedPipes : String -> Int -> Int -> MutableBuffer -> MutableArray String -> Array String
+fn splitEscapedPipes s i n buf out =
+  if i >= n then
+    let _ = @mutableArray.push out (@str.trim (@mutableBuffer.toString buf))
+    @mutableArray.toArray out
+  else
+    let b = @str.byteAt s i
+    if b == 92 && i + 1 < n && @str.byteAt s (i + 1) == 124 then
+      let _ = @mutableBuffer.pushByte buf 124
+      splitEscapedPipes s (i + 2) n buf out
+    else if b == 124 then
+      let _ = @mutableArray.push out (@str.trim (@mutableBuffer.toString buf))
+      let _ = @mutableBuffer.clear buf
+      splitEscapedPipes s (i + 1) n buf out
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      splitEscapedPipes s (i + 1) n buf out
+
+fn parseAlignCell : String -> @option.Option Align
+fn parseAlignCell cell =
+  let t = @str.trim cell
+  let n = @str.len t
+  if n == 0 then @option.None
+  else
+    let left = @str.byteAt t 0 == 58
+    let right = @str.byteAt t (n - 1) == 58
+    let start = if left then 1 else 0
+    let stop = if right then n - 1 else n
+    if stop <= start then @option.None
+    else if allSameByte (@str.slice t start stop) 45 0 (stop - start) then
+      if left && right then @option.Some AlignCenter
+      else if left then @option.Some AlignLeft
+      else if right then @option.Some AlignRight
+      else @option.Some AlignDefault
+    else @option.None
+
+fn parseTableDelimiterRow : String -> @option.Option (Array Align)
+fn parseTableDelimiterRow line =
+  if not (@str.contains line "|") && not (@str.contains line "-") then @option.None
+  else
+    let cells = splitTableCells line
+    let n = @array.len cells
+    if n == 0 then @option.None
+    else parseAlignCellsLoop cells 0 n (@mutableArray.new ())
+
+fn parseAlignCellsLoop : Array String -> Int -> Int -> MutableArray Align -> @option.Option (Array Align)
+fn parseAlignCellsLoop cells i n out =
+  if i >= n then @option.Some (@mutableArray.toArray out)
+  else
+    match parseAlignCell (@array.get cells i) with
+      | @option.None -> @option.None
+      | @option.Some a ->
+        let _ = @mutableArray.push out a
+        parseAlignCellsLoop cells (i + 1) n out
+
+fn parseRowCellsInlines :
+  MarkdownFlavor -> Map String (String, String) -> Array String -> Int -> Int ->
+  MutableArray (Array Inline) -> Array (Array Inline)
+fn parseRowCellsInlines flavor refs cells targetCols i out =
+  if i >= targetCols then @mutableArray.toArray out
+  else
+    let raw = if i < @array.len cells then @array.get cells i else ""
+    let _ = @mutableArray.push out (parseInlinesWithRefs flavor refs raw)
+    parseRowCellsInlines flavor refs cells targetCols (i + 1) out
+
+-- ---- Streaming & Batch Block State Machine ----
+
+type OpenBlock =
+  | ObNone
+  | ObParagraph (Array String)
+  | ObFence Int Int String (Array String)
+  | ObIndentedCode (Array String)
+  | ObQuote (Array String)
+  | ObList ListKind (Array String)
+  | ObTable (Array Align) (Array String) (Array (Array String))
+  | ObHtml (Array String)
+
+pub(all) record StreamParser {
+  flavor : MarkdownFlavor,
+  maxDepth : Int,
+  lineNo : Int,
+  pending : String,
+  refs : Map String (String, String),
+  openBlock : OpenBlock,
+  finished : Bool,
+  depth : Int
+}
+
+fn joinArrayLines : Array String -> String
+fn joinArrayLines arr =
+  let buf = @mutableBuffer.new ()
+  let _ = joinArrLinesLoop arr 0 (@array.len arr) buf
+  @mutableBuffer.toString buf
+
+fn joinArrLinesLoop : Array String -> Int -> Int -> MutableBuffer -> Unit
+fn joinArrLinesLoop arr i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get arr i)
+    joinArrLinesLoop arr (i + 1) n buf
+
+fn stripTrailingBlankLines : Array String -> Array String
+fn stripTrailingBlankLines arr =
+  let endLen = findLastNonBlank arr (@array.len arr - 1)
+  @array.slice arr 0 endLen
+
+fn findLastNonBlank : Array String -> Int -> Int
+fn findLastNonBlank arr idx =
+  if idx < 0 then 0
+  else if isBlankMdLine (@array.get arr idx) then findLastNonBlank arr (idx - 1)
+  else idx + 1
+
+fn buildListItems :
+  MarkdownFlavor -> Int -> Map String (String, String) -> Array String -> Int -> Int ->
+  TaskState -> MutableArray String -> MutableArray ListItem -> Array ListItem ! [MarkdownError]
+fn buildListItems flavor maxDepth refs lines i n curTask curLines out =
+  if i >= n then
+    let _ = flushListItem flavor maxDepth refs curTask curLines out
+    @mutableArray.toArray out
+  else
+    let line = @array.get lines i
+    match parseListMarker line with
+      | @option.Some pair ->
+        let (_, rest) = pair
+        let _ = flushListItem flavor maxDepth refs curTask curLines out
+        let (task, text) = parseTaskPrefix flavor rest
+        let fresh = @mutableArray.new ()
+        let _ = @mutableArray.push fresh text
+        buildListItems flavor maxDepth refs lines (i + 1) n task fresh out
+      | @option.None ->
+        let stripped = if @str.startsWith line "  " then @str.slice line 2 (@str.len line) else line
+        let _ = @mutableArray.push curLines stripped
+        buildListItems flavor maxDepth refs lines (i + 1) n curTask curLines out
+
+fn flushListItem :
+  MarkdownFlavor -> Int -> Map String (String, String) -> TaskState -> MutableArray String ->
+  MutableArray ListItem -> Unit ! [MarkdownError]
+fn flushListItem flavor maxDepth refs task curLines out =
+  if @mutableArray.len curLines == 0 then ()
+  else
+    let itemLines = @mutableArray.toArray curLines
+    let blocks = parseLinesWithDepth flavor maxDepth refs itemLines 1
+    @mutableArray.push out (ListItem { task = task, blocks = blocks })
+
+fn hasBlankBetweenItems : Array String -> Int -> Int -> Bool
+fn hasBlankBetweenItems lines i n =
+  if i >= n then false
+  else if isBlankMdLine (@array.get lines i) then true
+  else hasBlankBetweenItems lines (i + 1) n
+
+fn parseTableBodyRows :
+  MarkdownFlavor -> Map String (String, String) -> Array (Array String) -> Int -> Int -> Int ->
+  MutableArray (Array (Array Inline)) -> Array (Array (Array Inline))
+fn parseTableBodyRows flavor refs rows colCount i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let parsed = parseRowCellsInlines flavor refs (@array.get rows i) colCount 0 (@mutableArray.new ())
+    let _ = @mutableArray.push out parsed
+    parseTableBodyRows flavor refs rows colCount (i + 1) n out
+
+fn flushOpenBlock : StreamParser -> MutableArray Block -> StreamParser ! [MarkdownError]
+fn flushOpenBlock st out =
+  let flavor = st.flavor
+  let refs = st.refs
+  let _ =
+    match st.openBlock with
+      | ObNone -> ()
+      | ObParagraph ls ->
+        let text = @str.trim (joinArrayLines ls)
+        if @str.len text > 0 then
+          @mutableArray.push out (Paragraph (parseInlinesWithRefs flavor refs text))
+        else ()
+      | ObFence _ _ info ls ->
+        let text =
+          if @array.len ls == 0 then ""
+          else joinArrayLines ls ++ "\n"
+        @mutableArray.push out (Code (CodeBlock { info = info, text = text, fenced = true }))
+      | ObIndentedCode ls ->
+        let trimmed = stripTrailingBlankLines ls
+        let text =
+          if @array.len trimmed == 0 then ""
+          else joinArrayLines trimmed ++ "\n"
+        @mutableArray.push out (Code (CodeBlock { info = "", text = text, fenced = false }))
+      | ObQuote ls ->
+        if st.depth + 1 > st.maxDepth then
+          mdErr DepthLimitExceeded st.lineNo "maximum blockquote nesting depth exceeded"
+        else
+          let inner = parseLinesWithDepth flavor st.maxDepth refs ls (st.depth + 1)
+          @mutableArray.push out (Blockquote inner)
+      | ObList kind ls ->
+        let trimmed = stripTrailingBlankLines ls
+        let tight = not (hasBlankBetweenItems trimmed 0 (@array.len trimmed))
+        let items = buildListItems flavor st.maxDepth refs trimmed 0 (@array.len trimmed) TaskNone (@mutableArray.new ()) (@mutableArray.new ())
+        @mutableArray.push out (List (ListBlock { kind = kind, tight = tight, items = items }))
+      | ObTable aligns headerCells bodyRows ->
+        let colCount = @array.len aligns
+        let headInlines = parseRowCellsInlines flavor refs headerCells colCount 0 (@mutableArray.new ())
+        let bodyInlines = parseTableBodyRows flavor refs bodyRows colCount 0 (@array.len bodyRows) (@mutableArray.new ())
+        @mutableArray.push out (Table (TableBlock { aligns = aligns, header = headInlines, rows = bodyInlines }))
+      | ObHtml ls ->
+        let text = joinArrayLines ls ++ "\n"
+        @mutableArray.push out (HtmlBlock text)
+  StreamParser {
+    flavor = st.flavor,
+    maxDepth = st.maxDepth,
+    lineNo = st.lineNo,
+    pending = st.pending,
+    refs = st.refs,
+    openBlock = ObNone,
+    finished = st.finished,
+    depth = st.depth
+  }
+
+fn startFreshLine : StreamParser -> String -> MutableArray Block -> StreamParser ! [MarkdownError]
+fn startFreshLine st line out =
+  let nextLine = st.lineNo + 1
+  if isBlankMdLine line then
+    StreamParser {
+      flavor = st.flavor,
+      maxDepth = st.maxDepth,
+      lineNo = nextLine,
+      pending = st.pending,
+      refs = st.refs,
+      openBlock = ObNone,
+      finished = st.finished,
+      depth = st.depth
+    }
+  else
+    match parseFenceOpen line with
+      | @option.Some f ->
+        let (ch, len, info) = f
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObFence ch len info (@array.empty ()),
+          finished = st.finished,
+          depth = st.depth
+        }
+      | @option.None ->
+        if countLeadSpaces line 0 (@str.len line) >= 4 then
+          StreamParser {
+            flavor = st.flavor,
+            maxDepth = st.maxDepth,
+            lineNo = nextLine,
+            pending = st.pending,
+            refs = st.refs,
+            openBlock = ObIndentedCode (@array.fromList [stripUpToSpaces line 4]),
+            finished = st.finished,
+            depth = st.depth
+          }
+        else
+          match parseAtxHeading line with
+            | @option.Some h ->
+              let (level, content) = h
+              let _ = @mutableArray.push out (Heading level (parseInlinesWithRefs st.flavor st.refs content))
+              StreamParser {
+                flavor = st.flavor,
+                maxDepth = st.maxDepth,
+                lineNo = nextLine,
+                pending = st.pending,
+                refs = st.refs,
+                openBlock = ObNone,
+                finished = st.finished,
+                depth = st.depth
+              }
+            | @option.None ->
+              if isThematicBreak line then
+                let _ = @mutableArray.push out ThematicBreak
+                StreamParser {
+                  flavor = st.flavor,
+                  maxDepth = st.maxDepth,
+                  lineNo = nextLine,
+                  pending = st.pending,
+                  refs = st.refs,
+                  openBlock = ObNone,
+                  finished = st.finished,
+                  depth = st.depth
+                }
+              else if isBlockquoteLine line then
+                let inner = stripBlockquotePrefix line
+                StreamParser {
+                  flavor = st.flavor,
+                  maxDepth = st.maxDepth,
+                  lineNo = nextLine,
+                  pending = st.pending,
+                  refs = st.refs,
+                  openBlock = ObQuote (@array.fromList [inner]),
+                  finished = st.finished,
+                  depth = st.depth
+                }
+              else
+                match parseListMarker line with
+                  | @option.Some lm ->
+                    let (kind, _) = lm
+                    StreamParser {
+                      flavor = st.flavor,
+                      maxDepth = st.maxDepth,
+                      lineNo = nextLine,
+                      pending = st.pending,
+                      refs = st.refs,
+                      openBlock = ObList kind (@array.fromList [line]),
+                      finished = st.finished,
+                      depth = st.depth
+                    }
+                  | @option.None ->
+                    if isHtmlBlockStart line then
+                      StreamParser {
+                        flavor = st.flavor,
+                        maxDepth = st.maxDepth,
+                        lineNo = nextLine,
+                        pending = st.pending,
+                        refs = st.refs,
+                        openBlock = ObHtml (@array.fromList [line]),
+                        finished = st.finished,
+                        depth = st.depth
+                      }
+                    else
+                      match parseLinkRefDef line with
+                        | @option.Some def ->
+                          let (label, dest, title) = def
+                          let nextRefs = @map.set st.refs label (dest, title)
+                          StreamParser {
+                            flavor = st.flavor,
+                            maxDepth = st.maxDepth,
+                            lineNo = nextLine,
+                            pending = st.pending,
+                            refs = nextRefs,
+                            openBlock = ObNone,
+                            finished = st.finished,
+                            depth = st.depth
+                          }
+                        | @option.None ->
+                          StreamParser {
+                            flavor = st.flavor,
+                            maxDepth = st.maxDepth,
+                            lineNo = nextLine,
+                            pending = st.pending,
+                            refs = st.refs,
+                            openBlock = ObParagraph (@array.fromList [line]),
+                            finished = st.finished,
+                            depth = st.depth
+                          }
+
+fn stepLine : StreamParser -> String -> MutableArray Block -> StreamParser ! [MarkdownError]
+fn stepLine st line out =
+  let nextLine = st.lineNo + 1
+  match st.openBlock with
+    | ObNone -> startFreshLine st line out
+    | ObFence ch len info ls ->
+      if isFenceClose line ch len then
+        let text = if @array.len ls == 0 then "" else joinArrayLines ls ++ "\n"
+        let _ = @mutableArray.push out (Code (CodeBlock { info = info, text = text, fenced = true }))
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObNone,
+          finished = st.finished,
+          depth = st.depth
+        }
+      else
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObFence ch len info (@array.push ls line),
+          finished = st.finished,
+          depth = st.depth
+        }
+    | ObIndentedCode ls ->
+      if isBlankMdLine line then
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObIndentedCode (@array.push ls ""),
+          finished = st.finished,
+          depth = st.depth
+        }
+      else if countLeadSpaces line 0 (@str.len line) >= 4 then
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObIndentedCode (@array.push ls (stripUpToSpaces line 4)),
+          finished = st.finished,
+          depth = st.depth
+        }
+      else
+        let flushed = flushOpenBlock st out
+        startFreshLine flushed line out
+    | ObQuote ls ->
+      if isBlockquoteLine line then
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObQuote (@array.push ls (stripBlockquotePrefix line)),
+          finished = st.finished,
+          depth = st.depth
+        }
+      else
+        let flushed = flushOpenBlock st out
+        startFreshLine flushed line out
+    | ObList kind ls ->
+      if isBlankMdLine line then
+        let flushed = flushOpenBlock st out
+        StreamParser {
+          flavor = flushed.flavor,
+          maxDepth = flushed.maxDepth,
+          lineNo = nextLine,
+          pending = flushed.pending,
+          refs = flushed.refs,
+          openBlock = ObNone,
+          finished = flushed.finished,
+          depth = flushed.depth
+        }
+      else
+        match parseListMarker line with
+          | @option.Some lm ->
+            let (newKind, _) = lm
+            if sameListKind kind newKind then
+              StreamParser {
+                flavor = st.flavor,
+                maxDepth = st.maxDepth,
+                lineNo = nextLine,
+                pending = st.pending,
+                refs = st.refs,
+                openBlock = ObList kind (@array.push ls line),
+                finished = st.finished,
+                depth = st.depth
+              }
+            else
+              let flushed = flushOpenBlock st out
+              startFreshLine flushed line out
+          | @option.None ->
+            if countLeadSpaces line 0 (@str.len line) >= 2 then
+              StreamParser {
+                flavor = st.flavor,
+                maxDepth = st.maxDepth,
+                lineNo = nextLine,
+                pending = st.pending,
+                refs = st.refs,
+                openBlock = ObList kind (@array.push ls line),
+                finished = st.finished,
+                depth = st.depth
+              }
+            else
+              let flushed = flushOpenBlock st out
+              startFreshLine flushed line out
+    | ObTable aligns headerCells bodyRows ->
+      if isBlankMdLine line || not (@str.contains line "|") then
+        let flushed = flushOpenBlock st out
+        startFreshLine flushed line out
+      else
+        let rowCells = splitTableCells line
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObTable aligns headerCells (@array.push bodyRows rowCells),
+          finished = st.finished,
+          depth = st.depth
+        }
+    | ObHtml ls ->
+      if isBlankMdLine line then
+        let flushed = flushOpenBlock st out
+        StreamParser {
+          flavor = flushed.flavor,
+          maxDepth = flushed.maxDepth,
+          lineNo = nextLine,
+          pending = flushed.pending,
+          refs = flushed.refs,
+          openBlock = ObNone,
+          finished = flushed.finished,
+          depth = flushed.depth
+        }
+      else
+        StreamParser {
+          flavor = st.flavor,
+          maxDepth = st.maxDepth,
+          lineNo = nextLine,
+          pending = st.pending,
+          refs = st.refs,
+          openBlock = ObHtml (@array.push ls line),
+          finished = st.finished,
+          depth = st.depth
+        }
+    | ObParagraph ls ->
+      if isBlankMdLine line then
+        let flushed = flushOpenBlock st out
+        StreamParser {
+          flavor = flushed.flavor,
+          maxDepth = flushed.maxDepth,
+          lineNo = nextLine,
+          pending = flushed.pending,
+          refs = flushed.refs,
+          openBlock = ObNone,
+          finished = flushed.finished,
+          depth = flushed.depth
+        }
+      else
+        let setextLvl = parseSetextUnderline line
+        if setextLvl > 0 then
+          let text = @str.trim (joinArrayLines ls)
+          let _ = @mutableArray.push out (Heading setextLvl (parseInlinesWithRefs st.flavor st.refs text))
+          StreamParser {
+            flavor = st.flavor,
+            maxDepth = st.maxDepth,
+            lineNo = nextLine,
+            pending = st.pending,
+            refs = st.refs,
+            openBlock = ObNone,
+            finished = st.finished,
+            depth = st.depth
+          }
+        else if st.flavor.tables && @array.len ls == 1 then
+          let headerLine = @array.get ls 0
+          if @str.contains headerLine "|" then
+            match parseTableDelimiterRow line with
+              | @option.Some aligns ->
+                let hCells = splitTableCells headerLine
+                StreamParser {
+                  flavor = st.flavor,
+                  maxDepth = st.maxDepth,
+                  lineNo = nextLine,
+                  pending = st.pending,
+                  refs = st.refs,
+                  openBlock = ObTable aligns hCells (@array.empty ()),
+                  finished = st.finished,
+                  depth = st.depth
+                }
+              | @option.None ->
+                continueOrInterruptParagraph st ls line out
+          else
+            continueOrInterruptParagraph st ls line out
+        else
+          continueOrInterruptParagraph st ls line out
+
+fn continueOrInterruptParagraph : StreamParser -> Array String -> String -> MutableArray Block -> StreamParser ! [MarkdownError]
+fn continueOrInterruptParagraph st ls line out =
+  let interrupts =
+    match parseAtxHeading line with
+      | @option.Some _ -> true
+      | @option.None ->
+        match parseFenceOpen line with
+          | @option.Some _ -> true
+          | @option.None ->
+            isThematicBreak line || isBlockquoteLine line ||
+            (match parseListMarker line with
+              | @option.Some _ -> true
+              | @option.None -> false)
+  if interrupts then
+    let flushed = flushOpenBlock st out
+    startFreshLine flushed line out
+  else
+    StreamParser {
+      flavor = st.flavor,
+      maxDepth = st.maxDepth,
+      lineNo = st.lineNo + 1,
+      pending = st.pending,
+      refs = st.refs,
+      openBlock = ObParagraph (@array.push ls line),
+      finished = st.finished,
+      depth = st.depth
+    }
+
+fn parseLinesWithDepth :
+  MarkdownFlavor -> Int -> Map String (String, String) -> Array String -> Int -> Array Block ! [MarkdownError]
+fn parseLinesWithDepth flavor maxDepth refs lines depth =
+  let st0 = StreamParser {
+    flavor = flavor,
+    maxDepth = maxDepth,
+    lineNo = 0,
+    pending = "",
+    refs = refs,
+    openBlock = ObNone,
+    finished = false,
+    depth = depth
+  }
+  let out = @mutableArray.new ()
+  let st1 = feedAllLinesLoop st0 lines 0 (@array.len lines) out
+  let _ = flushOpenBlock st1 out
+  @mutableArray.toArray out
+
+fn feedAllLinesLoop :
+  StreamParser -> Array String -> Int -> Int -> MutableArray Block -> StreamParser ! [MarkdownError]
+fn feedAllLinesLoop st lines i n out =
+  if i >= n then st
+  else
+    let nextSt = stepLine st (@array.get lines i) out
+    feedAllLinesLoop nextSt lines (i + 1) n out
+
+-- ---- Public Streaming Parser API ----
+
+pub fn streamNewWithDepth : MarkdownFlavor -> Int -> StreamParser
+pub fn streamNewWithDepth flavor maxDepth =
+  StreamParser {
+    flavor = flavor,
+    maxDepth = if maxDepth < 1 then 1 else maxDepth,
+    lineNo = 0,
+    pending = "",
+    refs = @map.empty (),
+    openBlock = ObNone,
+    finished = false,
+    depth = 0
+  }
+
+pub fn streamNew : MarkdownFlavor -> StreamParser
+pub fn streamNew flavor = streamNewWithDepth flavor 32
+
+fn consumeCompleteLines :
+  StreamParser -> String -> Int -> Int -> MutableArray Block -> (StreamParser, Int) ! [MarkdownError]
+fn consumeCompleteLines st s pos n out =
+  let nl = findByteFrom s 10 pos n
+  if nl < 0 then
+    (st, pos)
+  else
+    let rawLine = @str.slice s pos nl
+    let rl = @str.len rawLine
+    let line = if rl > 0 && @str.byteAt rawLine (rl - 1) == 13 then @str.slice rawLine 0 (rl - 1) else rawLine
+    let nextSt = stepLine st line out
+    consumeCompleteLines nextSt s (nl + 1) n out
+
+pub fn streamFeed : StreamParser -> String -> (StreamParser, Array Block) ! [MarkdownError]
+pub fn streamFeed st chunk =
+  if st.finished then
+    mdErr AlreadyFinished st.lineNo "cannot feed Markdown streaming parser after finish"
+  else
+    let combined = st.pending ++ chunk
+    let out = @mutableArray.new ()
+    let (afterLines, remPos) = consumeCompleteLines st combined 0 (@str.len combined) out
+    let rem = @str.slice combined remPos (@str.len combined)
+    let nextSt = StreamParser {
+      flavor = afterLines.flavor,
+      maxDepth = afterLines.maxDepth,
+      lineNo = afterLines.lineNo,
+      pending = rem,
+      refs = afterLines.refs,
+      openBlock = afterLines.openBlock,
+      finished = false,
+      depth = afterLines.depth
+    }
+    (nextSt, @mutableArray.toArray out)
+
+pub fn streamFinish : StreamParser -> (StreamParser, Array Block) ! [MarkdownError]
+pub fn streamFinish st =
+  if st.finished then
+    (st, @array.empty ())
+  else
+    let out = @mutableArray.new ()
+    let afterPending =
+      if @str.len st.pending > 0 then
+        let pl = @str.len st.pending
+        let lastLine = if @str.byteAt st.pending (pl - 1) == 13 then @str.slice st.pending 0 (pl - 1) else st.pending
+        stepLine st lastLine out
+      else st
+    let flushed = flushOpenBlock afterPending out
+    let doneSt = StreamParser {
+      flavor = flushed.flavor,
+      maxDepth = flushed.maxDepth,
+      lineNo = flushed.lineNo,
+      pending = "",
+      refs = flushed.refs,
+      openBlock = ObNone,
+      finished = true,
+      depth = flushed.depth
+    }
+    (doneSt, @mutableArray.toArray out)
+
+-- ---- Public Batch Parser API ----
+
+fn collectRefsLoop : Array String -> Int -> Int -> MutableMap String (String, String) -> Map String (String, String)
+fn collectRefsLoop lines i n out =
+  if i >= n then @mutableMap.toMap out
+  else
+    let _ =
+      match parseLinkRefDef (@array.get lines i) with
+        | @option.Some def ->
+          let (label, dest, title) = def
+          if not (@mutableMap.has out label) then
+            @mutableMap.set out label (dest, title)
+          else ()
+        | @option.None -> ()
+    collectRefsLoop lines (i + 1) n out
+
+fn normalizeMdNewlines : String -> Int -> Int -> MutableBuffer -> String
+fn normalizeMdNewlines s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    if b == 13 then
+      let _ = @mutableBuffer.pushByte buf 10
+      if i + 1 < n && @str.byteAt s (i + 1) == 10 then
+        normalizeMdNewlines s (i + 2) n buf
+      else
+        normalizeMdNewlines s (i + 1) n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      normalizeMdNewlines s (i + 1) n buf
+
+pub fn parseWithDepth : MarkdownFlavor -> Int -> String -> Document ! [MarkdownError]
+pub fn parseWithDepth flavor maxDepth input =
+  let norm = normalizeMdNewlines input 0 (@str.len input) (@mutableBuffer.new ())
+  let lines = @array.fromList (@str.split norm "\n")
+  let refs = collectRefsLoop lines 0 (@array.len lines) (@mutableMap.new ())
+  let blocks = parseLinesWithDepth flavor (if maxDepth < 1 then 1 else maxDepth) refs lines 0
+  Document { flavor = flavor, blocks = blocks }
+
+pub fn parseWith : MarkdownFlavor -> String -> Document ! [MarkdownError]
+pub fn parseWith flavor input = parseWithDepth flavor 32 input
+
+pub fn parse : String -> Document ! [MarkdownError]
+pub fn parse input = parseWith (gfmFlavor ()) input
+
+pub fn parseCommonMark : String -> Document ! [MarkdownError]
+pub fn parseCommonMark input = parseWith (commonmarkFlavor ()) input
+
+pub fn parseGfm : String -> Document ! [MarkdownError]
+pub fn parseGfm input = parseWith (gfmFlavor ()) input

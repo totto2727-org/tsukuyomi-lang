@@ -1,0 +1,1409 @@
+-- Pure Sans-IO YAML 1.0 / 1.1 / 1.2 parser with anchors, aliases, cycle guard, and merge keys
+
+record YState {
+  lines : Array String,
+  lineCount : Int,
+  opts : YamlOptions,
+  anchors : MutableMap String YamlValue,
+  defining : MutableSet String,
+  expansionsRef : Ref,
+  version : YamlVersion,
+  comments : MutableArray String
+}
+
+record RawDoc {
+  version : YamlVersion,
+  explicitStart : Bool,
+  explicitEnd : Bool,
+  lines : Array String,
+  startLine : Int,
+  comments : Array String
+}
+
+fn yamlErr : YamlErrorKind -> Int -> Int -> String -> a ! [YamlError]
+fn yamlErr kind line col msg =
+  raise (YamlError { kind = kind, line = line, col = col, message = msg })
+
+-- ---- Character / String Helpers ----
+
+fn isSpaceOrTab : Int -> Bool
+fn isSpaceOrTab b = b == 32 || b == 9
+
+fn isDigit : Int -> Bool
+fn isDigit b = b >= 48 && b <= 57
+
+fn isOctalDigit : Int -> Bool
+fn isOctalDigit b = b >= 48 && b <= 55
+
+fn isHexDigit : Int -> Bool
+fn isHexDigit b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+
+fn hexVal : Int -> Int
+fn hexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else -1
+
+fn toLowerAscii : Int -> Int
+fn toLowerAscii b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn lowerStrLoop : String -> Int -> Int -> MutableBuffer -> String
+fn lowerStrLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushByte buf (toLowerAscii (@str.byteAt s i))
+    lowerStrLoop s (i + 1) n buf
+
+fn lowerStr : String -> String
+fn lowerStr s = lowerStrLoop s 0 (@str.len s) (@mutableBuffer.new ())
+
+fn pushUtf8 : MutableBuffer -> Int -> Unit
+fn pushUtf8 buf cp =
+  if cp < 128 then
+    @mutableBuffer.pushByte buf cp
+  else if cp < 2048 then
+    let _ = @mutableBuffer.pushByte buf (192 + (cp / 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+  else if cp < 65536 then
+    let _ = @mutableBuffer.pushByte buf (224 + (cp / 4096))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + (cp / 262144))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 4096) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+
+fn normalizeNewlinesLoop : String -> Int -> Int -> MutableBuffer -> String
+fn normalizeNewlinesLoop s i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    if b == 13 then
+      let _ = @mutableBuffer.pushByte buf 10
+      if i + 1 < n && @str.byteAt s (i + 1) == 10 then
+        normalizeNewlinesLoop s (i + 2) n buf
+      else
+        normalizeNewlinesLoop s (i + 1) n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      normalizeNewlinesLoop s (i + 1) n buf
+
+fn normalizeNewlines : String -> String
+fn normalizeNewlines s =
+  normalizeNewlinesLoop s 0 (@str.len s) (@mutableBuffer.new ())
+
+fn countIndent : String -> Int -> Int -> Int
+fn countIndent line i n =
+  if i < n && @str.byteAt line i == 32 then
+    countIndent line (i + 1) n
+  else
+    i
+
+fn skipSpaces : String -> Int -> Int -> Int
+fn skipSpaces s i n =
+  if i < n && isSpaceOrTab (@str.byteAt s i) then
+    skipSpaces s (i + 1) n
+  else
+    i
+
+fn rtrimIdx : String -> Int -> Int
+fn rtrimIdx s endI =
+  if endI <= 0 then 0
+  else if isSpaceOrTab (@str.byteAt s (endI - 1)) then
+    rtrimIdx s (endI - 1)
+  else
+    endI
+
+fn isBlankLine : String -> Bool
+fn isBlankLine line =
+  let n = @str.len line
+  skipSpaces line 0 n >= n
+
+fn isCommentOnlyLine : String -> Bool
+fn isCommentOnlyLine line =
+  let n = @str.len line
+  let p = skipSpaces line 0 n
+  p < n && @str.byteAt line p == 35
+
+fn isAnchorChar : Int -> Bool
+fn isAnchorChar b =
+  b > 32 && b < 127 &&
+  b != 91 && b != 93 && b != 123 && b != 125 && b != 44
+
+fn scanAnchorEnd : String -> Int -> Int -> Int
+fn scanAnchorEnd s i n =
+  if i < n && isAnchorChar (@str.byteAt s i) then
+    scanAnchorEnd s (i + 1) n
+  else
+    i
+
+fn isFlowDelim : Int -> Bool
+fn isFlowDelim b =
+  b == 44 || b == 91 || b == 93 || b == 123 || b == 125
+
+-- Strip inline comment outside single/double quotes (comment '#' requires preceding whitespace or index 0).
+fn findInlineComment : String -> Int -> Int -> Int -> Int
+fn findInlineComment s i n quote =
+  if i >= n then
+    n
+  else
+    let b = @str.byteAt s i
+    if quote == 34 then
+      if b == 92 && i + 1 < n then
+        findInlineComment s (i + 2) n 34
+      else if b == 34 then
+        findInlineComment s (i + 1) n 0
+      else
+        findInlineComment s (i + 1) n 34
+    else if quote == 39 then
+      if b == 39 then
+        if i + 1 < n && @str.byteAt s (i + 1) == 39 then
+          findInlineComment s (i + 2) n 39
+        else
+          findInlineComment s (i + 1) n 0
+      else
+        findInlineComment s (i + 1) n 39
+    else if b == 34 then
+      findInlineComment s (i + 1) n 34
+    else if b == 39 then
+      findInlineComment s (i + 1) n 39
+    else if b == 35 && (i == 0 || isSpaceOrTab (@str.byteAt s (i - 1))) then
+      i
+    else
+      findInlineComment s (i + 1) n 0
+
+fn stripCommentRecord : YState -> String -> String
+fn stripCommentRecord st line =
+  let n = @str.len line
+  let cIdx = findInlineComment line 0 n 0
+  if cIdx < n then
+    let comment = @str.trim (@str.slice line (cIdx + 1) n)
+    let _ = @mutableArray.push st.comments comment
+    @str.slice line 0 (rtrimIdx line cIdx)
+  else
+    @str.slice line 0 (rtrimIdx line n)
+
+-- ---- Quoted String Parsing ----
+
+fn parseHexN : String -> Int -> Int -> Int -> Int -> Int
+fn parseHexN s pos n rem acc =
+  if rem <= 0 then acc
+  else if pos >= n then -1
+  else
+    let d = hexVal (@str.byteAt s pos)
+    if d < 0 then -1
+    else parseHexN s (pos + 1) n (rem - 1) (acc * 16 + d)
+
+fn parseDoubleQuotedLoop : String -> Int -> Int -> Int -> MutableBuffer -> (Int, String) ! [YamlError]
+fn parseDoubleQuotedLoop s pos n lineNo buf =
+  if pos >= n then
+    yamlErr UnexpectedEof lineNo (pos + 1) "unterminated double-quoted string"
+  else
+    let b = @str.byteAt s pos
+    if b == 34 then
+      (pos + 1, @mutableBuffer.toString buf)
+    else if b == 92 then
+      if pos + 1 >= n then
+        yamlErr InvalidEscape lineNo (pos + 1) "unterminated escape sequence"
+      else
+        let esc = @str.byteAt s (pos + 1)
+        if esc == 110 then
+          let _ = @mutableBuffer.pushByte buf 10
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 114 then
+          let _ = @mutableBuffer.pushByte buf 13
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 116 then
+          let _ = @mutableBuffer.pushByte buf 9
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 34 then
+          let _ = @mutableBuffer.pushByte buf 34
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 92 then
+          let _ = @mutableBuffer.pushByte buf 92
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 47 then
+          let _ = @mutableBuffer.pushByte buf 47
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 98 then
+          let _ = @mutableBuffer.pushByte buf 8
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 102 then
+          let _ = @mutableBuffer.pushByte buf 12
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 48 then
+          let _ = @mutableBuffer.pushByte buf 0
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 97 then
+          let _ = @mutableBuffer.pushByte buf 7
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 118 then
+          let _ = @mutableBuffer.pushByte buf 11
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 32 then
+          let _ = @mutableBuffer.pushByte buf 32
+          parseDoubleQuotedLoop s (pos + 2) n lineNo buf
+        else if esc == 120 then
+          let cp = parseHexN s (pos + 2) n 2 0
+          if cp < 0 then
+            yamlErr InvalidEscape lineNo (pos + 1) "invalid \\xXX escape"
+          else
+            let _ = pushUtf8 buf cp
+            parseDoubleQuotedLoop s (pos + 4) n lineNo buf
+        else if esc == 117 then
+          let cp = parseHexN s (pos + 2) n 4 0
+          if cp < 0 then
+            yamlErr InvalidEscape lineNo (pos + 1) "invalid \\uXXXX escape"
+          else
+            let _ = pushUtf8 buf cp
+            parseDoubleQuotedLoop s (pos + 6) n lineNo buf
+        else
+          yamlErr InvalidEscape lineNo (pos + 1) ("unknown escape '\\" ++ @str.fromByte esc ++ "'")
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      parseDoubleQuotedLoop s (pos + 1) n lineNo buf
+
+fn parseDoubleQuoted : String -> Int -> Int -> (Int, String) ! [YamlError]
+fn parseDoubleQuoted s pos lineNo =
+  parseDoubleQuotedLoop s (pos + 1) (@str.len s) lineNo (@mutableBuffer.new ())
+
+fn parseSingleQuotedLoop : String -> Int -> Int -> Int -> MutableBuffer -> (Int, String) ! [YamlError]
+fn parseSingleQuotedLoop s pos n lineNo buf =
+  if pos >= n then
+    yamlErr UnexpectedEof lineNo (pos + 1) "unterminated single-quoted string"
+  else
+    let b = @str.byteAt s pos
+    if b == 39 then
+      if pos + 1 < n && @str.byteAt s (pos + 1) == 39 then
+        let _ = @mutableBuffer.pushByte buf 39
+        parseSingleQuotedLoop s (pos + 2) n lineNo buf
+      else
+        (pos + 1, @mutableBuffer.toString buf)
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      parseSingleQuotedLoop s (pos + 1) n lineNo buf
+
+fn parseSingleQuoted : String -> Int -> Int -> (Int, String) ! [YamlError]
+fn parseSingleQuoted s pos lineNo =
+  parseSingleQuotedLoop s (pos + 1) (@str.len s) lineNo (@mutableBuffer.new ())
+
+-- ---- Plain Scalar Resolution (YAML 1.0 / 1.1 / 1.2) ----
+
+fn stripDigitUnderscores : String -> Int -> Int -> Bool -> MutableBuffer -> String
+fn stripDigitUnderscores s i n allowUnder buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    if b == 95 && allowUnder then
+      stripDigitUnderscores s (i + 1) n allowUnder buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      stripDigitUnderscores s (i + 1) n allowUnder buf
+
+fn allInBase : String -> Int -> Int -> Int -> Bool
+fn allInBase s i n base =
+  if i >= n then n > 0
+  else
+    let b = @str.byteAt s i
+    let d =
+      if base == 2 then
+        if b == 48 || b == 49 then b - 48 else -1
+      else if base == 8 then
+        if isOctalDigit b then b - 48 else -1
+      else if base == 10 then
+        if isDigit b then b - 48 else -1
+      else
+        hexVal b
+    if d < 0 then false
+    else allInBase s (i + 1) n base
+
+fn parseIntBase : String -> Int -> Int -> Int -> Int -> Int
+fn parseIntBase s i n base acc =
+  if i >= n then acc
+  else
+    let d = hexVal (@str.byteAt s i)
+    parseIntBase s (i + 1) n base (acc * base + d)
+
+fn isFloatLike : String -> Int -> Int -> Bool -> Bool -> Bool
+fn isFloatLike s i n sawDot sawExp =
+  if i >= n then
+    sawDot || sawExp
+  else
+    let b = @str.byteAt s i
+    if isDigit b then
+      isFloatLike s (i + 1) n sawDot sawExp
+    else if b == 46 && not sawDot && not sawExp then
+      isFloatLike s (i + 1) n true sawExp
+    else if (b == 101 || b == 69) && not sawExp && i > 0 then
+      let nextI =
+        if i + 1 < n && (@str.byteAt s (i + 1) == 43 || @str.byteAt s (i + 1) == 45) then
+          i + 2
+        else
+          i + 1
+      if nextI < n && isDigit (@str.byteAt s nextI) then
+        isFloatLike s (nextI + 1) n sawDot true
+      else
+        false
+    else
+      false
+
+fn parseSexagesimalLoop : List String -> Int -> Int -> Int -> @option.Option Int
+fn parseSexagesimalLoop parts i n acc =
+  if i >= n then @option.Some acc
+  else
+    let p = @list.get parts i
+    let pn = @str.len p
+    if pn == 0 || not (allInBase p 0 pn 10) then
+      @option.None
+    else
+      let v = parseIntBase p 0 pn 10 0
+      if i > 0 && v >= 60 then @option.None
+      else parseSexagesimalLoop parts (i + 1) n (acc * 60 + v)
+
+fn tryParseInt : YamlVersion -> String -> @option.Option Int
+fn tryParseInt ver raw =
+  let legacy =
+    match ver with
+      | Yaml12 -> false
+      | _ -> true
+  let n = @str.len raw
+  if n == 0 then @option.None
+  else
+    let b0 = @str.byteAt raw 0
+    let (neg, body) =
+      if b0 == 45 then (true, @str.slice raw 1 n)
+      else if b0 == 43 then (false, @str.slice raw 1 n)
+      else (false, raw)
+    let clean = stripDigitUnderscores body 0 (@str.len body) legacy (@mutableBuffer.new ())
+    let cn = @str.len clean
+    if cn == 0 then @option.None
+    else if cn > 2 && @str.startsWith clean "0x" then
+      let rest = @str.slice clean 2 cn
+      if allInBase rest 0 (@str.len rest) 16 then
+        let mag = parseIntBase rest 0 (@str.len rest) 16 0
+        @option.Some (if neg then 0 - mag else mag)
+      else @option.None
+    else if cn > 2 && @str.startsWith clean "0o" then
+      let rest = @str.slice clean 2 cn
+      if allInBase rest 0 (@str.len rest) 8 then
+        let mag = parseIntBase rest 0 (@str.len rest) 8 0
+        @option.Some (if neg then 0 - mag else mag)
+      else @option.None
+    else if legacy && cn > 2 && @str.startsWith clean "0b" then
+      let rest = @str.slice clean 2 cn
+      if allInBase rest 0 (@str.len rest) 2 then
+        let mag = parseIntBase rest 0 (@str.len rest) 2 0
+        @option.Some (if neg then 0 - mag else mag)
+      else @option.None
+    else if legacy && cn > 1 && @str.byteAt clean 0 == 48 && allInBase clean 0 cn 8 then
+      let mag = parseIntBase clean 0 cn 8 0
+      @option.Some (if neg then 0 - mag else mag)
+    else if allInBase clean 0 cn 10 then
+      let mag = parseIntBase clean 0 cn 10 0
+      @option.Some (if neg then 0 - mag else mag)
+    else if legacy && @str.contains clean ":" then
+      let parts = @str.split clean ":"
+      if @list.len parts >= 2 then
+        match parseSexagesimalLoop parts 0 (@list.len parts) 0 with
+          | @option.Some mag -> @option.Some (if neg then 0 - mag else mag)
+          | @option.None -> @option.None
+      else @option.None
+    else
+      @option.None
+
+fn resolvePlain : YamlVersion -> String -> YamlValue
+fn resolvePlain ver raw =
+  let s = @str.trim raw
+  if s == "" || s == "null" || s == "Null" || s == "NULL" || s == "~" then
+    YNull
+  else if s == "true" || s == "True" || s == "TRUE" then
+    YBool true
+  else if s == "false" || s == "False" || s == "FALSE" then
+    YBool false
+  else
+    let is11 =
+      match ver with
+        | Yaml11 -> true
+        | _ -> false
+    let is10 =
+      match ver with
+        | Yaml10 -> true
+        | _ -> false
+    let lower = lowerStr s
+    if (is11 || is10) && (lower == "yes" || lower == "on") then
+      YBool true
+    else if (is11 || is10) && (lower == "no" || lower == "off") then
+      YBool false
+    else if is11 && lower == "y" then
+      YBool true
+    else if is11 && lower == "n" then
+      YBool false
+    else if s == ".inf" || s == "+.inf" || s == ".Inf" || s == ".INF" || s == "+.INF" then
+      YFloat ".inf"
+    else if s == "-.inf" || s == "-.Inf" || s == "-.INF" then
+      YFloat "-.inf"
+    else if s == ".nan" || s == ".NaN" || s == ".NAN" then
+      YFloat ".nan"
+    else
+      match tryParseInt ver s with
+        | @option.Some iv -> YInt iv
+        | @option.None ->
+          let sn = @str.len s
+          let body =
+            if sn > 0 && (@str.byteAt s 0 == 45 || @str.byteAt s 0 == 43) then
+              @str.slice s 1 sn
+            else s
+          let clean = stripDigitUnderscores body 0 (@str.len body) (is10 || is11) (@mutableBuffer.new ())
+          let cn = @str.len clean
+          if cn > 1 && isFloatLike clean 0 cn false false then
+            YFloat (if @str.byteAt s 0 == 45 then "-" ++ clean else clean)
+          else
+            YString s
+
+fn applyExplicitTag : YamlVersion -> String -> String -> Int -> YamlValue ! [YamlError]
+fn applyExplicitTag ver tag text lineNo =
+  if tag == "!!str" || tag == "tag:yaml.org,2002:str" then
+    YString text
+  else if tag == "!!null" || tag == "tag:yaml.org,2002:null" then
+    YNull
+  else if tag == "!!bool" || tag == "tag:yaml.org,2002:bool" then
+    match resolvePlain ver text with
+      | YBool b -> YBool b
+      | _ -> yamlErr InvalidDirective lineNo 1 ("invalid !!bool value: " ++ text)
+  else if tag == "!!int" || tag == "tag:yaml.org,2002:int" then
+    match tryParseInt ver text with
+      | @option.Some iv -> YInt iv
+      | @option.None -> yamlErr InvalidDirective lineNo 1 ("invalid !!int value: " ++ text)
+  else if tag == "!!float" || tag == "tag:yaml.org,2002:float" then
+    YFloat text
+  else
+    resolvePlain ver text
+
+-- ---- Anchor / Alias Helpers ----
+
+fn resolveAlias : YState -> String -> Int -> Int -> YamlValue ! [YamlError]
+fn resolveAlias st name lineNo col =
+  if @mutableSet.has st.defining name then
+    yamlErr AliasCycle lineNo col ("cyclic alias '*" ++ name ++ "'")
+  else if not (@mutableMap.has st.anchors name) then
+    yamlErr UnknownAlias lineNo col ("unknown alias '*" ++ name ++ "'")
+  else
+    let nextExp = @ref.get st.expansionsRef + 1
+    if nextExp > st.opts.maxAliasExpansions then
+      yamlErr AliasLimitExceeded lineNo col ("alias expansion limit exceeded at '*" ++ name ++ "'")
+    else
+      let _ = @ref.set st.expansionsRef nextExp
+      @mutableMap.getOr st.anchors name YNull
+
+-- Parse optional leading &anchor and !!tag prefixes, returning (anchorOpt, tagOpt, restStart).
+fn parseProps : String -> Int -> Int -> Int -> (String, String, Int) ! [YamlError]
+fn parseProps s pos n lineNo =
+  let p = skipSpaces s pos n
+  if p >= n then ("", "", p)
+  else
+    let b = @str.byteAt s p
+    if b == 38 then
+      let endA = scanAnchorEnd s (p + 1) n
+      if endA == p + 1 then
+        yamlErr InvalidAnchor lineNo (p + 1) "empty anchor name"
+      else
+        let anchorName = @str.slice s (p + 1) endA
+        let p2 = skipSpaces s endA n
+        if p2 < n && @str.byteAt s p2 == 33 then
+          let endT = scanAnchorEnd s p2 n
+          (anchorName, @str.slice s p2 endT, skipSpaces s endT n)
+        else
+          (anchorName, "", p2)
+    else if b == 33 then
+      let endT = scanAnchorEnd s p n
+      let tagName = @str.slice s p endT
+      let p2 = skipSpaces s endT n
+      if p2 < n && @str.byteAt s p2 == 38 then
+        let endA = scanAnchorEnd s (p2 + 1) n
+        if endA == p2 + 1 then
+          yamlErr InvalidAnchor lineNo (p2 + 1) "empty anchor name"
+        else
+          (@str.slice s (p2 + 1) endA, tagName, skipSpaces s endA n)
+      else
+        ("", tagName, p2)
+    else
+      ("", "", p)
+
+-- ---- Duplicate Key & Merge Helpers ----
+
+fn findEntryIdx : MutableArray (String, YamlValue) -> String -> Int -> Int -> Int
+fn findEntryIdx entries key i n =
+  if i >= n then -1
+  else
+    let (k, _) = @mutableArray.get entries i
+    if k == key then i else findEntryIdx entries key (i + 1) n
+
+fn insertMapEntry :
+  DuplicateKeyPolicy -> MutableArray (String, YamlValue) -> String -> YamlValue -> Int -> Unit ! [YamlError]
+fn insertMapEntry policy entries key val lineNo =
+  let idx = findEntryIdx entries key 0 (@mutableArray.len entries)
+  if idx < 0 then
+    @mutableArray.push entries (key, val)
+  else
+    match policy with
+      | DupLast -> @mutableArray.set entries idx (key, val)
+      | DupFirst -> ()
+      | DupReject -> yamlErr DuplicateKey lineNo 1 ("duplicate mapping key '" ++ key ++ "'")
+
+fn appendMissingEntries : MutableArray (String, YamlValue) -> Array (String, YamlValue) -> Int -> Int -> Unit
+fn appendMissingEntries dst src i n =
+  if i >= n then ()
+  else
+    let (k, v) = @array.get src i
+    if findEntryIdx dst k 0 (@mutableArray.len dst) < 0 then
+      let _ = @mutableArray.push dst (k, v)
+      appendMissingEntries dst src (i + 1) n
+    else
+      appendMissingEntries dst src (i + 1) n
+
+fn applyMergeList : MutableArray (String, YamlValue) -> Array YamlValue -> Int -> Int -> Int -> Unit ! [YamlError]
+fn applyMergeList dst items i n lineNo =
+  if i >= n then ()
+  else
+    match @array.get items i with
+      | YMap m ->
+        let _ = appendMissingEntries dst m 0 (@array.len m)
+        applyMergeList dst items (i + 1) n lineNo
+      | _ -> yamlErr UnexpectedChar lineNo 1 "merge key sequence items must be mappings"
+
+fn applyMergeValue : MutableArray (String, YamlValue) -> YamlValue -> Int -> Unit ! [YamlError]
+fn applyMergeValue dst mergeVal lineNo =
+  match mergeVal with
+    | YMap m -> appendMissingEntries dst m 0 (@array.len m)
+    | YSeq items -> applyMergeList dst items 0 (@array.len items) lineNo
+    | _ -> yamlErr UnexpectedChar lineNo 1 "merge key '<<' expects a mapping or sequence of mappings"
+
+fn finalizeMergedMap : MutableArray (String, YamlValue) -> MutableArray YamlValue -> Int -> YamlValue ! [YamlError]
+fn finalizeMergedMap entries merges lineNo =
+  let _ = applyMergesLoop entries merges 0 (@mutableArray.len merges) lineNo
+  YMap (@mutableArray.toArray entries)
+
+fn applyMergesLoop : MutableArray (String, YamlValue) -> MutableArray YamlValue -> Int -> Int -> Int -> Unit ! [YamlError]
+fn applyMergesLoop entries merges i n lineNo =
+  if i >= n then ()
+  else
+    let _ = applyMergeValue entries (@mutableArray.get merges i) lineNo
+    applyMergesLoop entries merges (i + 1) n lineNo
+
+-- ---- Flow Collection Parser ----
+
+fn scanFlowPlainEnd : String -> Int -> Int -> Int
+fn scanFlowPlainEnd s pos n =
+  if pos >= n then n
+  else
+    let b = @str.byteAt s pos
+    if isFlowDelim b then pos
+    else if b == 58 && (pos + 1 >= n || isSpaceOrTab (@str.byteAt s (pos + 1)) || isFlowDelim (@str.byteAt s (pos + 1))) then
+      pos
+    else if b == 35 && pos > 0 && isSpaceOrTab (@str.byteAt s (pos - 1)) then
+      pos
+    else
+      scanFlowPlainEnd s (pos + 1) n
+
+fn skipFlowWs : String -> Int -> Int -> Int
+fn skipFlowWs s pos n =
+  if pos >= n then n
+  else
+    let b = @str.byteAt s pos
+    if b == 32 || b == 9 || b == 10 then
+      skipFlowWs s (pos + 1) n
+    else if b == 35 then
+      let nl = skipToNewline s pos n
+      skipFlowWs s nl n
+    else
+      pos
+
+fn skipToNewline : String -> Int -> Int -> Int
+fn skipToNewline s pos n =
+  if pos >= n then n
+  else if @str.byteAt s pos == 10 then pos + 1
+  else skipToNewline s (pos + 1) n
+
+fn parseFlowValue : YState -> String -> Int -> Int -> Int -> Int -> (Int, YamlValue) ! [YamlError]
+fn parseFlowValue st s pos n depth lineNo =
+  if depth > st.opts.maxDepth then
+    yamlErr DepthLimitExceeded lineNo (pos + 1) "maximum YAML nesting depth exceeded"
+  else
+    let p = skipFlowWs s pos n
+    if p >= n then
+      yamlErr UnexpectedEof lineNo (p + 1) "unexpected end of flow value"
+    else
+      let (anchor, tag, p1) = parseProps s p n lineNo
+      let p2 = skipFlowWs s p1 n
+      let _ =
+        if @str.len anchor > 0 then
+          if @mutableSet.has st.defining anchor then
+            yamlErr AliasCycle lineNo (p + 1) ("anchor '&" ++ anchor ++ "' is already being defined")
+          else
+            @mutableSet.add st.defining anchor
+        else ()
+      let (nextP, val) = parseFlowAtom st s p2 n depth lineNo tag
+      let _ =
+        if @str.len anchor > 0 then
+          let _ = @mutableSet.remove st.defining anchor
+          @mutableMap.set st.anchors anchor val
+        else ()
+      (nextP, val)
+
+fn parseFlowAtom : YState -> String -> Int -> Int -> Int -> Int -> String -> (Int, YamlValue) ! [YamlError]
+fn parseFlowAtom st s p n depth lineNo tag =
+  if p >= n then
+    (p, if @str.len tag > 0 then applyExplicitTag st.version tag "" lineNo else YNull)
+  else
+    let b = @str.byteAt s p
+    if b == 91 then
+      parseFlowSeq st s (p + 1) n (depth + 1) lineNo (@mutableArray.new ())
+    else if b == 123 then
+      parseFlowMap st s (p + 1) n (depth + 1) lineNo (@mutableArray.new ()) (@mutableArray.new ())
+    else if b == 34 then
+      let (p1, strVal) = parseDoubleQuoted s p lineNo
+      (p1, if @str.len tag > 0 && tag != "!!str" then applyExplicitTag st.version tag strVal lineNo else YString strVal)
+    else if b == 39 then
+      let (p1, strVal) = parseSingleQuoted s p lineNo
+      (p1, if @str.len tag > 0 && tag != "!!str" then applyExplicitTag st.version tag strVal lineNo else YString strVal)
+    else if b == 42 then
+      let endA = scanAnchorEnd s (p + 1) n
+      if endA == p + 1 then
+        yamlErr InvalidAnchor lineNo (p + 1) "empty alias name"
+      else
+        let aliasName = @str.slice s (p + 1) endA
+        let val = resolveAlias st aliasName lineNo (p + 1)
+        (endA, val)
+    else
+      let endP = scanFlowPlainEnd s p n
+      let raw = @str.trim (@str.slice s p endP)
+      let val =
+        if @str.len tag > 0 then
+          applyExplicitTag st.version tag raw lineNo
+        else
+          resolvePlain st.version raw
+      (endP, val)
+
+fn parseFlowSeq :
+  YState -> String -> Int -> Int -> Int -> Int -> MutableArray YamlValue -> (Int, YamlValue) ! [YamlError]
+fn parseFlowSeq st s pos n depth lineNo acc =
+  let p = skipFlowWs s pos n
+  if p >= n then
+    yamlErr UnexpectedEof lineNo (p + 1) "unterminated flow sequence '['"
+  else if @str.byteAt s p == 93 then
+    (p + 1, YSeq (@mutableArray.toArray acc))
+  else
+    let (p1, item) = parseFlowValue st s p n depth lineNo
+    let _ = @mutableArray.push acc item
+    let p2 = skipFlowWs s p1 n
+    if p2 >= n then
+      yamlErr UnexpectedEof lineNo (p2 + 1) "unterminated flow sequence '['"
+    else
+      let b = @str.byteAt s p2
+      if b == 93 then
+        (p2 + 1, YSeq (@mutableArray.toArray acc))
+      else if b == 44 then
+        parseFlowSeq st s (p2 + 1) n depth lineNo acc
+      else
+        yamlErr UnexpectedChar lineNo (p2 + 1) "expected ',' or ']' in flow sequence"
+
+fn parseFlowMap :
+  YState -> String -> Int -> Int -> Int -> Int -> MutableArray (String, YamlValue) -> MutableArray YamlValue ->
+  (Int, YamlValue) ! [YamlError]
+fn parseFlowMap st s pos n depth lineNo entries merges =
+  let p = skipFlowWs s pos n
+  if p >= n then
+    yamlErr UnexpectedEof lineNo (p + 1) "unterminated flow mapping '{'"
+  else if @str.byteAt s p == 125 then
+    (p + 1, finalizeMergedMap entries merges lineNo)
+  else
+    let (pk, keyVal) = parseFlowValue st s p n depth lineNo
+    let keyStr = scalarToKey keyVal
+    let p1 = skipFlowWs s pk n
+    if p1 >= n || @str.byteAt s p1 != 58 then
+      yamlErr UnexpectedChar lineNo (p1 + 1) "expected ':' in flow mapping"
+    else
+      let (pv, val) = parseFlowValue st s (p1 + 1) n depth lineNo
+      let _ =
+        if keyStr == "<<" then
+          @mutableArray.push merges val
+        else
+          insertMapEntry st.opts.duplicateKeys entries keyStr val lineNo
+      let p2 = skipFlowWs s pv n
+      if p2 >= n then
+        yamlErr UnexpectedEof lineNo (p2 + 1) "unterminated flow mapping '{'"
+      else
+        let b = @str.byteAt s p2
+        if b == 125 then
+          (p2 + 1, finalizeMergedMap entries merges lineNo)
+        else if b == 44 then
+          parseFlowMap st s (p2 + 1) n depth lineNo entries merges
+        else
+          yamlErr UnexpectedChar lineNo (p2 + 1) "expected ',' or '}' in flow mapping"
+
+fn scalarToKey : YamlValue -> String
+fn scalarToKey val =
+  match val with
+    | YString s -> s
+    | YInt i -> @int.toString i
+    | YBool b -> if b then "true" else "false"
+    | YFloat f -> f
+    | YNull -> "null"
+    | _ -> ""
+
+-- Gather contiguous lines starting at lineIdx into a buffer for multiline flow parsing.
+fn joinRemainingLines : Array String -> Int -> Int -> MutableBuffer -> String
+fn joinRemainingLines lines idx n buf =
+  if idx >= n then @mutableBuffer.toString buf
+  else
+    let _ = if @mutableBuffer.len buf > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get lines idx)
+    joinRemainingLines lines (idx + 1) n buf
+
+fn countNewlinesBefore : String -> Int -> Int -> Int
+fn countNewlinesBefore s i endPos =
+  if i >= endPos then 0
+  else
+    let rest = countNewlinesBefore s (i + 1) endPos
+    if @str.byteAt s i == 10 then rest + 1 else rest
+
+-- ---- Block Scalar Parsing (| / >) ----
+
+fn parseBlockScalarHeader : String -> Int -> (Bool, Int, Int)
+fn parseBlockScalarHeader header startPos =
+  let n = @str.len header
+  let folded = @str.byteAt header startPos == 62
+  let (chomp, explicitIndent) = scanBlockHeaderFlags header (startPos + 1) n 0 0
+  (folded, chomp, explicitIndent)
+
+fn scanBlockHeaderFlags : String -> Int -> Int -> Int -> Int -> (Int, Int)
+fn scanBlockHeaderFlags s i n chomp indent =
+  if i >= n then (chomp, indent)
+  else
+    let b = @str.byteAt s i
+    if b == 45 then scanBlockHeaderFlags s (i + 1) n (-1) indent
+    else if b == 43 then scanBlockHeaderFlags s (i + 1) n 1 indent
+    else if b >= 49 && b <= 57 then scanBlockHeaderFlags s (i + 1) n chomp (b - 48)
+    else if b == 32 || b == 9 then (chomp, indent)
+    else (chomp, indent)
+
+fn findBlockScalarIndent : Array String -> Int -> Int -> Int -> Int
+fn findBlockScalarIndent lines idx n parentIndent =
+  if idx >= n then parentIndent + 2
+  else
+    let line = @array.get lines idx
+    if isBlankLine line then
+      findBlockScalarIndent lines (idx + 1) n parentIndent
+    else
+      let ind = countIndent line 0 (@str.len line)
+      if ind > parentIndent then ind else parentIndent + 2
+
+fn parseBlockScalarLines :
+  Array String -> Int -> Int -> Int -> MutableArray String -> (Int, Array String)
+fn parseBlockScalarLines lines idx n scalarIndent acc =
+  if idx >= n then
+    (idx, @mutableArray.toArray acc)
+  else
+    let line = @array.get lines idx
+    if isBlankLine line then
+      let ln = @str.len line
+      let stripped = if ln > scalarIndent then @str.slice line scalarIndent ln else ""
+      let _ = @mutableArray.push acc stripped
+      parseBlockScalarLines lines (idx + 1) n scalarIndent acc
+    else
+      let ind = countIndent line 0 (@str.len line)
+      if ind < scalarIndent then
+        (idx, @mutableArray.toArray acc)
+      else
+        let _ = @mutableArray.push acc (@str.slice line scalarIndent (@str.len line))
+        parseBlockScalarLines lines (idx + 1) n scalarIndent acc
+
+fn countTrailingEmpty : Array String -> Int -> Int
+fn countTrailingEmpty arr idx =
+  if idx < 0 then 0
+  else if @str.len (@array.get arr idx) == 0 then
+    1 + countTrailingEmpty arr (idx - 1)
+  else 0
+
+fn formatBlockScalar : Bool -> Int -> Array String -> String
+fn formatBlockScalar folded chomp lines =
+  let total = @array.len lines
+  if total == 0 then ""
+  else
+    let trailing = countTrailingEmpty lines (total - 1)
+    let coreLen = total - trailing
+    if coreLen == 0 then
+      if chomp == 1 then repeatChar 10 trailing else ""
+    else
+      let buf = @mutableBuffer.new ()
+      let _ =
+        if folded then
+          appendFoldedLines buf lines 0 coreLen
+        else
+          appendLiteralLines buf lines 0 coreLen
+      let _ =
+        if chomp == (-1) then ()
+        else if chomp == 1 then
+          let _ = @mutableBuffer.pushByte buf 10
+          pushChars buf 10 trailing
+        else
+          @mutableBuffer.pushByte buf 10
+      @mutableBuffer.toString buf
+
+fn pushChars : MutableBuffer -> Int -> Int -> Unit
+fn pushChars buf byteVal count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf byteVal
+    pushChars buf byteVal (count - 1)
+
+fn repeatChar : Int -> Int -> String
+fn repeatChar byteVal count =
+  let buf = @mutableBuffer.new ()
+  let _ = pushChars buf byteVal count
+  @mutableBuffer.toString buf
+
+fn appendLiteralLines : MutableBuffer -> Array String -> Int -> Int -> Unit
+fn appendLiteralLines buf lines i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get lines i)
+    appendLiteralLines buf lines (i + 1) n
+
+fn appendFoldedLines : MutableBuffer -> Array String -> Int -> Int -> Unit
+fn appendFoldedLines buf lines i n =
+  if i >= n then ()
+  else
+    let cur = @array.get lines i
+    let _ =
+      if i == 0 then
+        @mutableBuffer.pushStr buf cur
+      else
+        let prev = @array.get lines (i - 1)
+        if @str.len cur == 0 || @str.len prev == 0 then
+          let _ = @mutableBuffer.pushByte buf 10
+          @mutableBuffer.pushStr buf cur
+        else
+          let _ = @mutableBuffer.pushByte buf 32
+          @mutableBuffer.pushStr buf cur
+    appendFoldedLines buf lines (i + 1) n
+
+-- ---- Block Mapping / Sequence Key Detection ----
+
+fn findMappingColon : String -> Int -> Int -> Int -> Int
+fn findMappingColon s i n quote =
+  if i >= n then -1
+  else
+    let b = @str.byteAt s i
+    if quote == 34 then
+      if b == 92 && i + 1 < n then findMappingColon s (i + 2) n 34
+      else if b == 34 then findMappingColon s (i + 1) n 0
+      else findMappingColon s (i + 1) n 34
+    else if quote == 39 then
+      if b == 39 then
+        if i + 1 < n && @str.byteAt s (i + 1) == 39 then findMappingColon s (i + 2) n 39
+        else findMappingColon s (i + 1) n 0
+      else findMappingColon s (i + 1) n 39
+    else if b == 34 then findMappingColon s (i + 1) n 34
+    else if b == 39 then findMappingColon s (i + 1) n 39
+    else if b == 91 || b == 123 then -1
+    else if b == 58 then
+      if i + 1 >= n || isSpaceOrTab (@str.byteAt s (i + 1)) then i
+      else findMappingColon s (i + 1) n 0
+    else if b == 35 && i > 0 && isSpaceOrTab (@str.byteAt s (i - 1)) then -1
+    else findMappingColon s (i + 1) n 0
+
+fn isSeqItemStart : String -> Int -> Bool
+fn isSeqItemStart s start =
+  let n = @str.len s
+  if start >= n then false
+  else if @str.byteAt s start != 45 then false
+  else start + 1 >= n || isSpaceOrTab (@str.byteAt s (start + 1))
+
+fn nextContentLine : YState -> Int -> Int
+fn nextContentLine st idx =
+  if idx >= st.lineCount then
+    st.lineCount
+  else
+    let line = @array.get st.lines idx
+    if isBlankLine line then
+      nextContentLine st (idx + 1)
+    else if isCommentOnlyLine line then
+      let p = skipSpaces line 0 (@str.len line)
+      let _ = @mutableArray.push st.comments (@str.trim (@str.slice line (p + 1) (@str.len line)))
+      nextContentLine st (idx + 1)
+    else
+      idx
+
+fn parseKeyText : String -> Int -> Int -> String ! [YamlError]
+fn parseKeyText raw lineNo col =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then ""
+  else
+    let b0 = @str.byteAt s 0
+    if b0 == 34 then
+      let (_, k) = parseDoubleQuoted s 0 lineNo
+      k
+    else if b0 == 39 then
+      let (_, k) = parseSingleQuoted s 0 lineNo
+      k
+    else if b0 == 38 || b0 == 33 then
+      let (_, _, restPos) = parseProps s 0 n lineNo
+      parseKeyText (@str.slice s restPos n) lineNo (col + restPos)
+    else s
+
+-- ---- Recursive Block Parser ----
+
+fn parseInlineOrNested :
+  YState -> String -> Int -> Int -> Int -> Int -> Int -> (Int, YamlValue) ! [YamlError]
+fn parseInlineOrNested st line idx parentIndent depth lineNo col =
+  let clean = stripCommentRecord st line
+  let n = @str.len clean
+  let p = skipSpaces clean 0 n
+  if p >= n then
+    let nextIdx = nextContentLine st (idx + 1)
+    if nextIdx >= st.lineCount then
+      (nextIdx, YNull)
+    else
+      let nextLine = @array.get st.lines nextIdx
+      let nextInd = countIndent nextLine 0 (@str.len nextLine)
+      if nextInd > parentIndent then
+        parseBlockNode st nextIdx nextInd (depth + 1)
+      else
+        let nextTrim = @str.slice nextLine nextInd (@str.len nextLine)
+        if nextInd == parentIndent && isSeqItemStart nextTrim 0 then
+          parseBlockSeq st nextIdx nextInd (depth + 1) (@mutableArray.new ())
+        else
+          (nextIdx, YNull)
+  else
+    let (anchor, tag, p1) = parseProps clean p n lineNo
+    let _ =
+      if @str.len anchor > 0 then
+        if @mutableSet.has st.defining anchor then
+          yamlErr AliasCycle lineNo (p + 1) ("anchor '&" ++ anchor ++ "' is already being defined")
+        else
+          @mutableSet.add st.defining anchor
+      else ()
+    let (afterIdx, val) = parseInlineValueBody st line clean p1 n idx parentIndent depth lineNo tag
+    let _ =
+      if @str.len anchor > 0 then
+        let _ = @mutableSet.remove st.defining anchor
+        @mutableMap.set st.anchors anchor val
+      else ()
+    (afterIdx, val)
+
+fn parseInlineValueBody :
+  YState -> String -> String -> Int -> Int -> Int -> Int -> Int -> Int -> String -> (Int, YamlValue) ! [YamlError]
+fn parseInlineValueBody st origLine clean p n idx parentIndent depth lineNo tag =
+  if p >= n then
+    let nextIdx = nextContentLine st (idx + 1)
+    if nextIdx >= st.lineCount then
+      (nextIdx, if @str.len tag > 0 then applyExplicitTag st.version tag "" lineNo else YNull)
+    else
+      let nextLine = @array.get st.lines nextIdx
+      let nextInd = countIndent nextLine 0 (@str.len nextLine)
+      if nextInd > parentIndent then
+        parseBlockNode st nextIdx nextInd (depth + 1)
+      else
+        let nextTrim = @str.slice nextLine nextInd (@str.len nextLine)
+        if nextInd == parentIndent && isSeqItemStart nextTrim 0 then
+          parseBlockSeq st nextIdx nextInd (depth + 1) (@mutableArray.new ())
+        else
+          (nextIdx, if @str.len tag > 0 then applyExplicitTag st.version tag "" lineNo else YNull)
+  else
+    let b = @str.byteAt clean p
+    if b == 124 || b == 62 then
+      let (folded, chomp, expInd) = parseBlockScalarHeader clean p
+      let scIndent =
+        if expInd > 0 then
+          parentIndent + expInd
+        else
+          findBlockScalarIndent st.lines (idx + 1) st.lineCount parentIndent
+      let (afterIdx, rawLines) = parseBlockScalarLines st.lines (idx + 1) st.lineCount scIndent (@mutableArray.new ())
+      let text = formatBlockScalar folded chomp rawLines
+      (afterIdx, if @str.len tag > 0 && tag != "!!str" then applyExplicitTag st.version tag text lineNo else YString text)
+    else if b == 91 || b == 123 then
+      let restFirst = @str.slice origLine p (@str.len origLine)
+      let joined =
+        if idx + 1 < st.lineCount then
+          restFirst ++ "\n" ++ joinRemainingLines st.lines (idx + 1) st.lineCount (@mutableBuffer.new ())
+        else restFirst
+      let (endPos, val) = parseFlowValue st joined 0 (@str.len joined) depth lineNo
+      let nlCount = countNewlinesBefore joined 0 endPos
+      let nextLineIdx = idx + 1 + nlCount
+      (nextLineIdx, val)
+    else if b == 34 then
+      let (endP, strVal) = parseDoubleQuoted clean p lineNo
+      let tail = skipSpaces clean endP n
+      if tail < n then
+        yamlErr UnexpectedChar lineNo (tail + 1) "unexpected trailing characters after double-quoted scalar"
+      else
+        let val = if @str.len tag > 0 && tag != "!!str" then applyExplicitTag st.version tag strVal lineNo else YString strVal
+        (idx + 1, val)
+    else if b == 39 then
+      let (endP, strVal) = parseSingleQuoted clean p lineNo
+      let tail = skipSpaces clean endP n
+      if tail < n then
+        yamlErr UnexpectedChar lineNo (tail + 1) "unexpected trailing characters after single-quoted scalar"
+      else
+        let val = if @str.len tag > 0 && tag != "!!str" then applyExplicitTag st.version tag strVal lineNo else YString strVal
+        (idx + 1, val)
+    else if b == 42 then
+      let endA = scanAnchorEnd clean (p + 1) n
+      if endA == p + 1 then
+        yamlErr InvalidAnchor lineNo (p + 1) "empty alias name"
+      else
+        let aliasName = @str.slice clean (p + 1) endA
+        let val = resolveAlias st aliasName lineNo (p + 1)
+        (idx + 1, val)
+    else
+      let raw = @str.trim (@str.slice clean p n)
+      let val =
+        if @str.len tag > 0 then
+          applyExplicitTag st.version tag raw lineNo
+        else
+          resolvePlain st.version raw
+      (idx + 1, val)
+
+fn parseBlockSeq :
+  YState -> Int -> Int -> Int -> MutableArray YamlValue -> (Int, YamlValue) ! [YamlError]
+fn parseBlockSeq st idx seqIndent depth acc =
+  if depth > st.opts.maxDepth then
+    yamlErr DepthLimitExceeded (idx + 1) (seqIndent + 1) "maximum YAML nesting depth exceeded"
+  else
+    let cur = nextContentLine st idx
+    if cur >= st.lineCount then
+      (cur, YSeq (@mutableArray.toArray acc))
+    else
+      let line = @array.get st.lines cur
+      let ind = countIndent line 0 (@str.len line)
+      if ind < seqIndent then
+        (cur, YSeq (@mutableArray.toArray acc))
+      else if ind > seqIndent then
+        yamlErr InvalidIndentation (cur + 1) (ind + 1) "unexpected indentation in block sequence"
+      else
+        let rest = @str.slice line ind (@str.len line)
+        if not (isSeqItemStart rest 0) then
+          (cur, YSeq (@mutableArray.toArray acc))
+        else
+          let afterDash = @str.slice rest 1 (@str.len rest)
+          let adLen = @str.len afterDash
+          let leadSpaces = skipSpaces afterDash 0 adLen
+          let itemIndent = ind + 1 + leadSpaces
+          let itemText = @str.slice afterDash leadSpaces adLen
+          let (nextIdx, itemVal) =
+            if @str.len itemText == 0 || isCommentOnlyLine itemText then
+              let _ = stripCommentRecord st itemText
+              let subIdx = nextContentLine st (cur + 1)
+              if subIdx >= st.lineCount then
+                (subIdx, YNull)
+              else
+                let subLine = @array.get st.lines subIdx
+                let subInd = countIndent subLine 0 (@str.len subLine)
+                if subInd > seqIndent then
+                  parseBlockNode st subIdx subInd (depth + 1)
+                else
+                  (subIdx, YNull)
+            else if isSeqItemStart itemText 0 then
+              -- Compact nested sequence: `- - item`
+              parseCompactNestedSeq st cur itemIndent itemText (depth + 1)
+            else
+              let cleanItem = stripCommentRecord st itemText
+              let colonIdx = findMappingColon cleanItem 0 (@str.len cleanItem) 0
+              if colonIdx >= 0 then
+                -- Compact mapping inside sequence: `- key: val`
+                let keyRaw = @str.slice cleanItem 0 colonIdx
+                let keyStr = parseKeyText keyRaw (cur + 1) (itemIndent + 1)
+                let valRest = @str.slice cleanItem (colonIdx + 1) (@str.len cleanItem)
+                let (afterFirst, firstVal) = parseInlineOrNested st valRest cur itemIndent (depth + 1) (cur + 1) (itemIndent + colonIdx + 2)
+                let entries = @mutableArray.new ()
+                let merges = @mutableArray.new ()
+                let _ =
+                  if keyStr == "<<" then
+                    @mutableArray.push merges firstVal
+                  else
+                    insertMapEntry st.opts.duplicateKeys entries keyStr firstVal (cur + 1)
+                let (afterMap, mapVal) = parseBlockMap st afterFirst itemIndent (depth + 1) entries merges
+                (afterMap, mapVal)
+              else
+                parseInlineOrNested st itemText cur seqIndent depth (cur + 1) (itemIndent + 1)
+          let _ = @mutableArray.push acc itemVal
+          parseBlockSeq st nextIdx seqIndent depth acc
+
+fn parseCompactNestedSeq : YState -> Int -> Int -> String -> Int -> (Int, YamlValue) ! [YamlError]
+fn parseCompactNestedSeq st cur itemIndent itemText depth =
+  let acc = @mutableArray.new ()
+  let innerAfterDash = @str.slice itemText 1 (@str.len itemText)
+  let ls = skipSpaces innerAfterDash 0 (@str.len innerAfterDash)
+  let innerText = @str.slice innerAfterDash ls (@str.len innerAfterDash)
+  let (nextIdx, innerVal) = parseInlineOrNested st innerText cur itemIndent depth (cur + 1) (itemIndent + 2 + ls)
+  let _ = @mutableArray.push acc innerVal
+  parseBlockSeq st nextIdx itemIndent depth acc
+
+fn parseBlockMap :
+  YState -> Int -> Int -> Int -> MutableArray (String, YamlValue) -> MutableArray YamlValue ->
+  (Int, YamlValue) ! [YamlError]
+fn parseBlockMap st idx mapIndent depth entries merges =
+  if depth > st.opts.maxDepth then
+    yamlErr DepthLimitExceeded (idx + 1) (mapIndent + 1) "maximum YAML nesting depth exceeded"
+  else
+    let cur = nextContentLine st idx
+    if cur >= st.lineCount then
+      (cur, finalizeMergedMap entries merges (cur + 1))
+    else
+      let line = @array.get st.lines cur
+      let ind = countIndent line 0 (@str.len line)
+      if ind < mapIndent then
+        (cur, finalizeMergedMap entries merges (cur + 1))
+      else if ind > mapIndent then
+        yamlErr InvalidIndentation (cur + 1) (ind + 1) "unexpected indentation in block mapping"
+      else
+        let rest = @str.slice line ind (@str.len line)
+        let colonIdx = findMappingColon rest 0 (@str.len rest) 0
+        if colonIdx < 0 then
+          yamlErr UnexpectedChar (cur + 1) (ind + 1) "expected ':' in block mapping"
+        else
+          let keyRaw = @str.slice rest 0 colonIdx
+          let keyStr = parseKeyText keyRaw (cur + 1) (ind + 1)
+          let valRest = @str.slice rest (colonIdx + 1) (@str.len rest)
+          let (nextIdx, val) = parseInlineOrNested st valRest cur mapIndent depth (cur + 1) (ind + colonIdx + 2)
+          let _ =
+            if keyStr == "<<" then
+              @mutableArray.push merges val
+            else
+              insertMapEntry st.opts.duplicateKeys entries keyStr val (cur + 1)
+          parseBlockMap st nextIdx mapIndent depth entries merges
+
+fn parseBlockNode : YState -> Int -> Int -> Int -> (Int, YamlValue) ! [YamlError]
+fn parseBlockNode st idx nodeIndent depth =
+  if depth > st.opts.maxDepth then
+    yamlErr DepthLimitExceeded (idx + 1) (nodeIndent + 1) "maximum YAML nesting depth exceeded"
+  else
+    let cur = nextContentLine st idx
+    if cur >= st.lineCount then
+      (cur, YNull)
+    else
+      let line = @array.get st.lines cur
+      let ind = countIndent line 0 (@str.len line)
+      let rest = @str.slice line ind (@str.len line)
+      if isSeqItemStart rest 0 then
+        parseBlockSeq st cur ind depth (@mutableArray.new ())
+      else
+        let colonIdx = findMappingColon rest 0 (@str.len rest) 0
+        if colonIdx >= 0 then
+          parseBlockMap st cur ind depth (@mutableArray.new ()) (@mutableArray.new ())
+        else
+          parseInlineOrNested st rest cur ind depth (cur + 1) (ind + 1)
+
+-- ---- Directives & Multi-Document Splitting ----
+
+fn parseYamlDirectiveVersion : String -> Int -> YamlVersion ! [YamlError]
+fn parseYamlDirectiveVersion line lineNo =
+  let trimmed = @str.trim line
+  let parts = @str.split trimmed " "
+  if @list.len parts < 2 then
+    yamlErr InvalidDirective lineNo 1 "malformed %YAML directive"
+  else
+    let verStr = @str.trim (@list.get parts 1)
+    if verStr == "1.0" then Yaml10
+    else if verStr == "1.1" then Yaml11
+    else if verStr == "1.2" then Yaml12
+    else yamlErr InvalidDirective lineNo 1 ("unsupported YAML version '" ++ verStr ++ "'")
+
+fn isDocMarker : String -> String -> Bool
+fn isDocMarker line marker =
+  if line == marker then true
+  else if @str.startsWith line marker && @str.len line > 3 then
+    let b = @str.byteAt line 3
+    isSpaceOrTab b
+  else false
+
+fn validateDocEndLine : String -> Int -> Unit ! [YamlError]
+fn validateDocEndLine line lineNo =
+  let n = @str.len line
+  let p = skipSpaces line 3 n
+  if p < n && @str.byteAt line p != 35 then
+    yamlErr InvalidDocumentMarker lineNo (p + 1) "unexpected trailing content after '...'"
+  else ()
+
+fn splitDocsLoop :
+  Array String -> Int -> Int -> YamlVersion -> YamlVersion ->
+  Bool -> Bool -> MutableArray String -> MutableArray String ->
+  Bool -> MutableArray RawDoc -> Array RawDoc ! [YamlError]
+fn splitDocsLoop lines i n defaultVer curVer expStart hasContent curLines curComments inDoc out =
+  if i >= n then
+    let _ =
+      if inDoc || hasContent || expStart then
+        @mutableArray.push out (RawDoc {
+          version = curVer,
+          explicitStart = expStart,
+          explicitEnd = false,
+          lines = @mutableArray.toArray curLines,
+          startLine = 1,
+          comments = @mutableArray.toArray curComments
+        })
+      else ()
+    @mutableArray.toArray out
+  else
+    let line = @array.get lines i
+    let lineNo = i + 1
+    if not inDoc && not hasContent && @str.startsWith (@str.trim line) "%YAML" then
+      let v = parseYamlDirectiveVersion line lineNo
+      splitDocsLoop lines (i + 1) n defaultVer v expStart hasContent curLines curComments inDoc out
+    else if not inDoc && not hasContent && @str.startsWith (@str.trim line) "%TAG" then
+      splitDocsLoop lines (i + 1) n defaultVer curVer expStart hasContent curLines curComments inDoc out
+    else if isDocMarker line "---" then
+      let _ =
+        if inDoc || hasContent || expStart then
+          @mutableArray.push out (RawDoc {
+            version = curVer,
+            explicitStart = expStart,
+            explicitEnd = false,
+            lines = @mutableArray.toArray curLines,
+            startLine = 1,
+            comments = @mutableArray.toArray curComments
+          })
+        else ()
+      let nextLines = @mutableArray.new ()
+      let nextComments = @mutableArray.new ()
+      let afterMarker = @str.trim (@str.slice line 3 (@str.len line))
+      let hasTail = @str.len afterMarker > 0 && not (@str.startsWith afterMarker "#")
+      let _ =
+        if hasTail then
+          @mutableArray.push nextLines afterMarker
+        else if @str.startsWith afterMarker "#" then
+          @mutableArray.push nextComments (@str.trim (@str.slice afterMarker 1 (@str.len afterMarker)))
+        else ()
+      splitDocsLoop lines (i + 1) n defaultVer curVer true hasTail nextLines nextComments true out
+    else if isDocMarker line "..." then
+      let _ = validateDocEndLine line lineNo
+      let _ =
+        if inDoc || hasContent || expStart then
+          @mutableArray.push out (RawDoc {
+            version = curVer,
+            explicitStart = expStart,
+            explicitEnd = true,
+            lines = @mutableArray.toArray curLines,
+            startLine = 1,
+            comments = @mutableArray.toArray curComments
+          })
+        else ()
+      splitDocsLoop lines (i + 1) n defaultVer defaultVer false false (@mutableArray.new ()) (@mutableArray.new ()) false out
+    else
+      let _ = @mutableArray.push curLines line
+      let nowContent = hasContent || (not (isBlankLine line) && not (isCommentOnlyLine line))
+      splitDocsLoop lines (i + 1) n defaultVer curVer expStart nowContent curLines curComments (inDoc || nowContent) out
+
+fn parseRawDoc : YamlOptions -> RawDoc -> YamlDocument ! [YamlError]
+fn parseRawDoc opts raw =
+  let comments = @mutableArray.fromArray raw.comments
+  let st = YState {
+    lines = raw.lines,
+    lineCount = @array.len raw.lines,
+    opts = opts,
+    anchors = @mutableMap.new (),
+    defining = @mutableSet.new (),
+    expansionsRef = @ref.new 0,
+    version = raw.version,
+    comments = comments
+  }
+  let (_, rootVal) = parseBlockNode st 0 0 0
+  YamlDocument {
+    version = raw.version,
+    root = rootVal,
+    explicitStart = raw.explicitStart,
+    explicitEnd = raw.explicitEnd,
+    comments = @mutableArray.toArray comments
+  }
+
+fn splitInputDocs : YamlOptions -> String -> Array RawDoc ! [YamlError]
+fn splitInputDocs opts input =
+  let norm = normalizeNewlines input
+  let rawLines = @array.fromList (@str.split norm "\n")
+  splitDocsLoop rawLines 0 (@array.len rawLines) opts.version opts.version false false (@mutableArray.new ()) (@mutableArray.new ()) false (@mutableArray.new ())
+
+-- ---- Public Parser API ----
+
+pub fn declaredVersion : String -> @option.Option YamlVersion ! [YamlError]
+pub fn declaredVersion input =
+  let norm = normalizeNewlines input
+  let lines = @str.split norm "\n"
+  findDeclaredVersionLoop lines 0 (@list.len lines)
+
+fn findDeclaredVersionLoop : List String -> Int -> Int -> @option.Option YamlVersion ! [YamlError]
+fn findDeclaredVersionLoop lines i n =
+  if i >= n then @option.None
+  else
+    let line = @str.trim (@list.get lines i)
+    if @str.len line == 0 || @str.startsWith line "#" then
+      findDeclaredVersionLoop lines (i + 1) n
+    else if @str.startsWith line "%YAML" then
+      @option.Some (parseYamlDirectiveVersion line (i + 1))
+    else if @str.startsWith line "%TAG" then
+      findDeclaredVersionLoop lines (i + 1) n
+    else
+      @option.None
+
+pub fn parseDocumentsWith : YamlOptions -> String -> Array YamlDocument ! [YamlError]
+pub fn parseDocumentsWith opts input =
+  let rawDocs = splitInputDocs opts input
+  parseRawDocsLoop opts rawDocs 0 (@array.len rawDocs) (@mutableArray.new ())
+
+fn parseRawDocsLoop : YamlOptions -> Array RawDoc -> Int -> Int -> MutableArray YamlDocument -> Array YamlDocument ! [YamlError]
+fn parseRawDocsLoop opts rawDocs i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let doc = parseRawDoc opts (@array.get rawDocs i)
+    let _ = @mutableArray.push out doc
+    parseRawDocsLoop opts rawDocs (i + 1) n out
+
+pub fn parseDocuments : String -> Array YamlDocument ! [YamlError]
+pub fn parseDocuments input = parseDocumentsWith (defaultOptions ()) input
+
+pub fn parseDocumentWith : YamlOptions -> String -> YamlDocument ! [YamlError]
+pub fn parseDocumentWith opts input =
+  let docs = parseDocumentsWith opts input
+  if @array.len docs == 0 then
+    YamlDocument {
+      version = opts.version,
+      root = YNull,
+      explicitStart = false,
+      explicitEnd = false,
+      comments = @array.empty ()
+    }
+  else
+    @array.get docs 0
+
+pub fn parseDocument : String -> YamlDocument ! [YamlError]
+pub fn parseDocument input = parseDocumentWith (defaultOptions ()) input
+
+pub fn parseAllWith : YamlOptions -> String -> Array YamlValue ! [YamlError]
+pub fn parseAllWith opts input =
+  let docs = parseDocumentsWith opts input
+  extractRoots docs 0 (@array.len docs) (@mutableArray.new ())
+
+fn extractRoots : Array YamlDocument -> Int -> Int -> MutableArray YamlValue -> Array YamlValue
+fn extractRoots docs i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let d = @array.get docs i
+    let _ = @mutableArray.push out d.root
+    extractRoots docs (i + 1) n out
+
+pub fn parseAll : String -> Array YamlValue ! [YamlError]
+pub fn parseAll input = parseAllWith (defaultOptions ()) input
+
+pub fn parseWith : YamlOptions -> String -> YamlValue ! [YamlError]
+pub fn parseWith opts input =
+  let doc = parseDocumentWith opts input
+  doc.root
+
+pub fn parse : String -> YamlValue ! [YamlError]
+pub fn parse input = parseWith (defaultOptions ()) input

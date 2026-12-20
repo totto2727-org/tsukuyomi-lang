@@ -1,0 +1,392 @@
+-- RFC 2045/7231 Media Type parser/formatter, RFC 6266/5987 Content-Disposition, and extension lookup (@mime)
+
+fn mimeErr : MimeErrorKind -> Int -> String -> a ! [MimeError]
+fn mimeErr kind offset msg =
+  raise (MimeError { kind = kind, offset = offset, message = msg })
+
+fn mimeToLowerByte : Int -> Int
+fn mimeToLowerByte b = if b >= 65 && b <= 90 then b + 32 else b
+
+fn mimeLowerLoop : String -> Int -> Int -> MutableBuffer -> String
+fn mimeLowerLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushByte buf (mimeToLowerByte (@str.byteAt s i))
+    mimeLowerLoop s (i + 1) n buf
+
+fn mimeLower : String -> String
+fn mimeLower s = mimeLowerLoop s 0 (@str.len s) (@mutableBuffer.new ())
+
+fn isTokenByte : Int -> Bool
+fn isTokenByte b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+  b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 ||
+  b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 ||
+  b == 96 || b == 124 || b == 126
+
+fn isValidToken : String -> Bool
+fn isValidToken s =
+  let n = @str.len s
+  if n == 0 then false else allTokenBytes s 0 n
+
+fn allTokenBytes : String -> Int -> Int -> Bool
+fn allTokenBytes s i n =
+  if i >= n then true
+  else if isTokenByte (@str.byteAt s i) then allTokenBytes s (i + 1) n
+  else false
+
+fn isWsByte : Int -> Bool
+fn isWsByte b = b == 32 || b == 9
+
+fn skipOws : String -> Int -> Int -> Int
+fn skipOws s i n =
+  if i < n && isWsByte (@str.byteAt s i) then skipOws s (i + 1) n else i
+
+fn findMimeByte : String -> Int -> Int -> Int -> Int
+fn findMimeByte s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else findMimeByte s target (i + 1) n
+
+fn mimeHexVal : Int -> Int
+fn mimeHexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else -1
+
+fn stripCrLf : String -> String
+fn stripCrLf s =
+  let buf = @mutableBuffer.new ()
+  let _ = stripCrLfLoop s 0 (@str.len s) buf
+  @mutableBuffer.toString buf
+
+fn stripCrLfLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn stripCrLfLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ = if b != 13 && b != 10 then @mutableBuffer.pushByte buf b else ()
+    stripCrLfLoop s (i + 1) n buf
+
+-- ---- Quoted String & Parameters ----
+
+fn parseQuotedParamVal : String -> Int -> Int -> MutableBuffer -> (Int, String) ! [MimeError]
+fn parseQuotedParamVal s pos n buf =
+  if pos >= n then
+    mimeErr InvalidParameter pos "unterminated quoted parameter value"
+  else
+    let b = @str.byteAt s pos
+    if b == 34 then
+      (pos + 1, @mutableBuffer.toString buf)
+    else if b == 92 then
+      if pos + 1 >= n then
+        mimeErr InvalidParameter pos "unterminated escape in quoted parameter value"
+      else
+        let _ = @mutableBuffer.pushByte buf (@str.byteAt s (pos + 1))
+        parseQuotedParamVal s (pos + 2) n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      parseQuotedParamVal s (pos + 1) n buf
+
+fn parseParamsLoop : String -> Int -> Int -> MutableArray MimeParam -> Array MimeParam ! [MimeError]
+fn parseParamsLoop s pos n out =
+  let p = skipOws s pos n
+  if p >= n then
+    @mutableArray.toArray out
+  else if @str.byteAt s p != 59 then
+    mimeErr InvalidParameter p "expected ';' before parameter"
+  else
+    let p1 = skipOws s (p + 1) n
+    if p1 >= n then
+      @mutableArray.toArray out
+    else
+      let eq = findMimeByte s 61 p1 n
+      let semi = findMimeByte s 59 p1 n
+      if eq < 0 || (semi >= 0 && semi < eq) then
+        mimeErr InvalidParameter p1 "expected 'name=value' parameter"
+      else
+        let rawName = @str.trim (@str.slice s p1 eq)
+        let pName = mimeLower rawName
+        if not (isValidToken pName) then
+          mimeErr InvalidParameter p1 ("invalid parameter name '" ++ rawName ++ "'")
+        else
+          let pv = skipOws s (eq + 1) n
+          if pv >= n then
+            mimeErr InvalidParameter pv ("missing value for parameter '" ++ pName ++ "'")
+          else
+            let (afterVal, pVal) =
+              if @str.byteAt s pv == 34 then
+                parseQuotedParamVal s (pv + 1) n (@mutableBuffer.new ())
+              else
+                let nextSemi = findMimeByte s 59 pv n
+                let endIdx = if nextSemi < 0 then n else nextSemi
+                let rawV = @str.trim (@str.slice s pv endIdx)
+                if @str.len rawV == 0 then
+                  mimeErr InvalidParameter pv ("empty value for parameter '" ++ pName ++ "'")
+                else
+                  (endIdx, rawV)
+            let _ = @mutableArray.push out (MimeParam { name = pName, value = pVal })
+            parseParamsLoop s afterVal n out
+
+fn needsQuotedParam : String -> Bool
+fn needsQuotedParam v =
+  let n = @str.len v
+  if n == 0 then true else not (allTokenBytes v 0 n)
+
+fn pushFormattedParamVal : MutableBuffer -> String -> Unit
+fn pushFormattedParamVal buf v =
+  if needsQuotedParam v then
+    let _ = @mutableBuffer.pushByte buf 34
+    let _ = pushQuotedEscaped buf v 0 (@str.len v)
+    @mutableBuffer.pushByte buf 34
+  else
+    @mutableBuffer.pushStr buf v
+
+fn pushQuotedEscaped : MutableBuffer -> String -> Int -> Int -> Unit
+fn pushQuotedEscaped buf s i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 34 || b == 92 then
+        let _ = @mutableBuffer.pushByte buf 92
+        @mutableBuffer.pushByte buf b
+      else
+        @mutableBuffer.pushByte buf b
+    pushQuotedEscaped buf s (i + 1) n
+
+fn formatParamsInto : MutableBuffer -> Array MimeParam -> Int -> Int -> Unit
+fn formatParamsInto buf params i n =
+  if i >= n then ()
+  else
+    let p = @array.get params i
+    let _ = @mutableBuffer.pushStr buf "; "
+    let _ = @mutableBuffer.pushStr buf (mimeLower p.name)
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = pushFormattedParamVal buf (stripCrLf p.value)
+    formatParamsInto buf params (i + 1) n
+
+fn findMimeParamLoop : Array MimeParam -> String -> Int -> Int -> @option.Option String
+fn findMimeParamLoop params target i n =
+  if i >= n then @option.None
+  else
+    let p = @array.get params i
+    if mimeLower p.name == target then @option.Some p.value
+    else findMimeParamLoop params target (i + 1) n
+
+fn replaceOrAppendParam : Array MimeParam -> String -> String -> Int -> Int -> Bool -> MutableArray MimeParam -> Array MimeParam
+fn replaceOrAppendParam params name value i n replaced out =
+  if i >= n then
+    let _ = if not replaced then @mutableArray.push out (MimeParam { name = name, value = value }) else ()
+    @mutableArray.toArray out
+  else
+    let p = @array.get params i
+    if mimeLower p.name == name then
+      let _ = @mutableArray.push out (MimeParam { name = name, value = value })
+      replaceOrAppendParam params name value (i + 1) n true out
+    else
+      let _ = @mutableArray.push out p
+      replaceOrAppendParam params name value (i + 1) n replaced out
+
+fn filterParamOut : Array MimeParam -> String -> Int -> Int -> MutableArray MimeParam -> Array MimeParam
+fn filterParamOut params name i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let p = @array.get params i
+    let _ = if mimeLower p.name != name then @mutableArray.push out p else ()
+    filterParamOut params name (i + 1) n out
+
+-- ---- Media Type API ----
+
+pub fn parseMediaType : String -> MediaType ! [MimeError]
+pub fn parseMediaType raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then
+    mimeErr InvalidMediaType 0 "empty media type"
+  else
+    let semi = findMimeByte s 59 0 n
+    let essenceEnd = if semi < 0 then n else semi
+    let essenceStr = @str.trim (@str.slice s 0 essenceEnd)
+    let slash = findMimeByte essenceStr 47 0 (@str.len essenceStr)
+    if slash <= 0 || slash >= @str.len essenceStr - 1 then
+      mimeErr InvalidMediaType 0 ("invalid media type essence '" ++ essenceStr ++ "'")
+    else
+      let mainT = mimeLower (@str.trim (@str.slice essenceStr 0 slash))
+      let subT = mimeLower (@str.trim (@str.slice essenceStr (slash + 1) (@str.len essenceStr)))
+      if not (isValidToken mainT) || not (isValidToken subT) then
+        mimeErr InvalidMediaType 0 ("invalid media type tokens in '" ++ essenceStr ++ "'")
+      else
+        let params =
+          if semi < 0 then @array.empty ()
+          else parseParamsLoop s semi n (@mutableArray.new ())
+        MediaType { mainType = mainT, subType = subT, params = params }
+
+pub fn essence : MediaType -> String
+pub fn essence mt = mt.mainType ++ "/" ++ mt.subType
+
+pub fn formatMediaType : MediaType -> String
+pub fn formatMediaType mt =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (mimeLower mt.mainType)
+  let _ = @mutableBuffer.pushByte buf 47
+  let _ = @mutableBuffer.pushStr buf (mimeLower mt.subType)
+  let _ = formatParamsInto buf mt.params 0 (@array.len mt.params)
+  @mutableBuffer.toString buf
+
+pub fn getParam : MediaType -> String -> @option.Option String
+pub fn getParam mt name =
+  findMimeParamLoop mt.params (mimeLower name) 0 (@array.len mt.params)
+
+pub fn withParam : MediaType -> String -> String -> MediaType
+pub fn withParam mt name value =
+  let k = mimeLower name
+  MediaType {
+    mainType = mt.mainType,
+    subType = mt.subType,
+    params = replaceOrAppendParam mt.params k value 0 (@array.len mt.params) false (@mutableArray.new ())
+  }
+
+pub fn removeParam : MediaType -> String -> MediaType
+pub fn removeParam mt name =
+  let k = mimeLower name
+  MediaType {
+    mainType = mt.mainType,
+    subType = mt.subType,
+    params = filterParamOut mt.params k 0 (@array.len mt.params) (@mutableArray.new ())
+  }
+
+-- ---- RFC 5987 Percent-Decoding & Content-Disposition API ----
+
+fn percentDecodeLoop : String -> Int -> Int -> MutableBuffer -> String
+fn percentDecodeLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    if b == 37 && i + 2 < n then
+      let hi = mimeHexVal (@str.byteAt s (i + 1))
+      let lo = mimeHexVal (@str.byteAt s (i + 2))
+      if hi >= 0 && lo >= 0 then
+        let _ = @mutableBuffer.pushByte buf (hi * 16 + lo)
+        percentDecodeLoop s (i + 3) n buf
+      else
+        let _ = @mutableBuffer.pushByte buf b
+        percentDecodeLoop s (i + 1) n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      percentDecodeLoop s (i + 1) n buf
+
+fn decodeExtValue : String -> @option.Option String
+fn decodeExtValue raw =
+  let q1 = findMimeByte raw 39 0 (@str.len raw)
+  if q1 < 0 then @option.None
+  else
+    let q2 = findMimeByte raw 39 (q1 + 1) (@str.len raw)
+    if q2 < 0 then @option.None
+    else
+      let encoded = @str.slice raw (q2 + 1) (@str.len raw)
+      @option.Some (percentDecodeLoop encoded 0 (@str.len encoded) (@mutableBuffer.new ()))
+
+pub fn parseDisposition : String -> Disposition ! [MimeError]
+pub fn parseDisposition raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n == 0 then
+    mimeErr InvalidDisposition 0 "empty Content-Disposition header"
+  else
+    let semi = findMimeByte s 59 0 n
+    let kindEnd = if semi < 0 then n else semi
+    let dispKind = mimeLower (@str.trim (@str.slice s 0 kindEnd))
+    if not (isValidToken dispKind) then
+      mimeErr InvalidDisposition 0 ("invalid disposition type '" ++ dispKind ++ "'")
+    else
+      let params =
+        if semi < 0 then @array.empty ()
+        else parseParamsLoop s semi n (@mutableArray.new ())
+      Disposition { dispKind = dispKind, params = params }
+
+pub fn formatDisposition : Disposition -> String
+pub fn formatDisposition disp =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (mimeLower disp.dispKind)
+  let _ = formatParamsInto buf disp.params 0 (@array.len disp.params)
+  @mutableBuffer.toString buf
+
+pub fn dispositionParam : Disposition -> String -> @option.Option String
+pub fn dispositionParam disp name =
+  findMimeParamLoop disp.params (mimeLower name) 0 (@array.len disp.params)
+
+pub fn dispositionName : Disposition -> @option.Option String
+pub fn dispositionName disp =
+  dispositionParam disp "name"
+
+-- RFC 5987 `filename*` takes precedence over `filename`.
+pub fn dispositionFilename : Disposition -> @option.Option String
+pub fn dispositionFilename disp =
+  match dispositionParam disp "filename*" with
+    | @option.Some extRaw ->
+      match decodeExtValue extRaw with
+        | @option.Some decoded -> @option.Some decoded
+        | @option.None -> dispositionParam disp "filename"
+    | @option.None -> dispositionParam disp "filename"
+
+pub fn formatAttachment : String -> Bool -> String
+pub fn formatAttachment filename inlineMode =
+  let kind = if inlineMode then "inline" else "attachment"
+  let safeName = stripCrLf filename
+  formatDisposition (Disposition {
+    dispKind = kind,
+    params = @array.fromList [MimeParam { name = "filename", value = safeName }]
+  })
+
+pub fn formatFormDataDisposition : String -> @option.Option String -> String
+pub fn formatFormDataDisposition fieldName filenameOpt =
+  let safeField = stripCrLf fieldName
+  let params =
+    match filenameOpt with
+      | @option.None -> @array.fromList [MimeParam { name = "name", value = safeField }]
+      | @option.Some fnStr ->
+        @array.fromList [
+          MimeParam { name = "name", value = safeField },
+          MimeParam { name = "filename", value = stripCrLf fnStr }
+        ]
+  formatDisposition (Disposition { dispKind = "form-data", params = params })
+
+-- ---- Extension Guess Helper ----
+
+fn findLastDot : String -> Int -> Int
+fn findLastDot s i =
+  if i < 0 then -1
+  else
+    let b = @str.byteAt s i
+    if b == 46 then i
+    else if b == 47 || b == 92 then -1
+    else findLastDot s (i - 1)
+
+pub fn guessTypeByExtension : String -> @option.Option String
+pub fn guessTypeByExtension path =
+  let dot = findLastDot path (@str.len path - 1)
+  let rawExt =
+    if dot >= 0 && dot + 1 < @str.len path then
+      @str.slice path (dot + 1) (@str.len path)
+    else path
+  let ext = mimeLower rawExt
+  if ext == "html" || ext == "htm" then @option.Some "text/html; charset=utf-8"
+  else if ext == "css" then @option.Some "text/css; charset=utf-8"
+  else if ext == "js" || ext == "mjs" then @option.Some "text/javascript; charset=utf-8"
+  else if ext == "json" then @option.Some "application/json"
+  else if ext == "xml" then @option.Some "application/xml"
+  else if ext == "svg" then @option.Some "image/svg+xml"
+  else if ext == "png" then @option.Some "image/png"
+  else if ext == "jpg" || ext == "jpeg" then @option.Some "image/jpeg"
+  else if ext == "gif" then @option.Some "image/gif"
+  else if ext == "webp" then @option.Some "image/webp"
+  else if ext == "pdf" then @option.Some "application/pdf"
+  else if ext == "txt" then @option.Some "text/plain; charset=utf-8"
+  else if ext == "md" || ext == "markdown" then @option.Some "text/markdown; charset=utf-8"
+  else if ext == "yaml" || ext == "yml" then @option.Some "application/yaml"
+  else if ext == "wasm" then @option.Some "application/wasm"
+  else if ext == "zip" then @option.Some "application/zip"
+  else if ext == "csv" then @option.Some "text/csv; charset=utf-8"
+  else @option.None
