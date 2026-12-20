@@ -1,0 +1,245 @@
+-- Blackbox conformance replay tests for real @cache, @pool, @pubsub,
+-- bounded @queue backpressure, @duration, @datetime, and @config packages.
+
+test "cache coalesces concurrent loads, skips caching Err, expires TTL, and evicts LRU" =
+  -- Coalescing + Err non-caching
+  let failCalls = @ref.new 0
+  let shouldFail = @ref.new 1
+  let cErr =
+    @cache.make 2 (@duration.millis 5000) (\k ->
+      let _ = @ref.inc failCalls
+      let _ = @clock.sleepMs 25
+      if @ref.get shouldFail != 0 then Err "transient" else Ok (k ++ ":ok"))
+  let fetch = \_ ->
+    match @cache.get cErr "k" with
+      | Ok v -> "ok:" ++ v
+      | Err e -> "err:" ++ e
+  let rErr = @fiber.all [\() -> fetch 1, \() -> fetch 2, \() -> fetch 3]
+  let _ = @test.assertEq rErr ["err:transient", "err:transient", "err:transient"]
+  let _ = @test.assertEq (@ref.get failCalls) 1
+  let _ = @test.assertEq (@cache.size cErr) 0
+  let _ = @ref.set shouldFail 0
+  let _ = @test.assertEq (fetch 4) "ok:k:ok"
+  let _ = @test.assertEq (@ref.get failCalls) 2
+  let _ = @cache.invalidateAll cErr
+
+  -- TTL expiration
+  let ttlCalls = @ref.new 0
+  let cTtl =
+    @cache.make 2 (@duration.millis 40) (\_ ->
+      let n = @ref.inc ttlCalls
+      if n < 0 then Err "never" else Ok n)
+  let t1 =
+    match @cache.get cTtl "a" with
+      | Ok v -> v
+      | Err _ -> -1
+  let t2 =
+    match @cache.get cTtl "a" with
+      | Ok v -> v
+      | Err _ -> -1
+  let _ = @test.assertEq t1 1
+  let _ = @test.assertEq t2 1
+  let _ = @clock.sleepMs 65
+  let t3 =
+    match @cache.get cTtl "a" with
+      | Ok v -> v
+      | Err _ -> -1
+  let _ = @test.assertEq t3 2
+  let _ = @cache.invalidateAll cTtl
+
+  -- Bounded LRU eviction (cap = 2): warm A, insert C -> B evicted, A retained
+  let lruCalls = @ref.new 0
+  let cLru =
+    @cache.make 2 (@duration.millis 5000) (\k ->
+      let _ = @ref.inc lruCalls
+      if k == "" then Err "empty" else Ok k)
+  let _ =
+    match @cache.get cLru "a" with
+      | Ok _ -> ()
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @cache.get cLru "b" with
+      | Ok _ -> ()
+      | Err _ -> @test.assertTrue false
+  let _ =
+    match @cache.get cLru "a" with
+      | Ok _ -> ()
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertEq (@ref.get lruCalls) 2
+  let _ =
+    match @cache.get cLru "c" with
+      | Ok _ -> ()
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertTrue (@cache.size cLru <= 2)
+  let _ = @test.assertEq (@ref.get lruCalls) 3
+  let _ =
+    match @cache.get cLru "a" with
+      | Ok _ -> ()
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertEq (@ref.get lruCalls) 3
+  let _ =
+    match @cache.get cLru "b" with
+      | Ok _ -> ()
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertEq (@ref.get lruCalls) 4
+  @cache.invalidateAll cLru
+
+test "pool conserves permits across Ok, Err, Cancel, concurrent contention, and idempotent shutdown" =
+  let nextId = @ref.new 0
+  let mu = @semaphore.make 1
+  let active = @ref.new 0
+  let peak = @ref.new 0
+  let destroyed = @ref.new 0
+  let _ =
+    @pool.scoped 2
+      (\() -> @ref.inc nextId)
+      (\_ ->
+        let _ = @ref.inc destroyed
+        ())
+      (\p ->
+        -- Concurrent bound (cap = 2 across 4 fibers)
+        let work = \_ ->
+          @pool.withResource p (\id ->
+            let _ = @semaphore.withPermits mu 1 (\() ->
+              let cur = @ref.inc active
+              if cur > @ref.get peak then @ref.set peak cur else ())
+            let _ = @clock.sleepMs 20
+            let _ = @semaphore.withPermits mu 1 (\() -> @ref.set active (@ref.get active - 1))
+            id)
+        let rs = @fiber.all [\() -> work 1, \() -> work 2, \() -> work 3, \() -> work 4]
+        let _ = @test.assertEq (@list.len rs) 4
+        let _ = @test.assertTrue (@ref.get peak <= 2)
+        let _ = @test.assertEq (@ref.get active) 0
+        -- Release on raised error restores permit
+        let caughtErr =
+          (
+            let _ = @pool.withResource p (\_ ->
+              let _ = raise (IoError { message = "boom" })
+              0)
+            false
+          )
+            |> catch
+              | IoError { message = _ } -> true
+        let _ = @test.assertTrue caughtErr
+        -- Release on timeout cancellation restores permit
+        let timedOut =
+          (
+            let _ = @pool.withResource p (\_ ->
+              let _ = @clock.sleepMs 200
+              0)
+            "ok"
+          )
+            |> Effect.timeout 25
+            |> catch
+              | TimeoutError { message = _ } -> "timeout"
+        let _ = @test.assertEq timedOut "timeout"
+        -- Both permits must still be acquirable concurrently after Err & Cancel
+        let (pLeft, pRight) =
+          @fiber.zip
+            (\() -> @pool.withResource p (\id ->
+              let _ = @clock.sleepMs 20
+              id))
+            (\() -> @pool.withResource p (\id ->
+              let _ = @clock.sleepMs 20
+              id))
+        let _ = @test.assertTrue (pLeft >= 1 && pRight >= 1)
+        let _ = @test.assertEq (@pool.idleCount p) (@pool.createdCount p)
+        -- Shutdown is idempotent
+        let _ = @pool.shutdown p
+        let _ = @pool.shutdown p
+        @test.assertEq (@pool.createdCount p) 0)
+  @test.assertEq (@ref.get destroyed) (@ref.get nextId)
+
+test "pubsub broadcasts in order, unsubscribes on exit/cancel, and bounded queue enforces backpressure" =
+  let ps = @pubsub.make ()
+  let ready = @deferred.make ()
+  let (gotMsgs, gotDelivered) =
+    @fiber.zip
+      (\() ->
+        @pubsub.subscribe ps (\q ->
+          let _ = @deferred.succeed ready ()
+          let a = @queue.take q
+          let b = @queue.take q
+          [a, b]))
+      (\() ->
+        let _ = @deferred.await ready
+        @pubsub.publishAll ps (@array.fromList [11, 22]))
+  let _ = @test.assertEq gotMsgs [11, 22]
+  let _ = @test.assertEq gotDelivered 2
+  let _ = @test.assertEq (@pubsub.subscriberCount ps) 0
+  -- Cancellation unsubscribes cleanly
+  let cancelOutcome =
+    (
+      let _ = @pubsub.subscribe ps (\q -> @queue.take q)
+      "ok"
+    )
+      |> Effect.timeout 25
+      |> catch
+        | TimeoutError { message = _ } -> "timeout"
+  let _ = @test.assertEq cancelOutcome "timeout"
+  let _ = @test.assertEq (@pubsub.subscriberCount ps) 0
+  -- Bounded queue backpressure (cap = 2): 3rd offer blocks until consumer takes
+  let bq : Queue Int = @queue.bounded 2
+  let _ = @queue.offer bq 1
+  let _ = @queue.offer bq 2
+  let _ = @test.assertEq (@queue.size bq) 2
+  let offered3 = @ref.new 0
+  let (qSizeAfterOffer, drained) =
+    @fiber.zip
+      (\() ->
+        let _ = @queue.offer bq 3
+        let _ = @ref.set offered3 1
+        @queue.size bq)
+      (\() ->
+        let _ = @clock.sleepMs 30
+        let _ = @test.assertEq (@ref.get offered3) 0
+        let _ = @test.assertTrue (@queue.size bq <= 2)
+        let v1 = @queue.take bq
+        let v2 = @queue.take bq
+        let v3 = @queue.take bq
+        [v1, v2, v3])
+  let _ = @test.assertEq (@ref.get offered3) 1
+  let _ = @test.assertTrue (qSizeAfterOffer <= 2)
+  @test.assertEq drained [1, 2, 3]
+
+test "duration, datetime, and config enforce normalization, ISO-8601 validity, and strict Missing/Invalid errors" =
+  let d = @duration.add (@duration.millis 1) (@duration.nanos 2500000)
+  let _ = @test.assertEq (@duration.toMillis d) 3
+  let _ = @test.assertEq (@duration.toNanos d) 3500000
+  let dt =
+    match @datetime.parseIso8601 "2024-02-29T12:00:00.250Z" with
+      | Ok v -> v
+      | Err _ -> @datetime.fromEpochMillis 0
+  let _ = @test.assertEq (@datetime.toIso8601 dt) "2024-02-29T12:00:00.250Z"
+  let shifted = @datetime.addDuration dt (@duration.seconds 30)
+  let _ = @test.assertEq (@duration.toMillis (@datetime.diffDuration shifted dt)) 30000
+  let badLeap =
+    match @datetime.parseIso8601 "2023-02-29T00:00:00Z" with
+      | Ok _ -> false
+      | Err _ -> true
+  let _ = @test.assertTrue badLeap
+  let entries = @map.fromList [("PORT", "8080"), ("DEBUG", "false"), ("BAD_INT", "abc")]
+  let (cfgPort, cfgDebug, cfgOptMissing, cfgDefMissing) =
+    @config.withMap entries (\() ->
+      let p = @config.load (@config.int "PORT")
+      let dbg = @config.load (@config.bool "DEBUG")
+      let optMissing = @config.load (@config.optional (@config.string "ABSENT"))
+      let defMissing = @config.load (@config.withDefault 42 (@config.int "ABSENT"))
+      (p, dbg, @option.isNone optMissing, defMissing))
+      |> catch
+        | @config.ConfigError { kind = _, key = _, message = _ } -> (-1, true, false, -1)
+  let _ = @test.assertEq cfgPort 8080
+  let _ = @test.assertEq cfgDebug false
+  let _ = @test.assertTrue cfgOptMissing
+  let _ = @test.assertEq cfgDefMissing 42
+  -- Invalid value is NOT swallowed by withDefault
+  let invalidKind =
+    @config.withMap entries (\() ->
+      let _ = @config.load (@config.withDefault 99 (@config.int "BAD_INT"))
+      "ok")
+      |> catch
+        | @config.ConfigError { kind, key = _, message = _ } ->
+          match kind with
+            | @config.Missing -> "missing"
+            | @config.Invalid -> "invalid"
+  @test.assertEq invalidKind "invalid"
