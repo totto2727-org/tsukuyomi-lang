@@ -18,6 +18,8 @@ Recorded on `2026-12-20`.
 | `totto2727-org/unkernel-nixos` | https://github.com/totto2727-org/unkernel-nixos | `main` (2026-12-20) | `9eb1031eaa63d7d0f6f1a941aa6dd38fe99af7f6` | Reference check at design time |
 | `unkernel-rs` (crates.io) | https://crates.io/crates/unkernel-rs | `0.12.0` | SHA-256 `4b8ff2b3e84a4e64701d0613cbfaaa3054b401bd2dbcfe92d8a2beac692b7254` | Planned `crates/tky-unkernel-bridge` dependency |
 | `moonbitlang/core` | https://github.com/moonbitlang/core | `main` (2026-12-20) | `8b563c62242c4355d387a5471dd5adb74ddabc2e` | Module/package model, collection & stdlib compatibility reference |
+| `totto2727-org/oxlint-docs` | https://github.com/totto2727-org/oxlint-docs | `main` (2026-12-20) | `8a6a3e61bc55306d975ca5c793a9629c62a12fb5` | Alchemy + Effect Cloudflare Worker pattern for versioned `.wasm` distribution |
+| `totto2727-org/infra` | https://github.com/totto2727-org/infra | `main` (2026-12-20) | `b9df75e518af3dd789dcf63f4064ddeca2828882` | GitHub & Cloudflare infrastructure conventions |
 
 ## Local Toolchains Observed at Reference Time
 
