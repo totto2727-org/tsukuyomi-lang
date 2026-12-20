@@ -156,6 +156,7 @@ pub(crate) fn emit_retain_obj_inline(
     let not_null = builder.ins().icmp_imm_s(IntCC::NotEqual, obj, 0);
     let check_blk = builder.create_block();
     let local_blk = builder.create_block();
+    let non_local_blk = builder.create_block();
     let shared_blk = builder.create_block();
     let cont_blk = builder.create_block();
     builder.ins().brif(not_null, check_blk, &[], cont_blk, &[]);
@@ -168,7 +169,7 @@ pub(crate) fn emit_retain_obj_inline(
     let is_local = builder.ins().icmp_imm_s(IntCC::Equal, shared, 0);
     builder
         .ins()
-        .brif(is_local, local_blk, &[], shared_blk, &[]);
+        .brif(is_local, local_blk, &[], non_local_blk, &[]);
 
     builder.switch_to_block(local_blk);
     builder.seal_block(local_blk);
@@ -178,6 +179,13 @@ pub(crate) fn emit_retain_obj_inline(
     let next = builder.ins().iadd_imm_s(rc, 1);
     builder.ins().store(MachMemFlags::trusted(), next, obj, 0);
     builder.ins().jump(cont_blk, &[]);
+
+    builder.switch_to_block(non_local_blk);
+    builder.seal_block(non_local_blk);
+    let is_atomic = builder.ins().icmp_imm_s(IntCC::Equal, shared, 1);
+    builder
+        .ins()
+        .brif(is_atomic, shared_blk, &[], cont_blk, &[]);
 
     builder.switch_to_block(shared_blk);
     builder.seal_block(shared_blk);
@@ -197,6 +205,7 @@ pub(crate) fn emit_release_obj_inline(
     let not_null = builder.ins().icmp_imm_s(IntCC::NotEqual, obj, 0);
     let check_blk = builder.create_block();
     let local_blk = builder.create_block();
+    let non_local_blk = builder.create_block();
     let drop_blk = builder.create_block();
     let shared_blk = builder.create_block();
     let cont_blk = builder.create_block();
@@ -210,7 +219,7 @@ pub(crate) fn emit_release_obj_inline(
     let is_local = builder.ins().icmp_imm_s(IntCC::Equal, shared, 0);
     builder
         .ins()
-        .brif(is_local, local_blk, &[], shared_blk, &[]);
+        .brif(is_local, local_blk, &[], non_local_blk, &[]);
 
     builder.switch_to_block(local_blk);
     builder.seal_block(local_blk);
@@ -226,6 +235,13 @@ pub(crate) fn emit_release_obj_inline(
     builder.seal_block(drop_blk);
     builder.ins().call(drop_fref, &[obj]);
     builder.ins().jump(cont_blk, &[]);
+
+    builder.switch_to_block(non_local_blk);
+    builder.seal_block(non_local_blk);
+    let is_atomic = builder.ins().icmp_imm_s(IntCC::Equal, shared, 1);
+    builder
+        .ins()
+        .brif(is_atomic, shared_blk, &[], cont_blk, &[]);
 
     builder.switch_to_block(shared_blk);
     builder.seal_block(shared_blk);
@@ -264,15 +280,20 @@ pub(crate) struct FastFnLower<'a, 'b, 'c> {
     builder: &'a mut FunctionBuilder<'c>,
     ctx_val: Value,
     param_vals: Vec<Value>,
+    param_vars: Vec<Variable>,
     param_tys: Vec<ValTy>,
+    invariant_obj_params: Vec<bool>,
+    variant_obj_params: Vec<bool>,
     ret_ty: ValTy,
     local_tys: Vec<ValTy>,
+    borrowed_param: Vec<i32>,
     local_vars: Vec<Option<Variable>>,
     val_slots: Vec<Option<StackSlot>>,
     fn_sym: String,
     tail_loop_blk: Option<Block>,
     tmp_slot: Option<StackSlot>,
-    has_obj_locals: bool,
+    has_owned_obj_locals: bool,
+    needs_cleanup: bool,
     cleanup_block: Block,
     ret_var: Option<Variable>,
     func_refs: BTreeMap<String, FuncRef>,
@@ -293,9 +314,29 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
         while local_tys.len() < locals_count {
             local_tys.push(ValTy::Val);
         }
-        let has_obj_locals = local_tys
-            .iter()
-            .any(|t| matches!(t, ValTy::Obj | ValTy::Val));
+        let mut borrowed_param = sig.borrowed_param.clone();
+        if borrowed_param.len() < locals_count {
+            borrowed_param.resize(locals_count, -1);
+        }
+        for i in 0..locals_count {
+            let bp = borrowed_param[i];
+            if bp >= 0 && ((bp as usize) >= param_vals.len() || local_tys[i] != ValTy::Obj) {
+                borrowed_param[i] = -1;
+            }
+        }
+        let mut invariant_obj_params = sig.invariant_obj_params.clone();
+        if invariant_obj_params.len() < sig.param_tys.len() {
+            invariant_obj_params.resize(sig.param_tys.len(), false);
+        }
+        let has_owned_obj_locals = (0..locals_count)
+            .any(|i| borrowed_param[i] < 0 && matches!(local_tys[i], ValTy::Obj | ValTy::Val));
+
+        let mut param_vars = Vec::with_capacity(param_vals.len());
+        for (j, &pt) in sig.param_tys.iter().enumerate() {
+            let pv = builder.declare_var(val_ty_cranelift(pt, p));
+            builder.def_var(pv, param_vals[j]);
+            param_vars.push(pv);
+        }
 
         let mut local_vars = Vec::with_capacity(locals_count);
         let mut val_slots = Vec::with_capacity(locals_count);
@@ -304,7 +345,13 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
         let zero8 = builder.ins().iconst(types::I8, 0);
         let zero_p = builder.ins().iconst(p, 0);
 
-        for &lt in &local_tys[..locals_count] {
+        for (i, &lt) in local_tys[..locals_count].iter().enumerate() {
+            let bp = borrowed_param[i];
+            if bp >= 0 {
+                local_vars.push(Some(param_vars[bp as usize]));
+                val_slots.push(None);
+                continue;
+            }
             match lt {
                 ValTy::Int => {
                     let v = builder.declare_var(types::I64);
@@ -360,25 +407,35 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
             rv
         });
 
+        let variant_obj_params = vec![false; sig.param_tys.len()];
         Self {
             compiler,
             builder,
             ctx_val,
             param_vals,
+            param_vars,
             param_tys: sig.param_tys.clone(),
+            invariant_obj_params,
+            variant_obj_params,
             ret_ty: sig.ret_ty,
             local_tys,
+            borrowed_param,
             local_vars,
             val_slots,
             fn_sym: String::new(),
             tail_loop_blk: None,
             tmp_slot: None,
-            has_obj_locals,
+            has_owned_obj_locals,
+            needs_cleanup: has_owned_obj_locals,
             cleanup_block,
             ret_var,
             func_refs: BTreeMap::new(),
             terminated: false,
         }
+    }
+
+    fn is_borrowed(&self, id: LocalId) -> bool {
+        id < self.borrowed_param.len() && self.borrowed_param[id] >= 0
     }
 
     fn ptr_ty(&self) -> Type {
@@ -978,7 +1035,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
             return Ok(self.terminated);
         };
         let trailing_call =
-            if !self.has_obj_locals && !matches!(self.ret_ty, ValTy::Obj | ValTy::Val) {
+            if !self.needs_cleanup && !matches!(self.ret_ty, ValTy::Obj | ValTy::Val) {
                 Self::find_trailing_call_idx(stmts, tail_idx)
             } else {
                 None
@@ -1004,7 +1061,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
         match &stmts[tail_idx] {
             MirStmt::CallDirect {
                 dst, symbol, args, ..
-            } if *dst == eff_target && !self.has_obj_locals => {
+            } if *dst == eff_target && (self.tail_loop_blk.is_some() || !self.needs_cleanup) => {
                 let sig = self
                     .compiler
                     .fast_sig(symbol)
@@ -1012,24 +1069,71 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     .ok_or_else(|| format!("fast callee `{}` missing signature", symbol))?;
                 if symbol == &self.fn_sym {
                     if let Some(loop_blk) = self.tail_loop_blk {
-                        let mut block_args = Vec::with_capacity(args.len());
+                        let mut new_vals: Vec<(usize, Value)> = Vec::with_capacity(args.len());
                         for (i, &aid) in args.iter().enumerate() {
                             let pt = sig.param_tys[i];
+                            if pt == ValTy::Obj && self.invariant_obj_params[i] {
+                                continue;
+                            }
                             let v = match pt {
                                 ValTy::Int => self.load_i64(aid),
                                 ValTy::Bool => self.load_bool(aid),
                                 ValTy::Unit => self.builder.ins().iconst(types::I32, 0),
-                                ValTy::Obj => self.load_obj(aid),
+                                ValTy::Obj => {
+                                    let o = self.load_obj(aid);
+                                    if self.variant_obj_params[i] {
+                                        self.emit_retain_obj(o);
+                                    }
+                                    o
+                                }
                                 ValTy::Val => self.val_ptr_for_local(aid, 0),
                             };
-                            block_args.push(v.into());
+                            new_vals.push((i, v));
                         }
-                        self.builder.ins().jump(loop_blk, &block_args);
+                        if self.needs_cleanup {
+                            let zero_p = self.builder.ins().iconst(p, 0);
+                            for k in 0..self.local_tys.len().min(self.local_vars.len()) {
+                                if self.is_borrowed(k) {
+                                    continue;
+                                }
+                                match self.local_tys[k] {
+                                    ValTy::Obj => {
+                                        let v = self.local_vars[k].unwrap();
+                                        let obj = self.builder.use_var(v);
+                                        self.emit_release_obj(obj);
+                                        self.builder.def_var(v, zero_p);
+                                    }
+                                    ValTy::Val => {
+                                        let addr = self.builder.ins().stack_addr(
+                                            p,
+                                            self.val_slots[k].unwrap(),
+                                            0,
+                                        );
+                                        self.emit_release_val_slot(addr);
+                                        self.zero_slot(addr);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            for j in 0..self.variant_obj_params.len() {
+                                if self.variant_obj_params[j] {
+                                    let old = self.builder.use_var(self.param_vars[j]);
+                                    self.emit_release_obj(old);
+                                }
+                            }
+                        }
+                        for (i, v) in new_vals {
+                            self.builder.def_var(self.param_vars[i], v);
+                        }
+                        self.builder.ins().jump(loop_blk, &[]);
                         self.terminated = true;
                         return Ok(true);
                     }
                 }
-                if sig.ret_ty == self.ret_ty && !matches!(self.ret_ty, ValTy::Obj | ValTy::Val) {
+                if !self.needs_cleanup
+                    && sig.ret_ty == self.ret_ty
+                    && !matches!(self.ret_ty, ValTy::Obj | ValTy::Val)
+                {
                     let mut sig_tys = Vec::with_capacity(args.len() + 1);
                     sig_tys.push(p);
                     let mut call_vals = Vec::with_capacity(args.len() + 1);
@@ -1067,7 +1171,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 dst,
                 then_val,
                 else_val,
-            } if *dst == eff_target && !self.has_obj_locals => {
+            } if *dst == eff_target && (self.tail_loop_blk.is_some() || !self.needs_cleanup) => {
                 let cb = self.load_bool(*cond);
                 let then_blk = self.builder.create_block();
                 let else_blk = self.builder.create_block();
@@ -1100,7 +1204,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 scrutinee,
                 arms,
                 dst,
-            } if *dst == eff_target && !self.has_obj_locals => {
+            } if *dst == eff_target && (self.tail_loop_blk.is_some() || !self.needs_cleanup) => {
                 self.lower_match(*scrutinee, arms, *dst, true)?;
             }
             _ => self.lower_stmt(&stmts[tail_idx])?,
@@ -1251,20 +1355,24 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
     ) -> Result<(), String> {
         let p = self.ptr_ty();
         self.fn_sym = fn_sym.to_string();
-        if !self.has_obj_locals && Self::stmts_have_self_tail_call(fn_sym, body, ret_local) {
-            let loop_blk = self.builder.create_block();
-            for &pt in &self.param_tys {
-                self.builder
-                    .append_block_param(loop_blk, val_ty_cranelift(pt, p));
+        let use_self_loop = Self::stmts_have_self_tail_call(fn_sym, body, ret_local);
+        if use_self_loop {
+            for j in 0..self.param_tys.len() {
+                if self.param_tys[j] == ValTy::Obj && !self.invariant_obj_params[j] {
+                    self.variant_obj_params[j] = true;
+                    self.emit_retain_obj(self.param_vals[j]);
+                    self.builder.def_var(self.param_vars[j], self.param_vals[j]);
+                }
             }
-            let init_args: Vec<_> = self.param_vals.iter().map(|&v| v.into()).collect();
-            self.builder.ins().jump(loop_blk, &init_args);
+            self.needs_cleanup =
+                self.has_owned_obj_locals || self.variant_obj_params.iter().any(|&v| v);
+            let loop_blk = self.builder.create_block();
+            self.builder.ins().jump(loop_blk, &[]);
             self.builder.switch_to_block(loop_blk);
-            self.param_vals = self.builder.block_params(loop_blk).to_vec();
             self.tail_loop_blk = Some(loop_blk);
         }
 
-        if !self.has_obj_locals {
+        if use_self_loop || !self.needs_cleanup {
             let _ = self.lower_stmts_tail(body, ret_local)?;
         } else {
             for stmt in body {
@@ -1285,16 +1393,18 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     ValTy::Bool => self.load_bool(ret_local),
                     ValTy::Obj => {
                         let o = self.load_obj(ret_local);
-                        if self.local_tys[ret_local] == ValTy::Obj {
-                            let z = self.builder.ins().iconst(p, 0);
-                            self.builder.def_var(self.local_vars[ret_local].unwrap(), z);
-                        } else if self.local_tys[ret_local] == ValTy::Val {
-                            let s = self.builder.ins().stack_addr(
-                                p,
-                                self.val_slots[ret_local].unwrap(),
-                                0,
-                            );
-                            self.zero_slot(s);
+                        if !self.is_borrowed(ret_local) {
+                            if self.local_tys[ret_local] == ValTy::Obj {
+                                let z = self.builder.ins().iconst(p, 0);
+                                self.builder.def_var(self.local_vars[ret_local].unwrap(), z);
+                            } else if self.local_tys[ret_local] == ValTy::Val {
+                                let s = self.builder.ins().stack_addr(
+                                    p,
+                                    self.val_slots[ret_local].unwrap(),
+                                    0,
+                                );
+                                self.zero_slot(s);
+                            }
                         }
                         o
                     }
@@ -1307,8 +1417,11 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
 
         self.builder.switch_to_block(self.cleanup_block);
         self.builder.seal_block(self.cleanup_block);
-        if self.has_obj_locals {
+        if self.needs_cleanup {
             for i in 0..self.local_tys.len().min(self.local_vars.len()) {
+                if self.is_borrowed(i) {
+                    continue;
+                }
                 match self.local_tys[i] {
                     ValTy::Obj => {
                         let obj = self.builder.use_var(self.local_vars[i].unwrap());
@@ -1322,6 +1435,12 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                         self.emit_release_val_slot(addr);
                     }
                     _ => {}
+                }
+            }
+            for j in 0..self.variant_obj_params.len() {
+                if self.variant_obj_params[j] {
+                    let obj = self.builder.use_var(self.param_vars[j]);
+                    self.emit_release_obj(obj);
                 }
             }
         }
@@ -1344,7 +1463,10 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
             MirStmt::AssignCopy { dst, src } => match src {
                 MirPlace::Local { index } => self.copy_local_retained(*dst, *index),
                 MirPlace::Param { index } => {
-                    let pv = self.param_vals[*index];
+                    if self.is_borrowed(*dst) {
+                        return Ok(());
+                    }
+                    let pv = self.builder.use_var(self.param_vars[*index]);
                     match self.param_tys[*index] {
                         ValTy::Int => self.assign_int(*dst, pv),
                         ValTy::Bool => self.assign_bool(*dst, pv),
@@ -1367,7 +1489,11 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     return Err("Capture in fast function".to_string());
                 }
             },
-            MirStmt::Release { local } => self.assign_unit(*local),
+            MirStmt::Release { local } => {
+                if !self.is_borrowed(*local) {
+                    self.assign_unit(*local);
+                }
+            }
             MirStmt::ConstInt { dst, value } => {
                 let v = self.builder.ins().iconst(types::I64, *value);
                 self.assign_int(*dst, v);
@@ -1419,41 +1545,50 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 tag,
                 fields,
             } => {
-                let kind_val: i64 = match kind {
-                    BoxKind::Record => 2,
-                    BoxKind::Adt => 3,
-                    BoxKind::Tuple => 4,
-                    BoxKind::Error => 8,
-                };
-                let arr_ptr = if fields.is_empty() {
-                    self.builder.ins().iconst(p, 0)
+                if *kind == BoxKind::Adt && fields.is_empty() && *tag < 64 {
+                    let tv = self.builder.ins().iconst(types::I32, i64::from(*tag));
+                    let f = self.get_extern("tky_adt_unit_obj", &[types::I32], Some(p));
+                    let call = self.builder.ins().call(f, &[tv]);
+                    let obj = self.builder.inst_results(call)[0];
+                    self.assign_obj_owned(*dst, obj);
                 } else {
-                    let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        (fields.len() as u32) * VAL_SIZE,
-                        3,
-                    ));
-                    for (i, &fid) in fields.iter().enumerate() {
-                        let addr =
-                            self.builder
-                                .ins()
-                                .stack_addr(p, slot, (i as i32) * (VAL_SIZE as i32));
-                        let ft = self.local_tys[fid];
-                        self.store_local_into_tkyval(fid, ft, addr);
-                    }
-                    self.builder.ins().stack_addr(p, slot, 0)
-                };
-                let kv = self.builder.ins().iconst(types::I32, kind_val);
-                let tv = self.builder.ins().iconst(types::I32, i64::from(*tag));
-                let nf = self.builder.ins().iconst(types::I32, fields.len() as i64);
-                let f = self.get_extern(
-                    "tky_box_new_obj",
-                    &[types::I32, types::I32, types::I32, p],
-                    Some(p),
-                );
-                let call = self.builder.ins().call(f, &[kv, tv, nf, arr_ptr]);
-                let obj = self.builder.inst_results(call)[0];
-                self.assign_obj_owned(*dst, obj);
+                    let kind_val: i64 = match kind {
+                        BoxKind::Record => 2,
+                        BoxKind::Adt => 3,
+                        BoxKind::Tuple => 4,
+                        BoxKind::Error => 8,
+                    };
+                    let arr_ptr = if fields.is_empty() {
+                        self.builder.ins().iconst(p, 0)
+                    } else {
+                        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            (fields.len() as u32) * VAL_SIZE,
+                            3,
+                        ));
+                        for (i, &fid) in fields.iter().enumerate() {
+                            let addr = self.builder.ins().stack_addr(
+                                p,
+                                slot,
+                                (i as i32) * (VAL_SIZE as i32),
+                            );
+                            let ft = self.local_tys[fid];
+                            self.store_local_into_tkyval(fid, ft, addr);
+                        }
+                        self.builder.ins().stack_addr(p, slot, 0)
+                    };
+                    let kv = self.builder.ins().iconst(types::I32, kind_val);
+                    let tv = self.builder.ins().iconst(types::I32, i64::from(*tag));
+                    let nf = self.builder.ins().iconst(types::I32, fields.len() as i64);
+                    let f = self.get_extern(
+                        "tky_box_new_obj",
+                        &[types::I32, types::I32, types::I32, p],
+                        Some(p),
+                    );
+                    let call = self.builder.ins().call(f, &[kv, tv, nf, arr_ptr]);
+                    let obj = self.builder.inst_results(call)[0];
+                    self.assign_obj_owned(*dst, obj);
+                }
             }
             MirStmt::BoxGet { dst, target, index } => {
                 let obj = self.load_obj(*target);

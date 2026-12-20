@@ -35,7 +35,7 @@ static _Atomic int64_t g_live_allocs = 0;
 static _Atomic int64_t g_cow_reuses = 0;
 
 #define TKY_POOL_CLASSES 7 /* 0 = heap, 1..6 = small object size classes */
-#define TKY_POOL_MAX_PER_CLASS 512U
+#define TKY_POOL_MAX_PER_CLASS 131072U
 
 static const size_t k_pool_class_sizes[TKY_POOL_CLASSES] = {
     0, 48, 64, 80, 96, 128, 192
@@ -247,13 +247,13 @@ void tky_obj_drop_slow(TkyObjHeader* obj) {
 }
 
 void tky_rt_retain_obj_shared(TkyObjHeader* obj) {
-    if (obj != NULL) {
+    if (obj != NULL && tky_obj_meta(obj)->shared == TKY_SHARED_ATOMIC) {
         atomic_fetch_add_explicit(&obj->rc, 1U, memory_order_relaxed);
     }
 }
 
 void tky_rt_release_obj_shared(TkyObjHeader* obj) {
-    if (obj != NULL) {
+    if (obj != NULL && tky_obj_meta(obj)->shared == TKY_SHARED_ATOMIC) {
         if (atomic_fetch_sub_explicit(&obj->rc, 1U, memory_order_acq_rel) == 1U) {
             tky_obj_drop_slow(obj);
         }
@@ -903,6 +903,50 @@ static void tky_box_drop(TkyObjHeader* obj) {
     for (uint32_t i = 0; i < b->len; i++) {
         tky_release(b->fields[i]);
     }
+}
+
+typedef struct {
+    TkyObjMeta meta;
+    TkyObjHeader hdr;
+    uint32_t len;
+    uint32_t _pad;
+} TkyImmortalAdtUnit;
+
+_Static_assert(offsetof(TkyImmortalAdtUnit, hdr) == sizeof(TkyObjMeta), "immortal ADT hdr offset");
+_Static_assert(offsetof(TkyImmortalAdtUnit, len) - offsetof(TkyImmortalAdtUnit, hdr) == offsetof(TkyBox, len), "immortal ADT len offset");
+
+#define TKY_IMMORTAL_ADT_ENTRY(t) \
+    { \
+        .meta = { TKY_SHARED_IMMORTAL, 0U, (uint16_t)sizeof(TkyObjMeta), 0U, 0ULL }, \
+        .hdr = { .rc_local = (1ULL << 60), .kind = TKY_OBJ_ADT, .tag = (t), .drop_fn = NULL }, \
+        .len = 0U, \
+        ._pad = 0U \
+    }
+
+static TkyImmortalAdtUnit k_adt_unit_singletons[TKY_ADT_UNIT_SINGLETON_COUNT] = {
+    TKY_IMMORTAL_ADT_ENTRY(0),  TKY_IMMORTAL_ADT_ENTRY(1),  TKY_IMMORTAL_ADT_ENTRY(2),  TKY_IMMORTAL_ADT_ENTRY(3),
+    TKY_IMMORTAL_ADT_ENTRY(4),  TKY_IMMORTAL_ADT_ENTRY(5),  TKY_IMMORTAL_ADT_ENTRY(6),  TKY_IMMORTAL_ADT_ENTRY(7),
+    TKY_IMMORTAL_ADT_ENTRY(8),  TKY_IMMORTAL_ADT_ENTRY(9),  TKY_IMMORTAL_ADT_ENTRY(10), TKY_IMMORTAL_ADT_ENTRY(11),
+    TKY_IMMORTAL_ADT_ENTRY(12), TKY_IMMORTAL_ADT_ENTRY(13), TKY_IMMORTAL_ADT_ENTRY(14), TKY_IMMORTAL_ADT_ENTRY(15),
+    TKY_IMMORTAL_ADT_ENTRY(16), TKY_IMMORTAL_ADT_ENTRY(17), TKY_IMMORTAL_ADT_ENTRY(18), TKY_IMMORTAL_ADT_ENTRY(19),
+    TKY_IMMORTAL_ADT_ENTRY(20), TKY_IMMORTAL_ADT_ENTRY(21), TKY_IMMORTAL_ADT_ENTRY(22), TKY_IMMORTAL_ADT_ENTRY(23),
+    TKY_IMMORTAL_ADT_ENTRY(24), TKY_IMMORTAL_ADT_ENTRY(25), TKY_IMMORTAL_ADT_ENTRY(26), TKY_IMMORTAL_ADT_ENTRY(27),
+    TKY_IMMORTAL_ADT_ENTRY(28), TKY_IMMORTAL_ADT_ENTRY(29), TKY_IMMORTAL_ADT_ENTRY(30), TKY_IMMORTAL_ADT_ENTRY(31),
+    TKY_IMMORTAL_ADT_ENTRY(32), TKY_IMMORTAL_ADT_ENTRY(33), TKY_IMMORTAL_ADT_ENTRY(34), TKY_IMMORTAL_ADT_ENTRY(35),
+    TKY_IMMORTAL_ADT_ENTRY(36), TKY_IMMORTAL_ADT_ENTRY(37), TKY_IMMORTAL_ADT_ENTRY(38), TKY_IMMORTAL_ADT_ENTRY(39),
+    TKY_IMMORTAL_ADT_ENTRY(40), TKY_IMMORTAL_ADT_ENTRY(41), TKY_IMMORTAL_ADT_ENTRY(42), TKY_IMMORTAL_ADT_ENTRY(43),
+    TKY_IMMORTAL_ADT_ENTRY(44), TKY_IMMORTAL_ADT_ENTRY(45), TKY_IMMORTAL_ADT_ENTRY(46), TKY_IMMORTAL_ADT_ENTRY(47),
+    TKY_IMMORTAL_ADT_ENTRY(48), TKY_IMMORTAL_ADT_ENTRY(49), TKY_IMMORTAL_ADT_ENTRY(50), TKY_IMMORTAL_ADT_ENTRY(51),
+    TKY_IMMORTAL_ADT_ENTRY(52), TKY_IMMORTAL_ADT_ENTRY(53), TKY_IMMORTAL_ADT_ENTRY(54), TKY_IMMORTAL_ADT_ENTRY(55),
+    TKY_IMMORTAL_ADT_ENTRY(56), TKY_IMMORTAL_ADT_ENTRY(57), TKY_IMMORTAL_ADT_ENTRY(58), TKY_IMMORTAL_ADT_ENTRY(59),
+    TKY_IMMORTAL_ADT_ENTRY(60), TKY_IMMORTAL_ADT_ENTRY(61), TKY_IMMORTAL_ADT_ENTRY(62), TKY_IMMORTAL_ADT_ENTRY(63)
+};
+
+TkyObjHeader* tky_adt_unit_obj(uint32_t tag) {
+    if (__builtin_expect(tag < TKY_ADT_UNIT_SINGLETON_COUNT, 1)) {
+        return &k_adt_unit_singletons[tag].hdr;
+    }
+    return tky_box_new_obj(TKY_OBJ_ADT, tag, 0, NULL);
 }
 
 TkyObjHeader* tky_box_new_obj(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields) {
@@ -1564,6 +1608,7 @@ typedef struct {
     size_t timer_cap;
 
     _Atomic bool shutdown;
+    _Atomic int32_t live_fibers;
     int num_workers;
 } TkyScheduler;
 
@@ -1803,8 +1848,15 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
             f->env.caps[i] = tky_retain(env->caps[i]);
         }
     }
+    int32_t live_after = atomic_fetch_add_explicit(&g_sched.live_fibers, 1, memory_order_acq_rel) + 1;
     f->ctx.reductions = TKY_REDUCTION_BUDGET;
-    f->ctx.fuel = TKY_FUEL_BUDGET;
+    f->ctx.fuel = (live_after <= 1) ? TKY_SINGLE_FIBER_FUEL_BUDGET : TKY_FUEL_BUDGET;
+    if (live_after > 1) {
+        TkyWorker* cw = tky_current_worker();
+        if (cw && cw->current && cw->current->ctx.fuel > TKY_FUEL_BUDGET) {
+            cw->current->ctx.fuel = TKY_FUEL_BUDGET;
+        }
+    }
     atomic_init(&f->ctx.cancelled, 0);
     atomic_init(&f->ctx.cancel_mask_depth, 0);
     f->ctx.fiber = f;
@@ -1927,7 +1979,9 @@ static void* worker_thread_main(void* arg) {
         w->current = f;
         f->ctx.worker_id = w->id;
         f->ctx.reductions = TKY_REDUCTION_BUDGET;
-        f->ctx.fuel = TKY_FUEL_BUDGET;
+        f->ctx.fuel = (atomic_load_explicit(&g_sched.live_fibers, memory_order_acquire) <= 1)
+                          ? TKY_SINGLE_FIBER_FUEL_BUDGET
+                          : TKY_FUEL_BUDGET;
         f->park_kind = PARK_NONE;
 
 #ifdef TKY_TSAN_ENABLED
@@ -1987,6 +2041,7 @@ static void* worker_thread_main(void* arg) {
                     pthread_cond_broadcast(&g_sched.timer_cv);
                     pthread_mutex_unlock(&g_sched.timer_mu);
                 }
+                atomic_fetch_sub_explicit(&g_sched.live_fibers, 1, memory_order_acq_rel);
                 tky_fiber_unref(f); /* drop scheduler's ref */
                 break;
             }
@@ -2005,8 +2060,8 @@ TkyStatus tky_safepoint_slow(TkyFiberCtx* ctx) {
         ctx->fuel = -1;
         return TKY_DONE_CANCELLED;
     }
-    if (ctx->fiber == NULL) {
-        ctx->fuel = TKY_FUEL_BUDGET;
+    if (ctx->fiber == NULL || atomic_load_explicit(&g_sched.live_fibers, memory_order_relaxed) <= 1) {
+        ctx->fuel = TKY_SINGLE_FIBER_FUEL_BUDGET;
         return TKY_DONE_OK;
     }
     ctx->fuel = TKY_FUEL_BUDGET;
@@ -3103,6 +3158,7 @@ int tky_runtime_run(TkyMainFn entry) {
     pthread_once(&g_worker_key_once, init_worker_key);
     memset(&g_sched, 0, sizeof(g_sched));
     atomic_init(&g_sched.shutdown, false);
+    atomic_init(&g_sched.live_fibers, 0);
     pthread_mutex_init(&g_sched.run_mu, NULL);
     pthread_cond_init(&g_sched.run_cv, NULL);
     pthread_mutex_init(&g_sched.timer_mu, NULL);
@@ -3209,6 +3265,10 @@ uint8_t tky_cl_val_eq(const TkyVal* a, const TkyVal* b) {
 
 void tky_cl_box_new(TkyVal* dst, uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields) {
     tky_cl_store(dst, tky_box_new(kind, tag, nfields, fields));
+}
+
+void tky_cl_adt_unit_obj(TkyVal* dst, uint32_t tag) {
+    tky_cl_store(dst, tky_obj(tky_adt_unit_obj(tag)));
 }
 
 void tky_cl_box_get(TkyVal* dst, const TkyVal* target, uint32_t idx) {
@@ -3513,7 +3573,7 @@ TkyStatus tky_cl_proc_capture(const TkyVal* prog, const TkyVal* args_list, TkyOu
  * ========================================================================== */
 
 static TkyVal tky_option_none(void) {
-    return tky_box_new(TKY_OBJ_ADT, 0, 0, NULL);
+    return tky_obj(tky_adt_unit_obj(0U));
 }
 
 static TkyVal tky_option_some(TkyVal val) {
@@ -4351,12 +4411,22 @@ void tky_mut_array_clear(TkyVal arr) {
 
 TkyVal tky_mut_array_to_array(TkyVal arr) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_array_empty();
+    if (tky_is_unique_obj(arr.obj)) {
+        arr.obj->kind = TKY_OBJ_ARRAY;
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        return tky_retain(arr);
+    }
     TkyVec* v = (TkyVec*)arr.obj;
     return tky_obj(&tky_arr_clone(v, TKY_OBJ_ARRAY, v->len)->hdr);
 }
 
 TkyVal tky_mut_array_from_array(TkyVal arr) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_mut_array_new();
+    if (tky_is_unique_obj(arr.obj)) {
+        arr.obj->kind = TKY_OBJ_MUT_ARRAY;
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        return tky_retain(arr);
+    }
     TkyVec* v = (TkyVec*)arr.obj;
     return tky_obj(&tky_arr_clone(v, TKY_OBJ_MUT_ARRAY, v->len)->hdr);
 }
@@ -4442,11 +4512,21 @@ TkyVal tky_mut_map_values(TkyVal map) {
 
 TkyVal tky_mut_map_to_map(TkyVal map) {
     if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return tky_imap_empty();
+    if (tky_is_unique_obj(map.obj)) {
+        map.obj->kind = TKY_OBJ_IMAP;
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        return tky_retain(map);
+    }
     return tky_obj(&tky_ht_clone((const TkyMap*)map.obj, TKY_OBJ_IMAP)->hdr);
 }
 
 TkyVal tky_mut_map_from_map(TkyVal map) {
     if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_mut_map_new();
+    if (tky_is_unique_obj(map.obj)) {
+        map.obj->kind = TKY_OBJ_MUT_MAP;
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        return tky_retain(map);
+    }
     return tky_obj(&tky_ht_clone((const TkyMap*)map.obj, TKY_OBJ_MUT_MAP)->hdr);
 }
 
@@ -4486,11 +4566,21 @@ void tky_mut_set_clear(TkyVal set) {
 
 TkyVal tky_mut_set_to_set(TkyVal set) {
     if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return tky_set_empty();
+    if (tky_is_unique_obj(set.obj)) {
+        set.obj->kind = TKY_OBJ_SET;
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        return tky_retain(set);
+    }
     return tky_obj(&tky_ht_clone((const TkyMap*)set.obj, TKY_OBJ_SET)->hdr);
 }
 
 TkyVal tky_mut_set_from_set(TkyVal set) {
     if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) return tky_mut_set_new();
+    if (tky_is_unique_obj(set.obj)) {
+        set.obj->kind = TKY_OBJ_MUT_SET;
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        return tky_retain(set);
+    }
     return tky_obj(&tky_ht_clone((const TkyMap*)set.obj, TKY_OBJ_MUT_SET)->hdr);
 }
 

@@ -13,7 +13,8 @@ fn dummyParamRetMeta : Unit -> MirFnParamRetMeta
 fn dummyParamRetMeta () = MirFnParamRetMeta { paramTys = [], retTy = MvVal }
 
 fn dummyFastFnMeta : Unit -> MirFnFastMeta
-fn dummyFastFnMeta () = MirFnFastMeta { symbol = "", paramTys = [], retTy = MvVal, localTys = [] }
+fn dummyFastFnMeta () =
+  MirFnFastMeta { symbol = "", paramTys = [], retTy = MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
 
 fn isUnboxableSigTy : MirValTy -> Bool
 fn isUnboxableSigTy t =
@@ -213,7 +214,9 @@ fn seedInitialCandidates fns i n entryFn paramRetMeta fastSet =
             symbol = f.symbol,
             paramTys = pr.paramTys,
             retTy = pr.retTy,
-            localTys = []
+            localTys = [],
+            invariantObjParams = [],
+            borrowedParam = []
           })
         else ()
       else ()
@@ -481,6 +484,256 @@ fn inferFnLocalsLoop f fm fastSet tys iter =
     if changed then inferFnLocalsLoop f fm fastSet tys (iter + 1)
     else ()
 
+fn initFilledIntArray : Int -> Int -> MutableArray Int -> MutableArray Int
+fn initFilledIntArray n val out =
+  if @mutableArray.len out >= n then out
+  else
+    let _ = @mutableArray.push out val
+    initFilledIntArray n val out
+
+fn initInvariantArr : List MirValTy -> Int -> Int -> MutableArray Bool -> MutableArray Bool
+fn initInvariantArr ptys i n out =
+  if i >= n then out
+  else
+    let isObj =
+      match @list.get ptys i with
+        | MvObj -> true
+        | _ -> false
+    let _ = @mutableArray.push out isObj
+    initInvariantArr ptys (i + 1) n out
+
+fn initFalseArr : Int -> MutableArray Bool -> MutableArray Bool
+fn initFalseArr n out =
+  if @mutableArray.len out >= n then out
+  else
+    let _ = @mutableArray.push out false
+    initFalseArr n out
+
+fn recordAssignLocal : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit
+fn recordAssignLocal assignCount srcParam dst fromParam =
+  if dst >= 0 && dst < @mutableArray.len assignCount then
+    let c = @mutableArray.get assignCount dst
+    let _ = @mutableArray.set assignCount dst (c + 1)
+    if c == 0 && fromParam >= 0 then
+      @mutableArray.set srcParam dst fromParam
+    else
+      @mutableArray.set srcParam dst (-1)
+  else ()
+
+fn recordMatchBindsAssign : List MirPatBind -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit
+fn recordMatchBindsAssign binds i n assignCount srcParam =
+  if i >= n then ()
+  else
+    let _ = recordAssignLocal assignCount srcParam (@list.get binds i).local (-1)
+    recordMatchBindsAssign binds (i + 1) n assignCount srcParam
+
+fn collectAssignsArms : List MirMatchArm -> Int -> Int -> List MirValTy -> MutableArray Int -> MutableArray Int -> Unit
+fn collectAssignsArms arms i n ptys assignCount srcParam =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = recordMatchBindsAssign arm.binds 0 (@list.len arm.binds) assignCount srcParam
+    let _ = collectAssignsStmts arm.body 0 (@list.len arm.body) ptys assignCount srcParam
+    collectAssignsArms arms (i + 1) n ptys assignCount srcParam
+
+fn collectAssignsStmts : List MirStmt -> Int -> Int -> List MirValTy -> MutableArray Int -> MutableArray Int -> Unit
+fn collectAssignsStmts stmts i n ptys assignCount srcParam =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | MAssignCopy dst place ->
+          match place with
+            | PParam j ->
+              let isObjParam =
+                if j >= 0 && j < @list.len ptys then
+                  match @list.get ptys j with
+                    | MvObj -> true
+                    | _ -> false
+                else false
+              recordAssignLocal assignCount srcParam dst (if isObjParam then j else (-1))
+            | _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MConstInt dst _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MConstBool dst _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MConstStr dst _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MConstUnit dst -> recordAssignLocal assignCount srcParam dst (-1)
+        | MUnary dst _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MBinary dst _ _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MBinarySafe dst _ _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MMakeBox dst _ _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MBoxGet dst _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MBoxTag dst _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MMakeList dst _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MCallDirect dst _ _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MCallBuiltin dst _ _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MCallBuiltinUnchecked dst _ _ _ -> recordAssignLocal assignCount srcParam dst (-1)
+        | MIf _ tb eb dst _ _ ->
+          let _ = recordAssignLocal assignCount srcParam dst (-1)
+          let _ = collectAssignsStmts tb 0 (@list.len tb) ptys assignCount srcParam
+          collectAssignsStmts eb 0 (@list.len eb) ptys assignCount srcParam
+        | MMatch _ arms dst ->
+          let _ = recordAssignLocal assignCount srcParam dst (-1)
+          collectAssignsArms arms 0 (@list.len arms) ptys assignCount srcParam
+        | _ -> ()
+    collectAssignsStmts stmts (i + 1) n ptys assignCount srcParam
+
+fn checkSelfCallInvariant : List Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool -> Unit
+fn checkSelfCallInvariant args j n assignCount srcParam invariant =
+  if j >= n then ()
+  else
+    let _ =
+      if @mutableArray.get invariant j then
+        if j >= @list.len args then
+          @mutableArray.set invariant j false
+        else
+          let a = @list.get args j
+          if a < 0 || a >= @mutableArray.len assignCount || @mutableArray.get assignCount a != 1 || @mutableArray.get srcParam a != j then
+            @mutableArray.set invariant j false
+          else ()
+      else ()
+    checkSelfCallInvariant args (j + 1) n assignCount srcParam invariant
+
+fn checkInvariantArms : String -> List MirMatchArm -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool -> Unit
+fn checkInvariantArms fnSym arms i n assignCount srcParam invariant =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = checkInvariantStmts fnSym arm.body 0 (@list.len arm.body) assignCount srcParam invariant
+    checkInvariantArms fnSym arms (i + 1) n assignCount srcParam invariant
+
+fn checkInvariantStmts : String -> List MirStmt -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Bool -> Unit
+fn checkInvariantStmts fnSym stmts i n assignCount srcParam invariant =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | MCallDirect _ sym args _ ->
+          if sym == fnSym then
+            checkSelfCallInvariant args 0 (@mutableArray.len invariant) assignCount srcParam invariant
+          else ()
+        | MIf _ tb eb _ _ _ ->
+          let _ = checkInvariantStmts fnSym tb 0 (@list.len tb) assignCount srcParam invariant
+          checkInvariantStmts fnSym eb 0 (@list.len eb) assignCount srcParam invariant
+        | MMatch _ arms _ ->
+          checkInvariantArms fnSym arms 0 (@list.len arms) assignCount srcParam invariant
+        | _ -> ()
+    checkInvariantStmts fnSym stmts (i + 1) n assignCount srcParam invariant
+
+fn markBad : MutableArray Bool -> Int -> Unit
+fn markBad badUse k =
+  if k >= 0 && k < @mutableArray.len badUse then
+    @mutableArray.set badUse k true
+  else ()
+
+fn markBadList : MutableArray Bool -> List Int -> Int -> Int -> Unit
+fn markBadList badUse xs i n =
+  if i >= n then ()
+  else
+    let _ = markBad badUse (@list.get xs i)
+    markBadList badUse xs (i + 1) n
+
+fn isAllowedBorrowedBuiltinArg0 : String -> Bool
+fn isAllowedBorrowedBuiltinArg0 name =
+  match name with
+    | "slab.len" -> true
+    | "slab.get" -> true
+    | "array.len" -> true
+    | "array.get" -> true
+    | "list.len" -> true
+    | "list.get" -> true
+    | "str.len" -> true
+    | "str.byteAt" -> true
+    | "mutableArray.len" -> true
+    | "mutableArray.get" -> true
+    | "mutableArray.set" -> true
+    | "mutableArray.push" -> true
+    | "mutableBuffer.len" -> true
+    | "mutableBuffer.byteAt" -> true
+    | "mutableBuffer.pushByte" -> true
+    | _ -> false
+
+fn markBadBuiltinArgs : MutableArray Bool -> String -> List Int -> Int -> Int -> Unit
+fn markBadBuiltinArgs badUse name args i n =
+  if i >= n then ()
+  else
+    let _ =
+      if i == 0 && isAllowedBorrowedBuiltinArg0 name then ()
+      else markBad badUse (@list.get args i)
+    markBadBuiltinArgs badUse name args (i + 1) n
+
+fn markBadUsesArms : List MirMatchArm -> Int -> Int -> MutableArray Bool -> Unit
+fn markBadUsesArms arms i n badUse =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = markBadUsesStmts arm.body 0 (@list.len arm.body) badUse
+    let _ = markBad badUse arm.resultVal
+    markBadUsesArms arms (i + 1) n badUse
+
+fn markBadUsesStmts : List MirStmt -> Int -> Int -> MutableArray Bool -> Unit
+fn markBadUsesStmts stmts i n badUse =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | MRelease _ -> ()
+        | MBoxTag _ _ -> ()
+        | MBoxGet _ _ _ -> ()
+        | MCallDirect _ _ _ _ -> ()
+        | MAssignCopy _ place ->
+          match place with
+            | PLocal src -> markBad badUse src
+            | _ -> ()
+        | MUnary _ _ operand -> markBad badUse operand
+        | MBinary _ _ lhs rhs ->
+          let _ = markBad badUse lhs
+          markBad badUse rhs
+        | MBinarySafe _ _ lhs rhs ->
+          let _ = markBad badUse lhs
+          markBad badUse rhs
+        | MMakeBox _ _ _ fields -> markBadList badUse fields 0 (@list.len fields)
+        | MMakeList _ elems -> markBadList badUse elems 0 (@list.len elems)
+        | MCallBuiltin _ name args _ -> markBadBuiltinArgs badUse name args 0 (@list.len args)
+        | MCallBuiltinUnchecked _ name args _ -> markBadBuiltinArgs badUse name args 0 (@list.len args)
+        | MIf cond tb eb _ tv ev ->
+          let _ = markBad badUse cond
+          let _ = markBadUsesStmts tb 0 (@list.len tb) badUse
+          let _ = markBadUsesStmts eb 0 (@list.len eb) badUse
+          let _ = markBad badUse tv
+          markBad badUse ev
+        | MMatch _ arms _ ->
+          markBadUsesArms arms 0 (@list.len arms) badUse
+        | _ -> ()
+    markBadUsesStmts stmts (i + 1) n badUse
+
+fn buildBorrowedList : Int -> Int -> List MirValTy -> MutableArray Int -> MutableArray Int -> MutableArray Bool -> MutableArray Bool -> MutableArray Int -> List Int
+fn buildBorrowedList i n ltys assignCount srcParam invariant badUse out =
+  if i >= n then @mutableArray.toList out
+  else
+    let p = @mutableArray.get srcParam i
+    let isObjLocal =
+      match @list.get ltys i with
+        | MvObj -> true
+        | _ -> false
+    let bp =
+      if isObjLocal && @mutableArray.get assignCount i == 1 && p >= 0 && p < @mutableArray.len invariant && @mutableArray.get invariant p && not (@mutableArray.get badUse i) then p
+      else (-1)
+    let _ = @mutableArray.push out bp
+    buildBorrowedList (i + 1) n ltys assignCount srcParam invariant badUse out
+
+fn analyzeBorrowedAndInvariant : MirFn -> List MirValTy -> List MirValTy -> (List Bool, List Int)
+fn analyzeBorrowedAndInvariant f ptys ltys =
+  let assignCount = initFilledIntArray f.localsCount 0 (@mutableArray.new ())
+  let srcParam = initFilledIntArray f.localsCount (-1) (@mutableArray.new ())
+  let _ = collectAssignsStmts f.body 0 (@list.len f.body) ptys assignCount srcParam
+  let invariant = initInvariantArr ptys 0 (@list.len ptys) (@mutableArray.new ())
+  let _ = checkInvariantStmts f.symbol f.body 0 (@list.len f.body) assignCount srcParam invariant
+  let badUse = initFalseArr f.localsCount (@mutableArray.new ())
+  let _ = markBad badUse f.retLocal
+  let _ = markBadUsesStmts f.body 0 (@list.len f.body) badUse
+  let borrowed = buildBorrowedList 0 f.localsCount ltys assignCount srcParam invariant badUse (@mutableArray.new ())
+  (@mutableArray.toList invariant, borrowed)
+
 fn populateLocalTys : List MirFn -> Int -> Int -> MutableMap String MirFnFastMeta -> Unit
 fn populateLocalTys fns i n fastSet =
   if i >= n then ()
@@ -490,11 +743,14 @@ fn populateLocalTys fns i n fastSet =
       if @mutableMap.has fastSet f.symbol then
         let fm = @mutableMap.getOr fastSet f.symbol (dummyFastFnMeta ())
         let ltys = inferFnLocals f fm fastSet
+        let (invParams, borrowed) = analyzeBorrowedAndInvariant f fm.paramTys ltys
         @mutableMap.set fastSet f.symbol (MirFnFastMeta {
           symbol = fm.symbol,
           paramTys = fm.paramTys,
           retTy = fm.retTy,
-          localTys = ltys
+          localTys = ltys,
+          invariantObjParams = invParams,
+          borrowedParam = borrowed
         })
       else ()
     populateLocalTys fns (i + 1) n fastSet

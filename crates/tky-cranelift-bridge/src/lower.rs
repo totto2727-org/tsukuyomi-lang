@@ -44,6 +44,8 @@ pub(crate) struct FastFnSig {
     pub(crate) param_tys: Vec<ValTy>,
     pub(crate) ret_ty: ValTy,
     pub(crate) local_tys: Vec<ValTy>,
+    pub(crate) invariant_obj_params: Vec<bool>,
+    pub(crate) borrowed_param: Vec<i32>,
 }
 
 fn foreign_ty_code(ft: ForeignTy) -> u32 {
@@ -228,6 +230,8 @@ impl<'a> ProgramCompiler<'a> {
                         param_tys: f.param_tys.clone(),
                         ret_ty: f.ret_ty,
                         local_tys: f.local_tys.clone(),
+                        invariant_obj_params: f.invariant_obj_params.clone(),
+                        borrowed_param: f.borrowed_param.clone(),
                     },
                 );
             }
@@ -1067,25 +1071,32 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 tag,
                 fields,
             } => {
-                let kind_val: i64 = match kind {
-                    BoxKind::Record => 2,
-                    BoxKind::Adt => 3,
-                    BoxKind::Tuple => 4,
-                    BoxKind::Error => 8,
-                };
-                let arr_ptr = self.pack_locals_array(fields);
-                let dst_ptr = self.local_ptr(*dst);
-                let kv = self.builder.ins().iconst(types::I32, kind_val);
-                let tv = self.builder.ins().iconst(types::I32, i64::from(*tag));
-                let nf = self.builder.ins().iconst(types::I32, fields.len() as i64);
-                let fref = self.get_extern_fref(
-                    "tky_cl_box_new",
-                    &[p, types::I32, types::I32, types::I32, p],
-                    None,
-                );
-                self.builder
-                    .ins()
-                    .call(fref, &[dst_ptr, kv, tv, nf, arr_ptr]);
+                if *kind == BoxKind::Adt && fields.is_empty() && *tag < 64 {
+                    let dst_ptr = self.local_ptr(*dst);
+                    let tv = self.builder.ins().iconst(types::I32, i64::from(*tag));
+                    let fref = self.get_extern_fref("tky_cl_adt_unit_obj", &[p, types::I32], None);
+                    self.builder.ins().call(fref, &[dst_ptr, tv]);
+                } else {
+                    let kind_val: i64 = match kind {
+                        BoxKind::Record => 2,
+                        BoxKind::Adt => 3,
+                        BoxKind::Tuple => 4,
+                        BoxKind::Error => 8,
+                    };
+                    let arr_ptr = self.pack_locals_array(fields);
+                    let dst_ptr = self.local_ptr(*dst);
+                    let kv = self.builder.ins().iconst(types::I32, kind_val);
+                    let tv = self.builder.ins().iconst(types::I32, i64::from(*tag));
+                    let nf = self.builder.ins().iconst(types::I32, fields.len() as i64);
+                    let fref = self.get_extern_fref(
+                        "tky_cl_box_new",
+                        &[p, types::I32, types::I32, types::I32, p],
+                        None,
+                    );
+                    self.builder
+                        .ins()
+                        .call(fref, &[dst_ptr, kv, tv, nf, arr_ptr]);
+                }
             }
             MirStmt::BoxGet { dst, target, index } => {
                 let dst_ptr = self.local_ptr(*dst);

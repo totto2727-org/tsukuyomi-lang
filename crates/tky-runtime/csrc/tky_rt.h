@@ -54,12 +54,17 @@ typedef enum {
 #define TKY_SIMD_ALIGN 64U
 
 typedef struct TkyObjMeta {
-    uint8_t shared;      /* 0 = fiber-local non-atomic RC, 1 = shared atomic RC */
+    uint8_t shared;      /* 0 = fiber-local non-atomic RC, 1 = shared atomic RC, 2 = immortal singleton */
     uint8_t pool_class;  /* 0 = heap/aligned, 1..6 = per-worker small-object free-list */
     uint16_t base_offset;/* bytes from allocation base to TkyObjHeader (16 or 64) */
     uint32_t _meta_pad;
     uint64_t _meta_pad2;
 } TkyObjMeta;
+
+#define TKY_SHARED_LOCAL 0U
+#define TKY_SHARED_ATOMIC 1U
+#define TKY_SHARED_IMMORTAL 2U
+#define TKY_ADT_UNIT_SINGLETON_COUNT 64U
 
 _Static_assert(sizeof(TkyObjMeta) == 16, "TkyObjMeta must be 16 bytes");
 
@@ -207,9 +212,10 @@ static inline TkyObjMeta* tky_obj_meta(const TkyObjHeader* obj) {
 
 static inline TkyObjHeader* tky_retain_obj(TkyObjHeader* obj) {
     if (obj != NULL) {
-        if (__builtin_expect(tky_obj_meta(obj)->shared == 0U, 1)) {
+        uint8_t sh = tky_obj_meta(obj)->shared;
+        if (__builtin_expect(sh == TKY_SHARED_LOCAL, 1)) {
             obj->rc_local += 1U;
-        } else {
+        } else if (__builtin_expect(sh == TKY_SHARED_ATOMIC, 1)) {
             atomic_fetch_add_explicit(&obj->rc, 1U, memory_order_relaxed);
         }
     }
@@ -218,13 +224,14 @@ static inline TkyObjHeader* tky_retain_obj(TkyObjHeader* obj) {
 
 static inline void tky_release_obj(TkyObjHeader* obj) {
     if (obj != NULL) {
-        if (__builtin_expect(tky_obj_meta(obj)->shared == 0U, 1)) {
+        uint8_t sh = tky_obj_meta(obj)->shared;
+        if (__builtin_expect(sh == TKY_SHARED_LOCAL, 1)) {
             uint64_t next = obj->rc_local - 1U;
             obj->rc_local = next;
             if (__builtin_expect(next == 0U, 0)) {
                 tky_obj_drop_slow(obj);
             }
-        } else {
+        } else if (__builtin_expect(sh == TKY_SHARED_ATOMIC, 1)) {
             if (atomic_fetch_sub_explicit(&obj->rc, 1U, memory_order_acq_rel) == 1U) {
                 tky_obj_drop_slow(obj);
             }
@@ -234,10 +241,14 @@ static inline void tky_release_obj(TkyObjHeader* obj) {
 
 static inline bool tky_is_unique_obj(const TkyObjHeader* obj) {
     if (obj == NULL) return false;
-    if (__builtin_expect(tky_obj_meta(obj)->shared == 0U, 1)) {
+    uint8_t sh = tky_obj_meta(obj)->shared;
+    if (__builtin_expect(sh == TKY_SHARED_LOCAL, 1)) {
         return obj->rc_local == 1U;
     }
-    return atomic_load_explicit(&((TkyObjHeader*)(uintptr_t)obj)->rc, memory_order_acquire) == 1U;
+    if (__builtin_expect(sh == TKY_SHARED_ATOMIC, 1)) {
+        return atomic_load_explicit(&((TkyObjHeader*)(uintptr_t)obj)->rc, memory_order_acquire) == 1U;
+    }
+    return false;
 }
 
 static inline TkyVal tky_retain(TkyVal v) {
@@ -267,6 +278,7 @@ int64_t tky_cow_reuses(void);
 
 #define TKY_REDUCTION_BUDGET 2048
 #define TKY_FUEL_BUDGET 4096
+#define TKY_SINGLE_FIBER_FUEL_BUDGET 1048576
 
 TkyStatus tky_yield_from_safepoint(TkyFiberCtx* ctx);
 TkyStatus tky_safepoint_slow(TkyFiberCtx* ctx);
@@ -300,6 +312,7 @@ _Noreturn void tky_div_zero_trap(void);
 void tky_mut_array_push_slow(TkyVec* v, TkyVal val);
 void tky_mut_buf_push_byte_slow(TkyBuf* b, int64_t byte);
 TkyObjHeader* tky_box_new_obj(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields);
+TkyObjHeader* tky_adt_unit_obj(uint32_t tag);
 
 static inline int64_t tky_div_i64_checked(int64_t a, int64_t b) {
     if (__builtin_expect(b == 0 || (a == INT64_MIN && b == -1), 0)) {
@@ -1028,6 +1041,7 @@ uint8_t tky_cl_str_eq_lit(const TkyVal* v, const char* lit);
 void tky_cl_int_to_string(TkyVal* dst, int64_t x);
 uint8_t tky_cl_val_eq(const TkyVal* a, const TkyVal* b);
 void tky_cl_box_new(TkyVal* dst, uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields);
+void tky_cl_adt_unit_obj(TkyVal* dst, uint32_t tag);
 void tky_cl_box_get(TkyVal* dst, const TkyVal* target, uint32_t idx);
 uint32_t tky_cl_box_tag(const TkyVal* target);
 void tky_cl_list_new(TkyVal* dst, uint32_t len, const TkyVal* elems);

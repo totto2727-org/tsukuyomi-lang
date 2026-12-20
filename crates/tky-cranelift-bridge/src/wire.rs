@@ -250,6 +250,10 @@ pub struct MirWireFn {
     pub ret_ty: WireValTy,
     #[serde(default)]
     pub local_tys: Vec<WireValTy>,
+    #[serde(default)]
+    pub invariant_obj_params: Vec<bool>,
+    #[serde(default)]
+    pub borrowed_param: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

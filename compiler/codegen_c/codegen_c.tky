@@ -18,7 +18,7 @@ record CEmitter {
 
 fn dummyFastMetaC : Unit -> @mir.MirFnFastMeta
 fn dummyFastMetaC () =
-  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [] }
+  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
 
 fn valTyC : @mir.MirValTy -> String
 fn valTyC vt =
@@ -626,7 +626,10 @@ fn emitMakeBoxStmt e ind dst kind tag fields =
     else "TKY_OBJ_ERROR"
   let nf = @list.len fields
   if nf == 0 then
-    emitSetLocal e ind dst ("tky_box_new(" ++ kindC ++ ", " ++ @int.toString tag ++ ", 0, NULL)")
+    if kind == 3 && tag >= 0 && tag < 64 then
+      emitSetLocal e ind dst ("tky_obj(tky_adt_unit_obj(" ++ @int.toString tag ++ "U))")
+    else
+      emitSetLocal e ind dst ("tky_box_new(" ++ kindC ++ ", " ++ @int.toString tag ++ ", 0, NULL)")
   else
     let id = @int.toString (freshId e)
     let fstr = formatLocalList fields 0 nf (@mutableBuffer.new ())
@@ -1338,7 +1341,9 @@ record FastCEmitter {
   nextLabel : Ref,
   fm : @mir.MirFnFastMeta,
   fastFns : MutableMap String @mir.MirFnFastMeta,
-  hasObjLocals : Bool,
+  needsCleanup : Bool,
+  invariantObjParams : List Bool,
+  variantObjParams : List Bool,
   fnSym : String,
   usedTailLoop : Ref
 }
@@ -1355,27 +1360,60 @@ fn fastLocalTy e id = localTyAt e.fm.localTys id
 fn fastParamTy : FastCEmitter -> Int -> @mir.MirValTy
 fn fastParamTy e idx = localTyAt e.fm.paramTys idx
 
-fn fastLocalName : Int -> String
-fn fastLocalName id = "l_" ++ @int.toString id
+fn borrowedParamAt : List Int -> Int -> Int
+fn borrowedParamAt bp id =
+  if id >= 0 && id < @list.len bp then @list.get bp id
+  else (-1)
+
+fn fastIsBorrowed : FastCEmitter -> Int -> Bool
+fn fastIsBorrowed e id = borrowedParamAt e.fm.borrowedParam id >= 0
+
+fn fastVarName : FastCEmitter -> Int -> String
+fn fastVarName e id =
+  let bp = borrowedParamAt e.fm.borrowedParam id
+  if bp >= 0 then "arg_" ++ @int.toString bp
+  else "l_" ++ @int.toString id
+
+fn boolAtFalse : List Bool -> Int -> Bool
+fn boolAtFalse xs idx =
+  if idx >= 0 && idx < @list.len xs then @list.get xs idx
+  else false
+
+fn anyTrueBool : List Bool -> Int -> Int -> Bool
+fn anyTrueBool xs i n =
+  if i >= n then false
+  else if @list.get xs i then true
+  else anyTrueBool xs (i + 1) n
+
+fn buildVariantObjParams : List @mir.MirValTy -> List Bool -> Bool -> Int -> Int -> MutableArray Bool -> List Bool
+fn buildVariantObjParams ptys inv useSelfLoop i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let isObj =
+      match @list.get ptys i with
+        | @mir.MvObj -> true
+        | _ -> false
+    let _ = @mutableArray.push out (useSelfLoop && isObj && not (boolAtFalse inv i))
+    buildVariantObjParams ptys inv useSelfLoop (i + 1) n out
 
 fn fastCancelReturnStmt : FastCEmitter -> String
 fn fastCancelReturnStmt e =
-  if e.hasObjLocals then "goto cleanup;"
+  if e.needsCleanup then "goto cleanup;"
   else
     match e.fm.retTy with
       | @mir.MvUnit -> "return;"
       | _ -> "return " ++ valInitC e.fm.retTy ++ ";"
 
-fn anyObjOrValLocal : List @mir.MirValTy -> Int -> Int -> Bool
-fn anyObjOrValLocal tys i n =
+fn anyOwnedObjOrValLocal : List @mir.MirValTy -> List Int -> Int -> Int -> Bool
+fn anyOwnedObjOrValLocal tys bp i n =
   if i >= n then false
-  else if isObjOrValTy (@list.get tys i) then true
-  else anyObjOrValLocal tys (i + 1) n
+  else if borrowedParamAt bp i < 0 && isObjOrValTy (@list.get tys i) then true
+  else anyOwnedObjOrValLocal tys bp (i + 1) n
 
 fn emitFastAssign : FastCEmitter -> String -> Int -> String -> @mir.MirValTy -> Unit
 fn emitFastAssign e ind dst rhs rhsTy =
   let dty = fastLocalTy e dst
-  let dn = fastLocalName dst
+  let dn = fastVarName e dst
   let conv = convertExprC rhs rhsTy dty
   match dty with
     | @mir.MvObj -> wl e.out (ind ++ "{ TkyObjHeader* _nv = " ++ conv ++ "; tky_release_obj(" ++ dn ++ "); " ++ dn ++ " = _nv; }")
@@ -1390,7 +1428,7 @@ fn emitFastVoidCall e ind dst stmtStr =
 fn fastArgAs : FastCEmitter -> List Int -> Int -> @mir.MirValTy -> String
 fn fastArgAs e args i toTy =
   let id = @list.get args i
-  convertExprC (fastLocalName id) (fastLocalTy e id) toTy
+  convertExprC (fastVarName e id) (fastLocalTy e id) toTy
 
 fn emitFastRetainExpr : String -> @mir.MirValTy -> String
 fn emitFastRetainExpr expr ty =
@@ -1416,8 +1454,8 @@ fn formatFastTypedArgs e args ptys i n b =
 
 fn emitFastBinary : FastCEmitter -> String -> Int -> @syn.BinOp -> Int -> Int -> Bool -> Unit
 fn emitFastBinary e ind dst op lhs rhs isSafe =
-  let ls = fastLocalName lhs
-  let rs = fastLocalName rhs
+  let ls = fastVarName e lhs
+  let rs = fastVarName e rhs
   let lt = fastLocalTy e lhs
   let rt = fastLocalTy e rhs
   match op with
@@ -1583,7 +1621,7 @@ fn emitFastMatchBinds e binds i n scrut ind =
     let b = @list.get binds i
     let plen = @list.len b.path
     let st = fastLocalTy e scrut
-    let sn = fastLocalName scrut
+    let sn = fastVarName e scrut
     let _ =
       match plen with
         | 0 -> emitFastAssign e ind b.local (emitFastRetainExpr sn st) st
@@ -1616,7 +1654,7 @@ fn emitFastMatchArms e arms i n scrut dst ind =
   else
     let arm = @list.get arms i
     let kw = if i == 0 then "if" else "else if"
-    let sn = fastLocalName scrut
+    let sn = fastVarName e scrut
     let st = fastLocalTy e scrut
     let _ =
       match arm.cond with
@@ -1629,7 +1667,7 @@ fn emitFastMatchArms e arms i n scrut dst ind =
     let _ = emitFastMatchBinds e arm.binds 0 (@list.len arm.binds) scrut inner
     let _ = emitFastStmts e arm.body 0 (@list.len arm.body) inner
     let rty = fastLocalTy e arm.resultVal
-    let _ = emitFastAssign e inner dst (emitFastRetainExpr (fastLocalName arm.resultVal) rty) rty
+    let _ = emitFastAssign e inner dst (emitFastRetainExpr (fastVarName e arm.resultVal) rty) rty
     let _ = wl e.out (ind ++ "}")
     emitFastMatchArms e arms (i + 1) n scrut dst ind
 
@@ -1733,19 +1771,94 @@ fn emitFastCallDirect e ind dst sym args skipCancel =
         else ()
       emitFastAssign e ind dst ("_fr_" ++ id) callee.retTy
 
+fn armsHaveSelfTailCallC : String -> List @mir.MirMatchArm -> Int -> Int -> Bool
+fn armsHaveSelfTailCallC fnSym arms i n =
+  if i >= n then false
+  else
+    let arm = @list.get arms i
+    if hasSelfTailCallC fnSym arm.body arm.resultVal then true
+    else armsHaveSelfTailCallC fnSym arms (i + 1) n
+
+fn hasSelfTailCallC : String -> List @mir.MirStmt -> Int -> Bool
+fn hasSelfTailCallC fnSym stmts targetLocal =
+  let (tailIdx, effTarget) = findFastTailCallIdx stmts (@list.len stmts - 1) targetLocal
+  if tailIdx < 0 then false
+  else
+    match @list.get stmts tailIdx with
+      | @mir.MCallDirect dst sym _ _ -> dst == effTarget && sym == fnSym
+      | @mir.MIf _ tb eb dst tv ev ->
+        dst == effTarget && (hasSelfTailCallC fnSym tb tv || hasSelfTailCallC fnSym eb ev)
+      | @mir.MMatch _ arms dst ->
+        dst == effTarget && armsHaveSelfTailCallC fnSym arms 0 (@list.len arms)
+      | _ -> false
+
+fn emitFastTailArgDecls : MutableBuffer -> List @mir.MirValTy -> List Bool -> Int -> Int -> Unit
+fn emitFastTailArgDecls b ptys inv i n =
+  if i >= n then ()
+  else
+    let _ =
+      if boolAtFalse inv i then ()
+      else
+        let pt = @list.get ptys i
+        wl b ("    " ++ valTyC pt ++ " _ta_" ++ @int.toString i ++ " = " ++ valInitC pt ++ "; (void)_ta_" ++ @int.toString i ++ ";")
+    emitFastTailArgDecls b ptys inv (i + 1) n
+
+fn emitFastTailLoopAssignTemps : FastCEmitter -> String -> List Int -> List @mir.MirValTy -> Int -> Int -> Unit
+fn emitFastTailLoopAssignTemps e ind args ptys i n =
+  if i >= n then ()
+  else
+    let pt = @list.get ptys i
+    let _ =
+      if boolAtFalse e.invariantObjParams i then ()
+      else
+        let rhs = fastArgAs e args i pt
+        let init = if boolAtFalse e.variantObjParams i then "tky_retain_obj(" ++ rhs ++ ")" else rhs
+        wl e.out (ind ++ "_ta_" ++ @int.toString i ++ " = " ++ init ++ ";")
+    emitFastTailLoopAssignTemps e ind args ptys (i + 1) n
+
 fn emitFastTailLoopDecls : FastCEmitter -> String -> List Int -> List @mir.MirValTy -> Int -> Int -> Unit
 fn emitFastTailLoopDecls e ind args ptys i n =
   if i >= n then ()
   else
     let pt = @list.get ptys i
-    let _ = wl e.out (ind ++ valTyC pt ++ " _ta_" ++ @int.toString i ++ " = " ++ fastArgAs e args i pt ++ ";")
+    let _ =
+      if boolAtFalse e.invariantObjParams i then ()
+      else
+        let rhs = fastArgAs e args i pt
+        let init = if boolAtFalse e.variantObjParams i then "tky_retain_obj(" ++ rhs ++ ")" else rhs
+        wl e.out (ind ++ valTyC pt ++ " _ta_" ++ @int.toString i ++ " = " ++ init ++ ";")
     emitFastTailLoopDecls e ind args ptys (i + 1) n
+
+fn emitFastTailLoopResetLocals : FastCEmitter -> String -> Int -> Int -> Unit
+fn emitFastTailLoopResetLocals e ind i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastIsBorrowed e i then ()
+      else
+        match @list.get e.fm.localTys i with
+          | @mir.MvObj -> wl e.out (ind ++ "tky_release_obj(l_" ++ @int.toString i ++ "); l_" ++ @int.toString i ++ " = NULL;")
+          | @mir.MvVal -> wl e.out (ind ++ "tky_release(l_" ++ @int.toString i ++ "); l_" ++ @int.toString i ++ " = tky_unit();")
+          | _ -> ()
+    emitFastTailLoopResetLocals e ind (i + 1) n
+
+fn emitFastTailLoopReleaseParams : FastCEmitter -> String -> Int -> Int -> Unit
+fn emitFastTailLoopReleaseParams e ind i n =
+  if i >= n then ()
+  else
+    let _ =
+      if boolAtFalse e.variantObjParams i then
+        wl e.out (ind ++ "tky_release_obj(arg_" ++ @int.toString i ++ ");")
+      else ()
+    emitFastTailLoopReleaseParams e ind (i + 1) n
 
 fn emitFastTailLoopAssigns : FastCEmitter -> String -> Int -> Int -> Unit
 fn emitFastTailLoopAssigns e ind i n =
   if i >= n then ()
   else
-    let _ = wl e.out (ind ++ "arg_" ++ @int.toString i ++ " = _ta_" ++ @int.toString i ++ ";")
+    let _ =
+      if boolAtFalse e.invariantObjParams i then ()
+      else wl e.out (ind ++ "arg_" ++ @int.toString i ++ " = _ta_" ++ @int.toString i ++ ";")
     emitFastTailLoopAssigns e ind (i + 1) n
 
 fn emitFastMatchArmsTail : FastCEmitter -> List @mir.MirMatchArm -> Int -> Int -> Int -> Int -> String -> Bool -> Bool
@@ -1754,7 +1867,7 @@ fn emitFastMatchArmsTail e arms i n scrut dst ind allRet =
   else
     let arm = @list.get arms i
     let kw = if i == 0 then "if" else "} else if"
-    let sn = fastLocalName scrut
+    let sn = fastVarName e scrut
     let st = fastLocalTy e scrut
     let _ =
       match arm.cond with
@@ -1769,7 +1882,7 @@ fn emitFastMatchArmsTail e arms i n scrut dst ind allRet =
     let _ =
       if not didRet then
         let rty = fastLocalTy e arm.resultVal
-        emitFastAssign e inner dst (emitFastRetainExpr (fastLocalName arm.resultVal) rty) rty
+        emitFastAssign e inner dst (emitFastRetainExpr (fastVarName e arm.resultVal) rty) rty
       else ()
     let isAlways =
       match arm.cond with
@@ -1795,7 +1908,10 @@ fn emitFastStmtsTail e stmts targetLocal ind =
       let _ = emitFastStmts e stmts 0 n ind
       false
     else
-      let trailingCall = findTrailingCallIdx stmts (tailIdx - 1) n
+      let trailingCall =
+        if not e.needsCleanup && not (isObjOrValTy e.fm.retTy) then
+          findTrailingCallIdx stmts (tailIdx - 1) n
+        else (-1)
       let _ =
         if trailingCall >= 0 then
           let _ = emitFastStmts e stmts 0 trailingCall ind
@@ -1815,12 +1931,17 @@ fn emitFastStmtsTail e stmts targetLocal ind =
               let _ = @ref.set e.usedTailLoop 1
               let _ = wl e.out (ind ++ "{")
               let inner = ind ++ "    "
-              let _ = emitFastTailLoopDecls e inner args callee.paramTys 0 (@list.len args)
-              let _ = emitFastTailLoopAssigns e inner 0 (@list.len args)
-              let _ = wl e.out (inner ++ "goto tky_tail_loop;")
+              let _ =
+                if e.needsCleanup then
+                  let _ = emitFastTailLoopAssignTemps e inner args callee.paramTys 0 (@list.len args)
+                  wl e.out (inner ++ "goto tky_tail_reset;")
+                else
+                  let _ = emitFastTailLoopDecls e inner args callee.paramTys 0 (@list.len args)
+                  let _ = emitFastTailLoopAssigns e inner 0 (@list.len args)
+                  wl e.out (inner ++ "goto tky_tail_loop;")
               let _ = wl e.out (ind ++ "}")
               true
-            else if valTyEqC callee.retTy e.fm.retTy then
+            else if not e.needsCleanup && valTyEqC callee.retTy e.fm.retTy then
               let argStr = formatFastTypedArgs e args callee.paramTys 0 (@list.len args) (@mutableBuffer.new ())
               let callExpr = sym ++ "_fast(ctx" ++ argStr ++ ")"
               match callee.retTy with
@@ -1847,14 +1968,14 @@ fn emitFastStmtsTail e stmts targetLocal ind =
             let _ =
               if not tRet then
                 let tty = fastLocalTy e tv
-                emitFastAssign e inner dst (emitFastRetainExpr (fastLocalName tv) tty) tty
+                emitFastAssign e inner dst (emitFastRetainExpr (fastVarName e tv) tty) tty
               else ()
             let _ = wl e.out (ind ++ "} else {")
             let eRet = emitFastStmtsTail e eb ev inner
             let _ =
               if not eRet then
                 let ety = fastLocalTy e ev
-                emitFastAssign e inner dst (emitFastRetainExpr (fastLocalName ev) ety) ety
+                emitFastAssign e inner dst (emitFastRetainExpr (fastVarName e ev) ety) ety
               else ()
             let _ = wl e.out (ind ++ "}")
             let bothRet = tRet && eRet
@@ -1898,17 +2019,21 @@ fn emitFastStmt e stmt ind =
       match place with
         | @mir.PLocal id ->
           let sty = fastLocalTy e id
-          emitFastAssign e ind dst (emitFastRetainExpr (fastLocalName id) sty) sty
+          emitFastAssign e ind dst (emitFastRetainExpr (fastVarName e id) sty) sty
         | @mir.PParam idx ->
-          let pty = fastParamTy e idx
-          emitFastAssign e ind dst (emitFastRetainExpr ("arg_" ++ @int.toString idx) pty) pty
+          if fastIsBorrowed e dst then ()
+          else
+            let pty = fastParamTy e idx
+            emitFastAssign e ind dst (emitFastRetainExpr ("arg_" ++ @int.toString idx) pty) pty
         | @mir.PCapture _ -> ()
     | @mir.MRelease id ->
-      let ln = fastLocalName id
-      match fastLocalTy e id with
-        | @mir.MvObj -> wl e.out (ind ++ "tky_release_obj(" ++ ln ++ "); " ++ ln ++ " = NULL;")
-        | @mir.MvVal -> wl e.out (ind ++ "tky_release(" ++ ln ++ "); " ++ ln ++ " = tky_unit();")
-        | _ -> ()
+      if fastIsBorrowed e id then ()
+      else
+        let ln = fastVarName e id
+        match fastLocalTy e id with
+          | @mir.MvObj -> wl e.out (ind ++ "tky_release_obj(" ++ ln ++ "); " ++ ln ++ " = NULL;")
+          | @mir.MvVal -> wl e.out (ind ++ "tky_release(" ++ ln ++ "); " ++ ln ++ " = tky_unit();")
+          | _ -> ()
     | @mir.MConstInt dst v -> emitFastAssign e ind dst (@int.toString v ++ "LL") @mir.MvInt
     | @mir.MConstBool dst b -> emitFastAssign e ind dst (if b then "true" else "false") @mir.MvBool
     | @mir.MConstStr dst s ->
@@ -1916,7 +2041,7 @@ fn emitFastStmt e stmt ind =
       emitFastAssign e ind dst ("tky_str_new(\"" ++ esc ++ "\", " ++ @int.toString (@str.len s) ++ ")") @mir.MvVal
     | @mir.MConstUnit dst -> emitFastAssign e ind dst "0" @mir.MvUnit
     | @mir.MUnary dst op operand ->
-      let on = fastLocalName operand
+      let on = fastVarName e operand
       let ot = fastLocalTy e operand
       match op with
         | @syn.OpNeg -> emitFastAssign e ind dst ("(-" ++ convertExprC on ot @mir.MvInt ++ ")") @mir.MvInt
@@ -1931,7 +2056,10 @@ fn emitFastStmt e stmt ind =
         else "TKY_OBJ_ERROR"
       let nf = @list.len fields
       if nf == 0 then
-        emitFastAssign e ind dst ("tky_box_new_obj(" ++ kindC ++ ", " ++ @int.toString tag ++ ", 0, NULL)") @mir.MvObj
+        if kind == 3 && tag >= 0 && tag < 64 then
+          emitFastAssign e ind dst ("tky_adt_unit_obj(" ++ @int.toString tag ++ "U)") @mir.MvObj
+        else
+          emitFastAssign e ind dst ("tky_box_new_obj(" ++ kindC ++ ", " ++ @int.toString tag ++ ", 0, NULL)") @mir.MvObj
       else
         let id = @int.toString (freshFastId e)
         let fstr = formatFastValArray e fields 0 nf (@mutableBuffer.new ())
@@ -1964,11 +2092,11 @@ fn emitFastStmt e stmt ind =
       let _ = wl e.out (ind ++ "if (" ++ fastArgAs e [cond] 0 @mir.MvBool ++ ") {")
       let _ = emitFastStmts e tb 0 (@list.len tb) inner
       let tty = fastLocalTy e tv
-      let _ = emitFastAssign e inner dst (emitFastRetainExpr (fastLocalName tv) tty) tty
+      let _ = emitFastAssign e inner dst (emitFastRetainExpr (fastVarName e tv) tty) tty
       let _ = wl e.out (ind ++ "} else {")
       let _ = emitFastStmts e eb 0 (@list.len eb) inner
       let ety = fastLocalTy e ev
-      let _ = emitFastAssign e inner dst (emitFastRetainExpr (fastLocalName ev) ety) ety
+      let _ = emitFastAssign e inner dst (emitFastRetainExpr (fastVarName e ev) ety) ety
       wl e.out (ind ++ "}")
     | @mir.MMatch scrut arms dst -> emitFastMatchArms e arms 0 (@list.len arms) scrut dst ind
     | _ -> ()
@@ -1980,13 +2108,16 @@ fn emitFastFnParams b ptys i n =
     let _ = w b (", " ++ valTyC (@list.get ptys i) ++ " arg_" ++ @int.toString i)
     emitFastFnParams b ptys (i + 1) n
 
-fn emitFastLocalDecls : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Unit
-fn emitFastLocalDecls b ltys i n =
+fn emitFastLocalDecls : MutableBuffer -> List @mir.MirValTy -> List Int -> Int -> Int -> Unit
+fn emitFastLocalDecls b ltys bp i n =
   if i >= n then ()
   else
-    let vt = @list.get ltys i
-    let _ = wl b ("    " ++ valTyC vt ++ " l_" ++ @int.toString i ++ " = " ++ valInitC vt ++ "; (void)l_" ++ @int.toString i ++ ";")
-    emitFastLocalDecls b ltys (i + 1) n
+    let _ =
+      if borrowedParamAt bp i >= 0 then ()
+      else
+        let vt = @list.get ltys i
+        wl b ("    " ++ valTyC vt ++ " l_" ++ @int.toString i ++ " = " ++ valInitC vt ++ "; (void)l_" ++ @int.toString i ++ ";")
+    emitFastLocalDecls b ltys bp (i + 1) n
 
 fn emitFastParamVoids : MutableBuffer -> Int -> Int -> Unit
 fn emitFastParamVoids b i n =
@@ -1995,16 +2126,38 @@ fn emitFastParamVoids b i n =
     let _ = wl b ("    (void)arg_" ++ @int.toString i ++ ";")
     emitFastParamVoids b (i + 1) n
 
-fn emitFastLocalReleases : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Unit
-fn emitFastLocalReleases b ltys i n =
+fn emitFastEntryRetains : MutableBuffer -> List Bool -> Int -> Int -> Unit
+fn emitFastEntryRetains b varObj i n =
   if i >= n then ()
   else
     let _ =
-      match @list.get ltys i with
-        | @mir.MvObj -> wl b ("    tky_release_obj(l_" ++ @int.toString i ++ ");")
-        | @mir.MvVal -> wl b ("    tky_release(l_" ++ @int.toString i ++ ");")
-        | _ -> ()
-    emitFastLocalReleases b ltys (i + 1) n
+      if @list.get varObj i then
+        wl b ("    tky_retain_obj(arg_" ++ @int.toString i ++ ");")
+      else ()
+    emitFastEntryRetains b varObj (i + 1) n
+
+fn emitFastLocalReleases : MutableBuffer -> List @mir.MirValTy -> List Int -> Int -> Int -> Unit
+fn emitFastLocalReleases b ltys bp i n =
+  if i >= n then ()
+  else
+    let _ =
+      if borrowedParamAt bp i >= 0 then ()
+      else
+        match @list.get ltys i with
+          | @mir.MvObj -> wl b ("    tky_release_obj(l_" ++ @int.toString i ++ ");")
+          | @mir.MvVal -> wl b ("    tky_release(l_" ++ @int.toString i ++ ");")
+          | _ -> ()
+    emitFastLocalReleases b ltys bp (i + 1) n
+
+fn emitFastVariantParamReleases : MutableBuffer -> List Bool -> Int -> Int -> Unit
+fn emitFastVariantParamReleases b varObj i n =
+  if i >= n then ()
+  else
+    let _ =
+      if @list.get varObj i then
+        wl b ("    tky_release_obj(arg_" ++ @int.toString i ++ ");")
+      else ()
+    emitFastVariantParamReleases b varObj (i + 1) n
 
 fn emitFastFwdDecls : MutableBuffer -> MutableMap String @mir.MirFnFastMeta -> List @mir.MirFn -> Int -> Int -> Unit
 fn emitFastFwdDecls b fastFns fns lo hi =
@@ -2057,51 +2210,83 @@ fn emitWrapperUnboxedArgs b ptys i n =
 
 fn emitOneFastFn : MutableBuffer -> Ref -> MutableMap String @mir.MirFnFastMeta -> @mir.MirFn -> @mir.MirFnFastMeta -> Unit
 fn emitOneFastFn out nextLabel fastFns f fm =
-  let hasObj = anyObjOrValLocal fm.localTys 0 (@list.len fm.localTys)
+  let hasOwnedObj = anyOwnedObjOrValLocal fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
+  let useSelfLoop = hasSelfTailCallC f.symbol f.body f.retLocal
+  let varObjParams = buildVariantObjParams fm.paramTys fm.invariantObjParams useSelfLoop 0 (@list.len fm.paramTys) (@mutableArray.new ())
+  let hasVarObj = anyTrueBool varObjParams 0 (@list.len varObjParams)
+  let needsCleanup = hasOwnedObj || hasVarObj
   let bodyBuf = @mutableBuffer.new ()
   let usedTailLoop = @ref.new 0
   let em = FastCEmitter {
     out = bodyBuf, nextLabel = nextLabel, fm = fm, fastFns = fastFns,
-    hasObjLocals = hasObj, fnSym = f.symbol, usedTailLoop = usedTailLoop
+    needsCleanup = needsCleanup, invariantObjParams = fm.invariantObjParams,
+    variantObjParams = varObjParams, fnSym = f.symbol, usedTailLoop = usedTailLoop
   }
   let allRet =
-    if not hasObj then
+    if useSelfLoop || not needsCleanup then
       emitFastStmtsTail em f.body f.retLocal "    "
     else
       let _ = emitFastStmts em f.body 0 (@list.len f.body) "    "
       false
   let bodyStr = @mutableBuffer.toString bodyBuf
+  let hasCleanupJump = @str.contains bodyStr "goto cleanup;"
+  let hasTailResetJump = @str.contains bodyStr "goto tky_tail_reset;"
   let _ = w out ("static " ++ valRetTyC fm.retTy ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* ctx")
   let _ = emitFastFnParams out fm.paramTys 0 (@list.len fm.paramTys)
   let _ = wl out ") {"
   let _ = emitFastParamVoids out 0 (@list.len fm.paramTys)
-  let _ = emitFastLocalDecls out fm.localTys 0 (@list.len fm.localTys)
+  let _ = emitFastLocalDecls out fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
+  let _ = if hasTailResetJump then emitFastTailArgDecls out fm.paramTys fm.invariantObjParams 0 (@list.len fm.paramTys) else ()
   let _ =
-    if hasObj then
+    if needsCleanup then
       match fm.retTy with
         | @mir.MvUnit -> ()
         | _ -> wl out ("    " ++ valTyC fm.retTy ++ " _ret = " ++ valInitC fm.retTy ++ ";")
     else ()
+  let _ = if hasVarObj then emitFastEntryRetains out varObjParams 0 (@list.len varObjParams) else ()
   let _ = if @ref.get usedTailLoop != 0 then wl out "tky_tail_loop:" else ()
   let _ = w out bodyStr
-  let retName = fastLocalName f.retLocal
+  let retName = fastVarName em f.retLocal
   let retLocalTy = fastLocalTy em f.retLocal
   let _ =
-    if hasObj then
+    if needsCleanup then
+      let emitCleanupLabel = hasCleanupJump || (not allRet && hasTailResetJump)
       let _ =
+        if not allRet then
+          let _ =
+            match fm.retTy with
+              | @mir.MvUnit -> ()
+              | _ ->
+                let _ = wl out ("    _ret = " ++ convertExprC retName retLocalTy fm.retTy ++ ";")
+                if fastIsBorrowed em f.retLocal then ()
+                else
+                  match retLocalTy with
+                    | @mir.MvObj -> wl out ("    " ++ retName ++ " = NULL;")
+                    | @mir.MvVal -> wl out ("    " ++ retName ++ " = tky_unit();")
+                    | _ -> ()
+          if hasTailResetJump then wl out "    goto cleanup;" else ()
+        else ()
+      let _ =
+        if hasTailResetJump then
+          let resetEm = FastCEmitter {
+            out = out, nextLabel = nextLabel, fm = fm, fastFns = fastFns,
+            needsCleanup = needsCleanup, invariantObjParams = fm.invariantObjParams,
+            variantObjParams = varObjParams, fnSym = f.symbol, usedTailLoop = usedTailLoop
+          }
+          let _ = wl out "tky_tail_reset:"
+          let _ = emitFastTailLoopResetLocals resetEm "    " 0 (@list.len fm.localTys)
+          let _ = emitFastTailLoopReleaseParams resetEm "    " 0 (@list.len fm.paramTys)
+          let _ = emitFastTailLoopAssigns resetEm "    " 0 (@list.len fm.paramTys)
+          wl out "    goto tky_tail_loop;"
+        else ()
+      if not allRet || emitCleanupLabel then
+        let _ = if emitCleanupLabel then wl out "cleanup:" else ()
+        let _ = emitFastLocalReleases out fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
+        let _ = emitFastVariantParamReleases out varObjParams 0 (@list.len varObjParams)
         match fm.retTy with
-          | @mir.MvUnit -> ()
-          | _ ->
-            let _ = wl out ("    _ret = " ++ convertExprC retName retLocalTy fm.retTy ++ ";")
-            match retLocalTy with
-              | @mir.MvObj -> wl out ("    " ++ retName ++ " = NULL;")
-              | @mir.MvVal -> wl out ("    " ++ retName ++ " = tky_unit();")
-              | _ -> ()
-      let _ = if @str.contains bodyStr "goto cleanup;" then wl out "cleanup:" else ()
-      let _ = emitFastLocalReleases out fm.localTys 0 (@list.len fm.localTys)
-      match fm.retTy with
-        | @mir.MvUnit -> wl out "    return;"
-        | _ -> wl out "    return _ret;"
+          | @mir.MvUnit -> wl out "    return;"
+          | _ -> wl out "    return _ret;"
+      else ()
     else if not allRet then
       match fm.retTy with
         | @mir.MvUnit -> wl out "    return;"

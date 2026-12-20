@@ -25,11 +25,38 @@ fn fastIsObjOrVal vt =
     | @mir.MvVal -> true
     | _ -> false
 
-fn fastAnyObjOrVal : List @mir.MirValTy -> Int -> Int -> Bool
-fn fastAnyObjOrVal xs i n =
+fn fastBorrowedAt : List Int -> Int -> Int
+fn fastBorrowedAt bp i =
+  if i >= 0 && i < @list.len bp then @list.get bp i
+  else (-1)
+
+fn fastBoolAt : List Bool -> Int -> Bool
+fn fastBoolAt xs i =
+  if i >= 0 && i < @list.len xs then @list.get xs i
+  else false
+
+fn fastAnyBool : List Bool -> Int -> Int -> Bool
+fn fastAnyBool xs i n =
   if i >= n then false
-  else if fastIsObjOrVal (@list.get xs i) then true
-  else fastAnyObjOrVal xs (i + 1) n
+  else if @list.get xs i then true
+  else fastAnyBool xs (i + 1) n
+
+fn wfBuildVariantObjParams : List @mir.MirValTy -> List Bool -> Bool -> Int -> Int -> MutableArray Bool -> List Bool
+fn wfBuildVariantObjParams ptys inv useSelfLoop i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let isObj =
+      match @list.get ptys i with
+        | @mir.MvObj -> true
+        | _ -> false
+    let _ = @mutableArray.push out (useSelfLoop && isObj && not (fastBoolAt inv i))
+    wfBuildVariantObjParams ptys inv useSelfLoop (i + 1) n out
+
+fn fastAnyOwnedObjOrVal : List @mir.MirValTy -> List Int -> Int -> Int -> Bool
+fn fastAnyOwnedObjOrVal xs bp i n =
+  if i >= n then false
+  else if fastBorrowedAt bp i < 0 && fastIsObjOrVal (@list.get xs i) then true
+  else fastAnyOwnedObjOrVal xs bp (i + 1) n
 
 fn fastLocalTyAt : List @mir.MirValTy -> Int -> @mir.MirValTy
 fn fastLocalTyAt tys i =
@@ -38,7 +65,7 @@ fn fastLocalTyAt tys i =
 
 fn fastDummyMeta : Unit -> @mir.MirFnFastMeta
 fn fastDummyMeta () =
-  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [] }
+  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
 
 fn fastIsValTag : @mir.MirValTy -> Int
 fn fastIsValTag vt =
@@ -71,8 +98,8 @@ fn emitFastFuelSafepoint fb rt ctxLocal tmpI32 cancelDepth =
 fn emitFastRetainObj : FuncBuf -> WasmRt -> Int -> Unit
 fn emitFastRetainObj fb _rt objLocal =
   let _ = localGet fb objLocal
-  let _ = i32Const fb 0
-  let _ = op fb 71
+  let _ = i32Const fb 1600
+  let _ = op fb 79
   let _ = ifEmpty fb
   let _ = localGet fb objLocal
   let _ = localGet fb objLocal
@@ -85,8 +112,8 @@ fn emitFastRetainObj fb _rt objLocal =
 fn emitFastReleaseObj : FuncBuf -> WasmRt -> Int -> Int -> Unit
 fn emitFastReleaseObj fb rt objLocal tmpI64 =
   let _ = localGet fb objLocal
-  let _ = i32Const fb 0
-  let _ = op fb 71
+  let _ = i32Const fb 1600
+  let _ = op fb 79
   let _ = ifEmpty fb
   let _ = localGet fb objLocal
   let _ = i64Load fb 3 0
@@ -157,7 +184,10 @@ record WasmFastEmit {
   fastFns : MutableMap String @mir.MirFnFastMeta,
   fastFnIdx : MutableMap String Int,
   hasFrame : Bool,
-  hasObjLocals : Bool,
+  needsCleanup : Bool,
+  invariantObjParams : List Bool,
+  variantObjParams : List Bool,
+  tailArgLocs : MutableArray Int,
   framePtr : Int,
   tmpI32 : Int,
   tmpI32b : Int,
@@ -167,8 +197,12 @@ record WasmFastEmit {
   vLoc : MutableArray Int,
   cleanupDepth : Int,
   fnSym : String,
-  tailLoopDepth : Int
+  tailLoopDepth : Int,
+  tailBackedgeDepth : Int
 }
+
+fn wfIsBorrowed : WasmFastEmit -> Int -> Bool
+fn wfIsBorrowed e id = fastBorrowedAt e.fm.borrowedParam id >= 0
 
 fn wfTy : WasmFastEmit -> Int -> @mir.MirValTy
 fn wfTy e id = fastLocalTyAt e.fm.localTys id
@@ -947,14 +981,12 @@ fn wfEmitBuiltinFallback e dst name args =
     | "mutableArray.toArray" ->
       let _ = wfPushAsI32 e (@list.get args 0)
       let _ = i32Const e.fb 19
-      let _ = i32Const e.fb 0
-      let _ = callFn e.fb e.rt.arrClone
+      let _ = callFn e.fb e.rt.arrConvert
       wfAssignValTop e dst @mir.MvObj
     | "mutableArray.fromArray" ->
       let _ = wfPushAsI32 e (@list.get args 0)
       let _ = i32Const e.fb 22
-      let _ = i32Const e.fb 0
-      let _ = callFn e.fb e.rt.arrClone
+      let _ = callFn e.fb e.rt.arrConvert
       wfAssignValTop e dst @mir.MvObj
     | "mutableArray.toList" ->
       let _ = wfPushAsI32 e (@list.get args 0)
@@ -1316,7 +1348,7 @@ fn wfEmitMatchCond e cond scrut =
       let _ = i32Const e.fb (if b then 1 else 0)
       op e.fb 70
     | @mir.CondStrEq lit ->
-      let off = @mutableMap.getOr e.si.offsets lit 64
+      let off = @mutableMap.getOr e.si.offsets lit 1600
       let len = @mutableMap.getOr e.si.lens lit 0
       let _ = i32Const e.fb off
       let _ = i32Const e.fb len
@@ -1362,24 +1394,26 @@ fn wfEmitStmt e stmt =
       match place with
         | @mir.PLocal id -> wfCopyRetained e dst id
         | @mir.PParam idx ->
-          let pty = @list.get e.fm.paramTys idx
-          let pl = 1 + idx
-          match pty with
-            | @mir.MvInt ->
-              let _ = localGet e.fb pl
-              wfAssignValTop e dst @mir.MvInt
-            | @mir.MvBool ->
-              let _ = localGet e.fb pl
-              wfAssignValTop e dst @mir.MvBool
-            | @mir.MvUnit -> wfAssignUnit e dst
-            | @mir.MvObj ->
-              let _ = emitFastRetainObj e.fb e.rt pl
-              let _ = localGet e.fb pl
-              wfAssignValTop e dst @mir.MvObj
-            | @mir.MvVal -> wfAssignUnit e dst
+          if wfIsBorrowed e dst then ()
+          else
+            let pty = @list.get e.fm.paramTys idx
+            let pl = 1 + idx
+            match pty with
+              | @mir.MvInt ->
+                let _ = localGet e.fb pl
+                wfAssignValTop e dst @mir.MvInt
+              | @mir.MvBool ->
+                let _ = localGet e.fb pl
+                wfAssignValTop e dst @mir.MvBool
+              | @mir.MvUnit -> wfAssignUnit e dst
+              | @mir.MvObj ->
+                let _ = emitFastRetainObj e.fb e.rt pl
+                let _ = localGet e.fb pl
+                wfAssignValTop e dst @mir.MvObj
+              | @mir.MvVal -> wfAssignUnit e dst
         | @mir.PCapture _ -> ()
     | @mir.MRelease id ->
-      if fastIsObjOrVal (wfTy e id) then wfAssignUnit e id else ()
+      if not (wfIsBorrowed e id) && fastIsObjOrVal (wfTy e id) then wfAssignUnit e id else ()
     | @mir.MConstInt dst v ->
       let _ = i64Const e.fb v
       wfAssignValTop e dst @mir.MvInt
@@ -1387,7 +1421,7 @@ fn wfEmitStmt e stmt =
       let _ = i32Const e.fb (if b then 1 else 0)
       wfAssignValTop e dst @mir.MvBool
     | @mir.MConstStr dst s ->
-      let off = @mutableMap.getOr e.si.offsets s 64
+      let off = @mutableMap.getOr e.si.offsets s 1600
       let len = @mutableMap.getOr e.si.lens s 0
       let _ = i32Const e.fb off
       let _ = i32Const e.fb len
@@ -1409,18 +1443,22 @@ fn wfEmitStmt e stmt =
     | @mir.MBinarySafe dst opKind lhs rhs -> wfEmitBinary e dst opKind lhs rhs
     | @mir.MMakeBox dst kind tag fields ->
       let nf = @list.len fields
-      let _ = wfWriteScratch e fields 0 nf
-      let _ = i32Const e.fb kind
-      let _ = i32Const e.fb tag
-      let _ = i32Const e.fb nf
-      let _ =
-        if nf == 0 then i32Const e.fb 0
-        else
-          let _ = localGet e.fb e.framePtr
-          let _ = i32Const e.fb 16
-          op e.fb 106
-      let _ = callFn e.fb e.rt.boxNew
-      wfAssignValTop e dst @mir.MvObj
+      if kind == 3 && nf == 0 && tag >= 0 && tag < 64 then
+        let _ = i32Const e.fb (64 + tag * 24)
+        wfAssignValTop e dst @mir.MvObj
+      else
+        let _ = wfWriteScratch e fields 0 nf
+        let _ = i32Const e.fb kind
+        let _ = i32Const e.fb tag
+        let _ = i32Const e.fb nf
+        let _ =
+          if nf == 0 then i32Const e.fb 0
+          else
+            let _ = localGet e.fb e.framePtr
+            let _ = i32Const e.fb 16
+            op e.fb 106
+        let _ = callFn e.fb e.rt.boxNew
+        wfAssignValTop e dst @mir.MvObj
     | @mir.MBoxGet dst target idx -> wfEmitBoxGet e dst target idx
     | @mir.MBoxTag dst target ->
       let _ = wfPushAsI32 e target
@@ -1505,7 +1543,7 @@ fn wfCanTailCall e sym args =
     let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
     if not (fastScalarRetMatch e.fm.retTy callee.retTy) then false
     else
-      not e.hasObjLocals && wfAllScalarArgs e args 0 (@list.len args)
+      not e.needsCleanup && wfAllScalarArgs e args 0 (@list.len args)
 
 fn wfAllScalarArgs : WasmFastEmit -> List Int -> Int -> Int -> Bool
 fn wfAllScalarArgs e args i n =
@@ -1661,6 +1699,87 @@ fn wfEmitCallDirect e dst sym args skipCancel =
         let _ = localGet e.fb e.tmpI32
         wfAssignValTop e dst callee.retTy
 
+fn wfEvalTailArgs : WasmFastEmit -> List Int -> List @mir.MirValTy -> Int -> Int -> Unit
+fn wfEvalTailArgs e args ptys i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBoolAt e.invariantObjParams i then ()
+      else
+        let aid = @list.get args i
+        let tl = @mutableArray.get e.tailArgLocs i
+        let pt = @list.get ptys i
+        let _ =
+          match pt with
+            | @mir.MvInt -> wfPushAsI64 e aid
+            | @mir.MvVal -> localGet e.fb (wfLoc e aid)
+            | _ -> wfPushAsI32 e aid
+        let _ = localSet e.fb tl
+        if fastBoolAt e.variantObjParams i then
+          emitFastRetainObj e.fb e.rt tl
+        else ()
+    wfEvalTailArgs e args ptys (i + 1) n
+
+fn wfResetOwnedLocals : WasmFastEmit -> Int -> Int -> Unit
+fn wfResetOwnedLocals e i n =
+  if i >= n then ()
+  else
+    let _ =
+      if wfIsBorrowed e i then ()
+      else
+        match @list.get e.fm.localTys i with
+          | @mir.MvObj ->
+            let l = @mutableArray.get e.vLoc i
+            let _ = emitFastReleaseObj e.fb e.rt l e.tmpI64
+            let _ = i32Const e.fb 0
+            localSet e.fb l
+          | @mir.MvVal ->
+            let l = @mutableArray.get e.vLoc i
+            let _ = localGet e.fb l
+            let _ = i32Load e.fb 2 0
+            let _ = localGet e.fb l
+            let _ = i64Load e.fb 3 8
+            let _ = callFn e.fb e.rt.release
+            let _ = localGet e.fb l
+            let _ = i32Const e.fb 0
+            let _ = i32Store e.fb 2 0
+            let _ = localGet e.fb l
+            let _ = i64Const e.fb 0
+            i64Store e.fb 3 8
+          | _ -> ()
+    wfResetOwnedLocals e (i + 1) n
+
+fn wfReleaseVariantParams : FuncBuf -> WasmRt -> List Bool -> Int -> Int -> Int -> Unit
+fn wfReleaseVariantParams fb rt varObj tmpI64 i n =
+  if i >= n then ()
+  else
+    let _ =
+      if @list.get varObj i then
+        emitFastReleaseObj fb rt (1 + i) tmpI64
+      else ()
+    wfReleaseVariantParams fb rt varObj tmpI64 (i + 1) n
+
+fn wfRetainVariantParams : FuncBuf -> WasmRt -> List Bool -> Int -> Int -> Unit
+fn wfRetainVariantParams fb rt varObj i n =
+  if i >= n then ()
+  else
+    let _ =
+      if @list.get varObj i then
+        emitFastRetainObj fb rt (1 + i)
+      else ()
+    wfRetainVariantParams fb rt varObj (i + 1) n
+
+fn wfCopyTailArgsToParams : WasmFastEmit -> Int -> Int -> Unit
+fn wfCopyTailArgsToParams e i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBoolAt e.invariantObjParams i then ()
+      else
+        let _ = localGet e.fb (@mutableArray.get e.tailArgLocs i)
+        localSet e.fb (1 + i)
+    wfCopyTailArgsToParams e (i + 1) n
+
 fn wfEmitStmtsTail : WasmFastEmit -> List @mir.MirStmt -> Int -> Bool
 fn wfEmitStmtsTail e stmts targetLocal =
   let n = @list.len stmts
@@ -1670,7 +1789,7 @@ fn wfEmitStmtsTail e stmts targetLocal =
     false
   else
     let trailingCall =
-      if not e.hasObjLocals && not e.hasFrame && not (fastIsObjOrVal e.fm.retTy) then
+      if not e.needsCleanup && not e.hasFrame && not (fastIsObjOrVal e.fm.retTy) then
         wfFindTrailingCallIdx stmts (tailIdx - 1) n
       else (-1)
     let _ =
@@ -1714,19 +1833,24 @@ fn wfEmitStmtsTail e stmts targetLocal =
           let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
           false
       | @mir.MCallDirect dst sym args _ ->
-        if dst == effTarget && wfCanTailCall e sym args then
+        if dst == effTarget && sym == e.fnSym && e.tailLoopDepth >= 0 then
           let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
-          if sym == e.fnSym && e.tailLoopDepth >= 0 then
-            let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
-            let _ = wfSetParamsRev e.fb (@list.len args - 1)
-            let _ = brTo e.fb e.tailLoopDepth
-            true
-          else
-            let fidx = @mutableMap.getOr e.fastFnIdx sym 0
-            let _ = localGet e.fb 0
-            let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
-            let _ = returnCall e.fb fidx
-            true
+          let _ =
+            if e.needsCleanup then
+              let _ = wfEvalTailArgs e args callee.paramTys 0 (@list.len args)
+              brTo e.fb e.tailBackedgeDepth
+            else
+              let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
+              let _ = wfSetParamsRev e.fb (@list.len args - 1)
+              brTo e.fb e.tailLoopDepth
+          true
+        else if dst == effTarget && wfCanTailCall e sym args then
+          let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
+          let fidx = @mutableMap.getOr e.fastFnIdx sym 0
+          let _ = localGet e.fb 0
+          let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
+          let _ = returnCall e.fb fidx
+          true
         else
           let _ = wfEmitStmt e tailStmt
           let _ = if tailIdx + 1 < n then wfEmitStmts e stmts (tailIdx + 1) n else ()
@@ -1753,29 +1877,47 @@ fn wfEmitMatchArmsTail e arms i n scrut dst doneD =
     let _ = endOp e.fb
     wfEmitMatchArmsTail e arms (i + 1) n scrut dst doneD
 
-fn wfAllocLocals : FuncBuf -> List @mir.MirValTy -> Int -> Int -> MutableArray Int -> Unit
-fn wfAllocLocals fb ltys i n out =
+fn wfAllocLocals : FuncBuf -> List @mir.MirValTy -> List Int -> Int -> Int -> MutableArray Int -> Unit
+fn wfAllocLocals fb ltys bp i n out =
   if i >= n then ()
   else
-    let _ = @mutableArray.push out (addLocal fb (fastValWasmTy (@list.get ltys i)))
-    wfAllocLocals fb ltys (i + 1) n out
+    let b = fastBorrowedAt bp i
+    let _ =
+      if b >= 0 then
+        @mutableArray.push out (1 + b)
+      else
+        @mutableArray.push out (addLocal fb (fastValWasmTy (@list.get ltys i)))
+    wfAllocLocals fb ltys bp (i + 1) n out
 
-fn wfReleaseObjLocals : FuncBuf -> WasmRt -> List @mir.MirValTy -> MutableArray Int -> Int -> Int -> Int -> Unit
-fn wfReleaseObjLocals fb rt ltys vLoc tmpI64 i n =
+fn wfAllocTailArgs : FuncBuf -> List @mir.MirValTy -> List Bool -> Int -> Int -> MutableArray Int -> Unit
+fn wfAllocTailArgs fb ptys inv i n out =
   if i >= n then ()
   else
     let _ =
-      match @list.get ltys i with
-        | @mir.MvObj -> emitFastReleaseObj fb rt (@mutableArray.get vLoc i) tmpI64
-        | @mir.MvVal ->
-          let l = @mutableArray.get vLoc i
-          let _ = localGet fb l
-          let _ = i32Load fb 2 0
-          let _ = localGet fb l
-          let _ = i64Load fb 3 8
-          callFn fb rt.release
-        | _ -> ()
-    wfReleaseObjLocals fb rt ltys vLoc tmpI64 (i + 1) n
+      if fastBoolAt inv i then
+        @mutableArray.push out (-1)
+      else
+        @mutableArray.push out (addLocal fb (fastValWasmTy (@list.get ptys i)))
+    wfAllocTailArgs fb ptys inv (i + 1) n out
+
+fn wfReleaseObjLocals : FuncBuf -> WasmRt -> List @mir.MirValTy -> List Int -> MutableArray Int -> Int -> Int -> Int -> Unit
+fn wfReleaseObjLocals fb rt ltys bp vLoc tmpI64 i n =
+  if i >= n then ()
+  else
+    let _ =
+      if fastBorrowedAt bp i >= 0 then ()
+      else
+        match @list.get ltys i with
+          | @mir.MvObj -> emitFastReleaseObj fb rt (@mutableArray.get vLoc i) tmpI64
+          | @mir.MvVal ->
+            let l = @mutableArray.get vLoc i
+            let _ = localGet fb l
+            let _ = i32Load fb 2 0
+            let _ = localGet fb l
+            let _ = i64Load fb 3 8
+            callFn fb rt.release
+          | _ -> ()
+    wfReleaseObjLocals fb rt ltys bp vLoc tmpI64 (i + 1) n
 
 fn wfCountValLocals : List @mir.MirValTy -> Int -> Int -> Int -> Int
 fn wfCountValLocals ltys i n acc =
@@ -1821,10 +1963,16 @@ pub fn emitFastWasmFn rt si fastFns fastFnIdx f fm =
   let tmpI64b = addLocal fb i64
   let retTmp = addLocal fb (fastValWasmTy fm.retTy)
   let vLoc = @mutableArray.new ()
-  let _ = wfAllocLocals fb fm.localTys 0 (@list.len fm.localTys) vLoc
+  let _ = wfAllocLocals fb fm.localTys fm.borrowedParam 0 (@list.len fm.localTys) vLoc
   let valCount = wfCountValLocals fm.localTys 0 (@list.len fm.localTys) 0
   let hasFrame = valCount > 0 || scanNeedsFrameStmts f.body fm.localTys 0 (@list.len f.body)
-  let hasObjLocals = fastAnyObjOrVal fm.localTys 0 (@list.len fm.localTys)
+  let hasOwnedObjLocals = fastAnyOwnedObjOrVal fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
+  let useSelfLoop = wfHasSelfTailCall f.symbol f.body f.retLocal
+  let varObjParams = wfBuildVariantObjParams fm.paramTys fm.invariantObjParams useSelfLoop 0 (@list.len fm.paramTys) (@mutableArray.new ())
+  let hasVarObj = fastAnyBool varObjParams 0 (@list.len varObjParams)
+  let needsCleanup = hasOwnedObjLocals || hasVarObj
+  let tailArgLocs = @mutableArray.new ()
+  let _ = if useSelfLoop && needsCleanup then wfAllocTailArgs fb fm.paramTys fm.invariantObjParams 0 (@list.len fm.paramTys) tailArgLocs else ()
   let maxScratch = if hasFrame then wfMaxScratchArgs f.body 0 (@list.len f.body) 0 else 0
   let frameSize = if hasFrame then ((16 + maxScratch * 16 + valCount * 16 + 15) / 16) * 16 else 0
   let _ =
@@ -1841,52 +1989,68 @@ pub fn emitFastWasmFn rt si fastFns fastFnIdx f fm =
       let _ = wfInitFramePtrs fb fm.localTys vLoc framePtr 0 (@list.len fm.localTys) offRef
       ()
     else ()
+  let _ = if hasVarObj then wfRetainVariantParams fb rt varObjParams 0 (@list.len varObjParams) else ()
   let cleanupDepth = blockEmpty fb
-  let useSelfLoop = not hasFrame && not hasObjLocals && wfHasSelfTailCall f.symbol f.body f.retLocal
   let tailLoopDepth = if useSelfLoop then loopEmpty fb else (-1)
+  let tailBackedgeDepth = if useSelfLoop && needsCleanup then blockEmpty fb else (-1)
   let em = WasmFastEmit {
     fb = fb, rt = rt, si = si, fm = fm, fastFns = fastFns, fastFnIdx = fastFnIdx,
-    hasFrame = hasFrame, hasObjLocals = hasObjLocals, framePtr = framePtr,
+    hasFrame = hasFrame, needsCleanup = needsCleanup,
+    invariantObjParams = fm.invariantObjParams, variantObjParams = varObjParams,
+    tailArgLocs = tailArgLocs, framePtr = framePtr,
     tmpI32 = tmpI32, tmpI32b = tmpI32b, tmpI64 = tmpI64, tmpI64b = tmpI64b,
     retTmp = retTmp, vLoc = vLoc, cleanupDepth = cleanupDepth,
-    fnSym = f.symbol, tailLoopDepth = tailLoopDepth
+    fnSym = f.symbol, tailLoopDepth = tailLoopDepth, tailBackedgeDepth = tailBackedgeDepth
   }
   let alreadyRet =
-    if not hasFrame && not hasObjLocals then
+    if useSelfLoop || (not hasFrame && not needsCleanup) then
       wfEmitStmtsTail em f.body f.retLocal
     else
       let _ = wfEmitStmts em f.body 0 (@list.len f.body)
       false
   let _ =
     if not alreadyRet then
-      match fm.retTy with
-        | @mir.MvUnit -> ()
-        | @mir.MvObj ->
-          let _ = wfPushAsI32 em f.retLocal
-          let _ = localSet fb retTmp
-          match wfTy em f.retLocal with
-            | @mir.MvObj ->
-              let _ = i32Const fb 0
-              localSet fb (wfLoc em f.retLocal)
-            | @mir.MvVal ->
-              let rl = wfLoc em f.retLocal
-              let _ = localGet fb rl
-              let _ = i32Const fb 0
-              let _ = i32Store fb 2 0
-              let _ = localGet fb rl
-              let _ = i64Const fb 0
-              i64Store fb 3 8
-            | _ -> ()
-        | @mir.MvInt ->
-          let _ = wfPushAsI64 em f.retLocal
-          localSet fb retTmp
-        | _ ->
-          let _ = wfPushAsI32 em f.retLocal
-          localSet fb retTmp
+      let _ =
+        match fm.retTy with
+          | @mir.MvUnit -> ()
+          | @mir.MvObj ->
+            let _ = wfPushAsI32 em f.retLocal
+            let _ = localSet fb retTmp
+            if wfIsBorrowed em f.retLocal then ()
+            else
+              match wfTy em f.retLocal with
+                | @mir.MvObj ->
+                  let _ = i32Const fb 0
+                  localSet fb (wfLoc em f.retLocal)
+                | @mir.MvVal ->
+                  let rl = wfLoc em f.retLocal
+                  let _ = localGet fb rl
+                  let _ = i32Const fb 0
+                  let _ = i32Store fb 2 0
+                  let _ = localGet fb rl
+                  let _ = i64Const fb 0
+                  i64Store fb 3 8
+                | _ -> ()
+          | @mir.MvInt ->
+            let _ = wfPushAsI64 em f.retLocal
+            localSet fb retTmp
+          | _ ->
+            let _ = wfPushAsI32 em f.retLocal
+            localSet fb retTmp
+      if useSelfLoop && needsCleanup then brTo fb cleanupDepth else ()
+    else ()
+  let _ =
+    if useSelfLoop && needsCleanup then
+      let _ = endOp fb
+      let _ = wfResetOwnedLocals em 0 (@list.len fm.localTys)
+      let _ = wfReleaseVariantParams fb rt varObjParams tmpI64 0 (@list.len fm.paramTys)
+      let _ = wfCopyTailArgsToParams em 0 (@list.len fm.paramTys)
+      brTo fb tailLoopDepth
     else ()
   let _ = if useSelfLoop then endOp fb else ()
   let _ = endOp fb
-  let _ = if hasObjLocals then wfReleaseObjLocals fb rt fm.localTys vLoc tmpI64 0 (@list.len fm.localTys) else ()
+  let _ = if hasOwnedObjLocals then wfReleaseObjLocals fb rt fm.localTys fm.borrowedParam vLoc tmpI64 0 (@list.len fm.localTys) else ()
+  let _ = if hasVarObj then wfReleaseVariantParams fb rt varObjParams tmpI64 0 (@list.len varObjParams) else ()
   let _ =
     if hasFrame then
       let _ = localGet fb 0
