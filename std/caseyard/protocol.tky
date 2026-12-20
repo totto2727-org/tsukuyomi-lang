@@ -1,0 +1,229 @@
+-- Caseyard guest driver JSON protocol encoders and decoders (@caseyard)
+-- Matches totto2727-org/e2e PR #31 fixtures/pty/protocol.md wire format.
+
+fn strsToJsonRange : Array String -> Int -> Int -> MutableArray JsonVal -> Unit
+fn strsToJsonRange arr lo hi out =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then
+    @mutableArray.push out (JStr (@array.get arr lo))
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = strsToJsonRange arr lo mid out
+    strsToJsonRange arr mid hi out
+
+fn strsToJsonArr : List String -> JsonVal
+fn strsToJsonArr xs =
+  let arr = @array.fromList xs
+  let n = @array.len arr
+  let out = @mutableArray.withCapacity n
+  let _ = strsToJsonRange arr 0 n out
+  JArr (@mutableArray.toList out)
+
+fn requireJsonField : JsonVal -> String -> JsonVal ! [CaseyardError]
+fn requireJsonField obj key =
+  match jsonGet obj key with
+    | Some v -> v
+    | None ->
+      raise (CaseyardError { code = "invalid_json", message = "missing required JSON field `" ++ key ++ "`" })
+
+-- Envelope format:
+--   Success: {"ok":true,"value":VALUE}
+--   Failure: {"ok":false,"error":"diagnostic","observation":OBSERVATION_OR_NULL}
+fn unwrapEnvelope : JsonVal -> String -> JsonVal ! [CaseyardError]
+fn unwrapEnvelope root errCode =
+  let ok = jsonGetBool root "ok"
+  if ok then
+    match jsonGet root "value" with
+      | Some v -> v
+      | None ->
+        raise (CaseyardError { code = errCode, message = "driver response missing `value` field" })
+  else
+    let msg =
+      match jsonGet root "error" with
+        | Some errVal ->
+          match errVal with
+            | JStr s -> s
+            | _ -> "driver reported failure"
+        | None -> "driver reported failure"
+    raise (CaseyardError { code = errCode, message = msg })
+
+-- ---- Snapshot Protocol ----
+
+-- Request format: {"paths":["/sorted/unique",...]}
+pub fn encodeSnapshotRequest : List String -> String
+pub fn encodeSnapshotRequest paths =
+  let sorted = sortUniqueStrings paths
+  let m = @map.set (@map.empty ()) "paths" (strsToJsonArr sorted)
+  jsonEncode (JObj m)
+
+fn decodeFileState : JsonVal -> FileState ! [CaseyardError]
+fn decodeFileState entry =
+  let kind = jsonGetStr entry "kind"
+  let dataStr = jsonDecodeByteArray (requireJsonField entry "data")
+  let targetStr = jsonDecodeByteArray (requireJsonField entry "target")
+  if kind == "missing" then
+    if @str.len dataStr != 0 then
+      raise (CaseyardError { code = "invalid_snapshot", message = "non-empty `data` for missing snapshot entry" })
+    else if @str.len targetStr != 0 then
+      raise (CaseyardError { code = "invalid_snapshot", message = "non-empty `target` for missing snapshot entry" })
+    else
+      StateMissing
+  else if kind == "directory" then
+    if @str.len dataStr != 0 then
+      raise (CaseyardError { code = "invalid_snapshot", message = "non-empty `data` for directory snapshot entry" })
+    else if @str.len targetStr != 0 then
+      raise (CaseyardError { code = "invalid_snapshot", message = "non-empty `target` for directory snapshot entry" })
+    else
+      StateDirectory
+  else if kind == "file" then
+    if @str.len targetStr != 0 then
+      raise (CaseyardError { code = "invalid_snapshot", message = "non-empty `target` for file snapshot entry" })
+    else
+      StateFile dataStr
+  else if kind == "symlink" then
+    if @str.len dataStr != 0 then
+      raise (CaseyardError { code = "invalid_snapshot", message = "non-empty `data` for symlink snapshot entry" })
+    else
+      StateSymlink targetStr
+  else
+    raise (CaseyardError { code = "invalid_snapshot", message = "unknown snapshot entry kind `" ++ kind ++ "`" })
+
+fn decodeSnapshotEntryRange : Array JsonVal -> Int -> Int -> MutableMap String FileState -> Unit ! [CaseyardError]
+fn decodeSnapshotEntryRange arr lo hi out =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then
+    let entry = @array.get arr lo
+    let p = jsonGetStr entry "path"
+    if @mutableMap.has out p then
+      raise (CaseyardError { code = "invalid_snapshot", message = "duplicate snapshot path `" ++ p ++ "`" })
+    else
+      let state = decodeFileState entry
+      @mutableMap.set out p state
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = decodeSnapshotEntryRange arr lo mid out
+    decodeSnapshotEntryRange arr mid hi out
+
+fn buildSnapshotEntriesRange : Array String -> Int -> Int -> Map String FileState -> MutableArray SnapshotEntry -> Unit ! [CaseyardError]
+fn buildSnapshotEntriesRange paths lo hi stateMap out =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then
+    let p = @array.get paths lo
+    match @map.getOpt stateMap p with
+      | Some st -> @mutableArray.push out (SnapshotEntry { snapPath = p, snapState = st })
+      | None -> raise (CaseyardError { code = "invalid_snapshot", message = "snapshot response missing path `" ++ p ++ "`" })
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = buildSnapshotEntriesRange paths lo mid stateMap out
+    buildSnapshotEntriesRange paths mid hi stateMap out
+
+-- Response format:
+-- {"ok":true,"value":[{"path":"/path","kind":"missing|file|directory|symlink","data":[0..255],"target":[0..255]},...]}
+pub fn decodeSnapshotResponse : List String -> String -> FilesystemSnapshot ! [CaseyardError]
+pub fn decodeSnapshotResponse requestedPaths rawJson =
+  let root = jsonParse rawJson
+  let value = unwrapEnvelope root "snapshot_error"
+  let entriesList =
+    match value with
+      | JArr xs -> xs
+      | _ ->
+        raise (CaseyardError { code = "invalid_snapshot", message = "expected JSON array for snapshot response `value`" })
+  let entriesArr = @array.fromList entriesList
+  let stateMut = @mutableMap.new ()
+  let _ = decodeSnapshotEntryRange entriesArr 0 (@array.len entriesArr) stateMut
+  let expected = sortUniqueStrings requestedPaths
+  let expArr = @array.fromList expected
+  let expCount = @array.len expArr
+  let actualCount = @mutableMap.len stateMut
+  if actualCount != expCount then
+    raise (CaseyardError {
+      code = "invalid_snapshot",
+      message = "snapshot entry count mismatch: expected " ++ @int.toString expCount ++ ", got " ++ @int.toString actualCount
+    })
+  else
+    let stateMap = @mutableMap.toMap stateMut
+    let out = @mutableArray.withCapacity expCount
+    let _ = buildSnapshotEntriesRange expArr 0 expCount stateMap out
+    FilesystemSnapshot { snapEntries = @mutableArray.toList out }
+
+-- ---- Terminal Protocol ----
+
+-- Request format:
+-- {"argv":["exe",...],"rows":40,"columns":120,"input":null|[0..255],"timeout":50}
+pub fn encodeTerminalStartRequest : Command -> TerminalOptions -> String
+pub fn encodeTerminalStartRequest cmd opts =
+  let m0 = @mutableMap.new ()
+  let inputVal =
+    match opts.termInput with
+      | Some inp -> jsonEncodeByteList (bytesFromString inp)
+      | None -> JNull
+  let _ = @mutableMap.set m0 "argv" (strsToJsonArr cmd.args)
+  let _ = @mutableMap.set m0 "rows" (JInt opts.termRows)
+  let _ = @mutableMap.set m0 "columns" (JInt opts.termCols)
+  let _ = @mutableMap.set m0 "input" inputVal
+  let _ = @mutableMap.set m0 "timeout" (JInt opts.termTimeoutSec)
+  jsonEncode (JObj (@mutableMap.toMap m0))
+
+fn insertExtraFieldsRange : Array (String, JsonVal) -> Int -> Int -> MutableMap String JsonVal -> Unit
+fn insertExtraFieldsRange arr lo hi dst =
+  if lo >= hi then
+    ()
+  else if hi - lo == 1 then
+    let (k, v) = @array.get arr lo
+    @mutableMap.set dst k v
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = insertExtraFieldsRange arr lo mid dst
+    insertExtraFieldsRange arr mid hi dst
+
+-- Request format: {"path":"<sockPath>","operation":"<op>", ...extraFields}
+pub fn encodeTerminalOpRequest : String -> String -> List (String, JsonVal) -> String
+pub fn encodeTerminalOpRequest sockPath op extraFields =
+  let m = @mutableMap.new ()
+  let arr = @array.fromList extraFields
+  let _ = insertExtraFieldsRange arr 0 (@array.len arr) m
+  let _ = @mutableMap.set m "path" (JStr sockPath)
+  let _ = @mutableMap.set m "operation" (JStr op)
+  jsonEncode (JObj (@mutableMap.toMap m))
+
+-- Response format:
+-- {"ok":true,"value":{"path":"/tmp/caseyard-pty-XXXXXX/socket"}}
+pub fn decodeTerminalStartResponse : String -> String ! [CaseyardError]
+pub fn decodeTerminalStartResponse rawJson =
+  let root = jsonParse rawJson
+  let value = unwrapEnvelope root "terminal_error"
+  jsonGetStr value "path"
+
+-- Response format:
+-- {"ok":true,"value":{"stdout":[bytes],"terminal":[bytes],"unreadInput":[bytes],
+--   "status":{"kind":"running"}|{"kind":"exited","code":0}|{"kind":"signaled","signal":2},
+--   "termiosRestored":true}}
+pub fn decodeTerminalObservationResponse : String -> TerminalObservation ! [CaseyardError]
+pub fn decodeTerminalObservationResponse rawJson =
+  let root = jsonParse rawJson
+  let value = unwrapEnvelope root "terminal_error"
+  let statusObj = jsonGetObj value "status"
+  let kind = jsonGetStr statusObj "kind"
+  let status =
+    if kind == "running" then
+      TermRunning
+    else if kind == "exited" then
+      TermExited (jsonGetInt statusObj "code")
+    else if kind == "signaled" then
+      TermSignaled (jsonGetInt statusObj "signal")
+    else
+      raise (CaseyardError { code = "invalid_terminal_response", message = "unknown terminal status kind `" ++ kind ++ "`" })
+  let stdoutStr = jsonDecodeByteArray (requireJsonField value "stdout")
+  let outputStr = jsonDecodeByteArray (requireJsonField value "terminal")
+  let unreadStr = jsonDecodeByteArray (requireJsonField value "unreadInput")
+  let restored = jsonGetBool value "termiosRestored"
+  TerminalObservation {
+    termStdout = stdoutStr,
+    termOutput = outputStr,
+    termUnreadInput = unreadStr,
+    termStatus = status,
+    termiosRestored = restored
+  }
