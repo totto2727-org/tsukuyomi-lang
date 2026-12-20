@@ -1,0 +1,176 @@
+-- Property runners, automatic shrinking, Effect runner, and deterministic replay
+
+pub error PropertyError {
+  message : String
+}
+
+pub(all) record CheckConfig {
+  seed : Int,
+  iterations : Int,
+  maxShrinks : Int,
+  maxSize : Int
+}
+
+pub fn defaultConfig : Unit -> CheckConfig
+pub fn defaultConfig () =
+  CheckConfig {
+    seed = 1337,
+    iterations = 100,
+    maxShrinks = 200,
+    maxSize = 50
+  }
+
+pub(all) type CheckOutcome =
+  | CheckPass
+  | CheckFail String
+
+pub(all) record PropertyFailure a {
+  seed : Int,
+  iteration : Int,
+  shrinks : Int,
+  original : a,
+  counterexample : a,
+  shrinkPath : Array Int,
+  replayToken : String,
+  reason : String
+}
+
+pub(all) type PropertyResult a =
+  | PropPassed Int
+  | PropFailed (PropertyFailure a)
+
+fn findFailingChild : Array (ShrinkTree a) -> (a -> CheckOutcome) -> @option.Option (Int, ShrinkTree a, String)
+fn findFailingChild children prop =
+  let n = @array.len children
+  let (_, found) = runLoop n (\pair ->
+    let (i, cur) = pair
+    let child = @array.get children i
+    match prop (treeRoot child) with
+      | CheckPass -> (true, (i + 1, cur))
+      | CheckFail reason -> (false, (i + 1, @option.Some (i, child, reason)))
+  ) (0, @option.None)
+  found
+
+fn shrinkCounterexample : ShrinkTree a -> String -> Int -> (a -> CheckOutcome) -> (a, Array Int, Int, String)
+fn shrinkCounterexample startTree initReason maxShrinks prop =
+  let pathBuf = @mutableArray.new ()
+  let (finalTree, finalReason, count) = runLoop maxShrinks (\st ->
+    let (curTree, curReason, steps) = st
+    let cs = treeChildren curTree
+    match findFailingChild cs prop with
+      | @option.None -> (false, (curTree, curReason, steps))
+      | @option.Some hit ->
+        let (idx, nextTree, nextReason) = hit
+        let _ = @mutableArray.push pathBuf idx
+        (true, (nextTree, nextReason, steps + 1))
+  ) (startTree, initReason, 0)
+  (treeRoot finalTree, @mutableArray.toArray pathBuf, count, finalReason)
+
+pub fn checkDetailed : CheckConfig -> Gen a -> (a -> CheckOutcome) -> PropertyResult a
+pub fn checkDetailed cfg g prop =
+  let iters = if cfg.iterations <= 0 then 1 else cfg.iterations
+  let runG = g.runGen
+  let (_, failOpt) = runLoop iters (\pair ->
+    let (i, curFail) = pair
+    let st = iterSeed cfg.seed i
+    let sz = iterSize i iters cfg.maxSize
+    let tree = runG st sz
+    let rootVal = treeRoot tree
+    match prop rootVal with
+      | CheckPass -> (true, (i + 1, curFail))
+      | CheckFail reason ->
+        let (shrunkVal, path, shrinkCount, finalReason) = shrinkCounterexample tree reason cfg.maxShrinks prop
+        let token = encodeReplayToken cfg.seed i path
+        let info = PropertyFailure {
+          seed = cfg.seed,
+          iteration = i,
+          shrinks = shrinkCount,
+          original = rootVal,
+          counterexample = shrunkVal,
+          shrinkPath = path,
+          replayToken = token,
+          reason = finalReason
+        }
+        (false, (i + 1, @option.Some info))
+  ) (0, @option.None)
+  match failOpt with
+    | @option.None -> PropPassed iters
+    | @option.Some info -> PropFailed info
+
+pub fn checkWithConfig : CheckConfig -> Gen a -> (a -> Bool) -> PropertyResult a
+pub fn checkWithConfig cfg g pred =
+  checkDetailed cfg g (\v -> if pred v then CheckPass else CheckFail "property returned false")
+
+pub fn check : Gen a -> (a -> Bool) -> PropertyResult a
+pub fn check g pred =
+  checkWithConfig (defaultConfig ()) g pred
+
+pub fn checkEffect : CheckConfig -> Gen a -> (a -> Unit ! [PropertyError]) -> PropertyResult a
+pub fn checkEffect cfg g body =
+  checkDetailed cfg g (\v ->
+    (
+      let _ = body v
+      CheckPass
+    )
+      |> catch
+        | PropertyError { message } -> CheckFail message
+  )
+
+pub fn checkResult : CheckConfig -> Gen a -> (a -> @result.Result Unit String) -> PropertyResult a
+pub fn checkResult cfg g body =
+  checkDetailed cfg g (\v ->
+    match body v with
+      | @result.Ok _ -> CheckPass
+      | @result.Err msg -> CheckFail msg
+  )
+
+pub fn assertProperty : PropertyResult a -> Unit ! [PropertyError]
+pub fn assertProperty res =
+  match res with
+    | PropPassed _ -> ()
+    | PropFailed f ->
+      raise (PropertyError {
+        message = "property failed at iteration " ++ @int.toString f.iteration
+          ++ " (shrinks=" ++ @int.toString f.shrinks
+          ++ ", replay=" ++ f.replayToken
+          ++ "): " ++ f.reason
+      })
+
+pub fn replayDetailedWithConfig : CheckConfig -> String -> Gen a -> (a -> CheckOutcome) -> @result.Result (PropertyResult a) String
+pub fn replayDetailedWithConfig cfg token g prop =
+  match decodeReplayToken token with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok rt ->
+      let runG = g.runGen
+      let st = iterSeed rt.seed rt.iterations
+      let sz = iterSize rt.iterations 0 cfg.maxSize
+      let tree = runG st sz
+      let orig = treeRoot tree
+      match followShrinkPath tree rt.shrinkPath with
+        | @option.None -> @result.Err "replay shrink path did not resolve to a node"
+        | @option.Some target ->
+          match prop target with
+            | CheckPass -> @result.Ok (PropPassed 1)
+            | CheckFail reason ->
+              @result.Ok (PropFailed (PropertyFailure {
+                seed = rt.seed,
+                iteration = rt.iterations,
+                shrinks = @array.len rt.shrinkPath,
+                original = orig,
+                counterexample = target,
+                shrinkPath = rt.shrinkPath,
+                replayToken = token,
+                reason = reason
+              }))
+
+pub fn replayWithConfig : CheckConfig -> String -> Gen a -> (a -> Bool) -> @result.Result (PropertyResult a) String
+pub fn replayWithConfig cfg token g pred =
+  replayDetailedWithConfig cfg token g (\v -> if pred v then CheckPass else CheckFail "property returned false")
+
+pub fn replayDetailed : String -> Gen a -> (a -> CheckOutcome) -> @result.Result (PropertyResult a) String
+pub fn replayDetailed token g prop =
+  replayDetailedWithConfig (defaultConfig ()) token g prop
+
+pub fn replay : String -> Gen a -> (a -> Bool) -> @result.Result (PropertyResult a) String
+pub fn replay token g pred =
+  replayDetailed token g (\v -> if pred v then CheckPass else CheckFail "property returned false")
