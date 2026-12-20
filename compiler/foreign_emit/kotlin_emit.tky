@@ -1,0 +1,1245 @@
+-- Kotlin/JVM & Android JNI wrapper & build-arg emitter for Tsukuyomi `foreign kotlin`
+
+pub(all) record KotlinBuildConfig {
+  rtIncDir : String,
+  repoRoot : String,
+  buildDir : String,
+  rtLibPath : String,
+  jdkHome : String,
+  kotlinLibDir : String,
+  targetOs : String,
+  stem : String,
+  enableAndroidHost : Bool,
+  userKtFiles : Array String
+}
+
+pub(all) record KotlinEmitOutput {
+  active : Bool,
+  cHeaderDecls : String,
+  cCallerGlue : String,
+  kotlinWrapper : String,
+  generatedKtRelPath : String,
+  bridgeClassName : String,
+  clangJniArgs : Array String,
+  kotlincArgs : Array String,
+  javaRunArgs : Array String
+}
+
+fn ktJniMangleLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn ktJniMangleLoop s lo hi b =
+  if lo >= hi then
+    ()
+  else
+    if hi - lo == 1 then
+      let c = @str.byteAt s lo
+      if c == 95 then feW b "_1"
+      else if c == 59 then feW b "_2"
+      else if c == 91 then feW b "_3"
+      else @mutableBuffer.pushByte b c
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = ktJniMangleLoop s lo mid b
+      ktJniMangleLoop s mid hi b
+
+pub fn jniMangleIdent : String -> String
+pub fn jniMangleIdent s =
+  let b = @mutableBuffer.new ()
+  let _ = ktJniMangleLoop s 0 (@str.len s) b
+  @mutableBuffer.toString b
+
+pub fn kotlinJniParamSig : @mir.ForeignTy -> String
+pub fn kotlinJniParamSig ft =
+  match ft with
+    | @mir.FInt -> "J"
+    | @mir.FBool -> "Z"
+    | @mir.FString -> "Ljava/lang/String;"
+    | @mir.FUnit -> ""
+    | @mir.FSlabInt -> "J"
+    | @mir.FVal -> "J"
+
+fn ktJniRetSig : @mir.ForeignTy -> String
+fn ktJniRetSig ft =
+  match ft with
+    | @mir.FInt -> "J"
+    | @mir.FBool -> "Z"
+    | @mir.FString -> "Ljava/lang/String;"
+    | @mir.FUnit -> "V"
+    | @mir.FSlabInt -> "J"
+    | @mir.FVal -> "J"
+
+fn ktAppendParamSigs : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Unit
+fn ktAppendParamSigs b ps i n =
+  if i >= n then
+    ()
+  else
+    let _ = feW b (kotlinJniParamSig (@array.get ps i))
+    ktAppendParamSigs b ps (i + 1) n
+
+pub fn kotlinJniMethodSig : Array @mir.ForeignTy -> @mir.ForeignTy -> Bool -> String
+pub fn kotlinJniMethodSig params ret isContinuation =
+  let b = @mutableBuffer.new ()
+  let _ = feW b "("
+  let _ = ktAppendParamSigs b params 0 (@array.len params)
+  let _ =
+    if isContinuation then
+      feW b "J)V"
+    else
+      feW b (")" ++ ktJniRetSig ret)
+  @mutableBuffer.toString b
+
+pub fn kotlinMethodName : ForeignDeclDesc -> String
+pub fn kotlinMethodName d =
+  "tkyThunk_"
+    ++ @int.toString d.id
+    ++ "_"
+    ++ @pkg.sanitizeIdent d.exportName
+    ++ (if d.isAsync then "_async" else "")
+
+fn ktResolvedErrTag : ForeignDeclDesc -> Int
+fn ktResolvedErrTag d =
+  if d.bridgeErrorTag > 0 then d.bridgeErrorTag else kotlinBridgeErrorTag ()
+
+fn ktHasUserCapLoop : Array @mir.MirTsCapDesc -> Int -> Int -> Bool
+fn ktHasUserCapLoop caps i n =
+  if i >= n then
+    false
+  else
+    let c = @array.get caps i
+    match c.kind with
+      | @mir.TsCapUser _ ops ->
+        if @list.len ops > 0 then true else ktHasUserCapLoop caps (i + 1) n
+      | _ -> ktHasUserCapLoop caps (i + 1) n
+
+fn ktHasUserCap : ForeignDeclDesc -> Bool
+fn ktHasUserCap d = ktHasUserCapLoop d.allowedCaps 0 (@array.len d.allowedCaps)
+
+fn ktAnyUserCap : Array ForeignDeclDesc -> Int -> Int -> Bool
+fn ktAnyUserCap decls i n =
+  if i >= n then
+    false
+  else if ktHasUserCap (@array.get decls i) then
+    true
+  else
+    ktAnyUserCap decls (i + 1) n
+
+fn ktOpsHaveStringParam : List @mir.MirTsCapOpDesc -> Int -> Int -> Bool
+fn ktOpsHaveStringParam ops i n =
+  if i >= n then
+    false
+  else
+    let op = @list.get ops i
+    if ktListHasStringParam op.paramTys 0 (@list.len op.paramTys) then
+      true
+    else
+      ktOpsHaveStringParam ops (i + 1) n
+
+fn ktListHasStringParam : List @mir.ForeignTy -> Int -> Int -> Bool
+fn ktListHasStringParam ps i n =
+  if i >= n then
+    false
+  else
+    match @list.get ps i with
+      | @mir.FString -> true
+      | _ -> ktListHasStringParam ps (i + 1) n
+
+fn ktCapsHaveUserStringParam : Array @mir.MirTsCapDesc -> Int -> Int -> Bool
+fn ktCapsHaveUserStringParam caps i n =
+  if i >= n then
+    false
+  else
+    let c = @array.get caps i
+    let found =
+      match c.kind with
+        | @mir.TsCapUser _ ops -> ktOpsHaveStringParam ops 0 (@list.len ops)
+        | _ -> false
+    if found then true else ktCapsHaveUserStringParam caps (i + 1) n
+
+fn ktAnyUserCapStringParam : Array ForeignDeclDesc -> Int -> Int -> Bool
+fn ktAnyUserCapStringParam decls i n =
+  if i >= n then
+    false
+  else if ktCapsHaveUserStringParam (@array.get decls i).allowedCaps 0 (@array.len (@array.get decls i).allowedCaps) then
+    true
+  else
+    ktAnyUserCapStringParam decls (i + 1) n
+
+fn ktCountNonUnitList : List @mir.ForeignTy -> Int -> Int -> Int -> Int
+fn ktCountNonUnitList ps i n acc =
+  if i >= n then
+    acc
+  else
+    let inc = if feIsUnit (@list.get ps i) then 0 else 1
+    ktCountNonUnitList ps (i + 1) n (acc + inc)
+
+fn ktKotlinTy : @mir.ForeignTy -> String
+fn ktKotlinTy ft =
+  match ft with
+    | @mir.FInt -> "Long"
+    | @mir.FBool -> "Boolean"
+    | @mir.FString -> "String"
+    | @mir.FUnit -> "Unit"
+    | @mir.FSlabInt -> "TkySlabView"
+    | @mir.FVal -> "Long"
+
+fn ktJniExternalParamTy : @mir.ForeignTy -> String
+fn ktJniExternalParamTy ft =
+  match ft with
+    | @mir.FInt -> "Long"
+    | @mir.FBool -> "Boolean"
+    | @mir.FString -> "String"
+    | @mir.FUnit -> "Unit"
+    | @mir.FSlabInt -> "Long"
+    | @mir.FVal -> "Long"
+
+fn ktCJniTy : @mir.ForeignTy -> String
+fn ktCJniTy ft =
+  match ft with
+    | @mir.FInt -> "jlong"
+    | @mir.FBool -> "jboolean"
+    | @mir.FString -> "jstring"
+    | @mir.FUnit -> "void"
+    | @mir.FSlabInt -> "jlong"
+    | @mir.FVal -> "jlong"
+
+fn ktCFieldTy : @mir.ForeignTy -> String
+fn ktCFieldTy ft =
+  match ft with
+    | @mir.FInt -> "int64_t"
+    | @mir.FBool -> "bool"
+    | @mir.FString -> "const char*"
+    | @mir.FUnit -> "void"
+    | @mir.FSlabInt -> "jlong"
+    | @mir.FVal -> "jlong"
+
+fn ktEmitCParamTkyList : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitCParamTkyList b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitCParamTkyList b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b (", TkyVal arg_" ++ @int.toString nonUnitIdx)
+      ktEmitCParamTkyList b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCJniParamList : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitCJniParamList b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      ktEmitCJniParamList b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b (", " ++ ktCJniTy ft ++ " arg_" ++ @int.toString nonUnitIdx)
+      ktEmitCJniParamList b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCapUserProtosC : MutableBuffer -> String -> Int -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn ktEmitCapUserProtosC b mangledStem declId slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let sym = "Java_dev_tsukuyomi_generated_" ++ mangledStem ++ "Bridge_nativeCap" ++ @int.toString declId ++ "User" ++ @int.toString slot ++ "Op" ++ @int.toString op.opIdx
+    let _ = feW b ("JNIEXPORT " ++ ktCJniTy op.retTy ++ " JNICALL " ++ sym ++ "(JNIEnv* env, jclass cls, jlong call_id")
+    let _ = ktEmitCJniParamList b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feWl b ");"
+    ktEmitCapUserProtosC b mangledStem declId slot ops (i + 1) n
+
+fn ktEmitCapProtosC : MutableBuffer -> String -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn ktEmitCapProtosC b mangledStem declId caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          feWl b ("JNIEXPORT jlong JNICALL Java_dev_tsukuyomi_generated_" ++ mangledStem ++ "Bridge_nativeCap" ++ @int.toString declId ++ "ClockNowMs(JNIEnv* env, jclass cls);")
+        | @mir.TsCapIo ->
+          feWl b ("JNIEXPORT void JNICALL Java_dev_tsukuyomi_generated_" ++ mangledStem ++ "Bridge_nativeCap" ++ @int.toString declId ++ "IoPrintln(JNIEnv* env, jclass cls, jstring msg);")
+        | @mir.TsCapUser slot ops ->
+          ktEmitCapUserProtosC b mangledStem declId slot ops 0 (@list.len ops)
+    ktEmitCapProtosC b mangledStem declId caps (i + 1) n
+
+fn ktEmitHeaderDeclsLoop : MutableBuffer -> String -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn ktEmitHeaderDeclsLoop b mangledStem decls i n =
+  if i >= n then
+    ()
+  else
+    let d = @array.get decls i
+    let safeExport = @pkg.sanitizeIdent d.exportName
+    let _ = feW b ("TkyStatus tky_call_kotlin_" ++ @int.toString d.id ++ "_" ++ safeExport ++ "(TkyFiberCtx* ctx, const TkyEnv* env")
+    let _ = ktEmitCParamTkyList b d.params 0 (@array.len d.params) 0
+    let _ = feWl b ", TkyOutcome* out);"
+    let _ = ktEmitCapProtosC b mangledStem d.id d.allowedCaps 0 (@array.len d.allowedCaps)
+    ktEmitHeaderDeclsLoop b mangledStem decls (i + 1) n
+
+fn ktBuildCHeaderDecls : String -> Array ForeignDeclDesc -> String
+fn ktBuildCHeaderDecls mangledStem decls =
+  let b = @mutableBuffer.new ()
+  let _ = feWl b "/* Generated by tsukuyomi foreign_emit (Kotlin/JNI C11 header decls) */"
+  let _ = feWl b "#include \"tky_jni_bridge.h\""
+  let _ = feWl b ""
+  let _ = ktEmitHeaderDeclsLoop b mangledStem decls 0 (@array.len decls)
+  @mutableBuffer.toString b
+
+-- ---- Kotlin C11 caller glue (OS-pthread trampoline + CapSec JNI trampolines) ----
+
+fn ktEmitCapTableHelpersC : MutableBuffer -> Bool -> Unit
+fn ktEmitCapTableHelpersC b needStrHelper =
+  let _ = feWl b "#define TKY_KT_CAP_SLOTS 64"
+  let _ = feWl b "typedef struct {"
+  let _ = feWl b "    uint64_t call_id;"
+  let _ = feWl b "    TkyFiberCtx* ctx;"
+  let _ = feWl b "    const TkyEnv* env;"
+  let _ = feWl b "} TkyKtCapEntry;"
+  let _ = feWl b ""
+  let _ = feWl b "static pthread_mutex_t g_kt_cap_mu = PTHREAD_MUTEX_INITIALIZER;"
+  let _ = feWl b "static TkyKtCapEntry g_kt_cap_slots[TKY_KT_CAP_SLOTS];"
+  let _ = feWl b ""
+  let _ = feWl b "static bool tky_kt_cap_register(uint64_t call_id, TkyFiberCtx* ctx, const TkyEnv* env) {"
+  let _ = feWl b "    bool stored = false;"
+  let _ = feWl b "    pthread_mutex_lock(&g_kt_cap_mu);"
+  let _ = feWl b "    for (int i = 0; i < TKY_KT_CAP_SLOTS; i++) {"
+  let _ = feWl b "        if (g_kt_cap_slots[i].call_id == 0) {"
+  let _ = feWl b "            g_kt_cap_slots[i].call_id = call_id;"
+  let _ = feWl b "            g_kt_cap_slots[i].ctx = ctx;"
+  let _ = feWl b "            g_kt_cap_slots[i].env = env;"
+  let _ = feWl b "            stored = true;"
+  let _ = feWl b "            break;"
+  let _ = feWl b "        }"
+  let _ = feWl b "    }"
+  let _ = feWl b "    pthread_mutex_unlock(&g_kt_cap_mu);"
+  let _ = feWl b "    return stored;"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = feWl b "static bool tky_kt_cap_lookup(uint64_t call_id, TkyFiberCtx** out_ctx, const TkyEnv** out_env) {"
+  let _ = feWl b "    bool found = false;"
+  let _ = feWl b "    pthread_mutex_lock(&g_kt_cap_mu);"
+  let _ = feWl b "    for (int i = 0; i < TKY_KT_CAP_SLOTS; i++) {"
+  let _ = feWl b "        if (g_kt_cap_slots[i].call_id == call_id) {"
+  let _ = feWl b "            *out_ctx = g_kt_cap_slots[i].ctx;"
+  let _ = feWl b "            *out_env = g_kt_cap_slots[i].env;"
+  let _ = feWl b "            found = true;"
+  let _ = feWl b "            break;"
+  let _ = feWl b "        }"
+  let _ = feWl b "    }"
+  let _ = feWl b "    pthread_mutex_unlock(&g_kt_cap_mu);"
+  let _ = feWl b "    return found;"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = feWl b "static void tky_kt_cap_unregister(uint64_t call_id) {"
+  let _ = feWl b "    pthread_mutex_lock(&g_kt_cap_mu);"
+  let _ = feWl b "    for (int i = 0; i < TKY_KT_CAP_SLOTS; i++) {"
+  let _ = feWl b "        if (g_kt_cap_slots[i].call_id == call_id) {"
+  let _ = feWl b "            g_kt_cap_slots[i].call_id = 0;"
+  let _ = feWl b "            g_kt_cap_slots[i].ctx = NULL;"
+  let _ = feWl b "            g_kt_cap_slots[i].env = NULL;"
+  let _ = feWl b "            break;"
+  let _ = feWl b "        }"
+  let _ = feWl b "    }"
+  let _ = feWl b "    pthread_mutex_unlock(&g_kt_cap_mu);"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = feWl b "static void tky_kt_throw_typed_ex(JNIEnv* env, jint tag, const char* msg) {"
+  let _ = feWl b "    jclass ex_cls = (*env)->FindClass(env, \"dev/tsukuyomi/bridge/TkyTypedException\");"
+  let _ = feWl b "    if (ex_cls == NULL) { (*env)->ExceptionClear(env); return; }"
+  let _ = feWl b "    jmethodID ctor = (*env)->GetMethodID(env, ex_cls, \"<init>\", \"(ILjava/lang/String;)V\");"
+  let _ = feWl b "    if (ctor == NULL) { (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, ex_cls); return; }"
+  let _ = feWl b "    jstring jmsg = (*env)->NewStringUTF(env, msg != NULL ? msg : \"\");"
+  let _ = feWl b "    jobject ex = (*env)->NewObject(env, ex_cls, ctor, tag, jmsg);"
+  let _ = feWl b "    if (jmsg != NULL) { (*env)->DeleteLocalRef(env, jmsg); }"
+  let _ = feWl b "    if (ex != NULL) { (*env)->Throw(env, (jthrowable)ex); (*env)->DeleteLocalRef(env, ex); }"
+  let _ = feWl b "    (*env)->DeleteLocalRef(env, ex_cls);"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  if needStrHelper then
+    let _ = feWl b "static TkyVal tky_kt_jstr_to_val(JNIEnv* env, jstring s) {"
+    let _ = feWl b "    if (s == NULL) { return tky_str_new(\"\", 0); }"
+    let _ = feWl b "    jsize len = (*env)->GetStringUTFLength(env, s);"
+    let _ = feWl b "    const char* utf = (*env)->GetStringUTFChars(env, s, NULL);"
+    let _ = feWl b "    if (utf == NULL) { (*env)->ExceptionClear(env); return tky_str_new(\"\", 0); }"
+    let _ = feWl b "    TkyVal v = tky_str_new(utf, (size_t)len);"
+    let _ = feWl b "    (*env)->ReleaseStringUTFChars(env, s, utf);"
+    let _ = feWl b "    return v;"
+    let _ = feWl b "}"
+    feWl b ""
+  else ()
+
+fn ktEmitCacheMethodDeclsC : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn ktEmitCacheMethodDeclsC b decls i n =
+  if i >= n then
+    ()
+  else
+    let d = @array.get decls i
+    let _ = feWl b ("static jmethodID g_kt_mid_" ++ @int.toString d.id ++ " = NULL;")
+    ktEmitCacheMethodDeclsC b decls (i + 1) n
+
+fn ktEmitCacheMethodLookupsC : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn ktEmitCacheMethodLookupsC b decls i n =
+  if i >= n then
+    ()
+  else
+    let d = @array.get decls i
+    let idStr = @int.toString d.id
+    let mname = kotlinMethodName d
+    let msig = kotlinJniMethodSig d.params d.ret true
+    let _ = feWl b ("    jmethodID mid_" ++ idStr ++ " = (*env)->GetStaticMethodID(env, local_cls, \"" ++ mname ++ "\", \"" ++ msig ++ "\");")
+    let _ = feWl b ("    if (mid_" ++ idStr ++ " == NULL) { (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, local_cls); pthread_mutex_unlock(&g_kt_cache_mu); return false; }")
+    ktEmitCacheMethodLookupsC b decls (i + 1) n
+
+fn ktEmitCacheMethodAssignsC : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn ktEmitCacheMethodAssignsC b decls i n =
+  if i >= n then
+    ()
+  else
+    let idStr = @int.toString (@array.get decls i).id
+    let _ = feWl b ("    g_kt_mid_" ++ idStr ++ " = mid_" ++ idStr ++ ";")
+    ktEmitCacheMethodAssignsC b decls (i + 1) n
+
+fn ktEmitCacheInitC : MutableBuffer -> String -> Array ForeignDeclDesc -> Unit
+fn ktEmitCacheInitC b jniClassPath decls =
+  let _ = feWl b "static pthread_mutex_t g_kt_cache_mu = PTHREAD_MUTEX_INITIALIZER;"
+  let _ = feWl b "static bool g_kt_cache_ready = false;"
+  let _ = feWl b "static jclass g_kt_bridge_cls = NULL;"
+  let _ = ktEmitCacheMethodDeclsC b decls 0 (@array.len decls)
+  let _ = feWl b ""
+  let _ = feWl b "static bool tky_kt_ensure_bridge_ids(JNIEnv* env) {"
+  let _ = feWl b "    pthread_mutex_lock(&g_kt_cache_mu);"
+  let _ = feWl b "    if (g_kt_cache_ready) {"
+  let _ = feWl b "        pthread_mutex_unlock(&g_kt_cache_mu);"
+  let _ = feWl b "        return true;"
+  let _ = feWl b "    }"
+  let _ = feWl b ("    jclass local_cls = (*env)->FindClass(env, \"" ++ jniClassPath ++ "\");")
+  let _ = feWl b "    if (local_cls == NULL) {"
+  let _ = feWl b "        (*env)->ExceptionClear(env);"
+  let _ = feWl b "        pthread_mutex_unlock(&g_kt_cache_mu);"
+  let _ = feWl b "        return false;"
+  let _ = feWl b "    }"
+  let _ = ktEmitCacheMethodLookupsC b decls 0 (@array.len decls)
+  let _ = feWl b "    jclass global_cls = (jclass)(*env)->NewGlobalRef(env, local_cls);"
+  let _ = feWl b "    (*env)->DeleteLocalRef(env, local_cls);"
+  let _ = feWl b "    if (global_cls == NULL) {"
+  let _ = feWl b "        (*env)->ExceptionClear(env);"
+  let _ = feWl b "        pthread_mutex_unlock(&g_kt_cache_mu);"
+  let _ = feWl b "        return false;"
+  let _ = feWl b "    }"
+  let _ = feWl b "    g_kt_bridge_cls = global_cls;"
+  let _ = ktEmitCacheMethodAssignsC b decls 0 (@array.len decls)
+  let _ = feWl b "    g_kt_cache_ready = true;"
+  let _ = feWl b "    pthread_mutex_unlock(&g_kt_cache_mu);"
+  let _ = feWl b "    return true;"
+  let _ = feWl b "}"
+  feWl b ""
+
+fn ktEmitCapUserMarshalArgsC : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitCapUserMarshalArgsC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      ktEmitCapUserMarshalArgsC b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt -> feWl b ("    TkyVal _a_" ++ idxStr ++ " = tky_int((int64_t)arg_" ++ idxStr ++ ");")
+          | @mir.FBool -> feWl b ("    TkyVal _a_" ++ idxStr ++ " = tky_bool(arg_" ++ idxStr ++ " != JNI_FALSE);")
+          | @mir.FString -> feWl b ("    TkyVal _a_" ++ idxStr ++ " = tky_kt_jstr_to_val(env, arg_" ++ idxStr ++ ");")
+          | @mir.FSlabInt ->
+            feWl b ("    TkyVal _a_" ++ idxStr ++ " = (arg_" ++ idxStr ++ " != 0) ? tky_retain(tky_obj((TkyObjHeader*)(uintptr_t)(uint64_t)arg_" ++ idxStr ++ ")) : tky_unit();")
+          | @mir.FVal ->
+            feWl b ("    TkyVal _a_" ++ idxStr ++ " = tky_int((int64_t)arg_" ++ idxStr ++ ");")
+          | @mir.FUnit -> ()
+      ktEmitCapUserMarshalArgsC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCapUserArgvInitC : MutableBuffer -> Int -> Int -> Unit
+fn ktEmitCapUserArgvInitC b i n =
+  if i >= n then
+    ()
+  else
+    let _ = if i > 0 then feW b ", " else ()
+    let _ = feW b ("_a_" ++ @int.toString i)
+    ktEmitCapUserArgvInitC b (i + 1) n
+
+fn ktEmitCapUserReleaseArgsC : MutableBuffer -> Int -> Int -> Unit
+fn ktEmitCapUserReleaseArgsC b i n =
+  if i >= n then
+    ()
+  else
+    let _ = feWl b ("    tky_release(_a_" ++ @int.toString i ++ ");")
+    ktEmitCapUserReleaseArgsC b (i + 1) n
+
+fn ktCapUserDefaultRetC : @mir.ForeignTy -> String
+fn ktCapUserDefaultRetC ft =
+  match ft with
+    | @mir.FInt -> "return 0;"
+    | @mir.FBool -> "return JNI_FALSE;"
+    | @mir.FString -> "return NULL;"
+    | @mir.FUnit -> "return;"
+    | @mir.FSlabInt -> "return 0;"
+    | @mir.FVal -> "return 0;"
+
+fn ktEmitCapUserDefsC : MutableBuffer -> String -> Int -> Int -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn ktEmitCapUserDefsC b mangledStem declId errTag slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let sym = "Java_dev_tsukuyomi_generated_" ++ mangledStem ++ "Bridge_nativeCap" ++ @int.toString declId ++ "User" ++ @int.toString slot ++ "Op" ++ @int.toString op.opIdx
+    let argc = ktCountNonUnitList op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feW b ("JNIEXPORT " ++ ktCJniTy op.retTy ++ " JNICALL " ++ sym ++ "(JNIEnv* env, jclass cls, jlong call_id")
+    let _ = ktEmitCJniParamList b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feWl b ") {"
+    let _ = feWl b "    (void)cls;"
+    let _ = feWl b "    TkyFiberCtx* _ctx = NULL;"
+    let _ = feWl b "    const TkyEnv* _env = NULL;"
+    let _ = feWl b "    if (!tky_kt_cap_lookup((uint64_t)call_id, &_ctx, &_env)) {"
+    let _ = feWl b ("        tky_kt_throw_typed_ex(env, (jint)" ++ @int.toString errTag ++ "U, \"capability context unavailable\");")
+    let _ = feWl b ("        " ++ ktCapUserDefaultRetC op.retTy)
+    let _ = feWl b "    }"
+    let _ = ktEmitCapUserMarshalArgsC b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feWl b ("    TkyVal _cl = tky_env_get_cap_op(_env, " ++ @int.toString slot ++ "U, " ++ @int.toString op.opIdx ++ "U);")
+    let _ = feWl b "    TkyOutcome _out = { tky_unit() };"
+    let _ =
+      if argc == 0 then
+        feWl b "    TkyStatus _st = tky_closure_call(_ctx, _env, _cl, 0U, NULL, &_out);"
+      else
+        let _ = feW b ("    TkyVal _argv[" ++ @int.toString argc ++ "] = { ")
+        let _ = ktEmitCapUserArgvInitC b 0 argc
+        let _ = feWl b " };"
+        feWl b ("    TkyStatus _st = tky_closure_call(_ctx, _env, _cl, " ++ @int.toString argc ++ "U, _argv, &_out);")
+    let _ = feWl b "    tky_release(_cl);"
+    let _ = ktEmitCapUserReleaseArgsC b 0 argc
+    let _ = feWl b "    if (_st == TKY_DONE_CANCELLED) {"
+    let _ = feWl b "        tky_release(_out.value);"
+    let _ = feWl b "        jclass _cex = (*env)->FindClass(env, \"dev/tsukuyomi/bridge/TkyCancelledException\");"
+    let _ = feWl b "        if (_cex != NULL) { (*env)->ThrowNew(env, _cex, \"cancelled\"); (*env)->DeleteLocalRef(env, _cex); }"
+    let _ = feWl b ("        " ++ ktCapUserDefaultRetC op.retTy)
+    let _ = feWl b "    }"
+    let _ = feWl b "    if (_st != TKY_DONE_OK) {"
+    let _ = feWl b ("        jint _etag = (jint)" ++ @int.toString errTag ++ "U;")
+    let _ = feWl b "        if (_out.value.tag == TKY_TAG_OBJ && _out.value.obj != NULL && _out.value.obj->kind == TKY_OBJ_ERROR) { _etag = (jint)tky_box_tag(_out.value); }"
+    let _ = feWl b "        tky_kt_throw_typed_ex(env, _etag, \"capability op failed\");"
+    let _ = feWl b "        tky_release(_out.value);"
+    let _ = feWl b ("        " ++ ktCapUserDefaultRetC op.retTy)
+    let _ = feWl b "    }"
+    let _ =
+      match op.retTy with
+        | @mir.FInt ->
+          let _ = feWl b "    jlong _res = (jlong)_out.value.i64;"
+          let _ = feWl b "    tky_release(_out.value);"
+          feWl b "    return _res;"
+        | @mir.FBool ->
+          let _ = feWl b "    jboolean _res = _out.value.b ? JNI_TRUE : JNI_FALSE;"
+          let _ = feWl b "    tky_release(_out.value);"
+          feWl b "    return _res;"
+        | @mir.FString ->
+          let _ = feWl b "    const char* _cstr = tky_str_cstr(_out.value);"
+          let _ = feWl b "    jstring _res = (*env)->NewStringUTF(env, _cstr != NULL ? _cstr : \"\");"
+          let _ = feWl b "    tky_release(_out.value);"
+          feWl b "    return _res;"
+        | @mir.FUnit ->
+          feWl b "    tky_release(_out.value);"
+        | @mir.FSlabInt ->
+          feWl b "    return (_out.value.tag == TKY_TAG_OBJ && _out.value.obj != NULL) ? (jlong)(uintptr_t)_out.value.obj : 0;"
+        | @mir.FVal ->
+          feWl b "    return (_out.value.tag == TKY_TAG_OBJ) ? (jlong)(uintptr_t)_out.value.obj : (jlong)_out.value.i64;"
+    let _ = feWl b "}"
+    let _ = feWl b ""
+    ktEmitCapUserDefsC b mangledStem declId errTag slot ops (i + 1) n
+
+fn ktEmitCapDefsC : MutableBuffer -> String -> Int -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn ktEmitCapDefsC b mangledStem declId errTag caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          let _ = feWl b ("JNIEXPORT jlong JNICALL Java_dev_tsukuyomi_generated_" ++ mangledStem ++ "Bridge_nativeCap" ++ @int.toString declId ++ "ClockNowMs(JNIEnv* env, jclass cls) {")
+          let _ = feWl b "    (void)env; (void)cls;"
+          let _ = feWl b "    return (jlong)tky_clock_now_ms();"
+          let _ = feWl b "}"
+          feWl b ""
+        | @mir.TsCapIo ->
+          let _ = feWl b ("JNIEXPORT void JNICALL Java_dev_tsukuyomi_generated_" ++ mangledStem ++ "Bridge_nativeCap" ++ @int.toString declId ++ "IoPrintln(JNIEnv* env, jclass cls, jstring msg) {")
+          let _ = feWl b "    (void)cls;"
+          let _ = feWl b "    if (msg == NULL) { TkyVal _s = tky_str_new(\"\", 0); tky_io_println(_s); tky_release(_s); return; }"
+          let _ = feWl b "    jsize _len = (*env)->GetStringUTFLength(env, msg);"
+          let _ = feWl b "    const char* _utf = (*env)->GetStringUTFChars(env, msg, NULL);"
+          let _ = feWl b "    TkyVal _s = tky_str_new(_utf != NULL ? _utf : \"\", _utf != NULL ? (size_t)_len : 0);"
+          let _ = feWl b "    if (_utf != NULL) { (*env)->ReleaseStringUTFChars(env, msg, _utf); }"
+          let _ = feWl b "    tky_io_println(_s);"
+          let _ = feWl b "    tky_release(_s);"
+          let _ = feWl b "}"
+          feWl b ""
+        | @mir.TsCapUser slot ops ->
+          ktEmitCapUserDefsC b mangledStem declId errTag slot ops 0 (@list.len ops)
+    ktEmitCapDefsC b mangledStem declId errTag caps (i + 1) n
+
+fn ktEmitDispatchStructFieldsC : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitDispatchStructFieldsC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitDispatchStructFieldsC b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feWl b ("    " ++ ktCFieldTy ft ++ " arg_" ++ @int.toString nonUnitIdx ++ ";")
+      ktEmitDispatchStructFieldsC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitTrampolineCreateStringsC : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitTrampolineCreateStringsC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitTrampolineCreateStringsC b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FString ->
+            let _ = feWl b ("    jstring _jstr_" ++ idxStr ++ " = (*env)->NewStringUTF(env, a->arg_" ++ idxStr ++ " != NULL ? a->arg_" ++ idxStr ++ " : \"\");")
+            let _ = feWl b ("    if (_jstr_" ++ idxStr ++ " == NULL) { (*env)->ExceptionClear(env); tky_jni_detach_current_thread(vm, did_attach); a->ok = false; return NULL; }")
+            ()
+          | _ -> ()
+      ktEmitTrampolineCreateStringsC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitTrampolineDeleteStringsC : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitTrampolineDeleteStringsC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitTrampolineDeleteStringsC b ps (i + 1) n nonUnitIdx
+    else
+      let _ =
+        match ft with
+          | @mir.FString -> feWl b ("    (*env)->DeleteLocalRef(env, _jstr_" ++ @int.toString nonUnitIdx ++ ");")
+          | _ -> ()
+      ktEmitTrampolineDeleteStringsC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitTrampolineCallArgsC : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitTrampolineCallArgsC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitTrampolineCallArgsC b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt -> feW b ("(jlong)a->arg_" ++ idxStr ++ ", ")
+          | @mir.FBool -> feW b ("(jboolean)(a->arg_" ++ idxStr ++ " ? JNI_TRUE : JNI_FALSE), ")
+          | @mir.FString -> feW b ("_jstr_" ++ idxStr ++ ", ")
+          | @mir.FSlabInt -> feW b ("a->arg_" ++ idxStr ++ ", ")
+          | @mir.FVal -> feW b ("a->arg_" ++ idxStr ++ ", ")
+          | @mir.FUnit -> ()
+      ktEmitTrampolineCallArgsC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCallerFillArgsC : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitCallerFillArgsC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitCallerFillArgsC b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FInt ->
+            feWl b ("    args.arg_" ++ idxStr ++ " = arg_" ++ idxStr ++ ".i64;")
+          | @mir.FBool ->
+            feWl b ("    args.arg_" ++ idxStr ++ " = arg_" ++ idxStr ++ ".b;")
+          | @mir.FString ->
+            feWl b ("    args.arg_" ++ idxStr ++ " = tky_str_cstr(arg_" ++ idxStr ++ ");")
+          | @mir.FSlabInt ->
+            let _ = feWl b ("    TkyVal _ret_" ++ idxStr ++ " = tky_retain(arg_" ++ idxStr ++ ");")
+            feWl b ("    args.arg_" ++ idxStr ++ " = (_ret_" ++ idxStr ++ ".tag == TKY_TAG_OBJ) ? (jlong)(uintptr_t)_ret_" ++ idxStr ++ ".obj : 0;")
+          | @mir.FVal ->
+            let _ = feWl b ("    TkyVal _ret_" ++ idxStr ++ " = tky_retain(arg_" ++ idxStr ++ ");")
+            feWl b ("    args.arg_" ++ idxStr ++ " = (_ret_" ++ idxStr ++ ".tag == TKY_TAG_OBJ) ? (jlong)(uintptr_t)_ret_" ++ idxStr ++ ".obj : (jlong)_ret_" ++ idxStr ++ ".i64;")
+          | @mir.FUnit -> ()
+      ktEmitCallerFillArgsC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCallerReleaseRetainedC : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitCallerReleaseRetainedC b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitCallerReleaseRetainedC b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FSlabInt -> feWl b ("        tky_release(_ret_" ++ idxStr ++ ");")
+          | @mir.FVal -> feWl b ("        tky_release(_ret_" ++ idxStr ++ ");")
+          | _ -> ()
+      ktEmitCallerReleaseRetainedC b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCallerDefC : MutableBuffer -> String -> ForeignDeclDesc -> Unit
+fn ktEmitCallerDefC b mangledStem d =
+  let idStr = @int.toString d.id
+  let safeExport = @pkg.sanitizeIdent d.exportName
+  let errTag = ktResolvedErrTag d
+  let hasUserCap = ktHasUserCap d
+  let _ = ktEmitCapDefsC b mangledStem d.id errTag d.allowedCaps 0 (@array.len d.allowedCaps)
+  let _ = feWl b "typedef struct {"
+  let _ = feWl b "    TkyJniContHandle* cont_handle;"
+  let _ = ktEmitDispatchStructFieldsC b d.params 0 (@array.len d.params) 0
+  let _ = feWl b "    bool ok;"
+  let _ = feWl b ("} TkyKtDispatchArgs_" ++ idStr ++ ";")
+  let _ = feWl b ""
+  let _ = feWl b ("static void* tky_kt_pthread_trampoline_" ++ idStr ++ "(void* raw_arg) {")
+  let _ = feWl b ("    TkyKtDispatchArgs_" ++ idStr ++ "* a = (TkyKtDispatchArgs_" ++ idStr ++ "*)raw_arg;")
+  let _ = feWl b "    JavaVM* vm = tky_jni_get_java_vm();"
+  let _ = feWl b "    bool did_attach = false;"
+  let _ = feWl b "    JNIEnv* env = tky_jni_attach_current_thread(vm, &did_attach);"
+  let _ = feWl b "    if (env == NULL) { a->ok = false; return NULL; }"
+  let _ = feWl b "    if (!tky_kt_ensure_bridge_ids(env)) {"
+  let _ = feWl b "        tky_jni_detach_current_thread(vm, did_attach);"
+  let _ = feWl b "        a->ok = false;"
+  let _ = feWl b "        return NULL;"
+  let _ = feWl b "    }"
+  let _ = ktEmitTrampolineCreateStringsC b d.params 0 (@array.len d.params) 0
+  let _ = feW b ("    (*env)->CallStaticVoidMethod(env, g_kt_bridge_cls, g_kt_mid_" ++ idStr ++ ", ")
+  let _ = ktEmitTrampolineCallArgsC b d.params 0 (@array.len d.params) 0
+  let _ = feWl b "(jlong)(uintptr_t)a->cont_handle);"
+  let _ = ktEmitTrampolineDeleteStringsC b d.params 0 (@array.len d.params) 0
+  let _ = feWl b "    if ((*env)->ExceptionCheck(env)) {"
+  let _ = feWl b "        (*env)->ExceptionClear(env);"
+  let _ = feWl b "        a->ok = false;"
+  let _ = feWl b "    } else {"
+  let _ = feWl b "        a->ok = true;"
+  let _ = feWl b "    }"
+  let _ = feWl b "    tky_jni_detach_current_thread(vm, did_attach);"
+  let _ = feWl b "    return NULL;"
+  let _ = feWl b "}"
+  let _ = feWl b ""
+  let _ = feW b ("TkyStatus tky_call_kotlin_" ++ idStr ++ "_" ++ safeExport ++ "(TkyFiberCtx* ctx, const TkyEnv* env")
+  let _ = ktEmitCParamTkyList b d.params 0 (@array.len d.params) 0
+  let _ = feWl b ", TkyOutcome* out) {"
+  let _ = if not hasUserCap then feWl b "    (void)env;" else ()
+  let _ = feWl b "    TkyJniAwaiter* aw = tky_jni_awaiter_new(ctx);"
+  let _ = feWl b "    if (aw == NULL) {"
+  let _ = feWl b "        if (out != NULL) {"
+  let _ = feWl b "            TkyVal _msg = tky_str_from_cstr(\"kotlin awaiter alloc failed\");"
+  let _ = feWl b ("            out->value = tky_box_new(TKY_OBJ_ERROR, " ++ @int.toString errTag ++ "U, 1, &_msg);")
+  let _ = feWl b "            tky_release(_msg);"
+  let _ = feWl b "        }"
+  let _ = feWl b "        return TKY_DONE_ERR;"
+  let _ = feWl b "    }"
+  let _ = feWl b "    TkyJniContinuation cont = tky_jni_awaiter_continuation(aw);"
+  let _ = feWl b "    TkyJniContHandle* h = tky_jni_cont_handle_new(cont);"
+  let _ = feWl b "    if (h == NULL) {"
+  let _ = feWl b "        TkyVal _msg = tky_str_from_cstr(\"kotlin continuation alloc failed\");"
+  let _ = feWl b ("        cont.on_err(cont.user_data, " ++ @int.toString errTag ++ "U, _msg);")
+  let _ = feWl b "        TkyStatus _st = tky_jni_awaiter_wait(aw, out);"
+  let _ = feWl b "        tky_jni_awaiter_free(aw);"
+  let _ = feWl b "        return _st;"
+  let _ = feWl b "    }"
+  let _ =
+    if hasUserCap then
+      let _ = feWl b "    uint64_t _call_id = (uint64_t)(uintptr_t)h;"
+      let _ = feWl b "    if (!tky_kt_cap_register(_call_id, ctx, env)) {"
+      let _ = feWl b "        TkyVal _msg = tky_str_from_cstr(\"kotlin capability table full\");"
+      let _ = feWl b ("        cont.on_err(cont.user_data, " ++ @int.toString errTag ++ "U, _msg);")
+      let _ = feWl b "        tky_jni_cont_handle_free(h);"
+      let _ = feWl b "        TkyStatus _st = tky_jni_awaiter_wait(aw, out);"
+      let _ = feWl b "        tky_jni_awaiter_free(aw);"
+      let _ = feWl b "        return _st;"
+      feWl b "    }"
+    else ()
+  let _ = feWl b ("    TkyKtDispatchArgs_" ++ idStr ++ " args;")
+  let _ = feWl b "    memset(&args, 0, sizeof(args));"
+  let _ = feWl b "    args.cont_handle = h;"
+  let _ = ktEmitCallerFillArgsC b d.params 0 (@array.len d.params) 0
+  let _ = feWl b "    pthread_t tid;"
+  let _ = feWl b ("    if (pthread_create(&tid, NULL, tky_kt_pthread_trampoline_" ++ idStr ++ ", &args) == 0) {")
+  let _ = feWl b "        pthread_join(tid, NULL);"
+  let _ = feWl b "    } else {"
+  let _ = feWl b "        args.ok = false;"
+  let _ = feWl b "    }"
+  let _ = feWl b "    if (!args.ok) {"
+  let _ = if hasUserCap then feWl b "        tky_kt_cap_unregister(_call_id);" else ()
+  let _ = feWl b "        TkyVal _msg = tky_str_from_cstr(\"kotlin JNI dispatch failed\");"
+  let _ = feWl b ("        cont.on_err(cont.user_data, " ++ @int.toString errTag ++ "U, _msg);")
+  let _ = feWl b "        tky_jni_cont_handle_free(h);"
+  let _ = ktEmitCallerReleaseRetainedC b d.params 0 (@array.len d.params) 0
+  let _ = feWl b "        TkyStatus _st = tky_jni_awaiter_wait(aw, out);"
+  let _ = feWl b "        tky_jni_awaiter_free(aw);"
+  let _ = feWl b "        return _st;"
+  let _ = feWl b "    }"
+  let _ = feWl b "    TkyStatus st = tky_jni_awaiter_wait(aw, out);"
+  let _ = if hasUserCap then feWl b "    tky_kt_cap_unregister(_call_id);" else ()
+  let _ = feWl b "    tky_jni_awaiter_free(aw);"
+  let _ = feWl b "    return st;"
+  let _ = feWl b "}"
+  feWl b ""
+
+fn ktEmitCallerDefsLoop : MutableBuffer -> String -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn ktEmitCallerDefsLoop b mangledStem decls i n =
+  if i >= n then
+    ()
+  else
+    let _ = ktEmitCallerDefC b mangledStem (@array.get decls i)
+    ktEmitCallerDefsLoop b mangledStem decls (i + 1) n
+
+fn ktBuildCCallerGlue : String -> String -> Array ForeignDeclDesc -> String
+fn ktBuildCCallerGlue jniClassPath mangledStem decls =
+  let b = @mutableBuffer.new ()
+  let _ = feWl b "/* Generated by tsukuyomi foreign_emit (Kotlin/JNI OS-pthread trampoline glue) */"
+  let _ = feWl b "#include \"tky_jni_bridge.h\""
+  let _ = feWl b "#include <pthread.h>"
+  let _ = feWl b "#include <stdlib.h>"
+  let _ = feWl b "#include <string.h>"
+  let _ = feWl b ""
+  let _ =
+    if @array.len decls > 0 then
+      let _ = if ktAnyUserCap decls 0 (@array.len decls) then ktEmitCapTableHelpersC b (ktAnyUserCapStringParam decls 0 (@array.len decls)) else ()
+      let _ = ktEmitCacheInitC b jniClassPath decls
+      ktEmitCallerDefsLoop b mangledStem decls 0 (@array.len decls)
+    else ()
+  @mutableBuffer.toString b
+
+-- ---- Kotlin wrapper emitter ----
+
+fn ktEmitErrorMetaKt : MutableBuffer -> Array ErrorMetaEntry -> Int -> Int -> Unit
+fn ktEmitErrorMetaKt b meta i n =
+  if i >= n then
+    ()
+  else
+    let e = @array.get meta i
+    let _ = feWl b ("        " ++ @int.toString e.tag ++ " to \"" ++ feEscapeC e.name ++ "\",")
+    ktEmitErrorMetaKt b meta (i + 1) n
+
+fn ktEmitCapUserIfaceOpsKt : MutableBuffer -> String -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn ktEmitCapUserIfaceOpsKt b safeCapName ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let safeOp = @pkg.sanitizeIdent op.name
+    let _ = feW b ("        fun " ++ safeCapName ++ "_" ++ safeOp ++ "(")
+    let _ = ktEmitKtParamDeclsList b op.paramTys 0 (@list.len op.paramTys) 0 false
+    let _ = feWl b ("): " ++ ktKotlinTy op.retTy)
+    ktEmitCapUserIfaceOpsKt b safeCapName ops (i + 1) n
+
+fn ktEmitKtParamDeclsList : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Bool -> Unit
+fn ktEmitKtParamDeclsList b ps i n nonUnitIdx needComma =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      ktEmitKtParamDeclsList b ps (i + 1) n nonUnitIdx needComma
+    else
+      let _ = if needComma then feW b ", " else ()
+      let _ = feW b ("arg" ++ @int.toString nonUnitIdx ++ ": " ++ ktKotlinTy ft)
+      ktEmitKtParamDeclsList b ps (i + 1) n (nonUnitIdx + 1) true
+
+fn ktEmitKtExternalParamDeclsList : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitKtExternalParamDeclsList b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      ktEmitKtExternalParamDeclsList b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b (", arg" ++ @int.toString nonUnitIdx ++ ": " ++ ktJniExternalParamTy ft)
+      ktEmitKtExternalParamDeclsList b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitKtExternalCallArgsList : MutableBuffer -> List @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitKtExternalCallArgsList b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @list.get ps i
+    if feIsUnit ft then
+      ktEmitKtExternalCallArgsList b ps (i + 1) n nonUnitIdx
+    else
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FSlabInt -> feW b (", arg" ++ idxStr ++ ".rawHandle")
+          | _ -> feW b (", arg" ++ idxStr)
+      ktEmitKtExternalCallArgsList b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitCapIfaceDeclsKt : MutableBuffer -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn ktEmitCapIfaceDeclsKt b declId caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock -> feWl b "        fun clockNowMs(): Long"
+        | @mir.TsCapIo -> feWl b "        fun ioPrintln(msg: String)"
+        | @mir.TsCapUser _ ops -> ktEmitCapUserIfaceOpsKt b (@pkg.sanitizeIdent cap.name) ops 0 (@list.len ops)
+    let _ = declId
+    ktEmitCapIfaceDeclsKt b declId caps (i + 1) n
+
+fn ktEmitCapExternalsKt : MutableBuffer -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn ktEmitCapExternalsKt b declId caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          feWl b ("    @JvmStatic external fun nativeCap" ++ @int.toString declId ++ "ClockNowMs(): Long")
+        | @mir.TsCapIo ->
+          feWl b ("    @JvmStatic external fun nativeCap" ++ @int.toString declId ++ "IoPrintln(msg: String)")
+        | @mir.TsCapUser slot ops ->
+          ktEmitCapUserExternalsKt b declId slot ops 0 (@list.len ops)
+    ktEmitCapExternalsKt b declId caps (i + 1) n
+
+fn ktEmitCapUserExternalsKt : MutableBuffer -> Int -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn ktEmitCapUserExternalsKt b declId slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let _ = feW b ("    @JvmStatic external fun nativeCap" ++ @int.toString declId ++ "User" ++ @int.toString slot ++ "Op" ++ @int.toString op.opIdx ++ "(callId: Long")
+    let _ = ktEmitKtExternalParamDeclsList b op.paramTys 0 (@list.len op.paramTys) 0
+    let _ = feWl b ("): " ++ ktJniExternalParamTy op.retTy)
+    ktEmitCapUserExternalsKt b declId slot ops (i + 1) n
+
+fn ktEmitCapUserImplOpsKt : MutableBuffer -> Int -> String -> Int -> List @mir.MirTsCapOpDesc -> Int -> Int -> Unit
+fn ktEmitCapUserImplOpsKt b declId safeCapName slot ops i n =
+  if i >= n then
+    ()
+  else
+    let op = @list.get ops i
+    let safeOp = @pkg.sanitizeIdent op.name
+    let natSym = "nativeCap" ++ @int.toString declId ++ "User" ++ @int.toString slot ++ "Op" ++ @int.toString op.opIdx
+    let _ = feW b ("                override fun " ++ safeCapName ++ "_" ++ safeOp ++ "(")
+    let _ = ktEmitKtParamDeclsList b op.paramTys 0 (@list.len op.paramTys) 0 false
+    let _ = feWl b ("): " ++ ktKotlinTy op.retTy ++ " {")
+    let _ =
+      match op.retTy with
+        | @mir.FUnit ->
+          let _ = feW b ("                    " ++ natSym ++ "(contHandle")
+          let _ = ktEmitKtExternalCallArgsList b op.paramTys 0 (@list.len op.paramTys) 0
+          feWl b ")"
+        | @mir.FSlabInt ->
+          let _ = feW b ("                    return TkySlabView.fromOwnedHandle(" ++ natSym ++ "(contHandle")
+          let _ = ktEmitKtExternalCallArgsList b op.paramTys 0 (@list.len op.paramTys) 0
+          feWl b "))"
+        | _ ->
+          let _ = feW b ("                    return " ++ natSym ++ "(contHandle")
+          let _ = ktEmitKtExternalCallArgsList b op.paramTys 0 (@list.len op.paramTys) 0
+          feWl b ")"
+    let _ = feWl b "                }"
+    ktEmitCapUserImplOpsKt b declId safeCapName slot ops (i + 1) n
+
+fn ktEmitCapImplOpsKt : MutableBuffer -> Int -> Array @mir.MirTsCapDesc -> Int -> Int -> Unit
+fn ktEmitCapImplOpsKt b declId caps i n =
+  if i >= n then
+    ()
+  else
+    let cap = @array.get caps i
+    let _ =
+      match cap.kind with
+        | @mir.TsCapClock ->
+          feWl b ("                override fun clockNowMs(): Long = nativeCap" ++ @int.toString declId ++ "ClockNowMs()")
+        | @mir.TsCapIo ->
+          feWl b ("                override fun ioPrintln(msg: String) { nativeCap" ++ @int.toString declId ++ "IoPrintln(msg) }")
+        | @mir.TsCapUser slot ops ->
+          ktEmitCapUserImplOpsKt b declId (@pkg.sanitizeIdent cap.name) slot ops 0 (@list.len ops)
+    ktEmitCapImplOpsKt b declId caps (i + 1) n
+
+fn ktEmitKtThunkParams : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Unit
+fn ktEmitKtThunkParams b ps i n nonUnitIdx =
+  if i >= n then
+    ()
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitKtThunkParams b ps (i + 1) n nonUnitIdx
+    else
+      let _ = feW b ("arg" ++ @int.toString nonUnitIdx ++ ": " ++ ktJniExternalParamTy ft ++ ", ")
+      ktEmitKtThunkParams b ps (i + 1) n (nonUnitIdx + 1)
+
+fn ktEmitKtSlabOpens : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> String -> Int
+fn ktEmitKtSlabOpens b ps i n nonUnitIdx indent =
+  if i >= n then
+    0
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitKtSlabOpens b ps (i + 1) n nonUnitIdx indent
+    else
+      match ft with
+        | @mir.FSlabInt ->
+          let idxStr = @int.toString nonUnitIdx
+          let _ = feWl b (indent ++ "TkySlabView.fromOwnedHandle(arg" ++ idxStr ++ ").use { slab" ++ idxStr ++ " ->")
+          1 + ktEmitKtSlabOpens b ps (i + 1) n (nonUnitIdx + 1) indent
+        | _ ->
+          ktEmitKtSlabOpens b ps (i + 1) n (nonUnitIdx + 1) indent
+
+fn ktEmitKtSlabCloses : MutableBuffer -> Int -> String -> Unit
+fn ktEmitKtSlabCloses b count indent =
+  if count <= 0 then
+    ()
+  else
+    let _ = feWl b (indent ++ "}")
+    ktEmitKtSlabCloses b (count - 1) indent
+
+fn ktEmitKtCallArgs : MutableBuffer -> Array @mir.ForeignTy -> Int -> Int -> Int -> Bool -> Bool
+fn ktEmitKtCallArgs b ps i n nonUnitIdx needComma =
+  if i >= n then
+    needComma
+  else
+    let ft = @array.get ps i
+    if feIsUnit ft then
+      ktEmitKtCallArgs b ps (i + 1) n nonUnitIdx needComma
+    else
+      let _ = if needComma then feW b ", " else ()
+      let idxStr = @int.toString nonUnitIdx
+      let _ =
+        match ft with
+          | @mir.FSlabInt -> feW b ("slab" ++ idxStr)
+          | _ -> feW b ("arg" ++ idxStr)
+      ktEmitKtCallArgs b ps (i + 1) n (nonUnitIdx + 1) true
+
+fn ktEmitKtAppendCapsArg : MutableBuffer -> Bool -> Bool -> Unit
+fn ktEmitKtAppendCapsArg b hasCaps needComma =
+  if hasCaps then
+    let _ = if needComma then feW b ", " else ()
+    feW b "caps"
+  else
+    ()
+
+fn ktEmitKtThunk : MutableBuffer -> ForeignDeclDesc -> Unit
+fn ktEmitKtThunk b d =
+  let idStr = @int.toString d.id
+  let mname = kotlinMethodName d
+  let hasCaps = @array.len d.allowedCaps > 0
+  let _ =
+    if hasCaps then
+      let _ = feWl b ("    interface TkyCapProxy_" ++ idStr ++ " {")
+      let _ = ktEmitCapIfaceDeclsKt b d.id d.allowedCaps 0 (@array.len d.allowedCaps)
+      let _ = feWl b "    }"
+      let _ = ktEmitCapExternalsKt b d.id d.allowedCaps 0 (@array.len d.allowedCaps)
+      feWl b ""
+    else ()
+  let _ = feWl b "    @JvmStatic"
+  let _ = feW b ("    fun " ++ mname ++ "(")
+  let _ = ktEmitKtThunkParams b d.params 0 (@array.len d.params) 0
+  let _ = feWl b "contHandle: Long) {"
+  let _ = feWl b "        dispatchSuspendToC(contHandle, executor) { isCancelled ->"
+  let slabDepth = ktEmitKtSlabOpens b d.params 0 (@array.len d.params) 0 "            "
+  let _ = feWl b "            if (isCancelled()) {"
+  let _ = feWl b "                throw TkyCancelledException()"
+  let _ = feWl b "            }"
+  let _ =
+    if hasCaps then
+      let _ = feWl b ("            val caps = object : TkyCapProxy_" ++ idStr ++ " {")
+      let _ = ktEmitCapImplOpsKt b d.id d.allowedCaps 0 (@array.len d.allowedCaps)
+      feWl b "            }"
+    else ()
+  let _ =
+    match d.ret with
+      | @mir.FInt ->
+        let _ = feW b ("            val result: Long = " ++ d.exportName ++ "(")
+        let nc = ktEmitKtCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ = ktEmitKtAppendCapsArg b hasCaps nc
+        let _ = feWl b ")"
+        feWl b "            TkyReturnValue.IntVal(result)"
+      | @mir.FBool ->
+        let _ = feW b ("            val result: Boolean = " ++ d.exportName ++ "(")
+        let nc = ktEmitKtCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ = ktEmitKtAppendCapsArg b hasCaps nc
+        let _ = feWl b ")"
+        feWl b "            TkyReturnValue.IntVal(if (result) 1L else 0L)"
+      | @mir.FString ->
+        let _ = feW b ("            val result: String = " ++ d.exportName ++ "(")
+        let nc = ktEmitKtCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ = ktEmitKtAppendCapsArg b hasCaps nc
+        let _ = feWl b ")"
+        feWl b "            TkyReturnValue.StringVal(result)"
+      | @mir.FUnit ->
+        let _ = feW b ("            " ++ d.exportName ++ "(")
+        let nc = ktEmitKtCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ = ktEmitKtAppendCapsArg b hasCaps nc
+        let _ = feWl b ")"
+        feWl b "            TkyReturnValue.IntVal(0L)"
+      | @mir.FSlabInt ->
+        let _ = feW b ("            val result: TkySlabView = " ++ d.exportName ++ "(")
+        let nc = ktEmitKtCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ = ktEmitKtAppendCapsArg b hasCaps nc
+        let _ = feWl b ")"
+        feWl b "            TkyReturnValue.SlabVal(result)"
+      | @mir.FVal ->
+        let _ = feW b ("            val result: Long = " ++ d.exportName ++ "(")
+        let nc = ktEmitKtCallArgs b d.params 0 (@array.len d.params) 0 false
+        let _ = ktEmitKtAppendCapsArg b hasCaps nc
+        let _ = feWl b ")"
+        feWl b "            TkyReturnValue.IntVal(result)"
+  let _ = ktEmitKtSlabCloses b slabDepth "            "
+  let _ = feWl b "        }"
+  let _ = feWl b "    }"
+  feWl b ""
+
+fn ktEmitKtThunksLoop : MutableBuffer -> Array ForeignDeclDesc -> Int -> Int -> Unit
+fn ktEmitKtThunksLoop b decls i n =
+  if i >= n then
+    ()
+  else
+    let _ = ktEmitKtThunk b (@array.get decls i)
+    ktEmitKtThunksLoop b decls (i + 1) n
+
+fn ktBuildKotlinWrapper : String -> Array ForeignDeclDesc -> Array ErrorMetaEntry -> String
+fn ktBuildKotlinWrapper pascalStem decls errorMeta =
+  let b = @mutableBuffer.new ()
+  let _ = feWl b "// Generated by tsukuyomi foreign_emit (Kotlin/JVM wrapper)"
+  let _ = feWl b "package dev.tsukuyomi.generated"
+  let _ = feWl b ""
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyCancelToken"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyCancelledException"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyErrorTags"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyJniCallback"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyNative"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyReturnValue"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkySlabView"
+  let _ = feWl b "import dev.tsukuyomi.bridge.TkyTypedException"
+  let _ = feWl b "import dev.tsukuyomi.bridge.awaitCAsync"
+  let _ = feWl b "import dev.tsukuyomi.bridge.catchTkyError"
+  let _ = feWl b "import dev.tsukuyomi.bridge.dispatchSuspendToC"
+  let _ = feWl b "import java.util.concurrent.ExecutorService"
+  let _ = feWl b "import java.util.concurrent.Executors"
+  let _ = feWl b ""
+  let _ = feWl b ("object " ++ pascalStem ++ "Bridge {")
+  let _ = feWl b "    val ERROR_META: Map<Int, String> = mapOf("
+  let _ = feWl b "        900001 to \"RefinementError\","
+  let _ = feWl b "        900002 to \"IoError\","
+  let _ = feWl b "        900003 to \"TsEvalError\","
+  let _ = feWl b "        900004 to \"TimeoutError\","
+  let _ = feWl b "        900005 to \"SwiftBridgeError\","
+  let _ = feWl b "        900006 to \"KotlinBridgeError\","
+  let _ = ktEmitErrorMetaKt b errorMeta 0 (@array.len errorMeta)
+  let _ = feWl b "    )"
+  let _ = feWl b ""
+  let _ = feWl b "    private val executor: ExecutorService = Executors.newCachedThreadPool { r ->"
+  let _ = feWl b "        Thread(r, \"tky-kotlin-bridge\").apply { isDaemon = true }"
+  let _ = feWl b "    }"
+  let _ = feWl b ""
+  let _ = ktEmitKtThunksLoop b decls 0 (@array.len decls)
+  let _ = feWl b "    @JvmStatic"
+  let _ = feWl b "    fun shutdown() {"
+  let _ = feWl b "        executor.shutdown()"
+  let _ = feWl b "    }"
+  let _ = feWl b "}"
+  @mutableBuffer.toString b
+
+fn ktBuildClangJniArgs : KotlinBuildConfig -> String -> Array String
+fn ktBuildClangJniArgs cfg safeStem =
+  let isDarwin = cfg.targetOs == "darwin"
+  let isAndroid = cfg.targetOs == "android"
+  let jniOsDir = if isDarwin then "darwin" else "linux"
+  let sharedExt = if isDarwin then "dylib" else "so"
+  let outLib = cfg.buildDir ++ "/kotlin/libtky_" ++ safeStem ++ "." ++ sharedExt
+  let base = @array.fromList [
+    "-std=c11",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror"
+  ]
+  let withShared =
+    if isDarwin then
+      @array.push base "-dynamiclib"
+    else
+      @array.push (@array.push base "-shared") "-fPIC"
+  let withFlags = @array.concat withShared (@array.fromList [
+    "-I" ++ cfg.rtIncDir,
+    "-I" ++ cfg.repoRoot ++ "/bridges/kotlin/csrc",
+    "-I" ++ cfg.jdkHome ++ "/include",
+    "-I" ++ cfg.jdkHome ++ "/include/" ++ jniOsDir,
+    "-DTKY_BUILD_LIB",
+    cfg.repoRoot ++ "/bridges/kotlin/csrc/tky_jni_bridge.c",
+    cfg.buildDir ++ "/c/" ++ safeStem ++ ".c",
+    cfg.buildDir ++ "/kotlin/tky_kotlin_glue.c",
+    cfg.rtLibPath,
+    "-lpthread"
+  ])
+  let withOsLibs =
+    if isAndroid then
+      @array.push withFlags "-llog"
+    else
+      withFlags
+  @array.push (@array.push withOsLibs "-o") outLib
+
+fn ktBuildKotlincArgs : KotlinBuildConfig -> String -> String -> Array String
+fn ktBuildKotlincArgs cfg safeStem genRelPath =
+  let base = @array.fromList [cfg.repoRoot ++ "/bridges/kotlin/src/TkyKotlinBridge.kt"]
+  let withHost =
+    if cfg.enableAndroidHost then
+      @array.push base (cfg.repoRoot ++ "/bridges/kotlin/src/TkyAndroidViewHost.kt")
+    else
+      base
+  let withUser = @array.concat withHost cfg.userKtFiles
+  let withGen = @array.push withUser (cfg.buildDir ++ "/" ++ genRelPath)
+  @array.push (@array.push withGen "-d") (cfg.buildDir ++ "/kotlin/" ++ safeStem ++ "_bridge.jar")
+
+fn ktBuildJavaRunArgs : KotlinBuildConfig -> String -> String -> Array String
+fn ktBuildJavaRunArgs cfg safeStem bridgeClassName =
+  let jarPath = cfg.buildDir ++ "/kotlin/" ++ safeStem ++ "_bridge.jar"
+  @array.fromList [
+    "-Djava.library.path=" ++ cfg.buildDir ++ "/kotlin",
+    "-cp",
+    jarPath ++ ":" ++ cfg.kotlinLibDir ++ "/kotlin-stdlib.jar",
+    bridgeClassName
+  ]
+
+pub fn emitKotlinBridge : KotlinBuildConfig -> Array ForeignDeclDesc -> Array ErrorMetaEntry -> KotlinEmitOutput
+pub fn emitKotlinBridge cfg decls errorMeta =
+  if @array.len decls == 0 && not cfg.enableAndroidHost then
+    KotlinEmitOutput {
+      active = false,
+      cHeaderDecls = "",
+      cCallerGlue = "",
+      kotlinWrapper = "",
+      generatedKtRelPath = "",
+      bridgeClassName = "",
+      clangJniArgs = @array.empty (),
+      kotlincArgs = @array.empty (),
+      javaRunArgs = @array.empty ()
+    }
+  else
+    let rawStem = @pkg.sanitizeIdent cfg.stem
+    let safeStem = if @str.len rawStem == 0 then "generated" else rawStem
+    let pascalStem = feCapitalizeStem safeStem
+    let mangledStem = jniMangleIdent pascalStem
+    let bridgeClassName = "dev.tsukuyomi.generated." ++ pascalStem ++ "Bridge"
+    let jniClassPath = "dev/tsukuyomi/generated/" ++ pascalStem ++ "Bridge"
+    let genRelPath = "kotlin/" ++ pascalStem ++ "Bridge.kt"
+    KotlinEmitOutput {
+      active = true,
+      cHeaderDecls = ktBuildCHeaderDecls mangledStem decls,
+      cCallerGlue = ktBuildCCallerGlue jniClassPath mangledStem decls,
+      kotlinWrapper = ktBuildKotlinWrapper pascalStem decls errorMeta,
+      generatedKtRelPath = genRelPath,
+      bridgeClassName = bridgeClassName,
+      clangJniArgs = ktBuildClangJniArgs cfg safeStem,
+      kotlincArgs = ktBuildKotlincArgs cfg safeStem genRelPath,
+      javaRunArgs = ktBuildJavaRunArgs cfg safeStem bridgeClassName
+    }
