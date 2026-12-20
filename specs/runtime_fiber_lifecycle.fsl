@@ -1,0 +1,397 @@
+fsl 5
+// Formal specification of the Tsukuyomi M:N fiber lifecycle, structured @fiber.zip
+// concurrency, sibling cancellation on error, and @scope.acquireRelease LIFO finalizers.
+//
+// Maps to crates/tky-runtime/csrc/tky_rt.c:
+// - worker_thread_main / fiber_yield_to_sched (post-switch handoff)
+// - tky_fiber_zip / tky_fiber_entry (sibling cancellation + structured join)
+// - tky_scope_acquire_release (uninterruptible LIFO finalizers)
+
+@requirement("REQ-FIBER-000", "M:N fiber lifecycle, structured @fiber.zip, and LIFO @scope.acquireRelease contract")
+spec RuntimeFiberLifecycle {
+  enum FiberState {
+    Spawned,
+    Running,
+    YieldingOnFiberStack,
+    PostSwitchEnqueued,
+    ParkedTimer,
+    WaitingJoin,
+    CancelSignaled,
+    RunningScopeFinalizers,
+    CompletedOk,
+    CompletedErr,
+    CompletedCancelled,
+    Joined
+  }
+
+  enum ExitKind { ExitNone, ExitOk, ExitErr, ExitCancel }
+
+  type StackOwners = 0..1
+  type ScopeDepth = 0..2
+
+  state {
+    parent_state: FiberState,
+    parent_returned: Bool,
+
+    left_state: FiberState,
+    left_stack_owners: StackOwners,
+    left_cancel: Bool,
+    left_scope_depth: ScopeDepth,
+    left_scope_acquired: ScopeDepth,
+    left_scope_released: ScopeDepth,
+    left_last_released: ScopeDepth,
+    left_exit_kind: ExitKind,
+
+    right_state: FiberState,
+    right_stack_owners: StackOwners,
+    right_cancel: Bool
+  }
+
+  init {
+    parent_state = Spawned
+    parent_returned = false
+
+    left_state = Spawned
+    left_stack_owners = 0
+    left_cancel = false
+    left_scope_depth = 0
+    left_scope_acquired = 0
+    left_scope_released = 0
+    left_last_released = 0
+    left_exit_kind = ExitNone
+
+    right_state = Spawned
+    right_stack_owners = 0
+    right_cancel = false
+  }
+
+  @requirement("REQ-FIBER-001", "parent enters WaitingJoin when spawning @fiber.zip children")
+  action zip_spawn() {
+    requires parent_state == Spawned
+    parent_state = WaitingJoin
+    parent_returned = false
+    left_state = Spawned
+    left_stack_owners = 0
+    left_cancel = false
+    left_scope_depth = 0
+    left_scope_acquired = 0
+    left_scope_released = 0
+    left_last_released = 0
+    left_exit_kind = ExitNone
+    right_state = Spawned
+    right_stack_owners = 0
+    right_cancel = false
+    ensures parent_state == WaitingJoin
+  }
+
+  @requirement("REQ-FIBER-002", "worker picks left fiber only when Spawned or PostSwitchEnqueued off its stack")
+  action left_pick_worker() {
+    requires parent_state == WaitingJoin
+    requires left_state == Spawned or left_state == PostSwitchEnqueued
+    requires left_stack_owners == 0
+    left_state = Running
+    left_stack_owners = 1
+    ensures left_state == Running
+    ensures left_stack_owners == 1
+  }
+
+  @requirement("REQ-FIBER-003", "left fiber acquires a @scope.acquireRelease resource up to bounded nesting depth")
+  action left_scope_acquire() {
+    requires left_state == Running
+    requires left_scope_acquired < 2
+    requires left_scope_released == 0
+    left_scope_depth = left_scope_depth + 1
+    left_scope_acquired = left_scope_acquired + 1
+    ensures left_scope_depth == left_scope_acquired
+  }
+
+  @requirement("REQ-FIBER-004", "left fiber initiates cooperative yield while still on its fiber stack")
+  action left_yield_on_stack() {
+    requires left_state == Running
+    requires not left_cancel
+    left_state = YieldingOnFiberStack
+    ensures left_state == YieldingOnFiberStack
+    ensures left_stack_owners == 1
+  }
+
+  @requirement("REQ-FIBER-005", "worker switches off left fiber stack before re-enqueueing it to the run queue")
+  action left_post_switch_enqueue() {
+    requires left_state == YieldingOnFiberStack
+    left_state = PostSwitchEnqueued
+    left_stack_owners = 0
+    ensures left_state == PostSwitchEnqueued
+    ensures left_stack_owners == 0
+  }
+
+  @requirement("REQ-FIBER-006", "worker switches off left fiber stack before parking it in the timer heap")
+  action left_park_timer() {
+    requires left_state == YieldingOnFiberStack
+    left_state = ParkedTimer
+    left_stack_owners = 0
+    ensures left_state == ParkedTimer
+    ensures left_stack_owners == 0
+  }
+
+  @requirement("REQ-FIBER-007", "timer wakeup or cancel-wake moves ParkedTimer fiber to PostSwitchEnqueued")
+  action left_timer_wake() {
+    requires left_state == ParkedTimer
+    left_state = PostSwitchEnqueued
+    left_stack_owners = 0
+    ensures left_state == PostSwitchEnqueued
+  }
+
+  @requirement("REQ-FIBER-008", "running left fiber observes cancellation signal at safepoint")
+  action left_observe_cancel() {
+    requires left_state == Running
+    requires left_cancel
+    left_state = CancelSignaled
+    ensures left_state == CancelSignaled
+    ensures left_stack_owners == 1
+  }
+
+  @requirement("REQ-FIBER-009", "left fiber enters LIFO Scope finalizers on Ok exit when resources are held")
+  action left_enter_finalizers_ok() {
+    requires left_state == Running
+    requires not left_cancel
+    requires left_scope_depth > 0
+    left_state = RunningScopeFinalizers
+    left_exit_kind = ExitOk
+    ensures left_state == RunningScopeFinalizers
+  }
+
+  @requirement("REQ-FIBER-010", "left fiber enters LIFO Scope finalizers on Err exit when resources are held")
+  action left_enter_finalizers_err() {
+    requires left_state == Running
+    requires left_scope_depth > 0
+    left_state = RunningScopeFinalizers
+    left_exit_kind = ExitErr
+    ensures left_state == RunningScopeFinalizers
+  }
+
+  @requirement("REQ-FIBER-011", "left fiber enters LIFO Scope finalizers on CancelSignaled when resources are held")
+  action left_enter_finalizers_cancel() {
+    requires left_state == CancelSignaled
+    requires left_scope_depth > 0
+    left_state = RunningScopeFinalizers
+    left_exit_kind = ExitCancel
+    ensures left_state == RunningScopeFinalizers
+  }
+
+  @requirement("REQ-FIBER-012", "uninterruptible Scope finalizer pops and runs one acquired resource in LIFO order")
+  action left_run_one_finalizer() {
+    requires left_state == RunningScopeFinalizers
+    requires left_scope_depth > 0
+    left_last_released = left_scope_depth
+    left_scope_depth = left_scope_depth - 1
+    left_scope_released = left_scope_released + 1
+    ensures left_last_released == left_scope_depth + 1
+  }
+
+  @requirement("REQ-FIBER-013", "left fiber completes Ok only after all acquired Scope finalizers have run")
+  action left_complete_ok() {
+    requires (left_state == Running and not left_cancel and left_scope_depth == 0) or
+             (left_state == RunningScopeFinalizers and left_scope_depth == 0 and left_exit_kind == ExitOk)
+    left_state = CompletedOk
+    left_stack_owners = 0
+    left_exit_kind = ExitNone
+    ensures left_state == CompletedOk
+    ensures left_stack_owners == 0
+  }
+
+  @requirement("REQ-FIBER-014", "left fiber completes Err after finalizers and signals sibling cancellation")
+  action left_complete_err() {
+    requires (left_state == Running and left_scope_depth == 0) or
+             (left_state == RunningScopeFinalizers and left_scope_depth == 0 and left_exit_kind == ExitErr)
+    left_state = CompletedErr
+    left_stack_owners = 0
+    left_exit_kind = ExitNone
+    right_cancel = true
+    ensures left_state == CompletedErr
+    ensures right_cancel
+  }
+
+  @requirement("REQ-FIBER-015", "left fiber completes Cancelled only after all acquired Scope finalizers have run")
+  action left_complete_cancelled() {
+    requires (left_state == CancelSignaled and left_scope_depth == 0) or
+             (left_state == RunningScopeFinalizers and left_scope_depth == 0 and left_exit_kind == ExitCancel)
+    left_state = CompletedCancelled
+    left_stack_owners = 0
+    left_exit_kind = ExitNone
+    ensures left_state == CompletedCancelled
+    ensures left_stack_owners == 0
+  }
+
+  @requirement("REQ-FIBER-016", "worker picks right sibling only when Spawned or PostSwitchEnqueued off its stack")
+  action right_pick_worker() {
+    requires parent_state == WaitingJoin
+    requires right_state == Spawned or right_state == PostSwitchEnqueued
+    requires right_stack_owners == 0
+    right_state = Running
+    right_stack_owners = 1
+    ensures right_state == Running
+    ensures right_stack_owners == 1
+  }
+
+  @requirement("REQ-FIBER-017", "right sibling yields cooperatively while still on its fiber stack")
+  action right_yield_on_stack() {
+    requires right_state == Running
+    requires not right_cancel
+    right_state = YieldingOnFiberStack
+    ensures right_state == YieldingOnFiberStack
+  }
+
+  @requirement("REQ-FIBER-018", "worker switches off right sibling stack before re-enqueueing")
+  action right_post_switch_enqueue() {
+    requires right_state == YieldingOnFiberStack
+    right_state = PostSwitchEnqueued
+    right_stack_owners = 0
+    ensures right_state == PostSwitchEnqueued
+  }
+
+  @requirement("REQ-FIBER-019", "right sibling completes Ok")
+  action right_complete_ok() {
+    requires right_state == Running
+    requires not right_cancel
+    right_state = CompletedOk
+    right_stack_owners = 0
+    ensures right_state == CompletedOk
+  }
+
+  @requirement("REQ-FIBER-020", "right sibling completes Err and signals left sibling cancellation")
+  action right_complete_err() {
+    requires right_state == Running
+    right_state = CompletedErr
+    right_stack_owners = 0
+    left_cancel = true
+    ensures right_state == CompletedErr
+    ensures left_cancel
+  }
+
+  @requirement("REQ-FIBER-021", "right sibling completes Cancelled after observing cancel signal")
+  action right_complete_cancelled() {
+    requires right_state == Running
+    requires right_cancel
+    right_state = CompletedCancelled
+    right_stack_owners = 0
+    ensures right_state == CompletedCancelled
+  }
+
+  @requirement("REQ-FIBER-022", "parent @fiber.zip joins and returns only once both children reached terminal completion")
+  action parent_join_complete() {
+    requires parent_state == WaitingJoin
+    requires left_state == CompletedOk or left_state == CompletedErr or left_state == CompletedCancelled
+    requires right_state == CompletedOk or right_state == CompletedErr or right_state == CompletedCancelled
+    parent_state = Joined
+    parent_returned = true
+    left_state = Joined
+    right_state = Joined
+    ensures parent_state == Joined
+    ensures parent_returned
+  }
+
+  @requirement("REQ-FIBER-023", "completed @fiber.zip cycle resets cleanly for subsequent structured groups")
+  action reset_cycle() {
+    requires parent_state == Joined
+    parent_state = Spawned
+    parent_returned = false
+    left_state = Spawned
+    left_stack_owners = 0
+    left_cancel = false
+    left_scope_depth = 0
+    left_scope_acquired = 0
+    left_scope_released = 0
+    left_last_released = 0
+    left_exit_kind = ExitNone
+    right_state = Spawned
+    right_stack_owners = 0
+    right_cancel = false
+    ensures parent_state == Spawned
+  }
+
+  @requirement("REQ-FIBER-002", "exclusive stack ownership: at most one worker owns a fiber stack and only in on-stack states")
+  invariant ExclusiveStackOwnership {
+    (left_stack_owners == 1) == (
+      left_state == Running or
+      left_state == YieldingOnFiberStack or
+      left_state == CancelSignaled or
+      left_state == RunningScopeFinalizers
+    ) and
+    (right_stack_owners == 1) == (
+      right_state == Running or
+      right_state == YieldingOnFiberStack
+    ) and
+    (left_state != WaitingJoin) and
+    (right_state != WaitingJoin and right_state != ParkedTimer and right_state != CancelSignaled and right_state != RunningScopeFinalizers) and
+    (parent_state == Spawned or parent_state == WaitingJoin or parent_state == Joined)
+  }
+
+  @requirement("REQ-FIBER-012", "Scope finalizer conservation and LIFO ordering invariant")
+  invariant ScopeFinalizerLifoConservation {
+    (left_scope_depth + left_scope_released == left_scope_acquired) and
+    (left_scope_released > 0 => left_last_released == left_scope_depth + 1) and
+    ((left_state == Spawned or left_state == Running or left_state == YieldingOnFiberStack or left_state == PostSwitchEnqueued or left_state == ParkedTimer or left_state == CancelSignaled) => (left_scope_released == 0 and left_exit_kind == ExitNone)) and
+    (left_state == RunningScopeFinalizers => left_exit_kind != ExitNone) and
+    ((left_state == CompletedOk or left_state == CompletedErr or left_state == CompletedCancelled or left_state == Joined) => (left_scope_depth == 0 and left_scope_released == left_scope_acquired and left_exit_kind == ExitNone))
+  }
+
+  @requirement("REQ-FIBER-022", "structured join: parent never returns while either child is still active")
+  invariant StructuredJoinCompletion {
+    (parent_returned == (parent_state == Joined)) and
+    (parent_state == Spawned => (left_state == Spawned and right_state == Spawned and not left_cancel and not right_cancel and left_scope_acquired == 0)) and
+    (parent_state == WaitingJoin => (left_state != Joined and right_state != Joined)) and
+    (parent_state == Joined => (left_state == Joined and right_state == Joined))
+  }
+
+  @requirement("REQ-FIBER-014", "sibling error propagates cancellation to the peer fiber")
+  invariant SiblingCancellationOnError {
+    (left_state == CompletedErr => right_cancel) and
+    (right_state == CompletedErr => left_cancel) and
+    (left_state == CancelSignaled => left_cancel) and
+    (left_state == RunningScopeFinalizers and left_exit_kind == ExitCancel => left_cancel)
+  }
+
+  @requirement("REQ-FIBER-005", "a yielding fiber must pass through PostSwitchEnqueued before becoming Running again")
+  trans NoDirectRescheduleFromYieldingStack {
+    (left_state == Running and old(left_state) != Running => (old(left_state) == Spawned or old(left_state) == PostSwitchEnqueued)) and
+    (right_state == Running and old(right_state) != Running => (old(right_state) == Spawned or old(right_state) == PostSwitchEnqueued))
+  }
+
+  @requirement("REQ-FIBER-022", "parent transitions to Joined only when both children were already completed")
+  trans ParentJoinsOnlyAfterBothChildrenComplete {
+    parent_state == Joined and old(parent_state) != Joined => (
+      old(parent_state) == WaitingJoin and
+      (old(left_state) == CompletedOk or old(left_state) == CompletedErr or old(left_state) == CompletedCancelled) and
+      (old(right_state) == CompletedOk or old(right_state) == CompletedErr or old(right_state) == CompletedCancelled)
+    )
+  }
+
+  @requirement("REQ-FIBER-013", "both children completing Ok with nested Scope LIFO finalizers is reachable")
+  reachable ReachOkWithLifoFinalizers {
+    left_state == CompletedOk and left_scope_acquired == 2 and left_scope_released == 2 and left_last_released == 1
+  }
+
+  @requirement("REQ-FIBER-014", "left error cancels right sibling and completes joined")
+  reachable ReachLeftErrCancelsRight {
+    left_state == CompletedErr and right_state == CompletedCancelled
+  }
+
+  @requirement("REQ-FIBER-020", "right error cancels left sibling while left holds Scope resource and runs finalizer")
+  reachable ReachRightErrCancelsLeftWithFinalizers {
+    right_state == CompletedErr and left_state == RunningScopeFinalizers and left_exit_kind == ExitCancel and left_scope_released == 1
+  }
+
+  @requirement("REQ-FIBER-015", "right error cancels left sibling to CompletedCancelled")
+  reachable ReachLeftCancelledAfterRightErr {
+    right_state == CompletedErr and left_state == CompletedCancelled
+  }
+
+  @requirement("REQ-FIBER-006", "left fiber parks on timer and wakes via PostSwitchEnqueued")
+  reachable ReachTimerParkAndWake {
+    left_state == ParkedTimer
+  }
+
+  @requirement("REQ-FIBER-022", "parent structured join completion is reachable")
+  reachable ReachParentJoined {
+    parent_state == Joined and parent_returned
+  }
+}

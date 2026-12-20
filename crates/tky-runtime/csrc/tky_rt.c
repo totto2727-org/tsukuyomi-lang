@@ -13,6 +13,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TKY_TSAN_ENABLED 1
+#include <sanitizer/tsan_interface.h>
+#endif
+#endif
+
 /* ============================================================================
  * 1. Thread-Safe Perceus Reference Counting & Global Allocation Tracking
  * ========================================================================== */
@@ -33,7 +40,7 @@ static void* tky_alloc_obj(size_t size, uint32_t kind, uint32_t tag, void (*drop
     obj->kind = kind;
     obj->tag = tag;
     obj->drop_fn = drop_fn;
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
     return obj;
 }
 
@@ -42,8 +49,14 @@ void tky_obj_drop_slow(TkyObjHeader* obj) {
         obj->drop_fn(obj);
     }
     free(obj);
-    atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_acq_rel);
 }
+
+/* Non-inline FFI entrypoints forwarding directly to the inline Perceus/safepoint primitives */
+TkyVal tky_rt_retain(TkyVal v) { return tky_retain(v); }
+void tky_rt_release(TkyVal v) { tky_release(v); }
+bool tky_rt_is_unique(TkyVal v) { return tky_is_unique(v); }
+TkyStatus tky_rt_safepoint(TkyFiberCtx* ctx) { return tky_safepoint(ctx); }
 
 /* ============================================================================
  * 2. Heap Value Types (String, Box/Record/ADT/Tuple/Error, List, Closure,
@@ -395,7 +408,7 @@ TkyVal tky_slab_from_list(TkyVal list) {
         slab->data[i] = elem.i64;
         tky_release(elem);
     }
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
     return tky_obj(&slab->hdr);
 }
 
@@ -504,15 +517,31 @@ struct TkyFiber {
 
     /* 2-owner lifetime refcount: scheduler + parent handle */
     _Atomic uint32_t refs;
+
+#ifdef TKY_TSAN_ENABLED
+    void* tsan_fiber;
+#endif
 };
 
 typedef struct {
     int id;
     TkyCpuCtx sched_ctx;
     TkyFiber* current;
+#ifdef TKY_TSAN_ENABLED
+    void* tsan_sched_fiber;
+#endif
 } TkyWorker;
 
-static _Thread_local TkyWorker* tls_worker = NULL;
+static pthread_key_t g_worker_key;
+static pthread_once_t g_worker_key_once = PTHREAD_ONCE_INIT;
+
+static void init_worker_key(void) {
+    pthread_key_create(&g_worker_key, NULL);
+}
+
+static __attribute__((noinline)) TkyWorker* tky_current_worker(void) {
+    return (TkyWorker*)pthread_getspecific(g_worker_key);
+}
 
 /* Timer min-heap entry */
 typedef struct {
@@ -534,7 +563,7 @@ typedef struct {
     size_t timer_len;
     size_t timer_cap;
 
-    bool shutdown;
+    _Atomic bool shutdown;
     int num_workers;
 } TkyScheduler;
 
@@ -562,7 +591,15 @@ static void tky_zip_group_unref(TkyZipGroup* g) {
 static void tky_fiber_unref(TkyFiber* f) {
     if (!f) return;
     if (atomic_fetch_sub_explicit(&f->refs, 1, memory_order_acq_rel) == 1) {
+        tky_release(f->outcome.value);
+        f->outcome.value = tky_unit();
         pthread_mutex_destroy(&f->join_mu);
+#ifdef TKY_TSAN_ENABLED
+        if (f->tsan_fiber) {
+            __tsan_destroy_fiber(f->tsan_fiber);
+            f->tsan_fiber = NULL;
+        }
+#endif
         if (f->stack_mmap) {
             munmap(f->stack_mmap, f->stack_total_size);
         }
@@ -631,7 +668,8 @@ static TkyTimerItem timer_heap_pop_locked(void) {
 
 static void sched_park_timer(TkyFiber* f, int64_t wake_ns) {
     pthread_mutex_lock(&g_sched.timer_mu);
-    if (atomic_load_explicit(&f->ctx.cancelled, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&f->ctx.cancel_mask_depth, memory_order_acquire) == 0 &&
+        atomic_load_explicit(&f->ctx.cancelled, memory_order_acquire) != 0) {
         pthread_mutex_unlock(&g_sched.timer_mu);
         sched_enqueue(f);
         return;
@@ -653,13 +691,14 @@ static void tky_fiber_cancel(TkyFiber* f) {
 static void* timer_thread_main(void* arg) {
     (void)arg;
     pthread_mutex_lock(&g_sched.timer_mu);
-    while (!g_sched.shutdown) {
+    while (!atomic_load_explicit(&g_sched.shutdown, memory_order_acquire)) {
         int64_t now = monotonic_now_ns();
 
-        /* First wake any cancelled sleeping fibers immediately */
+        /* First wake any unmasked cancelled sleeping fibers immediately */
         for (size_t i = 0; i < g_sched.timer_len; ) {
             TkyFiber* f = g_sched.timers[i].fiber;
-            if (atomic_load_explicit(&f->ctx.cancelled, memory_order_acquire) != 0) {
+            if (atomic_load_explicit(&f->ctx.cancel_mask_depth, memory_order_acquire) == 0 &&
+                atomic_load_explicit(&f->ctx.cancelled, memory_order_acquire) != 0) {
                 g_sched.timers[i] = g_sched.timers[--g_sched.timer_len];
                 sched_enqueue(f);
             } else {
@@ -686,7 +725,7 @@ static void* timer_thread_main(void* arg) {
             sched_enqueue(item.fiber);
         }
 
-        if (g_sched.shutdown) break;
+        if (atomic_load_explicit(&g_sched.shutdown, memory_order_acquire)) break;
 
         if (g_sched.timer_len == 0) {
             pthread_cond_wait(&g_sched.timer_cv, &g_sched.timer_mu);
@@ -737,11 +776,15 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
     }
     f->ctx.reductions = TKY_REDUCTION_BUDGET;
     atomic_init(&f->ctx.cancelled, 0);
+    atomic_init(&f->ctx.cancel_mask_depth, 0);
     f->ctx.fiber = f;
     f->status = TKY_DONE_OK;
     f->outcome.value = tky_unit();
     pthread_mutex_init(&f->join_mu, NULL);
     atomic_init(&f->refs, 2); /* 1 for scheduler, 1 for parent/caller */
+#ifdef TKY_TSAN_ENABLED
+    f->tsan_fiber = __tsan_create_fiber(0);
+#endif
 
     uintptr_t stack_top = ((uintptr_t)mem + total_size) & ~(uintptr_t)15;
 
@@ -761,16 +804,19 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
     return f;
 }
 
-static void fiber_yield_to_sched(TkyFiber* f, TkyParkKind kind) {
-    TkyWorker* w = tls_worker;
+static __attribute__((noinline)) void fiber_yield_to_sched(TkyFiber* f, TkyParkKind kind) {
+    TkyWorker* w = tky_current_worker();
     f->park_kind = kind;
+#ifdef TKY_TSAN_ENABLED
+    __tsan_switch_to_fiber(w->tsan_sched_fiber, 0);
+#endif
     tky_ctx_switch(&f->cpu, &w->sched_ctx);
     /* Resumed on a (possibly different!) worker thread! */
-    f->ctx.worker_id = tls_worker->id;
+    f->ctx.worker_id = tky_current_worker()->id;
 }
 
 void tky_fiber_entry(TkyFiber* f) {
-    f->ctx.worker_id = tls_worker->id;
+    f->ctx.worker_id = tky_current_worker()->id;
 
     if (f->is_main && f->main_fn) {
         f->status = f->main_fn(&f->ctx, &f->env, &f->outcome);
@@ -810,14 +856,17 @@ void tky_fiber_entry(TkyFiber* f) {
 
 static void* worker_thread_main(void* arg) {
     TkyWorker* w = (TkyWorker*)arg;
-    tls_worker = w;
+    pthread_setspecific(g_worker_key, w);
+#ifdef TKY_TSAN_ENABLED
+    w->tsan_sched_fiber = __tsan_get_current_fiber();
+#endif
 
     for (;;) {
         pthread_mutex_lock(&g_sched.run_mu);
-        while (!g_sched.run_head && !g_sched.shutdown) {
+        while (!g_sched.run_head && !atomic_load_explicit(&g_sched.shutdown, memory_order_acquire)) {
             pthread_cond_wait(&g_sched.run_cv, &g_sched.run_mu);
         }
-        if (g_sched.shutdown && !g_sched.run_head) {
+        if (atomic_load_explicit(&g_sched.shutdown, memory_order_acquire) && !g_sched.run_head) {
             pthread_mutex_unlock(&g_sched.run_mu);
             break;
         }
@@ -833,6 +882,9 @@ static void* worker_thread_main(void* arg) {
         f->ctx.reductions = TKY_REDUCTION_BUDGET;
         f->park_kind = PARK_NONE;
 
+#ifdef TKY_TSAN_ENABLED
+        __tsan_switch_to_fiber(f->tsan_fiber, 0);
+#endif
         tky_ctx_switch(&w->sched_ctx, &f->cpu);
 
         /* CRITICAL M:N SAFETY: We are now back on worker's scheduler stack!
@@ -871,7 +923,7 @@ static void* worker_thread_main(void* arg) {
                 }
                 if (f->is_main) {
                     pthread_mutex_lock(&g_sched.run_mu);
-                    g_sched.shutdown = true;
+                    atomic_store_explicit(&g_sched.shutdown, true, memory_order_release);
                     pthread_cond_broadcast(&g_sched.run_cv);
                     pthread_mutex_unlock(&g_sched.run_mu);
 
@@ -893,11 +945,13 @@ static void* worker_thread_main(void* arg) {
 
 TkyStatus tky_yield_from_safepoint(TkyFiberCtx* ctx) {
     TkyFiber* f = (TkyFiber*)ctx->fiber;
-    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&ctx->cancel_mask_depth, memory_order_acquire) == 0 &&
+        atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
         return TKY_DONE_CANCELLED;
     }
     fiber_yield_to_sched(f, PARK_REQUEUE);
-    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&ctx->cancel_mask_depth, memory_order_acquire) == 0 &&
+        atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
         return TKY_DONE_CANCELLED;
     }
     return TKY_DONE_OK;
@@ -912,7 +966,8 @@ int64_t tky_fiber_worker_id(TkyFiberCtx* ctx) {
 }
 
 TkyStatus tky_clock_sleep_ms(TkyFiberCtx* ctx, int64_t ms) {
-    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&ctx->cancel_mask_depth, memory_order_acquire) == 0 &&
+        atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
         return TKY_DONE_CANCELLED;
     }
     if (ms <= 0) {
@@ -921,7 +976,8 @@ TkyStatus tky_clock_sleep_ms(TkyFiberCtx* ctx, int64_t ms) {
     TkyFiber* f = (TkyFiber*)ctx->fiber;
     f->wake_ns = monotonic_now_ns() + ms * 1000000LL;
     fiber_yield_to_sched(f, PARK_TIMER);
-    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&ctx->cancel_mask_depth, memory_order_acquire) == 0 &&
+        atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
         return TKY_DONE_CANCELLED;
     }
     return TKY_DONE_OK;
@@ -948,10 +1004,8 @@ typedef struct {
 static void tky_fiber_handle_drop(TkyObjHeader* obj) {
     TkyFiberHandle* h = (TkyFiberHandle*)obj;
     if (h->fiber) {
-        if (!h->joined) {
-            tky_release(h->fiber->outcome.value);
-            h->fiber->outcome.value = tky_unit();
-        }
+        /* Safe for unjoined detached fibers: outcome.value is released in tky_fiber_unref
+         * once both scheduler and handle drop their references. */
         tky_fiber_unref(h->fiber);
         h->fiber = NULL;
     }
@@ -1083,11 +1137,18 @@ TkyStatus tky_fiber_all(
     TkyVal* vals = (TkyVal*)calloc(n, sizeof(TkyVal));
 
     for (uint32_t i = 0; i < n; i++) {
-        if (final_status == TKY_DONE_OK && children[i]->status != TKY_DONE_OK) {
-            final_status = children[i]->status;
+        TkyStatus cs = children[i]->status;
+        if (cs == TKY_DONE_ERR && final_status != TKY_DONE_ERR) {
+            /* Prioritize TKY_DONE_ERR over TKY_DONE_CANCELLED (matches tky_fiber_zip) */
+            tky_release(err_val);
+            final_status = TKY_DONE_ERR;
             err_val = children[i]->outcome.value;
             children[i]->outcome.value = tky_unit();
-        } else if (children[i]->status == TKY_DONE_OK) {
+        } else if (final_status == TKY_DONE_OK && cs != TKY_DONE_OK) {
+            final_status = cs;
+            err_val = children[i]->outcome.value;
+            children[i]->outcome.value = tky_unit();
+        } else if (cs == TKY_DONE_OK) {
             vals[i] = children[i]->outcome.value;
             children[i]->outcome.value = tky_unit();
         } else {
@@ -1132,14 +1193,13 @@ TkyStatus tky_scope_acquire_release(
     TkyOutcome use_out = { tky_unit() };
     TkyStatus use_st = tky_closure_call(ctx, env, use_fn, 1, &resource, &use_out);
 
-    /* Unconditionally run release_fn(resource), masking cancellation so finalizer completes */
-    uint32_t prev_cancel = atomic_exchange_explicit(&ctx->cancelled, 0, memory_order_acq_rel);
+    /* Unconditionally run release_fn(resource) with cancel_mask_depth incremented
+     * so concurrent sibling cancellations neither interrupt finalizers nor get lost. */
+    atomic_fetch_add_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
     TkyOutcome rel_out = { tky_unit() };
     (void)tky_closure_call(ctx, env, release_fn, 1, &resource, &rel_out);
     tky_release(rel_out.value);
-    if (prev_cancel) {
-        atomic_store_explicit(&ctx->cancelled, prev_cancel, memory_order_release);
-    }
+    atomic_fetch_sub_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
 
     tky_release(resource);
     *out = use_out;
@@ -1184,7 +1244,9 @@ static int detect_worker_count(void) {
 }
 
 int tky_runtime_run(TkyMainFn entry) {
+    pthread_once(&g_worker_key_once, init_worker_key);
     memset(&g_sched, 0, sizeof(g_sched));
+    atomic_init(&g_sched.shutdown, false);
     pthread_mutex_init(&g_sched.run_mu, NULL);
     pthread_cond_init(&g_sched.run_cv, NULL);
     pthread_mutex_init(&g_sched.timer_mu, NULL);

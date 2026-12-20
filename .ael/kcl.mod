@@ -1,0 +1,18 @@
+[package]
+name = "tsukuyomi_wt_formal"
+edition = "v0.13.3"
+version = "0.1.0"
+
+[dependencies]
+ael = { path = ".gen/ael" }
+packs = { path = ".gen/packs" }
+
+[ael]
+ignore = [
+  "crates/tky-cli/**",
+  "crates/tky-codegen-c/**",
+  "crates/tky-mir/**",
+  "crates/tky-pkg/**",
+  "crates/tky-syntax/**",
+  "crates/tky-types/**",
+]

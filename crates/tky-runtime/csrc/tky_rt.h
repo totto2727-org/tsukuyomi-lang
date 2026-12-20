@@ -71,7 +71,7 @@ typedef struct TkyFiberCtx {
     int32_t reductions;
     _Atomic uint32_t cancelled;
     int32_t worker_id;
-    int32_t _pad;
+    _Atomic uint32_t cancel_mask_depth;
     void* fiber;
 } TkyFiberCtx;
 
@@ -154,7 +154,8 @@ int64_t tky_live_allocations(void);
 TkyStatus tky_yield_from_safepoint(TkyFiberCtx* ctx);
 
 static inline TkyStatus tky_safepoint(TkyFiberCtx* ctx) {
-    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
+    if (atomic_load_explicit(&ctx->cancel_mask_depth, memory_order_acquire) == 0 &&
+        atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
         return TKY_DONE_CANCELLED;
     }
     if (--ctx->reductions <= 0) {
