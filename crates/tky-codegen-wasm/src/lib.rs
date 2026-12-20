@@ -24,9 +24,9 @@ pub fn emit_wasm(
     ws: Option<&CheckedWorkspace>,
     build_dir: &Path,
 ) -> Result<WasmBuildOutput, String> {
-    if !program.foreign_decls.is_empty() {
+    if !program.foreign_decls.is_empty() || !program.ts_foreign_decls.is_empty() {
         return Err(
-            "direct wasm backend does not link native foreign C/Rust declarations; use native target instead"
+            "direct wasm backend does not link native foreign C/Rust/TS declarations; use native target instead"
                 .to_string(),
         );
     }

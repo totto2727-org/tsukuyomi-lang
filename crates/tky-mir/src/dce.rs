@@ -21,6 +21,7 @@ pub fn eliminate_dead_code(program: &mut MirProgram, keep_exports: bool) {
     let mut reachable_fns: BTreeSet<String> = BTreeSet::new();
     let mut reachable_closures: BTreeSet<String> = BTreeSet::new();
     let mut reachable_foreigns: BTreeSet<String> = BTreeSet::new();
+    let mut reachable_ts_foreigns: BTreeSet<usize> = BTreeSet::new();
 
     #[derive(Clone)]
     enum WorkItem {
@@ -55,7 +56,13 @@ pub fn eliminate_dead_code(program: &mut MirProgram, keep_exports: bool) {
 
         let mut new_fns = Vec::new();
         let mut new_closures = Vec::new();
-        collect_stmt_refs(stmts, &mut new_fns, &mut new_closures, &mut reachable_foreigns);
+        collect_stmt_refs(
+            stmts,
+            &mut new_fns,
+            &mut new_closures,
+            &mut reachable_foreigns,
+            &mut reachable_ts_foreigns,
+        );
 
         for f in new_fns {
             if reachable_fns.insert(f.clone()) {
@@ -78,6 +85,9 @@ pub fn eliminate_dead_code(program: &mut MirProgram, keep_exports: bool) {
     program
         .foreign_decls
         .retain(|ff| reachable_foreigns.contains(&ff.c_symbol));
+    program
+        .ts_foreign_decls
+        .retain(|tf| reachable_ts_foreigns.contains(&tf.id));
     if !keep_exports {
         program
             .exports
@@ -90,6 +100,7 @@ fn collect_stmt_refs(
     fns: &mut Vec<String>,
     closures: &mut Vec<String>,
     foreigns: &mut BTreeSet<String>,
+    ts_foreigns: &mut BTreeSet<usize>,
 ) {
     for stmt in stmts {
         match stmt {
@@ -102,26 +113,29 @@ fn collect_stmt_refs(
             MirStmt::CallForeign { c_symbol, .. } => {
                 foreigns.insert(c_symbol.clone());
             }
+            MirStmt::CallForeignTs { decl_id, .. } => {
+                ts_foreigns.insert(*decl_id);
+            }
             MirStmt::WithLayerEnv { body, .. } => {
-                collect_stmt_refs(body, fns, closures, foreigns);
+                collect_stmt_refs(body, fns, closures, foreigns, ts_foreigns);
             }
             MirStmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                collect_stmt_refs(then_body, fns, closures, foreigns);
-                collect_stmt_refs(else_body, fns, closures, foreigns);
+                collect_stmt_refs(then_body, fns, closures, foreigns, ts_foreigns);
+                collect_stmt_refs(else_body, fns, closures, foreigns, ts_foreigns);
             }
             MirStmt::Catch { try_body, arms, .. } => {
-                collect_stmt_refs(try_body, fns, closures, foreigns);
+                collect_stmt_refs(try_body, fns, closures, foreigns, ts_foreigns);
                 for arm in arms {
-                    collect_stmt_refs(&arm.body, fns, closures, foreigns);
+                    collect_stmt_refs(&arm.body, fns, closures, foreigns, ts_foreigns);
                 }
             }
             MirStmt::Match { arms, .. } => {
                 for arm in arms {
-                    collect_stmt_refs(&arm.body, fns, closures, foreigns);
+                    collect_stmt_refs(&arm.body, fns, closures, foreigns, ts_foreigns);
                 }
             }
             _ => {}

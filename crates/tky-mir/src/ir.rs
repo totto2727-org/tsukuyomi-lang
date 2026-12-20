@@ -21,6 +21,42 @@ pub struct MirForeignDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct MirTsCapOpDesc {
+    pub name: String,
+    pub op_idx: u32,
+    pub param_tys: Vec<ForeignTy>,
+    pub ret_ty: ForeignTy,
+}
+
+#[derive(Debug, Clone)]
+pub enum MirTsCapKind {
+    User {
+        cap_slot: u32,
+        ops: Vec<MirTsCapOpDesc>,
+    },
+    BuiltinClock,
+    BuiltinIo,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirTsCapDesc {
+    pub name: String,
+    pub kind: MirTsCapKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirTsForeignDecl {
+    pub id: usize,
+    pub filename: String,
+    pub ts_source: String,
+    pub export_name: String,
+    pub params: Vec<ForeignTy>,
+    pub ret: ForeignTy,
+    pub allowed_caps: Vec<MirTsCapDesc>,
+    pub ts_eval_error_tag: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct MirExport {
     pub pkg_path: String,
     pub fn_name: String,
@@ -34,6 +70,7 @@ pub struct MirProgram {
     pub functions: Vec<MirFn>,
     pub closures: Vec<MirClosureFn>,
     pub foreign_decls: Vec<MirForeignDecl>,
+    pub ts_foreign_decls: Vec<MirTsForeignDecl>,
     pub exports: Vec<MirExport>,
     pub c_sources: Vec<PathBuf>,
     pub native_libs: Vec<PathBuf>,
@@ -95,6 +132,14 @@ pub enum MirStmt {
         c_symbol: String,
         args: Vec<(LocalId, ForeignTy)>,
         ret: ForeignTy,
+    },
+    /// Foreign TypeScript call executed in-process via embedded expo/ibex VM
+    CallForeignTs {
+        dst: LocalId,
+        decl_id: usize,
+        args: Vec<(LocalId, ForeignTy)>,
+        ret: ForeignTy,
+        env_var: Option<String>,
     },
     /// Capability operation lookup from TkyEnv
     CapGetOp { dst: LocalId, cap_slot: u32, op_idx: u32, env_var: Option<String> },

@@ -580,3 +580,62 @@ pub fn main () =
         "unreachableHelper must be stripped by MIR DCE from generated C11 in Main mode"
     );
 }
+
+#[test]
+fn e2e_ibex_sideload_demo_no_node() {
+    let demo_dir = repo_root().join("examples/ibex_sideload_demo");
+    let built = cmd_build(&demo_dir).expect("tky build examples/ibex_sideload_demo must succeed");
+    assert!(built.binary_path.is_file());
+
+    // Run with Node.js completely absent from PATH
+    let out = Command::new(&built.binary_path)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run ibex_sideload_demo binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "ibex_sideload_demo failed (code={:?}): stdout={}\nstderr={}",
+        out.status.code(),
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("[TKY-CAP-CALLBACK] AuditTrail.logQuote total=280"),
+        "stdout={}",
+        stdout
+    );
+    assert!(
+        stdout.contains("[1] zero-copy IBSL v1 + Layer callback quote=280"),
+        "stdout={}",
+        stdout
+    );
+    assert!(
+        stdout.contains("[2] CapSec blocked ambient process.env:"),
+        "stdout={}",
+        stdout
+    );
+    assert!(
+        stdout.contains("[3] CapSec blocked ungranted SecretVault:"),
+        "stdout={}",
+        stdout
+    );
+    assert!(
+        stdout.contains("[4] CapSec blocked ungranted Clock:"),
+        "stdout={}",
+        stdout
+    );
+
+    // Verify non-TS parallel_demo does not pull in Ibex
+    let parallel_dir = repo_root().join("examples/parallel_demo");
+    let p_built = cmd_build(&parallel_dir).expect("tky build examples/parallel_demo must succeed");
+    let p_src = fs::read_to_string(&p_built.c_source).unwrap();
+    assert!(!p_src.contains("tky_ibex_call"));
+    let p_size = fs::metadata(&p_built.binary_path).unwrap().len();
+    let i_size = fs::metadata(&built.binary_path).unwrap().len();
+    assert!(
+        p_size < i_size / 10,
+        "non-TS binary ({p_size} B) should not link Ibex ({i_size} B)"
+    );
+}

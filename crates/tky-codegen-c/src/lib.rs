@@ -45,6 +45,13 @@ pub fn emit_and_compile_with_options(
 
     let inc_dir = runtime_include_dir();
     let rt_lib = runtime_lib_path();
+    let uses_ibex = !program.ts_foreign_decls.is_empty();
+    let (ibex_inc_dir, ibex_lib_path) = if uses_ibex {
+        let (inc, lib) = ensure_ibex_bridge_built()?;
+        (Some(inc), Some(lib))
+    } else {
+        (None, None)
+    };
 
     // Emit public TKY-ABI header & static archive when --emit-header is requested
     let (abi_header, static_archive) = if emit_header {
@@ -55,7 +62,8 @@ pub fn emit_and_compile_with_options(
 
         let mut obj_files = Vec::new();
         let main_obj = c_dir.join(format!("{}_lib.o", mod_stem));
-        let compile_obj = Command::new("/usr/bin/clang")
+        let mut compile_obj_cmd = Command::new("/usr/bin/clang");
+        compile_obj_cmd
             .args([
                 "-std=c11",
                 "-O2",
@@ -69,7 +77,11 @@ pub fn emit_and_compile_with_options(
                 "-c",
             ])
             .arg(format!("-I{}", inc_dir.display()))
-            .arg(format!("-I{}", c_dir.display()))
+            .arg(format!("-I{}", c_dir.display()));
+        if let Some(ibex_inc) = &ibex_inc_dir {
+            compile_obj_cmd.arg(format!("-I{}", ibex_inc.display()));
+        }
+        let compile_obj = compile_obj_cmd
             .arg(&c_source)
             .arg("-o")
             .arg(&main_obj)
@@ -137,17 +149,26 @@ pub fn emit_and_compile_with_options(
             "-Werror=unused-label",
             "-Werror=unused-function",
         ])
-            .arg(format!("-I{}", inc_dir.display()))
-            .arg(&c_source);
+            .arg(format!("-I{}", inc_dir.display()));
+        if let Some(ibex_inc) = &ibex_inc_dir {
+            cmd.arg(format!("-I{}", ibex_inc.display()));
+        }
+        cmd.arg(&c_source);
         for csrc in &program.c_sources {
             cmd.arg(csrc);
         }
         for nlib in &program.native_libs {
             cmd.arg(nlib);
         }
+        if let Some(ibex_lib) = &ibex_lib_path {
+            cmd.arg(ibex_lib);
+        }
         cmd.arg(&rt_lib)
-            .arg("-lpthread")
-            .arg("-o")
+            .arg("-lpthread");
+        if uses_ibex {
+            cmd.arg("-lm").arg("-liconv");
+        }
+        cmd.arg("-o")
             .arg(&binary_path);
 
         let output = cmd
@@ -179,7 +200,11 @@ pub fn generate_abi_header(program: &MirProgram) -> String {
     let guard = format!("TKY_ABI_{}_H", mod_stem.to_uppercase());
     let _ = writeln!(hdr, "#ifndef {}", guard);
     let _ = writeln!(hdr, "#define {}", guard);
-    let _ = writeln!(hdr, "#include \"tky_rt.h\"\n");
+    let _ = writeln!(hdr, "#include \"tky_rt.h\"");
+    if !program.ts_foreign_decls.is_empty() {
+        let _ = writeln!(hdr, "#include \"tky_ibex_bridge.h\"");
+    }
+    let _ = writeln!(hdr);
     let _ = writeln!(hdr, "#ifdef __cplusplus");
     let _ = writeln!(hdr, "extern \"C\" {{");
     let _ = writeln!(hdr, "#endif\n");
@@ -211,6 +236,41 @@ pub fn generate_abi_header(program: &MirProgram) -> String {
     hdr
 }
 
+fn ensure_ibex_bridge_built() -> Result<(PathBuf, PathBuf), String> {
+    let bridge_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "cannot resolve crates/ directory for tky-ibex-bridge".to_string())?
+        .join("tky-ibex-bridge");
+    let inc_dir = bridge_dir.join("include");
+    let lib_path = bridge_dir.join("target").join("release").join("libtky_ibex.a");
+    if !lib_path.is_file() {
+        let manifest = bridge_dir.join("Cargo.toml");
+        let output = Command::new("cargo")
+            .args(["build", "--release", "--manifest-path"])
+            .arg(&manifest)
+            .output()
+            .map_err(|e| format!("failed to build tky-ibex-bridge: {}", e))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cargo build --release failed for tky-ibex-bridge:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    Ok((inc_dir, lib_path))
+}
+
+fn foreign_ty_ibex_code(ty: ForeignTy) -> u32 {
+    match ty {
+        ForeignTy::Int => 0,
+        ForeignTy::Bool => 1,
+        ForeignTy::String => 2,
+        ForeignTy::Unit => 3,
+        ForeignTy::SlabInt => 4,
+        ForeignTy::Val => 5,
+    }
+}
+
 fn foreign_ty_c(ty: ForeignTy) -> &'static str {
     match ty {
         ForeignTy::Int => "int64_t",
@@ -227,7 +287,11 @@ pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
     let guard = format!("TKY_GEN_{}_H", sanitize_ident(&program.module_name).to_uppercase());
     let _ = writeln!(hdr, "#ifndef {}", guard);
     let _ = writeln!(hdr, "#define {}", guard);
-    let _ = writeln!(hdr, "#include \"tky_rt.h\"\n");
+    let _ = writeln!(hdr, "#include \"tky_rt.h\"");
+    if !program.ts_foreign_decls.is_empty() {
+        let _ = writeln!(hdr, "#include \"tky_ibex_bridge.h\"");
+    }
+    let _ = writeln!(hdr);
 
     for f in &program.functions {
         let _ = write!(hdr, "TkyStatus {}(TkyFiberCtx* ctx, const TkyEnv* env", f.symbol);
@@ -266,8 +330,113 @@ pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
     let _ = writeln!(src, "#include <string.h>");
     let _ = writeln!(src, "#include <inttypes.h>\n");
 
+    for ts in &program.ts_foreign_decls {
+        let esc_src = escape_c_str(&ts.ts_source);
+        let _ = writeln!(src, "static const char tky_ts_src_{}[] = \"{}\";", ts.id, esc_src);
+        let non_unit_params: Vec<ForeignTy> = ts
+            .params
+            .iter()
+            .copied()
+            .filter(|p| *p != ForeignTy::Unit)
+            .collect();
+        if !non_unit_params.is_empty() {
+            let codes: Vec<String> = non_unit_params
+                .iter()
+                .map(|p| foreign_ty_ibex_code(*p).to_string())
+                .collect();
+            let _ = writeln!(
+                src,
+                "static const uint32_t tky_ts_arg_tys_{}[] = {{ {} }};",
+                ts.id,
+                codes.join(", ")
+            );
+        }
+        for (ci, cap) in ts.allowed_caps.iter().enumerate() {
+            if let MirTsCapKind::User { ops, .. } = &cap.kind {
+                for (oi, op) in ops.iter().enumerate() {
+                    if !op.param_tys.is_empty() {
+                        let codes: Vec<String> = op
+                            .param_tys
+                            .iter()
+                            .map(|p| foreign_ty_ibex_code(*p).to_string())
+                            .collect();
+                        let _ = writeln!(
+                            src,
+                            "static const uint32_t tky_ts_cap_op_tys_{}_{}_{}[] = {{ {} }};",
+                            ts.id,
+                            ci,
+                            oi,
+                            codes.join(", ")
+                        );
+                    }
+                }
+                if !ops.is_empty() {
+                    let _ = writeln!(
+                        src,
+                        "static const TkyIbexCapOpDesc tky_ts_cap_ops_{}_{}[] = {{",
+                        ts.id, ci
+                    );
+                    for (oi, op) in ops.iter().enumerate() {
+                        let ptys_ptr = if op.param_tys.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            format!("tky_ts_cap_op_tys_{}_{}_{}", ts.id, ci, oi)
+                        };
+                        let _ = writeln!(
+                            src,
+                            "    {{ \"{}\", {}, {}, {}, {} }},",
+                            escape_c_str(&op.name),
+                            op.op_idx,
+                            op.param_tys.len(),
+                            ptys_ptr,
+                            foreign_ty_ibex_code(op.ret_ty)
+                        );
+                    }
+                    let _ = writeln!(src, "}};");
+                }
+            }
+        }
+        if !ts.allowed_caps.is_empty() {
+            let _ = writeln!(src, "static const TkyIbexCapDesc tky_ts_caps_{}[] = {{", ts.id);
+            for (ci, cap) in ts.allowed_caps.iter().enumerate() {
+                match &cap.kind {
+                    MirTsCapKind::User { cap_slot, ops } => {
+                        let ops_ptr = if ops.is_empty() {
+                            "NULL".to_string()
+                        } else {
+                            format!("tky_ts_cap_ops_{}_{}", ts.id, ci)
+                        };
+                        let _ = writeln!(
+                            src,
+                            "    {{ \"{}\", TKY_IBEX_CAP_USER, {}, {}, {} }},",
+                            escape_c_str(&cap.name),
+                            cap_slot,
+                            ops.len(),
+                            ops_ptr
+                        );
+                    }
+                    MirTsCapKind::BuiltinClock => {
+                        let _ = writeln!(
+                            src,
+                            "    {{ \"Clock\", TKY_IBEX_CAP_CLOCK, 0, 0, NULL }},",
+                        );
+                    }
+                    MirTsCapKind::BuiltinIo => {
+                        let _ = writeln!(
+                            src,
+                            "    {{ \"Io\", TKY_IBEX_CAP_IO, 0, 0, NULL }},",
+                        );
+                    }
+                }
+            }
+            let _ = writeln!(src, "}};");
+        }
+        let _ = writeln!(src);
+    }
+
     let mut emitter = CEmitter {
         out: &mut src,
+        ts_decls: &program.ts_foreign_decls,
         next_label: 0,
         catch_stack: Vec::new(),
         is_closure: false,
@@ -300,6 +469,7 @@ pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
 
 struct CEmitter<'a> {
     out: &'a mut String,
+    ts_decls: &'a [MirTsForeignDecl],
     next_label: usize,
     catch_stack: Vec<(usize, LocalId)>,
     is_closure: bool,
@@ -319,6 +489,7 @@ impl<'a> CEmitter<'a> {
         {
             let mut body_emitter = CEmitter {
                 out: &mut body_buf,
+                ts_decls: self.ts_decls,
                 next_label: self.next_label,
                 catch_stack: Vec::new(),
                 is_closure: false,
@@ -363,6 +534,7 @@ impl<'a> CEmitter<'a> {
         {
             let mut body_emitter = CEmitter {
                 out: &mut body_buf,
+                ts_decls: self.ts_decls,
                 next_label: self.next_label,
                 catch_stack: Vec::new(),
                 is_closure: true,
@@ -697,6 +869,52 @@ impl<'a> CEmitter<'a> {
                     }
                     ForeignTy::SlabInt | ForeignTy::Val => self.emit_set_local(indent, *dst, &call_expr),
                 }
+            }
+            MirStmt::CallForeignTs { dst, decl_id, args, ret, env_var } => {
+                let ts = self
+                    .ts_decls
+                    .iter()
+                    .find(|d| d.id == *decl_id)
+                    .expect("reachable MirTsForeignDecl must exist");
+                let env_ptr = env_var
+                    .as_deref()
+                    .map(|s| format!("&{}", s))
+                    .unwrap_or_else(|| "env".to_string());
+                let non_unit_args: Vec<LocalId> = args
+                    .iter()
+                    .filter(|(_, fty)| *fty != ForeignTy::Unit)
+                    .map(|(alocal, _)| *alocal)
+                    .collect();
+                let (argv_expr, arg_tys_expr) = if non_unit_args.is_empty() {
+                    ("NULL".to_string(), "NULL".to_string())
+                } else {
+                    let id = self.fresh_id();
+                    let vals: Vec<String> = non_unit_args.iter().map(|l| format!("v{}", l)).collect();
+                    let _ = writeln!(self.out, "{}TkyVal _tsa_{}[] = {{ {} }};", indent, id, vals.join(", "));
+                    (format!("_tsa_{}", id), format!("tky_ts_arg_tys_{}", ts.id))
+                };
+                let caps_expr = if ts.allowed_caps.is_empty() {
+                    "NULL".to_string()
+                } else {
+                    format!("tky_ts_caps_{}", ts.id)
+                };
+                let _ = writeln!(
+                    self.out,
+                    "{}st = tky_ibex_call(ctx, {}, \"{}\", tky_ts_src_{}, \"{}\", {}, {}, {}, {}, {}, {}, {}, &tmp_out);",
+                    indent,
+                    env_ptr,
+                    escape_c_str(&ts.filename),
+                    ts.id,
+                    escape_c_str(&ts.export_name),
+                    non_unit_args.len(),
+                    argv_expr,
+                    arg_tys_expr,
+                    foreign_ty_ibex_code(*ret),
+                    ts.allowed_caps.len(),
+                    caps_expr,
+                    ts.ts_eval_error_tag
+                );
+                self.emit_check_status(indent, Some(*dst));
             }
             MirStmt::CapGetOp { dst, cap_slot, op_idx, env_var } => {
                 let env_ptr = env_var.as_deref().map(|s| format!("&{}", s)).unwrap_or_else(|| "env".to_string());

@@ -412,6 +412,30 @@ TkyVal tky_slab_from_list(TkyVal list) {
     return tky_obj(&slab->hdr);
 }
 
+TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len) {
+    size_t total = sizeof(TkySlab) + sizeof(int64_t) * (size_t)len;
+    void* mem = NULL;
+    if (posix_memalign(&mem, 64, total) != 0 || !mem) {
+        fprintf(stderr, "tky_rt: failed to allocate 64-byte aligned IBSL Slab\n");
+        abort();
+    }
+    memset(mem, 0, total);
+    TkySlab* slab = (TkySlab*)mem;
+    atomic_init(&slab->hdr.rc, 1);
+    slab->hdr.kind = TKY_OBJ_SLAB;
+    slab->hdr.tag = 0;
+    slab->hdr.drop_fn = NULL;
+    memcpy(slab->magic, "IBSL", 4);
+    slab->version = 1;
+    slab->len = len;
+    slab->elem_size = sizeof(int64_t);
+    if (data != NULL && len > 0) {
+        memcpy(slab->data, data, sizeof(int64_t) * (size_t)len);
+    }
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+    return tky_obj(&slab->hdr);
+}
+
 int64_t tky_slab_len(TkyVal slab_val) {
     if (slab_val.tag == TKY_TAG_OBJ && slab_val.obj && slab_val.obj->kind == TKY_OBJ_SLAB) {
         return (int64_t)((TkySlab*)slab_val.obj)->len;
