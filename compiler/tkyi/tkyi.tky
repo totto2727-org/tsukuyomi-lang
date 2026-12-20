@@ -1,0 +1,993 @@
+-- Public `.tkyi` interface emitter, target filter, snapshot parser, and breaking-change diff engine.
+
+pub(all) type TargetFilter =
+  | TargetNative
+  | TargetWasmCore
+  | TargetWasmJspi
+  | TargetWasmCm
+  | TargetAll
+
+pub(all) record InterfaceItem {
+  kind : String,
+  name : String,
+  visibility : String,
+  signature : String,
+  effects : String,
+  targets : Array String
+}
+
+pub(all) record PackageInterface {
+  pkgPath : String,
+  target : String,
+  items : Array InterfaceItem,
+  rendered : String
+}
+
+pub(all) type DiffSeverity =
+  | DiffBreaking
+  | DiffNonBreaking
+
+pub(all) type InterfaceChangeKind =
+  | ChangeRemoved
+  | ChangeAdded
+  | ChangeSignatureChanged
+  | ChangeVisibilityNarrowed
+  | ChangeVisibilityWidened
+  | ChangeEffectsChanged
+  | ChangeKindChanged
+
+pub(all) record InterfaceChange {
+  pkgPath : String,
+  symbol : String,
+  changeKind : InterfaceChangeKind,
+  severity : DiffSeverity,
+  beforeSig : String,
+  afterSig : String,
+  reason : String
+}
+
+pub(all) record InterfaceDiff {
+  beforeLabel : String,
+  afterLabel : String,
+  changes : Array InterfaceChange,
+  breakingCount : Int,
+  nonBreakingCount : Int
+}
+
+pub(all) record EmitOptions {
+  target : TargetFilter,
+  includeStd : Bool,
+  writeFiles : Bool,
+  asJson : Bool
+}
+
+-- ---- Target Filter Parsing ----
+
+pub fn parseTargetFilter : String -> Result TargetFilter String
+pub fn parseTargetFilter raw =
+  let t = @str.trim raw
+  if t == "native" then Ok TargetNative
+  else if t == "wasm-core" then Ok TargetWasmCore
+  else if t == "wasm-jspi" then Ok TargetWasmJspi
+  else if t == "wasm-cm" then Ok TargetWasmCm
+  else if t == "all" then Ok TargetAll
+  else if t == "wasm" then
+    Err "TKY-WASM-001: ambiguous target 'wasm' is not supported; use one of native, wasm-core, wasm-jspi, wasm-cm, or all"
+  else
+    Err ("TKY-WASM-002: unknown target '" ++ t ++ "'; expected native, wasm-core, wasm-jspi, wasm-cm, or all")
+
+pub fn targetFilterToString : TargetFilter -> String
+pub fn targetFilterToString tf =
+  match tf with
+    | TargetNative -> "native"
+    | TargetWasmCore -> "wasm-core"
+    | TargetWasmJspi -> "wasm-jspi"
+    | TargetWasmCm -> "wasm-cm"
+    | TargetAll -> "all"
+
+fn targetsMatchFilter : Array String -> TargetFilter -> Bool
+fn targetsMatchFilter itemTargets tf =
+  match tf with
+    | TargetAll -> true
+    | _ ->
+      if @array.len itemTargets == 0 then true
+      else arrayHasStr itemTargets 0 (@array.len itemTargets) (targetFilterToString tf)
+
+fn arrayHasStr : Array String -> Int -> Int -> String -> Bool
+fn arrayHasStr xs i n needle =
+  if i >= n then false
+  else if @array.get xs i == needle then true
+  else arrayHasStr xs (i + 1) n needle
+
+-- ---- Local file cache for `@platform(...)` annotation scanning ----
+
+fn readFileCached : String -> Map String String -> (String, Map String String) ! [IoError] with { Fs }
+fn readFileCached path cache =
+  if @str.len path == 0 then
+    ("", cache)
+  else if @map.has cache path then
+    (@map.getOr cache path "", cache)
+  else if @fs.exists path then (
+    let text = @fs.readFile path
+    (text, @map.set cache path text)
+  ) else
+    ("", @map.set cache path "")
+
+-- ---- Declaration signature formatters ----
+
+fn dummySpan : Unit -> @syn.Span
+fn dummySpan () = @syn.Span { file = "", line = 0, col = 0 }
+
+fn dummyDef : Unit -> @typ.DefId
+fn dummyDef () = @typ.DefId { pkg = -1, name = "" }
+
+fn formatTypeParams : List String -> String
+fn formatTypeParams tps =
+  if @list.len tps == 0 then ""
+  else " " ++ joinStrArray (@array.fromList tps) " "
+
+fn formatVariants : List @typ.VariantInfo -> Int -> Int -> MutableBuffer -> Unit
+fn formatVariants vs i n buf =
+  if i >= n then ()
+  else (
+    let v = @list.get vs i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf " | " else @mutableBuffer.pushStr buf "| "
+    let _ = @mutableBuffer.pushStr buf v.name
+    let _ = formatVariantFields v.fieldTys 0 (@list.len v.fieldTys) buf
+    formatVariants vs (i + 1) n buf
+  )
+
+fn formatVariantFields : List @typ.Ty -> Int -> Int -> MutableBuffer -> Unit
+fn formatVariantFields fs i n buf =
+  if i >= n then ()
+  else (
+    let _ = @mutableBuffer.pushStr buf (" " ++ formatTy (@list.get fs i))
+    formatVariantFields fs (i + 1) n buf
+  )
+
+fn formatRecordFields : List String -> List @typ.Ty -> Int -> Int -> MutableBuffer -> Unit
+fn formatRecordFields names tys i n buf =
+  if i >= n then ()
+  else (
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@list.get names i ++ " : " ++ formatTy (@list.get tys i))
+    formatRecordFields names tys (i + 1) n buf
+  )
+
+fn formatCapOps : List String -> List @typ.Ty -> Int -> Int -> MutableBuffer -> Unit
+fn formatCapOps names tys i n buf =
+  if i >= n then ()
+  else (
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@list.get names i ++ " : " ++ formatTy (@list.get tys i))
+    formatCapOps names tys (i + 1) n buf
+  )
+
+fn formatFlowSteps : List @syn.FlowStep -> Int -> Int -> MutableBuffer -> Unit
+fn formatFlowSteps steps i n buf =
+  if i >= n then ()
+  else (
+    let st = @list.get steps i
+    let _ = @mutableBuffer.pushStr buf ("; step " ++ st.name ++ " : " ++ st.fromState ++ " -> " ++ st.toState)
+    formatFlowSteps steps (i + 1) n buf
+  )
+
+fn sortKey : String -> String -> String
+fn sortKey group name =
+  group ++ ":" ++ name
+
+fn maybeAddItem : Map String InterfaceItem -> String -> InterfaceItem -> TargetFilter -> Map String InterfaceItem
+fn maybeAddItem acc key item tf =
+  if targetsMatchFilter item.targets tf then @map.set acc key item else acc
+
+fn collectAdts : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectAdts pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.AdtInfo { id = dummyDef (), vis = @syn.VisPrivate, typeParams = [], variants = [], derivesSchema = false, span = dummySpan () }
+    let adt = @mutableMap.getOr pkg.adts k dummy
+    if not (isExportedVis adt.vis) then
+      collectAdts pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached adt.span.file fcache
+      let targets = parsePlatformAnnotation text adt.span.line
+      let vis = formatVis adt.vis
+      let deriv = if adt.derivesSchema then " deriving (Schema)" else ""
+      let sig =
+        match adt.vis with
+          | @syn.VisPubAll ->
+            let buf = @mutableBuffer.new ()
+            let _ = @mutableBuffer.pushStr buf (vis ++ " type " ++ adt.id.name ++ formatTypeParams adt.typeParams ++ " = ")
+            let _ = formatVariants adt.variants 0 (@list.len adt.variants) buf
+            let _ = @mutableBuffer.pushStr buf deriv
+            @mutableBuffer.toString buf
+          | _ -> vis ++ " type " ++ adt.id.name ++ formatTypeParams adt.typeParams
+      let item = InterfaceItem { kind = "type", name = adt.id.name, visibility = vis, signature = sig, effects = "", targets = targets }
+      collectAdts pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "01_type" adt.id.name) item tf)
+
+fn collectRefinements : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectRefinements pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.RefinementInfo { id = dummyDef (), vis = @syn.VisPrivate, baseTy = @typ.TUnit, predicate = @syn.EUnit (dummySpan ()), derivesSchema = false, span = dummySpan () }
+    let refi = @mutableMap.getOr pkg.refinements k dummy
+    if not (isExportedVis refi.vis) then
+      collectRefinements pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached refi.span.file fcache
+      let targets = parsePlatformAnnotation text refi.span.line
+      let vis = formatVis refi.vis
+      let deriv = if refi.derivesSchema then " deriving (Schema)" else ""
+      let sig = vis ++ " type " ++ refi.id.name ++ " = " ++ formatTy refi.baseTy ++ " where " ++ formatExprBrief refi.predicate ++ deriv
+      let item = InterfaceItem { kind = "refinement", name = refi.id.name, visibility = vis, signature = sig, effects = "", targets = targets }
+      collectRefinements pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "02_refinement" refi.id.name) item tf)
+
+fn collectRecords : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectRecords pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.RecordInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [], fieldNames = [], fieldTys = [], fieldIndex = @mutableMap.new (), derivesSchema = false, span = dummySpan () }
+    let rec = @mutableMap.getOr pkg.records k dummy
+    if not (isExportedVis rec.vis) then
+      collectRecords pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached rec.span.file fcache
+      let targets = parsePlatformAnnotation text rec.span.line
+      let vis = formatVis rec.vis
+      let deriv = if rec.derivesSchema then " deriving (Schema)" else ""
+      let sig =
+        match rec.vis with
+          | @syn.VisPubAll ->
+            let buf = @mutableBuffer.new ()
+            let _ = @mutableBuffer.pushStr buf (vis ++ " record " ++ rec.name ++ formatTypeParams rec.typeParams ++ " { ")
+            let _ = formatRecordFields rec.fieldNames rec.fieldTys 0 (@list.len rec.fieldNames) buf
+            let _ = @mutableBuffer.pushStr buf (" }" ++ deriv)
+            @mutableBuffer.toString buf
+          | _ -> vis ++ " record " ++ rec.name ++ formatTypeParams rec.typeParams
+      let item = InterfaceItem { kind = "record", name = rec.name, visibility = vis, signature = sig, effects = "", targets = targets }
+      collectRecords pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "03_record" rec.name) item tf)
+
+fn collectErrors : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectErrors pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.ErrorInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldTys = [], fieldIndex = @mutableMap.new (), span = dummySpan () }
+    let errInfo = @mutableMap.getOr pkg.errors k dummy
+    if not (isExportedVis errInfo.vis) then
+      collectErrors pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached errInfo.span.file fcache
+      let targets = parsePlatformAnnotation text errInfo.span.line
+      let vis = formatVis errInfo.vis
+      let sig =
+        if @list.len errInfo.fieldNames == 0 then
+          vis ++ " error " ++ errInfo.name
+        else
+          let buf = @mutableBuffer.new ()
+          let _ = @mutableBuffer.pushStr buf (vis ++ " error " ++ errInfo.name ++ " { ")
+          let _ = formatRecordFields errInfo.fieldNames errInfo.fieldTys 0 (@list.len errInfo.fieldNames) buf
+          let _ = @mutableBuffer.pushStr buf " }"
+          @mutableBuffer.toString buf
+      let item = InterfaceItem { kind = "error", name = errInfo.name, visibility = vis, signature = sig, effects = "", targets = targets }
+      collectErrors pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "04_error" errInfo.name) item tf)
+
+fn collectCaps : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectCaps pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.CapInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, isMultishot = false, capSlot = 0, opNames = [], opTys = [], opIndex = @mutableMap.new (), span = dummySpan () }
+    let cap = @mutableMap.getOr pkg.caps k dummy
+    if not (isExportedVis cap.vis) then
+      collectCaps pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached cap.span.file fcache
+      let targets = parsePlatformAnnotation text cap.span.line
+      let vis = formatVis cap.vis
+      let ms = if cap.isMultishot then "multishot " else ""
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr buf (vis ++ " " ++ ms ++ "capability " ++ cap.name ++ " { ")
+      let _ = formatCapOps cap.opNames cap.opTys 0 (@list.len cap.opNames) buf
+      let _ = @mutableBuffer.pushStr buf " }"
+      let item = InterfaceItem { kind = "capability", name = cap.name, visibility = vis, signature = @mutableBuffer.toString buf, effects = "", targets = targets }
+      collectCaps pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "05_capability" cap.name) item tf)
+
+fn collectLayers : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectLayers pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.LayerInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, provides = @typ.CapBuiltin "", capSlot = 0, errors = @mutableMap.new (), reqCaps = @mutableMap.new (), kind = @syn.LayerPure [], opNames = [], span = dummySpan () }
+    let linfo = @mutableMap.getOr pkg.layers k dummy
+    if not (isExportedVis linfo.vis) then
+      collectLayers pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached linfo.span.file fcache
+      let targets = parsePlatformAnnotation text linfo.span.line
+      let vis = formatVis linfo.vis
+      let prefix =
+        match linfo.kind with
+          | @syn.LayerPure _ -> "layer"
+          | @syn.LayerEffect _ -> "effect layer"
+          | @syn.LayerScoped _ _ _ -> "scoped layer"
+      let eff = formatEffectRow (@typ.EffectRow { errors = linfo.errors, caps = linfo.reqCaps, hasLinear = false })
+      let sig = vis ++ " " ++ prefix ++ " " ++ linfo.name ++ " : " ++ capDisplayName linfo.provides ++ eff
+      let item = InterfaceItem { kind = "layer", name = linfo.name, visibility = vis, signature = sig, effects = eff, targets = targets }
+      collectLayers pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "06_layer" linfo.name) item tf)
+
+fn collectFlows : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectFlows pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.FlowInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, adtId = dummyDef (), initState = "", steps = [], terminals = [], invariants = [], span = dummySpan () }
+    let fl = @mutableMap.getOr pkg.flows k dummy
+    if not (isExportedVis fl.vis) then
+      collectFlows pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached fl.span.file fcache
+      let targets = parsePlatformAnnotation text fl.span.line
+      let vis = formatVis fl.vis
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr buf (vis ++ " flow " ++ fl.name ++ " over " ++ fl.adtId.name ++ " = init " ++ fl.initState)
+      let _ = formatFlowSteps fl.steps 0 (@list.len fl.steps) buf
+      let _ =
+        if @list.len fl.terminals > 0 then
+          @mutableBuffer.pushStr buf ("; terminal " ++ joinStrArray (@array.fromList fl.terminals) ", ")
+        else ()
+      let item = InterfaceItem { kind = "flow", name = fl.name, visibility = vis, signature = @mutableBuffer.toString buf, effects = "", targets = targets }
+      collectFlows pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "07_flow" fl.name) item tf)
+
+fn collectForeignFns : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectForeignFns pkg ks i n tf fcache acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.ForeignFnInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, abi = @syn.AbiC, isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), span = dummySpan () }
+    let ff = @mutableMap.getOr pkg.foreignFns k dummy
+    if not (isExportedVis ff.vis) then
+      collectForeignFns pkg ks (i + 1) n tf fcache acc
+    else
+      let (text, fc2) = readFileCached ff.span.file fcache
+      let annTargets = parsePlatformAnnotation text ff.span.line
+      let targets = intersectTargets annTargets (foreignAbiTargets ff.abi)
+      let vis = formatVis ff.vis
+      let eff = formatEffectRow ff.effects
+      let asyncStr = if ff.isAsync then " async" else ""
+      let modStr = if @str.len ff.modulePath > 0 then " \"" ++ ff.modulePath ++ "\"" else ""
+      let sig =
+        vis ++ " foreign " ++ formatForeignAbi ff.abi ++ asyncStr ++ modStr
+          ++ " \"" ++ ff.symbol ++ "\" fn " ++ ff.name ++ " : "
+          ++ formatFnParamsAndRet ff.paramTys ff.retTy ++ eff
+      let item = InterfaceItem { kind = "foreign", name = ff.name, visibility = vis, signature = sig, effects = eff, targets = targets }
+      collectForeignFns pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "08_foreign" ff.name) item tf)
+
+fn dummyUiViewInfo : Unit -> @typ.UiViewInfo
+fn dummyUiViewInfo () =
+  let sp = dummySpan ()
+  @typ.UiViewInfo {
+    fnName = "",
+    planFnName = "",
+    vis = @syn.VisPrivate,
+    modelParam = "",
+    modelTy = @typ.TUnit,
+    body = @syn.EUnit sp,
+    uiPkgId = -1,
+    plan = @ui_plan.analyzeViewExpr "" "" (@syn.EUnit sp),
+    span = sp
+  }
+
+fn collectViews : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Map String InterfaceItem -> Set String -> (Map String InterfaceItem, Map String String, Set String) ! [IoError] with { Fs }
+fn collectViews pkg ks i n tf fcache acc seenViewNames =
+  if i >= n then (acc, fcache, seenViewNames)
+  else
+    let k = @list.get ks i
+    let uv = @mutableMap.getOr pkg.uiViews k (dummyUiViewInfo ())
+    if not (isExportedVis uv.vis) then
+      collectViews pkg ks (i + 1) n tf fcache acc seenViewNames
+    else
+      let (text, fc2) = readFileCached uv.span.file fcache
+      let targets = parsePlatformAnnotationFor text uv.span.line uv.fnName
+      let vis = formatVis uv.vis
+      let sig = vis ++ " view " ++ uv.fnName ++ " : " ++ formatTy uv.modelTy ++ " -> UiNode"
+      let item = InterfaceItem { kind = "view", name = uv.fnName, visibility = vis, signature = sig, effects = "", targets = targets }
+      let nextSeen = @set.add seenViewNames uv.fnName
+      collectViews pkg ks (i + 1) n tf fc2 (maybeAddItem acc (sortKey "09_view" uv.fnName) item tf) nextSeen
+
+fn collectFns : @typ.CheckedPkg -> List String -> Int -> Int -> TargetFilter -> Map String String -> Set String -> Map String InterfaceItem -> (Map String InterfaceItem, Map String String) ! [IoError] with { Fs }
+fn collectFns pkg ks i n tf fcache viewNames acc =
+  if i >= n then (acc, fcache)
+  else
+    let k = @list.get ks i
+    let dummy = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan () }
+    let finfo = @mutableMap.getOr pkg.fns k dummy
+    if not (isExportedVis finfo.vis) || @set.has viewNames finfo.name then
+      collectFns pkg ks (i + 1) n tf fcache viewNames acc
+    else
+      let (text, fc2) = readFileCached finfo.span.file fcache
+      let targets = parsePlatformAnnotationFor text finfo.span.line finfo.name
+      let vis = formatVis finfo.vis
+      let eff = formatEffectRow finfo.effects
+      let contracts = formatContracts finfo.reqExprs finfo.ensExprs
+      let sig = vis ++ " fn " ++ finfo.name ++ " : " ++ formatFnParamsAndRet finfo.paramTys finfo.retTy ++ eff ++ contracts
+      let item = InterfaceItem { kind = "fn", name = finfo.name, visibility = vis, signature = sig, effects = eff, targets = targets }
+      collectFns pkg ks (i + 1) n tf fc2 viewNames (maybeAddItem acc (sortKey "10_fn" finfo.name) item tf)
+
+fn collectItemsInOrder : Map String InterfaceItem -> List String -> Int -> Int -> Array InterfaceItem -> Array InterfaceItem
+fn collectItemsInOrder m ks i n acc =
+  if i >= n then acc
+  else
+    let dummy = InterfaceItem { kind = "", name = "", visibility = "", signature = "", effects = "", targets = @array.empty () }
+    let item = @map.getOr m (@list.get ks i) dummy
+    collectItemsInOrder m ks (i + 1) n (@array.push acc item)
+
+pub fn renderPackageTkyi : PackageInterface -> String
+pub fn renderPackageTkyi pi =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf ("-- Generated by tky info (target: " ++ pi.target ++ ")\n")
+  let _ = @mutableBuffer.pushStr buf ("package \"" ++ pi.pkgPath ++ "\"\n")
+  let _ = renderItemsLoop pi.items 0 (@array.len pi.items) (pi.target == "all") buf
+  @mutableBuffer.toString buf
+
+fn renderItemsLoop : Array InterfaceItem -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn renderItemsLoop items i n annotateTargets buf =
+  if i >= n then ()
+  else (
+    let item = @array.get items i
+    let _ = @mutableBuffer.pushStr buf item.signature
+    let _ =
+      if annotateTargets && @array.len item.targets > 0 then
+        @mutableBuffer.pushStr buf (" -- targets: " ++ joinStrArray item.targets ", ")
+      else ()
+    let _ = @mutableBuffer.pushByte buf 10
+    renderItemsLoop items (i + 1) n annotateTargets buf
+  )
+
+pub fn emitPackageInterface : @typ.CheckedWorkspace -> @typ.CheckedPkg -> TargetFilter -> PackageInterface ! [IoError] with { Fs }
+pub fn emitPackageInterface _ws pkg tf =
+  let fc0 : Map String String = @map.empty ()
+  let m0 : Map String InterfaceItem = @map.empty ()
+  let (m1, fc1) = collectAdts pkg (@mutableMap.keys pkg.adts) 0 (@list.len (@mutableMap.keys pkg.adts)) tf fc0 m0
+  let (m2, fc2) = collectRefinements pkg (@mutableMap.keys pkg.refinements) 0 (@list.len (@mutableMap.keys pkg.refinements)) tf fc1 m1
+  let (m3, fc3) = collectRecords pkg (@mutableMap.keys pkg.records) 0 (@list.len (@mutableMap.keys pkg.records)) tf fc2 m2
+  let (m4, fc4) = collectErrors pkg (@mutableMap.keys pkg.errors) 0 (@list.len (@mutableMap.keys pkg.errors)) tf fc3 m3
+  let (m5, fc5) = collectCaps pkg (@mutableMap.keys pkg.caps) 0 (@list.len (@mutableMap.keys pkg.caps)) tf fc4 m4
+  let (m6, fc6) = collectLayers pkg (@mutableMap.keys pkg.layers) 0 (@list.len (@mutableMap.keys pkg.layers)) tf fc5 m5
+  let (m7, fc7) = collectFlows pkg (@mutableMap.keys pkg.flows) 0 (@list.len (@mutableMap.keys pkg.flows)) tf fc6 m6
+  let (m8, fc8) = collectForeignFns pkg (@mutableMap.keys pkg.foreignFns) 0 (@list.len (@mutableMap.keys pkg.foreignFns)) tf fc7 m7
+  let (m9, fc9, viewNames) = collectViews pkg (@mutableMap.keys pkg.uiViews) 0 (@list.len (@mutableMap.keys pkg.uiViews)) tf fc8 m8 (@set.empty ())
+  let (m10, _fc10) = collectFns pkg (@mutableMap.keys pkg.fns) 0 (@list.len (@mutableMap.keys pkg.fns)) tf fc9 viewNames m9
+  let sortedKeys = @map.keys m10
+  let items = collectItemsInOrder m10 sortedKeys 0 (@list.len sortedKeys) (@array.empty ())
+  let draft = PackageInterface { pkgPath = pkg.path, target = targetFilterToString tf, items = items, rendered = "" }
+  let text = renderPackageTkyi draft
+  PackageInterface { pkgPath = pkg.path, target = draft.target, items = items, rendered = text }
+
+fn emitAllPkgsLoop : @typ.CheckedWorkspace -> List @typ.CheckedPkg -> Int -> Int -> TargetFilter -> Bool -> Array PackageInterface -> Array PackageInterface ! [IoError] with { Fs }
+fn emitAllPkgsLoop ws pkgs i n tf includeStd acc =
+  if i >= n then acc
+  else
+    let p = @list.get pkgs i
+    if p.isStd && not includeStd then
+      emitAllPkgsLoop ws pkgs (i + 1) n tf includeStd acc
+    else
+      let pi = emitPackageInterface ws p tf
+      emitAllPkgsLoop ws pkgs (i + 1) n tf includeStd (@array.push acc pi)
+
+pub fn emitWorkspaceInterfaces : String -> TargetFilter -> Bool -> Array PackageInterface ! [IoError] with { Fs, Env }
+pub fn emitWorkspaceInterfaces rootDir tf includeStd =
+  let graph = @pkg.discoverWorkspace rootDir
+  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  emitAllPkgsLoop checked checked.packages 0 (@list.len checked.packages) tf includeStd (@array.empty ())
+
+fn writePkgsLoop : @typ.CheckedWorkspace -> List @typ.CheckedPkg -> Int -> Int -> TargetFilter -> Array String -> Array String ! [IoError] with { Fs }
+fn writePkgsLoop ws pkgs i n tf acc =
+  if i >= n then acc
+  else
+    let p = @list.get pkgs i
+    if p.isStd then
+      writePkgsLoop ws pkgs (i + 1) n tf acc
+    else
+      let pi = emitPackageInterface ws p tf
+      let outPath = p.dir ++ "/pkg.generated.tkyi"
+      let _ = @fs.writeFile outPath pi.rendered
+      writePkgsLoop ws pkgs (i + 1) n tf (@array.push acc outPath)
+
+pub fn writeWorkspaceInterfaces : String -> TargetFilter -> Array String ! [IoError] with { Fs, Env }
+pub fn writeWorkspaceInterfaces rootDir tf =
+  let graph = @pkg.discoverWorkspace rootDir
+  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  writePkgsLoop checked checked.packages 0 (@list.len checked.packages) tf (@array.empty ())
+
+-- ---- `.tkyi` Snapshot Parser ----
+
+fn findByteInStr : String -> Int -> Int -> Int -> Int
+fn findByteInStr s target i n =
+  if i >= n then (-1)
+  else if @str.byteAt s i == target then i
+  else findByteInStr s target (i + 1) n
+
+fn extractQuotedStr : String -> String
+fn extractQuotedStr s =
+  let n = @str.len s
+  let f = findByteInStr s 34 0 n
+  if f < 0 then ""
+  else
+    let e = findByteInStr s 34 (f + 1) n
+    if e < 0 then "" else @str.slice s (f + 1) e
+
+fn stripTrailingTargets : String -> (String, Array String)
+fn stripTrailingTargets line =
+  if @str.contains line " -- targets: " then
+    let parts = @str.split line " -- targets: "
+    let body = @str.trim (@list.get parts 0)
+    let rawT = @str.trim (@list.get parts 1)
+    let tParts = @str.split rawT ","
+    let targets = trimTargetList tParts 0 (@list.len tParts) (@array.empty ())
+    (body, targets)
+  else
+    (@str.trim line, @array.empty ())
+
+fn trimTargetList : List String -> Int -> Int -> Array String -> Array String
+fn trimTargetList xs i n acc =
+  if i >= n then acc
+  else
+    let t = @str.trim (@list.get xs i)
+    let next = if @str.len t > 0 then @array.push acc t else acc
+    trimTargetList xs (i + 1) n next
+
+fn trimIdentEnd : String -> Int -> Int -> Int
+fn trimIdentEnd s i n =
+  if i >= n then i
+  else
+    let b = @str.byteAt s i
+    let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+    if ok then trimIdentEnd s (i + 1) n else i
+
+fn firstWord : String -> String
+fn firstWord s =
+  let t = @str.trim s
+  let e = trimIdentEnd t 0 (@str.len t)
+  @str.slice t 0 e
+
+fn extractEffectsFromSig : String -> String
+fn extractEffectsFromSig sig =
+  let trimmedEnd =
+    if @str.contains sig " requires " then
+      @list.get (@str.split sig " requires ") 0
+    else if @str.contains sig " ensures " then
+      @list.get (@str.split sig " ensures ") 0
+    else
+      sig
+  if @str.contains trimmedEnd " ! [" then
+    let parts = @str.split trimmedEnd " ! ["
+    " ! [" ++ @list.get parts 1
+  else if @str.contains trimmedEnd " with { " then
+    let parts = @str.split trimmedEnd " with { "
+    " with { " ++ @list.get parts 1
+  else
+    ""
+
+fn parseForeignName : String -> String
+fn parseForeignName afterForeign =
+  if @str.contains afterForeign " fn " then
+    let parts = @str.split afterForeign " fn "
+    firstWord (@list.get parts 1)
+  else
+    ""
+
+fn parseSnapshotLine : String -> Option InterfaceItem
+fn parseSnapshotLine rawLine =
+  let (line, targets) = stripTrailingTargets rawLine
+  if @str.len line == 0 || @str.startsWith line "--" || @str.startsWith line "package " then
+    None
+  else
+    let (vis, rest) =
+      if @str.startsWith line "pub(all) " then
+        ("pub(all)", @str.slice line 9 (@str.len line))
+      else if @str.startsWith line "pub " then
+        ("pub", @str.slice line 4 (@str.len line))
+      else
+        ("pub", line)
+    let (kind, name) =
+      if @str.startsWith rest "fn " then
+        ("fn", firstWord (@str.slice rest 3 (@str.len rest)))
+      else if @str.startsWith rest "view " then
+        ("view", firstWord (@str.slice rest 5 (@str.len rest)))
+      else if @str.startsWith rest "record " then
+        ("record", firstWord (@str.slice rest 7 (@str.len rest)))
+      else if @str.startsWith rest "error " then
+        ("error", firstWord (@str.slice rest 6 (@str.len rest)))
+      else if @str.startsWith rest "type " then
+        let nm = firstWord (@str.slice rest 5 (@str.len rest))
+        let k = if @str.contains rest " where " then "refinement" else "type"
+        (k, nm)
+      else if @str.startsWith rest "multishot capability " then
+        ("capability", firstWord (@str.slice rest 21 (@str.len rest)))
+      else if @str.startsWith rest "capability " then
+        ("capability", firstWord (@str.slice rest 11 (@str.len rest)))
+      else if @str.startsWith rest "effect layer " then
+        ("layer", firstWord (@str.slice rest 13 (@str.len rest)))
+      else if @str.startsWith rest "scoped layer " then
+        ("layer", firstWord (@str.slice rest 13 (@str.len rest)))
+      else if @str.startsWith rest "layer " then
+        ("layer", firstWord (@str.slice rest 6 (@str.len rest)))
+      else if @str.startsWith rest "flow " then
+        ("flow", firstWord (@str.slice rest 5 (@str.len rest)))
+      else if @str.startsWith rest "foreign " then
+        ("foreign", parseForeignName (@str.slice rest 8 (@str.len rest)))
+      else
+        ("unknown", firstWord rest)
+    if @str.len name == 0 then None
+    else
+      Some (InterfaceItem {
+        kind = kind,
+        name = name,
+        visibility = vis,
+        signature = line,
+        effects = extractEffectsFromSig line,
+        targets = targets
+      })
+
+fn parseSnapshotLines : List String -> Int -> Int -> String -> String -> Array InterfaceItem -> (String, String, Array InterfaceItem)
+fn parseSnapshotLines lines i n pkgPath target items =
+  if i >= n then (pkgPath, target, items)
+  else
+    let line = @str.trim (@list.get lines i)
+    if @str.startsWith line "-- Generated by tky info (target: " then (
+      let rest = @str.slice line 34 (@str.len line)
+      let closeIdx = findByteInStr rest 41 0 (@str.len rest)
+      let t = if closeIdx >= 0 then @str.slice rest 0 closeIdx else target
+      parseSnapshotLines lines (i + 1) n pkgPath t items
+    ) else if @str.startsWith line "package " then
+      parseSnapshotLines lines (i + 1) n (extractQuotedStr line) target items
+    else
+      match parseSnapshotLine line with
+        | Some item -> parseSnapshotLines lines (i + 1) n pkgPath target (@array.push items item)
+        | None -> parseSnapshotLines lines (i + 1) n pkgPath target items
+
+pub fn parseTkyiSnapshot : String -> Result PackageInterface String
+pub fn parseTkyiSnapshot text =
+  let lines = @str.split text "\n"
+  let (pkgPath, target, items) = parseSnapshotLines lines 0 (@list.len lines) "" "all" (@array.empty ())
+  if @str.len pkgPath == 0 && @array.len items == 0 then
+    Err "empty or invalid .tkyi snapshot"
+  else
+    Ok (PackageInterface { pkgPath = pkgPath, target = target, items = items, rendered = text })
+
+-- ---- Interface Diff Engine ----
+
+fn indexItemsByName : Array InterfaceItem -> Int -> Int -> Map String InterfaceItem -> Map String InterfaceItem
+fn indexItemsByName items i n acc =
+  if i >= n then acc
+  else
+    let item = @array.get items i
+    indexItemsByName items (i + 1) n (@map.set acc item.name item)
+
+fn dummyItem : Unit -> InterfaceItem
+fn dummyItem () =
+  InterfaceItem { kind = "", name = "", visibility = "", signature = "", effects = "", targets = @array.empty () }
+
+fn stripEffectsFromSig : String -> String -> String
+fn stripEffectsFromSig sig eff =
+  if @str.len eff == 0 || not (@str.contains sig eff) then sig
+  else
+    let parts = @str.split sig eff
+    @list.get parts 0 ++ @list.get parts 1
+
+fn compareMatchedItem : String -> InterfaceItem -> InterfaceItem -> Option InterfaceChange
+fn compareMatchedItem pkgPath before after =
+  if before.kind != after.kind then
+    Some (InterfaceChange {
+      pkgPath = pkgPath, symbol = before.name,
+      changeKind = ChangeKindChanged, severity = DiffBreaking,
+      beforeSig = before.signature, afterSig = after.signature,
+      reason = "declaration kind changed from `" ++ before.kind ++ "` to `" ++ after.kind ++ "`"
+    })
+  else if before.visibility == "pub(all)" && after.visibility == "pub" then
+    Some (InterfaceChange {
+      pkgPath = pkgPath, symbol = before.name,
+      changeKind = ChangeVisibilityNarrowed, severity = DiffBreaking,
+      beforeSig = before.signature, afterSig = after.signature,
+      reason = "visibility narrowed from `pub(all)` to opaque `pub`"
+    })
+  else if before.effects != after.effects && stripEffectsFromSig before.signature before.effects == stripEffectsFromSig after.signature after.effects then
+    Some (InterfaceChange {
+      pkgPath = pkgPath, symbol = before.name,
+      changeKind = ChangeEffectsChanged, severity = DiffBreaking,
+      beforeSig = before.signature, afterSig = after.signature,
+      reason = "effect row changed"
+    })
+  else if before.signature != after.signature then
+    if before.visibility == "pub" && after.visibility == "pub(all)" then
+      Some (InterfaceChange {
+        pkgPath = pkgPath, symbol = before.name,
+        changeKind = ChangeVisibilityWidened, severity = DiffNonBreaking,
+        beforeSig = before.signature, afterSig = after.signature,
+        reason = "visibility widened from opaque `pub` to `pub(all)`"
+      })
+    else
+      Some (InterfaceChange {
+        pkgPath = pkgPath, symbol = before.name,
+        changeKind = ChangeSignatureChanged, severity = DiffBreaking,
+        beforeSig = before.signature, afterSig = after.signature,
+        reason = "public signature changed"
+      })
+  else
+    None
+
+fn diffMapsLoop :
+  String -> Map String InterfaceItem -> Map String InterfaceItem -> List String -> Int -> Int ->
+  Array InterfaceChange -> Int -> Int -> (Array InterfaceChange, Int, Int)
+fn diffMapsLoop pkgPath beforeMap afterMap ks i n acc brk nonBrk =
+  if i >= n then (acc, brk, nonBrk)
+  else
+    let k = @list.get ks i
+    let inB = @map.has beforeMap k
+    let inA = @map.has afterMap k
+    if inB && not inA then (
+      let b = @map.getOr beforeMap k (dummyItem ())
+      let ch = InterfaceChange {
+        pkgPath = pkgPath, symbol = k,
+        changeKind = ChangeRemoved, severity = DiffBreaking,
+        beforeSig = b.signature, afterSig = "",
+        reason = "exported symbol removed"
+      }
+      diffMapsLoop pkgPath beforeMap afterMap ks (i + 1) n (@array.push acc ch) (brk + 1) nonBrk
+    ) else if not inB && inA then (
+      let a = @map.getOr afterMap k (dummyItem ())
+      let ch = InterfaceChange {
+        pkgPath = pkgPath, symbol = k,
+        changeKind = ChangeAdded, severity = DiffNonBreaking,
+        beforeSig = "", afterSig = a.signature,
+        reason = "exported symbol added"
+      }
+      diffMapsLoop pkgPath beforeMap afterMap ks (i + 1) n (@array.push acc ch) brk (nonBrk + 1)
+    ) else (
+      let b = @map.getOr beforeMap k (dummyItem ())
+      let a = @map.getOr afterMap k (dummyItem ())
+      match compareMatchedItem pkgPath b a with
+        | Some ch ->
+          let (nb, nn) =
+            match ch.severity with
+              | DiffBreaking -> (brk + 1, nonBrk)
+              | DiffNonBreaking -> (brk, nonBrk + 1)
+          diffMapsLoop pkgPath beforeMap afterMap ks (i + 1) n (@array.push acc ch) nb nn
+        | None -> diffMapsLoop pkgPath beforeMap afterMap ks (i + 1) n acc brk nonBrk
+    )
+
+fn collectUnionKeys : Map String InterfaceItem -> Map String InterfaceItem -> Set String
+fn collectUnionKeys a b =
+  let s1 = addKeysToSet (@map.keys a) 0 (@list.len (@map.keys a)) (@set.empty ())
+  addKeysToSet (@map.keys b) 0 (@list.len (@map.keys b)) s1
+
+fn addKeysToSet : List String -> Int -> Int -> Set String -> Set String
+fn addKeysToSet ks i n acc =
+  if i >= n then acc
+  else addKeysToSet ks (i + 1) n (@set.add acc (@list.get ks i))
+
+pub fn diffPackageInterfaces : String -> PackageInterface -> String -> PackageInterface -> InterfaceDiff
+pub fn diffPackageInterfaces beforeLabel beforePi afterLabel afterPi =
+  let bMap = indexItemsByName beforePi.items 0 (@array.len beforePi.items) (@map.empty ())
+  let aMap = indexItemsByName afterPi.items 0 (@array.len afterPi.items) (@map.empty ())
+  let allKeys = @set.toList (collectUnionKeys bMap aMap)
+  let pkgLabel = if @str.len afterPi.pkgPath > 0 then afterPi.pkgPath else beforePi.pkgPath
+  let (changes, brk, nonBrk) = diffMapsLoop pkgLabel bMap aMap allKeys 0 (@list.len allKeys) (@array.empty ()) 0 0
+  InterfaceDiff {
+    beforeLabel = beforeLabel,
+    afterLabel = afterLabel,
+    changes = changes,
+    breakingCount = brk,
+    nonBreakingCount = nonBrk
+  }
+
+pub fn diffTkyiTexts : String -> String -> String -> String -> Result InterfaceDiff String
+pub fn diffTkyiTexts beforeLabel beforeText afterLabel afterText =
+  match parseTkyiSnapshot beforeText with
+    | Err msg -> Err ("before snapshot: " ++ msg)
+    | Ok bPi ->
+      match parseTkyiSnapshot afterText with
+        | Err msg -> Err ("after snapshot: " ++ msg)
+        | Ok aPi -> Ok (diffPackageInterfaces beforeLabel bPi afterLabel aPi)
+
+fn indexPkgIfaces : Array PackageInterface -> Int -> Int -> Map String PackageInterface -> Map String PackageInterface
+fn indexPkgIfaces pis i n acc =
+  if i >= n then acc
+  else
+    let pi = @array.get pis i
+    indexPkgIfaces pis (i + 1) n (@map.set acc pi.pkgPath pi)
+
+fn diffPkgMapArrays : String -> Array PackageInterface -> String -> Array PackageInterface -> InterfaceDiff
+fn diffPkgMapArrays beforeLabel beforeArr afterLabel afterArr =
+  let bMap = indexPkgIfaces beforeArr 0 (@array.len beforeArr) (@map.empty ())
+  let aMap = indexPkgIfaces afterArr 0 (@array.len afterArr) (@map.empty ())
+  let s1 = addKeysToSet (@map.keys bMap) 0 (@list.len (@map.keys bMap)) (@set.empty ())
+  let allPkgs = @set.toList (addKeysToSet (@map.keys aMap) 0 (@list.len (@map.keys aMap)) s1)
+  let (changes, brk, nonBrk) = diffPkgKeysLoop beforeLabel bMap afterLabel aMap allPkgs 0 (@list.len allPkgs) (@array.empty ()) 0 0
+  InterfaceDiff {
+    beforeLabel = beforeLabel,
+    afterLabel = afterLabel,
+    changes = changes,
+    breakingCount = brk,
+    nonBreakingCount = nonBrk
+  }
+
+fn pushAllChanges : Array InterfaceChange -> Array InterfaceChange -> Int -> Int -> Array InterfaceChange
+fn pushAllChanges dst src i n =
+  if i >= n then dst
+  else pushAllChanges (@array.push dst (@array.get src i)) src (i + 1) n
+
+fn diffPkgKeysLoop :
+  String -> Map String PackageInterface -> String -> Map String PackageInterface ->
+  List String -> Int -> Int -> Array InterfaceChange -> Int -> Int -> (Array InterfaceChange, Int, Int)
+fn diffPkgKeysLoop beforeLabel bMap afterLabel aMap pkgs i n acc brk nonBrk =
+  if i >= n then (acc, brk, nonBrk)
+  else
+    let p = @list.get pkgs i
+    let emptyPi = PackageInterface { pkgPath = p, target = "", items = @array.empty (), rendered = "" }
+    let bPi = @map.getOr bMap p emptyPi
+    let aPi = @map.getOr aMap p emptyPi
+    let d = diffPackageInterfaces beforeLabel bPi afterLabel aPi
+    diffPkgKeysLoop beforeLabel bMap afterLabel aMap pkgs (i + 1) n
+      (pushAllChanges acc d.changes 0 (@array.len d.changes)) (brk + d.breakingCount) (nonBrk + d.nonBreakingCount)
+
+pub fn diffWorkspaceTargets : String -> TargetFilter -> TargetFilter -> InterfaceDiff ! [IoError] with { Fs, Env }
+pub fn diffWorkspaceTargets rootDir leftTarget rightTarget =
+  let left = emitWorkspaceInterfaces rootDir leftTarget false
+  let right = emitWorkspaceInterfaces rootDir rightTarget false
+  diffPkgMapArrays (targetFilterToString leftTarget) left (targetFilterToString rightTarget) right
+
+pub fn diffWorkspaces : String -> String -> TargetFilter -> InterfaceDiff ! [IoError] with { Fs, Env }
+pub fn diffWorkspaces beforeRoot afterRoot tf =
+  let left = emitWorkspaceInterfaces beforeRoot tf false
+  let right = emitWorkspaceInterfaces afterRoot tf false
+  diffPkgMapArrays beforeRoot left afterRoot right
+
+pub fn hasBreakingChanges : InterfaceDiff -> Bool
+pub fn hasBreakingChanges d =
+  d.breakingCount > 0
+
+-- ---- JSON & Text Serialization ----
+
+fn changeKindToString : InterfaceChangeKind -> String
+fn changeKindToString k =
+  match k with
+    | ChangeRemoved -> "removed"
+    | ChangeAdded -> "added"
+    | ChangeSignatureChanged -> "signature_changed"
+    | ChangeVisibilityNarrowed -> "visibility_narrowed"
+    | ChangeVisibilityWidened -> "visibility_widened"
+    | ChangeEffectsChanged -> "effects_changed"
+    | ChangeKindChanged -> "kind_changed"
+
+fn severityToString : DiffSeverity -> String
+fn severityToString s =
+  match s with
+    | DiffBreaking -> "breaking"
+    | DiffNonBreaking -> "non_breaking"
+
+fn strArrToJson : Array String -> @json.Json
+fn strArrToJson xs =
+  @json.JArr (strArrToJsonLoop xs 0 (@array.len xs) (@array.empty ()))
+
+fn strArrToJsonLoop : Array String -> Int -> Int -> Array @json.Json -> List @json.Json
+fn strArrToJsonLoop xs i n acc =
+  if i >= n then @array.toList acc
+  else
+    strArrToJsonLoop xs (i + 1) n (@array.push acc (@json.JStr (@array.get xs i)))
+
+fn itemToJson : InterfaceItem -> @json.Json
+fn itemToJson item =
+  @json.JObj [
+    ("kind", @json.JStr item.kind),
+    ("name", @json.JStr item.name),
+    ("visibility", @json.JStr item.visibility),
+    ("signature", @json.JStr item.signature),
+    ("effects", @json.JStr item.effects),
+    ("targets", strArrToJson item.targets)
+  ]
+
+fn itemsToJsonLoop : Array InterfaceItem -> Int -> Int -> Array @json.Json -> List @json.Json
+fn itemsToJsonLoop items i n acc =
+  if i >= n then @array.toList acc
+  else
+    itemsToJsonLoop items (i + 1) n (@array.push acc (itemToJson (@array.get items i)))
+
+pub fn packageInterfaceToJson : PackageInterface -> @json.Json
+pub fn packageInterfaceToJson pi =
+  @json.JObj [
+    ("package", @json.JStr pi.pkgPath),
+    ("target", @json.JStr pi.target),
+    ("item_count", @json.JInt (@array.len pi.items)),
+    ("items", @json.JArr (itemsToJsonLoop pi.items 0 (@array.len pi.items) (@array.empty ()))),
+    ("rendered", @json.JStr pi.rendered)
+  ]
+
+fn changeToJson : InterfaceChange -> @json.Json
+fn changeToJson ch =
+  @json.JObj [
+    ("package", @json.JStr ch.pkgPath),
+    ("symbol", @json.JStr ch.symbol),
+    ("change_kind", @json.JStr (changeKindToString ch.changeKind)),
+    ("severity", @json.JStr (severityToString ch.severity)),
+    ("before", @json.JStr ch.beforeSig),
+    ("after", @json.JStr ch.afterSig),
+    ("reason", @json.JStr ch.reason)
+  ]
+
+fn changesToJsonLoop : Array InterfaceChange -> Int -> Int -> Array @json.Json -> List @json.Json
+fn changesToJsonLoop cs i n acc =
+  if i >= n then @array.toList acc
+  else
+    changesToJsonLoop cs (i + 1) n (@array.push acc (changeToJson (@array.get cs i)))
+
+pub fn interfaceDiffToJson : InterfaceDiff -> @json.Json
+pub fn interfaceDiffToJson d =
+  @json.JObj [
+    ("before", @json.JStr d.beforeLabel),
+    ("after", @json.JStr d.afterLabel),
+    ("breaking_count", @json.JInt d.breakingCount),
+    ("non_breaking_count", @json.JInt d.nonBreakingCount),
+    ("changes", @json.JArr (changesToJsonLoop d.changes 0 (@array.len d.changes) (@array.empty ())))
+  ]
+
+pub fn formatInterfaceDiffText : InterfaceDiff -> String
+pub fn formatInterfaceDiffText d =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf ("Interface diff: " ++ d.beforeLabel ++ " -> " ++ d.afterLabel ++ "\n")
+  let _ = @mutableBuffer.pushStr buf ("Breaking: " ++ @int.toString d.breakingCount ++ ", Non-breaking: " ++ @int.toString d.nonBreakingCount ++ "\n")
+  let _ = formatChangesLoop d.changes 0 (@array.len d.changes) buf
+  @mutableBuffer.toString buf
+
+fn formatChangesLoop : Array InterfaceChange -> Int -> Int -> MutableBuffer -> Unit
+fn formatChangesLoop cs i n buf =
+  if i >= n then ()
+  else (
+    let ch = @array.get cs i
+    let sevTag =
+      match ch.severity with
+        | DiffBreaking -> "BREAKING"
+        | DiffNonBreaking -> "INFO"
+    let _ = @mutableBuffer.pushStr buf ("[" ++ sevTag ++ "] " ++ ch.pkgPath ++ "." ++ ch.symbol ++ ": " ++ ch.reason ++ "\n")
+    let _ = if @str.len ch.beforeSig > 0 then @mutableBuffer.pushStr buf ("  - " ++ ch.beforeSig ++ "\n") else ()
+    let _ = if @str.len ch.afterSig > 0 then @mutableBuffer.pushStr buf ("  + " ++ ch.afterSig ++ "\n") else ()
+    formatChangesLoop cs (i + 1) n buf
+  )
+
+fn pisToJsonLoop : Array PackageInterface -> Int -> Int -> Array @json.Json -> List @json.Json
+fn pisToJsonLoop pis i n acc =
+  if i >= n then @array.toList acc
+  else
+    pisToJsonLoop pis (i + 1) n (@array.push acc (packageInterfaceToJson (@array.get pis i)))
+
+fn joinRenderedPis : Array PackageInterface -> Int -> Int -> MutableBuffer -> Unit
+fn joinRenderedPis pis i n buf =
+  if i >= n then ()
+  else (
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get pis i).rendered
+    joinRenderedPis pis (i + 1) n buf
+  )
+
+pub fn runInfo : String -> EmitOptions -> (String, @json.Json) ! [IoError] with { Fs, Env }
+pub fn runInfo rootDir opts =
+  let pis = emitWorkspaceInterfaces rootDir opts.target opts.includeStd
+  let written =
+    if opts.writeFiles then writeWorkspaceInterfaces rootDir opts.target
+    else @array.empty ()
+  let json = @json.JObj [
+    ("target", @json.JStr (targetFilterToString opts.target)),
+    ("package_count", @json.JInt (@array.len pis)),
+    ("packages", @json.JArr (pisToJsonLoop pis 0 (@array.len pis) (@array.empty ()))),
+    ("written_files", strArrToJson written)
+  ]
+  if opts.asJson then
+    (@json.stringify json, json)
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = joinRenderedPis pis 0 (@array.len pis) buf
+    (@mutableBuffer.toString buf, json)

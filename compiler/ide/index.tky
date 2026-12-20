@@ -1,0 +1,801 @@
+-- Semantic workspace indexer, cursor symbol resolver, and lexer-accurate reference finder.
+
+pub(all) record SymbolEntry {
+  pkgId : Int,
+  pkgPath : String,
+  name : String,
+  qualifiedName : String,
+  kind : String,
+  visibility : String,
+  signature : String,
+  effects : String,
+  errors : Array String,
+  capabilities : Array String,
+  doc : String,
+  tags : Array String,
+  file : String,
+  line : Int,
+  col : Int,
+  isStd : Bool
+}
+
+pub(all) record RefSite {
+  pkgPath : String,
+  file : String,
+  line : Int,
+  col : Int,
+  endCol : Int,
+  lineText : String,
+  isDefinition : Bool,
+  isQualified : Bool
+}
+
+pub(all) record WorkspaceIndex {
+  rootDir : String,
+  moduleName : String,
+  graph : @pkg.WorkspaceGraph,
+  checked : @typ.CheckedWorkspace,
+  symbols : Array SymbolEntry,
+  fileToPkg : Map String Int,
+  fileContents : Map String String
+}
+
+-- ---- Formatting helpers ----
+
+fn dummySpan : Unit -> @syn.Span
+fn dummySpan () = @syn.Span { file = "", line = 1, col = 1 }
+
+fn dummyDef : Unit -> @typ.DefId
+fn dummyDef () = @typ.DefId { pkg = -1, name = "" }
+
+fn formatVis : @syn.Vis -> String
+fn formatVis v =
+  match v with
+    | @syn.VisPrivate -> "private"
+    | @syn.VisPub -> "pub"
+    | @syn.VisPubAll -> "pub(all)"
+
+fn capDisplayName : @typ.CapId -> String
+fn capDisplayName c =
+  match c with
+    | @typ.CapBuiltin s -> s
+    | @typ.CapUser d -> d.name
+
+fn collectDefNames : MutableMap String @typ.DefId -> List String -> Int -> Int -> Set String -> Set String
+fn collectDefNames m ks i n acc =
+  if i >= n then acc
+  else
+    let d = @mutableMap.getOr m (@list.get ks i) (dummyDef ())
+    let next = if @str.len d.name > 0 then @set.add acc d.name else acc
+    collectDefNames m ks (i + 1) n next
+
+fn collectCapNames : MutableMap String @typ.CapId -> List String -> Int -> Int -> Set String -> Set String
+fn collectCapNames m ks i n acc =
+  if i >= n then acc
+  else
+    let c = @mutableMap.getOr m (@list.get ks i) (@typ.CapBuiltin "")
+    let nm = capDisplayName c
+    let next = if @str.len nm > 0 then @set.add acc nm else acc
+    collectCapNames m ks (i + 1) n next
+
+fn formatEffectParts : @typ.EffectRow -> (String, Array String, Array String)
+fn formatEffectParts eff =
+  let eList = @set.toList (collectDefNames eff.errors (@mutableMap.keys eff.errors) 0 (@list.len (@mutableMap.keys eff.errors)) (@set.empty ()))
+  let cList = @set.toList (collectCapNames eff.caps (@mutableMap.keys eff.caps) 0 (@list.len (@mutableMap.keys eff.caps)) (@set.empty ()))
+  let eArr = @array.fromList eList
+  let cArr = @array.fromList cList
+  let buf = @mutableBuffer.new ()
+  let _ =
+    if @array.len eArr > 0 then
+      @mutableBuffer.pushStr buf (" ! [" ++ joinStrArray eArr ", " ++ "]")
+    else ()
+  let _ =
+    if @array.len cArr > 0 then
+      @mutableBuffer.pushStr buf (" with { " ++ joinStrArray cArr ", " ++ " }")
+    else ()
+  (@mutableBuffer.toString buf, eArr, cArr)
+
+fn formatTyListBuf : List @typ.Ty -> Int -> Int -> String -> MutableBuffer -> Unit
+fn formatTyListBuf ts i n sep buf =
+  if i >= n then ()
+  else (
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (formatTyPretty (@list.get ts i))
+    formatTyListBuf ts (i + 1) n sep buf
+  )
+
+fn formatTyPretty : @typ.Ty -> String
+fn formatTyPretty t =
+  match t with
+    | @typ.TTuple elems ->
+      let buf = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr buf "("
+      let _ = formatTyListBuf elems 0 (@list.len elems) ", " buf
+      let _ = @mutableBuffer.pushStr buf ")"
+      @mutableBuffer.toString buf
+    | @typ.TApplied d args ->
+      if @list.len args == 0 then d.name
+      else
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr buf (d.name ++ " ")
+        let _ = formatTyListBuf args 0 (@list.len args) " " buf
+        @mutableBuffer.toString buf
+    | @typ.TFn ps ret eff ->
+      let (effStr, _, _) = formatEffectParts eff
+      let buf = @mutableBuffer.new ()
+      let _ =
+        if @list.len ps == 0 then @mutableBuffer.pushStr buf "Unit"
+        else formatTyListBuf ps 0 (@list.len ps) " -> " buf
+      let _ = @mutableBuffer.pushStr buf (" -> " ++ formatTyPretty ret ++ effStr)
+      @mutableBuffer.toString buf
+    | _ -> @typ.tyToStr t
+
+fn formatExprBrief : @syn.Expr -> String
+fn formatExprBrief e =
+  match e with
+    | @syn.EInt n _ -> @int.toString n
+    | @syn.EBool b _ -> if b then "true" else "false"
+    | @syn.EStr s _ -> "\"" ++ s ++ "\""
+    | @syn.EUnit _ -> "()"
+    | @syn.EVar q -> if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+    | @syn.EField inner fld _ -> formatExprBrief inner ++ "." ++ fld
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg -> "-" ++ formatExprBrief inner
+        | @syn.OpNot -> "not " ++ formatExprBrief inner
+    | @syn.EBinary op lhs rhs _ ->
+      let opS =
+        match op with
+          | @syn.OpAdd -> "+"
+          | @syn.OpSub -> "-"
+          | @syn.OpMul -> "*"
+          | @syn.OpDiv -> "/"
+          | @syn.OpMod -> "%"
+          | @syn.OpEq -> "=="
+          | @syn.OpNeq -> "!="
+          | @syn.OpLt -> "<"
+          | @syn.OpLe -> "<="
+          | @syn.OpGt -> ">"
+          | @syn.OpGe -> ">="
+          | @syn.OpAnd -> "and"
+          | @syn.OpOr -> "or"
+          | @syn.OpConcat -> "++"
+      formatExprBrief lhs ++ " " ++ opS ++ " " ++ formatExprBrief rhs
+    | @syn.ELam ps body _ ->
+      let p0 = if @list.len ps > 0 then @list.get ps 0 else "_"
+      "\\" ++ p0 ++ " -> " ++ formatExprBrief body
+    | _ -> "<expr>"
+
+fn formatFnSig : String -> String -> List @typ.Ty -> @typ.Ty -> String -> List @syn.Expr -> List @syn.Expr -> String
+fn formatFnSig vis name paramTys retTy effStr reqs ens =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (vis ++ " fn " ++ name ++ " : ")
+  let _ =
+    if @list.len paramTys == 0 then @mutableBuffer.pushStr buf "Unit"
+    else formatTyListBuf paramTys 0 (@list.len paramTys) " -> " buf
+  let _ = @mutableBuffer.pushStr buf (" -> " ++ formatTyPretty retTy ++ effStr)
+  let _ = appendClauses " requires " reqs 0 (@list.len reqs) buf
+  let _ = appendClauses " ensures " ens 0 (@list.len ens) buf
+  @mutableBuffer.toString buf
+
+fn appendClauses : String -> List @syn.Expr -> Int -> Int -> MutableBuffer -> Unit
+fn appendClauses kw xs i n buf =
+  if i >= n then ()
+  else (
+    let _ = @mutableBuffer.pushStr buf (kw ++ formatExprBrief (@list.get xs i))
+    appendClauses kw xs (i + 1) n buf
+  )
+
+fn formatForeignAbi : @syn.ForeignAbi -> String
+fn formatForeignAbi abi =
+  match abi with
+    | @syn.AbiC -> "c"
+    | @syn.AbiRust -> "rust"
+    | @syn.AbiTs -> "ts"
+    | @syn.AbiSwift -> "swift"
+    | @syn.AbiKotlin -> "kotlin"
+
+fn padNum6 : Int -> String
+fn padNum6 v =
+  let s = @int.toString v
+  let n = @str.len s
+  if n >= 6 then s
+  else if n == 5 then "0" ++ s
+  else if n == 4 then "00" ++ s
+  else if n == 3 then "000" ++ s
+  else if n == 2 then "0000" ++ s
+  else "00000" ++ s
+
+fn symSortKey : SymbolEntry -> String
+fn symSortKey s =
+  s.pkgPath ++ "|" ++ s.file ++ "|" ++ padNum6 s.line ++ "|" ++ padNum6 s.col ++ "|" ++ s.kind ++ "|" ++ s.name
+
+fn refSortKey : RefSite -> String
+fn refSortKey r =
+  r.file ++ "|" ++ padNum6 r.line ++ "|" ++ padNum6 r.col
+
+-- ---- Loading files & building index ----
+
+fn readFilesIntoMap : List String -> Int -> Int -> Int -> Map String Int -> Map String String -> (Map String Int, Map String String) ! [IoError] with { Fs }
+fn readFilesIntoMap files i n pkgId f2p fc =
+  if i >= n then (f2p, fc)
+  else
+    let f = normalizePath (@list.get files i)
+    let nextF2p = @map.set f2p f pkgId
+    let nextFc =
+      if @map.has fc f then fc
+      else if @fs.exists f then @map.set fc f (@fs.readFile f)
+      else fc
+    readFilesIntoMap files (i + 1) n pkgId nextF2p nextFc
+
+fn indexPkgFilesAll : List @pkg.PackageInfo -> Int -> Int -> Map String Int -> Map String String -> (Map String Int, Map String String) ! [IoError] with { Fs }
+fn indexPkgFilesAll pkgs i n f2p fc =
+  if i >= n then (f2p, fc)
+  else
+    let p = @list.get pkgs i
+    let (f2p1, fc1) = readFilesIntoMap p.sourceFiles 0 (@list.len p.sourceFiles) p.pkgId f2p fc
+    let (f2p2, fc2) =
+      if p.isStd then (f2p1, fc1)
+      else
+        let (a, b) = readFilesIntoMap p.wbtestFiles 0 (@list.len p.wbtestFiles) p.pkgId f2p1 fc1
+        readFilesIntoMap p.bbtestFiles 0 (@list.len p.bbtestFiles) p.pkgId a b
+    indexPkgFilesAll pkgs (i + 1) n f2p2 fc2
+
+fn makeSymEntry :
+  @typ.CheckedPkg -> String -> String -> String -> String -> String ->
+  Array String -> Array String -> @syn.Span -> Map String String -> SymbolEntry
+fn makeSymEntry pkg name kind vis sig effStr errs caps sp fc =
+  let normFile = normalizePath sp.file
+  let text = @map.getOr fc normFile ""
+  let line1 = if sp.line > 0 then sp.line else 1
+  let col1 = if sp.col > 0 then sp.col else 1
+  let fnHint = if kind == "fn" || kind == "view" then name else ""
+  let doc = extractDocCommentAboveFor text line1 fnHint
+  let tags = extractTagsAboveFor text line1 fnHint
+  SymbolEntry {
+    pkgId = pkg.pkgId,
+    pkgPath = pkg.path,
+    name = name,
+    qualifiedName = pkg.path ++ "." ++ name,
+    kind = kind,
+    visibility = vis,
+    signature = sig,
+    effects = effStr,
+    errors = errs,
+    capabilities = caps,
+    doc = doc,
+    tags = tags,
+    file = normFile,
+    line = line1,
+    col = col1,
+    isStd = pkg.isStd
+  }
+
+fn indexAdts : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexAdts pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.AdtInfo { id = dummyDef (), vis = @syn.VisPrivate, typeParams = [], variants = [], derivesSchema = false, span = dummySpan () }
+    let adt = @mutableMap.getOr pkg.adts k dummy
+    let vis = formatVis adt.vis
+    let deriv = if adt.derivesSchema then " deriving (Schema)" else ""
+    let sig = vis ++ " type " ++ adt.id.name ++ deriv
+    let sym = makeSymEntry pkg adt.id.name "type" vis sig "" (@array.empty ()) (@array.empty ()) adt.span fc
+    indexAdts pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexRefis : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexRefis pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.RefinementInfo { id = dummyDef (), vis = @syn.VisPrivate, baseTy = @typ.TUnit, predicate = @syn.EUnit (dummySpan ()), derivesSchema = false, span = dummySpan () }
+    let refi = @mutableMap.getOr pkg.refinements k dummy
+    let vis = formatVis refi.vis
+    let deriv = if refi.derivesSchema then " deriving (Schema)" else ""
+    let sig = vis ++ " type " ++ refi.id.name ++ " = " ++ formatTyPretty refi.baseTy ++ " where " ++ formatExprBrief refi.predicate ++ deriv
+    let sym = makeSymEntry pkg refi.id.name "refinement" vis sig "" (@array.empty ()) (@array.empty ()) refi.span fc
+    indexRefis pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexRecords : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexRecords pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.RecordInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [], fieldNames = [], fieldTys = [], fieldIndex = @mutableMap.new (), derivesSchema = false, span = dummySpan () }
+    let rec = @mutableMap.getOr pkg.records k dummy
+    let vis = formatVis rec.vis
+    let deriv = if rec.derivesSchema then " deriving (Schema)" else ""
+    let sig = vis ++ " record " ++ rec.name ++ deriv
+    let sym = makeSymEntry pkg rec.name "record" vis sig "" (@array.empty ()) (@array.empty ()) rec.span fc
+    indexRecords pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexErrors : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexErrors pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.ErrorInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldTys = [], fieldIndex = @mutableMap.new (), span = dummySpan () }
+    let ei = @mutableMap.getOr pkg.errors k dummy
+    let vis = formatVis ei.vis
+    let sig = vis ++ " error " ++ ei.name
+    let sym = makeSymEntry pkg ei.name "error" vis sig "" (@array.empty ()) (@array.empty ()) ei.span fc
+    indexErrors pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexCaps : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexCaps pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.CapInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, isMultishot = false, capSlot = 0, opNames = [], opTys = [], opIndex = @mutableMap.new (), span = dummySpan () }
+    let cap = @mutableMap.getOr pkg.caps k dummy
+    let vis = formatVis cap.vis
+    let ms = if cap.isMultishot then "multishot " else ""
+    let sig = vis ++ " " ++ ms ++ "capability " ++ cap.name
+    let sym = makeSymEntry pkg cap.name "capability" vis sig "" (@array.empty ()) (@array.empty ()) cap.span fc
+    indexCaps pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexLayers : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexLayers pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.LayerInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, provides = @typ.CapBuiltin "", capSlot = 0, errors = @mutableMap.new (), reqCaps = @mutableMap.new (), kind = @syn.LayerPure [], opNames = [], span = dummySpan () }
+    let linfo = @mutableMap.getOr pkg.layers k dummy
+    let vis = formatVis linfo.vis
+    let prefix =
+      match linfo.kind with
+        | @syn.LayerPure _ -> "layer"
+        | @syn.LayerEffect _ -> "effect layer"
+        | @syn.LayerScoped _ _ _ -> "scoped layer"
+    let (effStr, errs, caps) = formatEffectParts (@typ.EffectRow { errors = linfo.errors, caps = linfo.reqCaps, hasLinear = false })
+    let sig = vis ++ " " ++ prefix ++ " " ++ linfo.name ++ " : " ++ capDisplayName linfo.provides ++ effStr
+    let sym = makeSymEntry pkg linfo.name "layer" vis sig effStr errs caps linfo.span fc
+    indexLayers pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexFlows : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexFlows pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.FlowInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, adtId = dummyDef (), initState = "", steps = [], terminals = [], invariants = [], span = dummySpan () }
+    let fl = @mutableMap.getOr pkg.flows k dummy
+    let vis = formatVis fl.vis
+    let sig = vis ++ " flow " ++ fl.name ++ " over " ++ fl.adtId.name
+    let sym = makeSymEntry pkg fl.name "flow" vis sig "" (@array.empty ()) (@array.empty ()) fl.span fc
+    indexFlows pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn indexForeignFns : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexForeignFns pkg ks i n fc acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.ForeignFnInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, abi = @syn.AbiC, isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), span = dummySpan () }
+    let ff = @mutableMap.getOr pkg.foreignFns k dummy
+    let vis = formatVis ff.vis
+    let (effStr, errs, caps) = formatEffectParts ff.effects
+    let sig = vis ++ " foreign " ++ formatForeignAbi ff.abi ++ " \"" ++ ff.symbol ++ "\" fn " ++ ff.name ++ " : " ++ formatTyPretty (@typ.TFn ff.paramTys ff.retTy ff.effects)
+    let sym = makeSymEntry pkg ff.name "foreign" vis sig effStr errs caps ff.span fc
+    indexForeignFns pkg ks (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn dummyUiViewInfo : Unit -> @typ.UiViewInfo
+fn dummyUiViewInfo () =
+  let sp = dummySpan ()
+  @typ.UiViewInfo {
+    fnName = "",
+    planFnName = "",
+    vis = @syn.VisPrivate,
+    modelParam = "",
+    modelTy = @typ.TUnit,
+    body = @syn.EUnit sp,
+    uiPkgId = -1,
+    plan = @ui_plan.analyzeViewExpr "" "" (@syn.EUnit sp),
+    span = sp
+  }
+
+fn indexViews : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Set String -> Map String SymbolEntry -> (Map String SymbolEntry, Set String)
+fn indexViews pkg ks i n fc viewNames acc =
+  if i >= n then (acc, viewNames)
+  else
+    let k = @list.get ks i
+    let uv = @mutableMap.getOr pkg.uiViews k (dummyUiViewInfo ())
+    let vis = formatVis uv.vis
+    let sig = vis ++ " view " ++ uv.fnName ++ " : " ++ formatTyPretty uv.modelTy ++ " -> @ui.UiNode"
+    let baseSym = makeSymEntry pkg uv.fnName "view" vis sig "" (@array.empty ()) (@array.empty ()) uv.span fc
+    let planSummary = @ui_plan.formatPlanSummary uv.plan
+    let doc = if @str.len baseSym.doc > 0 then baseSym.doc ++ "\n" ++ planSummary else planSummary
+    let sym = SymbolEntry {
+      pkgId = baseSym.pkgId, pkgPath = baseSym.pkgPath, name = baseSym.name,
+      qualifiedName = baseSym.qualifiedName, kind = baseSym.kind, visibility = baseSym.visibility,
+      signature = baseSym.signature, effects = baseSym.effects, errors = baseSym.errors,
+      capabilities = baseSym.capabilities, doc = doc, tags = baseSym.tags,
+      file = baseSym.file, line = baseSym.line, col = baseSym.col, isStd = baseSym.isStd
+    }
+    indexViews pkg ks (i + 1) n fc (@set.add viewNames uv.fnName) (@map.set acc (symSortKey sym) sym)
+
+fn indexFns : @typ.CheckedPkg -> List String -> Int -> Int -> Map String String -> Set String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexFns pkg ks i n fc viewNames acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let dummy = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan () }
+    let fi = @mutableMap.getOr pkg.fns k dummy
+    if @set.has viewNames fi.name then
+      indexFns pkg ks (i + 1) n fc viewNames acc
+    else
+      let vis = formatVis fi.vis
+      let (effStr, errs, caps) = formatEffectParts fi.effects
+      let sig = formatFnSig vis fi.name fi.paramTys fi.retTy effStr fi.reqExprs fi.ensExprs
+      let sym = makeSymEntry pkg fi.name "fn" vis sig effStr errs caps fi.span fc
+      indexFns pkg ks (i + 1) n fc viewNames (@map.set acc (symSortKey sym) sym)
+
+fn indexAllPkgs : List @typ.CheckedPkg -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexAllPkgs pkgs i n fc acc =
+  if i >= n then acc
+  else
+    let p = @list.get pkgs i
+    let m1 = indexAdts p (@mutableMap.keys p.adts) 0 (@list.len (@mutableMap.keys p.adts)) fc acc
+    let m2 = indexRefis p (@mutableMap.keys p.refinements) 0 (@list.len (@mutableMap.keys p.refinements)) fc m1
+    let m3 = indexRecords p (@mutableMap.keys p.records) 0 (@list.len (@mutableMap.keys p.records)) fc m2
+    let m4 = indexErrors p (@mutableMap.keys p.errors) 0 (@list.len (@mutableMap.keys p.errors)) fc m3
+    let m5 = indexCaps p (@mutableMap.keys p.caps) 0 (@list.len (@mutableMap.keys p.caps)) fc m4
+    let m6 = indexLayers p (@mutableMap.keys p.layers) 0 (@list.len (@mutableMap.keys p.layers)) fc m5
+    let m7 = indexFlows p (@mutableMap.keys p.flows) 0 (@list.len (@mutableMap.keys p.flows)) fc m6
+    let m8 = indexForeignFns p (@mutableMap.keys p.foreignFns) 0 (@list.len (@mutableMap.keys p.foreignFns)) fc m7
+    let (m9, viewNames) = indexViews p (@mutableMap.keys p.uiViews) 0 (@list.len (@mutableMap.keys p.uiViews)) fc (@set.empty ()) m8
+    let m10 = indexFns p (@mutableMap.keys p.fns) 0 (@list.len (@mutableMap.keys p.fns)) fc viewNames m9
+    indexAllPkgs pkgs (i + 1) n fc m10
+
+fn indexTests : List @typ.CheckedPkg -> List @typ.CheckedTest -> Int -> Int -> Map String String -> Map String SymbolEntry -> Map String SymbolEntry
+fn indexTests pkgs tests i n fc acc =
+  if i >= n then acc
+  else
+    let t = @list.get tests i
+    if t.pkgId < 0 || t.pkgId >= @list.len pkgs then
+      indexTests pkgs tests (i + 1) n fc acc
+    else
+      let p = @list.get pkgs t.pkgId
+      if p.isStd then
+        indexTests pkgs tests (i + 1) n fc acc
+      else
+        let normFile = normalizePath t.file
+        let text = @map.getOr fc normFile ""
+        let line1 = findTestLine1 text t.name
+        let sp = @syn.Span { file = normFile, line = line1, col = 1 }
+        let kindStr = if t.isBlackbox then "bbtest" else "wbtest"
+        let sym = makeSymEntry p t.name kindStr "private" ("test \"" ++ t.name ++ "\"") "" (@array.empty ()) (@array.empty ()) sp fc
+        indexTests pkgs tests (i + 1) n fc (@map.set acc (symSortKey sym) sym)
+
+fn mapValuesToArray : Map String SymbolEntry -> List String -> Int -> Int -> Array SymbolEntry -> Array SymbolEntry
+fn mapValuesToArray m ks i n acc =
+  if i >= n then acc
+  else
+    let dummy = SymbolEntry {
+      pkgId = -1, pkgPath = "", name = "", qualifiedName = "", kind = "",
+      visibility = "", signature = "", effects = "", errors = @array.empty (),
+      capabilities = @array.empty (), doc = "", tags = @array.empty (),
+      file = "", line = 1, col = 1, isStd = false
+    }
+    let sym = @map.getOr m (@list.get ks i) dummy
+    mapValuesToArray m ks (i + 1) n (@array.push acc sym)
+
+pub fn loadWorkspaceIndex : String -> WorkspaceIndex ! [IoError] with { Fs, Env }
+pub fn loadWorkspaceIndex rootDir =
+  let normRoot = normalizePath rootDir
+  let graph = @pkg.discoverWorkspace normRoot
+  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeTest
+  let (f2p, fc) = indexPkgFilesAll graph.packages 0 (@list.len graph.packages) (@map.empty ()) (@map.empty ())
+  let symMap0 = indexAllPkgs checked.packages 0 (@list.len checked.packages) fc (@map.empty ())
+  let symMap1 = indexTests checked.packages checked.tests 0 (@list.len checked.tests) fc symMap0
+  let symKeys = @map.keys symMap1
+  let syms = mapValuesToArray symMap1 symKeys 0 (@list.len symKeys) (@array.empty ())
+  WorkspaceIndex {
+    rootDir = normRoot,
+    moduleName = graph.moduleName,
+    graph = graph,
+    checked = checked,
+    symbols = syms,
+    fileToPkg = f2p,
+    fileContents = fc
+  }
+
+-- ---- Symbol lookup & cursor extraction ----
+
+pub fn findFileKeyInIndex : WorkspaceIndex -> String -> Option String
+pub fn findFileKeyInIndex idx rawPath =
+  let candidate1 = normalizePath rawPath
+  if @map.has idx.fileContents candidate1 then Some candidate1
+  else
+    let candidate2 = normalizePath (resolveTargetFilePath idx.rootDir rawPath)
+    if @map.has idx.fileContents candidate2 then Some candidate2
+    else
+      findFileBySuffix (@map.keys idx.fileContents) 0 (@list.len (@map.keys idx.fileContents)) candidate1
+
+fn findFileBySuffix : List String -> Int -> Int -> String -> Option String
+fn findFileBySuffix ks i n suffix =
+  if i >= n then None
+  else
+    let k = @list.get ks i
+    if k == suffix || @str.endsWith k ("/" ++ suffix) then Some k
+    else findFileBySuffix ks (i + 1) n suffix
+
+fn scanLeftIdent : String -> Int -> Int
+fn scanLeftIdent line pos =
+  if pos > 0 && isIdentByte (@str.byteAt line (pos - 1)) then scanLeftIdent line (pos - 1)
+  else pos
+
+fn scanRightIdent : String -> Int -> Int -> Int
+fn scanRightIdent line pos n =
+  if pos < n && isIdentByte (@str.byteAt line pos) then scanRightIdent line (pos + 1) n
+  else pos
+
+pub fn extractWordAt1 : String -> Int -> Int -> Option (String, String)
+pub fn extractWordAt1 text line1 col1 =
+  let line = getLineAt1 text line1
+  let n = @str.len line
+  if n == 0 then None
+  else
+    let c0 = col1 - 1
+    let clamped = if c0 < 0 then 0 else if c0 >= n then n - 1 else c0
+    let startPos =
+      if isIdentByte (@str.byteAt line clamped) then clamped
+      else if clamped > 0 && isIdentByte (@str.byteAt line (clamped - 1)) then clamped - 1
+      else (-1)
+    if startPos < 0 then None
+    else
+      let s0 = scanLeftIdent line startPos
+      let e0 = scanRightIdent line startPos n
+      let word = @str.slice line s0 e0
+      if s0 >= 2 && @str.byteAt line (s0 - 1) == 46 then (
+        let aEnd = s0 - 1
+        let aStart = scanLeftIdent line aEnd
+        if aStart > 0 && @str.byteAt line (aStart - 1) == 64 then
+          Some (@str.slice line aStart aEnd, word)
+        else
+          Some ("", word)
+      ) else
+        Some ("", word)
+
+fn lastPathSeg : String -> String
+fn lastPathSeg p =
+  let parts = @str.split p "/"
+  let n = @list.len parts
+  if n == 0 then p else @list.get parts (n - 1)
+
+fn fileImportMap : WorkspaceIndex -> Int -> Bool -> Map String Int
+fn fileImportMap idx pkgId isBbTest =
+  if pkgId < 0 || pkgId >= @list.len idx.checked.packages then @map.empty ()
+  else
+    let pkg = @list.get idx.checked.packages pkgId
+    let base = copyMutIntMap pkg.imports (@mutableMap.keys pkg.imports) 0 (@list.len (@mutableMap.keys pkg.imports)) (@map.empty ())
+    if isBbTest then @map.set base (lastPathSeg pkg.path) pkg.pkgId else base
+
+fn copyMutIntMap : MutableMap String Int -> List String -> Int -> Int -> Map String Int -> Map String Int
+fn copyMutIntMap m ks i n acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let v = @mutableMap.getOr m k (-1)
+    copyMutIntMap m ks (i + 1) n (@map.set acc k v)
+
+fn isBbTestFile : @pkg.PackageInfo -> String -> Bool
+fn isBbTestFile pkg normFile =
+  listContainsNorm pkg.bbtestFiles 0 (@list.len pkg.bbtestFiles) normFile
+
+fn listContainsNorm : List String -> Int -> Int -> String -> Bool
+fn listContainsNorm xs i n target =
+  if i >= n then false
+  else if normalizePath (@list.get xs i) == target then true
+  else listContainsNorm xs (i + 1) n target
+
+fn findSymInPkg : Array SymbolEntry -> Int -> Int -> Int -> String -> Option SymbolEntry
+fn findSymInPkg syms i n pkgId name =
+  if i >= n then None
+  else
+    let s = @array.get syms i
+    if s.pkgId == pkgId && s.name == name && s.kind != "wbtest" && s.kind != "bbtest" then Some s
+    else findSymInPkg syms (i + 1) n pkgId name
+
+fn findSymAnywhere : Array SymbolEntry -> Int -> Int -> String -> Bool -> Option SymbolEntry
+fn findSymAnywhere syms i n name includeStd =
+  if i >= n then None
+  else
+    let s = @array.get syms i
+    if (includeStd || not s.isStd) && s.name == name && s.kind != "wbtest" && s.kind != "bbtest" then Some s
+    else findSymAnywhere syms (i + 1) n name includeStd
+
+pub fn resolveSymbolByName : WorkspaceIndex -> String -> Result SymbolEntry String
+pub fn resolveSymbolByName idx rawQuery =
+  let q = @str.trim rawQuery
+  if @str.len q == 0 then
+    Err "symbol name cannot be empty"
+  else if @str.contains q "." then (
+    let parts = @str.split q "."
+    let symName = @list.get parts (@list.len parts - 1)
+    let prefixRaw = @str.slice q 0 (@str.len q - @str.len symName - 1)
+    let prefixClean = if @str.startsWith prefixRaw "@" then @str.slice prefixRaw 1 (@str.len prefixRaw) else prefixRaw
+    match findQualifiedSym idx.symbols 0 (@array.len idx.symbols) prefixClean symName with
+      | Some s -> Ok s
+      | None -> Err ("symbol `" ++ q ++ "` not found in workspace")
+  ) else
+    match findSymAnywhere idx.symbols 0 (@array.len idx.symbols) q false with
+      | Some s -> Ok s
+      | None ->
+        match findSymAnywhere idx.symbols 0 (@array.len idx.symbols) q true with
+          | Some s -> Ok s
+          | None -> Err ("symbol `" ++ q ++ "` not found in workspace")
+
+fn findQualifiedSym : Array SymbolEntry -> Int -> Int -> String -> String -> Option SymbolEntry
+fn findQualifiedSym syms i n pkgHint name =
+  if i >= n then None
+  else
+    let s = @array.get syms i
+    let pkgMatch = s.pkgPath == pkgHint || @str.endsWith s.pkgPath ("/" ++ pkgHint) || lastPathSeg s.pkgPath == pkgHint
+    if pkgMatch && s.name == name && s.kind != "wbtest" && s.kind != "bbtest" then Some s
+    else findQualifiedSym syms (i + 1) n pkgHint name
+
+pub fn resolveSymbolAtLoc : WorkspaceIndex -> LocSpec -> Result SymbolEntry String
+pub fn resolveSymbolAtLoc idx loc =
+  match findFileKeyInIndex idx loc.path with
+    | None -> Err ("file not found in workspace: `" ++ loc.path ++ "`")
+    | Some fileKey ->
+      let text = @map.getOr idx.fileContents fileKey ""
+      let pkgId = @map.getOr idx.fileToPkg fileKey (-1)
+      let isBb =
+        if pkgId >= 0 && pkgId < @list.len idx.graph.packages then
+          isBbTestFile (@list.get idx.graph.packages pkgId) fileKey
+        else false
+      match extractWordAt1 text loc.line loc.col with
+        | None -> Err ("no symbol found at " ++ formatLoc loc)
+        | Some pair ->
+          let (alias, name) = pair
+          let targetPkgId =
+            if @str.len alias > 0 then
+              let impMap = fileImportMap idx pkgId isBb
+              @map.getOr impMap alias (-1)
+            else pkgId
+          if targetPkgId >= 0 then
+            match findSymInPkg idx.symbols 0 (@array.len idx.symbols) targetPkgId name with
+              | Some s -> Ok s
+              | None ->
+                if @str.len alias == 0 then
+                  match findSymAnywhere idx.symbols 0 (@array.len idx.symbols) name false with
+                    | Some s -> Ok s
+                    | None -> Err ("symbol `" ++ name ++ "` at " ++ formatLoc loc ++ " is not a top-level declaration")
+                else
+                  Err ("symbol `@" ++ alias ++ "." ++ name ++ "` at " ++ formatLoc loc ++ " not found")
+          else
+            Err ("unknown package alias `@" ++ alias ++ "` at " ++ formatLoc loc)
+
+-- ---- Lexer-accurate cross-package reference lookup ----
+
+fn tokIdentName : @syn.TokKind -> String
+fn tokIdentName k =
+  match k with
+    | @syn.TLower s -> s
+    | @syn.TUpper s -> s
+    | _ -> ""
+
+fn isDefIntroTok : @syn.TokKind -> Bool
+fn isDefIntroTok k =
+  match k with
+    | @syn.TKwFn -> true
+    | @syn.TKwType -> true
+    | @syn.TKwRecord -> true
+    | @syn.TKwError -> true
+    | @syn.TKwCap -> true
+    | @syn.TKwLayer -> true
+    | @syn.TKwFlow -> true
+    | _ -> false
+
+fn isDotTok : @syn.TokKind -> Bool
+fn isDotTok k =
+  match k with
+    | @syn.TDot -> true
+    | _ -> false
+
+fn isFieldKeyCtx : @syn.TokKind -> @syn.TokKind -> Bool
+fn isFieldKeyCtx prevK nextK =
+  let prevOk =
+    match prevK with
+      | @syn.TLBrace -> true
+      | @syn.TComma -> true
+      | _ -> false
+  let nextOk =
+    match nextK with
+      | @syn.TEq -> true
+      | _ -> false
+  prevOk && nextOk
+
+fn atAliasName : @syn.TokKind -> String
+fn atAliasName k =
+  match k with
+    | @syn.TAt a -> a
+    | _ -> ""
+
+fn scanTokensForRefs :
+  @typ.CheckedPkg -> String -> String -> Map String Int -> SymbolEntry -> Bool ->
+  List @syn.Token -> Int -> Int -> Map String RefSite -> Map String RefSite
+fn scanTokensForRefs filePkg normFile text impMap target isBbTest toks i n acc =
+  if i >= n then acc
+  else
+    let tok = @list.get toks i
+    let nm = tokIdentName tok.kind
+    if nm != target.name then
+      scanTokensForRefs filePkg normFile text impMap target isBbTest toks (i + 1) n acc
+    else
+      let prevK = if i >= 1 then (@list.get toks (i - 1)).kind else @syn.TEof
+      let prev2K = if i >= 2 then (@list.get toks (i - 2)).kind else @syn.TEof
+      let nextK = if i + 1 < n then (@list.get toks (i + 1)).kind else @syn.TEof
+      let lineText = getLineAt1 text tok.span.line
+      if isDotTok prevK then (
+        let alias = atAliasName prev2K
+        if @str.len alias > 0 then
+          let resolvedPid = @map.getOr impMap alias (-1)
+          if resolvedPid == target.pkgId then
+            let r = RefSite {
+              pkgPath = filePkg.path, file = normFile,
+              line = tok.span.line, col = tok.span.col, endCol = tok.span.col + @str.len nm,
+              lineText = lineText, isDefinition = false, isQualified = true
+            }
+            scanTokensForRefs filePkg normFile text impMap target isBbTest toks (i + 1) n (@map.set acc (refSortKey r) r)
+          else
+            scanTokensForRefs filePkg normFile text impMap target isBbTest toks (i + 1) n acc
+        else
+          scanTokensForRefs filePkg normFile text impMap target isBbTest toks (i + 1) n acc
+      ) else if filePkg.pkgId == target.pkgId && not isBbTest && not (isFieldKeyCtx prevK nextK) then (
+        let isDef = isDefIntroTok prevK
+        let r = RefSite {
+          pkgPath = filePkg.path, file = normFile,
+          line = tok.span.line, col = tok.span.col, endCol = tok.span.col + @str.len nm,
+          lineText = lineText, isDefinition = isDef, isQualified = false
+        }
+        scanTokensForRefs filePkg normFile text impMap target isBbTest toks (i + 1) n (@map.set acc (refSortKey r) r)
+      ) else
+        scanTokensForRefs filePkg normFile text impMap target isBbTest toks (i + 1) n acc
+
+fn scanFileListForRefs :
+  WorkspaceIndex -> @typ.CheckedPkg -> List String -> Int -> Int -> Bool ->
+  SymbolEntry -> Map String RefSite -> Map String RefSite ! [IoError]
+fn scanFileListForRefs idx filePkg files i n isBbTest target acc =
+  if i >= n then acc
+  else
+    let normFile = normalizePath (@list.get files i)
+    let text = @map.getOr idx.fileContents normFile ""
+    if @str.len text == 0 then
+      scanFileListForRefs idx filePkg files (i + 1) n isBbTest target acc
+    else
+      let toks = @syn.lexSourceWithFile normFile text
+      let impMap = fileImportMap idx filePkg.pkgId isBbTest
+      let nextAcc = scanTokensForRefs filePkg normFile text impMap target isBbTest toks 0 (@list.len toks) acc
+      scanFileListForRefs idx filePkg files (i + 1) n isBbTest target nextAcc
+
+fn scanAllPkgsForRefs :
+  WorkspaceIndex -> List @pkg.PackageInfo -> Int -> Int ->
+  SymbolEntry -> Map String RefSite -> Map String RefSite ! [IoError]
+fn scanAllPkgsForRefs idx pkgs i n target acc =
+  if i >= n then acc
+  else
+    let p = @list.get pkgs i
+    if p.isStd then
+      scanAllPkgsForRefs idx pkgs (i + 1) n target acc
+    else
+      let cp = @list.get idx.checked.packages p.pkgId
+      let acc1 = scanFileListForRefs idx cp p.sourceFiles 0 (@list.len p.sourceFiles) false target acc
+      let acc2 = scanFileListForRefs idx cp p.wbtestFiles 0 (@list.len p.wbtestFiles) false target acc1
+      let acc3 = scanFileListForRefs idx cp p.bbtestFiles 0 (@list.len p.bbtestFiles) true target acc2
+      scanAllPkgsForRefs idx pkgs (i + 1) n target acc3
+
+fn refMapToArray : Map String RefSite -> List String -> Int -> Int -> Array RefSite -> Array RefSite
+fn refMapToArray m ks i n acc =
+  if i >= n then acc
+  else
+    let dummy = RefSite { pkgPath = "", file = "", line = 1, col = 1, endCol = 1, lineText = "", isDefinition = false, isQualified = false }
+    let r = @map.getOr m (@list.get ks i) dummy
+    refMapToArray m ks (i + 1) n (@array.push acc r)
+
+pub fn findSymbolRefs : WorkspaceIndex -> SymbolEntry -> Array RefSite ! [IoError]
+pub fn findSymbolRefs idx target =
+  let refMap = scanAllPkgsForRefs idx idx.graph.packages 0 (@list.len idx.graph.packages) target (@map.empty ())
+  let ks = @map.keys refMap
+  refMapToArray refMap ks 0 (@list.len ks) (@array.empty ())
