@@ -1,0 +1,1037 @@
+-- Bounds-checked Endian binary codec (Reader / Writer / MutableWriter) for @binary
+-- Supports Array Int, MutableBuffer, zero-copy Slab Int (1 byte/slot or 8 bytes/word LE), and String.
+
+pub(all) type Endian =
+  | BigEndian
+  | LittleEndian
+
+pub(all) type BinaryErrorKind =
+  | UnexpectedEof
+  | InvalidOffset
+  | VarintOverflow
+  | InvalidLength
+  | OutOfBounds
+  | InvalidHex
+
+pub error BinaryError {
+  kind : BinaryErrorKind,
+  offset : Int,
+  needed : Int,
+  available : Int,
+  message : String
+}
+
+pub(all) type ByteSource =
+  | BytesArray (Array Int)
+  | BytesBuffer MutableBuffer
+  | BytesSlab (Slab Int)
+  | BytesSlabPacked (Slab Int) Int
+  | BytesString String
+
+pub(all) record Reader {
+  source : ByteSource,
+  pos : Int,
+  limit : Int
+}
+
+pub(all) record Writer {
+  bytes : Array Int
+}
+
+pub(all) record MutableWriter {
+  buf : MutableBuffer
+}
+
+fn makeErr : BinaryErrorKind -> Int -> Int -> Int -> String -> BinaryError
+fn makeErr kind offset needed available message =
+  BinaryError {
+    kind = kind,
+    offset = offset,
+    needed = needed,
+    available = available,
+    message = message
+  }
+
+pub fn binaryErrorKind : BinaryError -> BinaryErrorKind
+pub fn binaryErrorKind err =
+  (raise err)
+    |> catch
+      | BinaryError { kind, offset = _, needed = _, available = _, message = _ } -> kind
+
+pub fn binaryErrorMessage : BinaryError -> String
+pub fn binaryErrorMessage err =
+  (raise err)
+    |> catch
+      | BinaryError { kind = _, offset = _, needed = _, available = _, message } -> message
+
+pub fn orRaise : Result a BinaryError -> a ! [BinaryError]
+pub fn orRaise res =
+  match res with
+    | Ok v -> v
+    | Err e -> raise e
+
+pub fn readU8Effect : Reader -> (Int, Reader) ! [BinaryError]
+pub fn readU8Effect r = orRaise (readU8 r)
+
+pub fn readU16Effect : Reader -> Endian -> (Int, Reader) ! [BinaryError]
+pub fn readU16Effect r endian = orRaise (readU16 r endian)
+
+pub fn readU32Effect : Reader -> Endian -> (Int, Reader) ! [BinaryError]
+pub fn readU32Effect r endian = orRaise (readU32 r endian)
+
+pub fn readU64Effect : Reader -> Endian -> (Int, Reader) ! [BinaryError]
+pub fn readU64Effect r endian = orRaise (readU64 r endian)
+
+pub fn readF32Effect : Reader -> Endian -> (Int, Reader) ! [BinaryError]
+pub fn readF32Effect r endian = orRaise (readF32 r endian)
+
+pub fn readF64Effect : Reader -> Endian -> (Int, Reader) ! [BinaryError]
+pub fn readF64Effect r endian = orRaise (readF64 r endian)
+
+pub fn readUleb128Effect : Reader -> (Int, Reader) ! [BinaryError]
+pub fn readUleb128Effect r = orRaise (readUleb128 r)
+
+pub fn readSleb128Effect : Reader -> (Int, Reader) ! [BinaryError]
+pub fn readSleb128Effect r = orRaise (readSleb128 r)
+
+pub fn readBytesEffect : Reader -> Int -> (Array Int, Reader) ! [BinaryError]
+pub fn readBytesEffect r count = orRaise (readBytes r count)
+
+pub fn readStringEffect : Reader -> Int -> (String, Reader) ! [BinaryError]
+pub fn readStringEffect r count = orRaise (readString r count)
+
+pub fn readLengthPrefixedBytesEffect : Reader -> (Array Int, Reader) ! [BinaryError]
+pub fn readLengthPrefixedBytesEffect r = orRaise (readLengthPrefixedBytes r)
+
+pub fn readLengthPrefixedStringEffect : Reader -> (String, Reader) ! [BinaryError]
+pub fn readLengthPrefixedStringEffect r = orRaise (readLengthPrefixedString r)
+
+pub fn bytesFromHexEffect : String -> Array Int ! [BinaryError]
+pub fn bytesFromHexEffect s = orRaise (bytesFromHex s)
+
+fn clearMutableWriter : MutableWriter -> Unit
+fn clearMutableWriter w = @mutableBuffer.clear w.buf
+
+pub fn withScopedWriter : Int -> (MutableWriter -> a) -> a
+pub fn withScopedWriter cap use =
+  @scope.acquireRelease
+    (\() -> mutableWriterWithCapacity cap)
+    (\w -> clearMutableWriter w)
+    use
+
+fn sourceRawLen : ByteSource -> Int
+fn sourceRawLen src =
+  match src with
+    | BytesArray arr -> @array.len arr
+    | BytesBuffer buf -> @mutableBuffer.len buf
+    | BytesSlab sl -> @slab.len sl
+    | BytesSlabPacked sl byteLen ->
+      let maxBytes = @slab.len sl * 8
+      if byteLen < 0 then 0
+      else if byteLen > maxBytes then maxBytes
+      else byteLen
+    | BytesString s -> @str.len s
+
+fn getByteLEWord : Int -> Int -> Int
+fn getByteLEWord word idx =
+  let (h, l) = toLimbs64 word
+  if idx < 4 then
+    (l / pow2 (idx * 8)) % 256
+  else
+    (h / pow2 ((idx - 4) * 8)) % 256
+
+fn setByteLEWord : Int -> Int -> Int -> Int
+fn setByteLEWord word idx byteVal =
+  let b = normU8 byteVal
+  let old = getByteLEWord word idx
+  let (h, l) = toLimbs64 word
+  if idx < 4 then
+    let scale = pow2 (idx * 8)
+    fromLimbs64 h (l + (b - old) * scale)
+  else
+    let scale = pow2 ((idx - 4) * 8)
+    fromLimbs64 (h + (b - old) * scale) l
+
+pub fn sourceByteAt : ByteSource -> Int -> Int
+pub fn sourceByteAt src idx =
+  match src with
+    | BytesArray arr -> normU8 (@array.get arr idx)
+    | BytesBuffer buf -> normU8 (@mutableBuffer.byteAt buf idx)
+    | BytesSlab sl -> normU8 (@slab.get sl idx)
+    | BytesSlabPacked sl _ -> getByteLEWord (@slab.get sl (idx / 8)) (idx % 8)
+    | BytesString s -> normU8 (@str.byteAt s idx)
+
+-- ---- Reader Constructors & Cursor Operations ----
+
+pub fn readerFromArray : Array Int -> Reader
+pub fn readerFromArray arr =
+  Reader { source = BytesArray arr, pos = 0, limit = @array.len arr }
+
+pub fn readerFromBuffer : MutableBuffer -> Reader
+pub fn readerFromBuffer buf =
+  Reader { source = BytesBuffer buf, pos = 0, limit = @mutableBuffer.len buf }
+
+pub fn readerFromSlab : Slab Int -> Reader
+pub fn readerFromSlab sl =
+  Reader { source = BytesSlab sl, pos = 0, limit = @slab.len sl }
+
+pub fn readerFromSlabPacked : Slab Int -> Int -> Reader
+pub fn readerFromSlabPacked sl byteLen =
+  let maxBytes = @slab.len sl * 8
+  let lim =
+    if byteLen < 0 then 0
+    else if byteLen > maxBytes then maxBytes
+    else byteLen
+  Reader { source = BytesSlabPacked sl lim, pos = 0, limit = lim }
+
+pub fn readerFromString : String -> Reader
+pub fn readerFromString s =
+  Reader { source = BytesString s, pos = 0, limit = @str.len s }
+
+pub fn readerPos : Reader -> Int
+pub fn readerPos r = r.pos
+
+pub fn readerLen : Reader -> Int
+pub fn readerLen r = r.limit
+
+pub fn readerRemaining : Reader -> Int
+pub fn readerRemaining r =
+  if r.pos >= r.limit then 0 else r.limit - r.pos
+
+pub fn readerIsEof : Reader -> Bool
+pub fn readerIsEof r = r.pos >= r.limit
+
+fn checkNeed : Reader -> Int -> Result Unit BinaryError
+fn checkNeed r n =
+  if n < 0 then
+    Err (makeErr InvalidLength r.pos n (readerRemaining r) "negative read length")
+  else
+    let rem = readerRemaining r
+    if r.pos < 0 || r.pos > r.limit then
+      Err (makeErr InvalidOffset r.pos n rem "reader offset out of range")
+    else if n > rem then
+      Err (makeErr UnexpectedEof r.pos n rem "unexpected EOF")
+    else
+      Ok ()
+
+pub fn readerSkip : Reader -> Int -> Result Reader BinaryError
+pub fn readerSkip r count =
+  match checkNeed r count with
+    | Err e -> Err e
+    | Ok () -> Ok (Reader { source = r.source, pos = r.pos + count, limit = r.limit })
+
+pub fn readerSeek : Reader -> Int -> Result Reader BinaryError
+pub fn readerSeek r newPos =
+  if newPos < 0 || newPos > r.limit then
+    Err (makeErr InvalidOffset newPos 0 r.limit "seek offset out of bounds")
+  else
+    Ok (Reader { source = r.source, pos = newPos, limit = r.limit })
+
+fn copySourceToMutArr : ByteSource -> Int -> Int -> MutableArray Int -> Unit
+fn copySourceToMutArr src i endPos out =
+  if i >= endPos then ()
+  else
+    let _ = @mutableArray.push out (sourceByteAt src i)
+    copySourceToMutArr src (i + 1) endPos out
+
+fn copySourceToMutBuf : ByteSource -> Int -> Int -> MutableBuffer -> Unit
+fn copySourceToMutBuf src i endPos out =
+  if i >= endPos then ()
+  else
+    let _ = @mutableBuffer.pushByte out (sourceByteAt src i)
+    copySourceToMutBuf src (i + 1) endPos out
+
+pub fn readerSlice : Reader -> Int -> Result (Array Int, Reader) BinaryError
+pub fn readerSlice r count =
+  match checkNeed r count with
+    | Err e -> Err e
+    | Ok () ->
+      let out = @mutableArray.withCapacity count
+      let _ = copySourceToMutArr r.source r.pos (r.pos + count) out
+      let nextR = Reader { source = r.source, pos = r.pos + count, limit = r.limit }
+      Ok (@mutableArray.toArray out, nextR)
+
+pub fn readBytes : Reader -> Int -> Result (Array Int, Reader) BinaryError
+pub fn readBytes r count = readerSlice r count
+
+pub fn readString : Reader -> Int -> Result (String, Reader) BinaryError
+pub fn readString r count =
+  match checkNeed r count with
+    | Err e -> Err e
+    | Ok () ->
+      let nextR = Reader { source = r.source, pos = r.pos + count, limit = r.limit }
+      match r.source with
+        | BytesString s -> Ok (@str.slice s r.pos (r.pos + count), nextR)
+        | BytesBuffer buf -> Ok (@mutableBuffer.slice buf r.pos (r.pos + count), nextR)
+        | _ ->
+          let buf = @mutableBuffer.withCapacity count
+          let _ = copySourceToMutBuf r.source r.pos (r.pos + count) buf
+          Ok (@mutableBuffer.toString buf, nextR)
+
+-- ---- Integer & Float Readers ----
+
+pub fn readU8 : Reader -> Result (Int, Reader) BinaryError
+pub fn readU8 r =
+  match checkNeed r 1 with
+    | Err e -> Err e
+    | Ok () ->
+      let v = sourceByteAt r.source r.pos
+      Ok (v, Reader { source = r.source, pos = r.pos + 1, limit = r.limit })
+
+pub fn readI8 : Reader -> Result (Int, Reader) BinaryError
+pub fn readI8 r =
+  match readU8 r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (v, r2) = pair
+      Ok (normI8 v, r2)
+
+pub fn readU16BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readU16BE r =
+  match checkNeed r 2 with
+    | Err e -> Err e
+    | Ok () ->
+      let b0 = sourceByteAt r.source r.pos
+      let b1 = sourceByteAt r.source (r.pos + 1)
+      Ok (b0 * 256 + b1, Reader { source = r.source, pos = r.pos + 2, limit = r.limit })
+
+pub fn readU16LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readU16LE r =
+  match checkNeed r 2 with
+    | Err e -> Err e
+    | Ok () ->
+      let b0 = sourceByteAt r.source r.pos
+      let b1 = sourceByteAt r.source (r.pos + 1)
+      Ok (b0 + b1 * 256, Reader { source = r.source, pos = r.pos + 2, limit = r.limit })
+
+pub fn readU16 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readU16 r endian =
+  match endian with
+    | BigEndian -> readU16BE r
+    | LittleEndian -> readU16LE r
+
+pub fn readI16BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readI16BE r =
+  match readU16BE r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (v, r2) = pair
+      Ok (normI16 v, r2)
+
+pub fn readI16LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readI16LE r =
+  match readU16LE r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (v, r2) = pair
+      Ok (normI16 v, r2)
+
+pub fn readI16 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readI16 r endian =
+  match endian with
+    | BigEndian -> readI16BE r
+    | LittleEndian -> readI16LE r
+
+pub fn readU32BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readU32BE r =
+  match checkNeed r 4 with
+    | Err e -> Err e
+    | Ok () ->
+      let p = r.pos
+      let b0 = sourceByteAt r.source p
+      let b1 = sourceByteAt r.source (p + 1)
+      let b2 = sourceByteAt r.source (p + 2)
+      let b3 = sourceByteAt r.source (p + 3)
+      let v = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+      Ok (v, Reader { source = r.source, pos = p + 4, limit = r.limit })
+
+pub fn readU32LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readU32LE r =
+  match checkNeed r 4 with
+    | Err e -> Err e
+    | Ok () ->
+      let p = r.pos
+      let b0 = sourceByteAt r.source p
+      let b1 = sourceByteAt r.source (p + 1)
+      let b2 = sourceByteAt r.source (p + 2)
+      let b3 = sourceByteAt r.source (p + 3)
+      let v = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+      Ok (v, Reader { source = r.source, pos = p + 4, limit = r.limit })
+
+pub fn readU32 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readU32 r endian =
+  match endian with
+    | BigEndian -> readU32BE r
+    | LittleEndian -> readU32LE r
+
+pub fn readI32BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readI32BE r =
+  match readU32BE r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (v, r2) = pair
+      Ok (normI32 v, r2)
+
+pub fn readI32LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readI32LE r =
+  match readU32LE r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (v, r2) = pair
+      Ok (normI32 v, r2)
+
+pub fn readI32 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readI32 r endian =
+  match endian with
+    | BigEndian -> readI32BE r
+    | LittleEndian -> readI32LE r
+
+pub fn readU64BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readU64BE r =
+  match checkNeed r 8 with
+    | Err e -> Err e
+    | Ok () ->
+      match readU32BE r with
+        | Err e -> Err e
+        | Ok p1 ->
+          let (hi, r1) = p1
+          match readU32BE r1 with
+            | Err e -> Err e
+            | Ok p2 ->
+              let (lo, r2) = p2
+              Ok (fromLimbs64 hi lo, r2)
+
+pub fn readU64LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readU64LE r =
+  match checkNeed r 8 with
+    | Err e -> Err e
+    | Ok () ->
+      match readU32LE r with
+        | Err e -> Err e
+        | Ok p1 ->
+          let (lo, r1) = p1
+          match readU32LE r1 with
+            | Err e -> Err e
+            | Ok p2 ->
+              let (hi, r2) = p2
+              Ok (fromLimbs64 hi lo, r2)
+
+pub fn readU64 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readU64 r endian =
+  match endian with
+    | BigEndian -> readU64BE r
+    | LittleEndian -> readU64LE r
+
+pub fn readI64BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readI64BE r = readU64BE r
+
+pub fn readI64LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readI64LE r = readU64LE r
+
+pub fn readI64 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readI64 r endian = readU64 r endian
+
+pub fn readF32BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readF32BE r = readU32BE r
+
+pub fn readF32LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readF32LE r = readU32LE r
+
+pub fn readF32 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readF32 r endian = readU32 r endian
+
+pub fn readF64BE : Reader -> Result (Int, Reader) BinaryError
+pub fn readF64BE r = readU64BE r
+
+pub fn readF64LE : Reader -> Result (Int, Reader) BinaryError
+pub fn readF64LE r = readU64LE r
+
+pub fn readF64 : Reader -> Endian -> Result (Int, Reader) BinaryError
+pub fn readF64 r endian = readU64 r endian
+
+-- ---- LEB128 Varint Readers ----
+
+fn readUlebLoop : Reader -> Int -> Int -> Int -> Int -> Result (Int, Reader) BinaryError
+fn readUlebLoop r startPos shift accHi accLo =
+  match readU8 r with
+    | Err _ ->
+      Err (makeErr UnexpectedEof startPos (r.pos - startPos + 1) (r.limit - startPos) "truncated ULEB128")
+    | Ok pair ->
+      let (b, rNext) = pair
+      if shift == 63 then
+        if b > 1 then
+          Err (makeErr VarintOverflow startPos 10 (r.limit - startPos) "ULEB128 overflows 64-bit integer")
+        else
+          let (nh, nl) = u64OrLimbs accHi accLo (if b == 1 then 2147483648 else 0) 0
+          Ok (fromLimbs64 nh nl, rNext)
+      else
+        let low7 = u32And b 127
+        let (th, tl) = u64ShlLimbs 0 low7 shift
+        let (nh, nl) = u64OrLimbs accHi accLo th tl
+        if b < 128 then
+          Ok (fromLimbs64 nh nl, rNext)
+        else
+          readUlebLoop rNext startPos (shift + 7) nh nl
+
+pub fn readUleb128 : Reader -> Result (Int, Reader) BinaryError
+pub fn readUleb128 r =
+  if r.pos < 0 || r.pos > r.limit then
+    Err (makeErr InvalidOffset r.pos 1 (readerRemaining r) "reader offset out of range")
+  else
+    readUlebLoop r r.pos 0 0 0
+
+fn readSlebLoop : Reader -> Int -> Int -> Int -> Int -> Result (Int, Reader) BinaryError
+fn readSlebLoop r startPos shift accHi accLo =
+  match readU8 r with
+    | Err _ ->
+      Err (makeErr UnexpectedEof startPos (r.pos - startPos + 1) (r.limit - startPos) "truncated SLEB128")
+    | Ok pair ->
+      let (b, rNext) = pair
+      if shift == 63 then
+        if b != 0 && b != 127 then
+          Err (makeErr VarintOverflow startPos 10 (r.limit - startPos) "SLEB128 overflows 64-bit integer")
+        else
+          let (nh, nl) = u64OrLimbs accHi accLo (if b == 127 then 2147483648 else 0) 0
+          Ok (fromLimbs64 nh nl, rNext)
+      else
+        let low7 = u32And b 127
+        let (th, tl) = u64ShlLimbs 0 low7 shift
+        let (nh, nl) = u64OrLimbs accHi accLo th tl
+        if b < 128 then
+          let (fh, fl) =
+            if u32And b 64 != 0 then
+              let (mh, ml) = u64ShlLimbs 4294967295 4294967295 (shift + 7)
+              u64OrLimbs nh nl mh ml
+            else
+              (nh, nl)
+          Ok (fromLimbs64 fh fl, rNext)
+        else
+          readSlebLoop rNext startPos (shift + 7) nh nl
+
+pub fn readSleb128 : Reader -> Result (Int, Reader) BinaryError
+pub fn readSleb128 r =
+  if r.pos < 0 || r.pos > r.limit then
+    Err (makeErr InvalidOffset r.pos 1 (readerRemaining r) "reader offset out of range")
+  else
+    readSlebLoop r r.pos 0 0 0
+
+pub fn readLengthPrefixedBytes : Reader -> Result (Array Int, Reader) BinaryError
+pub fn readLengthPrefixedBytes r =
+  match readUleb128 r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (len, r1) = pair
+      if len < 0 then
+        Err (makeErr InvalidLength r.pos len (readerRemaining r1) "negative length prefix")
+      else
+        readBytes r1 len
+
+pub fn readLengthPrefixedString : Reader -> Result (String, Reader) BinaryError
+pub fn readLengthPrefixedString r =
+  match readUleb128 r with
+    | Err e -> Err e
+    | Ok pair ->
+      let (len, r1) = pair
+      if len < 0 then
+        Err (makeErr InvalidLength r.pos len (readerRemaining r1) "negative length prefix")
+      else
+        readString r1 len
+
+-- ---- Byte / Container / Hex Conversions ----
+
+fn copyStrToMutArr : String -> Int -> Int -> MutableArray Int -> Unit
+fn copyStrToMutArr s i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (normU8 (@str.byteAt s i))
+    copyStrToMutArr s (i + 1) n out
+
+pub fn bytesFromString : String -> Array Int
+pub fn bytesFromString s =
+  let n = @str.len s
+  let out = @mutableArray.withCapacity n
+  let _ = copyStrToMutArr s 0 n out
+  @mutableArray.toArray out
+
+fn copyArrToMutBuf : Array Int -> Int -> Int -> MutableBuffer -> Unit
+fn copyArrToMutBuf arr i n buf =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (normU8 (@array.get arr i))
+    copyArrToMutBuf arr (i + 1) n buf
+
+pub fn bytesToBuffer : Array Int -> MutableBuffer
+pub fn bytesToBuffer arr =
+  let n = @array.len arr
+  let buf = @mutableBuffer.withCapacity n
+  let _ = copyArrToMutBuf arr 0 n buf
+  buf
+
+pub fn bytesToString : Array Int -> String
+pub fn bytesToString arr =
+  @mutableBuffer.toString (bytesToBuffer arr)
+
+fn copyBufToMutArr : MutableBuffer -> Int -> Int -> MutableArray Int -> Unit
+fn copyBufToMutArr buf i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (normU8 (@mutableBuffer.byteAt buf i))
+    copyBufToMutArr buf (i + 1) n out
+
+pub fn bytesFromBuffer : MutableBuffer -> Array Int
+pub fn bytesFromBuffer buf =
+  let n = @mutableBuffer.len buf
+  let out = @mutableArray.withCapacity n
+  let _ = copyBufToMutArr buf 0 n out
+  @mutableArray.toArray out
+
+fn copySlabToMutArr : Slab Int -> Int -> Int -> MutableArray Int -> Unit
+fn copySlabToMutArr sl i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (normU8 (@slab.get sl i))
+    copySlabToMutArr sl (i + 1) n out
+
+pub fn bytesFromSlab : Slab Int -> Array Int
+pub fn bytesFromSlab sl =
+  let n = @slab.len sl
+  let out = @mutableArray.withCapacity n
+  let _ = copySlabToMutArr sl 0 n out
+  @mutableArray.toArray out
+
+fn copyArrNormToList : Array Int -> Int -> Int -> MutableArray Int -> List Int
+fn copyArrNormToList arr i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (normU8 (@array.get arr i))
+    copyArrNormToList arr (i + 1) n out
+
+pub fn bytesToSlab : Array Int -> Slab Int
+pub fn bytesToSlab arr =
+  let norm = copyArrNormToList arr 0 (@array.len arr) (@mutableArray.withCapacity (@array.len arr))
+  @slab.fromList norm
+
+fn copyPackedSlabToMutArr : Slab Int -> Int -> Int -> MutableArray Int -> Unit
+fn copyPackedSlabToMutArr sl i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (getByteLEWord (@slab.get sl (i / 8)) (i % 8))
+    copyPackedSlabToMutArr sl (i + 1) n out
+
+pub fn bytesFromSlabPacked : Slab Int -> Int -> Array Int
+pub fn bytesFromSlabPacked sl byteLen =
+  let maxBytes = @slab.len sl * 8
+  let n =
+    if byteLen < 0 then 0
+    else if byteLen > maxBytes then maxBytes
+    else byteLen
+  let out = @mutableArray.withCapacity n
+  let _ = copyPackedSlabToMutArr sl 0 n out
+  @mutableArray.toArray out
+
+fn packWordLoop : Array Int -> Int -> Int -> Int -> Int -> Int
+fn packWordLoop arr base n j word =
+  if j >= 8 || base + j >= n then word
+  else
+    let b = normU8 (@array.get arr (base + j))
+    packWordLoop arr base n (j + 1) (setByteLEWord word j b)
+
+fn packArrWords : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn packArrWords arr w n words =
+  let base = w * 8
+  if base >= n then ()
+  else
+    let _ = @mutableArray.push words (packWordLoop arr base n 0 0)
+    packArrWords arr (w + 1) n words
+
+pub fn bytesToSlabPacked : Array Int -> Slab Int
+pub fn bytesToSlabPacked arr =
+  let n = @array.len arr
+  let wordCount = (n + 7) / 8
+  let words = @mutableArray.withCapacity wordCount
+  let _ = packArrWords arr 0 n words
+  @slab.fromList (@mutableArray.toList words)
+
+fn hexCharLower : Int -> Int
+fn hexCharLower d =
+  if d < 10 then 48 + d else 87 + d
+
+fn hexVal : Int -> Int
+fn hexVal c =
+  if c >= 48 && c <= 57 then c - 48
+  else if c >= 97 && c <= 102 then c - 87
+  else if c >= 65 && c <= 70 then c - 55
+  else -1
+
+fn bytesToHexLoop : Array Int -> Int -> Int -> MutableBuffer -> Unit
+fn bytesToHexLoop arr i n buf =
+  if i >= n then ()
+  else
+    let b = normU8 (@array.get arr i)
+    let _ = @mutableBuffer.pushByte buf (hexCharLower (b / 16))
+    let _ = @mutableBuffer.pushByte buf (hexCharLower (b % 16))
+    bytesToHexLoop arr (i + 1) n buf
+
+pub fn bytesToHex : Array Int -> String
+pub fn bytesToHex arr =
+  let n = @array.len arr
+  let buf = @mutableBuffer.withCapacity (n * 2)
+  let _ = bytesToHexLoop arr 0 n buf
+  @mutableBuffer.toString buf
+
+fn bytesFromHexLoop : String -> Int -> Int -> MutableArray Int -> Result (Array Int) BinaryError
+fn bytesFromHexLoop s i n out =
+  if i >= n then Ok (@mutableArray.toArray out)
+  else
+    let hi = hexVal (@str.byteAt s i)
+    let lo = hexVal (@str.byteAt s (i + 1))
+    if hi < 0 || lo < 0 then
+      Err (makeErr InvalidHex i 2 (n - i) "invalid hex digit")
+    else
+      let _ = @mutableArray.push out (hi * 16 + lo)
+      bytesFromHexLoop s (i + 2) n out
+
+pub fn bytesFromHex : String -> Result (Array Int) BinaryError
+pub fn bytesFromHex s =
+  let n = @str.len s
+  if n % 2 != 0 then
+    Err (makeErr InvalidHex n 2 1 "hex string must have even length")
+  else
+    let out = @mutableArray.withCapacity (n / 2)
+    bytesFromHexLoop s 0 n out
+
+-- ---- Immutable COW Writer (Array Int) ----
+
+pub fn writerNew : Unit -> Writer
+pub fn writerNew () = Writer { bytes = @array.empty () }
+
+pub fn writerLen : Writer -> Int
+pub fn writerLen w = @array.len w.bytes
+
+pub fn writerToArray : Writer -> Array Int
+pub fn writerToArray w = w.bytes
+
+pub fn writerToBuffer : Writer -> MutableBuffer
+pub fn writerToBuffer w = bytesToBuffer w.bytes
+
+pub fn writerToSlab : Writer -> Slab Int
+pub fn writerToSlab w = bytesToSlab w.bytes
+
+pub fn writerToSlabPacked : Writer -> Slab Int
+pub fn writerToSlabPacked w = bytesToSlabPacked w.bytes
+
+pub fn writerToString : Writer -> String
+pub fn writerToString w = bytesToString w.bytes
+
+pub fn writeU8 : Writer -> Int -> Writer
+pub fn writeU8 w v = Writer { bytes = @array.push w.bytes (normU8 v) }
+
+pub fn writeI8 : Writer -> Int -> Writer
+pub fn writeI8 w v = writeU8 w v
+
+pub fn writeU16BE : Writer -> Int -> Writer
+pub fn writeU16BE w v =
+  let u = normU16 v
+  let b1 = @array.push w.bytes (u / 256)
+  Writer { bytes = @array.push b1 (u % 256) }
+
+pub fn writeU16LE : Writer -> Int -> Writer
+pub fn writeU16LE w v =
+  let u = normU16 v
+  let b1 = @array.push w.bytes (u % 256)
+  Writer { bytes = @array.push b1 (u / 256) }
+
+pub fn writeU16 : Writer -> Int -> Endian -> Writer
+pub fn writeU16 w v endian =
+  match endian with
+    | BigEndian -> writeU16BE w v
+    | LittleEndian -> writeU16LE w v
+
+pub fn writeI16BE : Writer -> Int -> Writer
+pub fn writeI16BE w v = writeU16BE w v
+
+pub fn writeI16LE : Writer -> Int -> Writer
+pub fn writeI16LE w v = writeU16LE w v
+
+pub fn writeI16 : Writer -> Int -> Endian -> Writer
+pub fn writeI16 w v endian = writeU16 w v endian
+
+pub fn writeU32BE : Writer -> Int -> Writer
+pub fn writeU32BE w v =
+  let u = normU32 v
+  let b1 = @array.push w.bytes ((u / 16777216) % 256)
+  let b2 = @array.push b1 ((u / 65536) % 256)
+  let b3 = @array.push b2 ((u / 256) % 256)
+  Writer { bytes = @array.push b3 (u % 256) }
+
+pub fn writeU32LE : Writer -> Int -> Writer
+pub fn writeU32LE w v =
+  let u = normU32 v
+  let b1 = @array.push w.bytes (u % 256)
+  let b2 = @array.push b1 ((u / 256) % 256)
+  let b3 = @array.push b2 ((u / 65536) % 256)
+  Writer { bytes = @array.push b3 ((u / 16777216) % 256) }
+
+pub fn writeU32 : Writer -> Int -> Endian -> Writer
+pub fn writeU32 w v endian =
+  match endian with
+    | BigEndian -> writeU32BE w v
+    | LittleEndian -> writeU32LE w v
+
+pub fn writeI32BE : Writer -> Int -> Writer
+pub fn writeI32BE w v = writeU32BE w v
+
+pub fn writeI32LE : Writer -> Int -> Writer
+pub fn writeI32LE w v = writeU32LE w v
+
+pub fn writeI32 : Writer -> Int -> Endian -> Writer
+pub fn writeI32 w v endian = writeU32 w v endian
+
+pub fn writeU64BE : Writer -> Int -> Writer
+pub fn writeU64BE w v =
+  let (hi, lo) = toLimbs64 v
+  writeU32BE (writeU32BE w hi) lo
+
+pub fn writeU64LE : Writer -> Int -> Writer
+pub fn writeU64LE w v =
+  let (hi, lo) = toLimbs64 v
+  writeU32LE (writeU32LE w lo) hi
+
+pub fn writeU64 : Writer -> Int -> Endian -> Writer
+pub fn writeU64 w v endian =
+  match endian with
+    | BigEndian -> writeU64BE w v
+    | LittleEndian -> writeU64LE w v
+
+pub fn writeI64BE : Writer -> Int -> Writer
+pub fn writeI64BE w v = writeU64BE w v
+
+pub fn writeI64LE : Writer -> Int -> Writer
+pub fn writeI64LE w v = writeU64LE w v
+
+pub fn writeI64 : Writer -> Int -> Endian -> Writer
+pub fn writeI64 w v endian = writeU64 w v endian
+
+pub fn writeF32BE : Writer -> Int -> Writer
+pub fn writeF32BE w bits = writeU32BE w bits
+
+pub fn writeF32LE : Writer -> Int -> Writer
+pub fn writeF32LE w bits = writeU32LE w bits
+
+pub fn writeF32 : Writer -> Int -> Endian -> Writer
+pub fn writeF32 w bits endian = writeU32 w bits endian
+
+pub fn writeF64BE : Writer -> Int -> Writer
+pub fn writeF64BE w bits = writeU64BE w bits
+
+pub fn writeF64LE : Writer -> Int -> Writer
+pub fn writeF64LE w bits = writeU64LE w bits
+
+pub fn writeF64 : Writer -> Int -> Endian -> Writer
+pub fn writeF64 w bits endian = writeU64 w bits endian
+
+fn writeUlebArrLoop : Array Int -> Int -> Int -> Array Int
+fn writeUlebArrLoop arr hi lo =
+  let low7 = u32And lo 127
+  let (nh, nl) = u64ShrLimbs hi lo 7
+  if nh == 0 && nl == 0 then
+    @array.push arr low7
+  else
+    writeUlebArrLoop (@array.push arr (low7 + 128)) nh nl
+
+pub fn writeUleb128 : Writer -> Int -> Writer
+pub fn writeUleb128 w v =
+  let (hi, lo) = toLimbs64 v
+  Writer { bytes = writeUlebArrLoop w.bytes hi lo }
+
+fn u64Sar7Limbs : Int -> Int -> (Int, Int)
+fn u64Sar7Limbs hi lo =
+  let (nh, nl) = u64ShrLimbs hi lo 7
+  if hi >= 2147483648 then
+    u64OrLimbs nh nl 4261412864 0
+  else
+    (nh, nl)
+
+fn writeSlebArrLoop : Array Int -> Int -> Int -> Array Int
+fn writeSlebArrLoop arr hi lo =
+  let low7 = u32And lo 127
+  let signBit = u32And low7 64
+  let (nh, nl) = u64Sar7Limbs hi lo
+  let donePos = nh == 0 && nl == 0 && signBit == 0
+  let doneNeg = nh == 4294967295 && nl == 4294967295 && signBit != 0
+  if donePos || doneNeg then
+    @array.push arr low7
+  else
+    writeSlebArrLoop (@array.push arr (low7 + 128)) nh nl
+
+pub fn writeSleb128 : Writer -> Int -> Writer
+pub fn writeSleb128 w v =
+  let (hi, lo) = toLimbs64 v
+  Writer { bytes = writeSlebArrLoop w.bytes hi lo }
+
+fn pushBytesArrLoop : Array Int -> Array Int -> Int -> Int -> Array Int
+fn pushBytesArrLoop dst src i n =
+  if i >= n then dst
+  else pushBytesArrLoop (@array.push dst (normU8 (@array.get src i))) src (i + 1) n
+
+pub fn writeBytes : Writer -> Array Int -> Writer
+pub fn writeBytes w src =
+  Writer { bytes = pushBytesArrLoop w.bytes src 0 (@array.len src) }
+
+fn pushStrArrLoop : Array Int -> String -> Int -> Int -> Array Int
+fn pushStrArrLoop dst s i n =
+  if i >= n then dst
+  else pushStrArrLoop (@array.push dst (normU8 (@str.byteAt s i))) s (i + 1) n
+
+pub fn writeString : Writer -> String -> Writer
+pub fn writeString w s =
+  Writer { bytes = pushStrArrLoop w.bytes s 0 (@str.len s) }
+
+pub fn writeLengthPrefixedBytes : Writer -> Array Int -> Writer
+pub fn writeLengthPrefixedBytes w src =
+  writeBytes (writeUleb128 w (@array.len src)) src
+
+pub fn writeLengthPrefixedString : Writer -> String -> Writer
+pub fn writeLengthPrefixedString w s =
+  writeString (writeUleb128 w (@str.len s)) s
+
+-- ---- Explicit MutableWriter (MutableBuffer) ----
+
+pub fn mutableWriterNew : Unit -> MutableWriter
+pub fn mutableWriterNew () = MutableWriter { buf = @mutableBuffer.new () }
+
+pub fn mutableWriterWithCapacity : Int -> MutableWriter
+pub fn mutableWriterWithCapacity cap = MutableWriter { buf = @mutableBuffer.withCapacity cap }
+
+pub fn mutableWriterLen : MutableWriter -> Int
+pub fn mutableWriterLen w = @mutableBuffer.len w.buf
+
+pub fn mutableWriterToBuffer : MutableWriter -> MutableBuffer
+pub fn mutableWriterToBuffer w = w.buf
+
+pub fn mutableWriterToArray : MutableWriter -> Array Int
+pub fn mutableWriterToArray w = bytesFromBuffer w.buf
+
+pub fn mutableWriterToSlab : MutableWriter -> Slab Int
+pub fn mutableWriterToSlab w = bytesToSlab (bytesFromBuffer w.buf)
+
+pub fn mutableWriterToSlabPacked : MutableWriter -> Slab Int
+pub fn mutableWriterToSlabPacked w = bytesToSlabPacked (bytesFromBuffer w.buf)
+
+pub fn mutableWriterToString : MutableWriter -> String
+pub fn mutableWriterToString w = @mutableBuffer.toString w.buf
+
+pub fn mWriteU8 : MutableWriter -> Int -> Unit
+pub fn mWriteU8 w v = @mutableBuffer.pushByte w.buf (normU8 v)
+
+pub fn mWriteI8 : MutableWriter -> Int -> Unit
+pub fn mWriteI8 w v = mWriteU8 w v
+
+pub fn mWriteU16BE : MutableWriter -> Int -> Unit
+pub fn mWriteU16BE w v =
+  let u = normU16 v
+  let _ = @mutableBuffer.pushByte w.buf (u / 256)
+  @mutableBuffer.pushByte w.buf (u % 256)
+
+pub fn mWriteU16LE : MutableWriter -> Int -> Unit
+pub fn mWriteU16LE w v =
+  let u = normU16 v
+  let _ = @mutableBuffer.pushByte w.buf (u % 256)
+  @mutableBuffer.pushByte w.buf (u / 256)
+
+pub fn mWriteU16 : MutableWriter -> Int -> Endian -> Unit
+pub fn mWriteU16 w v endian =
+  match endian with
+    | BigEndian -> mWriteU16BE w v
+    | LittleEndian -> mWriteU16LE w v
+
+pub fn mWriteU32BE : MutableWriter -> Int -> Unit
+pub fn mWriteU32BE w v =
+  let u = normU32 v
+  let _ = @mutableBuffer.pushByte w.buf ((u / 16777216) % 256)
+  let _ = @mutableBuffer.pushByte w.buf ((u / 65536) % 256)
+  let _ = @mutableBuffer.pushByte w.buf ((u / 256) % 256)
+  @mutableBuffer.pushByte w.buf (u % 256)
+
+pub fn mWriteU32LE : MutableWriter -> Int -> Unit
+pub fn mWriteU32LE w v =
+  let u = normU32 v
+  let _ = @mutableBuffer.pushByte w.buf (u % 256)
+  let _ = @mutableBuffer.pushByte w.buf ((u / 256) % 256)
+  let _ = @mutableBuffer.pushByte w.buf ((u / 65536) % 256)
+  @mutableBuffer.pushByte w.buf ((u / 16777216) % 256)
+
+pub fn mWriteU32 : MutableWriter -> Int -> Endian -> Unit
+pub fn mWriteU32 w v endian =
+  match endian with
+    | BigEndian -> mWriteU32BE w v
+    | LittleEndian -> mWriteU32LE w v
+
+pub fn mWriteU64BE : MutableWriter -> Int -> Unit
+pub fn mWriteU64BE w v =
+  let (hi, lo) = toLimbs64 v
+  let _ = mWriteU32BE w hi
+  mWriteU32BE w lo
+
+pub fn mWriteU64LE : MutableWriter -> Int -> Unit
+pub fn mWriteU64LE w v =
+  let (hi, lo) = toLimbs64 v
+  let _ = mWriteU32LE w lo
+  mWriteU32LE w hi
+
+pub fn mWriteU64 : MutableWriter -> Int -> Endian -> Unit
+pub fn mWriteU64 w v endian =
+  match endian with
+    | BigEndian -> mWriteU64BE w v
+    | LittleEndian -> mWriteU64LE w v
+
+fn mWriteUlebLoop : MutableBuffer -> Int -> Int -> Unit
+fn mWriteUlebLoop buf hi lo =
+  let low7 = u32And lo 127
+  let (nh, nl) = u64ShrLimbs hi lo 7
+  if nh == 0 && nl == 0 then
+    @mutableBuffer.pushByte buf low7
+  else
+    let _ = @mutableBuffer.pushByte buf (low7 + 128)
+    mWriteUlebLoop buf nh nl
+
+pub fn mWriteUleb128 : MutableWriter -> Int -> Unit
+pub fn mWriteUleb128 w v =
+  let (hi, lo) = toLimbs64 v
+  mWriteUlebLoop w.buf hi lo
+
+fn mWriteSlebLoop : MutableBuffer -> Int -> Int -> Unit
+fn mWriteSlebLoop buf hi lo =
+  let low7 = u32And lo 127
+  let signBit = u32And low7 64
+  let (nh, nl) = u64Sar7Limbs hi lo
+  let donePos = nh == 0 && nl == 0 && signBit == 0
+  let doneNeg = nh == 4294967295 && nl == 4294967295 && signBit != 0
+  if donePos || doneNeg then
+    @mutableBuffer.pushByte buf low7
+  else
+    let _ = @mutableBuffer.pushByte buf (low7 + 128)
+    mWriteSlebLoop buf nh nl
+
+pub fn mWriteSleb128 : MutableWriter -> Int -> Unit
+pub fn mWriteSleb128 w v =
+  let (hi, lo) = toLimbs64 v
+  mWriteSlebLoop w.buf hi lo
+
+pub fn mWriteBytes : MutableWriter -> Array Int -> Unit
+pub fn mWriteBytes w src =
+  copyArrToMutBuf src 0 (@array.len src) w.buf
+
+pub fn mWriteString : MutableWriter -> String -> Unit
+pub fn mWriteString w s =
+  @mutableBuffer.pushStr w.buf s
+
+pub fn mWriteLengthPrefixedBytes : MutableWriter -> Array Int -> Unit
+pub fn mWriteLengthPrefixedBytes w src =
+  let _ = mWriteUleb128 w (@array.len src)
+  mWriteBytes w src
+
+pub fn mWriteLengthPrefixedString : MutableWriter -> String -> Unit
+pub fn mWriteLengthPrefixedString w s =
+  let _ = mWriteUleb128 w (@str.len s)
+  mWriteString w s

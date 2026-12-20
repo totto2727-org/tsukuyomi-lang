@@ -1,0 +1,270 @@
+-- Pure portable RFC 8878 Zstandard frame codec for @compress
+-- Supports magic 0xFD2FB528, frame header descriptors, Raw & RLE block encode/decode,
+-- compressed-block structural validation, and xxHash64 low-32 content checksum verification.
+
+fn zstdMagic0 : Unit -> Int
+fn zstdMagic0 () = 40
+
+fn zstdMagic1 : Unit -> Int
+fn zstdMagic1 () = 181
+
+fn zstdMagic2 : Unit -> Int
+fn zstdMagic2 () = 47
+
+fn zstdMagic3 : Unit -> Int
+fn zstdMagic3 () = 253
+
+fn countRunExact : Array Int -> Int -> Int -> Int -> Int -> Int
+fn countRunExact data byteVal pos limit acc =
+  if pos >= limit then acc
+  else if @binary.normU8 (@array.get data pos) == byteVal then
+    countRunExact data byteVal (pos + 1) limit (acc + 1)
+  else
+    acc
+
+fn countRun : Array Int -> Int -> Int -> Int -> Int
+fn countRun data byteVal pos maxEnd =
+  let limit = if maxEnd < @array.len data then maxEnd else @array.len data
+  countRunExact data byteVal pos limit 0
+
+fn writeBlockHeader : MutableArray Int -> Bool -> Int -> Int -> Unit
+fn writeBlockHeader out isLast blockType blockSize =
+  let lastBit = if isLast then 1 else 0
+  let hdr = lastBit + blockType * 2 + blockSize * 8
+  let _ = @mutableArray.push out (hdr % 256)
+  let _ = @mutableArray.push out ((hdr / 256) % 256)
+  @mutableArray.push out ((hdr / 65536) % 256)
+
+fn findNextRunStart : Array Int -> Int -> Int -> Int
+fn findNextRunStart data pos limit =
+  if pos + 8 > limit then limit
+  else
+    let b = @binary.normU8 (@array.get data pos)
+    if countRunExact data b pos limit 0 >= 8 then pos
+    else findNextRunStart data (pos + 1) limit
+
+fn emitZstdBlocksLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn emitZstdBlocksLoop data pos n out =
+  if pos >= n then ()
+  else
+    let maxEnd =
+      let cand = pos + 131072
+      if cand < n then cand else n
+    let b0 = @binary.normU8 (@array.get data pos)
+    let runLen = countRun data b0 pos maxEnd
+    if runLen >= 8 then
+      let isLast = pos + runLen >= n
+      let _ = writeBlockHeader out isLast 1 runLen
+      let _ = @mutableArray.push out b0
+      emitZstdBlocksLoop data (pos + runLen) n out
+    else
+      let nextRun = findNextRunStart data (pos + 1) maxEnd
+      let rawLen = nextRun - pos
+      let isLast = pos + rawLen >= n
+      let _ = writeBlockHeader out isLast 0 rawLen
+      let _ = copySliceToMutArr data pos (pos + rawLen) out
+      emitZstdBlocksLoop data (pos + rawLen) n out
+
+pub fn zstdCompress : Array Int -> Array Int
+pub fn zstdCompress data =
+  let n = @array.len data
+  let out = @mutableArray.withCapacity (n + 32)
+  -- Magic number 0xFD2FB528 little-endian
+  let _ = @mutableArray.push out (zstdMagic0 ())
+  let _ = @mutableArray.push out (zstdMagic1 ())
+  let _ = @mutableArray.push out (zstdMagic2 ())
+  let _ = @mutableArray.push out (zstdMagic3 ())
+  -- Frame_Header_Descriptor: Single_Segment_Flag=1 (32), Content_Checksum_Flag=1 (4)
+  let (fcsFlagBits, fcsBytes) =
+    if n < 256 then (0, 1)
+    else if n < 65792 then (64, 2)
+    else (128, 4)
+  let fhd = 32 + 4 + fcsFlagBits
+  let _ = @mutableArray.push out fhd
+  let _ =
+    if fcsBytes == 1 then
+      @mutableArray.push out n
+    else if fcsBytes == 2 then
+      let adj = n - 256
+      let _ = @mutableArray.push out (adj % 256)
+      @mutableArray.push out (adj / 256)
+    else
+      let _ = @mutableArray.push out (n % 256)
+      let _ = @mutableArray.push out ((n / 256) % 256)
+      let _ = @mutableArray.push out ((n / 65536) % 256)
+      @mutableArray.push out ((n / 16777216) % 256)
+  let _ =
+    if n == 0 then
+      writeBlockHeader out true 0 0
+    else
+      emitZstdBlocksLoop data 0 n out
+  let chk = xxhash64Low32 data
+  let _ = @mutableArray.push out (chk % 256)
+  let _ = @mutableArray.push out ((chk / 256) % 256)
+  let _ = @mutableArray.push out ((chk / 65536) % 256)
+  let _ = @mutableArray.push out ((chk / 16777216) % 256)
+  @mutableArray.toArray out
+
+pub fn zstdCompressString : String -> Array Int
+pub fn zstdCompressString s =
+  zstdCompress (@binary.bytesFromString s)
+
+fn readZstdU32LE : Array Int -> Int -> Int
+fn readZstdU32LE data off =
+  let b0 = @binary.normU8 (@array.get data off)
+  let b1 = @binary.normU8 (@array.get data (off + 1))
+  let b2 = @binary.normU8 (@array.get data (off + 2))
+  let b3 = @binary.normU8 (@array.get data (off + 3))
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+fn validateCompressedBlock : Array Int -> Int -> Int -> Result Unit CompressError
+fn validateCompressedBlock data pos blockSize =
+  if blockSize < 1 then
+    Err (mkErr CorruptStream "compressed Zstd block is empty")
+  else if pos + blockSize > @array.len data then
+    Err (mkErr UnexpectedEof "compressed Zstd block truncated")
+  else
+    let litHdr = @binary.normU8 (@array.get data pos)
+    let litType = litHdr % 4
+    -- Validate minimal RFC 8878 literals section header bounds before reporting UnsupportedFeature.
+    if litType == 0 || litType == 1 then
+      let sizeFormat = (litHdr / 4) % 4
+      let hdrBytes =
+        if sizeFormat == 0 || sizeFormat == 2 then 1
+        else if sizeFormat == 1 then 2
+        else 3
+      if hdrBytes > blockSize then
+        Err (mkErr CorruptStream "truncated Zstd literals section header")
+      else
+        Err (mkErr UnsupportedFeature "valid Zstd FSE-compressed block decoding is not yet implemented")
+    else
+      if blockSize < 3 then
+        Err (mkErr CorruptStream "truncated Zstd Huffman literals header")
+      else
+        Err (mkErr UnsupportedFeature "valid Zstd Huffman-compressed block decoding is not yet implemented")
+
+fn pushRleBytes : MutableArray Int -> Int -> Int -> Unit
+fn pushRleBytes out b count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out b
+    pushRleBytes out b (count - 1)
+
+fn decodeZstdBlocks : Array Int -> Int -> Int -> MutableArray Int -> Result Int CompressError
+fn decodeZstdBlocks data pos n out =
+  if pos + 3 > n then
+    Err (mkErr UnexpectedEof "truncated Zstd block header")
+  else
+    let b0 = @binary.normU8 (@array.get data pos)
+    let b1 = @binary.normU8 (@array.get data (pos + 1))
+    let b2 = @binary.normU8 (@array.get data (pos + 2))
+    let hdr = b0 + b1 * 256 + b2 * 65536
+    let isLast = hdr % 2 == 1
+    let blockType = (hdr / 2) % 4
+    let blockSize = hdr / 8
+    let payloadPos = pos + 3
+    if blockSize > 131072 then
+      Err (mkErr InvalidHeader "Zstd block size exceeds 128 KiB maximum")
+    else if blockType == 0 then
+      if payloadPos + blockSize > n then
+        Err (mkErr UnexpectedEof "truncated Zstd raw block")
+      else
+        let _ = copySliceToMutArr data payloadPos (payloadPos + blockSize) out
+        let nextPos = payloadPos + blockSize
+        if isLast then Ok nextPos
+        else decodeZstdBlocks data nextPos n out
+    else if blockType == 1 then
+      if payloadPos + 1 > n then
+        Err (mkErr UnexpectedEof "truncated Zstd RLE block byte")
+      else
+        let b = @binary.normU8 (@array.get data payloadPos)
+        let _ = pushRleBytes out b blockSize
+        let nextPos = payloadPos + 1
+        if isLast then Ok nextPos
+        else decodeZstdBlocks data nextPos n out
+    else if blockType == 2 then
+      match validateCompressedBlock data payloadPos blockSize with
+        | Err e -> Err e
+        | Ok () -> Ok payloadPos
+    else
+      Err (mkErr InvalidBlockType "reserved Zstd block type 3")
+
+pub fn zstdDecompress : Array Int -> Result (Array Int) CompressError
+pub fn zstdDecompress data =
+  let n = @array.len data
+  if n < 8 then
+    Err (mkErr UnexpectedEof "Zstd frame shorter than minimum header")
+  else if @binary.normU8 (@array.get data 0) != zstdMagic0 () ||
+          @binary.normU8 (@array.get data 1) != zstdMagic1 () ||
+          @binary.normU8 (@array.get data 2) != zstdMagic2 () ||
+          @binary.normU8 (@array.get data 3) != zstdMagic3 () then
+    Err (mkErr InvalidMagic "invalid Zstd frame magic (expected 0xFD2FB528)")
+  else
+    let fhd = @binary.normU8 (@array.get data 4)
+    let reservedBit = (fhd / 8) % 2
+    if reservedBit != 0 then
+      Err (mkErr InvalidHeader "Zstd reserved header bit is set")
+    else
+      let dictFlag = fhd % 4
+      let checksumFlag = (fhd / 4) % 2 == 1
+      let singleSeg = (fhd / 32) % 2 == 1
+      let fcsFlag = (fhd / 64) % 4
+      let winBytes = if singleSeg then 0 else 1
+      let dictBytes =
+        if dictFlag == 0 then 0
+        else if dictFlag == 1 then 1
+        else if dictFlag == 2 then 2
+        else 4
+      let fcsBytes =
+        if fcsFlag == 0 then (if singleSeg then 1 else 0)
+        else if fcsFlag == 1 then 2
+        else if fcsFlag == 2 then 4
+        else 8
+      let hdrEnd = 5 + winBytes + dictBytes + fcsBytes
+      if hdrEnd > n then
+        Err (mkErr UnexpectedEof "truncated Zstd frame header")
+      else
+        let fcsPos = 5 + winBytes + dictBytes
+        let (hasFcs, expectedLen) =
+          if fcsBytes == 0 then (false, 0)
+          else if fcsBytes == 1 then (true, @binary.normU8 (@array.get data fcsPos))
+          else if fcsBytes == 2 then
+            let v = @binary.normU8 (@array.get data fcsPos) + @binary.normU8 (@array.get data (fcsPos + 1)) * 256
+            (true, v + 256)
+          else if fcsBytes == 4 then
+            (true, readZstdU32LE data fcsPos)
+          else
+            let lo = readZstdU32LE data fcsPos
+            let hi = readZstdU32LE data (fcsPos + 4)
+            (true, @binary.fromLimbs64 hi lo)
+        let out = @mutableArray.withCapacity (if hasFcs && expectedLen < 1048576 then expectedLen else n)
+        match decodeZstdBlocks data hdrEnd n out with
+          | Err e -> Err e
+          | Ok endPos ->
+            let resultArr = @mutableArray.toArray out
+            if hasFcs && @array.len resultArr != expectedLen then
+              Err (mkErr LengthMismatch "Zstd frame content size mismatch")
+            else if checksumFlag then
+              if endPos + 4 > n then
+                Err (mkErr UnexpectedEof "truncated Zstd content checksum")
+              else
+                let expectedChk = readZstdU32LE data endPos
+                let actualChk = xxhash64Low32 resultArr
+                if actualChk != expectedChk then
+                  Err (mkErr ChecksumMismatch "Zstd xxHash64 content checksum mismatch")
+                else
+                  Ok resultArr
+            else
+              Ok resultArr
+
+pub fn zstdDecompressToString : Array Int -> Result String CompressError
+pub fn zstdDecompressToString data =
+  match zstdDecompress data with
+    | Err e -> Err e
+    | Ok out -> Ok (@binary.bytesToString out)
+
+pub fn zstdDecompressEffect : Array Int -> Array Int ! [CompressError]
+pub fn zstdDecompressEffect data = orRaise (zstdDecompress data)
+
+pub fn zstdDecompressToStringEffect : Array Int -> String ! [CompressError]
+pub fn zstdDecompressToStringEffect data = orRaise (zstdDecompressToString data)
