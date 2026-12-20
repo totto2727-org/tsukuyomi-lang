@@ -1,0 +1,917 @@
+-- Opt-in `--target wasm-core --asyncify` support:
+-- 1. Pure-.tky tail-call lowering pass (`return_call*` -> `call*; return`)
+-- 2. Binaryen 129 `wasm-opt --asyncify` transform driver
+-- 3. Asyncify-driven effect@4.1.5 .mjs/.d.ts wrapper emitter
+-- Temporary compatibility option slated for removal after WasmFX standardization.
+
+pub error AsyncifyTransformError {
+  message : String,
+  binary : String,
+  exitCode : Int,
+  stderr : String
+}
+
+pub(all) record AsyncifyConfig {
+  release : Bool,
+  asyncifyImports : Array String,
+  extraFlags : Array String
+}
+
+pub(all) record AsyncifyTransformStats {
+  inputPath : String,
+  outputPath : String,
+  rewrittenTailCalls : Int,
+  inputBytes : Int,
+  outputBytes : Int,
+  wasmOptPath : String,
+  args : Array String
+}
+
+pub fn pinnedWasmOptPath : Unit -> String
+pub fn pinnedWasmOptPath () =
+  "/nix/store/47xzp5d808pxywpsr90dd7vmwb8lz2x0-binaryen-129/bin/wasm-opt"
+
+pub fn defaultAsyncifyImports : Unit -> Array String
+pub fn defaultAsyncifyImports () =
+  @array.fromList [
+    "tky_host.clock_sleep_ms",
+    "tky_host.safepoint_yield",
+    "tky_host.fiber_join",
+    "tky_host.fiber_zip",
+    "tky_host.fiber_all",
+    "tky_host.fiber_race",
+    "tky_host.clock_timeout",
+    "tky_host.deferred_await",
+    "tky_host.queue_offer",
+    "tky_host.queue_take",
+    "tky_host.semaphore_acquire",
+    "tky_host.call_js_closure"
+  ]
+
+pub fn defaultAsyncifyConfig : Bool -> AsyncifyConfig
+pub fn defaultAsyncifyConfig release =
+  AsyncifyConfig {
+    release = release,
+    asyncifyImports = defaultAsyncifyImports (),
+    extraFlags = @array.empty ()
+  }
+
+fn asyJoinCommaLoop : MutableBuffer -> Array String -> Int -> Int -> Unit
+fn asyJoinCommaLoop b xs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte b 44 else ()
+    let _ = @mutableBuffer.pushStr b (@array.get xs i)
+    asyJoinCommaLoop b xs (i + 1) n
+
+fn asyPushArray : MutableArray String -> Array String -> Int -> Int -> Unit
+fn asyPushArray out xs i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get xs i)
+    asyPushArray out xs (i + 1) n
+
+pub fn buildAsyncifyWasmOptArgs : AsyncifyConfig -> String -> String -> Array String
+pub fn buildAsyncifyWasmOptArgs cfg inputPath outputPath =
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out "--asyncify"
+  let impBuf = @mutableBuffer.new ()
+  let _ = asyJoinCommaLoop impBuf cfg.asyncifyImports 0 (@array.len cfg.asyncifyImports)
+  let _ = @mutableArray.push out ("--pass-arg=asyncify-imports@" ++ @mutableBuffer.toString impBuf)
+  let _ = if cfg.release then @mutableArray.push out "-O3" else ()
+  let _ = @mutableArray.push out "--enable-simd"
+  let _ = @mutableArray.push out "--enable-bulk-memory"
+  let _ = @mutableArray.push out "--enable-sign-ext"
+  let _ = @mutableArray.push out "--enable-mutable-globals"
+  let _ = asyPushArray out cfg.extraFlags 0 (@array.len cfg.extraFlags)
+  let _ = @mutableArray.push out inputPath
+  let _ = @mutableArray.push out "-o"
+  let _ = @mutableArray.push out outputPath
+  @mutableArray.toArray out
+
+-- ---- Pure-.tky Tail-Call Lowering for Binaryen Asyncify ----
+
+fn asyWriteUleb : MutableBuffer -> Int -> Unit
+fn asyWriteUleb b val =
+  let byte = val % 128
+  let next = val / 128
+  if next == 0 then
+    @mutableBuffer.pushByte b byte
+  else
+    let _ = @mutableBuffer.pushByte b (byte + 128)
+    asyWriteUleb b next
+
+fn asyReadUleb : MutableBuffer -> Ref -> Int
+fn asyReadUleb src pos =
+  asyReadUlebAcc src pos 0 1
+
+fn asyReadUlebAcc : MutableBuffer -> Ref -> Int -> Int -> Int
+fn asyReadUlebAcc src pos acc mult =
+  let i = @ref.get pos
+  let b = @mutableBuffer.byteAt src i
+  let _ = @ref.set pos (i + 1)
+  let lo = b % 128
+  let nextAcc = acc + lo * mult
+  if b < 128 then nextAcc
+  else asyReadUlebAcc src pos nextAcc (mult * 128)
+
+fn asyCopyLeb : MutableBuffer -> Ref -> MutableBuffer -> Unit
+fn asyCopyLeb src pos out =
+  let i = @ref.get pos
+  let b = @mutableBuffer.byteAt src i
+  let _ = @ref.set pos (i + 1)
+  let _ = @mutableBuffer.pushByte out b
+  if b < 128 then () else asyCopyLeb src pos out
+
+fn asyCopyBytes : MutableBuffer -> Ref -> Int -> MutableBuffer -> Unit
+fn asyCopyBytes src pos count out =
+  if count <= 0 then ()
+  else
+    let i = @ref.get pos
+    let _ = @mutableBuffer.pushByte out (@mutableBuffer.byteAt src i)
+    let _ = @ref.set pos (i + 1)
+    asyCopyBytes src pos (count - 1) out
+
+fn asyCopyRange : MutableBuffer -> Int -> Int -> MutableBuffer -> Unit
+fn asyCopyRange src i endIdx out =
+  if i >= endIdx then ()
+  else
+    let _ = @mutableBuffer.pushByte out (@mutableBuffer.byteAt src i)
+    asyCopyRange src (i + 1) endIdx out
+
+fn asyCopyBlockType : MutableBuffer -> Ref -> MutableBuffer -> Unit
+fn asyCopyBlockType src pos out =
+  let b = @mutableBuffer.byteAt src (@ref.get pos)
+  if b == 64 || b == 127 || b == 126 || b == 125 || b == 124 || b == 123 || b == 112 || b == 111 then
+    let _ = @mutableBuffer.pushByte out b
+    @ref.set pos (@ref.get pos + 1)
+  else
+    asyCopyLeb src pos out
+
+fn asyCopyLocalDecls : MutableBuffer -> Ref -> Int -> Int -> MutableBuffer -> Unit
+fn asyCopyLocalDecls src pos i n out =
+  if i >= n then ()
+  else
+    let _ = asyCopyLeb src pos out
+    let _ = asyCopyBytes src pos 1 out
+    asyCopyLocalDecls src pos (i + 1) n out
+
+fn asyCopyBrTable : MutableBuffer -> Ref -> Int -> Int -> MutableBuffer -> Unit
+fn asyCopyBrTable src pos i n out =
+  if i > n then ()
+  else
+    let _ = asyCopyLeb src pos out
+    asyCopyBrTable src pos (i + 1) n out
+
+fn asyRewriteBodyOps : MutableBuffer -> Ref -> Int -> MutableBuffer -> Ref -> Unit
+fn asyRewriteBodyOps src pos endIdx out rewritten =
+  if @ref.get pos >= endIdx then ()
+  else
+    let i = @ref.get pos
+    let opc = @mutableBuffer.byteAt src i
+    let _ = @ref.set pos (i + 1)
+    let _ =
+      if opc == 18 then
+        -- return_call (0x12) -> call (0x10) <idx> return (0x0f)
+        let _ = @mutableBuffer.pushByte out 16
+        let _ = asyCopyLeb src pos out
+        let _ = @mutableBuffer.pushByte out 15
+        let _ = @ref.inc rewritten
+        ()
+      else if opc == 19 then
+        -- return_call_indirect (0x13) -> call_indirect (0x11) <typeIdx> <tableIdx> return (0x0f)
+        let _ = @mutableBuffer.pushByte out 17
+        let _ = asyCopyLeb src pos out
+        let _ = asyCopyLeb src pos out
+        let _ = @mutableBuffer.pushByte out 15
+        let _ = @ref.inc rewritten
+        ()
+      else
+        let _ = @mutableBuffer.pushByte out opc
+        if opc == 2 || opc == 3 || opc == 4 then
+          asyCopyBlockType src pos out
+        else if opc == 12 || opc == 13 || opc == 16 || opc == 32 || opc == 33 || opc == 34 || opc == 35 || opc == 36 || opc == 63 || opc == 64 || opc == 210 then
+          asyCopyLeb src pos out
+        else if opc == 14 then
+          let cnt = asyReadUleb src pos
+          let _ = asyWriteUleb out cnt
+          asyCopyBrTable src pos 0 cnt out
+        else if opc == 17 then
+          let _ = asyCopyLeb src pos out
+          asyCopyLeb src pos out
+        else if opc == 28 then
+          let cnt = asyReadUleb src pos
+          let _ = asyWriteUleb out cnt
+          asyCopyBytes src pos cnt out
+        else if opc >= 40 && opc <= 62 then
+          let _ = asyCopyLeb src pos out
+          asyCopyLeb src pos out
+        else if opc == 65 || opc == 66 || opc == 208 then
+          asyCopyLeb src pos out
+        else if opc == 67 then
+          asyCopyBytes src pos 4 out
+        else if opc == 68 then
+          asyCopyBytes src pos 8 out
+        else if opc == 252 then
+          let sub = asyReadUleb src pos
+          let _ = asyWriteUleb out sub
+          if sub == 8 then
+            let _ = asyCopyLeb src pos out
+            asyCopyBytes src pos 1 out
+          else if sub == 9 || sub == 11 || sub == 13 || sub == 15 || sub == 16 || sub == 17 then
+            asyCopyLeb src pos out
+          else if sub == 10 || sub == 12 || sub == 14 then
+            let _ = asyCopyLeb src pos out
+            asyCopyLeb src pos out
+          else ()
+        else if opc == 253 then
+          let sub = asyReadUleb src pos
+          let _ = asyWriteUleb out sub
+          if (sub >= 0 && sub <= 11) || sub == 92 || sub == 93 then
+            let _ = asyCopyLeb src pos out
+            asyCopyLeb src pos out
+          else if sub == 12 || sub == 13 then
+            asyCopyBytes src pos 16 out
+          else if sub >= 21 && sub <= 34 then
+            asyCopyBytes src pos 1 out
+          else if sub >= 84 && sub <= 91 then
+            let _ = asyCopyLeb src pos out
+            let _ = asyCopyLeb src pos out
+            asyCopyBytes src pos 1 out
+          else ()
+        else ()
+    asyRewriteBodyOps src pos endIdx out rewritten
+
+fn asyRewriteCodeFuncs : MutableBuffer -> Ref -> Int -> Int -> MutableBuffer -> Ref -> Unit
+fn asyRewriteCodeFuncs src pos i n secOut rewritten =
+  if i >= n then ()
+  else
+    let bodyLen = asyReadUleb src pos
+    let bodyEnd = @ref.get pos + bodyLen
+    let bodyOut = @mutableBuffer.new ()
+    let localDecls = asyReadUleb src pos
+    let _ = asyWriteUleb bodyOut localDecls
+    let _ = asyCopyLocalDecls src pos 0 localDecls bodyOut
+    let _ = asyRewriteBodyOps src pos bodyEnd bodyOut rewritten
+    let _ = asyWriteUleb secOut (@mutableBuffer.len bodyOut)
+    let _ = @mutableBuffer.pushStr secOut (@mutableBuffer.toString bodyOut)
+    asyRewriteCodeFuncs src pos (i + 1) n secOut rewritten
+
+fn asyRewriteSections : MutableBuffer -> Ref -> Int -> MutableBuffer -> Ref -> Unit
+fn asyRewriteSections src pos totalLen out rewritten =
+  if @ref.get pos >= totalLen then ()
+  else
+    let secId = @mutableBuffer.byteAt src (@ref.get pos)
+    let _ = @ref.set pos (@ref.get pos + 1)
+    let secLen = asyReadUleb src pos
+    let secStart = @ref.get pos
+    let secEnd = secStart + secLen
+    let _ =
+      if secId != 10 then
+        let _ = @mutableBuffer.pushByte out secId
+        let _ = asyWriteUleb out secLen
+        let _ = asyCopyRange src secStart secEnd out
+        @ref.set pos secEnd
+      else
+        let secOut = @mutableBuffer.new ()
+        let fnCount = asyReadUleb src pos
+        let _ = asyWriteUleb secOut fnCount
+        let _ = asyRewriteCodeFuncs src pos 0 fnCount secOut rewritten
+        let _ = @mutableBuffer.pushByte out 10
+        let _ = asyWriteUleb out (@mutableBuffer.len secOut)
+        let _ = @mutableBuffer.pushStr out (@mutableBuffer.toString secOut)
+        @ref.set pos secEnd
+    asyRewriteSections src pos totalLen out rewritten
+
+pub fn lowerTailCallsForAsyncify : MutableBuffer -> (MutableBuffer, Int)
+pub fn lowerTailCallsForAsyncify src =
+  let totalLen = @mutableBuffer.len src
+  let out = @mutableBuffer.new ()
+  let rewritten = @ref.new 0
+  if totalLen < 8 then
+    (src, 0)
+  else
+    let _ = asyCopyRange src 0 8 out
+    let pos = @ref.new 8
+    let _ = asyRewriteSections src pos totalLen out rewritten
+    (out, @ref.get rewritten)
+
+fn asyFindWasmOptInPath : List String -> Int -> Int -> String with { Fs }
+fn asyFindWasmOptInPath dirs i n =
+  if i >= n then ""
+  else
+    let dir = @str.trim (@list.get dirs i)
+    if @str.len dir == 0 then
+      asyFindWasmOptInPath dirs (i + 1) n
+    else
+      let cand = dir ++ "/wasm-opt"
+      if @fs.exists cand then cand
+      else asyFindWasmOptInPath dirs (i + 1) n
+
+fn asyResolveWasmOpt : Unit -> String ! [AsyncifyTransformError] with { Fs, Env }
+fn asyResolveWasmOpt () =
+  let envBin = @str.trim (@env.getOr "TKY_WASM_OPT" "")
+  if @str.len envBin > 0 then
+    if @fs.exists envBin then envBin
+    else raise (AsyncifyTransformError {
+      message = "TKY_WASM_OPT points to missing binary: " ++ envBin,
+      binary = envBin,
+      exitCode = 127,
+      stderr = "file not found"
+    })
+  else
+    let pathEnv = @env.getOr "PATH" ""
+    let dirs = @str.split pathEnv ":"
+    let found = asyFindWasmOptInPath dirs 0 (@list.len dirs)
+    if @str.len found > 0 then found
+    else
+      let nixBin = pinnedWasmOptPath ()
+      if @fs.exists nixBin then nixBin
+      else raise (AsyncifyTransformError {
+        message = "wasm-opt not found (checked TKY_WASM_OPT, PATH, and pinned Binaryen 129 Nix store path)",
+        binary = "wasm-opt",
+        exitCode = 127,
+        stderr = "binary not found"
+      })
+
+pub fn transformWasmWithAsyncify : AsyncifyConfig -> String -> String -> AsyncifyTransformStats ! [AsyncifyTransformError, IoError] with { Fs, Env, Proc }
+pub fn transformWasmWithAsyncify cfg inputPath outputPath =
+  if not (@fs.exists inputPath) then
+    raise (AsyncifyTransformError {
+      message = "input Wasm file does not exist: " ++ inputPath,
+      binary = "wasm-opt",
+      exitCode = 1,
+      stderr = "missing input"
+    })
+  else
+    let rawStr = @fs.readFile inputPath
+    let rawBuf = @mutableBuffer.fromString rawStr
+    let inBytes = @mutableBuffer.len rawBuf
+    let (loweredBuf, rewritten) = lowerTailCallsForAsyncify rawBuf
+    let loweredPath = outputPath ++ ".lowered.wasm"
+    let _ = @fs.writeBuffer loweredPath loweredBuf
+    let wasmOptBin = asyResolveWasmOpt ()
+    let args = buildAsyncifyWasmOptArgs cfg loweredPath outputPath
+    let (rc, _out, errOut) = @proc.capture wasmOptBin (@array.toList args)
+    let _ = (@proc.capture "/bin/rm" ["-f", loweredPath]) |> catch | IoError { message = _ } -> (0, "", "")
+    if rc != 0 then
+      raise (AsyncifyTransformError {
+        message = "Binaryen wasm-opt --asyncify failed (exit " ++ @int.toString rc ++ ")",
+        binary = wasmOptBin,
+        exitCode = rc,
+        stderr = errOut
+      })
+    else
+      let outStr = @fs.readFile outputPath
+      AsyncifyTransformStats {
+        inputPath = inputPath,
+        outputPath = outputPath,
+        rewrittenTailCalls = rewritten,
+        inputBytes = inBytes,
+        outputBytes = @str.len outStr,
+        wasmOptPath = wasmOptBin,
+        args = args
+      }
+
+-- ---- JSPI-Free Asyncify ESM Wrapper (.mjs / .d.ts) ----
+
+fn asyW : MutableBuffer -> String -> Unit
+fn asyW b s = @mutableBuffer.pushStr b s
+
+fn asyWl : MutableBuffer -> String -> Unit
+fn asyWl b s =
+  let _ = @mutableBuffer.pushStr b s
+  @mutableBuffer.pushByte b 10
+
+fn asyJoinStrs : List String -> String -> String
+fn asyJoinStrs xs sep =
+  let b = @mutableBuffer.new ()
+  let _ = asyJoinStrLoop b xs sep 0 (@list.len xs)
+  @mutableBuffer.toString b
+
+fn asyJoinStrLoop : MutableBuffer -> List String -> String -> Int -> Int -> Unit
+fn asyJoinStrLoop b xs sep i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr b sep else ()
+    let _ = @mutableBuffer.pushStr b (@list.get xs i)
+    asyJoinStrLoop b xs sep (i + 1) n
+
+fn asyQuote : String -> String
+fn asyQuote s =
+  let b = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte b 34
+  let _ = asyQuoteLoop b s 0 (@str.len s)
+  let _ = @mutableBuffer.pushByte b 34
+  @mutableBuffer.toString b
+
+fn asyQuoteLoop : MutableBuffer -> String -> Int -> Int -> Unit
+fn asyQuoteLoop b s i n =
+  if i >= n then ()
+  else
+    let ch = @str.byteAt s i
+    let _ =
+      if ch == 92 then @mutableBuffer.pushStr b "\\\\"
+      else if ch == 34 then @mutableBuffer.pushStr b "\\\""
+      else if ch == 10 then @mutableBuffer.pushStr b "\\n"
+      else if ch == 13 then @mutableBuffer.pushStr b "\\r"
+      else if ch == 9 then @mutableBuffer.pushStr b "\\t"
+      else @mutableBuffer.pushByte b ch
+    asyQuoteLoop b s (i + 1) n
+
+fn asyEmitOptionalAsyncifyImports : MutableBuffer -> CoreWrapperFeatures -> Unit
+fn asyEmitOptionalAsyncifyImports b feat =
+  let _ =
+    if feat.usesClockTimeout then
+      let _ = asyWl b "  function makeTimeoutError(ms, outPtr) {"
+      let _ = asyWl b "    const enc = encodeVal(`operation timed out after ${ms}ms`);"
+      let _ = asyWl b "    const fbuf = rt.exports.tky_wasm_alloc_raw(16, 8);"
+      let _ = asyWl b "    writeVal(fbuf, enc.tag, enc.val);"
+      let _ = asyWl b "    const errPtr = rt.exports.tky_wasm_box_new(TKY_OBJ_ERROR, 900004, 1, fbuf);"
+      let _ = asyWl b "    rt.exports.tky_wasm_release(enc.tag, enc.val);"
+      let _ = asyWl b "    rt.exports.tky_wasm_free_raw(fbuf);"
+      let _ = asyWl b "    writeVal(outPtr, TKY_TAG_OBJ, BigInt(errPtr));"
+      let _ = asyWl b "    return TKY_DONE_ERR;"
+      asyWl b "  }"
+    else ()
+  if feat.usesSync then
+    let _ = asyWl b "  const syncDeferreds = new Map();"
+    let _ = asyWl b "  const syncQueues = new Map();"
+    let _ = asyWl b "  const syncSemaphores = new Map();"
+    asyWl b "  let nextSyncId = 1;"
+  else ()
+
+fn asyEmitOptionalAsyncifyHostFns : MutableBuffer -> CoreWrapperFeatures -> Unit
+fn asyEmitOptionalAsyncifyHostFns b feat =
+  let _ =
+    if feat.usesFiberRace then
+      let _ = asyWl b "      fiber_race(ctx, env, lTag, lVal, rTag, rVal, outPtr) {"
+      let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+      let _ = asyWl b "          const left = spawnChildFiber(env, lTag, lVal);"
+      let _ = asyWl b "          const right = spawnChildFiber(env, rTag, rVal);"
+      let _ = asyWl b "          let winner = -1;"
+      let _ = asyWl b "          const parentState = rt.fiberByCtx.get(ctx);"
+      let _ = asyWl b "          const onParentCancel = () => { cancelFiberCtx(left.ctx); cancelFiberCtx(right.ctx); };"
+      let _ = asyWl b "          if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) onParentCancel(); else parentState?.cancelFns.add(onParentCancel);"
+      let _ = asyWl b "          const lw = left.promise.then((res) => { if (winner < 0) { winner = 0; cancelFiberCtx(right.ctx); } return res; });"
+      let _ = asyWl b "          const rw = right.promise.then((res) => { if (winner < 0) { winner = 1; cancelFiberCtx(left.ctx); } return res; });"
+      let _ = asyWl b "          let lr; let rr;"
+      let _ = asyWl b "          try { [lr, rr] = await Promise.all([lw, rw]); } finally { parentState?.cancelFns.delete(onParentCancel); }"
+      let _ = asyWl b "          if (winner === 1) { rt.exports.tky_wasm_release(lr.val.tag, lr.val.val); writeVal(outPtr, rr.val.tag, rr.val.val); return rr.status; }"
+      let _ = asyWl b "          rt.exports.tky_wasm_release(rr.val.tag, rr.val.val); writeVal(outPtr, lr.val.tag, lr.val.val); return lr.status;"
+      let _ = asyWl b "        }), 0);"
+      asyWl b "      },"
+    else ()
+  let _ =
+    if feat.usesClockTimeout then
+      let _ = asyWl b "      clock_timeout(ctx, env, msBig, thTag, thVal, outPtr) {"
+      let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+      let _ = asyWl b "          const ms = Number(msBig);"
+      let _ = asyWl b "          const work = spawnChildFiber(env, thTag, thVal);"
+      let _ = asyWl b "          let winner = -1; let timer = null;"
+      let _ = asyWl b "          const parentState = rt.fiberByCtx.get(ctx);"
+      let _ = asyWl b "          const onParentCancel = () => { if (timer !== null) { clearTimeout(timer); timer = null; } cancelFiberCtx(work.ctx); };"
+      let _ = asyWl b "          if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) onParentCancel(); else parentState?.cancelFns.add(onParentCancel);"
+      let _ = asyWl b "          timer = setTimeout(() => { timer = null; if (winner < 0) { winner = 1; cancelFiberCtx(work.ctx); } }, ms < 0 ? 0 : ms);"
+      let _ = asyWl b "          let wr;"
+      let _ = asyWl b "          try { wr = await work.promise; if (winner < 0) winner = 0; } finally { if (timer !== null) { clearTimeout(timer); timer = null; } parentState?.cancelFns.delete(onParentCancel); }"
+      let _ = asyWl b "          if (winner === 0) { writeVal(outPtr, wr.val.tag, wr.val.val); return wr.status; }"
+      let _ = asyWl b "          rt.exports.tky_wasm_release(wr.val.tag, wr.val.val); return makeTimeoutError(ms, outPtr);"
+      let _ = asyWl b "        }), 0);"
+      asyWl b "      },"
+    else ()
+  if feat.usesSync then
+    let _ = asyWl b "      sync_handle_drop(kind, id) {"
+    let _ = asyWl b "        if (kind === 15) { const d = syncDeferreds.get(id); if (d) { syncDeferreds.delete(id); if (d.completed) rt.exports.tky_wasm_release(d.val.tag, d.val.val); } }"
+    let _ = asyWl b "        else if (kind === 16) { const q = syncQueues.get(id); if (q) { syncQueues.delete(id); for (const item of q.items) rt.exports.tky_wasm_release(item.tag, item.val); } }"
+    let _ = asyWl b "        else if (kind === 17) syncSemaphores.delete(id);"
+    let _ = asyWl b "      },"
+    let _ = asyWl b "      deferred_make() { const id = nextSyncId++; syncDeferreds.set(id, { completed: false, val: null, waiters: [] }); return id; },"
+    let _ = asyWl b "      deferred_succeed(id, valTag, valVal) { const d = syncDeferreds.get(id); if (!d || d.completed) return 0; d.completed = true; rt.exports.tky_wasm_retain(valTag, valVal); d.val = { tag: valTag, val: valVal }; const ws = d.waiters; d.waiters = []; for (const w of ws) w(); return 1; },"
+    let _ = asyWl b "      deferred_await(ctx, id, outPtr) {"
+    let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+    let _ = asyWl b "          const d = syncDeferreds.get(id); if (!d) { writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_CANCELLED; }"
+    let _ = asyWl b "          const state = rt.fiberByCtx.get(ctx);"
+    let _ = asyWl b "          while (!d.completed) {"
+    let _ = asyWl b "            if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) { writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_CANCELLED; }"
+    let _ = asyWl b "            await new Promise((resolve) => { let settled = false; const done = () => { if (settled) return; settled = true; state?.cancelFns.delete(onCancel); const idx = d.waiters.indexOf(done); if (idx >= 0) d.waiters.splice(idx, 1); resolve(); }; const onCancel = () => done(); d.waiters.push(done); state?.cancelFns.add(onCancel); });"
+    let _ = asyWl b "          }"
+    let _ = asyWl b "          rt.exports.tky_wasm_retain(d.val.tag, d.val.val); writeVal(outPtr, d.val.tag, d.val.val); return TKY_DONE_OK;"
+    let _ = asyWl b "        }), 0);"
+    let _ = asyWl b "      },"
+    let _ = asyWl b "      queue_bounded(capBig) { const id = nextSyncId++; syncQueues.set(id, { bounded: true, cap: Math.max(1, Number(capBig)), items: [], takeWaiters: [], offerWaiters: [] }); return id; },"
+    let _ = asyWl b "      queue_unbounded() { const id = nextSyncId++; syncQueues.set(id, { bounded: false, cap: 0, items: [], takeWaiters: [], offerWaiters: [] }); return id; },"
+    let _ = asyWl b "      queue_offer(ctx, id, valTag, valVal) {"
+    let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+    let _ = asyWl b "          const q = syncQueues.get(id); if (!q) return TKY_DONE_CANCELLED;"
+    let _ = asyWl b "          const state = rt.fiberByCtx.get(ctx);"
+    let _ = asyWl b "          while (q.bounded && q.items.length >= q.cap) {"
+    let _ = asyWl b "            if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) return TKY_DONE_CANCELLED;"
+    let _ = asyWl b "            await new Promise((resolve) => { let settled = false; const done = () => { if (settled) return; settled = true; state?.cancelFns.delete(onCancel); const idx = q.offerWaiters.indexOf(done); if (idx >= 0) q.offerWaiters.splice(idx, 1); resolve(); }; const onCancel = () => done(); q.offerWaiters.push(done); state?.cancelFns.add(onCancel); });"
+    let _ = asyWl b "          }"
+    let _ = asyWl b "          rt.exports.tky_wasm_retain(valTag, valVal); q.items.push({ tag: valTag, val: valVal }); const taker = q.takeWaiters.shift(); if (taker) taker(); return TKY_DONE_OK;"
+    let _ = asyWl b "        }), 0);"
+    let _ = asyWl b "      },"
+    let _ = asyWl b "      queue_take(ctx, id, outPtr) {"
+    let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+    let _ = asyWl b "          const q = syncQueues.get(id); if (!q) { writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_CANCELLED; }"
+    let _ = asyWl b "          const state = rt.fiberByCtx.get(ctx);"
+    let _ = asyWl b "          while (q.items.length === 0) {"
+    let _ = asyWl b "            if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) { writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_CANCELLED; }"
+    let _ = asyWl b "            await new Promise((resolve) => { let settled = false; const done = () => { if (settled) return; settled = true; state?.cancelFns.delete(onCancel); const idx = q.takeWaiters.indexOf(done); if (idx >= 0) q.takeWaiters.splice(idx, 1); resolve(); }; const onCancel = () => done(); q.takeWaiters.push(done); state?.cancelFns.add(onCancel); });"
+    let _ = asyWl b "          }"
+    let _ = asyWl b "          const item = q.items.shift(); const offerer = q.offerWaiters.shift(); if (offerer) offerer(); writeVal(outPtr, item.tag, item.val); return TKY_DONE_OK;"
+    let _ = asyWl b "        }), 0);"
+    let _ = asyWl b "      },"
+    let _ = asyWl b "      queue_size(id) { const q = syncQueues.get(id); return BigInt(q ? q.items.length : 0); },"
+    let _ = asyWl b "      semaphore_make(permitsBig) { const id = nextSyncId++; syncSemaphores.set(id, { available: Math.max(0, Number(permitsBig)), waiters: [] }); return id; },"
+    let _ = asyWl b "      semaphore_acquire(ctx, id, permitsBig) {"
+    let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+    let _ = asyWl b "          const s = syncSemaphores.get(id); const need = Number(permitsBig); if (!s) return TKY_DONE_CANCELLED;"
+    let _ = asyWl b "          const state = rt.fiberByCtx.get(ctx);"
+    let _ = asyWl b "          while (s.available < need) {"
+    let _ = asyWl b "            if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) return TKY_DONE_CANCELLED;"
+    let _ = asyWl b "            await new Promise((resolve) => { let settled = false; const done = () => { if (settled) return; settled = true; state?.cancelFns.delete(onCancel); const idx = s.waiters.indexOf(done); if (idx >= 0) s.waiters.splice(idx, 1); resolve(); }; const onCancel = () => done(); s.waiters.push(done); state?.cancelFns.add(onCancel); });"
+    let _ = asyWl b "          }"
+    let _ = asyWl b "          s.available -= need; return TKY_DONE_OK;"
+    let _ = asyWl b "        }), 0);"
+    let _ = asyWl b "      },"
+    let _ = asyWl b "      semaphore_release(id, permitsBig) { const s = syncSemaphores.get(id); if (!s) return; s.available += Number(permitsBig); const ws = s.waiters; s.waiters = []; for (const w of ws) w(); },"
+    ()
+  else ()
+
+fn asyBuildMjs : @mir.MirProgram -> @typ.CheckedWorkspace -> String -> CoreWrapperFeatures -> String
+fn asyBuildMjs prog ws wasmFilename feat =
+  let b = @mutableBuffer.new ()
+  let effImportsVec = @mutableArray.new ()
+  let _ = if feat.hasUserCaps then @mutableArray.push effImportsVec "Context" else ()
+  let _ = if feat.hasUserErrors then @mutableArray.push effImportsVec "Data" else ()
+  let _ = @mutableArray.push effImportsVec "Effect"
+  let effImports = asyJoinStrs (@mutableArray.toList effImportsVec) ", "
+  let _ = asyWl b "// Auto-generated by Tsukuyomi (wasm-core --asyncify) — Temporary non-JSPI compatibility wrapper"
+  let _ = asyWl b "// Slated for removal after WasmFX standardization."
+  let _ = asyWl b ""
+  let _ = asyWl b "import { readFile } from \"node:fs/promises\";"
+  let _ = if feat.usesFs || feat.usesStdio then asyWl b "import * as nodeFs from \"node:fs\";" else ()
+  let _ = if feat.usesProc then asyWl b "import { spawnSync } from \"node:child_process\";" else ()
+  let _ = asyWl b "import { pathToFileURL } from \"node:url\";"
+  let _ = asyWl b ("import { " ++ effImports ++ " } from \"effect\";")
+  let _ = asyWl b ""
+  let _ = asyWl b "const TKY_DONE_OK = 0;"
+  let _ = asyWl b "const TKY_DONE_ERR = 1;"
+  let _ = asyWl b "const TKY_DONE_CANCELLED = 2;"
+  let _ = asyWl b "const TKY_TAG_UNIT = 0;"
+  let _ = asyWl b "const TKY_TAG_INT = 1;"
+  let _ = asyWl b "const TKY_TAG_BOOL = 2;"
+  let _ = asyWl b "const TKY_TAG_OBJ = 3;"
+  let _ = asyWl b "const TKY_OBJ_STRING = 1;"
+  let _ = asyWl b "const TKY_OBJ_RECORD = 2;"
+  let _ = asyWl b "const TKY_OBJ_ADT = 3;"
+  let _ = asyWl b "const TKY_OBJ_TUPLE = 4;"
+  let _ = asyWl b "const TKY_OBJ_LIST = 5;"
+  let _ = if feat.usesSlab then asyWl b "const TKY_OBJ_SLAB = 7;" else ()
+  let _ = if feat.hasErrors then asyWl b "const TKY_OBJ_ERROR = 8;" else ()
+  let _ = asyWl b "const ASYNCIFY_BUF_SIZE = 131072;"
+  let _ = asyWl b ""
+  let _ = if feat.hasUserErrors then asyWl b ("const ERROR_META = " ++ cjwBuildErrorMetaJs ws ++ ";") else ()
+  let _ = if feat.hasUserCaps then asyWl b ("const CAP_META = " ++ cjwBuildCapMetaJs ws ++ ";") else ()
+  let _ = asyWl b ("const ENTRY_FN = " ++ asyQuote prog.entryFn ++ ";")
+  let _ = asyWl b ""
+  let _ = asyWl b "const utf8Dec = new TextDecoder(\"utf-8\");"
+  let _ = asyWl b "const utf8Enc = new TextEncoder();"
+  let _ = asyWl b ""
+  let _ = if feat.hasUserErrors then asyW b (cjwBuildErrorClassesJs ws) else ()
+  let _ = if feat.hasUserCaps then asyW b (cjwBuildCapExportsJs ws) else ()
+  let _ = if feat.usesSlab then cjwEmitSlabClassJs b else ()
+  let _ = asyWl b "export async function loadModule(wasmBytesOrPath = null) {"
+  let _ = asyWl b "  const wasmBytes ="
+  let _ = asyWl b "    wasmBytesOrPath instanceof Uint8Array || wasmBytesOrPath instanceof ArrayBuffer"
+  let _ = asyWl b "      ? wasmBytesOrPath"
+  let _ = asyWl b ("      : await readFile(wasmBytesOrPath ?? new URL(" ++ asyQuote wasmFilename ++ ", import.meta.url));")
+  let _ = asyWl b ""
+  let _ = asyWl b "  const rt = {"
+  let _ = asyWl b "    exports: null,"
+  let _ = asyWl b "    memory: null,"
+  let _ = asyWl b "    fiberByCtx: new Map(),"
+  let _ = asyWl b "    forkedFibers: new Map(),"
+  let _ = asyWl b "    nextForkId: 1,"
+  let _ = asyWl b "    jsClosures: new Map(),"
+  let _ = asyWl b "    nextJsClosureId: 1,"
+  let _ = asyWl b "    activeExec: null,"
+  let _ = asyWl b "  };"
+  let _ = asyWl b ""
+  let _ = cjwEmitValueCodecJs b feat
+  let _ = asyWl b "  function createExecState() {"
+  let _ = asyWl b "    const asyncBuf = rt.exports.tky_wasm_alloc_raw(ASYNCIFY_BUF_SIZE, 16);"
+  let _ = asyWl b "    return { asyncBuf, rewinding: false, pendingPromise: null, resumeValue: undefined, resumeError: null, hasResumeError: false };"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = asyWl b "  function freeExecState(exec) {"
+  let _ = asyWl b "    rt.exports.tky_wasm_free_raw(exec.asyncBuf);"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = asyWl b "  function suspendImport(makePromise, unwindRet) {"
+  let _ = asyWl b "    const exec = rt.activeExec;"
+  let _ = asyWl b "    if (!exec) throw new Error(\"Asyncify suspension outside active fiber execution\");"
+  let _ = asyWl b "    if (exec.rewinding) {"
+  let _ = asyWl b "      exec.rewinding = false;"
+  let _ = asyWl b "      rt.exports.asyncify_stop_rewind();"
+  let _ = asyWl b "      if (exec.hasResumeError) { exec.hasResumeError = false; const e = exec.resumeError; exec.resumeError = null; throw e; }"
+  let _ = asyWl b "      const val = exec.resumeValue; exec.resumeValue = undefined;"
+  let _ = asyWl b "      return val;"
+  let _ = asyWl b "    }"
+  let _ = asyWl b "    const view = dv();"
+  let _ = asyWl b "    view.setInt32(exec.asyncBuf, exec.asyncBuf + 8, true);"
+  let _ = asyWl b "    view.setInt32(exec.asyncBuf + 4, exec.asyncBuf + ASYNCIFY_BUF_SIZE, true);"
+  let _ = asyWl b "    exec.pendingPromise = makePromise();"
+  let _ = asyWl b "    rt.exports.asyncify_start_unwind(exec.asyncBuf);"
+  let _ = asyWl b "    return unwindRet;"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = asyWl b "  async function runAsyncifyLoop(exec, invokeWasmFn) {"
+  let _ = asyWl b "    for (;;) {"
+  let _ = asyWl b "      exec.pendingPromise = null;"
+  let _ = asyWl b "      rt.activeExec = exec;"
+  let _ = asyWl b "      let result;"
+  let _ = asyWl b "      try {"
+  let _ = asyWl b "        if (exec.rewinding) rt.exports.asyncify_start_rewind(exec.asyncBuf);"
+  let _ = asyWl b "        result = invokeWasmFn();"
+  let _ = asyWl b "      } finally {"
+  let _ = asyWl b "        if (exec.pendingPromise !== null) rt.exports.asyncify_stop_unwind();"
+  let _ = asyWl b "        rt.activeExec = null;"
+  let _ = asyWl b "      }"
+  let _ = asyWl b "      const pending = exec.pendingPromise;"
+  let _ = asyWl b "      if (pending === null) return result;"
+  let _ = asyWl b "      try {"
+  let _ = asyWl b "        exec.resumeValue = await pending;"
+  let _ = asyWl b "        exec.hasResumeError = false;"
+  let _ = asyWl b "      } catch (err) {"
+  let _ = asyWl b "        exec.resumeError = err;"
+  let _ = asyWl b "        exec.hasResumeError = true;"
+  let _ = asyWl b "      }"
+  let _ = asyWl b "      exec.rewinding = true;"
+  let _ = asyWl b "    }"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = asyWl b "  function registerFiberCtx(ctx) {"
+  let _ = asyWl b "    const state = { ctx, cancelled: false, cancelFns: new Set() };"
+  let _ = asyWl b "    rt.fiberByCtx.set(ctx, state);"
+  let _ = asyWl b "    return state;"
+  let _ = asyWl b "  }"
+  let _ = asyWl b "  function unregisterFiberCtx(ctx) { rt.fiberByCtx.delete(ctx); }"
+  let _ = asyWl b "  function cancelFiberCtx(ctx) {"
+  let _ = asyWl b "    const state = rt.fiberByCtx.get(ctx);"
+  let _ = asyWl b "    if (!state || state.cancelled) return;"
+  let _ = asyWl b "    state.cancelled = true;"
+  let _ = asyWl b "    dv().setInt32(ctx + 4, 1, true);"
+  let _ = asyWl b "    for (const fn of state.cancelFns) { try { fn(); } catch { /* ignore */ } }"
+  let _ = asyWl b "    state.cancelFns.clear();"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = asyWl b "  function spawnChildFiber(parentEnv, thunkTag, thunkVal) {"
+  let _ = asyWl b "    rt.exports.tky_wasm_retain(thunkTag, thunkVal);"
+  let _ = asyWl b "    const childCtx = rt.exports.tky_wasm_fiber_ctx_new();"
+  let _ = asyWl b "    const childEnv = rt.exports.tky_wasm_env_clone(parentEnv);"
+  let _ = asyWl b "    const childOut = rt.exports.tky_wasm_alloc_raw(16, 8);"
+  let _ = asyWl b "    writeVal(childOut, TKY_TAG_UNIT, 0n);"
+  let _ = asyWl b "    registerFiberCtx(childCtx);"
+  let _ = asyWl b "    const childExec = createExecState();"
+  let _ = asyWl b "    const promise = (async () => {"
+  let _ = asyWl b "      await Promise.resolve();"
+  let _ = asyWl b "      try {"
+  let _ = asyWl b "        const status = await runAsyncifyLoop(childExec, () => rt.exports.tky_wasm_run_thunk(childCtx, childEnv, thunkTag, thunkVal, childOut));"
+  let _ = asyWl b "        return { status, val: readVal(childOut) };"
+  let _ = asyWl b "      } finally {"
+  let _ = asyWl b "        freeExecState(childExec);"
+  let _ = asyWl b "        unregisterFiberCtx(childCtx);"
+  let _ = asyWl b "        rt.exports.tky_wasm_free_raw(childOut);"
+  let _ = asyWl b "        rt.exports.tky_wasm_env_free(childEnv);"
+  let _ = asyWl b "        rt.exports.tky_wasm_fiber_ctx_free(childCtx);"
+  let _ = asyWl b "        rt.exports.tky_wasm_release(thunkTag, thunkVal);"
+  let _ = asyWl b "      }"
+  let _ = asyWl b "    })();"
+  let _ = asyWl b "    return { ctx: childCtx, promise };"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = cjwEmitSyncStdlibHelpersJs b feat
+  let _ = asyEmitOptionalAsyncifyImports b feat
+  let _ = asyWl b "  const imports = {"
+  let _ = asyWl b "    tky_host: {"
+  let _ = asyWl b "      io_println(ptr, len) { console.log(len > 0 ? utf8Dec.decode(new Uint8Array(rt.memory.buffer, ptr >>> 0, len >>> 0)) : \"\"); },"
+  let _ = asyWl b "      clock_now_ms() { return BigInt(Math.floor(performance.now())); },"
+  let _ = asyWl b "      clock_sleep_ms(ctx, msBig) {"
+  let _ = asyWl b "        return suspendImport(() => {"
+  let _ = asyWl b "          const state = rt.fiberByCtx.get(ctx);"
+  let _ = asyWl b "          if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) return Promise.resolve();"
+  let _ = asyWl b "          const ms = Number(msBig);"
+  let _ = asyWl b "          if (ms <= 0) return new Promise((r) => (typeof setImmediate === \"function\" ? setImmediate(r) : setTimeout(r, 0)));"
+  let _ = asyWl b "          return new Promise((resolve) => {"
+  let _ = asyWl b "            let settled = false;"
+  let _ = asyWl b "            const finish = () => { if (settled) return; settled = true; state?.cancelFns.delete(onCancel); resolve(); };"
+  let _ = asyWl b "            const timer = setTimeout(finish, ms);"
+  let _ = asyWl b "            const onCancel = () => { clearTimeout(timer); finish(); };"
+  let _ = asyWl b "            state?.cancelFns.add(onCancel);"
+  let _ = asyWl b "          });"
+  let _ = asyWl b "        }, undefined);"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      safepoint_yield(_ctx) {"
+  let _ = asyWl b "        return suspendImport(() => new Promise((r) => (typeof setImmediate === \"function\" ? setImmediate(r) : setTimeout(r, 0))), undefined);"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      fiber_fork(_ctx, env, thunkTag, thunkVal, outPtr) {"
+  let _ = asyWl b "        const task = spawnChildFiber(env, thunkTag, thunkVal);"
+  let _ = asyWl b "        const id = rt.nextForkId++;"
+  let _ = asyWl b "        const entry = { task, joined: false, result: null };"
+  let _ = asyWl b "        task.promise.then((res) => { entry.result = res; });"
+  let _ = asyWl b "        rt.forkedFibers.set(id, entry);"
+  let _ = asyWl b "        writeVal(outPtr, TKY_TAG_OBJ, BigInt(rt.exports.tky_wasm_make_fiber_handle(id)));"
+  let _ = asyWl b "        return TKY_DONE_OK;"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      fiber_join(ctx, _hTag, hVal, outPtr) {"
+  let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+  let _ = asyWl b "          const id = dv().getUint32((Number(hVal) >>> 0) + 16, true);"
+  let _ = asyWl b "          const entry = rt.forkedFibers.get(id);"
+  let _ = asyWl b "          if (!entry) { writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_CANCELLED; }"
+  let _ = asyWl b "          const parentState = rt.fiberByCtx.get(ctx);"
+  let _ = asyWl b "          const onParentCancel = () => cancelFiberCtx(entry.task.ctx);"
+  let _ = asyWl b "          if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) onParentCancel(); else parentState?.cancelFns.add(onParentCancel);"
+  let _ = asyWl b "          try { const res = await entry.task.promise; entry.joined = true; writeVal(outPtr, res.val.tag, res.val.val); return res.status; }"
+  let _ = asyWl b "          finally { parentState?.cancelFns.delete(onParentCancel); }"
+  let _ = asyWl b "        }), 0);"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      fiber_handle_drop(id) {"
+  let _ = asyWl b "        const entry = rt.forkedFibers.get(id);"
+  let _ = asyWl b "        if (entry) { rt.forkedFibers.delete(id); if (!entry.joined) { cancelFiberCtx(entry.task.ctx); entry.task.promise.then((res) => { if (!entry.joined) rt.exports.tky_wasm_release(res.val.tag, res.val.val); }); } }"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      fiber_zip(ctx, env, lTag, lVal, rTag, rVal, outPtr) {"
+  let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+  let _ = asyWl b "          const left = spawnChildFiber(env, lTag, lVal);"
+  let _ = asyWl b "          const right = spawnChildFiber(env, rTag, rVal);"
+  let _ = asyWl b "          const parentState = rt.fiberByCtx.get(ctx);"
+  let _ = asyWl b "          const onParentCancel = () => { cancelFiberCtx(left.ctx); cancelFiberCtx(right.ctx); };"
+  let _ = asyWl b "          if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) onParentCancel(); else parentState?.cancelFns.add(onParentCancel);"
+  let _ = asyWl b "          const lw = left.promise.then((res) => { if (res.status !== TKY_DONE_OK) cancelFiberCtx(right.ctx); return res; });"
+  let _ = asyWl b "          const rw = right.promise.then((res) => { if (res.status !== TKY_DONE_OK) cancelFiberCtx(left.ctx); return res; });"
+  let _ = asyWl b "          let lr; let rr;"
+  let _ = asyWl b "          try { [lr, rr] = await Promise.all([lw, rw]); } finally { parentState?.cancelFns.delete(onParentCancel); }"
+  let _ = asyWl b "          if (lr.status === TKY_DONE_OK && rr.status === TKY_DONE_OK) {"
+  let _ = asyWl b "            const pairBuf = rt.exports.tky_wasm_alloc_raw(32, 8);"
+  let _ = asyWl b "            writeVal(pairBuf, lr.val.tag, lr.val.val);"
+  let _ = asyWl b "            writeVal(pairBuf + 16, rr.val.tag, rr.val.val);"
+  let _ = asyWl b "            const tupPtr = rt.exports.tky_wasm_box_new(TKY_OBJ_TUPLE, 0, 2, pairBuf);"
+  let _ = asyWl b "            rt.exports.tky_wasm_free_raw(pairBuf);"
+  let _ = asyWl b "            rt.exports.tky_wasm_release(lr.val.tag, lr.val.val);"
+  let _ = asyWl b "            rt.exports.tky_wasm_release(rr.val.tag, rr.val.val);"
+  let _ = asyWl b "            writeVal(outPtr, TKY_TAG_OBJ, BigInt(tupPtr));"
+  let _ = asyWl b "            return TKY_DONE_OK;"
+  let _ = asyWl b "          }"
+  let _ = asyWl b "          if (lr.status === TKY_DONE_ERR) { rt.exports.tky_wasm_release(rr.val.tag, rr.val.val); writeVal(outPtr, lr.val.tag, lr.val.val); return TKY_DONE_ERR; }"
+  let _ = asyWl b "          if (rr.status === TKY_DONE_ERR) { rt.exports.tky_wasm_release(lr.val.tag, lr.val.val); writeVal(outPtr, rr.val.tag, rr.val.val); return TKY_DONE_ERR; }"
+  let _ = asyWl b "          rt.exports.tky_wasm_release(lr.val.tag, lr.val.val); rt.exports.tky_wasm_release(rr.val.tag, rr.val.val); writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_CANCELLED;"
+  let _ = asyWl b "        }), 0);"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      fiber_all(ctx, env, listTag, listVal, outPtr) {"
+  let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+  let _ = asyWl b "          const listPtr = Number(listVal) >>> 0;"
+  let _ = asyWl b "          const n = listTag === TKY_TAG_OBJ && listPtr !== 0 ? dv().getUint32(listPtr + 16, true) : 0;"
+  let _ = asyWl b "          if (n === 0) { writeVal(outPtr, TKY_TAG_OBJ, BigInt(rt.exports.tky_wasm_box_new(TKY_OBJ_LIST, 0, 0, 0))); return TKY_DONE_OK; }"
+  let _ = asyWl b "          const tmpThunk = rt.exports.tky_wasm_alloc_raw(16, 8); const children = [];"
+  let _ = asyWl b "          for (let i = 0; i < n; i++) { rt.exports.tky_wasm_box_get(listTag, listVal, i, tmpThunk); const tv = readVal(tmpThunk); children.push(spawnChildFiber(env, tv.tag, tv.val)); rt.exports.tky_wasm_release(tv.tag, tv.val); }"
+  let _ = asyWl b "          rt.exports.tky_wasm_free_raw(tmpThunk);"
+  let _ = asyWl b "          const parentState = rt.fiberByCtx.get(ctx);"
+  let _ = asyWl b "          const onParentCancel = () => { for (const c of children) cancelFiberCtx(c.ctx); };"
+  let _ = asyWl b "          if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) onParentCancel(); else parentState?.cancelFns.add(onParentCancel);"
+  let _ = asyWl b "          const wrapped = children.map((c, idx) => c.promise.then((res) => { if (res.status !== TKY_DONE_OK) { for (let j = 0; j < children.length; j++) { if (j !== idx) cancelFiberCtx(children[j].ctx); } } return res; }));"
+  let _ = asyWl b "          let results; try { results = await Promise.all(wrapped); } finally { parentState?.cancelFns.delete(onParentCancel); }"
+  let _ = asyWl b "          let firstErr = null; for (const r of results) { if (r.status !== TKY_DONE_OK && !firstErr) firstErr = r; }"
+  let _ = asyWl b "          if (!firstErr) {"
+  let _ = asyWl b "            const arrBuf = rt.exports.tky_wasm_alloc_raw(n * 16, 8);"
+  let _ = asyWl b "            for (let i = 0; i < n; i++) writeVal(arrBuf + i * 16, results[i].val.tag, results[i].val.val);"
+  let _ = asyWl b "            const outList = rt.exports.tky_wasm_box_new(TKY_OBJ_LIST, 0, n, arrBuf);"
+  let _ = asyWl b "            rt.exports.tky_wasm_free_raw(arrBuf);"
+  let _ = asyWl b "            for (const r of results) rt.exports.tky_wasm_release(r.val.tag, r.val.val);"
+  let _ = asyWl b "            writeVal(outPtr, TKY_TAG_OBJ, BigInt(outList)); return TKY_DONE_OK;"
+  let _ = asyWl b "          }"
+  let _ = asyWl b "          for (const r of results) { if (r !== firstErr) rt.exports.tky_wasm_release(r.val.tag, r.val.val); }"
+  let _ = asyWl b "          writeVal(outPtr, firstErr.val.tag, firstErr.val.val); return firstErr.status;"
+  let _ = asyWl b "        }), 0);"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      call_js_closure(_ctx, _env, jsCbId, argc, argvPtr, outPtr) {"
+  let _ = asyWl b "        return suspendImport(() => Promise.resolve().then(async () => {"
+  let _ = asyWl b "          const cb = rt.jsClosures.get(jsCbId);"
+  let _ = asyWl b "          if (!cb) { writeVal(outPtr, TKY_TAG_UNIT, 0n); return TKY_DONE_OK; }"
+  let _ = asyWl b "          const jsArgs = []; for (let i = 0; i < argc; i++) { const v = readVal(argvPtr + i * 16); jsArgs.push(decodeVal(v.tag, v.val)); }"
+  let _ = asyWl b "          const rawRes = cb(...jsArgs);"
+  let _ = asyWl b "          const res = Effect.isEffect(rawRes) ? await Effect.runPromise(rawRes) : await rawRes;"
+  let _ = asyWl b "          const enc = encodeVal(res); writeVal(outPtr, enc.tag, enc.val); return TKY_DONE_OK;"
+  let _ = asyWl b "        }), 0);"
+  let _ = asyWl b "      },"
+  let _ = asyWl b "      assert_fail(kind, aTag, aVal, bTag, bVal) {"
+  let _ = asyWl b "        if (kind === 0) throw new Error(`TEST ASSERTION FAILED: values not equal (tags ${aTag} vs ${bTag}, vals ${aVal} vs ${bVal})`);"
+  let _ = asyWl b "        throw new Error(\"TEST ASSERTION FAILED: expected true, got false\");"
+  let _ = asyWl b "      },"
+  let _ = cjwEmitSyncStdlibHostImportsJs b feat
+  let _ = asyEmitOptionalAsyncifyHostFns b feat
+  let _ = asyWl b "    },"
+  let _ = asyWl b "  };"
+  let _ = asyWl b ""
+  let _ = asyWl b "  const { instance } = await WebAssembly.instantiate(wasmBytes, imports);"
+  let _ = asyWl b "  for (const name of [\"asyncify_start_unwind\", \"asyncify_stop_unwind\", \"asyncify_start_rewind\", \"asyncify_stop_rewind\"]) {"
+  let _ = asyWl b "    if (typeof instance.exports[name] !== \"function\") throw new Error(`Missing Binaryen Asyncify export: ${name}`);"
+  let _ = asyWl b "  }"
+  let _ = asyWl b "  rt.exports = instance.exports;"
+  let _ = asyWl b "  rt.memory = instance.exports.memory;"
+  let _ = asyWl b ""
+  let _ = cjwEmitBuildEnvJs b feat.hasUserCaps
+  let _ = asyWl b ""
+  let _ = asyWl b "  function invokeEffect(symbol, jsArgs = [], capBindings = [], expectedParams = null) {"
+  let _ = asyWl b "    return Effect.callback((resume, signal) => {"
+  let _ = asyWl b "      const rawFn = rt.exports[symbol];"
+  let _ = asyWl b "      if (typeof rawFn !== \"function\") { resume(Effect.die(new Error(`Wasm export not found: ${symbol}`))); return; }"
+  let _ = asyWl b "      const ctx = rt.exports.tky_wasm_fiber_ctx_new();"
+  let _ = asyWl b "      const { env, cleanup: cleanupEnv } = buildEnvWithCaps(capBindings);"
+  let _ = asyWl b "      const outPtr = rt.exports.tky_wasm_alloc_raw(16, 8);"
+  let _ = asyWl b "      writeVal(outPtr, TKY_TAG_UNIT, 0n);"
+  let _ = asyWl b "      registerFiberCtx(ctx);"
+  let _ = asyWl b "      const exec = createExecState();"
+  let _ = asyWl b "      const paddedArgs = expectedParams !== null && jsArgs.length < expectedParams ? [...jsArgs, ...Array(expectedParams - jsArgs.length).fill(undefined)] : jsArgs;"
+  let _ = asyWl b "      const encodedArgs = paddedArgs.map((a) => encodeVal(a));"
+  let _ = asyWl b "      const flatArgs = []; for (const e of encodedArgs) flatArgs.push(e.tag, e.val);"
+  let _ = asyWl b "      const onAbort = () => cancelFiberCtx(ctx);"
+  let _ = asyWl b "      if (signal) { if (signal.aborted) cancelFiberCtx(ctx); else signal.addEventListener(\"abort\", onAbort, { once: true }); }"
+  let _ = asyWl b "      const runPromise = (async () => {"
+  let _ = asyWl b "        try {"
+  let _ = asyWl b "          const status = await runAsyncifyLoop(exec, () => rawFn(ctx, env, ...flatArgs, outPtr));"
+  let _ = asyWl b "          const outVal = readVal(outPtr);"
+  let _ = asyWl b "          const decoded = decodeVal(outVal.tag, outVal.val);"
+  let _ = asyWl b "          rt.exports.tky_wasm_release(outVal.tag, outVal.val);"
+  let _ = asyWl b "          return { ok: true, status, decoded };"
+  let _ = asyWl b "        } catch (err) { return { ok: false, err }; }"
+  let _ = asyWl b "        finally {"
+  let _ = asyWl b "          if (signal) signal.removeEventListener(\"abort\", onAbort);"
+  let _ = asyWl b "          freeExecState(exec);"
+  let _ = asyWl b "          for (const e of encodedArgs) rt.exports.tky_wasm_release(e.tag, e.val);"
+  let _ = asyWl b "          unregisterFiberCtx(ctx);"
+  let _ = asyWl b "          rt.exports.tky_wasm_free_raw(outPtr);"
+  let _ = asyWl b "          cleanupEnv();"
+  let _ = asyWl b "          rt.exports.tky_wasm_fiber_ctx_free(ctx);"
+  let _ = asyWl b "        }"
+  let _ = asyWl b "      })();"
+  let _ = asyWl b "      runPromise.then((res) => {"
+  let _ = asyWl b "        if (!res.ok) { resume(Effect.die(res.err)); return; }"
+  let _ = asyWl b "        if (res.status === TKY_DONE_OK) resume(Effect.succeed(res.decoded));"
+  let _ = asyWl b "        else if (res.status === TKY_DONE_ERR) resume(Effect.fail(res.decoded));"
+  let _ = asyWl b "        else resume(Effect.interrupt);"
+  let _ = asyWl b "      });"
+  let _ = asyWl b "      return Effect.promise(() => { cancelFiberCtx(ctx); return runPromise.then(() => undefined); });"
+  let _ = asyWl b "    });"
+  let _ = asyWl b "  }"
+  let _ = asyWl b ""
+  let _ = if feat.usesSlab then cjwEmitSlabHelpersJs b else ()
+  let _ = if feat.hasUserCaps then asyWl b ("  const capabilities = {" ++ cjwBuildCapMapEntriesJs ws ++ "};") else ()
+  let _ = asyWl b "  const fn = {};"
+  let _ = asyWl b "  const effects = {};"
+  let _ = asyW b (cjwBuildFnExportsJs ws false)
+  let _ = asyWl b ""
+  let _ = asyWl b "  return {"
+  let _ = asyWl b "    exports: rt.exports,"
+  let _ = asyWl b "    memory: rt.memory,"
+  let _ = if feat.usesSlab then asyWl b "    SlabView: slabHelpers," else ()
+  let _ = if feat.hasUserCaps then asyWl b "    capabilities," else ()
+  let _ = asyWl b "    fn,"
+  let _ = asyWl b "    effects,"
+  let _ = asyWl b "    invokeEffect,"
+  let _ = asyWl b "    invoke(symbol, jsArgs = [], capBindings = [], expectedParams = null) { return Effect.runPromise(invokeEffect(symbol, jsArgs, capBindings, expectedParams)); },"
+  let _ = asyWl b "    liveAllocations() { return rt.exports.tky_live_allocations(); },"
+  let _ =
+    if feat.hasUserCaps then
+      let _ = asyWl b "    async runMain(layer = null) {"
+      let _ = asyWl b "      const entryEff = effects.main ? effects.main() : invokeEffect(ENTRY_FN, [], []);"
+      let _ = asyWl b "      return Effect.runPromise(layer ? entryEff.pipe(Effect.provide(layer)) : entryEff);"
+      asyWl b "    },"
+    else
+      let _ = asyWl b "    async runMain() {"
+      let _ = asyWl b "      const entryEff = effects.main ? effects.main() : invokeEffect(ENTRY_FN, [], []);"
+      let _ = asyWl b "      return Effect.runPromise(entryEff);"
+      asyWl b "    },"
+  let _ = asyWl b "  };"
+  let _ = asyWl b "}"
+  let _ = asyWl b ""
+  let _ = asyWl b "const isDirectRun = typeof process !== \"undefined\" && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;"
+  let _ = asyWl b "if (isDirectRun) {"
+  let _ = asyWl b "  const mod = await loadModule();"
+  let _ = asyWl b "  await mod.runMain();"
+  let _ = asyWl b "  const leaks = mod.liveAllocations();"
+  let _ = asyWl b "  if (leaks !== 0n) { console.error(`PERCEUS RC LEAK DETECTED (wasm-core --asyncify): ${leaks} live allocations remaining`); process.exit(2); }"
+  let _ = asyWl b "}"
+  @mutableBuffer.toString b
+
+pub fn generateAsyncifyJsAndDtsWithFeatures : @mir.MirProgram -> @typ.CheckedWorkspace -> String -> CoreWrapperFeatures -> (String, String)
+pub fn generateAsyncifyJsAndDtsWithFeatures prog ws wasmFilename feat =
+  let mjs = asyBuildMjs prog ws wasmFilename feat
+  let dts = cjwBuildDts ws feat false "// Auto-generated TypeScript declarations by Tsukuyomi (wasm-core --asyncify)"
+  (mjs, dts)
+
+pub fn generateAsyncifyJsAndDts : @mir.MirProgram -> @typ.CheckedWorkspace -> String -> (String, String)
+pub fn generateAsyncifyJsAndDts prog ws wasmFilename =
+  let feat = detectCoreWrapperFeatures prog ws
+  generateAsyncifyJsAndDtsWithFeatures prog ws wasmFilename feat
