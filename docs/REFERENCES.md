@@ -26,6 +26,10 @@ Recorded on `2026-12-20`.
 | `totto2727-org/effect-ui-plugins` | https://github.com/totto2727-org/effect-ui-plugins | `HEAD` (2026-12-20) | `18f58497b65a3fac86f0245be4af1559ca8a954d` | Effect UI `Model/Msg/init/update/view` × NSH Signal integration reference |
 | `expo/exact` | https://github.com/expo/exact | `HEAD` (2026-12-20) | `318e91c83c92a653d2049b53cd9274f67922bf85` | Native Swift/Kotlin/TS capability-safe zero-copy bridge architecture reference |
 | `NixOS/nixpkgs` | https://github.com/NixOS/nixpkgs | `flake.lock` (2026-12-20) | `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c` | Nix toolchain pinning (`ghc 9.10.3`, reproducible benchmark & musl builds) |
+| `WebAssembly/binaryen` | https://github.com/WebAssembly/binaryen | tag `version_129` | `d0e2be9edd0052e487dde1d8d85d10f1338af584` | Wasm `--release` optimizer `wasm-opt -O3` via Nix `binaryen 129` |
+| `WebAssembly/binaryen` | https://github.com/WebAssembly/binaryen | `HEAD` (2026-12-20) | `a416df179a054e361d64f930a41969a4ce5a9f35` | Reference check at design time |
+| `DioxusLabs/taffy` | https://github.com/DioxusLabs/taffy | tag `v0.15.1` | `0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a` (crates.io SHA-256 `31f7bd2d97198df05186f93a3a3c306845f40e8b3c22bf9279cdd7e5cf5fea7d`) | `crates/tky-ui-layout-bridge` Flexbox/Grid layout engine |
+| `DioxusLabs/taffy` | https://github.com/DioxusLabs/taffy | `HEAD` (2026-12-20) | `c74da34971bf2dceb597dedb937e7dbbf83a96dc` | Reference check at design time |
 
 ## Local Toolchains Observed at Reference Time
 
@@ -43,6 +47,7 @@ Recorded on `2026-12-20`.
 | `swiftc` | `Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)`, `swift-driver 1.148.6` (`arm64-apple-macosx28.0`) |
 | `java` (JNI) | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`) |
 | `kotlinc-jvm` | `2.5.0` |
+| `wasm-opt` | `Binaryen version 129` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`) |
 
 ## Internal Tsukuyomi Bootstrap Anchors
 
