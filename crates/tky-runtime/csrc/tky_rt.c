@@ -964,10 +964,13 @@ TkyStatus tky_closure_call(
     return c->fn(ctx, env, c->captures, argc, argv, out);
 }
 
-/* Layer (Evidence Passing) */
+/* Layer (Evidence Passing, Pure + Effectful + Scoped) */
 typedef struct {
     uint32_t cap_slot;
-    TkyVal vtable;
+    TkyVal vtable;      /* non-unit for pure layer */
+    TkyVal build_fn;    /* effect layer: () -> vtable; scoped layer: () -> resource */
+    TkyVal release_fn;  /* scoped layer: (resource) -> Unit */
+    TkyVal make_fn;     /* scoped layer: (resource) -> vtable */
 } TkyLayerEntry;
 
 typedef struct {
@@ -980,6 +983,9 @@ static void tky_layer_drop(TkyObjHeader* obj) {
     TkyLayer* l = (TkyLayer*)obj;
     for (uint32_t i = 0; i < l->count; i++) {
         tky_release(l->entries[i].vtable);
+        tky_release(l->entries[i].build_fn);
+        tky_release(l->entries[i].release_fn);
+        tky_release(l->entries[i].make_fn);
     }
 }
 
@@ -993,6 +999,41 @@ TkyVal tky_layer_single(uint32_t cap_slot, TkyVal vtable) {
     l->count = 1;
     l->entries[0].cap_slot = cap_slot;
     l->entries[0].vtable = tky_retain(vtable);
+    l->entries[0].build_fn = tky_unit();
+    l->entries[0].release_fn = tky_unit();
+    l->entries[0].make_fn = tky_unit();
+    return tky_obj(&l->hdr);
+}
+
+TkyVal tky_layer_effect(uint32_t cap_slot, TkyVal build_fn) {
+    TkyLayer* l = (TkyLayer*)tky_alloc_obj(
+        sizeof(TkyLayer) + sizeof(TkyLayerEntry),
+        TKY_OBJ_LAYER,
+        0,
+        tky_layer_drop
+    );
+    l->count = 1;
+    l->entries[0].cap_slot = cap_slot;
+    l->entries[0].vtable = tky_unit();
+    l->entries[0].build_fn = tky_retain(build_fn);
+    l->entries[0].release_fn = tky_unit();
+    l->entries[0].make_fn = tky_unit();
+    return tky_obj(&l->hdr);
+}
+
+TkyVal tky_layer_scoped(uint32_t cap_slot, TkyVal acquire_fn, TkyVal release_fn, TkyVal make_fn) {
+    TkyLayer* l = (TkyLayer*)tky_alloc_obj(
+        sizeof(TkyLayer) + sizeof(TkyLayerEntry),
+        TKY_OBJ_LAYER,
+        0,
+        tky_layer_drop
+    );
+    l->count = 1;
+    l->entries[0].cap_slot = cap_slot;
+    l->entries[0].vtable = tky_unit();
+    l->entries[0].build_fn = tky_retain(acquire_fn);
+    l->entries[0].release_fn = tky_retain(release_fn);
+    l->entries[0].make_fn = tky_retain(make_fn);
     return tky_obj(&l->hdr);
 }
 
@@ -1010,10 +1051,16 @@ TkyVal tky_layer_merge(TkyVal base, TkyVal other) {
     for (uint32_t i = 0; i < la->count; i++) {
         out->entries[i].cap_slot = la->entries[i].cap_slot;
         out->entries[i].vtable = tky_retain(la->entries[i].vtable);
+        out->entries[i].build_fn = tky_retain(la->entries[i].build_fn);
+        out->entries[i].release_fn = tky_retain(la->entries[i].release_fn);
+        out->entries[i].make_fn = tky_retain(la->entries[i].make_fn);
     }
     for (uint32_t i = 0; i < lb->count; i++) {
         out->entries[la->count + i].cap_slot = lb->entries[i].cap_slot;
         out->entries[la->count + i].vtable = tky_retain(lb->entries[i].vtable);
+        out->entries[la->count + i].build_fn = tky_retain(lb->entries[i].build_fn);
+        out->entries[la->count + i].release_fn = tky_retain(lb->entries[i].release_fn);
+        out->entries[la->count + i].make_fn = tky_retain(lb->entries[i].make_fn);
     }
     return tky_obj(&out->hdr);
 }
@@ -1029,6 +1076,116 @@ void tky_env_apply_layer(TkyEnv* dst, const TkyEnv* src, TkyVal layer) {
             }
         }
     }
+}
+
+TkyStatus tky_layer_provide(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal layer,
+    TkyVal body_thunk,
+    TkyOutcome* out
+) {
+    if (layer.tag != TKY_TAG_OBJ || !layer.obj || layer.obj->kind != TKY_OBJ_LAYER) {
+        TkyVal unit_arg = tky_unit();
+        return tky_closure_call(ctx, env, body_thunk, 1, &unit_arg, out);
+    }
+    TkyLayer* l = (TkyLayer*)layer.obj;
+    uint32_t n = l->count;
+    TkyEnv cur_env = *env;
+    TkyVal* prev_caps = (TkyVal*)calloc(n > 0 ? n : 1, sizeof(TkyVal));
+    TkyVal* built_vtables = (TkyVal*)calloc(n > 0 ? n : 1, sizeof(TkyVal));
+    TkyVal* acquired_res = (TkyVal*)calloc(n > 0 ? n : 1, sizeof(TkyVal));
+    TkyVal* acquired_rel = (TkyVal*)calloc(n > 0 ? n : 1, sizeof(TkyVal));
+    for (uint32_t i = 0; i < n; i++) {
+        prev_caps[i] = tky_unit();
+        built_vtables[i] = tky_unit();
+        acquired_res[i] = tky_unit();
+        acquired_rel[i] = tky_unit();
+    }
+
+    uint32_t acquired = 0;
+    TkyStatus st = TKY_DONE_OK;
+    TkyOutcome body_out = { tky_unit() };
+
+    for (uint32_t i = 0; i < n; i++) {
+        TkyLayerEntry* e = &l->entries[i];
+        uint32_t slot = e->cap_slot;
+        if (slot < TKY_MAX_CAPS) {
+            prev_caps[i] = cur_env.caps[slot];
+        }
+        if (e->build_fn.tag == TKY_TAG_UNIT) {
+            built_vtables[i] = tky_retain(e->vtable);
+        } else if (e->make_fn.tag == TKY_TAG_UNIT) {
+            TkyVal unit_arg = tky_unit();
+            TkyOutcome step_out = { tky_unit() };
+            st = tky_closure_call(ctx, &cur_env, e->build_fn, 1, &unit_arg, &step_out);
+            if (st != TKY_DONE_OK) {
+                body_out = step_out;
+                break;
+            }
+            built_vtables[i] = step_out.value;
+        } else {
+            TkyVal unit_arg = tky_unit();
+            TkyOutcome acq_out = { tky_unit() };
+            st = tky_closure_call(ctx, &cur_env, e->build_fn, 1, &unit_arg, &acq_out);
+            if (st != TKY_DONE_OK) {
+                body_out = acq_out;
+                break;
+            }
+            TkyVal res = acq_out.value;
+            TkyOutcome make_out = { tky_unit() };
+            st = tky_closure_call(ctx, &cur_env, e->make_fn, 1, &res, &make_out);
+            if (st != TKY_DONE_OK) {
+                atomic_fetch_add_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+                TkyOutcome rel_out = { tky_unit() };
+                (void)tky_closure_call(ctx, &cur_env, e->release_fn, 1, &res, &rel_out);
+                tky_release(rel_out.value);
+                atomic_fetch_sub_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+                tky_release(res);
+                body_out = make_out;
+                break;
+            }
+            built_vtables[i] = make_out.value;
+            acquired_res[i] = res;
+            acquired_rel[i] = tky_retain(e->release_fn);
+        }
+        if (slot < TKY_MAX_CAPS) {
+            cur_env.caps[slot] = built_vtables[i];
+        }
+        acquired = i + 1;
+    }
+
+    if (st == TKY_DONE_OK) {
+        TkyVal unit_arg = tky_unit();
+        st = tky_closure_call(ctx, &cur_env, body_thunk, 1, &unit_arg, &body_out);
+    }
+
+    /* Unwind acquired layers in strict LIFO order with cancellation masked */
+    for (uint32_t k = acquired; k > 0; k--) {
+        uint32_t j = k - 1;
+        uint32_t slot = l->entries[j].cap_slot;
+        if (slot < TKY_MAX_CAPS) {
+            cur_env.caps[slot] = prev_caps[j];
+        }
+        if (acquired_rel[j].tag != TKY_TAG_UNIT) {
+            atomic_fetch_add_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+            TkyOutcome rel_out = { tky_unit() };
+            (void)tky_closure_call(ctx, &cur_env, acquired_rel[j], 1, &acquired_res[j], &rel_out);
+            tky_release(rel_out.value);
+            atomic_fetch_sub_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+            tky_release(acquired_rel[j]);
+            tky_release(acquired_res[j]);
+        }
+        tky_release(built_vtables[j]);
+    }
+
+    free(prev_caps);
+    free(built_vtables);
+    free(acquired_res);
+    free(acquired_rel);
+
+    *out = body_out;
+    return st;
 }
 
 TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx) {
@@ -1148,7 +1305,8 @@ typedef enum {
     PARK_REQUEUE = 1,
     PARK_TIMER = 2,
     PARK_JOIN = 3,
-    PARK_DONE = 4
+    PARK_DONE = 4,
+    PARK_WAIT = 5
 } TkyParkKind;
 
 typedef struct TkyFiber TkyFiber;
@@ -1159,6 +1317,8 @@ struct TkyZipGroup {
     _Atomic uint32_t refs;
     uint32_t count;
     TkyFiber** fibers;
+    bool is_race;
+    int32_t winner;
 };
 
 struct TkyFiber {
@@ -1182,6 +1342,13 @@ struct TkyFiber {
     TkyParkKind park_kind;
     int64_t wake_ns;
     TkyFiber* join_target;
+    void (*park_commit_fn)(TkyFiber* f, void* arg);
+    void* park_commit_arg;
+
+    /* Sync-primitive cancellation wake hook */
+    pthread_mutex_t wait_mu;
+    void (*wait_wake_fn)(TkyFiber* f, void* arg);
+    TkyVal wait_wake_obj;
 
     /* Join synchronization */
     pthread_mutex_t join_mu;
@@ -1272,6 +1439,9 @@ static void tky_fiber_unref(TkyFiber* f) {
     if (atomic_fetch_sub_explicit(&f->refs, 1, memory_order_acq_rel) == 1) {
         tky_release(f->outcome.value);
         f->outcome.value = tky_unit();
+        tky_release(f->wait_wake_obj);
+        f->wait_wake_obj = tky_unit();
+        pthread_mutex_destroy(&f->wait_mu);
         pthread_mutex_destroy(&f->join_mu);
 #ifdef TKY_TSAN_ENABLED
         if (f->tsan_fiber) {
@@ -1365,6 +1535,17 @@ static void tky_fiber_cancel(TkyFiber* f) {
     pthread_mutex_lock(&g_sched.timer_mu);
     pthread_cond_signal(&g_sched.timer_cv);
     pthread_mutex_unlock(&g_sched.timer_mu);
+    /* Wake sync-primitive waiter if parked */
+    pthread_mutex_lock(&f->wait_mu);
+    void (*wake_fn)(TkyFiber*, void*) = f->wait_wake_fn;
+    TkyVal wake_obj = f->wait_wake_obj;
+    f->wait_wake_fn = NULL;
+    f->wait_wake_obj = tky_unit();
+    pthread_mutex_unlock(&f->wait_mu);
+    if (wake_fn) {
+        wake_fn(f, wake_obj.obj);
+        tky_release(wake_obj);
+    }
 }
 
 static void* timer_thread_main(void* arg) {
@@ -1459,6 +1640,8 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
     f->ctx.fiber = f;
     f->status = TKY_DONE_OK;
     f->outcome.value = tky_unit();
+    f->wait_wake_obj = tky_unit();
+    pthread_mutex_init(&f->wait_mu, NULL);
     pthread_mutex_init(&f->join_mu, NULL);
     atomic_init(&f->refs, 2); /* 1 for scheduler, 1 for parent/caller */
 #ifdef TKY_TSAN_ENABLED
@@ -1512,18 +1695,30 @@ void tky_fiber_entry(TkyFiber* f) {
         f->env.caps[i] = tky_unit();
     }
 
-    /* Structured concurrency: if this fiber failed/cancelled inside a zip group, cancel all siblings! */
-    if (f->zip_group && f->status != TKY_DONE_OK) {
-        TkyZipGroup* g = f->zip_group;
-        pthread_mutex_lock(&g->mu);
-        for (uint32_t i = 0; i < g->count; i++) {
-            if (g->fibers[i] && g->fibers[i] != f) {
-                tky_fiber_cancel(g->fibers[i]);
-            }
-        }
-        pthread_mutex_unlock(&g->mu);
-    }
+    /* Structured concurrency: zip/all cancels siblings on error; race cancels losers on first completion */
     if (f->zip_group) {
+        TkyZipGroup* g = f->zip_group;
+        if (g->is_race) {
+            pthread_mutex_lock(&g->mu);
+            if (g->winner < 0) {
+                for (uint32_t i = 0; i < g->count; i++) {
+                    if (g->fibers[i] == f) {
+                        g->winner = (int32_t)i;
+                    } else if (g->fibers[i]) {
+                        tky_fiber_cancel(g->fibers[i]);
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g->mu);
+        } else if (f->status != TKY_DONE_OK) {
+            pthread_mutex_lock(&g->mu);
+            for (uint32_t i = 0; i < g->count; i++) {
+                if (g->fibers[i] && g->fibers[i] != f) {
+                    tky_fiber_cancel(g->fibers[i]);
+                }
+            }
+            pthread_mutex_unlock(&g->mu);
+        }
         tky_zip_group_unref(f->zip_group);
         f->zip_group = NULL;
     }
@@ -1588,6 +1783,14 @@ static void* worker_thread_main(void* arg) {
                     target->waiter = f;
                     pthread_mutex_unlock(&target->join_mu);
                 }
+                break;
+            }
+            case PARK_WAIT: {
+                void (*commit)(TkyFiber*, void*) = f->park_commit_fn;
+                void* arg = f->park_commit_arg;
+                f->park_commit_fn = NULL;
+                f->park_commit_arg = NULL;
+                commit(f, arg);
                 break;
             }
             case PARK_DONE: {
@@ -1885,6 +2088,720 @@ TkyStatus tky_scope_acquire_release(
     return use_st;
 }
 
+TkyStatus tky_scope_ensuring(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal body_thunk,
+    TkyVal finalizer_thunk,
+    TkyOutcome* out
+) {
+    TkyVal unit_arg = tky_unit();
+    TkyOutcome body_out = { tky_unit() };
+    TkyStatus body_st = tky_closure_call(ctx, env, body_thunk, 1, &unit_arg, &body_out);
+
+    atomic_fetch_add_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+    TkyOutcome fin_out = { tky_unit() };
+    (void)tky_closure_call(ctx, env, finalizer_thunk, 1, &unit_arg, &fin_out);
+    tky_release(fin_out.value);
+    atomic_fetch_sub_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+
+    *out = body_out;
+    return body_st;
+}
+
+TkyStatus tky_scope_on_interrupt(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal body_thunk,
+    TkyVal interrupt_thunk,
+    TkyOutcome* out
+) {
+    TkyVal unit_arg = tky_unit();
+    TkyOutcome body_out = { tky_unit() };
+    TkyStatus body_st = tky_closure_call(ctx, env, body_thunk, 1, &unit_arg, &body_out);
+
+    if (body_st == TKY_DONE_CANCELLED) {
+        atomic_fetch_add_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+        TkyOutcome int_out = { tky_unit() };
+        (void)tky_closure_call(ctx, env, interrupt_thunk, 1, &unit_arg, &int_out);
+        tky_release(int_out.value);
+        atomic_fetch_sub_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+    }
+
+    *out = body_out;
+    return body_st;
+}
+
+TkyStatus tky_fiber_race(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal left_thunk,
+    TkyVal right_thunk,
+    TkyOutcome* out
+) {
+    TkyFiber* left = tky_fiber_create(false, NULL, left_thunk, env);
+    TkyFiber* right = tky_fiber_create(false, NULL, right_thunk, env);
+
+    TkyZipGroup* group = (TkyZipGroup*)calloc(1, sizeof(TkyZipGroup));
+    pthread_mutex_init(&group->mu, NULL);
+    atomic_init(&group->refs, 3); /* left, right, and this caller */
+    group->count = 2;
+    group->fibers = (TkyFiber**)calloc(2, sizeof(TkyFiber*));
+    group->fibers[0] = left;
+    group->fibers[1] = right;
+    group->is_race = true;
+    group->winner = -1;
+    left->zip_group = group;
+    right->zip_group = group;
+
+    sched_enqueue(left);
+    sched_enqueue(right);
+
+    /* Structured concurrency: ALWAYS await BOTH children so loser finalizers finish */
+    tky_fiber_join_raw(ctx, left);
+    tky_fiber_join_raw(ctx, right);
+
+    int32_t winner = group->winner;
+    tky_zip_group_unref(group);
+
+    TkyStatus ls = left->status;
+    TkyStatus rs = right->status;
+    TkyVal lv = left->outcome.value;
+    TkyVal rv = right->outcome.value;
+    left->outcome.value = tky_unit();
+    right->outcome.value = tky_unit();
+
+    tky_fiber_unref(left);
+    tky_fiber_unref(right);
+
+    if (winner == 1) {
+        tky_release(lv);
+        out->value = rv;
+        return rs;
+    }
+    tky_release(rv);
+    out->value = lv;
+    return ls;
+}
+
+static TkyStatus tky_timeout_sleep_trampoline(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    const TkyVal* captures,
+    uint32_t argc,
+    const TkyVal* argv,
+    TkyOutcome* out
+) {
+    (void)env;
+    (void)argc;
+    (void)argv;
+    TkyStatus st = tky_clock_sleep_ms(ctx, captures[0].i64);
+    out->value = tky_unit();
+    return st;
+}
+
+TkyStatus tky_clock_timeout(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    int64_t ms,
+    TkyVal thunk,
+    TkyOutcome* out
+) {
+    TkyVal ms_val = tky_int(ms);
+    TkyVal timer_thunk = tky_closure_new(tky_timeout_sleep_trampoline, 1, &ms_val);
+
+    TkyFiber* work = tky_fiber_create(false, NULL, thunk, env);
+    TkyFiber* timer = tky_fiber_create(false, NULL, timer_thunk, env);
+    tky_release(timer_thunk);
+
+    TkyZipGroup* group = (TkyZipGroup*)calloc(1, sizeof(TkyZipGroup));
+    pthread_mutex_init(&group->mu, NULL);
+    atomic_init(&group->refs, 3);
+    group->count = 2;
+    group->fibers = (TkyFiber**)calloc(2, sizeof(TkyFiber*));
+    group->fibers[0] = work;
+    group->fibers[1] = timer;
+    group->is_race = true;
+    group->winner = -1;
+    work->zip_group = group;
+    timer->zip_group = group;
+
+    sched_enqueue(work);
+    sched_enqueue(timer);
+
+    tky_fiber_join_raw(ctx, work);
+    tky_fiber_join_raw(ctx, timer);
+
+    int32_t winner = group->winner;
+    tky_zip_group_unref(group);
+
+    TkyStatus ws = work->status;
+    TkyVal wv = work->outcome.value;
+    work->outcome.value = tky_unit();
+    tky_release(timer->outcome.value);
+    timer->outcome.value = tky_unit();
+
+    tky_fiber_unref(work);
+    tky_fiber_unref(timer);
+
+    if (winner == 0) {
+        out->value = wv;
+        return ws;
+    }
+
+    tky_release(wv);
+    char msg_buf[128];
+    snprintf(msg_buf, sizeof(msg_buf), "operation timed out after %" PRId64 "ms", ms);
+    TkyVal msg = tky_str_from_cstr(msg_buf);
+    out->value = tky_box_new(TKY_OBJ_ERROR, TKY_BUILTIN_TIMEOUT_ERROR_TAG, 1, &msg);
+    tky_release(msg);
+    return TKY_DONE_ERR;
+}
+
+/* ---- Schedule & Retry ---- */
+
+typedef struct {
+    TkyObjHeader hdr;
+    int64_t delay_kind;  /* 0=none, 1=fixed, 2=exponential */
+    int64_t max_retries; /* <0 means unlimited */
+    int64_t base_ms;
+} TkySchedule;
+
+static TkyVal tky_schedule_new(int64_t delay_kind, int64_t max_retries, int64_t base_ms) {
+    TkySchedule* s = (TkySchedule*)tky_alloc_obj(
+        sizeof(TkySchedule),
+        TKY_OBJ_SCHEDULE,
+        0,
+        NULL
+    );
+    s->delay_kind = delay_kind;
+    s->max_retries = max_retries;
+    s->base_ms = base_ms;
+    return tky_obj(&s->hdr);
+}
+
+TkyVal tky_schedule_recurs(int64_t n) {
+    return tky_schedule_new(0, n < 0 ? 0 : n, 0);
+}
+
+TkyVal tky_schedule_spaced(int64_t ms) {
+    return tky_schedule_new(1, -1, ms < 0 ? 0 : ms);
+}
+
+TkyVal tky_schedule_exponential(int64_t base_ms) {
+    return tky_schedule_new(2, -1, base_ms < 0 ? 0 : base_ms);
+}
+
+TkyVal tky_schedule_max_retries(int64_t n, TkyVal sched) {
+    TkySchedule* old = (TkySchedule*)sched.obj;
+    int64_t limit = n < 0 ? 0 : n;
+    if (old->max_retries >= 0 && old->max_retries < limit) {
+        limit = old->max_retries;
+    }
+    return tky_schedule_new(old->delay_kind, limit, old->base_ms);
+}
+
+TkyStatus tky_schedule_retry(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal sched,
+    TkyVal thunk,
+    TkyOutcome* out
+) {
+    TkySchedule* s = (TkySchedule*)sched.obj;
+    int64_t attempt = 0;
+    TkyVal unit_arg = tky_unit();
+
+    for (;;) {
+        TkyOutcome res = { tky_unit() };
+        TkyStatus st = tky_closure_call(ctx, env, thunk, 1, &unit_arg, &res);
+        if (st == TKY_DONE_OK || st == TKY_DONE_CANCELLED) {
+            *out = res;
+            return st;
+        }
+        /* st == TKY_DONE_ERR */
+        if (s->max_retries >= 0 && attempt >= s->max_retries) {
+            *out = res;
+            return TKY_DONE_ERR;
+        }
+        tky_release(res.value);
+
+        int64_t delay_ms = 0;
+        if (s->delay_kind == 1) {
+            delay_ms = s->base_ms;
+        } else if (s->delay_kind == 2) {
+            int64_t shift = attempt < 30 ? attempt : 30;
+            delay_ms = s->base_ms * ((int64_t)1 << shift);
+        }
+
+        TkyStatus wait_st = delay_ms > 0
+            ? tky_clock_sleep_ms(ctx, delay_ms)
+            : tky_safepoint(ctx);
+        if (wait_st != TKY_DONE_OK) {
+            out->value = tky_unit();
+            return wait_st;
+        }
+        attempt++;
+    }
+}
+
+/* ---- Fiber-Parking Waiter Helpers ---- */
+
+static bool fiber_is_cancelled_unmasked(TkyFiber* f) {
+    return atomic_load_explicit(&f->ctx.cancel_mask_depth, memory_order_acquire) == 0 &&
+           atomic_load_explicit(&f->ctx.cancelled, memory_order_acquire) != 0;
+}
+
+static void fiber_wait_set(TkyFiber* f, void (*wake_fn)(TkyFiber*, void*), TkyObjHeader* obj) {
+    pthread_mutex_lock(&f->wait_mu);
+    TkyVal old = f->wait_wake_obj;
+    f->wait_wake_fn = wake_fn;
+    f->wait_wake_obj = tky_retain(tky_obj(obj));
+    pthread_mutex_unlock(&f->wait_mu);
+    tky_release(old);
+}
+
+static void fiber_wait_clear(TkyFiber* f) {
+    pthread_mutex_lock(&f->wait_mu);
+    TkyVal old = f->wait_wake_obj;
+    f->wait_wake_fn = NULL;
+    f->wait_wake_obj = tky_unit();
+    pthread_mutex_unlock(&f->wait_mu);
+    tky_release(old);
+}
+
+typedef struct {
+    TkyFiber** data;
+    size_t len;
+    size_t cap;
+} TkyWaitList;
+
+static void waitlist_push(TkyWaitList* wl, TkyFiber* f) {
+    if (wl->len == wl->cap) {
+        size_t nc = wl->cap == 0 ? 4 : wl->cap * 2;
+        wl->data = (TkyFiber**)realloc(wl->data, nc * sizeof(TkyFiber*));
+        wl->cap = nc;
+    }
+    wl->data[wl->len++] = f;
+}
+
+static TkyFiber* waitlist_pop_front(TkyWaitList* wl) {
+    if (wl->len == 0) return NULL;
+    TkyFiber* f = wl->data[0];
+    wl->len--;
+    if (wl->len > 0) {
+        memmove(&wl->data[0], &wl->data[1], wl->len * sizeof(TkyFiber*));
+    }
+    return f;
+}
+
+static bool waitlist_remove(TkyWaitList* wl, TkyFiber* f) {
+    for (size_t i = 0; i < wl->len; i++) {
+        if (wl->data[i] == f) {
+            wl->len--;
+            if (i < wl->len) {
+                memmove(&wl->data[i], &wl->data[i + 1], (wl->len - i) * sizeof(TkyFiber*));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Deferred a ---- */
+
+typedef struct {
+    TkyObjHeader hdr;
+    pthread_mutex_t mu;
+    bool completed;
+    TkyVal value;
+    TkyWaitList waiters;
+} TkyDeferred;
+
+static void tky_deferred_drop(TkyObjHeader* obj) {
+    TkyDeferred* d = (TkyDeferred*)obj;
+    tky_release(d->value);
+    free(d->waiters.data);
+    pthread_mutex_destroy(&d->mu);
+}
+
+TkyVal tky_deferred_make(void) {
+    TkyDeferred* d = (TkyDeferred*)tky_alloc_obj(
+        sizeof(TkyDeferred),
+        TKY_OBJ_DEFERRED,
+        0,
+        tky_deferred_drop
+    );
+    pthread_mutex_init(&d->mu, NULL);
+    d->completed = false;
+    d->value = tky_unit();
+    d->waiters.data = NULL;
+    d->waiters.len = 0;
+    d->waiters.cap = 0;
+    return tky_obj(&d->hdr);
+}
+
+static void deferred_cancel_wake(TkyFiber* f, void* arg) {
+    TkyDeferred* d = (TkyDeferred*)arg;
+    pthread_mutex_lock(&d->mu);
+    bool removed = waitlist_remove(&d->waiters, f);
+    pthread_mutex_unlock(&d->mu);
+    if (removed) {
+        sched_enqueue(f);
+    }
+}
+
+static void deferred_park_commit(TkyFiber* f, void* arg) {
+    TkyDeferred* d = (TkyDeferred*)arg;
+    pthread_mutex_lock(&d->mu);
+    if (d->completed || fiber_is_cancelled_unmasked(f)) {
+        pthread_mutex_unlock(&d->mu);
+        sched_enqueue(f);
+        return;
+    }
+    fiber_wait_set(f, deferred_cancel_wake, &d->hdr);
+    waitlist_push(&d->waiters, f);
+    pthread_mutex_unlock(&d->mu);
+}
+
+bool tky_deferred_succeed(TkyVal dv, TkyVal v) {
+    TkyDeferred* d = (TkyDeferred*)dv.obj;
+    pthread_mutex_lock(&d->mu);
+    if (d->completed) {
+        pthread_mutex_unlock(&d->mu);
+        return false;
+    }
+    d->completed = true;
+    d->value = tky_retain(v);
+    TkyFiber** to_wake = d->waiters.data;
+    size_t n = d->waiters.len;
+    d->waiters.data = NULL;
+    d->waiters.len = 0;
+    d->waiters.cap = 0;
+    for (size_t i = 0; i < n; i++) {
+        fiber_wait_clear(to_wake[i]);
+    }
+    pthread_mutex_unlock(&d->mu);
+
+    for (size_t i = 0; i < n; i++) {
+        sched_enqueue(to_wake[i]);
+    }
+    free(to_wake);
+    return true;
+}
+
+TkyStatus tky_deferred_await(TkyFiberCtx* ctx, TkyVal dv, TkyOutcome* out) {
+    TkyDeferred* d = (TkyDeferred*)dv.obj;
+    TkyFiber* self = (TkyFiber*)ctx->fiber;
+    for (;;) {
+        pthread_mutex_lock(&d->mu);
+        if (d->completed) {
+            out->value = tky_retain(d->value);
+            pthread_mutex_unlock(&d->mu);
+            return TKY_DONE_OK;
+        }
+        bool cancelled = fiber_is_cancelled_unmasked(self);
+        pthread_mutex_unlock(&d->mu);
+        if (cancelled) {
+            out->value = tky_unit();
+            return TKY_DONE_CANCELLED;
+        }
+        self->park_commit_fn = deferred_park_commit;
+        self->park_commit_arg = d;
+        fiber_yield_to_sched(self, PARK_WAIT);
+    }
+}
+
+/* ---- Queue a (Bounded + Unbounded) ---- */
+
+typedef struct {
+    TkyObjHeader hdr;
+    pthread_mutex_t mu;
+    bool bounded;
+    size_t max_cap;
+    TkyVal* items;
+    size_t buf_cap;
+    size_t head;
+    size_t len;
+    TkyWaitList take_waiters;
+    TkyWaitList offer_waiters;
+} TkyQueue;
+
+static void tky_queue_drop(TkyObjHeader* obj) {
+    TkyQueue* q = (TkyQueue*)obj;
+    for (size_t i = 0; i < q->len; i++) {
+        size_t idx = (q->head + i) % q->buf_cap;
+        tky_release(q->items[idx]);
+    }
+    free(q->items);
+    free(q->take_waiters.data);
+    free(q->offer_waiters.data);
+    pthread_mutex_destroy(&q->mu);
+}
+
+static TkyVal tky_queue_new(bool bounded, int64_t cap) {
+    TkyQueue* q = (TkyQueue*)tky_alloc_obj(
+        sizeof(TkyQueue),
+        TKY_OBJ_QUEUE,
+        0,
+        tky_queue_drop
+    );
+    pthread_mutex_init(&q->mu, NULL);
+    q->bounded = bounded;
+    q->max_cap = bounded ? (size_t)(cap < 1 ? 1 : cap) : 0;
+    q->buf_cap = bounded ? q->max_cap : 8;
+    q->items = (TkyVal*)calloc(q->buf_cap, sizeof(TkyVal));
+    q->head = 0;
+    q->len = 0;
+    q->take_waiters.data = NULL;
+    q->take_waiters.len = 0;
+    q->take_waiters.cap = 0;
+    q->offer_waiters.data = NULL;
+    q->offer_waiters.len = 0;
+    q->offer_waiters.cap = 0;
+    return tky_obj(&q->hdr);
+}
+
+TkyVal tky_queue_bounded(int64_t cap) {
+    return tky_queue_new(true, cap);
+}
+
+TkyVal tky_queue_unbounded(void) {
+    return tky_queue_new(false, 0);
+}
+
+static void queue_offer_cancel_wake(TkyFiber* f, void* arg) {
+    TkyQueue* q = (TkyQueue*)arg;
+    pthread_mutex_lock(&q->mu);
+    bool removed = waitlist_remove(&q->offer_waiters, f);
+    pthread_mutex_unlock(&q->mu);
+    if (removed) sched_enqueue(f);
+}
+
+static void queue_take_cancel_wake(TkyFiber* f, void* arg) {
+    TkyQueue* q = (TkyQueue*)arg;
+    pthread_mutex_lock(&q->mu);
+    bool removed = waitlist_remove(&q->take_waiters, f);
+    pthread_mutex_unlock(&q->mu);
+    if (removed) sched_enqueue(f);
+}
+
+static void queue_offer_park_commit(TkyFiber* f, void* arg) {
+    TkyQueue* q = (TkyQueue*)arg;
+    pthread_mutex_lock(&q->mu);
+    if (!q->bounded || q->len < q->max_cap || fiber_is_cancelled_unmasked(f)) {
+        pthread_mutex_unlock(&q->mu);
+        sched_enqueue(f);
+        return;
+    }
+    fiber_wait_set(f, queue_offer_cancel_wake, &q->hdr);
+    waitlist_push(&q->offer_waiters, f);
+    pthread_mutex_unlock(&q->mu);
+}
+
+static void queue_take_park_commit(TkyFiber* f, void* arg) {
+    TkyQueue* q = (TkyQueue*)arg;
+    pthread_mutex_lock(&q->mu);
+    if (q->len > 0 || fiber_is_cancelled_unmasked(f)) {
+        pthread_mutex_unlock(&q->mu);
+        sched_enqueue(f);
+        return;
+    }
+    fiber_wait_set(f, queue_take_cancel_wake, &q->hdr);
+    waitlist_push(&q->take_waiters, f);
+    pthread_mutex_unlock(&q->mu);
+}
+
+TkyStatus tky_queue_offer(TkyFiberCtx* ctx, TkyVal qv, TkyVal v) {
+    TkyQueue* q = (TkyQueue*)qv.obj;
+    TkyFiber* self = (TkyFiber*)ctx->fiber;
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        if (!q->bounded || q->len < q->max_cap) {
+            if (!q->bounded && q->len == q->buf_cap) {
+                size_t new_cap = q->buf_cap * 2;
+                TkyVal* next = (TkyVal*)calloc(new_cap, sizeof(TkyVal));
+                for (size_t i = 0; i < q->len; i++) {
+                    next[i] = q->items[(q->head + i) % q->buf_cap];
+                }
+                free(q->items);
+                q->items = next;
+                q->head = 0;
+                q->buf_cap = new_cap;
+            }
+            size_t tail = (q->head + q->len) % q->buf_cap;
+            q->items[tail] = tky_retain(v);
+            q->len++;
+            TkyFiber* taker = waitlist_pop_front(&q->take_waiters);
+            if (taker) fiber_wait_clear(taker);
+            pthread_mutex_unlock(&q->mu);
+            if (taker) sched_enqueue(taker);
+            return TKY_DONE_OK;
+        }
+        bool cancelled = fiber_is_cancelled_unmasked(self);
+        pthread_mutex_unlock(&q->mu);
+        if (cancelled) {
+            return TKY_DONE_CANCELLED;
+        }
+        self->park_commit_fn = queue_offer_park_commit;
+        self->park_commit_arg = q;
+        fiber_yield_to_sched(self, PARK_WAIT);
+    }
+}
+
+TkyStatus tky_queue_take(TkyFiberCtx* ctx, TkyVal qv, TkyOutcome* out) {
+    TkyQueue* q = (TkyQueue*)qv.obj;
+    TkyFiber* self = (TkyFiber*)ctx->fiber;
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        if (q->len > 0) {
+            TkyVal item = q->items[q->head];
+            q->items[q->head] = tky_unit();
+            q->head = (q->head + 1) % q->buf_cap;
+            q->len--;
+            TkyFiber* offerer = waitlist_pop_front(&q->offer_waiters);
+            if (offerer) fiber_wait_clear(offerer);
+            pthread_mutex_unlock(&q->mu);
+            if (offerer) sched_enqueue(offerer);
+            out->value = item;
+            return TKY_DONE_OK;
+        }
+        bool cancelled = fiber_is_cancelled_unmasked(self);
+        pthread_mutex_unlock(&q->mu);
+        if (cancelled) {
+            out->value = tky_unit();
+            return TKY_DONE_CANCELLED;
+        }
+        self->park_commit_fn = queue_take_park_commit;
+        self->park_commit_arg = q;
+        fiber_yield_to_sched(self, PARK_WAIT);
+    }
+}
+
+int64_t tky_queue_size(TkyVal qv) {
+    TkyQueue* q = (TkyQueue*)qv.obj;
+    pthread_mutex_lock(&q->mu);
+    int64_t n = (int64_t)q->len;
+    pthread_mutex_unlock(&q->mu);
+    return n;
+}
+
+/* ---- Semaphore ---- */
+
+typedef struct {
+    TkyObjHeader hdr;
+    pthread_mutex_t mu;
+    int64_t available;
+    TkyWaitList waiters;
+} TkySemaphore;
+
+typedef struct {
+    TkySemaphore* sem;
+    int64_t need;
+} TkySemWaitReq;
+
+static void tky_semaphore_drop(TkyObjHeader* obj) {
+    TkySemaphore* s = (TkySemaphore*)obj;
+    free(s->waiters.data);
+    pthread_mutex_destroy(&s->mu);
+}
+
+TkyVal tky_semaphore_make(int64_t permits) {
+    TkySemaphore* s = (TkySemaphore*)tky_alloc_obj(
+        sizeof(TkySemaphore),
+        TKY_OBJ_SEMAPHORE,
+        0,
+        tky_semaphore_drop
+    );
+    pthread_mutex_init(&s->mu, NULL);
+    s->available = permits < 0 ? 0 : permits;
+    s->waiters.data = NULL;
+    s->waiters.len = 0;
+    s->waiters.cap = 0;
+    return tky_obj(&s->hdr);
+}
+
+static void sem_cancel_wake(TkyFiber* f, void* arg) {
+    TkySemaphore* s = (TkySemaphore*)arg;
+    pthread_mutex_lock(&s->mu);
+    bool removed = waitlist_remove(&s->waiters, f);
+    pthread_mutex_unlock(&s->mu);
+    if (removed) sched_enqueue(f);
+}
+
+static void sem_park_commit(TkyFiber* f, void* arg) {
+    TkySemWaitReq* req = (TkySemWaitReq*)arg;
+    TkySemaphore* s = req->sem;
+    pthread_mutex_lock(&s->mu);
+    if (s->available >= req->need || fiber_is_cancelled_unmasked(f)) {
+        pthread_mutex_unlock(&s->mu);
+        sched_enqueue(f);
+        return;
+    }
+    fiber_wait_set(f, sem_cancel_wake, &s->hdr);
+    waitlist_push(&s->waiters, f);
+    pthread_mutex_unlock(&s->mu);
+}
+
+TkyStatus tky_semaphore_with_permits(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal sem_val,
+    int64_t permits,
+    TkyVal thunk,
+    TkyOutcome* out
+) {
+    TkyVal unit_arg = tky_unit();
+    if (permits <= 0) {
+        return tky_closure_call(ctx, env, thunk, 1, &unit_arg, out);
+    }
+    TkySemaphore* s = (TkySemaphore*)sem_val.obj;
+    TkyFiber* self = (TkyFiber*)ctx->fiber;
+
+    for (;;) {
+        pthread_mutex_lock(&s->mu);
+        if (s->available >= permits) {
+            s->available -= permits;
+            pthread_mutex_unlock(&s->mu);
+            break;
+        }
+        bool cancelled = fiber_is_cancelled_unmasked(self);
+        pthread_mutex_unlock(&s->mu);
+        if (cancelled) {
+            out->value = tky_unit();
+            return TKY_DONE_CANCELLED;
+        }
+        TkySemWaitReq req = { s, permits };
+        self->park_commit_fn = sem_park_commit;
+        self->park_commit_arg = &req;
+        fiber_yield_to_sched(self, PARK_WAIT);
+    }
+
+    TkyOutcome body_out = { tky_unit() };
+    TkyStatus body_st = tky_closure_call(ctx, env, thunk, 1, &unit_arg, &body_out);
+
+    atomic_fetch_add_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+    pthread_mutex_lock(&s->mu);
+    s->available += permits;
+    TkyFiber** to_wake = s->waiters.data;
+    size_t n = s->waiters.len;
+    s->waiters.data = NULL;
+    s->waiters.len = 0;
+    s->waiters.cap = 0;
+    for (size_t i = 0; i < n; i++) {
+        fiber_wait_clear(to_wake[i]);
+    }
+    pthread_mutex_unlock(&s->mu);
+    for (size_t i = 0; i < n; i++) {
+        sched_enqueue(to_wake[i]);
+    }
+    free(to_wake);
+    atomic_fetch_sub_explicit(&ctx->cancel_mask_depth, 1, memory_order_acq_rel);
+
+    *out = body_out;
+    return body_st;
+}
+
 /* IO & Test Assertions */
 void tky_io_println(TkyVal s) {
     printf("%s\n", tky_str_cstr(s));
@@ -2078,12 +2995,24 @@ void tky_cl_layer_single(TkyVal* dst, uint32_t cap_slot, const TkyVal* vtable) {
     tky_cl_store(dst, tky_layer_single(cap_slot, *vtable));
 }
 
+void tky_cl_layer_effect(TkyVal* dst, uint32_t cap_slot, const TkyVal* build_fn) {
+    tky_cl_store(dst, tky_layer_effect(cap_slot, *build_fn));
+}
+
+void tky_cl_layer_scoped(TkyVal* dst, uint32_t cap_slot, const TkyVal* acquire_fn, const TkyVal* release_fn, const TkyVal* make_fn) {
+    tky_cl_store(dst, tky_layer_scoped(cap_slot, *acquire_fn, *release_fn, *make_fn));
+}
+
 void tky_cl_layer_merge(TkyVal* dst, const TkyVal* base, const TkyVal* other) {
     tky_cl_store(dst, tky_layer_merge(*base, *other));
 }
 
 void tky_cl_env_apply_layer(TkyEnv* dst, const TkyEnv* src, const TkyVal* layer) {
     tky_env_apply_layer(dst, src, *layer);
+}
+
+TkyStatus tky_cl_layer_provide(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* layer, const TkyVal* body_thunk, TkyOutcome* out) {
+    return tky_layer_provide(ctx, env, *layer, *body_thunk, out);
 }
 
 void tky_cl_slab_from_list(TkyVal* dst, const TkyVal* list) {
@@ -2134,8 +3063,84 @@ TkyStatus tky_cl_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* th
     return tky_fiber_all(ctx, env, *thunk_list, out);
 }
 
+TkyStatus tky_cl_fiber_race(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out) {
+    return tky_fiber_race(ctx, env, *left_thunk, *right_thunk, out);
+}
+
+TkyStatus tky_cl_clock_timeout(TkyFiberCtx* ctx, const TkyEnv* env, int64_t ms, const TkyVal* thunk, TkyOutcome* out) {
+    return tky_clock_timeout(ctx, env, ms, *thunk, out);
+}
+
 TkyStatus tky_cl_scope_acquire_release(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* acquire_thunk, const TkyVal* release_fn, const TkyVal* use_fn, TkyOutcome* out) {
     return tky_scope_acquire_release(ctx, env, *acquire_thunk, *release_fn, *use_fn, out);
+}
+
+TkyStatus tky_cl_scope_ensuring(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* body_thunk, const TkyVal* finalizer_thunk, TkyOutcome* out) {
+    return tky_scope_ensuring(ctx, env, *body_thunk, *finalizer_thunk, out);
+}
+
+TkyStatus tky_cl_scope_on_interrupt(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* body_thunk, const TkyVal* interrupt_thunk, TkyOutcome* out) {
+    return tky_scope_on_interrupt(ctx, env, *body_thunk, *interrupt_thunk, out);
+}
+
+void tky_cl_schedule_recurs(TkyVal* dst, int64_t n) {
+    tky_cl_store(dst, tky_schedule_recurs(n));
+}
+
+void tky_cl_schedule_spaced(TkyVal* dst, int64_t ms) {
+    tky_cl_store(dst, tky_schedule_spaced(ms));
+}
+
+void tky_cl_schedule_exponential(TkyVal* dst, int64_t base_ms) {
+    tky_cl_store(dst, tky_schedule_exponential(base_ms));
+}
+
+void tky_cl_schedule_max_retries(TkyVal* dst, int64_t n, const TkyVal* sched) {
+    tky_cl_store(dst, tky_schedule_max_retries(n, *sched));
+}
+
+TkyStatus tky_cl_schedule_retry(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* sched, const TkyVal* thunk, TkyOutcome* out) {
+    return tky_schedule_retry(ctx, env, *sched, *thunk, out);
+}
+
+void tky_cl_deferred_make(TkyVal* dst) {
+    tky_cl_store(dst, tky_deferred_make());
+}
+
+uint8_t tky_cl_deferred_succeed(const TkyVal* d, const TkyVal* v) {
+    return tky_deferred_succeed(*d, *v) ? 1 : 0;
+}
+
+TkyStatus tky_cl_deferred_await(TkyFiberCtx* ctx, const TkyVal* d, TkyOutcome* out) {
+    return tky_deferred_await(ctx, *d, out);
+}
+
+void tky_cl_queue_bounded(TkyVal* dst, int64_t cap) {
+    tky_cl_store(dst, tky_queue_bounded(cap));
+}
+
+void tky_cl_queue_unbounded(TkyVal* dst) {
+    tky_cl_store(dst, tky_queue_unbounded());
+}
+
+TkyStatus tky_cl_queue_offer(TkyFiberCtx* ctx, const TkyVal* q, const TkyVal* v) {
+    return tky_queue_offer(ctx, *q, *v);
+}
+
+TkyStatus tky_cl_queue_take(TkyFiberCtx* ctx, const TkyVal* q, TkyOutcome* out) {
+    return tky_queue_take(ctx, *q, out);
+}
+
+int64_t tky_cl_queue_size(const TkyVal* q) {
+    return tky_queue_size(*q);
+}
+
+void tky_cl_semaphore_make(TkyVal* dst, int64_t permits) {
+    tky_cl_store(dst, tky_semaphore_make(permits));
+}
+
+TkyStatus tky_cl_semaphore_with_permits(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* sem, int64_t permits, const TkyVal* thunk, TkyOutcome* out) {
+    return tky_semaphore_with_permits(ctx, env, *sem, permits, *thunk, out);
 }
 
 void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b) {

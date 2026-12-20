@@ -780,3 +780,78 @@ fn e2e_lsp_stdio_pipe_hover_definition_and_diagnostics() {
         fs::canonicalize(&amount_file).unwrap()
     );
 }
+
+#[test]
+fn e2e_effect_stdlib_demo_c11_cranelift_and_wasm() {
+    let demo = repo_root().join("examples/effect_stdlib_demo");
+
+    // 1. C11 backend (1 worker and 4 workers, asserting 0 leaks on exit)
+    let c_built = cmd_build(&demo).expect("C11 build of effect_stdlib_demo");
+    for workers in ["1", "4"] {
+        let out = Command::new(&c_built.binary_path)
+            .env("TKY_WORKERS", workers)
+            .output()
+            .expect("run C11 effect_stdlib_demo");
+        assert!(
+            out.status.success(),
+            "C11 effect_stdlib_demo (TKY_WORKERS={}) failed: stderr={}",
+            workers,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("=== All Phase 4 demos passed ==="),
+            "C11 unexpected stdout: {}",
+            stdout
+        );
+    }
+
+    // 2. Cranelift backend (4 workers, asserting 0 leaks on exit)
+    let cl_built = cmd_build_cranelift(&demo).expect("Cranelift build of effect_stdlib_demo");
+    let cl_out = Command::new(&cl_built.binary_path)
+        .env("TKY_WORKERS", "4")
+        .output()
+        .expect("run Cranelift effect_stdlib_demo");
+    assert!(
+        cl_out.status.success(),
+        "Cranelift effect_stdlib_demo failed: stderr={}",
+        String::from_utf8_lossy(&cl_out.stderr)
+    );
+    let cl_stdout = String::from_utf8_lossy(&cl_out.stdout);
+    assert!(
+        cl_stdout.contains("=== All Phase 4 demos passed ==="),
+        "Cranelift unexpected stdout: {}",
+        cl_stdout
+    );
+
+    // 3. Wasm JSPI backend on Node v26 + effect@4.1.5 (asserting liveAllocations == 0)
+    let wasm_built = cmd_build_wasm(&demo).expect("Wasm build of effect_stdlib_demo");
+    let node_bin = find_node_bin();
+    let probe = format!(
+        "import {{ loadModule }} from {:?}; \
+         const mod = await loadModule(); \
+         await mod.fn.main(); \
+         const leaks = mod.liveAllocations(); \
+         if (leaks !== 0n) {{ console.error('WASM LEAK:', leaks); process.exit(2); }}",
+        wasm_built.mjs_path.to_str().unwrap()
+    );
+    let wasm_out = Command::new(&node_bin)
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&probe)
+        .current_dir(repo_root())
+        .output()
+        .expect("run Wasm effect_stdlib_demo in Node");
+    assert!(
+        wasm_out.status.success(),
+        "Wasm JSPI effect_stdlib_demo failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&wasm_out.stdout),
+        String::from_utf8_lossy(&wasm_out.stderr)
+    );
+    let wasm_stdout = String::from_utf8_lossy(&wasm_out.stdout);
+    assert!(
+        wasm_stdout.contains("=== All Phase 4 demos passed ==="),
+        "Wasm unexpected stdout: {}",
+        wasm_stdout
+    );
+}

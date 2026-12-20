@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub type PkgId = usize;
@@ -28,6 +28,7 @@ impl fmt::Display for CapId {
 pub const BUILTIN_REFINEMENT_ERROR_TAG: u32 = 900_001;
 pub const BUILTIN_IO_ERROR_TAG: u32 = 900_002;
 pub const BUILTIN_TS_EVAL_ERROR_TAG: u32 = 900_003;
+pub const BUILTIN_TIMEOUT_ERROR_TAG: u32 = 900_004;
 
 pub fn builtin_refinement_error_id() -> DefId {
     DefId {
@@ -47,6 +48,13 @@ pub fn builtin_ts_eval_error_id() -> DefId {
     DefId {
         pkg: usize::MAX,
         name: "TsEvalError".to_string(),
+    }
+}
+
+pub fn builtin_timeout_error_id() -> DefId {
+    DefId {
+        pkg: usize::MAX,
+        name: "TimeoutError".to_string(),
     }
 }
 
@@ -92,18 +100,26 @@ pub enum Ty {
     Never,
     Ref,
     Buf,
+    Schedule,
+    Semaphore,
     Var(TyVarId),
+    Param(String),
     Tuple(Vec<Ty>),
     List(Box<Ty>),
     Vec(Box<Ty>),
     Map(Box<Ty>),
     Slab(Box<Ty>),
+    Deferred(Box<Ty>),
+    Queue(Box<Ty>),
     Fiber(Box<Ty>, EffectRow),
     Named(DefId),
+    Applied(DefId, Vec<Ty>),
     Refined(DefId, Box<Ty>),
     Error(DefId),
+    OpTable(BTreeMap<String, Ty>),
     Layer {
         provides: BTreeSet<CapId>,
+        errors: BTreeSet<DefId>,
         requires: BTreeSet<CapId>,
     },
     Fn {
@@ -123,7 +139,10 @@ impl fmt::Display for Ty {
             Ty::Never => write!(f, "Never"),
             Ty::Ref => write!(f, "Ref"),
             Ty::Buf => write!(f, "Buf"),
+            Ty::Schedule => write!(f, "Schedule"),
+            Ty::Semaphore => write!(f, "Semaphore"),
             Ty::Var(id) => write!(f, "?t{}", id),
+            Ty::Param(name) => write!(f, "{}", name),
             Ty::Tuple(elems) => {
                 write!(f, "(")?;
                 for (i, e) in elems.iter().enumerate() {
@@ -138,14 +157,32 @@ impl fmt::Display for Ty {
             Ty::Vec(inner) => write!(f, "Vec {}", inner),
             Ty::Map(inner) => write!(f, "Map {}", inner),
             Ty::Slab(inner) => write!(f, "Slab {}", inner),
+            Ty::Deferred(inner) => write!(f, "Deferred {}", inner),
+            Ty::Queue(inner) => write!(f, "Queue {}", inner),
             Ty::Fiber(inner, _) => write!(f, "Fiber {}", inner),
             Ty::Named(d) => write!(f, "{}", d.name),
+            Ty::Applied(d, args) => {
+                write!(f, "{}", d.name)?;
+                for a in args {
+                    write!(f, " {}", a)?;
+                }
+                Ok(())
+            }
             Ty::Refined(d, _) => write!(f, "{}", d.name),
             Ty::Error(d) => write!(f, "error {}", d.name),
-            Ty::Layer { provides, requires } => {
+            Ty::OpTable(ops) => {
+                let names: Vec<_> = ops.keys().cloned().collect();
+                write!(f, "{{ {} }}", names.join(", "))
+            }
+            Ty::Layer { provides, errors, requires } => {
                 let p: Vec<_> = provides.iter().map(|c| c.to_string()).collect();
                 let r: Vec<_> = requires.iter().map(|c| c.to_string()).collect();
-                write!(f, "Layer {{{}}} with {{{}}}", p.join(", "), r.join(", "))
+                write!(f, "Layer {{{}}}", p.join(", "))?;
+                if !errors.is_empty() {
+                    let es: Vec<_> = errors.iter().map(|e| e.name.as_str()).collect();
+                    write!(f, " ! [{}]", es.join(" | "))?;
+                }
+                write!(f, " with {{{}}}", r.join(", "))
             }
             Ty::Fn { params, ret, effects } => {
                 for p in params {

@@ -27,6 +27,12 @@ pub const TKY_OBJ_REF: i32 = 11;
 pub const TKY_OBJ_BUF: i32 = 12;
 pub const TKY_OBJ_VEC: i32 = 13;
 pub const TKY_OBJ_MAP: i32 = 14;
+pub const TKY_OBJ_DEFERRED: i32 = 15;
+pub const TKY_OBJ_QUEUE: i32 = 16;
+pub const TKY_OBJ_SEMAPHORE: i32 = 17;
+pub const TKY_OBJ_SCHEDULE: i32 = 18;
+
+const TKY_LAYER_ENTRY_SIZE: i32 = 72;
 
 pub const TKY_MAX_CAPS: i32 = 64;
 pub const TKY_ENV_SIZE: i32 = TKY_MAX_CAPS * 16; // 1024 bytes
@@ -70,6 +76,20 @@ pub struct RuntimeIdx {
     pub host_env_args: Option<u32>,
     pub host_env_get_or: Option<u32>,
     pub host_proc_run: Option<u32>,
+    pub host_fiber_race: Option<u32>,
+    pub host_clock_timeout: Option<u32>,
+    pub host_sync_handle_drop: Option<u32>,
+    pub host_deferred_make: Option<u32>,
+    pub host_deferred_succeed: Option<u32>,
+    pub host_deferred_await: Option<u32>,
+    pub host_queue_bounded: Option<u32>,
+    pub host_queue_unbounded: Option<u32>,
+    pub host_queue_offer: Option<u32>,
+    pub host_queue_take: Option<u32>,
+    pub host_queue_size: Option<u32>,
+    pub host_semaphore_make: Option<u32>,
+    pub host_semaphore_acquire: Option<u32>,
+    pub host_semaphore_release: Option<u32>,
 
     // Runtime functions
     pub alloc_raw: u32,
@@ -99,7 +119,10 @@ pub struct RuntimeIdx {
     pub closure_new: u32,
     pub closure_call: u32,
     pub layer_single: u32,
+    pub layer_effect: u32,
+    pub layer_scoped: u32,
     pub layer_merge: u32,
+    pub layer_provide: u32,
     pub env_apply_layer: u32,
     pub env_get_cap_op: u32,
     pub slab_alloc: u32,
@@ -113,6 +136,15 @@ pub struct RuntimeIdx {
     pub list_map: u32,
     pub list_fold: u32,
     pub scope_acquire_release: u32,
+    pub scope_ensuring: u32,
+    pub scope_on_interrupt: u32,
+    pub schedule_recurs: u32,
+    pub schedule_spaced: u32,
+    pub schedule_exponential: u32,
+    pub schedule_max_retries: u32,
+    pub schedule_retry: u32,
+    pub make_sync_handle: Option<u32>,
+    pub semaphore_with_permits: Option<u32>,
     pub run_thunk: u32,
     pub make_fiber_handle: u32,
     pub make_js_closure: u32,
@@ -262,6 +294,60 @@ impl RuntimeIdx {
             None
         };
 
+        let host_fiber_race = if feat.uses_fiber_race {
+            Some(m.add_import_func(
+                "tky_host",
+                "fiber_race",
+                vec![I32, I32, I32, I64, I32, I64, I32],
+                vec![I32],
+            ))
+        } else {
+            None
+        };
+
+        let host_clock_timeout = if feat.uses_clock_timeout {
+            Some(m.add_import_func(
+                "tky_host",
+                "clock_timeout",
+                vec![I32, I32, I64, I32, I64, I32],
+                vec![I32],
+            ))
+        } else {
+            None
+        };
+
+        let (
+            host_sync_handle_drop,
+            host_deferred_make,
+            host_deferred_succeed,
+            host_deferred_await,
+            host_queue_bounded,
+            host_queue_unbounded,
+            host_queue_offer,
+            host_queue_take,
+            host_queue_size,
+            host_semaphore_make,
+            host_semaphore_acquire,
+            host_semaphore_release,
+        ) = if feat.uses_sync {
+            (
+                Some(m.add_import_func("tky_host", "sync_handle_drop", vec![I32, I32], vec![])),
+                Some(m.add_import_func("tky_host", "deferred_make", vec![], vec![I32])),
+                Some(m.add_import_func("tky_host", "deferred_succeed", vec![I32, I32, I64], vec![I32])),
+                Some(m.add_import_func("tky_host", "deferred_await", vec![I32, I32, I32], vec![I32])),
+                Some(m.add_import_func("tky_host", "queue_bounded", vec![I64], vec![I32])),
+                Some(m.add_import_func("tky_host", "queue_unbounded", vec![], vec![I32])),
+                Some(m.add_import_func("tky_host", "queue_offer", vec![I32, I32, I32, I64], vec![I32])),
+                Some(m.add_import_func("tky_host", "queue_take", vec![I32, I32, I32], vec![I32])),
+                Some(m.add_import_func("tky_host", "queue_size", vec![I32], vec![I64])),
+                Some(m.add_import_func("tky_host", "semaphore_make", vec![I64], vec![I32])),
+                Some(m.add_import_func("tky_host", "semaphore_acquire", vec![I32, I32, I64], vec![I32])),
+                Some(m.add_import_func("tky_host", "semaphore_release", vec![I32, I64], vec![])),
+            )
+        } else {
+            (None, None, None, None, None, None, None, None, None, None, None, None)
+        };
+
         // Runtime defined functions
         let alloc_raw = m.declare_func(vec![I32, I32], vec![I32]);
         let free_raw = m.declare_func(vec![I32], vec![]);
@@ -290,7 +376,12 @@ impl RuntimeIdx {
         let closure_new = m.declare_func(vec![I32, I32, I32], vec![I32]);
         let closure_call = m.declare_func(vec![I32, I32, I32, I64, I32, I32, I32], vec![I32]);
         let layer_single = m.declare_func(vec![I32, I32, I64], vec![I32]);
+        let layer_effect = m.declare_func(vec![I32, I32, I64], vec![I32]);
+        let layer_scoped =
+            m.declare_func(vec![I32, I32, I64, I32, I64, I32, I64], vec![I32]);
         let layer_merge = m.declare_func(vec![I32, I64, I32, I64], vec![I32]);
+        let layer_provide =
+            m.declare_func(vec![I32, I32, I32, I64, I32, I64, I32], vec![I32]);
         let env_apply_layer = m.declare_func(vec![I32, I32, I32, I64], vec![]);
         let env_get_cap_op = m.declare_func(vec![I32, I32, I32, I32], vec![]);
         let slab_alloc = m.declare_func(vec![I64], vec![I32]);
@@ -308,6 +399,24 @@ impl RuntimeIdx {
             vec![I32, I32, I32, I64, I32, I64, I32, I64, I32],
             vec![I32],
         );
+        let scope_ensuring =
+            m.declare_func(vec![I32, I32, I32, I64, I32, I64, I32], vec![I32]);
+        let scope_on_interrupt =
+            m.declare_func(vec![I32, I32, I32, I64, I32, I64, I32], vec![I32]);
+        let schedule_recurs = m.declare_func(vec![I64], vec![I32]);
+        let schedule_spaced = m.declare_func(vec![I64], vec![I32]);
+        let schedule_exponential = m.declare_func(vec![I64], vec![I32]);
+        let schedule_max_retries = m.declare_func(vec![I64, I32, I64], vec![I32]);
+        let schedule_retry =
+            m.declare_func(vec![I32, I32, I32, I64, I32, I64, I32], vec![I32]);
+        let (make_sync_handle, semaphore_with_permits) = if feat.uses_sync {
+            (
+                Some(m.declare_func(vec![I32, I32], vec![I32])),
+                Some(m.declare_func(vec![I32, I32, I32, I64, I64, I32, I64, I32], vec![I32])),
+            )
+        } else {
+            (None, None)
+        };
         let run_thunk = m.declare_func(vec![I32, I32, I32, I64, I32], vec![I32]);
         let make_fiber_handle = m.declare_func(vec![I32], vec![I32]);
         let make_js_closure = m.declare_func(vec![I32], vec![I32]);
@@ -395,6 +504,20 @@ impl RuntimeIdx {
             host_env_args,
             host_env_get_or,
             host_proc_run,
+            host_fiber_race,
+            host_clock_timeout,
+            host_sync_handle_drop,
+            host_deferred_make,
+            host_deferred_succeed,
+            host_deferred_await,
+            host_queue_bounded,
+            host_queue_unbounded,
+            host_queue_offer,
+            host_queue_take,
+            host_queue_size,
+            host_semaphore_make,
+            host_semaphore_acquire,
+            host_semaphore_release,
             alloc_raw,
             free_raw,
             memzero,
@@ -422,7 +545,10 @@ impl RuntimeIdx {
             closure_new,
             closure_call,
             layer_single,
+            layer_effect,
+            layer_scoped,
             layer_merge,
+            layer_provide,
             env_apply_layer,
             env_get_cap_op,
             slab_alloc,
@@ -436,6 +562,15 @@ impl RuntimeIdx {
             list_map,
             list_fold,
             scope_acquire_release,
+            scope_ensuring,
+            scope_on_interrupt,
+            schedule_recurs,
+            schedule_spaced,
+            schedule_exponential,
+            schedule_max_retries,
+            schedule_retry,
+            make_sync_handle,
+            semaphore_with_permits,
             run_thunk,
             make_fiber_handle,
             make_js_closure,
@@ -504,7 +639,10 @@ impl RuntimeIdx {
         self.emit_closure_new(m);
         self.emit_closure_call(m);
         self.emit_layer_single(m);
+        self.emit_layer_effect(m);
+        self.emit_layer_scoped(m);
         self.emit_layer_merge(m);
+        self.emit_layer_provide(m);
         self.emit_env_apply_layer(m);
         self.emit_env_get_cap_op(m);
         self.emit_slab_alloc(m);
@@ -518,6 +656,17 @@ impl RuntimeIdx {
         self.emit_list_map(m);
         self.emit_list_fold(m);
         self.emit_scope_acquire_release(m);
+        self.emit_scope_ensuring(m);
+        self.emit_scope_on_interrupt(m);
+        self.emit_schedule_recurs(m);
+        self.emit_schedule_spaced(m);
+        self.emit_schedule_exponential(m);
+        self.emit_schedule_max_retries(m);
+        self.emit_schedule_retry(m);
+        if self.make_sync_handle.is_some() {
+            self.emit_make_sync_handle(m);
+            self.emit_semaphore_with_permits(m);
+        }
         self.emit_run_thunk(m);
         self.emit_make_fiber_handle(m);
         self.emit_make_js_closure(m);
@@ -990,7 +1139,7 @@ impl RuntimeIdx {
         b.end();
         b.end();
 
-        // Layer(10): count at offset 16, entries[] at offset 24 (each 24B: cap_slot@0, vtable@8..24)
+        // Layer(10): count at offset 16, entries[] at offset 24 (each 72B: cap_slot@0, vtable@8, build_fn@24, release_fn@40, make_fn@56)
         b.local_get(kind);
         b.i32_const(TKY_OBJ_LAYER);
         b.i32_eq();
@@ -1010,14 +1159,17 @@ impl RuntimeIdx {
         b.i32_const(24);
         b.i32_add();
         b.local_get(i);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
-        b.local_tee(elem_ptr);
-        b.i32_load(2, 8);
-        b.local_get(elem_ptr);
-        b.i64_load(3, 16);
-        b.call(self.release);
+        b.local_set(elem_ptr);
+        for off in [8u32, 24, 40, 56] {
+            b.local_get(elem_ptr);
+            b.i32_load(2, off);
+            b.local_get(elem_ptr);
+            b.i64_load(3, off + 8);
+            b.call(self.release);
+        }
         b.local_get(i);
         b.i32_const(1);
         b.i32_add();
@@ -1036,6 +1188,27 @@ impl RuntimeIdx {
         b.i32_load(2, 16);
         b.call(self.host_fiber_handle_drop);
         b.end();
+
+        // Deferred(15) / Queue(16) / Semaphore(17): handle_id at offset 16
+        if let Some(host_sync_drop) = self.host_sync_handle_drop {
+            b.local_get(kind);
+            b.i32_const(TKY_OBJ_DEFERRED);
+            b.i32_eq();
+            b.local_get(kind);
+            b.i32_const(TKY_OBJ_QUEUE);
+            b.i32_eq();
+            b.i32_or();
+            b.local_get(kind);
+            b.i32_const(TKY_OBJ_SEMAPHORE);
+            b.i32_eq();
+            b.i32_or();
+            b.if_(BlockType::Empty);
+            b.local_get(kind);
+            b.local_get(0);
+            b.i32_load(2, 16);
+            b.call(host_sync_drop);
+            b.end();
+        }
 
         // Buf(12): data_ptr at offset 24
         b.local_get(kind);
@@ -2185,7 +2358,7 @@ impl RuntimeIdx {
     fn emit_layer_single(&self, m: &mut WasmModule) {
         let mut b = FuncBody::new(3);
         let obj = b.add_local(ValType::I32);
-        b.i32_const(48); // 24 + 1*24
+        b.i32_const(24 + TKY_LAYER_ENTRY_SIZE);
         b.i32_const(8);
         b.i32_const(TKY_OBJ_LAYER);
         b.i32_const(0);
@@ -2212,6 +2385,89 @@ impl RuntimeIdx {
 
         b.local_get(obj);
         m.define_func_body(self.layer_single, b);
+    }
+
+    // ---- layer_effect(cap_slot: i32, bf_tag: i32, bf_val: i64) -> i32 ----
+    fn emit_layer_effect(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(3);
+        let obj = b.add_local(ValType::I32);
+        b.i32_const(24 + TKY_LAYER_ENTRY_SIZE);
+        b.i32_const(8);
+        b.i32_const(TKY_OBJ_LAYER);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+
+        b.local_get(obj);
+        b.i32_const(1);
+        b.i32_store(2, 16);
+        b.local_get(obj);
+        b.local_get(0);
+        b.i32_store(2, 24); // cap_slot
+        b.local_get(obj);
+        b.local_get(1);
+        b.i32_store(2, 48); // build_fn.tag (24 + 24)
+        b.local_get(obj);
+        b.local_get(2);
+        b.i64_store(3, 56); // build_fn.val (24 + 32)
+        b.local_get(1);
+        b.local_get(2);
+        b.call(self.retain);
+
+        b.local_get(obj);
+        m.define_func_body(self.layer_effect, b);
+    }
+
+    // ---- layer_scoped(cap_slot, acq_tag, acq_val, rel_tag, rel_val, mk_tag, mk_val) -> i32 ----
+    fn emit_layer_scoped(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(7);
+        let obj = b.add_local(ValType::I32);
+        b.i32_const(24 + TKY_LAYER_ENTRY_SIZE);
+        b.i32_const(8);
+        b.i32_const(TKY_OBJ_LAYER);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+
+        b.local_get(obj);
+        b.i32_const(1);
+        b.i32_store(2, 16);
+        b.local_get(obj);
+        b.local_get(0);
+        b.i32_store(2, 24); // cap_slot
+        // build_fn = acquire_fn @ 24+24=48
+        b.local_get(obj);
+        b.local_get(1);
+        b.i32_store(2, 48);
+        b.local_get(obj);
+        b.local_get(2);
+        b.i64_store(3, 56);
+        b.local_get(1);
+        b.local_get(2);
+        b.call(self.retain);
+        // release_fn @ 24+40=64
+        b.local_get(obj);
+        b.local_get(3);
+        b.i32_store(2, 64);
+        b.local_get(obj);
+        b.local_get(4);
+        b.i64_store(3, 72);
+        b.local_get(3);
+        b.local_get(4);
+        b.call(self.retain);
+        // make_fn @ 24+56=80
+        b.local_get(obj);
+        b.local_get(5);
+        b.i32_store(2, 80);
+        b.local_get(obj);
+        b.local_get(6);
+        b.i64_store(3, 88);
+        b.local_get(5);
+        b.local_get(6);
+        b.call(self.retain);
+
+        b.local_get(obj);
+        m.define_func_body(self.layer_scoped, b);
     }
 
     // ---- layer_merge(a_tag, a_val, b_tag, b_val) -> i32 ----
@@ -2244,7 +2500,7 @@ impl RuntimeIdx {
         b.local_get(ca);
         b.local_get(cb);
         b.i32_add();
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
         b.i32_const(8);
@@ -2272,7 +2528,7 @@ impl RuntimeIdx {
         b.i32_const(24);
         b.i32_add();
         b.local_get(i);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
         b.local_set(src);
@@ -2280,19 +2536,21 @@ impl RuntimeIdx {
         b.i32_const(24);
         b.i32_add();
         b.local_get(i);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
         b.local_set(dst);
         b.local_get(dst);
         b.local_get(src);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.call(self.memcpy);
-        b.local_get(dst);
-        b.i32_load(2, 8);
-        b.local_get(dst);
-        b.i64_load(3, 16);
-        b.call(self.retain);
+        for off in [8u32, 24, 40, 56] {
+            b.local_get(dst);
+            b.i32_load(2, off);
+            b.local_get(dst);
+            b.i64_load(3, off + 8);
+            b.call(self.retain);
+        }
         b.local_get(i);
         b.i32_const(1);
         b.i32_add();
@@ -2314,7 +2572,7 @@ impl RuntimeIdx {
         b.i32_const(24);
         b.i32_add();
         b.local_get(i);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
         b.local_set(src);
@@ -2324,19 +2582,21 @@ impl RuntimeIdx {
         b.local_get(ca);
         b.local_get(i);
         b.i32_add();
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
         b.local_set(dst);
         b.local_get(dst);
         b.local_get(src);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.call(self.memcpy);
-        b.local_get(dst);
-        b.i32_load(2, 8);
-        b.local_get(dst);
-        b.i64_load(3, 16);
-        b.call(self.retain);
+        for off in [8u32, 24, 40, 56] {
+            b.local_get(dst);
+            b.i32_load(2, off);
+            b.local_get(dst);
+            b.i64_load(3, off + 8);
+            b.call(self.retain);
+        }
         b.local_get(i);
         b.i32_const(1);
         b.i32_add();
@@ -2347,6 +2607,484 @@ impl RuntimeIdx {
 
         b.local_get(out);
         m.define_func_body(self.layer_merge, b);
+    }
+
+    // ---- layer_provide(ctx, env, layer_tag, layer_val, body_tag, body_val, out) -> status ----
+    fn emit_layer_provide(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(7);
+        let lptr = b.add_local(ValType::I32);
+        let n = b.add_local(ValType::I32);
+        let cur_env = b.add_local(ValType::I32);
+        let scratch = b.add_local(ValType::I32);
+        let step_out = b.add_local(ValType::I32);
+        let body_out = b.add_local(ValType::I32);
+        let rel_out = b.add_local(ValType::I32);
+        let arr = b.add_local(ValType::I32);
+        let i = b.add_local(ValType::I32);
+        let acquired = b.add_local(ValType::I32);
+        let st = b.add_local(ValType::I32);
+        let entry = b.add_local(ValType::I32);
+        let rec = b.add_local(ValType::I32);
+        let slot = b.add_local(ValType::I32);
+        let env_slot = b.add_local(ValType::I32);
+        let prev_cancel = b.add_local(ValType::I32);
+
+        b.local_get(3);
+        b.i32_wrap_i64();
+        b.local_set(lptr);
+
+        b.local_get(lptr);
+        b.i32_load(2, 16);
+        b.local_set(n);
+
+        // cur_env = copy of env
+        b.i32_const(TKY_ENV_SIZE);
+        b.i32_const(8);
+        b.call(self.alloc_raw);
+        b.local_set(cur_env);
+        b.local_get(cur_env);
+        b.local_get(1);
+        b.i32_const(TKY_ENV_SIZE);
+        b.call(self.memcpy);
+
+        // scratch = 64 + n * 64
+        b.i32_const(64);
+        b.local_get(n);
+        b.i32_const(64);
+        b.i32_mul();
+        b.i32_add();
+        b.i32_const(8);
+        b.call(self.alloc_raw);
+        b.local_set(scratch);
+        b.local_get(scratch);
+        b.i32_const(64);
+        b.local_get(n);
+        b.i32_const(64);
+        b.i32_mul();
+        b.i32_add();
+        b.call(self.memzero);
+
+        b.local_get(scratch);
+        b.i32_const(16);
+        b.i32_add();
+        b.local_set(step_out);
+        b.local_get(scratch);
+        b.i32_const(32);
+        b.i32_add();
+        b.local_set(body_out);
+        b.local_get(scratch);
+        b.i32_const(48);
+        b.i32_add();
+        b.local_set(rel_out);
+        b.local_get(scratch);
+        b.i32_const(64);
+        b.i32_add();
+        b.local_set(arr);
+
+        b.i32_const(TKY_DONE_OK);
+        b.local_set(st);
+        b.i32_const(0);
+        b.local_set(acquired);
+        b.i32_const(0);
+        b.local_set(i);
+
+        let acq_done = b.block(BlockType::Empty);
+        let acq_lp = b.loop_(BlockType::Empty);
+        b.local_get(i);
+        b.local_get(n);
+        b.i32_ge_u();
+        b.br_if_to(acq_done);
+
+        b.local_get(lptr);
+        b.i32_const(24);
+        b.i32_add();
+        b.local_get(i);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(entry);
+
+        b.local_get(arr);
+        b.local_get(i);
+        b.i32_const(64);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(rec);
+
+        b.local_get(entry);
+        b.i32_load(2, 0);
+        b.local_tee(slot);
+        b.i32_const(TKY_MAX_CAPS);
+        b.i32_lt_u();
+        b.if_(BlockType::Empty);
+        b.local_get(cur_env);
+        b.local_get(slot);
+        b.i32_const(16);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(env_slot);
+        b.local_get(rec);
+        b.local_get(env_slot);
+        b.i32_load(2, 0);
+        b.i32_store(2, 0);
+        b.local_get(rec);
+        b.local_get(env_slot);
+        b.i64_load(3, 8);
+        b.i64_store(3, 8);
+        b.end();
+
+        // Check build_fn.tag @ 24
+        b.local_get(entry);
+        b.i32_load(2, 24);
+        b.i32_const(TKY_TAG_UNIT);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        // Pure layer: built_vt = retain(vtable)
+        b.local_get(rec);
+        b.local_get(entry);
+        b.i32_load(2, 8);
+        b.i32_store(2, 16);
+        b.local_get(rec);
+        b.local_get(entry);
+        b.i64_load(3, 16);
+        b.i64_store(3, 24);
+        b.local_get(entry);
+        b.i32_load(2, 8);
+        b.local_get(entry);
+        b.i64_load(3, 16);
+        b.call(self.retain);
+        b.else_();
+        // Check make_fn.tag @ 56
+        b.local_get(entry);
+        b.i32_load(2, 56);
+        b.i32_const(TKY_TAG_UNIT);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        // Effect layer: built_vt = build_fn(())
+        b.local_get(0);
+        b.local_get(cur_env);
+        b.local_get(entry);
+        b.i32_load(2, 24);
+        b.local_get(entry);
+        b.i64_load(3, 32);
+        b.i32_const(1);
+        b.local_get(scratch); // unit_arg
+        b.local_get(step_out);
+        b.call(self.closure_call);
+        b.local_tee(st);
+        b.i32_const(TKY_DONE_OK);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.local_get(body_out);
+        b.local_get(step_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 0);
+        b.local_get(body_out);
+        b.local_get(step_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 8);
+        b.br_to(acq_done);
+        b.end();
+        b.local_get(rec);
+        b.local_get(step_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 16);
+        b.local_get(rec);
+        b.local_get(step_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 24);
+        b.else_();
+        // Scoped layer: 1) res = acquire_fn(())
+        b.local_get(0);
+        b.local_get(cur_env);
+        b.local_get(entry);
+        b.i32_load(2, 24);
+        b.local_get(entry);
+        b.i64_load(3, 32);
+        b.i32_const(1);
+        b.local_get(scratch);
+        b.local_get(step_out);
+        b.call(self.closure_call);
+        b.local_tee(st);
+        b.i32_const(TKY_DONE_OK);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.local_get(body_out);
+        b.local_get(step_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 0);
+        b.local_get(body_out);
+        b.local_get(step_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 8);
+        b.br_to(acq_done);
+        b.end();
+        // Store res in rec[32..48]
+        b.local_get(rec);
+        b.local_get(step_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 32);
+        b.local_get(rec);
+        b.local_get(step_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 40);
+        // 2) vt = make_fn(res)
+        b.local_get(0);
+        b.local_get(cur_env);
+        b.local_get(entry);
+        b.i32_load(2, 56);
+        b.local_get(entry);
+        b.i64_load(3, 64);
+        b.i32_const(1);
+        b.local_get(rec);
+        b.i32_const(32);
+        b.i32_add();
+        b.local_get(step_out);
+        b.call(self.closure_call);
+        b.local_tee(st);
+        b.i32_const(TKY_DONE_OK);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.local_get(body_out);
+        b.local_get(step_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 0);
+        b.local_get(body_out);
+        b.local_get(step_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 8);
+        // Run release_fn(res) with cancel masked
+        b.local_get(0);
+        b.i32_load(2, 4);
+        b.local_set(prev_cancel);
+        b.local_get(0);
+        b.i32_const(0);
+        b.i32_store(2, 4);
+        b.local_get(0);
+        b.local_get(cur_env);
+        b.local_get(entry);
+        b.i32_load(2, 40);
+        b.local_get(entry);
+        b.i64_load(3, 48);
+        b.i32_const(1);
+        b.local_get(rec);
+        b.i32_const(32);
+        b.i32_add();
+        b.local_get(rel_out);
+        b.call(self.closure_call);
+        b.drop_val();
+        b.local_get(rel_out);
+        b.i32_load(2, 0);
+        b.local_get(rel_out);
+        b.i64_load(3, 8);
+        b.call(self.release);
+        b.local_get(0);
+        b.local_get(prev_cancel);
+        b.i32_store(2, 4);
+        // Release res
+        b.local_get(rec);
+        b.i32_load(2, 32);
+        b.local_get(rec);
+        b.i64_load(3, 40);
+        b.call(self.release);
+        b.br_to(acq_done);
+        b.end();
+        // Store built_vt in rec[16..32] and retain release_fn in rec[48..64]
+        b.local_get(rec);
+        b.local_get(step_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 16);
+        b.local_get(rec);
+        b.local_get(step_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 24);
+        b.local_get(rec);
+        b.local_get(entry);
+        b.i32_load(2, 40);
+        b.i32_store(2, 48);
+        b.local_get(rec);
+        b.local_get(entry);
+        b.i64_load(3, 48);
+        b.i64_store(3, 56);
+        b.local_get(entry);
+        b.i32_load(2, 40);
+        b.local_get(entry);
+        b.i64_load(3, 48);
+        b.call(self.retain);
+        b.end();
+        b.end();
+
+        // Install built_vt into cur_env[slot]
+        b.local_get(slot);
+        b.i32_const(TKY_MAX_CAPS);
+        b.i32_lt_u();
+        b.if_(BlockType::Empty);
+        b.local_get(cur_env);
+        b.local_get(slot);
+        b.i32_const(16);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(env_slot);
+        b.local_get(env_slot);
+        b.local_get(rec);
+        b.i32_load(2, 16);
+        b.i32_store(2, 0);
+        b.local_get(env_slot);
+        b.local_get(rec);
+        b.i64_load(3, 24);
+        b.i64_store(3, 8);
+        b.end();
+
+        b.local_get(i);
+        b.i32_const(1);
+        b.i32_add();
+        b.local_tee(i);
+        b.local_set(acquired);
+        b.br_to(acq_lp);
+        b.end();
+        b.end();
+
+        // Run body_thunk(()) if all layers acquired
+        b.local_get(st);
+        b.i32_const(TKY_DONE_OK);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.local_get(cur_env);
+        b.local_get(4);
+        b.local_get(5);
+        b.i32_const(1);
+        b.local_get(scratch);
+        b.local_get(body_out);
+        b.call(self.closure_call);
+        b.local_set(st);
+        b.end();
+
+        // LIFO unwind acquired..1
+        b.local_get(acquired);
+        b.local_set(i);
+        let rel_done = b.block(BlockType::Empty);
+        let rel_lp = b.loop_(BlockType::Empty);
+        b.local_get(i);
+        b.i32_eqz();
+        b.br_if_to(rel_done);
+        b.local_get(i);
+        b.i32_const(1);
+        b.i32_sub();
+        b.local_set(i);
+
+        b.local_get(lptr);
+        b.i32_const(24);
+        b.i32_add();
+        b.local_get(i);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(entry);
+
+        b.local_get(arr);
+        b.local_get(i);
+        b.i32_const(64);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(rec);
+
+        // Restore cur_env[slot] = prev_cap
+        b.local_get(entry);
+        b.i32_load(2, 0);
+        b.local_tee(slot);
+        b.i32_const(TKY_MAX_CAPS);
+        b.i32_lt_u();
+        b.if_(BlockType::Empty);
+        b.local_get(cur_env);
+        b.local_get(slot);
+        b.i32_const(16);
+        b.i32_mul();
+        b.i32_add();
+        b.local_set(env_slot);
+        b.local_get(env_slot);
+        b.local_get(rec);
+        b.i32_load(2, 0);
+        b.i32_store(2, 0);
+        b.local_get(env_slot);
+        b.local_get(rec);
+        b.i64_load(3, 8);
+        b.i64_store(3, 8);
+        b.end();
+
+        // If acq_rel != unit, run release_fn(res) with cancel masked
+        b.local_get(rec);
+        b.i32_load(2, 48);
+        b.i32_const(TKY_TAG_UNIT);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.i32_load(2, 4);
+        b.local_set(prev_cancel);
+        b.local_get(0);
+        b.i32_const(0);
+        b.i32_store(2, 4);
+        b.local_get(0);
+        b.local_get(cur_env);
+        b.local_get(rec);
+        b.i32_load(2, 48);
+        b.local_get(rec);
+        b.i64_load(3, 56);
+        b.i32_const(1);
+        b.local_get(rec);
+        b.i32_const(32);
+        b.i32_add();
+        b.local_get(rel_out);
+        b.call(self.closure_call);
+        b.drop_val();
+        b.local_get(rel_out);
+        b.i32_load(2, 0);
+        b.local_get(rel_out);
+        b.i64_load(3, 8);
+        b.call(self.release);
+        b.local_get(0);
+        b.local_get(prev_cancel);
+        b.i32_store(2, 4);
+        b.local_get(rec);
+        b.i32_load(2, 48);
+        b.local_get(rec);
+        b.i64_load(3, 56);
+        b.call(self.release);
+        b.local_get(rec);
+        b.i32_load(2, 32);
+        b.local_get(rec);
+        b.i64_load(3, 40);
+        b.call(self.release);
+        b.end();
+
+        // Release built_vt
+        b.local_get(rec);
+        b.i32_load(2, 16);
+        b.local_get(rec);
+        b.i64_load(3, 24);
+        b.call(self.release);
+
+        b.br_to(rel_lp);
+        b.end();
+        b.end();
+
+        // Copy body_out to out
+        b.local_get(6);
+        b.local_get(body_out);
+        b.i32_load(2, 0);
+        b.i32_store(2, 0);
+        b.local_get(6);
+        b.local_get(body_out);
+        b.i64_load(3, 8);
+        b.i64_store(3, 8);
+
+        b.local_get(scratch);
+        b.call(self.free_raw);
+        b.local_get(cur_env);
+        b.call(self.free_raw);
+
+        b.local_get(st);
+        m.define_func_body(self.layer_provide, b);
     }
 
     // ---- env_apply_layer(dst_env: i32, src_env: i32, layer_tag: i32, layer_val: i64) ----
@@ -2394,7 +3132,7 @@ impl RuntimeIdx {
         b.i32_const(24);
         b.i32_add();
         b.local_get(i);
-        b.i32_const(24);
+        b.i32_const(TKY_LAYER_ENTRY_SIZE);
         b.i32_mul();
         b.i32_add();
         b.local_set(entry);
@@ -3268,5 +4006,540 @@ impl RuntimeIdx {
         b.call(self.host_assert_fail);
         b.end();
         m.define_func_body(self.test_assert_true, b);
+    }
+
+    // ---- scope_ensuring(ctx, env, body_tag, body_val, fin_tag, fin_val, out) -> status ----
+    fn emit_scope_ensuring(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(7);
+        let buf = b.add_local(ValType::I32);
+        let fin_out = b.add_local(ValType::I32);
+        let body_st = b.add_local(ValType::I32);
+        let prev_cancel = b.add_local(ValType::I32);
+
+        // buf[0..16]=unit_arg, buf[16..32]=fin_out
+        b.i32_const(32);
+        b.i32_const(8);
+        b.call(self.alloc_raw);
+        b.local_set(buf);
+        b.local_get(buf);
+        b.i32_const(32);
+        b.call(self.memzero);
+        b.local_get(buf);
+        b.i32_const(16);
+        b.i32_add();
+        b.local_set(fin_out);
+
+        // Call body_thunk(()) -> out
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(2);
+        b.local_get(3);
+        b.i32_const(1);
+        b.local_get(buf);
+        b.local_get(6);
+        b.call(self.closure_call);
+        b.local_set(body_st);
+
+        // Mask cancel & run fin_thunk(())
+        b.local_get(0);
+        b.i32_load(2, 4);
+        b.local_set(prev_cancel);
+        b.local_get(0);
+        b.i32_const(0);
+        b.i32_store(2, 4);
+
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(4);
+        b.local_get(5);
+        b.i32_const(1);
+        b.local_get(buf);
+        b.local_get(fin_out);
+        b.call(self.closure_call);
+        b.drop_val();
+
+        b.local_get(fin_out);
+        b.i32_load(2, 0);
+        b.local_get(fin_out);
+        b.i64_load(3, 8);
+        b.call(self.release);
+
+        b.local_get(0);
+        b.local_get(prev_cancel);
+        b.i32_store(2, 4);
+
+        b.local_get(buf);
+        b.call(self.free_raw);
+        b.local_get(body_st);
+        m.define_func_body(self.scope_ensuring, b);
+    }
+
+    // ---- scope_on_interrupt(ctx, env, body_tag, body_val, int_tag, int_val, out) -> status ----
+    fn emit_scope_on_interrupt(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(7);
+        let buf = b.add_local(ValType::I32);
+        let int_out = b.add_local(ValType::I32);
+        let body_st = b.add_local(ValType::I32);
+        let prev_cancel = b.add_local(ValType::I32);
+
+        b.i32_const(32);
+        b.i32_const(8);
+        b.call(self.alloc_raw);
+        b.local_set(buf);
+        b.local_get(buf);
+        b.i32_const(32);
+        b.call(self.memzero);
+        b.local_get(buf);
+        b.i32_const(16);
+        b.i32_add();
+        b.local_set(int_out);
+
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(2);
+        b.local_get(3);
+        b.i32_const(1);
+        b.local_get(buf);
+        b.local_get(6);
+        b.call(self.closure_call);
+        b.local_tee(body_st);
+        b.i32_const(TKY_DONE_CANCELLED);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.i32_load(2, 4);
+        b.local_set(prev_cancel);
+        b.local_get(0);
+        b.i32_const(0);
+        b.i32_store(2, 4);
+
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(4);
+        b.local_get(5);
+        b.i32_const(1);
+        b.local_get(buf);
+        b.local_get(int_out);
+        b.call(self.closure_call);
+        b.drop_val();
+
+        b.local_get(int_out);
+        b.i32_load(2, 0);
+        b.local_get(int_out);
+        b.i64_load(3, 8);
+        b.call(self.release);
+
+        b.local_get(0);
+        b.local_get(prev_cancel);
+        b.i32_store(2, 4);
+        b.end();
+
+        b.local_get(buf);
+        b.call(self.free_raw);
+        b.local_get(body_st);
+        m.define_func_body(self.scope_on_interrupt, b);
+    }
+
+    // ---- TkySchedule: 40B (hdr@0..16, delay_kind:i64@16, max_retries:i64@24, base_ms:i64@32) ----
+    fn emit_schedule_recurs(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(1);
+        let obj = b.add_local(ValType::I32);
+        b.i32_const(40);
+        b.i32_const(8);
+        b.i32_const(TKY_OBJ_SCHEDULE);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+        b.local_get(obj);
+        b.i64_const(0);
+        b.i64_store(3, 16);
+        b.local_get(obj);
+        b.local_get(0);
+        b.i64_const(0);
+        b.i64_lt_s();
+        b.if_(BlockType::I64);
+        b.i64_const(0);
+        b.else_();
+        b.local_get(0);
+        b.end();
+        b.i64_store(3, 24);
+        b.local_get(obj);
+        b.i64_const(0);
+        b.i64_store(3, 32);
+        b.local_get(obj);
+        m.define_func_body(self.schedule_recurs, b);
+    }
+
+    fn emit_schedule_spaced(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(1);
+        let obj = b.add_local(ValType::I32);
+        b.i32_const(40);
+        b.i32_const(8);
+        b.i32_const(TKY_OBJ_SCHEDULE);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+        b.local_get(obj);
+        b.i64_const(1);
+        b.i64_store(3, 16);
+        b.local_get(obj);
+        b.i64_const(-1);
+        b.i64_store(3, 24);
+        b.local_get(obj);
+        b.local_get(0);
+        b.i64_const(0);
+        b.i64_lt_s();
+        b.if_(BlockType::I64);
+        b.i64_const(0);
+        b.else_();
+        b.local_get(0);
+        b.end();
+        b.i64_store(3, 32);
+        b.local_get(obj);
+        m.define_func_body(self.schedule_spaced, b);
+    }
+
+    fn emit_schedule_exponential(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(1);
+        let obj = b.add_local(ValType::I32);
+        b.i32_const(40);
+        b.i32_const(8);
+        b.i32_const(TKY_OBJ_SCHEDULE);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+        b.local_get(obj);
+        b.i64_const(2);
+        b.i64_store(3, 16);
+        b.local_get(obj);
+        b.i64_const(-1);
+        b.i64_store(3, 24);
+        b.local_get(obj);
+        b.local_get(0);
+        b.i64_const(0);
+        b.i64_lt_s();
+        b.if_(BlockType::I64);
+        b.i64_const(0);
+        b.else_();
+        b.local_get(0);
+        b.end();
+        b.i64_store(3, 32);
+        b.local_get(obj);
+        m.define_func_body(self.schedule_exponential, b);
+    }
+
+    // ---- schedule_max_retries(n: i64, sched_tag: i32, sched_val: i64) -> i32 ----
+    fn emit_schedule_max_retries(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(3);
+        let old = b.add_local(ValType::I32);
+        let obj = b.add_local(ValType::I32);
+        let limit = b.add_local(ValType::I64);
+        let old_max = b.add_local(ValType::I64);
+
+        b.local_get(2);
+        b.i32_wrap_i64();
+        b.local_set(old);
+
+        b.local_get(0);
+        b.i64_const(0);
+        b.i64_lt_s();
+        b.if_(BlockType::I64);
+        b.i64_const(0);
+        b.else_();
+        b.local_get(0);
+        b.end();
+        b.local_set(limit);
+
+        b.local_get(old);
+        b.i64_load(3, 24);
+        b.local_tee(old_max);
+        b.i64_const(0);
+        b.i64_ge_s();
+        b.local_get(old_max);
+        b.local_get(limit);
+        b.i64_lt_s();
+        b.i32_and();
+        b.if_(BlockType::Empty);
+        b.local_get(old_max);
+        b.local_set(limit);
+        b.end();
+
+        b.i32_const(40);
+        b.i32_const(8);
+        b.i32_const(TKY_OBJ_SCHEDULE);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+
+        b.local_get(obj);
+        b.local_get(old);
+        b.i64_load(3, 16);
+        b.i64_store(3, 16);
+        b.local_get(obj);
+        b.local_get(limit);
+        b.i64_store(3, 24);
+        b.local_get(obj);
+        b.local_get(old);
+        b.i64_load(3, 32);
+        b.i64_store(3, 32);
+
+        b.local_get(obj);
+        m.define_func_body(self.schedule_max_retries, b);
+    }
+
+    // ---- schedule_retry(ctx, env, sched_tag, sched_val, thunk_tag, thunk_val, out) -> status ----
+    fn emit_schedule_retry(&self, m: &mut WasmModule) {
+        let mut b = FuncBody::new(7);
+        let sptr = b.add_local(ValType::I32);
+        let delay_kind = b.add_local(ValType::I64);
+        let max_retries = b.add_local(ValType::I64);
+        let base_ms = b.add_local(ValType::I64);
+        let attempt = b.add_local(ValType::I64);
+        let unit_arg = b.add_local(ValType::I32);
+        let st = b.add_local(ValType::I32);
+        let delay_ms = b.add_local(ValType::I64);
+        let shift = b.add_local(ValType::I64);
+
+        b.local_get(3);
+        b.i32_wrap_i64();
+        b.local_set(sptr);
+        b.local_get(sptr);
+        b.i64_load(3, 16);
+        b.local_set(delay_kind);
+        b.local_get(sptr);
+        b.i64_load(3, 24);
+        b.local_set(max_retries);
+        b.local_get(sptr);
+        b.i64_load(3, 32);
+        b.local_set(base_ms);
+
+        b.i32_const(16);
+        b.i32_const(8);
+        b.call(self.alloc_raw);
+        b.local_set(unit_arg);
+        b.local_get(unit_arg);
+        b.i32_const(16);
+        b.call(self.memzero);
+
+        b.i64_const(0);
+        b.local_set(attempt);
+
+        let done = b.block(BlockType::Empty);
+        let lp = b.loop_(BlockType::Empty);
+
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(4);
+        b.local_get(5);
+        b.i32_const(1);
+        b.local_get(unit_arg);
+        b.local_get(6);
+        b.call(self.closure_call);
+        b.local_tee(st);
+        b.i32_const(TKY_DONE_ERR);
+        b.i32_ne();
+        b.br_if_to(done);
+
+        // st == TKY_DONE_ERR: check max_retries
+        b.local_get(max_retries);
+        b.i64_const(0);
+        b.i64_ge_s();
+        b.local_get(attempt);
+        b.local_get(max_retries);
+        b.i64_ge_s();
+        b.i32_and();
+        b.br_if_to(done);
+
+        // Release previous error in out
+        b.local_get(6);
+        b.i32_load(2, 0);
+        b.local_get(6);
+        b.i64_load(3, 8);
+        b.call(self.release);
+        b.local_get(6);
+        b.i32_const(TKY_TAG_UNIT);
+        b.i32_store(2, 0);
+        b.local_get(6);
+        b.i64_const(0);
+        b.i64_store(3, 8);
+
+        // Compute delay_ms
+        b.i64_const(0);
+        b.local_set(delay_ms);
+        b.local_get(delay_kind);
+        b.i64_const(1);
+        b.i64_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(base_ms);
+        b.local_set(delay_ms);
+        b.else_();
+        b.local_get(delay_kind);
+        b.i64_const(2);
+        b.i64_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(attempt);
+        b.i64_const(30);
+        b.i64_lt_s();
+        b.if_(BlockType::I64);
+        b.local_get(attempt);
+        b.else_();
+        b.i64_const(30);
+        b.end();
+        b.local_set(shift);
+        b.local_get(base_ms);
+        b.i64_const(1);
+        b.local_get(shift);
+        b.i64_shl();
+        b.i64_mul();
+        b.local_set(delay_ms);
+        b.end();
+        b.end();
+
+        b.local_get(delay_ms);
+        b.i64_const(0);
+        b.i64_gt_s();
+        b.if_(BlockType::I32);
+        b.local_get(0);
+        b.local_get(delay_ms);
+        b.call(self.host_clock_sleep_ms);
+        b.local_get(0);
+        b.i32_load(2, 4);
+        b.i32_const(0);
+        b.i32_ne();
+        b.if_(BlockType::I32);
+        b.i32_const(TKY_DONE_CANCELLED);
+        b.else_();
+        b.i32_const(TKY_DONE_OK);
+        b.end();
+        b.else_();
+        b.local_get(0);
+        b.call(self.safepoint);
+        b.end();
+        b.local_tee(st);
+        b.i32_const(TKY_DONE_OK);
+        b.i32_ne();
+        b.br_if_to(done);
+
+        b.local_get(attempt);
+        b.i64_const(1);
+        b.i64_add();
+        b.local_set(attempt);
+        b.br_to(lp);
+        b.end();
+        b.end();
+
+        b.local_get(unit_arg);
+        b.call(self.free_raw);
+        b.local_get(st);
+        m.define_func_body(self.schedule_retry, b);
+    }
+
+    // ---- make_sync_handle(kind: i32, handle_id: i32) -> i32 ----
+    fn emit_make_sync_handle(&self, m: &mut WasmModule) {
+        let Some(fn_idx) = self.make_sync_handle else {
+            return;
+        };
+        let mut b = FuncBody::new(2);
+        let obj = b.add_local(ValType::I32);
+        b.i32_const(24);
+        b.i32_const(8);
+        b.local_get(0);
+        b.i32_const(0);
+        b.call(self.alloc_obj);
+        b.local_set(obj);
+        b.local_get(obj);
+        b.local_get(1);
+        b.i32_store(2, 16);
+        b.local_get(obj);
+        m.define_func_body(fn_idx, b);
+    }
+
+    // ---- semaphore_with_permits(ctx, env, sem_tag, sem_val, permits: i64, thunk_tag, thunk_val, out) -> status ----
+    fn emit_semaphore_with_permits(&self, m: &mut WasmModule) {
+        let (Some(fn_idx), Some(host_acq), Some(host_rel)) = (
+            self.semaphore_with_permits,
+            self.host_semaphore_acquire,
+            self.host_semaphore_release,
+        ) else {
+            return;
+        };
+        let mut b = FuncBody::new(8);
+        let handle_id = b.add_local(ValType::I32);
+        let unit_arg = b.add_local(ValType::I32);
+        let st = b.add_local(ValType::I32);
+
+        b.local_get(3);
+        b.i32_wrap_i64();
+        b.i32_load(2, 16);
+        b.local_set(handle_id);
+
+        b.i32_const(16);
+        b.i32_const(8);
+        b.call(self.alloc_raw);
+        b.local_set(unit_arg);
+        b.local_get(unit_arg);
+        b.i32_const(16);
+        b.call(self.memzero);
+
+        b.local_get(4);
+        b.i64_const(0);
+        b.i64_le_s();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(5);
+        b.local_get(6);
+        b.i32_const(1);
+        b.local_get(unit_arg);
+        b.local_get(7);
+        b.call(self.closure_call);
+        b.local_set(st);
+        b.local_get(unit_arg);
+        b.call(self.free_raw);
+        b.local_get(st);
+        b.return_();
+        b.end();
+
+        // Acquire permits (JSPI suspending)
+        b.local_get(0);
+        b.local_get(handle_id);
+        b.local_get(4);
+        b.call(host_acq);
+        b.local_tee(st);
+        b.i32_const(TKY_DONE_OK);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.local_get(7);
+        b.i32_const(TKY_TAG_UNIT);
+        b.i32_store(2, 0);
+        b.local_get(7);
+        b.i64_const(0);
+        b.i64_store(3, 8);
+        b.local_get(unit_arg);
+        b.call(self.free_raw);
+        b.local_get(st);
+        b.return_();
+        b.end();
+
+        // Call thunk(())
+        b.local_get(0);
+        b.local_get(1);
+        b.local_get(5);
+        b.local_get(6);
+        b.i32_const(1);
+        b.local_get(unit_arg);
+        b.local_get(7);
+        b.call(self.closure_call);
+        b.local_set(st);
+
+        // Unconditionally release permits
+        b.local_get(handle_id);
+        b.local_get(4);
+        b.call(host_rel);
+
+        b.local_get(unit_arg);
+        b.call(self.free_raw);
+        b.local_get(st);
+        m.define_func_body(fn_idx, b);
     }
 }

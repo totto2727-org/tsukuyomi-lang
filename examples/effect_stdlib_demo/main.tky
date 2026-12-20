@@ -1,0 +1,411 @@
+-- Tsukuyomi Phase 4 Comprehensive Demo:
+-- 1. Effectful & Scoped Layers (strict LIFO release on ok / error / cancel)
+-- 2. @fiber.race (cancels & joins loser with finalizers before returning)
+-- 3. @clock.timeout & Effect.timeout (TimeoutError tag 900004)
+-- 4. Effect.ensuring & Effect.onInterrupt
+-- 5. Effect.retry + @schedule (recurs, spaced, exponential, maxRetries)
+-- 6. Fiber-parking Deferred, Queue (bounded backpressure + unbounded), Semaphore
+-- 7. Bundled std/ packages (@option, @result, @core + implicit prelude Option/Result)
+
+pub error InitError { reason : String }
+pub error TransientError { attempt : Int }
+
+pub capability Trace {
+  push : Int -> Unit ! Never,
+  read : Unit -> Int ! Never
+}
+
+pub capability BaseConn {
+  tag : Unit -> String ! Never
+}
+
+pub capability ChildRepo {
+  query : Int -> String ! Never
+}
+
+pub capability Config {
+  baseValue : Unit -> Int ! Never
+}
+
+-- Scoped Trace layer holding an isolated Ref accumulator per Effect.provide!
+pub scoped layer TraceLayer : Trace = {
+  acquire = @ref.new 0,
+  release = \_ -> (),
+  make = \r -> {
+    push = \d -> @ref.set r (@ref.get r * 10 + d),
+    read = \_ -> @ref.get r
+  }
+}
+
+-- Effectful Layers (with construction error row ! [InitError])
+pub effect layer LiveConfig : Config ! [InitError] with { Trace } =
+  let _ = Trace.push 5
+  {
+    baseValue = \_ -> 100
+  }
+
+pub effect layer FailingConfig : Config ! [InitError] with { Trace } =
+  let _ = Trace.push 9
+  let _ = raise (InitError { reason = "invalid config" })
+  {
+    baseValue = \_ -> 0
+  }
+
+-- Chained Scoped Layers with Layer.provideMerge (strict LIFO: 1 -> 2 -> 3 -> 4)
+pub scoped layer BaseConnLayer : BaseConn ! [InitError] with { Trace } = {
+  acquire = (
+    let _ = Trace.push 1
+    "conn-1"
+  ),
+  release = \_ -> Trace.push 4,
+  make = \h -> {
+    tag = \_ -> h
+  }
+}
+
+pub scoped layer ChildRepoLayer : ChildRepo ! [InitError] with { Trace, BaseConn } = {
+  acquire = (
+    let conn = BaseConn.tag ()
+    let _ = Trace.push 2
+    conn ++ "/repo"
+  ),
+  release = \_ ->
+    let _ = BaseConn.tag ()
+    Trace.push 3,
+  make = \r -> {
+    query = \id -> r ++ "#" ++ @int.toString id
+  }
+}
+
+fn demoLayers : Unit -> Unit ! Never with { Io, Clock }
+fn demoLayers () =
+  -- 1a. Effectful layer (success & construction error)
+  let cfgSeq =
+    (
+      let v =
+        (Config.baseValue () |> Effect.provide LiveConfig)
+          |> catch
+            | InitError { reason = _ } -> -1
+            | _ -> -2
+      @test.assertEq v 100
+      Trace.read ()
+    )
+      |> Effect.provide TraceLayer
+  @test.assertEq cfgSeq 5
+
+  let failCfgMsg =
+    ((@int.toString (Config.baseValue ()) |> Effect.provide FailingConfig)
+      |> catch
+        | InitError { reason } -> reason)
+      |> Effect.provide TraceLayer
+  @test.assertEq failCfgMsg "invalid config"
+
+  -- 1b. Scoped Layer.provideMerge LIFO on normal exit (1 -> 2 -> 3 -> 4)
+  let normalSeq =
+    (
+      let appLayer = BaseConnLayer |> Layer.provideMerge ChildRepoLayer
+      let q =
+        (ChildRepo.query 7 |> Effect.provide appLayer)
+          |> catch
+            | InitError { reason = _ } -> "err"
+      @test.assertEq q "conn-1/repo#7"
+      Trace.read ()
+    )
+      |> Effect.provide TraceLayer
+  @test.assertEq normalSeq 1234
+
+  -- 1c. Scoped Layer.provideMerge LIFO on raised error (1 -> 2 -> 3 -> 4)
+  let errSeq =
+    (
+      let appLayer = BaseConnLayer |> Layer.provideMerge ChildRepoLayer
+      let recovered =
+        (
+          (
+            let _ = ChildRepo.query 9
+            raise (TransientError { attempt = 1 })
+          )
+            |> Effect.provide appLayer
+        )
+          |> catch
+            | TransientError { attempt } -> attempt
+            | InitError { reason = _ } -> -1
+      @test.assertEq recovered 1
+      Trace.read ()
+    )
+      |> Effect.provide TraceLayer
+  @test.assertEq errSeq 1234
+
+  -- 1d. Scoped Layer.provideMerge LIFO on fiber cancellation via timeout (1 -> 2 -> 3 -> 4)
+  let cancelSeq =
+    (
+      let appLayer = BaseConnLayer |> Layer.provideMerge ChildRepoLayer
+      let timedOut =
+        (
+          (
+            (
+              let _ = @clock.sleepMs 500
+              ChildRepo.query 11
+            )
+              |> Effect.provide appLayer
+          )
+            |> Effect.timeout 25
+        )
+          |> catch
+            | TimeoutError { message = _ } -> "timed-out"
+            | InitError { reason = _ } -> "init-err"
+      @test.assertEq timedOut "timed-out"
+      Trace.read ()
+    )
+      |> Effect.provide TraceLayer
+  @test.assertEq cancelSeq 1234
+
+  @io.println "[Demo 1] Effectful & Scoped Layers LIFO (ok/err/cancel) OK"
+  ()
+
+fn demoRaceTimeoutEnsuring : Unit -> Unit ! Never with { Io, Clock }
+fn demoRaceTimeoutEnsuring () =
+  -- 2. @fiber.race cancels slow loser and runs both ensuring + onInterrupt before returning
+  let loserEnsured = @ref.new 0
+  let loserInterrupted = @ref.new 0
+  let winnerInterrupted = @ref.new 0
+  let winner =
+    @fiber.race
+      (\() ->
+        (
+          let _ = @clock.sleepMs 15
+          100
+        )
+          |> Effect.onInterrupt (\() -> @ref.set winnerInterrupted 1))
+      (\() ->
+        (
+          (
+            let _ = @clock.sleepMs 500
+            200
+          )
+            |> Effect.onInterrupt (\() -> @ref.set loserInterrupted 1)
+        )
+          |> Effect.ensuring (\() -> @ref.set loserEnsured 1))
+  @test.assertEq winner 100
+  @test.assertEq (@ref.get winnerInterrupted) 0
+  @test.assertEq (@ref.get loserEnsured) 1
+  @test.assertEq (@ref.get loserInterrupted) 1
+
+  -- 3. @clock.timeout fast ok vs slow TimeoutError
+  let fastVal =
+    @clock.timeout 200 (\() ->
+      let _ = @clock.sleepMs 10
+      77)
+      |> catch
+        | TimeoutError { message = _ } -> -1
+  @test.assertEq fastVal 77
+
+  let timeoutFin = @ref.new 0
+  let timeoutMsg =
+    (
+      (
+        let _ = @clock.sleepMs 500
+        "never"
+      )
+        |> Effect.onInterrupt (\() -> @ref.set timeoutFin 1)
+        |> Effect.timeout 20
+    )
+      |> catch
+        | TimeoutError { message } -> message
+  @test.assertEq (@ref.get timeoutFin) 1
+  @test.assertTrue (@str.contains timeoutMsg "timed out")
+
+  -- 4. Effect.ensuring runs on ok and err; Effect.onInterrupt does NOT run on ok or err
+  let okFin = @ref.new 0
+  let okInt = @ref.new 0
+  let v1 =
+    42
+      |> Effect.onInterrupt (\() -> @ref.set okInt 1)
+      |> Effect.ensuring (\() -> @ref.set okFin 1)
+  @test.assertEq v1 42
+  @test.assertEq (@ref.get okFin) 1
+  @test.assertEq (@ref.get okInt) 0
+
+  let errFin = @ref.new 0
+  let errInt = @ref.new 0
+  let v2 =
+    raise (TransientError { attempt = 9 })
+      |> Effect.onInterrupt (\() -> @ref.set errInt 1)
+      |> Effect.ensuring (\() -> @ref.set errFin 1)
+      |> catch
+        | TransientError { attempt } -> attempt
+  @test.assertEq v2 9
+  @test.assertEq (@ref.get errFin) 1
+  @test.assertEq (@ref.get errInt) 0
+
+  @io.println "[Demo 2-4] @fiber.race + @clock.timeout + Effect.ensuring/onInterrupt OK"
+  ()
+
+fn demoRetry : Unit -> Unit ! Never with { Io, Clock }
+fn demoRetry () =
+  -- 5a. @schedule.recurs succeeds on 3rd attempt
+  let attempts1 = @ref.new 0
+  let okVal =
+    Effect.retry (@schedule.recurs 3) (\() ->
+      let n = @ref.inc attempts1
+      if n < 3 then
+        raise (TransientError { attempt = n })
+      else
+        n * 10)
+      |> catch
+        | TransientError { attempt = _ } -> -1
+  @test.assertEq okVal 30
+  @test.assertEq (@ref.get attempts1) 3
+
+  -- 5b. @schedule.maxRetries + @schedule.spaced exhausts retries and re-raises last error
+  let attempts2 = @ref.new 0
+  let lastErr =
+    Effect.retry (@schedule.maxRetries 2 (@schedule.spaced 5)) (\() ->
+      let n = @ref.inc attempts2
+      raise (TransientError { attempt = n }))
+      |> catch
+        | TransientError { attempt } -> attempt
+  @test.assertEq (@ref.get attempts2) 3
+  @test.assertEq lastErr 3
+
+  -- 5c. @schedule.maxRetries + @schedule.exponential succeeds on 2nd retry
+  let attempts3 = @ref.new 0
+  let expVal =
+    Effect.retry (@schedule.maxRetries 2 (@schedule.exponential 5)) (\() ->
+      let n = @ref.inc attempts3
+      if n < 3 then
+        raise (TransientError { attempt = n })
+      else
+        99)
+      |> catch
+        | TransientError { attempt = _ } -> -1
+  @test.assertEq expVal 99
+  @test.assertEq (@ref.get attempts3) 3
+
+  @io.println "[Demo 5] Effect.retry + @schedule (recurs/spaced/exponential/maxRetries) OK"
+  ()
+
+fn demoSyncPrimitives : Unit -> Unit ! Never with { Io, Clock }
+fn demoSyncPrimitives () =
+  -- 6a. Deferred
+  let d = @deferred.make ()
+  let (awaited, (firstOk, secondOk)) =
+    @fiber.zip
+      (\() -> @deferred.await d)
+      (\() ->
+        let _ = @clock.sleepMs 15
+        let ok1 = @deferred.succeed d 42
+        let ok2 = @deferred.succeed d 99
+        (ok1, ok2))
+  @test.assertEq awaited 42
+  @test.assertTrue firstOk
+  @test.assertTrue (not secondOk)
+
+  -- 6b. Bounded Queue (capacity 2, 4 items -> exercises backpressure!)
+  let bq = @queue.bounded 2
+  let (_, sum) =
+    @fiber.zip
+      (\() ->
+        let _ = @queue.offer bq 10
+        let _ = @queue.offer bq 20
+        let _ = @queue.offer bq 30
+        let _ = @queue.offer bq 40
+        ())
+      (\() ->
+        let _ = @clock.sleepMs 15
+        let a = @queue.take bq
+        let b = @queue.take bq
+        let c = @queue.take bq
+        let d2 = @queue.take bq
+        a + b + c + d2)
+  @test.assertEq sum 100
+  @test.assertEq (@queue.size bq) 0
+
+  -- 6c. Unbounded Queue
+  let uq = @queue.unbounded ()
+  let _ = @queue.offer uq "alpha"
+  let _ = @queue.offer uq "beta"
+  let _ = @queue.offer uq "gamma"
+  @test.assertEq (@queue.size uq) 3
+  @test.assertEq (@queue.take uq) "alpha"
+  @test.assertEq (@queue.take uq) "beta"
+  @test.assertEq (@queue.take uq) "gamma"
+  @test.assertEq (@queue.size uq) 0
+
+  -- 6d. Semaphore (2 permits shared across 4 concurrent fibers)
+  let sem = @semaphore.make 2
+  let mu = @semaphore.make 1
+  let active = @ref.new 0
+  let peak = @ref.new 0
+  let worker = \id ->
+    @semaphore.withPermits sem 1 (\() ->
+      let _ =
+        @semaphore.withPermits mu 1 (\() ->
+          let cur = @ref.inc active
+          let prevPeak = @ref.get peak
+          if cur > prevPeak then @ref.set peak cur else ())
+      let _ = @clock.sleepMs 20
+      let _ =
+        @semaphore.withPermits mu 1 (\() ->
+          @ref.set active (@ref.get active - 1))
+      id)
+  let results =
+    @fiber.all [
+      \() -> worker 1,
+      \() -> worker 2,
+      \() -> worker 3,
+      \() -> worker 4
+    ]
+  @test.assertEq (@list.len results) 4
+  @test.assertTrue (@ref.get peak <= 2)
+  @test.assertEq (@ref.get active) 0
+
+  @io.println "[Demo 6] Deferred + Queue (bounded/unbounded) + Semaphore OK"
+  ()
+
+fn demoStdPackages : Unit -> Unit ! Never with { Io }
+fn demoStdPackages () =
+  -- 7a. @option + implicit prelude Some / None
+  let opt1 = Some 21
+  let opt2 = @option.map (\x -> x * 2) opt1
+  let opt3 = @option.flatMap (\x -> if x > 30 then Some (x + 8) else None) opt2
+  @test.assertTrue (@option.isSome opt3)
+  @test.assertTrue (@option.isNone None)
+  @test.assertEq (@option.getOrElse 0 opt3) 50
+  @test.assertEq (@option.getOrElse 99 None) 99
+
+  -- 7b. @result + implicit prelude Ok / Err
+  let r1 = Ok 10
+  let r2 = @result.map (\x -> x + 5) r1
+  let r3 = @result.flatMap (\x -> Ok (x * 3)) r2
+  @test.assertTrue (@result.isOk r3)
+  @test.assertEq (@result.getOrElse 0 r3) 45
+
+  let e1 = Err "oops"
+  let e2 = @result.mapErr (\s -> "err:" ++ s) e1
+  @test.assertTrue (@result.isErr e2)
+  @test.assertEq (@result.getOrElse 7 e2) 7
+  let errText =
+    match e2 with
+      | Ok _ -> "ok"
+      | Err msg -> msg
+  @test.assertEq errText "err:oops"
+
+  -- 7c. @core helpers
+  @test.assertEq (@core.identity 123) 123
+  @test.assertEq (@core.clampInt 0 10 25) 10
+  @test.assertEq (@core.clampInt 0 10 (-5)) 0
+  @test.assertEq (@core.minInt 7 3) 3
+  @test.assertEq (@core.maxInt 7 3) 7
+
+  @io.println "[Demo 7] Bundled std/ (@option, @result, @core) OK"
+  ()
+
+pub fn main () =
+  @io.println "=== Tsukuyomi Phase 4 Effect & Stdlib Demo ==="
+  let _ = demoLayers ()
+  let _ = demoRaceTimeoutEnsuring ()
+  let _ = demoRetry ()
+  let _ = demoSyncPrimitives ()
+  let _ = demoStdPackages ()
+  @io.println "=== All Phase 4 demos passed ==="
+  ()

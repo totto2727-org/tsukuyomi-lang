@@ -17,6 +17,9 @@ struct WrapperFeatures {
     uses_fs: bool,
     uses_env: bool,
     uses_proc: bool,
+    uses_fiber_race: bool,
+    uses_clock_timeout: bool,
+    uses_sync: bool,
 }
 
 impl WrapperFeatures {
@@ -36,7 +39,8 @@ impl WrapperFeatures {
             || has_refinements
             || needs_generic_error
             || stdlib.uses_fs
-            || stdlib.uses_proc;
+            || stdlib.uses_proc
+            || stdlib.uses_clock_timeout;
         let uses_slab = ws.is_none() || workspace_uses_slab(ws) || mir_uses_slab(program);
         Self {
             has_user_caps,
@@ -47,6 +51,9 @@ impl WrapperFeatures {
             uses_fs: stdlib.uses_fs,
             uses_env: stdlib.uses_env,
             uses_proc: stdlib.uses_proc,
+            uses_fiber_race: stdlib.uses_fiber_race,
+            uses_clock_timeout: stdlib.uses_clock_timeout,
+            uses_sync: stdlib.uses_sync,
         }
     }
 }
@@ -450,6 +457,30 @@ export class SlabView {
 "#,
             );
         }
+        if feat.uses_clock_timeout {
+            h.push_str(
+                r#"  function makeTimeoutError(ms, outPtr) {
+    const enc = encodeVal(`operation timed out after ${ms}ms`);
+    const fbuf = rt.exports.tky_wasm_alloc_raw(16, 8);
+    writeVal(fbuf, enc.tag, enc.val);
+    const errPtr = rt.exports.tky_wasm_box_new(TKY_OBJ_ERROR, 900004, 1, fbuf);
+    rt.exports.tky_wasm_release(enc.tag, enc.val);
+    rt.exports.tky_wasm_free_raw(fbuf);
+    writeVal(outPtr, TKY_TAG_OBJ, BigInt(errPtr));
+    return TKY_DONE_ERR;
+  }
+"#,
+            );
+        }
+        if feat.uses_sync {
+            h.push_str(
+                r#"  const syncDeferreds = new Map();
+  const syncQueues = new Map();
+  const syncSemaphores = new Map();
+  let nextSyncId = 1;
+"#,
+            );
+        }
         h
     };
 
@@ -568,6 +599,303 @@ export class SlabView {
         } catch (err) {
           return makeIoError(err?.message ?? String(err), outPtr);
         }
+      },
+"#,
+            );
+        }
+        if feat.uses_fiber_race {
+            s.push_str(
+                r#"      fiber_race: new WebAssembly.Suspending(async (ctx, env, lTag, lVal, rTag, rVal, outPtr) => {
+        const left = spawnChildFiber(env, lTag, lVal);
+        const right = spawnChildFiber(env, rTag, rVal);
+        let winner = -1;
+
+        const parentState = rt.fiberByCtx.get(ctx);
+        const onParentCancel = () => {
+          cancelFiberCtx(left.ctx);
+          cancelFiberCtx(right.ctx);
+        };
+        if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) {
+          onParentCancel();
+        } else {
+          parentState?.cancelFns.add(onParentCancel);
+        }
+
+        const leftWrapped = left.promise.then((res) => {
+          if (winner < 0) {
+            winner = 0;
+            cancelFiberCtx(right.ctx);
+          }
+          return res;
+        });
+        const rightWrapped = right.promise.then((res) => {
+          if (winner < 0) {
+            winner = 1;
+            cancelFiberCtx(left.ctx);
+          }
+          return res;
+        });
+
+        let lr;
+        let rr;
+        try {
+          [lr, rr] = await Promise.all([leftWrapped, rightWrapped]);
+        } finally {
+          parentState?.cancelFns.delete(onParentCancel);
+        }
+
+        if (winner === 1) {
+          rt.exports.tky_wasm_release(lr.val.tag, lr.val.val);
+          writeVal(outPtr, rr.val.tag, rr.val.val);
+          return rr.status;
+        }
+        rt.exports.tky_wasm_release(rr.val.tag, rr.val.val);
+        writeVal(outPtr, lr.val.tag, lr.val.val);
+        return lr.status;
+      }),
+"#,
+            );
+        }
+        if feat.uses_clock_timeout {
+            s.push_str(
+                r#"      clock_timeout: new WebAssembly.Suspending(async (ctx, env, msBig, thTag, thVal, outPtr) => {
+        const ms = Number(msBig);
+        const work = spawnChildFiber(env, thTag, thVal);
+        let winner = -1;
+        let timer = null;
+
+        const parentState = rt.fiberByCtx.get(ctx);
+        const onParentCancel = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          cancelFiberCtx(work.ctx);
+        };
+        if (parentState?.cancelled || dv().getInt32(ctx + 4, true) !== 0) {
+          onParentCancel();
+        } else {
+          parentState?.cancelFns.add(onParentCancel);
+        }
+
+        timer = setTimeout(() => {
+          timer = null;
+          if (winner < 0) {
+            winner = 1;
+            cancelFiberCtx(work.ctx);
+          }
+        }, ms < 0 ? 0 : ms);
+
+        let wr;
+        try {
+          wr = await work.promise;
+          if (winner < 0) {
+            winner = 0;
+          }
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          parentState?.cancelFns.delete(onParentCancel);
+        }
+
+        if (winner === 0) {
+          writeVal(outPtr, wr.val.tag, wr.val.val);
+          return wr.status;
+        }
+        rt.exports.tky_wasm_release(wr.val.tag, wr.val.val);
+        return makeTimeoutError(ms, outPtr);
+      }),
+"#,
+            );
+        }
+        if feat.uses_sync {
+            s.push_str(
+                r#"      sync_handle_drop(kind, id) {
+        if (kind === 15) {
+          const d = syncDeferreds.get(id);
+          if (d) {
+            syncDeferreds.delete(id);
+            if (d.completed) {
+              rt.exports.tky_wasm_release(d.val.tag, d.val.val);
+            }
+          }
+        } else if (kind === 16) {
+          const q = syncQueues.get(id);
+          if (q) {
+            syncQueues.delete(id);
+            for (const item of q.items) {
+              rt.exports.tky_wasm_release(item.tag, item.val);
+            }
+          }
+        } else if (kind === 17) {
+          syncSemaphores.delete(id);
+        }
+      },
+      deferred_make() {
+        const id = nextSyncId++;
+        syncDeferreds.set(id, { completed: false, val: null, waiters: [] });
+        return id;
+      },
+      deferred_succeed(id, valTag, valVal) {
+        const d = syncDeferreds.get(id);
+        if (!d || d.completed) return 0;
+        d.completed = true;
+        rt.exports.tky_wasm_retain(valTag, valVal);
+        d.val = { tag: valTag, val: valVal };
+        const ws = d.waiters;
+        d.waiters = [];
+        for (const w of ws) w();
+        return 1;
+      },
+      deferred_await: new WebAssembly.Suspending(async (ctx, id, outPtr) => {
+        const d = syncDeferreds.get(id);
+        if (!d) {
+          writeVal(outPtr, TKY_TAG_UNIT, 0n);
+          return TKY_DONE_CANCELLED;
+        }
+        const state = rt.fiberByCtx.get(ctx);
+        while (!d.completed) {
+          if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) {
+            writeVal(outPtr, TKY_TAG_UNIT, 0n);
+            return TKY_DONE_CANCELLED;
+          }
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              state?.cancelFns.delete(onCancel);
+              const idx = d.waiters.indexOf(done);
+              if (idx >= 0) d.waiters.splice(idx, 1);
+              resolve();
+            };
+            const onCancel = () => done();
+            d.waiters.push(done);
+            state?.cancelFns.add(onCancel);
+          });
+        }
+        rt.exports.tky_wasm_retain(d.val.tag, d.val.val);
+        writeVal(outPtr, d.val.tag, d.val.val);
+        return TKY_DONE_OK;
+      }),
+      queue_bounded(capBig) {
+        const id = nextSyncId++;
+        const cap = Math.max(1, Number(capBig));
+        syncQueues.set(id, { bounded: true, cap, items: [], takeWaiters: [], offerWaiters: [] });
+        return id;
+      },
+      queue_unbounded() {
+        const id = nextSyncId++;
+        syncQueues.set(id, { bounded: false, cap: 0, items: [], takeWaiters: [], offerWaiters: [] });
+        return id;
+      },
+      queue_offer: new WebAssembly.Suspending(async (ctx, id, valTag, valVal) => {
+        const q = syncQueues.get(id);
+        if (!q) return TKY_DONE_CANCELLED;
+        const state = rt.fiberByCtx.get(ctx);
+        while (q.bounded && q.items.length >= q.cap) {
+          if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) {
+            return TKY_DONE_CANCELLED;
+          }
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              state?.cancelFns.delete(onCancel);
+              const idx = q.offerWaiters.indexOf(done);
+              if (idx >= 0) q.offerWaiters.splice(idx, 1);
+              resolve();
+            };
+            const onCancel = () => done();
+            q.offerWaiters.push(done);
+            state?.cancelFns.add(onCancel);
+          });
+        }
+        rt.exports.tky_wasm_retain(valTag, valVal);
+        q.items.push({ tag: valTag, val: valVal });
+        const taker = q.takeWaiters.shift();
+        if (taker) taker();
+        return TKY_DONE_OK;
+      }),
+      queue_take: new WebAssembly.Suspending(async (ctx, id, outPtr) => {
+        const q = syncQueues.get(id);
+        if (!q) {
+          writeVal(outPtr, TKY_TAG_UNIT, 0n);
+          return TKY_DONE_CANCELLED;
+        }
+        const state = rt.fiberByCtx.get(ctx);
+        while (q.items.length === 0) {
+          if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) {
+            writeVal(outPtr, TKY_TAG_UNIT, 0n);
+            return TKY_DONE_CANCELLED;
+          }
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              state?.cancelFns.delete(onCancel);
+              const idx = q.takeWaiters.indexOf(done);
+              if (idx >= 0) q.takeWaiters.splice(idx, 1);
+              resolve();
+            };
+            const onCancel = () => done();
+            q.takeWaiters.push(done);
+            state?.cancelFns.add(onCancel);
+          });
+        }
+        const item = q.items.shift();
+        const offerer = q.offerWaiters.shift();
+        if (offerer) offerer();
+        writeVal(outPtr, item.tag, item.val);
+        return TKY_DONE_OK;
+      }),
+      queue_size(id) {
+        const q = syncQueues.get(id);
+        return BigInt(q ? q.items.length : 0);
+      },
+      semaphore_make(permitsBig) {
+        const id = nextSyncId++;
+        syncSemaphores.set(id, { available: Math.max(0, Number(permitsBig)), waiters: [] });
+        return id;
+      },
+      semaphore_acquire: new WebAssembly.Suspending(async (ctx, id, permitsBig) => {
+        const s = syncSemaphores.get(id);
+        const need = Number(permitsBig);
+        if (!s) return TKY_DONE_CANCELLED;
+        const state = rt.fiberByCtx.get(ctx);
+        while (s.available < need) {
+          if (state?.cancelled || dv().getInt32(ctx + 4, true) !== 0) {
+            return TKY_DONE_CANCELLED;
+          }
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              state?.cancelFns.delete(onCancel);
+              const idx = s.waiters.indexOf(done);
+              if (idx >= 0) s.waiters.splice(idx, 1);
+              resolve();
+            };
+            const onCancel = () => done();
+            s.waiters.push(done);
+            state?.cancelFns.add(onCancel);
+          });
+        }
+        s.available -= need;
+        return TKY_DONE_OK;
+      }),
+      semaphore_release(id, permitsBig) {
+        const s = syncSemaphores.get(id);
+        if (!s) return;
+        s.available += Number(permitsBig);
+        const ws = s.waiters;
+        s.waiters = [];
+        for (const w of ws) w();
       },
 "#,
             );
@@ -1304,6 +1632,9 @@ fn build_fn_exports_js(program: &MirProgram, ws: Option<&CheckedWorkspace>) -> S
     let mut out = String::new();
     if let Some(ws) = ws {
         for pkg in &ws.packages {
+            if pkg.is_std {
+                continue;
+            }
             for (fname, finfo) in &pkg.functions {
                 if finfo.vis == Visibility::Private && !pkg.is_main {
                     continue;
@@ -1383,7 +1714,7 @@ fn ty_to_ts(ty: &Ty) -> String {
             let parts: Vec<String> = elems.iter().map(ty_to_ts).collect();
             format!("[{}]", parts.join(", "))
         }
-        Ty::Named(def) => def.name.clone(),
+        Ty::Named(def) | Ty::Applied(def, _) => def.name.clone(),
         _ => "unknown".to_string(),
     }
 }
@@ -1500,6 +1831,9 @@ fn generate_dts(
 
     if let Some(ws) = ws {
         for pkg in &ws.packages {
+            if pkg.is_std {
+                continue;
+            }
             for (ename, einfo) in &pkg.errors {
                 if !emitted_errors.insert(ename.clone()) {
                     continue;
@@ -1588,6 +1922,9 @@ fn generate_dts(
     let _ = writeln!(dts, "  fn: {{");
     if let Some(ws) = ws {
         for pkg in &ws.packages {
+            if pkg.is_std {
+                continue;
+            }
             for (fname, finfo) in &pkg.functions {
                 if finfo.vis == Visibility::Private && !pkg.is_main {
                     continue;
@@ -1612,6 +1949,9 @@ fn generate_dts(
     let _ = writeln!(dts, "  effects: {{");
     if let Some(ws) = ws {
         for pkg in &ws.packages {
+            if pkg.is_std {
+                continue;
+            }
             for (fname, finfo) in &pkg.functions {
                 if finfo.vis == Visibility::Private && !pkg.is_main {
                     continue;

@@ -920,6 +920,34 @@ impl<'a> FnEmitter<'a> {
                 self.b.call(self.rt.layer_single);
                 self.emit_set_obj_from_stack(*dst);
             }
+            MirStmt::MakeLayerEffect {
+                dst,
+                cap_slot,
+                build_fn,
+            } => {
+                self.b.i32_const(*cap_slot as i32);
+                self.b.local_get(self.v_tag[*build_fn]);
+                self.b.local_get(self.v_val[*build_fn]);
+                self.b.call(self.rt.layer_effect);
+                self.emit_set_obj_from_stack(*dst);
+            }
+            MirStmt::MakeLayerScoped {
+                dst,
+                cap_slot,
+                acquire_fn,
+                release_fn,
+                make_fn,
+            } => {
+                self.b.i32_const(*cap_slot as i32);
+                self.b.local_get(self.v_tag[*acquire_fn]);
+                self.b.local_get(self.v_val[*acquire_fn]);
+                self.b.local_get(self.v_tag[*release_fn]);
+                self.b.local_get(self.v_val[*release_fn]);
+                self.b.local_get(self.v_tag[*make_fn]);
+                self.b.local_get(self.v_val[*make_fn]);
+                self.b.call(self.rt.layer_scoped);
+                self.emit_set_obj_from_stack(*dst);
+            }
             MirStmt::LayerMerge { dst, base, other } => {
                 self.b.local_get(self.v_tag[*base]);
                 self.b.local_get(self.v_val[*base]);
@@ -1703,6 +1731,208 @@ impl<'a> FnEmitter<'a> {
                 self.b.local_get(self.v_val[args[0]]);
                 self.b.call(self.rt.ref_inc);
                 self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::FiberRace => {
+                let host_fn = self
+                    .rt
+                    .host_fiber_race
+                    .expect("uses_fiber_race feature detected");
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(host_fn);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::ClockTimeout => {
+                let host_fn = self
+                    .rt
+                    .host_clock_timeout
+                    .expect("uses_clock_timeout feature detected");
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(host_fn);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::ScopeEnsuring => {
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.scope_ensuring);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::ScopeOnInterrupt => {
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.scope_on_interrupt);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::LayerProvide => {
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.layer_provide);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::ScheduleRecurs => {
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.schedule_recurs);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::ScheduleSpaced => {
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.schedule_spaced);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::ScheduleExponential => {
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.schedule_exponential);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::ScheduleMaxRetries => {
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.schedule_max_retries);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::ScheduleRetry => {
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.schedule_retry);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::DeferredMake => {
+                let make_fn = self.rt.host_deferred_make.expect("uses_sync");
+                let wrap_fn = self.rt.make_sync_handle.expect("uses_sync");
+                self.b.i32_const(TKY_OBJ_DEFERRED);
+                self.b.call(make_fn);
+                self.b.call(wrap_fn);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::DeferredSucceed => {
+                let host_fn = self.rt.host_deferred_succeed.expect("uses_sync");
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.i32_wrap_i64();
+                self.b.i32_load(2, 16);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(host_fn);
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::DeferredAwait => {
+                let host_fn = self.rt.host_deferred_await.expect("uses_sync");
+                self.b.local_get(0);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.i32_wrap_i64();
+                self.b.i32_load(2, 16);
+                self.emit_tmp_out_ptr();
+                self.b.call(host_fn);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::QueueBounded => {
+                let make_fn = self.rt.host_queue_bounded.expect("uses_sync");
+                let wrap_fn = self.rt.make_sync_handle.expect("uses_sync");
+                self.b.i32_const(TKY_OBJ_QUEUE);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(make_fn);
+                self.b.call(wrap_fn);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::QueueUnbounded => {
+                let make_fn = self.rt.host_queue_unbounded.expect("uses_sync");
+                let wrap_fn = self.rt.make_sync_handle.expect("uses_sync");
+                self.b.i32_const(TKY_OBJ_QUEUE);
+                self.b.call(make_fn);
+                self.b.call(wrap_fn);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::QueueOffer => {
+                let host_fn = self.rt.host_queue_offer.expect("uses_sync");
+                self.b.local_get(0);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.i32_wrap_i64();
+                self.b.i32_load(2, 16);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(host_fn);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(None);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::QueueTake => {
+                let host_fn = self.rt.host_queue_take.expect("uses_sync");
+                self.b.local_get(0);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.i32_wrap_i64();
+                self.b.i32_load(2, 16);
+                self.emit_tmp_out_ptr();
+                self.b.call(host_fn);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::QueueSize => {
+                let host_fn = self.rt.host_queue_size.expect("uses_sync");
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.i32_wrap_i64();
+                self.b.i32_load(2, 16);
+                self.b.call(host_fn);
+                self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::SemaphoreMake => {
+                let make_fn = self.rt.host_semaphore_make.expect("uses_sync");
+                let wrap_fn = self.rt.make_sync_handle.expect("uses_sync");
+                self.b.i32_const(TKY_OBJ_SEMAPHORE);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(make_fn);
+                self.b.call(wrap_fn);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::SemaphoreWithPermits => {
+                let fn_idx = self.rt.semaphore_with_permits.expect("uses_sync");
+                self.b.local_get(0);
+                self.emit_env_ptr(env_var);
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.local_get(self.v_tag[args[2]]);
+                self.b.local_get(self.v_val[args[2]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(fn_idx);
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
             }
         }
     }

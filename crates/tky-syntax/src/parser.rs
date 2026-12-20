@@ -30,6 +30,10 @@ impl Parser {
         self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
     }
 
+    fn peek_next(&self) -> Option<&Token> {
+        self.tokens.get(self.pos + 1)
+    }
+
     fn prev_span(&self) -> Span {
         if self.pos > 0 {
             self.tokens[self.pos - 1].span
@@ -239,7 +243,21 @@ impl Parser {
                 self.parse_capability_decl(vis, true, start_span, decl_col)
             }
             TokenKind::KwCapability => self.parse_capability_decl(vis, false, start_span, decl_col),
-            TokenKind::KwLayer => self.parse_layer_decl(vis, start_span, decl_col),
+            TokenKind::KwLayer => self.parse_layer_decl(vis, LayerParseMode::Pure, start_span, decl_col),
+            TokenKind::LowerIdent(ref s)
+                if s == "effect"
+                    && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::KwLayer)) =>
+            {
+                self.bump();
+                self.parse_layer_decl(vis, LayerParseMode::Effect, start_span, decl_col)
+            }
+            TokenKind::LowerIdent(ref s)
+                if s == "scoped"
+                    && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::KwLayer)) =>
+            {
+                self.bump();
+                self.parse_layer_decl(vis, LayerParseMode::Scoped, start_span, decl_col)
+            }
             TokenKind::KwFlow => self.parse_flow_decl(vis, start_span, decl_col),
             TokenKind::KwForeign => self.parse_foreign_fn_decl(vis, start_span),
             TokenKind::KwFn => self.parse_fn_decl(vis, start_span, decl_col),
@@ -256,12 +274,17 @@ impl Parser {
     fn parse_type_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
         self.expect(&TokenKind::KwType)?;
         let (name, _) = self.expect_upper_ident()?;
+        let mut type_params = Vec::new();
+        while let TokenKind::LowerIdent(tp) = self.peek().kind.clone() {
+            self.bump();
+            type_params.push(tp);
+        }
         self.expect(&TokenKind::Eq)?;
 
         // Check if this is a refinement type alias: `type Amount = Int where ...`
         // Look ahead: if not starting with `|`, try parsing a base type and check for `KwWhere`.
         let saved_pos = self.pos;
-        if !self.check(&TokenKind::Pipe) {
+        if type_params.is_empty() && !self.check(&TokenKind::Pipe) {
             if let Ok(base_ty) = self.parse_type_app_or_tuple() {
                 if self.eat(&TokenKind::KwWhere) {
                     let predicate = self.parse_expr(decl_col)?;
@@ -299,7 +322,7 @@ impl Parser {
                 break;
             }
         }
-        Ok(Decl::TypeAdt(TypeAdtDecl { vis, name, variants, span: start_span }))
+        Ok(Decl::TypeAdt(TypeAdtDecl { vis, name, type_params, variants, span: start_span }))
     }
 
     fn parse_flow_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
@@ -511,11 +534,22 @@ impl Parser {
         Ok(Decl::Capability(CapabilityDecl { vis, is_multishot, name, ops, span: start_span }))
     }
 
-    fn parse_layer_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
+    fn parse_layer_decl(
+        &mut self,
+        vis: Visibility,
+        mode: LayerParseMode,
+        start_span: Span,
+        decl_col: usize,
+    ) -> Result<Decl, ParseError> {
         self.expect(&TokenKind::KwLayer)?;
         let (name, _) = self.expect_upper_ident()?;
         self.expect(&TokenKind::Colon)?;
         let provides = self.parse_qualified_upper()?;
+        let errors = if self.eat(&TokenKind::Bang) {
+            self.parse_error_union()?
+        } else {
+            Vec::new()
+        };
         let requires = if self.eat(&TokenKind::KwWith) {
             self.parse_cap_set()?
         } else {
@@ -523,28 +557,98 @@ impl Parser {
         };
         self.expect(&TokenKind::Eq)?;
 
-        let mut ops = Vec::new();
-        if self.eat(&TokenKind::LBrace) {
-            while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-                let (op_name, op_span) = self.expect_member_name()?;
-                self.expect(&TokenKind::Eq)?;
-                let body = self.parse_expr(0)?;
-                ops.push(LayerOpImpl { name: op_name, body, span: op_span });
-                self.eat(&TokenKind::Comma);
+        let kind = match mode {
+            LayerParseMode::Pure => {
+                if !errors.is_empty() {
+                    return Err(ParseError {
+                        span: start_span,
+                        message: format!(
+                            "pure `layer {}` cannot declare construction errors; use `effect layer` or `scoped layer`",
+                            name
+                        ),
+                    });
+                }
+                let mut ops = Vec::new();
+                if self.eat(&TokenKind::LBrace) {
+                    while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                        let (op_name, op_span) = self.expect_member_name()?;
+                        self.expect(&TokenKind::Eq)?;
+                        let body = self.parse_expr(0)?;
+                        ops.push(LayerOpImpl { name: op_name, body, span: op_span });
+                        self.eat(&TokenKind::Comma);
+                    }
+                    self.expect(&TokenKind::RBrace)?;
+                } else {
+                    let body_col = self.peek().span.col;
+                    if body_col > decl_col {
+                        while !self.check(&TokenKind::Eof) && self.peek().span.col == body_col {
+                            let (op_name, op_span) = self.expect_member_name()?;
+                            self.expect(&TokenKind::Eq)?;
+                            let body = self.parse_block(body_col + 1)?;
+                            ops.push(LayerOpImpl { name: op_name, body, span: op_span });
+                        }
+                    }
+                }
+                LayerKind::Pure { ops }
             }
-            self.expect(&TokenKind::RBrace)?;
-        } else {
-            let body_col = self.peek().span.col;
-            if body_col > decl_col {
-                while !self.check(&TokenKind::Eof) && self.peek().span.col == body_col {
-                    let (op_name, op_span) = self.expect_member_name()?;
+            LayerParseMode::Effect => {
+                let body = self.parse_block(decl_col + 1)?;
+                LayerKind::Effect { body }
+            }
+            LayerParseMode::Scoped => {
+                self.expect(&TokenKind::LBrace)?;
+                let mut acquire: Option<Expr> = None;
+                let mut release: Option<Expr> = None;
+                let mut make: Option<Expr> = None;
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    let (field_name, field_span) = self.expect_member_name()?;
                     self.expect(&TokenKind::Eq)?;
-                    let body = self.parse_block(body_col + 1)?;
-                    ops.push(LayerOpImpl { name: op_name, body, span: op_span });
+                    let val = self.parse_expr(0)?;
+                    match field_name.as_str() {
+                        "acquire" => acquire = Some(val),
+                        "release" => release = Some(val),
+                        "make" => make = Some(val),
+                        other => {
+                            return Err(ParseError {
+                                span: field_span,
+                                message: format!(
+                                    "unexpected field `{}` in scoped layer `{}` (expected `acquire`, `release`, or `make`)",
+                                    other, name
+                                ),
+                            });
+                        }
+                    }
+                    self.eat(&TokenKind::Comma);
+                }
+                self.expect(&TokenKind::RBrace)?;
+                let acquire = acquire.ok_or_else(|| ParseError {
+                    span: start_span,
+                    message: format!("scoped layer `{}` is missing `acquire`", name),
+                })?;
+                let release = release.ok_or_else(|| ParseError {
+                    span: start_span,
+                    message: format!("scoped layer `{}` is missing `release`", name),
+                })?;
+                let make = make.ok_or_else(|| ParseError {
+                    span: start_span,
+                    message: format!("scoped layer `{}` is missing `make`", name),
+                })?;
+                LayerKind::Scoped {
+                    acquire: Box::new(acquire),
+                    release: Box::new(release),
+                    make: Box::new(make),
                 }
             }
-        }
-        Ok(Decl::Layer(LayerDecl { vis, name, provides, requires, ops, span: start_span }))
+        };
+        Ok(Decl::Layer(LayerDecl {
+            vis,
+            name,
+            provides,
+            errors,
+            requires,
+            kind,
+            span: start_span,
+        }))
     }
 
     fn parse_contracts(&mut self, decl_col: usize) -> Result<(Vec<Expr>, Vec<Expr>), ParseError> {
@@ -751,7 +855,10 @@ impl Parser {
     fn is_type_atom_start(&self) -> bool {
         matches!(
             self.peek().kind,
-            TokenKind::UpperIdent(_) | TokenKind::AtIdent(_) | TokenKind::LParen
+            TokenKind::UpperIdent(_)
+                | TokenKind::LowerIdent(_)
+                | TokenKind::AtIdent(_)
+                | TokenKind::LParen
         )
     }
 
@@ -780,6 +887,10 @@ impl Parser {
             TokenKind::UpperIdent(_) | TokenKind::AtIdent(_) => {
                 let q = self.parse_qualified_upper()?;
                 Ok(TypeExpr::Named(q))
+            }
+            TokenKind::LowerIdent(name) => {
+                self.bump();
+                Ok(TypeExpr::Var(name, t.span))
             }
             _ => Err(ParseError {
                 span: t.span,
@@ -1144,6 +1255,19 @@ impl Parser {
                 self.expect(&TokenKind::RBracket)?;
                 Ok(Expr::List(elems, t.span))
             }
+            TokenKind::LBrace => {
+                self.bump();
+                let mut ops = Vec::new();
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    let (op_name, op_span) = self.expect_member_name()?;
+                    self.expect(&TokenKind::Eq)?;
+                    let body = self.parse_expr(0)?;
+                    ops.push(LayerOpImpl { name: op_name, body, span: op_span });
+                    self.eat(&TokenKind::Comma);
+                }
+                self.expect(&TokenKind::RBrace)?;
+                Ok(Expr::OpTable { ops, span: t.span })
+            }
             TokenKind::AtIdent(_) | TokenKind::UpperIdent(_) | TokenKind::LowerIdent(_) | TokenKind::KwAll => {
                 let q = self.parse_qualified_name()?;
                 // Record or error literal: `TypeName { field = expr, ... }`
@@ -1449,16 +1573,39 @@ impl Parser {
     }
 }
 
-fn is_effect_provide(expr: &Expr) -> bool {
-    matches!(expr, Expr::CapOp { cap, op, .. } if cap.alias.is_none() && cap.name == "Effect" && op == "provide")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerParseMode {
+    Pure,
+    Effect,
+    Scoped,
 }
 
-fn is_layer_provide_merge(expr: &Expr) -> bool {
-    matches!(expr, Expr::CapOp { cap, op, .. } if cap.alias.is_none() && cap.name == "Layer" && op == "provideMerge")
+fn is_cap_op(expr: &Expr, cap_name: &str, op_name: &str) -> bool {
+    matches!(expr, Expr::CapOp { cap, op, .. } if cap.alias.is_none() && cap.name == cap_name && op == op_name)
+}
+
+fn wrap_in_unit_thunk(body: Expr, span: Span) -> Expr {
+    Expr::Lambda {
+        params: vec![Param {
+            name: "_".to_string(),
+            ty: Some(TypeExpr::Unit(span)),
+            span,
+        }],
+        body: Box::new(body),
+        span,
+    }
+}
+
+fn builtin_var(alias: &str, name: &str, span: Span) -> Expr {
+    Expr::Var(QualifiedName {
+        alias: Some(alias.to_string()),
+        name: name.to_string(),
+        span,
+    })
 }
 
 fn desugar_app(callee: Expr, mut args: Vec<Expr>, span: Span) -> Expr {
-    if is_effect_provide(&callee) && args.len() == 2 {
+    if is_cap_op(&callee, "Effect", "provide") && args.len() == 2 {
         let body = args.pop().unwrap();
         let layer = args.pop().unwrap();
         return Expr::Provide {
@@ -1467,12 +1614,48 @@ fn desugar_app(callee: Expr, mut args: Vec<Expr>, span: Span) -> Expr {
             span,
         };
     }
-    if is_layer_provide_merge(&callee) && args.len() == 2 {
+    if is_cap_op(&callee, "Layer", "provideMerge") && args.len() == 2 {
         let other = args.pop().unwrap();
         let base = args.pop().unwrap();
         return Expr::ProvideMerge {
             base: Box::new(base),
             other: Box::new(other),
+            span,
+        };
+    }
+    if is_cap_op(&callee, "Effect", "timeout") && args.len() == 2 {
+        let body = args.pop().unwrap();
+        let ms = args.pop().unwrap();
+        return Expr::App {
+            callee: Box::new(builtin_var("clock", "timeout", span)),
+            args: vec![ms, wrap_in_unit_thunk(body, span)],
+            span,
+        };
+    }
+    if is_cap_op(&callee, "Effect", "ensuring") && args.len() == 2 {
+        let body = args.pop().unwrap();
+        let fin = args.pop().unwrap();
+        return Expr::App {
+            callee: Box::new(builtin_var("scope", "ensuring", span)),
+            args: vec![wrap_in_unit_thunk(body, span), fin],
+            span,
+        };
+    }
+    if is_cap_op(&callee, "Effect", "onInterrupt") && args.len() == 2 {
+        let body = args.pop().unwrap();
+        let on_int = args.pop().unwrap();
+        return Expr::App {
+            callee: Box::new(builtin_var("scope", "onInterrupt", span)),
+            args: vec![wrap_in_unit_thunk(body, span), on_int],
+            span,
+        };
+    }
+    if is_cap_op(&callee, "Effect", "retry") && args.len() == 2 {
+        let thunk = args.pop().unwrap();
+        let sched = args.pop().unwrap();
+        return Expr::App {
+            callee: Box::new(builtin_var("schedule", "retry", span)),
+            args: vec![sched, thunk],
             span,
         };
     }
@@ -1486,7 +1669,7 @@ fn desugar_app(callee: Expr, mut args: Vec<Expr>, span: Span) -> Expr {
 fn desugar_pipe(lhs: Expr, rhs: Expr, span: Span) -> Expr {
     match rhs {
         Expr::App { callee, mut args, .. } => {
-            if is_effect_provide(&callee) && args.len() == 1 {
+            if is_cap_op(&callee, "Effect", "provide") && args.len() == 1 {
                 let layer = args.pop().unwrap();
                 return Expr::Provide {
                     layer: Box::new(layer),
@@ -1494,11 +1677,43 @@ fn desugar_pipe(lhs: Expr, rhs: Expr, span: Span) -> Expr {
                     span,
                 };
             }
-            if is_layer_provide_merge(&callee) && args.len() == 1 {
+            if is_cap_op(&callee, "Layer", "provideMerge") && args.len() == 1 {
                 let other = args.pop().unwrap();
                 return Expr::ProvideMerge {
                     base: Box::new(lhs),
                     other: Box::new(other),
+                    span,
+                };
+            }
+            if is_cap_op(&callee, "Effect", "timeout") && args.len() == 1 {
+                let ms = args.pop().unwrap();
+                return Expr::App {
+                    callee: Box::new(builtin_var("clock", "timeout", span)),
+                    args: vec![ms, wrap_in_unit_thunk(lhs, span)],
+                    span,
+                };
+            }
+            if is_cap_op(&callee, "Effect", "ensuring") && args.len() == 1 {
+                let fin = args.pop().unwrap();
+                return Expr::App {
+                    callee: Box::new(builtin_var("scope", "ensuring", span)),
+                    args: vec![wrap_in_unit_thunk(lhs, span), fin],
+                    span,
+                };
+            }
+            if is_cap_op(&callee, "Effect", "onInterrupt") && args.len() == 1 {
+                let on_int = args.pop().unwrap();
+                return Expr::App {
+                    callee: Box::new(builtin_var("scope", "onInterrupt", span)),
+                    args: vec![wrap_in_unit_thunk(lhs, span), on_int],
+                    span,
+                };
+            }
+            if is_cap_op(&callee, "Effect", "retry") && args.len() == 1 {
+                let sched = args.pop().unwrap();
+                return Expr::App {
+                    callee: Box::new(builtin_var("schedule", "retry", span)),
+                    args: vec![sched, lhs],
                     span,
                 };
             }

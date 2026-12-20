@@ -8,9 +8,9 @@ pub use checker::{
     RefinementInfo, TypeError, VariantInfo,
 };
 pub use ty::{
-    builtin_io_error_id, builtin_refinement_error_id, builtin_ts_eval_error_id, CapId, DefId,
-    EffectRow, PkgId, Ty, BUILTIN_IO_ERROR_TAG, BUILTIN_REFINEMENT_ERROR_TAG,
-    BUILTIN_TS_EVAL_ERROR_TAG,
+    builtin_io_error_id, builtin_refinement_error_id, builtin_timeout_error_id,
+    builtin_ts_eval_error_id, CapId, DefId, EffectRow, PkgId, Ty, BUILTIN_IO_ERROR_TAG,
+    BUILTIN_REFINEMENT_ERROR_TAG, BUILTIN_TIMEOUT_ERROR_TAG, BUILTIN_TS_EVAL_ERROR_TAG,
 };
 
 #[cfg(test)]
@@ -430,6 +430,100 @@ pub fn unwrap b =
             err_pat.message.contains("unused pattern binding `inner`"),
             "expected unused pattern binding error, got: {}",
             err_pat.message
+        );
+    }
+
+    #[test]
+    fn rejects_unhandled_effect_layer_construction_error() {
+        let dir = make_temp_project(
+            "effect_layer_err",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main true\n"),
+                (
+                    "main.tky",
+                    r#"
+pub error InitError { reason : String }
+pub capability Cfg { get : Unit -> Int ! Never }
+pub effect layer BadCfg : Cfg ! [InitError] =
+  let _ = raise (InitError { reason = "boom" })
+  { get = \_ -> 1 }
+
+pub fn main () =
+  let _ = Cfg.get () |> Effect.provide BadCfg
+  ()
+"#,
+                ),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.message.contains("InitError"),
+            "expected unhandled InitError diagnostic, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn rejects_scoped_layer_missing_requires_capability() {
+        let dir = make_temp_project(
+            "scoped_layer_missing_cap",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main false\n"),
+                (
+                    "main.tky",
+                    r#"
+pub capability Logger { log : String -> Unit ! Never }
+pub capability Store { read : Unit -> Int ! Never }
+pub scoped layer BadStore : Store = {
+  acquire = (
+    let _ = Logger.log "open"
+    1
+  ),
+  release = \_ -> (),
+  make = \n -> { read = \_ -> n }
+}
+"#,
+                ),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.message.contains("Logger"),
+            "expected missing capability Logger diagnostic, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn rejects_unhandled_timeout_error() {
+        let dir = make_temp_project(
+            "unhandled_timeout",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main true\n"),
+                (
+                    "main.tky",
+                    r#"
+pub fn main () =
+  let _ = @clock.timeout 10 (\() -> 1)
+  ()
+"#,
+                ),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.message.contains("TimeoutError"),
+            "expected unhandled TimeoutError diagnostic, got: {}",
+            err.message
         );
     }
 }

@@ -4,7 +4,7 @@ use std::fs;
 use tky_syntax::ast::*;
 use tky_types::{
     CapId, CheckedWorkspace, DefId, FnInfo, PkgId, Ty, BUILTIN_IO_ERROR_TAG,
-    BUILTIN_REFINEMENT_ERROR_TAG, BUILTIN_TS_EVAL_ERROR_TAG,
+    BUILTIN_REFINEMENT_ERROR_TAG, BUILTIN_TIMEOUT_ERROR_TAG, BUILTIN_TS_EVAL_ERROR_TAG,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,26 +217,79 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
                 CapId::Builtin(_) => continue,
             };
             let cap_info = &ws.packages[cap_def.pkg].capabilities[&cap_def.name];
+            let op_order: Vec<String> = cap_info.ops.iter().map(|(n, _)| n.clone()).collect();
             let mut fl = FnLowerer::new(&mut ctx, Some(pkg.pkg_id), &pkg.imports, false);
-            let mut op_locals = Vec::new();
-            for (op_name, _) in &cap_info.ops {
-                let (_, op_expr) = linfo.ops.iter().find(|(n, _)| n == op_name).unwrap();
-                let v = fl.lower_expr(op_expr, None)?;
-                op_locals.push(v);
-            }
-            let vtable = fl.alloc_local();
-            fl.emit(MirStmt::MakeBox {
-                dst: vtable,
-                kind: BoxKind::Record,
-                tag: 0,
-                fields: op_locals,
-            });
-            let layer_local = fl.alloc_local();
-            fl.emit(MirStmt::MakeLayerSingle {
-                dst: layer_local,
-                cap_slot: cap_info.cap_slot,
-                vtable,
-            });
+            fl.active_cap_op_order = Some(op_order);
+            let layer_local = match &linfo.kind {
+                LayerKind::Pure { ops } => {
+                    let mut op_locals = Vec::new();
+                    for (op_name, _) in &cap_info.ops {
+                        let op_impl = ops.iter().find(|o| &o.name == op_name).unwrap();
+                        let v = fl.lower_expr(&op_impl.body, None)?;
+                        op_locals.push(v);
+                    }
+                    let vtable = fl.alloc_local();
+                    fl.emit(MirStmt::MakeBox {
+                        dst: vtable,
+                        kind: BoxKind::Record,
+                        tag: 0,
+                        fields: op_locals,
+                    });
+                    let ll = fl.alloc_local();
+                    fl.emit(MirStmt::MakeLayerSingle {
+                        dst: ll,
+                        cap_slot: cap_info.cap_slot,
+                        vtable,
+                    });
+                    ll
+                }
+                LayerKind::Effect { body } => {
+                    let thunk_expr = Expr::Lambda {
+                        params: vec![Param {
+                            name: "_".to_string(),
+                            ty: Some(TypeExpr::Unit(body.span())),
+                            span: body.span(),
+                        }],
+                        body: Box::new(body.clone()),
+                        span: body.span(),
+                    };
+                    let build_fn = fl.lower_expr(&thunk_expr, None)?;
+                    let ll = fl.alloc_local();
+                    fl.emit(MirStmt::MakeLayerEffect {
+                        dst: ll,
+                        cap_slot: cap_info.cap_slot,
+                        build_fn,
+                    });
+                    ll
+                }
+                LayerKind::Scoped {
+                    acquire,
+                    release,
+                    make,
+                } => {
+                    let acq_thunk_expr = Expr::Lambda {
+                        params: vec![Param {
+                            name: "_".to_string(),
+                            ty: Some(TypeExpr::Unit(acquire.span())),
+                            span: acquire.span(),
+                        }],
+                        body: acquire.clone(),
+                        span: acquire.span(),
+                    };
+                    let acquire_fn = fl.lower_expr(&acq_thunk_expr, None)?;
+                    let release_fn = fl.lower_expr(release, None)?;
+                    let make_fn = fl.lower_expr(make, None)?;
+                    let ll = fl.alloc_local();
+                    fl.emit(MirStmt::MakeLayerScoped {
+                        dst: ll,
+                        cap_slot: cap_info.cap_slot,
+                        acquire_fn,
+                        release_fn,
+                        make_fn,
+                    });
+                    ll
+                }
+            };
             let mir_fn = fl.finish_fn(layer_c_symbol(pkg.pkg_id, lname), Vec::new(), layer_local);
             ctx.functions.push(mir_fn);
         }
@@ -251,7 +304,7 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
             if pkg.is_main && fname == "main" {
                 main_entry = Some(sym.clone());
             }
-            if finfo.vis != Visibility::Private && !is_ms && fname != "main" {
+            if !pkg.is_std && finfo.vis != Visibility::Private && !is_ms && fname != "main" {
                 exports.push(MirExport {
                     pkg_path: pkg.path.clone(),
                     fn_name: fname.clone(),
@@ -432,6 +485,7 @@ struct FnLowerer<'a, 'b> {
     stmts: Vec<MirStmt>,
     vars: BTreeMap<String, MirPlace>,
     var_named_ty: BTreeMap<String, Ty>,
+    active_cap_op_order: Option<Vec<String>>,
     _is_closure: bool,
 }
 
@@ -450,6 +504,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             stmts: Vec::new(),
             vars: BTreeMap::new(),
             var_named_ty: BTreeMap::new(),
+            active_cap_op_order: None,
             _is_closure: is_closure,
         }
     }
@@ -489,6 +544,30 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             body: self.stmts,
             ret_local,
         }
+    }
+
+    fn find_adt_variant(&self, q: &QualifiedName) -> Option<(u32, Vec<Ty>)> {
+        let mut pids = Vec::new();
+        if let Some(pid) = self.resolve_pkg(q) {
+            pids.push(pid);
+        }
+        if q.alias.is_none() {
+            for alias in ["option", "result"] {
+                if let Some(&spid) = self.imports.get(alias) {
+                    if !pids.contains(&spid) {
+                        pids.push(spid);
+                    }
+                }
+            }
+        }
+        for pid in pids {
+            for adt in self.ctx.ws.packages[pid].adts.values() {
+                if let Some(v) = adt.variants.iter().find(|v| v.name == q.name) {
+                    return Some((v.tag, v.fields.clone()));
+                }
+            }
+        }
+        None
     }
 
     fn resolve_pkg(&self, q: &QualifiedName) -> Option<PkgId> {
@@ -557,18 +636,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
 
                 // Zero-arg ADT constructor
-                for adt in pkg.adts.values() {
-                    if let Some(v) = adt.variants.iter().find(|v| v.name == q.name) {
-                        if v.fields.is_empty() {
-                            let d = self.alloc_local();
-                            self.emit(MirStmt::MakeBox {
-                                dst: d,
-                                kind: BoxKind::Adt,
-                                tag: v.tag,
-                                fields: Vec::new(),
-                            });
-                            return Ok(d);
-                        }
+                if let Some((tag, fields)) = self.find_adt_variant(q) {
+                    if fields.is_empty() {
+                        let d = self.alloc_local();
+                        self.emit(MirStmt::MakeBox {
+                            dst: d,
+                            kind: BoxKind::Adt,
+                            tag,
+                            fields: Vec::new(),
+                        });
+                        return Ok(d);
                     }
                 }
 
@@ -599,17 +676,46 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(d)
             }
+            Expr::OpTable { ops, .. } => {
+                let order = self
+                    .active_cap_op_order
+                    .clone()
+                    .ok_or_else(|| "operation map `{ op = ... }` used outside layer context".to_string())?;
+                let mut op_locals = Vec::with_capacity(order.len());
+                for op_name in &order {
+                    let op_impl = ops
+                        .iter()
+                        .find(|o| &o.name == op_name)
+                        .ok_or_else(|| format!("missing operation `{}` in operation map", op_name))?;
+                    let v = self.lower_expr(&op_impl.body, env_var)?;
+                    op_locals.push(v);
+                }
+                let d = self.alloc_local();
+                self.emit(MirStmt::MakeBox {
+                    dst: d,
+                    kind: BoxKind::Record,
+                    tag: 0,
+                    fields: op_locals,
+                });
+                Ok(d)
+            }
             Expr::RecordLit { name, fields, .. } => {
-                if name.alias.is_none() && (name.name == "IoError" || name.name == "RefinementError") {
+                if name.alias.is_none()
+                    && (name.name == "IoError"
+                        || name.name == "RefinementError"
+                        || name.name == "TsEvalError"
+                        || name.name == "TimeoutError")
+                {
                     let is_user_defined = self
                         .resolve_pkg(name)
                         .map(|pid| self.ctx.ws.packages[pid].errors.contains_key(&name.name))
                         .unwrap_or(false);
                     if !is_user_defined {
-                        let tag = if name.name == "IoError" {
-                            BUILTIN_IO_ERROR_TAG
-                        } else {
-                            BUILTIN_REFINEMENT_ERROR_TAG
+                        let tag = match name.name.as_str() {
+                            "IoError" => BUILTIN_IO_ERROR_TAG,
+                            "TsEvalError" => BUILTIN_TS_EVAL_ERROR_TAG,
+                            "TimeoutError" => BUILTIN_TIMEOUT_ERROR_TAG,
+                            _ => BUILTIN_REFINEMENT_ERROR_TAG,
                         };
                         let (_, fexpr) = fields.iter().find(|(n, _)| n == "message").unwrap();
                         let msg_local = self.lower_expr(fexpr, env_var)?;
@@ -741,7 +847,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
                 let cur_pkg = self.current_pkg;
                 let imports = self.imports;
+                let inherited_op_order = self.active_cap_op_order.clone();
                 let mut cl = FnLowerer::new(self.ctx, cur_pkg, imports, true);
+                cl.active_cap_op_order = inherited_op_order;
                 for (i, name) in free_names.iter().enumerate() {
                     cl.vars.insert(name.clone(), MirPlace::Capture(i));
                     if let Some(Some(dt)) = cap_tys.get(i) {
@@ -830,14 +938,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             let (tag, einfo_fields) = if name.alias.is_none()
                                 && (name.name == "RefinementError"
                                     || name.name == "IoError"
-                                    || name.name == "TsEvalError")
+                                    || name.name == "TsEvalError"
+                                    || name.name == "TimeoutError")
                             {
-                                let builtin_tag = if name.name == "IoError" {
-                                    BUILTIN_IO_ERROR_TAG
-                                } else if name.name == "TsEvalError" {
-                                    BUILTIN_TS_EVAL_ERROR_TAG
-                                } else {
-                                    BUILTIN_REFINEMENT_ERROR_TAG
+                                let builtin_tag = match name.name.as_str() {
+                                    "IoError" => BUILTIN_IO_ERROR_TAG,
+                                    "TsEvalError" => BUILTIN_TS_EVAL_ERROR_TAG,
+                                    "TimeoutError" => BUILTIN_TIMEOUT_ERROR_TAG,
+                                    _ => BUILTIN_REFINEMENT_ERROR_TAG,
                                 };
                                 if let Some(pid) = self.resolve_pkg(name) {
                                     if let Some(ei) = self.ctx.ws.packages[pid].errors.get(&name.name) {
@@ -874,14 +982,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             let tag = if name.alias.is_none()
                                 && (name.name == "RefinementError"
                                     || name.name == "IoError"
-                                    || name.name == "TsEvalError")
+                                    || name.name == "TsEvalError"
+                                    || name.name == "TimeoutError")
                             {
-                                let builtin_tag = if name.name == "IoError" {
-                                    BUILTIN_IO_ERROR_TAG
-                                } else if name.name == "TsEvalError" {
-                                    BUILTIN_TS_EVAL_ERROR_TAG
-                                } else {
-                                    BUILTIN_REFINEMENT_ERROR_TAG
+                                let builtin_tag = match name.name.as_str() {
+                                    "IoError" => BUILTIN_IO_ERROR_TAG,
+                                    "TsEvalError" => BUILTIN_TS_EVAL_ERROR_TAG,
+                                    "TimeoutError" => BUILTIN_TIMEOUT_ERROR_TAG,
+                                    _ => BUILTIN_REFINEMENT_ERROR_TAG,
                                 };
                                 self.resolve_pkg(name)
                                     .and_then(|pid| self.ctx.ws.packages[pid].errors.get(&name.name))
@@ -947,23 +1055,26 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 });
                 Ok(dst)
             }
-            Expr::Provide { layer, body, .. } => {
+            Expr::Provide { layer, body, span } => {
                 let layer_local = self.lower_expr(layer, env_var)?;
-                let eid = self.ctx.next_env_id;
-                self.ctx.next_env_id += 1;
-                let env_name = format!("env_{}", eid);
-
-                let saved = std::mem::take(&mut self.stmts);
-                let body_res = self.lower_expr(body, Some(&env_name))?;
-                let body_stmts = std::mem::replace(&mut self.stmts, saved);
-
-                self.emit(MirStmt::WithLayerEnv {
-                    env_name,
-                    parent_env: env_var.map(|s| s.to_string()),
-                    layer: layer_local,
-                    body: body_stmts,
+                let body_thunk_expr = Expr::Lambda {
+                    params: vec![Param {
+                        name: "_".to_string(),
+                        ty: Some(TypeExpr::Unit(*span)),
+                        span: *span,
+                    }],
+                    body: body.clone(),
+                    span: *span,
+                };
+                let body_thunk = self.lower_expr(&body_thunk_expr, env_var)?;
+                let dst = self.alloc_local();
+                self.emit(MirStmt::CallBuiltin {
+                    dst,
+                    builtin: BuiltinOp::LayerProvide,
+                    args: vec![layer_local, body_thunk],
+                    env_var: env_var.map(|s| s.to_string()),
                 });
-                Ok(body_res)
+                Ok(dst)
             }
             Expr::ProvideMerge { base, other, .. } => {
                 let b = self.lower_expr(base, env_var)?;
@@ -1026,7 +1137,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
                 let cur_pkg = self.current_pkg;
                 let imports = self.imports;
+                let inherited_op_order = self.active_cap_op_order.clone();
                 let mut cl = FnLowerer::new(self.ctx, cur_pkg, imports, true);
+                cl.active_cap_op_order = inherited_op_order;
                 for (i, name) in free_names.iter().enumerate() {
                     cl.vars.insert(name.clone(), MirPlace::Capture(i));
                     if let Some(Some(dt)) = cap_tys.get(i) {
@@ -1601,26 +1714,22 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             // Check direct ADT constructor or top-level function
             if q.alias.is_some() || !self.vars.contains_key(&q.name) {
+                if let Some((tag, _)) = self.find_adt_variant(q) {
+                    let mut field_locals = Vec::new();
+                    for a in args {
+                        field_locals.push(self.lower_expr(a, env_var)?);
+                    }
+                    let d = self.alloc_local();
+                    self.emit(MirStmt::MakeBox {
+                        dst: d,
+                        kind: BoxKind::Adt,
+                        tag,
+                        fields: field_locals,
+                    });
+                    return Ok(d);
+                }
                 if let Some(pid) = self.resolve_pkg(q) {
                     let pkg = &self.ctx.ws.packages[pid];
-                    // ADT constructor?
-                    for adt in pkg.adts.values() {
-                        if let Some(v) = adt.variants.iter().find(|v| v.name == q.name) {
-                            let tag = v.tag;
-                            let mut field_locals = Vec::new();
-                            for a in args {
-                                field_locals.push(self.lower_expr(a, env_var)?);
-                            }
-                            let d = self.alloc_local();
-                            self.emit(MirStmt::MakeBox {
-                                dst: d,
-                                kind: BoxKind::Adt,
-                                tag,
-                                fields: field_locals,
-                            });
-                            return Ok(d);
-                        }
-                    }
                     // Foreign C / Rust / TypeScript function?
                     if let Some(ff) = pkg.foreign_fns.get(&q.name).cloned() {
                         let mut arg_pairs = Vec::new();
@@ -1745,18 +1854,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             Pattern::Bool(b, _) => Ok(MirPatCond::BoolEq(*b)),
             Pattern::String(s, _) => Ok(MirPatCond::StrEq(s.clone())),
             Pattern::Ctor { name, args, .. } => {
-                let pid = self.resolve_pkg(name).unwrap();
-                let pkg = &self.ctx.ws.packages[pid];
-                for adt in pkg.adts.values() {
-                    if let Some(v) = adt.variants.iter().find(|v| v.name == name.name) {
-                        let tag = v.tag;
-                        let vfields = v.fields.clone();
-                        for (i, a) in args.iter().enumerate() {
-                            let ft = vfields.get(i).cloned();
-                            self.collect_pat_binds_typed(a, vec![i as u32], ft, binds);
-                        }
-                        return Ok(MirPatCond::TagEq(tag));
+                if let Some((tag, vfields)) = self.find_adt_variant(name) {
+                    for (i, a) in args.iter().enumerate() {
+                        let ft = vfields.get(i).cloned();
+                        self.collect_pat_binds_typed(a, vec![i as u32], ft, binds);
                     }
+                    return Ok(MirPatCond::TagEq(tag));
                 }
                 Err(format!("unknown constructor `{}` in match", name.name))
             }
@@ -1933,7 +2036,26 @@ fn lookup_builtin_op(alias: &str, name: &str) -> Option<BuiltinOp> {
         ("fiber", "join") => Some(BuiltinOp::FiberJoin),
         ("fiber", "zip") => Some(BuiltinOp::FiberZip),
         ("fiber", "all") => Some(BuiltinOp::FiberAll),
+        ("fiber", "race") => Some(BuiltinOp::FiberRace),
+        ("clock", "timeout") => Some(BuiltinOp::ClockTimeout),
         ("scope", "acquireRelease") => Some(BuiltinOp::ScopeAcquireRelease),
+        ("scope", "ensuring") => Some(BuiltinOp::ScopeEnsuring),
+        ("scope", "onInterrupt") => Some(BuiltinOp::ScopeOnInterrupt),
+        ("schedule", "recurs") => Some(BuiltinOp::ScheduleRecurs),
+        ("schedule", "spaced") => Some(BuiltinOp::ScheduleSpaced),
+        ("schedule", "exponential") => Some(BuiltinOp::ScheduleExponential),
+        ("schedule", "maxRetries") => Some(BuiltinOp::ScheduleMaxRetries),
+        ("schedule", "retry") => Some(BuiltinOp::ScheduleRetry),
+        ("deferred", "make") => Some(BuiltinOp::DeferredMake),
+        ("deferred", "succeed") => Some(BuiltinOp::DeferredSucceed),
+        ("deferred", "await") => Some(BuiltinOp::DeferredAwait),
+        ("queue", "bounded") => Some(BuiltinOp::QueueBounded),
+        ("queue", "unbounded") => Some(BuiltinOp::QueueUnbounded),
+        ("queue", "offer") => Some(BuiltinOp::QueueOffer),
+        ("queue", "take") => Some(BuiltinOp::QueueTake),
+        ("queue", "size") => Some(BuiltinOp::QueueSize),
+        ("semaphore", "make") => Some(BuiltinOp::SemaphoreMake),
+        ("semaphore", "withPermits") => Some(BuiltinOp::SemaphoreWithPermits),
         ("slab", "fromList") => Some(BuiltinOp::SlabFromList),
         ("slab", "len") => Some(BuiltinOp::SlabLen),
         ("slab", "get") => Some(BuiltinOp::SlabGet),
@@ -2002,6 +2124,11 @@ fn collect_free_vars(
         Expr::Var(q) if q.alias.is_none() => {
             if !bound.contains(&q.name) && outer.contains_key(&q.name) && seen.insert(q.name.clone()) {
                 out.push(q.name.clone());
+            }
+        }
+        Expr::OpTable { ops, .. } => {
+            for op in ops {
+                collect_free_vars(&op.body, bound, outer, seen, out);
             }
         }
         Expr::RecordLit { fields, .. } => {

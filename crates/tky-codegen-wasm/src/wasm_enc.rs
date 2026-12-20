@@ -551,6 +551,7 @@ impl FuncBody {
     pub fn i32_xor(&mut self) { self.code.push(0x73); }
     pub fn i32_shl(&mut self) { self.code.push(0x74); }
     pub fn i32_shr_u(&mut self) { self.code.push(0x76); }
+    pub fn i64_shl(&mut self) { self.code.push(0x86); }
 
     // ---- i64 comparisons & arithmetic ----
     pub fn i64_eqz(&mut self) { self.code.push(0x50); }

@@ -566,4 +566,69 @@ pub fn checkedSub balance amt =
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn lsp_hover_displays_effect_and_scoped_layer_construction_errors() {
+        let demo = repo_root().join("examples/effect_stdlib_demo");
+        let main_file = demo.join("main.tky");
+        let main_src = fs::read_to_string(&main_file).expect("read effect_stdlib_demo/main.tky");
+
+        let (eff_line, eff_col) = main_src
+            .lines()
+            .enumerate()
+            .find_map(|(i, l)| l.find("Effect.provide LiveConfig").map(|c| (i as u32, (c + 16) as u32)))
+            .expect("find LiveConfig");
+        let (sc_line, sc_col) = main_src
+            .lines()
+            .enumerate()
+            .find_map(|(i, l)| l.find("BaseConnLayer |>").map(|c| (i as u32, (c + 2) as u32)))
+            .expect("find BaseConnLayer");
+
+        let mut input = Vec::new();
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": path_to_uri(&main_file) },
+                "position": { "line": eff_line, "character": eff_col }
+            }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": {
+                "textDocument": { "uri": path_to_uri(&main_file) },
+                "position": { "line": sc_line, "character": sc_col }
+            }
+        })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": null })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null })));
+
+        let mut out = Vec::new();
+        let mut server = LspServer::new();
+        server
+            .run_with_io(Cursor::new(input), &mut out)
+            .expect("run LSP session");
+        let resps = read_all_messages(&out);
+
+        let h_eff = resps.iter().find(|m| m.get("id") == Some(&json!(2))).expect("eff hover");
+        let eff_text = h_eff["result"]["contents"]["value"].as_str().unwrap();
+        assert!(
+            eff_text.contains("effect layer LiveConfig : Config ! [InitError] with { Trace }"),
+            "unexpected effect layer hover: {}",
+            eff_text
+        );
+
+        let h_sc = resps.iter().find(|m| m.get("id") == Some(&json!(3))).expect("scoped hover");
+        let sc_text = h_sc["result"]["contents"]["value"].as_str().unwrap();
+        assert!(
+            sc_text.contains("scoped layer BaseConnLayer : BaseConn ! [InitError] with { Trace }"),
+            "unexpected scoped layer hover: {}",
+            sc_text
+        );
+    }
 }
