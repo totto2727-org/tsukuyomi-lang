@@ -1,0 +1,692 @@
+-- Metrics capability, MemoryMetricsLayer, NoopMetricsLayer, and Prometheus text exposition renderer
+
+pub capability Metrics {
+  registerCounter : String -> String -> Unit ! [MetricError],
+  registerGauge : String -> String -> Unit ! [MetricError],
+  registerHistogram : String -> String -> Array Int -> Unit ! [MetricError],
+  registerSummary : String -> String -> Array Int -> Unit ! [MetricError],
+  counterAddMillis : String -> Map String String -> Int -> Unit ! [MetricError],
+  gaugeSetMillis : String -> Map String String -> Int -> Unit ! [MetricError],
+  gaugeAddMillis : String -> Map String String -> Int -> Unit ! [MetricError],
+  histogramObserveMillis : String -> Map String String -> Int -> Unit ! [MetricError],
+  summaryObserveMillis : String -> Map String String -> Int -> Unit ! [MetricError],
+  snapshot : Unit -> Array MetricEntry ! Never,
+  renderPrometheus : Unit -> String ! Never,
+  reset : Unit -> Unit ! Never
+}
+
+record MetricMeta {
+  name : String,
+  help : String,
+  kind : MetricKind,
+  buckets : Array Int,
+  quantiles : Array Int
+}
+
+record HistogramState {
+  labels : Map String String,
+  bucketCounts : MutableArray Int,
+  sumMillis : Ref,
+  count : Ref
+}
+
+record SummaryState {
+  labels : Map String String,
+  observations : MutableArray Int,
+  sumMillis : Ref,
+  count : Ref
+}
+
+record ScalarState {
+  labels : Map String String,
+  valueRef : Ref
+}
+
+record RegistryState {
+  mu : Semaphore,
+  metas : MutableMap String MetricMeta,
+  counters : MutableMap String (MutableMap String ScalarState),
+  gauges : MutableMap String (MutableMap String ScalarState),
+  histograms : MutableMap String (MutableMap String HistogramState),
+  summaries : MutableMap String (MutableMap String SummaryState)
+}
+
+fn kindMatches : MetricKind -> MetricKind -> Bool
+fn kindMatches a b =
+  metricKindToPromType a == metricKindToPromType b
+
+fn ensureMetaLocked : RegistryState -> String -> String -> MetricKind -> Array Int -> Array Int -> Unit ! [MetricError]
+fn ensureMetaLocked st name help kind buckets quantiles =
+  let _ = validateMetricNameEffect name
+  match @mutableMap.getOpt st.metas name with
+    | @option.Some existing ->
+      let MetricMeta { name = _, help = _, kind = exKind, buckets = _, quantiles = _ } = existing
+      if kindMatches exKind kind then
+        ()
+      else
+        raise (metricError MetricTypeConflict ("metric `" ++ name ++ "` already registered as " ++ metricKindToPromType exKind))
+    | @option.None ->
+      let meta = MetricMeta {
+        name = name,
+        help = help,
+        kind = kind,
+        buckets = buckets,
+        quantiles = quantiles
+      }
+      let _ = @mutableMap.set st.metas name meta
+      match kind with
+        | CounterKind -> @mutableMap.set st.counters name (@mutableMap.new ())
+        | GaugeKind -> @mutableMap.set st.gauges name (@mutableMap.new ())
+        | HistogramKind -> @mutableMap.set st.histograms name (@mutableMap.new ())
+        | SummaryKind -> @mutableMap.set st.summaries name (@mutableMap.new ())
+
+fn getOrCreateCounterMetaLocked : RegistryState -> String -> Unit ! [MetricError]
+fn getOrCreateCounterMetaLocked st name =
+  ensureMetaLocked st name name CounterKind (@array.empty ()) (@array.empty ())
+
+fn getOrCreateGaugeMetaLocked : RegistryState -> String -> Unit ! [MetricError]
+fn getOrCreateGaugeMetaLocked st name =
+  ensureMetaLocked st name name GaugeKind (@array.empty ()) (@array.empty ())
+
+fn getOrCreateHistogramMetaLocked : RegistryState -> String -> MetricMeta ! [MetricError]
+fn getOrCreateHistogramMetaLocked st name =
+  let _ = ensureMetaLocked st name name HistogramKind (defaultLatencyBucketsMillis ()) (@array.empty ())
+  match @mutableMap.getOpt st.metas name with
+    | @option.Some m -> m
+    | @option.None ->
+      raise (metricError MetricNotFound ("metric not found: " ++ name))
+
+fn getOrCreateSummaryMetaLocked : RegistryState -> String -> MetricMeta ! [MetricError]
+fn getOrCreateSummaryMetaLocked st name =
+  let _ = ensureMetaLocked st name name SummaryKind (@array.empty ()) (defaultSummaryQuantiles ())
+  match @mutableMap.getOpt st.metas name with
+    | @option.Some m -> m
+    | @option.None ->
+      raise (metricError MetricNotFound ("metric not found: " ++ name))
+
+fn getOrCreateScalarLocked : MutableMap String ScalarState -> String -> Map String String -> ScalarState
+fn getOrCreateScalarLocked series key labels =
+  match @mutableMap.getOpt series key with
+    | @option.Some s -> s
+    | @option.None ->
+      let created = ScalarState { labels = labels, valueRef = @ref.new 0 }
+      let _ = @mutableMap.set series key created
+      created
+
+fn initZeroMutArray : Int -> MutableArray Int -> MutableArray Int
+fn initZeroMutArray count out =
+  if count <= 0 then out
+  else
+    let _ = @mutableArray.push out 0
+    initZeroMutArray (count - 1) out
+
+fn getOrCreateHistogramSeriesLocked : MutableMap String HistogramState -> String -> Map String String -> Int -> HistogramState
+fn getOrCreateHistogramSeriesLocked series key labels bucketCount =
+  match @mutableMap.getOpt series key with
+    | @option.Some h -> h
+    | @option.None ->
+      let created = HistogramState {
+        labels = labels,
+        bucketCounts = initZeroMutArray bucketCount (@mutableArray.new ()),
+        sumMillis = @ref.new 0,
+        count = @ref.new 0
+      }
+      let _ = @mutableMap.set series key created
+      created
+
+fn getOrCreateSummarySeriesLocked : MutableMap String SummaryState -> String -> Map String String -> SummaryState
+fn getOrCreateSummarySeriesLocked series key labels =
+  match @mutableMap.getOpt series key with
+    | @option.Some sm -> sm
+    | @option.None ->
+      let created = SummaryState {
+        labels = labels,
+        observations = @mutableArray.new (),
+        sumMillis = @ref.new 0,
+        count = @ref.new 0
+      }
+      let _ = @mutableMap.set series key created
+      created
+
+fn incHistogramBuckets : Array Int -> MutableArray Int -> Int -> Int -> Int -> Unit
+fn incHistogramBuckets bounds counts valueMillis i n =
+  if i >= n then ()
+  else
+    let bound = @array.get bounds i
+    let _ =
+      if valueMillis <= bound then
+        let prev = @mutableArray.get counts i
+        @mutableArray.set counts i (prev + 1)
+      else
+        ()
+    incHistogramBuckets bounds counts valueMillis (i + 1) n
+
+fn buildHistogramBucketsSnap : Array Int -> MutableArray Int -> Int -> Int -> MutableArray HistogramBucket -> Array HistogramBucket
+fn buildHistogramBucketsSnap bounds counts i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (HistogramBucket {
+      leMillis = @array.get bounds i,
+      count = @mutableArray.get counts i
+    })
+    buildHistogramBucketsSnap bounds counts (i + 1) n out
+
+fn computeNearestRank : Array Int -> Int -> Int
+fn computeNearestRank sorted permille =
+  let n = @array.len sorted
+  if n == 0 then 0
+  else if permille <= 0 then @array.get sorted 0
+  else if permille >= 1000 then @array.get sorted (n - 1)
+  else
+    let rawIdx = (permille * n + 999) / 1000 - 1
+    let idx = if rawIdx < 0 then 0 else if rawIdx >= n then n - 1 else rawIdx
+    @array.get sorted idx
+
+fn buildSummaryQuantilesSnap : Array Int -> Array Int -> Int -> Int -> MutableArray SummaryQuantile -> Array SummaryQuantile
+fn buildSummaryQuantilesSnap qs sorted i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let qp = @array.get qs i
+    let val = computeNearestRank sorted qp
+    let _ = @mutableArray.push out (SummaryQuantile { quantilePermille = qp, valueMillis = val })
+    buildSummaryQuantilesSnap qs sorted (i + 1) n out
+
+fn snapshotSeriesForMetaLocked : RegistryState -> MetricMeta -> MutableArray MetricEntry -> Unit
+fn snapshotSeriesForMetaLocked st meta out =
+  let MetricMeta { name = mName, help = _, kind = mKind, buckets = _, quantiles = _ } = meta
+  match mKind with
+    | CounterKind ->
+      match @mutableMap.getOpt st.counters mName with
+        | @option.None -> ()
+        | @option.Some series ->
+          let sks = sortedStrings (@array.fromList (@mutableMap.keys series))
+          snapshotCounterSeriesLoop meta series sks 0 (@array.len sks) out
+    | GaugeKind ->
+      match @mutableMap.getOpt st.gauges mName with
+        | @option.None -> ()
+        | @option.Some series ->
+          let sks = sortedStrings (@array.fromList (@mutableMap.keys series))
+          snapshotGaugeSeriesLoop meta series sks 0 (@array.len sks) out
+    | HistogramKind ->
+      match @mutableMap.getOpt st.histograms mName with
+        | @option.None -> ()
+        | @option.Some series ->
+          let sks = sortedStrings (@array.fromList (@mutableMap.keys series))
+          snapshotHistogramSeriesLoop meta series sks 0 (@array.len sks) out
+    | SummaryKind ->
+      match @mutableMap.getOpt st.summaries mName with
+        | @option.None -> ()
+        | @option.Some series ->
+          let sks = sortedStrings (@array.fromList (@mutableMap.keys series))
+          snapshotSummarySeriesLoop meta series sks 0 (@array.len sks) out
+
+fn snapshotCounterSeriesLoop : MetricMeta -> MutableMap String ScalarState -> Array String -> Int -> Int -> MutableArray MetricEntry -> Unit
+fn snapshotCounterSeriesLoop meta series sks i n out =
+  if i >= n then ()
+  else
+    let k = @array.get sks i
+    let _ =
+      match @mutableMap.getOpt series k with
+        | @option.None -> ()
+        | @option.Some sc ->
+          let ScalarState { labels = scLabels, valueRef = scVal } = sc
+          @mutableArray.push out (MetricEntry {
+            name = meta.name,
+            help = meta.help,
+            kind = CounterKind,
+            labels = scLabels,
+            sample = CounterSample (@ref.get scVal)
+          })
+    snapshotCounterSeriesLoop meta series sks (i + 1) n out
+
+fn snapshotGaugeSeriesLoop : MetricMeta -> MutableMap String ScalarState -> Array String -> Int -> Int -> MutableArray MetricEntry -> Unit
+fn snapshotGaugeSeriesLoop meta series sks i n out =
+  if i >= n then ()
+  else
+    let k = @array.get sks i
+    let _ =
+      match @mutableMap.getOpt series k with
+        | @option.None -> ()
+        | @option.Some sc ->
+          let ScalarState { labels = scLabels, valueRef = scVal } = sc
+          @mutableArray.push out (MetricEntry {
+            name = meta.name,
+            help = meta.help,
+            kind = GaugeKind,
+            labels = scLabels,
+            sample = GaugeSample (@ref.get scVal)
+          })
+    snapshotGaugeSeriesLoop meta series sks (i + 1) n out
+
+fn snapshotHistogramSeriesLoop : MetricMeta -> MutableMap String HistogramState -> Array String -> Int -> Int -> MutableArray MetricEntry -> Unit
+fn snapshotHistogramSeriesLoop meta series sks i n out =
+  if i >= n then ()
+  else
+    let k = @array.get sks i
+    let _ =
+      match @mutableMap.getOpt series k with
+        | @option.None -> ()
+        | @option.Some h ->
+          let HistogramState { labels = hLabels, bucketCounts = hCounts, sumMillis = hSum, count = hCnt } = h
+          let bSnap = buildHistogramBucketsSnap meta.buckets hCounts 0 (@array.len meta.buckets) (@mutableArray.new ())
+          @mutableArray.push out (MetricEntry {
+            name = meta.name,
+            help = meta.help,
+            kind = HistogramKind,
+            labels = hLabels,
+            sample = HistogramSample (HistogramSnapshot {
+              buckets = bSnap,
+              sumMillis = @ref.get hSum,
+              count = @ref.get hCnt
+            })
+          })
+    snapshotHistogramSeriesLoop meta series sks (i + 1) n out
+
+fn snapshotSummarySeriesLoop : MetricMeta -> MutableMap String SummaryState -> Array String -> Int -> Int -> MutableArray MetricEntry -> Unit
+fn snapshotSummarySeriesLoop meta series sks i n out =
+  if i >= n then ()
+  else
+    let k = @array.get sks i
+    let _ =
+      match @mutableMap.getOpt series k with
+        | @option.None -> ()
+        | @option.Some sm ->
+          let SummaryState { labels = smLabels, observations = smObs, sumMillis = smSum, count = smCnt } = sm
+          let sortedObs = sortedInts (@mutableArray.toArray smObs)
+          let qSnap = buildSummaryQuantilesSnap meta.quantiles sortedObs 0 (@array.len meta.quantiles) (@mutableArray.new ())
+          @mutableArray.push out (MetricEntry {
+            name = meta.name,
+            help = meta.help,
+            kind = SummaryKind,
+            labels = smLabels,
+            sample = SummarySample (SummarySnapshot {
+              quantiles = qSnap,
+              sumMillis = @ref.get smSum,
+              count = @ref.get smCnt
+            })
+          })
+    snapshotSummarySeriesLoop meta series sks (i + 1) n out
+
+fn snapshotMetasLoop : RegistryState -> Array String -> Int -> Int -> MutableArray MetricEntry -> Unit
+fn snapshotMetasLoop st names i n out =
+  if i >= n then ()
+  else
+    let name = @array.get names i
+    let _ =
+      match @mutableMap.getOpt st.metas name with
+        | @option.None -> ()
+        | @option.Some meta -> snapshotSeriesForMetaLocked st meta out
+    snapshotMetasLoop st names (i + 1) n out
+
+fn snapshotLocked : RegistryState -> Array MetricEntry
+fn snapshotLocked st =
+  let names = sortedStrings (@array.fromList (@mutableMap.keys st.metas))
+  let out = @mutableArray.new ()
+  let _ = snapshotMetasLoop st names 0 (@array.len names) out
+  @mutableArray.toArray out
+
+-- ---- Deterministic Prometheus Text Exposition (0.0.4) ----
+
+fn pushLabelSuffix : MutableBuffer -> String -> String -> String -> Unit
+fn pushLabelSuffix buf baseLabels extraKey extraVal =
+  let _ = @mutableBuffer.pushByte buf 123
+  let _ =
+    if @str.len baseLabels > 0 then
+      let _ = @mutableBuffer.pushStr buf baseLabels
+      @mutableBuffer.pushByte buf 44
+    else ()
+  let _ = @mutableBuffer.pushStr buf extraKey
+  let _ = @mutableBuffer.pushStr buf "=\""
+  let _ = @mutableBuffer.pushStr buf (escapePromLabelValue extraVal)
+  let _ = @mutableBuffer.pushStr buf "\"}"
+  ()
+
+fn pushOptionalLabels : MutableBuffer -> String -> Unit
+fn pushOptionalLabels buf labelStr =
+  if @str.len labelStr > 0 then
+    let _ = @mutableBuffer.pushByte buf 123
+    let _ = @mutableBuffer.pushStr buf labelStr
+    @mutableBuffer.pushByte buf 125
+  else ()
+
+fn pushHistBucketsProm : MutableBuffer -> String -> String -> Array HistogramBucket -> Int -> Int -> Unit
+fn pushHistBucketsProm buf name labelStr buckets i n =
+  if i >= n then ()
+  else
+    let b = @array.get buckets i
+    let HistogramBucket { leMillis = bLe, count = bCount } = b
+    let _ = @mutableBuffer.pushStr buf name
+    let _ = @mutableBuffer.pushStr buf "_bucket"
+    let _ = pushLabelSuffix buf labelStr "le" (formatMillis bLe)
+    let _ = @mutableBuffer.pushByte buf 32
+    let _ = @mutableBuffer.pushStr buf (@int.toString bCount)
+    let _ = @mutableBuffer.pushByte buf 10
+    pushHistBucketsProm buf name labelStr buckets (i + 1) n
+
+fn pushSummaryQuantilesProm : MutableBuffer -> String -> String -> Array SummaryQuantile -> Int -> Int -> Unit
+fn pushSummaryQuantilesProm buf name labelStr quantiles i n =
+  if i >= n then ()
+  else
+    let q = @array.get quantiles i
+    let SummaryQuantile { quantilePermille = qp, valueMillis = qVal } = q
+    let _ = @mutableBuffer.pushStr buf name
+    let _ = pushLabelSuffix buf labelStr "quantile" (formatQuantile qp)
+    let _ = @mutableBuffer.pushByte buf 32
+    let _ = @mutableBuffer.pushStr buf (formatMillis qVal)
+    let _ = @mutableBuffer.pushByte buf 10
+    pushSummaryQuantilesProm buf name labelStr quantiles (i + 1) n
+
+fn renderEntrySample : MutableBuffer -> MetricEntry -> Unit
+fn renderEntrySample buf entry =
+  let MetricEntry { name = eName, help = _, kind = _, labels = eLabels, sample = eSample } = entry
+  let labelStr = canonicalLabelsKey eLabels
+  match eSample with
+    | CounterSample v ->
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = pushOptionalLabels buf labelStr
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (formatMillis v)
+      @mutableBuffer.pushByte buf 10
+    | GaugeSample v ->
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = pushOptionalLabels buf labelStr
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (formatMillis v)
+      @mutableBuffer.pushByte buf 10
+    | HistogramSample h ->
+      let HistogramSnapshot { buckets = hBuckets, sumMillis = hSum, count = hCount } = h
+      let _ = pushHistBucketsProm buf eName labelStr hBuckets 0 (@array.len hBuckets)
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = @mutableBuffer.pushStr buf "_bucket"
+      let _ = pushLabelSuffix buf labelStr "le" "+Inf"
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (@int.toString hCount)
+      let _ = @mutableBuffer.pushByte buf 10
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = @mutableBuffer.pushStr buf "_sum"
+      let _ = pushOptionalLabels buf labelStr
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (formatMillis hSum)
+      let _ = @mutableBuffer.pushByte buf 10
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = @mutableBuffer.pushStr buf "_count"
+      let _ = pushOptionalLabels buf labelStr
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (@int.toString hCount)
+      @mutableBuffer.pushByte buf 10
+    | SummarySample sm ->
+      let SummarySnapshot { quantiles = smQ, sumMillis = smSum, count = smCount } = sm
+      let _ = pushSummaryQuantilesProm buf eName labelStr smQ 0 (@array.len smQ)
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = @mutableBuffer.pushStr buf "_sum"
+      let _ = pushOptionalLabels buf labelStr
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (formatMillis smSum)
+      let _ = @mutableBuffer.pushByte buf 10
+      let _ = @mutableBuffer.pushStr buf eName
+      let _ = @mutableBuffer.pushStr buf "_count"
+      let _ = pushOptionalLabels buf labelStr
+      let _ = @mutableBuffer.pushByte buf 32
+      let _ = @mutableBuffer.pushStr buf (@int.toString smCount)
+      @mutableBuffer.pushByte buf 10
+
+fn groupEntriesByName : Array MetricEntry -> Int -> Int -> MutableMap String (MutableArray MetricEntry) -> Unit
+fn groupEntriesByName entries i n grouped =
+  if i >= n then ()
+  else
+    let e = @array.get entries i
+    let MetricEntry { name = eName, help = _, kind = _, labels = _, sample = _ } = e
+    let bucket =
+      match @mutableMap.getOpt grouped eName with
+        | @option.Some b -> b
+        | @option.None ->
+          let created = @mutableArray.new ()
+          let _ = @mutableMap.set grouped eName created
+          created
+    let _ = @mutableArray.push bucket e
+    groupEntriesByName entries (i + 1) n grouped
+
+fn renderGroupSeries : MutableBuffer -> Array MetricEntry -> Int -> Int -> Unit
+fn renderGroupSeries buf items i n =
+  if i >= n then ()
+  else
+    let _ = renderEntrySample buf (@array.get items i)
+    renderGroupSeries buf items (i + 1) n
+
+fn renderGroupsLoop : MutableBuffer -> MutableMap String (MutableArray MetricEntry) -> Array String -> Int -> Int -> Unit
+fn renderGroupsLoop buf grouped names i n =
+  if i >= n then ()
+  else
+    let name = @array.get names i
+    let _ =
+      match @mutableMap.getOpt grouped name with
+        | @option.None -> ()
+        | @option.Some bucket ->
+          let items = @mutableArray.toArray bucket
+          if @array.len items == 0 then ()
+          else
+            let first = @array.get items 0
+            let MetricEntry { name = _, help = fHelp, kind = fKind, labels = _, sample = _ } = first
+            let _ = @mutableBuffer.pushStr buf "# HELP "
+            let _ = @mutableBuffer.pushStr buf name
+            let _ = @mutableBuffer.pushByte buf 32
+            let _ = @mutableBuffer.pushStr buf (escapePromHelp fHelp)
+            let _ = @mutableBuffer.pushByte buf 10
+            let _ = @mutableBuffer.pushStr buf "# TYPE "
+            let _ = @mutableBuffer.pushStr buf name
+            let _ = @mutableBuffer.pushByte buf 32
+            let _ = @mutableBuffer.pushStr buf (metricKindToPromType fKind)
+            let _ = @mutableBuffer.pushByte buf 10
+            renderGroupSeries buf items 0 (@array.len items)
+    renderGroupsLoop buf grouped names (i + 1) n
+
+pub fn renderEntries : Array MetricEntry -> String
+pub fn renderEntries entries =
+  let grouped = @mutableMap.new ()
+  let _ = groupEntriesByName entries 0 (@array.len entries) grouped
+  let names = sortedStrings (@array.fromList (@mutableMap.keys grouped))
+  let buf = @mutableBuffer.new ()
+  let _ = renderGroupsLoop buf grouped names 0 (@array.len names)
+  @mutableBuffer.toString buf
+
+-- ---- Layers ----
+
+fn clearRegistryLocked : RegistryState -> Unit
+fn clearRegistryLocked st =
+  let _ = @mutableMap.clear st.metas
+  let _ = @mutableMap.clear st.counters
+  let _ = @mutableMap.clear st.gauges
+  let _ = @mutableMap.clear st.histograms
+  @mutableMap.clear st.summaries
+
+fn releaseRegistryState : RegistryState -> Unit
+fn releaseRegistryState st =
+  @semaphore.withPermits st.mu 1 (\() -> clearRegistryLocked st)
+
+fn registerCounterImpl : RegistryState -> String -> String -> Unit ! [MetricError]
+fn registerCounterImpl st name help =
+  @semaphore.withPermits st.mu 1 (\() ->
+    ensureMetaLocked st name help CounterKind (@array.empty ()) (@array.empty ()))
+
+fn registerGaugeImpl : RegistryState -> String -> String -> Unit ! [MetricError]
+fn registerGaugeImpl st name help =
+  @semaphore.withPermits st.mu 1 (\() ->
+    ensureMetaLocked st name help GaugeKind (@array.empty ()) (@array.empty ()))
+
+fn registerHistogramImpl : RegistryState -> String -> String -> Array Int -> Unit ! [MetricError]
+fn registerHistogramImpl st name help buckets =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateBuckets buckets
+    ensureMetaLocked st name help HistogramKind buckets (@array.empty ()))
+
+fn registerSummaryImpl : RegistryState -> String -> String -> Array Int -> Unit ! [MetricError]
+fn registerSummaryImpl st name help quantiles =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateQuantiles quantiles
+    ensureMetaLocked st name help SummaryKind (@array.empty ()) quantiles)
+
+fn counterAddMillisImpl : RegistryState -> String -> Map String String -> Int -> Unit ! [MetricError]
+fn counterAddMillisImpl st name labels deltaMillis =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateLabels labels
+    if deltaMillis < 0 then
+      raise (metricError NegativeCounterIncrement ("counter `" ++ name ++ "` cannot decrease by " ++ @int.toString deltaMillis))
+    else
+      let _ = getOrCreateCounterMetaLocked st name
+      match @mutableMap.getOpt st.counters name with
+        | @option.None -> raise (metricError MetricNotFound ("counter series missing: " ++ name))
+        | @option.Some series ->
+          let key = canonicalLabelsKey labels
+          let sc = getOrCreateScalarLocked series key labels
+          let ScalarState { labels = _, valueRef = scVal } = sc
+          @ref.set scVal (@ref.get scVal + deltaMillis))
+
+fn gaugeSetMillisImpl : RegistryState -> String -> Map String String -> Int -> Unit ! [MetricError]
+fn gaugeSetMillisImpl st name labels valueMillis =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateLabels labels
+    let _ = getOrCreateGaugeMetaLocked st name
+    match @mutableMap.getOpt st.gauges name with
+      | @option.None -> raise (metricError MetricNotFound ("gauge series missing: " ++ name))
+      | @option.Some series ->
+        let key = canonicalLabelsKey labels
+        let sc = getOrCreateScalarLocked series key labels
+        let ScalarState { labels = _, valueRef = scVal } = sc
+        @ref.set scVal valueMillis)
+
+fn gaugeAddMillisImpl : RegistryState -> String -> Map String String -> Int -> Unit ! [MetricError]
+fn gaugeAddMillisImpl st name labels deltaMillis =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateLabels labels
+    let _ = getOrCreateGaugeMetaLocked st name
+    match @mutableMap.getOpt st.gauges name with
+      | @option.None -> raise (metricError MetricNotFound ("gauge series missing: " ++ name))
+      | @option.Some series ->
+        let key = canonicalLabelsKey labels
+        let sc = getOrCreateScalarLocked series key labels
+        let ScalarState { labels = _, valueRef = scVal } = sc
+        @ref.set scVal (@ref.get scVal + deltaMillis))
+
+fn histogramObserveMillisImpl : RegistryState -> String -> Map String String -> Int -> Unit ! [MetricError]
+fn histogramObserveMillisImpl st name labels valueMillis =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateLabels labels
+    let meta = getOrCreateHistogramMetaLocked st name
+    let MetricMeta { name = _, help = _, kind = _, buckets = mBuckets, quantiles = _ } = meta
+    match @mutableMap.getOpt st.histograms name with
+      | @option.None -> raise (metricError MetricNotFound ("histogram series missing: " ++ name))
+      | @option.Some series ->
+        let key = canonicalLabelsKey labels
+        let h = getOrCreateHistogramSeriesLocked series key labels (@array.len mBuckets)
+        let HistogramState { labels = _, bucketCounts = hCounts, sumMillis = hSum, count = hCnt } = h
+        let _ = incHistogramBuckets mBuckets hCounts valueMillis 0 (@array.len mBuckets)
+        let _ = @ref.set hSum (@ref.get hSum + valueMillis)
+        @ref.set hCnt (@ref.get hCnt + 1))
+
+fn summaryObserveMillisImpl : RegistryState -> String -> Map String String -> Int -> Unit ! [MetricError]
+fn summaryObserveMillisImpl st name labels valueMillis =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = validateLabels labels
+    let _ = getOrCreateSummaryMetaLocked st name
+    match @mutableMap.getOpt st.summaries name with
+      | @option.None -> raise (metricError MetricNotFound ("summary series missing: " ++ name))
+      | @option.Some series ->
+        let key = canonicalLabelsKey labels
+        let sm = getOrCreateSummarySeriesLocked series key labels
+        let SummaryState { labels = _, observations = smObs, sumMillis = smSum, count = smCnt } = sm
+        let _ = @mutableArray.push smObs valueMillis
+        let _ = @ref.set smSum (@ref.get smSum + valueMillis)
+        @ref.set smCnt (@ref.get smCnt + 1))
+
+fn snapshotImpl : RegistryState -> Array MetricEntry
+fn snapshotImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> snapshotLocked st)
+
+fn renderPrometheusImpl : RegistryState -> String
+fn renderPrometheusImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> renderEntries (snapshotLocked st))
+
+pub scoped layer MemoryMetricsLayer : Metrics = {
+  acquire = RegistryState {
+    mu = @semaphore.make 1,
+    metas = @mutableMap.new (),
+    counters = @mutableMap.new (),
+    gauges = @mutableMap.new (),
+    histograms = @mutableMap.new (),
+    summaries = @mutableMap.new ()
+  },
+  release = \st -> releaseRegistryState st,
+  make = \st -> {
+    registerCounter = \name help -> registerCounterImpl st name help,
+    registerGauge = \name help -> registerGaugeImpl st name help,
+    registerHistogram = \name help buckets -> registerHistogramImpl st name help buckets,
+    registerSummary = \name help quantiles -> registerSummaryImpl st name help quantiles,
+    counterAddMillis = \name labels deltaMillis -> counterAddMillisImpl st name labels deltaMillis,
+    gaugeSetMillis = \name labels valueMillis -> gaugeSetMillisImpl st name labels valueMillis,
+    gaugeAddMillis = \name labels deltaMillis -> gaugeAddMillisImpl st name labels deltaMillis,
+    histogramObserveMillis = \name labels valueMillis -> histogramObserveMillisImpl st name labels valueMillis,
+    summaryObserveMillis = \name labels valueMillis -> summaryObserveMillisImpl st name labels valueMillis,
+    snapshot = \_ -> snapshotImpl st,
+    renderPrometheus = \_ -> renderPrometheusImpl st,
+    reset = \_ -> releaseRegistryState st
+  }
+}
+
+pub scoped layer NoopMetricsLayer : Metrics = {
+  acquire = (),
+  release = \_ -> (),
+  make = \_ -> {
+    registerCounter = \_ _ -> (),
+    registerGauge = \_ _ -> (),
+    registerHistogram = \_ _ _ -> (),
+    registerSummary = \_ _ _ -> (),
+    counterAddMillis = \_ _ _ -> (),
+    gaugeSetMillis = \_ _ _ -> (),
+    gaugeAddMillis = \_ _ _ -> (),
+    histogramObserveMillis = \_ _ _ -> (),
+    summaryObserveMillis = \_ _ _ -> (),
+    snapshot = \_ -> @array.empty (),
+    renderPrometheus = \_ -> "",
+    reset = \_ -> ()
+  }
+}
+
+-- ---- Convenience Functions ----
+
+pub fn counterInc : String -> Map String String -> Unit ! [MetricError] with { Metrics }
+pub fn counterInc name labels =
+  Metrics.counterAddMillis name labels 1000
+
+pub fn counterAdd : String -> Map String String -> Int -> Unit ! [MetricError] with { Metrics }
+pub fn counterAdd name labels delta =
+  Metrics.counterAddMillis name labels (delta * 1000)
+
+pub fn gaugeSet : String -> Map String String -> Int -> Unit ! [MetricError] with { Metrics }
+pub fn gaugeSet name labels value =
+  Metrics.gaugeSetMillis name labels (value * 1000)
+
+pub fn gaugeAdd : String -> Map String String -> Int -> Unit ! [MetricError] with { Metrics }
+pub fn gaugeAdd name labels delta =
+  Metrics.gaugeAddMillis name labels (delta * 1000)
+
+pub fn gaugeInc : String -> Map String String -> Unit ! [MetricError] with { Metrics }
+pub fn gaugeInc name labels =
+  Metrics.gaugeAddMillis name labels 1000
+
+pub fn gaugeDec : String -> Map String String -> Unit ! [MetricError] with { Metrics }
+pub fn gaugeDec name labels =
+  Metrics.gaugeAddMillis name labels (-1000)
+
+pub fn histogramObserve : String -> Map String String -> Int -> Unit ! [MetricError] with { Metrics }
+pub fn histogramObserve name labels valueMillis =
+  Metrics.histogramObserveMillis name labels valueMillis
+
+pub fn summaryObserve : String -> Map String String -> Int -> Unit ! [MetricError] with { Metrics }
+pub fn summaryObserve name labels valueMillis =
+  Metrics.summaryObserveMillis name labels valueMillis
+
+pub fn renderText : Unit -> String ! Never with { Metrics }
+pub fn renderText () =
+  Metrics.renderPrometheus ()

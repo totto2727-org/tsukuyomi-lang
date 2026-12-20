@@ -1,0 +1,404 @@
+-- W3C Trace Context Level 1 (traceparent / tracestate) parsing, formatting, and header propagation
+
+pub(all) record TraceStateEntry {
+  key : String,
+  value : String
+} deriving (Schema)
+
+pub(all) record TraceState {
+  entries : Array TraceStateEntry
+} deriving (Schema)
+
+pub(all) record SpanContext {
+  traceId : String,
+  spanId : String,
+  traceFlags : Int,
+  traceState : TraceState,
+  isRemote : Bool
+} deriving (Schema)
+
+pub fn traceStateEmpty : Unit -> TraceState
+pub fn traceStateEmpty () =
+  TraceState { entries = @array.empty () }
+
+fn isLowerHexByte : Int -> Bool
+fn isLowerHexByte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+fn lowerHexVal : Int -> Int
+fn lowerHexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else -1
+
+fn hexDigitLower : Int -> Int
+fn hexDigitLower n =
+  let d = n % 16
+  let dp = if d < 0 then d + 16 else d
+  if dp < 10 then 48 + dp else 97 + (dp - 10)
+
+pub fn hexByte2 : Int -> String
+pub fn hexByte2 v =
+  let norm = v % 256
+  let np = if norm < 0 then norm + 256 else norm
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf (hexDigitLower (np / 16))
+  let _ = @mutableBuffer.pushByte buf (hexDigitLower (np % 16))
+  @mutableBuffer.toString buf
+
+fn allLowerHexAndAnyNonZero : String -> Int -> Int -> Bool -> Bool
+fn allLowerHexAndAnyNonZero s i n sawNonZero =
+  if i >= n then
+    sawNonZero
+  else
+    let b = @str.byteAt s i
+    if not (isLowerHexByte b) then
+      false
+    else
+      allLowerHexAndAnyNonZero s (i + 1) n (sawNonZero || b != 48)
+
+pub fn isValidTraceId : String -> Bool
+pub fn isValidTraceId s =
+  @str.len s == 32 && allLowerHexAndAnyNonZero s 0 32 false
+
+pub fn isValidSpanId : String -> Bool
+pub fn isValidSpanId s =
+  @str.len s == 16 && allLowerHexAndAnyNonZero s 0 16 false
+
+pub fn isSampled : SpanContext -> Bool
+pub fn isSampled ctx =
+  (ctx.traceFlags % 2) == 1
+
+pub fn withSampled : SpanContext -> Bool -> SpanContext
+pub fn withSampled ctx sampled =
+  let baseFlags = ctx.traceFlags - (ctx.traceFlags % 2)
+  let nextFlags = if sampled then baseFlags + 1 else baseFlags
+  SpanContext {
+    traceId = ctx.traceId,
+    spanId = ctx.spanId,
+    traceFlags = nextFlags,
+    traceState = ctx.traceState,
+    isRemote = ctx.isRemote
+  }
+
+fn parseHexByteStrict : String -> Int -> @option.Option Int
+fn parseHexByteStrict s pos =
+  if pos + 2 > @str.len s then
+    @option.None
+  else
+    let hi = lowerHexVal (@str.byteAt s pos)
+    let lo = lowerHexVal (@str.byteAt s (pos + 1))
+    if hi < 0 || lo < 0 then
+      @option.None
+    else
+      @option.Some (hi * 16 + lo)
+
+pub fn parseTraceParent : String -> @result.Result SpanContext OtelError
+pub fn parseTraceParent raw =
+  let n = @str.len raw
+  if n < 55 then
+    @result.Err (otelError InvalidTraceParent "traceparent must be at least 55 characters")
+  else if @str.byteAt raw 2 != 45 || @str.byteAt raw 35 != 45 || @str.byteAt raw 52 != 45 then
+    @result.Err (otelError InvalidTraceParent "traceparent delimiters must be '-' at offsets 2, 35, and 52")
+  else
+    match parseHexByteStrict raw 0 with
+      | @option.None ->
+        @result.Err (otelError InvalidTraceParent "traceparent version must be 2 lowercase hex digits")
+      | @option.Some version ->
+        if version == 255 then
+          @result.Err (otelError InvalidTraceParent "traceparent version 'ff' is forbidden")
+        else if version == 0 && n != 55 then
+          @result.Err (otelError InvalidTraceParent "traceparent version '00' must be exactly 55 characters")
+        else if version > 0 && n > 55 && @str.byteAt raw 55 != 45 then
+          @result.Err (otelError InvalidTraceParent "future traceparent trailing fields must begin with '-' at offset 55")
+        else
+          let traceId = @str.slice raw 3 35
+          let spanId = @str.slice raw 36 52
+          if not (isValidTraceId traceId) then
+            @result.Err (otelError InvalidTraceId "trace-id must be 32 lowercase non-zero hex characters")
+          else if not (isValidSpanId spanId) then
+            @result.Err (otelError InvalidSpanId "parent-id must be 16 lowercase non-zero hex characters")
+          else
+            match parseHexByteStrict raw 53 with
+              | @option.None ->
+                @result.Err (otelError InvalidTraceFlags "trace-flags must be 2 lowercase hex characters")
+              | @option.Some flags ->
+                @result.Ok (SpanContext {
+                  traceId = traceId,
+                  spanId = spanId,
+                  traceFlags = flags,
+                  traceState = traceStateEmpty (),
+                  isRemote = true
+                })
+
+pub fn parseTraceParentEffect : String -> SpanContext ! [OtelError]
+pub fn parseTraceParentEffect raw =
+  orRaise (parseTraceParent raw)
+
+pub fn formatTraceParent : SpanContext -> String
+pub fn formatTraceParent ctx =
+  "00-" ++ ctx.traceId ++ "-" ++ ctx.spanId ++ "-" ++ hexByte2 ctx.traceFlags
+
+-- ---- W3C tracestate ----
+
+fn isSpaceOrTab : Int -> Bool
+fn isSpaceOrTab b = b == 32 || b == 9
+
+fn trimOwsLeft : String -> Int -> Int -> Int
+fn trimOwsLeft s i n =
+  if i < n && isSpaceOrTab (@str.byteAt s i) then
+    trimOwsLeft s (i + 1) n
+  else
+    i
+
+fn trimOwsRight : String -> Int -> Int -> Int
+fn trimOwsRight s lo hi =
+  if hi > lo && isSpaceOrTab (@str.byteAt s (hi - 1)) then
+    trimOwsRight s lo (hi - 1)
+  else
+    hi
+
+fn trimOws : String -> String
+fn trimOws s =
+  let n = @str.len s
+  let lo = trimOwsLeft s 0 n
+  let hi = trimOwsRight s lo n
+  @str.slice s lo hi
+
+fn isLowerAlpha : Int -> Bool
+fn isLowerAlpha b = b >= 97 && b <= 122
+
+fn isDigit : Int -> Bool
+fn isDigit b = b >= 48 && b <= 57
+
+fn isKeyChar : Int -> Bool
+fn isKeyChar b =
+  isLowerAlpha b || isDigit b || b == 95 || b == 45 || b == 42 || b == 47
+
+fn allKeyChars : String -> Int -> Int -> Bool
+fn allKeyChars s i n =
+  if i >= n then true
+  else if isKeyChar (@str.byteAt s i) then allKeyChars s (i + 1) n
+  else false
+
+fn findByteIn : String -> Int -> Int -> Int -> Int
+fn findByteIn s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else findByteIn s target (i + 1) n
+
+fn isValidSimpleKey : String -> Bool
+fn isValidSimpleKey k =
+  let n = @str.len k
+  if n < 1 || n > 256 then false
+  else
+    let first = @str.byteAt k 0
+    if not (isLowerAlpha first) then false
+    else allKeyChars k 1 n
+
+fn isValidTenantId : String -> Bool
+fn isValidTenantId k =
+  let n = @str.len k
+  if n < 1 || n > 241 then false
+  else
+    let first = @str.byteAt k 0
+    if not (isLowerAlpha first || isDigit first) then false
+    else allKeyChars k 1 n
+
+fn isValidSystemId : String -> Bool
+fn isValidSystemId k =
+  let n = @str.len k
+  if n < 1 || n > 14 then false
+  else
+    let first = @str.byteAt k 0
+    if not (isLowerAlpha first) then false
+    else allKeyChars k 1 n
+
+pub fn isValidTraceStateKey : String -> Bool
+pub fn isValidTraceStateKey key =
+  let n = @str.len key
+  let atPos = findByteIn key 64 0 n
+  if atPos < 0 then
+    isValidSimpleKey key
+  else
+    let secondAt = findByteIn key 64 (atPos + 1) n
+    if secondAt >= 0 then
+      false
+    else
+      let tenant = @str.slice key 0 atPos
+      let system = @str.slice key (atPos + 1) n
+      isValidTenantId tenant && isValidSystemId system
+
+fn allValidValueChars : String -> Int -> Int -> Bool
+fn allValidValueChars s i n =
+  if i >= n then true
+  else
+    let b = @str.byteAt s i
+    if b < 32 || b > 126 || b == 44 || b == 61 then false
+    else allValidValueChars s (i + 1) n
+
+pub fn isValidTraceStateValue : String -> Bool
+pub fn isValidTraceStateValue val =
+  let n = @str.len val
+  if n < 1 || n > 256 then false
+  else if @str.byteAt val (n - 1) == 32 then false
+  else allValidValueChars val 0 n
+
+fn traceStateHasKey : MutableArray TraceStateEntry -> String -> Int -> Int -> Bool
+fn traceStateHasKey arr key i n =
+  if i >= n then false
+  else
+    let e = @mutableArray.get arr i
+    if e.key == key then true
+    else traceStateHasKey arr key (i + 1) n
+
+fn parseTraceStateParts : List String -> Int -> Int -> MutableArray TraceStateEntry -> @result.Result TraceState OtelError
+fn parseTraceStateParts parts i n out =
+  if i >= n then
+    @result.Ok (TraceState { entries = @mutableArray.toArray out })
+  else
+    let seg = trimOws (@list.get parts i)
+    if @str.len seg == 0 then
+      parseTraceStateParts parts (i + 1) n out
+    else
+      let eqPos = findByteIn seg 61 0 (@str.len seg)
+      if eqPos <= 0 then
+        @result.Err (otelError InvalidTraceState "tracestate member must be key=value")
+      else
+        let key = @str.slice seg 0 eqPos
+        let val = @str.slice seg (eqPos + 1) (@str.len seg)
+        if not (isValidTraceStateKey key) then
+          @result.Err (otelError InvalidTraceState ("invalid tracestate key: " ++ key))
+        else if not (isValidTraceStateValue val) then
+          @result.Err (otelError InvalidTraceState ("invalid tracestate value for key: " ++ key))
+        else if traceStateHasKey out key 0 (@mutableArray.len out) then
+          @result.Err (otelError InvalidTraceState ("duplicate tracestate key: " ++ key))
+        else if @mutableArray.len out >= 32 then
+          @result.Err (otelError InvalidTraceState "tracestate exceeds maximum of 32 entries")
+        else
+          let _ = @mutableArray.push out (TraceStateEntry { key = key, value = val })
+          parseTraceStateParts parts (i + 1) n out
+
+pub fn parseTraceState : String -> @result.Result TraceState OtelError
+pub fn parseTraceState raw =
+  let parts = @str.split raw ","
+  parseTraceStateParts parts 0 (@list.len parts) (@mutableArray.new ())
+
+pub fn parseTraceStateEffect : String -> TraceState ! [OtelError]
+pub fn parseTraceStateEffect raw =
+  orRaise (parseTraceState raw)
+
+fn formatTraceStateLoop : Array TraceStateEntry -> Int -> Int -> MutableBuffer -> String
+fn formatTraceStateLoop entries i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let e = @array.get entries i
+    let _ = @mutableBuffer.pushStr buf e.key
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = @mutableBuffer.pushStr buf e.value
+    formatTraceStateLoop entries (i + 1) n buf
+
+pub fn formatTraceState : TraceState -> String
+pub fn formatTraceState ts =
+  formatTraceStateLoop ts.entries 0 (@array.len ts.entries) (@mutableBuffer.new ())
+
+fn traceStateGetLoop : Array TraceStateEntry -> String -> Int -> Int -> @option.Option String
+fn traceStateGetLoop entries key i n =
+  if i >= n then @option.None
+  else
+    let e = @array.get entries i
+    if e.key == key then @option.Some e.value
+    else traceStateGetLoop entries key (i + 1) n
+
+pub fn traceStateGet : TraceState -> String -> @option.Option String
+pub fn traceStateGet ts key =
+  traceStateGetLoop ts.entries key 0 (@array.len ts.entries)
+
+fn pushOtherEntries : Array TraceStateEntry -> String -> Int -> Int -> Int -> MutableArray TraceStateEntry -> Unit
+fn pushOtherEntries src skipKey i n maxCount dst =
+  if i >= n || @mutableArray.len dst >= maxCount then
+    ()
+  else
+    let e = @array.get src i
+    let _ = if e.key != skipKey then @mutableArray.push dst e else ()
+    pushOtherEntries src skipKey (i + 1) n maxCount dst
+
+pub fn traceStateSet : TraceState -> String -> String -> TraceState
+pub fn traceStateSet ts key value =
+  if not (isValidTraceStateKey key) || not (isValidTraceStateValue value) then
+    ts
+  else
+    let out = @mutableArray.new ()
+    let _ = @mutableArray.push out (TraceStateEntry { key = key, value = value })
+    let _ = pushOtherEntries ts.entries key 0 (@array.len ts.entries) 32 out
+    TraceState { entries = @mutableArray.toArray out }
+
+pub fn traceStateDelete : TraceState -> String -> TraceState
+pub fn traceStateDelete ts key =
+  let out = @mutableArray.new ()
+  let _ = pushOtherEntries ts.entries key 0 (@array.len ts.entries) 32 out
+  TraceState { entries = @mutableArray.toArray out }
+
+-- ---- Header Propagation ----
+
+fn asciiLower : String -> String
+fn asciiLower s =
+  let n = @str.len s
+  let buf = @mutableBuffer.new ()
+  let _ = asciiLowerLoop s 0 n buf
+  @mutableBuffer.toString buf
+
+fn asciiLowerLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn asciiLowerLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let lb = if b >= 65 && b <= 90 then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf lb
+    asciiLowerLoop s (i + 1) n buf
+
+fn findHeaderCI : Map String String -> List String -> String -> Int -> Int -> @option.Option String
+fn findHeaderCI headers ks wantLower i n =
+  if i >= n then @option.None
+  else
+    let k = @list.get ks i
+    if asciiLower k == wantLower then
+      @option.Some (@map.getOr headers k "")
+    else
+      findHeaderCI headers ks wantLower (i + 1) n
+
+pub fn extractContext : Map String String -> @option.Option SpanContext
+pub fn extractContext headers =
+  let ks = @map.keys headers
+  let n = @list.len ks
+  match findHeaderCI headers ks "traceparent" 0 n with
+    | @option.None -> @option.None
+    | @option.Some tpRaw ->
+      match parseTraceParent (trimOws tpRaw) with
+        | @result.Err _ -> @option.None
+        | @result.Ok ctx ->
+          let ts =
+            match findHeaderCI headers ks "tracestate" 0 n with
+              | @option.None -> traceStateEmpty ()
+              | @option.Some tsRaw ->
+                match parseTraceState tsRaw with
+                  | @result.Ok parsed -> parsed
+                  | @result.Err _ -> traceStateEmpty ()
+          @option.Some (SpanContext {
+            traceId = ctx.traceId,
+            spanId = ctx.spanId,
+            traceFlags = ctx.traceFlags,
+            traceState = ts,
+            isRemote = true
+          })
+
+pub fn injectContext : SpanContext -> Map String String -> Map String String
+pub fn injectContext ctx headers =
+  let h1 = @map.set headers "traceparent" (formatTraceParent ctx)
+  let tsText = formatTraceState ctx.traceState
+  if @str.len tsText > 0 then
+    @map.set h1 "tracestate" tsText
+  else
+    h1

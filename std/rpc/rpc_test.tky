@@ -1,0 +1,162 @@
+-- Blackbox tests for std/rpc (@rpc) layered seamlessly atop std/http_server, @otel, and @metrics
+
+test "RPC unary, batch correlation, error mapping, middleware, tracing, and metrics" =
+  let appLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let addEp = @rpc.makeEndpoint "math.add" (@schema.array (@schema.int ())) (@schema.int ())
+  let failEp = @rpc.makeEndpoint "math.fail" (@schema.string ()) (@schema.string ())
+  let router =
+    @rpc.rpcRouterEmpty ()
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcMetricsMiddleware "rpc"))
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcTracingMiddleware "svc"))
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcAuthMiddleware (\tok -> tok == "ok-token")))
+      |> (\r -> @rpc.rpcRegister r addEp (\_ctx nums ->
+        if @array.len nums != 2 then
+          raise (@rpc.rpcError @rpc.PayloadDecodeFailed "expected 2 numbers")
+        else
+          @array.get nums 0 + @array.get nums 1
+      ))
+      |> (\r -> @rpc.rpcRegister r failEp (\_ctx msg ->
+        raise (@rpc.rpcError @rpc.HandlerFailed ("boom:" ++ msg))
+      ))
+  let authHdr = @map.fromList [("Authorization", "Bearer ok-token")]
+  let (sumRes, failKindOk, unauthKindOk, batchOk, emptyBatchErr, prom, spanCount) =
+    (
+      let _ =
+        @rpc.mountRpcOnHttpServer router
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      let sum = @rpc.rpcCall addEp "req-1" (@array.fromList [19, 23]) authHdr
+      let fk =
+        (
+          let _ = @rpc.rpcCall failEp "req-2" "x" authHdr
+          false
+        )
+          |> catch
+            | @rpc.RpcError { kind = k, code = _, message = _ } ->
+              match k with
+                | @rpc.HandlerFailed -> true
+                | _ -> false
+      let uk =
+        (
+          let _ = @rpc.rpcCall addEp "req-3" (@array.fromList [1, 2]) (@map.empty ())
+          false
+        )
+          |> catch
+            | @rpc.RpcError { kind = k, code = _, message = _ } ->
+              match k with
+                | @rpc.Unauthorized -> true
+                | _ -> false
+      let batchReq = @rpc.RpcBatchRequest {
+        requests = @array.fromList [
+          @rpc.RpcRequest { id = "b1", tag = "math.add", payload = @json.JArray (@array.fromList [@json.JInt 4, @json.JInt 5]), headers = authHdr },
+          @rpc.RpcRequest { id = "b2", tag = "missing.op", payload = @json.JNull, headers = authHdr }
+        ]
+      }
+      let batchResp = @rpc.rpcCallBatch batchReq
+      let batchArr = @rpc.rpcBatchResponses batchResp
+      let b0 = @array.get batchArr 0
+      let b1 = @array.get batchArr 1
+      let b0Ok =
+        match @rpc.rpcResponseOutcome b0 with
+          | @rpc.RpcSuccess jv -> @rpc.rpcResponseId b0 == "b1" && jv == @json.JInt 9
+          | @rpc.RpcFailure _ -> false
+      let b1Ok =
+        match @rpc.rpcResponseOutcome b1 with
+          | @rpc.RpcFailure info ->
+            match @rpc.rpcErrorInfoKind info with
+              | @rpc.MethodNotFound -> @rpc.rpcResponseId b1 == "b2"
+              | _ -> false
+          | @rpc.RpcSuccess _ -> false
+      let eBatch =
+        (
+          let _ = @rpc.rpcCallBatch (@rpc.RpcBatchRequest { requests = @array.empty () })
+          false
+        )
+          |> catch
+            | @rpc.RpcError { kind = k, code = _, message = _ } ->
+              match k with
+                | @rpc.BatchEmpty -> true
+                | _ -> false
+      let metricsText = @metrics.Metrics.renderPrometheus ()
+      let spans = @otel.Tracer.exportedSpans ()
+      (sum, fk, uk, b0Ok && b1Ok, eBatch, metricsText, @array.len spans)
+    )
+      |> Effect.provide appLayer
+      |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> (-1, false, false, false, false, "", 0)
+  let _ = @test.assertEq sumRes 42
+  let _ = @test.assertTrue failKindOk
+  let _ = @test.assertTrue unauthKindOk
+  let _ = @test.assertTrue batchOk
+  let _ = @test.assertTrue emptyBatchErr
+  let _ = @test.assertTrue (@str.contains prom "rpc_calls_total")
+  let _ = @test.assertTrue (@str.contains prom "http_requests_total")
+  @test.assertTrue (spanCount >= 4)
+
+test "RPC SSE streaming completes with FrameEnd, propagates FrameError, and closes on cancel" =
+  let appLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let streamEp = @rpc.makeStreamEndpoint "ticks.seq" (@schema.int ()) (@schema.int ())
+  let failStreamEp = @rpc.makeStreamEndpoint "ticks.fail" (@schema.int ()) (@schema.int ())
+  let router =
+    @rpc.rpcRouterEmpty ()
+      |> (\r -> @rpc.rpcRegisterStream r streamEp (\_ctx count ->
+        @stream.range 1 (count + 1)
+      ))
+      |> (\r -> @rpc.rpcRegisterStream r failStreamEp (\_ctx _n ->
+        @stream.fail (@rpc.rpcError @rpc.StreamFailed "upstream broke")
+      ))
+  let (framesOk, framesErr, activeAfter, cancelActiveAfter, timedOut) =
+    (
+      let _ =
+        @rpc.mountRpcOnHttpServer router
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      let collected =
+        @rpc.withScopedRpcStream streamEp "s1" 3 (@map.empty ()) (\s ->
+          @rpc.collectRpcStreamFrames s
+        )
+      let active1 = @rpc.RpcTransport.activeStreams ()
+      let errCollected =
+        @rpc.withScopedRpcStream failStreamEp "s2" 1 (@map.empty ()) (\s ->
+          @rpc.collectRpcStreamFrames s
+        )
+      let toRes =
+        (
+          @clock.timeout 20 (\() ->
+            @rpc.withScopedRpcStream streamEp "s3" 2 (@map.empty ()) (\_s ->
+              let _ = @clock.sleepMs 500
+              "never"))
+        )
+          |> catch | TimeoutError { message = _ } -> "timed-out"
+      let active2 = @rpc.RpcTransport.activeStreams ()
+      (collected, errCollected, active1, active2, toRes)
+    )
+      |> Effect.provide appLayer
+      |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> (@array.empty (), @array.empty (), -1, -1, "err")
+  let _ = @test.assertEq activeAfter 0
+  let _ = @test.assertEq cancelActiveAfter 0
+  let _ = @test.assertEq timedOut "timed-out"
+  let _ = @test.assertEq (@array.len framesOk) 4
+  let endFrameOk =
+    match @array.get framesOk 3 with
+      | @rpc.FrameEnd rid count -> rid == "s1" && count == 3
+      | _ -> false
+  let _ = @test.assertTrue endFrameOk
+  let _ = @test.assertEq (@array.len framesErr) 1
+  let errFrameOk =
+    match @array.get framesErr 0 with
+      | @rpc.FrameError rid info ->
+        match @rpc.rpcErrorInfoKind info with
+          | @rpc.StreamFailed -> rid == "s2"
+          | _ -> false
+      | _ -> false
+  @test.assertTrue errFrameOk

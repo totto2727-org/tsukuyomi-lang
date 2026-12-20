@@ -1,0 +1,325 @@
+-- @schema-typed RPC endpoints, middleware hooks, router, and unary/batch/stream dispatch
+
+pub(all) record RpcEndpoint req res {
+  tag : String,
+  reqSchema : @schema.Schema req,
+  resSchema : @schema.Schema res
+}
+
+pub(all) record RpcStreamEndpoint req chunk {
+  tag : String,
+  reqSchema : @schema.Schema req,
+  chunkSchema : @schema.Schema chunk
+}
+
+pub(all) record RpcContext {
+  requestId : String,
+  tag : String,
+  headers : Map String String
+}
+
+pub(all) type RpcRawHandler =
+  | RpcRawHandler (RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource })
+
+pub(all) record RpcMiddleware {
+  name : String,
+  wrap : RpcRawHandler -> RpcRawHandler
+}
+
+pub(all) record RpcRouter {
+  unaryHandlers : Map String RpcRawHandler,
+  streamHandlers : Map String (RpcRequest -> @stream.Stream RpcStreamFrame RpcError Unit),
+  middlewares : Array RpcMiddleware
+}
+
+pub fn makeEndpoint : String -> @schema.Schema req -> @schema.Schema res -> RpcEndpoint req res
+pub fn makeEndpoint tag reqSchema resSchema =
+  RpcEndpoint { tag = tag, reqSchema = reqSchema, resSchema = resSchema }
+
+pub fn makeStreamEndpoint : String -> @schema.Schema req -> @schema.Schema chunk -> RpcStreamEndpoint req chunk
+pub fn makeStreamEndpoint tag reqSchema chunkSchema =
+  RpcStreamEndpoint { tag = tag, reqSchema = reqSchema, chunkSchema = chunkSchema }
+
+pub fn rpcMiddlewareMake : String -> (RpcRawHandler -> RpcRawHandler) -> RpcMiddleware
+pub fn rpcMiddlewareMake name wrapFn =
+  RpcMiddleware { name = name, wrap = wrapFn }
+
+pub fn runRpcHandler : RpcRawHandler -> RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+pub fn runRpcHandler handler req =
+  match handler with
+    | RpcRawHandler fnBody -> fnBody req
+
+fn composeRpcLoop : Array RpcMiddleware -> Int -> RpcRawHandler -> RpcRawHandler
+fn composeRpcLoop mws idx handler =
+  if idx < 0 then
+    handler
+  else
+    let mw = @array.get mws idx
+    let w = mw.wrap
+    composeRpcLoop mws (idx - 1) (w handler)
+
+pub fn composeRpcMiddlewares : Array RpcMiddleware -> RpcRawHandler -> RpcRawHandler
+pub fn composeRpcMiddlewares mws handler =
+  composeRpcLoop mws (@array.len mws - 1) handler
+
+fn rpcAuthHandle : (String -> Bool) -> RpcRawHandler -> RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn rpcAuthHandle verifyToken next req =
+  match @http_server.headerGet req.headers "authorization" with
+    | @option.None ->
+      let info = toErrorInfo (rpcError Unauthorized "missing authorization header")
+      RpcResponse { id = req.id, outcome = RpcFailure info }
+    | @option.Some authVal ->
+      if not (@str.startsWith authVal "Bearer ") then
+        let info = toErrorInfo (rpcError Unauthorized "expected Bearer authorization scheme")
+        RpcResponse { id = req.id, outcome = RpcFailure info }
+      else
+        let token = @str.trim (@str.slice authVal 7 (@str.len authVal))
+        if not (verifyToken token) then
+          let info = toErrorInfo (rpcError Unauthorized "invalid bearer token")
+          RpcResponse { id = req.id, outcome = RpcFailure info }
+        else
+          runRpcHandler next req
+
+pub fn rpcAuthMiddleware : (String -> Bool) -> RpcMiddleware
+pub fn rpcAuthMiddleware verifyToken =
+  rpcMiddlewareMake "rpc-auth" (\next ->
+    RpcRawHandler (\req -> rpcAuthHandle verifyToken next req)
+  )
+
+fn rpcTracingHandle : String -> RpcRawHandler -> RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn rpcTracingHandle prefix next req =
+  let parent = @otel.extractContext req.headers
+  let spanName = prefix ++ "." ++ req.tag
+  let attrs = @map.fromList [
+    ("rpc.method", req.tag),
+    ("rpc.request_id", req.id)
+  ]
+  let completed = @ref.new 0
+  let isErr = @ref.new 0
+  let errMsg = @mutableArray.new ()
+  @scope.acquireRelease
+    (\() -> @otel.Tracer.startSpan spanName @otel.Server parent attrs)
+    (\spH ->
+      let st =
+        if @ref.get completed == 0 then
+          @otel.statusError "cancelled"
+        else if @ref.get isErr != 0 then
+          let msg = if @mutableArray.len errMsg > 0 then @mutableArray.get errMsg 0 else "rpc error"
+          @otel.statusError msg
+        else
+          @otel.statusOk ()
+      @otel.endSpanHandleSafe spH st)
+    (\_handle ->
+      let resp = runRpcHandler next req
+      let _ =
+        match rpcResponseOutcome resp with
+          | RpcSuccess _ -> ()
+          | RpcFailure info ->
+            let RpcErrorInfo { kind = _, code = _, message = emsg } = info
+            let _ = @ref.set isErr 1
+            @mutableArray.push errMsg emsg
+      let _ = @ref.set completed 1
+      resp)
+
+pub fn rpcTracingMiddleware : String -> RpcMiddleware
+pub fn rpcTracingMiddleware prefix =
+  rpcMiddlewareMake "rpc-tracing" (\next ->
+    RpcRawHandler (\req -> rpcTracingHandle prefix next req)
+  )
+
+fn rpcMetricsHandle : String -> RpcRawHandler -> RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn rpcMetricsHandle prefix next req =
+  let startMs = @otel.TimeSource.nowMs ()
+  let resp = runRpcHandler next req
+  let elapsed = @otel.TimeSource.nowMs () - startMs
+  let dur = if elapsed < 0 then 0 else elapsed
+  let statusStr =
+    match resp.outcome with
+      | RpcSuccess _ -> "ok"
+      | RpcFailure _ -> "error"
+  let labels = @map.fromList [
+    ("method", req.tag),
+    ("status", statusStr)
+  ]
+  let _ =
+    @metrics.counterInc (prefix ++ "_calls_total") labels
+      |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+  let _ =
+    @metrics.histogramObserve (prefix ++ "_call_duration_seconds") (@map.fromList [("method", req.tag)]) dur
+      |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+  resp
+
+pub fn rpcMetricsMiddleware : String -> RpcMiddleware
+pub fn rpcMetricsMiddleware prefix =
+  rpcMiddlewareMake "rpc-metrics" (\next ->
+    RpcRawHandler (\req -> rpcMetricsHandle prefix next req)
+  )
+
+pub fn rpcRouterEmpty : Unit -> RpcRouter
+pub fn rpcRouterEmpty () =
+  RpcRouter {
+    unaryHandlers = @map.empty (),
+    streamHandlers = @map.empty (),
+    middlewares = @array.empty ()
+  }
+
+pub fn rpcRouterUse : RpcRouter -> RpcMiddleware -> RpcRouter
+pub fn rpcRouterUse router mw =
+  RpcRouter {
+    unaryHandlers = router.unaryHandlers,
+    streamHandlers = router.streamHandlers,
+    middlewares = @array.push router.middlewares mw
+  }
+
+fn runUnaryEndpoint :
+  RpcEndpoint req res ->
+  (RpcContext -> req -> res ! [RpcError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) ->
+  RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn runUnaryEndpoint ep handlerFn req =
+  let reqS = ep.reqSchema
+  let resS = ep.resSchema
+  let reqDec = reqS.decodeJson
+  let resEnc = resS.encodeJson
+  let decoded =
+    (@result.Ok (reqDec req.payload))
+      |> catch
+        | @schema.DecodeError { path, message } ->
+          @result.Err (rpcError PayloadDecodeFailed ("failed to decode payload at " ++ path ++ ": " ++ message))
+  match decoded with
+    | @result.Err err ->
+      RpcResponse { id = req.id, outcome = RpcFailure (toErrorInfo err) }
+    | @result.Ok input ->
+      let ctx = RpcContext { requestId = req.id, tag = req.tag, headers = req.headers }
+      (
+        let output = handlerFn ctx input
+        RpcResponse { id = req.id, outcome = RpcSuccess (resEnc output) }
+      )
+        |> catch
+          | RpcError { kind, code, message } ->
+            RpcResponse { id = req.id, outcome = RpcFailure (RpcErrorInfo { kind = kind, code = code, message = message }) }
+
+pub fn rpcRegister :
+  RpcRouter -> RpcEndpoint req res ->
+  (RpcContext -> req -> res ! [RpcError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) ->
+  RpcRouter
+pub fn rpcRegister router ep handlerFn =
+  let raw = RpcRawHandler (\req -> runUnaryEndpoint ep handlerFn req)
+  RpcRouter {
+    unaryHandlers = @map.set router.unaryHandlers ep.tag raw,
+    streamHandlers = router.streamHandlers,
+    middlewares = router.middlewares
+  }
+
+fn frameStreamLoop :
+  String -> Int -> (@json.JsonValue -> @json.JsonValue) ->
+  @stream.StreamStep @json.JsonValue RpcError ->
+  @stream.StreamStep RpcStreamFrame RpcError
+fn frameStreamLoop rid seq enc step =
+  match step with
+    | @stream.Done ->
+      @stream.Emit (@array.fromList [FrameEnd rid seq]) (\() -> @stream.Done)
+    | @stream.Fail err ->
+      let info = toErrorInfo err
+      @stream.Emit (@array.fromList [FrameError rid info]) (\() -> @stream.Done)
+    | @stream.Emit chunk next ->
+      let n = @array.len chunk
+      if n == 0 then
+        frameStreamLoop rid seq enc (next ())
+      else
+        let out = @mutableArray.new ()
+        let nextSeq = pushFramesFromChunk rid seq enc chunk 0 n out
+        @stream.Emit (@mutableArray.toArray out) (\() -> frameStreamLoop rid nextSeq enc (next ()))
+
+fn pushFramesFromChunk :
+  String -> Int -> (@json.JsonValue -> @json.JsonValue) ->
+  Array @json.JsonValue -> Int -> Int -> MutableArray RpcStreamFrame -> Int
+fn pushFramesFromChunk rid seq enc chunk i n out =
+  if i >= n then seq
+  else
+    let _ = @mutableArray.push out (FrameChunk rid seq (enc (@array.get chunk i)))
+    pushFramesFromChunk rid (seq + 1) enc chunk (i + 1) n out
+
+fn wrapEncodedChunkStream :
+  String -> @stream.Stream chunk RpcError Unit -> (chunk -> @json.JsonValue) ->
+  @stream.Stream RpcStreamFrame RpcError Unit
+fn wrapEncodedChunkStream rid s chunkEnc =
+  let jsonStream = @stream.map chunkEnc s
+  match jsonStream with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> frameStreamLoop rid 0 (\j -> j) (pull ()))
+
+fn runStreamEndpoint :
+  RpcStreamEndpoint req chunk ->
+  (RpcContext -> req -> @stream.Stream chunk RpcError Unit) ->
+  RpcRequest -> @stream.Stream RpcStreamFrame RpcError Unit
+fn runStreamEndpoint ep handlerFn req =
+  let reqS = ep.reqSchema
+  let chunkS = ep.chunkSchema
+  let reqDec = reqS.decodeJson
+  let chunkEnc = chunkS.encodeJson
+  let decoded =
+    (@result.Ok (reqDec req.payload))
+      |> catch
+        | @schema.DecodeError { path, message } ->
+          @result.Err (rpcError PayloadDecodeFailed ("failed to decode stream payload at " ++ path ++ ": " ++ message))
+  match decoded with
+    | @result.Err err ->
+      @stream.fromArray (@array.fromList [FrameError req.id (toErrorInfo err)])
+    | @result.Ok input ->
+      let ctx = RpcContext { requestId = req.id, tag = req.tag, headers = req.headers }
+      wrapEncodedChunkStream req.id (handlerFn ctx input) chunkEnc
+
+pub fn rpcRegisterStream :
+  RpcRouter -> RpcStreamEndpoint req chunk ->
+  (RpcContext -> req -> @stream.Stream chunk RpcError Unit) ->
+  RpcRouter
+pub fn rpcRegisterStream router ep handlerFn =
+  let rawStream = \req -> runStreamEndpoint ep handlerFn req
+  RpcRouter {
+    unaryHandlers = router.unaryHandlers,
+    streamHandlers = @map.set router.streamHandlers ep.tag rawStream,
+    middlewares = router.middlewares
+  }
+
+fn dispatchCoreUnary : RpcRouter -> RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchCoreUnary router r =
+  match @map.getOpt router.unaryHandlers r.tag with
+    | @option.None ->
+      let info = toErrorInfo (rpcError MethodNotFound ("unknown RPC method: " ++ r.tag))
+      RpcResponse { id = r.id, outcome = RpcFailure info }
+    | @option.Some h -> runRpcHandler h r
+
+pub fn rpcDispatchOne : RpcRouter -> RpcRequest -> RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+pub fn rpcDispatchOne router req =
+  let coreHandler = RpcRawHandler (\r -> dispatchCoreUnary router r)
+  let wrapped = composeRpcMiddlewares router.middlewares coreHandler
+  runRpcHandler wrapped req
+
+fn dispatchBatchLoop :
+  RpcRouter -> Array RpcRequest -> Int -> Int -> MutableArray RpcResponse ->
+  Array RpcResponse ! Never with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchBatchLoop router reqs i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let resp = rpcDispatchOne router (@array.get reqs i)
+    let _ = @mutableArray.push out resp
+    dispatchBatchLoop router reqs (i + 1) n out
+
+pub fn rpcDispatchBatch :
+  RpcRouter -> RpcBatchRequest -> RpcBatchResponse ! [RpcError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+pub fn rpcDispatchBatch router batch =
+  let n = @array.len batch.requests
+  if n == 0 then
+    raise (rpcError BatchEmpty "RPC batch request must not be empty")
+  else
+    let resps = dispatchBatchLoop router batch.requests 0 n (@mutableArray.new ())
+    RpcBatchResponse { responses = resps }
+
+pub fn rpcDispatchStream : RpcRouter -> RpcRequest -> @stream.Stream RpcStreamFrame RpcError Unit
+pub fn rpcDispatchStream router req =
+  match @map.getOpt router.streamHandlers req.tag with
+    | @option.None ->
+      let info = toErrorInfo (rpcError MethodNotFound ("unknown streaming RPC method: " ++ req.tag))
+      @stream.fromArray (@array.fromList [FrameError req.id info])
+    | @option.Some h -> h req

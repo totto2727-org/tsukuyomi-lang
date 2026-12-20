@@ -1,0 +1,101 @@
+-- HttpServer capability, MemoryHttpServerLayer, and Scope-bound server lifecycle
+
+pub capability HttpServer {
+  mount : HttpRouter -> Unit ! [HttpServerError],
+  dispatch : HttpRequest -> HttpResponse ! [HttpServerError],
+  dispatchRaw : String -> String ! [HttpServerError],
+  isRunning : Unit -> Bool ! Never,
+  requestCount : Unit -> Int ! Never,
+  close : Unit -> Unit ! Never
+}
+
+record ServerState {
+  mu : Semaphore,
+  runningRef : Ref,
+  countRef : Ref,
+  routerBox : MutableArray HttpRouter
+}
+
+fn requireRunningLocked : ServerState -> HttpRouter ! [HttpServerError]
+fn requireRunningLocked st =
+  if @ref.get st.runningRef == 0 then
+    raise (httpError ServerClosed "http server is closed")
+  else if @mutableArray.len st.routerBox == 0 then
+    routerEmpty ()
+  else
+    @mutableArray.get st.routerBox 0
+
+fn releaseServerState : ServerState -> Unit
+fn releaseServerState st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @ref.set st.runningRef 0
+    @mutableArray.clear st.routerBox
+  )
+
+fn mountServerImpl : ServerState -> HttpRouter -> Unit ! [HttpServerError]
+fn mountServerImpl st router =
+  @semaphore.withPermits st.mu 1 (\() ->
+    if @ref.get st.runningRef == 0 then
+      raise (httpError ServerClosed "cannot mount router on closed http server")
+    else if @mutableArray.len st.routerBox == 0 then
+      @mutableArray.push st.routerBox router
+    else
+      @mutableArray.set st.routerBox 0 router
+  )
+
+fn dispatchServerImpl : ServerState -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchServerImpl st req =
+  let router =
+    @semaphore.withPermits st.mu 1 (\() ->
+      let rt = requireRunningLocked st
+      let _ = @ref.inc st.countRef
+      rt
+    )
+  routerServe router req
+
+fn dispatchRawServerImpl : ServerState -> String -> String ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchRawServerImpl st rawWire =
+  let req = orRaise (parseHttp1Request rawWire)
+  let router =
+    @semaphore.withPermits st.mu 1 (\() ->
+      let rt = requireRunningLocked st
+      let _ = @ref.inc st.countRef
+      rt
+    )
+  let resp = routerServe router req
+  formatHttp1Response resp
+
+fn isRunningImpl : ServerState -> Bool
+fn isRunningImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> @ref.get st.runningRef != 0)
+
+fn requestCountImpl : ServerState -> Int
+fn requestCountImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> @ref.get st.countRef)
+
+pub scoped layer MemoryHttpServerLayer : HttpServer with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
+  acquire = ServerState {
+    mu = @semaphore.make 1,
+    runningRef = @ref.new 1,
+    countRef = @ref.new 0,
+    routerBox = @mutableArray.new ()
+  },
+  release = \st -> releaseServerState st,
+  make = \st -> {
+    mount = \router -> mountServerImpl st router,
+    dispatch = \req -> dispatchServerImpl st req,
+    dispatchRaw = \rawWire -> dispatchRawServerImpl st rawWire,
+    isRunning = \_ -> isRunningImpl st,
+    requestCount = \_ -> requestCountImpl st,
+    close = \_ -> releaseServerState st
+  }
+}
+
+pub fn withScopedServer :
+  HttpRouter -> (Unit -> a ! [HttpServerError] with { HttpServer }) ->
+  a ! [HttpServerError] with { HttpServer }
+pub fn withScopedServer router body =
+  @scope.acquireRelease
+    (\() -> HttpServer.mount router)
+    (\_ -> HttpServer.close ())
+    (\_ -> body ())

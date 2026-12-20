@@ -1,0 +1,306 @@
+-- HTTP transport bridge (unary, batch, SSE streaming), RpcTransport capability, and Scope-bound client helpers
+
+fn mergeMissingHeaders : Map String String -> Map String String -> Map String String
+fn mergeMissingHeaders base extra =
+  let ks = @map.keys extra
+  mergeMissingHeadersLoop base extra ks 0 (@list.len ks)
+
+fn mergeMissingHeadersLoop : Map String String -> Map String String -> List String -> Int -> Int -> Map String String
+fn mergeMissingHeadersLoop dst src ks i n =
+  if i >= n then dst
+  else
+    let k = @list.get ks i
+    let lk = @http_server.asciiLower k
+    let nextDst =
+      match @http_server.headerGet dst lk with
+        | @option.Some _ -> dst
+        | @option.None -> @map.set dst lk (@map.getOr src k "")
+    mergeMissingHeadersLoop nextDst src ks (i + 1) n
+
+fn attachRequestHeaders : RpcRequest -> Map String String -> RpcRequest
+fn attachRequestHeaders req httpHeaders =
+  RpcRequest {
+    id = req.id,
+    tag = req.tag,
+    payload = req.payload,
+    headers = mergeMissingHeaders req.headers httpHeaders
+  }
+
+fn rpcErrorToHttp : RpcError -> @http_server.HttpServerError
+fn rpcErrorToHttp err =
+  let info = toErrorInfo err
+  let kind =
+    match info.kind with
+      | MethodNotFound -> @http_server.NotFound
+      | Unauthorized -> @http_server.Unauthorized
+      | InvalidRequest -> @http_server.BadRequest
+      | PayloadDecodeFailed -> @http_server.DecodeFailed
+      | BatchEmpty -> @http_server.BadRequest
+      | _ -> @http_server.InternalError
+  @http_server.httpError kind info.message
+
+fn handleHttpRpcUnary : RpcRouter -> @http_server.HttpRequest -> @http_server.HttpResponse ! [@http_server.HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn handleHttpRpcUnary rpcRouter httpReq =
+  let rpcReq =
+    match decodeRequest httpReq.body with
+      | @result.Ok decoded -> decoded
+      | @result.Err err -> raise (rpcErrorToHttp err)
+  let enriched = attachRequestHeaders rpcReq httpReq.headers
+  let rpcResp = rpcDispatchOne rpcRouter enriched
+  @http_server.responseJson 200 (encodeResponse rpcResp)
+
+fn handleHttpRpcBatch : RpcRouter -> @http_server.HttpRequest -> @http_server.HttpResponse ! [@http_server.HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn handleHttpRpcBatch rpcRouter httpReq =
+  let batchReq =
+    match decodeBatchRequest httpReq.body with
+      | @result.Ok decoded -> decoded
+      | @result.Err err -> raise (rpcErrorToHttp err)
+  let enrichedReqs = @array.map (\item -> attachRequestHeaders item httpReq.headers) batchReq.requests
+  let batchResp =
+    rpcDispatchBatch rpcRouter (RpcBatchRequest { requests = enrichedReqs })
+      |> catch
+        | RpcError { kind, code, message } ->
+          raise (rpcErrorToHttp (RpcError { kind = kind, code = code, message = message }))
+  @http_server.responseJson 200 (encodeBatchResponse batchResp)
+
+fn handleHttpRpcStream : RpcRouter -> @http_server.HttpRequest -> @http_server.HttpResponse ! [@http_server.HttpServerError]
+fn handleHttpRpcStream rpcRouter httpReq =
+  let rpcReq =
+    match decodeRequest httpReq.body with
+      | @result.Ok decoded -> decoded
+      | @result.Err err -> raise (rpcErrorToHttp err)
+  let enriched = attachRequestHeaders rpcReq httpReq.headers
+  let frameStream = rpcDispatchStream rpcRouter enriched
+  let sseStream = @stream.map frameToSseEvent frameStream
+  let mappedSse = mapStreamErrorToHttp sseStream
+  @http_server.sseStreamToResponse mappedSse
+
+pub fn rpcHttpRouter : String -> RpcRouter -> @http_server.HttpRouter
+pub fn rpcHttpRouter basePath rpcRouter =
+  let normBase =
+    if @str.endsWith basePath "/" && @str.len basePath > 1 then
+      @str.slice basePath 0 (@str.len basePath - 1)
+    else if @str.len basePath == 0 then
+      "/rpc"
+    else
+      basePath
+  @http_server.routerEmpty ()
+    |> (\r -> @http_server.routerPost r normBase (@http_server.HttpHandler (\httpReq -> handleHttpRpcUnary rpcRouter httpReq)))
+    |> (\r -> @http_server.routerPost r (normBase ++ "/batch") (@http_server.HttpHandler (\httpReq -> handleHttpRpcBatch rpcRouter httpReq)))
+    |> (\r -> @http_server.routerPost r (normBase ++ "/stream") (@http_server.HttpHandler (\httpReq -> handleHttpRpcStream rpcRouter httpReq)))
+
+fn mapStreamErrorToHttp :
+  @stream.Stream @http_server.SseEvent RpcError Unit ->
+  @stream.Stream @http_server.SseEvent @http_server.HttpServerError Unit
+fn mapStreamErrorToHttp s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> mapStreamStepToHttp (pull ()))
+
+fn mapStreamStepToHttp :
+  @stream.StreamStep @http_server.SseEvent RpcError ->
+  @stream.StreamStep @http_server.SseEvent @http_server.HttpServerError
+fn mapStreamStepToHttp step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail err -> @stream.Fail (rpcErrorToHttp err)
+    | @stream.Emit chunk next ->
+      @stream.Emit chunk (\() -> mapStreamStepToHttp (next ()))
+
+pub fn mountRpcOnHttpServer : RpcRouter -> Unit ! [@http_server.HttpServerError] with { @http_server.HttpServer }
+pub fn mountRpcOnHttpServer rpcRouter =
+  let httpRouter =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerUse r (@http_server.errorMappingMiddleware ()))
+      |> (\r -> @http_server.routerUse r (@http_server.metricsMiddleware "http"))
+      |> (\r -> @http_server.routerUse r (@http_server.tracingMiddleware "rpc-http"))
+      |> (\r -> @http_server.routerMount r "" (rpcHttpRouter "/rpc" rpcRouter))
+      |> (\r -> @http_server.routerGet r "/metrics" (@http_server.prometheusMetricsHandler ()))
+  @http_server.HttpServer.mount httpRouter
+
+-- ---- RpcTransport Capability & HTTP-Backed Client Layer ----
+
+pub capability RpcTransport {
+  sendUnary : RpcRequest -> RpcResponse ! [RpcError],
+  sendBatch : RpcBatchRequest -> RpcBatchResponse ! [RpcError],
+  sendStream : RpcRequest -> @stream.Stream RpcStreamFrame RpcError Unit ! [RpcError],
+  activeStreams : Unit -> Int ! Never,
+  closeStream : String -> Unit ! Never
+}
+
+record TransportState {
+  mu : Semaphore,
+  openStreams : MutableSet String
+}
+
+fn injectActiveTraceHeaders : Map String String -> Map String String ! Never with { @otel.Tracer }
+fn injectActiveTraceHeaders headers =
+  match @otel.Tracer.currentContext () with
+    | @option.None -> headers
+    | @option.Some ctx -> @otel.injectContext ctx headers
+
+fn decodeSseFramesToArray : Array @http_server.SseEvent -> Int -> Int -> MutableArray RpcStreamFrame -> @result.Result (Array RpcStreamFrame) RpcError
+fn decodeSseFramesToArray evs i n out =
+  if i >= n then
+    @result.Ok (@mutableArray.toArray out)
+  else
+    let ev = @array.get evs i
+    match sseEventToFrame ev with
+      | @result.Err err -> @result.Err err
+      | @result.Ok frame ->
+        let _ = @mutableArray.push out frame
+        decodeSseFramesToArray evs (i + 1) n out
+
+fn releaseTransportState : TransportState -> Unit
+fn releaseTransportState st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableSet.clear st.openStreams)
+
+fn sendUnaryImpl : RpcRequest -> RpcResponse ! [RpcError] with { @http_server.HttpServer, @otel.Tracer }
+fn sendUnaryImpl rpcReq =
+  let hdrs0 = @map.set rpcReq.headers "content-type" "application/json; charset=utf-8"
+  let hdrs = injectActiveTraceHeaders hdrs0
+  let httpReq = @http_server.makeRequest @http_server.POST "/rpc" hdrs (encodeRequest rpcReq)
+  let httpResp =
+    @http_server.HttpServer.dispatch httpReq
+      |> catch
+        | @http_server.HttpServerError { kind = _, status = s, message = m } ->
+          raise (rpcError TransportFailed ("HTTP " ++ @int.toString s ++ ": " ++ m))
+  let hStatus = @http_server.responseStatus httpResp
+  let hBody = @http_server.responseBody httpResp
+  if hStatus >= 400 then
+    raise (rpcError TransportFailed ("HTTP " ++ @int.toString hStatus ++ ": " ++ hBody))
+  else
+    orRaise (decodeResponse hBody)
+
+fn sendBatchImpl : RpcBatchRequest -> RpcBatchResponse ! [RpcError] with { @http_server.HttpServer, @otel.Tracer }
+fn sendBatchImpl batchReq =
+  if @array.len batchReq.requests == 0 then
+    raise (rpcError BatchEmpty "RPC batch request must not be empty")
+  else
+    let hdrs0 = @map.fromList [("content-type", "application/json; charset=utf-8")]
+    let hdrs = injectActiveTraceHeaders hdrs0
+    let httpReq = @http_server.makeRequest @http_server.POST "/rpc/batch" hdrs (encodeBatchRequest batchReq)
+    let httpResp =
+      @http_server.HttpServer.dispatch httpReq
+        |> catch
+          | @http_server.HttpServerError { kind = _, status = s, message = m } ->
+            raise (rpcError TransportFailed ("HTTP " ++ @int.toString s ++ ": " ++ m))
+    let hStatus = @http_server.responseStatus httpResp
+    let hBody = @http_server.responseBody httpResp
+    if hStatus >= 400 then
+      raise (rpcError TransportFailed ("HTTP " ++ @int.toString hStatus ++ ": " ++ hBody))
+    else
+      orRaise (decodeBatchResponse hBody)
+
+fn sendStreamImpl : TransportState -> RpcRequest -> @stream.Stream RpcStreamFrame RpcError Unit ! [RpcError] with { @http_server.HttpServer, @otel.Tracer }
+fn sendStreamImpl st rpcReq =
+  let hdrs0 = @map.set rpcReq.headers "content-type" "application/json; charset=utf-8"
+  let hdrs = injectActiveTraceHeaders hdrs0
+  let httpReq = @http_server.makeRequest @http_server.POST "/rpc/stream" hdrs (encodeRequest rpcReq)
+  let _ = @semaphore.withPermits st.mu 1 (\() -> @mutableSet.add st.openStreams rpcReq.id)
+  let httpResp =
+    @http_server.HttpServer.dispatch httpReq
+      |> catch
+        | @http_server.HttpServerError { kind = _, status = s, message = m } ->
+          let _ = @semaphore.withPermits st.mu 1 (\() -> @mutableSet.remove st.openStreams rpcReq.id)
+          raise (rpcError TransportFailed ("HTTP " ++ @int.toString s ++ ": " ++ m))
+  let hStatus = @http_server.responseStatus httpResp
+  let hBody = @http_server.responseBody httpResp
+  if hStatus >= 400 then
+    let _ = @semaphore.withPermits st.mu 1 (\() -> @mutableSet.remove st.openStreams rpcReq.id)
+    raise (rpcError StreamFailed ("HTTP stream failed " ++ @int.toString hStatus ++ ": " ++ hBody))
+  else
+    let sseEvs = @http_server.parseSseFrames hBody
+    match decodeSseFramesToArray sseEvs 0 (@array.len sseEvs) (@mutableArray.new ()) with
+      | @result.Err err ->
+        let _ = @semaphore.withPermits st.mu 1 (\() -> @mutableSet.remove st.openStreams rpcReq.id)
+        raise err
+      | @result.Ok frames -> @stream.fromArray frames
+
+fn activeStreamsImpl : TransportState -> Int
+fn activeStreamsImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableSet.len st.openStreams)
+
+fn closeStreamImpl : TransportState -> String -> Unit
+fn closeStreamImpl st rid =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableSet.remove st.openStreams rid)
+
+pub scoped layer HttpRpcTransportLayer : RpcTransport with { @http_server.HttpServer, @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
+  acquire = TransportState {
+    mu = @semaphore.make 1,
+    openStreams = @mutableSet.new ()
+  },
+  release = \st -> releaseTransportState st,
+  make = \st -> {
+    sendUnary = \rpcReq -> sendUnaryImpl rpcReq,
+    sendBatch = \batchReq -> sendBatchImpl batchReq,
+    sendStream = \rpcReq -> sendStreamImpl st rpcReq,
+    activeStreams = \_ -> activeStreamsImpl st,
+    closeStream = \rid -> closeStreamImpl st rid
+  }
+}
+
+-- ---- Typed Client Helpers ----
+
+pub fn rpcCall :
+  RpcEndpoint req res -> String -> req -> Map String String ->
+  res ! [RpcError] with { RpcTransport }
+pub fn rpcCall ep reqId input headers =
+  let reqS = ep.reqSchema
+  let resS = ep.resSchema
+  let reqEnc = reqS.encodeJson
+  let resDec = resS.decodeJson
+  let rpcReq = RpcRequest {
+    id = reqId,
+    tag = ep.tag,
+    payload = reqEnc input,
+    headers = headers
+  }
+  let rpcResp = RpcTransport.sendUnary rpcReq
+  let gotId = rpcResponseId rpcResp
+  if gotId != reqId then
+    raise (rpcError ProtocolError ("RPC response id mismatch: expected " ++ reqId ++ ", got " ++ gotId))
+  else
+    match rpcResponseOutcome rpcResp with
+      | RpcFailure info ->
+        let RpcErrorInfo { kind, code, message } = info
+        raise (RpcError { kind = kind, code = code, message = message })
+      | RpcSuccess jv ->
+        resDec jv
+          |> catch
+            | @schema.DecodeError { path, message } ->
+              raise (rpcError ResponseDecodeFailed ("failed to decode response at " ++ path ++ ": " ++ message))
+
+pub fn rpcCallBatch : RpcBatchRequest -> RpcBatchResponse ! [RpcError] with { RpcTransport }
+pub fn rpcCallBatch batch =
+  RpcTransport.sendBatch batch
+
+pub fn rpcCallStream :
+  RpcStreamEndpoint req chunk -> String -> req -> Map String String ->
+  @stream.Stream RpcStreamFrame RpcError Unit ! [RpcError] with { RpcTransport }
+pub fn rpcCallStream ep reqId input headers =
+  let reqS = ep.reqSchema
+  let reqEnc = reqS.encodeJson
+  let rpcReq = RpcRequest {
+    id = reqId,
+    tag = ep.tag,
+    payload = reqEnc input,
+    headers = headers
+  }
+  RpcTransport.sendStream rpcReq
+
+pub fn collectRpcStreamFrames : @stream.Stream RpcStreamFrame RpcError Unit -> Array RpcStreamFrame ! [RpcError]
+pub fn collectRpcStreamFrames s =
+  match @stream.runCollect s with
+    | @result.Ok arr -> arr
+    | @result.Err err -> raise err
+
+pub fn withScopedRpcStream :
+  RpcStreamEndpoint req chunk -> String -> req -> Map String String ->
+  (@stream.Stream RpcStreamFrame RpcError Unit -> a ! [RpcError] with { RpcTransport }) ->
+  a ! [RpcError] with { RpcTransport }
+pub fn withScopedRpcStream ep reqId input headers body =
+  @scope.acquireRelease
+    (\() -> rpcCallStream ep reqId input headers)
+    (\_ -> RpcTransport.closeStream reqId)
+    (\s -> body s)

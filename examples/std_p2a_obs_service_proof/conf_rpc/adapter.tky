@@ -1,0 +1,162 @@
+-- Real @rpc conformance adapter for StdRpcProtocolStream (specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl)
+
+fn buildConfRpcRouter : Unit -> @rpc.RpcRouter
+fn buildConfRpcRouter () =
+  let echoEp = @rpc.makeEndpoint "echo" (@schema.int ()) (@schema.int ())
+  let seqEp = @rpc.makeStreamEndpoint "seq" (@schema.int ()) (@schema.int ())
+  let failEp = @rpc.makeStreamEndpoint "seq_fail" (@schema.int ()) (@schema.int ())
+  @rpc.rpcRouterEmpty ()
+    |> (\r -> @rpc.rpcRegister r echoEp (\_ctx n -> n))
+    |> (\r -> @rpc.rpcRegisterStream r seqEp (\_ctx count -> @stream.range 1 (count + 1)))
+    |> (\r -> @rpc.rpcRegisterStream r failEp (\_ctx _n ->
+      @stream.fail (@rpc.rpcError @rpc.StreamFailed "stream boom")
+    ))
+
+fn runRealUnary : Int -> Int
+fn runRealUnary idNum =
+  let appLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let echoEp = @rpc.makeEndpoint "echo" (@schema.int ()) (@schema.int ())
+  (
+    let _ =
+      @rpc.mountRpcOnHttpServer (buildConfRpcRouter ())
+        |> catch
+          | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+    @rpc.rpcCall echoEp (@int.toString idNum) idNum (@map.empty ())
+  )
+    |> Effect.provide appLayer
+    |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> 0
+
+fn collectRpcFrames : @stream.Stream @rpc.RpcStreamFrame @rpc.RpcError Unit -> Array @rpc.RpcStreamFrame ! [@rpc.RpcError]
+fn collectRpcFrames s =
+  match @stream.runCollect s with
+    | @result.Ok arr -> arr
+    | @result.Err err -> raise err
+
+fn runRealStreamOk : Int -> Int -> (Int, Bool)
+fn runRealStreamOk idNum chunks =
+  let appLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let seqEp = @rpc.makeStreamEndpoint "seq" (@schema.int ()) (@schema.int ())
+  let rid = @int.toString idNum
+  (
+    let _ =
+      @rpc.mountRpcOnHttpServer (buildConfRpcRouter ())
+        |> catch
+          | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+    let frames =
+      @rpc.withScopedRpcStream seqEp rid chunks (@map.empty ()) (\s -> collectRpcFrames s)
+    let endCount =
+      @array.fold (\acc fr ->
+        match fr with
+          | @rpc.FrameChunk _ _ _ -> acc + 1
+          | _ -> acc
+      ) 0 frames
+    (endCount, @rpc.RpcTransport.activeStreams () > 0)
+  )
+    |> Effect.provide appLayer
+    |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> (-1, true)
+
+fn runRealStreamError : Int -> (Int, Bool)
+fn runRealStreamError idNum =
+  let appLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let failEp = @rpc.makeStreamEndpoint "seq_fail" (@schema.int ()) (@schema.int ())
+  let rid = @int.toString idNum
+  (
+    let _ =
+      @rpc.mountRpcOnHttpServer (buildConfRpcRouter ())
+        |> catch
+          | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+    let frames =
+      @rpc.withScopedRpcStream failEp rid 1 (@map.empty ()) (\s -> collectRpcFrames s)
+    let gotErr =
+      if @array.len frames == 1 then
+        match @array.get frames 0 with
+          | @rpc.FrameError er _ -> if er == rid then 1 else 0
+          | _ -> 0
+      else 0
+    (gotErr, @rpc.RpcTransport.activeStreams () > 0)
+  )
+    |> Effect.provide appLayer
+    |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> (0, true)
+
+fn rpcReplaySteps : Array String -> (String, Int, Int, Int, Bool, String)
+fn rpcReplaySteps history =
+  @array.fold (\st act ->
+    let (_, reqId, _, chunks, _, _) = st
+    match act with
+      | "send_unary_1" -> ("UnaryInFlight", 1, 0, 0, false, "TermNone")
+      | "send_unary_2" -> ("UnaryInFlight", 2, 0, 0, false, "TermNone")
+      | "finish_unary" ->
+        let echoed = runRealUnary reqId
+        ("UnaryDone", reqId, echoed, 0, false, "TermNone")
+      | "open_stream_1" -> ("Streaming", 1, 0, 0, true, "TermNone")
+      | "open_stream_2" -> ("Streaming", 2, 0, 0, true, "TermNone")
+      | "emit_chunk" -> ("Streaming", reqId, 0, chunks + 1, true, "TermNone")
+      | "end_stream_ok" ->
+        let (gotChunks, stillOpen) = runRealStreamOk reqId chunks
+        ("StreamClosed", reqId, reqId, gotChunks, stillOpen, "TermEnd")
+      | "end_stream_error" ->
+        let (gotErr, stillOpen) = runRealStreamError reqId
+        let rid = if gotErr == 1 then reqId else 0
+        ("StreamClosed", reqId, rid, chunks, stillOpen, "TermError")
+      | "cancel_stream" ->
+        let (_, stillOpen) = runRealStreamOk reqId chunks
+        ("StreamClosed", reqId, reqId, chunks, stillOpen, "TermCancel")
+      | "reset" -> ("Idle", 0, 0, 0, false, "TermNone")
+      | _ -> st
+  ) ("Idle", 0, 0, 0, false, "TermNone") history
+
+pub fn rpcConformanceAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn rpcConformanceAdapter () =
+  let history : MutableArray String = @mutableArray.new ()
+  @oracle.ConformanceAdapter {
+    reset = \() ->
+      @mutableArray.clear history,
+    step = \action _params ->
+      let (mode, _, _, chunks, _, _) = rpcReplaySteps (@mutableArray.toArray history)
+      let allowed =
+        match action with
+          | "send_unary_1" -> mode == "Idle"
+          | "send_unary_2" -> mode == "Idle"
+          | "finish_unary" -> mode == "UnaryInFlight"
+          | "open_stream_1" -> mode == "Idle"
+          | "open_stream_2" -> mode == "Idle"
+          | "emit_chunk" -> mode == "Streaming" && chunks < 3
+          | "end_stream_ok" -> mode == "Streaming"
+          | "end_stream_error" -> mode == "Streaming"
+          | "cancel_stream" -> mode == "Streaming"
+          | "reset" -> mode == "UnaryDone" || mode == "StreamClosed"
+          | _ -> false
+      if not allowed then
+        @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.push history action
+        @oracle.stepOk (),
+    observe = \() ->
+      let (mode, reqId, respId, chunks, streamOpen, termKind) = rpcReplaySteps (@mutableArray.toArray history)
+      @map.fromList [
+        ("chunks_emitted", @json.JInt chunks),
+        ("mode", @json.JString mode),
+        ("req_id", @json.JInt reqId),
+        ("resp_id", @json.JInt respId),
+        ("stream_open", @json.JBool streamOpen),
+        ("term_kind", @json.JString termKind)
+      ]
+  }

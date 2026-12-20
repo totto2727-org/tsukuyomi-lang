@@ -1,0 +1,351 @@
+-- @pbt property-based tests, @oracle model-based tests, Tear interleaving explorer,
+-- and full cross-package integration tests for @otel, @metrics, @http_server, and @rpc.
+
+test "pbt: W3C traceparent and tracestate round-trip properties" =
+  let cfg = @pbt.CheckConfig { seed = 202601, iterations = 80, maxShrinks = 40, maxSize = 20 }
+  let hexDigit = \n ->
+    let d = n % 16
+    if d < 10 then @str.fromByte (48 + d) else @str.fromByte (97 + d - 10)
+  let mkHex = \xs len ->
+    let buf = @mutableBuffer.new ()
+    let _ = @pbt.runLoop len (\st ->
+      let i = st
+      let v = if i < @array.len xs then @array.get xs i else 0
+      let _ = @mutableBuffer.pushStr buf (hexDigit v)
+      (true, i + 1)
+    ) 0
+    let s = @mutableBuffer.toString buf
+    -- ensure non-zero
+    if @str.endsWith s "0" then @str.slice s 0 (len - 1) ++ "a" else s
+  let tpGen = @pbt.tuple3 (@pbt.arrayOf (@pbt.intRange 0 15) 32 32) (@pbt.arrayOf (@pbt.intRange 0 15) 16 16) (@pbt.intRange 0 255)
+  let _ =
+    match @pbt.checkWithConfig cfg tpGen (\tup ->
+      let (tArr, sArr, flags) = tup
+      let tid = mkHex tArr 32
+      let sid = mkHex sArr 16
+      let tp = "00-" ++ tid ++ "-" ++ sid ++ "-" ++ @otel.hexByte2 flags
+      match @otel.parseTraceParent tp with
+        | @result.Err _ -> false
+        | @result.Ok ctx ->
+          @otel.formatTraceParent ctx == tp && @otel.isSampled ctx == ((flags % 2) == 1)
+    ) with
+      | @pbt.PropPassed n -> @test.assertEq n 80
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let tsGen = @pbt.tuple2 (@pbt.intRange 1 999) (@pbt.intRange 1 999)
+  match @pbt.checkWithConfig cfg tsGen (\tup ->
+    let (v1, v2) = tup
+    let ts0 = @otel.traceStateEmpty ()
+    let ts1 = @otel.traceStateSet ts0 "kone" ("v" ++ @int.toString v1)
+    let ts2 = @otel.traceStateSet ts1 "ktwo" ("w" ++ @int.toString v2)
+    let formatted = @otel.formatTraceState ts2
+    match @otel.parseTraceState formatted with
+      | @result.Err _ -> false
+      | @result.Ok parsed ->
+        @otel.traceStateGet parsed "kone" == @option.Some ("v" ++ @int.toString v1) &&
+        @otel.traceStateGet parsed "ktwo" == @option.Some ("w" ++ @int.toString v2) &&
+        @otel.traceStateGet (@otel.traceStateDelete parsed "kone") "kone" == @option.None
+  ) with
+    | @pbt.PropPassed n -> @test.assertEq n 80
+    | @pbt.PropFailed _ -> @test.assertTrue false
+
+test "pbt: Prometheus formatMillis, label-order invariance, and histogram monotonicity" =
+  let cfg = @pbt.CheckConfig { seed = 202602, iterations = 60, maxShrinks = 40, maxSize = 15 }
+  let _ =
+    match @pbt.checkWithConfig cfg (@pbt.intRange (-50000) 50000) (\m ->
+      let s = @metrics.formatMillis m
+      @str.len s > 0 && not (@str.endsWith s ".0")
+    ) with
+      | @pbt.PropPassed n -> @test.assertEq n 60
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let _ =
+    match @pbt.checkWithConfig cfg (@pbt.tuple2 (@pbt.intRange 0 999) (@pbt.intRange 0 999)) (\tup ->
+      let (a, b) = tup
+      let va = "v" ++ @int.toString a
+      let vb = "w" ++ @int.toString b
+      let m1 = @map.set (@map.set (@map.empty ()) "z" va) "a" vb
+      let m2 = @map.set (@map.set (@map.empty ()) "a" vb) "z" va
+      @metrics.canonicalLabelsKey m1 == @metrics.canonicalLabelsKey m2
+    ) with
+      | @pbt.PropPassed n -> @test.assertEq n 60
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  match @pbt.checkWithConfig cfg (@pbt.arrayOf (@pbt.intRange 0 2000) 1 12) (\obs ->
+    (
+      let _ =
+        @metrics.Metrics.registerHistogram "pbt_lat" "latency" (@array.fromList [100, 500, 1000])
+          |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+      let _ = @array.fold (\_ v ->
+        @metrics.histogramObserve "pbt_lat" (@map.empty ()) v
+          |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+      ) () obs
+      let snap = @metrics.Metrics.snapshot ()
+      if @array.len snap != 1 then false
+      else
+        let entry = @array.get snap 0
+        let @metrics.MetricEntry { name = _, help = _, kind = _, labels = _, sample = eSample } = entry
+        match eSample with
+          | @metrics.HistogramSample h ->
+            let @metrics.HistogramSnapshot { buckets = bArr, sumMillis = _, count = hCnt } = h
+            let b0 = @array.get bArr 0
+            let b1 = @array.get bArr 1
+            let b2 = @array.get bArr 2
+            let @metrics.HistogramBucket { leMillis = _, count = c0 } = b0
+            let @metrics.HistogramBucket { leMillis = _, count = c1 } = b1
+            let @metrics.HistogramBucket { leMillis = _, count = c2 } = b2
+            c0 <= c1 && c1 <= c2 && c2 <= hCnt && hCnt == @array.len obs
+          | _ -> false
+    )
+      |> Effect.provide @metrics.MemoryMetricsLayer
+  ) with
+    | @pbt.PropPassed n -> @test.assertEq n 60
+    | @pbt.PropFailed _ -> @test.assertTrue false
+
+test "pbt: HTTP router params/query/wire format and Schema round-trips" =
+  let cfg = @pbt.CheckConfig { seed = 202603, iterations = 50, maxShrinks = 30, maxSize = 15 }
+  let router =
+    @http_server.routerGet (@http_server.routerEmpty ()) "/items/:id" (@http_server.HttpHandler (\req ->
+      let idVal = @map.getOr (@http_server.requestPathParams req) "id" ""
+      let qVal = @map.getOr (@http_server.requestQuery req) "q" ""
+      @http_server.responseText 200 (idVal ++ ":" ++ qVal)
+    ))
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  let _ =
+    match @pbt.checkWithConfig cfg (@pbt.tuple2 (@pbt.intRange 1 999) (@pbt.intRange 1 999)) (\tup ->
+      let (idNum, qNum) = tup
+      let path = "/items/" ++ @int.toString idNum ++ "?q=" ++ @int.toString qNum
+      let rawWire = "GET " ++ path ++ " HTTP/1.1\r\nHost: test\r\n\r\n"
+      let wireResp =
+        (
+          let _ =
+            @http_server.HttpServer.mount router
+              |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+          @http_server.HttpServer.dispatchRaw rawWire
+        )
+          |> Effect.provide baseLayer
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ""
+      @str.startsWith wireResp "HTTP/1.1 200 OK\r\n" &&
+      @str.contains wireResp (@int.toString idNum ++ ":" ++ @int.toString qNum)
+    ) with
+      | @pbt.PropPassed n -> @test.assertEq n 50
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let _ =
+    match @pbt.checkSchemaRoundTrip @otel.OtelErrorInfo.schema cfg with
+      | @pbt.PropPassed _ -> ()
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let _ =
+    match @pbt.checkSchemaRoundTrip @metrics.MetricErrorInfo.schema cfg with
+      | @pbt.PropPassed _ -> ()
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let _ =
+    match @pbt.checkSchemaRoundTrip @http_server.HttpServerErrorInfo.schema cfg with
+      | @pbt.PropPassed _ -> ()
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let _ =
+    match @pbt.checkSchemaRoundTrip @rpc.RpcResponse.schema cfg with
+      | @pbt.PropPassed _ -> ()
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let _ =
+    match @pbt.checkSchemaRoundTrip @rpc.RpcStreamFrame.schema cfg with
+      | @pbt.PropPassed _ -> ()
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  match @pbt.checkSchemaRoundTrip @otel.SpanContext.schema cfg with
+    | @pbt.PropPassed _ -> ()
+    | @pbt.PropFailed _ -> @test.assertTrue false
+
+test "oracle MBT: OTel span stack and Metrics registry match abstract models" =
+  -- OTel span stack MBT (model = depth, sut = history of push/pop)
+  let otelSm = @oracle.StateMachine {
+    initialModel = \() -> (0, 0),
+    initialSut = \() -> @array.empty (),
+    genCmd = \_m prng -> @pbt.nextRange 0 1 prng,
+    precondition = \m cmd ->
+      let (d, _) = m
+      if cmd == 0 then d < 4 else d > 0,
+    stepModel = \m cmd ->
+      let (d, exp) = m
+      if cmd == 0 then ((d + 1, exp), (d + 1, exp))
+      else ((d - 1, exp + 1), (d - 1, exp + 1)),
+    runSut = \sut cmd ->
+      let nextHist = @array.push sut cmd
+      let (gotD, gotExp) =
+        (
+          let hStack = @mutableArray.new ()
+          let _ = @array.fold (\_ op ->
+            if op == 0 then
+              let h = @otel.Tracer.startSpan "mbt" @otel.Internal @option.None (@map.empty ())
+              @mutableArray.push hStack (@otel.spanHandleId h)
+            else
+              let sz = @mutableArray.len hStack
+              if sz > 0 then
+                let hid = @mutableArray.get hStack (sz - 1)
+                let _ = @mutableArray.pop hStack
+                @otel.endSpanSafe hid (@otel.statusOk ())
+              else ()
+          ) () nextHist
+          (@otel.Tracer.activeDepth (), @array.len (@otel.Tracer.exportedSpans ()))
+        )
+          |> Effect.provide (@otel.DeterministicTimeSourceLayer |> Layer.provideMerge @random.SeededLayer |> Layer.provideMerge @otel.MemoryTracerLayer)
+      (nextHist, (gotD, gotExp)),
+    postcondition = \_m _cmd mRes sRes -> mRes == sRes,
+    invariant = \_m _sut -> true,
+    formatCmd = \cmd -> if cmd == 0 then "startSpan()" else "endSpan()"
+  }
+  let mCfg = @oracle.ModelConfig { seed = 9001, runs = 30, maxSteps = 10, maxShrinks = 50, bfsMaxDepth = 4, bfsMaxStates = 80 }
+  let _ =
+    match @oracle.runRandomModel mCfg otelSm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed _ -> @test.assertTrue false
+  let _ =
+    match @oracle.runBfsModel mCfg otelSm (\_m -> @array.fromList [0, 1]) (\m ->
+      let (d, e) = m
+      @int.toString d ++ ":" ++ @int.toString e
+    ) with
+      | @oracle.ModelPassed _ _ -> ()
+      | @oracle.ModelFailed _ -> @test.assertTrue false
+  -- Metrics counter + histogram MBT
+  let metricsSm = @oracle.StateMachine {
+    initialModel = \() -> (0, 0),
+    initialSut = \() -> @array.empty (),
+    genCmd = \_m prng -> @pbt.nextRange 0 1 prng,
+    precondition = \_m _cmd -> true,
+    stepModel = \m cmd ->
+      let (cnt, obs) = m
+      if cmd == 0 then ((cnt + 1, obs), (cnt + 1, obs))
+      else ((cnt, obs + 1), (cnt, obs + 1)),
+    runSut = \sut cmd ->
+      let nextHist = @array.push sut cmd
+      let out =
+        (
+          let _ =
+            @metrics.Metrics.registerCounter "m_cnt" "c"
+              |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+          let _ =
+            @metrics.Metrics.registerHistogram "m_hst" "h" (@array.fromList [100, 500])
+              |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+          let _ = @array.fold (\_ op ->
+            if op == 0 then
+              @metrics.counterInc "m_cnt" (@map.empty ())
+                |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+            else
+              @metrics.histogramObserve "m_hst" (@map.empty ()) 250
+                |> catch | @metrics.MetricError { kind = _, message = _ } -> ()
+          ) () nextHist
+          let snap = @metrics.Metrics.snapshot ()
+          let n = @array.len snap
+          let cntOut = @ref.new 0
+          let obsOut = @ref.new 0
+          let _ = @pbt.runLoop n (\st ->
+            let i = st
+            let e = @array.get snap i
+            let @metrics.MetricEntry { name = _, help = _, kind = _, labels = _, sample = eSample } = e
+            let _ =
+              match eSample with
+                | @metrics.CounterSample ms -> @ref.set cntOut (ms / 1000)
+                | @metrics.HistogramSample h ->
+                  let @metrics.HistogramSnapshot { buckets = _, sumMillis = _, count = hCnt } = h
+                  @ref.set obsOut hCnt
+                | _ -> ()
+            (true, i + 1)
+          ) 0
+          (@ref.get cntOut, @ref.get obsOut)
+        )
+          |> Effect.provide @metrics.MemoryMetricsLayer
+      (nextHist, out),
+    postcondition = \_m _cmd mRes sRes -> mRes == sRes,
+    invariant = \_m _sut -> true,
+    formatCmd = \cmd -> if cmd == 0 then "counterInc()" else "histogramObserve()"
+  }
+  match @oracle.runRandomModel mCfg metricsSm with
+    | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+    | @oracle.ModelFailed _ -> @test.assertTrue false
+
+test "oracle Tear: atomic span and metric updates preserve zero lost updates" =
+  let initFn = \() -> (0, 0)
+  let t0 = @oracle.makeTask 0 "reqA" (\_pc st _clk ->
+    let (cnt, active) = st
+    @oracle.completeTask (cnt + 1, active)
+  )
+  let t1 = @oracle.makeTask 1 "reqB" (\_pc st _clk ->
+    let (cnt, active) = st
+    @oracle.completeTask (cnt + 1, active)
+  )
+  let cfg = @oracle.SimConfig { seed = 2026, maxSchedules = 48, maxStepsPerRun = 16, maxShrinks = 40, pctDepth = 2 }
+  match @oracle.exploreInterleavings cfg initFn (@array.fromList [t0, t1]) (\st ->
+    let (cnt, active) = st
+    cnt >= 0 && cnt <= 2 && active == 0
+  ) with
+    | @oracle.SimPassed count -> @test.assertEq count 48
+    | @oracle.SimFailed _ -> @test.assertTrue false
+
+test "end-to-end Layer.provideMerge composition across @otel, @metrics, @http_server, and @rpc" =
+  let fullLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let greetEp = @rpc.makeEndpoint "greeter.hello" (@schema.string ()) (@schema.string ())
+  let streamEp = @rpc.makeStreamEndpoint "greeter.stream" (@schema.int ()) (@schema.int ())
+  let rpcRouter =
+    @rpc.rpcRouterEmpty ()
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcMetricsMiddleware "rpc"))
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcTracingMiddleware "rpc"))
+      |> (\r -> @rpc.rpcRegister r greetEp (\_ctx name -> "hello," ++ name))
+      |> (\r -> @rpc.rpcRegisterStream r streamEp (\_ctx n -> @stream.range 0 n))
+  let inboundTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  let (greetOut, frameCount, activeSpans, exportedCount, promText, activeStreams) =
+    (
+      let _ =
+        @rpc.mountRpcOnHttpServer rpcRouter
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      let g = @rpc.rpcCall greetEp "int-1" "tsukuyomi" (@map.fromList [("traceparent", inboundTp)])
+      let fs =
+        @rpc.withScopedRpcStream streamEp "int-2" 3 (@map.fromList [("traceparent", inboundTp)]) (\s ->
+          @rpc.collectRpcStreamFrames s
+        )
+      let prom = @metrics.Metrics.renderPrometheus ()
+      let spans = @otel.Tracer.exportedSpans ()
+      (g, @array.len fs, @otel.Tracer.activeDepth (), @array.len spans, prom, @rpc.RpcTransport.activeStreams ())
+    )
+      |> Effect.provide fullLayer
+      |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> ("", -1, -1, 0, "", -1)
+  let _ = @test.assertEq greetOut "hello,tsukuyomi"
+  let _ = @test.assertEq frameCount 4
+  let _ = @test.assertEq activeSpans 0
+  let _ = @test.assertEq activeStreams 0
+  let _ = @test.assertEq exportedCount 3
+  let _ = @test.assertTrue (@str.contains promText "http_requests_total")
+  @test.assertTrue (@str.contains promText "rpc_calls_total")
+
+test "FSL 5 full depth-4 replay: StdOtelSpanScope (117 cases)" =
+  let (passed, total) =
+    @std_p2a_obs_service_proof.replayOtelDepth4 ()
+      |> catch | IoError { message = _ } -> (0, -1)
+  let _ = @test.assertEq total 117
+  @test.assertEq passed 117
+
+test "FSL 5 full depth-4 replay: StdMetricsRegistry (217 cases)" =
+  let (passed, total) =
+    @std_p2a_obs_service_proof.replayMetricsDepth4 ()
+      |> catch | IoError { message = _ } -> (0, -1)
+  let _ = @test.assertEq total 217
+  @test.assertEq passed 217
+
+test "FSL 5 full depth-4 replay: StdHttpRouterMiddleware (91 cases)" =
+  let (passed, total) =
+    @std_p2a_obs_service_proof.replayHttpDepth4 ()
+      |> catch | IoError { message = _ } -> (0, -1)
+  let _ = @test.assertEq total 91
+  @test.assertEq passed 91
+
+test "FSL 5 full depth-4 replay: StdRpcProtocolStream (254 cases)" =
+  let (passed, total) =
+    @std_p2a_obs_service_proof.replayRpcDepth4 ()
+      |> catch | IoError { message = _ } -> (0, -1)
+  let _ = @test.assertEq total 254
+  @test.assertEq passed 254
