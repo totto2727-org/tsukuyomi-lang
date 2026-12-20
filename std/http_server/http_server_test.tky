@@ -1,0 +1,201 @@
+-- Blackbox tests for std/http_server (@http_server)
+
+test "HttpRouter dispatches static, :param, *wildcard, query, 404, 405 Allow, and sub-routers" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  let sub =
+    @http_server.routerGet (@http_server.routerEmpty ()) "/users/:id" (@http_server.HttpHandler (\req ->
+      let uid = @map.getOr (@http_server.requestPathParams req) "id" ""
+      let qv = @map.getOr (@http_server.requestQuery req) "verbose" "false"
+      @http_server.responseText 200 ("user=" ++ uid ++ ",verbose=" ++ qv)
+    ))
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerUse r (@http_server.errorMappingMiddleware ()))
+      |> (\r -> @http_server.routerGet r "/health" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
+      |> (\r -> @http_server.routerGet r "/files/*rest" (@http_server.HttpHandler (\req ->
+        @http_server.responseText 200 (@map.getOr (@http_server.requestPathParams req) "rest" "")
+      )))
+      |> (\r -> @http_server.routerMount r "/api" sub)
+  let (rHealth, rUser, rWild, r404, r405) =
+    (
+      let _ = @http_server.HttpServer.mount router
+      let h = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/health" (@map.empty ()) "")
+      let u = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/api/users/42?verbose=true" (@map.empty ()) "")
+      let w = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/files/a/b/c.txt" (@map.empty ()) "")
+      let nf = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/missing" (@map.empty ()) "")
+      let ma = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.POST "/health" (@map.empty ()) "")
+      (h, u, w, nf, ma)
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http_server.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http_server.responseText s m
+          (bad, bad, bad, bad, bad)
+  let _ = @test.assertEq (@http_server.responseStatus rHealth) 200
+  let _ = @test.assertEq (@http_server.responseBody rHealth) "ok"
+  let _ = @test.assertEq (@http_server.responseStatus rUser) 200
+  let _ = @test.assertEq (@http_server.responseBody rUser) "user=42,verbose=true"
+  let _ = @test.assertEq (@http_server.responseBody rWild) "a/b/c.txt"
+  let _ = @test.assertEq (@http_server.responseStatus r404) 404
+  let _ = @test.assertEq (@http_server.responseStatus r405) 405
+  @test.assertEq (@http_server.headerGet (@http_server.responseHeaders r405) "allow") (@option.Some "GET")
+
+test "HttpMiddleware.make preserves order, auth 401/403, tracing, metrics, CORS, and error mapping" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  let traceLog = @mutableArray.new ()
+  let recMw = \tag ->
+    @http_server.middlewareMake tag (\next ->
+      @http_server.HttpHandler (\req ->
+        let _ = @mutableArray.push traceLog (tag ++ ":in")
+        let resp = @http_server.runHandler next req
+        let _ = @mutableArray.push traceLog (tag ++ ":out")
+        resp
+      )
+    )
+  let allowed = @set.add (@set.empty ()) "secret-123"
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerUse r (@http_server.errorMappingMiddleware ()))
+      |> (\r -> @http_server.routerUse r (@http_server.corsMiddleware "https://app.test" (@array.fromList [@http_server.GET, @http_server.POST]) (@array.fromList ["authorization"])))
+      |> (\r -> @http_server.routerUse r (@http_server.metricsMiddleware "http"))
+      |> (\r -> @http_server.routerUse r (@http_server.tracingMiddleware "svc"))
+      |> (\r -> @http_server.routerUse r (recMw "outer"))
+      |> (\r -> @http_server.routerUse r (@http_server.bearerTokenSetAuthMiddleware allowed))
+      |> (\r -> @http_server.routerUse r (recMw "inner"))
+      |> (\r -> @http_server.routerGet r "/secret" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "top-secret")))
+      |> (\r -> @http_server.routerGet r "/metrics" (@http_server.prometheusMetricsHandler ()))
+  let inboundTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  let (r401, r403, r200, rPreflight, spans, prom, depth) =
+    (
+      let _ = @http_server.HttpServer.mount router
+      let unauth = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/secret" (@map.empty ()) "")
+      let forbid = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/secret" (@map.fromList [("Authorization", "Bearer wrong")]) "")
+      let okResp = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/secret" (@map.fromList [("Authorization", "Bearer secret-123"), ("traceparent", inboundTp)]) "")
+      let optResp = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.OPTIONS "/secret" (@map.empty ()) "")
+      let mResp = @metrics.Metrics.renderPrometheus ()
+      (@http_server.responseWithHeader unauth "x-seen" "1", forbid, okResp, optResp, @otel.Tracer.exportedSpans (), mResp, @otel.Tracer.activeDepth ())
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http_server.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http_server.responseText s m
+          (bad, bad, bad, bad, @array.empty (), "", -1)
+  let _ = @test.assertEq (@http_server.responseStatus r401) 401
+  let _ = @test.assertEq (@http_server.responseStatus r403) 403
+  let _ = @test.assertEq (@http_server.responseStatus r200) 200
+  let _ = @test.assertEq (@http_server.responseBody r200) "top-secret"
+  let _ = @test.assertEq (@http_server.responseStatus rPreflight) 204
+  let _ = @test.assertEq (@http_server.headerGet (@http_server.responseHeaders rPreflight) "access-control-allow-origin") (@option.Some "https://app.test")
+  let _ = @test.assertEq depth 0
+  let _ = @test.assertEq (@array.len spans) 3
+  let okSpan = @array.get spans 2
+  let okCtx = @otel.spanContext okSpan
+  let @otel.SpanContext { traceId = okTid, spanId = _, traceFlags = _, traceState = _, isRemote = _ } = okCtx
+  let _ = @test.assertEq okTid "4bf92f3577b34da6a3ce929d0e0e4736"
+  let _ = @test.assertEq (@otel.spanParentId okSpan) (@option.Some "00f067aa0ba902b7")
+  let _ = @test.assertTrue (@str.contains prom "http_requests_total")
+  let _ = @test.assertTrue (@str.contains prom "http_request_duration_seconds")
+  @test.assertEq (@mutableArray.toArray traceLog) (@array.fromList ["outer:in", "outer:in", "outer:in", "inner:in", "inner:out", "outer:out"])
+
+test "Sans-IO HTTP/1.1 wire dispatchRaw and SSE stream round-trip" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  let router =
+    @http_server.routerPost (@http_server.routerEmpty ()) "/echo" (@http_server.HttpHandler (\req ->
+      @http_server.responseText 200 ("echo:" ++ @http_server.requestBody req)
+    ))
+  let wireReq = "POST /echo HTTP/1.1\r\nHost: local\r\nContent-Type: text/plain\r\n\r\nhello-wire"
+  let wireResp =
+    (
+      let _ = @http_server.HttpServer.mount router
+      @http_server.HttpServer.dispatchRaw wireReq
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = m } -> "ERR:" ++ m
+  let _ = @test.assertTrue (@str.startsWith wireResp "HTTP/1.1 200 OK\r\n")
+  let _ = @test.assertTrue (@str.contains wireResp "echo:hello-wire")
+  let evs = @array.fromList [
+    @http_server.SseEvent { id = @option.Some "1", event = @option.Some "msg", retryMs = @option.Some 1000, data = "line1\nline2" },
+    @http_server.sseData "done"
+  ]
+  let sseResp =
+    @http_server.sseStreamToResponse (@stream.fromArray evs)
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> @http_server.responseEmpty 500
+  let _ = @test.assertEq (@http_server.headerGet (@http_server.responseHeaders sseResp) "content-type") (@option.Some "text/event-stream; charset=utf-8")
+  let parsed = @stream.runCollect (@http_server.sseStreamFromResponse sseResp)
+  match parsed with
+    | @result.Err _ -> @test.assertTrue false
+    | @result.Ok arr ->
+      let _ = @test.assertEq (@array.len arr) 2
+      let e0 = @array.get arr 0
+      let e1 = @array.get arr 1
+      let @http_server.SseEvent { id = id0, event = ev0, retryMs = ret0, data = d0 } = e0
+      let @http_server.SseEvent { id = _, event = _, retryMs = _, data = d1 } = e1
+      let _ = @test.assertEq id0 (@option.Some "1")
+      let _ = @test.assertEq ev0 (@option.Some "msg")
+      let _ = @test.assertEq ret0 (@option.Some 1000)
+      let _ = @test.assertEq d0 "line1\nline2"
+      @test.assertEq d1 "done"
+
+test "withScopedServer closes cleanly on exit and fiber cancellation" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  let router = @http_server.routerGet (@http_server.routerEmpty ()) "/ping" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "pong"))
+  let (runningAfter, closedErr) =
+    (
+      let _ =
+        @http_server.withScopedServer router (\() ->
+          let r = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/ping" (@map.empty ()) "")
+          @http_server.responseBody r
+        )
+      let isRun = @http_server.HttpServer.isRunning ()
+      let gotClosed =
+        (
+          let _ = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/ping" (@map.empty ()) "")
+          false
+        )
+          |> catch
+            | @http_server.HttpServerError { kind = k, status = _, message = _ } ->
+              match k with
+                | @http_server.ServerClosed -> true
+                | _ -> false
+      (isRun, gotClosed)
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> (true, false)
+  let _ = @test.assertTrue (not runningAfter)
+  let _ = @test.assertTrue closedErr
+  let (timedOut, stillRunning) =
+    (
+      let t =
+        (
+          @clock.timeout 20 (\() ->
+            @http_server.withScopedServer router (\() ->
+              let _ = @clock.sleepMs 500
+              "never"))
+        )
+          |> catch | TimeoutError { message = _ } -> "timed-out"
+      (t, @http_server.HttpServer.isRunning ())
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ("err", true)
+  let _ = @test.assertEq timedOut "timed-out"
+  @test.assertTrue (not stillRunning)

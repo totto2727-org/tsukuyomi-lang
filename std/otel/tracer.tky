@@ -1,0 +1,421 @@
+-- OpenTelemetry Tracer capability, TimeSource DI capability, MemoryTracerLayer, NoopTracerLayer, and Scope-bound withSpan helpers
+
+pub capability TimeSource {
+  nowMs : Unit -> Int ! Never
+}
+
+pub layer LiveTimeSourceLayer : TimeSource with { Clock } = {
+  nowMs = \_ -> @clock.nowMs ()
+}
+
+fn deterministicNowMsImpl : Ref -> Int
+fn deterministicNowMsImpl tickRef =
+  @ref.inc tickRef
+
+pub scoped layer DeterministicTimeSourceLayer : TimeSource = {
+  acquire = @ref.new 1000,
+  release = \_ -> (),
+  make = \tickRef -> {
+    nowMs = \_ -> deterministicNowMsImpl tickRef
+  }
+}
+
+pub capability Tracer {
+  startSpan : String -> SpanKind -> @option.Option SpanContext -> Map String String -> SpanHandle ! Never,
+  currentContext : Unit -> @option.Option SpanContext ! Never,
+  activeDepth : Unit -> Int ! Never,
+  setAttribute : Int -> String -> String -> Unit ! [OtelError],
+  addEvent : Int -> String -> Map String String -> Unit ! [OtelError],
+  setStatus : Int -> SpanStatus -> Unit ! [OtelError],
+  endSpan : Int -> SpanStatus -> Unit ! [OtelError],
+  exportedSpans : Unit -> Array Span ! Never,
+  clearSpans : Unit -> Unit ! Never
+}
+
+record ActiveSpanState {
+  name : String,
+  kind : SpanKind,
+  context : SpanContext,
+  parentSpanId : @option.Option String,
+  startTimeMs : Int,
+  statusRef : Ref,
+  statusDescBox : MutableArray String,
+  attrs : MutableMap String String,
+  events : MutableArray SpanEvent,
+  endedRef : Ref
+}
+
+record TracerState {
+  mu : Semaphore,
+  activeStack : MutableArray Int,
+  spansById : MutableMap Int ActiveSpanState,
+  exported : MutableArray Span,
+  nextHandleId : Ref
+}
+
+fn statusCodeToInt : SpanStatusCode -> Int
+fn statusCodeToInt code =
+  match code with
+    | Unset -> 0
+    | StatusOk -> 1
+    | StatusError -> 2
+
+fn intToStatusCode : Int -> SpanStatusCode
+fn intToStatusCode code =
+  match code with
+    | 1 -> StatusOk
+    | 2 -> StatusError
+    | _ -> Unset
+
+fn readStatus : ActiveSpanState -> SpanStatus
+fn readStatus st =
+  let code = intToStatusCode (@ref.get st.statusRef)
+  let desc = if @mutableArray.len st.statusDescBox > 0 then @mutableArray.get st.statusDescBox 0 else ""
+  SpanStatus { code = code, description = desc }
+
+fn writeStatus : ActiveSpanState -> SpanStatus -> Unit
+fn writeStatus st status =
+  let _ = @ref.set st.statusRef (statusCodeToInt status.code)
+  if @mutableArray.len st.statusDescBox == 0 then
+    @mutableArray.push st.statusDescBox status.description
+  else
+    @mutableArray.set st.statusDescBox 0 status.description
+
+fn randomHexLoop : Int -> MutableBuffer -> Bool -> Bool ! Never with { @random.Random }
+fn randomHexLoop remaining buf sawNonZero =
+  if remaining <= 0 then
+    sawNonZero
+  else
+    let d = @random.Random.nextRange 0 16
+    let ch = if d < 10 then 48 + d else 97 + (d - 10)
+    let _ = @mutableBuffer.pushByte buf ch
+    randomHexLoop (remaining - 1) buf (sawNonZero || d != 0)
+
+fn mintNonZeroHex : Int -> String ! Never with { @random.Random }
+fn mintNonZeroHex len =
+  let buf = @mutableBuffer.new ()
+  let nonZero = randomHexLoop len buf false
+  let raw = @mutableBuffer.toString buf
+  if nonZero then
+    raw
+  else
+    @str.slice raw 0 (len - 1) ++ "1"
+
+fn copyMapToMutable : Map String String -> MutableMap String String
+fn copyMapToMutable m =
+  let out = @mutableMap.new ()
+  let ks = @map.keys m
+  let _ = copyMapKeysLoop m ks 0 (@list.len ks) out
+  out
+
+fn copyMapKeysLoop : Map String String -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn copyMapKeysLoop src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let v = @map.getOr src k ""
+    let _ = @mutableMap.set dst k v
+    copyMapKeysLoop src ks (i + 1) n dst
+
+fn removeHandleFromStack : MutableArray Int -> Int -> Unit
+fn removeHandleFromStack stack targetId =
+  let kept = @mutableArray.new ()
+  let _ = filterStackLoop stack 0 (@mutableArray.len stack) targetId kept
+  let _ = @mutableArray.clear stack
+  let _ = copyStackLoop kept 0 (@mutableArray.len kept) stack
+  @mutableArray.clear kept
+
+fn filterStackLoop : MutableArray Int -> Int -> Int -> Int -> MutableArray Int -> Unit
+fn filterStackLoop src i n targetId dst =
+  if i >= n then ()
+  else
+    let id = @mutableArray.get src i
+    let _ = if id != targetId then @mutableArray.push dst id else ()
+    filterStackLoop src (i + 1) n targetId dst
+
+fn copyStackLoop : MutableArray Int -> Int -> Int -> MutableArray Int -> Unit
+fn copyStackLoop src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    copyStackLoop src (i + 1) n dst
+
+fn lookupCurrentContextLocked : TracerState -> @option.Option SpanContext
+fn lookupCurrentContextLocked st =
+  let depth = @mutableArray.len st.activeStack
+  if depth == 0 then
+    @option.None
+  else
+    let topId = @mutableArray.get st.activeStack (depth - 1)
+    match @mutableMap.getOpt st.spansById topId with
+      | @option.None -> @option.None
+      | @option.Some sp ->
+        let ActiveSpanState { name = _, kind = _, context = spCtx, parentSpanId = _, startTimeMs = _, statusRef = _, statusDescBox = _, attrs = _, events = _, endedRef = _ } = sp
+        @option.Some spCtx
+
+fn startSpanImpl : TracerState -> String -> SpanKind -> @option.Option SpanContext -> Map String String -> SpanHandle ! Never with { @random.Random, TimeSource }
+fn startSpanImpl st name kind explicitParent attrs =
+  let newSpanId = mintNonZeroHex 16
+  let fallbackTraceId = mintNonZeroHex 32
+  let nowMs = TimeSource.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    let parentOpt =
+      match explicitParent with
+        | @option.Some p -> @option.Some p
+        | @option.None -> lookupCurrentContextLocked st
+    let (traceId, parentSpanId, traceFlags, traceState) =
+      match parentOpt with
+        | @option.Some p ->
+          let SpanContext { traceId = ptid, spanId = psid, traceFlags = pflags, traceState = pts, isRemote = _ } = p
+          (ptid, @option.Some psid, pflags, pts)
+        | @option.None ->
+          (fallbackTraceId, @option.None, 1, traceStateEmpty ())
+    let ctx = SpanContext {
+      traceId = traceId,
+      spanId = newSpanId,
+      traceFlags = traceFlags,
+      traceState = traceState,
+      isRemote = false
+    }
+    let handleId = @ref.inc st.nextHandleId
+    let active = ActiveSpanState {
+      name = name,
+      kind = kind,
+      context = ctx,
+      parentSpanId = parentSpanId,
+      startTimeMs = nowMs,
+      statusRef = @ref.new 0,
+      statusDescBox = @mutableArray.new (),
+      attrs = copyMapToMutable attrs,
+      events = @mutableArray.new (),
+      endedRef = @ref.new 0
+    }
+    let _ = @mutableMap.set st.spansById handleId active
+    let _ = @mutableArray.push st.activeStack handleId
+    SpanHandle { handleId = handleId, context = ctx, parentSpanId = parentSpanId }
+  )
+
+fn requireActiveSpanLocked : TracerState -> Int -> ActiveSpanState ! [OtelError]
+fn requireActiveSpanLocked st handleId =
+  match @mutableMap.getOpt st.spansById handleId with
+    | @option.None ->
+      raise (otelError SpanNotFound ("span handle not found: " ++ @int.toString handleId))
+    | @option.Some sp ->
+      let ActiveSpanState { name = _, kind = _, context = _, parentSpanId = _, startTimeMs = _, statusRef = _, statusDescBox = _, attrs = _, events = _, endedRef = spEndedRef } = sp
+      if @ref.get spEndedRef != 0 then
+        raise (otelError SpanAlreadyEnded ("span already ended: " ++ @int.toString handleId))
+      else
+        sp
+
+fn setAttributeImpl : TracerState -> Int -> String -> String -> Unit ! [OtelError]
+fn setAttributeImpl st handleId key val =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let sp = requireActiveSpanLocked st handleId
+    @mutableMap.set sp.attrs key val
+  )
+
+fn addEventImpl : TracerState -> Int -> String -> Map String String -> Unit ! [OtelError] with { TimeSource }
+fn addEventImpl st handleId name attrs =
+  let ts = TimeSource.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    let sp = requireActiveSpanLocked st handleId
+    @mutableArray.push sp.events (SpanEvent { name = name, timestampMs = ts, attributes = attrs })
+  )
+
+fn setStatusImpl : TracerState -> Int -> SpanStatus -> Unit ! [OtelError]
+fn setStatusImpl st handleId status =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let sp = requireActiveSpanLocked st handleId
+    writeStatus sp status
+  )
+
+fn endSpanImpl : TracerState -> Int -> SpanStatus -> Unit ! [OtelError] with { TimeSource }
+fn endSpanImpl st handleId endStatus =
+  let endMs = TimeSource.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    let sp = requireActiveSpanLocked st handleId
+    let _ = @ref.set sp.endedRef 1
+    let curCode = @ref.get sp.statusRef
+    let finalStatus =
+      if curCode == 0 then
+        let _ = writeStatus sp endStatus
+        endStatus
+      else
+        readStatus sp
+    let _ = removeHandleFromStack st.activeStack handleId
+    let finished = Span {
+      name = sp.name,
+      kind = sp.kind,
+      context = sp.context,
+      parentSpanId = sp.parentSpanId,
+      startTimeMs = sp.startTimeMs,
+      endTimeMs = @option.Some endMs,
+      status = finalStatus,
+      attributes = @mutableMap.toMap sp.attrs,
+      events = @mutableArray.toArray sp.events,
+      ended = true
+    }
+    @mutableArray.push st.exported finished
+  )
+
+fn releaseTracerState : TracerState -> Unit
+fn releaseTracerState st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @mutableArray.clear st.activeStack
+    let _ = @mutableMap.clear st.spansById
+    @mutableArray.clear st.exported
+  )
+
+fn currentContextImpl : TracerState -> @option.Option SpanContext
+fn currentContextImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> lookupCurrentContextLocked st)
+
+fn activeDepthImpl : TracerState -> Int
+fn activeDepthImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableArray.len st.activeStack)
+
+fn exportedSpansImpl : TracerState -> Array Span
+fn exportedSpansImpl st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableArray.toArray st.exported)
+
+fn clearSpansImpl : TracerState -> Unit
+fn clearSpansImpl st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @mutableArray.clear st.activeStack
+    let _ = @mutableMap.clear st.spansById
+    @mutableArray.clear st.exported
+  )
+
+pub scoped layer MemoryTracerLayer : Tracer with { @random.Random, TimeSource } = {
+  acquire = TracerState {
+    mu = @semaphore.make 1,
+    activeStack = @mutableArray.new (),
+    spansById = @mutableMap.new (),
+    exported = @mutableArray.new (),
+    nextHandleId = @ref.new 0
+  },
+  release = \st -> releaseTracerState st,
+  make = \st -> {
+    startSpan = \name kind parent attrs -> startSpanImpl st name kind parent attrs,
+    currentContext = \_ -> currentContextImpl st,
+    activeDepth = \_ -> activeDepthImpl st,
+    setAttribute = \hid k v -> setAttributeImpl st hid k v,
+    addEvent = \hid name attrs -> addEventImpl st hid name attrs,
+    setStatus = \hid status -> setStatusImpl st hid status,
+    endSpan = \hid status -> endSpanImpl st hid status,
+    exportedSpans = \_ -> exportedSpansImpl st,
+    clearSpans = \_ -> clearSpansImpl st
+  }
+}
+
+pub scoped layer NoopTracerLayer : Tracer = {
+  acquire = @ref.new 0,
+  release = \_ -> (),
+  make = \nextId -> {
+    startSpan = \_name _kind _parent _attrs ->
+      let id = @ref.inc nextId
+      let ctx = SpanContext {
+        traceId = "00000000000000000000000000000001",
+        spanId = "0000000000000001",
+        traceFlags = 0,
+        traceState = traceStateEmpty (),
+        isRemote = false
+      }
+      SpanHandle { handleId = id, context = ctx, parentSpanId = @option.None },
+    currentContext = \_ -> @option.None,
+    activeDepth = \_ -> 0,
+    setAttribute = \_ _ _ -> (),
+    addEvent = \_ _ _ -> (),
+    setStatus = \_ _ -> (),
+    endSpan = \_ _ -> (),
+    exportedSpans = \_ -> @array.empty (),
+    clearSpans = \_ -> ()
+  }
+}
+
+pub fn endSpanSafe : Int -> SpanStatus -> Unit ! Never with { Tracer }
+pub fn endSpanSafe handleId status =
+  Tracer.endSpan handleId status
+    |> catch
+      | OtelError { kind = _, message = _ } -> ()
+
+pub fn endSpanHandleSafe : SpanHandle -> SpanStatus -> Unit ! Never with { Tracer }
+pub fn endSpanHandleSafe spH status =
+  endSpanSafe spH.handleId status
+
+pub fn withSpanOptions :
+  String -> SpanKind -> @option.Option SpanContext -> Map String String ->
+  (SpanHandle -> a ! Never with { Tracer }) -> a ! Never with { Tracer }
+pub fn withSpanOptions name kind parent attrs body =
+  let completed = @ref.new 0
+  @scope.acquireRelease
+    (\() -> Tracer.startSpan name kind parent attrs)
+    (\spH ->
+      if @ref.get completed == 0 then
+        endSpanHandleSafe spH (statusError "cancelled")
+      else
+        endSpanHandleSafe spH (statusOk ()))
+    (\spH ->
+      let res = body spH
+      let _ = @ref.set completed 1
+      res)
+
+pub fn withSpan : String -> (SpanHandle -> a ! Never with { Tracer }) -> a ! Never with { Tracer }
+pub fn withSpan name body =
+  withSpanOptions name Internal @option.None (@map.empty ()) body
+
+pub fn withSpanResult :
+  String -> SpanKind -> @option.Option SpanContext -> Map String String ->
+  (SpanHandle -> @result.Result a String ! Never with { Tracer }) ->
+  @result.Result a String ! Never with { Tracer }
+pub fn withSpanResult name kind parent attrs body =
+  let completed = @ref.new 0
+  let errBox = @mutableArray.new ()
+  @scope.acquireRelease
+    (\() -> Tracer.startSpan name kind parent attrs)
+    (\spH ->
+      if @ref.get completed == 0 then
+        endSpanHandleSafe spH (statusError "cancelled")
+      else if @ref.get completed == 2 then
+        let msg = if @mutableArray.len errBox > 0 then @mutableArray.get errBox 0 else "error"
+        endSpanHandleSafe spH (statusError msg)
+      else
+        endSpanHandleSafe spH (statusOk ()))
+    (\spH ->
+      let res = body spH
+      match res with
+        | @result.Ok v ->
+          let _ = @ref.set completed 1
+          @result.Ok v
+        | @result.Err msg ->
+          let _ = @mutableArray.push errBox msg
+          let _ = @ref.set completed 2
+          @result.Err msg)
+
+pub fn withSpanRaising :
+  String -> SpanKind -> @option.Option SpanContext -> Map String String ->
+  (SpanHandle -> a ! [OtelError] with { Tracer }) -> a ! [OtelError] with { Tracer }
+pub fn withSpanRaising name kind parent attrs body =
+  let completed = @ref.new 0
+  let errBox = @mutableArray.new ()
+  @scope.acquireRelease
+    (\() -> Tracer.startSpan name kind parent attrs)
+    (\spH ->
+      if @ref.get completed == 0 then
+        endSpanHandleSafe spH (statusError "cancelled")
+      else if @ref.get completed == 2 then
+        let msg = if @mutableArray.len errBox > 0 then @mutableArray.get errBox 0 else "otel error"
+        endSpanHandleSafe spH (statusError msg)
+      else
+        endSpanHandleSafe spH (statusOk ()))
+    (\spH ->
+      (
+        let res = body spH
+        let _ = @ref.set completed 1
+        res
+      )
+        |> catch
+          | OtelError { kind = ek, message = em } ->
+            let _ = @mutableArray.push errBox em
+            let _ = @ref.set completed 2
+            raise (OtelError { kind = ek, message = em }))

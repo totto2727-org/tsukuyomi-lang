@@ -1,0 +1,334 @@
+-- Metric data types, validation rules, deterministic sorting, and Prometheus formatting helpers
+
+pub(all) type MetricKind =
+  | CounterKind
+  | GaugeKind
+  | HistogramKind
+  | SummaryKind
+  deriving (Schema)
+
+pub(all) record MetricKey {
+  name : String,
+  labels : Map String String
+} deriving (Schema)
+
+pub(all) record HistogramBucket {
+  leMillis : Int,
+  count : Int
+} deriving (Schema)
+
+pub(all) record HistogramSnapshot {
+  buckets : Array HistogramBucket,
+  sumMillis : Int,
+  count : Int
+} deriving (Schema)
+
+pub(all) record SummaryQuantile {
+  quantilePermille : Int,
+  valueMillis : Int
+} deriving (Schema)
+
+pub(all) record SummarySnapshot {
+  quantiles : Array SummaryQuantile,
+  sumMillis : Int,
+  count : Int
+} deriving (Schema)
+
+pub(all) type MetricSample =
+  | CounterSample Int
+  | GaugeSample Int
+  | HistogramSample HistogramSnapshot
+  | SummarySample SummarySnapshot
+  deriving (Schema)
+
+pub(all) record MetricEntry {
+  name : String,
+  help : String,
+  kind : MetricKind,
+  labels : Map String String,
+  sample : MetricSample
+} deriving (Schema)
+
+pub fn metricKindToPromType : MetricKind -> String
+pub fn metricKindToPromType kind =
+  match kind with
+    | CounterKind -> "counter"
+    | GaugeKind -> "gauge"
+    | HistogramKind -> "histogram"
+    | SummaryKind -> "summary"
+
+pub fn defaultLatencyBucketsMillis : Unit -> Array Int
+pub fn defaultLatencyBucketsMillis () =
+  @array.fromList [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000]
+
+pub fn defaultSummaryQuantiles : Unit -> Array Int
+pub fn defaultSummaryQuantiles () =
+  @array.fromList [500, 900, 950, 990]
+
+-- ---- Name & Label Validation ----
+
+fn isAlpha : Int -> Bool
+fn isAlpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn isDigit : Int -> Bool
+fn isDigit b = b >= 48 && b <= 57
+
+fn isMetricFirstByte : Int -> Bool
+fn isMetricFirstByte b = isAlpha b || b == 95 || b == 58
+
+fn isMetricRestByte : Int -> Bool
+fn isMetricRestByte b = isAlpha b || isDigit b || b == 95 || b == 58
+
+fn isLabelFirstByte : Int -> Bool
+fn isLabelFirstByte b = isAlpha b || b == 95
+
+fn isLabelRestByte : Int -> Bool
+fn isLabelRestByte b = isAlpha b || isDigit b || b == 95
+
+fn allBytesMatch : String -> Int -> Int -> (Int -> Bool) -> Bool
+fn allBytesMatch s i n pred =
+  if i >= n then true
+  else if pred (@str.byteAt s i) then allBytesMatch s (i + 1) n pred
+  else false
+
+pub fn isValidMetricName : String -> Bool
+pub fn isValidMetricName name =
+  let n = @str.len name
+  if n == 0 then false
+  else isMetricFirstByte (@str.byteAt name 0) && allBytesMatch name 1 n isMetricRestByte
+
+pub fn isValidLabelName : String -> Bool
+pub fn isValidLabelName name =
+  let n = @str.len name
+  if n == 0 then false
+  else if @str.startsWith name "__" then false
+  else isLabelFirstByte (@str.byteAt name 0) && allBytesMatch name 1 n isLabelRestByte
+
+fn validateLabelKeysLoop : List String -> Int -> Int -> Unit ! [MetricError]
+fn validateLabelKeysLoop ks i n =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    if not (isValidLabelName k) then
+      raise (metricError InvalidLabelName ("invalid label name: " ++ k))
+    else
+      validateLabelKeysLoop ks (i + 1) n
+
+pub fn validateLabels : Map String String -> Unit ! [MetricError]
+pub fn validateLabels labels =
+  let ks = @map.keys labels
+  validateLabelKeysLoop ks 0 (@list.len ks)
+
+fn validateMetricNameEffect : String -> Unit ! [MetricError]
+fn validateMetricNameEffect name =
+  if isValidMetricName name then ()
+  else raise (metricError InvalidMetricName ("invalid metric name: " ++ name))
+
+fn checkStrictlyAscending : Array Int -> Int -> Int -> Int -> Bool
+fn checkStrictlyAscending arr prev i n =
+  if i >= n then true
+  else
+    let cur = @array.get arr i
+    if cur <= prev then false
+    else checkStrictlyAscending arr cur (i + 1) n
+
+pub fn validateBuckets : Array Int -> Unit ! [MetricError]
+pub fn validateBuckets buckets =
+  let n = @array.len buckets
+  if n == 0 then
+    raise (metricError EmptyBuckets "histogram buckets must not be empty")
+  else if not (checkStrictlyAscending buckets (@array.get buckets 0) 1 n) then
+    raise (metricError UnsortedBuckets "histogram buckets must be strictly ascending")
+  else
+    ()
+
+fn checkQuantilesRange : Array Int -> Int -> Int -> Unit ! [MetricError]
+fn checkQuantilesRange qs i n =
+  if i >= n then ()
+  else
+    let q = @array.get qs i
+    if q < 0 || q > 1000 then
+      raise (metricError InvalidQuantile ("quantile permille must be in 0..1000, got " ++ @int.toString q))
+    else if i > 0 && q <= @array.get qs (i - 1) then
+      raise (metricError InvalidQuantile "summary quantiles must be strictly ascending")
+    else
+      checkQuantilesRange qs (i + 1) n
+
+pub fn validateQuantiles : Array Int -> Unit ! [MetricError]
+pub fn validateQuantiles qs =
+  let n = @array.len qs
+  if n == 0 then
+    raise (metricError InvalidQuantile "summary quantiles must not be empty")
+  else
+    checkQuantilesRange qs 0 n
+
+-- ---- Sorting Helpers ----
+
+fn compareStrBytes : String -> String -> Int -> Int -> Int -> Int
+fn compareStrBytes a b i la lb =
+  if i >= la && i >= lb then 0
+  else if i >= la then -1
+  else if i >= lb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else compareStrBytes a b (i + 1) la lb
+
+pub fn compareStrings : String -> String -> Int
+pub fn compareStrings a b =
+  compareStrBytes a b 0 (@str.len a) (@str.len b)
+
+fn shiftStrRight : MutableArray String -> String -> Int -> Int
+fn shiftStrRight arr key j =
+  if j >= 0 && compareStrings (@mutableArray.get arr j) key > 0 then
+    let _ = @mutableArray.set arr (j + 1) (@mutableArray.get arr j)
+    shiftStrRight arr key (j - 1)
+  else
+    j + 1
+
+fn insertionSortStrings : MutableArray String -> Int -> Int -> Unit
+fn insertionSortStrings arr i n =
+  if i >= n then ()
+  else
+    let key = @mutableArray.get arr i
+    let dst = shiftStrRight arr key (i - 1)
+    let _ = @mutableArray.set arr dst key
+    insertionSortStrings arr (i + 1) n
+
+pub fn sortedStrings : Array String -> Array String
+pub fn sortedStrings items =
+  let m = @mutableArray.new ()
+  let n = @array.len items
+  let _ = copyStrArrToMut items 0 n m
+  let _ = insertionSortStrings m 1 n
+  @mutableArray.toArray m
+
+fn copyStrArrToMut : Array String -> Int -> Int -> MutableArray String -> Unit
+fn copyStrArrToMut src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    copyStrArrToMut src (i + 1) n dst
+
+fn shiftIntRight : MutableArray Int -> Int -> Int -> Int
+fn shiftIntRight arr key j =
+  if j >= 0 && @mutableArray.get arr j > key then
+    let _ = @mutableArray.set arr (j + 1) (@mutableArray.get arr j)
+    shiftIntRight arr key (j - 1)
+  else
+    j + 1
+
+fn insertionSortInts : MutableArray Int -> Int -> Int -> Unit
+fn insertionSortInts arr i n =
+  if i >= n then ()
+  else
+    let key = @mutableArray.get arr i
+    let dst = shiftIntRight arr key (i - 1)
+    let _ = @mutableArray.set arr dst key
+    insertionSortInts arr (i + 1) n
+
+pub fn sortedInts : Array Int -> Array Int
+pub fn sortedInts items =
+  let m = @mutableArray.new ()
+  let n = @array.len items
+  let _ = copyIntArrToMut items 0 n m
+  let _ = insertionSortInts m 1 n
+  @mutableArray.toArray m
+
+fn copyIntArrToMut : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn copyIntArrToMut src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    copyIntArrToMut src (i + 1) n dst
+
+-- ---- Deterministic Number & Label Formatting ----
+
+fn trimTrailingZeros : String -> Int -> String
+fn trimTrailingZeros s endIdx =
+  if endIdx > 0 && @str.byteAt s (endIdx - 1) == 48 then
+    trimTrailingZeros s (endIdx - 1)
+  else
+    @str.slice s 0 endIdx
+
+fn pad3 : Int -> String
+fn pad3 frac =
+  if frac < 10 then "00" ++ @int.toString frac
+  else if frac < 100 then "0" ++ @int.toString frac
+  else @int.toString frac
+
+pub fn formatMillis : Int -> String
+pub fn formatMillis millis =
+  if millis == 0 then
+    "0"
+  else
+    let neg = millis < 0
+    let absVal = if neg then 0 - millis else millis
+    let whole = absVal / 1000
+    let frac = absVal % 1000
+    let sign = if neg then "-" else ""
+    if frac == 0 then
+      sign ++ @int.toString whole
+    else
+      let fracPadded = pad3 frac
+      let fracTrimmed = trimTrailingZeros fracPadded 3
+      sign ++ @int.toString whole ++ "." ++ fracTrimmed
+
+pub fn formatQuantile : Int -> String
+pub fn formatQuantile permille =
+  if permille <= 0 then "0"
+  else if permille >= 1000 then "1"
+  else
+    let fracPadded = pad3 permille
+    "0." ++ trimTrailingZeros fracPadded 3
+
+fn escapePromLoop : String -> Int -> Int -> Bool -> MutableBuffer -> String
+fn escapePromLoop s i n escapeQuote buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if escapeQuote && b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else @mutableBuffer.pushByte buf b
+    escapePromLoop s (i + 1) n escapeQuote buf
+
+pub fn escapePromHelp : String -> String
+pub fn escapePromHelp s =
+  escapePromLoop s 0 (@str.len s) false (@mutableBuffer.new ())
+
+pub fn escapePromLabelValue : String -> String
+pub fn escapePromLabelValue s =
+  escapePromLoop s 0 (@str.len s) true (@mutableBuffer.new ())
+
+fn sortedLabelKeys : Map String String -> Array String
+fn sortedLabelKeys labels =
+  sortedStrings (@array.fromList (@map.keys labels))
+
+fn formatLabelsPairsLoop : Map String String -> Array String -> Int -> Int -> MutableBuffer -> Unit
+fn formatLabelsPairsLoop labels ks i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let k = @array.get ks i
+    let v = @map.getOr labels k ""
+    let _ = @mutableBuffer.pushStr buf k
+    let _ = @mutableBuffer.pushStr buf "=\""
+    let _ = @mutableBuffer.pushStr buf (escapePromLabelValue v)
+    let _ = @mutableBuffer.pushByte buf 34
+    formatLabelsPairsLoop labels ks (i + 1) n buf
+
+pub fn canonicalLabelsKey : Map String String -> String
+pub fn canonicalLabelsKey labels =
+  let ks = sortedLabelKeys labels
+  let n = @array.len ks
+  if n == 0 then
+    ""
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = formatLabelsPairsLoop labels ks 0 n buf
+    @mutableBuffer.toString buf

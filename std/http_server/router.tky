@@ -1,0 +1,215 @@
+-- Typed HttpRouter with path parameter & wildcard matching, 404/405 Allow header, sub-router mounting, and /metrics handler
+
+pub(all) record HttpRoute {
+  method : HttpMethod,
+  pattern : String,
+  handler : HttpHandler
+}
+
+pub(all) record HttpRouter {
+  routes : Array HttpRoute,
+  middlewares : Array HttpMiddleware
+}
+
+pub fn routerEmpty : Unit -> HttpRouter
+pub fn routerEmpty () =
+  HttpRouter { routes = @array.empty (), middlewares = @array.empty () }
+
+pub fn routerRoute : HttpRouter -> HttpMethod -> String -> HttpHandler -> HttpRouter
+pub fn routerRoute router method pattern handler =
+  let normPattern = if @str.len pattern == 0 then "/" else pattern
+  HttpRouter {
+    routes = @array.push router.routes (HttpRoute { method = method, pattern = normPattern, handler = handler }),
+    middlewares = router.middlewares
+  }
+
+pub fn routerGet : HttpRouter -> String -> HttpHandler -> HttpRouter
+pub fn routerGet router pattern handler = routerRoute router GET pattern handler
+
+pub fn routerPost : HttpRouter -> String -> HttpHandler -> HttpRouter
+pub fn routerPost router pattern handler = routerRoute router POST pattern handler
+
+pub fn routerPut : HttpRouter -> String -> HttpHandler -> HttpRouter
+pub fn routerPut router pattern handler = routerRoute router PUT pattern handler
+
+pub fn routerPatch : HttpRouter -> String -> HttpHandler -> HttpRouter
+pub fn routerPatch router pattern handler = routerRoute router PATCH pattern handler
+
+pub fn routerDelete : HttpRouter -> String -> HttpHandler -> HttpRouter
+pub fn routerDelete router pattern handler = routerRoute router DELETE pattern handler
+
+pub fn routerUse : HttpRouter -> HttpMiddleware -> HttpRouter
+pub fn routerUse router mw =
+  HttpRouter {
+    routes = router.routes,
+    middlewares = @array.push router.middlewares mw
+  }
+
+fn joinPrefixAndPattern : String -> String -> String
+fn joinPrefixAndPattern prefix pattern =
+  let p = if @str.endsWith prefix "/" then @str.slice prefix 0 (@str.len prefix - 1) else prefix
+  let sub = if @str.startsWith pattern "/" then pattern else "/" ++ pattern
+  if @str.len p == 0 then sub
+  else if sub == "/" then p
+  else p ++ sub
+
+fn mountRoutesLoop : String -> Array HttpRoute -> Array HttpMiddleware -> Int -> Int -> MutableArray HttpRoute -> Array HttpRoute
+fn mountRoutesLoop prefix routes subMws i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let rt = @array.get routes i
+    let wrapped = composeMiddlewares subMws rt.handler
+    let fullPat = joinPrefixAndPattern prefix rt.pattern
+    let _ = @mutableArray.push out (HttpRoute { method = rt.method, pattern = fullPat, handler = wrapped })
+    mountRoutesLoop prefix routes subMws (i + 1) n out
+
+pub fn routerMount : HttpRouter -> String -> HttpRouter -> HttpRouter
+pub fn routerMount parent prefix sub =
+  let mounted = mountRoutesLoop prefix sub.routes sub.middlewares 0 (@array.len sub.routes) (@mutableArray.fromArray parent.routes)
+  HttpRouter { routes = mounted, middlewares = parent.middlewares }
+
+fn splitPathSegments : String -> Array String
+fn splitPathSegments path =
+  let trimmed =
+    if @str.startsWith path "/" then @str.slice path 1 (@str.len path) else path
+  let clean =
+    if @str.endsWith trimmed "/" && @str.len trimmed > 0 then
+      @str.slice trimmed 0 (@str.len trimmed - 1)
+    else
+      trimmed
+  if @str.len clean == 0 then
+    @array.empty ()
+  else
+    @array.fromList (@str.split clean "/")
+
+fn joinRemainingSegments : Array String -> Int -> Int -> MutableBuffer -> String
+fn joinRemainingSegments segs i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if @mutableBuffer.len buf > 0 then @mutableBuffer.pushByte buf 47 else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get segs i)
+    joinRemainingSegments segs (i + 1) n buf
+
+fn matchSegments : Array String -> Array String -> Int -> Int -> Int -> MutableMap String String -> @option.Option (Map String String)
+fn matchSegments patSegs reqSegs i pn rn params =
+  if i >= pn then
+    if i == rn then @option.Some (@mutableMap.toMap params)
+    else @option.None
+  else
+    let ps = @array.get patSegs i
+    if @str.startsWith ps "*" then
+      let name = @str.slice ps 1 (@str.len ps)
+      let tail = joinRemainingSegments reqSegs i rn (@mutableBuffer.new ())
+      let _ = if @str.len name > 0 then @mutableMap.set params name tail else ()
+      @option.Some (@mutableMap.toMap params)
+    else if i >= rn then
+      @option.None
+    else
+      let rs = @array.get reqSegs i
+      if @str.startsWith ps ":" then
+        let name = @str.slice ps 1 (@str.len ps)
+        let _ = @mutableMap.set params name rs
+        matchSegments patSegs reqSegs (i + 1) pn rn params
+      else if ps == rs then
+        matchSegments patSegs reqSegs (i + 1) pn rn params
+      else
+        @option.None
+
+fn matchPattern : String -> String -> @option.Option (Map String String)
+fn matchPattern pattern reqPath =
+  let patSegs = splitPathSegments pattern
+  let reqSegs = splitPathSegments reqPath
+  matchSegments patSegs reqSegs 0 (@array.len patSegs) (@array.len reqSegs) (@mutableMap.new ())
+
+fn methodsEq : HttpMethod -> HttpMethod -> Bool
+fn methodsEq a b =
+  methodToString a == methodToString b
+
+fn collectAllowedMethodsLoop : Array HttpRoute -> String -> Int -> Int -> MutableSet String -> Unit
+fn collectAllowedMethodsLoop routes reqPath i n out =
+  if i >= n then ()
+  else
+    let rt = @array.get routes i
+    let _ =
+      match matchPattern rt.pattern reqPath with
+        | @option.None -> ()
+        | @option.Some _ -> @mutableSet.add out (methodToString rt.method)
+    collectAllowedMethodsLoop routes reqPath (i + 1) n out
+
+fn canonicalAllowHeader : MutableSet String -> String
+fn canonicalAllowHeader allowed =
+  let order = @array.fromList ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+  let buf = @mutableBuffer.new ()
+  let _ = appendAllowedLoop order allowed 0 (@array.len order) buf
+  @mutableBuffer.toString buf
+
+fn appendAllowedLoop : Array String -> MutableSet String -> Int -> Int -> MutableBuffer -> Unit
+fn appendAllowedLoop order allowed i n buf =
+  if i >= n then ()
+  else
+    let m = @array.get order i
+    let _ =
+      if @mutableSet.has allowed m then
+        let _ = if @mutableBuffer.len buf > 0 then @mutableBuffer.pushStr buf ", " else ()
+        @mutableBuffer.pushStr buf m
+      else ()
+    appendAllowedLoop order allowed (i + 1) n buf
+
+fn findMatchingRoute : Array HttpRoute -> HttpMethod -> String -> Int -> Int -> @option.Option (HttpRoute, Map String String)
+fn findMatchingRoute routes method reqPath i n =
+  if i >= n then @option.None
+  else
+    let rt = @array.get routes i
+    if methodsEq rt.method method then
+      match matchPattern rt.pattern reqPath with
+        | @option.Some params -> @option.Some (rt, params)
+        | @option.None -> findMatchingRoute routes method reqPath (i + 1) n
+    else
+      findMatchingRoute routes method reqPath (i + 1) n
+
+fn dispatchRouterRequest : HttpRouter -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchRouterRequest router req =
+  match findMatchingRoute router.routes req.method req.path 0 (@array.len router.routes) with
+    | @option.Some pair ->
+      let (rt, params) = pair
+      runHandler rt.handler (withPathParams req params)
+    | @option.None ->
+      let allowed = @mutableSet.new ()
+      let _ = collectAllowedMethodsLoop router.routes req.path 0 (@array.len router.routes) allowed
+      if @mutableSet.len allowed > 0 then
+        let allowStr = canonicalAllowHeader allowed
+        let isOptions =
+          match req.method with
+            | OPTIONS -> true
+            | _ -> false
+        if isOptions then
+          responseWithHeader (responseEmpty 204) "allow" allowStr
+        else
+          let info = HttpServerErrorInfo {
+            kind = MethodNotAllowed,
+            status = 405,
+            message = "method " ++ methodToString req.method ++ " not allowed on " ++ req.path ++ " (allow: " ++ allowStr ++ ")"
+          }
+          responseWithHeader (responseSchemaJson 405 HttpServerErrorInfo.schema info) "allow" allowStr
+      else
+        raise (httpError NotFound ("route not found: " ++ methodToString req.method ++ " " ++ req.path))
+
+pub fn routerToHandler : HttpRouter -> HttpHandler
+pub fn routerToHandler router =
+  let coreHandler = HttpHandler (\req -> dispatchRouterRequest router req)
+  composeMiddlewares router.middlewares coreHandler
+
+pub fn routerServe : HttpRouter -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+pub fn routerServe router req =
+  runHandler (routerToHandler router) req
+
+pub fn prometheusMetricsHandler : Unit -> HttpHandler
+pub fn prometheusMetricsHandler () =
+  HttpHandler (\_req ->
+    let body = @metrics.Metrics.renderPrometheus ()
+    HttpResponse {
+      status = 200,
+      headers = @map.fromList [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+      body = body
+    }
+  )

@@ -1,0 +1,209 @@
+-- Blackbox tests for std/otel (@otel)
+
+test "W3C traceparent parse, format, and validation vectors" =
+  let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  let _ =
+    match @otel.parseTraceParent raw with
+      | @result.Err _ -> @test.assertTrue false
+      | @result.Ok ctx ->
+        let @otel.SpanContext { traceId = tid, spanId = sid, traceFlags = tf, traceState = _, isRemote = rem } = ctx
+        let _ = @test.assertEq tid "4bf92f3577b34da6a3ce929d0e0e4736"
+        let _ = @test.assertEq sid "00f067aa0ba902b7"
+        let _ = @test.assertEq tf 1
+        let _ = @test.assertTrue (@otel.isSampled ctx)
+        let _ = @test.assertTrue rem
+        let _ = @test.assertEq (@otel.formatTraceParent ctx) raw
+        let unsampled = @otel.withSampled ctx false
+        let _ = @test.assertTrue (not (@otel.isSampled unsampled))
+        @test.assertEq (@otel.formatTraceParent unsampled) "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+  -- Future version with trailing extension allowed
+  let futureOk =
+    match @otel.parseTraceParent "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00-ext" with
+      | @result.Ok _ -> true
+      | @result.Err _ -> false
+  let _ = @test.assertTrue futureOk
+  -- Reject uppercase, version ff, all-zero trace/span IDs, bad length, bad delimiters
+  let rejects = @array.fromList [
+    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x",
+    "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "00-short"
+  ]
+  let _ = @array.fold (\_ bad ->
+    match @otel.parseTraceParent bad with
+      | @result.Err _ -> ()
+      | @result.Ok _ -> @test.assertTrue false
+  ) () rejects
+  ()
+
+test "W3C tracestate parse, mutate, format, and header propagation" =
+  let tsRaw = "rojo=00f067aa0ba902b7, congo=t61rcWkgMzE , tenant@sys=ok"
+  let _ =
+    match @otel.parseTraceState tsRaw with
+      | @result.Err _ -> @test.assertTrue false
+      | @result.Ok ts ->
+        let _ = @test.assertEq (@otel.traceStateGet ts "rojo") (@option.Some "00f067aa0ba902b7")
+        let _ = @test.assertEq (@otel.traceStateGet ts "congo") (@option.Some "t61rcWkgMzE")
+        let _ = @test.assertEq (@otel.traceStateGet ts "tenant@sys") (@option.Some "ok")
+        let moved = @otel.traceStateSet ts "congo" "newval"
+        let e0 = @array.get moved.entries 0
+        let @otel.TraceStateEntry { key = k0, value = v0 } = e0
+        let _ = @test.assertEq k0 "congo"
+        let _ = @test.assertEq v0 "newval"
+        let deleted = @otel.traceStateDelete moved "rojo"
+        let _ = @test.assertEq (@otel.traceStateGet deleted "rojo") @option.None
+        @test.assertEq (@otel.formatTraceState deleted) "congo=newval,tenant@sys=ok"
+  let badDup =
+    match @otel.parseTraceState "a=1,a=2" with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let badValTrailingSp = not (@otel.isValidTraceStateValue "bad ")
+  let badEq =
+    match @otel.parseTraceState "a=b=c" with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let badKey =
+    match @otel.parseTraceState "BadKey=1" with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let _ = @test.assertTrue badDup
+  let _ = @test.assertTrue badValTrailingSp
+  let _ = @test.assertTrue badEq
+  let _ = @test.assertTrue badKey
+  let hdrs = @map.fromList [
+    ("TRACEPARENT", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+    ("TraceState", "rojo=abc")
+  ]
+  match @otel.extractContext hdrs with
+    | @option.None -> @test.assertTrue false
+    | @option.Some ctx ->
+      let out = @otel.injectContext ctx (@map.empty ())
+      let _ = @test.assertEq (@map.getOr out "traceparent" "") "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      @test.assertEq (@map.getOr out "tracestate" "") "rojo=abc"
+
+test "MemoryTracerLayer nested spans, attributes, events, and out-of-order end" =
+  let tracerLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+  let (spans, depthAfter, dupErr, missingErr) =
+    (
+      let _ =
+        @otel.withSpan "root" (\rootH ->
+          let rootId = @otel.spanHandleId rootH
+          let rootCtx = @otel.spanHandleContext rootH
+          let @otel.SpanContext { traceId = rtid, spanId = rsid, traceFlags = _, traceState = _, isRemote = _ } = rootCtx
+          let _ =
+            @otel.Tracer.setAttribute rootId "service" "api"
+              |> catch | @otel.OtelError { kind = _, message = _ } -> ()
+          let _ =
+            @otel.Tracer.addEvent rootId "start" (@map.fromList [("step", "1")])
+              |> catch | @otel.OtelError { kind = _, message = _ } -> ()
+          let _ =
+            @otel.withSpan "child" (\childH ->
+              let childCtx = @otel.spanHandleContext childH
+              let @otel.SpanContext { traceId = ctid, spanId = _, traceFlags = _, traceState = _, isRemote = _ } = childCtx
+              let _ = @test.assertEq ctid rtid
+              let _ = @test.assertEq (@otel.spanHandleParentId childH) (@option.Some rsid)
+              let _ = @test.assertEq (@otel.Tracer.activeDepth ()) 2
+              ()
+            )
+          @test.assertEq (@otel.Tracer.activeDepth ()) 1
+        )
+      let h1 = @otel.Tracer.startSpan "ooo-1" @otel.Server @option.None (@map.empty ())
+      let h2 = @otel.Tracer.startSpan "ooo-2" @otel.Client @option.None (@map.empty ())
+      let _ =
+        @otel.Tracer.endSpan h1.handleId (@otel.statusOk ())
+          |> catch | @otel.OtelError { kind = _, message = _ } -> ()
+      let gotDup =
+        (
+          let _ = @otel.Tracer.endSpan h1.handleId (@otel.statusOk ())
+          false
+        )
+          |> catch
+            | @otel.OtelError { kind = k, message = _ } ->
+              match k with
+                | @otel.SpanAlreadyEnded -> true
+                | _ -> false
+      let _ =
+        @otel.Tracer.endSpan h2.handleId (@otel.statusOk ())
+          |> catch | @otel.OtelError { kind = _, message = _ } -> ()
+      let gotMissing =
+        (
+          let _ = @otel.Tracer.endSpan 9999 (@otel.statusOk ())
+          false
+        )
+          |> catch
+            | @otel.OtelError { kind = k, message = _ } ->
+              match k with
+                | @otel.SpanNotFound -> true
+                | _ -> false
+      (@otel.Tracer.exportedSpans (), @otel.Tracer.activeDepth (), gotDup, gotMissing)
+    )
+      |> Effect.provide tracerLayer
+  let _ = @test.assertEq depthAfter 0
+  let _ = @test.assertTrue dupErr
+  let _ = @test.assertTrue missingErr
+  let _ = @test.assertEq (@array.len spans) 4
+  let childSp = @array.get spans 0
+  let rootSp = @array.get spans 1
+  let _ = @test.assertEq (@otel.spanName childSp) "child"
+  let _ = @test.assertEq (@otel.spanName rootSp) "root"
+  let _ = @test.assertTrue (@otel.spanEnded rootSp)
+  let _ = @test.assertEq (@map.getOr (@otel.spanAttributes rootSp) "service" "") "api"
+  let _ = @test.assertEq (@array.len (@otel.spanEvents rootSp)) 1
+  let rootSt = @otel.spanStatus rootSp
+  @test.assertEq (@otel.spanStatusCodeToString (@otel.spanStatusCode rootSt)) "OK"
+
+test "withSpan closes with StatusError on Err, raise, and fiber cancellation" =
+  let tracerLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+  let (spans, depthEnd) =
+    (
+      let r1 =
+        @otel.withSpanResult "res-fail" @otel.Internal @option.None (@map.empty ()) (\_ ->
+          @result.Err "db down")
+      let _ =
+        match r1 with
+          | @result.Err msg -> @test.assertEq msg "db down"
+          | @result.Ok _ -> @test.assertTrue false
+      let raised =
+        (
+          let _ =
+            @otel.withSpanRaising "raise-fail" @otel.Internal @option.None (@map.empty ()) (\_ ->
+              raise (@otel.otelError @otel.ExportFailed "sink down"))
+          false
+        )
+          |> catch | @otel.OtelError { kind = _, message = _ } -> true
+      let _ = @test.assertTrue raised
+      let timedOut =
+        (
+          @clock.timeout 20 (\() ->
+            @otel.withSpan "cancel-me" (\_ ->
+              let _ = @clock.sleepMs 500
+              "never"))
+        )
+          |> catch | TimeoutError { message = _ } -> "timed-out"
+      let _ = @test.assertEq timedOut "timed-out"
+      (@otel.Tracer.exportedSpans (), @otel.Tracer.activeDepth ())
+    )
+      |> Effect.provide tracerLayer
+  let _ = @test.assertEq depthEnd 0
+  let _ = @test.assertEq (@array.len spans) 3
+  let s0 = @array.get spans 0
+  let s1 = @array.get spans 1
+  let s2 = @array.get spans 2
+  let st0 = @otel.spanStatus s0
+  let st1 = @otel.spanStatus s1
+  let st2 = @otel.spanStatus s2
+  let _ = @test.assertEq (@otel.spanStatusDesc st0) "db down"
+  let _ = @test.assertEq (@otel.spanStatusCodeToString (@otel.spanStatusCode st0)) "ERROR"
+  let _ = @test.assertEq (@otel.spanStatusDesc st1) "sink down"
+  let _ = @test.assertEq (@otel.spanStatusCodeToString (@otel.spanStatusCode st1)) "ERROR"
+  let _ = @test.assertEq (@otel.spanStatusDesc st2) "cancelled"
+  @test.assertEq (@otel.spanStatusCodeToString (@otel.spanStatusCode st2)) "ERROR"
