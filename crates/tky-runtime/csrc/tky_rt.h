@@ -126,7 +126,7 @@ typedef struct {
     TkyVal value;
 } TkyOutcome;
 
-#define TKY_MAX_CAPS 64
+#define TKY_MAX_CAPS 256
 
 typedef struct {
     TkyVal caps[TKY_MAX_CAPS];

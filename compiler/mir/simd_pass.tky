@@ -1,0 +1,252 @@
+-- MIR SIMD & Safepoint Strip-Mining Hook (Item 280)
+-- Shares the `compiler/mir` package namespace. Fails closed via `@simd_opt.VecSkip`.
+
+pub fn analyzeLoopForSimd : @simd_opt.CountedLoop -> Int -> @simd_opt.AutoVecResult
+pub fn analyzeLoopForSimd loop requestedChunk =
+  let sm = @simd_opt.stripMineLoop loop requestedChunk
+  @simd_opt.autoVectorize sm
+
+fn maxInt : Int -> Int -> Int
+fn maxInt a b = if a > b then a else b
+
+fn maxSimdRegStmts : List MirStmt -> Int -> Int -> Int -> Int
+fn maxSimdRegStmts stmts i n curMax =
+  if i >= n then curMax
+  else
+    let nextMax =
+      match @list.get stmts i with
+        | MSimdSplat dst _ _ -> maxInt curMax dst
+        | MSimdUnary dst _ _ src -> maxInt curMax (maxInt dst src)
+        | MSimdBinary dst _ _ lhs rhs -> maxInt curMax (maxInt dst (maxInt lhs rhs))
+        | MSimdLoad dst _ _ _ _ _ -> maxInt curMax dst
+        | MSimdStore _ _ _ _ src _ -> maxInt curMax src
+        | MSimdExtractLane _ _ vec _ -> maxInt curMax vec
+        | MSimdReduce _ _ _ lhs rhs ->
+          let m1 = maxInt curMax lhs
+          if rhs >= 0 then maxInt m1 rhs else m1
+        | MStripMinedLoop _ _ _ _ _ body -> maxSimdRegStmts body 0 (@list.len body) curMax
+        | MWithLayerEnv _ _ _ body -> maxSimdRegStmts body 0 (@list.len body) curMax
+        | MIf _ tb eb _ _ _ ->
+          let m1 = maxSimdRegStmts tb 0 (@list.len tb) curMax
+          maxSimdRegStmts eb 0 (@list.len eb) m1
+        | MCatch tb _ _ arms _ ->
+          let m1 = maxSimdRegStmts tb 0 (@list.len tb) curMax
+          maxSimdRegCatchArms arms 0 (@list.len arms) m1
+        | MMatch _ arms _ ->
+          maxSimdRegMatchArms arms 0 (@list.len arms) curMax
+        | _ -> curMax
+    maxSimdRegStmts stmts (i + 1) n nextMax
+
+fn maxSimdRegCatchArms : List MirCatchArm -> Int -> Int -> Int -> Int
+fn maxSimdRegCatchArms arms i n curMax =
+  if i >= n then curMax
+  else
+    let b = (@list.get arms i).body
+    let m1 = maxSimdRegStmts b 0 (@list.len b) curMax
+    maxSimdRegCatchArms arms (i + 1) n m1
+
+fn maxSimdRegMatchArms : List MirMatchArm -> Int -> Int -> Int -> Int
+fn maxSimdRegMatchArms arms i n curMax =
+  if i >= n then curMax
+  else
+    let b = (@list.get arms i).body
+    let m1 = maxSimdRegStmts b 0 (@list.len b) curMax
+    maxSimdRegMatchArms arms (i + 1) n m1
+
+pub fn fnSimdLocalsCount : List MirStmt -> Int
+pub fn fnSimdLocalsCount stmts =
+  let m = maxSimdRegStmts stmts 0 (@list.len stmts) (-1)
+  if m < 0 then 0 else m + 1
+
+fn anyFnHasSimd : List MirFn -> Int -> Int -> Bool
+fn anyFnHasSimd fns i n =
+  if i >= n then false
+  else if fnSimdLocalsCount (@list.get fns i).body > 0 then true
+  else anyFnHasSimd fns (i + 1) n
+
+fn anyClosureHasSimd : List MirClosureFn -> Int -> Int -> Bool
+fn anyClosureHasSimd cs i n =
+  if i >= n then false
+  else if fnSimdLocalsCount (@list.get cs i).body > 0 then true
+  else anyClosureHasSimd cs (i + 1) n
+
+pub fn progHasSimd : MirProgram -> Bool
+pub fn progHasSimd prog =
+  anyFnHasSimd prog.functions 0 (@list.len prog.functions)
+    || anyClosureHasSimd prog.closures 0 (@list.len prog.closures)
+
+fn stripMineBlockHasUnsafeCall : List MirStmt -> Int -> Int -> Bool
+fn stripMineBlockHasUnsafeCall stmts i n =
+  if i >= n then false
+  else
+    let unsafe =
+      match @list.get stmts i with
+        | MCallDirect _ _ _ _ -> true
+        | MCallClosure _ _ _ _ -> true
+        | MCallForeign _ _ _ _ -> true
+        | MCallForeignTs _ _ _ _ _ -> true
+        | MCallForeignSwift _ _ _ _ _ -> true
+        | MCallForeignKotlin _ _ _ _ _ -> true
+        | MRaise _ -> true
+        | MWithLayerEnv _ _ _ body -> stripMineBlockHasUnsafeCall body 0 (@list.len body)
+        | MIf _ tb eb _ _ _ ->
+          stripMineBlockHasUnsafeCall tb 0 (@list.len tb) || stripMineBlockHasUnsafeCall eb 0 (@list.len eb)
+        | MCatch tb _ _ arms _ ->
+          stripMineBlockHasUnsafeCall tb 0 (@list.len tb) || stripMineCatchHasUnsafe arms 0 (@list.len arms)
+        | MMatch _ arms _ -> stripMineMatchHasUnsafe arms 0 (@list.len arms)
+        | _ -> false
+    if unsafe then true else stripMineBlockHasUnsafeCall stmts (i + 1) n
+
+fn stripMineCatchHasUnsafe : List MirCatchArm -> Int -> Int -> Bool
+fn stripMineCatchHasUnsafe arms i n =
+  if i >= n then false
+  else
+    let b = (@list.get arms i).body
+    if stripMineBlockHasUnsafeCall b 0 (@list.len b) then true
+    else stripMineCatchHasUnsafe arms (i + 1) n
+
+fn stripMineMatchHasUnsafe : List MirMatchArm -> Int -> Int -> Bool
+fn stripMineMatchHasUnsafe arms i n =
+  if i >= n then false
+  else
+    let b = (@list.get arms i).body
+    if stripMineBlockHasUnsafeCall b 0 (@list.len b) then true
+    else stripMineMatchHasUnsafe arms (i + 1) n
+
+fn dropInnerSafepoints : List MirStmt -> Int -> Int -> MutableArray MirStmt -> List MirStmt
+fn dropInnerSafepoints stmts i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let s = @list.get stmts i
+    let _ =
+      match s with
+        | MSafepoint -> ()
+        | _ -> @mutableArray.push out s
+    dropInnerSafepoints stmts (i + 1) n out
+
+fn optimizeSimdStmts : List MirStmt -> Int -> Int -> MutableArray MirStmt -> List MirStmt
+fn optimizeSimdStmts stmts i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let s = @list.get stmts i
+    let nextS =
+      match s with
+        | MStripMinedLoop idxL startL endL step reqChunk body ->
+          let hasUnsafe = stripMineBlockHasUnsafeCall body 0 (@list.len body)
+          let dummyBuf = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 1, isAligned64 = true, byteOffset = 0 }
+          let loopDesc = @simd_opt.CountedLoop {
+            loopId = idxL,
+            elemTy = @simd_opt.VI64x2,
+            startIdx = 0,
+            endIdx = 0,
+            step = step,
+            hasInnerSafepoint = false,
+            hasSideEffects = hasUnsafe,
+            op = @simd_opt.SLFill 0,
+            inputs = [dummyBuf],
+            hasOutput = false,
+            output = dummyBuf
+          }
+          match analyzeLoopForSimd loopDesc reqChunk with
+            | @simd_opt.VecOk plan ->
+              let cleanBody = dropInnerSafepoints body 0 (@list.len body) (@mutableArray.new ())
+              MStripMinedLoop idxL startL endL step plan.stripMined.chunkElems cleanBody
+            | @simd_opt.VecSkip _ ->
+              -- Fail closed: preserve original loop body unchanged.
+              s
+        | MWithLayerEnv ename penv layL body ->
+          MWithLayerEnv ename penv layL (optimizeSimdStmts body 0 (@list.len body) (@mutableArray.new ()))
+        | MIf c tb eb dst tv ev ->
+          let tb2 = optimizeSimdStmts tb 0 (@list.len tb) (@mutableArray.new ())
+          let eb2 = optimizeSimdStmts eb 0 (@list.len eb) (@mutableArray.new ())
+          MIf c tb2 eb2 dst tv ev
+        | MCatch tb tv errL arms dst ->
+          let tb2 = optimizeSimdStmts tb 0 (@list.len tb) (@mutableArray.new ())
+          let arms2 = optimizeSimdCatchArms arms 0 (@list.len arms) (@mutableArray.new ())
+          MCatch tb2 tv errL arms2 dst
+        | MMatch scr arms dst ->
+          let arms2 = optimizeSimdMatchArms arms 0 (@list.len arms) (@mutableArray.new ())
+          MMatch scr arms2 dst
+        | _ -> s
+    let _ = @mutableArray.push out nextS
+    optimizeSimdStmts stmts (i + 1) n out
+
+fn optimizeSimdCatchArms : List MirCatchArm -> Int -> Int -> MutableArray MirCatchArm -> List MirCatchArm
+fn optimizeSimdCatchArms arms i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let a = @list.get arms i
+    let b2 = optimizeSimdStmts a.body 0 (@list.len a.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (MirCatchArm {
+      hasTag = a.hasTag,
+      errorTag = a.errorTag,
+      hasErrBind = a.hasErrBind,
+      errBind = a.errBind,
+      fieldBinds = a.fieldBinds,
+      body = b2,
+      resultVal = a.resultVal
+    })
+    optimizeSimdCatchArms arms (i + 1) n out
+
+fn optimizeSimdMatchArms : List MirMatchArm -> Int -> Int -> MutableArray MirMatchArm -> List MirMatchArm
+fn optimizeSimdMatchArms arms i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let a = @list.get arms i
+    let b2 = optimizeSimdStmts a.body 0 (@list.len a.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = a.cond,
+      binds = a.binds,
+      body = b2,
+      resultVal = a.resultVal
+    })
+    optimizeSimdMatchArms arms (i + 1) n out
+
+fn optimizeSimdFns : List MirFn -> Int -> Int -> MutableArray MirFn -> List MirFn
+fn optimizeSimdFns fns i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let f = @list.get fns i
+    let b2 = optimizeSimdStmts f.body 0 (@list.len f.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (MirFn {
+      symbol = f.symbol,
+      paramCount = f.paramCount,
+      localsCount = f.localsCount,
+      body = b2,
+      retLocal = f.retLocal
+    })
+    optimizeSimdFns fns (i + 1) n out
+
+fn optimizeSimdClosures : List MirClosureFn -> Int -> Int -> MutableArray MirClosureFn -> List MirClosureFn
+fn optimizeSimdClosures cs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let c = @list.get cs i
+    let b2 = optimizeSimdStmts c.body 0 (@list.len c.body) (@mutableArray.new ())
+    let _ = @mutableArray.push out (MirClosureFn {
+      symbol = c.symbol,
+      captureCount = c.captureCount,
+      paramCount = c.paramCount,
+      localsCount = c.localsCount,
+      body = b2,
+      retLocal = c.retLocal
+    })
+    optimizeSimdClosures cs (i + 1) n out
+
+pub fn optimizeSimdMir : MirProgram -> MirProgram
+pub fn optimizeSimdMir prog =
+  if not (progHasSimd prog) then prog
+  else
+    MirProgram {
+      moduleName = prog.moduleName,
+      functions = optimizeSimdFns prog.functions 0 (@list.len prog.functions) (@mutableArray.new ()),
+      closures = optimizeSimdClosures prog.closures 0 (@list.len prog.closures) (@mutableArray.new ()),
+      foreignDecls = prog.foreignDecls,
+      tsForeignDecls = prog.tsForeignDecls,
+      swiftForeignDecls = prog.swiftForeignDecls,
+      kotlinForeignDecls = prog.kotlinForeignDecls,
+      exports = prog.exports,
+      cSources = prog.cSources,
+      nativeLibs = prog.nativeLibs,
+      entryFn = prog.entryFn
+    }
