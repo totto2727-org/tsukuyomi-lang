@@ -1,0 +1,995 @@
+-- Canonical ABI layout calculator, self-contained Core Wasm 1.0 MVP builder,
+-- Perceus-RC tracked cabi_realloc/cabi_post_* runtime helpers, showcase Component
+-- binary builder, and test-only wasm-tools / wasmtime verification runners.
+
+-- ---- Canonical ABI Layout Calculator ----
+
+pub(all) record CabiLayout {
+  size : Int,
+  align : Int,
+  flatCount : Int,
+  needsRetPtr : Bool
+}
+
+pub(all) record CabiFieldOffset {
+  name : String,
+  offset : Int,
+  size : Int,
+  align : Int
+}
+
+pub(all) record CabiVariantLayout {
+  discSize : Int,
+  payloadOffset : Int,
+  totalSize : Int,
+  align : Int
+}
+
+pub fn cabiAlignTo : Int -> Int -> Int
+pub fn cabiAlignTo off align =
+  if align <= 1 then off
+  else
+    let rem = off % align
+    if rem == 0 then off else off + (align - rem)
+
+fn cabiMax : Int -> Int -> Int
+fn cabiMax a b = if a > b then a else b
+
+pub fn cabiLayoutPrimitive : CmValTy -> CabiLayout
+pub fn cabiLayoutPrimitive ty =
+  match ty with
+    | CmBool -> CabiLayout { size = 1, align = 1, flatCount = 1, needsRetPtr = false }
+    | CmS8 -> CabiLayout { size = 1, align = 1, flatCount = 1, needsRetPtr = false }
+    | CmU8 -> CabiLayout { size = 1, align = 1, flatCount = 1, needsRetPtr = false }
+    | CmS16 -> CabiLayout { size = 2, align = 2, flatCount = 1, needsRetPtr = false }
+    | CmU16 -> CabiLayout { size = 2, align = 2, flatCount = 1, needsRetPtr = false }
+    | CmS32 -> CabiLayout { size = 4, align = 4, flatCount = 1, needsRetPtr = false }
+    | CmU32 -> CabiLayout { size = 4, align = 4, flatCount = 1, needsRetPtr = false }
+    | CmS64 -> CabiLayout { size = 8, align = 8, flatCount = 1, needsRetPtr = false }
+    | CmU64 -> CabiLayout { size = 8, align = 8, flatCount = 1, needsRetPtr = false }
+    | CmF32 -> CabiLayout { size = 4, align = 4, flatCount = 1, needsRetPtr = false }
+    | CmF64 -> CabiLayout { size = 8, align = 8, flatCount = 1, needsRetPtr = false }
+    | CmChar -> CabiLayout { size = 4, align = 4, flatCount = 1, needsRetPtr = false }
+    | CmString -> CabiLayout { size = 8, align = 4, flatCount = 2, needsRetPtr = true }
+    | CmTypeIdx _ -> CabiLayout { size = 8, align = 4, flatCount = 1, needsRetPtr = true }
+
+pub fn cabiLayoutRecord : Array (String, CabiLayout) -> (Array CabiFieldOffset, CabiLayout)
+pub fn cabiLayoutRecord fields =
+  let out = @mutableArray.new ()
+  let cursor = @ref.new 0
+  let maxAlign = @ref.new 1
+  let flatTotal = @ref.new 0
+  let _ = cabiLayoutRecLoop fields 0 (@array.len fields) cursor maxAlign flatTotal out
+  let al = @ref.get maxAlign
+  let sz = cabiAlignTo (@ref.get cursor) al
+  let fc = @ref.get flatTotal
+  (@mutableArray.toArray out, CabiLayout { size = sz, align = al, flatCount = fc, needsRetPtr = fc > 1 })
+
+fn cabiLayoutRecLoop : Array (String, CabiLayout) -> Int -> Int -> Ref -> Ref -> Ref -> MutableArray CabiFieldOffset -> Unit
+fn cabiLayoutRecLoop fields i n cursor maxAlign flatTotal out =
+  if i >= n then ()
+  else
+    let (nm, lay) = @array.get fields i
+    let off = cabiAlignTo (@ref.get cursor) lay.align
+    let _ = @mutableArray.push out (CabiFieldOffset { name = nm, offset = off, size = lay.size, align = lay.align })
+    let _ = @ref.set cursor (off + lay.size)
+    let _ = if lay.align > @ref.get maxAlign then @ref.set maxAlign lay.align else ()
+    let _ = @ref.set flatTotal (@ref.get flatTotal + lay.flatCount)
+    cabiLayoutRecLoop fields (i + 1) n cursor maxAlign flatTotal out
+
+fn cabiDiscSize : Int -> Int
+fn cabiDiscSize caseCount =
+  if caseCount <= 256 then 1
+  else if caseCount <= 65536 then 2
+  else 4
+
+pub fn cabiLayoutVariant : Array CabiLayout -> CabiVariantLayout
+pub fn cabiLayoutVariant payloads =
+  let disc = cabiDiscSize (@array.len payloads)
+  let maxPAlign = @ref.new 1
+  let maxPSize = @ref.new 0
+  let _ = cabiMaxPayloadLoop payloads 0 (@array.len payloads) maxPAlign maxPSize
+  let al = cabiMax disc (@ref.get maxPAlign)
+  let pOff = cabiAlignTo disc (@ref.get maxPAlign)
+  let total = cabiAlignTo (pOff + @ref.get maxPSize) al
+  CabiVariantLayout { discSize = disc, payloadOffset = pOff, totalSize = total, align = al }
+
+fn cabiMaxPayloadLoop : Array CabiLayout -> Int -> Int -> Ref -> Ref -> Unit
+fn cabiMaxPayloadLoop xs i n maxAlign maxSize =
+  if i >= n then ()
+  else
+    let lay = @array.get xs i
+    let _ = if lay.align > @ref.get maxAlign then @ref.set maxAlign lay.align else ()
+    let _ = if lay.size > @ref.get maxSize then @ref.set maxSize lay.size else ()
+    cabiMaxPayloadLoop xs (i + 1) n maxAlign maxSize
+
+pub fn cabiLayoutResult : CabiLayout -> CabiLayout -> CabiVariantLayout
+pub fn cabiLayoutResult okLay errLay =
+  cabiLayoutVariant (@array.fromList [okLay, errLay])
+
+-- ---- Self-Contained Core Wasm 1.0 MVP Builder ----
+
+record CabiCoreFuncType {
+  params : Array Int,
+  results : Array Int
+}
+
+record CabiCoreImport {
+  modName : String,
+  fieldName : String,
+  typeIdx : Int
+}
+
+record CabiCoreGlobal {
+  valType : Int,
+  isMut : Bool,
+  initVal : Int
+}
+
+record CabiCoreExport {
+  name : String,
+  kind : Int,
+  idx : Int
+}
+
+record CabiCoreData {
+  offset : Int,
+  data : String
+}
+
+pub(all) record CoreWasmMod {
+  types : MutableArray CabiCoreFuncType,
+  imports : MutableArray CabiCoreImport,
+  funcTypes : MutableArray Int,
+  funcBodies : MutableArray MutableBuffer,
+  globals : MutableArray CabiCoreGlobal,
+  exports : MutableArray CabiCoreExport,
+  dataSegs : MutableArray CabiCoreData,
+  initPages : Int
+}
+
+pub(all) record CoreWasmFn {
+  code : MutableBuffer,
+  paramCount : Int,
+  locals : MutableArray Int
+}
+
+fn cabiVtI32 : Unit -> Int
+fn cabiVtI32 () = 127
+
+fn cabiVtI64 : Unit -> Int
+fn cabiVtI64 () = 126
+
+pub fn newCoreWasmMod : Int -> CoreWasmMod
+pub fn newCoreWasmMod pages =
+  CoreWasmMod {
+    types = @mutableArray.new (),
+    imports = @mutableArray.new (),
+    funcTypes = @mutableArray.new (),
+    funcBodies = @mutableArray.new (),
+    globals = @mutableArray.new (),
+    exports = @mutableArray.new (),
+    dataSegs = @mutableArray.new (),
+    initPages = pages
+  }
+
+fn cabiAddType : CoreWasmMod -> Array Int -> Array Int -> Int
+fn cabiAddType m ps rs =
+  let idx = @mutableArray.len m.types
+  let _ = @mutableArray.push m.types (CabiCoreFuncType { params = ps, results = rs })
+  idx
+
+fn cabiAddImportFunc : CoreWasmMod -> String -> String -> Array Int -> Array Int -> Int
+fn cabiAddImportFunc m modName fieldName ps rs =
+  let tidx = cabiAddType m ps rs
+  let fidx = @mutableArray.len m.imports
+  let _ = @mutableArray.push m.imports (CabiCoreImport { modName = modName, fieldName = fieldName, typeIdx = tidx })
+  fidx
+
+fn cabiDeclareFunc : CoreWasmMod -> Array Int -> Array Int -> Int
+fn cabiDeclareFunc m ps rs =
+  let tidx = cabiAddType m ps rs
+  let fidx = @mutableArray.len m.imports + @mutableArray.len m.funcTypes
+  let _ = @mutableArray.push m.funcTypes tidx
+  let _ = @mutableArray.push m.funcBodies (@mutableBuffer.new ())
+  fidx
+
+fn cabiNewFn : Int -> CoreWasmFn
+fn cabiNewFn paramCount =
+  CoreWasmFn { code = @mutableBuffer.new (), paramCount = paramCount, locals = @mutableArray.new () }
+
+fn cabiLocal : CoreWasmFn -> Int -> Int
+fn cabiLocal f vt =
+  let idx = f.paramCount + @mutableArray.len f.locals
+  let _ = @mutableArray.push f.locals vt
+  idx
+
+fn cabiDefineFunc : CoreWasmMod -> Int -> CoreWasmFn -> Unit
+fn cabiDefineFunc m fidx f =
+  let out = @mutableBuffer.new ()
+  let nLoc = @mutableArray.len f.locals
+  let _ = ceWriteUleb out nLoc
+  let _ = cabiWriteLocDecls out f.locals 0 nLoc
+  let _ = @mutableBuffer.pushStr out (@mutableBuffer.toString f.code)
+  let _ = @mutableBuffer.pushByte out 11
+  @mutableArray.set m.funcBodies (fidx - @mutableArray.len m.imports) out
+
+fn cabiWriteLocDecls : MutableBuffer -> MutableArray Int -> Int -> Int -> Unit
+fn cabiWriteLocDecls b locs i n =
+  if i >= n then ()
+  else
+    let _ = ceWriteUleb b 1
+    let _ = @mutableBuffer.pushByte b (@mutableArray.get locs i)
+    cabiWriteLocDecls b locs (i + 1) n
+
+fn cabiAddGlobal : CoreWasmMod -> Int -> Bool -> Int -> Int
+fn cabiAddGlobal m vt isMut initVal =
+  let idx = @mutableArray.len m.globals
+  let _ = @mutableArray.push m.globals (CabiCoreGlobal { valType = vt, isMut = isMut, initVal = initVal })
+  idx
+
+fn cabiExport : CoreWasmMod -> String -> Int -> Int -> Unit
+fn cabiExport m name kind idx =
+  @mutableArray.push m.exports (CabiCoreExport { name = name, kind = kind, idx = idx })
+
+fn cabiData : CoreWasmMod -> Int -> String -> Unit
+fn cabiData m off data =
+  @mutableArray.push m.dataSegs (CabiCoreData { offset = off, data = data })
+
+fn cabiOp : CoreWasmFn -> Int -> Unit
+fn cabiOp f opc = @mutableBuffer.pushByte f.code opc
+
+fn cabiI32 : CoreWasmFn -> Int -> Unit
+fn cabiI32 f v =
+  let _ = @mutableBuffer.pushByte f.code 65
+  ceWriteSleb f.code v
+
+fn cabiI64 : CoreWasmFn -> Int -> Unit
+fn cabiI64 f v =
+  let _ = @mutableBuffer.pushByte f.code 66
+  ceWriteSleb f.code v
+
+fn cabiLGet : CoreWasmFn -> Int -> Unit
+fn cabiLGet f idx =
+  let _ = @mutableBuffer.pushByte f.code 32
+  ceWriteUleb f.code idx
+
+fn cabiLSet : CoreWasmFn -> Int -> Unit
+fn cabiLSet f idx =
+  let _ = @mutableBuffer.pushByte f.code 33
+  ceWriteUleb f.code idx
+
+fn cabiGGet : CoreWasmFn -> Int -> Unit
+fn cabiGGet f idx =
+  let _ = @mutableBuffer.pushByte f.code 35
+  ceWriteUleb f.code idx
+
+fn cabiGSet : CoreWasmFn -> Int -> Unit
+fn cabiGSet f idx =
+  let _ = @mutableBuffer.pushByte f.code 36
+  ceWriteUleb f.code idx
+
+fn cabiCall : CoreWasmFn -> Int -> Unit
+fn cabiCall f fidx =
+  let _ = @mutableBuffer.pushByte f.code 16
+  ceWriteUleb f.code fidx
+
+fn cabiLoad32 : CoreWasmFn -> Int -> Unit
+fn cabiLoad32 f off =
+  let _ = @mutableBuffer.pushByte f.code 40
+  let _ = ceWriteUleb f.code 2
+  ceWriteUleb f.code off
+
+fn cabiLoad8U : CoreWasmFn -> Int -> Unit
+fn cabiLoad8U f off =
+  let _ = @mutableBuffer.pushByte f.code 45
+  let _ = ceWriteUleb f.code 0
+  ceWriteUleb f.code off
+
+fn cabiStore32 : CoreWasmFn -> Int -> Unit
+fn cabiStore32 f off =
+  let _ = @mutableBuffer.pushByte f.code 54
+  let _ = ceWriteUleb f.code 2
+  ceWriteUleb f.code off
+
+fn cabiStore64 : CoreWasmFn -> Int -> Unit
+fn cabiStore64 f off =
+  let _ = @mutableBuffer.pushByte f.code 55
+  let _ = ceWriteUleb f.code 3
+  ceWriteUleb f.code off
+
+fn cabiStore8 : CoreWasmFn -> Int -> Unit
+fn cabiStore8 f off =
+  let _ = @mutableBuffer.pushByte f.code 58
+  let _ = ceWriteUleb f.code 0
+  ceWriteUleb f.code off
+
+fn cabiWriteStr : MutableBuffer -> String -> Unit
+fn cabiWriteStr b s =
+  let _ = ceWriteUleb b (@str.len s)
+  @mutableBuffer.pushStr b s
+
+fn cabiWriteCoreSec : MutableBuffer -> Int -> MutableBuffer -> Unit
+fn cabiWriteCoreSec out secId payload =
+  let _ = @mutableBuffer.pushByte out secId
+  let _ = ceWriteUleb out (@mutableBuffer.len payload)
+  @mutableBuffer.pushStr out (@mutableBuffer.toString payload)
+
+fn cabiEncBytesArr : MutableBuffer -> Array Int -> Int -> Int -> Unit
+fn cabiEncBytesArr b xs i n =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte b (@array.get xs i)
+    cabiEncBytesArr b xs (i + 1) n
+
+fn cabiEncTypes : MutableBuffer -> MutableArray CabiCoreFuncType -> Int -> Int -> Unit
+fn cabiEncTypes b ts i n =
+  if i >= n then ()
+  else
+    let t = @mutableArray.get ts i
+    let _ = @mutableBuffer.pushByte b 96
+    let _ = ceWriteUleb b (@array.len t.params)
+    let _ = cabiEncBytesArr b t.params 0 (@array.len t.params)
+    let _ = ceWriteUleb b (@array.len t.results)
+    let _ = cabiEncBytesArr b t.results 0 (@array.len t.results)
+    cabiEncTypes b ts (i + 1) n
+
+fn cabiEncImports : MutableBuffer -> MutableArray CabiCoreImport -> Int -> Int -> Unit
+fn cabiEncImports b imps i n =
+  if i >= n then ()
+  else
+    let imp = @mutableArray.get imps i
+    let _ = cabiWriteStr b imp.modName
+    let _ = cabiWriteStr b imp.fieldName
+    let _ = @mutableBuffer.pushByte b 0
+    let _ = ceWriteUleb b imp.typeIdx
+    cabiEncImports b imps (i + 1) n
+
+fn cabiEncFuncSec : MutableBuffer -> MutableArray Int -> Int -> Int -> Unit
+fn cabiEncFuncSec b fts i n =
+  if i >= n then ()
+  else
+    let _ = ceWriteUleb b (@mutableArray.get fts i)
+    cabiEncFuncSec b fts (i + 1) n
+
+fn cabiEncGlobals : MutableBuffer -> MutableArray CabiCoreGlobal -> Int -> Int -> Unit
+fn cabiEncGlobals b gs i n =
+  if i >= n then ()
+  else
+    let g = @mutableArray.get gs i
+    let _ = @mutableBuffer.pushByte b g.valType
+    let _ = @mutableBuffer.pushByte b (if g.isMut then 1 else 0)
+    let _ =
+      if g.valType == 127 then
+        let _ = @mutableBuffer.pushByte b 65
+        ceWriteSleb b g.initVal
+      else
+        let _ = @mutableBuffer.pushByte b 66
+        ceWriteSleb b g.initVal
+    let _ = @mutableBuffer.pushByte b 11
+    cabiEncGlobals b gs (i + 1) n
+
+fn cabiEncExports : MutableBuffer -> MutableArray CabiCoreExport -> Int -> Int -> Unit
+fn cabiEncExports b exps i n =
+  if i >= n then ()
+  else
+    let e = @mutableArray.get exps i
+    let _ = cabiWriteStr b e.name
+    let _ = @mutableBuffer.pushByte b e.kind
+    let _ = ceWriteUleb b e.idx
+    cabiEncExports b exps (i + 1) n
+
+fn cabiEncBodies : MutableBuffer -> MutableArray MutableBuffer -> Int -> Int -> Unit
+fn cabiEncBodies b bodies i n =
+  if i >= n then ()
+  else
+    let body = @mutableArray.get bodies i
+    let _ = ceWriteUleb b (@mutableBuffer.len body)
+    let _ = @mutableBuffer.pushStr b (@mutableBuffer.toString body)
+    cabiEncBodies b bodies (i + 1) n
+
+fn cabiEncData : MutableBuffer -> MutableArray CabiCoreData -> Int -> Int -> Unit
+fn cabiEncData b segs i n =
+  if i >= n then ()
+  else
+    let s = @mutableArray.get segs i
+    let _ = @mutableBuffer.pushByte b 0
+    let _ = @mutableBuffer.pushByte b 65
+    let _ = ceWriteSleb b s.offset
+    let _ = @mutableBuffer.pushByte b 11
+    let _ = ceWriteUleb b (@str.len s.data)
+    let _ = @mutableBuffer.pushStr b s.data
+    cabiEncData b segs (i + 1) n
+
+pub fn encodeCoreWasmMod : CoreWasmMod -> MutableBuffer
+pub fn encodeCoreWasmMod m =
+  let out = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte out 0
+  let _ = @mutableBuffer.pushByte out 97
+  let _ = @mutableBuffer.pushByte out 115
+  let _ = @mutableBuffer.pushByte out 109
+  let _ = @mutableBuffer.pushByte out 1
+  let _ = @mutableBuffer.pushByte out 0
+  let _ = @mutableBuffer.pushByte out 0
+  let _ = @mutableBuffer.pushByte out 0
+  let tSec = @mutableBuffer.new ()
+  let _ = ceWriteUleb tSec (@mutableArray.len m.types)
+  let _ = cabiEncTypes tSec m.types 0 (@mutableArray.len m.types)
+  let _ = cabiWriteCoreSec out 1 tSec
+  let _ =
+    if @mutableArray.len m.imports > 0 then
+      let iSec = @mutableBuffer.new ()
+      let _ = ceWriteUleb iSec (@mutableArray.len m.imports)
+      let _ = cabiEncImports iSec m.imports 0 (@mutableArray.len m.imports)
+      cabiWriteCoreSec out 2 iSec
+    else ()
+  let fSec = @mutableBuffer.new ()
+  let _ = ceWriteUleb fSec (@mutableArray.len m.funcTypes)
+  let _ = cabiEncFuncSec fSec m.funcTypes 0 (@mutableArray.len m.funcTypes)
+  let _ = cabiWriteCoreSec out 3 fSec
+  let memSec = @mutableBuffer.new ()
+  let _ = ceWriteUleb memSec 1
+  let _ = @mutableBuffer.pushByte memSec 0
+  let _ = ceWriteUleb memSec m.initPages
+  let _ = cabiWriteCoreSec out 5 memSec
+  let _ =
+    if @mutableArray.len m.globals > 0 then
+      let gSec = @mutableBuffer.new ()
+      let _ = ceWriteUleb gSec (@mutableArray.len m.globals)
+      let _ = cabiEncGlobals gSec m.globals 0 (@mutableArray.len m.globals)
+      cabiWriteCoreSec out 6 gSec
+    else ()
+  let eSec = @mutableBuffer.new ()
+  let _ = ceWriteUleb eSec (@mutableArray.len m.exports)
+  let _ = cabiEncExports eSec m.exports 0 (@mutableArray.len m.exports)
+  let _ = cabiWriteCoreSec out 7 eSec
+  let cSec = @mutableBuffer.new ()
+  let _ = ceWriteUleb cSec (@mutableArray.len m.funcBodies)
+  let _ = cabiEncBodies cSec m.funcBodies 0 (@mutableArray.len m.funcBodies)
+  let _ = cabiWriteCoreSec out 10 cSec
+  let _ =
+    if @mutableArray.len m.dataSegs > 0 then
+      let dSec = @mutableBuffer.new ()
+      let _ = ceWriteUleb dSec (@mutableArray.len m.dataSegs)
+      let _ = cabiEncData dSec m.dataSegs 0 (@mutableArray.len m.dataSegs)
+      cabiWriteCoreSec out 11 dSec
+    else ()
+  out
+
+-- ---- Perceus-RC Tracked Canonical ABI Runtime Helpers ----
+
+pub(all) record CabiCoreRt {
+  gHeap : Int,
+  gLive : Int,
+  fnMemCopy : Int,
+  fnAlloc : Int,
+  fnFree : Int,
+  fnRealloc : Int,
+  fnLiveAllocs : Int
+}
+
+pub fn emitCabiRuntime : CoreWasmMod -> Int -> CabiCoreRt
+pub fn emitCabiRuntime m heapStart =
+  let i32 = cabiVtI32 ()
+  let i64 = cabiVtI64 ()
+  let gHeap = cabiAddGlobal m i32 true heapStart
+  let gLive = cabiAddGlobal m i64 true 0
+  let fnMemCopy = cabiDeclareFunc m (@array.fromList [i32, i32, i32]) (@array.empty ())
+  let fnAlloc = cabiDeclareFunc m (@array.fromList [i32, i32]) (@array.fromList [i32])
+  let fnFree = cabiDeclareFunc m (@array.fromList [i32]) (@array.empty ())
+  let fnRealloc = cabiDeclareFunc m (@array.fromList [i32, i32, i32, i32]) (@array.fromList [i32])
+  let fnLive = cabiDeclareFunc m (@array.empty ()) (@array.fromList [i64])
+
+  -- mem_copy(dst, src, len)
+  let fCopy = cabiNewFn 3
+  let idx = cabiLocal fCopy i32
+  let _ = cabiI32 fCopy 0
+  let _ = cabiLSet fCopy idx
+  let _ = cabiOp fCopy 2
+  let _ = cabiOp fCopy 64
+  let _ = cabiOp fCopy 3
+  let _ = cabiOp fCopy 64
+  let _ = cabiLGet fCopy idx
+  let _ = cabiLGet fCopy 2
+  let _ = cabiOp fCopy 78
+  let _ = cabiOp fCopy 13
+  let _ = ceWriteUleb fCopy.code 1
+  let _ = cabiLGet fCopy 0
+  let _ = cabiLGet fCopy idx
+  let _ = cabiOp fCopy 106
+  let _ = cabiLGet fCopy 1
+  let _ = cabiLGet fCopy idx
+  let _ = cabiOp fCopy 106
+  let _ = cabiLoad8U fCopy 0
+  let _ = cabiStore8 fCopy 0
+  let _ = cabiLGet fCopy idx
+  let _ = cabiI32 fCopy 1
+  let _ = cabiOp fCopy 106
+  let _ = cabiLSet fCopy idx
+  let _ = cabiOp fCopy 12
+  let _ = ceWriteUleb fCopy.code 0
+  let _ = cabiOp fCopy 11
+  let _ = cabiOp fCopy 11
+  let _ = cabiDefineFunc m fnMemCopy fCopy
+
+  -- tky_cm_alloc(size, align) -> ptr (increments g_live when size > 0)
+  let fAlloc = cabiNewFn 2
+  let p = cabiLocal fAlloc i32
+  let al = cabiLocal fAlloc i32
+  let needEnd = cabiLocal fAlloc i32
+  let curBytes = cabiLocal fAlloc i32
+  let _ = cabiLGet fAlloc 0
+  let _ = cabiOp fAlloc 69
+  let _ = cabiOp fAlloc 4
+  let _ = cabiOp fAlloc 64
+  let _ = cabiLGet fAlloc 1
+  let _ = cabiOp fAlloc 15
+  let _ = cabiOp fAlloc 11
+  let _ = cabiLGet fAlloc 1
+  let _ = cabiI32 fAlloc 1
+  let _ = cabiOp fAlloc 74
+  let _ = cabiOp fAlloc 4
+  let _ = cabiVtI32 () |> \vt -> cabiOp fAlloc vt
+  let _ = cabiLGet fAlloc 1
+  let _ = cabiOp fAlloc 5
+  let _ = cabiI32 fAlloc 1
+  let _ = cabiOp fAlloc 11
+  let _ = cabiLSet fAlloc al
+  let _ = cabiGGet fAlloc gHeap
+  let _ = cabiLGet fAlloc al
+  let _ = cabiI32 fAlloc 1
+  let _ = cabiOp fAlloc 107
+  let _ = cabiOp fAlloc 106
+  let _ = cabiI32 fAlloc (-1)
+  let _ = cabiLGet fAlloc al
+  let _ = cabiI32 fAlloc 1
+  let _ = cabiOp fAlloc 107
+  let _ = cabiOp fAlloc 115
+  let _ = cabiOp fAlloc 113
+  let _ = cabiLSet fAlloc p
+  let _ = cabiLGet fAlloc p
+  let _ = cabiLGet fAlloc 0
+  let _ = cabiOp fAlloc 106
+  let _ = cabiLSet fAlloc needEnd
+  let _ = cabiOp fAlloc 63
+  let _ = cabiOp fAlloc 0
+  let _ = cabiI32 fAlloc 16
+  let _ = cabiOp fAlloc 116
+  let _ = cabiLSet fAlloc curBytes
+  let _ = cabiLGet fAlloc needEnd
+  let _ = cabiLGet fAlloc curBytes
+  let _ = cabiOp fAlloc 75
+  let _ = cabiOp fAlloc 4
+  let _ = cabiOp fAlloc 64
+  -- grow by ((needEnd - curBytes + 65535) / 65536) pages
+  let _ = cabiLGet fAlloc needEnd
+  let _ = cabiLGet fAlloc curBytes
+  let _ = cabiOp fAlloc 107
+  let _ = cabiI32 fAlloc 65535
+  let _ = cabiOp fAlloc 106
+  let _ = cabiI32 fAlloc 16
+  let _ = cabiOp fAlloc 118
+  let _ = cabiOp fAlloc 64
+  let _ = cabiOp fAlloc 0
+  let _ = cabiI32 fAlloc (-1)
+  let _ = cabiOp fAlloc 70
+  let _ = cabiOp fAlloc 4
+  let _ = cabiOp fAlloc 64
+  let _ = cabiOp fAlloc 0
+  let _ = cabiOp fAlloc 11
+  let _ = cabiOp fAlloc 11
+  let _ = cabiLGet fAlloc needEnd
+  let _ = cabiGSet fAlloc gHeap
+  let _ = cabiGGet fAlloc gLive
+  let _ = cabiI64 fAlloc 1
+  let _ = cabiOp fAlloc 124
+  let _ = cabiGSet fAlloc gLive
+  let _ = cabiLGet fAlloc p
+  let _ = cabiDefineFunc m fnAlloc fAlloc
+
+  -- tky_cm_free(ptr) (decrements g_live when ptr != 0; traps on underflow)
+  let fFree = cabiNewFn 1
+  let _ = cabiLGet fFree 0
+  let _ = cabiI32 fFree 0
+  let _ = cabiOp fFree 71
+  let _ = cabiOp fFree 4
+  let _ = cabiOp fFree 64
+  let _ = cabiGGet fFree gLive
+  let _ = cabiI64 fFree 1
+  let _ = cabiOp fFree 125
+  let _ = cabiGSet fFree gLive
+  let _ = cabiGGet fFree gLive
+  let _ = cabiI64 fFree 0
+  let _ = cabiOp fFree 83
+  let _ = cabiOp fFree 4
+  let _ = cabiOp fFree 64
+  let _ = cabiOp fFree 0
+  let _ = cabiOp fFree 11
+  let _ = cabiOp fFree 11
+  let _ = cabiDefineFunc m fnFree fFree
+
+  -- cabi_realloc(old_ptr, old_size, align, new_size) -> ptr
+  let fRealloc = cabiNewFn 4
+  let np = cabiLocal fRealloc i32
+  let copyN = cabiLocal fRealloc i32
+  let _ = cabiLGet fRealloc 3
+  let _ = cabiOp fRealloc 69
+  let _ = cabiOp fRealloc 4
+  let _ = cabiOp fRealloc 64
+  let _ = cabiLGet fRealloc 2
+  let _ = cabiOp fRealloc 15
+  let _ = cabiOp fRealloc 11
+  let _ = cabiLGet fRealloc 3
+  let _ = cabiLGet fRealloc 2
+  let _ = cabiCall fRealloc fnAlloc
+  let _ = cabiLSet fRealloc np
+  let _ = cabiLGet fRealloc 0
+  let _ = cabiI32 fRealloc 0
+  let _ = cabiOp fRealloc 71
+  let _ = cabiOp fRealloc 4
+  let _ = cabiOp fRealloc 64
+  let _ = cabiLGet fRealloc 1
+  let _ = cabiLGet fRealloc 3
+  let _ = cabiOp fRealloc 73
+  let _ = cabiOp fRealloc 4
+  let _ = cabiOp fRealloc 127
+  let _ = cabiLGet fRealloc 1
+  let _ = cabiOp fRealloc 5
+  let _ = cabiLGet fRealloc 3
+  let _ = cabiOp fRealloc 11
+  let _ = cabiLSet fRealloc copyN
+  let _ = cabiLGet fRealloc np
+  let _ = cabiLGet fRealloc 0
+  let _ = cabiLGet fRealloc copyN
+  let _ = cabiCall fRealloc fnMemCopy
+  let _ = cabiLGet fRealloc 0
+  let _ = cabiCall fRealloc fnFree
+  let _ = cabiOp fRealloc 11
+  let _ = cabiLGet fRealloc np
+  let _ = cabiDefineFunc m fnRealloc fRealloc
+
+  -- tky_live_allocations() -> i64
+  let fLive = cabiNewFn 0
+  let _ = cabiGGet fLive gLive
+  let _ = cabiDefineFunc m fnLive fLive
+
+  let _ = cabiExport m "memory" 2 0
+  let _ = cabiExport m "cabi_realloc" 0 fnRealloc
+  let _ = cabiExport m "live-allocations" 0 fnLive
+  CabiCoreRt {
+    gHeap = gHeap,
+    gLive = gLive,
+    fnMemCopy = fnMemCopy,
+    fnAlloc = fnAlloc,
+    fnFree = fnFree,
+    fnRealloc = fnRealloc,
+    fnLiveAllocs = fnLive
+  }
+
+-- ---- Showcase Component Builder (Pure-.tky, Zero External CLI) ----
+
+pub fn buildShowcaseComponent : Unit -> MutableBuffer
+pub fn buildShowcaseComponent () =
+  let i32 = cabiVtI32 ()
+  let i64 = cabiVtI64 ()
+  let enc = newComponentEncoder ()
+
+  -- Nominal exported types (use returned indices per Component Model index-space rules!)
+  let ptDefIdx = addTypeRecord enc (@array.fromList [
+    CmField { name = "x", ty = CmS64 },
+    CmField { name = "y", ty = CmS64 }
+  ])
+  let ptExpIdx = exportType enc "point" ptDefIdx
+
+  let errDefIdx = addTypeVariant enc (@array.fromList [
+    CmVariantCase { name = "div-by-zero", ty = CmNoVal },
+    CmVariantCase { name = "negative-input", ty = CmSomeVal CmString }
+  ])
+  let errExpIdx = exportType enc "math-error" errDefIdx
+
+  -- WASI 0.2 monotonic-clock import: interface { now: func() -> u64 }
+  let clockInstTy = addTypeInstance enc (@array.fromList [
+    CmInstTypeFunc (@array.empty ()) (CmSomeVal CmU64),
+    CmInstExportFunc "now" 0
+  ])
+  let clockInst = importInstance enc "wasi:clocks/monotonic-clock@0.2.0" clockInstTy
+  let clockNowCompFn = aliasInstanceExportFunc enc clockInst "now"
+  let coreClockNow = addCanonLower enc clockNowCompFn (@array.empty ())
+  let coreClockInst = addCoreInstanceFromExports enc (@array.fromList [
+    CmCoreExport { name = "now", sort = ceCoreSortFunc (), idx = coreClockNow }
+  ])
+
+  -- Core Wasm 1.0 module with Perceus-RC tracked cabi_realloc & cabi_post_*
+  let m = newCoreWasmMod 2
+  let impNow = cabiAddImportFunc m "wasi:clocks/monotonic-clock@0.2.0" "now" (@array.empty ()) (@array.fromList [i64])
+  let rt = emitCabiRuntime m 65536
+  -- Static string literals (retarea at 1024..1088)
+  let _ = cabiData m 2048 "Hello, "
+  let _ = cabiData m 2056 "!"
+  let _ = cabiData m 2064 "negative dividend"
+
+  -- add-ints(a: i64, b: i64) -> i64
+  let fnAdd = cabiDeclareFunc m (@array.fromList [i64, i64]) (@array.fromList [i64])
+  let fAdd = cabiNewFn 2
+  let _ = cabiLGet fAdd 0
+  let _ = cabiLGet fAdd 1
+  let _ = cabiOp fAdd 124
+  let _ = cabiDefineFunc m fnAdd fAdd
+  let _ = cabiExport m "add-ints" 0 fnAdd
+
+  -- is-positive(n: i64) -> i32 (bool)
+  let fnPos = cabiDeclareFunc m (@array.fromList [i64]) (@array.fromList [i32])
+  let fPos = cabiNewFn 1
+  let _ = cabiLGet fPos 0
+  let _ = cabiI64 fPos 0
+  let _ = cabiOp fPos 85
+  let _ = cabiDefineFunc m fnPos fPos
+  let _ = cabiExport m "is-positive" 0 fnPos
+
+  -- greet(namePtr: i32, nameLen: i32) -> i32 (retarea at 1024: [outPtr, outLen])
+  let fnGreet = cabiDeclareFunc m (@array.fromList [i32, i32]) (@array.fromList [i32])
+  let fGreet = cabiNewFn 2
+  let gOutLen = cabiLocal fGreet i32
+  let gOutPtr = cabiLocal fGreet i32
+  let _ = cabiLGet fGreet 1
+  let _ = cabiI32 fGreet 8
+  let _ = cabiOp fGreet 106
+  let _ = cabiLSet fGreet gOutLen
+  let _ = cabiLGet fGreet gOutLen
+  let _ = cabiI32 fGreet 1
+  let _ = cabiCall fGreet rt.fnAlloc
+  let _ = cabiLSet fGreet gOutPtr
+  let _ = cabiLGet fGreet gOutPtr
+  let _ = cabiI32 fGreet 2048
+  let _ = cabiI32 fGreet 7
+  let _ = cabiCall fGreet rt.fnMemCopy
+  let _ = cabiLGet fGreet 1
+  let _ = cabiI32 fGreet 0
+  let _ = cabiOp fGreet 74
+  let _ = cabiOp fGreet 4
+  let _ = cabiOp fGreet 64
+  let _ = cabiLGet fGreet gOutPtr
+  let _ = cabiI32 fGreet 7
+  let _ = cabiOp fGreet 106
+  let _ = cabiLGet fGreet 0
+  let _ = cabiLGet fGreet 1
+  let _ = cabiCall fGreet rt.fnMemCopy
+  let _ = cabiLGet fGreet 0
+  let _ = cabiCall fGreet rt.fnFree
+  let _ = cabiOp fGreet 11
+  let _ = cabiLGet fGreet gOutPtr
+  let _ = cabiI32 fGreet 7
+  let _ = cabiOp fGreet 106
+  let _ = cabiLGet fGreet 1
+  let _ = cabiOp fGreet 106
+  let _ = cabiI32 fGreet 33
+  let _ = cabiStore8 fGreet 0
+  let _ = cabiI32 fGreet 1024
+  let _ = cabiLGet fGreet gOutPtr
+  let _ = cabiStore32 fGreet 0
+  let _ = cabiI32 fGreet 1028
+  let _ = cabiLGet fGreet gOutLen
+  let _ = cabiStore32 fGreet 0
+  let _ = cabiI32 fGreet 1024
+  let _ = cabiDefineFunc m fnGreet fGreet
+  let _ = cabiExport m "greet" 0 fnGreet
+
+  -- cabi_post_greet(retPtr: i32) frees output string and traps if g_live != 0
+  let fnPostGreet = cabiDeclareFunc m (@array.fromList [i32]) (@array.empty ())
+  let fPG = cabiNewFn 1
+  let _ = cabiLGet fPG 0
+  let _ = cabiLoad32 fPG 0
+  let _ = cabiCall fPG rt.fnFree
+  let _ = cabiGGet fPG rt.gLive
+  let _ = cabiI64 fPG 0
+  let _ = cabiOp fPG 82
+  let _ = cabiOp fPG 4
+  let _ = cabiOp fPG 64
+  let _ = cabiOp fPG 0
+  let _ = cabiOp fPG 11
+  let _ = cabiDefineFunc m fnPostGreet fPG
+  let _ = cabiExport m "cabi_post_greet" 0 fnPostGreet
+
+  -- translate-point(x: i64, y: i64, dx: i64, dy: i64) -> i32 (retarea at 1024)
+  let fnTrans = cabiDeclareFunc m (@array.fromList [i64, i64, i64, i64]) (@array.fromList [i32])
+  let fTr = cabiNewFn 4
+  let _ = cabiI32 fTr 1024
+  let _ = cabiLGet fTr 0
+  let _ = cabiLGet fTr 2
+  let _ = cabiOp fTr 124
+  let _ = cabiStore64 fTr 0
+  let _ = cabiI32 fTr 1032
+  let _ = cabiLGet fTr 1
+  let _ = cabiLGet fTr 3
+  let _ = cabiOp fTr 124
+  let _ = cabiStore64 fTr 0
+  let _ = cabiI32 fTr 1024
+  let _ = cabiDefineFunc m fnTrans fTr
+  let _ = cabiExport m "translate-point" 0 fnTrans
+
+  -- safe-divide(a: i64, b: i64) -> i32 (result<s64, math-error> at 1024)
+  -- Layout: [0] disc (0=ok, 1=err), [8] payload (ok: s64; err: disc@8 (0=div-by-zero, 1=neg), ptr@12, len@16)
+  let fnDiv = cabiDeclareFunc m (@array.fromList [i64, i64]) (@array.fromList [i32])
+  let fDiv = cabiNewFn 2
+  let msgPtr = cabiLocal fDiv i32
+  let _ = cabiLGet fDiv 1
+  let _ = cabiOp fDiv 80
+  let _ = cabiOp fDiv 4
+  let _ = cabiOp fDiv 64
+  -- b == 0 -> err(div-by-zero)
+  let _ = cabiI32 fDiv 1024
+  let _ = cabiI32 fDiv 1
+  let _ = cabiStore8 fDiv 0
+  let _ = cabiI32 fDiv 1032
+  let _ = cabiI32 fDiv 0
+  let _ = cabiStore8 fDiv 0
+  let _ = cabiOp fDiv 5
+  -- else if a < 0 -> err(negative-input("negative dividend"))
+  let _ = cabiLGet fDiv 0
+  let _ = cabiI64 fDiv 0
+  let _ = cabiOp fDiv 83
+  let _ = cabiOp fDiv 4
+  let _ = cabiOp fDiv 64
+  let _ = cabiI32 fDiv 17
+  let _ = cabiI32 fDiv 1
+  let _ = cabiCall fDiv rt.fnAlloc
+  let _ = cabiLSet fDiv msgPtr
+  let _ = cabiLGet fDiv msgPtr
+  let _ = cabiI32 fDiv 2064
+  let _ = cabiI32 fDiv 17
+  let _ = cabiCall fDiv rt.fnMemCopy
+  let _ = cabiI32 fDiv 1024
+  let _ = cabiI32 fDiv 1
+  let _ = cabiStore8 fDiv 0
+  let _ = cabiI32 fDiv 1032
+  let _ = cabiI32 fDiv 1
+  let _ = cabiStore8 fDiv 0
+  let _ = cabiI32 fDiv 1036
+  let _ = cabiLGet fDiv msgPtr
+  let _ = cabiStore32 fDiv 0
+  let _ = cabiI32 fDiv 1040
+  let _ = cabiI32 fDiv 17
+  let _ = cabiStore32 fDiv 0
+  let _ = cabiOp fDiv 5
+  -- else -> ok(a / b)
+  let _ = cabiI32 fDiv 1024
+  let _ = cabiI32 fDiv 0
+  let _ = cabiStore8 fDiv 0
+  let _ = cabiI32 fDiv 1032
+  let _ = cabiLGet fDiv 0
+  let _ = cabiLGet fDiv 1
+  let _ = cabiOp fDiv 127
+  let _ = cabiStore64 fDiv 0
+  let _ = cabiOp fDiv 11
+  let _ = cabiOp fDiv 11
+  let _ = cabiI32 fDiv 1024
+  let _ = cabiDefineFunc m fnDiv fDiv
+  let _ = cabiExport m "safe-divide" 0 fnDiv
+
+  -- cabi_post_safe-divide(retPtr: i32) frees negative-input string and traps if g_live != 0
+  let fnPostDiv = cabiDeclareFunc m (@array.fromList [i32]) (@array.empty ())
+  let fPD = cabiNewFn 1
+  let _ = cabiLGet fPD 0
+  let _ = cabiLoad8U fPD 0
+  let _ = cabiI32 fPD 1
+  let _ = cabiOp fPD 70
+  let _ = cabiOp fPD 4
+  let _ = cabiOp fPD 64
+  let _ = cabiLGet fPD 0
+  let _ = cabiLoad8U fPD 8
+  let _ = cabiI32 fPD 1
+  let _ = cabiOp fPD 70
+  let _ = cabiOp fPD 4
+  let _ = cabiOp fPD 64
+  let _ = cabiLGet fPD 0
+  let _ = cabiLoad32 fPD 12
+  let _ = cabiCall fPD rt.fnFree
+  let _ = cabiOp fPD 11
+  let _ = cabiOp fPD 11
+  let _ = cabiGGet fPD rt.gLive
+  let _ = cabiI64 fPD 0
+  let _ = cabiOp fPD 82
+  let _ = cabiOp fPD 4
+  let _ = cabiOp fPD 64
+  let _ = cabiOp fPD 0
+  let _ = cabiOp fPD 11
+  let _ = cabiDefineFunc m fnPostDiv fPD
+  let _ = cabiExport m "cabi_post_safe-divide" 0 fnPostDiv
+
+  -- monotonic-now() -> i64 (delegates to WASI 0.2 import)
+  let fnNow = cabiDeclareFunc m (@array.empty ()) (@array.fromList [i64])
+  let fNow = cabiNewFn 0
+  let _ = cabiCall fNow impNow
+  let _ = cabiDefineFunc m fnNow fNow
+  let _ = cabiExport m "monotonic-now" 0 fnNow
+
+  -- Embed & instantiate core module inside component
+  let coreModIdx = addCoreModule enc (encodeCoreWasmMod m)
+  let coreInstIdx = addCoreInstanceInstantiate enc coreModIdx (@array.fromList [
+    CmInstArg { name = "wasi:clocks/monotonic-clock@0.2.0", coreInstIdx = coreClockInst }
+  ])
+  let memIdx = aliasCoreExportMemory enc coreInstIdx "memory"
+  let reallocIdx = aliasCoreExportFunc enc coreInstIdx "cabi_realloc"
+  let cAdd = aliasCoreExportFunc enc coreInstIdx "add-ints"
+  let cPos = aliasCoreExportFunc enc coreInstIdx "is-positive"
+  let cGreet = aliasCoreExportFunc enc coreInstIdx "greet"
+  let cPostGreet = aliasCoreExportFunc enc coreInstIdx "cabi_post_greet"
+  let cTrans = aliasCoreExportFunc enc coreInstIdx "translate-point"
+  let cDiv = aliasCoreExportFunc enc coreInstIdx "safe-divide"
+  let cPostDiv = aliasCoreExportFunc enc coreInstIdx "cabi_post_safe-divide"
+  let cNow = aliasCoreExportFunc enc coreInstIdx "monotonic-now"
+  let cLive = aliasCoreExportFunc enc coreInstIdx "live-allocations"
+
+  -- Component function types, canon lifts, and exports
+  let tAdd = addTypeFunc enc (@array.fromList [
+    CmParam { name = "a", ty = CmS64 },
+    CmParam { name = "b", ty = CmS64 }
+  ]) (CmSomeVal CmS64)
+  let fLAdd = addCanonLift enc cAdd tAdd (@array.empty ())
+  let _ = exportFunc enc "add-ints" fLAdd
+
+  let tPos = addTypeFunc enc (@array.fromList [
+    CmParam { name = "n", ty = CmS64 }
+  ]) (CmSomeVal CmBool)
+  let fLPos = addCanonLift enc cPos tPos (@array.empty ())
+  let _ = exportFunc enc "is-positive" fLPos
+
+  let tGreet = addTypeFunc enc (@array.fromList [
+    CmParam { name = "name", ty = CmString }
+  ]) (CmSomeVal CmString)
+  let fLGreet = addCanonLift enc cGreet tGreet (@array.fromList [
+    OptMemory memIdx, OptRealloc reallocIdx, OptUtf8, OptPostReturn cPostGreet
+  ])
+  let _ = exportFunc enc "greet" fLGreet
+
+  let tTrans = addTypeFunc enc (@array.fromList [
+    CmParam { name = "p", ty = CmTypeIdx ptExpIdx },
+    CmParam { name = "dx", ty = CmS64 },
+    CmParam { name = "dy", ty = CmS64 }
+  ]) (CmSomeVal (CmTypeIdx ptExpIdx))
+  let fLTrans = addCanonLift enc cTrans tTrans (@array.fromList [
+    OptMemory memIdx, OptRealloc reallocIdx, OptUtf8
+  ])
+  let _ = exportFunc enc "translate-point" fLTrans
+
+  let tResDiv = addTypeResult enc (CmSomeVal CmS64) (CmSomeVal (CmTypeIdx errExpIdx))
+  let tDiv = addTypeFunc enc (@array.fromList [
+    CmParam { name = "a", ty = CmS64 },
+    CmParam { name = "b", ty = CmS64 }
+  ]) (CmSomeVal (CmTypeIdx tResDiv))
+  let fLDiv = addCanonLift enc cDiv tDiv (@array.fromList [
+    OptMemory memIdx, OptRealloc reallocIdx, OptUtf8, OptPostReturn cPostDiv
+  ])
+  let _ = exportFunc enc "safe-divide" fLDiv
+
+  let tNow = addTypeFunc enc (@array.empty ()) (CmSomeVal CmU64)
+  let fLNow = addCanonLift enc cNow tNow (@array.empty ())
+  let _ = exportFunc enc "monotonic-now" fLNow
+
+  let tLive = addTypeFunc enc (@array.empty ()) (CmSomeVal CmS64)
+  let fLLive = addCanonLift enc cLive tLive (@array.empty ())
+  let _ = exportFunc enc "live-allocations" fLLive
+
+  finishComponent enc
+
+-- ---- Test-Only External Tool Verification Runners (never required at emit time) ----
+
+pub fn pinnedWasmToolsPath : Unit -> String
+pub fn pinnedWasmToolsPath () =
+  "/nix/store/pwzbbhaswx6sidl6xqfzhpazz9ar597i-wasm-tools-1.249.0/bin/wasm-tools"
+
+pub fn pinnedWasmtimePath : Unit -> String
+pub fn pinnedWasmtimePath () =
+  "/nix/store/zi4y4pjdk1v4zm36qpxidvknk9k7gmf3-wasmtime-45.0.2/bin/wasmtime"
+
+pub fn verifyWitWithWasmTools : String -> (Int, String, String) ! [IoError] with { Proc }
+pub fn verifyWitWithWasmTools witPath =
+  @proc.capture (pinnedWasmToolsPath ()) ["component", "wit", witPath]
+
+pub fn validateWasmWithWasmTools : String -> (Int, String, String) ! [IoError] with { Proc }
+pub fn validateWasmWithWasmTools wasmPath =
+  @proc.capture (pinnedWasmToolsPath ()) ["validate", wasmPath]
+
+pub fn invokeComponentWithWasmtime : String -> String -> (Int, String, String) ! [IoError] with { Proc }
+pub fn invokeComponentWithWasmtime wasmPath invokeExpr =
+  @proc.capture (pinnedWasmtimePath ()) ["run", "--invoke", invokeExpr, wasmPath]
