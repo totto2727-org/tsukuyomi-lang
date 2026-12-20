@@ -1,14 +1,48 @@
 use std::env;
 use std::process;
-use tky_cli::{cmd_build, cmd_check, cmd_run, cmd_test, resolve_dir};
+use tky_cli::{cmd_build, cmd_build_wasm, cmd_check, cmd_run, cmd_run_wasm, cmd_test, resolve_dir};
 
 fn print_usage() {
     eprintln!("Tsukuyomi (tky) Stage 0 Compiler & Runtime");
     eprintln!("Usage:");
     eprintln!("  tky check [dir]");
-    eprintln!("  tky build [dir]");
-    eprintln!("  tky run [dir] [-- args...]");
+    eprintln!("  tky build [--target native|wasm] [dir]");
+    eprintln!("  tky run [--target native|wasm] [dir] [-- args...]");
     eprintln!("  tky test [dir]");
+}
+
+fn parse_target_and_args(rest: &[String]) -> Result<(String, Option<&str>, Vec<String>), String> {
+    let mut target = "native".to_string();
+    let mut dir_arg: Option<&str> = None;
+    let mut prog_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if a == "--" {
+            prog_args.extend_from_slice(&rest[i + 1..]);
+            break;
+        } else if a == "--target" {
+            if i + 1 >= rest.len() {
+                return Err("missing value for --target (expected `native` or `wasm`)".to_string());
+            }
+            target = rest[i + 1].clone();
+            i += 2;
+            continue;
+        } else if let Some(val) = a.strip_prefix("--target=") {
+            target = val.to_string();
+            i += 1;
+            continue;
+        } else if dir_arg.is_none() {
+            dir_arg = Some(a);
+        } else {
+            prog_args.push(rest[i].clone());
+        }
+        i += 1;
+    }
+    if target != "native" && target != "wasm" {
+        return Err(format!("unknown target `{}` (expected `native` or `wasm`)", target));
+    }
+    Ok((target, dir_arg, prog_args))
 }
 
 fn main() {
@@ -29,31 +63,40 @@ fn main() {
                 0
             })
         }
-        "build" => {
-            let dir = resolve_dir(rest.first().map(|s| s.as_str()));
-            cmd_build(&dir).map(|out| {
-                println!("Built: {}", out.binary_path.display());
-                0
-            })
-        }
-        "run" => {
-            let mut dir_arg: Option<&str> = None;
-            let mut prog_args: Vec<String> = Vec::new();
-            let mut i = 0;
-            while i < rest.len() {
-                if rest[i] == "--" {
-                    prog_args.extend_from_slice(&rest[i + 1..]);
-                    break;
-                } else if dir_arg.is_none() {
-                    dir_arg = Some(rest[i].as_str());
+        "build" => match parse_target_and_args(rest) {
+            Err(e) => Err(e),
+            Ok((target, dir_arg, _)) => {
+                let dir = resolve_dir(dir_arg);
+                if target == "wasm" {
+                    cmd_build_wasm(&dir).map(|out| {
+                        println!(
+                            "Built Wasm ({} bytes): {} + {} + {}",
+                            out.wasm_size_bytes,
+                            out.wasm_path.display(),
+                            out.mjs_path.display(),
+                            out.dts_path.display()
+                        );
+                        0
+                    })
                 } else {
-                    prog_args.push(rest[i].clone());
+                    cmd_build(&dir).map(|out| {
+                        println!("Built: {}", out.binary_path.display());
+                        0
+                    })
                 }
-                i += 1;
             }
-            let dir = resolve_dir(dir_arg);
-            cmd_run(&dir, &prog_args)
-        }
+        },
+        "run" => match parse_target_and_args(rest) {
+            Err(e) => Err(e),
+            Ok((target, dir_arg, prog_args)) => {
+                let dir = resolve_dir(dir_arg);
+                if target == "wasm" {
+                    cmd_run_wasm(&dir, &prog_args)
+                } else {
+                    cmd_run(&dir, &prog_args)
+                }
+            }
+        },
         "test" => {
             let dir = resolve_dir(rest.first().map(|s| s.as_str()));
             cmd_test(&dir)
