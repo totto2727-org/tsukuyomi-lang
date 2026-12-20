@@ -1,0 +1,594 @@
+-- Dependency tree rendering (ASCII + JSON + --duplicates) and workspace metadata JSON
+
+pub(all) record DepNode {
+  name : String,
+  version : String,
+  dir : String,
+  isStd : Bool,
+  deps : Array String
+}
+
+pub(all) record DuplicateEntry {
+  name : String,
+  versions : Array String,
+  requirers : Array (String, String)
+}
+
+pub(all) record TreeOptions {
+  duplicatesOnly : Bool,
+  includeStd : Bool,
+  outputJson : Bool,
+  maxDepth : Int,
+  packageFilter : String
+}
+
+pub(all) record TreeReport {
+  moduleName : String,
+  rootDir : String,
+  nodes : Array DepNode,
+  duplicates : Array DuplicateEntry
+}
+
+pub(all) record TargetMeta {
+  name : String,
+  kind : String,
+  entry : String
+}
+
+pub(all) record PackageMeta {
+  id : Int,
+  path : String,
+  dir : String,
+  version : String,
+  isMain : Bool,
+  isStd : Bool,
+  targets : Array TargetMeta,
+  dependencies : Array (String, String),
+  sourceFiles : Array String,
+  wbtestFiles : Array String,
+  bbtestFiles : Array String,
+  cSources : Array String,
+  nativeLibs : Array String
+}
+
+pub(all) record ResolvedEdge {
+  fromPkg : String,
+  toPkg : String,
+  alias : String
+}
+
+pub(all) record WorkspaceMetadata {
+  formatVersion : Int,
+  moduleName : String,
+  moduleVersion : String,
+  rootDir : String,
+  targetDir : String,
+  workspaceMembers : Array String,
+  packages : Array PackageMeta,
+  resolveOrder : Array String,
+  edges : Array ResolvedEdge
+}
+
+pub fn defaultTreeOptions : Unit -> TreeOptions
+pub fn defaultTreeOptions () =
+  TreeOptions {
+    duplicatesOnly = false,
+    includeStd = false,
+    outputJson = false,
+    maxDepth = 0,
+    packageFilter = ""
+  }
+
+fn wgStrArrHas : Array String -> String -> Bool
+fn wgStrArrHas arr target =
+  wgStrArrHasLoop arr target 0 (@array.len arr)
+
+fn wgStrArrHasLoop : Array String -> String -> Int -> Int -> Bool
+fn wgStrArrHasLoop arr target i n =
+  if i >= n then false
+  else if @array.get arr i == target then true
+  else wgStrArrHasLoop arr target (i + 1) n
+
+fn wgRecordDepVersions :
+  Array DepNode -> Int -> Int ->
+  Array String -> Map String (Array String) -> Map String (Array (String, String)) ->
+  (Array String, Map String (Array String), Map String (Array (String, String)))
+fn wgRecordDepVersions nodes i n order versionsByName reqsByName =
+  if i >= n then
+    (order, versionsByName, reqsByName)
+  else
+    let nd = @array.get nodes i
+    let nextOrder = if wgStrArrHas order nd.name then order else @array.push order nd.name
+    let curVers = @map.getOr versionsByName nd.name (@array.empty ())
+    let nextVers =
+      if @str.len nd.version > 0 && not (wgStrArrHas curVers nd.version) then
+        @map.set versionsByName nd.name (@array.push curVers nd.version)
+      else
+        versionsByName
+    let curReqs = @map.getOr reqsByName nd.name (@array.empty ())
+    let nextReqs = @map.set reqsByName nd.name (@array.push curReqs (nd.dir, nd.version))
+    wgRecordDepVersions nodes (i + 1) n nextOrder nextVers nextReqs
+
+fn wgCollectDupEntries :
+  Array String -> Map String (Array String) -> Map String (Array (String, String)) ->
+  Int -> Int -> MutableArray DuplicateEntry -> Array DuplicateEntry
+fn wgCollectDupEntries order versionsByName reqsByName i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+  ) else
+    let name = @array.get order i
+    let vers = @map.getOr versionsByName name (@array.empty ())
+    let _ =
+      if @array.len vers > 1 then
+        let reqs = @map.getOr reqsByName name (@array.empty ())
+        @mutableArray.push out (DuplicateEntry {
+          name = name,
+          versions = vers,
+          requirers = reqs
+        })
+      else ()
+    wgCollectDupEntries order versionsByName reqsByName (i + 1) n out
+
+pub fn detectDuplicates : Array DepNode -> Array DuplicateEntry
+pub fn detectDuplicates nodes =
+  let (order, versMap, reqsMap) = wgRecordDepVersions nodes 0 (@array.len nodes) (@array.empty ()) (@map.empty ()) (@map.empty ())
+  wgCollectDupEntries order versMap reqsMap 0 (@array.len order) (@mutableArray.new ())
+
+pub fn buildTreeFromNodes : String -> String -> Array DepNode -> TreeReport
+pub fn buildTreeFromNodes modName rootDir nodes =
+  TreeReport {
+    moduleName = modName,
+    rootDir = rootDir,
+    nodes = nodes,
+    duplicates = detectDuplicates nodes
+  }
+
+fn wgImportPaths : List @pkg.ImportSpec -> Int -> Int -> MutableArray String -> Array String
+fn wgImportPaths imps i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+  ) else (
+    let _ = @mutableArray.push out (@list.get imps i).path
+    wgImportPaths imps (i + 1) n out
+  )
+
+fn wgNodesFromPkgs : List @pkg.PackageInfo -> String -> Int -> Int -> MutableArray DepNode -> Array DepNode
+fn wgNodesFromPkgs pkgs modVer i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+  ) else
+    let p = @list.get pkgs i
+    let ver = if p.isStd then "std" else modVer
+    let _ = @mutableArray.push out (DepNode {
+      name = p.path,
+      version = ver,
+      dir = p.dir,
+      isStd = p.isStd,
+      deps = wgImportPaths p.imports 0 (@list.len p.imports) (@mutableArray.new ())
+    })
+    wgNodesFromPkgs pkgs modVer (i + 1) n out
+
+pub fn buildTreeFromWorkspace : @pkg.WorkspaceGraph -> TreeReport ! [IoError] with { Fs }
+pub fn buildTreeFromWorkspace graph =
+  let modFile = graph.rootDir ++ "/tky.mod"
+  let modVer =
+    if @fs.exists modFile then
+      let (v, _) = parseModVersionAndDeps (@fs.readFile modFile)
+      v
+    else "0.0.0"
+  let nodes = wgNodesFromPkgs graph.packages modVer 0 (@list.len graph.packages) (@mutableArray.new ())
+  buildTreeFromNodes graph.moduleName graph.rootDir nodes
+
+-- ---- ASCII Tree Rendering ----
+
+fn wgIndexNodes : Array DepNode -> Int -> Int -> Map String DepNode -> Map String DepNode
+fn wgIndexNodes nodes i n acc =
+  if i >= n then acc
+  else
+    let nd = @array.get nodes i
+    wgIndexNodes nodes (i + 1) n (@map.set acc nd.name nd)
+
+fn wgFilterDeps : Array String -> Map String DepNode -> Bool -> Int -> Int -> MutableArray String -> Array String
+fn wgFilterDeps deps nodeMap includeStd i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+  ) else
+    let dName = @array.get deps i
+    let skip =
+      if includeStd then false
+      else
+        match @map.getOpt nodeMap dName with
+          | Some child -> child.isStd
+          | None -> @str.startsWith dName "std/"
+    let _ = if not skip then @mutableArray.push out dName else ()
+    wgFilterDeps deps nodeMap includeStd (i + 1) n out
+
+fn wgRenderBranch :
+  String -> Map String DepNode -> TreeOptions ->
+  String -> Bool -> Int -> Set String -> MutableBuffer -> Unit
+fn wgRenderBranch name nodeMap opts prefix isLast depth visiting buf =
+  let branch = if depth == 0 then "" else if isLast then "`-- " else "|-- "
+  let label =
+    match @map.getOpt nodeMap name with
+      | Some nd -> nd.name ++ " v" ++ nd.version
+      | None -> name
+  if @set.has visiting name then
+    @mutableBuffer.pushStr buf (prefix ++ branch ++ label ++ " (*)\n")
+  else (
+    let _ = @mutableBuffer.pushStr buf (prefix ++ branch ++ label ++ "\n")
+    let hitLimit = opts.maxDepth > 0 && depth >= opts.maxDepth
+    if not hitLimit then
+      match @map.getOpt nodeMap name with
+        | None -> ()
+        | Some nd ->
+          let nextVisiting = @set.add visiting name
+          let childPrefix = if depth == 0 then "" else prefix ++ (if isLast then "    " else "|   ")
+          let visible = wgFilterDeps nd.deps nodeMap opts.includeStd 0 (@array.len nd.deps) (@mutableArray.new ())
+          wgRenderChildren visible nodeMap opts childPrefix (depth + 1) nextVisiting 0 (@array.len visible) buf
+    else ()
+  )
+
+fn wgRenderChildren :
+  Array String -> Map String DepNode -> TreeOptions ->
+  String -> Int -> Set String -> Int -> Int -> MutableBuffer -> Unit
+fn wgRenderChildren children nodeMap opts prefix depth visiting i n buf =
+  if i >= n then ()
+  else (
+    let isLast = i + 1 == n
+    let _ = wgRenderBranch (@array.get children i) nodeMap opts prefix isLast depth visiting buf
+    wgRenderChildren children nodeMap opts prefix depth visiting (i + 1) n buf
+  )
+
+fn wgRenderDuplicatesAscii : Array DuplicateEntry -> Int -> Int -> MutableBuffer -> Unit
+fn wgRenderDuplicatesAscii dups i n buf =
+  if i >= n then ()
+  else
+    let d = @array.get dups i
+    let _ = @mutableBuffer.pushStr buf (d.name ++ ":")
+    let _ = wgWriteDupVers d.versions 0 (@array.len d.versions) buf
+    let _ = @mutableBuffer.pushByte buf 10
+    let _ = wgWriteDupReqs d.requirers 0 (@array.len d.requirers) buf
+    wgRenderDuplicatesAscii dups (i + 1) n buf
+
+fn wgWriteDupVers : Array String -> Int -> Int -> MutableBuffer -> Unit
+fn wgWriteDupVers vers i n buf =
+  if i >= n then ()
+  else (
+    let sep = if i > 0 then ", " else " "
+    let _ = @mutableBuffer.pushStr buf (sep ++ "v" ++ @array.get vers i)
+    wgWriteDupVers vers (i + 1) n buf
+  )
+
+fn wgWriteDupReqs : Array (String, String) -> Int -> Int -> MutableBuffer -> Unit
+fn wgWriteDupReqs reqs i n buf =
+  if i >= n then ()
+  else
+    let (dir, ver) = @array.get reqs i
+    let _ = @mutableBuffer.pushStr buf ("  - " ++ dir ++ " (v" ++ ver ++ ")\n")
+    wgWriteDupReqs reqs (i + 1) n buf
+
+pub fn renderTreeAscii : TreeReport -> TreeOptions -> String
+pub fn renderTreeAscii rep opts =
+  let buf = @mutableBuffer.new ()
+  if opts.duplicatesOnly then
+    if @array.len rep.duplicates == 0 then
+      let _ = @mutableBuffer.pushStr buf "no duplicate dependencies found\n"
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out
+    else
+      let _ = wgRenderDuplicatesAscii rep.duplicates 0 (@array.len rep.duplicates) buf
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out
+  else
+    let nodeMap = wgIndexNodes rep.nodes 0 (@array.len rep.nodes) (@map.empty ())
+    let emptySet : Set String = @set.empty ()
+    let _ = wgRenderRoots rep.nodes nodeMap opts emptySet 0 (@array.len rep.nodes) buf
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out
+
+fn wgRenderRoots : Array DepNode -> Map String DepNode -> TreeOptions -> Set String -> Int -> Int -> MutableBuffer -> Unit
+fn wgRenderRoots nodes nodeMap opts emptySet i n buf =
+  if i >= n then ()
+  else
+    let nd = @array.get nodes i
+    let show =
+      if nd.isStd && not opts.includeStd then false
+      else if @str.len opts.packageFilter > 0 then
+        nd.name == opts.packageFilter || @str.contains nd.name opts.packageFilter
+      else true
+    let _ = if show then wgRenderBranch nd.name nodeMap opts "" true 0 emptySet buf else ()
+    wgRenderRoots nodes nodeMap opts emptySet (i + 1) n buf
+
+-- ---- Tree JSON ----
+
+fn wgStrArrToJson : Array String -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgStrArrToJson arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else (
+    let _ = @mutableArray.push out (@json.JStr (@array.get arr i))
+    wgStrArrToJson arr (i + 1) n out
+  )
+
+fn wgReqsToJson : Array (String, String) -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgReqsToJson arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let (dir, ver) = @array.get arr i
+    let _ = @mutableArray.push out (@json.JObj [
+      ("dir", @json.JStr dir),
+      ("version", @json.JStr ver)
+    ])
+    wgReqsToJson arr (i + 1) n out
+
+fn wgDupsToJson : Array DuplicateEntry -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgDupsToJson dups i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let d = @array.get dups i
+    let _ = @mutableArray.push out (@json.JObj [
+      ("name", @json.JStr d.name),
+      ("versions", wgStrArrToJson d.versions 0 (@array.len d.versions) (@mutableArray.new ())),
+      ("requirers", wgReqsToJson d.requirers 0 (@array.len d.requirers) (@mutableArray.new ()))
+    ])
+    wgDupsToJson dups (i + 1) n out
+
+fn wgNodesToJson : Array DepNode -> Bool -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgNodesToJson nodes includeStd i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let nd = @array.get nodes i
+    let _ =
+      if nd.isStd && not includeStd then ()
+      else @mutableArray.push out (@json.JObj [
+        ("name", @json.JStr nd.name),
+        ("version", @json.JStr nd.version),
+        ("dir", @json.JStr nd.dir),
+        ("is_std", @json.JBool nd.isStd),
+        ("deps", wgStrArrToJson nd.deps 0 (@array.len nd.deps) (@mutableArray.new ()))
+      ])
+    wgNodesToJson nodes includeStd (i + 1) n out
+
+pub fn treeReportToJson : TreeReport -> TreeOptions -> @json.Json
+pub fn treeReportToJson rep opts =
+  let dupsJson = wgDupsToJson rep.duplicates 0 (@array.len rep.duplicates) (@mutableArray.new ())
+  if opts.duplicatesOnly then
+    @json.JObj [
+      ("module_name", @json.JStr rep.moduleName),
+      ("root_dir", @json.JStr rep.rootDir),
+      ("duplicates_only", @json.JBool true),
+      ("duplicate_count", @json.JInt (@array.len rep.duplicates)),
+      ("duplicates", dupsJson)
+    ]
+  else
+    @json.JObj [
+      ("module_name", @json.JStr rep.moduleName),
+      ("root_dir", @json.JStr rep.rootDir),
+      ("duplicates_only", @json.JBool false),
+      ("duplicate_count", @json.JInt (@array.len rep.duplicates)),
+      ("nodes", wgNodesToJson rep.nodes opts.includeStd 0 (@array.len rep.nodes) (@mutableArray.new ())),
+      ("duplicates", dupsJson)
+    ]
+
+pub fn renderTreeJson : TreeReport -> TreeOptions -> String
+pub fn renderTreeJson rep opts =
+  @json.stringify (treeReportToJson rep opts)
+
+-- ---- Workspace Metadata JSON (`tky metadata --json`) ----
+
+fn wgImportPairs : List @pkg.ImportSpec -> Int -> Int -> MutableArray (String, String) -> Array (String, String)
+fn wgImportPairs imps i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+  ) else
+    let imp = @list.get imps i
+    let _ = @mutableArray.push out (imp.path, imp.alias)
+    wgImportPairs imps (i + 1) n out
+
+fn wgBuildTargets : @pkg.PackageInfo -> Array TargetMeta
+fn wgBuildTargets p =
+  let out = @mutableArray.new ()
+  let _ =
+    if p.isMain then
+      @mutableArray.push out (TargetMeta { name = p.path, kind = "bin", entry = p.dir ++ "/main.tky" })
+    else
+      @mutableArray.push out (TargetMeta { name = p.path, kind = "lib", entry = p.dir })
+  let _ =
+    if @list.len p.wbtestFiles > 0 || @list.len p.bbtestFiles > 0 then
+      @mutableArray.push out (TargetMeta { name = p.path ++ ":test", kind = "test", entry = p.dir })
+    else ()
+  let res = @mutableArray.toArray out
+  let _ = @mutableArray.clear out
+  res
+
+fn wgCollectMetaPkgs :
+  List @pkg.PackageInfo -> String -> Int -> Int ->
+  MutableArray PackageMeta -> MutableArray String -> MutableArray ResolvedEdge ->
+  (Array PackageMeta, Array String, Array ResolvedEdge)
+fn wgCollectMetaPkgs pkgs modVer i n metaOut orderOut edgeOut =
+  if i >= n then (
+    let mArr = @mutableArray.toArray metaOut
+    let _ = @mutableArray.clear metaOut
+    let oArr = @mutableArray.toArray orderOut
+    let _ = @mutableArray.clear orderOut
+    let eArr = @mutableArray.toArray edgeOut
+    let _ = @mutableArray.clear edgeOut
+    (mArr, oArr, eArr)
+  ) else
+    let p = @list.get pkgs i
+    let ver = if p.isStd then "std" else modVer
+    let deps = wgImportPairs p.imports 0 (@list.len p.imports) (@mutableArray.new ())
+    let _ = wgPushEdges p.path deps 0 (@array.len deps) edgeOut
+    let _ = @mutableArray.push orderOut p.path
+    let _ = @mutableArray.push metaOut (PackageMeta {
+      id = p.pkgId,
+      path = p.path,
+      dir = p.dir,
+      version = ver,
+      isMain = p.isMain,
+      isStd = p.isStd,
+      targets = wgBuildTargets p,
+      dependencies = deps,
+      sourceFiles = @array.fromList p.sourceFiles,
+      wbtestFiles = @array.fromList p.wbtestFiles,
+      bbtestFiles = @array.fromList p.bbtestFiles,
+      cSources = @array.fromList p.cSources,
+      nativeLibs = @array.fromList p.nativeLibs
+    })
+    wgCollectMetaPkgs pkgs modVer (i + 1) n metaOut orderOut edgeOut
+
+fn wgPushEdges : String -> Array (String, String) -> Int -> Int -> MutableArray ResolvedEdge -> Unit
+fn wgPushEdges fromPkg deps i n out =
+  if i >= n then ()
+  else
+    let (toPkg, alias) = @array.get deps i
+    let _ = @mutableArray.push out (ResolvedEdge { fromPkg = fromPkg, toPkg = toPkg, alias = alias })
+    wgPushEdges fromPkg deps (i + 1) n out
+
+pub fn metadataFromGraph : @pkg.WorkspaceGraph -> String -> String -> Array String -> WorkspaceMetadata
+pub fn metadataFromGraph graph modVersion targetDir members =
+  let effTarget = if @str.len targetDir > 0 then targetDir else graph.rootDir ++ "/_build"
+  let (pkgs, order, edges) =
+    wgCollectMetaPkgs graph.packages modVersion 0 (@list.len graph.packages) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
+  WorkspaceMetadata {
+    formatVersion = 1,
+    moduleName = graph.moduleName,
+    moduleVersion = modVersion,
+    rootDir = graph.rootDir,
+    targetDir = effTarget,
+    workspaceMembers = members,
+    packages = pkgs,
+    resolveOrder = order,
+    edges = edges
+  }
+
+pub fn collectWorkspaceMetadata : String -> String -> WorkspaceMetadata ! [IoError] with { Fs, Env }
+pub fn collectWorkspaceMetadata rootDir targetDir =
+  let graph = @pkg.discoverWorkspace rootDir
+  let modFile = rootDir ++ "/tky.mod"
+  let modVer =
+    if @fs.exists modFile then
+      let (v, _) = parseModVersionAndDeps (@fs.readFile modFile)
+      v
+    else "0.0.0"
+  let workFile = rootDir ++ "/tky.work"
+  let members =
+    if @fs.exists workFile then
+      match parseWorkManifest (@fs.readFile workFile) with
+        | Ok wm -> wm.members
+        | Err _ -> @array.empty ()
+    else @array.empty ()
+  metadataFromGraph graph modVer targetDir members
+
+fn wgTargetsToJson : Array TargetMeta -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgTargetsToJson arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let t = @array.get arr i
+    let _ = @mutableArray.push out (@json.JObj [
+      ("name", @json.JStr t.name),
+      ("kind", @json.JStr t.kind),
+      ("entry", @json.JStr t.entry)
+    ])
+    wgTargetsToJson arr (i + 1) n out
+
+fn wgDepsPairsToJson : Array (String, String) -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgDepsPairsToJson arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let (p, a) = @array.get arr i
+    let _ = @mutableArray.push out (@json.JObj [
+      ("path", @json.JStr p),
+      ("alias", @json.JStr a)
+    ])
+    wgDepsPairsToJson arr (i + 1) n out
+
+fn wgPkgsMetaToJson : Array PackageMeta -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgPkgsMetaToJson arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let p = @array.get arr i
+    let _ = @mutableArray.push out (@json.JObj [
+      ("id", @json.JInt p.id),
+      ("path", @json.JStr p.path),
+      ("dir", @json.JStr p.dir),
+      ("version", @json.JStr p.version),
+      ("is_main", @json.JBool p.isMain),
+      ("is_std", @json.JBool p.isStd),
+      ("targets", wgTargetsToJson p.targets 0 (@array.len p.targets) (@mutableArray.new ())),
+      ("dependencies", wgDepsPairsToJson p.dependencies 0 (@array.len p.dependencies) (@mutableArray.new ())),
+      ("source_files", wgStrArrToJson p.sourceFiles 0 (@array.len p.sourceFiles) (@mutableArray.new ())),
+      ("wbtest_files", wgStrArrToJson p.wbtestFiles 0 (@array.len p.wbtestFiles) (@mutableArray.new ())),
+      ("bbtest_files", wgStrArrToJson p.bbtestFiles 0 (@array.len p.bbtestFiles) (@mutableArray.new ())),
+      ("c_sources", wgStrArrToJson p.cSources 0 (@array.len p.cSources) (@mutableArray.new ())),
+      ("native_libs", wgStrArrToJson p.nativeLibs 0 (@array.len p.nativeLibs) (@mutableArray.new ()))
+    ])
+    wgPkgsMetaToJson arr (i + 1) n out
+
+fn wgEdgesToJson : Array ResolvedEdge -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn wgEdgesToJson arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else
+    let e = @array.get arr i
+    let _ = @mutableArray.push out (@json.JObj [
+      ("from", @json.JStr e.fromPkg),
+      ("to", @json.JStr e.toPkg),
+      ("alias", @json.JStr e.alias)
+    ])
+    wgEdgesToJson arr (i + 1) n out
+
+pub fn metadataToJson : WorkspaceMetadata -> @json.Json
+pub fn metadataToJson md =
+  @json.JObj [
+    ("format_version", @json.JInt md.formatVersion),
+    ("module_name", @json.JStr md.moduleName),
+    ("module_version", @json.JStr md.moduleVersion),
+    ("root_dir", @json.JStr md.rootDir),
+    ("target_dir", @json.JStr md.targetDir),
+    ("workspace_members", wgStrArrToJson md.workspaceMembers 0 (@array.len md.workspaceMembers) (@mutableArray.new ())),
+    ("packages", wgPkgsMetaToJson md.packages 0 (@array.len md.packages) (@mutableArray.new ())),
+    ("resolve", @json.JObj [
+      ("order", wgStrArrToJson md.resolveOrder 0 (@array.len md.resolveOrder) (@mutableArray.new ())),
+      ("edges", wgEdgesToJson md.edges 0 (@array.len md.edges) (@mutableArray.new ()))
+    ])
+  ]
+
+pub fn renderMetadataJson : WorkspaceMetadata -> String
+pub fn renderMetadataJson md =
+  @json.stringify (metadataToJson md)
