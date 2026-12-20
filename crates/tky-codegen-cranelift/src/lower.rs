@@ -1244,6 +1244,34 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.ins().call(fref, &[a0]);
                 self.store_unit(dst);
             }
+            BuiltinOp::IoPrint => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_io_print", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::IoEprintln => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_io_eprintln", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::IoReadLine => {
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_io_read_line", &[p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::IoReadBytes => {
+                let n = self.load_i64(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_io_read_bytes", &[types::I64, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[n, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
             BuiltinOp::ClockSleepMs => {
                 let ms = self.load_i64(args[0]);
                 let fref =
@@ -1893,6 +1921,16 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a1 = self.local_ptr(args[1]);
                 let tmp = self.tmp_out_ptr();
                 let fref = self.get_extern_fref("tky_cl_proc_run", &[p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ProcCapture => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_proc_capture", &[p, p, p], Some(types::I32));
                 let call = self.builder.ins().call(fref, &[a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));

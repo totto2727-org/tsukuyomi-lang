@@ -228,6 +228,7 @@ TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out);
 TkyVal tky_env_args(void);
 TkyVal tky_env_get_or(TkyVal key, TkyVal def_val);
 TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out);
+TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out);
 
 bool tky_val_eq(TkyVal a, TkyVal b);
 
@@ -291,6 +292,10 @@ int64_t tky_ref_inc(TkyVal r);
 /* ---- Builtin IO, Clock, Fibers, Scope, Test ---- */
 
 void tky_io_println(TkyVal s);
+void tky_io_print(TkyVal s);
+void tky_io_eprintln(TkyVal s);
+TkyStatus tky_io_read_line(TkyOutcome* out);
+TkyStatus tky_io_read_bytes(int64_t n, TkyOutcome* out);
 int64_t tky_clock_now_ms(void);
 TkyStatus tky_clock_sleep_ms(TkyFiberCtx* ctx, int64_t ms);
 TkyStatus tky_fiber_yield_now(TkyFiberCtx* ctx);
@@ -407,6 +412,7 @@ TkyStatus tky_cl_fs_mkdir_all(const TkyVal* path, TkyOutcome* out);
 void tky_cl_env_args(TkyVal* dst);
 void tky_cl_env_get_or(TkyVal* dst, const TkyVal* key, const TkyVal* def_val);
 TkyStatus tky_cl_proc_run(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out);
+TkyStatus tky_cl_proc_capture(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out);
 uint8_t tky_cl_str_eq_lit(const TkyVal* v, const char* lit);
 void tky_cl_int_to_string(TkyVal* dst, int64_t x);
 uint8_t tky_cl_val_eq(const TkyVal* a, const TkyVal* b);
@@ -435,6 +441,10 @@ int64_t tky_cl_ref_get(const TkyVal* r);
 void tky_cl_ref_set(const TkyVal* r, int64_t v);
 int64_t tky_cl_ref_inc(const TkyVal* r);
 void tky_cl_io_println(const TkyVal* s);
+void tky_cl_io_print(const TkyVal* s);
+void tky_cl_io_eprintln(const TkyVal* s);
+TkyStatus tky_cl_io_read_line(TkyOutcome* out);
+TkyStatus tky_cl_io_read_bytes(int64_t n, TkyOutcome* out);
 TkyStatus tky_cl_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk, TkyOutcome* out);
 TkyStatus tky_cl_fiber_join(TkyFiberCtx* ctx, const TkyVal* fiber_val, TkyOutcome* out);
 TkyStatus tky_cl_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out);

@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -769,6 +770,142 @@ TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
     }
     int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     out->value = tky_int((int64_t)exit_code);
+    return TKY_DONE_OK;
+}
+
+static bool tky_append_bytes(char** buf, size_t* len, size_t* cap, const char* src, size_t n) {
+    if (n == 0) return true;
+    if (*len + n + 1 > *cap) {
+        size_t next = *cap == 0 ? 256 : *cap;
+        while (next < *len + n + 1) next *= 2;
+        char* grown = (char*)realloc(*buf, next);
+        if (!grown) return false;
+        *buf = grown;
+        *cap = next;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return true;
+}
+
+TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
+    const char* prog_s = tky_str_cstr(prog);
+    int64_t argc_extra = tky_list_len(args_list);
+    if (argc_extra < 0) argc_extra = 0;
+
+    int stdout_pipe[2] = { -1, -1 };
+    int stderr_pipe[2] = { -1, -1 };
+    if (pipe(stdout_pipe) != 0) {
+        return tky_make_io_error("failed to create stdout pipe", out);
+    }
+    if (pipe(stderr_pipe) != 0) {
+        close(stdout_pipe[0]);
+        close(stdout_pipe[1]);
+        return tky_make_io_error("failed to create stderr pipe", out);
+    }
+
+    size_t total = (size_t)argc_extra + 2;
+    char** argv = (char**)calloc(total, sizeof(char*));
+    TkyVal* retained = argc_extra > 0 ? (TkyVal*)calloc((size_t)argc_extra, sizeof(TkyVal)) : NULL;
+    argv[0] = (char*)prog_s;
+    for (int64_t i = 0; i < argc_extra; i++) {
+        retained[i] = tky_list_get(args_list, i);
+        argv[i + 1] = (char*)tky_str_cstr(retained[i]);
+    }
+    argv[argc_extra + 1] = NULL;
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, stdout_pipe[0]);
+    posix_spawn_file_actions_addclose(&actions, stderr_pipe[0]);
+    posix_spawn_file_actions_adddup2(&actions, stdout_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, stderr_pipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, stdout_pipe[1]);
+    posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
+
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, prog_s, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    for (int64_t i = 0; i < argc_extra; i++) tky_release(retained[i]);
+    free(retained);
+    free(argv);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+
+    if (rc != 0) {
+        close(stdout_pipe[0]);
+        close(stderr_pipe[0]);
+        char msg[512];
+        snprintf(msg, sizeof(msg), "failed to spawn '%s': %s", prog_s, strerror(rc));
+        return tky_make_io_error(msg, out);
+    }
+
+    char* out_buf = NULL;
+    size_t out_len = 0, out_cap = 0;
+    char* err_buf = NULL;
+    size_t err_len = 0, err_cap = 0;
+    bool oom = false;
+
+    struct pollfd pfds[2];
+    pfds[0].fd = stdout_pipe[0];
+    pfds[0].events = POLLIN;
+    pfds[1].fd = stderr_pipe[0];
+    pfds[1].events = POLLIN;
+    int open_fds = 2;
+    char chunk[4096];
+
+    while (open_fds > 0) {
+        int prc = poll(pfds, 2, -1);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (pfds[i].fd < 0) continue;
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t n = read(pfds[i].fd, chunk, sizeof(chunk));
+                if (n > 0) {
+                    if (i == 0) {
+                        if (!tky_append_bytes(&out_buf, &out_len, &out_cap, chunk, (size_t)n)) oom = true;
+                    } else {
+                        if (!tky_append_bytes(&err_buf, &err_len, &err_cap, chunk, (size_t)n)) oom = true;
+                    }
+                } else if (n == 0 || (n < 0 && errno != EINTR)) {
+                    close(pfds[i].fd);
+                    pfds[i].fd = -1;
+                    open_fds--;
+                }
+            }
+        }
+    }
+    if (pfds[0].fd >= 0) close(pfds[0].fd);
+    if (pfds[1].fd >= 0) close(pfds[1].fd);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            free(out_buf);
+            free(err_buf);
+            return tky_make_io_error("waitpid failed", out);
+        }
+    }
+    if (oom) {
+        free(out_buf);
+        free(err_buf);
+        return tky_make_io_error("out of memory capturing process output", out);
+    }
+
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    TkyVal out_s = tky_str_new(out_buf ? out_buf : "", out_len);
+    TkyVal err_s = tky_str_new(err_buf ? err_buf : "", err_len);
+    free(out_buf);
+    free(err_buf);
+    TkyVal fields[3] = { tky_int((int64_t)exit_code), out_s, err_s };
+    TkyVal tup = tky_box_new(TKY_OBJ_TUPLE, 0, 3, fields);
+    tky_release(out_s);
+    tky_release(err_s);
+    out->value = tup;
     return TKY_DONE_OK;
 }
 
@@ -2808,6 +2945,71 @@ void tky_io_println(TkyVal s) {
     fflush(stdout);
 }
 
+void tky_io_print(TkyVal s) {
+    size_t len = tky_str_len(s);
+    if (len > 0) {
+        (void)fwrite(tky_str_cstr(s), 1, len, stdout);
+    }
+    fflush(stdout);
+}
+
+void tky_io_eprintln(TkyVal s) {
+    size_t len = tky_str_len(s);
+    if (len > 0) {
+        (void)fwrite(tky_str_cstr(s), 1, len, stderr);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+TkyStatus tky_io_read_line(TkyOutcome* out) {
+    char* line = NULL;
+    size_t cap = 0;
+    ssize_t n = getline(&line, &cap, stdin);
+    if (n < 0) {
+        free(line);
+        if (ferror(stdin)) {
+            clearerr(stdin);
+            return tky_make_io_error("failed to read line from stdin", out);
+        }
+        out->value = tky_str_new("", 0);
+        return TKY_DONE_OK;
+    }
+    out->value = tky_str_new(line, (size_t)n);
+    free(line);
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_io_read_bytes(int64_t n, TkyOutcome* out) {
+    if (n <= 0) {
+        out->value = tky_str_new("", 0);
+        return TKY_DONE_OK;
+    }
+    size_t target = (size_t)n;
+    char* buf = (char*)malloc(target + 1);
+    if (!buf) {
+        return tky_make_io_error("out of memory in readBytes", out);
+    }
+    size_t total = 0;
+    while (total < target) {
+        size_t got = fread(buf + total, 1, target - total, stdin);
+        if (got == 0) {
+            if (ferror(stdin)) {
+                clearerr(stdin);
+                free(buf);
+                return tky_make_io_error("failed to read bytes from stdin", out);
+            }
+            free(buf);
+            return tky_make_io_error("unexpected EOF in readBytes", out);
+        }
+        total += got;
+    }
+    buf[total] = '\0';
+    out->value = tky_str_new(buf, total);
+    free(buf);
+    return TKY_DONE_OK;
+}
+
 void tky_test_assert_eq(TkyVal a, TkyVal b) {
     if (!tky_val_eq(a, b)) {
         fprintf(stderr, "TEST ASSERTION FAILED: values are not equal (tags %u vs %u, i64 %" PRId64 " vs %" PRId64 ")\n",
@@ -3045,6 +3247,22 @@ int64_t tky_cl_ref_inc(const TkyVal* r) {
 
 void tky_cl_io_println(const TkyVal* s) {
     tky_io_println(*s);
+}
+
+void tky_cl_io_print(const TkyVal* s) {
+    tky_io_print(*s);
+}
+
+void tky_cl_io_eprintln(const TkyVal* s) {
+    tky_io_eprintln(*s);
+}
+
+TkyStatus tky_cl_io_read_line(TkyOutcome* out) {
+    return tky_io_read_line(out);
+}
+
+TkyStatus tky_cl_io_read_bytes(int64_t n, TkyOutcome* out) {
+    return tky_io_read_bytes(n, out);
 }
 
 TkyStatus tky_cl_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk, TkyOutcome* out) {
@@ -3297,6 +3515,10 @@ void tky_cl_env_get_or(TkyVal* dst, const TkyVal* key, const TkyVal* def_val) {
 
 TkyStatus tky_cl_proc_run(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out) {
     return tky_proc_run(*prog, *args_list, out);
+}
+
+TkyStatus tky_cl_proc_capture(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out) {
+    return tky_proc_capture(*prog, *args_list, out);
 }
 
 int tky_cl_main(int argc, char** argv, TkyMainFn entry) {

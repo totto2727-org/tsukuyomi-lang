@@ -2028,6 +2028,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 fn lookup_builtin_op(alias: &str, name: &str) -> Option<BuiltinOp> {
     match (alias, name) {
         ("io", "println") => Some(BuiltinOp::IoPrintln),
+        ("io", "print") => Some(BuiltinOp::IoPrint),
+        ("io", "eprintln") => Some(BuiltinOp::IoEprintln),
+        ("io", "readLine") => Some(BuiltinOp::IoReadLine),
+        ("io", "readBytes") => Some(BuiltinOp::IoReadBytes),
         ("clock", "sleepMs") => Some(BuiltinOp::ClockSleepMs),
         ("clock", "nowMs") => Some(BuiltinOp::ClockNowMs),
         ("fiber", "yieldNow") => Some(BuiltinOp::FiberYieldNow),
@@ -2098,6 +2102,7 @@ fn lookup_builtin_op(alias: &str, name: &str) -> Option<BuiltinOp> {
         ("env", "args") => Some(BuiltinOp::EnvArgs),
         ("env", "getOr") => Some(BuiltinOp::EnvGetOr),
         ("proc", "run") => Some(BuiltinOp::ProcRun),
+        ("proc", "capture") => Some(BuiltinOp::ProcCapture),
         ("list", "len") => Some(BuiltinOp::ListLen),
         ("list", "get") => Some(BuiltinOp::ListGet),
         ("list", "map") => Some(BuiltinOp::ListMap),

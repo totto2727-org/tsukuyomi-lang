@@ -233,6 +233,10 @@ pub enum MirPatCond {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinOp {
     IoPrintln,
+    IoPrint,
+    IoEprintln,
+    IoReadLine,
+    IoReadBytes,
     ClockSleepMs,
     ClockNowMs,
     FiberYieldNow,
@@ -304,6 +308,7 @@ pub enum BuiltinOp {
     EnvArgs,
     EnvGetOr,
     ProcRun,
+    ProcCapture,
     ListLen,
     ListGet,
     ListMap,
