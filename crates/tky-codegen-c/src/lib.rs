@@ -283,7 +283,8 @@ pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
     // Standard C main entry point with automatic Perceus RC zero-leak verification
     if !program.entry_fn.is_empty() {
         let _ = writeln!(src, "#ifndef TKY_BUILD_LIB");
-        let _ = writeln!(src, "int main(void) {{");
+        let _ = writeln!(src, "int main(int argc, char** argv) {{");
+        let _ = writeln!(src, "    tky_set_args(argc, argv);");
         let _ = writeln!(src, "    int rc = tky_runtime_run({});", program.entry_fn);
         let _ = writeln!(src, "    int64_t leaks = tky_live_allocations();");
         let _ = writeln!(src, "    if (rc == 0 && leaks != 0) {{");
@@ -340,17 +341,17 @@ impl<'a> CEmitter<'a> {
         if uses_tmp_out {
             let _ = writeln!(self.out, "    TkyOutcome tmp_out = {{ tky_unit() }};");
         }
-        for i in 0..f.locals_count {
-            let _ = writeln!(self.out, "    TkyVal v{} = tky_unit();", i);
+        if f.locals_count > 0 {
+            let _ = writeln!(self.out, "    TkyVal v[{}] = {{0}};", f.locals_count);
         }
         self.out.push_str(&body_buf);
-        let _ = writeln!(self.out, "    out->value = v{};", f.ret_local);
-        let _ = writeln!(self.out, "    v{} = tky_unit();", f.ret_local);
+        let _ = writeln!(self.out, "    out->value = v[{}];", f.ret_local);
+        let _ = writeln!(self.out, "    v[{}] = tky_unit();", f.ret_local);
         if uses_cleanup {
             let _ = writeln!(self.out, "cleanup:");
         }
-        for i in 0..f.locals_count {
-            let _ = writeln!(self.out, "    tky_release(v{});", i);
+        if f.locals_count > 0 {
+            let _ = writeln!(self.out, "    for (size_t _i = 0; _i < {}; _i++) tky_release(v[_i]);", f.locals_count);
         }
         let _ = writeln!(self.out, "    return st;");
         let _ = writeln!(self.out, "}}\n");
@@ -385,30 +386,30 @@ impl<'a> CEmitter<'a> {
         if uses_tmp_out {
             let _ = writeln!(self.out, "    TkyOutcome tmp_out = {{ tky_unit() }};");
         }
-        for i in 0..c.locals_count {
-            let _ = writeln!(self.out, "    TkyVal v{} = tky_unit();", i);
+        if c.locals_count > 0 {
+            let _ = writeln!(self.out, "    TkyVal v[{}] = {{0}};", c.locals_count);
         }
         self.out.push_str(&body_buf);
-        let _ = writeln!(self.out, "    out->value = v{};", c.ret_local);
-        let _ = writeln!(self.out, "    v{} = tky_unit();", c.ret_local);
+        let _ = writeln!(self.out, "    out->value = v[{}];", c.ret_local);
+        let _ = writeln!(self.out, "    v[{}] = tky_unit();", c.ret_local);
         if uses_cleanup {
             let _ = writeln!(self.out, "cleanup:");
         }
-        for i in 0..c.locals_count {
-            let _ = writeln!(self.out, "    tky_release(v{});", i);
+        if c.locals_count > 0 {
+            let _ = writeln!(self.out, "    for (size_t _i = 0; _i < {}; _i++) tky_release(v[_i]);", c.locals_count);
         }
         let _ = writeln!(self.out, "    return st;");
         let _ = writeln!(self.out, "}}\n");
     }
 
     fn emit_set_local(&mut self, indent: &str, dst: LocalId, rhs_expr: &str) {
-        let _ = writeln!(self.out, "{}{{ TkyVal _nv = {}; tky_release(v{}); v{} = _nv; }}", indent, rhs_expr, dst, dst);
+        let _ = writeln!(self.out, "{}{{ TkyVal _nv = {}; tky_release(v[{}]); v[{}] = _nv; }}", indent, rhs_expr, dst, dst);
     }
 
     fn emit_check_status(&mut self, indent: &str, dst: Option<LocalId>) {
         if let Some(&(cid, err_local)) = self.catch_stack.last() {
             let _ = writeln!(self.out, "{}if (st == TKY_DONE_ERR) {{", indent);
-            let _ = writeln!(self.out, "{}    tky_release(v{}); v{} = tmp_out.value; tmp_out.value = tky_unit();", indent, err_local, err_local);
+            let _ = writeln!(self.out, "{}    tky_release(v[{}]); v[{}] = tmp_out.value; tmp_out.value = tky_unit();", indent, err_local, err_local);
             let _ = writeln!(self.out, "{}    st = TKY_DONE_OK; goto catch_{};", indent, cid);
             let _ = writeln!(self.out, "{}}}", indent);
             let _ = writeln!(self.out, "{}if (st != TKY_DONE_OK) {{ tky_release(tmp_out.value); tmp_out.value = tky_unit(); goto cleanup; }}", indent);
@@ -416,7 +417,7 @@ impl<'a> CEmitter<'a> {
             let _ = writeln!(self.out, "{}if (st != TKY_DONE_OK) {{ out->value = tmp_out.value; tmp_out.value = tky_unit(); goto cleanup; }}", indent);
         }
         if let Some(d) = dst {
-            let _ = writeln!(self.out, "{}tky_release(v{}); v{} = tmp_out.value; tmp_out.value = tky_unit();", indent, d, d);
+            let _ = writeln!(self.out, "{}tky_release(v[{}]); v[{}] = tmp_out.value; tmp_out.value = tky_unit();", indent, d, d);
         } else {
             let _ = writeln!(self.out, "{}tky_release(tmp_out.value); tmp_out.value = tky_unit();", indent);
         }
@@ -430,7 +431,7 @@ impl<'a> CEmitter<'a> {
             }
             MirStmt::AssignCopy { dst, src } => {
                 let src_expr = match src {
-                    MirPlace::Local(id) => format!("tky_retain(v{})", id),
+                    MirPlace::Local(id) => format!("tky_retain(v[{}])", id),
                     MirPlace::Param(idx) => {
                         if self.is_closure {
                             format!("tky_retain(argv[{}])", idx)
@@ -443,7 +444,7 @@ impl<'a> CEmitter<'a> {
                 self.emit_set_local(indent, *dst, &src_expr);
             }
             MirStmt::Release(id) => {
-                let _ = writeln!(self.out, "{}tky_release(v{}); v{} = tky_unit();", indent, id, id);
+                let _ = writeln!(self.out, "{}tky_release(v[{}]); v[{}] = tky_unit();", indent, id, id);
             }
             MirStmt::ConstInt { dst, value } => {
                 self.emit_set_local(indent, *dst, &format!("tky_int({}LL)", value));
@@ -460,27 +461,27 @@ impl<'a> CEmitter<'a> {
             }
             MirStmt::Unary { dst, op, operand } => {
                 let expr = match op {
-                    UnOp::Neg => format!("tky_int(-v{}.i64)", operand),
-                    UnOp::Not => format!("tky_bool(!v{}.b)", operand),
+                    UnOp::Neg => format!("tky_int(-v[{}].i64)", operand),
+                    UnOp::Not => format!("tky_bool(!v[{}].b)", operand),
                 };
                 self.emit_set_local(indent, *dst, &expr);
             }
             MirStmt::Binary { dst, op, lhs, rhs } => {
                 let expr = match op {
-                    BinOp::Add => format!("tky_int(v{}.i64 + v{}.i64)", lhs, rhs),
-                    BinOp::Sub => format!("tky_int(v{}.i64 - v{}.i64)", lhs, rhs),
-                    BinOp::Mul => format!("tky_int(v{}.i64 * v{}.i64)", lhs, rhs),
-                    BinOp::Div => format!("tky_int(v{}.i64 / v{}.i64)", lhs, rhs),
-                    BinOp::Mod => format!("tky_int(v{}.i64 % v{}.i64)", lhs, rhs),
-                    BinOp::Eq => format!("tky_bool(tky_val_eq(v{}, v{}))", lhs, rhs),
-                    BinOp::Neq => format!("tky_bool(!tky_val_eq(v{}, v{}))", lhs, rhs),
-                    BinOp::Lt => format!("tky_bool(v{}.i64 < v{}.i64)", lhs, rhs),
-                    BinOp::Le => format!("tky_bool(v{}.i64 <= v{}.i64)", lhs, rhs),
-                    BinOp::Gt => format!("tky_bool(v{}.i64 > v{}.i64)", lhs, rhs),
-                    BinOp::Ge => format!("tky_bool(v{}.i64 >= v{}.i64)", lhs, rhs),
-                    BinOp::And => format!("tky_bool(v{}.b && v{}.b)", lhs, rhs),
-                    BinOp::Or => format!("tky_bool(v{}.b || v{}.b)", lhs, rhs),
-                    BinOp::Concat => format!("tky_str_concat(v{}, v{})", lhs, rhs),
+                    BinOp::Add => format!("tky_int(v[{}].i64 + v[{}].i64)", lhs, rhs),
+                    BinOp::Sub => format!("tky_int(v[{}].i64 - v[{}].i64)", lhs, rhs),
+                    BinOp::Mul => format!("tky_int(v[{}].i64 * v[{}].i64)", lhs, rhs),
+                    BinOp::Div => format!("tky_int(v[{}].i64 / v[{}].i64)", lhs, rhs),
+                    BinOp::Mod => format!("tky_int(v[{}].i64 % v[{}].i64)", lhs, rhs),
+                    BinOp::Eq => format!("tky_bool(tky_val_eq(v[{}], v[{}]))", lhs, rhs),
+                    BinOp::Neq => format!("tky_bool(!tky_val_eq(v[{}], v[{}]))", lhs, rhs),
+                    BinOp::Lt => format!("tky_bool(v[{}].i64 < v[{}].i64)", lhs, rhs),
+                    BinOp::Le => format!("tky_bool(v[{}].i64 <= v[{}].i64)", lhs, rhs),
+                    BinOp::Gt => format!("tky_bool(v[{}].i64 > v[{}].i64)", lhs, rhs),
+                    BinOp::Ge => format!("tky_bool(v[{}].i64 >= v[{}].i64)", lhs, rhs),
+                    BinOp::And => format!("tky_bool(v[{}].b && v[{}].b)", lhs, rhs),
+                    BinOp::Or => format!("tky_bool(v[{}].b || v[{}].b)", lhs, rhs),
+                    BinOp::Concat => format!("tky_str_concat(v[{}], v[{}])", lhs, rhs),
                 };
                 self.emit_set_local(indent, *dst, &expr);
             }
@@ -495,23 +496,23 @@ impl<'a> CEmitter<'a> {
                     self.emit_set_local(indent, *dst, &format!("tky_box_new({}, {}, 0, NULL)", kind_c, tag));
                 } else {
                     let id = self.fresh_id();
-                    let args_s: Vec<String> = fields.iter().map(|f| format!("v{}", f)).collect();
+                    let args_s: Vec<String> = fields.iter().map(|f| format!("v[{}]", f)).collect();
                     let _ = writeln!(self.out, "{}TkyVal _bf_{}[] = {{ {} }};", indent, id, args_s.join(", "));
                     self.emit_set_local(indent, *dst, &format!("tky_box_new({}, {}, {}, _bf_{})", kind_c, tag, fields.len(), id));
                 }
             }
             MirStmt::BoxGet { dst, target, index } => {
-                self.emit_set_local(indent, *dst, &format!("tky_box_get(v{}, {})", target, index));
+                self.emit_set_local(indent, *dst, &format!("tky_box_get(v[{}], {})", target, index));
             }
             MirStmt::BoxTag { dst, target } => {
-                self.emit_set_local(indent, *dst, &format!("tky_int((int64_t)tky_box_tag(v{}))", target));
+                self.emit_set_local(indent, *dst, &format!("tky_int((int64_t)tky_box_tag(v[{}]))", target));
             }
             MirStmt::MakeList { dst, elems } => {
                 if elems.is_empty() {
                     self.emit_set_local(indent, *dst, "tky_list_new(0, NULL)");
                 } else {
                     let id = self.fresh_id();
-                    let args_s: Vec<String> = elems.iter().map(|e| format!("v{}", e)).collect();
+                    let args_s: Vec<String> = elems.iter().map(|e| format!("v[{}]", e)).collect();
                     let _ = writeln!(self.out, "{}TkyVal _ls_{}[] = {{ {} }};", indent, id, args_s.join(", "));
                     self.emit_set_local(indent, *dst, &format!("tky_list_new({}, _ls_{})", elems.len(), id));
                 }
@@ -521,7 +522,7 @@ impl<'a> CEmitter<'a> {
                     self.emit_set_local(indent, *dst, &format!("tky_closure_new({}, 0, NULL)", fn_symbol));
                 } else {
                     let id = self.fresh_id();
-                    let args_s: Vec<String> = captures.iter().map(|c| format!("v{}", c)).collect();
+                    let args_s: Vec<String> = captures.iter().map(|c| format!("v[{}]", c)).collect();
                     let _ = writeln!(self.out, "{}TkyVal _cp_{}[] = {{ {} }};", indent, id, args_s.join(", "));
                     self.emit_set_local(indent, *dst, &format!("tky_closure_new({}, {}, _cp_{})", fn_symbol, captures.len(), id));
                 }
@@ -530,7 +531,7 @@ impl<'a> CEmitter<'a> {
                 let env_ptr = env_var.as_deref().map(|s| format!("&{}", s)).unwrap_or_else(|| "env".to_string());
                 let _ = write!(self.out, "{}st = {}(ctx, {}", indent, symbol, env_ptr);
                 for a in args {
-                    let _ = write!(self.out, ", v{}", a);
+                    let _ = write!(self.out, ", v[{}]", a);
                 }
                 let _ = writeln!(self.out, ", &tmp_out);");
                 self.emit_check_status(indent, Some(*dst));
@@ -540,16 +541,16 @@ impl<'a> CEmitter<'a> {
                 if args.is_empty() {
                     let _ = writeln!(
                         self.out,
-                        "{}st = tky_closure_call(ctx, {}, v{}, 0, NULL, &tmp_out);",
+                        "{}st = tky_closure_call(ctx, {}, v[{}], 0, NULL, &tmp_out);",
                         indent, env_ptr, closure
                     );
                 } else {
                     let id = self.fresh_id();
-                    let args_s: Vec<String> = args.iter().map(|a| format!("v{}", a)).collect();
+                    let args_s: Vec<String> = args.iter().map(|a| format!("v[{}]", a)).collect();
                     let _ = writeln!(self.out, "{}TkyVal _ca_{}[] = {{ {} }};", indent, id, args_s.join(", "));
                     let _ = writeln!(
                         self.out,
-                        "{}st = tky_closure_call(ctx, {}, v{}, {}, _ca_{}, &tmp_out);",
+                        "{}st = tky_closure_call(ctx, {}, v[{}], {}, _ca_{}, &tmp_out);",
                         indent, env_ptr, closure, args.len(), id
                     );
                 }
@@ -559,11 +560,11 @@ impl<'a> CEmitter<'a> {
                 let env_ptr = env_var.as_deref().map(|s| format!("&{}", s)).unwrap_or_else(|| "env".to_string());
                 match builtin {
                     BuiltinOp::IoPrintln => {
-                        let _ = writeln!(self.out, "{}tky_io_println(v{});", indent, args[0]);
+                        let _ = writeln!(self.out, "{}tky_io_println(v[{}]);", indent, args[0]);
                         self.emit_set_local(indent, *dst, "tky_unit()");
                     }
                     BuiltinOp::ClockSleepMs => {
-                        let _ = writeln!(self.out, "{}st = tky_clock_sleep_ms(ctx, v{}.i64);", indent, args[0]);
+                        let _ = writeln!(self.out, "{}st = tky_clock_sleep_ms(ctx, v[{}].i64);", indent, args[0]);
                         let _ = writeln!(self.out, "{}if (st != TKY_DONE_OK) {{ goto cleanup; }}", indent);
                         self.emit_set_local(indent, *dst, "tky_unit()");
                     }
@@ -579,17 +580,17 @@ impl<'a> CEmitter<'a> {
                         self.emit_set_local(indent, *dst, "tky_int(tky_fiber_worker_id(ctx))");
                     }
                     BuiltinOp::FiberFork => {
-                        let _ = writeln!(self.out, "{}st = tky_fiber_fork(ctx, {}, v{}, &tmp_out);", indent, env_ptr, args[0]);
+                        let _ = writeln!(self.out, "{}st = tky_fiber_fork(ctx, {}, v[{}], &tmp_out);", indent, env_ptr, args[0]);
                         self.emit_check_status(indent, Some(*dst));
                     }
                     BuiltinOp::FiberJoin => {
-                        let _ = writeln!(self.out, "{}st = tky_fiber_join(ctx, v{}, &tmp_out);", indent, args[0]);
+                        let _ = writeln!(self.out, "{}st = tky_fiber_join(ctx, v[{}], &tmp_out);", indent, args[0]);
                         self.emit_check_status(indent, Some(*dst));
                     }
                     BuiltinOp::FiberZip => {
                         let _ = writeln!(
                             self.out,
-                            "{}st = tky_fiber_zip(ctx, {}, v{}, v{}, &tmp_out);",
+                            "{}st = tky_fiber_zip(ctx, {}, v[{}], v[{}], &tmp_out);",
                             indent, env_ptr, args[0], args[1]
                         );
                         self.emit_check_status(indent, Some(*dst));
@@ -597,7 +598,7 @@ impl<'a> CEmitter<'a> {
                     BuiltinOp::FiberAll => {
                         let _ = writeln!(
                             self.out,
-                            "{}st = tky_fiber_all(ctx, {}, v{}, &tmp_out);",
+                            "{}st = tky_fiber_all(ctx, {}, v[{}], &tmp_out);",
                             indent, env_ptr, args[0]
                         );
                         self.emit_check_status(indent, Some(*dst));
@@ -605,36 +606,159 @@ impl<'a> CEmitter<'a> {
                     BuiltinOp::ScopeAcquireRelease => {
                         let _ = writeln!(
                             self.out,
-                            "{}st = tky_scope_acquire_release(ctx, {}, v{}, v{}, v{}, &tmp_out);",
+                            "{}st = tky_scope_acquire_release(ctx, {}, v[{}], v[{}], v[{}], &tmp_out);",
                             indent, env_ptr, args[0], args[1], args[2]
                         );
                         self.emit_check_status(indent, Some(*dst));
                     }
                     BuiltinOp::SlabFromList => {
-                        self.emit_set_local(indent, *dst, &format!("tky_slab_from_list(v{})", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_slab_from_list(v[{}])", args[0]));
                     }
                     BuiltinOp::SlabLen => {
-                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_slab_len(v{}))", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_slab_len(v[{}]))", args[0]));
                     }
                     BuiltinOp::SlabGet => {
-                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_slab_get(v{}, v{}.i64))", args[0], args[1]));
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_slab_get(v[{}], v[{}].i64))", args[0], args[1]));
                     }
                     BuiltinOp::IntToString => {
-                        self.emit_set_local(indent, *dst, &format!("tky_int_to_string(v{}.i64)", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_int_to_string(v[{}].i64)", args[0]));
                     }
                     BuiltinOp::StrConcat => {
-                        self.emit_set_local(indent, *dst, &format!("tky_str_concat(v{}, v{})", args[0], args[1]));
+                        self.emit_set_local(indent, *dst, &format!("tky_str_concat(v[{}], v[{}])", args[0], args[1]));
+                    }
+                    BuiltinOp::StrLen => {
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_str_len_i64(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::StrByteAt => {
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_str_byte_at(v[{}], v[{}].i64))", args[0], args[1]));
+                    }
+                    BuiltinOp::StrSlice => {
+                        self.emit_set_local(indent, *dst, &format!("tky_str_slice(v[{}], v[{}].i64, v[{}].i64)", args[0], args[1], args[2]));
+                    }
+                    BuiltinOp::StrFromByte => {
+                        self.emit_set_local(indent, *dst, &format!("tky_str_from_byte(v[{}].i64)", args[0]));
+                    }
+                    BuiltinOp::StrParseInt => {
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_str_parse_int(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::StrContains => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_str_contains(v[{}], v[{}]))", args[0], args[1]));
+                    }
+                    BuiltinOp::StrStartsWith => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_str_starts_with(v[{}], v[{}]))", args[0], args[1]));
+                    }
+                    BuiltinOp::StrEndsWith => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_str_ends_with(v[{}], v[{}]))", args[0], args[1]));
+                    }
+                    BuiltinOp::StrTrim => {
+                        self.emit_set_local(indent, *dst, &format!("tky_str_trim(v[{}])", args[0]));
+                    }
+                    BuiltinOp::StrSplit => {
+                        self.emit_set_local(indent, *dst, &format!("tky_str_split(v[{}], v[{}])", args[0], args[1]));
+                    }
+                    BuiltinOp::BufNew => {
+                        self.emit_set_local(indent, *dst, "tky_buf_new()");
+                    }
+                    BuiltinOp::BufPushStr => {
+                        let _ = writeln!(self.out, "{}tky_buf_push_str(v[{}], v[{}]);", indent, args[0], args[1]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::BufPushByte => {
+                        let _ = writeln!(self.out, "{}tky_buf_push_byte(v[{}], v[{}].i64);", indent, args[0], args[1]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::BufLen => {
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_buf_len(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::BufToString => {
+                        self.emit_set_local(indent, *dst, &format!("tky_buf_to_string(v[{}])", args[0]));
+                    }
+                    BuiltinOp::VecNew => {
+                        self.emit_set_local(indent, *dst, "tky_vec_new()");
+                    }
+                    BuiltinOp::VecPush => {
+                        let _ = writeln!(self.out, "{}tky_vec_push(v[{}], v[{}]);", indent, args[0], args[1]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::VecGet => {
+                        self.emit_set_local(indent, *dst, &format!("tky_vec_get(v[{}], v[{}].i64)", args[0], args[1]));
+                    }
+                    BuiltinOp::VecSet => {
+                        let _ = writeln!(self.out, "{}tky_vec_set(v[{}], v[{}].i64, v[{}]);", indent, args[0], args[1], args[2]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::VecLen => {
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_vec_len(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::VecToList => {
+                        self.emit_set_local(indent, *dst, &format!("tky_vec_to_list(v[{}])", args[0]));
+                    }
+                    BuiltinOp::MapNew => {
+                        self.emit_set_local(indent, *dst, "tky_map_new()");
+                    }
+                    BuiltinOp::MapSet => {
+                        let _ = writeln!(self.out, "{}tky_map_set(v[{}], v[{}], v[{}]);", indent, args[0], args[1], args[2]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::MapGetOr => {
+                        self.emit_set_local(indent, *dst, &format!("tky_map_get_or(v[{}], v[{}], v[{}])", args[0], args[1], args[2]));
+                    }
+                    BuiltinOp::MapHas => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_map_has(v[{}], v[{}]))", args[0], args[1]));
+                    }
+                    BuiltinOp::MapRemove => {
+                        let _ = writeln!(self.out, "{}tky_map_remove(v[{}], v[{}]);", indent, args[0], args[1]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::MapKeys => {
+                        self.emit_set_local(indent, *dst, &format!("tky_map_keys(v[{}])", args[0]));
+                    }
+                    BuiltinOp::FsReadFile => {
+                        let _ = writeln!(self.out, "{}st = tky_fs_read_file(v[{}], &tmp_out);", indent, args[0]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::FsWriteFile => {
+                        let _ = writeln!(self.out, "{}st = tky_fs_write_file(v[{}], v[{}], &tmp_out);", indent, args[0], args[1]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::FsWriteBuf => {
+                        let _ = writeln!(self.out, "{}st = tky_fs_write_buf(v[{}], v[{}], &tmp_out);", indent, args[0], args[1]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::FsListDir => {
+                        let _ = writeln!(self.out, "{}st = tky_fs_list_dir(v[{}], &tmp_out);", indent, args[0]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::FsIsDir => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_fs_is_dir(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::FsExists => {
+                        self.emit_set_local(indent, *dst, &format!("tky_bool(tky_fs_exists(v[{}]))", args[0]));
+                    }
+                    BuiltinOp::FsMkdirAll => {
+                        let _ = writeln!(self.out, "{}st = tky_fs_mkdir_all(v[{}], &tmp_out);", indent, args[0]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::EnvArgs => {
+                        self.emit_set_local(indent, *dst, "tky_env_args()");
+                    }
+                    BuiltinOp::EnvGetOr => {
+                        self.emit_set_local(indent, *dst, &format!("tky_env_get_or(v[{}], v[{}])", args[0], args[1]));
+                    }
+                    BuiltinOp::ProcRun => {
+                        let _ = writeln!(self.out, "{}st = tky_proc_run(v[{}], v[{}], &tmp_out);", indent, args[0], args[1]);
+                        self.emit_check_status(indent, Some(*dst));
                     }
                     BuiltinOp::ListLen => {
-                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_list_len(v{}))", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_list_len(v[{}]))", args[0]));
                     }
                     BuiltinOp::ListGet => {
-                        self.emit_set_local(indent, *dst, &format!("tky_list_get(v{}, v{}.i64)", args[0], args[1]));
+                        self.emit_set_local(indent, *dst, &format!("tky_list_get(v[{}], v[{}].i64)", args[0], args[1]));
                     }
                     BuiltinOp::ListMap => {
                         let _ = writeln!(
                             self.out,
-                            "{}st = tky_list_map(ctx, {}, v{}, v{}, &tmp_out);",
+                            "{}st = tky_list_map(ctx, {}, v[{}], v[{}], &tmp_out);",
                             indent, env_ptr, args[0], args[1]
                         );
                         self.emit_check_status(indent, Some(*dst));
@@ -642,34 +766,34 @@ impl<'a> CEmitter<'a> {
                     BuiltinOp::ListFold => {
                         let _ = writeln!(
                             self.out,
-                            "{}st = tky_list_fold(ctx, {}, v{}, v{}, v{}, &tmp_out);",
+                            "{}st = tky_list_fold(ctx, {}, v[{}], v[{}], v[{}], &tmp_out);",
                             indent, env_ptr, args[0], args[1], args[2]
                         );
                         self.emit_check_status(indent, Some(*dst));
                     }
                     BuiltinOp::TestAssertEq => {
-                        let _ = writeln!(self.out, "{}tky_test_assert_eq(v{}, v{});", indent, args[0], args[1]);
+                        let _ = writeln!(self.out, "{}tky_test_assert_eq(v[{}], v[{}]);", indent, args[0], args[1]);
                         self.emit_set_local(indent, *dst, "tky_unit()");
                     }
                     BuiltinOp::TestAssertTrue => {
-                        let _ = writeln!(self.out, "{}tky_test_assert_true(v{}.b);", indent, args[0]);
+                        let _ = writeln!(self.out, "{}tky_test_assert_true(v[{}].b);", indent, args[0]);
                         self.emit_set_local(indent, *dst, "tky_unit()");
                     }
                     BuiltinOp::RtLiveAllocations => {
                         self.emit_set_local(indent, *dst, "tky_int(tky_live_allocations())");
                     }
                     BuiltinOp::RefNew => {
-                        self.emit_set_local(indent, *dst, &format!("tky_ref_new(v{}.i64)", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_ref_new(v[{}].i64)", args[0]));
                     }
                     BuiltinOp::RefGet => {
-                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_ref_get(v{}))", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_ref_get(v[{}]))", args[0]));
                     }
                     BuiltinOp::RefSet => {
-                        let _ = writeln!(self.out, "{}tky_ref_set(v{}, v{}.i64);", indent, args[0], args[1]);
+                        let _ = writeln!(self.out, "{}tky_ref_set(v[{}], v[{}].i64);", indent, args[0], args[1]);
                         self.emit_set_local(indent, *dst, "tky_unit()");
                     }
                     BuiltinOp::RefInc => {
-                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_ref_inc(v{}))", args[0]));
+                        self.emit_set_local(indent, *dst, &format!("tky_int(tky_ref_inc(v[{}]))", args[0]));
                     }
                 }
             }
@@ -677,12 +801,12 @@ impl<'a> CEmitter<'a> {
                 let mut call_args = Vec::new();
                 for (alocal, fty) in args {
                     let expr = match fty {
-                        ForeignTy::Int => format!("v{}.i64", alocal),
-                        ForeignTy::Bool => format!("v{}.b", alocal),
-                        ForeignTy::String => format!("tky_str_cstr(v{})", alocal),
+                        ForeignTy::Int => format!("v[{}].i64", alocal),
+                        ForeignTy::Bool => format!("v[{}].b", alocal),
+                        ForeignTy::String => format!("tky_str_cstr(v[{}])", alocal),
                         ForeignTy::Unit => continue,
-                        ForeignTy::SlabInt => format!("(const TkySlab*)v{}.obj", alocal),
-                        ForeignTy::Val => format!("v{}", alocal),
+                        ForeignTy::SlabInt => format!("(const TkySlab*)v[{}].obj", alocal),
+                        ForeignTy::Val => format!("v[{}]", alocal),
                     };
                     call_args.push(expr);
                 }
@@ -703,38 +827,38 @@ impl<'a> CEmitter<'a> {
                 self.emit_set_local(indent, *dst, &format!("tky_env_get_cap_op({}, {}, {})", env_ptr, cap_slot, op_idx));
             }
             MirStmt::MakeLayerSingle { dst, cap_slot, vtable } => {
-                self.emit_set_local(indent, *dst, &format!("tky_layer_single({}, v{})", cap_slot, vtable));
+                self.emit_set_local(indent, *dst, &format!("tky_layer_single({}, v[{}])", cap_slot, vtable));
             }
             MirStmt::LayerMerge { dst, base, other } => {
-                self.emit_set_local(indent, *dst, &format!("tky_layer_merge(v{}, v{})", base, other));
+                self.emit_set_local(indent, *dst, &format!("tky_layer_merge(v[{}], v[{}])", base, other));
             }
             MirStmt::WithLayerEnv { env_name, parent_env, layer, body } => {
                 let parent_ptr = parent_env.as_deref().map(|s| format!("&{}", s)).unwrap_or_else(|| "env".to_string());
                 let _ = writeln!(self.out, "{}TkyEnv {};", indent, env_name);
-                let _ = writeln!(self.out, "{}tky_env_apply_layer(&{}, {}, v{});", indent, env_name, parent_ptr, layer);
+                let _ = writeln!(self.out, "{}tky_env_apply_layer(&{}, {}, v[{}]);", indent, env_name, parent_ptr, layer);
                 for s in body {
                     self.emit_stmt(s, indent);
                 }
             }
             MirStmt::Raise { err } => {
                 if let Some(&(cid, err_local)) = self.catch_stack.last() {
-                    let _ = writeln!(self.out, "{}tky_release(v{}); v{} = tky_retain(v{}); goto catch_{};", indent, err_local, err_local, err, cid);
+                    let _ = writeln!(self.out, "{}tky_release(v[{}]); v[{}] = tky_retain(v[{}]); goto catch_{};", indent, err_local, err_local, err, cid);
                 } else {
-                    let _ = writeln!(self.out, "{}out->value = tky_retain(v{}); st = TKY_DONE_ERR; goto cleanup;", indent, err);
+                    let _ = writeln!(self.out, "{}out->value = tky_retain(v[{}]); st = TKY_DONE_ERR; goto cleanup;", indent, err);
                 }
             }
             MirStmt::If { cond, then_body, else_body, dst, then_val, else_val } => {
                 let inner_indent = format!("{}    ", indent);
-                let _ = writeln!(self.out, "{}if (v{}.b) {{", indent, cond);
+                let _ = writeln!(self.out, "{}if (v[{}].b) {{", indent, cond);
                 for s in then_body {
                     self.emit_stmt(s, &inner_indent);
                 }
-                self.emit_set_local(&inner_indent, *dst, &format!("tky_retain(v{})", then_val));
+                self.emit_set_local(&inner_indent, *dst, &format!("tky_retain(v[{}])", then_val));
                 let _ = writeln!(self.out, "{}}} else {{", indent);
                 for s in else_body {
                     self.emit_stmt(s, &inner_indent);
                 }
-                self.emit_set_local(&inner_indent, *dst, &format!("tky_retain(v{})", else_val));
+                self.emit_set_local(&inner_indent, *dst, &format!("tky_retain(v[{}])", else_val));
                 let _ = writeln!(self.out, "{}}}", indent);
             }
             MirStmt::Catch { try_body, try_val, err_local, arms, dst } => {
@@ -745,11 +869,11 @@ impl<'a> CEmitter<'a> {
                     self.emit_stmt(s, indent);
                 }
                 self.catch_stack.pop();
-                self.emit_set_local(indent, *dst, &format!("tky_retain(v{})", try_val));
+                self.emit_set_local(indent, *dst, &format!("tky_retain(v[{}])", try_val));
                 let _ = writeln!(self.out, "{}goto catch_done_{};", indent, done_id);
                 let _ = writeln!(self.out, "catch_{}: {{", cid);
                 let inner = format!("{}    ", indent);
-                let _ = writeln!(self.out, "{}uint32_t _etag_{} = tky_box_tag(v{});", inner, cid, err_local);
+                let _ = writeln!(self.out, "{}uint32_t _etag_{} = tky_box_tag(v[{}]);", inner, cid, err_local);
                 for (i, arm) in arms.iter().enumerate() {
                     let kw = if i == 0 { "if" } else { "else if" };
                     match arm.error_tag {
@@ -762,23 +886,23 @@ impl<'a> CEmitter<'a> {
                     }
                     let arm_ind = format!("{}    ", inner);
                     if let Some(eb) = arm.err_bind {
-                        self.emit_set_local(&arm_ind, eb, &format!("tky_retain(v{})", err_local));
+                        self.emit_set_local(&arm_ind, eb, &format!("tky_retain(v[{}])", err_local));
                     }
                     for (fidx, bl) in &arm.field_binds {
-                        self.emit_set_local(&arm_ind, *bl, &format!("tky_box_get(v{}, {})", err_local, fidx));
+                        self.emit_set_local(&arm_ind, *bl, &format!("tky_box_get(v[{}], {})", err_local, fidx));
                     }
                     for s in &arm.body {
                         self.emit_stmt(s, &arm_ind);
                     }
-                    self.emit_set_local(&arm_ind, *dst, &format!("tky_retain(v{})", arm.result_val));
+                    self.emit_set_local(&arm_ind, *dst, &format!("tky_retain(v[{}])", arm.result_val));
                     let _ = writeln!(self.out, "{}}}", inner);
                 }
                 // Unmatched error -> re-raise to outer catch or cleanup!
                 let _ = writeln!(self.out, "{}else {{", inner);
                 if let Some(&(outer_cid, outer_err)) = self.catch_stack.last() {
-                    let _ = writeln!(self.out, "{}    tky_release(v{}); v{} = tky_retain(v{}); goto catch_{};", inner, outer_err, outer_err, err_local, outer_cid);
+                    let _ = writeln!(self.out, "{}    tky_release(v[{}]); v[{}] = tky_retain(v[{}]); goto catch_{};", inner, outer_err, outer_err, err_local, outer_cid);
                 } else {
-                    let _ = writeln!(self.out, "{}    out->value = tky_retain(v{}); st = TKY_DONE_ERR; goto cleanup;", inner, err_local);
+                    let _ = writeln!(self.out, "{}    out->value = tky_retain(v[{}]); st = TKY_DONE_ERR; goto cleanup;", inner, err_local);
                 }
                 let _ = writeln!(self.out, "{}}}", inner);
                 let _ = writeln!(self.out, "{}}}", indent);
@@ -793,36 +917,36 @@ impl<'a> CEmitter<'a> {
                             let _ = writeln!(self.out, "{}{} (true) {{", indent, kw);
                         }
                         MirPatCond::IntEq(v) => {
-                            let _ = writeln!(self.out, "{}{} (v{}.i64 == {}LL) {{", indent, kw, scrutinee, v);
+                            let _ = writeln!(self.out, "{}{} (v[{}].i64 == {}LL) {{", indent, kw, scrutinee, v);
                         }
                         MirPatCond::BoolEq(b) => {
-                            let _ = writeln!(self.out, "{}{} (v{}.b == {}) {{", indent, kw, scrutinee, if *b { "true" } else { "false" });
+                            let _ = writeln!(self.out, "{}{} (v[{}].b == {}) {{", indent, kw, scrutinee, if *b { "true" } else { "false" });
                         }
                         MirPatCond::StrEq(s) => {
                             let esc = escape_c_str(s);
-                            let _ = writeln!(self.out, "{}{} (strcmp(tky_str_cstr(v{}), \"{}\") == 0) {{", indent, kw, scrutinee, esc);
+                            let _ = writeln!(self.out, "{}{} (strcmp(tky_str_cstr(v[{}]), \"{}\") == 0) {{", indent, kw, scrutinee, esc);
                         }
                         MirPatCond::TagEq(t) => {
-                            let _ = writeln!(self.out, "{}{} (tky_box_tag(v{}) == {}) {{", indent, kw, scrutinee, t);
+                            let _ = writeln!(self.out, "{}{} (tky_box_tag(v[{}]) == {}) {{", indent, kw, scrutinee, t);
                         }
                     }
                     for (path, bl) in &arm.binds {
                         if path.is_empty() {
-                            self.emit_set_local(&inner, *bl, &format!("tky_retain(v{})", scrutinee));
+                            self.emit_set_local(&inner, *bl, &format!("tky_retain(v[{}])", scrutinee));
                         } else if path.len() == 1 {
-                            self.emit_set_local(&inner, *bl, &format!("tky_box_get(v{}, {})", scrutinee, path[0]));
+                            self.emit_set_local(&inner, *bl, &format!("tky_box_get(v[{}], {})", scrutinee, path[0]));
                         } else {
-                            let _ = writeln!(self.out, "{}{{ TkyVal _cur = tky_retain(v{});", inner, scrutinee);
+                            let _ = writeln!(self.out, "{}{{ TkyVal _cur = tky_retain(v[{}]);", inner, scrutinee);
                             for idx in path {
                                 let _ = writeln!(self.out, "{}  TkyVal _nxt = tky_box_get(_cur, {}); tky_release(_cur); _cur = _nxt;", inner, idx);
                             }
-                            let _ = writeln!(self.out, "{}  tky_release(v{}); v{} = _cur; }}", inner, bl, bl);
+                            let _ = writeln!(self.out, "{}  tky_release(v[{}]); v[{}] = _cur; }}", inner, bl, bl);
                         }
                     }
                     for s in &arm.body {
                         self.emit_stmt(s, &inner);
                     }
-                    self.emit_set_local(&inner, *dst, &format!("tky_retain(v{})", arm.result_val));
+                    self.emit_set_local(&inner, *dst, &format!("tky_retain(v[{}])", arm.result_val));
                     let _ = writeln!(self.out, "{}}}", indent);
                 }
             }

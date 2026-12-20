@@ -34,8 +34,13 @@ typedef enum {
     TKY_OBJ_ERROR   = 8,
     TKY_OBJ_FIBER   = 9,
     TKY_OBJ_LAYER   = 10,
-    TKY_OBJ_REF     = 11
+    TKY_OBJ_REF     = 11,
+    TKY_OBJ_BUF     = 12,
+    TKY_OBJ_VEC     = 13,
+    TKY_OBJ_MAP     = 14
 } TkyObjKind;
+
+#define TKY_BUILTIN_IO_ERROR_TAG 900002U
 
 typedef struct TkyObjHeader TkyObjHeader;
 
@@ -172,6 +177,52 @@ const char* tky_str_cstr(TkyVal v);
 size_t tky_str_len(TkyVal v);
 TkyVal tky_str_concat(TkyVal a, TkyVal b);
 TkyVal tky_int_to_string(int64_t x);
+int64_t tky_str_len_i64(TkyVal s);
+int64_t tky_str_byte_at(TkyVal s, int64_t idx);
+TkyVal tky_str_slice(TkyVal s, int64_t start, int64_t end);
+TkyVal tky_str_from_byte(int64_t b);
+int64_t tky_str_parse_int(TkyVal s);
+bool tky_str_contains(TkyVal hay, TkyVal needle);
+bool tky_str_starts_with(TkyVal s, TkyVal prefix);
+bool tky_str_ends_with(TkyVal s, TkyVal suffix);
+TkyVal tky_str_trim(TkyVal s);
+TkyVal tky_str_split(TkyVal s, TkyVal sep);
+
+/* Buf (growable byte & string builder) */
+TkyVal tky_buf_new(void);
+void tky_buf_push_str(TkyVal buf, TkyVal s);
+void tky_buf_push_byte(TkyVal buf, int64_t b);
+int64_t tky_buf_len(TkyVal buf);
+TkyVal tky_buf_to_string(TkyVal buf);
+
+/* Vec (growable dynamic array with Perceus RC) */
+TkyVal tky_vec_new(void);
+void tky_vec_push(TkyVal vec, TkyVal val);
+TkyVal tky_vec_get(TkyVal vec, int64_t idx);
+void tky_vec_set(TkyVal vec, int64_t idx, TkyVal val);
+int64_t tky_vec_len(TkyVal vec);
+TkyVal tky_vec_to_list(TkyVal vec);
+
+/* Map (string-keyed map with Perceus RC) */
+TkyVal tky_map_new(void);
+void tky_map_set(TkyVal map, TkyVal key, TkyVal val);
+TkyVal tky_map_get_or(TkyVal map, TkyVal key, TkyVal def_val);
+bool tky_map_has(TkyVal map, TkyVal key);
+void tky_map_remove(TkyVal map, TkyVal key);
+TkyVal tky_map_keys(TkyVal map);
+
+/* Fs, Env, Proc */
+void tky_set_args(int argc, char** argv);
+TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out);
+TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out);
+TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out);
+TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out);
+bool tky_fs_is_dir(TkyVal path);
+bool tky_fs_exists(TkyVal path);
+TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out);
+TkyVal tky_env_args(void);
+TkyVal tky_env_get_or(TkyVal key, TkyVal def_val);
+TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out);
 
 bool tky_val_eq(TkyVal a, TkyVal b);
 

@@ -26,11 +26,19 @@ impl fmt::Display for CapId {
 }
 
 pub const BUILTIN_REFINEMENT_ERROR_TAG: u32 = 900_001;
+pub const BUILTIN_IO_ERROR_TAG: u32 = 900_002;
 
 pub fn builtin_refinement_error_id() -> DefId {
     DefId {
         pkg: usize::MAX,
         name: "RefinementError".to_string(),
+    }
+}
+
+pub fn builtin_io_error_id() -> DefId {
+    DefId {
+        pkg: usize::MAX,
+        name: "IoError".to_string(),
     }
 }
 
@@ -75,9 +83,12 @@ pub enum Ty {
     Unit,
     Never,
     Ref,
+    Buf,
     Var(TyVarId),
     Tuple(Vec<Ty>),
     List(Box<Ty>),
+    Vec(Box<Ty>),
+    Map(Box<Ty>),
     Slab(Box<Ty>),
     Fiber(Box<Ty>, EffectRow),
     Named(DefId),
@@ -103,6 +114,7 @@ impl fmt::Display for Ty {
             Ty::Unit => write!(f, "Unit"),
             Ty::Never => write!(f, "Never"),
             Ty::Ref => write!(f, "Ref"),
+            Ty::Buf => write!(f, "Buf"),
             Ty::Var(id) => write!(f, "?t{}", id),
             Ty::Tuple(elems) => {
                 write!(f, "(")?;
@@ -115,6 +127,8 @@ impl fmt::Display for Ty {
                 write!(f, ")")
             }
             Ty::List(inner) => write!(f, "List {}", inner),
+            Ty::Vec(inner) => write!(f, "Vec {}", inner),
+            Ty::Map(inner) => write!(f, "Map {}", inner),
             Ty::Slab(inner) => write!(f, "Slab {}", inner),
             Ty::Fiber(inner, _) => write!(f, "Fiber {}", inner),
             Ty::Named(d) => write!(f, "{}", d.name),

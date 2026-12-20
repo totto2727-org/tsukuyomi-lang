@@ -18,4 +18,5 @@ ignore = [
   "crates/tky-syntax/**",
   "crates/tky-types/**",
   "examples/**",
+  "selfhost/**",
 ]

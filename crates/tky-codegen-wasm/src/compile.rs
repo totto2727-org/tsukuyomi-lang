@@ -1,6 +1,7 @@
 //! Direct MIR-to-Wasm binary compiler (zero LLVM).
 
 use crate::runtime::*;
+use crate::runtime_stdlib::detect_stdlib_features;
 use crate::wasm_enc::{BlockType, ExportKind, FuncBody, ValType, WasmModule};
 use std::collections::HashMap;
 use tky_mir::*;
@@ -32,7 +33,8 @@ pub fn compile_mir_to_wasm(program: &MirProgram) -> CompiledWasm {
     }
 
     // 2. Declare runtime imports, globals, and helper functions
-    let rt = RuntimeIdx::declare_all(&mut m, heap_base);
+    let stdlib_feat = detect_stdlib_features(program);
+    let rt = RuntimeIdx::declare_all(&mut m, heap_base, stdlib_feat);
 
     // 3. Declare all closure functions (and add them to funcref table)
     let mut closure_table_idx: HashMap<String, u32> = HashMap::new();
@@ -1164,6 +1166,34 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_push_str_ptr_len(&mut self, local: LocalId) {
+        self.b.i32_const(0);
+        self.b.local_set(self.cur_t);
+        self.b.i32_const(0);
+        self.b.local_set(self.tmp_i32);
+        self.b.local_get(self.v_tag[local]);
+        self.b.i32_const(TKY_TAG_OBJ);
+        self.b.i32_eq();
+        self.b.if_(BlockType::Empty);
+        self.b.local_get(self.v_val[local]);
+        self.b.i32_wrap_i64();
+        self.b.local_tee(self.tmp_i32);
+        self.b.i32_const(0);
+        self.b.i32_ne();
+        self.b.if_(BlockType::Empty);
+        self.b.local_get(self.tmp_i32);
+        self.b.i32_const(20);
+        self.b.i32_add();
+        self.b.local_set(self.cur_t);
+        self.b.local_get(self.tmp_i32);
+        self.b.i32_load(2, 16);
+        self.b.local_set(self.tmp_i32);
+        self.b.end();
+        self.b.end();
+        self.b.local_get(self.cur_t);
+        self.b.local_get(self.tmp_i32);
+    }
+
     fn emit_builtin(
         &mut self,
         dst: LocalId,
@@ -1331,6 +1361,264 @@ impl<'a> FnEmitter<'a> {
                 self.b.local_get(self.v_val[args[1]]);
                 self.b.call(self.rt.str_concat);
                 self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::StrLen => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.str_len);
+                self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::StrByteAt => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.str_byte_at);
+                self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::StrSlice => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.local_get(self.v_val[args[2]]);
+                self.b.call(self.rt.str_slice);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::StrFromByte => {
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.str_from_byte);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::StrParseInt => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.str_parse_int);
+                self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::StrContains => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.str_contains);
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::StrStartsWith => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.str_starts_with);
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::StrEndsWith => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.str_ends_with);
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::StrTrim => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.str_trim);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::StrSplit => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.str_split);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::BufNew => {
+                self.b.call(self.rt.buf_new);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::BufPushStr => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.buf_push_str);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::BufPushByte => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.buf_push_byte);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::BufLen => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.buf_len);
+                self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::BufToString => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.buf_to_string);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::VecNew => {
+                self.b.call(self.rt.vec_new);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::VecPush => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.vec_push);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::VecGet => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.vec_get);
+                self.emit_move_tmp_out_to_local(dst);
+            }
+            BuiltinOp::VecSet => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.local_get(self.v_tag[args[2]]);
+                self.b.local_get(self.v_val[args[2]]);
+                self.b.call(self.rt.vec_set);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::VecLen => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.vec_len);
+                self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::VecToList => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.vec_to_list);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::MapNew => {
+                self.b.call(self.rt.map_new);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::MapSet => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.local_get(self.v_tag[args[2]]);
+                self.b.local_get(self.v_val[args[2]]);
+                self.b.call(self.rt.map_set);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::MapGetOr => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.local_get(self.v_tag[args[2]]);
+                self.b.local_get(self.v_val[args[2]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.map_get_or);
+                self.emit_move_tmp_out_to_local(dst);
+            }
+            BuiltinOp::MapHas => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.map_has);
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::MapRemove => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.call(self.rt.map_remove);
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::MapKeys => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.call(self.rt.map_keys);
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::FsReadFile => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_fs_read_file.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::FsWriteFile => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.emit_push_str_ptr_len(args[1]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_fs_write_file.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::FsWriteBuf => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.i32_wrap_i64();
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_fs_write_buf.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::FsListDir => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_fs_list_dir.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::FsIsDir => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.call(self.rt.host_fs_is_dir.unwrap());
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::FsExists => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.call(self.rt.host_fs_exists.unwrap());
+                self.emit_set_bool_from_stack(dst);
+            }
+            BuiltinOp::FsMkdirAll => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_fs_mkdir_all.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::EnvArgs => {
+                self.b.call(self.rt.host_env_args.unwrap());
+                self.emit_set_obj_from_stack(dst);
+            }
+            BuiltinOp::EnvGetOr => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.local_get(self.v_tag[args[1]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_env_get_or.unwrap());
+                self.emit_move_tmp_out_to_local(dst);
+            }
+            BuiltinOp::ProcRun => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.i32_wrap_i64();
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_proc_run.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
             }
             BuiltinOp::ListLen => {
                 self.b.local_get(self.v_tag[args[0]]);

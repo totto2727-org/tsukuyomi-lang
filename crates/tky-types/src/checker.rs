@@ -167,6 +167,7 @@ pub struct CheckedWorkspace {
     /// Global capability slot mapping
     pub cap_slots: BTreeMap<DefId, u32>,
     pub builtin_refinement_error: ErrorInfo,
+    pub builtin_io_error: ErrorInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +203,8 @@ impl Unifier {
             }
             Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| self.resolve(e)).collect()),
             Ty::List(inner) => Ty::List(Box::new(self.resolve(inner))),
+            Ty::Vec(inner) => Ty::Vec(Box::new(self.resolve(inner))),
+            Ty::Map(inner) => Ty::Map(Box::new(self.resolve(inner))),
             Ty::Slab(inner) => Ty::Slab(Box::new(self.resolve(inner))),
             Ty::Fiber(inner, eff) => Ty::Fiber(Box::new(self.resolve(inner)), eff.clone()),
             Ty::Fn { params, ret, effects } => Ty::Fn {
@@ -234,6 +237,8 @@ impl Unifier {
                 Ok(())
             }
             (Ty::List(x), Ty::List(y)) => self.unify(&x, &y),
+            (Ty::Vec(x), Ty::Vec(y)) => self.unify(&x, &y),
+            (Ty::Map(x), Ty::Map(y)) => self.unify(&x, &y),
             (Ty::Slab(x), Ty::Slab(y)) => self.unify(&x, &y),
             (Ty::Fiber(x, _), Ty::Fiber(y, _)) => self.unify(&x, &y),
             (
@@ -264,6 +269,13 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         fields: vec![("message".to_string(), Ty::String)],
     };
     error_tags.insert(builtin_refinement_error.id.clone(), BUILTIN_REFINEMENT_ERROR_TAG);
+    let builtin_io_error = ErrorInfo {
+        id: builtin_io_error_id(),
+        vis: Visibility::PubAll,
+        tag: BUILTIN_IO_ERROR_TAG,
+        fields: vec![("message".to_string(), Ty::String)],
+    };
+    error_tags.insert(builtin_io_error.id.clone(), BUILTIN_IO_ERROR_TAG);
 
     // Parse and initialize all packages in topological order
     let mut parsed_pkg_files: Vec<Vec<(PathBuf, ModuleFile)>> = Vec::with_capacity(graph.packages.len());
@@ -684,6 +696,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 unifier: &mut unifier,
                 locals,
                 builtin_refinement_error: &builtin_refinement_error,
+                builtin_io_error: &builtin_io_error,
             };
             let (pred_ty, pred_eff) = ctx.check_expr(&rdef.predicate)?;
             ctx.unifier.unify(&Ty::Bool, &pred_ty).map_err(|m| TypeError {
@@ -731,6 +744,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     unifier: &mut unifier,
                     locals: BTreeMap::new(),
                     builtin_refinement_error: &builtin_refinement_error,
+                builtin_io_error: &builtin_io_error,
                 };
                 let (actual_ty, actual_eff) = ctx.check_expr(&impl_op.body)?;
                 ctx.unifier.unify(op_ty, &actual_ty).map_err(|m| TypeError {
@@ -777,6 +791,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     unifier: &mut unifier,
                     locals: locals.clone(),
                     builtin_refinement_error: &builtin_refinement_error,
+                builtin_io_error: &builtin_io_error,
                 };
                 // Type-check `requires` clauses
                 for req in &finfo.requires {
@@ -907,13 +922,17 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     });
                 }
                 for cap in &effective.caps {
-                    let allowed = matches!(cap, CapId::Builtin(s) if s == "Io" || s == "Clock");
+                    let allowed = matches!(
+                        cap,
+                        CapId::Builtin(s)
+                            if s == "Io" || s == "Clock" || s == "Fs" || s == "Env" || s == "Proc"
+                    );
                     if !allowed {
                         return Err(TypeError {
                             file: finfo.file.clone(),
                             span: finfo.span,
                             message: format!(
-                                "`main` may only require default runtime capabilities {{Io, Clock}}, found unprovided capability `{}`",
+                                "`main` may only require default runtime capabilities {{Io, Clock, Fs, Env, Proc}}, found unprovided capability `{}`",
                                 cap
                             ),
                         });
@@ -932,6 +951,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 unifier: &mut unifier,
                 locals: BTreeMap::new(),
                 builtin_refinement_error: &builtin_refinement_error,
+                builtin_io_error: &builtin_io_error,
             };
             let (_, eff) = ctx.check_expr(&tdecl.body)?;
             if !eff.errors.is_empty() {
@@ -987,6 +1007,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             unifier: &mut unifier,
                             locals: BTreeMap::new(),
                             builtin_refinement_error: &builtin_refinement_error,
+                builtin_io_error: &builtin_io_error,
                         };
                         let (_, eff) = ctx.check_expr(&tdecl.body)?;
                         if !eff.errors.is_empty() {
@@ -1021,6 +1042,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         error_tags,
         cap_slots,
         builtin_refinement_error,
+        builtin_io_error,
     })
 }
 
@@ -1109,7 +1131,9 @@ fn resolve_cap_name(
     file: &Path,
     q: &QualifiedName,
 ) -> Result<CapId, TypeError> {
-    if q.alias.is_none() && (q.name == "Io" || q.name == "Clock") {
+    if q.alias.is_none()
+        && matches!(q.name.as_str(), "Io" | "Clock" | "Fs" | "Env" | "Proc")
+    {
         return Ok(CapId::Builtin(q.name.clone()));
     }
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
@@ -1142,6 +1166,12 @@ fn resolve_error_name(
             return Ok(err.id.clone());
         }
         return Ok(builtin_refinement_error_id());
+    }
+    if q.alias.is_none() && q.name == "IoError" {
+        if let Some(err) = packages[current_pkg].errors.get(&q.name) {
+            return Ok(err.id.clone());
+        }
+        return Ok(builtin_io_error_id());
     }
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
     let Some(err) = packages[pid].errors.get(&q.name) else {
@@ -1186,6 +1216,7 @@ fn resolve_type_expr(
                     "Unit" => return Ok(Ty::Unit),
                     "Never" => return Ok(Ty::Never),
                     "Ref" => return Ok(Ty::Ref),
+                    "Buf" => return Ok(Ty::Buf),
                     _ => {}
                 }
             }
@@ -1241,6 +1272,8 @@ fn resolve_type_expr(
                 let inner = resolve_type_expr(packages, current_pkg, imports, file, &args[0])?;
                 match head.name.as_str() {
                     "List" => return Ok(Ty::List(Box::new(inner))),
+                    "Vec" => return Ok(Ty::Vec(Box::new(inner))),
+                    "Map" => return Ok(Ty::Map(Box::new(inner))),
                     "Slab" => return Ok(Ty::Slab(Box::new(inner))),
                     "Fiber" => return Ok(Ty::Fiber(Box::new(inner), EffectRow::pure())),
                     _ => {}
@@ -1278,6 +1311,7 @@ struct ExprChecker<'a> {
     unifier: &'a mut Unifier,
     locals: BTreeMap<String, Ty>,
     builtin_refinement_error: &'a ErrorInfo,
+    builtin_io_error: &'a ErrorInfo,
 }
 
 impl<'a> ExprChecker<'a> {
@@ -1701,6 +1735,14 @@ impl<'a> ExprChecker<'a> {
             }
             return Ok(self.builtin_refinement_error);
         }
+        if q.alias.is_none() && q.name == "IoError" {
+            if let Some(pid) = self.current_pkg {
+                if let Some(err) = self.packages[pid].errors.get(&q.name) {
+                    return Ok(err);
+                }
+            }
+            return Ok(self.builtin_io_error);
+        }
         let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, q, self.file)?;
         let Some(err) = self.packages[pid].errors.get(&q.name) else {
             return Err(self.err(span, format!("unknown error `{}`", q.name)));
@@ -1910,6 +1952,20 @@ impl<'a> ExprChecker<'a> {
                 self.unifier.unify(fty, &vty).map_err(|m| self.err(span, m))?;
             }
             return Ok((Ty::Error(err.id.clone()), eff));
+        }
+
+        if name.alias.is_none() && (name.name == "IoError" || name.name == "RefinementError") {
+            let err_info = self.lookup_error(name, span)?;
+            let mut eff = EffectRow::pure();
+            for (fname, fty) in &err_info.fields {
+                let Some((_, fexpr)) = fields.iter().find(|(n, _)| n == fname) else {
+                    return Err(self.err(span, format!("missing field `{}` in error `{}`", fname, err_info.id.name)));
+                };
+                let (vty, veff) = self.check_expr(fexpr)?;
+                eff.union(&veff);
+                self.unifier.unify(fty, &vty).map_err(|m| self.err(span, m))?;
+            }
+            return Ok((Ty::Error(err_info.id.clone()), eff));
         }
 
         Err(self.err(span, format!("unknown record or error `{}`", name.name)))
@@ -2129,6 +2185,15 @@ impl<'a> ExprChecker<'a> {
         io_eff.caps.insert(CapId::Builtin("Io".to_string()));
         let mut clock_eff = EffectRow::pure();
         clock_eff.caps.insert(CapId::Builtin("Clock".to_string()));
+        let mut fs_eff = EffectRow::pure();
+        fs_eff.caps.insert(CapId::Builtin("Fs".to_string()));
+        let mut fs_io_err_eff = fs_eff.clone();
+        fs_io_err_eff.errors.insert(builtin_io_error_id());
+        let mut env_eff = EffectRow::pure();
+        env_eff.caps.insert(CapId::Builtin("Env".to_string()));
+        let mut proc_eff = EffectRow::pure();
+        proc_eff.caps.insert(CapId::Builtin("Proc".to_string()));
+        proc_eff.errors.insert(builtin_io_error_id());
 
         match (alias, name) {
             ("io", "println") => Some(Ty::Fn {
@@ -2186,6 +2251,227 @@ impl<'a> ExprChecker<'a> {
                 params: vec![Ty::String, Ty::String],
                 ret: Box::new(Ty::String),
                 effects: EffectRow::pure(),
+            }),
+            ("str", "len") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Int),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "byteAt") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::Int],
+                ret: Box::new(Ty::Int),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "slice") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::Int, Ty::Int],
+                ret: Box::new(Ty::String),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "fromByte") => Some(Ty::Fn {
+                params: vec![Ty::Int],
+                ret: Box::new(Ty::String),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "parseInt") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Int),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "contains") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::String],
+                ret: Box::new(Ty::Bool),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "startsWith") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::String],
+                ret: Box::new(Ty::Bool),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "endsWith") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::String],
+                ret: Box::new(Ty::Bool),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "trim") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::String),
+                effects: EffectRow::pure(),
+            }),
+            ("str", "split") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::String],
+                ret: Box::new(Ty::List(Box::new(Ty::String))),
+                effects: EffectRow::pure(),
+            }),
+            ("buf", "new") => Some(Ty::Fn {
+                params: vec![Ty::Unit],
+                ret: Box::new(Ty::Buf),
+                effects: EffectRow::pure(),
+            }),
+            ("buf", "pushStr") => Some(Ty::Fn {
+                params: vec![Ty::Buf, Ty::String],
+                ret: Box::new(Ty::Unit),
+                effects: EffectRow::pure(),
+            }),
+            ("buf", "pushByte") => Some(Ty::Fn {
+                params: vec![Ty::Buf, Ty::Int],
+                ret: Box::new(Ty::Unit),
+                effects: EffectRow::pure(),
+            }),
+            ("buf", "len") => Some(Ty::Fn {
+                params: vec![Ty::Buf],
+                ret: Box::new(Ty::Int),
+                effects: EffectRow::pure(),
+            }),
+            ("buf", "toString") => Some(Ty::Fn {
+                params: vec![Ty::Buf],
+                ret: Box::new(Ty::String),
+                effects: EffectRow::pure(),
+            }),
+            ("vec", "new") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Unit],
+                    ret: Box::new(Ty::Vec(Box::new(a))),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("vec", "push") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Vec(Box::new(a.clone())), a],
+                    ret: Box::new(Ty::Unit),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("vec", "get") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Vec(Box::new(a.clone())), Ty::Int],
+                    ret: Box::new(a),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("vec", "set") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Vec(Box::new(a.clone())), Ty::Int, a],
+                    ret: Box::new(Ty::Unit),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("vec", "len") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Vec(Box::new(a))],
+                    ret: Box::new(Ty::Int),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("vec", "toList") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Vec(Box::new(a.clone()))],
+                    ret: Box::new(Ty::List(Box::new(a))),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("map", "new") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Unit],
+                    ret: Box::new(Ty::Map(Box::new(a))),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("map", "set") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Map(Box::new(a.clone())), Ty::String, a],
+                    ret: Box::new(Ty::Unit),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("map", "getOr") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Map(Box::new(a.clone())), Ty::String, a.clone()],
+                    ret: Box::new(a),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("map", "has") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Map(Box::new(a)), Ty::String],
+                    ret: Box::new(Ty::Bool),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("map", "remove") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Map(Box::new(a)), Ty::String],
+                    ret: Box::new(Ty::Unit),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("map", "keys") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::Map(Box::new(a))],
+                    ret: Box::new(Ty::List(Box::new(Ty::String))),
+                    effects: EffectRow::pure(),
+                })
+            }
+            ("fs", "readFile") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::String),
+                effects: fs_io_err_eff,
+            }),
+            ("fs", "writeFile") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::String],
+                ret: Box::new(Ty::Unit),
+                effects: fs_io_err_eff,
+            }),
+            ("fs", "writeBuf") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::Buf],
+                ret: Box::new(Ty::Unit),
+                effects: fs_io_err_eff,
+            }),
+            ("fs", "listDir") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::List(Box::new(Ty::String))),
+                effects: fs_io_err_eff,
+            }),
+            ("fs", "isDir") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Bool),
+                effects: fs_eff,
+            }),
+            ("fs", "exists") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Bool),
+                effects: fs_eff,
+            }),
+            ("fs", "mkdirAll") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Unit),
+                effects: fs_io_err_eff,
+            }),
+            ("env", "args") => Some(Ty::Fn {
+                params: vec![Ty::Unit],
+                ret: Box::new(Ty::List(Box::new(Ty::String))),
+                effects: env_eff,
+            }),
+            ("env", "getOr") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::String],
+                ret: Box::new(Ty::String),
+                effects: env_eff,
+            }),
+            ("proc", "run") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::List(Box::new(Ty::String))],
+                ret: Box::new(Ty::Int),
+                effects: proc_eff,
             }),
             ("list", "len") => {
                 let a = self.unifier.fresh();

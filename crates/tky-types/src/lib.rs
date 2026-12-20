@@ -8,7 +8,8 @@ pub use checker::{
     RefinementInfo, TypeError, VariantInfo,
 };
 pub use ty::{
-    builtin_refinement_error_id, CapId, DefId, EffectRow, PkgId, Ty, BUILTIN_REFINEMENT_ERROR_TAG,
+    builtin_io_error_id, builtin_refinement_error_id, CapId, DefId, EffectRow, PkgId, Ty,
+    BUILTIN_IO_ERROR_TAG, BUILTIN_REFINEMENT_ERROR_TAG,
 };
 
 #[cfg(test)]
