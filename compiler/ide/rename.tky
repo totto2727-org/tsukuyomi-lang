@@ -1,0 +1,186 @@
+-- Semantic rename engine (preview unified diff by default; writes to disk only when applyChanges is true).
+
+pub(all) record RenameFileEdit {
+  file : String,
+  relPath : String,
+  occurrences : Int,
+  beforeText : String,
+  afterText : String,
+  unifiedDiff : String
+}
+
+pub(all) record RenameResult {
+  ok : Bool,
+  oldName : String,
+  newName : String,
+  applied : Bool,
+  filesChanged : Int,
+  occurrences : Int,
+  fileEdits : Array RenameFileEdit,
+  unifiedDiff : String,
+  errMsg : String
+}
+
+-- ---- Grouping & per-line right-to-left replacement ----
+
+fn groupRefsByFile : Array RefSite -> Int -> Int -> Map String (Array RefSite) -> Map String (Array RefSite)
+fn groupRefsByFile refs i n acc =
+  if i >= n then acc
+  else
+    let r = @array.get refs i
+    let cur = @map.getOr acc r.file (@array.empty ())
+    groupRefsByFile refs (i + 1) n (@map.set acc r.file (@array.push cur r))
+
+fn groupRefsByLine : Array RefSite -> Int -> Int -> Map Int (Array RefSite) -> Map Int (Array RefSite)
+fn groupRefsByLine refs i n acc =
+  if i >= n then acc
+  else
+    let r = @array.get refs i
+    let cur = @map.getOr acc r.line (@array.empty ())
+    groupRefsByLine refs (i + 1) n (@map.set acc r.line (@array.push cur r))
+
+fn sortLineRefsDesc : Array RefSite -> Map Int RefSite
+fn sortLineRefsDesc refs =
+  insertDescKeys refs 0 (@array.len refs) (@map.empty ())
+
+fn insertDescKeys : Array RefSite -> Int -> Int -> Map Int RefSite -> Map Int RefSite
+fn insertDescKeys refs i n acc =
+  if i >= n then acc
+  else
+    let r = @array.get refs i
+    -- Negate col so ascending @map.keys yields descending column order (right-to-left).
+    insertDescKeys refs (i + 1) n (@map.set acc (0 - r.col) r)
+
+fn applyColsToLine : String -> Map Int RefSite -> List Int -> Int -> Int -> String -> String
+fn applyColsToLine line m ks i n newName =
+  if i >= n then line
+  else
+    let dummy = RefSite { pkgPath = "", file = "", line = 1, col = 1, endCol = 1, lineText = "", isDefinition = false, isQualified = false }
+    let r = @map.getOr m (@list.get ks i) dummy
+    let startIdx = r.col - 1
+    let endIdx = r.endCol - 1
+    let len = @str.len line
+    let nextLine =
+      if startIdx >= 0 && endIdx >= startIdx && endIdx <= len then
+        @str.slice line 0 startIdx ++ newName ++ @str.slice line endIdx len
+      else
+        line
+    applyColsToLine nextLine m ks (i + 1) n newName
+
+fn rewriteLinesLoop :
+  List String -> Int -> Int -> Map Int (Array RefSite) -> String ->
+  MutableBuffer -> MutableBuffer -> Int -> Int
+fn rewriteLinesLoop lines i n byLine newName outBuf diffBuf changedCount =
+  if i >= n then changedCount
+  else
+    let origLine = @list.get lines i
+    let line1 = i + 1
+    let (newLine, lineChanged) =
+      if @map.has byLine line1 then
+        let lrefs = @map.getOr byLine line1 (@array.empty ())
+        let desc = sortLineRefsDesc lrefs
+        let ks = @map.keys desc
+        let updated = applyColsToLine origLine desc ks 0 (@list.len ks) newName
+        (updated, updated != origLine)
+      else
+        (origLine, false)
+    let _ = if i > 0 then @mutableBuffer.pushByte outBuf 10 else ()
+    let _ = @mutableBuffer.pushStr outBuf newLine
+    let _ =
+      if lineChanged then (
+        let _ = @mutableBuffer.pushStr diffBuf ("@@ -" ++ @int.toString line1 ++ ",1 +" ++ @int.toString line1 ++ ",1 @@\n")
+        let _ = @mutableBuffer.pushStr diffBuf ("-" ++ origLine ++ "\n")
+        @mutableBuffer.pushStr diffBuf ("+" ++ newLine ++ "\n")
+      ) else ()
+    rewriteLinesLoop lines (i + 1) n byLine newName outBuf diffBuf (if lineChanged then changedCount + 1 else changedCount)
+
+fn buildFileEdit : WorkspaceIndex -> String -> Array RefSite -> String -> Option RenameFileEdit
+fn buildFileEdit idx filePath fileRefs newName =
+  let beforeText = @map.getOr idx.fileContents filePath ""
+  let lines = @str.split beforeText "\n"
+  let byLine = groupRefsByLine fileRefs 0 (@array.len fileRefs) (@map.empty ())
+  let rel = relPathFromRoot idx.rootDir filePath
+  let outBuf = @mutableBuffer.new ()
+  let diffBuf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr diffBuf ("--- a/" ++ rel ++ "\n")
+  let _ = @mutableBuffer.pushStr diffBuf ("+++ b/" ++ rel ++ "\n")
+  let changedLines = rewriteLinesLoop lines 0 (@list.len lines) byLine newName outBuf diffBuf 0
+  if changedLines == 0 then None
+  else
+    Some (RenameFileEdit {
+      file = filePath,
+      relPath = rel,
+      occurrences = @array.len fileRefs,
+      beforeText = beforeText,
+      afterText = @mutableBuffer.toString outBuf,
+      unifiedDiff = @mutableBuffer.toString diffBuf
+    })
+
+fn collectFileEdits :
+  WorkspaceIndex -> Map String (Array RefSite) -> List String -> Int -> Int -> String ->
+  Array RenameFileEdit -> MutableBuffer -> Int -> (Array RenameFileEdit, String, Int)
+fn collectFileEdits idx byFile ks i n newName acc diffBuf totalOcc =
+  if i >= n then (acc, @mutableBuffer.toString diffBuf, totalOcc)
+  else
+    let filePath = @list.get ks i
+    let fRefs = @map.getOr byFile filePath (@array.empty ())
+    match buildFileEdit idx filePath fRefs newName with
+      | None -> collectFileEdits idx byFile ks (i + 1) n newName acc diffBuf totalOcc
+      | Some edit ->
+        let _ = @mutableBuffer.pushStr diffBuf edit.unifiedDiff
+        collectFileEdits idx byFile ks (i + 1) n newName (@array.push acc edit) diffBuf (totalOcc + edit.occurrences)
+
+fn writeEditsToDisk : Array RenameFileEdit -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn writeEditsToDisk edits i n =
+  if i >= n then ()
+  else (
+    let e = @array.get edits i
+    let _ = @fs.writeFile e.file e.afterText
+    writeEditsToDisk edits (i + 1) n
+  )
+
+pub fn emptyRenameErr : String -> String -> String -> RenameResult
+pub fn emptyRenameErr oldName newName msg =
+  RenameResult {
+    ok = false,
+    oldName = oldName,
+    newName = newName,
+    applied = false,
+    filesChanged = 0,
+    occurrences = 0,
+    fileEdits = @array.empty (),
+    unifiedDiff = "",
+    errMsg = msg
+  }
+
+pub fn performRename : WorkspaceIndex -> SymbolEntry -> String -> Bool -> RenameResult ! [IoError] with { Fs }
+pub fn performRename idx sym newName applyChanges =
+  let cleanNew = @str.trim newName
+  match isValidNewIdent sym.name cleanNew with
+    | Err msg -> emptyRenameErr sym.name cleanNew msg
+    | Ok () ->
+      if sym.name == cleanNew then
+        emptyRenameErr sym.name cleanNew "new name is identical to old name"
+      else if sym.isStd then
+        emptyRenameErr sym.name cleanNew "cannot rename standard library symbols"
+      else
+        let refs = findSymbolRefs idx sym
+        if @array.len refs == 0 then
+          emptyRenameErr sym.name cleanNew ("no renameable occurrences found for `" ++ sym.name ++ "`")
+        else
+          let byFile = groupRefsByFile refs 0 (@array.len refs) (@map.empty ())
+          let fKeys = @map.keys byFile
+          let (edits, combinedDiff, totalOcc) =
+            collectFileEdits idx byFile fKeys 0 (@list.len fKeys) cleanNew (@array.empty ()) (@mutableBuffer.new ()) 0
+          let _ = if applyChanges then writeEditsToDisk edits 0 (@array.len edits) else ()
+          RenameResult {
+            ok = true,
+            oldName = sym.name,
+            newName = cleanNew,
+            applied = applyChanges,
+            filesChanged = @array.len edits,
+            occurrences = totalOcc,
+            fileEdits = edits,
+            unifiedDiff = combinedDiff,
+            errMsg = ""
+          }

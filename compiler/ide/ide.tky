@@ -1,0 +1,761 @@
+-- Public semantic IDE tool library (`moon ide` equivalent) with human and `--json` outputs.
+
+-- ---- Result types ----
+
+pub(all) record PeekDefResult {
+  found : Bool,
+  symbol : Option SymbolEntry,
+  context : String,
+  errMsg : String
+}
+
+pub(all) record FindRefsResult {
+  found : Bool,
+  symbol : Option SymbolEntry,
+  refs : Array RefSite,
+  errMsg : String
+}
+
+pub(all) record HoverResult {
+  found : Bool,
+  symbol : Option SymbolEntry,
+  markdown : String,
+  errMsg : String
+}
+
+pub(all) record OutlineResult {
+  found : Bool,
+  targetPath : String,
+  symbols : Array SymbolEntry,
+  errMsg : String
+}
+
+pub(all) record DocSearchResult {
+  query : String,
+  matches : Array SymbolEntry
+}
+
+pub(all) record WorkspaceSymbolsResult {
+  query : String,
+  matches : Array SymbolEntry
+}
+
+pub(all) record ExportUsage {
+  symbol : SymbolEntry,
+  usageCount : Int,
+  isUnused : Bool
+}
+
+pub(all) record AnalyzeResult {
+  totalExports : Int,
+  usedExports : Int,
+  unusedCount : Int,
+  usages : Array ExportUsage,
+  unusedExports : Array SymbolEntry
+}
+
+pub(all) record CodeLensEntry {
+  file : String,
+  line : Int,
+  col : Int,
+  lensKind : String,
+  title : String,
+  command : String,
+  symbol : String
+}
+
+pub(all) record CodeLensResult {
+  found : Bool,
+  targetPath : String,
+  lenses : Array CodeLensEntry,
+  errMsg : String
+}
+
+pub(all) record GenSymbolsResult {
+  count : Int,
+  jsonl : String
+}
+
+pub(all) type IdeCommand =
+  | CmdPeekDef (Option String) (Option String) Int
+  | CmdFindReferences (Option String) (Option String)
+  | CmdHover String
+  | CmdRename String String String Bool
+  | CmdOutline String
+  | CmdDoc String
+  | CmdWorkspaceSymbols String
+  | CmdAnalyze
+  | CmdCodeLens String
+  | CmdGenSymbols Bool
+
+-- ---- Shared target resolution ----
+
+fn resolveTargetSym : WorkspaceIndex -> Option String -> Option String -> Result SymbolEntry String
+fn resolveTargetSym idx maybeSym maybeLoc =
+  match maybeLoc with
+    | Some rawLoc ->
+      match parseLoc rawLoc with
+        | Err msg -> Err msg
+        | Ok loc -> resolveSymbolAtLoc idx loc
+    | None ->
+      match maybeSym with
+        | Some symName -> resolveSymbolByName idx symName
+        | None -> Err "either <symbol> or --loc path[:line[:col]] is required"
+
+fn countNonDefRefs : Array RefSite -> Int -> Int -> Int -> Int
+fn countNonDefRefs refs i n acc =
+  if i >= n then acc
+  else
+    let r = @array.get refs i
+    countNonDefRefs refs (i + 1) n (if r.isDefinition then acc else acc + 1)
+
+-- ---- 1. peek-def ----
+
+pub fn peekDef : String -> Option String -> Option String -> Int -> PeekDefResult ! [IoError] with { Fs, Env }
+pub fn peekDef rootDir maybeSym maybeLoc radius =
+  let idx = loadWorkspaceIndex rootDir
+  match resolveTargetSym idx maybeSym maybeLoc with
+    | Err msg -> PeekDefResult { found = false, symbol = None, context = "", errMsg = msg }
+    | Ok sym ->
+      let text = @map.getOr idx.fileContents sym.file ""
+      let effRadius = if radius <= 0 then 3 else radius
+      let snippet = renderContextSnippet text sym.line effRadius
+      PeekDefResult { found = true, symbol = Some sym, context = snippet, errMsg = "" }
+
+-- ---- 2. find-references ----
+
+pub fn findReferences : String -> Option String -> Option String -> FindRefsResult ! [IoError] with { Fs, Env }
+pub fn findReferences rootDir maybeSym maybeLoc =
+  let idx = loadWorkspaceIndex rootDir
+  match resolveTargetSym idx maybeSym maybeLoc with
+    | Err msg -> FindRefsResult { found = false, symbol = None, refs = @array.empty (), errMsg = msg }
+    | Ok sym ->
+      let refs = findSymbolRefs idx sym
+      FindRefsResult { found = true, symbol = Some sym, refs = refs, errMsg = "" }
+
+-- ---- 3. hover ----
+
+fn formatHoverMarkdown : SymbolEntry -> String
+fn formatHoverMarkdown sym =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf ("```tsukuyomi\n" ++ sym.signature ++ "\n```")
+  let _ =
+    if @str.len sym.effects > 0 then
+      @mutableBuffer.pushStr buf ("\n\n**Effects:** `" ++ @str.trim sym.effects ++ "`")
+    else ()
+  let _ =
+    if @array.len sym.capabilities > 0 then
+      @mutableBuffer.pushStr buf ("\n\n**Capabilities:** " ++ joinStrArray sym.capabilities ", ")
+    else ()
+  let _ =
+    if @array.len sym.errors > 0 then
+      @mutableBuffer.pushStr buf ("\n\n**Errors:** " ++ joinStrArray sym.errors ", ")
+    else ()
+  let _ =
+    if @array.len sym.tags > 0 then
+      @mutableBuffer.pushStr buf ("\n\n**Tags:** " ++ joinStrArray sym.tags ", ")
+    else ()
+  let _ =
+    if @str.len sym.doc > 0 then
+      @mutableBuffer.pushStr buf ("\n\n" ++ sym.doc)
+    else ()
+  @mutableBuffer.toString buf
+
+pub fn hover : String -> String -> HoverResult ! [IoError] with { Fs, Env }
+pub fn hover rootDir rawLoc =
+  let idx = loadWorkspaceIndex rootDir
+  match parseLoc rawLoc with
+    | Err msg -> HoverResult { found = false, symbol = None, markdown = "", errMsg = msg }
+    | Ok loc ->
+      match resolveSymbolAtLoc idx loc with
+        | Err msg -> HoverResult { found = false, symbol = None, markdown = "", errMsg = msg }
+        | Ok sym ->
+          HoverResult { found = true, symbol = Some sym, markdown = formatHoverMarkdown sym, errMsg = "" }
+
+-- ---- 4. rename ----
+
+pub fn renameSymbol : String -> String -> String -> String -> Bool -> RenameResult ! [IoError] with { Fs, Env }
+pub fn renameSymbol rootDir oldName newName rawLoc applyChanges =
+  let idx = loadWorkspaceIndex rootDir
+  let targetRes =
+    if @str.len (@str.trim rawLoc) > 0 then
+      match parseLoc rawLoc with
+        | Err msg -> Err msg
+        | Ok loc -> resolveSymbolAtLoc idx loc
+    else
+      resolveSymbolByName idx oldName
+  match targetRes with
+    | Err msg -> emptyRenameErr oldName newName msg
+    | Ok sym ->
+      if @str.len (@str.trim oldName) > 0 && sym.name != @str.trim oldName then
+        emptyRenameErr oldName newName ("symbol at --loc is `" ++ sym.name ++ "`, not `" ++ oldName ++ "`")
+      else
+        performRename idx sym newName applyChanges
+
+-- ---- 5. outline ----
+
+fn filterOutlineSymbols : Array SymbolEntry -> Int -> Int -> String -> Array SymbolEntry -> Array SymbolEntry
+fn filterOutlineSymbols syms i n target acc =
+  if i >= n then acc
+  else
+    let s = @array.get syms i
+    let matchFile = s.file == target || @str.endsWith s.file ("/" ++ target)
+    let matchPkg = s.pkgPath == target || @str.endsWith s.pkgPath ("/" ++ target) || @str.startsWith s.file (target ++ "/")
+    let next = if not s.isStd && (matchFile || matchPkg) then @array.push acc s else acc
+    filterOutlineSymbols syms (i + 1) n target next
+
+pub fn outline : String -> String -> OutlineResult ! [IoError] with { Fs, Env }
+pub fn outline rootDir targetPath =
+  let idx = loadWorkspaceIndex rootDir
+  let normTarget = normalizePath targetPath
+  let absTarget =
+    match findFileKeyInIndex idx normTarget with
+      | Some f -> f
+      | None -> normalizePath (resolveTargetFilePath idx.rootDir normTarget)
+  let syms = filterOutlineSymbols idx.symbols 0 (@array.len idx.symbols) absTarget (@array.empty ())
+  let fallback =
+    if @array.len syms > 0 then syms
+    else filterOutlineSymbols idx.symbols 0 (@array.len idx.symbols) normTarget (@array.empty ())
+  if @array.len fallback == 0 then
+    OutlineResult { found = false, targetPath = normTarget, symbols = fallback, errMsg = "no symbols found for `" ++ normTarget ++ "`" }
+  else
+    OutlineResult { found = true, targetPath = normTarget, symbols = fallback, errMsg = "" }
+
+-- ---- 6. doc ----
+
+fn filterDocSymbols : Array SymbolEntry -> Int -> Int -> String -> Array SymbolEntry -> Array SymbolEntry
+fn filterDocSymbols syms i n rawQuery acc =
+  if i >= n then acc
+  else
+    let s = @array.get syms i
+    if s.visibility == "private" then
+      filterDocSymbols syms (i + 1) n rawQuery acc
+    else
+      let q = toLowerAscii (@str.trim rawQuery)
+      let qNoAt = if @str.startsWith q "@" then @str.slice q 1 (@str.len q) else q
+      let hit =
+        @str.len qNoAt == 0
+          || @str.contains (toLowerAscii s.pkgPath) qNoAt
+          || @str.contains (toLowerAscii s.name) qNoAt
+          || @str.contains (toLowerAscii s.qualifiedName) qNoAt
+          || @str.contains (toLowerAscii s.signature) qNoAt
+          || @str.contains (toLowerAscii s.doc) qNoAt
+      let next = if hit then @array.push acc s else acc
+      filterDocSymbols syms (i + 1) n rawQuery next
+
+pub fn docSearch : String -> String -> DocSearchResult ! [IoError] with { Fs, Env }
+pub fn docSearch rootDir query =
+  let idx = loadWorkspaceIndex rootDir
+  let matches = filterDocSymbols idx.symbols 0 (@array.len idx.symbols) query (@array.empty ())
+  DocSearchResult { query = query, matches = matches }
+
+-- ---- 7. workspace-symbols ----
+
+fn filterWorkspaceSymbols : Array SymbolEntry -> Int -> Int -> String -> Array SymbolEntry -> Array SymbolEntry
+fn filterWorkspaceSymbols syms i n query acc =
+  if i >= n then acc
+  else
+    let s = @array.get syms i
+    if s.isStd || s.kind == "wbtest" || s.kind == "bbtest" then
+      filterWorkspaceSymbols syms (i + 1) n query acc
+    else
+      let hit =
+        containsIgnoreCase s.name query
+          || containsIgnoreCase s.qualifiedName query
+          || containsIgnoreCase s.kind query
+      let next = if hit then @array.push acc s else acc
+      filterWorkspaceSymbols syms (i + 1) n query next
+
+pub fn workspaceSymbols : String -> String -> WorkspaceSymbolsResult ! [IoError] with { Fs, Env }
+pub fn workspaceSymbols rootDir query =
+  let idx = loadWorkspaceIndex rootDir
+  let matches = filterWorkspaceSymbols idx.symbols 0 (@array.len idx.symbols) query (@array.empty ())
+  WorkspaceSymbolsResult { query = query, matches = matches }
+
+-- ---- 8. analyze ----
+
+fn analyzeLoop :
+  WorkspaceIndex -> Array SymbolEntry -> Int -> Int ->
+  Array ExportUsage -> Array SymbolEntry -> Int -> (Array ExportUsage, Array SymbolEntry, Int) ! [IoError]
+fn analyzeLoop idx syms i n usages unused usedCount =
+  if i >= n then (usages, unused, usedCount)
+  else
+    let s = @array.get syms i
+    if s.isStd || s.visibility == "private" || s.kind == "wbtest" || s.kind == "bbtest" then
+      analyzeLoop idx syms (i + 1) n usages unused usedCount
+    else
+      let refs = findSymbolRefs idx s
+      let count = countNonDefRefs refs 0 (@array.len refs) 0
+      let isUnused = count == 0
+      let u = ExportUsage { symbol = s, usageCount = count, isUnused = isUnused }
+      let nextUnused = if isUnused then @array.push unused s else unused
+      let nextUsed = if isUnused then usedCount else usedCount + 1
+      analyzeLoop idx syms (i + 1) n (@array.push usages u) nextUnused nextUsed
+
+pub fn analyzeWorkspace : String -> AnalyzeResult ! [IoError] with { Fs, Env }
+pub fn analyzeWorkspace rootDir =
+  let idx = loadWorkspaceIndex rootDir
+  let (usages, unused, usedCount) =
+    analyzeLoop idx idx.symbols 0 (@array.len idx.symbols) (@array.empty ()) (@array.empty ()) 0
+  AnalyzeResult {
+    totalExports = @array.len usages,
+    usedExports = usedCount,
+    unusedCount = @array.len unused,
+    usages = usages,
+    unusedExports = unused
+  }
+
+-- ---- 9. codelens ----
+
+fn buildLensesForSym : WorkspaceIndex -> SymbolEntry -> Array CodeLensEntry -> Array CodeLensEntry ! [IoError]
+fn buildLensesForSym idx s acc =
+  if s.kind == "wbtest" || s.kind == "bbtest" then
+    @array.push acc (CodeLensEntry {
+      file = s.file, line = s.line, col = s.col,
+      lensKind = "test", title = "Run test", command = "tky test " ++ idx.rootDir, symbol = s.name
+    })
+  else
+    let refs = findSymbolRefs idx s
+    let refCount = countNonDefRefs refs 0 (@array.len refs) 0
+    let a1 = @array.push acc (CodeLensEntry {
+      file = s.file, line = s.line, col = s.col,
+      lensKind = "references",
+      title = @int.toString refCount ++ " reference(s)",
+      command = "tky ide find-references " ++ s.name,
+      symbol = s.name
+    })
+    let hasContract = @str.contains s.signature " requires " || @str.contains s.signature " ensures "
+    let a2 =
+      if s.kind == "flow" || s.kind == "refinement" || hasContract then
+        @array.push a1 (CodeLensEntry {
+          file = s.file, line = s.line, col = s.col,
+          lensKind = "prove", title = "Prove obligations",
+          command = "tky prove " ++ idx.rootDir, symbol = s.name
+        })
+      else a1
+    let a3 =
+      if arrayHasTag s.tags "pbt" then
+        @array.push a2 (CodeLensEntry {
+          file = s.file, line = s.line, col = s.col,
+          lensKind = "pbt", title = "Run @pbt property",
+          command = "tky test " ++ idx.rootDir, symbol = s.name
+        })
+      else a2
+    let a4 =
+      if arrayHasTag s.tags "bench" then
+        @array.push a3 (CodeLensEntry {
+          file = s.file, line = s.line, col = s.col,
+          lensKind = "bench", title = "Run @bench",
+          command = "tky bench " ++ idx.rootDir, symbol = s.name
+        })
+      else a3
+    if s.kind == "view" then
+      @array.push a4 (CodeLensEntry {
+        file = s.file, line = s.line, col = s.col,
+        lensKind = "view", title = "Inspect TemplatePlan",
+        command = "tky ide hover --loc " ++ s.file ++ ":" ++ @int.toString s.line ++ ":" ++ @int.toString s.col,
+        symbol = s.name
+      })
+    else a4
+
+fn codeLensLoop : WorkspaceIndex -> Array SymbolEntry -> Int -> Int -> Array CodeLensEntry -> Array CodeLensEntry ! [IoError]
+fn codeLensLoop idx syms i n acc =
+  if i >= n then acc
+  else
+    let next = buildLensesForSym idx (@array.get syms i) acc
+    codeLensLoop idx syms (i + 1) n next
+
+pub fn codeLens : String -> String -> CodeLensResult ! [IoError] with { Fs, Env }
+pub fn codeLens rootDir targetPath =
+  let idx = loadWorkspaceIndex rootDir
+  let normTarget = normalizePath targetPath
+  let resolved =
+    match findFileKeyInIndex idx normTarget with
+      | Some f -> f
+      | None -> normalizePath (resolveTargetFilePath idx.rootDir normTarget)
+  let syms = filterOutlineSymbols idx.symbols 0 (@array.len idx.symbols) resolved (@array.empty ())
+  if @array.len syms == 0 then
+    CodeLensResult { found = false, targetPath = normTarget, lenses = @array.empty (), errMsg = "no symbols found in `" ++ normTarget ++ "`" }
+  else
+    let lenses = codeLensLoop idx syms 0 (@array.len syms) (@array.empty ())
+    CodeLensResult { found = true, targetPath = normTarget, lenses = lenses, errMsg = "" }
+
+-- ---- 10. gen-symbols ----
+
+fn genSymbolsLoop : Array SymbolEntry -> Int -> Int -> Bool -> MutableBuffer -> Int -> Int
+fn genSymbolsLoop syms i n includeStd buf count =
+  if i >= n then count
+  else
+    let s = @array.get syms i
+    if s.isStd && not includeStd then
+      genSymbolsLoop syms (i + 1) n includeStd buf count
+    else (
+      let _ = @mutableBuffer.pushStr buf (@json.stringify (symbolToJson s))
+      let _ = @mutableBuffer.pushByte buf 10
+      genSymbolsLoop syms (i + 1) n includeStd buf (count + 1)
+    )
+
+pub fn genSymbols : String -> Bool -> GenSymbolsResult ! [IoError] with { Fs, Env }
+pub fn genSymbols rootDir includeStd =
+  let idx = loadWorkspaceIndex rootDir
+  let buf = @mutableBuffer.new ()
+  let count = genSymbolsLoop idx.symbols 0 (@array.len idx.symbols) includeStd buf 0
+  GenSymbolsResult { count = count, jsonl = @mutableBuffer.toString buf }
+
+pub fn writeSymbolsJsonl : String -> String -> Bool -> Int ! [IoError] with { Fs, Env }
+pub fn writeSymbolsJsonl rootDir outPath includeStd =
+  let res = genSymbols rootDir includeStd
+  let _ = @fs.writeFile outPath res.jsonl
+  res.count
+
+-- ---- JSON encoders ----
+
+pub fn symbolToJson : SymbolEntry -> @json.Json
+pub fn symbolToJson s =
+  @json.JObj [
+    ("pkg_path", @json.JStr s.pkgPath),
+    ("name", @json.JStr s.name),
+    ("qualified_name", @json.JStr s.qualifiedName),
+    ("kind", @json.JStr s.kind),
+    ("visibility", @json.JStr s.visibility),
+    ("signature", @json.JStr s.signature),
+    ("effects", @json.JStr s.effects),
+    ("errors", strArrayToJson s.errors),
+    ("capabilities", strArrayToJson s.capabilities),
+    ("doc", @json.JStr s.doc),
+    ("tags", strArrayToJson s.tags),
+    ("file", @json.JStr s.file),
+    ("line", @json.JInt s.line),
+    ("col", @json.JInt s.col),
+    ("is_std", @json.JBool s.isStd)
+  ]
+
+pub fn refSiteToJson : RefSite -> @json.Json
+pub fn refSiteToJson r =
+  @json.JObj [
+    ("pkg_path", @json.JStr r.pkgPath),
+    ("file", @json.JStr r.file),
+    ("line", @json.JInt r.line),
+    ("col", @json.JInt r.col),
+    ("end_col", @json.JInt r.endCol),
+    ("line_text", @json.JStr r.lineText),
+    ("is_definition", @json.JBool r.isDefinition),
+    ("is_qualified", @json.JBool r.isQualified)
+  ]
+
+fn optSymToJson : Option SymbolEntry -> @json.Json
+fn optSymToJson ms =
+  match ms with
+    | Some s -> symbolToJson s
+    | None -> @json.JNull
+
+fn symsToJsonLoop : Array SymbolEntry -> Int -> Int -> Array @json.Json -> List @json.Json
+fn symsToJsonLoop xs i n acc =
+  if i >= n then @array.toList acc
+  else
+    symsToJsonLoop xs (i + 1) n (@array.push acc (symbolToJson (@array.get xs i)))
+
+fn refsToJsonLoop : Array RefSite -> Int -> Int -> Array @json.Json -> List @json.Json
+fn refsToJsonLoop xs i n acc =
+  if i >= n then @array.toList acc
+  else
+    refsToJsonLoop xs (i + 1) n (@array.push acc (refSiteToJson (@array.get xs i)))
+
+fn exportUsageToJson : ExportUsage -> @json.Json
+fn exportUsageToJson u =
+  @json.JObj [
+    ("symbol", symbolToJson u.symbol),
+    ("usage_count", @json.JInt u.usageCount),
+    ("is_unused", @json.JBool u.isUnused)
+  ]
+
+fn usagesToJsonLoop : Array ExportUsage -> Int -> Int -> Array @json.Json -> List @json.Json
+fn usagesToJsonLoop xs i n acc =
+  if i >= n then @array.toList acc
+  else
+    usagesToJsonLoop xs (i + 1) n (@array.push acc (exportUsageToJson (@array.get xs i)))
+
+fn lensToJson : CodeLensEntry -> @json.Json
+fn lensToJson l =
+  @json.JObj [
+    ("file", @json.JStr l.file),
+    ("line", @json.JInt l.line),
+    ("col", @json.JInt l.col),
+    ("kind", @json.JStr l.lensKind),
+    ("title", @json.JStr l.title),
+    ("command", @json.JStr l.command),
+    ("symbol", @json.JStr l.symbol)
+  ]
+
+fn lensesToJsonLoop : Array CodeLensEntry -> Int -> Int -> Array @json.Json -> List @json.Json
+fn lensesToJsonLoop xs i n acc =
+  if i >= n then @array.toList acc
+  else
+    lensesToJsonLoop xs (i + 1) n (@array.push acc (lensToJson (@array.get xs i)))
+
+fn renameEditToJson : RenameFileEdit -> @json.Json
+fn renameEditToJson e =
+  @json.JObj [
+    ("file", @json.JStr e.file),
+    ("rel_path", @json.JStr e.relPath),
+    ("occurrences", @json.JInt e.occurrences),
+    ("unified_diff", @json.JStr e.unifiedDiff)
+  ]
+
+fn renameEditsToJsonLoop : Array RenameFileEdit -> Int -> Int -> Array @json.Json -> List @json.Json
+fn renameEditsToJsonLoop xs i n acc =
+  if i >= n then @array.toList acc
+  else
+    renameEditsToJsonLoop xs (i + 1) n (@array.push acc (renameEditToJson (@array.get xs i)))
+
+pub fn peekDefToJson : PeekDefResult -> @json.Json
+pub fn peekDefToJson r =
+  @json.JObj [
+    ("found", @json.JBool r.found),
+    ("symbol", optSymToJson r.symbol),
+    ("context", @json.JStr r.context),
+    ("error_message", @json.JStr r.errMsg)
+  ]
+
+pub fn findRefsToJson : FindRefsResult -> @json.Json
+pub fn findRefsToJson r =
+  @json.JObj [
+    ("found", @json.JBool r.found),
+    ("symbol", optSymToJson r.symbol),
+    ("count", @json.JInt (@array.len r.refs)),
+    ("references", @json.JArr (refsToJsonLoop r.refs 0 (@array.len r.refs) (@array.empty ()))),
+    ("error_message", @json.JStr r.errMsg)
+  ]
+
+pub fn hoverToJson : HoverResult -> @json.Json
+pub fn hoverToJson r =
+  @json.JObj [
+    ("found", @json.JBool r.found),
+    ("symbol", optSymToJson r.symbol),
+    ("markdown", @json.JStr r.markdown),
+    ("error_message", @json.JStr r.errMsg)
+  ]
+
+pub fn renameToJson : RenameResult -> @json.Json
+pub fn renameToJson r =
+  @json.JObj [
+    ("ok", @json.JBool r.ok),
+    ("old_name", @json.JStr r.oldName),
+    ("new_name", @json.JStr r.newName),
+    ("applied", @json.JBool r.applied),
+    ("files_changed", @json.JInt r.filesChanged),
+    ("occurrences", @json.JInt r.occurrences),
+    ("edits", @json.JArr (renameEditsToJsonLoop r.fileEdits 0 (@array.len r.fileEdits) (@array.empty ()))),
+    ("unified_diff", @json.JStr r.unifiedDiff),
+    ("error_message", @json.JStr r.errMsg)
+  ]
+
+pub fn outlineToJson : OutlineResult -> @json.Json
+pub fn outlineToJson r =
+  @json.JObj [
+    ("found", @json.JBool r.found),
+    ("target_path", @json.JStr r.targetPath),
+    ("count", @json.JInt (@array.len r.symbols)),
+    ("symbols", @json.JArr (symsToJsonLoop r.symbols 0 (@array.len r.symbols) (@array.empty ()))),
+    ("error_message", @json.JStr r.errMsg)
+  ]
+
+pub fn docSearchToJson : DocSearchResult -> @json.Json
+pub fn docSearchToJson r =
+  @json.JObj [
+    ("query", @json.JStr r.query),
+    ("count", @json.JInt (@array.len r.matches)),
+    ("matches", @json.JArr (symsToJsonLoop r.matches 0 (@array.len r.matches) (@array.empty ())))
+  ]
+
+pub fn workspaceSymbolsToJson : WorkspaceSymbolsResult -> @json.Json
+pub fn workspaceSymbolsToJson r =
+  @json.JObj [
+    ("query", @json.JStr r.query),
+    ("count", @json.JInt (@array.len r.matches)),
+    ("symbols", @json.JArr (symsToJsonLoop r.matches 0 (@array.len r.matches) (@array.empty ())))
+  ]
+
+pub fn analyzeToJson : AnalyzeResult -> @json.Json
+pub fn analyzeToJson r =
+  @json.JObj [
+    ("total_exports", @json.JInt r.totalExports),
+    ("used_exports", @json.JInt r.usedExports),
+    ("unused_count", @json.JInt r.unusedCount),
+    ("usages", @json.JArr (usagesToJsonLoop r.usages 0 (@array.len r.usages) (@array.empty ()))),
+    ("unused_exports", @json.JArr (symsToJsonLoop r.unusedExports 0 (@array.len r.unusedExports) (@array.empty ())))
+  ]
+
+pub fn codeLensToJson : CodeLensResult -> @json.Json
+pub fn codeLensToJson r =
+  @json.JObj [
+    ("found", @json.JBool r.found),
+    ("target_path", @json.JStr r.targetPath),
+    ("count", @json.JInt (@array.len r.lenses)),
+    ("lenses", @json.JArr (lensesToJsonLoop r.lenses 0 (@array.len r.lenses) (@array.empty ()))),
+    ("error_message", @json.JStr r.errMsg)
+  ]
+
+pub fn genSymbolsToJson : GenSymbolsResult -> @json.Json
+pub fn genSymbolsToJson r =
+  @json.JObj [
+    ("count", @json.JInt r.count),
+    ("jsonl", @json.JStr r.jsonl)
+  ]
+
+-- ---- Human-readable formatters ----
+
+fn formatSymListLines : Array SymbolEntry -> Int -> Int -> MutableBuffer -> Unit
+fn formatSymListLines syms i n buf =
+  if i >= n then ()
+  else (
+    let s = @array.get syms i
+    let tagPart = if @array.len s.tags > 0 then " [" ++ joinStrArray s.tags ", " ++ "]" else ""
+    let _ = @mutableBuffer.pushStr buf (s.file ++ ":" ++ @int.toString s.line ++ ":" ++ @int.toString s.col ++ "  " ++ s.kind ++ "  " ++ s.signature ++ tagPart ++ "\n")
+    let _ = if @str.len s.doc > 0 then @mutableBuffer.pushStr buf ("    -- " ++ s.doc ++ "\n") else ()
+    formatSymListLines syms (i + 1) n buf
+  )
+
+fn formatRefListLines : Array RefSite -> Int -> Int -> MutableBuffer -> Unit
+fn formatRefListLines refs i n buf =
+  if i >= n then ()
+  else (
+    let r = @array.get refs i
+    let kindTag = if r.isDefinition then "[def]" else "[ref]"
+    let _ = @mutableBuffer.pushStr buf (r.file ++ ":" ++ @int.toString r.line ++ ":" ++ @int.toString r.col ++ " " ++ kindTag ++ " " ++ @str.trim r.lineText ++ "\n")
+    formatRefListLines refs (i + 1) n buf
+  )
+
+fn formatLensLines : Array CodeLensEntry -> Int -> Int -> MutableBuffer -> Unit
+fn formatLensLines ls i n buf =
+  if i >= n then ()
+  else (
+    let l = @array.get ls i
+    let _ = @mutableBuffer.pushStr buf (l.file ++ ":" ++ @int.toString l.line ++ " [" ++ l.lensKind ++ "] " ++ l.title ++ " (" ++ l.symbol ++ ")\n")
+    formatLensLines ls (i + 1) n buf
+  )
+
+pub fn formatPeekDefText : PeekDefResult -> String
+pub fn formatPeekDefText r =
+  if not r.found then "peek-def: " ++ r.errMsg
+  else
+    match r.symbol with
+      | Some sym ->
+        sym.file ++ ":" ++ @int.toString sym.line ++ ":" ++ @int.toString sym.col ++ "  " ++ sym.signature ++ "\n" ++ r.context
+      | None ->
+        "peek-def: " ++ r.errMsg
+
+pub fn formatFindRefsText : FindRefsResult -> String
+pub fn formatFindRefsText r =
+  if not r.found then "find-references: " ++ r.errMsg
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf ("Found " ++ @int.toString (@array.len r.refs) ++ " occurrence(s):\n")
+    let _ = formatRefListLines r.refs 0 (@array.len r.refs) buf
+    @mutableBuffer.toString buf
+
+pub fn formatHoverText : HoverResult -> String
+pub fn formatHoverText r =
+  if not r.found then "hover: " ++ r.errMsg else r.markdown
+
+pub fn formatRenameText : RenameResult -> String
+pub fn formatRenameText r =
+  if not r.ok then "rename: " ++ r.errMsg
+  else
+    let mode = if r.applied then "applied" else "preview"
+    "rename (" ++ mode ++ "): " ++ r.oldName ++ " -> " ++ r.newName
+      ++ " (" ++ @int.toString r.occurrences ++ " occurrence(s) across "
+      ++ @int.toString r.filesChanged ++ " file(s))\n" ++ r.unifiedDiff
+
+pub fn formatOutlineText : OutlineResult -> String
+pub fn formatOutlineText r =
+  if not r.found then "outline: " ++ r.errMsg
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf ("Outline: " ++ r.targetPath ++ " (" ++ @int.toString (@array.len r.symbols) ++ " item(s))\n")
+    let _ = formatSymListLines r.symbols 0 (@array.len r.symbols) buf
+    @mutableBuffer.toString buf
+
+pub fn formatDocSearchText : DocSearchResult -> String
+pub fn formatDocSearchText r =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf ("Doc search `" ++ r.query ++ "`: " ++ @int.toString (@array.len r.matches) ++ " match(es)\n")
+  let _ = formatSymListLines r.matches 0 (@array.len r.matches) buf
+  @mutableBuffer.toString buf
+
+pub fn formatWorkspaceSymbolsText : WorkspaceSymbolsResult -> String
+pub fn formatWorkspaceSymbolsText r =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf ("Workspace symbols `" ++ r.query ++ "`: " ++ @int.toString (@array.len r.matches) ++ " match(es)\n")
+  let _ = formatSymListLines r.matches 0 (@array.len r.matches) buf
+  @mutableBuffer.toString buf
+
+pub fn formatAnalyzeText : AnalyzeResult -> String
+pub fn formatAnalyzeText r =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (
+    "Exports: " ++ @int.toString r.totalExports
+      ++ " total, " ++ @int.toString r.usedExports
+      ++ " used, " ++ @int.toString r.unusedCount ++ " unused\n"
+  )
+  let _ =
+    if r.unusedCount > 0 then (
+      let _ = @mutableBuffer.pushStr buf "Unused exports:\n"
+      formatSymListLines r.unusedExports 0 (@array.len r.unusedExports) buf
+    ) else ()
+  @mutableBuffer.toString buf
+
+pub fn formatCodeLensText : CodeLensResult -> String
+pub fn formatCodeLensText r =
+  if not r.found then "codelens: " ++ r.errMsg
+  else
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf ("CodeLens: " ++ r.targetPath ++ " (" ++ @int.toString (@array.len r.lenses) ++ " lens(es))\n")
+    let _ = formatLensLines r.lenses 0 (@array.len r.lenses) buf
+    @mutableBuffer.toString buf
+
+-- ---- Unified CLI command dispatcher ----
+
+pub fn runIdeCommand : String -> IdeCommand -> Bool -> (String, @json.Json) ! [IoError] with { Fs, Env }
+pub fn runIdeCommand rootDir cmd asJson =
+  match cmd with
+    | CmdPeekDef maybeSym maybeLoc radius ->
+      let r = peekDef rootDir maybeSym maybeLoc radius
+      let j = peekDefToJson r
+      (if asJson then @json.stringify j else formatPeekDefText r, j)
+    | CmdFindReferences maybeSym maybeLoc ->
+      let r = findReferences rootDir maybeSym maybeLoc
+      let j = findRefsToJson r
+      (if asJson then @json.stringify j else formatFindRefsText r, j)
+    | CmdHover rawLoc ->
+      let r = hover rootDir rawLoc
+      let j = hoverToJson r
+      (if asJson then @json.stringify j else formatHoverText r, j)
+    | CmdRename oldName newName rawLoc applyChanges ->
+      let r = renameSymbol rootDir oldName newName rawLoc applyChanges
+      let j = renameToJson r
+      (if asJson then @json.stringify j else formatRenameText r, j)
+    | CmdOutline targetPath ->
+      let r = outline rootDir targetPath
+      let j = outlineToJson r
+      (if asJson then @json.stringify j else formatOutlineText r, j)
+    | CmdDoc query ->
+      let r = docSearch rootDir query
+      let j = docSearchToJson r
+      (if asJson then @json.stringify j else formatDocSearchText r, j)
+    | CmdWorkspaceSymbols query ->
+      let r = workspaceSymbols rootDir query
+      let j = workspaceSymbolsToJson r
+      (if asJson then @json.stringify j else formatWorkspaceSymbolsText r, j)
+    | CmdAnalyze ->
+      let r = analyzeWorkspace rootDir
+      let j = analyzeToJson r
+      (if asJson then @json.stringify j else formatAnalyzeText r, j)
+    | CmdCodeLens targetPath ->
+      let r = codeLens rootDir targetPath
+      let j = codeLensToJson r
+      (if asJson then @json.stringify j else formatCodeLensText r, j)
+    | CmdGenSymbols includeStd ->
+      let r = genSymbols rootDir includeStd
+      let j = genSymbolsToJson r
+      (if asJson then @json.stringify j else r.jsonl, j)
