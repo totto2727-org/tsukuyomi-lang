@@ -1,0 +1,1478 @@
+-- Acadia-style functional query skeleton compiler (zero runtime AST traversal),
+-- automatic leftJoin Option nullability lifting, automatic table-level RLS composition,
+-- structural SQL-injection prevention via QCaptureSlot parameterization, and safe raw SQL escapes.
+
+pub(all) type JoinKind =
+  | InnerJoin
+  | LeftJoin
+  deriving (Schema)
+
+pub(all) type SortDir =
+  | Asc
+  | Desc
+  deriving (Schema)
+
+pub(all) type AggKind =
+  | AggCount
+  | AggSumInt
+  | AggMin
+  | AggMax
+  deriving (Schema)
+
+pub(all) type QueryOpKind =
+  | QSelect
+  | QCount
+  | QInsert
+  | QUpdate
+  | QDelete
+  deriving (Schema)
+
+pub(all) record JoinClause {
+  kind : JoinKind,
+  table : String,
+  alias : String,
+  onExpr : @quote.QuoteSkeleton,
+  slotOffset : Int
+}
+
+pub(all) record SelectItem {
+  alias : String,
+  expr : @quote.QuoteSkeleton,
+  agg : Option AggKind,
+  slotOffset : Int
+}
+
+pub(all) record OrderByItem {
+  tableAlias : String,
+  column : String,
+  dir : SortDir
+}
+
+pub(all) record MutationAssign {
+  column : String,
+  expr : @quote.QuoteSkeleton,
+  slotOffset : Int
+}
+
+pub(all) record QuerySkeleton {
+  op : QueryOpKind,
+  baseTable : String,
+  baseAlias : String,
+  joins : List JoinClause,
+  wheres : List (@quote.QuoteSkeleton, Int),
+  selects : List SelectItem,
+  groupBys : List (String, String),
+  orderBys : List OrderByItem,
+  limitVal : Option Int,
+  offsetVal : Option Int,
+  assignments : List MutationAssign,
+  querySlotTypes : Array @quote.QuoteType
+}
+
+pub(all) record QueryPlan a {
+  skeleton : QuerySkeleton,
+  captures : Array @quote.CapturedVal
+}
+
+-- Strongly-typed decoded column value (ZERO Unknown).
+pub(all) type DecodedVal =
+  | DecInt Int
+  | DecBool Bool
+  | DecText String
+  | DecOptNone
+  | DecOptSome DecodedVal
+
+pub(all) record DecodedColSpec {
+  alias : String,
+  colType : ColumnType,
+  nullable : Bool,
+  fromLeftJoin : Bool,
+  slotIndex : Int
+}
+
+pub(all) record DecodedRow {
+  cols : Array (String, DecodedVal),
+  byName : Map String DecodedVal
+}
+
+-- Precompiled SQL plan: zero AST traversal happens at bind/execute time!
+pub(all) record CompiledSqlPlan {
+  dialect : SqlDialect,
+  op : QueryOpKind,
+  sqlTemplate : String,
+  bindSlotOrder : Array Int,
+  expectedSlotTypes : Array @quote.QuoteType,
+  querySlotCount : Int,
+  rlsSlotCount : Int,
+  decodedCols : Array DecodedColSpec,
+  rlsApplied : Bool,
+  appliedPolicies : Array String
+}
+
+record TableScopeEntry {
+  alias : String,
+  tableDef : TableDef,
+  fromLeftJoin : Bool
+}
+
+record CompileCtx {
+  dialect : SqlDialect,
+  schema : DbSchema,
+  scopes : List TableScopeEntry,
+  nextParamNum : Ref,
+  bindOrder : MutableArray Int
+}
+
+-- ---- Internal Helpers ----
+
+fn appendSlotTypes : Array @quote.QuoteType -> Array @quote.QuoteType -> Array @quote.QuoteType
+fn appendSlotTypes a b =
+  @array.concat a b
+
+fn appendCaptures : Array @quote.CapturedVal -> Array @quote.CapturedVal -> Array @quote.CapturedVal
+fn appendCaptures a b =
+  @array.concat a b
+
+fn validateExprOrRaise : @quote.QuoteSkeleton -> Unit ! [SqlError]
+fn validateExprOrRaise skel =
+  @quote.validatePureSkeleton skel
+    |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = "invalid quoted expression: " ++ message })
+
+fn findScopeEntryLoop : List TableScopeEntry -> String -> Int -> Int -> Option TableScopeEntry
+fn findScopeEntryLoop scopes name i n =
+  if i >= n then None
+  else
+    let e : TableScopeEntry = @list.get scopes i
+    if e.alias == name || e.tableDef.name == name then Some e
+    else findScopeEntryLoop scopes name (i + 1) n
+
+fn resolveTableScope : CompileCtx -> String -> TableScopeEntry ! [SqlError]
+fn resolveTableScope ctx name =
+  match findScopeEntryLoop ctx.scopes name 0 (@list.len ctx.scopes) with
+    | Some e -> e
+    | None -> raise (SqlError { message = "unknown table or alias `" ++ name ++ "` in query" })
+
+fn resolveColumnInScope : TableScopeEntry -> String -> (ColumnDef, ColumnType, Bool) ! [SqlError]
+fn resolveColumnInScope entry colName =
+  match findColumn entry.tableDef colName with
+    | Some c ->
+      let effTy = if entry.fromLeftJoin then liftToNullable c.colType else c.colType
+      let effNull = entry.fromLeftJoin || c.nullable
+      (c, effTy, effNull)
+    | None ->
+      raise (SqlError { message = "unknown column `" ++ entry.tableDef.name ++ "." ++ colName ++ "`" })
+
+fn resolveColUnqualified : List TableScopeEntry -> String -> Int -> Int -> Option (TableScopeEntry, ColumnDef)
+fn resolveColUnqualified scopes colName i n =
+  if i >= n then None
+  else
+    let e : TableScopeEntry = @list.get scopes i
+    match findColumn e.tableDef colName with
+      | Some c -> Some (e, c)
+      | None -> resolveColUnqualified scopes colName (i + 1) n
+
+fn emitPlaceholder : CompileCtx -> Int -> String
+fn emitPlaceholder ctx slotIdx =
+  let pnum = @ref.get ctx.nextParamNum
+  let _ = @ref.set ctx.nextParamNum (pnum + 1)
+  let _ = @mutableArray.push ctx.bindOrder slotIdx
+  match ctx.dialect with
+    | Sqlite -> "?"
+    | D1 -> "?" ++ @int.toString pnum
+    | Postgres -> "$" ++ @int.toString pnum
+
+fn renderQueryBinOp : String -> String ! [SqlError]
+fn renderQueryBinOp op =
+  match op with
+    | "==" -> "="
+    | "!=" -> "<>"
+    | "<" -> "<"
+    | "<=" -> "<="
+    | ">" -> ">"
+    | ">=" -> ">="
+    | "&&" -> "AND"
+    | "||" -> "OR"
+    | "+" -> "+"
+    | "-" -> "-"
+    | "*" -> "*"
+    | "/" -> "/"
+    | "++" -> "||"
+    | "LIKE" -> "LIKE"
+    | _ -> raise (SqlError { message = "unsupported SQL operator `" ++ op ++ "`" })
+
+-- ---- Query Combinators ----
+
+pub fn from : String -> QueryPlan a
+pub fn from tableName =
+  fromAs tableName tableName
+
+pub fn fromAs : String -> String -> QueryPlan a
+pub fn fromAs tableName aliasName =
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = QSelect,
+      baseTable = tableName,
+      baseAlias = aliasName,
+      joins = [],
+      wheres = [],
+      selects = [],
+      groupBys = [],
+      orderBys = [],
+      limitVal = None,
+      offsetVal = None,
+      assignments = [],
+      querySlotTypes = @array.empty ()
+    },
+    captures = @array.empty ()
+  }
+
+pub fn filter : @quote.Expr Bool -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn filter expr plan =
+  let _ = validateExprOrRaise expr.skeleton
+  let sk = plan.skeleton
+  let offset = @array.len sk.querySlotTypes
+  let nextWheres = @mutableArray.fromList sk.wheres
+  let _ = @mutableArray.push nextWheres (expr.skeleton, offset)
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = @mutableArray.toList nextWheres,
+      selects = sk.selects,
+      groupBys = sk.groupBys,
+      orderBys = sk.orderBys,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = appendSlotTypes sk.querySlotTypes expr.skeleton.slotTypes
+    },
+    captures = appendCaptures plan.captures expr.captures
+  }
+
+fn addJoin : JoinKind -> String -> String -> @quote.Expr Bool -> QueryPlan a -> QueryPlan a ! [SqlError]
+fn addJoin kind tableName aliasName onExpr plan =
+  let _ = validateExprOrRaise onExpr.skeleton
+  let sk = plan.skeleton
+  let offset = @array.len sk.querySlotTypes
+  let nextJoins = @mutableArray.fromList sk.joins
+  let _ = @mutableArray.push nextJoins (JoinClause {
+    kind = kind,
+    table = tableName,
+    alias = aliasName,
+    onExpr = onExpr.skeleton,
+    slotOffset = offset
+  })
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = @mutableArray.toList nextJoins,
+      wheres = sk.wheres,
+      selects = sk.selects,
+      groupBys = sk.groupBys,
+      orderBys = sk.orderBys,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = appendSlotTypes sk.querySlotTypes onExpr.skeleton.slotTypes
+    },
+    captures = appendCaptures plan.captures onExpr.captures
+  }
+
+pub fn join : String -> String -> @quote.Expr Bool -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn join tableName aliasName onExpr plan =
+  addJoin InnerJoin tableName aliasName onExpr plan
+
+pub fn leftJoin : String -> String -> @quote.Expr Bool -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn leftJoin tableName aliasName onExpr plan =
+  addJoin LeftJoin tableName aliasName onExpr plan
+
+pub fn selectItem : String -> @quote.Expr b -> Option AggKind -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn selectItem aliasName expr aggKind plan =
+  let _ = validateExprOrRaise expr.skeleton
+  let sk = plan.skeleton
+  let offset = @array.len sk.querySlotTypes
+  let nextSel = @mutableArray.fromList sk.selects
+  let _ = @mutableArray.push nextSel (SelectItem {
+    alias = aliasName,
+    expr = expr.skeleton,
+    agg = aggKind,
+    slotOffset = offset
+  })
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = sk.wheres,
+      selects = @mutableArray.toList nextSel,
+      groupBys = sk.groupBys,
+      orderBys = sk.orderBys,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = appendSlotTypes sk.querySlotTypes expr.skeleton.slotTypes
+    },
+    captures = appendCaptures plan.captures expr.captures
+  }
+
+pub fn selectCol : String -> String -> String -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn selectCol tableAlias colName outAlias plan =
+  let expr = @quote.col tableAlias colName @quote.QtString
+  selectItem outAlias expr None plan
+
+pub fn aggCount : String -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn aggCount outAlias plan =
+  selectItem outAlias (@quote.litInt 1) (Some AggCount) plan
+
+pub fn aggSumInt : String -> String -> String -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn aggSumInt tableAlias colName outAlias plan =
+  selectItem outAlias (@quote.col tableAlias colName @quote.QtInt) (Some AggSumInt) plan
+
+pub fn aggMin : String -> String -> String -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn aggMin tableAlias colName outAlias plan =
+  selectItem outAlias (@quote.col tableAlias colName @quote.QtInt) (Some AggMin) plan
+
+pub fn aggMax : String -> String -> String -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn aggMax tableAlias colName outAlias plan =
+  selectItem outAlias (@quote.col tableAlias colName @quote.QtInt) (Some AggMax) plan
+
+fn expandAnonSelectLoop :
+  List (String, @quote.QuoteNode) ->
+  List (String, @quote.QuoteType) ->
+  Array @quote.QuoteType ->
+  Array String ->
+  Int -> Int -> Int ->
+  MutableArray SelectItem ->
+  Unit ! [SqlError]
+fn expandAnonSelectLoop nodes types slotTypes slotNames baseOffset i n out =
+  if i >= n then ()
+  else
+    let (fname, fnode) = @list.get nodes i
+    let (_, fty) = @list.get types i
+    let skel =
+      @quote.makeSkeleton fnode fty slotTypes slotNames
+        |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = "invalid select projection field `" ++ fname ++ "`: " ++ message })
+    let _ = @mutableArray.push out (SelectItem {
+      alias = fname,
+      expr = skel,
+      agg = None,
+      slotOffset = baseOffset
+    })
+    expandAnonSelectLoop nodes types slotTypes slotNames baseOffset (i + 1) n out
+
+-- Project a closed, lexicographically sorted anonymous record (or single expression) via @quote.
+pub fn map : @quote.Expr b -> QueryPlan a -> QueryPlan b ! [SqlError]
+pub fn map projExpr plan =
+  let _ = validateExprOrRaise projExpr.skeleton
+  let sk = plan.skeleton
+  let baseOffset = @array.len sk.querySlotTypes
+  let nextSel = @mutableArray.fromList sk.selects
+  let _ =
+    match projExpr.skeleton.root with
+      | @quote.QAnonRecord nodeFields ->
+        match projExpr.skeleton.tyRepr with
+          | @quote.QtAnonRecord tyFields ->
+            expandAnonSelectLoop
+              nodeFields
+              tyFields
+              projExpr.skeleton.slotTypes
+              projExpr.skeleton.slotNames
+              baseOffset
+              0
+              (@list.len nodeFields)
+              nextSel
+          | _ ->
+            raise (SqlError { message = "QAnonRecord projection requires QtAnonRecord type" })
+      | _ ->
+        let _ = @mutableArray.push nextSel (SelectItem {
+          alias = "value",
+          expr = projExpr.skeleton,
+          agg = None,
+          slotOffset = baseOffset
+        })
+        ()
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = sk.wheres,
+      selects = @mutableArray.toList nextSel,
+      groupBys = sk.groupBys,
+      orderBys = sk.orderBys,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = appendSlotTypes sk.querySlotTypes projExpr.skeleton.slotTypes
+    },
+    captures = appendCaptures plan.captures projExpr.captures
+  }
+
+pub fn selectAnon : List @quote.AnonField -> QueryPlan a -> QueryPlan b ! [SqlError]
+pub fn selectAnon fields plan =
+  let expr =
+    @quote.anonRecord fields
+      |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = "invalid anonymous record projection: " ++ message })
+  map expr plan
+
+pub fn select : List SelectItem -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn select items plan =
+  let sk = plan.skeleton
+  let nextSel = @mutableArray.fromList sk.selects
+  let _ = appendSelectItems items 0 (@list.len items) nextSel
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = sk.wheres,
+      selects = @mutableArray.toList nextSel,
+      groupBys = sk.groupBys,
+      orderBys = sk.orderBys,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = sk.querySlotTypes
+    },
+    captures = plan.captures
+  }
+
+fn appendSelectItems : List SelectItem -> Int -> Int -> MutableArray SelectItem -> Unit
+fn appendSelectItems xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    appendSelectItems xs (i + 1) n out
+
+pub fn groupBy : String -> String -> QueryPlan a -> QueryPlan a
+pub fn groupBy tableAlias colName plan =
+  let sk = plan.skeleton
+  let next = @mutableArray.fromList sk.groupBys
+  let _ = @mutableArray.push next (tableAlias, colName)
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = sk.wheres,
+      selects = sk.selects,
+      groupBys = @mutableArray.toList next,
+      orderBys = sk.orderBys,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = sk.querySlotTypes
+    },
+    captures = plan.captures
+  }
+
+pub fn orderBy : String -> String -> SortDir -> QueryPlan a -> QueryPlan a
+pub fn orderBy tableAlias colName dir plan =
+  let sk = plan.skeleton
+  let next = @mutableArray.fromList sk.orderBys
+  let _ = @mutableArray.push next (OrderByItem { tableAlias = tableAlias, column = colName, dir = dir })
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = sk.op,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = sk.wheres,
+      selects = sk.selects,
+      groupBys = sk.groupBys,
+      orderBys = @mutableArray.toList next,
+      limitVal = sk.limitVal,
+      offsetVal = sk.offsetVal,
+      assignments = sk.assignments,
+      querySlotTypes = sk.querySlotTypes
+    },
+    captures = plan.captures
+  }
+
+pub fn limit : Int -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn limit n plan =
+  if n < 0 then raise (SqlError { message = "LIMIT must be non-negative" })
+  else
+    let sk = plan.skeleton
+    QueryPlan {
+      skeleton = QuerySkeleton {
+        op = sk.op,
+        baseTable = sk.baseTable,
+        baseAlias = sk.baseAlias,
+        joins = sk.joins,
+        wheres = sk.wheres,
+        selects = sk.selects,
+        groupBys = sk.groupBys,
+        orderBys = sk.orderBys,
+        limitVal = Some n,
+        offsetVal = sk.offsetVal,
+        assignments = sk.assignments,
+        querySlotTypes = sk.querySlotTypes
+      },
+      captures = plan.captures
+    }
+
+pub fn offset : Int -> QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn offset n plan =
+  if n < 0 then raise (SqlError { message = "OFFSET must be non-negative" })
+  else
+    let sk = plan.skeleton
+    QueryPlan {
+      skeleton = QuerySkeleton {
+        op = sk.op,
+        baseTable = sk.baseTable,
+        baseAlias = sk.baseAlias,
+        joins = sk.joins,
+        wheres = sk.wheres,
+        selects = sk.selects,
+        groupBys = sk.groupBys,
+        orderBys = sk.orderBys,
+        limitVal = sk.limitVal,
+        offsetVal = Some n,
+        assignments = sk.assignments,
+        querySlotTypes = sk.querySlotTypes
+      },
+      captures = plan.captures
+    }
+
+pub fn count : QueryPlan a -> QueryPlan Int
+pub fn count plan =
+  let sk = plan.skeleton
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = QCount,
+      baseTable = sk.baseTable,
+      baseAlias = sk.baseAlias,
+      joins = sk.joins,
+      wheres = sk.wheres,
+      selects = [],
+      groupBys = [],
+      orderBys = [],
+      limitVal = None,
+      offsetVal = None,
+      assignments = [],
+      querySlotTypes = sk.querySlotTypes
+    },
+    captures = plan.captures
+  }
+
+pub fn first : QueryPlan a -> QueryPlan a ! [SqlError]
+pub fn first plan =
+  limit 1 plan
+
+fn buildAssignmentsLoop :
+  List (String, @quote.Expr b) ->
+  Int -> Int ->
+  MutableArray MutationAssign ->
+  MutableArray @quote.QuoteType ->
+  MutableArray @quote.CapturedVal ->
+  Int ->
+  Unit ! [SqlError]
+fn buildAssignmentsLoop pairs i n assignsOut slotTypesOut capsOut curOffset =
+  if i >= n then ()
+  else
+    let (colName, expr) = @list.get pairs i
+    let _ = validateExprOrRaise expr.skeleton
+    let _ = @mutableArray.push assignsOut (MutationAssign {
+      column = colName,
+      expr = expr.skeleton,
+      slotOffset = curOffset
+    })
+    let sLen = @array.len expr.skeleton.slotTypes
+    let _ = pushAllTypes expr.skeleton.slotTypes 0 sLen slotTypesOut
+    let _ = pushAllCaps expr.captures 0 (@array.len expr.captures) capsOut
+    buildAssignmentsLoop pairs (i + 1) n assignsOut slotTypesOut capsOut (curOffset + sLen)
+
+fn pushAllTypes : Array @quote.QuoteType -> Int -> Int -> MutableArray @quote.QuoteType -> Unit
+fn pushAllTypes src i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get src i)
+    pushAllTypes src (i + 1) n out
+
+fn pushAllCaps : Array @quote.CapturedVal -> Int -> Int -> MutableArray @quote.CapturedVal -> Unit
+fn pushAllCaps src i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get src i)
+    pushAllCaps src (i + 1) n out
+
+pub fn insertValues : String -> List (String, @quote.Expr b) -> QueryPlan ExecResult ! [SqlError]
+pub fn insertValues tableName pairs =
+  if @list.len pairs == 0 then
+    raise (SqlError { message = "insertValues requires at least one column assignment" })
+  else
+    let assignsOut = @mutableArray.new ()
+    let slotTypesOut = @mutableArray.new ()
+    let capsOut = @mutableArray.new ()
+    let _ = buildAssignmentsLoop pairs 0 (@list.len pairs) assignsOut slotTypesOut capsOut 0
+    QueryPlan {
+      skeleton = QuerySkeleton {
+        op = QInsert,
+        baseTable = tableName,
+        baseAlias = tableName,
+        joins = [],
+        wheres = [],
+        selects = [],
+        groupBys = [],
+        orderBys = [],
+        limitVal = None,
+        offsetVal = None,
+        assignments = @mutableArray.toList assignsOut,
+        querySlotTypes = @mutableArray.toArray slotTypesOut
+      },
+      captures = @mutableArray.toArray capsOut
+    }
+
+pub fn updateWhere : String -> List (String, @quote.Expr b) -> @quote.Expr Bool -> QueryPlan ExecResult ! [SqlError]
+pub fn updateWhere tableName pairs whereExpr =
+  if @list.len pairs == 0 then
+    raise (SqlError { message = "updateWhere requires at least one column assignment" })
+  else
+    let _ = validateExprOrRaise whereExpr.skeleton
+    let assignsOut = @mutableArray.new ()
+    let slotTypesOut = @mutableArray.new ()
+    let capsOut = @mutableArray.new ()
+    let _ = buildAssignmentsLoop pairs 0 (@list.len pairs) assignsOut slotTypesOut capsOut 0
+    let whereOff = @mutableArray.len slotTypesOut
+    let _ = pushAllTypes whereExpr.skeleton.slotTypes 0 (@array.len whereExpr.skeleton.slotTypes) slotTypesOut
+    let _ = pushAllCaps whereExpr.captures 0 (@array.len whereExpr.captures) capsOut
+    QueryPlan {
+      skeleton = QuerySkeleton {
+        op = QUpdate,
+        baseTable = tableName,
+        baseAlias = tableName,
+        joins = [],
+        wheres = [(whereExpr.skeleton, whereOff)],
+        selects = [],
+        groupBys = [],
+        orderBys = [],
+        limitVal = None,
+        offsetVal = None,
+        assignments = @mutableArray.toList assignsOut,
+        querySlotTypes = @mutableArray.toArray slotTypesOut
+      },
+      captures = @mutableArray.toArray capsOut
+    }
+
+pub fn deleteWhere : String -> @quote.Expr Bool -> QueryPlan ExecResult ! [SqlError]
+pub fn deleteWhere tableName whereExpr =
+  let _ = validateExprOrRaise whereExpr.skeleton
+  QueryPlan {
+    skeleton = QuerySkeleton {
+      op = QDelete,
+      baseTable = tableName,
+      baseAlias = tableName,
+      joins = [],
+      wheres = [(whereExpr.skeleton, 0)],
+      selects = [],
+      groupBys = [],
+      orderBys = [],
+      limitVal = None,
+      offsetVal = None,
+      assignments = [],
+      querySlotTypes = whereExpr.skeleton.slotTypes
+    },
+    captures = whereExpr.captures
+  }
+
+pub fn withCaptures : QuerySkeleton -> Array @quote.CapturedVal -> QueryPlan a
+pub fn withCaptures skel caps =
+  QueryPlan { skeleton = skel, captures = caps }
+
+pub fn rebindPlan : QueryPlan a -> Array @quote.CapturedVal -> QueryPlan a
+pub fn rebindPlan plan newCaps =
+  QueryPlan { skeleton = plan.skeleton, captures = newCaps }
+
+-- ---- Fail-Closed Static Skeleton -> CompiledSqlPlan Compiler ----
+
+fn compileNodeSql : CompileCtx -> @quote.QuoteNode -> Int -> Bool -> (String, ColumnType, Bool) ! [SqlError]
+fn compileNodeSql ctx node slotOffset qualifyCols =
+  match node with
+    | @quote.QUnit -> ("NULL", ColNullable ColText, true)
+    | @quote.QBool b ->
+      match ctx.dialect with
+        | Postgres -> (if b then "TRUE" else "FALSE", ColBool, false)
+        | _ -> (if b then "1" else "0", ColBool, false)
+    | @quote.QInt n -> (@int.toString n, ColInt, false)
+    | @quote.QString s -> (escapeSqlLiteral s, ColText, false)
+    | @quote.QCaptureSlot idx _ ty ->
+      let ph = emitPlaceholder ctx (slotOffset + idx)
+      let colTy = quoteTypeToColumnType ty
+      (ph, colTy, columnIsNullable colTy)
+    | @quote.QField base field _ ->
+      match base with
+        | @quote.QParam tblAlias _ ->
+          let scope = resolveTableScope ctx tblAlias
+          let (_, effTy, effNull) = resolveColumnInScope scope field
+          let sql = if qualifyCols then quoteIdent scope.alias ++ "." ++ quoteIdent field else quoteIdent field
+          (sql, effTy, effNull)
+        | _ ->
+          raise (SqlError { message = "nested non-table field projection `" ++ field ++ "` cannot compile to SQL" })
+    | @quote.QParam name _ ->
+      match resolveColUnqualified ctx.scopes name 0 (@list.len ctx.scopes) with
+        | Some pair ->
+          let (scope, cdef) = pair
+          let effTy = if scope.fromLeftJoin then liftToNullable cdef.colType else cdef.colType
+          let effNull = scope.fromLeftJoin || cdef.nullable
+          let sql = if qualifyCols then quoteIdent scope.alias ++ "." ++ quoteIdent name else quoteIdent name
+          (sql, effTy, effNull)
+        | None ->
+          raise (SqlError { message = "unparameterized external reference `" ++ name ++ "` rejected (use QCaptureSlot or table column)" })
+    | @quote.QUnary op inner ->
+      let (innerSql, innerTy, innerNull) = compileNodeSql ctx inner slotOffset qualifyCols
+      match op with
+        | "!" -> ("(NOT " ++ innerSql ++ ")", ColBool, innerNull)
+        | "-" -> ("(-" ++ innerSql ++ ")", ColInt, innerNull)
+        | "IS_NULL" -> ("(" ++ innerSql ++ " IS NULL)", ColBool, false)
+        | "IS_NOT_NULL" -> ("(" ++ innerSql ++ " IS NOT NULL)", ColBool, false)
+        | _ ->
+          let _ = innerTy
+          raise (SqlError { message = "unsupported unary SQL operator `" ++ op ++ "`" })
+    | @quote.QBinary op l r ->
+      let (ls, _, ln) = compileNodeSql ctx l slotOffset qualifyCols
+      let (rs, _, rn) = compileNodeSql ctx r slotOffset qualifyCols
+      let sqlOp = renderQueryBinOp op
+      let resTy =
+        if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" || op == "LIKE" then ColBool
+        else if op == "++" then ColText
+        else ColInt
+      ("(" ++ ls ++ " " ++ sqlOp ++ " " ++ rs ++ ")", resTy, ln || rn)
+    | @quote.QEffectForbidden reason ->
+      raise (SqlError { message = "impure node rejected by SQL compiler: " ++ reason })
+    | @quote.QLam _ _ ->
+      raise (SqlError { message = "lambda node rejected by SQL compiler" })
+    | @quote.QApp _ _ ->
+      raise (SqlError { message = "dynamic call node rejected by SQL compiler" })
+    | _ ->
+      raise (SqlError { message = "unsupported QuoteNode in SQL compiler" })
+
+fn quoteTypeToColumnType : @quote.QuoteType -> ColumnType
+fn quoteTypeToColumnType ty =
+  match ty with
+    | @quote.QtInt -> ColInt
+    | @quote.QtBool -> ColBool
+    | @quote.QtString -> ColText
+    | @quote.QtOption inner -> ColNullable (quoteTypeToColumnType inner)
+    | @quote.QtBranded tag inner -> ColBranded tag (quoteTypeToColumnType inner)
+    | @quote.QtAdt tag vs -> ColAdt tag vs
+    | _ -> ColText
+
+fn opToRlsAction : QueryOpKind -> RlsAction
+fn opToRlsAction op =
+  match op with
+    | QSelect -> RlsSelect
+    | QCount -> RlsSelect
+    | QInsert -> RlsInsert
+    | QUpdate -> RlsUpdate
+    | QDelete -> RlsDelete
+
+fn collectTablePolicies :
+  List SecurityPolicy ->
+  List TableScopeEntry ->
+  RlsAction ->
+  MutableArray SecurityPolicy ->
+  Unit
+fn collectTablePolicies policies scopes action out =
+  collectTablePoliciesScopes policies scopes action 0 (@list.len scopes) out
+
+fn collectTablePoliciesScopes :
+  List SecurityPolicy ->
+  List TableScopeEntry ->
+  RlsAction ->
+  Int -> Int ->
+  MutableArray SecurityPolicy ->
+  Unit
+fn collectTablePoliciesScopes policies scopes action i n out =
+  if i >= n then ()
+  else
+    let entry : TableScopeEntry = @list.get scopes i
+    let matched = findTablePolicies policies entry.tableDef.name action
+    let _ = appendPoliciesLoop matched 0 (@list.len matched) out
+    collectTablePoliciesScopes policies scopes action (i + 1) n out
+
+fn appendPoliciesLoop : List SecurityPolicy -> Int -> Int -> MutableArray SecurityPolicy -> Unit
+fn appendPoliciesLoop xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    appendPoliciesLoop xs (i + 1) n out
+
+fn buildDefaultSelectCols : List TableScopeEntry -> Int -> Int -> MutableArray String -> MutableArray DecodedColSpec -> Ref -> Unit
+fn buildDefaultSelectCols scopes i n sqlParts specsOut nextSlot =
+  if i >= n then ()
+  else
+    let entry : TableScopeEntry = @list.get scopes i
+    let _ = buildDefaultTableCols entry entry.tableDef.columns 0 (@list.len entry.tableDef.columns) sqlParts specsOut nextSlot
+    buildDefaultSelectCols scopes (i + 1) n sqlParts specsOut nextSlot
+
+fn buildDefaultTableCols : TableScopeEntry -> List ColumnDef -> Int -> Int -> MutableArray String -> MutableArray DecodedColSpec -> Ref -> Unit
+fn buildDefaultTableCols entry cols i n sqlParts specsOut nextSlot =
+  if i >= n then ()
+  else
+    let c : ColumnDef = @list.get cols i
+    let sid = @ref.get nextSlot
+    let _ = @ref.set nextSlot (sid + 1)
+    let outAlias =
+      if entry.alias == "" then c.name
+      else entry.alias ++ "." ++ c.name
+    let effTy = if entry.fromLeftJoin then liftToNullable c.colType else c.colType
+    let effNull = entry.fromLeftJoin || c.nullable
+    let _ = @mutableArray.push sqlParts (quoteIdent entry.alias ++ "." ++ quoteIdent c.name ++ " AS " ++ quoteIdent outAlias)
+    let _ = @mutableArray.push specsOut (DecodedColSpec {
+      alias = outAlias,
+      colType = effTy,
+      nullable = effNull,
+      fromLeftJoin = entry.fromLeftJoin,
+      slotIndex = sid
+    })
+    buildDefaultTableCols entry cols (i + 1) n sqlParts specsOut nextSlot
+
+fn compileSelectItems : CompileCtx -> List SelectItem -> Int -> Int -> MutableArray String -> MutableArray DecodedColSpec -> Unit ! [SqlError]
+fn compileSelectItems ctx items i n sqlParts specsOut =
+  if i >= n then ()
+  else
+    let it : SelectItem = @list.get items i
+    let _ = validateExprOrRaise it.expr
+    let (exprSql, exprTy, exprNull) =
+      match it.agg with
+        | Some aggKind ->
+          match aggKind with
+            | AggCount -> ("COUNT(*)", ColInt, false)
+            | AggSumInt ->
+              let (s, _, _) = compileNodeSql ctx it.expr.root it.slotOffset true
+              ("SUM(" ++ s ++ ")", ColNullable ColInt, true)
+            | AggMin ->
+              let (s, t, _) = compileNodeSql ctx it.expr.root it.slotOffset true
+              ("MIN(" ++ s ++ ")", liftToNullable t, true)
+            | AggMax ->
+              let (s, t, _) = compileNodeSql ctx it.expr.root it.slotOffset true
+              ("MAX(" ++ s ++ ")", liftToNullable t, true)
+        | None ->
+          compileNodeSql ctx it.expr.root it.slotOffset true
+    let _ = @mutableArray.push sqlParts (exprSql ++ " AS " ++ quoteIdent it.alias)
+    let isLeftNull = exprNull && hasLeftJoinRef ctx it.expr.root
+    let _ = @mutableArray.push specsOut (DecodedColSpec {
+      alias = it.alias,
+      colType = exprTy,
+      nullable = exprNull,
+      fromLeftJoin = isLeftNull,
+      slotIndex = i
+    })
+    compileSelectItems ctx items (i + 1) n sqlParts specsOut
+
+fn hasLeftJoinRef : CompileCtx -> @quote.QuoteNode -> Bool
+fn hasLeftJoinRef ctx node =
+  match node with
+    | @quote.QField base _ _ ->
+      match base with
+        | @quote.QParam tblAlias _ ->
+          match findScopeEntryLoop ctx.scopes tblAlias 0 (@list.len ctx.scopes) with
+            | Some e -> e.fromLeftJoin
+            | None -> false
+        | _ -> false
+    | @quote.QUnary _ inner -> hasLeftJoinRef ctx inner
+    | @quote.QBinary _ l r -> hasLeftJoinRef ctx l || hasLeftJoinRef ctx r
+    | _ -> false
+
+fn compileJoins : CompileCtx -> List JoinClause -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn compileJoins ctx joins i n sqlParts =
+  if i >= n then ()
+  else
+    let jc : JoinClause = @list.get joins i
+    let _ = validateExprOrRaise jc.onExpr
+    let kw =
+      match jc.kind with
+        | InnerJoin -> " INNER JOIN "
+        | LeftJoin -> " LEFT JOIN "
+    let (onSql, _, _) = compileNodeSql ctx jc.onExpr.root jc.slotOffset true
+    let tblExpr =
+      if jc.alias == jc.table then quoteIdent jc.table
+      else quoteIdent jc.table ++ " AS " ++ quoteIdent jc.alias
+    let _ = @mutableArray.push sqlParts (kw ++ tblExpr ++ " ON " ++ onSql)
+    compileJoins ctx joins (i + 1) n sqlParts
+
+fn buildScopesFromJoins : DbSchema -> List JoinClause -> Int -> Int -> MutableArray TableScopeEntry -> Unit ! [SqlError]
+fn buildScopesFromJoins schema joins i n scopesOut =
+  if i >= n then ()
+  else
+    let jc : JoinClause = @list.get joins i
+    match findTable schema jc.table with
+      | Some td ->
+        let isLeft =
+          match jc.kind with
+            | LeftJoin -> true
+            | InnerJoin -> false
+        let _ = @mutableArray.push scopesOut (TableScopeEntry { alias = jc.alias, tableDef = td, fromLeftJoin = isLeft })
+        buildScopesFromJoins schema joins (i + 1) n scopesOut
+      | None ->
+        raise (SqlError { message = "unknown joined table `" ++ jc.table ++ "`" })
+
+fn compileWheres : CompileCtx -> List (@quote.QuoteSkeleton, Int) -> Int -> Int -> Bool -> MutableArray String -> Unit ! [SqlError]
+fn compileWheres ctx wheres i n qualifyCols out =
+  if i >= n then ()
+  else
+    let (wSkel, wOff) = @list.get wheres i
+    let _ = validateExprOrRaise wSkel
+    let (wSql, _, _) = compileNodeSql ctx wSkel.root wOff qualifyCols
+    let _ = @mutableArray.push out wSql
+    compileWheres ctx wheres (i + 1) n qualifyCols out
+
+fn compilePoliciesWhere :
+  CompileCtx ->
+  List SecurityPolicy ->
+  Int -> Int ->
+  Bool ->
+  Int ->
+  MutableArray String ->
+  MutableArray @quote.QuoteType ->
+  MutableArray String ->
+  Int ! [SqlError]
+fn compilePoliciesWhere ctx policies i n qualifyCols curOff clausesOut slotTypesOut namesOut =
+  if i >= n then curOff
+  else
+    let p : SecurityPolicy = @list.get policies i
+    let _ = validateExprOrRaise p.predicate
+    let (pSql, _, _) = compileNodeSql ctx p.predicate.root curOff qualifyCols
+    let _ = @mutableArray.push clausesOut pSql
+    let _ = @mutableArray.push namesOut p.name
+    let pLen = @array.len p.predicate.slotTypes
+    let _ = pushAllTypes p.predicate.slotTypes 0 pLen slotTypesOut
+    compilePoliciesWhere ctx policies (i + 1) n qualifyCols (curOff + pLen) clausesOut slotTypesOut namesOut
+
+fn compileGroupBys : CompileCtx -> List (String, String) -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn compileGroupBys ctx gbs i n out =
+  if i >= n then ()
+  else
+    let (tblAlias, colName) = @list.get gbs i
+    let scope = resolveTableScope ctx tblAlias
+    let _ = resolveColumnInScope scope colName
+    let _ = @mutableArray.push out (quoteIdent scope.alias ++ "." ++ quoteIdent colName)
+    compileGroupBys ctx gbs (i + 1) n out
+
+fn compileOrderBys : CompileCtx -> List OrderByItem -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn compileOrderBys ctx obs i n out =
+  if i >= n then ()
+  else
+    let ob : OrderByItem = @list.get obs i
+    let scope = resolveTableScope ctx ob.tableAlias
+    let _ = resolveColumnInScope scope ob.column
+    let dirStr =
+      match ob.dir with
+        | Asc -> "ASC"
+        | Desc -> "DESC"
+    let _ = @mutableArray.push out (quoteIdent scope.alias ++ "." ++ quoteIdent ob.column ++ " " ++ dirStr)
+    compileOrderBys ctx obs (i + 1) n out
+
+fn compileAssignments :
+  CompileCtx ->
+  TableDef ->
+  List MutationAssign ->
+  Int -> Int ->
+  MutableArray String ->
+  MutableArray String ->
+  Unit ! [SqlError]
+fn compileAssignments ctx tbl assigns i n colsOut exprsOut =
+  if i >= n then ()
+  else
+    let a : MutationAssign = @list.get assigns i
+    let _ =
+      match findColumn tbl a.column with
+        | Some _ -> ()
+        | None -> raise (SqlError { message = "unknown column `" ++ tbl.name ++ "." ++ a.column ++ "` in mutation" })
+    let _ = validateExprOrRaise a.expr
+    let (exprSql, _, _) = compileNodeSql ctx a.expr.root a.slotOffset false
+    let _ = @mutableArray.push colsOut (quoteIdent a.column)
+    let _ = @mutableArray.push exprsOut exprSql
+    compileAssignments ctx tbl assigns (i + 1) n colsOut exprsOut
+
+fn compileSetClauses :
+  CompileCtx ->
+  TableDef ->
+  List MutationAssign ->
+  Int -> Int ->
+  MutableArray String ->
+  Unit ! [SqlError]
+fn compileSetClauses ctx tbl assigns i n out =
+  if i >= n then ()
+  else
+    let a : MutationAssign = @list.get assigns i
+    let _ =
+      match findColumn tbl a.column with
+        | Some _ -> ()
+        | None -> raise (SqlError { message = "unknown column `" ++ tbl.name ++ "." ++ a.column ++ "` in UPDATE" })
+    let _ = validateExprOrRaise a.expr
+    let (exprSql, _, _) = compileNodeSql ctx a.expr.root a.slotOffset false
+    let _ = @mutableArray.push out (quoteIdent a.column ++ " = " ++ exprSql)
+    compileSetClauses ctx tbl assigns (i + 1) n out
+
+fn joinArray : Array String -> String -> String
+fn joinArray items sep =
+  joinArrayLoop items sep 0 (@array.len items) (@mutableBuffer.new ())
+
+fn joinArrayLoop : Array String -> String -> Int -> Int -> MutableBuffer -> String
+fn joinArrayLoop items sep i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get items i)
+    joinArrayLoop items sep (i + 1) n buf
+
+pub fn compileQuerySkeleton :
+  SqlDialect ->
+  DbSchema ->
+  List SecurityPolicy ->
+  QuerySkeleton ->
+  CompiledSqlPlan ! [SqlError]
+pub fn compileQuerySkeleton dialect schema extraPolicies sk =
+  let baseTbl =
+    match findTable schema sk.baseTable with
+      | Some td -> td
+      | None -> raise (SqlError { message = "unknown table `" ++ sk.baseTable ++ "` in query" })
+  let scopesMut = @mutableArray.new ()
+  let _ = @mutableArray.push scopesMut (TableScopeEntry { alias = sk.baseAlias, tableDef = baseTbl, fromLeftJoin = false })
+  let _ = buildScopesFromJoins schema sk.joins 0 (@list.len sk.joins) scopesMut
+  let scopes = @mutableArray.toList scopesMut
+  let ctx = CompileCtx {
+    dialect = dialect,
+    schema = schema,
+    scopes = scopes,
+    nextParamNum = @ref.new 1,
+    bindOrder = @mutableArray.new ()
+  }
+  let allPoliciesMut = @mutableArray.fromList schema.policies
+  let _ = appendPoliciesLoop extraPolicies 0 (@list.len extraPolicies) allPoliciesMut
+  let matchedPoliciesMut = @mutableArray.new ()
+  let _ = collectTablePolicies (@mutableArray.toList allPoliciesMut) scopes (opToRlsAction sk.op) matchedPoliciesMut
+  let matchedPolicies = @mutableArray.toList matchedPoliciesMut
+  let querySlotCount = @array.len sk.querySlotTypes
+  let expectedTypesMut = @mutableArray.fromArray sk.querySlotTypes
+  let appliedNamesMut = @mutableArray.new ()
+  let decodedSpecsMut = @mutableArray.new ()
+  let buf = @mutableBuffer.new ()
+  let rlsEndOffset =
+    match sk.op with
+      | QSelect ->
+        let selSqlParts = @mutableArray.new ()
+        let _ =
+          if @list.len sk.selects == 0 then
+            buildDefaultSelectCols scopes 0 (@list.len scopes) selSqlParts decodedSpecsMut (@ref.new 0)
+          else
+            compileSelectItems ctx sk.selects 0 (@list.len sk.selects) selSqlParts decodedSpecsMut
+        let joinParts = @mutableArray.new ()
+        let _ = compileJoins ctx sk.joins 0 (@list.len sk.joins) joinParts
+        let whereParts = @mutableArray.new ()
+        let _ = compileWheres ctx sk.wheres 0 (@list.len sk.wheres) true whereParts
+        let endOff = compilePoliciesWhere ctx matchedPolicies 0 (@list.len matchedPolicies) true querySlotCount whereParts expectedTypesMut appliedNamesMut
+        let _ = @mutableBuffer.pushStr buf "SELECT "
+        let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray selSqlParts) ", ")
+        let _ = @mutableBuffer.pushStr buf " FROM "
+        let _ = @mutableBuffer.pushStr buf (if sk.baseAlias == sk.baseTable then quoteIdent sk.baseTable else quoteIdent sk.baseTable ++ " AS " ++ quoteIdent sk.baseAlias)
+        let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray joinParts) "")
+        let _ =
+          if @mutableArray.len whereParts > 0 then
+            let _ = @mutableBuffer.pushStr buf " WHERE "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray whereParts) " AND ")
+          else ()
+        let _ =
+          if @list.len sk.groupBys > 0 then
+            let gbParts = @mutableArray.new ()
+            let _ = compileGroupBys ctx sk.groupBys 0 (@list.len sk.groupBys) gbParts
+            let _ = @mutableBuffer.pushStr buf " GROUP BY "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray gbParts) ", ")
+          else ()
+        let _ =
+          if @list.len sk.orderBys > 0 then
+            let obParts = @mutableArray.new ()
+            let _ = compileOrderBys ctx sk.orderBys 0 (@list.len sk.orderBys) obParts
+            let _ = @mutableBuffer.pushStr buf " ORDER BY "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray obParts) ", ")
+          else ()
+        let _ =
+          match sk.limitVal with
+            | Some lim ->
+              let _ = @mutableBuffer.pushStr buf " LIMIT "
+              @mutableBuffer.pushStr buf (@int.toString lim)
+            | None -> ()
+        let _ =
+          match sk.offsetVal with
+            | Some off ->
+              let _ = @mutableBuffer.pushStr buf " OFFSET "
+              @mutableBuffer.pushStr buf (@int.toString off)
+            | None -> ()
+        endOff
+      | QCount ->
+        let joinParts = @mutableArray.new ()
+        let _ = compileJoins ctx sk.joins 0 (@list.len sk.joins) joinParts
+        let whereParts = @mutableArray.new ()
+        let _ = compileWheres ctx sk.wheres 0 (@list.len sk.wheres) true whereParts
+        let endOff = compilePoliciesWhere ctx matchedPolicies 0 (@list.len matchedPolicies) true querySlotCount whereParts expectedTypesMut appliedNamesMut
+        let _ = @mutableArray.push decodedSpecsMut (DecodedColSpec {
+          alias = "cnt",
+          colType = ColInt,
+          nullable = false,
+          fromLeftJoin = false,
+          slotIndex = 0
+        })
+        let _ = @mutableBuffer.pushStr buf "SELECT COUNT(*) AS \"cnt\" FROM "
+        let _ = @mutableBuffer.pushStr buf (if sk.baseAlias == sk.baseTable then quoteIdent sk.baseTable else quoteIdent sk.baseTable ++ " AS " ++ quoteIdent sk.baseAlias)
+        let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray joinParts) "")
+        let _ =
+          if @mutableArray.len whereParts > 0 then
+            let _ = @mutableBuffer.pushStr buf " WHERE "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray whereParts) " AND ")
+          else ()
+        endOff
+      | QInsert ->
+        let colsOut = @mutableArray.new ()
+        let valsOut = @mutableArray.new ()
+        let _ = compileAssignments ctx baseTbl sk.assignments 0 (@list.len sk.assignments) colsOut valsOut
+        let rlsParts = @mutableArray.new ()
+        let endOff = compilePoliciesWhere ctx matchedPolicies 0 (@list.len matchedPolicies) false querySlotCount rlsParts expectedTypesMut appliedNamesMut
+        let _ = @mutableBuffer.pushStr buf "INSERT INTO "
+        let _ = @mutableBuffer.pushStr buf (quoteIdent sk.baseTable)
+        let _ = @mutableBuffer.pushStr buf " ("
+        let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray colsOut) ", ")
+        let _ = @mutableBuffer.pushStr buf ")"
+        let _ =
+          if @mutableArray.len rlsParts > 0 then
+            let _ = @mutableBuffer.pushStr buf " SELECT "
+            let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray valsOut) ", ")
+            let _ = @mutableBuffer.pushStr buf " WHERE "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray rlsParts) " AND ")
+          else
+            let _ = @mutableBuffer.pushStr buf " VALUES ("
+            let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray valsOut) ", ")
+            @mutableBuffer.pushByte buf 41
+        endOff
+      | QUpdate ->
+        let setParts = @mutableArray.new ()
+        let _ = compileSetClauses ctx baseTbl sk.assignments 0 (@list.len sk.assignments) setParts
+        let whereParts = @mutableArray.new ()
+        let _ = compileWheres ctx sk.wheres 0 (@list.len sk.wheres) false whereParts
+        let endOff = compilePoliciesWhere ctx matchedPolicies 0 (@list.len matchedPolicies) false querySlotCount whereParts expectedTypesMut appliedNamesMut
+        let _ = @mutableBuffer.pushStr buf "UPDATE "
+        let _ = @mutableBuffer.pushStr buf (quoteIdent sk.baseTable)
+        let _ = @mutableBuffer.pushStr buf " SET "
+        let _ = @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray setParts) ", ")
+        let _ =
+          if @mutableArray.len whereParts > 0 then
+            let _ = @mutableBuffer.pushStr buf " WHERE "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray whereParts) " AND ")
+          else ()
+        endOff
+      | QDelete ->
+        let whereParts = @mutableArray.new ()
+        let _ = compileWheres ctx sk.wheres 0 (@list.len sk.wheres) false whereParts
+        let endOff = compilePoliciesWhere ctx matchedPolicies 0 (@list.len matchedPolicies) false querySlotCount whereParts expectedTypesMut appliedNamesMut
+        let _ = @mutableBuffer.pushStr buf "DELETE FROM "
+        let _ = @mutableBuffer.pushStr buf (quoteIdent sk.baseTable)
+        let _ =
+          if @mutableArray.len whereParts > 0 then
+            let _ = @mutableBuffer.pushStr buf " WHERE "
+            @mutableBuffer.pushStr buf (joinArray (@mutableArray.toArray whereParts) " AND ")
+          else ()
+        endOff
+  let appliedArr = @mutableArray.toArray appliedNamesMut
+  CompiledSqlPlan {
+    dialect = dialect,
+    op = sk.op,
+    sqlTemplate = @mutableBuffer.toString buf,
+    bindSlotOrder = @mutableArray.toArray ctx.bindOrder,
+    expectedSlotTypes = @mutableArray.toArray expectedTypesMut,
+    querySlotCount = querySlotCount,
+    rlsSlotCount = rlsEndOffset - querySlotCount,
+    decodedCols = @mutableArray.toArray decodedSpecsMut,
+    rlsApplied = @array.len appliedArr > 0,
+    appliedPolicies = appliedArr
+  }
+
+-- ---- Zero-AST-Walk Binding & Runtime Execution ----
+
+pub fn capturedToSqlParam : @quote.CapturedVal -> SqlParam ! [SqlError]
+pub fn capturedToSqlParam cap =
+  match cap with
+    | @quote.CapUnit -> PNull
+    | @quote.CapBool b -> PBool b
+    | @quote.CapInt n -> PInt n
+    | @quote.CapString s -> PString s
+    | @quote.CapOptNone -> PNull
+    | @quote.CapOptSome inner -> capturedToSqlParam inner
+
+-- O(slots) direct array indexing via precompiled bindSlotOrder (ZERO AST walk!).
+pub fn bindCompiledPlan : CompiledSqlPlan -> Array @quote.CapturedVal -> (String, List SqlParam) ! [SqlError]
+pub fn bindCompiledPlan compiled captures =
+  let expected = @array.len compiled.expectedSlotTypes
+  let actual = @array.len captures
+  if actual != expected then
+    raise (SqlError { message = "capture count mismatch: expected " ++ @int.toString expected ++ ", got " ++ @int.toString actual })
+  else
+    let _ = validateBindTypes compiled.expectedSlotTypes captures 0 expected
+    let paramsOut = @mutableArray.withCapacity (@array.len compiled.bindSlotOrder)
+    let _ = bindSlotsLoop compiled.bindSlotOrder captures 0 (@array.len compiled.bindSlotOrder) paramsOut
+    (compiled.sqlTemplate, @mutableArray.toList paramsOut)
+
+fn validateBindTypes : Array @quote.QuoteType -> Array @quote.CapturedVal -> Int -> Int -> Unit ! [SqlError]
+fn validateBindTypes slotTypes captures i n =
+  if i >= n then ()
+  else
+    let cap = @array.get captures i
+    let ty = @array.get slotTypes i
+    if not (@quote.capturedMatchesType cap ty) then
+      raise (SqlError { message = "capture slot " ++ @int.toString i ++ " type mismatch" })
+    else
+      validateBindTypes slotTypes captures (i + 1) n
+
+fn bindSlotsLoop : Array Int -> Array @quote.CapturedVal -> Int -> Int -> MutableArray SqlParam -> Unit ! [SqlError]
+fn bindSlotsLoop bindOrder captures i n out =
+  if i >= n then ()
+  else
+    let slotIdx = @array.get bindOrder i
+    let cap = @array.get captures slotIdx
+    let _ = @mutableArray.push out (capturedToSqlParam cap)
+    bindSlotsLoop bindOrder captures (i + 1) n out
+
+fn decodeBaseSqlVal : ColumnType -> String -> SqlValue -> DecodedVal ! [SqlError]
+fn decodeBaseSqlVal colType colName val =
+  let base = unwrapColumnType colType
+  match base with
+    | ColInt ->
+      match val with
+        | VInt n -> DecInt n
+        | _ -> raise (SqlError { message = "column `" ++ colName ++ "` expected Int" })
+    | ColBool ->
+      match val with
+        | VBool b -> DecBool b
+        | VInt n ->
+          if n == 0 then DecBool false
+          else if n == 1 then DecBool true
+          else raise (SqlError { message = "column `" ++ colName ++ "` expected Bool (0/1)" })
+        | _ -> raise (SqlError { message = "column `" ++ colName ++ "` expected Bool" })
+    | ColText ->
+      match val with
+        | VString s -> DecText s
+        | _ -> raise (SqlError { message = "column `" ++ colName ++ "` expected Text" })
+    | ColAdt _ _ ->
+      match val with
+        | VString s -> DecText s
+        | _ -> raise (SqlError { message = "column `" ++ colName ++ "` expected ADT Text" })
+    | _ ->
+      raise (SqlError { message = "unsupported decoded column type for `" ++ colName ++ "`" })
+
+fn decodeColValue : DecodedColSpec -> SqlRow -> DecodedVal ! [SqlError]
+fn decodeColValue spec row =
+  match rowGet row spec.alias with
+    | None ->
+      if spec.nullable then DecOptNone
+      else raise (SqlError { message = "missing non-nullable column `" ++ spec.alias ++ "`" })
+    | Some v ->
+      match v with
+        | VNull ->
+          if spec.nullable then DecOptNone
+          else raise (SqlError { message = "unexpected NULL for non-nullable column `" ++ spec.alias ++ "`" })
+        | _ ->
+          let inner = decodeBaseSqlVal spec.colType spec.alias v
+          if spec.nullable then DecOptSome inner else inner
+
+pub fn decodeRowWithSpecs : Array DecodedColSpec -> SqlRow -> DecodedRow ! [SqlError]
+pub fn decodeRowWithSpecs specs row =
+  let n = @array.len specs
+  let colsMut = @mutableArray.withCapacity n
+  let byNameMut = @mutableMap.new ()
+  let _ = decodeRowLoop specs row 0 n colsMut byNameMut
+  DecodedRow {
+    cols = @mutableArray.toArray colsMut,
+    byName = @mutableMap.toMap byNameMut
+  }
+
+fn decodeRowLoop : Array DecodedColSpec -> SqlRow -> Int -> Int -> MutableArray (String, DecodedVal) -> MutableMap String DecodedVal -> Unit ! [SqlError]
+fn decodeRowLoop specs row i n colsOut byNameOut =
+  if i >= n then ()
+  else
+    let spec : DecodedColSpec = @array.get specs i
+    let dv = decodeColValue spec row
+    let _ = @mutableArray.push colsOut (spec.alias, dv)
+    let _ = @mutableMap.set byNameOut spec.alias dv
+    decodeRowLoop specs row (i + 1) n colsOut byNameOut
+
+pub fn decodedGet : DecodedRow -> String -> Option DecodedVal
+pub fn decodedGet row alias =
+  @map.getOpt row.byName alias
+
+pub fn runCompiledQuery : CompiledSqlPlan -> Array @quote.CapturedVal -> List DecodedRow ! [SqlError] with { SqlClient }
+pub fn runCompiledQuery compiled captures =
+  let (sqlStr, params) = bindCompiledPlan compiled captures
+  SqlClient.queryDecode sqlStr params (\r -> decodeRowWithSpecs compiled.decodedCols r)
+
+pub fn runCompiledQueryWith : CompiledSqlPlan -> Array @quote.CapturedVal -> (SqlRow -> a ! [SqlError]) -> List a ! [SqlError] with { SqlClient }
+pub fn runCompiledQueryWith compiled captures dec =
+  let (sqlStr, params) = bindCompiledPlan compiled captures
+  SqlClient.queryDecode sqlStr params dec
+
+pub fn runCompiledFirst : CompiledSqlPlan -> Array @quote.CapturedVal -> Option DecodedRow ! [SqlError] with { SqlClient }
+pub fn runCompiledFirst compiled captures =
+  let rows = runCompiledQuery compiled captures
+  if @list.len rows == 0 then None else Some (@list.get rows 0)
+
+pub fn runCompiledCount : CompiledSqlPlan -> Array @quote.CapturedVal -> Int ! [SqlError] with { SqlClient }
+pub fn runCompiledCount compiled captures =
+  let (sqlStr, params) = bindCompiledPlan compiled captures
+  let rows = SqlClient.query sqlStr params
+  if @list.len rows == 0 then 0
+  else rowGetInt (@list.get rows 0) "cnt"
+
+pub fn runCompiledExec : CompiledSqlPlan -> Array @quote.CapturedVal -> ExecResult ! [SqlError] with { SqlClient }
+pub fn runCompiledExec compiled captures =
+  let (sqlStr, params) = bindCompiledPlan compiled captures
+  SqlClient.exec sqlStr params
+
+pub fn runQuery : SqlDialect -> DbSchema -> List SecurityPolicy -> QueryPlan a -> Array @quote.CapturedVal -> List DecodedRow ! [SqlError] with { SqlClient }
+pub fn runQuery dialect schema extraPolicies plan rlsCaptures =
+  let compiled = compileQuerySkeleton dialect schema extraPolicies plan.skeleton
+  let allCaps = appendCaptures plan.captures rlsCaptures
+  runCompiledQuery compiled allCaps
+
+pub fn runFirst : SqlDialect -> DbSchema -> List SecurityPolicy -> QueryPlan a -> Array @quote.CapturedVal -> Option DecodedRow ! [SqlError] with { SqlClient }
+pub fn runFirst dialect schema extraPolicies plan rlsCaptures =
+  let compiled = compileQuerySkeleton dialect schema extraPolicies plan.skeleton
+  let allCaps = appendCaptures plan.captures rlsCaptures
+  runCompiledFirst compiled allCaps
+
+pub fn runCount : SqlDialect -> DbSchema -> List SecurityPolicy -> QueryPlan a -> Array @quote.CapturedVal -> Int ! [SqlError] with { SqlClient }
+pub fn runCount dialect schema extraPolicies plan rlsCaptures =
+  let compiled = compileQuerySkeleton dialect schema extraPolicies plan.skeleton
+  let allCaps = appendCaptures plan.captures rlsCaptures
+  runCompiledCount compiled allCaps
+
+pub fn runExec : SqlDialect -> DbSchema -> List SecurityPolicy -> QueryPlan ExecResult -> Array @quote.CapturedVal -> ExecResult ! [SqlError] with { SqlClient }
+pub fn runExec dialect schema extraPolicies plan rlsCaptures =
+  let compiled = compileQuerySkeleton dialect schema extraPolicies plan.skeleton
+  let allCaps = appendCaptures plan.captures rlsCaptures
+  runCompiledExec compiled allCaps
+
+-- ---- Safe Raw SQL Escape Hatches ----
+
+fn isIdentChar : Int -> Bool
+fn isIdentChar b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+
+fn toLowerAscii : String -> String
+fn toLowerAscii s =
+  let buf = @mutableBuffer.new ()
+  let _ = toLowerLoop s 0 (@str.len s) buf
+  @mutableBuffer.toString buf
+
+fn toLowerLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn toLowerLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let lb = if b >= 65 && b <= 90 then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf lb
+    toLowerLoop s (i + 1) n buf
+
+fn stripQuotes : String -> String
+fn stripQuotes tok =
+  let n = @str.len tok
+  if n >= 2 && ((@str.byteAt tok 0 == 34 && @str.byteAt tok (n - 1) == 34) || (@str.byteAt tok 0 == 96 && @str.byteAt tok (n - 1) == 96)) then
+    @str.slice tok 1 (n - 1)
+  else
+    tok
+
+fn tokenizeRawSql : String -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn tokenizeRawSql s i n out =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    if b == 59 then
+      raise (SqlError { message = "rawQueryValidated rejects multi-statement `;` token" })
+    else if b == 39 then
+      let next = skipSingleQuoted s (i + 1) n
+      tokenizeRawSql s next n out
+    else if b == 34 then
+      let endIdx = findClosingByte s 34 (i + 1) n
+      let _ = @mutableArray.push out (@str.slice s (i + 1) endIdx)
+      tokenizeRawSql s (endIdx + 1) n out
+    else if isIdentChar b then
+      let endIdx = scanIdentEnd s i n
+      let _ = @mutableArray.push out (@str.slice s i endIdx)
+      tokenizeRawSql s endIdx n out
+    else if b == 46 then
+      let _ = @mutableArray.push out "."
+      tokenizeRawSql s (i + 1) n out
+    else
+      tokenizeRawSql s (i + 1) n out
+
+fn skipSingleQuoted : String -> Int -> Int -> Int
+fn skipSingleQuoted s i n =
+  if i >= n then n
+  else if @str.byteAt s i == 39 then
+    if i + 1 < n && @str.byteAt s (i + 1) == 39 then skipSingleQuoted s (i + 2) n
+    else i + 1
+  else
+    skipSingleQuoted s (i + 1) n
+
+fn findClosingByte : String -> Int -> Int -> Int -> Int
+fn findClosingByte s target i n =
+  if i >= n then n
+  else if @str.byteAt s i == target then i
+  else findClosingByte s target (i + 1) n
+
+fn scanIdentEnd : String -> Int -> Int -> Int
+fn scanIdentEnd s i n =
+  if i >= n then n
+  else if isIdentChar (@str.byteAt s i) then scanIdentEnd s (i + 1) n
+  else i
+
+fn checkTableToken : DbSchema -> String -> Unit ! [SqlError]
+fn checkTableToken schema raw =
+  let name = stripQuotes raw
+  match findTable schema name with
+    | Some _ -> ()
+    | None -> raise (SqlError { message = "rawQueryValidated rejected unknown table `" ++ name ++ "`" })
+
+fn checkRawTokensLoop : DbSchema -> Array String -> Int -> Int -> Unit ! [SqlError]
+fn checkRawTokensLoop schema toks i n =
+  if i >= n then ()
+  else
+    let t = @array.get toks i
+    let tl = toLowerAscii t
+    let _ =
+      if (tl == "from" || tl == "join" || tl == "into" || tl == "update") && i + 1 < n then
+        checkTableToken schema (@array.get toks (i + 1))
+      else if t == "." && i > 0 && i + 1 < n then
+        let tblName = stripQuotes (@array.get toks (i - 1))
+        let colName = stripQuotes (@array.get toks (i + 1))
+        match findTable schema tblName with
+          | Some td ->
+            match findColumn td colName with
+              | Some _ -> ()
+              | None -> raise (SqlError { message = "rawQueryValidated rejected unknown column `" ++ tblName ++ "." ++ colName ++ "`" })
+          | None ->
+            raise (SqlError { message = "rawQueryValidated rejected unknown table qualifier `" ++ tblName ++ "`" })
+      else ()
+    checkRawTokensLoop schema toks (i + 1) n
+
+pub fn validateRawSqlIdentifiers : DbSchema -> String -> Unit ! [SqlError]
+pub fn validateRawSqlIdentifiers schema sql =
+  let toksMut = @mutableArray.new ()
+  let _ = tokenizeRawSql sql 0 (@str.len sql) toksMut
+  let toks = @mutableArray.toArray toksMut
+  checkRawTokensLoop schema toks 0 (@array.len toks)
+
+pub fn rawQueryValidated : DbSchema -> String -> List SqlParam -> (SqlRow -> a ! [SqlError]) -> List a ! [SqlError] with { SqlClient }
+pub fn rawQueryValidated schema sql params dec =
+  let _ = validateRawSqlIdentifiers schema sql
+  SqlClient.queryDecode sql params dec
+
+pub fn rawQueryDecoded : String -> List SqlParam -> (SqlRow -> a ! [SqlError]) -> List a ! [SqlError] with { SqlClient }
+pub fn rawQueryDecoded sql params dec =
+  SqlClient.queryDecode sql params dec

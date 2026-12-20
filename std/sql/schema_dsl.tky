@@ -1,0 +1,784 @@
+-- Acadia-style typed relational schema DSL, constraints, RLS policies, and multi-dialect DDL emitter.
+-- Extends @sql additively without touching std/sql/sql.tky.
+
+pub(all) type SqlDialect =
+  | Sqlite
+  | D1
+  | Postgres
+  deriving (Schema)
+
+pub(all) type ColumnType =
+  | ColInt
+  | ColBool
+  | ColText
+  | ColNullable ColumnType
+  | ColBranded String ColumnType
+  | ColAdt String (List String)
+
+pub(all) type FkAction =
+  | Cascade
+  | Restrict
+  | SetNull
+  deriving (Schema)
+
+pub(all) type RlsAction =
+  | RlsSelect
+  | RlsInsert
+  | RlsUpdate
+  | RlsDelete
+  | RlsAll
+  deriving (Schema)
+
+pub(all) record ColumnDef {
+  name : String,
+  colType : ColumnType,
+  nullable : Bool,
+  defaultSql : Option String,
+  primaryKey : Bool,
+  unique : Bool,
+  checkExpr : Option @quote.QuoteSkeleton
+}
+
+pub(all) record ForeignKeyDef {
+  name : String,
+  columns : List String,
+  refTable : String,
+  refColumns : List String,
+  onDelete : FkAction,
+  onUpdate : FkAction
+}
+
+pub(all) record IndexDef {
+  name : String,
+  columns : List String,
+  unique : Bool,
+  whereExpr : Option @quote.QuoteSkeleton
+}
+
+pub(all) record UniqueConstraintDef {
+  name : String,
+  columns : List String
+}
+
+pub(all) record CheckConstraintDef {
+  name : String,
+  expr : @quote.QuoteSkeleton
+}
+
+pub(all) record SecurityPolicy {
+  name : String,
+  table : String,
+  action : RlsAction,
+  predicate : @quote.QuoteSkeleton,
+  slotCount : Int
+}
+
+pub(all) record TableDef {
+  name : String,
+  columns : List ColumnDef,
+  primaryKey : List String,
+  uniques : List UniqueConstraintDef,
+  foreignKeys : List ForeignKeyDef,
+  indexes : List IndexDef,
+  checks : List CheckConstraintDef
+}
+
+pub(all) record DbSchema {
+  tables : List TableDef,
+  policies : List SecurityPolicy
+}
+
+-- ---- Identifier & Dialect Helpers ----
+
+pub fn quoteIdent : String -> String
+pub fn quoteIdent raw =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf 34
+  let _ = pushDoubledQuotes raw 0 (@str.len raw) buf
+  let _ = @mutableBuffer.pushByte buf 34
+  @mutableBuffer.toString buf
+
+fn pushDoubledQuotes : String -> Int -> Int -> MutableBuffer -> Unit
+fn pushDoubledQuotes s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 34 then
+        let _ = @mutableBuffer.pushByte buf 34
+        @mutableBuffer.pushByte buf 34
+      else
+        @mutableBuffer.pushByte buf b
+    pushDoubledQuotes s (i + 1) n buf
+
+pub fn escapeSqlLiteral : String -> String
+pub fn escapeSqlLiteral raw =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf 39
+  let _ = pushDoubledSingleQuotes raw 0 (@str.len raw) buf
+  let _ = @mutableBuffer.pushByte buf 39
+  @mutableBuffer.toString buf
+
+fn pushDoubledSingleQuotes : String -> Int -> Int -> MutableBuffer -> Unit
+fn pushDoubledSingleQuotes s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 39 then
+        let _ = @mutableBuffer.pushByte buf 39
+        @mutableBuffer.pushByte buf 39
+      else
+        @mutableBuffer.pushByte buf b
+    pushDoubledSingleQuotes s (i + 1) n buf
+
+pub fn columnIsNullable : ColumnType -> Bool
+pub fn columnIsNullable ty =
+  match ty with
+    | ColNullable _ -> true
+    | ColBranded _ inner -> columnIsNullable inner
+    | _ -> false
+
+pub fn unwrapColumnType : ColumnType -> ColumnType
+pub fn unwrapColumnType ty =
+  match ty with
+    | ColNullable inner -> unwrapColumnType inner
+    | ColBranded _ inner -> unwrapColumnType inner
+    | _ -> ty
+
+pub fn liftToNullable : ColumnType -> ColumnType
+pub fn liftToNullable ty =
+  if columnIsNullable ty then ty else ColNullable ty
+
+pub fn columnTypeToQuoteType : ColumnType -> @quote.QuoteType
+pub fn columnTypeToQuoteType ty =
+  match ty with
+    | ColInt -> @quote.QtInt
+    | ColBool -> @quote.QtBool
+    | ColText -> @quote.QtString
+    | ColNullable inner -> @quote.QtOption (columnTypeToQuoteType inner)
+    | ColBranded tag inner -> @quote.QtBranded tag (columnTypeToQuoteType inner)
+    | ColAdt tag variants -> @quote.QtAdt tag variants
+
+fn strListEq : List String -> List String -> Int -> Int -> Bool
+fn strListEq xs ys i n =
+  if i >= n then true
+  else if @list.get xs i == @list.get ys i then strListEq xs ys (i + 1) n
+  else false
+
+pub fn columnTypeEquals : ColumnType -> ColumnType -> Bool
+pub fn columnTypeEquals a b =
+  match a with
+    | ColInt ->
+      match b with
+        | ColInt -> true
+        | _ -> false
+    | ColBool ->
+      match b with
+        | ColBool -> true
+        | _ -> false
+    | ColText ->
+      match b with
+        | ColText -> true
+        | _ -> false
+    | ColNullable ia ->
+      match b with
+        | ColNullable ib -> columnTypeEquals ia ib
+        | _ -> false
+    | ColBranded na ia ->
+      match b with
+        | ColBranded nb ib -> na == nb && columnTypeEquals ia ib
+        | _ -> false
+    | ColAdt na va ->
+      match b with
+        | ColAdt nb vb ->
+          if na == nb && @list.len va == @list.len vb then
+            strListEq va vb 0 (@list.len va)
+          else false
+        | _ -> false
+
+pub fn renderColumnSqlType : SqlDialect -> ColumnType -> String
+pub fn renderColumnSqlType dialect ty =
+  let base = unwrapColumnType ty
+  match dialect with
+    | Postgres ->
+      match base with
+        | ColInt -> "BIGINT"
+        | ColBool -> "BOOLEAN"
+        | ColText -> "TEXT"
+        | ColAdt _ _ -> "TEXT"
+        | _ -> "TEXT"
+    | Sqlite ->
+      match base with
+        | ColInt -> "INTEGER"
+        | ColBool -> "INTEGER"
+        | ColText -> "TEXT"
+        | ColAdt _ _ -> "TEXT"
+        | _ -> "TEXT"
+    | D1 ->
+      match base with
+        | ColInt -> "INTEGER"
+        | ColBool -> "INTEGER"
+        | ColText -> "TEXT"
+        | ColAdt _ _ -> "TEXT"
+        | _ -> "TEXT"
+
+pub fn renderFkAction : FkAction -> String
+pub fn renderFkAction act =
+  match act with
+    | Cascade -> "CASCADE"
+    | Restrict -> "RESTRICT"
+    | SetNull -> "SET NULL"
+
+pub fn renderRlsAction : RlsAction -> String
+pub fn renderRlsAction act =
+  match act with
+    | RlsSelect -> "SELECT"
+    | RlsInsert -> "INSERT"
+    | RlsUpdate -> "UPDATE"
+    | RlsDelete -> "DELETE"
+    | RlsAll -> "ALL"
+
+pub fn rlsActionMatches : RlsAction -> RlsAction -> Bool
+pub fn rlsActionMatches policyAct queryAct =
+  match policyAct with
+    | RlsAll -> true
+    | RlsSelect ->
+      match queryAct with
+        | RlsSelect -> true
+        | _ -> false
+    | RlsInsert ->
+      match queryAct with
+        | RlsInsert -> true
+        | _ -> false
+    | RlsUpdate ->
+      match queryAct with
+        | RlsUpdate -> true
+        | _ -> false
+    | RlsDelete ->
+      match queryAct with
+        | RlsDelete -> true
+        | _ -> false
+
+-- ---- Schema Lookup Helpers ----
+
+fn findTableLoop : List TableDef -> String -> Int -> Int -> Option TableDef
+fn findTableLoop tables name i n =
+  if i >= n then None
+  else
+    let t : TableDef = @list.get tables i
+    if t.name == name then Some t
+    else findTableLoop tables name (i + 1) n
+
+pub fn findTable : DbSchema -> String -> Option TableDef
+pub fn findTable schema name =
+  findTableLoop schema.tables name 0 (@list.len schema.tables)
+
+fn findColumnLoop : List ColumnDef -> String -> Int -> Int -> Option ColumnDef
+fn findColumnLoop cols name i n =
+  if i >= n then None
+  else
+    let c : ColumnDef = @list.get cols i
+    if c.name == name then Some c
+    else findColumnLoop cols name (i + 1) n
+
+pub fn findColumn : TableDef -> String -> Option ColumnDef
+pub fn findColumn tbl name =
+  findColumnLoop tbl.columns name 0 (@list.len tbl.columns)
+
+pub fn findTablePolicies : List SecurityPolicy -> String -> RlsAction -> List SecurityPolicy
+pub fn findTablePolicies policies tableName action =
+  findTablePoliciesLoop policies tableName action 0 (@list.len policies) (@mutableArray.new ())
+
+fn findTablePoliciesLoop : List SecurityPolicy -> String -> RlsAction -> Int -> Int -> MutableArray SecurityPolicy -> List SecurityPolicy
+fn findTablePoliciesLoop policies tableName action i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let p : SecurityPolicy = @list.get policies i
+    let _ =
+      if p.table == tableName && rlsActionMatches p.action action then
+        @mutableArray.push out p
+      else ()
+    findTablePoliciesLoop policies tableName action (i + 1) n out
+
+-- ---- Smart Builders ----
+
+pub fn column : String -> ColumnType -> ColumnDef
+pub fn column name ty =
+  ColumnDef {
+    name = name,
+    colType = ty,
+    nullable = columnIsNullable ty,
+    defaultSql = None,
+    primaryKey = false,
+    unique = false,
+    checkExpr = None
+  }
+
+pub fn colNullable : ColumnDef -> ColumnDef
+pub fn colNullable col =
+  ColumnDef {
+    name = col.name,
+    colType = liftToNullable col.colType,
+    nullable = true,
+    defaultSql = col.defaultSql,
+    primaryKey = col.primaryKey,
+    unique = col.unique,
+    checkExpr = col.checkExpr
+  }
+
+pub fn colPrimaryKey : ColumnDef -> ColumnDef
+pub fn colPrimaryKey col =
+  ColumnDef {
+    name = col.name,
+    colType = col.colType,
+    nullable = false,
+    defaultSql = col.defaultSql,
+    primaryKey = true,
+    unique = col.unique,
+    checkExpr = col.checkExpr
+  }
+
+pub fn colUnique : ColumnDef -> ColumnDef
+pub fn colUnique col =
+  ColumnDef {
+    name = col.name,
+    colType = col.colType,
+    nullable = col.nullable,
+    defaultSql = col.defaultSql,
+    primaryKey = col.primaryKey,
+    unique = true,
+    checkExpr = col.checkExpr
+  }
+
+pub fn colDefault : String -> ColumnDef -> ColumnDef
+pub fn colDefault exprSql col =
+  ColumnDef {
+    name = col.name,
+    colType = col.colType,
+    nullable = col.nullable,
+    defaultSql = Some exprSql,
+    primaryKey = col.primaryKey,
+    unique = col.unique,
+    checkExpr = col.checkExpr
+  }
+
+pub fn colCheck : @quote.QuoteSkeleton -> ColumnDef -> ColumnDef ! [SqlError]
+pub fn colCheck pred col =
+  let _ =
+    @quote.validatePureSkeleton pred
+      |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = "invalid column check expression: " ++ message })
+  ColumnDef {
+    name = col.name,
+    colType = col.colType,
+    nullable = col.nullable,
+    defaultSql = col.defaultSql,
+    primaryKey = col.primaryKey,
+    unique = col.unique,
+    checkExpr = Some pred
+  }
+
+pub fn table : String -> List ColumnDef -> TableDef
+pub fn table name cols =
+  TableDef {
+    name = name,
+    columns = cols,
+    primaryKey = [],
+    uniques = [],
+    foreignKeys = [],
+    indexes = [],
+    checks = []
+  }
+
+pub fn withPrimaryKey : List String -> TableDef -> TableDef
+pub fn withPrimaryKey pkCols tbl =
+  TableDef {
+    name = tbl.name,
+    columns = tbl.columns,
+    primaryKey = pkCols,
+    uniques = tbl.uniques,
+    foreignKeys = tbl.foreignKeys,
+    indexes = tbl.indexes,
+    checks = tbl.checks
+  }
+
+pub fn withUnique : String -> List String -> TableDef -> TableDef
+pub fn withUnique cname cols tbl =
+  let next = @mutableArray.fromList tbl.uniques
+  let _ = @mutableArray.push next (UniqueConstraintDef { name = cname, columns = cols })
+  TableDef {
+    name = tbl.name,
+    columns = tbl.columns,
+    primaryKey = tbl.primaryKey,
+    uniques = @mutableArray.toList next,
+    foreignKeys = tbl.foreignKeys,
+    indexes = tbl.indexes,
+    checks = tbl.checks
+  }
+
+pub fn withForeignKey : ForeignKeyDef -> TableDef -> TableDef
+pub fn withForeignKey fk tbl =
+  let next = @mutableArray.fromList tbl.foreignKeys
+  let _ = @mutableArray.push next fk
+  TableDef {
+    name = tbl.name,
+    columns = tbl.columns,
+    primaryKey = tbl.primaryKey,
+    uniques = tbl.uniques,
+    foreignKeys = @mutableArray.toList next,
+    indexes = tbl.indexes,
+    checks = tbl.checks
+  }
+
+pub fn withIndex : IndexDef -> TableDef -> TableDef
+pub fn withIndex idx tbl =
+  let next = @mutableArray.fromList tbl.indexes
+  let _ = @mutableArray.push next idx
+  TableDef {
+    name = tbl.name,
+    columns = tbl.columns,
+    primaryKey = tbl.primaryKey,
+    uniques = tbl.uniques,
+    foreignKeys = tbl.foreignKeys,
+    indexes = @mutableArray.toList next,
+    checks = tbl.checks
+  }
+
+pub fn withCheck : String -> @quote.QuoteSkeleton -> TableDef -> TableDef ! [SqlError]
+pub fn withCheck cname pred tbl =
+  let _ =
+    @quote.validatePureSkeleton pred
+      |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = "invalid check constraint: " ++ message })
+  let next = @mutableArray.fromList tbl.checks
+  let _ = @mutableArray.push next (CheckConstraintDef { name = cname, expr = pred })
+  TableDef {
+    name = tbl.name,
+    columns = tbl.columns,
+    primaryKey = tbl.primaryKey,
+    uniques = tbl.uniques,
+    foreignKeys = tbl.foreignKeys,
+    indexes = tbl.indexes,
+    checks = @mutableArray.toList next
+  }
+
+pub fn securityPolicy : String -> String -> RlsAction -> @quote.QuoteSkeleton -> SecurityPolicy ! [SqlError]
+pub fn securityPolicy name tableName action pred =
+  let _ =
+    @quote.validatePureSkeleton pred
+      |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = "invalid security policy predicate: " ++ message })
+  SecurityPolicy {
+    name = name,
+    table = tableName,
+    action = action,
+    predicate = pred,
+    slotCount = @array.len pred.slotTypes
+  }
+
+pub fn dbSchema : List TableDef -> List SecurityPolicy -> DbSchema
+pub fn dbSchema tables policies =
+  DbSchema { tables = tables, policies = policies }
+
+-- ---- Static Predicate SQL Emitter (for CHECK / partial index / Postgres RLS DDL) ----
+
+fn renderBinarySqlOp : String -> String ! [SqlError]
+fn renderBinarySqlOp op =
+  match op with
+    | "==" -> "="
+    | "!=" -> "<>"
+    | "<" -> "<"
+    | "<=" -> "<="
+    | ">" -> ">"
+    | ">=" -> ">="
+    | "&&" -> "AND"
+    | "||" -> "OR"
+    | "+" -> "+"
+    | "-" -> "-"
+    | "*" -> "*"
+    | "/" -> "/"
+    | "++" -> "||"
+    | "LIKE" -> "LIKE"
+    | _ -> raise (SqlError { message = "unsupported SQL binary operator `" ++ op ++ "`" })
+
+fn renderStaticNodeSql : @quote.QuoteNode -> String ! [SqlError]
+fn renderStaticNodeSql node =
+  match node with
+    | @quote.QUnit -> "NULL"
+    | @quote.QBool b -> if b then "1" else "0"
+    | @quote.QInt n -> @int.toString n
+    | @quote.QString s -> escapeSqlLiteral s
+    | @quote.QParam name _ -> quoteIdent name
+    | @quote.QField base field _ ->
+      match base with
+        | @quote.QParam _ _ -> quoteIdent field
+        | _ -> raise (SqlError { message = "nested field expression not supported in DDL predicate" })
+    | @quote.QUnary op inner ->
+      let innerSql = renderStaticNodeSql inner
+      match op with
+        | "!" -> "(NOT " ++ innerSql ++ ")"
+        | "-" -> "(-" ++ innerSql ++ ")"
+        | "IS_NULL" -> "(" ++ innerSql ++ " IS NULL)"
+        | "IS_NOT_NULL" -> "(" ++ innerSql ++ " IS NOT NULL)"
+        | _ -> raise (SqlError { message = "unsupported unary op in DDL predicate: " ++ op })
+    | @quote.QBinary op l r ->
+      let ls = renderStaticNodeSql l
+      let rs = renderStaticNodeSql r
+      let sqlOp = renderBinarySqlOp op
+      "(" ++ ls ++ " " ++ sqlOp ++ " " ++ rs ++ ")"
+    | @quote.QCaptureSlot _ name _ ->
+      raise (SqlError { message = "DDL predicate cannot contain runtime capture slot `" ++ name ++ "`" })
+    | @quote.QEffectForbidden reason ->
+      raise (SqlError { message = "impure node rejected in DDL predicate: " ++ reason })
+    | _ ->
+      raise (SqlError { message = "unsupported QuoteNode in DDL predicate" })
+
+pub fn compileStaticPredicateSql : @quote.QuoteSkeleton -> String ! [SqlError]
+pub fn compileStaticPredicateSql skel =
+  let _ =
+    @quote.validatePureSkeleton skel
+      |> catch | @quote.QuoteError { kind = _, message } -> raise (SqlError { message = message })
+  renderStaticNodeSql skel.root
+
+fn renderPolicyPredicateSql : @quote.QuoteNode -> String ! [SqlError]
+fn renderPolicyPredicateSql node =
+  match node with
+    | @quote.QUnit -> "NULL"
+    | @quote.QBool b -> if b then "TRUE" else "FALSE"
+    | @quote.QInt n -> @int.toString n
+    | @quote.QString s -> escapeSqlLiteral s
+    | @quote.QParam name _ -> quoteIdent name
+    | @quote.QField base field _ ->
+      match base with
+        | @quote.QParam _ _ -> quoteIdent field
+        | _ -> raise (SqlError { message = "nested field expression not supported in RLS DDL" })
+    | @quote.QCaptureSlot _ name _ ->
+      "current_setting('app." ++ name ++ "', true)"
+    | @quote.QUnary op inner ->
+      let innerSql = renderPolicyPredicateSql inner
+      match op with
+        | "!" -> "(NOT " ++ innerSql ++ ")"
+        | "-" -> "(-" ++ innerSql ++ ")"
+        | "IS_NULL" -> "(" ++ innerSql ++ " IS NULL)"
+        | "IS_NOT_NULL" -> "(" ++ innerSql ++ " IS NOT NULL)"
+        | _ -> raise (SqlError { message = "unsupported unary op in RLS DDL: " ++ op })
+    | @quote.QBinary op l r ->
+      let ls = renderPolicyPredicateSql l
+      let rs = renderPolicyPredicateSql r
+      let sqlOp = renderBinarySqlOp op
+      "(" ++ ls ++ " " ++ sqlOp ++ " " ++ rs ++ ")"
+    | @quote.QEffectForbidden reason ->
+      raise (SqlError { message = "impure node rejected in RLS DDL: " ++ reason })
+    | _ ->
+      raise (SqlError { message = "unsupported QuoteNode in RLS DDL" })
+
+-- ---- Multi-Dialect DDL Emitters ----
+
+fn joinQuotedCols : List String -> String
+fn joinQuotedCols cols =
+  joinQuotedColsLoop cols 0 (@list.len cols) (@mutableBuffer.new ())
+
+fn joinQuotedColsLoop : List String -> Int -> Int -> MutableBuffer -> String
+fn joinQuotedColsLoop cols i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (quoteIdent (@list.get cols i))
+    joinQuotedColsLoop cols (i + 1) n buf
+
+fn renderColumnDdl : SqlDialect -> ColumnDef -> Bool -> String ! [SqlError]
+fn renderColumnDdl dialect col skipInlinePk =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (quoteIdent col.name)
+  let _ = @mutableBuffer.pushByte buf 32
+  let _ = @mutableBuffer.pushStr buf (renderColumnSqlType dialect col.colType)
+  let _ =
+    if col.primaryKey && not skipInlinePk then
+      @mutableBuffer.pushStr buf " PRIMARY KEY"
+    else ()
+  let _ =
+    if not col.nullable then
+      @mutableBuffer.pushStr buf " NOT NULL"
+    else ()
+  let _ =
+    if col.unique && not (col.primaryKey && not skipInlinePk) then
+      @mutableBuffer.pushStr buf " UNIQUE"
+    else ()
+  let _ =
+    match col.defaultSql with
+      | Some defSql ->
+        let _ = @mutableBuffer.pushStr buf " DEFAULT "
+        @mutableBuffer.pushStr buf defSql
+      | None -> ()
+  let _ =
+    match col.checkExpr with
+      | Some ck ->
+        let ckSql = compileStaticPredicateSql ck
+        let _ = @mutableBuffer.pushStr buf " CHECK ("
+        let _ = @mutableBuffer.pushStr buf ckSql
+        @mutableBuffer.pushByte buf 41
+      | None -> ()
+  @mutableBuffer.toString buf
+
+fn appendColumnDefs : SqlDialect -> List ColumnDef -> Bool -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn appendColumnDefs dialect cols skipInlinePk i n out =
+  if i >= n then ()
+  else
+    let c : ColumnDef = @list.get cols i
+    let _ = @mutableArray.push out (renderColumnDdl dialect c skipInlinePk)
+    appendColumnDefs dialect cols skipInlinePk (i + 1) n out
+
+fn appendUniqueDefs : List UniqueConstraintDef -> Int -> Int -> MutableArray String -> Unit
+fn appendUniqueDefs uniqs i n out =
+  if i >= n then ()
+  else
+    let u : UniqueConstraintDef = @list.get uniqs i
+    let _ = @mutableArray.push out ("CONSTRAINT " ++ quoteIdent u.name ++ " UNIQUE (" ++ joinQuotedCols u.columns ++ ")")
+    appendUniqueDefs uniqs (i + 1) n out
+
+fn appendFkDefs : List ForeignKeyDef -> Int -> Int -> MutableArray String -> Unit
+fn appendFkDefs fks i n out =
+  if i >= n then ()
+  else
+    let fk : ForeignKeyDef = @list.get fks i
+    let stmt =
+      "CONSTRAINT " ++ quoteIdent fk.name ++
+      " FOREIGN KEY (" ++ joinQuotedCols fk.columns ++
+      ") REFERENCES " ++ quoteIdent fk.refTable ++
+      " (" ++ joinQuotedCols fk.refColumns ++
+      ") ON DELETE " ++ renderFkAction fk.onDelete ++
+      " ON UPDATE " ++ renderFkAction fk.onUpdate
+    let _ = @mutableArray.push out stmt
+    appendFkDefs fks (i + 1) n out
+
+fn appendCheckDefs : List CheckConstraintDef -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn appendCheckDefs checks i n out =
+  if i >= n then ()
+  else
+    let ck : CheckConstraintDef = @list.get checks i
+    let ckSql = compileStaticPredicateSql ck.expr
+    let _ = @mutableArray.push out ("CONSTRAINT " ++ quoteIdent ck.name ++ " CHECK (" ++ ckSql ++ ")")
+    appendCheckDefs checks (i + 1) n out
+
+fn joinStrArr : Array String -> String -> String
+fn joinStrArr items sep =
+  joinStrArrLoop items sep 0 (@array.len items) (@mutableBuffer.new ())
+
+fn joinStrArrLoop : Array String -> String -> Int -> Int -> MutableBuffer -> String
+fn joinStrArrLoop items sep i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get items i)
+    joinStrArrLoop items sep (i + 1) n buf
+
+pub fn renderCreateTableDdl : SqlDialect -> TableDef -> String ! [SqlError]
+pub fn renderCreateTableDdl dialect tbl =
+  let hasTablePk = @list.len tbl.primaryKey > 0
+  let parts = @mutableArray.new ()
+  let _ = appendColumnDefs dialect tbl.columns hasTablePk 0 (@list.len tbl.columns) parts
+  let _ =
+    if hasTablePk then
+      @mutableArray.push parts ("PRIMARY KEY (" ++ joinQuotedCols tbl.primaryKey ++ ")")
+    else ()
+  let _ = appendUniqueDefs tbl.uniques 0 (@list.len tbl.uniques) parts
+  let _ = appendFkDefs tbl.foreignKeys 0 (@list.len tbl.foreignKeys) parts
+  let _ = appendCheckDefs tbl.checks 0 (@list.len tbl.checks) parts
+  "CREATE TABLE " ++ quoteIdent tbl.name ++ " (" ++ joinStrArr (@mutableArray.toArray parts) ", " ++ ");"
+
+pub fn renderCreateIndexDdl : SqlDialect -> String -> IndexDef -> String ! [SqlError]
+pub fn renderCreateIndexDdl dialect tableName idx =
+  let _ = dialect
+  let uniqKw = if idx.unique then "UNIQUE " else ""
+  let base =
+    "CREATE " ++ uniqKw ++ "INDEX " ++ quoteIdent idx.name ++
+    " ON " ++ quoteIdent tableName ++
+    " (" ++ joinQuotedCols idx.columns ++ ")"
+  match idx.whereExpr with
+    | Some w ->
+      let wSql = compileStaticPredicateSql w
+      base ++ " WHERE " ++ wSql ++ ";"
+    | None -> base ++ ";"
+
+pub fn renderRlsDdl : SqlDialect -> DbSchema -> List String ! [SqlError]
+pub fn renderRlsDdl dialect schema =
+  let out = @mutableArray.new ()
+  match dialect with
+    | Postgres ->
+      let _ = renderPostgresRlsTables schema.policies 0 (@list.len schema.policies) (@mutableMap.new ()) out
+      let _ = renderPostgresRlsPolicies schema.policies 0 (@list.len schema.policies) out
+      @mutableArray.toList out
+    | Sqlite ->
+      let _ = renderEmulatedRlsNotes "SQLite" schema.policies 0 (@list.len schema.policies) out
+      @mutableArray.toList out
+    | D1 ->
+      let _ = renderEmulatedRlsNotes "D1" schema.policies 0 (@list.len schema.policies) out
+      @mutableArray.toList out
+
+fn renderPostgresRlsTables : List SecurityPolicy -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit
+fn renderPostgresRlsTables policies i n seen out =
+  if i >= n then ()
+  else
+    let p : SecurityPolicy = @list.get policies i
+    let _ =
+      if not (@mutableMap.has seen p.table) then
+        let _ = @mutableMap.set seen p.table 1
+        @mutableArray.push out ("ALTER TABLE " ++ quoteIdent p.table ++ " ENABLE ROW LEVEL SECURITY;")
+      else ()
+    renderPostgresRlsTables policies (i + 1) n seen out
+
+fn renderPostgresRlsPolicies : List SecurityPolicy -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn renderPostgresRlsPolicies policies i n out =
+  if i >= n then ()
+  else
+    let p : SecurityPolicy = @list.get policies i
+    let predSql = renderPolicyPredicateSql p.predicate.root
+    let clause =
+      match p.action with
+        | RlsInsert -> "WITH CHECK (" ++ predSql ++ ")"
+        | _ -> "USING (" ++ predSql ++ ")"
+    let stmt =
+      "CREATE POLICY " ++ quoteIdent p.name ++
+      " ON " ++ quoteIdent p.table ++
+      " FOR " ++ renderRlsAction p.action ++
+      " " ++ clause ++ ";"
+    let _ = @mutableArray.push out stmt
+    renderPostgresRlsPolicies policies (i + 1) n out
+
+fn renderEmulatedRlsNotes : String -> List SecurityPolicy -> Int -> Int -> MutableArray String -> Unit
+fn renderEmulatedRlsNotes dialectName policies i n out =
+  if i >= n then ()
+  else
+    let p : SecurityPolicy = @list.get policies i
+    let _ = @mutableArray.push out ("-- " ++ dialectName ++ " RLS emulated via automatic WHERE composition: policy " ++ p.name ++ " on " ++ p.table ++ " FOR " ++ renderRlsAction p.action)
+    renderEmulatedRlsNotes dialectName policies (i + 1) n out
+
+fn renderSchemaTablesDdl : SqlDialect -> List TableDef -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn renderSchemaTablesDdl dialect tables i n out =
+  if i >= n then ()
+  else
+    let t : TableDef = @list.get tables i
+    let _ = @mutableArray.push out (renderCreateTableDdl dialect t)
+    let _ = renderTableIndexesDdl dialect t.name t.indexes 0 (@list.len t.indexes) out
+    renderSchemaTablesDdl dialect tables (i + 1) n out
+
+fn renderTableIndexesDdl : SqlDialect -> String -> List IndexDef -> Int -> Int -> MutableArray String -> Unit ! [SqlError]
+fn renderTableIndexesDdl dialect tableName idxs i n out =
+  if i >= n then ()
+  else
+    let idx : IndexDef = @list.get idxs i
+    let _ = @mutableArray.push out (renderCreateIndexDdl dialect tableName idx)
+    renderTableIndexesDdl dialect tableName idxs (i + 1) n out
+
+pub fn renderSchemaDdl : SqlDialect -> DbSchema -> List String ! [SqlError]
+pub fn renderSchemaDdl dialect schema =
+  let out = @mutableArray.new ()
+  let _ = renderSchemaTablesDdl dialect schema.tables 0 (@list.len schema.tables) out
+  let rls = renderRlsDdl dialect schema
+  let _ = appendStrListToMut rls 0 (@list.len rls) out
+  @mutableArray.toList out
+
+fn appendStrListToMut : List String -> Int -> Int -> MutableArray String -> Unit
+fn appendStrListToMut xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    appendStrListToMut xs (i + 1) n out
