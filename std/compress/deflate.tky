@@ -1,0 +1,812 @@
+-- Pure portable RFC 1951 Deflate (stored, fixed Huffman, dynamic Huffman) & RFC 1950 Zlib for @compress
+
+fn mkErr : CompressErrorKind -> String -> CompressError
+fn mkErr kind msg = CompressError { kind = kind, message = msg }
+
+-- ---- Length / Distance / Code-length Tables (RFC 1951 §3.2.5 / §3.2.7) ----
+
+fn lenBase : Int -> Int
+fn lenBase idx =
+  match idx with
+    | 0 -> 3
+    | 1 -> 4
+    | 2 -> 5
+    | 3 -> 6
+    | 4 -> 7
+    | 5 -> 8
+    | 6 -> 9
+    | 7 -> 10
+    | 8 -> 11
+    | 9 -> 13
+    | 10 -> 15
+    | 11 -> 17
+    | 12 -> 19
+    | 13 -> 23
+    | 14 -> 27
+    | 15 -> 31
+    | 16 -> 35
+    | 17 -> 43
+    | 18 -> 51
+    | 19 -> 59
+    | 20 -> 67
+    | 21 -> 83
+    | 22 -> 99
+    | 23 -> 115
+    | 24 -> 131
+    | 25 -> 163
+    | 26 -> 195
+    | 27 -> 227
+    | _ -> 258
+
+fn lenExtra : Int -> Int
+fn lenExtra idx =
+  if idx < 8 then 0
+  else if idx < 12 then 1
+  else if idx < 16 then 2
+  else if idx < 20 then 3
+  else if idx < 24 then 4
+  else if idx < 28 then 5
+  else 0
+
+fn distBase : Int -> Int
+fn distBase idx =
+  match idx with
+    | 0 -> 1
+    | 1 -> 2
+    | 2 -> 3
+    | 3 -> 4
+    | 4 -> 5
+    | 5 -> 7
+    | 6 -> 9
+    | 7 -> 13
+    | 8 -> 17
+    | 9 -> 25
+    | 10 -> 33
+    | 11 -> 49
+    | 12 -> 65
+    | 13 -> 97
+    | 14 -> 129
+    | 15 -> 193
+    | 16 -> 257
+    | 17 -> 385
+    | 18 -> 513
+    | 19 -> 769
+    | 20 -> 1025
+    | 21 -> 1537
+    | 22 -> 2049
+    | 23 -> 3073
+    | 24 -> 4097
+    | 25 -> 6145
+    | 26 -> 8193
+    | 27 -> 12289
+    | 28 -> 16385
+    | _ -> 24577
+
+fn distExtra : Int -> Int
+fn distExtra idx =
+  if idx < 4 then 0
+  else (idx - 2) / 2
+
+fn clOrder : Int -> Int
+fn clOrder idx =
+  match idx with
+    | 0 -> 16
+    | 1 -> 17
+    | 2 -> 18
+    | 3 -> 0
+    | 4 -> 8
+    | 5 -> 7
+    | 6 -> 9
+    | 7 -> 6
+    | 8 -> 10
+    | 9 -> 5
+    | 10 -> 11
+    | 11 -> 4
+    | 12 -> 12
+    | 13 -> 3
+    | 14 -> 13
+    | 15 -> 2
+    | 16 -> 14
+    | 17 -> 1
+    | _ -> 15
+
+-- ---- Bounds-checked LSB-first BitReader ----
+
+record BitReader {
+  data : Array Int,
+  len : Int,
+  bytePos : Ref,
+  bitBuf : Ref,
+  bitCnt : Ref
+}
+
+fn brNew : Array Int -> Int -> BitReader
+fn brNew data startPos =
+  BitReader {
+    data = data,
+    len = @array.len data,
+    bytePos = @ref.new startPos,
+    bitBuf = @ref.new 0,
+    bitCnt = @ref.new 0
+  }
+
+fn brReadBits : BitReader -> Int -> Result Int CompressError
+fn brReadBits br count =
+  if count <= 0 then
+    Ok 0
+  else
+    let curCnt = @ref.get br.bitCnt
+    if curCnt < count then
+      let bp = @ref.get br.bytePos
+      if bp >= br.len then
+        Err (mkErr UnexpectedEof "unexpected EOF in deflate bitstream")
+      else
+        let nextByte = @binary.normU8 (@array.get br.data bp)
+        let _ = @ref.set br.bytePos (bp + 1)
+        let curBuf = @ref.get br.bitBuf
+        let _ = @ref.set br.bitBuf (curBuf + nextByte * @binary.pow2 curCnt)
+        let _ = @ref.set br.bitCnt (curCnt + 8)
+        brReadBits br count
+    else
+      let curBuf = @ref.get br.bitBuf
+      let p = @binary.pow2 count
+      let val = curBuf % p
+      let _ = @ref.set br.bitBuf (curBuf / p)
+      let _ = @ref.set br.bitCnt (curCnt - count)
+      Ok val
+
+fn brAlignByte : BitReader -> Unit
+fn brAlignByte br =
+  let _ = @ref.set br.bitBuf 0
+  @ref.set br.bitCnt 0
+
+fn brReadAlignedByte : BitReader -> Result Int CompressError
+fn brReadAlignedByte br =
+  let bp = @ref.get br.bytePos
+  if bp >= br.len then
+    Err (mkErr UnexpectedEof "unexpected EOF in stored deflate block")
+  else
+    let b = @binary.normU8 (@array.get br.data bp)
+    let _ = @ref.set br.bytePos (bp + 1)
+    Ok b
+
+fn brReadAlignedU16LE : BitReader -> Result Int CompressError
+fn brReadAlignedU16LE br =
+  match brReadAlignedByte br with
+    | Err e -> Err e
+    | Ok lo ->
+      match brReadAlignedByte br with
+        | Err e -> Err e
+        | Ok hi -> Ok (lo + hi * 256)
+
+-- ---- LSB-first BitWriter ----
+
+record BitWriter {
+  out : MutableArray Int,
+  bitBuf : Ref,
+  bitCnt : Ref
+}
+
+fn bwNew : Int -> BitWriter
+fn bwNew cap =
+  BitWriter {
+    out = @mutableArray.withCapacity cap,
+    bitBuf = @ref.new 0,
+    bitCnt = @ref.new 0
+  }
+
+fn bwFlushFullBytes : BitWriter -> Unit
+fn bwFlushFullBytes bw =
+  let cnt = @ref.get bw.bitCnt
+  if cnt < 8 then ()
+  else
+    let buf = @ref.get bw.bitBuf
+    let _ = @mutableArray.push bw.out (buf % 256)
+    let _ = @ref.set bw.bitBuf (buf / 256)
+    let _ = @ref.set bw.bitCnt (cnt - 8)
+    bwFlushFullBytes bw
+
+fn bwWriteBits : BitWriter -> Int -> Int -> Unit
+fn bwWriteBits bw val count =
+  if count <= 0 then ()
+  else
+    let cnt = @ref.get bw.bitCnt
+    let buf = @ref.get bw.bitBuf
+    let masked = val % @binary.pow2 count
+    let _ = @ref.set bw.bitBuf (buf + masked * @binary.pow2 cnt)
+    let _ = @ref.set bw.bitCnt (cnt + count)
+    bwFlushFullBytes bw
+
+fn bwWriteBitsRevLoop : Int -> Int -> Int -> Int
+fn bwWriteBitsRevLoop val rem acc =
+  if rem <= 0 then acc
+  else bwWriteBitsRevLoop (val / 2) (rem - 1) (acc * 2 + val % 2)
+
+fn bwWriteBitsMSB : BitWriter -> Int -> Int -> Unit
+fn bwWriteBitsMSB bw code count =
+  bwWriteBits bw (bwWriteBitsRevLoop code count 0) count
+
+fn bwFlushAll : BitWriter -> Array Int
+fn bwFlushAll bw =
+  let _ = bwFlushFullBytes bw
+  let cnt = @ref.get bw.bitCnt
+  let _ =
+    if cnt > 0 then
+      let _ = @mutableArray.push bw.out (@ref.get bw.bitBuf % 256)
+      let _ = @ref.set bw.bitBuf 0
+      @ref.set bw.bitCnt 0
+    else ()
+  @mutableArray.toArray bw.out
+
+-- ---- Canonical Huffman Table (puff.c algorithm) ----
+
+record HuffTable {
+  counts : Array Int,
+  symbols : Array Int
+}
+
+fn pushZerosN : MutableArray Int -> Int -> Unit
+fn pushZerosN arr n =
+  if n <= 0 then ()
+  else
+    let _ = @mutableArray.push arr 0
+    pushZerosN arr (n - 1)
+
+fn countLengthsLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn countLengthsLoop lengths i n counts =
+  if i >= n then ()
+  else
+    let l = @array.get lengths i
+    let _ = @mutableArray.set counts l (@mutableArray.get counts l + 1)
+    countLengthsLoop lengths (i + 1) n counts
+
+fn checkOversub : MutableArray Int -> Int -> Int -> Int
+fn checkOversub counts len left =
+  if len > 15 then left
+  else
+    let next = left * 2 - @mutableArray.get counts len
+    if next < 0 then -1
+    else checkOversub counts (len + 1) next
+
+fn buildOffsetsLoop : MutableArray Int -> MutableArray Int -> Int -> Unit
+fn buildOffsetsLoop counts offsets len =
+  if len >= 15 then ()
+  else
+    let _ = @mutableArray.set offsets (len + 1) (@mutableArray.get offsets len + @mutableArray.get counts len)
+    buildOffsetsLoop counts offsets (len + 1)
+
+fn fillSymbolsLoop : Array Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit
+fn fillSymbolsLoop lengths sym n offsets symbols =
+  if sym >= n then ()
+  else
+    let l = @array.get lengths sym
+    let _ =
+      if l > 0 then
+        let pos = @mutableArray.get offsets l
+        let _ = @mutableArray.set offsets l (pos + 1)
+        @mutableArray.set symbols pos sym
+      else ()
+    fillSymbolsLoop lengths (sym + 1) n offsets symbols
+
+fn buildHuffTable : Array Int -> Int -> Result HuffTable CompressError
+fn buildHuffTable lengths n =
+  let counts = @mutableArray.withCapacity 16
+  let _ = pushZerosN counts 16
+  let _ = countLengthsLoop lengths 0 n counts
+  let left = checkOversub counts 1 1
+  if left < 0 then
+    Err (mkErr InvalidHuffman "oversubscribed Huffman tree")
+  else
+    let offsets = @mutableArray.withCapacity 16
+    let _ = pushZerosN offsets 16
+    let _ = buildOffsetsLoop counts offsets 1
+    let symbols = @mutableArray.withCapacity n
+    let _ = pushZerosN symbols n
+    let _ = fillSymbolsLoop lengths 0 n offsets symbols
+    Ok (HuffTable {
+      counts = @mutableArray.toArray counts,
+      symbols = @mutableArray.toArray symbols
+    })
+
+fn huffDecodeLoop : BitReader -> HuffTable -> Int -> Int -> Int -> Int -> Result Int CompressError
+fn huffDecodeLoop br tbl len code first index =
+  if len > 15 then
+    Err (mkErr InvalidHuffman "invalid Huffman code")
+  else
+    match brReadBits br 1 with
+      | Err e -> Err e
+      | Ok bit ->
+        let c = code + bit
+        let cnt = @array.get tbl.counts len
+        if c - cnt < first then
+          let symIdx = index + (c - first)
+          if symIdx < 0 || symIdx >= @array.len tbl.symbols then
+            Err (mkErr InvalidHuffman "Huffman symbol index out of range")
+          else
+            Ok (@array.get tbl.symbols symIdx)
+        else
+          huffDecodeLoop br tbl (len + 1) (c * 2) ((first + cnt) * 2) (index + cnt)
+
+fn huffDecode : BitReader -> HuffTable -> Result Int CompressError
+fn huffDecode br tbl =
+  huffDecodeLoop br tbl 1 0 0 0
+
+fn buildFixedLitLengths : Int -> MutableArray Int -> Unit
+fn buildFixedLitLengths i out =
+  if i >= 288 then ()
+  else
+    let l =
+      if i < 144 then 8
+      else if i < 256 then 9
+      else if i < 280 then 7
+      else 8
+    let _ = @mutableArray.push out l
+    buildFixedLitLengths (i + 1) out
+
+fn buildFixedDistLengths : Int -> MutableArray Int -> Unit
+fn buildFixedDistLengths i out =
+  if i >= 32 then ()
+  else
+    let _ = @mutableArray.push out 5
+    buildFixedDistLengths (i + 1) out
+
+fn fixedTables : Unit -> (HuffTable, HuffTable)
+fn fixedTables () =
+  let litLens = @mutableArray.withCapacity 288
+  let _ = buildFixedLitLengths 0 litLens
+  let distLens = @mutableArray.withCapacity 32
+  let _ = buildFixedDistLengths 0 distLens
+  let dummy = HuffTable { counts = @array.empty (), symbols = @array.empty () }
+  let lt =
+    match buildHuffTable (@mutableArray.toArray litLens) 288 with
+      | Ok t -> t
+      | Err _ -> dummy
+  let dt =
+    match buildHuffTable (@mutableArray.toArray distLens) 32 with
+      | Ok t -> t
+      | Err _ -> dummy
+  (lt, dt)
+
+-- ---- Dynamic Huffman Header Decoding (RFC 1951 §3.2.7) ----
+
+fn readCodeLengthsLoop : BitReader -> Int -> Int -> MutableArray Int -> Result Unit CompressError
+fn readCodeLengthsLoop br i hclen clLens =
+  if i >= hclen then Ok ()
+  else
+    match brReadBits br 3 with
+      | Err e -> Err e
+      | Ok v ->
+        let _ = @mutableArray.set clLens (clOrder i) v
+        readCodeLengthsLoop br (i + 1) hclen clLens
+
+fn pushRepeat : MutableArray Int -> Int -> Int -> Unit
+fn pushRepeat out val count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out val
+    pushRepeat out val (count - 1)
+
+fn decodeDynLengthsLoop : BitReader -> HuffTable -> Int -> MutableArray Int -> Result Unit CompressError
+fn decodeDynLengthsLoop br clTbl total out =
+  let cur = @mutableArray.len out
+  if cur >= total then Ok ()
+  else
+    match huffDecode br clTbl with
+      | Err e -> Err e
+      | Ok sym ->
+        if sym < 16 then
+          let _ = @mutableArray.push out sym
+          decodeDynLengthsLoop br clTbl total out
+        else if sym == 16 then
+          if cur == 0 then
+            Err (mkErr InvalidHuffman "repeat code 16 at start of code lengths")
+          else
+            match brReadBits br 2 with
+              | Err e -> Err e
+              | Ok extra ->
+                let rep = 3 + extra
+                if cur + rep > total then
+                  Err (mkErr InvalidHuffman "code length repeat overflows table")
+                else
+                  let prev = @mutableArray.get out (cur - 1)
+                  let _ = pushRepeat out prev rep
+                  decodeDynLengthsLoop br clTbl total out
+        else if sym == 17 then
+          match brReadBits br 3 with
+            | Err e -> Err e
+            | Ok extra ->
+              let rep = 3 + extra
+              if cur + rep > total then
+                Err (mkErr InvalidHuffman "zero repeat 17 overflows table")
+              else
+                let _ = pushRepeat out 0 rep
+                decodeDynLengthsLoop br clTbl total out
+        else if sym == 18 then
+          match brReadBits br 7 with
+            | Err e -> Err e
+            | Ok extra ->
+              let rep = 11 + extra
+              if cur + rep > total then
+                Err (mkErr InvalidHuffman "zero repeat 18 overflows table")
+              else
+                let _ = pushRepeat out 0 rep
+                decodeDynLengthsLoop br clTbl total out
+        else
+          Err (mkErr InvalidHuffman "invalid code length symbol")
+
+fn buildDynamicTables : BitReader -> Result (HuffTable, HuffTable) CompressError
+fn buildDynamicTables br =
+  match brReadBits br 5 with
+    | Err e -> Err e
+    | Ok hlitRaw ->
+      match brReadBits br 5 with
+        | Err e -> Err e
+        | Ok hdistRaw ->
+          match brReadBits br 4 with
+            | Err e -> Err e
+            | Ok hclenRaw ->
+              let hlit = hlitRaw + 257
+              let hdist = hdistRaw + 1
+              let hclen = hclenRaw + 4
+              if hlit > 286 || hdist > 30 then
+                Err (mkErr InvalidHuffman "HLIT/HDIST exceeds RFC 1951 maximum")
+              else
+                let clLens = @mutableArray.withCapacity 19
+                let _ = pushZerosN clLens 19
+                match readCodeLengthsLoop br 0 hclen clLens with
+                  | Err e -> Err e
+                  | Ok () ->
+                    match buildHuffTable (@mutableArray.toArray clLens) 19 with
+                      | Err e -> Err e
+                      | Ok clTbl ->
+                        let allLens = @mutableArray.withCapacity (hlit + hdist)
+                        match decodeDynLengthsLoop br clTbl (hlit + hdist) allLens with
+                          | Err e -> Err e
+                          | Ok () ->
+                            let fullArr = @mutableArray.toArray allLens
+                            if @array.get fullArr 256 == 0 then
+                              Err (mkErr InvalidHuffman "missing end-of-block code in dynamic Huffman table")
+                            else
+                              let litLens = @array.slice fullArr 0 hlit
+                              let distLens = @array.slice fullArr hlit (hlit + hdist)
+                              match buildHuffTable litLens hlit with
+                                | Err e -> Err e
+                                | Ok lt ->
+                                  match buildHuffTable distLens hdist with
+                                    | Err e -> Err e
+                                    | Ok dt -> Ok (lt, dt)
+
+-- ---- Block Decompression ----
+
+fn copyStoredLoop : BitReader -> Int -> MutableArray Int -> Result Unit CompressError
+fn copyStoredLoop br rem out =
+  if rem <= 0 then Ok ()
+  else
+    match brReadAlignedByte br with
+      | Err e -> Err e
+      | Ok b ->
+        let _ = @mutableArray.push out b
+        copyStoredLoop br (rem - 1) out
+
+fn copyBackrefLoop : MutableArray Int -> Int -> Int -> Unit
+fn copyBackrefLoop out dist rem =
+  if rem <= 0 then ()
+  else
+    let curLen = @mutableArray.len out
+    let b = @mutableArray.get out (curLen - dist)
+    let _ = @mutableArray.push out b
+    copyBackrefLoop out dist (rem - 1)
+
+fn decodeHuffBlockLoop : BitReader -> HuffTable -> HuffTable -> MutableArray Int -> Result Unit CompressError
+fn decodeHuffBlockLoop br litTbl distTbl out =
+  match huffDecode br litTbl with
+    | Err e -> Err e
+    | Ok sym ->
+      if sym < 256 then
+        let _ = @mutableArray.push out sym
+        decodeHuffBlockLoop br litTbl distTbl out
+      else if sym == 256 then
+        Ok ()
+      else if sym > 285 then
+        Err (mkErr InvalidHuffman "invalid length symbol > 285")
+      else
+        let lIdx = sym - 257
+        let lExtra = lenExtra lIdx
+        match brReadBits br lExtra with
+          | Err e -> Err e
+          | Ok le ->
+            let matchLen = lenBase lIdx + le
+            match huffDecode br distTbl with
+              | Err e -> Err e
+              | Ok dSym ->
+                if dSym > 29 then
+                  Err (mkErr InvalidDistance "invalid distance symbol > 29")
+                else
+                  let dExtra = distExtra dSym
+                  match brReadBits br dExtra with
+                    | Err e -> Err e
+                    | Ok de ->
+                      let dist = distBase dSym + de
+                      if dist <= 0 || dist > @mutableArray.len out then
+                        Err (mkErr InvalidDistance "back-reference distance exceeds output buffer")
+                      else
+                        let _ = copyBackrefLoop out dist matchLen
+                        decodeHuffBlockLoop br litTbl distTbl out
+
+fn decodeBlocksLoop : BitReader -> MutableArray Int -> Result Unit CompressError
+fn decodeBlocksLoop br out =
+  match brReadBits br 1 with
+    | Err e -> Err e
+    | Ok bfinal ->
+      match brReadBits br 2 with
+        | Err e -> Err e
+        | Ok btype ->
+          let stepRes =
+            if btype == 0 then
+              let _ = brAlignByte br
+              match brReadAlignedU16LE br with
+                | Err e -> Err e
+                | Ok storedLen ->
+                  match brReadAlignedU16LE br with
+                    | Err e -> Err e
+                    | Ok nlen ->
+                      if @binary.u32And (storedLen + nlen) 65535 != 65535 then
+                        Err (mkErr CorruptStream "stored deflate block LEN/NLEN mismatch")
+                      else
+                        copyStoredLoop br storedLen out
+            else if btype == 1 then
+              let (lt, dt) = fixedTables ()
+              decodeHuffBlockLoop br lt dt out
+            else if btype == 2 then
+              match buildDynamicTables br with
+                | Err e -> Err e
+                | Ok tbls ->
+                  let (lt, dt) = tbls
+                  decodeHuffBlockLoop br lt dt out
+            else
+              Err (mkErr InvalidBlockType "reserved deflate block type 3")
+          match stepRes with
+            | Err e -> Err e
+            | Ok () ->
+              if bfinal == 1 then Ok ()
+              else decodeBlocksLoop br out
+
+pub fn deflateDecompressWithPos : Array Int -> Int -> Result (Array Int, Int) CompressError
+pub fn deflateDecompressWithPos data startPos =
+  if startPos < 0 || startPos >= @array.len data then
+    Err (mkErr UnexpectedEof "deflate start offset out of bounds")
+  else
+    let br = brNew data startPos
+    let out = @mutableArray.withCapacity (@array.len data * 2 + 16)
+    match decodeBlocksLoop br out with
+      | Err e -> Err e
+      | Ok () ->
+        let _ = brAlignByte br
+        Ok (@mutableArray.toArray out, @ref.get br.bytePos)
+
+pub fn deflateDecompress : Array Int -> Result (Array Int) CompressError
+pub fn deflateDecompress data =
+  match deflateDecompressWithPos data 0 with
+    | Err e -> Err e
+    | Ok pair ->
+      let (out, _) = pair
+      Ok out
+
+-- ---- Compression: Stored (BTYPE=0) and LZ77 + Fixed Huffman (BTYPE=1) ----
+
+fn pushStoredChunk : MutableArray Int -> Array Int -> Int -> Int -> Bool -> Unit
+fn pushStoredChunk out data off chunkLen isFinal =
+  let _ = @mutableArray.push out (if isFinal then 1 else 0)
+  let _ = @mutableArray.push out (chunkLen % 256)
+  let _ = @mutableArray.push out (chunkLen / 256)
+  let nlen = 65535 - chunkLen
+  let _ = @mutableArray.push out (nlen % 256)
+  let _ = @mutableArray.push out (nlen / 256)
+  copySliceToMutArr data off (off + chunkLen) out
+
+fn copySliceToMutArr : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn copySliceToMutArr src i endPos dst =
+  if i >= endPos then ()
+  else
+    let _ = @mutableArray.push dst (@binary.normU8 (@array.get src i))
+    copySliceToMutArr src (i + 1) endPos dst
+
+fn storedLoop : MutableArray Int -> Array Int -> Int -> Int -> Unit
+fn storedLoop out data off n =
+  let rem = n - off
+  if rem <= 65535 then
+    pushStoredChunk out data off rem true
+  else
+    let _ = pushStoredChunk out data off 65535 false
+    storedLoop out data (off + 65535) n
+
+pub fn deflateStored : Array Int -> Array Int
+pub fn deflateStored data =
+  let n = @array.len data
+  let out = @mutableArray.withCapacity (n + (n / 65535 + 1) * 5)
+  let _ = storedLoop out data 0 n
+  @mutableArray.toArray out
+
+fn writeFixedLit : BitWriter -> Int -> Unit
+fn writeFixedLit bw sym =
+  if sym < 144 then
+    bwWriteBitsMSB bw (48 + sym) 8
+  else if sym < 256 then
+    bwWriteBitsMSB bw (400 + (sym - 144)) 9
+  else if sym < 280 then
+    bwWriteBitsMSB bw (sym - 256) 7
+  else
+    bwWriteBitsMSB bw (192 + (sym - 280)) 8
+
+fn findLenIdx : Int -> Int -> Int
+fn findLenIdx length idx =
+  if idx >= 28 then 28
+  else
+    let base = lenBase idx
+    let nextBase = lenBase (idx + 1)
+    if length >= base && length < nextBase then idx
+    else findLenIdx length (idx + 1)
+
+fn findDistIdx : Int -> Int -> Int
+fn findDistIdx dist idx =
+  if idx >= 29 then 29
+  else
+    let base = distBase idx
+    let nextBase = distBase (idx + 1)
+    if dist >= base && dist < nextBase then idx
+    else findDistIdx dist (idx + 1)
+
+fn writeFixedMatch : BitWriter -> Int -> Int -> Unit
+fn writeFixedMatch bw length dist =
+  let lIdx = findLenIdx length 0
+  let _ = writeFixedLit bw (257 + lIdx)
+  let lEx = lenExtra lIdx
+  let _ = if lEx > 0 then bwWriteBits bw (length - lenBase lIdx) lEx else ()
+  let dIdx = findDistIdx dist 0
+  let _ = bwWriteBitsMSB bw dIdx 5
+  let dEx = distExtra dIdx
+  if dEx > 0 then bwWriteBits bw (dist - distBase dIdx) dEx else ()
+
+fn hash3 : Array Int -> Int -> Int
+fn hash3 data pos =
+  let b0 = @binary.normU8 (@array.get data pos)
+  let b1 = @binary.normU8 (@array.get data (pos + 1))
+  let b2 = @binary.normU8 (@array.get data (pos + 2))
+  (b0 * 251 + b1 * 509 + b2 * 1021) % 4096
+
+fn matchLenLoop : Array Int -> Int -> Int -> Int -> Int -> Int
+fn matchLenLoop data cand pos maxLen cur =
+  if cur >= maxLen then cur
+  else if @binary.normU8 (@array.get data (cand + cur)) == @binary.normU8 (@array.get data (pos + cur)) then
+    matchLenLoop data cand pos maxLen (cur + 1)
+  else
+    cur
+
+fn findBestMatch : Array Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int -> (Int, Int)
+fn findBestMatch data pos n head prev cand chainLeft bestLen bestDist =
+  if cand < 0 || chainLeft <= 0 || pos - cand > 32768 then
+    (bestLen, bestDist)
+  else
+    let maxLen =
+      let rem = n - pos
+      if rem < 258 then rem else 258
+    let mlen = matchLenLoop data cand pos maxLen 0
+    let (nBestLen, nBestDist) =
+      if mlen > bestLen then (mlen, pos - cand) else (bestLen, bestDist)
+    if nBestLen >= 258 then
+      (nBestLen, nBestDist)
+    else
+      let nextCand = @mutableArray.get prev (cand % 32768)
+      findBestMatch data pos n head prev nextCand (chainLeft - 1) nBestLen nBestDist
+
+fn insertPos : Array Int -> Int -> MutableArray Int -> MutableArray Int -> Unit
+fn insertPos data pos head prev =
+  let h = hash3 data pos
+  let old = @mutableArray.get head h
+  let _ = @mutableArray.set prev (pos % 32768) old
+  @mutableArray.set head h pos
+
+fn insertRange : Array Int -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit
+fn insertRange data i endPos n head prev =
+  if i >= endPos || i + 3 > n then ()
+  else
+    let _ = insertPos data i head prev
+    insertRange data (i + 1) endPos n head prev
+
+fn fillNegOnes : MutableArray Int -> Int -> Unit
+fn fillNegOnes arr count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push arr (-1)
+    fillNegOnes arr (count - 1)
+
+fn compressFixedLoop :
+  Array Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> BitWriter -> Unit
+fn compressFixedLoop data pos n head prev bw =
+  if pos >= n then ()
+  else if pos + 3 > n then
+    let _ = writeFixedLit bw (@binary.normU8 (@array.get data pos))
+    compressFixedLoop data (pos + 1) n head prev bw
+  else
+    let h = hash3 data pos
+    let cand = @mutableArray.get head h
+    let _ = insertPos data pos head prev
+    let (bestLen, bestDist) = findBestMatch data pos n head prev cand 16 0 0
+    if bestLen >= 3 then
+      let _ = writeFixedMatch bw bestLen bestDist
+      let _ = insertRange data (pos + 1) (pos + bestLen) n head prev
+      compressFixedLoop data (pos + bestLen) n head prev bw
+    else
+      let _ = writeFixedLit bw (@binary.normU8 (@array.get data pos))
+      compressFixedLoop data (pos + 1) n head prev bw
+
+pub fn deflateCompress : Array Int -> Array Int
+pub fn deflateCompress data =
+  let n = @array.len data
+  if n == 0 then
+    deflateStored data
+  else
+    let bw = bwNew (n + 16)
+    let _ = bwWriteBits bw 1 1
+    let _ = bwWriteBits bw 1 2
+    let head = @mutableArray.withCapacity 4096
+    let _ = fillNegOnes head 4096
+    let prev = @mutableArray.withCapacity 32768
+    let _ = fillNegOnes prev 32768
+    let _ = compressFixedLoop data 0 n head prev bw
+    let _ = writeFixedLit bw 256
+    let compressed = bwFlushAll bw
+    let stored = deflateStored data
+    if @array.len stored < @array.len compressed then stored else compressed
+
+-- ---- Zlib (RFC 1950) ----
+
+pub fn zlibCompress : Array Int -> Array Int
+pub fn zlibCompress data =
+  let body = deflateCompress data
+  let chk = @binary.adler32 data
+  let w0 = @binary.writerNew ()
+  let w1 = @binary.writeU8 w0 120
+  let w2 = @binary.writeU8 w1 1
+  let w3 = @binary.writeBytes w2 body
+  let w4 = @binary.writeU32BE w3 chk
+  @binary.writerToArray w4
+
+pub fn zlibDecompress : Array Int -> Result (Array Int) CompressError
+pub fn zlibDecompress data =
+  let n = @array.len data
+  if n < 6 then
+    Err (mkErr UnexpectedEof "zlib stream too short")
+  else
+    let cmf = @binary.normU8 (@array.get data 0)
+    let flg = @binary.normU8 (@array.get data 1)
+    if cmf % 16 != 8 || cmf / 16 > 7 then
+      Err (mkErr InvalidHeader "invalid zlib CMF header")
+    else if (cmf * 256 + flg) % 31 != 0 then
+      Err (mkErr InvalidHeader "invalid zlib header checksum")
+    else if @binary.u32And flg 32 != 0 then
+      Err (mkErr UnsupportedFeature "zlib preset dictionary not supported")
+    else
+      match deflateDecompressWithPos data 2 with
+        | Err e -> Err e
+        | Ok pair ->
+          let (out, nextPos) = pair
+          if nextPos + 4 > n then
+            Err (mkErr UnexpectedEof "truncated zlib Adler-32 trailer")
+          else
+            let r = @binary.readerFromArray (@array.slice data nextPos (nextPos + 4))
+            match @binary.readU32BE r with
+              | Err _ -> Err (mkErr UnexpectedEof "failed reading zlib Adler-32 trailer")
+              | Ok p2 ->
+                let (expected, _) = p2
+                let actual = @binary.adler32 out
+                if actual != expected then
+                  Err (mkErr ChecksumMismatch "zlib Adler-32 mismatch")
+                else
+                  Ok out
+
+pub fn deflateDecompressEffect : Array Int -> Array Int ! [CompressError]
+pub fn deflateDecompressEffect data = orRaise (deflateDecompress data)
+
+pub fn zlibDecompressEffect : Array Int -> Array Int ! [CompressError]
+pub fn zlibDecompressEffect data = orRaise (zlibDecompress data)
