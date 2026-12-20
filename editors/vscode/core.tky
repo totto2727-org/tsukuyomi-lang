@@ -1,0 +1,1030 @@
+-- Tsukuyomi VS Code extension core written in pure .tky (compiled to Wasm + Effect v4)
+-- Uses immutable-by-default Array / Map / Set (Perceus COW) and explicit Effect capabilities.
+
+-- ---- Typed Errors (exported as Data.TaggedError in generated .mjs) ----
+
+pub error WorkspaceNotFound {
+  startPath : String,
+  reason : String
+}
+
+pub error InvalidBuildTarget {
+  target : String,
+  allowed : String
+}
+
+pub error InvalidScriptFile {
+  filePath : String,
+  reason : String
+}
+
+pub error CommandFailed {
+  command : String,
+  exitCode : Int,
+  stderrText : String
+}
+
+-- ---- Effect Capabilities (exported as Context.Service in generated .mjs) ----
+
+pub capability VsCodeHost {
+  getWorkspaceFolders : Unit -> List String ! Never,
+  getActiveFilePath : Unit -> String ! Never,
+  getConfigString : String -> String ! Never,
+  getEnvVar : String -> String ! Never,
+  pathExists : String -> Bool ! Never,
+  readTextFile : String -> String ! Never,
+  showInfoMessage : String -> Unit ! Never,
+  showErrorMessage : String -> Unit ! Never,
+  appendOutput : String -> Unit ! Never
+}
+
+pub capability ProcessRunner {
+  execCommand : String -> List String -> String -> String -> String ! Never
+}
+
+pub capability LspClientHost {
+  startClient : String -> String ! Never,
+  stopClient : Unit -> Bool ! Never,
+  isClientRunning : Unit -> Bool ! Never
+}
+
+-- ---- Domain Records ----
+
+pub(all) record WorkspaceDiscovery {
+  workspaceRoot : String,
+  manifestPath : String,
+  pkgManifestPath : String,
+  moduleName : String,
+  activeFile : String,
+  activeFileKind : String,
+  hasTkyMod : Bool,
+  hasTkyPkg : Bool,
+  isStandaloneTkyx : Bool
+}
+
+pub(all) record ExtensionConfig {
+  tkyBin : String,
+  tkyxBin : String,
+  defaultBuildTarget : String,
+  lspTrace : String,
+  stdDir : String,
+  autoStartLsp : Bool
+}
+
+pub(all) record LspLaunchSpec {
+  command : String,
+  args : Array String,
+  cwd : String,
+  envHints : Map String String,
+  trace : String,
+  documentSelector : Array String
+}
+
+pub(all) record CommandSpec {
+  id : String,
+  title : String,
+  program : String,
+  args : Array String,
+  cwd : String,
+  envHints : Map String String
+}
+
+pub(all) record CommandResult {
+  commandId : String,
+  ok : Bool,
+  exitCode : Int,
+  program : String,
+  args : Array String,
+  cwd : String,
+  stdoutText : String,
+  stderrText : String,
+  summary : String
+}
+
+pub(all) record DiagnosticItem {
+  file : String,
+  line : Int,
+  col : Int,
+  severity : String,
+  message : String
+}
+
+-- ---- Pure String & Path Helpers ----
+
+fn findByteFrom : String -> Int -> Int -> Int -> Int
+fn findByteFrom s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else findByteFrom s target (i + 1) n
+
+fn findLastByteFrom : String -> Int -> Int -> Int
+fn findLastByteFrom s target i =
+  if i < 0 then -1
+  else if @str.byteAt s i == target then i
+  else findLastByteFrom s target (i - 1)
+
+fn isAsciiDigit : Int -> Bool
+fn isAsciiDigit b = b >= 48 && b <= 57
+
+fn isAllDigitsLoop : String -> Int -> Int -> Bool
+fn isAllDigitsLoop s i n =
+  if i >= n then true
+  else if isAsciiDigit (@str.byteAt s i) then isAllDigitsLoop s (i + 1) n
+  else false
+
+fn isPositiveIntStr : String -> Bool
+fn isPositiveIntStr s =
+  let n = @str.len s
+  n > 0 && isAllDigitsLoop s 0 n
+
+fn replaceSlashes : String -> Int -> Int -> String -> String
+fn replaceSlashes s i n acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAt s i
+    let ch = if b == 92 then "/" else @str.fromByte b
+    replaceSlashes s (i + 1) n (acc ++ ch)
+
+fn collapseSlashes : String -> Int -> Int -> Bool -> String -> String
+fn collapseSlashes s i n prevSlash acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAt s i
+    if b == 47 then
+      if prevSlash then collapseSlashes s (i + 1) n true acc
+      else collapseSlashes s (i + 1) n true (acc ++ "/")
+    else
+      collapseSlashes s (i + 1) n false (acc ++ @str.fromByte b)
+
+fn stripTrailingSlashes : String -> String
+fn stripTrailingSlashes p =
+  let n = @str.len p
+  if n > 1 && @str.byteAt p (n - 1) == 47 then
+    stripTrailingSlashes (@str.slice p 0 (n - 1))
+  else
+    p
+
+pub fn normalizePath : String -> String
+pub fn normalizePath raw =
+  let trimmed = @str.trim raw
+  if @str.len trimmed == 0 then ""
+  else
+    let fwd = replaceSlashes trimmed 0 (@str.len trimmed) ""
+    let collapsed = collapseSlashes fwd 0 (@str.len fwd) false ""
+    stripTrailingSlashes collapsed
+
+pub fn parentDir : String -> String
+pub fn parentDir raw =
+  let p = normalizePath raw
+  let n = @str.len p
+  if n == 0 || p == "/" then p
+  else
+    let idx = findLastByteFrom p 47 (n - 1)
+    if idx < 0 then ""
+    else if idx == 0 then "/"
+    else @str.slice p 0 idx
+
+pub fn baseName : String -> String
+pub fn baseName raw =
+  let p = normalizePath raw
+  let n = @str.len p
+  if n == 0 || p == "/" then p
+  else
+    let idx = findLastByteFrom p 47 (n - 1)
+    if idx < 0 then p
+    else @str.slice p (idx + 1) n
+
+pub fn joinPath : String -> String -> String
+pub fn joinPath dir child =
+  let d = normalizePath dir
+  let c = normalizePath child
+  if @str.len d == 0 then c
+  else if @str.len c == 0 then d
+  else if @str.startsWith c "/" then c
+  else if d == "/" then "/" ++ c
+  else d ++ "/" ++ c
+
+pub fn classifyFileKind : String -> String
+pub fn classifyFileKind rawPath =
+  let p = normalizePath rawPath
+  let name = baseName p
+  if name == "tky.mod" then "tky.mod"
+  else if name == "tky.pkg" then "tky.pkg"
+  else if @str.endsWith p ".tkyx" then "tkyx"
+  else if @str.endsWith p ".tky" then "tky"
+  else "unknown"
+
+pub fn isTsukuyomiFile : String -> Bool
+pub fn isTsukuyomiFile rawPath =
+  let kind = classifyFileKind rawPath
+  kind != "unknown"
+
+fn stripLineComment : String -> String
+fn stripLineComment line =
+  let parts = @str.split line "--"
+  if @list.len parts == 0 then "" else @str.trim (@list.get parts 0)
+
+fn extractQuotedString : String -> String
+fn extractQuotedString line =
+  let n = @str.len line
+  let first = findByteFrom line 34 0 n
+  if first < 0 then ""
+  else
+    let second = findByteFrom line 34 (first + 1) n
+    if second < 0 then "" else @str.slice line (first + 1) second
+
+fn parseModuleNameLoop : List String -> Int -> Int -> String
+fn parseModuleNameLoop lines i n =
+  if i >= n then "app"
+  else
+    let line = stripLineComment (@list.get lines i)
+    if @str.startsWith line "module " then
+      let name = extractQuotedString line
+      if @str.len name > 0 then name else "app"
+    else
+      parseModuleNameLoop lines (i + 1) n
+
+pub fn parseModuleName : String -> String
+pub fn parseModuleName modSrc =
+  let lines = @str.split modSrc "\n"
+  parseModuleNameLoop lines 0 (@list.len lines)
+
+-- ---- Build Target Validation ----
+
+pub fn supportedBuildTargets : Unit -> Set String
+pub fn supportedBuildTargets () =
+  @set.fromList [
+    "native",
+    "wasm-core",
+    "wasm-jspi",
+    "wasm-cm",
+    "wasm",
+    "web",
+    "macos",
+    "linux",
+    "ios",
+    "android",
+    "tui",
+    "headless"
+  ]
+
+pub fn allowedBuildTargetsCsv : Unit -> String
+pub fn allowedBuildTargetsCsv () =
+  "native, wasm-core, wasm-jspi, wasm-cm, wasm, web, macos, linux, ios, android, tui, headless"
+
+pub fn isValidBuildTarget : String -> Bool
+pub fn isValidBuildTarget raw =
+  let t = @str.trim raw
+  @set.has (supportedBuildTargets ()) t
+
+fn validateBuildTarget : String -> String -> String ! [InvalidBuildTarget]
+fn validateBuildTarget raw fallbackTarget =
+  let trimmed = @str.trim raw
+  let chosen = if @str.len trimmed == 0 then fallbackTarget else trimmed
+  if isValidBuildTarget chosen then
+    chosen
+  else
+    raise (InvalidBuildTarget {
+      target = chosen,
+      allowed = allowedBuildTargetsCsv ()
+    })
+
+-- ---- Configuration Merging ----
+
+fn normalizeTraceLevel : String -> String
+fn normalizeTraceLevel raw =
+  let t = @str.trim raw
+  if t == "messages" || t == "verbose" then t else "off"
+
+fn parseBoolDefaultTrue : String -> Bool
+fn parseBoolDefaultTrue raw =
+  let t = @str.trim raw
+  if t == "false" || t == "0" then false else true
+
+pub fn mergeConfig :
+  String -> String -> String -> String -> String -> String ->
+  String -> String -> String ->
+  String -> Bool -> Bool -> Bool ->
+  ExtensionConfig
+pub fn mergeConfig cfgTky cfgTkyx cfgTarget cfgTrace cfgStdDir cfgAutoStart envTky envTkyx envStdDir workspaceRoot localTkyExists localTkyxExists localStdExists =
+  let localTky = joinPath workspaceRoot "_build/bin/tky"
+  let localTkyx = joinPath workspaceRoot "_build/bin/tkyx"
+  let localStd = joinPath workspaceRoot "std"
+  let tkySetting = @str.trim cfgTky
+  let tkyEnv = @str.trim envTky
+  let tkyBin =
+    if @str.len tkySetting > 0 then tkySetting
+    else if @str.len tkyEnv > 0 then tkyEnv
+    else if @str.len workspaceRoot > 0 && localTkyExists then localTky
+    else "tky"
+  let tkyxSetting = @str.trim cfgTkyx
+  let tkyxEnv = @str.trim envTkyx
+  let tkyxBin =
+    if @str.len tkyxSetting > 0 then tkyxSetting
+    else if @str.len tkyxEnv > 0 then tkyxEnv
+    else if @str.len workspaceRoot > 0 && localTkyxExists then localTkyx
+    else "tkyx"
+  let rawTarget = @str.trim cfgTarget
+  let defaultBuildTarget = if @str.len rawTarget > 0 && isValidBuildTarget rawTarget then rawTarget else "native"
+  let stdSetting = @str.trim cfgStdDir
+  let stdEnv = @str.trim envStdDir
+  let stdDir =
+    if @str.len stdSetting > 0 then stdSetting
+    else if @str.len stdEnv > 0 then stdEnv
+    else if @str.len workspaceRoot > 0 && localStdExists then localStd
+    else ""
+  ExtensionConfig {
+    tkyBin = tkyBin,
+    tkyxBin = tkyxBin,
+    defaultBuildTarget = defaultBuildTarget,
+    lspTrace = normalizeTraceLevel cfgTrace,
+    stdDir = stdDir,
+    autoStartLsp = parseBoolDefaultTrue cfgAutoStart
+  }
+
+-- ---- Env Hints & Launch / Command Builders ----
+
+pub fn buildEnvHints : ExtensionConfig -> Map String String
+pub fn buildEnvHints cfg =
+  let m0 : Map String String = @map.empty ()
+  let m1 = @map.set m0 "TKY_BIN" cfg.tkyBin
+  let m2 = @map.set m1 "TKYX_BIN" cfg.tkyxBin
+  if @str.len cfg.stdDir > 0 then @map.set m2 "TKY_STD_DIR" cfg.stdDir else m2
+
+pub fn buildLspLaunchSpec : ExtensionConfig -> String -> LspLaunchSpec
+pub fn buildLspLaunchSpec cfg workspaceRoot =
+  LspLaunchSpec {
+    command = cfg.tkyBin,
+    args = @array.fromList ["lsp"],
+    cwd = normalizePath workspaceRoot,
+    envHints = buildEnvHints cfg,
+    trace = cfg.lspTrace,
+    documentSelector = @array.fromList ["tsukuyomi"]
+  }
+
+pub fn buildCheckCommand : ExtensionConfig -> String -> CommandSpec
+pub fn buildCheckCommand cfg workspaceRoot =
+  let root = normalizePath workspaceRoot
+  CommandSpec {
+    id = "tsukuyomi.check",
+    title = "Tsukuyomi: Check",
+    program = cfg.tkyBin,
+    args = @array.fromList ["check", root],
+    cwd = root,
+    envHints = buildEnvHints cfg
+  }
+
+pub fn buildBuildCommand : ExtensionConfig -> String -> String -> CommandSpec ! [InvalidBuildTarget]
+pub fn buildBuildCommand cfg workspaceRoot rawTarget =
+  let root = normalizePath workspaceRoot
+  let target = validateBuildTarget rawTarget cfg.defaultBuildTarget
+  CommandSpec {
+    id = "tsukuyomi.build",
+    title = "Tsukuyomi: Build (" ++ target ++ ")",
+    program = cfg.tkyBin,
+    args = @array.fromList ["build", "--target", target, root],
+    cwd = root,
+    envHints = buildEnvHints cfg
+  }
+
+pub fn buildTestCommand : ExtensionConfig -> String -> String -> CommandSpec ! [InvalidBuildTarget]
+pub fn buildTestCommand cfg workspaceRoot rawTarget =
+  let root = normalizePath workspaceRoot
+  let target = validateBuildTarget rawTarget "native"
+  let args =
+    if target == "native" then @array.fromList ["test", root]
+    else @array.fromList ["test", "--target", target, root]
+  CommandSpec {
+    id = "tsukuyomi.test",
+    title = "Tsukuyomi: Test (" ++ target ++ ")",
+    program = cfg.tkyBin,
+    args = args,
+    cwd = root,
+    envHints = buildEnvHints cfg
+  }
+
+pub fn buildProveCommand : ExtensionConfig -> String -> CommandSpec
+pub fn buildProveCommand cfg workspaceRoot =
+  let root = normalizePath workspaceRoot
+  CommandSpec {
+    id = "tsukuyomi.prove",
+    title = "Tsukuyomi: Prove",
+    program = cfg.tkyBin,
+    args = @array.fromList ["prove", root],
+    cwd = root,
+    envHints = buildEnvHints cfg
+  }
+
+pub fn buildRunTkyxCommand : ExtensionConfig -> String -> String -> CommandSpec ! [InvalidScriptFile]
+pub fn buildRunTkyxCommand cfg rawScriptPath rawCwd =
+  let scriptPath = normalizePath rawScriptPath
+  if @str.len scriptPath == 0 then
+    raise (InvalidScriptFile { filePath = rawScriptPath, reason = "no active .tkyx script file" })
+  else if classifyFileKind scriptPath != "tkyx" then
+    raise (InvalidScriptFile { filePath = scriptPath, reason = "expected a .tkyx script file" })
+  else
+    let cwdCandidate = normalizePath rawCwd
+    let cwd = if @str.len cwdCandidate > 0 then cwdCandidate else parentDir scriptPath
+    CommandSpec {
+      id = "tsukuyomi.runTkyx",
+      title = "Tsukuyomi: Run .tkyx Script",
+      program = cfg.tkyxBin,
+      args = @array.fromList [scriptPath],
+      cwd = cwd,
+      envHints = buildEnvHints cfg
+    }
+
+-- ---- Diagnostics Parsing ----
+
+fn joinTailLoop : List String -> Int -> Int -> String -> String
+fn joinTailLoop parts i n acc =
+  if i >= n then acc
+  else
+    let sep = if @str.len acc == 0 then "" else ":"
+    joinTailLoop parts (i + 1) n (acc ++ sep ++ @list.get parts i)
+
+fn parseDiagnosticLine : String -> @option.Option DiagnosticItem
+fn parseDiagnosticLine rawLine =
+  let line = @str.trim rawLine
+  if @str.len line == 0 then
+    @option.None
+  else if @str.contains line "COUNTEREXAMPLE" then
+    let parts = @str.split line ":"
+    if @list.len parts >= 4 && isPositiveIntStr (@str.trim (@list.get parts 1)) && isPositiveIntStr (@str.trim (@list.get parts 2)) then
+      @option.Some (DiagnosticItem {
+        file = normalizePath (@list.get parts 0),
+        line = @str.parseInt (@str.trim (@list.get parts 1)),
+        col = @str.parseInt (@str.trim (@list.get parts 2)),
+        severity = "error",
+        message = @str.trim (joinTailLoop parts 3 (@list.len parts) "")
+      })
+    else
+      @option.Some (DiagnosticItem {
+        file = "",
+        line = 0,
+        col = 0,
+        severity = "error",
+        message = line
+      })
+  else
+    let parts = @str.split line ":"
+    if @list.len parts >= 4 && isPositiveIntStr (@str.trim (@list.get parts 1)) && isPositiveIntStr (@str.trim (@list.get parts 2)) then
+      let msg = @str.trim (joinTailLoop parts 3 (@list.len parts) "")
+      let sev = if @str.contains msg "warning" then "warning" else "error"
+      @option.Some (DiagnosticItem {
+        file = normalizePath (@list.get parts 0),
+        line = @str.parseInt (@str.trim (@list.get parts 1)),
+        col = @str.parseInt (@str.trim (@list.get parts 2)),
+        severity = sev,
+        message = msg
+      })
+    else if @str.startsWith line "tky error:" then
+      @option.Some (DiagnosticItem {
+        file = "",
+        line = 0,
+        col = 0,
+        severity = "error",
+        message = @str.trim (@str.slice line 10 (@str.len line))
+      })
+    else
+      @option.None
+
+fn parseDiagnosticsLoop : List String -> Int -> Int -> Array DiagnosticItem -> Array DiagnosticItem
+fn parseDiagnosticsLoop lines i n acc =
+  if i >= n then acc
+  else
+    let next =
+      match parseDiagnosticLine (@list.get lines i) with
+        | @option.Some item -> @array.push acc item
+        | @option.None -> acc
+    parseDiagnosticsLoop lines (i + 1) n next
+
+pub fn parseDiagnostics : String -> Array DiagnosticItem
+pub fn parseDiagnostics text =
+  let lines = @str.split text "\n"
+  let emptyItems : Array DiagnosticItem = @array.empty ()
+  parseDiagnosticsLoop lines 0 (@list.len lines) emptyItems
+
+-- ---- Pure JSON Serialization (via std/json) ----
+
+fn stringArrayToJsonLoop : Array String -> Int -> Int -> Array @json.JsonValue -> @json.JsonValue
+fn stringArrayToJsonLoop xs i n acc =
+  if i >= n then @json.JArray acc
+  else stringArrayToJsonLoop xs (i + 1) n (@array.push acc (@json.JString (@array.get xs i)))
+
+fn stringArrayToJson : Array String -> @json.JsonValue
+fn stringArrayToJson xs =
+  let emptyVals : Array @json.JsonValue = @array.empty ()
+  stringArrayToJsonLoop xs 0 (@array.len xs) emptyVals
+
+fn stringMapToJsonLoop : Map String String -> List String -> Int -> Int -> Map String @json.JsonValue -> @json.JsonValue
+fn stringMapToJsonLoop m keys i n acc =
+  if i >= n then @json.JObject acc
+  else
+    let k = @list.get keys i
+    let v = @map.getOr m k ""
+    stringMapToJsonLoop m keys (i + 1) n (@map.set acc k (@json.JString v))
+
+fn stringMapToJson : Map String String -> @json.JsonValue
+fn stringMapToJson m =
+  let emptyObj : Map String @json.JsonValue = @map.empty ()
+  let keys = @map.keys m
+  stringMapToJsonLoop m keys 0 (@list.len keys) emptyObj
+
+fn emptyJsonObj : Unit -> Map String @json.JsonValue
+fn emptyJsonObj () = @map.empty ()
+
+pub fn workspaceDiscoveryToJson : WorkspaceDiscovery -> String
+pub fn workspaceDiscoveryToJson d =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "workspaceRoot" (@json.JString d.workspaceRoot)
+  let m2 = @map.set m1 "manifestPath" (@json.JString d.manifestPath)
+  let m3 = @map.set m2 "pkgManifestPath" (@json.JString d.pkgManifestPath)
+  let m4 = @map.set m3 "moduleName" (@json.JString d.moduleName)
+  let m5 = @map.set m4 "activeFile" (@json.JString d.activeFile)
+  let m6 = @map.set m5 "activeFileKind" (@json.JString d.activeFileKind)
+  let m7 = @map.set m6 "hasTkyMod" (@json.JBool d.hasTkyMod)
+  let m8 = @map.set m7 "hasTkyPkg" (@json.JBool d.hasTkyPkg)
+  let m9 = @map.set m8 "isStandaloneTkyx" (@json.JBool d.isStandaloneTkyx)
+  @json.stringify (@json.JObject m9)
+
+pub fn configToJson : ExtensionConfig -> String
+pub fn configToJson c =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "tkyBin" (@json.JString c.tkyBin)
+  let m2 = @map.set m1 "tkyxBin" (@json.JString c.tkyxBin)
+  let m3 = @map.set m2 "defaultBuildTarget" (@json.JString c.defaultBuildTarget)
+  let m4 = @map.set m3 "lspTrace" (@json.JString c.lspTrace)
+  let m5 = @map.set m4 "stdDir" (@json.JString c.stdDir)
+  let m6 = @map.set m5 "autoStartLsp" (@json.JBool c.autoStartLsp)
+  @json.stringify (@json.JObject m6)
+
+pub fn lspLaunchSpecToJson : LspLaunchSpec -> String
+pub fn lspLaunchSpecToJson spec =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "command" (@json.JString spec.command)
+  let m2 = @map.set m1 "args" (stringArrayToJson spec.args)
+  let m3 = @map.set m2 "cwd" (@json.JString spec.cwd)
+  let m4 = @map.set m3 "envHints" (stringMapToJson spec.envHints)
+  let m5 = @map.set m4 "trace" (@json.JString spec.trace)
+  let m6 = @map.set m5 "documentSelector" (stringArrayToJson spec.documentSelector)
+  @json.stringify (@json.JObject m6)
+
+pub fn commandSpecToJson : CommandSpec -> String
+pub fn commandSpecToJson spec =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "id" (@json.JString spec.id)
+  let m2 = @map.set m1 "title" (@json.JString spec.title)
+  let m3 = @map.set m2 "program" (@json.JString spec.program)
+  let m4 = @map.set m3 "args" (stringArrayToJson spec.args)
+  let m5 = @map.set m4 "cwd" (@json.JString spec.cwd)
+  let m6 = @map.set m5 "envHints" (stringMapToJson spec.envHints)
+  @json.stringify (@json.JObject m6)
+
+pub fn commandResultToJson : CommandResult -> String
+pub fn commandResultToJson res =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "commandId" (@json.JString res.commandId)
+  let m2 = @map.set m1 "ok" (@json.JBool res.ok)
+  let m3 = @map.set m2 "exitCode" (@json.JInt res.exitCode)
+  let m4 = @map.set m3 "program" (@json.JString res.program)
+  let m5 = @map.set m4 "args" (stringArrayToJson res.args)
+  let m6 = @map.set m5 "cwd" (@json.JString res.cwd)
+  let m7 = @map.set m6 "stdoutText" (@json.JString res.stdoutText)
+  let m8 = @map.set m7 "stderrText" (@json.JString res.stderrText)
+  let m9 = @map.set m8 "summary" (@json.JString res.summary)
+  @json.stringify (@json.JObject m9)
+
+fn diagnosticToJsonObj : DiagnosticItem -> @json.JsonValue
+fn diagnosticToJsonObj item =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "file" (@json.JString item.file)
+  let m2 = @map.set m1 "line" (@json.JInt item.line)
+  let m3 = @map.set m2 "col" (@json.JInt item.col)
+  let m4 = @map.set m3 "severity" (@json.JString item.severity)
+  let m5 = @map.set m4 "message" (@json.JString item.message)
+  @json.JObject m5
+
+fn diagnosticsToJsonLoop : Array DiagnosticItem -> Int -> Int -> Array @json.JsonValue -> @json.JsonValue
+fn diagnosticsToJsonLoop items i n acc =
+  if i >= n then @json.JArray acc
+  else diagnosticsToJsonLoop items (i + 1) n (@array.push acc (diagnosticToJsonObj (@array.get items i)))
+
+pub fn diagnosticsToJson : Array DiagnosticItem -> String
+pub fn diagnosticsToJson items =
+  let emptyVals : Array @json.JsonValue = @array.empty ()
+  @json.stringify (diagnosticsToJsonLoop items 0 (@array.len items) emptyVals)
+
+pub fn parseDiagnosticsJson : String -> String
+pub fn parseDiagnosticsJson text =
+  diagnosticsToJson (parseDiagnostics text)
+
+fn jsonGetIntOr : @json.JsonValue -> String -> Int -> Int
+fn jsonGetIntOr j key fallback =
+  match @json.getField j key with
+    | @option.Some v ->
+      match v with
+        | @json.JInt n -> n
+        | _ -> fallback
+    | @option.None -> fallback
+
+fn jsonGetStrOr : @json.JsonValue -> String -> String -> String
+fn jsonGetStrOr j key fallback =
+  match @json.getField j key with
+    | @option.Some v ->
+      match v with
+        | @json.JString s -> s
+        | _ -> fallback
+    | @option.None -> fallback
+
+fn decodeProcessResponse : String -> (Int, String, String)
+fn decodeProcessResponse rawJson =
+  match @json.parse rawJson with
+    | @result.Ok val ->
+      (
+        jsonGetIntOr val "exitCode" 1,
+        jsonGetStrOr val "stdout" "",
+        jsonGetStrOr val "stderr" ""
+      )
+    | @result.Err parseErr ->
+      (1, "", "malformed runner JSON: " ++ parseErr)
+
+fn makeLifecycleJson : String -> String -> String -> Bool -> String
+fn makeLifecycleJson status message workspaceRoot lspRunning =
+  let m0 = emptyJsonObj ()
+  let m1 = @map.set m0 "status" (@json.JString status)
+  let m2 = @map.set m1 "message" (@json.JString message)
+  let m3 = @map.set m2 "workspaceRoot" (@json.JString workspaceRoot)
+  let m4 = @map.set m3 "lspRunning" (@json.JBool lspRunning)
+  @json.stringify (@json.JObject m4)
+
+-- ---- Effectful Workspace Discovery & Config Resolution ----
+
+fn walkForManifests : String -> Int -> String -> String -> (String, String) ! Never with { VsCodeHost }
+fn walkForManifests cur depth foundPkg foundMod =
+  if @str.len cur == 0 || depth > 16 then
+    (foundMod, foundPkg)
+  else
+    let pkgCand = joinPath cur "tky.pkg"
+    let modCand = joinPath cur "tky.mod"
+    let nextPkg =
+      if @str.len foundPkg == 0 && VsCodeHost.pathExists pkgCand then pkgCand
+      else foundPkg
+    let hasMod = VsCodeHost.pathExists modCand
+    if hasMod then
+      (modCand, nextPkg)
+    else
+      let parent = parentDir cur
+      if parent == cur || @str.len parent == 0 then
+        (foundMod, nextPkg)
+      else
+        walkForManifests parent (depth + 1) nextPkg foundMod
+
+fn scanFoldersForMod : List String -> Int -> Int -> (String, String, String) ! Never with { VsCodeHost }
+fn scanFoldersForMod folders i n =
+  if i >= n then
+    ("", "", "")
+  else
+    let folder = normalizePath (@list.get folders i)
+    let modCand = joinPath folder "tky.mod"
+    let pkgCand = joinPath folder "tky.pkg"
+    if VsCodeHost.pathExists modCand then
+      let pkgPath = if VsCodeHost.pathExists pkgCand then pkgCand else ""
+      (folder, modCand, pkgPath)
+    else
+      scanFoldersForMod folders (i + 1) n
+
+pub fn discoverWorkspace : String -> WorkspaceDiscovery ! [WorkspaceNotFound] with { VsCodeHost }
+pub fn discoverWorkspace explicitStart =
+  let activeRaw = VsCodeHost.getActiveFilePath ()
+  let activeFile = normalizePath activeRaw
+  let activeKind = classifyFileKind activeFile
+  let startRaw = if @str.len (@str.trim explicitStart) > 0 then explicitStart else activeFile
+  let startNorm = normalizePath startRaw
+  let startDir =
+    if @str.len startNorm == 0 then ""
+    else if isTsukuyomiFile startNorm then parentDir startNorm
+    else startNorm
+  let (walkMod, walkPkg) =
+    if @str.len startDir > 0 then walkForManifests startDir 0 "" ""
+    else ("", "")
+  if @str.len walkMod > 0 then
+    let root = parentDir walkMod
+    let modSrc = VsCodeHost.readTextFile walkMod
+    WorkspaceDiscovery {
+      workspaceRoot = root,
+      manifestPath = walkMod,
+      pkgManifestPath = walkPkg,
+      moduleName = parseModuleName modSrc,
+      activeFile = activeFile,
+      activeFileKind = activeKind,
+      hasTkyMod = true,
+      hasTkyPkg = @str.len walkPkg > 0,
+      isStandaloneTkyx = false
+    }
+  else
+    let folders = VsCodeHost.getWorkspaceFolders ()
+    let (folderRoot, folderMod, folderPkg) = scanFoldersForMod folders 0 (@list.len folders)
+    if @str.len folderMod > 0 then
+      let modSrc = VsCodeHost.readTextFile folderMod
+      WorkspaceDiscovery {
+        workspaceRoot = folderRoot,
+        manifestPath = folderMod,
+        pkgManifestPath = folderPkg,
+        moduleName = parseModuleName modSrc,
+        activeFile = activeFile,
+        activeFileKind = activeKind,
+        hasTkyMod = true,
+        hasTkyPkg = @str.len folderPkg > 0,
+        isStandaloneTkyx = false
+      }
+    else if activeKind == "tkyx" then
+      let root = parentDir activeFile
+      WorkspaceDiscovery {
+        workspaceRoot = root,
+        manifestPath = "",
+        pkgManifestPath = walkPkg,
+        moduleName = baseName activeFile,
+        activeFile = activeFile,
+        activeFileKind = activeKind,
+        hasTkyMod = false,
+        hasTkyPkg = @str.len walkPkg > 0,
+        isStandaloneTkyx = true
+      }
+    else if @list.len folders > 0 then
+      let firstFolder = normalizePath (@list.get folders 0)
+      let firstPkgCand = joinPath firstFolder "tky.pkg"
+      let hasFirstPkg = VsCodeHost.pathExists firstPkgCand
+      WorkspaceDiscovery {
+        workspaceRoot = firstFolder,
+        manifestPath = "",
+        pkgManifestPath = if hasFirstPkg then firstPkgCand else walkPkg,
+        moduleName = baseName firstFolder,
+        activeFile = activeFile,
+        activeFileKind = activeKind,
+        hasTkyMod = false,
+        hasTkyPkg = hasFirstPkg || @str.len walkPkg > 0,
+        isStandaloneTkyx = false
+      }
+    else
+      raise (WorkspaceNotFound {
+        startPath = startNorm,
+        reason = "no tky.mod, standalone .tkyx script, or open workspace folder found"
+      })
+
+pub fn resolveConfig : String -> ExtensionConfig ! Never with { VsCodeHost }
+pub fn resolveConfig workspaceRoot =
+  let root = normalizePath workspaceRoot
+  let cfgTky = VsCodeHost.getConfigString "tkyPath"
+  let cfgTkyx = VsCodeHost.getConfigString "tkyxPath"
+  let cfgTarget = VsCodeHost.getConfigString "buildTarget"
+  let cfgTrace = VsCodeHost.getConfigString "trace.server"
+  let cfgStdDir = VsCodeHost.getConfigString "stdDir"
+  let cfgAutoStart = VsCodeHost.getConfigString "lsp.autoStart"
+  let envTky = VsCodeHost.getEnvVar "TKY_BIN"
+  let envTkyx = VsCodeHost.getEnvVar "TKYX_BIN"
+  let envStdDir = VsCodeHost.getEnvVar "TKY_STD_DIR"
+  let localTkyExists = if @str.len root > 0 then VsCodeHost.pathExists (joinPath root "_build/bin/tky") else false
+  let localTkyxExists = if @str.len root > 0 then VsCodeHost.pathExists (joinPath root "_build/bin/tkyx") else false
+  let localStdExists = if @str.len root > 0 then VsCodeHost.pathExists (joinPath root "std") else false
+  mergeConfig
+    cfgTky cfgTkyx cfgTarget cfgTrace cfgStdDir cfgAutoStart
+    envTky envTkyx envStdDir
+    root localTkyExists localTkyxExists localStdExists
+
+-- ---- Effectful Command Execution ----
+
+pub fn executeCommandSpec : CommandSpec -> CommandResult ! [CommandFailed] with { VsCodeHost, ProcessRunner }
+pub fn executeCommandSpec spec =
+  let envJson = @json.stringify (stringMapToJson spec.envHints)
+  let _ = VsCodeHost.appendOutput ("[tsukuyomi] " ++ spec.title ++ ": " ++ spec.program)
+  let rawResp = ProcessRunner.execCommand spec.program (@array.toList spec.args) spec.cwd envJson
+  let (exitCode, stdoutText, stderrText) = decodeProcessResponse rawResp
+  let _ = if @str.len stdoutText > 0 then VsCodeHost.appendOutput stdoutText else ()
+  let _ = if @str.len stderrText > 0 then VsCodeHost.appendOutput stderrText else ()
+  if exitCode == 0 then
+    let summary = spec.title ++ " succeeded"
+    let _ = VsCodeHost.showInfoMessage summary
+    CommandResult {
+      commandId = spec.id,
+      ok = true,
+      exitCode = 0,
+      program = spec.program,
+      args = spec.args,
+      cwd = spec.cwd,
+      stdoutText = stdoutText,
+      stderrText = stderrText,
+      summary = summary
+    }
+  else
+    let detail = if @str.len stderrText > 0 then stderrText else stdoutText
+    let msg = spec.title ++ " failed (exit " ++ @int.toString exitCode ++ ")"
+    let _ = VsCodeHost.showErrorMessage msg
+    raise (CommandFailed {
+      command = spec.id,
+      exitCode = exitCode,
+      stderrText = detail
+    })
+
+-- ---- High-Level JSON Entry Points for Thin JS Host ----
+
+pub fn discoverWorkspaceJson : String -> String ! [WorkspaceNotFound] with { VsCodeHost }
+pub fn discoverWorkspaceJson startPath =
+  workspaceDiscoveryToJson (discoverWorkspace startPath)
+
+pub fn resolveConfigJson : String -> String ! Never with { VsCodeHost }
+pub fn resolveConfigJson workspaceRoot =
+  configToJson (resolveConfig workspaceRoot)
+
+pub fn buildLspLaunchSpecJson : String -> String ! [WorkspaceNotFound] with { VsCodeHost }
+pub fn buildLspLaunchSpecJson startPath =
+  let disc = discoverWorkspace startPath
+  let cfg = resolveConfig disc.workspaceRoot
+  lspLaunchSpecToJson (buildLspLaunchSpec cfg disc.workspaceRoot)
+
+pub fn buildCommandJson : String -> String -> String -> String ! [WorkspaceNotFound, InvalidBuildTarget, InvalidScriptFile] with { VsCodeHost }
+pub fn buildCommandJson action startPath arg =
+  match action with
+    | "runTkyx" ->
+      let scriptPath = if @str.len (@str.trim arg) > 0 then arg else if @str.len (@str.trim startPath) > 0 then startPath else VsCodeHost.getActiveFilePath ()
+      let cwd = parentDir scriptPath
+      let cfg = resolveConfig cwd
+      commandSpecToJson (buildRunTkyxCommand cfg scriptPath cwd)
+    | _ ->
+      let disc = discoverWorkspace startPath
+      let cfg = resolveConfig disc.workspaceRoot
+      match action with
+        | "check" -> commandSpecToJson (buildCheckCommand cfg disc.workspaceRoot)
+        | "build" -> commandSpecToJson (buildBuildCommand cfg disc.workspaceRoot arg)
+        | "test" -> commandSpecToJson (buildTestCommand cfg disc.workspaceRoot arg)
+        | "prove" -> commandSpecToJson (buildProveCommand cfg disc.workspaceRoot)
+        | _ -> commandSpecToJson (buildCheckCommand cfg disc.workspaceRoot)
+
+pub fn activateExtension : Unit -> String ! Never with { VsCodeHost, LspClientHost }
+pub fn activateExtension () =
+  let found =
+    (@option.Some (discoverWorkspace ""))
+      |> catch
+        | WorkspaceNotFound { startPath = _, reason = _ } -> @option.None
+  match found with
+    | @option.None ->
+      let _ = VsCodeHost.appendOutput "[tsukuyomi] Extension activated in standby mode (no workspace)"
+      makeLifecycleJson "standby" "No Tsukuyomi workspace detected" "" false
+    | @option.Some disc ->
+      let cfg = resolveConfig disc.workspaceRoot
+      if not cfg.autoStartLsp then
+        let _ = VsCodeHost.appendOutput ("[tsukuyomi] LSP auto-start disabled for " ++ disc.workspaceRoot)
+        makeLifecycleJson "ready" "LSP auto-start disabled" disc.workspaceRoot false
+      else
+        let specJson = lspLaunchSpecToJson (buildLspLaunchSpec cfg disc.workspaceRoot)
+        let res = LspClientHost.startClient specJson
+        if res == "ok" then
+          let _ = VsCodeHost.appendOutput ("[tsukuyomi] LSP started for " ++ disc.workspaceRoot)
+          makeLifecycleJson "active" "Tsukuyomi LSP started" disc.workspaceRoot true
+        else
+          let _ = VsCodeHost.showErrorMessage ("Tsukuyomi LSP failed to start: " ++ res)
+          makeLifecycleJson "degraded" res disc.workspaceRoot false
+
+pub fn deactivateExtension : Unit -> String ! Never with { VsCodeHost, LspClientHost }
+pub fn deactivateExtension () =
+  let stopped = LspClientHost.stopClient ()
+  let _ = VsCodeHost.appendOutput "[tsukuyomi] Extension deactivated"
+  let msg = if stopped then "Tsukuyomi LSP stopped" else "No active Tsukuyomi LSP to stop"
+  makeLifecycleJson "stopped" msg "" false
+
+pub fn restartLsp : String -> String ! [WorkspaceNotFound] with { VsCodeHost, LspClientHost }
+pub fn restartLsp startPath =
+  let disc = discoverWorkspace startPath
+  let cfg = resolveConfig disc.workspaceRoot
+  let _ = LspClientHost.stopClient ()
+  let specJson = lspLaunchSpecToJson (buildLspLaunchSpec cfg disc.workspaceRoot)
+  let res = LspClientHost.startClient specJson
+  let running = if res == "ok" then LspClientHost.isClientRunning () else false
+  if res == "ok" then
+    let _ = VsCodeHost.showInfoMessage "Tsukuyomi LSP restarted"
+    makeLifecycleJson "restarted" "Tsukuyomi LSP restarted" disc.workspaceRoot running
+  else
+    let _ = VsCodeHost.showErrorMessage ("Tsukuyomi LSP restart failed: " ++ res)
+    makeLifecycleJson "degraded" res disc.workspaceRoot running
+
+pub fn runCheck : String -> String ! [WorkspaceNotFound, CommandFailed] with { VsCodeHost, ProcessRunner }
+pub fn runCheck startPath =
+  let disc = discoverWorkspace startPath
+  let cfg = resolveConfig disc.workspaceRoot
+  commandResultToJson (executeCommandSpec (buildCheckCommand cfg disc.workspaceRoot))
+
+pub fn runBuild : String -> String -> String ! [WorkspaceNotFound, InvalidBuildTarget, CommandFailed] with { VsCodeHost, ProcessRunner }
+pub fn runBuild startPath target =
+  let disc = discoverWorkspace startPath
+  let cfg = resolveConfig disc.workspaceRoot
+  commandResultToJson (executeCommandSpec (buildBuildCommand cfg disc.workspaceRoot target))
+
+pub fn runTest : String -> String -> String ! [WorkspaceNotFound, InvalidBuildTarget, CommandFailed] with { VsCodeHost, ProcessRunner }
+pub fn runTest startPath target =
+  let disc = discoverWorkspace startPath
+  let cfg = resolveConfig disc.workspaceRoot
+  commandResultToJson (executeCommandSpec (buildTestCommand cfg disc.workspaceRoot target))
+
+pub fn runProve : String -> String ! [WorkspaceNotFound, CommandFailed] with { VsCodeHost, ProcessRunner }
+pub fn runProve startPath =
+  let disc = discoverWorkspace startPath
+  let cfg = resolveConfig disc.workspaceRoot
+  commandResultToJson (executeCommandSpec (buildProveCommand cfg disc.workspaceRoot))
+
+pub fn runTkyx : String -> String ! [InvalidScriptFile, CommandFailed] with { VsCodeHost, ProcessRunner }
+pub fn runTkyx rawScriptPath =
+  let chosen = if @str.len (@str.trim rawScriptPath) > 0 then rawScriptPath else VsCodeHost.getActiveFilePath ()
+  let scriptPath = normalizePath chosen
+  let cwd = parentDir scriptPath
+  let cfg = resolveConfig cwd
+  commandResultToJson (executeCommandSpec (buildRunTkyxCommand cfg scriptPath cwd))
+
+-- ---- Deterministic Mock Layers for Blackbox Tests ----
+
+pub layer MockWorkspaceHost : VsCodeHost = {
+  getWorkspaceFolders = \() -> ["/ws/demo"],
+  getActiveFilePath = \() -> "/ws/demo/src/main.tky",
+  getConfigString = \key ->
+    if key == "tkyPath" then "/custom/bin/tky"
+    else if key == "tkyxPath" then "/custom/bin/tkyx"
+    else if key == "buildTarget" then "wasm-jspi"
+    else if key == "trace.server" then "messages"
+    else if key == "stdDir" then "/custom/std"
+    else if key == "lsp.autoStart" then "true"
+    else "",
+  getEnvVar = \key ->
+    if key == "TKY_BIN" then "/env/bin/tky"
+    else if key == "TKYX_BIN" then "/env/bin/tkyx"
+    else "",
+  pathExists = \path ->
+    path == "/ws/demo/tky.mod"
+      || path == "/ws/demo/tky.pkg"
+      || path == "/ws/demo/_build/bin/tky"
+      || path == "/ws/demo/std",
+  readTextFile = \path ->
+    if path == "/ws/demo/tky.mod" then "module \"demo_app\"\nversion \"0.1.0\"\n" else "",
+  showInfoMessage = \_msg -> (),
+  showErrorMessage = \_msg -> (),
+  appendOutput = \_msg -> ()
+}
+
+pub layer MockEnvFallbackHost : VsCodeHost = {
+  getWorkspaceFolders = \() -> ["/ws/envdemo"],
+  getActiveFilePath = \() -> "/ws/envdemo/main.tky",
+  getConfigString = \_key -> "",
+  getEnvVar = \key ->
+    if key == "TKY_BIN" then "/env/bin/tky"
+    else if key == "TKYX_BIN" then "/env/bin/tkyx"
+    else if key == "TKY_STD_DIR" then "/env/std"
+    else "",
+  pathExists = \path ->
+    path == "/ws/envdemo/tky.mod" || path == "/ws/envdemo/_build/bin/tky",
+  readTextFile = \path ->
+    if path == "/ws/envdemo/tky.mod" then "module \"env_demo\"\n" else "",
+  showInfoMessage = \_msg -> (),
+  showErrorMessage = \_msg -> (),
+  appendOutput = \_msg -> ()
+}
+
+pub layer MockStandaloneTkyxHost : VsCodeHost = {
+  getWorkspaceFolders = \() -> [],
+  getActiveFilePath = \() -> "/scripts/hello.tkyx",
+  getConfigString = \_key -> "",
+  getEnvVar = \_key -> "",
+  pathExists = \_path -> false,
+  readTextFile = \_path -> "",
+  showInfoMessage = \_msg -> (),
+  showErrorMessage = \_msg -> (),
+  appendOutput = \_msg -> ()
+}
+
+pub layer MockEmptyHost : VsCodeHost = {
+  getWorkspaceFolders = \() -> [],
+  getActiveFilePath = \() -> "",
+  getConfigString = \_key -> "",
+  getEnvVar = \_key -> "",
+  pathExists = \_path -> false,
+  readTextFile = \_path -> "",
+  showInfoMessage = \_msg -> (),
+  showErrorMessage = \_msg -> (),
+  appendOutput = \_msg -> ()
+}
+
+pub layer MockProcessRunnerOk : ProcessRunner = {
+  execCommand = \_prog _args _cwd _envJson ->
+    "{\"exitCode\":0,\"stdout\":\"OK\",\"stderr\":\"\"}"
+}
+
+pub layer MockProcessRunnerFail : ProcessRunner = {
+  execCommand = \_prog _args _cwd _envJson ->
+    "{\"exitCode\":2,\"stdout\":\"\",\"stderr\":\"src/main.tky:4:1: type mismatch\"}"
+}
+
+pub layer MockLspClientHost : LspClientHost = {
+  startClient = \_specJson -> "ok",
+  stopClient = \() -> true,
+  isClientRunning = \() -> true
+}
+
+pub fn main : Unit -> Unit
+pub fn main () = ()
