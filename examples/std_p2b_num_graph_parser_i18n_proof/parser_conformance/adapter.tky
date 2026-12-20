@@ -1,0 +1,184 @@
+-- Real @parser adapter implementing @oracle.ConformanceAdapter for StdParserChunkAttempt.
+
+record ParserAdapterState {
+  incStatus : String,
+  inc : @parser.IncrementalParser String,
+  fedBytes : Int,
+  delimSeen : Int,
+  emittedItems : Int,
+  btStatus : String,
+  cursorPos : Int
+}
+
+fn parserInitState : Unit -> ParserAdapterState
+fn parserInitState () =
+  ParserAdapterState {
+    incStatus = "NeedMore",
+    inc = @parser.incrementalNew 10 (@parser.ident ()),
+    fedBytes = 0,
+    delimSeen = 0,
+    emittedItems = 0,
+    btStatus = "BtIdle",
+    cursorPos = 0
+  }
+
+fn parserObserve : ParserAdapterState -> Map String @json.JsonValue
+fn parserObserve st =
+  let curInc = st.inc
+  let pending = @str.len curInc.buffer
+  @map.fromList [
+    ("inc_status", @json.JString st.incStatus),
+    ("fed_bytes", @json.JInt st.fedBytes),
+    ("delim_seen", @json.JInt st.delimSeen),
+    ("emitted_items", @json.JInt st.emittedItems),
+    ("pending_bytes", @json.JInt pending),
+    ("bt_status", @json.JString st.btStatus),
+    ("cursor_pos", @json.JInt st.cursorPos)
+  ]
+
+fn parserStep : ParserAdapterState -> String -> (ParserAdapterState, @oracle.StepOutcome)
+fn parserStep st action =
+  let curInc = st.inc
+  let pending = @str.len curInc.buffer
+  match action with
+    | "feed_data" ->
+      if st.incStatus == "NeedMore" && pending == 0 && st.fedBytes <= 2 then
+        match @parser.incrementalFeed st.inc "a" with
+          | @result.Ok fo ->
+            (ParserAdapterState {
+              incStatus = "NeedMore",
+              inc = fo.next,
+              fedBytes = st.fedBytes + 1,
+              delimSeen = st.delimSeen,
+              emittedItems = st.emittedItems + @array.len fo.items,
+              btStatus = st.btStatus,
+              cursorPos = st.cursorPos
+            }, @oracle.stepOk ())
+          | @result.Err _ -> (st, @oracle.stepRejected "feed_failed")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "feed_delim" ->
+      if st.incStatus == "NeedMore" && pending == 1 && st.delimSeen < 2 && st.fedBytes <= 3 then
+        match @parser.incrementalFeed st.inc "\n" with
+          | @result.Ok fo ->
+            (ParserAdapterState {
+              incStatus = "NeedMore",
+              inc = fo.next,
+              fedBytes = st.fedBytes + 1,
+              delimSeen = st.delimSeen + 1,
+              emittedItems = st.emittedItems + @array.len fo.items,
+              btStatus = st.btStatus,
+              cursorPos = st.cursorPos
+            }, @oracle.stepOk ())
+          | @result.Err _ -> (st, @oracle.stepRejected "feed_failed")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "finish_stream" ->
+      if st.incStatus == "NeedMore" && pending == 0 then
+        match @parser.incrementalFinish st.inc with
+          | @result.Ok fo ->
+            (ParserAdapterState {
+              incStatus = "Finished",
+              inc = fo.next,
+              fedBytes = st.fedBytes,
+              delimSeen = st.delimSeen,
+              emittedItems = st.emittedItems + @array.len fo.items,
+              btStatus = st.btStatus,
+              cursorPos = st.cursorPos
+            }, @oracle.stepOk ())
+          | @result.Err _ -> (st, @oracle.stepRejected "finish_failed")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "feed_after_finish" ->
+      if st.incStatus == "Finished" then
+        match @parser.incrementalFeed st.inc "x" with
+          | @result.Err _ ->
+            (ParserAdapterState {
+              incStatus = "Failed",
+              inc = st.inc,
+              fedBytes = st.fedBytes,
+              delimSeen = st.delimSeen,
+              emittedItems = st.emittedItems,
+              btStatus = st.btStatus,
+              cursorPos = st.cursorPos
+            }, @oracle.stepOk ())
+          | @result.Ok _ -> (st, @oracle.stepRejected "expected_failure")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "attempt_save" ->
+      if st.btStatus == "BtIdle" && st.cursorPos == 0 then
+        match @parser.runParser (@parser.tag "f") (@parser.stateFromString "fx") with
+          | @parser.ParseOk _ nextSt _ ->
+            (ParserAdapterState {
+              incStatus = st.incStatus,
+              inc = st.inc,
+              fedBytes = st.fedBytes,
+              delimSeen = st.delimSeen,
+              emittedItems = st.emittedItems,
+              btStatus = "BtSaved",
+              cursorPos = nextSt.offset
+            }, @oracle.stepOk ())
+          | @parser.ParseFail _ _ -> (st, @oracle.stepRejected "save_failed")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "attempt_rollback" ->
+      if st.btStatus == "BtSaved" then
+        match @parser.runParser (@parser.attempt (@parser.tag "foo")) (@parser.stateFromString "fx") with
+          | @parser.ParseFail _ consumed ->
+            if not consumed then
+              (ParserAdapterState {
+                incStatus = st.incStatus,
+                inc = st.inc,
+                fedBytes = st.fedBytes,
+                delimSeen = st.delimSeen,
+                emittedItems = st.emittedItems,
+                btStatus = "BtRolledBack",
+                cursorPos = 0
+              }, @oracle.stepOk ())
+            else
+              (st, @oracle.stepRejected "did_not_rollback")
+          | @parser.ParseOk _ _ _ -> (st, @oracle.stepRejected "expected_fail")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "commit_fail" ->
+      if st.btStatus == "BtIdle" && st.cursorPos == 0 then
+        match @parser.runParser (@parser.tag "foo") (@parser.stateFromString "fx") with
+          | @parser.ParseFail err consumed ->
+            let info = @parser.toErrorInfo err
+            if consumed then
+              (ParserAdapterState {
+                incStatus = st.incStatus,
+                inc = st.inc,
+                fedBytes = st.fedBytes,
+                delimSeen = st.delimSeen,
+                emittedItems = st.emittedItems,
+                btStatus = "BtCommittedFail",
+                cursorPos = info.offset
+              }, @oracle.stepOk ())
+            else
+              (st, @oracle.stepRejected "expected_commit")
+          | @parser.ParseOk _ _ _ -> (st, @oracle.stepRejected "expected_fail")
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | "reset" ->
+      if st.incStatus != "NeedMore" || st.fedBytes > 0 || st.btStatus != "BtIdle" then
+        (parserInitState (), @oracle.stepOk ())
+      else
+        (st, @oracle.stepRejected "requires_failed")
+    | _ ->
+      (st, @oracle.stepRejected "unknown_action")
+
+pub fn makeParserConformanceAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn makeParserConformanceAdapter () =
+  let cell = @mutableArray.fromList [parserInitState ()]
+  @oracle.ConformanceAdapter {
+    reset = \() ->
+      @mutableArray.set cell 0 (parserInitState ()),
+    step = \action _params ->
+      let cur = @mutableArray.get cell 0
+      let (next, outcome) = parserStep cur action
+      let _ = @mutableArray.set cell 0 next
+      outcome,
+    observe = \() ->
+      parserObserve (@mutableArray.get cell 0)
+  }
