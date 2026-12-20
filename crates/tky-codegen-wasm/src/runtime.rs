@@ -66,6 +66,10 @@ pub struct RuntimeIdx {
     pub host_call_js_closure: u32,
     pub host_assert_fail: u32,
     // Conditional stdlib host imports
+    pub host_io_print: Option<u32>,
+    pub host_io_eprintln: Option<u32>,
+    pub host_io_read_line: Option<u32>,
+    pub host_io_read_bytes: Option<u32>,
     pub host_fs_read_file: Option<u32>,
     pub host_fs_write_file: Option<u32>,
     pub host_fs_write_buf: Option<u32>,
@@ -76,6 +80,7 @@ pub struct RuntimeIdx {
     pub host_env_args: Option<u32>,
     pub host_env_get_or: Option<u32>,
     pub host_proc_run: Option<u32>,
+    pub host_proc_capture: Option<u32>,
     pub host_fiber_race: Option<u32>,
     pub host_clock_timeout: Option<u32>,
     pub host_sync_handle_drop: Option<u32>,
@@ -237,6 +242,23 @@ impl RuntimeIdx {
             vec![],
         );
 
+        let (host_io_print, host_io_eprintln, host_io_read_line, host_io_read_bytes) =
+            if feat.uses_stdio {
+                (
+                    Some(m.add_import_func("tky_host", "io_print", vec![I32, I32], vec![])),
+                    Some(m.add_import_func("tky_host", "io_eprintln", vec![I32, I32], vec![])),
+                    Some(m.add_import_func("tky_host", "io_read_line", vec![I32], vec![I32])),
+                    Some(m.add_import_func(
+                        "tky_host",
+                        "io_read_bytes",
+                        vec![I64, I32],
+                        vec![I32],
+                    )),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
         let (
             host_fs_read_file,
             host_fs_write_file,
@@ -283,15 +305,23 @@ impl RuntimeIdx {
             (None, None)
         };
 
-        let host_proc_run = if feat.uses_proc {
-            Some(m.add_import_func(
-                "tky_host",
-                "proc_run",
-                vec![I32, I32, I32, I32],
-                vec![I32],
-            ))
+        let (host_proc_run, host_proc_capture) = if feat.uses_proc {
+            (
+                Some(m.add_import_func(
+                    "tky_host",
+                    "proc_run",
+                    vec![I32, I32, I32, I32],
+                    vec![I32],
+                )),
+                Some(m.add_import_func(
+                    "tky_host",
+                    "proc_capture",
+                    vec![I32, I32, I32, I32],
+                    vec![I32],
+                )),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let host_fiber_race = if feat.uses_fiber_race {
@@ -494,6 +524,10 @@ impl RuntimeIdx {
             host_fiber_handle_drop,
             host_call_js_closure,
             host_assert_fail,
+            host_io_print,
+            host_io_eprintln,
+            host_io_read_line,
+            host_io_read_bytes,
             host_fs_read_file,
             host_fs_write_file,
             host_fs_write_buf,
@@ -504,6 +538,7 @@ impl RuntimeIdx {
             host_env_args,
             host_env_get_or,
             host_proc_run,
+            host_proc_capture,
             host_fiber_race,
             host_clock_timeout,
             host_sync_handle_drop,

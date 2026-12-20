@@ -1251,6 +1251,29 @@ impl<'a> FnEmitter<'a> {
                 self.b.end();
                 self.emit_set_unit(dst);
             }
+            BuiltinOp::IoPrint => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.call(self.rt.host_io_print.unwrap());
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::IoEprintln => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.call(self.rt.host_io_eprintln.unwrap());
+                self.emit_set_unit(dst);
+            }
+            BuiltinOp::IoReadLine => {
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_io_read_line.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::IoReadBytes => {
+                self.b.local_get(self.v_val[args[0]]);
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_io_read_bytes.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
             BuiltinOp::ClockSleepMs => {
                 // Check cancelled before sleeping
                 self.b.local_get(0);
@@ -1645,6 +1668,15 @@ impl<'a> FnEmitter<'a> {
                 self.b.i32_wrap_i64();
                 self.emit_tmp_out_ptr();
                 self.b.call(self.rt.host_proc_run.unwrap());
+                self.b.local_set(self.st_local);
+                self.emit_check_status(Some(dst));
+            }
+            BuiltinOp::ProcCapture => {
+                self.emit_push_str_ptr_len(args[0]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.i32_wrap_i64();
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.host_proc_capture.unwrap());
                 self.b.local_set(self.st_local);
                 self.emit_check_status(Some(dst));
             }

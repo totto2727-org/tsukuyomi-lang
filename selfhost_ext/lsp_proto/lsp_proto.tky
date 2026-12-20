@@ -1,0 +1,280 @@
+-- Pure-Tsukuyomi JSON-RPC 2.0 Content-Length framing, file:// URI conversion,
+-- and LSP JSON message constructors.
+
+pub(all) type ReadMsgResult =
+  | MsgOk @json.Json
+  | MsgEof
+  | MsgErr String
+
+pub(all) record LspRange {
+  startLine : Int,
+  startChar : Int,
+  endLine : Int,
+  endChar : Int
+}
+
+pub(all) record LspDiagnostic {
+  range : LspRange,
+  severity : Int,
+  source : String,
+  message : String
+}
+
+-- ---- JSON-RPC 2.0 Content-Length Framing ----
+
+fn toLowerAsciiByte : Int -> Int
+fn toLowerAsciiByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn eqAsciiIgnoreCaseLoop : String -> String -> Int -> Int -> Bool
+fn eqAsciiIgnoreCaseLoop a b i n =
+  if i >= n then
+    true
+  else if toLowerAsciiByte (@str.byteAt a i) != toLowerAsciiByte (@str.byteAt b i) then
+    false
+  else
+    eqAsciiIgnoreCaseLoop a b (i + 1) n
+
+fn eqAsciiIgnoreCase : String -> String -> Bool
+fn eqAsciiIgnoreCase a b =
+  let na = @str.len a
+  if na != @str.len b then false else eqAsciiIgnoreCaseLoop a b 0 na
+
+fn findColon : String -> Int -> Int -> Int
+fn findColon s i n =
+  if i >= n then
+    -1
+  else if @str.byteAt s i == 58 then
+    i
+  else
+    findColon s (i + 1) n
+
+pub fn parseContentLengthHeader : String -> Int
+pub fn parseContentLengthHeader line =
+  let trimmed = @str.trim line
+  let n = @str.len trimmed
+  let colon = findColon trimmed 0 n
+  if colon < 0 then
+    -1
+  else
+    let key = @str.trim (@str.slice trimmed 0 colon)
+    if eqAsciiIgnoreCase key "content-length" then
+      let valStr = @str.trim (@str.slice trimmed (colon + 1) n)
+      if @str.len valStr == 0 then -1 else @str.parseInt valStr
+    else
+      -1
+
+pub fn frameMessage : @json.Json -> String
+pub fn frameMessage msg =
+  let payload = @json.stringify msg
+  let lenStr = @int.toString (@str.len payload)
+  "Content-Length: " ++ lenStr ++ "\r\n\r\n" ++ payload
+
+pub fn writeMessage : @json.Json -> Unit ! Never with { Io }
+pub fn writeMessage msg =
+  @io.print (frameMessage msg)
+
+fn readHeadersLoop : Int -> Bool -> (Int, Bool) ! [IoError] with { Io }
+fn readHeadersLoop contentLen sawAny =
+  let line = @io.readLine ()
+  if @str.len line == 0 then
+    if !sawAny then (-2, true) else (contentLen, false)
+  else
+    let trimmed = @str.trim line
+    if @str.len trimmed == 0 then
+      (contentLen, false)
+    else
+      let parsed = parseContentLengthHeader line
+      let nextLen = if parsed >= 0 then parsed else contentLen
+      readHeadersLoop nextLen true
+
+pub fn readMessage : Unit -> ReadMsgResult ! [IoError] with { Io }
+pub fn readMessage () =
+  let (contentLen, isEof) = readHeadersLoop (-1) false
+  if isEof then
+    MsgEof
+  else if contentLen < 0 then
+    MsgErr "missing Content-Length header"
+  else (
+    let body = @io.readBytes contentLen
+    match @json.parse body with
+      | @json.JOk v -> MsgOk v
+      | @json.JErr e -> MsgErr ("invalid JSON-RPC payload: " ++ e)
+  )
+
+-- ---- file:// URI <-> Filesystem Path Conversion ----
+
+fn hexVal : Int -> Int
+fn hexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else -1
+
+fn hexUpper : Int -> Int
+fn hexUpper v =
+  if v < 10 then 48 + v else 65 + (v - 10)
+
+fn isUriSafeByte : Int -> Bool
+fn isUriSafeByte b =
+  (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || b == 45
+    || b == 95
+    || b == 46
+    || b == 126
+    || b == 47
+    || b == 58
+
+fn percentDecodeLoop : String -> Int -> Int -> Buf -> String
+fn percentDecodeLoop s i n buf =
+  if i >= n then
+    @buf.toString buf
+  else
+    let b = @str.byteAt s i
+    if b == 37 && i + 2 < n then (
+      let hi = hexVal (@str.byteAt s (i + 1))
+      let lo = hexVal (@str.byteAt s (i + 2))
+      if hi >= 0 && lo >= 0 then (
+        let _ = @buf.pushByte buf (hi * 16 + lo)
+        percentDecodeLoop s (i + 3) n buf
+      ) else (
+        let _ = @buf.pushByte buf b
+        percentDecodeLoop s (i + 1) n buf
+      )
+    ) else (
+      let _ = @buf.pushByte buf b
+      percentDecodeLoop s (i + 1) n buf
+    )
+
+pub fn uriToPath : String -> String
+pub fn uriToPath uri =
+  let stripped =
+    if @str.startsWith uri "file://" then
+      @str.slice uri 7 (@str.len uri)
+    else
+      uri
+  percentDecodeLoop stripped 0 (@str.len stripped) (@buf.new ())
+
+fn percentEncodeLoop : String -> Int -> Int -> Buf -> String
+fn percentEncodeLoop s i n buf =
+  if i >= n then
+    @buf.toString buf
+  else (
+    let b = @str.byteAt s i
+    let _ =
+      if isUriSafeByte b then
+        @buf.pushByte buf b
+      else (
+        let _ = @buf.pushByte buf 37
+        let _ = @buf.pushByte buf (hexUpper (b / 16))
+        @buf.pushByte buf (hexUpper (b % 16))
+      )
+    percentEncodeLoop s (i + 1) n buf
+  )
+
+pub fn pathToUri : String -> String
+pub fn pathToUri path =
+  let buf = @buf.new ()
+  let _ = @buf.pushStr buf "file://"
+  percentEncodeLoop path 0 (@str.len path) buf
+
+-- ---- JSON-RPC 2.0 & LSP Message Constructors ----
+
+pub fn responseOk : @json.Json -> @json.Json -> @json.Json
+pub fn responseOk id result =
+  @json.JObj [
+    ("jsonrpc", @json.JStr "2.0"),
+    ("id", id),
+    ("result", result)
+  ]
+
+pub fn responseErr : @json.Json -> Int -> String -> @json.Json
+pub fn responseErr id code message =
+  @json.JObj [
+    ("jsonrpc", @json.JStr "2.0"),
+    ("id", id),
+    ("error", @json.JObj [
+      ("code", @json.JInt code),
+      ("message", @json.JStr message)
+    ])
+  ]
+
+pub fn notification : String -> @json.Json -> @json.Json
+pub fn notification method params =
+  @json.JObj [
+    ("jsonrpc", @json.JStr "2.0"),
+    ("method", @json.JStr method),
+    ("params", params)
+  ]
+
+pub fn rangeJson : LspRange -> @json.Json
+pub fn rangeJson r =
+  @json.JObj [
+    ("start", @json.JObj [
+      ("line", @json.JInt r.startLine),
+      ("character", @json.JInt r.startChar)
+    ]),
+    ("end", @json.JObj [
+      ("line", @json.JInt r.endLine),
+      ("character", @json.JInt r.endChar)
+    ])
+  ]
+
+pub fn initializeResult : @json.Json -> @json.Json
+pub fn initializeResult id =
+  responseOk id (@json.JObj [
+    ("capabilities", @json.JObj [
+      ("textDocumentSync", @json.JInt 1),
+      ("hoverProvider", @json.JBool true),
+      ("definitionProvider", @json.JBool true)
+    ]),
+    ("serverInfo", @json.JObj [
+      ("name", @json.JStr "tky-lsp"),
+      ("version", @json.JStr "0.1.0")
+    ])
+  ])
+
+fn diagToJson : LspDiagnostic -> @json.Json
+fn diagToJson d =
+  @json.JObj [
+    ("range", rangeJson d.range),
+    ("severity", @json.JInt d.severity),
+    ("source", @json.JStr d.source),
+    ("message", @json.JStr d.message)
+  ]
+
+fn diagsToJsonLoop : List LspDiagnostic -> Int -> Int -> Vec @json.Json -> List @json.Json
+fn diagsToJsonLoop ds i n out =
+  if i >= n then
+    @vec.toList out
+  else (
+    let _ = @vec.push out (diagToJson (@list.get ds i))
+    diagsToJsonLoop ds (i + 1) n out
+  )
+
+pub fn publishDiagnostics : String -> List LspDiagnostic -> @json.Json
+pub fn publishDiagnostics uri diags =
+  let arr = diagsToJsonLoop diags 0 (@list.len diags) (@vec.new ())
+  notification "textDocument/publishDiagnostics" (@json.JObj [
+    ("uri", @json.JStr uri),
+    ("diagnostics", @json.JArr arr)
+  ])
+
+pub fn hoverResult : @json.Json -> String -> LspRange -> @json.Json
+pub fn hoverResult id markdown range =
+  responseOk id (@json.JObj [
+    ("contents", @json.JObj [
+      ("kind", @json.JStr "markdown"),
+      ("value", @json.JStr markdown)
+    ]),
+    ("range", rangeJson range)
+  ])
+
+pub fn locationResult : @json.Json -> String -> LspRange -> @json.Json
+pub fn locationResult id uri range =
+  responseOk id (@json.JObj [
+    ("uri", @json.JStr uri),
+    ("range", rangeJson range)
+  ])

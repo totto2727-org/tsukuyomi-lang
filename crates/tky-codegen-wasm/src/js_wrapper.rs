@@ -14,6 +14,7 @@ struct WrapperFeatures {
     needs_generic_error: bool,
     has_errors: bool,
     uses_slab: bool,
+    uses_stdio: bool,
     uses_fs: bool,
     uses_env: bool,
     uses_proc: bool,
@@ -38,6 +39,7 @@ impl WrapperFeatures {
         let has_errors = has_user_errors
             || has_refinements
             || needs_generic_error
+            || stdlib.uses_stdio
             || stdlib.uses_fs
             || stdlib.uses_proc
             || stdlib.uses_clock_timeout;
@@ -48,6 +50,7 @@ impl WrapperFeatures {
             needs_generic_error,
             has_errors,
             uses_slab,
+            uses_stdio: stdlib.uses_stdio,
             uses_fs: stdlib.uses_fs,
             uses_env: stdlib.uses_env,
             uses_proc: stdlib.uses_proc,
@@ -421,7 +424,7 @@ export class SlabView {
         ""
     };
 
-    let node_fs_import_js = if feat.uses_fs {
+    let node_fs_import_js = if feat.uses_fs || feat.uses_stdio {
         "import * as nodeFs from \"node:fs\";\n"
     } else {
         ""
@@ -434,7 +437,7 @@ export class SlabView {
 
     let stdlib_host_helpers_js = {
         let mut h = String::new();
-        if feat.uses_fs || feat.uses_env || feat.uses_proc {
+        if feat.uses_fs || feat.uses_env || feat.uses_proc || feat.uses_stdio {
             h.push_str(
                 r#"  function readWasmStr(ptr, len) {
     return len > 0 ? utf8Dec.decode(new Uint8Array(rt.memory.buffer, ptr >>> 0, len >>> 0)) : "";
@@ -442,7 +445,7 @@ export class SlabView {
 "#,
             );
         }
-        if feat.uses_fs || feat.uses_proc {
+        if feat.uses_fs || feat.uses_proc || feat.uses_stdio {
             h.push_str(
                 r#"  function makeIoError(msg, outPtr) {
     const enc = encodeVal(String(msg));
@@ -486,6 +489,61 @@ export class SlabView {
 
     let stdlib_host_imports_js = {
         let mut s = String::new();
+        if feat.uses_stdio {
+            s.push_str(
+                r#"      io_print(ptr, len) {
+        const s = readWasmStr(ptr, len);
+        process.stdout.write(s);
+      },
+      io_eprintln(ptr, len) {
+        const s = readWasmStr(ptr, len);
+        process.stderr.write(s + "\n");
+      },
+      io_read_line(outPtr) {
+        try {
+          const bytes = [];
+          const one = new Uint8Array(1);
+          for (;;) {
+            const n = nodeFs.readSync(0, one, 0, 1, null);
+            if (n <= 0) break;
+            bytes.push(one[0]);
+            if (one[0] === 10) break;
+          }
+          const str = bytes.length > 0 ? utf8Dec.decode(new Uint8Array(bytes)) : "";
+          const enc = encodeVal(str);
+          writeVal(outPtr, enc.tag, enc.val);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+      io_read_bytes(nBig, outPtr) {
+        try {
+          const target = Number(nBig);
+          if (target <= 0) {
+            const enc = encodeVal("");
+            writeVal(outPtr, enc.tag, enc.val);
+            return TKY_DONE_OK;
+          }
+          const buf = new Uint8Array(target);
+          let total = 0;
+          while (total < target) {
+            const got = nodeFs.readSync(0, buf, total, target - total, null);
+            if (got <= 0) {
+              return makeIoError("unexpected EOF in readBytes", outPtr);
+            }
+            total += got;
+          }
+          const enc = encodeVal(utf8Dec.decode(buf));
+          writeVal(outPtr, enc.tag, enc.val);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+"#,
+            );
+        }
         if feat.uses_fs {
             s.push_str(
                 r#"      fs_read_file(pathPtr, pathLen, outPtr) {
@@ -595,6 +653,30 @@ export class SlabView {
             return makeIoError(res.error.message ?? String(res.error), outPtr);
           }
           writeVal(outPtr, TKY_TAG_INT, BigInt(res.status ?? 1));
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+      proc_capture(progPtr, progLen, argsPtr, outPtr) {
+        try {
+          const prog = readWasmStr(progPtr, progLen);
+          const args = argsPtr !== 0 ? decodeVal(TKY_TAG_OBJ, BigInt(argsPtr >>> 0)) : [];
+          const res = spawnSync(prog, Array.isArray(args) ? args.map(String) : [], { encoding: "utf8" });
+          if (res.error) {
+            return makeIoError(res.error.message ?? String(res.error), outPtr);
+          }
+          const outEnc = encodeVal(res.stdout ?? "");
+          const errEnc = encodeVal(res.stderr ?? "");
+          const tupBuf = rt.exports.tky_wasm_alloc_raw(48, 8);
+          writeVal(tupBuf, TKY_TAG_INT, BigInt(res.status ?? 1));
+          writeVal(tupBuf + 16, outEnc.tag, outEnc.val);
+          writeVal(tupBuf + 32, errEnc.tag, errEnc.val);
+          const tupPtr = rt.exports.tky_wasm_box_new(TKY_OBJ_TUPLE, 0, 3, tupBuf);
+          rt.exports.tky_wasm_release(outEnc.tag, outEnc.val);
+          rt.exports.tky_wasm_release(errEnc.tag, errEnc.val);
+          rt.exports.tky_wasm_free_raw(tupBuf);
+          writeVal(outPtr, TKY_TAG_OBJ, BigInt(tupPtr));
           return TKY_DONE_OK;
         } catch (err) {
           return makeIoError(err?.message ?? String(err), outPtr);

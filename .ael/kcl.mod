@@ -13,6 +13,7 @@ ignore = [
   "crates/tky-codegen-c/**",
   "crates/tky-codegen-cranelift/**",
   "crates/tky-codegen-wasm/**",
+  "crates/tky-cranelift-bridge/**",
   "crates/tky-ibex-bridge/**",
   "crates/tky-lsp/**",
   "crates/tky-mir/**",
@@ -22,5 +23,6 @@ ignore = [
   "crates/tky-types/**",
   "examples/**",
   "selfhost/**",
+  "selfhost_ext/**",
   "std/**",
 ]

@@ -2707,6 +2707,8 @@ impl<'a> ExprChecker<'a> {
     fn lookup_builtin(&mut self, alias: &str, name: &str) -> Option<Ty> {
         let mut io_eff = EffectRow::pure();
         io_eff.caps.insert(CapId::Builtin("Io".to_string()));
+        let mut io_err_eff = io_eff.clone();
+        io_err_eff.errors.insert(builtin_io_error_id());
         let mut clock_eff = EffectRow::pure();
         clock_eff.caps.insert(CapId::Builtin("Clock".to_string()));
         let mut fs_eff = EffectRow::pure();
@@ -2724,6 +2726,26 @@ impl<'a> ExprChecker<'a> {
                 params: vec![Ty::String],
                 ret: Box::new(Ty::Unit),
                 effects: io_eff,
+            }),
+            ("io", "print") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Unit),
+                effects: io_eff,
+            }),
+            ("io", "eprintln") => Some(Ty::Fn {
+                params: vec![Ty::String],
+                ret: Box::new(Ty::Unit),
+                effects: io_eff,
+            }),
+            ("io", "readLine") => Some(Ty::Fn {
+                params: vec![Ty::Unit],
+                ret: Box::new(Ty::String),
+                effects: io_err_eff,
+            }),
+            ("io", "readBytes") => Some(Ty::Fn {
+                params: vec![Ty::Int],
+                ret: Box::new(Ty::String),
+                effects: io_err_eff,
             }),
             ("clock", "sleepMs") => Some(Ty::Fn {
                 params: vec![Ty::Int],
@@ -2995,6 +3017,11 @@ impl<'a> ExprChecker<'a> {
             ("proc", "run") => Some(Ty::Fn {
                 params: vec![Ty::String, Ty::List(Box::new(Ty::String))],
                 ret: Box::new(Ty::Int),
+                effects: proc_eff,
+            }),
+            ("proc", "capture") => Some(Ty::Fn {
+                params: vec![Ty::String, Ty::List(Box::new(Ty::String))],
+                ret: Box::new(Ty::Tuple(vec![Ty::Int, Ty::String, Ty::String])),
                 effects: proc_eff,
             }),
             ("list", "len") => {

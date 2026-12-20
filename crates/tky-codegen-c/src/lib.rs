@@ -735,6 +735,22 @@ impl<'a> CEmitter<'a> {
                         let _ = writeln!(self.out, "{}tky_io_println(v[{}]);", indent, args[0]);
                         self.emit_set_local(indent, *dst, "tky_unit()");
                     }
+                    BuiltinOp::IoPrint => {
+                        let _ = writeln!(self.out, "{}tky_io_print(v[{}]);", indent, args[0]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::IoEprintln => {
+                        let _ = writeln!(self.out, "{}tky_io_eprintln(v[{}]);", indent, args[0]);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    BuiltinOp::IoReadLine => {
+                        let _ = writeln!(self.out, "{}st = tky_io_read_line(&tmp_out);", indent);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::IoReadBytes => {
+                        let _ = writeln!(self.out, "{}st = tky_io_read_bytes(v[{}].i64, &tmp_out);", indent, args[0]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
                     BuiltinOp::ClockSleepMs => {
                         let _ = writeln!(self.out, "{}st = tky_clock_sleep_ms(ctx, v[{}].i64);", indent, args[0]);
                         let _ = writeln!(self.out, "{}if (st != TKY_DONE_OK) {{ goto cleanup; }}", indent);
@@ -919,6 +935,10 @@ impl<'a> CEmitter<'a> {
                     }
                     BuiltinOp::ProcRun => {
                         let _ = writeln!(self.out, "{}st = tky_proc_run(v[{}], v[{}], &tmp_out);", indent, args[0], args[1]);
+                        self.emit_check_status(indent, Some(*dst));
+                    }
+                    BuiltinOp::ProcCapture => {
+                        let _ = writeln!(self.out, "{}st = tky_proc_capture(v[{}], v[{}], &tmp_out);", indent, args[0], args[1]);
                         self.emit_check_status(indent, Some(*dst));
                     }
                     BuiltinOp::ListLen => {

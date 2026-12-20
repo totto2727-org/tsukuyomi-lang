@@ -9,6 +9,7 @@ use tky_mir::{BuiltinOp, MirProgram, MirStmt};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WasmStdlibFeatures {
+    pub uses_stdio: bool,
     pub uses_fs: bool,
     pub uses_env: bool,
     pub uses_proc: bool,
@@ -21,6 +22,10 @@ fn scan_stmts_features(stmts: &[MirStmt], f: &mut WasmStdlibFeatures) {
     for s in stmts {
         match s {
             MirStmt::CallBuiltin { builtin, .. } => match builtin {
+                BuiltinOp::IoPrint
+                | BuiltinOp::IoEprintln
+                | BuiltinOp::IoReadLine
+                | BuiltinOp::IoReadBytes => f.uses_stdio = true,
                 BuiltinOp::FsReadFile
                 | BuiltinOp::FsWriteFile
                 | BuiltinOp::FsWriteBuf
@@ -29,7 +34,7 @@ fn scan_stmts_features(stmts: &[MirStmt], f: &mut WasmStdlibFeatures) {
                 | BuiltinOp::FsExists
                 | BuiltinOp::FsMkdirAll => f.uses_fs = true,
                 BuiltinOp::EnvArgs | BuiltinOp::EnvGetOr => f.uses_env = true,
-                BuiltinOp::ProcRun => f.uses_proc = true,
+                BuiltinOp::ProcRun | BuiltinOp::ProcCapture => f.uses_proc = true,
                 BuiltinOp::FiberRace => f.uses_fiber_race = true,
                 BuiltinOp::ClockTimeout => f.uses_clock_timeout = true,
                 BuiltinOp::DeferredMake
