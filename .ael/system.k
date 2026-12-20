@@ -2,7 +2,7 @@ import ael
 import ael.ref
 import ael.impl
 
-# ---- Invariants ----
+# ---- Runtime Invariants ----
 
 ael.Invariant("exclusive_stack_ownership") {
     title = "Exclusive fiber stack ownership"
@@ -39,7 +39,121 @@ ael.Invariant("perceus_rc_safety_and_zero_leak") {
     scope = [ref.component("tky_runtime")]
 }
 
-# ---- Interface ----
+# ---- Subsystem Invariants ----
+
+ael.Invariant("cranelift_pgo_fail_closed") {
+    title = "Cranelift and proof-guided MIR optimization fail closed"
+    statement = "Bounds-check elision, zero-divisor elision, and SIMD lowering occur only for statically proved facts; unproven, aliased, or budget-exceeded sites keep full runtime checks."
+    category = "safety"
+    scope = [ref.component("tky_cranelift_backend")]
+}
+
+ael.Invariant("wasmtime_sandbox_and_zero_leak") {
+    title = "Wasmtime sandbox capability isolation and zero RC leak"
+    statement = "The Wasmtime host enforces fuel limits and import allow-lists for check plugins and verifies live_allocations returns to zero across Core and Component invocations."
+    category = "security"
+    scope = [ref.component("tky_wasmtime_host")]
+}
+
+ael.Invariant("compiler_build_cache_soundness") {
+    title = "Incremental build cache content and option soundness"
+    statement = "Cached artifacts are reused only when source hashes, tky.pkg link options, and output files all match; --no-cache bypasses cached outputs unconditionally."
+    category = "safety"
+    scope = [ref.component("tky_compiler_core")]
+}
+
+ael.Invariant("perceus_mir_cow_balance") {
+    title = "MIR Perceus release balance and COW isolation"
+    statement = "Last-use MRelease insertion balances retains and releases, reuses buffers in place only when rc == 1, and clones when rc > 1."
+    category = "safety"
+    scope = [ref.component("tky_compiler_core")]
+}
+
+ael.Invariant("wasm_three_target_exclusivity") {
+    title = "Explicit three-target WebAssembly matrix"
+    statement = "Builds select wasm-core, wasm-jspi, or wasm-cm explicitly with no bare wasm alias, enforce --emit-js/--emit-wit/--asyncify exclusivity, and guard async ops on sync wasm-core."
+    category = "consistency"
+    scope = [ref.component("tky_compiler_core")]
+}
+
+ael.Invariant("std_core_collections_schema_cli_contracts") {
+    title = "Core collections, schema nullability, cache/pool/pubsub, and CLI contracts"
+    statement = "Immutable collections preserve snapshot isolation, schema codecs distinguish Option/Nullable/Nullish states, pool permits conserve capacity, and CLI precedence follows argv > env > config > default."
+    category = "consistency"
+    scope = [ref.component("tky_compiler_core")]
+}
+
+ael.Invariant("foreign_go_cgo_ownership") {
+    title = "Unified foreign Go c-archive ownership and GoError mapping"
+    statement = "Go interop compiles into one unified c-archive without escaping Go GC pointers into C heap memory, releases every TkyGoResult exactly once, and maps Go failures to GoError."
+    category = "safety"
+    scope = [ref.component("tky_foreign_go")]
+}
+
+ael.Invariant("std_domain_safety_contracts") {
+    title = "Domain stdlib safety for Caseyard, Resilience, SQL, Stream, and UI"
+    statement = "Caseyard VMs isolate snapshots and release via Scope, Resilience bounds permits, SQL transactions roll back on Err/Cancel, Streams obey pull backpressure, and UI views compile to static Signal plans."
+    category = "safety"
+    scope = [ref.component("std_domain_runtime")]
+}
+
+ael.Invariant("quote_sql_db_integrity") {
+    title = "Pure @quote skeletons, RLS SQL plans, and chained migration checksums"
+    statement = "@quote separates static skeletons from capture slots and rejects impure nodes, @sql parameterizes captures and composes RLS, and db_cli detects tampered migration checksums."
+    category = "safety"
+    scope = [ref.component("std_quote_sql_db")]
+}
+
+ael.Invariant("cloudflare_per_request_env_isolation") {
+    title = "Per-request Cloudflare env isolation and workerd lifecycle safety"
+    statement = "Shared static routers receive env and bindings per request with strict missing-secret failure, deterministic scope disposal, and validated Service Binding topologies."
+    category = "security"
+    scope = [ref.component("std_cloudflare_workerd")]
+}
+
+ael.Invariant("lsp_vscode_scope_and_framing") {
+    title = "JSON-RPC framing, LSP lifecycle, and VS Code Scope disposal"
+    statement = "JSON-RPC validates Content-Length framing, LSP enforces initialize/shutdown state transitions, and VS Code disposables release in deterministic LIFO order via Effect Scope."
+    category = "safety"
+    scope = [ref.component("std_lsp_vscode")]
+}
+
+ael.Invariant("std_p1a_p1b_parsing_and_crypto_safety") {
+    title = "P1-A/P1-B parser, linear regex, binary bounds, compress, and crypto safety"
+    statement = "Encoding/CSV/TOML/URL round-trip deterministically, regex executes in linear NFA time, binary decoders check bounds, compression verifies frame integrity, and crypto enforces Ed25519/MAC checks."
+    category = "security"
+    scope = [ref.component("std_p1_foundations")]
+}
+
+ael.Invariant("std_p1c_p1d_formats_and_sandbox_safety") {
+    title = "P1-C/P1-D format parsing, glob sandboxing, IP/SemVer/UUID/Unicode safety"
+    statement = "YAML/XML/Markdown/MIME bound recursion and structure, glob enforces sandbox path checks, and IP/CIDR, SemVer, UUID v1-v8, Unicode grapheme, and varint codecs preserve exact invariants."
+    category = "security"
+    scope = [ref.component("std_p1_foundations")]
+}
+
+ael.Invariant("std_p2a_p2b_service_and_algorithm_contracts") {
+    title = "P2-A/P2-B HTTP, metrics, OTEL, RPC, numeric, graph, parser, and i18n contracts"
+    statement = "HTTP middleware, metrics registries, OTEL spans, RPC streams, decimal/rational math, topological graphs, chunk parsers, and BCP47 plural rules maintain declared formal contracts."
+    category = "consistency"
+    scope = [ref.component("std_p2_services")]
+}
+
+ael.Invariant("std_p2c_cred_and_core_security") {
+    title = "P2-C JWT verification, cron monotonicity, semaphore bounds, and weighted cache"
+    statement = "JWT rejects alg=none, tampered signatures, expired clocks, and bad issuer/audience claims; cron stays strictly monotonic; semaphores bound permits; weighted caches enforce count, weight, LRU, and TTL."
+    category = "security"
+    scope = [ref.component("std_p2_services")]
+}
+
+ael.Invariant("std_p3_archive_dns_proto_mcp_safety") {
+    title = "P3-A/P3-B archive traversal guard, DNS pointer loops, Protobuf, and MCP lifecycle"
+    statement = "TAR/ZIP reject path traversal and verify checksums, Deque/Heap preserve ordering, DNS bounds compression jumps, Protobuf round-trips wire fields losslessly, and MCP gates session capabilities via Scope."
+    category = "security"
+    scope = [ref.component("std_p3_protocols_and_archives")]
+}
+
+# ---- Interfaces ----
 
 ael.Interface("tky_rt_abi") {
     title = "Tsukuyomi C11 Runtime ABI"
@@ -53,7 +167,47 @@ ael.Interface("tky_rt_abi") {
     ]
 }
 
-# ---- Component ----
+ael.Interface("tky_optional_bridge_abi") {
+    title = "Optional Native Bridge C/JNI ABI"
+    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Caseyard VMs, Taffy UI layout/raster/PNG, and optional expo/ibex."
+    mechanism = "api"
+    preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
+}
+
+ael.Interface("tky_cranelift_abi") {
+    title = "Cranelift MIR-JSON Object Emitter ABI"
+    statement = "Standalone MIR-JSON to native object file CLI and C-ABI exposed by tky-cranelift-bridge."
+    mechanism = "api"
+    preserves = [ref.invariant("cranelift_pgo_fail_closed")]
+}
+
+ael.Interface("tky_wasmtime_abi") {
+    title = "Wasmtime Host Runner and Plugin Sandbox ABI"
+    statement = "Core and Component Model Wasmtime 51 execution C-ABI and tky-wasmtime-run CLI for self-hosted tky.wasm and sandboxed check plugins."
+    mechanism = "api"
+    preserves = [ref.invariant("wasmtime_sandbox_and_zero_leak")]
+}
+
+ael.Interface("tky_compiler_cli_surface") {
+    title = "Tsukuyomi Compiler and Tooling Surface"
+    statement = "Self-hosted compiler pipeline, unified CLI/tkyx script runners, LSP server, IDE/explain tools, and fsl-testgen target plugin."
+    mechanism = "api"
+    preserves = [
+        ref.invariant("compiler_build_cache_soundness"),
+        ref.invariant("perceus_mir_cow_balance"),
+        ref.invariant("wasm_three_target_exclusivity"),
+        ref.invariant("std_core_collections_schema_cli_contracts"),
+    ]
+}
+
+ael.Interface("tky_go_c_archive_abi") {
+    title = "Foreign Go Unified c-archive ABI"
+    statement = "C-ABI bridge and tkygo helper package supporting bidirectional Go calls through a single unified c-archive."
+    mechanism = "api"
+    preserves = [ref.invariant("foreign_go_cgo_ownership")]
+}
+
+# ---- Components ----
 
 ael.Component("tky_runtime") {
     title = "Tsukuyomi C11 M:N Fiber & Perceus Runtime"
@@ -66,6 +220,94 @@ ael.Component("tky_runtime") {
         ref.invariant("no_lost_wakeup"),
         ref.invariant("perceus_rc_safety_and_zero_leak"),
     ]
+}
+
+ael.Component("tky_optional_bridges") {
+    title = "Selectively-Linked Optional Native Bridges"
+    statement = "Provides Swift, Kotlin/JNI, SQLite, unkernel-rs, Taffy UI layout/PNG, and optional expo/ibex static libraries linked only when imported by user programs."
+    implements = [ref.interface("tky_optional_bridge_abi")]
+    preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
+}
+
+ael.Component("tky_cranelift_backend") {
+    title = "Cranelift Default Native Codegen Backend"
+    statement = "Lowers Tsukuyomi MIR-JSON directly to native object files with worker/wrapper fast paths, inline safepoint fuel, SIMD lowering, and fail-closed proof-guided optimization."
+    implements = [ref.interface("tky_cranelift_abi")]
+    preserves = [ref.invariant("cranelift_pgo_fail_closed")]
+}
+
+ael.Component("tky_wasmtime_host") {
+    title = "Wasmtime Host Runner & Sandbox"
+    statement = "Runs Core Wasm modules (including tky.wasm), Component Model artifacts, and sandboxed check plugins via Wasmtime 51 and Tokio async fiber interleaving."
+    implements = [ref.interface("tky_wasmtime_abi")]
+    preserves = [ref.invariant("wasmtime_sandbox_and_zero_leak")]
+}
+
+ael.Component("tky_compiler_core") {
+    title = "Self-Hosted Tsukuyomi Compiler & Tooling"
+    statement = "Implements package discovery, offside parsing, type/effect/comptime checking, MIR lowering, formal proving, C11/Wasm codegen, incremental cache, LSP, IDE/explain, tkyx, and fsl-testgen target."
+    implements = [ref.interface("tky_compiler_cli_surface")]
+    preserves = [
+        ref.invariant("compiler_build_cache_soundness"),
+        ref.invariant("perceus_mir_cow_balance"),
+        ref.invariant("wasm_three_target_exclusivity"),
+        ref.invariant("std_core_collections_schema_cli_contracts"),
+    ]
+}
+
+ael.Component("tky_foreign_go") {
+    title = "Foreign Go Bridge & Unified c-archive Planner"
+    statement = "Plans unified Go c-archive builds, isolates Go GC pointers from C memory, emits Go client wrappers (--emit-go), and verifies exact-once handle cleanup."
+    implements = [ref.interface("tky_go_c_archive_abi")]
+    preserves = [ref.invariant("foreign_go_cgo_ownership")]
+}
+
+ael.Component("std_domain_runtime") {
+    title = "Domain Standard Library (Caseyard, Resilience, SQL, Stream, UI)"
+    statement = "Provides Effect-native Caseyard VM orchestration, resilience primitives, SQL transaction abstractions, pull-based streams, static UI Signal template plans, and the Linux guest syscall driver."
+    preserves = [ref.invariant("std_domain_safety_contracts")]
+}
+
+ael.Component("std_quote_sql_db") {
+    title = "Typed Quoting, Acadia SQL, and Atlas Migrations"
+    statement = "Provides static-skeleton @quote expressions, parameterized RLS-aware @sql query plans, and Atlas-style compiler/db_cli schema diff, checksum, and migration execution."
+    preserves = [ref.invariant("quote_sql_db_integrity")]
+}
+
+ael.Component("std_cloudflare_workerd") {
+    title = "Cloudflare Workers & Multi-Cluster workerd"
+    statement = "Implements strict per-request Cloudflare env injection, hybrid resource resolution with local rustfs/SQLite fallback, and declarative workerd deployment planning."
+    preserves = [ref.invariant("cloudflare_per_request_env_isolation")]
+}
+
+ael.Component("std_lsp_vscode") {
+    title = "JSON-RPC, LSP, and VS Code Effect Host Bridge"
+    statement = "Provides Content-Length JSON-RPC framing, LSP lifecycle state machines, and Effect Scope LIFO disposal across the VS Code host bridge."
+    preserves = [ref.invariant("lsp_vscode_scope_and_framing")]
+}
+
+ael.Component("std_p1_foundations") {
+    title = "P1 Standard Library Foundations (Formats, Crypto, Net, ID, Text)"
+    statement = "Covers formal specifications and conformance proofs for CSV/TOML/Encoding/Regex/URL, Binary/Compress/Crypto, Markdown/MIME/XML/YAML, and Glob/IP/SemVer/Unicode/UUID/Varint."
+    preserves = [
+        ref.invariant("std_p1a_p1b_parsing_and_crypto_safety"),
+        ref.invariant("std_p1c_p1d_formats_and_sandbox_safety"),
+    ]
+}
+
+ael.Component("std_p2_services") {
+    title = "P2 Standard Library Services (Obs, HTTP, RPC, Num, Graph, Cred)"
+    statement = "Covers formal specifications and conformance proofs for HTTP/Metrics/OTEL/RPC, Graph/i18n/Num/Parser, and JWT/Cron/Semaphore/WeightedCache."
+    preserves = [
+        ref.invariant("std_p2a_p2b_service_and_algorithm_contracts"),
+        ref.invariant("std_p2c_cred_and_core_security"),
+    ]
+}
+
+ael.Component("std_p3_protocols_and_archives") {
+    title = "P3 Standard Library Archives & Protocols (Deque, Heap, DNS, Proto, MCP)"
+    statement = "Covers formal specifications and conformance proofs for TAR/ZIP archives, Deque/Heap collections, DNS compression guards, Protobuf v3 codecs, and MCP sessions."
+    preserves = [ref.invariant("std_p3_archive_dns_proto_mcp_safety")]
 }
 
 # ---- States ----
@@ -163,14 +405,34 @@ ael.Decision("cancel_mask_depth_finalizers") {
     }
 }
 
-# ---- Implementation & Formal Verification Bindings ----
+ael.Decision("hotspot_jni_pthread_trampoline") {
+    title = "Trampoline JNI calls from M:N fibers onto an OS pthread"
+    statement = "Marshal HotSpot JNI calls originating from mmap-backed Tsukuyomi M:N fiber stacks through an OS pthread while parking the fiber on tky_jni_awaiter_wait."
+    rationale = "HotSpot rejects AttachCurrentThread from mmap-backed fiber stacks; trampolining onto an OS pthread preserves M:N concurrency and zero Perceus leaks."
+    governs = [ref.component("tky_optional_bridges")]
+    rejected_alternatives = {
+        direct_fiber_attach = "Rejected by HotSpot JVM when invoked from mmap-backed stackful fiber stacks."
+    }
+}
+
+ael.Decision("selective_optional_bridge_linking") {
+    title = "Link optional native bridges only when imported"
+    statement = "Keep Swift/Kotlin/SQLite/unkernel-rs/Taffy/Ibex native libraries outside libtky_rt.a and link them only for programs importing the corresponding stdlib module."
+    rationale = "Guarantees zero unused native symbol leakage in minimal native binaries and pure tky.wasm builds."
+    governs = [ref.component("tky_optional_bridges")]
+    rejected_alternatives = {
+        always_link_bridges = "Bloats minimal native executables and leaks unrequested native symbols into non-UI/non-DB/non-Caseyard builds."
+    }
+}
+
+# ---- Implementation & Formal Verification Bindings: Runtime ----
 
 impl.Bind(ref.component("tky_runtime")) {
     owns = [
         impl.glob("crates/tky-runtime/src/**", "Rust crate wrapper and archive path helpers"),
         impl.glob("crates/tky-runtime/csrc/**", "C11 runtime header, M:N scheduler, Perceus RC, and assembly context switch"),
         impl.glob("crates/tky-runtime/build.rs", "Compiles tky_rt.c and tky_ctx_switch.S into libtky_rt.a"),
-        impl.glob("specs/**", "Formal FSL 5 and TLA+ runtime specifications"),
+        impl.glob("specs/*.fsl", "Formal FSL 5 runtime fiber and Perceus RC specifications"),
     ]
     code = [
         impl.file("crates/tky-runtime/csrc/tky_rt.h", "Public C11 runtime ABI"),
@@ -183,6 +445,8 @@ impl.Bind(ref.component("tky_runtime")) {
         impl.file("specs/mn_scheduler_wakeup.tla", "TLA+ multi-worker stack safety, no-lost-wakeup, and termination proof"),
         impl.file("crates/tky-runtime/tests/formal_conformance.rs", "FSL testplan replay and real M:N runtime conformance tests"),
         impl.file("crates/tky-runtime/tests/tsan_stress.c", "6-worker ThreadSanitizer stress suite"),
+        impl.file("crates/tky-runtime/tests/collections_cow.rs", "Perceus COW collection isolation runtime tests"),
+        impl.file("crates/tky-runtime/tests/simd_helpers.rs", "Portable SIMD runtime helper parity tests"),
     ]
 }
 
@@ -220,53 +484,21 @@ impl.Bind(ref.invariant("no_lost_wakeup")) {
 impl.Bind(ref.invariant("perceus_rc_safety_and_zero_leak")) {
     verified_by = [
         impl.file("specs/runtime_perceus_rc.fsl", "NoUseAfterFree, ExactRcConservation, UniqueReuseNeverAliases, ZeroLeakWhenAllRootsReleased"),
-        impl.file("crates/tky-runtime/tests/formal_conformance.rs", "228-case FSL Perceus RC conformance replay against libtky_rt.a"),
+        impl.file("crates/tky-runtime/tests/formal_conformance.rs", "FSL Perceus RC conformance replay against libtky_rt.a"),
         impl.file("crates/tky-runtime/tests/tsan_stress.c", "24-fiber concurrent Perceus retain/release/is_unique stress with live_allocations == 0"),
     ]
 }
 
-# ---- Optional Selectively-Linked Native Bridges ----
-
-ael.Interface("tky_optional_bridge_abi") {
-    title = "Optional Native Bridge C/JNI ABI"
-    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Caseyard VMs, and Taffy UI layout/raster/PNG."
-    mechanism = "api"
-    preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
-}
-
-ael.Component("tky_optional_bridges") {
-    title = "Selectively-Linked Optional Native Bridges"
-    statement = "Provides Swift, Kotlin/JNI, SQLite, unkernel-rs, and Taffy UI layout/PNG native static libraries linked only when imported by user programs."
-    implements = [ref.interface("tky_optional_bridge_abi")]
-    preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
-}
-
-ael.Decision("hotspot_jni_pthread_trampoline") {
-    title = "Trampoline JNI calls from M:N fibers onto an OS pthread"
-    statement = "Marshal HotSpot JNI calls originating from mmap-backed Tsukuyomi M:N fiber stacks through an OS pthread while parking the fiber on tky_jni_awaiter_wait."
-    rationale = "HotSpot rejects AttachCurrentThread from mmap-backed fiber stacks; trampolining onto an OS pthread preserves M:N concurrency and zero Perceus leaks."
-    governs = [ref.component("tky_optional_bridges")]
-    rejected_alternatives = {
-        direct_fiber_attach = "Rejected by HotSpot JVM when invoked from mmap-backed stackful fiber stacks."
-    }
-}
-
-ael.Decision("selective_optional_bridge_linking") {
-    title = "Link optional native bridges only when imported"
-    statement = "Keep Swift/Kotlin/SQLite/unkernel-rs/Taffy native libraries outside libtky_rt.a and link them only for programs importing the corresponding stdlib module."
-    rationale = "Guarantees zero unused native symbol leakage in minimal native binaries and pure tsukuyomi.wasm builds."
-    governs = [ref.component("tky_optional_bridges")]
-    rejected_alternatives = {
-        always_link_bridges = "Bloats minimal native executables and leaks unrequested native symbols into non-UI/non-DB/non-Caseyard builds."
-    }
-}
+# ---- Bindings: Optional Native Bridges ----
 
 impl.Bind(ref.component("tky_optional_bridges")) {
     owns = [
-        impl.glob("bridges/**", "Swift 6.3 and Kotlin/JNI C-ABI runtime bridges"),
+        impl.glob("bridges/swift/**", "Swift 6.3 zero-copy IBSL v1 bridge"),
+        impl.glob("bridges/kotlin/**", "Kotlin/JNI DirectByteBuffer bridge and pthread trampoline"),
         impl.glob("crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
         impl.glob("crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Caseyard C-ABI bridge"),
         impl.glob("crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
+        impl.glob("crates/tky-ibex-bridge/**", "Optional expo/ibex CapSec foreign ts staticlib bridge"),
     ]
     verified_by = [
         impl.file("examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh", "Swift 6.3 zero-copy IBSL v1 Slab, async throws, AppKit host, and live_allocations == 0 E2E"),
@@ -274,5 +506,492 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("crates/tky-sqlite-bridge/src/lib.rs", "SQLite bridge unit and memory/file persistence tests"),
         impl.file("crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs VM snapshot/clone/exec/tar/isolation integration tests"),
         impl.file("crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
+    ]
+}
+
+# ---- Bindings: Cranelift Backend ----
+
+impl.Bind(ref.component("tky_cranelift_backend")) {
+    owns = [
+        impl.glob("crates/tky-cranelift-bridge/**", "Standalone Cranelift MIR-JSON to native object emitter"),
+    ]
+    code = [
+        impl.file("crates/tky-cranelift-bridge/include/tky_cranelift_bridge.h", "Cranelift C-ABI header"),
+        impl.file("crates/tky-cranelift-bridge/src/lib.rs", "Cranelift object emission library"),
+        impl.file("crates/tky-cranelift-bridge/src/bin/tky-cranelift-emit.rs", "tky-cranelift-emit CLI binary"),
+        impl.file("compiler/codegen_cranelift/codegen_cranelift.tky", "Self-hosted Cranelift backend driver"),
+        impl.file("compiler/mir/fast_analysis.tky", "Worker/wrapper unboxed fast-path analysis"),
+        impl.file("compiler/mir/pgo.tky", "Fail-closed proof-guided MIR optimizer"),
+        impl.file("compiler/simd_opt/autovec.tky", "Portable 128-bit SIMD auto-vectorizer"),
+    ]
+    verified_by = [
+        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW reuse proof"),
+        impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
+        impl.file("std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("cranelift_pgo_fail_closed")) {
+    verified_by = [
+        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "Fail-closed Perceus and COW preservation model"),
+        impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime parity checks"),
+        impl.file("std/simd/simd_test.tky", "SIMD unit tests"),
+    ]
+}
+
+# ---- Bindings: Wasmtime Host ----
+
+impl.Bind(ref.component("tky_wasmtime_host")) {
+    owns = [
+        impl.glob("crates/tky-wasmtime-bridge/**", "Wasmtime 51 Core/Component host runner and check plugin sandbox"),
+    ]
+    code = [
+        impl.file("crates/tky-wasmtime-bridge/include/tky_wasmtime_bridge.h", "Wasmtime bridge C-ABI header"),
+        impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime Core/Component runner and check plugin sandbox"),
+        impl.file("crates/tky-wasmtime-bridge/src/bin/tky_wasmtime_run.rs", "tky-wasmtime-run CLI binary"),
+        impl.file("compiler/wasm_runner/wasm_runner.tky", "WasmRunner capability interface"),
+        impl.file("compiler/wasm_runner_native/wasm_runner_native.tky", "Native Wasmtime WasmRunner layer"),
+        impl.file("compiler/wasm_runner_host/wasm_runner_host.tky", "Wasm-hosted WasmRunner layer"),
+        impl.file("compiler/check_plugin/wasm_sandbox.tky", "Check plugin Wasm sandbox policy"),
+    ]
+    verified_by = [
+        impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime async interleaving, sandbox allow-list, and Component zero-leak tests"),
+        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix specification"),
+        impl.file("std/wasm/wasm_test.tky", "@wasm stdlib unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
+    verified_by = [
+        impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime sandbox import rejection and zero-leak unit tests"),
+        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm target exclusivity model"),
+        impl.file("std/wasm/wasm_test.tky", "@wasm unit tests"),
+    ]
+}
+
+# ---- Bindings: Compiler Core ----
+
+impl.Bind(ref.component("tky_compiler_core")) {
+    owns = [
+        impl.glob("specs/compiler_and_core/**", "Formal FSL 5 compiler cache, Perceus COW, Wasm matrix, and core stdlib specs"),
+    ]
+    code = [
+        impl.file("compiler/pkg/pkg.tky", "Module/package manifest parser and topological discovery"),
+        impl.file("compiler/syntax/parser.tky", "Offside-rule parser"),
+        impl.file("compiler/types/checker.tky", "Bidirectional Hindley-Milner and row-effect type checker"),
+        impl.file("compiler/types/comptime.tky", "Compile-time folding and @quote/@ui static plan evaluator"),
+        impl.file("compiler/mir/lower.tky", "MIR lowering, Perceus RC insertion, PGO, and SIMD pipeline"),
+        impl.file("compiler/prove/solver.tky", "Fourier-Motzkin linear arithmetic solver for tky prove"),
+        impl.file("compiler/codegen_c/codegen_c.tky", "Warning-clean C11 TKY-ABI code generator"),
+        impl.file("compiler/codegen_wasm/codegen_wasm.tky", "Zero-LLVM direct WebAssembly binary encoder"),
+        impl.file("compiler/wasm_cm/component_enc.tky", "WebAssembly Component Model binary encoder"),
+        impl.file("compiler/wasm_release/wasm_release.tky", "Release Wasm optimization and artifact pipeline"),
+        impl.file("compiler/cache/cache.tky", "Content-hashed incremental build cache"),
+        impl.file("compiler/check_lint/check_lint.tky", "Unified tky check lint pass"),
+        impl.file("compiler/fmt/fmt.tky", "Tsukuyomi formatter"),
+        impl.file("compiler/ide/ide.tky", "Semantic IDE query engine"),
+        impl.file("compiler/tkyi/tkyi.tky", "Package interface inspector (tky info)"),
+        impl.file("compiler/explain/explain.tky", "Diagnostic and attribute explainer"),
+        impl.file("compiler/lsp/server.tky", "Pure-.tky LSP stdio server"),
+        impl.file("compiler/tkyx/runner.tky", "Single-file .tkyx script runner"),
+        impl.file("compiler/fsl_target/codegen.tky", "fsl-testgen target code generator"),
+        impl.file("cmd/tkyx/main.tky", "tkyx CLI entrypoint"),
+        impl.file("tools/fsl_testgen_target_tky/main.tky", "fsl-testgen-target-tky CLI entrypoint"),
+    ]
+    verified_by = [
+        impl.file("specs/compiler_and_core/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
+        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
+        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm 3-target matrix proof"),
+        impl.file("specs/compiler_and_core/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
+        impl.file("specs/compiler_and_core/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution and Editor order proof"),
+        impl.file("specs/compiler_and_core/std_collections_cow.fsl", "FSL 5 immutable collections COW isolation proof"),
+        impl.file("specs/compiler_and_core/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
+        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Compiler cache, Perceus, and Wasm matrix conformance tests"),
+        impl.file("examples/formal_compiler_core_proof/std_collections_schema_test.tky", "Collections COW and schema nullability conformance tests"),
+        impl.file("examples/formal_compiler_core_proof/std_runtime_core_test.tky", "Cache, pool, pubsub, and CLI precedence conformance tests"),
+        impl.file("std/cache/cache_test.tky", "@cache unit tests"),
+        impl.file("std/pool/pool_test.tky", "@pool unit tests"),
+        impl.file("std/pubsub/pubsub_test.tky", "@pubsub unit tests"),
+        impl.file("std/cli/cli_test.tky", "@cli unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
+    verified_by = [
+        impl.file("specs/compiler_and_core/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
+        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Build cache invalidation conformance tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("perceus_mir_cow_balance")) {
+    verified_by = [
+        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
+        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Perceus MIR COW conformance tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("wasm_three_target_exclusivity")) {
+    verified_by = [
+        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix proof"),
+        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Wasm matrix exclusivity conformance tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_core_collections_schema_cli_contracts")) {
+    verified_by = [
+        impl.file("specs/compiler_and_core/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
+        impl.file("specs/compiler_and_core/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution lattice proof"),
+        impl.file("specs/compiler_and_core/std_collections_cow.fsl", "FSL 5 collections COW proof"),
+        impl.file("specs/compiler_and_core/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
+        impl.file("examples/formal_compiler_core_proof/std_collections_schema_test.tky", "Collections and schema conformance tests"),
+        impl.file("examples/formal_compiler_core_proof/std_runtime_core_test.tky", "Cache, pool, pubsub, and CLI conformance tests"),
+    ]
+}
+
+# ---- Bindings: Foreign Go ----
+
+impl.Bind(ref.component("tky_foreign_go")) {
+    owns = [
+        impl.glob("bridges/go/**", "Go C-ABI bridge and tkygo runtime package"),
+        impl.glob("specs/foreign_go/**", "Formal FSL 5 foreign go cgo ownership and c-archive spec"),
+    ]
+    code = [
+        impl.file("bridges/go/include/tky_go_bridge.h", "Go C-ABI bridge header"),
+        impl.file("bridges/go/csrc/tky_go_bridge.c", "Go C-ABI bridge implementation"),
+        impl.file("bridges/go/tkygo/tkygo.go", "Go helper runtime package"),
+        impl.file("compiler/foreign_go/planner.tky", "Unified Go c-archive build planner"),
+        impl.file("compiler/foreign_go/reverse_emit.tky", "Reverse --emit-go wrapper emitter"),
+        impl.file("std/go_bridge/go_bridge.tky", "@go_bridge stdlib module"),
+    ]
+    verified_by = [
+        impl.file("specs/foreign_go/foreign_go_cgo_ownership.fsl", "FSL 5 foreign Go cgo ownership proof"),
+        impl.file("examples/foreign_go_demo/conformance/foreign_go_cgo_ownership_conformance.tky", "Foreign Go conformance replay"),
+    ]
+}
+
+impl.Bind(ref.invariant("foreign_go_cgo_ownership")) {
+    verified_by = [
+        impl.file("specs/foreign_go/foreign_go_cgo_ownership.fsl", "FSL 5 foreign Go cgo ownership proof"),
+        impl.file("examples/foreign_go_demo/conformance/foreign_go_cgo_ownership_conformance.tky", "Foreign Go conformance replay"),
+    ]
+}
+
+# ---- Bindings: Domain Stdlib ----
+
+impl.Bind(ref.component("std_domain_runtime")) {
+    owns = [
+        impl.glob("specs/std_domain/**", "Formal FSL 5 domain specs for Caseyard, Resilience, SQL tx, Stream, and UI Signal"),
+        impl.glob("std/caseyard_guest_driver/**", "Caseyard Linux guest syscall C driver"),
+    ]
+    code = [
+        impl.file("std/caseyard_guest_driver/guest_sys.c", "Caseyard Linux guest syscall C implementation"),
+        impl.file("std/caseyard/caseyard.tky", "@caseyard VM capability API"),
+        impl.file("std/resilience/resilience.tky", "@resilience circuit breaker and rate limiter"),
+        impl.file("std/sql/sql.tky", "@sql transaction and query interface"),
+        impl.file("std/stream/stream.tky", "@stream pull-based backpressure stream"),
+        impl.file("std/ui/view.tky", "@ui static compile-time view entrypoints"),
+        impl.file("compiler/ui_plan/ui_plan.tky", "Static Signal TemplatePlan analyzer"),
+    ]
+    verified_by = [
+        impl.file("specs/std_domain/std_caseyard_vm.fsl", "FSL 5 Caseyard VM lifecycle proof"),
+        impl.file("specs/std_domain/std_resilience.fsl", "FSL 5 Resilience permit conservation proof"),
+        impl.file("specs/std_domain/std_sql_tx.fsl", "FSL 5 SQL nested SAVEPOINT atomicity proof"),
+        impl.file("specs/std_domain/std_stream_backpressure.fsl", "FSL 5 Stream backpressure proof"),
+        impl.file("specs/std_domain/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
+        impl.file("examples/formal_domain_proof/caseyard_ui_test.tky", "Caseyard and UI conformance tests"),
+        impl.file("examples/formal_domain_proof/sql_ai_test.tky", "SQL and AI conformance tests"),
+        impl.file("examples/formal_domain_proof/stream_resilience_test.tky", "Stream and Resilience conformance tests"),
+        impl.file("std/caseyard/caseyard_test.tky", "@caseyard unit tests"),
+        impl.file("std/resilience/resilience_test.tky", "@resilience unit tests"),
+        impl.file("std/stream/stream_test.tky", "@stream unit tests"),
+        impl.file("std/ui/ui_test.tky", "@ui unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_domain_safety_contracts")) {
+    verified_by = [
+        impl.file("specs/std_domain/std_caseyard_vm.fsl", "FSL 5 Caseyard VM proof"),
+        impl.file("specs/std_domain/std_resilience.fsl", "FSL 5 Resilience proof"),
+        impl.file("specs/std_domain/std_sql_tx.fsl", "FSL 5 SQL tx proof"),
+        impl.file("specs/std_domain/std_stream_backpressure.fsl", "FSL 5 Stream proof"),
+        impl.file("specs/std_domain/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
+        impl.file("examples/formal_domain_proof/caseyard_ui_test.tky", "Caseyard and UI conformance tests"),
+        impl.file("examples/formal_domain_proof/sql_ai_test.tky", "SQL and AI conformance tests"),
+        impl.file("examples/formal_domain_proof/stream_resilience_test.tky", "Stream and Resilience conformance tests"),
+    ]
+}
+
+# ---- Bindings: Quote, SQL, and db_cli ----
+
+impl.Bind(ref.component("std_quote_sql_db")) {
+    owns = [
+        impl.glob("specs/std_quote_sql_db/**", "Formal FSL 5 specs for @quote capture purity, Acadia @sql RLS/join, and Atlas db_cli migrations"),
+    ]
+    code = [
+        impl.file("std/quote/quote.tky", "Typed static-skeleton @quote expression library"),
+        impl.file("std/sql/sql.tky", "Acadia-style @sql query and RLS API"),
+        impl.file("compiler/db_cli/migrate.tky", "Atlas-style migration checksum and lint engine"),
+        impl.file("compiler/db_cli/diff.tky", "Schema diff planner"),
+        impl.file("compiler/mir/quote_lower.tky", "MIR lowering for @quote expressions"),
+    ]
+    verified_by = [
+        impl.file("specs/std_quote_sql_db/db_migrate_checksum_lint.fsl", "FSL 5 migration checksum and lint proof"),
+        impl.file("specs/std_quote_sql_db/quote_capture_purity.fsl", "FSL 5 @quote capture purity proof"),
+        impl.file("specs/std_quote_sql_db/sql_query_rls_join.fsl", "FSL 5 @sql RLS and join proof"),
+        impl.file("examples/std_quote_sql_db_proof/pbt_oracle_test.tky", "Quote, SQL, and db_cli PBT/oracle tests"),
+        impl.file("std/quote/quote_test.tky", "@quote unit tests"),
+        impl.file("std/sql/schema_query_test.tky", "@sql schema query tests"),
+        impl.file("std/sql/sql_test.tky", "@sql unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("quote_sql_db_integrity")) {
+    verified_by = [
+        impl.file("specs/std_quote_sql_db/db_migrate_checksum_lint.fsl", "FSL 5 migration checksum and lint proof"),
+        impl.file("specs/std_quote_sql_db/quote_capture_purity.fsl", "FSL 5 @quote capture purity proof"),
+        impl.file("specs/std_quote_sql_db/sql_query_rls_join.fsl", "FSL 5 @sql RLS and join proof"),
+        impl.file("examples/std_quote_sql_db_proof/pbt_oracle_test.tky", "Quote, SQL, and db_cli PBT/oracle tests"),
+    ]
+}
+
+# ---- Bindings: Cloudflare & workerd ----
+
+impl.Bind(ref.component("std_cloudflare_workerd")) {
+    owns = [
+        impl.glob("specs/std_cloudflare/**", "Formal FSL 5 specs for per-request env isolation, hybrid resource resolution, and workerd lifecycle"),
+    ]
+    code = [
+        impl.file("std/cloudflare/env.tky", "Per-request Cloudflare env injection"),
+        impl.file("std/cloudflare/bindings.tky", "Cloudflare binding descriptors"),
+        impl.file("std/cloudflare/workerd_runtime.tky", "Multi-cluster workerd runtime coordinator"),
+        impl.file("compiler/cf_deploy/deploy_plan.tky", "Declarative Cloudflare deploy planner"),
+        impl.file("compiler/cf_deploy/workerd_orchestrator.tky", "Local workerd cluster orchestrator"),
+    ]
+    verified_by = [
+        impl.file("specs/std_cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
+        impl.file("specs/std_cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
+        impl.file("specs/std_cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
+        impl.file("examples/std_cloudflare_proof/e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
+        impl.file("std/cloudflare/cloudflare_test.tky", "@cloudflare unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("cloudflare_per_request_env_isolation")) {
+    verified_by = [
+        impl.file("specs/std_cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
+        impl.file("specs/std_cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
+        impl.file("specs/std_cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
+        impl.file("examples/std_cloudflare_proof/e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
+    ]
+}
+
+# ---- Bindings: JSON-RPC, LSP, and VS Code ----
+
+impl.Bind(ref.component("std_lsp_vscode")) {
+    owns = [
+        impl.glob("specs/std_lsp_vscode/**", "Formal FSL 5 specs for JSON-RPC framing, LSP lifecycle, and VS Code Scope disposal"),
+        impl.glob("std/vscode/**", "VS Code Effect v4 host bridge JS module"),
+    ]
+    code = [
+        impl.file("std/vscode/host_bridge.mjs", "VS Code Effect v4 Scope host bridge"),
+        impl.file("std/jsonrpc/framing.tky", "Content-Length JSON-RPC framing"),
+        impl.file("std/lsp/protocol.tky", "LSP protocol types and lifecycle"),
+        impl.file("std/vscode/scope.tky", "VS Code disposable Scope manager"),
+    ]
+    verified_by = [
+        impl.file("specs/std_lsp_vscode/std_jsonrpc_framing.fsl", "FSL 5 JSON-RPC framing proof"),
+        impl.file("specs/std_lsp_vscode/std_lsp_lifecycle.fsl", "FSL 5 LSP lifecycle proof"),
+        impl.file("specs/std_lsp_vscode/std_vscode_scope_disposal.fsl", "FSL 5 VS Code Scope disposal proof"),
+        impl.file("examples/std_lsp_vscode_proof/std_lsp_vscode_proof_test.tky", "JSON-RPC, LSP, and VS Code conformance tests"),
+        impl.file("std/jsonrpc/jsonrpc_test.tky", "@jsonrpc unit tests"),
+        impl.file("std/lsp/lsp_test.tky", "@lsp unit tests"),
+        impl.file("std/vscode/vscode_test.tky", "@vscode unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("lsp_vscode_scope_and_framing")) {
+    verified_by = [
+        impl.file("specs/std_lsp_vscode/std_jsonrpc_framing.fsl", "FSL 5 JSON-RPC framing proof"),
+        impl.file("specs/std_lsp_vscode/std_lsp_lifecycle.fsl", "FSL 5 LSP lifecycle proof"),
+        impl.file("specs/std_lsp_vscode/std_vscode_scope_disposal.fsl", "FSL 5 VS Code Scope disposal proof"),
+        impl.file("examples/std_lsp_vscode_proof/std_lsp_vscode_proof_test.tky", "JSON-RPC, LSP, and VS Code conformance tests"),
+    ]
+}
+
+# ---- Bindings: P1 Foundations ----
+
+impl.Bind(ref.component("std_p1_foundations")) {
+    owns = [
+        impl.glob("specs/std_p1a/**", "Formal FSL 5 specs for CSV/TOML, Encoding, linear NFA Regex, and URL"),
+        impl.glob("specs/std_p1b/**", "Formal FSL 5 specs for Binary bounds, Compress framing, and Crypto Ed25519/MAC"),
+        impl.glob("specs/std_p1c_formats/**", "Formal FSL 5 specs for Markdown, MIME, XML, and YAML"),
+        impl.glob("specs/std_p1d_net_id_text/**", "Formal FSL 5 specs for Glob, IP/CIDR, SemVer, Unicode, UUID, and Varint"),
+    ]
+    verified_by = [
+        impl.file("specs/std_p1a/std_csv_toml_parser.fsl", "FSL 5 CSV and TOML parser proof"),
+        impl.file("specs/std_p1a/std_encoding_roundtrip.fsl", "FSL 5 encoding round-trip proof"),
+        impl.file("specs/std_p1a/std_regex_linear_nfa.fsl", "FSL 5 linear NFA regex proof"),
+        impl.file("specs/std_p1a/std_url_normalization.fsl", "FSL 5 URL normalization proof"),
+        impl.file("specs/std_p1b/std_binary_bounds.fsl", "FSL 5 binary decoder bounds proof"),
+        impl.file("specs/std_p1b/std_compress_frame_integrity.fsl", "FSL 5 compression frame integrity proof"),
+        impl.file("specs/std_p1b/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
+        impl.file("specs/std_p1c_formats/std_markdown_stream.fsl", "FSL 5 Markdown stream proof"),
+        impl.file("specs/std_p1c_formats/std_mime_multipart.fsl", "FSL 5 MIME multipart proof"),
+        impl.file("specs/std_p1c_formats/std_xml_stack.fsl", "FSL 5 XML stack proof"),
+        impl.file("specs/std_p1c_formats/std_yaml_anchors.fsl", "FSL 5 YAML anchor proof"),
+        impl.file("specs/std_p1d_net_id_text/std_glob_sandbox.fsl", "FSL 5 glob sandbox proof"),
+        impl.file("specs/std_p1d_net_id_text/std_ip_cidr.fsl", "FSL 5 IP/CIDR proof"),
+        impl.file("specs/std_p1d_net_id_text/std_semver_order.fsl", "FSL 5 SemVer order proof"),
+        impl.file("specs/std_p1d_net_id_text/std_unicode_grapheme.fsl", "FSL 5 Unicode grapheme proof"),
+        impl.file("specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl", "FSL 5 UUID v1-v8 proof"),
+        impl.file("specs/std_p1d_net_id_text/std_varint_codec.fsl", "FSL 5 varint codec proof"),
+        impl.file("examples/std_p1a_formal_proof/conformance_test.tky", "P1-A conformance tests"),
+        impl.file("examples/std_p1b_formal_proof/conformance_test.tky", "P1-B conformance tests"),
+        impl.file("examples/std_p1c_formats_proof/markdown_mime_test.tky", "P1-C Markdown/MIME conformance tests"),
+        impl.file("examples/std_p1c_formats_proof/yaml_xml_test.tky", "P1-C YAML/XML conformance tests"),
+        impl.file("examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
+        impl.file("examples/std_p1d_net_id_text_proof/uuid_unicode_varint_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
+        impl.file("std/csv/csv_test.tky", "@csv unit tests"),
+        impl.file("std/toml/toml_test.tky", "@toml unit tests"),
+        impl.file("std/encoding/encoding_test.tky", "@encoding unit tests"),
+        impl.file("std/regex/regex_test.tky", "@regex unit tests"),
+        impl.file("std/url/url_test.tky", "@url unit tests"),
+        impl.file("std/binary/binary_test.tky", "@binary unit tests"),
+        impl.file("std/compress/compress_test.tky", "@compress unit tests"),
+        impl.file("std/crypto/crypto_test.tky", "@crypto unit tests"),
+        impl.file("std/uuid/uuid_test.tky", "@uuid unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_p1a_p1b_parsing_and_crypto_safety")) {
+    verified_by = [
+        impl.file("specs/std_p1a/std_csv_toml_parser.fsl", "FSL 5 CSV and TOML parser proof"),
+        impl.file("specs/std_p1a/std_encoding_roundtrip.fsl", "FSL 5 encoding round-trip proof"),
+        impl.file("specs/std_p1a/std_regex_linear_nfa.fsl", "FSL 5 linear NFA regex proof"),
+        impl.file("specs/std_p1a/std_url_normalization.fsl", "FSL 5 URL normalization proof"),
+        impl.file("specs/std_p1b/std_binary_bounds.fsl", "FSL 5 binary decoder bounds proof"),
+        impl.file("specs/std_p1b/std_compress_frame_integrity.fsl", "FSL 5 compression frame integrity proof"),
+        impl.file("specs/std_p1b/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
+        impl.file("examples/std_p1a_formal_proof/conformance_test.tky", "P1-A conformance tests"),
+        impl.file("examples/std_p1b_formal_proof/conformance_test.tky", "P1-B conformance tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_p1c_p1d_formats_and_sandbox_safety")) {
+    verified_by = [
+        impl.file("specs/std_p1c_formats/std_markdown_stream.fsl", "FSL 5 Markdown stream proof"),
+        impl.file("specs/std_p1c_formats/std_mime_multipart.fsl", "FSL 5 MIME multipart proof"),
+        impl.file("specs/std_p1c_formats/std_xml_stack.fsl", "FSL 5 XML stack proof"),
+        impl.file("specs/std_p1c_formats/std_yaml_anchors.fsl", "FSL 5 YAML anchor proof"),
+        impl.file("specs/std_p1d_net_id_text/std_glob_sandbox.fsl", "FSL 5 glob sandbox proof"),
+        impl.file("specs/std_p1d_net_id_text/std_ip_cidr.fsl", "FSL 5 IP/CIDR proof"),
+        impl.file("specs/std_p1d_net_id_text/std_semver_order.fsl", "FSL 5 SemVer order proof"),
+        impl.file("specs/std_p1d_net_id_text/std_unicode_grapheme.fsl", "FSL 5 Unicode grapheme proof"),
+        impl.file("specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl", "FSL 5 UUID v1-v8 proof"),
+        impl.file("specs/std_p1d_net_id_text/std_varint_codec.fsl", "FSL 5 varint codec proof"),
+        impl.file("examples/std_p1c_formats_proof/markdown_mime_test.tky", "P1-C Markdown/MIME conformance tests"),
+        impl.file("examples/std_p1c_formats_proof/yaml_xml_test.tky", "P1-C YAML/XML conformance tests"),
+        impl.file("examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
+        impl.file("examples/std_p1d_net_id_text_proof/uuid_unicode_varint_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
+    ]
+}
+
+# ---- Bindings: P2 Services ----
+
+impl.Bind(ref.component("std_p2_services")) {
+    owns = [
+        impl.glob("specs/std_p2a_obs_service/**", "Formal FSL 5 specs for HTTP router, metrics, OTEL spans, and RPC streams"),
+        impl.glob("specs/std_p2b_num_graph_parser_i18n/**", "Formal FSL 5 specs for graph, i18n, decimal/rational math, and chunk parser"),
+        impl.glob("specs/std_p2c_cred_core/**", "Formal FSL 5 specs for JWT verification, cron monotonicity, semaphores, and weighted cache"),
+    ]
+    verified_by = [
+        impl.file("specs/std_p2a_obs_service/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
+        impl.file("specs/std_p2a_obs_service/std_metrics_registry.fsl", "FSL 5 metrics registry proof"),
+        impl.file("specs/std_p2a_obs_service/std_otel_span_scope.fsl", "FSL 5 OTEL span Scope proof"),
+        impl.file("specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl", "FSL 5 RPC protocol stream proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl", "FSL 5 graph topo/RBT proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl", "FSL 5 i18n BCP47 plural proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl", "FSL 5 decimal/rational math proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl", "FSL 5 chunk parser attempt proof"),
+        impl.file("specs/std_p2c_cred_core/cred_jwt_verification.fsl", "FSL 5 JWT verification proof"),
+        impl.file("specs/std_p2c_cred_core/cron_schedule_monotonicity.fsl", "FSL 5 cron schedule monotonicity proof"),
+        impl.file("specs/std_p2c_cred_core/resilience_schedule_semaphore.fsl", "FSL 5 resilience semaphore proof"),
+        impl.file("specs/std_p2c_cred_core/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
+        impl.file("examples/std_p2a_obs_service_proof/pbt_oracle_test.tky", "P2-A PBT/oracle tests"),
+        impl.file("examples/std_p2b_num_graph_parser_i18n_proof/pbt_oracle_test.tky", "P2-B PBT/oracle tests"),
+        impl.file("examples/std_p2c_cred_core_proof/integration_test.tky", "P2-C integration tests"),
+        impl.file("examples/std_p2c_cred_core_proof/pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
+        impl.file("std/http_server/http_server_test.tky", "@http_server unit tests"),
+        impl.file("std/metrics/metrics_test.tky", "@metrics unit tests"),
+        impl.file("std/otel/otel_test.tky", "@otel unit tests"),
+        impl.file("std/rpc/rpc_test.tky", "@rpc unit tests"),
+        impl.file("std/graph/graph_test.tky", "@graph unit tests"),
+        impl.file("std/i18n/i18n_test.tky", "@i18n unit tests"),
+        impl.file("std/num/num_test.tky", "@num unit tests"),
+        impl.file("std/parser/parser_test.tky", "@parser unit tests"),
+        impl.file("std/cred/cred_test.tky", "@cred unit tests"),
+        impl.file("std/datetime/datetime_test.tky", "@datetime unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_p2a_p2b_service_and_algorithm_contracts")) {
+    verified_by = [
+        impl.file("specs/std_p2a_obs_service/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
+        impl.file("specs/std_p2a_obs_service/std_metrics_registry.fsl", "FSL 5 metrics registry proof"),
+        impl.file("specs/std_p2a_obs_service/std_otel_span_scope.fsl", "FSL 5 OTEL span Scope proof"),
+        impl.file("specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl", "FSL 5 RPC protocol stream proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl", "FSL 5 graph topo/RBT proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl", "FSL 5 i18n BCP47 plural proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl", "FSL 5 decimal/rational math proof"),
+        impl.file("specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl", "FSL 5 chunk parser attempt proof"),
+        impl.file("examples/std_p2a_obs_service_proof/pbt_oracle_test.tky", "P2-A PBT/oracle tests"),
+        impl.file("examples/std_p2b_num_graph_parser_i18n_proof/pbt_oracle_test.tky", "P2-B PBT/oracle tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_p2c_cred_and_core_security")) {
+    verified_by = [
+        impl.file("specs/std_p2c_cred_core/cred_jwt_verification.fsl", "FSL 5 JWT verification proof"),
+        impl.file("specs/std_p2c_cred_core/cron_schedule_monotonicity.fsl", "FSL 5 cron schedule monotonicity proof"),
+        impl.file("specs/std_p2c_cred_core/resilience_schedule_semaphore.fsl", "FSL 5 resilience semaphore proof"),
+        impl.file("specs/std_p2c_cred_core/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
+        impl.file("examples/std_p2c_cred_core_proof/integration_test.tky", "P2-C integration tests"),
+        impl.file("examples/std_p2c_cred_core_proof/pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
+    ]
+}
+
+# ---- Bindings: P3 Archives & Protocols ----
+
+impl.Bind(ref.component("std_p3_protocols_and_archives")) {
+    owns = [
+        impl.glob("specs/std_p3a_math_ds_archive/**", "Formal FSL 5 specs for TAR/ZIP archives, Deque, and Heap"),
+        impl.glob("specs/std_p3b_dns_proto_mcp/**", "Formal FSL 5 specs for DNS pointer guards, Protobuf wire, and MCP lifecycle"),
+    ]
+    verified_by = [
+        impl.file("specs/std_p3a_math_ds_archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
+        impl.file("specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
+        impl.file("specs/std_p3a_math_ds_archive/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
+        impl.file("specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
+        impl.file("specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
+        impl.file("specs/std_p3b_dns_proto_mcp/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
+        impl.file("examples/std_p3a_math_ds_archive_proof/pbt_oracle_wbtest.tky", "P3-A PBT/oracle tests"),
+        impl.file("examples/std_p3b_dns_proto_mcp_proof/pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
+        impl.file("std/heap/heap_test.tky", "@heap unit tests"),
+        impl.file("std/dns/dns_test.tky", "@dns unit tests"),
+        impl.file("std/mcp/mcp_test.tky", "@mcp unit tests"),
+        impl.file("std/proto/proto_test.tky", "@proto unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_p3_archive_dns_proto_mcp_safety")) {
+    verified_by = [
+        impl.file("specs/std_p3a_math_ds_archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
+        impl.file("specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
+        impl.file("specs/std_p3a_math_ds_archive/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
+        impl.file("specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
+        impl.file("specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
+        impl.file("specs/std_p3b_dns_proto_mcp/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
+        impl.file("examples/std_p3a_math_ds_archive_proof/pbt_oracle_wbtest.tky", "P3-A PBT/oracle tests"),
+        impl.file("examples/std_p3b_dns_proto_mcp_proof/pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
     ]
 }
