@@ -41,7 +41,14 @@ typedef enum {
     TKY_OBJ_DEFERRED  = 15,
     TKY_OBJ_QUEUE     = 16,
     TKY_OBJ_SEMAPHORE = 17,
-    TKY_OBJ_SCHEDULE  = 18
+    TKY_OBJ_SCHEDULE  = 18,
+    TKY_OBJ_ARRAY     = 19,
+    TKY_OBJ_IMAP      = 20,
+    TKY_OBJ_SET       = 21,
+    TKY_OBJ_MUT_ARRAY = 22,
+    TKY_OBJ_MUT_MAP   = 23,
+    TKY_OBJ_MUT_SET   = 24,
+    TKY_OBJ_MUT_BUF   = 25
 } TkyObjKind;
 
 #define TKY_BUILTIN_IO_ERROR_TAG 900002U
@@ -156,6 +163,7 @@ static inline bool tky_is_unique(TkyVal v) {
 }
 
 int64_t tky_live_allocations(void);
+int64_t tky_cow_reuses(void);
 
 /* ---- Safepoint & Cooperative Yield ---- */
 
@@ -208,7 +216,7 @@ void tky_vec_set(TkyVal vec, int64_t idx, TkyVal val);
 int64_t tky_vec_len(TkyVal vec);
 TkyVal tky_vec_to_list(TkyVal vec);
 
-/* Map (string-keyed map with Perceus RC) */
+/* Map (legacy string-keyed mutable map with Perceus RC) */
 TkyVal tky_map_new(void);
 void tky_map_set(TkyVal map, TkyVal key, TkyVal val);
 TkyVal tky_map_get_or(TkyVal map, TkyVal key, TkyVal def_val);
@@ -216,11 +224,104 @@ bool tky_map_has(TkyVal map, TkyVal key);
 void tky_map_remove(TkyVal map, TkyVal key);
 TkyVal tky_map_keys(TkyVal map);
 
+/* Immutable Array (Perceus rc == 1 COW in-place reuse) */
+TkyVal tky_array_empty(void);
+TkyVal tky_array_from_list(TkyVal list);
+TkyVal tky_array_to_list(TkyVal arr);
+int64_t tky_array_len(TkyVal arr);
+TkyVal tky_array_get(TkyVal arr, int64_t idx);
+TkyVal tky_array_get_opt(TkyVal arr, int64_t idx);
+TkyVal tky_array_push(TkyVal arr, TkyVal val);
+TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val);
+TkyVal tky_array_slice(TkyVal arr, int64_t start, int64_t end);
+TkyVal tky_array_concat(TkyVal a, TkyVal b);
+TkyStatus tky_array_map(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out);
+TkyStatus tky_array_fold(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal init, TkyVal arr, TkyOutcome* out);
+TkyStatus tky_array_filter(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out);
+
+/* Immutable Map k v (Perceus rc == 1 COW in-place reuse, structural keys) */
+TkyVal tky_imap_empty(void);
+int64_t tky_imap_len(TkyVal map);
+bool tky_imap_has(TkyVal map, TkyVal key);
+TkyVal tky_imap_get_opt(TkyVal map, TkyVal key);
+TkyVal tky_imap_get_or(TkyVal map, TkyVal key, TkyVal def_val);
+TkyVal tky_imap_set(TkyVal map, TkyVal key, TkyVal val);
+TkyVal tky_imap_remove(TkyVal map, TkyVal key);
+TkyVal tky_imap_keys(TkyVal map);
+TkyVal tky_imap_values(TkyVal map);
+TkyVal tky_imap_entries(TkyVal map);
+TkyVal tky_imap_from_list(TkyVal list);
+TkyVal tky_imap_to_list(TkyVal map);
+
+/* Immutable Set a (Perceus rc == 1 COW in-place reuse, structural elements) */
+TkyVal tky_set_empty(void);
+int64_t tky_set_len(TkyVal set);
+bool tky_set_has(TkyVal set, TkyVal elem);
+TkyVal tky_set_add(TkyVal set, TkyVal elem);
+TkyVal tky_set_remove(TkyVal set, TkyVal elem);
+TkyVal tky_set_union(TkyVal a, TkyVal b);
+TkyVal tky_set_diff(TkyVal a, TkyVal b);
+TkyVal tky_set_from_list(TkyVal list);
+TkyVal tky_set_to_list(TkyVal set);
+TkyVal tky_set_to_array(TkyVal set);
+
+/* MutableArray a */
+TkyVal tky_mut_array_new(void);
+TkyVal tky_mut_array_with_capacity(int64_t cap);
+int64_t tky_mut_array_len(TkyVal arr);
+TkyVal tky_mut_array_get(TkyVal arr, int64_t idx);
+void tky_mut_array_set(TkyVal arr, int64_t idx, TkyVal val);
+void tky_mut_array_push(TkyVal arr, TkyVal val);
+TkyVal tky_mut_array_pop(TkyVal arr);
+void tky_mut_array_clear(TkyVal arr);
+TkyVal tky_mut_array_to_array(TkyVal arr);
+TkyVal tky_mut_array_from_array(TkyVal arr);
+TkyVal tky_mut_array_to_list(TkyVal arr);
+TkyVal tky_mut_array_from_list(TkyVal list);
+
+/* MutableMap k v */
+TkyVal tky_mut_map_new(void);
+int64_t tky_mut_map_len(TkyVal map);
+bool tky_mut_map_has(TkyVal map, TkyVal key);
+TkyVal tky_mut_map_get_opt(TkyVal map, TkyVal key);
+TkyVal tky_mut_map_get_or(TkyVal map, TkyVal key, TkyVal def_val);
+void tky_mut_map_set(TkyVal map, TkyVal key, TkyVal val);
+void tky_mut_map_remove(TkyVal map, TkyVal key);
+void tky_mut_map_clear(TkyVal map);
+TkyVal tky_mut_map_keys(TkyVal map);
+TkyVal tky_mut_map_values(TkyVal map);
+TkyVal tky_mut_map_to_map(TkyVal map);
+TkyVal tky_mut_map_from_map(TkyVal map);
+
+/* MutableSet a */
+TkyVal tky_mut_set_new(void);
+int64_t tky_mut_set_len(TkyVal set);
+bool tky_mut_set_has(TkyVal set, TkyVal elem);
+void tky_mut_set_add(TkyVal set, TkyVal elem);
+void tky_mut_set_remove(TkyVal set, TkyVal elem);
+void tky_mut_set_clear(TkyVal set);
+TkyVal tky_mut_set_to_set(TkyVal set);
+TkyVal tky_mut_set_from_set(TkyVal set);
+TkyVal tky_mut_set_to_list(TkyVal set);
+
+/* MutableBuffer */
+TkyVal tky_mut_buf_new(void);
+TkyVal tky_mut_buf_with_capacity(int64_t cap);
+int64_t tky_mut_buf_len(TkyVal buf);
+int64_t tky_mut_buf_byte_at(TkyVal buf, int64_t idx);
+void tky_mut_buf_push_byte(TkyVal buf, int64_t b);
+void tky_mut_buf_push_str(TkyVal buf, TkyVal s);
+TkyVal tky_mut_buf_slice(TkyVal buf, int64_t start, int64_t end);
+void tky_mut_buf_clear(TkyVal buf);
+TkyVal tky_mut_buf_to_string(TkyVal buf);
+TkyVal tky_mut_buf_from_string(TkyVal s);
+
 /* Fs, Env, Proc */
 void tky_set_args(int argc, char** argv);
 TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out);
 TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out);
 TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out);
+TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out);
 TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out);
 bool tky_fs_is_dir(TkyVal path);
 bool tky_fs_exists(TkyVal path);
@@ -405,6 +506,86 @@ void tky_cl_map_keys(TkyVal* dst, const TkyVal* map);
 TkyStatus tky_cl_fs_read_file(const TkyVal* path, TkyOutcome* out);
 TkyStatus tky_cl_fs_write_file(const TkyVal* path, const TkyVal* content, TkyOutcome* out);
 TkyStatus tky_cl_fs_write_buf(const TkyVal* path, const TkyVal* buf, TkyOutcome* out);
+TkyStatus tky_cl_fs_write_buffer(const TkyVal* path, const TkyVal* buf, TkyOutcome* out);
+int64_t tky_cl_cow_reuses(void);
+void tky_cl_array_empty(TkyVal* dst);
+void tky_cl_array_from_list(TkyVal* dst, const TkyVal* list);
+void tky_cl_array_to_list(TkyVal* dst, const TkyVal* arr);
+int64_t tky_cl_array_len(const TkyVal* arr);
+void tky_cl_array_get(TkyVal* dst, const TkyVal* arr, int64_t idx);
+void tky_cl_array_get_opt(TkyVal* dst, const TkyVal* arr, int64_t idx);
+void tky_cl_array_push(TkyVal* dst, const TkyVal* arr, const TkyVal* val);
+void tky_cl_array_set(TkyVal* dst, const TkyVal* arr, int64_t idx, const TkyVal* val);
+void tky_cl_array_slice(TkyVal* dst, const TkyVal* arr, int64_t start, int64_t end);
+void tky_cl_array_concat(TkyVal* dst, const TkyVal* a, const TkyVal* b);
+TkyStatus tky_cl_array_map(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out);
+TkyStatus tky_cl_array_fold(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* init, const TkyVal* arr, TkyOutcome* out);
+TkyStatus tky_cl_array_filter(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out);
+void tky_cl_imap_empty(TkyVal* dst);
+int64_t tky_cl_imap_len(const TkyVal* map);
+uint8_t tky_cl_imap_has(const TkyVal* map, const TkyVal* key);
+void tky_cl_imap_get_opt(TkyVal* dst, const TkyVal* map, const TkyVal* key);
+void tky_cl_imap_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val);
+void tky_cl_imap_set(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* val);
+void tky_cl_imap_remove(TkyVal* dst, const TkyVal* map, const TkyVal* key);
+void tky_cl_imap_keys(TkyVal* dst, const TkyVal* map);
+void tky_cl_imap_values(TkyVal* dst, const TkyVal* map);
+void tky_cl_imap_entries(TkyVal* dst, const TkyVal* map);
+void tky_cl_imap_from_list(TkyVal* dst, const TkyVal* list);
+void tky_cl_imap_to_list(TkyVal* dst, const TkyVal* map);
+void tky_cl_set_empty(TkyVal* dst);
+int64_t tky_cl_set_len(const TkyVal* set);
+uint8_t tky_cl_set_has(const TkyVal* set, const TkyVal* elem);
+void tky_cl_set_add(TkyVal* dst, const TkyVal* set, const TkyVal* elem);
+void tky_cl_set_remove(TkyVal* dst, const TkyVal* set, const TkyVal* elem);
+void tky_cl_set_union(TkyVal* dst, const TkyVal* a, const TkyVal* b);
+void tky_cl_set_diff(TkyVal* dst, const TkyVal* a, const TkyVal* b);
+void tky_cl_set_from_list(TkyVal* dst, const TkyVal* list);
+void tky_cl_set_to_list(TkyVal* dst, const TkyVal* set);
+void tky_cl_set_to_array(TkyVal* dst, const TkyVal* set);
+void tky_cl_mut_array_new(TkyVal* dst);
+void tky_cl_mut_array_with_capacity(TkyVal* dst, int64_t cap);
+int64_t tky_cl_mut_array_len(const TkyVal* arr);
+void tky_cl_mut_array_get(TkyVal* dst, const TkyVal* arr, int64_t idx);
+void tky_cl_mut_array_set(const TkyVal* arr, int64_t idx, const TkyVal* val);
+void tky_cl_mut_array_push(const TkyVal* arr, const TkyVal* val);
+void tky_cl_mut_array_pop(TkyVal* dst, const TkyVal* arr);
+void tky_cl_mut_array_clear(const TkyVal* arr);
+void tky_cl_mut_array_to_array(TkyVal* dst, const TkyVal* arr);
+void tky_cl_mut_array_from_array(TkyVal* dst, const TkyVal* arr);
+void tky_cl_mut_array_to_list(TkyVal* dst, const TkyVal* arr);
+void tky_cl_mut_array_from_list(TkyVal* dst, const TkyVal* list);
+void tky_cl_mut_map_new(TkyVal* dst);
+int64_t tky_cl_mut_map_len(const TkyVal* map);
+uint8_t tky_cl_mut_map_has(const TkyVal* map, const TkyVal* key);
+void tky_cl_mut_map_get_opt(TkyVal* dst, const TkyVal* map, const TkyVal* key);
+void tky_cl_mut_map_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val);
+void tky_cl_mut_map_set(const TkyVal* map, const TkyVal* key, const TkyVal* val);
+void tky_cl_mut_map_remove(const TkyVal* map, const TkyVal* key);
+void tky_cl_mut_map_clear(const TkyVal* map);
+void tky_cl_mut_map_keys(TkyVal* dst, const TkyVal* map);
+void tky_cl_mut_map_values(TkyVal* dst, const TkyVal* map);
+void tky_cl_mut_map_to_map(TkyVal* dst, const TkyVal* map);
+void tky_cl_mut_map_from_map(TkyVal* dst, const TkyVal* map);
+void tky_cl_mut_set_new(TkyVal* dst);
+int64_t tky_cl_mut_set_len(const TkyVal* set);
+uint8_t tky_cl_mut_set_has(const TkyVal* set, const TkyVal* elem);
+void tky_cl_mut_set_add(const TkyVal* set, const TkyVal* elem);
+void tky_cl_mut_set_remove(const TkyVal* set, const TkyVal* elem);
+void tky_cl_mut_set_clear(const TkyVal* set);
+void tky_cl_mut_set_to_set(TkyVal* dst, const TkyVal* set);
+void tky_cl_mut_set_from_set(TkyVal* dst, const TkyVal* set);
+void tky_cl_mut_set_to_list(TkyVal* dst, const TkyVal* set);
+void tky_cl_mut_buf_new(TkyVal* dst);
+void tky_cl_mut_buf_with_capacity(TkyVal* dst, int64_t cap);
+int64_t tky_cl_mut_buf_len(const TkyVal* buf);
+int64_t tky_cl_mut_buf_byte_at(const TkyVal* buf, int64_t idx);
+void tky_cl_mut_buf_push_byte(const TkyVal* buf, int64_t b);
+void tky_cl_mut_buf_push_str(const TkyVal* buf, const TkyVal* s);
+void tky_cl_mut_buf_slice(TkyVal* dst, const TkyVal* buf, int64_t start, int64_t end);
+void tky_cl_mut_buf_clear(const TkyVal* buf);
+void tky_cl_mut_buf_to_string(TkyVal* dst, const TkyVal* buf);
+void tky_cl_mut_buf_from_string(TkyVal* dst, const TkyVal* s);
 TkyStatus tky_cl_fs_list_dir(const TkyVal* path, TkyOutcome* out);
 uint8_t tky_cl_fs_is_dir(const TkyVal* path);
 uint8_t tky_cl_fs_exists(const TkyVal* path);

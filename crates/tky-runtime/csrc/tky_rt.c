@@ -32,9 +32,14 @@ extern char** environ;
  * ========================================================================== */
 
 static _Atomic int64_t g_live_allocs = 0;
+static _Atomic int64_t g_cow_reuses = 0;
 
 int64_t tky_live_allocations(void) {
     return atomic_load_explicit(&g_live_allocs, memory_order_acquire);
+}
+
+int64_t tky_cow_reuses(void) {
+    return atomic_load_explicit(&g_cow_reuses, memory_order_acquire);
 }
 
 static void* tky_alloc_obj(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*)) {
@@ -634,6 +639,27 @@ TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
+TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    FILE* f = fopen(p, "wb");
+    if (!f) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "failed to write buffer '%s': %s", p, strerror(errno));
+        return tky_make_io_error(msg, out);
+    }
+    if (buf.tag == TKY_TAG_OBJ && buf.obj &&
+        (buf.obj->kind == TKY_OBJ_MUT_BUF || buf.obj->kind == TKY_OBJ_BUF)) {
+        TkyBuf* b = (TkyBuf*)buf.obj;
+        if (b->len > 0 && fwrite(b->data, 1, b->len, f) != b->len) {
+            fclose(f);
+            return tky_make_io_error("fwrite buffer failed", out);
+        }
+    }
+    fclose(f);
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
 static int cmp_cstr_ptr(const void* a, const void* b) {
     const char* sa = *(const char* const*)a;
     const char* sb = *(const char* const*)b;
@@ -979,6 +1005,41 @@ bool tky_val_eq(TkyVal a, TkyVal b) {
                 if (ba->len != bb->len) return false;
                 for (uint32_t i = 0; i < ba->len; i++) {
                     if (!tky_val_eq(ba->fields[i], bb->fields[i])) return false;
+                }
+                return true;
+            }
+            if (a.obj->kind == TKY_OBJ_ARRAY) {
+                TkyVec* va = (TkyVec*)a.obj;
+                TkyVec* vb = (TkyVec*)b.obj;
+                if (va->len != vb->len) return false;
+                for (size_t i = 0; i < va->len; i++) {
+                    if (!tky_val_eq(va->data[i], vb->data[i])) return false;
+                }
+                return true;
+            }
+            if (a.obj->kind == TKY_OBJ_IMAP) {
+                TkyMap* ma = (TkyMap*)a.obj;
+                TkyMap* mb = (TkyMap*)b.obj;
+                if (ma->len != mb->len) return false;
+                for (size_t i = 0; i < ma->cap; i++) {
+                    if (ma->slots[i].state == 1) {
+                        if (!tky_imap_has(b, ma->slots[i].key)) return false;
+                        TkyVal vb = tky_imap_get_or(b, ma->slots[i].key, tky_unit());
+                        bool eq = tky_val_eq(ma->slots[i].val, vb);
+                        tky_release(vb);
+                        if (!eq) return false;
+                    }
+                }
+                return true;
+            }
+            if (a.obj->kind == TKY_OBJ_SET) {
+                TkyMap* sa = (TkyMap*)a.obj;
+                TkyMap* sb = (TkyMap*)b.obj;
+                if (sa->len != sb->len) return false;
+                for (size_t i = 0; i < sa->cap; i++) {
+                    if (sa->slots[i].state == 1) {
+                        if (!tky_set_has(b, sa->slots[i].key)) return false;
+                    }
                 }
                 return true;
             }
@@ -3520,6 +3581,1136 @@ TkyStatus tky_cl_proc_run(const TkyVal* prog, const TkyVal* args_list, TkyOutcom
 TkyStatus tky_cl_proc_capture(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out) {
     return tky_proc_capture(*prog, *args_list, out);
 }
+
+/* ============================================================================
+ * Immutable Collections (Array, Map, Set with Perceus rc == 1 COW) &
+ * Mutable Collections (MutableArray, MutableMap, MutableSet, MutableBuffer)
+ * ========================================================================== */
+
+static TkyVal tky_option_none(void) {
+    return tky_box_new(TKY_OBJ_ADT, 0, 0, NULL);
+}
+
+static TkyVal tky_option_some(TkyVal val) {
+    return tky_box_new(TKY_OBJ_ADT, 1, 1, &val);
+}
+
+static uint32_t tky_val_hash(TkyVal v) {
+    switch (v.tag) {
+        case TKY_TAG_UNIT:
+            return 0x9e3779b9U;
+        case TKY_TAG_INT: {
+            uint64_t x = (uint64_t)v.i64;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            x = x ^ (x >> 31);
+            return (uint32_t)(x ^ (x >> 32));
+        }
+        case TKY_TAG_BOOL:
+            return v.b ? 0x12345679U : 0x12345678U;
+        case TKY_TAG_OBJ: {
+            if (!v.obj) return 0U;
+            if (v.obj->kind == TKY_OBJ_STRING) {
+                TkyString* s = (TkyString*)v.obj;
+                return tky_fnv1a(s->data, s->len);
+            }
+            if (v.obj->kind == TKY_OBJ_RECORD || v.obj->kind == TKY_OBJ_ADT ||
+                v.obj->kind == TKY_OBJ_TUPLE || v.obj->kind == TKY_OBJ_LIST ||
+                v.obj->kind == TKY_OBJ_ERROR) {
+                TkyBox* b = (TkyBox*)v.obj;
+                uint32_t h = 2166136261U ^ v.obj->kind;
+                h = (h * 16777619U) ^ v.obj->tag;
+                h = (h * 16777619U) ^ b->len;
+                for (uint32_t i = 0; i < b->len; i++) {
+                    h = (h * 16777619U) ^ tky_val_hash(b->fields[i]);
+                }
+                return h;
+            }
+            if (v.obj->kind == TKY_OBJ_ARRAY) {
+                TkyVec* a = (TkyVec*)v.obj;
+                uint32_t h = 2166136261U ^ TKY_OBJ_ARRAY;
+                h = (h * 16777619U) ^ (uint32_t)a->len;
+                for (size_t i = 0; i < a->len; i++) {
+                    h = (h * 16777619U) ^ tky_val_hash(a->data[i]);
+                }
+                return h;
+            }
+            uintptr_t p = (uintptr_t)v.obj;
+            return (uint32_t)(p ^ (p >> 16));
+        }
+        default:
+            return 0U;
+    }
+}
+
+static int tky_val_cmp_impl(TkyVal a, TkyVal b) {
+    if (a.tag != b.tag) return a.tag < b.tag ? -1 : 1;
+    switch (a.tag) {
+        case TKY_TAG_UNIT:
+            return 0;
+        case TKY_TAG_INT:
+            return a.i64 < b.i64 ? -1 : (a.i64 > b.i64 ? 1 : 0);
+        case TKY_TAG_BOOL:
+            return (int)a.b - (int)b.b;
+        case TKY_TAG_OBJ: {
+            if (a.obj == b.obj) return 0;
+            if (!a.obj) return -1;
+            if (!b.obj) return 1;
+            if (a.obj->kind != b.obj->kind) return a.obj->kind < b.obj->kind ? -1 : 1;
+            if (a.obj->tag != b.obj->tag) return a.obj->tag < b.obj->tag ? -1 : 1;
+            if (a.obj->kind == TKY_OBJ_STRING) {
+                TkyString* sa = (TkyString*)a.obj;
+                TkyString* sb = (TkyString*)b.obj;
+                size_t mlen = sa->len < sb->len ? sa->len : sb->len;
+                int c = mlen > 0 ? memcmp(sa->data, sb->data, mlen) : 0;
+                if (c != 0) return c;
+                return sa->len < sb->len ? -1 : (sa->len > sb->len ? 1 : 0);
+            }
+            if (a.obj->kind == TKY_OBJ_RECORD || a.obj->kind == TKY_OBJ_ADT ||
+                a.obj->kind == TKY_OBJ_TUPLE || a.obj->kind == TKY_OBJ_LIST ||
+                a.obj->kind == TKY_OBJ_ERROR) {
+                TkyBox* ba = (TkyBox*)a.obj;
+                TkyBox* bb = (TkyBox*)b.obj;
+                uint32_t mlen = ba->len < bb->len ? ba->len : bb->len;
+                for (uint32_t i = 0; i < mlen; i++) {
+                    int c = tky_val_cmp_impl(ba->fields[i], bb->fields[i]);
+                    if (c != 0) return c;
+                }
+                return ba->len < bb->len ? -1 : (ba->len > bb->len ? 1 : 0);
+            }
+            return (uintptr_t)a.obj < (uintptr_t)b.obj ? -1 : 1;
+        }
+        default:
+            return 0;
+    }
+}
+
+static int tky_val_cmp_qsort(const void* a, const void* b) {
+    return tky_val_cmp_impl(*(const TkyVal*)a, *(const TkyVal*)b);
+}
+
+typedef struct {
+    TkyVal key;
+    TkyVal val;
+} TkyKvPair;
+
+static int tky_kv_cmp_qsort(const void* a, const void* b) {
+    return tky_val_cmp_impl(((const TkyKvPair*)a)->key, ((const TkyKvPair*)b)->key);
+}
+
+/* ---- Array a (immutable, Perceus rc == 1 COW) ---- */
+
+static TkyVec* tky_arr_alloc(uint32_t kind, size_t cap) {
+    TkyVec* v = (TkyVec*)tky_alloc_obj(sizeof(TkyVec), kind, 0, tky_vec_drop);
+    v->len = 0;
+    v->cap = cap;
+    v->data = cap > 0 ? (TkyVal*)calloc(cap, sizeof(TkyVal)) : NULL;
+    return v;
+}
+
+static TkyVec* tky_arr_clone(const TkyVec* src, uint32_t kind, size_t min_cap) {
+    size_t ncap = src->cap >= min_cap ? src->cap : min_cap;
+    if (ncap == 0 && min_cap > 0) ncap = min_cap;
+    TkyVec* dst = tky_arr_alloc(kind, ncap);
+    dst->len = src->len;
+    for (size_t i = 0; i < src->len; i++) {
+        dst->data[i] = tky_retain(src->data[i]);
+    }
+    return dst;
+}
+
+TkyVal tky_array_empty(void) {
+    return tky_obj(&tky_arr_alloc(TKY_OBJ_ARRAY, 0)->hdr);
+}
+
+TkyVal tky_array_from_list(TkyVal list) {
+    uint32_t n = tky_box_len(list);
+    TkyVec* v = tky_arr_alloc(TKY_OBJ_ARRAY, n);
+    v->len = n;
+    for (uint32_t i = 0; i < n; i++) {
+        v->data[i] = tky_box_get(list, i);
+    }
+    return tky_obj(&v->hdr);
+}
+
+TkyVal tky_array_to_list(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_list_new(0, NULL);
+    TkyVec* v = (TkyVec*)arr.obj;
+    return tky_list_new((uint32_t)v->len, v->data);
+}
+
+int64_t tky_array_len(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return 0;
+    return (int64_t)((TkyVec*)arr.obj)->len;
+}
+
+TkyVal tky_array_get(TkyVal arr, int64_t idx) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_unit();
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return tky_unit();
+    return tky_retain(v->data[(size_t)idx]);
+}
+
+TkyVal tky_array_get_opt(TkyVal arr, int64_t idx) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_option_none();
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return tky_option_none();
+    return tky_option_some(v->data[(size_t)idx]);
+}
+
+TkyVal tky_array_push(TkyVal arr, TkyVal val) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) {
+        TkyVec* nv = tky_arr_alloc(TKY_OBJ_ARRAY, 8);
+        nv->data[0] = tky_retain(val);
+        nv->len = 1;
+        return tky_obj(&nv->hdr);
+    }
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (tky_is_unique(arr)) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        if (v->len == v->cap) {
+            size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
+            v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+            v->cap = ncap;
+        }
+        v->data[v->len++] = tky_retain(val);
+        return tky_retain(arr);
+    }
+    size_t ncap = v->len + 1;
+    if (ncap < 8) ncap = 8;
+    TkyVec* nv = tky_arr_clone(v, TKY_OBJ_ARRAY, ncap);
+    nv->data[nv->len++] = tky_retain(val);
+    return tky_obj(&nv->hdr);
+}
+
+TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_array_empty();
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return tky_retain(arr);
+    if (tky_is_unique(arr)) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        TkyVal nv = tky_retain(val);
+        tky_release(v->data[(size_t)idx]);
+        v->data[(size_t)idx] = nv;
+        return tky_retain(arr);
+    }
+    TkyVec* copy = tky_arr_clone(v, TKY_OBJ_ARRAY, v->len);
+    TkyVal nv = tky_retain(val);
+    tky_release(copy->data[(size_t)idx]);
+    copy->data[(size_t)idx] = nv;
+    return tky_obj(&copy->hdr);
+}
+
+TkyVal tky_array_slice(TkyVal arr, int64_t start, int64_t end) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_array_empty();
+    TkyVec* v = (TkyVec*)arr.obj;
+    int64_t n = (int64_t)v->len;
+    if (start < 0) start = 0;
+    if (end > n) end = n;
+    if (start >= end) return tky_array_empty();
+    size_t slen = (size_t)(end - start);
+    TkyVec* out = tky_arr_alloc(TKY_OBJ_ARRAY, slen);
+    out->len = slen;
+    for (size_t i = 0; i < slen; i++) {
+        out->data[i] = tky_retain(v->data[(size_t)start + i]);
+    }
+    return tky_obj(&out->hdr);
+}
+
+TkyVal tky_array_concat(TkyVal a, TkyVal b) {
+    TkyVec* va = (a.tag == TKY_TAG_OBJ && a.obj && a.obj->kind == TKY_OBJ_ARRAY) ? (TkyVec*)a.obj : NULL;
+    TkyVec* vb = (b.tag == TKY_TAG_OBJ && b.obj && b.obj->kind == TKY_OBJ_ARRAY) ? (TkyVec*)b.obj : NULL;
+    size_t la = va ? va->len : 0;
+    size_t lb = vb ? vb->len : 0;
+    if (la == 0 && vb) return tky_retain(b);
+    if (lb == 0 && va) return tky_retain(a);
+    if (va && tky_is_unique(a) && a.obj != b.obj) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        if (la + lb > va->cap) {
+            size_t ncap = va->cap == 0 ? 8 : va->cap;
+            while (ncap < la + lb) ncap *= 2;
+            va->data = (TkyVal*)realloc(va->data, ncap * sizeof(TkyVal));
+            va->cap = ncap;
+        }
+        for (size_t i = 0; i < lb; i++) {
+            va->data[la + i] = tky_retain(vb->data[i]);
+        }
+        va->len = la + lb;
+        return tky_retain(a);
+    }
+    TkyVec* out = tky_arr_alloc(TKY_OBJ_ARRAY, la + lb);
+    out->len = la + lb;
+    for (size_t i = 0; i < la; i++) out->data[i] = tky_retain(va->data[i]);
+    for (size_t i = 0; i < lb; i++) out->data[la + i] = tky_retain(vb->data[i]);
+    return tky_obj(&out->hdr);
+}
+
+TkyStatus tky_array_map(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) {
+        out->value = tky_array_empty();
+        return TKY_DONE_OK;
+    }
+    TkyVec* v = (TkyVec*)arr.obj;
+    TkyVec* res = tky_arr_alloc(TKY_OBJ_ARRAY, v->len);
+    for (size_t i = 0; i < v->len; i++) {
+        TkyStatus st = tky_safepoint(ctx);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            return st;
+        }
+        TkyVal elem = tky_retain(v->data[i]);
+        TkyOutcome item_out = { tky_unit() };
+        st = tky_closure_call(ctx, env, fn_val, 1, &elem, &item_out);
+        tky_release(elem);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            *out = item_out;
+            return st;
+        }
+        res->data[res->len++] = item_out.value;
+    }
+    out->value = tky_obj(&res->hdr);
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_array_fold(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal init, TkyVal arr, TkyOutcome* out) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) {
+        out->value = tky_retain(init);
+        return TKY_DONE_OK;
+    }
+    TkyVec* v = (TkyVec*)arr.obj;
+    TkyVal acc = tky_retain(init);
+    for (size_t i = 0; i < v->len; i++) {
+        TkyStatus st = tky_safepoint(ctx);
+        if (st != TKY_DONE_OK) {
+            tky_release(acc);
+            return st;
+        }
+        TkyVal elem = tky_retain(v->data[i]);
+        TkyVal args[2] = { acc, elem };
+        TkyOutcome next_out = { tky_unit() };
+        st = tky_closure_call(ctx, env, fn_val, 2, args, &next_out);
+        tky_release(acc);
+        tky_release(elem);
+        if (st != TKY_DONE_OK) {
+            *out = next_out;
+            return st;
+        }
+        acc = next_out.value;
+    }
+    out->value = acc;
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_array_filter(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) {
+        out->value = tky_array_empty();
+        return TKY_DONE_OK;
+    }
+    TkyVec* v = (TkyVec*)arr.obj;
+    TkyVec* res = tky_arr_alloc(TKY_OBJ_ARRAY, v->len);
+    for (size_t i = 0; i < v->len; i++) {
+        TkyStatus st = tky_safepoint(ctx);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            return st;
+        }
+        TkyVal elem = tky_retain(v->data[i]);
+        TkyOutcome pred_out = { tky_unit() };
+        st = tky_closure_call(ctx, env, fn_val, 1, &elem, &pred_out);
+        if (st != TKY_DONE_OK) {
+            tky_release(elem);
+            tky_release(tky_obj(&res->hdr));
+            *out = pred_out;
+            return st;
+        }
+        bool keep = (pred_out.value.tag == TKY_TAG_BOOL && pred_out.value.b);
+        tky_release(pred_out.value);
+        if (keep) {
+            res->data[res->len++] = elem;
+        } else {
+            tky_release(elem);
+        }
+    }
+    out->value = tky_obj(&res->hdr);
+    return TKY_DONE_OK;
+}
+
+/* ---- Generic Hash Table Helpers (shared by Map, Set, MutableMap, MutableSet) ---- */
+
+static TkyMap* tky_ht_alloc(uint32_t kind) {
+    TkyMap* m = (TkyMap*)tky_alloc_obj(sizeof(TkyMap), kind, 0, tky_map_drop);
+    m->len = 0;
+    m->used = 0;
+    m->cap = 0;
+    m->slots = NULL;
+    return m;
+}
+
+static void tky_ht_rehash(TkyMap* m, size_t new_cap) {
+    TkyMapSlot* nslots = (TkyMapSlot*)calloc(new_cap, sizeof(TkyMapSlot));
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            uint32_t h = tky_val_hash(m->slots[i].key);
+            size_t idx = (size_t)h & mask;
+            while (nslots[idx].state == 1) {
+                idx = (idx + 1) & mask;
+            }
+            nslots[idx] = m->slots[i];
+        }
+    }
+    free(m->slots);
+    m->slots = nslots;
+    m->cap = new_cap;
+    m->used = m->len;
+}
+
+static void tky_ht_set_inplace(TkyMap* m, TkyVal key, TkyVal val) {
+    if (m->cap == 0) {
+        tky_ht_rehash(m, 16);
+    } else if ((m->used + 1) * 10 >= m->cap * 7) {
+        tky_ht_rehash(m, m->cap * 2);
+    }
+    uint32_t h = tky_val_hash(key);
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    size_t first_tomb = (size_t)-1;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            size_t target = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            if (m->slots[target].state == 0) m->used++;
+            m->slots[target].state = 1;
+            m->slots[target].key = tky_retain(key);
+            m->slots[target].val = tky_retain(val);
+            m->len++;
+            return;
+        }
+        if (m->slots[idx].state == 2) {
+            if (first_tomb == (size_t)-1) first_tomb = idx;
+        } else if (tky_val_eq(m->slots[idx].key, key)) {
+            TkyVal nv = tky_retain(val);
+            tky_release(m->slots[idx].val);
+            m->slots[idx].val = nv;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static bool tky_ht_remove_inplace(TkyMap* m, TkyVal key) {
+    if (m->cap == 0) return false;
+    uint32_t h = tky_val_hash(key);
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return false;
+        if (m->slots[idx].state == 1 && tky_val_eq(m->slots[idx].key, key)) {
+            tky_release(m->slots[idx].key);
+            tky_release(m->slots[idx].val);
+            m->slots[idx].key = tky_unit();
+            m->slots[idx].val = tky_unit();
+            m->slots[idx].state = 2;
+            m->len--;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static bool tky_ht_find(const TkyMap* m, TkyVal key, TkyVal* out_val) {
+    if (m->cap == 0) return false;
+    uint32_t h = tky_val_hash(key);
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return false;
+        if (m->slots[idx].state == 1 && tky_val_eq(m->slots[idx].key, key)) {
+            if (out_val) *out_val = m->slots[idx].val;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static TkyMap* tky_ht_clone(const TkyMap* src, uint32_t kind) {
+    TkyMap* dst = tky_ht_alloc(kind);
+    if (src->len == 0) return dst;
+    size_t ncap = 16;
+    while ((src->len + 1) * 10 >= ncap * 7) ncap *= 2;
+    dst->slots = (TkyMapSlot*)calloc(ncap, sizeof(TkyMapSlot));
+    dst->cap = ncap;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < src->cap; i++) {
+        if (src->slots[i].state == 1) {
+            uint32_t h = tky_val_hash(src->slots[i].key);
+            size_t idx = (size_t)h & mask;
+            while (dst->slots[idx].state == 1) idx = (idx + 1) & mask;
+            dst->slots[idx].state = 1;
+            dst->slots[idx].key = tky_retain(src->slots[i].key);
+            dst->slots[idx].val = tky_retain(src->slots[i].val);
+            dst->len++;
+            dst->used++;
+        }
+    }
+    return dst;
+}
+
+static void tky_ht_clear(TkyMap* m) {
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            tky_release(m->slots[i].key);
+            tky_release(m->slots[i].val);
+        }
+    }
+    free(m->slots);
+    m->slots = NULL;
+    m->len = 0;
+    m->used = 0;
+    m->cap = 0;
+}
+
+static TkyVal tky_ht_keys_list(const TkyMap* m) {
+    if (m->len == 0) return tky_list_new(0, NULL);
+    TkyVal* keys = (TkyVal*)calloc(m->len, sizeof(TkyVal));
+    size_t k = 0;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) keys[k++] = m->slots[i].key;
+    }
+    qsort(keys, k, sizeof(TkyVal), tky_val_cmp_qsort);
+    TkyVal list = tky_list_new((uint32_t)k, keys);
+    free(keys);
+    return list;
+}
+
+static TkyVal tky_ht_values_list(const TkyMap* m) {
+    if (m->len == 0) return tky_list_new(0, NULL);
+    TkyKvPair* kvs = (TkyKvPair*)calloc(m->len, sizeof(TkyKvPair));
+    size_t k = 0;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            kvs[k].key = m->slots[i].key;
+            kvs[k].val = m->slots[i].val;
+            k++;
+        }
+    }
+    qsort(kvs, k, sizeof(TkyKvPair), tky_kv_cmp_qsort);
+    TkyVal* vals = (TkyVal*)calloc(k, sizeof(TkyVal));
+    for (size_t i = 0; i < k; i++) vals[i] = kvs[i].val;
+    TkyVal list = tky_list_new((uint32_t)k, vals);
+    free(vals);
+    free(kvs);
+    return list;
+}
+
+static TkyVal tky_ht_entries_list(const TkyMap* m) {
+    if (m->len == 0) return tky_list_new(0, NULL);
+    TkyKvPair* kvs = (TkyKvPair*)calloc(m->len, sizeof(TkyKvPair));
+    size_t k = 0;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            kvs[k].key = m->slots[i].key;
+            kvs[k].val = m->slots[i].val;
+            k++;
+        }
+    }
+    qsort(kvs, k, sizeof(TkyKvPair), tky_kv_cmp_qsort);
+    TkyVal* pairs = (TkyVal*)calloc(k, sizeof(TkyVal));
+    for (size_t i = 0; i < k; i++) {
+        TkyVal fs[2] = { kvs[i].key, kvs[i].val };
+        pairs[i] = tky_box_new(TKY_OBJ_TUPLE, 0, 2, fs);
+    }
+    TkyVal list = tky_list_new((uint32_t)k, pairs);
+    for (size_t i = 0; i < k; i++) tky_release(pairs[i]);
+    free(pairs);
+    free(kvs);
+    return list;
+}
+
+/* ---- Immutable Map k v (Perceus rc == 1 COW) ---- */
+
+TkyVal tky_imap_empty(void) {
+    return tky_obj(&tky_ht_alloc(TKY_OBJ_IMAP)->hdr);
+}
+
+int64_t tky_imap_len(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return 0;
+    return (int64_t)((TkyMap*)map.obj)->len;
+}
+
+bool tky_imap_has(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return false;
+    return tky_ht_find((const TkyMap*)map.obj, key, NULL);
+}
+
+TkyVal tky_imap_get_opt(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_option_none();
+    TkyVal found = tky_unit();
+    if (tky_ht_find((const TkyMap*)map.obj, key, &found)) {
+        return tky_option_some(found);
+    }
+    return tky_option_none();
+}
+
+TkyVal tky_imap_get_or(TkyVal map, TkyVal key, TkyVal def_val) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_retain(def_val);
+    TkyVal found = tky_unit();
+    if (tky_ht_find((const TkyMap*)map.obj, key, &found)) {
+        return tky_retain(found);
+    }
+    return tky_retain(def_val);
+}
+
+TkyVal tky_imap_set(TkyVal map, TkyVal key, TkyVal val) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) {
+        TkyMap* nm = tky_ht_alloc(TKY_OBJ_IMAP);
+        tky_ht_set_inplace(nm, key, val);
+        return tky_obj(&nm->hdr);
+    }
+    if (tky_is_unique(map)) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        tky_ht_set_inplace((TkyMap*)map.obj, key, val);
+        return tky_retain(map);
+    }
+    TkyMap* copy = tky_ht_clone((const TkyMap*)map.obj, TKY_OBJ_IMAP);
+    tky_ht_set_inplace(copy, key, val);
+    return tky_obj(&copy->hdr);
+}
+
+TkyVal tky_imap_remove(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_imap_empty();
+    if (!tky_ht_find((const TkyMap*)map.obj, key, NULL)) {
+        return tky_retain(map);
+    }
+    if (tky_is_unique(map)) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        tky_ht_remove_inplace((TkyMap*)map.obj, key);
+        return tky_retain(map);
+    }
+    TkyMap* copy = tky_ht_clone((const TkyMap*)map.obj, TKY_OBJ_IMAP);
+    tky_ht_remove_inplace(copy, key);
+    return tky_obj(&copy->hdr);
+}
+
+TkyVal tky_imap_keys(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_list_new(0, NULL);
+    return tky_ht_keys_list((const TkyMap*)map.obj);
+}
+
+TkyVal tky_imap_values(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_list_new(0, NULL);
+    return tky_ht_values_list((const TkyMap*)map.obj);
+}
+
+TkyVal tky_imap_entries(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_list_new(0, NULL);
+    return tky_ht_entries_list((const TkyMap*)map.obj);
+}
+
+TkyVal tky_imap_to_list(TkyVal map) {
+    return tky_imap_entries(map);
+}
+
+TkyVal tky_imap_from_list(TkyVal list) {
+    TkyMap* m = tky_ht_alloc(TKY_OBJ_IMAP);
+    uint32_t n = tky_box_len(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TkyVal pair = tky_box_get(list, i);
+        TkyVal k = tky_box_get(pair, 0);
+        TkyVal v = tky_box_get(pair, 1);
+        tky_ht_set_inplace(m, k, v);
+        tky_release(k);
+        tky_release(v);
+        tky_release(pair);
+    }
+    return tky_obj(&m->hdr);
+}
+
+/* ---- Immutable Set a (Perceus rc == 1 COW) ---- */
+
+TkyVal tky_set_empty(void) {
+    return tky_obj(&tky_ht_alloc(TKY_OBJ_SET)->hdr);
+}
+
+int64_t tky_set_len(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) return 0;
+    return (int64_t)((TkyMap*)set.obj)->len;
+}
+
+bool tky_set_has(TkyVal set, TkyVal elem) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) return false;
+    return tky_ht_find((const TkyMap*)set.obj, elem, NULL);
+}
+
+TkyVal tky_set_add(TkyVal set, TkyVal elem) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) {
+        TkyMap* ns = tky_ht_alloc(TKY_OBJ_SET);
+        tky_ht_set_inplace(ns, elem, tky_unit());
+        return tky_obj(&ns->hdr);
+    }
+    if (tky_is_unique(set)) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        tky_ht_set_inplace((TkyMap*)set.obj, elem, tky_unit());
+        return tky_retain(set);
+    }
+    TkyMap* copy = tky_ht_clone((const TkyMap*)set.obj, TKY_OBJ_SET);
+    tky_ht_set_inplace(copy, elem, tky_unit());
+    return tky_obj(&copy->hdr);
+}
+
+TkyVal tky_set_remove(TkyVal set, TkyVal elem) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) return tky_set_empty();
+    if (!tky_ht_find((const TkyMap*)set.obj, elem, NULL)) {
+        return tky_retain(set);
+    }
+    if (tky_is_unique(set)) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        tky_ht_remove_inplace((TkyMap*)set.obj, elem);
+        return tky_retain(set);
+    }
+    TkyMap* copy = tky_ht_clone((const TkyMap*)set.obj, TKY_OBJ_SET);
+    tky_ht_remove_inplace(copy, elem);
+    return tky_obj(&copy->hdr);
+}
+
+TkyVal tky_set_union(TkyVal a, TkyVal b) {
+    TkyMap* ma = (a.tag == TKY_TAG_OBJ && a.obj && a.obj->kind == TKY_OBJ_SET) ? (TkyMap*)a.obj : NULL;
+    TkyMap* mb = (b.tag == TKY_TAG_OBJ && b.obj && b.obj->kind == TKY_OBJ_SET) ? (TkyMap*)b.obj : NULL;
+    if (!ma && !mb) return tky_set_empty();
+    if (!ma || ma->len == 0) return tky_retain(b);
+    if (!mb || mb->len == 0) return tky_retain(a);
+    TkyMap* dst = NULL;
+    if (tky_is_unique(a) && a.obj != b.obj) {
+        atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+        dst = ma;
+        for (size_t i = 0; i < mb->cap; i++) {
+            if (mb->slots[i].state == 1) tky_ht_set_inplace(dst, mb->slots[i].key, tky_unit());
+        }
+        return tky_retain(a);
+    }
+    dst = tky_ht_clone(ma, TKY_OBJ_SET);
+    for (size_t i = 0; i < mb->cap; i++) {
+        if (mb->slots[i].state == 1) tky_ht_set_inplace(dst, mb->slots[i].key, tky_unit());
+    }
+    return tky_obj(&dst->hdr);
+}
+
+TkyVal tky_set_diff(TkyVal a, TkyVal b) {
+    TkyMap* ma = (a.tag == TKY_TAG_OBJ && a.obj && a.obj->kind == TKY_OBJ_SET) ? (TkyMap*)a.obj : NULL;
+    TkyMap* mb = (b.tag == TKY_TAG_OBJ && b.obj && b.obj->kind == TKY_OBJ_SET) ? (TkyMap*)b.obj : NULL;
+    if (!ma || ma->len == 0) return tky_set_empty();
+    if (!mb || mb->len == 0) return tky_retain(a);
+    TkyMap* dst = tky_ht_alloc(TKY_OBJ_SET);
+    for (size_t i = 0; i < ma->cap; i++) {
+        if (ma->slots[i].state == 1 && !tky_ht_find(mb, ma->slots[i].key, NULL)) {
+            tky_ht_set_inplace(dst, ma->slots[i].key, tky_unit());
+        }
+    }
+    return tky_obj(&dst->hdr);
+}
+
+TkyVal tky_set_from_list(TkyVal list) {
+    TkyMap* s = tky_ht_alloc(TKY_OBJ_SET);
+    uint32_t n = tky_box_len(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TkyVal elem = tky_box_get(list, i);
+        tky_ht_set_inplace(s, elem, tky_unit());
+        tky_release(elem);
+    }
+    return tky_obj(&s->hdr);
+}
+
+TkyVal tky_set_to_list(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) return tky_list_new(0, NULL);
+    return tky_ht_keys_list((const TkyMap*)set.obj);
+}
+
+TkyVal tky_set_to_array(TkyVal set) {
+    TkyVal list = tky_set_to_list(set);
+    TkyVal arr = tky_array_from_list(list);
+    tky_release(list);
+    return arr;
+}
+
+/* ---- MutableArray a ---- */
+
+TkyVal tky_mut_array_new(void) {
+    return tky_obj(&tky_arr_alloc(TKY_OBJ_MUT_ARRAY, 0)->hdr);
+}
+
+TkyVal tky_mut_array_with_capacity(int64_t cap) {
+    size_t c = cap > 0 ? (size_t)cap : 0;
+    return tky_obj(&tky_arr_alloc(TKY_OBJ_MUT_ARRAY, c)->hdr);
+}
+
+int64_t tky_mut_array_len(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return 0;
+    return (int64_t)((TkyVec*)arr.obj)->len;
+}
+
+TkyVal tky_mut_array_get(TkyVal arr, int64_t idx) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_unit();
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return tky_unit();
+    return tky_retain(v->data[(size_t)idx]);
+}
+
+void tky_mut_array_set(TkyVal arr, int64_t idx, TkyVal val) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return;
+    TkyVal nv = tky_retain(val);
+    tky_release(v->data[(size_t)idx]);
+    v->data[(size_t)idx] = nv;
+}
+
+void tky_mut_array_push(TkyVal arr, TkyVal val) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (v->len == v->cap) {
+        size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
+        v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+        v->cap = ncap;
+    }
+    v->data[v->len++] = tky_retain(val);
+}
+
+TkyVal tky_mut_array_pop(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_option_none();
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (v->len == 0) return tky_option_none();
+    TkyVal last = v->data[--v->len];
+    TkyVal opt = tky_option_some(last);
+    tky_release(last);
+    return opt;
+}
+
+void tky_mut_array_clear(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
+    TkyVec* v = (TkyVec*)arr.obj;
+    for (size_t i = 0; i < v->len; i++) {
+        tky_release(v->data[i]);
+    }
+    v->len = 0;
+}
+
+TkyVal tky_mut_array_to_array(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_array_empty();
+    TkyVec* v = (TkyVec*)arr.obj;
+    return tky_obj(&tky_arr_clone(v, TKY_OBJ_ARRAY, v->len)->hdr);
+}
+
+TkyVal tky_mut_array_from_array(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) return tky_mut_array_new();
+    TkyVec* v = (TkyVec*)arr.obj;
+    return tky_obj(&tky_arr_clone(v, TKY_OBJ_MUT_ARRAY, v->len)->hdr);
+}
+
+TkyVal tky_mut_array_to_list(TkyVal arr) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_list_new(0, NULL);
+    TkyVec* v = (TkyVec*)arr.obj;
+    return tky_list_new((uint32_t)v->len, v->data);
+}
+
+TkyVal tky_mut_array_from_list(TkyVal list) {
+    uint32_t n = tky_box_len(list);
+    TkyVec* v = tky_arr_alloc(TKY_OBJ_MUT_ARRAY, n);
+    v->len = n;
+    for (uint32_t i = 0; i < n; i++) {
+        v->data[i] = tky_box_get(list, i);
+    }
+    return tky_obj(&v->hdr);
+}
+
+/* ---- MutableMap k v ---- */
+
+TkyVal tky_mut_map_new(void) {
+    return tky_obj(&tky_ht_alloc(TKY_OBJ_MUT_MAP)->hdr);
+}
+
+int64_t tky_mut_map_len(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return 0;
+    return (int64_t)((TkyMap*)map.obj)->len;
+}
+
+bool tky_mut_map_has(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return false;
+    return tky_ht_find((const TkyMap*)map.obj, key, NULL);
+}
+
+TkyVal tky_mut_map_get_opt(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return tky_option_none();
+    TkyVal found = tky_unit();
+    if (tky_ht_find((const TkyMap*)map.obj, key, &found)) {
+        return tky_option_some(found);
+    }
+    return tky_option_none();
+}
+
+TkyVal tky_mut_map_get_or(TkyVal map, TkyVal key, TkyVal def_val) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return tky_retain(def_val);
+    TkyVal found = tky_unit();
+    if (tky_ht_find((const TkyMap*)map.obj, key, &found)) {
+        return tky_retain(found);
+    }
+    return tky_retain(def_val);
+}
+
+void tky_mut_map_set(TkyVal map, TkyVal key, TkyVal val) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return;
+    tky_ht_set_inplace((TkyMap*)map.obj, key, val);
+}
+
+void tky_mut_map_remove(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return;
+    tky_ht_remove_inplace((TkyMap*)map.obj, key);
+}
+
+void tky_mut_map_clear(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return;
+    tky_ht_clear((TkyMap*)map.obj);
+}
+
+TkyVal tky_mut_map_keys(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return tky_list_new(0, NULL);
+    return tky_ht_keys_list((const TkyMap*)map.obj);
+}
+
+TkyVal tky_mut_map_values(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return tky_list_new(0, NULL);
+    return tky_ht_values_list((const TkyMap*)map.obj);
+}
+
+TkyVal tky_mut_map_to_map(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return tky_imap_empty();
+    return tky_obj(&tky_ht_clone((const TkyMap*)map.obj, TKY_OBJ_IMAP)->hdr);
+}
+
+TkyVal tky_mut_map_from_map(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_IMAP) return tky_mut_map_new();
+    return tky_obj(&tky_ht_clone((const TkyMap*)map.obj, TKY_OBJ_MUT_MAP)->hdr);
+}
+
+/* ---- MutableSet a ---- */
+
+TkyVal tky_mut_set_new(void) {
+    return tky_obj(&tky_ht_alloc(TKY_OBJ_MUT_SET)->hdr);
+}
+
+int64_t tky_mut_set_len(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return 0;
+    return (int64_t)((TkyMap*)set.obj)->len;
+}
+
+bool tky_mut_set_has(TkyVal set, TkyVal elem) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return false;
+    return tky_ht_find((const TkyMap*)set.obj, elem, NULL);
+}
+
+void tky_mut_set_add(TkyVal set, TkyVal elem) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return;
+    tky_ht_set_inplace((TkyMap*)set.obj, elem, tky_unit());
+}
+
+void tky_mut_set_remove(TkyVal set, TkyVal elem) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return;
+    tky_ht_remove_inplace((TkyMap*)set.obj, elem);
+}
+
+void tky_mut_set_clear(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return;
+    tky_ht_clear((TkyMap*)set.obj);
+}
+
+TkyVal tky_mut_set_to_set(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return tky_set_empty();
+    return tky_obj(&tky_ht_clone((const TkyMap*)set.obj, TKY_OBJ_SET)->hdr);
+}
+
+TkyVal tky_mut_set_from_set(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_SET) return tky_mut_set_new();
+    return tky_obj(&tky_ht_clone((const TkyMap*)set.obj, TKY_OBJ_MUT_SET)->hdr);
+}
+
+TkyVal tky_mut_set_to_list(TkyVal set) {
+    if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return tky_list_new(0, NULL);
+    return tky_ht_keys_list((const TkyMap*)set.obj);
+}
+
+/* ---- MutableBuffer ---- */
+
+TkyVal tky_mut_buf_new(void) {
+    TkyBuf* b = (TkyBuf*)tky_alloc_obj(sizeof(TkyBuf), TKY_OBJ_MUT_BUF, 0, tky_buf_drop);
+    b->len = 0;
+    b->cap = 0;
+    b->data = NULL;
+    return tky_obj(&b->hdr);
+}
+
+TkyVal tky_mut_buf_with_capacity(int64_t cap) {
+    TkyBuf* b = (TkyBuf*)tky_alloc_obj(sizeof(TkyBuf), TKY_OBJ_MUT_BUF, 0, tky_buf_drop);
+    b->len = 0;
+    b->cap = cap > 0 ? (size_t)cap : 0;
+    b->data = b->cap > 0 ? (uint8_t*)malloc(b->cap) : NULL;
+    return tky_obj(&b->hdr);
+}
+
+int64_t tky_mut_buf_len(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return 0;
+    return (int64_t)((TkyBuf*)buf.obj)->len;
+}
+
+int64_t tky_mut_buf_byte_at(TkyVal buf, int64_t idx) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return 0;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    if (idx < 0 || (size_t)idx >= b->len) return 0;
+    return (int64_t)b->data[(size_t)idx];
+}
+
+void tky_mut_buf_push_byte(TkyVal buf, int64_t byte) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    tky_buf_reserve(b, 1);
+    b->data[b->len++] = (uint8_t)(byte & 0xFF);
+}
+
+void tky_mut_buf_push_str(TkyVal buf, TkyVal s) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    size_t slen = tky_str_len(s);
+    if (slen == 0) return;
+    tky_buf_reserve(b, slen);
+    memcpy(b->data + b->len, tky_str_cstr(s), slen);
+    b->len += slen;
+}
+
+TkyVal tky_mut_buf_slice(TkyVal buf, int64_t start, int64_t end) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return tky_str_new("", 0);
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    int64_t n = (int64_t)b->len;
+    if (start < 0) start = 0;
+    if (end > n) end = n;
+    if (start >= end) return tky_str_new("", 0);
+    return tky_str_new((const char*)(b->data + start), (size_t)(end - start));
+}
+
+void tky_mut_buf_clear(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    ((TkyBuf*)buf.obj)->len = 0;
+}
+
+TkyVal tky_mut_buf_to_string(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return tky_str_new("", 0);
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    return tky_str_new((const char*)b->data, b->len);
+}
+
+TkyVal tky_mut_buf_from_string(TkyVal s) {
+    TkyVal b = tky_mut_buf_with_capacity((int64_t)tky_str_len(s));
+    tky_mut_buf_push_str(b, s);
+    return b;
+}
+
+/* ---- Cranelift Pointer/Scalar ABI Wrappers for Collections ---- */
+
+TkyStatus tky_cl_fs_write_buffer(const TkyVal* path, const TkyVal* buf, TkyOutcome* out) {
+    return tky_fs_write_buffer(*path, *buf, out);
+}
+
+int64_t tky_cl_cow_reuses(void) {
+    return tky_cow_reuses();
+}
+
+void tky_cl_array_empty(TkyVal* dst) { tky_cl_store(dst, tky_array_empty()); }
+void tky_cl_array_from_list(TkyVal* dst, const TkyVal* list) { tky_cl_store(dst, tky_array_from_list(*list)); }
+void tky_cl_array_to_list(TkyVal* dst, const TkyVal* arr) { tky_cl_store(dst, tky_array_to_list(*arr)); }
+int64_t tky_cl_array_len(const TkyVal* arr) { return tky_array_len(*arr); }
+void tky_cl_array_get(TkyVal* dst, const TkyVal* arr, int64_t idx) { tky_cl_store(dst, tky_array_get(*arr, idx)); }
+void tky_cl_array_get_opt(TkyVal* dst, const TkyVal* arr, int64_t idx) { tky_cl_store(dst, tky_array_get_opt(*arr, idx)); }
+void tky_cl_array_push(TkyVal* dst, const TkyVal* arr, const TkyVal* val) { tky_cl_store(dst, tky_array_push(*arr, *val)); }
+void tky_cl_array_set(TkyVal* dst, const TkyVal* arr, int64_t idx, const TkyVal* val) { tky_cl_store(dst, tky_array_set(*arr, idx, *val)); }
+void tky_cl_array_slice(TkyVal* dst, const TkyVal* arr, int64_t start, int64_t end) { tky_cl_store(dst, tky_array_slice(*arr, start, end)); }
+void tky_cl_array_concat(TkyVal* dst, const TkyVal* a, const TkyVal* b) { tky_cl_store(dst, tky_array_concat(*a, *b)); }
+TkyStatus tky_cl_array_map(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_map(ctx, env, *fn_val, *arr, out);
+}
+TkyStatus tky_cl_array_fold(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* init, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_fold(ctx, env, *fn_val, *init, *arr, out);
+}
+TkyStatus tky_cl_array_filter(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_filter(ctx, env, *fn_val, *arr, out);
+}
+
+void tky_cl_imap_empty(TkyVal* dst) { tky_cl_store(dst, tky_imap_empty()); }
+int64_t tky_cl_imap_len(const TkyVal* map) { return tky_imap_len(*map); }
+uint8_t tky_cl_imap_has(const TkyVal* map, const TkyVal* key) { return tky_imap_has(*map, *key) ? 1U : 0U; }
+void tky_cl_imap_get_opt(TkyVal* dst, const TkyVal* map, const TkyVal* key) { tky_cl_store(dst, tky_imap_get_opt(*map, *key)); }
+void tky_cl_imap_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val) { tky_cl_store(dst, tky_imap_get_or(*map, *key, *def_val)); }
+void tky_cl_imap_set(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* val) { tky_cl_store(dst, tky_imap_set(*map, *key, *val)); }
+void tky_cl_imap_remove(TkyVal* dst, const TkyVal* map, const TkyVal* key) { tky_cl_store(dst, tky_imap_remove(*map, *key)); }
+void tky_cl_imap_keys(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_imap_keys(*map)); }
+void tky_cl_imap_values(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_imap_values(*map)); }
+void tky_cl_imap_entries(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_imap_entries(*map)); }
+void tky_cl_imap_from_list(TkyVal* dst, const TkyVal* list) { tky_cl_store(dst, tky_imap_from_list(*list)); }
+void tky_cl_imap_to_list(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_imap_to_list(*map)); }
+
+void tky_cl_set_empty(TkyVal* dst) { tky_cl_store(dst, tky_set_empty()); }
+int64_t tky_cl_set_len(const TkyVal* set) { return tky_set_len(*set); }
+uint8_t tky_cl_set_has(const TkyVal* set, const TkyVal* elem) { return tky_set_has(*set, *elem) ? 1U : 0U; }
+void tky_cl_set_add(TkyVal* dst, const TkyVal* set, const TkyVal* elem) { tky_cl_store(dst, tky_set_add(*set, *elem)); }
+void tky_cl_set_remove(TkyVal* dst, const TkyVal* set, const TkyVal* elem) { tky_cl_store(dst, tky_set_remove(*set, *elem)); }
+void tky_cl_set_union(TkyVal* dst, const TkyVal* a, const TkyVal* b) { tky_cl_store(dst, tky_set_union(*a, *b)); }
+void tky_cl_set_diff(TkyVal* dst, const TkyVal* a, const TkyVal* b) { tky_cl_store(dst, tky_set_diff(*a, *b)); }
+void tky_cl_set_from_list(TkyVal* dst, const TkyVal* list) { tky_cl_store(dst, tky_set_from_list(*list)); }
+void tky_cl_set_to_list(TkyVal* dst, const TkyVal* set) { tky_cl_store(dst, tky_set_to_list(*set)); }
+void tky_cl_set_to_array(TkyVal* dst, const TkyVal* set) { tky_cl_store(dst, tky_set_to_array(*set)); }
+
+void tky_cl_mut_array_new(TkyVal* dst) { tky_cl_store(dst, tky_mut_array_new()); }
+void tky_cl_mut_array_with_capacity(TkyVal* dst, int64_t cap) { tky_cl_store(dst, tky_mut_array_with_capacity(cap)); }
+int64_t tky_cl_mut_array_len(const TkyVal* arr) { return tky_mut_array_len(*arr); }
+void tky_cl_mut_array_get(TkyVal* dst, const TkyVal* arr, int64_t idx) { tky_cl_store(dst, tky_mut_array_get(*arr, idx)); }
+void tky_cl_mut_array_set(const TkyVal* arr, int64_t idx, const TkyVal* val) { tky_mut_array_set(*arr, idx, *val); }
+void tky_cl_mut_array_push(const TkyVal* arr, const TkyVal* val) { tky_mut_array_push(*arr, *val); }
+void tky_cl_mut_array_pop(TkyVal* dst, const TkyVal* arr) { tky_cl_store(dst, tky_mut_array_pop(*arr)); }
+void tky_cl_mut_array_clear(const TkyVal* arr) { tky_mut_array_clear(*arr); }
+void tky_cl_mut_array_to_array(TkyVal* dst, const TkyVal* arr) { tky_cl_store(dst, tky_mut_array_to_array(*arr)); }
+void tky_cl_mut_array_from_array(TkyVal* dst, const TkyVal* arr) { tky_cl_store(dst, tky_mut_array_from_array(*arr)); }
+void tky_cl_mut_array_to_list(TkyVal* dst, const TkyVal* arr) { tky_cl_store(dst, tky_mut_array_to_list(*arr)); }
+void tky_cl_mut_array_from_list(TkyVal* dst, const TkyVal* list) { tky_cl_store(dst, tky_mut_array_from_list(*list)); }
+
+void tky_cl_mut_map_new(TkyVal* dst) { tky_cl_store(dst, tky_mut_map_new()); }
+int64_t tky_cl_mut_map_len(const TkyVal* map) { return tky_mut_map_len(*map); }
+uint8_t tky_cl_mut_map_has(const TkyVal* map, const TkyVal* key) { return tky_mut_map_has(*map, *key) ? 1U : 0U; }
+void tky_cl_mut_map_get_opt(TkyVal* dst, const TkyVal* map, const TkyVal* key) { tky_cl_store(dst, tky_mut_map_get_opt(*map, *key)); }
+void tky_cl_mut_map_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val) { tky_cl_store(dst, tky_mut_map_get_or(*map, *key, *def_val)); }
+void tky_cl_mut_map_set(const TkyVal* map, const TkyVal* key, const TkyVal* val) { tky_mut_map_set(*map, *key, *val); }
+void tky_cl_mut_map_remove(const TkyVal* map, const TkyVal* key) { tky_mut_map_remove(*map, *key); }
+void tky_cl_mut_map_clear(const TkyVal* map) { tky_mut_map_clear(*map); }
+void tky_cl_mut_map_keys(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_mut_map_keys(*map)); }
+void tky_cl_mut_map_values(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_mut_map_values(*map)); }
+void tky_cl_mut_map_to_map(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_mut_map_to_map(*map)); }
+void tky_cl_mut_map_from_map(TkyVal* dst, const TkyVal* map) { tky_cl_store(dst, tky_mut_map_from_map(*map)); }
+
+void tky_cl_mut_set_new(TkyVal* dst) { tky_cl_store(dst, tky_mut_set_new()); }
+int64_t tky_cl_mut_set_len(const TkyVal* set) { return tky_mut_set_len(*set); }
+uint8_t tky_cl_mut_set_has(const TkyVal* set, const TkyVal* elem) { return tky_mut_set_has(*set, *elem) ? 1U : 0U; }
+void tky_cl_mut_set_add(const TkyVal* set, const TkyVal* elem) { tky_mut_set_add(*set, *elem); }
+void tky_cl_mut_set_remove(const TkyVal* set, const TkyVal* elem) { tky_mut_set_remove(*set, *elem); }
+void tky_cl_mut_set_clear(const TkyVal* set) { tky_mut_set_clear(*set); }
+void tky_cl_mut_set_to_set(TkyVal* dst, const TkyVal* set) { tky_cl_store(dst, tky_mut_set_to_set(*set)); }
+void tky_cl_mut_set_from_set(TkyVal* dst, const TkyVal* set) { tky_cl_store(dst, tky_mut_set_from_set(*set)); }
+void tky_cl_mut_set_to_list(TkyVal* dst, const TkyVal* set) { tky_cl_store(dst, tky_mut_set_to_list(*set)); }
+
+void tky_cl_mut_buf_new(TkyVal* dst) { tky_cl_store(dst, tky_mut_buf_new()); }
+void tky_cl_mut_buf_with_capacity(TkyVal* dst, int64_t cap) { tky_cl_store(dst, tky_mut_buf_with_capacity(cap)); }
+int64_t tky_cl_mut_buf_len(const TkyVal* buf) { return tky_mut_buf_len(*buf); }
+int64_t tky_cl_mut_buf_byte_at(const TkyVal* buf, int64_t idx) { return tky_mut_buf_byte_at(*buf, idx); }
+void tky_cl_mut_buf_push_byte(const TkyVal* buf, int64_t b) { tky_mut_buf_push_byte(*buf, b); }
+void tky_cl_mut_buf_push_str(const TkyVal* buf, const TkyVal* s) { tky_mut_buf_push_str(*buf, *s); }
+void tky_cl_mut_buf_slice(TkyVal* dst, const TkyVal* buf, int64_t start, int64_t end) { tky_cl_store(dst, tky_mut_buf_slice(*buf, start, end)); }
+void tky_cl_mut_buf_clear(const TkyVal* buf) { tky_mut_buf_clear(*buf); }
+void tky_cl_mut_buf_to_string(TkyVal* dst, const TkyVal* buf) { tky_cl_store(dst, tky_mut_buf_to_string(*buf)); }
+void tky_cl_mut_buf_from_string(TkyVal* dst, const TkyVal* s) { tky_cl_store(dst, tky_mut_buf_from_string(*s)); }
 
 int tky_cl_main(int argc, char** argv, TkyMainFn entry) {
     tky_set_args(argc, argv);

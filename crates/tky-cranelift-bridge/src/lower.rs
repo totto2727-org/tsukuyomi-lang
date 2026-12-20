@@ -1940,6 +1940,566 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
+            BuiltinOp::FsWriteBuffer => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_fs_write_buffer", &[p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::RtCowReuses => {
+                let fref = self.get_extern_fref("tky_cl_cow_reuses", &[], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::ArrayEmpty => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_array_empty", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::ArrayFromList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_array_from_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::ArrayToList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_array_to_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::ArrayLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_array_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::ArrayGet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_array_get", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::ArrayGetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_array_get_opt", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::ArrayPush => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_array_push", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::ArraySet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_array_set", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::ArraySlice => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::ArrayConcat => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_array_concat", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::ArrayMap => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_array_map", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayFold => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_fold",
+                    &[p, p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call =
+                    self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, a2, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayFilter => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_array_filter", &[p, p, p, p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ImapEmpty => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_imap_empty", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::ImapLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_imap_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::ImapHas => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_imap_has", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0, a1]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::ImapGetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_imap_get_opt", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::ImapGetOr => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_imap_get_or", &[p, p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1, a2]);
+            }
+            BuiltinOp::ImapSet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_imap_set", &[p, p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1, a2]);
+            }
+            BuiltinOp::ImapRemove => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_imap_remove", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::ImapKeys => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_imap_keys", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::ImapValues => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_imap_values", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::ImapEntries => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_imap_entries", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::ImapFromList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_imap_from_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::ImapToList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_imap_to_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::SetEmpty => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_set_empty", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::SetLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_set_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::SetHas => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_set_has", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0, a1]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::SetAdd => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_set_add", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::SetRemove => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_set_remove", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::SetUnion => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_set_union", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::SetDiff => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_set_diff", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::SetFromList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_set_from_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::SetToList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_set_to_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::SetToArray => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_set_to_array", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutArrayNew => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_mut_array_new", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::MutArrayWithCapacity => {
+                let d = self.local_ptr(dst);
+                let cap = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_with_capacity", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, cap]);
+            }
+            BuiltinOp::MutArrayLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutArrayGet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_get", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::MutArraySet => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_set", &[p, types::I64, p], None);
+                self.builder.ins().call(fref, &[a0, idx, a2]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutArrayPush => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_push", &[p, p], None);
+                self.builder.ins().call(fref, &[a0, a1]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutArrayPop => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_pop", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutArrayClear => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_clear", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutArrayToArray => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_to_array", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutArrayFromArray => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_from_array", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutArrayToList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_to_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutArrayFromList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_from_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutMapNew => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_mut_map_new", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::MutMapLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutMapHas => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_has", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0, a1]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::MutMapGetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_get_opt", &[p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1]);
+            }
+            BuiltinOp::MutMapGetOr => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_get_or", &[p, p, p, p], None);
+                self.builder.ins().call(fref, &[d, a0, a1, a2]);
+            }
+            BuiltinOp::MutMapSet => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_set", &[p, p, p], None);
+                self.builder.ins().call(fref, &[a0, a1, a2]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutMapRemove => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_remove", &[p, p], None);
+                self.builder.ins().call(fref, &[a0, a1]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutMapClear => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_clear", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutMapKeys => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_keys", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutMapValues => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_values", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutMapToMap => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_to_map", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutMapFromMap => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_map_from_map", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutSetNew => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_mut_set_new", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::MutSetLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutSetHas => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_has", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0, a1]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::MutSetAdd => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_add", &[p, p], None);
+                self.builder.ins().call(fref, &[a0, a1]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutSetRemove => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_remove", &[p, p], None);
+                self.builder.ins().call(fref, &[a0, a1]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutSetClear => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_clear", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutSetToSet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_to_set", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutSetFromSet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_from_set", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutSetToList => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_set_to_list", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutBufNew => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_new", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::MutBufWithCapacity => {
+                let d = self.local_ptr(dst);
+                let cap = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_with_capacity", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, cap]);
+            }
+            BuiltinOp::MutBufLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutBufByteAt => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_byte_at", &[p, types::I64], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0, idx]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutBufPushByte => {
+                let a0 = self.local_ptr(args[0]);
+                let b = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_push_byte", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[a0, b]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufPushStr => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_push_str", &[p, p], None);
+                self.builder.ins().call(fref, &[a0, a1]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufSlice => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::MutBufClear => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_clear", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufToString => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_to_string", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::MutBufFromString => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_from_string", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
         }
     }
 
