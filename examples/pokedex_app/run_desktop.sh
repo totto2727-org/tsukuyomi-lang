@@ -15,6 +15,25 @@ SWIFT_BRIDGE_C="${ROOT_DIR}/bridges/swift/csrc/tky_swift_bridge.c"
 SWIFT_BRIDGE_SRC="${ROOT_DIR}/bridges/swift/src/TkySwiftBridge.swift"
 APPKIT_HOST_SRC="${ROOT_DIR}/bridges/swift/src/TkyAppKitHost.swift"
 
+RUN_MODE="smoke"
+PASSTHRU_ARGS=()
+for arg in "$@"; do
+  case "${arg}" in
+    --build-only)
+      RUN_MODE="build-only"
+      ;;
+    --gui)
+      RUN_MODE="gui"
+      ;;
+    --smoke)
+      RUN_MODE="smoke"
+      ;;
+    *)
+      PASSTHRU_ARGS+=("${arg}")
+      ;;
+  esac
+done
+
 if [[ ! -f "${LIB_TKY_RT}" || ! -f "${LIB_LAYOUT}" ]]; then
   echo "ERROR: prebuilt runtime or layout bridge missing" >&2
   exit 1
@@ -71,4 +90,14 @@ cp "${SCRIPT_DIR}/desktop/Info.plist" "${APP_DIR}/Contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict "${APP_DIR}"
 echo "CODESIGN_DESKTOP=OK (${APP_DIR})"
 
-"${APP_DIR}/Contents/MacOS/pokedex" "$@"
+case "${RUN_MODE}" in
+  build-only)
+    echo "Launch GUI with: open \"${APP_DIR}\""
+    ;;
+  gui)
+    exec "${APP_DIR}/Contents/MacOS/pokedex" ${PASSTHRU_ARGS[@]+"${PASSTHRU_ARGS[@]}"}
+    ;;
+  smoke)
+    exec "${APP_DIR}/Contents/MacOS/pokedex" --smoke ${PASSTHRU_ARGS[@]+"${PASSTHRU_ARGS[@]}"}
+    ;;
+esac
