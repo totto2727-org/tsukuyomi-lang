@@ -1,81 +1,171 @@
-# Tsukuyomi (`tky`) — Self-Hosted Compiler, Formal Verification & M:N Parallel Runtime
+# Tsukuyomi
 
-Tsukuyomi (`tky`) is a statically typed, **100% self-hosted** functional language with MoonBit-inspired packages and visibility (`pub` vs `pub(all)`), Haskell/ML offside-rule syntax, row-polymorphic typed errors and capabilities (`A ! E with R`), effectful/scoped `Layer`s with strict LIFO release, Evidence Passing, Perceus atomic reference counting, native formal methods (`tky prove`), opt-in local multi-shot continuations (POPL 2024 control-flow linearity + selective CPS), `TKY-ABI` zero-copy C/Rust FFI, embedded `expo/ibex` `foreign ts` native sideloading, an M:N multi-core stackful fiber runtime (C11 via `clang` and direct Cranelift machine code), a zero-LLVM direct WebAssembly backend with real `effect@4.1.5` V8 JSPI wrappers, a pure-`.tky` LSP server (`tky lsp`), and a bundled `.tky` `std/` library.
+Tsukuyomi (`tky`) is a statically typed, self-hosted functional language with typed effects and capabilities (`A ! E with R`), deterministic LIFO `Scope` finalizers, Perceus atomic reference counting, native formal verification (`tky prove`), and M:N parallel fibers.
 
-The entire compiler (`compiler/*` + `cmd/tky/`) is written in `.tky`, achieves `stage2.c == stage3.c` byte-for-byte fixed-point self-hosting, and compiles itself to both a native binary (`_build/bin/tky`) and a single-file WebAssembly compiler (`_build/wasm/tsukuyomi.wasm`). All 10 Stage 0 Rust compiler crates have been removed from `HEAD` and archived at commit `7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3` (tag `stage0-rust-bootstrap`); see [BOOTSTRAP.md](BOOTSTRAP.md).
+## Usage
 
-## Repository Layout
+Run the language-core and quoting demo to verify closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting, `comptime` folding, and `@simd` parity:
 
-### Self-Hosted `.tky` Compiler (`tky.mod` = `"tsukuyomi"`)
-- `compiler/pkg/`: `tky.mod` & `tky.pkg` manifest parser (`c_sources`, `native_libs`), bundled `std/` auto-discovery, multi-file package discovery, topological sort, and import cycle detection.
-- `compiler/syntax/`: Indentation-sensitive (offside-rule) lexer, AST, and recursive-descent/Pratt parser (generic ADTs, refinements, contracts, `flow`, `multishot capability`, `effect layer`, `scoped layer`, `handle`, `foreign c|rust|ts`).
-- `compiler/types/`: Multi-file package name resolution (`@alias.symbol`), `pub` vs `pub(all)` visibility enforcement, Hindley-Milner / bidirectional type + row-effect checker (`A ! E with R`, `Layer<ROut, E, RIn>`, `catch` error subtraction, `Effect.provide`, `Effect.ensuring`, `Effect.onInterrupt`, `Effect.timeout`, `Effect.retry`, `Layer.provideMerge`, match exhaustiveness, POPL 2024 control-flow linearity, and static unused-code checks).
-- `compiler/json/`: Pure-`.tky` JSON AST, recursive-descent parser, escaped serializer, and object helpers.
-- `compiler/prove/`: Pure-`.tky` Fourier-Motzkin linear integer arithmetic solver (`where`, `requires`, `ensures` obligations with counterexample witnesses) and FSL 5 state-machine `flow` transpiler backed by `fslc verify`.
-- `compiler/mir/`: Core IR lowering with Evidence Passing, closure conversion, selective Perceus-RC CPS for `multishot` functions, reachability DCE, Perceus RC insertion, compiler-inserted `tky_safepoint(ctx)` checks, and `MirWireProgram` JSON serialization (`wire_json.tky`).
-- `compiler/codegen_c/`: Emits strict warning-clean C11 (`-Wall -Wextra -Werror=unused-*`, optional `--emit-header` `<module>_abi.h` + static archive, optional `libtky_ibex.a` linking for `foreign ts`) adhering to `TKY-ABI`.
-- `compiler/codegen_cranelift/`: Pure-`.tky` Cranelift backend driver invoking `tky-cranelift-emit` and linking `_build/cranelift/<mod>.o` with `libtky_rt.a`.
-- `compiler/codegen_wasm/`: Zero-LLVM pure-`.tky` direct WebAssembly binary encoder with Perceus RC, `IBSL v1` linear-memory `Slab`, safepoints, fiber-parking sync primitives, and conditional `WrapperFeatures`-driven V8 JSPI (`WebAssembly.promising` / `Suspending`) + real `effect@4.1.5` `.mjs` / `.d.ts` wrappers (`SlabView`).
-- `compiler/lsp/`: Pure-`.tky` JSON-RPC 2.0 `Content-Length` stdio Language Server (`tky lsp`) with in-memory overlay diagnostics (`pkg` + `syntax` + `types` + `prove`), `A ! E with R` / `Layer` / contract hover, and cross-package definition navigation.
-- `cmd/tky/`: Full `tky` CLI (`check`, `prove`, `build`, `run`, `test`, `lsp`, `emit-c`).
-
-### Minimal Native Runtime & Bridge Crates (`crates/`)
-- `crates/tky-runtime`: C11 + `aarch64`/`x86_64` assembly M:N stackful fiber scheduler (`libtky_rt.a`) with `mmap` guard pages, post-switch enqueue safety, non-blocking timer min-heap, structured concurrency, fiber-parking `Deferred`/`Queue`/`Semaphore`, uninterruptible `Scope.acquireRelease` LIFO finalizers, thread-safe Perceus RC with global leak counter (`tky_live_allocations()`), TSan fiber hooks, and `IBSL v1` 64-byte-aligned `Slab`.
-- `crates/tky-cranelift-bridge`: Standalone zero-`tky-*`-dependency Cranelift MIR-JSON -> native `.o` emitter (`tky-cranelift-emit` + `libtky_cranelift_bridge.a`).
-- `crates/tky-ibex-bridge`: Optional staticlib (`libtky_ibex.a`) embedding `expo/ibex` for Node-free in-process `foreign ts` execution with zero-copy `IBSL v1` `Slab`, `.tky` `Layer` callbacks, and Ibex CapSec isolation.
-
-### Standard Library, Specs & Scripts
-- `std/`: Bundled pure-`.tky` standard packages (`@core`, `@option`, `@result` + generic `Option`/`Result` prelude ADTs), stripped automatically by MIR DCE when unused.
-- `specs/` & `.ael/`: FSL 5 runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`), TLA+ multi-worker scheduler spec (`mn_scheduler_wakeup.tla`), TSan stress harness, and AEL architecture checks.
-- `scripts/bootstrap.sh` & `scripts/test.sh`: Cold git-history bootstrap (`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`) and full E2E verification suite.
-
-## Quick Start
-
-```sh
-# 1. Cold bootstrap from git history (7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3) -> _build/bin/tky & _build/wasm/tsukuyomi.wasm
-./scripts/bootstrap.sh
-
-# 2. Run the full verification & E2E test suite
-./scripts/test.sh
-
-# 3. Direct CLI usage with the self-hosted compiler
-./_build/bin/tky test .
-./_build/bin/tky test examples/parallel_demo
-TKY_WORKERS=4 ./_build/bin/tky run examples/parallel_demo
-TKY_WORKERS=4 ./_build/bin/tky run --backend cranelift examples/parallel_demo
-./_build/bin/tky prove examples/advanced_demo
-./_build/bin/tky run examples/advanced_demo
-./_build/bin/tky run examples/ibex_sideload_demo
-./_build/bin/tky run examples/effect_stdlib_demo
-./_build/bin/tky run --backend cranelift examples/effect_stdlib_demo
-./_build/bin/tky run --target wasm examples/effect_stdlib_demo
-./_build/bin/tky run --target wasm examples/wasm_jspi_demo
-./_build/bin/tky lsp
+```bash
+tky run examples/lang_core_quote_demo
 ```
 
-## Built-in Effect/Layer Forms & `@` Namespaces
+Expected result:
 
-- Effect & Layer forms: `capability`, `multishot capability`, `layer`, `effect layer`, `scoped layer`, `Layer.provideMerge`, `Effect.provide`, `Effect.ensuring`, `Effect.onInterrupt`, `Effect.timeout`, `Effect.retry`, `catch`, `raise`, `handle`, `flow`
-- Built-in error types: `RefinementError` (`900001`), `IoError` (`900002`), `TsEvalError` (`900003`), `TimeoutError` (`900004`)
-- `@io`: `println`, `print`, `eprintln`, `readLine`, `readBytes`
-- `@clock`: `sleepMs`, `nowMs`, `timeout`
-- `@fiber`: `zip`, `all`, `race`, `fork`, `join`, `yieldNow`, `workerId`
-- `@scope`: `acquireRelease`
-- `@schedule`: `recurs`, `spaced`, `exponential`, `maxRetries`
-- `@deferred`: `make`, `succeed`, `await`
-- `@queue`: `bounded`, `unbounded`, `offer`, `take`, `size`
-- `@semaphore`: `make`, `withPermits`
-- `@slab`: `fromList`, `len`, `get`
-- `@int`: `toString`
-- `@str`: `concat`, `len`, `byteAt`, `slice`, `fromByte`, `parseInt`, `contains`, `startsWith`, `endsWith`, `trim`, `split`
-- `@buf`: `new`, `pushStr`, `pushByte`, `len`, `toString`
-- `@vec`: `new`, `push`, `get`, `set`, `len`, `toList`
-- `@map`: `new`, `set`, `getOr`, `has`, `remove`, `keys`
-- `@list`: `map`, `fold`, `len`, `get`
-- `@ref`: `new`, `get`, `set`, `inc`
-- `@fs`: `readFile`, `writeFile`, `writeBuf`, `listDir`, `isDir`, `exists`, `mkdirAll`
-- `@env`: `args`, `getOr`
-- `@proc`: `run`, `capture`
-- `@test`: `assertEq`, `assertTrue`
-- `@rt`: `liveAllocations`
-- Bundled `std/` packages: `@core`, `@option`, `@result`
+```text
+LANG_CORE_QUOTE_DEMO_OK
+```
+
+Run unified formatting, lint, and type verification across a workspace (or pass `--fix` to format files in place):
+
+```bash
+tky check .
+tky check --fix .
+```
+
+Expected result:
+
+```text
+0 errors
+```
+
+Verify refinement types (`where`), contracts (`requires` / `ensures`), and FSL 5 state-machine flows:
+
+```bash
+tky prove examples/advanced_demo
+```
+
+Expected result:
+
+```text
+proved
+```
+
+Build a WebAssembly module for V8 JSPI environments with an `effect@4.1.5` `.mjs` / `.d.ts` wrapper:
+
+```bash
+tky build --target wasm-jspi --emit-js examples/wasm_jspi_demo
+```
+
+Expected result:
+
+```text
+examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.wasm
+examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.mjs
+examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.d.ts
+```
+
+Run a single-file `.tkyx` script through the Wasmtime self-host verifier:
+
+```bash
+tkyx ./scripts/test_wasm_selfhost.tkyx
+```
+
+Expected result:
+
+```text
+PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run with live_allocations=0
+```
+
+## Key features
+
+- **Effect, Layer, and Scope model**: Row-polymorphic typed errors and capabilities (`A ! E with R`), `capability`, `multishot capability`, `effect layer`, `scoped layer`, `Layer.provideMerge` pipelines, and uninterruptible LIFO `@scope.acquireRelease` finalizers on an M:N stackful fiber runtime.
+- **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, direct Cranelift lowering, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization (`rattle` and `zerolang` design). Unproven, aliased, or budget-exceeded sites keep full runtime checks.
+- **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for Acadia-style `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
+- **Cranelift dev default, C11 release, and Wasm 3-target split**: Uses Cranelift by default for fast development builds, C11 for `--release` native builds, and a zero-LLVM WebAssembly encoder split into three explicit targets (`wasm-core` with optional temporary `--asyncify`, `wasm-jspi`, and `wasm-cm`; no `--target wasm` alias). Supports `--emit-js`, `--emit-wit`, `wasm-opt -O3`, and single-file `tky.wasm` execution via Wasmtime.
+- **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded `expo/ibex` CapSec sandbox), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
+- **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky cf` with local multi-cluster `workerd`, Atlas-style `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
+
+## Prerequisites
+
+- **Nix flake route**: Nix with flakes enabled.
+- **Source build route**: `clang`, `rustc` and `cargo`, and `git` (plus `wasmtime`, `binaryen`, and `wasm-tools` for WebAssembly targets).
+- **Optional target toolchains**: `go` for `foreign go` unified `c-archive` builds, Swift 6.3 or JDK/Kotlin for native host bridges, and Node.js 24+ for JSPI wrapper consumers or `vp run ci`.
+
+## Setup
+
+### Run without installing
+
+```bash
+nix run github:totto2727-org/tsukuyomi-lang -- --help
+nix run github:totto2727-org/tsukuyomi-lang#tkyx -- ./scripts/test_wasm_selfhost.tkyx
+```
+
+### Install
+
+```bash
+nix profile install github:totto2727-org/tsukuyomi-lang
+```
+
+### Nix flake
+
+```nix
+{
+  inputs = {
+    tsukuyomi.url = "github:totto2727-org/tsukuyomi-lang";
+  };
+
+  outputs = { self, tsukuyomi, ... }: {
+    # Add tsukuyomi.overlays.default to nixpkgs overlays or use tsukuyomi.packages.<system>.default.
+    # For pure sandbox builds, override package.nix with seedWasm (prebuilt tky.wasm) or seedC.
+  };
+}
+```
+
+## API
+
+### `tky`
+
+Core compiler, verifier, formatter, and build CLI. Run `tky build`, `tky run`, `tky check [--fix]`, `tky fmt`, `tky test`, `tky prove`, `tky lsp`, `tky emit-c`, `tky package`, `tky dev`, `tky go-archive --emit-go`, or `tky --schema` for the JSON CLI schema.
+
+```bash
+tky build --backend cranelift .
+tky build --release .
+tky build --target wasm-core --asyncify --emit-js examples/wasm_cm_demo/asyncify_demo_app
+tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/core_sync_app
+```
+
+### `tkyx`
+
+Single-file script and tool runner using `#!/usr/bin/env tkyx` and `---` frontmatter (`import`, `deps`, `link`, `c_sources`, `native_libs`).
+
+```bash
+tkyx --help
+```
+
+### `tky cf`
+
+Declarative Cloudflare Workers deployment and local multi-cluster `workerd` orchestration (`dev`, `deploy`, `preview`, `rollback`, `tail`, `resources`).
+
+```bash
+tky cf dev --cluster local
+```
+
+### `tky db`
+
+Atlas-style schema inspection, diffing, checksum verification, destructive-change linting, and transactional migrations (`schema`, `migrate`).
+
+```bash
+tky db migrate lint --dialect sqlite --migrations-dir migrations
+```
+
+### `tky ide`
+
+Semantic code intelligence commands (`tky ide`, `tky info`, `tky explain`, `tky doc`, `tky coverage`, `tky bench`, `tky work`, `tky tree`, `tky metadata`).
+
+```bash
+tky ide --help
+tky explain --help
+```
+
+For standard library coverage across `moonbitlang/core`, `moonbitlang/x`, `moonbitstack`, `Effect-TS/effect`, and platform specifications, see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
+## Development
+
+For repository layout, contributor workflows, `vp run ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For cold bootstrapping from Git history and `tky.wasm` Wasmtime seed execution, see [BOOTSTRAP.md](BOOTSTRAP.md).
+
+## License
+
+MIT
+
+_This README was generated from the [write-readme skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-readme/SKILL.md) and [README template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-readme/assets/template.md.jinja)._

@@ -1,0 +1,319 @@
+{
+  lib,
+  stdenv,
+  rustPlatform,
+  clang,
+  makeWrapper,
+  wasmtime,
+  binaryen,
+  wasm-tools,
+  seedWasm ? null,
+  seedC ? null,
+  enableIbexBridge ? false,
+  ibexSrc ? null,
+}:
+let
+  cleanRoot = lib.cleanSourceWith {
+    src = ./.;
+    filter =
+      path: type:
+      let
+        base = baseNameOf path;
+      in
+      !(
+        base == "_build"
+        || base == "target"
+        || base == "node_modules"
+        || base == ".git"
+        || base == ".ael"
+        || base == ".vite"
+        || base == "states"
+      );
+  };
+
+  tkyWorkspaceBridges = rustPlatform.buildRustPackage {
+    pname = "tky-workspace-bridges";
+    version = "0.2.0";
+    src = cleanRoot;
+    cargoLock = {
+      lockFile = ./Cargo.lock;
+    };
+    nativeBuildInputs = [ clang ];
+    # build.rs hardcodes /usr/bin/clang, which is absent in Nix sandboxes.
+    postPatch = ''
+      substituteInPlace crates/tky-runtime/build.rs \
+        --replace-fail '"/usr/bin/clang"' '"${clang}/bin/clang"'
+    '';
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      rt_archive="$(find target -path '*/release/build/tky-runtime-*/out/libtky_rt.a' | head -n 1)"
+      test -n "$rt_archive"
+      cp -f "$rt_archive" "$out/lib/libtky_rt.a"
+      cl_archive="$(find target -path '*/release/libtky_cranelift_bridge.a' | head -n 1)"
+      test -n "$cl_archive"
+      cp -f "$cl_archive" "$out/lib/libtky_cranelift_bridge.a"
+      cp -f crates/tky-cranelift-bridge/include/tky_cranelift_bridge.h "$out/include/"
+    '';
+  };
+
+  tkySqliteBridge = rustPlatform.buildRustPackage {
+    pname = "tky-sqlite-bridge";
+    version = "0.1.0";
+    src = lib.cleanSource ./crates/tky-sqlite-bridge;
+    cargoLock = {
+      lockFile = ./crates/tky-sqlite-bridge/Cargo.lock;
+    };
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      sq_archive="$(find target -path '*/release/libtky_sqlite_bridge.a' | head -n 1)"
+      test -n "$sq_archive"
+      cp -f "$sq_archive" "$out/lib/libtky_sqlite_bridge.a"
+      cp -f include/tky_sqlite_bridge.h "$out/include/"
+    '';
+  };
+
+  tkyUiLayoutBridge = rustPlatform.buildRustPackage {
+    pname = "tky-ui-layout-bridge";
+    version = "0.1.0";
+    src = lib.cleanSource ./crates/tky-ui-layout-bridge;
+    cargoLock = {
+      lockFile = ./crates/tky-ui-layout-bridge/Cargo.lock;
+    };
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      ui_archive="$(find target -path '*/release/libtky_ui_layout_bridge.a' | head -n 1)"
+      test -n "$ui_archive"
+      cp -f "$ui_archive" "$out/lib/libtky_ui_layout_bridge.a"
+      cp -f include/tky_ui_layout_bridge.h "$out/include/"
+    '';
+  };
+
+  tkyWasmtimeBridge = rustPlatform.buildRustPackage {
+    pname = "tky-wasmtime-bridge";
+    version = "0.1.0";
+    src = lib.cleanSource ./crates/tky-wasmtime-bridge;
+    cargoLock = {
+      lockFile = ./crates/tky-wasmtime-bridge/Cargo.lock;
+    };
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      wt_archive="$(find target -path '*/release/libtky_wasmtime_bridge.a' | head -n 1)"
+      test -n "$wt_archive"
+      cp -f "$wt_archive" "$out/lib/libtky_wasmtime_bridge.a"
+      cp -f include/tky_wasmtime_bridge.h "$out/include/"
+    '';
+  };
+
+  optionalIbexAttrs = lib.optionalAttrs (enableIbexBridge && ibexSrc != null) {
+    ibexBridge = rustPlatform.buildRustPackage {
+      pname = "tky-ibex-bridge";
+      version = "0.1.0";
+      src = lib.cleanSource ./crates/tky-ibex-bridge;
+      cargoLock = {
+        lockFile = ./crates/tky-ibex-bridge/Cargo.lock;
+      };
+      postPatch = ''
+        substituteInPlace Cargo.toml \
+          --replace-fail '/Users/totto2727/.orca/bots/ai/work/repos/ibex' '${ibexSrc}'
+      '';
+      doCheck = false;
+      postInstall = ''
+        mkdir -p "$out/lib" "$out/include"
+        ib_archive="$(find target -path '*/release/libtky_ibex.a' | head -n 1)"
+        test -n "$ib_archive"
+        cp -f "$ib_archive" "$out/lib/libtky_ibex.a"
+        cp -f include/tky_ibex_bridge.h "$out/include/"
+      '';
+    };
+  };
+
+  linkExtraFlags = lib.optionals stdenv.hostPlatform.isLinux [
+    "-ldl"
+    "-lpthread"
+    "-lm"
+  ] ++ lib.optionals stdenv.hostPlatform.isDarwin [
+    "-lpthread"
+    "-lm"
+  ];
+in
+stdenv.mkDerivation {
+  pname = "tsukuyomi";
+  version = "0.2.0";
+  src = cleanRoot;
+
+  nativeBuildInputs = [
+    clang
+    makeWrapper
+    wasmtime
+    binaryen
+    wasm-tools
+  ];
+
+  dontConfigure = true;
+
+  buildPhase = ''
+    runHook preBuild
+
+    mkdir -p target/release
+    mkdir -p crates/tky-cranelift-bridge/target/release
+    mkdir -p crates/tky-sqlite-bridge/target/release
+    mkdir -p crates/tky-ui-layout-bridge/target/release
+    mkdir -p crates/tky-wasmtime-bridge/target/release
+
+    ln -sfn ${tkyWorkspaceBridges}/lib/libtky_rt.a target/release/libtky_rt.a
+    ln -sfn ${tkyWorkspaceBridges}/bin/tky-cranelift-emit target/release/tky-cranelift-emit
+    ln -sfn ${tkyWorkspaceBridges}/lib/libtky_cranelift_bridge.a crates/tky-cranelift-bridge/target/release/libtky_cranelift_bridge.a
+    ln -sfn ${tkySqliteBridge}/lib/libtky_sqlite_bridge.a crates/tky-sqlite-bridge/target/release/libtky_sqlite_bridge.a
+    ln -sfn ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a crates/tky-ui-layout-bridge/target/release/libtky_ui_layout_bridge.a
+    ln -sfn ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a crates/tky-wasmtime-bridge/target/release/libtky_wasmtime_bridge.a
+    ln -sfn ${tkyWasmtimeBridge}/bin/tky-wasmtime-run crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run
+
+    ${lib.optionalString (enableIbexBridge && ibexSrc != null) ''
+      mkdir -p crates/tky-ibex-bridge/target/release
+      ln -sfn ${optionalIbexAttrs.ibexBridge}/lib/libtky_ibex.a crates/tky-ibex-bridge/target/release/libtky_ibex.a
+    ''}
+
+    export TKY_STD_DIR="$PWD/std"
+    export TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"
+    export TKY_RT_LIB_PATH="${tkyWorkspaceBridges}/lib/libtky_rt.a"
+    export TKY_CRANELIFT_EMIT_BIN="${tkyWorkspaceBridges}/bin/tky-cranelift-emit"
+    export TKY_REPO_ROOT="$PWD"
+
+    stage_dir="$TMPDIR/tky-build"
+    mkdir -p "$stage_dir/bin" "$stage_dir/wasm"
+
+    ${
+      if seedWasm != null then
+        ''
+          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats ${seedWasm} -- emit-c "$PWD" "$stage_dir/seed.c"
+          clang -std=c11 -O2 \
+            -I "$TKY_RT_INCLUDE_DIR" \
+            "$stage_dir/seed.c" \
+            "$TKY_RT_LIB_PATH" \
+            ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
+            ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
+            ${lib.concatStringsSep " " linkExtraFlags} \
+            -o "$stage_dir/tky_stageA"
+        ''
+      else if seedC != null then
+        ''
+          clang -std=c11 -O2 \
+            -I "$TKY_RT_INCLUDE_DIR" \
+            ${seedC} \
+            "$TKY_RT_LIB_PATH" \
+            ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
+            ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
+            ${lib.concatStringsSep " " linkExtraFlags} \
+            -o "$stage_dir/tky_stageA"
+        ''
+      else
+        ''
+          echo "error: Tsukuyomi pure sandbox builds require seedWasm (prebuilt tky.wasm) or seedC (C11 bootstrap stage file)." >&2
+          echo "hint: pass --arg seedWasm ./_build/wasm/tky.wasm or --arg seedC ./_build/bootstrap/stageA.c" >&2
+          exit 1
+        ''
+    }
+
+    "$stage_dir/tky_stageA" emit-c "$PWD" "$stage_dir/stageA.c"
+    "$stage_dir/tky_stageA" build --no-cache "$PWD" -o "$stage_dir/bin/tky"
+    "$stage_dir/bin/tky" emit-c "$PWD" "$stage_dir/stageB.c"
+    cmp -s "$stage_dir/stageA.c" "$stage_dir/stageB.c"
+
+    "$stage_dir/bin/tky" build --no-cache cmd/tkyx -o "$stage_dir/bin/tkyx"
+    "$stage_dir/bin/tky" build --no-cache tools/fsl_testgen_target_tky -o "$stage_dir/bin/fsl-testgen-target-tky"
+    if ! "$stage_dir/bin/tky" build --no-cache --target wasm-core cmd/tky_wasm; then
+      "$stage_dir/bin/tky" build --no-cache --target wasm-core "$PWD"
+    fi
+    if [ -f _build/wasm/tky.wasm ]; then
+      cp -f _build/wasm/tky.wasm "$stage_dir/wasm/tky.wasm"
+    elif [ -f _build/wasm/tsukuyomi.wasm ]; then
+      cp -f _build/wasm/tsukuyomi.wasm "$stage_dir/wasm/tky.wasm"
+    fi
+
+    runHook postBuild
+  '';
+
+  installPhase = ''
+    runHook preInstall
+
+    stage_dir="$TMPDIR/tky-build"
+    share="$out/share/tsukuyomi"
+    mkdir -p "$out/bin" "$out/libexec/tsukuyomi" "$share/std" "$share/bridges" "$share/wasm" "$share/crates"
+
+    cp -r std/. "$share/std/"
+    cp -r bridges/. "$share/bridges/"
+    if [ -f "$stage_dir/wasm/tky.wasm" ]; then
+      install -m 0644 "$stage_dir/wasm/tky.wasm" "$share/wasm/tky.wasm"
+    fi
+
+    mkdir -p "$share/crates/tky-runtime/csrc" "$share/crates/tky-runtime/lib"
+    cp -r crates/tky-runtime/csrc/. "$share/crates/tky-runtime/csrc/"
+    install -m 0644 ${tkyWorkspaceBridges}/lib/libtky_rt.a "$share/crates/tky-runtime/lib/libtky_rt.a"
+
+    mkdir -p "$share/crates/tky-cranelift-bridge/include" "$share/crates/tky-cranelift-bridge/bin" "$share/crates/tky-cranelift-bridge/target/release"
+    install -m 0644 ${tkyWorkspaceBridges}/include/tky_cranelift_bridge.h "$share/crates/tky-cranelift-bridge/include/"
+    install -m 0755 ${tkyWorkspaceBridges}/bin/tky-cranelift-emit "$share/crates/tky-cranelift-bridge/bin/tky-cranelift-emit"
+    install -m 0644 ${tkyWorkspaceBridges}/lib/libtky_cranelift_bridge.a "$share/crates/tky-cranelift-bridge/target/release/libtky_cranelift_bridge.a"
+
+    mkdir -p "$share/crates/tky-sqlite-bridge/include" "$share/crates/tky-sqlite-bridge/target/release"
+    install -m 0644 ${tkySqliteBridge}/include/tky_sqlite_bridge.h "$share/crates/tky-sqlite-bridge/include/"
+    install -m 0644 ${tkySqliteBridge}/lib/libtky_sqlite_bridge.a "$share/crates/tky-sqlite-bridge/target/release/libtky_sqlite_bridge.a"
+
+    mkdir -p "$share/crates/tky-ui-layout-bridge/include" "$share/crates/tky-ui-layout-bridge/target/release"
+    install -m 0644 ${tkyUiLayoutBridge}/include/tky_ui_layout_bridge.h "$share/crates/tky-ui-layout-bridge/include/"
+    install -m 0644 ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a "$share/crates/tky-ui-layout-bridge/target/release/libtky_ui_layout_bridge.a"
+
+    mkdir -p "$share/crates/tky-wasmtime-bridge/include" "$share/crates/tky-wasmtime-bridge/bin" "$share/crates/tky-wasmtime-bridge/target/release"
+    install -m 0644 ${tkyWasmtimeBridge}/include/tky_wasmtime_bridge.h "$share/crates/tky-wasmtime-bridge/include/"
+    install -m 0755 ${tkyWasmtimeBridge}/bin/tky-wasmtime-run "$share/crates/tky-wasmtime-bridge/bin/tky-wasmtime-run"
+    install -m 0644 ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a "$share/crates/tky-wasmtime-bridge/target/release/libtky_wasmtime_bridge.a"
+
+    install -m 0755 "$stage_dir/bin/tky" "$out/libexec/tsukuyomi/tky"
+    install -m 0755 "$stage_dir/bin/tkyx" "$out/libexec/tsukuyomi/tkyx"
+    install -m 0755 "$stage_dir/bin/fsl-testgen-target-tky" "$out/bin/fsl-testgen-target-tky"
+    install -m 0755 ${tkyWorkspaceBridges}/bin/tky-cranelift-emit "$out/bin/tky-cranelift-emit"
+    install -m 0755 ${tkyWasmtimeBridge}/bin/tky-wasmtime-run "$out/bin/tky-wasmtime-run"
+
+    makeWrapper "$out/libexec/tsukuyomi/tky" "$out/bin/tky" \
+      --set-default TKY_STD_DIR "$share/std" \
+      --set-default TKY_RT_INCLUDE_DIR "$share/crates/tky-runtime/csrc" \
+      --set-default TKY_RT_LIB_PATH "$share/crates/tky-runtime/lib/libtky_rt.a" \
+      --set-default TKY_CRANELIFT_EMIT_BIN "$share/crates/tky-cranelift-bridge/bin/tky-cranelift-emit" \
+      --set-default TKY_REPO_ROOT "$share"
+
+    makeWrapper "$out/libexec/tsukuyomi/tkyx" "$out/bin/tkyx" \
+      --set-default TKY_BIN "$out/bin/tky" \
+      --set-default TKY_STD_DIR "$share/std" \
+      --set-default TKY_RT_INCLUDE_DIR "$share/crates/tky-runtime/csrc" \
+      --set-default TKY_RT_LIB_PATH "$share/crates/tky-runtime/lib/libtky_rt.a" \
+      --set-default TKY_CRANELIFT_EMIT_BIN "$share/crates/tky-cranelift-bridge/bin/tky-cranelift-emit" \
+      --set-default TKY_REPO_ROOT "$share"
+
+    runHook postInstall
+  '';
+
+  passthru = {
+    bridges = {
+      workspace = tkyWorkspaceBridges;
+      sqlite = tkySqliteBridge;
+      uiLayout = tkyUiLayoutBridge;
+      wasmtime = tkyWasmtimeBridge;
+    } // optionalIbexAttrs;
+  };
+
+  meta = {
+    description = "Self-hosted functional language with typed effects, Perceus RC, formal proving, and M:N parallel fibers";
+    homepage = "https://github.com/totto2727-org/tsukuyomi-lang";
+    license = lib.licenses.mit;
+    mainProgram = "tky";
+    platforms = [
+      "aarch64-darwin"
+      "aarch64-linux"
+      "x86_64-linux"
+    ];
+  };
+}
