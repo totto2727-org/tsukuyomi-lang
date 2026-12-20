@@ -1,0 +1,1655 @@
+-- Cloudflare Workers Effect capabilities, Scope helpers, and Cranelift-fast in-memory test Layers (@cloudflare)
+
+-- ============================================================================
+-- 1. CfD1 (bidirectional std/sql contract integration + fast in-memory engine)
+-- ============================================================================
+
+pub(all) record D1BatchEntry {
+  sql : String,
+  params : List @sql.SqlParam
+}
+
+pub(all) record D1BindingMeta {
+  bindingName : String,
+  databaseName : String,
+  backendMode : String,
+  endpoint : String
+}
+
+pub capability CfD1 {
+  meta : Unit -> D1BindingMeta ! Never,
+  configureMeta : D1BindingMeta -> Unit ! Never,
+  exec : String -> List @sql.SqlParam -> @sql.ExecResult ! [CfError],
+  query : String -> List @sql.SqlParam -> List @sql.SqlRow ! [CfError],
+  queryDecode : String -> List @sql.SqlParam -> (@sql.SqlRow -> a ! [@sql.SqlError]) -> List a ! [CfError],
+  batch : Array D1BatchEntry -> Array @sql.ExecResult ! [CfError],
+  beginTx : Unit -> Unit ! [CfError],
+  commitTx : Unit -> Unit ! [CfError],
+  rollbackTx : Unit -> Unit ! [CfError]
+}
+
+pub layer CfD1FromSqlClientLayer : CfD1 with { @sql.SqlClient } = {
+  meta = \_ -> D1BindingMeta {
+    bindingName = "DB",
+    databaseName = "sql-client-bridge",
+    backendMode = "sql-client",
+    endpoint = "layer:@sql.SqlClient"
+  },
+  configureMeta = \_ -> (),
+  exec = \sqlText params ->
+    (@sql.SqlClient.exec sqlText params)
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message })),
+  query = \sqlText params ->
+    (@sql.SqlClient.query sqlText params)
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message })),
+  queryDecode = \sqlText params dec ->
+    let rows =
+      (@sql.SqlClient.query sqlText params)
+        |> catch
+          | @sql.SqlError { message } ->
+            raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+    (@sql.decodeRows rows dec)
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message })),
+  batch = \entries ->
+    let n = @array.len entries
+    let out = @mutableArray.withCapacity n
+    let _ =
+      (@sql.SqlClient.beginTx ())
+        |> catch
+          | @sql.SqlError { message } ->
+            raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+    (
+      let res = d1BatchViaSqlLoop entries 0 n out
+      let _ =
+        (@sql.SqlClient.commitTx ())
+          |> catch
+            | @sql.SqlError { message } ->
+              raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+      res
+    )
+      |> catch
+        | CfError { kind, code, binding, message, status } ->
+          let _ =
+            (@sql.SqlClient.rollbackTx ())
+              |> catch
+                | @sql.SqlError { message = _ } -> ()
+          raise (CfError { kind = kind, code = code, binding = binding, message = message, status = status }),
+  beginTx = \_ ->
+    (@sql.SqlClient.beginTx ())
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message })),
+  commitTx = \_ ->
+    (@sql.SqlClient.commitTx ())
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message })),
+  rollbackTx = \_ ->
+    (@sql.SqlClient.rollbackTx ())
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+}
+
+fn d1BatchViaSqlLoop : Array D1BatchEntry -> Int -> Int -> MutableArray @sql.ExecResult -> Array @sql.ExecResult ! [CfError] with { @sql.SqlClient }
+fn d1BatchViaSqlLoop entries i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let entry = @array.get entries i
+    let res =
+      (@sql.SqlClient.exec entry.sql entry.params)
+        |> catch
+          | @sql.SqlError { message } ->
+            raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+    let _ = @mutableArray.push out res
+    d1BatchViaSqlLoop entries (i + 1) n out
+
+pub layer SqlClientFromCfD1Layer : @sql.SqlClient with { CfD1 } = {
+  exec = \sqlText params ->
+    (CfD1.exec sqlText params)
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message, status = _ } ->
+          raise (@sql.SqlError { message = message }),
+  query = \sqlText params ->
+    (CfD1.query sqlText params)
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message, status = _ } ->
+          raise (@sql.SqlError { message = message }),
+  queryDecode = \sqlText params dec ->
+    (CfD1.queryDecode sqlText params dec)
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message, status = _ } ->
+          raise (@sql.SqlError { message = message }),
+  beginTx = \_ ->
+    (CfD1.beginTx ())
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message, status = _ } ->
+          raise (@sql.SqlError { message = message }),
+  commitTx = \_ ->
+    (CfD1.commitTx ())
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message, status = _ } ->
+          raise (@sql.SqlError { message = message }),
+  rollbackTx = \_ ->
+    (CfD1.rollbackTx ())
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message, status = _ } ->
+          raise (@sql.SqlError { message = message })
+}
+
+-- Lightweight in-memory key-row D1 engine (supports CREATE TABLE, INSERT, SELECT, UPDATE, DELETE, batch, and transactions)
+record MemD1Table {
+  rows : Array @sql.SqlRow
+}
+
+record MemD1Snapshot {
+  tables : Map String MemD1Table,
+  nextRowId : Int
+}
+
+record MemD1State {
+  mu : Semaphore,
+  metaCell : MutableArray D1BindingMeta,
+  tables : MutableMap String MemD1Table,
+  nextRowIdRef : Ref,
+  txStack : MutableArray MemD1Snapshot
+}
+
+fn newMemD1State : Unit -> MemD1State
+fn newMemD1State () =
+  let metaCell = @mutableArray.new ()
+  let _ = @mutableArray.push metaCell (D1BindingMeta {
+    bindingName = "DB",
+    databaseName = "in-memory-d1",
+    backendMode = "memory",
+    endpoint = "memory://d1/default"
+  })
+  MemD1State {
+    mu = @semaphore.make 1,
+    metaCell = metaCell,
+    tables = @mutableMap.new (),
+    nextRowIdRef = @ref.new 0,
+    txStack = @mutableArray.new ()
+  }
+
+fn d1LowerAscii : String -> String
+fn d1LowerAscii s =
+  let n = @str.len s
+  let buf = @mutableBuffer.withCapacity n
+  let _ = d1LowerLoop s buf 0 n
+  @mutableBuffer.toString buf
+
+fn d1LowerLoop : String -> MutableBuffer -> Int -> Int -> Unit
+fn d1LowerLoop s buf i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let lb = if b >= 65 && b <= 90 then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf lb
+    d1LowerLoop s buf (i + 1) n
+
+fn d1StripSemi : String -> String
+fn d1StripSemi s =
+  let t = @str.trim s
+  let n = @str.len t
+  if n > 0 && @str.endsWith t ";" then @str.trim (@str.slice t 0 (n - 1)) else t
+
+fn d1ParamToVal : @sql.SqlParam -> @sql.SqlValue
+fn d1ParamToVal p =
+  match p with
+    | @sql.PNull -> @sql.VNull
+    | @sql.PInt n -> @sql.VInt n
+    | @sql.PBool b -> @sql.VBool b
+    | @sql.PString s -> @sql.VString s
+
+fn d1SqlValEqParam : @sql.SqlValue -> @sql.SqlParam -> Bool
+fn d1SqlValEqParam v p =
+  match v with
+    | @sql.VNull ->
+      match p with
+        | @sql.PNull -> true
+        | _ -> false
+    | @sql.VInt a ->
+      match p with
+        | @sql.PInt b -> a == b
+        | _ -> false
+    | @sql.VBool a ->
+      match p with
+        | @sql.PBool b -> a == b
+        | _ -> false
+    | @sql.VString a ->
+      match p with
+        | @sql.PString b -> a == b
+        | _ -> false
+
+fn d1ExtractAfterKeyword : String -> String -> String
+fn d1ExtractAfterKeyword trimmed lowerKw =
+  let lower = d1LowerAscii trimmed
+  let parts = @str.split lower lowerKw
+  if @list.len parts < 2 then ""
+  else
+    let prefixLen = @str.len (@list.get parts 0) + @str.len lowerKw
+    @str.trim (@str.slice trimmed prefixLen (@str.len trimmed))
+
+fn d1FirstWord : String -> String
+fn d1FirstWord s =
+  let t = @str.trim s
+  let n = @str.len t
+  let stop = d1FindIdentEnd t 0 n
+  @str.slice t 0 stop
+
+fn d1FindIdentEnd : String -> Int -> Int -> Int
+fn d1FindIdentEnd s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAt s i
+    let ok =
+      (b >= 97 && b <= 122)
+        || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57)
+        || b == 95
+    if ok then d1FindIdentEnd s (i + 1) n else i
+
+fn d1ExtractBetweenParens : String -> String
+fn d1ExtractBetweenParens s =
+  let n = @str.len s
+  let openIdx = d1FindByte s 40 0 n
+  if openIdx < 0 then ""
+  else
+    let closeIdx = d1FindByte s 41 (openIdx + 1) n
+    if closeIdx < 0 then ""
+    else @str.slice s (openIdx + 1) closeIdx
+
+fn d1FindByte : String -> Int -> Int -> Int -> Int
+fn d1FindByte s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else d1FindByte s target (i + 1) n
+
+fn d1SplitTrimmed : String -> String -> Array String
+fn d1SplitTrimmed s sep =
+  let parts = @str.split s sep
+  let n = @list.len parts
+  let out = @mutableArray.withCapacity n
+  let _ = d1SplitTrimLoop parts 0 n out
+  @mutableArray.toArray out
+
+fn d1SplitTrimLoop : List String -> Int -> Int -> MutableArray String -> Unit
+fn d1SplitTrimLoop parts i n out =
+  if i >= n then ()
+  else
+    let t = @str.trim (@list.get parts i)
+    let _ = if @str.len t > 0 then @mutableArray.push out t else ()
+    d1SplitTrimLoop parts (i + 1) n out
+
+fn d1BuildRowLoop : Array String -> List @sql.SqlParam -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue
+fn d1BuildRowLoop cols params i n acc =
+  if i >= n then acc
+  else
+    let col = @array.get cols i
+    let v = if i < @list.len params then d1ParamToVal (@list.get params i) else @sql.VNull
+    d1BuildRowLoop cols params (i + 1) n (@map.set acc col v)
+
+fn d1SnapshotTables : MutableMap String MemD1Table -> MemD1Snapshot
+fn d1SnapshotTables state =
+  MemD1Snapshot {
+    tables = @mutableMap.toMap state,
+    nextRowId = 0
+  }
+
+fn d1CopySnapLoop : MutableMap String MemD1Table -> Map String MemD1Table -> List String -> Int -> Int -> Unit
+fn d1CopySnapLoop dst src ks i n =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let emptyTbl = MemD1Table { rows = @array.empty () }
+    let _ = @mutableMap.set dst k (@map.getOr src k emptyTbl)
+    d1CopySnapLoop dst src ks (i + 1) n
+
+fn d1ExtractWhereCol : String -> @option.Option String
+fn d1ExtractWhereCol sqlText =
+  let lower = d1LowerAscii sqlText
+  if not (@str.contains lower " where ") then @option.None
+  else
+    let after = d1ExtractAfterKeyword sqlText " where "
+    let col = d1FirstWord after
+    if @str.len col == 0 then @option.None else @option.Some col
+
+fn d1FilterRowsLoop : Array @sql.SqlRow -> Int -> Int -> @option.Option String -> List @sql.SqlParam -> Int -> MutableArray @sql.SqlRow -> Unit
+fn d1FilterRowsLoop rows i n whereCol params paramIdx out =
+  if i >= n then ()
+  else
+    let row = @array.get rows i
+    let keep =
+      match whereCol with
+        | @option.None -> true
+        | @option.Some col ->
+          if paramIdx >= @list.len params then false
+          else
+            match @sql.rowGet row col with
+              | @option.None -> false
+              | @option.Some val -> d1SqlValEqParam val (@list.get params paramIdx)
+    let _ = if keep then @mutableArray.push out row else ()
+    d1FilterRowsLoop rows (i + 1) n whereCol params paramIdx out
+
+fn d1UpdateRowsLoop : Array @sql.SqlRow -> Int -> Int -> String -> @sql.SqlParam -> @option.Option String -> @sql.SqlParam -> MutableArray @sql.SqlRow -> Int -> (Array @sql.SqlRow, Int)
+fn d1UpdateRowsLoop rows i n setCol newVal whereCol whereVal out affected =
+  if i >= n then (@mutableArray.toArray out, affected)
+  else
+    let row = @array.get rows i
+    let matches =
+      match whereCol with
+        | @option.None -> true
+        | @option.Some col ->
+          match @sql.rowGet row col with
+            | @option.None -> false
+            | @option.Some val -> d1SqlValEqParam val whereVal
+    if matches then
+      let updated = @sql.rowFromMap (@map.set row.cols setCol (d1ParamToVal newVal))
+      let _ = @mutableArray.push out updated
+      d1UpdateRowsLoop rows (i + 1) n setCol newVal whereCol whereVal out (affected + 1)
+    else
+      let _ = @mutableArray.push out row
+      d1UpdateRowsLoop rows (i + 1) n setCol newVal whereCol whereVal out affected
+
+fn d1DeleteRowsLoop : Array @sql.SqlRow -> Int -> Int -> @option.Option String -> List @sql.SqlParam -> MutableArray @sql.SqlRow -> Int -> (Array @sql.SqlRow, Int)
+fn d1DeleteRowsLoop rows i n whereCol params out deleted =
+  if i >= n then (@mutableArray.toArray out, deleted)
+  else
+    let row = @array.get rows i
+    let matches =
+      match whereCol with
+        | @option.None -> true
+        | @option.Some col ->
+          if @list.len params == 0 then false
+          else
+            match @sql.rowGet row col with
+              | @option.None -> false
+              | @option.Some val -> d1SqlValEqParam val (@list.get params 0)
+    if matches then
+      d1DeleteRowsLoop rows (i + 1) n whereCol params out (deleted + 1)
+    else
+      let _ = @mutableArray.push out row
+      d1DeleteRowsLoop rows (i + 1) n whereCol params out deleted
+
+fn d1MemExecUnlocked : MemD1State -> String -> List @sql.SqlParam -> @sql.ExecResult ! [CfError]
+fn d1MemExecUnlocked st rawSql params =
+  let sqlText = d1StripSemi rawSql
+  let lower = d1LowerAscii sqlText
+  if @str.startsWith lower "create table " then
+    let rest0 = d1ExtractAfterKeyword sqlText "create table "
+    let rest = if @str.startsWith (d1LowerAscii rest0) "if not exists " then d1ExtractAfterKeyword rest0 "if not exists " else rest0
+    let tblName = d1LowerAscii (d1FirstWord rest)
+    let _ =
+      if @str.len tblName == 0 then
+        raise (cfErrorMake D1Error "DB" ("invalid CREATE TABLE SQL: " ++ sqlText))
+      else if not (@mutableMap.has st.tables tblName) then
+        @mutableMap.set st.tables tblName (MemD1Table { rows = @array.empty () })
+      else
+        ()
+    @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+  else if @str.startsWith lower "insert into " then
+    let rest = d1ExtractAfterKeyword sqlText "insert into "
+    let tblName = d1LowerAscii (d1FirstWord rest)
+    let colsStr = d1ExtractBetweenParens rest
+    let cols = d1SplitTrimmed colsStr ","
+    let rowMap = d1BuildRowLoop cols params 0 (@array.len cols) (@map.empty ())
+    let newId = @ref.inc st.nextRowIdRef
+    let fullRowMap = if @map.has rowMap "id" then rowMap else @map.set rowMap "id" (@sql.VInt newId)
+    let existing = @mutableMap.getOr st.tables tblName (MemD1Table { rows = @array.empty () })
+    let nextRows = @array.push existing.rows (@sql.rowFromMap fullRowMap)
+    let _ = @mutableMap.set st.tables tblName (MemD1Table { rows = nextRows })
+    @sql.ExecResult { rowsAffected = 1, lastInsertId = newId }
+  else if @str.startsWith lower "update " then
+    let rest = d1ExtractAfterKeyword sqlText "update "
+    let tblName = d1LowerAscii (d1FirstWord rest)
+    match @mutableMap.getOpt st.tables tblName with
+      | @option.None -> raise (cfErrorMake D1Error "DB" ("table not found: " ++ tblName))
+      | @option.Some tbl ->
+        let setPart = d1ExtractAfterKeyword sqlText " set "
+        let setCol = d1FirstWord setPart
+        let whereCol = d1ExtractWhereCol sqlText
+        let newVal = if @list.len params >= 1 then @list.get params 0 else @sql.PNull
+        let whereVal = if @list.len params >= 2 then @list.get params 1 else @sql.PNull
+        let (nextRows, affected) = d1UpdateRowsLoop tbl.rows 0 (@array.len tbl.rows) setCol newVal whereCol whereVal (@mutableArray.new ()) 0
+        let _ = @mutableMap.set st.tables tblName (MemD1Table { rows = nextRows })
+        @sql.ExecResult { rowsAffected = affected, lastInsertId = 0 }
+  else if @str.startsWith lower "delete from " then
+    let rest = d1ExtractAfterKeyword sqlText "delete from "
+    let tblName = d1LowerAscii (d1FirstWord rest)
+    match @mutableMap.getOpt st.tables tblName with
+      | @option.None -> raise (cfErrorMake D1Error "DB" ("table not found: " ++ tblName))
+      | @option.Some tbl ->
+        let whereCol = d1ExtractWhereCol sqlText
+        let (nextRows, deleted) = d1DeleteRowsLoop tbl.rows 0 (@array.len tbl.rows) whereCol params (@mutableArray.new ()) 0
+        let _ = @mutableMap.set st.tables tblName (MemD1Table { rows = nextRows })
+        @sql.ExecResult { rowsAffected = deleted, lastInsertId = 0 }
+  else
+    raise (cfErrorMake D1Error "DB" ("unsupported in-memory D1 statement: " ++ sqlText))
+
+fn d1MemQueryUnlocked : MemD1State -> String -> List @sql.SqlParam -> List @sql.SqlRow ! [CfError]
+fn d1MemQueryUnlocked st rawSql params =
+  let sqlText = d1StripSemi rawSql
+  let lower = d1LowerAscii sqlText
+  if not (@str.startsWith lower "select ") then
+    raise (cfErrorMake D1Error "DB" ("expected SELECT statement in D1 query: " ++ sqlText))
+  else
+    let afterFrom = d1ExtractAfterKeyword sqlText " from "
+    let tblName = d1LowerAscii (d1FirstWord afterFrom)
+    match @mutableMap.getOpt st.tables tblName with
+      | @option.None -> raise (cfErrorMake D1Error "DB" ("table not found: " ++ tblName))
+      | @option.Some tbl ->
+        let whereCol = d1ExtractWhereCol sqlText
+        let out = @mutableArray.new ()
+        let _ = d1FilterRowsLoop tbl.rows 0 (@array.len tbl.rows) whereCol params 0 out
+        @mutableArray.toList out
+
+fn d1MemBeginTxUnlocked : MemD1State -> Unit
+fn d1MemBeginTxUnlocked st =
+  let base = d1SnapshotTables st.tables
+  let snap = MemD1Snapshot { tables = base.tables, nextRowId = @ref.get st.nextRowIdRef }
+  @mutableArray.push st.txStack snap
+
+fn d1PushSnapLoop : MutableArray MemD1Snapshot -> Array MemD1Snapshot -> Int -> Int -> Unit
+fn d1PushSnapLoop dst src i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    d1PushSnapLoop dst src (i + 1) n
+
+fn d1PopTxStack : MutableArray MemD1Snapshot -> MemD1Snapshot
+fn d1PopTxStack stack =
+  let all = @mutableArray.toArray stack
+  let n = @array.len all
+  let top = @array.get all (n - 1)
+  let rest = @array.slice all 0 (n - 1)
+  let _ = @mutableArray.clear stack
+  let _ = d1PushSnapLoop stack rest 0 (@array.len rest)
+  top
+
+fn d1MemCommitTxUnlocked : MemD1State -> Unit ! [CfError]
+fn d1MemCommitTxUnlocked st =
+  let n = @mutableArray.len st.txStack
+  if n == 0 then raise (cfErrorMake D1Error "DB" "commitTx called with no active transaction")
+  else
+    let _ = d1PopTxStack st.txStack
+    ()
+
+fn d1MemRollbackTxUnlocked : MemD1State -> Unit ! [CfError]
+fn d1MemRollbackTxUnlocked st =
+  let n = @mutableArray.len st.txStack
+  if n == 0 then raise (cfErrorMake D1Error "DB" "rollbackTx called with no active transaction")
+  else
+    let snap = d1PopTxStack st.txStack
+    let _ = @mutableMap.clear st.tables
+    let ks = @map.keys snap.tables
+    let _ = d1CopySnapLoop st.tables snap.tables ks 0 (@list.len ks)
+    @ref.set st.nextRowIdRef snap.nextRowId
+
+fn d1MemBatchUnlocked : MemD1State -> Array D1BatchEntry -> Int -> Int -> MutableArray @sql.ExecResult -> Array @sql.ExecResult ! [CfError]
+fn d1MemBatchUnlocked st entries i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let entry = @array.get entries i
+    let res = d1MemExecUnlocked st entry.sql entry.params
+    let _ = @mutableArray.push out res
+    d1MemBatchUnlocked st entries (i + 1) n out
+
+fn releaseMemD1State : MemD1State -> Unit
+fn releaseMemD1State st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @mutableMap.clear st.tables
+    @mutableArray.clear st.txStack
+  )
+
+fn memD1Meta : MemD1State -> D1BindingMeta
+fn memD1Meta st = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.get st.metaCell 0)
+
+fn memD1ConfigureMeta : MemD1State -> D1BindingMeta -> Unit
+fn memD1ConfigureMeta st m = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.set st.metaCell 0 m)
+
+fn memD1Exec : MemD1State -> String -> List @sql.SqlParam -> @sql.ExecResult ! [CfError]
+fn memD1Exec st sqlText params = @semaphore.withPermits st.mu 1 (\() -> d1MemExecUnlocked st sqlText params)
+
+fn memD1Query : MemD1State -> String -> List @sql.SqlParam -> List @sql.SqlRow ! [CfError]
+fn memD1Query st sqlText params = @semaphore.withPermits st.mu 1 (\() -> d1MemQueryUnlocked st sqlText params)
+
+fn memD1Batch : MemD1State -> Array D1BatchEntry -> Array @sql.ExecResult ! [CfError]
+fn memD1Batch st entries =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = d1MemBeginTxUnlocked st
+    (
+      let res = d1MemBatchUnlocked st entries 0 (@array.len entries) (@mutableArray.new ())
+      let _ = d1MemCommitTxUnlocked st
+      res
+    )
+      |> catch
+        | CfError { kind, code, binding, message, status } ->
+          let _ =
+            (d1MemRollbackTxUnlocked st)
+              |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+          raise (CfError { kind = kind, code = code, binding = binding, message = message, status = status })
+  )
+
+fn memD1BeginTx : MemD1State -> Unit
+fn memD1BeginTx st = @semaphore.withPermits st.mu 1 (\() -> d1MemBeginTxUnlocked st)
+
+fn memD1CommitTx : MemD1State -> Unit ! [CfError]
+fn memD1CommitTx st = @semaphore.withPermits st.mu 1 (\() -> d1MemCommitTxUnlocked st)
+
+fn memD1RollbackTx : MemD1State -> Unit ! [CfError]
+fn memD1RollbackTx st = @semaphore.withPermits st.mu 1 (\() -> d1MemRollbackTxUnlocked st)
+
+pub scoped layer CfD1MemoryLayer : CfD1 = {
+  acquire = newMemD1State (),
+  release = \st -> releaseMemD1State st,
+  make = \st -> {
+    meta = \_ -> memD1Meta st,
+    configureMeta = \m -> memD1ConfigureMeta st m,
+    exec = \sqlText params -> memD1Exec st sqlText params,
+    query = \sqlText params -> memD1Query st sqlText params,
+    queryDecode = \sqlText params dec ->
+      let rows = memD1Query st sqlText params
+      (@sql.decodeRows rows dec)
+        |> catch
+          | @sql.SqlError { message } ->
+            raise (cfErrorFromSqlError "DB" (@sql.SqlError { message = message })),
+    batch = \entries -> memD1Batch st entries,
+    beginTx = \_ -> memD1BeginTx st,
+    commitTx = \_ -> memD1CommitTx st,
+    rollbackTx = \_ -> memD1RollbackTx st
+  }
+}
+
+-- ============================================================================
+-- 2. CfR2 (object storage + streaming @stream.Stream + Scope helper)
+-- ============================================================================
+
+pub(all) record R2ObjectMeta {
+  key : String,
+  size : Int,
+  etag : String,
+  contentType : String
+}
+
+pub(all) record R2Object {
+  meta : R2ObjectMeta,
+  body : String
+}
+
+pub(all) record R2ListResult {
+  objects : Array R2ObjectMeta,
+  truncated : Bool
+}
+
+pub(all) record R2BackendInfo {
+  bucketName : String,
+  endpoint : String,
+  mode : String,
+  autoProvisioned : Bool
+}
+
+pub capability CfR2 {
+  backendInfo : Unit -> R2BackendInfo ! Never,
+  configureBackend : R2BackendInfo -> Unit ! Never,
+  get : String -> @option.Option R2Object ! [CfError],
+  put : String -> String -> String -> R2ObjectMeta ! [CfError],
+  head : String -> @option.Option R2ObjectMeta ! [CfError],
+  delete : String -> Unit ! [CfError],
+  list : String -> R2ListResult ! [CfError],
+  putStream : String -> @stream.Stream String CfError Unit -> String -> R2ObjectMeta ! [CfError],
+  getStream : String -> Int -> @option.Option (@stream.Stream String CfError Unit) ! [CfError]
+}
+
+record MemR2State {
+  mu : Semaphore,
+  infoCell : MutableArray R2BackendInfo,
+  objects : MutableMap String R2Object,
+  etagCounter : Ref
+}
+
+fn newMemR2State : Unit -> MemR2State
+fn newMemR2State () =
+  let infoCell = @mutableArray.new ()
+  let _ = @mutableArray.push infoCell (R2BackendInfo {
+    bucketName = "in-memory-bucket",
+    endpoint = "memory://r2/in-memory-bucket",
+    mode = "memory",
+    autoProvisioned = false
+  })
+  MemR2State {
+    mu = @semaphore.make 1,
+    infoCell = infoCell,
+    objects = @mutableMap.new (),
+    etagCounter = @ref.new 0
+  }
+
+fn r2ChunkStringLoop : String -> Int -> Int -> Int -> MutableArray (Array String) -> Unit
+fn r2ChunkStringLoop s pos n chunkSize out =
+  if pos >= n then ()
+  else
+    let rem = n - pos
+    let take = if rem < chunkSize then rem else chunkSize
+    let piece = @str.slice s pos (pos + take)
+    let _ = @mutableArray.push out (@array.fromList [piece])
+    r2ChunkStringLoop s (pos + take) n chunkSize out
+
+fn r2DrainStreamStep : @stream.StreamStep String CfError -> MutableBuffer -> Unit ! [CfError]
+fn r2DrainStreamStep step buf =
+  match step with
+    | @stream.Done -> ()
+    | @stream.Fail cfErr -> raise cfErr
+    | @stream.Emit chunk nextThunk ->
+      let n = @array.len chunk
+      let _ = r2PushChunkStrings chunk 0 n buf
+      r2DrainStreamStep (nextThunk ()) buf
+
+fn r2PushChunkStrings : Array String -> Int -> Int -> MutableBuffer -> Unit
+fn r2PushChunkStrings chunk i n buf =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.get chunk i)
+    r2PushChunkStrings chunk (i + 1) n buf
+
+fn r2CollectListLoop : MutableMap String R2Object -> List String -> Int -> Int -> String -> MutableArray R2ObjectMeta -> Unit
+fn r2CollectListLoop objs ks i n prefix out =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ =
+      if @str.len prefix == 0 || @str.startsWith k prefix then
+        match @mutableMap.getOpt objs k with
+          | @option.Some obj -> @mutableArray.push out obj.meta
+          | @option.None -> ()
+      else
+        ()
+    r2CollectListLoop objs ks (i + 1) n prefix out
+
+pub fn withScopedR2Stream :
+  String -> Int -> (@stream.Stream String CfError Unit -> a ! [CfError]) -> a ! [CfError] with { CfR2 }
+pub fn withScopedR2Stream key chunkSize body =
+  @scope.acquireRelease
+    (\() ->
+      match CfR2.getStream key chunkSize with
+        | @option.Some s -> s
+        | @option.None -> raise (cfErrorMake R2Error key ("R2 object not found: " ++ key))
+    )
+    (\_ -> ())
+    (\streamVal -> body streamVal)
+
+fn releaseMemR2State : MemR2State -> Unit
+fn releaseMemR2State st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.clear st.objects)
+
+fn memR2BackendInfo : MemR2State -> R2BackendInfo
+fn memR2BackendInfo st = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.get st.infoCell 0)
+
+fn memR2ConfigureBackend : MemR2State -> R2BackendInfo -> Unit
+fn memR2ConfigureBackend st info = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.set st.infoCell 0 info)
+
+fn memR2Get : MemR2State -> String -> @option.Option R2Object
+fn memR2Get st key = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.objects key)
+
+fn memR2Put : MemR2State -> String -> String -> String -> R2ObjectMeta
+fn memR2Put st key body contentType =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let rev = @ref.inc st.etagCounter
+    let meta = R2ObjectMeta {
+      key = key,
+      size = @str.len body,
+      etag = "etag-" ++ @int.toString rev,
+      contentType = contentType
+    }
+    let _ = @mutableMap.set st.objects key (R2Object { meta = meta, body = body })
+    meta
+  )
+
+fn memR2Head : MemR2State -> String -> @option.Option R2ObjectMeta
+fn memR2Head st key =
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.objects key with
+      | @option.Some obj -> @option.Some obj.meta
+      | @option.None -> @option.None
+  )
+
+fn memR2Delete : MemR2State -> String -> Unit
+fn memR2Delete st key = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.remove st.objects key)
+
+fn memR2List : MemR2State -> String -> R2ListResult
+fn memR2List st prefix =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let ks = @mutableMap.keys st.objects
+    let out = @mutableArray.new ()
+    let _ = r2CollectListLoop st.objects ks 0 (@list.len ks) prefix out
+    R2ListResult { objects = @mutableArray.toArray out, truncated = false }
+  )
+
+fn memR2PutStream : MemR2State -> String -> @stream.Stream String CfError Unit -> String -> R2ObjectMeta ! [CfError]
+fn memR2PutStream st key streamVal contentType =
+  let buf = @mutableBuffer.new ()
+  let _ =
+    match streamVal with
+      | @stream.Stream runFn -> r2DrainStreamStep (runFn ()) buf
+  let body = @mutableBuffer.toString buf
+  memR2Put st key body contentType
+
+fn memR2GetStream : MemR2State -> String -> Int -> @option.Option (@stream.Stream String CfError Unit)
+fn memR2GetStream st key chunkSize =
+  let cs = if chunkSize < 1 then 1 else chunkSize
+  let objOpt = memR2Get st key
+  match objOpt with
+    | @option.None -> @option.None
+    | @option.Some obj ->
+      let n = @str.len obj.body
+      if n == 0 then
+        @option.Some (@stream.empty ())
+      else
+        let chunks = @mutableArray.new ()
+        let _ = r2ChunkStringLoop obj.body 0 n cs chunks
+        @option.Some (@stream.fromChunks (@mutableArray.toList chunks))
+
+pub scoped layer CfR2MemoryLayer : CfR2 = {
+  acquire = newMemR2State (),
+  release = \st -> releaseMemR2State st,
+  make = \st -> {
+    backendInfo = \_ -> memR2BackendInfo st,
+    configureBackend = \info -> memR2ConfigureBackend st info,
+    get = \key -> memR2Get st key,
+    put = \key body contentType -> memR2Put st key body contentType,
+    head = \key -> memR2Head st key,
+    delete = \key -> memR2Delete st key,
+    list = \prefix -> memR2List st prefix,
+    putStream = \key streamVal contentType -> memR2PutStream st key streamVal contentType,
+    getStream = \key chunkSize -> memR2GetStream st key chunkSize
+  }
+}
+
+-- ============================================================================
+-- 3. CfKv (TTL & metadata)
+-- ============================================================================
+
+pub(all) record KvEntry {
+  key : String,
+  value : String,
+  metadata : @option.Option String,
+  expiresAtMs : @option.Option Int
+}
+
+pub(all) record KvListResult {
+  keys : Array String,
+  listComplete : Bool
+}
+
+pub capability CfKv {
+  get : String -> @option.Option String ! [CfError],
+  getWithMetadata : String -> @option.Option KvEntry ! [CfError],
+  put : String -> String -> @option.Option String -> Unit ! [CfError],
+  putWithTtl : String -> String -> Int -> @option.Option String -> Unit ! [CfError],
+  delete : String -> Unit ! [CfError],
+  list : String -> KvListResult ! [CfError]
+}
+
+record MemKvState {
+  mu : Semaphore,
+  entries : MutableMap String KvEntry
+}
+
+fn kvIsExpired : KvEntry -> Int -> Bool
+fn kvIsExpired entry nowMs =
+  match entry.expiresAtMs with
+    | @option.None -> false
+    | @option.Some exp -> nowMs >= exp
+
+fn kvListLoop : MutableMap String KvEntry -> List String -> Int -> Int -> String -> Int -> MutableArray String -> Unit
+fn kvListLoop m ks i n prefix nowMs out =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ =
+      if @str.len prefix == 0 || @str.startsWith k prefix then
+        match @mutableMap.getOpt m k with
+          | @option.Some e ->
+            if kvIsExpired e nowMs then () else @mutableArray.push out k
+          | @option.None -> ()
+      else
+        ()
+    kvListLoop m ks (i + 1) n prefix nowMs out
+
+fn releaseMemKvState : MemKvState -> Unit
+fn releaseMemKvState st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.clear st.entries)
+
+fn memKvGet : MemKvState -> String -> @option.Option String with { Clock }
+fn memKvGet st key =
+  let nowMs = @clock.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.entries key with
+      | @option.None -> @option.None
+      | @option.Some entry ->
+        if kvIsExpired entry nowMs then
+          let _ = @mutableMap.remove st.entries key
+          @option.None
+        else
+          @option.Some entry.value
+  )
+
+fn memKvGetWithMeta : MemKvState -> String -> @option.Option KvEntry with { Clock }
+fn memKvGetWithMeta st key =
+  let nowMs = @clock.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.entries key with
+      | @option.None -> @option.None
+      | @option.Some entry ->
+        if kvIsExpired entry nowMs then
+          let _ = @mutableMap.remove st.entries key
+          @option.None
+        else
+          @option.Some entry
+  )
+
+fn memKvPut : MemKvState -> String -> String -> @option.Option String -> Unit
+fn memKvPut st key value metadata =
+  @semaphore.withPermits st.mu 1 (\() ->
+    @mutableMap.set st.entries key (KvEntry {
+      key = key,
+      value = value,
+      metadata = metadata,
+      expiresAtMs = @option.None
+    })
+  )
+
+fn memKvPutWithTtl : MemKvState -> String -> String -> Int -> @option.Option String -> Unit ! [CfError] with { Clock }
+fn memKvPutWithTtl st key value ttlMs metadata =
+  if ttlMs <= 0 then
+    raise (cfErrorMake KvError key "KV TTL must be positive")
+  else
+    let nowMs = @clock.nowMs ()
+    @semaphore.withPermits st.mu 1 (\() ->
+      @mutableMap.set st.entries key (KvEntry {
+        key = key,
+        value = value,
+        metadata = metadata,
+        expiresAtMs = @option.Some (nowMs + ttlMs)
+      })
+    )
+
+fn memKvDelete : MemKvState -> String -> Unit
+fn memKvDelete st key = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.remove st.entries key)
+
+fn memKvList : MemKvState -> String -> KvListResult with { Clock }
+fn memKvList st prefix =
+  let nowMs = @clock.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    let ks = @mutableMap.keys st.entries
+    let out = @mutableArray.new ()
+    let _ = kvListLoop st.entries ks 0 (@list.len ks) prefix nowMs out
+    KvListResult { keys = @mutableArray.toArray out, listComplete = true }
+  )
+
+pub scoped layer CfKvMemoryLayer : CfKv with { Clock } = {
+  acquire = MemKvState { mu = @semaphore.make 1, entries = @mutableMap.new () },
+  release = \st -> releaseMemKvState st,
+  make = \st -> {
+    get = \key -> memKvGet st key,
+    getWithMetadata = \key -> memKvGetWithMeta st key,
+    put = \key value metadata -> memKvPut st key value metadata,
+    putWithTtl = \key value ttlMs metadata -> memKvPutWithTtl st key value ttlMs metadata,
+    delete = \key -> memKvDelete st key,
+    list = \prefix -> memKvList st prefix
+  }
+}
+
+-- ============================================================================
+-- 4. CfQueue (send, sendBatch, consumeBatch with ack/retry/DLQ)
+-- ============================================================================
+
+pub(all) record QueueMessage {
+  id : String,
+  body : String,
+  attempts : Int,
+  enqueuedAtMs : Int
+}
+
+pub(all) record QueueBatchOutcome {
+  acked : Int,
+  retried : Int,
+  deadLettered : Int
+}
+
+pub capability CfQueue {
+  send : String -> String ! [CfError],
+  sendBatch : Array String -> Array String ! [CfError],
+  pendingCount : Unit -> Int ! Never,
+  deadLetterCount : Unit -> Int ! Never,
+  consumeBatch : Int -> (QueueMessage -> Bool ! [CfError]) -> QueueBatchOutcome ! [CfError]
+}
+
+record MemQueueState {
+  mu : Semaphore,
+  pending : MutableArray QueueMessage,
+  dlq : MutableArray QueueMessage,
+  seq : Ref
+}
+
+fn qDrainLoop : MemQueueState -> Array QueueMessage -> Int -> Int -> (QueueMessage -> Bool ! [CfError]) -> MutableArray QueueMessage -> Int -> Int -> Int -> QueueBatchOutcome ! [CfError]
+fn qDrainLoop st items i n handler keep retAck retRetry retDlq =
+  if i >= n then
+    let _ = @mutableArray.clear st.pending
+    let _ = qCopyBack st.pending keep 0 (@mutableArray.len keep)
+    QueueBatchOutcome { acked = retAck, retried = retRetry, deadLettered = retDlq }
+  else
+    let msg = @array.get items i
+    let acked = handler msg
+    if acked then
+      qDrainLoop st items (i + 1) n handler keep (retAck + 1) retRetry retDlq
+    else if msg.attempts >= 3 then
+      let _ = @mutableArray.push st.dlq (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
+      qDrainLoop st items (i + 1) n handler keep retAck retRetry (retDlq + 1)
+    else
+      let _ = @mutableArray.push keep (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
+      qDrainLoop st items (i + 1) n handler keep retAck (retRetry + 1) retDlq
+
+fn qCopyBack : MutableArray QueueMessage -> MutableArray QueueMessage -> Int -> Int -> Unit
+fn qCopyBack dst src i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    qCopyBack dst src (i + 1) n
+
+fn qSendBatchLoop : MemQueueState -> Array String -> Int -> Int -> Int -> MutableArray String -> Array String
+fn qSendBatchLoop st bodies i n nowMs ids =
+  if i >= n then @mutableArray.toArray ids
+  else
+    let id = "msg-" ++ @int.toString (@ref.inc st.seq)
+    let _ = @mutableArray.push st.pending (QueueMessage {
+      id = id,
+      body = @array.get bodies i,
+      attempts = 0,
+      enqueuedAtMs = nowMs
+    })
+    let _ = @mutableArray.push ids id
+    qSendBatchLoop st bodies (i + 1) n nowMs ids
+
+fn releaseMemQueueState : MemQueueState -> Unit
+fn releaseMemQueueState st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @mutableArray.clear st.pending
+    @mutableArray.clear st.dlq
+  )
+
+fn memQueueSend : MemQueueState -> String -> String with { Clock }
+fn memQueueSend st body =
+  let nowMs = @clock.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    let id = "msg-" ++ @int.toString (@ref.inc st.seq)
+    let _ = @mutableArray.push st.pending (QueueMessage {
+      id = id,
+      body = body,
+      attempts = 0,
+      enqueuedAtMs = nowMs
+    })
+    id
+  )
+
+fn memQueueSendBatch : MemQueueState -> Array String -> Array String with { Clock }
+fn memQueueSendBatch st bodies =
+  let nowMs = @clock.nowMs ()
+  @semaphore.withPermits st.mu 1 (\() ->
+    qSendBatchLoop st bodies 0 (@array.len bodies) nowMs (@mutableArray.new ())
+  )
+
+fn memQueuePendingCount : MemQueueState -> Int
+fn memQueuePendingCount st = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.len st.pending)
+
+fn memQueueDeadLetterCount : MemQueueState -> Int
+fn memQueueDeadLetterCount st = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.len st.dlq)
+
+fn memQueueConsumeBatch : MemQueueState -> Int -> (QueueMessage -> Bool ! [CfError]) -> QueueBatchOutcome ! [CfError]
+fn memQueueConsumeBatch st maxItems handler =
+  let batchAndRest =
+    @semaphore.withPermits st.mu 1 (\() ->
+      let all = @mutableArray.toArray st.pending
+      let total = @array.len all
+      let take = if maxItems < 0 then 0 else if maxItems < total then maxItems else total
+      let batch = @array.slice all 0 take
+      let rest = @array.slice all take total
+      let _ = @mutableArray.clear st.pending
+      (batch, rest)
+    )
+  let (batch, rest) = batchAndRest
+  let keep = @mutableArray.new ()
+  let outcome = qDrainLoop st batch 0 (@array.len batch) handler keep 0 0 0
+  let _ =
+    @semaphore.withPermits st.mu 1 (\() ->
+      qPushArray st.pending rest 0 (@array.len rest)
+    )
+  outcome
+
+pub scoped layer CfQueueMemoryLayer : CfQueue with { Clock } = {
+  acquire = MemQueueState {
+    mu = @semaphore.make 1,
+    pending = @mutableArray.new (),
+    dlq = @mutableArray.new (),
+    seq = @ref.new 0
+  },
+  release = \st -> releaseMemQueueState st,
+  make = \st -> {
+    send = \body -> memQueueSend st body,
+    sendBatch = \bodies -> memQueueSendBatch st bodies,
+    pendingCount = \_ -> memQueuePendingCount st,
+    deadLetterCount = \_ -> memQueueDeadLetterCount st,
+    consumeBatch = \maxItems handler -> memQueueConsumeBatch st maxItems handler
+  }
+}
+
+fn qPushArray : MutableArray QueueMessage -> Array QueueMessage -> Int -> Int -> Unit
+fn qPushArray dst src i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    qPushArray dst src (i + 1) n
+
+-- ============================================================================
+-- 5. CfDurableObject (durable KV storage + WebSocket hibernation + Scope)
+-- ============================================================================
+
+pub(all) record DoWebSocketSession {
+  sessionId : String,
+  tag : String,
+  hibernated : Bool,
+  isOpen : Bool,
+  attachments : Map String String,
+  outboundMessages : Array String
+}
+
+pub capability CfDurableObject {
+  storageGet : String -> @option.Option String ! [CfError],
+  storagePut : String -> String -> Unit ! [CfError],
+  storageDelete : String -> Unit ! [CfError],
+  storageList : String -> Array String ! [CfError],
+  acceptWebSocket : String -> String -> DoWebSocketSession ! [CfError],
+  hibernateWebSocket : String -> DoWebSocketSession ! [CfError],
+  wakeWebSocket : String -> DoWebSocketSession ! [CfError],
+  sendWebSocket : String -> String -> DoWebSocketSession ! [CfError],
+  closeWebSocket : String -> Unit ! [CfError],
+  getWebSocket : String -> @option.Option DoWebSocketSession ! Never,
+  activeWebSocketCount : Unit -> Int ! Never,
+  hibernatedWebSocketCount : Unit -> Int ! Never
+}
+
+record MemDoState {
+  mu : Semaphore,
+  storage : MutableMap String String,
+  sockets : MutableMap String DoWebSocketSession
+}
+
+fn doListKeysLoop : List String -> Int -> Int -> String -> MutableArray String -> Array String
+fn doListKeysLoop ks i n prefix out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let k = @list.get ks i
+    let _ = if @str.len prefix == 0 || @str.startsWith k prefix then @mutableArray.push out k else ()
+    doListKeysLoop ks (i + 1) n prefix out
+
+fn doCountSocketsLoop : MutableMap String DoWebSocketSession -> List String -> Int -> Int -> Bool -> Int -> Int
+fn doCountSocketsLoop m ks i n onlyHibernated acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let inc =
+      match @mutableMap.getOpt m k with
+        | @option.None -> 0
+        | @option.Some s ->
+          if not s.isOpen then 0
+          else if onlyHibernated then (if s.hibernated then 1 else 0)
+          else 1
+    doCountSocketsLoop m ks (i + 1) n onlyHibernated (acc + inc)
+
+pub fn withScopedDoWebSocket :
+  String -> String -> (DoWebSocketSession -> a ! [CfError] with { CfDurableObject }) -> a ! [CfError] with { CfDurableObject }
+pub fn withScopedDoWebSocket sessionId tag body =
+  @scope.acquireRelease
+    (\() -> CfDurableObject.acceptWebSocket sessionId tag)
+    (\_sess ->
+      (CfDurableObject.closeWebSocket sessionId)
+        |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+    )
+    (\sess -> body sess)
+
+fn releaseMemDoState : MemDoState -> Unit
+fn releaseMemDoState st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.clear st.sockets)
+
+fn memDoStorageGet : MemDoState -> String -> @option.Option String
+fn memDoStorageGet st key = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.storage key)
+
+fn memDoStoragePut : MemDoState -> String -> String -> Unit
+fn memDoStoragePut st key value = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.set st.storage key value)
+
+fn memDoStorageDelete : MemDoState -> String -> Unit
+fn memDoStorageDelete st key = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.remove st.storage key)
+
+fn memDoStorageList : MemDoState -> String -> Array String
+fn memDoStorageList st prefix =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let ks = @mutableMap.keys st.storage
+    doListKeysLoop ks 0 (@list.len ks) prefix (@mutableArray.new ())
+  )
+
+fn memDoAcceptWs : MemDoState -> String -> String -> DoWebSocketSession
+fn memDoAcceptWs st sessionId tag =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let sess = DoWebSocketSession {
+      sessionId = sessionId,
+      tag = tag,
+      hibernated = false,
+      isOpen = true,
+      attachments = @map.empty (),
+      outboundMessages = @array.empty ()
+    }
+    let _ = @mutableMap.set st.sockets sessionId sess
+    sess
+  )
+
+fn memDoHibernateWs : MemDoState -> String -> DoWebSocketSession ! [CfError]
+fn memDoHibernateWs st sessionId =
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.sockets sessionId with
+      | @option.None -> raise (cfErrorMake DurableObjectError sessionId "WebSocket session not found")
+      | @option.Some s ->
+        if not s.isOpen then
+          raise (cfErrorMake DurableObjectError sessionId "cannot hibernate closed WebSocket")
+        else
+          let updated = DoWebSocketSession {
+            sessionId = s.sessionId,
+            tag = s.tag,
+            hibernated = true,
+            isOpen = true,
+            attachments = s.attachments,
+            outboundMessages = s.outboundMessages
+          }
+          let _ = @mutableMap.set st.sockets sessionId updated
+          updated
+  )
+
+fn memDoWakeWs : MemDoState -> String -> DoWebSocketSession ! [CfError]
+fn memDoWakeWs st sessionId =
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.sockets sessionId with
+      | @option.None -> raise (cfErrorMake DurableObjectError sessionId "WebSocket session not found")
+      | @option.Some s ->
+        if not s.isOpen then
+          raise (cfErrorMake DurableObjectError sessionId "cannot wake closed WebSocket")
+        else
+          let updated = DoWebSocketSession {
+            sessionId = s.sessionId,
+            tag = s.tag,
+            hibernated = false,
+            isOpen = true,
+            attachments = s.attachments,
+            outboundMessages = s.outboundMessages
+          }
+          let _ = @mutableMap.set st.sockets sessionId updated
+          updated
+  )
+
+fn memDoSendWs : MemDoState -> String -> String -> DoWebSocketSession ! [CfError]
+fn memDoSendWs st sessionId payload =
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.sockets sessionId with
+      | @option.None -> raise (cfErrorMake DurableObjectError sessionId "WebSocket session not found")
+      | @option.Some s ->
+        if not s.isOpen then
+          raise (cfErrorMake DurableObjectError sessionId "cannot send on closed WebSocket")
+        else
+          let updated = DoWebSocketSession {
+            sessionId = s.sessionId,
+            tag = s.tag,
+            hibernated = false,
+            isOpen = true,
+            attachments = s.attachments,
+            outboundMessages = @array.push s.outboundMessages payload
+          }
+          let _ = @mutableMap.set st.sockets sessionId updated
+          updated
+  )
+
+fn memDoCloseWs : MemDoState -> String -> Unit
+fn memDoCloseWs st sessionId =
+  @semaphore.withPermits st.mu 1 (\() ->
+    match @mutableMap.getOpt st.sockets sessionId with
+      | @option.None -> ()
+      | @option.Some s ->
+        let closed = DoWebSocketSession {
+          sessionId = s.sessionId,
+          tag = s.tag,
+          hibernated = false,
+          isOpen = false,
+          attachments = s.attachments,
+          outboundMessages = s.outboundMessages
+        }
+        @mutableMap.set st.sockets sessionId closed
+  )
+
+fn memDoGetWs : MemDoState -> String -> @option.Option DoWebSocketSession
+fn memDoGetWs st sessionId = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.sockets sessionId)
+
+fn memDoActiveCount : MemDoState -> Int
+fn memDoActiveCount st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let ks = @mutableMap.keys st.sockets
+    doCountSocketsLoop st.sockets ks 0 (@list.len ks) false 0
+  )
+
+fn memDoHibernatedCount : MemDoState -> Int
+fn memDoHibernatedCount st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let ks = @mutableMap.keys st.sockets
+    doCountSocketsLoop st.sockets ks 0 (@list.len ks) true 0
+  )
+
+pub scoped layer CfDurableObjectMemoryLayer : CfDurableObject = {
+  acquire = MemDoState {
+    mu = @semaphore.make 1,
+    storage = @mutableMap.new (),
+    sockets = @mutableMap.new ()
+  },
+  release = \st -> releaseMemDoState st,
+  make = \st -> {
+    storageGet = \key -> memDoStorageGet st key,
+    storagePut = \key value -> memDoStoragePut st key value,
+    storageDelete = \key -> memDoStorageDelete st key,
+    storageList = \prefix -> memDoStorageList st prefix,
+    acceptWebSocket = \sessionId tag -> memDoAcceptWs st sessionId tag,
+    hibernateWebSocket = \sessionId -> memDoHibernateWs st sessionId,
+    wakeWebSocket = \sessionId -> memDoWakeWs st sessionId,
+    sendWebSocket = \sessionId payload -> memDoSendWs st sessionId payload,
+    closeWebSocket = \sessionId -> memDoCloseWs st sessionId,
+    getWebSocket = \sessionId -> memDoGetWs st sessionId,
+    activeWebSocketCount = \_ -> memDoActiveCount st,
+    hibernatedWebSocketCount = \_ -> memDoHibernatedCount st
+  }
+}
+
+-- ============================================================================
+-- 6. CfWorkflow (durable multi-step execution with deterministic memoization)
+-- ============================================================================
+
+pub(all) type WorkflowStatus =
+  | WfPending
+  | WfRunning
+  | WfSleeping Int
+  | WfCompleted String
+  | WfFailed String
+  deriving (Schema)
+
+pub capability CfWorkflow {
+  createInstance : String -> String -> Unit ! [CfError],
+  stepDo : String -> String -> (Unit -> String ! [CfError]) -> String ! [CfError],
+  stepSleep : String -> Int -> Unit ! [CfError],
+  completeInstance : String -> String -> Unit ! [CfError],
+  failInstance : String -> String -> Unit ! [CfError],
+  getStatus : String -> @option.Option WorkflowStatus ! Never,
+  stepExecutionCount : String -> Int ! Never
+}
+
+record MemWorkflowState {
+  mu : Semaphore,
+  statuses : MutableMap String WorkflowStatus,
+  stepMemo : MutableMap String String,
+  stepCounts : MutableMap String Int
+}
+
+fn wfStepKey : String -> String -> String
+fn wfStepKey instanceId stepName = instanceId ++ "::" ++ stepName
+
+fn releaseMemWorkflowState : MemWorkflowState -> Unit
+fn releaseMemWorkflowState st =
+  @semaphore.withPermits st.mu 1 (\() ->
+    let _ = @mutableMap.clear st.statuses
+    let _ = @mutableMap.clear st.stepMemo
+    @mutableMap.clear st.stepCounts
+  )
+
+fn memWfCreate : MemWorkflowState -> String -> String -> Unit ! [CfError]
+fn memWfCreate st instanceId _workflowName =
+  @semaphore.withPermits st.mu 1 (\() ->
+    if @mutableMap.has st.statuses instanceId then
+      raise (cfErrorMake WorkflowError instanceId "workflow instance already exists")
+    else
+      @mutableMap.set st.statuses instanceId WfPending
+  )
+
+fn memWfStepDo : MemWorkflowState -> String -> String -> (Unit -> String ! [CfError]) -> String ! [CfError]
+fn memWfStepDo st instanceId stepName thunk =
+  let sk = wfStepKey instanceId stepName
+  let cachedOpt = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.stepMemo sk)
+  match cachedOpt with
+    | @option.Some cached -> cached
+    | @option.None ->
+      let _ =
+        @semaphore.withPermits st.mu 1 (\() ->
+          if not (@mutableMap.has st.statuses instanceId) then
+            raise (cfErrorMake WorkflowError instanceId "workflow instance not found")
+          else
+            @mutableMap.set st.statuses instanceId WfRunning
+        )
+      let out = thunk ()
+      let _ =
+        @semaphore.withPermits st.mu 1 (\() ->
+          let prev = @mutableMap.getOr st.stepCounts instanceId 0
+          let _ = @mutableMap.set st.stepCounts instanceId (prev + 1)
+          @mutableMap.set st.stepMemo sk out
+        )
+      out
+
+fn memWfStepSleep : MemWorkflowState -> String -> Int -> Unit ! [CfError]
+fn memWfStepSleep st instanceId durationMs =
+  @semaphore.withPermits st.mu 1 (\() ->
+    if not (@mutableMap.has st.statuses instanceId) then
+      raise (cfErrorMake WorkflowError instanceId "workflow instance not found")
+    else if durationMs < 0 then
+      raise (cfErrorMake WorkflowError instanceId "workflow sleep duration must be non-negative")
+    else
+      @mutableMap.set st.statuses instanceId (WfSleeping durationMs)
+  )
+
+fn memWfComplete : MemWorkflowState -> String -> String -> Unit
+fn memWfComplete st instanceId output =
+  @semaphore.withPermits st.mu 1 (\() ->
+    @mutableMap.set st.statuses instanceId (WfCompleted output)
+  )
+
+fn memWfFail : MemWorkflowState -> String -> String -> Unit
+fn memWfFail st instanceId reason =
+  @semaphore.withPermits st.mu 1 (\() ->
+    @mutableMap.set st.statuses instanceId (WfFailed reason)
+  )
+
+fn memWfGetStatus : MemWorkflowState -> String -> @option.Option WorkflowStatus
+fn memWfGetStatus st instanceId =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.statuses instanceId)
+
+fn memWfStepCount : MemWorkflowState -> String -> Int
+fn memWfStepCount st instanceId =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOr st.stepCounts instanceId 0)
+
+pub scoped layer CfWorkflowMemoryLayer : CfWorkflow = {
+  acquire = MemWorkflowState {
+    mu = @semaphore.make 1,
+    statuses = @mutableMap.new (),
+    stepMemo = @mutableMap.new (),
+    stepCounts = @mutableMap.new ()
+  },
+  release = \st -> releaseMemWorkflowState st,
+  make = \st -> {
+    createInstance = \instanceId workflowName -> memWfCreate st instanceId workflowName,
+    stepDo = \instanceId stepName thunk -> memWfStepDo st instanceId stepName thunk,
+    stepSleep = \instanceId durationMs -> memWfStepSleep st instanceId durationMs,
+    completeInstance = \instanceId output -> memWfComplete st instanceId output,
+    failInstance = \instanceId reason -> memWfFail st instanceId reason,
+    getStatus = \instanceId -> memWfGetStatus st instanceId,
+    stepExecutionCount = \instanceId -> memWfStepCount st instanceId
+  }
+}
+
+-- ============================================================================
+-- 7. CfAi (integrated with std/ai LanguageModel contract)
+-- ============================================================================
+
+pub capability CfAi {
+  runText : String -> List @ai.ChatMessage -> String ! [CfError],
+  runStructured : String -> List @ai.ChatMessage -> (@ai.JsonVal -> a ! [@ai.AiError]) -> a ! [CfError],
+  streamText : String -> List @ai.ChatMessage -> @stream.Stream String CfError r ! [CfError],
+  embed : String -> String -> Array Int ! [CfError]
+}
+
+fn mapStreamStepErr : (@stream.StreamStep String CfError) -> @stream.StreamStep String @ai.AiError
+fn mapStreamStepErr step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail cfErr ->
+      let p = cfErrorToPayload cfErr
+      @stream.Fail (@ai.AiError { code = p.code, message = p.message })
+    | @stream.Emit chunk nextThunk ->
+      @stream.Emit chunk (\() -> mapStreamStepErr (nextThunk ()))
+
+fn mapStreamCfToAi : @stream.Stream String CfError r -> @stream.Stream String @ai.AiError r
+fn mapStreamCfToAi s =
+  match s with
+    | @stream.Stream runFn ->
+      @stream.Stream (\() -> mapStreamStepErr (runFn ()))
+
+pub layer CfAiAsLanguageModelLayer : @ai.LanguageModel with { CfAi } = {
+  generateText = \msgs ->
+    (CfAi.runText "@cf/meta/llama-3.1-8b-instruct" msgs)
+      |> catch
+        | CfError { kind = _, code, binding = _, message, status = _ } ->
+          raise (@ai.AiError { code = code, message = message }),
+  generateStructured = \msgs dec ->
+    (CfAi.runStructured "@cf/meta/llama-3.1-8b-instruct" msgs dec)
+      |> catch
+        | CfError { kind = _, code, binding = _, message, status = _ } ->
+          raise (@ai.AiError { code = code, message = message }),
+  streamText = \msgs ->
+    let s =
+      (CfAi.streamText "@cf/meta/llama-3.1-8b-instruct" msgs)
+        |> catch
+          | CfError { kind = _, code, binding = _, message, status = _ } ->
+            raise (@ai.AiError { code = code, message = message })
+    mapStreamCfToAi s
+}
+
+fn cfAiLastUserPrompt : List @ai.ChatMessage -> Int -> String
+fn cfAiLastUserPrompt msgs idx =
+  if idx < 0 then ""
+  else
+    let m = @list.get msgs idx
+    m.content
+
+fn cfAiSimpleEmbed : String -> Int -> Int -> Int -> MutableArray Int -> Array Int
+fn cfAiSimpleEmbed s i n acc out =
+  if i >= 4 then @mutableArray.toArray out
+  else
+    let byteVal = if i < n then @str.byteAt s i else 0
+    let score = (acc + byteVal * (i + 3)) % 997
+    let _ = @mutableArray.push out score
+    cfAiSimpleEmbed s (i + 1) n score out
+
+pub scoped layer CfAiMemoryLayer : CfAi = {
+  acquire = (),
+  release = \_ -> (),
+  make = \_ -> {
+    runText = \model msgs ->
+      let last = cfAiLastUserPrompt msgs (@list.len msgs - 1)
+      "[" ++ model ++ "] " ++ last,
+    runStructured = \_model msgs dec ->
+      let last = cfAiLastUserPrompt msgs (@list.len msgs - 1)
+      let payload = if @str.startsWith (@str.trim last) "{" then last else "{\"reply\":" ++ @json.escapeString last ++ "}"
+      match @ai.parseJson payload with
+        | @result.Err msg -> raise (cfErrorMake AiError "AI" ("invalid JSON from model: " ++ msg))
+        | @result.Ok jv ->
+          (dec jv)
+            |> catch
+              | @ai.AiError { code, message } ->
+                raise (cfErrorFromAiError "AI" (@ai.AiError { code = code, message = message })),
+    streamText = \model msgs ->
+      let last = cfAiLastUserPrompt msgs (@list.len msgs - 1)
+      @stream.fromList ["[" ++ model ++ "] ", last],
+    embed = \_model text ->
+      cfAiSimpleEmbed text 0 (@str.len text) 17 (@mutableArray.new ())
+  }
+}
+
+-- ============================================================================
+-- 8. CfEmail
+-- ============================================================================
+
+pub(all) record CfEmailMessage {
+  fromAddr : String,
+  toAddr : String,
+  subject : String,
+  body : String
+}
+
+pub capability CfEmail {
+  send : CfEmailMessage -> String ! [CfError],
+  sentCount : Unit -> Int ! Never,
+  sentMessages : Unit -> Array CfEmailMessage ! Never
+}
+
+record MemEmailState {
+  mu : Semaphore,
+  sent : MutableArray CfEmailMessage
+}
+
+fn releaseMemEmailState : MemEmailState -> Unit
+fn releaseMemEmailState st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableArray.clear st.sent)
+
+fn memEmailSend : MemEmailState -> CfEmailMessage -> String ! [CfError]
+fn memEmailSend st msg =
+  if @str.len msg.toAddr == 0 || not (@str.contains msg.toAddr "@") then
+    raise (cfErrorMake EmailError "EMAIL" "invalid recipient address")
+  else
+    @semaphore.withPermits st.mu 1 (\() ->
+      let _ = @mutableArray.push st.sent msg
+      "email-" ++ @int.toString (@mutableArray.len st.sent)
+    )
+
+fn memEmailSentCount : MemEmailState -> Int
+fn memEmailSentCount st = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.len st.sent)
+
+fn memEmailSentMessages : MemEmailState -> Array CfEmailMessage
+fn memEmailSentMessages st = @semaphore.withPermits st.mu 1 (\() -> @mutableArray.toArray st.sent)
+
+pub scoped layer CfEmailMemoryLayer : CfEmail = {
+  acquire = MemEmailState { mu = @semaphore.make 1, sent = @mutableArray.new () },
+  release = \st -> releaseMemEmailState st,
+  make = \st -> {
+    send = \msg -> memEmailSend st msg,
+    sentCount = \_ -> memEmailSentCount st,
+    sentMessages = \_ -> memEmailSentMessages st
+  }
+}
+
+-- ============================================================================
+-- 9. CfRateLimit (configured via Effect Layer DI — zero option-arg mocks)
+-- ============================================================================
+
+pub(all) record RateLimitDecision {
+  allowed : Bool,
+  remaining : Int,
+  limit : Int
+}
+
+pub capability CfRateLimitConfig {
+  maxRequests : Unit -> Int ! Never
+}
+
+pub layer DefaultCfRateLimitConfig : CfRateLimitConfig = {
+  maxRequests = \_ -> 10
+}
+
+pub capability CfRateLimit {
+  check : String -> RateLimitDecision ! [CfError],
+  resetKey : String -> Unit ! Never
+}
+
+record MemRateLimitState {
+  mu : Semaphore,
+  counts : MutableMap String Int
+}
+
+fn releaseMemRateLimitState : MemRateLimitState -> Unit
+fn releaseMemRateLimitState st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.clear st.counts)
+
+fn memRlCheck : MemRateLimitState -> String -> RateLimitDecision with { CfRateLimitConfig }
+fn memRlCheck st key =
+  let maxReq = CfRateLimitConfig.maxRequests ()
+  let safeMax = if maxReq < 1 then 1 else maxReq
+  @semaphore.withPermits st.mu 1 (\() ->
+    let used = @mutableMap.getOr st.counts key 0
+    if used >= safeMax then
+      RateLimitDecision { allowed = false, remaining = 0, limit = safeMax }
+    else
+      let nextUsed = used + 1
+      let _ = @mutableMap.set st.counts key nextUsed
+      RateLimitDecision { allowed = true, remaining = safeMax - nextUsed, limit = safeMax }
+  )
+
+fn memRlReset : MemRateLimitState -> String -> Unit
+fn memRlReset st key = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.remove st.counts key)
+
+pub scoped layer CfRateLimitMemoryLayer : CfRateLimit with { CfRateLimitConfig } = {
+  acquire = MemRateLimitState { mu = @semaphore.make 1, counts = @mutableMap.new () },
+  release = \st -> releaseMemRateLimitState st,
+  make = \st -> {
+    check = \key -> memRlCheck st key,
+    resetKey = \key -> memRlReset st key
+  }
+}
+
+-- ============================================================================
+-- 10. CfServiceBinding (inter-Worker RPC + pure auth-proxy passthrough)
+-- ============================================================================
+
+pub capability CfServiceBinding {
+  registerHandler : String -> (CfRequest -> CfResponse ! [CfError]) -> Unit ! Never,
+  fetch : String -> CfRequest -> CfResponse ! [CfError],
+  passthrough : String -> CfRequest -> CfResponse ! [CfError],
+  registeredServices : Unit -> Array String ! Never
+}
+
+record MemServiceRegistry {
+  mu : Semaphore,
+  handlers : MutableMap String (CfRequest -> CfResponse ! [CfError])
+}
+
+fn releaseMemServiceRegistry : MemServiceRegistry -> Unit
+fn releaseMemServiceRegistry st =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.clear st.handlers)
+
+fn memSvcRegister : MemServiceRegistry -> String -> (CfRequest -> CfResponse ! [CfError]) -> Unit
+fn memSvcRegister st serviceName handler =
+  @semaphore.withPermits st.mu 1 (\() -> @mutableMap.set st.handlers serviceName handler)
+
+fn memSvcFetch : MemServiceRegistry -> String -> CfRequest -> CfResponse ! [CfError]
+fn memSvcFetch st serviceName req =
+  let handlerOpt = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.handlers serviceName)
+  match handlerOpt with
+    | @option.None ->
+      raise (cfErrorBindingNotFound serviceName ("service binding not registered: " ++ serviceName))
+    | @option.Some handler ->
+      handler req
+
+fn memSvcPassthrough : MemServiceRegistry -> String -> CfRequest -> CfResponse ! [CfError]
+fn memSvcPassthrough st serviceName req =
+  let handlerOpt = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.handlers serviceName)
+  match handlerOpt with
+    | @option.None ->
+      raise (cfErrorBindingNotFound serviceName ("passthrough service binding not registered: " ++ serviceName))
+    | @option.Some handler ->
+      handler req
+
+fn memSvcRegistered : MemServiceRegistry -> Array String
+fn memSvcRegistered st =
+  @semaphore.withPermits st.mu 1 (\() -> @array.fromList (@mutableMap.keys st.handlers))
+
+pub scoped layer CfServiceBindingMemoryLayer : CfServiceBinding = {
+  acquire = MemServiceRegistry { mu = @semaphore.make 1, handlers = @mutableMap.new () },
+  release = \st -> releaseMemServiceRegistry st,
+  make = \st -> {
+    registerHandler = \serviceName handler -> memSvcRegister st serviceName handler,
+    fetch = \serviceName req -> memSvcFetch st serviceName req,
+    passthrough = \serviceName req -> memSvcPassthrough st serviceName req,
+    registeredServices = \_ -> memSvcRegistered st
+  }
+}
