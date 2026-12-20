@@ -35,26 +35,6 @@ impl Rat {
         self.num == 0
     }
 
-    pub fn add(self, rhs: Self) -> Self {
-        Self::new(self.num * rhs.den + rhs.num * self.den, self.den * rhs.den)
-    }
-
-    pub fn sub(self, rhs: Self) -> Self {
-        Self::new(self.num * rhs.den - rhs.num * self.den, self.den * rhs.den)
-    }
-
-    pub fn mul(self, rhs: Self) -> Self {
-        Self::new(self.num * rhs.num, self.den * rhs.den)
-    }
-
-    pub fn div(self, rhs: Self) -> Self {
-        Self::new(self.num * rhs.den, self.den * rhs.num)
-    }
-
-    pub fn neg(self) -> Self {
-        Self { num: -self.num, den: self.den }
-    }
-
     pub fn floor_i64(self) -> i64 {
         let q = self.num.div_euclid(self.den);
         q.clamp(i64::MIN as i128, i64::MAX as i128) as i64
@@ -67,6 +47,41 @@ impl Rat {
             self.num.div_euclid(self.den) + 1
         };
         q.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+}
+
+impl std::ops::Add for Rat {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.num * rhs.den + rhs.num * self.den, self.den * rhs.den)
+    }
+}
+
+impl std::ops::Sub for Rat {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.num * rhs.den - rhs.num * self.den, self.den * rhs.den)
+    }
+}
+
+impl std::ops::Mul for Rat {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(self.num * rhs.num, self.den * rhs.den)
+    }
+}
+
+impl std::ops::Div for Rat {
+    type Output = Self;
+    fn div(self, rhs: Self) -> Self {
+        Self::new(self.num * rhs.den, self.den * rhs.num)
+    }
+}
+
+impl std::ops::Neg for Rat {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self { num: -self.num, den: self.den }
     }
 }
 
@@ -282,7 +297,7 @@ impl RatIneq {
                 continue;
             }
             let v = Rat::from_int(*model.get(k).unwrap_or(&0) as i128);
-            total = total.add(c.mul(v));
+            total = total + (c * v);
         }
         total
     }
@@ -337,26 +352,26 @@ fn check_sat_bnb(ineqs: &[LinIneq], depth: usize) -> Option<BTreeMap<String, i64
             let cp = p.coeffs[v]; // > 0
             for n in &neg {
                 let cn = n.coeffs[v]; // < 0
-                let scale_p = cn.neg(); // > 0
+                let scale_p = -cn; // > 0
                 let scale_n = cp; // > 0
                 let mut new_coeffs: BTreeMap<String, Rat> = BTreeMap::new();
                 for (k, &c) in &p.coeffs {
                     if k == v { continue; }
-                    let val = c.mul(scale_p);
+                    let val = c * scale_p;
                     if !val.is_zero() {
                         new_coeffs.insert(k.clone(), val);
                     }
                 }
                 for (k, &c) in &n.coeffs {
                     if k == v { continue; }
-                    let add_val = c.mul(scale_n);
+                    let add_val = c * scale_n;
                     let entry = new_coeffs.entry(k.clone()).or_insert(Rat::from_int(0));
-                    *entry = entry.add(add_val);
+                    *entry = *entry + add_val;
                     if entry.is_zero() {
                         new_coeffs.remove(k);
                     }
                 }
-                let new_const = p.constant.mul(scale_p).add(n.constant.mul(scale_n));
+                let new_const = (p.constant * scale_p) + (n.constant * scale_n);
                 if new_coeffs.is_empty() {
                     if new_const > Rat::from_int(0) {
                         return None; // UNSAT!
@@ -378,7 +393,7 @@ fn check_sat_bnb(ineqs: &[LinIneq], depth: usize) -> Option<BTreeMap<String, i64
             let c = ineq.coeffs[&v];
             let rest = ineq.eval_without(&v, &model);
             // c * v + rest <= 0
-            let bound = rest.neg().div(c);
+            let bound = (-rest) / c;
             if c > Rat::from_int(0) {
                 // v <= bound
                 hi = Some(match hi {

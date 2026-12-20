@@ -2819,7 +2819,7 @@ impl RuntimeIdx {
         b.local_get(acq_out);
         b.local_get(rel_out);
         b.call(self.closure_call);
-        b.drop();
+        b.drop_val();
 
         // Release rel_out value
         b.local_get(rel_out);

@@ -16,7 +16,17 @@ fn main() {
     let lib_path = out_dir.join("libtky_rt.a");
 
     let status = Command::new("/usr/bin/clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-c"])
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-Werror=unused-variable",
+            "-Werror=unused-label",
+            "-Werror=unused-function",
+            "-c",
+        ])
         .arg(csrc_dir.join("tky_rt.c"))
         .arg("-o")
         .arg(&rt_obj)

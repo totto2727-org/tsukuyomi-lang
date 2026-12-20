@@ -2,7 +2,7 @@ use crate::ty::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tky_pkg::WorkspaceGraph;
 use tky_syntax::ast::*;
 use tky_syntax::parse_source;
@@ -413,7 +413,8 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         }
 
         // Pass 1b: resolve types in ADTs, records, errors, capabilities, layers, flows, foreign fns, fn sigs
-        let mut fn_sigs: BTreeMap<String, (Visibility, Ty, Vec<Expr>, Vec<Expr>, Span, PathBuf)> = BTreeMap::new();
+        type FnSigEntry = (Visibility, Ty, Vec<Expr>, Vec<Expr>, Span, PathBuf);
+        let mut fn_sigs: BTreeMap<String, FnSigEntry> = BTreeMap::new();
         let mut fn_defs: Vec<(PathBuf, FnDefDecl)> = Vec::new();
         let mut layer_defs: Vec<(PathBuf, LayerDecl)> = Vec::new();
         let mut wb_tests: Vec<(PathBuf, TestDecl)> = Vec::new();
@@ -648,7 +649,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
             let params = fdef
                 .params
                 .iter()
-                .zip(param_tys.into_iter())
+                .zip(param_tys)
                 .map(|(p, t)| (p.name.clone(), t))
                 .collect();
 
@@ -1010,6 +1011,9 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         }
     }
 
+    let bb_tests: Vec<&CheckedTest> = tests.iter().filter(|t| t.is_blackbox).collect();
+    crate::unused::check_unused_workspace(graph, &packages, &parsed_pkg_files, &bb_tests)?;
+
     Ok(CheckedWorkspace {
         module_name: graph.module.name.clone(),
         packages,
@@ -1075,12 +1079,12 @@ fn resolve_target_pkg(
     current_pkg: Option<PkgId>,
     imports: &BTreeMap<String, PkgId>,
     q: &QualifiedName,
-    file: &PathBuf,
+    file: &Path,
 ) -> Result<(PkgId, bool), TypeError> {
     if let Some(alias) = &q.alias {
         let Some(&pid) = imports.get(alias) else {
             return Err(TypeError {
-                file: file.clone(),
+                file: file.to_path_buf(),
                 span: q.span,
                 message: format!("unknown package alias `@{}`", alias),
             });
@@ -1091,7 +1095,7 @@ fn resolve_target_pkg(
         Ok((pid, true))
     } else {
         Err(TypeError {
-            file: file.clone(),
+            file: file.to_path_buf(),
             span: q.span,
             message: format!("unqualified symbol `{}` is not allowed in external blackbox test (use `@pkg.{}`)", q.name, q.name),
         })
@@ -1102,7 +1106,7 @@ fn resolve_cap_name(
     packages: &[CheckedPackage],
     current_pkg: PkgId,
     imports: &BTreeMap<String, PkgId>,
-    file: &PathBuf,
+    file: &Path,
     q: &QualifiedName,
 ) -> Result<CapId, TypeError> {
     if q.alias.is_none() && (q.name == "Io" || q.name == "Clock") {
@@ -1111,14 +1115,14 @@ fn resolve_cap_name(
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
     let Some(cap) = packages[pid].capabilities.get(&q.name) else {
         return Err(TypeError {
-            file: file.clone(),
+            file: file.to_path_buf(),
             span: q.span,
             message: format!("unknown capability `{}`", q.name),
         });
     };
     if !is_same && cap.vis == Visibility::Private {
         return Err(TypeError {
-            file: file.clone(),
+            file: file.to_path_buf(),
             span: q.span,
             message: format!("capability `{}` is private", q.name),
         });
@@ -1130,7 +1134,7 @@ fn resolve_error_name(
     packages: &[CheckedPackage],
     current_pkg: PkgId,
     imports: &BTreeMap<String, PkgId>,
-    file: &PathBuf,
+    file: &Path,
     q: &QualifiedName,
 ) -> Result<DefId, TypeError> {
     if q.alias.is_none() && q.name == "RefinementError" {
@@ -1142,14 +1146,14 @@ fn resolve_error_name(
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
     let Some(err) = packages[pid].errors.get(&q.name) else {
         return Err(TypeError {
-            file: file.clone(),
+            file: file.to_path_buf(),
             span: q.span,
             message: format!("unknown error `{}`", q.name),
         });
     };
     if !is_same && err.vis == Visibility::Private {
         return Err(TypeError {
-            file: file.clone(),
+            file: file.to_path_buf(),
             span: q.span,
             message: format!("error `{}` is private", q.name),
         });

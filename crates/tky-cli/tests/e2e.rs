@@ -129,6 +129,195 @@ fn e2e_wasm_jspi_demo_all_five_behaviors() {
     );
 }
 
+fn count_ident_occurrences(source: &str, ident: &str) -> usize {
+    let bytes = source.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return 0;
+    }
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut count = 0;
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+            let after_ok =
+                i + needle.len() == bytes.len() || !is_ident_char(bytes[i + needle.len()]);
+            if before_ok && after_ok {
+                count += 1;
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+fn assert_js_or_dts_zero_unused(label: &str, src: &str) {
+    // 1. Check all ES module imports (default and named, single- or multi-line)
+    let mut import_buf = String::new();
+    let mut in_import = false;
+    let mut imported_names: Vec<String> = Vec::new();
+    let mut non_import_lines: Vec<&str> = Vec::new();
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !in_import && trimmed.starts_with("import ") {
+            in_import = true;
+            import_buf.clear();
+            import_buf.push_str(trimmed);
+            import_buf.push(' ');
+            if trimmed.contains(" from ") && trimmed.ends_with(';') {
+                in_import = false;
+                extract_import_bindings(&import_buf, &mut imported_names);
+            }
+        } else if in_import {
+            import_buf.push_str(trimmed);
+            import_buf.push(' ');
+            if trimmed.contains(" from ") && trimmed.ends_with(';') {
+                in_import = false;
+                extract_import_bindings(&import_buf, &mut imported_names);
+            }
+        } else {
+            non_import_lines.push(line);
+        }
+    }
+
+    let body_without_imports = non_import_lines.join("\n");
+    for name in &imported_names {
+        let refs = count_ident_occurrences(&body_without_imports, name);
+        assert!(
+            refs > 0,
+            "{}: unused import `{}`",
+            label,
+            name
+        );
+    }
+
+    // 2. Check all top-level non-exported declarations (const/let/function/class)
+    for line in &non_import_lines {
+        if line.starts_with(' ') || line.starts_with('\t') || line.starts_with("//") {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("export ") {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("const ")
+            .or_else(|| trimmed.strip_prefix("let "))
+            .or_else(|| trimmed.strip_prefix("function "))
+            .or_else(|| trimmed.strip_prefix("class "))
+        {
+            let rest = rest.trim_start();
+            if let Some(destructured) = rest.strip_prefix('{') {
+                if let Some(end) = destructured.find('}') {
+                    for part in destructured[..end].split(',') {
+                        let binding = part
+                            .split(':')
+                            .next_back()
+                            .unwrap_or("")
+                            .trim()
+                            .split('=')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if !binding.is_empty() && !binding.starts_with('_') {
+                            let refs = count_ident_occurrences(&body_without_imports, binding);
+                            assert!(
+                                refs > 1,
+                                "{}: unreferenced top-level declaration `{}`",
+                                label,
+                                binding
+                            );
+                        }
+                    }
+                }
+            } else {
+                let ident: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                    .collect();
+                if !ident.is_empty() && !ident.starts_with('_') {
+                    let refs = count_ident_occurrences(&body_without_imports, &ident);
+                    assert!(
+                        refs > 1,
+                        "{}: unreferenced top-level declaration `{}`",
+                        label,
+                        ident
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn extract_import_bindings(stmt: &str, out: &mut Vec<String>) {
+    let Some(after_import) = stmt.strip_prefix("import ") else {
+        return;
+    };
+    let Some((clause, _)) = after_import.split_once(" from ") else {
+        return;
+    };
+    let clause = clause.trim();
+    if let Some(brace_start) = clause.find('{') {
+        let before = clause[..brace_start].trim().trim_end_matches(',').trim();
+        if !before.is_empty() {
+            out.push(before.to_string());
+        }
+        if let Some(brace_end) = clause.find('}') {
+            for item in clause[brace_start + 1..brace_end].split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let local = item
+                    .split_once(" as ")
+                    .map(|(_, alias)| alias)
+                    .unwrap_or(item)
+                    .trim();
+                if !local.is_empty() {
+                    out.push(local.to_string());
+                }
+            }
+        }
+    } else if !clause.is_empty() {
+        out.push(clause.to_string());
+    }
+}
+
+#[test]
+fn e2e_wasm_generated_js_dts_zero_unused_code() {
+    let demo_dir = repo_root().join("examples/wasm_jspi_demo");
+    let built = cmd_build_wasm(&demo_dir).expect("tky build --target wasm should succeed");
+
+    let mjs = fs::read_to_string(&built.mjs_path).expect("read generated .mjs");
+    let dts = fs::read_to_string(&built.dts_path).expect("read generated .d.ts");
+    let consumer = fs::read_to_string(demo_dir.join("verify_js_consumer.mjs"))
+        .expect("read verify_js_consumer.mjs");
+
+    assert_js_or_dts_zero_unused("wasm_jspi_demo.mjs", &mjs);
+    assert_js_or_dts_zero_unused("wasm_jspi_demo.d.ts", &dts);
+    assert_js_or_dts_zero_unused("verify_js_consumer.mjs", &consumer);
+
+    for forbidden in [
+        "TKY_OBJ_CLOSURE",
+        "TKY_OBJ_FIBER",
+        "TKY_OBJ_LAYER",
+        "TKY_OBJ_REF",
+        "TkyTaggedError",
+    ] {
+        assert!(
+            !mjs.contains(forbidden),
+            "generated .mjs must not contain unused `{}`",
+            forbidden
+        );
+    }
+    assert!(
+        !dts.contains("TkyTaggedError"),
+        "generated .d.ts must not contain unreferenced `TkyTaggedError`"
+    );
+}
+
 fn ensure_advanced_demo_rust_helper(demo_dir: &std::path::Path) {
     let manifest = demo_dir.join("rust_helper/Cargo.toml");
     let st = Command::new("/Users/totto2727/.cargo/bin/cargo")
@@ -256,4 +445,64 @@ int main(void) {{
         stderr
     );
     assert!(stdout.contains("C_HOST_OK debit=750 checksum=52"), "stdout={}", stdout);
+}
+
+#[test]
+fn e2e_mir_dce_omits_unreachable_helper_from_c11_in_main_mode() {
+    let dir = std::env::temp_dir().join(format!("tky_e2e_mir_dce_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    fs::create_dir_all(dir.join("app")).unwrap();
+    fs::write(dir.join("tky.mod"), "module \"dce_demo\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(dir.join("lib/tky.pkg"), "is_main false\n").unwrap();
+    fs::write(
+        dir.join("lib/helpers.tky"),
+        r#"
+pub fn reachableHelper : Int -> Int
+pub fn reachableHelper x = x + 1
+
+pub fn unreachableHelper : Int -> Int
+pub fn unreachableHelper x =
+  let f = \y -> y * 2
+  f x
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app/tky.pkg"),
+        "is_main true\nimport {\n  \"dce_demo/lib\" as @lib\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app/main.tky"),
+        r#"
+pub fn main () =
+  let v = @lib.reachableHelper 41
+  @test.assertEq v 42
+"#,
+    )
+    .unwrap();
+
+    let built = cmd_build(&dir).expect("tky build should succeed in Main mode");
+    let c_src = fs::read_to_string(&built.c_source).expect("read generated C11 source");
+    let c_hdr = fs::read_to_string(&built.c_header).expect("read generated C11 header");
+
+    let run = Command::new(&built.binary_path)
+        .output()
+        .expect("run dce_demo binary");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        run.status.success(),
+        "dce_demo binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        c_src.contains("reachableHelper"),
+        "reachableHelper must be present in generated C11"
+    );
+    assert!(
+        !c_src.contains("unreachableHelper") && !c_hdr.contains("unreachableHelper"),
+        "unreachableHelper must be stripped by MIR DCE from generated C11 in Main mode"
+    );
 }

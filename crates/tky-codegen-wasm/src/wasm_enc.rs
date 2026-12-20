@@ -441,7 +441,7 @@ impl FuncBody {
         self.code.push(0x00); // table 0
     }
 
-    pub fn drop(&mut self) { self.code.push(0x1A); }
+    pub fn drop_val(&mut self) { self.code.push(0x1A); }
 
     // ---- Locals & Globals ----
     pub fn local_get(&mut self, idx: u32) {

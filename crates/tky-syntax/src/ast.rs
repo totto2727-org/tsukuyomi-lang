@@ -284,7 +284,7 @@ pub enum Stmt {
     Let {
         pat: Pattern,
         ty: Option<TypeExpr>,
-        value: Expr,
+        value: Box<Expr>,
         span: Span,
     },
     Expr(Expr),

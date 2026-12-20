@@ -289,7 +289,7 @@ pub fn parse_pkg_manifest(path: &Path, content: &str) -> Result<PkgManifest, Pkg
     })
 }
 
-fn collect_pkg_dirs(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<(), PkgError> {
+fn collect_pkg_dirs(current: &Path, out: &mut Vec<PathBuf>) -> Result<(), PkgError> {
     if current.join("tky.pkg").is_file() {
         out.push(current.to_path_buf());
     }
@@ -314,7 +314,7 @@ fn collect_pkg_dirs(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Resu
     }
     subdirs.sort();
     for dir in subdirs {
-        collect_pkg_dirs(root, &dir, out)?;
+        collect_pkg_dirs(&dir, out)?;
     }
     Ok(())
 }
@@ -328,7 +328,7 @@ pub fn discover_workspace(root_dir: &Path) -> Result<WorkspaceGraph, PkgError> {
     let module = parse_mod_manifest(&mod_path, &mod_content)?;
 
     let mut pkg_dirs = Vec::new();
-    collect_pkg_dirs(root_dir, root_dir, &mut pkg_dirs)?;
+    collect_pkg_dirs(root_dir, &mut pkg_dirs)?;
     if pkg_dirs.is_empty() {
         return Err(PkgError::NoPackages { root: root_dir.to_path_buf() });
     }

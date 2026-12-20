@@ -808,7 +808,7 @@ impl Parser {
                 };
                 self.expect(&TokenKind::Eq)?;
                 let value = self.parse_block(block_col + 1)?;
-                stmts.push(Stmt::Let { pat, ty, value, span: cur.span });
+                stmts.push(Stmt::Let { pat, ty, value: Box::new(value), span: cur.span });
             } else {
                 let expr = self.parse_expr(block_col)?;
                 stmts.push(Stmt::Expr(expr));

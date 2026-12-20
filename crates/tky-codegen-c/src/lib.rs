@@ -56,7 +56,18 @@ pub fn emit_and_compile_with_options(
         let mut obj_files = Vec::new();
         let main_obj = c_dir.join(format!("{}_lib.o", mod_stem));
         let compile_obj = Command::new("/usr/bin/clang")
-            .args(["-std=c11", "-O2", "-DTKY_BUILD_LIB", "-Wno-unused-variable", "-Wno-unused-label", "-c"])
+            .args([
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-parameter",
+                "-Werror=unused-variable",
+                "-Werror=unused-label",
+                "-Werror=unused-function",
+                "-DTKY_BUILD_LIB",
+                "-c",
+            ])
             .arg(format!("-I{}", inc_dir.display()))
             .arg(format!("-I{}", c_dir.display()))
             .arg(&c_source)
@@ -116,7 +127,16 @@ pub fn emit_and_compile_with_options(
     // Build executable if entry_fn is present
     if !program.entry_fn.is_empty() {
         let mut cmd = Command::new("/usr/bin/clang");
-        cmd.args(["-std=c11", "-O2", "-Wno-unused-variable", "-Wno-unused-label"])
+        cmd.args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-Werror=unused-variable",
+            "-Werror=unused-label",
+            "-Werror=unused-function",
+        ])
             .arg(format!("-I{}", inc_dir.display()))
             .arg(&c_source);
         for csrc in &program.c_sources {
@@ -295,22 +315,40 @@ impl<'a> CEmitter<'a> {
     fn emit_fn(&mut self, f: &MirFn) {
         self.is_closure = false;
         self.catch_stack.clear();
+        let mut body_buf = String::new();
+        {
+            let mut body_emitter = CEmitter {
+                out: &mut body_buf,
+                next_label: self.next_label,
+                catch_stack: Vec::new(),
+                is_closure: false,
+            };
+            for stmt in &f.body {
+                body_emitter.emit_stmt(stmt, "    ");
+            }
+            self.next_label = body_emitter.next_label;
+        }
+        let uses_tmp_out = body_buf.contains("tmp_out");
+        let uses_cleanup = body_buf.contains("goto cleanup;");
+
         let _ = write!(self.out, "TkyStatus {}(TkyFiberCtx* ctx, const TkyEnv* env", f.symbol);
         for p in &f.params {
             let _ = write!(self.out, ", TkyVal {}", p);
         }
         let _ = writeln!(self.out, ", TkyOutcome* out) {{");
         let _ = writeln!(self.out, "    TkyStatus st = TKY_DONE_OK;");
-        let _ = writeln!(self.out, "    TkyOutcome tmp_out = {{ tky_unit() }};");
+        if uses_tmp_out {
+            let _ = writeln!(self.out, "    TkyOutcome tmp_out = {{ tky_unit() }};");
+        }
         for i in 0..f.locals_count {
             let _ = writeln!(self.out, "    TkyVal v{} = tky_unit();", i);
         }
-        for stmt in &f.body {
-            self.emit_stmt(stmt, "    ");
-        }
+        self.out.push_str(&body_buf);
         let _ = writeln!(self.out, "    out->value = v{};", f.ret_local);
         let _ = writeln!(self.out, "    v{} = tky_unit();", f.ret_local);
-        let _ = writeln!(self.out, "cleanup:");
+        if uses_cleanup {
+            let _ = writeln!(self.out, "cleanup:");
+        }
         for i in 0..f.locals_count {
             let _ = writeln!(self.out, "    tky_release(v{});", i);
         }
@@ -321,6 +359,22 @@ impl<'a> CEmitter<'a> {
     fn emit_closure(&mut self, c: &MirClosureFn) {
         self.is_closure = true;
         self.catch_stack.clear();
+        let mut body_buf = String::new();
+        {
+            let mut body_emitter = CEmitter {
+                out: &mut body_buf,
+                next_label: self.next_label,
+                catch_stack: Vec::new(),
+                is_closure: true,
+            };
+            for stmt in &c.body {
+                body_emitter.emit_stmt(stmt, "    ");
+            }
+            self.next_label = body_emitter.next_label;
+        }
+        let uses_tmp_out = body_buf.contains("tmp_out");
+        let uses_cleanup = body_buf.contains("goto cleanup;");
+
         let _ = writeln!(
             self.out,
             "TkyStatus {}(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* captures, uint32_t argc, const TkyVal* argv, TkyOutcome* out) {{",
@@ -328,16 +382,18 @@ impl<'a> CEmitter<'a> {
         );
         let _ = writeln!(self.out, "    (void)captures; (void)argc; (void)argv;");
         let _ = writeln!(self.out, "    TkyStatus st = TKY_DONE_OK;");
-        let _ = writeln!(self.out, "    TkyOutcome tmp_out = {{ tky_unit() }};");
+        if uses_tmp_out {
+            let _ = writeln!(self.out, "    TkyOutcome tmp_out = {{ tky_unit() }};");
+        }
         for i in 0..c.locals_count {
             let _ = writeln!(self.out, "    TkyVal v{} = tky_unit();", i);
         }
-        for stmt in &c.body {
-            self.emit_stmt(stmt, "    ");
-        }
+        self.out.push_str(&body_buf);
         let _ = writeln!(self.out, "    out->value = v{};", c.ret_local);
         let _ = writeln!(self.out, "    v{} = tky_unit();", c.ret_local);
-        let _ = writeln!(self.out, "cleanup:");
+        if uses_cleanup {
+            let _ = writeln!(self.out, "cleanup:");
+        }
         for i in 0..c.locals_count {
             let _ = writeln!(self.out, "    tky_release(v{});", i);
         }

@@ -15,9 +15,14 @@ fn print_usage() {
     eprintln!("  tky test [dir]");
 }
 
-fn parse_target_and_args(
-    rest: &[String],
-) -> Result<(String, bool, Option<&str>, Vec<String>), String> {
+struct CliArgs<'a> {
+    target: String,
+    emit_header: bool,
+    dir_arg: Option<&'a str>,
+    prog_args: Vec<String>,
+}
+
+fn parse_target_and_args(rest: &[String]) -> Result<CliArgs<'_>, String> {
     let mut target = "native".to_string();
     let mut emit_header = false;
     let mut dir_arg: Option<&str> = None;
@@ -58,7 +63,12 @@ fn parse_target_and_args(
             target
         ));
     }
-    Ok((target, emit_header, dir_arg, prog_args))
+    Ok(CliArgs {
+        target,
+        emit_header,
+        dir_arg,
+        prog_args,
+    })
 }
 
 fn main() {
@@ -94,9 +104,9 @@ fn main() {
         }
         "build" => match parse_target_and_args(rest) {
             Err(e) => Err(e),
-            Ok((target, emit_header, dir_arg, _)) => {
-                let dir = resolve_dir(dir_arg);
-                if target == "wasm" {
+            Ok(parsed) => {
+                let dir = resolve_dir(parsed.dir_arg);
+                if parsed.target == "wasm" {
                     cmd_build_wasm(&dir).map(|out| {
                         println!(
                             "Built Wasm ({} bytes): {} + {} + {}",
@@ -108,7 +118,7 @@ fn main() {
                         0
                     })
                 } else {
-                    cmd_build_with_options(&dir, emit_header).map(|out| {
+                    cmd_build_with_options(&dir, parsed.emit_header).map(|out| {
                         if out.binary_path.is_file() {
                             println!("Built: {}", out.binary_path.display());
                         }
@@ -125,12 +135,12 @@ fn main() {
         },
         "run" => match parse_target_and_args(rest) {
             Err(e) => Err(e),
-            Ok((target, _, dir_arg, prog_args)) => {
-                let dir = resolve_dir(dir_arg);
-                if target == "wasm" {
-                    cmd_run_wasm(&dir, &prog_args)
+            Ok(parsed) => {
+                let dir = resolve_dir(parsed.dir_arg);
+                if parsed.target == "wasm" {
+                    cmd_run_wasm(&dir, &parsed.prog_args)
                 } else {
-                    cmd_run(&dir, &prog_args)
+                    cmd_run(&dir, &parsed.prog_args)
                 }
             }
         },

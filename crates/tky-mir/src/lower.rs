@@ -8,6 +8,7 @@ use tky_types::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LowerMode {
     Main,
+    MainAndExports,
     Test,
     Library,
 }
@@ -94,7 +95,7 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
             // then: return self
             let ok_val = fl.alloc_local();
             fl.emit(MirStmt::AssignCopy { dst: ok_val, src: MirPlace::Param(0) });
-            let then_body = std::mem::replace(&mut fl.stmts, Vec::new());
+            let then_body = std::mem::take(&mut fl.stmts);
 
             // else: raise RefinementError { message = "..." }
             let msg = fl.alloc_local();
@@ -208,7 +209,7 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
             // Library-only build: no main required
             String::new()
         }
-        LowerMode::Main => {
+        LowerMode::Main | LowerMode::MainAndExports => {
             let main_sym = main_entry.ok_or_else(|| "no `main` function found in an `is_main true` package".to_string())?;
             // Create standard 0-arg entry wrapper matching TkyMainFn
             let main_pkg = ws.packages.iter().find(|p| p.is_main && p.functions.contains_key("main")).unwrap();
@@ -280,7 +281,7 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         }
     };
 
-    Ok(MirProgram {
+    let mut program = MirProgram {
         module_name: ws.module_name.clone(),
         functions: ctx.functions,
         closures: ctx.closures,
@@ -289,7 +290,10 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         c_sources,
         native_libs,
         entry_fn,
-    })
+    };
+    let keep_exports = matches!(mode, LowerMode::Library | LowerMode::MainAndExports);
+    crate::dce::eliminate_dead_code(&mut program, keep_exports);
+    Ok(program)
 }
 
 struct WorkspaceLowerer<'a> {
@@ -678,7 +682,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
                 let saved = std::mem::take(&mut self.stmts);
                 let then_val = self.lower_expr(then_branch, env_var)?;
-                let then_body = std::mem::replace(&mut self.stmts, Vec::new());
+                let then_body = std::mem::take(&mut self.stmts);
 
                 let else_val = self.lower_expr(else_branch, env_var)?;
                 let else_body = std::mem::replace(&mut self.stmts, saved);
@@ -706,7 +710,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
                 let saved = std::mem::take(&mut self.stmts);
                 let try_val = self.lower_expr(expr, env_var)?;
-                let try_body = std::mem::replace(&mut self.stmts, Vec::new());
+                let try_body = std::mem::take(&mut self.stmts);
 
                 let mut mir_arms = Vec::new();
                 for arm in arms {
@@ -1118,7 +1122,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         Stmt::Let {
                             pat: Pattern::Var(tmp_name, cond.span()),
                             ty: None,
-                            value: (**cond).clone(),
+                            value: cond.clone(),
                             span: cond.span(),
                         },
                         Stmt::Expr(rest),
@@ -1129,7 +1133,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let dst = self.alloc_local();
                 let saved = std::mem::take(&mut self.stmts);
                 let then_val = self.lower_expr_cps(then_branch, k_local, env_var)?;
-                let then_body = std::mem::replace(&mut self.stmts, Vec::new());
+                let then_body = std::mem::take(&mut self.stmts);
                 let else_val = self.lower_expr_cps(else_branch, k_local, env_var)?;
                 let else_body = std::mem::replace(&mut self.stmts, saved);
                 self.emit(MirStmt::If {
@@ -1184,7 +1188,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             Stmt::Let {
                                 pat: Pattern::Var(tmp_name, a.span()),
                                 ty: None,
-                                value: a.clone(),
+                                value: Box::new(a.clone()),
                                 span: a.span(),
                             },
                             Stmt::Expr(Expr::App {
@@ -1262,7 +1266,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         Stmt::Let {
                             pat: Pattern::Var(tmp.clone(), lhs.span()),
                             ty: None,
-                            value: (**lhs).clone(),
+                            value: lhs.clone(),
                             span: lhs.span(),
                         },
                         Stmt::Expr(Expr::Binary {
@@ -1280,7 +1284,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         Stmt::Let {
                             pat: Pattern::Var(tmp.clone(), rhs.span()),
                             ty: None,
-                            value: (**rhs).clone(),
+                            value: rhs.clone(),
                             span: rhs.span(),
                         },
                         Stmt::Expr(Expr::Binary {

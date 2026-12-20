@@ -1,5 +1,6 @@
 pub mod checker;
 pub mod ty;
+pub mod unused;
 
 pub use checker::{
     check_workspace, AdtInfo, CapabilityInfo, CheckMode, CheckedPackage, CheckedTest,
@@ -283,5 +284,150 @@ pub flow BadFlow over OrderStatus =
         let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert!(err.message.contains("unknown variant `Shipped`"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn rejects_unused_pkg_import() {
+        let dir = make_temp_project(
+            "unused_import",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("util/tky.pkg", "is_main false\n"),
+                ("util/util.tky", "pub fn helper x = x + 1\n"),
+                (
+                    "app/tky.pkg",
+                    "is_main true\nimport {\n  \"demo/util\" as @util\n}\n",
+                ),
+                ("app/main.tky", "pub fn main () = ()\n"),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.message.contains("unused package import"),
+            "expected unused package import error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn rejects_unused_private_function() {
+        let dir = make_temp_project(
+            "unused_private_fn",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main true\n"),
+                (
+                    "main.tky",
+                    r#"
+fn deadHelper : Int -> Int
+fn deadHelper x = x + 1
+
+pub fn main () = ()
+"#,
+                ),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.message.contains("unused private function `deadHelper`"),
+            "expected unused private function error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn rejects_unused_local_variable_and_allows_underscore_prefix() {
+        let dir = make_temp_project(
+            "unused_local",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main true\n"),
+                (
+                    "main.tky",
+                    r#"
+pub fn main () =
+  let unusedVal = 42
+  ()
+"#,
+                ),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.message.contains("unused local variable `unusedVal`"),
+            "expected unused local variable error, got: {}",
+            err.message
+        );
+
+        let dir_ok = make_temp_project(
+            "unused_local_underscore_ok",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main true\n"),
+                (
+                    "main.tky",
+                    r#"
+pub fn main () =
+  let _ignored = 42
+  ()
+"#,
+                ),
+            ],
+        );
+        let graph_ok = discover_workspace(&dir_ok).unwrap();
+        let res = check_workspace(&graph_ok, CheckMode::Normal);
+        let _ = fs::remove_dir_all(&dir_ok);
+        assert!(res.is_ok(), "underscore-prefixed local must be allowed: {:?}", res.err());
+    }
+
+    #[test]
+    fn rejects_unused_param_and_pattern_bindings() {
+        let dir_param = make_temp_project(
+            "unused_param",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main false\n"),
+                ("main.tky", "pub fn f x y = x\n"),
+            ],
+        );
+        let graph_param = discover_workspace(&dir_param).unwrap();
+        let err_param = check_workspace(&graph_param, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir_param);
+        assert!(
+            err_param.message.contains("unused parameter `y`"),
+            "expected unused parameter error, got: {}",
+            err_param.message
+        );
+
+        let dir_pat = make_temp_project(
+            "unused_pat",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main false\n"),
+                (
+                    "main.tky",
+                    r#"
+pub(all) type Boxed = Wrap Int
+pub fn unwrap b =
+  match b with
+    | Wrap inner -> 0
+"#,
+                ),
+            ],
+        );
+        let graph_pat = discover_workspace(&dir_pat).unwrap();
+        let err_pat = check_workspace(&graph_pat, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir_pat);
+        assert!(
+            err_pat.message.contains("unused pattern binding `inner`"),
+            "expected unused pattern binding error, got: {}",
+            err_pat.message
+        );
     }
 }

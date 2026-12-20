@@ -50,7 +50,11 @@ pub fn cmd_build_with_options(dir: &Path, emit_header: bool) -> Result<BuildOutp
         .iter()
         .any(|p| p.is_main && p.functions.contains_key("main"));
     let mode = if has_main {
-        LowerMode::Main
+        if emit_header {
+            LowerMode::MainAndExports
+        } else {
+            LowerMode::Main
+        }
     } else {
         LowerMode::Library
     };
@@ -63,7 +67,7 @@ pub fn cmd_build_with_options(dir: &Path, emit_header: bool) -> Result<BuildOutp
 pub fn cmd_build_wasm(dir: &Path) -> Result<WasmBuildOutput, String> {
     let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
     let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
-    let mir = lower_workspace(&checked, LowerMode::Main)?;
+    let mir = lower_workspace(&checked, LowerMode::MainAndExports)?;
     let build_dir = dir.join("_build");
     emit_wasm(&mir, Some(&checked), &build_dir)
 }

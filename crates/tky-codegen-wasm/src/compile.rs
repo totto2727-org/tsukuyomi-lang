@@ -76,17 +76,22 @@ pub fn compile_mir_to_wasm(program: &MirProgram) -> CompiledWasm {
     rt.emit_all(&mut m);
 
     // 6. Emit all closure function bodies
+    let emit_ctx = MirEmitContext {
+        rt: &rt,
+        interner: &interner,
+        fn_func_idx: &fn_func_idx,
+        closure_table_idx: &closure_table_idx,
+    };
     for (c, &fidx) in program.closures.iter().zip(&closure_func_idx) {
         let body = emit_mir_body(
-            &rt,
-            &interner,
-            &fn_func_idx,
-            &closure_table_idx,
-            true,
-            0,
-            c.locals_count,
-            &c.body,
-            c.ret_local,
+            &emit_ctx,
+            &MirBodySpec {
+                is_closure: true,
+                fn_param_count: 0,
+                locals_count: c.locals_count,
+                stmts: &c.body,
+                ret_local: c.ret_local,
+            },
         );
         m.define_func_body(fidx, body);
     }
@@ -94,15 +99,14 @@ pub fn compile_mir_to_wasm(program: &MirProgram) -> CompiledWasm {
     // 7. Emit all top-level function bodies
     for (f, &fidx) in program.functions.iter().zip(&fn_indices) {
         let body = emit_mir_body(
-            &rt,
-            &interner,
-            &fn_func_idx,
-            &closure_table_idx,
-            false,
-            f.params.len(),
-            f.locals_count,
-            &f.body,
-            f.ret_local,
+            &emit_ctx,
+            &MirBodySpec {
+                is_closure: false,
+                fn_param_count: f.params.len(),
+                locals_count: f.locals_count,
+                stmts: &f.body,
+                ret_local: f.ret_local,
+            },
         );
         m.define_func_body(fidx, body);
     }
@@ -196,8 +200,8 @@ impl FramePlan {
         let mut cursor = scratch_off + (max_arr as u32) * 16;
         let mut env_offsets = HashMap::new();
         for name in env_names {
-            if !env_offsets.contains_key(&name) {
-                env_offsets.insert(name, cursor);
+            if let std::collections::hash_map::Entry::Vacant(e) = env_offsets.entry(name) {
+                e.insert(cursor);
                 cursor += TKY_ENV_SIZE as u32;
             }
         }
@@ -246,18 +250,32 @@ impl FramePlan {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_mir_body(
-    rt: &RuntimeIdx,
-    interner: &StringInterner,
-    fn_func_idx: &HashMap<String, u32>,
-    closure_table_idx: &HashMap<String, u32>,
+struct MirEmitContext<'a> {
+    rt: &'a RuntimeIdx,
+    interner: &'a StringInterner,
+    fn_func_idx: &'a HashMap<String, u32>,
+    closure_table_idx: &'a HashMap<String, u32>,
+}
+
+struct MirBodySpec<'a> {
     is_closure: bool,
     fn_param_count: usize,
     locals_count: usize,
-    stmts: &[MirStmt],
+    stmts: &'a [MirStmt],
     ret_local: LocalId,
-) -> FuncBody {
+}
+
+fn emit_mir_body(emit_ctx: &MirEmitContext<'_>, spec: &MirBodySpec<'_>) -> FuncBody {
+    let rt = emit_ctx.rt;
+    let interner = emit_ctx.interner;
+    let fn_func_idx = emit_ctx.fn_func_idx;
+    let closure_table_idx = emit_ctx.closure_table_idx;
+    let is_closure = spec.is_closure;
+    let fn_param_count = spec.fn_param_count;
+    let locals_count = spec.locals_count;
+    let stmts = spec.stmts;
+    let ret_local = spec.ret_local;
+
     let param_count = if is_closure {
         6u32
     } else {
