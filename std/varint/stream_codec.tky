@@ -1,0 +1,209 @@
+-- Pull-based, cancellation-safe @stream.Stream adapters for LEB128/ZigZag codecs (@varint)
+
+fn feedVarintByte : Int -> Int -> Int -> U64 -> (Int, Int, Int, U64, Option U64, Option VarintError)
+fn feedVarintByte b idx shift acc =
+  if b < 0 || b > 255 then
+    (idx, shift, 1, acc, None, Some (VarintError {
+      kind = InvalidByteValue b,
+      message = "byte value out of range 0..255: " ++ @int.toString b
+    }))
+  else if idx == 9 then
+    if b > 1 then
+      (idx, shift, 1, acc, None, Some (VarintError {
+        kind = VarintOverflow 10,
+        message = "LEB128 varint overflows 64-bit unsigned integer"
+      }))
+    else
+      let finalVal = if b == 1 then U64 { hi = acc.hi + 2147483648, lo = acc.lo } else acc
+      (0, 0, 0, U64 { hi = 0, lo = 0 }, Some finalVal, None)
+  else
+    let payload = if b >= 128 then b - 128 else b
+    let nextAcc = u64AddPayload acc payload shift
+    if b < 128 then
+      (0, 0, 0, U64 { hi = 0, lo = 0 }, Some nextAcc, None)
+    else
+      (idx + 1, shift + 7, 1, nextAcc, None, None)
+
+fn decodeU64Chunk :
+  Array Int -> Int -> Int -> (Unit -> @stream.StreamStep Int e) ->
+  Int -> Int -> Int -> U64 -> MutableArray U64 ->
+  @stream.StreamStep U64 VarintError
+fn decodeU64Chunk chunk i n nextPull idx shift inFlight acc out =
+  if i >= n then
+    let emitted = @mutableArray.toArray out
+    let nextThunk = \() -> decodeU64Outer (nextPull ()) idx shift inFlight acc
+    if @array.len emitted > 0 then
+      @stream.Emit emitted nextThunk
+    else
+      nextThunk ()
+  else
+    let b = @array.get chunk i
+    let (nIdx, nShift, nInFlight, nAcc, valOpt, errOpt) = feedVarintByte b idx shift acc
+    match errOpt with
+      | Some err ->
+        let emitted = @mutableArray.toArray out
+        if @array.len emitted > 0 then
+          @stream.Emit emitted (\() -> @stream.Fail err)
+        else
+          @stream.Fail err
+      | None ->
+        let _ =
+          match valOpt with
+            | Some v -> @mutableArray.push out v
+            | None -> ()
+        decodeU64Chunk chunk (i + 1) n nextPull nIdx nShift nInFlight nAcc out
+
+fn decodeU64Outer :
+  @stream.StreamStep Int e -> Int -> Int -> Int -> U64 ->
+  @stream.StreamStep U64 VarintError
+fn decodeU64Outer step idx shift inFlight acc =
+  match step with
+    | @stream.Done ->
+      if inFlight != 0 then
+        @stream.Fail (VarintError {
+          kind = TruncatedInput (idx + 1) idx,
+          message = "truncated LEB128 varint at end of stream"
+        })
+      else
+        @stream.Done
+    | @stream.Fail _ ->
+      @stream.Fail (VarintError {
+        kind = TruncatedInput (idx + 1) idx,
+        message = "upstream stream failed during varint decode"
+      })
+    | @stream.Emit chunk nextPull ->
+      decodeU64Chunk chunk 0 (@array.len chunk) nextPull idx shift inFlight acc (@mutableArray.new ())
+
+pub fn decodeUvarint64Stream : @stream.Stream Int e r -> @stream.Stream U64 VarintError r
+pub fn decodeUvarint64Stream s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> decodeU64Outer (pull ()) 0 0 0 (U64 { hi = 0, lo = 0 }))
+
+fn mapU64ToIntChunk : Array U64 -> Int -> Int -> MutableArray Int -> (Array Int, Option VarintError)
+fn mapU64ToIntChunk chunk i n out =
+  if i >= n then
+    (@mutableArray.toArray out, None)
+  else
+    let u = @array.get chunk i
+    if u.hi >= 2147483648 then
+      (@mutableArray.toArray out, Some (VarintError {
+        kind = VarintOverflow 10,
+        message = "unsigned LEB128 value overflows signed 64-bit Int"
+      }))
+    else
+      let _ = @mutableArray.push out (u.hi * 4294967296 + u.lo)
+      mapU64ToIntChunk chunk (i + 1) n out
+
+fn mapU64ToIntStep : @stream.StreamStep U64 VarintError -> @stream.StreamStep Int VarintError
+fn mapU64ToIntStep step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail err -> @stream.Fail err
+    | @stream.Emit chunk nextPull ->
+      let (vals, errOpt) = mapU64ToIntChunk chunk 0 (@array.len chunk) (@mutableArray.new ())
+      match errOpt with
+        | Some err ->
+          if @array.len vals > 0 then
+            @stream.Emit vals (\() -> @stream.Fail err)
+          else
+            @stream.Fail err
+        | None ->
+          if @array.len vals > 0 then
+            @stream.Emit vals (\() -> mapU64ToIntStep (nextPull ()))
+          else
+            mapU64ToIntStep (nextPull ())
+
+pub fn decodeUvarintStream : @stream.Stream Int e r -> @stream.Stream Int VarintError r
+pub fn decodeUvarintStream s =
+  match decodeUvarint64Stream s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> mapU64ToIntStep (pull ()))
+
+fn pushAllArr : MutableArray Int -> Array Int -> Int -> Int -> Unit
+fn pushAllArr out arr i n =
+  if i >= n then ()
+  else (
+    let _ = @mutableArray.push out (@array.get arr i)
+    pushAllArr out arr (i + 1) n
+  )
+
+fn encodeUvarintChunk : Array Int -> Int -> Int -> MutableArray Int -> (Array Int, Option VarintError)
+fn encodeUvarintChunk chunk i n out =
+  if i >= n then
+    (@mutableArray.toArray out, None)
+  else
+    let v = @array.get chunk i
+    if v < 0 then
+      (@mutableArray.toArray out, Some (VarintError {
+        kind = NegativeUnsigned v,
+        message = "negative integer cannot encode as uvarint"
+      }))
+    else
+      let enc = encodeUvarint64 (u64FromBits v)
+      let _ = pushAllArr out enc 0 (@array.len enc)
+      encodeUvarintChunk chunk (i + 1) n out
+
+fn encodeUvarintStep : @stream.StreamStep Int e -> @stream.StreamStep Int VarintError
+fn encodeUvarintStep step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail _ ->
+      @stream.Fail (VarintError {
+        kind = TruncatedInput 1 0,
+        message = "upstream stream failed during uvarint encode"
+      })
+    | @stream.Emit chunk nextPull ->
+      let (bytes, errOpt) = encodeUvarintChunk chunk 0 (@array.len chunk) (@mutableArray.new ())
+      match errOpt with
+        | Some err ->
+          if @array.len bytes > 0 then
+            @stream.Emit bytes (\() -> @stream.Fail err)
+          else
+            @stream.Fail err
+        | None ->
+          if @array.len bytes > 0 then
+            @stream.Emit bytes (\() -> encodeUvarintStep (nextPull ()))
+          else
+            encodeUvarintStep (nextPull ())
+
+pub fn encodeUvarintStream : @stream.Stream Int e r -> @stream.Stream Int VarintError r
+pub fn encodeUvarintStream s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> encodeUvarintStep (pull ()))
+
+pub fn decodeSvarintStream : @stream.Stream Int e r -> @stream.Stream Int VarintError r
+pub fn decodeSvarintStream s =
+  @stream.map zigzagDecodeU64 (decodeUvarint64Stream s)
+
+fn encodeSvarintChunk : Array Int -> Int -> Int -> MutableArray Int -> Array Int
+fn encodeSvarintChunk chunk i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let enc = encodeSvarint (@array.get chunk i)
+    let _ = pushAllArr out enc 0 (@array.len enc)
+    encodeSvarintChunk chunk (i + 1) n out
+
+fn encodeSvarintStep : @stream.StreamStep Int e -> @stream.StreamStep Int VarintError
+fn encodeSvarintStep step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail _ ->
+      @stream.Fail (VarintError {
+        kind = TruncatedInput 1 0,
+        message = "upstream stream failed during svarint encode"
+      })
+    | @stream.Emit chunk nextPull ->
+      let bytes = encodeSvarintChunk chunk 0 (@array.len chunk) (@mutableArray.new ())
+      if @array.len bytes > 0 then
+        @stream.Emit bytes (\() -> encodeSvarintStep (nextPull ()))
+      else
+        encodeSvarintStep (nextPull ())
+
+pub fn encodeSvarintStream : @stream.Stream Int e r -> @stream.Stream Int VarintError r
+pub fn encodeSvarintStream s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> encodeSvarintStep (pull ()))
