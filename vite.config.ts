@@ -57,6 +57,16 @@ const buildTkyCommand = (subcommand: string): string => {
   return `sh -e -c '${script}'`
 }
 
+const compatCheckScript = [
+  'if [ -z "$TKY_RT_INCLUDE_DIR" ]; then TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"; fi',
+  'if [ -z "$TKY_RT_LIB_PATH" ]; then TKY_RT_LIB_PATH="$PWD/target/release/libtky_rt.a"; fi',
+  'if [ -z "$TKY_STD_DIR" ]; then TKY_STD_DIR="$PWD/std"; fi',
+  'if [ -z "$TKY_CRANELIFT_EMIT_BIN" ]; then TKY_CRANELIFT_EMIT_BIN="$PWD/target/release/tky-cranelift-emit"; fi',
+  'export TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR TKY_CRANELIFT_EMIT_BIN',
+  'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx; fi',
+  'PATH="$PWD/_build/bin:$PATH" exec ./scripts/gen_compatibility_docs.tkyx --check',
+].join(' && ')
+
 const aelCheckScript = [
   'if [ -z "$AEL_BIN" ]; then AEL_BIN=$(command -v ael || printf %s /nix/store/aza2wns7ag6vdcd3jp5p9z19md7lwvb3-ael-0.2.0-unstable-2026-12-15/bin/ael); fi',
   'AEL_NO_DAEMON=1 exec "$AEL_BIN" check',
@@ -87,7 +97,22 @@ export default defineConfig({
     tasks: {
       check: {
         command: '',
-        dependsOn: ['check:js', 'check:rust', 'check:tky', 'check:ael'],
+        dependsOn: ['check:js', 'check:rust', 'check:tky', 'check:ael', 'check:compat'],
+      },
+      'check:compat': {
+        cache: {
+          env: ['TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          input: [
+            'docs/COMPATIBILITY.md',
+            'docs/compatibility/**',
+            'docs-site/content/compatibility.md',
+            'scripts/gen_compatibility_docs.tkyx',
+            'cmd/tkyx/**',
+            'std/**',
+            'specs/**',
+          ],
+        },
+        command: `sh -e -c '${compatCheckScript}'`,
       },
       'check:ael': {
         cache: {
