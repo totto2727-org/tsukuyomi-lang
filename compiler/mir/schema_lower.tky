@@ -1,0 +1,634 @@
+-- Deriving (Schema) MIR lowering for records, ADTs, and refinements.
+-- Shares the `compiler/mir` package namespace with `lower.tky`.
+
+fn dummyAdt : Unit -> @typ.AdtInfo
+fn dummyAdt () =
+  @typ.AdtInfo {
+    id = dummyDef (),
+    vis = @syn.VisPrivate,
+    typeParams = [],
+    variants = [],
+    derivesSchema = false,
+    span = dummySpan ()
+  }
+
+fn newSchemaFnState : LowerCtx -> @typ.CheckedPkg -> Bool -> FnState
+fn newSchemaFnState ctx pkg isCl =
+  FnState {
+    ctx = ctx,
+    pkgId = pkg.pkgId,
+    imports = pkg.imports,
+    isClosure = isCl,
+    activeCapOpOrder = [],
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = @mutableMap.new (),
+    varTys = @mutableMap.new ()
+  }
+
+fn finishSchemaClosure : FnState -> FnState -> Int -> Int
+fn finishSchemaClosure outerSt cSt retLocal =
+  let cid = @ref.inc outerSt.ctx.nextClosureId
+  let csym = "tky_lam_" ++ @int.toString cid
+  let _ = @mutableArray.push outerSt.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = 0,
+    paramCount = 1,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @mutableArray.toList cSt.stmts,
+    retLocal = retLocal
+  })
+  let out = allocLocal outerSt
+  let _ = emit outerSt (MMakeClosure out csym [])
+  out
+
+fn emitSchemaConstInt : FnState -> Int -> Int
+fn emitSchemaConstInt st v =
+  let d = allocLocal st
+  let _ = emit st (MConstInt d v)
+  d
+
+fn emitSchemaConstBool : FnState -> Bool -> Int
+fn emitSchemaConstBool st b =
+  let d = allocLocal st
+  let _ = emit st (MConstBool d b)
+  d
+
+fn emitSchemaConstStr : FnState -> String -> Int
+fn emitSchemaConstStr st s =
+  let d = allocLocal st
+  let _ = emit st (MConstStr d s)
+  d
+
+fn emitSchemaCall : FnState -> Int -> String -> List Int -> String -> Int
+fn emitSchemaCall st schemaPid name args envVar =
+  let d = allocLocal st
+  let _ = emit st (MCallDirect d (fnSymbol schemaPid name) args envVar)
+  d
+
+fn emitSchemaUnitCall : FnState -> Int -> String -> String -> Int
+fn emitSchemaUnitCall st schemaPid name envVar =
+  let u = allocLocal st
+  let _ = emit st (MConstUnit u)
+  emitSchemaCall st schemaPid name [u] envVar
+
+fn emitNewMutMap : FnState -> String -> Int
+fn emitNewMutMap st envVar =
+  let u = allocLocal st
+  let _ = emit st (MConstUnit u)
+  let m = allocLocal st
+  let _ = emit st (MCallBuiltin m "mutableMap.new" [u] envVar)
+  m
+
+fn emitNewMutArray : FnState -> String -> Int
+fn emitNewMutArray st envVar =
+  let u = allocLocal st
+  let _ = emit st (MConstUnit u)
+  let a = allocLocal st
+  let _ = emit st (MCallBuiltin a "mutableArray.new" [u] envVar)
+  a
+
+fn classifyFieldKind : @typ.CheckedWorkspace -> @typ.Ty -> (Int, @typ.Ty)
+fn classifyFieldKind ws ty =
+  match ty with
+    | @typ.TApplied d args ->
+      if @list.len args == 1 && d.pkg >= 0 && d.pkg < @list.len ws.packages then
+        let p = @list.get ws.packages d.pkg
+        if p.path == "std/option" && d.name == "Option" then
+          (1, @list.get args 0)
+        else if p.path == "std/nullish" && d.name == "Nullish" then
+          (2, @list.get args 0)
+        else
+          (0, ty)
+      else
+        (0, ty)
+    | _ -> (0, ty)
+
+fn isRecordTy : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, Int, @typ.RecordInfo)
+fn isRecordTy ws ty =
+  match ty with
+    | @typ.TNamed d ->
+      if d.pkg >= 0 && d.pkg < @list.len ws.packages then
+        let p = @list.get ws.packages d.pkg
+        if @mutableMap.has p.records d.name then
+          (true, d.pkg, @mutableMap.getOr p.records d.name (dummyRec ()))
+        else
+          (false, -1, dummyRec ())
+      else
+        (false, -1, dummyRec ())
+    | _ -> (false, -1, dummyRec ())
+
+fn emitSchemaForTy : FnState -> Int -> @typ.Ty -> String -> Int ! [IoError]
+fn emitSchemaForTy st schemaPid ty envVar =
+  match ty with
+    | @typ.TInt -> emitSchemaUnitCall st schemaPid "int" envVar
+    | @typ.TBool -> emitSchemaUnitCall st schemaPid "bool" envVar
+    | @typ.TString -> emitSchemaUnitCall st schemaPid "string" envVar
+    | @typ.TUnit -> emitSchemaUnitCall st schemaPid "unit" envVar
+    | @typ.TArray inner ->
+      let innerS = emitSchemaForTy st schemaPid inner envVar
+      emitSchemaCall st schemaPid "array" [innerS] envVar
+    | @typ.TList inner ->
+      let innerS = emitSchemaForTy st schemaPid inner envVar
+      emitSchemaCall st schemaPid "list" [innerS] envVar
+    | @typ.TMap _ v ->
+      let vS = emitSchemaForTy st schemaPid v envVar
+      emitSchemaCall st schemaPid "map" [vS] envVar
+    | @typ.TApplied d args ->
+      if @list.len args == 1 && d.pkg >= 0 && d.pkg < @list.len st.ctx.ws.packages then
+        let p = @list.get st.ctx.ws.packages d.pkg
+        let inner = @list.get args 0
+        if p.path == "std/option" && d.name == "Option" then
+          let innerS = emitSchemaForTy st schemaPid inner envVar
+          emitSchemaCall st schemaPid "option" [innerS] envVar
+        else if p.path == "std/nullable" && d.name == "Nullable" then
+          let innerS = emitSchemaForTy st schemaPid inner envVar
+          emitSchemaCall st schemaPid "nullable" [innerS] envVar
+        else if p.path == "std/nullish" && d.name == "Nullish" then
+          let innerS = emitSchemaForTy st schemaPid inner envVar
+          emitSchemaCall st schemaPid "nullish" [innerS] envVar
+        else
+          raise (IoError { message = "cannot derive Schema for applied type: " ++ d.name })
+      else
+        raise (IoError { message = "cannot derive Schema for applied type: " ++ d.name })
+    | @typ.TNamed d ->
+      if d.pkg >= 0 && d.pkg < @list.len st.ctx.ws.packages then
+        let p = @list.get st.ctx.ws.packages d.pkg
+        if p.path == "std/json" && d.name == "JsonValue" then
+          emitSchemaUnitCall st schemaPid "jsonValue" envVar
+        else
+          let out = allocLocal st
+          let _ = emit st (MCallDirect out (schemaSymbol d.pkg d.name) [] envVar)
+          out
+      else
+        raise (IoError { message = "cannot derive Schema for unknown type: " ++ d.name })
+    | @typ.TRefined d baseTy ->
+      if d.pkg >= 0 && d.pkg < @list.len st.ctx.ws.packages then
+        let p = @list.get st.ctx.ws.packages d.pkg
+        let refi = @mutableMap.getOr p.refinements d.name (dummyRefi ())
+        if refi.derivesSchema then
+          let out = allocLocal st
+          let _ = emit st (MCallDirect out (schemaSymbol d.pkg d.name) [] envVar)
+          out
+        else
+          let baseS = emitSchemaForTy st schemaPid baseTy envVar
+          let decCl = makeFnWrapperClosure st (decodeSymbol d.pkg d.name) 1
+          emitSchemaCall st schemaPid "makeRefinementSchema" [baseS, decCl] envVar
+      else
+        raise (IoError { message = "cannot derive Schema for unknown refinement: " ++ d.name })
+    | _ ->
+      raise (IoError { message = "cannot derive Schema for type: " ++ @typ.tyToStr ty })
+
+fn emitStrListLoop : FnState -> List String -> Int -> Int -> MutableArray Int -> List Int
+fn emitStrListLoop st xs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let l = emitSchemaConstStr st (@list.get xs i)
+    let _ = @mutableArray.push out l
+    emitStrListLoop st xs (i + 1) n out
+
+fn emitStrList : FnState -> List String -> Int
+fn emitStrList st xs =
+  let ls = emitStrListLoop st xs 0 (@list.len xs) (@mutableArray.new ())
+  let d = allocLocal st
+  let _ = emit st (MMakeList d ls)
+  d
+
+fn prependTagStr : List String -> List String
+fn prependTagStr xs =
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out "_tag"
+  let _ = copyStrs xs 0 (@list.len xs) out
+  @mutableArray.toList out
+
+fn emitJsonSchemaFieldListLoop : FnState -> Int -> List String -> List @typ.Ty -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError]
+fn emitJsonSchemaFieldListLoop st schemaPid fnames ftys i n envVar out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fname = @list.get fnames i
+    let fty = @list.get ftys i
+    let (kind, _) = classifyFieldKind st.ctx.ws fty
+    let isReq = kind == 0
+    let fnameL = emitSchemaConstStr st fname
+    let fSchema = emitSchemaForTy st schemaPid fty envVar
+    let jSchema = allocLocal st
+    let _ = emit st (MBoxGet jSchema fSchema 2)
+    let isReqL = emitSchemaConstBool st isReq
+    let tup = allocLocal st
+    let _ = emit st (MMakeBox tup 4 0 [fnameL, jSchema, isReqL])
+    let _ = @mutableArray.push out tup
+    emitJsonSchemaFieldListLoop st schemaPid fnames ftys (i + 1) n envVar out
+
+fn emitJsonSchemaFieldList : FnState -> Int -> List String -> List @typ.Ty -> String -> Int ! [IoError]
+fn emitJsonSchemaFieldList st schemaPid fnames ftys envVar =
+  let tups = emitJsonSchemaFieldListLoop st schemaPid fnames ftys 0 (@list.len fnames) envVar (@mutableArray.new ())
+  let d = allocLocal st
+  let _ = emit st (MMakeList d tups)
+  d
+
+fn emitDecodeFieldsIntoLocals : FnState -> Int -> List String -> List @typ.Ty -> Int -> Int -> Int -> String -> MutableArray Int -> Unit ! [IoError]
+fn emitDecodeFieldsIntoLocals st schemaPid fnames ftys i n objMap envVar out =
+  if i >= n then ()
+  else
+    let fname = @list.get fnames i
+    let fty = @list.get ftys i
+    let (kind, inner) = classifyFieldKind st.ctx.ws fty
+    let fnameL = emitSchemaConstStr st fname
+    let valL =
+      if kind == 1 then
+        let innerS = emitSchemaForTy st schemaPid inner envVar
+        emitSchemaCall st schemaPid "decodeFieldOption" [fnameL, innerS, objMap] envVar
+      else if kind == 2 then
+        let innerS = emitSchemaForTy st schemaPid inner envVar
+        emitSchemaCall st schemaPid "decodeFieldNullish" [fnameL, innerS, objMap] envVar
+      else
+        let fS = emitSchemaForTy st schemaPid fty envVar
+        emitSchemaCall st schemaPid "decodeFieldRequired" [fnameL, fS, objMap] envVar
+    let _ = @mutableArray.push out valL
+    emitDecodeFieldsIntoLocals st schemaPid fnames ftys (i + 1) n objMap envVar out
+
+fn emitEncodeFieldsIntoMap : FnState -> Int -> List String -> List @typ.Ty -> List Int -> Int -> Int -> Int -> String -> Unit ! [IoError]
+fn emitEncodeFieldsIntoMap st schemaPid fnames ftys valLocals i n mapL envVar =
+  if i >= n then ()
+  else
+    let fname = @list.get fnames i
+    let fty = @list.get ftys i
+    let valL = @list.get valLocals i
+    let (kind, inner) = classifyFieldKind st.ctx.ws fty
+    let fnameL = emitSchemaConstStr st fname
+    let _ =
+      if kind == 1 then
+        let innerS = emitSchemaForTy st schemaPid inner envVar
+        emitSchemaCall st schemaPid "encodeFieldOption" [fnameL, innerS, valL, mapL] envVar
+      else if kind == 2 then
+        let innerS = emitSchemaForTy st schemaPid inner envVar
+        emitSchemaCall st schemaPid "encodeFieldNullish" [fnameL, innerS, valL, mapL] envVar
+      else
+        let fS = emitSchemaForTy st schemaPid fty envVar
+        emitSchemaCall st schemaPid "encodeFieldRequired" [fnameL, fS, valL, mapL] envVar
+    emitEncodeFieldsIntoMap st schemaPid fnames ftys valLocals (i + 1) n mapL envVar
+
+fn extractRecordFieldLocals : FnState -> Int -> Int -> Int -> MutableArray Int -> List Int
+fn extractRecordFieldLocals st recVal i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl recVal i)
+    let _ = @mutableArray.push out fl
+    extractRecordFieldLocals st recVal (i + 1) n out
+
+fn lowerDerivedRefinement : LowerCtx -> @typ.CheckedPkg -> Int -> String -> @typ.RefinementInfo -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerDerivedRefinement ctx pkg schemaPid rname refi out =
+  let st = newSchemaFnState ctx pkg false
+  let _ = emit st MSafepoint
+  let baseS = emitSchemaForTy st schemaPid refi.baseTy ""
+  let decCl = makeFnWrapperClosure st (decodeSymbol pkg.pkgId rname) 1
+  let res = emitSchemaCall st schemaPid "makeRefinementSchema" [baseS, decCl] ""
+  @mutableArray.push out (MirFn {
+    symbol = schemaSymbol pkg.pkgId rname,
+    paramCount = 0,
+    localsCount = @ref.get st.nextLocal,
+    body = @mutableArray.toList st.stmts,
+    retLocal = res
+  })
+
+fn lowerDerivedRecord : LowerCtx -> @typ.CheckedPkg -> Int -> String -> @typ.RecordInfo -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerDerivedRecord ctx pkg schemaPid rname rec out =
+  let st = newSchemaFnState ctx pkg false
+  let _ = emit st MSafepoint
+  -- decode closure: JsonValue -> Rec ! [DecodeError]
+  let dSt = newSchemaFnState ctx pkg true
+  let _ = emit dSt MSafepoint
+  let j = allocLocal dSt
+  let _ = emit dSt (MAssignCopy j (PParam 0))
+  let objMap = emitSchemaCall dSt schemaPid "expectObject" [j] ""
+  let allowed = emitStrList dSt rec.fieldNames
+  let _ = emitSchemaCall dSt schemaPid "checkNoUnknownFields" [objMap, allowed] ""
+  let fieldLocals = @mutableArray.new ()
+  let _ = emitDecodeFieldsIntoLocals dSt schemaPid rec.fieldNames rec.fieldTys 0 (@list.len rec.fieldNames) objMap "" fieldLocals
+  let dRes = allocLocal dSt
+  let _ = emit dSt (MMakeBox dRes 2 0 (@mutableArray.toList fieldLocals))
+  let decCl = finishSchemaClosure st dSt dRes
+  -- encode closure: Rec -> JsonValue
+  let eSt = newSchemaFnState ctx pkg true
+  let _ = emit eSt MSafepoint
+  let m = emitNewMutMap eSt ""
+  let _ =
+    if @list.len rec.fieldNames > 0 then
+      let recVal = allocLocal eSt
+      let _ = emit eSt (MAssignCopy recVal (PParam 0))
+      let valLocals = extractRecordFieldLocals eSt recVal 0 (@list.len rec.fieldNames) (@mutableArray.new ())
+      emitEncodeFieldsIntoMap eSt schemaPid rec.fieldNames rec.fieldTys valLocals 0 (@list.len rec.fieldNames) m ""
+    else ()
+  let eRes = emitSchemaCall eSt schemaPid "wrapJObject" [m] ""
+  let encCl = finishSchemaClosure st eSt eRes
+  -- jsonSchema
+  let fList = emitJsonSchemaFieldList st schemaPid rec.fieldNames rec.fieldTys ""
+  let jSchema = emitSchemaCall st schemaPid "makeObjectJsonSchema" [fList] ""
+  let res = allocLocal st
+  let _ = emit st (MMakeBox res 2 0 [decCl, encCl, jSchema])
+  @mutableArray.push out (MirFn {
+    symbol = schemaSymbol pkg.pkgId rname,
+    paramCount = 0,
+    localsCount = @ref.get st.nextLocal,
+    body = @mutableArray.toList st.stmts,
+    retLocal = res
+  })
+
+fn isPureEnumVariants : List @typ.VariantInfo -> Int -> Int -> Bool
+fn isPureEnumVariants vs i n =
+  if i >= n then true
+  else if (@list.get vs i).arity != 0 then false
+  else isPureEnumVariants vs (i + 1) n
+
+fn emitEnumPairsLoop : FnState -> List @typ.VariantInfo -> Int -> Int -> MutableArray Int -> List Int
+fn emitEnumPairsLoop st vs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let v = @list.get vs i
+    let nameL = emitSchemaConstStr st v.name
+    let ctorL = allocLocal st
+    let _ = emit st (MMakeBox ctorL 3 v.tag [])
+    let tup = allocLocal st
+    let _ = emit st (MMakeBox tup 4 0 [nameL, ctorL])
+    let _ = @mutableArray.push out tup
+    emitEnumPairsLoop st vs (i + 1) n out
+
+fn emitTupleDecodeElems : FnState -> Int -> List @typ.Ty -> Int -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError]
+fn emitTupleDecodeElems st schemaPid ftys i n arr envVar out =
+  if i >= n then @mutableArray.toList out
+  else
+    let idxL = emitSchemaConstInt st i
+    let elemS = emitSchemaForTy st schemaPid (@list.get ftys i) envVar
+    let el = emitSchemaCall st schemaPid "decodeTupleElem" [idxL, elemS, arr] envVar
+    let _ = @mutableArray.push out el
+    emitTupleDecodeElems st schemaPid ftys (i + 1) n arr envVar out
+
+fn buildAdtDecodeArms : FnState -> Int -> List @typ.VariantInfo -> Int -> Int -> Int -> MutableArray MirMatchArm -> Unit ! [IoError]
+fn buildAdtDecodeArms cSt schemaPid vs i n objMap out =
+  if i >= n then ()
+  else
+    let v = @list.get vs i
+    let armSub = newSchemaFnState cSt.ctx (@list.get cSt.ctx.ws.packages cSt.pkgId) true
+    let armSt = subState cSt armSub.stmts armSub.vars armSub.varTys
+    let rval =
+      if v.arity == 0 then
+        let allowed = emitStrList armSt ["_tag"]
+        let _ = emitSchemaCall armSt schemaPid "checkNoUnknownFields" [objMap, allowed] ""
+        let d = allocLocal armSt
+        let _ = emit armSt (MMakeBox d 3 v.tag [])
+        d
+      else if v.arity == 1 then
+        let fty0 = @list.get v.fieldTys 0
+        let (isRec, _, rec) = isRecordTy armSt.ctx.ws fty0
+        if isRec then
+          let allowed = emitStrList armSt (prependTagStr rec.fieldNames)
+          let _ = emitSchemaCall armSt schemaPid "checkNoUnknownFields" [objMap, allowed] ""
+          let recFieldLocals = @mutableArray.new ()
+          let _ = emitDecodeFieldsIntoLocals armSt schemaPid rec.fieldNames rec.fieldTys 0 (@list.len rec.fieldNames) objMap "" recFieldLocals
+          let recBox = allocLocal armSt
+          let _ = emit armSt (MMakeBox recBox 2 0 (@mutableArray.toList recFieldLocals))
+          let d = allocLocal armSt
+          let _ = emit armSt (MMakeBox d 3 v.tag [recBox])
+          d
+        else
+          let allowed = emitStrList armSt ["_tag", "value"]
+          let _ = emitSchemaCall armSt schemaPid "checkNoUnknownFields" [objMap, allowed] ""
+          let valLocals = @mutableArray.new ()
+          let _ = emitDecodeFieldsIntoLocals armSt schemaPid ["value"] [fty0] 0 1 objMap "" valLocals
+          let d = allocLocal armSt
+          let _ = emit armSt (MMakeBox d 3 v.tag (@mutableArray.toList valLocals))
+          d
+      else
+        let allowed = emitStrList armSt ["_tag", "values"]
+        let _ = emitSchemaCall armSt schemaPid "checkNoUnknownFields" [objMap, allowed] ""
+        let lenL = emitSchemaConstInt armSt v.arity
+        let arr = emitSchemaCall armSt schemaPid "expectValuesArray" [objMap, lenL] ""
+        let elems = emitTupleDecodeElems armSt schemaPid v.fieldTys 0 v.arity arr "" (@mutableArray.new ())
+        let d = allocLocal armSt
+        let _ = emit armSt (MMakeBox d 3 v.tag elems)
+        d
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = CondStrEq v.name,
+      binds = [],
+      body = @mutableArray.toList armSt.stmts,
+      resultVal = rval
+    })
+    buildAdtDecodeArms cSt schemaPid vs (i + 1) n objMap out
+
+fn bindMultiPayloadLocals : FnState -> Int -> Int -> MutableArray MirPatBind -> MutableArray Int -> Unit
+fn bindMultiPayloadLocals st i n binds out =
+  if i >= n then ()
+  else
+    let fl = allocLocal st
+    let _ = @mutableArray.push binds (MirPatBind { path = [i], local = fl })
+    let _ = @mutableArray.push out fl
+    bindMultiPayloadLocals st (i + 1) n binds out
+
+fn emitMultiPayloadEncode : FnState -> Int -> List @typ.Ty -> List Int -> Int -> Int -> Int -> String -> Unit ! [IoError]
+fn emitMultiPayloadEncode st schemaPid ftys valLocals i n arr envVar =
+  if i >= n then ()
+  else
+    let fS = emitSchemaForTy st schemaPid (@list.get ftys i) envVar
+    let encFn = allocLocal st
+    let _ = emit st (MBoxGet encFn fS 1)
+    let jv = allocLocal st
+    let _ = emit st (MCallClosure jv encFn [(@list.get valLocals i)] envVar)
+    let pushRes = allocLocal st
+    let _ = emit st (MCallBuiltin pushRes "mutableArray.push" [arr, jv] envVar)
+    emitMultiPayloadEncode st schemaPid ftys valLocals (i + 1) n arr envVar
+
+fn buildAdtEncodeArms : FnState -> Int -> List @typ.VariantInfo -> Int -> Int -> MutableArray MirMatchArm -> Unit ! [IoError]
+fn buildAdtEncodeArms cSt schemaPid vs i n out =
+  if i >= n then ()
+  else
+    let v = @list.get vs i
+    let armSub = newSchemaFnState cSt.ctx (@list.get cSt.ctx.ws.packages cSt.pkgId) true
+    let armSt = subState cSt armSub.stmts armSub.vars armSub.varTys
+    let bindsVec = @mutableArray.new ()
+    let m = emitNewMutMap armSt ""
+    let tagKey = emitSchemaConstStr armSt v.name
+    let _ = emitSchemaCall armSt schemaPid "setTagKey" [m, tagKey] ""
+    let _ =
+      if v.arity == 0 then ()
+      else if v.arity == 1 then
+        let fty0 = @list.get v.fieldTys 0
+        let (isRec, _, rec) = isRecordTy armSt.ctx.ws fty0
+        if isRec then
+          if @list.len rec.fieldNames > 0 then
+            let payloadL = allocLocal armSt
+            let _ = @mutableArray.push bindsVec (MirPatBind { path = [0], local = payloadL })
+            let valLocals = extractRecordFieldLocals armSt payloadL 0 (@list.len rec.fieldNames) (@mutableArray.new ())
+            emitEncodeFieldsIntoMap armSt schemaPid rec.fieldNames rec.fieldTys valLocals 0 (@list.len rec.fieldNames) m ""
+          else ()
+        else
+          let xL = allocLocal armSt
+          let _ = @mutableArray.push bindsVec (MirPatBind { path = [0], local = xL })
+          emitEncodeFieldsIntoMap armSt schemaPid ["value"] [fty0] [xL] 0 1 m ""
+      else
+        let valVec = @mutableArray.new ()
+        let _ = bindMultiPayloadLocals armSt 0 v.arity bindsVec valVec
+        let arr = emitNewMutArray armSt ""
+        let _ = emitMultiPayloadEncode armSt schemaPid v.fieldTys (@mutableArray.toList valVec) 0 v.arity arr ""
+        let jarr = emitSchemaCall armSt schemaPid "wrapJArray" [arr] ""
+        let valKey = emitSchemaConstStr armSt "values"
+        let setRes = allocLocal armSt
+        emit armSt (MCallBuiltin setRes "mutableMap.set" [m, valKey, jarr] "")
+    let rval = emitSchemaCall armSt schemaPid "wrapJObject" [m] ""
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = CondTagEq v.tag,
+      binds = @mutableArray.toList bindsVec,
+      body = @mutableArray.toList armSt.stmts,
+      resultVal = rval
+    })
+    buildAdtEncodeArms cSt schemaPid vs (i + 1) n out
+
+fn emitMultiPayloadJsonSchemas : FnState -> Int -> List @typ.Ty -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError]
+fn emitMultiPayloadJsonSchemas st schemaPid ftys i n envVar out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fS = emitSchemaForTy st schemaPid (@list.get ftys i) envVar
+    let jS = allocLocal st
+    let _ = emit st (MBoxGet jS fS 2)
+    let _ = @mutableArray.push out jS
+    emitMultiPayloadJsonSchemas st schemaPid ftys (i + 1) n envVar out
+
+fn emitAdtBranchSchemas : FnState -> Int -> List @typ.VariantInfo -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError]
+fn emitAdtBranchSchemas st schemaPid vs i n envVar out =
+  if i >= n then @mutableArray.toList out
+  else
+    let v = @list.get vs i
+    let nameL = emitSchemaConstStr st v.name
+    let branch =
+      if v.arity == 0 then
+        let emptyL = allocLocal st
+        let _ = emit st (MMakeList emptyL [])
+        emitSchemaCall st schemaPid "makeTagBranchSchema" [nameL, emptyL] envVar
+      else if v.arity == 1 then
+        let fty0 = @list.get v.fieldTys 0
+        let (isRec, _, rec) = isRecordTy st.ctx.ws fty0
+        if isRec then
+          let fList = emitJsonSchemaFieldList st schemaPid rec.fieldNames rec.fieldTys envVar
+          emitSchemaCall st schemaPid "makeTagBranchSchema" [nameL, fList] envVar
+        else
+          let fList = emitJsonSchemaFieldList st schemaPid ["value"] [fty0] envVar
+          emitSchemaCall st schemaPid "makeTagBranchSchema" [nameL, fList] envVar
+      else
+        let elems = emitMultiPayloadJsonSchemas st schemaPid v.fieldTys 0 v.arity envVar (@mutableArray.new ())
+        let elemList = allocLocal st
+        let _ = emit st (MMakeList elemList elems)
+        emitSchemaCall st schemaPid "makeMultiPayloadBranchSchema" [nameL, elemList] envVar
+    let _ = @mutableArray.push out branch
+    emitAdtBranchSchemas st schemaPid vs (i + 1) n envVar out
+
+fn lowerDerivedAdt : LowerCtx -> @typ.CheckedPkg -> Int -> String -> @typ.AdtInfo -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerDerivedAdt ctx pkg schemaPid aname adt out =
+  let st = newSchemaFnState ctx pkg false
+  let _ = emit st MSafepoint
+  if @list.len adt.variants > 0 && isPureEnumVariants adt.variants 0 (@list.len adt.variants) then
+    let pairs = emitEnumPairsLoop st adt.variants 0 (@list.len adt.variants) (@mutableArray.new ())
+    let pairsList = allocLocal st
+    let _ = emit st (MMakeList pairsList pairs)
+    let res = emitSchemaCall st schemaPid "stringEnum" [pairsList] ""
+    @mutableArray.push out (MirFn {
+      symbol = schemaSymbol pkg.pkgId aname,
+      paramCount = 0,
+      localsCount = @ref.get st.nextLocal,
+      body = @mutableArray.toList st.stmts,
+      retLocal = res
+    })
+  else
+    -- decode closure
+    let dSt = newSchemaFnState ctx pkg true
+    let _ = emit dSt MSafepoint
+    let j = allocLocal dSt
+    let _ = emit dSt (MAssignCopy j (PParam 0))
+    let objMap = emitSchemaCall dSt schemaPid "expectObject" [j] ""
+    let tagStr = emitSchemaCall dSt schemaPid "expectTag" [objMap] ""
+    let decArms = @mutableArray.new ()
+    let _ = buildAdtDecodeArms dSt schemaPid adt.variants 0 (@list.len adt.variants) objMap decArms
+    let errSub = newSchemaFnState ctx pkg true
+    let errSt = subState dSt errSub.stmts errSub.vars errSub.varTys
+    let typeNameL = emitSchemaConstStr errSt adt.id.name
+    let errVal = emitSchemaCall errSt schemaPid "unknownTagError" [typeNameL, tagStr] ""
+    let _ = @mutableArray.push decArms (MirMatchArm {
+      cond = CondAlways,
+      binds = [],
+      body = @mutableArray.toList errSt.stmts,
+      resultVal = errVal
+    })
+    let dRes = allocLocal dSt
+    let _ = emit dSt (MMatch tagStr (@mutableArray.toList decArms) dRes)
+    let decCl = finishSchemaClosure st dSt dRes
+    -- encode closure
+    let eSt = newSchemaFnState ctx pkg true
+    let _ = emit eSt MSafepoint
+    let adtVal = allocLocal eSt
+    let _ = emit eSt (MAssignCopy adtVal (PParam 0))
+    let encArms = @mutableArray.new ()
+    let _ = buildAdtEncodeArms eSt schemaPid adt.variants 0 (@list.len adt.variants) encArms
+    let eRes = allocLocal eSt
+    let _ = emit eSt (MMatch adtVal (@mutableArray.toList encArms) eRes)
+    let encCl = finishSchemaClosure st eSt eRes
+    -- jsonSchema
+    let branches = emitAdtBranchSchemas st schemaPid adt.variants 0 (@list.len adt.variants) "" (@mutableArray.new ())
+    let branchList = allocLocal st
+    let _ = emit st (MMakeList branchList branches)
+    let jSchema = emitSchemaCall st schemaPid "makeAnyOfSchema" [branchList] ""
+    let res = allocLocal st
+    let _ = emit st (MMakeBox res 2 0 [decCl, encCl, jSchema])
+    @mutableArray.push out (MirFn {
+      symbol = schemaSymbol pkg.pkgId aname,
+      paramCount = 0,
+      localsCount = @ref.get st.nextLocal,
+      body = @mutableArray.toList st.stmts,
+      retLocal = res
+    })
+
+fn lowerPkgRefinementSchemas : LowerCtx -> @typ.CheckedPkg -> Int -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerPkgRefinementSchemas ctx pkg schemaPid names i n out =
+  if i >= n then ()
+  else
+    let rname = @list.get names i
+    let refi = @mutableMap.getOr pkg.refinements rname (dummyRefi ())
+    let _ =
+      if refi.derivesSchema then
+        lowerDerivedRefinement ctx pkg schemaPid rname refi out
+      else ()
+    lowerPkgRefinementSchemas ctx pkg schemaPid names (i + 1) n out
+
+fn lowerPkgRecordSchemas : LowerCtx -> @typ.CheckedPkg -> Int -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerPkgRecordSchemas ctx pkg schemaPid names i n out =
+  if i >= n then ()
+  else
+    let rname = @list.get names i
+    let rec = @mutableMap.getOr pkg.records rname (dummyRec ())
+    let _ =
+      if rec.derivesSchema then
+        lowerDerivedRecord ctx pkg schemaPid rname rec out
+      else ()
+    lowerPkgRecordSchemas ctx pkg schemaPid names (i + 1) n out
+
+fn lowerPkgAdtSchemas : LowerCtx -> @typ.CheckedPkg -> Int -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerPkgAdtSchemas ctx pkg schemaPid names i n out =
+  if i >= n then ()
+  else
+    let aname = @list.get names i
+    let adt = @mutableMap.getOr pkg.adts aname (dummyAdt ())
+    let _ =
+      if adt.derivesSchema then
+        lowerDerivedAdt ctx pkg schemaPid aname adt out
+      else ()
+    lowerPkgAdtSchemas ctx pkg schemaPid names (i + 1) n out
+
+fn lowerPkgSchemas : LowerCtx -> @typ.CheckedPkg -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerPkgSchemas ctx pkg out =
+  let schemaPid = findStdPkgId ctx.ws "std/schema"
+  if schemaPid < 0 then
+    ()
+  else
+    let _ = lowerPkgRefinementSchemas ctx pkg schemaPid pkg.refinementNames 0 (@list.len pkg.refinementNames) out
+    let rks = @mutableMap.keys pkg.records
+    let _ = lowerPkgRecordSchemas ctx pkg schemaPid rks 0 (@list.len rks) out
+    let aks = @mutableMap.keys pkg.adts
+    lowerPkgAdtSchemas ctx pkg schemaPid aks 0 (@list.len aks) out
