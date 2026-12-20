@@ -50,6 +50,8 @@ typedef enum {
 
 #define TKY_BUILTIN_IO_ERROR_TAG 900002U
 #define TKY_BUILTIN_TIMEOUT_ERROR_TAG 900004U
+#define TKY_BUILTIN_SIMD_BOUNDS_ERROR_TAG 900005U
+#define TKY_SIMD_ALIGN 64U
 
 typedef struct TkyObjHeader TkyObjHeader;
 
@@ -357,6 +359,19 @@ TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len);
 int64_t tky_slab_len(TkyVal slab);
 int64_t tky_slab_get(TkyVal slab, int64_t idx);
 
+/* ---- SIMD Alignment, Overlap, and Buffer Helpers (ABI-Additive) ---- */
+bool tky_ptr_is_aligned(const void* ptr, size_t align);
+bool tky_ranges_overlap(const void* ptr_a, size_t len_a, const void* ptr_b, size_t len_b);
+bool tky_slab_is_aligned64(TkyVal slab);
+bool tky_mut_buf_is_aligned64(TkyVal buf);
+TkyVal tky_slab_alloc_bytes(int64_t byte_len);
+TkyVal tky_slab_alloc_i64(int64_t len);
+uint8_t* tky_slab_bytes_ptr(TkyVal slab);
+int64_t tky_slab_byte_len(TkyVal slab);
+uint8_t* tky_mut_buf_bytes_ptr(TkyVal buf);
+void tky_mut_buf_resize_zero(TkyVal buf, int64_t new_len);
+TkyStatus tky_simd_bounds_error(TkyOutcome* out, int64_t byte_offset, int64_t access_bytes, int64_t buf_bytes);
+
 /* Atomic Ref (for safe cross-fiber counters/tests) */
 TkyVal tky_ref_new(int64_t init);
 int64_t tky_ref_get(TkyVal r);
@@ -541,6 +556,17 @@ void tky_cl_mut_buf_slice(TkyVal* dst, const TkyVal* buf, int64_t start, int64_t
 void tky_cl_mut_buf_clear(const TkyVal* buf);
 void tky_cl_mut_buf_to_string(TkyVal* dst, const TkyVal* buf);
 void tky_cl_mut_buf_from_string(TkyVal* dst, const TkyVal* s);
+uint8_t tky_cl_ranges_overlap(const void* ptr_a, int64_t len_a, const void* ptr_b, int64_t len_b);
+void tky_cl_slab_alloc_bytes(TkyVal* dst, int64_t byte_len);
+void tky_cl_slab_alloc_i64(TkyVal* dst, int64_t len);
+uint8_t* tky_cl_slab_bytes_ptr(const TkyVal* slab);
+int64_t tky_cl_slab_byte_len(const TkyVal* slab);
+uint8_t tky_cl_slab_is_aligned64(const TkyVal* slab);
+uint8_t* tky_cl_mut_buf_bytes_ptr(const TkyVal* buf);
+int64_t tky_cl_mut_buf_byte_len(const TkyVal* buf);
+void tky_cl_mut_buf_resize_zero(const TkyVal* buf, int64_t new_len);
+uint8_t tky_cl_mut_buf_is_aligned64(const TkyVal* buf);
+TkyStatus tky_cl_simd_bounds_error(TkyOutcome* out, int64_t byte_offset, int64_t access_bytes, int64_t buf_bytes);
 TkyStatus tky_cl_fs_list_dir(const TkyVal* path, TkyOutcome* out);
 uint8_t tky_cl_fs_is_dir(const TkyVal* path);
 uint8_t tky_cl_fs_exists(const TkyVal* path);

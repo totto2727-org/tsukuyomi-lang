@@ -1,0 +1,328 @@
+-- Blackbox tests for compiler/simd_opt (@simd_opt)
+
+test "SIMD IR metadata guarantees zero RC, zero yield, and exact lane widths" =
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VI8x16) 16
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VU8x16) 16
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VI16x8) 8
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VI32x4) 4
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VF32x4) 4
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VI64x2) 2
+  let _ = @test.assertEq (@simd_opt.simdLanes @simd_opt.VF64x2) 2
+  let _ = @test.assertEq (@simd_opt.simdLaneBytes @simd_opt.VU8x16) 1
+  let _ = @test.assertEq (@simd_opt.simdLaneBytes @simd_opt.VI32x4) 4
+  let _ = @test.assertEq (@simd_opt.simdLaneBytes @simd_opt.VF64x2) 8
+  let _ = @test.assertTrue (@simd_opt.simdIsSigned @simd_opt.VI32x4)
+  let _ = @test.assertTrue (not (@simd_opt.simdIsSigned @simd_opt.VU32x4))
+  let _ = @test.assertTrue (@simd_opt.simdIsFloat @simd_opt.VF32x4)
+  let _ = @test.assertTrue (not (@simd_opt.simdTyHasRc @simd_opt.VI32x4))
+  let _ = @test.assertTrue (not (@simd_opt.simdTyMayYield @simd_opt.VU8x16))
+  @test.assertEq (@simd_opt.simdTyWireName @simd_opt.VF64x2) "F64x2"
+
+test "safepoint strip-mining clamps chunks and yields cooperatively" =
+  let _ = @test.assertEq (@simd_opt.clampChunkElems 0) 2048
+  let _ = @test.assertEq (@simd_opt.clampChunkElems 128) 1024
+  let _ = @test.assertEq (@simd_opt.clampChunkElems 2048) 2048
+  let _ = @test.assertEq (@simd_opt.clampChunkElems 99999) 4096
+  let bIn = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 1, isAligned64 = true, byteOffset = 0 }
+  let bOut = @simd_opt.LoopBufRef { bufId = 1, kind = @simd_opt.BufMutBuf, aliasGroup = 2, isAligned64 = true, byteOffset = 0 }
+  let loop = @simd_opt.CountedLoop {
+    loopId = 1,
+    elemTy = @simd_opt.VI32x4,
+    startIdx = 0,
+    endIdx = 10000,
+    step = 1,
+    hasInnerSafepoint = true,
+    hasSideEffects = false,
+    op = @simd_opt.SLMapScalarBinary @simd_opt.SBinAdd 1,
+    inputs = [bIn],
+    hasOutput = true,
+    output = bOut
+  }
+  let sm = @simd_opt.stripMineLoop loop 2048
+  let _ = @test.assertTrue sm.outerSafepoint
+  let _ = @test.assertTrue sm.innerSafepointFree
+  let _ = @test.assertTrue (not sm.innerLoop.hasInnerSafepoint)
+  let (p0, s0, y0) = @simd_opt.simulateCooperativeYield sm 2 0
+  let _ = @test.assertEq (p0, s0, y0) (0, 0, 0)
+  let (p1, s1, y1) = @simd_opt.simulateCooperativeYield sm 2 500
+  let _ = @test.assertEq (p1, s1, y1) (500, 1, 0)
+  let (p2, s2, y2) = @simd_opt.simulateCooperativeYield sm 2 2048
+  let _ = @test.assertEq (p2, s2, y2) (2048, 1, 0)
+  let (p3, s3, y3) = @simd_opt.simulateCooperativeYield sm 2 10000
+  @test.assertEq (p3, s3, y3) (10000, 5, 2)
+
+test "auto-vectorizer detects patterns, guards aliasing, and matches scalar boundaries" =
+  let bA = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bB = @simd_opt.LoopBufRef { bufId = 1, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bOut = @simd_opt.LoopBufRef { bufId = 2, kind = @simd_opt.BufMutBuf, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let zipLoop = @simd_opt.CountedLoop {
+    loopId = 7,
+    elemTy = @simd_opt.VI32x4,
+    startIdx = 0,
+    endIdx = 1027,
+    step = 1,
+    hasInnerSafepoint = true,
+    hasSideEffects = false,
+    op = @simd_opt.SLZipBinary @simd_opt.SBinAdd,
+    inputs = [bA, bB],
+    hasOutput = true,
+    output = bOut
+  }
+  -- Reject non-strip-mined loop
+  let unstripped = @simd_opt.StripMinedLoopIR { innerLoop = zipLoop, chunkElems = 1024, outerSafepoint = false, innerSafepointFree = false }
+  let rejected1 =
+    match @simd_opt.autoVectorize unstripped with
+      | @simd_opt.VecSkip _ -> true
+      | @simd_opt.VecOk _ -> false
+  let _ = @test.assertTrue rejected1
+  -- Vectorize strip-mined loop -> runtime overlap check
+  let sm = @simd_opt.stripMineLoop zipLoop 1024
+  let plan =
+    match @simd_opt.autoVectorize sm with
+      | @simd_opt.VecOk p -> p
+      | @simd_opt.VecSkip _ ->
+        let _ = @test.assertTrue false
+        @simd_opt.VectorizedLoopPlan {
+          stripMined = sm, lanes = 4, vecWidthBytes = 16,
+          aliasGuard = @simd_opt.ProvenDisjoint, hasScalarFallback = false, hasScalarTail = true, simdOpKind = "zip"
+        }
+  let _ = @test.assertEq plan.lanes 4
+  let _ = @test.assertTrue plan.hasScalarFallback
+  let _ = @test.assertEq plan.simdOpKind "zip"
+
+  -- Boundary parity across 0, 1, 3, 4, 5, 1027
+  let mkRamp = \n mult bias ->
+    let seed = @array.fromList [bias, mult + bias, 2 * mult + bias, 3 * mult + bias]
+    let d8 = @array.concat seed seed
+    let d16 = @array.concat d8 d8
+    let d32 = @array.concat d16 d16
+    let d64 = @array.concat d32 d32
+    let d128 = @array.concat d64 d64
+    let d256 = @array.concat d128 d128
+    let d512 = @array.concat d256 d256
+    let d1024 = @array.concat d512 d512
+    let d1028 = @array.concat d1024 seed
+    @array.slice d1028 0 n
+  let checkOneLen = \n ->
+    let aa = mkRamp n 3 (-2)
+    let bb = mkRamp n 5 1
+    let got = @simd_opt.evalZipAddPlan plan aa bb
+    let _ = @test.assertEq (@array.len got) n
+    if n > 0 then
+      let last = n - 1
+      let _ = @test.assertEq (@array.get got 0) (@array.get aa 0 + @array.get bb 0)
+      @test.assertEq (@array.get got last) (@array.get aa last + @array.get bb last)
+    else ()
+  let _ = checkOneLen 0
+  let _ = checkOneLen 1
+  let _ = checkOneLen 3
+  let _ = checkOneLen 4
+  let _ = checkOneLen 5
+  let _ = checkOneLen 1027
+
+  -- Overlapping range triggers scalar fallback
+  let shared = @mutableArray.fromList [1, 2, 3, 4, 5, 6, 7, 8]
+  let fellBack = @simd_opt.evalOverlapFallbackZipAdd plan shared 1 0 0 5
+  let _ = @test.assertTrue fellBack
+  let _ = @test.assertEq (@mutableArray.get shared 1) 2
+  let _ = @test.assertEq (@mutableArray.get shared 2) 4
+  let _ = @test.assertEq (@mutableArray.get shared 3) 8
+
+  -- Reductions (sum, min, max, dot), map, fill
+  let sampleA = @array.fromList [5, (-3), 12, 4, 7]
+  let sampleB = @array.fromList [2, 3, 1, (-1), 4]
+  let redPlan = \rop ->
+    let rl = @simd_opt.CountedLoop {
+      loopId = 9, elemTy = @simd_opt.VI32x4, startIdx = 0, endIdx = 5, step = 1,
+      hasInnerSafepoint = false, hasSideEffects = false, op = rop,
+      inputs = [bA, bB], hasOutput = false, output = bOut
+    }
+    match @simd_opt.autoVectorize (@simd_opt.stripMineLoop rl 1024) with
+      | @simd_opt.VecOk p -> p
+      | @simd_opt.VecSkip _ -> plan
+  let _ = @test.assertEq (@simd_opt.evalReducePlan (redPlan @simd_opt.SLReduceSum) sampleA sampleB) 25
+  let _ = @test.assertEq (@simd_opt.evalReducePlan (redPlan @simd_opt.SLReduceMin) sampleA sampleB) (-3)
+  let _ = @test.assertEq (@simd_opt.evalReducePlan (redPlan @simd_opt.SLReduceMax) sampleA sampleB) 12
+  let _ = @test.assertEq (@simd_opt.evalReducePlan (redPlan @simd_opt.SLReduceDot) sampleA sampleB) 37
+  let _ = @test.assertEq (@array.get (@simd_opt.evalMapAddPlan plan sampleA 10) 2) 22
+  @test.assertEq (@array.get (@simd_opt.evalFillPlan plan 5 99) 4) 99
+
+test "Wasm 0xFD prefix + ULEB128 exact bytes and live Node v26 validation & execution" =
+  let b1 = @mutableBuffer.new ()
+  let _ = @simd_opt.emitSimdAdd b1 @simd_opt.VI16x8 -- [253, 142, 1]
+  let _ = @test.assertEq (@mutableBuffer.len b1) 3
+  let _ = @test.assertEq (@mutableBuffer.byteAt b1 0) 253
+  let _ = @test.assertEq (@mutableBuffer.byteAt b1 1) 142
+  let _ = @test.assertEq (@mutableBuffer.byteAt b1 2) 1
+
+  let b2 = @mutableBuffer.new ()
+  let _ = @simd_opt.emitSimdAdd b2 @simd_opt.VI32x4 -- [253, 174, 1]
+  let _ = @test.assertEq (@mutableBuffer.byteAt b2 0) 253
+  let _ = @test.assertEq (@mutableBuffer.byteAt b2 1) 174
+  let _ = @test.assertEq (@mutableBuffer.byteAt b2 2) 1
+
+  let b3 = @mutableBuffer.new ()
+  let _ = @simd_opt.emitSimdSqrt b3 @simd_opt.VF32x4 -- [253, 227, 1]
+  let _ = @test.assertEq (@mutableBuffer.byteAt b3 0) 253
+  let _ = @test.assertEq (@mutableBuffer.byteAt b3 1) 227
+  let _ = @test.assertEq (@mutableBuffer.byteAt b3 2) 1
+
+  let b4 = @mutableBuffer.new ()
+  let _ = @simd_opt.emitSimdCmp b4 @simd_opt.VI64x2 @simd_opt.SCmpEq -- [253, 214, 1]
+  let _ = @test.assertEq (@mutableBuffer.byteAt b4 0) 253
+  let _ = @test.assertEq (@mutableBuffer.byteAt b4 1) 214
+  let _ = @test.assertEq (@mutableBuffer.byteAt b4 2) 1
+
+  let b5 = @mutableBuffer.new ()
+  let _ = @simd_opt.emitI8x16Swizzle b5 -- [253, 14]
+  let _ = @test.assertEq (@mutableBuffer.len b5) 2
+  let _ = @test.assertEq (@mutableBuffer.byteAt b5 0) 253
+  let _ = @test.assertEq (@mutableBuffer.byteAt b5 1) 14
+
+  let _ = @test.assertEq (@simd_opt.vtV128 ()) 123
+  let modBuf = @simd_opt.buildDemoSimdWasmModule ()
+  let wasmPath = "/tmp/tky_simd_opt_wasm_test.wasm"
+  let jsPath = "/tmp/tky_simd_opt_wasm_test.mjs"
+  let _ =
+    @fs.writeBuffer wasmPath modBuf
+      |> catch | IoError { message = _ } -> @test.assertTrue false
+  let jsSrc =
+    "import fs from 'node:fs';\n" ++
+    "const bytes = fs.readFileSync('" ++ wasmPath ++ "');\n" ++
+    "if (!WebAssembly.validate(bytes)) throw new Error('WebAssembly.validate failed');\n" ++
+    "let fdCount = 0;\n" ++
+    "for (let i = 0; i < bytes.length; i++) if (bytes[i] === 0xFD) fdCount++;\n" ++
+    "if (fdCount < 10) throw new Error('expected >= 10 0xFD opcodes, got ' + fdCount);\n" ++
+    "const mod = new WebAssembly.Module(bytes);\n" ++
+    "const inst = new WebAssembly.Instance(mod);\n" ++
+    "const ex = inst.exports;\n" ++
+    "const mem = ex.memory.buffer;\n" ++
+    "const i32 = new Int32Array(mem);\n" ++
+    "const u8 = new Uint8Array(mem);\n" ++
+    "const f32 = new Float32Array(mem);\n" ++
+    "for (const n of [0, 1, 3, 4, 5, 17]) {\n" ++
+    "  const aOff = 0, bOff = 256, dOff = 512;\n" ++
+    "  let refDot = 0n;\n" ++
+    "  for (let i = 0; i < n; i++) {\n" ++
+    "    const av = i * 3 - 4, bv = i * 2 + 7;\n" ++
+    "    i32[(aOff >> 2) + i] = av; i32[(bOff >> 2) + i] = bv;\n" ++
+    "    refDot += BigInt(av) * BigInt(bv);\n" ++
+    "  }\n" ++
+    "  ex.vec_add_i32(dOff, aOff, bOff, n);\n" ++
+    "  for (let i = 0; i < n; i++) if (i32[(dOff >> 2) + i] !== i32[(aOff >> 2) + i] + i32[(bOff >> 2) + i]) throw new Error('add mismatch n=' + n);\n" ++
+    "  if (ex.vec_dot_i32(aOff, bOff, n) !== refDot) throw new Error('dot mismatch n=' + n);\n" ++
+    "}\n" ++
+    "const ua = 1024, ub = 1088, ud = 1152;\n" ++
+    "for (let i = 0; i < 19; i++) { u8[ua + i] = 240 + (i % 16); u8[ub + i] = 20; }\n" ++
+    "ex.vec_add_sat_u8(ud, ua, ub, 19);\n" ++
+    "for (let i = 0; i < 19; i++) if (u8[ud + i] !== Math.min(255, u8[ua + i] + u8[ub + i])) throw new Error('add_sat_u8 mismatch');\n" ++
+    "const rgba = [10, 20, 250, 128, 1, 2, 3, 255, 5, 6, 7, 0, 9, 8, 7, 6];\n" ++
+    "for (let i = 0; i < 16; i++) u8[2048 + i] = rgba[i];\n" ++
+    "ex.vec_swizzle_rgba(2064, 2048);\n" ++
+    "if (u8[2064] !== 250 || u8[2065] !== 20 || u8[2066] !== 10 || u8[2067] !== 128) throw new Error('swizzle mismatch');\n" ++
+    "if (ex.vec_scan_mask_u8(2048, 250) !== (1 << 2)) throw new Error('scan_mask mismatch');\n" ++
+    "f32[4096 >> 2] = 1; f32[(4096 >> 2) + 1] = 2; f32[(4096 >> 2) + 2] = 5; f32[(4096 >> 2) + 3] = 10;\n" ++
+    "f32[4112 >> 2] = 0; f32[(4112 >> 2) + 1] = 2; f32[(4112 >> 2) + 2] = 4; f32[(4112 >> 2) + 3] = 6;\n" ++
+    "ex.vec_f32_add_sqrt(4128, 4096, 4112);\n" ++
+    "if (f32[4128 >> 2] !== 1 || f32[(4128 >> 2) + 1] !== 2 || f32[(4128 >> 2) + 2] !== 3 || f32[(4128 >> 2) + 3] !== 4) throw new Error('f32_add_sqrt mismatch');\n" ++
+    "console.log('WASM_SIMD_NODE_OK:' + fdCount);\n"
+  let _ =
+    @fs.writeFile jsPath jsSrc
+      |> catch | IoError { message = _ } -> @test.assertTrue false
+  let nodeBin = @env.getOr "TKY_NODE" "/Users/totto2727/.local/share/vite-plus/bin/node"
+  let (rc, out, _err) =
+    @proc.capture nodeBin [jsPath]
+      |> catch | IoError { message = _ } -> (-1, "", "")
+  let _ =
+    @proc.run "/bin/rm" ["-f", wasmPath, jsPath]
+      |> catch | IoError { message = _ } -> 0
+  let _ = @test.assertEq rc 0
+  @test.assertTrue (@str.contains out "WASM_SIMD_NODE_OK:")
+
+test "emitted C11 vector_size(16) + restrict compiles under -Werror and matches scalar parity" =
+  let bA = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bB = @simd_opt.LoopBufRef { bufId = 1, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bOut = @simd_opt.LoopBufRef { bufId = 2, kind = @simd_opt.BufMutBuf, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let loop = @simd_opt.CountedLoop {
+    loopId = 42, elemTy = @simd_opt.VI32x4, startIdx = 0, endIdx = 1027, step = 1,
+    hasInnerSafepoint = true, hasSideEffects = false, op = @simd_opt.SLZipBinary @simd_opt.SBinAdd,
+    inputs = [bA, bB], hasOutput = true, output = bOut
+  }
+  let plan =
+    match @simd_opt.autoVectorize (@simd_opt.stripMineLoop loop 1024) with
+      | @simd_opt.VecOk p -> p
+      | @simd_opt.VecSkip _ ->
+        let _ = @test.assertTrue false
+        @simd_opt.VectorizedLoopPlan {
+          stripMined = @simd_opt.stripMineLoop loop 1024, lanes = 4, vecWidthBytes = 16,
+          aliasGuard = @simd_opt.ProvenDisjoint, hasScalarFallback = false, hasScalarTail = true, simdOpKind = "zip"
+        }
+  let cSrc = @simd_opt.emitC11SelfTestSource plan
+  let cPath = "/tmp/tky_simd_opt_c11_test.c"
+  let binPath = "/tmp/tky_simd_opt_c11_test"
+  let _ =
+    @fs.writeFile cPath cSrc
+      |> catch | IoError { message = _ } -> @test.assertTrue false
+  let cc =
+    @proc.run "/usr/bin/clang" ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", cPath, "-o", binPath]
+      |> catch | IoError { message = _ } -> (-1)
+  let (rc, out, _err) =
+    if cc == 0 then
+      @proc.capture binPath []
+        |> catch | IoError { message = _ } -> (-1, "", "")
+    else (-1, "", "")
+  let _ =
+    @proc.run "/bin/rm" ["-f", cPath, binPath]
+      |> catch | IoError { message = _ } -> 0
+  let _ = @test.assertEq cc 0
+  let _ = @test.assertEq rc 0
+  @test.assertEq out "C11_SIMD_OK"
+
+test "emitted MirWireProgram JSON round-trips through tky-cranelift-emit and executes zero leaks" =
+  let bA = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bB = @simd_opt.LoopBufRef { bufId = 1, kind = @simd_opt.BufSlab, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let bOut = @simd_opt.LoopBufRef { bufId = 2, kind = @simd_opt.BufMutBuf, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let loop = @simd_opt.CountedLoop {
+    loopId = 55, elemTy = @simd_opt.VI32x4, startIdx = 0, endIdx = 1027, step = 1,
+    hasInnerSafepoint = true, hasSideEffects = false, op = @simd_opt.SLZipBinary @simd_opt.SBinAdd,
+    inputs = [bA, bB], hasOutput = true, output = bOut
+  }
+  let plan =
+    match @simd_opt.autoVectorize (@simd_opt.stripMineLoop loop 1024) with
+      | @simd_opt.VecOk p -> p
+      | @simd_opt.VecSkip _ ->
+        let _ = @test.assertTrue false
+        @simd_opt.VectorizedLoopPlan {
+          stripMined = @simd_opt.stripMineLoop loop 1024, lanes = 4, vecWidthBytes = 16,
+          aliasGuard = @simd_opt.ProvenDisjoint, hasScalarFallback = false, hasScalarTail = true, simdOpKind = "zip"
+        }
+  let jsonStr = @simd_opt.emitMirWireZipAddI32Program plan 1027
+  let jsonPath = "/tmp/tky_simd_opt_wire_test.mir.json"
+  let objPath = "/tmp/tky_simd_opt_wire_test.o"
+  let binPath = "/tmp/tky_simd_opt_wire_test"
+  let _ =
+    @fs.writeFile jsonPath jsonStr
+      |> catch | IoError { message = _ } -> @test.assertTrue false
+  let emitBin = @env.getOr "TKY_CRANELIFT_EMIT_BIN" "target/release/tky-cranelift-emit"
+  let rtLib = @env.getOr "TKY_RT_LIB_PATH" "target/release/libtky_rt.a"
+  let erc =
+    @proc.run emitBin [jsonPath, objPath]
+      |> catch | IoError { message = _ } -> (-1)
+  let lrc =
+    if erc == 0 then
+      @proc.run "/usr/bin/clang" [objPath, rtLib, "-lpthread", "-o", binPath]
+        |> catch | IoError { message = _ } -> (-1)
+    else (-1)
+  let (rc, out, runErr) =
+    if lrc == 0 then
+      @proc.capture binPath []
+        |> catch | IoError { message = _ } -> (-1, "", "")
+    else (-1, "", "")
+  let _ =
+    @proc.run "/bin/rm" ["-f", jsonPath, objPath, binPath]
+      |> catch | IoError { message = _ } -> 0
+  let _ = @test.assertEq erc 0
+  let _ = @test.assertEq lrc 0
+  let _ = @test.assertEq rc 0
+  let _ = @test.assertEq out "WIRE_ROUNDTRIP_OK"
+  @test.assertTrue (not (@str.contains runErr "PERCEUS RC LEAK"))

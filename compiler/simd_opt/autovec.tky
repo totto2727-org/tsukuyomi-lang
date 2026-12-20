@@ -1,0 +1,229 @@
+-- Shared MIR Loop Auto-Vectorizer
+-- Recognizes inner safepoint-free countable loops over contiguous Slab/MutableBuffer
+-- performing map, zip, fill, or reduction (sum/min/max/dot), emitting either a static
+-- non-alias proof or a runtime overlap check (tky_ranges_overlap) with scalar fallback
+-- and scalar tail handling for len % lanes.
+
+pub(all) type AutoVecResult =
+  | VecOk VectorizedLoopPlan
+  | VecSkip String
+
+fn scalarOpKindName : ScalarLoopOp -> String
+fn scalarOpKindName op =
+  match op with
+    | SLMapUnary _ -> "map_unary"
+    | SLMapScalarBinary _ _ -> "map_scalar"
+    | SLZipBinary _ -> "zip"
+    | SLFill _ -> "fill"
+    | SLReduceSum -> "reduce_sum"
+    | SLReduceMin -> "reduce_min"
+    | SLReduceMax -> "reduce_max"
+    | SLReduceDot -> "reduce_dot"
+
+fn isMapOp : ScalarLoopOp -> Bool
+fn isMapOp op =
+  match op with
+    | SLMapUnary _ -> true
+    | SLMapScalarBinary _ _ -> true
+    | _ -> false
+
+fn needsInputs : ScalarLoopOp -> Int
+fn needsInputs op =
+  match op with
+    | SLFill _ -> 0
+    | SLMapUnary _ -> 1
+    | SLMapScalarBinary _ _ -> 1
+    | SLReduceSum -> 1
+    | SLReduceMin -> 1
+    | SLReduceMax -> 1
+    | SLZipBinary _ -> 2
+    | SLReduceDot -> 2
+
+fn checkInputsAlias : List LoopBufRef -> Int -> Int -> LoopBufRef -> Bool -> AliasGuard
+fn checkInputsAlias inputs i n outRef allowSameInPlace =
+  if i >= n then ProvenDisjoint
+  else
+    let inp = @list.get inputs i
+    let sameExact = allowSameInPlace && inp.bufId == outRef.bufId && inp.byteOffset == outRef.byteOffset
+    let distinctGroup = inp.aliasGroup > 0 && outRef.aliasGroup > 0 && inp.aliasGroup != outRef.aliasGroup
+    if sameExact || distinctGroup then
+      checkInputsAlias inputs (i + 1) n outRef allowSameInPlace
+    else
+      RuntimeOverlapCheck inp.bufId outRef.bufId
+
+fn computeAliasGuard : CountedLoop -> AliasGuard
+fn computeAliasGuard loop =
+  if not loop.hasOutput then
+    ProvenDisjoint
+  else
+    let allowInPlace = isMapOp loop.op
+    checkInputsAlias loop.inputs 0 (@list.len loop.inputs) loop.output allowInPlace
+
+pub fn autoVectorize : StripMinedLoopIR -> AutoVecResult
+pub fn autoVectorize sm =
+  let loop = sm.innerLoop
+  if not sm.innerSafepointFree || loop.hasInnerSafepoint then
+    VecSkip "loop body is not safepoint-free; run stripMineLoop first"
+  else if loop.hasSideEffects then
+    VecSkip "loop body has observable side effects"
+  else if loop.step != 1 then
+    VecSkip "only unit-stride contiguous loops are vectorizable"
+  else if @list.len loop.inputs < needsInputs loop.op then
+    VecSkip "insufficient contiguous input buffers for loop pattern"
+  else
+    let lanes = simdLanes loop.elemTy
+    let guard = computeAliasGuard loop
+    let fallback =
+      match guard with
+        | ProvenDisjoint -> false
+        | RuntimeOverlapCheck _ _ -> true
+    VecOk (VectorizedLoopPlan {
+      stripMined = sm,
+      lanes = lanes,
+      vecWidthBytes = 16,
+      aliasGuard = guard,
+      hasScalarFallback = fallback,
+      hasScalarTail = true,
+      simdOpKind = scalarOpKindName loop.op
+    })
+
+-- ---- Pure Reference Executors for Boundary Parity Tests (len = 0, 1, lanes-1, lanes, lanes+1, chunk+3) ----
+
+fn vecZipAddLoop : Array Int -> Array Int -> Int -> Int -> Int -> MutableArray Int -> Unit
+fn vecZipAddLoop a b i vecEnd lanes out =
+  if i >= vecEnd then ()
+  else
+    let _ = vecZipAddLanes a b i 0 lanes out
+    vecZipAddLoop a b (i + lanes) vecEnd lanes out
+
+fn vecZipAddLanes : Array Int -> Array Int -> Int -> Int -> Int -> MutableArray Int -> Unit
+fn vecZipAddLanes a b base k lanes out =
+  if k >= lanes then ()
+  else
+    let _ = @mutableArray.push out (@array.get a (base + k) + @array.get b (base + k))
+    vecZipAddLanes a b base (k + 1) lanes out
+
+fn tailZipAddLoop : Array Int -> Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn tailZipAddLoop a b i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get a i + @array.get b i)
+    tailZipAddLoop a b (i + 1) n out
+
+pub fn evalZipAddPlan : VectorizedLoopPlan -> Array Int -> Array Int -> Array Int
+pub fn evalZipAddPlan plan a b =
+  let n = @array.len a
+  let lanes = plan.lanes
+  let vecEnd = (n / lanes) * lanes
+  let out = @mutableArray.new ()
+  let _ = vecZipAddLoop a b 0 vecEnd lanes out
+  let _ = tailZipAddLoop a b vecEnd n out
+  @mutableArray.toArray out
+
+fn evalMapAddLoop : Array Int -> Int -> Int -> Int -> MutableArray Int -> Unit
+fn evalMapAddLoop a i n addend out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get a i + addend)
+    evalMapAddLoop a (i + 1) n addend out
+
+pub fn evalMapAddPlan : VectorizedLoopPlan -> Array Int -> Int -> Array Int
+pub fn evalMapAddPlan _plan a addend =
+  let out = @mutableArray.new ()
+  let _ = evalMapAddLoop a 0 (@array.len a) addend out
+  @mutableArray.toArray out
+
+fn evalFillLoop : Int -> Int -> Int -> MutableArray Int -> Unit
+fn evalFillLoop i n fillVal out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out fillVal
+    evalFillLoop (i + 1) n fillVal out
+
+pub fn evalFillPlan : VectorizedLoopPlan -> Int -> Int -> Array Int
+pub fn evalFillPlan _plan n fillVal =
+  let out = @mutableArray.new ()
+  let _ = evalFillLoop 0 n fillVal out
+  @mutableArray.toArray out
+
+fn evalReduceSumLoop : Array Int -> Int -> Int -> Int -> Int
+fn evalReduceSumLoop a i n acc =
+  if i >= n then acc
+  else evalReduceSumLoop a (i + 1) n (acc + @array.get a i)
+
+fn evalReduceMinLoop : Array Int -> Int -> Int -> Int -> Int
+fn evalReduceMinLoop a i n acc =
+  if i >= n then acc
+  else
+    let v = @array.get a i
+    evalReduceMinLoop a (i + 1) n (if v < acc then v else acc)
+
+fn evalReduceMaxLoop : Array Int -> Int -> Int -> Int -> Int
+fn evalReduceMaxLoop a i n acc =
+  if i >= n then acc
+  else
+    let v = @array.get a i
+    evalReduceMaxLoop a (i + 1) n (if v > acc then v else acc)
+
+fn evalReduceDotLoop : Array Int -> Array Int -> Int -> Int -> Int -> Int
+fn evalReduceDotLoop a b i n acc =
+  if i >= n then acc
+  else evalReduceDotLoop a b (i + 1) n (acc + @array.get a i * @array.get b i)
+
+pub fn evalReducePlan : VectorizedLoopPlan -> Array Int -> Array Int -> Int
+pub fn evalReducePlan plan a b =
+  let n = @array.len a
+  if n == 0 then 0
+  else
+    match plan.stripMined.innerLoop.op with
+      | SLReduceSum -> evalReduceSumLoop a 0 n 0
+      | SLReduceMin -> evalReduceMinLoop a 1 n (@array.get a 0)
+      | SLReduceMax -> evalReduceMaxLoop a 1 n (@array.get a 0)
+      | SLReduceDot -> evalReduceDotLoop a b 0 n 0
+      | _ -> 0
+
+fn rangesOverlap : Int -> Int -> Int -> Int -> Bool
+fn rangesOverlap startA lenA startB lenB =
+  if lenA <= 0 || lenB <= 0 then false
+  else if startA <= startB then (startB - startA) < lenA
+  else (startA - startB) < lenB
+
+fn scalarOverlapCopyLoop : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Unit
+fn scalarOverlapCopyLoop mem i n dstOff aOff bOff =
+  if i >= n then ()
+  else
+    let av = @mutableArray.get mem (aOff + i)
+    let bv = @mutableArray.get mem (bOff + i)
+    let _ = @mutableArray.set mem (dstOff + i) (av + bv)
+    scalarOverlapCopyLoop mem (i + 1) n dstOff aOff bOff
+
+fn vecOverlapCopyLoop : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit
+fn vecOverlapCopyLoop mem i vecEnd lanes dstOff aOff bOff =
+  if i >= vecEnd then ()
+  else
+    let _ = vecOverlapLanes mem i 0 lanes dstOff aOff bOff
+    vecOverlapCopyLoop mem (i + lanes) vecEnd lanes dstOff aOff bOff
+
+fn vecOverlapLanes : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit
+fn vecOverlapLanes mem base k lanes dstOff aOff bOff =
+  if k >= lanes then ()
+  else
+    let av = @mutableArray.get mem (aOff + base + k)
+    let bv = @mutableArray.get mem (bOff + base + k)
+    let _ = @mutableArray.set mem (dstOff + base + k) (av + bv)
+    vecOverlapLanes mem base (k + 1) lanes dstOff aOff bOff
+
+-- Executes zip-add on a shared backing buffer, using runtime overlap check to pick
+-- scalar fallback when ranges overlap (matching tky_ranges_overlap semantics).
+pub fn evalOverlapFallbackZipAdd : VectorizedLoopPlan -> MutableArray Int -> Int -> Int -> Int -> Int -> Bool
+pub fn evalOverlapFallbackZipAdd plan mem dstOff aOff bOff len =
+  let ovA = rangesOverlap dstOff len aOff len
+  let ovB = rangesOverlap dstOff len bOff len
+  if ovA || ovB then
+    let _ = scalarOverlapCopyLoop mem 0 len dstOff aOff bOff
+    true
+  else
+    let vecEnd = (len / plan.lanes) * plan.lanes
+    let _ = vecOverlapCopyLoop mem 0 vecEnd plan.lanes dstOff aOff bOff
+    let _ = scalarOverlapCopyLoop mem vecEnd len dstOff aOff bOff
+    false

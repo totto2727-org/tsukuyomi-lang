@@ -24,10 +24,10 @@ const NS_DATA: u32 = 2;
 const VAL_SIZE: u32 = 16;
 const ENV_SIZE: u32 = 64 * 16;
 
-const TKY_TAG_UNIT: i64 = 0;
-const TKY_TAG_INT: i64 = 1;
-const TKY_TAG_BOOL: i64 = 2;
-const TKY_TAG_OBJ: i64 = 3;
+pub(crate) const TKY_TAG_UNIT: i64 = 0;
+pub(crate) const TKY_TAG_INT: i64 = 1;
+pub(crate) const TKY_TAG_BOOL: i64 = 2;
+pub(crate) const TKY_TAG_OBJ: i64 = 3;
 
 const TKY_DONE_OK: i64 = 0;
 const TKY_DONE_ERR: i64 = 1;
@@ -36,6 +36,7 @@ pub struct ProgramCompiler<'a> {
     isa: &'a OwnedTargetIsa,
     call_conv: CallConv,
     ptr_ty: Type,
+    pub(crate) arch: target_lexicon::Architecture,
     obj: &'a mut NativeObjectEmitter,
     user_symbols: BTreeMap<(u32, u32), String>,
     fn_indices: BTreeMap<String, (u32, u32)>,
@@ -47,10 +48,12 @@ impl<'a> ProgramCompiler<'a> {
     pub fn new(isa: &'a OwnedTargetIsa, obj: &'a mut NativeObjectEmitter) -> Self {
         let call_conv = isa.default_call_conv();
         let ptr_ty = isa.pointer_type();
+        let arch = isa.triple().architecture;
         Self {
             isa,
             call_conv,
             ptr_ty,
+            arch,
             obj,
             user_symbols: BTreeMap::new(),
             fn_indices: BTreeMap::new(),
@@ -227,7 +230,7 @@ impl<'a> ProgramCompiler<'a> {
                 env_val,
                 out_ptr,
                 FnKind::TopLevel { param_ptrs },
-                f.locals_count,
+                (f.locals_count, f.simd_locals_count),
             );
             fl.lower_body(&f.body, f.ret_local)?;
         }
@@ -283,7 +286,7 @@ impl<'a> ProgramCompiler<'a> {
                     captures_ptr,
                     argv_ptr,
                 },
-                c.locals_count,
+                (c.locals_count, c.simd_locals_count),
             );
             fl.lower_body(&c.body, c.ret_local)?;
         }
@@ -313,10 +316,10 @@ enum FnKind {
     Closure { captures_ptr: Value, argv_ptr: Value },
 }
 
-struct FnLower<'a, 'b, 'c> {
-    compiler: &'a mut ProgramCompiler<'b>,
-    builder: &'a mut FunctionBuilder<'c>,
-    ctx_val: Value,
+pub(crate) struct FnLower<'a, 'b, 'c> {
+    pub(crate) compiler: &'a mut ProgramCompiler<'b>,
+    pub(crate) builder: &'a mut FunctionBuilder<'c>,
+    pub(crate) ctx_val: Value,
     env_val: Value,
     out_ptr: Value,
     kind: FnKind,
@@ -324,11 +327,12 @@ struct FnLower<'a, 'b, 'c> {
     locals_slot: StackSlot,
     tmp_out_slot: StackSlot,
     st_var: Variable,
+    pub(crate) simd_vars: Vec<Variable>,
     cleanup_block: Block,
     catch_stack: Vec<(Block, LocalId)>,
     env_map: BTreeMap<String, Value>,
     func_refs: BTreeMap<String, FuncRef>,
-    terminated: bool,
+    pub(crate) terminated: bool,
 }
 
 impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
@@ -339,8 +343,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         env_val: Value,
         out_ptr: Value,
         kind: FnKind,
-        locals_count: usize,
+        counts: (usize, usize),
     ) -> Self {
+        let (locals_count, simd_locals_count) = counts;
         let locals_bytes = (locals_count.max(1) as u32) * VAL_SIZE;
         let locals_slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -367,6 +372,17 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         builder.ins().stack_store(p, zero64, tmp_out_slot, 0);
         builder.ins().stack_store(p, zero64, tmp_out_slot, 8);
 
+        let mut simd_vars = Vec::with_capacity(simd_locals_count);
+        if simd_locals_count > 0 {
+            let zero8 = builder.ins().iconst(types::I8, 0);
+            let zero_vec = builder.ins().splat(types::I8X16, zero8);
+            for _ in 0..simd_locals_count {
+                let sv = builder.declare_var(types::I8X16);
+                builder.def_var(sv, zero_vec);
+                simd_vars.push(sv);
+            }
+        }
+
         let cleanup_block = builder.create_block();
 
         Self {
@@ -380,6 +396,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             locals_slot,
             tmp_out_slot,
             st_var,
+            simd_vars,
             cleanup_block,
             catch_stack: Vec::new(),
             env_map: BTreeMap::new(),
@@ -388,17 +405,17 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         }
     }
 
-    fn ptr_ty(&self) -> Type {
+    pub(crate) fn ptr_ty(&self) -> Type {
         self.compiler.ptr_ty
     }
 
-    fn local_ptr(&mut self, id: LocalId) -> Value {
+    pub(crate) fn local_ptr(&mut self, id: LocalId) -> Value {
         let p = self.ptr_ty();
         let off = (id as i32) * (VAL_SIZE as i32);
         self.builder.ins().stack_addr(p, self.locals_slot, off)
     }
 
-    fn tmp_out_ptr(&mut self) -> Value {
+    pub(crate) fn tmp_out_ptr(&mut self) -> Value {
         let p = self.ptr_ty();
         self.builder.ins().stack_addr(p, self.tmp_out_slot, 0)
     }
@@ -410,7 +427,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         }
     }
 
-    fn get_extern_fref(&mut self, name: &str, params: &[Type], ret: Option<Type>) -> FuncRef {
+    pub(crate) fn get_extern_fref(&mut self, name: &str, params: &[Type], ret: Option<Type>) -> FuncRef {
         if let Some(&fref) = self.func_refs.get(name) {
             return fref;
         }
@@ -468,7 +485,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.ins().symbol_value(p, gv)
     }
 
-    fn call_release(&mut self, val_ptr: Value) {
+    pub(crate) fn call_release(&mut self, val_ptr: Value) {
         let tag = self.builder.ins().load(types::I32, MachMemFlags::trusted(), val_ptr, 0);
         let is_obj = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, TKY_TAG_OBJ);
         let rel_block = self.builder.create_block();
@@ -498,7 +515,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.ins().call(fref, &[dst, src]);
     }
 
-    fn store_primitive(&mut self, dst: LocalId, tag: i64, payload: Value) {
+    pub(crate) fn store_primitive(&mut self, dst: LocalId, tag: i64, payload: Value) {
         let dst_ptr = self.local_ptr(dst);
         self.call_release(dst_ptr);
         let tag_v = self.builder.ins().iconst(types::I32, tag);
@@ -513,7 +530,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.store_primitive(dst, TKY_TAG_UNIT, zero64);
     }
 
-    fn load_i64(&mut self, local: LocalId) -> Value {
+    pub(crate) fn load_i64(&mut self, local: LocalId) -> Value {
         let p = self.ptr_ty();
         let off = (local as i32) * (VAL_SIZE as i32) + 8;
         self.builder.ins().stack_load(p, types::I64, self.locals_slot, off)
@@ -586,7 +603,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         Ok(())
     }
 
-    fn emit_check_status(&mut self, st: Value, dst: Option<LocalId>) {
+    pub(crate) fn emit_check_status(&mut self, st: Value, dst: Option<LocalId>) {
         self.builder.def_var(self.st_var, st);
         let tmp_ptr = self.tmp_out_ptr();
 
@@ -642,7 +659,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         }
     }
 
-    fn emit_check_unit_status(&mut self, st: Value) {
+    pub(crate) fn emit_check_unit_status(&mut self, st: Value) {
         self.builder.def_var(self.st_var, st);
         let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_OK);
         let ok_block = self.builder.create_block();
@@ -651,7 +668,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.seal_block(ok_block);
     }
 
-    fn lower_stmt(&mut self, stmt: &MirStmt) -> Result<(), String> {
+    pub(crate) fn lower_stmt(&mut self, stmt: &MirStmt) -> Result<(), String> {
         let p = self.ptr_ty();
         match stmt {
             MirStmt::Safepoint => {
@@ -1228,6 +1245,26 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.switch_to_block(done_block);
                 self.builder.seal_block(done_block);
                 self.terminated = !any_reaches_done;
+            }
+            MirStmt::SimdSplat { .. }
+            | MirStmt::SimdConst { .. }
+            | MirStmt::SimdExtractLane { .. }
+            | MirStmt::SimdInsertLane { .. }
+            | MirStmt::SimdLoad { .. }
+            | MirStmt::SimdStore { .. }
+            | MirStmt::SimdScalarLoad { .. }
+            | MirStmt::SimdScalarStore { .. }
+            | MirStmt::SimdUnary { .. }
+            | MirStmt::SimdBinary { .. }
+            | MirStmt::SimdShift { .. }
+            | MirStmt::SimdBitselect { .. }
+            | MirStmt::SimdCmp { .. }
+            | MirStmt::SimdTest { .. }
+            | MirStmt::SimdReduce { .. }
+            | MirStmt::SimdConvert { .. }
+            | MirStmt::SimdCheckOverlap { .. }
+            | MirStmt::StripMinedLoop { .. } => {
+                self.lower_simd_stmt(stmt)?;
             }
         }
         Ok(())
@@ -2374,6 +2411,48 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a0 = self.local_ptr(args[0]);
                 let fref = self.get_extern_fref("tky_cl_mut_buf_from_string", &[p, p], None);
                 self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::SlabAllocBytes => {
+                let d = self.local_ptr(dst);
+                let n = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_slab_alloc_bytes", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, n]);
+            }
+            BuiltinOp::SlabAllocI64 => {
+                let d = self.local_ptr(dst);
+                let n = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_slab_alloc_i64", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, n]);
+            }
+            BuiltinOp::SlabByteLen => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_slab_byte_len", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::SlabIsAligned64 => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_slab_is_aligned64", &[p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::MutBufResizeZero => {
+                let a0 = self.local_ptr(args[0]);
+                let n = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_resize_zero", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[a0, n]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufIsAligned64 => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_is_aligned64", &[p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
             }
         }
     }

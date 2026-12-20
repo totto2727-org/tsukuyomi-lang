@@ -263,11 +263,26 @@ static void tky_buf_drop(TkyObjHeader* obj) {
     b->cap = 0;
 }
 
+static void* tky_alloc_aligned64(size_t size) {
+    if (size == 0) return NULL;
+    void* mem = NULL;
+    if (posix_memalign(&mem, TKY_SIMD_ALIGN, size) != 0 || !mem) {
+        fprintf(stderr, "tky_rt: out of memory allocating %zu 64-byte aligned bytes\n", size);
+        abort();
+    }
+    return mem;
+}
+
 static void tky_buf_reserve(TkyBuf* b, size_t extra) {
     if (b->len + extra <= b->cap) return;
     size_t ncap = b->cap == 0 ? 64 : b->cap * 2;
     while (ncap < b->len + extra) ncap *= 2;
-    b->data = (uint8_t*)realloc(b->data, ncap);
+    uint8_t* ndata = (uint8_t*)tky_alloc_aligned64(ncap);
+    if (b->data != NULL && b->len > 0) {
+        memcpy(ndata, b->data, b->len);
+    }
+    free(b->data);
+    b->data = ndata;
     b->cap = ncap;
 }
 
@@ -4234,7 +4249,7 @@ TkyVal tky_mut_buf_with_capacity(int64_t cap) {
     TkyBuf* b = (TkyBuf*)tky_alloc_obj(sizeof(TkyBuf), TKY_OBJ_MUT_BUF, 0, tky_buf_drop);
     b->len = 0;
     b->cap = cap > 0 ? (size_t)cap : 0;
-    b->data = b->cap > 0 ? (uint8_t*)malloc(b->cap) : NULL;
+    b->data = b->cap > 0 ? (uint8_t*)tky_alloc_aligned64(b->cap) : NULL;
     return tky_obj(&b->hdr);
 }
 
@@ -4394,6 +4409,158 @@ void tky_cl_mut_buf_slice(TkyVal* dst, const TkyVal* buf, int64_t start, int64_t
 void tky_cl_mut_buf_clear(const TkyVal* buf) { tky_mut_buf_clear(*buf); }
 void tky_cl_mut_buf_to_string(TkyVal* dst, const TkyVal* buf) { tky_cl_store(dst, tky_mut_buf_to_string(*buf)); }
 void tky_cl_mut_buf_from_string(TkyVal* dst, const TkyVal* s) { tky_cl_store(dst, tky_mut_buf_from_string(*s)); }
+
+/* ---- SIMD Alignment, Overlap, and Buffer Helpers (ABI-Additive) ---- */
+
+bool tky_ptr_is_aligned(const void* ptr, size_t align) {
+    if (align == 0 || (align & (align - 1)) != 0) return false;
+    return ((uintptr_t)ptr & (align - 1)) == 0;
+}
+
+bool tky_ranges_overlap(const void* ptr_a, size_t len_a, const void* ptr_b, size_t len_b) {
+    if (len_a == 0 || len_b == 0 || ptr_a == NULL || ptr_b == NULL) return false;
+    uintptr_t a = (uintptr_t)ptr_a;
+    uintptr_t b = (uintptr_t)ptr_b;
+    return a <= b ? (b - a) < (uintptr_t)len_a : (a - b) < (uintptr_t)len_b;
+}
+
+bool tky_slab_is_aligned64(TkyVal slab) {
+    if (slab.tag != TKY_TAG_OBJ || !slab.obj || slab.obj->kind != TKY_OBJ_SLAB) return false;
+    TkySlab* s = (TkySlab*)slab.obj;
+    return tky_ptr_is_aligned(s->data, TKY_SIMD_ALIGN);
+}
+
+bool tky_mut_buf_is_aligned64(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return false;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    if (b->data == NULL && b->len == 0) return true;
+    return tky_ptr_is_aligned(b->data, TKY_SIMD_ALIGN);
+}
+
+TkyVal tky_slab_alloc_bytes(int64_t byte_len) {
+    uint64_t n = byte_len > 0 ? (uint64_t)byte_len : 0;
+    size_t total = sizeof(TkySlab) + (size_t)n;
+    void* mem = tky_alloc_aligned64(total);
+    memset(mem, 0, total);
+    TkySlab* slab = (TkySlab*)mem;
+    atomic_init(&slab->hdr.rc, 1);
+    slab->hdr.kind = TKY_OBJ_SLAB;
+    slab->hdr.tag = 0;
+    slab->hdr.drop_fn = NULL;
+    memcpy(slab->magic, "IBSL", 4);
+    slab->version = 1;
+    slab->len = n;
+    slab->elem_size = 1;
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+    return tky_obj(&slab->hdr);
+}
+
+TkyVal tky_slab_alloc_i64(int64_t len) {
+    uint64_t n = len > 0 ? (uint64_t)len : 0;
+    size_t total = sizeof(TkySlab) + sizeof(int64_t) * (size_t)n;
+    void* mem = tky_alloc_aligned64(total);
+    memset(mem, 0, total);
+    TkySlab* slab = (TkySlab*)mem;
+    atomic_init(&slab->hdr.rc, 1);
+    slab->hdr.kind = TKY_OBJ_SLAB;
+    slab->hdr.tag = 0;
+    slab->hdr.drop_fn = NULL;
+    memcpy(slab->magic, "IBSL", 4);
+    slab->version = 1;
+    slab->len = n;
+    slab->elem_size = sizeof(int64_t);
+    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+    return tky_obj(&slab->hdr);
+}
+
+uint8_t* tky_slab_bytes_ptr(TkyVal slab) {
+    if (slab.tag != TKY_TAG_OBJ || !slab.obj || slab.obj->kind != TKY_OBJ_SLAB) return NULL;
+    return (uint8_t*)((TkySlab*)slab.obj)->data;
+}
+
+int64_t tky_slab_byte_len(TkyVal slab) {
+    if (slab.tag != TKY_TAG_OBJ || !slab.obj || slab.obj->kind != TKY_OBJ_SLAB) return 0;
+    TkySlab* s = (TkySlab*)slab.obj;
+    return (int64_t)(s->len * s->elem_size);
+}
+
+uint8_t* tky_mut_buf_bytes_ptr(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return NULL;
+    return ((TkyBuf*)buf.obj)->data;
+}
+
+void tky_mut_buf_resize_zero(TkyVal buf, int64_t new_len) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    size_t target = new_len > 0 ? (size_t)new_len : 0;
+    if (target > b->len) {
+        tky_buf_reserve(b, target - b->len);
+        memset(b->data + b->len, 0, target - b->len);
+    }
+    b->len = target;
+}
+
+TkyStatus tky_simd_bounds_error(TkyOutcome* out, int64_t byte_offset, int64_t access_bytes, int64_t buf_bytes) {
+    char msg_buf[160];
+    snprintf(
+        msg_buf,
+        sizeof(msg_buf),
+        "simd bounds error: offset %" PRId64 " with width %" PRId64 " exceeds buffer length %" PRId64,
+        byte_offset,
+        access_bytes,
+        buf_bytes
+    );
+    TkyVal msg = tky_str_from_cstr(msg_buf);
+    out->value = tky_box_new(TKY_OBJ_ERROR, TKY_BUILTIN_SIMD_BOUNDS_ERROR_TAG, 1, &msg);
+    tky_release(msg);
+    return TKY_DONE_ERR;
+}
+
+uint8_t tky_cl_ranges_overlap(const void* ptr_a, int64_t len_a, const void* ptr_b, int64_t len_b) {
+    size_t la = len_a > 0 ? (size_t)len_a : 0;
+    size_t lb = len_b > 0 ? (size_t)len_b : 0;
+    return tky_ranges_overlap(ptr_a, la, ptr_b, lb) ? 1U : 0U;
+}
+
+void tky_cl_slab_alloc_bytes(TkyVal* dst, int64_t byte_len) {
+    tky_cl_store(dst, tky_slab_alloc_bytes(byte_len));
+}
+
+void tky_cl_slab_alloc_i64(TkyVal* dst, int64_t len) {
+    tky_cl_store(dst, tky_slab_alloc_i64(len));
+}
+
+uint8_t* tky_cl_slab_bytes_ptr(const TkyVal* slab) {
+    return tky_slab_bytes_ptr(*slab);
+}
+
+int64_t tky_cl_slab_byte_len(const TkyVal* slab) {
+    return tky_slab_byte_len(*slab);
+}
+
+uint8_t tky_cl_slab_is_aligned64(const TkyVal* slab) {
+    return tky_slab_is_aligned64(*slab) ? 1U : 0U;
+}
+
+uint8_t* tky_cl_mut_buf_bytes_ptr(const TkyVal* buf) {
+    return tky_mut_buf_bytes_ptr(*buf);
+}
+
+int64_t tky_cl_mut_buf_byte_len(const TkyVal* buf) {
+    return tky_mut_buf_len(*buf);
+}
+
+void tky_cl_mut_buf_resize_zero(const TkyVal* buf, int64_t new_len) {
+    tky_mut_buf_resize_zero(*buf, new_len);
+}
+
+uint8_t tky_cl_mut_buf_is_aligned64(const TkyVal* buf) {
+    return tky_mut_buf_is_aligned64(*buf) ? 1U : 0U;
+}
+
+TkyStatus tky_cl_simd_bounds_error(TkyOutcome* out, int64_t byte_offset, int64_t access_bytes, int64_t buf_bytes) {
+    return tky_simd_bounds_error(out, byte_offset, access_bytes, buf_bytes);
+}
 
 int tky_cl_main(int argc, char** argv, TkyMainFn entry) {
     tky_set_args(argc, argv);
