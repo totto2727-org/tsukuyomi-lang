@@ -1,0 +1,427 @@
+-- Sans-IO parser combinators with consumed-tracking, explicit attempt backtracking,
+-- and 1-indexed line:col error positions.
+
+pub(all) record ParseState {
+  input : String,
+  offset : Int,
+  line : Int,
+  col : Int
+}
+
+pub(all) type ParseReply a =
+  | ParseOk a ParseState Bool
+  | ParseFail ParseError Bool
+
+pub(all) record Parser a {
+  run : ParseState -> ParseReply a
+}
+
+pub fn stateFromString : String -> ParseState
+pub fn stateFromString input =
+  ParseState { input = input, offset = 0, line = 1, col = 1 }
+
+pub fn advancePos : Int -> Int -> Int -> Int -> (Int, Int, Int)
+pub fn advancePos offset line col byteVal =
+  if byteVal == 10 then
+    (offset + 1, line + 1, 1)
+  else
+    (offset + 1, line, col + 1)
+
+fn advanceStateByte : ParseState -> Int -> ParseState
+fn advanceStateByte st b =
+  let (nextOff, nextLine, nextCol) = advancePos st.offset st.line st.col b
+  ParseState { input = st.input, offset = nextOff, line = nextLine, col = nextCol }
+
+fn describeByteAt : ParseState -> String
+fn describeByteAt st =
+  if st.offset >= @str.len st.input then
+    "EOF"
+  else
+    let b = @str.byteAt st.input st.offset
+    if b == 10 then "'\\n'"
+    else if b == 13 then "'\\r'"
+    else if b == 9 then "'\\t'"
+    else "'" ++ @str.fromByte b ++ "'"
+
+pub fn runParser : Parser a -> ParseState -> ParseReply a
+pub fn runParser p st =
+  let rFn = p.run
+  rFn st
+
+pub fn parseWithState : Parser a -> ParseState -> @result.Result (a, ParseState) ParseError
+pub fn parseWithState p st =
+  match runParser p st with
+    | ParseOk val next _ -> @result.Ok (val, next)
+    | ParseFail err _ -> @result.Err err
+
+pub fn parse : Parser a -> String -> @result.Result a ParseError
+pub fn parse p input =
+  match runParser p (stateFromString input) with
+    | ParseOk val _ _ -> @result.Ok val
+    | ParseFail err _ -> @result.Err err
+
+pub fn parseOrRaise : Parser a -> String -> a ! [ParseError]
+pub fn parseOrRaise p input =
+  orRaise (parse p input)
+
+pub fn parseAll : Parser a -> String -> @result.Result a ParseError
+pub fn parseAll p input =
+  match runParser p (stateFromString input) with
+    | ParseFail err _ -> @result.Err err
+    | ParseOk val next _ ->
+      if next.offset >= @str.len next.input then
+        @result.Ok val
+      else
+        let found = describeByteAt next
+        @result.Err (mkParseError UnconsumedInput next.offset next.line next.col (@array.fromList ["EOF"]) found ("unexpected trailing input: " ++ found))
+
+pub fn parseAllOrRaise : Parser a -> String -> a ! [ParseError]
+pub fn parseAllOrRaise p input =
+  orRaise (parseAll p input)
+
+pub fn pure : a -> Parser a
+pub fn pure val =
+  Parser { run = \st -> ParseOk val st false }
+
+pub fn fail : String -> Parser a
+pub fn fail msg =
+  Parser {
+    run = \st ->
+      let found = describeByteAt st
+      ParseFail (mkParseError CustomFailure st.offset st.line st.col (@array.empty ()) found msg) false
+  }
+
+pub fn lazy : (Unit -> Parser a) -> Parser a
+pub fn lazy thunk =
+  Parser {
+    run = \st ->
+      let p = thunk ()
+      runParser p st
+  }
+
+pub fn label : String -> Parser a -> Parser a
+pub fn label expectedName p =
+  Parser {
+    run = \st ->
+      match runParser p st with
+        | ParseOk val next consumed -> ParseOk val next consumed
+        | ParseFail err consumed ->
+          if consumed then
+            ParseFail err true
+          else
+            let info = toErrorInfo err
+            ParseFail (mkParseError ExpectedToken info.offset info.line info.col (@array.fromList [expectedName]) info.found ("expected " ++ expectedName)) false
+  }
+
+fn eofRun : ParseState -> ParseReply Unit
+fn eofRun st =
+  if st.offset >= @str.len st.input then
+    ParseOk () st false
+  else
+    let found = describeByteAt st
+    ParseFail (mkParseError ExpectedToken st.offset st.line st.col (@array.fromList ["EOF"]) found ("expected EOF, found " ++ found)) false
+
+pub fn eof : Unit -> Parser Unit
+pub fn eof () =
+  Parser { run = eofRun }
+
+fn anyCharRun : ParseState -> ParseReply Int
+fn anyCharRun st =
+  if st.offset >= @str.len st.input then
+    ParseFail (mkParseError UnexpectedEof st.offset st.line st.col (@array.fromList ["any byte"]) "EOF" "unexpected EOF") false
+  else
+    let b = @str.byteAt st.input st.offset
+    ParseOk b (advanceStateByte st b) true
+
+pub fn anyChar : Unit -> Parser Int
+pub fn anyChar () =
+  Parser { run = anyCharRun }
+
+fn satisfyRun : String -> (Int -> Bool) -> ParseState -> ParseReply Int
+fn satisfyRun desc pred st =
+  if st.offset >= @str.len st.input then
+    ParseFail (mkParseError UnexpectedEof st.offset st.line st.col (@array.fromList [desc]) "EOF" ("expected " ++ desc ++ ", found EOF")) false
+  else
+    let b = @str.byteAt st.input st.offset
+    if pred b then
+      ParseOk b (advanceStateByte st b) true
+    else
+      let found = describeByteAt st
+      ParseFail (mkParseError UnexpectedChar st.offset st.line st.col (@array.fromList [desc]) found ("expected " ++ desc ++ ", found " ++ found)) false
+
+pub fn satisfy : String -> (Int -> Bool) -> Parser Int
+pub fn satisfy desc pred =
+  Parser { run = \st -> satisfyRun desc pred st }
+
+pub fn char : Int -> Parser Int
+pub fn char target =
+  let desc = if target == 10 then "'\\n'" else "'" ++ @str.fromByte target ++ "'"
+  satisfy desc (\b -> b == target)
+
+fn matchTagLoop : String -> Int -> Int -> ParseState -> Bool -> ParseReply String
+fn matchTagLoop expected i n st consumed =
+  if i >= n then
+    ParseOk expected st consumed
+  else if st.offset >= @str.len st.input then
+    ParseFail (mkParseError UnexpectedEof st.offset st.line st.col (@array.fromList [expected]) "EOF" ("expected \"" ++ expected ++ "\", found EOF")) consumed
+  else
+    let want = @str.byteAt expected i
+    let got = @str.byteAt st.input st.offset
+    if got == want then
+      matchTagLoop expected (i + 1) n (advanceStateByte st got) true
+    else
+      let found = describeByteAt st
+      ParseFail (mkParseError ExpectedToken st.offset st.line st.col (@array.fromList ["\"" ++ expected ++ "\""]) found ("expected \"" ++ expected ++ "\", found " ++ found)) consumed
+
+-- Matches byte-by-byte and marks consumed = true after the first matched byte
+-- so partial-prefix backtracking requires explicit `attempt`.
+pub fn tag : String -> Parser String
+pub fn tag expected =
+  let n = @str.len expected
+  Parser {
+    run = \st ->
+      if n == 0 then
+        ParseOk "" st false
+      else
+        matchTagLoop expected 0 n st false
+  }
+
+fn takeWhileLoop : (Int -> Bool) -> ParseState -> MutableBuffer -> Bool -> (String, ParseState, Bool)
+fn takeWhileLoop pred st buf consumed =
+  if st.offset >= @str.len st.input then
+    (@mutableBuffer.toString buf, st, consumed)
+  else
+    let b = @str.byteAt st.input st.offset
+    if pred b then
+      let _ = @mutableBuffer.pushByte buf b
+      takeWhileLoop pred (advanceStateByte st b) buf true
+    else
+      (@mutableBuffer.toString buf, st, consumed)
+
+pub fn takeWhile : (Int -> Bool) -> Parser String
+pub fn takeWhile pred =
+  Parser {
+    run = \st ->
+      let (txt, next, consumed) = takeWhileLoop pred st (@mutableBuffer.new ()) false
+      ParseOk txt next consumed
+  }
+
+pub fn takeWhile1 : String -> (Int -> Bool) -> Parser String
+pub fn takeWhile1 desc pred =
+  Parser {
+    run = \st ->
+      let (txt, next, consumed) = takeWhileLoop pred st (@mutableBuffer.new ()) false
+      if consumed then
+        ParseOk txt next true
+      else
+        let found = describeByteAt st
+        let kind = if st.offset >= @str.len st.input then UnexpectedEof else ExpectedToken
+        ParseFail (mkParseError kind st.offset st.line st.col (@array.fromList [desc]) found ("expected " ++ desc)) false
+  }
+
+fn isSpaceByte : Int -> Bool
+fn isSpaceByte b = b == 32 || b == 9 || b == 10 || b == 13
+
+fn isDigitByte : Int -> Bool
+fn isDigitByte b = b >= 48 && b <= 57
+
+fn isIdentStartByte : Int -> Bool
+fn isIdentStartByte b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+fn isIdentContByte : Int -> Bool
+fn isIdentContByte b = isIdentStartByte b || isDigitByte b
+
+pub fn spaces : Unit -> Parser String
+pub fn spaces () =
+  takeWhile isSpaceByte
+
+pub fn spaces1 : Unit -> Parser String
+pub fn spaces1 () =
+  takeWhile1 "whitespace" isSpaceByte
+
+pub fn digit : Unit -> Parser Int
+pub fn digit () =
+  satisfy "digit" isDigitByte
+
+pub fn map : (a -> b) -> Parser a -> Parser b
+pub fn map f p =
+  Parser {
+    run = \st ->
+      match runParser p st with
+        | ParseOk val next consumed -> ParseOk (f val) next consumed
+        | ParseFail err consumed -> ParseFail err consumed
+  }
+
+pub fn flatMap : (a -> Parser b) -> Parser a -> Parser b
+pub fn flatMap f p =
+  Parser {
+    run = \st ->
+      match runParser p st with
+        | ParseFail err consumed -> ParseFail err consumed
+        | ParseOk val next c1 ->
+          match runParser (f val) next with
+            | ParseOk val2 next2 c2 -> ParseOk val2 next2 (c1 || c2)
+            | ParseFail err c2 -> ParseFail err (c1 || c2)
+  }
+
+pub fn seq : Parser a -> Parser b -> Parser (a, b)
+pub fn seq pa pb =
+  flatMap (\a -> map (\b -> (a, b)) pb) pa
+
+pub fn keepLeft : Parser a -> Parser b -> Parser a
+pub fn keepLeft pa pb =
+  flatMap (\a -> map (\_ -> a) pb) pa
+
+pub fn keepRight : Parser a -> Parser b -> Parser b
+pub fn keepRight pa pb =
+  flatMap (\_ -> pb) pa
+
+pub fn between : Parser open -> Parser close -> Parser a -> Parser a
+pub fn between open close inner =
+  keepRight open (keepLeft inner close)
+
+-- Rolls back consumed flag to false on failure so orElse/choice backtracks cleanly.
+pub fn attempt : Parser a -> Parser a
+pub fn attempt p =
+  Parser {
+    run = \st ->
+      match runParser p st with
+        | ParseOk val next consumed -> ParseOk val next consumed
+        | ParseFail err _ -> ParseFail err false
+  }
+
+fn mergeExpected : Array String -> Array String -> Array String
+fn mergeExpected a b =
+  @array.concat a b
+
+pub fn orElse : Parser a -> Parser a -> Parser a
+pub fn orElse p1 p2 =
+  Parser {
+    run = \st ->
+      match runParser p1 st with
+        | ParseOk val next consumed -> ParseOk val next consumed
+        | ParseFail err1 c1 ->
+          if c1 then
+            ParseFail err1 true
+          else
+            match runParser p2 st with
+              | ParseOk val2 next2 c2 -> ParseOk val2 next2 c2
+              | ParseFail err2 c2 ->
+                if c2 then
+                  ParseFail err2 true
+                else
+                  let i1 = toErrorInfo err1
+                  let i2 = toErrorInfo err2
+                  let merged = mergeExpected i1.expected i2.expected
+                  ParseFail (mkParseError i2.kind i2.offset i2.line i2.col merged i2.found i2.message) false
+  }
+
+fn choiceLoop : Array (Parser a) -> Int -> Int -> ParseState -> @option.Option ParseError -> ParseReply a
+fn choiceLoop ps i n st lastErr =
+  if i >= n then
+    match lastErr with
+      | @option.Some err -> ParseFail err false
+      | @option.None ->
+        let found = describeByteAt st
+        ParseFail (mkParseError CustomFailure st.offset st.line st.col (@array.empty ()) found "empty choice") false
+  else
+    let p = @array.get ps i
+    match runParser p st with
+      | ParseOk val next consumed -> ParseOk val next consumed
+      | ParseFail err consumed ->
+        if consumed then
+          ParseFail err true
+        else
+          let nextErr =
+            match lastErr with
+              | @option.None -> @option.Some err
+              | @option.Some prev ->
+                let ip = toErrorInfo prev
+                let ic = toErrorInfo err
+                let merged = mergeExpected ip.expected ic.expected
+                @option.Some (mkParseError ic.kind ic.offset ic.line ic.col merged ic.found ic.message)
+          choiceLoop ps (i + 1) n st nextErr
+
+pub fn choice : Array (Parser a) -> Parser a
+pub fn choice ps =
+  Parser {
+    run = \st -> choiceLoop ps 0 (@array.len ps) st @option.None
+  }
+
+pub fn optional : Parser a -> Parser (@option.Option a)
+pub fn optional p =
+  orElse (map (\v -> @option.Some v) p) (pure @option.None)
+
+fn manyLoop : Parser a -> ParseState -> MutableArray a -> Bool -> ParseReply (Array a)
+fn manyLoop p st out consumed =
+  match runParser p st with
+    | ParseFail err c ->
+      if c then
+        ParseFail err true
+      else
+        ParseOk (@mutableArray.toArray out) st consumed
+    | ParseOk val next c ->
+      -- Guard against infinite loop if inner parser succeeded without advancing offset.
+      if next.offset == st.offset then
+        ParseOk (@mutableArray.toArray out) st consumed
+      else
+        let _ = @mutableArray.push out val
+        manyLoop p next out (consumed || c)
+
+pub fn many : Parser a -> Parser (Array a)
+pub fn many p =
+  Parser {
+    run = \st -> manyLoop p st (@mutableArray.new ()) false
+  }
+
+pub fn many1 : Parser a -> Parser (Array a)
+pub fn many1 p =
+  flatMap (\first ->
+    map (\rest ->
+      let out = @mutableArray.withCapacity (1 + @array.len rest)
+      let _ = @mutableArray.push out first
+      let _ = copyRest rest 0 (@array.len rest) out
+      @mutableArray.toArray out
+    ) (many p)
+  ) p
+
+fn copyRest : Array a -> Int -> Int -> MutableArray a -> Unit
+fn copyRest src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    copyRest src (i + 1) n dst
+
+pub fn sepBy1 : Parser a -> Parser sep -> Parser (Array a)
+pub fn sepBy1 item sep =
+  flatMap (\first ->
+    map (\rest ->
+      let out = @mutableArray.withCapacity (1 + @array.len rest)
+      let _ = @mutableArray.push out first
+      let _ = copyRest rest 0 (@array.len rest) out
+      @mutableArray.toArray out
+    ) (many (keepRight sep item))
+  ) item
+
+pub fn sepBy : Parser a -> Parser sep -> Parser (Array a)
+pub fn sepBy item sep =
+  orElse (sepBy1 item sep) (pure (@array.empty ()))
+
+pub fn ident : Unit -> Parser String
+pub fn ident () =
+  flatMap (\first ->
+    map (\rest -> @str.fromByte first ++ rest) (takeWhile isIdentContByte)
+  ) (satisfy "identifier" isIdentStartByte)
+
+pub fn intLiteral : Unit -> Parser Int
+pub fn intLiteral () =
+  label "integer" (
+    flatMap (\signOpt ->
+      map (\digits ->
+        let mag = @str.parseInt digits
+        match signOpt with
+          | @option.Some _ -> 0 - mag
+          | @option.None -> mag
+      ) (takeWhile1 "digits" isDigitByte)
+    ) (optional (char 45))
+  )

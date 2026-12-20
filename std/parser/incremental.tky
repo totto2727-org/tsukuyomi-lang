@@ -1,0 +1,228 @@
+-- Incremental chunked parser state machine and @stream.Stream adapters.
+-- Guarantees chunk-split invariance: feeding the same input across arbitrary chunk
+-- boundaries yields the exact same emitted items and line:col error positions.
+
+pub(all) type IncStatus =
+  | IncNeedMore
+  | IncFinished
+  | IncFailed
+
+pub(all) record IncrementalParser a {
+  delim : Int,
+  parser : Parser a,
+  buffer : String,
+  totalOffset : Int,
+  line : Int,
+  col : Int,
+  status : IncStatus,
+  emitted : Int,
+  lastError : @option.Option ParseError
+}
+
+pub(all) record FeedOutput a {
+  next : IncrementalParser a,
+  items : Array a
+}
+
+pub fn incrementalNew : Int -> Parser a -> IncrementalParser a
+pub fn incrementalNew delim itemParser =
+  IncrementalParser {
+    delim = delim,
+    parser = itemParser,
+    buffer = "",
+    totalOffset = 0,
+    line = 1,
+    col = 1,
+    status = IncNeedMore,
+    emitted = 0,
+    lastError = @option.None
+  }
+
+fn findDelim : String -> Int -> Int -> Int -> Int
+fn findDelim s i n delim =
+  if i >= n then -1
+  else if @str.byteAt s i == delim then i
+  else findDelim s (i + 1) n delim
+
+fn advanceTextPos : String -> Int -> Int -> Int -> Int -> Int -> (Int, Int, Int)
+fn advanceTextPos s i n off ln cl =
+  if i >= n then (off, ln, cl)
+  else
+    let b = @str.byteAt s i
+    let (nextOff, nextLn, nextCl) = advancePos off ln cl b
+    advanceTextPos s (i + 1) n nextOff nextLn nextCl
+
+fn parseCompleteRecord : Parser a -> String -> Int -> Int -> Int -> @result.Result a ParseError
+fn parseCompleteRecord itemParser seg off ln cl =
+  let st = ParseState { input = seg, offset = 0, line = ln, col = cl }
+  match runParser itemParser st with
+    | ParseFail err _ ->
+      let info = toErrorInfo err
+      @result.Err (mkParseError info.kind (off + info.offset) info.line info.col info.expected info.found info.message)
+    | ParseOk val next _ ->
+      if next.offset >= @str.len seg then
+        @result.Ok val
+      else
+        let found = describeByteAt next
+        @result.Err (mkParseError UnconsumedInput (off + next.offset) next.line next.col (@array.fromList ["delimiter"]) found ("unexpected trailing input in record: " ++ found))
+
+fn drainDelimited :
+  IncrementalParser a -> String -> Int -> Int -> Int -> Int -> MutableArray a ->
+  @result.Result (FeedOutput a) ParseError
+fn drainDelimited inc buf off ln cl emittedAcc out =
+  let idx = findDelim buf 0 (@str.len buf) inc.delim
+  if idx < 0 then
+    let nextInc = IncrementalParser {
+      delim = inc.delim,
+      parser = inc.parser,
+      buffer = buf,
+      totalOffset = off,
+      line = ln,
+      col = cl,
+      status = IncNeedMore,
+      emitted = emittedAcc,
+      lastError = @option.None
+    }
+    @result.Ok (FeedOutput { next = nextInc, items = @mutableArray.toArray out })
+  else
+    let seg = @str.slice buf 0 idx
+    let (afterSegOff, afterSegLn, afterSegCl) = advanceTextPos seg 0 (@str.len seg) off ln cl
+    let (afterDelimOff, afterDelimLn, afterDelimCl) = advancePos afterSegOff afterSegLn afterSegCl inc.delim
+    let rest = @str.slice buf (idx + 1) (@str.len buf)
+    match parseCompleteRecord inc.parser seg off ln cl with
+      | @result.Err err -> @result.Err err
+      | @result.Ok item ->
+        let _ = @mutableArray.push out item
+        drainDelimited inc rest afterDelimOff afterDelimLn afterDelimCl (emittedAcc + 1) out
+
+pub fn incrementalFeed : IncrementalParser a -> String -> @result.Result (FeedOutput a) ParseError
+pub fn incrementalFeed inc chunk =
+  match inc.status with
+    | IncFinished ->
+      @result.Err (mkParseError CustomFailure inc.totalOffset inc.line inc.col (@array.empty ()) chunk "cannot feed finished incremental parser")
+    | IncFailed ->
+      @result.Err (mkParseError CustomFailure inc.totalOffset inc.line inc.col (@array.empty ()) chunk "cannot feed failed incremental parser")
+    | IncNeedMore ->
+      let combined = inc.buffer ++ chunk
+      drainDelimited inc combined inc.totalOffset inc.line inc.col inc.emitted (@mutableArray.new ())
+
+pub fn incrementalFeedOrRaise : IncrementalParser a -> String -> FeedOutput a ! [ParseError]
+pub fn incrementalFeedOrRaise inc chunk =
+  orRaise (incrementalFeed inc chunk)
+
+pub fn incrementalFinish : IncrementalParser a -> @result.Result (FeedOutput a) ParseError
+pub fn incrementalFinish inc =
+  match inc.status with
+    | IncFinished ->
+      @result.Ok (FeedOutput { next = inc, items = @array.empty () })
+    | IncFailed ->
+      match inc.lastError with
+        | @option.Some err -> @result.Err err
+        | @option.None ->
+          @result.Err (mkParseError CustomFailure inc.totalOffset inc.line inc.col (@array.empty ()) "" "incremental parser already failed")
+    | IncNeedMore ->
+      if @str.len inc.buffer == 0 then
+        let doneInc = IncrementalParser {
+          delim = inc.delim,
+          parser = inc.parser,
+          buffer = "",
+          totalOffset = inc.totalOffset,
+          line = inc.line,
+          col = inc.col,
+          status = IncFinished,
+          emitted = inc.emitted,
+          lastError = @option.None
+        }
+        @result.Ok (FeedOutput { next = doneInc, items = @array.empty () })
+      else
+        match parseCompleteRecord inc.parser inc.buffer inc.totalOffset inc.line inc.col with
+          | @result.Err err -> @result.Err err
+          | @result.Ok item ->
+            let (endOff, endLn, endCl) = advanceTextPos inc.buffer 0 (@str.len inc.buffer) inc.totalOffset inc.line inc.col
+            let doneInc = IncrementalParser {
+              delim = inc.delim,
+              parser = inc.parser,
+              buffer = "",
+              totalOffset = endOff,
+              line = endLn,
+              col = endCl,
+              status = IncFinished,
+              emitted = inc.emitted + 1,
+              lastError = @option.None
+            }
+            @result.Ok (FeedOutput { next = doneInc, items = @array.fromList [item] })
+
+pub fn incrementalFinishOrRaise : IncrementalParser a -> FeedOutput a ! [ParseError]
+pub fn incrementalFinishOrRaise inc =
+  orRaise (incrementalFinish inc)
+
+-- ---- @stream.Stream Adapters ----
+
+fn feedChunkArray : IncrementalParser a -> Array String -> Int -> Int -> MutableArray a -> @result.Result (IncrementalParser a) ParseError
+fn feedChunkArray inc chunks i n out =
+  if i >= n then
+    @result.Ok inc
+  else
+    let chunk = @array.get chunks i
+    match incrementalFeed inc chunk with
+      | @result.Err err -> @result.Err err
+      | @result.Ok fo ->
+        let _ = copyRest fo.items 0 (@array.len fo.items) out
+        feedChunkArray fo.next chunks (i + 1) n out
+
+fn streamDelimitedStep : IncrementalParser a -> @stream.StreamStep String ParseError -> @stream.StreamStep a ParseError
+fn streamDelimitedStep inc step =
+  match step with
+    | @stream.Fail err -> @stream.Fail err
+    | @stream.Done ->
+      match incrementalFinish inc with
+        | @result.Err err -> @stream.Fail err
+        | @result.Ok fo ->
+          if @array.len fo.items == 0 then
+            @stream.Done
+          else
+            @stream.Emit fo.items (\() -> @stream.Done)
+    | @stream.Emit chunks next ->
+      let out = @mutableArray.new ()
+      match feedChunkArray inc chunks 0 (@array.len chunks) out with
+        | @result.Err err -> @stream.Fail err
+        | @result.Ok nextInc ->
+          let items = @mutableArray.toArray out
+          if @array.len items == 0 then
+            streamDelimitedStep nextInc (next ())
+          else
+            @stream.Emit items (\() -> streamDelimitedStep nextInc (next ()))
+
+pub fn streamParseDelimited : Int -> Parser a -> @stream.Stream String ParseError r -> @stream.Stream a ParseError r
+pub fn streamParseDelimited delim itemParser s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> streamDelimitedStep (incrementalNew delim itemParser) (pull ()))
+
+pub fn streamParseLines : Parser a -> @stream.Stream String ParseError r -> @stream.Stream a ParseError r
+pub fn streamParseLines itemParser s =
+  streamParseDelimited 10 itemParser s
+
+fn collectStreamText : @stream.StreamStep String ParseError -> MutableBuffer -> @result.Result String ParseError
+fn collectStreamText step buf =
+  match step with
+    | @stream.Fail err -> @result.Err err
+    | @stream.Done -> @result.Ok (@mutableBuffer.toString buf)
+    | @stream.Emit chunks next ->
+      let _ = appendChunkStrings chunks 0 (@array.len chunks) buf
+      collectStreamText (next ()) buf
+
+fn appendChunkStrings : Array String -> Int -> Int -> MutableBuffer -> Unit
+fn appendChunkStrings chunks i n buf =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.get chunks i)
+    appendChunkStrings chunks (i + 1) n buf
+
+pub fn streamParseAll : Parser a -> @stream.Stream String ParseError r -> @result.Result a ParseError
+pub fn streamParseAll p s =
+  match s with
+    | @stream.Stream pull ->
+      match collectStreamText (pull ()) (@mutableBuffer.new ()) with
+        | @result.Err err -> @result.Err err
+        | @result.Ok text -> parseAll p text
