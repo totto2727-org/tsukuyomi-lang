@@ -7,11 +7,16 @@ fn moduleStem modName =
   let last = if n == 0 then modName else @list.get parts (n - 1)
   @pkg.sanitizeIdent last
 
-fn compileWorkspace : String -> @typ.CheckMode -> @mir.LowerMode -> (@typ.CheckedWorkspace, @mir.MirProgram) ! [IoError] with { Fs, Env }
-fn compileWorkspace dir checkMode lowerMode =
+fn compileWorkspaceWithMeta : String -> @typ.CheckMode -> @mir.LowerMode -> (@typ.CheckedWorkspace, @mir.MirProgram, @mir.MirOptMeta) ! [IoError] with { Fs, Env }
+fn compileWorkspaceWithMeta dir checkMode lowerMode =
   let graph = @pkg.discoverWorkspace dir
   let checked = @typ.checkWorkspaceWithMode graph checkMode
-  let mirProg = @mir.lowerWorkspaceWithMode checked lowerMode
+  let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lowerMode
+  (checked, mirProg, optMeta)
+
+fn compileWorkspace : String -> @typ.CheckMode -> @mir.LowerMode -> (@typ.CheckedWorkspace, @mir.MirProgram) ! [IoError] with { Fs, Env }
+fn compileWorkspace dir checkMode lowerMode =
+  let (checked, mirProg, _) = compileWorkspaceWithMeta dir checkMode lowerMode
   (checked, mirProg)
 
 fn hasMainFn : List @typ.CheckedPkg -> Int -> Int -> Bool
@@ -461,8 +466,8 @@ fn buildNativeWithGraph graph dir outBinOverride emitHeader enableAppKit enableA
       if emitHeader then @mir.ModeMainAndExports else @mir.ModeMain
     else
       @mir.ModeLibrary
-  let mirProg = @mir.lowerWorkspaceWithMode checked lmode
-  let cCode = @cgen.generateC mirProg
+  let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lmode
+  let cCode = @cgen.generateCWithMeta mirProg optMeta
   let buildDir = dir ++ "/_build"
   let cDir = buildDir ++ "/c"
   let _ = @fs.mkdirAll cDir
@@ -549,10 +554,10 @@ fn buildNativeWithGraph graph dir outBinOverride emitHeader enableAppKit enableA
       if @str.len mirProg.entryFn > 0 then
         let clangArgs = @mutableArray.new ()
         let _ = appendStrings [
-          "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+          "-std=c11", "-O3", "-mno-outline", "-Wall", "-Wextra", "-Wno-unused-parameter",
           "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
           "-I" ++ incDir
-        ] 0 9 clangArgs
+        ] 0 10 clangArgs
         let _ = if usesIbex then @mutableArray.push clangArgs ("-I" ++ ibexInc) else ()
         let _ = @mutableArray.push clangArgs cPath
         let _ = appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
@@ -579,33 +584,57 @@ fn buildNativeWithGraph graph dir outBinOverride emitHeader enableAppKit enableA
         if emitHeader then [cPath, hdrPath, staticLib] else [cPath]
     (binPath, outputs)
 
+fn resolveNativeBackend : String -> Bool -> Bool -> String ! [IoError]
+fn resolveNativeBackend raw emitHeader releaseMode =
+  let t = @str.trim raw
+  if @str.len t == 0 then
+    if emitHeader || releaseMode then "c" else "cranelift"
+  else if t == "cranelift" then "cranelift"
+  else if t == "c" || t == "c11" then "c"
+  else
+    raise (IoError { message = "unknown backend `" ++ t ++ "` (expected `cranelift`, `c`, or `c11`)" })
+
+fn copyCompatCraneliftBin : String -> String -> Unit ! [IoError] with { Proc }
+fn copyCompatCraneliftBin binPath compatPath =
+  let (crc, _, cerr) = @proc.capture "/bin/cp" ["-f", binPath, compatPath]
+  if crc != 0 then
+    raise (IoError { message = "failed copying cranelift compat binary (exit " ++ @int.toString crc ++ "): " ++ @str.trim cerr })
+  else ()
+
 fn buildCraneliftWithGraph : @pkg.WorkspaceGraph -> String -> String -> Bool -> Bool -> (@clgen.CraneliftBuildOutput, List String) ! [IoError] with { Fs, Env, Proc }
 fn buildCraneliftWithGraph graph dir outBinOverride enableAppKit enableAndroid =
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let hasMain = hasMainFn checked.packages 0 (@list.len checked.packages)
   let lmode = if hasMain then @mir.ModeMain else @mir.ModeLibrary
-  let mirProg = @mir.lowerWorkspaceWithMode checked lmode
+  let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lmode
   let buildDir = dir ++ "/_build"
   let _ = emitUiPlansIfAny checked buildDir
   let incDir = findRtIncDir dir
   let rtLib = findRtLibPath dir
   let repoRoot = findBridgesRoot dir incDir
   let stem = moduleStem mirProg.moduleName
+  let usesIbex = @list.len mirProg.tsForeignDecls > 0
+  let ibexDir = if usesIbex then findIbexDir dir else ""
+  let ibexLib = if usesIbex then ibexDir ++ "/target/release/libtky_ibex.a" else ""
   let usesSwift = @list.len mirProg.swiftForeignDecls > 0
   let usesKotlin = @list.len mirProg.kotlinForeignDecls > 0
+  let useCompatCopy = @str.len outBinOverride == 0
+  let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
   if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
-    let objPath = @clgen.emitCraneliftObject mirProg dir
-    let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem ++ "_cranelift"
+    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+    let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
     let cDir = buildDir ++ "/c"
     let _ = @fs.mkdirAll cDir
     let cObjVec = @mutableArray.new ()
     let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
     let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
     let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
-    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, [objPath, binPath])
+    let _ = if useCompatCopy then copyCompatCraneliftBin binPath compatPath else ()
+    let outputs = if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath]
+    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, outputs)
   else if usesKotlin then
-    let objPath = @clgen.emitCraneliftObject mirProg dir
-    let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem ++ "_cranelift"
+    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+    let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
     let extraObjs = @mutableArray.new ()
     let _ =
       if usesSwift then
@@ -614,10 +643,18 @@ fn buildCraneliftWithGraph graph dir outBinOverride enableAppKit enableAndroid =
       else ()
     let (dylibPath, jarPath, _) =
       buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true enableAndroid
-    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, [objPath, binPath, dylibPath, jarPath])
+    let _ = if useCompatCopy && @str.len mirProg.entryFn > 0 then copyCompatCraneliftBin binPath compatPath else ()
+    let outputs =
+      if useCompatCopy && @str.len mirProg.entryFn > 0 then [objPath, binPath, compatPath, dylibPath, jarPath]
+      else [objPath, binPath, dylibPath, jarPath]
+    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, outputs)
   else
-    let out = @clgen.buildCranelift mirProg dir outBinOverride incDir rtLib
-    let outputs = if @str.len mirProg.entryFn > 0 then [out.objectPath, out.binaryPath] else [out.objectPath]
+    let out = @clgen.buildCraneliftWithIbexAndMeta mirProg optMeta dir outBinOverride incDir rtLib ibexLib
+    let outputs =
+      if @str.len mirProg.entryFn > 0 then
+        if useCompatCopy then [out.objectPath, out.binaryPath, compatPath]
+        else [out.objectPath, out.binaryPath]
+      else [out.objectPath]
     (out, outputs)
 
 fn makeBuildStats : @cache.CachePlan -> Bool -> Bool -> Int -> @cache.BuildStats ! [IoError] with { Fs }
@@ -684,8 +721,22 @@ fn validateManifestTargetIfPresent dir targetName =
         if @str.startsWith msg "missing [app]" || @str.startsWith msg "no tky.app.json" then ()
         else raise (IoError { message = msg })
 
-fn runBuildWithCache : String -> String -> Bool -> Bool -> String -> String -> (String, String, @cache.BuildStats) ! [IoError] with { Fs, Env, Proc, Clock }
-fn runBuildWithCache targetName backend emitHeader noCache dir outBin =
+fn runWasmReleaseOpt : String -> Unit ! [IoError] with { Fs, Env, Proc }
+fn runWasmReleaseOpt wasmPath =
+  (
+    let _ = @wasm_release.optimizeWasmInPlace wasmPath
+    ()
+  )
+    |> catch
+      | @wasm_release.WasmOptMissingError { message, searched = _ } ->
+        raise (IoError { message = message })
+      | @wasm_release.WasmOptExecError { binary = _, exitCode, stderr, command = _ } ->
+        raise (IoError { message = "wasm-opt failed (exit " ++ @int.toString exitCode ++ "): " ++ stderr })
+      | @wasm_release.WasmReleaseInputError { message } ->
+        raise (IoError { message = message })
+
+fn runBuildWithCache : String -> String -> Bool -> Bool -> Bool -> String -> String -> (String, String, @cache.BuildStats) ! [IoError] with { Fs, Env, Proc, Clock }
+fn runBuildWithCache targetName backend emitHeader releaseMode noCache dir outBin =
   let t0 = @clock.nowMs ()
   let effTarget = validateTargetName targetName
   let _ = validateManifestTargetIfPresent dir effTarget
@@ -693,7 +744,7 @@ fn runBuildWithCache targetName backend emitHeader noCache dir outBin =
   let graph = @pkg.discoverWorkspace dir
   let stem = moduleStem graph.moduleName
   let cacheTarget = if isWasm then "wasm" else "native"
-  let effBackend = if isWasm then "wasm" else if backend == "cranelift" then "cranelift" else "c"
+  let effBackend = if isWasm then (if releaseMode then "wasm-release" else "wasm") else resolveNativeBackend backend emitHeader releaseMode
   let rtLib = if isWasm then "" else findRtLibPath dir
   let extraTool = if isWasm then "" else if effBackend == "cranelift" then findCraneliftEmitBin dir else "/usr/bin/clang"
   let compilerId = @cache.computeCompilerId dir "" rtLib extraTool cacheTarget
@@ -709,8 +760,12 @@ fn runBuildWithCache targetName backend emitHeader noCache dir outBin =
       (wasmPath, [wasmPath, mjsPath, dtsPath], wasmPath, mjsPath)
     else if effBackend == "cranelift" then
       let objPath = buildDir ++ "/cranelift/" ++ stem ++ ".o"
-      let binPath = if @str.len outBin > 0 then outBin else buildDir ++ "/" ++ stem ++ "_cranelift"
-      (binPath, [objPath, binPath], objPath, binPath)
+      if @str.len outBin > 0 then
+        (outBin, [objPath, outBin], objPath, outBin)
+      else
+        let binPath = buildDir ++ "/" ++ stem
+        let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
+        (binPath, [objPath, binPath, compatPath], objPath, binPath)
     else
       let cDir = buildDir ++ "/c"
       let binPath = if @str.len outBin > 0 then outBin else buildDir ++ "/" ++ stem
@@ -724,10 +779,11 @@ fn runBuildWithCache targetName backend emitHeader noCache dir outBin =
     (primaryDefault, secondaryDefault, stats)
   else if isWasm then
     let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
-    let mirProg = @mir.lowerWorkspaceWithMode checked @mir.ModeMainAndExports
+    let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMainAndExports
     let _ = rejectForeignForWasm mirProg effTarget
     let _ = emitUiPlansIfAny checked buildDir
-    let wasmPath = @wgen.emitWasmProjectWithWs mirProg checked buildDir
+    let wasmPath = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked buildDir
+    let _ = if releaseMode then runWasmReleaseOpt wasmPath else ()
     let wStem = moduleStem mirProg.moduleName
     let wasmDir = buildDir ++ "/wasm"
     let mjsPath = wasmDir ++ "/" ++ wStem ++ ".mjs"
@@ -785,10 +841,11 @@ fn runPackage rawTarget backend noCache dir outRootOverride =
       | @app_cli.TargetOk _ -> ()
       | @app_cli.TargetErr msg -> raise (IoError { message = msg })
   let outRoot = if @str.len outRootOverride > 0 then outRootOverride else dir ++ "/_build/packages"
-  let (primaryOut, secondaryOut, _) = runBuildWithCache resolved.canonicalName backend false noCache dir ""
+  let effBackend = resolveNativeBackend backend false false
+  let (primaryOut, secondaryOut, _) = runBuildWithCache resolved.canonicalName backend false false noCache dir ""
   let binBytes =
     if resolved.canonicalName == "macos" || resolved.canonicalName == "linux" || resolved.canonicalName == "tui" || resolved.canonicalName == "headless" then
-      let bPath = if backend == "cranelift" then secondaryOut else primaryOut
+      let bPath = if effBackend == "cranelift" then secondaryOut else primaryOut
       if @fs.exists bPath then @fs.readFile bPath else ""
     else ""
   let wasmBytes =
@@ -863,18 +920,18 @@ fn runDev targetName backend once intervalMs dir =
     let _ = @io.println ("dev: watching " ++ dir ++ " (interval " ++ @int.toString effMs ++ "ms)")
     devWatchLoop targetName backend dir effMs snap0
 
-fn runTests : String -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc }
-fn runTests rawTarget dir =
+fn runTests : String -> String -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc }
+fn runTests rawTarget rawBackend dir =
   let effTarget = validateTargetName rawTarget
   let _ = validateManifestTargetIfPresent dir effTarget
-  let (checked, mirProg) = compileWorkspace dir @typ.ModeTest @mir.ModeTest
+  let (checked, mirProg, optMeta) = compileWorkspaceWithMeta dir @typ.ModeTest @mir.ModeTest
   if isWasmTargetName effTarget then
     let _ = rejectForeignForWasm mirProg effTarget
     if @list.len checked.tests == 0 then
       @io.println ("No tests found in " ++ dir)
     else
       let buildDir = dir ++ "/_build"
-      let wasmPath = @wgen.emitWasmProjectWithWs mirProg checked buildDir
+      let wasmPath = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked buildDir
       let wStem = moduleStem mirProg.moduleName
       let mjsPath = buildDir ++ "/wasm/" ++ wStem ++ ".mjs"
       let nodeBin = findNodeBin ()
@@ -888,66 +945,129 @@ fn runTests rawTarget dir =
   else if @list.len checked.tests == 0 then
     @io.println ("No tests found in " ++ dir)
   else
-    let cCode = @cgen.generateC mirProg
+    let effBackend = resolveNativeBackend rawBackend false false
     let buildDir = dir ++ "/_build"
-    let cDir = buildDir ++ "/c"
-    let _ = @fs.mkdirAll cDir
-    let cPath = cDir ++ "/tky_test_runner.c"
-    let _ = @fs.writeFile cPath cCode
     let binPath = buildDir ++ "/tky_test_runner"
     let incDir = findRtIncDir dir
     let rtLib = findRtLibPath dir
     let repoRoot = findBridgesRoot dir incDir
+    let usesIbex = @list.len mirProg.tsForeignDecls > 0
+    let ibexDir = if usesIbex then findIbexDir dir else ""
+    let ibexLib = ibexDir ++ "/target/release/libtky_ibex.a"
     let usesSwift = @list.len mirProg.swiftForeignDecls > 0
     let usesKotlin = @list.len mirProg.kotlinForeignDecls > 0
-    if usesSwift && not usesKotlin then
-      let mainObj = cDir ++ "/tky_test_runner.o"
-      let rc = @proc.run "/usr/bin/clang" [
-        "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
-        "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-        "-I" ++ incDir, "-c", cPath, "-o", mainObj
-      ]
-      if rc != 0 then
-        raise (IoError { message = "clang failed compiling test runner object (exit " ++ @int.toString rc ++ ")" })
-      else
+    if effBackend == "cranelift" then
+      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir "tky_test_runner"
+      let cDir = buildDir ++ "/c"
+      let _ = @fs.mkdirAll cDir
+      if usesSwift && not usesKotlin then
         let cObjVec = @mutableArray.new ()
         let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
         let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" false
-        let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath false
+        let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath false
         let trc = @proc.run binPath []
         if trc != 0 then
           raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
         else ()
-    else if usesKotlin then
-      let extraObjs = @mutableArray.new ()
-      let _ =
-        if usesSwift then
-          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" false
-          appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
+      else if usesKotlin then
+        let extraObjs = @mutableArray.new ()
+        let _ =
+          if usesSwift then
+            let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" false
+            appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
+          else ()
+        let _ = buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true false
+        let trc = @proc.run binPath []
+        if trc != 0 then
+          raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
         else ()
-      let _ = buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false false
-      let trc = @proc.run binPath []
-      if trc != 0 then
-        raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
-      else ()
-    else
-      let clangArgs = @mutableArray.new ()
-      let _ = appendStrings [
-        "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
-        "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-        "-I" ++ incDir, cPath
-      ] 0 10 clangArgs
-      let _ = appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
-      let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
-      let _ = appendStrings [rtLib, "-lpthread", "-o", binPath] 0 4 clangArgs
-      let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
-      if rc != 0 then
-        raise (IoError { message = "clang failed compiling test runner (exit " ++ @int.toString rc ++ ")" })
       else
+        let cObjVec = @mutableArray.new ()
+        let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+        let clangArgs = @mutableArray.new ()
+        let _ = @mutableArray.push clangArgs objPath
+        let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
+        let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+        let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+        let _ = @mutableArray.push clangArgs rtLib
+        let _ = @mutableArray.push clangArgs "-lpthread"
+        let _ =
+          if usesIbex then
+            let _ = @mutableArray.push clangArgs "-lm"
+            @mutableArray.push clangArgs "-liconv"
+          else ()
+        let _ = appendStrings ["-o", binPath] 0 2 clangArgs
+        let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
+        if rc != 0 then
+          raise (IoError { message = "clang failed linking cranelift test runner (exit " ++ @int.toString rc ++ ")" })
+        else
+          let trc = @proc.run binPath []
+          if trc != 0 then
+            raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
+          else ()
+    else
+      let cCode = @cgen.generateCWithMeta mirProg optMeta
+      let cDir = buildDir ++ "/c"
+      let _ = @fs.mkdirAll cDir
+      let cPath = cDir ++ "/tky_test_runner.c"
+      let _ = @fs.writeFile cPath cCode
+      if usesSwift && not usesKotlin then
+        let mainObj = cDir ++ "/tky_test_runner.o"
+        let rc = @proc.run "/usr/bin/clang" [
+          "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+          "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
+          "-I" ++ incDir, "-c", cPath, "-o", mainObj
+        ]
+        if rc != 0 then
+          raise (IoError { message = "clang failed compiling test runner object (exit " ++ @int.toString rc ++ ")" })
+        else
+          let cObjVec = @mutableArray.new ()
+          let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" false
+          let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath false
+          let trc = @proc.run binPath []
+          if trc != 0 then
+            raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
+          else ()
+      else if usesKotlin then
+        let extraObjs = @mutableArray.new ()
+        let _ =
+          if usesSwift then
+            let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" false
+            appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
+          else ()
+        let _ = buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib "tky_test_runner" cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false false
         let trc = @proc.run binPath []
         if trc != 0 then
           raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
         else ()
+      else
+        let clangArgs = @mutableArray.new ()
+        let _ = appendStrings [
+          "-std=c11", "-O3", "-mno-outline", "-Wall", "-Wextra", "-Wno-unused-parameter",
+          "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
+          "-I" ++ incDir
+        ] 0 10 clangArgs
+        let _ = if usesIbex then @mutableArray.push clangArgs ("-I" ++ ibexDir ++ "/include") else ()
+        let _ = @mutableArray.push clangArgs cPath
+        let _ = appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
+        let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+        let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+        let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
+        let _ =
+          if usesIbex then
+            let _ = @mutableArray.push clangArgs "-lm"
+            @mutableArray.push clangArgs "-liconv"
+          else ()
+        let _ = appendStrings ["-o", binPath] 0 2 clangArgs
+        let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
+        if rc != 0 then
+          raise (IoError { message = "clang failed compiling test runner (exit " ++ @int.toString rc ++ ")" })
+        else
+          let trc = @proc.run binPath []
+          if trc != 0 then
+            raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
+          else ()
 
 fn runProve : String -> Unit ! [IoError] with { Io, Fs, Env, Proc }
 fn runProve dir =
@@ -961,79 +1081,83 @@ fn runProve dir =
     raise (IoError { message = "proof failed in " ++ dir })
 
 fn parseCommonFlags :
-  List String -> Int -> Int -> String -> String -> Bool -> Bool -> Bool -> Bool -> Int -> String -> String ->
-  (String, String, Bool, Bool, Bool, Bool, Int, String, String)
-fn parseCommonFlags args i n target backend emitHeader noCache buildStats once intervalMs dir outPath =
+  List String -> Int -> Int -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool -> Int -> String -> String ->
+  (String, String, Bool, Bool, Bool, Bool, Bool, Int, String, String)
+fn parseCommonFlags args i n target backend emitHeader releaseMode noCache buildStats once intervalMs dir outPath =
   if i >= n then
     let finalDir = if @str.len dir == 0 then "." else dir
-    (target, backend, emitHeader, noCache, buildStats, once, intervalMs, finalDir, outPath)
+    (target, backend, emitHeader, releaseMode, noCache, buildStats, once, intervalMs, finalDir, outPath)
   else
     let a = @list.get args i
     if a == "--target" && i + 1 < n then
-      parseCommonFlags args (i + 2) n (@list.get args (i + 1)) backend emitHeader noCache buildStats once intervalMs dir outPath
+      parseCommonFlags args (i + 2) n (@list.get args (i + 1)) backend emitHeader releaseMode noCache buildStats once intervalMs dir outPath
     else if @str.startsWith a "--target=" then
-      parseCommonFlags args (i + 1) n (@str.slice a 9 (@str.len a)) backend emitHeader noCache buildStats once intervalMs dir outPath
+      parseCommonFlags args (i + 1) n (@str.slice a 9 (@str.len a)) backend emitHeader releaseMode noCache buildStats once intervalMs dir outPath
     else if a == "--backend" && i + 1 < n then
-      parseCommonFlags args (i + 2) n target (@list.get args (i + 1)) emitHeader noCache buildStats once intervalMs dir outPath
+      parseCommonFlags args (i + 2) n target (@list.get args (i + 1)) emitHeader releaseMode noCache buildStats once intervalMs dir outPath
     else if @str.startsWith a "--backend=" then
-      parseCommonFlags args (i + 1) n target (@str.slice a 10 (@str.len a)) emitHeader noCache buildStats once intervalMs dir outPath
+      parseCommonFlags args (i + 1) n target (@str.slice a 10 (@str.len a)) emitHeader releaseMode noCache buildStats once intervalMs dir outPath
     else if a == "--emit-header" then
-      parseCommonFlags args (i + 1) n target backend true noCache buildStats once intervalMs dir outPath
+      parseCommonFlags args (i + 1) n target backend true releaseMode noCache buildStats once intervalMs dir outPath
+    else if a == "--release" then
+      parseCommonFlags args (i + 1) n target backend emitHeader true noCache buildStats once intervalMs dir outPath
     else if a == "--no-cache" then
-      parseCommonFlags args (i + 1) n target backend emitHeader true buildStats once intervalMs dir outPath
+      parseCommonFlags args (i + 1) n target backend emitHeader releaseMode true buildStats once intervalMs dir outPath
     else if a == "--build-stats" then
-      parseCommonFlags args (i + 1) n target backend emitHeader noCache true once intervalMs dir outPath
+      parseCommonFlags args (i + 1) n target backend emitHeader releaseMode noCache true once intervalMs dir outPath
     else if a == "--once" then
-      parseCommonFlags args (i + 1) n target backend emitHeader noCache buildStats true intervalMs dir outPath
+      parseCommonFlags args (i + 1) n target backend emitHeader releaseMode noCache buildStats true intervalMs dir outPath
     else if a == "--interval-ms" && i + 1 < n then
-      parseCommonFlags args (i + 2) n target backend emitHeader noCache buildStats once (@str.parseInt (@list.get args (i + 1))) dir outPath
+      parseCommonFlags args (i + 2) n target backend emitHeader releaseMode noCache buildStats once (@str.parseInt (@list.get args (i + 1))) dir outPath
     else if @str.startsWith a "--interval-ms=" then
-      parseCommonFlags args (i + 1) n target backend emitHeader noCache buildStats once (@str.parseInt (@str.slice a 14 (@str.len a))) dir outPath
+      parseCommonFlags args (i + 1) n target backend emitHeader releaseMode noCache buildStats once (@str.parseInt (@str.slice a 14 (@str.len a))) dir outPath
     else if a == "-o" && i + 1 < n then
-      parseCommonFlags args (i + 2) n target backend emitHeader noCache buildStats once intervalMs dir (@list.get args (i + 1))
+      parseCommonFlags args (i + 2) n target backend emitHeader releaseMode noCache buildStats once intervalMs dir (@list.get args (i + 1))
     else
-      parseCommonFlags args (i + 1) n target backend emitHeader noCache buildStats once intervalMs a outPath
+      parseCommonFlags args (i + 1) n target backend emitHeader releaseMode noCache buildStats once intervalMs a outPath
 
-fn parseRunFlags : List String -> Int -> Int -> String -> String -> Bool -> Bool -> String -> MutableArray String -> (String, String, Bool, Bool, String, List String)
-fn parseRunFlags args i n target backend noCache buildStats dir passArgs =
+fn parseRunFlags : List String -> Int -> Int -> String -> String -> Bool -> Bool -> Bool -> String -> MutableArray String -> (String, String, Bool, Bool, Bool, String, List String)
+fn parseRunFlags args i n target backend releaseMode noCache buildStats dir passArgs =
   if i >= n then
     let finalDir = if @str.len dir == 0 then "." else dir
-    (target, backend, noCache, buildStats, finalDir, @mutableArray.toList passArgs)
+    (target, backend, releaseMode, noCache, buildStats, finalDir, @mutableArray.toList passArgs)
   else
     let a = @list.get args i
     if a == "--" then (
       let _ = appendStrings args (i + 1) n passArgs
       let finalDir = if @str.len dir == 0 then "." else dir
-      (target, backend, noCache, buildStats, finalDir, @mutableArray.toList passArgs)
+      (target, backend, releaseMode, noCache, buildStats, finalDir, @mutableArray.toList passArgs)
     ) else if a == "--target" && i + 1 < n then
-      parseRunFlags args (i + 2) n (@list.get args (i + 1)) backend noCache buildStats dir passArgs
+      parseRunFlags args (i + 2) n (@list.get args (i + 1)) backend releaseMode noCache buildStats dir passArgs
     else if @str.startsWith a "--target=" then
-      parseRunFlags args (i + 1) n (@str.slice a 9 (@str.len a)) backend noCache buildStats dir passArgs
+      parseRunFlags args (i + 1) n (@str.slice a 9 (@str.len a)) backend releaseMode noCache buildStats dir passArgs
     else if a == "--backend" && i + 1 < n then
-      parseRunFlags args (i + 2) n target (@list.get args (i + 1)) noCache buildStats dir passArgs
+      parseRunFlags args (i + 2) n target (@list.get args (i + 1)) releaseMode noCache buildStats dir passArgs
     else if @str.startsWith a "--backend=" then
-      parseRunFlags args (i + 1) n target (@str.slice a 10 (@str.len a)) noCache buildStats dir passArgs
+      parseRunFlags args (i + 1) n target (@str.slice a 10 (@str.len a)) releaseMode noCache buildStats dir passArgs
+    else if a == "--release" then
+      parseRunFlags args (i + 1) n target backend true noCache buildStats dir passArgs
     else if a == "--no-cache" then
-      parseRunFlags args (i + 1) n target backend true buildStats dir passArgs
+      parseRunFlags args (i + 1) n target backend releaseMode true buildStats dir passArgs
     else if a == "--build-stats" then
-      parseRunFlags args (i + 1) n target backend noCache true dir passArgs
+      parseRunFlags args (i + 1) n target backend releaseMode noCache true dir passArgs
     else if @str.len dir == 0 then
-      parseRunFlags args (i + 1) n target backend noCache buildStats a passArgs
+      parseRunFlags args (i + 1) n target backend releaseMode noCache buildStats a passArgs
     else (
       let _ = @mutableArray.push passArgs a
-      parseRunFlags args (i + 1) n target backend noCache buildStats dir passArgs
+      parseRunFlags args (i + 1) n target backend releaseMode noCache buildStats dir passArgs
     )
 
 fn runCli : List String -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock }
 fn runCli args =
   let n = @list.len args
   if n == 0 then
-    @io.println "Usage: tky <check|prove|build|package|run|dev|test|lsp|emit-c> [--target native|wasm|web|macos|linux|ios|android|tui|headless] [--backend c|cranelift] [--emit-header] [--no-cache] [--build-stats] [--once] [dir] [-o <out>]"
+    @io.println "Usage: tky <check|prove|build|package|run|dev|test|lsp|emit-c> [--target native|wasm|web|macos|linux|ios|android|tui|headless] [--backend cranelift|c|c11] [--release] [--emit-header] [--no-cache] [--build-stats] [--once] [dir] [-o <out>]"
   else
     let sub = @list.get args 0
     match sub with
       | "check" ->
-        let (targetName, _, _, _, _, _, _, dir, _) = parseCommonFlags args 1 n "native" "c" false false false false 250 "" ""
+        let (targetName, _, _, _, _, _, _, _, dir, _) = parseCommonFlags args 1 n "native" "" false false false false false 250 "" ""
         let effTarget = validateTargetName targetName
         let _ = validateManifestTargetIfPresent dir effTarget
         let (_, mirProg) = compileWorkspace dir @typ.ModeNormal @mir.ModeMain
@@ -1048,39 +1172,41 @@ fn runCli args =
         else
           let dir = @list.get args 1
           let outPath = @list.get args 2
-          let (_, mirProg) = compileWorkspace dir @typ.ModeNormal @mir.ModeMain
-          let cCode = @cgen.generateC mirProg
+          let (_, mirProg, optMeta) = compileWorkspaceWithMeta dir @typ.ModeNormal @mir.ModeMain
+          let cCode = @cgen.generateCWithMeta mirProg optMeta
           let _ = @fs.writeFile outPath cCode
           @io.println ("Emitted C11: " ++ outPath)
       | "build" ->
-        let (targetName, backend, emitHeader, noCache, buildStats, _, _, dir, outBin) =
-          parseCommonFlags args 1 n "native" "c" false false false false 250 "" ""
+        let (targetName, backend, emitHeader, releaseMode, noCache, buildStats, _, _, dir, outBin) =
+          parseCommonFlags args 1 n "native" "" false false false false false 250 "" ""
         let effTarget = validateTargetName targetName
         let isWasm = isWasmTargetName effTarget
-        let (primaryOut, secondaryOut, stats) = runBuildWithCache effTarget backend emitHeader noCache dir outBin
+        let effBackend = if isWasm then "wasm" else resolveNativeBackend backend emitHeader releaseMode
+        let (primaryOut, secondaryOut, stats) = runBuildWithCache effTarget backend emitHeader releaseMode noCache dir outBin
         if buildStats then
           @io.println (@cache.formatBuildStatsJson stats)
         else if isWasm then
           @io.println ("Built Wasm: " ++ primaryOut)
-        else if backend == "cranelift" then (
+        else if effBackend == "cranelift" then (
           let _ = @io.println ("Built Cranelift object: " ++ primaryOut)
           @io.println ("Built: " ++ secondaryOut)
         ) else
           @io.println ("Built native: " ++ primaryOut)
       | "package" ->
-        let (targetName, backend, _, noCache, _, _, _, dir, outRoot) =
-          parseCommonFlags args 1 n "headless" "c" false false false false 250 "" ""
+        let (targetName, backend, _, _, noCache, _, _, _, dir, outRoot) =
+          parseCommonFlags args 1 n "headless" "" false false false false false 250 "" ""
         let _ = runPackage targetName backend noCache dir outRoot
         ()
       | "dev" ->
-        let (targetName, backend, _, _, _, once, intervalMs, dir, _) =
-          parseCommonFlags args 1 n "headless" "c" false false false false 250 "" ""
+        let (targetName, backend, _, _, _, _, once, intervalMs, dir, _) =
+          parseCommonFlags args 1 n "headless" "" false false false false false 250 "" ""
         runDev targetName backend once intervalMs dir
       | "run" ->
-        let (targetName, backend, noCache, buildStats, dir, passArgs) = parseRunFlags args 1 n "native" "c" false false "" (@mutableArray.new ())
+        let (targetName, backend, releaseMode, noCache, buildStats, dir, passArgs) = parseRunFlags args 1 n "native" "" false false false "" (@mutableArray.new ())
         let effTarget = validateTargetName targetName
         let isWasm = isWasmTargetName effTarget
-        let (primaryOut, secondaryOut, stats) = runBuildWithCache effTarget backend false noCache dir ""
+        let effBackend = if isWasm then "wasm" else resolveNativeBackend backend false releaseMode
+        let (primaryOut, secondaryOut, stats) = runBuildWithCache effTarget backend false releaseMode noCache dir ""
         let _ = if buildStats then @io.eprintln (@cache.formatBuildStatsJson stats) else ()
         if isWasm then (
           let nodeBin = findNodeBin ()
@@ -1092,7 +1218,7 @@ fn runCli args =
           if rc != 0 then
             raise (IoError { message = "wasm run failed with exit code " ++ @int.toString rc })
           else ()
-        ) else if backend == "cranelift" then (
+        ) else if effBackend == "cranelift" then (
           let rc = @proc.run secondaryOut passArgs
           if rc != 0 then
             raise (IoError { message = "program exited with code " ++ @int.toString rc })
@@ -1104,8 +1230,8 @@ fn runCli args =
           else ()
         )
       | "test" ->
-        let (targetName, _, _, _, _, _, _, dir, _) = parseCommonFlags args 1 n "native" "c" false false false false 250 "" ""
-        runTests targetName dir
+        let (targetName, backend, _, _, _, _, _, _, dir, _) = parseCommonFlags args 1 n "native" "" false false false false false 250 "" ""
+        runTests targetName backend dir
       | "lsp" ->
         @lsp.runLspStdio ()
       | _ ->

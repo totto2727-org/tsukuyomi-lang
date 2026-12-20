@@ -163,6 +163,56 @@ pub struct MirWireExport {
     pub param_count: usize,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireValTy {
+    #[default]
+    Val,
+    Int,
+    Bool,
+    Unit,
+    Obj,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MirWireTsCapOpDesc {
+    pub name: String,
+    pub op_idx: u32,
+    #[serde(default)]
+    pub param_tys: Vec<WireForeignTy>,
+    pub ret_ty: WireForeignTy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum MirWireTsCapKind {
+    User,
+    Clock,
+    Io,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MirWireTsCapDesc {
+    pub name: String,
+    pub kind: MirWireTsCapKind,
+    #[serde(default)]
+    pub cap_slot: u32,
+    #[serde(default)]
+    pub ops: Vec<MirWireTsCapOpDesc>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MirWireTsForeignDecl {
+    pub id: usize,
+    pub filename: String,
+    pub ts_source: String,
+    pub export_name: String,
+    #[serde(default)]
+    pub params: Vec<WireForeignTy>,
+    pub ret: WireForeignTy,
+    #[serde(default)]
+    pub allowed_caps: Vec<MirWireTsCapDesc>,
+    pub ts_eval_error_tag: u32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MirWireProgram {
     #[serde(default)]
@@ -173,6 +223,8 @@ pub struct MirWireProgram {
     pub closures: Vec<MirWireClosureFn>,
     #[serde(default)]
     pub foreign_decls: Vec<MirWireForeignDecl>,
+    #[serde(default)]
+    pub ts_foreign_decls: Vec<MirWireTsForeignDecl>,
     #[serde(default)]
     pub exports: Vec<MirWireExport>,
     #[serde(default)]
@@ -190,6 +242,14 @@ pub struct MirWireFn {
     #[serde(default)]
     pub body: Vec<WireStmt>,
     pub ret_local: LocalId,
+    #[serde(default)]
+    pub is_fast: bool,
+    #[serde(default)]
+    pub param_tys: Vec<WireValTy>,
+    #[serde(default)]
+    pub ret_ty: WireValTy,
+    #[serde(default)]
+    pub local_tys: Vec<WireValTy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -333,6 +393,12 @@ pub enum WireStmt {
         lhs: LocalId,
         rhs: LocalId,
     },
+    BinarySafe {
+        dst: LocalId,
+        binop: WireBinOp,
+        lhs: LocalId,
+        rhs: LocalId,
+    },
     MakeBox {
         dst: LocalId,
         kind: WireBoxKind,
@@ -377,6 +443,14 @@ pub enum WireStmt {
         env_var: Option<String>,
     },
     CallBuiltin {
+        dst: LocalId,
+        builtin: WireBuiltinOp,
+        #[serde(default)]
+        args: Vec<LocalId>,
+        #[serde(default)]
+        env_var: Option<String>,
+    },
+    CallBuiltinUnchecked {
         dst: LocalId,
         builtin: WireBuiltinOp,
         #[serde(default)]

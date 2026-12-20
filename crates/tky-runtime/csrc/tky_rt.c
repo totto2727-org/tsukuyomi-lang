@@ -28,40 +28,246 @@ extern char** environ;
 #endif
 
 /* ============================================================================
- * 1. Thread-Safe Perceus Reference Counting & Global Allocation Tracking
+ * 1. Fiber-Local / Thread-Safe Perceus RC, Per-Worker Free-Lists & Live Delta
  * ========================================================================== */
 
 static _Atomic int64_t g_live_allocs = 0;
 static _Atomic int64_t g_cow_reuses = 0;
 
+#define TKY_POOL_CLASSES 7 /* 0 = heap, 1..6 = small object size classes */
+#define TKY_POOL_MAX_PER_CLASS 512U
+
+static const size_t k_pool_class_sizes[TKY_POOL_CLASSES] = {
+    0, 48, 64, 80, 96, 128, 192
+};
+
+typedef struct TkyFreeNode {
+    struct TkyFreeNode* next;
+} TkyFreeNode;
+
+typedef struct TkyTlsState {
+    _Atomic int64_t live_delta;
+    void* freelists[TKY_POOL_CLASSES];
+    uint32_t freelist_counts[TKY_POOL_CLASSES];
+    struct TkyTlsState* prev;
+    struct TkyTlsState* next;
+    bool registered;
+} TkyTlsState;
+
+static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
+static TkyTlsState* g_tls_head = NULL;
+static pthread_key_t g_tls_key;
+static pthread_once_t g_tls_key_once = PTHREAD_ONCE_INIT;
+static _Thread_local TkyTlsState* tl_state = NULL;
+
+static void tky_tls_drain_freelists(TkyTlsState* tls) {
+    for (int c = 1; c < TKY_POOL_CLASSES; c++) {
+        TkyFreeNode* node = (TkyFreeNode*)tls->freelists[c];
+        while (node) {
+            TkyFreeNode* next = node->next;
+            free(node);
+            node = next;
+        }
+        tls->freelists[c] = NULL;
+        tls->freelist_counts[c] = 0;
+    }
+}
+
+static void tky_tls_flush_and_unregister(TkyTlsState* tls) {
+    if (!tls) return;
+    tky_tls_drain_freelists(tls);
+    pthread_mutex_lock(&g_tls_mu);
+    int64_t delta = atomic_exchange_explicit(&tls->live_delta, 0, memory_order_acq_rel);
+    if (delta != 0) {
+        atomic_fetch_add_explicit(&g_live_allocs, delta, memory_order_acq_rel);
+    }
+    if (tls->registered) {
+        if (tls->prev) tls->prev->next = tls->next;
+        else g_tls_head = tls->next;
+        if (tls->next) tls->next->prev = tls->prev;
+        tls->prev = NULL;
+        tls->next = NULL;
+        tls->registered = false;
+    }
+    pthread_mutex_unlock(&g_tls_mu);
+}
+
+static void tky_tls_destroy(void* ptr) {
+    TkyTlsState* tls = (TkyTlsState*)ptr;
+    tl_state = NULL;
+    tky_tls_flush_and_unregister(tls);
+    free(tls);
+}
+
+static void init_tls_key(void) {
+    pthread_key_create(&g_tls_key, tky_tls_destroy);
+}
+
+static __attribute__((noinline)) TkyTlsState* tky_tls_init_slow(void) {
+    pthread_once(&g_tls_key_once, init_tls_key);
+    TkyTlsState* tls = (TkyTlsState*)pthread_getspecific(g_tls_key);
+    if (tls != NULL) {
+        tl_state = tls;
+        return tls;
+    }
+    tls = (TkyTlsState*)calloc(1, sizeof(TkyTlsState));
+    if (!tls) {
+        fprintf(stderr, "tky_rt: out of memory allocating TLS state\n");
+        abort();
+    }
+    atomic_init(&tls->live_delta, 0);
+    pthread_mutex_lock(&g_tls_mu);
+    tls->next = g_tls_head;
+    if (g_tls_head) g_tls_head->prev = tls;
+    g_tls_head = tls;
+    tls->registered = true;
+    pthread_mutex_unlock(&g_tls_mu);
+    pthread_setspecific(g_tls_key, tls);
+    tl_state = tls;
+    return tls;
+}
+
+static inline TkyTlsState* tky_tls_get(void) {
+    TkyTlsState* tls = tl_state;
+    if (__builtin_expect(tls != NULL, 1)) {
+        return tls;
+    }
+    return tky_tls_init_slow();
+}
+
+static void tky_tls_cleanup_current_thread(void) {
+    TkyTlsState* tls = tl_state;
+    if (!tls) return;
+    tl_state = NULL;
+    pthread_once(&g_tls_key_once, init_tls_key);
+    pthread_setspecific(g_tls_key, NULL);
+    tky_tls_flush_and_unregister(tls);
+    free(tls);
+}
+
+static inline void tky_tls_add_live(int64_t delta) {
+    TkyTlsState* tls = tky_tls_get();
+    int64_t cur = atomic_load_explicit(&tls->live_delta, memory_order_relaxed);
+    atomic_store_explicit(&tls->live_delta, cur + delta, memory_order_relaxed);
+}
+
+static inline uint8_t tky_size_to_pool_class(size_t total_bytes) {
+    if (total_bytes <= 48) return 1;
+    if (total_bytes <= 64) return 2;
+    if (total_bytes <= 80) return 3;
+    if (total_bytes <= 96) return 4;
+    if (total_bytes <= 128) return 5;
+    if (total_bytes <= 192) return 6;
+    return 0;
+}
+
 int64_t tky_live_allocations(void) {
-    return atomic_load_explicit(&g_live_allocs, memory_order_acquire);
+    pthread_mutex_lock(&g_tls_mu);
+    int64_t total = atomic_load_explicit(&g_live_allocs, memory_order_acquire);
+    for (TkyTlsState* s = g_tls_head; s != NULL; s = s->next) {
+        total += atomic_load_explicit(&s->live_delta, memory_order_acquire);
+    }
+    pthread_mutex_unlock(&g_tls_mu);
+    return total;
 }
 
 int64_t tky_cow_reuses(void) {
-    return atomic_load_explicit(&g_cow_reuses, memory_order_acquire);
+    return atomic_load_explicit(&g_cow_reuses, memory_order_relaxed);
 }
 
-static void* tky_alloc_obj(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*)) {
-    TkyObjHeader* obj = (TkyObjHeader*)calloc(1, size);
-    if (!obj) {
-        fprintf(stderr, "tky_rt: out of memory allocating %zu bytes\n", size);
-        abort();
+static void* tky_alloc_obj_inner(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*), bool zero_body) {
+    size_t total = sizeof(TkyObjMeta) + size;
+    uint8_t pc = tky_size_to_pool_class(total);
+    TkyTlsState* tls = tky_tls_get();
+    void* base = NULL;
+    if (pc > 0 && tls->freelists[pc] != NULL) {
+        TkyFreeNode* node = (TkyFreeNode*)tls->freelists[pc];
+        tls->freelists[pc] = node->next;
+        tls->freelist_counts[pc] -= 1U;
+        base = node;
+        if (zero_body && size > sizeof(TkyObjHeader)) {
+            memset((uint8_t*)base + sizeof(TkyObjMeta) + sizeof(TkyObjHeader), 0, size - sizeof(TkyObjHeader));
+        }
+    } else {
+        size_t alloc_sz = (pc > 0) ? k_pool_class_sizes[pc] : total;
+        base = zero_body ? calloc(1, alloc_sz) : malloc(alloc_sz);
+        if (!base) {
+            fprintf(stderr, "tky_rt: out of memory allocating %zu bytes\n", alloc_sz);
+            abort();
+        }
     }
-    atomic_init(&obj->rc, 1);
+    TkyObjMeta* meta = (TkyObjMeta*)base;
+    meta->shared = 0U;
+    meta->pool_class = pc;
+    meta->base_offset = (uint16_t)sizeof(TkyObjMeta);
+    meta->_meta_pad = 0U;
+    meta->_meta_pad2 = 0U;
+
+    TkyObjHeader* obj = (TkyObjHeader*)((uint8_t*)base + sizeof(TkyObjMeta));
+    obj->rc_local = 1U;
     obj->kind = kind;
     obj->tag = tag;
     obj->drop_fn = drop_fn;
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+
+    int64_t cur = atomic_load_explicit(&tls->live_delta, memory_order_relaxed);
+    atomic_store_explicit(&tls->live_delta, cur + 1, memory_order_relaxed);
     return obj;
+}
+
+static void* tky_alloc_obj(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*)) {
+    return tky_alloc_obj_inner(size, kind, tag, drop_fn, true);
+}
+
+static void* tky_alloc_obj_uninit(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*)) {
+    return tky_alloc_obj_inner(size, kind, tag, drop_fn, false);
 }
 
 void tky_obj_drop_slow(TkyObjHeader* obj) {
     if (obj->drop_fn) {
         obj->drop_fn(obj);
     }
-    free(obj);
-    atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+    TkyObjMeta* meta = tky_obj_meta(obj);
+    uint8_t pc = meta->pool_class;
+    uint16_t base_off = meta->base_offset;
+    if (base_off == 0U) {
+        base_off = (uint16_t)sizeof(TkyObjMeta);
+    }
+    void* base = (uint8_t*)obj - base_off;
+    TkyTlsState* tls = tky_tls_get();
+    int64_t cur = atomic_load_explicit(&tls->live_delta, memory_order_relaxed);
+    atomic_store_explicit(&tls->live_delta, cur - 1, memory_order_relaxed);
+    if (pc > 0U && pc < TKY_POOL_CLASSES && tls->freelist_counts[pc] < TKY_POOL_MAX_PER_CLASS) {
+        TkyFreeNode* node = (TkyFreeNode*)base;
+        node->next = (TkyFreeNode*)tls->freelists[pc];
+        tls->freelists[pc] = node;
+        tls->freelist_counts[pc] += 1U;
+    } else {
+        free(base);
+    }
+}
+
+void tky_rt_retain_obj_shared(TkyObjHeader* obj) {
+    if (obj != NULL) {
+        atomic_fetch_add_explicit(&obj->rc, 1U, memory_order_relaxed);
+    }
+}
+
+void tky_rt_release_obj_shared(TkyObjHeader* obj) {
+    if (obj != NULL) {
+        if (atomic_fetch_sub_explicit(&obj->rc, 1U, memory_order_acq_rel) == 1U) {
+            tky_obj_drop_slow(obj);
+        }
+    }
+}
+
+_Noreturn void tky_bounds_trap(const char* kind, int64_t idx, int64_t len) {
+    fprintf(stderr, "tky_rt: %s index out of bounds (idx=%" PRId64 ", len=%" PRId64 ")\n", kind, idx, len);
+    abort();
+}
+
+_Noreturn void tky_div_zero_trap(void) {
+    fprintf(stderr, "tky_rt: integer division or modulo overflow/by zero\n");
+    abort();
 }
 
 /* Non-inline FFI entrypoints forwarding directly to the inline Perceus/safepoint primitives */
@@ -82,7 +288,7 @@ typedef struct {
 } TkyString;
 
 TkyVal tky_str_new(const char* data, size_t len) {
-    TkyString* s = (TkyString*)tky_alloc_obj(sizeof(TkyString) + len + 1, TKY_OBJ_STRING, 0, NULL);
+    TkyString* s = (TkyString*)tky_alloc_obj_uninit(sizeof(TkyString) + len + 1, TKY_OBJ_STRING, 0, NULL);
     s->len = len;
     if (len > 0 && data) {
         memcpy(s->data, data, len);
@@ -247,14 +453,7 @@ TkyVal tky_str_split(TkyVal s, TkyVal sep) {
     return list;
 }
 
-/* Buf (growable byte & string builder) */
-typedef struct {
-    TkyObjHeader hdr;
-    size_t len;
-    size_t cap;
-    uint8_t* data;
-} TkyBuf;
-
+/* Buf (growable byte & string builder) — struct defined in tky_rt.h */
 static void tky_buf_drop(TkyObjHeader* obj) {
     TkyBuf* b = (TkyBuf*)obj;
     free(b->data);
@@ -286,14 +485,7 @@ static void tky_buf_reserve(TkyBuf* b, size_t extra) {
     b->cap = ncap;
 }
 
-/* Vec (growable dynamic array with Perceus RC) */
-typedef struct {
-    TkyObjHeader hdr;
-    size_t len;
-    size_t cap;
-    TkyVal* data;
-} TkyVec;
-
+/* Vec (growable dynamic array with Perceus RC) — struct defined in tky_rt.h */
 static void tky_vec_drop(TkyObjHeader* obj) {
     TkyVec* v = (TkyVec*)obj;
     for (size_t i = 0; i < v->len; i++) {
@@ -705,13 +897,7 @@ TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
-/* Uniform Box for Record, ADT, Tuple, Error, List */
-typedef struct {
-    TkyObjHeader hdr;
-    uint32_t len;
-    TkyVal fields[];
-} TkyBox;
-
+/* Uniform Box for Record, ADT, Tuple, Error, List — struct defined in tky_rt.h */
 static void tky_box_drop(TkyObjHeader* obj) {
     TkyBox* b = (TkyBox*)obj;
     for (uint32_t i = 0; i < b->len; i++) {
@@ -719,13 +905,17 @@ static void tky_box_drop(TkyObjHeader* obj) {
     }
 }
 
-TkyVal tky_box_new(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields) {
-    TkyBox* b = (TkyBox*)tky_alloc_obj(sizeof(TkyBox) + sizeof(TkyVal) * nfields, kind, tag, tky_box_drop);
+TkyObjHeader* tky_box_new_obj(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields) {
+    TkyBox* b = (TkyBox*)tky_alloc_obj_uninit(sizeof(TkyBox) + sizeof(TkyVal) * nfields, kind, tag, tky_box_drop);
     b->len = nfields;
     for (uint32_t i = 0; i < nfields; i++) {
         b->fields[i] = tky_retain(fields[i]);
     }
-    return tky_obj(&b->hdr);
+    return &b->hdr;
+}
+
+TkyVal tky_box_new(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields) {
+    return tky_obj(tky_box_new_obj(kind, tag, nfields, fields));
 }
 
 uint32_t tky_box_tag(TkyVal v) {
@@ -902,7 +1092,7 @@ static void tky_closure_drop(TkyObjHeader* obj) {
 }
 
 TkyVal tky_closure_new(TkyClosureFn fn, uint32_t ncaptures, const TkyVal* captures) {
-    TkyClosure* c = (TkyClosure*)tky_alloc_obj(
+    TkyClosure* c = (TkyClosure*)tky_alloc_obj_uninit(
         sizeof(TkyClosure) + sizeof(TkyVal) * ncaptures,
         TKY_OBJ_CLOSURE,
         0,
@@ -1164,55 +1354,51 @@ TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx)
     return tky_box_get(env->caps[cap_slot], op_idx);
 }
 
-/* Slab (IBSL v1: 64-byte aligned header + 8-byte aligned payload) */
-TkyVal tky_slab_from_list(TkyVal list) {
-    uint32_t n = tky_box_len(list);
-    size_t total = sizeof(TkySlab) + sizeof(int64_t) * n;
-    void* mem = NULL;
-    if (posix_memalign(&mem, 64, total) != 0 || !mem) {
+/* Slab (IBSL v1: 64-byte aligned header + 8-byte aligned payload, 64-byte pre-header for TkyObjMeta) */
+static TkySlab* tky_slab_alloc_raw(uint64_t len, uint64_t elem_size, size_t payload_bytes) {
+    size_t total = 64U + sizeof(TkySlab) + payload_bytes;
+    void* raw = NULL;
+    if (posix_memalign(&raw, 64, total) != 0 || !raw) {
         fprintf(stderr, "tky_rt: failed to allocate 64-byte aligned IBSL Slab\n");
         abort();
     }
-    memset(mem, 0, total);
-    TkySlab* slab = (TkySlab*)mem;
-    atomic_init(&slab->hdr.rc, 1);
-    slab->hdr.kind = TKY_OBJ_SLAB;
-    slab->hdr.tag = 0;
-    slab->hdr.drop_fn = NULL;
-    memcpy(slab->magic, "IBSL", 4);
-    slab->version = 1;
-    slab->len = n;
-    slab->elem_size = sizeof(int64_t);
-    for (uint32_t i = 0; i < n; i++) {
-        TkyVal elem = tky_box_get(list, i);
-        slab->data[i] = elem.i64;
-        tky_release(elem);
-    }
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
-    return tky_obj(&slab->hdr);
-}
+    memset(raw, 0, total);
+    TkyObjMeta* meta = (TkyObjMeta*)((uint8_t*)raw + 64U - sizeof(TkyObjMeta));
+    meta->shared = 0U;
+    meta->pool_class = 0U;
+    meta->base_offset = 64U;
+    meta->_meta_pad = 0U;
+    meta->_meta_pad2 = 0U;
 
-TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len) {
-    size_t total = sizeof(TkySlab) + sizeof(int64_t) * (size_t)len;
-    void* mem = NULL;
-    if (posix_memalign(&mem, 64, total) != 0 || !mem) {
-        fprintf(stderr, "tky_rt: failed to allocate 64-byte aligned IBSL Slab\n");
-        abort();
-    }
-    memset(mem, 0, total);
-    TkySlab* slab = (TkySlab*)mem;
-    atomic_init(&slab->hdr.rc, 1);
+    TkySlab* slab = (TkySlab*)((uint8_t*)raw + 64U);
+    slab->hdr.rc_local = 1U;
     slab->hdr.kind = TKY_OBJ_SLAB;
     slab->hdr.tag = 0;
     slab->hdr.drop_fn = NULL;
     memcpy(slab->magic, "IBSL", 4);
     slab->version = 1;
     slab->len = len;
-    slab->elem_size = sizeof(int64_t);
+    slab->elem_size = elem_size;
+    tky_tls_add_live(1);
+    return slab;
+}
+
+TkyVal tky_slab_from_list(TkyVal list) {
+    uint32_t n = tky_box_len(list);
+    TkySlab* slab = tky_slab_alloc_raw(n, sizeof(int64_t), sizeof(int64_t) * n);
+    for (uint32_t i = 0; i < n; i++) {
+        TkyVal elem = tky_box_get(list, i);
+        slab->data[i] = elem.i64;
+        tky_release(elem);
+    }
+    return tky_obj(&slab->hdr);
+}
+
+TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len) {
+    TkySlab* slab = tky_slab_alloc_raw(len, sizeof(int64_t), sizeof(int64_t) * (size_t)len);
     if (data != NULL && len > 0) {
         memcpy(slab->data, data, sizeof(int64_t) * (size_t)len);
     }
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
     return tky_obj(&slab->hdr);
 }
 
@@ -1609,13 +1795,16 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
     f->stack_total_size = total_size;
     f->is_main = is_main;
     f->main_fn = main_fn;
+    tky_promote_shared_val(thunk);
     f->thunk = tky_retain(thunk);
     if (env) {
         for (int i = 0; i < TKY_MAX_CAPS; i++) {
+            tky_promote_shared_val(env->caps[i]);
             f->env.caps[i] = tky_retain(env->caps[i]);
         }
     }
     f->ctx.reductions = TKY_REDUCTION_BUDGET;
+    f->ctx.fuel = TKY_FUEL_BUDGET;
     atomic_init(&f->ctx.cancelled, 0);
     atomic_init(&f->ctx.cancel_mask_depth, 0);
     f->ctx.fiber = f;
@@ -1704,6 +1893,9 @@ void tky_fiber_entry(TkyFiber* f) {
         f->zip_group = NULL;
     }
 
+    if (!f->is_main) {
+        tky_promote_shared_val(f->outcome.value);
+    }
     fiber_yield_to_sched(f, PARK_DONE);
     /* Never returns */
     abort();
@@ -1735,6 +1927,7 @@ static void* worker_thread_main(void* arg) {
         w->current = f;
         f->ctx.worker_id = w->id;
         f->ctx.reductions = TKY_REDUCTION_BUDGET;
+        f->ctx.fuel = TKY_FUEL_BUDGET;
         f->park_kind = PARK_NONE;
 
 #ifdef TKY_TSAN_ENABLED
@@ -1801,10 +1994,29 @@ static void* worker_thread_main(void* arg) {
                 break;
         }
     }
+    tky_tls_cleanup_current_thread();
     return NULL;
 }
 
 /* ---- Fiber Primitives ---- */
+
+TkyStatus tky_safepoint_slow(TkyFiberCtx* ctx) {
+    if (tky_ctx_is_cancelled(ctx)) {
+        ctx->fuel = -1;
+        return TKY_DONE_CANCELLED;
+    }
+    if (ctx->fiber == NULL) {
+        ctx->fuel = TKY_FUEL_BUDGET;
+        return TKY_DONE_OK;
+    }
+    ctx->fuel = TKY_FUEL_BUDGET;
+    TkyStatus st = tky_yield_from_safepoint(ctx);
+    if (st != TKY_DONE_OK) {
+        ctx->fuel = -1;
+        return st;
+    }
+    return st;
+}
 
 TkyStatus tky_yield_from_safepoint(TkyFiberCtx* ctx) {
     TkyFiber* f = (TkyFiber*)ctx->fiber;
@@ -2446,6 +2658,7 @@ static void deferred_park_commit(TkyFiber* f, void* arg) {
 }
 
 bool tky_deferred_succeed(TkyVal dv, TkyVal v) {
+    tky_promote_shared_val(v);
     TkyDeferred* d = (TkyDeferred*)dv.obj;
     pthread_mutex_lock(&d->mu);
     if (d->completed) {
@@ -2594,6 +2807,7 @@ static void queue_take_park_commit(TkyFiber* f, void* arg) {
 }
 
 TkyStatus tky_queue_offer(TkyFiberCtx* ctx, TkyVal qv, TkyVal v) {
+    tky_promote_shared_val(v);
     TkyQueue* q = (TkyQueue*)qv.obj;
     TkyFiber* self = (TkyFiber*)ctx->fiber;
     for (;;) {
@@ -3478,6 +3692,9 @@ TkyVal tky_array_push(TkyVal arr, TkyVal val) {
     }
     TkyVec* v = (TkyVec*)arr.obj;
     if (tky_is_unique(arr)) {
+        if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
+            tky_promote_shared_val(val);
+        }
         atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
         if (v->len == v->cap) {
             size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
@@ -3499,6 +3716,9 @@ TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val) {
     TkyVec* v = (TkyVec*)arr.obj;
     if (idx < 0 || (size_t)idx >= v->len) return tky_retain(arr);
     if (tky_is_unique(arr)) {
+        if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
+            tky_promote_shared_val(val);
+        }
         atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
         TkyVal nv = tky_retain(val);
         tky_release(v->data[(size_t)idx]);
@@ -3536,6 +3756,9 @@ TkyVal tky_array_concat(TkyVal a, TkyVal b) {
     if (la == 0 && vb) return tky_retain(b);
     if (lb == 0 && va) return tky_retain(a);
     if (va && tky_is_unique(a) && a.obj != b.obj) {
+        if (__builtin_expect(tky_obj_meta(&va->hdr)->shared != 0U, 0) && vb) {
+            for (size_t i = 0; i < lb; i++) tky_promote_shared_val(vb->data[i]);
+        }
         atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
         if (la + lb > va->cap) {
             size_t ncap = va->cap == 0 ? 8 : va->cap;
@@ -3879,6 +4102,10 @@ TkyVal tky_imap_set(TkyVal map, TkyVal key, TkyVal val) {
         return tky_obj(&nm->hdr);
     }
     if (tky_is_unique(map)) {
+        if (__builtin_expect(tky_obj_meta(map.obj)->shared != 0U, 0)) {
+            tky_promote_shared_val(key);
+            tky_promote_shared_val(val);
+        }
         atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
         tky_ht_set_inplace((TkyMap*)map.obj, key, val);
         return tky_retain(map);
@@ -3960,6 +4187,9 @@ TkyVal tky_set_add(TkyVal set, TkyVal elem) {
         return tky_obj(&ns->hdr);
     }
     if (tky_is_unique(set)) {
+        if (__builtin_expect(tky_obj_meta(set.obj)->shared != 0U, 0)) {
+            tky_promote_shared_val(elem);
+        }
         atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
         tky_ht_set_inplace((TkyMap*)set.obj, elem, tky_unit());
         return tky_retain(set);
@@ -3992,6 +4222,11 @@ TkyVal tky_set_union(TkyVal a, TkyVal b) {
     if (!mb || mb->len == 0) return tky_retain(a);
     TkyMap* dst = NULL;
     if (tky_is_unique(a) && a.obj != b.obj) {
+        if (__builtin_expect(tky_obj_meta(&ma->hdr)->shared != 0U, 0)) {
+            for (size_t i = 0; i < mb->cap; i++) {
+                if (mb->slots[i].state == 1) tky_promote_shared_val(mb->slots[i].key);
+            }
+        }
         atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
         dst = ma;
         for (size_t i = 0; i < mb->cap; i++) {
@@ -4070,20 +4305,29 @@ void tky_mut_array_set(TkyVal arr, int64_t idx, TkyVal val) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
     TkyVec* v = (TkyVec*)arr.obj;
     if (idx < 0 || (size_t)idx >= v->len) return;
+    if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
+        tky_promote_shared_val(val);
+    }
     TkyVal nv = tky_retain(val);
     tky_release(v->data[(size_t)idx]);
     v->data[(size_t)idx] = nv;
 }
 
-void tky_mut_array_push(TkyVal arr, TkyVal val) {
-    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
-    TkyVec* v = (TkyVec*)arr.obj;
+void tky_mut_array_push_slow(TkyVec* v, TkyVal val) {
+    if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
+        tky_promote_shared_val(val);
+    }
     if (v->len == v->cap) {
         size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
         v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
         v->cap = ncap;
     }
     v->data[v->len++] = tky_retain(val);
+}
+
+void tky_mut_array_push(TkyVal arr, TkyVal val) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
+    tky_mut_array_push_slow((TkyVec*)arr.obj, val);
 }
 
 TkyVal tky_mut_array_pop(TkyVal arr) {
@@ -4169,6 +4413,10 @@ TkyVal tky_mut_map_get_or(TkyVal map, TkyVal key, TkyVal def_val) {
 
 void tky_mut_map_set(TkyVal map, TkyVal key, TkyVal val) {
     if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MUT_MAP) return;
+    if (__builtin_expect(tky_obj_meta(map.obj)->shared != 0U, 0)) {
+        tky_promote_shared_val(key);
+        tky_promote_shared_val(val);
+    }
     tky_ht_set_inplace((TkyMap*)map.obj, key, val);
 }
 
@@ -4220,6 +4468,9 @@ bool tky_mut_set_has(TkyVal set, TkyVal elem) {
 
 void tky_mut_set_add(TkyVal set, TkyVal elem) {
     if (set.tag != TKY_TAG_OBJ || !set.obj || set.obj->kind != TKY_OBJ_MUT_SET) return;
+    if (__builtin_expect(tky_obj_meta(set.obj)->shared != 0U, 0)) {
+        tky_promote_shared_val(elem);
+    }
     tky_ht_set_inplace((TkyMap*)set.obj, elem, tky_unit());
 }
 
@@ -4278,11 +4529,14 @@ int64_t tky_mut_buf_byte_at(TkyVal buf, int64_t idx) {
     return (int64_t)b->data[(size_t)idx];
 }
 
-void tky_mut_buf_push_byte(TkyVal buf, int64_t byte) {
-    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
-    TkyBuf* b = (TkyBuf*)buf.obj;
+void tky_mut_buf_push_byte_slow(TkyBuf* b, int64_t byte) {
     tky_buf_reserve(b, 1);
     b->data[b->len++] = (uint8_t)(byte & 0xFF);
+}
+
+void tky_mut_buf_push_byte(TkyVal buf, int64_t byte) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    tky_mut_buf_push_byte_slow((TkyBuf*)buf.obj, byte);
 }
 
 void tky_mut_buf_push_str(TkyVal buf, TkyVal s) {
@@ -4452,37 +4706,13 @@ bool tky_mut_buf_is_aligned64(TkyVal buf) {
 
 TkyVal tky_slab_alloc_bytes(int64_t byte_len) {
     uint64_t n = byte_len > 0 ? (uint64_t)byte_len : 0;
-    size_t total = sizeof(TkySlab) + (size_t)n;
-    void* mem = tky_alloc_aligned64(total);
-    memset(mem, 0, total);
-    TkySlab* slab = (TkySlab*)mem;
-    atomic_init(&slab->hdr.rc, 1);
-    slab->hdr.kind = TKY_OBJ_SLAB;
-    slab->hdr.tag = 0;
-    slab->hdr.drop_fn = NULL;
-    memcpy(slab->magic, "IBSL", 4);
-    slab->version = 1;
-    slab->len = n;
-    slab->elem_size = 1;
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+    TkySlab* slab = tky_slab_alloc_raw(n, 1, (size_t)n);
     return tky_obj(&slab->hdr);
 }
 
 TkyVal tky_slab_alloc_i64(int64_t len) {
     uint64_t n = len > 0 ? (uint64_t)len : 0;
-    size_t total = sizeof(TkySlab) + sizeof(int64_t) * (size_t)n;
-    void* mem = tky_alloc_aligned64(total);
-    memset(mem, 0, total);
-    TkySlab* slab = (TkySlab*)mem;
-    atomic_init(&slab->hdr.rc, 1);
-    slab->hdr.kind = TKY_OBJ_SLAB;
-    slab->hdr.tag = 0;
-    slab->hdr.drop_fn = NULL;
-    memcpy(slab->magic, "IBSL", 4);
-    slab->version = 1;
-    slab->len = n;
-    slab->elem_size = sizeof(int64_t);
-    atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+    TkySlab* slab = tky_slab_alloc_raw(n, sizeof(int64_t), sizeof(int64_t) * (size_t)n);
     return tky_obj(&slab->hdr);
 }
 
@@ -4573,6 +4803,95 @@ uint8_t tky_cl_mut_buf_is_aligned64(const TkyVal* buf) {
 
 TkyStatus tky_cl_simd_bounds_error(TkyOutcome* out, int64_t byte_offset, int64_t access_bytes, int64_t buf_bytes) {
     return tky_simd_bounds_error(out, byte_offset, access_bytes, buf_bytes);
+}
+
+void tky_promote_shared_val(TkyVal v) {
+    if (v.tag == TKY_TAG_OBJ && v.obj != NULL) {
+        tky_promote_shared_obj(v.obj);
+    }
+}
+
+void tky_promote_shared_obj(TkyObjHeader* obj) {
+    if (!obj) return;
+    TkyObjMeta* meta = tky_obj_meta(obj);
+    if (__builtin_expect(meta->shared != 0U, 1)) {
+        return;
+    }
+    uint64_t cur_rc = obj->rc_local;
+    meta->shared = 1U;
+    atomic_store_explicit(&obj->rc, cur_rc, memory_order_relaxed);
+
+    switch (obj->kind) {
+        case TKY_OBJ_RECORD:
+        case TKY_OBJ_ADT:
+        case TKY_OBJ_TUPLE:
+        case TKY_OBJ_LIST:
+        case TKY_OBJ_ERROR: {
+            TkyBox* b = (TkyBox*)obj;
+            for (uint32_t i = 0; i < b->len; i++) {
+                tky_promote_shared_val(b->fields[i]);
+            }
+            break;
+        }
+        case TKY_OBJ_CLOSURE: {
+            TkyClosure* c = (TkyClosure*)obj;
+            for (uint32_t i = 0; i < c->ncaptures; i++) {
+                tky_promote_shared_val(c->captures[i]);
+            }
+            break;
+        }
+        case TKY_OBJ_LAYER: {
+            TkyLayer* l = (TkyLayer*)obj;
+            for (uint32_t i = 0; i < l->count; i++) {
+                tky_promote_shared_val(l->entries[i].vtable);
+                tky_promote_shared_val(l->entries[i].build_fn);
+                tky_promote_shared_val(l->entries[i].release_fn);
+                tky_promote_shared_val(l->entries[i].make_fn);
+            }
+            break;
+        }
+        case TKY_OBJ_ARRAY:
+        case TKY_OBJ_MUT_ARRAY: {
+            TkyVec* v = (TkyVec*)obj;
+            for (size_t i = 0; i < v->len; i++) {
+                tky_promote_shared_val(v->data[i]);
+            }
+            break;
+        }
+        case TKY_OBJ_IMAP:
+        case TKY_OBJ_SET:
+        case TKY_OBJ_MUT_MAP:
+        case TKY_OBJ_MUT_SET: {
+            TkyMap* m = (TkyMap*)obj;
+            for (size_t i = 0; i < m->cap; i++) {
+                if (m->slots[i].state == 1) {
+                    tky_promote_shared_val(m->slots[i].key);
+                    tky_promote_shared_val(m->slots[i].val);
+                }
+            }
+            break;
+        }
+        case TKY_OBJ_DEFERRED: {
+            TkyDeferred* d = (TkyDeferred*)obj;
+            pthread_mutex_lock(&d->mu);
+            if (d->completed) {
+                tky_promote_shared_val(d->value);
+            }
+            pthread_mutex_unlock(&d->mu);
+            break;
+        }
+        case TKY_OBJ_QUEUE: {
+            TkyQueue* q = (TkyQueue*)obj;
+            pthread_mutex_lock(&q->mu);
+            for (size_t i = 0; i < q->len; i++) {
+                tky_promote_shared_val(q->items[(q->head + i) % q->buf_cap]);
+            }
+            pthread_mutex_unlock(&q->mu);
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 int tky_cl_main(int argc, char** argv, TkyMainFn entry) {

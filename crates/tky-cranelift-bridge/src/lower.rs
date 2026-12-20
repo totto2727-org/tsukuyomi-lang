@@ -1,9 +1,14 @@
+use crate::fast_lower::{
+    compile_fast_fn_and_wrapper, emit_bounds_check, emit_check_fuel_cancel, emit_checked_div_mod,
+    emit_inline_safepoint_fuel, val_ret_cranelift, val_ty_cranelift,
+};
 use crate::obj_emit::NativeObjectEmitter;
 use crate::wire::{
     LocalId, MirWireClosureFn as MirClosureFn, MirWireFn as MirFn, MirWireProgram as MirProgram,
-    WireBinOp as BinOp, WireBoxKind as BoxKind, WireBuiltinOp as BuiltinOp, WireForeignArg,
-    WireForeignTy as ForeignTy, WirePatCond as MirPatCond, WirePlace as MirPlace,
-    WireStmt as MirStmt, WireUnOp as UnOp,
+    MirWireTsCapKind, MirWireTsForeignDecl, WireBinOp as BinOp, WireBoxKind as BoxKind,
+    WireBuiltinOp as BuiltinOp, WireForeignArg, WireForeignTy as ForeignTy,
+    WirePatCond as MirPatCond, WirePlace as MirPlace, WireStmt as MirStmt, WireUnOp as UnOp,
+    WireValTy as ValTy,
 };
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -29,17 +34,39 @@ pub(crate) const TKY_TAG_INT: i64 = 1;
 pub(crate) const TKY_TAG_BOOL: i64 = 2;
 pub(crate) const TKY_TAG_OBJ: i64 = 3;
 
-const TKY_DONE_OK: i64 = 0;
+pub(crate) const TKY_DONE_OK: i64 = 0;
 const TKY_DONE_ERR: i64 = 1;
+pub(crate) const TKY_DONE_CANCELLED: i64 = 2;
+
+#[derive(Debug, Clone)]
+pub(crate) struct FastFnSig {
+    pub(crate) fast_sym: String,
+    pub(crate) param_tys: Vec<ValTy>,
+    pub(crate) ret_ty: ValTy,
+    pub(crate) local_tys: Vec<ValTy>,
+}
+
+fn foreign_ty_code(ft: ForeignTy) -> u32 {
+    match ft {
+        ForeignTy::Int => 0,
+        ForeignTy::Bool => 1,
+        ForeignTy::String => 2,
+        ForeignTy::Unit => 3,
+        ForeignTy::SlabInt => 4,
+        ForeignTy::Val => 5,
+    }
+}
 
 pub struct ProgramCompiler<'a> {
     isa: &'a OwnedTargetIsa,
     call_conv: CallConv,
-    ptr_ty: Type,
+    pub(crate) ptr_ty: Type,
     pub(crate) arch: target_lexicon::Architecture,
     obj: &'a mut NativeObjectEmitter,
     user_symbols: BTreeMap<(u32, u32), String>,
     fn_indices: BTreeMap<String, (u32, u32)>,
+    ts_foreign_decls: Vec<MirWireTsForeignDecl>,
+    fast_fns: BTreeMap<String, FastFnSig>,
     next_internal_id: u32,
     next_extern_id: u32,
 }
@@ -57,9 +84,94 @@ impl<'a> ProgramCompiler<'a> {
             obj,
             user_symbols: BTreeMap::new(),
             fn_indices: BTreeMap::new(),
+            ts_foreign_decls: Vec::new(),
+            fast_fns: BTreeMap::new(),
             next_internal_id: 0,
             next_extern_id: 0,
         }
+    }
+
+    pub(crate) fn fast_sig(&self, sym: &str) -> Option<&FastFnSig> {
+        self.fast_fns.get(sym)
+    }
+
+    pub(crate) fn isa_frontend_config(&self) -> cranelift_codegen::isa::TargetFrontendConfig {
+        self.isa.frontend_config()
+    }
+
+    pub(crate) fn import_extern_func(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        name: &str,
+        params: &[Type],
+        ret: Option<Type>,
+    ) -> FuncRef {
+        let (ns, idx) = self.register_extern_fn(name);
+        let sig = self.make_sig(params, ret);
+        let sig_ref = builder.import_signature(sig);
+        let user_ref = builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(ns, idx));
+        builder.import_function(ExtFuncData {
+            name: ExternalName::User(user_ref),
+            signature: sig_ref,
+            colocated: false,
+            patchable: false,
+        })
+    }
+
+    pub(crate) fn import_internal_func(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        name: &str,
+        params: &[Type],
+        ret: Option<Type>,
+    ) -> FuncRef {
+        let (ns, idx) = self.register_internal_fn(name);
+        let sig = self.make_sig(params, ret);
+        let sig_ref = builder.import_signature(sig);
+        let user_ref = builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(ns, idx));
+        builder.import_function(ExtFuncData {
+            name: ExternalName::User(user_ref),
+            signature: sig_ref,
+            colocated: true,
+            patchable: false,
+        })
+    }
+
+    pub(crate) fn intern_str_lit_ptr(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        s: &str,
+    ) -> Value {
+        let (ns, idx) = self.intern_string_symbol(s);
+        let user_ref = builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(ns, idx));
+        let gv = builder.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::User(user_ref),
+            offset: 0.into(),
+            colocated: true,
+            tls: false,
+        });
+        let p = self.ptr_ty;
+        builder.ins().symbol_value(p, gv)
+    }
+
+    pub(crate) fn emit_compiled_func(
+        &mut self,
+        symbol: &str,
+        ctx: &mut Context,
+        ctrl_plane: &mut ControlPlane,
+    ) -> Result<(), String> {
+        let user_named = snapshot_user_named(&ctx.func);
+        let compiled = ctx
+            .compile(self.isa.as_ref(), ctrl_plane)
+            .map_err(|e| format!("Cranelift compile error in `{}`: {:?}", symbol, e))?;
+        self.obj
+            .define_function(symbol, &user_named, compiled, &self.user_symbols, self.isa)
     }
 
     fn register_internal_fn(&mut self, name: &str) -> (u32, u32) {
@@ -94,11 +206,31 @@ impl<'a> ProgramCompiler<'a> {
     }
 
     pub fn compile_program(&mut self, program: &MirProgram) -> Result<(), String> {
+        self.ts_foreign_decls = program.ts_foreign_decls.clone();
+        self.fast_fns.clear();
         for c in &program.closures {
             self.register_internal_fn(&c.symbol);
         }
         for f in &program.functions {
             self.register_internal_fn(&f.symbol);
+            if f.is_fast
+                && f.param_tys.len() == f.params.len()
+                && f.local_tys.len() == f.locals_count
+                && f.ret_ty != ValTy::Val
+                && f.param_tys.iter().all(|t| *t != ValTy::Val)
+            {
+                let fast_sym = format!("{}_fast", f.symbol);
+                self.register_internal_fn(&fast_sym);
+                self.fast_fns.insert(
+                    f.symbol.clone(),
+                    FastFnSig {
+                        fast_sym,
+                        param_tys: f.param_tys.clone(),
+                        ret_ty: f.ret_ty,
+                        local_tys: f.local_tys.clone(),
+                    },
+                );
+            }
         }
         for ff in &program.foreign_decls {
             self.register_extern_fn(&ff.c_symbol);
@@ -112,7 +244,11 @@ impl<'a> ProgramCompiler<'a> {
             self.compile_closure(c, &mut ctx, &mut fb_ctx, &mut ctrl_plane)?;
         }
         for f in &program.functions {
-            self.compile_fn(f, &mut ctx, &mut fb_ctx, &mut ctrl_plane)?;
+            if let Some(sig) = self.fast_fns.get(&f.symbol).cloned() {
+                compile_fast_fn_and_wrapper(self, f, &sig, &mut ctx, &mut fb_ctx, &mut ctrl_plane)?;
+            } else {
+                self.compile_fn(f, &mut ctx, &mut fb_ctx, &mut ctrl_plane)?;
+            }
         }
         if !program.entry_fn.is_empty() {
             self.compile_main_entry(&program.entry_fn, &mut ctx, &mut fb_ctx, &mut ctrl_plane)?;
@@ -121,7 +257,7 @@ impl<'a> ProgramCompiler<'a> {
         Ok(())
     }
 
-    fn make_sig(&self, params: &[Type], ret: Option<Type>) -> Signature {
+    pub(crate) fn make_sig(&self, params: &[Type], ret: Option<Type>) -> Signature {
         let mut sig = Signature::new(self.call_conv);
         for &t in params {
             sig.params.push(AbiParam::new(t));
@@ -740,10 +876,18 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         let p = self.ptr_ty();
         match stmt {
             MirStmt::Safepoint => {
-                let fref = self.get_extern_fref("tky_cl_safepoint", &[p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[self.ctx_val]);
-                let st = self.builder.inst_results(call)[0];
-                self.emit_check_unit_status(st);
+                let slow_fref = self.get_extern_fref("tky_safepoint_slow", &[p], Some(types::I32));
+                let cancel_blk = self.builder.create_block();
+                let ok_blk = self.builder.create_block();
+                emit_inline_safepoint_fuel(self.builder, self.ctx_val, slow_fref, cancel_blk);
+                self.builder.ins().jump(ok_blk, &[]);
+                self.builder.switch_to_block(cancel_blk);
+                self.builder.seal_block(cancel_blk);
+                let st_c = self.builder.ins().iconst(types::I32, TKY_DONE_CANCELLED);
+                self.builder.def_var(self.st_var, st_c);
+                self.builder.ins().jump(self.cleanup_block, &[]);
+                self.builder.switch_to_block(ok_blk);
+                self.builder.seal_block(ok_blk);
             }
             MirStmt::AssignCopy { dst, src } => {
                 let src_ptr = match src {
@@ -825,8 +969,17 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         BinOp::Add => self.builder.ins().iadd(lv, rv),
                         BinOp::Sub => self.builder.ins().isub(lv, rv),
                         BinOp::Mul => self.builder.ins().imul(lv, rv),
-                        BinOp::Div => self.builder.ins().sdiv(lv, rv),
-                        BinOp::Mod => self.builder.ins().srem(lv, rv),
+                        BinOp::Div | BinOp::Mod => {
+                            let trap = self.get_extern_fref("tky_div_zero_trap", &[], None);
+                            emit_checked_div_mod(
+                                self.builder,
+                                trap,
+                                lv,
+                                rv,
+                                matches!(op, BinOp::Div),
+                                false,
+                            )
+                        }
                         _ => unreachable!(),
                     };
                     self.store_primitive(*dst, TKY_TAG_INT, res);
@@ -877,6 +1030,35 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     let rp = self.local_ptr(*rhs);
                     let fref = self.get_extern_fref("tky_cl_str_concat", &[p, p, p], None);
                     self.builder.ins().call(fref, &[dst_ptr, lp, rp]);
+                }
+            },
+            MirStmt::BinarySafe {
+                dst,
+                binop: op,
+                lhs,
+                rhs,
+            } => match op {
+                BinOp::Div | BinOp::Mod => {
+                    let lv = self.load_i64(*lhs);
+                    let rv = self.load_i64(*rhs);
+                    let trap = self.get_extern_fref("tky_div_zero_trap", &[], None);
+                    let res = emit_checked_div_mod(
+                        self.builder,
+                        trap,
+                        lv,
+                        rv,
+                        matches!(op, BinOp::Div),
+                        true,
+                    );
+                    self.store_primitive(*dst, TKY_TAG_INT, res);
+                }
+                _ => {
+                    self.lower_stmt(&MirStmt::Binary {
+                        dst: *dst,
+                        binop: *op,
+                        lhs: *lhs,
+                        rhs: *rhs,
+                    })?;
                 }
             },
             MirStmt::MakeBox {
@@ -952,6 +1134,70 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 args,
                 env_var,
             } => {
+                if env_var.is_none() {
+                    if let Some(sig) = self.compiler.fast_sig(symbol).cloned() {
+                        let mut sig_tys = Vec::with_capacity(args.len() + 1);
+                        sig_tys.push(p);
+                        let mut call_args = Vec::with_capacity(args.len() + 1);
+                        call_args.push(self.ctx_val);
+                        for (i, &a) in args.iter().enumerate() {
+                            let pt = sig.param_tys[i];
+                            sig_tys.push(val_ty_cranelift(pt, p));
+                            let v = match pt {
+                                ValTy::Int => self.load_i64(a),
+                                ValTy::Bool => self.load_bool(a),
+                                ValTy::Unit => self.builder.ins().iconst(types::I32, 0),
+                                ValTy::Obj => self.load_i64(a),
+                                ValTy::Val => self.local_ptr(a),
+                            };
+                            call_args.push(v);
+                        }
+                        let ret_cty = val_ret_cranelift(sig.ret_ty, p);
+                        let fref = self.get_internal_fref(&sig.fast_sym, &sig_tys, ret_cty);
+                        let call = self.builder.ins().call(fref, &call_args);
+                        let rel_opt = if sig.ret_ty == ValTy::Obj {
+                            let obj = self.builder.inst_results(call)[0];
+                            let d = self.get_extern_fref("tky_obj_drop_slow", &[p], None);
+                            let r = self.get_extern_fref("tky_rt_release_obj_shared", &[p], None);
+                            Some((obj, d, r))
+                        } else {
+                            None
+                        };
+                        let cancel_blk = self.builder.create_block();
+                        let ok_blk = self.builder.create_block();
+                        emit_check_fuel_cancel(self.builder, self.ctx_val, cancel_blk, rel_opt);
+                        self.builder.ins().jump(ok_blk, &[]);
+                        self.builder.switch_to_block(cancel_blk);
+                        self.builder.seal_block(cancel_blk);
+                        let st_c = self.builder.ins().iconst(types::I32, TKY_DONE_CANCELLED);
+                        self.builder.def_var(self.st_var, st_c);
+                        self.builder.ins().jump(self.cleanup_block, &[]);
+                        self.builder.switch_to_block(ok_blk);
+                        self.builder.seal_block(ok_blk);
+                        match sig.ret_ty {
+                            ValTy::Int => {
+                                let v = self.builder.inst_results(call)[0];
+                                self.store_primitive(*dst, TKY_TAG_INT, v);
+                            }
+                            ValTy::Bool => {
+                                let b = self.builder.inst_results(call)[0];
+                                let ext = self.builder.ins().uextend(types::I64, b);
+                                self.store_primitive(*dst, TKY_TAG_BOOL, ext);
+                            }
+                            ValTy::Unit => self.store_unit(*dst),
+                            ValTy::Obj => {
+                                let obj = self.builder.inst_results(call)[0];
+                                self.store_primitive(*dst, TKY_TAG_OBJ, obj);
+                            }
+                            ValTy::Val => {
+                                let sp = self.builder.inst_results(call)[0];
+                                let dp = self.local_ptr(*dst);
+                                self.call_move_into(dp, sp);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 let env_p = self.env_ptr(env_var);
                 let mut sig_tys = Vec::with_capacity(args.len() + 3);
                 sig_tys.push(p);
@@ -1001,7 +1247,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 args,
                 env_var,
             } => {
-                self.lower_builtin(*dst, *builtin, args, env_var);
+                self.lower_builtin_opt(*dst, *builtin, args, env_var, false);
+            }
+            MirStmt::CallBuiltinUnchecked {
+                dst,
+                builtin,
+                args,
+                env_var,
+            } => {
+                self.lower_builtin_opt(*dst, *builtin, args, env_var, true);
             }
             MirStmt::CallForeign {
                 dst,
@@ -1011,11 +1265,14 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             } => {
                 self.lower_foreign(*dst, c_symbol, args, *ret)?;
             }
-            MirStmt::CallForeignTs { .. } => {
-                return Err(
-                    "cranelift backend does not directly emit `foreign ts`; use `--backend c`"
-                        .to_string(),
-                );
+            MirStmt::CallForeignTs {
+                dst,
+                decl_id,
+                args,
+                ret,
+                env_var,
+            } => {
+                self.lower_foreign_ts(*dst, *decl_id, args, *ret, env_var)?;
             }
             MirStmt::CapGetOp {
                 dst,
@@ -1438,6 +1695,344 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.lower_simd_stmt(stmt)?;
             }
         }
+        Ok(())
+    }
+
+    fn lower_builtin_opt(
+        &mut self,
+        dst: LocalId,
+        builtin: BuiltinOp,
+        args: &[LocalId],
+        env_var: &Option<String>,
+        unchecked: bool,
+    ) {
+        let p = self.ptr_ty();
+        match builtin {
+            BuiltinOp::SlabLen => {
+                let obj = self.load_i64(args[0]);
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), obj, 32);
+                self.store_primitive(dst, TKY_TAG_INT, len);
+            }
+            BuiltinOp::SlabGet => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                if !unchecked {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 32);
+                    let kp = self.string_literal_ptr("Slab");
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let off = self.builder.ins().imul_imm_s(idx, 8);
+                let base = self.builder.ins().iadd_imm_s(obj, 64);
+                let addr = self.builder.ins().iadd(base, off);
+                let val = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), addr, 0);
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::MutBufLen => {
+                let obj = self.load_i64(args[0]);
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                self.store_primitive(dst, TKY_TAG_INT, len);
+            }
+            BuiltinOp::MutBufByteAt => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                if !unchecked {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let kp = self.string_literal_ptr("MutableBuffer");
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let data = self.builder.ins().load(p, MachMemFlags::trusted(), obj, 40);
+                let addr = self.builder.ins().iadd(data, idx);
+                let b8 = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MachMemFlags::trusted(), addr, 0);
+                let b64 = self.builder.ins().uextend(types::I64, b8);
+                self.store_primitive(dst, TKY_TAG_INT, b64);
+            }
+            BuiltinOp::ArrayLen | BuiltinOp::MutArrayLen => {
+                let obj = self.load_i64(args[0]);
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                self.store_primitive(dst, TKY_TAG_INT, len);
+            }
+            BuiltinOp::ArrayGet | BuiltinOp::MutArrayGet => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                if !unchecked {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let ks = if matches!(builtin, BuiltinOp::ArrayGet) {
+                        "Array"
+                    } else {
+                        "MutableArray"
+                    };
+                    let kp = self.string_literal_ptr(ks);
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let data = self.builder.ins().load(p, MachMemFlags::trusted(), obj, 40);
+                let off = self.builder.ins().imul_imm_s(idx, 16);
+                let slot = self.builder.ins().iadd(data, off);
+                let dp = self.local_ptr(dst);
+                self.call_retain_into(dp, slot);
+            }
+            BuiltinOp::MutArraySet => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                if !unchecked {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let kp = self.string_literal_ptr("MutableArray");
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let a0 = self.local_ptr(args[0]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_mut_array_set", &[p, types::I64, p], None);
+                self.builder.ins().call(fref, &[a0, idx, a2]);
+                self.store_unit(dst);
+            }
+            _ => self.lower_builtin(dst, builtin, args, env_var),
+        }
+    }
+
+    fn lower_foreign_ts(
+        &mut self,
+        dst: LocalId,
+        decl_id: usize,
+        args: &[WireForeignArg],
+        ret: ForeignTy,
+        env_var: &Option<String>,
+    ) -> Result<(), String> {
+        let p = self.ptr_ty();
+        let decl = self
+            .compiler
+            .ts_foreign_decls
+            .iter()
+            .find(|d| d.id == decl_id)
+            .cloned()
+            .ok_or_else(|| format!("missing ts_foreign_decl id={}", decl_id))?;
+
+        let non_unit: Vec<&WireForeignArg> =
+            args.iter().filter(|a| a.ty != ForeignTy::Unit).collect();
+        let argc = non_unit.len() as i64;
+        let (argv_ptr, arg_tys_ptr) = if non_unit.is_empty() {
+            let z = self.builder.ins().iconst(p, 0);
+            (z, z)
+        } else {
+            let argv_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (non_unit.len() as u32) * VAL_SIZE,
+                3,
+            ));
+            let tys_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (non_unit.len() as u32) * 4,
+                2,
+            ));
+            for (i, a) in non_unit.iter().enumerate() {
+                let sp = self.local_ptr(a.local);
+                let lo = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), sp, 0);
+                let hi = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), sp, 8);
+                let off = (i as i32) * (VAL_SIZE as i32);
+                self.builder.ins().stack_store(p, lo, argv_slot, off);
+                self.builder.ins().stack_store(p, hi, argv_slot, off + 8);
+                let tc = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(foreign_ty_code(a.ty)));
+                self.builder
+                    .ins()
+                    .stack_store(p, tc, tys_slot, (i as i32) * 4);
+            }
+            (
+                self.builder.ins().stack_addr(p, argv_slot, 0),
+                self.builder.ins().stack_addr(p, tys_slot, 0),
+            )
+        };
+
+        let cap_count = decl.allowed_caps.len() as i64;
+        let caps_ptr = if decl.allowed_caps.is_empty() {
+            self.builder.ins().iconst(p, 0)
+        } else {
+            let caps_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (decl.allowed_caps.len() as u32) * 32,
+                3,
+            ));
+            for (ci, cap) in decl.allowed_caps.iter().enumerate() {
+                let cname = self.string_literal_ptr(&cap.name);
+                let (kind_code, ops_ptr, op_count): (i64, Value, i64) = match cap.kind {
+                    MirWireTsCapKind::Clock => (1, self.builder.ins().iconst(p, 0), 0),
+                    MirWireTsCapKind::Io => (2, self.builder.ins().iconst(p, 0), 0),
+                    MirWireTsCapKind::User => {
+                        if cap.ops.is_empty() {
+                            (0, self.builder.ins().iconst(p, 0), 0)
+                        } else {
+                            let ops_slot =
+                                self.builder.create_sized_stack_slot(StackSlotData::new(
+                                    StackSlotKind::ExplicitSlot,
+                                    (cap.ops.len() as u32) * 32,
+                                    3,
+                                ));
+                            for (oi, op) in cap.ops.iter().enumerate() {
+                                let oname = self.string_literal_ptr(&op.name);
+                                let op_tys_ptr = if op.param_tys.is_empty() {
+                                    self.builder.ins().iconst(p, 0)
+                                } else {
+                                    let ot_slot =
+                                        self.builder.create_sized_stack_slot(StackSlotData::new(
+                                            StackSlotKind::ExplicitSlot,
+                                            (op.param_tys.len() as u32) * 4,
+                                            2,
+                                        ));
+                                    for (ti, &pt) in op.param_tys.iter().enumerate() {
+                                        let tc = self
+                                            .builder
+                                            .ins()
+                                            .iconst(types::I32, i64::from(foreign_ty_code(pt)));
+                                        self.builder.ins().stack_store(
+                                            p,
+                                            tc,
+                                            ot_slot,
+                                            (ti as i32) * 4,
+                                        );
+                                    }
+                                    self.builder.ins().stack_addr(p, ot_slot, 0)
+                                };
+                                let ooff = (oi as i32) * 32;
+                                let oidx =
+                                    self.builder.ins().iconst(types::I32, i64::from(op.op_idx));
+                                let opc = self
+                                    .builder
+                                    .ins()
+                                    .iconst(types::I32, op.param_tys.len() as i64);
+                                let ort = self
+                                    .builder
+                                    .ins()
+                                    .iconst(types::I32, i64::from(foreign_ty_code(op.ret_ty)));
+                                self.builder.ins().stack_store(p, oname, ops_slot, ooff);
+                                self.builder.ins().stack_store(p, oidx, ops_slot, ooff + 8);
+                                self.builder.ins().stack_store(p, opc, ops_slot, ooff + 12);
+                                self.builder
+                                    .ins()
+                                    .stack_store(p, op_tys_ptr, ops_slot, ooff + 16);
+                                self.builder.ins().stack_store(p, ort, ops_slot, ooff + 24);
+                            }
+                            (
+                                0,
+                                self.builder.ins().stack_addr(p, ops_slot, 0),
+                                cap.ops.len() as i64,
+                            )
+                        }
+                    }
+                };
+                let coff = (ci as i32) * 32;
+                let kc = self.builder.ins().iconst(types::I32, kind_code);
+                let cs = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(cap.cap_slot));
+                let oc = self.builder.ins().iconst(types::I32, op_count);
+                self.builder.ins().stack_store(p, cname, caps_slot, coff);
+                self.builder.ins().stack_store(p, kc, caps_slot, coff + 8);
+                self.builder.ins().stack_store(p, cs, caps_slot, coff + 12);
+                self.builder.ins().stack_store(p, oc, caps_slot, coff + 16);
+                self.builder
+                    .ins()
+                    .stack_store(p, ops_ptr, caps_slot, coff + 24);
+            }
+            self.builder.ins().stack_addr(p, caps_slot, 0)
+        };
+
+        let env_p = self.env_ptr(env_var);
+        let fname_p = self.string_literal_ptr(&decl.filename);
+        let src_p = self.string_literal_ptr(&decl.ts_source);
+        let exp_p = self.string_literal_ptr(&decl.export_name);
+        let argc_v = self.builder.ins().iconst(types::I32, argc);
+        let ret_code = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(foreign_ty_code(ret)));
+        let cap_cnt_v = self.builder.ins().iconst(types::I32, cap_count);
+        let err_tag = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(decl.ts_eval_error_tag));
+        let tmp_p = self.tmp_out_ptr();
+
+        let fref = self.get_extern_fref(
+            "tky_ibex_call",
+            &[
+                p,
+                p,
+                p,
+                p,
+                p,
+                types::I32,
+                p,
+                p,
+                types::I32,
+                types::I32,
+                p,
+                types::I32,
+                p,
+            ],
+            Some(types::I32),
+        );
+        let call = self.builder.ins().call(
+            fref,
+            &[
+                self.ctx_val,
+                env_p,
+                fname_p,
+                src_p,
+                exp_p,
+                argc_v,
+                argv_ptr,
+                arg_tys_ptr,
+                ret_code,
+                cap_cnt_v,
+                caps_ptr,
+                err_tag,
+                tmp_p,
+            ],
+        );
+        let st = self.builder.inst_results(call)[0];
+        self.emit_check_status(st, Some(dst));
         Ok(())
     }
 

@@ -1,5 +1,3 @@
-use std::ffi::c_void;
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct TkyVal {
@@ -12,7 +10,8 @@ struct TkyVal {
 unsafe extern "C" {
     fn tky_live_allocations() -> i64;
     fn tky_cow_reuses() -> i64;
-    fn tky_obj_drop_slow(obj: *mut c_void);
+    fn tky_rt_retain(v: TkyVal) -> TkyVal;
+    fn tky_rt_release(v: TkyVal);
     fn tky_str_from_cstr(s: *const std::ffi::c_char) -> TkyVal;
     fn tky_array_empty() -> TkyVal;
     fn tky_array_push(arr: TkyVal, val: TkyVal) -> TkyVal;
@@ -40,20 +39,11 @@ fn tky_int(x: i64) -> TkyVal {
 }
 
 unsafe fn retain(v: TkyVal) -> TkyVal {
-    if v.tag == 3 && v.payload != 0 {
-        let rc_ptr = v.payload as *mut std::sync::atomic::AtomicU64;
-        unsafe { (*rc_ptr).fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
-    }
-    v
+    unsafe { tky_rt_retain(v) }
 }
 
 unsafe fn release(v: TkyVal) {
-    if v.tag == 3 && v.payload != 0 {
-        let rc_ptr = v.payload as *mut std::sync::atomic::AtomicU64;
-        if unsafe { (*rc_ptr).fetch_sub(1, std::sync::atomic::Ordering::AcqRel) } == 1 {
-            unsafe { tky_obj_drop_slow(v.payload as *mut c_void) };
-        }
-    }
+    unsafe { tky_rt_release(v) };
 }
 
 #[test]

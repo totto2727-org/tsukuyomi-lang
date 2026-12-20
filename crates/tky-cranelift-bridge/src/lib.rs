@@ -3,6 +3,7 @@
 //! Accepts a JSON-encoded `MirWireProgram` and emits a native host `.o` object file
 //! directly via Cranelift + `object::write::Object`.
 
+mod fast_lower;
 mod lower;
 mod obj_emit;
 mod simd_lower;
@@ -969,6 +970,126 @@ mod tests {
         let bytes = emit_object_for_triple(&program, &triple, &obj_path)
             .expect("x86_64 SIMD lowering must succeed");
         assert!(bytes > 0);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fast_fn_safepoint_unchecked_and_divsafe_emit_and_run() {
+        let tmp_dir = std::env::temp_dir().join(format!("tky_cl_fast_opt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+        let obj_path = tmp_dir.join("fast_opt.o");
+        let bin_path = tmp_dir.join("fast_opt_bin");
+        let rt_a = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libtky_rt.a");
+
+        let mir_json = r#"{
+          "module_name": "fast_opt_test",
+          "entry_fn": "tky_entry_main",
+          "functions": [
+            {
+              "symbol": "tky_fn_add_div",
+              "params": ["p0", "p1"],
+              "locals_count": 4,
+              "is_fast": true,
+              "param_tys": ["Int", "Int"],
+              "ret_ty": "Int",
+              "local_tys": ["Int", "Int", "Int", "Int"],
+              "ret_local": 3,
+              "body": [
+                { "op": "Safepoint" },
+                { "op": "AssignCopy", "dst": 0, "src": { "kind": "Param", "index": 0 } },
+                { "op": "AssignCopy", "dst": 1, "src": { "kind": "Param", "index": 1 } },
+                { "op": "BinarySafe", "dst": 2, "binop": "Div", "lhs": 0, "rhs": 1 },
+                { "op": "Binary", "dst": 3, "binop": "Add", "lhs": 2, "rhs": 1 }
+              ]
+            },
+            {
+              "symbol": "tky_entry_main",
+              "params": [],
+              "locals_count": 4,
+              "ret_local": 3,
+              "body": [
+                { "op": "ConstInt", "dst": 0, "value": 84 },
+                { "op": "ConstInt", "dst": 1, "value": 2 },
+                { "op": "CallDirect", "dst": 2, "symbol": "tky_fn_add_div", "args": [0, 1] },
+                { "op": "ConstInt", "dst": 3, "value": 44 },
+                { "op": "CallBuiltin", "dst": 3, "builtin": "TestAssertEq", "args": [2, 3] },
+                { "op": "ConstUnit", "dst": 3 }
+              ]
+            }
+          ]
+        }"#;
+
+        let program: MirWireProgram = serde_json::from_str(mir_json).expect("parse json");
+        emit_object_for_triple(&program, &Triple::host(), &obj_path).expect("emit fast obj");
+        let link = Command::new("/usr/bin/clang")
+            .arg(&obj_path)
+            .arg(&rt_a)
+            .arg("-lpthread")
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("link fast binary");
+        assert!(
+            link.status.success(),
+            "link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&bin_path).output().expect("run fast binary");
+        assert!(
+            run.status.success(),
+            "run failed (code={:?}): stdout={} stderr={}",
+            run.status,
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn call_foreign_ts_lowers_without_error() {
+        let tmp_dir = std::env::temp_dir().join(format!("tky_cl_ts_decl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+        let obj_path = tmp_dir.join("ts_decl.o");
+        let mir_json = r#"{
+          "module_name": "ts_decl_test",
+          "entry_fn": "",
+          "ts_foreign_decls": [
+            {
+              "id": 0,
+              "filename": "helper.ts",
+              "ts_source": "export function add(a: number, b: number) { return a + b; }",
+              "export_name": "add",
+              "params": ["Int", "Int"],
+              "ret": "Int",
+              "allowed_caps": [
+                { "name": "Clock", "kind": "Clock", "cap_slot": 0, "ops": [] }
+              ],
+              "ts_eval_error_tag": 900003
+            }
+          ],
+          "functions": [
+            {
+              "symbol": "tky_fn_call_ts",
+              "params": ["p0", "p1"],
+              "locals_count": 3,
+              "ret_local": 2,
+              "body": [
+                { "op": "AssignCopy", "dst": 0, "src": { "kind": "Param", "index": 0 } },
+                { "op": "AssignCopy", "dst": 1, "src": { "kind": "Param", "index": 1 } },
+                { "op": "CallForeignTs", "dst": 2, "decl_id": 0, "args": [
+                  { "local": 0, "ty": "Int" },
+                  { "local": 1, "ty": "Int" }
+                ], "ret": "Int" }
+              ]
+            }
+          ]
+        }"#;
+        let program: MirWireProgram = serde_json::from_str(mir_json).expect("parse json");
+        emit_object_for_triple(&program, &Triple::host(), &obj_path)
+            .expect("CallForeignTs should emit");
+        assert!(obj_path.is_file());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

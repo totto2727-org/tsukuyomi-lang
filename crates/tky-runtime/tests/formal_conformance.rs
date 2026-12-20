@@ -84,6 +84,8 @@ struct TkyFiberCtx {
     worker_id: i32,
     cancel_mask_depth: u32,
     fiber: *mut c_void,
+    fuel: i32,
+    _fuel_pad: i32,
 }
 
 type TkyClosureFn = extern "C" fn(
