@@ -273,7 +273,10 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
         }
         while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
         {
             self.pos += 1;
         }
@@ -424,7 +427,11 @@ impl RcHarness {
                 true
             }
             "retain_parent" => {
-                if !self.p_live() || self.p_handles.is_empty() || self.p_handles.len() >= 2 || self.p_rc() >= 3 {
+                if !self.p_live()
+                    || self.p_handles.is_empty()
+                    || self.p_handles.len() >= 2
+                    || self.p_rc() >= 3
+                {
                     return false;
                 }
                 let v = unsafe { tky_rt_retain(self.p_handles[0]) };
@@ -433,7 +440,11 @@ impl RcHarness {
                 true
             }
             "retain_child" => {
-                if !self.c_live() || self.c_handles.is_empty() || self.c_handles.len() >= 2 || self.c_rc() >= 3 {
+                if !self.c_live()
+                    || self.c_handles.is_empty()
+                    || self.c_handles.len() >= 2
+                    || self.c_rc() >= 3
+                {
                     return false;
                 }
                 let v = unsafe { tky_rt_retain(self.c_handles[0]) };
@@ -472,7 +483,11 @@ impl RcHarness {
                 true
             }
             "release_parent_drop_empty" => {
-                if !self.p_live() || self.p_handles.len() != 1 || self.p_rc() != 1 || self.p_holds_child {
+                if !self.p_live()
+                    || self.p_handles.len() != 1
+                    || self.p_rc() != 1
+                    || self.p_holds_child
+                {
                     return false;
                 }
                 let v = self.p_handles.pop().unwrap();
@@ -522,7 +537,11 @@ impl RcHarness {
                 true
             }
             "release_child_drop" => {
-                if !self.c_live() || self.c_handles.len() != 1 || self.c_rc() != 1 || self.p_holds_child {
+                if !self.c_live()
+                    || self.c_handles.len() != 1
+                    || self.c_rc() != 1
+                    || self.p_holds_child
+                {
                     return false;
                 }
                 let v = self.c_handles.pop().unwrap();
@@ -593,7 +612,11 @@ fn fsl_conformance_replay_perceus_rc_against_libtky_rt() {
         .expect("missing runtime_perceus_rc.testplan.json");
     let root = JsonParser::new(&src).parse_val();
     let cases = root.as_obj()["cases"].as_arr();
-    assert_eq!(cases.len(), 228, "expected all 228 Perceus RC testplan cases");
+    assert_eq!(
+        cases.len(),
+        228,
+        "expected all 228 Perceus RC testplan cases"
+    );
 
     let mut total_setup_steps = 0usize;
     for case in cases {
@@ -909,19 +932,84 @@ impl FiberModel {
     }
 
     fn assert_matches(&self, exp: &BTreeMap<String, JsonVal>, ctx: &str) {
-        assert_eq!(self.parent_state, exp["parent_state"].as_str(), "{}: parent_state", ctx);
-        assert_eq!(self.parent_returned, exp["parent_returned"].as_bool(), "{}: parent_returned", ctx);
-        assert_eq!(self.left_state, exp["left_state"].as_str(), "{}: left_state", ctx);
-        assert_eq!(self.left_stack_owners, exp["left_stack_owners"].as_i64(), "{}: left_stack_owners", ctx);
-        assert_eq!(self.left_cancel, exp["left_cancel"].as_bool(), "{}: left_cancel", ctx);
-        assert_eq!(self.left_scope_depth, exp["left_scope_depth"].as_i64(), "{}: left_scope_depth", ctx);
-        assert_eq!(self.left_scope_acquired, exp["left_scope_acquired"].as_i64(), "{}: left_scope_acquired", ctx);
-        assert_eq!(self.left_scope_released, exp["left_scope_released"].as_i64(), "{}: left_scope_released", ctx);
-        assert_eq!(self.left_last_released, exp["left_last_released"].as_i64(), "{}: left_last_released", ctx);
-        assert_eq!(self.left_exit_kind, exp["left_exit_kind"].as_str(), "{}: left_exit_kind", ctx);
-        assert_eq!(self.right_state, exp["right_state"].as_str(), "{}: right_state", ctx);
-        assert_eq!(self.right_stack_owners, exp["right_stack_owners"].as_i64(), "{}: right_stack_owners", ctx);
-        assert_eq!(self.right_cancel, exp["right_cancel"].as_bool(), "{}: right_cancel", ctx);
+        assert_eq!(
+            self.parent_state,
+            exp["parent_state"].as_str(),
+            "{}: parent_state",
+            ctx
+        );
+        assert_eq!(
+            self.parent_returned,
+            exp["parent_returned"].as_bool(),
+            "{}: parent_returned",
+            ctx
+        );
+        assert_eq!(
+            self.left_state,
+            exp["left_state"].as_str(),
+            "{}: left_state",
+            ctx
+        );
+        assert_eq!(
+            self.left_stack_owners,
+            exp["left_stack_owners"].as_i64(),
+            "{}: left_stack_owners",
+            ctx
+        );
+        assert_eq!(
+            self.left_cancel,
+            exp["left_cancel"].as_bool(),
+            "{}: left_cancel",
+            ctx
+        );
+        assert_eq!(
+            self.left_scope_depth,
+            exp["left_scope_depth"].as_i64(),
+            "{}: left_scope_depth",
+            ctx
+        );
+        assert_eq!(
+            self.left_scope_acquired,
+            exp["left_scope_acquired"].as_i64(),
+            "{}: left_scope_acquired",
+            ctx
+        );
+        assert_eq!(
+            self.left_scope_released,
+            exp["left_scope_released"].as_i64(),
+            "{}: left_scope_released",
+            ctx
+        );
+        assert_eq!(
+            self.left_last_released,
+            exp["left_last_released"].as_i64(),
+            "{}: left_last_released",
+            ctx
+        );
+        assert_eq!(
+            self.left_exit_kind,
+            exp["left_exit_kind"].as_str(),
+            "{}: left_exit_kind",
+            ctx
+        );
+        assert_eq!(
+            self.right_state,
+            exp["right_state"].as_str(),
+            "{}: right_state",
+            ctx
+        );
+        assert_eq!(
+            self.right_stack_owners,
+            exp["right_stack_owners"].as_i64(),
+            "{}: right_stack_owners",
+            ctx
+        );
+        assert_eq!(
+            self.right_cancel,
+            exp["right_cancel"].as_bool(),
+            "{}: right_cancel",
+            ctx
+        );
     }
 }
 
@@ -931,7 +1019,11 @@ fn fsl_conformance_replay_fiber_lifecycle_testplan() {
         .expect("missing runtime_fiber_lifecycle.testplan.json");
     let root = JsonParser::new(&src).parse_val();
     let cases = root.as_obj()["cases"].as_arr();
-    assert_eq!(cases.len(), 519, "expected all 519 Fiber Lifecycle testplan cases");
+    assert_eq!(
+        cases.len(),
+        519,
+        "expected all 519 Fiber Lifecycle testplan cases"
+    );
 
     for case in cases {
         let obj = case.as_obj();
@@ -989,7 +1081,10 @@ extern "C" fn rel_record_lifo(
     unsafe {
         // Yield inside finalizer to prove finalizers are uninterruptible even when cancelled!
         let st = tky_fiber_yield_now(ctx);
-        assert_eq!(st, TKY_DONE_OK, "Scope finalizer must not be cancelled mid-yield");
+        assert_eq!(
+            st, TKY_DONE_OK,
+            "Scope finalizer must not be cancelled mid-yield"
+        );
         let id = (*argv).payload.i64_val;
         LIFO_LOG.lock().unwrap().push(id);
         (*out).value = TkyVal::unit();
@@ -1125,7 +1220,9 @@ extern "C" fn main_zip_ok_lifo(
         let cap = [TkyVal::int(5)];
         let left = tky_closure_new(left_nested_scope_fiber, 1, cap.as_ptr());
         let right = tky_closure_new(right_ok_fiber, 0, std::ptr::null());
-        let mut zip_out = TkyOutcome { value: TkyVal::unit() };
+        let mut zip_out = TkyOutcome {
+            value: TkyVal::unit(),
+        };
         let st = tky_fiber_zip(ctx, env, left, right, &mut zip_out);
         assert_eq!(
             CHILDREN_ACTIVE.load(Ordering::SeqCst),
@@ -1153,7 +1250,9 @@ extern "C" fn main_zip_cancel_lifo(
         let cap = [TkyVal::int(5000)];
         let left = tky_closure_new(left_nested_scope_fiber, 1, cap.as_ptr());
         let right = tky_closure_new(right_err_after_sleep_fiber, 0, std::ptr::null());
-        let mut zip_out = TkyOutcome { value: TkyVal::unit() };
+        let mut zip_out = TkyOutcome {
+            value: TkyVal::unit(),
+        };
         let st = tky_fiber_zip(ctx, env, left, right, &mut zip_out);
         assert_eq!(
             CHILDREN_ACTIVE.load(Ordering::SeqCst),
@@ -1183,7 +1282,9 @@ extern "C" fn main_fiber_all_err_priority(
         let c1 = tky_closure_new(right_err_after_sleep_fiber, 0, std::ptr::null());
         let elems = [c0, c1];
         let list = tky_list_new(2, elems.as_ptr());
-        let mut all_out = TkyOutcome { value: TkyVal::unit() };
+        let mut all_out = TkyOutcome {
+            value: TkyVal::unit(),
+        };
         let st = tky_fiber_all(ctx, env, list, &mut all_out);
         assert_eq!(CHILDREN_ACTIVE.load(Ordering::SeqCst), 0);
         WITNESS_STATUS.store(st as i64, Ordering::SeqCst);

@@ -19,4 +19,5 @@ ignore = [
   "scripts/**",
   "std/**",
   "tools/**",
+  "vite.config.ts",
 ]

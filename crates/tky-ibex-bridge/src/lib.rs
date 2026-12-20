@@ -331,7 +331,9 @@ fn js_val_to_tky_slab(
                             chunk[7],
                         ]));
                     }
-                    return Ok(unsafe { tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64) });
+                    return Ok(unsafe {
+                        tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64)
+                    });
                 }
 
                 // BigInt64Array payload
@@ -347,7 +349,9 @@ fn js_val_to_tky_slab(
                             chunk[7],
                         ]));
                     }
-                    return Ok(unsafe { tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64) });
+                    return Ok(unsafe {
+                        tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64)
+                    });
                 }
 
                 return Err(format!(
@@ -366,7 +370,10 @@ fn js_val_to_tky_slab(
             _ => {}
         }
     }
-    Err("expected Uint8Array (IBSL v1), BigInt64Array, or Array<number> for Slab Int return".to_string())
+    Err(
+        "expected Uint8Array (IBSL v1), BigInt64Array, or Array<number> for Slab Int return"
+            .to_string(),
+    )
 }
 
 fn tky_val_to_js(vm: &mut Vm, val: TkyVal, ty: u32) -> Result<Value, String> {
@@ -440,7 +447,10 @@ fn dispatch_tky_cap_op(
                 for v in tky_args {
                     unsafe { tky_release(v) };
                 }
-                return Err(throw_js_error(vm, &format!("capability arg conversion failed: {e}")));
+                return Err(throw_js_error(
+                    vm,
+                    &format!("capability arg conversion failed: {e}"),
+                ));
             }
         }
     }
@@ -597,8 +607,10 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                     let param_tys = if op.param_tys.is_null() || op.param_count == 0 {
                         Vec::new()
                     } else {
-                        unsafe { core::slice::from_raw_parts(op.param_tys, op.param_count as usize) }
-                            .to_vec()
+                        unsafe {
+                            core::slice::from_raw_parts(op.param_tys, op.param_count as usize)
+                        }
+                        .to_vec()
                     };
                     let dispatch_id = registered_ops.len() as u16;
                     registered_ops.push(RegisteredCapOp {
@@ -607,8 +619,9 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                         param_tys,
                         ret_ty: op.ret_ty,
                     });
-                    let fn_ptr = alloc_external_native_method(&mut vm, op_name, mod_id, dispatch_id)
-                        .map_err(|_| format!("Ibex VM OOM allocating {cap_name}.{op_name}"))?;
+                    let fn_ptr =
+                        alloc_external_native_method(&mut vm, op_name, mod_id, dispatch_id)
+                            .map_err(|_| format!("Ibex VM OOM allocating {cap_name}.{op_name}"))?;
                     let cap_live = vm.root_at(saved_cap);
                     set_plain_prop(&mut vm, cap_live, op_name, Value::from_object(fn_ptr))
                         .map_err(|e| format!("failed to attach {cap_name}.{op_name}: {e}"))?;
@@ -642,10 +655,11 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
         .filter(|v| !v.is_undefined() && !v.is_null())
         .or_else(|| {
             let g = Value::from_object(vm.roots.intrinsics.global_obj);
-            get_prop_by_name(&mut vm, g, export_name)
-                .filter(|v| !v.is_undefined() && !v.is_null())
+            get_prop_by_name(&mut vm, g, export_name).filter(|v| !v.is_undefined() && !v.is_null())
         })
-        .ok_or_else(|| format!("exported TypeScript function `{export_name}` not found in `{filename}`"))?;
+        .ok_or_else(|| {
+            format!("exported TypeScript function `{export_name}` not found in `{filename}`")
+        })?;
     let saved_fn = vm.push_root(func_val);
 
     // 6. Marshal arguments with TRUE ZERO-COPY IBSL v1 Slab Int handoff + DetachedBufferScope
@@ -676,7 +690,9 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
 
                 let (ab_ptr, token) =
                     unsafe { alloc_native_array_buffer(scope.vm(), raw_ptr, total_bytes) }
-                        .map_err(|_| "Ibex VM OOM creating zero-copy native ArrayBuffer".to_string())?;
+                        .map_err(|_| {
+                            "Ibex VM OOM creating zero-copy native ArrayBuffer".to_string()
+                        })?;
                 native_tokens.push(token);
                 let ab_val = Value::from_object(ab_ptr);
                 scope.track_array_buffer(ab_val);
@@ -687,7 +703,9 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                     0,
                     total_bytes,
                 )
-                .map_err(|_| "Ibex VM OOM creating Uint8Array view over IBSL v1 Slab".to_string())?;
+                .map_err(|_| {
+                    "Ibex VM OOM creating Uint8Array view over IBSL v1 Slab".to_string()
+                })?;
                 Value::from_object(ta_ptr)
             } else {
                 tky_val_to_js(scope.vm(), arg_val, arg_ty)?
@@ -701,7 +719,9 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
             .map(|&idx| scope.vm().root_at(idx))
             .collect();
         let func_live = scope.vm().root_at(saved_fn);
-        let call_res = scope.vm().call_value(func_live, Value::UNDEFINED, &live_args);
+        let call_res = scope
+            .vm()
+            .call_value(func_live, Value::UNDEFINED, &live_args);
 
         let converted = match call_res {
             Ok(ret_val) => js_val_to_tky(scope.vm(), ret_val, ret_ty, &input_slabs),
