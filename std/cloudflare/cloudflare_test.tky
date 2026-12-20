@@ -1,0 +1,344 @@
+-- Blackbox tests for std/cloudflare (@cloudflare)
+
+test "per-request env injection isolates concurrent fibers and fails strictly on missing secret" =
+  let snapA =
+    @cloudflare.cfEnvEmpty "req-a" 1
+      |> @cloudflare.cfEnvWithSecret "API_KEY" "secret-alpha"
+      |> @cloudflare.cfEnvWithVar "REGION" "nrt"
+      |> @cloudflare.cfEnvWithBinding "DB" "d1://alpha"
+  let snapB =
+    @cloudflare.cfEnvEmpty "req-b" 2
+      |> @cloudflare.cfEnvWithSecret "API_KEY" "secret-beta"
+      |> @cloudflare.cfEnvWithVar "REGION" "sjc"
+      |> @cloudflare.cfEnvWithBinding "DB" "d1://beta"
+  let snapMissing = @cloudflare.cfEnvEmpty "req-miss" 3
+  let (resA, resB) =
+    @fiber.zip
+      (\() ->
+        (@cloudflare.withPerRequestEnv snapA (\() ->
+          let sec = @cloudflare.requireSecretCf "API_KEY"
+          let rid = @cloudflare.CfEnv.requestId ()
+          let ep = @cloudflare.CfEnv.getBindingEndpoint "DB"
+          let epStr =
+            match ep with
+              | @option.Some s -> s
+              | @option.None -> ""
+          rid ++ ":" ++ sec ++ ":" ++ epStr
+        ))
+          |> catch
+            | @cloudflare.CfError { kind = _, code = _, binding = _, message, status = _ } -> "ERR:" ++ message
+      )
+      (\() ->
+        (@cloudflare.withPerRequestEnv snapB (\() ->
+          let sec = @cloudflare.requireSecretCf "API_KEY"
+          let rid = @cloudflare.CfEnv.requestId ()
+          let ep = @cloudflare.CfEnv.getBindingEndpoint "DB"
+          let epStr =
+            match ep with
+              | @option.Some s -> s
+              | @option.None -> ""
+          rid ++ ":" ++ sec ++ ":" ++ epStr
+        ))
+          |> catch
+            | @cloudflare.CfError { kind = _, code = _, binding = _, message, status = _ } -> "ERR:" ++ message
+      )
+  let _ = @test.assertEq resA "req-a:secret-alpha:d1://alpha"
+  let _ = @test.assertEq resB "req-b:secret-beta:d1://beta"
+  let missCode =
+    (@cloudflare.withPerRequestEnv snapMissing (\() ->
+      @cloudflare.requireSecretCf "API_KEY"
+    ))
+      |> catch
+        | @cloudflare.CfError { kind = _, code, binding = _, message = _, status = _ } -> "CODE:" ++ code
+  let _ = @test.assertEq missCode "CODE:missing_secret"
+  let emptySecretSnap = @cloudflare.cfEnvWithSecret "API_KEY" "   " (@cloudflare.cfEnvEmpty "req-empty" 4)
+  let emptyCode =
+    (@cloudflare.withPerRequestEnv emptySecretSnap (\() ->
+      @cloudflare.requireSecretCf "API_KEY"
+    ))
+      |> catch
+        | @cloudflare.CfError { kind = _, code, binding = _, message = _, status = _ } -> "CODE:" ++ code
+  let _ = @test.assertEq emptyCode "CODE:invalid_config"
+  let cfgVal =
+    (@cloudflare.withPerRequestEnvAndConfig snapA (\() ->
+      @config.load (@config.string "REGION")
+    ))
+      |> catch
+        | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> "CF_ERR"
+        | @config.ConfigError { kind = _, key = _, message = _ } -> "CFG_ERR"
+  @test.assertEq cfgVal "nrt"
+
+test "CfD1 swaps bidirectionally with @sql.SqlClient and supports transactions and batch" =
+  let d1AsSql = @cloudflare.CfD1MemoryLayer |> Layer.provideMerge @cloudflare.SqlClientFromCfD1Layer
+  let (rowCount, rolledBackCount) =
+    (
+      let _ = @sql.SqlClient.exec "CREATE TABLE items (id INT, name TEXT)" []
+      let _ = @sql.SqlClient.exec "INSERT INTO items (id, name) VALUES (?, ?)" [@sql.PInt 1, @sql.PString "widget"]
+      let _ =
+        (@sql.withTransaction (\() ->
+          let _ = @sql.SqlClient.exec "INSERT INTO items (id, name) VALUES (?, ?)" [@sql.PInt 2, @sql.PString "ghost"]
+          raise (@sql.SqlError { message = "abort tx" })
+        ))
+          |> catch | @sql.SqlError { message = _ } -> ()
+      let rowsAfterRollback = @sql.SqlClient.query "SELECT id, name FROM items" []
+      let _ = @cloudflare.CfD1.batch (@array.fromList [
+        @cloudflare.D1BatchEntry { sql = "INSERT INTO items (id, name) VALUES (?, ?)", params = [@sql.PInt 3, @sql.PString "batch-a"] },
+        @cloudflare.D1BatchEntry { sql = "INSERT INTO items (id, name) VALUES (?, ?)", params = [@sql.PInt 4, @sql.PString "batch-b"] }
+      ])
+      let rowsFinal = @cloudflare.CfD1.query "SELECT id, name FROM items" []
+      (@list.len rowsFinal, @list.len rowsAfterRollback)
+    )
+      |> Effect.provide d1AsSql
+      |> catch
+        | @sql.SqlError { message = _ } -> (-1, -1)
+        | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> (-2, -2)
+  let _ = @test.assertEq rolledBackCount 1
+  @test.assertEq rowCount 3
+
+test "CfR2, CfKv, CfQueue, CfDurableObject, CfWorkflow, CfAi, CfEmail, CfRateLimit, CfServiceBinding" =
+  let r2Ok =
+    (
+      let _ = @cloudflare.CfR2.putStream "notes/hello.txt" (@stream.fromList ["hello ", "r2 ", "stream"]) "text/plain"
+      let fetched = @cloudflare.withScopedR2Stream "notes/hello.txt" 4 (\s ->
+        match @stream.runCollect s with
+          | @result.Ok arr -> @array.len arr
+          | @result.Err _ -> -1
+      )
+      let listed = @cloudflare.CfR2.list "notes/"
+      let @cloudflare.R2ListResult { objects = listedObjs, truncated = _ } = listed
+      let got = @cloudflare.CfR2.get "notes/hello.txt"
+      let body =
+        match got with
+          | @option.Some obj ->
+            let @cloudflare.R2Object { meta = _, body = objBody } = obj
+            objBody
+          | @option.None -> ""
+      fetched == 4 && @array.len listedObjs == 1 && body == "hello r2 stream"
+    )
+      |> Effect.provide @cloudflare.CfR2MemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue r2Ok
+  let kvOk =
+    (
+      let _ = @cloudflare.CfKv.putWithTtl "k1" "v1" 60000 (@option.Some "meta")
+      let got = @cloudflare.CfKv.getWithMetadata "k1"
+      match got with
+        | @option.Some e -> e.value == "v1"
+        | @option.None -> false
+    )
+      |> Effect.provide @cloudflare.CfKvMemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue kvOk
+  let qOk =
+    (
+      let _ = @cloudflare.CfQueue.sendBatch (@array.fromList ["job-1", "job-2"])
+      let out = @cloudflare.CfQueue.consumeBatch 2 (\m ->
+        let @cloudflare.QueueMessage { id = _, body, attempts = _, enqueuedAtMs = _ } = m
+        body != "job-2"
+      )
+      let @cloudflare.QueueBatchOutcome { acked, retried, deadLettered = _ } = out
+      acked == 1 && retried == 1 && @cloudflare.CfQueue.pendingCount () == 1
+    )
+      |> Effect.provide @cloudflare.CfQueueMemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue qOk
+  let doOk =
+    (
+      let _ = @cloudflare.CfDurableObject.storagePut "counter" "42"
+      let activeInside = @cloudflare.withScopedDoWebSocket "ws-1" "room-a" (\_sess ->
+        let _ = @cloudflare.CfDurableObject.hibernateWebSocket "ws-1"
+        let hib = @cloudflare.CfDurableObject.hibernatedWebSocketCount ()
+        let _ = @cloudflare.CfDurableObject.wakeWebSocket "ws-1"
+        let _ = @cloudflare.CfDurableObject.sendWebSocket "ws-1" "pong"
+        hib == 1 && @cloudflare.CfDurableObject.activeWebSocketCount () == 1
+      )
+      activeInside && @cloudflare.CfDurableObject.activeWebSocketCount () == 0
+    )
+      |> Effect.provide @cloudflare.CfDurableObjectMemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue doOk
+  let wfOk =
+    (
+      let _ = @cloudflare.CfWorkflow.createInstance "wf-1" "ingest"
+      let runs = @ref.new 0
+      let r1 = @cloudflare.CfWorkflow.stepDo "wf-1" "fetch" (\() ->
+        let _ = @ref.inc runs
+        "payload-ok"
+      )
+      let r2 = @cloudflare.CfWorkflow.stepDo "wf-1" "fetch" (\() ->
+        let _ = @ref.inc runs
+        "should-not-run"
+      )
+      let _ = @cloudflare.CfWorkflow.completeInstance "wf-1" r2
+      r1 == "payload-ok" && r2 == "payload-ok" && @ref.get runs == 1 && @cloudflare.CfWorkflow.stepExecutionCount "wf-1" == 1
+    )
+      |> Effect.provide @cloudflare.CfWorkflowMemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue wfOk
+  let aiLayer = @cloudflare.CfAiMemoryLayer |> Layer.provideMerge @cloudflare.CfAiAsLanguageModelLayer
+  let aiReply =
+    (@ai.LanguageModel.generateText [@ai.userMsg "hello cloudflare"])
+      |> Effect.provide aiLayer
+      |> catch | @ai.AiError { code = _, message = _ } -> ""
+  let _ = @test.assertEq aiReply "[@cf/meta/llama-3.1-8b-instruct] hello cloudflare"
+  let emailOk =
+    (
+      let _ = @cloudflare.CfEmail.send (@cloudflare.CfEmailMessage { fromAddr = "a@example.com", toAddr = "b@example.com", subject = "hi", body = "ok" })
+      @cloudflare.CfEmail.sentCount () == 1
+    )
+      |> Effect.provide @cloudflare.CfEmailMemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue emailOk
+  let rlLayer = @cloudflare.DefaultCfRateLimitConfig |> Layer.provideMerge @cloudflare.CfRateLimitMemoryLayer
+  let rlOk =
+    (
+      let d1 = @cloudflare.CfRateLimit.check "ip-1"
+      let @cloudflare.RateLimitDecision { allowed, remaining, limit = _ } = d1
+      allowed && remaining == 9
+    )
+      |> Effect.provide rlLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue rlOk
+  let svcOk =
+    (
+      let _ = @cloudflare.CfServiceBinding.registerHandler "storage" (\req ->
+        let @cloudflare.CfRequest { method = _, url = _, path = _, headers = _, body, requestId = _, accountId = _, cfRay = _ } = req
+        @cloudflare.cfTextResponse 200 body
+      )
+      let req = @cloudflare.cfRequestPost "https://storage.internal/obj" "raw-passthrough" "req-1"
+      let resp = @cloudflare.CfServiceBinding.passthrough "storage" req
+      let @cloudflare.CfResponse { status, headers = _, body } = resp
+      status == 200 && body == "raw-passthrough"
+    )
+      |> Effect.provide @cloudflare.CfServiceBindingMemoryLayer
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  @test.assertTrue svcOk
+
+test "HttpMiddleware guards and @ui/@ui_web SSR and SSG responses" =
+  let snap = @cloudflare.cfEnvWithSecret "AUTH_TOKEN" "tok-123" (@cloudflare.cfEnvEmpty "r1" 1)
+  let handler = \req ->
+    @cloudflare.cfGuardedHandler "AUTH_TOKEN" (@array.fromList ["acct-1"]) (\_r ->
+      let node = @ui.uiText "Hello Edge"
+      @cloudflare.ssrNodeResponse "Edge Page" node
+    ) req
+  let okReq =
+    @cloudflare.cfRequestGet "https://edge.example.com/" "r1"
+      |> @cloudflare.cfRequestWithHeader "authorization" "Bearer tok-123"
+      |> @cloudflare.cfRequestWithAccount "acct-1"
+  let badAccReq =
+    @cloudflare.cfRequestGet "https://edge.example.com/" "r2"
+      |> @cloudflare.cfRequestWithHeader "authorization" "Bearer tok-123"
+      |> @cloudflare.cfRequestWithAccount "acct-evil"
+  let unauthReq = @cloudflare.cfRequestGet "https://edge.example.com/" "r3"
+  let (rOk, rForb, rUnauth) =
+    (@cloudflare.withPerRequestEnv snap (\() ->
+      (handler okReq, handler badAccReq, handler unauthReq)
+    ))
+      |> catch
+        | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } ->
+          (@cloudflare.cfTextResponse 500 "err", @cloudflare.cfTextResponse 500 "err", @cloudflare.cfTextResponse 500 "err")
+  let @cloudflare.CfResponse { status = sOk, headers = _, body = bOk } = rOk
+  let @cloudflare.CfResponse { status = sForb, headers = _, body = _ } = rForb
+  let @cloudflare.CfResponse { status = sUnauth, headers = _, body = _ } = rUnauth
+  let _ = @test.assertEq sOk 200
+  let _ = @test.assertTrue (@str.contains bOk "Hello Edge")
+  let _ = @test.assertEq sForb 403
+  let _ = @test.assertEq sUnauth 401
+  let ssgResp = @cloudflare.ssgTemplateResponse "Static" (@ui.TemplatePlan { tpRoot = @ui.uiText "Cached", tpBindings = @array.empty () }) 3600
+  let @cloudflare.CfResponse { status = sSsg, headers = _, body = bSsg } = ssgResp
+  let _ = @test.assertEq sSsg 200
+  @test.assertTrue (@str.contains bSsg "Cached")
+
+test "Worker JS emitter, hybrid rustfs resolver, workerd.capnp, and Scope lifecycle" =
+  let bR2 = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindR2, bindingName = "ASSETS", resourceName = "assets-bucket", targetService = "", className = "", required = true }
+  let bR2b = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindR2, bindingName = "LOGS", resourceName = "logs-bucket", targetService = "", className = "", required = true }
+  let bD1 = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindD1, bindingName = "DB", resourceName = "app-db", targetService = "", className = "", required = true }
+  let bSvc = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindService, bindingName = "STORAGE", resourceName = "", targetService = "storage-worker", className = "", required = true }
+  let entryCfg = @cloudflare.WorkerEntryConfig {
+    workerName = "gateway-worker",
+    wasmModulePath = "./gateway.wasm",
+    wasmMode = @cloudflare.CfWasmJspi,
+    compatibilityDate = "2026-12-01",
+    enableFetch = true,
+    enableScheduled = true,
+    enableQueue = true,
+    durableObjectClasses = @array.fromList ["SessionRoom"],
+    requiredSecrets = @array.fromList ["API_KEY"],
+    bindings = @array.fromList [bR2, bSvc]
+  }
+  let js = @cloudflare.emitWorkerEntryJs entryCfg
+  let jsValid =
+    match @cloudflare.validateWorkerEntryJs js with
+      | @result.Ok _ -> true
+      | @result.Err _ -> false
+  let _ = @test.assertTrue jsValid
+  let _ = @test.assertTrue (@str.contains js "WebAssembly.promising")
+  let _ = @test.assertTrue (@str.contains js "export class SessionRoom extends DurableObject")
+  let coreCfg = @cloudflare.WorkerEntryConfig {
+    workerName = "gateway-worker",
+    wasmModulePath = "./gateway.wasm",
+    wasmMode = @cloudflare.CfWasmCore,
+    compatibilityDate = "2026-12-01",
+    enableFetch = true,
+    enableScheduled = false,
+    enableQueue = false,
+    durableObjectClasses = @array.empty (),
+    requiredSecrets = @array.fromList ["API_KEY"],
+    bindings = @array.fromList [bR2]
+  }
+  let jsCore = @cloudflare.emitWorkerEntryJs coreCfg
+  let coreValid =
+    match @cloudflare.validateWorkerEntryJs jsCore with
+      | @result.Ok _ -> true
+      | @result.Err _ -> false
+  let _ = @test.assertTrue coreValid
+  let w1 = @cloudflare.ClusterWorkerSpec {
+    workerName = "gateway-worker",
+    modulePath = "./gateway.mjs",
+    compatibilityDate = "2026-12-01",
+    socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
+    healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 1000, timeoutMs = 500 },
+    bindings = @array.fromList [bSvc],
+    requiredSecrets = @array.fromList ["API_KEY"]
+  }
+  let w2 = @cloudflare.ClusterWorkerSpec {
+    workerName = "storage-worker",
+    modulePath = "./storage.mjs",
+    compatibilityDate = "2026-12-01",
+    socket = @cloudflare.SocketUnix "/tmp/storage.sock",
+    healthProbe = @cloudflare.HealthProbeSpec { path = "/healthz", intervalMs = 1000, timeoutMs = 500 },
+    bindings = @array.fromList [bR2, bR2b, bD1],
+    requiredSecrets = @array.empty ()
+  }
+  let topo = @cloudflare.ClusterTopology {
+    clusterName = "demo-cluster",
+    workers = @array.fromList [w1, w2],
+    externalServices = @map.empty ()
+  }
+  let localPlan = @cloudflare.resolveHybridResources topo (@cloudflare.defaultLocalEndpoints "/tmp/cf" 9000)
+  let _ = @test.assertTrue localPlan.rustfsPlan.enabled
+  let _ = @test.assertEq localPlan.spawnedDaemonCount 1
+  let _ = @test.assertEq (@array.len localPlan.rustfsPlan.bucketsToCreate) 2
+  let existCfg = @cloudflare.ExistingEndpointsConfig {
+    r2S3Endpoint = @option.Some "http://127.0.0.1:9999",
+    d1SqlitePath = @option.Some "/data/prod.sqlite",
+    kvEndpoint = @option.None,
+    queueEndpoint = @option.None,
+    dataRootDir = "/tmp/cf",
+    rustfsPort = 9000
+  }
+  let existPlan = @cloudflare.resolveHybridResources topo existCfg
+  let _ = @test.assertTrue (not existPlan.rustfsPlan.enabled)
+  let _ = @test.assertEq existPlan.spawnedDaemonCount 0
+  let capnpOk =
+    match @cloudflare.emitWorkerdCapnp topo localPlan with
+      | @result.Ok txt -> @str.contains txt "storage-worker" && @str.contains txt "r2:assets-bucket"
+      | @result.Err _ -> false
+  let _ = @test.assertTrue capnpOk
+  let scopeOk =
+    (@cloudflare.withScopedWorkerdCluster topo localPlan (\st ->
+      let @cloudflare.WorkerdClusterStatus { clusterName = _, state = _, rustfsRunning, workerdRunning, activeProcessCount, logs = _ } = st
+      activeProcessCount == 2 && rustfsRunning && workerdRunning
+    ))
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  @test.assertTrue scopeOk

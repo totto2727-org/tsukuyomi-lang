@@ -1,0 +1,197 @@
+-- Native workerd multi-cluster planner and Scope-managed lifecycle runner (@cf_deploy)
+-- Uses Effect DI (@platform.CommandExecutor) for all process launches; zero option-arg mocks.
+
+pub(all) record WorkerSocketAssignment {
+  workerName : String,
+  modulePath : String,
+  wasmPath : String,
+  compatibilityDate : String,
+  socket : @cloudflare.SocketKind,
+  healthProbe : @cloudflare.HealthProbeSpec
+}
+
+pub(all) record WorkerdClusterPlan {
+  topology : @cloudflare.ClusterTopology,
+  hybridPlan : @cloudflare.HybridResolutionPlan,
+  capnpConfig : String,
+  workerJsEntries : Map String String,
+  rustfsArgs : Array String,
+  workerdArgs : Array String
+}
+
+fn findAssignmentLoop : Array WorkerSocketAssignment -> Int -> Int -> String -> @option.Option WorkerSocketAssignment
+fn findAssignmentLoop assigns i n wName =
+  if i >= n then @option.None
+  else
+    let a = @array.get assigns i
+    if a.workerName == wName then @option.Some a
+    else findAssignmentLoop assigns (i + 1) n wName
+
+fn buildClusterSpecsAndEntries :
+  Array ExtractedResourceGraph -> Array WorkerSocketAssignment -> @cloudflare.WasmTargetMode ->
+  Int -> Int -> MutableArray @cloudflare.ClusterWorkerSpec -> Map String String ->
+  (Array @cloudflare.ClusterWorkerSpec, Map String String) ! [CfDeployError]
+fn buildClusterSpecsAndEntries graphs assigns wasmMode i n specsOut entriesAcc =
+  if i >= n then (@mutableArray.toArray specsOut, entriesAcc)
+  else
+    let g = @array.get graphs i
+    match findAssignmentLoop assigns 0 (@array.len assigns) g.workerName with
+      | @option.None ->
+        raise (cfDeployErrorMake TopologyInvalid g.workerName ("missing socket assignment for worker: " ++ g.workerName))
+      | @option.Some a ->
+        let entryCfg = resourceGraphToWorkerEntryConfig g a.wasmPath wasmMode a.compatibilityDate
+        let jsCode = @cloudflare.emitWorkerEntryJs entryCfg
+        let _ =
+          match @cloudflare.validateWorkerEntryJs jsCode with
+            | @result.Ok _ -> ()
+            | @result.Err issues ->
+              let first = if @array.len issues > 0 then @array.get issues 0 else "invalid generated JS"
+              raise (cfDeployErrorMake TopologyInvalid g.workerName first)
+        let wSpec = resourceGraphToClusterWorkerSpec g a.modulePath a.compatibilityDate a.socket a.healthProbe
+        let _ = @mutableArray.push specsOut wSpec
+        buildClusterSpecsAndEntries graphs assigns wasmMode (i + 1) n specsOut (@map.set entriesAcc g.workerName jsCode)
+
+pub fn planMultiCluster :
+  String ->
+  Array ExtractedResourceGraph ->
+  Array WorkerSocketAssignment ->
+  Map String String ->
+  @cloudflare.ExistingEndpointsConfig ->
+  @cloudflare.WasmTargetMode ->
+  String ->
+  WorkerdClusterPlan ! [CfDeployError]
+pub fn planMultiCluster clusterName graphs assigns externalServices endpoints wasmMode capnpPath =
+  let (workerSpecs, jsEntries) = buildClusterSpecsAndEntries graphs assigns wasmMode 0 (@array.len graphs) (@mutableArray.new ()) (@map.empty ())
+  let topo = @cloudflare.ClusterTopology {
+    clusterName = clusterName,
+    workers = workerSpecs,
+    externalServices = externalServices
+  }
+  let _ =
+    match @cloudflare.validateClusterTopology topo with
+      | @result.Ok _ -> ()
+      | @result.Err cfErr -> raise (cfDeployErrorFromCfError cfErr)
+  let hybridPlan = @cloudflare.resolveHybridResources topo endpoints
+  let capnp =
+    match @cloudflare.emitWorkerdCapnp topo hybridPlan with
+      | @result.Ok txt -> txt
+      | @result.Err cfErr -> raise (cfDeployErrorFromCfError cfErr)
+  let rustfsArgs =
+    if hybridPlan.rustfsPlan.enabled then
+      @array.fromList ["server", "--address", hybridPlan.rustfsPlan.listenAddress, hybridPlan.rustfsPlan.dataDir]
+    else
+      @array.empty ()
+  let workerdArgs = @array.fromList ["serve", capnpPath]
+  WorkerdClusterPlan {
+    topology = topo,
+    hybridPlan = hybridPlan,
+    capnpConfig = capnp,
+    workerJsEntries = jsEntries,
+    rustfsArgs = rustfsArgs,
+    workerdArgs = workerdArgs
+  }
+
+fn createBucketsLoop : Array String -> String -> Int -> Int -> Unit ! [CfDeployError] with { @platform.CommandExecutor }
+fn createBucketsLoop buckets endpointUrl i n =
+  if i >= n then ()
+  else
+    let bucket = @array.get buckets i
+    let rc =
+      (@platform.CommandExecutor.run "aws" (@array.fromList ["--endpoint-url", endpointUrl, "s3", "mb", "s3://" ++ bucket]))
+        |> catch
+          | @platform.PlatformError { kind = _, message } ->
+            raise (cfDeployErrorMake RustfsProvisionError bucket message)
+    if rc != 0 then
+      raise (cfDeployErrorMake RustfsProvisionError bucket ("failed to create rustfs bucket `" ++ bucket ++ "` (exit " ++ @int.toString rc ++ ")"))
+    else
+      createBucketsLoop buckets endpointUrl (i + 1) n
+
+pub fn clusterUp : WorkerdClusterPlan -> @cloudflare.WorkerdClusterStatus ! [CfDeployError] with { @platform.CommandExecutor }
+pub fn clusterUp plan =
+  let s0 = @cloudflare.wdInitStatus plan.topology.clusterName
+  let needRustfs = plan.hybridPlan.rustfsPlan.enabled
+  let s1 =
+    match @cloudflare.wdTransitionProvision s0 needRustfs with
+      | @result.Ok ok -> ok
+      | @result.Err cfErr -> raise (cfDeployErrorFromCfError cfErr)
+  let _ =
+    if needRustfs then
+      let rcRustfs =
+        (@platform.CommandExecutor.run "rustfs" plan.rustfsArgs)
+          |> catch
+            | @platform.PlatformError { kind = _, message } ->
+              let _ = @cloudflare.wdTransitionFailCleanup s1 message
+              raise (cfDeployErrorMake RustfsProvisionError plan.topology.clusterName message)
+      let _ =
+        if rcRustfs != 0 then
+          let _ = @cloudflare.wdTransitionFailCleanup s1 ("rustfs exited " ++ @int.toString rcRustfs)
+          raise (cfDeployErrorMake RustfsProvisionError plan.topology.clusterName ("rustfs failed with exit " ++ @int.toString rcRustfs))
+        else ()
+      (createBucketsLoop plan.hybridPlan.rustfsPlan.bucketsToCreate plan.hybridPlan.rustfsPlan.endpointUrl 0 (@array.len plan.hybridPlan.rustfsPlan.bucketsToCreate))
+        |> catch
+          | CfDeployError { kind, target, message } ->
+            let _ = @cloudflare.wdTransitionFailCleanup s1 message
+            raise (CfDeployError { kind = kind, target = target, message = message })
+    else ()
+  let s2 =
+    match @cloudflare.wdTransitionStart s1 with
+      | @result.Ok ok -> ok
+      | @result.Err cfErr ->
+        let p = @cloudflare.cfErrorToPayload cfErr
+        let _ = @cloudflare.wdTransitionFailCleanup s1 p.message
+        raise (cfDeployErrorFromCfError cfErr)
+  let rcWorkerd =
+    (@platform.CommandExecutor.run "workerd" plan.workerdArgs)
+      |> catch
+        | @platform.PlatformError { kind = _, message } ->
+          let _ = @cloudflare.wdTransitionFailCleanup s2 message
+          raise (cfDeployErrorMake WorkerdLifecycleError plan.topology.clusterName message)
+  if rcWorkerd != 0 then
+    let _ = @cloudflare.wdTransitionFailCleanup s2 ("workerd exited " ++ @int.toString rcWorkerd)
+    raise (cfDeployErrorMake WorkerdLifecycleError plan.topology.clusterName ("workerd failed with exit " ++ @int.toString rcWorkerd))
+  else
+    match @cloudflare.wdTransitionHealthy s2 with
+      | @result.Ok ok -> ok
+      | @result.Err cfErr ->
+        let p = @cloudflare.cfErrorToPayload cfErr
+        let _ = @cloudflare.wdTransitionFailCleanup s2 p.message
+        raise (cfDeployErrorFromCfError cfErr)
+
+pub fn clusterDown : @cloudflare.WorkerdClusterStatus -> @cloudflare.WorkerdClusterStatus ! [CfDeployError]
+pub fn clusterDown st =
+  match @cloudflare.wdTransitionDrain st with
+    | @result.Ok dr ->
+      match @cloudflare.wdTransitionStop dr with
+        | @result.Ok stopped -> stopped
+        | @result.Err cfErr -> raise (cfDeployErrorFromCfError cfErr)
+    | @result.Err _ ->
+      @cloudflare.wdTransitionFailCleanup st "forced shutdown"
+
+pub fn clusterStatusJson : @cloudflare.WorkerdClusterStatus -> String
+pub fn clusterStatusJson st =
+  let fields = @map.empty ()
+  let fields1 = @map.set fields "clusterName" (@json.JString st.clusterName)
+  let fields2 = @map.set fields1 "state" (@json.JString (@cloudflare.wdStateName st.state))
+  let fields3 = @map.set fields2 "rustfsRunning" (@json.JBool st.rustfsRunning)
+  let fields4 = @map.set fields3 "workerdRunning" (@json.JBool st.workerdRunning)
+  let fields5 = @map.set fields4 "activeProcessCount" (@json.JInt st.activeProcessCount)
+  let fields6 = @map.set fields5 "logCount" (@json.JInt (@array.len st.logs))
+  @json.stringify (@json.JObject fields6)
+
+pub fn clusterLogs : @cloudflare.WorkerdClusterStatus -> Array String
+pub fn clusterLogs st = st.logs
+
+pub fn withManagedWorkerdCluster :
+  WorkerdClusterPlan ->
+  (@cloudflare.WorkerdClusterStatus -> a ! [CfDeployError]) ->
+  a ! [CfDeployError] with { @platform.CommandExecutor }
+pub fn withManagedWorkerdCluster plan body =
+  @scope.acquireRelease
+    (\() -> clusterUp plan)
+    (\st ->
+      let _ =
+        (clusterDown st)
+          |> catch | CfDeployError { kind = _, target = _, message = _ } -> st
+      ()
+    )
+    (\st -> body st)

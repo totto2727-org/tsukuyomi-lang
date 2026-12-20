@@ -1,0 +1,253 @@
+-- Declarative Cloudflare deploy planner and diff engine (@cf_deploy)
+-- Ready for `tky cf dev|deploy|preview|rollback|tail|resources`.
+
+pub(all) type CfCliCommand =
+  | CfDev
+  | CfDeploy
+  | CfPreview
+  | CfRollback
+  | CfTail
+  | CfResources
+  deriving (Schema)
+
+pub(all) record RemoteDeploymentState {
+  workerName : String,
+  currentVersion : @option.Option String,
+  previousVersion : @option.Option String,
+  existingBindings : Array String,
+  provisionedSecrets : Array String,
+  appliedMigrations : Array String
+} deriving (Schema)
+
+pub(all) type ResourceDiffKind =
+  | DiffAdd
+  | DiffKeep
+  | DiffRemove
+  deriving (Schema)
+
+pub(all) record ResourceDiffItem {
+  diffKind : ResourceDiffKind,
+  bindingName : String,
+  resourceKind : String,
+  resourceName : String
+} deriving (Schema)
+
+pub(all) type DeployStageKind =
+  | StageBuildWasm
+  | StageEmitWorkerEntry
+  | StageProvisionResources
+  | StageD1Migrate
+  | StageDeployWorker
+  | StageRollbackVersion
+  | StageStartLocalCluster
+  | StageStreamTail
+  | StageReportResources
+  deriving (Schema)
+
+pub(all) record DeployStageStep {
+  stage : DeployStageKind,
+  description : String,
+  command : String
+} deriving (Schema)
+
+pub(all) record CfDeployPlan {
+  cliCommand : CfCliCommand,
+  workerName : String,
+  targetVersion : String,
+  diffs : Array ResourceDiffItem,
+  stages : Array DeployStageStep,
+  missingSecrets : Array String,
+  pendingMigrations : Array String
+} deriving (Schema)
+
+pub fn cliCommandName : CfCliCommand -> String
+pub fn cliCommandName cmd =
+  match cmd with
+    | CfDev -> "dev"
+    | CfDeploy -> "deploy"
+    | CfPreview -> "preview"
+    | CfRollback -> "rollback"
+    | CfTail -> "tail"
+    | CfResources -> "resources"
+
+fn arrContains : Array String -> Int -> Int -> String -> Bool
+fn arrContains xs i n target =
+  if i >= n then false
+  else if @array.get xs i == target then true
+  else arrContains xs (i + 1) n target
+
+fn collectMissingSecretsLoop : Array String -> Array String -> Int -> Int -> MutableArray String -> Array String
+fn collectMissingSecretsLoop required provisioned i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let s = @array.get required i
+    let _ = if arrContains provisioned 0 (@array.len provisioned) s then () else @mutableArray.push out s
+    collectMissingSecretsLoop required provisioned (i + 1) n out
+
+fn collectPendingMigrationsLoop : Array String -> Array String -> Int -> Int -> MutableArray String -> Array String
+fn collectPendingMigrationsLoop desired applied i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let m = @array.get desired i
+    let _ = if arrContains applied 0 (@array.len applied) m then () else @mutableArray.push out m
+    collectPendingMigrationsLoop desired applied (i + 1) n out
+
+fn diffAddOrKeepLoop :
+  Array @cloudflare.WorkerBindingEntry -> Array String -> Int -> Int ->
+  MutableSet String -> MutableArray ResourceDiffItem -> Unit
+fn diffAddOrKeepLoop desired existing i n desiredNames out =
+  if i >= n then ()
+  else
+    let b = @array.get desired i
+    let _ = @mutableSet.add desiredNames b.bindingName
+    let kind = if arrContains existing 0 (@array.len existing) b.bindingName then DiffKeep else DiffAdd
+    let _ = @mutableArray.push out (ResourceDiffItem {
+      diffKind = kind,
+      bindingName = b.bindingName,
+      resourceKind = @cloudflare.bindingKindName b.kind,
+      resourceName = if @str.len b.resourceName > 0 then b.resourceName else b.targetService
+    })
+    diffAddOrKeepLoop desired existing (i + 1) n desiredNames out
+
+fn diffRemoveLoop : Array String -> Int -> Int -> MutableSet String -> MutableArray ResourceDiffItem -> Unit
+fn diffRemoveLoop existing i n desiredNames out =
+  if i >= n then ()
+  else
+    let name = @array.get existing i
+    let _ =
+      if @mutableSet.has desiredNames name then ()
+      else @mutableArray.push out (ResourceDiffItem {
+        diffKind = DiffRemove,
+        bindingName = name,
+        resourceKind = "unknown",
+        resourceName = name
+      })
+    diffRemoveLoop existing (i + 1) n desiredNames out
+
+pub fn diffExtractedVsRemote : ExtractedResourceGraph -> RemoteDeploymentState -> Array ResourceDiffItem
+pub fn diffExtractedVsRemote graph remote =
+  let desiredNames = @mutableSet.new ()
+  let out = @mutableArray.new ()
+  let _ = diffAddOrKeepLoop graph.bindings remote.existingBindings 0 (@array.len graph.bindings) desiredNames out
+  let _ = diffRemoveLoop remote.existingBindings 0 (@array.len remote.existingBindings) desiredNames out
+  @mutableArray.toArray out
+
+pub fn buildCfDeployPlan :
+  CfCliCommand -> ExtractedResourceGraph -> RemoteDeploymentState -> CfDeployPlan ! [CfDeployError]
+pub fn buildCfDeployPlan cmd graph remote =
+  let diffs = diffExtractedVsRemote graph remote
+  let missingSecrets = collectMissingSecretsLoop graph.requiredSecrets remote.provisionedSecrets 0 (@array.len graph.requiredSecrets) (@mutableArray.new ())
+  let pendingMigs = collectPendingMigrationsLoop graph.d1Migrations remote.appliedMigrations 0 (@array.len graph.d1Migrations) (@mutableArray.new ())
+  match cmd with
+    | CfDeploy ->
+      if @array.len missingSecrets > 0 then
+        let first = @array.get missingSecrets 0
+        raise (cfDeployErrorMake MissingRequiredSecret first ("cannot deploy without required secret: " ++ first))
+      else
+        let ver = "deploy-" ++ graph.workerName ++ "-next"
+        let stages = @array.fromList [
+          DeployStageStep { stage = StageBuildWasm, description = "Build Wasm artifact for " ++ graph.workerName, command = "tky build --target wasm-jspi" },
+          DeployStageStep { stage = StageEmitWorkerEntry, description = "Emit thin per-request Workers JS entry", command = "tky cf emit-entry " ++ graph.workerName },
+          DeployStageStep { stage = StageProvisionResources, description = "Provision added Cloudflare bindings", command = "tky cf resources --apply " ++ graph.workerName },
+          DeployStageStep { stage = StageD1Migrate, description = "Apply pending D1 migrations (" ++ @int.toString (@array.len pendingMigs) ++ ")", command = "tky cf d1-migrate " ++ graph.workerName },
+          DeployStageStep { stage = StageDeployWorker, description = "Publish Worker version " ++ ver, command = "tky cf deploy --version " ++ ver }
+        ]
+        CfDeployPlan {
+          cliCommand = cmd,
+          workerName = graph.workerName,
+          targetVersion = ver,
+          diffs = diffs,
+          stages = stages,
+          missingSecrets = missingSecrets,
+          pendingMigrations = pendingMigs
+        }
+    | CfPreview ->
+      if @array.len missingSecrets > 0 then
+        let first = @array.get missingSecrets 0
+        raise (cfDeployErrorMake MissingRequiredSecret first ("cannot build preview without required secret: " ++ first))
+      else
+        let ver = "preview-" ++ graph.workerName
+        let stages = @array.fromList [
+          DeployStageStep { stage = StageBuildWasm, description = "Build Wasm preview artifact", command = "tky build --target wasm-jspi" },
+          DeployStageStep { stage = StageEmitWorkerEntry, description = "Emit thin preview Worker JS entry", command = "tky cf emit-entry --preview " ++ graph.workerName },
+          DeployStageStep { stage = StageDeployWorker, description = "Upload preview Worker version", command = "tky cf preview " ++ graph.workerName }
+        ]
+        CfDeployPlan {
+          cliCommand = cmd,
+          workerName = graph.workerName,
+          targetVersion = ver,
+          diffs = diffs,
+          stages = stages,
+          missingSecrets = missingSecrets,
+          pendingMigrations = pendingMigs
+        }
+    | CfRollback ->
+      match remote.previousVersion with
+        | @option.None ->
+          raise (cfDeployErrorMake RollbackUnavailable graph.workerName "no previous deployment version available for rollback")
+        | @option.Some prevVer ->
+          let stages = @array.fromList [
+            DeployStageStep { stage = StageRollbackVersion, description = "Rollback Worker traffic to " ++ prevVer, command = "tky cf rollback " ++ graph.workerName ++ " --to " ++ prevVer }
+          ]
+          CfDeployPlan {
+            cliCommand = cmd,
+            workerName = graph.workerName,
+            targetVersion = prevVer,
+            diffs = diffs,
+            stages = stages,
+            missingSecrets = missingSecrets,
+            pendingMigrations = pendingMigs
+          }
+    | CfDev ->
+      let stages = @array.fromList [
+        DeployStageStep { stage = StageBuildWasm, description = "Build local Wasm module", command = "tky build --target wasm-core" },
+        DeployStageStep { stage = StageEmitWorkerEntry, description = "Emit thin Worker JS entry", command = "tky cf emit-entry --dev " ++ graph.workerName },
+        DeployStageStep { stage = StageStartLocalCluster, description = "Start hybrid workerd + rustfs (if no existing S3)", command = "tky cf dev " ++ graph.workerName }
+      ]
+      CfDeployPlan {
+        cliCommand = cmd,
+        workerName = graph.workerName,
+        targetVersion = "local-dev",
+        diffs = diffs,
+        stages = stages,
+        missingSecrets = missingSecrets,
+        pendingMigrations = pendingMigs
+      }
+    | CfTail ->
+      let ver =
+        match remote.currentVersion with
+          | @option.Some v -> v
+          | @option.None -> "live"
+      let stages = @array.fromList [
+        DeployStageStep { stage = StageStreamTail, description = "Stream live Worker logs for " ++ graph.workerName, command = "tky cf tail " ++ graph.workerName }
+      ]
+      CfDeployPlan {
+        cliCommand = cmd,
+        workerName = graph.workerName,
+        targetVersion = ver,
+        diffs = diffs,
+        stages = stages,
+        missingSecrets = missingSecrets,
+        pendingMigrations = pendingMigs
+      }
+    | CfResources ->
+      let ver =
+        match remote.currentVersion with
+          | @option.Some v -> v
+          | @option.None -> "unprovisioned"
+      let stages = @array.fromList [
+        DeployStageStep { stage = StageReportResources, description = "Inspect extracted vs remote Cloudflare bindings", command = "tky cf resources " ++ graph.workerName }
+      ]
+      CfDeployPlan {
+        cliCommand = cmd,
+        workerName = graph.workerName,
+        targetVersion = ver,
+        diffs = diffs,
+        stages = stages,
+        missingSecrets = missingSecrets,
+        pendingMigrations = pendingMigs
+      }
+
+pub fn formatDeployPlanJson : CfDeployPlan -> String
+pub fn formatDeployPlanJson plan =
+  @schema.encodeString CfDeployPlan.schema plan

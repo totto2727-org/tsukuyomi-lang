@@ -1,0 +1,159 @@
+-- Conformance adapter wiring WorkerdMulticlusterLifecycle FSL 5 testplan to real @cloudflare lifecycle transitions
+
+record WdModelState {
+  status : @cloudflare.WorkerdClusterStatus,
+  topologyValid : Bool,
+  needsRustfs : Bool
+}
+
+fn initWdModel : Unit -> WdModelState
+fn initWdModel () =
+  WdModelState {
+    status = @cloudflare.wdInitStatus "conf-cluster",
+    topologyValid = true,
+    needsRustfs = true
+  }
+
+fn makeTopoForFlag : Bool -> @cloudflare.ClusterTopology
+fn makeTopoForFlag valid =
+  let bSvc = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindService,
+    bindingName = "BACKEND",
+    resourceName = "",
+    targetService = if valid then "storage" else "dangling",
+    className = "",
+    required = true
+  }
+  let gw = @cloudflare.ClusterWorkerSpec {
+    workerName = "gateway", modulePath = "./gw.mjs", compatibilityDate = "2026-12-01",
+    socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
+    healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 1000, timeoutMs = 500 },
+    bindings = @array.fromList [bSvc], requiredSecrets = @array.empty ()
+  }
+  let st = @cloudflare.ClusterWorkerSpec {
+    workerName = "storage", modulePath = "./st.mjs", compatibilityDate = "2026-12-01",
+    socket = @cloudflare.SocketUnix "/tmp/st.sock",
+    healthProbe = @cloudflare.HealthProbeSpec { path = "/healthz", intervalMs = 1000, timeoutMs = 500 },
+    bindings = @array.empty (), requiredSecrets = @array.empty ()
+  }
+  @cloudflare.ClusterTopology {
+    clusterName = "conf-cluster",
+    workers = @array.fromList [gw, st],
+    externalServices = @map.empty ()
+  }
+
+fn observeWdState : WdModelState -> Map String @json.JsonValue
+fn observeWdState st =
+  let m0 = @map.empty ()
+  let m1 = @map.set m0 "phase" (@json.JString (@cloudflare.wdStateName st.status.state))
+  let m2 = @map.set m1 "topology_valid" (@json.JBool st.topologyValid)
+  let m3 = @map.set m2 "needs_rustfs" (@json.JBool st.needsRustfs)
+  let m4 = @map.set m3 "rustfs_alive" (@json.JBool st.status.rustfsRunning)
+  let m5 = @map.set m4 "workerd_alive" (@json.JBool st.status.workerdRunning)
+  @map.set m5 "scope_handles" (@json.JInt st.status.activeProcessCount)
+
+fn stepWdModel : MutableArray WdModelState -> String -> @oracle.StepOutcome
+fn stepWdModel box action =
+  let st = @mutableArray.get box 0
+  let phase = @cloudflare.wdStateName st.status.state
+  match action with
+    | "set_topology_valid" ->
+      if phase == "Stopped" && not st.topologyValid then
+        let _ = @mutableArray.set box 0 (WdModelState { status = st.status, topologyValid = true, needsRustfs = st.needsRustfs })
+        @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "set_topology_dangling" ->
+      if phase == "Stopped" && st.topologyValid then
+        let _ = @mutableArray.set box 0 (WdModelState { status = st.status, topologyValid = false, needsRustfs = st.needsRustfs })
+        @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "toggle_needs_rustfs" ->
+      if phase == "Stopped" then
+        let _ = @mutableArray.set box 0 (WdModelState { status = st.status, topologyValid = st.topologyValid, needsRustfs = not st.needsRustfs })
+        @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "begin_provision_with_rustfs" ->
+      if phase == "Stopped" && st.topologyValid && st.needsRustfs then
+        match @cloudflare.validateClusterTopology (makeTopoForFlag true) with
+          | @result.Err _ -> @oracle.stepRejected "topology_invalid"
+          | @result.Ok _ ->
+            match @cloudflare.wdTransitionProvision st.status true with
+              | @result.Err _ -> @oracle.stepRejected "requires_failed"
+              | @result.Ok next ->
+                let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+                @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "begin_provision_no_rustfs" ->
+      if phase == "Stopped" && st.topologyValid && not st.needsRustfs then
+        match @cloudflare.validateClusterTopology (makeTopoForFlag true) with
+          | @result.Err _ -> @oracle.stepRejected "topology_invalid"
+          | @result.Ok _ ->
+            match @cloudflare.wdTransitionProvision st.status false with
+              | @result.Err _ -> @oracle.stepRejected "requires_failed"
+              | @result.Ok next ->
+                let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+                @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "provision_fail_cleanup" ->
+      if phase == "Provisioning" then
+        let next = @cloudflare.wdTransitionFailCleanup st.status "provision error"
+        let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+        @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "start_workerd_with_rustfs" ->
+      if phase == "Provisioning" && st.needsRustfs && st.status.rustfsRunning then
+        match @cloudflare.wdTransitionStart st.status with
+          | @result.Err _ -> @oracle.stepRejected "requires_failed"
+          | @result.Ok next ->
+            let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+            @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "start_workerd_no_rustfs" ->
+      if phase == "Provisioning" && not st.needsRustfs && not st.status.rustfsRunning then
+        match @cloudflare.wdTransitionStart st.status with
+          | @result.Err _ -> @oracle.stepRejected "requires_failed"
+          | @result.Ok next ->
+            let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+            @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "start_fail_cleanup" ->
+      if phase == "Starting" then
+        let next = @cloudflare.wdTransitionFailCleanup st.status "workerd start error"
+        let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+        @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "healthcheck_ok" ->
+      if phase == "Starting" && st.status.workerdRunning then
+        match @cloudflare.wdTransitionHealthy st.status with
+          | @result.Err _ -> @oracle.stepRejected "requires_failed"
+          | @result.Ok next ->
+            let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+            @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "begin_drain" ->
+      if phase == "Healthy" then
+        match @cloudflare.wdTransitionDrain st.status with
+          | @result.Err _ -> @oracle.stepRejected "requires_failed"
+          | @result.Ok next ->
+            let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+            @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | "finish_stop" ->
+      if phase == "Draining" then
+        match @cloudflare.wdTransitionStop st.status with
+          | @result.Err _ -> @oracle.stepRejected "requires_failed"
+          | @result.Ok next ->
+            let _ = @mutableArray.set box 0 (WdModelState { status = next, topologyValid = st.topologyValid, needsRustfs = st.needsRustfs })
+            @oracle.stepOk ()
+      else @oracle.stepRejected "requires_failed"
+    | _ -> @oracle.stepRejected "unknown_action"
+
+pub fn makeWorkerdLifecycleAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn makeWorkerdLifecycleAdapter () =
+  let box = @mutableArray.new ()
+  let _ = @mutableArray.push box (initWdModel ())
+  @oracle.ConformanceAdapter {
+    reset = \() -> @mutableArray.set box 0 (initWdModel ()),
+    step = \action _params -> stepWdModel box action,
+    observe = \() -> observeWdState (@mutableArray.get box 0)
+  }

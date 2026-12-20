@@ -1,0 +1,185 @@
+-- Blackbox tests for compiler/cf_deploy (@cf_deploy)
+
+test "AST extractor derives Cloudflare bindings, secrets, services, routes, crons, DO, and workflows" =
+  let gwSrc =
+    "pub fn handleFetch : CfRequest -> CfResponse ! [CfError] with { CfD1, CfR2, CfKv, CfQueue, CfAi, CfEmail, CfRateLimit, CfServiceBinding, CfSecret }\n"
+      ++ "pub fn handleFetch req =\n"
+      ++ "  let _ = CfSecret.requireNonEmpty \"API_TOKEN\"\n"
+      ++ "  let _ = routerAdd \"GET\" \"/health\" \"health\"\n"
+      ++ "  let _ = registerCron \"*/5 * * * *\"\n"
+      ++ "  let _ = registerR2Bucket \"ASSETS\" \"assets-bucket\"\n"
+      ++ "  let _ = registerD1Database \"DB\" \"app-db\"\n"
+      ++ "  let _ = CfWorkflow.createInstance \"wf-1\" \"OrderFlow\"\n"
+      ++ "  let _ = CfDurableObject.acceptWebSocket \"s1\" \"ChatRoom\"\n"
+      ++ "  CfServiceBinding.passthrough \"storage-worker\" req\n"
+  let stSrc =
+    "pub fn handleFetch : CfRequest -> CfResponse ! [CfError] with { CfR2, CfD1 }\n"
+      ++ "pub fn handleFetch _req =\n"
+      ++ "  let _ = registerR2Bucket \"ASSETS\" \"assets-bucket\"\n"
+      ++ "  let _ = registerR2Bucket \"LOGS\" \"logs-bucket\"\n"
+      ++ "  let _ = registerD1Database \"DB\" \"app-db\"\n"
+      ++ "  let _ = CfD1.exec \"CREATE TABLE users (id INT)\" []\n"
+      ++ "  cfTextResponse 200 \"ok\"\n"
+  let gwRes =
+    (@cf_deploy.extractResourceGraphFromSource "gateway-worker" "gateway.tky" gwSrc)
+      |> catch
+        | @cf_deploy.CfDeployError { kind = _, target = _, message } ->
+          let _ = @io.eprintln message
+          @cf_deploy.ExtractedResourceGraph {
+            workerName = "", sourceFile = "", bindings = @array.empty (),
+            requiredSecrets = @array.empty (), serviceTargets = @array.empty (),
+            routes = @array.empty (), crons = @array.empty (),
+            durableObjectClasses = @array.empty (), workflows = @array.empty (),
+            d1Migrations = @array.empty (), hasFetch = false, hasScheduled = false, hasQueue = false
+          }
+  let _ = @test.assertEq gwRes.workerName "gateway-worker"
+  let _ = @test.assertTrue gwRes.hasFetch
+  let _ = @test.assertTrue gwRes.hasScheduled
+  let _ = @test.assertTrue gwRes.hasQueue
+  let _ = @test.assertEq (@array.len gwRes.requiredSecrets) 1
+  let _ = @test.assertEq (@array.get gwRes.requiredSecrets 0) "API_TOKEN"
+  let _ = @test.assertEq (@array.len gwRes.serviceTargets) 1
+  let _ = @test.assertEq (@array.get gwRes.serviceTargets 0) "storage-worker"
+  let _ = @test.assertEq (@array.len gwRes.durableObjectClasses) 1
+  let _ = @test.assertEq (@array.len gwRes.workflows) 1
+  let stRes =
+    (@cf_deploy.extractResourceGraphFromSource "storage-worker" "storage.tky" stSrc)
+      |> catch
+        | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } ->
+          @cf_deploy.ExtractedResourceGraph {
+            workerName = "", sourceFile = "", bindings = @array.empty (),
+            requiredSecrets = @array.empty (), serviceTargets = @array.empty (),
+            routes = @array.empty (), crons = @array.empty (),
+            durableObjectClasses = @array.empty (), workflows = @array.empty (),
+            d1Migrations = @array.empty (), hasFetch = false, hasScheduled = false, hasQueue = false
+          }
+  let _ = @test.assertEq (@array.len stRes.d1Migrations) 1
+  -- Plan diff & strict missing-secret gate
+  let emptyRemote = @cf_deploy.RemoteDeploymentState {
+    workerName = "gateway-worker",
+    currentVersion = @option.None,
+    previousVersion = @option.None,
+    existingBindings = @array.empty (),
+    provisionedSecrets = @array.empty (),
+    appliedMigrations = @array.empty ()
+  }
+  let missingSecretRejected =
+    (
+      let _ = @cf_deploy.buildCfDeployPlan @cf_deploy.CfDeploy gwRes emptyRemote
+      false
+    )
+      |> catch
+        | @cf_deploy.CfDeployError { kind, target = _, message = _ } ->
+          @cf_deploy.cfDeployErrorKindName kind == "missing_required_secret"
+  let _ = @test.assertTrue missingSecretRejected
+  let rollbackRejected =
+    (
+      let _ = @cf_deploy.buildCfDeployPlan @cf_deploy.CfRollback gwRes emptyRemote
+      false
+    )
+      |> catch
+        | @cf_deploy.CfDeployError { kind, target = _, message = _ } ->
+          @cf_deploy.cfDeployErrorKindName kind == "rollback_unavailable"
+  let _ = @test.assertTrue rollbackRejected
+  let readyRemote = @cf_deploy.RemoteDeploymentState {
+    workerName = "gateway-worker",
+    currentVersion = @option.Some "v2",
+    previousVersion = @option.Some "v1",
+    existingBindings = @array.fromList ["DB"],
+    provisionedSecrets = @array.fromList ["API_TOKEN"],
+    appliedMigrations = @array.empty ()
+  }
+  let deployOk =
+    (
+      let p = @cf_deploy.buildCfDeployPlan @cf_deploy.CfDeploy gwRes readyRemote
+      @array.len p.stages == 5 && @str.contains (@cf_deploy.formatDeployPlanJson p) "StageDeployWorker"
+    )
+      |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> false
+  let _ = @test.assertTrue deployOk
+  let rbOk =
+    (
+      let p = @cf_deploy.buildCfDeployPlan @cf_deploy.CfRollback gwRes readyRemote
+      p.targetVersion == "v1"
+    )
+      |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> false
+  @test.assertTrue rbOk
+
+test "multi-cluster planner wires two Workers, rejects dangling bindings, and resolves hybrid rustfs" =
+  let bSvcOk = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindService, bindingName = "STORAGE", resourceName = "", targetService = "storage-worker", className = "", required = true }
+  let bSvcBad = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindService, bindingName = "GHOST", resourceName = "", targetService = "missing-worker", className = "", required = true }
+  let bR2a = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindR2, bindingName = "ASSETS", resourceName = "assets", targetService = "", className = "", required = true }
+  let bR2b = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindR2, bindingName = "LOGS", resourceName = "logs", targetService = "", className = "", required = true }
+  let bD1 = @cloudflare.WorkerBindingEntry { kind = @cloudflare.BindD1, bindingName = "DB", resourceName = "app-db", targetService = "", className = "", required = true }
+  let gw = @cf_deploy.ExtractedResourceGraph {
+    workerName = "gateway-worker", sourceFile = "gw.tky",
+    bindings = @array.fromList [bSvcOk],
+    requiredSecrets = @array.fromList ["API_TOKEN"],
+    serviceTargets = @array.fromList ["storage-worker"],
+    routes = @array.fromList ["GET /"],
+    crons = @array.empty (),
+    durableObjectClasses = @array.empty (),
+    workflows = @array.empty (),
+    d1Migrations = @array.empty (),
+    hasFetch = true, hasScheduled = false, hasQueue = false
+  }
+  let st = @cf_deploy.ExtractedResourceGraph {
+    workerName = "storage-worker", sourceFile = "st.tky",
+    bindings = @array.fromList [bR2a, bR2b, bD1],
+    requiredSecrets = @array.empty (),
+    serviceTargets = @array.empty (),
+    routes = @array.empty (),
+    crons = @array.empty (),
+    durableObjectClasses = @array.empty (),
+    workflows = @array.empty (),
+    d1Migrations = @array.empty (),
+    hasFetch = true, hasScheduled = false, hasQueue = false
+  }
+  let assigns = @array.fromList [
+    @cf_deploy.WorkerSocketAssignment {
+      workerName = "gateway-worker", modulePath = "./gw.mjs", wasmPath = "./gw.wasm",
+      compatibilityDate = "2026-12-01",
+      socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
+      healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 1000, timeoutMs = 500 }
+    },
+    @cf_deploy.WorkerSocketAssignment {
+      workerName = "storage-worker", modulePath = "./st.mjs", wasmPath = "./st.wasm",
+      compatibilityDate = "2026-12-01",
+      socket = @cloudflare.SocketUnix "/tmp/st.sock",
+      healthProbe = @cloudflare.HealthProbeSpec { path = "/healthz", intervalMs = 1000, timeoutMs = 500 }
+    }
+  ]
+  let planOk =
+    (
+      let plan = @cf_deploy.planMultiCluster "test-cluster" (@array.fromList [gw, st]) assigns (@map.empty ()) (@cloudflare.defaultLocalEndpoints "/tmp/cf" 9000) @cloudflare.CfWasmJspi "/tmp/workerd.capnp"
+      let @cf_deploy.WorkerdClusterPlan { topology = _, hybridPlan, capnpConfig, workerJsEntries = _, rustfsArgs = _, workerdArgs = _ } = plan
+      let @cloudflare.HybridResolutionPlan { resources = _, rustfsPlan, sqliteFilesToInit = _, spawnedDaemonCount } = hybridPlan
+      let @cloudflare.RustfsLaunchPlan { enabled, listenAddress = _, endpointUrl = _, dataDir = _, bucketsToCreate } = rustfsPlan
+      enabled
+        && spawnedDaemonCount == 1
+        && @array.len bucketsToCreate == 2
+        && @str.contains capnpConfig "gateway-worker"
+        && @str.contains capnpConfig "storage-worker"
+        && @str.contains capnpConfig "unix:/tmp/st.sock"
+    )
+      |> catch | @cf_deploy.CfDeployError { kind = _, target = _, message = _ } -> false
+  let _ = @test.assertTrue planOk
+  let gwBad = @cf_deploy.ExtractedResourceGraph {
+    workerName = "gateway-worker", sourceFile = "gw.tky",
+    bindings = @array.fromList [bSvcBad],
+    requiredSecrets = @array.empty (),
+    serviceTargets = @array.fromList ["missing-worker"],
+    routes = @array.empty (), crons = @array.empty (),
+    durableObjectClasses = @array.empty (), workflows = @array.empty (),
+    d1Migrations = @array.empty (),
+    hasFetch = true, hasScheduled = false, hasQueue = false
+  }
+  let danglingRejected =
+    (
+      let _ = @cf_deploy.planMultiCluster "bad-cluster" (@array.fromList [gwBad, st]) assigns (@map.empty ()) (@cloudflare.defaultLocalEndpoints "/tmp/cf" 9000) @cloudflare.CfWasmCore "/tmp/workerd.capnp"
+      false
+    )
+      |> catch
+        | @cf_deploy.CfDeployError { kind, target = _, message = _ } ->
+          @cf_deploy.cfDeployErrorKindName kind == "dangling_service_binding"
+  @test.assertTrue danglingRejected
+

@@ -1,0 +1,455 @@
+-- Static .tky AST Effect capability resource-graph extractor (@cf_deploy)
+-- Derives all Cloudflare bindings, secrets, service targets, routes, crons, DO classes,
+-- and workflows directly from Tsukuyomi source AST without duplicate IaC manifests.
+
+pub(all) record ExtractedResourceGraph {
+  workerName : String,
+  sourceFile : String,
+  bindings : Array @cloudflare.WorkerBindingEntry,
+  requiredSecrets : Array String,
+  serviceTargets : Array String,
+  routes : Array String,
+  crons : Array String,
+  durableObjectClasses : Array String,
+  workflows : Array String,
+  d1Migrations : Array String,
+  hasFetch : Bool,
+  hasScheduled : Bool,
+  hasQueue : Bool
+} deriving (Schema)
+
+record ExtractAcc {
+  bindings : MutableArray @cloudflare.WorkerBindingEntry,
+  seenBindingKeys : MutableSet String,
+  secrets : MutableArray String,
+  seenSecrets : MutableSet String,
+  serviceTargets : MutableArray String,
+  seenServices : MutableSet String,
+  routes : MutableArray String,
+  seenRoutes : MutableSet String,
+  crons : MutableArray String,
+  seenCrons : MutableSet String,
+  doClasses : MutableArray String,
+  seenDoClasses : MutableSet String,
+  workflows : MutableArray String,
+  seenWorkflows : MutableSet String,
+  d1Migrations : MutableArray String,
+  seenMigrations : MutableSet String,
+  hasFetchRef : Ref,
+  hasScheduledRef : Ref,
+  hasQueueRef : Ref
+}
+
+fn newExtractAcc : Unit -> ExtractAcc
+fn newExtractAcc () =
+  ExtractAcc {
+    bindings = @mutableArray.new (),
+    seenBindingKeys = @mutableSet.new (),
+    secrets = @mutableArray.new (),
+    seenSecrets = @mutableSet.new (),
+    serviceTargets = @mutableArray.new (),
+    seenServices = @mutableSet.new (),
+    routes = @mutableArray.new (),
+    seenRoutes = @mutableSet.new (),
+    crons = @mutableArray.new (),
+    seenCrons = @mutableSet.new (),
+    doClasses = @mutableArray.new (),
+    seenDoClasses = @mutableSet.new (),
+    workflows = @mutableArray.new (),
+    seenWorkflows = @mutableSet.new (),
+    d1Migrations = @mutableArray.new (),
+    seenMigrations = @mutableSet.new (),
+    hasFetchRef = @ref.new 0,
+    hasScheduledRef = @ref.new 0,
+    hasQueueRef = @ref.new 0
+  }
+
+fn pushUnique : MutableArray String -> MutableSet String -> String -> Unit
+fn pushUnique arr seen val =
+  if @str.len val == 0 || @mutableSet.has seen val then ()
+  else
+    let _ = @mutableSet.add seen val
+    @mutableArray.push arr val
+
+fn recordBinding : ExtractAcc -> @cloudflare.WorkerBindingKind -> String -> String -> String -> String -> Bool -> Unit
+fn recordBinding acc kind bindingName resourceName targetService className required =
+  let key = @cloudflare.bindingKindName kind ++ ":" ++ bindingName ++ ":" ++ targetService ++ ":" ++ resourceName
+  if @mutableSet.has acc.seenBindingKeys key then ()
+  else
+    let _ = @mutableSet.add acc.seenBindingKeys key
+    @mutableArray.push acc.bindings (@cloudflare.WorkerBindingEntry {
+      kind = kind,
+      bindingName = bindingName,
+      resourceName = resourceName,
+      targetService = targetService,
+      className = className,
+      required = required
+    })
+
+fn recordCapabilityName : ExtractAcc -> String -> Unit
+fn recordCapabilityName acc capName =
+  match capName with
+    | "CfD1" -> recordBinding acc @cloudflare.BindD1 "DB" "default-d1" "" "" true
+    | "SqlClient" -> recordBinding acc @cloudflare.BindD1 "DB" "default-d1" "" "" true
+    | "CfR2" -> recordBinding acc @cloudflare.BindR2 "BUCKET" "default-r2" "" "" true
+    | "CfKv" -> recordBinding acc @cloudflare.BindKv "KV" "default-kv" "" "" true
+    | "CfQueue" ->
+      let _ = @ref.set acc.hasQueueRef 1
+      recordBinding acc @cloudflare.BindQueue "QUEUE" "default-queue" "" "" true
+    | "CfDurableObject" ->
+      recordBinding acc @cloudflare.BindDurableObject "DO" "default-do" "" "DefaultDurableObject" true
+    | "CfWorkflow" ->
+      recordBinding acc @cloudflare.BindWorkflow "WORKFLOW" "default-workflow" "" "" true
+    | "CfAi" -> recordBinding acc @cloudflare.BindAi "AI" "workers-ai" "" "" true
+    | "LanguageModel" -> recordBinding acc @cloudflare.BindAi "AI" "workers-ai" "" "" true
+    | "CfEmail" -> recordBinding acc @cloudflare.BindEmail "EMAIL" "default-email" "" "" true
+    | "CfRateLimit" -> recordBinding acc @cloudflare.BindRateLimit "RATE_LIMITER" "default-ratelimit" "" "" true
+    | "CfServiceBinding" -> ()
+    | "CfSecret" -> ()
+    | _ -> ()
+
+fn extractStrLit : @syn.Expr -> @option.Option String
+fn extractStrLit expr =
+  match expr with
+    | @syn.EStr s _ -> @option.Some s
+    | _ -> @option.None
+
+fn walkQName : ExtractAcc -> @syn.QName -> Unit
+fn walkQName acc q = recordCapabilityName acc q.name
+
+fn walkQNames : ExtractAcc -> List @syn.QName -> Int -> Int -> Unit
+fn walkQNames acc qs i n =
+  if i >= n then ()
+  else
+    let _ = walkQName acc (@list.get qs i)
+    walkQNames acc qs (i + 1) n
+
+fn walkTypeExpr : ExtractAcc -> @syn.TypeExpr -> Unit
+fn walkTypeExpr acc te =
+  match te with
+    | @syn.TyUnit -> ()
+    | @syn.TyVar _ _ -> ()
+    | @syn.TyNamed _ -> ()
+    | @syn.TyApp _ args -> walkTypeExprs acc args 0 (@list.len args)
+    | @syn.TyTuple elems -> walkTypeExprs acc elems 0 (@list.len elems)
+    | @syn.TyFn params ret _errs caps ->
+      let _ = walkTypeExprs acc params 0 (@list.len params)
+      let _ = walkTypeExpr acc ret
+      walkQNames acc caps 0 (@list.len caps)
+
+fn walkTypeExprs : ExtractAcc -> List @syn.TypeExpr -> Int -> Int -> Unit
+fn walkTypeExprs acc ts i n =
+  if i >= n then ()
+  else
+    let _ = walkTypeExpr acc (@list.get ts i)
+    walkTypeExprs acc ts (i + 1) n
+
+fn normalizeServiceBindingName : String -> String
+fn normalizeServiceBindingName target =
+  let n = @str.len target
+  let buf = @mutableBuffer.withCapacity n
+  let _ = upperSanitizeLoop target buf 0 n
+  let s = @mutableBuffer.toString buf
+  if @str.len s == 0 then "SVC" else "SVC_" ++ s
+
+fn upperSanitizeLoop : String -> MutableBuffer -> Int -> Int -> Unit
+fn upperSanitizeLoop s buf i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let out =
+      if b >= 97 && b <= 122 then b - 32
+      else if (b >= 65 && b <= 90) || (b >= 48 && b <= 57) then b
+      else 95
+    let _ = @mutableBuffer.pushByte buf out
+    upperSanitizeLoop s buf (i + 1) n
+
+fn inspectCallSemantics : ExtractAcc -> @syn.Expr -> List @syn.Expr -> Unit
+fn inspectCallSemantics acc callee args =
+  let nArgs = @list.len args
+  match callee with
+    | @syn.ECapOp cap op _ ->
+      let _ = recordCapabilityName acc cap.name
+      if cap.name == "CfSecret" && (op == "require" || op == "requireNonEmpty") && nArgs >= 1 then
+        match extractStrLit (@list.get args 0) with
+          | @option.Some key ->
+            let _ = pushUnique acc.secrets acc.seenSecrets key
+            recordBinding acc @cloudflare.BindSecret key key "" "" true
+          | @option.None -> ()
+      else if cap.name == "CfServiceBinding" && (op == "fetch" || op == "passthrough") && nArgs >= 1 then
+        match extractStrLit (@list.get args 0) with
+          | @option.Some tgt ->
+            let _ = pushUnique acc.serviceTargets acc.seenServices tgt
+            recordBinding acc @cloudflare.BindService (normalizeServiceBindingName tgt) tgt tgt "" true
+          | @option.None -> ()
+      else if cap.name == "CfWorkflow" && op == "createInstance" && nArgs >= 2 then
+        match extractStrLit (@list.get args 1) with
+          | @option.Some wfName ->
+            let _ = pushUnique acc.workflows acc.seenWorkflows wfName
+            recordBinding acc @cloudflare.BindWorkflow "WORKFLOW" wfName "" "" true
+          | @option.None -> ()
+      else if cap.name == "CfDurableObject" && op == "acceptWebSocket" && nArgs >= 2 then
+        match extractStrLit (@list.get args 1) with
+          | @option.Some cls ->
+            let _ = pushUnique acc.doClasses acc.seenDoClasses cls
+            recordBinding acc @cloudflare.BindDurableObject "DO" cls "" cls true
+          | @option.None -> ()
+      else if cap.name == "CfQueue" && (op == "consumeBatch" || op == "send" || op == "sendBatch") then
+        @ref.set acc.hasQueueRef 1
+      else if cap.name == "CfD1" && op == "exec" && nArgs >= 1 then
+        match extractStrLit (@list.get args 0) with
+          | @option.Some sqlText ->
+            if @str.contains sqlText "CREATE TABLE" || @str.contains sqlText "create table" then
+              pushUnique acc.d1Migrations acc.seenMigrations sqlText
+            else ()
+          | @option.None -> ()
+      else
+        ()
+    | @syn.EVar q ->
+      if (q.name == "requireSecretCf" || (q.alias == "config" && q.name == "string")) && nArgs >= 1 then
+        match extractStrLit (@list.get args 0) with
+          | @option.Some key ->
+            let _ = pushUnique acc.secrets acc.seenSecrets key
+            recordBinding acc @cloudflare.BindSecret key key "" "" true
+          | @option.None -> ()
+      else if q.name == "routerAdd" && nArgs >= 2 then
+        let mOpt = extractStrLit (@list.get args 0)
+        let pOpt = extractStrLit (@list.get args 1)
+        let _ = @ref.set acc.hasFetchRef 1
+        match mOpt with
+          | @option.Some m ->
+            match pOpt with
+              | @option.Some p -> pushUnique acc.routes acc.seenRoutes (m ++ " " ++ p)
+              | @option.None -> ()
+          | @option.None -> ()
+      else if (q.name == "registerCron" || q.name == "cronSchedule") && nArgs >= 1 then
+        let _ = @ref.set acc.hasScheduledRef 1
+        match extractStrLit (@list.get args 0) with
+          | @option.Some expr -> pushUnique acc.crons acc.seenCrons expr
+          | @option.None -> ()
+      else if (q.name == "withScopedDoWebSocket" || q.name == "registerDoClass") && nArgs >= 1 then
+        let clsIdx = if q.name == "withScopedDoWebSocket" && nArgs >= 2 then 1 else 0
+        match extractStrLit (@list.get args clsIdx) with
+          | @option.Some cls ->
+            let _ = pushUnique acc.doClasses acc.seenDoClasses cls
+            recordBinding acc @cloudflare.BindDurableObject "DO" cls "" cls true
+          | @option.None -> ()
+      else if q.name == "registerR2Bucket" && nArgs >= 2 then
+        match extractStrLit (@list.get args 0) with
+          | @option.Some bName ->
+            match extractStrLit (@list.get args 1) with
+              | @option.Some rName -> recordBinding acc @cloudflare.BindR2 bName rName "" "" true
+              | @option.None -> ()
+          | @option.None -> ()
+      else if q.name == "registerD1Database" && nArgs >= 2 then
+        match extractStrLit (@list.get args 0) with
+          | @option.Some bName ->
+            match extractStrLit (@list.get args 1) with
+              | @option.Some rName -> recordBinding acc @cloudflare.BindD1 bName rName "" "" true
+              | @option.None -> ()
+          | @option.None -> ()
+      else
+        ()
+    | _ -> ()
+
+fn walkExpr : ExtractAcc -> @syn.Expr -> Unit
+fn walkExpr acc expr =
+  match expr with
+    | @syn.EInt _ _ -> ()
+    | @syn.EBool _ _ -> ()
+    | @syn.EStr _ _ -> ()
+    | @syn.EUnit _ -> ()
+    | @syn.EVar _ -> ()
+    | @syn.ECapOp cap _ _ -> recordCapabilityName acc cap.name
+    | @syn.EOpTable ops _ -> walkLayerOps acc ops 0 (@list.len ops)
+    | @syn.ETuple elems _ -> walkExprs acc elems 0 (@list.len elems)
+    | @syn.EList elems _ -> walkExprs acc elems 0 (@list.len elems)
+    | @syn.ERecordLit _ fields _ -> walkFieldInits acc fields 0 (@list.len fields)
+    | @syn.EField inner _ _ -> walkExpr acc inner
+    | @syn.EApp callee args _ ->
+      let _ = inspectCallSemantics acc callee args
+      let _ = walkExpr acc callee
+      walkExprs acc args 0 (@list.len args)
+    | @syn.EUnary _ inner _ -> walkExpr acc inner
+    | @syn.EBinary _ lhs rhs _ ->
+      let _ = walkExpr acc lhs
+      walkExpr acc rhs
+    | @syn.EIf c t f _ ->
+      let _ = walkExpr acc c
+      let _ = walkExpr acc t
+      walkExpr acc f
+    | @syn.EMatch subj arms _ ->
+      let _ = walkExpr acc subj
+      walkMatchArms acc arms 0 (@list.len arms)
+    | @syn.EBlock stmts _ -> walkStmts acc stmts 0 (@list.len stmts)
+    | @syn.ELam _ body _ -> walkExpr acc body
+    | @syn.ERaise inner _ -> walkExpr acc inner
+    | @syn.ECatch inner arms _ ->
+      let _ = walkExpr acc inner
+      walkMatchArms acc arms 0 (@list.len arms)
+    | @syn.EProvide body lay _ ->
+      let _ = walkExpr acc body
+      walkExpr acc lay
+    | @syn.EProvideMerge left right _ ->
+      let _ = walkExpr acc left
+      walkExpr acc right
+    | @syn.EHandle body arms _ _ retBody _ ->
+      let _ = walkExpr acc body
+      let _ = walkHandleArms acc arms 0 (@list.len arms)
+      walkExpr acc retBody
+
+fn walkExprs : ExtractAcc -> List @syn.Expr -> Int -> Int -> Unit
+fn walkExprs acc xs i n =
+  if i >= n then ()
+  else
+    let _ = walkExpr acc (@list.get xs i)
+    walkExprs acc xs (i + 1) n
+
+fn walkStmts : ExtractAcc -> List @syn.Stmt -> Int -> Int -> Unit
+fn walkStmts acc stmts i n =
+  if i >= n then ()
+  else
+    let s = @list.get stmts i
+    let _ =
+      match s with
+        | @syn.StmtLet _ e -> walkExpr acc e
+        | @syn.StmtExpr e -> walkExpr acc e
+    walkStmts acc stmts (i + 1) n
+
+fn walkMatchArms : ExtractAcc -> List @syn.MatchArm -> Int -> Int -> Unit
+fn walkMatchArms acc arms i n =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = walkExpr acc arm.body
+    walkMatchArms acc arms (i + 1) n
+
+fn walkLayerOps : ExtractAcc -> List @syn.LayerOpDef -> Int -> Int -> Unit
+fn walkLayerOps acc ops i n =
+  if i >= n then ()
+  else
+    let op = @list.get ops i
+    let _ = walkExpr acc op.body
+    walkLayerOps acc ops (i + 1) n
+
+fn walkHandleArms : ExtractAcc -> List @syn.HandleOpArm -> Int -> Int -> Unit
+fn walkHandleArms acc arms i n =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = recordCapabilityName acc arm.cap.name
+    let _ = walkExpr acc arm.body
+    walkHandleArms acc arms (i + 1) n
+
+fn walkFieldInits : ExtractAcc -> List @syn.FieldInit -> Int -> Int -> Unit
+fn walkFieldInits acc fields i n =
+  if i >= n then ()
+  else
+    let fi = @list.get fields i
+    let _ = walkExpr acc fi.value
+    walkFieldInits acc fields (i + 1) n
+
+fn walkDecls : ExtractAcc -> List @syn.Decl -> Int -> Int -> Unit
+fn walkDecls acc decls i n =
+  if i >= n then ()
+  else
+    let d = @list.get decls i
+    let _ =
+      match d with
+        | @syn.DeclFnSig _ name ty _ _ _ ->
+          let _ = if name == "fetch" || name == "handleFetch" || name == "handleRequest" then @ref.set acc.hasFetchRef 1 else ()
+          let _ = if name == "scheduled" || name == "handleScheduled" then @ref.set acc.hasScheduledRef 1 else ()
+          let _ = if name == "queue" || name == "handleQueue" then @ref.set acc.hasQueueRef 1 else ()
+          walkTypeExpr acc ty
+        | @syn.DeclFnDef _ name _ body _ _ _ ->
+          let _ = if name == "fetch" || name == "handleFetch" || name == "handleRequest" then @ref.set acc.hasFetchRef 1 else ()
+          let _ = if name == "scheduled" || name == "handleScheduled" then @ref.set acc.hasScheduledRef 1 else ()
+          let _ = if name == "queue" || name == "handleQueue" then @ref.set acc.hasQueueRef 1 else ()
+          walkExpr acc body
+        | @syn.DeclLayer _ _ _ _ reqCaps kind _ ->
+          let _ = walkQNames acc reqCaps 0 (@list.len reqCaps)
+          match kind with
+            | @syn.LayerPure ops -> walkLayerOps acc ops 0 (@list.len ops)
+            | @syn.LayerEffect e -> walkExpr acc e
+            | @syn.LayerScoped acq rel mk ->
+              let _ = walkExpr acc acq
+              let _ = walkExpr acc rel
+              walkExpr acc mk
+        | _ -> ()
+    walkDecls acc decls (i + 1) n
+
+pub fn extractResourceGraphFromSource : String -> String -> String -> ExtractedResourceGraph ! [CfDeployError]
+pub fn extractResourceGraphFromSource workerName sourceFile src =
+  let modFile =
+    (@syn.parseSourceWithFile sourceFile src)
+      |> catch
+        | IoError { message } ->
+          raise (cfDeployErrorMake ParseFailed sourceFile message)
+  let acc = newExtractAcc ()
+  let _ = walkDecls acc modFile.decls 0 (@list.len modFile.decls)
+  let hasFetchVal = @ref.get acc.hasFetchRef != 0 || @mutableArray.len acc.routes > 0
+  let hasScheduledVal = @ref.get acc.hasScheduledRef != 0 || @mutableArray.len acc.crons > 0
+  let hasQueueVal = @ref.get acc.hasQueueRef != 0
+  ExtractedResourceGraph {
+    workerName = workerName,
+    sourceFile = sourceFile,
+    bindings = @mutableArray.toArray acc.bindings,
+    requiredSecrets = @mutableArray.toArray acc.secrets,
+    serviceTargets = @mutableArray.toArray acc.serviceTargets,
+    routes = @mutableArray.toArray acc.routes,
+    crons = @mutableArray.toArray acc.crons,
+    durableObjectClasses = @mutableArray.toArray acc.doClasses,
+    workflows = @mutableArray.toArray acc.workflows,
+    d1Migrations = @mutableArray.toArray acc.d1Migrations,
+    hasFetch = hasFetchVal,
+    hasScheduled = hasScheduledVal,
+    hasQueue = hasQueueVal
+  }
+
+pub fn extractMultiWorkerGraphs :
+  Array (String, String, String) -> Array ExtractedResourceGraph ! [CfDeployError]
+pub fn extractMultiWorkerGraphs specs =
+  extractMultiLoop specs 0 (@array.len specs) (@mutableArray.new ())
+
+fn extractMultiLoop :
+  Array (String, String, String) -> Int -> Int -> MutableArray ExtractedResourceGraph -> Array ExtractedResourceGraph ! [CfDeployError]
+fn extractMultiLoop specs i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let (wName, filePath, src) = @array.get specs i
+    let g = extractResourceGraphFromSource wName filePath src
+    let _ = @mutableArray.push out g
+    extractMultiLoop specs (i + 1) n out
+
+pub fn resourceGraphToWorkerEntryConfig :
+  ExtractedResourceGraph -> String -> @cloudflare.WasmTargetMode -> String -> @cloudflare.WorkerEntryConfig
+pub fn resourceGraphToWorkerEntryConfig graph wasmPath wasmMode compatDate =
+  @cloudflare.WorkerEntryConfig {
+    workerName = graph.workerName,
+    wasmModulePath = wasmPath,
+    wasmMode = wasmMode,
+    compatibilityDate = compatDate,
+    enableFetch = graph.hasFetch,
+    enableScheduled = graph.hasScheduled,
+    enableQueue = graph.hasQueue,
+    durableObjectClasses = graph.durableObjectClasses,
+    requiredSecrets = graph.requiredSecrets,
+    bindings = graph.bindings
+  }
+
+pub fn resourceGraphToClusterWorkerSpec :
+  ExtractedResourceGraph -> String -> String -> @cloudflare.SocketKind -> @cloudflare.HealthProbeSpec -> @cloudflare.ClusterWorkerSpec
+pub fn resourceGraphToClusterWorkerSpec graph modulePath compatDate socket probe =
+  @cloudflare.ClusterWorkerSpec {
+    workerName = graph.workerName,
+    modulePath = modulePath,
+    compatibilityDate = compatDate,
+    socket = socket,
+    healthProbe = probe,
+    bindings = graph.bindings,
+    requiredSecrets = graph.requiredSecrets
+  }
+
+pub fn formatResourceGraphJson : ExtractedResourceGraph -> String
+pub fn formatResourceGraphJson graph =
+  @schema.encodeString ExtractedResourceGraph.schema graph

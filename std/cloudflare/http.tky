@@ -1,0 +1,347 @@
+-- Static router, HttpMiddleware composition, and @ui/@ui_web SSR/SSG response helpers (@cloudflare)
+
+pub(all) record CfRequest {
+  method : String,
+  url : String,
+  path : String,
+  headers : Map String String,
+  body : String,
+  requestId : String,
+  accountId : @option.Option String,
+  cfRay : String
+}
+
+pub(all) record CfResponse {
+  status : Int,
+  headers : Map String String,
+  body : String
+}
+
+fn extractUrlPathLoop : String -> Int -> Int -> Int
+fn extractUrlPathLoop s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAt s i
+    if b == 63 || b == 35 then i
+    else extractUrlPathLoop s (i + 1) n
+
+fn extractSchemeEnd : String -> Int
+fn extractSchemeEnd url =
+  if @str.startsWith url "https://" then 8
+  else if @str.startsWith url "http://" then 7
+  else 0
+
+fn findSlashFrom : String -> Int -> Int -> Int
+fn findSlashFrom s i n =
+  if i >= n then n
+  else if @str.byteAt s i == 47 then i
+  else findSlashFrom s (i + 1) n
+
+fn urlToPath : String -> String
+fn urlToPath url =
+  let n = @str.len url
+  let start = extractSchemeEnd url
+  let pathStart = if start > 0 then findSlashFrom url start n else 0
+  if pathStart >= n then "/"
+  else
+    let pathEnd = extractUrlPathLoop url pathStart n
+    let p = @str.slice url pathStart pathEnd
+    if @str.len p == 0 then "/" else p
+
+fn toLowerAsciiStr : String -> String
+fn toLowerAsciiStr s =
+  let n = @str.len s
+  let buf = @mutableBuffer.withCapacity n
+  let _ = toLowerLoop s buf 0 n
+  @mutableBuffer.toString buf
+
+fn toLowerLoop : String -> MutableBuffer -> Int -> Int -> Unit
+fn toLowerLoop s buf i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let lb = if b >= 65 && b <= 90 then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf lb
+    toLowerLoop s buf (i + 1) n
+
+fn normalizeHeadersLoop : Map String String -> List String -> Int -> Int -> Map String String -> Map String String
+fn normalizeHeadersLoop src ks i n acc =
+  if i >= n then acc
+  else
+    let k = @list.get ks i
+    let v = @map.getOr src k ""
+    normalizeHeadersLoop src ks (i + 1) n (@map.set acc (toLowerAsciiStr k) v)
+
+fn normalizeHeaders : Map String String -> Map String String
+fn normalizeHeaders hdrs =
+  let ks = @map.keys hdrs
+  normalizeHeadersLoop hdrs ks 0 (@list.len ks) (@map.empty ())
+
+pub fn cfRequestMake : String -> String -> Map String String -> String -> String -> @option.Option String -> String -> CfRequest
+pub fn cfRequestMake method url headers body requestId accountId cfRay =
+  CfRequest {
+    method = method,
+    url = url,
+    path = urlToPath url,
+    headers = normalizeHeaders headers,
+    body = body,
+    requestId = requestId,
+    accountId = accountId,
+    cfRay = cfRay
+  }
+
+pub fn cfRequestGet : String -> String -> CfRequest
+pub fn cfRequestGet url requestId =
+  cfRequestMake "GET" url (@map.empty ()) "" requestId @option.None ("ray-" ++ requestId)
+
+pub fn cfRequestPost : String -> String -> String -> CfRequest
+pub fn cfRequestPost url body requestId =
+  cfRequestMake "POST" url (@map.empty ()) body requestId @option.None ("ray-" ++ requestId)
+
+pub fn cfRequestWithHeader : String -> String -> CfRequest -> CfRequest
+pub fn cfRequestWithHeader name value req =
+  CfRequest {
+    method = req.method,
+    url = req.url,
+    path = req.path,
+    headers = @map.set req.headers (toLowerAsciiStr name) value,
+    body = req.body,
+    requestId = req.requestId,
+    accountId = req.accountId,
+    cfRay = req.cfRay
+  }
+
+pub fn cfRequestWithAccount : String -> CfRequest -> CfRequest
+pub fn cfRequestWithAccount accId req =
+  CfRequest {
+    method = req.method,
+    url = req.url,
+    path = req.path,
+    headers = @map.set req.headers "x-account-id" accId,
+    body = req.body,
+    requestId = req.requestId,
+    accountId = @option.Some accId,
+    cfRay = req.cfRay
+  }
+
+pub fn cfHeaderGet : CfRequest -> String -> @option.Option String
+pub fn cfHeaderGet req name =
+  let key = toLowerAsciiStr name
+  @map.getOpt req.headers key
+
+pub fn cfTextResponse : Int -> String -> CfResponse
+pub fn cfTextResponse status body =
+  CfResponse {
+    status = status,
+    headers = @map.set (@map.empty ()) "content-type" "text/plain; charset=utf-8",
+    body = body
+  }
+
+pub fn cfJsonResponse : Int -> String -> CfResponse
+pub fn cfJsonResponse status jsonBody =
+  CfResponse {
+    status = status,
+    headers = @map.set (@map.empty ()) "content-type" "application/json; charset=utf-8",
+    body = jsonBody
+  }
+
+pub fn cfHtmlResponse : Int -> String -> Map String String -> CfResponse
+pub fn cfHtmlResponse status html extraHeaders =
+  let base = @map.set extraHeaders "content-type" "text/html; charset=utf-8"
+  CfResponse {
+    status = status,
+    headers = base,
+    body = html
+  }
+
+pub fn cfRedirectResponse : Int -> String -> CfResponse
+pub fn cfRedirectResponse status location =
+  CfResponse {
+    status = status,
+    headers = @map.set (@map.empty ()) "location" location,
+    body = ""
+  }
+
+pub fn cfErrorResponse : CfError -> CfResponse
+pub fn cfErrorResponse cfErr =
+  let payload = cfErrorToPayload cfErr
+  cfJsonResponse payload.status (@schema.encodeString CfErrorPayload.schema payload)
+
+-- ---- Static immutable route table (shared across all requests; contains zero env/secrets) ----
+
+pub(all) record CfRouteEntry {
+  method : String,
+  path : String,
+  routeId : String
+}
+
+pub(all) record CfStaticRouter {
+  routes : Array CfRouteEntry
+}
+
+pub fn routerEmpty : Unit -> CfStaticRouter
+pub fn routerEmpty () =
+  CfStaticRouter { routes = @array.empty () }
+
+pub fn routerAdd : String -> String -> String -> CfStaticRouter -> CfStaticRouter
+pub fn routerAdd method path routeId router =
+  CfStaticRouter {
+    routes = @array.push router.routes (CfRouteEntry {
+      method = method,
+      path = path,
+      routeId = routeId
+    })
+  }
+
+fn matchRouteLoop : Array CfRouteEntry -> Int -> Int -> String -> String -> @option.Option String
+fn matchRouteLoop routes i n method path =
+  if i >= n then @option.None
+  else
+    let r = @array.get routes i
+    if (r.method == "*" || r.method == method) && r.path == path then
+      @option.Some r.routeId
+    else
+      matchRouteLoop routes (i + 1) n method path
+
+pub fn routerMatch : CfStaticRouter -> CfRequest -> @option.Option String
+pub fn routerMatch router req =
+  matchRouteLoop router.routes 0 (@array.len router.routes) req.method req.path
+
+-- ---- Cross-cutting HttpMiddleware composition ----
+
+fn constantTimeEqLoop : String -> String -> Int -> Int -> Int -> Bool
+fn constantTimeEqLoop a b i n diff =
+  if i >= n then diff == 0
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    let nextDiff = if ba == bb then diff else diff + 1
+    constantTimeEqLoop a b (i + 1) n nextDiff
+
+fn constantTimeEq : String -> String -> Bool
+fn constantTimeEq a b =
+  let na = @str.len a
+  let nb = @str.len b
+  if na != nb then false
+  else constantTimeEqLoop a b 0 na 0
+
+fn containsStringLoop : Array String -> Int -> Int -> String -> Bool
+fn containsStringLoop xs i n target =
+  if i >= n then false
+  else if @array.get xs i == target then true
+  else containsStringLoop xs (i + 1) n target
+
+pub fn cfAuthGuard : String -> CfRequest -> Unit ! [CfError] with { CfSecret }
+pub fn cfAuthGuard secretKey req =
+  let expected = requireSecretCf secretKey
+  let bearerHeader = cfHeaderGet req "authorization"
+  match bearerHeader with
+    | @option.None ->
+      raise (cfErrorMake AuthUnauthorized secretKey "missing Authorization bearer header")
+    | @option.Some raw ->
+      if @str.startsWith raw "Bearer " then
+        let token = @str.slice raw 7 (@str.len raw)
+        if constantTimeEq token expected then ()
+        else raise (cfErrorMake AuthUnauthorized secretKey "invalid bearer token")
+      else
+        raise (cfErrorMake AuthUnauthorized secretKey "Authorization header must use Bearer scheme")
+
+pub fn cfAccountGuard : Array String -> CfRequest -> Unit ! [CfError]
+pub fn cfAccountGuard allowedAccounts req =
+  if @array.len allowedAccounts == 0 then ()
+  else
+    let accOpt =
+      match req.accountId with
+        | @option.Some a -> @option.Some a
+        | @option.None -> cfHeaderGet req "x-account-id"
+    match accOpt with
+      | @option.None ->
+        raise (cfErrorMake AccountForbidden "account" "missing account identifier")
+      | @option.Some accId ->
+        if containsStringLoop allowedAccounts 0 (@array.len allowedAccounts) accId then ()
+        else raise (cfErrorMake AccountForbidden accId ("account not permitted: " ++ accId))
+
+pub fn cfErrorMappingMiddleware : (CfRequest -> CfResponse ! [CfError]) -> CfRequest -> CfResponse
+pub fn cfErrorMappingMiddleware next req =
+  (next req)
+    |> catch
+      | CfError { kind, code, binding, message, status } ->
+        cfErrorResponse (CfError {
+          kind = kind,
+          code = code,
+          binding = binding,
+          message = message,
+          status = status
+        })
+
+pub fn cfAuthMiddleware :
+  String ->
+  (CfRequest -> CfResponse ! [CfError] with { CfSecret }) ->
+  CfRequest ->
+  CfResponse ! [CfError] with { CfSecret }
+pub fn cfAuthMiddleware secretKey next req =
+  let _ = cfAuthGuard secretKey req
+  next req
+
+pub fn cfAccountMiddleware :
+  Array String ->
+  (CfRequest -> CfResponse ! [CfError]) ->
+  CfRequest ->
+  CfResponse ! [CfError]
+pub fn cfAccountMiddleware allowedAccounts next req =
+  let _ = cfAccountGuard allowedAccounts req
+  next req
+
+pub fn cfGuardedHandler :
+  String ->
+  Array String ->
+  (CfRequest -> CfResponse ! [CfError] with { CfSecret }) ->
+  CfRequest ->
+  CfResponse with { CfSecret }
+pub fn cfGuardedHandler secretKey allowedAccounts handler req =
+  let accountWrapped = \r -> (
+    let _ = cfAccountGuard allowedAccounts r
+    handler r
+  )
+  (cfAuthMiddleware secretKey accountWrapped req)
+    |> catch
+      | CfError { kind, code, binding, message, status } ->
+        cfErrorResponse (CfError {
+          kind = kind,
+          code = code,
+          binding = binding,
+          message = message,
+          status = status
+        })
+
+-- ---- @ui / @ui_web SSR and SSG HTML response helpers ----
+
+fn wrapHtmlDocument : String -> String -> String
+fn wrapHtmlDocument title bodyHtml =
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"
+    ++ @ui_web.escapeHtml title
+    ++ "</title></head><body>"
+    ++ bodyHtml
+    ++ "</body></html>"
+
+pub fn renderSsrDocument : String -> @ui.UiNode -> String
+pub fn renderSsrDocument title node =
+  wrapHtmlDocument title (@ui_web.renderNodeToHtml node)
+
+pub fn ssrNodeResponse : String -> @ui.UiNode -> CfResponse
+pub fn ssrNodeResponse title node =
+  let html = renderSsrDocument title node
+  let hdrs = @map.set (@map.set (@map.empty ()) "cache-control" "no-store") "x-tky-render" "ssr"
+  cfHtmlResponse 200 html hdrs
+
+pub fn renderSsgTemplateDocument : String -> @ui.TemplatePlan -> String
+pub fn renderSsgTemplateDocument title plan =
+  wrapHtmlDocument title (@ui_web.renderTemplateToHtml plan)
+
+pub fn ssgTemplateResponse : String -> @ui.TemplatePlan -> Int -> CfResponse
+pub fn ssgTemplateResponse title plan maxAgeSec =
+  let safeAge = if maxAgeSec < 0 then 0 else maxAgeSec
+  let html = renderSsgTemplateDocument title plan
+  let cc = "public, max-age=" ++ @int.toString safeAge ++ ", immutable"
+  let hdrs = @map.set (@map.set (@map.empty ()) "cache-control" cc) "x-tky-render" "ssg"
+  cfHtmlResponse 200 html hdrs
