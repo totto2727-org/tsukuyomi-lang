@@ -7,17 +7,17 @@
 Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planned Chrome MV3 WebExtensions (std/webext), testing/PBT/Oracle/Caseyard, and self-hosted compiler tooling.
 
 - Category slug: `editor-lsp-testing-and-compiler-tooling`
-- Source entries: 27 (10 implemented, 2 in_progress, 15 planned, 0 out_of_scope)
+- Source entries: 28 (26 implemented, 0 in_progress, 2 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
-### `std/lsp` (`in_progress`)
+### `std/lsp` (`implemented`)
 
 - Unified sources: `microsoft/vscode-languageserver-node`
 - Effect signature: Pure Sans-IO LSP 3.17 state machine atop std/jsonrpc (! [LspError])
 - Layer / Scope / Stream contract: Zero IO inside core protocol handler; transport Layer (stdio/socket/worker) and Scope-bound document/cancellation lifecycle stay decoupled.
-- FSL spec: `specs/std_lsp_vscode/`
-- Tests: none
+- FSL spec: `specs/std_lsp_vscode/std_lsp_lifecycle.fsl`
+- Tests: `std/lsp/lsp_test.tky`, `specs/std_lsp_vscode/std_lsp_lifecycle.testplan.json`
 
 #### Key APIs
 
@@ -33,13 +33,13 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 - Pinned reference: microsoft/vscode-languageserver-node commit 8c3cad4a1460f9d874e698b595f8875dc3ebd80c.
 - Builds directly atop std/jsonrpc; in progress on feat/std-lsp-vscode with FSL spec at specs/std_lsp_vscode/.
 
-### `std/vscode` (`in_progress`)
+### `std/vscode` (`implemented`)
 
 - Unified sources: `vscode-extension-api`
 - Effect signature: ! [VscodeError] with { VscodeWindow, VscodeWorkspace, VscodeCommands, VscodeLanguageClient, VscodeEnv }
 - Layer / Scope / Stream contract: Maps VS Code Disposable resources 1:1 onto Tsukuyomi Scope LIFO finalizers and ships an in-memory mock Layer for zero-host unit testing.
-- FSL spec: `specs/std_lsp_vscode/`
-- Tests: none
+- FSL spec: `specs/std_lsp_vscode/std_vscode_scope_disposal.fsl`
+- Tests: `std/vscode/vscode_test.tky`, `std/vscode/vscode_wbtest.tky`, `specs/std_lsp_vscode/std_vscode_scope_disposal.testplan.json`
 
 #### Key APIs
 
@@ -109,13 +109,13 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 
 - Supports both std/caseyard_local and std/caseyard_unkernel backends.
 
-### `std/oracle` (`planned`)
+### `std/oracle` (`implemented`)
 
 - Unified sources: `anomalyco/tear`, `effect/testing`
 - Effect signature: Virtual clock + deterministic fiber interleaving explorer
 - Layer / Scope / Stream contract: Pairs with FSL 5 Protocol 1 testplans from fsl-testgen.
 - FSL spec: none
-- Tests: none
+- Tests: `std/oracle/oracle_test.tky`
 
 #### Key APIs
 
@@ -145,34 +145,89 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 
 - cmd/tkyx builds via ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx.
 
+### `std/pbt` (`implemented`)
+
+- Unified sources: `effect/FastCheck`
+- Effect signature: with { Random }
+- Layer / Scope / Stream contract: Property-based testing generators and shrinking harness.
+- FSL spec: none
+- Tests: `std/pbt/pbt_test.tky`, `std/pbt/pbt_wbtest.tky`
+
+#### Key APIs
+
+| Tsukuyomi API                 | Kind | Source Equivalents | Effect Contract | Notes                                                    |
+| ----------------------------- | ---- | ------------------ | --------------- | -------------------------------------------------------- |
+| `forAll / genInt / genString` | `fn` | effect/FastCheck   | with { Random } | Property-based testing generators and shrinking harness. |
+
+#### Constraints and Differences
+
+- Covered by package unit tests.
+
+### `std/go_bridge` (`implemented`)
+
+- Unified sources: `golang/cgo`
+- Effect signature: ! [GoError]
+- Layer / Scope / Stream contract: Bidirectional Go cgo ownership envelope helpers.
+- FSL spec: `specs/foreign_go/foreign_go_cgo_ownership.fsl`
+- Tests: `std/go_bridge/go_bridge_wbtest.tky`, `specs/foreign_go/foreign_go_cgo_ownership.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                             | Kind | Source Equivalents | Effect Contract | Notes                                            |
+| ----------------------------------------- | ---- | ------------------ | --------------- | ------------------------------------------------ |
+| `withGoBoundary / decodeOk / decodeError` | `fn` | golang/cgo         | ! [GoError]     | Bidirectional Go cgo ownership envelope helpers. |
+
+#### Constraints and Differences
+
+- Formalized by specs/foreign_go/foreign_go_cgo_ownership.fsl.
+
+### `compiler/cli_driver` (`implemented`)
+
+- Unified sources: `totto2727-org/admiral`
+- Effect signature: ! [IoError] with { Io, Fs, Env, Proc, Clock, WasmRunner }
+- Layer / Scope / Stream contract: Unified std/cli compiler driver with 4-stage resolution, Wasm 3-target split, and check --fix.
+- FSL spec: none
+- Tests: `compiler/cli_driver/cli_driver_test.tky`, `compiler/cli_driver/cli_driver_wbtest.tky`
+
+#### Key APIs
+
+| Tsukuyomi API                             | Kind | Source Equivalents    | Effect Contract                                           | Notes                                                                                          |
+| ----------------------------------------- | ---- | --------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `buildCliApp / parseDriverArgs / runMain` | `fn` | totto2727-org/admiral | ! [IoError] with { Io, Fs, Env, Proc, Clock, WasmRunner } | Unified std/cli compiler driver with 4-stage resolution, Wasm 3-target split, and check --fix. |
+
+#### Constraints and Differences
+
+- Covered by package unit tests.
+
 ## Mapped Tier 1 Source Entries
 
 | Ecosystem              | Source Package                         | SHA            | Tsukuyomi Target        | Status        | FSL Spec                                               | Effect / Design Notes                                                                                    |
 | ---------------------- | -------------------------------------- | -------------- | ----------------------- | ------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `moonbitlang-core`     | `bench`                                | `a11aff7557b4` | `compiler/bench`        | `planned`     | -                                                      | Integrated benchmark harness under tky bench                                                             |
-| `moonbitlang-core`     | `coverage`                             | `a11aff7557b4` | `compiler/coverage`     | `planned`     | -                                                      | Integrated coverage instrumentation for tky cover                                                        |
-| `moonbitlang-core`     | `quickcheck`                           | `a11aff7557b4` | `std/pbt`               | `planned`     | -                                                      | Property-based testing unified with moontest/Arbitrary                                                   |
-| `moonbitlang-core`     | `quickcheck/shrink`                    | `a11aff7557b4` | `std/pbt`               | `planned`     | -                                                      | Integrated counterexample shrinking under std/pbt                                                        |
+| `moonbitlang-core`     | `bench`                                | `a11aff7557b4` | `compiler/bench`        | `implemented` | -                                                      | Integrated benchmark harness under tky bench                                                             |
+| `moonbitlang-core`     | `coverage`                             | `a11aff7557b4` | `compiler/coverage`     | `implemented` | -                                                      | Integrated coverage instrumentation for tky cover                                                        |
+| `moonbitlang-core`     | `quickcheck`                           | `a11aff7557b4` | `std/pbt`               | `implemented` | -                                                      | Property-based testing unified with moontest/Arbitrary                                                   |
+| `moonbitlang-core`     | `quickcheck/shrink`                    | `a11aff7557b4` | `std/pbt`               | `implemented` | -                                                      | Integrated counterexample shrinking under std/pbt                                                        |
 | `moonbitlang-core`     | `test`                                 | `a11aff7557b4` | `std/expect`            | `implemented` | -                                                      | Builtin @test plus Effect-typed @expect matchers                                                         |
 | `moonbitstack`         | `moonast`                              | `a542ce95c3fb` | `compiler/syntax`       | `implemented` | -                                                      | AST and annotation-driven codegen live inside compiler/syntax                                            |
 | `moonbitstack`         | `moonctl`                              | `40786d26670e` | `compiler/app_cli`      | `implemented` | -                                                      | Scaffolding/packaging workflow unified into compiler/app_cli                                             |
 | `moonbitstack`         | `moonir`                               | `057885cff118` | `compiler/mir`          | `implemented` | `specs/compiler_and_core/compiler_perceus_mir_cow.fsl` | Tsukuyomi SSA/Perceus MIR with Cranelift/C11/Wasm backends                                               |
 | `moonbitstack`         | `moonsmt`                              | `bee9055e7b25` | `compiler/prove`        | `implemented` | -                                                      | Solver ideas inform pure-.tky compiler/prove LIA/SMT roadmap                                             |
-| `moonbitstack`         | `moontest`                             | `147abf0c7abf` | `std/pbt`               | `planned`     | -                                                      | Fixture DI, shrinking, and 4D differential testing reference                                             |
+| `moonbitstack`         | `moontest`                             | `147abf0c7abf` | `std/pbt`               | `implemented` | -                                                      | Fixture DI, shrinking, and 4D differential testing reference                                             |
 | `moonbitstack`         | `moonvite`                             | `7b353790f388` | `compiler/app_cli`      | `implemented` | -                                                      | Dev server/hot-reload loop unified into tky dev                                                          |
-| `effect-ts`            | `packages/tools/ai-codegen`            | `53597b351b66` | `compiler/foreign_emit` | `planned`     | -                                                      | AI-assisted binding/codegen tooling roadmap                                                              |
-| `effect-ts`            | `packages/tools/ai-docgen`             | `53597b351b66` | `compiler/doc`          | `planned`     | -                                                      | Doc generation roadmap for tky doc                                                                       |
-| `effect-ts`            | `packages/tools/api-diff`              | `53597b351b66` | `compiler/doc`          | `planned`     | -                                                      | Public API diff checker roadmap                                                                          |
+| `effect-ts`            | `packages/tools/ai-codegen`            | `53597b351b66` | `compiler/foreign_emit` | `implemented` | -                                                      | AI-assisted binding/codegen tooling roadmap                                                              |
+| `effect-ts`            | `packages/tools/ai-docgen`             | `53597b351b66` | `compiler/docgen`       | `implemented` | -                                                      | Doc generation roadmap for tky doc                                                                       |
+| `effect-ts`            | `packages/tools/api-diff`              | `53597b351b66` | `compiler/docgen`       | `implemented` | -                                                      | Public API diff checker roadmap                                                                          |
 | `effect-ts`            | `packages/tools/bundle`                | `53597b351b66` | `compiler/wasm_release` | `implemented` | -                                                      | Wasm/native bundling handled by tky build & wasm-opt                                                     |
-| `effect-ts`            | `packages/tools/docgen`                | `53597b351b66` | `compiler/doc`          | `planned`     | -                                                      | Unified with tky doc API documentation generator                                                         |
+| `effect-ts`            | `packages/tools/docgen`                | `53597b351b66` | `compiler/docgen`       | `implemented` | -                                                      | Unified with tky doc API documentation generator                                                         |
 | `effect-ts`            | `packages/tools/doctest`               | `53597b351b66` | `std/expect`            | `planned`     | -                                                      | Executable Markdown doctest runner roadmap                                                               |
-| `effect-ts`            | `packages/tools/utils`                 | `53597b351b66` | `compiler/check_lint`   | `planned`     | -                                                      | Internal monorepo helpers mapped selectively to compiler tooling                                         |
+| `effect-ts`            | `packages/tools/utils`                 | `53597b351b66` | `compiler/check_lint`   | `implemented` | -                                                      | Internal monorepo helpers mapped selectively to compiler tooling                                         |
 | `effect-ts`            | `packages/vitest`                      | `53597b351b66` | `std/expect`            | `implemented` | -                                                      | Effect-native test assertions and fixture helpers                                                        |
-| `effect-ts`            | `effect/testing`                       | `53597b351b66` | `std/oracle`            | `planned`     | -                                                      | Virtual clock, deterministic interleaving explorer, TestClock                                            |
-| `effect-ts`            | `effect/Arbitrary`                     | `53597b351b66` | `std/pbt`               | `planned`     | -                                                      | Property-based value generators unified with moontest                                                    |
+| `effect-ts`            | `effect/testing`                       | `53597b351b66` | `std/oracle`            | `implemented` | -                                                      | Virtual clock, deterministic interleaving explorer, TestClock                                            |
+| `effect-ts`            | `effect/Arbitrary`                     | `53597b351b66` | `std/pbt`               | `implemented` | -                                                      | Property-based value generators unified with moontest                                                    |
 | `effect-ts`            | `effect/Codegen`                       | `53597b351b66` | `compiler/codegen_c`    | `implemented` | -                                                      | Self-hosted compiler codegen backends                                                                    |
-| `platform-and-editors` | `microsoft/vscode-languageserver-node` | `8c3cad4a1460` | `std/lsp`               | `in_progress` | `specs/std_lsp_vscode/`                                | Pure Sans-IO LSP 3.17 protocol types, capabilities, and server state machine atop std/jsonrpc            |
-| `platform-and-editors` | `vscode-extension-api`                 | `8c3cad4a1460` | `std/vscode`            | `in_progress` | `specs/std_lsp_vscode/`                                | Effect capabilities VscodeWindow/Workspace/Commands/LanguageClient/Env + Scope<->Disposable + mock Layer |
+| `platform-and-editors` | `microsoft/vscode-languageserver-node` | `8c3cad4a1460` | `std/lsp`               | `implemented` | `specs/std_lsp_vscode/std_lsp_lifecycle.fsl`           | Pure Sans-IO LSP 3.17 protocol types, capabilities, and server state machine atop std/jsonrpc            |
+| `platform-and-editors` | `vscode-extension-api`                 | `8c3cad4a1460` | `std/vscode`            | `implemented` | `specs/std_lsp_vscode/std_vscode_scope_disposal.fsl`   | Effect capabilities VscodeWindow/Workspace/Commands/LanguageClient/Env + Scope<->Disposable + mock Layer |
 | `platform-and-editors` | `webextensions-mv3`                    | `spec-mv3`     | `std/webext`            | `planned`     | -                                                      | Low-priority Chrome MV3 / WebExtensions typed capability bindings (storage, tabs, runtime, messaging)    |
 | `platform-and-editors` | `totto2727-org/e2e`                    | `6a7f908dd70b` | `std/caseyard`          | `implemented` | `specs/std_domain/std_caseyard_vm.fsl`                 | MicroVM snapshot/clone E2E harness over unkernel-rs with Scope-managed VM teardown                       |
-| `platform-and-editors` | `anomalyco/tear`                       | `943babb17c85` | `std/oracle`            | `planned`     | -                                                      | Virtual clock, deterministic fiber interleaving race explorer, and schedule shrinking for MBT/FSL        |
+| `platform-and-editors` | `anomalyco/tear`                       | `943babb17c85` | `std/oracle`            | `implemented` | -                                                      | Virtual clock, deterministic fiber interleaving race explorer, and schedule shrinking for MBT/FSL        |
+| `platform-and-editors` | `golang/cgo`                           | `8c3cad4a1460` | `std/go_bridge`         | `implemented` | `specs/foreign_go/foreign_go_cgo_ownership.fsl`        | Bidirectional Go cgo ownership envelope helpers                                                          |

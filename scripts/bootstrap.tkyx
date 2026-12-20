@@ -1,0 +1,251 @@
+#!/usr/bin/env tkyx
+
+-- Cold self-host bootstrap builder: Stage A -> Stage B fixed-point check,
+-- `_build/wasm/tky.wasm` emission, and Wasmtime verification via `tky-wasmtime-run`.
+
+fn runChecked : String -> List String -> String -> (String, String) ! [IoError] with { Proc }
+fn runChecked prog args label =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else
+    (out, err)
+
+fn runInEnv : String -> List (String, String) -> String -> List String -> String -> Unit ! [IoError] with { Proc }
+fn runInEnv cwd envPairs prog args label =
+  let full = @mutableArray.new ()
+  let _ = @mutableArray.push full "-c"
+  let _ = @mutableArray.push full "cd \"$1\" && shift && exec \"$@\""
+  let _ = @mutableArray.push full "_"
+  let _ = @mutableArray.push full cwd
+  let _ = @mutableArray.push full "/usr/bin/env"
+  let _ = buildEnvArgs envPairs 0 (@list.len envPairs) full
+  let _ = @mutableArray.push full prog
+  let _ = pushList args 0 (@list.len args) full
+  let (rc, out, err) = @proc.capture "/bin/sh" (@mutableArray.toList full)
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "):\n" ++ out ++ "\n" ++ err })
+  else ()
+
+fn captureInEnv : String -> List (String, String) -> String -> List String -> (Int, String, String) ! [IoError] with { Proc }
+fn captureInEnv cwd envPairs prog args =
+  let full = @mutableArray.new ()
+  let _ = @mutableArray.push full "-c"
+  let _ = @mutableArray.push full "cd \"$1\" && shift && exec \"$@\""
+  let _ = @mutableArray.push full "_"
+  let _ = @mutableArray.push full cwd
+  let _ = @mutableArray.push full "/usr/bin/env"
+  let _ = buildEnvArgs envPairs 0 (@list.len envPairs) full
+  let _ = @mutableArray.push full prog
+  let _ = pushList args 0 (@list.len args) full
+  @proc.capture "/bin/sh" (@mutableArray.toList full)
+
+fn buildEnvArgs : List (String, String) -> Int -> Int -> MutableArray String -> Unit
+fn buildEnvArgs pairs i n out =
+  if i >= n then ()
+  else
+    let (k, v) = @list.get pairs i
+    let _ = @mutableArray.push out (k ++ "=" ++ v)
+    buildEnvArgs pairs (i + 1) n out
+
+fn pushList : List String -> Int -> Int -> MutableArray String -> Unit
+fn pushList xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    pushList xs (i + 1) n out
+
+fn mkTempDir : String -> String ! [IoError] with { Proc }
+fn mkTempDir prefix =
+  let (out, _) = runChecked "/usr/bin/mktemp" ["-d", "/tmp/" ++ prefix ++ "-XXXXXXXX"] "mktemp"
+  @str.trim out
+
+fn removeWorktree : String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn removeWorktree repoRoot wt =
+  if @str.len wt > 0 && @fs.exists wt then (
+    let (rc, _, _) = @proc.capture "git" ["-C", repoRoot, "worktree", "remove", "--force", wt]
+    if rc != 0 then
+      let _ = @proc.run "/bin/rm" ["-rf", wt]
+      ()
+    else ()
+  ) else ()
+
+fn sha256File : String -> String ! [IoError] with { Proc }
+fn sha256File path =
+  let (out, _) = runChecked "/usr/bin/shasum" ["-a", "256", path] ("shasum " ++ path)
+  let parts = @str.split (@str.trim out) " "
+  if @list.len parts > 0 then @list.get parts 0 else ""
+
+fn copyRuntimeArchive : String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn copyRuntimeArchive workDir label =
+  let (out, _) = runChecked "/usr/bin/find" [workDir ++ "/target/release/build", "-path", "*/tky-runtime-*/out/libtky_rt.a"] ("find libtky_rt.a (" ++ label ++ ")")
+  let lines = @str.split (@str.trim out) "\n"
+  let archive = if @list.len lines > 0 then @str.trim (@list.get lines 0) else ""
+  if @str.len archive == 0 || not (@fs.exists archive) then
+    raise (IoError { message = "libtky_rt.a not found under " ++ workDir ++ "/target/release/build" })
+  else
+    let _ = runChecked "/bin/cp" ["-f", archive, workDir ++ "/target/release/libtky_rt.a"] "copy libtky_rt.a"
+    ()
+
+fn bootstrapMain : Unit -> Unit ! [IoError] with { Io, Fs, Env, Proc }
+fn bootstrapMain () =
+  let (pwdOut, _) = runChecked "/bin/pwd" [] "pwd"
+  let repoRoot = @str.trim pwdOut
+  let cargoEnv = @env.getOr "CARGO" "/Users/totto2727/.cargo/bin/cargo"
+  let stage0Sha = "7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3"
+  let stage2Sha = "558b8b520f87bbbb11145e7ad5ac245514b079bb"
+  let bridgeSha = "03dc2d470e061dacec483566bf6817883e9854aa"
+  let schemaBridgeSha = "3723b1dd7c2017ddf3561557fb22d612dbce7a3e"
+
+  let _ = @io.println "==> [1/6] Building native runtime & Cranelift bridge on HEAD"
+  let _ = runChecked cargoEnv ["build", "--release", "--workspace"] "cargo build --release --workspace"
+  let _ = copyRuntimeArchive repoRoot "HEAD"
+  let _ =
+    if not (@fs.exists (repoRoot ++ "/crates/tky-ibex-bridge/target/release/libtky_ibex.a")) then (
+      let _ = @io.println "==> Building optional crates/tky-ibex-bridge (libtky_ibex.a)"
+      let _ = runChecked cargoEnv ["build", "--release", "--manifest-path", repoRoot ++ "/crates/tky-ibex-bridge/Cargo.toml"] "cargo build tky-ibex-bridge"
+      ()
+    ) else ()
+
+  let _ = @io.println ("==> [2/6] Materializing Stage 0 (" ++ stage0Sha ++ ")")
+  let stage0Wt = mkTempDir "tky-stage0"
+  let stage2Wt = mkTempDir "tky-stage2"
+  let bridgeWt = mkTempDir "tky-bridge"
+  let schemaWt = mkTempDir "tky-schema-bridge"
+  let _ =
+    (
+      let _ = runChecked "git" ["-C", repoRoot, "worktree", "add", "--detach", stage0Wt, stage0Sha] "worktree stage0"
+      let _ = runInEnv stage0Wt [] cargoEnv ["build", "--release", "-p", "tky-cli"] "build stage0 tky-cli"
+
+      let _ = @io.println "==> [3/6] Materializing cutover, collection bridge & schema bridge"
+      let _ = runChecked "git" ["-C", repoRoot, "worktree", "add", "--detach", stage2Wt, stage2Sha] "worktree stage2"
+      let _ = runChecked "git" ["-C", repoRoot, "worktree", "add", "--detach", bridgeWt, bridgeSha] "worktree bridge"
+      let _ = runChecked "git" ["-C", repoRoot, "worktree", "add", "--detach", schemaWt, schemaBridgeSha] "worktree schema-bridge"
+      let _ = runInEnv bridgeWt [] cargoEnv ["build", "--release", "-p", "tky-runtime"] "build bridge tky-runtime"
+      let _ = copyRuntimeArchive bridgeWt "bridge"
+
+      let _ = @fs.mkdirAll (repoRoot ++ "/_build/bootstrap")
+      let _ = @fs.mkdirAll (repoRoot ++ "/_build/bin")
+      let _ = @fs.mkdirAll (repoRoot ++ "/_build/wasm")
+
+      let _ = @io.println "==> Compiling cutover with Stage 0"
+      let _ = runInEnv repoRoot [
+        ("TKY_RT_INCLUDE_DIR", bridgeWt ++ "/crates/tky-runtime/csrc"),
+        ("TKY_RT_LIB_PATH", bridgeWt ++ "/target/release/libtky_rt.a"),
+        ("TKY_STD_DIR", stage2Wt ++ "/std")
+      ] (stage0Wt ++ "/target/release/tky") ["build", stage2Wt] "stage1 cutover"
+      let _ = runChecked "/bin/cp" ["-f", stage2Wt ++ "/_build/tsukuyomi", repoRoot ++ "/_build/bootstrap/tky_stage1_cutover"] "copy stage1"
+
+      let _ = @io.println "==> Compiling collection bridge"
+      let _ = runInEnv repoRoot [
+        ("TKY_RT_INCLUDE_DIR", bridgeWt ++ "/crates/tky-runtime/csrc"),
+        ("TKY_RT_LIB_PATH", bridgeWt ++ "/target/release/libtky_rt.a"),
+        ("TKY_STD_DIR", bridgeWt ++ "/std")
+      ] (repoRoot ++ "/_build/bootstrap/tky_stage1_cutover") ["build", bridgeWt, "-o", repoRoot ++ "/_build/bootstrap/tky_stage2_bridge"] "stage2 bridge"
+
+      let _ = @io.println "==> Compiling schema bridge"
+      let _ = runInEnv repoRoot [
+        ("TKY_RT_INCLUDE_DIR", repoRoot ++ "/crates/tky-runtime/csrc"),
+        ("TKY_RT_LIB_PATH", repoRoot ++ "/target/release/libtky_rt.a"),
+        ("TKY_STD_DIR", schemaWt ++ "/std")
+      ] (repoRoot ++ "/_build/bootstrap/tky_stage2_bridge") ["build", schemaWt, "-o", repoRoot ++ "/_build/bootstrap/tky_stage3_schema_bridge"] "stage3 schema bridge"
+      ()
+    ) |> catch
+      | IoError { message } ->
+        let _ = removeWorktree repoRoot schemaWt
+        let _ = removeWorktree repoRoot bridgeWt
+        let _ = removeWorktree repoRoot stage2Wt
+        let _ = removeWorktree repoRoot stage0Wt
+        raise (IoError { message = message })
+  let _ = removeWorktree repoRoot schemaWt
+  let _ = removeWorktree repoRoot bridgeWt
+  let _ = removeWorktree repoRoot stage2Wt
+  let _ = removeWorktree repoRoot stage0Wt
+
+  let headEnv = [
+    ("TKY_RT_INCLUDE_DIR", repoRoot ++ "/crates/tky-runtime/csrc"),
+    ("TKY_RT_LIB_PATH", repoRoot ++ "/target/release/libtky_rt.a"),
+    ("TKY_STD_DIR", repoRoot ++ "/std"),
+    ("TKY_CRANELIFT_EMIT_BIN", repoRoot ++ "/target/release/tky-cranelift-emit")
+  ]
+  let _ = @proc.run "/bin/rm" ["-rf", repoRoot ++ "/_build/cache"]
+
+  let _ = @io.println "==> [4/6] Compiling HEAD (.) with schema bridge -> Stage A"
+  let _ = runInEnv repoRoot headEnv (repoRoot ++ "/_build/bootstrap/tky_stage3_schema_bridge") ["build", "--no-cache", repoRoot, "-o", repoRoot ++ "/_build/bootstrap/tky_stageA"] "Stage A build"
+
+  let _ = @io.println "==> [5/6] Stage A -> Stage B (_build/bin/tky) byte-for-byte fixed-point check"
+  let stageAC = repoRoot ++ "/_build/bootstrap/stageA.c"
+  let stageBC = repoRoot ++ "/_build/bootstrap/stageB.c"
+  let _ = runInEnv repoRoot headEnv (repoRoot ++ "/_build/bootstrap/tky_stageA") ["emit-c", repoRoot, stageAC] "stageA emit-c"
+  let _ = runInEnv repoRoot headEnv (repoRoot ++ "/_build/bootstrap/tky_stageA") ["build", "--no-cache", repoRoot, "-o", repoRoot ++ "/_build/bin/tky"] "Stage B build"
+  let _ = runInEnv repoRoot headEnv (repoRoot ++ "/_build/bin/tky") ["emit-c", repoRoot, stageBC] "stageB emit-c"
+  let shaA = sha256File stageAC
+  let shaB = sha256File stageBC
+  let _ = @io.println ("  stageA.c sha256=" ++ shaA)
+  let _ = @io.println ("  stageB.c sha256=" ++ shaB)
+  let (cmpRc, _, _) = @proc.capture "/usr/bin/cmp" ["-s", stageAC, stageBC]
+  if shaA != shaB || cmpRc != 0 then
+    raise (IoError { message = "Stage A != Stage B fixed-point mismatch!" })
+  else
+    let _ = @io.println "  FIXED POINT VERIFIED (stageA.c == stageB.c)"
+
+    let _ = @io.println "==> [6/6] Self-compiling compiler to _build/wasm/tky.wasm and verifying via tky-wasmtime-run"
+    let (wRc, _, _) = captureInEnv repoRoot headEnv (repoRoot ++ "/_build/bin/tky") ["build", "--no-cache", "--target", "wasm-core", repoRoot]
+    let _ =
+      if wRc != 0 then
+        runInEnv repoRoot headEnv (repoRoot ++ "/_build/bin/tky") ["build", "--no-cache", "--target", "wasm", repoRoot] "self-compile wasm fallback"
+      else ()
+    let tkyWasm = repoRoot ++ "/_build/wasm/tky.wasm"
+    let legacyWasm = repoRoot ++ "/_build/wasm/tsukuyomi.wasm"
+    let _ =
+      if not (@fs.exists tkyWasm) && @fs.exists legacyWasm then
+        let _ = runChecked "/bin/cp" ["-f", legacyWasm, tkyWasm] "rename to tky.wasm"
+        let _ = @proc.run "/bin/rm" ["-f", legacyWasm]
+        ()
+      else if @fs.exists legacyWasm then
+        let _ = @proc.run "/bin/rm" ["-f", legacyWasm]
+        ()
+      else ()
+    let wasmtimeRun = repoRoot ++ "/crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run"
+    if @fs.exists wasmtimeRun then
+      let verifyDir = mkTempDir "tky-bootstrap-verify"
+      let emptyStd = verifyDir ++ "/empty_std"
+      let _ = @fs.mkdirAll emptyStd
+      let _ = @fs.writeFile (verifyDir ++ "/tky.mod") "module \"verify\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (verifyDir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (verifyDir ++ "/main.tky") "pub fn main () = @io.println \"OK\"\n"
+      let outC = verifyDir ++ "/out.c"
+      let (_, wtErr) = runChecked "/bin/sh" [
+        "-c", "cd \"$1\" && TKY_STD_DIR=\"$2\" exec \"$3\" --print-stats \"$4\" -- emit-c \"$1\" \"$5\"",
+        "_", verifyDir, emptyStd, wasmtimeRun, tkyWasm, outC
+      ] "tky-wasmtime-run verify"
+      let _ = @proc.run "/bin/rm" ["-rf", verifyDir]
+      if not (@str.contains wtErr "live_allocations=0") then
+        raise (IoError { message = "tky.wasm verification leaked allocations:\n" ++ wtErr })
+      else
+        @io.println "==> Bootstrap complete! Verified _build/wasm/tky.wasm with live_allocations=0"
+    else
+      @io.println "==> Bootstrap complete! (_build/wasm/tky.wasm emitted)"
+
+fn hasHelpArg : List String -> Int -> Int -> Bool
+fn hasHelpArg args i n =
+  if i >= n then false
+  else
+    let a = @list.get args i
+    if a == "--help" || a == "-h" then true
+    else hasHelpArg args (i + 1) n
+
+pub fn main () =
+  let args = @env.args ()
+  if hasHelpArg args 0 (@list.len args) then
+    @io.println "Usage: ./scripts/bootstrap.tkyx [--help]"
+  else
+    let ok =
+      (
+        let _ = bootstrapMain ()
+        true
+      ) |> catch
+        | IoError { message } ->
+          let _ = @io.eprintln ("bootstrap error: " ++ message)
+          false
+    if ok then () else @test.assertTrue false

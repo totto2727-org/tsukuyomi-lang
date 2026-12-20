@@ -7,7 +7,7 @@
 Clock-injected Duration and DateTime, Cron roadmap, deterministic seeded Random, UUID v1-v8, and SemVer 2.0.0.
 
 - Category slug: `time-random-and-ids`
-- Source entries: 17 (12 implemented, 4 in_progress, 1 planned, 0 out_of_scope)
+- Source entries: 17 (16 implemented, 0 in_progress, 1 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -70,8 +70,8 @@ Clock-injected Duration and DateTime, Cron roadmap, deterministic seeded Random,
 - Unified sources: `moonbitlang/x:uuid`, `moonbitstack/moonuuid`
 - Effect signature: parse : String -> Result Uuid UuidError; v4 : Unit -> Uuid ! Never with { @random.Random }
 - Layer / Scope / Stream contract: No hidden crypto/random syscalls; v4 draws strictly from @random.Random.
-- FSL spec: none
-- Tests: `std/uuid/uuid_test.tky`
+- FSL spec: `specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl`
+- Tests: `std/uuid/uuid_test.tky`, `examples/std_p1d_net_id_text_proof/uuid_unicode_varint_test.tky`, `specs/std_p1d_net_id_text/std_uuid_v1_v8.testplan.json`
 
 #### Key APIs
 
@@ -83,13 +83,13 @@ Clock-injected Duration and DateTime, Cron roadmap, deterministic seeded Random,
 
 - Follows UUID Effect-ization rule (never synchronous crypto.randomUUID). UUID v1/v3/v5/v6/v7/v8 extensions are planned.
 
-### `std/semver` (`in_progress`)
+### `std/semver` (`implemented`)
 
 - Unified sources: `moonbitstack/moonsver`, `effect/SemVer`, `effect/SemVerRange`, `effect/Version`
 - Effect signature: Pure SemVer 2.0.0 parser, comparator, and range evaluator
 - Layer / Scope / Stream contract: Zero IO; returns typed Result/SemVerError.
-- FSL spec: none
-- Tests: none
+- FSL spec: `specs/std_p1d_net_id_text/std_semver_order.fsl`
+- Tests: `examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky`, `specs/std_p1d_net_id_text/std_semver_order.testplan.json`
 
 #### Key APIs
 
@@ -103,22 +103,22 @@ Clock-injected Duration and DateTime, Cron roadmap, deterministic seeded Random,
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package        | SHA            | Tsukuyomi Target | Status        | FSL Spec | Effect / Design Notes                                        |
-| ------------------ | --------------------- | -------------- | ---------------- | ------------- | -------- | ------------------------------------------------------------ |
-| `moonbitlang-core` | `quickcheck/splitmix` | `a11aff7557b4` | `std/random`     | `implemented` | -        | Seeded deterministic PRNG Layer under std/random             |
-| `moonbitlang-core` | `random`              | `a11aff7557b4` | `std/random`     | `implemented` | -        | Random capability with seeded and CSPRNG Layer options       |
-| `moonbitlang-x`    | `time`                | `b690ab151440` | `std/datetime`   | `implemented` | -        | Unified DateTime/Duration with Clock capability              |
-| `moonbitlang-x`    | `uuid`                | `b690ab151440` | `std/uuid`       | `implemented` | -        | UUID parse/v4 backed by @random.Random capability            |
-| `moonbitstack`     | `moondate`            | `1fa2175719b6` | `std/datetime`   | `implemented` | -        | Unified DateTime/Duration/Cron roadmap with Clock capability |
-| `moonbitstack`     | `moonrand`            | `1d80a0da392c` | `std/random`     | `implemented` | -        | Unified Random capability with reproducible seeded PRNG      |
-| `moonbitstack`     | `moonseed`            | `117b07aee122` | `std/random`     | `implemented` | -        | Unified CSPRNG/unbiased sampling under std/random            |
-| `moonbitstack`     | `moonsver`            | `13f39fa9632d` | `std/semver`     | `in_progress` | -        | Unified SemVer 2.0.0 parser, comparator, and range evaluator |
-| `moonbitstack`     | `moonuuid`            | `824fe53126b0` | `std/uuid`       | `implemented` | -        | Unified UUID v1-v8 parser and Random-backed generator        |
-| `effect-ts`        | `effect/Clock`        | `53597b351b66` | `runtime/clock`  | `implemented` | -        | Builtin Clock capability (nowMs/sleepMs/timeout)             |
-| `effect-ts`        | `effect/Cron`         | `53597b351b66` | `std/datetime`   | `planned`     | -        | Cron expression parser/scheduler extension for std/datetime  |
-| `effect-ts`        | `effect/DateTime`     | `53597b351b66` | `std/datetime`   | `implemented` | -        | UTC DateTime with Clock.now and ISO-8601                     |
-| `effect-ts`        | `effect/Duration`     | `53597b351b66` | `std/duration`   | `implemented` | -        | Normalized nanosecond/millisecond Duration value type        |
-| `effect-ts`        | `effect/Random`       | `53597b351b66` | `std/random`     | `implemented` | -        | Random capability with seeded PRNG Layer                     |
-| `effect-ts`        | `effect/SemVer`       | `53597b351b66` | `std/semver`     | `in_progress` | -        | Unified SemVer 2.0.0 with moonsver                           |
-| `effect-ts`        | `effect/SemVerRange`  | `53597b351b66` | `std/semver`     | `in_progress` | -        | Unified SemVer range matching with moonsver                  |
-| `effect-ts`        | `effect/Version`      | `53597b351b66` | `std/semver`     | `in_progress` | -        | Version parsing unified under std/semver                     |
+| Ecosystem          | Source Package        | SHA            | Tsukuyomi Target | Status        | FSL Spec                                         | Effect / Design Notes                                        |
+| ------------------ | --------------------- | -------------- | ---------------- | ------------- | ------------------------------------------------ | ------------------------------------------------------------ |
+| `moonbitlang-core` | `quickcheck/splitmix` | `a11aff7557b4` | `std/random`     | `implemented` | -                                                | Seeded deterministic PRNG Layer under std/random             |
+| `moonbitlang-core` | `random`              | `a11aff7557b4` | `std/random`     | `implemented` | -                                                | Random capability with seeded and CSPRNG Layer options       |
+| `moonbitlang-x`    | `time`                | `b690ab151440` | `std/datetime`   | `implemented` | -                                                | Unified DateTime/Duration with Clock capability              |
+| `moonbitlang-x`    | `uuid`                | `b690ab151440` | `std/uuid`       | `implemented` | `specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl`   | UUID parse/v4 backed by @random.Random capability            |
+| `moonbitstack`     | `moondate`            | `1fa2175719b6` | `std/datetime`   | `implemented` | -                                                | Unified DateTime/Duration/Cron roadmap with Clock capability |
+| `moonbitstack`     | `moonrand`            | `1d80a0da392c` | `std/random`     | `implemented` | -                                                | Unified Random capability with reproducible seeded PRNG      |
+| `moonbitstack`     | `moonseed`            | `117b07aee122` | `std/random`     | `implemented` | -                                                | Unified CSPRNG/unbiased sampling under std/random            |
+| `moonbitstack`     | `moonsver`            | `13f39fa9632d` | `std/semver`     | `implemented` | `specs/std_p1d_net_id_text/std_semver_order.fsl` | Unified SemVer 2.0.0 parser, comparator, and range evaluator |
+| `moonbitstack`     | `moonuuid`            | `824fe53126b0` | `std/uuid`       | `implemented` | `specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl`   | Unified UUID v1-v8 parser and Random-backed generator        |
+| `effect-ts`        | `effect/Clock`        | `53597b351b66` | `runtime/clock`  | `implemented` | -                                                | Builtin Clock capability (nowMs/sleepMs/timeout)             |
+| `effect-ts`        | `effect/Cron`         | `53597b351b66` | `std/datetime`   | `planned`     | -                                                | Cron expression parser/scheduler extension for std/datetime  |
+| `effect-ts`        | `effect/DateTime`     | `53597b351b66` | `std/datetime`   | `implemented` | -                                                | UTC DateTime with Clock.now and ISO-8601                     |
+| `effect-ts`        | `effect/Duration`     | `53597b351b66` | `std/duration`   | `implemented` | -                                                | Normalized nanosecond/millisecond Duration value type        |
+| `effect-ts`        | `effect/Random`       | `53597b351b66` | `std/random`     | `implemented` | -                                                | Random capability with seeded PRNG Layer                     |
+| `effect-ts`        | `effect/SemVer`       | `53597b351b66` | `std/semver`     | `implemented` | `specs/std_p1d_net_id_text/std_semver_order.fsl` | Unified SemVer 2.0.0 with moonsver                           |
+| `effect-ts`        | `effect/SemVerRange`  | `53597b351b66` | `std/semver`     | `implemented` | `specs/std_p1d_net_id_text/std_semver_order.fsl` | Unified SemVer range matching with moonsver                  |
+| `effect-ts`        | `effect/Version`      | `53597b351b66` | `std/semver`     | `implemented` | `specs/std_p1d_net_id_text/std_semver_order.fsl` | Version parsing unified under std/semver                     |

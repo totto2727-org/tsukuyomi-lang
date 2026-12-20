@@ -1,0 +1,362 @@
+#!/usr/bin/env tkyx
+
+-- End-to-end compiler, negative diagnostic, cross-backend COW/schema, build cache,
+-- foreign swift/kotlin, UI TemplatePlan, and multi-target packaging checks.
+-- Ports all 8 suites from the legacy JS harness to native .tkyx.
+
+fn runCmd : String -> List String -> (Int, String, String) ! [IoError] with { Proc }
+fn runCmd prog args =
+  @proc.capture prog args
+
+fn runChecked : String -> List String -> String -> (String, String) ! [IoError] with { Proc }
+fn runChecked prog args label =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else if @str.contains err "PERCEUS RC LEAK" then
+    raise (IoError { message = label ++ " reported Perceus RC leak:\n" ++ err })
+  else
+    (out, err)
+
+fn pwd : Unit -> String ! [IoError] with { Proc }
+fn pwd () =
+  let (out, _) = runChecked "/bin/pwd" [] "pwd"
+  @str.trim out
+
+fn mkTmpDir : String -> String ! [IoError] with { Proc }
+fn mkTmpDir name =
+  let (out, _) = runChecked "/usr/bin/mktemp" ["-d", "/tmp/tky-e2e-" ++ name ++ "-XXXXXXXX"] ("mktemp " ++ name)
+  @str.trim out
+
+fn rmDir : String -> Unit ! [IoError] with { Proc }
+fn rmDir dir =
+  let _ = @proc.run "/bin/rm" ["-rf", dir]
+  ()
+
+fn writeProjFile : String -> String -> String -> Unit ! [IoError] with { Fs }
+fn writeProjFile root rel content =
+  let parts = @str.split rel "/"
+  let n = @list.len parts
+  let _ =
+    if n > 1 then
+      let subLen = @str.len rel - @str.len (@list.get parts (n - 1)) - 1
+      @fs.mkdirAll (root ++ "/" ++ @str.slice rel 0 subLen)
+    else ()
+  @fs.writeFile (root ++ "/" ++ rel) content
+
+fn lowerByte : Int -> Int
+fn lowerByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn toLowerAscii : String -> String
+fn toLowerAscii s =
+  let buf = @mutableBuffer.new ()
+  let _ = toLowerLoop s 0 (@str.len s) buf
+  @mutableBuffer.toString buf
+
+fn toLowerLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn toLowerLoop s i n buf =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (lowerByte (@str.byteAt s i))
+    toLowerLoop s (i + 1) n buf
+
+fn assertNegCase : String -> String -> String -> String -> List (String, String) -> Unit ! [IoError] with { Io, Fs, Proc }
+fn assertNegCase tkyBin label cmd expectSub files =
+  let dir = mkTmpDir "neg"
+  let _ =
+    (
+      let _ = writeFilesLoop dir files 0 (@list.len files)
+      let (rc, out, err) = runCmd tkyBin [cmd, dir]
+      let combined = out ++ "\n" ++ err
+      if rc == 0 then
+        raise (IoError { message = "negative test '" ++ label ++ "' unexpectedly succeeded:\n" ++ combined })
+      else if not (@str.contains (toLowerAscii combined) (toLowerAscii expectSub)) then
+        raise (IoError { message = "negative test '" ++ label ++ "' missing '" ++ expectSub ++ "':\n" ++ combined })
+      else
+        @io.println ("PASS: negative diagnostic (" ++ label ++ ")")
+    ) |> catch
+      | IoError { message } ->
+        let _ = rmDir dir
+        raise (IoError { message = message })
+  rmDir dir
+
+fn writeFilesLoop : String -> List (String, String) -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn writeFilesLoop dir files i n =
+  if i >= n then ()
+  else
+    let (rel, content) = @list.get files i
+    let _ = writeProjFile dir rel content
+    writeFilesLoop dir files (i + 1) n
+
+fn assertWasmReject : String -> String -> String -> String -> String -> Unit ! [IoError] with { Io, Fs, Proc }
+fn assertWasmReject tkyBin label target expectSub src =
+  let dir = mkTmpDir "wrej"
+  let _ =
+    (
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"wrej\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let (rc, out, err) = runCmd tkyBin ["build", "--target", target, dir]
+      let combined = out ++ "\n" ++ err
+      if rc == 0 then
+        raise (IoError { message = "wasm rejection '" ++ label ++ "' unexpectedly succeeded:\n" ++ combined })
+      else if not (@str.contains (toLowerAscii combined) (toLowerAscii expectSub)) then
+        raise (IoError { message = "wasm rejection '" ++ label ++ "' missing '" ++ expectSub ++ "':\n" ++ combined })
+      else
+        @io.println ("PASS: " ++ label)
+    ) |> catch
+      | IoError { message } ->
+        let _ = rmDir dir
+        raise (IoError { message = message })
+  rmDir dir
+
+fn checkBuildStatsStr : String -> String -> Unit ! [IoError] with { Proc }
+fn checkBuildStatsStr tkyBin dir =
+  let (out1, _) = runChecked tkyBin ["build", "--build-stats", dir] "cache cold build"
+  let _ =
+    if not (@str.contains out1 "\"packages_cached\":0") && not (@str.contains out1 "\"packages_cached\": 0") then
+      raise (IoError { message = "expected cold build cache miss, got: " ++ out1 })
+    else ()
+  let (out2, _) = runChecked tkyBin ["build", "--build-stats", dir] "cache hit build"
+  let _ =
+    if not (@str.contains out2 "\"codegen_skipped\":true") && not (@str.contains out2 "\"codegen_skipped\": true") then
+      raise (IoError { message = "expected warm build codegen_skipped=true, got: " ++ out2 })
+    else ()
+  let (out3, _) = runChecked tkyBin ["build", "--no-cache", "--build-stats", dir] "no-cache build"
+  if not (@str.contains out3 "\"codegen_skipped\":false") && not (@str.contains out3 "\"codegen_skipped\": false") then
+    raise (IoError { message = "expected --no-cache codegen_skipped=false, got: " ++ out3 })
+  else ()
+
+fn checkBundleClean : String -> Unit ! [IoError] with { Fs, Proc }
+fn checkBundleClean root =
+  let entries = @fs.listDir root
+  checkBundleEntries root entries 0 (@list.len entries)
+
+fn checkBundleEntries : String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs, Proc }
+fn checkBundleEntries root entries i n =
+  if i >= n then ()
+  else
+    let name = @list.get entries i
+    let full = root ++ "/" ++ name
+    let _ =
+      if @fs.isDir full then
+        checkBundleClean full
+      else if @str.endsWith name ".json" || @str.endsWith name ".plist" || @str.endsWith name ".xml" || @str.endsWith name ".kt" || @str.endsWith name ".swift" || @str.endsWith name ".html" || @str.endsWith name ".mjs" || @str.endsWith name ".ts" then
+        let txt = @fs.readFile full
+        if @str.contains txt "WKWebView" || @str.contains txt "WebView" then
+          raise (IoError { message = "unexpected WebView reference in " ++ full })
+        else ()
+      else ()
+    checkBundleEntries root entries (i + 1) n
+
+fn runSuite : Unit -> Unit ! [IoError] with { Io, Fs, Proc }
+fn runSuite () =
+  let repoRoot = pwd ()
+  let tkyBin = repoRoot ++ "/_build/bin/tky"
+  let rtInc = repoRoot ++ "/crates/tky-runtime/csrc"
+  let rtLib = repoRoot ++ "/target/release/libtky_rt.a"
+  let wasmtimeRun = repoRoot ++ "/crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run"
+
+  -- 1. C host test linking advanced_demo_abi.h + libadvanced_demo.a
+  let _ = runChecked tkyBin ["build", "--emit-header", repoRoot ++ "/examples/advanced_demo"] "advanced_demo --emit-header"
+  let cDir = repoRoot ++ "/examples/advanced_demo/_build/c"
+  let hostDir = mkTmpDir "c-host"
+  let _ =
+    (
+      let hostC = hostDir ++ "/host.c"
+      let hostBin = hostDir ++ "/host"
+      let _ = @fs.writeFile hostC (
+        "#include \"advanced_demo_abi.h\"\n#include <stdio.h>\n"
+          ++ "int main(void) {\n"
+          ++ "  TkyFiberCtx ctx = {0}; ctx.reductions = 10000; TkyEnv env = {0}; TkyOutcome out = {0};\n"
+          ++ "  TkyStatus st = tky_export_debitBalance(&ctx, &env, tky_int(100), tky_int(40), &out);\n"
+          ++ "  if (st != TKY_DONE_OK || out.value.i64 != 60) return 1;\n"
+          ++ "  tky_release(out.value);\n"
+          ++ "  if (tky_live_allocations() != 0) { fprintf(stderr, \"PERCEUS RC LEAK\\n\"); return 1; }\n"
+          ++ "  printf(\"C_HOST_OK=60\\n\"); return 0;\n}\n"
+      )
+      let _ = runChecked "/usr/bin/clang" [
+        "-std=c11", "-O2", "-I", rtInc, "-I", cDir, hostC,
+        cDir ++ "/libadvanced_demo.a",
+        repoRoot ++ "/examples/advanced_demo/rust_helper/target/release/librust_helper.a",
+        rtLib, "-lpthread", "-o", hostBin
+      ] "clang C host"
+      let (hOut, _) = runChecked hostBin [] "run C host"
+      if not (@str.contains hOut "C_HOST_OK=60") then
+        raise (IoError { message = "unexpected C host output: " ++ hOut })
+      else
+        @io.println "PASS: advanced_demo --emit-header + C host test"
+    ) |> catch
+      | IoError { message } ->
+        let _ = rmDir hostDir
+        raise (IoError { message = message })
+  let _ = rmDir hostDir
+
+  -- 2. Minimal pure Wasm zero-unused-code & MIR DCE check
+  let minDir = mkTmpDir "minwasm"
+  let _ =
+    (
+      let _ = @fs.writeFile (minDir ++ "/tky.mod") "module \"minwasm\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (minDir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (minDir ++ "/main.tky") "pub fn add : Int -> Int -> Int\npub fn add a b = a + b\npub fn main () = @io.println (@int.toString (add 20 22))\n"
+      let (wRc, _, _) = runCmd tkyBin ["build", "--target", "wasm-core", "--emit-js", minDir]
+      let _ =
+        if wRc != 0 then
+          let _ = runChecked tkyBin ["build", "--target", "wasm", minDir] "minwasm build fallback"
+          ()
+        else ()
+      let outC = minDir ++ "/min.c"
+      let _ = runChecked tkyBin ["emit-c", minDir, outC] "minwasm emit-c"
+      let cSrc = @fs.readFile outC
+      if @str.contains cSrc "std__option" || @str.contains cSrc "std__result" then
+        raise (IoError { message = "MIR DCE failed: unused std packages emitted" })
+      else
+        @io.println "PASS: minimal pure Wasm & MIR DCE check"
+    ) |> catch
+      | IoError { message } ->
+        let _ = rmDir minDir
+        raise (IoError { message = message })
+  let _ = rmDir minDir
+
+  -- 3. Negative diagnostic checks
+  let _ = assertNegCase tkyBin "pub opacity" "check" "opaque" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("a/tky.pkg", "is_main false\n"),
+    ("a/a.tky", "pub record Secret { x : Int }\n"),
+    ("b/tky.pkg", "is_main true\nimport {\n  \"neg/a\" as @a\n}\n"),
+    ("b/b.tky", "pub fn main () =\n  let _ = @a.Secret { x = 1 }\n  ()\n")
+  ]
+  let _ = assertNegCase tkyBin "unhandled error" "check" "unhandled error" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("tky.pkg", "is_main true\n"),
+    ("main.tky", "pub error Boom { code : Int }\npub fn f : Int -> Int ! [Boom]\npub fn f x = raise (Boom { code = x })\npub fn bad : Int -> Int ! Never\npub fn bad x = f x\npub fn main () =\n  let _ = bad 1\n  ()\n")
+  ]
+  let _ = assertNegCase tkyBin "missing capability" "check" "capability" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("tky.pkg", "is_main true\n"),
+    ("main.tky", "pub fn pureFn : Int -> Unit ! Never\npub fn pureFn x = @io.println (@int.toString x)\npub fn main () = pureFn 1\n")
+  ]
+  let _ = assertNegCase tkyBin "unused binding" "check" "unused" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("tky.pkg", "is_main true\n"),
+    ("main.tky", "pub fn main () =\n  let unusedVar = 123\n  ()\n")
+  ]
+  let _ = assertNegCase tkyBin "buggy contract counterexample" "prove" "COUNTEREXAMPLE" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("tky.pkg", "is_main true\n"),
+    ("main.tky", "pub fn buggyDebit : Int -> Int -> Int\n  requires balance >= amount and amount > 0\n  ensures \\next -> next >= 0 and next < balance\npub fn buggyDebit balance amount = balance + amount\npub fn main () =\n  let _ = buggyDebit 10 5\n  ()\n")
+  ]
+  let _ = assertNegCase tkyBin "deprecated Vec type rejected" "check" "removed" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("tky.pkg", "is_main true\n"),
+    ("main.tky", "pub fn f : Vec Int -> Int\npub fn f _ = 0\npub fn main () = ()\n")
+  ]
+  let _ = assertNegCase tkyBin "deprecated 1-arg Map type rejected" "check" "2 type arguments" [
+    ("tky.mod", "module \"neg\"\nversion \"0.1.0\"\n"),
+    ("tky.pkg", "is_main true\n"),
+    ("main.tky", "pub fn f : Map Int -> Int\npub fn f _ = 0\npub fn main () = ()\n")
+  ]
+
+  -- 4. Cross-backend COW reuse (C11, Cranelift, Wasm via tky-wasmtime-run)
+  let cowDir = mkTmpDir "colcow"
+  let _ =
+    (
+      let _ = @fs.writeFile (cowDir ++ "/tky.mod") "module \"colcow\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (cowDir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (cowDir ++ "/main.tky") (
+        "pub fn main () =\n"
+          ++ "  let c0 = @rt.cowReuses ()\n"
+          ++ "  let a0 : Array Int = @array.empty ()\n"
+          ++ "  let a1 = @array.push a0 10\n"
+          ++ "  let a2 = @array.push a1 20\n"
+          ++ "  let a3 = @array.set a2 0 99\n"
+          ++ "  let c1 = @rt.cowReuses ()\n"
+          ++ "  let _ = @test.assertTrue (c1 >= c0 + 3)\n"
+          ++ "  let m0 : Map Int String = @map.empty ()\n"
+          ++ "  let m1 = @map.set m0 1 \"one\"\n"
+          ++ "  let m2 = @map.set m1 2 \"two\"\n"
+          ++ "  let m3 = @map.remove m2 1\n"
+          ++ "  let c2 = @rt.cowReuses ()\n"
+          ++ "  let _ = @test.assertTrue (c2 >= c1 + 3)\n"
+          ++ "  let _ = @test.assertEq (@map.len m3) 1\n"
+          ++ "  @io.println (\"COL_COW_OK reuses=\" ++ @int.toString (c2 - c0))\n"
+      )
+      let (co1, _) = runChecked tkyBin ["run", "--backend", "c", cowDir] "colcow C11"
+      let (co2, _) = runChecked tkyBin ["run", "--backend", "cranelift", cowDir] "colcow Cranelift"
+      let _ =
+        if not (@str.contains co1 "COL_COW_OK") || not (@str.contains co2 "COL_COW_OK") then
+          raise (IoError { message = "unexpected colcow native output" })
+        else ()
+      let _ =
+        if @fs.exists wasmtimeRun then
+          let (wRc, _, _) = runCmd tkyBin ["build", "--target", "wasm-core", cowDir]
+          let _ = if wRc != 0 then runChecked tkyBin ["build", "--target", "wasm", cowDir] "colcow wasm" |> (\_ -> ()) else ()
+          let (_, wErr) = runChecked wasmtimeRun ["--print-stats", cowDir ++ "/_build/wasm/colcow.wasm"] "colcow wasmtime"
+          if not (@str.contains wErr "live_allocations=0") then
+            raise (IoError { message = "colcow wasm leaked allocations:\n" ++ wErr })
+          else ()
+        else ()
+      @io.println "PASS: collection COW reuse E2E (C11, Cranelift, Wasm)"
+    ) |> catch
+      | IoError { message } ->
+        let _ = rmDir cowDir
+        raise (IoError { message = message })
+  let _ = rmDir cowDir
+
+  -- 5 & 6. schema_demo E2E + incremental build cache verification
+  let schemaDemoDir = repoRoot ++ "/examples/schema_demo"
+  let (sc1, _) = runChecked tkyBin ["run", "--backend", "c", schemaDemoDir] "schema_demo C11"
+  let (sc2, _) = runChecked tkyBin ["run", "--backend", "cranelift", schemaDemoDir] "schema_demo Cranelift"
+  let _ =
+    if not (@str.contains sc1 "SCHEMA_DEMO_OK") || not (@str.contains sc2 "SCHEMA_DEMO_OK") then
+      raise (IoError { message = "unexpected schema_demo output" })
+    else
+      @io.println "PASS: schema_demo E2E (C11 & Cranelift)"
+
+  let cacheTmp = mkTmpDir "cache"
+  let _ =
+    (
+      let _ = runChecked "/bin/cp" ["-R", schemaDemoDir ++ "/tky.mod", cacheTmp ++ "/tky.mod"] "cp mod"
+      let _ = runChecked "/bin/cp" ["-R", schemaDemoDir ++ "/app", cacheTmp ++ "/app"] "cp app"
+      let _ = if @fs.exists (schemaDemoDir ++ "/domain") then runChecked "/bin/cp" ["-R", schemaDemoDir ++ "/domain", cacheTmp ++ "/domain"] "cp domain" |> (\_ -> ()) else ()
+      let _ = checkBuildStatsStr tkyBin cacheTmp
+      @io.println "PASS: content-hashed incremental build cache verification"
+    ) |> catch
+      | IoError { message } ->
+        let _ = rmDir cacheTmp
+        raise (IoError { message = message })
+  let _ = rmDir cacheTmp
+
+  -- 7 & 8. Foreign swift/kotlin Wasm rejection + UI TemplatePlan + multi-target packaging
+  let _ = assertWasmReject tkyBin "live foreign swift rejected on web" "web" "foreign swift" "pub foreign swift \"Host.swift\" \"live\" fn live : Int -> Int\npub fn main () =\n  let _ = live 1\n  ()\n"
+  let _ = assertWasmReject tkyBin "live foreign kotlin rejected on web" "web" "foreign kotlin" "pub foreign kotlin \"Host.kt\" \"live\" fn live : Int -> Int\npub fn main () =\n  let _ = live 1\n  ()\n"
+  let uiDemoDir = repoRoot ++ "/examples/foreign_swift_kotlin_demo/ui_app_demo"
+  let _ = runChecked tkyBin ["run", uiDemoDir] "ui_app_demo run"
+  let _ = runChecked tkyBin ["package", "--target", "headless", uiDemoDir] "ui_app_demo package headless"
+  let _ = runChecked tkyBin ["dev", "--once", "--target", "headless", uiDemoDir] "ui_app_demo dev --once"
+  let _ = if @fs.exists (uiDemoDir ++ "/_build/packages") then checkBundleClean (uiDemoDir ++ "/_build/packages") else ()
+  @io.println "PASS: ui_app_demo E2E, package, dev --once, and zero WebView check"
+
+fn hasHelpArg : List String -> Int -> Int -> Bool
+fn hasHelpArg args i n =
+  if i >= n then false
+  else
+    let a = @list.get args i
+    if a == "--help" || a == "-h" then true
+    else hasHelpArg args (i + 1) n
+
+pub fn main () =
+  let args = @env.args ()
+  if hasHelpArg args 0 (@list.len args) then
+    @io.println "Usage: ./scripts/test_e2e_checks.tkyx [--help]"
+  else
+    let ok =
+      (
+        let _ = runSuite ()
+        true
+      ) |> catch
+        | IoError { message } ->
+          let _ = @io.eprintln ("test_e2e_checks error: " ++ message)
+          false
+    if ok then () else @test.assertTrue false

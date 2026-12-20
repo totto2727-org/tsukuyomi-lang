@@ -7,7 +7,7 @@
 Unified LanguageModel capability (std/ai), OpenAI/OpenAI-compatible Layer with offline mock (std/ai_openai), and planned Anthropic/Bedrock/TypeSafe/MCP/A2A/ACP/RAG/Eval/Chat packages.
 
 - Category slug: `ai-agents-and-ml`
-- Source entries: 24 (6 implemented, 0 in_progress, 18 planned, 0 out_of_scope)
+- Source entries: 24 (8 implemented, 0 in_progress, 16 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -68,31 +68,49 @@ Unified LanguageModel capability (std/ai), OpenAI/OpenAI-compatible Layer with o
 
 - Pairs with bot-decisions typed judgment workflow.
 
+### `std/mcp` (`implemented`)
+
+- Unified sources: `moonbitstack:moonmcp`
+- Effect signature: ! [McpError] with { McpTransport }
+- Layer / Scope / Stream contract: Model Context Protocol session and capability lifecycle over JSON-RPC.
+- FSL spec: `specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl`
+- Tests: `std/mcp/mcp_test.tky`, `std/mcp/mcp_wbtest.tky`, `specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                           | Kind | Source Equivalents   | Effect Contract                    | Notes                                                                  |
+| --------------------------------------- | ---- | -------------------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| `withMcpSession / listTools / callTool` | `fn` | moonbitstack:moonmcp | ! [McpError] with { McpTransport } | Model Context Protocol session and capability lifecycle over JSON-RPC. |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl.
+
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem      | Source Package               | SHA            | Tsukuyomi Target   | Status        | FSL Spec | Effect / Design Notes                                                |
-| -------------- | ---------------------------- | -------------- | ------------------ | ------------- | -------- | -------------------------------------------------------------------- |
-| `moonbitstack` | `moona2a`                    | `fc9ee972eae2` | `std/ai_a2a`       | `planned`     | -        | Agent2Agent protocol over unified std/jsonrpc + Stream               |
-| `moonbitstack` | `moonacp`                    | `4111b5cb8ddd` | `std/ai_acp`       | `planned`     | -        | Agent Client Protocol over stdio/HTTP using std/jsonrpc              |
-| `moonbitstack` | `mooneval`                   | `917413ee92bc` | `std/ai_eval`      | `planned`     | -        | Offline/CI LLM & agent evaluation suite exporting to std/otel        |
-| `moonbitstack` | `mooninfer`                  | `3436dc172c6c` | `std/ai`           | `implemented` | -        | Unified LanguageModel capability (local inference backend planned)   |
-| `moonbitstack` | `moonkoog`                   | `660ad2358e41` | `std/ai_agent`     | `planned`     | -        | Agent strategy graphs, tools, and structured output over std/ai      |
-| `moonbitstack` | `moonmcp`                    | `9c8870d17762` | `std/ai_mcp`       | `planned`     | -        | Model Context Protocol server/client over unified std/jsonrpc        |
-| `moonbitstack` | `moonmuse`                   | `d7a7147968eb` | `std/ai`           | `implemented` | -        | Unified LLM provider capability (chat, streaming, tools, embeddings) |
-| `moonbitstack` | `moonrag`                    | `5f29e05f57b9` | `std/ai_rag`       | `planned`     | -        | Document splitting, vector store capability, and retrieval           |
-| `moonbitstack` | `moonskill`                  | `2f8b41a46f02` | `std/ai_agent`     | `planned`     | -        | SKILL.md discovery/validation under std/ai_agent                     |
-| `moonbitstack` | `moontoken`                  | `7c375978a371` | `std/ai_tokenizer` | `planned`     | -        | Byte-level BPE and SentencePiece tokenizers                          |
-| `effect-ts`    | `packages/ai/amazon-bedrock` | `53597b351b66` | `std/ai_bedrock`   | `planned`     | -        | AWS Bedrock provider Layer implementing std/ai LanguageModel         |
-| `effect-ts`    | `packages/ai/anthropic`      | `53597b351b66` | `std/ai_anthropic` | `planned`     | -        | Anthropic provider Layer implementing std/ai LanguageModel           |
-| `effect-ts`    | `packages/ai/cloudflare`     | `53597b351b66` | `std/cloudflare`   | `planned`     | -        | Workers AI binding unified into std/cloudflare CfAi capability       |
-| `effect-ts`    | `packages/ai/openai`         | `53597b351b66` | `std/ai_openai`    | `implemented` | -        | OpenAI chat/SSE Layer over AiHttpTransport capability                |
-| `effect-ts`    | `packages/ai/openai-compat`  | `53597b351b66` | `std/ai_openai`    | `implemented` | -        | OpenAI-compatible endpoint config Layer in std/ai_openai             |
-| `effect-ts`    | `packages/ai/openrouter`     | `53597b351b66` | `std/ai_openai`    | `implemented` | -        | OpenRouter uses OpenAI-compatible Layer in std/ai_openai             |
-| `effect-ts`    | `packages/ai/typesafe`       | `53597b351b66` | `std/ai_typesafe`  | `planned`     | -        | Typed Decision Model (System One) provider Layer                     |
-| `effect-ts`    | `packages/chat/discord`      | `53597b351b66` | `std/chat`         | `planned`     | -        | Discord adapter implementing unified std/chat capability             |
-| `effect-ts`    | `packages/chat/slack`        | `53597b351b66` | `std/chat`         | `planned`     | -        | Slack adapter implementing unified std/chat capability               |
-| `effect-ts`    | `packages/chat/teams`        | `53597b351b66` | `std/chat`         | `planned`     | -        | Teams adapter implementing unified std/chat capability               |
-| `effect-ts`    | `packages/chat/telegram`     | `53597b351b66` | `std/chat`         | `planned`     | -        | Telegram adapter implementing unified std/chat capability            |
-| `effect-ts`    | `packages/chat/whatsapp`     | `53597b351b66` | `std/chat`         | `planned`     | -        | WhatsApp adapter implementing unified std/chat capability            |
-| `effect-ts`    | `effect/ai`                  | `53597b351b66` | `std/ai`           | `implemented` | -        | LanguageModel capability, ChatMessage, streaming & tool contracts    |
-| `effect-ts`    | `effect/chat`                | `53597b351b66` | `std/chat`         | `planned`     | -        | Unified messaging platform capability                                |
+| Ecosystem      | Source Package               | SHA            | Tsukuyomi Target   | Status        | FSL Spec                                                           | Effect / Design Notes                                                |
+| -------------- | ---------------------------- | -------------- | ------------------ | ------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `moonbitstack` | `moona2a`                    | `fc9ee972eae2` | `std/ai_a2a`       | `planned`     | -                                                                  | Agent2Agent protocol over unified std/jsonrpc + Stream               |
+| `moonbitstack` | `moonacp`                    | `4111b5cb8ddd` | `std/ai_acp`       | `planned`     | -                                                                  | Agent Client Protocol over stdio/HTTP using std/jsonrpc              |
+| `moonbitstack` | `mooneval`                   | `917413ee92bc` | `std/ai_eval`      | `planned`     | -                                                                  | Offline/CI LLM & agent evaluation suite exporting to std/otel        |
+| `moonbitstack` | `mooninfer`                  | `3436dc172c6c` | `std/ai`           | `implemented` | -                                                                  | Unified LanguageModel capability (local inference backend planned)   |
+| `moonbitstack` | `moonkoog`                   | `660ad2358e41` | `std/ai_agent`     | `planned`     | -                                                                  | Agent strategy graphs, tools, and structured output over std/ai      |
+| `moonbitstack` | `moonmcp`                    | `9c8870d17762` | `std/mcp`          | `implemented` | `specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl` | Model Context Protocol server/client over unified std/jsonrpc        |
+| `moonbitstack` | `moonmuse`                   | `d7a7147968eb` | `std/ai`           | `implemented` | -                                                                  | Unified LLM provider capability (chat, streaming, tools, embeddings) |
+| `moonbitstack` | `moonrag`                    | `5f29e05f57b9` | `std/ai_rag`       | `planned`     | -                                                                  | Document splitting, vector store capability, and retrieval           |
+| `moonbitstack` | `moonskill`                  | `2f8b41a46f02` | `std/ai_agent`     | `planned`     | -                                                                  | SKILL.md discovery/validation under std/ai_agent                     |
+| `moonbitstack` | `moontoken`                  | `7c375978a371` | `std/ai_tokenizer` | `planned`     | -                                                                  | Byte-level BPE and SentencePiece tokenizers                          |
+| `effect-ts`    | `packages/ai/amazon-bedrock` | `53597b351b66` | `std/ai_bedrock`   | `planned`     | -                                                                  | AWS Bedrock provider Layer implementing std/ai LanguageModel         |
+| `effect-ts`    | `packages/ai/anthropic`      | `53597b351b66` | `std/ai_anthropic` | `planned`     | -                                                                  | Anthropic provider Layer implementing std/ai LanguageModel           |
+| `effect-ts`    | `packages/ai/cloudflare`     | `53597b351b66` | `std/cloudflare`   | `implemented` | `specs/std_cloudflare/per_request_env_isolation.fsl`               | Workers AI binding unified into std/cloudflare CfAi capability       |
+| `effect-ts`    | `packages/ai/openai`         | `53597b351b66` | `std/ai_openai`    | `implemented` | -                                                                  | OpenAI chat/SSE Layer over AiHttpTransport capability                |
+| `effect-ts`    | `packages/ai/openai-compat`  | `53597b351b66` | `std/ai_openai`    | `implemented` | -                                                                  | OpenAI-compatible endpoint config Layer in std/ai_openai             |
+| `effect-ts`    | `packages/ai/openrouter`     | `53597b351b66` | `std/ai_openai`    | `implemented` | -                                                                  | OpenRouter uses OpenAI-compatible Layer in std/ai_openai             |
+| `effect-ts`    | `packages/ai/typesafe`       | `53597b351b66` | `std/ai_typesafe`  | `planned`     | -                                                                  | Typed Decision Model (System One) provider Layer                     |
+| `effect-ts`    | `packages/chat/discord`      | `53597b351b66` | `std/chat`         | `planned`     | -                                                                  | Discord adapter implementing unified std/chat capability             |
+| `effect-ts`    | `packages/chat/slack`        | `53597b351b66` | `std/chat`         | `planned`     | -                                                                  | Slack adapter implementing unified std/chat capability               |
+| `effect-ts`    | `packages/chat/teams`        | `53597b351b66` | `std/chat`         | `planned`     | -                                                                  | Teams adapter implementing unified std/chat capability               |
+| `effect-ts`    | `packages/chat/telegram`     | `53597b351b66` | `std/chat`         | `planned`     | -                                                                  | Telegram adapter implementing unified std/chat capability            |
+| `effect-ts`    | `packages/chat/whatsapp`     | `53597b351b66` | `std/chat`         | `planned`     | -                                                                  | WhatsApp adapter implementing unified std/chat capability            |
+| `effect-ts`    | `effect/ai`                  | `53597b351b66` | `std/ai`           | `implemented` | -                                                                  | LanguageModel capability, ChatMessage, streaming & tool contracts    |
+| `effect-ts`    | `effect/chat`                | `53597b351b66` | `std/chat`         | `planned`     | -                                                                  | Unified messaging platform capability                                |

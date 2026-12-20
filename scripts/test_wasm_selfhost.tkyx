@@ -1,0 +1,90 @@
+#!/usr/bin/env tkyx
+
+-- Verify self-hosted `_build/wasm/tky.wasm` via `tky-wasmtime-run` against a
+-- temporary multi-package Tsukuyomi project (`math` + `app`), checking
+-- `exit_code=0`, `live_allocations=0`, and zero `PERCEUS RC LEAK`.
+
+fn runChecked : String -> List String -> String -> (String, String) ! [IoError] with { Proc }
+fn runChecked prog args label =
+  let (rc, out, err) = @proc.capture prog args
+  if rc != 0 then
+    raise (IoError { message = label ++ " failed (exit " ++ @int.toString rc ++ "):\nstdout:\n" ++ out ++ "\nstderr:\n" ++ err })
+  else
+    (out, err)
+
+fn cleanupAndFail : String -> String -> Never ! [IoError] with { Proc }
+fn cleanupAndFail tmpDir msg =
+  let _ = @proc.run "/bin/rm" ["-rf", tmpDir]
+  raise (IoError { message = msg })
+
+fn runCheck : Unit -> Unit ! [IoError] with { Io, Fs, Proc }
+fn runCheck () =
+  let (pwdOut, _) = runChecked "/bin/pwd" [] "pwd"
+  let repoRoot = @str.trim pwdOut
+  let wasmPath = repoRoot ++ "/_build/wasm/tky.wasm"
+  let wasmtimeRun = repoRoot ++ "/crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run"
+  if not (@fs.exists wasmPath) then
+    raise (IoError { message = "missing " ++ wasmPath ++ " (run scripts/bootstrap.tkyx first)" })
+  else if not (@fs.exists wasmtimeRun) then
+    raise (IoError { message = "missing " ++ wasmtimeRun ++ " (build crates/tky-wasmtime-bridge first)" })
+  else
+    let (mkOut, _) = runChecked "/usr/bin/mktemp" ["-d", "/tmp/tky-wasm-selfhost-XXXXXXXX"] "mktemp"
+    let tmpDir = @str.trim mkOut
+    let ok =
+      (
+        let emptyStd = tmpDir ++ "/empty_std"
+        let _ = @fs.mkdirAll emptyStd
+        let _ = @fs.mkdirAll (tmpDir ++ "/math")
+        let _ = @fs.mkdirAll (tmpDir ++ "/app")
+        let _ = @fs.writeFile (tmpDir ++ "/tky.mod") "module \"wasm_selfhost_demo\"\nversion \"0.1.0\"\n"
+        let _ = @fs.writeFile (tmpDir ++ "/math/tky.pkg") "is_main false\n"
+        let _ = @fs.writeFile (tmpDir ++ "/math/math.tky") "pub fn addMul : Int -> Int -> Int\npub fn addMul a b = (a + b) * 3\n"
+        let _ = @fs.writeFile (tmpDir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"wasm_selfhost_demo/math\" as @m\n}\n"
+        let _ = @fs.writeFile (tmpDir ++ "/app/main.tky") "pub fn main () =\n  let v = @m.addMul 5 9\n  @io.println (\"WASM_SELFHOST=\" ++ @int.toString v)\n"
+        let outC = tmpDir ++ "/out.c"
+        let (_, wtErr) = runChecked "/bin/sh" [
+          "-c", "cd \"$1\" && TKY_STD_DIR=\"$2\" exec \"$3\" --print-stats \"$4\" -- emit-c \"$1\" \"$5\"",
+          "_", tmpDir, emptyStd, wasmtimeRun, wasmPath, outC
+        ] "tky-wasmtime-run emit-c"
+        let _ =
+          if not (@str.contains wtErr "live_allocations=0") then
+            cleanupAndFail tmpDir ("tky.wasm reported non-zero live_allocations:\n" ++ wtErr)
+          else if not (@fs.exists outC) then
+            cleanupAndFail tmpDir "tky.wasm did not emit out.c"
+          else ()
+        let binPath = tmpDir ++ "/wasm_selfhost_demo"
+        let _ = runChecked "/usr/bin/clang" [
+          "-std=c11", "-O2",
+          "-I", repoRoot ++ "/crates/tky-runtime/csrc",
+          outC,
+          repoRoot ++ "/target/release/libtky_rt.a",
+          "-lpthread",
+          "-o", binPath
+        ] "clang emitted C"
+        let (runOut, runErr) = runChecked binPath [] "run wasm_selfhost_demo"
+        if not (@str.contains runOut "WASM_SELFHOST=42") then
+          cleanupAndFail tmpDir ("unexpected run output: " ++ runOut ++ "\n" ++ runErr)
+        else if @str.contains runErr "PERCEUS RC LEAK" then
+          cleanupAndFail tmpDir ("Perceus RC leak in compiled binary:\n" ++ runErr)
+        else
+          true
+      ) |> catch
+        | IoError { message } ->
+          let _ = @proc.run "/bin/rm" ["-rf", tmpDir]
+          raise (IoError { message = message })
+    let _ = @proc.run "/bin/rm" ["-rf", tmpDir]
+    if ok then
+      @io.println "PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run with live_allocations=0"
+    else
+      raise (IoError { message = "test_wasm_selfhost failed" })
+
+pub fn main () =
+  let ok =
+    (
+      let _ = runCheck ()
+      true
+    ) |> catch
+      | IoError { message } ->
+        let _ = @io.eprintln ("test_wasm_selfhost error: " ++ message)
+        false
+  if ok then () else @test.assertTrue false

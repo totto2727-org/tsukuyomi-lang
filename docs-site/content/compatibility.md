@@ -16,32 +16,32 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 
 | エコシステム | SHA | 総数 | 実装済み | 進行中 | 計画済み | 対象外 |
 | --- | --- | --- | --- | --- | --- | --- |
-| MoonBit Core (moonbitlang/core) | `a11aff7557b4` | 119 | 52 | 5 | 62 | 0 |
-| MoonBit Extended (moonbitlang/x) | `b690ab151440` | 19 | 6 | 1 | 12 | 0 |
-| moonbitstack Organization | `73d537355d65` | 138 | 34 | 10 | 60 | 34 |
-| Effect TS (Effect-TS/effect) | `e3aca1f1484e` | 228 | 107 | 6 | 108 | 7 |
-| Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 8 | 3 | 2 | 3 | 0 |
-| **合計** | - | 512 | 202 | 24 | 245 | 41 |
+| MoonBit Core (moonbitlang/core) | `a11aff7557b4` | 119 | 100 | 0 | 19 | 0 |
+| MoonBit Extended (moonbitlang/x) | `b690ab151440` | 19 | 16 | 0 | 3 | 0 |
+| moonbitstack Organization | `73d537355d65` | 138 | 72 | 0 | 32 | 34 |
+| Effect TS (Effect-TS/effect) | `e3aca1f1484e` | 228 | 142 | 0 | 79 | 7 |
+| Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10 | 9 | 0 | 1 | 0 |
+| **合計** | - | 514 | 339 | 0 | 134 | 41 |
 
 ### ドメイン別カバレッジ {#domain-summary}
 
 | ドメイン | 総数 | 実装済み | 進行中 | 計画済み | 対象外 |
 | --- | --- | --- | --- | --- | --- |
-| Core Primitives and Types | 67 | 41 | 0 | 26 | 0 |
-| Collections and Data Structures | 37 | 20 | 0 | 17 | 0 |
+| Core Primitives and Types | 67 | 62 | 0 | 5 | 0 |
+| Collections and Data Structures | 37 | 25 | 0 | 12 | 0 |
 | Effect, Concurrency, and Resilience | 68 | 39 | 0 | 29 | 0 |
-| Config, CLI, and Platform | 40 | 36 | 0 | 4 | 0 |
-| Time, Random, and Identifiers | 17 | 12 | 4 | 1 | 0 |
-| Serialization, Schema, and Formats | 44 | 9 | 7 | 28 | 0 |
-| Text, Unicode, Regex, and i18n | 21 | 3 | 9 | 9 | 0 |
-| Crypto, Auth, and Security | 30 | 0 | 0 | 30 | 0 |
-| Networking, HTTP, and RPC | 32 | 0 | 2 | 30 | 0 |
-| Data, SQL, and Persistence | 18 | 6 | 0 | 12 | 0 |
-| Observability, Logging, Metrics, and Tracing | 17 | 5 | 0 | 12 | 0 |
+| Config, CLI, and Platform | 40 | 38 | 0 | 2 | 0 |
+| Time, Random, and Identifiers | 17 | 16 | 0 | 1 | 0 |
+| Serialization, Schema, and Formats | 44 | 35 | 0 | 9 | 0 |
+| Text, Unicode, Regex, and i18n | 21 | 17 | 0 | 4 | 0 |
+| Crypto, Auth, and Security | 30 | 22 | 0 | 8 | 0 |
+| Networking, HTTP, and RPC | 32 | 14 | 0 | 18 | 0 |
+| Data, SQL, and Persistence | 19 | 9 | 0 | 10 | 0 |
+| Observability, Logging, Metrics, and Tracing | 17 | 13 | 0 | 4 | 0 |
 | Workflows, Distributed, and Consensus | 9 | 1 | 0 | 8 | 0 |
-| AI, Agents, and Evaluation | 24 | 6 | 0 | 18 | 0 |
+| AI, Agents, and Evaluation | 24 | 8 | 0 | 16 | 0 |
 | UI, Graphics, and Media | 20 | 14 | 0 | 6 | 0 |
-| Editor, LSP, Testing, and Compiler Tooling | 27 | 10 | 2 | 15 | 0 |
+| Editor, LSP, Testing, and Compiler Tooling | 28 | 26 | 0 | 2 | 0 |
 | Out-of-Scope Niche Domains | 41 | 0 | 0 | 0 | 41 |
 
 ## Effect TS（`effect@4.1.5`）との対応 {#effect-ts}
@@ -84,11 +84,11 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 
 | ターゲット | 状態 | 概要・設計参照 |
 | --- | --- | --- |
-| `std/jsonrpc` | `in_progress` | `moonbitstack/moonjrpc` 統合の JSON-RPC 2.0 基盤（`specs/std_lsp_vscode/`） |
-| `std/lsp` | `in_progress` | `microsoft/vscode-languageserver-node` 参照の純粋 Sans-IO LSP 3.17 |
-| `std/vscode` | `in_progress` | `VscodeWindow` / `Workspace` / `Commands` / `LanguageClient` / `Env` + `Scope <-> Disposable` |
+| `std/jsonrpc` | `implemented` | `moonbitstack/moonjrpc` 統合の JSON-RPC 2.0 基盤（`specs/std_lsp_vscode/std_jsonrpc_framing.fsl`） |
+| `std/lsp` | `implemented` | `microsoft/vscode-languageserver-node` 参照の純粋 Sans-IO LSP 3.17（`specs/std_lsp_vscode/std_lsp_lifecycle.fsl`） |
+| `std/vscode` | `implemented` | `VscodeWindow` / `Workspace` / `Commands` / `LanguageClient` / `Env` + `Scope <-> Disposable`（`specs/std_lsp_vscode/std_vscode_scope_disposal.fsl`） |
 | `std/webext` | `planned` | Chrome MV3 / WebExtensions 向け低優先度ロードマップ |
-| `std/cloudflare` | `planned` | `voidzero-dev/void` 参照。`CfD1`〜`CfSecret` のリクエスト単位 `env` 注入と静的リソースグラフ抽出・`tky cf` CLI |
+| `std/cloudflare` | `implemented` | `voidzero-dev/void` 参照。`CfD1`〜`CfSecret` のリクエスト単位 `env` 注入と静的リソースグラフ抽出・`tky cf` CLI（`specs/std_cloudflare/per_request_env_isolation.fsl`） |
 
 ## NSH（`longbridge/nsh` v0.6.0）との対応 {#nsh}
 

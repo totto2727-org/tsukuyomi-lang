@@ -14,12 +14,12 @@ Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/c
 
 | Ecosystem              | Display Name                       | Pinned SHA     | Total | Implemented | In Progress | Planned | Out of Scope |
 | ---------------------- | ---------------------------------- | -------------- | ----- | ----------- | ----------- | ------- | ------------ |
-| `moonbitlang-core`     | MoonBit Core (moonbitlang/core)    | `a11aff7557b4` | 119   | 52          | 5           | 62      | 0            |
-| `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 6           | 1           | 12      | 0            |
-| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 34          | 10          | 60      | 34           |
-| `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 107         | 6           | 108     | 7            |
-| `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 8     | 3           | 2           | 3       | 0            |
-| **TOTAL**              | All tracked ecosystems             | -              | 512   | 202         | 24          | 245     | 41           |
+| `moonbitlang-core`     | MoonBit Core (moonbitlang/core)    | `a11aff7557b4` | 119   | 100         | 0           | 19      | 0            |
+| `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 16          | 0           | 3       | 0            |
+| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 72          | 0           | 32      | 34           |
+| `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 142         | 0           | 79      | 7            |
+| `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10    | 9           | 0           | 1       | 0            |
+| **TOTAL**              | All tracked ecosystems             | -              | 514   | 339         | 0           | 134     | 41           |
 
 ## Browse Documentation
 
@@ -31,21 +31,21 @@ Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/c
 
 | Category                                                                                                           | Total | Implemented | In Progress | Planned | Out of Scope |
 | ------------------------------------------------------------------------------------------------------------------ | ----- | ----------- | ----------- | ------- | ------------ |
-| [Core Primitives and Types](compatibility/details/core-primitives-and-types.md)                                    | 67    | 41          | 0           | 26      | 0            |
-| [Collections and Data Structures](compatibility/details/collections-and-data-structures.md)                        | 37    | 20          | 0           | 17      | 0            |
+| [Core Primitives and Types](compatibility/details/core-primitives-and-types.md)                                    | 67    | 62          | 0           | 5       | 0            |
+| [Collections and Data Structures](compatibility/details/collections-and-data-structures.md)                        | 37    | 25          | 0           | 12      | 0            |
 | [Effect, Concurrency, and Resilience](compatibility/details/effect-concurrency-and-resilience.md)                  | 68    | 39          | 0           | 29      | 0            |
-| [Config, CLI, and Platform](compatibility/details/config-cli-and-platform.md)                                      | 40    | 36          | 0           | 4       | 0            |
-| [Time, Random, and Identifiers](compatibility/details/time-random-and-ids.md)                                      | 17    | 12          | 4           | 1       | 0            |
-| [Serialization, Schema, and Formats](compatibility/details/serialization-schema-and-formats.md)                    | 44    | 9           | 7           | 28      | 0            |
-| [Text, Unicode, Regex, and i18n](compatibility/details/text-unicode-regex-and-i18n.md)                             | 21    | 3           | 9           | 9       | 0            |
-| [Crypto, Auth, and Security](compatibility/details/crypto-auth-and-security.md)                                    | 30    | 0           | 0           | 30      | 0            |
-| [Networking, HTTP, and RPC](compatibility/details/networking-http-and-rpc.md)                                      | 32    | 0           | 2           | 30      | 0            |
-| [Data, SQL, and Persistence](compatibility/details/data-sql-and-persistence.md)                                    | 18    | 6           | 0           | 12      | 0            |
-| [Observability, Logging, Metrics, and Tracing](compatibility/details/observability-logging-metrics-and-tracing.md) | 17    | 5           | 0           | 12      | 0            |
+| [Config, CLI, and Platform](compatibility/details/config-cli-and-platform.md)                                      | 40    | 38          | 0           | 2       | 0            |
+| [Time, Random, and Identifiers](compatibility/details/time-random-and-ids.md)                                      | 17    | 16          | 0           | 1       | 0            |
+| [Serialization, Schema, and Formats](compatibility/details/serialization-schema-and-formats.md)                    | 44    | 35          | 0           | 9       | 0            |
+| [Text, Unicode, Regex, and i18n](compatibility/details/text-unicode-regex-and-i18n.md)                             | 21    | 17          | 0           | 4       | 0            |
+| [Crypto, Auth, and Security](compatibility/details/crypto-auth-and-security.md)                                    | 30    | 22          | 0           | 8       | 0            |
+| [Networking, HTTP, and RPC](compatibility/details/networking-http-and-rpc.md)                                      | 32    | 14          | 0           | 18      | 0            |
+| [Data, SQL, and Persistence](compatibility/details/data-sql-and-persistence.md)                                    | 19    | 9           | 0           | 10      | 0            |
+| [Observability, Logging, Metrics, and Tracing](compatibility/details/observability-logging-metrics-and-tracing.md) | 17    | 13          | 0           | 4       | 0            |
 | [Workflows, Distributed, and Consensus](compatibility/details/workflows-distributed-and-consensus.md)              | 9     | 1           | 0           | 8       | 0            |
-| [AI, Agents, and Evaluation](compatibility/details/ai-agents-and-ml.md)                                            | 24    | 6           | 0           | 18      | 0            |
+| [AI, Agents, and Evaluation](compatibility/details/ai-agents-and-ml.md)                                            | 24    | 8           | 0           | 16      | 0            |
 | [UI, Graphics, and Media](compatibility/details/ui-graphics-and-media.md)                                          | 20    | 14          | 0           | 6       | 0            |
-| [Editor, LSP, Testing, and Compiler Tooling](compatibility/details/editor-lsp-testing-and-compiler-tooling.md)     | 27    | 10          | 2           | 15      | 0            |
+| [Editor, LSP, Testing, and Compiler Tooling](compatibility/details/editor-lsp-testing-and-compiler-tooling.md)     | 28    | 26          | 0           | 2       | 0            |
 | [Out-of-Scope Niche Domains](compatibility/details/out-of-scope-niche-domains.md)                                  | 41    | 0           | 0           | 0       | 41           |
 
 ## Regeneration and Freshness Check
