@@ -1,0 +1,164 @@
+-- Pure-.tky Web target using Wasm JSPI `WebFetch` capability adapted to `@platform.HttpClient`,
+-- 1-pass zero-Signal SSR HTML, and linear-memory DOM handle batching (@ui_web).
+
+pub capability WebFetch {
+  getText : String -> String ! Never
+}
+
+fn wasmFetchSend : @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError] with { WebFetch }
+fn wasmFetchSend req =
+  let raw = WebFetch.getText req.url
+  if @str.startsWith raw "ERR:" then
+    raise (@platform.HttpError {
+      kind = @platform.ConnectionFailed,
+      status = 0,
+      message = raw
+    })
+  else if @str.startsWith raw "STATUS:" then
+    let nl = findFirstNewline raw 7 (@str.len raw)
+    if nl < 0 then
+      raise (@platform.HttpError {
+        kind = @platform.BadResponse,
+        status = 0,
+        message = raw
+      })
+    else
+      let codeStr = @str.slice raw 7 nl
+      let code = @str.parseInt codeStr
+      let body = @str.slice raw (nl + 1) (@str.len raw)
+      @platform.HttpResponse {
+        headers = @map.empty (),
+        body = body,
+        status = code
+      }
+  else
+    @platform.HttpResponse {
+      headers = @map.empty (),
+      body = raw,
+      status = 200
+    }
+
+fn findFirstNewline : String -> Int -> Int -> Int
+fn findFirstNewline s i n =
+  if i >= n then -1
+  else if @str.byteAt s i == 10 then i
+  else findFirstNewline s (i + 1) n
+
+pub layer WasmFetchHttpClient : @platform.HttpClient with { WebFetch } = {
+  send = \req -> wasmFetchSend req
+}
+
+pub layer DummyWebFetch : WebFetch = {
+  getText = \_url -> "ERR:offline"
+}
+
+fn runWebCore : String -> String ! Never with { Clock, @platform.HttpClient }
+fn runWebCore mode =
+  let isOffline = mode == "offline"
+  let repo = @dom.makePokedexRepo 300000
+  let loaded =
+    (Ok (@dom.loadInitialCatalog repo isOffline))
+      |> catch
+        | @dom.PokedexError { message } -> Err message
+  match loaded with
+    | Err msg ->
+      let _ = @dom.closePokedexRepo repo
+      let errObj = @mutableMap.new ()
+      let _ = @mutableMap.set errObj "ok" (@json.JBool false)
+      let _ = @mutableMap.set errObj "error" (@json.JString msg)
+      let out = @json.stringify (@json.JObject (@mutableMap.toMap errObj))
+      let _ = @mutableMap.clear errObj
+      out
+    | Ok pair ->
+      let (totalCount, items, entries) = pair
+      let callsAfterLoad = @dom.repoHttpCallCount repo
+      -- Verify @cache hit on repeated #25 fetch performs 0 extra HTTP requests
+      let _ =
+        (Ok (@dom.fetchPokemonEntry repo "25"))
+          |> catch
+            | @dom.PokedexError { message = _ } -> Err "skip"
+      let callsAfterRepeat = @dom.repoHttpCallCount repo
+      let cacheHitOk = callsAfterRepeat == callsAfterLoad && @dom.repoCacheEntryCount repo > 0
+      let initModel = @dom.initModel totalCount items entries
+      -- 1-pass zero-Signal SSR HTML
+      let ssrPlanScope = @ui.createScope ()
+      let ssrSig = @ui.createSignal ssrPlanScope initModel
+      let ssrPlan = @pui.buildPokedexPlan ssrPlanScope (@ui.readOnly ssrSig) (\_m -> ())
+      let ssrHtml = @ui_web.renderTemplateToHtml ssrPlan
+      let _ = @ui.disposeScope ssrPlanScope
+      -- DOM handle table + zero-copy Slab Int batch updates
+      let webLayer = @ui_web.WebDomStateLayer |> Layer.provideMerge @ui_web.WebDomRendererLayer
+      let (initOps, deltaOps, liveAfterDom, slotUpdates, templateBuilds0, templateBuilds1) =
+        (
+          let scope = @ui.createScope ()
+          let modelSig = @ui.createSignal scope initModel
+          let plan = @pui.buildPokedexPlan scope (@ui.readOnly modelSig) (\m -> @ui.update modelSig (\cur -> @dom.updateModel m cur))
+          let mh = @ui.mountTemplate scope plan
+          let initBatch = @ui_web.WebDomBridge.flushOpSlab ()
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel (@dom.MsgSetType "electric") cur)
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel (@dom.MsgSetSearch "pika") cur)
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel (@dom.MsgSelectId 25) cur)
+          let @ui.MountStats { msTemplateBuilds = b0, msSlotUpdates = u0, msShowRemounts = _, msMatchRemounts = _, msKeyedMounts = _, msKeyedReuses = _, msKeyedUnmounts = _, msVirtualMounts = _, msLazyRebuilds = _ } = @ui.mountStats mh
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel @dom.MsgToggleLang cur)
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel @dom.MsgToggleLang cur)
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel @dom.MsgConfirmSelection cur)
+          let deltaBatch = @ui_web.WebDomBridge.flushOpSlab ()
+          let @ui.MountStats { msTemplateBuilds = b1, msSlotUpdates = u1, msShowRemounts = _, msMatchRemounts = _, msKeyedMounts = _, msKeyedReuses = _, msKeyedUnmounts = _, msVirtualMounts = _, msLazyRebuilds = _ } = @ui.mountStats mh
+          let _ = @ui.unmountHandle mh
+          let liveNow = @ui_web.WebDomBridge.liveDomHandles ()
+          let _ = @ui.disposeScope scope
+          let _ = u0
+          (@ui_web.domBatchOpCount initBatch, @ui_web.domBatchOpCount deltaBatch, liveNow, u1, b0, b1)
+        )
+          |> Effect.provide webLayer
+      -- Live mounted SSR serialization
+      let ssrLayer = @ui_web.WebSsrStateLayer |> Layer.provideMerge @ui_web.WebSsrRendererLayer
+      let (liveHtml, liveAfterSsr) =
+        (
+          let scope = @ui.createScope ()
+          let modelSig = @ui.createSignal scope initModel
+          let plan = @pui.buildPokedexPlan scope (@ui.readOnly modelSig) (\_m -> ())
+          let mh = @ui.mountTemplate scope plan
+          let _ = @ui.update modelSig (\cur -> @dom.updateModel (@dom.MsgSelectId 25) cur)
+          let _ = @ui_web.WebDomBridge.flushDom ()
+          let html = @ui_web.WebDomBridge.renderSsrHtml ()
+          let _ = @ui.unmountHandle mh
+          let liveNow = @ui_web.WebDomBridge.liveDomHandles ()
+          let _ = @ui.disposeScope scope
+          (html, liveNow)
+        )
+          |> Effect.provide ssrLayer
+      let pikachuJson =
+        match @map.getOpt entries 25 with
+          | Some p -> @dom.encodeEntryJson p
+          | None -> @json.JNull
+      let _ = @dom.closePokedexRepo repo
+      let outMap = @mutableMap.new ()
+      let _ = @mutableMap.set outMap "ok" (@json.JBool true)
+      let _ = @mutableMap.set outMap "mode" (@json.JString mode)
+      let _ = @mutableMap.set outMap "apiTotalCount" (@json.JInt totalCount)
+      let _ = @mutableMap.set outMap "fetchedCount" (@json.JInt (@array.len items))
+      let _ = @mutableMap.set outMap "hydratedEntriesCount" (@json.JInt (@map.len entries))
+      let _ = @mutableMap.set outMap "httpCalls" (@json.JInt callsAfterRepeat)
+      let _ = @mutableMap.set outMap "cacheHitVerified" (@json.JBool cacheHitOk)
+      let _ = @mutableMap.set outMap "initDomOps" (@json.JInt initOps)
+      let _ = @mutableMap.set outMap "deltaDomOps" (@json.JInt deltaOps)
+      let _ = @mutableMap.set outMap "liveDomHandles" (@json.JInt (liveAfterDom + liveAfterSsr))
+      let _ = @mutableMap.set outMap "slotUpdates" (@json.JInt slotUpdates)
+      let _ = @mutableMap.set outMap "templateBuildsBefore" (@json.JInt templateBuilds0)
+      let _ = @mutableMap.set outMap "templateBuildsAfter" (@json.JInt templateBuilds1)
+      let _ = @mutableMap.set outMap "ssrHtml" (@json.JString ssrHtml)
+      let _ = @mutableMap.set outMap "liveHtml" (@json.JString liveHtml)
+      let _ = @mutableMap.set outMap "pikachu" pikachuJson
+      let jsonStr = @json.stringify (@json.JObject (@mutableMap.toMap outMap))
+      let _ = @mutableMap.clear outMap
+      jsonStr
+
+pub fn runPokedexWeb : String -> String ! Never with { Clock, WebFetch }
+pub fn runPokedexWeb mode =
+  if mode == "offline" then
+    runWebCore "offline"
+      |> Effect.provide @dom.OfflineFixtureHttpClient
+  else
+    runWebCore "live"
+      |> Effect.provide WasmFetchHttpClient
