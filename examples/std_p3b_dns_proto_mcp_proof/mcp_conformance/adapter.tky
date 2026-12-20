@@ -1,0 +1,242 @@
+-- Conformance adapter wiring McpSessionCapabilityLifecycle directly to real @mcp Sans-IO router.
+
+record AddToolArgs {
+  a : Int,
+  b : Int
+} deriving (Schema)
+
+record McpAdapterState {
+  session : @mcp.McpSessionState,
+  outcome : String,
+  scopeOpen : Bool,
+  transportClosed : Bool,
+  capsNegotiated : Bool
+}
+
+fn addToolHandler : AddToolArgs -> @mcp.ToolCallResult ! [@mcp.McpError]
+fn addToolHandler args =
+  @mcp.textToolResult (@int.toString (args.a + args.b))
+
+fn makeDemoRouter : Unit -> @mcp.McpRouter
+fn makeDemoRouter () =
+  let r0 = @mcp.routerNew (@mcp.ImplementationInfo { name = "conf-srv", version = "1.0.0" })
+  let addTool = @mcp.makeTypedTool "add" "Add two numbers" AddToolArgs.schema addToolHandler
+  @mcp.registerTool r0 addTool
+
+fn phaseName : @mcp.SessionPhase -> String
+fn phaseName phase =
+  match phase with
+    | @mcp.PhaseUninitialized -> "Uninitialized"
+    | @mcp.PhaseInitializing -> "Initializing"
+    | @mcp.PhaseReady -> "Ready"
+    | @mcp.PhaseClosed -> "Closed"
+
+fn initialMcpState : Unit -> McpAdapterState
+fn initialMcpState () =
+  McpAdapterState {
+    session = @mcp.sessionNew (makeDemoRouter ()),
+    outcome = "None",
+    scopeOpen = true,
+    transportClosed = false,
+    capsNegotiated = false
+  }
+
+fn observeMcpState : McpAdapterState -> Map String @json.JsonValue
+fn observeMcpState st =
+  let sess = st.session
+  @map.fromList [
+    ("phase", @json.JString (phaseName sess.phase)),
+    ("outcome", @json.JString st.outcome),
+    ("scope_open", @json.JBool st.scopeOpen),
+    ("transport_closed", @json.JBool st.transportClosed),
+    ("caps_negotiated", @json.JBool st.capsNegotiated)
+  ]
+
+fn sendReqErrCode : @mcp.McpSessionState -> String -> @option.Option @json.JsonValue -> (@mcp.McpSessionState, Int)
+fn sendReqErrCode sess method paramsOpt =
+  let req = @mcp.stringifyRpcMessage (@mcp.RpcRequest (@mcp.JsonRpcRequest {
+    id = @mcp.IdInt 1,
+    method = method,
+    params = paramsOpt
+  }))
+  let (nextSt, respOpt) = @mcp.handleRawJson sess req
+  let code =
+    match respOpt with
+      | @option.Some s ->
+        (
+          let m = @mcp.parseRpcMessage s
+          match m with
+            | @mcp.RpcResponse resp ->
+              match resp.rpcError with
+                | @option.Some eObj -> eObj.code
+                | @option.None -> 0
+            | _ -> -1
+        )
+          |> catch | @mcp.McpError { kind = _, code = _, message = _ } -> -1
+      | @option.None -> -1
+  (nextSt, code)
+
+fn initParamsJson : Unit -> @json.JsonValue
+fn initParamsJson () =
+  let p = @mcp.InitializeParams {
+    protocolVersion = @mcp.protocolVersion (),
+    clientInfo = @mcp.ImplementationInfo { name = "conf-cli", version = "1.0.0" }
+  }
+  @mcp.encodeWithSchema @mcp.InitializeParams.schema p
+
+fn stepMcpState : MutableArray McpAdapterState -> String -> @oracle.StepOutcome
+fn stepMcpState cell action =
+  let st = @mutableArray.get cell 0
+  let sess = st.session
+  let ph = phaseName sess.phase
+  match action with
+    | "call_before_init" ->
+      if ph != "Uninitialized" then @oracle.stepRejected "requires_failed"
+      else
+        let (nextS, code) = sendReqErrCode sess "tools/list" @option.None
+        if code != -32002 then @oracle.stepRejected "expected_not_init"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "RejectedNotInit",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "send_initialize" ->
+      if ph != "Uninitialized" || not st.scopeOpen then @oracle.stepRejected "requires_failed"
+      else
+        let (nextS, code) = sendReqErrCode sess "initialize" (@option.Some (initParamsJson ()))
+        if code != 0 then @oracle.stepRejected "init_failed"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "Ok",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = true
+          })
+          @oracle.stepOk ()
+    | "call_before_initialized" ->
+      if ph != "Initializing" then @oracle.stepRejected "requires_failed"
+      else
+        let (nextS, code) = sendReqErrCode sess "tools/list" @option.None
+        if code != -32002 then @oracle.stepRejected "expected_not_init"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "RejectedNotInit",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "dup_initialize" ->
+      if ph != "Initializing" && ph != "Ready" then @oracle.stepRejected "requires_failed"
+      else
+        let (nextS, code) = sendReqErrCode sess "initialize" (@option.Some (initParamsJson ()))
+        if code != -32003 then @oracle.stepRejected "expected_already_init"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "RejectedAlreadyInit",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "send_initialized" ->
+      if ph != "Initializing" || not st.capsNegotiated || not st.scopeOpen then
+        @oracle.stepRejected "requires_failed"
+      else
+        let notif = @mcp.stringifyRpcMessage (@mcp.RpcNotification (@mcp.JsonRpcNotification {
+          method = "notifications/initialized",
+          params = @option.None
+        }))
+        let (nextS, _) = @mcp.handleRawJson sess notif
+        if phaseName nextS.phase != "Ready" then @oracle.stepRejected "not_ready"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "Ok",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "dispatch_valid_op" ->
+      if ph != "Ready" || not st.scopeOpen then @oracle.stepRejected "requires_failed"
+      else
+        let goodArgs = @mcp.encodeWithSchema AddToolArgs.schema (AddToolArgs { a = 2, b = 3 })
+        let p = @json.JObject (@map.fromList [("name", @json.JString "add"), ("arguments", goodArgs)])
+        let (nextS, code) = sendReqErrCode sess "tools/call" (@option.Some p)
+        if code != 0 then @oracle.stepRejected "valid_op_failed"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "Ok",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "dispatch_invalid_schema" ->
+      if ph != "Ready" || not st.scopeOpen then @oracle.stepRejected "requires_failed"
+      else
+        let badArgs = @json.JObject (@map.fromList [("a", @json.JString "bad"), ("b", @json.JInt 3)])
+        let p = @json.JObject (@map.fromList [("name", @json.JString "add"), ("arguments", badArgs)])
+        let (nextS, code) = sendReqErrCode sess "tools/call" (@option.Some p)
+        if code != -32602 then @oracle.stepRejected "expected_schema_reject"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "RejectedSchema",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "scope_release" ->
+      if ph == "Closed" then @oracle.stepRejected "requires_failed"
+      else
+        let closedS = @mcp.sessionClose sess
+        let _ = @mutableArray.set cell 0 (McpAdapterState {
+          session = closedS,
+          outcome = "Ok",
+          scopeOpen = false,
+          transportClosed = true,
+          capsNegotiated = st.capsNegotiated
+        })
+        @oracle.stepOk ()
+    | "call_after_close" ->
+      if ph != "Closed" then @oracle.stepRejected "requires_failed"
+      else
+        let (nextS, code) = sendReqErrCode sess "tools/list" @option.None
+        if code != -32004 then @oracle.stepRejected "expected_closed"
+        else
+          let _ = @mutableArray.set cell 0 (McpAdapterState {
+            session = nextS,
+            outcome = "RejectedClosed",
+            scopeOpen = st.scopeOpen,
+            transportClosed = st.transportClosed,
+            capsNegotiated = st.capsNegotiated
+          })
+          @oracle.stepOk ()
+    | "reset_session" ->
+      if ph != "Closed" then @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.set cell 0 (initialMcpState ())
+        @oracle.stepOk ()
+    | _ ->
+      @oracle.stepRejected "unknown_action"
+
+pub fn realAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn realAdapter () =
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push cell (initialMcpState ())
+  @oracle.ConformanceAdapter {
+    reset = \_ -> @mutableArray.set cell 0 (initialMcpState ()),
+    step = \action _params -> stepMcpState cell action,
+    observe = \_ -> observeMcpState (@mutableArray.get cell 0)
+  }

@@ -1,0 +1,328 @@
+-- Effect capabilities (McpServer, McpTransport), Scope-bound session lifecycle,
+-- and in-memory loopback client<->server test Layers for @mcp.
+
+pub capability McpRouterConfig {
+  router : Unit -> McpRouter ! Never
+}
+
+pub capability McpServer {
+  handleRaw : String -> @option.Option String ! [McpError],
+  phase : Unit -> SessionPhase ! Never,
+  closeSession : Unit -> Unit ! Never
+}
+
+pub capability McpTransport {
+  send : String -> Unit ! [McpError],
+  recv : Unit -> String ! [McpError],
+  close : Unit -> Unit ! Never,
+  isClosed : Unit -> Bool ! Never
+}
+
+-- ---- Scoped In-Memory MCP Server Layer ----
+
+record ServerHandle {
+  mu : Semaphore,
+  stateCell : MutableArray McpSessionState
+}
+
+fn newServerHandle : McpRouter -> ServerHandle
+fn newServerHandle router =
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push cell (sessionNew router)
+  ServerHandle {
+    mu = @semaphore.make 1,
+    stateCell = cell
+  }
+
+fn serverHandleRaw : ServerHandle -> String -> @option.Option String ! [McpError]
+fn serverHandleRaw h raw =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let cur = @mutableArray.get h.stateCell 0
+    let (nextSt, outOpt) = handleRawJson cur raw
+    let _ = @mutableArray.set h.stateCell 0 nextSt
+    outOpt)
+
+fn serverGetPhase : ServerHandle -> SessionPhase
+fn serverGetPhase h =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let cur = @mutableArray.get h.stateCell 0
+    cur.phase)
+
+fn serverCloseHandle : ServerHandle -> Unit
+fn serverCloseHandle h =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let cur = @mutableArray.get h.stateCell 0
+    @mutableArray.set h.stateCell 0 (sessionClose cur))
+
+pub scoped layer InMemoryMcpServerLayer : McpServer with { McpRouterConfig } = {
+  acquire = newServerHandle (McpRouterConfig.router ()),
+  release = \h -> serverCloseHandle h,
+  make = \h -> {
+    handleRaw = \raw -> serverHandleRaw h raw,
+    phase = \_ -> serverGetPhase h,
+    closeSession = \_ -> serverCloseHandle h
+  }
+}
+
+-- ---- Scoped In-Memory Loopback Client <-> Server Transport Layer ----
+
+record LoopbackHandle {
+  mu : Semaphore,
+  inbox : MutableArray String,
+  headRef : Ref,
+  closedRef : Ref
+}
+
+fn newLoopbackHandle : Unit -> LoopbackHandle
+fn newLoopbackHandle () =
+  LoopbackHandle {
+    mu = @semaphore.make 1,
+    inbox = @mutableArray.new (),
+    headRef = @ref.new 0,
+    closedRef = @ref.new 0
+  }
+
+fn loopbackSend : LoopbackHandle -> String -> Unit ! [McpError] with { McpServer }
+fn loopbackSend h raw =
+  let closed = @semaphore.withPermits h.mu 1 (\() -> @ref.get h.closedRef != 0)
+  if closed then
+    mcpFail TransportClosed "MCP loopback transport is closed"
+  else
+    match McpServer.handleRaw raw with
+      | @option.Some respStr ->
+        @semaphore.withPermits h.mu 1 (\() -> @mutableArray.push h.inbox respStr)
+      | @option.None -> ()
+
+fn loopbackRecv : LoopbackHandle -> String ! [McpError]
+fn loopbackRecv h =
+  let opt =
+    @semaphore.withPermits h.mu 1 (\() ->
+      if @ref.get h.closedRef != 0 then
+        @option.None
+      else
+        let idx = @ref.get h.headRef
+        if idx >= @mutableArray.len h.inbox then
+          @option.None
+        else
+          let msg = @mutableArray.get h.inbox idx
+          let _ = @ref.set h.headRef (idx + 1)
+          @option.Some msg)
+  match opt with
+    | @option.Some s -> s
+    | @option.None ->
+      let closed = @semaphore.withPermits h.mu 1 (\() -> @ref.get h.closedRef != 0)
+      if closed then
+        mcpFail TransportClosed "MCP loopback transport is closed"
+      else
+        mcpFail TransportFailed "MCP loopback inbox is empty"
+
+fn loopbackClose : LoopbackHandle -> Unit with { McpServer }
+fn loopbackClose h =
+  let _ =
+    @semaphore.withPermits h.mu 1 (\() ->
+      let _ = @ref.set h.closedRef 1
+      let _ = @ref.set h.headRef 0
+      @mutableArray.clear h.inbox)
+  McpServer.closeSession ()
+
+fn loopbackIsClosed : LoopbackHandle -> Bool
+fn loopbackIsClosed h =
+  @semaphore.withPermits h.mu 1 (\() -> @ref.get h.closedRef != 0)
+
+pub scoped layer LoopbackTransportLayer : McpTransport with { McpServer } = {
+  acquire = newLoopbackHandle (),
+  release = \h -> loopbackClose h,
+  make = \h -> {
+    send = \raw -> loopbackSend h raw,
+    recv = \_ -> loopbackRecv h,
+    close = \_ -> loopbackClose h,
+    isClosed = \_ -> loopbackIsClosed h
+  }
+}
+
+-- ---- Scope-Bound MCP Client Session ----
+
+pub(all) record McpClientSession {
+  initResult : InitializeResult,
+  nextIdRef : Ref,
+  closedRef : Ref
+}
+
+fn nextReqId : McpClientSession -> RequestId
+fn nextReqId session =
+  IdInt (@ref.inc session.nextIdRef)
+
+fn sendRequest : McpClientSession -> String -> @option.Option @json.JsonValue -> @json.JsonValue ! [McpError] with { McpTransport }
+fn sendRequest session method paramsOpt =
+  if @ref.get session.closedRef != 0 || McpTransport.isClosed () then
+    mcpFail TransportClosed "MCP client session is closed"
+  else
+    let rid = nextReqId session
+    let reqMsg = RpcRequest (JsonRpcRequest { id = rid, method = method, params = paramsOpt })
+    let _ = McpTransport.send (stringifyRpcMessage reqMsg)
+    let rawResp = McpTransport.recv ()
+    let decoded = parseRpcMessage rawResp
+    match decoded with
+      | RpcResponse resp ->
+        match resp.rpcError with
+          | @option.Some eObj ->
+            mcpFailCode (rpcCodeToErrorKind eObj.code) eObj.code eObj.message
+          | @option.None ->
+            match resp.result with
+              | @option.Some rv -> rv
+              | @option.None -> @json.JObject (@map.empty ())
+      | _ -> mcpFail InvalidRequest "expected JSON-RPC response from MCP server"
+
+fn openClientSession : ImplementationInfo -> McpClientSession ! [McpError] with { McpTransport }
+fn openClientSession clientInfo =
+  let idRef = @ref.new 0
+  let closedRef = @ref.new 0
+  let tempSession = McpClientSession {
+    initResult = InitializeResult {
+      protocolVersion = protocolVersion (),
+      capabilities = ServerCapabilities { tools = false, resources = false, prompts = false },
+      serverInfo = ImplementationInfo { name = "", version = "" }
+    },
+    nextIdRef = idRef,
+    closedRef = closedRef
+  }
+  let initParams = InitializeParams {
+    protocolVersion = protocolVersion (),
+    clientInfo = clientInfo
+  }
+  let initJson = sendRequest tempSession "initialize" (@option.Some (encodeWithSchema InitializeParams.schema initParams))
+  let initRes = decodeWithSchema InitializeResult.schema initJson InternalError "initialize result"
+  let notif = RpcNotification (JsonRpcNotification { method = "notifications/initialized", params = @option.None })
+  let _ = McpTransport.send (stringifyRpcMessage notif)
+  McpClientSession {
+    initResult = initRes,
+    nextIdRef = idRef,
+    closedRef = closedRef
+  }
+
+fn releaseClientSession : McpClientSession -> Unit with { McpTransport }
+fn releaseClientSession session =
+  let _ = @ref.set session.closedRef 1
+  McpTransport.close ()
+
+pub fn withMcpSession :
+  ImplementationInfo -> (McpClientSession -> a ! [McpError] with { McpTransport }) -> a ! [McpError] with { McpTransport }
+pub fn withMcpSession clientInfo use =
+  @scope.acquireRelease
+    (\() -> openClientSession clientInfo)
+    (\sess -> releaseClientSession sess)
+    use
+
+pub fn clientListTools : McpClientSession -> Array ToolDescriptor ! [McpError] with { McpTransport }
+pub fn clientListTools session =
+  let jv = sendRequest session "tools/list" @option.None
+  match jv with
+    | @json.JObject m ->
+      match @map.getOr m "tools" @json.JNull with
+        | @json.JArray arr ->
+          let out = @mutableArray.withCapacity (@array.len arr)
+          let _ = decodeToolsArr arr 0 (@array.len arr) out
+          @mutableArray.toArray out
+        | _ -> mcpFail InternalError "tools/list response missing tools array"
+    | _ -> mcpFail InternalError "tools/list response must be an object"
+
+fn decodeToolsArr : Array @json.JsonValue -> Int -> Int -> MutableArray ToolDescriptor -> Unit ! [McpError]
+fn decodeToolsArr arr i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (decodeToolDescriptor (@array.get arr i))
+    decodeToolsArr arr (i + 1) n out
+
+pub fn clientCallTool :
+  McpClientSession -> String -> @json.JsonValue -> ToolCallResult ! [McpError] with { McpTransport }
+pub fn clientCallTool session toolName args =
+  let m = @mutableMap.new ()
+  let _ = @mutableMap.set m "name" (@json.JString toolName)
+  let _ = @mutableMap.set m "arguments" args
+  let jv = sendRequest session "tools/call" (@option.Some (@json.JObject (@mutableMap.toMap m)))
+  decodeWithSchema ToolCallResult.schema jv InternalError "tools/call result"
+
+pub fn clientListResources : McpClientSession -> Array ResourceDescriptor ! [McpError] with { McpTransport }
+pub fn clientListResources session =
+  let jv = sendRequest session "resources/list" @option.None
+  match jv with
+    | @json.JObject m ->
+      match @map.getOr m "resources" @json.JNull with
+        | @json.JArray arr ->
+          let out = @mutableArray.withCapacity (@array.len arr)
+          let _ = decodeResourcesArr arr 0 (@array.len arr) out
+          @mutableArray.toArray out
+        | _ -> mcpFail InternalError "resources/list response missing resources array"
+    | _ -> mcpFail InternalError "resources/list response must be an object"
+
+fn decodeResourcesArr : Array @json.JsonValue -> Int -> Int -> MutableArray ResourceDescriptor -> Unit ! [McpError]
+fn decodeResourcesArr arr i n out =
+  if i >= n then ()
+  else
+    let item = decodeWithSchema ResourceDescriptor.schema (@array.get arr i) InternalError "resource descriptor"
+    let _ = @mutableArray.push out item
+    decodeResourcesArr arr (i + 1) n out
+
+pub fn clientReadResource : McpClientSession -> String -> Array ResourceContent ! [McpError] with { McpTransport }
+pub fn clientReadResource session uri =
+  let m = @mutableMap.new ()
+  let _ = @mutableMap.set m "uri" (@json.JString uri)
+  let jv = sendRequest session "resources/read" (@option.Some (@json.JObject (@mutableMap.toMap m)))
+  match jv with
+    | @json.JObject rm ->
+      match @map.getOr rm "contents" @json.JNull with
+        | @json.JArray arr ->
+          let out = @mutableArray.withCapacity (@array.len arr)
+          let _ = decodeContentsArr arr 0 (@array.len arr) out
+          @mutableArray.toArray out
+        | _ -> mcpFail InternalError "resources/read response missing contents array"
+    | _ -> mcpFail InternalError "resources/read response must be an object"
+
+fn decodeContentsArr : Array @json.JsonValue -> Int -> Int -> MutableArray ResourceContent -> Unit ! [McpError]
+fn decodeContentsArr arr i n out =
+  if i >= n then ()
+  else
+    let item = decodeWithSchema ResourceContent.schema (@array.get arr i) InternalError "resource content"
+    let _ = @mutableArray.push out item
+    decodeContentsArr arr (i + 1) n out
+
+pub fn clientListPrompts : McpClientSession -> Array PromptDescriptor ! [McpError] with { McpTransport }
+pub fn clientListPrompts session =
+  let jv = sendRequest session "prompts/list" @option.None
+  match jv with
+    | @json.JObject m ->
+      match @map.getOr m "prompts" @json.JNull with
+        | @json.JArray arr ->
+          let out = @mutableArray.withCapacity (@array.len arr)
+          let _ = decodePromptsArr arr 0 (@array.len arr) out
+          @mutableArray.toArray out
+        | _ -> mcpFail InternalError "prompts/list response missing prompts array"
+    | _ -> mcpFail InternalError "prompts/list response must be an object"
+
+fn decodePromptsArr : Array @json.JsonValue -> Int -> Int -> MutableArray PromptDescriptor -> Unit ! [McpError]
+fn decodePromptsArr arr i n out =
+  if i >= n then ()
+  else
+    let item = decodeWithSchema PromptDescriptor.schema (@array.get arr i) InternalError "prompt descriptor"
+    let _ = @mutableArray.push out item
+    decodePromptsArr arr (i + 1) n out
+
+pub fn clientGetPrompt :
+  McpClientSession -> String -> Map String String -> PromptGetResult ! [McpError] with { McpTransport }
+pub fn clientGetPrompt session promptName argsMap =
+  let argsObj = @mutableMap.new ()
+  let ks = @map.keys argsMap
+  let _ = encodeStrMap ks argsMap 0 (@list.len ks) argsObj
+  let m = @mutableMap.new ()
+  let _ = @mutableMap.set m "name" (@json.JString promptName)
+  let _ = @mutableMap.set m "arguments" (@json.JObject (@mutableMap.toMap argsObj))
+  let jv = sendRequest session "prompts/get" (@option.Some (@json.JObject (@mutableMap.toMap m)))
+  decodeWithSchema PromptGetResult.schema jv InternalError "prompts/get result"
+
+fn encodeStrMap : List String -> Map String String -> Int -> Int -> MutableMap String @json.JsonValue -> Unit
+fn encodeStrMap ks src i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = @mutableMap.set dst k (@json.JString (@map.getOr src k ""))
+    encodeStrMap ks src (i + 1) n dst
