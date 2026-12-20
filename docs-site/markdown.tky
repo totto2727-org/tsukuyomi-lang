@@ -1,0 +1,901 @@
+-- Pure .tky Markdown parser, frontmatter extractor, heading slug/TOC builder,
+-- internal link rewriter, and syntax-token highlighter for docs-site.
+
+pub(all) record Frontmatter {
+  fmTitle : String,
+  fmDescription : String,
+  fmSection : String,
+  fmOrder : Int,
+  fmSlug : String
+}
+
+pub(all) record TocEntry {
+  teLevel : Int,
+  teId : String,
+  teTitle : String
+}
+
+pub(all) type InlineNode =
+  | ITxt String
+  | ICode String
+  | IStrong (Array InlineNode)
+  | IEm (Array InlineNode)
+  | ILink String (Array InlineNode)
+
+pub(all) record CodeToken {
+  ctKind : String,
+  ctText : String
+}
+
+pub(all) type MdBlock =
+  | BHeading Int String (Array InlineNode)
+  | BParagraph (Array InlineNode)
+  | BCodeFence String String (Array CodeToken)
+  | BList Bool (Array (Array InlineNode))
+  | BTable (Array (Array InlineNode)) (Array (Array (Array InlineNode)))
+  | BBlockquote (Array InlineNode)
+  | BCallout String String (Array InlineNode)
+  | BDivider
+
+pub(all) record ParsedDoc {
+  pdMeta : Frontmatter,
+  pdToc : Array TocEntry,
+  pdBlocks : Array MdBlock,
+  pdPlainText : String
+}
+
+-- ---- Character & String Helpers ----
+
+fn stripCr : String -> String
+fn stripCr s =
+  let n = @str.len s
+  if n > 0 && @str.byteAt s (n - 1) == 13 then
+    @str.slice s 0 (n - 1)
+  else
+    s
+
+fn isAsciiDigit : Int -> Bool
+fn isAsciiDigit b = b >= 48 && b <= 57
+
+fn isAsciiUpper : Int -> Bool
+fn isAsciiUpper b = b >= 65 && b <= 90
+
+fn isAsciiLower : Int -> Bool
+fn isAsciiLower b = b >= 97 && b <= 122
+
+fn isAsciiAlpha : Int -> Bool
+fn isAsciiAlpha b = isAsciiUpper b || isAsciiLower b
+
+fn isIdentStart : Int -> Bool
+fn isIdentStart b = isAsciiAlpha b || b == 95
+
+fn isIdentPart : Int -> Bool
+fn isIdentPart b = isAsciiAlpha b || isAsciiDigit b || b == 95 || b == 39
+
+fn findByteFrom : String -> Int -> Int -> Int -> Int
+fn findByteFrom s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else findByteFrom s target (i + 1) n
+
+fn findSubstrFrom : String -> String -> Int -> Int -> Int -> Int
+fn findSubstrFrom s needle i n m =
+  if m == 0 then i
+  else if i + m > n then -1
+  else if @str.slice s i (i + m) == needle then i
+  else findSubstrFrom s needle (i + 1) n m
+
+fn toLowerAsciiLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn toLowerAsciiLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let outB = if isAsciiUpper b then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf outB
+    toLowerAsciiLoop s (i + 1) n buf
+
+pub fn toLowerAscii : String -> String
+pub fn toLowerAscii s =
+  let buf = @mutableBuffer.withCapacity (@str.len s)
+  let _ = toLowerAsciiLoop s 0 (@str.len s) buf
+  let out = @mutableBuffer.toString buf
+  let _ = @mutableBuffer.clear buf
+  out
+
+fn stripQuotes : String -> String
+fn stripQuotes raw =
+  let s = @str.trim raw
+  let n = @str.len s
+  if n >= 2 then
+    let first = @str.byteAt s 0
+    let last = @str.byteAt s (n - 1)
+    if (first == 34 && last == 34) || (first == 39 && last == 39) then
+      @str.slice s 1 (n - 1)
+    else
+      s
+  else
+    s
+
+fn joinSliceLinesLoop : List String -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn joinSliceLinesLoop lines i endIdx wrote buf =
+  if i >= endIdx then ()
+  else
+    let _ = if wrote then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (stripCr (@list.get lines i))
+    joinSliceLinesLoop lines (i + 1) endIdx true buf
+
+fn joinSliceLines : List String -> Int -> Int -> String
+fn joinSliceLines lines startIdx endIdx =
+  let buf = @mutableBuffer.new ()
+  let _ = joinSliceLinesLoop lines startIdx endIdx false buf
+  let out = @mutableBuffer.toString buf
+  let _ = @mutableBuffer.clear buf
+  out
+
+fn joinStrArrayWith : Array String -> String -> String
+fn joinStrArrayWith items sep =
+  let n = @array.len items
+  let buf = @mutableBuffer.new ()
+  let _ = joinStrArrLoop items sep 0 n buf
+  let out = @mutableBuffer.toString buf
+  let _ = @mutableBuffer.clear buf
+  out
+
+fn joinStrArrLoop : Array String -> String -> Int -> Int -> MutableBuffer -> Unit
+fn joinStrArrLoop items sep i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get items i)
+    joinStrArrLoop items sep (i + 1) n buf
+
+-- ---- Frontmatter Parser ----
+
+fn findFrontmatterEnd : List String -> Int -> Int -> Int
+fn findFrontmatterEnd lines i n =
+  if i >= n then -1
+  else if @str.trim (stripCr (@list.get lines i)) == "---" then i
+  else findFrontmatterEnd lines (i + 1) n
+
+fn parseFmLines :
+  List String -> Int -> Int -> String -> String -> String -> Int -> String -> Frontmatter
+fn parseFmLines lines i endIdx title desc sec ord slg =
+  if i >= endIdx then
+    Frontmatter {
+      fmTitle = title,
+      fmDescription = desc,
+      fmSection = sec,
+      fmOrder = ord,
+      fmSlug = slg
+    }
+  else
+    let line = @str.trim (stripCr (@list.get lines i))
+    let colon = findByteFrom line 58 0 (@str.len line)
+    if colon < 0 then
+      parseFmLines lines (i + 1) endIdx title desc sec ord slg
+    else
+      let k = @str.trim (@str.slice line 0 colon)
+      let v = stripQuotes (@str.slice line (colon + 1) (@str.len line))
+      if k == "title" then
+        parseFmLines lines (i + 1) endIdx v desc sec ord slg
+      else if k == "description" then
+        parseFmLines lines (i + 1) endIdx title v sec ord slg
+      else if k == "section" then
+        parseFmLines lines (i + 1) endIdx title desc v ord slg
+      else if k == "order" then
+        parseFmLines lines (i + 1) endIdx title desc sec (@str.parseInt v) slg
+      else if k == "slug" then
+        parseFmLines lines (i + 1) endIdx title desc sec ord v
+      else
+        parseFmLines lines (i + 1) endIdx title desc sec ord slg
+
+pub fn parseFrontmatter : String -> (Frontmatter, String)
+pub fn parseFrontmatter raw =
+  let lines = @str.split raw "\n"
+  let n = @list.len lines
+  if n >= 2 && @str.trim (stripCr (@list.get lines 0)) == "---" then
+    let endIdx = findFrontmatterEnd lines 1 n
+    if endIdx > 0 then
+      let meta = parseFmLines lines 1 endIdx "" "" "ドキュメント" 99 ""
+      let body = joinSliceLines lines (endIdx + 1) n
+      (meta, body)
+    else
+      let emptyMeta = Frontmatter { fmTitle = "", fmDescription = "", fmSection = "ドキュメント", fmOrder = 99, fmSlug = "" }
+      (emptyMeta, raw)
+  else
+    let emptyMeta = Frontmatter { fmTitle = "", fmDescription = "", fmSection = "ドキュメント", fmOrder = 99, fmSlug = "" }
+    (emptyMeta, raw)
+
+-- ---- Internal Link Rewriter ----
+
+pub fn rewriteInternalHref : String -> String
+pub fn rewriteInternalHref rawHref =
+  let href = @str.trim rawHref
+  if @str.len href == 0 then
+    ""
+  else if @str.startsWith href "http://"
+    || @str.startsWith href "https://"
+    || @str.startsWith href "mailto:"
+    || @str.startsWith href "#" then
+    href
+  else
+    let noDot =
+      if @str.startsWith href "./" then @str.slice href 2 (@str.len href)
+      else href
+    let hashPos = findByteFrom noDot 35 0 (@str.len noDot)
+    let pathPart = if hashPos < 0 then noDot else @str.slice noDot 0 hashPos
+    let anchorPart = if hashPos < 0 then "" else @str.slice noDot hashPos (@str.len noDot)
+    if @str.endsWith pathPart ".md" then
+      let stem = @str.slice pathPart 0 (@str.len pathPart - 3)
+      stem ++ ".html" ++ anchorPart
+    else
+      noDot
+
+-- ---- Inline Parser ----
+
+fn pushTxtIfNonEmpty : MutableArray InlineNode -> MutableBuffer -> Unit
+fn pushTxtIfNonEmpty out buf =
+  if @mutableBuffer.len buf > 0 then
+    let _ = @mutableArray.push out (ITxt (@mutableBuffer.toString buf))
+    @mutableBuffer.clear buf
+  else
+    ()
+
+fn findSingleStarClose : String -> Int -> Int -> Int
+fn findSingleStarClose s i n =
+  if i >= n then -1
+  else
+    let b = @str.byteAt s i
+    if b == 42 then
+      if i + 1 < n && @str.byteAt s (i + 1) == 42 then
+        findSingleStarClose s (i + 2) n
+      else
+        i
+    else if b == 96 then
+      let cl = findByteFrom s 96 (i + 1) n
+      if cl < 0 then -1 else findSingleStarClose s (cl + 1) n
+    else
+      findSingleStarClose s (i + 1) n
+
+fn parseInlineLoop : String -> Int -> Int -> MutableBuffer -> MutableArray InlineNode -> Unit
+fn parseInlineLoop s i n txtBuf out =
+  if i >= n then
+    pushTxtIfNonEmpty out txtBuf
+  else
+    let b = @str.byteAt s i
+    if b == 96 then
+      let cl = findByteFrom s 96 (i + 1) n
+      if cl > i then
+        let _ = pushTxtIfNonEmpty out txtBuf
+        let _ = @mutableArray.push out (ICode (@str.slice s (i + 1) cl))
+        parseInlineLoop s (cl + 1) n txtBuf out
+      else
+        let _ = @mutableBuffer.pushByte txtBuf b
+        parseInlineLoop s (i + 1) n txtBuf out
+    else if b == 91 then
+      let rb = findSubstrFrom s "](" (i + 1) n 2
+      if rb > i then
+        let rp = findByteFrom s 41 (rb + 2) n
+        if rp > rb + 1 then
+          let _ = pushTxtIfNonEmpty out txtBuf
+          let labelRaw = @str.slice s (i + 1) rb
+          let hrefRaw = @str.slice s (rb + 2) rp
+          let labelNodes = parseInlines labelRaw
+          let _ = @mutableArray.push out (ILink (rewriteInternalHref hrefRaw) labelNodes)
+          parseInlineLoop s (rp + 1) n txtBuf out
+        else
+          let _ = @mutableBuffer.pushByte txtBuf b
+          parseInlineLoop s (i + 1) n txtBuf out
+      else
+        let _ = @mutableBuffer.pushByte txtBuf b
+        parseInlineLoop s (i + 1) n txtBuf out
+    else if b == 42 && i + 1 < n && @str.byteAt s (i + 1) == 42 then
+      let cl = findSubstrFrom s "**" (i + 2) n 2
+      if cl > i + 2 then
+        let _ = pushTxtIfNonEmpty out txtBuf
+        let inner = @str.slice s (i + 2) cl
+        let _ = @mutableArray.push out (IStrong (parseInlines inner))
+        parseInlineLoop s (cl + 2) n txtBuf out
+      else
+        let _ = @mutableBuffer.pushByte txtBuf b
+        parseInlineLoop s (i + 1) n txtBuf out
+    else if b == 42 then
+      let cl = findSingleStarClose s (i + 1) n
+      if cl > i + 1 then
+        let _ = pushTxtIfNonEmpty out txtBuf
+        let inner = @str.slice s (i + 1) cl
+        let _ = @mutableArray.push out (IEm (parseInlines inner))
+        parseInlineLoop s (cl + 1) n txtBuf out
+      else
+        let _ = @mutableBuffer.pushByte txtBuf b
+        parseInlineLoop s (i + 1) n txtBuf out
+    else
+      let _ = @mutableBuffer.pushByte txtBuf b
+      parseInlineLoop s (i + 1) n txtBuf out
+
+pub fn parseInlines : String -> Array InlineNode
+pub fn parseInlines raw =
+  let txtBuf = @mutableBuffer.new ()
+  let out = @mutableArray.new ()
+  let _ = parseInlineLoop raw 0 (@str.len raw) txtBuf out
+  let res = @mutableArray.toArray out
+  let _ = @mutableBuffer.clear txtBuf
+  let _ = @mutableArray.clear out
+  res
+
+fn appendInlinesPlain : Array InlineNode -> Int -> Int -> MutableBuffer -> Unit
+fn appendInlinesPlain nodes i n buf =
+  if i >= n then ()
+  else
+    let _ =
+      match @array.get nodes i with
+        | ITxt s -> @mutableBuffer.pushStr buf s
+        | ICode s -> @mutableBuffer.pushStr buf s
+        | IStrong children -> appendInlinesPlain children 0 (@array.len children) buf
+        | IEm children -> appendInlinesPlain children 0 (@array.len children) buf
+        | ILink _href children -> appendInlinesPlain children 0 (@array.len children) buf
+    appendInlinesPlain nodes (i + 1) n buf
+
+pub fn inlinesToPlainText : Array InlineNode -> String
+pub fn inlinesToPlainText nodes =
+  let buf = @mutableBuffer.new ()
+  let _ = appendInlinesPlain nodes 0 (@array.len nodes) buf
+  let out = @mutableBuffer.toString buf
+  let _ = @mutableBuffer.clear buf
+  out
+
+-- ---- Heading Anchor Slugification ----
+
+fn extractExplicitAnchor : String -> (String, String)
+fn extractExplicitAnchor raw =
+  let trimmed = @str.trim raw
+  let n = @str.len trimmed
+  if n >= 4 && @str.endsWith trimmed "}" then
+    let openPos = findSubstrFrom trimmed "{#" 0 n 2
+    if openPos >= 0 then
+      let display = @str.trim (@str.slice trimmed 0 openPos)
+      let anchor = @str.trim (@str.slice trimmed (openPos + 2) (n - 1))
+      (display, anchor)
+    else
+      (trimmed, "")
+  else
+    (trimmed, "")
+
+fn isSlugKeepByte : Int -> Bool
+fn isSlugKeepByte b =
+  isAsciiLower b || isAsciiDigit b || b >= 128
+
+fn slugifyLoop : String -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn slugifyLoop s i n prevDash buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    if isAsciiUpper b then
+      let _ = @mutableBuffer.pushByte buf (b + 32)
+      slugifyLoop s (i + 1) n false buf
+    else if isSlugKeepByte b then
+      let _ = @mutableBuffer.pushByte buf b
+      slugifyLoop s (i + 1) n false buf
+    else if b == 96 || b == 42 then
+      slugifyLoop s (i + 1) n prevDash buf
+    else if not prevDash && @mutableBuffer.len buf > 0 then
+      let _ = @mutableBuffer.pushByte buf 45
+      slugifyLoop s (i + 1) n true buf
+    else
+      slugifyLoop s (i + 1) n prevDash buf
+
+fn trimTrailingDash : String -> String
+fn trimTrailingDash s =
+  let n = @str.len s
+  if n > 0 && @str.byteAt s (n - 1) == 45 then
+    trimTrailingDash (@str.slice s 0 (n - 1))
+  else
+    s
+
+pub fn slugifyHeading : String -> String
+pub fn slugifyHeading raw =
+  let (display, explicit) = extractExplicitAnchor raw
+  let src = if @str.len explicit > 0 then explicit else inlinesToPlainText (parseInlines display)
+  let buf = @mutableBuffer.withCapacity (@str.len src)
+  let _ = slugifyLoop src 0 (@str.len src) true buf
+  let rawSlug = trimTrailingDash (@mutableBuffer.toString buf)
+  let _ = @mutableBuffer.clear buf
+  if @str.len rawSlug == 0 then "section" else rawSlug
+
+fn uniqueHeadingId : String -> MutableMap String Int -> String
+fn uniqueHeadingId baseSlug seen =
+  if not (@mutableMap.has seen baseSlug) then
+    let _ = @mutableMap.set seen baseSlug 1
+    baseSlug
+  else
+    let nextIdx = @mutableMap.getOr seen baseSlug 1 + 1
+    let _ = @mutableMap.set seen baseSlug nextIdx
+    baseSlug ++ "-" ++ @int.toString nextIdx
+
+-- ---- Syntax-Token Highlighter ----
+
+fn isTkyKeyword : String -> Bool
+fn isTkyKeyword w =
+  w == "pub" || w == "all" || w == "type" || w == "record" || w == "deriving"
+    || w == "error" || w == "capability" || w == "layer" || w == "effect" || w == "scoped"
+    || w == "fn" || w == "test" || w == "let" || w == "if" || w == "then" || w == "else"
+    || w == "match" || w == "with" || w == "raise" || w == "catch" || w == "true" || w == "false"
+    || w == "where" || w == "requires" || w == "ensures" || w == "flow" || w == "over"
+    || w == "init" || w == "step" || w == "terminal" || w == "invariant"
+    || w == "multishot" || w == "handle" || w == "foreign" || w == "async"
+    || w == "and" || w == "or" || w == "not" || w == "import" || w == "is_main" || w == "link"
+
+fn isJsKeyword : String -> Bool
+fn isJsKeyword w =
+  w == "const" || w == "let" || w == "var" || w == "function" || w == "return"
+    || w == "export" || w == "import" || w == "from" || w == "async" || w == "await"
+    || w == "if" || w == "else" || w == "for" || w == "while" || w == "try" || w == "catch"
+    || w == "throw" || w == "new" || w == "true" || w == "false" || w == "null" || w == "undefined"
+    || w == "type" || w == "interface"
+
+fn isShKeyword : String -> Bool
+fn isShKeyword w =
+  w == "if" || w == "then" || w == "else" || w == "fi" || w == "for" || w == "in"
+    || w == "do" || w == "done" || w == "export" || w == "env" || w == "chmod"
+    || w == "cd" || w == "git" || w == "npm" || w == "npx" || w == "cargo" || w == "echo"
+
+fn isJsonKeyword : String -> Bool
+fn isJsonKeyword w = w == "true" || w == "false" || w == "null"
+
+fn scanToLineEnd : String -> Int -> Int -> Int
+fn scanToLineEnd s i n =
+  if i >= n || @str.byteAt s i == 10 then i
+  else scanToLineEnd s (i + 1) n
+
+fn scanQuotedEnd : String -> Int -> Int -> Int -> Int
+fn scanQuotedEnd s quoteByte i n =
+  if i >= n then n
+  else
+    let b = @str.byteAt s i
+    if b == 92 && i + 1 < n then scanQuotedEnd s quoteByte (i + 2) n
+    else if b == quoteByte then i + 1
+    else if b == 10 then i
+    else scanQuotedEnd s quoteByte (i + 1) n
+
+fn scanIdentEnd : String -> Int -> Int -> Int
+fn scanIdentEnd s i n =
+  if i < n && isIdentPart (@str.byteAt s i) then scanIdentEnd s (i + 1) n
+  else i
+
+fn scanAtBuiltinEnd : String -> Int -> Int -> Int
+fn scanAtBuiltinEnd s i n =
+  if i < n then
+    let b = @str.byteAt s i
+    if isIdentPart b || b == 46 then scanAtBuiltinEnd s (i + 1) n
+    else i
+  else i
+
+fn scanNumberEnd : String -> Int -> Int -> Int
+fn scanNumberEnd s i n =
+  if i < n then
+    let b = @str.byteAt s i
+    if isAsciiDigit b || b == 46 || b == 95 then scanNumberEnd s (i + 1) n
+    else i
+  else i
+
+fn pushCodeTok : MutableArray CodeToken -> String -> String -> Unit
+fn pushCodeTok out kind txt =
+  if @str.len txt == 0 then ()
+  else @mutableArray.push out (CodeToken { ctKind = kind, ctText = txt })
+
+fn flushPlainTok : MutableArray CodeToken -> MutableBuffer -> Unit
+fn flushPlainTok out plainBuf =
+  if @mutableBuffer.len plainBuf > 0 then
+    let _ = pushCodeTok out "plain" (@mutableBuffer.toString plainBuf)
+    @mutableBuffer.clear plainBuf
+  else
+    ()
+
+fn tokenizeLoop : String -> String -> Int -> Int -> MutableBuffer -> MutableArray CodeToken -> Unit
+fn tokenizeLoop lang code i n plainBuf out =
+  if i >= n then
+    flushPlainTok out plainBuf
+  else
+    let b = @str.byteAt code i
+    let isTky = lang == "tky" || lang == "tkyx"
+    let isJs = lang == "ts" || lang == "tsx" || lang == "js" || lang == "mjs"
+    let isSh = lang == "sh" || lang == "bash" || lang == "zsh"
+    let isJson = lang == "json"
+    let isToml = lang == "toml"
+    if isTky && b == 45 && i + 1 < n && @str.byteAt code (i + 1) == 45 then
+      let endIdx = scanToLineEnd code i n
+      let _ = flushPlainTok out plainBuf
+      let _ = pushCodeTok out "comment" (@str.slice code i endIdx)
+      tokenizeLoop lang code endIdx n plainBuf out
+    else if isJs && b == 47 && i + 1 < n && @str.byteAt code (i + 1) == 47 then
+      let endIdx = scanToLineEnd code i n
+      let _ = flushPlainTok out plainBuf
+      let _ = pushCodeTok out "comment" (@str.slice code i endIdx)
+      tokenizeLoop lang code endIdx n plainBuf out
+    else if (isSh || isToml) && b == 35 then
+      let endIdx = scanToLineEnd code i n
+      let _ = flushPlainTok out plainBuf
+      let _ = pushCodeTok out "comment" (@str.slice code i endIdx)
+      tokenizeLoop lang code endIdx n plainBuf out
+    else if (b == 34 || (b == 39 && (isJs || isSh || isToml))) && (isTky || isJs || isSh || isJson || isToml) then
+      let endIdx = scanQuotedEnd code b (i + 1) n
+      let _ = flushPlainTok out plainBuf
+      let _ = pushCodeTok out "str" (@str.slice code i endIdx)
+      tokenizeLoop lang code endIdx n plainBuf out
+    else if isTky && b == 64 && i + 1 < n && isIdentStart (@str.byteAt code (i + 1)) then
+      let endIdx = scanAtBuiltinEnd code (i + 1) n
+      let _ = flushPlainTok out plainBuf
+      let _ = pushCodeTok out "builtin" (@str.slice code i endIdx)
+      tokenizeLoop lang code endIdx n plainBuf out
+    else if isAsciiDigit b && (isTky || isJs || isJson || isToml) then
+      let endIdx = scanNumberEnd code (i + 1) n
+      let _ = flushPlainTok out plainBuf
+      let _ = pushCodeTok out "num" (@str.slice code i endIdx)
+      tokenizeLoop lang code endIdx n plainBuf out
+    else if isIdentStart b && (isTky || isJs || isSh || isJson) then
+      let endIdx = scanIdentEnd code (i + 1) n
+      let word = @str.slice code i endIdx
+      let kind =
+        if isTky && isTkyKeyword word then "kw"
+        else if isJs && isJsKeyword word then "kw"
+        else if isSh && isShKeyword word then "kw"
+        else if isJson && isJsonKeyword word then "kw"
+        else if (isTky || isJs) && isAsciiUpper b then "type"
+        else "plain"
+      if kind == "plain" then
+        let _ = @mutableBuffer.pushStr plainBuf word
+        tokenizeLoop lang code endIdx n plainBuf out
+      else
+        let _ = flushPlainTok out plainBuf
+        let _ = pushCodeTok out kind word
+        tokenizeLoop lang code endIdx n plainBuf out
+    else
+      let _ = @mutableBuffer.pushByte plainBuf b
+      tokenizeLoop lang code (i + 1) n plainBuf out
+
+pub fn tokenizeCode : String -> String -> Array CodeToken
+pub fn tokenizeCode rawLang code =
+  let lang = toLowerAscii (@str.trim rawLang)
+  if @str.len code == 0 then
+    @array.empty ()
+  else
+    let plainBuf = @mutableBuffer.new ()
+    let out = @mutableArray.new ()
+    let _ = tokenizeLoop lang code 0 (@str.len code) plainBuf out
+    let res = @mutableArray.toArray out
+    let _ = @mutableBuffer.clear plainBuf
+    let _ = @mutableArray.clear out
+    res
+
+-- ---- Block Helpers ----
+
+fn headingLevel : String -> Int
+fn headingLevel trimmed =
+  if @str.startsWith trimmed "#### " then 4
+  else if @str.startsWith trimmed "### " then 3
+  else if @str.startsWith trimmed "## " then 2
+  else if @str.startsWith trimmed "# " then 1
+  else 0
+
+fn isDividerLine : String -> Bool
+fn isDividerLine trimmed =
+  let n = @str.len trimmed
+  if n < 3 then false
+  else
+    let ch = @str.byteAt trimmed 0
+    if ch != 45 && ch != 42 && ch != 95 then false
+    else allSameOrWs trimmed 0 n ch
+
+fn allSameOrWs : String -> Int -> Int -> Int -> Bool
+fn allSameOrWs s i n target =
+  if i >= n then true
+  else
+    let b = @str.byteAt s i
+    if b == target || b == 32 || b == 9 then allSameOrWs s (i + 1) n target
+    else false
+
+fn isUnorderedItem : String -> Bool
+fn isUnorderedItem trimmed =
+  @str.startsWith trimmed "- " || @str.startsWith trimmed "* " || @str.startsWith trimmed "+ "
+
+fn orderedPrefixLen : String -> Int
+fn orderedPrefixLen trimmed =
+  let n = @str.len trimmed
+  let d = scanDigitsPrefix trimmed 0 n
+  if d > 0 && d + 1 < n && @str.byteAt trimmed d == 46 && @str.byteAt trimmed (d + 1) == 32 then
+    d + 2
+  else
+    0
+
+fn scanDigitsPrefix : String -> Int -> Int -> Int
+fn scanDigitsPrefix s i n =
+  if i < n && isAsciiDigit (@str.byteAt s i) then scanDigitsPrefix s (i + 1) n
+  else i
+
+fn isTableSepLine : String -> Bool
+fn isTableSepLine raw =
+  let trimmed = @str.trim raw
+  if not (@str.contains trimmed "-") then false
+  else if not (@str.contains trimmed "|") then false
+  else isTableSepChars trimmed 0 (@str.len trimmed)
+
+fn isTableSepChars : String -> Int -> Int -> Bool
+fn isTableSepChars s i n =
+  if i >= n then true
+  else
+    let b = @str.byteAt s i
+    if b == 124 || b == 45 || b == 58 || b == 32 || b == 9 then isTableSepChars s (i + 1) n
+    else false
+
+fn isTableRowLine : String -> Bool
+fn isTableRowLine raw =
+  let t = @str.trim raw
+  @str.startsWith t "|" || @str.contains t " | "
+
+fn splitTableCells : String -> Array (Array InlineNode)
+fn splitTableCells raw =
+  let trimmed = @str.trim raw
+  let n = @str.len trimmed
+  let startIdx = if n > 0 && @str.byteAt trimmed 0 == 124 then 1 else 0
+  let endIdx = if n > startIdx && @str.byteAt trimmed (n - 1) == 124 then n - 1 else n
+  let inner = @str.slice trimmed startIdx endIdx
+  let parts = @str.split inner "|"
+  let out = @mutableArray.new ()
+  let _ = mapTableCellsLoop parts 0 (@list.len parts) out
+  let res = @mutableArray.toArray out
+  let _ = @mutableArray.clear out
+  res
+
+fn mapTableCellsLoop : List String -> Int -> Int -> MutableArray (Array InlineNode) -> Unit
+fn mapTableCellsLoop parts i n out =
+  if i >= n then ()
+  else
+    let cell = @str.trim (@list.get parts i)
+    let _ = @mutableArray.push out (parseInlines cell)
+    mapTableCellsLoop parts (i + 1) n out
+
+fn stripQuotePrefix : String -> String
+fn stripQuotePrefix line =
+  let t = @str.trim line
+  if @str.startsWith t "> " then @str.slice t 2 (@str.len t)
+  else if t == ">" then ""
+  else if @str.startsWith t ">" then @str.trim (@str.slice t 1 (@str.len t))
+  else t
+
+fn calloutKindAndLabel : String -> (String, String)
+fn calloutKindAndLabel firstLine =
+  let upper = @str.trim firstLine
+  if upper == "[!NOTE]" then ("note", "NOTE")
+  else if upper == "[!TIP]" then ("tip", "TIP")
+  else if upper == "[!IMPORTANT]" then ("important", "IMPORTANT")
+  else if upper == "[!WARNING]" then ("warning", "WARNING")
+  else if upper == "[!CAUTION]" then ("caution", "CAUTION")
+  else ("", "")
+
+fn isBlockStarter : List String -> Int -> Int -> Bool
+fn isBlockStarter lines i n =
+  let line = stripCr (@list.get lines i)
+  let trimmed = @str.trim line
+  if @str.len trimmed == 0 then true
+  else if @str.startsWith trimmed "```" then true
+  else if headingLevel trimmed > 0 then true
+  else if isDividerLine trimmed then true
+  else if @str.startsWith trimmed ">" then true
+  else if isUnorderedItem trimmed then true
+  else if orderedPrefixLen trimmed > 0 then true
+  else if i + 1 < n && isTableRowLine line && isTableSepLine (stripCr (@list.get lines (i + 1))) then true
+  else false
+
+fn findFenceEnd : List String -> Int -> Int -> Int
+fn findFenceEnd lines i n =
+  if i >= n then n
+  else if @str.startsWith (@str.trim (stripCr (@list.get lines i))) "```" then i
+  else findFenceEnd lines (i + 1) n
+
+fn collectQuoteLines : List String -> Int -> Int -> MutableArray String -> Int
+fn collectQuoteLines lines i n out =
+  if i >= n then i
+  else
+    let trimmed = @str.trim (stripCr (@list.get lines i))
+    if @str.startsWith trimmed ">" then
+      let _ = @mutableArray.push out (stripQuotePrefix trimmed)
+      collectQuoteLines lines (i + 1) n out
+    else
+      i
+
+fn collectListItems : List String -> Int -> Int -> Bool -> MutableArray (Array InlineNode) -> Int
+fn collectListItems lines i n isOrdered out =
+  if i >= n then i
+  else
+    let trimmed = @str.trim (stripCr (@list.get lines i))
+    if isOrdered then
+      let pLen = orderedPrefixLen trimmed
+      if pLen > 0 then
+        let _ = @mutableArray.push out (parseInlines (@str.slice trimmed pLen (@str.len trimmed)))
+        collectListItems lines (i + 1) n true out
+      else
+        i
+    else if isUnorderedItem trimmed then
+      let _ = @mutableArray.push out (parseInlines (@str.slice trimmed 2 (@str.len trimmed)))
+      collectListItems lines (i + 1) n false out
+    else
+      i
+
+fn collectTableRows : List String -> Int -> Int -> MutableArray (Array (Array InlineNode)) -> Int
+fn collectTableRows lines i n out =
+  if i >= n then i
+  else
+    let line = stripCr (@list.get lines i)
+    let trimmed = @str.trim line
+    if @str.len trimmed > 0 && isTableRowLine line then
+      let _ = @mutableArray.push out (splitTableCells line)
+      collectTableRows lines (i + 1) n out
+    else
+      i
+
+fn collectParaLines : List String -> Int -> Int -> MutableArray String -> Int
+fn collectParaLines lines i n out =
+  if i >= n then i
+  else if isBlockStarter lines i n then i
+  else
+    let _ = @mutableArray.push out (@str.trim (stripCr (@list.get lines i)))
+    collectParaLines lines (i + 1) n out
+
+fn appendPlainWord : MutableBuffer -> String -> Unit
+fn appendPlainWord buf txt =
+  let t = @str.trim txt
+  if @str.len t == 0 then ()
+  else
+    let _ = if @mutableBuffer.len buf > 0 then @mutableBuffer.pushByte buf 32 else ()
+    @mutableBuffer.pushStr buf t
+
+fn appendListPlain : Array (Array InlineNode) -> Int -> Int -> MutableBuffer -> Unit
+fn appendListPlain items i n buf =
+  if i >= n then ()
+  else
+    let _ = appendPlainWord buf (inlinesToPlainText (@array.get items i))
+    appendListPlain items (i + 1) n buf
+
+fn appendRowPlain : Array (Array InlineNode) -> Int -> Int -> MutableBuffer -> Unit
+fn appendRowPlain cells i n buf =
+  if i >= n then ()
+  else
+    let _ = appendPlainWord buf (inlinesToPlainText (@array.get cells i))
+    appendRowPlain cells (i + 1) n buf
+
+fn appendRowsPlain : Array (Array (Array InlineNode)) -> Int -> Int -> MutableBuffer -> Unit
+fn appendRowsPlain rows i n buf =
+  if i >= n then ()
+  else
+    let row = @array.get rows i
+    let _ = appendRowPlain row 0 (@array.len row) buf
+    appendRowsPlain rows (i + 1) n buf
+
+fn parseBlocksLoop :
+  List String -> Int -> Int -> MutableMap String Int ->
+  MutableArray TocEntry -> MutableArray MdBlock -> MutableBuffer -> Unit
+fn parseBlocksLoop lines i n seenIds tocOut blocksOut plainBuf =
+  if i >= n then ()
+  else
+    let rawLine = stripCr (@list.get lines i)
+    let trimmed = @str.trim rawLine
+    if @str.len trimmed == 0 then
+      parseBlocksLoop lines (i + 1) n seenIds tocOut blocksOut plainBuf
+    else if @str.startsWith trimmed "```" then
+      let lang = @str.trim (@str.slice trimmed 3 (@str.len trimmed))
+      let endIdx = findFenceEnd lines (i + 1) n
+      let codeBody = joinSliceLines lines (i + 1) endIdx
+      let toks = tokenizeCode lang codeBody
+      let _ = @mutableArray.push blocksOut (BCodeFence lang codeBody toks)
+      let nextI = if endIdx < n then endIdx + 1 else n
+      parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+    else
+      let hLvl = headingLevel trimmed
+      if hLvl > 0 then
+        let rest = @str.slice trimmed (hLvl + 1) (@str.len trimmed)
+        let (displayRaw, explicitId) = extractExplicitAnchor rest
+        let inl = parseInlines displayRaw
+        let plainTitle = inlinesToPlainText inl
+        let baseSlug = if @str.len explicitId > 0 then slugifyHeading ("{#" ++ explicitId ++ "}") else slugifyHeading displayRaw
+        let hid = uniqueHeadingId baseSlug seenIds
+        let _ = @mutableArray.push blocksOut (BHeading hLvl hid inl)
+        let _ =
+          if hLvl == 2 || hLvl == 3 then
+            @mutableArray.push tocOut (TocEntry { teLevel = hLvl, teId = hid, teTitle = plainTitle })
+          else ()
+        let _ = appendPlainWord plainBuf plainTitle
+        parseBlocksLoop lines (i + 1) n seenIds tocOut blocksOut plainBuf
+      else if isDividerLine trimmed then
+        let _ = @mutableArray.push blocksOut BDivider
+        parseBlocksLoop lines (i + 1) n seenIds tocOut blocksOut plainBuf
+      else if @str.startsWith trimmed ">" then
+        let qVec = @mutableArray.new ()
+        let nextI = collectQuoteLines lines i n qVec
+        let qArr = @mutableArray.toArray qVec
+        let _ = @mutableArray.clear qVec
+        let qLen = @array.len qArr
+        if qLen > 0 then
+          let (ckind, clabel) = calloutKindAndLabel (@array.get qArr 0)
+          if @str.len ckind > 0 then
+            let restArr = if qLen > 1 then @array.slice qArr 1 qLen else @array.empty ()
+            let bodyText = joinStrArrayWith restArr " "
+            let bodyInl = parseInlines bodyText
+            let _ = @mutableArray.push blocksOut (BCallout ckind clabel bodyInl)
+            let _ = appendPlainWord plainBuf (inlinesToPlainText bodyInl)
+            parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+          else
+            let bodyText = joinStrArrayWith qArr " "
+            let bodyInl = parseInlines bodyText
+            let _ = @mutableArray.push blocksOut (BBlockquote bodyInl)
+            let _ = appendPlainWord plainBuf (inlinesToPlainText bodyInl)
+            parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+        else
+          parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+      else if i + 1 < n && isTableRowLine rawLine && isTableSepLine (stripCr (@list.get lines (i + 1))) then
+        let headerCells = splitTableCells rawLine
+        let rowsVec = @mutableArray.new ()
+        let nextI = collectTableRows lines (i + 2) n rowsVec
+        let rowsArr = @mutableArray.toArray rowsVec
+        let _ = @mutableArray.clear rowsVec
+        let _ = @mutableArray.push blocksOut (BTable headerCells rowsArr)
+        let _ = appendRowPlain headerCells 0 (@array.len headerCells) plainBuf
+        let _ = appendRowsPlain rowsArr 0 (@array.len rowsArr) plainBuf
+        parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+      else if isUnorderedItem trimmed then
+        let itemVec = @mutableArray.new ()
+        let nextI = collectListItems lines i n false itemVec
+        let itemArr = @mutableArray.toArray itemVec
+        let _ = @mutableArray.clear itemVec
+        let _ = @mutableArray.push blocksOut (BList false itemArr)
+        let _ = appendListPlain itemArr 0 (@array.len itemArr) plainBuf
+        parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+      else if orderedPrefixLen trimmed > 0 then
+        let itemVec = @mutableArray.new ()
+        let nextI = collectListItems lines i n true itemVec
+        let itemArr = @mutableArray.toArray itemVec
+        let _ = @mutableArray.clear itemVec
+        let _ = @mutableArray.push blocksOut (BList true itemArr)
+        let _ = appendListPlain itemArr 0 (@array.len itemArr) plainBuf
+        parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+      else
+        let pVec = @mutableArray.new ()
+        let nextI = collectParaLines lines i n pVec
+        let pArr = @mutableArray.toArray pVec
+        let _ = @mutableArray.clear pVec
+        let paraText = joinStrArrayWith pArr " "
+        let paraInl = parseInlines paraText
+        let _ = @mutableArray.push blocksOut (BParagraph paraInl)
+        let _ = appendPlainWord plainBuf (inlinesToPlainText paraInl)
+        parseBlocksLoop lines nextI n seenIds tocOut blocksOut plainBuf
+
+pub fn parseMarkdown : String -> String -> ParsedDoc
+pub fn parseMarkdown fallbackSlug rawContent =
+  let (rawMeta, body) = parseFrontmatter rawContent
+  let Frontmatter { fmTitle, fmDescription, fmSection, fmOrder, fmSlug } = rawMeta
+  let finalSlug = if @str.len fmSlug > 0 then fmSlug else fallbackSlug
+  let finalTitle = if @str.len fmTitle > 0 then fmTitle else finalSlug
+  let lines = @str.split body "\n"
+  let seenIds = @mutableMap.new ()
+  let tocVec = @mutableArray.new ()
+  let blocksVec = @mutableArray.new ()
+  let plainBuf = @mutableBuffer.new ()
+  let _ = parseBlocksLoop lines 0 (@list.len lines) seenIds tocVec blocksVec plainBuf
+  let tocArr = @mutableArray.toArray tocVec
+  let blocksArr = @mutableArray.toArray blocksVec
+  let plainTxt = @mutableBuffer.toString plainBuf
+  let _ = @mutableMap.clear seenIds
+  let _ = @mutableArray.clear tocVec
+  let _ = @mutableArray.clear blocksVec
+  let _ = @mutableBuffer.clear plainBuf
+  ParsedDoc {
+    pdMeta = Frontmatter {
+      fmTitle = finalTitle,
+      fmDescription = fmDescription,
+      fmSection = fmSection,
+      fmOrder = fmOrder,
+      fmSlug = finalSlug
+    },
+    pdToc = tocArr,
+    pdBlocks = blocksArr,
+    pdPlainText = plainTxt
+  }
