@@ -1,0 +1,643 @@
+-- Execution runner, argument splitter, compiler lookup, and build-stats emitter for `tkyx`
+
+pub(all) record RunnerArgs {
+  noCache : Bool,
+  buildStats : Bool,
+  release : Bool,
+  target : String,
+  spec : String,
+  scriptArgs : Array String
+}
+
+pub(all) type ParseArgsResult =
+  | ParseArgsOk RunnerArgs
+  | ParseArgsErr String
+
+pub(all) record BuildStatsReport {
+  cacheHit : Bool,
+  sha256 : String,
+  compileMs : Int,
+  execMs : Int,
+  target : String,
+  effectiveTarget : String,
+  artifactPath : String
+}
+
+pub(all) record RunConfig {
+  selfDir : String,
+  cacheRootOverride : String,
+  tkyBinOverride : String,
+  nodeBinOverride : String,
+  fetcher : Option PackageFetcher,
+  captureOutput : Bool
+}
+
+pub(all) record RunReport {
+  exitCode : Int,
+  stdout : String,
+  stderr : String,
+  stats : BuildStatsReport
+}
+
+pub(all) type RunResult =
+  | RunOk RunReport
+  | RunErr String
+
+pub fn defaultRunConfig : Unit -> RunConfig
+pub fn defaultRunConfig () =
+  RunConfig {
+    selfDir = "",
+    cacheRootOverride = "",
+    tkyBinOverride = "",
+    nodeBinOverride = "",
+    fetcher = None,
+    captureOutput = false
+  }
+
+pub fn isValidRunnerTarget : String -> Bool
+pub fn isValidRunnerTarget t =
+  t == "native" || t == "wasm-core" || t == "wasm-jspi"
+
+fn rnCopyArgsFrom : Array String -> Int -> Int -> MutableArray String -> Array String
+fn rnCopyArgsFrom argv i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (@array.get argv i)
+    rnCopyArgsFrom argv (i + 1) n out
+
+fn rnSplitLoop :
+  Array String -> Int -> Int ->
+  Bool -> Bool -> Bool -> String ->
+  ParseArgsResult
+fn rnSplitLoop argv i n noCache buildStats release target =
+  if i >= n then
+    ParseArgsErr "missing target script, package directory, or org/pkg spec"
+  else
+    let a = @array.get argv i
+    if a == "--" then
+      if i + 1 >= n then
+        ParseArgsErr "missing target after '--'"
+      else
+        let spec = @array.get argv (i + 1)
+        let afterIdx =
+          if i + 2 < n && @array.get argv (i + 2) == "--" then
+            i + 3
+          else
+            i + 2
+        let forwarded = rnCopyArgsFrom argv afterIdx n (@mutableArray.new ())
+        ParseArgsOk (RunnerArgs {
+          noCache = noCache,
+          buildStats = buildStats,
+          release = release,
+          target = target,
+          spec = spec,
+          scriptArgs = forwarded
+        })
+    else if a == "--no-cache" then
+      rnSplitLoop argv (i + 1) n true buildStats release target
+    else if a == "--build-stats" then
+      rnSplitLoop argv (i + 1) n noCache true release target
+    else if a == "--release" then
+      rnSplitLoop argv (i + 1) n noCache buildStats true target
+    else if a == "--target" then
+      if i + 1 >= n then
+        ParseArgsErr "missing value after '--target'; expected native, wasm-core, or wasm-jspi"
+      else
+        let tv = @str.trim (@array.get argv (i + 1))
+        if not (isValidRunnerTarget tv) then
+          ParseArgsErr ("invalid --target '" ++ tv ++ "'; expected native, wasm-core, or wasm-jspi")
+        else
+          rnSplitLoop argv (i + 2) n noCache buildStats release tv
+    else if @str.startsWith a "--target=" then
+      let tv = @str.trim (@str.slice a 9 (@str.len a))
+      if not (isValidRunnerTarget tv) then
+        ParseArgsErr ("invalid --target '" ++ tv ++ "'; expected native, wasm-core, or wasm-jspi")
+      else
+        rnSplitLoop argv (i + 1) n noCache buildStats release tv
+    else if @str.startsWith a "-" && @str.len a > 1 then
+      ParseArgsErr ("unknown tkyx flag '" ++ a ++ "'; valid flags: --no-cache, --build-stats, --release, --target <native|wasm-core|wasm-jspi>")
+    else
+      let afterIdx =
+        if i + 1 < n && @array.get argv (i + 1) == "--" then
+          i + 2
+        else
+          i + 1
+      let forwarded = rnCopyArgsFrom argv afterIdx n (@mutableArray.new ())
+      ParseArgsOk (RunnerArgs {
+        noCache = noCache,
+        buildStats = buildStats,
+        release = release,
+        target = target,
+        spec = a,
+        scriptArgs = forwarded
+      })
+
+pub fn splitRunnerArgs : Array String -> ParseArgsResult
+pub fn splitRunnerArgs argv =
+  rnSplitLoop argv 0 (@array.len argv) false false false "native"
+
+pub fn locateTkyBin : String -> String with { Fs, Env }
+pub fn locateTkyBin selfDirHint =
+  let envBin = @str.trim (@env.getOr "TKY_BIN" "")
+  if @str.len envBin > 0 && @fs.exists envBin then
+    envBin
+  else
+    let effSelf =
+      let s = @str.trim selfDirHint
+      if @str.len s > 0 then s else @str.trim (@env.getOr "TKYX_SELF_DIR" "")
+    let sibling = if @str.len effSelf > 0 then effSelf ++ "/tky" else ""
+    if @str.len sibling > 0 && @fs.exists sibling then
+      sibling
+    else if @fs.exists "_build/bin/tky" then
+      "_build/bin/tky"
+    else
+      "tky"
+
+pub fn locateNodeBin : String -> String with { Fs, Env }
+pub fn locateNodeBin overrideBin =
+  let ov = @str.trim overrideBin
+  if @str.len ov > 0 then
+    ov
+  else
+    let envNode = @str.trim (@env.getOr "TKY_NODE" "")
+    if @str.len envNode > 0 && @fs.exists envNode then
+      envNode
+    else if @fs.exists "/Users/totto2727/.local/share/vite-plus/bin/node" then
+      "/Users/totto2727/.local/share/vite-plus/bin/node"
+    else
+      "node"
+
+pub fn formatBuildStatsJson : BuildStatsReport -> String
+pub fn formatBuildStatsJson stats =
+  let obj = @json.JObj [
+    ("cache_hit", @json.JBool stats.cacheHit),
+    ("sha256", @json.JStr stats.sha256),
+    ("compile_ms", @json.JInt stats.compileMs),
+    ("exec_ms", @json.JInt stats.execMs),
+    ("target", @json.JStr stats.target),
+    ("artifact_path", @json.JStr stats.artifactPath)
+  ]
+  @json.stringify obj
+
+pub fn buildTkyCommandArgs : String -> String -> Bool -> Bool -> String -> List String
+pub fn buildTkyCommandArgs targetName entryDir release includeReleaseFlag outOverride =
+  let args : MutableArray String = @mutableArray.new ()
+  let _ = @mutableArray.push args "build"
+  let _ = @mutableArray.push args "--target"
+  let _ = @mutableArray.push args targetName
+  let _ =
+    if release && includeReleaseFlag then
+      @mutableArray.push args "--release"
+    else
+      ()
+  let _ = @mutableArray.push args "--no-cache"
+  let _ = @mutableArray.push args entryDir
+  let _ =
+    if @str.len outOverride > 0 then
+      let _ = @mutableArray.push args "-o"
+      @mutableArray.push args outOverride
+    else
+      ()
+  @mutableArray.toList args
+
+pub fn shouldFallbackLegacyWasm : String -> String -> Bool
+pub fn shouldFallbackLegacyWasm requestedTarget output =
+  if requestedTarget != "wasm-core" && requestedTarget != "wasm-jspi" then
+    false
+  else
+    @str.contains output "unknown target"
+      || @str.contains output "unsupported target"
+      || @str.contains output "invalid target"
+      || @str.contains output "valid targets"
+
+fn rnShouldDropReleaseFlag : Bool -> String -> Bool
+fn rnShouldDropReleaseFlag release output =
+  release && (
+    @str.contains output "unknown flag"
+      || @str.contains output "--release"
+      || @str.contains output "tky.mod"
+      || @str.contains output "does not exist"
+  )
+
+fn rnBuildDepRemap : Array MaterializedDep -> Int -> Int -> Map String String -> Map String String
+fn rnBuildDepRemap deps i n acc =
+  if i >= n then
+    acc
+  else
+    let d = @array.get deps i
+    let next = @map.set acc d.name d.virtualPkgPath
+    rnBuildDepRemap deps (i + 1) n next
+
+fn rnPushDepFingerprints : MutableBuffer -> Array MaterializedDep -> Int -> Int -> Unit
+fn rnPushDepFingerprints buf deps i n =
+  if i >= n then ()
+  else
+    let d = @array.get deps i
+    let _ = @mutableBuffer.pushStr buf d.name
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = @mutableBuffer.pushStr buf d.virtualPkgPath
+    let _ = @mutableBuffer.pushByte buf 58
+    let _ = @mutableBuffer.pushStr buf d.fingerprint
+    let _ = @mutableBuffer.pushByte buf 10
+    rnPushDepFingerprints buf deps (i + 1) n
+
+fn rnMaterializeDeps : String -> Array MaterializedDep -> Int -> Int -> Map String String -> Unit ! [IoError] with { Fs }
+fn rnMaterializeDeps entryDir deps i n remap =
+  if i >= n then ()
+  else
+    let d = @array.get deps i
+    let dst = entryDir ++ "/" ++ d.virtualRelDir
+    let _ = materializeDirRecursive d.localDir dst true remap d.virtualPkgPath
+    rnMaterializeDeps entryDir deps (i + 1) n remap
+
+fn rnFormatResolveErr : ResolveError -> String
+fn rnFormatResolveErr e =
+  if @str.len e.hint > 0 then
+    e.message ++ " (hint: " ++ e.hint ++ ")"
+  else
+    e.message
+
+fn rnIsWasmTarget : String -> Bool
+fn rnIsWasmTarget t =
+  t == "wasm-core" || t == "wasm-jspi"
+
+fn rnResolveAbsCwd : Unit -> String with { Proc }
+fn rnResolveAbsCwd () =
+  let (rc, out, _) =
+    (
+      @proc.capture "/bin/pwd" []
+    ) |> catch
+      | IoError { message = _ } -> (1, "", "")
+  if rc == 0 then @str.trim out else "."
+
+fn rnMaybeLinkNodeModules : String -> Unit with { Fs, Proc }
+fn rnMaybeLinkNodeModules entryDir =
+  let targetLink = entryDir ++ "/node_modules"
+  if @fs.exists targetLink then
+    ()
+  else
+    let cwd = rnResolveAbsCwd ()
+    let srcMods = cwd ++ "/node_modules"
+    if @fs.exists (srcMods ++ "/effect") then
+      let _ =
+        (
+          @proc.run "/bin/ln" ["-s", srcMods, targetLink]
+        ) |> catch
+          | IoError { message = _ } -> 0
+      ()
+    else
+      ()
+
+fn rnBaseNameNoExt : String -> String
+fn rnBaseNameNoExt path =
+  let parts = @str.split path "/"
+  let n = @list.len parts
+  let base = if n == 0 then path else @list.get parts (n - 1)
+  if @str.endsWith base ".tkyx" then
+    @str.slice base 0 (@str.len base - 5)
+  else
+    base
+
+fn rnExtractModName : String -> String
+fn rnExtractModName content =
+  let lines = @str.split content "\n"
+  rnExtractModLines lines 0 (@list.len lines)
+
+fn rnExtractModLines : List String -> Int -> Int -> String
+fn rnExtractModLines lines i n =
+  if i >= n then "tkyx_pkg"
+  else
+    let line = @str.trim (@list.get lines i)
+    if @str.startsWith line "module " then
+      let parts = @str.split line "\""
+      if @list.len parts >= 2 then @list.get parts 1 else "tkyx_pkg"
+    else
+      rnExtractModLines lines (i + 1) n
+
+fn rnModuleStem : String -> String
+fn rnModuleStem modName =
+  let parts = @str.split modName "/"
+  let n = @list.len parts
+  let last = if n == 0 then modName else @list.get parts (n - 1)
+  let s = @pkg.sanitizeIdent last
+  if @str.len s == 0 then "tkyx_script" else s
+
+fn rnCompileWithFallback :
+  String -> String -> Bool -> String -> String ->
+  (Bool, String, String) ! [IoError] with { Proc }
+fn rnCompileWithFallback tkyBin reqTarget release entryDir outBin =
+  let isWasm = rnIsWasmTarget reqTarget
+  let outArg = if isWasm then "" else outBin
+  let args1 = buildTkyCommandArgs reqTarget entryDir release release outArg
+  let (rc1, out1, err1) = @proc.capture tkyBin args1
+  if rc1 == 0 then
+    (true, reqTarget, "")
+  else
+    let combined1 = out1 ++ "\n" ++ err1
+    if isWasm && shouldFallbackLegacyWasm reqTarget combined1 then
+      let args2 = buildTkyCommandArgs "wasm" entryDir release release ""
+      let (rc2, out2, err2) = @proc.capture tkyBin args2
+      if rc2 == 0 then
+        (true, "wasm", "")
+      else
+        let combined2 = out2 ++ "\n" ++ err2
+        if rnShouldDropReleaseFlag release combined2 then
+          let args3 = buildTkyCommandArgs "wasm" entryDir false false ""
+          let (rc3, out3, err3) = @proc.capture tkyBin args3
+          if rc3 == 0 then
+            (true, "wasm", "")
+          else
+            (false, "wasm", "tky build failed (exit " ++ @int.toString rc3 ++ "): " ++ @str.trim (out3 ++ "\n" ++ err3))
+        else
+          (false, "wasm", "tky build failed (exit " ++ @int.toString rc2 ++ "): " ++ @str.trim combined2)
+    else if rnShouldDropReleaseFlag release combined1 then
+      let args2 = buildTkyCommandArgs reqTarget entryDir false false outArg
+      let (rc2, out2, err2) = @proc.capture tkyBin args2
+      if rc2 == 0 then
+        (true, reqTarget, "")
+      else
+        let combined2 = out2 ++ "\n" ++ err2
+        if isWasm && shouldFallbackLegacyWasm reqTarget combined2 then
+          let args3 = buildTkyCommandArgs "wasm" entryDir false false ""
+          let (rc3, out3, err3) = @proc.capture tkyBin args3
+          if rc3 == 0 then
+            (true, "wasm", "")
+          else
+            (false, "wasm", "tky build failed (exit " ++ @int.toString rc3 ++ "): " ++ @str.trim (out3 ++ "\n" ++ err3))
+        else
+          (false, reqTarget, "tky build failed (exit " ++ @int.toString rc2 ++ "): " ++ @str.trim combined2)
+    else
+      (false, reqTarget, "tky build failed (exit " ++ @int.toString rc1 ++ "): " ++ @str.trim combined1)
+
+fn rnExecuteArtifact :
+  String -> String -> String -> Array String -> Bool ->
+  (Int, String, String, Int) ! [IoError] with { Clock, Fs, Env, Proc }
+fn rnExecuteArtifact target artifactPath nodeBinOverride scriptArgs captureOutput =
+  let t0 = @clock.nowMs ()
+  let (prog, fullArgs) =
+    if rnIsWasmTarget target || target == "wasm" then
+      let nodeBin = locateNodeBin nodeBinOverride
+      let listBuf : MutableArray String = @mutableArray.new ()
+      let _ = @mutableArray.push listBuf artifactPath
+      let _ = rnPushArrayInto scriptArgs 0 (@array.len scriptArgs) listBuf
+      (nodeBin, @mutableArray.toList listBuf)
+    else
+      (artifactPath, @array.toList scriptArgs)
+  let (rc, outS, errS) =
+    if captureOutput then
+      @proc.capture prog fullArgs
+    else
+      let code = @proc.run prog fullArgs
+      (code, "", "")
+  let dt = @clock.nowMs () - t0
+  let execMs = if dt < 0 then 0 else dt
+  (rc, outS, errS, execMs)
+
+fn rnPushArrayInto : Array String -> Int -> Int -> MutableArray String -> Unit
+fn rnPushArrayInto src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    rnPushArrayInto src (i + 1) n dst
+
+fn rnEmitStatsIfRequested : Bool -> BuildStatsReport -> Unit with { Io, Env }
+fn rnEmitStatsIfRequested flag stats =
+  let envStats = @str.trim (@env.getOr "TKYX_BUILD_STATS" "")
+  if flag || envStats == "1" || envStats == "true" then
+    @io.eprintln (formatBuildStatsJson stats)
+  else
+    ()
+
+fn rnPrepareAndRunScript :
+  String -> RunnerArgs -> RunConfig -> String -> String -> String ->
+  RunResult ! [IoError] with { Io, Fs, Env, Proc, Clock }
+fn rnPrepareAndRunScript scriptPath args cfg cacheRoot tkyBin compilerTag =
+  let rawSrc = @fs.readFile scriptPath
+  match parseScriptSource scriptPath rawSrc with
+    | ParseScriptErr diag -> RunErr diag.message
+    | ParseScriptOk parsed ->
+      let cliOv = @pkg.CliArtifactOverrides {
+        emitHeader = None,
+        emitJs = if rnIsWasmTarget args.target then Some true else None,
+        emitWit = None,
+        asyncify = None,
+        wasmOpt = None,
+        release = args.release
+      }
+      let (okOpts, resOpts, optErr) = @pkg.resolveArtifactOptions parsed.linkConfig args.target cliOv
+      if not okOpts then
+        RunErr optErr
+      else
+        let artifactSalt = @pkg.formatArtifactCacheSalt resOpts
+        match resolveScriptDeps scriptPath parsed.deps cacheRoot compilerTag cfg.fetcher with
+          | ResolveDepsErr rerr -> RunErr (rnFormatResolveErr rerr)
+          | ResolveDepsOk matDeps ->
+            let remap = rnBuildDepRemap matDeps 0 (@array.len matDeps) (@map.empty ())
+            let normalizedPkg = rewritePkgManifestForDeps parsed.synthesizedPkg "" remap
+            let normalizedMod = "module \"tkyx_script\"\nversion \"0.1.0\"\n"
+            let fpBuf = @mutableBuffer.new ()
+            let _ = @mutableBuffer.pushStr fpBuf rawSrc
+            let _ = @mutableBuffer.pushStr fpBuf "\n--tkyx-deps--\n"
+            let _ = rnPushDepFingerprints fpBuf matDeps 0 (@array.len matDeps)
+            let srcFp = sha256Hex (@mutableBuffer.toString fpBuf)
+            let sha = computeCacheKey (CacheKeyInput {
+              targetKind = "script",
+              sourceFingerprint = srcFp,
+              target = args.target,
+              release = args.release,
+              compilerTag = compilerTag,
+              normalizedPkg = normalizedPkg,
+              normalizedMod = normalizedMod,
+              artifactSalt = artifactSalt
+            })
+            let paths = buildCachePaths cacheRoot sha args.target "tkyx_script"
+            let (okBuild, cacheHit, compileMs, effTarget, artifactPath, buildErr) =
+              match checkCacheHit paths args.noCache with
+                | CacheHit stamp ->
+                  (true, true, 0, stamp.effectiveTarget, stamp.artifactPath, "")
+                | CacheMiss _ ->
+                  let t0 = @clock.nowMs ()
+                  let _ = @fs.mkdirAll paths.entryDir
+                  let _ = @fs.writeFile paths.modFile normalizedMod
+                  let _ = @fs.writeFile paths.pkgFile normalizedPkg
+                  let _ = @fs.writeFile paths.mainFile parsed.bodySource
+                  let _ = rnMaterializeDeps paths.entryDir matDeps 0 (@array.len matDeps) remap
+                  let _ = if rnIsWasmTarget args.target then rnMaybeLinkNodeModules paths.entryDir else ()
+                  let (okC, usedTarget, cErr) = rnCompileWithFallback tkyBin args.target args.release paths.entryDir paths.defaultArtifactPath
+                  let dt = @clock.nowMs () - t0
+                  let elapsed = if dt < 0 then 0 else dt
+                  if not okC then
+                    (false, false, elapsed, usedTarget, paths.defaultArtifactPath, cErr)
+                  else
+                    let _ = writeCacheStamp paths (CacheStamp {
+                      sha256 = sha,
+                      target = args.target,
+                      release = args.release,
+                      compilerTag = compilerTag,
+                      artifactPath = paths.defaultArtifactPath,
+                      wasmPath = paths.wasmFilePath,
+                      effectiveTarget = usedTarget
+                    })
+                    (true, false, elapsed, usedTarget, paths.defaultArtifactPath, "")
+            if not okBuild then
+              RunErr buildErr
+            else
+              let (rc, outS, errS, execMs) =
+                rnExecuteArtifact effTarget artifactPath cfg.nodeBinOverride args.scriptArgs cfg.captureOutput
+              let stats = BuildStatsReport {
+                cacheHit = cacheHit,
+                sha256 = sha,
+                compileMs = compileMs,
+                execMs = execMs,
+                target = args.target,
+                effectiveTarget = effTarget,
+                artifactPath = artifactPath
+              }
+              let _ = rnEmitStatsIfRequested args.buildStats stats
+              RunOk (RunReport {
+                exitCode = rc,
+                stdout = outS,
+                stderr = errS,
+                stats = stats
+              })
+
+fn rnPrepareAndRunPkgDir :
+  String -> String -> RunnerArgs -> RunConfig -> String -> String -> String ->
+  RunResult ! [IoError] with { Io, Fs, Env, Proc, Clock }
+fn rnPrepareAndRunPkgDir pkgDir label args cfg cacheRoot tkyBin compilerTag =
+  let modPath = pkgDir ++ "/tky.mod"
+  let pkgPath = pkgDir ++ "/tky.pkg"
+  let hasMod = @fs.exists modPath
+  let hasPkg = @fs.exists pkgPath
+  let modContent =
+    if hasMod then @fs.readFile modPath
+    else "module \"" ++ @pkg.sanitizeIdent (rnBaseNameNoExt label) ++ "\"\nversion \"0.1.0\"\n"
+  let pkgContent =
+    if hasPkg then @fs.readFile pkgPath
+    else "is_main true\n"
+  let linkCheck = @pkg.parsePkgLinkConfig label pkgContent
+  match linkCheck with
+    | @pkg.LinkErr msg -> RunErr msg
+    | @pkg.LinkOk lcfg ->
+      let cliOv = @pkg.CliArtifactOverrides {
+        emitHeader = None,
+        emitJs = if rnIsWasmTarget args.target then Some true else None,
+        emitWit = None,
+        asyncify = None,
+        wasmOpt = None,
+        release = args.release
+      }
+      let (okOpts, resOpts, optErr) = @pkg.resolveArtifactOptions lcfg args.target cliOv
+      if not okOpts then
+        RunErr optErr
+      else
+        let artifactSalt = @pkg.formatArtifactCacheSalt resOpts
+        let fp = fingerprintDirFiles pkgDir
+        let stem = rnModuleStem (rnExtractModName modContent)
+        let sha = computeCacheKey (CacheKeyInput {
+          targetKind = "pkg_dir",
+          sourceFingerprint = fp,
+          target = args.target,
+          release = args.release,
+          compilerTag = compilerTag,
+          normalizedPkg = pkgContent,
+          normalizedMod = modContent,
+          artifactSalt = artifactSalt
+        })
+        let paths = buildCachePaths cacheRoot sha args.target stem
+        let (okBuild, cacheHit, compileMs, effTarget, artifactPath, buildErr) =
+          match checkCacheHit paths args.noCache with
+            | CacheHit stamp ->
+              (true, true, 0, stamp.effectiveTarget, stamp.artifactPath, "")
+            | CacheMiss _ ->
+              let t0 = @clock.nowMs ()
+              let emptyMap : Map String String = @map.empty ()
+              let _ = materializeDirRecursive pkgDir paths.entryDir false emptyMap ""
+              let _ = if not hasMod then @fs.writeFile paths.modFile modContent else ()
+              let _ = if not hasPkg then @fs.writeFile paths.pkgFile pkgContent else ()
+              let _ = if rnIsWasmTarget args.target then rnMaybeLinkNodeModules paths.entryDir else ()
+              let (okC, usedTarget, cErr) = rnCompileWithFallback tkyBin args.target args.release paths.entryDir paths.defaultArtifactPath
+              let dt = @clock.nowMs () - t0
+              let elapsed = if dt < 0 then 0 else dt
+              if not okC then
+                (false, false, elapsed, usedTarget, paths.defaultArtifactPath, cErr)
+              else
+                let _ = writeCacheStamp paths (CacheStamp {
+                  sha256 = sha,
+                  target = args.target,
+                  release = args.release,
+                  compilerTag = compilerTag,
+                  artifactPath = paths.defaultArtifactPath,
+                  wasmPath = paths.wasmFilePath,
+                  effectiveTarget = usedTarget
+                })
+                (true, false, elapsed, usedTarget, paths.defaultArtifactPath, "")
+        if not okBuild then
+          RunErr buildErr
+        else
+          let (rc, outS, errS, execMs) =
+            rnExecuteArtifact effTarget artifactPath cfg.nodeBinOverride args.scriptArgs cfg.captureOutput
+          let stats = BuildStatsReport {
+            cacheHit = cacheHit,
+            sha256 = sha,
+            compileMs = compileMs,
+            execMs = execMs,
+            target = args.target,
+            effectiveTarget = effTarget,
+            artifactPath = artifactPath
+          }
+          let _ = rnEmitStatsIfRequested args.buildStats stats
+          RunOk (RunReport {
+            exitCode = rc,
+            stdout = outS,
+            stderr = errS,
+            stats = stats
+          })
+
+pub fn runTkyxWithConfig : RunnerArgs -> RunConfig -> RunResult ! [IoError] with { Io, Fs, Env, Proc, Clock }
+pub fn runTkyxWithConfig args cfg =
+  if not (isValidRunnerTarget args.target) then
+    RunErr ("invalid --target '" ++ args.target ++ "'; expected native, wasm-core, or wasm-jspi")
+  else
+    let cacheRoot =
+      if @str.len (@str.trim cfg.cacheRootOverride) > 0 then
+        cfg.cacheRootOverride
+      else
+        resolveCacheRoot ()
+    let tkyBin =
+      if @str.len (@str.trim cfg.tkyBinOverride) > 0 then
+        cfg.tkyBinOverride
+      else
+        locateTkyBin cfg.selfDir
+    let compilerTag = computeCompilerTag tkyBin args.target
+    match resolveTarget args.spec cacheRoot cfg.fetcher with
+      | ResolveErr rerr -> RunErr (rnFormatResolveErr rerr)
+      | ResolveOk resolved ->
+        match resolved with
+          | ResolvedScript scriptPath ->
+            rnPrepareAndRunScript scriptPath args cfg cacheRoot tkyBin compilerTag
+          | ResolvedPkgDir pkgDir label ->
+            rnPrepareAndRunPkgDir pkgDir label args cfg cacheRoot tkyBin compilerTag
+
+pub fn runTkyxCli : List String -> String -> Int ! [IoError] with { Io, Fs, Env, Proc, Clock }
+pub fn runTkyxCli argv selfDirHint =
+  match splitRunnerArgs (@array.fromList argv) with
+    | ParseArgsErr msg ->
+      let _ = @io.eprintln ("tkyx error: " ++ msg)
+      2
+    | ParseArgsOk parsed ->
+      let cfg = RunConfig {
+        selfDir = selfDirHint,
+        cacheRootOverride = "",
+        tkyBinOverride = "",
+        nodeBinOverride = "",
+        fetcher = None,
+        captureOutput = false
+      }
+      match runTkyxWithConfig parsed cfg with
+        | RunErr msg ->
+          let _ = @io.eprintln ("tkyx error: " ++ msg)
+          1
+        | RunOk report ->
+          report.exitCode
