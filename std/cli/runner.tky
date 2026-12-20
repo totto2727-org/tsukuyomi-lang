@@ -1,0 +1,944 @@
+-- Injectable CLI parser, 4-stage resolver, editor orchestration, and Effect runner (@cli)
+
+pub(all) record RunConfig {
+  rcArgv : Array String,
+  rcEnv : Map String String,
+  rcLoadConfig : Unit -> Result (Map String @json.JsonValue) String,
+  rcInteractive : Bool
+}
+
+pub(all) record ResolvedCommand a {
+  resCommandPath : Array String,
+  resContext : CliContext,
+  resPassthrough : Array String,
+  resHandler : Option (CliContext -> a)
+}
+
+record ScopeParseState {
+  spsPath : Array String,
+  spsOpts : Array StoredOption,
+  spsGlobals : Array StoredOption,
+  spsPos : Array StoredPos,
+  spsFlagMap : Map String Bool,
+  spsExplicitBools : Map String Bool,
+  spsValMap : Map String (Array String),
+  spsPosVals : Map String (Array String),
+  spsPosCursor : Int
+}
+
+pub fn defaultRunConfig : Array String -> RunConfig
+pub fn defaultRunConfig argv =
+  RunConfig {
+    rcArgv = argv,
+    rcEnv = @map.empty (),
+    rcLoadConfig = \() -> Ok (@map.empty ()),
+    rcInteractive = false
+  }
+
+pub fn runConfigWithEnv : Array String -> Map String String -> RunConfig
+pub fn runConfigWithEnv argv envMap =
+  RunConfig {
+    rcArgv = argv,
+    rcEnv = envMap,
+    rcLoadConfig = \() -> Ok (@map.empty ()),
+    rcInteractive = false
+  }
+
+pub fn runConfigFull :
+  Array String ->
+  Map String String ->
+  (Unit -> Result (Map String @json.JsonValue) String) ->
+  Bool ->
+  RunConfig
+pub fn runConfigFull argv envMap loadCfg interactive =
+  RunConfig {
+    rcArgv = argv,
+    rcEnv = envMap,
+    rcLoadConfig = loadCfg,
+    rcInteractive = interactive
+  }
+
+-- ---- Lookup Helpers ----
+
+fn getOptName : StoredOption -> String
+fn getOptName opt =
+  let StoredOption { soName, soShort = _, soKind = _, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+  soName
+
+fn getOptShort : StoredOption -> String
+fn getOptShort opt =
+  let StoredOption { soName = _, soShort, soKind = _, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+  soShort
+
+fn isBoolStoredOpt : StoredOption -> Bool
+fn isBoolStoredOpt opt =
+  let StoredOption { soName = _, soShort = _, soKind, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+  match soKind with
+    | OptBool -> true
+    | _ -> false
+
+fn isNegatableStoredOpt : StoredOption -> Bool
+fn isNegatableStoredOpt opt =
+  let StoredOption { soName = _, soShort = _, soKind, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+  match soKind with
+    | OptBool -> soNegatable
+    | _ -> false
+
+fn findOptByLong : Array StoredOption -> String -> Int -> Int -> Option StoredOption
+fn findOptByLong opts name i n =
+  if i >= n then None
+  else
+    let opt = @array.get opts i
+    if getOptName opt == name then Some opt
+    else findOptByLong opts name (i + 1) n
+
+fn findOptByShort : Array StoredOption -> String -> Int -> Int -> Option StoredOption
+fn findOptByShort opts sh i n =
+  if i >= n then None
+  else
+    let opt = @array.get opts i
+    if @str.len sh > 0 && getOptShort opt == sh then Some opt
+    else findOptByShort opts sh (i + 1) n
+
+fn findOptByNegated : Array StoredOption -> String -> Int -> Int -> Option StoredOption
+fn findOptByNegated opts baseName i n =
+  if i >= n then None
+  else
+    let opt = @array.get opts i
+    if getOptName opt == baseName && isNegatableStoredOpt opt then Some opt
+    else findOptByNegated opts baseName (i + 1) n
+
+fn findOptInChainLong : Array ScopeParseState -> String -> Int -> Option (Int, StoredOption)
+fn findOptInChainLong chain name idx =
+  if idx < 0 then
+    None
+  else
+    let st = @array.get chain idx
+    let isTop = idx == @array.len chain - 1
+    let ownHit =
+      if isTop then findOptByLong st.spsOpts name 0 (@array.len st.spsOpts)
+      else None
+    match ownHit with
+      | Some opt -> Some (idx, opt)
+      | None ->
+        match findOptByLong st.spsGlobals name 0 (@array.len st.spsGlobals) with
+          | Some opt -> Some (idx, opt)
+          | None ->
+            if idx == 0 then
+              match findOptByLong st.spsOpts name 0 (@array.len st.spsOpts) with
+                | Some opt -> Some (0, opt)
+                | None -> None
+            else
+              findOptInChainLong chain name (idx - 1)
+
+fn findOptInChainShort : Array ScopeParseState -> String -> Int -> Option (Int, StoredOption)
+fn findOptInChainShort chain sh idx =
+  if idx < 0 then
+    None
+  else
+    let st = @array.get chain idx
+    let isTop = idx == @array.len chain - 1
+    let ownHit =
+      if isTop then findOptByShort st.spsOpts sh 0 (@array.len st.spsOpts)
+      else None
+    match ownHit with
+      | Some opt -> Some (idx, opt)
+      | None ->
+        match findOptByShort st.spsGlobals sh 0 (@array.len st.spsGlobals) with
+          | Some opt -> Some (idx, opt)
+          | None ->
+            if idx == 0 then
+              match findOptByShort st.spsOpts sh 0 (@array.len st.spsOpts) with
+                | Some opt -> Some (0, opt)
+                | None -> None
+            else
+              findOptInChainShort chain sh (idx - 1)
+
+fn findOptInChainNegated : Array ScopeParseState -> String -> Int -> Option (Int, StoredOption)
+fn findOptInChainNegated chain baseName idx =
+  if idx < 0 then
+    None
+  else
+    let st = @array.get chain idx
+    let isTop = idx == @array.len chain - 1
+    let ownHit =
+      if isTop then findOptByNegated st.spsOpts baseName 0 (@array.len st.spsOpts)
+      else None
+    match ownHit with
+      | Some opt -> Some (idx, opt)
+      | None ->
+        match findOptByNegated st.spsGlobals baseName 0 (@array.len st.spsGlobals) with
+          | Some opt -> Some (idx, opt)
+          | None ->
+            if idx == 0 then
+              match findOptByNegated st.spsOpts baseName 0 (@array.len st.spsOpts) with
+                | Some opt -> Some (0, opt)
+                | None -> None
+            else
+              findOptInChainNegated chain baseName (idx - 1)
+
+fn findSubcommandByName : Array (Command a) -> String -> Int -> Int -> Option (Command a)
+fn findSubcommandByName subs name i n =
+  if i >= n then None
+  else
+    let sub = @array.get subs i
+    if sub.cmdName == name then Some sub
+    else findSubcommandByName subs name (i + 1) n
+
+fn collectFlagCandidatesFromOpts : Array StoredOption -> Int -> Int -> MutableArray String -> Unit
+fn collectFlagCandidatesFromOpts opts i n out =
+  if i >= n then ()
+  else (
+    let opt = @array.get opts i
+    let StoredOption { soName, soShort = _, soKind, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable, soHidden, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+    let _ =
+      if soHidden then ()
+      else (
+        let _ = @mutableArray.push out ("--" ++ soName)
+        match soKind with
+          | OptBool ->
+            if soNegatable then @mutableArray.push out ("--no-" ++ soName) else ()
+          | _ -> ()
+      )
+    collectFlagCandidatesFromOpts opts (i + 1) n out
+  )
+
+fn collectFlagCandidates : Array ScopeParseState -> Array String
+fn collectFlagCandidates chain =
+  let out = @mutableArray.new ()
+  let _ = collectFlagCandChain chain 0 (@array.len chain) out
+  let _ = @mutableArray.push out "--help"
+  let _ = @mutableArray.push out "--version"
+  let _ = @mutableArray.push out "--completions"
+  let arr = @mutableArray.toArray out
+  let _ = @mutableArray.clear out
+  arr
+
+fn collectFlagCandChain : Array ScopeParseState -> Int -> Int -> MutableArray String -> Unit
+fn collectFlagCandChain chain i n out =
+  if i >= n then ()
+  else (
+    let st = @array.get chain i
+    let _ =
+      if i == 0 || i == n - 1 then
+        collectFlagCandidatesFromOpts st.spsOpts 0 (@array.len st.spsOpts) out
+      else ()
+    let _ = collectFlagCandidatesFromOpts st.spsGlobals 0 (@array.len st.spsGlobals) out
+    collectFlagCandChain chain (i + 1) n out
+  )
+
+fn collectSubcmdNames : Array (Command a) -> Int -> Int -> MutableArray String -> Array String
+fn collectSubcmdNames subs i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res
+  ) else (
+    let _ = @mutableArray.push out (@array.get subs i).cmdName
+    collectSubcmdNames subs (i + 1) n out
+  )
+
+fn findFirstByte : String -> Int -> Int -> Int -> Int
+fn findFirstByte s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else findFirstByte s target (i + 1) n
+
+fn updateScopeFlag : Array ScopeParseState -> Int -> String -> Bool -> Array ScopeParseState
+fn updateScopeFlag chain idx name val =
+  let st = @array.get chain idx
+  let next = ScopeParseState {
+    spsPath = st.spsPath,
+    spsOpts = st.spsOpts,
+    spsGlobals = st.spsGlobals,
+    spsPos = st.spsPos,
+    spsFlagMap = @map.set st.spsFlagMap name val,
+    spsExplicitBools = @map.set st.spsExplicitBools name val,
+    spsValMap = st.spsValMap,
+    spsPosVals = st.spsPosVals,
+    spsPosCursor = st.spsPosCursor
+  }
+  @array.set chain idx next
+
+fn updateScopeAppendVal : Array ScopeParseState -> Int -> String -> String -> Bool -> Array ScopeParseState
+fn updateScopeAppendVal chain idx name val multiple =
+  let st = @array.get chain idx
+  let nextVals =
+    if multiple then
+      let prev = @map.getOr st.spsValMap name (@array.empty ())
+      @array.push prev val
+    else
+      @array.fromList [val]
+  let next = ScopeParseState {
+    spsPath = st.spsPath,
+    spsOpts = st.spsOpts,
+    spsGlobals = st.spsGlobals,
+    spsPos = st.spsPos,
+    spsFlagMap = st.spsFlagMap,
+    spsExplicitBools = st.spsExplicitBools,
+    spsValMap = @map.set st.spsValMap name nextVals,
+    spsPosVals = st.spsPosVals,
+    spsPosCursor = st.spsPosCursor
+  }
+  @array.set chain idx next
+
+fn updateScopePosVal : Array ScopeParseState -> Int -> String -> String -> Bool -> Int -> Array ScopeParseState
+fn updateScopePosVal chain idx name val variadic nextCursor =
+  let st = @array.get chain idx
+  let nextVals =
+    if variadic then
+      let prev = @map.getOr st.spsPosVals name (@array.empty ())
+      @array.push prev val
+    else
+      @array.fromList [val]
+  let next = ScopeParseState {
+    spsPath = st.spsPath,
+    spsOpts = st.spsOpts,
+    spsGlobals = st.spsGlobals,
+    spsPos = st.spsPos,
+    spsFlagMap = st.spsFlagMap,
+    spsExplicitBools = st.spsExplicitBools,
+    spsValMap = st.spsValMap,
+    spsPosVals = @map.set st.spsPosVals name nextVals,
+    spsPosCursor = nextCursor
+  }
+  @array.set chain idx next
+
+fn isOptMultiple : StoredOption -> Bool
+fn isOptMultiple opt =
+  let StoredOption { soName = _, soShort = _, soKind = _, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+  soMultiple
+
+fn renderCurrentHelp : CliApp a -> Array ScopeParseState -> Option (Command a) -> String
+fn renderCurrentHelp app chain activeCmd =
+  match activeCmd with
+    | None -> renderHelp app
+    | Some cmd ->
+      let top = @array.get chain (@array.len chain - 1)
+      renderCommandHelp app top.spsPath cmd
+
+fn unknownFlagError : String -> Array ScopeParseState -> Never ! [CliError]
+fn unknownFlagError rawFlag chain =
+  let cands = collectFlagCandidates chain
+  let sug = suggestClosest rawFlag cands
+  let msg =
+    match sug with
+      | Some s -> "unknown flag `" ++ rawFlag ++ "`; did you mean `" ++ s ++ "`?"
+      | None -> "unknown flag `" ++ rawFlag ++ "`"
+  raiseCliError (UnknownFlag rawFlag sug) msg
+
+fn unknownCommandError : String -> Array (Command a) -> Never ! [CliError]
+fn unknownCommandError rawCmd subs =
+  let cands = collectSubcmdNames subs 0 (@array.len subs) (@mutableArray.new ())
+  let sug = suggestClosest rawCmd cands
+  let msg =
+    match sug with
+      | Some s -> "unknown command `" ++ rawCmd ++ "`; did you mean `" ++ s ++ "`?"
+      | None -> "unknown command `" ++ rawCmd ++ "`"
+  raiseCliError (UnknownCommand rawCmd sug) msg
+
+fn handleFlagArg :
+  CliApp a -> Array String -> Int -> Int ->
+  Array ScopeParseState -> Int -> StoredOption ->
+  Bool -> String ->
+  (Array ScopeParseState, Int) ! [CliError]
+fn handleFlagArg _app argv i n chain scopeIdx opt hasInlineVal inlineVal =
+  let name = getOptName opt
+  if isBoolStoredOpt opt then
+    if hasInlineVal then
+      match parseStrictBool inlineVal with
+        | Ok bv -> (updateScopeFlag chain scopeIdx name bv, i + 1)
+        | Err msg -> raiseCliError (InvalidValue name inlineVal msg) ("invalid value for `--" ++ name ++ "` (`" ++ inlineVal ++ "`): " ++ msg)
+    else
+      (updateScopeFlag chain scopeIdx name true, i + 1)
+  else
+    let multiple = isOptMultiple opt
+    if hasInlineVal then
+      (updateScopeAppendVal chain scopeIdx name inlineVal multiple, i + 1)
+    else if i + 1 >= n then
+      raiseCliError (InvalidValue name "" "missing option value") ("option `--" ++ name ++ "` requires a value")
+    else
+      let val = @array.get argv (i + 1)
+      (updateScopeAppendVal chain scopeIdx name val multiple, i + 2)
+
+fn parseArgvLoop :
+  CliApp a -> Array String -> Int -> Int ->
+  Array ScopeParseState -> Option (Command a) -> Array (Command a) ->
+  (Array ScopeParseState, Option (Command a), Array String) ! [CliError]
+fn parseArgvLoop app argv i n chain activeCmd availSubs =
+  if i >= n then
+    (chain, activeCmd, @array.empty ())
+  else
+    let tok = @array.get argv i
+    if tok == "--" then
+      let passthrough = @array.slice argv (i + 1) n
+      (chain, activeCmd, passthrough)
+    else if tok == "--help" || tok == "-h" then
+      let isUser =
+        if tok == "--help" then
+          match findOptInChainLong chain "help" (@array.len chain - 1) with
+            | Some _ -> true
+            | None -> false
+        else
+          match findOptInChainShort chain "h" (@array.len chain - 1) with
+            | Some _ -> true
+            | None -> false
+      if isUser then
+        if tok == "--help" then
+          match findOptInChainLong chain "help" (@array.len chain - 1) with
+            | Some pair ->
+              let (si, opt) = pair
+              let (nextChain, nextI) = handleFlagArg app argv i n chain si opt false ""
+              parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+            | None -> unknownFlagError tok chain
+        else
+          match findOptInChainShort chain "h" (@array.len chain - 1) with
+            | Some pair ->
+              let (si, opt) = pair
+              let (nextChain, nextI) = handleFlagArg app argv i n chain si opt false ""
+              parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+            | None -> unknownFlagError tok chain
+      else
+        let htext = renderCurrentHelp app chain activeCmd
+        raiseCliError (HelpRequested htext) htext
+    else if tok == "--version" || tok == "-V" then
+      let isUser =
+        if tok == "--version" then
+          match findOptInChainLong chain "version" (@array.len chain - 1) with
+            | Some _ -> true
+            | None -> false
+        else
+          match findOptInChainShort chain "V" (@array.len chain - 1) with
+            | Some _ -> true
+            | None -> false
+      if isUser then
+        if tok == "--version" then
+          match findOptInChainLong chain "version" (@array.len chain - 1) with
+            | Some pair ->
+              let (si, opt) = pair
+              let (nextChain, nextI) = handleFlagArg app argv i n chain si opt false ""
+              parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+            | None -> unknownFlagError tok chain
+        else
+          match findOptInChainShort chain "V" (@array.len chain - 1) with
+            | Some pair ->
+              let (si, opt) = pair
+              let (nextChain, nextI) = handleFlagArg app argv i n chain si opt false ""
+              parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+            | None -> unknownFlagError tok chain
+      else
+        let ver = renderVersion app
+        raiseCliError (VersionRequested ver) ver
+    else if tok == "--completions" || @str.startsWith tok "--completions=" then
+      let userCompletions = findOptInChainLong chain "completions" (@array.len chain - 1)
+      match userCompletions with
+        | Some pair ->
+          let (si, opt) = pair
+          let eqIdx = findFirstByte tok 61 0 (@str.len tok)
+          let (hasEq, inlineVal) =
+            if eqIdx >= 0 then (true, @str.slice tok (eqIdx + 1) (@str.len tok))
+            else (false, "")
+          let (nextChain, nextI) = handleFlagArg app argv i n chain si opt hasEq inlineVal
+          parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+        | None ->
+          let rawShell =
+            if @str.startsWith tok "--completions=" then
+              @str.slice tok 14 (@str.len tok)
+            else if i + 1 < n then
+              @array.get argv (i + 1)
+            else
+              ""
+          match parseShellKind rawShell with
+            | Ok sh ->
+              let script = generateCompletion app sh
+              raiseCliError (CompletionRequested sh script) script
+            | Err msg ->
+              raiseCliError (InvalidValue "completions" rawShell msg) ("invalid value for `--completions` (`" ++ rawShell ++ "`): " ++ msg)
+    else if @str.startsWith tok "--" then
+      let rest = @str.slice tok 2 (@str.len tok)
+      let eqIdx = findFirstByte rest 61 0 (@str.len rest)
+      let (flagName, hasEq, inlineVal) =
+        if eqIdx >= 0 then
+          (@str.slice rest 0 eqIdx, true, @str.slice rest (eqIdx + 1) (@str.len rest))
+        else
+          (rest, false, "")
+      match findOptInChainLong chain flagName (@array.len chain - 1) with
+        | Some pair ->
+          let (si, opt) = pair
+          let (nextChain, nextI) = handleFlagArg app argv i n chain si opt hasEq inlineVal
+          parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+        | None ->
+          if not hasEq && @str.startsWith flagName "no-" then
+            let baseName = @str.slice flagName 3 (@str.len flagName)
+            match findOptInChainNegated chain baseName (@array.len chain - 1) with
+              | Some pair ->
+                let (si, opt) = pair
+                let nextChain = updateScopeFlag chain si (getOptName opt) false
+                parseArgvLoop app argv (i + 1) n nextChain activeCmd availSubs
+              | None -> unknownFlagError tok chain
+          else
+            unknownFlagError ("--" ++ flagName) chain
+    else if @str.startsWith tok "-" && @str.len tok > 1 then
+      let rest = @str.slice tok 1 (@str.len tok)
+      let eqIdx = findFirstByte rest 61 0 (@str.len rest)
+      if eqIdx == 1 then
+        let sh = @str.slice rest 0 1
+        let inlineVal = @str.slice rest 2 (@str.len rest)
+        match findOptInChainShort chain sh (@array.len chain - 1) with
+          | Some pair ->
+            let (si, opt) = pair
+            let (nextChain, nextI) = handleFlagArg app argv i n chain si opt true inlineVal
+            parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+          | None -> unknownFlagError ("-" ++ sh) chain
+      else if @str.len rest == 1 then
+        match findOptInChainShort chain rest (@array.len chain - 1) with
+          | Some pair ->
+            let (si, opt) = pair
+            let (nextChain, nextI) = handleFlagArg app argv i n chain si opt false ""
+            parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+          | None -> unknownFlagError tok chain
+      else
+        let firstSh = @str.slice rest 0 1
+        match findOptInChainShort chain firstSh (@array.len chain - 1) with
+          | Some pair ->
+            let (si, opt) = pair
+            if isBoolStoredOpt opt then
+              unknownFlagError tok chain
+            else
+              let inlineVal = @str.slice rest 1 (@str.len rest)
+              let (nextChain, nextI) = handleFlagArg app argv i n chain si opt true inlineVal
+              parseArgvLoop app argv nextI n nextChain activeCmd availSubs
+          | None -> unknownFlagError tok chain
+    else
+      let topIdx = @array.len chain - 1
+      let top = @array.get chain topIdx
+      let hasPos = @array.len top.spsPos > 0
+      if top.spsPosCursor == 0 && @array.len availSubs > 0 then
+        match findSubcommandByName availSubs tok 0 (@array.len availSubs) with
+          | Some sub ->
+            let nextPath = @array.push top.spsPath sub.cmdName
+            let subState = ScopeParseState {
+              spsPath = nextPath,
+              spsOpts = sub.cmdOptions,
+              spsGlobals = sub.cmdGlobalOptions,
+              spsPos = sub.cmdPositionals,
+              spsFlagMap = @map.empty (),
+              spsExplicitBools = @map.empty (),
+              spsValMap = @map.empty (),
+              spsPosVals = @map.empty (),
+              spsPosCursor = 0
+            }
+            let nextChain = @array.push chain subState
+            parseArgvLoop app argv (i + 1) n nextChain (Some sub) sub.cmdSubcommands
+          | None ->
+            if hasPos then
+              let nextChain = consumePositional chain topIdx tok
+              parseArgvLoop app argv (i + 1) n nextChain activeCmd availSubs
+            else
+              unknownCommandError tok availSubs
+      else if hasPos && top.spsPosCursor < @array.len top.spsPos then
+        let nextChain = consumePositional chain topIdx tok
+        parseArgvLoop app argv (i + 1) n nextChain activeCmd availSubs
+      else
+        raiseCliError (UnexpectedPositional tok) ("unexpected positional argument `" ++ tok ++ "`")
+
+fn consumePositional : Array ScopeParseState -> Int -> String -> Array ScopeParseState ! [CliError]
+fn consumePositional chain topIdx tok =
+  let top = @array.get chain topIdx
+  let pos = @array.get top.spsPos top.spsPosCursor
+  let StoredPos { spName, spKind = _, spDescription = _, spConfigKey = _, spDefaultRaw = _, spHasDefault = _, spRequired = _, spVariadic, spInteractive = _, spHasEditor = _, spChoices = _, spValueLabel = _, spJsonSchema = _, spValidateRaw = _, spValidateConfig = _, spRunEditor = _ } = pos
+  let nextCursor = if spVariadic then top.spsPosCursor else top.spsPosCursor + 1
+  updateScopePosVal chain topIdx spName tok spVariadic nextCursor
+
+-- ---- 4-Stage Resolution (argv > env > config > default) ----
+
+fn splitEnvMultiple : String -> Array String
+fn splitEnvMultiple raw =
+  let parts = @str.split raw ","
+  trimArrayStrings parts 0 (@list.len parts) (@mutableArray.new ())
+
+fn resolveOneOption :
+  CliContext -> ScopeParseState -> StoredOption -> Map String String -> Map String @json.JsonValue -> CliContext ! [CliError]
+fn resolveOneOption ctx st opt envMap cfgMap =
+  let StoredOption {
+    soName,
+    soShort = _,
+    soKind,
+    soDescription = _,
+    soEnvKey,
+    soConfigKey,
+    soDefaultRaw,
+    soHasDefault,
+    soRequired = _,
+    soMultiple,
+    soNegatable = _,
+    soHidden = _,
+    soInteractive = _,
+    soHasEditor = _,
+    soChoices = _,
+    soValueLabel = _,
+    soJsonSchema = _,
+    soValidateRaw,
+    soValidateConfig,
+    soRunEditor = _
+  } = opt
+  match soKind with
+    | OptBool ->
+      if @map.has st.spsFlagMap soName then
+        let bv = @map.getOr st.spsFlagMap soName false
+        let isExp = @map.has st.spsExplicitBools soName
+        ctxWithFlag ctx soName bv SourceArgv isExp
+      else
+        let envHit =
+          match soEnvKey with
+            | Some ek -> @map.getOpt envMap ek
+            | None -> None
+        match envHit with
+          | Some raw ->
+            match parseStrictBool raw with
+              | Ok bv -> ctxWithFlag ctx soName bv SourceEnv false
+              | Err msg ->
+                raiseCliError (InvalidValue soName raw msg) ("invalid env value for `--" ++ soName ++ "` (`" ++ raw ++ "`): " ++ msg)
+          | None ->
+            let cfgHit =
+              match soConfigKey with
+                | Some ck ->
+                  if @map.has cfgMap ck then Some (@map.getOr cfgMap ck @json.JNull)
+                  else None
+                | None -> None
+            match cfgHit with
+              | Some jv ->
+                match soValidateConfig jv with
+                  | Err ferr -> raiseFieldErr soName ferr
+                  | Ok norm ->
+                    let bv = @array.len norm > 0 && @array.get norm 0 == "true"
+                    ctxWithFlag ctx soName bv SourceConfig false
+              | None ->
+                if soHasDefault && @array.len soDefaultRaw > 0 then
+                  let bv = @array.get soDefaultRaw 0 == "true"
+                  ctxWithFlag ctx soName bv SourceDefault false
+                else
+                  ctx
+    | _ ->
+      if @map.has st.spsValMap soName then
+        let rawVals = @map.getOr st.spsValMap soName (@array.empty ())
+        match soValidateRaw rawVals with
+          | Err ferr -> raiseFieldErr soName ferr
+          | Ok norm -> ctxWithValues ctx soName norm SourceArgv
+      else
+        let envHit =
+          match soEnvKey with
+            | Some ek -> @map.getOpt envMap ek
+            | None -> None
+        match envHit with
+          | Some rawEnv ->
+            let rawVals = if soMultiple then splitEnvMultiple rawEnv else @array.fromList [rawEnv]
+            match soValidateRaw rawVals with
+              | Err ferr -> raiseFieldErr soName ferr
+              | Ok norm -> ctxWithValues ctx soName norm SourceEnv
+          | None ->
+            let cfgHit =
+              match soConfigKey with
+                | Some ck ->
+                  if @map.has cfgMap ck then Some (@map.getOr cfgMap ck @json.JNull)
+                  else None
+                | None -> None
+            match cfgHit with
+              | Some jv ->
+                match soValidateConfig jv with
+                  | Err ferr -> raiseFieldErr soName ferr
+                  | Ok norm -> ctxWithValues ctx soName norm SourceConfig
+              | None ->
+                if soHasDefault then
+                  ctxWithValues ctx soName soDefaultRaw SourceDefault
+                else
+                  ctx
+
+fn resolveOptionsLoop :
+  CliContext -> ScopeParseState -> Array StoredOption -> Int -> Int ->
+  Map String String -> Map String @json.JsonValue -> CliContext ! [CliError]
+fn resolveOptionsLoop ctx st opts i n envMap cfgMap =
+  if i >= n then ctx
+  else
+    let nextCtx = resolveOneOption ctx st (@array.get opts i) envMap cfgMap
+    resolveOptionsLoop nextCtx st opts (i + 1) n envMap cfgMap
+
+fn resolveOnePos :
+  CliContext -> ScopeParseState -> StoredPos -> Map String @json.JsonValue -> CliContext ! [CliError]
+fn resolveOnePos ctx st pos cfgMap =
+  let StoredPos {
+    spName,
+    spKind = _,
+    spDescription = _,
+    spConfigKey,
+    spDefaultRaw,
+    spHasDefault,
+    spRequired = _,
+    spVariadic = _,
+    spInteractive = _,
+    spHasEditor = _,
+    spChoices = _,
+    spValueLabel = _,
+    spJsonSchema = _,
+    spValidateRaw,
+    spValidateConfig,
+    spRunEditor = _
+  } = pos
+  if @map.has st.spsPosVals spName then
+    let rawVals = @map.getOr st.spsPosVals spName (@array.empty ())
+    match spValidateRaw rawVals with
+      | Err ferr -> raiseFieldErr spName ferr
+      | Ok norm -> ctxWithValues ctx spName norm SourceArgv
+  else
+    let cfgHit =
+      match spConfigKey with
+        | Some ck ->
+          if @map.has cfgMap ck then Some (@map.getOr cfgMap ck @json.JNull)
+          else None
+        | None -> None
+    match cfgHit with
+      | Some jv ->
+        match spValidateConfig jv with
+          | Err ferr -> raiseFieldErr spName ferr
+          | Ok norm -> ctxWithValues ctx spName norm SourceConfig
+      | None ->
+        if spHasDefault then
+          ctxWithValues ctx spName spDefaultRaw SourceDefault
+        else
+          ctx
+
+fn resolvePosLoop :
+  CliContext -> ScopeParseState -> Array StoredPos -> Int -> Int ->
+  Map String @json.JsonValue -> CliContext ! [CliError]
+fn resolvePosLoop ctx st posArr i n cfgMap =
+  if i >= n then ctx
+  else
+    let nextCtx = resolveOnePos ctx st (@array.get posArr i) cfgMap
+    resolvePosLoop nextCtx st posArr (i + 1) n cfgMap
+
+fn copyInheritedGlobals : CliContext -> CliContext -> Array StoredOption -> Int -> Int -> CliContext
+fn copyInheritedGlobals childCtx parentCtx opts i n =
+  if i >= n then childCtx
+  else
+    let opt = @array.get opts i
+    let StoredOption { soName, soShort = _, soKind, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+    let CliContext { ctxCommandPath = _, ctxFlags = pFlags, ctxExplicitBools = pExp, ctxValues = pVals, ctxSources = pSrcs, ctxConfig = _, ctxInteractiveFlags = _, ctxInteractiveValues = _, ctxPassthrough = _, ctxSubcommand = _ } = parentCtx
+    let nextChild =
+      match soKind with
+        | OptBool ->
+          match @map.getOpt pFlags soName with
+            | Some bv ->
+              let src =
+                match @map.getOpt pSrcs soName with
+                  | Some s -> s
+                  | None -> SourceDefault
+              ctxWithFlag childCtx soName bv src (@map.has pExp soName)
+            | None -> childCtx
+        | _ ->
+          match @map.getOpt pVals soName with
+            | Some vs ->
+              let src =
+                match @map.getOpt pSrcs soName with
+                  | Some s -> s
+                  | None -> SourceDefault
+              ctxWithValues childCtx soName vs src
+            | None -> childCtx
+    copyInheritedGlobals nextChild parentCtx opts (i + 1) n
+
+fn buildContextChain :
+  Array ScopeParseState -> Int -> Int ->
+  Map String String -> Map String @json.JsonValue -> Array String ->
+  Option CliContext -> CliContext ! [CliError]
+fn buildContextChain chain idx n envMap cfgMap passthrough parentOpt =
+  let st = @array.get chain idx
+  let base0 = emptyContext st.spsPath cfgMap passthrough
+  let base1 =
+    match parentOpt with
+      | None -> base0
+      | Some pCtx ->
+        let pState = @array.get chain (idx - 1)
+        let c1 = copyInheritedGlobals base0 pCtx pState.spsGlobals 0 (@array.len pState.spsGlobals)
+        if idx == 1 then
+          copyInheritedGlobals c1 pCtx pState.spsOpts 0 (@array.len pState.spsOpts)
+        else
+          c1
+  let withOwn = resolveOptionsLoop base1 st st.spsOpts 0 (@array.len st.spsOpts) envMap cfgMap
+  let withGlobals = resolveOptionsLoop withOwn st st.spsGlobals 0 (@array.len st.spsGlobals) envMap cfgMap
+  let withPos = resolvePosLoop withGlobals st st.spsPos 0 (@array.len st.spsPos) cfgMap
+  if idx + 1 < n then
+    let childCtx = buildContextChain chain (idx + 1) n envMap cfgMap passthrough (Some withPos)
+    let childState = @array.get chain (idx + 1)
+    let subName = @array.get childState.spsPath (@array.len childState.spsPath - 1)
+    ctxWithSubcommand withPos subName childCtx
+  else
+    withPos
+
+-- ---- Interactive Editor Phase (root -> subcommands, opts -> pos) ----
+
+fn runOptEditorsLoop :
+  Array StoredOption -> Int -> Int -> CliContext -> Bool -> CliContext ! [CliError] with { EditorRunner }
+fn runOptEditorsLoop opts i n ctx isGlobal =
+  if i >= n then ctx
+  else
+    let opt = @array.get opts i
+    let StoredOption { soName = _, soShort = _, soKind = _, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired = _, soMultiple = _, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor } = opt
+    let nextCtx = soRunEditor ctx isGlobal
+    runOptEditorsLoop opts (i + 1) n nextCtx isGlobal
+
+fn runPosEditorsLoop :
+  Array StoredPos -> Int -> Int -> CliContext -> CliContext ! [CliError] with { EditorRunner }
+fn runPosEditorsLoop posArr i n ctx =
+  if i >= n then ctx
+  else
+    let pos = @array.get posArr i
+    let StoredPos { spName = _, spKind = _, spDescription = _, spConfigKey = _, spDefaultRaw = _, spHasDefault = _, spRequired = _, spVariadic = _, spInteractive = _, spHasEditor = _, spChoices = _, spValueLabel = _, spJsonSchema = _, spValidateRaw = _, spValidateConfig = _, spRunEditor } = pos
+    let nextCtx = spRunEditor ctx
+    runPosEditorsLoop posArr (i + 1) n nextCtx
+
+fn runEditorsChain :
+  Array ScopeParseState -> Int -> Int -> CliContext -> CliContext ! [CliError] with { EditorRunner }
+fn runEditorsChain chain idx n ctx =
+  let st = @array.get chain idx
+  let hasChild = idx + 1 < n
+  let c1 = runOptEditorsLoop st.spsOpts 0 (@array.len st.spsOpts) ctx (idx == 0)
+  let c2 = runOptEditorsLoop st.spsGlobals 0 (@array.len st.spsGlobals) c1 hasChild
+  let c3 = runPosEditorsLoop st.spsPos 0 (@array.len st.spsPos) c2
+  match getSubcommandContext c3 with
+    | Some pair ->
+      if hasChild then
+        let (subName, subCtx) = pair
+        let nextSub = runEditorsChain chain (idx + 1) n subCtx
+        ctxWithSubcommand c3 subName nextSub
+      else
+        c3
+    | None -> c3
+
+-- ---- Required Validation Phase ----
+
+fn checkRequiredOptions : Array StoredOption -> Int -> Int -> CliContext -> Unit ! [CliError]
+fn checkRequiredOptions opts i n ctx =
+  if i >= n then ()
+  else (
+    let opt = @array.get opts i
+    let StoredOption { soName, soShort = _, soKind, soDescription = _, soEnvKey = _, soConfigKey = _, soDefaultRaw = _, soHasDefault = _, soRequired, soMultiple = _, soNegatable = _, soHidden = _, soInteractive = _, soHasEditor = _, soChoices = _, soValueLabel = _, soJsonSchema = _, soValidateRaw = _, soValidateConfig = _, soRunEditor = _ } = opt
+    let _ =
+      if soRequired then
+        let CliContext { ctxCommandPath = _, ctxFlags, ctxExplicitBools = _, ctxValues, ctxSources = _, ctxConfig = _, ctxInteractiveFlags = _, ctxInteractiveValues = _, ctxPassthrough = _, ctxSubcommand = _ } = ctx
+        match soKind with
+          | OptBool ->
+            if @map.has ctxFlags soName then ()
+            else raiseCliError (MissingRequired soName) ("missing required option `--" ++ soName ++ "`")
+          | _ ->
+            match @map.getOpt ctxValues soName with
+              | Some vs ->
+                if @array.len vs > 0 then ()
+                else raiseCliError (MissingRequired soName) ("missing required option `--" ++ soName ++ "`")
+              | None ->
+                raiseCliError (MissingRequired soName) ("missing required option `--" ++ soName ++ "`")
+      else ()
+    checkRequiredOptions opts (i + 1) n ctx
+  )
+
+fn checkRequiredPos : Array StoredPos -> Int -> Int -> CliContext -> Unit ! [CliError]
+fn checkRequiredPos posArr i n ctx =
+  if i >= n then ()
+  else (
+    let pos = @array.get posArr i
+    let StoredPos { spName, spKind = _, spDescription = _, spConfigKey = _, spDefaultRaw = _, spHasDefault = _, spRequired, spVariadic = _, spInteractive = _, spHasEditor = _, spChoices = _, spValueLabel = _, spJsonSchema = _, spValidateRaw = _, spValidateConfig = _, spRunEditor = _ } = pos
+    let _ =
+      if spRequired then
+        let CliContext { ctxCommandPath = _, ctxFlags = _, ctxExplicitBools = _, ctxValues, ctxSources = _, ctxConfig = _, ctxInteractiveFlags = _, ctxInteractiveValues = _, ctxPassthrough = _, ctxSubcommand = _ } = ctx
+        match @map.getOpt ctxValues spName with
+          | Some vs ->
+            if @array.len vs > 0 then ()
+            else raiseCliError (MissingRequired spName) ("missing required argument `<" ++ spName ++ ">`")
+          | None ->
+            raiseCliError (MissingRequired spName) ("missing required argument `<" ++ spName ++ ">`")
+      else ()
+    checkRequiredPos posArr (i + 1) n ctx
+  )
+
+fn validateRequiredChain : Array ScopeParseState -> Int -> Int -> CliContext -> CliContext ! [CliError]
+fn validateRequiredChain chain idx n ctx =
+  let st = @array.get chain idx
+  let _ = checkRequiredOptions st.spsOpts 0 (@array.len st.spsOpts) ctx
+  let _ = checkRequiredOptions st.spsGlobals 0 (@array.len st.spsGlobals) ctx
+  let _ = checkRequiredPos st.spsPos 0 (@array.len st.spsPos) ctx
+  match getSubcommandContext ctx with
+    | Some pair ->
+      if idx + 1 < n then
+        let (_, subCtx) = pair
+        validateRequiredChain chain (idx + 1) n subCtx
+      else
+        ctx
+    | None -> ctx
+
+-- ---- Public Entrypoints ----
+
+pub fn dispatchWithEditor : CliApp a -> RunConfig -> ResolvedCommand a ! [CliError] with { EditorRunner }
+pub fn dispatchWithEditor app cfg =
+  let RunConfig { rcArgv, rcEnv, rcLoadConfig, rcInteractive = _ } = cfg
+  let loadedCfg =
+    match rcLoadConfig () with
+      | Ok m -> m
+      | Err msg -> raiseCliError (ConfigLoadError msg) ("failed to load config: " ++ msg)
+  let rootState = ScopeParseState {
+    spsPath = @array.fromList [app.appName],
+    spsOpts = app.appOptions,
+    spsGlobals = @array.empty (),
+    spsPos = app.appPositionals,
+    spsFlagMap = @map.empty (),
+    spsExplicitBools = @map.empty (),
+    spsValMap = @map.empty (),
+    spsPosVals = @map.empty (),
+    spsPosCursor = 0
+  }
+  let (chain, activeCmd, passthrough) =
+    parseArgvLoop app rcArgv 0 (@array.len rcArgv) (@array.fromList [rootState]) None app.appSubcommands
+  let resolvedRoot =
+    buildContextChain chain 0 (@array.len chain) rcEnv loadedCfg passthrough None
+  let editedRoot =
+    runEditorsChain chain 0 (@array.len chain) resolvedRoot
+  let leafCtx =
+    validateRequiredChain chain 0 (@array.len chain) editedRoot
+  let handler =
+    match activeCmd with
+      | Some cmd -> cmd.cmdHandler
+      | None -> app.appHandler
+  ResolvedCommand {
+    resCommandPath = getCommandPath leafCtx,
+    resContext = leafCtx,
+    resPassthrough = passthrough,
+    resHandler = handler
+  }
+
+pub fn dispatch : CliApp a -> RunConfig -> ResolvedCommand a ! [CliError]
+pub fn dispatch app cfg =
+  if cfg.rcInteractive then
+    dispatchWithEditor app cfg
+      |> Effect.provide DirectEditorLayer
+  else
+    dispatchWithEditor app cfg
+      |> Effect.provide NoopEditorLayer
+
+pub fn runWithEditor : CliApp a -> RunConfig -> a ! [CliError] with { EditorRunner }
+pub fn runWithEditor app cfg =
+  let res = dispatchWithEditor app cfg
+  match res.resHandler with
+    | Some h -> h res.resContext
+    | None ->
+      let htext = renderHelp app
+      raiseCliError (HelpRequested htext) htext
+
+pub fn runWith : CliApp a -> RunConfig -> a ! [CliError]
+pub fn runWith app cfg =
+  if cfg.rcInteractive then
+    runWithEditor app cfg
+      |> Effect.provide DirectEditorLayer
+  else
+    runWithEditor app cfg
+      |> Effect.provide NoopEditorLayer
+
+pub fn runApp : CliApp a -> Array String -> a ! [CliError]
+pub fn runApp app argv =
+  runWith app (defaultRunConfig argv)
