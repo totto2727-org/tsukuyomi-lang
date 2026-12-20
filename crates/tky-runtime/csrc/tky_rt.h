@@ -1,0 +1,263 @@
+#ifndef TKY_RT_H
+#define TKY_RT_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdatomic.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    TKY_DONE_OK = 0,
+    TKY_DONE_ERR = 1,
+    TKY_DONE_CANCELLED = 2
+} TkyStatus;
+
+typedef enum {
+    TKY_TAG_UNIT = 0,
+    TKY_TAG_INT  = 1,
+    TKY_TAG_BOOL = 2,
+    TKY_TAG_OBJ  = 3
+} TkyTag;
+
+typedef enum {
+    TKY_OBJ_STRING  = 1,
+    TKY_OBJ_RECORD  = 2,
+    TKY_OBJ_ADT     = 3,
+    TKY_OBJ_TUPLE   = 4,
+    TKY_OBJ_LIST    = 5,
+    TKY_OBJ_CLOSURE = 6,
+    TKY_OBJ_SLAB    = 7,
+    TKY_OBJ_ERROR   = 8,
+    TKY_OBJ_FIBER   = 9,
+    TKY_OBJ_LAYER   = 10,
+    TKY_OBJ_REF     = 11
+} TkyObjKind;
+
+typedef struct TkyObjHeader TkyObjHeader;
+
+struct TkyObjHeader {
+    _Atomic uint64_t rc;
+    uint32_t kind;
+    uint32_t tag;
+    void (*drop_fn)(TkyObjHeader* obj);
+};
+
+typedef struct {
+    uint32_t tag;
+    uint32_t _pad;
+    union {
+        int64_t i64;
+        bool b;
+        TkyObjHeader* obj;
+    };
+} TkyVal;
+
+typedef struct {
+    TkyVal value;
+} TkyOutcome;
+
+#define TKY_MAX_CAPS 64
+
+typedef struct {
+    TkyVal caps[TKY_MAX_CAPS];
+} TkyEnv;
+
+/* Fiber context exposed to compiled code */
+typedef struct TkyFiberCtx {
+    int32_t reductions;
+    _Atomic uint32_t cancelled;
+    int32_t worker_id;
+    int32_t _pad;
+    void* fiber;
+} TkyFiberCtx;
+
+typedef TkyStatus (*TkyClosureFn)(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    const TkyVal* captures,
+    uint32_t argc,
+    const TkyVal* argv,
+    TkyOutcome* out
+);
+
+/* ---- Value Constructors ---- */
+
+static inline TkyVal tky_unit(void) {
+    TkyVal v;
+    v.tag = TKY_TAG_UNIT;
+    v._pad = 0;
+    v.i64 = 0;
+    return v;
+}
+
+static inline TkyVal tky_int(int64_t x) {
+    TkyVal v;
+    v.tag = TKY_TAG_INT;
+    v._pad = 0;
+    v.i64 = x;
+    return v;
+}
+
+static inline TkyVal tky_bool(bool b) {
+    TkyVal v;
+    v.tag = TKY_TAG_BOOL;
+    v._pad = 0;
+    v.i64 = 0;
+    v.b = b;
+    return v;
+}
+
+static inline TkyVal tky_obj(TkyObjHeader* obj) {
+    TkyVal v;
+    v.tag = TKY_TAG_OBJ;
+    v._pad = 0;
+    v.obj = obj;
+    return v;
+}
+
+/* ---- Perceus Thread-Safe Reference Counting ---- */
+
+void tky_obj_drop_slow(TkyObjHeader* obj);
+
+static inline TkyVal tky_retain(TkyVal v) {
+    if (v.tag == TKY_TAG_OBJ && v.obj != NULL) {
+        atomic_fetch_add_explicit(&v.obj->rc, 1, memory_order_relaxed);
+    }
+    return v;
+}
+
+static inline void tky_release(TkyVal v) {
+    if (v.tag == TKY_TAG_OBJ && v.obj != NULL) {
+        if (atomic_fetch_sub_explicit(&v.obj->rc, 1, memory_order_acq_rel) == 1) {
+            tky_obj_drop_slow(v.obj);
+        }
+    }
+}
+
+static inline bool tky_is_unique(TkyVal v) {
+    if (v.tag == TKY_TAG_OBJ && v.obj != NULL) {
+        return atomic_load_explicit(&v.obj->rc, memory_order_acquire) == 1;
+    }
+    return false;
+}
+
+int64_t tky_live_allocations(void);
+
+/* ---- Safepoint & Cooperative Yield ---- */
+
+#define TKY_REDUCTION_BUDGET 2048
+
+TkyStatus tky_yield_from_safepoint(TkyFiberCtx* ctx);
+
+static inline TkyStatus tky_safepoint(TkyFiberCtx* ctx) {
+    if (atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
+        return TKY_DONE_CANCELLED;
+    }
+    if (--ctx->reductions <= 0) {
+        return tky_yield_from_safepoint(ctx);
+    }
+    return TKY_DONE_OK;
+}
+
+/* ---- Heap Object Constructors & Accessors ---- */
+
+TkyVal tky_str_new(const char* data, size_t len);
+TkyVal tky_str_from_cstr(const char* s);
+const char* tky_str_cstr(TkyVal v);
+size_t tky_str_len(TkyVal v);
+TkyVal tky_str_concat(TkyVal a, TkyVal b);
+TkyVal tky_int_to_string(int64_t x);
+
+bool tky_val_eq(TkyVal a, TkyVal b);
+
+/* Record / ADT / Tuple / Error (all share uniform field-array layout) */
+TkyVal tky_box_new(uint32_t kind, uint32_t tag, uint32_t nfields, const TkyVal* fields);
+uint32_t tky_box_tag(TkyVal v);
+uint32_t tky_box_len(TkyVal v);
+TkyVal tky_box_get(TkyVal v, uint32_t idx); /* returns retained value */
+
+/* List */
+TkyVal tky_list_new(uint32_t len, const TkyVal* elems);
+int64_t tky_list_len(TkyVal list);
+TkyVal tky_list_get(TkyVal list, int64_t idx); /* returns retained value */
+TkyStatus tky_list_map(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal list, TkyOutcome* out);
+TkyStatus tky_list_fold(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal init, TkyVal list, TkyOutcome* out);
+
+/* Closure */
+TkyVal tky_closure_new(TkyClosureFn fn, uint32_t ncaptures, const TkyVal* captures);
+TkyStatus tky_closure_call(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal closure,
+    uint32_t argc,
+    const TkyVal* argv,
+    TkyOutcome* out
+);
+
+/* Layer & Evidence Passing */
+TkyVal tky_layer_single(uint32_t cap_slot, TkyVal vtable);
+TkyVal tky_layer_merge(TkyVal base, TkyVal other);
+void tky_env_apply_layer(TkyEnv* dst, const TkyEnv* src, TkyVal layer);
+TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx);
+
+/* Slab (IBSL v1: 64-byte aligned header + 8-byte aligned payload) */
+typedef struct __attribute__((aligned(64))) {
+    TkyObjHeader hdr;
+    char magic[4];
+    uint32_t version;
+    uint64_t len;
+    uint64_t elem_size;
+    uint8_t _pad[16];
+    int64_t data[];
+} TkySlab;
+
+_Static_assert(sizeof(TkySlab) == 64, "IBSL v1 header must be 64 bytes");
+
+TkyVal tky_slab_from_list(TkyVal list);
+int64_t tky_slab_len(TkyVal slab);
+int64_t tky_slab_get(TkyVal slab, int64_t idx);
+
+/* Atomic Ref (for safe cross-fiber counters/tests) */
+TkyVal tky_ref_new(int64_t init);
+int64_t tky_ref_get(TkyVal r);
+void tky_ref_set(TkyVal r, int64_t v);
+int64_t tky_ref_inc(TkyVal r);
+
+/* ---- Builtin IO, Clock, Fibers, Scope, Test ---- */
+
+void tky_io_println(TkyVal s);
+int64_t tky_clock_now_ms(void);
+TkyStatus tky_clock_sleep_ms(TkyFiberCtx* ctx, int64_t ms);
+TkyStatus tky_fiber_yield_now(TkyFiberCtx* ctx);
+int64_t tky_fiber_worker_id(TkyFiberCtx* ctx);
+
+TkyStatus tky_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk, TkyOutcome* out);
+TkyStatus tky_fiber_join(TkyFiberCtx* ctx, TkyVal fiber_val, TkyOutcome* out);
+TkyStatus tky_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal left_thunk, TkyVal right_thunk, TkyOutcome* out);
+TkyStatus tky_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal thunk_list, TkyOutcome* out);
+
+TkyStatus tky_scope_acquire_release(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    TkyVal acquire_thunk,
+    TkyVal release_fn,
+    TkyVal use_fn,
+    TkyOutcome* out
+);
+
+void tky_test_assert_eq(TkyVal a, TkyVal b);
+void tky_test_assert_true(bool cond);
+
+/* ---- Runtime Entry Point ---- */
+typedef TkyStatus (*TkyMainFn)(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out);
+int tky_runtime_run(TkyMainFn entry);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TKY_RT_H */

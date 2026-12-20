@@ -1,0 +1,53 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tky_codegen_c::{emit_and_compile, BuildOutput};
+use tky_mir::{lower_workspace, sanitize_ident, LowerMode};
+use tky_pkg::discover_workspace;
+use tky_types::{check_workspace, CheckMode};
+
+pub fn cmd_check(dir: &Path) -> Result<(), String> {
+    let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
+    check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn cmd_build(dir: &Path) -> Result<BuildOutput, String> {
+    let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
+    let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
+    let mir = lower_workspace(&checked, LowerMode::Main)?;
+    let build_dir = dir.join("_build");
+    let bin_name = sanitize_ident(graph.module.name.rsplit('/').next().unwrap_or(&graph.module.name));
+    emit_and_compile(&mir, &build_dir, &bin_name)
+}
+
+pub fn cmd_run(dir: &Path, args: &[String]) -> Result<i32, String> {
+    let out = cmd_build(dir)?;
+    let status = Command::new(&out.binary_path)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to run {}: {}", out.binary_path.display(), e))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn cmd_test(dir: &Path) -> Result<i32, String> {
+    let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
+    let checked = check_workspace(&graph, CheckMode::Test).map_err(|e| e.to_string())?;
+    if checked.tests.is_empty() {
+        println!("No tests found in {}", dir.display());
+        return Ok(0);
+    }
+    let mir = lower_workspace(&checked, LowerMode::Test)?;
+    let build_dir = dir.join("_build");
+    let out = emit_and_compile(&mir, &build_dir, "tky_test_runner")?;
+    let status = Command::new(&out.binary_path)
+        .status()
+        .map_err(|e| format!("failed to execute test runner: {}", e))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn resolve_dir(arg: Option<&str>) -> PathBuf {
+    match arg {
+        Some(s) => PathBuf::from(s),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    }
+}

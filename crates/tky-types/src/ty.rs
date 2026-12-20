@@ -1,0 +1,124 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
+pub type PkgId = usize;
+pub type TyVarId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DefId {
+    pub pkg: PkgId,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapId {
+    Builtin(String), // "Io", "Clock"
+    User(DefId),
+}
+
+impl fmt::Display for CapId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CapId::Builtin(s) => write!(f, "{}", s),
+            CapId::User(d) => write!(f, "{}", d.name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EffectRow {
+    pub errors: BTreeSet<DefId>,
+    pub caps: BTreeSet<CapId>,
+}
+
+impl EffectRow {
+    pub fn pure() -> Self {
+        Self::default()
+    }
+
+    pub fn union(&mut self, other: &EffectRow) {
+        self.errors.extend(other.errors.iter().cloned());
+        self.caps.extend(other.caps.iter().cloned());
+    }
+
+    pub fn merged(&self, other: &EffectRow) -> Self {
+        let mut out = self.clone();
+        out.union(other);
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ty {
+    Int,
+    Bool,
+    String,
+    Unit,
+    Never,
+    Ref,
+    Var(TyVarId),
+    Tuple(Vec<Ty>),
+    List(Box<Ty>),
+    Slab(Box<Ty>),
+    Fiber(Box<Ty>, EffectRow),
+    Named(DefId),
+    Error(DefId),
+    Layer {
+        provides: BTreeSet<CapId>,
+        requires: BTreeSet<CapId>,
+    },
+    Fn {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+        effects: EffectRow,
+    },
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Ty::Int => write!(f, "Int"),
+            Ty::Bool => write!(f, "Bool"),
+            Ty::String => write!(f, "String"),
+            Ty::Unit => write!(f, "Unit"),
+            Ty::Never => write!(f, "Never"),
+            Ty::Ref => write!(f, "Ref"),
+            Ty::Var(id) => write!(f, "?t{}", id),
+            Ty::Tuple(elems) => {
+                write!(f, "(")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", e)?;
+                }
+                write!(f, ")")
+            }
+            Ty::List(inner) => write!(f, "List {}", inner),
+            Ty::Slab(inner) => write!(f, "Slab {}", inner),
+            Ty::Fiber(inner, _) => write!(f, "Fiber {}", inner),
+            Ty::Named(d) => write!(f, "{}", d.name),
+            Ty::Error(d) => write!(f, "error {}", d.name),
+            Ty::Layer { provides, requires } => {
+                let p: Vec<_> = provides.iter().map(|c| c.to_string()).collect();
+                let r: Vec<_> = requires.iter().map(|c| c.to_string()).collect();
+                write!(f, "Layer {{{}}} with {{{}}}", p.join(", "), r.join(", "))
+            }
+            Ty::Fn { params, ret, effects } => {
+                for p in params {
+                    write!(f, "{} -> ", p)?;
+                }
+                write!(f, "{}", ret)?;
+                if !effects.errors.is_empty() {
+                    let es: Vec<_> = effects.errors.iter().map(|e| e.name.as_str()).collect();
+                    write!(f, " ! [{}]", es.join(" | "))?;
+                }
+                if !effects.caps.is_empty() {
+                    let cs: Vec<_> = effects.caps.iter().map(|c| c.to_string()).collect();
+                    write!(f, " with {{{}}}", cs.join(", "))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}

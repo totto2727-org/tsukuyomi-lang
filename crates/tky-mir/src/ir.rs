@@ -1,0 +1,170 @@
+use tky_syntax::ast::{BinOp, UnOp};
+
+pub type LocalId = usize;
+
+#[derive(Debug, Clone)]
+pub struct MirProgram {
+    pub module_name: String,
+    pub functions: Vec<MirFn>,
+    pub closures: Vec<MirClosureFn>,
+    pub entry_fn: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirFn {
+    pub symbol: String,
+    pub params: Vec<String>,
+    pub locals_count: usize,
+    pub body: Vec<MirStmt>,
+    pub ret_local: LocalId,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirClosureFn {
+    pub symbol: String,
+    pub capture_count: usize,
+    pub param_count: usize,
+    pub locals_count: usize,
+    pub body: Vec<MirStmt>,
+    pub ret_local: LocalId,
+}
+
+#[derive(Debug, Clone)]
+pub enum MirStmt {
+    /// Insert `tky_safepoint(ctx)` cooperative yield & cancellation check
+    Safepoint,
+    /// Perceus RC: retain copy from src local/param/capture into dst local
+    AssignCopy { dst: LocalId, src: MirPlace },
+    /// Perceus RC: explicit release of a local (resets to unit)
+    Release(LocalId),
+    /// Constants
+    ConstInt { dst: LocalId, value: i64 },
+    ConstBool { dst: LocalId, value: bool },
+    ConstString { dst: LocalId, value: String },
+    ConstUnit { dst: LocalId },
+    /// Operators
+    Unary { dst: LocalId, op: UnOp, operand: LocalId },
+    Binary { dst: LocalId, op: BinOp, lhs: LocalId, rhs: LocalId },
+    /// Heap Box (Record / ADT / Tuple / Error)
+    MakeBox { dst: LocalId, kind: BoxKind, tag: u32, fields: Vec<LocalId> },
+    BoxGet { dst: LocalId, target: LocalId, index: u32 },
+    BoxTag { dst: LocalId, target: LocalId },
+    /// List
+    MakeList { dst: LocalId, elems: Vec<LocalId> },
+    /// Closure
+    MakeClosure { dst: LocalId, fn_symbol: String, captures: Vec<LocalId> },
+    /// Direct top-level call
+    CallDirect { dst: LocalId, symbol: String, args: Vec<LocalId>, env_var: Option<String> },
+    /// Indirect closure call
+    CallClosure { dst: LocalId, closure: LocalId, args: Vec<LocalId>, env_var: Option<String> },
+    /// Builtin runtime call
+    CallBuiltin { dst: LocalId, builtin: BuiltinOp, args: Vec<LocalId>, env_var: Option<String> },
+    /// Capability operation lookup from TkyEnv
+    CapGetOp { dst: LocalId, cap_slot: u32, op_idx: u32, env_var: Option<String> },
+    /// Layer construction / merge
+    MakeLayerSingle { dst: LocalId, cap_slot: u32, vtable: LocalId },
+    LayerMerge { dst: LocalId, base: LocalId, other: LocalId },
+    /// Evidence passing: create child env with layer applied, run body, store result in dst
+    WithLayerEnv {
+        env_name: String,
+        parent_env: Option<String>,
+        layer: LocalId,
+        body: Vec<MirStmt>,
+    },
+    /// Raise typed error (sets out->value = retain(err_local), returns TKY_DONE_ERR)
+    Raise { err: LocalId },
+    /// Control flow: If
+    If {
+        cond: LocalId,
+        then_body: Vec<MirStmt>,
+        else_body: Vec<MirStmt>,
+        dst: LocalId,
+        then_val: LocalId,
+        else_val: LocalId,
+    },
+    /// Catch block: runs `try_body`; if status == TKY_DONE_ERR, matches `err_local` against error tags
+    Catch {
+        try_body: Vec<MirStmt>,
+        try_val: LocalId,
+        err_local: LocalId,
+        arms: Vec<MirCatchArm>,
+        dst: LocalId,
+    },
+    /// Pattern match branch
+    Match {
+        scrutinee: LocalId,
+        arms: Vec<MirMatchArm>,
+        dst: LocalId,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxKind {
+    Record,
+    Adt,
+    Tuple,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum MirPlace {
+    Local(LocalId),
+    Param(usize),
+    Capture(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct MirCatchArm {
+    /// `None` means wildcard catch-all
+    pub error_tag: Option<u32>,
+    pub err_bind: Option<LocalId>,
+    pub field_binds: Vec<(u32, LocalId)>,
+    pub body: Vec<MirStmt>,
+    pub result_val: LocalId,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirMatchArm {
+    pub cond: MirPatCond,
+    pub binds: Vec<(Vec<u32>, LocalId)>,
+    pub body: Vec<MirStmt>,
+    pub result_val: LocalId,
+}
+
+#[derive(Debug, Clone)]
+pub enum MirPatCond {
+    Always,
+    IntEq(i64),
+    BoolEq(bool),
+    StrEq(String),
+    TagEq(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinOp {
+    IoPrintln,
+    ClockSleepMs,
+    ClockNowMs,
+    FiberYieldNow,
+    FiberWorkerId,
+    FiberFork,
+    FiberJoin,
+    FiberZip,
+    FiberAll,
+    ScopeAcquireRelease,
+    SlabFromList,
+    SlabLen,
+    SlabGet,
+    IntToString,
+    StrConcat,
+    ListLen,
+    ListMap,
+    ListFold,
+    TestAssertEq,
+    TestAssertTrue,
+    RtLiveAllocations,
+    RefNew,
+    RefGet,
+    RefSet,
+    RefInc,
+}

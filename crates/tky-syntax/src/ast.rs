@@ -1,0 +1,338 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn dummy() -> Self {
+        Self { line: 1, col: 1, start: 0, end: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    Pub,
+    PubAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifiedName {
+    /// `None` for local package symbols, `Some("alias")` for `@alias.name`
+    pub alias: Option<String>,
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleFile {
+    pub decls: Vec<Decl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decl {
+    TypeAdt(TypeAdtDecl),
+    Record(RecordDecl),
+    Error(ErrorDecl),
+    Capability(CapabilityDecl),
+    Layer(LayerDecl),
+    FnSig(FnSigDecl),
+    FnDef(FnDefDecl),
+    Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAdtDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDecl {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub ops: Vec<CapOpDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapOpDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub provides: QualifiedName,
+    pub requires: Vec<QualifiedName>,
+    pub ops: Vec<LayerOpImpl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerOpImpl {
+    pub name: String,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnSigDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnDefDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+    pub errors: Option<Vec<QualifiedName>>,
+    pub caps: Option<Vec<QualifiedName>>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestDecl {
+    pub name: String,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeExpr {
+    Named(QualifiedName),
+    App {
+        head: QualifiedName,
+        args: Vec<TypeExpr>,
+        span: Span,
+    },
+    Tuple(Vec<TypeExpr>, Span),
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        errors: Vec<QualifiedName>,
+        caps: Vec<QualifiedName>,
+        span: Span,
+    },
+    Unit(Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Var(String, Span),
+    Int(i64, Span),
+    Bool(bool, Span),
+    String(String, Span),
+    Unit(Span),
+    Tuple(Vec<Pattern>, Span),
+    Ctor {
+        name: QualifiedName,
+        args: Vec<Pattern>,
+        span: Span,
+    },
+    Record {
+        name: QualifiedName,
+        fields: Vec<(String, Option<Pattern>)>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Concat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stmt {
+    Let {
+        pat: Pattern,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expr {
+    Int(i64, Span),
+    Bool(bool, Span),
+    String(String, Span),
+    Unit(Span),
+    Var(QualifiedName),
+    /// Capability op invocation like `AuditLog.record` or `@worker.AuditLog.record`
+    CapOp {
+        cap: QualifiedName,
+        op: String,
+        span: Span,
+    },
+    RecordLit {
+        name: QualifiedName,
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    FieldAccess {
+        target: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+    Tuple(Vec<Expr>, Span),
+    List(Vec<Expr>, Span),
+    Block(Vec<Stmt>, Span),
+    Lambda {
+        params: Vec<Param>,
+        body: Box<Expr>,
+        span: Span,
+    },
+    App {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    Unary {
+        op: UnOp,
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        span: Span,
+    },
+    If {
+        cond: Box<Expr>,
+        then_branch: Box<Expr>,
+        else_branch: Box<Expr>,
+        span: Span,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+    Raise {
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Catch {
+        expr: Box<Expr>,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
+    Provide {
+        layer: Box<Expr>,
+        body: Box<Expr>,
+        span: Span,
+    },
+    ProvideMerge {
+        base: Box<Expr>,
+        other: Box<Expr>,
+        span: Span,
+    },
+}
+
+impl Expr {
+    pub fn span(&self) -> Span {
+        match self {
+            Expr::Int(_, s)
+            | Expr::Bool(_, s)
+            | Expr::String(_, s)
+            | Expr::Unit(s)
+            | Expr::CapOp { span: s, .. }
+            | Expr::RecordLit { span: s, .. }
+            | Expr::FieldAccess { span: s, .. }
+            | Expr::Tuple(_, s)
+            | Expr::List(_, s)
+            | Expr::Block(_, s)
+            | Expr::Lambda { span: s, .. }
+            | Expr::App { span: s, .. }
+            | Expr::Unary { span: s, .. }
+            | Expr::Binary { span: s, .. }
+            | Expr::If { span: s, .. }
+            | Expr::Match { span: s, .. }
+            | Expr::Raise { span: s, .. }
+            | Expr::Catch { span: s, .. }
+            | Expr::Provide { span: s, .. }
+            | Expr::ProvideMerge { span: s, .. } => *s,
+            Expr::Var(q) => q.span,
+        }
+    }
+}
