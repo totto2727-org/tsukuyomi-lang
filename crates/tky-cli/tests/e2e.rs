@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use tky_cli::{cmd_build, cmd_check, cmd_test};
+use tky_cli::{cmd_build, cmd_build_wasm, cmd_check, cmd_run_wasm, cmd_test, find_node_bin};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -84,5 +84,43 @@ fn e2e_blackbox_test_rejects_opaque_pub_field_access() {
         err.contains("opaque `pub` record"),
         "expected opaque pub record error, got: {}",
         err
+    );
+}
+
+#[test]
+fn e2e_wasm_jspi_demo_all_five_behaviors() {
+    let demo_dir = repo_root().join("examples/wasm_jspi_demo");
+
+    cmd_check(&demo_dir).expect("tky check examples/wasm_jspi_demo should succeed");
+
+    let built = cmd_build_wasm(&demo_dir).expect("tky build --target wasm should succeed");
+    assert!(built.wasm_path.is_file(), "wasm file must exist");
+    assert!(built.mjs_path.is_file(), "mjs wrapper must exist");
+    assert!(built.dts_path.is_file(), "d.ts declaration must exist");
+    assert!(built.wasm_size_bytes > 0, "wasm binary must be non-empty");
+
+    // 1. Execute via `tky run --target wasm`
+    let code = cmd_run_wasm(&demo_dir, &[]).expect("tky run --target wasm should succeed");
+    assert_eq!(code, 0, "wasm_jspi_demo main must exit 0 with 0 leaks");
+
+    // 2. Execute standalone JS/TS consumer verification script on Node v26 JSPI
+    let node = find_node_bin();
+    let script = demo_dir.join("verify_js_consumer.mjs");
+    let out = Command::new(&node)
+        .arg(&script)
+        .output()
+        .expect("run verify_js_consumer.mjs via node");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "verify_js_consumer.mjs failed:\nstdout={}\nstderr={}",
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("[JS-CONSUMER OK]") && stdout.contains("liveAllocations=0n"),
+        "unexpected verify_js_consumer.mjs output: {}",
+        stdout
     );
 }

@@ -1,9 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tky_codegen_c::{emit_and_compile, BuildOutput};
+use tky_codegen_wasm::{emit_wasm, WasmBuildOutput};
 use tky_mir::{lower_workspace, sanitize_ident, LowerMode};
 use tky_pkg::discover_workspace;
 use tky_types::{check_workspace, CheckMode};
+
+pub fn find_node_bin() -> PathBuf {
+    if let Ok(env_node) = std::env::var("TKY_NODE") {
+        let p = PathBuf::from(env_node);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let preferred = PathBuf::from("/Users/totto2727/.local/share/vite-plus/bin/node");
+    if preferred.is_file() {
+        return preferred;
+    }
+    PathBuf::from("node")
+}
 
 pub fn cmd_check(dir: &Path) -> Result<(), String> {
     let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
@@ -20,12 +35,31 @@ pub fn cmd_build(dir: &Path) -> Result<BuildOutput, String> {
     emit_and_compile(&mir, &build_dir, &bin_name)
 }
 
+pub fn cmd_build_wasm(dir: &Path) -> Result<WasmBuildOutput, String> {
+    let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
+    let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
+    let mir = lower_workspace(&checked, LowerMode::Main)?;
+    let build_dir = dir.join("_build");
+    emit_wasm(&mir, Some(&checked), &build_dir)
+}
+
 pub fn cmd_run(dir: &Path, args: &[String]) -> Result<i32, String> {
     let out = cmd_build(dir)?;
     let status = Command::new(&out.binary_path)
         .args(args)
         .status()
         .map_err(|e| format!("failed to run {}: {}", out.binary_path.display(), e))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn cmd_run_wasm(dir: &Path, args: &[String]) -> Result<i32, String> {
+    let out = cmd_build_wasm(dir)?;
+    let node = find_node_bin();
+    let status = Command::new(&node)
+        .arg(&out.mjs_path)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to run {} {}: {}", node.display(), out.mjs_path.display(), e))?;
     Ok(status.code().unwrap_or(1))
 }
 
