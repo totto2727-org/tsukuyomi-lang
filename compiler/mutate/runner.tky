@@ -1,0 +1,273 @@
+-- Mutation testing runner with isolated temp workspace copy, timeout guard, and report builder
+
+pub(all) type MutantStatus =
+  | Killed String
+  | Survived
+  | TimedOut
+
+pub(all) record MutantOutcome {
+  mutant : Mutant,
+  status : MutantStatus,
+  durationMs : Int
+}
+
+pub(all) record MutationConfig {
+  tkyBin : String,
+  targetDir : String,
+  tempRoot : String,
+  timeoutMs : Int,
+  maxMutants : Int,
+  failFast : Bool
+}
+
+pub(all) record MutationReport {
+  total : Int,
+  killed : Int,
+  survived : Int,
+  timedOut : Int,
+  scorePct : Int,
+  outcomes : Array MutantOutcome,
+  survivedDiffs : Array String
+}
+
+pub fn defaultMutationConfig : String -> MutationConfig
+pub fn defaultMutationConfig targetDir =
+  MutationConfig {
+    tkyBin = "./_build/bin/tky",
+    targetDir = targetDir,
+    tempRoot = "",
+    timeoutMs = 30000,
+    maxMutants = 200,
+    failFast = false
+  }
+
+fn summarizeOutcomes : Array MutantOutcome -> MutationReport
+fn summarizeOutcomes outcomes =
+  let n = @array.len outcomes
+  let killedRef = @ref.new 0
+  let survivedRef = @ref.new 0
+  let timedOutRef = @ref.new 0
+  let diffs = @mutableArray.new ()
+  let _ = mutRunLoop n (\st ->
+    let (i, _) = st
+    let o = @array.get outcomes i
+    let _ =
+      match o.status with
+        | Killed _ -> @ref.inc killedRef
+        | Survived ->
+          let _ = @mutableArray.push diffs (formatMutantDiff o.mutant)
+          @ref.inc survivedRef
+        | TimedOut -> @ref.inc timedOutRef
+    (true, (i + 1, ()))
+  ) (0, ())
+  let killed = @ref.get killedRef
+  let survived = @ref.get survivedRef
+  let timedOut = @ref.get timedOutRef
+  let score = if n == 0 then 100 else ((killed + timedOut) * 100) / n
+  MutationReport {
+    total = n,
+    killed = killed,
+    survived = survived,
+    timedOut = timedOut,
+    scorePct = score,
+    outcomes = outcomes,
+    survivedDiffs = @mutableArray.toArray diffs
+  }
+
+pub fn runMutationSuiteWithRunner : String -> String -> Array Mutant -> (String -> Mutant -> MutantStatus) -> MutationReport
+pub fn runMutationSuiteWithRunner _filePath src mutants runner =
+  let n = @array.len mutants
+  let outcomes = @mutableArray.new ()
+  let _ = mutRunLoop n (\st ->
+    let (i, _) = st
+    let m = @array.get mutants i
+    let mutated = applyMutant src m
+    let status = runner mutated m
+    let _ = @mutableArray.push outcomes (MutantOutcome {
+      mutant = m,
+      status = status,
+      durationMs = 0
+    })
+    (true, (i + 1, ()))
+  ) (0, ())
+  summarizeOutcomes (@mutableArray.toArray outcomes)
+
+fn shouldSkipCopyDir : String -> Bool
+fn shouldSkipCopyDir name =
+  name == "_build"
+    || name == "target"
+    || name == ".git"
+    || name == "node_modules"
+
+fn copyWorkspaceTree : String -> String -> Unit ! [IoError] with { Fs }
+fn copyWorkspaceTree srcDir dstDir =
+  let _ = @fs.mkdirAll dstDir
+  let entries = @fs.listDir srcDir
+  let n = @list.len entries
+  let copyErr = @ref.new 0
+  let errBox = @mutableArray.new ()
+  let _ = mutRunLoop n (\st ->
+    let (i, _) = st
+    let name = @list.get entries i
+    let srcPath = srcDir ++ "/" ++ name
+    let dstPath = dstDir ++ "/" ++ name
+    let _ =
+      (
+        if @fs.isDir srcPath then
+          if not (shouldSkipCopyDir name) then
+            copyWorkspaceTree srcPath dstPath
+          else
+            ()
+        else
+          let content = @fs.readFile srcPath
+          @fs.writeFile dstPath content
+      )
+        |> catch
+          | IoError { message } ->
+            let _ = @ref.set copyErr 1
+            @mutableArray.push errBox message
+    if @ref.get copyErr != 0 then (false, (i + 1, ())) else (true, (i + 1, ()))
+  ) (0, ())
+  if @ref.get copyErr != 0 then
+    raise (IoError { message = @mutableArray.get errBox 0 })
+  else
+    ()
+
+fn runTkyTestWithTimeout : MutationConfig -> String -> MutantStatus ! [IoError] with { Fs, Proc, Clock }
+fn runTkyTestWithTimeout cfg tempDir =
+  let t0 = @clock.nowMs ()
+  let timeoutSecs = if cfg.timeoutMs > 0 then (cfg.timeoutMs + 999) / 1000 else 0
+  let (rc, out, err) =
+    if timeoutSecs > 0 && @fs.exists "/usr/bin/perl" then
+      @proc.capture "/usr/bin/perl" [
+        "-e",
+        "alarm shift; exec @ARGV",
+        @int.toString timeoutSecs,
+        cfg.tkyBin,
+        "test",
+        tempDir
+      ]
+    else
+      @proc.capture cfg.tkyBin ["test", tempDir]
+  let elapsed = @clock.nowMs () - t0
+  if rc == 142 || (cfg.timeoutMs > 0 && elapsed > cfg.timeoutMs && rc != 0) then
+    TimedOut
+  else if rc == 0 then
+    Survived
+  else
+    let detail = @str.trim (if @str.len err > 0 then err else out)
+    Killed (if @str.len detail > 0 then detail else "exit " ++ @int.toString rc)
+
+fn cleanupTempDir : String -> Unit with { Proc }
+fn cleanupTempDir tempDir =
+  (
+    let _ = @proc.run "/bin/rm" ["-rf", tempDir]
+    ()
+  )
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn runMutantsInTemp :
+  MutationConfig -> String -> Array String ->
+  @option.Option (String -> Mutant -> MutantStatus ! [IoError] with { Fs, Proc, Clock }) ->
+  MutationReport ! [IoError] with { Fs, Proc, Clock }
+fn runMutantsInTemp cfg tempDir relFiles customRunner =
+  let outcomes = @mutableArray.new ()
+  let limit = if cfg.maxMutants <= 0 then 200 else cfg.maxMutants
+  let stopRef = @ref.new 0
+  let totalRanRef = @ref.new 0
+  let fnCount = @array.len relFiles
+  let (_, errOpt) = mutRunLoop fnCount (\fs ->
+    let (fi, curErr) = fs
+    if @ref.get stopRef != 0 then
+      (false, (fi, curErr))
+    else
+      let rel = @array.get relFiles fi
+      let tempPath = tempDir ++ "/" ++ rel
+      let fileOutcome =
+        (
+          let origSrc = @fs.readFile tempPath
+          let mutants = generateMutants rel origSrc
+          let mn = @array.len mutants
+          let _ = mutRunLoop mn (\ms ->
+            let (mi, _) = ms
+            if @ref.get stopRef != 0 || @ref.get totalRanRef >= limit then
+              (false, (mi, ()))
+            else
+              let m = @array.get mutants mi
+              let mutated = applyMutant origSrc m
+              let _ = @fs.writeFile tempPath mutated
+              let t0 = @clock.nowMs ()
+              let status =
+                match customRunner with
+                  | @option.Some fnRun -> fnRun tempDir m
+                  | @option.None -> runTkyTestWithTimeout cfg tempDir
+              let dur = @clock.nowMs () - t0
+              let _ = @fs.writeFile tempPath origSrc
+              let _ = @mutableArray.push outcomes (MutantOutcome {
+                mutant = m,
+                status = status,
+                durationMs = if dur < 0 then 0 else dur
+              })
+              let _ = @ref.inc totalRanRef
+              let _ =
+                match status with
+                  | Survived -> if cfg.failFast then @ref.set stopRef 1 else ()
+                  | _ -> ()
+              (true, (mi + 1, ()))
+          ) (0, ())
+          ""
+        )
+          |> catch
+            | IoError { message } -> message
+      if @str.len fileOutcome > 0 then
+        (false, (fi + 1, @option.Some fileOutcome))
+      else
+        (true, (fi + 1, curErr))
+  ) (0, @option.None)
+  match errOpt with
+    | @option.Some msg -> raise (IoError { message = msg })
+    | @option.None -> summarizeOutcomes (@mutableArray.toArray outcomes)
+
+pub fn runMutationSuiteOnWorkspace :
+  MutationConfig -> Array String ->
+  @option.Option (String -> Mutant -> MutantStatus ! [IoError] with { Fs, Proc, Clock }) ->
+  MutationReport ! [IoError] with { Fs, Proc, Clock, Env }
+pub fn runMutationSuiteOnWorkspace cfg relFiles customRunner =
+  let root =
+    if @str.len cfg.tempRoot > 0 then
+      cfg.tempRoot
+    else
+      @env.getOr "TMPDIR" "/tmp"
+  let tempDir = root ++ "/tky_mutate_" ++ @int.toString (@clock.nowMs ())
+  let _ = copyWorkspaceTree cfg.targetDir tempDir
+  let res =
+    (@result.Ok (runMutantsInTemp cfg tempDir relFiles customRunner))
+      |> catch
+        | IoError { message } -> @result.Err message
+  let _ = cleanupTempDir tempDir
+  match res with
+    | @result.Ok report -> report
+    | @result.Err msg -> raise (IoError { message = msg })
+
+pub fn runMutationSuite : MutationConfig -> Array String -> MutationReport ! [IoError] with { Fs, Proc, Clock, Env }
+pub fn runMutationSuite cfg relFiles =
+  runMutationSuiteOnWorkspace cfg relFiles @option.None
+
+pub fn formatMutationReport : MutationReport -> String
+pub fn formatMutationReport report =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (
+    "Mutation score: " ++ @int.toString report.scorePct ++ "% ("
+      ++ @int.toString report.killed ++ " killed, "
+      ++ @int.toString report.survived ++ " survived, "
+      ++ @int.toString report.timedOut ++ " timed out, "
+      ++ @int.toString report.total ++ " total)\n"
+  )
+  let dn = @array.len report.survivedDiffs
+  let _ = mutRunLoop dn (\st ->
+    let (i, _) = st
+    let _ = @mutableBuffer.pushStr buf ("  SURVIVED " ++ @array.get report.survivedDiffs i ++ "\n")
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableBuffer.toString buf

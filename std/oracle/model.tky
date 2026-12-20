@@ -1,0 +1,621 @@
+-- Stateful Model-Based Testing (TanStack Oracles parity) and FSL conformance runtime
+
+pub error OracleError {
+  message : String
+}
+
+pub(all) record StateMachine model sut cmd res {
+  initialModel : Unit -> model,
+  initialSut : Unit -> sut,
+  genCmd : model -> @pbt.PrngState -> (cmd, @pbt.PrngState),
+  precondition : model -> cmd -> Bool,
+  stepModel : model -> cmd -> (model, res),
+  runSut : sut -> cmd -> (sut, res),
+  postcondition : model -> cmd -> res -> res -> Bool,
+  invariant : model -> sut -> Bool,
+  formatCmd : cmd -> String
+}
+
+pub(all) record ModelConfig {
+  seed : Int,
+  runs : Int,
+  maxSteps : Int,
+  maxShrinks : Int,
+  bfsMaxDepth : Int,
+  bfsMaxStates : Int
+}
+
+pub fn defaultModelConfig : Unit -> ModelConfig
+pub fn defaultModelConfig () =
+  ModelConfig {
+    seed = 2026,
+    runs = 50,
+    maxSteps = 25,
+    maxShrinks = 200,
+    bfsMaxDepth = 5,
+    bfsMaxStates = 500
+  }
+
+pub(all) record OracleReplayInfo {
+  seed : Int,
+  runIndex : Int,
+  keptIndices : Array Int
+}
+
+pub(all) record TraceFailure cmd {
+  seed : Int,
+  runIndex : Int,
+  mode : String,
+  originalTrace : Array cmd,
+  shrunkTrace : Array cmd,
+  shrunkCmdStrings : Array String,
+  failingStep : Int,
+  reason : String,
+  replayToken : String
+}
+
+pub(all) type ModelResult cmd =
+  | ModelPassed Int Int
+  | ModelFailed (TraceFailure cmd)
+
+-- ---- Token Codec (tky-oracle:v1:<seed>:<runIndex>:<keptIndices>) ----
+
+fn isAsciiDigit : Int -> Bool
+fn isAsciiDigit b = b >= 48 && b <= 57
+
+fn parseSignedStrict : String -> @result.Result Int String
+fn parseSignedStrict raw =
+  let n = @str.len raw
+  if n == 0 then
+    @result.Err "empty integer"
+  else
+    let neg = @str.byteAt raw 0 == 45
+    let start = if neg then 1 else 0
+    if start >= n then
+      @result.Err ("invalid integer `" ++ raw ++ "`")
+    else
+      let (_, ok) = @pbt.runLoop (n - start) (\st ->
+        let (i, acc) = st
+        if isAsciiDigit (@str.byteAt raw i) then
+          (true, (i + 1, acc))
+        else
+          (false, (i + 1, false))
+      ) (start, true)
+      if not ok then
+        @result.Err ("invalid integer `" ++ raw ++ "`")
+      else
+        let mag = @str.parseInt (if neg then @str.slice raw 1 n else raw)
+        if neg then @result.Ok (0 - mag) else @result.Ok mag
+
+fn parseNonNegStrict : String -> @result.Result Int String
+fn parseNonNegStrict raw =
+  let n = @str.len raw
+  if n == 0 then
+    @result.Err "empty integer"
+  else
+    let (_, ok) = @pbt.runLoop n (\st ->
+      let (i, acc) = st
+      if isAsciiDigit (@str.byteAt raw i) then
+        (true, (i + 1, acc))
+      else
+        (false, (i + 1, false))
+    ) (0, true)
+    if not ok then
+      @result.Err ("invalid non-negative integer `" ++ raw ++ "`")
+    else
+      @result.Ok (@str.parseInt raw)
+
+fn joinIntsCsv : Array Int -> String
+fn joinIntsCsv arr =
+  let buf = @mutableBuffer.new ()
+  let n = @array.len arr
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf (@int.toString (@array.get arr i))
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableBuffer.toString buf
+
+fn parseIntsCsv : String -> @result.Result (Array Int) String
+fn parseIntsCsv raw =
+  if @str.len raw == 0 then
+    @result.Ok (@array.empty ())
+  else
+    let parts = @str.split raw ","
+    let n = @list.len parts
+    let out = @mutableArray.new ()
+    let (_, errMsg) = @pbt.runLoop n (\st ->
+      let (i, _) = st
+      match parseNonNegStrict (@list.get parts i) with
+        | @result.Ok v ->
+          let _ = @mutableArray.push out v
+          (true, (i + 1, ""))
+        | @result.Err msg ->
+          (false, (i + 1, msg))
+    ) (0, "")
+    if @str.len errMsg > 0 then
+      @result.Err errMsg
+    else
+      @result.Ok (@mutableArray.toArray out)
+
+pub fn encodeOracleToken : Int -> Int -> Array Int -> String
+pub fn encodeOracleToken seed runIndex keptIndices =
+  "tky-oracle:v1:" ++ @int.toString seed ++ ":" ++ @int.toString runIndex ++ ":" ++ joinIntsCsv keptIndices
+
+pub fn decodeOracleToken : String -> @result.Result OracleReplayInfo String
+pub fn decodeOracleToken token =
+  let parts = @str.split token ":"
+  if @list.len parts != 5 then
+    @result.Err "expected replay token format tky-oracle:v1:<seed>:<runIndex>:<keptIndices>"
+  else if @list.get parts 0 != "tky-oracle" || @list.get parts 1 != "v1" then
+    @result.Err "unsupported oracle token header; expected tky-oracle:v1"
+  else
+    match parseSignedStrict (@list.get parts 2) with
+      | @result.Err msg -> @result.Err ("invalid seed: " ++ msg)
+      | @result.Ok seedVal ->
+        match parseNonNegStrict (@list.get parts 3) with
+          | @result.Err msg -> @result.Err ("invalid run index: " ++ msg)
+          | @result.Ok runIdx ->
+            match parseIntsCsv (@list.get parts 4) with
+              | @result.Err msg -> @result.Err ("invalid kept indices: " ++ msg)
+              | @result.Ok kept ->
+                @result.Ok (OracleReplayInfo {
+                  seed = seedVal,
+                  runIndex = runIdx,
+                  keptIndices = kept
+                })
+
+-- ---- Trace Execution & Shrinking ----
+
+fn execTrace : StateMachine model sut cmd res -> Array cmd -> (Bool, Int, String)
+fn execTrace sm trace =
+  let initM = sm.initialModel
+  let initS = sm.initialSut
+  let preFn = sm.precondition
+  let stepMFn = sm.stepModel
+  let runSFn = sm.runSut
+  let postFn = sm.postcondition
+  let invFn = sm.invariant
+  let fmtFn = sm.formatCmd
+  let m0 = initM ()
+  let s0 = initS ()
+  if not (invFn m0 s0) then
+    (false, 0, "invariant failed on initial state")
+  else
+    let n = @array.len trace
+    let (_, _, _, ok, failIdx, failReason) = @pbt.runLoop n (\st ->
+      let (i, curM, curS, curOk, curIdx, curReason) = st
+      let c = @array.get trace i
+      if not (preFn curM c) then
+        (false, (i + 1, curM, curS, false, i, "precondition violated for " ++ fmtFn c))
+      else
+        let (nextM, modelRes) = stepMFn curM c
+        let (nextS, sutRes) = runSFn curS c
+        if not (postFn curM c modelRes sutRes) then
+          (false, (i + 1, nextM, nextS, false, i, "postcondition failed on step " ++ @int.toString i ++ " (" ++ fmtFn c ++ ")"))
+        else if not (invFn nextM nextS) then
+          (false, (i + 1, nextM, nextS, false, i, "invariant failed after step " ++ @int.toString i ++ " (" ++ fmtFn c ++ ")"))
+        else
+          (true, (i + 1, nextM, nextS, curOk, curIdx, curReason))
+    ) (0, m0, s0, true, -1, "")
+    (ok, failIdx, failReason)
+
+fn tracePreconditionsHold : StateMachine model sut cmd res -> Array cmd -> Bool
+fn tracePreconditionsHold sm trace =
+  let initM = sm.initialModel
+  let preFn = sm.precondition
+  let stepMFn = sm.stepModel
+  let n = @array.len trace
+  let (_, _, ok) = @pbt.runLoop n (\st ->
+    let (i, curM, curOk) = st
+    let c = @array.get trace i
+    if not (preFn curM c) then
+      (false, (i + 1, curM, false))
+    else
+      let (nextM, _) = stepMFn curM c
+      (true, (i + 1, nextM, curOk))
+  ) (0, initM (), true)
+  ok
+
+fn cmdsOfIndexed : Array (Int, cmd) -> Array cmd
+fn cmdsOfIndexed items =
+  let n = @array.len items
+  let out = @mutableArray.new ()
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let (_, c) = @array.get items i
+    let _ = @mutableArray.push out c
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn indicesOfIndexed : Array (Int, cmd) -> Array Int
+fn indicesOfIndexed items =
+  let n = @array.len items
+  let out = @mutableArray.new ()
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let (idx, _) = @array.get items i
+    let _ = @mutableArray.push out idx
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn formatCmds : (cmd -> String) -> Array cmd -> Array String
+fn formatCmds fmtFn cmds =
+  let n = @array.len cmds
+  let out = @mutableArray.new ()
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let _ = @mutableArray.push out (fmtFn (@array.get cmds i))
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn removeIndexedSlice : Array (Int, cmd) -> Int -> Int -> Array (Int, cmd)
+fn removeIndexedSlice items startIdx len =
+  let n = @array.len items
+  @array.concat (@array.slice items 0 startIdx) (@array.slice items (startIdx + len) n)
+
+fn candidateStillFails : StateMachine model sut cmd res -> Array (Int, cmd) -> @option.Option (Int, String)
+fn candidateStillFails sm cand =
+  let cmds = cmdsOfIndexed cand
+  if not (tracePreconditionsHold sm cmds) then
+    @option.None
+  else
+    let (ok, failIdx, reason) = execTrace sm cmds
+    if ok then
+      @option.None
+    else
+      @option.Some (failIdx, reason)
+
+fn shrinkIndexedTrace : StateMachine model sut cmd res -> Array cmd -> Int -> Int -> String -> Int -> (Array (Int, cmd), Int, String)
+fn shrinkIndexedTrace sm origTrace initFailIdx maxShrinks initReason _unused =
+  let n0 = @array.len origTrace
+  let indexed0 = @mutableArray.new ()
+  let _ = @pbt.runLoop n0 (\st ->
+    let (i, _) = st
+    let _ = @mutableArray.push indexed0 (i, @array.get origTrace i)
+    (true, (i + 1, ()))
+  ) (0, ())
+  let startItems = @mutableArray.toArray indexed0
+  -- Phase 1: truncate strictly past failing step.
+  let baseItems =
+    if initFailIdx >= 0 && initFailIdx + 1 < n0 then
+      let prefix = @array.slice startItems 0 (initFailIdx + 1)
+      match candidateStillFails sm prefix with
+        | @option.Some _ -> prefix
+        | @option.None -> startItems
+    else
+      startItems
+  -- Phase 2: chunk removal then single-command deletion to fixed point.
+  let (finalItems, finalFailIdx, finalReason, _) = @pbt.runLoop maxShrinks (\st ->
+    let (curItems, curFailIdx, curReason, steps) = st
+    let curLen = @array.len curItems
+    if curLen <= 1 then
+      (false, (curItems, curFailIdx, curReason, steps))
+    else
+      let (_, foundOpt) = @pbt.runLoop 16 (\cs ->
+        let (chunk, curOpt) = cs
+        if chunk <= 0 then
+          (false, (0, curOpt))
+        else
+          let (_, innerFound) = @pbt.runLoop curLen (\ps ->
+            let (pos, pOpt) = ps
+            if pos + chunk > curLen then
+              (false, (pos, pOpt))
+            else
+              let cand = removeIndexedSlice curItems pos chunk
+              match candidateStillFails sm cand with
+                | @option.Some pair ->
+                  let (fi, rs) = pair
+                  (false, (pos + 1, @option.Some (cand, fi, rs)))
+                | @option.None ->
+                  (true, (pos + 1, pOpt))
+          ) (0, @option.None)
+          match innerFound with
+            | @option.Some hit -> (false, (chunk, @option.Some hit))
+            | @option.None ->
+              if chunk == 1 then (false, (0, curOpt)) else (true, (chunk / 2, curOpt))
+      ) (curLen / 2, @option.None)
+      match foundOpt with
+        | @option.Some triple ->
+          let (nextItems, nextFi, nextRs) = triple
+          (true, (nextItems, nextFi, nextRs, steps + 1))
+        | @option.None ->
+          (false, (curItems, curFailIdx, curReason, steps))
+  ) (baseItems, initFailIdx, initReason, 0)
+  (finalItems, finalFailIdx, finalReason)
+
+fn generateTraceForRun : StateMachine model sut cmd res -> Int -> Int -> Int -> Array cmd
+fn generateTraceForRun sm baseSeed runIdx maxSteps =
+  let initM = sm.initialModel
+  let genFn = sm.genCmd
+  let preFn = sm.precondition
+  let stepMFn = sm.stepModel
+  let prng0 = @pbt.iterSeed baseSeed runIdx
+  let traceBuf = @mutableArray.new ()
+  let _ = @pbt.runLoop maxSteps (\st ->
+    let (_, curM, curPrng) = st
+    let (_, pickedOpt, nextPrng) = @pbt.runLoop 32 (\tr ->
+      let (attempt, found, p) = tr
+      let (cand, p1) = genFn curM p
+      if preFn curM cand then
+        (false, (attempt + 1, @option.Some cand, p1))
+      else
+        (true, (attempt + 1, found, p1))
+    ) (0, @option.None, curPrng)
+    match pickedOpt with
+      | @option.None -> (false, (0, curM, nextPrng))
+      | @option.Some cmd ->
+        let _ = @mutableArray.push traceBuf cmd
+        let (nextM, _) = stepMFn curM cmd
+        (true, (0, nextM, nextPrng))
+  ) (0, initM (), prng0)
+  @mutableArray.toArray traceBuf
+
+pub fn runRandomModel : ModelConfig -> StateMachine model sut cmd res -> ModelResult cmd
+pub fn runRandomModel cfg sm =
+  let runs = if cfg.runs <= 0 then 1 else cfg.runs
+  let maxSteps = if cfg.maxSteps <= 0 then 1 else cfg.maxSteps
+  let fmtFn = sm.formatCmd
+  let (_, failOpt) = @pbt.runLoop runs (\st ->
+    let (rIdx, curFail) = st
+    let trace = generateTraceForRun sm cfg.seed rIdx maxSteps
+    let (ok, failIdx, reason) = execTrace sm trace
+    if ok then
+      (true, (rIdx + 1, curFail))
+    else
+      let (shrunkIndexed, sFailIdx, sReason) = shrinkIndexedTrace sm trace failIdx cfg.maxShrinks reason 0
+      let shrunkCmds = cmdsOfIndexed shrunkIndexed
+      let keptIdx = indicesOfIndexed shrunkIndexed
+      let tok = encodeOracleToken cfg.seed rIdx keptIdx
+      let failure = TraceFailure {
+        seed = cfg.seed,
+        runIndex = rIdx,
+        mode = "random",
+        originalTrace = trace,
+        shrunkTrace = shrunkCmds,
+        shrunkCmdStrings = formatCmds fmtFn shrunkCmds,
+        failingStep = sFailIdx,
+        reason = sReason,
+        replayToken = tok
+      }
+      (false, (rIdx + 1, @option.Some failure))
+  ) (0, @option.None)
+  match failOpt with
+    | @option.None -> ModelPassed runs maxSteps
+    | @option.Some failure -> ModelFailed failure
+
+-- Bounded BFS exploration over distinct model states up to bfsMaxDepth and bfsMaxStates.
+pub fn runBfsModel : ModelConfig -> StateMachine model sut cmd res -> (model -> Array cmd) -> (model -> String) -> ModelResult cmd
+pub fn runBfsModel cfg sm enumerateCmds stateKey =
+  let initM = sm.initialModel
+  let initS = sm.initialSut
+  let preFn = sm.precondition
+  let stepMFn = sm.stepModel
+  let fmtFn = sm.formatCmd
+  let m0 = initM ()
+  let s0 = initS ()
+  let maxStates = if cfg.bfsMaxStates <= 0 then 1 else cfg.bfsMaxStates
+  let maxDepth = if cfg.bfsMaxDepth < 0 then 0 else cfg.bfsMaxDepth
+  let queue = @mutableArray.new ()
+  let visited = @mutableSet.new ()
+  let _ = @mutableSet.add visited (stateKey m0)
+  let _ = @mutableArray.push queue (m0, @array.empty ())
+  let invFn = sm.invariant
+  if not (invFn m0 s0) then
+    let tok = encodeOracleToken cfg.seed 0 (@array.empty ())
+    ModelFailed (TraceFailure {
+      seed = cfg.seed,
+      runIndex = 0,
+      mode = "bfs",
+      originalTrace = @array.empty (),
+      shrunkTrace = @array.empty (),
+      shrunkCmdStrings = @array.empty (),
+      failingStep = 0,
+      reason = "invariant failed on initial state",
+      replayToken = tok
+    })
+  else
+    let (_, explored, failOpt) = @pbt.runLoop maxStates (\st ->
+      let (headIdx, count, curFail) = st
+      if headIdx >= @mutableArray.len queue then
+        (false, (headIdx, count, curFail))
+      else
+        let (curM, trace) = @mutableArray.get queue headIdx
+        if @array.len trace >= maxDepth then
+          (true, (headIdx + 1, count, curFail))
+        else
+          let cmds = enumerateCmds curM
+          let cn = @array.len cmds
+          let (_, innerFail) = @pbt.runLoop cn (\cs ->
+            let (ci, fAcc) = cs
+            let c = @array.get cmds ci
+            if not (preFn curM c) then
+              (true, (ci + 1, fAcc))
+            else
+              let nextTrace = @array.push trace c
+              let (ok, failIdx, reason) = execTrace sm nextTrace
+              if not ok then
+                let (shrunkIndexed, sFailIdx, sReason) = shrinkIndexedTrace sm nextTrace failIdx cfg.maxShrinks reason 0
+                let shrunkCmds = cmdsOfIndexed shrunkIndexed
+                let keptIdx = indicesOfIndexed shrunkIndexed
+                let tok = encodeOracleToken cfg.seed 0 keptIdx
+                let failure = TraceFailure {
+                  seed = cfg.seed,
+                  runIndex = 0,
+                  mode = "bfs",
+                  originalTrace = nextTrace,
+                  shrunkTrace = shrunkCmds,
+                  shrunkCmdStrings = formatCmds fmtFn shrunkCmds,
+                  failingStep = sFailIdx,
+                  reason = sReason,
+                  replayToken = tok
+                }
+                (false, (ci + 1, @option.Some failure))
+              else
+                let (nextM, _) = stepMFn curM c
+                let k = stateKey nextM
+                let _ =
+                  if not (@mutableSet.has visited k) && @mutableArray.len queue < maxStates then (
+                    let _ = @mutableSet.add visited k
+                    @mutableArray.push queue (nextM, nextTrace)
+                  ) else
+                    ()
+                (true, (ci + 1, fAcc))
+          ) (0, @option.None)
+          match innerFail with
+            | @option.Some hit -> (false, (headIdx + 1, count + 1, @option.Some hit))
+            | @option.None -> (true, (headIdx + 1, count + 1, curFail))
+    ) (0, 0, @option.None)
+    match failOpt with
+      | @option.None -> ModelPassed explored maxDepth
+      | @option.Some failure -> ModelFailed failure
+
+pub fn replayModel : String -> StateMachine model sut cmd res -> @result.Result (ModelResult cmd) String
+pub fn replayModel token sm =
+  match decodeOracleToken token with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok info ->
+      let maxIdx =
+        let n = @array.len info.keptIndices
+        let (_, mx) = @pbt.runLoop n (\st ->
+          let (i, cur) = st
+          let v = @array.get info.keptIndices i
+          (true, (i + 1, if v > cur then v else cur))
+        ) (0, 0)
+        mx
+      let fullTrace = generateTraceForRun sm info.seed info.runIndex (maxIdx + 1)
+      let selected = @mutableArray.new ()
+      let kn = @array.len info.keptIndices
+      let (_, boundsErr) = @pbt.runLoop kn (\st ->
+        let (i, _) = st
+        let idx = @array.get info.keptIndices i
+        if idx < 0 || idx >= @array.len fullTrace then
+          (false, (i + 1, "kept index out of bounds during oracle replay"))
+        else
+          let _ = @mutableArray.push selected (@array.get fullTrace idx)
+          (true, (i + 1, ""))
+      ) (0, "")
+      if @str.len boundsErr > 0 then
+        @result.Err boundsErr
+      else
+        let trace = @mutableArray.toArray selected
+        let (ok, failIdx, reason) = execTrace sm trace
+        if ok then
+          @result.Ok (ModelPassed 1 (@array.len trace))
+        else
+          let fmtFn = sm.formatCmd
+          @result.Ok (ModelFailed (TraceFailure {
+            seed = info.seed,
+            runIndex = info.runIndex,
+            mode = "replay",
+            originalTrace = fullTrace,
+            shrunkTrace = trace,
+            shrunkCmdStrings = formatCmds fmtFn trace,
+            failingStep = failIdx,
+            reason = reason,
+            replayToken = token
+          }))
+
+-- ---- FSL Conformance Runtime Helpers ----
+
+pub(all) record StepOutcome {
+  ok : Bool,
+  rejectedBy : @option.Option String
+}
+
+pub(all) record ConformanceAdapter {
+  reset : Unit -> Unit,
+  step : String -> Map String @json.JsonValue -> StepOutcome,
+  observe : Unit -> Map String @json.JsonValue
+}
+
+pub(all) type ConformanceStatus =
+  | ConfPassed
+  | ConfSkipped String
+  | ConfFailed String
+
+pub fn stepOk : Unit -> StepOutcome
+pub fn stepOk () =
+  StepOutcome { ok = true, rejectedBy = @option.None }
+
+pub fn stepRejected : String -> StepOutcome
+pub fn stepRejected reason =
+  StepOutcome { ok = false, rejectedBy = @option.Some reason }
+
+fn assertPartialJsonAt : String -> @json.JsonValue -> @json.JsonValue -> @result.Result Unit String
+fn assertPartialJsonAt path observed expected =
+  match expected with
+    | @json.JObject expMap ->
+      match observed with
+        | @json.JObject obsMap ->
+          let ks = @map.keys expMap
+          let n = @list.len ks
+          let (_, errMsg) = @pbt.runLoop n (\st ->
+            let (i, _) = st
+            let k = @list.get ks i
+            if not (@map.has obsMap k) then
+              (false, (i + 1, "missing field `" ++ path ++ "." ++ k ++ "`"))
+            else
+              let ov = @map.getOr obsMap k @json.JNull
+              let ev = @map.getOr expMap k @json.JNull
+              match assertPartialJsonAt (path ++ "." ++ k) ov ev with
+                | @result.Ok _ -> (true, (i + 1, ""))
+                | @result.Err msg -> (false, (i + 1, msg))
+          ) (0, "")
+          if @str.len errMsg > 0 then @result.Err errMsg else @result.Ok ()
+        | _ -> @result.Err ("expected object at `" ++ path ++ "`")
+    | _ ->
+      if observed == expected then
+        @result.Ok ()
+      else
+        @result.Err ("mismatch at `" ++ path ++ "`: got " ++ @json.stringify observed ++ ", expected " ++ @json.stringify expected)
+
+pub fn assertPartialJson : @json.JsonValue -> @json.JsonValue -> @result.Result Unit String
+pub fn assertPartialJson observed expected =
+  assertPartialJsonAt "$" observed expected
+
+pub fn assertPartialState : Map String @json.JsonValue -> Map String @json.JsonValue -> @result.Result Unit String
+pub fn assertPartialState observed expected =
+  assertPartialJsonAt "$" (@json.JObject observed) (@json.JObject expected)
+
+pub fn assertExactState : Map String @json.JsonValue -> Map String @json.JsonValue -> @result.Result Unit String
+pub fn assertExactState observed expected =
+  if observed == expected then
+    @result.Ok ()
+  else
+    @result.Err ("state mismatch: got " ++ @json.stringify (@json.JObject observed) ++ ", expected " ++ @json.stringify (@json.JObject expected))
+
+pub fn assertForbiddenRejection : StepOutcome -> @option.Option String -> @result.Result Unit String
+pub fn assertForbiddenRejection outcome expectedReason =
+  if outcome.ok then
+    @result.Err "expected forbidden step to be rejected, but it succeeded"
+  else
+    match expectedReason with
+      | @option.None -> @result.Ok ()
+      | @option.Some want ->
+        match outcome.rejectedBy with
+          | @option.None -> @result.Err ("expected rejection reason `" ++ want ++ "`, got none")
+          | @option.Some got ->
+            if got == want then
+              @result.Ok ()
+            else
+              @result.Err ("expected rejection reason `" ++ want ++ "`, got `" ++ got ++ "`")
+
+pub fn runWithAdapter : Bool -> @option.Option ConformanceAdapter -> String -> (ConformanceAdapter -> @result.Result Unit String) -> ConformanceStatus
+pub fn runWithAdapter allowUnwired adapterOpt testName body =
+  match adapterOpt with
+    | @option.None ->
+      if allowUnwired then
+        ConfSkipped ("adapter not wired: " ++ testName)
+      else
+        ConfFailed "adapter not wired: implement makeAdapter() to connect your implementation, or generate with --allow-unwired to skip instead"
+    | @option.Some adapter ->
+      let resetFn = adapter.reset
+      let _ = resetFn ()
+      match body adapter with
+        | @result.Ok _ -> ConfPassed
+        | @result.Err msg -> ConfFailed msg

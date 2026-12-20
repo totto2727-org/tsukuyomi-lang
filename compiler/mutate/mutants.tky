@@ -1,0 +1,465 @@
+-- Lexer-driven exact source-span mutation generator for Tsukuyomi (.tky)
+-- Preserves comments and string literals byte-for-byte (zero mutations inside strings/comments).
+
+pub(all) type MutationKind =
+  | MutArith
+  | MutRel
+  | MutLogic
+  | MutIntBoundary
+  | MutBranch
+  | MutGuard
+
+pub(all) record Mutant {
+  id : Int,
+  file : String,
+  line : Int,
+  col : Int,
+  startByte : Int,
+  endByte : Int,
+  kind : MutationKind,
+  original : String,
+  replacement : String,
+  description : String
+}
+
+pub fn mutationKindName : MutationKind -> String
+pub fn mutationKindName kind =
+  match kind with
+    | MutArith -> "arith"
+    | MutRel -> "rel"
+    | MutLogic -> "logic"
+    | MutIntBoundary -> "int-boundary"
+    | MutBranch -> "branch"
+    | MutGuard -> "guard"
+
+fn mutRunLoopRec : Int -> (s -> (Bool, s)) -> (Bool, s) -> (Bool, s)
+fn mutRunLoopRec steps step cur =
+  let (go, st) = cur
+  if not go || steps <= 0 then
+    (go, st)
+  else if steps == 1 then
+    step st
+  else
+    let left = steps / 2
+    let right = steps - left
+    let mid = mutRunLoopRec left step cur
+    mutRunLoopRec right step mid
+
+pub fn mutRunLoop : Int -> (s -> (Bool, s)) -> s -> s
+pub fn mutRunLoop steps step init =
+  let (_, finalSt) = mutRunLoopRec steps step (true, init)
+  finalSt
+
+fn buildLineStarts : String -> Array Int
+fn buildLineStarts src =
+  let n = @str.len src
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out 0
+  let _ = mutRunLoop n (\st ->
+    let (i, _) = st
+    let _ =
+      if @str.byteAt src i == 10 then
+        @mutableArray.push out (i + 1)
+      else
+        ()
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn tokenByteOffset : Array Int -> @syn.Span -> Int
+fn tokenByteOffset lineStarts sp =
+  let lineIdx = sp.line - 1
+  if lineIdx < 0 || lineIdx >= @array.len lineStarts then
+    -1
+  else
+    @array.get lineStarts lineIdx + (sp.col - 1)
+
+fn isDigitOrUnderscore : Int -> Bool
+fn isDigitOrUnderscore b = (b >= 48 && b <= 57) || b == 95
+
+fn scanIntLiteralEnd : String -> Int -> Int
+fn scanIntLiteralEnd src start =
+  let n = @str.len src
+  let (pos, _) = mutRunLoop (n - start) (\st ->
+    let (i, _) = st
+    if i >= n then
+      (false, (i, ()))
+    else if isDigitOrUnderscore (@str.byteAt src i) then
+      (true, (i + 1, ()))
+    else
+      (false, (i, ()))
+  ) (start, ())
+  pos
+
+fn isExprEndingTok : @syn.TokKind -> Bool
+fn isExprEndingTok kind =
+  match kind with
+    | @syn.TInt _ -> true
+    | @syn.TStr _ -> true
+    | @syn.TLower _ -> true
+    | @syn.TUpper _ -> true
+    | @syn.TKwTrue -> true
+    | @syn.TKwFalse -> true
+    | @syn.TRParen -> true
+    | @syn.TRBracket -> true
+    | @syn.TRBrace -> true
+    | _ -> false
+
+fn isSigHeaderStart : @syn.TokKind -> Bool
+fn isSigHeaderStart kind =
+  match kind with
+    | @syn.TKwRecord -> true
+    | @syn.TKwError -> true
+    | @syn.TKwCap -> true
+    | @syn.TKwForeign -> true
+    | _ -> false
+
+fn isTopDeclStart : @syn.TokKind -> Bool
+fn isTopDeclStart kind =
+  match kind with
+    | @syn.TKwPub -> true
+    | @syn.TKwFn -> true
+    | @syn.TKwType -> true
+    | @syn.TKwRecord -> true
+    | @syn.TKwError -> true
+    | @syn.TKwCap -> true
+    | @syn.TKwLayer -> true
+    | @syn.TKwTest -> true
+    | @syn.TKwFlow -> true
+    | @syn.TKwForeign -> true
+    | @syn.TEof -> true
+    | _ -> false
+
+fn isGuardBoundary : @syn.TokKind -> Int -> Int -> Bool
+fn isGuardBoundary kind tokLine guardLine =
+  if tokLine > guardLine then
+    true
+  else
+    match kind with
+      | @syn.TKwDeriving -> true
+      | @syn.TKwRequires -> true
+      | @syn.TKwEnsures -> true
+      | @syn.TKwFn -> true
+      | @syn.TKwPub -> true
+      | @syn.TKwType -> true
+      | @syn.TKwRecord -> true
+      | @syn.TEof -> true
+      | _ -> false
+
+fn pushMutant :
+  MutableArray Mutant -> Ref -> String -> String -> @syn.Span ->
+  Int -> Int -> MutationKind -> String -> String -> Unit
+fn pushMutant out nextId file src sp startB endB kind repl desc =
+  let n = @str.len src
+  if startB >= 0 && endB >= startB && endB <= n then
+    let id = @ref.inc nextId
+    let orig = @str.slice src startB endB
+    @mutableArray.push out (Mutant {
+      id = id,
+      file = file,
+      line = sp.line,
+      col = sp.col,
+      startByte = startB,
+      endByte = endB,
+      kind = kind,
+      original = orig,
+      replacement = repl,
+      description = desc
+    })
+  else
+    ()
+
+fn findMatchingThen : Array @syn.Token -> Int -> @option.Option Int
+fn findMatchingThen toks ifIdx =
+  let n = @array.len toks
+  let (_, _, found) = mutRunLoop (n - (ifIdx + 1)) (\st ->
+    let (j, depth, acc) = st
+    if j >= n then
+      (false, (j, depth, acc))
+    else
+      let tok = @array.get toks j
+      match tok.kind with
+        | @syn.TKwIf -> (true, (j + 1, depth + 1, acc))
+        | @syn.TKwThen ->
+          if depth == 0 then
+            (false, (j, depth, @option.Some j))
+          else
+            (true, (j + 1, depth - 1, acc))
+        | @syn.TEof -> (false, (j, depth, acc))
+        | _ -> (true, (j + 1, depth, acc))
+  ) (ifIdx + 1, 0, @option.None)
+  found
+
+fn findGuardEndByte : Array @syn.Token -> Array Int -> String -> Int -> Int -> Int
+fn findGuardEndByte toks lineStarts src startTokIdx guardLine =
+  let n = @array.len toks
+  let (_, lastEnd) = mutRunLoop (n - startTokIdx) (\st ->
+    let (j, curEnd) = st
+    if j >= n then
+      (false, (j, curEnd))
+    else
+      let tok = @array.get toks j
+      if isGuardBoundary tok.kind tok.span.line guardLine then
+        (false, (j, curEnd))
+      else
+        let sb = tokenByteOffset lineStarts tok.span
+        let eb =
+          match tok.kind with
+            | @syn.TInt _ -> scanIntLiteralEnd src sb
+            | @syn.TLower w -> sb + @str.len w
+            | @syn.TUpper w -> sb + @str.len w
+            | @syn.TStr s -> sb + @str.len s + 2
+            | @syn.TAt w -> sb + @str.len w + 1
+            | @syn.TKwTrue -> sb + 4
+            | @syn.TKwFalse -> sb + 5
+            | @syn.TKwNot -> sb + 3
+            | @syn.TKwAnd -> sb + 3
+            | @syn.TKwOr -> sb + 2
+            | @syn.TEqEq -> sb + 2
+            | @syn.TBangEq -> sb + 2
+            | @syn.TLe -> sb + 2
+            | @syn.TGe -> sb + 2
+            | @syn.TAmpAmp -> sb + 2
+            | @syn.TPipePipe -> sb + 2
+            | @syn.TPlusPlus -> sb + 2
+            | @syn.TArrow -> sb + 2
+            | @syn.TPipeRight -> sb + 2
+            | _ -> sb + 1
+        let safeEnd = if eb > @str.len src then @str.len src else eb
+        (true, (j + 1, if safeEnd > curEnd then safeEnd else curEnd))
+  ) (startTokIdx, tokenByteOffset lineStarts (@array.get toks startTokIdx).span)
+  lastEnd
+
+fn isFnSigLine : Array @syn.Token -> Int -> Bool
+fn isFnSigLine toks fnIdx =
+  let n = @array.len toks
+  if fnIdx + 2 >= n then
+    false
+  else
+    let after = @array.get toks (fnIdx + 2)
+    match after.kind with
+      | @syn.TColon -> true
+      | _ -> false
+
+pub fn generateMutants : String -> String -> Array Mutant ! [IoError]
+pub fn generateMutants filePath src =
+  let tokList = @syn.lexSourceWithFile filePath src
+  let toks = @array.fromList tokList
+  let n = @array.len toks
+  let lineStarts = buildLineStarts src
+  let out = @mutableArray.new ()
+  let nextId = @ref.new 0
+  let _ = mutRunLoop n (\st ->
+    let (i, skipLine, inTypeDef, inBraceDepth) = st
+    let tok = @array.get toks i
+    match tok.kind with
+      | @syn.TEof -> (false, (i, skipLine, inTypeDef, inBraceDepth))
+      | _ ->
+        let curLine = tok.span.line
+        let effSkip = if skipLine == curLine then skipLine else -1
+        let effInType =
+          if inTypeDef && (isTopDeclStart tok.kind) then
+            match tok.kind with
+              | @syn.TKwWhere -> true
+              | @syn.TKwDeriving -> true
+              | _ -> false
+          else
+            inTypeDef
+        let prevKind = if i > 0 then (@array.get toks (i - 1)).kind else @syn.TEof
+        let nextKind = if i + 1 < n then (@array.get toks (i + 1)).kind else @syn.TEof
+        -- Handle top-level declaration lines to avoid mutating type signatures.
+        let isStartOfSig =
+          if isSigHeaderStart tok.kind then
+            true
+          else
+            match tok.kind with
+              | @syn.TKwFn -> isFnSigLine toks i
+              | _ -> false
+        let isStartOfType =
+          match tok.kind with
+            | @syn.TKwType -> true
+            | _ -> false
+        let nextBrace =
+          match tok.kind with
+            | @syn.TLBrace -> inBraceDepth + 1
+            | @syn.TRBrace -> if inBraceDepth > 0 then inBraceDepth - 1 else 0
+            | _ -> inBraceDepth
+        if isStartOfSig then
+          (true, (i + 1, curLine, false, nextBrace))
+        else if isStartOfType then
+          (true, (i + 1, -1, true, nextBrace))
+        else if effSkip == curLine then
+          (true, (i + 1, curLine, effInType, nextBrace))
+        else if effInType then
+          match tok.kind with
+            | @syn.TKwWhere ->
+              let _ =
+                if i + 1 < n then
+                  let firstTok = @array.get toks (i + 1)
+                  let predStart = tokenByteOffset lineStarts firstTok.span
+                  let predEnd = findGuardEndByte toks lineStarts src (i + 1) curLine
+                  if predEnd > predStart then
+                    pushMutant out nextId filePath src firstTok.span predStart predEnd MutGuard "true" "relax where guard to true"
+                  else
+                    ()
+                else
+                  ()
+              (true, (i + 1, -1, false, nextBrace))
+            | _ ->
+              (true, (i + 1, -1, effInType, nextBrace))
+        else
+          let sb = tokenByteOffset lineStarts tok.span
+          let _ =
+            match tok.kind with
+              | @syn.TPlus ->
+                pushMutant out nextId filePath src tok.span sb (sb + 1) MutArith "-" "swap + to -"
+              | @syn.TMinus ->
+                if isExprEndingTok prevKind then
+                  pushMutant out nextId filePath src tok.span sb (sb + 1) MutArith "+" "swap - to +"
+                else
+                  ()
+              | @syn.TStar ->
+                pushMutant out nextId filePath src tok.span sb (sb + 1) MutArith "/" "swap * to /"
+              | @syn.TSlash ->
+                pushMutant out nextId filePath src tok.span sb (sb + 1) MutArith "*" "swap / to *"
+              | @syn.TLt ->
+                pushMutant out nextId filePath src tok.span sb (sb + 1) MutRel "<=" "relax < to <="
+              | @syn.TLe ->
+                pushMutant out nextId filePath src tok.span sb (sb + 2) MutRel "<" "tighten <= to <"
+              | @syn.TGt ->
+                pushMutant out nextId filePath src tok.span sb (sb + 1) MutRel ">=" "relax > to >="
+              | @syn.TGe ->
+                pushMutant out nextId filePath src tok.span sb (sb + 2) MutRel ">" "tighten >= to >"
+              | @syn.TEqEq ->
+                pushMutant out nextId filePath src tok.span sb (sb + 2) MutRel "!=" "invert == to !="
+              | @syn.TBangEq ->
+                pushMutant out nextId filePath src tok.span sb (sb + 2) MutRel "==" "invert != to =="
+              | @syn.TAmpAmp ->
+                pushMutant out nextId filePath src tok.span sb (sb + 2) MutLogic "||" "swap && to ||"
+              | @syn.TPipePipe ->
+                pushMutant out nextId filePath src tok.span sb (sb + 2) MutLogic "&&" "swap || to &&"
+              | @syn.TKwTrue ->
+                pushMutant out nextId filePath src tok.span sb (sb + 4) MutLogic "false" "flip true to false"
+              | @syn.TKwFalse ->
+                pushMutant out nextId filePath src tok.span sb (sb + 5) MutLogic "true" "flip false to true"
+              | @syn.TKwNot ->
+                let endB = if sb + 4 <= @str.len src && @str.byteAt src (sb + 3) == 32 then sb + 4 else sb + 3
+                pushMutant out nextId filePath src tok.span sb endB MutLogic "" "drop logical negation"
+              | @syn.TInt v ->
+                let inMatchPat =
+                  match prevKind with
+                    | @syn.TPipe -> true
+                    | _ -> false
+                let beforeArrow =
+                  match nextKind with
+                    | @syn.TArrow -> true
+                    | _ -> false
+                if not inMatchPat && not beforeArrow then (
+                  let eb = scanIntLiteralEnd src sb
+                  let _ = pushMutant out nextId filePath src tok.span sb eb MutIntBoundary (@int.toString (v + 1)) "increment integer literal"
+                  if v > 0 then (
+                    let _ = pushMutant out nextId filePath src tok.span sb eb MutIntBoundary (@int.toString (v - 1)) "decrement integer literal"
+                    if v > 1 then
+                      pushMutant out nextId filePath src tok.span sb eb MutIntBoundary "0" "replace integer literal with 0"
+                    else
+                      ()
+                  ) else if v == 0 then
+                    pushMutant out nextId filePath src tok.span sb eb MutIntBoundary "(-1)" "replace 0 with -1"
+                  else
+                    ()
+                ) else
+                  ()
+              | @syn.TKwIf ->
+                match findMatchingThen toks i with
+                  | @option.None -> ()
+                  | @option.Some thenIdx ->
+                    let condStart = sb + 2
+                    let thenStart = tokenByteOffset lineStarts (@array.get toks thenIdx).span
+                    if thenStart > condStart && thenStart <= @str.len src then
+                      let rawCond = @str.trim (@str.slice src condStart thenStart)
+                      if @str.len rawCond > 0 then
+                        let leadTrim =
+                          let (p, _) = mutRunLoop (thenStart - condStart) (\ps ->
+                            let (pos, _) = ps
+                            let b = @str.byteAt src pos
+                            if b == 32 || b == 9 || b == 10 || b == 13 then
+                              (true, (pos + 1, ()))
+                            else
+                              (false, (pos, ()))
+                          ) (condStart, ())
+                          p
+                        let condEnd =
+                          let (p, _) = mutRunLoop (thenStart - leadTrim) (\ps ->
+                            let (pos, _) = ps
+                            if pos <= leadTrim then
+                              (false, (pos, ()))
+                            else
+                              let b = @str.byteAt src (pos - 1)
+                              if b == 32 || b == 9 || b == 10 || b == 13 then
+                                (true, (pos - 1, ()))
+                              else
+                                (false, (pos, ()))
+                          ) (thenStart, ())
+                          p
+                        if condEnd > leadTrim then
+                          pushMutant out nextId filePath src tok.span leadTrim condEnd MutBranch ("not (" ++ rawCond ++ ")") "invert if condition"
+                        else
+                          ()
+                      else
+                        ()
+                    else
+                      ()
+              | @syn.TKwRequires ->
+                if i + 1 < n then
+                  let firstTok = @array.get toks (i + 1)
+                  let predStart = tokenByteOffset lineStarts firstTok.span
+                  let predEnd = findGuardEndByte toks lineStarts src (i + 1) curLine
+                  if predEnd > predStart then
+                    pushMutant out nextId filePath src firstTok.span predStart predEnd MutGuard "true" "relax requires guard to true"
+                  else
+                    ()
+                else
+                  ()
+              | @syn.TKwWhere ->
+                if i + 1 < n then
+                  let firstTok = @array.get toks (i + 1)
+                  let predStart = tokenByteOffset lineStarts firstTok.span
+                  let predEnd = findGuardEndByte toks lineStarts src (i + 1) curLine
+                  if predEnd > predStart then
+                    pushMutant out nextId filePath src firstTok.span predStart predEnd MutGuard "true" "relax where guard to true"
+                  else
+                    ()
+                else
+                  ()
+              | _ -> ()
+          (true, (i + 1, -1, false, nextBrace))
+  ) (0, -1, false, 0)
+  @mutableArray.toArray out
+
+pub fn applyMutant : String -> Mutant -> String
+pub fn applyMutant src m =
+  let n = @str.len src
+  if m.startByte < 0 || m.endByte < m.startByte || m.endByte > n then
+    src
+  else
+    @str.slice src 0 m.startByte ++ m.replacement ++ @str.slice src m.endByte n
+
+pub fn applyMutantChecked : String -> Mutant -> @result.Result String String
+pub fn applyMutantChecked src m =
+  let n = @str.len src
+  if m.startByte < 0 || m.endByte < m.startByte || m.endByte > n then
+    @result.Err ("mutant span out of bounds at " ++ m.file ++ ":" ++ @int.toString m.line ++ ":" ++ @int.toString m.col)
+  else
+    @result.Ok (@str.slice src 0 m.startByte ++ m.replacement ++ @str.slice src m.endByte n)
+
+pub fn mutantOriginal : Mutant -> String
+pub fn mutantOriginal m = m.original
+
+pub fn mutantReplacement : Mutant -> String
+pub fn mutantReplacement m = m.replacement
+
+pub fn formatMutantDiff : Mutant -> String
+pub fn formatMutantDiff m =
+  m.file ++ ":" ++ @int.toString m.line ++ ":" ++ @int.toString m.col
+    ++ " [" ++ mutationKindName m.kind ++ "] `"
+    ++ m.original ++ "` -> `" ++ m.replacement ++ "` (" ++ m.description ++ ")"

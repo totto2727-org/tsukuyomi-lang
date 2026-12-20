@@ -1,0 +1,178 @@
+-- Blackbox tests for std/oracle (@oracle): virtual clock, tear race explorer, MBT, and conformance helpers
+
+test "virtual clock advances 10000ms instantaneously in strict priority order" =
+  let t0 = @clock.nowMs ()
+  let c0 = @oracle.newVirtualClock 0
+  let (_, c1) = @oracle.clockSleepMs c0 1 10000
+  let (_, c2) = @oracle.clockSleepMs c1 2 2500
+  let (_, c3) = @oracle.clockSleepMs c2 3 5000
+  let _ = @test.assertEq (@oracle.clockPendingCount c3) 3
+  let (fired, c4) = @oracle.clockAdvanceBy c3 10000
+  let elapsed = @clock.nowMs () - t0
+  let _ = @test.assertEq (@oracle.clockNowMs c4) 10000
+  let _ = @test.assertEq (@oracle.clockPendingCount c4) 0
+  let _ = @test.assertEq (@array.len fired) 3
+  let _ = @test.assertEq (@array.get fired 0).taskId 2
+  let _ = @test.assertEq (@array.get fired 1).taskId 3
+  let _ = @test.assertEq (@array.get fired 2).taskId 1
+  @test.assertTrue (elapsed < 50)
+
+test "tear catches double-spend race, shrinks schedule, and replays deterministically" =
+  -- State tuple: (balance, task0ReadOk, task1ReadOk)
+  let initFn = \() -> (100, false, false)
+  let t0 = @oracle.makeTask 0 "withdrawA" (\pc st _clk ->
+    let (bal, r0, r1) = st
+    if pc == 0 then
+      @oracle.yieldPoint (bal, bal >= 100, r1)
+    else if pc == 1 then
+      let nextBal = if r0 then bal - 100 else bal
+      @oracle.completeTask (nextBal, r0, r1)
+    else
+      @oracle.completeTask st
+  )
+  let t1 = @oracle.makeTask 1 "withdrawB" (\pc st _clk ->
+    let (bal, r0, r1) = st
+    if pc == 0 then
+      @oracle.yieldPoint (bal, r0, bal >= 100)
+    else if pc == 1 then
+      let nextBal = if r1 then bal - 100 else bal
+      @oracle.completeTask (nextBal, r0, r1)
+    else
+      @oracle.completeTask st
+  )
+  let cfg = @oracle.SimConfig { seed = 42, maxSchedules = 64, maxStepsPerRun = 20, maxShrinks = 100, pctDepth = 2 }
+  let inv = \st ->
+    let (bal, _, _) = st
+    bal >= 0
+  let res = @oracle.exploreInterleavings cfg initFn (@array.fromList [t0, t1]) inv
+  match res with
+    | @oracle.SimPassed _ -> @test.assertTrue false
+    | @oracle.SimFailed f ->
+      let (fBal, _, _) = f.finalState
+      let _ = @test.assertEq fBal (-100)
+      let _ = @test.assertTrue (@str.startsWith f.replayToken "tky-tear:v1:42:")
+      let _ = @test.assertTrue (@array.len f.shrunkSchedule <= @array.len f.originalSchedule)
+      match @oracle.replaySchedule f.replayToken initFn (@array.fromList [t0, t1]) inv with
+        | @result.Ok simRes ->
+          match simRes with
+            | @oracle.SimFailed rf ->
+              let (rBal, _, _) = rf.finalState
+              @test.assertEq rBal (-100)
+            | _ -> @test.assertTrue false
+        | _ -> @test.assertTrue false
+
+test "tear catches lost-update race and atomic version passes all interleavings" =
+  -- Lost update: (counter, r0, r1, d0, d1)
+  let initLost = \() -> (0, 0, 0, false, false)
+  let lt0 = @oracle.makeTask 0 "inc0" (\pc st _clk ->
+    let (cnt, r0, r1, d0, d1) = st
+    if pc == 0 then @oracle.yieldPoint (cnt, cnt, r1, d0, d1)
+    else @oracle.completeTask (r0 + 1, r0, r1, true, d1)
+  )
+  let lt1 = @oracle.makeTask 1 "inc1" (\pc st _clk ->
+    let (cnt, r0, r1, d0, d1) = st
+    if pc == 0 then @oracle.yieldPoint (cnt, r0, cnt, d0, d1)
+    else @oracle.completeTask (r1 + 1, r0, r1, d0, true)
+  )
+  let invLost = \st ->
+    let (cnt, _, _, d0, d1) = st
+    if d0 && d1 then cnt == 2 else true
+  let cfg = @oracle.SimConfig { seed = 7, maxSchedules = 48, maxStepsPerRun = 20, maxShrinks = 50, pctDepth = 2 }
+  let _ =
+    match @oracle.exploreInterleavings cfg initLost (@array.fromList [lt0, lt1]) invLost with
+      | @oracle.SimPassed _ -> @test.assertTrue false
+      | @oracle.SimFailed f ->
+        let (cnt, _, _, _, _) = f.finalState
+        @test.assertEq cnt 1
+  -- Atomic withdraw passes all explored interleavings
+  let initSafe = \() -> 100
+  let safeTask = \id name ->
+    @oracle.makeTask id name (\_pc bal _clk ->
+      let nextBal = if bal >= 100 then bal - 100 else bal
+      @oracle.completeTask nextBal
+    )
+  let safeRes = @oracle.exploreInterleavings cfg initSafe (@array.fromList [safeTask 0 "a", safeTask 1 "b"]) (\b -> b >= 0)
+  match safeRes with
+    | @oracle.SimPassed count -> @test.assertEq count 48
+    | @oracle.SimFailed _ -> @test.assertTrue false
+
+test "model-based queue oracle passes valid SUT and shrinks/replays buggy SUT" =
+  let mkMachine = \buggy ->
+    @oracle.StateMachine {
+      initialModel = \() -> @array.empty (),
+      initialSut = \() -> @array.empty (),
+      genCmd = \_model prng ->
+        let (kind, p1) = @pbt.nextRange 0 1 prng
+        if kind == 0 then
+          let (v, p2) = @pbt.nextRange 1 9 p1
+          (v, p2)
+        else
+          (0, p1),
+      precondition = \model cmd ->
+        if cmd == 0 then @array.len model > 0 else @array.len model < 3,
+      stepModel = \model cmd ->
+        if cmd == 0 then
+          (@array.slice model 1 (@array.len model), @array.get model 0)
+        else
+          (@array.push model cmd, @array.len model + 1),
+      runSut = \sut cmd ->
+        if cmd == 0 then
+          (@array.slice sut 1 (@array.len sut), @array.get sut 0)
+        else
+          let next = @array.push sut cmd
+          let outLen = if buggy && @array.len next == 3 then 999 else @array.len next
+          (next, outLen),
+      postcondition = \_model _cmd mRes sRes -> mRes == sRes,
+      invariant = \model sut -> model == sut,
+      formatCmd = \cmd -> if cmd == 0 then "pop()" else "push(" ++ @int.toString cmd ++ ")"
+    }
+  let cfg = @oracle.ModelConfig { seed = 101, runs = 40, maxSteps = 12, maxShrinks = 100, bfsMaxDepth = 4, bfsMaxStates = 120 }
+  let goodSm = mkMachine false
+  let _ =
+    match @oracle.runRandomModel cfg goodSm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 40
+      | @oracle.ModelFailed _ -> @test.assertTrue false
+  let _ =
+    match @oracle.runBfsModel cfg goodSm (\_m -> @array.fromList [0, 1, 2]) (\m -> @int.toString (@array.len m)) with
+      | @oracle.ModelPassed _ _ -> ()
+      | @oracle.ModelFailed _ -> @test.assertTrue false
+  let badSm = mkMachine true
+  match @oracle.runRandomModel cfg badSm with
+    | @oracle.ModelPassed _ _ -> @test.assertTrue false
+    | @oracle.ModelFailed f ->
+      let _ = @test.assertTrue (@array.len f.shrunkTrace <= 3)
+      let _ = @test.assertTrue (@str.startsWith f.replayToken "tky-oracle:v1:101:")
+      match @oracle.replayModel f.replayToken badSm with
+        | @result.Ok mRes ->
+          match mRes with
+            | @oracle.ModelFailed rf ->
+              @test.assertEq (@array.len rf.shrunkTrace) (@array.len f.shrunkTrace)
+            | _ -> @test.assertTrue false
+        | _ -> @test.assertTrue false
+
+test "FSL conformance helpers handle partial match, exact match, forbidden rejection, and unwired mode" =
+  let obs = @map.fromList [("a", @json.JInt 1), ("b", @json.JString "ok")]
+  let part = @map.fromList [("a", @json.JInt 1)]
+  let _ =
+    match @oracle.assertPartialState obs part with
+      | @result.Ok _ -> ()
+      | @result.Err _ -> @test.assertTrue false
+  let _ =
+    match @oracle.assertExactState obs part with
+      | @result.Err _ -> ()
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @oracle.assertForbiddenRejection (@oracle.stepRejected "requires_failed") (@option.Some "requires_failed") with
+      | @result.Ok _ -> ()
+      | @result.Err _ -> @test.assertTrue false
+  let _ =
+    match @oracle.assertForbiddenRejection (@oracle.stepOk ()) (@option.Some "requires_failed") with
+      | @result.Err _ -> ()
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @oracle.runWithAdapter false @option.None "demo" (\_a -> @result.Ok ()) with
+      | @oracle.ConfFailed msg -> @test.assertTrue (@str.contains msg "adapter not wired")
+      | _ -> @test.assertTrue false
+  match @oracle.runWithAdapter true @option.None "demo" (\_a -> @result.Ok ()) with
+    | @oracle.ConfSkipped msg -> @test.assertTrue (@str.contains msg "adapter not wired")
+    | _ -> @test.assertTrue false

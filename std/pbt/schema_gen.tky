@@ -1,0 +1,269 @@
+-- Derive @pbt generators directly from @schema descriptors and JSON Schema
+
+fn jsonIntField : Map String @json.JsonValue -> String -> @option.Option Int
+fn jsonIntField obj key =
+  match @map.getOpt obj key with
+    | @option.Some jv ->
+      match jv with
+        | @json.JInt n -> @option.Some n
+        | _ -> @option.None
+    | _ -> @option.None
+
+fn jsonStrArrayContains : Array @json.JsonValue -> String -> Bool
+fn jsonStrArrayContains arr target =
+  let n = @array.len arr
+  let (_, found) = runLoop n (\pair ->
+    let (i, acc) = pair
+    match @array.get arr i with
+      | @json.JString s ->
+        if s == target then (false, (i + 1, true)) else (true, (i + 1, acc))
+      | _ -> (true, (i + 1, acc))
+  ) (0, false)
+  found
+
+fn genObjectFields : List String -> Map String @json.JsonValue -> Array @json.JsonValue -> Int -> Gen (Map String @json.JsonValue)
+fn genObjectFields keys props reqArr depth =
+  let n = @list.len keys
+  let (_, accGen) = runLoop n (\pair ->
+    let (i, curGen) = pair
+    let k = @list.get keys i
+    let propSchema = @map.getOr props k @json.JNull
+    let valGen = fromJsonSchemaWithDepth (depth - 1) propSchema
+    let isReq = jsonStrArrayContains reqArr k
+    let nextGen =
+      if isReq then
+        flatMapGen (\m ->
+          mapGen (\jv -> @map.set m k jv) valGen
+        ) curGen
+      else
+        flatMapGen (\m ->
+          mapGen (\optV ->
+            match optV with
+              | @option.None -> m
+              | @option.Some jv -> @map.set m k jv
+          ) (optionOf valGen)
+        ) curGen
+    (true, (i + 1, nextGen))
+  ) (0, constant (@map.empty ()))
+  accGen
+
+fn genPrefixItems : Array @json.JsonValue -> Int -> Gen (Array @json.JsonValue)
+fn genPrefixItems items depth =
+  let n = @array.len items
+  let (_, accGen) = runLoop n (\pair ->
+    let (i, curGen) = pair
+    let itemG = fromJsonSchemaWithDepth (depth - 1) (@array.get items i)
+    let nextGen =
+      flatMapGen (\arr ->
+        mapGen (\jv -> @array.push arr jv) itemG
+      ) curGen
+    (true, (i + 1, nextGen))
+  ) (0, constant (@array.empty ()))
+  accGen
+
+fn genAnyOfBranches : Array @json.JsonValue -> Int -> Gen @json.JsonValue
+fn genAnyOfBranches branches depth =
+  let n = @array.len branches
+  if n == 0 then
+    constant @json.JNull
+  else
+    let gens = @mutableArray.new ()
+    let _ = runLoop n (\pair ->
+      let (i, _) = pair
+      let _ = @mutableArray.push gens (fromJsonSchemaWithDepth (depth - 1) (@array.get branches i))
+      (true, (i + 1, ()))
+    ) (0, ())
+    oneOf (@mutableArray.toList gens)
+
+fn genEnumValues : Array @json.JsonValue -> Gen @json.JsonValue
+fn genEnumValues vals =
+  let n = @array.len vals
+  if n == 0 then
+    constant @json.JNull
+  else
+    let gens = @mutableArray.new ()
+    let _ = runLoop n (\pair ->
+      let (i, _) = pair
+      let _ = @mutableArray.push gens (constant (@array.get vals i))
+      (true, (i + 1, ()))
+    ) (0, ())
+    oneOf (@mutableArray.toList gens)
+
+fn genArbitraryJson : Int -> Gen @json.JsonValue
+fn genArbitraryJson depth =
+  let scalars = [
+    constant @json.JNull,
+    mapGen (\b -> @json.JBool b) (bool ()),
+    mapGen (\n -> @json.JInt n) (intRange (-100) 100),
+    mapGen (\s -> @json.JString s) (asciiString 0 12)
+  ]
+  if depth <= 0 then
+    oneOf scalars
+  else
+    let arrG = mapGen (\xs -> @json.JArray xs) (arrayOf (genArbitraryJson (depth - 1)) 0 3)
+    let objG = mapGen (\m -> @json.JObject m) (mapOf (asciiString 1 6) (genArbitraryJson (depth - 1)) 0 3)
+    oneOf [
+      constant @json.JNull,
+      mapGen (\b -> @json.JBool b) (bool ()),
+      mapGen (\n -> @json.JInt n) (intRange (-100) 100),
+      mapGen (\s -> @json.JString s) (asciiString 0 12),
+      arrG,
+      objG
+    ]
+
+fn fromJsonSchemaWithDepth : Int -> @json.JsonValue -> Gen @json.JsonValue
+fn fromJsonSchemaWithDepth depth schemaJson =
+  if depth < 0 then
+    constant @json.JNull
+  else
+    match schemaJson with
+      | @json.JObject m ->
+        if @map.has m "const" then
+          constant (@map.getOr m "const" @json.JNull)
+        else if @map.has m "enum" then
+          match @map.getOr m "enum" @json.JNull with
+            | @json.JArray vals -> genEnumValues vals
+            | _ -> constant @json.JNull
+        else if @map.has m "anyOf" then
+          match @map.getOr m "anyOf" @json.JNull with
+            | @json.JArray branches -> genAnyOfBranches branches depth
+            | _ -> constant @json.JNull
+        else if @map.has m "type" then
+          match @map.getOr m "type" @json.JNull with
+            | @json.JString tyName ->
+              if tyName == "null" then
+                constant @json.JNull
+              else if tyName == "boolean" then
+                mapGen (\b -> @json.JBool b) (bool ())
+              else if tyName == "integer" then (
+                let loBase =
+                  match jsonIntField m "minimum" with
+                    | @option.Some mn -> mn
+                    | @option.None ->
+                      match jsonIntField m "exclusiveMinimum" with
+                        | @option.Some exMn -> exMn + 1
+                        | @option.None -> -100
+                let hiBase =
+                  match jsonIntField m "maximum" with
+                    | @option.Some mx -> mx
+                    | @option.None ->
+                      match jsonIntField m "exclusiveMaximum" with
+                        | @option.Some exMx -> exMx - 1
+                        | @option.None -> 100
+                let hi = if hiBase < loBase then loBase else hiBase
+                mapGen (\n -> @json.JInt n) (intRange loBase hi)
+              ) else if tyName == "string" then (
+                let minL =
+                  match jsonIntField m "minLength" with
+                    | @option.Some mn -> if mn < 0 then 0 else mn
+                    | @option.None -> 0
+                let maxL =
+                  match jsonIntField m "maxLength" with
+                    | @option.Some mx -> if mx < minL then minL else mx
+                    | @option.None -> if minL > 16 then minL else 16
+                mapGen (\s -> @json.JString s) (asciiString minL maxL)
+              ) else if tyName == "array" then (
+                if @map.has m "prefixItems" then
+                  match @map.getOr m "prefixItems" @json.JNull with
+                    | @json.JArray pItems ->
+                      mapGen (\arr -> @json.JArray arr) (genPrefixItems pItems depth)
+                    | _ -> constant (@json.JArray (@array.empty ()))
+                else if @map.has m "items" then (
+                  let itemSchema = @map.getOr m "items" @json.JNull
+                  let minI =
+                    match jsonIntField m "minItems" with
+                      | @option.Some mn -> if mn < 0 then 0 else mn
+                      | @option.None -> 0
+                  let maxI =
+                    match jsonIntField m "maxItems" with
+                      | @option.Some mx -> if mx < minI then minI else mx
+                      | @option.None -> if minI > 5 then minI else 5
+                  mapGen (\arr -> @json.JArray arr) (arrayOf (fromJsonSchemaWithDepth (depth - 1) itemSchema) minI maxI)
+                ) else
+                  constant (@json.JArray (@array.empty ()))
+              ) else if tyName == "object" then (
+                if @map.has m "properties" then
+                  match @map.getOr m "properties" @json.JNull with
+                    | @json.JObject props ->
+                      let reqArr =
+                        match @map.getOpt m "required" with
+                          | @option.Some rv ->
+                            match rv with
+                              | @json.JArray ra -> ra
+                              | _ -> @array.empty ()
+                          | _ -> @array.empty ()
+                      let ks = @map.keys props
+                      mapGen (\obj -> @json.JObject obj) (genObjectFields ks props reqArr depth)
+                    | _ -> constant (@json.JObject (@map.empty ()))
+                else if @map.has m "additionalProperties" then
+                  match @map.getOr m "additionalProperties" @json.JNull with
+                    | @json.JObject apSchema ->
+                      mapGen (\obj -> @json.JObject obj) (mapOf (asciiString 1 8) (fromJsonSchemaWithDepth (depth - 1) (@json.JObject apSchema)) 0 4)
+                    | _ -> constant (@json.JObject (@map.empty ()))
+                else
+                  constant (@json.JObject (@map.empty ()))
+              ) else
+                genArbitraryJson (depth - 1)
+            | _ -> genArbitraryJson (depth - 1)
+        else
+          genArbitraryJson (depth - 1)
+      | _ -> genArbitraryJson (depth - 1)
+
+pub fn fromJsonSchema : @json.JsonValue -> Gen @json.JsonValue
+pub fn fromJsonSchema schemaJson =
+  fromJsonSchemaWithDepth 6 schemaJson
+
+fn schemaAcceptsJson : @schema.Schema a -> @json.JsonValue -> Bool
+fn schemaAcceptsJson sc j =
+  let dec = sc.decodeJson
+  (
+    let _ = dec j
+    true
+  )
+    |> catch
+      | @schema.DecodeError { path = _, message = _ } -> false
+
+pub fn fromSchema : @schema.Schema a -> Gen @json.JsonValue
+pub fn fromSchema sc =
+  let rawGen = fromJsonSchema sc.jsonSchema
+  filterGen (\j -> schemaAcceptsJson sc j) rawGen
+
+pub fn fromSchemaResult : @schema.Schema a -> Gen (@result.Result a @schema.DecodeError)
+pub fn fromSchemaResult sc =
+  let dec = sc.decodeJson
+  mapGen (\j ->
+    (@result.Ok (dec j))
+      |> catch
+        | @schema.DecodeError { path, message } ->
+          @result.Err (@schema.DecodeError { path = path, message = message })
+  ) (fromSchema sc)
+
+pub fn fromSchemaDecoded : @schema.Schema a -> a -> Gen a
+pub fn fromSchemaDecoded sc fallback =
+  let dec = sc.decodeJson
+  mapGen (\j ->
+    (dec j)
+      |> catch
+        | @schema.DecodeError { path = _, message = _ } -> fallback
+  ) (fromSchema sc)
+
+pub fn checkSchemaRoundTrip : @schema.Schema a -> CheckConfig -> PropertyResult @json.JsonValue
+pub fn checkSchemaRoundTrip sc cfg =
+  let dec = sc.decodeJson
+  let enc = sc.encodeJson
+  let jGen = fromSchema sc
+  checkDetailed cfg jGen (\rawJ ->
+    (
+      let v1 = dec rawJ
+      let enc1 = enc v1
+      let v2 = dec enc1
+      let enc2 = enc v2
+      if enc1 == enc2 then
+        CheckPass
+      else
+        CheckFail ("round-trip JSON mismatch: " ++ @json.stringify enc1 ++ " != " ++ @json.stringify enc2)
+    )
+      |> catch
+        | @schema.DecodeError { path, message } ->
+          CheckFail ("DecodeError at " ++ path ++ ": " ++ message)
+  )
