@@ -6,6 +6,136 @@
 use serde::Deserialize;
 
 pub type LocalId = usize;
+pub type SimdLocalId = usize;
+
+fn default_chunk_elems() -> i64 {
+    2048
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdTy {
+    I8x16,
+    U8x16,
+    I16x8,
+    U16x8,
+    I32x4,
+    U32x4,
+    I64x2,
+    U64x2,
+    F32x4,
+    F64x2,
+}
+
+impl WireSimdTy {
+    pub fn lanes(self) -> u8 {
+        match self {
+            WireSimdTy::I8x16 | WireSimdTy::U8x16 => 16,
+            WireSimdTy::I16x8 | WireSimdTy::U16x8 => 8,
+            WireSimdTy::I32x4 | WireSimdTy::U32x4 | WireSimdTy::F32x4 => 4,
+            WireSimdTy::I64x2 | WireSimdTy::U64x2 | WireSimdTy::F64x2 => 2,
+        }
+    }
+
+    pub fn lane_bytes(self) -> i64 {
+        match self {
+            WireSimdTy::I8x16 | WireSimdTy::U8x16 => 1,
+            WireSimdTy::I16x8 | WireSimdTy::U16x8 => 2,
+            WireSimdTy::I32x4 | WireSimdTy::U32x4 | WireSimdTy::F32x4 => 4,
+            WireSimdTy::I64x2 | WireSimdTy::U64x2 | WireSimdTy::F64x2 => 8,
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(
+            self,
+            WireSimdTy::I8x16 | WireSimdTy::I16x8 | WireSimdTy::I32x4 | WireSimdTy::I64x2
+        )
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, WireSimdTy::F32x4 | WireSimdTy::F64x2)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdBufKind {
+    Slab,
+    MutBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdUnaryOp {
+    Neg,
+    Abs,
+    Sqrt,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdBinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    AddSat,
+    SubSat,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+    Swizzle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdShiftOp {
+    Shl,
+    Sshr,
+    Ushr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdCmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdTestOp {
+    Bitmask,
+    AnyTrue,
+    AllTrue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdReduceOp {
+    ReduceAdd,
+    Dot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum WireSimdConvertOp {
+    I32x4ToF32x4,
+    U32x4ToF32x4,
+    F32x4ToI32x4Sat,
+    F32x4ToU32x4Sat,
+    I8x16WidenLowToI16x8,
+    I8x16WidenHighToI16x8,
+    U8x16WidenLowToU16x8,
+    U8x16WidenHighToU16x8,
+    I16x8WidenLowToI32x4,
+    I16x8WidenHighToI32x4,
+    U16x8WidenLowToU32x4,
+    U16x8WidenHighToU32x4,
+    I32x4WidenLowToI64x2,
+    I32x4WidenHighToI64x2,
+    U32x4WidenLowToU64x2,
+    U32x4WidenHighToU64x2,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum WireForeignTy {
@@ -56,6 +186,8 @@ pub struct MirWireFn {
     pub params: Vec<String>,
     pub locals_count: usize,
     #[serde(default)]
+    pub simd_locals_count: usize,
+    #[serde(default)]
     pub body: Vec<WireStmt>,
     pub ret_local: LocalId,
 }
@@ -66,6 +198,8 @@ pub struct MirWireClosureFn {
     pub capture_count: usize,
     pub param_count: usize,
     pub locals_count: usize,
+    #[serde(default)]
+    pub simd_locals_count: usize,
     #[serde(default)]
     pub body: Vec<WireStmt>,
     pub ret_local: LocalId,
@@ -331,6 +465,135 @@ pub enum WireStmt {
         arms: Vec<WireMatchArm>,
         dst: LocalId,
     },
+    SimdSplat {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        scalar: LocalId,
+    },
+    SimdConst {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        bytes: [u8; 16],
+    },
+    SimdExtractLane {
+        dst: LocalId,
+        ty: WireSimdTy,
+        vec: SimdLocalId,
+        lane: u8,
+    },
+    SimdInsertLane {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        vec: SimdLocalId,
+        scalar: LocalId,
+        lane: u8,
+    },
+    SimdLoad {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        buf_kind: WireSimdBufKind,
+        buf: LocalId,
+        byte_offset: LocalId,
+        #[serde(default)]
+        aligned: bool,
+    },
+    SimdStore {
+        ty: WireSimdTy,
+        buf_kind: WireSimdBufKind,
+        buf: LocalId,
+        byte_offset: LocalId,
+        src: SimdLocalId,
+        #[serde(default)]
+        aligned: bool,
+    },
+    SimdScalarLoad {
+        dst: LocalId,
+        ty: WireSimdTy,
+        buf_kind: WireSimdBufKind,
+        buf: LocalId,
+        byte_offset: LocalId,
+    },
+    SimdScalarStore {
+        ty: WireSimdTy,
+        buf_kind: WireSimdBufKind,
+        buf: LocalId,
+        byte_offset: LocalId,
+        src: LocalId,
+    },
+    SimdUnary {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        unop: WireSimdUnaryOp,
+        src: SimdLocalId,
+    },
+    SimdBinary {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        binop: WireSimdBinaryOp,
+        lhs: SimdLocalId,
+        rhs: SimdLocalId,
+    },
+    SimdShift {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        shiftop: WireSimdShiftOp,
+        vec: SimdLocalId,
+        shift: LocalId,
+    },
+    SimdBitselect {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        mask: SimdLocalId,
+        on_true: SimdLocalId,
+        on_false: SimdLocalId,
+    },
+    SimdCmp {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        cond: WireSimdCmpOp,
+        lhs: SimdLocalId,
+        rhs: SimdLocalId,
+    },
+    SimdTest {
+        dst: LocalId,
+        ty: WireSimdTy,
+        testop: WireSimdTestOp,
+        src: SimdLocalId,
+    },
+    SimdReduce {
+        dst: LocalId,
+        ty: WireSimdTy,
+        reduceop: WireSimdReduceOp,
+        lhs: SimdLocalId,
+        #[serde(default)]
+        rhs: Option<SimdLocalId>,
+    },
+    SimdConvert {
+        dst: SimdLocalId,
+        cvtop: WireSimdConvertOp,
+        src: SimdLocalId,
+    },
+    SimdCheckOverlap {
+        dst: LocalId,
+        buf_a_kind: WireSimdBufKind,
+        buf_a: LocalId,
+        offset_a: LocalId,
+        len_a: LocalId,
+        buf_b_kind: WireSimdBufKind,
+        buf_b: LocalId,
+        offset_b: LocalId,
+        len_b: LocalId,
+    },
+    StripMinedLoop {
+        index_local: LocalId,
+        start: LocalId,
+        end: LocalId,
+        step: i64,
+        #[serde(default = "default_chunk_elems")]
+        chunk_elems: i64,
+        #[serde(default)]
+        body: Vec<WireStmt>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -485,4 +748,10 @@ pub enum WireBuiltinOp {
     MutBufClear,
     MutBufToString,
     MutBufFromString,
+    SlabAllocBytes,
+    SlabAllocI64,
+    SlabByteLen,
+    SlabIsAligned64,
+    MutBufResizeZero,
+    MutBufIsAligned64,
 }
