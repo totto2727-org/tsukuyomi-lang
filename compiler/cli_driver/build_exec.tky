@@ -261,6 +261,392 @@ pub fn rejectForeignForWasm mirProg targetName =
   else
     ()
 
+pub fn rejectGoForeignForWasm : @typ.CheckedWorkspace -> @mir.MirProgram -> String -> Unit ! [IoError]
+pub fn rejectGoForeignForWasm checked mirProg targetName =
+  let liveGo = collectLiveGoDecls checked mirProg
+  if @list.len liveGo > 0 then
+    raise (IoError { message = "target `" ++ targetName ++ "` does not support live `foreign go` declarations; use a native target or remove the live call" })
+  else
+    ()
+
+-- ---- Foreign Go Helpers (Zero-Cost When Unused, Single Unified c-archive When Used) ----
+
+fn findGoBin : Unit -> String ! [IoError] with { Fs, Env, Proc }
+fn findGoBin () =
+  let envGo = @str.trim (@env.getOr "TKY_GO_BIN" "")
+  if @str.len envGo > 0 && @fs.exists envGo then
+    envGo
+  else
+    let pinnedGo = "/nix/store/zm3sm3zv21c2jz90bh16jc7rgqfcnivs-go-1.26.10/share/go/bin/go"
+    if @fs.exists pinnedGo then
+      pinnedGo
+    else
+      let (rc, out, _) = @proc.capture "/bin/sh" ["-c", "command -v go"]
+      let found = @str.trim out
+      if rc == 0 && @str.len found > 0 then
+        found
+      else
+        raise (IoError { message = "foreign go requires a Go toolchain (set TKY_GO_BIN or install go on PATH)" })
+
+fn detectHostTargetOs : Unit -> String ! [IoError] with { Proc }
+fn detectHostTargetOs () =
+  let (rc, out, _) = @proc.capture "/usr/bin/uname" ["-s"]
+  if rc == 0 && @str.trim out == "Darwin" then "darwin" else "linux"
+
+fn indexLiveForeignSyms : List @mir.MirForeignDecl -> Int -> Int -> MutableMap String Int -> Unit
+fn indexLiveForeignSyms ds i n out =
+  if i >= n then ()
+  else
+    let d = @list.get ds i
+    let _ = @mutableMap.set out d.cSymbol 1
+    indexLiveForeignSyms ds (i + 1) n out
+
+fn filterLiveGoDeclsLoop : List @foreign_go.GoForeignDecl -> Int -> Int -> MutableMap String Int -> MutableArray @foreign_go.GoForeignDecl -> List @foreign_go.GoForeignDecl
+fn filterLiveGoDeclsLoop ds i n liveSyms out =
+  if i >= n then @mutableArray.toList out
+  else
+    let d = @list.get ds i
+    let csym = @mir.goCShimSymbol d.pkgPath d.tkyFnName
+    let _ = if @mutableMap.has liveSyms csym then @mutableArray.push out d else ()
+    filterLiveGoDeclsLoop ds (i + 1) n liveSyms out
+
+pub fn collectLiveGoDecls : @typ.CheckedWorkspace -> @mir.MirProgram -> List @foreign_go.GoForeignDecl
+pub fn collectLiveGoDecls checked mirProg =
+  let allDecls = @mir.collectWorkspaceGoDecls checked
+  if @list.len allDecls == 0 then []
+  else
+    let liveSyms = @mutableMap.new ()
+    let _ = indexLiveForeignSyms mirProg.foreignDecls 0 (@list.len mirProg.foreignDecls) liveSyms
+    filterLiveGoDeclsLoop allDecls 0 (@list.len allDecls) liveSyms (@mutableArray.new ())
+
+fn scanGoModModuleLine : List String -> Int -> Int -> String
+fn scanGoModModuleLine lines i n =
+  if i >= n then ""
+  else
+    let line = @str.trim (@list.get lines i)
+    if @str.startsWith line "module " then
+      @str.trim (@str.slice line 7 (@str.len line))
+    else
+      scanGoModModuleLine lines (i + 1) n
+
+fn parseLocalGoModName : String -> String ! [IoError] with { Fs }
+fn parseLocalGoModName dir =
+  let modPath = dir ++ "/go.mod"
+  if not (@fs.exists modPath) then ""
+  else
+    let lines = @str.split (@fs.readFile modPath) "\n"
+    scanGoModModuleLine lines 0 (@list.len lines)
+
+fn countNonUnitGoParams : List @foreign_go.GoAbiType -> Int -> Int -> Int -> Int
+fn countNonUnitGoParams ps i n acc =
+  if i >= n then acc
+  else
+    let inc = if @foreign_go.isGoUnit (@list.get ps i) then 0 else 1
+    countNonUnitGoParams ps (i + 1) n (acc + inc)
+
+fn goRetDirectCType : @foreign_go.GoAbiType -> String
+fn goRetDirectCType ty =
+  match ty with
+    | @foreign_go.GoUnit -> "void"
+    | @foreign_go.GoBool -> "bool"
+    | @foreign_go.GoInt64 -> "int64_t"
+    | @foreign_go.GoFloat64 -> "double"
+    | @foreign_go.GoString -> "const char*"
+    | @foreign_go.GoBytes -> "const uint8_t*"
+    | @foreign_go.GoSlab -> "const uint8_t*"
+
+fn goAdapterNeedsTlsBuf : Array @foreign_go.GoExportBinding -> Int -> Int -> Bool
+fn goAdapterNeedsTlsBuf exps i n =
+  if i >= n then false
+  else
+    let exp = @array.get exps i
+    match exp.decl.retTy with
+      | @foreign_go.GoString -> true
+      | @foreign_go.GoBytes -> true
+      | @foreign_go.GoSlab -> true
+      | _ -> goAdapterNeedsTlsBuf exps (i + 1) n
+
+fn emitGoRawParams : List @foreign_go.GoAbiType -> Int -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn emitGoRawParams ps i n argIdx needComma buf =
+  if i >= n then ()
+  else
+    let ty = @list.get ps i
+    if @foreign_go.isGoUnit ty then
+      emitGoRawParams ps (i + 1) n argIdx needComma buf
+    else
+      let _ = if needComma then @mutableBuffer.pushStr buf ", " else ()
+      let name = "arg" ++ @int.toString argIdx
+      let _ =
+        match ty with
+          | @foreign_go.GoBool -> @mutableBuffer.pushStr buf ("bool " ++ name)
+          | @foreign_go.GoInt64 -> @mutableBuffer.pushStr buf ("int64_t " ++ name)
+          | @foreign_go.GoFloat64 -> @mutableBuffer.pushStr buf ("double " ++ name)
+          | @foreign_go.GoString -> @mutableBuffer.pushStr buf ("const char *" ++ name ++ "_ptr, size_t " ++ name ++ "_len")
+          | @foreign_go.GoBytes -> @mutableBuffer.pushStr buf ("const uint8_t *" ++ name ++ "_ptr, size_t " ++ name ++ "_len")
+          | @foreign_go.GoSlab -> @mutableBuffer.pushStr buf ("const uint8_t *" ++ name ++ "_ptr, size_t " ++ name ++ "_len")
+          | @foreign_go.GoUnit -> ()
+      emitGoRawParams ps (i + 1) n (argIdx + 1) true buf
+
+fn emitGoRawOutParam : @foreign_go.GoAbiType -> Bool -> MutableBuffer -> Unit
+fn emitGoRawOutParam retTy needComma buf =
+  let _ = if needComma then @mutableBuffer.pushStr buf ", " else ()
+  match retTy with
+    | @foreign_go.GoUnit -> @mutableBuffer.pushStr buf "TkyGoOwnedErr *out_err"
+    | @foreign_go.GoBool -> @mutableBuffer.pushStr buf "bool *out_val, TkyGoOwnedErr *out_err"
+    | @foreign_go.GoInt64 -> @mutableBuffer.pushStr buf "int64_t *out_val, TkyGoOwnedErr *out_err"
+    | @foreign_go.GoFloat64 -> @mutableBuffer.pushStr buf "double *out_val, TkyGoOwnedErr *out_err"
+    | @foreign_go.GoString -> @mutableBuffer.pushStr buf "TkyGoOwnedBuf *out_buf, TkyGoOwnedErr *out_err"
+    | @foreign_go.GoBytes -> @mutableBuffer.pushStr buf "TkyGoOwnedBuf *out_buf, TkyGoOwnedErr *out_err"
+    | @foreign_go.GoSlab -> @mutableBuffer.pushStr buf "TkyGoOwnedBuf *out_buf, TkyGoOwnedErr *out_err"
+
+fn emitGoDirectParams : List @foreign_go.GoAbiType -> Int -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn emitGoDirectParams ps i n argIdx needComma buf =
+  if i >= n then ()
+  else
+    let ty = @list.get ps i
+    if @foreign_go.isGoUnit ty then
+      emitGoDirectParams ps (i + 1) n argIdx needComma buf
+    else
+      let _ = if needComma then @mutableBuffer.pushStr buf ", " else ()
+      let name = "arg" ++ @int.toString argIdx
+      let _ =
+        match ty with
+          | @foreign_go.GoBool -> @mutableBuffer.pushStr buf ("bool " ++ name)
+          | @foreign_go.GoInt64 -> @mutableBuffer.pushStr buf ("int64_t " ++ name)
+          | @foreign_go.GoFloat64 -> @mutableBuffer.pushStr buf ("double " ++ name)
+          | @foreign_go.GoString -> @mutableBuffer.pushStr buf ("const char *" ++ name)
+          | @foreign_go.GoBytes -> @mutableBuffer.pushStr buf ("const uint8_t *" ++ name)
+          | @foreign_go.GoSlab -> @mutableBuffer.pushStr buf ("const TkySlab *" ++ name)
+          | @foreign_go.GoUnit -> ()
+      emitGoDirectParams ps (i + 1) n (argIdx + 1) true buf
+
+fn emitGoDirectPrepAndCallArgs : List @foreign_go.GoAbiType -> Int -> Int -> Int -> MutableBuffer -> MutableBuffer -> MutableBuffer -> Unit
+fn emitGoDirectPrepAndCallArgs ps i n argIdx prepBuf callArgsBuf cleanupBuf =
+  if i >= n then ()
+  else
+    let ty = @list.get ps i
+    if @foreign_go.isGoUnit ty then
+      emitGoDirectPrepAndCallArgs ps (i + 1) n argIdx prepBuf callArgsBuf cleanupBuf
+    else
+      let _ = if argIdx > 0 then @mutableBuffer.pushStr callArgsBuf ", " else ()
+      let name = "arg" ++ @int.toString argIdx
+      let _ =
+        match ty with
+          | @foreign_go.GoBool -> @mutableBuffer.pushStr callArgsBuf name
+          | @foreign_go.GoInt64 -> @mutableBuffer.pushStr callArgsBuf name
+          | @foreign_go.GoFloat64 -> @mutableBuffer.pushStr callArgsBuf name
+          | @foreign_go.GoString ->
+            @mutableBuffer.pushStr callArgsBuf (name ++ ", " ++ name ++ " != NULL ? strlen(" ++ name ++ ") : 0U")
+          | @foreign_go.GoBytes ->
+            @mutableBuffer.pushStr callArgsBuf (name ++ ", 0U")
+          | @foreign_go.GoSlab ->
+            let slName = "_tky_go_sl_" ++ @int.toString argIdx
+            let spName = "_tky_go_sp_" ++ @int.toString argIdx
+            let _ = @mutableBuffer.pushStr prepBuf ("    size_t " ++ slName ++ " = 0U;\n")
+            let _ = @mutableBuffer.pushStr prepBuf ("    uint8_t *" ++ spName ++ " = (" ++ name ++ " != NULL) ? tky_go_copy_slab(" ++ name ++ "->data, (size_t)" ++ name ++ "->len, &" ++ slName ++ ") : NULL;\n")
+            let _ = @mutableBuffer.pushStr cleanupBuf ("    if (" ++ spName ++ " != NULL) tky_go_free_buf(" ++ spName ++ ");\n")
+            @mutableBuffer.pushStr callArgsBuf (spName ++ ", " ++ slName)
+          | @foreign_go.GoUnit -> ()
+      emitGoDirectPrepAndCallArgs ps (i + 1) n (argIdx + 1) prepBuf callArgsBuf cleanupBuf
+
+fn emitGoDirectAdaptersLoop : Array @foreign_go.GoExportBinding -> Int -> Int -> MutableBuffer -> Unit
+fn emitGoDirectAdaptersLoop exps i n buf =
+  if i >= n then ()
+  else
+    let exp = @array.get exps i
+    let d = exp.decl
+    let rawSym = exp.cShimSym ++ "__raw"
+    let nonUnit = countNonUnitGoParams d.params 0 (@list.len d.params) 0
+    let _ = @mutableBuffer.pushStr buf ("extern bool " ++ rawSym ++ "(")
+    let _ = emitGoRawParams d.params 0 (@list.len d.params) 0 false buf
+    let _ = emitGoRawOutParam d.retTy (nonUnit > 0) buf
+    let _ = @mutableBuffer.pushStr buf ");\n"
+    let _ = @mutableBuffer.pushStr buf (goRetDirectCType d.retTy ++ " " ++ exp.cShimSym ++ "(")
+    let _ = emitGoDirectParams d.params 0 (@list.len d.params) 0 false buf
+    let _ = @mutableBuffer.pushStr buf ") {\n"
+    let prepBuf = @mutableBuffer.new ()
+    let callArgsBuf = @mutableBuffer.new ()
+    let cleanupBuf = @mutableBuffer.new ()
+    let _ = emitGoDirectPrepAndCallArgs d.params 0 (@list.len d.params) 0 prepBuf callArgsBuf cleanupBuf
+    let _ = @mutableBuffer.pushStr buf (@mutableBuffer.toString prepBuf)
+    let _ = @mutableBuffer.pushStr buf "    TkyGoOwnedErr _err = {0};\n"
+    let callArgs = @mutableBuffer.toString callArgsBuf
+    let comma = if nonUnit > 0 then ", " else ""
+    let cleanupStr = @mutableBuffer.toString cleanupBuf
+    let _ =
+      match d.retTy with
+        | @foreign_go.GoUnit ->
+          let _ = @mutableBuffer.pushStr buf ("    (void)" ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+        | @foreign_go.GoBool ->
+          let _ = @mutableBuffer.pushStr buf "    bool _out = false;\n"
+          let _ = @mutableBuffer.pushStr buf ("    bool _ok = " ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_out, &_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+          @mutableBuffer.pushStr buf "    return _ok ? _out : false;\n"
+        | @foreign_go.GoInt64 ->
+          let _ = @mutableBuffer.pushStr buf "    int64_t _out = 0;\n"
+          let _ = @mutableBuffer.pushStr buf ("    bool _ok = " ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_out, &_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+          @mutableBuffer.pushStr buf "    return _ok ? _out : 0;\n"
+        | @foreign_go.GoFloat64 ->
+          let _ = @mutableBuffer.pushStr buf "    double _out = 0.0;\n"
+          let _ = @mutableBuffer.pushStr buf ("    bool _ok = " ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_out, &_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+          @mutableBuffer.pushStr buf "    return _ok ? _out : 0.0;\n"
+        | @foreign_go.GoString ->
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_buf_free(&_tky_go_tls_buf);\n"
+          let _ = @mutableBuffer.pushStr buf ("    bool _ok = " ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_tky_go_tls_buf, &_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+          @mutableBuffer.pushStr buf "    return (_ok && _tky_go_tls_buf.ptr != NULL) ? (const char*)_tky_go_tls_buf.ptr : \"\";\n"
+        | @foreign_go.GoBytes ->
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_buf_free(&_tky_go_tls_buf);\n"
+          let _ = @mutableBuffer.pushStr buf ("    bool _ok = " ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_tky_go_tls_buf, &_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+          @mutableBuffer.pushStr buf "    return _ok ? _tky_go_tls_buf.ptr : NULL;\n"
+        | @foreign_go.GoSlab ->
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_buf_free(&_tky_go_tls_buf);\n"
+          let _ = @mutableBuffer.pushStr buf ("    bool _ok = " ++ rawSym ++ "(" ++ callArgs ++ comma ++ "&_tky_go_tls_buf, &_err);\n")
+          let _ = @mutableBuffer.pushStr buf cleanupStr
+          let _ = @mutableBuffer.pushStr buf "    tky_go_owned_err_free(&_err);\n"
+          @mutableBuffer.pushStr buf "    return _ok ? _tky_go_tls_buf.ptr : NULL;\n"
+    let _ = @mutableBuffer.pushStr buf "}\n\n"
+    emitGoDirectAdaptersLoop exps (i + 1) n buf
+
+fn emitGoDirectAdaptersC : Array @foreign_go.GoExportBinding -> String
+fn emitGoDirectAdaptersC exps =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf "/* Code generated by Tsukuyomi compiler/cli_driver. DO NOT EDIT. */\n"
+  let _ = @mutableBuffer.pushStr buf "#include \"tky_rt.h\"\n"
+  let _ = @mutableBuffer.pushStr buf "#include \"tky_go_bridge.h\"\n"
+  let _ = @mutableBuffer.pushStr buf "#include <stdbool.h>\n"
+  let _ = @mutableBuffer.pushStr buf "#include <stddef.h>\n"
+  let _ = @mutableBuffer.pushStr buf "#include <stdint.h>\n"
+  let _ = @mutableBuffer.pushStr buf "#include <string.h>\n\n"
+  let _ =
+    if goAdapterNeedsTlsBuf exps 0 (@array.len exps) then
+      @mutableBuffer.pushStr buf "static _Thread_local TkyGoOwnedBuf _tky_go_tls_buf = {0};\n\n"
+    else ()
+  let _ = emitGoDirectAdaptersLoop exps 0 (@array.len exps) buf
+  @mutableBuffer.toString buf
+
+fn appendGoRenameDefines : Array @foreign_go.GoExportBinding -> Int -> Int -> MutableArray String -> Unit
+fn appendGoRenameDefines exps i n out =
+  if i >= n then ()
+  else
+    let exp = @array.get exps i
+    let _ = @mutableArray.push out ("-D" ++ exp.cShimSym ++ "=" ++ exp.cShimSym ++ "__raw")
+    appendGoRenameDefines exps (i + 1) n out
+
+fn buildUnifiedGoBridgeIfNeeded :
+  @typ.CheckedWorkspace -> @mir.MirProgram -> String -> String -> String -> String ->
+  (Bool, String, List String, List String) ! [IoError] with { Fs, Env, Proc }
+fn buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir =
+  let liveDecls = collectLiveGoDecls checked mirProg
+  let probeCfg = @foreign_go.defaultGoArchiveBuildConfig (buildDir ++ "/go_bridge/out") "darwin"
+  match @foreign_go.planUnifiedGoArchive probeCfg liveDecls with
+    | @result.Err fErr ->
+      raise (IoError { message = "foreign go plan failed: " ++ @foreign_go.foreignGoErrorMessage fErr })
+    | @result.Ok @foreign_go.NoGoLinkRequired ->
+      (false, "", [], [])
+    | @result.Ok (@foreign_go.UnifiedGoArchive _) ->
+      let goBin = findGoBin ()
+      let targetOs = detectHostTargetOs ()
+      let absRepoRoot = resolveAbsPath repoRoot
+      let absProjDir = resolveAbsPath dir
+      let goWorkDir = buildDir ++ "/go_bridge"
+      let goUnifiedDir = goWorkDir ++ "/go_unified"
+      let cShimDir = goWorkDir ++ "/c_shim"
+      let goOutDir = goWorkDir ++ "/out"
+      let _ = @fs.mkdirAll goUnifiedDir
+      let _ = @fs.mkdirAll cShimDir
+      let _ = @fs.mkdirAll goOutDir
+      let absGoOutDir = resolveAbsPath goOutDir
+      let absBridgeInc = absRepoRoot ++ "/bridges/go/include"
+      let absBridgeC = absRepoRoot ++ "/bridges/go/csrc/tky_go_bridge.c"
+      let absTkygoDir = absRepoRoot ++ "/bridges/go/tkygo"
+      let cfg = @foreign_go.GoArchiveBuildConfig {
+        goBin = goBin,
+        bridgeIncludeDir = absBridgeInc,
+        tkygoImportPath = "tsukuyomi.dev/bridges/go/tkygo",
+        outDir = absGoOutDir,
+        archiveName = "libtky_go_bridge.a",
+        targetOs = targetOs
+      }
+      match @foreign_go.planUnifiedGoArchive cfg liveDecls with
+        | @result.Err fErr ->
+          raise (IoError { message = "foreign go emit failed: " ++ @foreign_go.foreignGoErrorMessage fErr })
+        | @result.Ok @foreign_go.NoGoLinkRequired ->
+          (false, "", [], [])
+        | @result.Ok (@foreign_go.UnifiedGoArchive plan) ->
+          let localMod = parseLocalGoModName dir
+          let goModText =
+            "module tsukuyomi.dev/tky_go_unified\n\n"
+              ++ "go 1.26.0\n\n"
+              ++ "require (\n"
+              ++ "\ttsukuyomi.dev/bridges/go/tkygo v0.0.0\n"
+              ++ (if @str.len localMod > 0 then "\t" ++ localMod ++ " v0.0.0\n" else "")
+              ++ ")\n\n"
+              ++ "replace tsukuyomi.dev/bridges/go/tkygo => " ++ absTkygoDir ++ "\n"
+              ++ (if @str.len localMod > 0 then "replace " ++ localMod ++ " => " ++ absProjDir ++ "\n" else "")
+          let _ = @fs.writeFile (goUnifiedDir ++ "/go.mod") goModText
+          let _ = @fs.writeFile (goUnifiedDir ++ "/" ++ plan.unifiedMainGoRelPath) plan.unifiedMainGoSource
+          let hdrPath = cShimDir ++ "/" ++ plan.unifiedHeaderRelPath
+          let shimCPath = cShimDir ++ "/" ++ plan.unifiedCShimRelPath
+          let adaptCPath = cShimDir ++ "/tky_go_direct_adapters.c"
+          let _ = @fs.writeFile hdrPath plan.unifiedHeaderSource
+          let _ = @fs.writeFile shimCPath plan.unifiedCShimSource
+          let _ = @fs.writeFile adaptCPath (emitGoDirectAdaptersC plan.exports)
+          let (grc, _, gerr) = @proc.capture "/bin/sh" [
+            "-c",
+            "cd \"$1\" && shift && exec \"$@\"",
+            "_",
+            goUnifiedDir,
+            "/usr/bin/env",
+            "CGO_ENABLED=1",
+            goBin,
+            "build",
+            "-buildmode=c-archive",
+            "-trimpath",
+            "-o",
+            plan.archivePath,
+            "."
+          ]
+          if grc != 0 then
+            raise (IoError { message = "go build -buildmode=c-archive failed (exit " ++ @int.toString grc ++ "): " ++ @str.trim gerr })
+          else
+            let bridgeObj = cShimDir ++ "/tky_go_bridge.o"
+            let shimObj = cShimDir ++ "/tky_go_unified.o"
+            let adaptObj = cShimDir ++ "/tky_go_direct_adapters.o"
+            let (brc, _, berr) = @proc.capture "/usr/bin/clang" [
+              "-std=c11", "-O2", "-I" ++ absBridgeInc, "-c", absBridgeC, "-o", bridgeObj
+            ]
+            if brc != 0 then
+              raise (IoError { message = "clang failed compiling tky_go_bridge.c: " ++ @str.trim berr })
+            else
+              let shimArgs = @mutableArray.new ()
+              let _ = appendStrings ["-std=c11", "-O2", "-I" ++ absBridgeInc, "-I" ++ cShimDir, "-I" ++ absGoOutDir] 0 5 shimArgs
+              let _ = appendGoRenameDefines plan.exports 0 (@array.len plan.exports) shimArgs
+              let _ = appendStrings ["-c", shimCPath, "-o", shimObj] 0 4 shimArgs
+              let (src, _, serr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList shimArgs)
+              if src != 0 then
+                raise (IoError { message = "clang failed compiling tky_go_unified.c: " ++ @str.trim serr })
+              else
+                let (arc, _, aerr) = @proc.capture "/usr/bin/clang" [
+                  "-std=c11", "-O2",
+                  "-I" ++ absBridgeInc, "-I" ++ cShimDir, "-I" ++ absGoOutDir, "-I" ++ incDir,
+                  "-c", adaptCPath, "-o", adaptObj
+                ]
+                if arc != 0 then
+                  raise (IoError { message = "clang failed compiling tky_go_direct_adapters.c: " ++ @str.trim aerr })
+                else
+                  (true, plan.archivePath, [bridgeObj, shimObj, adaptObj], @array.toList plan.platformLinkFlags)
+
 fn resolveKotlinToolchain : Unit -> (String, String, String, String) ! [IoError] with { Fs, Env, Proc }
 fn resolveKotlinToolchain () =
   let envJavaHome = @env.getOr "JAVA_HOME" ""
@@ -542,6 +928,143 @@ fn makeBuildStats plan codegenSkipped linkSkipped elapsedMs =
     elapsedMs = safeElapsed
   }
 
+fn dummyFnInfoForGo : Unit -> @typ.FnInfo
+fn dummyFnInfoForGo () =
+  @typ.FnInfo {
+    name = "",
+    vis = @syn.VisPrivate,
+    params = [],
+    paramTys = [],
+    retTy = @typ.TUnit,
+    effects = @typ.pureRow (),
+    hasExplicitSig = false,
+    reqExprs = [],
+    ensExprs = [],
+    body = @syn.EUnit (@syn.Span { file = "", line = 0, col = 0 }),
+    span = @syn.Span { file = "", line = 0, col = 0 }
+  }
+
+fn tyToGoReverseAbi : @typ.Ty -> Option @foreign_go.GoAbiType
+fn tyToGoReverseAbi ty =
+  match ty with
+    | @typ.TUnit -> Some @foreign_go.GoUnit
+    | @typ.TBool -> Some @foreign_go.GoBool
+    | @typ.TInt -> Some @foreign_go.GoInt64
+    | @typ.TString -> Some @foreign_go.GoString
+    | @typ.TSlab _ -> Some @foreign_go.GoSlab
+    | @typ.TArray inner ->
+      match inner with
+        | @typ.TInt -> Some @foreign_go.GoBytes
+        | @typ.TRefined _ base ->
+          match base with
+            | @typ.TInt -> Some @foreign_go.GoBytes
+            | _ -> None
+        | _ -> None
+    | @typ.TRefined _ inner -> tyToGoReverseAbi inner
+    | _ -> None
+
+fn mapParamsToGoReverseAbi : List @typ.Ty -> Int -> Int -> MutableArray @foreign_go.GoAbiType -> Option (List @foreign_go.GoAbiType)
+fn mapParamsToGoReverseAbi ps i n out =
+  if i >= n then Some (@mutableArray.toList out)
+  else
+    match tyToGoReverseAbi (@list.get ps i) with
+      | None -> None
+      | Some gty ->
+        let _ = @mutableArray.push out gty
+        mapParamsToGoReverseAbi ps (i + 1) n out
+
+fn upperAsciiByte : Int -> Int
+fn upperAsciiByte b =
+  if b >= 97 && b <= 122 then b - 32 else b
+
+fn pascalGoLoop : String -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn pascalGoLoop s i n capNext buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let isAlnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+    if not isAlnum then
+      pascalGoLoop s (i + 1) n true buf
+    else
+      let outB = if capNext then upperAsciiByte b else b
+      let _ = @mutableBuffer.pushByte buf outB
+      pascalGoLoop s (i + 1) n false buf
+
+fn toPascalGoName : String -> String
+fn toPascalGoName raw =
+  let buf = @mutableBuffer.new ()
+  let _ = pascalGoLoop raw 0 (@str.len raw) true buf
+  let s = @mutableBuffer.toString buf
+  if @str.len s == 0 then "ExportFn"
+  else
+    let c0 = @str.byteAt s 0
+    if c0 >= 65 && c0 <= 90 then s
+    else "Fn" ++ s
+
+fn uniqueGoFuncName : String -> Int -> Set String -> String
+fn uniqueGoFuncName base suffix used =
+  let cand = if suffix == 0 then base else base ++ "_" ++ @int.toString suffix
+  if @set.has used cand then uniqueGoFuncName base (suffix + 1) used else cand
+
+fn isPrivateVisGo : @syn.Vis -> Bool
+fn isPrivateVisGo v =
+  match v with
+    | @syn.VisPrivate -> true
+    | _ -> false
+
+fn wsHasMainPkgGo : List @typ.CheckedPkg -> Int -> Int -> Bool
+fn wsHasMainPkgGo pkgs i n =
+  if i >= n then false
+  else if (@list.get pkgs i).isMain then true
+  else wsHasMainPkgGo pkgs (i + 1) n
+
+fn collectPkgGoReverseExports : @typ.CheckedPkg -> List String -> Int -> Int -> Set String -> MutableArray @foreign_go.TkyExportDecl -> Set String
+fn collectPkgGoReverseExports pkg names i n used out =
+  if i >= n then used
+  else
+    let fname = @list.get names i
+    let finfo = @mutableMap.getOr pkg.fns fname (dummyFnInfoForGo ())
+    let nextUsed =
+      if isPrivateVisGo finfo.vis || fname == "main" then
+        used
+      else
+        match mapParamsToGoReverseAbi finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ()) with
+          | None -> used
+          | Some goParams ->
+            match tyToGoReverseAbi finfo.retTy with
+              | None -> used
+              | Some goRet ->
+                let baseGo = toPascalGoName fname
+                let goName = uniqueGoFuncName baseGo 0 used
+                let _ = @mutableArray.push out (@foreign_go.TkyExportDecl {
+                  cSymbol = "tky_export_" ++ @pkg.sanitizeIdent fname,
+                  goFuncName = goName,
+                  docComment = "exported from " ++ pkg.path ++ "." ++ fname,
+                  params = goParams,
+                  retTy = goRet,
+                  canFail = @list.len (@mutableMap.keys finfo.effects.errors) > 0
+                })
+                @set.add used goName
+    collectPkgGoReverseExports pkg names (i + 1) n nextUsed out
+
+fn collectAllGoReverseExports : List @typ.CheckedPkg -> Int -> Int -> Bool -> Set String -> MutableArray @foreign_go.TkyExportDecl -> List @foreign_go.TkyExportDecl
+fn collectAllGoReverseExports pkgs i n hasMain used out =
+  if i >= n then @mutableArray.toList out
+  else
+    let pkg = @list.get pkgs i
+    let includePkg = if hasMain then pkg.isMain else not pkg.isStd
+    let nextUsed =
+      if includePkg && not pkg.isStd then
+        collectPkgGoReverseExports pkg pkg.fnNames 0 (@list.len pkg.fnNames) used out
+      else
+        used
+    collectAllGoReverseExports pkgs (i + 1) n hasMain nextUsed out
+
+pub fn collectWorkspaceGoReverseExports : @typ.CheckedWorkspace -> List @foreign_go.TkyExportDecl
+pub fn collectWorkspaceGoReverseExports checked =
+  let hasMain = wsHasMainPkgGo checked.packages 0 (@list.len checked.packages)
+  collectAllGoReverseExports checked.packages 0 (@list.len checked.packages) hasMain (@set.empty ()) (@mutableArray.new ())
+
 fn emitGoReverseIfRequested : @typ.CheckedWorkspace -> String -> String -> Unit ! [IoError] with { Fs }
 fn emitGoReverseIfRequested checked buildDir modName =
   let goDir = buildDir ++ "/go"
@@ -555,8 +1078,8 @@ fn emitGoReverseIfRequested checked buildDir modName =
     libName = stem,
     libDir = "../c"
   }
-  let _ = checked
-  match @foreign_go.emitGoReverseBindings cfg [] with
+  let exports = collectWorkspaceGoReverseExports checked
+  match @foreign_go.emitGoReverseBindings cfg exports with
     | @result.Err fErr ->
       raise (IoError { message = "emit-go failed: " ++ @foreign_go.foreignGoErrorMessage fErr })
     | @result.Ok out ->
@@ -566,9 +1089,9 @@ fn emitGoReverseIfRequested checked buildDir modName =
 -- ---- Native C11 & Cranelift Builders ----
 
 fn buildNativeWithGraph :
-  @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool ->
+  @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool -> Bool ->
   (String, List String) ! [IoError] with { Fs, Env, Proc }
-fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKit enableAndroid =
+fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enableAppKit enableAndroid =
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let hasMain = hasMainFn checked.packages 0 (@list.len checked.packages)
   let lmode = if hasMain then (if emitHeader then @mir.ModeMainAndExports else @mir.ModeMain) else @mir.ModeLibrary
@@ -586,6 +1109,8 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
   let usesIbex = @list.len mirProg.tsForeignDecls > 0
   let usesSwift = @list.len mirProg.swiftForeignDecls > 0
   let usesKotlin = @list.len mirProg.kotlinForeignDecls > 0
+  let (usesGo, goArchive, goObjs, goFlags) =
+    buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir
   let ibexDir = if usesIbex then findIbexDir dir else ""
   let ibexInc = ibexDir ++ "/include"
   let ibexLib = ibexDir ++ "/target/release/libtky_ibex.a"
@@ -611,6 +1136,7 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
         let objVec = @mutableArray.new ()
         let _ = @mutableArray.push objVec libObj
         let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir objVec
+        let _ = if usesGo then appendStrings goObjs 0 (@list.len goObjs) objVec else ()
         let arArgs = @mutableArray.new ()
         let _ = appendStrings ["rcs", staticLib] 0 2 arArgs
         let _ = appendStrings (@mutableArray.toList objVec) 0 (@mutableArray.len objVec) arArgs
@@ -619,6 +1145,8 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
           raise (IoError { message = "ar failed creating staticlib (exit " ++ @int.toString arc ++ ")" })
         else ()
     else ()
+  let _ = if emitGo then emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
+  let goOutFiles = if emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
   let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem
   if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
     let mainObj = cDir ++ "/" ++ stem ++ ".o"
@@ -636,10 +1164,17 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
     else
       let cObjVec = @mutableArray.new ()
       let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+      let _ =
+        if usesGo then
+          let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
+          let _ = @mutableArray.push cObjVec goArchive
+          appendStrings goFlags 0 (@list.len goFlags) cObjVec
+        else ()
       let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
       let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
-      let outputs = if emitHeader then [binPath, hdrPath, staticLib] else [binPath]
-      (binPath, outputs)
+      let outVec = @mutableArray.fromList (if emitHeader then [binPath, hdrPath, staticLib] else [binPath])
+      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+      (binPath, @mutableArray.toList outVec)
   else if usesKotlin then
     let extraObjs = @mutableArray.new ()
     let _ =
@@ -647,10 +1182,17 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
         let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
         appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
       else ()
+    let _ =
+      if usesGo then
+        let _ = appendStrings goObjs 0 (@list.len goObjs) extraObjs
+        let _ = @mutableArray.push extraObjs goArchive
+        appendStrings goFlags 0 (@list.len goFlags) extraObjs
+      else ()
     let (dylibPath, jarPath, _) =
       buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false enableAndroid
-    let outputs = if @str.len mirProg.entryFn > 0 then [binPath, dylibPath, jarPath] else [dylibPath, jarPath]
-    (binPath, outputs)
+    let outVec = @mutableArray.fromList (if @str.len mirProg.entryFn > 0 then [binPath, dylibPath, jarPath] else [dylibPath, jarPath])
+    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+    (binPath, @mutableArray.toList outVec)
   else
     let _ =
       if @str.len mirProg.entryFn > 0 then
@@ -663,9 +1205,15 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
         let _ = if usesIbex then @mutableArray.push clangArgs ("-I" ++ ibexInc) else ()
         let _ = @mutableArray.push clangArgs cPath
         let _ = appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
+        let _ =
+          if usesGo then
+            let _ = appendStrings goObjs 0 (@list.len goObjs) clangArgs
+            @mutableArray.push clangArgs goArchive
+          else ()
         let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
         let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
         let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
+        let _ = if usesGo then appendStrings goFlags 0 (@list.len goFlags) clangArgs else ()
         let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
         let _ = appendStrings ["-o", binPath] 0 2 clangArgs
         let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
@@ -673,17 +1221,19 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader enableAppKi
           raise (IoError { message = "clang failed with exit code " ++ @int.toString rc })
         else ()
       else ()
-    let outputs =
+    let baseOuts =
       if @str.len mirProg.entryFn > 0 then
         if emitHeader then [binPath, hdrPath, staticLib] else [binPath]
       else
         if emitHeader then [cPath, hdrPath, staticLib] else [cPath]
-    (binPath, outputs)
+    let outVec = @mutableArray.fromList baseOuts
+    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+    (binPath, @mutableArray.toList outVec)
 
 fn buildCraneliftWithGraph :
-  @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool ->
+  @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool ->
   (@clgen.CraneliftBuildOutput, List String) ! [IoError] with { Fs, Env, Proc }
-fn buildCraneliftWithGraph graph dir buildDir outBinOverride enableAppKit enableAndroid =
+fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit enableAndroid =
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let hasMain = hasMainFn checked.packages 0 (@list.len checked.packages)
   let lmode = if hasMain then @mir.ModeMain else @mir.ModeLibrary
@@ -698,6 +1248,10 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride enableAppKit enable
   let ibexLib = if usesIbex then ibexDir ++ "/target/release/libtky_ibex.a" else ""
   let usesSwift = @list.len mirProg.swiftForeignDecls > 0
   let usesKotlin = @list.len mirProg.kotlinForeignDecls > 0
+  let (usesGo, goArchive, goObjs, goFlags) =
+    buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir
+  let _ = if emitGo then emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
+  let goOutFiles = if emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
   let useCompatCopy = @str.len outBinOverride == 0
   let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
   if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
@@ -707,11 +1261,18 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride enableAppKit enable
     let _ = @fs.mkdirAll cDir
     let cObjVec = @mutableArray.new ()
     let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+    let _ =
+      if usesGo then
+        let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
+        let _ = @mutableArray.push cObjVec goArchive
+        appendStrings goFlags 0 (@list.len goFlags) cObjVec
+      else ()
     let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
     let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
     let _ = if useCompatCopy then copyFileChecked binPath compatPath else ()
-    let outputs = if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath]
-    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, outputs)
+    let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
+    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec)
   else if usesKotlin then
     let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
     let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
@@ -721,21 +1282,57 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride enableAppKit enable
         let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
         appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
       else ()
+    let _ =
+      if usesGo then
+        let _ = appendStrings goObjs 0 (@list.len goObjs) extraObjs
+        let _ = @mutableArray.push extraObjs goArchive
+        appendStrings goFlags 0 (@list.len goFlags) extraObjs
+      else ()
     let (dylibPath, jarPath, _) =
       buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true enableAndroid
     let _ = if useCompatCopy && @str.len mirProg.entryFn > 0 then copyFileChecked binPath compatPath else ()
-    let outputs =
+    let baseOuts =
       if useCompatCopy && @str.len mirProg.entryFn > 0 then [objPath, binPath, compatPath, dylibPath, jarPath]
       else [objPath, binPath, dylibPath, jarPath]
-    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, outputs)
+    let outVec = @mutableArray.fromList baseOuts
+    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec)
+  else if usesGo && @str.len mirProg.entryFn > 0 then
+    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+    let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+    let cDir = buildDir ++ "/c"
+    let _ = @fs.mkdirAll cDir
+    let cObjVec = @mutableArray.new ()
+    let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+    let clangArgs = @mutableArray.new ()
+    let _ = @mutableArray.push clangArgs objPath
+    let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
+    let _ = appendStrings goObjs 0 (@list.len goObjs) clangArgs
+    let _ = @mutableArray.push clangArgs goArchive
+    let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+    let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+    let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
+    let _ = appendStrings goFlags 0 (@list.len goFlags) clangArgs
+    let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
+    let _ = appendStrings ["-o", binPath] 0 2 clangArgs
+    let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
+    if rc != 0 then
+      raise (IoError { message = "clang failed linking cranelift object with Go archive (exit " ++ @int.toString rc ++ ")" })
+    else
+      let _ = if useCompatCopy then copyFileChecked binPath compatPath else ()
+      let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
+      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+      (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec)
   else
     let out = @clgen.buildCraneliftWithIbexAndMeta mirProg optMeta dir outBinOverride incDir rtLib ibexLib
-    let outputs =
+    let baseOuts =
       if @str.len mirProg.entryFn > 0 then
         if useCompatCopy then [out.objectPath, out.binaryPath, compatPath]
         else [out.objectPath, out.binaryPath]
       else [out.objectPath]
-    (out, outputs)
+    let outVec = @mutableArray.fromList baseOuts
+    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+    (out, @mutableArray.toList outVec)
 
 -- ---- 3-Target Wasm Builder (`wasm-core`, `wasm-jspi`, `wasm-cm`) ----
 
@@ -746,6 +1343,7 @@ fn buildWasmTarget g graph buildDir artOpts forceEmitJs outOverride =
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMainAndExports
   let _ = rejectForeignForWasm mirProg artOpts.target
+  let _ = rejectGoForeignForWasm checked mirProg artOpts.target
   let _ = emitUiPlansIfAny checked buildDir
   let wStem = resolveWasmArtifactStem mirProg.moduleName
   let rawStem = moduleStem mirProg.moduleName
@@ -886,19 +1484,27 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       (wasmPath, exp, wasmPath, sec)
     else if effBackend == "cranelift" then
       let objPath = buildDir ++ "/cranelift/" ++ nStem ++ ".o"
+      let goExp = if bOpts.emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
       if @str.len bOpts.outPath > 0 then
-        (bOpts.outPath, [objPath, bOpts.outPath], objPath, bOpts.outPath)
+        let ev = @mutableArray.fromList [objPath, bOpts.outPath]
+        let _ = appendStrings goExp 0 (@list.len goExp) ev
+        (bOpts.outPath, @mutableArray.toList ev, objPath, bOpts.outPath)
       else
         let binPath = buildDir ++ "/" ++ nStem
         let compatPath = buildDir ++ "/" ++ nStem ++ "_cranelift"
-        (binPath, [objPath, binPath, compatPath], objPath, binPath)
+        let ev = @mutableArray.fromList [objPath, binPath, compatPath]
+        let _ = appendStrings goExp 0 (@list.len goExp) ev
+        (binPath, @mutableArray.toList ev, objPath, binPath)
     else
       let cDir = buildDir ++ "/c"
       let binPath = if @str.len bOpts.outPath > 0 then bOpts.outPath else buildDir ++ "/" ++ nStem
       let hdrPath = cDir ++ "/" ++ nStem ++ "_abi.h"
       let staticLib = cDir ++ "/lib" ++ nStem ++ ".a"
-      let exp = if artOpts.emitHeader then [binPath, hdrPath, staticLib] else [binPath]
-      (binPath, exp, binPath, "")
+      let baseExp = if artOpts.emitHeader then [binPath, hdrPath, staticLib] else [binPath]
+      let ev = @mutableArray.fromList baseExp
+      let goExp = if bOpts.emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
+      let _ = appendStrings goExp 0 (@list.len goExp) ev
+      (binPath, @mutableArray.toList ev, binPath, "")
   if g.dryRun then
     let plan = @cache.planBuildCache dir graph cacheTarget effBackend artOpts.emitHeader compilerId outKey expectedOutputs true
     let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
@@ -914,14 +1520,12 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
       (wOut, sOut, stats)
     else if effBackend == "cranelift" then
-      let (out, outputs) = buildCraneliftWithGraph graph dir buildDir bOpts.outPath enableAppKit enableAndroid
-      let _ = if bOpts.emitGo then emitGoReverseIfRequested (@typ.checkWorkspaceWithMode graph @typ.ModeNormal) buildDir graph.moduleName else ()
+      let (out, outputs) = buildCraneliftWithGraph graph dir buildDir bOpts.outPath bOpts.emitGo enableAppKit enableAndroid
       let _ = @cache.commitBuildCache dir plan cacheTarget effBackend compilerId outputs
       let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
       (out.objectPath, out.binaryPath, stats)
     else
-      let (binPath, outputs) = buildNativeWithGraph graph dir buildDir bOpts.outPath artOpts.emitHeader enableAppKit enableAndroid
-      let _ = if bOpts.emitGo then emitGoReverseIfRequested (@typ.checkWorkspaceWithMode graph @typ.ModeNormal) buildDir graph.moduleName else ()
+      let (binPath, outputs) = buildNativeWithGraph graph dir buildDir bOpts.outPath artOpts.emitHeader bOpts.emitGo enableAppKit enableAndroid
       let _ = @cache.commitBuildCache dir plan cacheTarget effBackend compilerId outputs
       let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
       (binPath, "", stats)
@@ -1138,10 +1742,28 @@ pub fn execPackage g pOpts =
     let _ = if not g.quiet then @io.println ("Packaged " ++ resolved.canonicalName ++ ": " ++ plan.bundleRoot ++ " (" ++ @int.toString (@array.len written) ++ " files)") else ()
     plan.bundleRoot
 
+fn pad3Ms : Int -> String
+fn pad3Ms ms =
+  if ms < 10 then "00" ++ @int.toString ms
+  else if ms < 100 then "0" ++ @int.toString ms
+  else @int.toString ms
+
+fn formatSleepSeconds : Int -> String
+fn formatSleepSeconds rawMs =
+  let eff = if rawMs <= 0 then 1 else rawMs
+  let secs = eff / 1000
+  let rem = eff - (secs * 1000)
+  @int.toString secs ++ "." ++ pad3Ms rem
+
+fn sleepIntervalMs : Int -> Unit ! [IoError] with { Proc }
+fn sleepIntervalMs effMs =
+  let _ = @proc.run "/bin/sleep" [formatSleepSeconds effMs]
+  ()
+
 fn devWatchLoop : GlobalOpts -> DevOpts -> @app_cli.DirSnapshot -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock }
 fn devWatchLoop g dOpts prevSnap =
   let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
-  let _ = @clock.sleepMs effMs
+  let _ = sleepIntervalMs effMs
   let currSnap = @app_cli.captureSnapshot dOpts.dir
   let diff = @app_cli.diffSnapshots prevSnap currSnap
   let _ =
