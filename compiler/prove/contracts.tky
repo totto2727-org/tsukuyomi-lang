@@ -1,0 +1,876 @@
+-- Contract (`requires`/`ensures`/`where`) and `flow` workspace prover for Tsukuyomi
+
+pub(all) record ContractProofResult {
+  fnName : String,
+  kind : String,
+  file : String,
+  line : Int,
+  col : Int,
+  passed : Bool,
+  outcome : String
+}
+
+pub(all) record ProofReport {
+  contracts : List ContractProofResult,
+  flows : List FlowProofResult
+}
+
+fn dummySpan : Unit -> @syn.Span
+fn dummySpan () = @syn.Span { file = "", line = 1, col = 1 }
+
+fn dummyDef : Unit -> @typ.DefId
+fn dummyDef () = @typ.DefId { pkg = -1, name = "" }
+
+fn dummyFn : Unit -> @typ.FnInfo
+fn dummyFn () =
+  @typ.FnInfo {
+    name = "",
+    vis = @syn.VisPrivate,
+    params = [],
+    paramTys = [],
+    retTy = @typ.TUnit,
+    effects = @typ.pureRow (),
+    hasExplicitSig = false,
+    reqExprs = [],
+    ensExprs = [],
+    body = @syn.EUnit (dummySpan ()),
+    span = dummySpan ()
+  }
+
+fn dummyRefi : Unit -> @typ.RefinementInfo
+fn dummyRefi () =
+  @typ.RefinementInfo {
+    id = dummyDef (),
+    vis = @syn.VisPrivate,
+    baseTy = @typ.TInt,
+    predicate = @syn.EBool true (dummySpan ()),
+    span = dummySpan ()
+  }
+
+fn dummyAdt : Unit -> @typ.AdtInfo
+fn dummyAdt () =
+  @typ.AdtInfo {
+    id = dummyDef (),
+    vis = @syn.VisPrivate,
+    typeParams = [],
+    variants = [],
+    span = dummySpan ()
+  }
+
+fn dummyFlow : Unit -> @typ.FlowInfo
+fn dummyFlow () =
+  @typ.FlowInfo {
+    id = dummyDef (),
+    name = "",
+    vis = @syn.VisPrivate,
+    adtId = dummyDef (),
+    initState = "",
+    steps = [],
+    terminals = [],
+    invariants = [],
+    span = dummySpan ()
+  }
+
+fn exprSpan : @syn.Expr -> @syn.Span
+fn exprSpan e =
+  match e with
+    | @syn.EInt _ sp -> sp
+    | @syn.EBool _ sp -> sp
+    | @syn.EStr _ sp -> sp
+    | @syn.EUnit sp -> sp
+    | @syn.EVar q -> q.span
+    | @syn.ECapOp _ _ sp -> sp
+    | @syn.EOpTable _ sp -> sp
+    | @syn.ETuple _ sp -> sp
+    | @syn.EList _ sp -> sp
+    | @syn.ERecordLit _ _ sp -> sp
+    | @syn.EField _ _ sp -> sp
+    | @syn.EApp _ _ sp -> sp
+    | @syn.EUnary _ _ sp -> sp
+    | @syn.EBinary _ _ _ sp -> sp
+    | @syn.EIf _ _ _ sp -> sp
+    | @syn.EMatch _ _ sp -> sp
+    | @syn.EBlock _ sp -> sp
+    | @syn.ELam _ _ sp -> sp
+    | @syn.ERaise _ sp -> sp
+    | @syn.ECatch _ _ sp -> sp
+    | @syn.EProvide _ _ sp -> sp
+    | @syn.EProvideMerge _ _ sp -> sp
+    | @syn.EHandle _ _ _ _ _ sp -> sp
+
+fn cloneLinMap : Map LinExpr -> Map LinExpr
+fn cloneLinMap m =
+  let out = @map.new ()
+  let ks = @map.keys m
+  let _ = copyLinKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyLinKeys : Map LinExpr -> List String -> Int -> Int -> Map LinExpr -> Unit
+fn copyLinKeys src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = @map.set dst k (@map.getOr src k (linConst 0))
+    copyLinKeys src ks (i + 1) n dst
+
+fn appendProps : List Prop -> Prop -> List Prop
+fn appendProps xs p =
+  let out = @vec.new ()
+  let _ = pushProps xs 0 (@list.len xs) out
+  let _ = @vec.push out p
+  @vec.toList out
+
+fn pushProps : List Prop -> Int -> Int -> Vec Prop -> Unit
+fn pushProps xs i n out =
+  if i >= n then ()
+  else
+    let _ = @vec.push out (@list.get xs i)
+    pushProps xs (i + 1) n out
+
+fn linSubst : LinExpr -> String -> LinExpr -> LinExpr
+fn linSubst e varName repl =
+  let c = linCoeff e varName
+  if c == 0 then e
+  else
+    let withoutVar = linSub e (linScale c (linVar varName))
+    linAdd withoutVar (linScale c repl)
+
+fn propSubst : Prop -> String -> LinExpr -> Prop
+fn propSubst p varName repl =
+  match p with
+    | PTrue -> PTrue
+    | PFalse -> PFalse
+    | PLe a b -> PLe (linSubst a varName repl) (linSubst b varName repl)
+    | PLt a b -> PLt (linSubst a varName repl) (linSubst b varName repl)
+    | PGe a b -> PGe (linSubst a varName repl) (linSubst b varName repl)
+    | PGt a b -> PGt (linSubst a varName repl) (linSubst b varName repl)
+    | PEq a b -> PEq (linSubst a varName repl) (linSubst b varName repl)
+    | PNeq a b -> PNeq (linSubst a varName repl) (linSubst b varName repl)
+    | PAnd a b -> PAnd (propSubst a varName repl) (propSubst b varName repl)
+    | POr a b -> POr (propSubst a varName repl) (propSubst b varName repl)
+    | PNot inner -> PNot (propSubst inner varName repl)
+
+fn exprToLin : @syn.Expr -> Map LinExpr -> (Bool, LinExpr)
+fn exprToLin e env =
+  match e with
+    | @syn.EInt n _ -> (true, linConst n)
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 then
+        if @map.has env q.name then
+          (true, @map.getOr env q.name (linVar q.name))
+        else
+          (true, linVar q.name)
+      else
+        (false, linConst 0)
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg ->
+          let (ok, l) = exprToLin inner env
+          if ok then (true, linScale (-1) l) else (false, linConst 0)
+        | _ -> (false, linConst 0)
+    | @syn.EBinary op lhs rhs _ ->
+      let (okL, l) = exprToLin lhs env
+      let (okR, r) = exprToLin rhs env
+      if not okL || not okR then
+        (false, linConst 0)
+      else
+        match op with
+          | @syn.OpAdd -> (true, linAdd l r)
+          | @syn.OpSub -> (true, linSub l r)
+          | @syn.OpMul ->
+            if @list.len l.terms == 0 then
+              (true, linScale l.constant r)
+            else if @list.len r.terms == 0 then
+              (true, linScale r.constant l)
+            else
+              (false, linConst 0)
+          | _ -> (false, linConst 0)
+    | _ -> (false, linConst 0)
+
+fn exprToProp : @syn.Expr -> Map LinExpr -> (Bool, Prop)
+fn exprToProp e env =
+  match e with
+    | @syn.EBool b _ -> (true, if b then PTrue else PFalse)
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNot ->
+          let (ok, p) = exprToProp inner env
+          if ok then (true, PNot p) else (false, PTrue)
+        | _ -> (false, PTrue)
+    | @syn.EBinary op lhs rhs _ ->
+      match op with
+        | @syn.OpAnd ->
+          let (okL, l) = exprToProp lhs env
+          let (okR, r) = exprToProp rhs env
+          if okL && okR then (true, PAnd l r) else (false, PTrue)
+        | @syn.OpOr ->
+          let (okL, l) = exprToProp lhs env
+          let (okR, r) = exprToProp rhs env
+          if okL && okR then (true, POr l r) else (false, PTrue)
+        | _ ->
+          let (okL, l) = exprToLin lhs env
+          let (okR, r) = exprToLin rhs env
+          if not okL || not okR then
+            (false, PTrue)
+          else
+            match op with
+              | @syn.OpLt -> (true, PLt l r)
+              | @syn.OpLe -> (true, PLe l r)
+              | @syn.OpGt -> (true, PGt l r)
+              | @syn.OpGe -> (true, PGe l r)
+              | @syn.OpEq -> (true, PEq l r)
+              | @syn.OpNeq -> (true, PNeq l r)
+              | _ -> (false, PTrue)
+    | _ -> (false, PTrue)
+
+fn formatWitnessLoop : List (String, Int) -> Int -> Int -> Buf -> Unit
+fn formatWitnessLoop ws i n buf =
+  if i >= n then ()
+  else
+    let (k, v) = @list.get ws i
+    let _ = if i > 0 then @buf.pushStr buf ", " else ()
+    let _ = @buf.pushStr buf (k ++ " = " ++ @int.toString v)
+    formatWitnessLoop ws (i + 1) n buf
+
+fn formatOutcome : SolveResult -> (Bool, String)
+fn formatOutcome res =
+  match res with
+    | Unsat -> (true, "PROVED")
+    | Sat witness ->
+      let b = @buf.new ()
+      let _ = @buf.pushStr b "COUNTEREXAMPLE { "
+      let _ = formatWitnessLoop witness 0 (@list.len witness) b
+      let _ = @buf.pushStr b " }"
+      (false, @buf.toString b)
+
+record ContractCtx {
+  ws : @typ.CheckedWorkspace,
+  pkgId : Int,
+  finfo : @typ.FnInfo,
+  nextTmp : Ref,
+  results : Vec ContractProofResult
+}
+
+fn freshTmpVar : ContractCtx -> String -> String
+fn freshTmpVar ctx prefix =
+  let id = @ref.inc ctx.nextTmp
+  "_" ++ prefix ++ "_" ++ @int.toString id
+
+fn resolvePkgId : ContractCtx -> @syn.QName -> Int
+fn resolvePkgId ctx q =
+  if @str.len q.alias == 0 then
+    ctx.pkgId
+  else
+    let curPkg = @list.get ctx.ws.packages ctx.pkgId
+    @map.getOr curPkg.imports q.alias (-1)
+
+fn lookupRefiProp : @typ.CheckedWorkspace -> @typ.DefId -> LinExpr -> (Bool, Prop)
+fn lookupRefiProp ws defId target =
+  if defId.pkg < 0 || defId.pkg >= @list.len ws.packages then
+    (false, PTrue)
+  else
+    let pkg = @list.get ws.packages defId.pkg
+    if not (@map.has pkg.refinements defId.name) then
+      (false, PTrue)
+    else
+      let refi = @map.getOr pkg.refinements defId.name (dummyRefi ())
+      let (ok, f) = exprToProp refi.predicate (@map.new ())
+      if ok then (true, propSubst f "self" target) else (false, PTrue)
+
+fn addParamHyps : ContractCtx -> List String -> List @typ.Ty -> Int -> Int -> List Prop -> List Prop
+fn addParamHyps ctx pnames ptys i n hyps =
+  if i >= n then hyps
+  else
+    let pname = @list.get pnames i
+    let pty = @list.get ptys i
+    let nextHyps =
+      match pty with
+        | @typ.TRefined defId _ ->
+          let (ok, f) = lookupRefiProp ctx.ws defId (linVar pname)
+          if ok then appendProps hyps f else hyps
+        | _ -> hyps
+    addParamHyps ctx pnames ptys (i + 1) n nextHyps
+
+fn addReqHyps : List @syn.Expr -> Int -> Int -> Map LinExpr -> List Prop -> List Prop
+fn addReqHyps reqs i n env hyps =
+  if i >= n then hyps
+  else
+    let (ok, f) = exprToProp (@list.get reqs i) env
+    let nextHyps = if ok then appendProps hyps f else hyps
+    addReqHyps reqs (i + 1) n env nextHyps
+
+fn assumeCallPost : ContractCtx -> @syn.Expr -> LinExpr -> Map LinExpr -> List Prop -> List Prop
+fn assumeCallPost ctx e target env hyps =
+  match e with
+    | @syn.EApp callee args _ ->
+      match callee with
+        | @syn.ECapOp cap op _ ->
+          if op == "decode" then
+            let pid = resolvePkgId ctx cap
+            if pid >= 0 && pid < @list.len ctx.ws.packages then
+              let pkg = @list.get ctx.ws.packages pid
+              if @map.has pkg.refinements cap.name then
+                let refi = @map.getOr pkg.refinements cap.name (dummyRefi ())
+                let (ok, f) = lookupRefiProp ctx.ws refi.id target
+                if ok then appendProps hyps f else hyps
+              else hyps
+            else hyps
+          else hyps
+        | @syn.EVar q ->
+          let pid = resolvePkgId ctx q
+          if pid >= 0 && pid < @list.len ctx.ws.packages then
+            let pkg = @list.get ctx.ws.packages pid
+            if @map.has pkg.fns q.name then
+              let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
+              let h1 =
+                match calleeFn.retTy with
+                  | @typ.TRefined defId _ ->
+                    let (ok, f) = lookupRefiProp ctx.ws defId target
+                    if ok then appendProps hyps f else hyps
+                  | _ -> hyps
+              let subEnv = @map.new ()
+              let _ = bindCallArgs calleeFn.params args 0 (@list.len calleeFn.params) (@list.len args) env subEnv
+              assumeEnsuresLoop calleeFn.ensExprs 0 (@list.len calleeFn.ensExprs) subEnv target h1
+            else hyps
+          else hyps
+        | _ -> hyps
+    | _ -> hyps
+
+fn bindCallArgs : List String -> List @syn.Expr -> Int -> Int -> Int -> Map LinExpr -> Map LinExpr -> Unit
+fn bindCallArgs pnames args i np na env subEnv =
+  if i >= np || i >= na then ()
+  else
+    let (ok, l) = exprToLin (@list.get args i) env
+    let _ = if ok then @map.set subEnv (@list.get pnames i) l else ()
+    bindCallArgs pnames args (i + 1) np na env subEnv
+
+fn ensuresToProp : @syn.Expr -> Map LinExpr -> LinExpr -> (Bool, Prop)
+fn ensuresToProp ens baseEnv target =
+  match ens with
+    | @syn.ELam ps body _ ->
+      if @list.len ps == 1 then
+        let sub = cloneLinMap baseEnv
+        let _ = @map.set sub (@list.get ps 0) target
+        exprToProp body sub
+      else
+        (false, PTrue)
+    | _ ->
+      let sub = cloneLinMap baseEnv
+      let _ = @map.set sub "result" target
+      exprToProp ens sub
+
+fn assumeEnsuresLoop : List @syn.Expr -> Int -> Int -> Map LinExpr -> LinExpr -> List Prop -> List Prop
+fn assumeEnsuresLoop ensList i n subEnv target hyps =
+  if i >= n then hyps
+  else
+    let (ok, f) = ensuresToProp (@list.get ensList i) subEnv target
+    let next = if ok then appendProps hyps f else hyps
+    assumeEnsuresLoop ensList (i + 1) n subEnv target next
+
+fn recordObligation : ContractCtx -> String -> @syn.Span -> List Prop -> Prop -> Unit
+fn recordObligation ctx kind sp hyps goal =
+  let res = proveImplication hyps goal
+  let (passed, outcome) = formatOutcome res
+  @vec.push ctx.results (ContractProofResult {
+    fnName = ctx.finfo.name,
+    kind = kind,
+    file = sp.file,
+    line = sp.line,
+    col = sp.col,
+    passed = passed,
+    outcome = outcome
+  })
+
+fn checkEnsuresLoop : ContractCtx -> List @syn.Expr -> Int -> Int -> List Prop -> Map LinExpr -> LinExpr -> Unit
+fn checkEnsuresLoop ctx ensList i n hyps env retLin =
+  if i >= n then ()
+  else
+    let ens = @list.get ensList i
+    let (ok, goal) = ensuresToProp ens env retLin
+    let _ =
+      if ok then
+        recordObligation ctx ("ensures #" ++ @int.toString (i + 1)) (exprSpan ens) hyps goal
+      else ()
+    checkEnsuresLoop ctx ensList (i + 1) n hyps env retLin
+
+fn checkExprAsReturn : ContractCtx -> @syn.Expr -> List Prop -> Map LinExpr -> Unit
+fn checkExprAsReturn ctx e hyps env =
+  match e with
+    | @syn.EBlock stmts _ ->
+      checkBlockAsReturn ctx stmts 0 (@list.len stmts) hyps (cloneLinMap env)
+    | @syn.EIf cond tb eb _ ->
+      let _ = checkExprCalls ctx cond hyps env
+      let (okC, cf) = exprToProp cond env
+      let th = if okC then appendProps hyps cf else hyps
+      let eh = if okC then appendProps hyps (PNot cf) else hyps
+      let _ = checkExprAsReturn ctx tb th env
+      checkExprAsReturn ctx eb eh env
+    | @syn.EMatch scrut arms _ ->
+      let _ = checkExprCalls ctx scrut hyps env
+      let (okS, sl) = exprToLin scrut env
+      checkMatchAsReturn ctx arms 0 (@list.len arms) okS sl hyps env
+    | @syn.ERaise inner _ ->
+      checkExprCalls ctx inner hyps env
+    | @syn.ECatch inner arms _ ->
+      let _ = checkExprAsReturn ctx inner hyps env
+      checkCatchArmsAsReturn ctx arms 0 (@list.len arms) hyps env
+    | @syn.EProvide layerExpr body _ ->
+      let _ = checkExprCalls ctx layerExpr hyps env
+      checkExprAsReturn ctx body hyps env
+    | _ ->
+      let _ = checkExprCalls ctx e hyps env
+      let hasRefiRet =
+        match ctx.finfo.retTy with
+          | @typ.TRefined _ _ -> true
+          | _ -> false
+      if @list.len ctx.finfo.ensExprs == 0 && not hasRefiRet then
+        ()
+      else
+        let (okL, lin) = exprToLin e env
+        let (retHyps, retLin) =
+          if okL then
+            (hyps, lin)
+          else
+            let rv = freshTmpVar ctx "ret"
+            let rl = linVar rv
+            let h2 = assumeCallPost ctx e rl env hyps
+            (h2, rl)
+        let _ =
+          match ctx.finfo.retTy with
+            | @typ.TRefined defId _ ->
+              let (okG, goal) = lookupRefiProp ctx.ws defId retLin
+              if okG then
+                recordObligation ctx ("return refinement `" ++ defId.name ++ "`") (exprSpan e) retHyps goal
+              else ()
+            | _ -> ()
+        checkEnsuresLoop ctx ctx.finfo.ensExprs 0 (@list.len ctx.finfo.ensExprs) retHyps env retLin
+
+fn checkBlockAsReturn : ContractCtx -> List @syn.Stmt -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkBlockAsReturn ctx stmts i n hyps env =
+  if i >= n then ()
+  else
+    let isLast = i + 1 == n
+    match @list.get stmts i with
+      | @syn.StmtLet pat val ->
+        let _ = checkExprCalls ctx val hyps env
+        let nextHyps =
+          match pat with
+            | @syn.PatVar vname _ ->
+              let (okL, lin) = exprToLin val env
+              if okL then
+                let _ = @map.set env vname lin
+                appendProps hyps (PEq (linVar vname) lin)
+              else
+                assumeCallPost ctx val (linVar vname) env hyps
+            | _ -> hyps
+        checkBlockAsReturn ctx stmts (i + 1) n nextHyps env
+      | @syn.StmtExpr e ->
+        if isLast then
+          checkExprAsReturn ctx e hyps env
+        else
+          let _ = checkExprCalls ctx e hyps env
+          checkBlockAsReturn ctx stmts (i + 1) n hyps env
+
+fn checkMatchAsReturn : ContractCtx -> List @syn.MatchArm -> Int -> Int -> Bool -> LinExpr -> List Prop -> Map LinExpr -> Unit
+fn checkMatchAsReturn ctx arms i n okS sl hyps env =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let (armHyps, nextHyps) =
+      match arm.pat with
+        | @syn.PatInt k _ ->
+          if okS then
+            (appendProps hyps (PEq sl (linConst k)), appendProps hyps (PNeq sl (linConst k)))
+          else
+            (hyps, hyps)
+        | _ -> (hyps, hyps)
+    let _ = checkExprAsReturn ctx arm.body armHyps env
+    checkMatchAsReturn ctx arms (i + 1) n okS sl nextHyps env
+
+fn checkCatchArmsAsReturn : ContractCtx -> List @syn.MatchArm -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkCatchArmsAsReturn ctx arms i n hyps env =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = checkExprAsReturn ctx arm.body hyps env
+    checkCatchArmsAsReturn ctx arms (i + 1) n hyps env
+
+fn checkCallParamRefis : ContractCtx -> @typ.FnInfo -> List String -> List @typ.Ty -> Int -> Int -> @syn.Span -> List Prop -> Map LinExpr -> Unit
+fn checkCallParamRefis ctx calleeFn pnames ptys i n sp callHyps subEnv =
+  if i >= n then ()
+  else
+    let pname = @list.get pnames i
+    let pty = @list.get ptys i
+    let _ =
+      match pty with
+        | @typ.TRefined defId _ ->
+          if @map.has subEnv pname then
+            let alin = @map.getOr subEnv pname (linVar pname)
+            let (okG, goal) = lookupRefiProp ctx.ws defId alin
+            if okG then
+              recordObligation ctx ("call `" ++ calleeFn.name ++ "` param `" ++ pname ++ "` refinement `" ++ defId.name ++ "`") sp callHyps goal
+            else ()
+          else ()
+        | _ -> ()
+    checkCallParamRefis ctx calleeFn pnames ptys (i + 1) n sp callHyps subEnv
+
+fn checkCallReqs : ContractCtx -> @typ.FnInfo -> List @syn.Expr -> Int -> Int -> @syn.Span -> List Prop -> Map LinExpr -> Unit
+fn checkCallReqs ctx calleeFn reqs i n sp callHyps subEnv =
+  if i >= n then ()
+  else
+    let (okG, goal) = exprToProp (@list.get reqs i) subEnv
+    let _ =
+      if okG then
+        recordObligation ctx ("call `" ++ calleeFn.name ++ "` requires #" ++ @int.toString (i + 1)) sp callHyps goal
+      else ()
+    checkCallReqs ctx calleeFn reqs (i + 1) n sp callHyps subEnv
+
+fn prepareCallArgs : ContractCtx -> List String -> List @syn.Expr -> Int -> Int -> Int -> Map LinExpr -> List Prop -> Map LinExpr -> List Prop
+fn prepareCallArgs ctx pnames args i np na env callHyps subEnv =
+  if i >= np || i >= na then callHyps
+  else
+    let arg = @list.get args i
+    let pname = @list.get pnames i
+    let (okL, lin) = exprToLin arg env
+    let nextHyps =
+      if okL then
+        let _ = @map.set subEnv pname lin
+        callHyps
+      else
+        let av = freshTmpVar ctx "arg"
+        let l = linVar av
+        let _ = @map.set subEnv pname l
+        assumeCallPost ctx arg l env callHyps
+    prepareCallArgs ctx pnames args (i + 1) np na env nextHyps subEnv
+
+fn checkExprListCalls : ContractCtx -> List @syn.Expr -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkExprListCalls ctx es i n hyps env =
+  if i >= n then ()
+  else
+    let _ = checkExprCalls ctx (@list.get es i) hyps env
+    checkExprListCalls ctx es (i + 1) n hyps env
+
+fn checkFieldInitsCalls : ContractCtx -> List @syn.FieldInit -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkFieldInitsCalls ctx fs i n hyps env =
+  if i >= n then ()
+  else
+    let _ = checkExprCalls ctx (@list.get fs i).value hyps env
+    checkFieldInitsCalls ctx fs (i + 1) n hyps env
+
+fn checkBlockCalls : ContractCtx -> List @syn.Stmt -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkBlockCalls ctx stmts i n hyps env =
+  if i >= n then ()
+  else
+    match @list.get stmts i with
+      | @syn.StmtLet pat val ->
+        let _ = checkExprCalls ctx val hyps env
+        let nextHyps =
+          match pat with
+            | @syn.PatVar vname _ ->
+              let (okL, lin) = exprToLin val env
+              if okL then
+                let _ = @map.set env vname lin
+                appendProps hyps (PEq (linVar vname) lin)
+              else
+                assumeCallPost ctx val (linVar vname) env hyps
+            | _ -> hyps
+        checkBlockCalls ctx stmts (i + 1) n nextHyps env
+      | @syn.StmtExpr e ->
+        let _ = checkExprCalls ctx e hyps env
+        checkBlockCalls ctx stmts (i + 1) n hyps env
+
+fn checkArmsCalls : ContractCtx -> List @syn.MatchArm -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkArmsCalls ctx arms i n hyps env =
+  if i >= n then ()
+  else
+    let _ = checkExprCalls ctx (@list.get arms i).body hyps env
+    checkArmsCalls ctx arms (i + 1) n hyps env
+
+fn checkHandleArmsCalls : ContractCtx -> List @syn.HandleOpArm -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkHandleArmsCalls ctx arms i n hyps env =
+  if i >= n then ()
+  else
+    let _ = checkExprCalls ctx (@list.get arms i).body hyps env
+    checkHandleArmsCalls ctx arms (i + 1) n hyps env
+
+fn checkOpTableCalls : ContractCtx -> List @syn.LayerOpDef -> Int -> Int -> List Prop -> Map LinExpr -> Unit
+fn checkOpTableCalls ctx ops i n hyps env =
+  if i >= n then ()
+  else
+    let _ = checkExprCalls ctx (@list.get ops i).body hyps env
+    checkOpTableCalls ctx ops (i + 1) n hyps env
+
+fn checkExprCalls : ContractCtx -> @syn.Expr -> List Prop -> Map LinExpr -> Unit
+fn checkExprCalls ctx e hyps env =
+  match e with
+    | @syn.EApp callee args sp ->
+      let _ = checkExprCalls ctx callee hyps env
+      let _ = checkExprListCalls ctx args 0 (@list.len args) hyps env
+      match callee with
+        | @syn.EVar q ->
+          let pid = resolvePkgId ctx q
+          if pid >= 0 && pid < @list.len ctx.ws.packages then
+            let pkg = @list.get ctx.ws.packages pid
+            if @map.has pkg.fns q.name then
+              let calleeFn = @map.getOr pkg.fns q.name (dummyFn ())
+              let subEnv = @map.new ()
+              let callHyps = prepareCallArgs ctx calleeFn.params args 0 (@list.len calleeFn.params) (@list.len args) env hyps subEnv
+              let _ = checkCallParamRefis ctx calleeFn calleeFn.params calleeFn.paramTys 0 (@list.len calleeFn.params) sp callHyps subEnv
+              checkCallReqs ctx calleeFn calleeFn.reqExprs 0 (@list.len calleeFn.reqExprs) sp callHyps subEnv
+            else ()
+          else ()
+        | _ -> ()
+    | @syn.EBlock stmts _ -> checkBlockCalls ctx stmts 0 (@list.len stmts) hyps (cloneLinMap env)
+    | @syn.EIf cond tb eb _ ->
+      let _ = checkExprCalls ctx cond hyps env
+      let (okC, cf) = exprToProp cond env
+      let th = if okC then appendProps hyps cf else hyps
+      let eh = if okC then appendProps hyps (PNot cf) else hyps
+      let _ = checkExprCalls ctx tb th env
+      checkExprCalls ctx eb eh env
+    | @syn.EUnary _ inner _ -> checkExprCalls ctx inner hyps env
+    | @syn.ERaise inner _ -> checkExprCalls ctx inner hyps env
+    | @syn.EBinary _ lhs rhs _ ->
+      let _ = checkExprCalls ctx lhs hyps env
+      checkExprCalls ctx rhs hyps env
+    | @syn.ETuple es _ -> checkExprListCalls ctx es 0 (@list.len es) hyps env
+    | @syn.EList es _ -> checkExprListCalls ctx es 0 (@list.len es) hyps env
+    | @syn.ERecordLit _ fs _ -> checkFieldInitsCalls ctx fs 0 (@list.len fs) hyps env
+    | @syn.EField target _ _ -> checkExprCalls ctx target hyps env
+    | @syn.ELam _ body _ -> checkExprCalls ctx body hyps env
+    | @syn.EMatch scrut arms _ ->
+      let _ = checkExprCalls ctx scrut hyps env
+      checkArmsCalls ctx arms 0 (@list.len arms) hyps env
+    | @syn.ECatch inner arms _ ->
+      let _ = checkExprCalls ctx inner hyps env
+      checkArmsCalls ctx arms 0 (@list.len arms) hyps env
+    | @syn.EProvide lExpr body _ ->
+      let _ = checkExprCalls ctx lExpr hyps env
+      checkExprCalls ctx body hyps env
+    | @syn.EProvideMerge base other _ ->
+      let _ = checkExprCalls ctx base hyps env
+      checkExprCalls ctx other hyps env
+    | @syn.EHandle body arms hasRet _ retBody _ ->
+      let _ = checkExprCalls ctx body hyps env
+      let _ = checkHandleArmsCalls ctx arms 0 (@list.len arms) hyps env
+      if hasRet then checkExprCalls ctx retBody hyps env else ()
+    | @syn.EOpTable ops _ -> checkOpTableCalls ctx ops 0 (@list.len ops) hyps env
+    | _ -> ()
+
+fn verifyPkgFns : @typ.CheckedWorkspace -> @typ.CheckedPkg -> List String -> Int -> Int -> Vec ContractProofResult -> Unit
+fn verifyPkgFns ws pkg fnNames i n out =
+  if i >= n then ()
+  else
+    let fname = @list.get fnNames i
+    let finfo = @map.getOr pkg.fns fname (dummyFn ())
+    let ctx = ContractCtx {
+      ws = ws,
+      pkgId = pkg.pkgId,
+      finfo = finfo,
+      nextTmp = @ref.new 0,
+      results = out
+    }
+    let env = @map.new ()
+    let h1 = addParamHyps ctx finfo.params finfo.paramTys 0 (@list.len finfo.params) []
+    let h2 = addReqHyps finfo.reqExprs 0 (@list.len finfo.reqExprs) env h1
+    let _ = checkExprAsReturn ctx finfo.body h2 env
+    verifyPkgFns ws pkg fnNames (i + 1) n out
+
+fn verifyPkgsContracts : @typ.CheckedWorkspace -> Int -> Int -> Vec ContractProofResult -> Unit
+fn verifyPkgsContracts ws i n out =
+  if i >= n then ()
+  else
+    let pkg = @list.get ws.packages i
+    let _ = verifyPkgFns ws pkg pkg.fnNames 0 (@list.len pkg.fnNames) out
+    verifyPkgsContracts ws (i + 1) n out
+
+pub fn verifyContracts : @typ.CheckedWorkspace -> List ContractProofResult
+pub fn verifyContracts ws =
+  let out = @vec.new ()
+  let _ = verifyPkgsContracts ws 0 (@list.len ws.packages) out
+  @vec.toList out
+
+-- ---- Workspace Flow Verification via FSL 5 ----
+
+fn sanitizeFslIdent : String -> String
+fn sanitizeFslIdent s =
+  let b = @buf.new ()
+  let _ = sanitizeFslLoop s 0 (@str.len s) b
+  let res = @buf.toString b
+  if @str.len res == 0 then "inv" else res
+
+fn sanitizeFslLoop : String -> Int -> Int -> Buf -> Unit
+fn sanitizeFslLoop s i n b =
+  if i >= n then ()
+  else
+    let c = @str.byteAt s i
+    let isAlnum = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+    let _ = if i == 0 && c >= 48 && c <= 57 then @buf.pushByte b 95 else ()
+    let _ = if isAlnum then @buf.pushByte b c else @buf.pushByte b 95
+    sanitizeFslLoop s (i + 1) n b
+
+fn translateFlowExpr : @syn.Expr -> String ! [IoError]
+fn translateFlowExpr e =
+  match e with
+    | @syn.EBool b _ -> if b then "true" else "false"
+    | @syn.EInt n _ -> @int.toString n
+    | @syn.EVar q -> q.name
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNot -> "(not " ++ translateFlowExpr inner ++ ")"
+        | @syn.OpNeg -> "(-" ++ translateFlowExpr inner ++ ")"
+    | @syn.EBinary op lhs rhs _ ->
+      let l = translateFlowExpr lhs
+      let r = translateFlowExpr rhs
+      let opS =
+        match op with
+          | @syn.OpAnd -> "and"
+          | @syn.OpOr -> "or"
+          | @syn.OpEq -> "=="
+          | @syn.OpNeq -> "!="
+          | @syn.OpLt -> "<"
+          | @syn.OpLe -> "<="
+          | @syn.OpGt -> ">"
+          | @syn.OpGe -> ">="
+          | @syn.OpAdd -> "+"
+          | @syn.OpSub -> "-"
+          | @syn.OpMul -> "*"
+          | @syn.OpDiv -> "/"
+          | @syn.OpMod -> "%"
+          | @syn.OpConcat -> "+"
+      "(" ++ l ++ " " ++ opS ++ " " ++ r ++ ")"
+    | @syn.EApp callee args _ ->
+      match callee with
+        | @syn.EVar q ->
+          if q.name == "canTransition" && @list.len args == 2 then (
+            let fromS = translateFlowExpr (@list.get args 0)
+            let toS = translateFlowExpr (@list.get args 1)
+            "(has_stepped and prev_status == " ++ fromS ++ " and status == " ++ toS ++ ")"
+          ) else if q.name == "isState" && @list.len args == 1 then (
+            let stS = translateFlowExpr (@list.get args 0)
+            "(status == " ++ stS ++ ")"
+          ) else
+            raise (IoError { message = "unsupported function call in flow invariant: " ++ q.name })
+        | _ -> raise (IoError { message = "unsupported call expression in flow invariant" })
+    | _ -> raise (IoError { message = "unsupported expression in flow invariant" })
+
+fn collectVariantNames : List @typ.VariantInfo -> Int -> Int -> Vec String -> List String
+fn collectVariantNames vs i n out =
+  if i >= n then @vec.toList out
+  else
+    let _ = @vec.push out (@list.get vs i).name
+    collectVariantNames vs (i + 1) n out
+
+fn convertFlowSteps : List @syn.FlowStep -> Int -> Int -> Vec FlowStep -> List FlowStep
+fn convertFlowSteps steps i n out =
+  if i >= n then @vec.toList out
+  else
+    let st = @list.get steps i
+    let _ = @vec.push out (FlowStep {
+      name = sanitizeFslIdent st.name,
+      fromState = st.fromState,
+      toState = st.toState
+    })
+    convertFlowSteps steps (i + 1) n out
+
+fn convertFlowInvariants : List @syn.FlowInvariant -> Int -> Int -> Vec FlowInvariant -> List FlowInvariant ! [IoError]
+fn convertFlowInvariants invs i n out =
+  if i >= n then @vec.toList out
+  else
+    let inv = @list.get invs i
+    let exprStr = translateFlowExpr inv.expr
+    let _ = @vec.push out (FlowInvariant {
+      name = sanitizeFslIdent inv.name,
+      expr = exprStr
+    })
+    convertFlowInvariants invs (i + 1) n out
+
+fn verifyPkgFlows : @typ.CheckedWorkspace -> @typ.CheckedPkg -> List String -> Int -> Int -> String -> Vec FlowProofResult -> Unit ! [IoError] with { Fs, Proc }
+fn verifyPkgFlows ws pkg flowKeys i n proveDir out =
+  if i >= n then ()
+  else
+    let fk = @list.get flowKeys i
+    let fl = @map.getOr pkg.flows fk (dummyFlow ())
+    let _ = @fs.mkdirAll proveDir
+    let adtPkg = @list.get ws.packages fl.adtId.pkg
+    let adtInfo = @map.getOr adtPkg.adts fl.adtId.name (dummyAdt ())
+    let variants = collectVariantNames adtInfo.variants 0 (@list.len adtInfo.variants) (@vec.new ())
+    let steps = convertFlowSteps fl.steps 0 (@list.len fl.steps) (@vec.new ())
+    let invs = convertFlowInvariants fl.invariants 0 (@list.len fl.invariants) (@vec.new ())
+    let spec = FlowSpec {
+      name = fl.name,
+      adtName = fl.adtId.name,
+      variants = variants,
+      initState = fl.initState,
+      steps = steps,
+      terminals = fl.terminals,
+      invariants = invs
+    }
+    let fslPath = proveDir ++ "/" ++ fl.name ++ ".fsl"
+    let res = verifyFlow spec fslPath
+    let _ = @vec.push out res
+    verifyPkgFlows ws pkg flowKeys (i + 1) n proveDir out
+
+fn verifyAllPkgsFlows : @typ.CheckedWorkspace -> Int -> Int -> String -> Vec FlowProofResult -> Unit ! [IoError] with { Fs, Proc }
+fn verifyAllPkgsFlows ws i n proveDir out =
+  if i >= n then ()
+  else
+    let pkg = @list.get ws.packages i
+    let flowKeys = @map.keys pkg.flows
+    let _ = verifyPkgFlows ws pkg flowKeys 0 (@list.len flowKeys) proveDir out
+    verifyAllPkgsFlows ws (i + 1) n proveDir out
+
+pub fn verifyWorkspaceFlows : @typ.CheckedWorkspace -> String -> List FlowProofResult ! [IoError] with { Fs, Proc }
+pub fn verifyWorkspaceFlows ws buildDir =
+  let out = @vec.new ()
+  let proveDir = buildDir ++ "/prove"
+  let _ = verifyAllPkgsFlows ws 0 (@list.len ws.packages) proveDir out
+  @vec.toList out
+
+pub fn proveWorkspace : @typ.CheckedWorkspace -> String -> ProofReport ! [IoError] with { Fs, Proc }
+pub fn proveWorkspace ws buildDir =
+  let contracts = verifyContracts ws
+  let flows = verifyWorkspaceFlows ws buildDir
+  ProofReport { contracts = contracts, flows = flows }
+
+fn allContractsPassed : List ContractProofResult -> Int -> Int -> Bool
+fn allContractsPassed cs i n =
+  if i >= n then true
+  else if not (@list.get cs i).passed then false
+  else allContractsPassed cs (i + 1) n
+
+fn allFlowsPassed : List FlowProofResult -> Int -> Int -> Bool
+fn allFlowsPassed fs i n =
+  if i >= n then true
+  else if not (@list.get fs i).passed then false
+  else allFlowsPassed fs (i + 1) n
+
+pub fn allProofsPassed : ProofReport -> Bool
+pub fn allProofsPassed report =
+  allContractsPassed report.contracts 0 (@list.len report.contracts)
+    && allFlowsPassed report.flows 0 (@list.len report.flows)
+
+fn formatContractsSummary : List ContractProofResult -> Int -> Int -> Buf -> Unit
+fn formatContractsSummary cs i n b =
+  if i >= n then ()
+  else
+    let c = @list.get cs i
+    let status = if c.passed then "PROVED" else "FAILED"
+    let _ = @buf.pushStr b ("[contract] " ++ c.fnName ++ " (" ++ c.kind ++ "): " ++ status ++ " (" ++ c.outcome ++ ")\n")
+    formatContractsSummary cs (i + 1) n b
+
+fn formatFlowsSummary : List FlowProofResult -> Int -> Int -> Buf -> Unit
+fn formatFlowsSummary fs i n b =
+  if i >= n then ()
+  else
+    let f = @list.get fs i
+    let status = if f.passed then "PROVED" else "FAILED"
+    let _ = @buf.pushStr b ("[flow] " ++ f.flowName ++ ": " ++ status ++ " (exit " ++ @int.toString f.exitCode ++ ")\n")
+    formatFlowsSummary fs (i + 1) n b
+
+pub fn formatProofReport : ProofReport -> String
+pub fn formatProofReport report =
+  let b = @buf.new ()
+  let _ = formatContractsSummary report.contracts 0 (@list.len report.contracts) b
+  let _ = formatFlowsSummary report.flows 0 (@list.len report.flows) b
+  @buf.toString b

@@ -1,0 +1,1698 @@
+-- Direct Zero-LLVM MIR-to-Wasm Compiler for Tsukuyomi self-hosted compiler
+
+record StrInterner {
+  base : Int,
+  buf : Buf,
+  offsets : Map Int,
+  lens : Map Int
+}
+
+fn internStr : StrInterner -> String -> Unit
+fn internStr si s =
+  if @map.has si.offsets s then
+    ()
+  else
+    let off = si.base + @buf.len si.buf
+    let _ = @buf.pushStr si.buf s
+    let _ = @buf.pushByte si.buf 0
+    let _ = @map.set si.offsets s off
+    @map.set si.lens s (@str.len s)
+
+fn scanStmtsStr : StrInterner -> List @mir.MirStmt -> Int -> Int -> Unit
+fn scanStmtsStr si stmts lo hi =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      match @list.get stmts lo with
+        | @mir.MConstStr _ s -> internStr si s
+        | @mir.MWithLayerEnv _ _ _ body -> scanStmtsStr si body 0 (@list.len body)
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = scanStmtsStr si tb 0 (@list.len tb)
+          scanStmtsStr si eb 0 (@list.len eb)
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = scanStmtsStr si tb 0 (@list.len tb)
+          scanCatchArmsStr si arms 0 (@list.len arms)
+        | @mir.MMatch _ arms _ -> scanMatchArmsStr si arms 0 (@list.len arms)
+        | _ -> ()
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = scanStmtsStr si stmts lo mid
+      scanStmtsStr si stmts mid hi
+
+fn scanCatchArmsStr : StrInterner -> List @mir.MirCatchArm -> Int -> Int -> Unit
+fn scanCatchArmsStr si arms i n =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = scanStmtsStr si b 0 (@list.len b)
+    scanCatchArmsStr si arms (i + 1) n
+
+fn scanMatchArmsStr : StrInterner -> List @mir.MirMatchArm -> Int -> Int -> Unit
+fn scanMatchArmsStr si arms i n =
+  if i >= n then ()
+  else
+    let a = @list.get arms i
+    let _ =
+      match a.cond with
+        | @mir.CondStrEq lit -> internStr si lit
+        | _ -> ()
+    let _ = scanStmtsStr si a.body 0 (@list.len a.body)
+    scanMatchArmsStr si arms (i + 1) n
+
+fn scanFnsStr : StrInterner -> List @mir.MirFn -> Int -> Int -> Unit
+fn scanFnsStr si fns lo hi =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      let f = @list.get fns lo
+      scanStmtsStr si f.body 0 (@list.len f.body)
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = scanFnsStr si fns lo mid
+      scanFnsStr si fns mid hi
+
+fn scanClosStr : StrInterner -> List @mir.MirClosureFn -> Int -> Int -> Unit
+fn scanClosStr si cs i n =
+  if i >= n then ()
+  else
+    let c = @list.get cs i
+    let _ = scanStmtsStr si c.body 0 (@list.len c.body)
+    scanClosStr si cs (i + 1) n
+
+-- ---- Dynamic Shadow Stack Frame Plan ----
+
+record FramePlan {
+  envOffsets : Map Int,
+  totalSize : Int
+}
+
+fn scanFrameStmts : List @mir.MirStmt -> Int -> Int -> Vec String -> Ref -> Unit
+fn scanFrameStmts stmts lo hi envNames maxArr =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      match @list.get stmts lo with
+        | @mir.MMakeBox _ _ _ fs ->
+          if @list.len fs > @ref.get maxArr then @ref.set maxArr (@list.len fs) else ()
+        | @mir.MMakeList _ es ->
+          if @list.len es > @ref.get maxArr then @ref.set maxArr (@list.len es) else ()
+        | @mir.MMakeClosure _ _ cs ->
+          if @list.len cs > @ref.get maxArr then @ref.set maxArr (@list.len cs) else ()
+        | @mir.MCallClosure _ _ args _ ->
+          if @list.len args > @ref.get maxArr then @ref.set maxArr (@list.len args) else ()
+        | @mir.MWithLayerEnv ename _ _ body ->
+          let _ = @vec.push envNames ename
+          scanFrameStmts body 0 (@list.len body) envNames maxArr
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = scanFrameStmts tb 0 (@list.len tb) envNames maxArr
+          scanFrameStmts eb 0 (@list.len eb) envNames maxArr
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = scanFrameStmts tb 0 (@list.len tb) envNames maxArr
+          scanFrameCatch arms 0 (@list.len arms) envNames maxArr
+        | @mir.MMatch _ arms _ ->
+          scanFrameMatch arms 0 (@list.len arms) envNames maxArr
+        | _ -> ()
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = scanFrameStmts stmts lo mid envNames maxArr
+      scanFrameStmts stmts mid hi envNames maxArr
+
+fn scanFrameCatch : List @mir.MirCatchArm -> Int -> Int -> Vec String -> Ref -> Unit
+fn scanFrameCatch arms i n envNames maxArr =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = scanFrameStmts b 0 (@list.len b) envNames maxArr
+    scanFrameCatch arms (i + 1) n envNames maxArr
+
+fn scanFrameMatch : List @mir.MirMatchArm -> Int -> Int -> Vec String -> Ref -> Unit
+fn scanFrameMatch arms i n envNames maxArr =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = scanFrameStmts b 0 (@list.len b) envNames maxArr
+    scanFrameMatch arms (i + 1) n envNames maxArr
+
+fn assignEnvOffsets : Vec String -> Int -> Int -> Ref -> Map Int -> Unit
+fn assignEnvOffsets names i n cursor out =
+  if i >= n then ()
+  else
+    let nm = @vec.get names i
+    let _ =
+      if not (@map.has out nm) then
+        let c = @ref.get cursor
+        let _ = @map.set out nm c
+        @ref.set cursor (c + 1024)
+      else
+        ()
+    assignEnvOffsets names (i + 1) n cursor out
+
+fn computeFramePlan : List @mir.MirStmt -> FramePlan
+fn computeFramePlan stmts =
+  let envNames = @vec.new ()
+  let maxArr = @ref.new 0
+  let _ = scanFrameStmts stmts 0 (@list.len stmts) envNames maxArr
+  let cursor = @ref.new (16 + @ref.get maxArr * 16)
+  let envOffsets = @map.new ()
+  let _ = assignEnvOffsets envNames 0 (@vec.len envNames) cursor envOffsets
+  let total = ((@ref.get cursor + 15) / 16) * 16
+  FramePlan { envOffsets = envOffsets, totalSize = total }
+
+-- ---- Statement & Body Emitter ----
+
+record WasmCatchFrame {
+  handlerDepth : Int,
+  errLocal : Int
+}
+
+record WasmEmit {
+  fb : FuncBuf,
+  rt : WasmRt,
+  si : StrInterner,
+  fnIdx : Map Int,
+  closTabIdx : Map Int,
+  frame : FramePlan,
+  isClosure : Bool,
+  outParam : Int,
+  stLocal : Int,
+  framePtr : Int,
+  nvTag : Int,
+  nvVal : Int,
+  tmpI32 : Int,
+  curT : Int,
+  curV : Int,
+  vTag : Vec Int,
+  vVal : Vec Int,
+  cleanupDepth : Int,
+  catchStack : Vec WasmCatchFrame
+}
+
+fn cloneWasmCatchStack : Vec WasmCatchFrame -> Vec WasmCatchFrame
+fn cloneWasmCatchStack src =
+  let out = @vec.new ()
+  let _ = copyWasmCatchFrames src 0 (@vec.len src) out
+  out
+
+fn copyWasmCatchFrames : Vec WasmCatchFrame -> Int -> Int -> Vec WasmCatchFrame -> Unit
+fn copyWasmCatchFrames src i n dst =
+  if i >= n then ()
+  else
+    let _ = @vec.push dst (@vec.get src i)
+    copyWasmCatchFrames src (i + 1) n dst
+
+fn emitEnvPtr : WasmEmit -> String -> Unit
+fn emitEnvPtr e envVar =
+  if @str.len envVar == 0 then
+    localGet e.fb 1
+  else
+    let off = @map.getOr e.frame.envOffsets envVar 0
+    let _ = localGet e.fb e.framePtr
+    let _ = i32Const e.fb off
+    op e.fb 106
+
+fn emitCommitNv : WasmEmit -> Int -> Unit
+fn emitCommitNv e dst =
+  let _ = localGet e.fb (@vec.get e.vTag dst)
+  let _ = localGet e.fb (@vec.get e.vVal dst)
+  let _ = callFn e.fb e.rt.release
+  let _ = localGet e.fb e.nvTag
+  let _ = localSet e.fb (@vec.get e.vTag dst)
+  let _ = localGet e.fb e.nvVal
+  localSet e.fb (@vec.get e.vVal dst)
+
+fn emitSetUnit : WasmEmit -> Int -> Unit
+fn emitSetUnit e dst =
+  let _ = i32Const e.fb 0
+  let _ = localSet e.fb e.nvTag
+  let _ = i64Const e.fb 0
+  let _ = localSet e.fb e.nvVal
+  emitCommitNv e dst
+
+fn emitSetInt : WasmEmit -> Int -> Unit
+fn emitSetInt e dst =
+  let _ = localSet e.fb e.nvVal
+  let _ = i32Const e.fb 1
+  let _ = localSet e.fb e.nvTag
+  emitCommitNv e dst
+
+fn emitSetBool : WasmEmit -> Int -> Unit
+fn emitSetBool e dst =
+  let _ = op e.fb 173
+  let _ = localSet e.fb e.nvVal
+  let _ = i32Const e.fb 2
+  let _ = localSet e.fb e.nvTag
+  emitCommitNv e dst
+
+fn emitSetObj : WasmEmit -> Int -> Unit
+fn emitSetObj e dst =
+  let _ = op e.fb 173
+  let _ = localSet e.fb e.nvVal
+  let _ = i32Const e.fb 3
+  let _ = localSet e.fb e.nvTag
+  emitCommitNv e dst
+
+fn emitMoveTmpOut : WasmEmit -> Int -> Unit
+fn emitMoveTmpOut e dst =
+  let _ = localGet e.fb e.framePtr
+  let _ = i32Load e.fb 2 0
+  let _ = localSet e.fb e.nvTag
+  let _ = localGet e.fb e.framePtr
+  let _ = i64Load e.fb 3 8
+  let _ = localSet e.fb e.nvVal
+  let _ = localGet e.fb e.framePtr
+  let _ = i32Const e.fb 0
+  let _ = i32Store e.fb 2 0
+  let _ = localGet e.fb e.framePtr
+  let _ = i64Const e.fb 0
+  let _ = i64Store e.fb 3 8
+  emitCommitNv e dst
+
+fn emitCheckStOpt : WasmEmit -> Int -> Unit
+fn emitCheckStOpt e dst =
+  let depth = @vec.len e.catchStack
+  let _ =
+    if depth > 0 then
+      let top = @vec.get e.catchStack (depth - 1)
+      let _ = localGet e.fb e.stLocal
+      let _ = i32Const e.fb 1
+      let _ = op e.fb 70
+      let _ = ifEmpty e.fb
+      let _ = emitMoveTmpOut e top.errLocal
+      let _ = i32Const e.fb 0
+      let _ = localSet e.fb e.stLocal
+      let _ = brTo e.fb top.handlerDepth
+      let _ = endOp e.fb
+      let _ = localGet e.fb e.stLocal
+      let _ = op e.fb 69
+      let _ = op e.fb 69
+      let _ = ifEmpty e.fb
+      let _ = localGet e.fb e.framePtr
+      let _ = i32Load e.fb 2 0
+      let _ = localGet e.fb e.framePtr
+      let _ = i64Load e.fb 3 8
+      let _ = callFn e.fb e.rt.release
+      let _ = localGet e.fb e.framePtr
+      let _ = i32Const e.fb 0
+      let _ = i32Store e.fb 2 0
+      let _ = localGet e.fb e.framePtr
+      let _ = i64Const e.fb 0
+      let _ = i64Store e.fb 3 8
+      let _ = brTo e.fb e.cleanupDepth
+      endOp e.fb
+    else
+      let _ = localGet e.fb e.stLocal
+      let _ = op e.fb 69
+      let _ = op e.fb 69
+      let _ = ifEmpty e.fb
+      let _ = localGet e.fb e.outParam
+      let _ = localGet e.fb e.framePtr
+      let _ = i32Load e.fb 2 0
+      let _ = i32Store e.fb 2 0
+      let _ = localGet e.fb e.outParam
+      let _ = localGet e.fb e.framePtr
+      let _ = i64Load e.fb 3 8
+      let _ = i64Store e.fb 3 8
+      let _ = localGet e.fb e.framePtr
+      let _ = i32Const e.fb 0
+      let _ = i32Store e.fb 2 0
+      let _ = localGet e.fb e.framePtr
+      let _ = i64Const e.fb 0
+      let _ = i64Store e.fb 3 8
+      let _ = brTo e.fb e.cleanupDepth
+      endOp e.fb
+  if dst >= 0 then
+    emitMoveTmpOut e dst
+  else
+    let _ = localGet e.fb e.framePtr
+    let _ = i32Load e.fb 2 0
+    let _ = localGet e.fb e.framePtr
+    let _ = i64Load e.fb 3 8
+    let _ = callFn e.fb e.rt.release
+    let _ = localGet e.fb e.framePtr
+    let _ = i32Const e.fb 0
+    let _ = i32Store e.fb 2 0
+    let _ = localGet e.fb e.framePtr
+    let _ = i64Const e.fb 0
+    i64Store e.fb 3 8
+
+fn emitCheckSt : WasmEmit -> Int -> Unit
+fn emitCheckSt e dst = emitCheckStOpt e dst
+
+fn emitPushStrPtrLen : WasmEmit -> Int -> Unit
+fn emitPushStrPtrLen e localId =
+  let _ = localGet e.fb (@vec.get e.vVal localId)
+  let _ = op e.fb 167
+  let _ = localTee e.fb e.tmpI32
+  let _ = i32Const e.fb 20
+  let _ = op e.fb 106
+  let _ = localGet e.fb e.tmpI32
+  i32Load e.fb 2 16
+
+fn emitWriteScratch : WasmEmit -> List Int -> Int -> Int -> Unit
+fn emitWriteScratch e locals i n =
+  if i >= n then ()
+  else
+    let id = @list.get locals i
+    let off = 16 + i * 16
+    let _ = localGet e.fb e.framePtr
+    let _ = localGet e.fb (@vec.get e.vTag id)
+    let _ = i32Store e.fb 2 off
+    let _ = localGet e.fb e.framePtr
+    let _ = localGet e.fb (@vec.get e.vVal id)
+    let _ = i64Store e.fb 3 (off + 8)
+    emitWriteScratch e locals (i + 1) n
+
+fn emitPushCallArgs : WasmEmit -> List Int -> Int -> Int -> Unit
+fn emitPushCallArgs e args i n =
+  if i >= n then ()
+  else
+    let id = @list.get args i
+    let _ = localGet e.fb (@vec.get e.vTag id)
+    let _ = localGet e.fb (@vec.get e.vVal id)
+    emitPushCallArgs e args (i + 1) n
+
+fn emitCopyLocal : WasmEmit -> Int -> Int -> Unit
+fn emitCopyLocal e dst src =
+  let _ = localGet e.fb (@vec.get e.vTag src)
+  let _ = localSet e.fb e.nvTag
+  let _ = localGet e.fb (@vec.get e.vVal src)
+  let _ = localSet e.fb e.nvVal
+  let _ = localGet e.fb e.nvTag
+  let _ = localGet e.fb e.nvVal
+  let _ = callFn e.fb e.rt.retain
+  emitCommitNv e dst
+
+fn emitWasmStmts : WasmEmit -> List @mir.MirStmt -> Int -> Int -> Unit
+fn emitWasmStmts e stmts lo hi =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      emitWasmStmt e (@list.get stmts lo)
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = emitWasmStmts e stmts lo mid
+      emitWasmStmts e stmts mid hi
+
+fn emitWasmBinary : WasmEmit -> Int -> @syn.BinOp -> Int -> Int -> Unit
+fn emitWasmBinary e dst opKind lhs rhs =
+  match opKind with
+    | @syn.OpConcat ->
+      let _ = localGet e.fb (@vec.get e.vTag lhs)
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vTag rhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = callFn e.fb e.rt.strConcat
+      emitSetObj e dst
+    | @syn.OpEq ->
+      let _ = localGet e.fb (@vec.get e.vTag lhs)
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vTag rhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = callFn e.fb e.rt.valEq
+      emitSetBool e dst
+    | @syn.OpNeq ->
+      let _ = localGet e.fb (@vec.get e.vTag lhs)
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vTag rhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = callFn e.fb e.rt.valEq
+      let _ = op e.fb 69
+      emitSetBool e dst
+    | @syn.OpAdd ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 124
+      emitSetInt e dst
+    | @syn.OpSub ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 125
+      emitSetInt e dst
+    | @syn.OpMul ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 126
+      emitSetInt e dst
+    | @syn.OpDiv ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 127
+      emitSetInt e dst
+    | @syn.OpMod ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 129
+      emitSetInt e dst
+    | @syn.OpLt ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 83
+      emitSetBool e dst
+    | @syn.OpLe ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 87
+      emitSetBool e dst
+    | @syn.OpGt ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 85
+      emitSetBool e dst
+    | @syn.OpGe ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 89
+      emitSetBool e dst
+    | @syn.OpAnd ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = op e.fb 167
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 167
+      let _ = op e.fb 113
+      emitSetBool e dst
+    | @syn.OpOr ->
+      let _ = localGet e.fb (@vec.get e.vVal lhs)
+      let _ = op e.fb 167
+      let _ = localGet e.fb (@vec.get e.vVal rhs)
+      let _ = op e.fb 167
+      let _ = op e.fb 114
+      emitSetBool e dst
+
+fn emitWasmAssignCopy : WasmEmit -> Int -> @mir.MirPlace -> Unit
+fn emitWasmAssignCopy e dst place =
+  let _ =
+    match place with
+      | @mir.PLocal id ->
+        let _ = localGet e.fb (@vec.get e.vTag id)
+        let _ = localSet e.fb e.nvTag
+        let _ = localGet e.fb (@vec.get e.vVal id)
+        localSet e.fb e.nvVal
+      | @mir.PParam idx ->
+        if e.isClosure then
+          let _ = localGet e.fb 4
+          let _ = i32Load e.fb 2 (idx * 16)
+          let _ = localSet e.fb e.nvTag
+          let _ = localGet e.fb 4
+          let _ = i64Load e.fb 3 (idx * 16 + 8)
+          localSet e.fb e.nvVal
+        else
+          let _ = localGet e.fb (2 + idx * 2)
+          let _ = localSet e.fb e.nvTag
+          let _ = localGet e.fb (2 + idx * 2 + 1)
+          localSet e.fb e.nvVal
+      | @mir.PCapture idx ->
+        let _ = localGet e.fb 2
+        let _ = i32Load e.fb 2 (idx * 16)
+        let _ = localSet e.fb e.nvTag
+        let _ = localGet e.fb 2
+        let _ = i64Load e.fb 3 (idx * 16 + 8)
+        localSet e.fb e.nvVal
+  let _ = localGet e.fb e.nvTag
+  let _ = localGet e.fb e.nvVal
+  let _ = callFn e.fb e.rt.retain
+  emitCommitNv e dst
+
+fn emitWasmMakeBox : WasmEmit -> Int -> Int -> Int -> List Int -> Unit
+fn emitWasmMakeBox e dst kind tag fields =
+  let nf = @list.len fields
+  let _ = emitWriteScratch e fields 0 nf
+  let _ = i32Const e.fb kind
+  let _ = i32Const e.fb tag
+  let _ = i32Const e.fb nf
+  let _ =
+    if nf == 0 then i32Const e.fb 0
+    else
+      let _ = localGet e.fb e.framePtr
+      let _ = i32Const e.fb 16
+      op e.fb 106
+  let _ = callFn e.fb e.rt.boxNew
+  emitSetObj e dst
+
+fn emitWasmCallClosure : WasmEmit -> Int -> Int -> List Int -> String -> Unit
+fn emitWasmCallClosure e dst clos args envVar =
+  let na = @list.len args
+  let _ = emitWriteScratch e args 0 na
+  let _ = localGet e.fb 0
+  let _ = emitEnvPtr e envVar
+  let _ = localGet e.fb (@vec.get e.vTag clos)
+  let _ = localGet e.fb (@vec.get e.vVal clos)
+  let _ = i32Const e.fb na
+  let _ =
+    if na == 0 then i32Const e.fb 0
+    else
+      let _ = localGet e.fb e.framePtr
+      let _ = i32Const e.fb 16
+      op e.fb 106
+  let _ = localGet e.fb e.framePtr
+  let _ = callFn e.fb e.rt.closCall
+  let _ = localSet e.fb e.stLocal
+  emitCheckSt e dst
+
+fn emitWasmRaise : WasmEmit -> Int -> Unit
+fn emitWasmRaise e err =
+  let depth = @vec.len e.catchStack
+  if depth > 0 then
+    let top = @vec.get e.catchStack (depth - 1)
+    let _ = emitCopyLocal e top.errLocal err
+    brTo e.fb top.handlerDepth
+  else
+    let _ = localGet e.fb (@vec.get e.vTag err)
+    let _ = localGet e.fb (@vec.get e.vVal err)
+    let _ = callFn e.fb e.rt.retain
+    let _ = localGet e.fb e.outParam
+    let _ = localGet e.fb (@vec.get e.vTag err)
+    let _ = i32Store e.fb 2 0
+    let _ = localGet e.fb e.outParam
+    let _ = localGet e.fb (@vec.get e.vVal err)
+    let _ = i64Store e.fb 3 8
+    let _ = i32Const e.fb 1
+    let _ = localSet e.fb e.stLocal
+    brTo e.fb e.cleanupDepth
+
+fn emitWasmCatch : WasmEmit -> List @mir.MirStmt -> Int -> Int -> List @mir.MirCatchArm -> Int -> Unit
+fn emitWasmCatch e tryBody tryVal errLocal arms dst =
+  let doneDepth = blockEmpty e.fb
+  let handlerDepth = blockEmpty e.fb
+  let newStack = cloneWasmCatchStack e.catchStack
+  let _ = @vec.push newStack (WasmCatchFrame { handlerDepth = handlerDepth, errLocal = errLocal })
+  let inner = WasmEmit {
+    fb = e.fb, rt = e.rt, si = e.si, fnIdx = e.fnIdx, closTabIdx = e.closTabIdx,
+    frame = e.frame, isClosure = e.isClosure, outParam = e.outParam, stLocal = e.stLocal,
+    framePtr = e.framePtr, nvTag = e.nvTag, nvVal = e.nvVal, tmpI32 = e.tmpI32,
+    curT = e.curT, curV = e.curV, vTag = e.vTag, vVal = e.vVal,
+    cleanupDepth = e.cleanupDepth, catchStack = newStack
+  }
+  let _ = emitWasmStmts inner tryBody 0 (@list.len tryBody)
+  let _ = emitCopyLocal e dst tryVal
+  let _ = brTo e.fb doneDepth
+  let _ = endOp e.fb
+  -- Handler block: check error tag against arms
+  let _ = emitWasmCatchArms e arms 0 (@list.len arms) errLocal dst doneDepth
+  -- Unmatched error: re-raise to outer catch or cleanup
+  let _ = emitWasmRaise e errLocal
+  endOp e.fb
+
+fn emitWasmCatchArms : WasmEmit -> List @mir.MirCatchArm -> Int -> Int -> Int -> Int -> Int -> Unit
+fn emitWasmCatchArms e arms i n errLocal dst doneDepth =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ =
+      if arm.hasTag then
+        let _ = localGet e.fb (@vec.get e.vTag errLocal)
+        let _ = localGet e.fb (@vec.get e.vVal errLocal)
+        let _ = callFn e.fb e.rt.boxTag
+        let _ = i32Const e.fb arm.errorTag
+        op e.fb 70
+      else
+        i32Const e.fb 1
+    let _ = ifEmpty e.fb
+    let _ = if arm.hasErrBind then emitCopyLocal e arm.errBind errLocal else ()
+    let _ = emitWasmCatchFields e arm.fieldBinds 0 (@list.len arm.fieldBinds) errLocal
+    let _ = emitWasmStmts e arm.body 0 (@list.len arm.body)
+    let _ = emitCopyLocal e dst arm.resultVal
+    let _ = brTo e.fb doneDepth
+    let _ = endOp e.fb
+    emitWasmCatchArms e arms (i + 1) n errLocal dst doneDepth
+
+fn emitWasmCatchFields : WasmEmit -> List @mir.MirFieldBind -> Int -> Int -> Int -> Unit
+fn emitWasmCatchFields e fbs i n errLocal =
+  if i >= n then ()
+  else
+    let fb = @list.get fbs i
+    let _ = localGet e.fb (@vec.get e.vTag errLocal)
+    let _ = localGet e.fb (@vec.get e.vVal errLocal)
+    let _ = i32Const e.fb fb.fieldIdx
+    let _ = localGet e.fb e.framePtr
+    let _ = callFn e.fb e.rt.boxGet
+    let _ = emitMoveTmpOut e fb.local
+    emitWasmCatchFields e fbs (i + 1) n errLocal
+
+fn emitWasmStmt : WasmEmit -> @mir.MirStmt -> Unit
+fn emitWasmStmt e stmt =
+  match stmt with
+    | @mir.MSafepoint ->
+      let _ = localGet e.fb 0
+      let _ = callFn e.fb e.rt.safepoint
+      let _ = localSet e.fb e.stLocal
+      let _ = localGet e.fb e.stLocal
+      let _ = op e.fb 69
+      let _ = op e.fb 69
+      let _ = ifEmpty e.fb
+      let _ = brTo e.fb e.cleanupDepth
+      endOp e.fb
+    | @mir.MAssignCopy dst place -> emitWasmAssignCopy e dst place
+    | @mir.MRelease id -> emitSetUnit e id
+    | @mir.MConstInt dst v ->
+      let _ = i64Const e.fb v
+      emitSetInt e dst
+    | @mir.MConstBool dst b ->
+      let _ = i32Const e.fb (if b then 1 else 0)
+      emitSetBool e dst
+    | @mir.MConstStr dst s ->
+      let off = @map.getOr e.si.offsets s 64
+      let len = @map.getOr e.si.lens s 0
+      let _ = i32Const e.fb off
+      let _ = i32Const e.fb len
+      let _ = callFn e.fb e.rt.strNew
+      emitSetObj e dst
+    | @mir.MConstUnit dst -> emitSetUnit e dst
+    | @mir.MUnary dst opKind operand ->
+      match opKind with
+        | @syn.OpNeg ->
+          let _ = i64Const e.fb 0
+          let _ = localGet e.fb (@vec.get e.vVal operand)
+          let _ = op e.fb 125
+          emitSetInt e dst
+        | @syn.OpNot ->
+          let _ = localGet e.fb (@vec.get e.vVal operand)
+          let _ = op e.fb 80
+          emitSetBool e dst
+    | @mir.MBinary dst opKind lhs rhs -> emitWasmBinary e dst opKind lhs rhs
+    | @mir.MMakeBox dst kind tag fields -> emitWasmMakeBox e dst kind tag fields
+    | @mir.MBoxGet dst target idx ->
+      let _ = localGet e.fb (@vec.get e.vTag target)
+      let _ = localGet e.fb (@vec.get e.vVal target)
+      let _ = i32Const e.fb idx
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.boxGet
+      emitMoveTmpOut e dst
+    | @mir.MBoxTag dst target ->
+      let _ = localGet e.fb (@vec.get e.vTag target)
+      let _ = localGet e.fb (@vec.get e.vVal target)
+      let _ = callFn e.fb e.rt.boxTag
+      let _ = op e.fb 173
+      emitSetInt e dst
+    | @mir.MMakeList dst elems -> emitWasmMakeBox e dst 5 0 elems
+    | @mir.MMakeClosure dst sym caps ->
+      let nc = @list.len caps
+      let _ = emitWriteScratch e caps 0 nc
+      let _ = i32Const e.fb (@map.getOr e.closTabIdx sym 0)
+      let _ = i32Const e.fb nc
+      let _ =
+        if nc == 0 then i32Const e.fb 0
+        else
+          let _ = localGet e.fb e.framePtr
+          let _ = i32Const e.fb 16
+          op e.fb 106
+      let _ = callFn e.fb e.rt.closNew
+      emitSetObj e dst
+    | @mir.MCallDirect dst sym args envVar ->
+      let fidx = @map.getOr e.fnIdx sym 0
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = emitPushCallArgs e args 0 (@list.len args)
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb fidx
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | @mir.MCallClosure dst clos args envVar -> emitWasmCallClosure e dst clos args envVar
+    | @mir.MCallBuiltin dst name args envVar -> emitWasmBuiltin e dst name args envVar
+    | @mir.MCapGetOp dst slot opIdx envVar ->
+      let _ = emitEnvPtr e envVar
+      let _ = i32Const e.fb slot
+      let _ = i32Const e.fb opIdx
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.envGetCapOp
+      emitMoveTmpOut e dst
+    | @mir.MMakeLayerSingle dst slot vt ->
+      let _ = i32Const e.fb slot
+      let _ = localGet e.fb (@vec.get e.vTag vt)
+      let _ = localGet e.fb (@vec.get e.vVal vt)
+      let _ = callFn e.fb e.rt.layerSingle
+      emitSetObj e dst
+    | @mir.MMakeLayerEffect dst slot buildFn ->
+      let _ = i32Const e.fb slot
+      let _ = localGet e.fb (@vec.get e.vTag buildFn)
+      let _ = localGet e.fb (@vec.get e.vVal buildFn)
+      let _ = callFn e.fb e.rt.layerEffect
+      emitSetObj e dst
+    | @mir.MMakeLayerScoped dst slot acq rel mk ->
+      let _ = i32Const e.fb slot
+      let _ = localGet e.fb (@vec.get e.vTag acq)
+      let _ = localGet e.fb (@vec.get e.vVal acq)
+      let _ = localGet e.fb (@vec.get e.vTag rel)
+      let _ = localGet e.fb (@vec.get e.vVal rel)
+      let _ = localGet e.fb (@vec.get e.vTag mk)
+      let _ = localGet e.fb (@vec.get e.vVal mk)
+      let _ = callFn e.fb e.rt.layerScoped
+      emitSetObj e dst
+    | @mir.MLayerMerge dst base other ->
+      let _ = localGet e.fb (@vec.get e.vTag base)
+      let _ = localGet e.fb (@vec.get e.vVal base)
+      let _ = localGet e.fb (@vec.get e.vTag other)
+      let _ = localGet e.fb (@vec.get e.vVal other)
+      let _ = callFn e.fb e.rt.layerMerge
+      emitSetObj e dst
+    | @mir.MWithLayerEnv ename parentEnv lay body ->
+      let _ = emitEnvPtr e ename
+      let _ = emitEnvPtr e parentEnv
+      let _ = localGet e.fb (@vec.get e.vTag lay)
+      let _ = localGet e.fb (@vec.get e.vVal lay)
+      let _ = callFn e.fb e.rt.envApplyLayer
+      emitWasmStmts e body 0 (@list.len body)
+    | @mir.MRaise err -> emitWasmRaise e err
+    | @mir.MIf cond tb eb dst tv ev ->
+      let _ = localGet e.fb (@vec.get e.vVal cond)
+      let _ = op e.fb 167
+      let _ = ifEmpty e.fb
+      let _ = emitWasmStmts e tb 0 (@list.len tb)
+      let _ = emitCopyLocal e dst tv
+      let _ = elseOp e.fb
+      let _ = emitWasmStmts e eb 0 (@list.len eb)
+      let _ = emitCopyLocal e dst ev
+      endOp e.fb
+    | @mir.MCatch tb tv el arms dst -> emitWasmCatch e tb tv el arms dst
+    | @mir.MMatch scrut arms dst ->
+      let doneD = blockEmpty e.fb
+      let _ = emitWasmMatchArms e arms 0 (@list.len arms) scrut dst doneD
+      endOp e.fb
+    | _ -> ()
+
+fn emitWasmMatchArms : WasmEmit -> List @mir.MirMatchArm -> Int -> Int -> Int -> Int -> Int -> Unit
+fn emitWasmMatchArms e arms i n scrut dst doneD =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ =
+      match arm.cond with
+        | @mir.CondAlways -> i32Const e.fb 1
+        | @mir.CondIntEq v ->
+          let _ = localGet e.fb (@vec.get e.vVal scrut)
+          let _ = i64Const e.fb v
+          op e.fb 81
+        | @mir.CondBoolEq b ->
+          let _ = localGet e.fb (@vec.get e.vVal scrut)
+          let _ = i64Const e.fb (if b then 1 else 0)
+          op e.fb 81
+        | @mir.CondStrEq lit ->
+          let off = @map.getOr e.si.offsets lit 64
+          let len = @map.getOr e.si.lens lit 0
+          let _ = i32Const e.fb off
+          let _ = i32Const e.fb len
+          let _ = callFn e.fb e.rt.strNew
+          let _ = localSet e.fb e.tmpI32
+          let _ = localGet e.fb (@vec.get e.vTag scrut)
+          let _ = localGet e.fb (@vec.get e.vVal scrut)
+          let _ = i32Const e.fb 3
+          let _ = localGet e.fb e.tmpI32
+          let _ = op e.fb 173
+          let _ = callFn e.fb e.rt.valEq
+          let _ = localSet e.fb e.nvTag
+          let _ = i32Const e.fb 3
+          let _ = localGet e.fb e.tmpI32
+          let _ = op e.fb 173
+          let _ = callFn e.fb e.rt.release
+          localGet e.fb e.nvTag
+        | @mir.CondTagEq t ->
+          let _ = localGet e.fb (@vec.get e.vTag scrut)
+          let _ = localGet e.fb (@vec.get e.vVal scrut)
+          let _ = callFn e.fb e.rt.boxTag
+          let _ = i32Const e.fb t
+          op e.fb 70
+    let _ = ifEmpty e.fb
+    let _ = emitWasmMatchBinds e arm.binds 0 (@list.len arm.binds) scrut
+    let _ = emitWasmStmts e arm.body 0 (@list.len arm.body)
+    let _ = emitCopyLocal e dst arm.resultVal
+    let _ = brTo e.fb doneD
+    let _ = endOp e.fb
+    emitWasmMatchArms e arms (i + 1) n scrut dst doneD
+
+fn emitWasmMatchBinds : WasmEmit -> List @mir.MirPatBind -> Int -> Int -> Int -> Unit
+fn emitWasmMatchBinds e binds i n scrut =
+  if i >= n then ()
+  else
+    let b = @list.get binds i
+    let plen = @list.len b.path
+    let _ =
+      match plen with
+        | 0 -> emitCopyLocal e b.local scrut
+        | 1 ->
+          let _ = localGet e.fb (@vec.get e.vTag scrut)
+          let _ = localGet e.fb (@vec.get e.vVal scrut)
+          let _ = i32Const e.fb (@list.get b.path 0)
+          let _ = localGet e.fb e.framePtr
+          let _ = callFn e.fb e.rt.boxGet
+          emitMoveTmpOut e b.local
+        | _ ->
+          let _ = localGet e.fb (@vec.get e.vTag scrut)
+          let _ = localSet e.fb e.curT
+          let _ = localGet e.fb (@vec.get e.vVal scrut)
+          let _ = localSet e.fb e.curV
+          let _ = localGet e.fb e.curT
+          let _ = localGet e.fb e.curV
+          let _ = callFn e.fb e.rt.retain
+          let _ = emitWasmPathSteps e b.path 0 plen
+          let _ = localGet e.fb e.curT
+          let _ = localSet e.fb e.nvTag
+          let _ = localGet e.fb e.curV
+          let _ = localSet e.fb e.nvVal
+          emitCommitNv e b.local
+    emitWasmMatchBinds e binds (i + 1) n scrut
+
+fn emitWasmPathSteps : WasmEmit -> List Int -> Int -> Int -> Unit
+fn emitWasmPathSteps e path i n =
+  if i >= n then ()
+  else
+    let _ = localGet e.fb e.curT
+    let _ = localGet e.fb e.curV
+    let _ = i32Const e.fb (@list.get path i)
+    let _ = localGet e.fb e.framePtr
+    let _ = callFn e.fb e.rt.boxGet
+    let _ = localGet e.fb e.curT
+    let _ = localGet e.fb e.curV
+    let _ = callFn e.fb e.rt.release
+    let _ = localGet e.fb e.framePtr
+    let _ = i32Load e.fb 2 0
+    let _ = localSet e.fb e.curT
+    let _ = localGet e.fb e.framePtr
+    let _ = i64Load e.fb 3 8
+    let _ = localSet e.fb e.curV
+    let _ = localGet e.fb e.framePtr
+    let _ = i32Const e.fb 0
+    let _ = i32Store e.fb 2 0
+    let _ = localGet e.fb e.framePtr
+    let _ = i64Const e.fb 0
+    let _ = i64Store e.fb 3 8
+    emitWasmPathSteps e path (i + 1) n
+
+-- ---- Builtin Dispatch ----
+
+fn emitWasmBuiltin : WasmEmit -> Int -> String -> List Int -> String -> Unit
+fn emitWasmBuiltin e dst name args envVar =
+  if @str.startsWith name "str." then emitWasmBuiltinStr e dst name args
+  else if @str.startsWith name "buf." || @str.startsWith name "vec." || @str.startsWith name "map." then emitWasmBuiltinCol e dst name args
+  else if @str.startsWith name "fs." || @str.startsWith name "env." || @str.startsWith name "proc." then emitWasmBuiltinSys e dst name args
+  else if @str.startsWith name "schedule." || @str.startsWith name "deferred." || @str.startsWith name "queue." || @str.startsWith name "semaphore." then emitWasmBuiltinSync e dst name args envVar
+  else emitWasmBuiltinCore e dst name args envVar
+
+fn emitCheckCancel : WasmEmit -> Unit
+fn emitCheckCancel e =
+  let _ = localGet e.fb 0
+  let _ = i32Load e.fb 2 4
+  let _ = ifEmpty e.fb
+  let _ = i32Const e.fb 2
+  let _ = localSet e.fb e.stLocal
+  let _ = brTo e.fb e.cleanupDepth
+  endOp e.fb
+
+fn emitWasmBuiltinCore : WasmEmit -> Int -> String -> List Int -> String -> Unit
+fn emitWasmBuiltinCore e dst name args envVar =
+  match name with
+    | "io.println" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = callFn e.fb e.rt.hostPrintln
+      emitSetUnit e dst
+    | "io.print" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = callFn e.fb e.rt.hostIoPrint
+      emitSetUnit e dst
+    | "io.eprintln" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = callFn e.fb e.rt.hostIoEprintln
+      emitSetUnit e dst
+    | "io.readLine" ->
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostIoReadLine
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "io.readBytes" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostIoReadBytes
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "clock.nowMs" ->
+      let _ = callFn e.fb e.rt.hostNowMs
+      emitSetInt e dst
+    | "clock.sleepMs" ->
+      let _ = emitCheckCancel e
+      let _ = localGet e.fb 0
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.hostSleepMs
+      let _ = emitCheckCancel e
+      emitSetUnit e dst
+    | "clock.timeout" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostClockTimeout
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fiber.yieldNow" ->
+      let _ = emitCheckCancel e
+      let _ = localGet e.fb 0
+      let _ = callFn e.fb e.rt.hostSafepointYield
+      let _ = emitCheckCancel e
+      emitSetUnit e dst
+    | "fiber.workerId" ->
+      let _ = localGet e.fb 0
+      let _ = i32Load e.fb 2 8
+      let _ = op e.fb 173
+      emitSetInt e dst
+    | "fiber.fork" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFiberFork
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fiber.join" ->
+      let _ = localGet e.fb 0
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFiberJoin
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fiber.zip" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFiberZip
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fiber.race" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFiberRace
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fiber.all" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFiberAll
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "scope.acquireRelease" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 2))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.scopeAcquireRelease
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "scope.ensuring" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.scopeEnsuring
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "scope.onInterrupt" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.scopeOnInterrupt
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "layer.provide" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.layerProvide
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "slab.fromList" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.slabFromList
+      emitSetObj e dst
+    | "slab.len" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.slabLen
+      emitSetInt e dst
+    | "slab.get" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.slabGet
+      emitSetInt e dst
+    | "int.toString" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.intToStr
+      emitSetObj e dst
+    | "list.len" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.boxLen
+      let _ = op e.fb 173
+      emitSetInt e dst
+    | "list.get" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = op e.fb 167
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.boxGet
+      emitMoveTmpOut e dst
+    | "list.map" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.listMap
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "list.fold" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 2))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.listFold
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "test.assertEq" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.testAssertEq
+      emitSetUnit e dst
+    | "test.assertTrue" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = op e.fb 167
+      let _ = callFn e.fb e.rt.testAssertTrue
+      emitSetUnit e dst
+    | "rt.liveAllocations" ->
+      let _ = callFn e.fb e.rt.liveAllocs
+      emitSetInt e dst
+    | "ref.new" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.refNew
+      emitSetObj e dst
+    | "ref.get" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.refGet
+      emitSetInt e dst
+    | "ref.set" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.refSet
+      emitSetUnit e dst
+    | "ref.inc" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.refInc
+      emitSetInt e dst
+    | _ -> emitSetUnit e dst
+
+fn emitWasmBuiltinSync : WasmEmit -> Int -> String -> List Int -> String -> Unit
+fn emitWasmBuiltinSync e dst name args envVar =
+  match name with
+    | "schedule.recurs" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.scheduleRecurs
+      emitSetObj e dst
+    | "schedule.spaced" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.scheduleSpaced
+      emitSetObj e dst
+    | "schedule.exponential" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.scheduleExponential
+      emitSetObj e dst
+    | "schedule.maxRetries" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.scheduleMaxRetries
+      emitSetObj e dst
+    | "schedule.retry" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.scheduleRetry
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "deferred.make" ->
+      let _ = i32Const e.fb 15
+      let _ = callFn e.fb e.rt.hostDeferredMake
+      let _ = callFn e.fb e.rt.makeSyncHandle
+      emitSetObj e dst
+    | "deferred.succeed" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = op e.fb 167
+      let _ = i32Load e.fb 2 16
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.hostDeferredSucceed
+      emitSetBool e dst
+    | "deferred.await" ->
+      let _ = localGet e.fb 0
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = op e.fb 167
+      let _ = i32Load e.fb 2 16
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostDeferredAwait
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "queue.bounded" ->
+      let _ = i32Const e.fb 16
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.hostQueueBounded
+      let _ = callFn e.fb e.rt.makeSyncHandle
+      emitSetObj e dst
+    | "queue.unbounded" ->
+      let _ = i32Const e.fb 16
+      let _ = callFn e.fb e.rt.hostQueueUnbounded
+      let _ = callFn e.fb e.rt.makeSyncHandle
+      emitSetObj e dst
+    | "queue.offer" ->
+      let _ = localGet e.fb 0
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = op e.fb 167
+      let _ = i32Load e.fb 2 16
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.hostQueueOffer
+      let _ = localSet e.fb e.stLocal
+      let _ = emitCheckStOpt e (-1)
+      emitSetUnit e dst
+    | "queue.take" ->
+      let _ = localGet e.fb 0
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = op e.fb 167
+      let _ = i32Load e.fb 2 16
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostQueueTake
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "queue.size" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = op e.fb 167
+      let _ = i32Load e.fb 2 16
+      let _ = callFn e.fb e.rt.hostQueueSize
+      emitSetInt e dst
+    | "semaphore.make" ->
+      let _ = i32Const e.fb 17
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.hostSemaphoreMake
+      let _ = callFn e.fb e.rt.makeSyncHandle
+      emitSetObj e dst
+    | "semaphore.withPermits" ->
+      let _ = localGet e.fb 0
+      let _ = emitEnvPtr e envVar
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 2))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.semaphoreWithPermits
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | _ -> emitSetUnit e dst
+
+fn emitWasmBuiltinStr : WasmEmit -> Int -> String -> List Int -> Unit
+fn emitWasmBuiltinStr e dst name args =
+  match name with
+    | "str.concat" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.strConcat
+      emitSetObj e dst
+    | "str.len" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.strLen
+      emitSetInt e dst
+    | "str.byteAt" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.strByteAt
+      emitSetInt e dst
+    | "str.slice" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = callFn e.fb e.rt.strSlice
+      emitSetObj e dst
+    | "str.fromByte" ->
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.strFromByte
+      emitSetObj e dst
+    | "str.parseInt" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.strParseInt
+      emitSetInt e dst
+    | "str.contains" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.strContains
+      emitSetBool e dst
+    | "str.startsWith" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.strStartsWith
+      emitSetBool e dst
+    | "str.endsWith" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.strEndsWith
+      emitSetBool e dst
+    | "str.trim" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.strTrim
+      emitSetObj e dst
+    | "str.split" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.strSplit
+      emitSetObj e dst
+    | _ -> emitSetUnit e dst
+
+fn emitWasmBuiltinCol : WasmEmit -> Int -> String -> List Int -> Unit
+fn emitWasmBuiltinCol e dst name args =
+  match name with
+    | "buf.new" ->
+      let _ = callFn e.fb e.rt.bufNew
+      emitSetObj e dst
+    | "buf.pushStr" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.bufPushStr
+      emitSetUnit e dst
+    | "buf.pushByte" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.bufPushByte
+      emitSetUnit e dst
+    | "buf.len" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.bufLen
+      emitSetInt e dst
+    | "buf.toString" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.bufToString
+      emitSetObj e dst
+    | "vec.new" ->
+      let _ = callFn e.fb e.rt.vecNew
+      emitSetObj e dst
+    | "vec.push" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.vecPush
+      emitSetUnit e dst
+    | "vec.get" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.vecGet
+      emitMoveTmpOut e dst
+    | "vec.set" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 2))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = callFn e.fb e.rt.vecSet
+      emitSetUnit e dst
+    | "vec.len" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.vecLen
+      emitSetInt e dst
+    | "vec.toList" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.vecToList
+      emitSetObj e dst
+    | "map.new" ->
+      let _ = callFn e.fb e.rt.mapNew
+      emitSetObj e dst
+    | "map.set" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 2))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = callFn e.fb e.rt.mapSet
+      emitSetUnit e dst
+    | "map.getOr" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 2))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 2))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.mapGetOr
+      emitMoveTmpOut e dst
+    | "map.has" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.mapHas
+      emitSetBool e dst
+    | "map.remove" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = callFn e.fb e.rt.mapRemove
+      emitSetUnit e dst
+    | "map.keys" ->
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 0))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 0))
+      let _ = callFn e.fb e.rt.mapKeys
+      emitSetObj e dst
+    | _ -> emitSetUnit e dst
+
+fn emitWasmBuiltinSys : WasmEmit -> Int -> String -> List Int -> Unit
+fn emitWasmBuiltinSys e dst name args =
+  match name with
+    | "fs.readFile" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFsReadFile
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fs.writeFile" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = emitPushStrPtrLen e (@list.get args 1)
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFsWriteFile
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fs.writeBuf" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = op e.fb 167
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFsWriteBuf
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fs.listDir" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFsListDir
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "fs.isDir" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = callFn e.fb e.rt.hostFsIsDir
+      emitSetBool e dst
+    | "fs.exists" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = callFn e.fb e.rt.hostFsExists
+      emitSetBool e dst
+    | "fs.mkdirAll" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostFsMkdirAll
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "env.args" ->
+      let _ = callFn e.fb e.rt.hostEnvArgs
+      emitSetObj e dst
+    | "env.getOr" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb (@vec.get e.vTag (@list.get args 1))
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostEnvGetOr
+      emitMoveTmpOut e dst
+    | "proc.run" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = op e.fb 167
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostProcRun
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | "proc.capture" ->
+      let _ = emitPushStrPtrLen e (@list.get args 0)
+      let _ = localGet e.fb (@vec.get e.vVal (@list.get args 1))
+      let _ = op e.fb 167
+      let _ = localGet e.fb e.framePtr
+      let _ = callFn e.fb e.rt.hostProcCapture
+      let _ = localSet e.fb e.stLocal
+      emitCheckSt e dst
+    | _ -> emitSetUnit e dst
+
+-- ---- Function / Closure Compilation ----
+
+fn allocLocalsLoop : FuncBuf -> Int -> Int -> Vec Int -> Vec Int -> Unit
+fn allocLocalsLoop fb lo hi vTag vVal =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      let _ = @vec.push vTag (addLocal fb (vtI32 ()))
+      @vec.push vVal (addLocal fb (vtI64 ()))
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = allocLocalsLoop fb lo mid vTag vVal
+      allocLocalsLoop fb mid hi vTag vVal
+
+fn releaseLocalsLoop : FuncBuf -> WasmRt -> Vec Int -> Vec Int -> Int -> Int -> Unit
+fn releaseLocalsLoop fb rt vTag vVal lo hi =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      let _ = localGet fb (@vec.get vTag lo)
+      let _ = localGet fb (@vec.get vVal lo)
+      callFn fb rt.release
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = releaseLocalsLoop fb rt vTag vVal lo mid
+      releaseLocalsLoop fb rt vTag vVal mid hi
+
+fn emitMirBody : WasmRt -> StrInterner -> Map Int -> Map Int -> Bool -> Int -> Int -> List @mir.MirStmt -> Int -> FuncBuf
+fn emitMirBody rt si fnIdx closTabIdx isClosure paramCount localsCount stmts retLocal =
+  let frame = computeFramePlan stmts
+  let totalParams = if isClosure then 6 else 2 + paramCount * 2 + 1
+  let outParam = if isClosure then 5 else totalParams - 1
+  let fb = newFuncBuf totalParams
+  let i32 = vtI32 ()
+  let i64 = vtI64 ()
+  let stLocal = addLocal fb i32
+  let framePtr = addLocal fb i32
+  let nvTag = addLocal fb i32
+  let nvVal = addLocal fb i64
+  let tmpI32 = addLocal fb i32
+  let curT = addLocal fb i32
+  let curV = addLocal fb i64
+  let vTag = @vec.new ()
+  let vVal = @vec.new ()
+  let _ = allocLocalsLoop fb 0 localsCount vTag vVal
+  let _ = localGet fb 0
+  let _ = i32Load fb 2 16
+  let _ = localSet fb framePtr
+  let _ = localGet fb 0
+  let _ = localGet fb framePtr
+  let _ = i32Const fb frame.totalSize
+  let _ = op fb 106
+  let _ = i32Store fb 2 16
+  let _ = i32Const fb 0
+  let _ = localSet fb stLocal
+  let cleanupDepth = blockEmpty fb
+  let em = WasmEmit {
+    fb = fb, rt = rt, si = si, fnIdx = fnIdx, closTabIdx = closTabIdx,
+    frame = frame, isClosure = isClosure, outParam = outParam, stLocal = stLocal,
+    framePtr = framePtr, nvTag = nvTag, nvVal = nvVal, tmpI32 = tmpI32,
+    curT = curT, curV = curV, vTag = vTag, vVal = vVal,
+    cleanupDepth = cleanupDepth, catchStack = @vec.new ()
+  }
+  let _ = emitWasmStmts em stmts 0 (@list.len stmts)
+  let _ = localGet fb outParam
+  let _ = localGet fb (@vec.get vTag retLocal)
+  let _ = i32Store fb 2 0
+  let _ = localGet fb outParam
+  let _ = localGet fb (@vec.get vVal retLocal)
+  let _ = i64Store fb 3 8
+  let _ = i32Const fb 0
+  let _ = localSet fb (@vec.get vTag retLocal)
+  let _ = i64Const fb 0
+  let _ = localSet fb (@vec.get vVal retLocal)
+  let _ = endOp fb
+  let _ = releaseLocalsLoop fb rt vTag vVal 0 localsCount
+  let _ = localGet fb 0
+  let _ = localGet fb framePtr
+  let _ = i32Store fb 2 16
+  let _ = localGet fb stLocal
+  fb
+
+fn buildFnParamTypes : Int -> Int -> Vec Int -> List Int
+fn buildFnParamTypes i n acc =
+  if i >= n then
+    let _ = @vec.push acc (vtI32 ())
+    @vec.toList acc
+  else
+    let _ = @vec.push acc (vtI32 ())
+    let _ = @vec.push acc (vtI64 ())
+    buildFnParamTypes (i + 1) n acc
+
+fn declareAllClosures : WasmMod -> List @mir.MirClosureFn -> Int -> Int -> Map Int -> Vec Int -> Unit
+fn declareAllClosures m cs i n closTabIdx closFidxs =
+  if i >= n then ()
+  else
+    let c = @list.get cs i
+    let i32 = vtI32 ()
+    let fidx = declareFunc m [i32, i32, i32, i32, i32, i32] [i32]
+    let tidx = addTableFunc m fidx
+    let _ = @map.set closTabIdx c.symbol tidx
+    let _ = @vec.push closFidxs fidx
+    declareAllClosures m cs (i + 1) n closTabIdx closFidxs
+
+fn declareAllFns : WasmMod -> List @mir.MirFn -> Int -> Int -> Map Int -> Vec Int -> Unit
+fn declareAllFns m fns lo hi fnIdx fidxs =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      let f = @list.get fns lo
+      let pvec = @vec.new ()
+      let _ = @vec.push pvec (vtI32 ())
+      let _ = @vec.push pvec (vtI32 ())
+      let ps = buildFnParamTypes 0 f.paramCount pvec
+      let fidx = declareFunc m ps [vtI32 ()]
+      let _ = @map.set fnIdx f.symbol fidx
+      let _ = addExport m f.symbol 0 fidx
+      @vec.push fidxs fidx
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = declareAllFns m fns lo mid fnIdx fidxs
+      declareAllFns m fns mid hi fnIdx fidxs
+
+fn emitAllClosures : WasmMod -> WasmRt -> StrInterner -> Map Int -> Map Int -> List @mir.MirClosureFn -> Vec Int -> Int -> Int -> Unit
+fn emitAllClosures m rt si fnIdx closTabIdx cs fidxs lo hi =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      let c = @list.get cs lo
+      let fb = emitMirBody rt si fnIdx closTabIdx true 0 c.localsCount c.body c.retLocal
+      defineFunc m (@vec.get fidxs lo) fb
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = emitAllClosures m rt si fnIdx closTabIdx cs fidxs lo mid
+      emitAllClosures m rt si fnIdx closTabIdx cs fidxs mid hi
+
+fn emitAllFns : WasmMod -> WasmRt -> StrInterner -> Map Int -> Map Int -> List @mir.MirFn -> Vec Int -> Int -> Int -> Unit
+fn emitAllFns m rt si fnIdx closTabIdx fns fidxs lo hi =
+  if lo >= hi then ()
+  else
+    if hi - lo == 1 then
+      let f = @list.get fns lo
+      let fb = emitMirBody rt si fnIdx closTabIdx false f.paramCount f.localsCount f.body f.retLocal
+      defineFunc m (@vec.get fidxs lo) fb
+    else
+      let mid = lo + (hi - lo) / 2
+      let _ = emitAllFns m rt si fnIdx closTabIdx fns fidxs lo mid
+      emitAllFns m rt si fnIdx closTabIdx fns fidxs mid hi
+
+fn moduleStem : String -> String
+fn moduleStem modName =
+  let parts = @str.split modName "/"
+  let n = @list.len parts
+  let last = if n == 0 then modName else @list.get parts (n - 1)
+  @pkg.sanitizeIdent last
+
+pub fn emitWasmProjectWithWs : @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String ! [IoError] with { Fs }
+pub fn emitWasmProjectWithWs prog ws buildDir =
+  if @list.len prog.foreignDecls > 0 || @list.len prog.tsForeignDecls > 0 then
+    raise (IoError { message = "Wasm target does not support native C/Rust/TS foreign functions" })
+  else
+    let si = StrInterner { base = 64, buf = @buf.new (), offsets = @map.new (), lens = @map.new () }
+    let _ = scanClosStr si prog.closures 0 (@list.len prog.closures)
+    let _ = scanFnsStr si prog.functions 0 (@list.len prog.functions)
+    let staticEnd = 64 + @buf.len si.buf
+    let heapBase = ((staticEnd + 63) / 64) * 64
+    let m = newMod 64
+    let _ = if @buf.len si.buf > 0 then addData m 64 (@buf.toString si.buf) else ()
+    let stdFeat = detectStdlibFeatures prog
+    let rt = declareRt m heapBase stdFeat
+    let closTabIdx = @map.new ()
+    let closFidxs = @vec.new ()
+    let _ = declareAllClosures m prog.closures 0 (@list.len prog.closures) closTabIdx closFidxs
+    let fnIdx = @map.new ()
+    let fnFidxs = @vec.new ()
+    let _ = declareAllFns m prog.functions 0 (@list.len prog.functions) fnIdx fnFidxs
+    let _ = emitRtBodies m rt stdFeat
+    let _ = emitAllClosures m rt si fnIdx closTabIdx prog.closures closFidxs 0 (@list.len prog.closures)
+    let _ = emitAllFns m rt si fnIdx closTabIdx prog.functions fnFidxs 0 (@list.len prog.functions)
+    let wasmBuf = encodeModule m
+    let wasmDir = buildDir ++ "/wasm"
+    let _ = @fs.mkdirAll wasmDir
+    let stem = moduleStem prog.moduleName
+    let wasmFilename = stem ++ ".wasm"
+    let wasmPath = wasmDir ++ "/" ++ wasmFilename
+    let mjsPath = wasmDir ++ "/" ++ stem ++ ".mjs"
+    let dtsPath = wasmDir ++ "/" ++ stem ++ ".d.ts"
+    let (mjsSrc, dtsSrc) = generateJsAndDts prog ws wasmFilename
+    let _ = @fs.writeBuf wasmPath wasmBuf
+    let _ = @fs.writeFile mjsPath mjsSrc
+    let _ = @fs.writeFile dtsPath dtsSrc
+    wasmPath
