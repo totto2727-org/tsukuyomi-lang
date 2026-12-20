@@ -1,0 +1,137 @@
+-- Blackbox tests for Acadia-style std/sql schema_dsl.tky and query.tky.
+
+test "sql multi-dialect DDL emits SQLite, D1, and Postgres table, index, and RLS statements" =
+  let agePred : @quote.Expr Bool = @quote.geExpr (@quote.param "age" @quote.QtInt) (@quote.litInt 0)
+  let ageCol =
+    (@sql.column "age" @sql.ColInt)
+      |> (\c -> @sql.colCheck agePred.skeleton c)
+      |> catch | @sql.SqlError { message = _ } -> @sql.column "age" @sql.ColInt
+  let usersTbl =
+    @sql.table "users" [
+      @sql.colPrimaryKey (@sql.column "id" @sql.ColInt),
+      @sql.colUnique (@sql.column "email" @sql.ColText),
+      @sql.column "tenant_id" @sql.ColText,
+      ageCol
+    ]
+      |> @sql.withIndex (@sql.IndexDef {
+        name = "idx_users_tenant",
+        columns = ["tenant_id"],
+        unique = false,
+        whereExpr = None
+      })
+  let polPred : @quote.Expr Bool = @quote.eqExpr (@quote.col "users" "tenant_id" @quote.QtString) (@quote.capturedString "tenant" "")
+  let falseExpr : @quote.Expr Bool = @quote.litBool false
+  let fallbackPol = @sql.SecurityPolicy { name = "err", table = "users", action = @sql.RlsSelect, predicate = falseExpr.skeleton, slotCount = 0 }
+  let pol =
+    @sql.securityPolicy "users_tenant_iso" "users" @sql.RlsSelect polPred.skeleton
+      |> catch | @sql.SqlError { message = _ } -> fallbackPol
+  let schema = @sql.dbSchema [usersTbl] [pol]
+  let pgDdl =
+    @sql.renderSchemaDdl @sql.Postgres schema
+      |> catch | @sql.SqlError { message = _ } -> []
+  let sqDdl =
+    @sql.renderSchemaDdl @sql.Sqlite schema
+      |> catch | @sql.SqlError { message = _ } -> []
+  let _ = @test.assertTrue (@list.len pgDdl >= 4)
+  let _ = @test.assertTrue (@str.contains (@list.get pgDdl 0) "BIGINT")
+  let _ = @test.assertTrue (@str.contains (@list.get pgDdl 2) "ENABLE ROW LEVEL SECURITY")
+  let _ = @test.assertTrue (@str.contains (@list.get pgDdl 3) "CREATE POLICY")
+  let _ = @test.assertTrue (@str.contains (@list.get sqDdl 0) "INTEGER")
+  @test.assertTrue (@str.contains (@list.get sqDdl 2) "WHERE composition")
+
+test "sql compileQuerySkeleton lifts leftJoin nullability, enforces RLS, uses bindSlotOrder, and prevents injection" =
+  let users = @sql.table "users" [
+    @sql.colPrimaryKey (@sql.column "id" @sql.ColInt),
+    @sql.column "name" @sql.ColText,
+    @sql.column "tenant_id" @sql.ColText
+  ]
+  let posts = @sql.table "posts" [
+    @sql.colPrimaryKey (@sql.column "id" @sql.ColInt),
+    @sql.column "user_id" @sql.ColInt,
+    @sql.column "title" @sql.ColText
+  ]
+  let polPred : @quote.Expr Bool = @quote.eqExpr (@quote.col "users" "tenant_id" @quote.QtString) (@quote.capturedString "tenant_id" "t0")
+  let falseExpr : @quote.Expr Bool = @quote.litBool false
+  let fallbackPol = @sql.SecurityPolicy { name = "err", table = "users", action = @sql.RlsAll, predicate = falseExpr.skeleton, slotCount = 0 }
+  let pol =
+    @sql.securityPolicy "users_tenant" "users" @sql.RlsAll polPred.skeleton
+      |> catch | @sql.SqlError { message = _ } -> fallbackPol
+  let schema = @sql.dbSchema [users, posts] [pol]
+  let ok =
+    (
+      let q0 = @sql.from "users"
+      let q1 = @sql.leftJoin "posts" "posts" (@quote.eqExpr (@quote.col "users" "id" @quote.QtInt) (@quote.col "posts" "user_id" @quote.QtInt)) q0
+      let q2 = @sql.filter (@quote.eqExpr (@quote.col "users" "name" @quote.QtString) (@quote.capturedString "name" "alice")) q1
+      let q3 = @sql.selectAnon [
+        @quote.anonField "post_title" (@quote.col "posts" "title" @quote.QtString),
+        @quote.anonField "user_name" (@quote.col "users" "name" @quote.QtString)
+      ] q2
+      let q4 = @sql.orderBy "users" "id" @sql.Asc q3
+      let cSq = @sql.compileQuerySkeleton @sql.Sqlite schema [] q4.skeleton
+      let cD1 = @sql.compileQuerySkeleton @sql.D1 schema [] q4.skeleton
+      let cPg = @sql.compileQuerySkeleton @sql.Postgres schema [] q4.skeleton
+      let _ = @test.assertTrue cSq.rlsApplied
+      let _ = @test.assertTrue (@str.contains cSq.sqlTemplate "LEFT JOIN")
+      let _ = @test.assertTrue (@str.contains cSq.sqlTemplate "WHERE")
+      let _ = @test.assertTrue (@str.contains cSq.sqlTemplate "?")
+      let _ = @test.assertTrue (@str.contains cD1.sqlTemplate "?1")
+      let _ = @test.assertTrue (@str.contains cD1.sqlTemplate "?2")
+      let _ = @test.assertTrue (@str.contains cPg.sqlTemplate "$1")
+      let _ = @test.assertTrue (@str.contains cPg.sqlTemplate "$2")
+      let _ = @test.assertEq (@array.len cSq.bindSlotOrder) 2
+      -- Left-joined column must be lifted to nullable!
+      let postSpec : @sql.DecodedColSpec = @array.get cSq.decodedCols 0
+      let userSpec : @sql.DecodedColSpec = @array.get cSq.decodedCols 1
+      let _ = @test.assertEq postSpec.alias "post_title"
+      let _ = @test.assertTrue postSpec.nullable
+      let _ = @test.assertTrue postSpec.fromLeftJoin
+      let _ = @test.assertEq userSpec.alias "user_name"
+      let _ = @test.assertTrue (not userSpec.nullable)
+      -- Injection payload binds strictly as SQL parameter, never interpolated in SQL string
+      let (boundSql, boundParams) = @sql.bindCompiledPlan cPg (@array.fromList [@quote.CapString "'; DROP TABLE users; --", @quote.CapString "t1"])
+      let _ = @test.assertTrue (not (@str.contains boundSql "DROP TABLE"))
+      let _ = @test.assertEq (@list.len boundParams) 2
+      true
+    )
+      |> catch | @sql.SqlError { message = _ } -> false
+  let impureRejected =
+    (
+      let bad = @quote.QuoteSkeleton {
+        root = @quote.QEffectForbidden "Io.println",
+        tyRepr = @quote.QtBool,
+        slotTypes = @array.empty (),
+        slotNames = @array.empty (),
+        hashHex = @quote.skeletonHash (@quote.QEffectForbidden "Io.println") @quote.QtBool (@array.empty ())
+      }
+      let sk = @sql.QuerySkeleton {
+        op = @sql.QSelect, baseTable = "users", baseAlias = "users",
+        joins = [], wheres = [(bad, 0)], selects = [], groupBys = [], orderBys = [],
+        limitVal = None, offsetVal = None, assignments = [], querySlotTypes = @array.empty ()
+      }
+      let _ = @sql.compileQuerySkeleton @sql.Sqlite schema [] sk
+      false
+    )
+      |> catch | @sql.SqlError { message = _ } -> true
+  let rawOk =
+    (
+      let _ = @sql.validateRawSqlIdentifiers schema "SELECT users.name FROM users WHERE users.id = ?"
+      true
+    )
+      |> catch | @sql.SqlError { message = _ } -> false
+  let rawBadTbl =
+    (
+      let _ = @sql.validateRawSqlIdentifiers schema "SELECT * FROM secrets"
+      false
+    )
+      |> catch | @sql.SqlError { message = _ } -> true
+  let rawBadSemi =
+    (
+      let _ = @sql.validateRawSqlIdentifiers schema "SELECT users.name FROM users; DROP TABLE users"
+      false
+    )
+      |> catch | @sql.SqlError { message = _ } -> true
+  let _ = @test.assertTrue ok
+  let _ = @test.assertTrue impureRejected
+  let _ = @test.assertTrue rawOk
+  let _ = @test.assertTrue rawBadTbl
+  @test.assertTrue rawBadSemi

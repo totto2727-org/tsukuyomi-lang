@@ -1,0 +1,451 @@
+-- Atlas-style declarative schema diff, safe SQLite table-rebuild DDL generator, and transactional apply.
+
+pub(all) type SchemaDiffOp =
+  | CreateTable @sql.TableDef
+  | DropTable String
+  | AddColumn String @sql.ColumnDef
+  | DropColumn String String
+  | AlterColumnRebuild String @sql.TableDef (List String)
+  | CreateIndex String @sql.IndexDef
+  | DropIndex String String
+  | AddForeignKey String @sql.ForeignKeyDef
+  | CreatePolicy @sql.SecurityPolicy
+  | DropPolicy String String
+
+pub(all) record SchemaApplyPlan {
+  dialect : @sql.SqlDialect,
+  ops : List SchemaDiffOp,
+  statements : List String,
+  dryRun : Bool,
+  appliedCount : Int
+}
+
+fn findIndexLoop : List @sql.IndexDef -> String -> Int -> Int -> Option @sql.IndexDef
+fn findIndexLoop idxs name i n =
+  if i >= n then None
+  else
+    let idx : @sql.IndexDef = @list.get idxs i
+    if idx.name == name then Some idx
+    else findIndexLoop idxs name (i + 1) n
+
+fn findPolicyLoop : List @sql.SecurityPolicy -> String -> String -> Int -> Int -> Option @sql.SecurityPolicy
+fn findPolicyLoop pols tableName polName i n =
+  if i >= n then None
+  else
+    let p : @sql.SecurityPolicy = @list.get pols i
+    if p.table == tableName && p.name == polName then Some p
+    else findPolicyLoop pols tableName polName (i + 1) n
+
+fn optStrEq : Option String -> Option String -> Bool
+fn optStrEq a b =
+  match a with
+    | None ->
+      match b with
+        | None -> true
+        | Some _ -> false
+    | Some sa ->
+      match b with
+        | None -> false
+        | Some sb -> sa == sb
+
+fn colShapeMatches : @sql.ColumnDef -> @sql.ColumnDef -> Bool
+fn colShapeMatches a b =
+  @sql.columnTypeEquals (@sql.unwrapColumnType a.colType) (@sql.unwrapColumnType b.colType) &&
+  a.nullable == b.nullable &&
+  a.primaryKey == b.primaryKey &&
+  optStrEq a.defaultSql b.defaultSql
+
+fn strListsEq : List String -> List String -> Bool
+fn strListsEq a b =
+  let na = @list.len a
+  if na != @list.len b then false
+  else strListsEqLoop a b 0 na
+
+fn strListsEqLoop : List String -> List String -> Int -> Int -> Bool
+fn strListsEqLoop a b i n =
+  if i >= n then true
+  else if @list.get a i == @list.get b i then strListsEqLoop a b (i + 1) n
+  else false
+
+fn sharedColumnNames : @sql.TableDef -> @sql.TableDef -> List String
+fn sharedColumnNames cur tgt =
+  sharedColsLoop cur.columns tgt 0 (@list.len cur.columns) (@mutableArray.new ())
+
+fn sharedColsLoop : List @sql.ColumnDef -> @sql.TableDef -> Int -> Int -> MutableArray String -> List String
+fn sharedColsLoop cols tgt i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let c : @sql.ColumnDef = @list.get cols i
+    let _ =
+      match @sql.findColumn tgt c.name with
+        | Some _ -> @mutableArray.push out c.name
+        | None -> ()
+    sharedColsLoop cols tgt (i + 1) n out
+
+fn hasColumnAlterOrDrop : @sql.TableDef -> @sql.TableDef -> Bool
+fn hasColumnAlterOrDrop cur tgt =
+  let dropped = hasDroppedCol cur.columns tgt 0 (@list.len cur.columns)
+  let altered = hasAlteredCol tgt.columns cur 0 (@list.len tgt.columns)
+  let pkChanged = not (strListsEq cur.primaryKey tgt.primaryKey)
+  dropped || altered || pkChanged
+
+fn hasDroppedCol : List @sql.ColumnDef -> @sql.TableDef -> Int -> Int -> Bool
+fn hasDroppedCol cols tgt i n =
+  if i >= n then false
+  else
+    let c : @sql.ColumnDef = @list.get cols i
+    match @sql.findColumn tgt c.name with
+      | None -> true
+      | Some _ -> hasDroppedCol cols tgt (i + 1) n
+
+fn hasAlteredCol : List @sql.ColumnDef -> @sql.TableDef -> Int -> Int -> Bool
+fn hasAlteredCol cols cur i n =
+  if i >= n then false
+  else
+    let tc : @sql.ColumnDef = @list.get cols i
+    match @sql.findColumn cur tc.name with
+      | None -> hasAlteredCol cols cur (i + 1) n
+      | Some cc ->
+        if not (colShapeMatches cc tc) then true
+        else hasAlteredCol cols cur (i + 1) n
+
+fn isSqliteLike : @sql.SqlDialect -> Bool
+fn isSqliteLike dialect =
+  match dialect with
+    | @sql.Postgres -> false
+    | @sql.Sqlite -> true
+    | @sql.D1 -> true
+
+fn diffTablePair : @sql.SqlDialect -> @sql.TableDef -> @sql.TableDef -> MutableArray SchemaDiffOp -> Unit
+fn diffTablePair dialect cur tgt opsOut =
+  let _ =
+    if isSqliteLike dialect && hasColumnAlterOrDrop cur tgt then
+      let copyCols = sharedColumnNames cur tgt
+      let _ = @mutableArray.push opsOut (AlterColumnRebuild cur.name tgt copyCols)
+      ()
+    else
+      let _ = diffAddedColumns tgt.columns cur tgt.name 0 (@list.len tgt.columns) opsOut
+      let _ = diffDroppedAndAlteredColumns dialect cur.columns tgt cur.name 0 (@list.len cur.columns) opsOut
+      ()
+  let _ =
+    if not (isSqliteLike dialect && hasColumnAlterOrDrop cur tgt) then
+      let _ = diffIndexes cur.name cur.indexes tgt.indexes opsOut
+      let _ = diffNewForeignKeys cur tgt opsOut
+      ()
+    else ()
+  ()
+
+fn diffAddedColumns : List @sql.ColumnDef -> @sql.TableDef -> String -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffAddedColumns tgtCols cur tableName i n opsOut =
+  if i >= n then ()
+  else
+    let tc : @sql.ColumnDef = @list.get tgtCols i
+    let _ =
+      match @sql.findColumn cur tc.name with
+        | None -> @mutableArray.push opsOut (AddColumn tableName tc)
+        | Some _ -> ()
+    diffAddedColumns tgtCols cur tableName (i + 1) n opsOut
+
+fn diffDroppedAndAlteredColumns : @sql.SqlDialect -> List @sql.ColumnDef -> @sql.TableDef -> String -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffDroppedAndAlteredColumns dialect curCols tgt tableName i n opsOut =
+  if i >= n then ()
+  else
+    let cc : @sql.ColumnDef = @list.get curCols i
+    let _ =
+      match @sql.findColumn tgt cc.name with
+        | None -> @mutableArray.push opsOut (DropColumn tableName cc.name)
+        | Some tc ->
+          if not (colShapeMatches cc tc) then
+            let _ = dialect
+            @mutableArray.push opsOut (AlterColumnRebuild tableName tgt (sharedColumnNames (@sql.table tableName curCols) tgt))
+          else ()
+    diffDroppedAndAlteredColumns dialect curCols tgt tableName (i + 1) n opsOut
+
+fn diffIndexes : String -> List @sql.IndexDef -> List @sql.IndexDef -> MutableArray SchemaDiffOp -> Unit
+fn diffIndexes tableName curIdxs tgtIdxs opsOut =
+  let _ = diffDropIndexesLoop tableName curIdxs tgtIdxs 0 (@list.len curIdxs) opsOut
+  diffCreateIndexesLoop tableName curIdxs tgtIdxs 0 (@list.len tgtIdxs) opsOut
+
+fn diffDropIndexesLoop : String -> List @sql.IndexDef -> List @sql.IndexDef -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffDropIndexesLoop tableName curIdxs tgtIdxs i n opsOut =
+  if i >= n then ()
+  else
+    let ci : @sql.IndexDef = @list.get curIdxs i
+    let _ =
+      match findIndexLoop tgtIdxs ci.name 0 (@list.len tgtIdxs) with
+        | None -> @mutableArray.push opsOut (DropIndex tableName ci.name)
+        | Some ti ->
+          if ti.unique != ci.unique || not (strListsEq ti.columns ci.columns) then
+            @mutableArray.push opsOut (DropIndex tableName ci.name)
+          else ()
+    diffDropIndexesLoop tableName curIdxs tgtIdxs (i + 1) n opsOut
+
+fn diffCreateIndexesLoop : String -> List @sql.IndexDef -> List @sql.IndexDef -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffCreateIndexesLoop tableName curIdxs tgtIdxs i n opsOut =
+  if i >= n then ()
+  else
+    let ti : @sql.IndexDef = @list.get tgtIdxs i
+    let _ =
+      match findIndexLoop curIdxs ti.name 0 (@list.len curIdxs) with
+        | None -> @mutableArray.push opsOut (CreateIndex tableName ti)
+        | Some ci ->
+          if ti.unique != ci.unique || not (strListsEq ti.columns ci.columns) then
+            @mutableArray.push opsOut (CreateIndex tableName ti)
+          else ()
+    diffCreateIndexesLoop tableName curIdxs tgtIdxs (i + 1) n opsOut
+
+fn hasMatchingFk : List @sql.ForeignKeyDef -> @sql.ForeignKeyDef -> Int -> Int -> Bool
+fn hasMatchingFk fks target i n =
+  if i >= n then false
+  else
+    let fk : @sql.ForeignKeyDef = @list.get fks i
+    if fk.refTable == target.refTable && strListsEq fk.columns target.columns && strListsEq fk.refColumns target.refColumns then
+      true
+    else
+      hasMatchingFk fks target (i + 1) n
+
+fn diffNewForeignKeys : @sql.TableDef -> @sql.TableDef -> MutableArray SchemaDiffOp -> Unit
+fn diffNewForeignKeys cur tgt opsOut =
+  diffNewFkLoop cur.foreignKeys tgt.foreignKeys tgt.name 0 (@list.len tgt.foreignKeys) opsOut
+
+fn diffNewFkLoop : List @sql.ForeignKeyDef -> List @sql.ForeignKeyDef -> String -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffNewFkLoop curFks tgtFks tableName i n opsOut =
+  if i >= n then ()
+  else
+    let fk : @sql.ForeignKeyDef = @list.get tgtFks i
+    let _ =
+      if not (hasMatchingFk curFks fk 0 (@list.len curFks)) then
+        @mutableArray.push opsOut (AddForeignKey tableName fk)
+      else ()
+    diffNewFkLoop curFks tgtFks tableName (i + 1) n opsOut
+
+fn diffPolicies : List @sql.SecurityPolicy -> List @sql.SecurityPolicy -> MutableArray SchemaDiffOp -> Unit
+fn diffPolicies curPols tgtPols opsOut =
+  let _ = diffDropPoliciesLoop curPols tgtPols 0 (@list.len curPols) opsOut
+  diffCreatePoliciesLoop curPols tgtPols 0 (@list.len tgtPols) opsOut
+
+fn diffDropPoliciesLoop : List @sql.SecurityPolicy -> List @sql.SecurityPolicy -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffDropPoliciesLoop curPols tgtPols i n opsOut =
+  if i >= n then ()
+  else
+    let cp : @sql.SecurityPolicy = @list.get curPols i
+    let _ =
+      match findPolicyLoop tgtPols cp.table cp.name 0 (@list.len tgtPols) with
+        | None -> @mutableArray.push opsOut (DropPolicy cp.table cp.name)
+        | Some tp ->
+          if tp.predicate.hashHex != cp.predicate.hashHex then
+            @mutableArray.push opsOut (DropPolicy cp.table cp.name)
+          else ()
+    diffDropPoliciesLoop curPols tgtPols (i + 1) n opsOut
+
+fn diffCreatePoliciesLoop : List @sql.SecurityPolicy -> List @sql.SecurityPolicy -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffCreatePoliciesLoop curPols tgtPols i n opsOut =
+  if i >= n then ()
+  else
+    let tp : @sql.SecurityPolicy = @list.get tgtPols i
+    let _ =
+      match findPolicyLoop curPols tp.table tp.name 0 (@list.len curPols) with
+        | None -> @mutableArray.push opsOut (CreatePolicy tp)
+        | Some cp ->
+          if tp.predicate.hashHex != cp.predicate.hashHex then
+            @mutableArray.push opsOut (CreatePolicy tp)
+          else ()
+    diffCreatePoliciesLoop curPols tgtPols (i + 1) n opsOut
+
+pub fn diffSchemas : @sql.SqlDialect -> @sql.DbSchema -> @sql.DbSchema -> List SchemaDiffOp
+pub fn diffSchemas dialect current target =
+  let opsOut = @mutableArray.new ()
+  let _ = diffNewAndChangedTables dialect current target.tables 0 (@list.len target.tables) opsOut
+  let _ = diffDroppedTables current.tables target 0 (@list.len current.tables) opsOut
+  let _ = diffPolicies current.policies target.policies opsOut
+  @mutableArray.toList opsOut
+
+fn diffNewAndChangedTables : @sql.SqlDialect -> @sql.DbSchema -> List @sql.TableDef -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffNewAndChangedTables dialect current tgtTables i n opsOut =
+  if i >= n then ()
+  else
+    let tt : @sql.TableDef = @list.get tgtTables i
+    let _ =
+      match @sql.findTable current tt.name with
+        | None ->
+          let _ = @mutableArray.push opsOut (CreateTable tt)
+          pushCreateIndexes tt.name tt.indexes 0 (@list.len tt.indexes) opsOut
+        | Some ct ->
+          diffTablePair dialect ct tt opsOut
+    diffNewAndChangedTables dialect current tgtTables (i + 1) n opsOut
+
+fn pushCreateIndexes : String -> List @sql.IndexDef -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn pushCreateIndexes tableName idxs i n opsOut =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push opsOut (CreateIndex tableName (@list.get idxs i))
+    pushCreateIndexes tableName idxs (i + 1) n opsOut
+
+fn diffDroppedTables : List @sql.TableDef -> @sql.DbSchema -> Int -> Int -> MutableArray SchemaDiffOp -> Unit
+fn diffDroppedTables curTables target i n opsOut =
+  if i >= n then ()
+  else
+    let ct : @sql.TableDef = @list.get curTables i
+    let _ =
+      match @sql.findTable target ct.name with
+        | None -> @mutableArray.push opsOut (DropTable ct.name)
+        | Some _ -> ()
+    diffDroppedTables curTables target (i + 1) n opsOut
+
+-- ---- SQL Rendering (Safe SQLite Rebuild + Clean Postgres ALTER) ----
+
+fn joinQuotedNames : List String -> String
+fn joinQuotedNames cols =
+  joinQuotedNamesLoop cols 0 (@list.len cols) (@mutableBuffer.new ())
+
+fn joinQuotedNamesLoop : List String -> Int -> Int -> MutableBuffer -> String
+fn joinQuotedNamesLoop cols i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@sql.quoteIdent (@list.get cols i))
+    joinQuotedNamesLoop cols (i + 1) n buf
+
+fn renderSingleAddColumnSql : @sql.SqlDialect -> String -> @sql.ColumnDef -> String ! [@sql.SqlError]
+fn renderSingleAddColumnSql dialect tableName col =
+  let nullClause = if not col.nullable then " NOT NULL" else ""
+  let defClause =
+    match col.defaultSql with
+      | Some d -> " DEFAULT " ++ d
+      | None -> ""
+  let ckClause =
+    match col.checkExpr with
+      | Some ck -> " CHECK (" ++ @sql.compileStaticPredicateSql ck ++ ")"
+      | None -> ""
+  "ALTER TABLE " ++ @sql.quoteIdent tableName ++
+  " ADD COLUMN " ++ @sql.quoteIdent col.name ++
+  " " ++ @sql.renderColumnSqlType dialect col.colType ++
+  nullClause ++ defClause ++ ckClause ++ ";"
+
+fn renderTableRebuildSql : @sql.SqlDialect -> String -> @sql.TableDef -> List String -> MutableArray String -> Unit ! [@sql.SqlError]
+fn renderTableRebuildSql dialect tableName targetDef copyCols out =
+  let tmpName = "__tky_rebuild_" ++ tableName
+  let tmpDef = @sql.TableDef {
+    name = tmpName,
+    columns = targetDef.columns,
+    primaryKey = targetDef.primaryKey,
+    uniques = targetDef.uniques,
+    foreignKeys = targetDef.foreignKeys,
+    indexes = [],
+    checks = targetDef.checks
+  }
+  let _ = @mutableArray.push out (@sql.renderCreateTableDdl dialect tmpDef)
+  let _ =
+    if @list.len copyCols > 0 then
+      let colsSql = joinQuotedNames copyCols
+      @mutableArray.push out ("INSERT INTO " ++ @sql.quoteIdent tmpName ++ " (" ++ colsSql ++ ") SELECT " ++ colsSql ++ " FROM " ++ @sql.quoteIdent tableName ++ ";")
+    else ()
+  let _ = @mutableArray.push out ("DROP TABLE " ++ @sql.quoteIdent tableName ++ ";")
+  let _ = @mutableArray.push out ("ALTER TABLE " ++ @sql.quoteIdent tmpName ++ " RENAME TO " ++ @sql.quoteIdent tableName ++ ";")
+  renderRebuildIndexes dialect tableName targetDef.indexes 0 (@list.len targetDef.indexes) out
+
+fn renderRebuildIndexes : @sql.SqlDialect -> String -> List @sql.IndexDef -> Int -> Int -> MutableArray String -> Unit ! [@sql.SqlError]
+fn renderRebuildIndexes dialect tableName idxs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@sql.renderCreateIndexDdl dialect tableName (@list.get idxs i))
+    renderRebuildIndexes dialect tableName idxs (i + 1) n out
+
+pub fn renderDiffSql : @sql.SqlDialect -> List SchemaDiffOp -> List String ! [@sql.SqlError]
+pub fn renderDiffSql dialect ops =
+  let out = @mutableArray.new ()
+  let _ = renderDiffOpsLoop dialect ops 0 (@list.len ops) out
+  @mutableArray.toList out
+
+fn renderDiffOpsLoop : @sql.SqlDialect -> List SchemaDiffOp -> Int -> Int -> MutableArray String -> Unit ! [@sql.SqlError]
+fn renderDiffOpsLoop dialect ops i n out =
+  if i >= n then ()
+  else
+    let op = @list.get ops i
+    let _ =
+      match op with
+        | CreateTable tbl ->
+          @mutableArray.push out (@sql.renderCreateTableDdl dialect tbl)
+        | DropTable tableName ->
+          @mutableArray.push out ("DROP TABLE " ++ @sql.quoteIdent tableName ++ ";")
+        | AddColumn tableName col ->
+          @mutableArray.push out (renderSingleAddColumnSql dialect tableName col)
+        | DropColumn tableName colName ->
+          @mutableArray.push out ("ALTER TABLE " ++ @sql.quoteIdent tableName ++ " DROP COLUMN " ++ @sql.quoteIdent colName ++ ";")
+        | AlterColumnRebuild tableName targetDef copyCols ->
+          renderTableRebuildSql dialect tableName targetDef copyCols out
+        | CreateIndex tableName idx ->
+          @mutableArray.push out (@sql.renderCreateIndexDdl dialect tableName idx)
+        | DropIndex _ idxName ->
+          @mutableArray.push out ("DROP INDEX " ++ @sql.quoteIdent idxName ++ ";")
+        | AddForeignKey tableName fk ->
+          match dialect with
+            | @sql.Postgres ->
+              let stmt =
+                "ALTER TABLE " ++ @sql.quoteIdent tableName ++
+                " ADD CONSTRAINT " ++ @sql.quoteIdent fk.name ++
+                " FOREIGN KEY (" ++ joinQuotedNames fk.columns ++
+                ") REFERENCES " ++ @sql.quoteIdent fk.refTable ++
+                " (" ++ joinQuotedNames fk.refColumns ++
+                ") ON DELETE " ++ @sql.renderFkAction fk.onDelete ++
+                " ON UPDATE " ++ @sql.renderFkAction fk.onUpdate ++ ";"
+              @mutableArray.push out stmt
+            | _ ->
+              @mutableArray.push out ("-- SQLite/D1 foreign key addition requires table rebuild: " ++ fk.name ++ " on " ++ tableName)
+        | CreatePolicy pol ->
+          let stmts = @sql.renderRlsDdl dialect (@sql.dbSchema [] [pol])
+          appendDiffStrs stmts 0 (@list.len stmts) out
+        | DropPolicy tableName polName ->
+          match dialect with
+            | @sql.Postgres ->
+              @mutableArray.push out ("DROP POLICY IF EXISTS " ++ @sql.quoteIdent polName ++ " ON " ++ @sql.quoteIdent tableName ++ ";")
+            | _ ->
+              @mutableArray.push out ("-- SQLite/D1 RLS policy removed from WHERE composition: " ++ polName ++ " on " ++ tableName)
+    renderDiffOpsLoop dialect ops (i + 1) n out
+
+fn appendDiffStrs : List String -> Int -> Int -> MutableArray String -> Unit
+fn appendDiffStrs xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    appendDiffStrs xs (i + 1) n out
+
+pub fn planSchemaApply : @sql.SqlDialect -> @sql.DbSchema -> @sql.DbSchema -> SchemaApplyPlan ! [@sql.SqlError]
+pub fn planSchemaApply dialect current target =
+  let ops = diffSchemas dialect current target
+  let stmts = renderDiffSql dialect ops
+  SchemaApplyPlan {
+    dialect = dialect,
+    ops = ops,
+    statements = stmts,
+    dryRun = true,
+    appliedCount = 0
+  }
+
+fn execStatementsLoop : List String -> Int -> Int -> Int -> Int ! [@sql.SqlError] with { @sql.SqlClient }
+fn execStatementsLoop stmts i n count =
+  if i >= n then count
+  else
+    let stmt = @str.trim (@list.get stmts i)
+    let nextCount =
+      if @str.len stmt == 0 || @str.startsWith stmt "--" then count
+      else
+        let _ = @sql.SqlClient.exec stmt []
+        count + 1
+    execStatementsLoop stmts (i + 1) n nextCount
+
+pub fn applySchemaDeclarative : @sql.SqlDialect -> @sql.DbSchema -> Bool -> SchemaApplyPlan ! [@sql.SqlError] with { @sql.SqlClient }
+pub fn applySchemaDeclarative dialect target dryRun =
+  let current = inspectSqliteSchema ()
+  let plan = planSchemaApply dialect current target
+  if dryRun then
+    plan
+  else
+    let applied = @sql.withTransaction (\() -> execStatementsLoop plan.statements 0 (@list.len plan.statements) 0)
+    SchemaApplyPlan {
+      dialect = plan.dialect,
+      ops = plan.ops,
+      statements = plan.statements,
+      dryRun = false,
+      appliedCount = applied
+    }

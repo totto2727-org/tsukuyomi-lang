@@ -1,0 +1,1620 @@
+-- Typed expression quoting library (@quote): static AST skeleton + capture-slot separation.
+-- Zero runtime captured values live inside QuoteSkeleton, allowing precompiled skeletons
+-- to be validated, hashed, re-bound, and compiled (e.g. to SQL or ViewSkeletonPlan) with zero AST walk.
+
+pub(all) type QuoteErrorKind =
+  | ImpureNode
+  | DuplicateSlot
+  | OutOfRangeSlot
+  | MissingCapture
+  | SlotTypeMismatch
+  | InvalidField
+  | UnsortedRecord
+  | DoubleWrap
+  | NonStaticViewPlan
+  | HashMismatch
+  | EvalError
+  deriving (Schema)
+
+pub error QuoteError {
+  kind : QuoteErrorKind,
+  message : String
+}
+
+pub(all) record QuoteErrorInfo {
+  kind : QuoteErrorKind,
+  message : String
+} deriving (Schema)
+
+pub fn toErrorInfo : QuoteError -> QuoteErrorInfo
+pub fn toErrorInfo err =
+  (
+    let _ = raise err
+    QuoteErrorInfo { kind = EvalError, message = "" }
+  )
+    |> catch
+      | QuoteError { kind, message } ->
+        QuoteErrorInfo { kind = kind, message = message }
+
+pub(all) type QuoteType =
+  | QtUnit
+  | QtBool
+  | QtInt
+  | QtString
+  | QtOption QuoteType
+  | QtList QuoteType
+  | QtTuple (List QuoteType)
+  | QtNamedRecord String (List (String, QuoteType))
+  | QtAnonRecord (List (String, QuoteType))
+  | QtAdt String (List String)
+  | QtBranded String QuoteType
+
+pub(all) type CapturedVal =
+  | CapUnit
+  | CapBool Bool
+  | CapInt Int
+  | CapString String
+  | CapOptNone
+  | CapOptSome CapturedVal
+
+pub(all) record QuoteMatchArm {
+  patTag : String,
+  patBinders : List String,
+  body : QuoteNode
+}
+
+pub(all) type QuoteNode =
+  | QUnit
+  | QBool Bool
+  | QInt Int
+  | QString String
+  | QParam String QuoteType
+  | QCaptureSlot Int String QuoteType
+  | QField QuoteNode String Int
+  | QAnonRecord (List (String, QuoteNode))
+  | QNamedRecord String (List (String, QuoteNode))
+  | QTuple (List QuoteNode)
+  | QVariant String (List QuoteNode)
+  | QUnary String QuoteNode
+  | QBinary String QuoteNode QuoteNode
+  | QLam (List String) QuoteNode
+  | QApp QuoteNode (List QuoteNode)
+  | QIf QuoteNode QuoteNode QuoteNode
+  | QMatch QuoteNode (List QuoteMatchArm)
+  | QLet String QuoteNode QuoteNode
+  | QEffectForbidden String
+
+pub(all) record QuoteSkeleton {
+  root : QuoteNode,
+  tyRepr : QuoteType,
+  slotTypes : Array QuoteType,
+  slotNames : Array String,
+  hashHex : String
+}
+
+pub(all) record Expr a {
+  skeleton : QuoteSkeleton,
+  captures : Array CapturedVal
+}
+
+pub(all) type ViewSlotKind =
+  | ViewTextSlot
+  | ViewPropSlot String
+  | ViewBranchSlot (Array String)
+
+pub(all) record ViewSlotSpec {
+  slotId : Int,
+  depPath : String,
+  kind : ViewSlotKind,
+  exprHash : String
+}
+
+pub(all) record ViewSkeletonPlan {
+  skeletonHashHex : String,
+  rootTag : String,
+  staticNodeCount : Int,
+  reactivePaths : Array String,
+  slots : Array ViewSlotSpec
+}
+
+pub(all) record AnonField {
+  name : String,
+  node : QuoteNode,
+  fieldTy : QuoteType,
+  slotTypes : Array QuoteType,
+  slotNames : Array String,
+  captures : Array CapturedVal
+}
+
+-- ---- String Ordering & Sorting Helpers ----
+
+fn compareStrLoop : String -> String -> Int -> Int -> Int -> Int
+fn compareStrLoop a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else compareStrLoop a b (i + 1) na nb
+
+pub fn compareStr : String -> String -> Int
+pub fn compareStr a b =
+  compareStrLoop a b 0 (@str.len a) (@str.len b)
+
+fn isSortedStrPairs : List (String, a) -> Int -> Int -> Bool
+fn isSortedStrPairs xs i n =
+  if i + 1 >= n then true
+  else
+    let (k0, _) = @list.get xs i
+    let (k1, _) = @list.get xs (i + 1)
+    if compareStr k0 k1 < 0 then
+      isSortedStrPairs xs (i + 1) n
+    else
+      false
+
+fn sortPairsCopy : List (String, a) -> MutableArray (String, a) -> Int -> Int -> Unit
+fn sortPairsCopy xs out i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    sortPairsCopy xs out (i + 1) n
+
+fn sortPairsInsert : MutableArray (String, a) -> Int -> (String, a) -> Unit
+fn sortPairsInsert arr j item =
+  if j <= 0 then
+    @mutableArray.set arr 0 item
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    let (pk, _) = prev
+    let (ik, _) = item
+    if compareStr pk ik > 0 then
+      let _ = @mutableArray.set arr j prev
+      sortPairsInsert arr (j - 1) item
+    else
+      @mutableArray.set arr j item
+
+fn sortPairsLoop : MutableArray (String, a) -> Int -> Int -> Unit
+fn sortPairsLoop arr i n =
+  if i >= n then ()
+  else
+    let item = @mutableArray.get arr i
+    let _ = sortPairsInsert arr i item
+    sortPairsLoop arr (i + 1) n
+
+pub fn sortNamedTypes : List (String, QuoteType) -> List (String, QuoteType)
+pub fn sortNamedTypes xs =
+  let n = @list.len xs
+  let arr = @mutableArray.withCapacity n
+  let _ = sortPairsCopy xs arr 0 n
+  let _ = sortPairsLoop arr 1 n
+  @mutableArray.toList arr
+
+pub fn sortNamedNodes : List (String, QuoteNode) -> List (String, QuoteNode)
+pub fn sortNamedNodes xs =
+  let n = @list.len xs
+  let arr = @mutableArray.withCapacity n
+  let _ = sortPairsCopy xs arr 0 n
+  let _ = sortPairsLoop arr 1 n
+  @mutableArray.toList arr
+
+fn sortStringsInsert : MutableArray String -> Int -> String -> Unit
+fn sortStringsInsert arr j item =
+  if j <= 0 then
+    @mutableArray.set arr 0 item
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    if compareStr prev item > 0 then
+      let _ = @mutableArray.set arr j prev
+      sortStringsInsert arr (j - 1) item
+    else
+      @mutableArray.set arr j item
+
+fn sortStringsLoop : MutableArray String -> Int -> Int -> Unit
+fn sortStringsLoop arr i n =
+  if i >= n then ()
+  else
+    let item = @mutableArray.get arr i
+    let _ = sortStringsInsert arr i item
+    sortStringsLoop arr (i + 1) n
+
+fn sortAndDedupStrings : List String -> Array String
+fn sortAndDedupStrings xs =
+  let n = @list.len xs
+  if n == 0 then @array.empty ()
+  else
+    let arr = @mutableArray.withCapacity n
+    let _ = copyStrListToMut xs 0 n arr
+    let _ = sortStringsLoop arr 1 n
+    let out = @mutableArray.withCapacity n
+    let _ = dedupSortedStrings arr 0 n "" false out
+    @mutableArray.toArray out
+
+fn copyStrListToMut : List String -> Int -> Int -> MutableArray String -> Unit
+fn copyStrListToMut xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    copyStrListToMut xs (i + 1) n out
+
+fn dedupSortedStrings : MutableArray String -> Int -> Int -> String -> Bool -> MutableArray String -> Unit
+fn dedupSortedStrings arr i n prev hasPrev out =
+  if i >= n then ()
+  else
+    let s = @mutableArray.get arr i
+    if hasPrev && s == prev then
+      dedupSortedStrings arr (i + 1) n prev true out
+    else
+      let _ = @mutableArray.push out s
+      dedupSortedStrings arr (i + 1) n s true out
+
+fn anonFieldIndexLoop : List (String, QuoteType) -> String -> Int -> Int -> Int
+fn anonFieldIndexLoop fields target i n =
+  if i >= n then -1
+  else
+    let (k, _) = @list.get fields i
+    if k == target then i
+    else anonFieldIndexLoop fields target (i + 1) n
+
+pub fn anonFieldIndex : List (String, QuoteType) -> String -> Int
+pub fn anonFieldIndex fields target =
+  let sorted = sortNamedTypes fields
+  anonFieldIndexLoop sorted target 0 (@list.len sorted)
+
+-- ---- Type Equality & Canonical Representation ----
+
+fn quoteTypeListEquals : List QuoteType -> List QuoteType -> Int -> Int -> Bool
+fn quoteTypeListEquals xs ys i n =
+  if i >= n then true
+  else if quoteTypeEquals (@list.get xs i) (@list.get ys i) then
+    quoteTypeListEquals xs ys (i + 1) n
+  else
+    false
+
+fn namedTypeListEquals : List (String, QuoteType) -> List (String, QuoteType) -> Int -> Int -> Bool
+fn namedTypeListEquals xs ys i n =
+  if i >= n then true
+  else
+    let (kx, tx) = @list.get xs i
+    let (ky, ty) = @list.get ys i
+    if kx == ky && quoteTypeEquals tx ty then
+      namedTypeListEquals xs ys (i + 1) n
+    else
+      false
+
+fn strListEquals : List String -> List String -> Int -> Int -> Bool
+fn strListEquals xs ys i n =
+  if i >= n then true
+  else if @list.get xs i == @list.get ys i then
+    strListEquals xs ys (i + 1) n
+  else
+    false
+
+pub fn quoteTypeEquals : QuoteType -> QuoteType -> Bool
+pub fn quoteTypeEquals a b =
+  match a with
+    | QtUnit ->
+      match b with
+        | QtUnit -> true
+        | _ -> false
+    | QtBool ->
+      match b with
+        | QtBool -> true
+        | _ -> false
+    | QtInt ->
+      match b with
+        | QtInt -> true
+        | _ -> false
+    | QtString ->
+      match b with
+        | QtString -> true
+        | _ -> false
+    | QtOption ia ->
+      match b with
+        | QtOption ib -> quoteTypeEquals ia ib
+        | _ -> false
+    | QtList ia ->
+      match b with
+        | QtList ib -> quoteTypeEquals ia ib
+        | _ -> false
+    | QtTuple xa ->
+      match b with
+        | QtTuple xb ->
+          let na = @list.len xa
+          if na == @list.len xb then quoteTypeListEquals xa xb 0 na else false
+        | _ -> false
+    | QtNamedRecord na fa ->
+      match b with
+        | QtNamedRecord nb fb ->
+          if na == nb && @list.len fa == @list.len fb then
+            namedTypeListEquals fa fb 0 (@list.len fa)
+          else false
+        | _ -> false
+    | QtAnonRecord fa ->
+      match b with
+        | QtAnonRecord fb ->
+          let sa = sortNamedTypes fa
+          let sb = sortNamedTypes fb
+          if @list.len sa == @list.len sb then
+            namedTypeListEquals sa sb 0 (@list.len sa)
+          else false
+        | _ -> false
+    | QtAdt na va ->
+      match b with
+        | QtAdt nb vb ->
+          if na == nb && @list.len va == @list.len vb then
+            strListEquals va vb 0 (@list.len va)
+          else false
+        | _ -> false
+    | QtBranded na ta ->
+      match b with
+        | QtBranded nb tb -> na == nb && quoteTypeEquals ta tb
+        | _ -> false
+
+pub fn anonTypeEquals : List (String, QuoteType) -> List (String, QuoteType) -> Bool
+pub fn anonTypeEquals a b =
+  let sa = sortNamedTypes a
+  let sb = sortNamedTypes b
+  if @list.len sa == @list.len sb then
+    namedTypeListEquals sa sb 0 (@list.len sa)
+  else
+    false
+
+fn pushTaggedStr : MutableBuffer -> String -> Unit
+fn pushTaggedStr buf s =
+  let _ = @mutableBuffer.pushStr buf (@int.toString (@str.len s))
+  let _ = @mutableBuffer.pushByte buf 58
+  @mutableBuffer.pushStr buf s
+
+fn writeTypeListCanon : MutableBuffer -> List QuoteType -> Int -> Int -> Unit
+fn writeTypeListCanon buf xs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = writeTypeCanon buf (@list.get xs i)
+    writeTypeListCanon buf xs (i + 1) n
+
+fn writeNamedTypeListCanon : MutableBuffer -> List (String, QuoteType) -> Int -> Int -> Unit
+fn writeNamedTypeListCanon buf xs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let (k, t) = @list.get xs i
+    let _ = pushTaggedStr buf k
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = writeTypeCanon buf t
+    writeNamedTypeListCanon buf xs (i + 1) n
+
+fn writeStrListCanon : MutableBuffer -> List String -> Int -> Int -> Unit
+fn writeStrListCanon buf xs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = pushTaggedStr buf (@list.get xs i)
+    writeStrListCanon buf xs (i + 1) n
+
+fn writeTypeCanon : MutableBuffer -> QuoteType -> Unit
+fn writeTypeCanon buf ty =
+  match ty with
+    | QtUnit -> @mutableBuffer.pushStr buf "U"
+    | QtBool -> @mutableBuffer.pushStr buf "B"
+    | QtInt -> @mutableBuffer.pushStr buf "I"
+    | QtString -> @mutableBuffer.pushStr buf "S"
+    | QtOption inner ->
+      let _ = @mutableBuffer.pushStr buf "Opt("
+      let _ = writeTypeCanon buf inner
+      @mutableBuffer.pushByte buf 41
+    | QtList inner ->
+      let _ = @mutableBuffer.pushStr buf "Lst("
+      let _ = writeTypeCanon buf inner
+      @mutableBuffer.pushByte buf 41
+    | QtTuple elems ->
+      let _ = @mutableBuffer.pushStr buf "Tup("
+      let _ = writeTypeListCanon buf elems 0 (@list.len elems)
+      @mutableBuffer.pushByte buf 41
+    | QtNamedRecord name fields ->
+      let _ = @mutableBuffer.pushStr buf "NRec("
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeNamedTypeListCanon buf fields 0 (@list.len fields)
+      @mutableBuffer.pushByte buf 41
+    | QtAnonRecord fields ->
+      let sorted = sortNamedTypes fields
+      let _ = @mutableBuffer.pushStr buf "ARec("
+      let _ = writeNamedTypeListCanon buf sorted 0 (@list.len sorted)
+      @mutableBuffer.pushByte buf 41
+    | QtAdt name variants ->
+      let _ = @mutableBuffer.pushStr buf "Adt("
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeStrListCanon buf variants 0 (@list.len variants)
+      @mutableBuffer.pushByte buf 41
+    | QtBranded name inner ->
+      let _ = @mutableBuffer.pushStr buf "Br("
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeTypeCanon buf inner
+      @mutableBuffer.pushByte buf 41
+
+pub fn canonicalQuoteType : QuoteType -> String
+pub fn canonicalQuoteType ty =
+  let buf = @mutableBuffer.new ()
+  let _ = writeTypeCanon buf ty
+  @mutableBuffer.toString buf
+
+fn writeNodeListCanon : MutableBuffer -> List QuoteNode -> Int -> Int -> Unit
+fn writeNodeListCanon buf xs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = writeNodeCanon buf (@list.get xs i)
+    writeNodeListCanon buf xs (i + 1) n
+
+fn writeNamedNodeListCanon : MutableBuffer -> List (String, QuoteNode) -> Int -> Int -> Unit
+fn writeNamedNodeListCanon buf xs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let (k, v) = @list.get xs i
+    let _ = pushTaggedStr buf k
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = writeNodeCanon buf v
+    writeNamedNodeListCanon buf xs (i + 1) n
+
+fn writeMatchArmsCanon : MutableBuffer -> List QuoteMatchArm -> Int -> Int -> Unit
+fn writeMatchArmsCanon buf arms i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let arm : QuoteMatchArm = @list.get arms i
+    let _ = pushTaggedStr buf arm.patTag
+    let _ = @mutableBuffer.pushByte buf 91
+    let _ = writeStrListCanon buf arm.patBinders 0 (@list.len arm.patBinders)
+    let _ = @mutableBuffer.pushStr buf "]=>"
+    let _ = writeNodeCanon buf arm.body
+    writeMatchArmsCanon buf arms (i + 1) n
+
+fn writeNodeCanon : MutableBuffer -> QuoteNode -> Unit
+fn writeNodeCanon buf node =
+  match node with
+    | QUnit -> @mutableBuffer.pushStr buf "unit"
+    | QBool b ->
+      if b then @mutableBuffer.pushStr buf "bool:1" else @mutableBuffer.pushStr buf "bool:0"
+    | QInt n ->
+      let _ = @mutableBuffer.pushStr buf "int:"
+      @mutableBuffer.pushStr buf (@int.toString n)
+    | QString s ->
+      let _ = @mutableBuffer.pushStr buf "str:"
+      pushTaggedStr buf s
+    | QParam name ty ->
+      let _ = @mutableBuffer.pushStr buf "param("
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeTypeCanon buf ty
+      @mutableBuffer.pushByte buf 41
+    | QCaptureSlot idx name ty ->
+      let _ = @mutableBuffer.pushStr buf "slot("
+      let _ = @mutableBuffer.pushStr buf (@int.toString idx)
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeTypeCanon buf ty
+      @mutableBuffer.pushByte buf 41
+    | QField obj field idx ->
+      let _ = @mutableBuffer.pushStr buf "field("
+      let _ = writeNodeCanon buf obj
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = pushTaggedStr buf field
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = @mutableBuffer.pushStr buf (@int.toString idx)
+      @mutableBuffer.pushByte buf 41
+    | QAnonRecord fields ->
+      let _ = @mutableBuffer.pushStr buf "arec("
+      let _ = writeNamedNodeListCanon buf fields 0 (@list.len fields)
+      @mutableBuffer.pushByte buf 41
+    | QNamedRecord name fields ->
+      let _ = @mutableBuffer.pushStr buf "nrec("
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeNamedNodeListCanon buf fields 0 (@list.len fields)
+      @mutableBuffer.pushByte buf 41
+    | QTuple elems ->
+      let _ = @mutableBuffer.pushStr buf "tup("
+      let _ = writeNodeListCanon buf elems 0 (@list.len elems)
+      @mutableBuffer.pushByte buf 41
+    | QVariant tag args ->
+      let _ = @mutableBuffer.pushStr buf "var("
+      let _ = pushTaggedStr buf tag
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeNodeListCanon buf args 0 (@list.len args)
+      @mutableBuffer.pushByte buf 41
+    | QUnary op inner ->
+      let _ = @mutableBuffer.pushStr buf "un("
+      let _ = pushTaggedStr buf op
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf inner
+      @mutableBuffer.pushByte buf 41
+    | QBinary op l r ->
+      let _ = @mutableBuffer.pushStr buf "bin("
+      let _ = pushTaggedStr buf op
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf l
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf r
+      @mutableBuffer.pushByte buf 41
+    | QLam params body ->
+      let _ = @mutableBuffer.pushStr buf "lam(["
+      let _ = writeStrListCanon buf params 0 (@list.len params)
+      let _ = @mutableBuffer.pushStr buf "],"
+      let _ = writeNodeCanon buf body
+      @mutableBuffer.pushByte buf 41
+    | QApp fnNode args ->
+      let _ = @mutableBuffer.pushStr buf "app("
+      let _ = writeNodeCanon buf fnNode
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeNodeListCanon buf args 0 (@list.len args)
+      @mutableBuffer.pushByte buf 41
+    | QIf cond tBranch fBranch ->
+      let _ = @mutableBuffer.pushStr buf "if("
+      let _ = writeNodeCanon buf cond
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf tBranch
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf fBranch
+      @mutableBuffer.pushByte buf 41
+    | QMatch scr arms ->
+      let _ = @mutableBuffer.pushStr buf "match("
+      let _ = writeNodeCanon buf scr
+      let _ = @mutableBuffer.pushByte buf 59
+      let _ = writeMatchArmsCanon buf arms 0 (@list.len arms)
+      @mutableBuffer.pushByte buf 41
+    | QLet name rhs body ->
+      let _ = @mutableBuffer.pushStr buf "let("
+      let _ = pushTaggedStr buf name
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf rhs
+      let _ = @mutableBuffer.pushByte buf 44
+      let _ = writeNodeCanon buf body
+      @mutableBuffer.pushByte buf 41
+    | QEffectForbidden reason ->
+      let _ = @mutableBuffer.pushStr buf "impure("
+      let _ = pushTaggedStr buf reason
+      @mutableBuffer.pushByte buf 41
+
+pub fn canonicalQuoteNode : QuoteNode -> String
+pub fn canonicalQuoteNode node =
+  let buf = @mutableBuffer.new ()
+  let _ = writeNodeCanon buf node
+  @mutableBuffer.toString buf
+
+fn writeSlotTypesCanon : MutableBuffer -> Array QuoteType -> Int -> Int -> Unit
+fn writeSlotTypesCanon buf slotTypes i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = writeTypeCanon buf (@array.get slotTypes i)
+    writeSlotTypesCanon buf slotTypes (i + 1) n
+
+pub fn skeletonHash : QuoteNode -> QuoteType -> Array QuoteType -> String
+pub fn skeletonHash root tyRepr slotTypes =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf "tky-quote-v1|"
+  let _ = writeNodeCanon buf root
+  let _ = @mutableBuffer.pushByte buf 124
+  let _ = writeTypeCanon buf tyRepr
+  let _ = @mutableBuffer.pushStr buf "|["
+  let _ = writeSlotTypesCanon buf slotTypes 0 (@array.len slotTypes)
+  let _ = @mutableBuffer.pushByte buf 93
+  @crypto.sha256StringHex (@mutableBuffer.toString buf)
+
+-- ---- Captured Value Type Checking ----
+
+pub fn capturedMatchesType : CapturedVal -> QuoteType -> Bool
+pub fn capturedMatchesType cap ty =
+  match ty with
+    | QtUnit ->
+      match cap with
+        | CapUnit -> true
+        | _ -> false
+    | QtBool ->
+      match cap with
+        | CapBool _ -> true
+        | _ -> false
+    | QtInt ->
+      match cap with
+        | CapInt _ -> true
+        | _ -> false
+    | QtString ->
+      match cap with
+        | CapString _ -> true
+        | _ -> false
+    | QtOption inner ->
+      match cap with
+        | CapOptNone -> true
+        | CapOptSome sub -> capturedMatchesType sub inner
+        | _ -> false
+    | QtBranded _ inner ->
+      capturedMatchesType cap inner
+    | _ -> false
+
+-- ---- Slot Shifting ----
+
+fn shiftSlotsList : List QuoteNode -> Int -> Int -> Int -> MutableArray QuoteNode -> List QuoteNode
+fn shiftSlotsList xs delta i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (shiftSlots (@list.get xs i) delta)
+    shiftSlotsList xs delta (i + 1) n out
+
+fn shiftSlotsNamed : List (String, QuoteNode) -> Int -> Int -> Int -> MutableArray (String, QuoteNode) -> List (String, QuoteNode)
+fn shiftSlotsNamed xs delta i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let (k, v) = @list.get xs i
+    let _ = @mutableArray.push out (k, shiftSlots v delta)
+    shiftSlotsNamed xs delta (i + 1) n out
+
+fn shiftSlotsArms : List QuoteMatchArm -> Int -> Int -> Int -> MutableArray QuoteMatchArm -> List QuoteMatchArm
+fn shiftSlotsArms arms delta i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let arm : QuoteMatchArm = @list.get arms i
+    let _ = @mutableArray.push out (QuoteMatchArm {
+      patTag = arm.patTag,
+      patBinders = arm.patBinders,
+      body = shiftSlots arm.body delta
+    })
+    shiftSlotsArms arms delta (i + 1) n out
+
+pub fn shiftSlots : QuoteNode -> Int -> QuoteNode
+pub fn shiftSlots node delta =
+  if delta == 0 then node
+  else
+    match node with
+      | QUnit -> QUnit
+      | QBool b -> QBool b
+      | QInt n -> QInt n
+      | QString s -> QString s
+      | QParam name ty -> QParam name ty
+      | QCaptureSlot idx name ty -> QCaptureSlot (idx + delta) name ty
+      | QField obj field idx -> QField (shiftSlots obj delta) field idx
+      | QAnonRecord fields ->
+        QAnonRecord (shiftSlotsNamed fields delta 0 (@list.len fields) (@mutableArray.new ()))
+      | QNamedRecord name fields ->
+        QNamedRecord name (shiftSlotsNamed fields delta 0 (@list.len fields) (@mutableArray.new ()))
+      | QTuple elems ->
+        QTuple (shiftSlotsList elems delta 0 (@list.len elems) (@mutableArray.new ()))
+      | QVariant tag args ->
+        QVariant tag (shiftSlotsList args delta 0 (@list.len args) (@mutableArray.new ()))
+      | QUnary op inner -> QUnary op (shiftSlots inner delta)
+      | QBinary op l r -> QBinary op (shiftSlots l delta) (shiftSlots r delta)
+      | QLam params body -> QLam params (shiftSlots body delta)
+      | QApp fnNode args ->
+        QApp (shiftSlots fnNode delta) (shiftSlotsList args delta 0 (@list.len args) (@mutableArray.new ()))
+      | QIf c t f ->
+        QIf (shiftSlots c delta) (shiftSlots t delta) (shiftSlots f delta)
+      | QMatch scr arms ->
+        QMatch (shiftSlots scr delta) (shiftSlotsArms arms delta 0 (@list.len arms) (@mutableArray.new ()))
+      | QLet name rhs body ->
+        QLet name (shiftSlots rhs delta) (shiftSlots body delta)
+      | QEffectForbidden reason -> QEffectForbidden reason
+
+-- ---- Skeleton Validation (Fail-Closed) ----
+
+fn validateType : QuoteType -> Unit ! [QuoteError]
+fn validateType ty =
+  match ty with
+    | QtOption inner -> validateType inner
+    | QtList inner -> validateType inner
+    | QtTuple elems -> validateTypeList elems 0 (@list.len elems)
+    | QtNamedRecord _ fields -> validateNamedTypeList fields 0 (@list.len fields)
+    | QtAnonRecord fields ->
+      let n = @list.len fields
+      if not (isSortedStrPairs fields 0 n) then
+        raise (QuoteError { kind = UnsortedRecord, message = "QtAnonRecord fields must be strictly sorted and unique" })
+      else
+        validateNamedTypeList fields 0 n
+    | QtBranded _ inner -> validateType inner
+    | _ -> ()
+
+fn validateTypeList : List QuoteType -> Int -> Int -> Unit ! [QuoteError]
+fn validateTypeList xs i n =
+  if i >= n then ()
+  else
+    let _ = validateType (@list.get xs i)
+    validateTypeList xs (i + 1) n
+
+fn validateNamedTypeList : List (String, QuoteType) -> Int -> Int -> Unit ! [QuoteError]
+fn validateNamedTypeList xs i n =
+  if i >= n then ()
+  else
+    let (_, t) = @list.get xs i
+    let _ = validateType t
+    validateNamedTypeList xs (i + 1) n
+
+fn validateNodeList : List QuoteNode -> Int -> Int -> Array QuoteType -> MutableMap Int Int -> Unit ! [QuoteError]
+fn validateNodeList xs i n slotTypes seenSlots =
+  if i >= n then ()
+  else
+    let _ = validateNode (@list.get xs i) slotTypes seenSlots
+    validateNodeList xs (i + 1) n slotTypes seenSlots
+
+fn validateNamedNodeList : List (String, QuoteNode) -> Int -> Int -> Array QuoteType -> MutableMap Int Int -> Unit ! [QuoteError]
+fn validateNamedNodeList xs i n slotTypes seenSlots =
+  if i >= n then ()
+  else
+    let (_, v) = @list.get xs i
+    let _ = validateNode v slotTypes seenSlots
+    validateNamedNodeList xs (i + 1) n slotTypes seenSlots
+
+fn validateMatchArms : List QuoteMatchArm -> Int -> Int -> Array QuoteType -> MutableMap Int Int -> Unit ! [QuoteError]
+fn validateMatchArms arms i n slotTypes seenSlots =
+  if i >= n then ()
+  else
+    let arm : QuoteMatchArm = @list.get arms i
+    let _ = validateNode arm.body slotTypes seenSlots
+    validateMatchArms arms (i + 1) n slotTypes seenSlots
+
+fn validateNode : QuoteNode -> Array QuoteType -> MutableMap Int Int -> Unit ! [QuoteError]
+fn validateNode node slotTypes seenSlots =
+  match node with
+    | QUnit -> ()
+    | QBool _ -> ()
+    | QInt _ -> ()
+    | QString _ -> ()
+    | QParam name ty ->
+      if @str.len name == 0 then
+        raise (QuoteError { kind = InvalidField, message = "QParam name must not be empty" })
+      else
+        validateType ty
+    | QCaptureSlot idx name ty ->
+      let slotCount = @array.len slotTypes
+      if idx < 0 || idx >= slotCount then
+        raise (QuoteError { kind = OutOfRangeSlot, message = "capture slot index " ++ @int.toString idx ++ " out of range (0.." ++ @int.toString slotCount ++ ")" })
+      else if @mutableMap.has seenSlots idx then
+        raise (QuoteError { kind = DuplicateSlot, message = "duplicate capture slot index " ++ @int.toString idx ++ " (`" ++ name ++ "`)" })
+      else
+        let _ = validateType ty
+        let expected = @array.get slotTypes idx
+        if not (quoteTypeEquals expected ty) then
+          raise (QuoteError { kind = SlotTypeMismatch, message = "capture slot " ++ @int.toString idx ++ " (`" ++ name ++ "`) type mismatch" })
+        else
+          @mutableMap.set seenSlots idx 1
+    | QField obj field idx ->
+      if @str.len field == 0 || idx < 0 then
+        raise (QuoteError { kind = InvalidField, message = "invalid field projection `" ++ field ++ "` at slot " ++ @int.toString idx })
+      else
+        validateNode obj slotTypes seenSlots
+    | QAnonRecord fields ->
+      let n = @list.len fields
+      if not (isSortedStrPairs fields 0 n) then
+        raise (QuoteError { kind = UnsortedRecord, message = "QAnonRecord fields must be strictly sorted and unique" })
+      else
+        validateNamedNodeList fields 0 n slotTypes seenSlots
+    | QNamedRecord name fields ->
+      if name == "Expr" || name == "QuoteSkeleton" then
+        raise (QuoteError { kind = DoubleWrap, message = "double-wrapped quoted expression node `" ++ name ++ "` is forbidden" })
+      else
+        validateNamedNodeList fields 0 (@list.len fields) slotTypes seenSlots
+    | QTuple elems ->
+      validateNodeList elems 0 (@list.len elems) slotTypes seenSlots
+    | QVariant tag args ->
+      if tag == "Expr" || tag == "QuoteSkeleton" then
+        raise (QuoteError { kind = DoubleWrap, message = "double-wrapped quoted variant `" ++ tag ++ "` is forbidden" })
+      else
+        validateNodeList args 0 (@list.len args) slotTypes seenSlots
+    | QUnary _ inner ->
+      validateNode inner slotTypes seenSlots
+    | QBinary _ l r ->
+      let _ = validateNode l slotTypes seenSlots
+      validateNode r slotTypes seenSlots
+    | QLam _ body ->
+      validateNode body slotTypes seenSlots
+    | QApp fnNode args ->
+      let _ = validateNode fnNode slotTypes seenSlots
+      validateNodeList args 0 (@list.len args) slotTypes seenSlots
+    | QIf c t f ->
+      let _ = validateNode c slotTypes seenSlots
+      let _ = validateNode t slotTypes seenSlots
+      validateNode f slotTypes seenSlots
+    | QMatch scr arms ->
+      let _ = validateNode scr slotTypes seenSlots
+      validateMatchArms arms 0 (@list.len arms) slotTypes seenSlots
+    | QLet _ rhs body ->
+      let _ = validateNode rhs slotTypes seenSlots
+      validateNode body slotTypes seenSlots
+    | QEffectForbidden reason ->
+      raise (QuoteError { kind = ImpureNode, message = "impure effectful node forbidden in quoted skeleton: " ++ reason })
+
+pub fn validatePureSkeleton : QuoteSkeleton -> Unit ! [QuoteError]
+pub fn validatePureSkeleton skel =
+  let _ = validateType skel.tyRepr
+  let slotCount = @array.len skel.slotTypes
+  if @array.len skel.slotNames != slotCount then
+    raise (QuoteError { kind = MissingCapture, message = "slotNames length does not match slotTypes length" })
+  else
+    let _ = validateSlotTypesLoop skel.slotTypes 0 slotCount
+    let seen : MutableMap Int Int = @mutableMap.new ()
+    let _ = validateNode skel.root skel.slotTypes seen
+    let expectedHash = skeletonHash skel.root skel.tyRepr skel.slotTypes
+    if skel.hashHex != expectedHash then
+      raise (QuoteError { kind = HashMismatch, message = "skeleton hash mismatch" })
+    else
+      ()
+
+fn validateSlotTypesLoop : Array QuoteType -> Int -> Int -> Unit ! [QuoteError]
+fn validateSlotTypesLoop slotTypes i n =
+  if i >= n then ()
+  else
+    let _ = validateType (@array.get slotTypes i)
+    validateSlotTypesLoop slotTypes (i + 1) n
+
+pub fn validateCaptures : QuoteSkeleton -> Array CapturedVal -> Unit ! [QuoteError]
+pub fn validateCaptures skel captures =
+  let expected = @array.len skel.slotTypes
+  let actual = @array.len captures
+  if actual < expected then
+    raise (QuoteError { kind = MissingCapture, message = "expected " ++ @int.toString expected ++ " capture(s), got " ++ @int.toString actual })
+  else if actual > expected then
+    raise (QuoteError { kind = OutOfRangeSlot, message = "expected " ++ @int.toString expected ++ " capture(s), got " ++ @int.toString actual })
+  else
+    validateCapturesLoop skel.slotTypes skel.slotNames captures 0 expected
+
+fn validateCapturesLoop : Array QuoteType -> Array String -> Array CapturedVal -> Int -> Int -> Unit ! [QuoteError]
+fn validateCapturesLoop slotTypes slotNames captures i n =
+  if i >= n then ()
+  else
+    let cap = @array.get captures i
+    let ty = @array.get slotTypes i
+    if not (capturedMatchesType cap ty) then
+      raise (QuoteError { kind = SlotTypeMismatch, message = "capture value at slot " ++ @int.toString i ++ " (`" ++ @array.get slotNames i ++ "`) does not match declared QuoteType" })
+    else
+      validateCapturesLoop slotTypes slotNames captures (i + 1) n
+
+-- ---- Smart Constructors & Combinators ----
+
+pub fn makeSkeleton : QuoteNode -> QuoteType -> Array QuoteType -> Array String -> QuoteSkeleton ! [QuoteError]
+pub fn makeSkeleton root tyRepr slotTypes slotNames =
+  let h = skeletonHash root tyRepr slotTypes
+  let skel = QuoteSkeleton {
+    root = root,
+    tyRepr = tyRepr,
+    slotTypes = slotTypes,
+    slotNames = slotNames,
+    hashHex = h
+  }
+  let _ = validatePureSkeleton skel
+  skel
+
+pub fn makeExpr : QuoteNode -> QuoteType -> Array QuoteType -> Array String -> Array CapturedVal -> Expr a ! [QuoteError]
+pub fn makeExpr root tyRepr slotTypes slotNames captures =
+  let skel = makeSkeleton root tyRepr slotTypes slotNames
+  let _ = validateCaptures skel captures
+  Expr { skeleton = skel, captures = captures }
+
+-- Idempotent pass-through: already-quoted Expr a is validated and returned directly without double-wrapping.
+pub fn passThrough : Expr a -> Expr a ! [QuoteError]
+pub fn passThrough expr =
+  let _ = validatePureSkeleton expr.skeleton
+  let _ = validateCaptures expr.skeleton expr.captures
+  expr
+
+-- Rebind runtime captures against an already-compiled skeleton without re-walking the AST.
+pub fn rebindCaptures : Expr a -> Array CapturedVal -> Expr a ! [QuoteError]
+pub fn rebindCaptures expr newCaptures =
+  let _ = validateCaptures expr.skeleton newCaptures
+  Expr { skeleton = expr.skeleton, captures = newCaptures }
+
+pub fn litUnit : Unit -> Expr Unit
+pub fn litUnit () =
+  let ty = QtUnit
+  let emptyT = @array.empty ()
+  let emptyN = @array.empty ()
+  Expr {
+    skeleton = QuoteSkeleton { root = QUnit, tyRepr = ty, slotTypes = emptyT, slotNames = emptyN, hashHex = skeletonHash QUnit ty emptyT },
+    captures = @array.empty ()
+  }
+
+pub fn litBool : Bool -> Expr Bool
+pub fn litBool b =
+  let node = QBool b
+  let ty = QtBool
+  let emptyT = @array.empty ()
+  let emptyN = @array.empty ()
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = ty, slotTypes = emptyT, slotNames = emptyN, hashHex = skeletonHash node ty emptyT },
+    captures = @array.empty ()
+  }
+
+pub fn litInt : Int -> Expr Int
+pub fn litInt n =
+  let node = QInt n
+  let ty = QtInt
+  let emptyT = @array.empty ()
+  let emptyN = @array.empty ()
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = ty, slotTypes = emptyT, slotNames = emptyN, hashHex = skeletonHash node ty emptyT },
+    captures = @array.empty ()
+  }
+
+pub fn litString : String -> Expr String
+pub fn litString s =
+  let node = QString s
+  let ty = QtString
+  let emptyT = @array.empty ()
+  let emptyN = @array.empty ()
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = ty, slotTypes = emptyT, slotNames = emptyN, hashHex = skeletonHash node ty emptyT },
+    captures = @array.empty ()
+  }
+
+pub fn capturedInt : String -> Int -> Expr Int
+pub fn capturedInt name val =
+  let node = QCaptureSlot 0 name QtInt
+  let slotTypes = @array.fromList [QtInt]
+  let slotNames = @array.fromList [name]
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = QtInt, slotTypes = slotTypes, slotNames = slotNames, hashHex = skeletonHash node QtInt slotTypes },
+    captures = @array.fromList [CapInt val]
+  }
+
+pub fn capturedString : String -> String -> Expr String
+pub fn capturedString name val =
+  let node = QCaptureSlot 0 name QtString
+  let slotTypes = @array.fromList [QtString]
+  let slotNames = @array.fromList [name]
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = QtString, slotTypes = slotTypes, slotNames = slotNames, hashHex = skeletonHash node QtString slotTypes },
+    captures = @array.fromList [CapString val]
+  }
+
+pub fn capturedBool : String -> Bool -> Expr Bool
+pub fn capturedBool name val =
+  let node = QCaptureSlot 0 name QtBool
+  let slotTypes = @array.fromList [QtBool]
+  let slotNames = @array.fromList [name]
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = QtBool, slotTypes = slotTypes, slotNames = slotNames, hashHex = skeletonHash node QtBool slotTypes },
+    captures = @array.fromList [CapBool val]
+  }
+
+pub fn capturedOpt : String -> QuoteType -> CapturedVal -> Expr a ! [QuoteError]
+pub fn capturedOpt name innerTy val =
+  let optTy = QtOption innerTy
+  let node = QCaptureSlot 0 name optTy
+  makeExpr node optTy (@array.fromList [optTy]) (@array.fromList [name]) (@array.fromList [val])
+
+pub fn capturedOptInt : String -> Option Int -> Expr (Option Int)
+pub fn capturedOptInt name val =
+  let optTy = QtOption QtInt
+  let cap =
+    match val with
+      | Some n -> CapOptSome (CapInt n)
+      | None -> CapOptNone
+  let node = QCaptureSlot 0 name optTy
+  let slotTypes = @array.fromList [optTy]
+  let slotNames = @array.fromList [name]
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = optTy, slotTypes = slotTypes, slotNames = slotNames, hashHex = skeletonHash node optTy slotTypes },
+    captures = @array.fromList [cap]
+  }
+
+pub fn capturedOptString : String -> Option String -> Expr (Option String)
+pub fn capturedOptString name val =
+  let optTy = QtOption QtString
+  let cap =
+    match val with
+      | Some s -> CapOptSome (CapString s)
+      | None -> CapOptNone
+  let node = QCaptureSlot 0 name optTy
+  let slotTypes = @array.fromList [optTy]
+  let slotNames = @array.fromList [name]
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = optTy, slotTypes = slotTypes, slotNames = slotNames, hashHex = skeletonHash node optTy slotTypes },
+    captures = @array.fromList [cap]
+  }
+
+pub fn capturedOptBool : String -> Option Bool -> Expr (Option Bool)
+pub fn capturedOptBool name val =
+  let optTy = QtOption QtBool
+  let cap =
+    match val with
+      | Some b -> CapOptSome (CapBool b)
+      | None -> CapOptNone
+  let node = QCaptureSlot 0 name optTy
+  let slotTypes = @array.fromList [optTy]
+  let slotNames = @array.fromList [name]
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = optTy, slotTypes = slotTypes, slotNames = slotNames, hashHex = skeletonHash node optTy slotTypes },
+    captures = @array.fromList [cap]
+  }
+
+pub fn param : String -> QuoteType -> Expr a
+pub fn param name ty =
+  let node = QParam name ty
+  let emptyT = @array.empty ()
+  let emptyN = @array.empty ()
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = ty, slotTypes = emptyT, slotNames = emptyN, hashHex = skeletonHash node ty emptyT },
+    captures = @array.empty ()
+  }
+
+pub fn col : String -> String -> QuoteType -> Expr a
+pub fn col tableName colName ty =
+  let rootRef = QParam tableName (QtNamedRecord tableName [(colName, ty)])
+  let node = QField rootRef colName 0
+  let emptyT = @array.empty ()
+  let emptyN = @array.empty ()
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = ty, slotTypes = emptyT, slotNames = emptyN, hashHex = skeletonHash node ty emptyT },
+    captures = @array.empty ()
+  }
+
+pub fn fieldAt : Expr a -> String -> Int -> QuoteType -> Expr b ! [QuoteError]
+pub fn fieldAt base fieldName slotIdx fieldTy =
+  let _ = validatePureSkeleton base.skeleton
+  if @str.len fieldName == 0 || slotIdx < 0 then
+    raise (QuoteError { kind = InvalidField, message = "invalid field `" ++ fieldName ++ "` at slot " ++ @int.toString slotIdx })
+  else
+    let node = QField base.skeleton.root fieldName slotIdx
+    makeExpr node fieldTy base.skeleton.slotTypes base.skeleton.slotNames base.captures
+
+pub fn anonField : String -> Expr a -> AnonField
+pub fn anonField name expr =
+  AnonField {
+    name = name,
+    node = expr.skeleton.root,
+    fieldTy = expr.skeleton.tyRepr,
+    slotTypes = expr.skeleton.slotTypes,
+    slotNames = expr.skeleton.slotNames,
+    captures = expr.captures
+  }
+
+fn sortAnonFieldsInsert : MutableArray AnonField -> Int -> AnonField -> Unit
+fn sortAnonFieldsInsert arr j item =
+  if j <= 0 then
+    @mutableArray.set arr 0 item
+  else
+    let prev : AnonField = @mutableArray.get arr (j - 1)
+    if compareStr prev.name item.name > 0 then
+      let _ = @mutableArray.set arr j prev
+      sortAnonFieldsInsert arr (j - 1) item
+    else
+      @mutableArray.set arr j item
+
+fn sortAnonFieldsLoop : MutableArray AnonField -> Int -> Int -> Unit
+fn sortAnonFieldsLoop arr i n =
+  if i >= n then ()
+  else
+    let item : AnonField = @mutableArray.get arr i
+    let _ = sortAnonFieldsInsert arr i item
+    sortAnonFieldsLoop arr (i + 1) n
+
+fn copyAnonFields : List AnonField -> Int -> Int -> MutableArray AnonField -> Unit
+fn copyAnonFields xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    copyAnonFields xs (i + 1) n out
+
+fn appendArrItems : Array a -> Int -> Int -> MutableArray a -> Unit
+fn appendArrItems src i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get src i)
+    appendArrItems src (i + 1) n out
+
+fn buildAnonRecordLoop :
+  MutableArray AnonField -> Int -> Int -> String -> Bool -> Int ->
+  MutableArray (String, QuoteNode) ->
+  MutableArray (String, QuoteType) ->
+  MutableArray QuoteType ->
+  MutableArray String ->
+  MutableArray CapturedVal ->
+  Unit ! [QuoteError]
+fn buildAnonRecordLoop arr i n prevName hasPrev slotOffset nodesOut typesOut slotTypesOut slotNamesOut capsOut =
+  if i >= n then ()
+  else
+    let f : AnonField = @mutableArray.get arr i
+    if @str.len f.name == 0 then
+      raise (QuoteError { kind = InvalidField, message = "anonymous record field name must not be empty" })
+    else if hasPrev && f.name == prevName then
+      raise (QuoteError { kind = UnsortedRecord, message = "duplicate anonymous record field `" ++ f.name ++ "`" })
+    else
+      let shifted = shiftSlots f.node slotOffset
+      let _ = @mutableArray.push nodesOut (f.name, shifted)
+      let _ = @mutableArray.push typesOut (f.name, f.fieldTy)
+      let sLen = @array.len f.slotTypes
+      let _ = appendArrItems f.slotTypes 0 sLen slotTypesOut
+      let _ = appendArrItems f.slotNames 0 (@array.len f.slotNames) slotNamesOut
+      let _ = appendArrItems f.captures 0 (@array.len f.captures) capsOut
+      buildAnonRecordLoop arr (i + 1) n f.name true (slotOffset + sLen) nodesOut typesOut slotTypesOut slotNamesOut capsOut
+
+pub fn anonRecord : List AnonField -> Expr a ! [QuoteError]
+pub fn anonRecord fields =
+  let n = @list.len fields
+  let sorted = @mutableArray.withCapacity n
+  let _ = copyAnonFields fields 0 n sorted
+  let _ = sortAnonFieldsLoop sorted 1 n
+  let nodesOut = @mutableArray.withCapacity n
+  let typesOut = @mutableArray.withCapacity n
+  let slotTypesOut = @mutableArray.new ()
+  let slotNamesOut = @mutableArray.new ()
+  let capsOut = @mutableArray.new ()
+  let _ = buildAnonRecordLoop sorted 0 n "" false 0 nodesOut typesOut slotTypesOut slotNamesOut capsOut
+  let node = QAnonRecord (@mutableArray.toList nodesOut)
+  let ty = QtAnonRecord (@mutableArray.toList typesOut)
+  makeExpr node ty (@mutableArray.toArray slotTypesOut) (@mutableArray.toArray slotNamesOut) (@mutableArray.toArray capsOut)
+
+fn unaryExpr : String -> QuoteType -> Expr a -> Expr b
+fn unaryExpr op resTy inner =
+  let node = QUnary op inner.skeleton.root
+  let st = inner.skeleton.slotTypes
+  let sn = inner.skeleton.slotNames
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = resTy, slotTypes = st, slotNames = sn, hashHex = skeletonHash node resTy st },
+    captures = inner.captures
+  }
+
+fn binaryExpr : String -> QuoteType -> Expr a -> Expr b -> Expr c
+fn binaryExpr op resTy left right =
+  let delta = @array.len left.skeleton.slotTypes
+  let rightShifted = shiftSlots right.skeleton.root delta
+  let node = QBinary op left.skeleton.root rightShifted
+  let st = @array.concat left.skeleton.slotTypes right.skeleton.slotTypes
+  let sn = @array.concat left.skeleton.slotNames right.skeleton.slotNames
+  let caps = @array.concat left.captures right.captures
+  Expr {
+    skeleton = QuoteSkeleton { root = node, tyRepr = resTy, slotTypes = st, slotNames = sn, hashHex = skeletonHash node resTy st },
+    captures = caps
+  }
+
+pub fn eqExpr : Expr a -> Expr a -> Expr Bool
+pub fn eqExpr l r = binaryExpr "==" QtBool l r
+
+pub fn neqExpr : Expr a -> Expr a -> Expr Bool
+pub fn neqExpr l r = binaryExpr "!=" QtBool l r
+
+pub fn ltExpr : Expr a -> Expr a -> Expr Bool
+pub fn ltExpr l r = binaryExpr "<" QtBool l r
+
+pub fn leExpr : Expr a -> Expr a -> Expr Bool
+pub fn leExpr l r = binaryExpr "<=" QtBool l r
+
+pub fn gtExpr : Expr a -> Expr a -> Expr Bool
+pub fn gtExpr l r = binaryExpr ">" QtBool l r
+
+pub fn geExpr : Expr a -> Expr a -> Expr Bool
+pub fn geExpr l r = binaryExpr ">=" QtBool l r
+
+pub fn andExpr : Expr Bool -> Expr Bool -> Expr Bool
+pub fn andExpr l r = binaryExpr "&&" QtBool l r
+
+pub fn orExpr : Expr Bool -> Expr Bool -> Expr Bool
+pub fn orExpr l r = binaryExpr "||" QtBool l r
+
+pub fn notExpr : Expr Bool -> Expr Bool
+pub fn notExpr inner = unaryExpr "!" QtBool inner
+
+pub fn addExpr : Expr Int -> Expr Int -> Expr Int
+pub fn addExpr l r = binaryExpr "+" QtInt l r
+
+pub fn subExpr : Expr Int -> Expr Int -> Expr Int
+pub fn subExpr l r = binaryExpr "-" QtInt l r
+
+pub fn mulExpr : Expr Int -> Expr Int -> Expr Int
+pub fn mulExpr l r = binaryExpr "*" QtInt l r
+
+pub fn divExpr : Expr Int -> Expr Int -> Expr Int
+pub fn divExpr l r = binaryExpr "/" QtInt l r
+
+pub fn negExpr : Expr Int -> Expr Int
+pub fn negExpr inner = unaryExpr "-" QtInt inner
+
+pub fn concatExpr : Expr String -> Expr String -> Expr String
+pub fn concatExpr l r = binaryExpr "++" QtString l r
+
+pub fn likeExpr : Expr String -> Expr String -> Expr Bool
+pub fn likeExpr l r = binaryExpr "LIKE" QtBool l r
+
+pub fn isNullExpr : Expr a -> Expr Bool
+pub fn isNullExpr inner = unaryExpr "IS_NULL" QtBool inner
+
+pub fn isNotNullExpr : Expr a -> Expr Bool
+pub fn isNotNullExpr inner = unaryExpr "IS_NOT_NULL" QtBool inner
+
+-- ---- Pure Evaluator (for tests & model oracles) ----
+
+fn capEquals : CapturedVal -> CapturedVal -> Bool
+fn capEquals a b =
+  match a with
+    | CapUnit ->
+      match b with
+        | CapUnit -> true
+        | _ -> false
+    | CapBool ba ->
+      match b with
+        | CapBool bb -> ba == bb
+        | _ -> false
+    | CapInt ia ->
+      match b with
+        | CapInt ib -> ia == ib
+        | _ -> false
+    | CapString sa ->
+      match b with
+        | CapString sb -> sa == sb
+        | _ -> false
+    | CapOptNone ->
+      match b with
+        | CapOptNone -> true
+        | _ -> false
+    | CapOptSome va ->
+      match b with
+        | CapOptSome vb -> capEquals va vb
+        | _ -> false
+
+fn capAsInt : CapturedVal -> Int ! [QuoteError]
+fn capAsInt v =
+  match v with
+    | CapInt n -> n
+    | _ -> raise (QuoteError { kind = EvalError, message = "expected CapInt" })
+
+fn capAsBool : CapturedVal -> Bool ! [QuoteError]
+fn capAsBool v =
+  match v with
+    | CapBool b -> b
+    | _ -> raise (QuoteError { kind = EvalError, message = "expected CapBool" })
+
+fn capAsString : CapturedVal -> String ! [QuoteError]
+fn capAsString v =
+  match v with
+    | CapString s -> s
+    | _ -> raise (QuoteError { kind = EvalError, message = "expected CapString" })
+
+fn extractFieldPath : QuoteNode -> Option String
+fn extractFieldPath node =
+  match node with
+    | QParam name _ -> Some name
+    | QField base field _ ->
+      match extractFieldPath base with
+        | Some prefix -> Some (prefix ++ "." ++ field)
+        | None -> None
+    | _ -> None
+
+fn evalLikeMatch : String -> String -> Int -> Int -> Int -> Int -> Bool
+fn evalLikeMatch text pat ti pi tn pn =
+  if pi >= pn then ti >= tn
+  else
+    let pb = @str.byteAt pat pi
+    if pb == 37 then
+      if evalLikeMatch text pat ti (pi + 1) tn pn then true
+      else if ti < tn then evalLikeMatch text pat (ti + 1) pi tn pn
+      else false
+    else if ti >= tn then false
+    else if pb == 95 || pb == @str.byteAt text ti then
+      evalLikeMatch text pat (ti + 1) (pi + 1) tn pn
+    else
+      false
+
+fn evalNode : QuoteNode -> Map String CapturedVal -> Array CapturedVal -> CapturedVal ! [QuoteError]
+fn evalNode node env captures =
+  match node with
+    | QUnit -> CapUnit
+    | QBool b -> CapBool b
+    | QInt n -> CapInt n
+    | QString s -> CapString s
+    | QParam name _ ->
+      match @map.getOpt env name with
+        | Some v -> v
+        | None -> raise (QuoteError { kind = EvalError, message = "unbound parameter `" ++ name ++ "`" })
+    | QCaptureSlot idx name _ ->
+      if idx < 0 || idx >= @array.len captures then
+        raise (QuoteError { kind = OutOfRangeSlot, message = "missing capture slot " ++ @int.toString idx ++ " (`" ++ name ++ "`)" })
+      else
+        @array.get captures idx
+    | QField base field _ ->
+      match extractFieldPath node with
+        | Some path ->
+          match @map.getOpt env path with
+            | Some v -> v
+            | None -> raise (QuoteError { kind = EvalError, message = "unbound field path `" ++ path ++ "`" })
+        | None ->
+          let _ = evalNode base env captures
+          raise (QuoteError { kind = EvalError, message = "cannot dynamically project field `" ++ field ++ "` in pure scalar evaluator" })
+    | QUnary op inner ->
+      let v = evalNode inner env captures
+      match op with
+        | "!" -> CapBool (not (capAsBool v))
+        | "-" -> CapInt (0 - capAsInt v)
+        | "IS_NULL" ->
+          match v with
+            | CapOptNone -> CapBool true
+            | _ -> CapBool false
+        | "IS_NOT_NULL" ->
+          match v with
+            | CapOptNone -> CapBool false
+            | _ -> CapBool true
+        | _ -> raise (QuoteError { kind = EvalError, message = "unknown unary op `" ++ op ++ "`" })
+    | QBinary op l r ->
+      let lv = evalNode l env captures
+      let rv = evalNode r env captures
+      match op with
+        | "+" -> CapInt (capAsInt lv + capAsInt rv)
+        | "-" -> CapInt (capAsInt lv - capAsInt rv)
+        | "*" -> CapInt (capAsInt lv * capAsInt rv)
+        | "/" ->
+          let den = capAsInt rv
+          if den == 0 then raise (QuoteError { kind = EvalError, message = "division by zero" })
+          else CapInt (capAsInt lv / den)
+        | "++" -> CapString (capAsString lv ++ capAsString rv)
+        | "==" -> CapBool (capEquals lv rv)
+        | "!=" -> CapBool (not (capEquals lv rv))
+        | "<" ->
+          match lv with
+            | CapInt li -> CapBool (li < capAsInt rv)
+            | CapString ls -> CapBool (compareStr ls (capAsString rv) < 0)
+            | _ -> raise (QuoteError { kind = EvalError, message = "unsupported `<` operands" })
+        | "<=" ->
+          match lv with
+            | CapInt li -> CapBool (li <= capAsInt rv)
+            | CapString ls -> CapBool (compareStr ls (capAsString rv) <= 0)
+            | _ -> raise (QuoteError { kind = EvalError, message = "unsupported `<=` operands" })
+        | ">" ->
+          match lv with
+            | CapInt li -> CapBool (li > capAsInt rv)
+            | CapString ls -> CapBool (compareStr ls (capAsString rv) > 0)
+            | _ -> raise (QuoteError { kind = EvalError, message = "unsupported `>` operands" })
+        | ">=" ->
+          match lv with
+            | CapInt li -> CapBool (li >= capAsInt rv)
+            | CapString ls -> CapBool (compareStr ls (capAsString rv) >= 0)
+            | _ -> raise (QuoteError { kind = EvalError, message = "unsupported `>=` operands" })
+        | "&&" -> CapBool (capAsBool lv && capAsBool rv)
+        | "||" -> CapBool (capAsBool lv || capAsBool rv)
+        | "LIKE" ->
+          let text = capAsString lv
+          let pat = capAsString rv
+          CapBool (evalLikeMatch text pat 0 0 (@str.len text) (@str.len pat))
+        | _ -> raise (QuoteError { kind = EvalError, message = "unknown binary op `" ++ op ++ "`" })
+    | QIf c t f ->
+      if capAsBool (evalNode c env captures) then evalNode t env captures else evalNode f env captures
+    | QLet name rhs body ->
+      let rv = evalNode rhs env captures
+      evalNode body (@map.set env name rv) captures
+    | QEffectForbidden reason ->
+      raise (QuoteError { kind = ImpureNode, message = "impure node in evalPure: " ++ reason })
+    | _ ->
+      raise (QuoteError { kind = EvalError, message = "unsupported node in pure scalar evaluator" })
+
+pub fn evalPureWithEnv : QuoteSkeleton -> Map String CapturedVal -> Array CapturedVal -> CapturedVal ! [QuoteError]
+pub fn evalPureWithEnv skel env captures =
+  let _ = validatePureSkeleton skel
+  let _ = validateCaptures skel captures
+  evalNode skel.root env captures
+
+pub fn evalPure : QuoteSkeleton -> Array CapturedVal -> CapturedVal ! [QuoteError]
+pub fn evalPure skel captures =
+  evalPureWithEnv skel (@map.empty ()) captures
+
+-- ---- Fail-Closed Static Reactivity & ViewSkeletonPlan Extraction ----
+
+fn collectReactiveList : List QuoteNode -> Int -> Int -> MutableArray String -> Unit ! [QuoteError]
+fn collectReactiveList xs i n out =
+  if i >= n then ()
+  else
+    let _ = collectReactiveNode (@list.get xs i) out
+    collectReactiveList xs (i + 1) n out
+
+fn collectReactiveNamed : List (String, QuoteNode) -> Int -> Int -> MutableArray String -> Unit ! [QuoteError]
+fn collectReactiveNamed xs i n out =
+  if i >= n then ()
+  else
+    let (_, v) = @list.get xs i
+    let _ = collectReactiveNode v out
+    collectReactiveNamed xs (i + 1) n out
+
+fn collectReactiveArms : List QuoteMatchArm -> Int -> Int -> MutableArray String -> Unit ! [QuoteError]
+fn collectReactiveArms arms i n out =
+  if i >= n then ()
+  else
+    let arm : QuoteMatchArm = @list.get arms i
+    let _ = collectReactiveNode arm.body out
+    collectReactiveArms arms (i + 1) n out
+
+fn collectReactiveNode : QuoteNode -> MutableArray String -> Unit ! [QuoteError]
+fn collectReactiveNode node out =
+  match node with
+    | QUnit -> ()
+    | QBool _ -> ()
+    | QInt _ -> ()
+    | QString _ -> ()
+    | QParam name _ ->
+      let _ = @mutableArray.push out name
+      ()
+    | QCaptureSlot _ _ _ -> ()
+    | QField _ _ _ ->
+      match extractFieldPath node with
+        | Some path ->
+          let _ = @mutableArray.push out path
+          ()
+        | None ->
+          raise (QuoteError { kind = NonStaticViewPlan, message = "dynamic field projection is not statically trackable" })
+    | QAnonRecord fields -> collectReactiveNamed fields 0 (@list.len fields) out
+    | QNamedRecord _ fields -> collectReactiveNamed fields 0 (@list.len fields) out
+    | QTuple elems -> collectReactiveList elems 0 (@list.len elems) out
+    | QVariant _ args -> collectReactiveList args 0 (@list.len args) out
+    | QUnary _ inner -> collectReactiveNode inner out
+    | QBinary _ l r ->
+      let _ = collectReactiveNode l out
+      collectReactiveNode r out
+    | QIf c t f ->
+      let _ = collectReactiveNode c out
+      let _ = collectReactiveNode t out
+      collectReactiveNode f out
+    | QMatch scr arms ->
+      let _ = collectReactiveNode scr out
+      collectReactiveArms arms 0 (@list.len arms) out
+    | QLet _ rhs body ->
+      let _ = collectReactiveNode rhs out
+      collectReactiveNode body out
+    | QLam _ _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "lambda node forbidden in static reactive path extraction" })
+    | QApp _ _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "dynamic application forbidden in static reactive path extraction" })
+    | QEffectForbidden reason ->
+      raise (QuoteError { kind = ImpureNode, message = "impure node forbidden in reactive path extraction: " ++ reason })
+
+pub fn extractReactivePaths : QuoteSkeleton -> Array String ! [QuoteError]
+pub fn extractReactivePaths skel =
+  let _ = validatePureSkeleton skel
+  let collected = @mutableArray.new ()
+  let _ = collectReactiveNode skel.root collected
+  sortAndDedupStrings (@mutableArray.toList collected)
+
+fn armTagsArray : List QuoteMatchArm -> Int -> Int -> MutableArray String -> Array String
+fn armTagsArray arms i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let arm : QuoteMatchArm = @list.get arms i
+    let _ = @mutableArray.push out arm.patTag
+    armTagsArray arms (i + 1) n out
+
+fn nodeDepKey : QuoteNode -> String ! [QuoteError]
+fn nodeDepKey node =
+  let tmp = @mutableArray.new ()
+  let _ = collectReactiveNode node tmp
+  let sorted = sortAndDedupStrings (@mutableArray.toList tmp)
+  if @array.len sorted == 0 then "static"
+  else @array.get sorted 0
+
+fn analyzeViewNode : QuoteNode -> Array QuoteType -> MutableArray ViewSlotSpec -> MutableArray String -> Ref -> Int ! [QuoteError]
+fn analyzeViewNode node slotTypes slotsOut pathsOut nextSlotId =
+  match node with
+    | QUnit -> 1
+    | QBool _ -> 1
+    | QInt _ -> 1
+    | QString _ -> 1
+    | QParam name _ ->
+      let sid = @ref.get nextSlotId
+      let _ = @ref.set nextSlotId (sid + 1)
+      let _ = @mutableArray.push pathsOut name
+      let _ = @mutableArray.push slotsOut (ViewSlotSpec {
+        slotId = sid,
+        depPath = name,
+        kind = ViewTextSlot,
+        exprHash = skeletonHash node QtString (@array.empty ())
+      })
+      1
+    | QField _ _ _ ->
+      match extractFieldPath node with
+        | Some path ->
+          let sid = @ref.get nextSlotId
+          let _ = @ref.set nextSlotId (sid + 1)
+          let _ = @mutableArray.push pathsOut path
+          let _ = @mutableArray.push slotsOut (ViewSlotSpec {
+            slotId = sid,
+            depPath = path,
+            kind = ViewTextSlot,
+            exprHash = skeletonHash node QtString (@array.empty ())
+          })
+          1
+        | None ->
+          raise (QuoteError { kind = NonStaticViewPlan, message = "dynamic field projection cannot produce static ViewSkeletonPlan" })
+    | QVariant _ args ->
+      analyzeViewChildren args slotTypes slotsOut pathsOut nextSlotId 0 (@list.len args) 1
+    | QNamedRecord _ fields ->
+      analyzeViewProps fields slotTypes slotsOut pathsOut nextSlotId 0 (@list.len fields) 1
+    | QAnonRecord fields ->
+      analyzeViewProps fields slotTypes slotsOut pathsOut nextSlotId 0 (@list.len fields) 1
+    | QMatch scr arms ->
+      let scrPath = nodeDepKey scr
+      let _ = @mutableArray.push pathsOut scrPath
+      let sid = @ref.get nextSlotId
+      let _ = @ref.set nextSlotId (sid + 1)
+      let tags = armTagsArray arms 0 (@list.len arms) (@mutableArray.new ())
+      let _ = @mutableArray.push slotsOut (ViewSlotSpec {
+        slotId = sid,
+        depPath = scrPath,
+        kind = ViewBranchSlot tags,
+        exprHash = skeletonHash scr QtString (@array.empty ())
+      })
+      analyzeViewArms arms slotTypes slotsOut pathsOut nextSlotId 0 (@list.len arms) 1
+    | QCaptureSlot _ _ _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "unbounded capture slot cannot appear directly as dynamic view node" })
+    | QIf _ _ _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "dynamic QIf branch is not statically analyzable in ViewSkeletonPlan; use QMatch" })
+    | QLam _ _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "lambda node forbidden in static ViewSkeletonPlan" })
+    | QApp _ _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "dynamic function application forbidden in static ViewSkeletonPlan" })
+    | QEffectForbidden reason ->
+      raise (QuoteError { kind = ImpureNode, message = "impure node forbidden in ViewSkeletonPlan: " ++ reason })
+    | _ ->
+      raise (QuoteError { kind = NonStaticViewPlan, message = "non-static expression node forbidden in ViewSkeletonPlan" })
+
+fn analyzeViewChildren : List QuoteNode -> Array QuoteType -> MutableArray ViewSlotSpec -> MutableArray String -> Ref -> Int -> Int -> Int -> Int ! [QuoteError]
+fn analyzeViewChildren xs slotTypes slotsOut pathsOut nextSlotId i n acc =
+  if i >= n then acc
+  else
+    let c = analyzeViewNode (@list.get xs i) slotTypes slotsOut pathsOut nextSlotId
+    analyzeViewChildren xs slotTypes slotsOut pathsOut nextSlotId (i + 1) n (acc + c)
+
+fn analyzeViewProps : List (String, QuoteNode) -> Array QuoteType -> MutableArray ViewSlotSpec -> MutableArray String -> Ref -> Int -> Int -> Int -> Int ! [QuoteError]
+fn analyzeViewProps fields slotTypes slotsOut pathsOut nextSlotId i n acc =
+  if i >= n then acc
+  else
+    let (k, v) = @list.get fields i
+    let tmp = @mutableArray.new ()
+    let _ = collectReactiveNode v tmp
+    let deps = sortAndDedupStrings (@mutableArray.toList tmp)
+    let _ =
+      if @array.len deps > 0 then
+        let sid = @ref.get nextSlotId
+        let _ = @ref.set nextSlotId (sid + 1)
+        let dep0 = @array.get deps 0
+        let _ = @mutableArray.push pathsOut dep0
+        @mutableArray.push slotsOut (ViewSlotSpec {
+          slotId = sid,
+          depPath = dep0,
+          kind = ViewPropSlot k,
+          exprHash = skeletonHash v QtString (@array.empty ())
+        })
+      else
+        ()
+    analyzeViewProps fields slotTypes slotsOut pathsOut nextSlotId (i + 1) n (acc + 1)
+
+fn analyzeViewArms : List QuoteMatchArm -> Array QuoteType -> MutableArray ViewSlotSpec -> MutableArray String -> Ref -> Int -> Int -> Int -> Int ! [QuoteError]
+fn analyzeViewArms arms slotTypes slotsOut pathsOut nextSlotId i n acc =
+  if i >= n then acc
+  else
+    let arm : QuoteMatchArm = @list.get arms i
+    let c = analyzeViewNode arm.body slotTypes slotsOut pathsOut nextSlotId
+    analyzeViewArms arms slotTypes slotsOut pathsOut nextSlotId (i + 1) n (acc + c)
+
+fn viewRootTag : QuoteNode -> String
+fn viewRootTag node =
+  match node with
+    | QVariant tag _ -> tag
+    | QNamedRecord name _ -> name
+    | QAnonRecord _ -> "anon-record"
+    | _ -> "text"
+
+pub fn extractViewSkeletonPlan : QuoteSkeleton -> ViewSkeletonPlan ! [QuoteError]
+pub fn extractViewSkeletonPlan skel =
+  let _ = validatePureSkeleton skel
+  if @array.len skel.slotTypes > 0 then
+    raise (QuoteError { kind = NonStaticViewPlan, message = "ViewSkeletonPlan forbids runtime capture slots" })
+  else
+    let slotsOut = @mutableArray.new ()
+    let pathsOut = @mutableArray.new ()
+    let nextSlotId = @ref.new 0
+    let staticCount = analyzeViewNode skel.root skel.slotTypes slotsOut pathsOut nextSlotId
+    ViewSkeletonPlan {
+      skeletonHashHex = skel.hashHex,
+      rootTag = viewRootTag skel.root,
+      staticNodeCount = staticCount,
+      reactivePaths = sortAndDedupStrings (@mutableArray.toList pathsOut),
+      slots = @mutableArray.toArray slotsOut
+    }
