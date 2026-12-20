@@ -1,8 +1,8 @@
 use std::env;
 use std::process;
 use tky_cli::{
-    cmd_build_wasm, cmd_build_with_options, cmd_check, cmd_prove, cmd_run, cmd_run_wasm, cmd_test,
-    resolve_dir,
+    cmd_build_cranelift, cmd_build_wasm, cmd_build_with_options, cmd_check, cmd_lsp, cmd_prove,
+    cmd_run, cmd_run_cranelift, cmd_run_wasm, cmd_test, resolve_dir,
 };
 
 fn print_usage() {
@@ -10,17 +10,25 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  tky check [dir]");
     eprintln!("  tky prove [dir]");
-    eprintln!("  tky build [--target native|wasm] [--emit-header] [dir]");
-    eprintln!("  tky run [--target native|wasm] [dir] [-- args...]");
+    eprintln!("  tky build [--target native|wasm] [--backend c|cranelift] [--emit-header] [dir]");
+    eprintln!("  tky run [--target native|wasm] [--backend c|cranelift] [dir] [-- args...]");
     eprintln!("  tky test [dir]");
+    eprintln!("  tky lsp");
 }
 
-fn parse_target_and_args(
-    rest: &[String],
-) -> Result<(String, bool, Option<&str>, Vec<String>), String> {
+struct BuildRunArgs<'a> {
+    target: String,
+    backend: String,
+    emit_header: bool,
+    dir_arg: Option<&'a str>,
+    prog_args: Vec<String>,
+}
+
+fn parse_target_and_args<'a>(rest: &'a [String]) -> Result<BuildRunArgs<'a>, String> {
     let mut target = "native".to_string();
+    let mut backend = "c".to_string();
     let mut emit_header = false;
-    let mut dir_arg: Option<&str> = None;
+    let mut dir_arg: Option<&'a str> = None;
     let mut prog_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -41,6 +49,19 @@ fn parse_target_and_args(
             target = val.to_string();
             i += 1;
             continue;
+        } else if a == "--backend" {
+            if i + 1 >= rest.len() {
+                return Err(
+                    "missing value for --backend (expected `c` or `cranelift`)".to_string(),
+                );
+            }
+            backend = rest[i + 1].clone();
+            i += 2;
+            continue;
+        } else if let Some(val) = a.strip_prefix("--backend=") {
+            backend = val.to_string();
+            i += 1;
+            continue;
         } else if a == "--emit-header" {
             emit_header = true;
             i += 1;
@@ -58,7 +79,19 @@ fn parse_target_and_args(
             target
         ));
     }
-    Ok((target, emit_header, dir_arg, prog_args))
+    if backend != "c" && backend != "cranelift" {
+        return Err(format!(
+            "unknown backend `{}` (expected `c` or `cranelift`)",
+            backend
+        ));
+    }
+    Ok(BuildRunArgs {
+        target,
+        backend,
+        emit_header,
+        dir_arg,
+        prog_args,
+    })
 }
 
 fn main() {
@@ -94,9 +127,9 @@ fn main() {
         }
         "build" => match parse_target_and_args(rest) {
             Err(e) => Err(e),
-            Ok((target, emit_header, dir_arg, _)) => {
-                let dir = resolve_dir(dir_arg);
-                if target == "wasm" {
+            Ok(parsed) => {
+                let dir = resolve_dir(parsed.dir_arg);
+                if parsed.target == "wasm" {
                     cmd_build_wasm(&dir).map(|out| {
                         println!(
                             "Built Wasm ({} bytes): {} + {} + {}",
@@ -107,8 +140,20 @@ fn main() {
                         );
                         0
                     })
+                } else if parsed.backend == "cranelift" {
+                    cmd_build_cranelift(&dir).map(|out| {
+                        println!(
+                            "Built Cranelift object ({} bytes): {}",
+                            out.object_size_bytes,
+                            out.object_path.display()
+                        );
+                        if out.binary_path.is_file() {
+                            println!("Built: {}", out.binary_path.display());
+                        }
+                        0
+                    })
                 } else {
-                    cmd_build_with_options(&dir, emit_header).map(|out| {
+                    cmd_build_with_options(&dir, parsed.emit_header).map(|out| {
                         if out.binary_path.is_file() {
                             println!("Built: {}", out.binary_path.display());
                         }
@@ -125,12 +170,14 @@ fn main() {
         },
         "run" => match parse_target_and_args(rest) {
             Err(e) => Err(e),
-            Ok((target, _, dir_arg, prog_args)) => {
-                let dir = resolve_dir(dir_arg);
-                if target == "wasm" {
-                    cmd_run_wasm(&dir, &prog_args)
+            Ok(parsed) => {
+                let dir = resolve_dir(parsed.dir_arg);
+                if parsed.target == "wasm" {
+                    cmd_run_wasm(&dir, &parsed.prog_args)
+                } else if parsed.backend == "cranelift" {
+                    cmd_run_cranelift(&dir, &parsed.prog_args)
                 } else {
-                    cmd_run(&dir, &prog_args)
+                    cmd_run(&dir, &parsed.prog_args)
                 }
             }
         },
@@ -138,6 +185,7 @@ fn main() {
             let dir = resolve_dir(rest.first().map(|s| s.as_str()));
             cmd_test(&dir)
         }
+        "lsp" => cmd_lsp().map(|()| 0),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(0)
