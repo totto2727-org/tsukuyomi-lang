@@ -1,0 +1,462 @@
+-- Extensible target & dependency resolver for `tkyx`
+
+pub(all) type TargetKind =
+  | ScriptFile String
+  | LocalPkgDir String
+  | RemotePkgSpec String String String
+
+pub(all) record ResolveError {
+  kind : String,
+  target : String,
+  message : String,
+  hint : String
+}
+
+pub(all) type ClassifyResult =
+  | ClassifyOk TargetKind
+  | ClassifyErr ResolveError
+
+pub(all) type FetchRequest =
+  | FetchRegistry String String String
+  | FetchGit String String
+
+pub(all) type FetchResult =
+  | FetchOk String
+  | FetchErr String
+
+pub(all) record PackageFetcher {
+  name : String,
+  fetch : FetchRequest -> String -> FetchResult ! [IoError] with { Fs, Proc }
+}
+
+pub(all) type ResolvedTarget =
+  | ResolvedScript String
+  | ResolvedPkgDir String String
+
+pub(all) type ResolveResult =
+  | ResolveOk ResolvedTarget
+  | ResolveErr ResolveError
+
+pub(all) record MaterializedDep {
+  name : String,
+  localDir : String,
+  virtualRelDir : String,
+  virtualPkgPath : String,
+  fingerprint : String
+}
+
+pub(all) type ResolveDepsResult =
+  | ResolveDepsOk (Array MaterializedDep)
+  | ResolveDepsErr ResolveError
+
+-- ---- Path Helpers ----
+
+fn trFindLastSlash : String -> Int -> Int
+fn trFindLastSlash s i =
+  if i < 0 then -1
+  else if @str.byteAt s i == 47 then i
+  else trFindLastSlash s (i - 1)
+
+fn trStripTrailingSlash : String -> String
+fn trStripTrailingSlash p =
+  let n = @str.len p
+  if n > 1 && @str.byteAt p (n - 1) == 47 then
+    trStripTrailingSlash (@str.slice p 0 (n - 1))
+  else
+    p
+
+pub fn dirName : String -> String
+pub fn dirName path =
+  let trimmed = trStripTrailingSlash path
+  let idx = trFindLastSlash trimmed (@str.len trimmed - 1)
+  if idx < 0 then "."
+  else if idx == 0 then "/"
+  else @str.slice trimmed 0 idx
+
+fn trNormalizeSegs : List String -> Int -> Int -> MutableArray String -> Unit
+fn trNormalizeSegs parts i n stack =
+  if i >= n then ()
+  else
+    let seg = @list.get parts i
+    let _ =
+      if @str.len seg == 0 || seg == "." then
+        ()
+      else if seg == ".." then
+        let len = @mutableArray.len stack
+        if len > 0 then
+          let last = @mutableArray.get stack (len - 1)
+          if last == ".." then
+            @mutableArray.push stack seg
+          else
+            let _ = @mutableArray.pop stack
+            ()
+        else
+          @mutableArray.push stack seg
+      else
+        @mutableArray.push stack seg
+    trNormalizeSegs parts (i + 1) n stack
+
+fn trJoinSegs : MutableArray String -> Int -> Int -> Bool -> String
+fn trJoinSegs segs i n isAbs =
+  let buf = @mutableBuffer.new ()
+  let _ = if isAbs then @mutableBuffer.pushByte buf 47 else ()
+  let _ = trPushJoined buf segs i n
+  let res = @mutableBuffer.toString buf
+  if @str.len res == 0 then
+    if isAbs then "/" else "."
+  else
+    res
+
+fn trPushJoined : MutableBuffer -> MutableArray String -> Int -> Int -> Unit
+fn trPushJoined buf segs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 47 else ()
+    let _ = @mutableBuffer.pushStr buf (@mutableArray.get segs i)
+    trPushJoined buf segs (i + 1) n
+
+pub fn resolvePathRelative : String -> String -> String
+pub fn resolvePathRelative baseDir relOrAbs =
+  let raw =
+    if @str.startsWith relOrAbs "/" then
+      relOrAbs
+    else if baseDir == "/" then
+      "/" ++ relOrAbs
+    else if baseDir == "." || @str.len baseDir == 0 then
+      relOrAbs
+    else
+      baseDir ++ "/" ++ relOrAbs
+  let isAbs = @str.startsWith raw "/"
+  let parts = @str.split raw "/"
+  let stack : MutableArray String = @mutableArray.new ()
+  let _ = trNormalizeSegs parts 0 (@list.len parts) stack
+  let out = trJoinSegs stack 0 (@mutableArray.len stack) isAbs
+  if not isAbs && @str.startsWith out ".." then out
+  else out
+
+-- ---- PackageFetcher Constructors ----
+
+pub fn defaultNoRemoteFetcher : Unit -> PackageFetcher
+pub fn defaultNoRemoteFetcher () =
+  PackageFetcher {
+    name = "none",
+    fetch = \req _destDir ->
+      let desc =
+        match req with
+          | FetchRegistry org pkg ver -> org ++ "/" ++ pkg ++ "@" ++ ver
+          | FetchGit url rev -> url ++ "#" ++ rev
+      FetchErr ("no remote PackageFetcher is configured for '" ++ desc ++ "'")
+  }
+
+pub fn makeMockFetcher : String -> (FetchRequest -> String -> FetchResult ! [IoError] with { Fs, Proc }) -> PackageFetcher
+pub fn makeMockFetcher name fnFetch =
+  PackageFetcher { name = name, fetch = fnFetch }
+
+-- ---- Remote Spec Parsing ----
+
+fn trIsSafeSpecSeg : String -> Bool
+fn trIsSafeSpecSeg s =
+  let n = @str.len s
+  if n == 0 then false
+  else trCheckSafeBytes s 0 n
+
+fn trCheckSafeBytes : String -> Int -> Int -> Bool
+fn trCheckSafeBytes s i n =
+  if i >= n then true
+  else
+    let b = @str.byteAt s i
+    let ok =
+      (b >= 97 && b <= 122)
+        || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57)
+        || b == 95
+        || b == 45
+        || b == 46
+    if ok then trCheckSafeBytes s (i + 1) n else false
+
+pub fn parseRemoteSpec : String -> Option (String, String, String)
+pub fn parseRemoteSpec raw =
+  let s = @str.trim raw
+  if @str.len s == 0 || @str.startsWith s "/" || @str.startsWith s "./" || @str.startsWith s "../" || @str.endsWith s ".tkyx" then
+    None
+  else
+    let atParts = @str.split s "@"
+    let nAt = @list.len atParts
+    if nAt > 2 then
+      None
+    else
+      let (orgPkg, version) =
+        if nAt == 2 then
+          (@list.get atParts 0, @list.get atParts 1)
+        else
+          (s, "latest")
+      if @str.len version == 0 then
+        None
+      else
+        let slashParts = @str.split orgPkg "/"
+        if @list.len slashParts != 2 then
+          None
+        else
+          let org = @list.get slashParts 0
+          let pkg = @list.get slashParts 1
+          if trIsSafeSpecSeg org && trIsSafeSpecSeg pkg && org != "." && org != ".." && pkg != "." && pkg != ".." then
+            Some (org, pkg, version)
+          else
+            None
+
+-- ---- Target Classification ----
+
+fn trFileHasScriptHeader : String -> Bool ! [IoError] with { Fs }
+fn trFileHasScriptHeader path =
+  let content = @fs.readFile path
+  let trimmed = @str.trim content
+  @str.startsWith content "#!" || @str.startsWith trimmed "---\n" || @str.startsWith trimmed "---\r\n"
+
+pub fn classifyTarget : String -> ClassifyResult ! [IoError] with { Fs }
+pub fn classifyTarget rawSpec =
+  let spec = @str.trim rawSpec
+  if @str.len spec == 0 then
+    ClassifyErr (ResolveError {
+      kind = "empty_target",
+      target = rawSpec,
+      message = "missing target script, package directory, or org/pkg spec",
+      hint = "usage: tkyx [--no-cache] [--build-stats] [--release] [--target <native|wasm-core|wasm-jspi>] <target> [-- args...]"
+    })
+  else if @str.endsWith spec ".tkyx" then
+    ClassifyOk (ScriptFile spec)
+  else if @fs.exists spec then
+    if @fs.isDir spec then
+      let modExists = @fs.exists (spec ++ "/tky.mod")
+      let pkgExists = @fs.exists (spec ++ "/tky.pkg")
+      if modExists || pkgExists then
+        ClassifyOk (LocalPkgDir spec)
+      else
+        ClassifyErr (ResolveError {
+          kind = "invalid_pkg_dir",
+          target = spec,
+          message = "directory '" ++ spec ++ "' does not contain tky.mod or tky.pkg",
+          hint = "point to a Tsukuyomi package directory with tky.mod or tky.pkg, or pass a .tkyx script file"
+        })
+    else if trFileHasScriptHeader spec then
+      ClassifyOk (ScriptFile spec)
+    else
+      ClassifyErr (ResolveError {
+        kind = "unrecognized_file",
+        target = spec,
+        message = "file '" ++ spec ++ "' does not end with '.tkyx' and has no '#!' shebang or '---' frontmatter",
+        hint = "rename the file to end with .tkyx or add a leading '#!/usr/bin/env tkyx' shebang"
+      })
+  else
+    match parseRemoteSpec spec with
+      | Some remoteTriple ->
+        let (org, pkg, ver) = remoteTriple
+        ClassifyOk (RemotePkgSpec org pkg ver)
+      | None ->
+        ClassifyErr (ResolveError {
+          kind = "target_not_found",
+          target = spec,
+          message = "target '" ++ spec ++ "' was not found as a local file or package directory and is not a valid 'org/pkg[@version]' spec",
+          hint = "verify the path exists, or specify a valid remote package like 'org/tool' or 'org/tool@1.0.0'"
+        })
+
+-- ---- Target & Dependency Resolution ----
+
+fn trFetchInto : PackageFetcher -> FetchRequest -> String -> String -> ResolveResult ! [IoError] with { Fs, Proc }
+fn trFetchInto fetcher req destDir targetLabel =
+  let _ = @fs.mkdirAll destDir
+  let f = fetcher.fetch
+  match f req destDir with
+    | FetchOk localDir ->
+      if @fs.exists localDir && @fs.isDir localDir then
+        ResolveOk (ResolvedPkgDir localDir targetLabel)
+      else
+        ResolveErr (ResolveError {
+          kind = "fetcher_missing_dir",
+          target = targetLabel,
+          message = "PackageFetcher '" ++ fetcher.name ++ "' returned missing directory '" ++ localDir ++ "'",
+          hint = "ensure the fetcher materializes the package directory before returning FetchOk"
+        })
+    | FetchErr msg ->
+      ResolveErr (ResolveError {
+        kind = "fetch_failed",
+        target = targetLabel,
+        message = "failed to resolve remote package '" ++ targetLabel ++ "': " ++ msg,
+        hint = "configure a remote PackageFetcher (registry/Git) or pass a local .tkyx script / package directory"
+      })
+
+pub fn resolveTarget : String -> String -> Option PackageFetcher -> ResolveResult ! [IoError] with { Fs, Proc }
+pub fn resolveTarget rawSpec cacheRoot optFetcher =
+  match classifyTarget rawSpec with
+    | ClassifyErr e -> ResolveErr e
+    | ClassifyOk kind ->
+      match kind with
+        | ScriptFile path ->
+          if @fs.exists path && not (@fs.isDir path) then
+            ResolveOk (ResolvedScript path)
+          else
+            ResolveErr (ResolveError {
+              kind = "script_not_found",
+              target = path,
+              message = "script file '" ++ path ++ "' does not exist",
+              hint = "check the script path and ensure it is a readable .tkyx file"
+            })
+        | LocalPkgDir dir ->
+          ResolveOk (ResolvedPkgDir (trStripTrailingSlash dir) rawSpec)
+        | RemotePkgSpec org pkg ver ->
+          let label = org ++ "/" ++ pkg ++ "@" ++ ver
+          match optFetcher with
+            | None ->
+              ResolveErr (ResolveError {
+                kind = "remote_fetcher_unconfigured",
+                target = label,
+                message = "cannot resolve remote package '" ++ label ++ "' because no PackageFetcher is configured",
+                hint = "inject a registry/Git PackageFetcher or run a local .tkyx file / package directory instead"
+              })
+            | Some fetcher ->
+              if fetcher.name == "none" then
+                ResolveErr (ResolveError {
+                  kind = "remote_fetcher_unconfigured",
+                  target = label,
+                  message = "cannot resolve remote package '" ++ label ++ "' because no PackageFetcher is configured",
+                  hint = "inject a registry/Git PackageFetcher or run a local .tkyx file / package directory instead"
+                })
+              else
+                let key = sha256Hex ("remote|" ++ org ++ "|" ++ pkg ++ "|" ++ ver)
+                let destDir = trStripTrailingSlash cacheRoot ++ "/remote/" ++ key
+                trFetchInto fetcher (FetchRegistry org pkg ver) destDir label
+
+fn trSplitDepName : String -> (String, String)
+fn trSplitDepName depName =
+  let parts = @str.split depName "/"
+  let n = @list.len parts
+  if n >= 2 then
+    (@list.get parts 0, @list.get parts (n - 1))
+  else
+    ("dep", depName)
+
+fn trResolveOneDep :
+  String -> DepSpec -> Int -> String -> Option PackageFetcher ->
+  (Bool, MaterializedDep, ResolveError) ! [IoError] with { Fs, Proc }
+fn trResolveOneDep scriptDir dep idx cacheRoot optFetcher =
+  let safeName = @pkg.sanitizeIdent dep.name
+  let virtualRelDir = "tkyx_deps/d_" ++ @int.toString idx ++ "_" ++ safeName
+  let virtualPkgPath = "tkyx_script/" ++ virtualRelDir
+  let emptyDep = MaterializedDep { name = dep.name, localDir = "", virtualRelDir = virtualRelDir, virtualPkgPath = virtualPkgPath, fingerprint = "" }
+  let emptyErr = ResolveError { kind = "", target = dep.name, message = "", hint = "" }
+  match dep.source with
+    | DepLocalPath relPath ->
+      let absOrRel = resolvePathRelative scriptDir relPath
+      if not (@fs.exists absOrRel) || not (@fs.isDir absOrRel) then
+        (false, emptyDep, ResolveError {
+          kind = "local_dep_missing",
+          target = dep.name,
+          message = "line " ++ @int.toString dep.line ++ ": local dependency '" ++ dep.name ++ "' directory '" ++ absOrRel ++ "' does not exist",
+          hint = "verify the path in deps { ... } relative to the .tkyx script directory"
+        })
+      else
+        let fp = fingerprintDirFiles absOrRel
+        (true, MaterializedDep {
+          name = dep.name,
+          localDir = absOrRel,
+          virtualRelDir = virtualRelDir,
+          virtualPkgPath = virtualPkgPath,
+          fingerprint = fp
+        }, emptyErr)
+    | DepRegistry ver ->
+      match optFetcher with
+        | None ->
+          (false, emptyDep, ResolveError {
+            kind = "remote_fetcher_unconfigured",
+            target = dep.name,
+            message = "line " ++ @int.toString dep.line ++ ": registry dependency '" ++ dep.name ++ "' = \"" ++ ver ++ "\" requires a configured PackageFetcher",
+            hint = "use a local path dependency (`{ path = \"./...\" }`) or inject a registry PackageFetcher"
+          })
+        | Some fetcher ->
+          let (org, pkgName) = trSplitDepName dep.name
+          let key = sha256Hex ("dep-reg|" ++ dep.name ++ "|" ++ ver)
+          let destDir = trStripTrailingSlash cacheRoot ++ "/deps/" ++ key
+          let _ = @fs.mkdirAll destDir
+          let f = fetcher.fetch
+          match f (FetchRegistry org pkgName ver) destDir with
+            | FetchOk localDir ->
+              if @fs.exists localDir && @fs.isDir localDir then
+                let fp = fingerprintDirFiles localDir
+                (true, MaterializedDep {
+                  name = dep.name,
+                  localDir = localDir,
+                  virtualRelDir = virtualRelDir,
+                  virtualPkgPath = virtualPkgPath,
+                  fingerprint = fp
+                }, emptyErr)
+              else
+                (false, emptyDep, ResolveError {
+                  kind = "fetcher_missing_dir",
+                  target = dep.name,
+                  message = "line " ++ @int.toString dep.line ++ ": fetcher returned missing dir '" ++ localDir ++ "' for dependency '" ++ dep.name ++ "'",
+                  hint = "ensure PackageFetcher writes package files before returning FetchOk"
+                })
+            | FetchErr msg ->
+              (false, emptyDep, ResolveError {
+                kind = "fetch_failed",
+                target = dep.name,
+                message = "line " ++ @int.toString dep.line ++ ": failed to fetch registry dependency '" ++ dep.name ++ "'@" ++ ver ++ ": " ++ msg,
+                hint = "check dependency name/version or configure a remote PackageFetcher"
+              })
+    | DepGit url rev ->
+      match optFetcher with
+        | None ->
+          (false, emptyDep, ResolveError {
+            kind = "remote_fetcher_unconfigured",
+            target = dep.name,
+            message = "line " ++ @int.toString dep.line ++ ": git dependency '" ++ dep.name ++ "' (" ++ url ++ "#" ++ rev ++ ") requires a configured PackageFetcher",
+            hint = "use a local path dependency (`{ path = \"./...\" }`) or inject a Git PackageFetcher"
+          })
+        | Some fetcher ->
+          let key = sha256Hex ("dep-git|" ++ url ++ "|" ++ rev)
+          let destDir = trStripTrailingSlash cacheRoot ++ "/deps/" ++ key
+          let _ = @fs.mkdirAll destDir
+          let f = fetcher.fetch
+          match f (FetchGit url rev) destDir with
+            | FetchOk localDir ->
+              if @fs.exists localDir && @fs.isDir localDir then
+                let fp = fingerprintDirFiles localDir
+                (true, MaterializedDep {
+                  name = dep.name,
+                  localDir = localDir,
+                  virtualRelDir = virtualRelDir,
+                  virtualPkgPath = virtualPkgPath,
+                  fingerprint = fp
+                }, emptyErr)
+              else
+                (false, emptyDep, ResolveError {
+                  kind = "fetcher_missing_dir",
+                  target = dep.name,
+                  message = "line " ++ @int.toString dep.line ++ ": fetcher returned missing dir '" ++ localDir ++ "' for git dependency '" ++ dep.name ++ "'",
+                  hint = "ensure PackageFetcher writes package files before returning FetchOk"
+                })
+            | FetchErr msg ->
+              (false, emptyDep, ResolveError {
+                kind = "fetch_failed",
+                target = dep.name,
+                message = "line " ++ @int.toString dep.line ++ ": failed to fetch git dependency '" ++ dep.name ++ "' (" ++ url ++ "#" ++ rev ++ "): " ++ msg,
+                hint = "check repository URL/rev or configure a Git PackageFetcher"
+              })
+
+fn trResolveDepsLoop :
+  String -> Array DepSpec -> Int -> Int -> String -> Option PackageFetcher -> MutableArray MaterializedDep ->
+  ResolveDepsResult ! [IoError] with { Fs, Proc }
+fn trResolveDepsLoop scriptDir deps i n cacheRoot optFetcher out =
+  if i >= n then
+    ResolveDepsOk (@mutableArray.toArray out)
+  else
+    let (ok, dep, diag) = trResolveOneDep scriptDir (@array.get deps i) i cacheRoot optFetcher
+    if not ok then
+      ResolveDepsErr diag
+    else
+      let _ = @mutableArray.push out dep
+      trResolveDepsLoop scriptDir deps (i + 1) n cacheRoot optFetcher out
+
+pub fn resolveScriptDeps : String -> Array DepSpec -> String -> String -> Option PackageFetcher -> ResolveDepsResult ! [IoError] with { Fs, Proc }
+pub fn resolveScriptDeps scriptPath deps cacheRoot _unusedTag optFetcher =
+  let scriptDir = dirName scriptPath
+  trResolveDepsLoop scriptDir deps 0 (@array.len deps) cacheRoot optFetcher (@mutableArray.new ())
