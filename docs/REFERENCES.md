@@ -30,6 +30,11 @@ Recorded on `2026-12-20`.
 | `WebAssembly/binaryen` | https://github.com/WebAssembly/binaryen | `HEAD` (2026-12-20) | `a416df179a054e361d64f930a41969a4ce5a9f35` | Reference check at design time |
 | `DioxusLabs/taffy` | https://github.com/DioxusLabs/taffy | tag `v0.15.1` | `0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a` (crates.io SHA-256 `31f7bd2d97198df05186f93a3a3c306845f40e8b3c22bf9279cdd7e5cf5fea7d`) | `crates/tky-ui-layout-bridge` Flexbox/Grid layout engine |
 | `DioxusLabs/taffy` | https://github.com/DioxusLabs/taffy | `HEAD` (2026-12-20) | `c74da34971bf2dceb597dedb937e7dbbf83a96dc` | Reference check at design time |
+| `WebAssembly/component-model` | https://github.com/WebAssembly/component-model | `HEAD` (2026-12-20) | `6dc9ecfe6ff795c9a14a167d441ac3559c8c3d72` | `--target wasm-cm` Canonical ABI & Component binary specification |
+| `bytecodealliance/wasm-tools` | https://github.com/bytecodealliance/wasm-tools | tag `v1.249.0` | `efeee7cafa5a3dcdddb5aab27bc0c05f279929ed` | Component `.wasm` & `.wit` validation (`wasm-tools 1.249.0` via Nix) |
+| `bytecodealliance/wasm-tools` | https://github.com/bytecodealliance/wasm-tools | `HEAD` (2026-12-20) | `c42b6f1e79b4aa64cc5fa570d4bcaba3139a5f2c` | Reference check at design time |
+| `bytecodealliance/wasmtime` | https://github.com/bytecodealliance/wasmtime | tag `v45.0.2` | `a7c209dfb4fd584c65b532f82d98a19031cd49ec` | Component Model execution verification (`wasmtime 45.0.2` via Nix) |
+| `bytecodealliance/wasmtime` | https://github.com/bytecodealliance/wasmtime | `HEAD` (2026-12-20) | `150776ea0b44aca413f97aa259968c9c7da83649` | Reference check at design time |
 
 ## Local Toolchains Observed at Reference Time
 
@@ -48,6 +53,8 @@ Recorded on `2026-12-20`.
 | `java` (JNI) | `Zulu 21.0.13.1` (`build 21.0.13.1+2-LTS`) |
 | `kotlinc-jvm` | `2.5.0` |
 | `wasm-opt` | `Binaryen version 129` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`) |
+| `wasm-tools` | `1.249.0` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`) |
+| `wasmtime` | `45.0.2` (`nixpkgs` `048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c`) |
 
 ## Internal Tsukuyomi Bootstrap Anchors
 
