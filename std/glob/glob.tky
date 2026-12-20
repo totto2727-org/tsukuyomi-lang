@@ -1,0 +1,417 @@
+-- Glob pattern compiler, brace expander, and O(P*T) matcher (@glob)
+
+record CharRange {
+  lo : Int,
+  hi : Int
+}
+
+type GlobToken =
+  | TokLit Int
+  | TokAnyNonSlash
+  | TokStar
+  | TokGlobStar
+  | TokGlobStarSlash
+  | TokClass Bool (Array CharRange)
+
+pub record CompiledGlob {
+  raw : String,
+  alternatives : Array (Array GlobToken)
+}
+
+pub fn globRaw : CompiledGlob -> String
+pub fn globRaw g = g.raw
+
+fn maxBraceExpansions : Unit -> Int
+fn maxBraceExpansions () = 256
+
+fn findBraceClose : String -> Int -> Int -> Int -> Int ! [GlobError]
+fn findBraceClose s i n depth =
+  if i >= n then
+    raise (GlobError {
+      kind = UnclosedBrace i,
+      message = "unclosed '{' in glob pattern"
+    })
+  else
+    let b = @str.byteAt s i
+    if b == 92 then
+      if i + 1 >= n then
+        raise (GlobError {
+          kind = TrailingEscape i,
+          message = "trailing backslash escape in glob pattern"
+        })
+      else
+        findBraceClose s (i + 2) n depth
+    else if b == 91 then
+      let afterClass = skipBracketExpr s (i + 1) n
+      findBraceClose s afterClass n depth
+    else if b == 123 then
+      findBraceClose s (i + 1) n (depth + 1)
+    else if b == 125 then
+      if depth == 0 then i
+      else findBraceClose s (i + 1) n (depth - 1)
+    else
+      findBraceClose s (i + 1) n depth
+
+fn skipBracketExpr : String -> Int -> Int -> Int ! [GlobError]
+fn skipBracketExpr s start n =
+  let p0 =
+    if start < n && (@str.byteAt s start == 33 || @str.byteAt s start == 94) then
+      start + 1
+    else
+      start
+  let p1 = if p0 < n && @str.byteAt s p0 == 93 then p0 + 1 else p0
+  skipBracketLoop s p1 n (start - 1)
+
+fn skipBracketLoop : String -> Int -> Int -> Int -> Int ! [GlobError]
+fn skipBracketLoop s i n openPos =
+  if i >= n then
+    raise (GlobError {
+      kind = UnclosedBracket openPos,
+      message = "unclosed '[' in glob pattern"
+    })
+  else
+    let b = @str.byteAt s i
+    if b == 92 then
+      if i + 1 >= n then
+        raise (GlobError {
+          kind = TrailingEscape i,
+          message = "trailing backslash escape in character class"
+        })
+      else
+        skipBracketLoop s (i + 2) n openPos
+    else if b == 93 then
+      i + 1
+    else
+      skipBracketLoop s (i + 1) n openPos
+
+fn splitBraceBranches : String -> Int -> Int -> Int -> Int -> MutableArray String -> Array String ! [GlobError]
+fn splitBraceBranches s i endPos depth segStart out =
+  if i >= endPos then (
+    let _ = @mutableArray.push out (@str.slice s segStart endPos)
+    @mutableArray.toArray out
+  ) else
+    let b = @str.byteAt s i
+    if b == 92 then
+      if i + 1 >= endPos then
+        raise (GlobError {
+          kind = TrailingEscape i,
+          message = "trailing backslash escape inside brace group"
+        })
+      else
+        splitBraceBranches s (i + 2) endPos depth segStart out
+    else if b == 91 then
+      let afterClass = skipBracketExpr s (i + 1) endPos
+      splitBraceBranches s afterClass endPos depth segStart out
+    else if b == 123 then
+      splitBraceBranches s (i + 1) endPos (depth + 1) segStart out
+    else if b == 125 then
+      splitBraceBranches s (i + 1) endPos (depth - 1) segStart out
+    else if b == 44 && depth == 0 then (
+      let _ = @mutableArray.push out (@str.slice s segStart i)
+      splitBraceBranches s (i + 1) endPos depth (i + 1) out
+    ) else
+      splitBraceBranches s (i + 1) endPos depth segStart out
+
+fn findFirstBraceOpen : String -> Int -> Int -> Int ! [GlobError]
+fn findFirstBraceOpen s i n =
+  if i >= n then -1
+  else
+    let b = @str.byteAt s i
+    if b == 92 then
+      if i + 1 >= n then
+        raise (GlobError {
+          kind = TrailingEscape i,
+          message = "trailing backslash escape in glob pattern"
+        })
+      else
+        findFirstBraceOpen s (i + 2) n
+    else if b == 91 then
+      let afterClass = skipBracketExpr s (i + 1) n
+      findFirstBraceOpen s afterClass n
+    else if b == 123 then
+      i
+    else
+      findFirstBraceOpen s (i + 1) n
+
+fn pushExpandedBranch : String -> String -> Array String -> Int -> Int -> MutableArray String -> Unit ! [GlobError]
+fn pushExpandedBranch prefix branch suffixExps j m out =
+  if j >= m then ()
+  else
+    if @mutableArray.len out >= maxBraceExpansions () then
+      raise (GlobError {
+        kind = BraceExpansionLimit (maxBraceExpansions ()),
+        message = "glob brace expansion exceeded limit of 256"
+      })
+    else (
+      let _ = @mutableArray.push out (prefix ++ branch ++ @array.get suffixExps j)
+      pushExpandedBranch prefix branch suffixExps (j + 1) m out
+    )
+
+fn expandBranchesLoop : String -> Array String -> Int -> Int -> Array String -> MutableArray String -> Unit ! [GlobError]
+fn expandBranchesLoop prefix branches i n suffixExps out =
+  if i >= n then ()
+  else
+    let bExps = expandBraces (@array.get branches i)
+    let _ = expandInnerLoop prefix bExps 0 (@array.len bExps) suffixExps out
+    expandBranchesLoop prefix branches (i + 1) n suffixExps out
+
+fn expandInnerLoop : String -> Array String -> Int -> Int -> Array String -> MutableArray String -> Unit ! [GlobError]
+fn expandInnerLoop prefix bExps k nb suffixExps out =
+  if k >= nb then ()
+  else (
+    let _ = pushExpandedBranch prefix (@array.get bExps k) suffixExps 0 (@array.len suffixExps) out
+    expandInnerLoop prefix bExps (k + 1) nb suffixExps out
+  )
+
+fn expandBraces : String -> Array String ! [GlobError]
+fn expandBraces pat =
+  let n = @str.len pat
+  let openIdx = findFirstBraceOpen pat 0 n
+  if openIdx < 0 then
+    @array.fromList [pat]
+  else
+    let closeIdx = findBraceClose pat (openIdx + 1) n 0
+    let prefix = @str.slice pat 0 openIdx
+    let suffix = @str.slice pat (closeIdx + 1) n
+    let branches = splitBraceBranches pat (openIdx + 1) closeIdx 0 (openIdx + 1) (@mutableArray.new ())
+    let suffixExps = expandBraces suffix
+    let out = @mutableArray.new ()
+    let _ = expandBranchesLoop prefix branches 0 (@array.len branches) suffixExps out
+    @mutableArray.toArray out
+
+fn parseClassByte : String -> Int -> Int -> (Int, Int) ! [GlobError]
+fn parseClassByte s i n =
+  if i >= n then
+    raise (GlobError {
+      kind = UnclosedBracket i,
+      message = "unclosed '[' in glob character class"
+    })
+  else
+    let b = @str.byteAt s i
+    if b == 92 then
+      if i + 1 >= n then
+        raise (GlobError {
+          kind = TrailingEscape i,
+          message = "trailing backslash escape in glob character class"
+        })
+      else
+        (@str.byteAt s (i + 1), i + 2)
+    else
+      (b, i + 1)
+
+fn parseCharClassLoop : String -> Int -> Int -> Int -> Bool -> MutableArray CharRange -> (Int, GlobToken) ! [GlobError]
+fn parseCharClassLoop s i n openPos neg ranges =
+  if i >= n then
+    raise (GlobError {
+      kind = UnclosedBracket openPos,
+      message = "unclosed '[' in glob pattern"
+    })
+  else if @str.byteAt s i == 93 && @mutableArray.len ranges > 0 then
+    (i + 1, TokClass neg (@mutableArray.toArray ranges))
+  else
+    let (lo, nextI) = parseClassByte s i n
+    if nextI + 1 < n && @str.byteAt s nextI == 45 && @str.byteAt s (nextI + 1) != 93 then
+      let (hi, afterHi) = parseClassByte s (nextI + 1) n
+      if hi < lo then
+        raise (GlobError {
+          kind = InvalidCharRange i,
+          message = "invalid descending range in glob character class"
+        })
+      else (
+        let _ = @mutableArray.push ranges (CharRange { lo = lo, hi = hi })
+        parseCharClassLoop s afterHi n openPos neg ranges
+      )
+    else (
+      let _ = @mutableArray.push ranges (CharRange { lo = lo, hi = lo })
+      parseCharClassLoop s nextI n openPos neg ranges
+    )
+
+fn parseCharClass : String -> Int -> Int -> (Int, GlobToken) ! [GlobError]
+fn parseCharClass s openPos n =
+  let p0 = openPos + 1
+  let (neg, p1) =
+    if p0 < n && (@str.byteAt s p0 == 33 || @str.byteAt s p0 == 94) then
+      (true, p0 + 1)
+    else
+      (false, p0)
+  parseCharClassLoop s p1 n openPos neg (@mutableArray.new ())
+
+fn skipExtraStars : String -> Int -> Int -> Int
+fn skipExtraStars s i n =
+  if i < n && @str.byteAt s i == 42 then
+    skipExtraStars s (i + 1) n
+  else
+    i
+
+fn tokenizeLoop : String -> Int -> Int -> MutableArray GlobToken -> Array GlobToken ! [GlobError]
+fn tokenizeLoop s i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let b = @str.byteAt s i
+    if b == 92 then
+      if i + 1 >= n then
+        raise (GlobError {
+          kind = TrailingEscape i,
+          message = "trailing backslash escape in glob pattern"
+        })
+      else (
+        let _ = @mutableArray.push out (TokLit (@str.byteAt s (i + 1)))
+        tokenizeLoop s (i + 2) n out
+      )
+    else if b == 63 then (
+      let _ = @mutableArray.push out TokAnyNonSlash
+      tokenizeLoop s (i + 1) n out
+    ) else if b == 91 then
+      let (after, tok) = parseCharClass s i n
+      let _ = @mutableArray.push out tok
+      tokenizeLoop s after n out
+    else if b == 42 then
+      if i + 1 < n && @str.byteAt s (i + 1) == 42 then
+        let afterStars = skipExtraStars s (i + 2) n
+        let atStartOrSlash = (i == 0 || @str.byteAt s (i - 1) == 47)
+        if atStartOrSlash && afterStars < n && @str.byteAt s afterStars == 47 then (
+          let _ = @mutableArray.push out TokGlobStarSlash
+          tokenizeLoop s (afterStars + 1) n out
+        ) else (
+          let _ = @mutableArray.push out TokGlobStar
+          tokenizeLoop s afterStars n out
+        )
+      else (
+        let _ = @mutableArray.push out TokStar
+        tokenizeLoop s (i + 1) n out
+      )
+    else (
+      let _ = @mutableArray.push out (TokLit b)
+      tokenizeLoop s (i + 1) n out
+    )
+
+fn compileExpandedLoop : Array String -> Int -> Int -> MutableArray (Array GlobToken) -> Array (Array GlobToken) ! [GlobError]
+fn compileExpandedLoop expanded i n out =
+  if i >= n then
+    @mutableArray.toArray out
+  else
+    let pat = @array.get expanded i
+    let toks = tokenizeLoop pat 0 (@str.len pat) (@mutableArray.new ())
+    let _ = @mutableArray.push out toks
+    compileExpandedLoop expanded (i + 1) n out
+
+pub fn compile : String -> CompiledGlob ! [GlobError]
+pub fn compile pattern =
+  let _ = checkNoNull pattern
+  if @str.len pattern == 0 then
+    raise (GlobError {
+      kind = EmptyPattern,
+      message = "glob pattern must not be empty"
+    })
+  else
+    let expanded = expandBraces pattern
+    let alts = compileExpandedLoop expanded 0 (@array.len expanded) (@mutableArray.new ())
+    CompiledGlob { raw = pattern, alternatives = alts }
+
+fn rangesMatch : Array CharRange -> Int -> Int -> Int -> Bool
+fn rangesMatch ranges ch i n =
+  if i >= n then false
+  else
+    let r = @array.get ranges i
+    if ch >= r.lo && ch <= r.hi then true
+    else rangesMatch ranges ch (i + 1) n
+
+fn classMatches : Bool -> Array CharRange -> Int -> Bool
+fn classMatches neg ranges ch =
+  if ch == 47 then false
+  else
+    let hit = rangesMatch ranges ch 0 (@array.len ranges)
+    if neg then not hit else hit
+
+fn makeBoolGrid : Int -> MutableArray Bool
+fn makeBoolGrid size =
+  let arr = @mutableArray.withCapacity size
+  let _ = fillFalse arr size
+  arr
+
+fn fillFalse : MutableArray Bool -> Int -> Unit
+fn fillFalse arr rem =
+  if rem <= 0 then ()
+  else (
+    let _ = @mutableArray.push arr false
+    fillFalse arr (rem - 1)
+  )
+
+fn globStarSlashMatch : MutableArray Bool -> Int -> String -> Int -> Int -> Int -> Bool
+fn globStarSlashMatch dp stride text pi ti tLen =
+  if @mutableArray.get dp ((pi + 1) * stride + ti) then true
+  else scanSlashMatch dp stride text pi ti tLen
+
+fn scanSlashMatch : MutableArray Bool -> Int -> String -> Int -> Int -> Int -> Bool
+fn scanSlashMatch dp stride text pi k tLen =
+  if k >= tLen then false
+  else if @str.byteAt text k == 47 && @mutableArray.get dp ((pi + 1) * stride + (k + 1)) then
+    true
+  else
+    scanSlashMatch dp stride text pi (k + 1) tLen
+
+fn fillDpText : MutableArray Bool -> Int -> Array GlobToken -> String -> Int -> Int -> Int -> Unit
+fn fillDpText dp stride toks text pi ti tLen =
+  if ti < 0 then ()
+  else
+    let tok = @array.get toks pi
+    let ok =
+      match tok with
+        | TokLit expected ->
+          ti < tLen && @str.byteAt text ti == expected && @mutableArray.get dp ((pi + 1) * stride + (ti + 1))
+        | TokAnyNonSlash ->
+          ti < tLen && @str.byteAt text ti != 47 && @mutableArray.get dp ((pi + 1) * stride + (ti + 1))
+        | TokClass neg ranges ->
+          ti < tLen && classMatches neg ranges (@str.byteAt text ti) && @mutableArray.get dp ((pi + 1) * stride + (ti + 1))
+        | TokStar ->
+          @mutableArray.get dp ((pi + 1) * stride + ti) ||
+            (ti < tLen && @str.byteAt text ti != 47 && @mutableArray.get dp (pi * stride + (ti + 1)))
+        | TokGlobStar ->
+          @mutableArray.get dp ((pi + 1) * stride + ti) ||
+            (ti < tLen && @mutableArray.get dp (pi * stride + (ti + 1)))
+        | TokGlobStarSlash ->
+          globStarSlashMatch dp stride text pi ti tLen
+    let _ = @mutableArray.set dp (pi * stride + ti) ok
+    fillDpText dp stride toks text pi (ti - 1) tLen
+
+fn fillDpPat : MutableArray Bool -> Int -> Array GlobToken -> String -> Int -> Int -> Unit
+fn fillDpPat dp stride toks text pi tLen =
+  if pi < 0 then ()
+  else (
+    let _ = fillDpText dp stride toks text pi tLen tLen
+    fillDpPat dp stride toks text (pi - 1) tLen
+  )
+
+fn matchTokens : Array GlobToken -> String -> Bool
+fn matchTokens toks text =
+  let pLen = @array.len toks
+  let tLen = @str.len text
+  let stride = tLen + 1
+  let dp = makeBoolGrid ((pLen + 1) * stride)
+  let _ = @mutableArray.set dp (pLen * stride + tLen) true
+  let _ = fillDpPat dp stride toks text (pLen - 1) tLen
+  @mutableArray.get dp 0
+
+fn matchesAnyAlt : Array (Array GlobToken) -> String -> Int -> Int -> Bool
+fn matchesAnyAlt alts text i n =
+  if i >= n then false
+  else if matchTokens (@array.get alts i) text then true
+  else matchesAnyAlt alts text (i + 1) n
+
+pub fn matches : CompiledGlob -> String -> Bool
+pub fn matches compiled text =
+  matchesAnyAlt compiled.alternatives text 0 (@array.len compiled.alternatives)
+
+pub fn matchPattern : String -> String -> Bool ! [GlobError]
+pub fn matchPattern pattern text =
+  let compiled = compile pattern
+  matches compiled text
+
+pub fn filterPaths : CompiledGlob -> Array String -> Array String
+pub fn filterPaths compiled paths =
+  @array.filter (\p -> matches compiled p) paths
+
+pub fn filterGlobStream : CompiledGlob -> @stream.Stream String e r -> @stream.Stream String e r
+pub fn filterGlobStream compiled s =
+  @stream.filter (\p -> matches compiled p) s
