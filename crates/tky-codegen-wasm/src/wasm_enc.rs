@@ -548,6 +548,7 @@ impl FuncBody {
     pub fn i32_rem_u(&mut self) { self.code.push(0x70); }
     pub fn i32_and(&mut self) { self.code.push(0x71); }
     pub fn i32_or(&mut self) { self.code.push(0x72); }
+    pub fn i32_xor(&mut self) { self.code.push(0x73); }
     pub fn i32_shl(&mut self) { self.code.push(0x74); }
     pub fn i32_shr_u(&mut self) { self.code.push(0x76); }
 

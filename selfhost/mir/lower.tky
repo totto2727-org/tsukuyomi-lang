@@ -1,0 +1,1299 @@
+-- MIR Lowering (Perceus RC + Evidence Passing + Safepoints + DCE) for Tsukuyomi self-hosted compiler
+
+type MirType =
+  | MtUnknown
+  | MtNamed Int String
+  | MtList MirType
+  | MtVec MirType
+  | MtMap MirType
+  | MtTuple (List MirType)
+
+record LowerCtx {
+  ws : @typ.CheckedWorkspace,
+  closures : Vec MirClosureFn,
+  nextClosureId : Ref,
+  nextEnvId : Ref
+}
+
+record FnState {
+  ctx : LowerCtx,
+  pkgId : Int,
+  isClosure : Bool,
+  nextLocal : Ref,
+  stmts : Vec MirStmt,
+  vars : Map MirPlace,
+  varTys : Map MirType
+}
+
+fn clonePlaceMap : Map MirPlace -> Map MirPlace
+fn clonePlaceMap m =
+  let out = @map.new ()
+  let ks = @map.keys m
+  let _ = copyPlaceKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyPlaceKeys : Map MirPlace -> List String -> Int -> Int -> Map MirPlace -> Unit
+fn copyPlaceKeys src ks i n dst =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let _ = @map.set dst k (@map.getOr src k (PLocal 0))
+    copyPlaceKeys src ks (i + 1) n dst
+
+fn cloneTypeMap : Map MirType -> Map MirType
+fn cloneTypeMap m =
+  let out = @map.new ()
+  let ks = @map.keys m
+  let _ = copyTypeKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyTypeKeys : Map MirType -> List String -> Int -> Int -> Map MirType -> Unit
+fn copyTypeKeys src ks i n dst =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let _ = @map.set dst k (@map.getOr src k MtUnknown)
+    copyTypeKeys src ks (i + 1) n dst
+
+fn fnSymbol : Int -> String -> String
+fn fnSymbol pid name =
+  "tky_fn_p" ++ @int.toString pid ++ "_" ++ @pkg.sanitizeIdent name
+
+fn layerSymbol : Int -> String -> String
+fn layerSymbol pid name =
+  "tky_layer_p" ++ @int.toString pid ++ "_" ++ @pkg.sanitizeIdent name
+
+fn allocLocal : FnState -> Int
+fn allocLocal st =
+  let id = @ref.get st.nextLocal
+  let _ = @ref.set st.nextLocal (id + 1)
+  id
+
+fn emit : FnState -> MirStmt -> Unit
+fn emit st stmt = @vec.push st.stmts stmt
+
+fn resolvePkg : LowerCtx -> Int -> String -> Int
+fn resolvePkg ctx curPkg alias =
+  if @str.len alias == 0 then
+    curPkg
+  else
+    let pkg = @list.get ctx.ws.packages curPkg
+    @map.getOr pkg.imports alias (-1)
+
+fn isBuiltinAlias : String -> Bool
+fn isBuiltinAlias a =
+  a == "io" || a == "clock" || a == "fiber" || a == "scope" || a == "slab"
+    || a == "int" || a == "str" || a == "buf" || a == "vec" || a == "map"
+    || a == "fs" || a == "env" || a == "proc" || a == "list" || a == "test"
+    || a == "rt" || a == "ref"
+
+fn resolveTypeExpr : LowerCtx -> Int -> @syn.TypeExpr -> MirType
+fn resolveTypeExpr ctx pid te =
+  match te with
+    | @syn.TyNamed q ->
+      let tpid = resolvePkg ctx pid q.alias
+      if tpid >= 0 then MtNamed tpid q.name else MtUnknown
+    | @syn.TyApp q args ->
+      if @str.len q.alias == 0 && @list.len args == 1 then
+        let inner = resolveTypeExpr ctx pid (@list.get args 0)
+        if q.name == "List" then MtList inner
+        else if q.name == "Vec" then MtVec inner
+        else if q.name == "Map" then MtMap inner
+        else MtUnknown
+      else
+        MtUnknown
+    | @syn.TyTuple elems ->
+      MtTuple (resolveTypeList ctx pid elems 0 (@list.len elems) (@vec.new ()))
+    | _ -> MtUnknown
+
+fn resolveTypeList : LowerCtx -> Int -> List @syn.TypeExpr -> Int -> Int -> Vec MirType -> List MirType
+fn resolveTypeList ctx pid xs i n acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let _ = @vec.push acc (resolveTypeExpr ctx pid (@list.get xs i))
+    resolveTypeList ctx pid xs (i + 1) n acc
+
+fn inferExprType : FnState -> @syn.Expr -> MirType
+fn inferExprType st expr =
+  match expr with
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 && @map.has st.varTys q.name then
+        @map.getOr st.varTys q.name MtUnknown
+      else
+        MtUnknown
+    | @syn.ERecordLit q _ _ ->
+      let pid = resolvePkg st.ctx st.pkgId q.alias
+      if pid >= 0 then MtNamed pid q.name else MtUnknown
+    | @syn.ETuple elems _ ->
+      MtTuple (inferExprTypeList st elems 0 (@list.len elems) (@vec.new ()))
+    | @syn.EField target fname _ ->
+      match inferExprType st target with
+        | MtNamed rpid rname ->
+          let pkg = @list.get st.ctx.ws.packages rpid
+          if @map.has pkg.records rname then
+            let dummy = @typ.RecordInfo { name = "", vis = @syn.VisPrivate, fieldNames = [], fieldTypes = [], fieldIndex = @map.new () }
+            let rec = @map.getOr pkg.records rname dummy
+            let idx = @map.getOr rec.fieldIndex fname (-1)
+            if idx >= 0 && idx < @list.len rec.fieldTypes then
+              resolveTypeExpr st.ctx rpid (@list.get rec.fieldTypes idx)
+            else
+              MtUnknown
+          else
+            MtUnknown
+        | _ -> MtUnknown
+    | @syn.EApp callee args _ ->
+      match callee with
+        | @syn.EVar q ->
+          if @str.len q.alias > 0 then
+            if (q.alias == "list" || q.alias == "vec") && q.name == "get" && @list.len args >= 1 then
+              match inferExprType st (@list.get args 0) with
+                | MtList inner -> inner
+                | MtVec inner -> inner
+                | _ -> MtUnknown
+            else
+              if q.alias == "map" && q.name == "getOr" && @list.len args >= 3 then
+                let fromDef = inferExprType st (@list.get args 2)
+                match fromDef with
+                  | MtUnknown ->
+                    match inferExprType st (@list.get args 0) with
+                      | MtMap inner -> inner
+                      | _ -> MtUnknown
+                  | _ -> fromDef
+              else
+                if q.alias == "vec" && q.name == "toList" && @list.len args >= 1 then
+                  match inferExprType st (@list.get args 0) with
+                    | MtVec inner -> MtList inner
+                    | _ -> MtUnknown
+                else
+                  let pid = resolvePkg st.ctx st.pkgId q.alias
+                  if pid >= 0 then inferFnRetType st.ctx pid q.name else MtUnknown
+          else
+            inferFnRetType st.ctx st.pkgId q.name
+        | _ -> MtUnknown
+    | @syn.EIf _ t e _ ->
+      let tt = inferExprType st t
+      match tt with
+        | MtUnknown -> inferExprType st e
+        | _ -> tt
+    | @syn.EBlock stmts _ ->
+      let n = @list.len stmts
+      if n == 0 then MtUnknown
+      else
+        match @list.get stmts (n - 1) with
+          | @syn.StmtExpr e -> inferExprType st e
+          | _ -> MtUnknown
+    | @syn.EMatch _ arms _ ->
+      if @list.len arms > 0 then inferExprType st (@list.get arms 0).body else MtUnknown
+    | @syn.ECatch inner _ _ -> inferExprType st inner
+    | @syn.EProvide _ body _ -> inferExprType st body
+    | _ -> MtUnknown
+
+fn inferExprTypeList : FnState -> List @syn.Expr -> Int -> Int -> Vec MirType -> List MirType
+fn inferExprTypeList st xs i n acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let _ = @vec.push acc (inferExprType st (@list.get xs i))
+    inferExprTypeList st xs (i + 1) n acc
+
+fn inferFnRetType : LowerCtx -> Int -> String -> MirType
+fn inferFnRetType ctx pid name =
+  let pkg = @list.get ctx.ws.packages pid
+  if @map.has pkg.fns name then
+    let dummy = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], body = @syn.EUnit (@syn.Span { line = 0, col = 0 }), hasSig = false, sig = @syn.TyUnit }
+    let finfo = @map.getOr pkg.fns name dummy
+    if finfo.hasSig then
+      match finfo.sig with
+        | @syn.TyFn _ ret _ _ -> resolveTypeExpr ctx pid ret
+        | _ -> MtUnknown
+    else
+      MtUnknown
+  else
+    MtUnknown
+
+-- ---- Free Variable Collection for Lambdas ----
+
+fn collectFreeExpr : @syn.Expr -> Map Int -> Map MirPlace -> Map Int -> Vec String -> Unit
+fn collectFreeExpr expr bound outer seen out =
+  match expr with
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 then
+        if not (@map.has bound q.name) && @map.has outer q.name && not (@map.has seen q.name) then
+          let _ = @map.set seen q.name 1
+          @vec.push out q.name
+        else
+          ()
+      else
+        ()
+    | @syn.ETuple xs _ -> collectFreeList xs 0 (@list.len xs) bound outer seen out
+    | @syn.EList xs _ -> collectFreeList xs 0 (@list.len xs) bound outer seen out
+    | @syn.ERecordLit _ fields _ -> collectFreeFields fields 0 (@list.len fields) bound outer seen out
+    | @syn.EField t _ _ -> collectFreeExpr t bound outer seen out
+    | @syn.EApp callee args _ ->
+      let _ = collectFreeExpr callee bound outer seen out
+      collectFreeList args 0 (@list.len args) bound outer seen out
+    | @syn.EUnary _ op _ -> collectFreeExpr op bound outer seen out
+    | @syn.EBinary _ l r _ ->
+      let _ = collectFreeExpr l bound outer seen out
+      collectFreeExpr r bound outer seen out
+    | @syn.EIf c t e _ ->
+      let _ = collectFreeExpr c bound outer seen out
+      let _ = collectFreeExpr t bound outer seen out
+      collectFreeExpr e bound outer seen out
+    | @syn.EMatch s arms _ ->
+      let _ = collectFreeExpr s bound outer seen out
+      collectFreeArms arms 0 (@list.len arms) bound outer seen out
+    | @syn.EBlock stmts _ ->
+      let b2 = cloneIntMap bound
+      collectFreeStmts stmts 0 (@list.len stmts) b2 outer seen out
+    | @syn.ELam params body _ ->
+      let b2 = cloneIntMap bound
+      let _ = addBoundNames params 0 (@list.len params) b2
+      collectFreeExpr body b2 outer seen out
+    | @syn.ERaise e _ -> collectFreeExpr e bound outer seen out
+    | @syn.ECatch e arms _ ->
+      let _ = collectFreeExpr e bound outer seen out
+      collectFreeArms arms 0 (@list.len arms) bound outer seen out
+    | @syn.EProvide lay body _ ->
+      let _ = collectFreeExpr lay bound outer seen out
+      collectFreeExpr body bound outer seen out
+    | @syn.EProvideMerge a b _ ->
+      let _ = collectFreeExpr a bound outer seen out
+      collectFreeExpr b bound outer seen out
+    | _ -> ()
+
+fn cloneIntMap : Map Int -> Map Int
+fn cloneIntMap m =
+  let out = @map.new ()
+  let ks = @map.keys m
+  let _ = copyIntKeys m ks 0 (@list.len ks) out
+  out
+
+fn copyIntKeys : Map Int -> List String -> Int -> Int -> Map Int -> Unit
+fn copyIntKeys src ks i n dst =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let _ = @map.set dst k (@map.getOr src k 0)
+    copyIntKeys src ks (i + 1) n dst
+
+fn addBoundNames : List String -> Int -> Int -> Map Int -> Unit
+fn addBoundNames xs i n b =
+  if i >= n then
+    ()
+  else
+    let _ = @map.set b (@list.get xs i) 1
+    addBoundNames xs (i + 1) n b
+
+fn addBoundPat : @syn.Pattern -> Map Int -> Unit
+fn addBoundPat pat b =
+  match pat with
+    | @syn.PatVar name _ -> @map.set b name 1
+    | @syn.PatTuple pats _ -> addBoundPats pats 0 (@list.len pats) b
+    | @syn.PatCtor _ args _ -> addBoundPats args 0 (@list.len args) b
+    | @syn.PatRecord _ fps _ -> addBoundFieldPats fps 0 (@list.len fps) b
+    | _ -> ()
+
+fn addBoundPats : List @syn.Pattern -> Int -> Int -> Map Int -> Unit
+fn addBoundPats pats i n b =
+  if i >= n then
+    ()
+  else
+    let _ = addBoundPat (@list.get pats i) b
+    addBoundPats pats (i + 1) n b
+
+fn addBoundFieldPats : List @syn.FieldPat -> Int -> Int -> Map Int -> Unit
+fn addBoundFieldPats fps i n b =
+  if i >= n then
+    ()
+  else
+    let fp = @list.get fps i
+    let _ = if fp.hasSub then addBoundPat fp.sub b else @map.set b fp.name 1
+    addBoundFieldPats fps (i + 1) n b
+
+fn collectFreeList : List @syn.Expr -> Int -> Int -> Map Int -> Map MirPlace -> Map Int -> Vec String -> Unit
+fn collectFreeList xs i n bound outer seen out =
+  if i >= n then
+    ()
+  else
+    let _ = collectFreeExpr (@list.get xs i) bound outer seen out
+    collectFreeList xs (i + 1) n bound outer seen out
+
+fn collectFreeFields : List @syn.FieldInit -> Int -> Int -> Map Int -> Map MirPlace -> Map Int -> Vec String -> Unit
+fn collectFreeFields fs i n bound outer seen out =
+  if i >= n then
+    ()
+  else
+    let _ = collectFreeExpr (@list.get fs i).value bound outer seen out
+    collectFreeFields fs (i + 1) n bound outer seen out
+
+fn collectFreeStmts : List @syn.Stmt -> Int -> Int -> Map Int -> Map MirPlace -> Map Int -> Vec String -> Unit
+fn collectFreeStmts stmts i n bound outer seen out =
+  if i >= n then
+    ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | @syn.StmtLet pat rhs ->
+          let _ = collectFreeExpr rhs bound outer seen out
+          addBoundPat pat bound
+        | @syn.StmtExpr e -> collectFreeExpr e bound outer seen out
+    collectFreeStmts stmts (i + 1) n bound outer seen out
+
+fn collectFreeArms : List @syn.MatchArm -> Int -> Int -> Map Int -> Map MirPlace -> Map Int -> Vec String -> Unit
+fn collectFreeArms arms i n bound outer seen out =
+  if i >= n then
+    ()
+  else
+    let arm = @list.get arms i
+    let b2 = cloneIntMap bound
+    let _ = addBoundPat arm.pat b2
+    let _ = collectFreeExpr arm.body b2 outer seen out
+    collectFreeArms arms (i + 1) n bound outer seen out
+
+-- ---- Expression Lowering ----
+
+fn lowerExprList : FnState -> List @syn.Expr -> Int -> Int -> String -> Vec Int -> List Int ! [IoError]
+fn lowerExprList st xs i n envVar acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let l = lowerExpr st (@list.get xs i) envVar
+    let _ = @vec.push acc l
+    lowerExprList st xs (i + 1) n envVar acc
+
+fn bindLetPattern : FnState -> @syn.Pattern -> Int -> MirType -> Unit ! [IoError]
+fn bindLetPattern st pat valLocal valTy =
+  match pat with
+    | @syn.PatWild _ -> ()
+    | @syn.PatUnit _ -> ()
+    | @syn.PatVar name _ ->
+      let _ = @map.set st.vars name (PLocal valLocal)
+      @map.set st.varTys name valTy
+    | @syn.PatTuple pats _ ->
+      bindLetTuplePats st pats 0 (@list.len pats) valLocal valTy
+    | @syn.PatRecord q fps _ ->
+      let pid = resolvePkg st.ctx st.pkgId q.alias
+      let pkg = @list.get st.ctx.ws.packages pid
+      let dummy = @typ.RecordInfo { name = "", vis = @syn.VisPrivate, fieldNames = [], fieldTypes = [], fieldIndex = @map.new () }
+      let rec = @map.getOr pkg.records q.name dummy
+      bindLetFieldPats st fps 0 (@list.len fps) valLocal pid rec
+    | _ -> ()
+
+fn bindLetTuplePats : FnState -> List @syn.Pattern -> Int -> Int -> Int -> MirType -> Unit ! [IoError]
+fn bindLetTuplePats st pats i n valLocal valTy =
+  if i >= n then
+    ()
+  else
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal i)
+    let elemTy =
+      match valTy with
+        | MtTuple ts -> if i < @list.len ts then @list.get ts i else MtUnknown
+        | _ -> MtUnknown
+    let _ = bindLetPattern st (@list.get pats i) fl elemTy
+    bindLetTuplePats st pats (i + 1) n valLocal valTy
+
+fn bindLetFieldPats : FnState -> List @syn.FieldPat -> Int -> Int -> Int -> Int -> @typ.RecordInfo -> Unit ! [IoError]
+fn bindLetFieldPats st fps i n valLocal rpid rec =
+  if i >= n then
+    ()
+  else
+    let fp = @list.get fps i
+    let fidx = @map.getOr rec.fieldIndex fp.name 0
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl valLocal fidx)
+    let fty =
+      if fidx < @list.len rec.fieldTypes then resolveTypeExpr st.ctx rpid (@list.get rec.fieldTypes fidx)
+      else MtUnknown
+    let _ =
+      if fp.hasSub then bindLetPattern st fp.sub fl fty
+      else
+        let _ = @map.set st.vars fp.name (PLocal fl)
+        @map.set st.varTys fp.name fty
+    bindLetFieldPats st fps (i + 1) n valLocal rpid rec
+
+fn lowerStmts : FnState -> List @syn.Stmt -> Int -> Int -> String -> Int -> Int ! [IoError]
+fn lowerStmts st stmts i n envVar lastVal =
+  if i >= n then
+    lastVal
+  else
+    match @list.get stmts i with
+      | @syn.StmtLet pat rhs ->
+        let rhsTy = inferExprType st rhs
+        let r = lowerExpr st rhs envVar
+        let _ = bindLetPattern st pat r rhsTy
+        lowerStmts st stmts (i + 1) n envVar r
+      | @syn.StmtExpr e ->
+        let r = lowerExpr st e envVar
+        lowerStmts st stmts (i + 1) n envVar r
+
+fn findFieldInit : List @syn.FieldInit -> Int -> Int -> String -> @syn.Expr ! [IoError]
+fn findFieldInit fs i n target =
+  if i >= n then
+    raise (IoError { message = "missing record/error field: " ++ target })
+  else
+    let f = @list.get fs i
+    if f.name == target then f.value
+    else findFieldInit fs (i + 1) n target
+
+fn lowerOrderedFields : FnState -> List String -> Int -> Int -> List @syn.FieldInit -> String -> Vec Int -> List Int ! [IoError]
+fn lowerOrderedFields st names i n inits envVar acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let fexpr = findFieldInit inits 0 (@list.len inits) (@list.get names i)
+    let l = lowerExpr st fexpr envVar
+    let _ = @vec.push acc l
+    lowerOrderedFields st names (i + 1) n inits envVar acc
+
+fn makeFnWrapperClosure : FnState -> String -> Int -> Int
+fn makeFnWrapperClosure st sym arity =
+  let cid = @ref.inc st.ctx.nextClosureId
+  let csym = "tky_lam_" ++ @int.toString cid
+  let nextL = @ref.new 0
+  let cstmts = @vec.new ()
+  let _ = @vec.push cstmts MSafepoint
+  let argLocals = @vec.new ()
+  let _ = copyWrapperParams 0 arity nextL cstmts argLocals
+  let dst = @ref.get nextL
+  let _ = @ref.set nextL (dst + 1)
+  let _ = @vec.push cstmts (MCallDirect dst sym (@vec.toList argLocals) "")
+  let _ = @vec.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = 0,
+    paramCount = arity,
+    localsCount = @ref.get nextL,
+    body = @vec.toList cstmts,
+    retLocal = dst
+  })
+  let out = allocLocal st
+  let _ = emit st (MMakeClosure out csym [])
+  out
+
+fn copyWrapperParams : Int -> Int -> Ref -> Vec MirStmt -> Vec Int -> Unit
+fn copyWrapperParams i n nextL stmts args =
+  if i >= n then
+    ()
+  else
+    let l = @ref.get nextL
+    let _ = @ref.set nextL (l + 1)
+    let _ = @vec.push stmts (MAssignCopy l (PParam i))
+    let _ = @vec.push args l
+    copyWrapperParams (i + 1) n nextL stmts args
+
+fn lowerExpr : FnState -> @syn.Expr -> String -> Int ! [IoError]
+fn lowerExpr st expr envVar =
+  match expr with
+    | @syn.EInt v _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstInt d v)
+      d
+    | @syn.EBool b _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstBool d b)
+      d
+    | @syn.EStr s _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstStr d s)
+      d
+    | @syn.EUnit _ ->
+      let d = allocLocal st
+      let _ = emit st (MConstUnit d)
+      d
+    | @syn.EVar q -> lowerVar st q envVar
+    | @syn.ECapOp q op _ ->
+      let pid = resolvePkg st.ctx st.pkgId q.alias
+      let pkg = @list.get st.ctx.ws.packages pid
+      let dummyCap = @typ.CapInfo { name = "", vis = @syn.VisPrivate, capSlot = 0, opNames = [], opIndex = @map.new () }
+      let cap = @map.getOr pkg.caps q.name dummyCap
+      let opIdx = @map.getOr cap.opIndex op 0
+      let d = allocLocal st
+      let _ = emit st (MCapGetOp d cap.capSlot opIdx envVar)
+      d
+    | @syn.ETuple elems _ ->
+      let ls = lowerExprList st elems 0 (@list.len elems) envVar (@vec.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeBox d 4 0 ls)
+      d
+    | @syn.EList elems _ ->
+      let ls = lowerExprList st elems 0 (@list.len elems) envVar (@vec.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeList d ls)
+      d
+    | @syn.ERecordLit q fields _ -> lowerRecordOrErrorLit st q fields envVar
+    | @syn.EField target fname _ -> lowerFieldAccess st target fname envVar
+    | @syn.EApp callee args _ -> lowerApp st callee args envVar
+    | @syn.EUnary op inner _ ->
+      let v = lowerExpr st inner envVar
+      let d = allocLocal st
+      let _ = emit st (MUnary d op v)
+      d
+    | @syn.EBinary op lhs rhs _ ->
+      let l = lowerExpr st lhs envVar
+      let r = lowerExpr st rhs envVar
+      let d = allocLocal st
+      let _ = emit st (MBinary d op l r)
+      d
+    | @syn.EIf cond thenE elseE _ ->
+      let c = lowerExpr st cond envVar
+      let savedVars = clonePlaceMap st.vars
+      let savedTys = cloneTypeMap st.varTys
+      let thenSub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = @vec.new (), vars = clonePlaceMap savedVars, varTys = cloneTypeMap savedTys }
+      let tv = lowerExpr thenSub thenE envVar
+      let elseSub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = @vec.new (), vars = clonePlaceMap savedVars, varTys = cloneTypeMap savedTys }
+      let ev = lowerExpr elseSub elseE envVar
+      let d = allocLocal st
+      let _ = emit st (MIf c (@vec.toList thenSub.stmts) (@vec.toList elseSub.stmts) d tv ev)
+      d
+    | @syn.EBlock stmts _ ->
+      let sub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = st.stmts, vars = clonePlaceMap st.vars, varTys = cloneTypeMap st.varTys }
+      let unitL = allocLocal st
+      let _ = emit st (MConstUnit unitL)
+      lowerStmts sub stmts 0 (@list.len stmts) envVar unitL
+    | @syn.ELam params body _ -> lowerLambda st params body
+    | @syn.ERaise inner _ ->
+      let ev = lowerExpr st inner envVar
+      let _ = emit st (MRaise ev)
+      let d = allocLocal st
+      let _ = emit st (MConstUnit d)
+      d
+    | @syn.ECatch inner arms _ -> lowerCatch st inner arms envVar
+    | @syn.EMatch scrut arms _ -> lowerMatch st scrut arms envVar
+    | @syn.EProvide layExpr bodyExpr _ ->
+      let layLocal = lowerExpr st layExpr envVar
+      let eid = @ref.inc st.ctx.nextEnvId
+      let newEnv = "env_" ++ @int.toString eid
+      let sub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = @vec.new (), vars = clonePlaceMap st.vars, varTys = cloneTypeMap st.varTys }
+      let res = lowerExpr sub bodyExpr newEnv
+      let _ = emit st (MWithLayerEnv newEnv envVar layLocal (@vec.toList sub.stmts))
+      res
+    | @syn.EProvideMerge baseExpr otherExpr _ ->
+      let b = lowerExpr st baseExpr envVar
+      let o = lowerExpr st otherExpr envVar
+      let d = allocLocal st
+      let _ = emit st (MLayerMerge d b o)
+      d
+
+fn lowerVar : FnState -> @syn.QName -> String -> Int ! [IoError]
+fn lowerVar st q envVar =
+  if @str.len q.alias == 0 && @map.has st.vars q.name then
+    let place = @map.getOr st.vars q.name (PLocal 0)
+    let d = allocLocal st
+    let _ = emit st (MAssignCopy d place)
+    d
+  else
+    let pid = resolvePkg st.ctx st.pkgId q.alias
+    if pid < 0 then
+      raise (IoError { message = "unresolved identifier: " ++ q.name })
+    else
+      let pkg = @list.get st.ctx.ws.packages pid
+      if @map.has pkg.layers q.name then
+        let d = allocLocal st
+        let _ = emit st (MCallDirect d (layerSymbol pid q.name) [] envVar)
+        d
+      else
+        if @map.has pkg.ctors q.name then
+          let dummy = @typ.CtorInfo { adtName = "", vis = @syn.VisPrivate, tag = 0, arity = 0, fieldTypes = [] }
+          let cinfo = @map.getOr pkg.ctors q.name dummy
+          let d = allocLocal st
+          let _ = emit st (MMakeBox d 3 cinfo.tag [])
+          d
+        else
+          if @map.has pkg.errors q.name then
+            let dummy = @typ.ErrorInfo { name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldIndex = @map.new () }
+            let einfo = @map.getOr pkg.errors q.name dummy
+            let d = allocLocal st
+            let _ = emit st (MMakeBox d 8 einfo.tag [])
+            d
+          else
+            if @map.has pkg.fns q.name then
+              let dummy = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], body = @syn.EUnit (@syn.Span { line = 0, col = 0 }), hasSig = false, sig = @syn.TyUnit }
+              let finfo = @map.getOr pkg.fns q.name dummy
+              makeFnWrapperClosure st (fnSymbol pid q.name) (@list.len finfo.params)
+            else
+              raise (IoError { message = "undefined identifier: " ++ q.name })
+
+fn lowerRecordOrErrorLit : FnState -> @syn.QName -> List @syn.FieldInit -> String -> Int ! [IoError]
+fn lowerRecordOrErrorLit st q fields envVar =
+  if @str.len q.alias == 0 && (q.name == "IoError" || q.name == "RefinementError") then
+    let tag = if q.name == "IoError" then 900002 else 900001
+    let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
+    let ml = lowerExpr st msgExpr envVar
+    let d = allocLocal st
+    let _ = emit st (MMakeBox d 8 tag [ml])
+    d
+  else
+    let pid = resolvePkg st.ctx st.pkgId q.alias
+    let pkg = @list.get st.ctx.ws.packages pid
+    if @map.has pkg.records q.name then
+      let dummy = @typ.RecordInfo { name = "", vis = @syn.VisPrivate, fieldNames = [], fieldTypes = [], fieldIndex = @map.new () }
+      let rec = @map.getOr pkg.records q.name dummy
+      let fls = lowerOrderedFields st rec.fieldNames 0 (@list.len rec.fieldNames) fields envVar (@vec.new ())
+      let d = allocLocal st
+      let _ = emit st (MMakeBox d 2 0 fls)
+      d
+    else
+      if @map.has pkg.errors q.name then
+        let dummy = @typ.ErrorInfo { name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldIndex = @map.new () }
+        let err = @map.getOr pkg.errors q.name dummy
+        let fls = lowerOrderedFields st err.fieldNames 0 (@list.len err.fieldNames) fields envVar (@vec.new ())
+        let d = allocLocal st
+        let _ = emit st (MMakeBox d 8 err.tag fls)
+        d
+      else
+        raise (IoError { message = "unknown record/error: " ++ q.name })
+
+fn findFieldIndexFallback : List @typ.CheckedPkg -> Int -> Int -> String -> Int
+fn findFieldIndexFallback pkgs i n fname =
+  if i >= n then
+    0
+  else
+    let pkg = @list.get pkgs i
+    let rkeys = @map.keys pkg.records
+    let found = findFieldInRecords pkg.records rkeys 0 (@list.len rkeys) fname
+    if found >= 0 then found else findFieldIndexFallback pkgs (i + 1) n fname
+
+fn findFieldInRecords : Map @typ.RecordInfo -> List String -> Int -> Int -> String -> Int
+fn findFieldInRecords recs keys i n fname =
+  if i >= n then
+    -1
+  else
+    let dummy = @typ.RecordInfo { name = "", vis = @syn.VisPrivate, fieldNames = [], fieldTypes = [], fieldIndex = @map.new () }
+    let r = @map.getOr recs (@list.get keys i) dummy
+    if @map.has r.fieldIndex fname then @map.getOr r.fieldIndex fname 0
+    else findFieldInRecords recs keys (i + 1) n fname
+
+fn lowerFieldAccess : FnState -> @syn.Expr -> String -> String -> Int ! [IoError]
+fn lowerFieldAccess st target fname envVar =
+  let ty = inferExprType st target
+  let tl = lowerExpr st target envVar
+  let idx =
+    match ty with
+      | MtNamed rpid rname ->
+        let pkg = @list.get st.ctx.ws.packages rpid
+        let dummy = @typ.RecordInfo { name = "", vis = @syn.VisPrivate, fieldNames = [], fieldTypes = [], fieldIndex = @map.new () }
+        let rec = @map.getOr pkg.records rname dummy
+        if @map.has rec.fieldIndex fname then
+          @map.getOr rec.fieldIndex fname 0
+        else
+          findFieldIndexFallback st.ctx.ws.packages 0 (@list.len st.ctx.ws.packages) fname
+      | _ -> findFieldIndexFallback st.ctx.ws.packages 0 (@list.len st.ctx.ws.packages) fname
+  let d = allocLocal st
+  let _ = emit st (MBoxGet d tl idx)
+  d
+
+fn lowerApp : FnState -> @syn.Expr -> List @syn.Expr -> String -> Int ! [IoError]
+fn lowerApp st callee args envVar =
+  match callee with
+    | @syn.EVar q ->
+      if @str.len q.alias > 0 && isBuiltinAlias q.alias then
+        let argLocals = lowerExprList st args 0 (@list.len args) envVar (@vec.new ())
+        let d = allocLocal st
+        let _ = emit st (MCallBuiltin d (q.alias ++ "." ++ q.name) argLocals envVar)
+        d
+      else
+        if @str.len q.alias == 0 && @map.has st.vars q.name then
+          let cl = lowerVar st q envVar
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@vec.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallClosure d cl argLocals envVar)
+          d
+        else
+          let pid = resolvePkg st.ctx st.pkgId q.alias
+          let pkg = @list.get st.ctx.ws.packages pid
+          if @map.has pkg.ctors q.name then
+            let dummy = @typ.CtorInfo { adtName = "", vis = @syn.VisPrivate, tag = 0, arity = 0, fieldTypes = [] }
+            let cinfo = @map.getOr pkg.ctors q.name dummy
+            let argLocals = lowerExprList st args 0 (@list.len args) envVar (@vec.new ())
+            let d = allocLocal st
+            let _ = emit st (MMakeBox d 3 cinfo.tag argLocals)
+            d
+          else
+            if @map.has pkg.fns q.name then
+              let argLocals = lowerExprList st args 0 (@list.len args) envVar (@vec.new ())
+              let d = allocLocal st
+              let _ = emit st (MCallDirect d (fnSymbol pid q.name) argLocals envVar)
+              d
+            else
+              let cl = lowerExpr st callee envVar
+              let argLocals = lowerExprList st args 0 (@list.len args) envVar (@vec.new ())
+              let d = allocLocal st
+              let _ = emit st (MCallClosure d cl argLocals envVar)
+              d
+    | _ ->
+      let cl = lowerExpr st callee envVar
+      let argLocals = lowerExprList st args 0 (@list.len args) envVar (@vec.new ())
+      let d = allocLocal st
+      let _ = emit st (MCallClosure d cl argLocals envVar)
+      d
+
+fn lowerLambda : FnState -> List String -> @syn.Expr -> Int ! [IoError]
+fn lowerLambda st params body =
+  let bound = @map.new ()
+  let _ = addBoundNames params 0 (@list.len params) bound
+  let seen = @map.new ()
+  let freeVec = @vec.new ()
+  let _ = collectFreeExpr body bound st.vars seen freeVec
+  let freeNames = @vec.toList freeVec
+  let capLocals = @vec.new ()
+  let clVars = @map.new ()
+  let clTys = @map.new ()
+  let _ = buildCaptures st freeNames 0 (@list.len freeNames) capLocals clVars clTys
+  let _ = bindLamParams params 0 (@list.len params) clVars
+  let cid = @ref.inc st.ctx.nextClosureId
+  let csym = "tky_lam_" ++ @int.toString cid
+  let cSt = FnState {
+    ctx = st.ctx,
+    pkgId = st.pkgId,
+    isClosure = true,
+    nextLocal = @ref.new 0,
+    stmts = @vec.new (),
+    vars = clVars,
+    varTys = clTys
+  }
+  let _ = emit cSt MSafepoint
+  let ret = lowerExpr cSt body ""
+  let _ = @vec.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = @list.len freeNames,
+    paramCount = @list.len params,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @vec.toList cSt.stmts,
+    retLocal = ret
+  })
+  let d = allocLocal st
+  let _ = emit st (MMakeClosure d csym (@vec.toList capLocals))
+  d
+
+fn buildCaptures : FnState -> List String -> Int -> Int -> Vec Int -> Map MirPlace -> Map MirType -> Unit
+fn buildCaptures st names i n capLocals clVars clTys =
+  if i >= n then
+    ()
+  else
+    let name = @list.get names i
+    let place = @map.getOr st.vars name (PLocal 0)
+    let l = allocLocal st
+    let _ = emit st (MAssignCopy l place)
+    let _ = @vec.push capLocals l
+    let _ = @map.set clVars name (PCapture i)
+    let _ = @map.set clTys name (@map.getOr st.varTys name MtUnknown)
+    buildCaptures st names (i + 1) n capLocals clVars clTys
+
+fn bindLamParams : List String -> Int -> Int -> Map MirPlace -> Unit
+fn bindLamParams params i n clVars =
+  if i >= n then
+    ()
+  else
+    let name = @list.get params i
+    let _ = if name != "_" then @map.set clVars name (PParam i) else ()
+    bindLamParams params (i + 1) n clVars
+
+fn lowerCatch : FnState -> @syn.Expr -> List @syn.MatchArm -> String -> Int ! [IoError]
+fn lowerCatch st inner arms envVar =
+  let trySub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = @vec.new (), vars = clonePlaceMap st.vars, varTys = cloneTypeMap st.varTys }
+  let tryVal = lowerExpr trySub inner envVar
+  let errLocal = allocLocal st
+  let mirArms = lowerCatchArms st arms 0 (@list.len arms) envVar (@vec.new ())
+  let d = allocLocal st
+  let _ = emit st (MCatch (@vec.toList trySub.stmts) tryVal errLocal mirArms d)
+  d
+
+fn lowerCatchArms : FnState -> List @syn.MatchArm -> Int -> Int -> String -> Vec MirCatchArm -> List MirCatchArm ! [IoError]
+fn lowerCatchArms st arms i n envVar acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let arm = @list.get arms i
+    let subVars = clonePlaceMap st.vars
+    let subTys = cloneTypeMap st.varTys
+    let fbinds = @vec.new ()
+    let (hasTag, etag, hasBind, ebind) =
+      match arm.pat with
+        | @syn.PatWild _ -> (false, 0, false, 0)
+        | @syn.PatVar v _ ->
+          let bl = allocLocal st
+          let _ = @map.set subVars v (PLocal bl)
+          (false, 0, true, bl)
+        | @syn.PatRecord q fps _ ->
+          if @str.len q.alias == 0 && (q.name == "IoError" || q.name == "RefinementError") then
+            let tag = if q.name == "IoError" then 900002 else 900001
+            let _ = bindCatchBuiltinFields st fps 0 (@list.len fps) subVars fbinds
+            (true, tag, false, 0)
+          else
+            let pid = resolvePkg st.ctx st.pkgId q.alias
+            let pkg = @list.get st.ctx.ws.packages pid
+            let dummy = @typ.ErrorInfo { name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldIndex = @map.new () }
+            let einfo = @map.getOr pkg.errors q.name dummy
+            let _ = bindCatchErrFields st fps 0 (@list.len fps) einfo subVars fbinds
+            (true, einfo.tag, false, 0)
+        | @syn.PatCtor q _ _ ->
+          if @str.len q.alias == 0 && (q.name == "IoError" || q.name == "RefinementError") then
+            let tag = if q.name == "IoError" then 900002 else 900001
+            (true, tag, false, 0)
+          else
+            let pid = resolvePkg st.ctx st.pkgId q.alias
+            let pkg = @list.get st.ctx.ws.packages pid
+            let dummy = @typ.ErrorInfo { name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldIndex = @map.new () }
+            let einfo = @map.getOr pkg.errors q.name dummy
+            (true, einfo.tag, false, 0)
+        | _ -> (false, 0, false, 0)
+    let armSub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = @vec.new (), vars = subVars, varTys = subTys }
+    let rval = lowerExpr armSub arm.body envVar
+    let _ = @vec.push acc (MirCatchArm {
+      hasTag = hasTag,
+      errorTag = etag,
+      hasErrBind = hasBind,
+      errBind = ebind,
+      fieldBinds = @vec.toList fbinds,
+      body = @vec.toList armSub.stmts,
+      resultVal = rval
+    })
+    lowerCatchArms st arms (i + 1) n envVar acc
+
+fn bindCatchBuiltinFields : FnState -> List @syn.FieldPat -> Int -> Int -> Map MirPlace -> Vec MirFieldBind -> Unit
+fn bindCatchBuiltinFields st fps i n subVars out =
+  if i >= n then
+    ()
+  else
+    let fp = @list.get fps i
+    let bl = allocLocal st
+    let _ = @vec.push out (MirFieldBind { fieldIdx = 0, local = bl })
+    let _ =
+      if fp.hasSub then
+        match fp.sub with
+          | @syn.PatVar v _ -> @map.set subVars v (PLocal bl)
+          | _ -> ()
+      else
+        @map.set subVars fp.name (PLocal bl)
+    bindCatchBuiltinFields st fps (i + 1) n subVars out
+
+fn bindCatchErrFields : FnState -> List @syn.FieldPat -> Int -> Int -> @typ.ErrorInfo -> Map MirPlace -> Vec MirFieldBind -> Unit
+fn bindCatchErrFields st fps i n einfo subVars out =
+  if i >= n then
+    ()
+  else
+    let fp = @list.get fps i
+    let fidx = @map.getOr einfo.fieldIndex fp.name 0
+    let bl = allocLocal st
+    let _ = @vec.push out (MirFieldBind { fieldIdx = fidx, local = bl })
+    let _ =
+      if fp.hasSub then
+        match fp.sub with
+          | @syn.PatVar v _ -> @map.set subVars v (PLocal bl)
+          | _ -> ()
+      else
+        @map.set subVars fp.name (PLocal bl)
+    bindCatchErrFields st fps (i + 1) n einfo subVars out
+
+fn lowerMatch : FnState -> @syn.Expr -> List @syn.MatchArm -> String -> Int ! [IoError]
+fn lowerMatch st scrut arms envVar =
+  let sl = lowerExpr st scrut envVar
+  let mirArms = lowerMatchArms st arms 0 (@list.len arms) envVar (@vec.new ())
+  let d = allocLocal st
+  let _ = emit st (MMatch sl mirArms d)
+  d
+
+fn appendInt : List Int -> Int -> List Int
+fn appendInt xs v =
+  let out = @vec.new ()
+  let _ = copyInts xs 0 (@list.len xs) out
+  let _ = @vec.push out v
+  @vec.toList out
+
+fn copyInts : List Int -> Int -> Int -> Vec Int -> Unit
+fn copyInts xs i n out =
+  if i >= n then
+    ()
+  else
+    let _ = @vec.push out (@list.get xs i)
+    copyInts xs (i + 1) n out
+
+fn bindSubPat : FnState -> @syn.Pattern -> List Int -> MirType -> Map MirPlace -> Map MirType -> Vec MirPatBind -> Unit
+fn bindSubPat st pat path ty subVars subTys binds =
+  match pat with
+    | @syn.PatWild _ -> ()
+    | @syn.PatUnit _ -> ()
+    | @syn.PatVar v _ ->
+      let bl = allocLocal st
+      let _ = @vec.push binds (MirPatBind { path = path, local = bl })
+      let _ = @map.set subVars v (PLocal bl)
+      @map.set subTys v ty
+    | @syn.PatTuple pats _ ->
+      bindSubTuplePats st pats 0 (@list.len pats) path ty subVars subTys binds
+    | @syn.PatCtor q args _ ->
+      let pid = resolvePkg st.ctx st.pkgId q.alias
+      let pkg = @list.get st.ctx.ws.packages pid
+      let dummy = @typ.CtorInfo { adtName = "", vis = @syn.VisPrivate, tag = 0, arity = 0, fieldTypes = [] }
+      let cinfo = @map.getOr pkg.ctors q.name dummy
+      bindSubCtorArgs st args 0 (@list.len args) path pid cinfo.fieldTypes subVars subTys binds
+    | _ -> ()
+
+fn bindSubTuplePats : FnState -> List @syn.Pattern -> Int -> Int -> List Int -> MirType -> Map MirPlace -> Map MirType -> Vec MirPatBind -> Unit
+fn bindSubTuplePats st pats i n path ty subVars subTys binds =
+  if i >= n then
+    ()
+  else
+    let elemTy =
+      match ty with
+        | MtTuple ts -> if i < @list.len ts then @list.get ts i else MtUnknown
+        | _ -> MtUnknown
+    let _ = bindSubPat st (@list.get pats i) (appendInt path i) elemTy subVars subTys binds
+    bindSubTuplePats st pats (i + 1) n path ty subVars subTys binds
+
+fn bindSubCtorArgs : FnState -> List @syn.Pattern -> Int -> Int -> List Int -> Int -> List @syn.TypeExpr -> Map MirPlace -> Map MirType -> Vec MirPatBind -> Unit
+fn bindSubCtorArgs st args i n path pid ftys subVars subTys binds =
+  if i >= n then
+    ()
+  else
+    let fty = if i < @list.len ftys then resolveTypeExpr st.ctx pid (@list.get ftys i) else MtUnknown
+    let _ = bindSubPat st (@list.get args i) (appendInt path i) fty subVars subTys binds
+    bindSubCtorArgs st args (i + 1) n path pid ftys subVars subTys binds
+
+fn lowerMatchArms : FnState -> List @syn.MatchArm -> Int -> Int -> String -> Vec MirMatchArm -> List MirMatchArm ! [IoError]
+fn lowerMatchArms st arms i n envVar acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let arm = @list.get arms i
+    let subVars = clonePlaceMap st.vars
+    let subTys = cloneTypeMap st.varTys
+    let binds = @vec.new ()
+    let cond =
+      match arm.pat with
+        | @syn.PatWild _ -> CondAlways
+        | @syn.PatUnit _ -> CondAlways
+        | @syn.PatVar v _ ->
+          let bl = allocLocal st
+          let _ = @vec.push binds (MirPatBind { path = [], local = bl })
+          let _ = @map.set subVars v (PLocal bl)
+          CondAlways
+        | @syn.PatInt v _ -> CondIntEq v
+        | @syn.PatBool b _ -> CondBoolEq b
+        | @syn.PatStr s _ -> CondStrEq s
+        | @syn.PatTuple pats _ ->
+          let _ = bindSubTuplePats st pats 0 (@list.len pats) [] MtUnknown subVars subTys binds
+          CondAlways
+        | @syn.PatCtor q args _ ->
+          let pid = resolvePkg st.ctx st.pkgId q.alias
+          let pkg = @list.get st.ctx.ws.packages pid
+          let dummy = @typ.CtorInfo { adtName = "", vis = @syn.VisPrivate, tag = 0, arity = 0, fieldTypes = [] }
+          let cinfo = @map.getOr pkg.ctors q.name dummy
+          let _ = bindSubCtorArgs st args 0 (@list.len args) [] pid cinfo.fieldTypes subVars subTys binds
+          CondTagEq cinfo.tag
+        | @syn.PatRecord q fps _ ->
+          let pid = resolvePkg st.ctx st.pkgId q.alias
+          let pkg = @list.get st.ctx.ws.packages pid
+          let dummy = @typ.RecordInfo { name = "", vis = @syn.VisPrivate, fieldNames = [], fieldTypes = [], fieldIndex = @map.new () }
+          let rec = @map.getOr pkg.records q.name dummy
+          let _ = bindSubRecFields st fps 0 (@list.len fps) pid rec subVars subTys binds
+          CondAlways
+    let armSub = FnState { ctx = st.ctx, pkgId = st.pkgId, isClosure = st.isClosure, nextLocal = st.nextLocal, stmts = @vec.new (), vars = subVars, varTys = subTys }
+    let rval = lowerExpr armSub arm.body envVar
+    let _ = @vec.push acc (MirMatchArm {
+      cond = cond,
+      binds = @vec.toList binds,
+      body = @vec.toList armSub.stmts,
+      resultVal = rval
+    })
+    lowerMatchArms st arms (i + 1) n envVar acc
+
+fn bindSubRecFields : FnState -> List @syn.FieldPat -> Int -> Int -> Int -> @typ.RecordInfo -> Map MirPlace -> Map MirType -> Vec MirPatBind -> Unit
+fn bindSubRecFields st fps i n pid rec subVars subTys binds =
+  if i >= n then
+    ()
+  else
+    let fp = @list.get fps i
+    let fidx = @map.getOr rec.fieldIndex fp.name 0
+    let fty = if fidx < @list.len rec.fieldTypes then resolveTypeExpr st.ctx pid (@list.get rec.fieldTypes fidx) else MtUnknown
+    let _ =
+      if fp.hasSub then
+        bindSubPat st fp.sub [fidx] fty subVars subTys binds
+      else
+        let bl = allocLocal st
+        let _ = @vec.push binds (MirPatBind { path = [fidx], local = bl })
+        let _ = @map.set subVars fp.name (PLocal bl)
+        @map.set subTys fp.name fty
+    bindSubRecFields st fps (i + 1) n pid rec subVars subTys binds
+
+-- ---- Top-level Function & Layer Lowering ----
+
+fn bindFnParams : LowerCtx -> Int -> List String -> List @syn.TypeExpr -> Int -> Int -> Map MirPlace -> Map MirType -> Unit
+fn bindFnParams ctx pid params ptys i n vars varTys =
+  if i >= n then
+    ()
+  else
+    let name = @list.get params i
+    let _ =
+      if name != "_" then
+        let _ = @map.set vars name (PParam i)
+        let pty = if i < @list.len ptys then resolveTypeExpr ctx pid (@list.get ptys i) else MtUnknown
+        @map.set varTys name pty
+      else
+        ()
+    bindFnParams ctx pid params ptys (i + 1) n vars varTys
+
+fn lowerLayerOp : FnState -> List @syn.LayerOpDef -> Int -> Int -> String -> Int ! [IoError]
+fn lowerLayerOp st ops i n target =
+  if i >= n then
+    raise (IoError { message = "missing layer op: " ++ target })
+  else
+    let op = @list.get ops i
+    if op.name == target then lowerExpr st op.body ""
+    else lowerLayerOp st ops (i + 1) n target
+
+fn lowerLayerOps : FnState -> List String -> Int -> Int -> List @syn.LayerOpDef -> Vec Int -> List Int ! [IoError]
+fn lowerLayerOps st opNames i n ops acc =
+  if i >= n then
+    @vec.toList acc
+  else
+    let l = lowerLayerOp st ops 0 (@list.len ops) (@list.get opNames i)
+    let _ = @vec.push acc l
+    lowerLayerOps st opNames (i + 1) n ops acc
+
+fn lowerPkgLayers : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> Vec MirFn -> Unit ! [IoError]
+fn lowerPkgLayers ctx pkg names i n out =
+  if i >= n then
+    ()
+  else
+    let lname = @list.get names i
+    let dummy = @typ.LayerInfo { name = "", vis = @syn.VisPrivate, capSlot = 0, opNames = [], ops = [] }
+    let linfo = @map.getOr pkg.layers lname dummy
+    let st = FnState { ctx = ctx, pkgId = pkg.pkgId, isClosure = false, nextLocal = @ref.new 0, stmts = @vec.new (), vars = @map.new (), varTys = @map.new () }
+    let opLocals = lowerLayerOps st linfo.opNames 0 (@list.len linfo.opNames) linfo.ops (@vec.new ())
+    let vt = allocLocal st
+    let _ = emit st (MMakeBox vt 2 0 opLocals)
+    let lay = allocLocal st
+    let _ = emit st (MMakeLayerSingle lay linfo.capSlot vt)
+    let _ = @vec.push out (MirFn {
+      symbol = layerSymbol pkg.pkgId lname,
+      paramCount = 0,
+      localsCount = @ref.get st.nextLocal,
+      body = @vec.toList st.stmts,
+      retLocal = lay
+    })
+    lowerPkgLayers ctx pkg names (i + 1) n out
+
+fn lowerPkgFns : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> Vec MirFn -> Unit ! [IoError]
+fn lowerPkgFns ctx pkg names i n out =
+  if i >= n then
+    ()
+  else
+    let fname = @list.get names i
+    let dummy = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], body = @syn.EUnit (@syn.Span { line = 0, col = 0 }), hasSig = false, sig = @syn.TyUnit }
+    let finfo = @map.getOr pkg.fns fname dummy
+    let vars = @map.new ()
+    let varTys = @map.new ()
+    let ptys =
+      if finfo.hasSig then
+        match finfo.sig with
+          | @syn.TyFn ps _ _ _ -> ps
+          | _ -> []
+      else
+        []
+    let _ = bindFnParams ctx pkg.pkgId finfo.params ptys 0 (@list.len finfo.params) vars varTys
+    let st = FnState { ctx = ctx, pkgId = pkg.pkgId, isClosure = false, nextLocal = @ref.new 0, stmts = @vec.new (), vars = vars, varTys = varTys }
+    let _ = emit st MSafepoint
+    let ret = lowerExpr st finfo.body ""
+    let _ = @vec.push out (MirFn {
+      symbol = fnSymbol pkg.pkgId fname,
+      paramCount = @list.len finfo.params,
+      localsCount = @ref.get st.nextLocal,
+      body = @vec.toList st.stmts,
+      retLocal = ret
+    })
+    lowerPkgFns ctx pkg names (i + 1) n out
+
+fn lowerPackages : LowerCtx -> List @typ.CheckedPkg -> Int -> Int -> Vec MirFn -> String -> String ! [IoError]
+fn lowerPackages ctx pkgs i n fns entry =
+  if i >= n then
+    entry
+  else
+    let pkg = @list.get pkgs i
+    let _ = lowerPkgLayers ctx pkg pkg.layerNames 0 (@list.len pkg.layerNames) fns
+    let _ = lowerPkgFns ctx pkg pkg.fnNames 0 (@list.len pkg.fnNames) fns
+    let nextEntry =
+      if pkg.isMain && @map.has pkg.fns "main" then fnSymbol pkg.pkgId "main"
+      else entry
+    lowerPackages ctx pkgs (i + 1) n fns nextEntry
+
+-- ---- MIR DCE (Reachability from entryFn) ----
+
+fn collectRefsStmts : List MirStmt -> Int -> Int -> Vec String -> Unit
+fn collectRefsStmts stmts i n out =
+  if i >= n then
+    ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | MMakeClosure _ sym _ -> @vec.push out sym
+        | MCallDirect _ sym _ _ -> @vec.push out sym
+        | MWithLayerEnv _ _ _ body -> collectRefsStmts body 0 (@list.len body) out
+        | MIf _ tb eb _ _ _ ->
+          let _ = collectRefsStmts tb 0 (@list.len tb) out
+          collectRefsStmts eb 0 (@list.len eb) out
+        | MCatch tb _ _ arms _ ->
+          let _ = collectRefsStmts tb 0 (@list.len tb) out
+          collectRefsCatchArms arms 0 (@list.len arms) out
+        | MMatch _ arms _ ->
+          collectRefsMatchArms arms 0 (@list.len arms) out
+        | _ -> ()
+    collectRefsStmts stmts (i + 1) n out
+
+fn collectRefsCatchArms : List MirCatchArm -> Int -> Int -> Vec String -> Unit
+fn collectRefsCatchArms arms i n out =
+  if i >= n then
+    ()
+  else
+    let b = (@list.get arms i).body
+    let _ = collectRefsStmts b 0 (@list.len b) out
+    collectRefsCatchArms arms (i + 1) n out
+
+fn collectRefsMatchArms : List MirMatchArm -> Int -> Int -> Vec String -> Unit
+fn collectRefsMatchArms arms i n out =
+  if i >= n then
+    ()
+  else
+    let b = (@list.get arms i).body
+    let _ = collectRefsStmts b 0 (@list.len b) out
+    collectRefsMatchArms arms (i + 1) n out
+
+fn indexFns : List MirFn -> Int -> Int -> Map MirFn -> Unit
+fn indexFns fns i n m =
+  if i >= n then
+    ()
+  else
+    let f = @list.get fns i
+    let _ = @map.set m f.symbol f
+    indexFns fns (i + 1) n m
+
+fn indexClosures : List MirClosureFn -> Int -> Int -> Map MirClosureFn -> Unit
+fn indexClosures cs i n m =
+  if i >= n then
+    ()
+  else
+    let c = @list.get cs i
+    let _ = @map.set m c.symbol c
+    indexClosures cs (i + 1) n m
+
+fn dceWalk : Vec String -> Int -> Map Int -> Map MirFn -> Map MirClosureFn -> Unit
+fn dceWalk queue idx visited fnMap clMap =
+  if idx >= @vec.len queue then
+    ()
+  else
+    let sym = @vec.get queue idx
+    let _ =
+      if not (@map.has visited sym) then
+        let _ = @map.set visited sym 1
+        let refs = @vec.new ()
+        let _ =
+          if @map.has fnMap sym then
+            let dummy = MirFn { symbol = "", paramCount = 0, localsCount = 0, body = [], retLocal = 0 }
+            let f = @map.getOr fnMap sym dummy
+            collectRefsStmts f.body 0 (@list.len f.body) refs
+          else
+            if @map.has clMap sym then
+              let dummy = MirClosureFn { symbol = "", captureCount = 0, paramCount = 0, localsCount = 0, body = [], retLocal = 0 }
+              let c = @map.getOr clMap sym dummy
+              collectRefsStmts c.body 0 (@list.len c.body) refs
+            else
+              ()
+        enqueueRefs refs 0 (@vec.len refs) visited queue
+      else
+        ()
+    dceWalk queue (idx + 1) visited fnMap clMap
+
+fn enqueueRefs : Vec String -> Int -> Int -> Map Int -> Vec String -> Unit
+fn enqueueRefs refs i n visited queue =
+  if i >= n then
+    ()
+  else
+    let r = @vec.get refs i
+    let _ = if not (@map.has visited r) then @vec.push queue r else ()
+    enqueueRefs refs (i + 1) n visited queue
+
+fn filterFns : List MirFn -> Int -> Int -> Map Int -> Vec MirFn -> List MirFn
+fn filterFns fns i n visited out =
+  if i >= n then
+    @vec.toList out
+  else
+    let f = @list.get fns i
+    let _ = if @map.has visited f.symbol then @vec.push out f else ()
+    filterFns fns (i + 1) n visited out
+
+fn filterClosures : List MirClosureFn -> Int -> Int -> Map Int -> Vec MirClosureFn -> List MirClosureFn
+fn filterClosures cs i n visited out =
+  if i >= n then
+    @vec.toList out
+  else
+    let c = @list.get cs i
+    let _ = if @map.has visited c.symbol then @vec.push out c else ()
+    filterClosures cs (i + 1) n visited out
+
+pub fn lowerWorkspace : @typ.CheckedWorkspace -> MirProgram ! [IoError]
+pub fn lowerWorkspace ws =
+  let ctx = LowerCtx {
+    ws = ws,
+    closures = @vec.new (),
+    nextClosureId = @ref.new 0,
+    nextEnvId = @ref.new 0
+  }
+  let allFnsVec = @vec.new ()
+  let rawMain = lowerPackages ctx ws.packages 0 (@list.len ws.packages) allFnsVec ""
+  let entry =
+    if @str.len rawMain == 0 then
+      ""
+    else
+      let entrySym = "tky_entry_main"
+      let mainArgCount = findFnParamCount allFnsVec 0 (@vec.len allFnsVec) rawMain
+      let estmts = @vec.new ()
+      let args =
+        if mainArgCount == 1 then
+          let _ = @vec.push estmts (MConstUnit 0)
+          [0]
+        else
+          []
+      let retL = if mainArgCount == 1 then 1 else 0
+      let _ = @vec.push estmts (MCallDirect retL rawMain args "")
+      let _ = @vec.push allFnsVec (MirFn {
+        symbol = entrySym,
+        paramCount = 0,
+        localsCount = retL + 1,
+        body = @vec.toList estmts,
+        retLocal = retL
+      })
+      entrySym
+  let allFns = @vec.toList allFnsVec
+  let allClosures = @vec.toList ctx.closures
+  if @str.len entry == 0 then
+    MirProgram { moduleName = ws.moduleName, functions = allFns, closures = allClosures, entryFn = entry }
+  else
+    let fnMap = @map.new ()
+    let _ = indexFns allFns 0 (@list.len allFns) fnMap
+    let clMap = @map.new ()
+    let _ = indexClosures allClosures 0 (@list.len allClosures) clMap
+    let visited = @map.new ()
+    let queue = @vec.new ()
+    let _ = @vec.push queue entry
+    let _ = dceWalk queue 0 visited fnMap clMap
+    let liveFns = filterFns allFns 0 (@list.len allFns) visited (@vec.new ())
+    let liveClosures = filterClosures allClosures 0 (@list.len allClosures) visited (@vec.new ())
+    MirProgram {
+      moduleName = ws.moduleName,
+      functions = liveFns,
+      closures = liveClosures,
+      entryFn = entry
+    }
+
+fn findFnParamCount : Vec MirFn -> Int -> Int -> String -> Int
+fn findFnParamCount fns i n target =
+  if i >= n then
+    0
+  else
+    let f = @vec.get fns i
+    if f.symbol == target then f.paramCount
+    else findFnParamCount fns (i + 1) n target

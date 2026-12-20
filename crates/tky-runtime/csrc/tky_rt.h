@@ -34,8 +34,13 @@ typedef enum {
     TKY_OBJ_ERROR   = 8,
     TKY_OBJ_FIBER   = 9,
     TKY_OBJ_LAYER   = 10,
-    TKY_OBJ_REF     = 11
+    TKY_OBJ_REF     = 11,
+    TKY_OBJ_BUF     = 12,
+    TKY_OBJ_VEC     = 13,
+    TKY_OBJ_MAP     = 14
 } TkyObjKind;
+
+#define TKY_BUILTIN_IO_ERROR_TAG 900002U
 
 typedef struct TkyObjHeader TkyObjHeader;
 
@@ -172,6 +177,52 @@ const char* tky_str_cstr(TkyVal v);
 size_t tky_str_len(TkyVal v);
 TkyVal tky_str_concat(TkyVal a, TkyVal b);
 TkyVal tky_int_to_string(int64_t x);
+int64_t tky_str_len_i64(TkyVal s);
+int64_t tky_str_byte_at(TkyVal s, int64_t idx);
+TkyVal tky_str_slice(TkyVal s, int64_t start, int64_t end);
+TkyVal tky_str_from_byte(int64_t b);
+int64_t tky_str_parse_int(TkyVal s);
+bool tky_str_contains(TkyVal hay, TkyVal needle);
+bool tky_str_starts_with(TkyVal s, TkyVal prefix);
+bool tky_str_ends_with(TkyVal s, TkyVal suffix);
+TkyVal tky_str_trim(TkyVal s);
+TkyVal tky_str_split(TkyVal s, TkyVal sep);
+
+/* Buf (growable byte & string builder) */
+TkyVal tky_buf_new(void);
+void tky_buf_push_str(TkyVal buf, TkyVal s);
+void tky_buf_push_byte(TkyVal buf, int64_t b);
+int64_t tky_buf_len(TkyVal buf);
+TkyVal tky_buf_to_string(TkyVal buf);
+
+/* Vec (growable dynamic array with Perceus RC) */
+TkyVal tky_vec_new(void);
+void tky_vec_push(TkyVal vec, TkyVal val);
+TkyVal tky_vec_get(TkyVal vec, int64_t idx);
+void tky_vec_set(TkyVal vec, int64_t idx, TkyVal val);
+int64_t tky_vec_len(TkyVal vec);
+TkyVal tky_vec_to_list(TkyVal vec);
+
+/* Map (string-keyed map with Perceus RC) */
+TkyVal tky_map_new(void);
+void tky_map_set(TkyVal map, TkyVal key, TkyVal val);
+TkyVal tky_map_get_or(TkyVal map, TkyVal key, TkyVal def_val);
+bool tky_map_has(TkyVal map, TkyVal key);
+void tky_map_remove(TkyVal map, TkyVal key);
+TkyVal tky_map_keys(TkyVal map);
+
+/* Fs, Env, Proc */
+void tky_set_args(int argc, char** argv);
+TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out);
+TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out);
+TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out);
+TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out);
+bool tky_fs_is_dir(TkyVal path);
+bool tky_fs_exists(TkyVal path);
+TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out);
+TkyVal tky_env_args(void);
+TkyVal tky_env_get_or(TkyVal key, TkyVal def_val);
+TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out);
 
 bool tky_val_eq(TkyVal a, TkyVal b);
 
@@ -267,6 +318,43 @@ void tky_cl_str_new(TkyVal* dst, const char* data, size_t len);
 void tky_cl_str_from_cstr(TkyVal* dst, const char* s);
 const char* tky_cl_str_cstr(const TkyVal* v);
 void tky_cl_str_concat(TkyVal* dst, const TkyVal* a, const TkyVal* b);
+int64_t tky_cl_str_len_i64(const TkyVal* s);
+int64_t tky_cl_str_byte_at(const TkyVal* s, int64_t idx);
+void tky_cl_str_slice(TkyVal* dst, const TkyVal* s, int64_t start, int64_t end);
+void tky_cl_str_from_byte(TkyVal* dst, int64_t b);
+int64_t tky_cl_str_parse_int(const TkyVal* s);
+uint8_t tky_cl_str_contains(const TkyVal* hay, const TkyVal* needle);
+uint8_t tky_cl_str_starts_with(const TkyVal* s, const TkyVal* prefix);
+uint8_t tky_cl_str_ends_with(const TkyVal* s, const TkyVal* suffix);
+void tky_cl_str_trim(TkyVal* dst, const TkyVal* s);
+void tky_cl_str_split(TkyVal* dst, const TkyVal* s, const TkyVal* sep);
+void tky_cl_buf_new(TkyVal* dst);
+void tky_cl_buf_push_str(const TkyVal* buf, const TkyVal* s);
+void tky_cl_buf_push_byte(const TkyVal* buf, int64_t b);
+int64_t tky_cl_buf_len(const TkyVal* buf);
+void tky_cl_buf_to_string(TkyVal* dst, const TkyVal* buf);
+void tky_cl_vec_new(TkyVal* dst);
+void tky_cl_vec_push(const TkyVal* vec, const TkyVal* val);
+void tky_cl_vec_get(TkyVal* dst, const TkyVal* vec, int64_t idx);
+void tky_cl_vec_set(const TkyVal* vec, int64_t idx, const TkyVal* val);
+int64_t tky_cl_vec_len(const TkyVal* vec);
+void tky_cl_vec_to_list(TkyVal* dst, const TkyVal* vec);
+void tky_cl_map_new(TkyVal* dst);
+void tky_cl_map_set(const TkyVal* map, const TkyVal* key, const TkyVal* val);
+void tky_cl_map_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val);
+uint8_t tky_cl_map_has(const TkyVal* map, const TkyVal* key);
+void tky_cl_map_remove(const TkyVal* map, const TkyVal* key);
+void tky_cl_map_keys(TkyVal* dst, const TkyVal* map);
+TkyStatus tky_cl_fs_read_file(const TkyVal* path, TkyOutcome* out);
+TkyStatus tky_cl_fs_write_file(const TkyVal* path, const TkyVal* content, TkyOutcome* out);
+TkyStatus tky_cl_fs_write_buf(const TkyVal* path, const TkyVal* buf, TkyOutcome* out);
+TkyStatus tky_cl_fs_list_dir(const TkyVal* path, TkyOutcome* out);
+uint8_t tky_cl_fs_is_dir(const TkyVal* path);
+uint8_t tky_cl_fs_exists(const TkyVal* path);
+TkyStatus tky_cl_fs_mkdir_all(const TkyVal* path, TkyOutcome* out);
+void tky_cl_env_args(TkyVal* dst);
+void tky_cl_env_get_or(TkyVal* dst, const TkyVal* key, const TkyVal* def_val);
+TkyStatus tky_cl_proc_run(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out);
 uint8_t tky_cl_str_eq_lit(const TkyVal* v, const char* lit);
 void tky_cl_int_to_string(TkyVal* dst, int64_t x);
 uint8_t tky_cl_val_eq(const TkyVal* a, const TkyVal* b);
@@ -299,7 +387,7 @@ TkyStatus tky_cl_fiber_all(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* th
 TkyStatus tky_cl_scope_acquire_release(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* acquire_thunk, const TkyVal* release_fn, const TkyVal* use_fn, TkyOutcome* out);
 void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b);
 void tky_cl_test_assert_true(uint8_t cond);
-int tky_cl_main(TkyMainFn entry);
+int tky_cl_main(int argc, char** argv, TkyMainFn entry);
 
 #ifdef __cplusplus
 }

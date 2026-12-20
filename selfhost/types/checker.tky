@@ -1,0 +1,290 @@
+-- Symbol table, visibility, and row-effect checker for Tsukuyomi self-hosted compiler
+
+pub(all) record VariantInfo {
+  name : String,
+  tag : Int,
+  arity : Int
+}
+
+pub(all) record CtorInfo {
+  adtName : String,
+  vis : @syn.Vis,
+  tag : Int,
+  arity : Int,
+  fieldTypes : List @syn.TypeExpr
+}
+
+pub(all) record RecordInfo {
+  name : String,
+  vis : @syn.Vis,
+  fieldNames : List String,
+  fieldTypes : List @syn.TypeExpr,
+  fieldIndex : Map Int
+}
+
+pub(all) record ErrorInfo {
+  name : String,
+  vis : @syn.Vis,
+  tag : Int,
+  fieldNames : List String,
+  fieldIndex : Map Int
+}
+
+pub(all) record CapInfo {
+  name : String,
+  vis : @syn.Vis,
+  capSlot : Int,
+  opNames : List String,
+  opIndex : Map Int
+}
+
+pub(all) record LayerInfo {
+  name : String,
+  vis : @syn.Vis,
+  capSlot : Int,
+  opNames : List String,
+  ops : List @syn.LayerOpDef
+}
+
+pub(all) record FnInfo {
+  name : String,
+  vis : @syn.Vis,
+  params : List String,
+  body : @syn.Expr,
+  hasSig : Bool,
+  sig : @syn.TypeExpr
+}
+
+pub(all) record CheckedPkg {
+  pkgId : Int,
+  path : String,
+  isMain : Bool,
+  imports : Map Int,
+  ctors : Map CtorInfo,
+  records : Map RecordInfo,
+  errors : Map ErrorInfo,
+  caps : Map CapInfo,
+  layers : Map LayerInfo,
+  fns : Map FnInfo,
+  fnNames : List String,
+  layerNames : List String
+}
+
+pub(all) record CheckedWorkspace {
+  moduleName : String,
+  packages : List CheckedPkg
+}
+
+fn buildFieldIndex : List @syn.FieldDecl -> Int -> Int -> Vec String -> Vec @syn.TypeExpr -> Map Int -> (List String, List @syn.TypeExpr, Map Int)
+fn buildFieldIndex fields i n names tys idxMap =
+  if i >= n then
+    (@vec.toList names, @vec.toList tys, idxMap)
+  else
+    let f = @list.get fields i
+    let _ = @vec.push names f.name
+    let _ = @vec.push tys f.ty
+    let _ = @map.set idxMap f.name i
+    buildFieldIndex fields (i + 1) n names tys idxMap
+
+fn registerVariants : String -> @syn.Vis -> List @syn.VariantDecl -> Int -> Int -> Map CtorInfo -> Unit
+fn registerVariants adtName vis vars i n ctors =
+  if i >= n then
+    ()
+  else
+    let v = @list.get vars i
+    let _ = @map.set ctors v.name (CtorInfo {
+      adtName = adtName,
+      vis = vis,
+      tag = i,
+      arity = @list.len v.fields,
+      fieldTypes = v.fields
+    })
+    registerVariants adtName vis vars (i + 1) n ctors
+
+fn resolvePkgId : Int -> Map Int -> String -> Int ! [IoError]
+fn resolvePkgId curPkg imports alias =
+  if @str.len alias == 0 then
+    curPkg
+  else
+    let pid = @map.getOr imports alias (-1)
+    if pid < 0 then
+      raise (IoError { message = "unknown package alias @" ++ alias })
+    else
+      pid
+
+fn buildImportMap : List @pkg.ImportSpec -> Int -> Int -> Map Int -> Map Int -> Unit ! [IoError]
+fn buildImportMap imps i n byPath out =
+  if i >= n then
+    ()
+  else
+    let imp = @list.get imps i
+    let tid = @map.getOr byPath imp.path (-1)
+    if tid < 0 then
+      raise (IoError { message = "unresolved import path: " ++ imp.path })
+    else
+      let _ = @map.set out imp.alias tid
+      buildImportMap imps (i + 1) n byPath out
+
+fn parseFiles : List String -> Int -> Int -> Vec @syn.Decl -> Unit ! [IoError] with { Fs }
+fn parseFiles files i n out =
+  if i >= n then
+    ()
+  else
+    let src = @fs.readFile (@list.get files i)
+    let mf = @syn.parseSource src
+    let _ = pushDecls mf.decls 0 (@list.len mf.decls) out
+    parseFiles files (i + 1) n out
+
+fn pushDecls : List @syn.Decl -> Int -> Int -> Vec @syn.Decl -> Unit
+fn pushDecls decls i n out =
+  if i >= n then
+    ()
+  else
+    let _ = @vec.push out (@list.get decls i)
+    pushDecls decls (i + 1) n out
+
+fn isBuiltinCap : String -> Bool
+fn isBuiltinCap name =
+  name == "Io" || name == "Clock" || name == "Fs" || name == "Env" || name == "Proc"
+
+fn checkMainSigCaps : List @syn.QName -> Int -> Int -> Unit ! [IoError]
+fn checkMainSigCaps caps i n =
+  if i >= n then
+    ()
+  else
+    let c = @list.get caps i
+    if @str.len c.alias == 0 && isBuiltinCap c.name then
+      checkMainSigCaps caps (i + 1) n
+    else
+      raise (IoError { message = "`main` may only require default capabilities, found: " ++ c.name })
+
+fn collectDeclsPass1 :
+  List @syn.Decl -> Int -> Int ->
+  Map CtorInfo -> Map RecordInfo -> Map ErrorInfo -> Map CapInfo ->
+  Map @syn.TypeExpr -> Ref -> Ref -> Unit
+fn collectDeclsPass1 decls i n ctors records errors caps sigs nextErrTag nextCapSlot =
+  if i >= n then
+    ()
+  else
+    let d = @list.get decls i
+    let _ =
+      match d with
+        | @syn.DeclType vis name variants _ ->
+          registerVariants name vis variants 0 (@list.len variants) ctors
+        | @syn.DeclRecord vis name fields _ ->
+          let (fnames, ftys, fidx) = buildFieldIndex fields 0 (@list.len fields) (@vec.new ()) (@vec.new ()) (@map.new ())
+          @map.set records name (RecordInfo { name = name, vis = vis, fieldNames = fnames, fieldTypes = ftys, fieldIndex = fidx })
+        | @syn.DeclError vis name fields _ ->
+          let tag = @ref.inc nextErrTag
+          let (fnames, _, fidx) = buildFieldIndex fields 0 (@list.len fields) (@vec.new ()) (@vec.new ()) (@map.new ())
+          @map.set errors name (ErrorInfo { name = name, vis = vis, tag = tag, fieldNames = fnames, fieldIndex = fidx })
+        | @syn.DeclCap vis name ops _ ->
+          let slot = @ref.inc nextCapSlot
+          let (onames, _, oidx) = buildFieldIndex ops 0 (@list.len ops) (@vec.new ()) (@vec.new ()) (@map.new ())
+          @map.set caps name (CapInfo { name = name, vis = vis, capSlot = slot, opNames = onames, opIndex = oidx })
+        | @syn.DeclFnSig _ name ty _ ->
+          @map.set sigs name ty
+        | _ -> ()
+    collectDeclsPass1 decls (i + 1) n ctors records errors caps sigs nextErrTag nextCapSlot
+
+fn collectDeclsPass2 :
+  Int -> Bool -> List @syn.Decl -> Int -> Int ->
+  Map Int -> Vec CheckedPkg -> Map CapInfo -> Map @syn.TypeExpr ->
+  Map LayerInfo -> Map FnInfo -> Unit ! [IoError]
+fn collectDeclsPass2 pkgId isMain decls i n imports prevPkgs ownCaps sigs layers fns =
+  if i >= n then
+    ()
+  else
+    let d = @list.get decls i
+    let _ =
+      match d with
+        | @syn.DeclLayer vis name provides _ ops _ ->
+          let targetPid = resolvePkgId pkgId imports provides.alias
+          let capMap =
+            if targetPid == pkgId then ownCaps
+            else (@vec.get prevPkgs targetPid).caps
+          let dummyCap = CapInfo { name = "", vis = @syn.VisPrivate, capSlot = 0, opNames = [], opIndex = @map.new () }
+          let cinfo = @map.getOr capMap provides.name dummyCap
+          if cinfo.capSlot == 0 then
+            raise (IoError { message = "unknown capability in layer `" ++ name ++ "`: " ++ provides.name })
+          else
+            @map.set layers name (LayerInfo {
+              name = name,
+              vis = vis,
+              capSlot = cinfo.capSlot,
+              opNames = cinfo.opNames,
+              ops = ops
+            })
+        | @syn.DeclFnDef vis name params body _ ->
+          let hasSig = @map.has sigs name
+          let sig = @map.getOr sigs name @syn.TyUnit
+          let _ =
+            if isMain && name == "main" && hasSig then
+              match sig with
+                | @syn.TyFn _ _ errs caps ->
+                  if @list.len errs > 0 then
+                    raise (IoError { message = "`main` cannot have unhandled error row" })
+                  else
+                    checkMainSigCaps caps 0 (@list.len caps)
+                | _ -> ()
+            else
+              ()
+          @map.set fns name (FnInfo {
+            name = name,
+            vis = vis,
+            params = params,
+            body = body,
+            hasSig = hasSig,
+            sig = sig
+          })
+        | _ -> ()
+    collectDeclsPass2 pkgId isMain decls (i + 1) n imports prevPkgs ownCaps sigs layers fns
+
+fn checkPackages :
+  List @pkg.PackageInfo -> Int -> Int -> Map Int ->
+  Ref -> Ref -> Vec CheckedPkg -> Unit ! [IoError] with { Fs }
+fn checkPackages pkgs i n byPath nextErrTag nextCapSlot out =
+  if i >= n then
+    ()
+  else
+    let p = @list.get pkgs i
+    let imports = @map.new ()
+    let _ = buildImportMap p.imports 0 (@list.len p.imports) byPath imports
+    let declVec = @vec.new ()
+    let _ = parseFiles p.sourceFiles 0 (@list.len p.sourceFiles) declVec
+    let decls = @vec.toList declVec
+    let ctors = @map.new ()
+    let records = @map.new ()
+    let errors = @map.new ()
+    let caps = @map.new ()
+    let sigs = @map.new ()
+    let layers = @map.new ()
+    let fns = @map.new ()
+    let _ = collectDeclsPass1 decls 0 (@list.len decls) ctors records errors caps sigs nextErrTag nextCapSlot
+    let _ = collectDeclsPass2 p.pkgId p.isMain decls 0 (@list.len decls) imports out caps sigs layers fns
+    let _ = @vec.push out (CheckedPkg {
+      pkgId = p.pkgId,
+      path = p.path,
+      isMain = p.isMain,
+      imports = imports,
+      ctors = ctors,
+      records = records,
+      errors = errors,
+      caps = caps,
+      layers = layers,
+      fns = fns,
+      fnNames = @map.keys fns,
+      layerNames = @map.keys layers
+    })
+    checkPackages pkgs (i + 1) n byPath nextErrTag nextCapSlot out
+
+pub fn checkWorkspace : @pkg.WorkspaceGraph -> CheckedWorkspace ! [IoError] with { Fs }
+pub fn checkWorkspace graph =
+  let nextErrTag = @ref.new 0
+  let nextCapSlot = @ref.new 0
+  let out = @vec.new ()
+  let _ = checkPackages graph.packages 0 (@list.len graph.packages) graph.byPath nextErrTag nextCapSlot out
+  CheckedWorkspace {
+    moduleName = graph.moduleName,
+    packages = @vec.toList out
+  }

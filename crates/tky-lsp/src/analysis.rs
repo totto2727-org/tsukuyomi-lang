@@ -857,12 +857,15 @@ fn format_ty(ty: &Ty) -> String {
         Ty::Unit => "Unit".to_string(),
         Ty::Never => "Never".to_string(),
         Ty::Ref => "Ref".to_string(),
+        Ty::Buf => "Buf".to_string(),
         Ty::Var(id) => format!("?t{}", id),
         Ty::Tuple(ts) => {
             let parts: Vec<String> = ts.iter().map(format_ty).collect();
             format!("({})", parts.join(", "))
         }
         Ty::List(t) => format!("List {}", format_ty(t)),
+        Ty::Vec(t) => format!("Vec {}", format_ty(t)),
+        Ty::Map(t) => format!("Map {}", format_ty(t)),
         Ty::Slab(t) => format!("Slab {}", format_ty(t)),
         Ty::Fiber(t, eff) => format!("Fiber ({}) {}", format_ty(t), format_effects(eff)),
         Ty::Named(d) | Ty::Refined(d, _) | Ty::Error(d) => d.name.clone(),
@@ -978,7 +981,7 @@ fn collect_refinement_docs(
                 collect_refinement_docs(ws, t, seen, out);
             }
         }
-        Ty::List(t) | Ty::Slab(t) | Ty::Fiber(t, _) => {
+        Ty::List(t) | Ty::Vec(t) | Ty::Map(t) | Ty::Slab(t) | Ty::Fiber(t, _) => {
             collect_refinement_docs(ws, t, seen, out);
         }
         Ty::Fn { params, ret, .. } => {

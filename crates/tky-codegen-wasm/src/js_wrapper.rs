@@ -1,6 +1,7 @@
 //! Generates V8 JSPI + real Effect TS (`effect@4.1.5`) ESM wrapper (`<module>.mjs`)
 //! and TypeScript declaration file (`<module>.d.ts`) alongside `<module>.wasm`.
 
+use crate::runtime_stdlib::detect_stdlib_features;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use tky_mir::{sanitize_ident, BuiltinOp, ForeignTy, MirProgram, MirStmt};
@@ -13,10 +14,14 @@ struct WrapperFeatures {
     needs_generic_error: bool,
     has_errors: bool,
     uses_slab: bool,
+    uses_fs: bool,
+    uses_env: bool,
+    uses_proc: bool,
 }
 
 impl WrapperFeatures {
     fn detect(program: &MirProgram, ws: Option<&CheckedWorkspace>) -> Self {
+        let stdlib = detect_stdlib_features(program);
         let has_user_caps = ws
             .map(|w| w.packages.iter().any(|p| !p.capabilities.is_empty()))
             .unwrap_or(false);
@@ -27,7 +32,11 @@ impl WrapperFeatures {
             .map(|w| w.packages.iter().any(|p| !p.refinements.is_empty()))
             .unwrap_or(false);
         let needs_generic_error = ws.is_none();
-        let has_errors = has_user_errors || has_refinements || needs_generic_error;
+        let has_errors = has_user_errors
+            || has_refinements
+            || needs_generic_error
+            || stdlib.uses_fs
+            || stdlib.uses_proc;
         let uses_slab = ws.is_none() || workspace_uses_slab(ws) || mir_uses_slab(program);
         Self {
             has_user_caps,
@@ -35,6 +44,9 @@ impl WrapperFeatures {
             needs_generic_error,
             has_errors,
             uses_slab,
+            uses_fs: stdlib.uses_fs,
+            uses_env: stdlib.uses_env,
+            uses_proc: stdlib.uses_proc,
         }
     }
 }
@@ -402,12 +414,173 @@ export class SlabView {
         ""
     };
 
+    let node_fs_import_js = if feat.uses_fs {
+        "import * as nodeFs from \"node:fs\";\n"
+    } else {
+        ""
+    };
+    let node_proc_import_js = if feat.uses_proc {
+        "import { spawnSync } from \"node:child_process\";\n"
+    } else {
+        ""
+    };
+
+    let stdlib_host_helpers_js = {
+        let mut h = String::new();
+        if feat.uses_fs || feat.uses_env || feat.uses_proc {
+            h.push_str(
+                r#"  function readWasmStr(ptr, len) {
+    return len > 0 ? utf8Dec.decode(new Uint8Array(rt.memory.buffer, ptr >>> 0, len >>> 0)) : "";
+  }
+"#,
+            );
+        }
+        if feat.uses_fs || feat.uses_proc {
+            h.push_str(
+                r#"  function makeIoError(msg, outPtr) {
+    const enc = encodeVal(String(msg));
+    const fbuf = rt.exports.tky_wasm_alloc_raw(16, 8);
+    writeVal(fbuf, enc.tag, enc.val);
+    const errPtr = rt.exports.tky_wasm_box_new(TKY_OBJ_ERROR, 900002, 1, fbuf);
+    rt.exports.tky_wasm_release(enc.tag, enc.val);
+    rt.exports.tky_wasm_free_raw(fbuf);
+    writeVal(outPtr, TKY_TAG_OBJ, BigInt(errPtr));
+    return TKY_DONE_ERR;
+  }
+"#,
+            );
+        }
+        h
+    };
+
+    let stdlib_host_imports_js = {
+        let mut s = String::new();
+        if feat.uses_fs {
+            s.push_str(
+                r#"      fs_read_file(pathPtr, pathLen, outPtr) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          const data = nodeFs.readFileSync(p, "utf8");
+          const enc = encodeVal(data);
+          writeVal(outPtr, enc.tag, enc.val);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+      fs_write_file(pathPtr, pathLen, dataPtr, dataLen, outPtr) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          const bytes = dataLen > 0 ? new Uint8Array(rt.memory.buffer, dataPtr >>> 0, dataLen >>> 0) : new Uint8Array(0);
+          nodeFs.writeFileSync(p, bytes);
+          writeVal(outPtr, TKY_TAG_UNIT, 0n);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+      fs_write_buf(pathPtr, pathLen, bufPtr, outPtr) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          const bp = bufPtr >>> 0;
+          const len = bp !== 0 ? dv().getUint32(bp + 16, true) : 0;
+          const dataPtr = bp !== 0 ? dv().getUint32(bp + 24, true) : 0;
+          const bytes = len > 0 && dataPtr !== 0 ? new Uint8Array(rt.memory.buffer, dataPtr, len) : new Uint8Array(0);
+          nodeFs.writeFileSync(p, bytes);
+          writeVal(outPtr, TKY_TAG_UNIT, 0n);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+      fs_list_dir(pathPtr, pathLen, outPtr) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          const names = nodeFs.readdirSync(p).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+          const enc = encodeVal(names);
+          writeVal(outPtr, enc.tag, enc.val);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+      fs_is_dir(pathPtr, pathLen) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          return nodeFs.statSync(p).isDirectory() ? 1 : 0;
+        } catch {
+          return 0;
+        }
+      },
+      fs_exists(pathPtr, pathLen) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          return nodeFs.existsSync(p) ? 1 : 0;
+        } catch {
+          return 0;
+        }
+      },
+      fs_mkdir_all(pathPtr, pathLen, outPtr) {
+        try {
+          const p = readWasmStr(pathPtr, pathLen);
+          nodeFs.mkdirSync(p, { recursive: true });
+          writeVal(outPtr, TKY_TAG_UNIT, 0n);
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+"#,
+            );
+        }
+        if feat.uses_env {
+            s.push_str(
+                r#"      env_args() {
+        const enc = encodeVal(process.argv.slice(2));
+        return Number(enc.val) >>> 0;
+      },
+      env_get_or(keyPtr, keyLen, defTag, defVal, outPtr) {
+        const k = readWasmStr(keyPtr, keyLen);
+        const val = process.env[k];
+        if (val !== undefined) {
+          const enc = encodeVal(val);
+          writeVal(outPtr, enc.tag, enc.val);
+        } else {
+          rt.exports.tky_wasm_retain(defTag, defVal);
+          writeVal(outPtr, defTag, defVal);
+        }
+      },
+"#,
+            );
+        }
+        if feat.uses_proc {
+            s.push_str(
+                r#"      proc_run(progPtr, progLen, argsPtr, outPtr) {
+        try {
+          const prog = readWasmStr(progPtr, progLen);
+          const args = argsPtr !== 0 ? decodeVal(TKY_TAG_OBJ, BigInt(argsPtr >>> 0)) : [];
+          const res = spawnSync(prog, Array.isArray(args) ? args.map(String) : [], { stdio: "inherit" });
+          if (res.error) {
+            return makeIoError(res.error.message ?? String(res.error), outPtr);
+          }
+          writeVal(outPtr, TKY_TAG_INT, BigInt(res.status ?? 1));
+          return TKY_DONE_OK;
+        } catch (err) {
+          return makeIoError(err?.message ?? String(err), outPtr);
+        }
+      },
+"#,
+            );
+        }
+        s
+    };
+
     let mjs = format!(
         r#"// Auto-generated by Tsukuyomi (tky-codegen-wasm) — Zero-LLVM Direct Wasm + V8 JSPI + Effect v4 Runtime
 // Requires Node.js v22+ / v26+ with WebAssembly.promising & WebAssembly.Suspending.
 
 import {{ readFile }} from "node:fs/promises";
-import {{ pathToFileURL }} from "node:url";
+{node_fs_import_js}{node_proc_import_js}import {{ pathToFileURL }} from "node:url";
 import {{ {mjs_effect_imports} }} from "effect";
 
 const TKY_DONE_OK = 0;
@@ -609,7 +782,7 @@ const utf8Enc = new TextEncoder();
     return {{ ctx: childCtx, promise }};
   }}
 
-  const imports = {{
+{stdlib_host_helpers_js}  const imports = {{
     tky_host: {{
       io_println(ptr, len) {{
         const s = len > 0 ? utf8Dec.decode(new Uint8Array(rt.memory.buffer, ptr, len)) : "";
@@ -850,7 +1023,7 @@ const utf8Enc = new TextEncoder();
         }}
         throw new Error("TEST ASSERTION FAILED: expected true, got false");
       }},
-    }},
+{stdlib_host_imports_js}    }},
   }};
 
   const {{ instance }} = await WebAssembly.instantiate(wasmBytes, imports);

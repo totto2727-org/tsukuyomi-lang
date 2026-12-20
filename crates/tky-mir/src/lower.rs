@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use tky_syntax::ast::*;
 use tky_types::{
-    CapId, CheckedWorkspace, DefId, FnInfo, PkgId, Ty, BUILTIN_REFINEMENT_ERROR_TAG,
-    BUILTIN_TS_EVAL_ERROR_TAG,
+    CapId, CheckedWorkspace, DefId, FnInfo, PkgId, Ty, BUILTIN_IO_ERROR_TAG,
+    BUILTIN_REFINEMENT_ERROR_TAG, BUILTIN_TS_EVAL_ERROR_TAG,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,9 +265,7 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
                 param_names.push(format!("arg_{}", idx));
                 if pname != "_" {
                     fl.vars.insert(pname.clone(), MirPlace::Param(idx));
-                    if let Ty::Named(def_id) = pty {
-                        fl.var_named_ty.insert(pname.clone(), def_id.clone());
-                    }
+                    fl.var_named_ty.insert(pname.clone(), pty.clone());
                 }
             }
             fl.emit(MirStmt::Safepoint);
@@ -433,7 +431,7 @@ struct FnLowerer<'a, 'b> {
     locals_count: usize,
     stmts: Vec<MirStmt>,
     vars: BTreeMap<String, MirPlace>,
-    var_named_ty: BTreeMap<String, DefId>,
+    var_named_ty: BTreeMap<String, Ty>,
     _is_closure: bool,
 }
 
@@ -602,6 +600,29 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(d)
             }
             Expr::RecordLit { name, fields, .. } => {
+                if name.alias.is_none() && (name.name == "IoError" || name.name == "RefinementError") {
+                    let is_user_defined = self
+                        .resolve_pkg(name)
+                        .map(|pid| self.ctx.ws.packages[pid].errors.contains_key(&name.name))
+                        .unwrap_or(false);
+                    if !is_user_defined {
+                        let tag = if name.name == "IoError" {
+                            BUILTIN_IO_ERROR_TAG
+                        } else {
+                            BUILTIN_REFINEMENT_ERROR_TAG
+                        };
+                        let (_, fexpr) = fields.iter().find(|(n, _)| n == "message").unwrap();
+                        let msg_local = self.lower_expr(fexpr, env_var)?;
+                        let d = self.alloc_local();
+                        self.emit(MirStmt::MakeBox {
+                            dst: d,
+                            kind: BoxKind::Error,
+                            tag,
+                            fields: vec![msg_local],
+                        });
+                        return Ok(d);
+                    }
+                }
                 let pid = self.resolve_pkg(name).ok_or_else(|| format!("unresolved record/error `{}`", name.name))?;
                 let pkg = &self.ctx.ws.packages[pid];
                 if let Some(rec) = pkg.records.get(&name.name) {
@@ -807,9 +828,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         }
                         Pattern::Record { name, fields, .. } => {
                             let (tag, einfo_fields) = if name.alias.is_none()
-                                && (name.name == "RefinementError" || name.name == "TsEvalError")
+                                && (name.name == "RefinementError"
+                                    || name.name == "IoError"
+                                    || name.name == "TsEvalError")
                             {
-                                let default_tag = if name.name == "TsEvalError" {
+                                let builtin_tag = if name.name == "IoError" {
+                                    BUILTIN_IO_ERROR_TAG
+                                } else if name.name == "TsEvalError" {
                                     BUILTIN_TS_EVAL_ERROR_TAG
                                 } else {
                                     BUILTIN_REFINEMENT_ERROR_TAG
@@ -818,10 +843,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                                     if let Some(ei) = self.ctx.ws.packages[pid].errors.get(&name.name) {
                                         (ei.tag, ei.fields.clone())
                                     } else {
-                                        (default_tag, vec![("message".to_string(), Ty::String)])
+                                        (builtin_tag, vec![("message".to_string(), Ty::String)])
                                     }
                                 } else {
-                                    (default_tag, vec![("message".to_string(), Ty::String)])
+                                    (builtin_tag, vec![("message".to_string(), Ty::String)])
                                 }
                             } else {
                                 let pid = self.resolve_pkg(name).unwrap();
@@ -847,9 +872,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         }
                         Pattern::Ctor { name, .. } => {
                             let tag = if name.alias.is_none()
-                                && (name.name == "RefinementError" || name.name == "TsEvalError")
+                                && (name.name == "RefinementError"
+                                    || name.name == "IoError"
+                                    || name.name == "TsEvalError")
                             {
-                                let default_tag = if name.name == "TsEvalError" {
+                                let builtin_tag = if name.name == "IoError" {
+                                    BUILTIN_IO_ERROR_TAG
+                                } else if name.name == "TsEvalError" {
                                     BUILTIN_TS_EVAL_ERROR_TAG
                                 } else {
                                     BUILTIN_REFINEMENT_ERROR_TAG
@@ -857,7 +886,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                                 self.resolve_pkg(name)
                                     .and_then(|pid| self.ctx.ws.packages[pid].errors.get(&name.name))
                                     .map(|e| e.tag)
-                                    .unwrap_or(default_tag)
+                                    .unwrap_or(builtin_tag)
                             } else {
                                 let pid = self.resolve_pkg(name).unwrap();
                                 self.ctx.ws.packages[pid].errors[&name.name].tag
@@ -1654,7 +1683,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         Ok(d)
     }
 
-    fn bind_pattern_mir(&mut self, pat: &Pattern, val_local: LocalId, rec_ty: Option<DefId>) -> Result<(), String> {
+    fn bind_pattern_mir(&mut self, pat: &Pattern, val_local: LocalId, rec_ty: Option<Ty>) -> Result<(), String> {
         match pat {
             Pattern::Wildcard(_) | Pattern::Unit(_) => Ok(()),
             Pattern::Var(name, _) => {
@@ -1665,28 +1694,31 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(())
             }
             Pattern::Tuple(pats, _) => {
+                let elem_tys = match rec_ty {
+                    Some(Ty::Tuple(ts)) => Some(ts),
+                    _ => None,
+                };
                 for (i, p) in pats.iter().enumerate() {
                     let elem = self.alloc_local();
                     self.emit(MirStmt::BoxGet { dst: elem, target: val_local, index: i as u32 });
-                    self.bind_pattern_mir(p, elem, None)?;
+                    let et = elem_tys.as_ref().and_then(|ts| ts.get(i).cloned());
+                    self.bind_pattern_mir(p, elem, et)?;
                 }
                 Ok(())
             }
             Pattern::Record { name, fields, .. } => {
                 let pid = self.resolve_pkg(name).unwrap();
-                let rec_fields: Vec<String> = self.ctx.ws.packages[pid].records[&name.name]
-                    .fields
-                    .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect();
+                let rec_fields: Vec<(String, Ty)> = self.ctx.ws.packages[pid].records[&name.name].fields.clone();
                 for (fname, subpat) in fields {
-                    let idx = rec_fields.iter().position(|n| n == fname).unwrap() as u32;
+                    let idx = rec_fields.iter().position(|(n, _)| n == fname).unwrap();
+                    let fty = rec_fields[idx].1.clone();
                     let fl = self.alloc_local();
-                    self.emit(MirStmt::BoxGet { dst: fl, target: val_local, index: idx });
+                    self.emit(MirStmt::BoxGet { dst: fl, target: val_local, index: idx as u32 });
                     match subpat {
-                        Some(p) => self.bind_pattern_mir(p, fl, None)?,
+                        Some(p) => self.bind_pattern_mir(p, fl, Some(fty))?,
                         None => {
                             self.vars.insert(fname.clone(), MirPlace::Local(fl));
+                            self.var_named_ty.insert(fname.clone(), fty);
                         }
                     }
                 }
@@ -1718,8 +1750,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 for adt in pkg.adts.values() {
                     if let Some(v) = adt.variants.iter().find(|v| v.name == name.name) {
                         let tag = v.tag;
+                        let vfields = v.fields.clone();
                         for (i, a) in args.iter().enumerate() {
-                            self.collect_pat_binds(a, vec![i as u32], binds);
+                            let ft = vfields.get(i).cloned();
+                            self.collect_pat_binds_typed(a, vec![i as u32], ft, binds);
                         }
                         return Ok(MirPatCond::TagEq(tag));
                     }
@@ -1756,51 +1790,120 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
     }
 
     fn collect_pat_binds(&mut self, pat: &Pattern, path: Vec<u32>, binds: &mut Vec<(Vec<u32>, LocalId)>) {
+        self.collect_pat_binds_typed(pat, path, None, binds);
+    }
+
+    fn collect_pat_binds_typed(
+        &mut self,
+        pat: &Pattern,
+        path: Vec<u32>,
+        ty: Option<Ty>,
+        binds: &mut Vec<(Vec<u32>, LocalId)>,
+    ) {
         match pat {
             Pattern::Var(name, _) => {
                 let l = self.alloc_local();
                 self.vars.insert(name.clone(), MirPlace::Local(l));
+                if let Some(t) = ty {
+                    self.var_named_ty.insert(name.clone(), t);
+                }
                 binds.push((path, l));
             }
             Pattern::Tuple(elems, _) => {
+                let elem_tys = match ty {
+                    Some(Ty::Tuple(ts)) => Some(ts),
+                    _ => None,
+                };
                 for (i, e) in elems.iter().enumerate() {
                     let mut p = path.clone();
                     p.push(i as u32);
-                    self.collect_pat_binds(e, p, binds);
+                    let et = elem_tys.as_ref().and_then(|ts| ts.get(i).cloned());
+                    self.collect_pat_binds_typed(e, p, et, binds);
                 }
             }
             _ => {}
         }
     }
 
-    fn infer_expr_record_ty(&self, expr: &Expr) -> Option<DefId> {
+    fn infer_expr_record_ty(&self, expr: &Expr) -> Option<Ty> {
         match expr {
             Expr::RecordLit { name, .. } => {
                 let pid = self.resolve_pkg(name)?;
                 if self.ctx.ws.packages[pid].records.contains_key(&name.name) {
-                    Some(DefId { pkg: pid, name: name.name.clone() })
+                    Some(Ty::Named(DefId { pkg: pid, name: name.name.clone() }))
                 } else {
                     None
                 }
             }
             Expr::Var(q) if q.alias.is_none() => self.var_named_ty.get(&q.name).cloned(),
-            Expr::App { callee, .. } => {
-                if let Expr::Var(q) = callee.as_ref() {
-                    let pid = self.resolve_pkg(q)?;
-                    if let Some(f) = self.ctx.ws.packages[pid].functions.get(&q.name) {
-                        if let Ty::Named(def_id) = &f.ret {
-                            return Some(def_id.clone());
+            Expr::Tuple(elems, _) => {
+                let mut ts = Vec::with_capacity(elems.len());
+                for e in elems {
+                    ts.push(self.infer_expr_record_ty(e).unwrap_or(Ty::Unit));
+                }
+                Some(Ty::Tuple(ts))
+            }
+            Expr::FieldAccess { target, field, .. } => {
+                if let Some(Ty::Named(def_id)) = self.infer_expr_record_ty(target) {
+                    if let Some(rec) = self.ctx.ws.packages[def_id.pkg].records.get(&def_id.name) {
+                        if let Some((_, fty)) = rec.fields.iter().find(|(n, _)| n == field) {
+                            return Some(fty.clone());
                         }
                     }
                 }
                 None
             }
+            Expr::App { callee, args, .. } => {
+                if let Expr::Var(q) = callee.as_ref() {
+                    if let Some(alias) = &q.alias {
+                        if (alias == "list" || alias == "vec") && q.name == "get" && !args.is_empty() {
+                            return match self.infer_expr_record_ty(&args[0]) {
+                                Some(Ty::List(inner)) | Some(Ty::Vec(inner)) => Some(*inner),
+                                _ => None,
+                            };
+                        }
+                        if alias == "vec" && q.name == "toList" && !args.is_empty() {
+                            return match self.infer_expr_record_ty(&args[0]) {
+                                Some(Ty::Vec(inner)) => Some(Ty::List(inner)),
+                                _ => None,
+                            };
+                        }
+                        if alias == "map" && q.name == "getOr" && args.len() >= 3 {
+                            if let Some(t) = self.infer_expr_record_ty(&args[2]) {
+                                return Some(t);
+                            }
+                            return match self.infer_expr_record_ty(&args[0]) {
+                                Some(Ty::Map(inner)) => Some(*inner),
+                                _ => None,
+                            };
+                        }
+                    }
+                    let pid = self.resolve_pkg(q)?;
+                    if let Some(f) = self.ctx.ws.packages[pid].functions.get(&q.name) {
+                        return Some(f.ret.clone());
+                    }
+                }
+                None
+            }
+            Expr::If { then_branch, else_branch, .. } => {
+                self.infer_expr_record_ty(then_branch).or_else(|| self.infer_expr_record_ty(else_branch))
+            }
+            Expr::Block(stmts, _) => {
+                if let Some(Stmt::Expr(e)) = stmts.last() {
+                    self.infer_expr_record_ty(e)
+                } else {
+                    None
+                }
+            }
+            Expr::Match { arms, .. } => arms.first().and_then(|a| self.infer_expr_record_ty(&a.body)),
+            Expr::Catch { expr, .. } => self.infer_expr_record_ty(expr),
+            Expr::Provide { body, .. } => self.infer_expr_record_ty(body),
             _ => None,
         }
     }
 
     fn resolve_field_index(&self, target: &Expr, field: &str) -> Result<u32, String> {
-        if let Some(def_id) = self.infer_expr_record_ty(target) {
+        if let Some(Ty::Named(def_id)) = self.infer_expr_record_ty(target) {
             if let Some(rec) = self.ctx.ws.packages[def_id.pkg].records.get(&def_id.name) {
                 if let Some(idx) = rec.fields.iter().position(|(n, _)| n == field) {
                     return Ok(idx as u32);
@@ -1836,6 +1939,43 @@ fn lookup_builtin_op(alias: &str, name: &str) -> Option<BuiltinOp> {
         ("slab", "get") => Some(BuiltinOp::SlabGet),
         ("int", "toString") => Some(BuiltinOp::IntToString),
         ("str", "concat") => Some(BuiltinOp::StrConcat),
+        ("str", "len") => Some(BuiltinOp::StrLen),
+        ("str", "byteAt") => Some(BuiltinOp::StrByteAt),
+        ("str", "slice") => Some(BuiltinOp::StrSlice),
+        ("str", "fromByte") => Some(BuiltinOp::StrFromByte),
+        ("str", "parseInt") => Some(BuiltinOp::StrParseInt),
+        ("str", "contains") => Some(BuiltinOp::StrContains),
+        ("str", "startsWith") => Some(BuiltinOp::StrStartsWith),
+        ("str", "endsWith") => Some(BuiltinOp::StrEndsWith),
+        ("str", "trim") => Some(BuiltinOp::StrTrim),
+        ("str", "split") => Some(BuiltinOp::StrSplit),
+        ("buf", "new") => Some(BuiltinOp::BufNew),
+        ("buf", "pushStr") => Some(BuiltinOp::BufPushStr),
+        ("buf", "pushByte") => Some(BuiltinOp::BufPushByte),
+        ("buf", "len") => Some(BuiltinOp::BufLen),
+        ("buf", "toString") => Some(BuiltinOp::BufToString),
+        ("vec", "new") => Some(BuiltinOp::VecNew),
+        ("vec", "push") => Some(BuiltinOp::VecPush),
+        ("vec", "get") => Some(BuiltinOp::VecGet),
+        ("vec", "set") => Some(BuiltinOp::VecSet),
+        ("vec", "len") => Some(BuiltinOp::VecLen),
+        ("vec", "toList") => Some(BuiltinOp::VecToList),
+        ("map", "new") => Some(BuiltinOp::MapNew),
+        ("map", "set") => Some(BuiltinOp::MapSet),
+        ("map", "getOr") => Some(BuiltinOp::MapGetOr),
+        ("map", "has") => Some(BuiltinOp::MapHas),
+        ("map", "remove") => Some(BuiltinOp::MapRemove),
+        ("map", "keys") => Some(BuiltinOp::MapKeys),
+        ("fs", "readFile") => Some(BuiltinOp::FsReadFile),
+        ("fs", "writeFile") => Some(BuiltinOp::FsWriteFile),
+        ("fs", "writeBuf") => Some(BuiltinOp::FsWriteBuf),
+        ("fs", "listDir") => Some(BuiltinOp::FsListDir),
+        ("fs", "isDir") => Some(BuiltinOp::FsIsDir),
+        ("fs", "exists") => Some(BuiltinOp::FsExists),
+        ("fs", "mkdirAll") => Some(BuiltinOp::FsMkdirAll),
+        ("env", "args") => Some(BuiltinOp::EnvArgs),
+        ("env", "getOr") => Some(BuiltinOp::EnvGetOr),
+        ("proc", "run") => Some(BuiltinOp::ProcRun),
         ("list", "len") => Some(BuiltinOp::ListLen),
         ("list", "get") => Some(BuiltinOp::ListGet),
         ("list", "map") => Some(BuiltinOp::ListMap),

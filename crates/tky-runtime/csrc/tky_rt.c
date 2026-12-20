@@ -3,15 +3,21 @@
 
 #include "tky_rt.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char** environ;
 
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
@@ -115,6 +121,655 @@ TkyVal tky_int_to_string(int64_t x) {
     int n = snprintf(buf, sizeof(buf), "%" PRId64, x);
     if (n < 0) n = 0;
     return tky_str_new(buf, (size_t)n);
+}
+
+int64_t tky_str_len_i64(TkyVal s) {
+    return (int64_t)tky_str_len(s);
+}
+
+int64_t tky_str_byte_at(TkyVal s, int64_t idx) {
+    size_t len = tky_str_len(s);
+    if (idx < 0 || (size_t)idx >= len) return -1;
+    const char* data = tky_str_cstr(s);
+    return (int64_t)(unsigned char)data[(size_t)idx];
+}
+
+TkyVal tky_str_slice(TkyVal s, int64_t start, int64_t end) {
+    size_t len = tky_str_len(s);
+    const char* data = tky_str_cstr(s);
+    if (start < 0) start = 0;
+    if (end < 0) end = 0;
+    if ((size_t)start > len) start = (int64_t)len;
+    if ((size_t)end > len) end = (int64_t)len;
+    if (start >= end) return tky_str_new("", 0);
+    return tky_str_new(data + (size_t)start, (size_t)(end - start));
+}
+
+TkyVal tky_str_from_byte(int64_t b) {
+    char c = (char)(b & 0xFF);
+    return tky_str_new(&c, 1);
+}
+
+int64_t tky_str_parse_int(TkyVal s) {
+    const char* data = tky_str_cstr(s);
+    if (!data || data[0] == '\0') return 0;
+    return (int64_t)strtoll(data, NULL, 10);
+}
+
+bool tky_str_contains(TkyVal hay, TkyVal needle) {
+    const char* h = tky_str_cstr(hay);
+    size_t hlen = tky_str_len(hay);
+    const char* n = tky_str_cstr(needle);
+    size_t nlen = tky_str_len(needle);
+    if (nlen == 0) return true;
+    if (nlen > hlen) return false;
+    for (size_t i = 0; i <= hlen - nlen; i++) {
+        if (memcmp(h + i, n, nlen) == 0) return true;
+    }
+    return false;
+}
+
+bool tky_str_starts_with(TkyVal s, TkyVal prefix) {
+    size_t slen = tky_str_len(s);
+    size_t plen = tky_str_len(prefix);
+    if (plen > slen) return false;
+    return plen == 0 || memcmp(tky_str_cstr(s), tky_str_cstr(prefix), plen) == 0;
+}
+
+bool tky_str_ends_with(TkyVal s, TkyVal suffix) {
+    size_t slen = tky_str_len(s);
+    size_t suflen = tky_str_len(suffix);
+    if (suflen > slen) return false;
+    return suflen == 0 || memcmp(tky_str_cstr(s) + (slen - suflen), tky_str_cstr(suffix), suflen) == 0;
+}
+
+static bool is_ascii_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+TkyVal tky_str_trim(TkyVal s) {
+    const char* data = tky_str_cstr(s);
+    size_t len = tky_str_len(s);
+    size_t start = 0;
+    while (start < len && is_ascii_ws(data[start])) start++;
+    size_t end = len;
+    while (end > start && is_ascii_ws(data[end - 1])) end--;
+    return tky_str_new(data + start, end - start);
+}
+
+TkyVal tky_str_split(TkyVal s, TkyVal sep) {
+    const char* data = tky_str_cstr(s);
+    size_t len = tky_str_len(s);
+    const char* sp = tky_str_cstr(sep);
+    size_t spl = tky_str_len(sep);
+    if (spl == 0) {
+        TkyVal* elems = len > 0 ? (TkyVal*)calloc(len, sizeof(TkyVal)) : NULL;
+        for (size_t i = 0; i < len; i++) {
+            elems[i] = tky_str_new(data + i, 1);
+        }
+        TkyVal list = tky_list_new((uint32_t)len, elems);
+        for (size_t i = 0; i < len; i++) tky_release(elems[i]);
+        free(elems);
+        return list;
+    }
+    size_t cap = 8;
+    size_t count = 0;
+    TkyVal* elems = (TkyVal*)calloc(cap, sizeof(TkyVal));
+    size_t start = 0;
+    size_t i = 0;
+    while (i + spl <= len) {
+        if (memcmp(data + i, sp, spl) == 0) {
+            if (count == cap) {
+                cap *= 2;
+                elems = (TkyVal*)realloc(elems, cap * sizeof(TkyVal));
+            }
+            elems[count++] = tky_str_new(data + start, i - start);
+            i += spl;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    if (count == cap) {
+        cap *= 2;
+        elems = (TkyVal*)realloc(elems, cap * sizeof(TkyVal));
+    }
+    elems[count++] = tky_str_new(data + start, len - start);
+    TkyVal list = tky_list_new((uint32_t)count, elems);
+    for (size_t j = 0; j < count; j++) tky_release(elems[j]);
+    free(elems);
+    return list;
+}
+
+/* Buf (growable byte & string builder) */
+typedef struct {
+    TkyObjHeader hdr;
+    size_t len;
+    size_t cap;
+    uint8_t* data;
+} TkyBuf;
+
+static void tky_buf_drop(TkyObjHeader* obj) {
+    TkyBuf* b = (TkyBuf*)obj;
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+}
+
+static void tky_buf_reserve(TkyBuf* b, size_t extra) {
+    if (b->len + extra <= b->cap) return;
+    size_t ncap = b->cap == 0 ? 64 : b->cap * 2;
+    while (ncap < b->len + extra) ncap *= 2;
+    b->data = (uint8_t*)realloc(b->data, ncap);
+    b->cap = ncap;
+}
+
+TkyVal tky_buf_new(void) {
+    TkyBuf* b = (TkyBuf*)tky_alloc_obj(sizeof(TkyBuf), TKY_OBJ_BUF, 0, tky_buf_drop);
+    b->len = 0;
+    b->cap = 0;
+    b->data = NULL;
+    return tky_obj(&b->hdr);
+}
+
+void tky_buf_push_str(TkyVal buf, TkyVal s) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    size_t slen = tky_str_len(s);
+    if (slen == 0) return;
+    tky_buf_reserve(b, slen);
+    memcpy(b->data + b->len, tky_str_cstr(s), slen);
+    b->len += slen;
+}
+
+void tky_buf_push_byte(TkyVal buf, int64_t byte) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    tky_buf_reserve(b, 1);
+    b->data[b->len++] = (uint8_t)(byte & 0xFF);
+}
+
+int64_t tky_buf_len(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return 0;
+    return (int64_t)((TkyBuf*)buf.obj)->len;
+}
+
+TkyVal tky_buf_to_string(TkyVal buf) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return tky_str_new("", 0);
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    return tky_str_new((const char*)b->data, b->len);
+}
+
+/* Vec (growable dynamic array with Perceus RC) */
+typedef struct {
+    TkyObjHeader hdr;
+    size_t len;
+    size_t cap;
+    TkyVal* data;
+} TkyVec;
+
+static void tky_vec_drop(TkyObjHeader* obj) {
+    TkyVec* v = (TkyVec*)obj;
+    for (size_t i = 0; i < v->len; i++) {
+        tky_release(v->data[i]);
+    }
+    free(v->data);
+    v->data = NULL;
+    v->len = 0;
+    v->cap = 0;
+}
+
+TkyVal tky_vec_new(void) {
+    TkyVec* v = (TkyVec*)tky_alloc_obj(sizeof(TkyVec), TKY_OBJ_VEC, 0, tky_vec_drop);
+    v->len = 0;
+    v->cap = 0;
+    v->data = NULL;
+    return tky_obj(&v->hdr);
+}
+
+void tky_vec_push(TkyVal vec, TkyVal val) {
+    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return;
+    TkyVec* v = (TkyVec*)vec.obj;
+    if (v->len == v->cap) {
+        size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
+        v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+        v->cap = ncap;
+    }
+    v->data[v->len++] = tky_retain(val);
+}
+
+TkyVal tky_vec_get(TkyVal vec, int64_t idx) {
+    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return tky_unit();
+    TkyVec* v = (TkyVec*)vec.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return tky_unit();
+    return tky_retain(v->data[(size_t)idx]);
+}
+
+void tky_vec_set(TkyVal vec, int64_t idx, TkyVal val) {
+    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return;
+    TkyVec* v = (TkyVec*)vec.obj;
+    if (idx < 0 || (size_t)idx >= v->len) return;
+    TkyVal nv = tky_retain(val);
+    tky_release(v->data[(size_t)idx]);
+    v->data[(size_t)idx] = nv;
+}
+
+int64_t tky_vec_len(TkyVal vec) {
+    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return 0;
+    return (int64_t)((TkyVec*)vec.obj)->len;
+}
+
+TkyVal tky_vec_to_list(TkyVal vec) {
+    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return tky_list_new(0, NULL);
+    TkyVec* v = (TkyVec*)vec.obj;
+    return tky_list_new((uint32_t)v->len, v->data);
+}
+
+/* Map (string-keyed open-addressing hash map with Perceus RC) */
+typedef struct {
+    uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+    TkyVal key;
+    TkyVal val;
+} TkyMapSlot;
+
+typedef struct {
+    TkyObjHeader hdr;
+    size_t len;
+    size_t used;
+    size_t cap;
+    TkyMapSlot* slots;
+} TkyMap;
+
+static uint32_t tky_fnv1a(const char* data, size_t len) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint32_t)(unsigned char)data[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static bool tky_str_eq_val(TkyVal a, TkyVal b) {
+    size_t la = tky_str_len(a);
+    size_t lb = tky_str_len(b);
+    return la == lb && (la == 0 || memcmp(tky_str_cstr(a), tky_str_cstr(b), la) == 0);
+}
+
+static void tky_map_drop(TkyObjHeader* obj) {
+    TkyMap* m = (TkyMap*)obj;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            tky_release(m->slots[i].key);
+            tky_release(m->slots[i].val);
+        }
+    }
+    free(m->slots);
+    m->slots = NULL;
+    m->len = 0;
+    m->used = 0;
+    m->cap = 0;
+}
+
+static void tky_map_rehash(TkyMap* m, size_t new_cap) {
+    TkyMapSlot* nslots = (TkyMapSlot*)calloc(new_cap, sizeof(TkyMapSlot));
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            uint32_t h = tky_fnv1a(tky_str_cstr(m->slots[i].key), tky_str_len(m->slots[i].key));
+            size_t idx = (size_t)h & mask;
+            while (nslots[idx].state == 1) {
+                idx = (idx + 1) & mask;
+            }
+            nslots[idx] = m->slots[i];
+        }
+    }
+    free(m->slots);
+    m->slots = nslots;
+    m->cap = new_cap;
+    m->used = m->len;
+}
+
+TkyVal tky_map_new(void) {
+    TkyMap* m = (TkyMap*)tky_alloc_obj(sizeof(TkyMap), TKY_OBJ_MAP, 0, tky_map_drop);
+    m->len = 0;
+    m->used = 0;
+    m->cap = 0;
+    m->slots = NULL;
+    return tky_obj(&m->hdr);
+}
+
+void tky_map_set(TkyVal map, TkyVal key, TkyVal val) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return;
+    TkyMap* m = (TkyMap*)map.obj;
+    if (m->cap == 0) {
+        tky_map_rehash(m, 16);
+    } else if ((m->used + 1) * 10 >= m->cap * 7) {
+        tky_map_rehash(m, m->cap * 2);
+    }
+    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    size_t first_tomb = (size_t)-1;
+    for (;;) {
+        if (m->slots[idx].state == 0) {
+            size_t target = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            if (m->slots[target].state == 0) m->used++;
+            m->slots[target].state = 1;
+            m->slots[target].key = tky_retain(key);
+            m->slots[target].val = tky_retain(val);
+            m->len++;
+            return;
+        }
+        if (m->slots[idx].state == 2) {
+            if (first_tomb == (size_t)-1) first_tomb = idx;
+        } else if (tky_str_eq_val(m->slots[idx].key, key)) {
+            TkyVal nv = tky_retain(val);
+            tky_release(m->slots[idx].val);
+            m->slots[idx].val = nv;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+TkyVal tky_map_get_or(TkyVal map, TkyVal key, TkyVal def_val) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return tky_retain(def_val);
+    TkyMap* m = (TkyMap*)map.obj;
+    if (m->cap == 0) return tky_retain(def_val);
+    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return tky_retain(def_val);
+        if (m->slots[idx].state == 1 && tky_str_eq_val(m->slots[idx].key, key)) {
+            return tky_retain(m->slots[idx].val);
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+bool tky_map_has(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return false;
+    TkyMap* m = (TkyMap*)map.obj;
+    if (m->cap == 0) return false;
+    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return false;
+        if (m->slots[idx].state == 1 && tky_str_eq_val(m->slots[idx].key, key)) return true;
+        idx = (idx + 1) & mask;
+    }
+}
+
+void tky_map_remove(TkyVal map, TkyVal key) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return;
+    TkyMap* m = (TkyMap*)map.obj;
+    if (m->cap == 0) return;
+    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
+    size_t mask = m->cap - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        if (m->slots[idx].state == 0) return;
+        if (m->slots[idx].state == 1 && tky_str_eq_val(m->slots[idx].key, key)) {
+            tky_release(m->slots[idx].key);
+            tky_release(m->slots[idx].val);
+            m->slots[idx].key = tky_unit();
+            m->slots[idx].val = tky_unit();
+            m->slots[idx].state = 2;
+            m->len--;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static int cmp_tky_str_val(const void* a, const void* b) {
+    const TkyVal* va = (const TkyVal*)a;
+    const TkyVal* vb = (const TkyVal*)b;
+    return strcmp(tky_str_cstr(*va), tky_str_cstr(*vb));
+}
+
+TkyVal tky_map_keys(TkyVal map) {
+    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return tky_list_new(0, NULL);
+    TkyMap* m = (TkyMap*)map.obj;
+    if (m->len == 0) return tky_list_new(0, NULL);
+    TkyVal* keys = (TkyVal*)calloc(m->len, sizeof(TkyVal));
+    size_t k = 0;
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->slots[i].state == 1) {
+            keys[k++] = m->slots[i].key;
+        }
+    }
+    qsort(keys, k, sizeof(TkyVal), cmp_tky_str_val);
+    TkyVal list = tky_list_new((uint32_t)k, keys);
+    free(keys);
+    return list;
+}
+
+/* Fs, Env, Proc */
+static int g_argc = 0;
+static char** g_argv = NULL;
+
+void tky_set_args(int argc, char** argv) {
+    g_argc = argc;
+    g_argv = argv;
+}
+
+static TkyStatus tky_make_io_error(const char* msg, TkyOutcome* out) {
+    TkyVal s = tky_str_from_cstr(msg ? msg : "io error");
+    out->value = tky_box_new(TKY_OBJ_ERROR, TKY_BUILTIN_IO_ERROR_TAG, 1, &s);
+    tky_release(s);
+    return TKY_DONE_ERR;
+}
+
+TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    FILE* f = fopen(p, "rb");
+    if (!f) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "failed to open file '%s': %s", p, strerror(errno));
+        return tky_make_io_error(buf, out);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return tky_make_io_error("fseek failed", out);
+    }
+    long sz = ftell(f);
+    if (sz < 0) {
+        fclose(f);
+        return tky_make_io_error("ftell failed", out);
+    }
+    rewind(f);
+    char* data = (char*)malloc((size_t)sz + 1);
+    if (!data) {
+        fclose(f);
+        return tky_make_io_error("out of memory reading file", out);
+    }
+    size_t nread = sz > 0 ? fread(data, 1, (size_t)sz, f) : 0;
+    fclose(f);
+    data[nread] = '\0';
+    out->value = tky_str_new(data, nread);
+    free(data);
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    FILE* f = fopen(p, "wb");
+    if (!f) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "failed to write file '%s': %s", p, strerror(errno));
+        return tky_make_io_error(buf, out);
+    }
+    size_t len = tky_str_len(content);
+    if (len > 0 && fwrite(tky_str_cstr(content), 1, len, f) != len) {
+        fclose(f);
+        return tky_make_io_error("fwrite failed", out);
+    }
+    fclose(f);
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    FILE* f = fopen(p, "wb");
+    if (!f) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "failed to write buf '%s': %s", p, strerror(errno));
+        return tky_make_io_error(msg, out);
+    }
+    if (buf.tag == TKY_TAG_OBJ && buf.obj && buf.obj->kind == TKY_OBJ_BUF) {
+        TkyBuf* b = (TkyBuf*)buf.obj;
+        if (b->len > 0 && fwrite(b->data, 1, b->len, f) != b->len) {
+            fclose(f);
+            return tky_make_io_error("fwrite buf failed", out);
+        }
+    }
+    fclose(f);
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
+static int cmp_cstr_ptr(const void* a, const void* b) {
+    const char* sa = *(const char* const*)a;
+    const char* sb = *(const char* const*)b;
+    return strcmp(sa, sb);
+}
+
+TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    DIR* d = opendir(p);
+    if (!d) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "failed to open dir '%s': %s", p, strerror(errno));
+        return tky_make_io_error(msg, out);
+    }
+    size_t cap = 16;
+    size_t count = 0;
+    char** names = (char**)calloc(cap, sizeof(char*));
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (count == cap) {
+            cap *= 2;
+            names = (char**)realloc(names, cap * sizeof(char*));
+        }
+        names[count++] = strdup(ent->d_name);
+    }
+    closedir(d);
+    if (count > 1) {
+        qsort(names, count, sizeof(char*), cmp_cstr_ptr);
+    }
+    TkyVal* vals = count > 0 ? (TkyVal*)calloc(count, sizeof(TkyVal)) : NULL;
+    for (size_t i = 0; i < count; i++) {
+        vals[i] = tky_str_from_cstr(names[i]);
+        free(names[i]);
+    }
+    free(names);
+    out->value = tky_list_new((uint32_t)count, vals);
+    for (size_t i = 0; i < count; i++) tky_release(vals[i]);
+    free(vals);
+    return TKY_DONE_OK;
+}
+
+bool tky_fs_is_dir(TkyVal path) {
+    struct stat st;
+    if (stat(tky_str_cstr(path), &st) != 0) return false;
+    return S_ISDIR(st.st_mode);
+}
+
+bool tky_fs_exists(TkyVal path) {
+    struct stat st;
+    return stat(tky_str_cstr(path), &st) == 0;
+}
+
+TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    size_t len = strlen(p);
+    if (len == 0) {
+        out->value = tky_unit();
+        return TKY_DONE_OK;
+    }
+    char* tmp = (char*)malloc(len + 1);
+    memcpy(tmp, p, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                char msg[512];
+                snprintf(msg, sizeof(msg), "mkdir '%s' failed: %s", tmp, strerror(errno));
+                free(tmp);
+                return tky_make_io_error(msg, out);
+            }
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "mkdir '%s' failed: %s", tmp, strerror(errno));
+        free(tmp);
+        return tky_make_io_error(msg, out);
+    }
+    free(tmp);
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
+TkyVal tky_env_args(void) {
+    if (g_argc <= 1 || !g_argv) return tky_list_new(0, NULL);
+    uint32_t n = (uint32_t)(g_argc - 1);
+    TkyVal* vals = (TkyVal*)calloc(n, sizeof(TkyVal));
+    for (uint32_t i = 0; i < n; i++) {
+        vals[i] = tky_str_from_cstr(g_argv[i + 1]);
+    }
+    TkyVal list = tky_list_new(n, vals);
+    for (uint32_t i = 0; i < n; i++) tky_release(vals[i]);
+    free(vals);
+    return list;
+}
+
+TkyVal tky_env_get_or(TkyVal key, TkyVal def_val) {
+    const char* val = getenv(tky_str_cstr(key));
+    if (val != NULL) return tky_str_from_cstr(val);
+    return tky_retain(def_val);
+}
+
+TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
+    const char* prog_s = tky_str_cstr(prog);
+    int64_t argc_extra = tky_list_len(args_list);
+    if (argc_extra < 0) argc_extra = 0;
+    size_t total = (size_t)argc_extra + 2;
+    char** argv = (char**)calloc(total, sizeof(char*));
+    TkyVal* retained = argc_extra > 0 ? (TkyVal*)calloc((size_t)argc_extra, sizeof(TkyVal)) : NULL;
+    argv[0] = (char*)prog_s;
+    for (int64_t i = 0; i < argc_extra; i++) {
+        retained[i] = tky_list_get(args_list, i);
+        argv[i + 1] = (char*)tky_str_cstr(retained[i]);
+    }
+    argv[argc_extra + 1] = NULL;
+
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, prog_s, NULL, NULL, argv, environ);
+    for (int64_t i = 0; i < argc_extra; i++) tky_release(retained[i]);
+    free(retained);
+    free(argv);
+    if (rc != 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "failed to spawn '%s': %s", prog_s, strerror(rc));
+        return tky_make_io_error(msg, out);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return tky_make_io_error("waitpid failed", out);
+        }
+    }
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    out->value = tky_int((int64_t)exit_code);
+    return TKY_DONE_OK;
 }
 
 /* Uniform Box for Record, ADT, Tuple, Error, List */
@@ -771,7 +1426,7 @@ static void* timer_thread_main(void* arg) {
 static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk, const TkyEnv* env) {
     size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
     if (page_size == 0) page_size = 4096;
-    size_t usable_stack = 256 * 1024;
+    size_t usable_stack = is_main ? (8 * 1024 * 1024) : (512 * 1024);
     size_t total_size = page_size + usable_stack;
 
     void* mem = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1491,7 +2146,156 @@ void tky_cl_test_assert_true(uint8_t cond) {
     tky_test_assert_true(cond != 0);
 }
 
-int tky_cl_main(TkyMainFn entry) {
+int64_t tky_cl_str_len_i64(const TkyVal* s) {
+    return tky_str_len_i64(*s);
+}
+
+int64_t tky_cl_str_byte_at(const TkyVal* s, int64_t idx) {
+    return tky_str_byte_at(*s, idx);
+}
+
+void tky_cl_str_slice(TkyVal* dst, const TkyVal* s, int64_t start, int64_t end) {
+    tky_cl_store(dst, tky_str_slice(*s, start, end));
+}
+
+void tky_cl_str_from_byte(TkyVal* dst, int64_t b) {
+    tky_cl_store(dst, tky_str_from_byte(b));
+}
+
+int64_t tky_cl_str_parse_int(const TkyVal* s) {
+    return tky_str_parse_int(*s);
+}
+
+uint8_t tky_cl_str_contains(const TkyVal* hay, const TkyVal* needle) {
+    return tky_str_contains(*hay, *needle) ? 1U : 0U;
+}
+
+uint8_t tky_cl_str_starts_with(const TkyVal* s, const TkyVal* prefix) {
+    return tky_str_starts_with(*s, *prefix) ? 1U : 0U;
+}
+
+uint8_t tky_cl_str_ends_with(const TkyVal* s, const TkyVal* suffix) {
+    return tky_str_ends_with(*s, *suffix) ? 1U : 0U;
+}
+
+void tky_cl_str_trim(TkyVal* dst, const TkyVal* s) {
+    tky_cl_store(dst, tky_str_trim(*s));
+}
+
+void tky_cl_str_split(TkyVal* dst, const TkyVal* s, const TkyVal* sep) {
+    tky_cl_store(dst, tky_str_split(*s, *sep));
+}
+
+void tky_cl_buf_new(TkyVal* dst) {
+    tky_cl_store(dst, tky_buf_new());
+}
+
+void tky_cl_buf_push_str(const TkyVal* buf, const TkyVal* s) {
+    tky_buf_push_str(*buf, *s);
+}
+
+void tky_cl_buf_push_byte(const TkyVal* buf, int64_t b) {
+    tky_buf_push_byte(*buf, b);
+}
+
+int64_t tky_cl_buf_len(const TkyVal* buf) {
+    return tky_buf_len(*buf);
+}
+
+void tky_cl_buf_to_string(TkyVal* dst, const TkyVal* buf) {
+    tky_cl_store(dst, tky_buf_to_string(*buf));
+}
+
+void tky_cl_vec_new(TkyVal* dst) {
+    tky_cl_store(dst, tky_vec_new());
+}
+
+void tky_cl_vec_push(const TkyVal* vec, const TkyVal* val) {
+    tky_vec_push(*vec, *val);
+}
+
+void tky_cl_vec_get(TkyVal* dst, const TkyVal* vec, int64_t idx) {
+    tky_cl_store(dst, tky_vec_get(*vec, idx));
+}
+
+void tky_cl_vec_set(const TkyVal* vec, int64_t idx, const TkyVal* val) {
+    tky_vec_set(*vec, idx, *val);
+}
+
+int64_t tky_cl_vec_len(const TkyVal* vec) {
+    return tky_vec_len(*vec);
+}
+
+void tky_cl_vec_to_list(TkyVal* dst, const TkyVal* vec) {
+    tky_cl_store(dst, tky_vec_to_list(*vec));
+}
+
+void tky_cl_map_new(TkyVal* dst) {
+    tky_cl_store(dst, tky_map_new());
+}
+
+void tky_cl_map_set(const TkyVal* map, const TkyVal* key, const TkyVal* val) {
+    tky_map_set(*map, *key, *val);
+}
+
+void tky_cl_map_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val) {
+    tky_cl_store(dst, tky_map_get_or(*map, *key, *def_val));
+}
+
+uint8_t tky_cl_map_has(const TkyVal* map, const TkyVal* key) {
+    return tky_map_has(*map, *key) ? 1U : 0U;
+}
+
+void tky_cl_map_remove(const TkyVal* map, const TkyVal* key) {
+    tky_map_remove(*map, *key);
+}
+
+void tky_cl_map_keys(TkyVal* dst, const TkyVal* map) {
+    tky_cl_store(dst, tky_map_keys(*map));
+}
+
+TkyStatus tky_cl_fs_read_file(const TkyVal* path, TkyOutcome* out) {
+    return tky_fs_read_file(*path, out);
+}
+
+TkyStatus tky_cl_fs_write_file(const TkyVal* path, const TkyVal* content, TkyOutcome* out) {
+    return tky_fs_write_file(*path, *content, out);
+}
+
+TkyStatus tky_cl_fs_write_buf(const TkyVal* path, const TkyVal* buf, TkyOutcome* out) {
+    return tky_fs_write_buf(*path, *buf, out);
+}
+
+TkyStatus tky_cl_fs_list_dir(const TkyVal* path, TkyOutcome* out) {
+    return tky_fs_list_dir(*path, out);
+}
+
+uint8_t tky_cl_fs_is_dir(const TkyVal* path) {
+    return tky_fs_is_dir(*path) ? 1U : 0U;
+}
+
+uint8_t tky_cl_fs_exists(const TkyVal* path) {
+    return tky_fs_exists(*path) ? 1U : 0U;
+}
+
+TkyStatus tky_cl_fs_mkdir_all(const TkyVal* path, TkyOutcome* out) {
+    return tky_fs_mkdir_all(*path, out);
+}
+
+void tky_cl_env_args(TkyVal* dst) {
+    tky_cl_store(dst, tky_env_args());
+}
+
+void tky_cl_env_get_or(TkyVal* dst, const TkyVal* key, const TkyVal* def_val) {
+    tky_cl_store(dst, tky_env_get_or(*key, *def_val));
+}
+
+TkyStatus tky_cl_proc_run(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out) {
+    return tky_proc_run(*prog, *args_list, out);
+}
+
+int tky_cl_main(int argc, char** argv, TkyMainFn entry) {
+    tky_set_args(argc, argv);
     int rc = tky_runtime_run(entry);
     int64_t leaks = tky_live_allocations();
     if (rc == 0 && leaks != 0) {

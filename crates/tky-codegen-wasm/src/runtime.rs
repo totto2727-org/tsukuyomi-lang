@@ -1,6 +1,7 @@
 //! In-Wasm linear memory runtime: allocator, Perceus RC, IBSL v1 Slab,
 //! Box/List/String/Closure/Layer/Ref, Scope.acquireRelease, and safepoints.
 
+use crate::runtime_stdlib::WasmStdlibFeatures;
 use crate::wasm_enc::{BlockType, ExportKind, FuncBody, ValType, WasmModule};
 
 pub const TKY_DONE_OK: i32 = 0;
@@ -23,11 +24,14 @@ pub const TKY_OBJ_ERROR: i32 = 8;
 pub const TKY_OBJ_FIBER: i32 = 9;
 pub const TKY_OBJ_LAYER: i32 = 10;
 pub const TKY_OBJ_REF: i32 = 11;
+pub const TKY_OBJ_BUF: i32 = 12;
+pub const TKY_OBJ_VEC: i32 = 13;
+pub const TKY_OBJ_MAP: i32 = 14;
 
 pub const TKY_MAX_CAPS: i32 = 64;
 pub const TKY_ENV_SIZE: i32 = TKY_MAX_CAPS * 16; // 1024 bytes
 pub const TKY_REDUCTION_BUDGET: i32 = 2048;
-pub const TKY_FIBER_STACK_SIZE: i32 = 65536;
+pub const TKY_FIBER_STACK_SIZE: i32 = 524288;
 
 /// "IBSL" in little-endian u32
 pub const IBSL_MAGIC_LE: i32 = 0x4C53_4249;
@@ -55,6 +59,17 @@ pub struct RuntimeIdx {
     pub host_fiber_handle_drop: u32,
     pub host_call_js_closure: u32,
     pub host_assert_fail: u32,
+    // Conditional stdlib host imports
+    pub host_fs_read_file: Option<u32>,
+    pub host_fs_write_file: Option<u32>,
+    pub host_fs_write_buf: Option<u32>,
+    pub host_fs_list_dir: Option<u32>,
+    pub host_fs_is_dir: Option<u32>,
+    pub host_fs_exists: Option<u32>,
+    pub host_fs_mkdir_all: Option<u32>,
+    pub host_env_args: Option<u32>,
+    pub host_env_get_or: Option<u32>,
+    pub host_proc_run: Option<u32>,
 
     // Runtime functions
     pub alloc_raw: u32,
@@ -103,11 +118,43 @@ pub struct RuntimeIdx {
     pub make_js_closure: u32,
     pub test_assert_eq: u32,
     pub test_assert_true: u32,
+    // Self-hosting stdlib in-Wasm functions
+    pub str_len: u32,
+    pub str_byte_at: u32,
+    pub str_slice: u32,
+    pub str_from_byte: u32,
+    pub str_parse_int: u32,
+    pub str_contains: u32,
+    pub str_starts_with: u32,
+    pub str_ends_with: u32,
+    pub str_trim: u32,
+    pub str_split: u32,
+    pub buf_new: u32,
+    pub buf_reserve: u32,
+    pub buf_push_str: u32,
+    pub buf_push_byte: u32,
+    pub buf_len: u32,
+    pub buf_to_string: u32,
+    pub vec_new: u32,
+    pub vec_push: u32,
+    pub vec_get: u32,
+    pub vec_set: u32,
+    pub vec_len: u32,
+    pub vec_to_list: u32,
+    pub str_hash: u32,
+    pub str_cmp: u32,
+    pub map_new: u32,
+    pub map_rehash: u32,
+    pub map_set: u32,
+    pub map_get_or: u32,
+    pub map_has: u32,
+    pub map_remove: u32,
+    pub map_keys: u32,
 }
 
 impl RuntimeIdx {
     /// Register all host imports, globals, and declare runtime function signatures.
-    pub fn declare_all(m: &mut WasmModule, heap_base: u32) -> Self {
+    pub fn declare_all(m: &mut WasmModule, heap_base: u32, feat: WasmStdlibFeatures) -> Self {
         use ValType::*;
 
         let g_heap_ptr = m.add_global_i32(true, heap_base as i32);
@@ -157,6 +204,63 @@ impl RuntimeIdx {
             vec![I32, I32, I64, I32, I64],
             vec![],
         );
+
+        let (
+            host_fs_read_file,
+            host_fs_write_file,
+            host_fs_write_buf,
+            host_fs_list_dir,
+            host_fs_is_dir,
+            host_fs_exists,
+            host_fs_mkdir_all,
+        ) = if feat.uses_fs {
+            (
+                Some(m.add_import_func("tky_host", "fs_read_file", vec![I32, I32, I32], vec![I32])),
+                Some(m.add_import_func(
+                    "tky_host",
+                    "fs_write_file",
+                    vec![I32, I32, I32, I32, I32],
+                    vec![I32],
+                )),
+                Some(m.add_import_func(
+                    "tky_host",
+                    "fs_write_buf",
+                    vec![I32, I32, I32, I32],
+                    vec![I32],
+                )),
+                Some(m.add_import_func("tky_host", "fs_list_dir", vec![I32, I32, I32], vec![I32])),
+                Some(m.add_import_func("tky_host", "fs_is_dir", vec![I32, I32], vec![I32])),
+                Some(m.add_import_func("tky_host", "fs_exists", vec![I32, I32], vec![I32])),
+                Some(m.add_import_func("tky_host", "fs_mkdir_all", vec![I32, I32, I32], vec![I32])),
+            )
+        } else {
+            (None, None, None, None, None, None, None)
+        };
+
+        let (host_env_args, host_env_get_or) = if feat.uses_env {
+            (
+                Some(m.add_import_func("tky_host", "env_args", vec![], vec![I32])),
+                Some(m.add_import_func(
+                    "tky_host",
+                    "env_get_or",
+                    vec![I32, I32, I32, I64, I32],
+                    vec![],
+                )),
+            )
+        } else {
+            (None, None)
+        };
+
+        let host_proc_run = if feat.uses_proc {
+            Some(m.add_import_func(
+                "tky_host",
+                "proc_run",
+                vec![I32, I32, I32, I32],
+                vec![I32],
+            ))
+        } else {
+            None
+        };
 
         // Runtime defined functions
         let alloc_raw = m.declare_func(vec![I32, I32], vec![I32]);
@@ -209,6 +313,37 @@ impl RuntimeIdx {
         let make_js_closure = m.declare_func(vec![I32], vec![I32]);
         let test_assert_eq = m.declare_func(vec![I32, I64, I32, I64], vec![]);
         let test_assert_true = m.declare_func(vec![I32], vec![]);
+        let str_len = m.declare_func(vec![I32, I64], vec![I64]);
+        let str_byte_at = m.declare_func(vec![I32, I64, I64], vec![I64]);
+        let str_slice = m.declare_func(vec![I32, I64, I64, I64], vec![I32]);
+        let str_from_byte = m.declare_func(vec![I64], vec![I32]);
+        let str_parse_int = m.declare_func(vec![I32, I64], vec![I64]);
+        let str_contains = m.declare_func(vec![I32, I64, I32, I64], vec![I32]);
+        let str_starts_with = m.declare_func(vec![I32, I64, I32, I64], vec![I32]);
+        let str_ends_with = m.declare_func(vec![I32, I64, I32, I64], vec![I32]);
+        let str_trim = m.declare_func(vec![I32, I64], vec![I32]);
+        let str_split = m.declare_func(vec![I32, I64, I32, I64], vec![I32]);
+        let buf_new = m.declare_func(vec![], vec![I32]);
+        let buf_reserve = m.declare_func(vec![I32, I32], vec![]);
+        let buf_push_str = m.declare_func(vec![I32, I64, I32, I64], vec![]);
+        let buf_push_byte = m.declare_func(vec![I32, I64, I64], vec![]);
+        let buf_len = m.declare_func(vec![I32, I64], vec![I64]);
+        let buf_to_string = m.declare_func(vec![I32, I64], vec![I32]);
+        let vec_new = m.declare_func(vec![], vec![I32]);
+        let vec_push = m.declare_func(vec![I32, I64, I32, I64], vec![]);
+        let vec_get = m.declare_func(vec![I32, I64, I64, I32], vec![]);
+        let vec_set = m.declare_func(vec![I32, I64, I64, I32, I64], vec![]);
+        let vec_len = m.declare_func(vec![I32, I64], vec![I64]);
+        let vec_to_list = m.declare_func(vec![I32, I64], vec![I32]);
+        let str_hash = m.declare_func(vec![I32], vec![I32]);
+        let str_cmp = m.declare_func(vec![I32, I32], vec![I32]);
+        let map_new = m.declare_func(vec![], vec![I32]);
+        let map_rehash = m.declare_func(vec![I32, I32], vec![]);
+        let map_set = m.declare_func(vec![I32, I64, I32, I64, I32, I64], vec![]);
+        let map_get_or = m.declare_func(vec![I32, I64, I32, I64, I32, I64, I32], vec![]);
+        let map_has = m.declare_func(vec![I32, I64, I32, I64], vec![I32]);
+        let map_remove = m.declare_func(vec![I32, I64, I32, I64], vec![]);
+        let map_keys = m.declare_func(vec![I32, I64], vec![I32]);
 
         // Export memory and JS runtime helpers
         m.add_export("memory", ExportKind::Memory, 0);
@@ -250,6 +385,16 @@ impl RuntimeIdx {
             host_fiber_handle_drop,
             host_call_js_closure,
             host_assert_fail,
+            host_fs_read_file,
+            host_fs_write_file,
+            host_fs_write_buf,
+            host_fs_list_dir,
+            host_fs_is_dir,
+            host_fs_exists,
+            host_fs_mkdir_all,
+            host_env_args,
+            host_env_get_or,
+            host_proc_run,
             alloc_raw,
             free_raw,
             memzero,
@@ -296,6 +441,37 @@ impl RuntimeIdx {
             make_js_closure,
             test_assert_eq,
             test_assert_true,
+            str_len,
+            str_byte_at,
+            str_slice,
+            str_from_byte,
+            str_parse_int,
+            str_contains,
+            str_starts_with,
+            str_ends_with,
+            str_trim,
+            str_split,
+            buf_new,
+            buf_reserve,
+            buf_push_str,
+            buf_push_byte,
+            buf_len,
+            buf_to_string,
+            vec_new,
+            vec_push,
+            vec_get,
+            vec_set,
+            vec_len,
+            vec_to_list,
+            str_hash,
+            str_cmp,
+            map_new,
+            map_rehash,
+            map_set,
+            map_get_or,
+            map_has,
+            map_remove,
+            map_keys,
         }
     }
 
@@ -347,6 +523,7 @@ impl RuntimeIdx {
         self.emit_make_js_closure(m);
         self.emit_test_assert_eq(m);
         self.emit_test_assert_true(m);
+        self.emit_stdlib_all(m);
     }
 
     // ---- Allocator: alloc_raw(size: i32, align: i32) -> i32 ----
@@ -858,6 +1035,141 @@ impl RuntimeIdx {
         b.local_get(0);
         b.i32_load(2, 16);
         b.call(self.host_fiber_handle_drop);
+        b.end();
+
+        // Buf(12): data_ptr at offset 24
+        b.local_get(kind);
+        b.i32_const(TKY_OBJ_BUF);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.i32_load(2, 24);
+        b.local_tee(elem_ptr);
+        b.i32_const(0);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.local_get(elem_ptr);
+        b.call(self.free_raw);
+        b.end();
+        b.end();
+
+        // Vec(13): len at offset 16, data_ptr at offset 24 (each 16B TkyVal)
+        b.local_get(kind);
+        b.i32_const(TKY_OBJ_VEC);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.i32_load(2, 16);
+        b.local_set(len);
+        b.local_get(0);
+        b.i32_load(2, 24);
+        b.local_set(elem_ptr);
+        b.local_get(elem_ptr);
+        b.i32_const(0);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.i32_const(0);
+        b.local_set(i);
+        let vd = b.block(BlockType::Empty);
+        let vl = b.loop_(BlockType::Empty);
+        b.local_get(i);
+        b.local_get(len);
+        b.i32_ge_u();
+        b.br_if_to(vd);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(16);
+        b.i32_mul();
+        b.i32_add();
+        b.i32_load(2, 0);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(16);
+        b.i32_mul();
+        b.i32_add();
+        b.i64_load(3, 8);
+        b.call(self.release);
+        b.local_get(i);
+        b.i32_const(1);
+        b.i32_add();
+        b.local_set(i);
+        b.br_to(vl);
+        b.end();
+        b.end();
+        b.local_get(elem_ptr);
+        b.call(self.free_raw);
+        b.end();
+        b.end();
+
+        // Map(14): cap at offset 24, slots_ptr at offset 28 (each 40B)
+        b.local_get(kind);
+        b.i32_const(TKY_OBJ_MAP);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(0);
+        b.i32_load(2, 24);
+        b.local_set(len);
+        b.local_get(0);
+        b.i32_load(2, 28);
+        b.local_set(elem_ptr);
+        b.local_get(elem_ptr);
+        b.i32_const(0);
+        b.i32_ne();
+        b.if_(BlockType::Empty);
+        b.i32_const(0);
+        b.local_set(i);
+        let md = b.block(BlockType::Empty);
+        let ml = b.loop_(BlockType::Empty);
+        b.local_get(i);
+        b.local_get(len);
+        b.i32_ge_u();
+        b.br_if_to(md);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(40);
+        b.i32_mul();
+        b.i32_add();
+        b.i32_load(2, 0);
+        b.i32_const(1);
+        b.i32_eq();
+        b.if_(BlockType::Empty);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(40);
+        b.i32_mul();
+        b.i32_add();
+        b.i32_load(2, 8);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(40);
+        b.i32_mul();
+        b.i32_add();
+        b.i64_load(3, 16);
+        b.call(self.release);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(40);
+        b.i32_mul();
+        b.i32_add();
+        b.i32_load(2, 24);
+        b.local_get(elem_ptr);
+        b.local_get(i);
+        b.i32_const(40);
+        b.i32_mul();
+        b.i32_add();
+        b.i64_load(3, 32);
+        b.call(self.release);
+        b.end();
+        b.local_get(i);
+        b.i32_const(1);
+        b.i32_add();
+        b.local_set(i);
+        b.br_to(ml);
+        b.end();
+        b.end();
+        b.local_get(elem_ptr);
+        b.call(self.free_raw);
+        b.end();
         b.end();
 
         // Free memory & decrement g_live_allocs

@@ -3,6 +3,7 @@
 pub mod compile;
 pub mod js_wrapper;
 pub mod runtime;
+pub mod runtime_stdlib;
 pub mod wasm_enc;
 
 use std::fs;
