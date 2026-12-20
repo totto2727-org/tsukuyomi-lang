@@ -1,0 +1,615 @@
+-- Pure Sans-IO XML / HTML / SVG tokenizer, entity decoder, tree parser, and streaming tokenizer
+
+fn xmlErr : XmlErrorKind -> Int -> String -> a ! [XmlError]
+fn xmlErr kind offset msg =
+  raise (XmlError { kind = kind, offset = offset, message = msg })
+
+fn isWs : Int -> Bool
+fn isWs b = b == 32 || b == 9 || b == 10 || b == 13
+
+fn skipWs : String -> Int -> Int -> Int
+fn skipWs s i n =
+  if i < n && isWs (@str.byteAt s i) then skipWs s (i + 1) n else i
+
+fn isNameChar : Int -> Bool
+fn isNameChar b =
+  (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) ||
+  b == 95 || b == 45 || b == 58 || b == 46
+
+fn scanNameEnd : String -> Int -> Int -> Int
+fn scanNameEnd s i n =
+  if i < n && isNameChar (@str.byteAt s i) then scanNameEnd s (i + 1) n else i
+
+fn toLowerByte : Int -> Int
+fn toLowerByte b = if b >= 65 && b <= 90 then b + 32 else b
+
+fn lowerLoop : String -> Int -> Int -> MutableBuffer -> String
+fn lowerLoop s i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushByte buf (toLowerByte (@str.byteAt s i))
+    lowerLoop s (i + 1) n buf
+
+fn lowerStr : String -> String
+fn lowerStr s = lowerLoop s 0 (@str.len s) (@mutableBuffer.new ())
+
+fn isStrictFlavor : XmlFlavor -> Bool
+fn isStrictFlavor f =
+  match f with
+    | FlavorHtml -> false
+    | _ -> true
+
+fn isHtmlFlavor : XmlFlavor -> Bool
+fn isHtmlFlavor f =
+  match f with
+    | FlavorHtml -> true
+    | _ -> false
+
+fn isHtmlVoidTag : String -> Bool
+fn isHtmlVoidTag name =
+  let l = lowerStr name
+  l == "area" || l == "base" || l == "br" || l == "col" ||
+  l == "embed" || l == "hr" || l == "img" || l == "input" ||
+  l == "link" || l == "meta" || l == "param" || l == "source" ||
+  l == "track" || l == "wbr"
+
+fn isAllWhitespace : String -> Int -> Int -> Bool
+fn isAllWhitespace s i n =
+  if i >= n then true
+  else if isWs (@str.byteAt s i) then isAllWhitespace s (i + 1) n
+  else false
+
+fn pushUtf8 : MutableBuffer -> Int -> Unit
+fn pushUtf8 buf cp =
+  if cp < 128 then
+    @mutableBuffer.pushByte buf cp
+  else if cp < 2048 then
+    let _ = @mutableBuffer.pushByte buf (192 + (cp / 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+  else if cp < 65536 then
+    let _ = @mutableBuffer.pushByte buf (224 + (cp / 4096))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + (cp / 262144))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 4096) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+
+fn parseDecDigits : String -> Int -> Int -> Int -> Int
+fn parseDecDigits s i n acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAt s i
+    if b >= 48 && b <= 57 then
+      parseDecDigits s (i + 1) n (acc * 10 + (b - 48))
+    else -1
+
+fn parseHexDigits : String -> Int -> Int -> Int -> Int
+fn parseHexDigits s i n acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAt s i
+    let d =
+      if b >= 48 && b <= 57 then b - 48
+      else if b >= 97 && b <= 102 then b - 97 + 10
+      else if b >= 65 && b <= 70 then b - 65 + 10
+      else -1
+    if d < 0 then -1
+    else parseHexDigits s (i + 1) n (acc * 16 + d)
+
+fn findByte : String -> Int -> Int -> Int -> Int
+fn findByte s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else findByte s target (i + 1) n
+
+fn findSubstr : String -> String -> Int -> Int -> Int
+fn findSubstr s needle i n =
+  let nl = @str.len needle
+  if nl == 0 then i
+  else if i + nl > n then -1
+  else if @str.slice s i (i + nl) == needle then i
+  else findSubstr s needle (i + 1) n
+
+-- ---- Entity Decoding ----
+
+fn namedEntityCode : XmlFlavor -> String -> Int
+fn namedEntityCode flavor name =
+  if name == "amp" then 38
+  else if name == "lt" then 60
+  else if name == "gt" then 62
+  else if name == "quot" then 34
+  else if name == "apos" then 39
+  else
+    match flavor with
+      | FlavorXml -> -1
+      | _ ->
+        if name == "nbsp" then 160
+        else if name == "copy" then 169
+        else if name == "reg" then 174
+        else if name == "trade" then 8482
+        else if name == "mdash" then 8212
+        else if name == "ndash" then 8211
+        else if name == "hellip" then 8230
+        else if name == "lsquo" then 8216
+        else if name == "rsquo" then 8217
+        else if name == "ldquo" then 8220
+        else if name == "rdquo" then 8221
+        else if name == "times" then 215
+        else if name == "divide" then 247
+        else if name == "euro" then 8364
+        else if name == "yen" then 165
+        else if name == "deg" then 176
+        else if name == "plusmn" then 177
+        else if name == "middot" then 183
+        else if name == "laquo" then 171
+        else if name == "raquo" then 187
+        else -1
+
+fn decodeEntitiesLoop :
+  XmlFlavor -> String -> Int -> Int -> Int -> MutableBuffer -> String ! [XmlError]
+fn decodeEntitiesLoop flavor s i n baseOffset buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    if b != 38 then
+      let _ = @mutableBuffer.pushByte buf b
+      decodeEntitiesLoop flavor s (i + 1) n baseOffset buf
+    else
+      let semi = findByte s 59 (i + 1) n
+      if semi < 0 || semi == i + 1 then
+        if isStrictFlavor flavor then
+          xmlErr InvalidEntity (baseOffset + i) "unterminated or empty entity reference"
+        else
+          let _ = @mutableBuffer.pushByte buf 38
+          decodeEntitiesLoop flavor s (i + 1) n baseOffset buf
+      else
+        let ent = @str.slice s (i + 1) semi
+        let cp =
+          if @str.byteAt ent 0 == 35 then
+            let en = @str.len ent
+            if en >= 2 && (@str.byteAt ent 1 == 120 || @str.byteAt ent 1 == 88) then
+              if en == 2 then -1
+              else parseHexDigits ent 2 en 0
+            else if en >= 2 then
+              parseDecDigits ent 1 en 0
+            else -1
+          else
+            namedEntityCode flavor ent
+        if cp > 0 && cp <= 1114111 && not (cp >= 55296 && cp <= 57343) then
+          let _ = pushUtf8 buf cp
+          decodeEntitiesLoop flavor s (semi + 1) n baseOffset buf
+        else if isStrictFlavor flavor then
+          xmlErr InvalidEntity (baseOffset + i) ("invalid entity '&" ++ ent ++ ";'")
+        else
+          let _ = @mutableBuffer.pushStr buf ("&" ++ ent ++ ";")
+          decodeEntitiesLoop flavor s (semi + 1) n baseOffset buf
+
+pub fn decodeEntities : XmlFlavor -> String -> Int -> String ! [XmlError]
+pub fn decodeEntities flavor input baseOffset =
+  if not (@str.contains input "&") then input
+  else decodeEntitiesLoop flavor input 0 (@str.len input) baseOffset (@mutableBuffer.new ())
+
+-- ---- Attribute Parsing ----
+
+fn hasAttrName : MutableArray XmlAttr -> String -> Bool -> Int -> Int -> Bool
+fn hasAttrName attrs target ci i n =
+  if i >= n then false
+  else
+    let a = @mutableArray.get attrs i
+    let matched = if ci then lowerStr a.name == lowerStr target else a.name == target
+    if matched then true else hasAttrName attrs target ci (i + 1) n
+
+fn scanUnquotedAttrEnd : String -> Int -> Int -> Int
+fn scanUnquotedAttrEnd s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAt s i
+    if isWs b || b == 62 || (b == 47 && i + 1 < n && @str.byteAt s (i + 1) == 62) then i
+    else scanUnquotedAttrEnd s (i + 1) n
+
+fn parseAttrsLoop :
+  XmlOptions -> String -> Int -> Int -> Int -> MutableArray XmlAttr -> (Int, Bool) ! [XmlError]
+fn parseAttrsLoop opts s i n baseOffset acc =
+  let p = skipWs s i n
+  if p >= n then
+    xmlErr UnexpectedEof (baseOffset + p) "unterminated start tag"
+  else
+    let b = @str.byteAt s p
+    if b == 62 then
+      (p + 1, false)
+    else if b == 47 then
+      if p + 1 < n && @str.byteAt s (p + 1) == 62 then
+        (p + 2, true)
+      else
+        xmlErr MalformedTag (baseOffset + p) "expected '>' after '/' in tag"
+    else
+      let nameEnd = scanNameEnd s p n
+      if nameEnd == p then
+        xmlErr InvalidAttribute (baseOffset + p) "expected attribute name"
+      else
+        let rawName = @str.slice s p nameEnd
+        let attrName = if isHtmlFlavor opts.flavor then lowerStr rawName else rawName
+        let pEq = skipWs s nameEnd n
+        let (nextPos, decodedVal) =
+          if pEq >= n || @str.byteAt s pEq != 61 then
+            if isHtmlFlavor opts.flavor then
+              (pEq, "")
+            else
+              xmlErr InvalidAttribute (baseOffset + pEq) ("expected '=' after attribute '" ++ attrName ++ "'")
+          else
+            let pv = skipWs s (pEq + 1) n
+            if pv >= n then
+              xmlErr UnexpectedEof (baseOffset + pv) "expected attribute value"
+            else
+              let qb = @str.byteAt s pv
+              if qb == 34 || qb == 39 then
+                let qEnd = findByte s qb (pv + 1) n
+                if qEnd < 0 then
+                  xmlErr InvalidAttribute (baseOffset + pv) "unterminated quoted attribute value"
+                else
+                  let rawVal = @str.slice s (pv + 1) qEnd
+                  let val = decodeEntities opts.flavor rawVal (baseOffset + pv + 1)
+                  (qEnd + 1, val)
+              else if not (isStrictFlavor opts.flavor) then
+                let vEnd = scanUnquotedAttrEnd s pv n
+                let rawVal = @str.slice s pv vEnd
+                let val = decodeEntities opts.flavor rawVal (baseOffset + pv)
+                (vEnd, val)
+              else
+                xmlErr InvalidAttribute (baseOffset + pv) ("attribute '" ++ attrName ++ "' must be quoted in strict mode")
+        let _ =
+          if opts.strictAttributes && hasAttrName acc attrName (isHtmlFlavor opts.flavor) 0 (@mutableArray.len acc) then
+            xmlErr DuplicateAttribute (baseOffset + p) ("duplicate attribute '" ++ attrName ++ "'")
+          else
+            @mutableArray.push acc (XmlAttr { name = attrName, value = decodedVal })
+        parseAttrsLoop opts s nextPos n baseOffset acc
+
+-- ---- Tokenizer ----
+
+fn tokenizeLoop :
+  XmlOptions -> String -> Int -> Int -> Int -> Bool -> MutableArray XmlToken -> (Int, Array XmlToken) ! [XmlError]
+fn tokenizeLoop opts s pos n baseOffset streaming out =
+  if pos >= n then
+    (pos, @mutableArray.toArray out)
+  else
+    let b = @str.byteAt s pos
+    if b == 60 then
+      if pos + 1 >= n then
+        if streaming then
+          (pos, @mutableArray.toArray out)
+        else
+          xmlErr UnexpectedEof (baseOffset + pos) "unexpected '<' at end of input"
+      else if pos + 4 <= n && @str.slice s pos (pos + 4) == "<!--" then
+        let endC = findSubstr s "-->" (pos + 4) n
+        if endC < 0 then
+          if streaming then
+            (pos, @mutableArray.toArray out)
+          else
+            xmlErr UnterminatedComment (baseOffset + pos) "unterminated comment"
+        else
+          let body = @str.slice s (pos + 4) endC
+          let _ =
+            if isStrictFlavor opts.flavor && @str.contains body "--" then
+              xmlErr MalformedTag (baseOffset + pos + 4) "comment body must not contain '--' in XML"
+            else ()
+          let _ = @mutableArray.push out (TokComment body)
+          tokenizeLoop opts s (endC + 3) n baseOffset streaming out
+      else if streaming && pos + 4 > n && @str.startsWith "<!--" (@str.slice s pos n) then
+        (pos, @mutableArray.toArray out)
+      else if pos + 9 <= n && @str.slice s pos (pos + 9) == "<![CDATA[" then
+        let endCd = findSubstr s "]]>" (pos + 9) n
+        if endCd < 0 then
+          if streaming then
+            (pos, @mutableArray.toArray out)
+          else
+            xmlErr UnterminatedCData (baseOffset + pos) "unterminated CDATA section"
+        else
+          let body = @str.slice s (pos + 9) endCd
+          let _ = @mutableArray.push out (TokCData body)
+          tokenizeLoop opts s (endCd + 3) n baseOffset streaming out
+      else if streaming && pos + 9 > n && @str.startsWith "<![CDATA[" (@str.slice s pos n) then
+        (pos, @mutableArray.toArray out)
+      else if @str.byteAt s (pos + 1) == 63 then
+        let endPi = findSubstr s "?>" (pos + 2) n
+        if endPi < 0 then
+          if streaming then
+            (pos, @mutableArray.toArray out)
+          else
+            xmlErr UnterminatedPi (baseOffset + pos) "unterminated processing instruction"
+        else
+          let targetEnd = scanNameEnd s (pos + 2) endPi
+          let target = @str.slice s (pos + 2) targetEnd
+          if @str.len target == 0 then
+            xmlErr MalformedTag (baseOffset + pos + 2) "empty processing instruction target"
+          else
+            let dataStart = skipWs s targetEnd endPi
+            let data = @str.slice s dataStart endPi
+            let _ = @mutableArray.push out (TokPi target data)
+            tokenizeLoop opts s (endPi + 2) n baseOffset streaming out
+      else if @str.byteAt s (pos + 1) == 33 then
+        let gt = findByte s 62 (pos + 2) n
+        if gt < 0 then
+          if streaming then
+            (pos, @mutableArray.toArray out)
+          else
+            xmlErr MalformedTag (baseOffset + pos) "unterminated declaration"
+        else
+          let inner = @str.trim (@str.slice s (pos + 2) gt)
+          let _ = @mutableArray.push out (TokDoctype inner)
+          tokenizeLoop opts s (gt + 1) n baseOffset streaming out
+      else if @str.byteAt s (pos + 1) == 47 then
+        let gt = findByte s 62 (pos + 2) n
+        if gt < 0 then
+          if streaming then
+            (pos, @mutableArray.toArray out)
+          else
+            xmlErr MalformedTag (baseOffset + pos) "unterminated closing tag"
+        else
+          let nameEnd = scanNameEnd s (pos + 2) gt
+          let rawName = @str.slice s (pos + 2) nameEnd
+          let afterName = skipWs s nameEnd gt
+          if @str.len rawName == 0 || afterName != gt then
+            xmlErr MalformedTag (baseOffset + pos) "malformed closing tag"
+          else
+            let tagName = if isHtmlFlavor opts.flavor then lowerStr rawName else rawName
+            let _ = @mutableArray.push out (TokCloseTag tagName)
+            tokenizeLoop opts s (gt + 1) n baseOffset streaming out
+      else
+        let tagEnd = findOpenTagClose s (pos + 1) n
+        if tagEnd < 0 then
+          if streaming then
+            (pos, @mutableArray.toArray out)
+          else
+            xmlErr UnexpectedEof (baseOffset + pos) "unterminated opening tag"
+        else
+          let nameEnd = scanNameEnd s (pos + 1) (tagEnd + 1)
+          if nameEnd == pos + 1 then
+            xmlErr MalformedTag (baseOffset + pos) "expected tag name after '<'"
+          else
+            let rawName = @str.slice s (pos + 1) nameEnd
+            let tagName = if isHtmlFlavor opts.flavor then lowerStr rawName else rawName
+            let attrs = @mutableArray.new ()
+            let (afterTag, selfClose) = parseAttrsLoop opts s nameEnd (tagEnd + 1) baseOffset attrs
+            let _ = @mutableArray.push out (TokOpenTag tagName (@mutableArray.toArray attrs) selfClose)
+            tokenizeLoop opts s afterTag n baseOffset streaming out
+    else
+      let lt = findByte s 60 pos n
+      let rawEnd = if lt < 0 then n else lt
+      let safeEnd =
+        if streaming && lt < 0 then
+          holdBackPartialEntity s pos rawEnd
+        else
+          rawEnd
+      if safeEnd > pos then
+        let rawText = @str.slice s pos safeEnd
+        let decoded = decodeEntities opts.flavor rawText (baseOffset + pos)
+        let _ =
+          if opts.preserveWhitespace || not (isAllWhitespace decoded 0 (@str.len decoded)) then
+            @mutableArray.push out (TokText decoded)
+          else ()
+        if safeEnd < rawEnd then
+          (safeEnd, @mutableArray.toArray out)
+        else
+          tokenizeLoop opts s safeEnd n baseOffset streaming out
+      else
+        (pos, @mutableArray.toArray out)
+
+fn findOpenTagClose : String -> Int -> Int -> Int
+fn findOpenTagClose s i n =
+  findOpenTagCloseQuote s i n 0
+
+fn findOpenTagCloseQuote : String -> Int -> Int -> Int -> Int
+fn findOpenTagCloseQuote s i n quote =
+  if i >= n then -1
+  else
+    let b = @str.byteAt s i
+    if quote != 0 then
+      if b == quote then findOpenTagCloseQuote s (i + 1) n 0
+      else findOpenTagCloseQuote s (i + 1) n quote
+    else if b == 34 || b == 39 then
+      findOpenTagCloseQuote s (i + 1) n b
+    else if b == 62 then i
+    else findOpenTagCloseQuote s (i + 1) n 0
+
+fn holdBackPartialEntity : String -> Int -> Int -> Int
+fn holdBackPartialEntity s startPos endPos =
+  let scanFrom = if endPos - 16 > startPos then endPos - 16 else startPos
+  let ampIdx = findLastByte s 38 (endPos - 1) scanFrom
+  if ampIdx < 0 then endPos
+  else
+    let semiIdx = findByte s 59 (ampIdx + 1) endPos
+    if semiIdx >= 0 then endPos else ampIdx
+
+fn findLastByte : String -> Int -> Int -> Int -> Int
+fn findLastByte s target i floor =
+  if i < floor then -1
+  else if @str.byteAt s i == target then i
+  else findLastByte s target (i - 1) floor
+
+pub fn tokenizeWith : XmlOptions -> String -> Array XmlToken ! [XmlError]
+pub fn tokenizeWith opts input =
+  let (_, tokens) = tokenizeLoop opts input 0 (@str.len input) 0 false (@mutableArray.new ())
+  tokens
+
+pub fn tokenize : String -> Array XmlToken ! [XmlError]
+pub fn tokenize input = tokenizeWith (xmlOptions ()) input
+
+-- ---- Tree Parser ----
+
+record OpenFrame {
+  name : String,
+  attrs : Array XmlAttr,
+  children : MutableArray XmlNode
+}
+
+fn pushNodeToCurrent : MutableArray OpenFrame -> MutableArray XmlNode -> XmlNode -> Unit
+fn pushNodeToCurrent stack roots node =
+  let sl = @mutableArray.len stack
+  if sl == 0 then
+    @mutableArray.push roots node
+  else
+    let top = @mutableArray.get stack (sl - 1)
+    @mutableArray.push top.children node
+
+fn popFrameIntoNode : MutableArray OpenFrame -> MutableArray XmlNode -> Unit
+fn popFrameIntoNode stack roots =
+  let sl = @mutableArray.len stack
+  if sl == 0 then ()
+  else
+    let top = @mutableArray.get stack (sl - 1)
+    let _ = shrinkStack stack (sl - 1)
+    let elem = XmlElement {
+      name = top.name,
+      attrs = top.attrs,
+      children = @mutableArray.toArray top.children
+    }
+    pushNodeToCurrent stack roots (NodeElement elem)
+
+fn shrinkStack : MutableArray OpenFrame -> Int -> Unit
+fn shrinkStack stack newLen =
+  let curLen = @mutableArray.len stack
+  if curLen <= newLen then ()
+  else
+    let kept = copyFrames stack 0 newLen (@mutableArray.new ())
+    let _ = @mutableArray.clear stack
+    copyFramesInto kept 0 newLen stack
+
+fn copyFrames : MutableArray OpenFrame -> Int -> Int -> MutableArray OpenFrame -> MutableArray OpenFrame
+fn copyFrames src i n dst =
+  if i >= n then dst
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    copyFrames src (i + 1) n dst
+
+fn copyFramesInto : MutableArray OpenFrame -> Int -> Int -> MutableArray OpenFrame -> Unit
+fn copyFramesInto src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    copyFramesInto src (i + 1) n dst
+
+fn findOpenFrameIdx : MutableArray OpenFrame -> String -> Int -> Int
+fn findOpenFrameIdx stack target idx =
+  if idx < 0 then -1
+  else
+    let frame = @mutableArray.get stack idx
+    if frame.name == target then idx
+    else findOpenFrameIdx stack target (idx - 1)
+
+fn closeFramesDownTo : MutableArray OpenFrame -> MutableArray XmlNode -> Int -> Unit
+fn closeFramesDownTo stack roots targetIdx =
+  let sl = @mutableArray.len stack
+  if sl <= targetIdx then ()
+  else
+    let _ = popFrameIntoNode stack roots
+    closeFramesDownTo stack roots targetIdx
+
+fn buildTreeLoop :
+  XmlOptions -> Array XmlToken -> Int -> Int -> MutableArray OpenFrame -> MutableArray XmlNode -> Unit ! [XmlError]
+fn buildTreeLoop opts tokens i n stack roots =
+  if i >= n then
+    if @mutableArray.len stack == 0 then ()
+    else if isStrictFlavor opts.flavor then
+      let top = @mutableArray.get stack (@mutableArray.len stack - 1)
+      xmlErr UnclosedTag i ("unclosed element '<" ++ top.name ++ ">'")
+    else
+      closeFramesDownTo stack roots 0
+  else
+    let tok = @array.get tokens i
+    let _ =
+      match tok with
+        | TokOpenTag name attrs selfClose ->
+          let isVoid = isHtmlFlavor opts.flavor && isHtmlVoidTag name
+          if selfClose || isVoid then
+            let elem = XmlElement { name = name, attrs = attrs, children = @array.empty () }
+            pushNodeToCurrent stack roots (NodeElement elem)
+          else if @mutableArray.len stack >= opts.maxDepth then
+            xmlErr DepthLimitExceeded i ("maximum XML nesting depth exceeded at '<" ++ name ++ ">'")
+          else
+            @mutableArray.push stack (OpenFrame { name = name, attrs = attrs, children = @mutableArray.new () })
+        | TokCloseTag name ->
+          let sl = @mutableArray.len stack
+          if sl == 0 then
+            if isStrictFlavor opts.flavor then
+              xmlErr UnexpectedClosingTag i ("unexpected closing tag '</" ++ name ++ ">'")
+            else ()
+          else
+            let top = @mutableArray.get stack (sl - 1)
+            if top.name == name then
+              popFrameIntoNode stack roots
+            else if isStrictFlavor opts.flavor then
+              xmlErr MismatchedClosingTag i ("mismatched closing tag '</" ++ name ++ ">', expected '</" ++ top.name ++ ">'")
+            else
+              let matchIdx = findOpenFrameIdx stack name (sl - 1)
+              if matchIdx >= 0 then
+                closeFramesDownTo stack roots matchIdx
+              else ()
+        | TokText t -> pushNodeToCurrent stack roots (NodeText t)
+        | TokComment c -> pushNodeToCurrent stack roots (NodeComment c)
+        | TokCData d -> pushNodeToCurrent stack roots (NodeCData d)
+        | TokPi target data -> pushNodeToCurrent stack roots (NodePi target data)
+        | TokDoctype dt -> pushNodeToCurrent stack roots (NodeDoctype dt)
+    buildTreeLoop opts tokens (i + 1) n stack roots
+
+pub fn parseWith : XmlOptions -> String -> XmlDocument ! [XmlError]
+pub fn parseWith opts input =
+  let tokens = tokenizeWith opts input
+  let stack = @mutableArray.new ()
+  let roots = @mutableArray.new ()
+  let _ = buildTreeLoop opts tokens 0 (@array.len tokens) stack roots
+  XmlDocument { flavor = opts.flavor, nodes = @mutableArray.toArray roots }
+
+pub fn parse : String -> XmlDocument ! [XmlError]
+pub fn parse input = parseWith (xmlOptions ()) input
+
+pub fn parseHtml : String -> XmlDocument ! [XmlError]
+pub fn parseHtml input = parseWith (htmlOptions ()) input
+
+pub fn parseSvg : String -> XmlDocument ! [XmlError]
+pub fn parseSvg input = parseWith (svgOptions ()) input
+
+-- ---- Streaming Tokenizer State Machine ----
+
+pub(all) record XmlStreamTokenizer {
+  opts : XmlOptions,
+  buffer : String,
+  offset : Int,
+  finished : Bool
+}
+
+pub fn xmlStreamNew : XmlOptions -> XmlStreamTokenizer
+pub fn xmlStreamNew opts =
+  XmlStreamTokenizer { opts = opts, buffer = "", offset = 0, finished = false }
+
+pub fn xmlStreamFeed : XmlStreamTokenizer -> String -> (XmlStreamTokenizer, Array XmlToken) ! [XmlError]
+pub fn xmlStreamFeed st chunk =
+  if st.finished then
+    xmlErr UnexpectedEof st.offset "cannot feed XML streaming tokenizer after finish"
+  else
+    let combined = st.buffer ++ chunk
+    let (consumed, toks) = tokenizeLoop st.opts combined 0 (@str.len combined) st.offset true (@mutableArray.new ())
+    let rem = @str.slice combined consumed (@str.len combined)
+    let nextSt = XmlStreamTokenizer {
+      opts = st.opts,
+      buffer = rem,
+      offset = st.offset + consumed,
+      finished = false
+    }
+    (nextSt, toks)
+
+pub fn xmlStreamFinish : XmlStreamTokenizer -> (XmlStreamTokenizer, Array XmlToken) ! [XmlError]
+pub fn xmlStreamFinish st =
+  if st.finished then
+    (st, @array.empty ())
+  else
+    let (consumed, toks) = tokenizeLoop st.opts st.buffer 0 (@str.len st.buffer) st.offset false (@mutableArray.new ())
+    let nextSt = XmlStreamTokenizer {
+      opts = st.opts,
+      buffer = "",
+      offset = st.offset + consumed,
+      finished = true
+    }
+    (nextSt, toks)

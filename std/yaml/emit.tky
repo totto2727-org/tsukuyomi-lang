@@ -1,0 +1,497 @@
+-- YAML serializer, @json/@schema bridges, @stream adapters, Scope session, and Capability helpers
+
+-- ---- Safe String Quoting ----
+
+fn needsQuoting : String -> Bool
+fn needsQuoting s =
+  let n = @str.len s
+  if n == 0 then true
+  else if s == "null" || s == "Null" || s == "NULL" || s == "~" then true
+  else if s == "true" || s == "True" || s == "TRUE" || s == "false" || s == "False" || s == "FALSE" then true
+  else if s == "yes" || s == "Yes" || s == "YES" || s == "no" || s == "No" || s == "NO" then true
+  else if s == "on" || s == "On" || s == "ON" || s == "off" || s == "Off" || s == "OFF" then true
+  else if s == "y" || s == "Y" || s == "n" || s == "N" then true
+  else if s == ".inf" || s == "+.inf" || s == "-.inf" || s == ".nan" then true
+  else if @str.byteAt s 0 == 32 || @str.byteAt s (n - 1) == 32 then true
+  else if startsWithIndicator (@str.byteAt s 0) then true
+  else
+    match tryParseInt Yaml12 s with
+      | @option.Some _ -> true
+      | @option.None -> hasSpecialYamlByte s 0 n
+
+fn startsWithIndicator : Int -> Bool
+fn startsWithIndicator b =
+  b == 45 || b == 63 || b == 58 || b == 44 || b == 91 || b == 93 ||
+  b == 123 || b == 125 || b == 35 || b == 38 || b == 42 || b == 33 ||
+  b == 124 || b == 62 || b == 39 || b == 34 || b == 37 || b == 64 || b == 96
+
+fn hasSpecialYamlByte : String -> Int -> Int -> Bool
+fn hasSpecialYamlByte s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAt s i
+    if b < 32 || b == 58 || b == 35 || b == 44 || b == 91 || b == 93 || b == 123 || b == 125 || b == 34 || b == 92 then
+      true
+    else
+      hasSpecialYamlByte s (i + 1) n
+
+fn pushDoubleEscaped : MutableBuffer -> String -> Int -> Int -> Unit
+fn pushDoubleEscaped buf s i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else @mutableBuffer.pushByte buf b
+    pushDoubleEscaped buf s (i + 1) n
+
+fn formatScalar : String -> String
+fn formatScalar s =
+  if needsQuoting s then
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushByte buf 34
+    let _ = pushDoubleEscaped buf s 0 (@str.len s)
+    let _ = @mutableBuffer.pushByte buf 34
+    @mutableBuffer.toString buf
+  else
+    s
+
+-- ---- Sorting Map Entries ----
+
+fn strLess : String -> String -> Bool
+fn strLess a b = strLessLoop a b 0 (@str.len a) (@str.len b)
+
+fn strLessLoop : String -> String -> Int -> Int -> Int -> Bool
+fn strLessLoop a b i na nb =
+  if i >= na && i >= nb then false
+  else if i >= na then true
+  else if i >= nb then false
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then true
+    else if ba > bb then false
+    else strLessLoop a b (i + 1) na nb
+
+fn insertSortedEntry : MutableArray (String, YamlValue) -> Int -> (String, YamlValue) -> Unit
+fn insertSortedEntry arr j item =
+  if j <= 0 then
+    @mutableArray.set arr 0 item
+  else
+    let (kItem, _) = item
+    let prev = @mutableArray.get arr (j - 1)
+    let (kPrev, _) = prev
+    if strLess kItem kPrev then
+      let _ = @mutableArray.set arr j prev
+      insertSortedEntry arr (j - 1) item
+    else
+      @mutableArray.set arr j item
+
+fn sortEntriesLoop : MutableArray (String, YamlValue) -> Int -> Int -> Unit
+fn sortEntriesLoop arr i n =
+  if i >= n then ()
+  else
+    let item = @mutableArray.get arr i
+    let _ = insertSortedEntry arr i item
+    sortEntriesLoop arr (i + 1) n
+
+fn maybeSortEntries : Bool -> Array (String, YamlValue) -> Array (String, YamlValue)
+fn maybeSortEntries sortKeys entries =
+  if not sortKeys then entries
+  else
+    let m = @mutableArray.fromArray entries
+    let _ = sortEntriesLoop m 1 (@mutableArray.len m)
+    @mutableArray.toArray m
+
+-- ---- Block / Flow Serializer ----
+
+fn pushIndent : MutableBuffer -> Int -> Unit
+fn pushIndent buf n =
+  if n <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf 32
+    pushIndent buf (n - 1)
+
+fn emitFlowInto : MutableBuffer -> EmitOptions -> YamlValue -> Unit
+fn emitFlowInto buf opts val =
+  match val with
+    | YNull -> @mutableBuffer.pushStr buf "null"
+    | YBool b -> @mutableBuffer.pushStr buf (if b then "true" else "false")
+    | YInt i -> @mutableBuffer.pushStr buf (@int.toString i)
+    | YFloat f -> @mutableBuffer.pushStr buf f
+    | YString s -> @mutableBuffer.pushStr buf (formatScalar s)
+    | YSeq items ->
+      let _ = @mutableBuffer.pushByte buf 91
+      let _ = emitFlowSeq buf opts items 0 (@array.len items)
+      @mutableBuffer.pushByte buf 93
+    | YMap entries ->
+      let sorted = maybeSortEntries opts.sortKeys entries
+      let _ = @mutableBuffer.pushByte buf 123
+      let _ = emitFlowMap buf opts sorted 0 (@array.len sorted)
+      @mutableBuffer.pushByte buf 125
+
+fn emitFlowSeq : MutableBuffer -> EmitOptions -> Array YamlValue -> Int -> Int -> Unit
+fn emitFlowSeq buf opts items i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = emitFlowInto buf opts (@array.get items i)
+    emitFlowSeq buf opts items (i + 1) n
+
+fn emitFlowMap : MutableBuffer -> EmitOptions -> Array (String, YamlValue) -> Int -> Int -> Unit
+fn emitFlowMap buf opts entries i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let (k, v) = @array.get entries i
+    let _ = @mutableBuffer.pushStr buf (formatScalar k)
+    let _ = @mutableBuffer.pushStr buf ": "
+    let _ = emitFlowInto buf opts v
+    emitFlowMap buf opts entries (i + 1) n
+
+fn isScalar : YamlValue -> Bool
+fn isScalar val =
+  match val with
+    | YSeq _ -> false
+    | YMap _ -> false
+    | _ -> true
+
+fn isEmptyCollection : YamlValue -> Bool
+fn isEmptyCollection val =
+  match val with
+    | YSeq items -> @array.len items == 0
+    | YMap entries -> @array.len entries == 0
+    | _ -> false
+
+fn emitBlockInto : MutableBuffer -> EmitOptions -> YamlValue -> Int -> Unit
+fn emitBlockInto buf opts val indent =
+  match val with
+    | YNull -> @mutableBuffer.pushStr buf "null"
+    | YBool b -> @mutableBuffer.pushStr buf (if b then "true" else "false")
+    | YInt i -> @mutableBuffer.pushStr buf (@int.toString i)
+    | YFloat f -> @mutableBuffer.pushStr buf f
+    | YString s -> @mutableBuffer.pushStr buf (formatScalar s)
+    | YSeq items ->
+      let n = @array.len items
+      if n == 0 then @mutableBuffer.pushStr buf "[]"
+      else emitBlockSeq buf opts items 0 n indent
+    | YMap entries ->
+      let n = @array.len entries
+      if n == 0 then @mutableBuffer.pushStr buf "{}"
+      else
+        let sorted = maybeSortEntries opts.sortKeys entries
+        emitBlockMap buf opts sorted 0 n indent
+
+fn emitBlockSeq : MutableBuffer -> EmitOptions -> Array YamlValue -> Int -> Int -> Int -> Unit
+fn emitBlockSeq buf opts items i n indent =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = pushIndent buf indent
+    let item = @array.get items i
+    let _ =
+      if isScalar item || isEmptyCollection item then
+        let _ = @mutableBuffer.pushStr buf "- "
+        emitBlockInto buf opts item (indent + opts.indent)
+      else
+        let _ = @mutableBuffer.pushStr buf "-\n"
+        emitBlockInto buf opts item (indent + opts.indent)
+    emitBlockSeq buf opts items (i + 1) n indent
+
+fn emitBlockMap : MutableBuffer -> EmitOptions -> Array (String, YamlValue) -> Int -> Int -> Int -> Unit
+fn emitBlockMap buf opts entries i n indent =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = pushIndent buf indent
+    let (k, v) = @array.get entries i
+    let _ = @mutableBuffer.pushStr buf (formatScalar k)
+    let _ =
+      if isScalar v || isEmptyCollection v then
+        let _ = @mutableBuffer.pushStr buf ": "
+        emitBlockInto buf opts v (indent + opts.indent)
+      else
+        let _ = @mutableBuffer.pushStr buf ":\n"
+        emitBlockInto buf opts v (indent + opts.indent)
+    emitBlockMap buf opts entries (i + 1) n indent
+
+pub fn stringifyWith : EmitOptions -> YamlValue -> String
+pub fn stringifyWith opts val =
+  let step = if opts.indent < 1 then 2 else opts.indent
+  let effOpts = EmitOptions {
+    indent = step,
+    flowMode = opts.flowMode,
+    sortKeys = opts.sortKeys,
+    explicitStart = opts.explicitStart,
+    explicitEnd = opts.explicitEnd
+  }
+  let buf = @mutableBuffer.new ()
+  let _ = if effOpts.explicitStart then @mutableBuffer.pushStr buf "---\n" else ()
+  let _ =
+    if effOpts.flowMode then emitFlowInto buf effOpts val
+    else emitBlockInto buf effOpts val 0
+  let _ = if effOpts.explicitEnd then @mutableBuffer.pushStr buf "\n..." else ()
+  @mutableBuffer.toString buf
+
+pub fn stringify : YamlValue -> String
+pub fn stringify val = stringifyWith (defaultEmitOptions ()) val
+
+pub fn stringifyDocument : EmitOptions -> YamlDocument -> String
+pub fn stringifyDocument opts doc =
+  let effOpts = EmitOptions {
+    indent = opts.indent,
+    flowMode = opts.flowMode,
+    sortKeys = opts.sortKeys,
+    explicitStart = opts.explicitStart || doc.explicitStart,
+    explicitEnd = opts.explicitEnd || doc.explicitEnd
+  }
+  stringifyWith effOpts doc.root
+
+pub fn stringifyAll : EmitOptions -> Array YamlValue -> String
+pub fn stringifyAll opts docs =
+  let buf = @mutableBuffer.new ()
+  let _ = stringifyAllLoop buf opts docs 0 (@array.len docs)
+  @mutableBuffer.toString buf
+
+fn stringifyAllLoop : MutableBuffer -> EmitOptions -> Array YamlValue -> Int -> Int -> Unit
+fn stringifyAllLoop buf opts docs i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf "---\n"
+    let _ =
+      if opts.flowMode then emitFlowInto buf opts (@array.get docs i)
+      else emitBlockInto buf opts (@array.get docs i) 0
+    stringifyAllLoop buf opts docs (i + 1) n
+
+-- ---- @json and @schema Bridges ----
+
+fn toJsonSeq : Array YamlValue -> Int -> Int -> MutableArray @json.JsonValue -> @json.JsonValue ! [YamlError]
+fn toJsonSeq items i n out =
+  if i >= n then @json.JArray (@mutableArray.toArray out)
+  else
+    let j = toJson (@array.get items i)
+    let _ = @mutableArray.push out j
+    toJsonSeq items (i + 1) n out
+
+fn toJsonMap : Array (String, YamlValue) -> Int -> Int -> MutableMap String @json.JsonValue -> @json.JsonValue ! [YamlError]
+fn toJsonMap entries i n out =
+  if i >= n then @json.JObject (@mutableMap.toMap out)
+  else
+    let (k, v) = @array.get entries i
+    let j = toJson v
+    let _ = @mutableMap.set out k j
+    toJsonMap entries (i + 1) n out
+
+pub fn toJson : YamlValue -> @json.JsonValue ! [YamlError]
+pub fn toJson val =
+  match val with
+    | YNull -> @json.JNull
+    | YBool b -> @json.JBool b
+    | YInt i -> @json.JInt i
+    | YFloat f ->
+      raise (YamlError {
+        kind = SchemaConversionError,
+        line = 1,
+        col = 1,
+        message = "cannot represent YAML float '" ++ f ++ "' as @json.JInt (use toJsonLossy for string form)"
+      })
+    | YString s -> @json.JString s
+    | YSeq items -> toJsonSeq items 0 (@array.len items) (@mutableArray.new ())
+    | YMap entries -> toJsonMap entries 0 (@array.len entries) (@mutableMap.new ())
+
+fn toJsonLossySeq : Array YamlValue -> Int -> Int -> MutableArray @json.JsonValue -> @json.JsonValue
+fn toJsonLossySeq items i n out =
+  if i >= n then @json.JArray (@mutableArray.toArray out)
+  else
+    let _ = @mutableArray.push out (toJsonLossy (@array.get items i))
+    toJsonLossySeq items (i + 1) n out
+
+fn toJsonLossyMap : Array (String, YamlValue) -> Int -> Int -> MutableMap String @json.JsonValue -> @json.JsonValue
+fn toJsonLossyMap entries i n out =
+  if i >= n then @json.JObject (@mutableMap.toMap out)
+  else
+    let (k, v) = @array.get entries i
+    let _ = @mutableMap.set out k (toJsonLossy v)
+    toJsonLossyMap entries (i + 1) n out
+
+pub fn toJsonLossy : YamlValue -> @json.JsonValue
+pub fn toJsonLossy val =
+  match val with
+    | YNull -> @json.JNull
+    | YBool b -> @json.JBool b
+    | YInt i -> @json.JInt i
+    | YFloat f -> @json.JString f
+    | YString s -> @json.JString s
+    | YSeq items -> toJsonLossySeq items 0 (@array.len items) (@mutableArray.new ())
+    | YMap entries -> toJsonLossyMap entries 0 (@array.len entries) (@mutableMap.new ())
+
+fn fromJsonSeq : Array @json.JsonValue -> Int -> Int -> MutableArray YamlValue -> YamlValue
+fn fromJsonSeq items i n out =
+  if i >= n then YSeq (@mutableArray.toArray out)
+  else
+    let _ = @mutableArray.push out (fromJson (@array.get items i))
+    fromJsonSeq items (i + 1) n out
+
+fn fromJsonMap : Map String @json.JsonValue -> List String -> Int -> Int -> MutableArray (String, YamlValue) -> YamlValue
+fn fromJsonMap m ks i n out =
+  if i >= n then YMap (@mutableArray.toArray out)
+  else
+    let k = @list.get ks i
+    let v = @map.getOr m k @json.JNull
+    let _ = @mutableArray.push out (k, fromJson v)
+    fromJsonMap m ks (i + 1) n out
+
+pub fn fromJson : @json.JsonValue -> YamlValue
+pub fn fromJson j =
+  match j with
+    | @json.JNull -> YNull
+    | @json.JBool b -> YBool b
+    | @json.JInt i -> YInt i
+    | @json.JString s -> YString s
+    | @json.JArray items -> fromJsonSeq items 0 (@array.len items) (@mutableArray.new ())
+    | @json.JObject m ->
+      let ks = @map.keys m
+      fromJsonMap m ks 0 (@list.len ks) (@mutableArray.new ())
+
+pub fn decodeValue : @schema.Schema a -> YamlValue -> a ! [YamlError]
+pub fn decodeValue schema val =
+  let j = toJson val
+  let dec = schema.decodeJson
+  dec j
+    |> catch
+      | @schema.DecodeError { path, message } ->
+        raise (YamlError {
+          kind = SchemaConversionError,
+          line = 1,
+          col = 1,
+          message = "schema decode error at " ++ path ++ ": " ++ message
+        })
+
+pub fn decodeSchemaWith : YamlOptions -> @schema.Schema a -> String -> a ! [YamlError]
+pub fn decodeSchemaWith opts schema input =
+  let val = parseWith opts input
+  decodeValue schema val
+
+pub fn decodeSchema : @schema.Schema a -> String -> a ! [YamlError]
+pub fn decodeSchema schema input = decodeSchemaWith (defaultOptions ()) schema input
+
+pub fn encodeSchemaWith : EmitOptions -> @schema.Schema a -> a -> String
+pub fn encodeSchemaWith opts schema val =
+  let enc = schema.encodeJson
+  let j = enc val
+  stringifyWith opts (fromJson j)
+
+pub fn encodeSchema : @schema.Schema a -> a -> String
+pub fn encodeSchema schema val = encodeSchemaWith (defaultEmitOptions ()) schema val
+
+-- ---- @stream.Stream, Scope Session, Capability, and Fs Helpers ----
+
+fn drainChunkedStream : @stream.StreamStep a YamlError -> MutableArray a -> Array a ! [YamlError]
+fn drainChunkedStream step out =
+  match step with
+    | @stream.Done -> @mutableArray.toArray out
+    | @stream.Fail e -> raise e
+    | @stream.Emit chunk next ->
+      let _ = pushAllChunk chunk 0 (@array.len chunk) out
+      drainChunkedStream (next ()) out
+
+fn pushAllChunk : Array a -> Int -> Int -> MutableArray a -> Unit
+fn pushAllChunk chunk i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get chunk i)
+    pushAllChunk chunk (i + 1) n out
+
+pub fn collectStream : @stream.Stream a YamlError r -> Array a ! [YamlError]
+pub fn collectStream s =
+  match s with
+    | @stream.Stream pull -> drainChunkedStream (pull ()) (@mutableArray.new ())
+
+fn streamDocsStep : YamlOptions -> @stream.StreamStep String YamlError -> @stream.StreamStep YamlValue YamlError
+fn streamDocsStep opts step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail e -> @stream.Fail e
+    | @stream.Emit chunk next ->
+      let out = @mutableArray.new ()
+      let parseRes =
+        (
+          let _ = parseChunkDocs opts chunk 0 (@array.len chunk) out
+          @option.None
+        )
+          |> catch
+            | YamlError { kind, line, col, message } ->
+              @option.Some (YamlError { kind = kind, line = line, col = col, message = message })
+      match parseRes with
+        | @option.Some err -> @stream.Fail err
+        | @option.None -> @stream.Emit (@mutableArray.toArray out) (\() -> streamDocsStep opts (next ()))
+
+fn parseChunkDocs : YamlOptions -> Array String -> Int -> Int -> MutableArray YamlValue -> Unit ! [YamlError]
+fn parseChunkDocs opts chunk i n out =
+  if i >= n then ()
+  else
+    let docs = parseAllWith opts (@array.get chunk i)
+    let _ = pushAllChunk docs 0 (@array.len docs) out
+    parseChunkDocs opts chunk (i + 1) n out
+
+pub fn streamDocuments : YamlOptions -> @stream.Stream String YamlError r -> @stream.Stream YamlValue YamlError r
+pub fn streamDocuments opts s =
+  match s with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> streamDocsStep opts (pull ()))
+
+pub record YamlStreamSession {
+  opts : YamlOptions,
+  closedRef : Ref,
+  docCountRef : Ref
+}
+
+pub fn sessionParse : YamlStreamSession -> String -> YamlValue ! [YamlError]
+pub fn sessionParse sess input =
+  if @ref.get sess.closedRef != 0 then
+    raise (YamlError { kind = UnexpectedEof, line = 1, col = 1, message = "YAML session is already closed" })
+  else
+    let val = parseWith sess.opts input
+    let _ = @ref.inc sess.docCountRef
+    val
+
+pub fn sessionParsedCount : YamlStreamSession -> Int
+pub fn sessionParsedCount sess = @ref.get sess.docCountRef
+
+fn closeYamlSession : YamlStreamSession -> Unit
+fn closeYamlSession sess =
+  @ref.set sess.closedRef 1
+
+pub fn withYamlSession : YamlOptions -> (YamlStreamSession -> a ! [YamlError]) -> a ! [YamlError]
+pub fn withYamlSession opts body =
+  @scope.acquireRelease
+    (\() -> YamlStreamSession { opts = opts, closedRef = @ref.new 0, docCountRef = @ref.new 0 })
+    (\sess -> closeYamlSession sess)
+    (\sess -> @scope.onInterrupt (\() -> body sess) (\() -> closeYamlSession sess))
+
+pub fn parseConfigured : String -> YamlValue ! [YamlError] with { YamlConfig }
+pub fn parseConfigured input =
+  parseWith (YamlConfig.options ()) input
+
+pub fn parseAllConfigured : String -> Array YamlValue ! [YamlError] with { YamlConfig }
+pub fn parseAllConfigured input =
+  parseAllWith (YamlConfig.options ()) input
+
+pub fn decodeConfigured : @schema.Schema a -> String -> a ! [YamlError] with { YamlConfig }
+pub fn decodeConfigured schema input =
+  decodeSchemaWith (YamlConfig.options ()) schema input
+
+pub fn loadFile : String -> YamlValue ! [YamlError, IoError] with { Fs, YamlConfig }
+pub fn loadFile path =
+  let content = @fs.readFile path
+  parseWith (YamlConfig.options ()) content
+
+pub fn loadFileAs : @schema.Schema a -> String -> a ! [YamlError, IoError] with { Fs, YamlConfig }
+pub fn loadFileAs schema path =
+  let content = @fs.readFile path
+  decodeSchemaWith (YamlConfig.options ()) schema content
