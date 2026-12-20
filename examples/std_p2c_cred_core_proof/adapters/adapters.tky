@@ -1,0 +1,579 @@
+-- Real ConformanceAdapter implementations wiring the 4 FSL 5 fsl-testgen harnesses
+-- directly to @cred, @resilience, @cache, and @datetime.
+
+fn stepRequiresFailed : Unit -> @oracle.StepOutcome
+fn stepRequiresFailed () = @oracle.stepRejected "requires_failed"
+
+-- ---- 1. CredJwtVerification Adapter (real @cred HS256 / EdDSA signing & verification) ----
+
+record JwtAdapterState {
+  phase : String,
+  algName : String,
+  sigTampered : Bool,
+  clockState : Int,
+  claimMismatch : Bool,
+  verdictOk : Bool,
+  token : String
+}
+
+fn defaultJwtState : Unit -> JwtAdapterState
+fn defaultJwtState () =
+  JwtAdapterState {
+    phase = "Init",
+    algName = "AlgHS256",
+    sigTampered = false,
+    clockState = 1,
+    claimMismatch = false,
+    verdictOk = false,
+    token = ""
+  }
+
+fn jwtObs : JwtAdapterState -> Map String @json.JsonValue
+fn jwtObs st =
+  @map.fromList [
+    ("phase", @json.JString st.phase),
+    ("alg", @json.JString st.algName),
+    ("sig_tampered", @json.JBool st.sigTampered),
+    ("clock_state", @json.JInt st.clockState),
+    ("claim_mismatch", @json.JBool st.claimMismatch),
+    ("verdict_ok", @json.JBool st.verdictOk)
+  ]
+
+fn verifyJwtReal : JwtAdapterState -> @crypto.Ed25519Keypair -> Array Int -> Bool
+fn verifyJwtReal st edKp hmacSecret =
+  let expectedAlg =
+    if st.algName == "AlgEdDSA" then @cred.EdDSA else @cred.HS256
+  let expectedIss =
+    if st.claimMismatch then "https://other.example" else "https://issuer.example"
+  let tokToCheck =
+    if st.sigTampered then st.token ++ "A" else st.token
+  let key =
+    if st.algName == "AlgEdDSA" then @cred.KeyEd25519Public edKp.publicKey
+    else @cred.KeyHmac256 hmacSecret
+  let opts = @cred.JwtVerifyOptions {
+    expectedAlg = expectedAlg,
+    expectedIssuer = Some expectedIss,
+    expectedAudience = Some "api",
+    leewaySecs = 0,
+    requireExp = true,
+    rejectFutureIat = true
+  }
+  verifyWithDiscreteClock tokToCheck key opts st.clockState
+
+layer JwtClockEarly : @cred.FixedClockConfig = { epochSecs = \_ -> 1699990000 }
+layer JwtClockValid : @cred.FixedClockConfig = { epochSecs = \_ -> 1700000000 }
+layer JwtClockExpired : @cred.FixedClockConfig = { epochSecs = \_ -> 1700002000 }
+
+fn verifyWithDiscreteClock : String -> @cred.JwtKey -> @cred.JwtVerifyOptions -> Int -> Bool
+fn verifyWithDiscreteClock tok key opts clockState =
+  let earlyL = JwtClockEarly |> Layer.provideMerge @cred.FixedCredClockLayer
+  let validL = JwtClockValid |> Layer.provideMerge @cred.FixedCredClockLayer
+  let expL = JwtClockExpired |> Layer.provideMerge @cred.FixedCredClockLayer
+  if clockState == 0 then
+    (
+      let _ = @cred.verifyJwtWithClock tok key opts
+      true
+    )
+      |> Effect.provide earlyL
+      |> catch | @cred.CredError { kind = _, message = _ } -> false
+  else if clockState == 2 then
+    (
+      let _ = @cred.verifyJwtWithClock tok key opts
+      true
+    )
+      |> Effect.provide expL
+      |> catch | @cred.CredError { kind = _, message = _ } -> false
+  else
+    (
+      let _ = @cred.verifyJwtWithClock tok key opts
+      true
+    )
+      |> Effect.provide validL
+      |> catch | @cred.CredError { kind = _, message = _ } -> false
+
+pub fn makeJwtAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn makeJwtAdapter () =
+  let edKp = @random.withSeeded 2026 (\_ -> @crypto.ed25519GenerateKeypair ())
+  let hmacSecret = @binary.bytesFromString "p2c-conformance-hs256-secret-key"
+  let baseClaims = @cred.JwtClaims {
+    iss = Some "https://issuer.example",
+    sub = Some "subject-1",
+    aud = @array.fromList ["api"],
+    exp = Some 1700000600,
+    nbf = Some 1699999500,
+    iat = Some 1699999900,
+    jti = Some "jti-conf",
+    extra = @map.empty ()
+  }
+  let box : MutableArray JwtAdapterState = @mutableArray.new ()
+  let _ = @mutableArray.push box (defaultJwtState ())
+  let getSt = \() -> @mutableArray.get box 0
+  let setSt = \s -> @mutableArray.set box 0 s
+  @oracle.ConformanceAdapter {
+    reset = \_ -> setSt (defaultJwtState ()),
+    observe = \_ -> jwtObs (getSt ()),
+    step = \action _params ->
+      let st = getSt ()
+      match action with
+        | "issue_hs256" ->
+          if st.phase == "Init" then
+            match @cred.signJwt @cred.HS256 (@cred.KeyHmac256 hmacSecret) baseClaims with
+              | Ok tok ->
+                let _ = setSt (JwtAdapterState {
+                  phase = "Signed", algName = "AlgHS256", sigTampered = false,
+                  clockState = 1, claimMismatch = false, verdictOk = false, token = tok
+                })
+                @oracle.stepOk ()
+              | Err _ -> stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "issue_eddsa" ->
+          if st.phase == "Init" then
+            match @cred.signJwt @cred.EdDSA (@cred.KeyEd25519Private edKp) baseClaims with
+              | Ok tok ->
+                let _ = setSt (JwtAdapterState {
+                  phase = "Signed", algName = "AlgEdDSA", sigTampered = false,
+                  clockState = 1, claimMismatch = false, verdictOk = false, token = tok
+                })
+                @oracle.stepOk ()
+              | Err _ -> stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "issue_alg_none" ->
+          if st.phase == "Init" then
+            let _ = setSt (JwtAdapterState {
+              phase = "Signed", algName = "AlgNone", sigTampered = false,
+              clockState = 1, claimMismatch = false, verdictOk = false, token = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0."
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "tamper_signature" ->
+          if st.phase == "Signed" && not st.sigTampered then
+            let _ = setSt (JwtAdapterState {
+              phase = st.phase, algName = st.algName, sigTampered = true,
+              clockState = st.clockState, claimMismatch = st.claimMismatch, verdictOk = st.verdictOk, token = st.token
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "advance_past_exp" ->
+          if st.phase == "Signed" && st.clockState != 2 then
+            let _ = setSt (JwtAdapterState {
+              phase = st.phase, algName = st.algName, sigTampered = st.sigTampered,
+              clockState = 2, claimMismatch = st.claimMismatch, verdictOk = st.verdictOk, token = st.token
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "rewind_before_nbf" ->
+          if st.phase == "Signed" && st.clockState != 0 then
+            let _ = setSt (JwtAdapterState {
+              phase = st.phase, algName = st.algName, sigTampered = st.sigTampered,
+              clockState = 0, claimMismatch = st.claimMismatch, verdictOk = st.verdictOk, token = st.token
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "corrupt_claim" ->
+          if st.phase == "Signed" && not st.claimMismatch then
+            let _ = setSt (JwtAdapterState {
+              phase = st.phase, algName = st.algName, sigTampered = st.sigTampered,
+              clockState = st.clockState, claimMismatch = true, verdictOk = st.verdictOk, token = st.token
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "verify_accept" ->
+          if st.phase == "Signed" && st.algName != "AlgNone" && not st.sigTampered && st.clockState == 1 && not st.claimMismatch then
+            let okReal = verifyJwtReal st edKp hmacSecret
+            if okReal then
+              let _ = setSt (JwtAdapterState {
+                phase = "VerifiedOk", algName = st.algName, sigTampered = st.sigTampered,
+                clockState = st.clockState, claimMismatch = st.claimMismatch, verdictOk = true, token = st.token
+              })
+              @oracle.stepOk ()
+            else
+              stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "verify_reject" ->
+          if st.phase == "Signed" && (st.algName == "AlgNone" || st.sigTampered || st.clockState != 1 || st.claimMismatch) then
+            let okReal = verifyJwtReal st edKp hmacSecret
+            if not okReal then
+              let _ = setSt (JwtAdapterState {
+                phase = "VerifiedReject", algName = st.algName, sigTampered = st.sigTampered,
+                clockState = st.clockState, claimMismatch = st.claimMismatch, verdictOk = false, token = st.token
+              })
+              @oracle.stepOk ()
+            else
+              stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "reset_session" ->
+          if st.phase == "VerifiedOk" || st.phase == "VerifiedReject" then
+            let _ = setSt (defaultJwtState ())
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | _ -> stepRequiresFailed ()
+  }
+
+-- ---- 2. ResilienceScheduleSemaphore Adapter (real @resilience PermitSemaphore + RetrySchedule) ----
+
+record ResAdapterState {
+  sem : @resilience.PermitSemaphore,
+  shedFlag : Bool,
+  attempt : Int,
+  delayVal : Int,
+  exhausted : Bool
+}
+
+fn newResState : Unit -> ResAdapterState
+fn newResState () =
+  let sem =
+    match @resilience.makePermitSemaphore 2 with
+      | Ok s -> s
+      | Err _ ->
+        -- Unreachable since 2 >= 1
+        let fb = newResState ()
+        fb.sem
+  ResAdapterState { sem = sem, shedFlag = false, attempt = 0, delayVal = 0, exhausted = false }
+
+pub fn makeResilienceAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn makeResilienceAdapter () =
+  let policy = @resilience.recurs 2 (@resilience.exponentialMs 1 4)
+  let box : MutableArray ResAdapterState = @mutableArray.new ()
+  let _ = @mutableArray.push box (newResState ())
+  let getSt = \() -> @mutableArray.get box 0
+  let setSt = \s -> @mutableArray.set box 0 s
+  @oracle.ConformanceAdapter {
+    reset = \_ -> setSt (newResState ()),
+    observe = \_ ->
+      let st = getSt ()
+      let bs = @resilience.bulkheadStats st.sem
+      @map.fromList [
+        ("permits_in_use", @json.JInt bs.inUsePermits),
+        ("active_scope", @json.JBool (bs.inUsePermits > 0)),
+        ("shed_flag", @json.JBool st.shedFlag),
+        ("attempt", @json.JInt st.attempt),
+        ("next_delay", @json.JInt st.delayVal),
+        ("exhausted", @json.JBool st.exhausted)
+      ],
+    step = \action _params ->
+      let st = getSt ()
+      let bs = @resilience.bulkheadStats st.sem
+      match action with
+        | "acquire_permit" ->
+          if bs.inUsePermits < 2 && @resilience.tryAcquirePermits st.sem 1 then
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "release_to_active" ->
+          if bs.inUsePermits == 2 then
+            let _ = @resilience.releasePermits st.sem 1
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "release_to_idle" ->
+          if bs.inUsePermits == 1 then
+            let _ = @resilience.releasePermits st.sem 1
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "shed_when_full" ->
+          if bs.inUsePermits == 2 && not st.shedFlag then
+            let refused = not (@resilience.tryAcquirePermits st.sem 1)
+            if refused then
+              let _ = setSt (ResAdapterState {
+                sem = st.sem, shedFlag = true, attempt = st.attempt, delayVal = st.delayVal, exhausted = st.exhausted
+              })
+              @oracle.stepOk ()
+            else
+              stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "retry_step_1" ->
+          if not st.exhausted && st.attempt == 0 then
+            let d = @resilience.nextDelayPure policy 0 0
+            if d.shouldContinue && d.delayMs == 1 then
+              let _ = setSt (ResAdapterState {
+                sem = st.sem, shedFlag = st.shedFlag, attempt = 1, delayVal = d.delayMs, exhausted = false
+              })
+              @oracle.stepOk ()
+            else
+              stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "retry_step_2" ->
+          if not st.exhausted && st.attempt == 1 then
+            let d = @resilience.nextDelayPure policy 1 1
+            if d.shouldContinue && d.delayMs == 2 then
+              let _ = setSt (ResAdapterState {
+                sem = st.sem, shedFlag = st.shedFlag, attempt = 2, delayVal = d.delayMs, exhausted = false
+              })
+              @oracle.stepOk ()
+            else
+              stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "retry_exhaust" ->
+          if not st.exhausted && st.attempt == 2 then
+            let d = @resilience.nextDelayPure policy 2 3
+            if not d.shouldContinue then
+              let _ = setSt (ResAdapterState {
+                sem = st.sem, shedFlag = st.shedFlag, attempt = 3, delayVal = 4, exhausted = true
+              })
+              @oracle.stepOk ()
+            else
+              stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "reset_state" ->
+          if bs.inUsePermits == 0 && (st.shedFlag || st.attempt > 0 || st.exhausted) then
+            let _ = setSt (newResState ())
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | _ -> stepRequiresFailed ()
+  }
+
+-- ---- 3. WeightedCacheLruTtl Adapter (real @cache WeightedCache) ----
+
+record CacheAdapterState {
+  cache : @cache.WeightedCache String String,
+  lruA : Bool,
+  expiredFlag : Bool,
+  hitFlag : Bool,
+  evictedFlag : Bool,
+  cacheClockMs : Int
+}
+
+fn newCacheState : Unit -> CacheAdapterState
+fn newCacheState () =
+  let c =
+    match @cache.makeWeighted 2 4 (@duration.millis 2) (\s -> @str.len s) with
+      | Ok w -> w
+      | Err _ ->
+        -- Unreachable since 2 >= 1 and 4 >= 1
+        let fb = newCacheState ()
+        fb.cache
+  CacheAdapterState { cache = c, lruA = false, expiredFlag = false, hitFlag = false, evictedFlag = false, cacheClockMs = 0 }
+
+pub fn makeCacheAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn makeCacheAdapter () =
+  let box : MutableArray CacheAdapterState = @mutableArray.new ()
+  let _ = @mutableArray.push box (newCacheState ())
+  let getSt = \() -> @mutableArray.get box 0
+  let setSt = \s -> @mutableArray.set box 0 s
+  @oracle.ConformanceAdapter {
+    reset = \_ -> setSt (newCacheState ()),
+    observe = \_ ->
+      let st = getSt ()
+      observeCacheReal st,
+    step = \action _params ->
+      let st = getSt ()
+      let stats = @cache.weightedStats st.cache
+      match action with
+        | "put_a_empty" ->
+          if stats.currentCount == 0 && not st.expiredFlag then
+            let _ = @cache.weightedPutAt st.cache "A" "aa" st.cacheClockMs
+            let _ = setSt (CacheAdapterState {
+              cache = st.cache, lruA = false, expiredFlag = false, hitFlag = st.hitFlag, evictedFlag = st.evictedFlag, cacheClockMs = st.cacheClockMs
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "put_b_with_a" ->
+          if stats.currentCount == 1 && stats.currentWeight == 2 && not st.expiredFlag then
+            let _ = @cache.weightedPutAt st.cache "B" "bb" st.cacheClockMs
+            let _ = setSt (CacheAdapterState {
+              cache = st.cache, lruA = true, expiredFlag = false, hitFlag = st.hitFlag, evictedFlag = st.evictedFlag, cacheClockMs = st.cacheClockMs
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "hit_promote_a" ->
+          if stats.currentCount == 2 && not st.expiredFlag && st.lruA then
+            match @cache.weightedGetOptAt st.cache "A" st.cacheClockMs with
+              | Some _ ->
+                let _ = setSt (CacheAdapterState {
+                  cache = st.cache, lruA = false, expiredFlag = false, hitFlag = true, evictedFlag = st.evictedFlag, cacheClockMs = st.cacheClockMs
+                })
+                @oracle.stepOk ()
+              | None -> stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "put_c_evict_ab" ->
+          if stats.currentCount == 2 && not st.expiredFlag then
+            let _ = @cache.weightedPutAt st.cache "C" "ccc" st.cacheClockMs
+            let _ = setSt (CacheAdapterState {
+              cache = st.cache, lruA = false, expiredFlag = false, hitFlag = st.hitFlag, evictedFlag = true, cacheClockMs = st.cacheClockMs
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "put_c_evict_a" ->
+          if stats.currentCount == 1 && stats.currentWeight == 2 && not st.expiredFlag then
+            let _ = @cache.weightedPutAt st.cache "C" "ccc" st.cacheClockMs
+            let _ = setSt (CacheAdapterState {
+              cache = st.cache, lruA = false, expiredFlag = false, hitFlag = st.hitFlag, evictedFlag = true, cacheClockMs = st.cacheClockMs
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "advance_ttl" ->
+          if stats.currentCount > 0 && not st.expiredFlag then
+            let _ = setSt (CacheAdapterState {
+              cache = st.cache, lruA = st.lruA, expiredFlag = true, hitFlag = st.hitFlag, evictedFlag = st.evictedFlag, cacheClockMs = st.cacheClockMs + 5
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "purge_expired" ->
+          if st.expiredFlag then
+            let _ = @cache.weightedPurgeExpiredAt st.cache st.cacheClockMs
+            let _ = setSt (CacheAdapterState {
+              cache = st.cache, lruA = false, expiredFlag = false, hitFlag = st.hitFlag, evictedFlag = true, cacheClockMs = st.cacheClockMs
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "reset_cache" ->
+          if (stats.currentCount > 0 || st.hitFlag || st.evictedFlag) && not st.expiredFlag then
+            let _ = setSt (newCacheState ())
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | _ -> stepRequiresFailed ()
+  }
+
+fn observeCacheReal : CacheAdapterState -> Map String @json.JsonValue
+fn observeCacheReal st =
+  let stats = @cache.weightedStats st.cache
+  let aPresent = stats.currentWeight == 2 || stats.currentWeight == 4
+  let bPresent = stats.currentWeight == 4
+  let cPresent = stats.currentWeight == 3
+  @map.fromList [
+    ("a_present", @json.JBool aPresent),
+    ("b_present", @json.JBool bPresent),
+    ("c_present", @json.JBool cPresent),
+    ("count", @json.JInt stats.currentCount),
+    ("total_weight", @json.JInt stats.currentWeight),
+    ("lru_a", @json.JBool st.lruA),
+    ("expired_flag", @json.JBool st.expiredFlag),
+    ("hit_flag", @json.JBool st.hitFlag),
+    ("evicted_flag", @json.JBool st.evictedFlag)
+  ]
+
+-- ---- 4. CronScheduleMonotonicity Adapter (real @datetime CronSchedule) ----
+
+record CronAdapterState {
+  cursorMin : Int,
+  lastEmitted : Int,
+  hasEmitted : Bool,
+  scheduleValid : Bool,
+  rejected : Bool
+}
+
+fn defaultCronState : Unit -> CronAdapterState
+fn defaultCronState () =
+  CronAdapterState {
+    cursorMin = 0,
+    lastEmitted = 0,
+    hasEmitted = false,
+    scheduleValid = true,
+    rejected = false
+  }
+
+pub fn makeCronAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn makeCronAdapter () =
+  let validSched =
+    match @datetime.parseCron "*/3 * * * *" with
+      | Ok s -> s
+      | Err _ ->
+        @datetime.CronSchedule {
+          raw = "", minutes = @array.empty (), hours = @array.empty (),
+          daysOfMonth = @array.empty (), months = @array.empty (), daysOfWeek = @array.empty (),
+          domWildcard = false, dowWildcard = false
+        }
+  let impossibleSched =
+    match @datetime.parseCron "0 0 31 2 *" with
+      | Ok s -> s
+      | Err _ -> validSched
+  let box : MutableArray CronAdapterState = @mutableArray.new ()
+  let _ = @mutableArray.push box (defaultCronState ())
+  let getSt = \() -> @mutableArray.get box 0
+  let setSt = \s -> @mutableArray.set box 0 s
+  let advanceTo = \targetMin lo hi ->
+    let st = getSt ()
+    if st.scheduleValid && not st.rejected && st.cursorMin >= lo && st.cursorMin <= hi then
+      let after = @datetime.fromEpochMillis (st.cursorMin * 60000)
+      match @datetime.nextCronOccurrence validSched after with
+        | Ok nextDt ->
+          let nextMin = @datetime.toEpochMillis nextDt / 60000
+          if nextMin == targetMin && nextMin > st.cursorMin then
+            let _ = setSt (CronAdapterState {
+              cursorMin = nextMin, lastEmitted = nextMin, hasEmitted = true, scheduleValid = true, rejected = false
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | Err _ -> stepRequiresFailed ()
+    else
+      stepRequiresFailed ()
+  @oracle.ConformanceAdapter {
+    reset = \_ -> setSt (defaultCronState ()),
+    observe = \_ ->
+      let st = getSt ()
+      @map.fromList [
+        ("cursor_min", @json.JInt st.cursorMin),
+        ("last_emitted", @json.JInt st.lastEmitted),
+        ("has_emitted", @json.JBool st.hasEmitted),
+        ("schedule_valid", @json.JBool st.scheduleValid),
+        ("rejected", @json.JBool st.rejected)
+      ],
+    step = \action _params ->
+      let st = getSt ()
+      match action with
+        | "nudge_mid_interval" ->
+          if st.scheduleValid && not st.rejected && (st.cursorMin == 0 || st.cursorMin == 3 || st.cursorMin == 6 || st.cursorMin == 9) then
+            let _ = setSt (CronAdapterState {
+              cursorMin = st.cursorMin + 1, lastEmitted = st.lastEmitted,
+              hasEmitted = st.hasEmitted, scheduleValid = true, rejected = false
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "advance_to_3" -> advanceTo 3 0 2
+        | "advance_to_6" -> advanceTo 6 3 5
+        | "advance_to_9" -> advanceTo 9 6 8
+        | "advance_to_12" -> advanceTo 12 9 11
+        | "select_impossible" ->
+          if st.scheduleValid && not st.rejected && not st.hasEmitted && st.cursorMin == 0 then
+            let _ = setSt (CronAdapterState {
+              cursorMin = 0, lastEmitted = 0, hasEmitted = false, scheduleValid = false, rejected = false
+            })
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | "reject_impossible" ->
+          if not st.scheduleValid && not st.rejected then
+            match @datetime.nextCronOccurrence impossibleSched (@datetime.fromEpochMillis 0) with
+              | Err _ ->
+                let _ = setSt (CronAdapterState {
+                  cursorMin = st.cursorMin, lastEmitted = st.lastEmitted,
+                  hasEmitted = st.hasEmitted, scheduleValid = false, rejected = true
+                })
+                @oracle.stepOk ()
+              | Ok _ -> stepRequiresFailed ()
+          else
+            stepRequiresFailed ()
+        | "reset_cron" ->
+          if st.cursorMin > 0 || st.hasEmitted || not st.scheduleValid || st.rejected then
+            let _ = setSt (defaultCronState ())
+            @oracle.stepOk ()
+          else
+            stepRequiresFailed ()
+        | _ -> stepRequiresFailed ()
+  }

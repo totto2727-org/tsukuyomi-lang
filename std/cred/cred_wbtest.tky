@@ -1,0 +1,314 @@
+-- Whitebox tests for @cred using custom FixedClockConfig layers via Layer.provideMerge
+
+layer TestCredClockConfig : FixedClockConfig = {
+  epochSecs = \_ -> 1700000000
+}
+
+layer ExpiredClockConfig : FixedClockConfig = {
+  epochSecs = \_ -> 1700001000
+}
+
+layer EarlyClockConfig : FixedClockConfig = {
+  epochSecs = \_ -> 1699990000
+}
+
+test "JWT HS256 and HS512 sign, verify, claim checks, and tamper rejection" =
+  let clockLayer = TestCredClockConfig |> Layer.provideMerge FixedCredClockLayer
+  let secret256 = @binary.bytesFromString "super-secret-hs256-key-32-bytes!"
+  let secret512 = @binary.bytesFromString "super-secret-hs512-key-64-bytes-012345678901234567890123456789!!"
+  let claims = JwtClaims {
+    iss = Some "https://issuer.example",
+    sub = Some "user-42",
+    aud = @array.fromList ["api", "web"],
+    exp = Some 1700000600,
+    nbf = Some 1699999900,
+    iat = Some 1699999950,
+    jti = Some "jti-1",
+    extra = @map.fromList [("role", @json.JString "admin")]
+  }
+  let tok256 =
+    match signJwt HS256 (KeyHmac256 secret256) claims with
+      | Ok t -> t
+      | Err _ -> ""
+  let _ = @test.assertTrue (@str.len tok256 > 20)
+  let opts256 = JwtVerifyOptions {
+    expectedAlg = HS256,
+    expectedIssuer = Some "https://issuer.example",
+    expectedAudience = Some "api",
+    leewaySecs = 5,
+    requireExp = true,
+    rejectFutureIat = true
+  }
+  let verifiedOk =
+    (
+      let tok = verifyJwtWithClock tok256 (KeyHmac256 secret256) opts256
+      let c = tok.claims
+      let _ = @test.assertEq c.sub (Some "user-42")
+      let _ = @test.assertEq c.iss (Some "https://issuer.example")
+      true
+    )
+      |> Effect.provide clockLayer
+      |> catch | CredError { kind = _, message = _ } -> false
+  let _ = @test.assertTrue verifiedOk
+  -- Tamper signature -> InvalidSignature
+  let badSig = tok256 ++ "x"
+  let badSigOk =
+    (
+      let _ = verifyJwtWithClock badSig (KeyHmac256 secret256) opts256
+      false
+    )
+      |> Effect.provide clockLayer
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | InvalidSignature -> true
+            | InvalidBase64 -> true
+            | _ -> false
+  let _ = @test.assertTrue badSigOk
+  -- Wrong issuer -> IssuerMismatch
+  let badIssOpts = JwtVerifyOptions {
+    expectedAlg = HS256,
+    expectedIssuer = Some "https://wrong.example",
+    expectedAudience = None,
+    leewaySecs = 0,
+    requireExp = true,
+    rejectFutureIat = false
+  }
+  let badIss =
+    (
+      let _ = verifyJwtWithClock tok256 (KeyHmac256 secret256) badIssOpts
+      false
+    )
+      |> Effect.provide clockLayer
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | IssuerMismatch -> true
+            | _ -> false
+  let _ = @test.assertTrue badIss
+  -- Wrong audience -> AudienceMismatch
+  let badAudOpts = JwtVerifyOptions {
+    expectedAlg = HS256,
+    expectedIssuer = None,
+    expectedAudience = Some "mobile",
+    leewaySecs = 0,
+    requireExp = true,
+    rejectFutureIat = false
+  }
+  let badAud =
+    (
+      let _ = verifyJwtWithClock tok256 (KeyHmac256 secret256) badAudOpts
+      false
+    )
+      |> Effect.provide clockLayer
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | AudienceMismatch -> true
+            | _ -> false
+  let _ = @test.assertTrue badAud
+  -- Reject alg:none
+  let algNone =
+    match parseAlg "none" with
+      | Err _ -> true
+      | Ok _ -> false
+  let _ = @test.assertTrue algNone
+  -- HS512 round-trip
+  let tok512 =
+    match signJwt HS512 (KeyHmac512 secret512) claims with
+      | Ok t -> t
+      | Err _ -> ""
+  let ok512 =
+    (
+      let _ = verifyJwtWithClock tok512 (KeyHmac512 secret512) (defaultVerifyOptions HS512)
+      true
+    )
+      |> Effect.provide clockLayer
+      |> catch | CredError { kind = _, message = _ } -> false
+  @test.assertTrue ok512
+
+test "JWT rejects expired, not-yet-valid, future-iat, and alg-mismatch tokens" =
+  let expClock = ExpiredClockConfig |> Layer.provideMerge FixedCredClockLayer
+  let earlyClock = EarlyClockConfig |> Layer.provideMerge FixedCredClockLayer
+  let kp = @random.withSeeded 2026 (\_ -> @crypto.ed25519GenerateKeypair ())
+  let claims = JwtClaims {
+    iss = Some "ed-issuer",
+    sub = Some "alice",
+    aud = @array.fromList ["service"],
+    exp = Some 1700000500,
+    nbf = Some 1700000000,
+    iat = Some 1700000000,
+    jti = None,
+    extra = @map.empty ()
+  }
+  let tok =
+    match signJwt EdDSA (KeyEd25519Private kp) claims with
+      | Ok t -> t
+      | Err _ -> ""
+  let opts = JwtVerifyOptions {
+    expectedAlg = EdDSA,
+    expectedIssuer = Some "ed-issuer",
+    expectedAudience = Some "service",
+    leewaySecs = 0,
+    requireExp = true,
+    rejectFutureIat = true
+  }
+  let isExpired =
+    (
+      let _ = verifyJwtWithClock tok (KeyEd25519Public kp.publicKey) opts
+      false
+    )
+      |> Effect.provide expClock
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | TokenExpired -> true
+            | _ -> false
+  let _ = @test.assertTrue isExpired
+  let isEarly =
+    (
+      let _ = verifyJwtWithClock tok (KeyEd25519Public kp.publicKey) opts
+      false
+    )
+      |> Effect.provide earlyClock
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | TokenNotYetValid -> true
+            | _ -> false
+  let _ = @test.assertTrue isEarly
+  let algMismatch =
+    (
+      let _ = verifyJwtWithClock tok (KeyEd25519Public kp.publicKey) (defaultVerifyOptions HS256)
+      false
+    )
+      |> Effect.provide expClock
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | AlgorithmMismatch -> true
+            | _ -> false
+  @test.assertTrue algMismatch
+
+test "JWK/JWKS lookup, RFC 8037 Ed25519 RFC 7638 thumbprint, and JWKS JWT verification" =
+  let clockLayer = TestCredClockConfig |> Layer.provideMerge FixedCredClockLayer
+  let rfcJwkJson = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+  let tp =
+    match parseJwk rfcJwkJson with
+      | Ok jwk ->
+        match jwkThumbprint jwk with
+          | Ok s -> s
+          | Err _ -> "err"
+      | Err _ -> "parse-err"
+  let _ = @test.assertEq tp "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"
+  let kp = @random.withSeeded 77 (\_ -> @crypto.ed25519GenerateKeypair ())
+  let pubJwk = jwkFromEd25519Keypair kp (Some "ed-k1") false
+  let jwksJson = "{\"keys\":[" ++ jwkToString pubJwk ++ "]}"
+  let jwks =
+    match parseJwks jwksJson with
+      | Ok s -> s
+      | Err _ -> JwkSet { keys = @array.empty () }
+  let pubTp =
+    match jwkThumbprint pubJwk with
+      | Ok s -> s
+      | Err _ -> ""
+  let _ =
+    match jwksFindByThumbprint jwks pubTp with
+      | Some found -> @test.assertEq found.kid (Some "ed-k1")
+      | None -> @test.assertTrue false
+  let claims = JwtClaims {
+    iss = Some "jwks-iss",
+    sub = Some "bob",
+    aud = @array.empty (),
+    exp = Some 1700000500,
+    nbf = None,
+    iat = Some 1699999990,
+    jti = None,
+    extra = @map.empty ()
+  }
+  let signed =
+    match signJwtWithKid EdDSA (KeyEd25519Private kp) claims (Some "ed-k1") with
+      | Ok t -> t
+      | Err _ -> ""
+  let ok =
+    (
+      let tok = verifyJwtWithJwksWithClock signed jwks (defaultVerifyOptions EdDSA)
+      let c = tok.claims
+      let _ = @test.assertEq c.sub (Some "bob")
+      true
+    )
+      |> Effect.provide clockLayer
+      |> catch | CredError { kind = _, message = _ } -> false
+  @test.assertTrue ok
+
+test "X.509 PEM/DER parser handles UTCTime, GeneralizedTime, validity window, and subject/issuer" =
+  let clockLayer = TestCredClockConfig |> Layer.provideMerge FixedCredClockLayer
+  let expClock = ExpiredClockConfig |> Layer.provideMerge FixedCredClockLayer
+  let caKp = @random.withSeeded 101 (\_ -> @crypto.ed25519GenerateKeypair ())
+  let leafKp = @random.withSeeded 202 (\_ -> @crypto.ed25519GenerateKeypair ())
+  let nb = @datetime.YearMonthDayHMS { year = 2023, month = 1, day = 1, hour = 0, minute = 0, second = 0, millisecond = 0 }
+  let na = @datetime.YearMonthDayHMS { year = 2024, month = 1, day = 1, hour = 0, minute = 0, second = 0, millisecond = 0 }
+  let caDer = buildEd25519SelfSignedCertDer caKp "Root CA" nb na
+  let leafDer = buildEd25519CertDer caKp "Root CA" "app.local" leafKp.publicKey nb na
+  let leafPem = encodeCertificatePem leafDer
+  let caCert =
+    match parseX509Der caDer with
+      | Ok c -> c
+      | Err _ ->
+        X509Cert {
+          version = 0, serialHex = "", signatureAlgOid = "",
+          issuer = X509Name { commonName = None, organization = None, organizationalUnit = None, country = None, rawRdns = @array.empty () },
+          subject = X509Name { commonName = None, organization = None, organizationalUnit = None, country = None, rawRdns = @array.empty () },
+          notBeforeEpochSecs = 0, notAfterEpochSecs = 0, publicKeyAlgOid = "", publicKeyBytes = @array.empty (), fingerprintSha256 = ""
+        }
+  let leafCert =
+    match parseX509Pem leafPem with
+      | Ok c -> c
+      | Err _ -> caCert
+  let _ = @test.assertEq leafCert.version 3
+  let _ = @test.assertEq leafCert.publicKeyAlgOid "1.3.101.112"
+  let _ = @test.assertEq (@array.len leafCert.publicKeyBytes) 32
+  let _ = @test.assertTrue (isCertIssuedBy leafCert caCert)
+  let _ = @test.assertEq (@str.len leafCert.fingerprintSha256) 64
+  let validOk =
+    (
+      let _ = verifyX509CertWithClock leafCert (Some "app.local") (Some "Root CA")
+      true
+    )
+      |> Effect.provide clockLayer
+      |> catch | CredError { kind = _, message = _ } -> false
+  let _ = @test.assertTrue validOk
+  let naGen = @datetime.YearMonthDayHMS { year = 2055, month = 6, day = 15, hour = 12, minute = 0, second = 0, millisecond = 0 }
+  let genDer = buildEd25519SelfSignedCertDer caKp "Gen CA" nb naGen
+  let genOk =
+    match parseX509Der genDer with
+      | Ok c -> c.notAfterEpochSecs > c.notBeforeEpochSecs
+      | Err _ -> false
+  let _ = @test.assertTrue genOk
+  let badPem =
+    match parseX509Pem "not a pem" with
+      | Err _ -> true
+      | Ok _ -> false
+  let badDer =
+    match parseX509Der (@array.fromList [48, 5, 1, 2]) with
+      | Err _ -> true
+      | Ok _ -> false
+  let _ = @test.assertTrue (badPem && badDer)
+  let pastCert = X509Cert {
+    version = 3, serialHex = "01", signatureAlgOid = "1.3.101.112",
+    issuer = leafCert.issuer, subject = leafCert.subject,
+    notBeforeEpochSecs = 100, notAfterEpochSecs = 200,
+    publicKeyAlgOid = "1.3.101.112", publicKeyBytes = leafCert.publicKeyBytes, fingerprintSha256 = leafCert.fingerprintSha256
+  }
+  let expiredRejected =
+    (
+      let _ = checkCertValidityWithClock pastCert
+      false
+    )
+      |> Effect.provide expClock
+      |> catch
+        | CredError { kind, message = _ } ->
+          match kind with
+            | CertExpired -> true
+            | _ -> false
+  @test.assertTrue expiredRejected

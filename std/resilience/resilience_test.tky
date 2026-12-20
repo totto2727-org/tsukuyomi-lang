@@ -180,3 +180,130 @@ test "RateLimiter acquireWait blocks until tokens refill" =
     @test.assertEq (@resilience.RateLimiter.availableTokens ()) 3
   )
     |> Effect.provide @resilience.DefaultRateLimiterLayer
+
+test "RetrySchedule combinators and retryOrRaise integrate Clock and Random" =
+  let sp = @resilience.recurs 2 (@resilience.spacedMs 10)
+  let dSp0 = @resilience.nextDelayPure sp 0 0
+  let dSp1 = @resilience.nextDelayPure sp 1 10
+  let dSp2 = @resilience.nextDelayPure sp 2 20
+  let _ = @test.assertEq dSp0.delayMs 10
+  let _ = @test.assertTrue dSp1.shouldContinue
+  let _ = @test.assertTrue (not dSp2.shouldContinue)
+  let ex = @resilience.exponentialMs 5 15
+  let dEx0 = @resilience.nextDelayPure ex 0 0
+  let dEx1 = @resilience.nextDelayPure ex 1 0
+  let dEx2 = @resilience.nextDelayPure ex 2 0
+  let dEx10 = @resilience.nextDelayPure ex 10 0
+  let _ = @test.assertEq dEx0.delayMs 5
+  let _ = @test.assertEq dEx1.delayMs 10
+  let _ = @test.assertEq dEx2.delayMs 15
+  let _ = @test.assertEq dEx10.delayMs 15
+  let bounded = @resilience.upToMs 12 (@resilience.spacedMs 5)
+  let dB0 = @resilience.nextDelayPure bounded 0 0
+  let dB1 = @resilience.nextDelayPure bounded 0 10
+  let _ = @test.assertTrue dB0.shouldContinue
+  let _ = @test.assertTrue (not dB1.shouldContinue)
+  let u = @resilience.union (@resilience.recurs 1 (@resilience.spacedMs 20)) (@resilience.recurs 3 (@resilience.spacedMs 50))
+  let dU0 = @resilience.nextDelayPure u 0 0
+  let dU2 = @resilience.nextDelayPure u 2 0
+  let _ = @test.assertEq dU0.delayMs 20
+  let _ = @test.assertEq dU2.delayMs 50
+  let inter = @resilience.intersect (@resilience.recurs 2 (@resilience.spacedMs 20)) (@resilience.recurs 1 (@resilience.spacedMs 50))
+  let dI0 = @resilience.nextDelayPure inter 0 0
+  let dI1 = @resilience.nextDelayPure inter 1 0
+  let _ = @test.assertEq dI0.delayMs 50
+  let _ = @test.assertTrue (not dI1.shouldContinue)
+  let jit = @resilience.jittered 50 (@resilience.recurs 2 (@resilience.spacedMs 10))
+  let jDelay =
+    @random.withSeeded 42 (\_ ->
+      let dj = @resilience.nextDelay jit 0 0
+      dj.delayMs)
+  let _ = @test.assertTrue (jDelay >= 5 && jDelay <= 15)
+  let attemptsRef = @ref.new 0
+  let policy = @resilience.recurs 3 (@resilience.spacedMs 1)
+  let outcome =
+    (
+      @resilience.retryOrRaise policy (\att ->
+        let _ = @ref.set attemptsRef (att + 1)
+        if att < 2 then Err "transient" else Ok 99)
+        |> Effect.provide @random.SeededLayer
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> -1
+  let _ = @test.assertEq outcome 99
+  @test.assertEq (@ref.get attemptsRef) 3
+
+test "PermitSemaphore withPermits releases on error and BulkheadLayer composes via Layer.provideMerge" =
+  let ok =
+    (
+      let sem = @resilience.makePermitSemaphoreOrRaise 2
+      let v = @resilience.withPermits sem 2 (\() -> 77)
+      let _ = @test.assertEq v 77
+      let caught =
+        (
+          let _ = @resilience.withPermits sem 1 (\() ->
+            raise (@resilience.ResilienceError {
+              kind = @resilience.LoadShed,
+              attempts = 0,
+              message = "inner boom"
+            }))
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @test.assertTrue caught
+      let st = @resilience.bulkheadStats sem
+      let _ = @test.assertEq st.inUsePermits 0
+      let _ = @test.assertEq st.availablePermits 2
+      let _ = @test.assertEq st.peakInUse 2
+      let sat =
+        (
+          let _ = @resilience.withPermits sem 3 (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @test.assertTrue sat
+      let st2 = @resilience.bulkheadStats sem
+      let _ = @test.assertEq st2.rejectedCount 1
+      true
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> false
+  let _ = @test.assertTrue ok
+  let bhLayer = @resilience.DefaultBulkheadConfig |> Layer.provideMerge @resilience.BulkheadLayer
+  let bhOk =
+    (
+      @resilience.runWithBulkhead 2 (\() ->
+        let cur = @resilience.Bulkhead.stats ()
+        cur.inUsePermits)
+        |> Effect.provide bhLayer
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> -1
+  @test.assertEq bhOk 2
+
+test "LoadShedder and Deadline guard enforce limits and raise typed ResilienceError" =
+  let ok =
+    (
+      let ls = @resilience.makeLoadShedderOrRaise 1
+      let v = @resilience.runWithLoadShedder ls (\() -> 123)
+      let _ = @test.assertEq v 123
+      let st = @resilience.loadShedderStats ls
+      let _ = @test.assertEq st.currentInFlight 0
+      let _ = @test.assertEq st.admittedTotal 1
+      let fast = @resilience.withTimeout (@duration.millis 200) (\() -> 55)
+      let _ = @test.assertEq fast 55
+      let timedOut =
+        (
+          let _ = @resilience.withTimeout (@duration.millis 15) (\() ->
+            let _ = @clock.sleepMs 200
+            1)
+          false
+        )
+          |> catch
+            | @resilience.ResilienceError { kind, attempts = _, message = _ } ->
+              match kind with
+                | @resilience.DeadlineExceeded -> true
+                | _ -> false
+      let _ = @test.assertTrue timedOut
+      true
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> false
+  @test.assertTrue ok
+
