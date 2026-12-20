@@ -1,6 +1,6 @@
 // End-to-end verification of Perceus RC-safe Wasm tail calls (0x12 / 0x13),
 // Binaryen 129 `wasm-opt -O3` release optimization, V8 JSPI + real effect@4.1.5 parity,
-// and self-hosted tsukuyomi.wasm optimization & multi-package compilation on Node v26.
+// and self-hosted tky.wasm optimization & multi-package compilation on Node v26.
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -493,8 +493,8 @@ async function runSelfhostOptCheck(compilerMjsPath, optCompilerBytes, tmpDir) {
   } finally {
     process.argv = prevArgv
   }
-  assert.equal(inst.liveAllocations(), 0n, `tsukuyomi.wasm (opt) leaked allocations: ${inst.liveAllocations()}`)
-  assert.ok(fs.existsSync(outC), 'tsukuyomi.wasm (opt) did not emit C file')
+  assert.equal(inst.liveAllocations(), 0n, `tky.wasm (opt) leaked allocations: ${inst.liveAllocations()}`)
+  assert.ok(fs.existsSync(outC), 'tky.wasm (opt) did not emit C file')
 
   const binPath = path.join(tmpDir, 'wasm_selfhost_opt_demo')
   runCommand(
@@ -584,11 +584,12 @@ try {
   const jspiExports = await import(pathToFileURL(jspiMjsPath).href)
   const jspiMetrics = await runJspiParityChecks(jspiExports, jspiOpt.outBytes)
 
-  // 3. Optimize & verify rebuilt self-hosted tsukuyomi.wasm
-  const compilerWasmPath = path.join(repoRoot, '_build/wasm/tsukuyomi.wasm')
-  const compilerMjsPath = path.join(repoRoot, '_build/wasm/tsukuyomi.mjs')
-  const compilerOptPath = path.join(tmpDir, 'tsukuyomi.opt.wasm')
-  const compilerOpt = optimizeWithWasmOpt(wasmOpt, compilerWasmPath, compilerOptPath, 'tsukuyomi.wasm')
+  // 3. Optimize & verify rebuilt self-hosted tky.wasm
+  const compilerWasmPath = path.join(repoRoot, '_build/wasm/tky.wasm')
+  const tkyMjsCand = path.join(repoRoot, '_build/wasm/tky.mjs')
+  const compilerMjsPath = fs.existsSync(tkyMjsCand) ? tkyMjsCand : path.join(repoRoot, '_build/wasm/tsukuyomi.mjs')
+  const compilerOptPath = path.join(tmpDir, 'tky.opt.wasm')
+  const compilerOpt = optimizeWithWasmOpt(wasmOpt, compilerWasmPath, compilerOptPath, 'tky.wasm')
   const compilerRawScan = scanWasmOpcodes(compilerOpt.inBytes)
   const compilerOptScan = scanWasmOpcodes(compilerOpt.outBytes)
   await runSelfhostOptCheck(compilerMjsPath, compilerOpt.outBytes, tmpDir)

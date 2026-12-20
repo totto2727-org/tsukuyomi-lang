@@ -7,7 +7,7 @@
 Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unified Platform Fs/Env/Proc/KV/Posix/Wasm Layers, and planned Cloudflare Workers bindings.
 
 - Category slug: `config-cli-and-platform`
-- Source entries: 40 (36 implemented, 0 in_progress, 4 planned, 0 out_of_scope)
+- Source entries: 40 (38 implemented, 0 in_progress, 2 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -128,13 +128,13 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 
 - POSIX signal streaming is tracked as planned.
 
-### `std/cloudflare` (`planned`)
+### `std/cloudflare` (`implemented`)
 
 - Unified sources: `voidzero-dev/void`, `@effect/platform-cloudflare`, `@effect/ai-cloudflare`, `@effect/sql-d1`, `@effect/sql-sqlite-do`
 - Effect signature: ! [CfError] with { CfD1, CfR2, CfKv, CfQueue, CfDurableObject, CfWorkflow, CfAi, CfEmail, CfRateLimit, CfServiceBinding, CfSecret }
 - Layer / Scope / Stream contract: Strict per-request env injection via Effect Context/Layer (NEVER cached in isolate-level WeakMap<Env, ...>); static resource-graph extraction feeds tky cf CLI deployment.
-- FSL spec: none
-- Tests: none
+- FSL spec: `specs/std_cloudflare/per_request_env_isolation.fsl`
+- Tests: `std/cloudflare/cloudflare_test.tky`, `specs/std_cloudflare/per_request_env_isolation.testplan.json`
 
 #### Key APIs
 
@@ -149,6 +149,24 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 
 - Follows isolate safety rule: share only static Effect runtime/router across requests; inject env-derived bindings per request.
 - Reference: voidzero-dev/void commit d00bcf4d6ac0397a7aa929a4a329c4baad6e165d.
+
+### `compiler/cf_deploy` (`implemented`)
+
+- Unified sources: `voidzero-dev/void`
+- Effect signature: ! [CfDeployError]
+- Layer / Scope / Stream contract: Static Cloudflare binding extractor, deploy planner, and workerd multi-cluster capnp emitter.
+- FSL spec: `specs/std_cloudflare/hybrid_resource_resolution.fsl`
+- Tests: `compiler/cf_deploy/cf_deploy_test.tky`, `compiler/cf_deploy/cf_deploy_wbtest.tky`
+
+#### Key APIs
+
+| Tsukuyomi API                                                           | Kind | Source Equivalents | Effect Contract   | Notes                                                                                         |
+| ----------------------------------------------------------------------- | ---- | ------------------ | ----------------- | --------------------------------------------------------------------------------------------- |
+| `extractResourceGraphFromSource / buildCfDeployPlan / planMultiCluster` | `fn` | voidzero-dev/void  | ! [CfDeployError] | Static Cloudflare binding extractor, deploy planner, and workerd multi-cluster capnp emitter. |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_cloudflare/hybrid_resource_resolution.fsl.
 
 ## Mapped Tier 1 Source Entries
 
@@ -178,7 +196,7 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 | `moonbitstack`         | `moonknob`                      | `4ec286cdda77` | `std/config`          | `implemented` | -                                                         | Precedence resolution unified into std/config and std/cli 4-stage resolution                                                                                                          |
 | `effect-ts`            | `packages/platform/browser`     | `53597b351b66` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | Browser/Wasm platform Layer with fetch wire bridge                                                                                                                                    |
 | `effect-ts`            | `packages/platform/bun`         | `53597b351b66` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | JS/Wasm JSPI host runtime adapter via effect@4.1.5                                                                                                                                    |
-| `effect-ts`            | `packages/platform/cloudflare`  | `53597b351b66` | `std/cloudflare`      | `planned`     | -                                                         | Cloudflare Workers platform bindings unified into std/cloudflare                                                                                                                      |
+| `effect-ts`            | `packages/platform/cloudflare`  | `53597b351b66` | `std/cloudflare`      | `implemented` | `specs/std_cloudflare/per_request_env_isolation.fsl`      | Cloudflare Workers platform bindings unified into std/cloudflare                                                                                                                      |
 | `effect-ts`            | `packages/platform/deno`        | `53597b351b66` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | JS/Wasm JSPI host runtime adapter via effect@4.1.5                                                                                                                                    |
 | `effect-ts`            | `packages/platform/node`        | `53597b351b66` | `std/platform_native` | `implemented` | -                                                         | Native FileSystem/CommandExecutor/FileKV host Layer                                                                                                                                   |
 | `effect-ts`            | `packages/platform/node-shared` | `53597b351b66` | `std/platform`        | `implemented` | -                                                         | Shared platform abstractions in std/platform                                                                                                                                          |
@@ -192,5 +210,5 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 | `effect-ts`            | `effect/PlatformError`          | `53597b351b66` | `std/platform`        | `implemented` | -                                                         | Typed PlatformError in std/platform                                                                                                                                                   |
 | `effect-ts`            | `effect/Stdio`                  | `53597b351b66` | `runtime/io`          | `implemented` | -                                                         | Builtin @io capability                                                                                                                                                                |
 | `effect-ts`            | `effect/Terminal`               | `53597b351b66` | `std/ui_tui`          | `implemented` | -                                                         | Terminal IO/rendering integrated with std/cli and std/ui_tui                                                                                                                          |
-| `platform-and-editors` | `voidzero-dev/void`             | `d00bcf4d6ac0` | `std/cloudflare`      | `planned`     | -                                                         | CfD1/CfR2/CfKv/CfQueue/CfDurableObject/CfWorkflow/CfAi/CfEmail/CfRateLimit/CfServiceBinding/CfSecret with per-request env injection, static resource-graph extraction, and tky cf CLI |
+| `platform-and-editors` | `voidzero-dev/void`             | `d00bcf4d6ac0` | `std/cloudflare`      | `implemented` | `specs/std_cloudflare/per_request_env_isolation.fsl`      | CfD1/CfR2/CfKv/CfQueue/CfDurableObject/CfWorkflow/CfAi/CfEmail/CfRateLimit/CfServiceBinding/CfSecret with per-request env injection, static resource-graph extraction, and tky cf CLI |
 | `platform-and-editors` | `totto2727-org/admiral`         | `ffbecd2e41b0` | `std/cli`             | `implemented` | `specs/compiler_and_core/std_cli_resolution_editor.fsl`   | Declarative CLI options, 4-stage argv > env > config > default resolution, interactive Editor, renderSchema, .gitignore discovery                                                     |

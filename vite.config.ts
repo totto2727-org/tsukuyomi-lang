@@ -35,11 +35,10 @@ const fmtIgnorePatterns = [
   '.github/workflows/actions.lock',
 ]
 
-// Exclude legacy pre-Item-291 Node harness scripts from @totto2727/oxlint until migrated to .tkyx.
+// Exclude legacy pre-Item-291 Node demo harnesses from @totto2727/oxlint.
 // Format checks still cover them; verify_js_consumer.mjs also imports build-time _build output.
 const lintIgnorePatterns = [
   ...sharedIgnorePatterns,
-  'scripts/*.mjs',
   'examples/wasm_jspi_demo/*.mjs',
   'examples/wasm_tail_opt_demo/*.mjs',
   'examples/wasm_cm_demo/*.mjs',

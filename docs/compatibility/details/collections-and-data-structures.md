@@ -7,7 +7,7 @@
 Perceus rc==1 COW immutable collections (Array, Map, Set, List) as defaults, explicit Mutable* escape hatches, and planned ordered/graph/CRDT packages.
 
 - Category slug: `collections-and-data-structures`
-- Source entries: 37 (20 implemented, 0 in_progress, 17 planned, 0 out_of_scope)
+- Source entries: 37 (25 implemented, 0 in_progress, 12 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -68,44 +68,98 @@ Perceus rc==1 COW immutable collections (Array, Map, Set, List) as defaults, exp
 
 - Deterministic merge laws are ideal candidates for FSL 5 + std/pbt verification.
 
+### `std/heap` (`implemented`)
+
+- Unified sources: `moonbitlang/core:priority_queue`, `moonbitlang/core:immut/priority_queue`
+- Effect signature: Pure
+- Layer / Scope / Stream contract: Persistent/COW binary heap priority queue.
+- FSL spec: `specs/std_p3a_math_ds_archive/heap_priority_order.fsl`
+- Tests: `std/heap/heap_test.tky`, `specs/std_p3a_math_ds_archive/heap_priority_order.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API             | Kind | Source Equivalents                                                     | Effect Contract | Notes                                      |
+| ------------------------- | ---- | ---------------------------------------------------------------------- | --------------- | ------------------------------------------ |
+| `push / pop / peek / len` | `fn` | moonbitlang/core:priority_queue, moonbitlang/core:immut/priority_queue | Pure            | Persistent/COW binary heap priority queue. |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_p3a_math_ds_archive/heap_priority_order.fsl.
+
+### `std/deque` (`implemented`)
+
+- Unified sources: `moonbitlang/core:deque`
+- Effect signature: Pure
+- Layer / Scope / Stream contract: Persistent and mutable ring-buffer double-ended queue.
+- FSL spec: `specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl`
+- Tests: `std/deque/deque_wbtest.tky`, `specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                               | Kind | Source Equivalents     | Effect Contract | Notes                                                  |
+| ------------------------------------------- | ---- | ---------------------- | --------------- | ------------------------------------------------------ |
+| `pushFront / pushBack / popFront / popBack` | `fn` | moonbitlang/core:deque | Pure            | Persistent and mutable ring-buffer double-ended queue. |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl.
+
+### `std/graph` (`implemented`)
+
+- Unified sources: `moonbitstack:moongraph`
+- Effect signature: Pure
+- Layer / Scope / Stream contract: Directed graph traversal, topological sort, and RedBlackTree utilities.
+- FSL spec: `specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl`
+- Tests: `std/graph/graph_test.tky`, `specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                | Kind | Source Equivalents     | Effect Contract | Notes                                                                   |
+| ---------------------------- | ---- | ---------------------- | --------------- | ----------------------------------------------------------------------- |
+| `topoSort / bfs / dfs / rbt` | `fn` | moonbitstack:moongraph | Pure            | Directed graph traversal, topological sort, and RedBlackTree utilities. |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl.
+
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package            | SHA            | Tsukuyomi Target      | Status        | FSL Spec                                          | Effect / Design Notes                                                    |
-| ------------------ | ------------------------- | -------------- | --------------------- | ------------- | ------------------------------------------------- | ------------------------------------------------------------------------ |
-| `moonbitlang-core` | `array`                   | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Array default with Perceus rc==1 COW in-place reuse            |
-| `moonbitlang-core` | `buffer`                  | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Builtin MutableBuffer for explicit linear/builder allocation             |
-| `moonbitlang-core` | `bytes`                   | `a11aff7557b4` | `std/bytes`           | `planned`     | -                                                 | Immutable COW byte slice and zero-copy Slab interop                      |
-| `moonbitlang-core` | `deque`                   | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Double-ended persistent/COW queue under std/collections                  |
-| `moonbitlang-core` | `hashmap`                 | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Builtin MutableMap / Map with Perceus COW                                |
-| `moonbitlang-core` | `hashset`                 | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Builtin MutableSet / Set with Perceus COW                                |
-| `moonbitlang-core` | `immut/hashmap`           | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Map is the default with rc==1 COW reuse                        |
-| `moonbitlang-core` | `immut/hashset`           | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Set is the default with rc==1 COW reuse                        |
-| `moonbitlang-core` | `immut/priority_queue`    | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Persistent priority queue under std/collections                          |
-| `moonbitlang-core` | `immut/sorted_map`        | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Persistent ordered map under std/collections                             |
-| `moonbitlang-core` | `immut/sorted_set`        | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Persistent ordered set under std/collections                             |
-| `moonbitlang-core` | `immut/vector`            | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Array serves as default persistent/COW vector                  |
-| `moonbitlang-core` | `immut/vector_map`        | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Insertion-order persistent map under std/collections                     |
-| `moonbitlang-core` | `list`                    | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Builtin immutable List with @list.len/get/map/fold                       |
-| `moonbitlang-core` | `priority_queue`          | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Heap/priority queue under unified std/collections                        |
-| `moonbitlang-core` | `queue`                   | `a11aff7557b4` | `runtime/queue`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`               | Builtin @queue fiber-safe FIFO queue                                     |
-| `moonbitlang-core` | `set`                     | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Set default with Perceus COW                                   |
-| `moonbitlang-core` | `sorted_map`              | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Ordered map unified with Effect RedBlackTree                             |
-| `moonbitlang-core` | `sorted_set`              | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                 | Ordered set unified with Effect RedBlackTree                             |
-| `moonbitlang-x`    | `stack`                   | `b690ab151440` | `std/collections`     | `planned`     | -                                                 | Stack helper under unified std/collections                               |
-| `moonbitstack`     | `mooncrdt`                | `957a63019253` | `std/crdt`            | `planned`     | -                                                 | Join-semilattice CRDTs with deterministic merge                          |
-| `moonbitstack`     | `moongraph`               | `568fd68d2878` | `std/graph`           | `planned`     | -                                                 | Unified graph algorithms with Effect Graph module                        |
-| `moonbitstack`     | `moonstl`                 | `8051324d6878` | `std/collections`     | `planned`     | -                                                 | Extended algorithms and data structures under std/collections            |
-| `effect-ts`        | `effect/Array`            | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable COW Array builtin                                              |
-| `effect-ts`        | `effect/Bytes`            | `53597b351b66` | `std/bytes`           | `planned`     | -                                                 | Immutable byte sequence helpers                                          |
-| `effect-ts`        | `effect/Chunk`            | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable COW Array/Slab chunks                                          |
-| `effect-ts`        | `effect/Graph`            | `53597b351b66` | `std/graph`           | `planned`     | -                                                 | Unified with moonbitstack/moongraph                                      |
-| `effect-ts`        | `effect/HashMap`          | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Map with Perceus rc==1 COW                                     |
-| `effect-ts`        | `effect/HashSet`          | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Set with Perceus rc==1 COW                                     |
-| `effect-ts`        | `effect/Iterable`         | `53597b351b66` | `runtime/collections` | `implemented` | -                                                 | List/Array/Stream traversal operations                                   |
-| `effect-ts`        | `effect/MutableHashMap`   | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Explicit opt-in MutableMap builtin                                       |
-| `effect-ts`        | `effect/MutableHashSet`   | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Explicit opt-in MutableSet builtin                                       |
-| `effect-ts`        | `effect/MutableList`      | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Explicit opt-in MutableArray builtin                                     |
-| `effect-ts`        | `effect/NonEmptyIterable` | `53597b351b66` | `std/cli`             | `implemented` | -                                                 | NonEmptyArray helper implemented in std/cli (promote to std/collections) |
-| `effect-ts`        | `effect/PrimaryKey`       | `53597b351b66` | `std/core`            | `planned`     | -                                                 | Canonical key trait/helper roadmap                                       |
-| `effect-ts`        | `effect/Record`           | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl` | Immutable Map with Perceus COW                                           |
-| `effect-ts`        | `effect/Trie`             | `53597b351b66` | `std/collections`     | `planned`     | -                                                 | Persistent prefix trie under std/collections                             |
+| Ecosystem          | Source Package            | SHA            | Tsukuyomi Target      | Status        | FSL Spec                                                       | Effect / Design Notes                                                    |
+| ------------------ | ------------------------- | -------------- | --------------------- | ------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `moonbitlang-core` | `array`                   | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Array default with Perceus rc==1 COW in-place reuse            |
+| `moonbitlang-core` | `buffer`                  | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Builtin MutableBuffer for explicit linear/builder allocation             |
+| `moonbitlang-core` | `bytes`                   | `a11aff7557b4` | `std/bytes`           | `planned`     | -                                                              | Immutable COW byte slice and zero-copy Slab interop                      |
+| `moonbitlang-core` | `deque`                   | `a11aff7557b4` | `std/deque`           | `implemented` | `specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl` | Double-ended persistent/COW queue under std/collections                  |
+| `moonbitlang-core` | `hashmap`                 | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Builtin MutableMap / Map with Perceus COW                                |
+| `moonbitlang-core` | `hashset`                 | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Builtin MutableSet / Set with Perceus COW                                |
+| `moonbitlang-core` | `immut/hashmap`           | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Map is the default with rc==1 COW reuse                        |
+| `moonbitlang-core` | `immut/hashset`           | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Set is the default with rc==1 COW reuse                        |
+| `moonbitlang-core` | `immut/priority_queue`    | `a11aff7557b4` | `std/heap`            | `implemented` | `specs/std_p3a_math_ds_archive/heap_priority_order.fsl`        | Persistent priority queue under std/collections                          |
+| `moonbitlang-core` | `immut/sorted_map`        | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                              | Persistent ordered map under std/collections                             |
+| `moonbitlang-core` | `immut/sorted_set`        | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                              | Persistent ordered set under std/collections                             |
+| `moonbitlang-core` | `immut/vector`            | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Array serves as default persistent/COW vector                  |
+| `moonbitlang-core` | `immut/vector_map`        | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                              | Insertion-order persistent map under std/collections                     |
+| `moonbitlang-core` | `list`                    | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Builtin immutable List with @list.len/get/map/fold                       |
+| `moonbitlang-core` | `priority_queue`          | `a11aff7557b4` | `std/heap`            | `implemented` | `specs/std_p3a_math_ds_archive/heap_priority_order.fsl`        | Heap/priority queue under unified std/collections                        |
+| `moonbitlang-core` | `queue`                   | `a11aff7557b4` | `runtime/queue`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                            | Builtin @queue fiber-safe FIFO queue                                     |
+| `moonbitlang-core` | `set`                     | `a11aff7557b4` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Set default with Perceus COW                                   |
+| `moonbitlang-core` | `sorted_map`              | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                              | Ordered map unified with Effect RedBlackTree                             |
+| `moonbitlang-core` | `sorted_set`              | `a11aff7557b4` | `std/collections`     | `planned`     | -                                                              | Ordered set unified with Effect RedBlackTree                             |
+| `moonbitlang-x`    | `stack`                   | `b690ab151440` | `std/collections`     | `planned`     | -                                                              | Stack helper under unified std/collections                               |
+| `moonbitstack`     | `mooncrdt`                | `957a63019253` | `std/crdt`            | `planned`     | -                                                              | Join-semilattice CRDTs with deterministic merge                          |
+| `moonbitstack`     | `moongraph`               | `568fd68d2878` | `std/graph`           | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl`   | Unified graph algorithms with Effect Graph module                        |
+| `moonbitstack`     | `moonstl`                 | `8051324d6878` | `std/collections`     | `planned`     | -                                                              | Extended algorithms and data structures under std/collections            |
+| `effect-ts`        | `effect/Array`            | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable COW Array builtin                                              |
+| `effect-ts`        | `effect/Bytes`            | `53597b351b66` | `std/bytes`           | `planned`     | -                                                              | Immutable byte sequence helpers                                          |
+| `effect-ts`        | `effect/Chunk`            | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable COW Array/Slab chunks                                          |
+| `effect-ts`        | `effect/Graph`            | `53597b351b66` | `std/graph`           | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl`   | Unified with moonbitstack/moongraph                                      |
+| `effect-ts`        | `effect/HashMap`          | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Map with Perceus rc==1 COW                                     |
+| `effect-ts`        | `effect/HashSet`          | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Set with Perceus rc==1 COW                                     |
+| `effect-ts`        | `effect/Iterable`         | `53597b351b66` | `runtime/collections` | `implemented` | -                                                              | List/Array/Stream traversal operations                                   |
+| `effect-ts`        | `effect/MutableHashMap`   | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Explicit opt-in MutableMap builtin                                       |
+| `effect-ts`        | `effect/MutableHashSet`   | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Explicit opt-in MutableSet builtin                                       |
+| `effect-ts`        | `effect/MutableList`      | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Explicit opt-in MutableArray builtin                                     |
+| `effect-ts`        | `effect/NonEmptyIterable` | `53597b351b66` | `std/cli`             | `implemented` | `specs/compiler_and_core/std_cli_resolution_editor.fsl`        | NonEmptyArray helper implemented in std/cli (promote to std/collections) |
+| `effect-ts`        | `effect/PrimaryKey`       | `53597b351b66` | `std/core`            | `planned`     | -                                                              | Canonical key trait/helper roadmap                                       |
+| `effect-ts`        | `effect/Record`           | `53597b351b66` | `runtime/collections` | `implemented` | `specs/compiler_and_core/std_collections_cow.fsl`              | Immutable Map with Perceus COW                                           |
+| `effect-ts`        | `effect/Trie`             | `53597b351b66` | `std/collections`     | `planned`     | -                                                              | Persistent prefix trie under std/collections                             |
