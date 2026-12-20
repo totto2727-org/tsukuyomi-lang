@@ -88,6 +88,8 @@ pub fn build_engine() -> Result<Engine, BridgeError> {
     config.wasm_bulk_memory(true);
     config.wasm_component_model(true);
     config.consume_fuel(true);
+    config.max_wasm_stack(16 * 1024 * 1024);
+    config.async_stack_size(32 * 1024 * 1024);
     Engine::new(&config).map_err(|e| BridgeError::compile_error(format!("engine init failed: {e}")))
 }
 
