@@ -1734,121 +1734,6 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let fref = self.get_extern_fref("tky_cl_str_split", &[p, p, p], None);
                 self.builder.ins().call(fref, &[d, a0, a1]);
             }
-            BuiltinOp::BufNew => {
-                let d = self.local_ptr(dst);
-                let fref = self.get_extern_fref("tky_cl_buf_new", &[p], None);
-                self.builder.ins().call(fref, &[d]);
-            }
-            BuiltinOp::BufPushStr => {
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let fref = self.get_extern_fref("tky_cl_buf_push_str", &[p, p], None);
-                self.builder.ins().call(fref, &[a0, a1]);
-                self.store_unit(dst);
-            }
-            BuiltinOp::BufPushByte => {
-                let a0 = self.local_ptr(args[0]);
-                let b = self.load_i64(args[1]);
-                let fref = self.get_extern_fref("tky_cl_buf_push_byte", &[p, types::I64], None);
-                self.builder.ins().call(fref, &[a0, b]);
-                self.store_unit(dst);
-            }
-            BuiltinOp::BufLen => {
-                let a0 = self.local_ptr(args[0]);
-                let fref = self.get_extern_fref("tky_cl_buf_len", &[p], Some(types::I64));
-                let call = self.builder.ins().call(fref, &[a0]);
-                let v = self.builder.inst_results(call)[0];
-                self.store_primitive(dst, TKY_TAG_INT, v);
-            }
-            BuiltinOp::BufToString => {
-                let d = self.local_ptr(dst);
-                let a0 = self.local_ptr(args[0]);
-                let fref = self.get_extern_fref("tky_cl_buf_to_string", &[p, p], None);
-                self.builder.ins().call(fref, &[d, a0]);
-            }
-            BuiltinOp::VecNew => {
-                let d = self.local_ptr(dst);
-                let fref = self.get_extern_fref("tky_cl_vec_new", &[p], None);
-                self.builder.ins().call(fref, &[d]);
-            }
-            BuiltinOp::VecPush => {
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let fref = self.get_extern_fref("tky_cl_vec_push", &[p, p], None);
-                self.builder.ins().call(fref, &[a0, a1]);
-                self.store_unit(dst);
-            }
-            BuiltinOp::VecGet => {
-                let d = self.local_ptr(dst);
-                let a0 = self.local_ptr(args[0]);
-                let idx = self.load_i64(args[1]);
-                let fref = self.get_extern_fref("tky_cl_vec_get", &[p, p, types::I64], None);
-                self.builder.ins().call(fref, &[d, a0, idx]);
-            }
-            BuiltinOp::VecSet => {
-                let a0 = self.local_ptr(args[0]);
-                let idx = self.load_i64(args[1]);
-                let a2 = self.local_ptr(args[2]);
-                let fref = self.get_extern_fref("tky_cl_vec_set", &[p, types::I64, p], None);
-                self.builder.ins().call(fref, &[a0, idx, a2]);
-                self.store_unit(dst);
-            }
-            BuiltinOp::VecLen => {
-                let a0 = self.local_ptr(args[0]);
-                let fref = self.get_extern_fref("tky_cl_vec_len", &[p], Some(types::I64));
-                let call = self.builder.ins().call(fref, &[a0]);
-                let v = self.builder.inst_results(call)[0];
-                self.store_primitive(dst, TKY_TAG_INT, v);
-            }
-            BuiltinOp::VecToList => {
-                let d = self.local_ptr(dst);
-                let a0 = self.local_ptr(args[0]);
-                let fref = self.get_extern_fref("tky_cl_vec_to_list", &[p, p], None);
-                self.builder.ins().call(fref, &[d, a0]);
-            }
-            BuiltinOp::MapNew => {
-                let d = self.local_ptr(dst);
-                let fref = self.get_extern_fref("tky_cl_map_new", &[p], None);
-                self.builder.ins().call(fref, &[d]);
-            }
-            BuiltinOp::MapSet => {
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let a2 = self.local_ptr(args[2]);
-                let fref = self.get_extern_fref("tky_cl_map_set", &[p, p, p], None);
-                self.builder.ins().call(fref, &[a0, a1, a2]);
-                self.store_unit(dst);
-            }
-            BuiltinOp::MapGetOr => {
-                let d = self.local_ptr(dst);
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let a2 = self.local_ptr(args[2]);
-                let fref = self.get_extern_fref("tky_cl_map_get_or", &[p, p, p, p], None);
-                self.builder.ins().call(fref, &[d, a0, a1, a2]);
-            }
-            BuiltinOp::MapHas => {
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let fref = self.get_extern_fref("tky_cl_map_has", &[p, p], Some(types::I8));
-                let call = self.builder.ins().call(fref, &[a0, a1]);
-                let b = self.builder.inst_results(call)[0];
-                let ext = self.builder.ins().uextend(types::I64, b);
-                self.store_primitive(dst, TKY_TAG_BOOL, ext);
-            }
-            BuiltinOp::MapRemove => {
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let fref = self.get_extern_fref("tky_cl_map_remove", &[p, p], None);
-                self.builder.ins().call(fref, &[a0, a1]);
-                self.store_unit(dst);
-            }
-            BuiltinOp::MapKeys => {
-                let d = self.local_ptr(dst);
-                let a0 = self.local_ptr(args[0]);
-                let fref = self.get_extern_fref("tky_cl_map_keys", &[p, p], None);
-                self.builder.ins().call(fref, &[d, a0]);
-            }
             BuiltinOp::FsReadFile => {
                 let a0 = self.local_ptr(args[0]);
                 let tmp = self.tmp_out_ptr();
@@ -1863,16 +1748,6 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let tmp = self.tmp_out_ptr();
                 let fref =
                     self.get_extern_fref("tky_cl_fs_write_file", &[p, p, p], Some(types::I32));
-                let call = self.builder.ins().call(fref, &[a0, a1, tmp]);
-                let st = self.builder.inst_results(call)[0];
-                self.emit_check_status(st, Some(dst));
-            }
-            BuiltinOp::FsWriteBuf => {
-                let a0 = self.local_ptr(args[0]);
-                let a1 = self.local_ptr(args[1]);
-                let tmp = self.tmp_out_ptr();
-                let fref =
-                    self.get_extern_fref("tky_cl_fs_write_buf", &[p, p, p], Some(types::I32));
                 let call = self.builder.ins().call(fref, &[a0, a1, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));

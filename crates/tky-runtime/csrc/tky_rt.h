@@ -35,9 +35,6 @@ typedef enum {
     TKY_OBJ_FIBER   = 9,
     TKY_OBJ_LAYER   = 10,
     TKY_OBJ_REF     = 11,
-    TKY_OBJ_BUF     = 12,
-    TKY_OBJ_VEC     = 13,
-    TKY_OBJ_MAP     = 14,
     TKY_OBJ_DEFERRED  = 15,
     TKY_OBJ_QUEUE     = 16,
     TKY_OBJ_SEMAPHORE = 17,
@@ -201,29 +198,6 @@ bool tky_str_ends_with(TkyVal s, TkyVal suffix);
 TkyVal tky_str_trim(TkyVal s);
 TkyVal tky_str_split(TkyVal s, TkyVal sep);
 
-/* Buf (growable byte & string builder) */
-TkyVal tky_buf_new(void);
-void tky_buf_push_str(TkyVal buf, TkyVal s);
-void tky_buf_push_byte(TkyVal buf, int64_t b);
-int64_t tky_buf_len(TkyVal buf);
-TkyVal tky_buf_to_string(TkyVal buf);
-
-/* Vec (growable dynamic array with Perceus RC) */
-TkyVal tky_vec_new(void);
-void tky_vec_push(TkyVal vec, TkyVal val);
-TkyVal tky_vec_get(TkyVal vec, int64_t idx);
-void tky_vec_set(TkyVal vec, int64_t idx, TkyVal val);
-int64_t tky_vec_len(TkyVal vec);
-TkyVal tky_vec_to_list(TkyVal vec);
-
-/* Map (legacy string-keyed mutable map with Perceus RC) */
-TkyVal tky_map_new(void);
-void tky_map_set(TkyVal map, TkyVal key, TkyVal val);
-TkyVal tky_map_get_or(TkyVal map, TkyVal key, TkyVal def_val);
-bool tky_map_has(TkyVal map, TkyVal key);
-void tky_map_remove(TkyVal map, TkyVal key);
-TkyVal tky_map_keys(TkyVal map);
-
 /* Immutable Array (Perceus rc == 1 COW in-place reuse) */
 TkyVal tky_array_empty(void);
 TkyVal tky_array_from_list(TkyVal list);
@@ -320,7 +294,6 @@ TkyVal tky_mut_buf_from_string(TkyVal s);
 void tky_set_args(int argc, char** argv);
 TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out);
 TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out);
-TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out);
 TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out);
 TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out);
 bool tky_fs_is_dir(TkyVal path);
@@ -486,26 +459,8 @@ uint8_t tky_cl_str_starts_with(const TkyVal* s, const TkyVal* prefix);
 uint8_t tky_cl_str_ends_with(const TkyVal* s, const TkyVal* suffix);
 void tky_cl_str_trim(TkyVal* dst, const TkyVal* s);
 void tky_cl_str_split(TkyVal* dst, const TkyVal* s, const TkyVal* sep);
-void tky_cl_buf_new(TkyVal* dst);
-void tky_cl_buf_push_str(const TkyVal* buf, const TkyVal* s);
-void tky_cl_buf_push_byte(const TkyVal* buf, int64_t b);
-int64_t tky_cl_buf_len(const TkyVal* buf);
-void tky_cl_buf_to_string(TkyVal* dst, const TkyVal* buf);
-void tky_cl_vec_new(TkyVal* dst);
-void tky_cl_vec_push(const TkyVal* vec, const TkyVal* val);
-void tky_cl_vec_get(TkyVal* dst, const TkyVal* vec, int64_t idx);
-void tky_cl_vec_set(const TkyVal* vec, int64_t idx, const TkyVal* val);
-int64_t tky_cl_vec_len(const TkyVal* vec);
-void tky_cl_vec_to_list(TkyVal* dst, const TkyVal* vec);
-void tky_cl_map_new(TkyVal* dst);
-void tky_cl_map_set(const TkyVal* map, const TkyVal* key, const TkyVal* val);
-void tky_cl_map_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val);
-uint8_t tky_cl_map_has(const TkyVal* map, const TkyVal* key);
-void tky_cl_map_remove(const TkyVal* map, const TkyVal* key);
-void tky_cl_map_keys(TkyVal* dst, const TkyVal* map);
 TkyStatus tky_cl_fs_read_file(const TkyVal* path, TkyOutcome* out);
 TkyStatus tky_cl_fs_write_file(const TkyVal* path, const TkyVal* content, TkyOutcome* out);
-TkyStatus tky_cl_fs_write_buf(const TkyVal* path, const TkyVal* buf, TkyOutcome* out);
 TkyStatus tky_cl_fs_write_buffer(const TkyVal* path, const TkyVal* buf, TkyOutcome* out);
 int64_t tky_cl_cow_reuses(void);
 void tky_cl_array_empty(TkyVal* dst);

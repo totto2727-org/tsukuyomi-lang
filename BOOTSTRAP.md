@@ -3,12 +3,14 @@
 Tsukuyomi is a **100% self-hosted compiler** written in `.tky` (`compiler/*` + `cmd/tky/`).
 All 10 Stage 0 Rust compiler crates (`tky-pkg`, `tky-syntax`, `tky-types`, `tky-prove`, `tky-mir`, `tky-codegen-c`, `tky-codegen-cranelift`, `tky-codegen-wasm`, `tky-lsp`, `tky-cli`) have been removed from `HEAD`.
 
-## Frozen Stage 0 Bootstrap Anchor
+## Cold Git Bootstrap Chain
 
-The last commit containing the Rust Stage 0 bootstrap compiler lives purely in git history:
+Cold bootstrapping walks the exact Git history chain from the frozen Rust Stage 0 anchor through the self-hosting cutover and the collection-unification bridge to `HEAD`:
 
-- **Git tag**: `stage0-rust-bootstrap`
-- **Commit SHA**: `7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`
+1. **`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`** (`stage0-rust-bootstrap`): Frozen Rust Stage 0 bootstrap compiler.
+2. **`558b8b520f87bbbb11145e7ad5ac245514b079bb`** (`stage2-selfhost-cutover`): First 100% self-hosted `.tky` compiler (legacy `Vec`/`Buf`/1-arg `Map`).
+3. **`03dc2d470e061dacec483566bf6817883e9854aa`** (collection bridge): Adds immutable-by-default `Array`/`Map k v`/`Set` with Perceus `rc == 1` COW in-place reuse and `MutableArray`/`MutableMap`/`MutableSet`/`MutableBuffer` while retaining legacy types so `stage2-selfhost-cutover` can compile it.
+4. **`HEAD`**: Fully migrated to immutable-by-default & `Mutable*` collections with legacy `Vec`/`Buf`/1-arg `Map` removed, verified via Stage A == Stage B byte-for-byte SHA-256 fixed point and single-file Wasm self-compilation.
 
 Only 3 minimal native/bridge crates remain in `crates/` on `HEAD`:
 
@@ -24,40 +26,9 @@ Only 3 minimal native/bridge crates remain in `crates/` on `HEAD`:
 
 This script performs a complete, self-verifying cold bootstrap from git history:
 
-1. Builds `crates/tky-runtime` (`target/release/libtky_rt.a`), `crates/tky-cranelift-bridge` (`target/release/tky-cranelift-emit`), and `crates/tky-ibex-bridge` (`libtky_ibex.a` if absent).
-2. Materializes `7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3` (`stage0-rust-bootstrap`) in a clean temporary detached `git worktree`, builds Stage 0 `tky`, compiles `HEAD` (`.`) into **Stage 1** (`_build/bootstrap/tky_stage1`), and immediately deletes the temporary Stage 0 worktree.
-3. Uses **Stage 1** to emit `_build/bootstrap/stage2.c` and compile **Stage 2** (`_build/bin/tky`), then uses **Stage 2** to emit `_build/bootstrap/stage3.c`, asserting **byte-for-byte SHA-256 fixed-point equality** (`stage2.c == stage3.c`).
-4. Runs `_build/bin/tky build --target wasm .` to verify single-file self-compilation of the entire `.tky` compiler to `_build/wasm/tsukuyomi.wasm`.
-
-## Manual Detached-Worktree Bootstrap
-
-If you want to run each stage manually:
-
-```sh
-# 1. Build native runtime & Cranelift bridge on HEAD
-cargo build --release --workspace
-cp target/release/build/tky-runtime-*/out/libtky_rt.a target/release/libtky_rt.a
-
-# 2. Materialize Stage 0 from git history into a temporary detached worktree
-STAGE0_WT="$(mktemp -d)"
-git worktree add --detach "$STAGE0_WT" 7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3
-(cd "$STAGE0_WT" && cargo build --release -p tky-cli)
-
-# 3. Compile HEAD with Stage 0 -> Stage 1, then remove the Stage 0 worktree
-mkdir -p _build/bootstrap _build/bin
-TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc" \
-TKY_RT_LIB_PATH="$PWD/target/release/libtky_rt.a" \
-TKY_STD_DIR="$PWD/std" \
-  "$STAGE0_WT/target/release/tky" build .
-cp _build/tsukuyomi _build/bootstrap/tky_stage1
-git worktree remove --force "$STAGE0_WT"
-
-# 4. Stage 1 -> Stage 2 -> Stage 3 fixed point
-./_build/bootstrap/tky_stage1 emit-c . _build/bootstrap/stage2.c
-./_build/bootstrap/tky_stage1 build . -o _build/bin/tky
-./_build/bin/tky emit-c . _build/bootstrap/stage3.c
-cmp -s _build/bootstrap/stage2.c _build/bootstrap/stage3.c
-
-# 5. Self-compile the compiler to single-file Wasm
-./_build/bin/tky build --target wasm .
-```
+1. Builds `crates/tky-runtime` (`target/release/libtky_rt.a`), `crates/tky-cranelift-bridge` (`target/release/tky-cranelift-emit`), and `crates/tky-ibex-bridge` (`libtky_ibex.a` if absent) on `HEAD`.
+2. Materializes `7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3` (`stage0-rust-bootstrap`) in a temporary detached `git worktree` and builds Stage 0 `tky`.
+3. Materializes `558b8b520f87bbbb11145e7ad5ac245514b079bb` (`stage2-selfhost-cutover`) and `03dc2d470e061dacec483566bf6817883e9854aa` (collection bridge) in temporary detached worktrees, builds the bridge runtime, compiles `stage2-selfhost-cutover` with Stage 0 -> `_build/bootstrap/tky_stage1_cutover`, compiles the collection bridge with `tky_stage1_cutover` -> `_build/bootstrap/tky_stage2_bridge`, and removes all temporary detached worktrees.
+4. Compiles `HEAD` (`.`) with `_build/bootstrap/tky_stage2_bridge` -> **Stage A** (`_build/bootstrap/tky_stageA`).
+5. Uses **Stage A** to emit `_build/bootstrap/stageA.c` and compile **Stage B** (`_build/bin/tky`), then uses **Stage B** to emit `_build/bootstrap/stageB.c`, asserting **byte-for-byte SHA-256 fixed-point equality** (`stageA.c == stageB.c`).
+6. Runs `_build/bin/tky build --target wasm .` to verify single-file self-compilation of the entire `.tky` compiler to `_build/wasm/tsukuyomi.wasm`.

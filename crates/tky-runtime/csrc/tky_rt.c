@@ -271,42 +271,6 @@ static void tky_buf_reserve(TkyBuf* b, size_t extra) {
     b->cap = ncap;
 }
 
-TkyVal tky_buf_new(void) {
-    TkyBuf* b = (TkyBuf*)tky_alloc_obj(sizeof(TkyBuf), TKY_OBJ_BUF, 0, tky_buf_drop);
-    b->len = 0;
-    b->cap = 0;
-    b->data = NULL;
-    return tky_obj(&b->hdr);
-}
-
-void tky_buf_push_str(TkyVal buf, TkyVal s) {
-    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return;
-    TkyBuf* b = (TkyBuf*)buf.obj;
-    size_t slen = tky_str_len(s);
-    if (slen == 0) return;
-    tky_buf_reserve(b, slen);
-    memcpy(b->data + b->len, tky_str_cstr(s), slen);
-    b->len += slen;
-}
-
-void tky_buf_push_byte(TkyVal buf, int64_t byte) {
-    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return;
-    TkyBuf* b = (TkyBuf*)buf.obj;
-    tky_buf_reserve(b, 1);
-    b->data[b->len++] = (uint8_t)(byte & 0xFF);
-}
-
-int64_t tky_buf_len(TkyVal buf) {
-    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return 0;
-    return (int64_t)((TkyBuf*)buf.obj)->len;
-}
-
-TkyVal tky_buf_to_string(TkyVal buf) {
-    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_BUF) return tky_str_new("", 0);
-    TkyBuf* b = (TkyBuf*)buf.obj;
-    return tky_str_new((const char*)b->data, b->len);
-}
-
 /* Vec (growable dynamic array with Perceus RC) */
 typedef struct {
     TkyObjHeader hdr;
@@ -324,52 +288,6 @@ static void tky_vec_drop(TkyObjHeader* obj) {
     v->data = NULL;
     v->len = 0;
     v->cap = 0;
-}
-
-TkyVal tky_vec_new(void) {
-    TkyVec* v = (TkyVec*)tky_alloc_obj(sizeof(TkyVec), TKY_OBJ_VEC, 0, tky_vec_drop);
-    v->len = 0;
-    v->cap = 0;
-    v->data = NULL;
-    return tky_obj(&v->hdr);
-}
-
-void tky_vec_push(TkyVal vec, TkyVal val) {
-    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return;
-    TkyVec* v = (TkyVec*)vec.obj;
-    if (v->len == v->cap) {
-        size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
-        v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
-        v->cap = ncap;
-    }
-    v->data[v->len++] = tky_retain(val);
-}
-
-TkyVal tky_vec_get(TkyVal vec, int64_t idx) {
-    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return tky_unit();
-    TkyVec* v = (TkyVec*)vec.obj;
-    if (idx < 0 || (size_t)idx >= v->len) return tky_unit();
-    return tky_retain(v->data[(size_t)idx]);
-}
-
-void tky_vec_set(TkyVal vec, int64_t idx, TkyVal val) {
-    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return;
-    TkyVec* v = (TkyVec*)vec.obj;
-    if (idx < 0 || (size_t)idx >= v->len) return;
-    TkyVal nv = tky_retain(val);
-    tky_release(v->data[(size_t)idx]);
-    v->data[(size_t)idx] = nv;
-}
-
-int64_t tky_vec_len(TkyVal vec) {
-    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return 0;
-    return (int64_t)((TkyVec*)vec.obj)->len;
-}
-
-TkyVal tky_vec_to_list(TkyVal vec) {
-    if (vec.tag != TKY_TAG_OBJ || !vec.obj || vec.obj->kind != TKY_OBJ_VEC) return tky_list_new(0, NULL);
-    TkyVec* v = (TkyVec*)vec.obj;
-    return tky_list_new((uint32_t)v->len, v->data);
 }
 
 /* Map (string-keyed open-addressing hash map with Perceus RC) */
@@ -396,12 +314,6 @@ static uint32_t tky_fnv1a(const char* data, size_t len) {
     return h;
 }
 
-static bool tky_str_eq_val(TkyVal a, TkyVal b) {
-    size_t la = tky_str_len(a);
-    size_t lb = tky_str_len(b);
-    return la == lb && (la == 0 || memcmp(tky_str_cstr(a), tky_str_cstr(b), la) == 0);
-}
-
 static void tky_map_drop(TkyObjHeader* obj) {
     TkyMap* m = (TkyMap*)obj;
     for (size_t i = 0; i < m->cap; i++) {
@@ -415,143 +327,6 @@ static void tky_map_drop(TkyObjHeader* obj) {
     m->len = 0;
     m->used = 0;
     m->cap = 0;
-}
-
-static void tky_map_rehash(TkyMap* m, size_t new_cap) {
-    TkyMapSlot* nslots = (TkyMapSlot*)calloc(new_cap, sizeof(TkyMapSlot));
-    size_t mask = new_cap - 1;
-    for (size_t i = 0; i < m->cap; i++) {
-        if (m->slots[i].state == 1) {
-            uint32_t h = tky_fnv1a(tky_str_cstr(m->slots[i].key), tky_str_len(m->slots[i].key));
-            size_t idx = (size_t)h & mask;
-            while (nslots[idx].state == 1) {
-                idx = (idx + 1) & mask;
-            }
-            nslots[idx] = m->slots[i];
-        }
-    }
-    free(m->slots);
-    m->slots = nslots;
-    m->cap = new_cap;
-    m->used = m->len;
-}
-
-TkyVal tky_map_new(void) {
-    TkyMap* m = (TkyMap*)tky_alloc_obj(sizeof(TkyMap), TKY_OBJ_MAP, 0, tky_map_drop);
-    m->len = 0;
-    m->used = 0;
-    m->cap = 0;
-    m->slots = NULL;
-    return tky_obj(&m->hdr);
-}
-
-void tky_map_set(TkyVal map, TkyVal key, TkyVal val) {
-    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return;
-    TkyMap* m = (TkyMap*)map.obj;
-    if (m->cap == 0) {
-        tky_map_rehash(m, 16);
-    } else if ((m->used + 1) * 10 >= m->cap * 7) {
-        tky_map_rehash(m, m->cap * 2);
-    }
-    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
-    size_t mask = m->cap - 1;
-    size_t idx = (size_t)h & mask;
-    size_t first_tomb = (size_t)-1;
-    for (;;) {
-        if (m->slots[idx].state == 0) {
-            size_t target = (first_tomb != (size_t)-1) ? first_tomb : idx;
-            if (m->slots[target].state == 0) m->used++;
-            m->slots[target].state = 1;
-            m->slots[target].key = tky_retain(key);
-            m->slots[target].val = tky_retain(val);
-            m->len++;
-            return;
-        }
-        if (m->slots[idx].state == 2) {
-            if (first_tomb == (size_t)-1) first_tomb = idx;
-        } else if (tky_str_eq_val(m->slots[idx].key, key)) {
-            TkyVal nv = tky_retain(val);
-            tky_release(m->slots[idx].val);
-            m->slots[idx].val = nv;
-            return;
-        }
-        idx = (idx + 1) & mask;
-    }
-}
-
-TkyVal tky_map_get_or(TkyVal map, TkyVal key, TkyVal def_val) {
-    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return tky_retain(def_val);
-    TkyMap* m = (TkyMap*)map.obj;
-    if (m->cap == 0) return tky_retain(def_val);
-    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
-    size_t mask = m->cap - 1;
-    size_t idx = (size_t)h & mask;
-    for (;;) {
-        if (m->slots[idx].state == 0) return tky_retain(def_val);
-        if (m->slots[idx].state == 1 && tky_str_eq_val(m->slots[idx].key, key)) {
-            return tky_retain(m->slots[idx].val);
-        }
-        idx = (idx + 1) & mask;
-    }
-}
-
-bool tky_map_has(TkyVal map, TkyVal key) {
-    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return false;
-    TkyMap* m = (TkyMap*)map.obj;
-    if (m->cap == 0) return false;
-    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
-    size_t mask = m->cap - 1;
-    size_t idx = (size_t)h & mask;
-    for (;;) {
-        if (m->slots[idx].state == 0) return false;
-        if (m->slots[idx].state == 1 && tky_str_eq_val(m->slots[idx].key, key)) return true;
-        idx = (idx + 1) & mask;
-    }
-}
-
-void tky_map_remove(TkyVal map, TkyVal key) {
-    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return;
-    TkyMap* m = (TkyMap*)map.obj;
-    if (m->cap == 0) return;
-    uint32_t h = tky_fnv1a(tky_str_cstr(key), tky_str_len(key));
-    size_t mask = m->cap - 1;
-    size_t idx = (size_t)h & mask;
-    for (;;) {
-        if (m->slots[idx].state == 0) return;
-        if (m->slots[idx].state == 1 && tky_str_eq_val(m->slots[idx].key, key)) {
-            tky_release(m->slots[idx].key);
-            tky_release(m->slots[idx].val);
-            m->slots[idx].key = tky_unit();
-            m->slots[idx].val = tky_unit();
-            m->slots[idx].state = 2;
-            m->len--;
-            return;
-        }
-        idx = (idx + 1) & mask;
-    }
-}
-
-static int cmp_tky_str_val(const void* a, const void* b) {
-    const TkyVal* va = (const TkyVal*)a;
-    const TkyVal* vb = (const TkyVal*)b;
-    return strcmp(tky_str_cstr(*va), tky_str_cstr(*vb));
-}
-
-TkyVal tky_map_keys(TkyVal map) {
-    if (map.tag != TKY_TAG_OBJ || !map.obj || map.obj->kind != TKY_OBJ_MAP) return tky_list_new(0, NULL);
-    TkyMap* m = (TkyMap*)map.obj;
-    if (m->len == 0) return tky_list_new(0, NULL);
-    TkyVal* keys = (TkyVal*)calloc(m->len, sizeof(TkyVal));
-    size_t k = 0;
-    for (size_t i = 0; i < m->cap; i++) {
-        if (m->slots[i].state == 1) {
-            keys[k++] = m->slots[i].key;
-        }
-    }
-    qsort(keys, k, sizeof(TkyVal), cmp_tky_str_val);
-    TkyVal list = tky_list_new((uint32_t)k, keys);
-    free(keys);
-    return list;
 }
 
 /* Fs, Env, Proc */
@@ -619,26 +394,6 @@ TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
-TkyStatus tky_fs_write_buf(TkyVal path, TkyVal buf, TkyOutcome* out) {
-    const char* p = tky_str_cstr(path);
-    FILE* f = fopen(p, "wb");
-    if (!f) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "failed to write buf '%s': %s", p, strerror(errno));
-        return tky_make_io_error(msg, out);
-    }
-    if (buf.tag == TKY_TAG_OBJ && buf.obj && buf.obj->kind == TKY_OBJ_BUF) {
-        TkyBuf* b = (TkyBuf*)buf.obj;
-        if (b->len > 0 && fwrite(b->data, 1, b->len, f) != b->len) {
-            fclose(f);
-            return tky_make_io_error("fwrite buf failed", out);
-        }
-    }
-    fclose(f);
-    out->value = tky_unit();
-    return TKY_DONE_OK;
-}
-
 TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out) {
     const char* p = tky_str_cstr(path);
     FILE* f = fopen(p, "wb");
@@ -648,7 +403,7 @@ TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out) {
         return tky_make_io_error(msg, out);
     }
     if (buf.tag == TKY_TAG_OBJ && buf.obj &&
-        (buf.obj->kind == TKY_OBJ_MUT_BUF || buf.obj->kind == TKY_OBJ_BUF)) {
+        buf.obj->kind == TKY_OBJ_MUT_BUF) {
         TkyBuf* b = (TkyBuf*)buf.obj;
         if (b->len > 0 && fwrite(b->data, 1, b->len, f) != b->len) {
             fclose(f);
@@ -3470,84 +3225,12 @@ void tky_cl_str_split(TkyVal* dst, const TkyVal* s, const TkyVal* sep) {
     tky_cl_store(dst, tky_str_split(*s, *sep));
 }
 
-void tky_cl_buf_new(TkyVal* dst) {
-    tky_cl_store(dst, tky_buf_new());
-}
-
-void tky_cl_buf_push_str(const TkyVal* buf, const TkyVal* s) {
-    tky_buf_push_str(*buf, *s);
-}
-
-void tky_cl_buf_push_byte(const TkyVal* buf, int64_t b) {
-    tky_buf_push_byte(*buf, b);
-}
-
-int64_t tky_cl_buf_len(const TkyVal* buf) {
-    return tky_buf_len(*buf);
-}
-
-void tky_cl_buf_to_string(TkyVal* dst, const TkyVal* buf) {
-    tky_cl_store(dst, tky_buf_to_string(*buf));
-}
-
-void tky_cl_vec_new(TkyVal* dst) {
-    tky_cl_store(dst, tky_vec_new());
-}
-
-void tky_cl_vec_push(const TkyVal* vec, const TkyVal* val) {
-    tky_vec_push(*vec, *val);
-}
-
-void tky_cl_vec_get(TkyVal* dst, const TkyVal* vec, int64_t idx) {
-    tky_cl_store(dst, tky_vec_get(*vec, idx));
-}
-
-void tky_cl_vec_set(const TkyVal* vec, int64_t idx, const TkyVal* val) {
-    tky_vec_set(*vec, idx, *val);
-}
-
-int64_t tky_cl_vec_len(const TkyVal* vec) {
-    return tky_vec_len(*vec);
-}
-
-void tky_cl_vec_to_list(TkyVal* dst, const TkyVal* vec) {
-    tky_cl_store(dst, tky_vec_to_list(*vec));
-}
-
-void tky_cl_map_new(TkyVal* dst) {
-    tky_cl_store(dst, tky_map_new());
-}
-
-void tky_cl_map_set(const TkyVal* map, const TkyVal* key, const TkyVal* val) {
-    tky_map_set(*map, *key, *val);
-}
-
-void tky_cl_map_get_or(TkyVal* dst, const TkyVal* map, const TkyVal* key, const TkyVal* def_val) {
-    tky_cl_store(dst, tky_map_get_or(*map, *key, *def_val));
-}
-
-uint8_t tky_cl_map_has(const TkyVal* map, const TkyVal* key) {
-    return tky_map_has(*map, *key) ? 1U : 0U;
-}
-
-void tky_cl_map_remove(const TkyVal* map, const TkyVal* key) {
-    tky_map_remove(*map, *key);
-}
-
-void tky_cl_map_keys(TkyVal* dst, const TkyVal* map) {
-    tky_cl_store(dst, tky_map_keys(*map));
-}
-
 TkyStatus tky_cl_fs_read_file(const TkyVal* path, TkyOutcome* out) {
     return tky_fs_read_file(*path, out);
 }
 
 TkyStatus tky_cl_fs_write_file(const TkyVal* path, const TkyVal* content, TkyOutcome* out) {
     return tky_fs_write_file(*path, *content, out);
-}
-
-TkyStatus tky_cl_fs_write_buf(const TkyVal* path, const TkyVal* buf, TkyOutcome* out) {
-    return tky_fs_write_buf(*path, *buf, out);
 }
 
 TkyStatus tky_cl_fs_list_dir(const TkyVal* path, TkyOutcome* out) {
