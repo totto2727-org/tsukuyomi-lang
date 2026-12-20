@@ -1,0 +1,398 @@
+-- Coverage probe aggregation, per-file/per-package percentages, and clean plan execution
+
+pub(all) record LineHit {
+  line : Int,
+  hits : Int
+}
+
+pub(all) record BranchHit {
+  line : Int,
+  blockId : Int,
+  armIndex : Int,
+  hits : Int
+}
+
+pub(all) record FileCoverage {
+  pkgPath : String,
+  file : String,
+  linesTotal : Int,
+  linesCovered : Int,
+  linePctBps : Int,
+  branchesTotal : Int,
+  branchesCovered : Int,
+  branchPctBps : Int,
+  lineHits : Array LineHit,
+  branchHits : Array BranchHit,
+  sourceLines : Array String
+}
+
+pub(all) record PackageCoverage {
+  pkgPath : String,
+  files : Array FileCoverage,
+  linesTotal : Int,
+  linesCovered : Int,
+  linePctBps : Int,
+  branchesTotal : Int,
+  branchesCovered : Int,
+  branchPctBps : Int
+}
+
+pub(all) record CoverageReport {
+  packages : Array PackageCoverage,
+  linesTotal : Int,
+  linesCovered : Int,
+  linePctBps : Int,
+  branchesTotal : Int,
+  branchesCovered : Int,
+  branchPctBps : Int
+}
+
+pub(all) record CleanPlan {
+  coverageDir : String,
+  dryRun : Bool,
+  targets : Array String,
+  removedCount : Int,
+  wouldRemoveCount : Int,
+  bytesCount : Int
+}
+
+pub fn calcPctBps : Int -> Int -> Int
+pub fn calcPctBps covered total =
+  if total <= 0 then
+    10000
+  else
+    let pct = (covered * 10000) / total
+    if pct < 0 then 0 else if pct > 10000 then 10000 else pct
+
+pub fn formatPctBps : Int -> String
+pub fn formatPctBps bps =
+  let clamped = if bps < 0 then 0 else if bps > 10000 then 10000 else bps
+  let whole = clamped / 100
+  let frac = clamped % 100
+  let fracStr = if frac < 10 then "0" ++ @int.toString frac else @int.toString frac
+  @int.toString whole ++ "." ++ fracStr ++ "%"
+
+fn caFileLineKey : String -> Int -> String
+fn caFileLineKey file line =
+  file ++ ":" ++ @int.toString line
+
+fn caAccumRecords :
+  Array ProbeRecord -> Int -> Int ->
+  Map Int Int -> Map String Int ->
+  (Map Int Int, Map String Int)
+fn caAccumRecords recs i n byId byFileLine =
+  if i >= n then
+    (byId, byFileLine)
+  else
+    let r = @array.get recs i
+    let h = if r.hits > 0 then r.hits else 0
+    let nextById =
+      if r.probeId >= 0 then
+        let prev = @map.getOr byId r.probeId 0
+        @map.set byId r.probeId (prev + h)
+      else
+        byId
+    let nextByFl =
+      if @str.len r.file > 0 && r.line > 0 then
+        let key = caFileLineKey r.file r.line
+        let prev = @map.getOr byFileLine key 0
+        @map.set byFileLine key (prev + h)
+      else
+        byFileLine
+    caAccumRecords recs (i + 1) n nextById nextByFl
+
+fn caAggregateProbes :
+  String -> Array ProbePoint -> Int -> Int ->
+  Map Int Int -> Map String Int ->
+  Map Int Int -> MutableArray BranchHit -> Int -> Int ->
+  (Map Int Int, Array BranchHit, Int, Int)
+fn caAggregateProbes filePath probes i n byId byFileLine lineHitsMap branchOut bTotal bCovered =
+  if i >= n then (
+    let bArr = @mutableArray.toArray branchOut
+    let _ = @mutableArray.clear branchOut
+    (lineHitsMap, bArr, bTotal, bCovered)
+  ) else
+    let p = @array.get probes i
+    let idHits = @map.getOr byId p.id 0
+    let flHits = @map.getOr byFileLine (caFileLineKey filePath p.line) 0
+    match p.kind with
+      | ProbeLine -> (
+        let prevLine = @map.getOr lineHitsMap p.line 0
+        let h = if idHits > flHits then idHits else flHits
+        let merged = if h > prevLine then h else prevLine
+        let nextMap = @map.set lineHitsMap p.line merged
+        caAggregateProbes filePath probes (i + 1) n byId byFileLine nextMap branchOut bTotal bCovered
+      )
+      | _ -> (
+        let h = idHits
+        let _ = @mutableArray.push branchOut (BranchHit {
+          line = p.line,
+          blockId = p.branchId,
+          armIndex = p.armIndex,
+          hits = h
+        })
+        let nextCov = if h > 0 then bCovered + 1 else bCovered
+        let prevLine = @map.getOr lineHitsMap p.line 0
+        let nextLineVal = if h > prevLine then h else prevLine
+        let nextMap = @map.set lineHitsMap p.line nextLineVal
+        caAggregateProbes filePath probes (i + 1) n byId byFileLine nextMap branchOut (bTotal + 1) nextCov
+      )
+
+fn caBuildLineHits : Array Int -> Map Int Int -> Int -> Int -> MutableArray LineHit -> Int -> (Array LineHit, Int)
+fn caBuildLineHits execLines lineHitsMap i n out covered =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    (res, covered)
+  ) else
+    let ln = @array.get execLines i
+    let h = @map.getOr lineHitsMap ln 0
+    let _ = @mutableArray.push out (LineHit { line = ln, hits = h })
+    let nextCov = if h > 0 then covered + 1 else covered
+    caBuildLineHits execLines lineHitsMap (i + 1) n out nextCov
+
+fn caAnalyzeFile : InstrumentedFile -> Map Int Int -> Map String Int -> FileCoverage
+fn caAnalyzeFile inst byId byFileLine =
+  let (lineMap, branchHits, bTotal, bCovered) =
+    caAggregateProbes inst.file inst.probes 0 (@array.len inst.probes) byId byFileLine (@map.empty ()) (@mutableArray.new ()) 0 0
+  let (lineHits, lCovered) =
+    caBuildLineHits inst.executableLines lineMap 0 (@array.len inst.executableLines) (@mutableArray.new ()) 0
+  let lTotal = @array.len inst.executableLines
+  FileCoverage {
+    pkgPath = inst.pkgPath,
+    file = inst.file,
+    linesTotal = lTotal,
+    linesCovered = lCovered,
+    linePctBps = calcPctBps lCovered lTotal,
+    branchesTotal = bTotal,
+    branchesCovered = bCovered,
+    branchPctBps = calcPctBps bCovered bTotal,
+    lineHits = lineHits,
+    branchHits = branchHits,
+    sourceLines = inst.sourceLines
+  }
+
+fn caGroupByPackage :
+  Array InstrumentedFile -> Map Int Int -> Map String Int -> Int -> Int ->
+  Array String -> Map String (Array FileCoverage) ->
+  (Array String, Map String (Array FileCoverage))
+fn caGroupByPackage files byId byFileLine i n order acc =
+  if i >= n then
+    (order, acc)
+  else
+    let inst = @array.get files i
+    let fc = caAnalyzeFile inst byId byFileLine
+    match @map.getOpt acc inst.pkgPath with
+      | None ->
+        caGroupByPackage files byId byFileLine (i + 1) n (@array.push order inst.pkgPath) (@map.set acc inst.pkgPath (@array.fromList [fc]))
+      | Some existing ->
+        caGroupByPackage files byId byFileLine (i + 1) n order (@map.set acc inst.pkgPath (@array.push existing fc))
+
+fn caSumFiles : Array FileCoverage -> Int -> Int -> Int -> Int -> Int -> Int -> (Int, Int, Int, Int)
+fn caSumFiles files i n lt lc bt bc =
+  if i >= n then (lt, lc, bt, bc)
+  else
+    let fc = @array.get files i
+    caSumFiles files (i + 1) n (lt + fc.linesTotal) (lc + fc.linesCovered) (bt + fc.branchesTotal) (bc + fc.branchesCovered)
+
+fn caBuildPkgCoverages :
+  Array String -> Map String (Array FileCoverage) -> Int -> Int ->
+  Int -> Int -> Int -> Int -> MutableArray PackageCoverage -> CoverageReport
+fn caBuildPkgCoverages order grouped i n totL covL totB covB out =
+  if i >= n then (
+    let pkgs = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    CoverageReport {
+      packages = pkgs,
+      linesTotal = totL,
+      linesCovered = covL,
+      linePctBps = calcPctBps covL totL,
+      branchesTotal = totB,
+      branchesCovered = covB,
+      branchPctBps = calcPctBps covB totB
+    }
+  ) else
+    let pkgPath = @array.get order i
+    let files = @map.getOr grouped pkgPath (@array.empty ())
+    let (lt, lc, bt, bc) = caSumFiles files 0 (@array.len files) 0 0 0 0
+    let _ = @mutableArray.push out (PackageCoverage {
+      pkgPath = pkgPath,
+      files = files,
+      linesTotal = lt,
+      linesCovered = lc,
+      linePctBps = calcPctBps lc lt,
+      branchesTotal = bt,
+      branchesCovered = bc,
+      branchPctBps = calcPctBps bc bt
+    })
+    caBuildPkgCoverages order grouped (i + 1) n (totL + lt) (covL + lc) (totB + bt) (covB + bc) out
+
+pub fn analyzeCoverage : Array InstrumentedFile -> Array ProbeRecord -> CoverageReport
+pub fn analyzeCoverage files records =
+  let (byId, byFl) = caAccumRecords records 0 (@array.len records) (@map.empty ()) (@map.empty ())
+  let (order, grouped) = caGroupByPackage files byId byFl 0 (@array.len files) (@array.empty ()) (@map.empty ())
+  caBuildPkgCoverages order grouped 0 (@array.len order) 0 0 0 0 (@mutableArray.new ())
+
+fn caLoadDirProbes : String -> List String -> Int -> Int -> MutableArray ProbeRecord -> Result (Array ProbeRecord) String ! [IoError] with { Fs }
+fn caLoadDirProbes dir entries i n out =
+  if i >= n then (
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    Ok res
+  ) else
+    let name = @list.get entries i
+    let full = dir ++ "/" ++ name
+    if @str.endsWith name ".json" && not (@fs.isDir full) then
+      match parseProbeRecordsJson (@fs.readFile full) with
+        | Err msg -> (
+          let _ = @mutableArray.clear out
+          Err (full ++ ": " ++ msg)
+        )
+        | Ok recs -> (
+          let _ = caPushProbeRecords recs 0 (@array.len recs) out
+          caLoadDirProbes dir entries (i + 1) n out
+        )
+    else
+      caLoadDirProbes dir entries (i + 1) n out
+
+fn caPushProbeRecords : Array ProbeRecord -> Int -> Int -> MutableArray ProbeRecord -> Unit
+fn caPushProbeRecords src i n dst =
+  if i >= n then ()
+  else (
+    let _ = @mutableArray.push dst (@array.get src i)
+    caPushProbeRecords src (i + 1) n dst
+  )
+
+pub fn analyzeCoverageDir : String -> Array InstrumentedFile -> Result CoverageReport String ! [IoError] with { Fs }
+pub fn analyzeCoverageDir covDir files =
+  if not (@fs.exists covDir) || not (@fs.isDir covDir) then
+    Err ("coverage directory not found: " ++ covDir)
+  else
+    let entries = @fs.listDir covDir
+    match caLoadDirProbes covDir entries 0 (@list.len entries) (@mutableArray.new ()) with
+      | Err msg -> Err msg
+      | Ok recs -> Ok (analyzeCoverage files recs)
+
+-- ---- Clean Coverage Artifacts ----
+
+fn caIsSafePath : String -> Bool
+fn caIsSafePath p =
+  let t = @str.trim p
+  @str.len t > 0 && t != "/" && t != "." && t != ".." && not (@str.contains t "\n") && not (@str.contains t "\r")
+
+fn caMeasurePath : String -> (Int, Int) ! [IoError] with { Fs }
+fn caMeasurePath p =
+  if not (@fs.exists p) then
+    (0, 0)
+  else if @fs.isDir p then (
+    let entries = @fs.listDir p
+    caMeasureEntries p entries 0 (@list.len entries) 0 0
+  ) else
+    (1, @str.len (@fs.readFile p))
+
+fn caMeasureEntries : String -> List String -> Int -> Int -> Int -> Int -> (Int, Int) ! [IoError] with { Fs }
+fn caMeasureEntries dir entries i n files bytes =
+  if i >= n then (files, bytes)
+  else
+    let (f, b) = caMeasurePath (dir ++ "/" ++ @list.get entries i)
+    caMeasureEntries dir entries (i + 1) n (files + f) (bytes + b)
+
+pub fn planCoverageClean : CoverageConfig -> CleanPlan ! [IoError] with { Fs }
+pub fn planCoverageClean cfg =
+  let covDir = coverageOutputDir cfg
+  if not (@fs.exists covDir) then
+    CleanPlan {
+      coverageDir = covDir,
+      dryRun = cfg.dryRun,
+      targets = @array.empty (),
+      removedCount = 0,
+      wouldRemoveCount = 0,
+      bytesCount = 0
+    }
+  else
+    let entries = @fs.listDir covDir
+    let (targets, bytes) = caCollectCleanTargets covDir entries 0 (@list.len entries) (@mutableArray.new ()) 0
+    let count = @array.len targets
+    CleanPlan {
+      coverageDir = covDir,
+      dryRun = cfg.dryRun,
+      targets = targets,
+      removedCount = 0,
+      wouldRemoveCount = count,
+      bytesCount = bytes
+    }
+
+fn caCollectCleanTargets : String -> List String -> Int -> Int -> MutableArray String -> Int -> (Array String, Int) ! [IoError] with { Fs }
+fn caCollectCleanTargets covDir entries i n out bytes =
+  if i >= n then (
+    let arr = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    (arr, bytes)
+  ) else
+    let full = covDir ++ "/" ++ @list.get entries i
+    let (_, b) = caMeasurePath full
+    let _ = @mutableArray.push out full
+    caCollectCleanTargets covDir entries (i + 1) n out (bytes + b)
+
+fn caRemoveTargets : Array String -> Int -> Int -> Int -> Int ! [IoError] with { Proc }
+fn caRemoveTargets targets i n removed =
+  if i >= n then removed
+  else
+    let p = @array.get targets i
+    let nextRemoved =
+      if caIsSafePath p then
+        let rc = @proc.run "/bin/rm" ["-rf", p]
+        if rc == 0 then removed + 1 else removed
+      else
+        removed
+    caRemoveTargets targets (i + 1) n nextRemoved
+
+pub fn cleanCoverageArtifacts : CoverageConfig -> CleanPlan ! [IoError] with { Fs, Proc }
+pub fn cleanCoverageArtifacts cfg =
+  let plan = planCoverageClean cfg
+  if cfg.dryRun || @array.len plan.targets == 0 then
+    plan
+  else
+    let removed = caRemoveTargets plan.targets 0 (@array.len plan.targets) 0
+    let _ =
+      if caIsSafePath plan.coverageDir && @fs.exists plan.coverageDir then
+        let _ = @proc.run "/bin/rmdir" [plan.coverageDir]
+        ()
+      else
+        ()
+    CleanPlan {
+      coverageDir = plan.coverageDir,
+      dryRun = false,
+      targets = plan.targets,
+      removedCount = removed,
+      wouldRemoveCount = plan.wouldRemoveCount,
+      bytesCount = plan.bytesCount
+    }
+
+fn caStringsToJsonArr : Array String -> Int -> Int -> MutableArray @json.Json -> @json.Json
+fn caStringsToJsonArr arr i n out =
+  if i >= n then (
+    let xs = @mutableArray.toList out
+    let _ = @mutableArray.clear out
+    @json.JArr xs
+  ) else (
+    let _ = @mutableArray.push out (@json.JStr (@array.get arr i))
+    caStringsToJsonArr arr (i + 1) n out
+  )
+
+pub fn cleanPlanToJson : CleanPlan -> @json.Json
+pub fn cleanPlanToJson plan =
+  @json.JObj [
+    ("coverage_dir", @json.JStr plan.coverageDir),
+    ("dry_run", @json.JBool plan.dryRun),
+    ("removed_count", @json.JInt plan.removedCount),
+    ("would_remove_count", @json.JInt plan.wouldRemoveCount),
+    ("bytes_count", @json.JInt plan.bytesCount),
+    ("targets", caStringsToJsonArr plan.targets 0 (@array.len plan.targets) (@mutableArray.new ()))
+  ]
+
+pub fn formatCleanPlanText : CleanPlan -> String
+pub fn formatCleanPlanText plan =
+  let verb = if plan.dryRun then "would remove" else "removed"
+  let count = if plan.dryRun then plan.wouldRemoveCount else plan.removedCount
+  verb ++ " " ++ @int.toString count ++ " coverage artifact(s) (" ++ @int.toString plan.bytesCount ++ " bytes) in " ++ plan.coverageDir ++ "\n"

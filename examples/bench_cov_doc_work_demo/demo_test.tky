@@ -1,0 +1,298 @@
+-- End-to-end blackbox demo tests for compiler/bench, coverage, docgen, and work_tools
+
+test "e2e bench: discovery, -i ranges, build plan, live Perceus delta, baseline save/compare JSON" =
+  (
+    let tmp = "/tmp/tky_demo_bench_e2e"
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    let _ = @fs.mkdirAll tmp
+    let src =
+      "-- @bench skip comment\n" ++
+      "@bench\n" ++
+      "pub fn fast_add : Unit -> Int\n" ++
+      "pub fn fast_add () = 1 + 2\n\n" ++
+      "@bench(\"alloc_free_loop\")\n" ++
+      "fn loop_fn () = ()\n\n" ++
+      "bench \"hash_bench\" = ()\n"
+    let (defs, nextIdx) = @bench.discoverBenchmarksInSource "demo/perf" "perf.tky" src 0
+    let _ = @test.assertEq nextIdx 3
+    let _ = @test.assertEq (@array.len defs) 3
+    let _ = (
+      match @bench.parseBenchArgs (@array.fromList ["-i", "0,2", "--release", "--target", "native", "--json"]) with
+        | Err msg -> @test.assertEq msg ""
+        | Ok cfg ->
+          let picked = @bench.filterBenchmarks defs cfg
+          let _ = @test.assertEq (@array.len picked) 2
+          let plan = @bench.resolveEffectiveBuildPlan cfg @bench.TargetNative
+          let _ = @test.assertEq (@bench.benchBackendToString plan.backend) "c11"
+          let _ = @test.assertEq plan.optFlag "-O2"
+          let wPlan = @bench.resolveEffectiveBuildPlan cfg @bench.TargetWasmCore
+          @test.assertEq wPlan.optFlag "-O3"
+    )
+    let defCfg = @bench.defaultBenchConfig ()
+    let defPlan = @bench.resolveEffectiveBuildPlan defCfg @bench.TargetNative
+    let _ = @test.assertEq (@bench.benchBackendToString defPlan.backend) "cranelift"
+    let _ = (
+      match @bench.parseIndexSpec "10-2" with
+        | Err _ -> @test.assertTrue true
+        | Ok _ -> @test.assertTrue false
+    )
+    let s1 = @bench.computeStatsFromSamples "fast_add" "demo/perf" "perf.tky" 4 "native" "cranelift" false 2 (@array.fromList [100, 300, 200, 400, 500]) 0 2
+    let _ = @test.assertEq s1.minNs 100
+    let _ = @test.assertEq s1.maxNs 500
+    let _ = @test.assertEq s1.meanNs 300
+    let _ = @test.assertEq s1.medianNs 300
+    let _ = @test.assertEq s1.p95Ns 500
+    let _ = @test.assertEq s1.opsPerSec (1000000000 / 300)
+    let basePath = tmp ++ "/baseline.json"
+    let baseRep = @bench.buildBenchReport defCfg (@array.fromList [s1])
+    let _ = @bench.saveBaselineFile basePath baseRep
+    let _ = (
+      match @bench.loadBaselineFile basePath with
+        | Err msg -> @test.assertEq msg ""
+        | Ok loaded ->
+          let slower = @bench.computeStatsFromSamples "fast_add" "demo/perf" "perf.tky" 4 "native" "cranelift" false 2 (@array.fromList [420, 420]) 1 0
+          let faster = @bench.computeStatsFromSamples "loop_fn" "demo/perf" "perf.tky" 7 "native" "cranelift" false 2 (@array.fromList [50, 50]) 0 0
+          let curr = @bench.buildBenchReport defCfg (@array.fromList [slower, faster])
+          let cmp = @bench.compareWithBaseline loaded curr 500
+          let _ = @test.assertEq cmp.hasRegression true
+          let _ = @test.assertEq cmp.regressedCount 1
+          let _ = @test.assertEq cmp.newCount 1
+          let cmpJson = @bench.formatComparisonJson cmp
+          match @json.parse cmpJson with
+            | @json.JErr msg -> @test.assertEq msg ""
+            | @json.JOk v -> @test.assertEq (@json.objGetBool v "has_regression" false) true
+    )
+    let runCfg = @bench.BenchConfig {
+      dir = ".", targetDir = "", target = @bench.TargetNative, backend = @bench.BackendCranelift,
+      backendExplicit = false, release = false, packageFilter = "", fileFilter = "",
+      indexRanges = @array.empty (), buildOnly = false, noParallelize = false, outputJson = false,
+      saveBaseline = "", baselinePath = "", regressionThresholdBps = 500, warmupIters = 2,
+      fixedIters = 4, targetTimeMs = 10, minIters = 1, maxIters = 10,
+      quiet = false, verbose = false, dryRun = false, jobs = 0, denyWarn = false, frozen = false
+    }
+    let live = @bench.runBenchClosure (@array.get defs 0) runCfg (\() -> ())
+    let _ = @test.assertEq live.iterations 4
+    let _ = @test.assertEq live.allocDelta 0
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    ()
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "e2e coverage: enable hook, probe JSON, text/HTML/LCOV/JSON reports, clean dry-run" =
+  (
+    let tmp = "/tmp/tky_demo_cov_e2e"
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    let _ = @fs.mkdirAll tmp
+    let hooked = @coverage.enableCoverage (@coverage.defaultCoverageConfig ())
+    let _ = @test.assertEq hooked.enabled true
+    let src =
+      "-- sample\n" ++
+      "pub fn classify : Int -> String\n" ++
+      "pub fn classify n =\n" ++
+      "  if n > 0 then \"<script>xss()</script>\"\n" ++
+      "  else \"nonpos\"\n"
+    let (inst, _) = @coverage.instrumentSource "demo/math" "classify.tky" src 0
+    let p0 = @array.get inst.probes 0
+    let p1 = @array.get inst.probes 1
+    let recs = @array.fromList [
+      @coverage.ProbeRecord { probeId = p0.id, file = "classify.tky", line = p0.line, hits = 3 },
+      @coverage.ProbeRecord { probeId = p1.id, file = "classify.tky", line = p1.line, hits = 2 }
+    ]
+    let _ = @fs.writeFile (tmp ++ "/probes.json") (@coverage.formatProbeRecordsJson recs)
+    let _ = (
+      match @coverage.analyzeCoverageDir tmp (@array.fromList [inst]) with
+        | Err msg -> @test.assertEq msg ""
+        | Ok rep ->
+          let txt = @coverage.renderTextReport rep
+          let html = @coverage.renderHtmlReport rep
+          let lcov = @coverage.renderLcovReport rep
+          let jStr = @coverage.renderJsonReport rep
+          let _ = @test.assertTrue (@str.contains txt "demo/math")
+          let _ = @test.assertTrue (@str.contains html "prefers-color-scheme: dark")
+          let _ = @test.assertTrue (@str.contains html "&lt;script&gt;")
+          let _ = @test.assertEq (@str.contains html "<script>") false
+          let _ = @test.assertTrue (@str.contains lcov "SF:classify.tky")
+          let _ = @test.assertTrue (@str.contains lcov "end_of_record")
+          match @json.parse jStr with
+            | @json.JErr msg -> @test.assertEq msg ""
+            | @json.JOk v -> @test.assertEq (@json.objGetInt v "lines_total" (-1)) rep.linesTotal
+    )
+    let dryCfg = @coverage.CoverageConfig {
+      enabled = true, dir = tmp, targetDir = "", outputDir = tmp,
+      format = @coverage.FormatText, outputPath = "", packageFilter = "",
+      dryRun = true, outputJson = false, minLinePctBps = 0, quiet = false, verbose = false
+    }
+    let dryPlan = @coverage.cleanCoverageArtifacts dryCfg
+    let _ = @test.assertEq dryPlan.wouldRemoveCount 1
+    let _ = @test.assertEq dryPlan.removedCount 0
+    let _ = @test.assertEq (@fs.exists (tmp ++ "/probes.json")) true
+    let realCfg = @coverage.CoverageConfig {
+      enabled = true, dir = tmp, targetDir = "", outputDir = tmp,
+      format = @coverage.FormatText, outputPath = "", packageFilter = "",
+      dryRun = false, outputJson = false, minLinePctBps = 0, quiet = false, verbose = false
+    }
+    let realPlan = @coverage.cleanCoverageArtifacts realCfg
+    let _ = @test.assertEq realPlan.removedCount 1
+    let _ = @test.assertEq (@fs.exists (tmp ++ "/probes.json")) false
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    ()
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "e2e docgen: effects, escaping, JSON index, --serve config, and traversal protection" =
+  (
+    let tmp = "/tmp/tky_demo_doc_e2e"
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    let _ = @fs.mkdirAll tmp
+    let src =
+      "-- Demo API\n\n" ++
+      "-- ADT doc\n" ++
+      "pub(all) type Mode = Fast | Safe\n\n" ++
+      "-- Config record\n" ++
+      "pub(all) record Opts { label : String }\n\n" ++
+      "-- Domain failure\n" ++
+      "pub error BadInput { msg : String }\n\n" ++
+      "-- Storage capability\n" ++
+      "pub capability Store { read : String -> String }\n\n" ++
+      "fn hidden : Unit -> Unit\n" ++
+      "fn hidden () = ()\n\n" ++
+      "-- Runs safely <img src=x onerror=alert(1)>\n" ++
+      "pub fn exec : Opts -> String ! [BadInput] with { Store }\n" ++
+      "pub fn exec o = o.label\n"
+    let _ = (
+      match @docgen.extractFileDocs "demo/api" "api.tky" src with
+        | Err msg -> @test.assertEq msg ""
+        | Ok pair ->
+          let (modDoc, items) = pair
+          let pdoc = @docgen.PackageDoc { pkgPath = "demo/api", dir = tmp, moduleDoc = modDoc, items = items }
+          let site = @docgen.DocSite { moduleName = "demo", packages = @array.fromList [pdoc], totalItems = @array.len items }
+          let written = @docgen.writeDocSite site tmp false
+          let _ = @test.assertEq (@array.len written) 4
+          let pkgHtml = @fs.readFile (tmp ++ "/demo_api.html")
+          let _ = @test.assertTrue (@str.contains pkgHtml "&lt;img src=x onerror=alert(1)&gt;")
+          let _ = @test.assertEq (@str.contains pkgHtml "<script>") false
+          let _ = @test.assertEq (@str.contains pkgHtml "hidden") false
+          let _ = @test.assertTrue (@str.contains pkgHtml "! [BadInput] with { Store }")
+          let idxResp = @docgen.serveStaticFile tmp "/"
+          let _ = @test.assertEq idxResp.statusCode 200
+          let travResp = @docgen.serveStaticFile tmp "/../secret.txt"
+          let _ = @test.assertEq travResp.statusCode 400
+          let idxJson = @fs.readFile (tmp ++ "/index.json")
+          match @json.parse idxJson with
+            | @json.JErr msg -> @test.assertEq msg ""
+            | @json.JOk v -> @test.assertEq (@json.objGetInt v "total_items" (-1)) 5
+    )
+    let _ = (
+      match @docgen.parseDocArgs (@array.fromList ["--serve", "-b", "127.0.0.1", "-p", "3000", "-o", tmp]) with
+        | Err msg -> @test.assertEq msg ""
+        | Ok cfg ->
+          match @docgen.buildServeCommandSpec cfg.serve with
+            | Err msg -> @test.assertEq msg ""
+            | Ok spec -> @test.assertEq spec.url "http://127.0.0.1:3000/"
+    )
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    ()
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "e2e work_tools: work init|use|sync, tree --duplicates, metadata, clean, scaffold, 5 completions" =
+  (
+    let tmp = "/tmp/tky_demo_work_e2e"
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    let _ = @fs.mkdirAll (tmp ++ "/svc_a")
+    let _ = @fs.mkdirAll (tmp ++ "/svc_b")
+    let _ = @fs.writeFile (tmp ++ "/svc_a/tky.mod") "module \"svc_a\"\nversion \"0.1.0\"\ndeps {\n  \"org/common\" = \"0.3.0\"\n}\n"
+    let _ = @fs.writeFile (tmp ++ "/svc_b/tky.mod") "module \"svc_b\"\nversion \"0.1.0\"\ndeps {\n  \"org/common\" = \"0.5.0\"\n}\n"
+    let _ = (
+      match @work_tools.workInit tmp (@array.fromList ["svc_a"]) false with
+        | Ok _ -> @test.assertTrue true
+        | Err msg -> @test.assertEq msg ""
+    )
+    let _ = (
+      match @work_tools.workUse tmp (@array.fromList ["svc_b"]) false with
+        | Ok r -> @test.assertEq (@array.len r.added) 1
+        | Err msg -> @test.assertEq msg ""
+    )
+    let _ = (
+      match @work_tools.workSync tmp false with
+        | Err msg -> @test.assertEq msg ""
+        | Ok r ->
+          let _ = @test.assertEq (@array.len r.changes) 1
+          @test.assertTrue (@str.contains (@fs.readFile (tmp ++ "/svc_a/tky.mod")) "\"org/common\" = \"0.5.0\"")
+    )
+    -- Tree duplicates
+    let nodes = @array.fromList [
+      @work_tools.DepNode { name = "root", version = "0.1.0", dir = "root", isStd = false, deps = @array.fromList ["dup"] },
+      @work_tools.DepNode { name = "dup", version = "1.0.0", dir = "p1", isStd = false, deps = @array.empty () },
+      @work_tools.DepNode { name = "dup", version = "2.0.0", dir = "p2", isStd = false, deps = @array.empty () }
+    ]
+    let trep = @work_tools.buildTreeFromNodes "demo" tmp nodes
+    let _ = @test.assertEq (@array.len trep.duplicates) 1
+    let dOpts = @work_tools.TreeOptions { duplicatesOnly = true, includeStd = false, outputJson = true, maxDepth = 0, packageFilter = "" }
+    let _ = @test.assertTrue (@str.contains (@work_tools.renderTreeAscii trep dOpts) "dup:")
+    let _ = (
+      match @json.parse (@work_tools.renderTreeJson trep dOpts) with
+        | @json.JErr msg -> @test.assertEq msg ""
+        | @json.JOk v -> @test.assertEq (@json.objGetInt v "duplicate_count" (-1)) 1
+    )
+    -- Scaffold --lib, --app, --ui and validate generated workspace via @pkg and @syn
+    let _ = (
+      match @work_tools.applyScaffold (@work_tools.ScaffoldOptions { name = "demo_lib", targetDir = tmp, template = @work_tools.TemplateLib, isInit = false, dryRun = false, force = false }) with
+        | Err msg -> @test.assertEq msg ""
+        | Ok res ->
+          let ws = @pkg.discoverWorkspace res.projectDir
+          let _ = @test.assertEq ws.moduleName "demo_lib"
+          let _ = @syn.parseSourceWithFile "demo_lib.tky" (@fs.readFile (res.projectDir ++ "/demo_lib.tky"))
+          ()
+    )
+    let _ = (
+      match @work_tools.applyScaffold (@work_tools.ScaffoldOptions { name = "demo_app", targetDir = tmp, template = @work_tools.TemplateApp, isInit = false, dryRun = false, force = false }) with
+        | Err msg -> @test.assertEq msg ""
+        | Ok res ->
+          let md = @work_tools.collectWorkspaceMetadata res.projectDir (tmp ++ "/alt_target")
+          let mdJson = @work_tools.renderMetadataJson md
+          let _ = (
+            match @json.parse mdJson with
+              | @json.JErr msg -> @test.assertEq msg ""
+              | @json.JOk v -> @test.assertEq (@json.objGetStr v "module_name" "") "demo_app"
+          )
+          let _ = @syn.parseSourceWithFile "main.tky" (@fs.readFile (res.projectDir ++ "/main.tky"))
+          ()
+    )
+    let _ = (
+      match @work_tools.applyScaffold (@work_tools.ScaffoldOptions { name = "demo_ui", targetDir = tmp, template = @work_tools.TemplateUi, isInit = false, dryRun = false, force = false }) with
+        | Err msg -> @test.assertEq msg ""
+        | Ok res ->
+          let _ = @syn.parseSourceWithFile "main.tky" (@fs.readFile (res.projectDir ++ "/main.tky"))
+          ()
+    )
+    -- Clean dry-run vs real delete
+    let td = tmp ++ "/alt_build"
+    let _ = @fs.mkdirAll td
+    let _ = @fs.writeFile (td ++ "/x.o") "data"
+    let dryClean = @work_tools.planAndRunClean (@work_tools.CleanOptions {
+      rootDir = tmp, targetDir = td, includeGlobalCache = false, includePluginCache = false,
+      globalCacheDirOverride = "", pluginCacheDirOverride = "", dryRun = true, outputJson = false
+    })
+    let _ = @test.assertEq dryClean.removedTargets 0
+    let _ = @test.assertEq (@fs.exists td) true
+    let liveClean = @work_tools.planAndRunClean (@work_tools.CleanOptions {
+      rootDir = tmp, targetDir = td, includeGlobalCache = false, includePluginCache = false,
+      globalCacheDirOverride = "", pluginCacheDirOverride = "", dryRun = false, outputJson = false
+    })
+    let _ = @test.assertEq liveClean.removedTargets 1
+    let _ = @test.assertEq (@fs.exists td) false
+    -- All 5 shell completions (plus std/cli adapter & zero standalone lint command)
+    let spec = @work_tools.defaultTkyCompletionSpec ()
+    let shells = @work_tools.allShellKinds ()
+    let _ = @test.assertEq (@array.len shells) 5
+    let _ = @test.assertTrue (@str.contains (@work_tools.generateShellCompletion spec @work_tools.ShellBash) "--frozen")
+    let _ = @test.assertTrue (@str.contains (@work_tools.generateShellCompletion spec @work_tools.ShellZsh) "#compdef tky")
+    let _ = @test.assertTrue (@str.contains (@work_tools.generateShellCompletion spec @work_tools.ShellFish) "shell-completion")
+    let _ = @test.assertTrue (@str.contains (@work_tools.generateShellCompletion spec @work_tools.ShellPwsh) "Register-ArgumentCompleter")
+    let _ = @test.assertTrue (@str.contains (@work_tools.generateShellCompletion spec @work_tools.ShellElvish) "edit:completion:arg-completer")
+    let _ = @test.assertEq (@str.contains (@work_tools.generateShellCompletion spec @work_tools.ShellBash) " lint ") false
+    let _ = @proc.run "/bin/rm" ["-rf", tmp]
+    ()
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
