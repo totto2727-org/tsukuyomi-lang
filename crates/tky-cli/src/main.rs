@@ -1,18 +1,25 @@
 use std::env;
 use std::process;
-use tky_cli::{cmd_build, cmd_build_wasm, cmd_check, cmd_run, cmd_run_wasm, cmd_test, resolve_dir};
+use tky_cli::{
+    cmd_build_wasm, cmd_build_with_options, cmd_check, cmd_prove, cmd_run, cmd_run_wasm, cmd_test,
+    resolve_dir,
+};
 
 fn print_usage() {
     eprintln!("Tsukuyomi (tky) Stage 0 Compiler & Runtime");
     eprintln!("Usage:");
     eprintln!("  tky check [dir]");
-    eprintln!("  tky build [--target native|wasm] [dir]");
+    eprintln!("  tky prove [dir]");
+    eprintln!("  tky build [--target native|wasm] [--emit-header] [dir]");
     eprintln!("  tky run [--target native|wasm] [dir] [-- args...]");
     eprintln!("  tky test [dir]");
 }
 
-fn parse_target_and_args(rest: &[String]) -> Result<(String, Option<&str>, Vec<String>), String> {
+fn parse_target_and_args(
+    rest: &[String],
+) -> Result<(String, bool, Option<&str>, Vec<String>), String> {
     let mut target = "native".to_string();
+    let mut emit_header = false;
     let mut dir_arg: Option<&str> = None;
     let mut prog_args: Vec<String> = Vec::new();
     let mut i = 0;
@@ -23,13 +30,19 @@ fn parse_target_and_args(rest: &[String]) -> Result<(String, Option<&str>, Vec<S
             break;
         } else if a == "--target" {
             if i + 1 >= rest.len() {
-                return Err("missing value for --target (expected `native` or `wasm`)".to_string());
+                return Err(
+                    "missing value for --target (expected `native` or `wasm`)".to_string(),
+                );
             }
             target = rest[i + 1].clone();
             i += 2;
             continue;
         } else if let Some(val) = a.strip_prefix("--target=") {
             target = val.to_string();
+            i += 1;
+            continue;
+        } else if a == "--emit-header" {
+            emit_header = true;
             i += 1;
             continue;
         } else if dir_arg.is_none() {
@@ -40,9 +53,12 @@ fn parse_target_and_args(rest: &[String]) -> Result<(String, Option<&str>, Vec<S
         i += 1;
     }
     if target != "native" && target != "wasm" {
-        return Err(format!("unknown target `{}` (expected `native` or `wasm`)", target));
+        return Err(format!(
+            "unknown target `{}` (expected `native` or `wasm`)",
+            target
+        ));
     }
-    Ok((target, dir_arg, prog_args))
+    Ok((target, emit_header, dir_arg, prog_args))
 }
 
 fn main() {
@@ -63,9 +79,22 @@ fn main() {
                 0
             })
         }
+        "prove" => {
+            let dir = resolve_dir(rest.first().map(|s| s.as_str()));
+            cmd_prove(&dir).map(|report| {
+                print!("{}", report.format_summary());
+                println!(
+                    "OK: proved {} contract obligation(s) and {} flow(s) in {}",
+                    report.contracts.len(),
+                    report.flows.len(),
+                    dir.display()
+                );
+                0
+            })
+        }
         "build" => match parse_target_and_args(rest) {
             Err(e) => Err(e),
-            Ok((target, dir_arg, _)) => {
+            Ok((target, emit_header, dir_arg, _)) => {
                 let dir = resolve_dir(dir_arg);
                 if target == "wasm" {
                     cmd_build_wasm(&dir).map(|out| {
@@ -79,8 +108,16 @@ fn main() {
                         0
                     })
                 } else {
-                    cmd_build(&dir).map(|out| {
-                        println!("Built: {}", out.binary_path.display());
+                    cmd_build_with_options(&dir, emit_header).map(|out| {
+                        if out.binary_path.is_file() {
+                            println!("Built: {}", out.binary_path.display());
+                        }
+                        if let Some(h) = &out.abi_header {
+                            println!("Header: {}", h.display());
+                        }
+                        if let Some(a) = &out.static_archive {
+                            println!("Archive: {}", a.display());
+                        }
                         0
                     })
                 }
@@ -88,7 +125,7 @@ fn main() {
         },
         "run" => match parse_target_and_args(rest) {
             Err(e) => Err(e),
-            Ok((target, dir_arg, prog_args)) => {
+            Ok((target, _, dir_arg, prog_args)) => {
                 let dir = resolve_dir(dir_arg);
                 if target == "wasm" {
                     cmd_run_wasm(&dir, &prog_args)

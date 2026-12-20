@@ -3,9 +3,12 @@ pub mod ty;
 
 pub use checker::{
     check_workspace, AdtInfo, CapabilityInfo, CheckMode, CheckedPackage, CheckedTest,
-    CheckedWorkspace, ErrorInfo, FnInfo, LayerInfo, RecordInfo, TypeError, VariantInfo,
+    CheckedWorkspace, ErrorInfo, FlowInfo, FnInfo, ForeignFnInfo, LayerInfo, RecordInfo,
+    RefinementInfo, TypeError, VariantInfo,
 };
-pub use ty::{CapId, DefId, EffectRow, PkgId, Ty};
+pub use ty::{
+    builtin_refinement_error_id, CapId, DefId, EffectRow, PkgId, Ty, BUILTIN_REFINEMENT_ERROR_TAG,
+};
 
 #[cfg(test)]
 mod tests {
@@ -176,5 +179,109 @@ pub fn main () =
         let graph2 = discover_workspace(&dir2).unwrap();
         check_workspace(&graph2, CheckMode::Normal).expect("Layer.provideMerge should satisfy Metrics + AuditLog");
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn multishot_rejects_linear_resources_popl2024() {
+        let cases = [
+            (
+                "ref_inc",
+                r#"
+pub multishot capability Nondet { choose : List Int -> Int }
+pub fn bad : Ref -> Int with { Nondet }
+pub fn bad r =
+  let x = Nondet.choose [1, 2]
+  let _ = @ref.inc r
+  x
+"#,
+            ),
+            (
+                "scope_acquire",
+                r#"
+pub multishot capability Nondet { choose : List Int -> Int }
+pub fn bad : Int -> Int with { Nondet }
+pub fn bad _ =
+  let x = Nondet.choose [1, 2]
+  @scope.acquireRelease (\() -> x) (\_ -> ()) (\v -> v + 1)
+"#,
+            ),
+            (
+                "fiber_zip",
+                r#"
+pub multishot capability Nondet { choose : List Int -> Int }
+pub fn bad : Int -> (Int, Int) with { Nondet }
+pub fn bad _ =
+  let x = Nondet.choose [1, 2]
+  @fiber.zip (\() -> x) (\() -> x + 1)
+"#,
+            ),
+            (
+                "fiber_fork",
+                r#"
+pub multishot capability Nondet { choose : List Int -> Int }
+pub fn bad : Int -> Int with { Nondet }
+pub fn bad _ =
+  let x = Nondet.choose [1, 2]
+  let f = @fiber.fork (\() -> x + 1)
+  @fiber.join f
+"#,
+            ),
+            (
+                "foreign_call",
+                r#"
+pub multishot capability Nondet { choose : List Int -> Int }
+pub foreign c "c_helper" fn cHelper : Int -> Int
+pub fn bad : Int -> Int with { Nondet }
+pub fn bad _ =
+  let x = Nondet.choose [1, 2]
+  cHelper x
+"#,
+            ),
+        ];
+
+        for (label, src) in cases {
+            let dir = make_temp_project(
+                &format!("multishot_linear_{}", label),
+                &[
+                    ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                    ("tky.pkg", "is_main false\n"),
+                    ("main.tky", src),
+                ],
+            );
+            let graph = discover_workspace(&dir).unwrap();
+            let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+            let _ = fs::remove_dir_all(&dir);
+            assert!(
+                err.message.contains("control-flow linearity violation"),
+                "case `{}` expected control-flow linearity error, got: {}",
+                label,
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn flow_rejects_unknown_adt_variant() {
+        let dir = make_temp_project(
+            "flow_bad_variant",
+            &[
+                ("tky.mod", "module \"demo\"\nversion \"0.1.0\"\n"),
+                ("tky.pkg", "is_main false\n"),
+                (
+                    "main.tky",
+                    r#"
+pub(all) type OrderStatus = Pending | Paid | Cancelled
+pub flow BadFlow over OrderStatus =
+  init Pending
+  step ship : Pending -> Shipped
+  terminal Paid
+"#,
+                ),
+            ],
+        );
+        let graph = discover_workspace(&dir).unwrap();
+        let err = check_workspace(&graph, CheckMode::Normal).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(err.message.contains("unknown variant `Shipped`"), "got: {}", err.message);
     }
 }

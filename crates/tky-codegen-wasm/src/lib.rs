@@ -24,6 +24,13 @@ pub fn emit_wasm(
     ws: Option<&CheckedWorkspace>,
     build_dir: &Path,
 ) -> Result<WasmBuildOutput, String> {
+    if !program.foreign_decls.is_empty() {
+        return Err(
+            "direct wasm backend does not link native foreign C/Rust declarations; use native target instead"
+                .to_string(),
+        );
+    }
+
     let wasm_dir = build_dir.join("wasm");
     fs::create_dir_all(&wasm_dir)
         .map_err(|e| format!("failed to create {}: {}", wasm_dir.display(), e))?;

@@ -1,7 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use tky_cli::{cmd_build, cmd_build_wasm, cmd_check, cmd_run_wasm, cmd_test, find_node_bin};
+use tky_cli::{
+    cmd_build, cmd_build_wasm, cmd_build_with_options, cmd_check, cmd_prove, cmd_run_wasm,
+    cmd_test, find_node_bin,
+};
+use tky_runtime::{runtime_include_dir, runtime_lib_path};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -123,4 +127,133 @@ fn e2e_wasm_jspi_demo_all_five_behaviors() {
         "unexpected verify_js_consumer.mjs output: {}",
         stdout
     );
+}
+
+fn ensure_advanced_demo_rust_helper(demo_dir: &std::path::Path) {
+    let manifest = demo_dir.join("rust_helper/Cargo.toml");
+    let st = Command::new("/Users/totto2727/.cargo/bin/cargo")
+        .args(["build", "--release", "--manifest-path"])
+        .arg(&manifest)
+        .status()
+        .expect("build rust_helper staticlib");
+    assert!(st.success(), "failed to build rust_helper staticlib");
+}
+
+#[test]
+fn e2e_advanced_demo_prove_and_run() {
+    let demo_dir = repo_root().join("examples/advanced_demo");
+    ensure_advanced_demo_rust_helper(&demo_dir);
+
+    let report = cmd_prove(&demo_dir).expect("tky prove examples/advanced_demo must succeed");
+    assert!(report.all_passed());
+    assert!(report.contracts.len() >= 3);
+    assert_eq!(report.flows.len(), 1);
+    assert!(report.flows[0].summary.contains("PROVED"));
+
+    let built = cmd_build(&demo_dir).expect("tky build examples/advanced_demo must succeed");
+    let out = Command::new(&built.binary_path)
+        .output()
+        .expect("run advanced_demo binary");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "advanced_demo failed (code={:?}): stdout={}\nstderr={}",
+        out.status.code(),
+        stdout,
+        stderr
+    );
+    assert!(stdout.contains("remaining=750"), "stdout={}", stdout);
+    assert!(stdout.contains("c_checksum=52"), "stdout={}", stdout);
+    assert!(stdout.contains("rust_weighted_sum=241"), "stdout={}", stdout);
+}
+
+#[test]
+fn e2e_emit_header_c_host_calls_tky_abi() {
+    let demo_dir = repo_root().join("examples/advanced_demo");
+    ensure_advanced_demo_rust_helper(&demo_dir);
+
+    let built = cmd_build_with_options(&demo_dir, true).expect("tky build --emit-header must succeed");
+    let abi_header = built.abi_header.expect("abi_header should be emitted");
+    let static_archive = built.static_archive.expect("static_archive should be emitted");
+    assert!(abi_header.is_file());
+    assert!(static_archive.is_file());
+
+    let host_dir = std::env::temp_dir().join(format!("tky_c_host_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&host_dir);
+    fs::create_dir_all(&host_dir).unwrap();
+
+    let main_c = host_dir.join("main.c");
+    let host_bin = host_dir.join("c_host_app");
+    let abi_hdr_name = abi_header.file_name().unwrap().to_str().unwrap();
+    let c_code = format!(
+        r#"#include "{abi_hdr_name}"
+#include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+
+static TkyStatus host_entry(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out) {{
+    TkyOutcome res1 = {{ tky_unit() }};
+    TkyStatus st = tky_export_debitBalance(ctx, env, tky_int(1000), tky_int(250), &res1);
+    if (st != TKY_DONE_OK || res1.value.i64 != 750) {{
+        fprintf(stderr, "debitBalance failed: st=%d val=%" PRId64 "\n", st, res1.value.i64);
+        return TKY_DONE_ERR;
+    }}
+
+    TkyOutcome res2 = {{ tky_unit() }};
+    st = tky_export_computeChecksumFromTarget(ctx, env, tky_int(21), &res2);
+    if (st != TKY_DONE_OK || res2.value.i64 != 52) {{
+        fprintf(stderr, "computeChecksumFromTarget failed: st=%d val=%" PRId64 "\n", st, res2.value.i64);
+        return TKY_DONE_ERR;
+    }}
+
+    printf("C_HOST_OK debit=%" PRId64 " checksum=%" PRId64 "\n", res1.value.i64, res2.value.i64);
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}}
+
+int main(void) {{
+    int rc = tky_runtime_run(host_entry);
+    int64_t leaks = tky_live_allocations();
+    if (rc != 0 || leaks != 0) {{
+        fprintf(stderr, "C host failed: rc=%d leaks=%" PRId64 "\n", rc, leaks);
+        return 1;
+    }}
+    return 0;
+}}
+"#
+    );
+    fs::write(&main_c, c_code).unwrap();
+
+    let rust_lib = demo_dir.join("rust_helper/target/release/librust_helper.a");
+    let compile = Command::new("/usr/bin/clang")
+        .args(["-std=c11", "-O2"])
+        .arg(format!("-I{}", runtime_include_dir().display()))
+        .arg(format!("-I{}", abi_header.parent().unwrap().display()))
+        .arg(&main_c)
+        .arg(&static_archive)
+        .arg(&rust_lib)
+        .arg(runtime_lib_path())
+        .arg("-lpthread")
+        .arg("-o")
+        .arg(&host_bin)
+        .output()
+        .expect("compile C host binary");
+    assert!(
+        compile.status.success(),
+        "C host clang failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&host_bin).output().expect("run C host binary");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let _ = fs::remove_dir_all(&host_dir);
+    assert!(
+        run.status.success(),
+        "C host failed: stdout={}\nstderr={}",
+        stdout,
+        stderr
+    );
+    assert!(stdout.contains("C_HOST_OK debit=750 checksum=52"), "stdout={}", stdout);
 }

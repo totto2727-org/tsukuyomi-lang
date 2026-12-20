@@ -62,8 +62,45 @@ pub struct ErrorInfo {
 pub struct CapabilityInfo {
     pub id: DefId,
     pub vis: Visibility,
+    pub is_multishot: bool,
     pub cap_slot: u32,
     pub ops: Vec<(String, Ty)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefinementInfo {
+    pub id: DefId,
+    pub vis: Visibility,
+    pub base_ty: Ty,
+    pub predicate: Expr,
+    pub file: PathBuf,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlowInfo {
+    pub id: DefId,
+    pub vis: Visibility,
+    pub adt_id: DefId,
+    pub adt_variants: Vec<String>,
+    pub init: String,
+    pub steps: Vec<FlowStep>,
+    pub terminals: Vec<String>,
+    pub invariants: Vec<FlowInvariant>,
+    pub file: PathBuf,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForeignFnInfo {
+    pub id: DefId,
+    pub vis: Visibility,
+    pub abi: ForeignAbi,
+    pub symbol: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub file: PathBuf,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +120,8 @@ pub struct FnInfo {
     pub ret: Ty,
     pub effects: EffectRow,
     pub has_explicit_sig: bool,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
     pub body: Expr,
     pub file: PathBuf,
     pub span: Span,
@@ -102,13 +141,19 @@ pub struct CheckedTest {
 pub struct CheckedPackage {
     pub pkg_id: PkgId,
     pub path: String,
+    pub dir: PathBuf,
     pub is_main: bool,
+    pub c_sources: Vec<PathBuf>,
+    pub native_libs: Vec<PathBuf>,
     pub imports: BTreeMap<String, PkgId>,
     pub adts: BTreeMap<String, AdtInfo>,
+    pub refinements: BTreeMap<String, RefinementInfo>,
     pub records: BTreeMap<String, RecordInfo>,
     pub errors: BTreeMap<String, ErrorInfo>,
     pub capabilities: BTreeMap<String, CapabilityInfo>,
     pub layers: BTreeMap<String, LayerInfo>,
+    pub flows: BTreeMap<String, FlowInfo>,
+    pub foreign_fns: BTreeMap<String, ForeignFnInfo>,
     pub functions: BTreeMap<String, FnInfo>,
 }
 
@@ -121,6 +166,7 @@ pub struct CheckedWorkspace {
     pub error_tags: BTreeMap<DefId, u32>,
     /// Global capability slot mapping
     pub cap_slots: BTreeMap<DefId, u32>,
+    pub builtin_refinement_error: ErrorInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +209,7 @@ impl Unifier {
                 ret: Box::new(self.resolve(ret)),
                 effects: effects.clone(),
             },
+            Ty::Refined(d, inner) => Ty::Refined(d.clone(), Box::new(self.resolve(inner))),
             other => other.clone(),
         }
     }
@@ -175,6 +222,7 @@ impl Unifier {
         }
         match (a, b) {
             (Ty::Never, _) | (_, Ty::Never) => Ok(()),
+            (Ty::Refined(_, inner), other) | (other, Ty::Refined(_, inner)) => self.unify(&inner, &other),
             (Ty::Var(id), other) | (other, Ty::Var(id)) => {
                 self.subst.insert(id, other);
                 Ok(())
@@ -209,6 +257,13 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
     let mut next_error_tag: u32 = 1;
     let mut next_cap_slot: u32 = 1;
     let mut tests: Vec<CheckedTest> = Vec::new();
+    let builtin_refinement_error = ErrorInfo {
+        id: builtin_refinement_error_id(),
+        vis: Visibility::PubAll,
+        tag: BUILTIN_REFINEMENT_ERROR_TAG,
+        fields: vec![("message".to_string(), Ty::String)],
+    };
+    error_tags.insert(builtin_refinement_error.id.clone(), BUILTIN_REFINEMENT_ERROR_TAG);
 
     // Parse and initialize all packages in topological order
     let mut parsed_pkg_files: Vec<Vec<(PathBuf, ModuleFile)>> = Vec::with_capacity(graph.packages.len());
@@ -252,16 +307,25 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
             }
         }
 
+        let c_sources = pkg.manifest.c_sources.iter().map(|s| pkg.dir.join(s)).collect();
+        let native_libs = pkg.manifest.native_libs.iter().map(|s| pkg.dir.join(s)).collect();
+
         packages.push(CheckedPackage {
             pkg_id,
             path: pkg.path.clone(),
+            dir: pkg.dir.clone(),
             is_main: pkg.manifest.is_main,
+            c_sources,
+            native_libs,
             imports,
             adts: BTreeMap::new(),
+            refinements: BTreeMap::new(),
             records: BTreeMap::new(),
             errors: BTreeMap::new(),
             capabilities: BTreeMap::new(),
             layers: BTreeMap::new(),
+            flows: BTreeMap::new(),
+            foreign_fns: BTreeMap::new(),
             functions: BTreeMap::new(),
         });
         parsed_pkg_files.push(files);
@@ -313,6 +377,19 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             },
                         );
                     }
+                    Decl::TypeRefinement(d) => {
+                        packages[pkg_id].refinements.insert(
+                            d.name.clone(),
+                            RefinementInfo {
+                                id: DefId { pkg: pkg_id, name: d.name.clone() },
+                                vis: d.vis,
+                                base_ty: Ty::Int,
+                                predicate: d.predicate.clone(),
+                                file: file.clone(),
+                                span: d.span,
+                            },
+                        );
+                    }
                     Decl::Capability(d) => {
                         let def_id = DefId { pkg: pkg_id, name: d.name.clone() };
                         let slot = next_cap_slot;
@@ -323,6 +400,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             CapabilityInfo {
                                 id: def_id,
                                 vis: d.vis,
+                                is_multishot: d.is_multishot,
                                 cap_slot: slot,
                                 ops: Vec::new(),
                             },
@@ -334,11 +412,12 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
             let _ = file;
         }
 
-        // Pass 1b: resolve types in ADTs, records, errors, capabilities, layers, fn sigs
-        let mut fn_sigs: BTreeMap<String, (Visibility, Ty, Span, PathBuf)> = BTreeMap::new();
+        // Pass 1b: resolve types in ADTs, records, errors, capabilities, layers, flows, foreign fns, fn sigs
+        let mut fn_sigs: BTreeMap<String, (Visibility, Ty, Vec<Expr>, Vec<Expr>, Span, PathBuf)> = BTreeMap::new();
         let mut fn_defs: Vec<(PathBuf, FnDefDecl)> = Vec::new();
         let mut layer_defs: Vec<(PathBuf, LayerDecl)> = Vec::new();
         let mut wb_tests: Vec<(PathBuf, TestDecl)> = Vec::new();
+        let mut refinement_defs: Vec<(PathBuf, TypeRefinementDecl)> = Vec::new();
 
         for (file, mf) in files {
             for decl in &mf.decls {
@@ -400,9 +479,94 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                         );
                         layer_defs.push((file.clone(), d.clone()));
                     }
+                    Decl::TypeRefinement(d) => {
+                        let base_ty = resolve_type_expr(&packages, pkg_id, &packages[pkg_id].imports, file, &d.base_ty)?;
+                        packages[pkg_id].refinements.get_mut(&d.name).unwrap().base_ty = base_ty;
+                        refinement_defs.push((file.clone(), d.clone()));
+                    }
+                    Decl::Flow(d) => {
+                        let (adt_pkg, adt_same) = resolve_target_pkg(Some(pkg_id), &packages[pkg_id].imports, &d.adt, file)?;
+                        let Some(adt_info) = packages[adt_pkg].adts.get(&d.adt.name).cloned() else {
+                            return Err(TypeError {
+                                file: file.clone(),
+                                span: d.adt.span,
+                                message: format!("flow `{}` references unknown ADT `{}`", d.name, d.adt.name),
+                            });
+                        };
+                        if !adt_same && adt_info.vis == Visibility::Private {
+                            return Err(TypeError {
+                                file: file.clone(),
+                                span: d.adt.span,
+                                message: format!("ADT `{}` is private", d.adt.name),
+                            });
+                        }
+                        let variant_names: Vec<String> = adt_info.variants.iter().map(|v| v.name.clone()).collect();
+                        let check_variant = |vname: &str, vspan: Span| -> Result<(), TypeError> {
+                            if !variant_names.iter().any(|vn| vn == vname) {
+                                return Err(TypeError {
+                                    file: file.clone(),
+                                    span: vspan,
+                                    message: format!(
+                                        "flow `{}` references unknown variant `{}` of ADT `{}`",
+                                        d.name, vname, d.adt.name
+                                    ),
+                                });
+                            }
+                            Ok(())
+                        };
+                        check_variant(&d.init, d.span)?;
+                        for step in &d.steps {
+                            check_variant(&step.from, step.span)?;
+                            check_variant(&step.to, step.span)?;
+                        }
+                        for term in &d.terminals {
+                            check_variant(term, d.span)?;
+                        }
+                        for inv in &d.invariants {
+                            check_flow_invariant_variants(&inv.expr, &variant_names, &d.name, &d.adt.name, file)?;
+                        }
+                        packages[pkg_id].flows.insert(
+                            d.name.clone(),
+                            FlowInfo {
+                                id: DefId { pkg: pkg_id, name: d.name.clone() },
+                                vis: d.vis,
+                                adt_id: adt_info.id,
+                                adt_variants: variant_names,
+                                init: d.init.clone(),
+                                steps: d.steps.clone(),
+                                terminals: d.terminals.clone(),
+                                invariants: d.invariants.clone(),
+                                file: file.clone(),
+                                span: d.span,
+                            },
+                        );
+                    }
+                    Decl::ForeignFn(d) => {
+                        let ty = resolve_type_expr(&packages, pkg_id, &packages[pkg_id].imports, file, &d.ty)?;
+                        let (params, ret) = match ty {
+                            Ty::Fn { params, ret, .. } => (params, *ret),
+                            other => (Vec::new(), other),
+                        };
+                        packages[pkg_id].foreign_fns.insert(
+                            d.name.clone(),
+                            ForeignFnInfo {
+                                id: DefId { pkg: pkg_id, name: d.name.clone() },
+                                vis: d.vis,
+                                abi: d.abi,
+                                symbol: d.symbol.clone(),
+                                params,
+                                ret,
+                                file: file.clone(),
+                                span: d.span,
+                            },
+                        );
+                    }
                     Decl::FnSig(d) => {
                         let ty = resolve_type_expr(&packages, pkg_id, &packages[pkg_id].imports, file, &d.ty)?;
-                        fn_sigs.insert(d.name.clone(), (d.vis, ty, d.span, file.clone()));
+                        fn_sigs.insert(
+                            d.name.clone(),
+                            (d.vis, ty, d.requires.clone(), d.ensures.clone(), d.span, file.clone()),
+                        );
                     }
                     Decl::FnDef(d) => {
                         fn_defs.push((file.clone(), d.clone()));
@@ -418,7 +582,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         let mut unifier = Unifier::new();
         for (file, fdef) in &fn_defs {
             let sig = fn_sigs.get(&fdef.name);
-            let (vis, param_tys, ret_ty, effects, has_explicit_sig) = if let Some((svis, sty, _, _)) = sig {
+            let (vis, param_tys, ret_ty, effects, has_explicit_sig, mut requires, mut ensures) = if let Some((svis, sty, sreq, sens, _, _)) = sig {
                 match sty {
                     Ty::Fn { params, ret, effects } => {
                         if params.len() != fdef.params.len() && !(params.is_empty() && fdef.params.len() == 1 && matches!(fdef.params[0].ty, Some(TypeExpr::Unit(_)))) {
@@ -438,7 +602,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                         } else {
                             params.clone()
                         };
-                        (*svis, ps, (**ret).clone(), effects.clone(), true)
+                        (*svis, ps, (**ret).clone(), effects.clone(), true, sreq.clone(), sens.clone())
                     }
                     other => (
                         *svis,
@@ -446,6 +610,8 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                         other.clone(),
                         EffectRow::pure(),
                         true,
+                        sreq.clone(),
+                        sens.clone(),
                     ),
                 }
             } else {
@@ -474,8 +640,10 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                         eff.caps.insert(resolve_cap_name(&packages, pkg_id, &packages[pkg_id].imports, file, c)?);
                     }
                 }
-                (fdef.vis, ps, rty, eff, explicit)
+                (fdef.vis, ps, rty, eff, explicit, Vec::new(), Vec::new())
             };
+            requires.extend(fdef.requires.iter().cloned());
+            ensures.extend(fdef.ensures.iter().cloned());
 
             let params = fdef
                 .params
@@ -493,11 +661,42 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     ret: ret_ty,
                     effects,
                     has_explicit_sig,
+                    requires,
+                    ensures,
                     body: fdef.body.clone(),
                     file: file.clone(),
                     span: fdef.span,
                 },
             );
+        }
+
+        // Check refinement type predicates (`self : base_ty => Bool`)
+        for (file, rdef) in &refinement_defs {
+            let base_ty = packages[pkg_id].refinements[&rdef.name].base_ty.clone();
+            let mut locals = BTreeMap::new();
+            locals.insert("self".to_string(), base_ty);
+            let mut ctx = ExprChecker {
+                packages: &packages,
+                current_pkg: Some(pkg_id),
+                imports: &packages[pkg_id].imports,
+                file,
+                unifier: &mut unifier,
+                locals,
+                builtin_refinement_error: &builtin_refinement_error,
+            };
+            let (pred_ty, pred_eff) = ctx.check_expr(&rdef.predicate)?;
+            ctx.unifier.unify(&Ty::Bool, &pred_ty).map_err(|m| TypeError {
+                file: file.clone(),
+                span: rdef.span,
+                message: format!("refinement `{}` predicate must be Bool: {}", rdef.name, m),
+            })?;
+            if !pred_eff.errors.is_empty() || !pred_eff.caps.is_empty() {
+                return Err(TypeError {
+                    file: file.clone(),
+                    span: rdef.span,
+                    message: format!("refinement `{}` predicate must be pure", rdef.name),
+                });
+            }
         }
 
         // Pass 2: type-check layer bodies
@@ -530,6 +729,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     file,
                     unifier: &mut unifier,
                     locals: BTreeMap::new(),
+                    builtin_refinement_error: &builtin_refinement_error,
                 };
                 let (actual_ty, actual_eff) = ctx.check_expr(&impl_op.body)?;
                 ctx.unifier.unify(op_ty, &actual_ty).map_err(|m| TypeError {
@@ -574,8 +774,44 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                     imports: &packages[pkg_id].imports,
                     file: &finfo.file,
                     unifier: &mut unifier,
-                    locals,
+                    locals: locals.clone(),
+                    builtin_refinement_error: &builtin_refinement_error,
                 };
+                // Type-check `requires` clauses
+                for req in &finfo.requires {
+                    let (rty, _) = ctx.check_expr(req)?;
+                    ctx.unifier.unify(&Ty::Bool, &rty).map_err(|m| TypeError {
+                        file: finfo.file.clone(),
+                        span: req.span(),
+                        message: format!("in function `{}` requires clause: {}", fname, m),
+                    })?;
+                }
+                // Type-check `ensures` clauses
+                for ens in &finfo.ensures {
+                    if let Expr::Lambda { params, body, .. } = ens {
+                        if params.len() == 1 {
+                            let saved = ctx.locals.clone();
+                            ctx.locals.insert(params[0].name.clone(), finfo.ret.clone());
+                            let (ety, _) = ctx.check_expr(body)?;
+                            ctx.locals = saved;
+                            ctx.unifier.unify(&Ty::Bool, &ety).map_err(|m| TypeError {
+                                file: finfo.file.clone(),
+                                span: ens.span(),
+                                message: format!("in function `{}` ensures clause: {}", fname, m),
+                            })?;
+                        }
+                    } else {
+                        let saved = ctx.locals.clone();
+                        ctx.locals.insert("result".to_string(), finfo.ret.clone());
+                        let (ety, _) = ctx.check_expr(ens)?;
+                        ctx.locals = saved;
+                        ctx.unifier.unify(&Ty::Bool, &ety).map_err(|m| TypeError {
+                            file: finfo.file.clone(),
+                            span: ens.span(),
+                            message: format!("in function `{}` ensures clause: {}", fname, m),
+                        })?;
+                    }
+                }
                 let res = ctx.check_expr(&finfo.body)?;
                 ctx.unifier.unify(&finfo.ret, &res.0).map_err(|m| TypeError {
                     file: finfo.file.clone(),
@@ -585,7 +821,28 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 res
             };
 
+            // POPL 2024 Control-Flow Linearity Enforcement:
+            // If this function has any multishot capability in its active row (declared or inferred),
+            // reject any use of linear / non-duplicable resources (@scope.acquireRelease, @ref.*, @fiber.*, foreign).
+            let active_caps: BTreeSet<CapId> = if finfo.has_explicit_sig {
+                finfo.effects.caps.union(&body_eff.caps).cloned().collect()
+            } else {
+                body_eff.caps.clone()
+            };
+            if body_eff.has_linear_resource && has_multishot_cap(&packages, &active_caps) {
+                return Err(TypeError {
+                    file: finfo.file.clone(),
+                    span: finfo.span,
+                    message: format!(
+                        "control-flow linearity violation in `{}`: cannot use linear/non-duplicable resource operations (`@scope.acquireRelease`, `@ref.*`, `@fiber.*`, or `foreign`) while a `multishot` capability is active",
+                        fname
+                    ),
+                });
+            }
+
             if finfo.has_explicit_sig {
+                // Propagate has_linear_resource to function's effect row for transitive checking
+                packages[pkg_id].functions.get_mut(&fname).unwrap().effects.has_linear_resource = body_eff.has_linear_resource;
                 // Check errors subset
                 let unhandled: Vec<String> = body_eff
                     .errors
@@ -673,6 +930,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                 file: &file,
                 unifier: &mut unifier,
                 locals: BTreeMap::new(),
+                builtin_refinement_error: &builtin_refinement_error,
             };
             let (_, eff) = ctx.check_expr(&tdecl.body)?;
             if !eff.errors.is_empty() {
@@ -727,6 +985,7 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
                             file: bb_path,
                             unifier: &mut unifier,
                             locals: BTreeMap::new(),
+                            builtin_refinement_error: &builtin_refinement_error,
                         };
                         let (_, eff) = ctx.check_expr(&tdecl.body)?;
                         if !eff.errors.is_empty() {
@@ -757,7 +1016,59 @@ pub fn check_workspace(graph: &WorkspaceGraph, mode: CheckMode) -> Result<Checke
         tests,
         error_tags,
         cap_slots,
+        builtin_refinement_error,
     })
+}
+
+fn has_multishot_cap(packages: &[CheckedPackage], caps: &BTreeSet<CapId>) -> bool {
+    caps.iter().any(|c| match c {
+        CapId::User(def_id) => packages[def_id.pkg]
+            .capabilities
+            .get(&def_id.name)
+            .map(|ci| ci.is_multishot)
+            .unwrap_or(false),
+        CapId::Builtin(_) => false,
+    })
+}
+
+fn check_flow_invariant_variants(
+    expr: &Expr,
+    variants: &[String],
+    flow_name: &str,
+    adt_name: &str,
+    file: &PathBuf,
+) -> Result<(), TypeError> {
+    match expr {
+        Expr::Var(q) => {
+            if q.alias.is_none()
+                && q.name.starts_with(|c: char| c.is_ascii_uppercase())
+                && !variants.iter().any(|v| v == &q.name)
+            {
+                return Err(TypeError {
+                    file: file.clone(),
+                    span: q.span,
+                    message: format!(
+                        "flow `{}` invariant references unknown variant `{}` of ADT `{}`",
+                        flow_name, q.name, adt_name
+                    ),
+                });
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. } => check_flow_invariant_variants(expr, variants, flow_name, adt_name, file),
+        Expr::Binary { lhs, rhs, .. } => {
+            check_flow_invariant_variants(lhs, variants, flow_name, adt_name, file)?;
+            check_flow_invariant_variants(rhs, variants, flow_name, adt_name, file)
+        }
+        Expr::App { callee, args, .. } => {
+            check_flow_invariant_variants(callee, variants, flow_name, adt_name, file)?;
+            for a in args {
+                check_flow_invariant_variants(a, variants, flow_name, adt_name, file)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn resolve_target_pkg(
@@ -822,6 +1133,12 @@ fn resolve_error_name(
     file: &PathBuf,
     q: &QualifiedName,
 ) -> Result<DefId, TypeError> {
+    if q.alias.is_none() && q.name == "RefinementError" {
+        if let Some(err) = packages[current_pkg].errors.get(&q.name) {
+            return Ok(err.id.clone());
+        }
+        return Ok(builtin_refinement_error_id());
+    }
     let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
     let Some(err) = packages[pid].errors.get(&q.name) else {
         return Err(TypeError {
@@ -869,6 +1186,16 @@ fn resolve_type_expr(
                 }
             }
             let (pid, is_same) = resolve_target_pkg(Some(current_pkg), imports, q, file)?;
+            if let Some(refi) = packages[pid].refinements.get(&q.name) {
+                if !is_same && refi.vis == Visibility::Private {
+                    return Err(TypeError {
+                        file: file.clone(),
+                        span: q.span,
+                        message: format!("refinement type `{}` is private", q.name),
+                    });
+                }
+                return Ok(Ty::Refined(refi.id.clone(), Box::new(refi.base_ty.clone())));
+            }
             if let Some(adt) = packages[pid].adts.get(&q.name) {
                 if !is_same && adt.vis == Visibility::Private {
                     return Err(TypeError {
@@ -946,6 +1273,7 @@ struct ExprChecker<'a> {
     file: &'a PathBuf,
     unifier: &'a mut Unifier,
     locals: BTreeMap<String, Ty>,
+    builtin_refinement_error: &'a ErrorInfo,
 }
 
 impl<'a> ExprChecker<'a> {
@@ -1272,10 +1600,103 @@ impl<'a> ExprChecker<'a> {
                     )),
                 }
             }
+            Expr::Handle { body, op_arms, return_arm, span } => {
+                let mut handled_caps: BTreeSet<CapId> = BTreeSet::new();
+                let mut handled_multishot = false;
+                for arm in op_arms {
+                    let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, &arm.cap, self.file)?;
+                    let Some(cap) = self.packages[pid].capabilities.get(&arm.cap.name) else {
+                        return Err(self.err(arm.span, format!("unknown capability `{}` in handle", arm.cap.name)));
+                    };
+                    if !is_same && cap.vis == Visibility::Private {
+                        return Err(self.err(arm.span, format!("capability `{}` is private", arm.cap.name)));
+                    }
+                    if cap.is_multishot {
+                        handled_multishot = true;
+                    }
+                    handled_caps.insert(CapId::User(cap.id.clone()));
+                }
+
+                let (body_ty, mut body_eff) = self.check_expr(body)?;
+                let body_ty = self.unifier.resolve(&body_ty);
+
+                // POPL 2024 Control-Flow Linearity check on handled multishot region!
+                if body_eff.has_linear_resource && (handled_multishot || has_multishot_cap(self.packages, &body_eff.caps)) {
+                    return Err(self.err(
+                        *span,
+                        "control-flow linearity violation: cannot use linear/non-duplicable resource operations (`@scope.acquireRelease`, `@ref.*`, `@fiber.*`, or `foreign`) inside a `multishot` handle block",
+                    ));
+                }
+
+                let mut total_eff = EffectRow::pure();
+                let result_ty = if let Some((vname, rbody)) = return_arm {
+                    let saved = self.locals.clone();
+                    self.locals.insert(vname.clone(), body_ty.clone());
+                    let (rty, reff) = self.check_expr(rbody)?;
+                    self.locals = saved;
+                    total_eff.union(&reff);
+                    self.unifier.resolve(&rty)
+                } else {
+                    body_ty.clone()
+                };
+
+                for arm in op_arms {
+                    let (pid, _) = resolve_target_pkg(self.current_pkg, self.imports, &arm.cap, self.file)?;
+                    let cap = &self.packages[pid].capabilities[&arm.cap.name];
+                    let Some((_, op_ty)) = cap.ops.iter().find(|(n, _)| n == &arm.op) else {
+                        return Err(self.err(arm.span, format!("capability `{}` has no operation `{}`", arm.cap.name, arm.op)));
+                    };
+                    let (op_params, op_ret) = match op_ty {
+                        Ty::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
+                        other => (Vec::new(), other.clone()),
+                    };
+                    if op_params.len() != arm.params.len() {
+                        return Err(self.err(
+                            arm.span,
+                            format!(
+                                "handle arm `{}.{}` expects {} arg(s) before continuation `{}`, got {}",
+                                arm.cap.name,
+                                arm.op,
+                                op_params.len(),
+                                arm.k_param,
+                                arm.params.len()
+                            ),
+                        ));
+                    }
+                    let saved = self.locals.clone();
+                    for (pname, pty) in arm.params.iter().zip(op_params.iter()) {
+                        self.locals.insert(pname.clone(), pty.clone());
+                    }
+                    let k_ty = Ty::Fn {
+                        params: vec![op_ret],
+                        ret: Box::new(result_ty.clone()),
+                        effects: EffectRow::pure(),
+                    };
+                    self.locals.insert(arm.k_param.clone(), k_ty);
+                    let (aty, aeff) = self.check_expr(&arm.body)?;
+                    self.locals = saved;
+                    total_eff.union(&aeff);
+                    self.unifier.unify(&result_ty, &aty).map_err(|m| self.err(arm.span, m))?;
+                }
+
+                for hc in &handled_caps {
+                    body_eff.caps.remove(hc);
+                }
+                total_eff.union(&body_eff);
+                Ok((self.unifier.resolve(&result_ty), total_eff))
+            }
         }
     }
 
     fn lookup_error(&self, q: &QualifiedName, span: Span) -> Result<&'a ErrorInfo, TypeError> {
+        if q.alias.is_none() && q.name == "RefinementError" {
+            if let Some(pid) = self.current_pkg {
+                if let Some(err) = self.packages[pid].errors.get(&q.name) {
+                    return Ok(err);
+                }
+            }
+            return Ok(self.builtin_refinement_error);
+        }
         let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, q, self.file)?;
         let Some(err) = self.packages[pid].errors.get(&q.name) else {
             return Err(self.err(span, format!("unknown error `{}`", q.name)));
@@ -1314,6 +1735,21 @@ impl<'a> ExprChecker<'a> {
                     params: f.params.iter().map(|(_, t)| t.clone()).collect(),
                     ret: Box::new(f.ret.clone()),
                     effects: f.effects.clone(),
+                },
+                EffectRow::pure(),
+            ));
+        }
+
+        // Foreign function (marks has_linear_resource = true for POPL 2024 control-flow linearity!)
+        if let Some(ff) = pkg.foreign_fns.get(&q.name) {
+            if !is_same && ff.vis == Visibility::Private {
+                return Err(self.err(q.span, format!("foreign function `{}` is private to package `{}`", q.name, pkg.path)));
+            }
+            return Ok((
+                Ty::Fn {
+                    params: ff.params.clone(),
+                    ret: Box::new(ff.ret.clone()),
+                    effects: EffectRow::linear(),
                 },
                 EffectRow::pure(),
             ));
@@ -1382,6 +1818,24 @@ impl<'a> ExprChecker<'a> {
 
     fn check_cap_op(&mut self, cap_q: &QualifiedName, op: &str, span: Span) -> Result<(Ty, EffectRow), TypeError> {
         let (pid, is_same) = resolve_target_pkg(self.current_pkg, self.imports, cap_q, self.file)?;
+        // Auto-generated boundary validation decoder: `Amount.decode : Int -> Amount ! [RefinementError]`
+        if op == "decode" {
+            if let Some(refi) = self.packages[pid].refinements.get(&cap_q.name) {
+                if !is_same && refi.vis == Visibility::Private {
+                    return Err(self.err(span, format!("refinement type `{}` is private", cap_q.name)));
+                }
+                let mut eff = EffectRow::pure();
+                eff.errors.insert(builtin_refinement_error_id());
+                return Ok((
+                    Ty::Fn {
+                        params: vec![refi.base_ty.clone()],
+                        ret: Box::new(Ty::Refined(refi.id.clone(), Box::new(refi.base_ty.clone()))),
+                        effects: eff,
+                    },
+                    EffectRow::pure(),
+                ));
+            }
+        }
         let Some(cap) = self.packages[pid].capabilities.get(&cap_q.name) else {
             return Err(self.err(span, format!("unknown capability `{}`", cap_q.name)));
         };
@@ -1529,6 +1983,7 @@ impl<'a> ExprChecker<'a> {
                 let (t1, mut eff) = self.check_expr(&args[0])?;
                 let (t2, eff2) = self.check_expr(&args[1])?;
                 eff.union(&eff2);
+                eff.has_linear_resource = true;
                 let (r1, e1) = self.expect_thunk(&t1, args[0].span())?;
                 let (r2, e2) = self.expect_thunk(&t2, args[1].span())?;
                 eff.union(&e1);
@@ -1540,6 +1995,7 @@ impl<'a> ExprChecker<'a> {
                     return Err(self.err(span, "@fiber.all expects 1 list-of-thunks argument"));
                 }
                 let (lt, mut eff) = self.check_expr(&args[0])?;
+                eff.has_linear_resource = true;
                 match self.unifier.resolve(&lt) {
                     Ty::List(elem) => {
                         let (r, e) = self.expect_thunk(&elem, args[0].span())?;
@@ -1554,10 +2010,15 @@ impl<'a> ExprChecker<'a> {
                     return Err(self.err(span, "@fiber.fork expects 1 thunk argument"));
                 }
                 let (t1, mut eff) = self.check_expr(&args[0])?;
+                eff.has_linear_resource = true;
                 let (r1, e1) = self.expect_thunk(&t1, args[0].span())?;
                 // Capabilities must be available when forked; errors propagate on join!
                 eff.caps.extend(e1.caps.iter().cloned());
-                let join_eff = EffectRow { errors: e1.errors, caps: BTreeSet::new() };
+                let join_eff = EffectRow {
+                    errors: e1.errors,
+                    caps: BTreeSet::new(),
+                    has_linear_resource: true,
+                };
                 Ok(Some((Ty::Fiber(Box::new(r1), join_eff), eff)))
             }
             ("fiber", "join") => {
@@ -1565,6 +2026,7 @@ impl<'a> ExprChecker<'a> {
                     return Err(self.err(span, "@fiber.join expects 1 Fiber argument"));
                 }
                 let (ft, mut eff) = self.check_expr(&args[0])?;
+                eff.has_linear_resource = true;
                 match self.unifier.resolve(&ft) {
                     Ty::Fiber(inner, join_eff) => {
                         eff.union(&join_eff);
@@ -1578,6 +2040,7 @@ impl<'a> ExprChecker<'a> {
                     return Err(self.err(span, "@scope.acquireRelease expects 3 arguments: acquire, release, use"));
                 }
                 let (t_acq, mut eff) = self.check_expr(&args[0])?;
+                eff.has_linear_resource = true;
                 let (res_ty, e_acq) = self.expect_thunk(&t_acq, args[0].span())?;
                 eff.union(&e_acq);
 
@@ -1728,6 +2191,14 @@ impl<'a> ExprChecker<'a> {
                     effects: EffectRow::pure(),
                 })
             }
+            ("list", "get") => {
+                let a = self.unifier.fresh();
+                Some(Ty::Fn {
+                    params: vec![Ty::List(Box::new(a.clone())), Ty::Int],
+                    ret: Box::new(a),
+                    effects: EffectRow::pure(),
+                })
+            }
             ("test", "assertEq") => {
                 let a = self.unifier.fresh();
                 Some(Ty::Fn {
@@ -1749,22 +2220,22 @@ impl<'a> ExprChecker<'a> {
             ("ref", "new") => Some(Ty::Fn {
                 params: vec![Ty::Int],
                 ret: Box::new(Ty::Ref),
-                effects: EffectRow::pure(),
+                effects: EffectRow::linear(),
             }),
             ("ref", "get") => Some(Ty::Fn {
                 params: vec![Ty::Ref],
                 ret: Box::new(Ty::Int),
-                effects: EffectRow::pure(),
+                effects: EffectRow::linear(),
             }),
             ("ref", "set") => Some(Ty::Fn {
                 params: vec![Ty::Ref, Ty::Int],
                 ret: Box::new(Ty::Unit),
-                effects: EffectRow::pure(),
+                effects: EffectRow::linear(),
             }),
             ("ref", "inc") => Some(Ty::Fn {
                 params: vec![Ty::Ref],
                 ret: Box::new(Ty::Int),
-                effects: EffectRow::pure(),
+                effects: EffectRow::linear(),
             }),
             _ => None,
         }

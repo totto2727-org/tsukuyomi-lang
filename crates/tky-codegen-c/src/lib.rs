@@ -11,12 +11,23 @@ pub struct BuildOutput {
     pub c_header: PathBuf,
     pub c_source: PathBuf,
     pub binary_path: PathBuf,
+    pub abi_header: Option<PathBuf>,
+    pub static_archive: Option<PathBuf>,
 }
 
 pub fn emit_and_compile(
     program: &MirProgram,
     build_dir: &Path,
     bin_name: &str,
+) -> Result<BuildOutput, String> {
+    emit_and_compile_with_options(program, build_dir, bin_name, false)
+}
+
+pub fn emit_and_compile_with_options(
+    program: &MirProgram,
+    build_dir: &Path,
+    bin_name: &str,
+    emit_header: bool,
 ) -> Result<BuildOutput, String> {
     let c_dir = build_dir.join("c");
     fs::create_dir_all(&c_dir).map_err(|e| format!("failed to create {}: {}", c_dir.display(), e))?;
@@ -35,31 +46,160 @@ pub fn emit_and_compile(
     let inc_dir = runtime_include_dir();
     let rt_lib = runtime_lib_path();
 
-    let output = Command::new("/usr/bin/clang")
-        .args(["-std=c11", "-O2", "-Wno-unused-variable", "-Wno-unused-label"])
-        .arg(format!("-I{}", inc_dir.display()))
-        .arg(&c_source)
-        .arg(&rt_lib)
-        .arg("-lpthread")
-        .arg("-o")
-        .arg(&binary_path)
-        .output()
-        .map_err(|e| format!("failed to invoke /usr/bin/clang: {}", e))?;
+    // Emit public TKY-ABI header & static archive when --emit-header is requested
+    let (abi_header, static_archive) = if emit_header {
+        let abi_hdr_path = c_dir.join(format!("{}_abi.h", mod_stem));
+        let abi_hdr_code = generate_abi_header(program);
+        fs::write(&abi_hdr_path, abi_hdr_code)
+            .map_err(|e| format!("failed to write ABI header: {}", e))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "clang compilation failed for {}:\n{}",
-            c_source.display(),
-            stderr
-        ));
+        let mut obj_files = Vec::new();
+        let main_obj = c_dir.join(format!("{}_lib.o", mod_stem));
+        let compile_obj = Command::new("/usr/bin/clang")
+            .args(["-std=c11", "-O2", "-DTKY_BUILD_LIB", "-Wno-unused-variable", "-Wno-unused-label", "-c"])
+            .arg(format!("-I{}", inc_dir.display()))
+            .arg(format!("-I{}", c_dir.display()))
+            .arg(&c_source)
+            .arg("-o")
+            .arg(&main_obj)
+            .output()
+            .map_err(|e| format!("failed to invoke /usr/bin/clang -c: {}", e))?;
+        if !compile_obj.status.success() {
+            return Err(format!(
+                "clang object compilation failed:\n{}",
+                String::from_utf8_lossy(&compile_obj.stderr)
+            ));
+        }
+        obj_files.push(main_obj);
+
+        for (i, csrc) in program.c_sources.iter().enumerate() {
+            let obj = c_dir.join(format!("csrc_{}.o", i));
+            let st = Command::new("/usr/bin/clang")
+                .args(["-std=c11", "-O2", "-c"])
+                .arg(format!("-I{}", inc_dir.display()))
+                .arg(csrc)
+                .arg("-o")
+                .arg(&obj)
+                .output()
+                .map_err(|e| format!("failed to compile c_source {}: {}", csrc.display(), e))?;
+            if !st.status.success() {
+                return Err(format!(
+                    "clang failed on c_source {}:\n{}",
+                    csrc.display(),
+                    String::from_utf8_lossy(&st.stderr)
+                ));
+            }
+            obj_files.push(obj);
+        }
+
+        let archive_path = c_dir.join(format!("lib{}.a", mod_stem));
+        let _ = fs::remove_file(&archive_path);
+        let mut ar_cmd = Command::new("/usr/bin/ar");
+        ar_cmd.arg("rcs").arg(&archive_path);
+        for o in &obj_files {
+            ar_cmd.arg(o);
+        }
+        let ar_out = ar_cmd
+            .output()
+            .map_err(|e| format!("failed to invoke /usr/bin/ar: {}", e))?;
+        if !ar_out.status.success() {
+            return Err(format!(
+                "ar failed:\n{}",
+                String::from_utf8_lossy(&ar_out.stderr)
+            ));
+        }
+        (Some(abi_hdr_path), Some(archive_path))
+    } else {
+        (None, None)
+    };
+
+    // Build executable if entry_fn is present
+    if !program.entry_fn.is_empty() {
+        let mut cmd = Command::new("/usr/bin/clang");
+        cmd.args(["-std=c11", "-O2", "-Wno-unused-variable", "-Wno-unused-label"])
+            .arg(format!("-I{}", inc_dir.display()))
+            .arg(&c_source);
+        for csrc in &program.c_sources {
+            cmd.arg(csrc);
+        }
+        for nlib in &program.native_libs {
+            cmd.arg(nlib);
+        }
+        cmd.arg(&rt_lib)
+            .arg("-lpthread")
+            .arg("-o")
+            .arg(&binary_path);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed to invoke /usr/bin/clang: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "clang compilation failed for {}:\n{}",
+                c_source.display(),
+                stderr
+            ));
+        }
     }
 
     Ok(BuildOutput {
         c_header,
         c_source,
         binary_path,
+        abi_header,
+        static_archive,
     })
+}
+
+pub fn generate_abi_header(program: &MirProgram) -> String {
+    let mut hdr = String::new();
+    let mod_stem = sanitize_ident(&program.module_name);
+    let guard = format!("TKY_ABI_{}_H", mod_stem.to_uppercase());
+    let _ = writeln!(hdr, "#ifndef {}", guard);
+    let _ = writeln!(hdr, "#define {}", guard);
+    let _ = writeln!(hdr, "#include \"tky_rt.h\"\n");
+    let _ = writeln!(hdr, "#ifdef __cplusplus");
+    let _ = writeln!(hdr, "extern \"C\" {{");
+    let _ = writeln!(hdr, "#endif\n");
+    let _ = writeln!(hdr, "/* Exported Tsukuyomi TKY-ABI functions for module `{}` */", program.module_name);
+    for exp in &program.exports {
+        let _ = write!(hdr, "TkyStatus {}(TkyFiberCtx* ctx, const TkyEnv* env", exp.c_symbol);
+        for i in 0..exp.param_count {
+            let _ = write!(hdr, ", TkyVal arg_{}", i);
+        }
+        let _ = writeln!(hdr, ", TkyOutcome* out);");
+        // Also provide a clean `tky_export_<fn_name>` inline wrapper for ergonomic C/Rust host calls
+        let alias = format!("tky_export_{}", sanitize_ident(&exp.fn_name));
+        let _ = write!(hdr, "static inline TkyStatus {}(TkyFiberCtx* ctx, const TkyEnv* env", alias);
+        for i in 0..exp.param_count {
+            let _ = write!(hdr, ", TkyVal arg_{}", i);
+        }
+        let _ = writeln!(hdr, ", TkyOutcome* out) {{");
+        let _ = write!(hdr, "    return {}(ctx, env", exp.c_symbol);
+        for i in 0..exp.param_count {
+            let _ = write!(hdr, ", arg_{}", i);
+        }
+        let _ = writeln!(hdr, ", out);");
+        let _ = writeln!(hdr, "}}\n");
+    }
+    let _ = writeln!(hdr, "#ifdef __cplusplus");
+    let _ = writeln!(hdr, "}}");
+    let _ = writeln!(hdr, "#endif\n");
+    let _ = writeln!(hdr, "#endif /* {} */", guard);
+    hdr
+}
+
+fn foreign_ty_c(ty: ForeignTy) -> &'static str {
+    match ty {
+        ForeignTy::Int => "int64_t",
+        ForeignTy::Bool => "bool",
+        ForeignTy::String => "const char*",
+        ForeignTy::Unit => "void",
+        ForeignTy::SlabInt => "const TkySlab*",
+        ForeignTy::Val => "TkyVal",
+    }
 }
 
 pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
@@ -82,6 +222,20 @@ pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
             "TkyStatus {}(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* captures, uint32_t argc, const TkyVal* argv, TkyOutcome* out);",
             c.symbol
         );
+    }
+    for ff in &program.foreign_decls {
+        let _ = write!(hdr, "extern {} {}(", foreign_ty_c(ff.ret), ff.c_symbol);
+        if ff.params.is_empty() {
+            let _ = write!(hdr, "void");
+        } else {
+            for (i, p) in ff.params.iter().enumerate() {
+                if i > 0 {
+                    let _ = write!(hdr, ", ");
+                }
+                let _ = write!(hdr, "{}", foreign_ty_c(*p));
+            }
+        }
+        let _ = writeln!(hdr, ");");
     }
     let _ = writeln!(hdr, "\n#endif /* {} */", guard);
 
@@ -107,15 +261,19 @@ pub fn generate_c(program: &MirProgram, header_name: &str) -> (String, String) {
     }
 
     // Standard C main entry point with automatic Perceus RC zero-leak verification
-    let _ = writeln!(src, "int main(void) {{");
-    let _ = writeln!(src, "    int rc = tky_runtime_run({});", program.entry_fn);
-    let _ = writeln!(src, "    int64_t leaks = tky_live_allocations();");
-    let _ = writeln!(src, "    if (rc == 0 && leaks != 0) {{");
-    let _ = writeln!(src, "        fprintf(stderr, \"PERCEUS RC LEAK DETECTED: %\" PRId64 \" live allocations remaining\\n\", leaks);");
-    let _ = writeln!(src, "        return 2;");
-    let _ = writeln!(src, "    }}");
-    let _ = writeln!(src, "    return rc;");
-    let _ = writeln!(src, "}}");
+    if !program.entry_fn.is_empty() {
+        let _ = writeln!(src, "#ifndef TKY_BUILD_LIB");
+        let _ = writeln!(src, "int main(void) {{");
+        let _ = writeln!(src, "    int rc = tky_runtime_run({});", program.entry_fn);
+        let _ = writeln!(src, "    int64_t leaks = tky_live_allocations();");
+        let _ = writeln!(src, "    if (rc == 0 && leaks != 0) {{");
+        let _ = writeln!(src, "        fprintf(stderr, \"PERCEUS RC LEAK DETECTED: %\" PRId64 \" live allocations remaining\\n\", leaks);");
+        let _ = writeln!(src, "        return 2;");
+        let _ = writeln!(src, "    }}");
+        let _ = writeln!(src, "    return rc;");
+        let _ = writeln!(src, "}}");
+        let _ = writeln!(src, "#endif /* TKY_BUILD_LIB */");
+    }
 
     (hdr, src)
 }
@@ -414,6 +572,9 @@ impl<'a> CEmitter<'a> {
                     BuiltinOp::ListLen => {
                         self.emit_set_local(indent, *dst, &format!("tky_int(tky_list_len(v{}))", args[0]));
                     }
+                    BuiltinOp::ListGet => {
+                        self.emit_set_local(indent, *dst, &format!("tky_list_get(v{}, v{}.i64)", args[0], args[1]));
+                    }
                     BuiltinOp::ListMap => {
                         let _ = writeln!(
                             self.out,
@@ -454,6 +615,31 @@ impl<'a> CEmitter<'a> {
                     BuiltinOp::RefInc => {
                         self.emit_set_local(indent, *dst, &format!("tky_int(tky_ref_inc(v{}))", args[0]));
                     }
+                }
+            }
+            MirStmt::CallForeign { dst, c_symbol, args, ret } => {
+                let mut call_args = Vec::new();
+                for (alocal, fty) in args {
+                    let expr = match fty {
+                        ForeignTy::Int => format!("v{}.i64", alocal),
+                        ForeignTy::Bool => format!("v{}.b", alocal),
+                        ForeignTy::String => format!("tky_str_cstr(v{})", alocal),
+                        ForeignTy::Unit => continue,
+                        ForeignTy::SlabInt => format!("(const TkySlab*)v{}.obj", alocal),
+                        ForeignTy::Val => format!("v{}", alocal),
+                    };
+                    call_args.push(expr);
+                }
+                let call_expr = format!("{}({})", c_symbol, call_args.join(", "));
+                match ret {
+                    ForeignTy::Int => self.emit_set_local(indent, *dst, &format!("tky_int({})", call_expr)),
+                    ForeignTy::Bool => self.emit_set_local(indent, *dst, &format!("tky_bool({})", call_expr)),
+                    ForeignTy::String => self.emit_set_local(indent, *dst, &format!("tky_str_from_cstr({})", call_expr)),
+                    ForeignTy::Unit => {
+                        let _ = writeln!(self.out, "{}{};", indent, call_expr);
+                        self.emit_set_local(indent, *dst, "tky_unit()");
+                    }
+                    ForeignTy::SlabInt | ForeignTy::Val => self.emit_set_local(indent, *dst, &call_expr),
                 }
             }
             MirStmt::CapGetOp { dst, cap_slot, op_idx, env_var } => {

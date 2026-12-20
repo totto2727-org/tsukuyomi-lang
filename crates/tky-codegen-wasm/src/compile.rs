@@ -873,6 +873,9 @@ impl<'a> FnEmitter<'a> {
                 args,
                 env_var,
             } => self.emit_builtin(*dst, *builtin, args, env_var),
+            MirStmt::CallForeign { .. } => {
+                self.b.unreachable();
+            }
             MirStmt::CapGetOp {
                 dst,
                 cap_slot,
@@ -1317,6 +1320,15 @@ impl<'a> FnEmitter<'a> {
                 self.b.call(self.rt.box_len);
                 self.b.i64_extend_i32_u();
                 self.emit_set_int_from_stack(dst);
+            }
+            BuiltinOp::ListGet => {
+                self.b.local_get(self.v_tag[args[0]]);
+                self.b.local_get(self.v_val[args[0]]);
+                self.b.local_get(self.v_val[args[1]]);
+                self.b.i32_wrap_i64();
+                self.emit_tmp_out_ptr();
+                self.b.call(self.rt.box_get);
+                self.emit_move_tmp_out_to_local(dst);
             }
             BuiltinOp::ListMap => {
                 self.b.local_get(0);

@@ -1,5 +1,5 @@
 [package]
-name = "tsukuyomi_wt_formal"
+name = "tsukuyomi"
 edition = "v0.13.3"
 version = "0.1.0"
 
@@ -11,8 +11,11 @@ packs = { path = ".gen/packs" }
 ignore = [
   "crates/tky-cli/**",
   "crates/tky-codegen-c/**",
+  "crates/tky-codegen-wasm/**",
   "crates/tky-mir/**",
   "crates/tky-pkg/**",
+  "crates/tky-prove/**",
   "crates/tky-syntax/**",
   "crates/tky-types/**",
+  "examples/**",
 ]
