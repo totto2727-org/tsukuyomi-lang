@@ -71,11 +71,23 @@ check_no_leak "advanced_demo run" "$TKY_BIN" run examples/advanced_demo
 
 check_no_leak "ibex_sideload_demo build" "$TKY_BIN" build examples/ibex_sideload_demo
 check_no_leak "ibex_sideload_demo run (Node-free PATH)" env PATH=/usr/bin:/bin examples/ibex_sideload_demo/_build/ibex_sideload_demo
+check_no_leak "schema_demo build" "$TKY_BIN" build examples/schema_demo
 if nm examples/parallel_demo/_build/parallel_demo 2>/dev/null | grep -q tky_ibex_; then
   echo "FAIL: non-TS binary unexpectedly linked Ibex symbols!" >&2
   exit 1
 fi
 echo "PASS: non-TS binary omits Ibex"
+for bin in examples/parallel_demo/_build/parallel_demo examples/schema_demo/_build/schema_demo; do
+  if [ ! -f "$bin" ]; then
+    echo "FAIL: expected binary missing for nm check: $bin" >&2
+    exit 1
+  fi
+  if nm "$bin" 2>/dev/null | grep -Eq 'tky_swift_|tky_jni_|tky_ui_'; then
+    echo "FAIL: non-UI/non-foreign binary unexpectedly linked Swift/JNI/UI symbols: $bin" >&2
+    exit 1
+  fi
+done
+echo "PASS: parallel_demo and schema_demo omit tky_swift_/tky_jni_/tky_ui_"
 
 check_no_leak "wasm_jspi_demo run --target wasm" "$TKY_BIN" run --target wasm examples/wasm_jspi_demo
 "$NODE_BIN" examples/wasm_jspi_demo/verify_js_consumer.mjs

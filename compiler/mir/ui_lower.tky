@@ -1,0 +1,786 @@
+-- Static TemplatePlan MIR lowering for declarative `view` functions (`compiler/ui_plan` -> `std/ui`)
+-- Shares the `compiler/mir` package namespace with `lower.tky`.
+
+fn uiDummySpan : Unit -> @syn.Span
+fn uiDummySpan () = @syn.Span { file = "", line = 0, col = 0 }
+
+fn uiQName : String -> String -> @syn.QName
+fn uiQName alias name = @syn.QName { alias = alias, name = name, span = uiDummySpan () }
+
+fn uiVar : String -> String -> @syn.Expr
+fn uiVar alias name = @syn.EVar (uiQName alias name)
+
+fn uiCall : String -> String -> List @syn.Expr -> @syn.Expr
+fn uiCall alias name args = @syn.EApp (uiVar alias name) args (uiDummySpan ())
+
+fn uiStr : String -> @syn.Expr
+fn uiStr s = @syn.EStr s (uiDummySpan ())
+
+fn uiInt : Int -> @syn.Expr
+fn uiInt v = @syn.EInt v (uiDummySpan ())
+
+fn uiBool : Bool -> @syn.Expr
+fn uiBool b = @syn.EBool b (uiDummySpan ())
+
+fn uiUnit : Unit -> @syn.Expr
+fn uiUnit () = @syn.EUnit (uiDummySpan ())
+
+fn uiIntArrayExpr : Array Int -> @syn.Expr
+fn uiIntArrayExpr path =
+  let elems = @mutableArray.new ()
+  let _ = uiPushIntExprs path 0 (@array.len path) elems
+  uiCall "array" "fromList" [@syn.EList (@mutableArray.toList elems) (uiDummySpan ())]
+
+fn uiPushIntExprs : Array Int -> Int -> Int -> MutableArray @syn.Expr -> Unit
+fn uiPushIntExprs path i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (uiInt (@array.get path i))
+    uiPushIntExprs path (i + 1) n out
+
+fn uiEmptyArrayExpr : Unit -> @syn.Expr
+fn uiEmptyArrayExpr () = uiCall "array" "empty" [uiUnit ()]
+
+fn uiCloneIntMap : MutableMap String Int -> MutableMap String Int
+fn uiCloneIntMap m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = uiCopyIntKeys m ks 0 (@list.len ks) out
+  out
+
+fn uiCopyIntKeys : MutableMap String Int -> List String -> Int -> Int -> MutableMap String Int -> Unit
+fn uiCopyIntKeys src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k 0)
+    uiCopyIntKeys src ks (i + 1) n dst
+
+fn uiCloneStrMap : MutableMap String String -> MutableMap String String
+fn uiCloneStrMap m =
+  let out = @mutableMap.new ()
+  let ks = @mutableMap.keys m
+  let _ = uiCopyStrKeys m ks 0 (@list.len ks) out
+  out
+
+fn uiCopyStrKeys : MutableMap String String -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn uiCopyStrKeys src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k "")
+    uiCopyStrKeys src ks (i + 1) n dst
+
+fn uiResolveFieldChainType : LowerCtx -> @typ.Ty -> Array String -> Int -> Int -> (Int, @typ.Ty)
+fn uiResolveFieldChainType ctx curTy segs i n =
+  if i >= n then (-1, curTy)
+  else
+    let seg = @array.get segs i
+    let (foundIdx, nextTy) =
+      match curTy with
+        | @typ.TNamed d ->
+          if d.pkg >= 0 && d.pkg < @list.len ctx.ws.packages then
+            let p = @list.get ctx.ws.packages d.pkg
+            if @mutableMap.has p.records d.name then
+              let rec = @mutableMap.getOr p.records d.name (dummyRec ())
+              let fidx = @mutableMap.getOr rec.fieldIndex seg (-1)
+              if fidx >= 0 && fidx < @list.len rec.fieldTys then
+                (fidx, @list.get rec.fieldTys fidx)
+              else
+                (findFieldIndexFallback ctx.ws.packages 0 (@list.len ctx.ws.packages) seg, @typ.TUnit)
+            else
+              (findFieldIndexFallback ctx.ws.packages 0 (@list.len ctx.ws.packages) seg, @typ.TUnit)
+          else
+            (findFieldIndexFallback ctx.ws.packages 0 (@list.len ctx.ws.packages) seg, @typ.TUnit)
+        | _ ->
+          (findFieldIndexFallback ctx.ws.packages 0 (@list.len ctx.ws.packages) seg, @typ.TUnit)
+    if i == n - 1 then (foundIdx, nextTy)
+    else uiResolveFieldChainType ctx nextTy segs (i + 1) n
+
+fn uiEmitFieldChainMir : LowerCtx -> FnState -> Int -> @typ.Ty -> Array String -> Int -> Int -> Int
+fn uiEmitFieldChainMir ctx st baseLocal curTy segs i n =
+  if i >= n then baseLocal
+  else
+    let (fidx, nextTy) = uiResolveFieldChainType ctx curTy segs i (i + 1)
+    let nextL = allocLocal st
+    let _ = emit st (MBoxGet nextL baseLocal fidx)
+    uiEmitFieldChainMir ctx st nextL nextTy segs (i + 1) n
+
+fn uiEmitPathComputed :
+  FnState -> Int -> Int -> String -> @typ.Ty -> String -> Int
+fn uiEmitPathComputed outerSt scopeLocal sigLocal modelParam modelTy pathKey =
+  let parts = @str.split pathKey "."
+  let partsArr = @array.fromList parts
+  let nParts = @array.len partsArr
+  let cSt = FnState {
+    ctx = outerSt.ctx,
+    pkgId = outerSt.pkgId,
+    imports = outerSt.imports,
+    isClosure = true,
+    activeCapOpOrder = [],
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = @mutableMap.new (),
+    varTys = @mutableMap.new ()
+  }
+  let _ = emit cSt MSafepoint
+  let sigCap = allocLocal cSt
+  let _ = emit cSt (MAssignCopy sigCap (PCapture 0))
+  let modelL = allocLocal cSt
+  let _ = emit cSt (MCallDirect modelL (fnSymbol (@mutableMap.getOr outerSt.imports "__tky_ui" (-1)) "readGet") [sigCap] "")
+  let retL =
+    if nParts >= 2 && @array.get partsArr 0 == modelParam then
+      uiEmitFieldChainMir outerSt.ctx cSt modelL modelTy partsArr 1 nParts
+    else
+      modelL
+  let cid = @ref.inc outerSt.ctx.nextClosureId
+  let csym = "tky_uicmp_" ++ @int.toString cid
+  let _ = @mutableArray.push outerSt.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = 1,
+    paramCount = 0,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @mutableArray.toList cSt.stmts,
+    retLocal = retL
+  })
+  let closL = allocLocal outerSt
+  let _ = emit outerSt (MMakeClosure closL csym [sigLocal])
+  let compL = allocLocal outerSt
+  let _ = emit outerSt (MCallDirect compL (fnSymbol (@mutableMap.getOr outerSt.imports "__tky_ui" (-1)) "createComputed") [scopeLocal, closL] "")
+  compL
+
+fn uiEmitAllPathComputeds :
+  FnState -> Int -> Int -> String -> @typ.Ty -> Array String -> Int -> Int ->
+  MutableMap String String -> MutableMap String Int -> Unit
+fn uiEmitAllPathComputeds st scopeLocal sigLocal modelParam modelTy paths i n compVarNames pathLocals =
+  if i >= n then ()
+  else
+    let pathKey = @array.get paths i
+    let compLocal = uiEmitPathComputed st scopeLocal sigLocal modelParam modelTy pathKey
+    let varName = "__tky_ui_cp_" ++ @int.toString i
+    let _ = @mutableMap.set st.vars varName (PLocal compLocal)
+    let _ = @mutableMap.set compVarNames pathKey varName
+    let _ = @mutableMap.set pathLocals pathKey compLocal
+    uiEmitAllPathComputeds st scopeLocal sigLocal modelParam modelTy paths (i + 1) n compVarNames pathLocals
+
+-- ---- AST Rewriting for Tracked Paths & Lexical Shadowing ----
+
+fn uiUnwrapChain : @syn.Expr -> MutableArray String -> (Bool, String, List String)
+fn uiUnwrapChain e revSegs =
+  match e with
+    | @syn.EField target f _ ->
+      let _ = @mutableArray.push revSegs f
+      uiUnwrapChain target revSegs
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 then
+        let fwd = @mutableArray.new ()
+        let _ = uiRevCopy revSegs (@mutableArray.len revSegs - 1) fwd
+        (true, q.name, @mutableArray.toList fwd)
+      else
+        (false, "", [])
+    | _ -> (false, "", [])
+
+fn uiRevCopy : MutableArray String -> Int -> MutableArray String -> Unit
+fn uiRevCopy src i dst =
+  if i < 0 then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    uiRevCopy src (i - 1) dst
+
+fn uiJoinDot : String -> List String -> String
+fn uiJoinDot base segs =
+  let b = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr b base
+  let _ = uiAppendDots segs 0 (@list.len segs) b
+  @mutableBuffer.toString b
+
+fn uiAppendDots : List String -> Int -> Int -> MutableBuffer -> Unit
+fn uiAppendDots segs i n b =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte b 46
+    let _ = @mutableBuffer.pushStr b (@list.get segs i)
+    uiAppendDots segs (i + 1) n b
+
+fn uiShadowPat : @syn.Pattern -> MutableMap String Int -> MutableMap String Int
+fn uiShadowPat pat shadowed =
+  match pat with
+    | @syn.PatVar name _ ->
+      if name == "_" then shadowed
+      else
+        let next = uiCloneIntMap shadowed
+        let _ = @mutableMap.set next name 1
+        next
+    | @syn.PatTuple elems _ -> uiShadowPatList elems 0 (@list.len elems) shadowed
+    | @syn.PatCtor _ args _ -> uiShadowPatList args 0 (@list.len args) shadowed
+    | @syn.PatRecord _ fps _ -> uiShadowFieldPats fps 0 (@list.len fps) shadowed
+    | _ -> shadowed
+
+fn uiShadowPatList : List @syn.Pattern -> Int -> Int -> MutableMap String Int -> MutableMap String Int
+fn uiShadowPatList ps i n shadowed =
+  if i >= n then shadowed
+  else uiShadowPatList ps (i + 1) n (uiShadowPat (@list.get ps i) shadowed)
+
+fn uiShadowFieldPats : List @syn.FieldPat -> Int -> Int -> MutableMap String Int -> MutableMap String Int
+fn uiShadowFieldPats fps i n shadowed =
+  if i >= n then shadowed
+  else
+    let fp = @list.get fps i
+    let next =
+      if fp.hasSub then uiShadowPat fp.sub shadowed
+      else if fp.name == "_" then shadowed
+      else
+        let c = uiCloneIntMap shadowed
+        let _ = @mutableMap.set c fp.name 1
+        c
+    uiShadowFieldPats fps (i + 1) n next
+
+fn uiShadowNames : List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int
+fn uiShadowNames names i n shadowed =
+  if i >= n then shadowed
+  else
+    let name = @list.get names i
+    let next =
+      if name == "_" then shadowed
+      else
+        let c = uiCloneIntMap shadowed
+        let _ = @mutableMap.set c name 1
+        c
+    uiShadowNames names (i + 1) n next
+
+fn uiRewriteExpr : @syn.Expr -> String -> MutableMap String String -> MutableMap String Int -> @syn.Expr
+fn uiRewriteExpr e modelParam compVars shadowed =
+  match e with
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 && not (@mutableMap.has shadowed q.name) && @mutableMap.has compVars q.name then
+        let cv = @mutableMap.getOr compVars q.name ""
+        uiCall "__tky_ui" "computedGet" [uiVar "" cv]
+      else
+        e
+    | @syn.EField target f sp ->
+      let rev = @mutableArray.new ()
+      let (ok, base, segs) = uiUnwrapChain e rev
+      if ok && not (@mutableMap.has shadowed base) then
+        let pathKey = uiJoinDot base segs
+        if @mutableMap.has compVars pathKey then
+          let cv = @mutableMap.getOr compVars pathKey ""
+          uiCall "__tky_ui" "computedGet" [uiVar "" cv]
+        else
+          @syn.EField (uiRewriteExpr target modelParam compVars shadowed) f sp
+      else
+        @syn.EField (uiRewriteExpr target modelParam compVars shadowed) f sp
+    | @syn.ETuple elems sp ->
+      @syn.ETuple (uiRewriteExprList elems 0 (@list.len elems) modelParam compVars shadowed (@mutableArray.new ())) sp
+    | @syn.EList elems sp ->
+      @syn.EList (uiRewriteExprList elems 0 (@list.len elems) modelParam compVars shadowed (@mutableArray.new ())) sp
+    | @syn.ERecordLit q fields sp ->
+      @syn.ERecordLit q (uiRewriteFields fields 0 (@list.len fields) modelParam compVars shadowed (@mutableArray.new ())) sp
+    | @syn.EApp callee args sp ->
+      @syn.EApp
+        (uiRewriteExpr callee modelParam compVars shadowed)
+        (uiRewriteExprList args 0 (@list.len args) modelParam compVars shadowed (@mutableArray.new ()))
+        sp
+    | @syn.EUnary op inner sp ->
+      @syn.EUnary op (uiRewriteExpr inner modelParam compVars shadowed) sp
+    | @syn.EBinary op lhs rhs sp ->
+      @syn.EBinary op (uiRewriteExpr lhs modelParam compVars shadowed) (uiRewriteExpr rhs modelParam compVars shadowed) sp
+    | @syn.EIf c t f sp ->
+      @syn.EIf
+        (uiRewriteExpr c modelParam compVars shadowed)
+        (uiRewriteExpr t modelParam compVars shadowed)
+        (uiRewriteExpr f modelParam compVars shadowed)
+        sp
+    | @syn.EMatch scrut arms sp ->
+      @syn.EMatch
+        (uiRewriteExpr scrut modelParam compVars shadowed)
+        (uiRewriteMatchArms arms 0 (@list.len arms) modelParam compVars shadowed (@mutableArray.new ()))
+        sp
+    | @syn.EBlock stmts sp ->
+      @syn.EBlock (uiRewriteStmts stmts 0 (@list.len stmts) modelParam compVars shadowed (@mutableArray.new ())) sp
+    | @syn.ELam params body sp ->
+      let nextShad = uiShadowNames params 0 (@list.len params) shadowed
+      @syn.ELam params (uiRewriteExpr body modelParam compVars nextShad) sp
+    | @syn.ERaise inner sp ->
+      @syn.ERaise (uiRewriteExpr inner modelParam compVars shadowed) sp
+    | @syn.ECatch inner arms sp ->
+      @syn.ECatch
+        (uiRewriteExpr inner modelParam compVars shadowed)
+        (uiRewriteMatchArms arms 0 (@list.len arms) modelParam compVars shadowed (@mutableArray.new ()))
+        sp
+    | _ -> e
+
+fn uiRewriteExprList : List @syn.Expr -> Int -> Int -> String -> MutableMap String String -> MutableMap String Int -> MutableArray @syn.Expr -> List @syn.Expr
+fn uiRewriteExprList xs i n modelParam compVars shadowed out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (uiRewriteExpr (@list.get xs i) modelParam compVars shadowed)
+    uiRewriteExprList xs (i + 1) n modelParam compVars shadowed out
+
+fn uiRewriteFields : List @syn.FieldInit -> Int -> Int -> String -> MutableMap String String -> MutableMap String Int -> MutableArray @syn.FieldInit -> List @syn.FieldInit
+fn uiRewriteFields fs i n modelParam compVars shadowed out =
+  if i >= n then @mutableArray.toList out
+  else
+    let f = @list.get fs i
+    let _ = @mutableArray.push out (@syn.FieldInit { name = f.name, value = uiRewriteExpr f.value modelParam compVars shadowed })
+    uiRewriteFields fs (i + 1) n modelParam compVars shadowed out
+
+fn uiRewriteMatchArms : List @syn.MatchArm -> Int -> Int -> String -> MutableMap String String -> MutableMap String Int -> MutableArray @syn.MatchArm -> List @syn.MatchArm
+fn uiRewriteMatchArms arms i n modelParam compVars shadowed out =
+  if i >= n then @mutableArray.toList out
+  else
+    let arm = @list.get arms i
+    let nextShad = uiShadowPat arm.pat shadowed
+    let _ = @mutableArray.push out (@syn.MatchArm { pat = arm.pat, body = uiRewriteExpr arm.body modelParam compVars nextShad, span = arm.span })
+    uiRewriteMatchArms arms (i + 1) n modelParam compVars shadowed out
+
+fn uiRewriteStmts : List @syn.Stmt -> Int -> Int -> String -> MutableMap String String -> MutableMap String Int -> MutableArray @syn.Stmt -> List @syn.Stmt
+fn uiRewriteStmts stmts i n modelParam compVars shadowed out =
+  if i >= n then @mutableArray.toList out
+  else
+    match @list.get stmts i with
+      | @syn.StmtLet pat rhs ->
+        let rhs2 = uiRewriteExpr rhs modelParam compVars shadowed
+        let _ = @mutableArray.push out (@syn.StmtLet pat rhs2)
+        uiRewriteStmts stmts (i + 1) n modelParam compVars (uiShadowPat pat shadowed) out
+      | @syn.StmtExpr e ->
+        let _ = @mutableArray.push out (@syn.StmtExpr (uiRewriteExpr e modelParam compVars shadowed))
+        uiRewriteStmts stmts (i + 1) n modelParam compVars shadowed out
+
+-- ---- Wrap slot expressions with lexical letEnv + optional match-arm pattern guard ----
+
+fn uiPatHasBinds : @syn.Pattern -> Bool
+fn uiPatHasBinds pat =
+  match pat with
+    | @syn.PatVar name _ -> name != "_"
+    | @syn.PatTuple elems _ -> uiPatListHasBinds elems 0 (@list.len elems)
+    | @syn.PatCtor _ args _ -> uiPatListHasBinds args 0 (@list.len args)
+    | @syn.PatRecord _ fps _ -> uiFieldPatsHaveBinds fps 0 (@list.len fps)
+    | _ -> false
+
+fn uiPatListHasBinds : List @syn.Pattern -> Int -> Int -> Bool
+fn uiPatListHasBinds ps i n =
+  if i >= n then false
+  else if uiPatHasBinds (@list.get ps i) then true
+  else uiPatListHasBinds ps (i + 1) n
+
+fn uiFieldPatsHaveBinds : List @syn.FieldPat -> Int -> Int -> Bool
+fn uiFieldPatsHaveBinds fps i n =
+  if i >= n then false
+  else
+    let fp = @list.get fps i
+    if fp.hasSub then
+      if uiPatHasBinds fp.sub then true else uiFieldPatsHaveBinds fps (i + 1) n
+    else if fp.name != "_" then true
+    else uiFieldPatsHaveBinds fps (i + 1) n
+
+fn uiExprFreeContains : @syn.Expr -> String -> Bool
+fn uiExprFreeContains e target =
+  match e with
+    | @syn.EVar q -> @str.len q.alias == 0 && q.name == target
+    | @syn.EField t _ _ -> uiExprFreeContains t target
+    | @syn.ETuple xs _ -> uiExprListContains xs 0 (@list.len xs) target
+    | @syn.EList xs _ -> uiExprListContains xs 0 (@list.len xs) target
+    | @syn.ERecordLit _ fs _ -> uiFieldsContain fs 0 (@list.len fs) target
+    | @syn.EApp c xs _ -> uiExprFreeContains c target || uiExprListContains xs 0 (@list.len xs) target
+    | @syn.EUnary _ inner _ -> uiExprFreeContains inner target
+    | @syn.EBinary _ l r _ -> uiExprFreeContains l target || uiExprFreeContains r target
+    | @syn.EIf c t f _ -> uiExprFreeContains c target || uiExprFreeContains t target || uiExprFreeContains f target
+    | @syn.EMatch s arms _ -> uiExprFreeContains s target || uiArmsContain arms 0 (@list.len arms) target
+    | @syn.EBlock stmts _ -> uiStmtsContain stmts 0 (@list.len stmts) target
+    | @syn.ELam ps body _ ->
+      if uiStrListHas ps 0 (@list.len ps) target then false
+      else uiExprFreeContains body target
+    | @syn.ERaise inner _ -> uiExprFreeContains inner target
+    | @syn.ECatch inner arms _ -> uiExprFreeContains inner target || uiArmsContain arms 0 (@list.len arms) target
+    | _ -> false
+
+fn uiStrListHas : List String -> Int -> Int -> String -> Bool
+fn uiStrListHas xs i n t =
+  if i >= n then false
+  else if @list.get xs i == t then true
+  else uiStrListHas xs (i + 1) n t
+
+fn uiExprListContains : List @syn.Expr -> Int -> Int -> String -> Bool
+fn uiExprListContains xs i n t =
+  if i >= n then false
+  else if uiExprFreeContains (@list.get xs i) t then true
+  else uiExprListContains xs (i + 1) n t
+
+fn uiFieldsContain : List @syn.FieldInit -> Int -> Int -> String -> Bool
+fn uiFieldsContain fs i n t =
+  if i >= n then false
+  else if uiExprFreeContains (@list.get fs i).value t then true
+  else uiFieldsContain fs (i + 1) n t
+
+fn uiArmsContain : List @syn.MatchArm -> Int -> Int -> String -> Bool
+fn uiArmsContain arms i n t =
+  if i >= n then false
+  else if uiExprFreeContains (@list.get arms i).body t then true
+  else uiArmsContain arms (i + 1) n t
+
+fn uiStmtsContain : List @syn.Stmt -> Int -> Int -> String -> Bool
+fn uiStmtsContain stmts i n t =
+  if i >= n then false
+  else
+    match @list.get stmts i with
+      | @syn.StmtLet _ rhs ->
+        if uiExprFreeContains rhs t then true else uiStmtsContain stmts (i + 1) n t
+      | @syn.StmtExpr e ->
+        if uiExprFreeContains e t then true else uiStmtsContain stmts (i + 1) n t
+
+fn uiWrapLetEnv : List (@syn.Pattern, @syn.Expr) -> String -> MutableMap String String -> @syn.Expr -> Bool -> @syn.Expr
+fn uiWrapLetEnv letEnv modelParam compVars expr useModelRead =
+  let n = @list.len letEnv
+  if n == 0 then
+    uiRewriteExpr expr modelParam compVars (@mutableMap.new ())
+  else
+    let stmtsVec = @mutableArray.new ()
+    let _ =
+      if useModelRead && uiLetEnvNeedsModel letEnv 0 n modelParam then
+        @mutableArray.push stmtsVec (@syn.StmtLet (@syn.PatVar modelParam (uiDummySpan ())) (uiCall "__tky_ui" "readGet" [uiVar "" "__tky_ui_sig"]))
+      else ()
+    let shadowed = @mutableMap.new ()
+    let finalShad = uiPushLetEnvStmts letEnv 0 n modelParam compVars shadowed stmtsVec
+    let _ = @mutableArray.push stmtsVec (@syn.StmtExpr (uiRewriteExpr expr modelParam compVars finalShad))
+    @syn.EBlock (@mutableArray.toList stmtsVec) (uiDummySpan ())
+
+fn uiLetEnvNeedsModel : List (@syn.Pattern, @syn.Expr) -> Int -> Int -> String -> Bool
+fn uiLetEnvNeedsModel env i n modelParam =
+  if i >= n then false
+  else
+    let (pat, rhs) = @list.get env i
+    if uiExprFreeContains rhs modelParam then true
+    else
+      let shad = uiShadowPat pat (@mutableMap.new ())
+      if @mutableMap.has shad modelParam then false
+      else uiLetEnvNeedsModel env (i + 1) n modelParam
+
+fn uiPushLetEnvStmts : List (@syn.Pattern, @syn.Expr) -> Int -> Int -> String -> MutableMap String String -> MutableMap String Int -> MutableArray @syn.Stmt -> MutableMap String Int
+fn uiPushLetEnvStmts env i n modelParam compVars shadowed out =
+  if i >= n then shadowed
+  else
+    let (pat, rhs) = @list.get env i
+    let rhs2 = uiRewriteExpr rhs modelParam compVars shadowed
+    let _ = @mutableArray.push out (@syn.StmtLet pat rhs2)
+    uiPushLetEnvStmts env (i + 1) n modelParam compVars (uiShadowPat pat shadowed) out
+
+fn uiWrapStaticLetEnv : List (@syn.Pattern, @syn.Expr) -> String -> @syn.Expr -> @syn.Expr
+fn uiWrapStaticLetEnv letEnv modelParam expr =
+  let n = @list.len letEnv
+  if n == 0 then expr
+  else
+    let stmtsVec = @mutableArray.new ()
+    let _ =
+      if uiLetEnvNeedsModel letEnv 0 n modelParam then
+        @mutableArray.push stmtsVec (@syn.StmtLet (@syn.PatVar modelParam (uiDummySpan ())) (uiCall "__tky_ui" "readPeek" [uiVar "" "__tky_ui_sig"]))
+      else ()
+    let _ = uiPushRawLetEnvStmts letEnv 0 n stmtsVec
+    let _ = @mutableArray.push stmtsVec (@syn.StmtExpr expr)
+    @syn.EBlock (@mutableArray.toList stmtsVec) (uiDummySpan ())
+
+fn uiPushRawLetEnvStmts : List (@syn.Pattern, @syn.Expr) -> Int -> Int -> MutableArray @syn.Stmt -> Unit
+fn uiPushRawLetEnvStmts env i n out =
+  if i >= n then ()
+  else
+    let (pat, rhs) = @list.get env i
+    let _ = @mutableArray.push out (@syn.StmtLet pat rhs)
+    uiPushRawLetEnvStmts env (i + 1) n out
+
+-- ---- Active match-guard stack for branch-isolated pattern bindings ----
+
+record MatchGuard {
+  scrutVar : String,
+  pat : @syn.Pattern
+}
+
+fn uiApplyMatchGuards : List MatchGuard -> Int -> @syn.Expr -> @syn.Expr -> @syn.Expr
+fn uiApplyMatchGuards guards idx bodyExpr fallbackExpr =
+  if idx < 0 then bodyExpr
+  else
+    let g = @list.get guards idx
+    let wrapped =
+      @syn.EMatch
+        (uiCall "__tky_ui" "computedGet" [uiVar "" g.scrutVar])
+        [
+          @syn.MatchArm { pat = g.pat, body = bodyExpr, span = uiDummySpan () },
+          @syn.MatchArm { pat = @syn.PatWild (uiDummySpan ()), body = fallbackExpr, span = uiDummySpan () }
+        ]
+        (uiDummySpan ())
+    uiApplyMatchGuards guards (idx - 1) wrapped fallbackExpr
+
+fn uiSlotBaseExpr :
+  List (@syn.Pattern, @syn.Expr) -> String -> MutableMap String String ->
+  List MatchGuard -> @syn.Expr -> @syn.Expr -> @syn.Expr
+fn uiSlotBaseExpr letEnv modelParam compVars guards expr fallbackExpr =
+  let inner = uiWrapLetEnv letEnv modelParam compVars expr true
+  uiApplyMatchGuards guards (@list.len guards - 1) inner fallbackExpr
+
+-- ---- Static Skeleton AST Builder ----
+
+fn uiCtorNameForTag : String -> String
+fn uiCtorNameForTag tag =
+  if tag == "column" || tag == "vbox" || tag == "col" then "uiColumn"
+  else if tag == "row" || tag == "hbox" then "uiRow"
+  else if tag == "stack" then "uiStack"
+  else if tag == "card" || tag == "panel" then "uiCard"
+  else if tag == "button" then "uiButton"
+  else if tag == "input" then "uiTextInput"
+  else if tag == "list" then "uiList"
+  else if tag == "scroll" then "uiScroll"
+  else if tag == "section" then "uiSection"
+  else if tag == "header" then "uiHeader"
+  else if tag == "footer" then "uiFooter"
+  else "uiBox"
+
+fn uiApplyStaticProps : Array @ui_plan.LoweredStaticProp -> Int -> Int -> @syn.Expr -> @syn.Expr
+fn uiApplyStaticProps props i n nodeExpr =
+  if i >= n then nodeExpr
+  else
+    let p = @array.get props i
+    let next =
+      if p.isEvent then
+        uiCall "__tky_ui" "nodeWithOnClick" [p.valueExpr, nodeExpr]
+      else if p.isStyle then
+        uiCall "__tky_ui" "nodeWithStyle" [p.valueExpr, nodeExpr]
+      else if p.isTestId then
+        uiCall "__tky_ui" "nodeWithTestId" [p.valueExpr, nodeExpr]
+      else
+        uiCall "__tky_ui" "nodeWithProp" [uiStr p.name, p.valueExpr, nodeExpr]
+    uiApplyStaticProps props (i + 1) n next
+
+fn uiBuildSkeletonExpr : @ui_plan.LoweredNode -> String -> @syn.Expr
+fn uiBuildSkeletonExpr node modelParam =
+  let base =
+    match node.kind with
+      | @ui_plan.LNodeStaticText txtExpr ->
+        uiCall "__tky_ui" "uiText" [uiWrapStaticLetEnv node.letEnv modelParam txtExpr]
+      | @ui_plan.LNodeAnchor _ ->
+        uiCall "__tky_ui" "uiBox" [uiEmptyArrayExpr ()]
+      | @ui_plan.LNodeElement tag ->
+        let ctor = uiCtorNameForTag tag
+        if ctor == "uiButton" || ctor == "uiTextInput" then
+          uiCall "__tky_ui" ctor [uiStr ""]
+        else
+          let kidsVec = @mutableArray.new ()
+          let _ = uiBuildChildrenExprs node.children 0 (@array.len node.children) modelParam kidsVec
+          let arrArg = uiCall "array" "fromList" [@syn.EList (@mutableArray.toList kidsVec) (uiDummySpan ())]
+          uiCall "__tky_ui" ctor [arrArg]
+  uiApplyStaticProps node.staticProps 0 (@array.len node.staticProps) base
+
+fn uiBuildChildrenExprs : Array @ui_plan.LoweredNode -> Int -> Int -> String -> MutableArray @syn.Expr -> Unit
+fn uiBuildChildrenExprs children i n modelParam out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (uiBuildSkeletonExpr (@array.get children i) modelParam)
+    uiBuildChildrenExprs children (i + 1) n modelParam out
+
+-- ---- Recursive Sub-Plan Expression Builder ----
+
+fn uiBuildTagArms : Array @ui_plan.LoweredBranch -> Int -> Int -> MutableArray @syn.MatchArm -> List @syn.MatchArm
+fn uiBuildTagArms branches i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let br = @array.get branches i
+    let _ = @mutableArray.push out (@syn.MatchArm { pat = br.pat, body = uiInt i, span = uiDummySpan () })
+    uiBuildTagArms branches (i + 1) n out
+
+fn uiBuildBranchDispatchArms :
+  Array @ui_plan.LoweredBranch -> Int -> Int -> String -> String ->
+  MutableMap String String -> List MatchGuard -> Ref -> MutableArray @syn.MatchArm -> List @syn.MatchArm
+fn uiBuildBranchDispatchArms branches i n scrutVar modelParam compVars guards nextId out =
+  if i >= n then @mutableArray.toList out
+  else
+    let br = @array.get branches i
+    let nextGuards =
+      if br.hasPat && uiPatHasBinds br.pat then
+        let arr = @mutableArray.fromList guards
+        let _ = @mutableArray.push arr (MatchGuard { scrutVar = scrutVar, pat = br.pat })
+        @mutableArray.toList arr
+      else
+        guards
+    let branchPlanExpr = uiBuildPlanExpr br.plan modelParam (uiCloneStrMap compVars) nextGuards nextId
+    let pat = if i == n - 1 then @syn.PatWild (uiDummySpan ()) else @syn.PatInt i (uiDummySpan ())
+    let _ = @mutableArray.push out (@syn.MatchArm { pat = pat, body = branchPlanExpr, span = uiDummySpan () })
+    uiBuildBranchDispatchArms branches (i + 1) n scrutVar modelParam compVars guards nextId out
+
+fn uiEmitSlotStmts :
+  Array @ui_plan.LoweredSlot -> Int -> Int -> String -> MutableMap String String ->
+  List MatchGuard -> Ref -> String -> MutableArray @syn.Stmt -> Unit
+fn uiEmitSlotStmts slots i n modelParam compVars guards nextId bindArrVar out =
+  if i >= n then ()
+  else
+    let slot = @array.get slots i
+    let pathExpr = uiIntArrayExpr slot.treePath
+    let _ =
+      match slot.kind with
+        | @ui_plan.LSlotText expr ->
+          let bodyExpr = uiSlotBaseExpr slot.letEnv modelParam compVars guards expr (uiStr "")
+          let getter = @syn.ELam ["_"] bodyExpr (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindText" [pathExpr, getter]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+        | @ui_plan.LSlotProp propName expr ->
+          let bodyExpr = uiSlotBaseExpr slot.letEnv modelParam compVars guards expr (uiStr "")
+          let getter = @syn.ELam ["_"] bodyExpr (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindProp" [pathExpr, uiStr propName, getter]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+        | @ui_plan.LSlotStyle styleName expr ->
+          let bodyExpr = uiSlotBaseExpr slot.letEnv modelParam compVars guards expr (uiStr "")
+          let getter = @syn.ELam ["_"] bodyExpr (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindStyle" [pathExpr, uiStr styleName, getter]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+        | @ui_plan.LSlotSignalDirect expr ->
+          let bodyExpr = uiSlotBaseExpr slot.letEnv modelParam compVars guards expr (uiStr "")
+          let getter = @syn.ELam ["_"] bodyExpr (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindText" [pathExpr, getter]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+        | @ui_plan.LSlotShow condExpr thenPlan elsePlan ->
+          let sid = @ref.inc nextId
+          let condCompVar = "__tky_ui_cond_" ++ @int.toString sid
+          let condBody = uiSlotBaseExpr slot.letEnv modelParam compVars guards condExpr (uiBool false)
+          let condDef = uiCall "__tky_ui" "createComputed" [uiVar "" "__tky_ui_scope", @syn.ELam ["_"] condBody (uiDummySpan ())]
+          let _ = @mutableArray.push out (@syn.StmtLet (@syn.PatVar condCompVar (uiDummySpan ())) condDef)
+          let condFn = @syn.ELam ["_"] (uiCall "__tky_ui" "computedGet" [uiVar "" condCompVar]) (uiDummySpan ())
+          let thenFn = @syn.ELam ["_"] (uiBuildPlanExpr thenPlan modelParam (uiCloneStrMap compVars) guards nextId) (uiDummySpan ())
+          let elseFn = @syn.ELam ["_"] (uiBuildPlanExpr elsePlan modelParam (uiCloneStrMap compVars) guards nextId) (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindShow" [pathExpr, condFn, thenFn, elseFn]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+        | @ui_plan.LSlotMatch scrutExpr branches ->
+          let sid = @ref.inc nextId
+          let scrutCompVar = "__tky_ui_scrut_" ++ @int.toString sid
+          let tagCompVar = "__tky_ui_tag_" ++ @int.toString sid
+          let scrutBody = uiWrapLetEnv slot.letEnv modelParam compVars scrutExpr true
+          let scrutDef = uiCall "__tky_ui" "createComputed" [uiVar "" "__tky_ui_scope", @syn.ELam ["_"] scrutBody (uiDummySpan ())]
+          let _ = @mutableArray.push out (@syn.StmtLet (@syn.PatVar scrutCompVar (uiDummySpan ())) scrutDef)
+          let tagArms = uiBuildTagArms branches 0 (@array.len branches) (@mutableArray.new ())
+          let tagMatch = @syn.EMatch (uiCall "__tky_ui" "computedGet" [uiVar "" scrutCompVar]) tagArms (uiDummySpan ())
+          let tagDef = uiCall "__tky_ui" "createComputed" [uiVar "" "__tky_ui_scope", @syn.ELam ["_"] tagMatch (uiDummySpan ())]
+          let _ = @mutableArray.push out (@syn.StmtLet (@syn.PatVar tagCompVar (uiDummySpan ())) tagDef)
+          let tagFn = @syn.ELam ["_"] (uiCall "__tky_ui" "computedGet" [uiVar "" tagCompVar]) (uiDummySpan ())
+          let dispatchArms = uiBuildBranchDispatchArms branches 0 (@array.len branches) scrutCompVar modelParam compVars guards nextId (@mutableArray.new ())
+          let branchFn = @syn.ELam ["__tky_ui_arm"] (@syn.EMatch (uiVar "" "__tky_ui_arm") dispatchArms (uiDummySpan ())) (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindMatch" [pathExpr, tagFn, branchFn]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+        | @ui_plan.LSlotKeyedEach itemsExpr keyFnExpr itemFnExpr ->
+          let sid = @ref.inc nextId
+          let kmVar = "__tky_ui_km_" ++ @int.toString sid
+          let _ = @mutableArray.push out (@syn.StmtLet (@syn.PatVar kmVar (uiDummySpan ())) (uiCall "mutableMap" "new" [uiUnit ()]))
+          let cleanupLam = @syn.ELam ["_"] (uiCall "mutableMap" "clear" [uiVar "" kmVar]) (uiDummySpan ())
+          let _ = @mutableArray.push out (@syn.StmtExpr (uiCall "__tky_ui" "onCleanup" [uiVar "" "__tky_ui_scope", cleanupLam]))
+          let itemsBody = uiSlotBaseExpr slot.letEnv modelParam compVars guards itemsExpr (uiEmptyArrayExpr ())
+          let keyFnRewritten = uiRewriteExpr keyFnExpr modelParam compVars (@mutableMap.new ())
+          let mapFn =
+            @syn.ELam ["__tky_ui_it"]
+              (@syn.EBlock [
+                @syn.StmtLet (@syn.PatVar "__tky_ui_k" (uiDummySpan ())) (@syn.EApp keyFnRewritten [uiVar "" "__tky_ui_it"] (uiDummySpan ())),
+                @syn.StmtExpr (uiCall "mutableMap" "set" [uiVar "" kmVar, uiVar "" "__tky_ui_k", uiVar "" "__tky_ui_it"]),
+                @syn.StmtExpr (uiCall "__tky_ui" "keyedItem" [uiVar "" "__tky_ui_k", uiStr "", uiStr ""])
+              ] (uiDummySpan ()))
+              (uiDummySpan ())
+          let itemsGetter =
+            @syn.ELam ["_"]
+              (uiCall "array" "map" [mapFn, itemsBody])
+              (uiDummySpan ())
+          let itemFnRewritten = uiRewriteExpr itemFnExpr modelParam compVars (@mutableMap.new ())
+          let itemPlanFn =
+            @syn.ELam ["__tky_ui_ki"]
+              (@syn.EMatch
+                (uiCall "mutableMap" "getOpt" [uiVar "" kmVar, @syn.EField (uiVar "" "__tky_ui_ki") "kiKey" (uiDummySpan ())])
+                [
+                  @syn.MatchArm {
+                    pat = @syn.PatCtor (uiQName "" "Some") [@syn.PatVar "__tky_ui_val" (uiDummySpan ())] (uiDummySpan ()),
+                    body = uiCall "__tky_ui" "staticTemplate" [@syn.EApp itemFnRewritten [uiVar "" "__tky_ui_val"] (uiDummySpan ())],
+                    span = uiDummySpan ()
+                  },
+                  @syn.MatchArm {
+                    pat = @syn.PatCtor (uiQName "" "None") [] (uiDummySpan ()),
+                    body = uiCall "__tky_ui" "staticTemplate" [uiCall "__tky_ui" "uiBox" [uiEmptyArrayExpr ()]],
+                    span = uiDummySpan ()
+                  }
+                ]
+                (uiDummySpan ()))
+              (uiDummySpan ())
+          let binding = uiCall "__tky_ui" "BindKeyedEach" [pathExpr, itemsGetter, itemPlanFn]
+          @mutableArray.push out (@syn.StmtExpr (uiCall "mutableArray" "push" [uiVar "" bindArrVar, binding]))
+    uiEmitSlotStmts slots (i + 1) n modelParam compVars guards nextId bindArrVar out
+
+fn uiBuildPlanExpr :
+  @ui_plan.LoweredViewPlan -> String -> MutableMap String String ->
+  List MatchGuard -> Ref -> @syn.Expr
+fn uiBuildPlanExpr plan modelParam compVars guards nextId =
+  let sid = @ref.inc nextId
+  let rootVar = "__tky_ui_root_" ++ @int.toString sid
+  let bindArrVar = "__tky_ui_binds_" ++ @int.toString sid
+  let rootExpr = uiBuildSkeletonExpr plan.root modelParam
+  if @array.len plan.slots == 0 then
+    uiCall "__tky_ui" "staticTemplate" [rootExpr]
+  else
+    let stmtsVec = @mutableArray.new ()
+    let _ = @mutableArray.push stmtsVec (@syn.StmtLet (@syn.PatVar rootVar (uiDummySpan ())) rootExpr)
+    let _ = @mutableArray.push stmtsVec (@syn.StmtLet (@syn.PatVar bindArrVar (uiDummySpan ())) (uiCall "mutableArray" "new" [uiUnit ()]))
+    let _ = uiEmitSlotStmts plan.slots 0 (@array.len plan.slots) modelParam compVars guards nextId bindArrVar stmtsVec
+    let _ = @mutableArray.push stmtsVec (@syn.StmtExpr (uiCall "__tky_ui" "templateWithBindings" [uiVar "" rootVar, uiCall "mutableArray" "toArray" [uiVar "" bindArrVar]]))
+    @syn.EBlock (@mutableArray.toList stmtsVec) (uiDummySpan ())
+
+fn uiLowerOneView : LowerCtx -> @typ.CheckedPkg -> @typ.UiViewInfo -> MutableArray MirFn -> Unit ! [IoError]
+fn uiLowerOneView ctx pkg uv out =
+  let lp = @ui_plan.buildLoweredViewPlan uv.fnName uv.modelParam uv.body
+  let imports = uiCloneIntMap pkg.imports
+  let _ = @mutableMap.set imports "__tky_ui" uv.uiPkgId
+  let vars = @mutableMap.new ()
+  let _ = @mutableMap.set vars "__tky_ui_scope" (PParam 0)
+  let _ = @mutableMap.set vars "__tky_ui_sig" (PParam 1)
+  let st = FnState {
+    ctx = ctx,
+    pkgId = pkg.pkgId,
+    imports = imports,
+    isClosure = false,
+    activeCapOpOrder = [],
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = vars,
+    varTys = @mutableMap.new ()
+  }
+  let _ = emit st MSafepoint
+  let scopeL = allocLocal st
+  let _ = emit st (MAssignCopy scopeL (PParam 0))
+  let sigL = allocLocal st
+  let _ = emit st (MAssignCopy sigL (PParam 1))
+  let compVarNames = @mutableMap.new ()
+  let pathLocals = @mutableMap.new ()
+  let _ = uiEmitAllPathComputeds st scopeL sigL uv.modelParam uv.modelTy lp.trackedPaths 0 (@array.len lp.trackedPaths) compVarNames pathLocals
+  let nextId = @ref.new 0
+  let planExpr = uiBuildPlanExpr lp uv.modelParam compVarNames [] nextId
+  let retL = lowerExpr st planExpr ""
+  @mutableArray.push out (MirFn {
+    symbol = fnSymbol pkg.pkgId uv.planFnName,
+    paramCount = 2,
+    localsCount = @ref.get st.nextLocal,
+    body = @mutableArray.toList st.stmts,
+    retLocal = retL
+  })
+
+fn uiLowerViewsLoop : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn uiLowerViewsLoop ctx pkg names i n out =
+  if i >= n then ()
+  else
+    let uvName = @list.get names i
+    let sp = uiDummySpan ()
+    let dummyUv = @typ.UiViewInfo {
+      fnName = "",
+      planFnName = "",
+      vis = @syn.VisPrivate,
+      modelParam = "",
+      modelTy = @typ.TUnit,
+      body = @syn.EUnit sp,
+      uiPkgId = -1,
+      plan = @ui_plan.analyzeViewExpr "" "" (@syn.EUnit sp),
+      span = sp
+    }
+    let uv = @mutableMap.getOr pkg.uiViews uvName dummyUv
+    let _ = uiLowerOneView ctx pkg uv out
+    uiLowerViewsLoop ctx pkg names (i + 1) n out
+
+fn lowerPkgUiViews : LowerCtx -> @typ.CheckedPkg -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerPkgUiViews ctx pkg out =
+  if @list.len pkg.uiViewNames == 0 then ()
+  else uiLowerViewsLoop ctx pkg pkg.uiViewNames 0 (@list.len pkg.uiViewNames) out
