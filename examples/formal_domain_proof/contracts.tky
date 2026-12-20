@@ -1,0 +1,223 @@
+-- Native Tsukuyomi contracts (`where`, `requires`/`ensures`) and `flow` state machines
+-- mirroring all 5 domain std/ FSL 5 specifications in specs/std_domain/.
+
+-- ---- Refinement Types ----
+
+pub type BoundedConc = Int where self >= 1 and self <= 64
+pub type RateBurst = Int where self >= 1 and self <= 1000
+pub type PermitBound = Int where self >= 1 and self <= 64
+pub type TxDepth = Int where self >= 0 and self <= 8
+pub type LiveVmCount = Int where self >= 0 and self <= 64
+pub type VirtualTotal = Int where self >= 0 and self <= 100000
+
+-- ---- 1. Stream Backpressure & Bounded Concurrency Contracts ----
+
+pub fn streamAcquireSlot : Int -> BoundedConc -> Int
+  requires inFlight >= 0 and inFlight < maxConc
+  ensures \next -> next >= 1 and next <= maxConc
+pub fn streamAcquireSlot inFlight maxConc =
+  inFlight + 1
+
+pub fn streamReleaseSlot : Int -> BoundedConc -> Int
+  requires inFlight >= 1 and inFlight <= maxConc
+  ensures \next -> next >= 0 and next < maxConc
+pub fn streamReleaseSlot inFlight maxConc =
+  inFlight - 1
+
+pub fn streamEmitOrdered : Int -> Int -> Int
+  requires emitted >= 0 and emitted < produced
+  ensures \next -> next == emitted + 1 and next <= produced
+pub fn streamEmitOrdered emitted produced =
+  emitted + 1
+
+pub(all) type StreamFlowState =
+  | SIdle
+  | SPulling
+  | SCancelling
+  | SCompleted
+  | SCancelled
+  | SFailed
+
+pub flow StreamBackpressureFlow over StreamFlowState =
+  init SIdle
+  step request_demand : SIdle -> SPulling
+  step complete_stream : SPulling -> SCompleted
+  step downstream_cancel : SPulling -> SCancelling
+  step cancel_finalize : SCancelling -> SCancelled
+  step upstream_fail : SPulling -> SFailed
+  terminal SCompleted, SCancelled, SFailed
+  invariant "completed_never_cancels" = not (canTransition SCompleted SCancelling)
+  invariant "cancelled_never_completes" = not (canTransition SCancelled SCompleted)
+  invariant "failed_never_completes" = not (canTransition SFailed SCompleted)
+  invariant "idle_never_completes_directly" = not (canTransition SIdle SCompleted)
+
+-- ---- 2. Resilience RateLimiter, Bulkhead & CircuitBreaker Contracts ----
+
+pub fn rateLimiterConsume : Int -> RateBurst -> Int -> Int
+  requires tokens >= 0 and tokens <= burst and cost >= 1 and tokens >= cost
+  ensures \next -> next >= 0 and next < tokens and next <= burst
+pub fn rateLimiterConsume tokens burst cost =
+  tokens - cost
+
+pub fn rateLimiterRefill : Int -> RateBurst -> Int -> Int
+  requires tokens >= 0 and tokens <= burst and add >= 0
+  ensures \next -> next >= tokens and next <= burst
+pub fn rateLimiterRefill tokens burst add =
+  if tokens + add > burst then
+    burst
+  else
+    tokens + add
+
+pub fn safeDecodeAndConsumeRate : Int -> Int -> Int -> Int ! [RefinementError]
+pub fn safeDecodeAndConsumeRate tokens rawBurst cost =
+  let burst = RateBurst.decode rawBurst
+  if cost >= 1 and tokens >= 0 and tokens <= burst and tokens >= cost then
+    rateLimiterConsume tokens burst cost
+  else
+    tokens
+
+pub fn bulkheadAcquire : Int -> PermitBound -> Int
+  requires active >= 0 and active < maxPermits
+  ensures \next -> next >= 1 and next <= maxPermits
+pub fn bulkheadAcquire active maxPermits =
+  active + 1
+
+pub fn bulkheadRelease : Int -> PermitBound -> Int
+  requires active >= 1 and active <= maxPermits
+  ensures \next -> next >= 0 and next < maxPermits
+pub fn bulkheadRelease active maxPermits =
+  active - 1
+
+pub(all) type CbFlowState =
+  | CbClosed
+  | CbOpen
+  | CbHalfOpen
+
+pub flow CircuitBreakerFlow over CbFlowState =
+  init CbClosed
+  step trip_open : CbClosed -> CbOpen
+  step reset_timeout : CbOpen -> CbHalfOpen
+  step probe_succeed : CbHalfOpen -> CbClosed
+  step probe_fail : CbHalfOpen -> CbOpen
+  invariant "open_never_closes_directly" = not (canTransition CbOpen CbClosed)
+
+-- ---- 3. SQL Transaction & Nested Savepoint Depth Contracts ----
+
+pub fn sqlEnterTx : TxDepth -> Int
+  requires depth < 8
+  ensures \next -> next == depth + 1 and next >= 1 and next <= 8
+pub fn sqlEnterTx depth =
+  depth + 1
+
+pub fn sqlExitTx : TxDepth -> Int
+  requires depth >= 1
+  ensures \next -> next == depth - 1 and next >= 0 and next < depth
+pub fn sqlExitTx depth =
+  depth - 1
+
+pub fn sqlOuterCommitDepth : TxDepth -> Int
+  requires depth == 1
+  ensures \next -> next == 0
+pub fn sqlOuterCommitDepth depth =
+  depth - 1
+
+pub(all) type SqlTxFlowState =
+  | TxIdle
+  | TxActive
+  | TxSavepoint
+  | TxUnwindingErr
+  | TxUnwindingCancel
+  | TxCommitted
+  | TxRolledBackErr
+  | TxRolledBackCancel
+
+pub flow SqlTxFlow over SqlTxFlowState =
+  init TxIdle
+  step begin_outer : TxIdle -> TxActive
+  step begin_savepoint : TxActive -> TxSavepoint
+  step release_savepoint : TxSavepoint -> TxActive
+  step commit_outer : TxActive -> TxCommitted
+  step fail_tx : TxActive -> TxUnwindingErr
+  step cancel_tx : TxActive -> TxUnwindingCancel
+  step rollback_err : TxUnwindingErr -> TxRolledBackErr
+  step rollback_cancel : TxUnwindingCancel -> TxRolledBackCancel
+  terminal TxCommitted, TxRolledBackErr, TxRolledBackCancel
+  invariant "err_never_commits" = not (canTransition TxUnwindingErr TxCommitted)
+  invariant "cancel_never_commits" = not (canTransition TxUnwindingCancel TxCommitted)
+  invariant "idle_never_commits_directly" = not (canTransition TxIdle TxCommitted)
+
+-- ---- 4. Caseyard VM Lifecycle & Live-VM Accounting Contracts ----
+
+pub fn caseyardCloneVm : LiveVmCount -> Int
+  requires liveVms < 64
+  ensures \next -> next >= 1 and next <= 64
+pub fn caseyardCloneVm liveVms =
+  liveVms + 1
+
+pub fn caseyardDestroyVm : LiveVmCount -> Int
+  requires liveVms >= 1
+  ensures \next -> next >= 0 and next < liveVms
+pub fn caseyardDestroyVm liveVms =
+  liveVms - 1
+
+pub(all) type VmFlowState =
+  | VmIdle
+  | VmBooted
+  | VmSnapshotted
+  | VmCloned
+  | VmDestroyed
+
+pub flow CaseyardVmFlow over VmFlowState =
+  init VmIdle
+  step boot_vm : VmIdle -> VmBooted
+  step take_snapshot : VmBooted -> VmSnapshotted
+  step clone_vm : VmSnapshotted -> VmCloned
+  step teardown_vm : VmCloned -> VmDestroyed
+  terminal VmDestroyed
+  invariant "no_clone_without_snapshot" = not (canTransition VmBooted VmCloned)
+  invariant "no_idle_to_clone" = not (canTransition VmIdle VmCloned)
+  invariant "destroyed_never_reboots" = not (canTransition VmDestroyed VmBooted)
+
+-- ---- 5. UI Diamond Signal, VirtualList Bounds & Scope Cleanup Contracts ----
+
+pub fn uiDiamondDerived : Int -> Int
+  requires src >= 0 and src <= 1000
+  ensures \next -> next == 3 * src + 1 and next >= 1 and next <= 3001
+pub fn uiDiamondDerived src =
+  let leftA = src + 1
+  let rightB = src + src
+  leftA + rightB
+
+pub fn uiVirtualWindowEnd : Int -> VirtualTotal -> Int -> Int
+  requires start >= 0 and start <= total and window >= 0
+  ensures \next -> next >= start and next <= total
+pub fn uiVirtualWindowEnd start total window =
+  if start + window <= total then
+    start + window
+  else
+    total
+
+pub fn uiScopeTeardownRemaining : Int -> Int
+  requires liveHandles >= 0
+  ensures \next -> next == 0
+pub fn uiScopeTeardownRemaining liveHandles =
+  liveHandles - liveHandles
+
+pub(all) type UiFlowState =
+  | UiSettled
+  | UiFlushLevel1
+  | UiFlushLevel2
+  | UiFlushEffect
+  | UiDisposed
+
+pub flow UiSignalScopeFlow over UiFlowState =
+  init UiSettled
+  step batch_update : UiSettled -> UiFlushLevel1
+  step advance_level2 : UiFlushLevel1 -> UiFlushLevel2
+  step compute_derived : UiFlushLevel2 -> UiFlushEffect
+  step run_effect : UiFlushEffect -> UiSettled
+  step dispose_scope : UiSettled -> UiDisposed
+  terminal UiDisposed
+  invariant "no_effect_from_level1" = not (canTransition UiFlushLevel1 UiFlushEffect)
+  invariant "no_skip_level2" = not (canTransition UiFlushLevel1 UiSettled)
+  invariant "disposed_never_updates" = not (canTransition UiDisposed UiFlushLevel1)

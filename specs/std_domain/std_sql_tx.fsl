@@ -1,0 +1,254 @@
+fsl 5
+// Formal specification of @sql / @sql_sqlite withTransaction and nested SAVEPOINT
+// atomicity, rollback on Err or fiber cancellation, and zero leaked depth.
+//
+// Maps to std/sql/sql.tky, std/sql_sqlite/sqlite_memory.tky, and sqlite_native.tky:
+// - withTransaction / withTransactionResult (@scope.onInterrupt safeRollback)
+// - Nested SQLite SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT
+
+@requirement("REQ-SQL-000", "Transaction commit/rollback atomicity, nested savepoints, zero leaked depth, and zero dirty writes")
+spec StdSqlTx {
+  enum TxPhase {
+    Idle,
+    Active,
+    UnwindingErr,
+    UnwindingCancel,
+    ExitedOk,
+    ExitedErr,
+    ExitedCancelled
+  }
+
+  type Depth = 0..2
+  type DataVal = 0..2
+
+  state {
+    phase: TxPhase,
+    depth: Depth,
+    committed_val: DataVal,
+    working_val: DataVal,
+    snap_outer: DataVal,
+    snap_inner: DataVal,
+    dirty_outer: Bool,
+    dirty_inner: Bool
+  }
+
+  init {
+    phase = Idle
+    depth = 0
+    committed_val = 0
+    working_val = 0
+    snap_outer = 0
+    snap_inner = 0
+    dirty_outer = false
+    dirty_inner = false
+  }
+
+  @requirement("REQ-SQL-001", "begin outer transaction capturing committed snapshot at depth 1")
+  action begin_outer() {
+    requires phase == Idle
+    phase = Active
+    depth = 1
+    snap_outer = committed_val
+    working_val = committed_val
+    snap_inner = 0
+    dirty_outer = false
+    dirty_inner = false
+    ensures phase == Active and depth == 1
+  }
+
+  @requirement("REQ-SQL-002", "write outer transaction mutation without altering committed_val")
+  action write_outer() {
+    requires phase == Active
+    requires depth == 1
+    working_val = 1
+    dirty_outer = true
+    ensures working_val == 1 and dirty_outer
+  }
+
+  @requirement("REQ-SQL-003", "open nested SAVEPOINT capturing outer working state at depth 2")
+  action begin_savepoint() {
+    requires phase == Active
+    requires depth == 1
+    depth = 2
+    snap_inner = working_val
+    dirty_inner = false
+    ensures phase == Active and depth == 2
+  }
+
+  @requirement("REQ-SQL-004", "write nested savepoint mutation without altering snapshots or committed_val")
+  action write_inner() {
+    requires phase == Active
+    requires depth == 2
+    working_val = 2
+    dirty_inner = true
+    ensures working_val == 2 and dirty_inner
+  }
+
+  @requirement("REQ-SQL-005", "RELEASE SAVEPOINT folds nested changes into outer transaction")
+  action release_savepoint_ok() {
+    requires phase == Active
+    requires depth == 2
+    depth = 1
+    dirty_outer = dirty_outer or dirty_inner
+    dirty_inner = false
+    snap_inner = 0
+    ensures phase == Active and depth == 1
+  }
+
+  @requirement("REQ-SQL-006", "ROLLBACK TO SAVEPOINT discards nested writes while preserving outer snapshot")
+  action rollback_savepoint_err() {
+    requires phase == Active
+    requires depth == 2
+    depth = 1
+    working_val = snap_inner
+    dirty_inner = false
+    snap_inner = 0
+    ensures phase == Active and depth == 1 and working_val == old(snap_inner)
+  }
+
+  @requirement("REQ-SQL-007", "COMMIT outer transaction publishes working_val atomically and returns depth to 0")
+  action commit_outer_ok() {
+    requires phase == Active
+    requires depth == 1
+    phase = ExitedOk
+    depth = 0
+    committed_val = working_val
+    snap_outer = 0
+    snap_inner = 0
+    dirty_outer = false
+    dirty_inner = false
+    ensures phase == ExitedOk and depth == 0 and committed_val == working_val
+  }
+
+  @requirement("REQ-SQL-008", "SqlError or Err result initiates guaranteed rollback unwinding")
+  action raise_err() {
+    requires phase == Active
+    requires depth >= 1
+    phase = UnwindingErr
+    ensures phase == UnwindingErr
+  }
+
+  @requirement("REQ-SQL-009", "fiber cancellation triggers @scope.onInterrupt rollback unwinding")
+  action signal_cancel() {
+    requires phase == Active
+    requires depth >= 1
+    phase = UnwindingCancel
+    ensures phase == UnwindingCancel
+  }
+
+  @requirement("REQ-SQL-010", "unwinding rolls back inner savepoint before outer transaction")
+  action unwind_inner_savepoint() {
+    requires phase == UnwindingErr or phase == UnwindingCancel
+    requires depth == 2
+    depth = 1
+    working_val = snap_inner
+    dirty_inner = false
+    snap_inner = 0
+    ensures depth == 1 and not dirty_inner
+  }
+
+  @requirement("REQ-SQL-011", "unwinding outer transaction on error restores committed snapshot and exits depth 0")
+  action unwind_outer_rollback_err() {
+    requires phase == UnwindingErr
+    requires depth == 1
+    phase = ExitedErr
+    depth = 0
+    working_val = snap_outer
+    snap_outer = 0
+    dirty_outer = false
+    ensures phase == ExitedErr and depth == 0 and working_val == committed_val
+  }
+
+  @requirement("REQ-SQL-012", "unwinding outer transaction on cancellation restores committed snapshot and exits depth 0")
+  action unwind_outer_rollback_cancel() {
+    requires phase == UnwindingCancel
+    requires depth == 1
+    phase = ExitedCancelled
+    depth = 0
+    working_val = snap_outer
+    snap_outer = 0
+    dirty_outer = false
+    ensures phase == ExitedCancelled and depth == 0 and working_val == committed_val
+  }
+
+  @requirement("REQ-SQL-013", "exited transaction cycle resets cleanly for subsequent transactions")
+  action reset_tx() {
+    requires phase == ExitedOk or phase == ExitedErr or phase == ExitedCancelled
+    phase = Idle
+    depth = 0
+    committed_val = 0
+    working_val = 0
+    snap_outer = 0
+    snap_inner = 0
+    dirty_outer = false
+    dirty_inner = false
+    ensures phase == Idle and depth == 0 and committed_val == 0
+  }
+
+  @requirement("REQ-SQL-007", "transaction depth is strictly 0 when idle or exited and >= 1 while active or unwinding")
+  invariant ZeroLeakedDepthOnExit {
+    ((phase == Idle or phase == ExitedOk or phase == ExitedErr or phase == ExitedCancelled) == (depth == 0)) and
+    ((phase == Active or phase == UnwindingErr or phase == UnwindingCancel) == (depth >= 1))
+  }
+
+  @requirement("REQ-SQL-003", "outer and nested savepoint snapshots match uncommitted working state")
+  invariant SnapshotConsistency {
+    (phase != ExitedOk => committed_val == 0) and
+    (depth >= 1 => snap_outer == committed_val) and
+    (depth == 0 => (snap_outer == 0 and snap_inner == 0 and not dirty_outer and not dirty_inner)) and
+    (depth == 1 => (
+      snap_inner == 0 and not dirty_inner and
+      (not dirty_outer => working_val == snap_outer)
+    )) and
+    (depth == 2 => (
+      (not dirty_inner => working_val == snap_inner) and
+      (not dirty_outer => snap_inner == snap_outer) and
+      (snap_inner == committed_val or dirty_outer)
+    ))
+  }
+
+  @requirement("REQ-SQL-011", "zero dirty writes are visible after rollback on error or cancellation")
+  invariant ZeroDirtyWritesAfterRollback {
+    ((phase == Idle or phase == ExitedErr or phase == ExitedCancelled) => (
+      working_val == committed_val and committed_val == 0
+    )) and
+    (phase == ExitedOk => working_val == committed_val)
+  }
+
+  @requirement("REQ-SQL-008", "error or cancellation unwinding never commits state")
+  trans NoCommitOnErrorOrCancel {
+    (old(phase) == UnwindingErr or old(phase) == UnwindingCancel) => (committed_val == old(committed_val))
+  }
+
+  @requirement("REQ-SQL-007", "committed_val changes only on outer Ok commit or cycle reset")
+  trans CommitOnlyFromActiveOk {
+    (committed_val != old(committed_val) and phase != Idle) => (
+      old(phase) == Active and old(depth) == 1 and phase == ExitedOk and depth == 0
+    )
+  }
+
+  @requirement("REQ-SQL-007", "outer write commit is reachable")
+  reachable ReachCommitOuterWrite {
+    phase == ExitedOk and committed_val == 1 and depth == 0
+  }
+
+  @requirement("REQ-SQL-005", "nested savepoint write released and committed is reachable")
+  reachable ReachCommitNestedSavepoint {
+    phase == ExitedOk and committed_val == 2 and depth == 0
+  }
+
+  @requirement("REQ-SQL-006", "nested savepoint rollback preserving outer write is reachable")
+  reachable ReachRollbackSavepointKeepsOuter {
+    phase == Active and depth == 1 and dirty_outer and working_val == 1
+  }
+
+  @requirement("REQ-SQL-011", "error rollback restores clean state at depth 0")
+  reachable ReachRollbackOnErr {
+    phase == ExitedErr and depth == 0 and working_val == 0 and committed_val == 0
+  }
+
+  @requirement("REQ-SQL-012", "cancellation rollback restores clean state at depth 0")
+  reachable ReachRollbackOnCancel {
+    phase == ExitedCancelled and depth == 0 and working_val == 0 and committed_val == 0
+  }
+}

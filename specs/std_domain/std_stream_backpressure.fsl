@@ -1,0 +1,237 @@
+fsl 5
+// Formal specification of @stream pull-based demand, bounded parallel concurrency
+// (mapPar), lossless ordered emission, and downstream cancellation cleanup.
+//
+// Maps to std/stream/stream.tky:
+// - StreamStep / fromPull / take (pull-based demand)
+// - mapPar (bounded @semaphore concurrency, doneQ reordering by idx)
+// - @fiber.zip / @fiber.all structured cancellation & drain
+
+@requirement("REQ-STREAM-000", "Pull-based demand, bounded mapPar concurrency, lossless ordering, and cancellation cleanup")
+spec StdStreamBackpressure {
+  enum StreamPhase {
+    Idle,
+    Pulling,
+    Cancelling,
+    Completed,
+    Cancelled,
+    Failed
+  }
+
+  type ItemCount = 0..2
+  type Conc = 0..2
+
+  state {
+    phase: StreamPhase,
+    demand: ItemCount,
+    produced: ItemCount,
+    in_flight: Conc,
+    finished_head: Bool,
+    finished_next: Bool,
+    emitted: ItemCount
+  }
+
+  init {
+    phase = Idle
+    demand = 0
+    produced = 0
+    in_flight = 0
+    finished_head = false
+    finished_next = false
+    emitted = 0
+  }
+
+  @requirement("REQ-STREAM-001", "downstream requests one additional item of pull-based demand")
+  action request_demand_one() {
+    requires (phase == Idle or phase == Pulling) and demand < 2
+    phase = Pulling
+    demand = demand + 1
+    ensures phase == Pulling and demand >= 1
+  }
+
+  @requirement("REQ-STREAM-001", "downstream requests a chunked batch of 2 items of pull demand")
+  action request_demand_batch() {
+    requires phase == Idle and demand == 0
+    phase = Pulling
+    demand = 2
+    ensures phase == Pulling and demand == 2
+  }
+
+  @requirement("REQ-STREAM-002", "start one mapPar worker within pull demand and bounded concurrency (max 2)")
+  action pull_start_worker() {
+    requires phase == Pulling
+    requires produced < demand
+    requires in_flight < 2
+    produced = produced + 1
+    in_flight = in_flight + 1
+    ensures in_flight >= 1 and in_flight <= 2 and produced <= demand
+  }
+
+  @requirement("REQ-STREAM-003", "in-flight worker completes the next expected ordered head slot")
+  action worker_finish_in_order() {
+    requires phase == Pulling
+    requires in_flight > 0
+    requires not finished_head
+    in_flight = in_flight - 1
+    finished_head = true
+    ensures finished_head
+  }
+
+  @requirement("REQ-STREAM-004", "second in-flight worker completes ahead of head and buffers in order map")
+  action worker_finish_out_of_order() {
+    requires phase == Pulling
+    requires in_flight > 0
+    requires not finished_next
+    requires (produced - emitted) == 2
+    requires in_flight == 2 or finished_head
+    in_flight = in_flight - 1
+    finished_next = true
+    ensures finished_next
+  }
+
+  @requirement("REQ-STREAM-005", "emit only the contiguous ordered head item and shift buffered next slot")
+  action emit_ordered_head() {
+    requires phase == Pulling
+    requires finished_head
+    requires emitted < 2
+    emitted = emitted + 1
+    finished_head = finished_next
+    finished_next = false
+    ensures emitted >= 1 and not finished_next
+  }
+
+  @requirement("REQ-STREAM-006", "stream completes losslessly once all demanded items are emitted and drained")
+  action complete_stream() {
+    requires phase == Pulling
+    requires demand == 2
+    requires emitted == 2
+    requires in_flight == 0
+    requires not finished_head
+    requires not finished_next
+    phase = Completed
+    ensures phase == Completed and emitted == 2 and in_flight == 0
+  }
+
+  @requirement("REQ-STREAM-007", "downstream cancellation stops new work and discards reorder buffers")
+  action downstream_cancel() {
+    requires phase == Pulling
+    phase = Cancelling
+    finished_head = false
+    finished_next = false
+    ensures phase == Cancelling and not finished_head and not finished_next
+  }
+
+  @requirement("REQ-STREAM-008", "drain one in-flight worker during downstream cancellation")
+  action cancel_drain_worker() {
+    requires phase == Cancelling
+    requires in_flight > 0
+    in_flight = in_flight - 1
+    ensures phase == Cancelling
+  }
+
+  @requirement("REQ-STREAM-009", "finalize cancellation only after all in-flight workers have drained")
+  action cancel_finalize() {
+    requires phase == Cancelling
+    requires in_flight == 0
+    phase = Cancelled
+    demand = emitted
+    produced = emitted
+    ensures phase == Cancelled and in_flight == 0 and produced == emitted
+  }
+
+  @requirement("REQ-STREAM-010", "upstream failure terminates cleanly when no workers or buffered slots remain")
+  action upstream_fail() {
+    requires phase == Pulling
+    requires in_flight == 0
+    requires not finished_head
+    requires not finished_next
+    phase = Failed
+    ensures phase == Failed and in_flight == 0
+  }
+
+  @requirement("REQ-STREAM-011", "terminal stream state resets cleanly for a subsequent pull pipeline")
+  action reset_stream() {
+    requires phase == Completed or phase == Cancelled or phase == Failed
+    phase = Idle
+    demand = 0
+    produced = 0
+    in_flight = 0
+    finished_head = false
+    finished_next = false
+    emitted = 0
+    ensures phase == Idle and in_flight == 0 and emitted == 0
+  }
+
+  @requirement("REQ-STREAM-002", "parallel workers stay strictly within [0, max_concurrency] and zero outside active phases")
+  invariant BoundedParallelConcurrency {
+    in_flight >= 0 and
+    in_flight <= 2 and
+    ((phase == Idle or phase == Completed or phase == Cancelled or phase == Failed) => in_flight == 0)
+  }
+
+  @requirement("REQ-STREAM-001", "producer never outruns downstream pull demand or reorder window")
+  invariant PullDemandBackpressure {
+    produced <= demand and
+    emitted <= produced and
+    (phase == Pulling => (produced - emitted <= 2)) and
+    (phase == Idle => (demand == 0 and produced == 0 and emitted == 0 and not finished_head and not finished_next))
+  }
+
+  @requirement("REQ-STREAM-005", "every produced item is either emitted, in flight, or buffered in ordered slots")
+  invariant LosslessOrderedConservation {
+    (phase == Pulling => (
+      produced == emitted + in_flight + (if finished_head then 1 else 0) + (if finished_next then 1 else 0) and
+      (finished_next => produced - emitted == 2)
+    )) and
+    (phase == Completed => (
+      demand == 2 and produced == 2 and emitted == 2 and
+      in_flight == 0 and not finished_head and not finished_next
+    ))
+  }
+
+  @requirement("REQ-STREAM-009", "cancellation and failure leave zero leaked workers or stale buffers")
+  invariant CancellationCleanupZeroLeaks {
+    (phase == Cancelling => (
+      not finished_head and not finished_next and
+      in_flight <= produced - emitted
+    )) and
+    (phase == Cancelled => (
+      in_flight == 0 and not finished_head and not finished_next and
+      produced == emitted and demand == emitted
+    )) and
+    (phase == Failed => (
+      in_flight == 0 and not finished_head and not finished_next and
+      produced == emitted
+    ))
+  }
+
+  @requirement("REQ-STREAM-005", "emission advances strictly one item at a time when head slot is ready")
+  trans NoOutOfOrderEmission {
+    (emitted > old(emitted)) => (old(phase) == Pulling and old(finished_head) and emitted == old(emitted) + 1)
+  }
+
+  @requirement("REQ-STREAM-002", "maximum bounded concurrency (in_flight == 2) is reachable")
+  reachable ReachMaxConcurrency {
+    phase == Pulling and in_flight == 2 and produced == 2
+  }
+
+  @requirement("REQ-STREAM-004", "out-of-order worker completion buffered safely behind head slot is reachable")
+  reachable ReachOutOfOrderBuffered {
+    phase == Pulling and finished_next and not finished_head and in_flight == 1
+  }
+
+  @requirement("REQ-STREAM-006", "lossless ordered completion of all 2 items is reachable")
+  reachable ReachLosslessCompleted {
+    phase == Completed and emitted == 2 and in_flight == 0
+  }
+
+  @requirement("REQ-STREAM-009", "downstream cancellation drains cleanly to zero in-flight workers")
+  reachable ReachCancelledClean {
+    phase == Cancelled and in_flight == 0 and produced == emitted
+  }
+
+  @requirement("REQ-STREAM-010", "upstream failure terminates cleanly with zero in-flight workers")
+  reachable ReachFailedClean {
+    phase == Failed and in_flight == 0 and produced == emitted
+  }
+}
