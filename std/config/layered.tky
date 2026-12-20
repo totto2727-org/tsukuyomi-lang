@@ -1,0 +1,362 @@
+-- Additive layered ConfigProvider composition, key-prefix nesting,
+-- JSON/TOML sources, and opaque Secret redaction wrapper (@config)
+
+pub(all) record ConfigErrorInfo {
+  kind : String,
+  key : String,
+  message : String
+} deriving (Schema)
+
+fn configErrorKindName : ConfigErrorKind -> String
+fn configErrorKindName kind =
+  match kind with
+    | Missing -> "Missing"
+    | Invalid -> "Invalid"
+
+pub fn toErrorInfo : ConfigError -> ConfigErrorInfo
+pub fn toErrorInfo err =
+  (
+    let _ = raise err
+    ConfigErrorInfo { kind = "Missing", key = "", message = "" }
+  )
+    |> catch
+      | ConfigError { kind, key, message } ->
+        ConfigErrorInfo { kind = configErrorKindName kind, key = key, message = message }
+
+-- ---- Opaque Secret Redaction Wrapper ----
+
+pub type Secret =
+  | Secret String
+
+pub fn makeSecret : String -> Secret
+pub fn makeSecret raw = Secret raw
+
+pub fn revealSecret : Secret -> String
+pub fn revealSecret sec =
+  match sec with
+    | Secret raw -> raw
+
+pub fn redactSecret : Secret -> String
+pub fn redactSecret sec =
+  let _ = sec
+  "[REDACTED]"
+
+pub fn secretIsEmpty : Secret -> Bool
+pub fn secretIsEmpty sec =
+  match sec with
+    | Secret raw -> @str.len raw == 0
+
+fn secretXorLoop : String -> String -> Int -> Int -> Int -> Int
+fn secretXorLoop a b i n acc =
+  if i >= n then
+    acc
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    let diff = if ba == bb then 0 else 1
+    secretXorLoop a b (i + 1) n (acc + diff)
+
+pub fn secretEquals : Secret -> Secret -> Bool
+pub fn secretEquals a b =
+  let sa = revealSecret a
+  let sb = revealSecret b
+  let na = @str.len sa
+  let nb = @str.len sb
+  if na != nb then
+    false
+  else
+    secretXorLoop sa sb 0 na 0 == 0
+
+pub fn secret : String -> Config Secret
+pub fn secret key =
+  Config (\sep prefix -> Secret (lookupRequired (qualifyCfgKey sep prefix key)))
+
+fn redactedSummaryLoop : Map String Secret -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn redactedSummaryLoop src ks i n dst =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let _ = @mutableMap.set dst k "[REDACTED]"
+    redactedSummaryLoop src ks (i + 1) n dst
+
+pub fn redactedSummary : Map String Secret -> Map String String
+pub fn redactedSummary secrets =
+  let ks = @map.keys secrets
+  let dst = @mutableMap.new ()
+  let _ = redactedSummaryLoop secrets ks 0 (@list.len ks) dst
+  @mutableMap.toMap dst
+
+-- ---- JSON & TOML Flattening into Dot-Keyed Maps ----
+
+fn joinCfgKey : String -> String -> String
+fn joinCfgKey prefix k =
+  if @str.len prefix == 0 then k else prefix ++ "." ++ k
+
+fn flattenJsonEntries : String -> Map String @json.JsonValue -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn flattenJsonEntries prefix fields ks i n dst =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let full = joinCfgKey prefix k
+    let v = @map.getOr fields k @json.JNull
+    let _ = flattenJsonValue full v dst
+    flattenJsonEntries prefix fields ks (i + 1) n dst
+
+fn flattenJsonValue : String -> @json.JsonValue -> MutableMap String String -> Unit
+fn flattenJsonValue key val dst =
+  match val with
+    | @json.JNull -> ()
+    | @json.JBool b ->
+      @mutableMap.set dst key (if b then "true" else "false")
+    | @json.JInt n ->
+      @mutableMap.set dst key (@int.toString n)
+    | @json.JString s ->
+      @mutableMap.set dst key s
+    | @json.JArray _ ->
+      @mutableMap.set dst key (@json.stringify val)
+    | @json.JObject fields ->
+      let ks = @map.keys fields
+      flattenJsonEntries key fields ks 0 (@list.len ks) dst
+
+fn flattenTomlEntries : String -> Map String @toml.TomlValue -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn flattenTomlEntries prefix fields ks i n dst =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let full = joinCfgKey prefix k
+    let v = @map.getOr fields k (@toml.TBool false)
+    let _ = flattenTomlValue full v dst
+    flattenTomlEntries prefix fields ks (i + 1) n dst
+
+fn flattenTomlValue : String -> @toml.TomlValue -> MutableMap String String -> Unit
+fn flattenTomlValue key val dst =
+  match val with
+    | @toml.TString s -> @mutableMap.set dst key s
+    | @toml.TInt n -> @mutableMap.set dst key (@int.toString n)
+    | @toml.TFloat f -> @mutableMap.set dst key f
+    | @toml.TBool b -> @mutableMap.set dst key (if b then "true" else "false")
+    | @toml.TDatetime d -> @mutableMap.set dst key d
+    | @toml.TArray _ -> @mutableMap.set dst key (@toml.stringify val)
+    | @toml.TTable fields ->
+      let ks = @map.keys fields
+      flattenTomlEntries key fields ks 0 (@list.len ks) dst
+
+-- ---- Multi-Layer ProviderSource Priority Composition ----
+
+pub(all) type ProviderSource =
+  | SourceMap (Map String String)
+  | SourceEnv
+  | SourceOrElse ProviderSource ProviderSource
+  | SourceNested String String ProviderSource
+
+pub fn providerFromMap : Map String String -> ProviderSource
+pub fn providerFromMap entries = SourceMap entries
+
+pub fn providerFromEnv : Unit -> ProviderSource
+pub fn providerFromEnv () = SourceEnv
+
+pub fn providerFromJson : String -> Result ProviderSource ConfigError
+pub fn providerFromJson raw =
+  match @json.parse raw with
+    | Err msg ->
+      Err (ConfigError {
+        kind = Invalid,
+        key = "<json>",
+        message = "invalid JSON config: " ++ msg
+      })
+    | Ok jv ->
+      match jv with
+        | @json.JObject fields ->
+          let dst = @mutableMap.new ()
+          let ks = @map.keys fields
+          let _ = flattenJsonEntries "" fields ks 0 (@list.len ks) dst
+          Ok (SourceMap (@mutableMap.toMap dst))
+        | _ ->
+          Err (ConfigError {
+            kind = Invalid,
+            key = "<json>",
+            message = "JSON config root must be an object"
+          })
+
+pub fn providerFromJsonOrRaise : String -> ProviderSource ! [ConfigError]
+pub fn providerFromJsonOrRaise raw =
+  match providerFromJson raw with
+    | Ok src -> src
+    | Err err -> raise err
+
+pub fn providerFromToml : String -> Result ProviderSource ConfigError
+pub fn providerFromToml raw =
+  match @toml.parse raw with
+    | Err te ->
+      let info = @toml.toErrorInfo te
+      Err (ConfigError {
+        kind = Invalid,
+        key = "<toml>",
+        message = "invalid TOML config: " ++ info.message
+      })
+    | Ok tv ->
+      match tv with
+        | @toml.TTable fields ->
+          let dst = @mutableMap.new ()
+          let ks = @map.keys fields
+          let _ = flattenTomlEntries "" fields ks 0 (@list.len ks) dst
+          Ok (SourceMap (@mutableMap.toMap dst))
+        | _ ->
+          Err (ConfigError {
+            kind = Invalid,
+            key = "<toml>",
+            message = "TOML config root must be a table"
+          })
+
+pub fn providerFromTomlOrRaise : String -> ProviderSource ! [ConfigError]
+pub fn providerFromTomlOrRaise raw =
+  match providerFromToml raw with
+    | Ok src -> src
+    | Err err -> raise err
+
+-- Left-biased composition: tries primary first, falls back to secondary only on None.
+pub fn orElse : ProviderSource -> ProviderSource -> ProviderSource
+pub fn orElse primary secondary = SourceOrElse primary secondary
+
+fn layeredLoop : Array ProviderSource -> Int -> ProviderSource
+fn layeredLoop sources i =
+  let n = @array.len sources
+  if i >= n then
+    SourceMap (@map.empty ())
+  else if i + 1 == n then
+    @array.get sources i
+  else
+    SourceOrElse (@array.get sources i) (layeredLoop sources (i + 1))
+
+-- Composes sources in descending priority order: e.g. [env, toml, json, defaults].
+pub fn layered : Array ProviderSource -> ProviderSource
+pub fn layered sources =
+  layeredLoop sources 0
+
+pub fn nestedProviderWithSep : String -> String -> ProviderSource -> ProviderSource
+pub fn nestedProviderWithSep sep prefix src =
+  SourceNested sep prefix src
+
+pub fn nestedProvider : String -> ProviderSource -> ProviderSource
+pub fn nestedProvider prefix src =
+  SourceNested "." prefix src
+
+fn applyPrefixKey : String -> String -> String -> String
+fn applyPrefixKey sep prefix key =
+  if @str.len prefix == 0 then key else prefix ++ sep ++ key
+
+pub fn lookupSource : ProviderSource -> String -> Option String ! Never with { Env }
+pub fn lookupSource src key =
+  match src with
+    | SourceMap m -> @map.getOpt m key
+    | SourceEnv ->
+      let sentinel = missingEnvSentinel ()
+      let v = @env.getOr key sentinel
+      if v == sentinel then None else Some v
+    | SourceOrElse primary secondary ->
+      match lookupSource primary key with
+        | Some v -> Some v
+        | None -> lookupSource secondary key
+    | SourceNested sep prefix inner ->
+      lookupSource inner (applyPrefixKey sep prefix key)
+
+pub fn lookupSourcePure : ProviderSource -> String -> Option String
+pub fn lookupSourcePure src key =
+  match src with
+    | SourceMap m -> @map.getOpt m key
+    | SourceEnv -> None
+    | SourceOrElse primary secondary ->
+      match lookupSourcePure primary key with
+        | Some v -> Some v
+        | None -> lookupSourcePure secondary key
+    | SourceNested sep prefix inner ->
+      lookupSourcePure inner (applyPrefixKey sep prefix key)
+
+-- ---- Effect Capability Layers (composed via Layer.provideMerge) ----
+
+pub capability ProviderStack {
+  setSource : ProviderSource -> Unit ! Never,
+  getSource : Unit -> ProviderSource ! Never
+}
+
+pub scoped layer ProviderStackLayer : ProviderStack = {
+  acquire = (
+    let sem = @semaphore.make 1
+    let box : MutableArray ProviderSource = @mutableArray.new ()
+    let _ = @mutableArray.push box (SourceMap (@map.empty ()))
+    (sem, box)
+  ),
+  release = \st -> (
+    let (sem, box) = st
+    @semaphore.withPermits sem 1 (\() -> @mutableArray.clear box)
+  ),
+  make = \st -> (
+    let (sem, box) = st
+    {
+      setSource = \src ->
+        @semaphore.withPermits sem 1 (\() -> (
+          let _ = @mutableArray.clear box
+          @mutableArray.push box src
+        )),
+      getSource = \_ ->
+        @semaphore.withPermits sem 1 (\() -> (
+          if @mutableArray.len box == 0 then
+            SourceMap (@map.empty ())
+          else
+            @mutableArray.get box 0
+        ))
+    }
+  )
+}
+
+pub layer LayeredConfigLayer : ConfigProvider with { ProviderStack, Env } = {
+  lookup = \k -> lookupSource (ProviderStack.getSource ()) k,
+  loadMap = \entries -> ProviderStack.setSource (SourceMap entries)
+}
+
+pub layer PureLayeredConfigLayer : ConfigProvider with { ProviderStack } = {
+  lookup = \k -> lookupSourcePure (ProviderStack.getSource ()) k,
+  loadMap = \entries -> ProviderStack.setSource (SourceMap entries)
+}
+
+pub fn withProvider :
+  ProviderSource -> (Unit -> a ! [ConfigError] with { ConfigProvider }) -> a ! [ConfigError] with { Env }
+pub fn withProvider src body =
+  let effLayer = ProviderStackLayer |> Layer.provideMerge LayeredConfigLayer
+  (
+    let _ = ProviderStack.setSource src
+    body ()
+  )
+    |> Effect.provide effLayer
+
+pub fn withPureProvider :
+  ProviderSource -> (Unit -> a ! [ConfigError] with { ConfigProvider }) -> a ! [ConfigError]
+pub fn withPureProvider src body =
+  let effLayer = ProviderStackLayer |> Layer.provideMerge PureLayeredConfigLayer
+  (
+    let _ = ProviderStack.setSource src
+    body ()
+  )
+    |> Effect.provide effLayer
+
+-- ---- Key-Prefix Nesting on Config a ----
+
+pub fn nestedWithSep : String -> String -> Config a -> Config a
+pub fn nestedWithSep sep prefix cfg =
+  Config (\outerSep outerPrefix ->
+    let combined =
+      if @str.len outerPrefix == 0 then prefix
+      else if @str.len prefix == 0 then outerPrefix
+      else outerPrefix ++ outerSep ++ prefix
+    runConfig cfg sep combined)
+
+pub fn nested : String -> Config a -> Config a
+pub fn nested prefix cfg =
+  nestedWithSep "." prefix cfg
+
+pub fn nestedEnv : String -> Config a -> Config a
+pub fn nestedEnv prefix cfg =
+  nestedWithSep "_" prefix cfg

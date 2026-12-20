@@ -1,0 +1,401 @@
+-- Additive Scope-safe PermitSemaphore, Bulkhead, LoadShedder, and Deadline guard (@resilience)
+-- Named PermitSemaphore / Bulkhead (does not shadow compiler built-in Semaphore).
+
+pub(all) record BulkheadStats {
+  maxPermits : Int,
+  availablePermits : Int,
+  inUsePermits : Int,
+  peakInUse : Int,
+  rejectedCount : Int
+} deriving (Schema)
+
+record PermitSemState {
+  mu : Semaphore,
+  maxPermits : Int,
+  inUseRef : Ref,
+  peakRef : Ref,
+  rejectedRef : Ref
+}
+
+pub type PermitSemaphore =
+  | PermitSemaphore PermitSemState
+
+pub fn makePermitSemaphore : Int -> Result PermitSemaphore ResilienceError
+pub fn makePermitSemaphore maxPermits =
+  if maxPermits < 1 then
+    Err (ResilienceError {
+      kind = InvalidPermitCount,
+      attempts = 0,
+      message = "maxPermits must be >= 1"
+    })
+  else
+    Ok (PermitSemaphore (PermitSemState {
+      mu = @semaphore.make 1,
+      maxPermits = maxPermits,
+      inUseRef = @ref.new 0,
+      peakRef = @ref.new 0,
+      rejectedRef = @ref.new 0
+    }))
+
+pub fn makePermitSemaphoreOrRaise : Int -> PermitSemaphore ! [ResilienceError]
+pub fn makePermitSemaphoreOrRaise maxPermits =
+  match makePermitSemaphore maxPermits with
+    | Ok s -> s
+    | Err err -> raise err
+
+pub fn tryAcquirePermits : PermitSemaphore -> Int -> Bool
+pub fn tryAcquirePermits sem count =
+  if count <= 0 then
+    false
+  else
+    match sem with
+      | PermitSemaphore st ->
+        @semaphore.withPermits st.mu 1 (\() ->
+          let cur = @ref.get st.inUseRef
+          if cur + count <= st.maxPermits then
+            let next = cur + count
+            let _ = @ref.set st.inUseRef next
+            let _ = if next > @ref.get st.peakRef then @ref.set st.peakRef next else ()
+            true
+          else
+            let _ = @ref.inc st.rejectedRef
+            false)
+
+pub fn releasePermits : PermitSemaphore -> Int -> Unit
+pub fn releasePermits sem count =
+  if count <= 0 then
+    ()
+  else
+    match sem with
+      | PermitSemaphore st ->
+        @semaphore.withPermits st.mu 1 (\() ->
+          let cur = @ref.get st.inUseRef
+          let next = cur - count
+          @ref.set st.inUseRef (if next < 0 then 0 else next))
+
+pub fn bulkheadStats : PermitSemaphore -> BulkheadStats
+pub fn bulkheadStats sem =
+  match sem with
+    | PermitSemaphore st ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let inUse = @ref.get st.inUseRef
+        BulkheadStats {
+          maxPermits = st.maxPermits,
+          availablePermits = st.maxPermits - inUse,
+          inUsePermits = inUse,
+          peakInUse = @ref.get st.peakRef,
+          rejectedCount = @ref.get st.rejectedRef
+        })
+
+pub fn withPermits : PermitSemaphore -> Int -> (Unit -> a ! [ResilienceError]) -> a ! [ResilienceError]
+pub fn withPermits sem count body =
+  if count <= 0 then
+    raise (ResilienceError {
+      kind = InvalidPermitCount,
+      attempts = 0,
+      message = "permit count must be positive"
+    })
+  else
+    @scope.acquireRelease
+      (\() ->
+        if tryAcquirePermits sem count then
+          ()
+        else
+          raise (ResilienceError {
+            kind = PermitsUnavailable,
+            attempts = 0,
+            message = "requested permits unavailable"
+          }))
+      (\_ -> releasePermits sem count)
+      (\_ -> body ())
+
+fn waitAcquireLoop : PermitSemaphore -> Int -> Int -> Unit ! [ResilienceError] with { Clock }
+fn waitAcquireLoop sem count deadlineMs =
+  if tryAcquirePermits sem count then
+    ()
+  else
+    let now = @clock.nowMs ()
+    if now >= deadlineMs then
+      raise (ResilienceError {
+        kind = DeadlineExceeded,
+        attempts = 0,
+        message = "timed out waiting for permits"
+      })
+    else
+      let rem = deadlineMs - now
+      let sleepMs = if rem < 5 then rem else 5
+      let _ = @clock.sleepMs (if sleepMs < 1 then 1 else sleepMs)
+      waitAcquireLoop sem count deadlineMs
+
+pub fn withPermitsWait :
+  PermitSemaphore -> Int -> Int -> (Unit -> a ! [ResilienceError]) -> a ! [ResilienceError] with { Clock }
+pub fn withPermitsWait sem count timeoutMs body =
+  if count <= 0 then
+    raise (ResilienceError {
+      kind = InvalidPermitCount,
+      attempts = 0,
+      message = "permit count must be positive"
+    })
+  else
+    let endMs = @clock.nowMs () + (if timeoutMs < 0 then 0 else timeoutMs)
+    @scope.acquireRelease
+      (\() -> waitAcquireLoop sem count endMs)
+      (\_ -> releasePermits sem count)
+      (\_ -> body ())
+
+-- ---- Bulkhead Capability & Layers ----
+
+pub capability BulkheadConfig {
+  maxPermits : Unit -> Int ! Never
+}
+
+pub layer DefaultBulkheadConfig : BulkheadConfig = {
+  maxPermits = \_ -> 4
+}
+
+pub capability Bulkhead {
+  tryAcquire : Int -> Bool ! Never,
+  release : Int -> Unit ! Never,
+  stats : Unit -> BulkheadStats ! Never
+}
+
+fn newRawPermitSem : Int -> PermitSemaphore
+fn newRawPermitSem rawMax =
+  let maxP = if rawMax < 1 then 1 else rawMax
+  PermitSemaphore (PermitSemState {
+    mu = @semaphore.make 1,
+    maxPermits = maxP,
+    inUseRef = @ref.new 0,
+    peakRef = @ref.new 0,
+    rejectedRef = @ref.new 0
+  })
+
+pub scoped layer BulkheadLayer : Bulkhead with { BulkheadConfig } = {
+  acquire = newRawPermitSem (BulkheadConfig.maxPermits ()),
+  release = \_ -> (),
+  make = \sem -> {
+    tryAcquire = \n -> tryAcquirePermits sem n,
+    release = \n -> releasePermits sem n,
+    stats = \_ -> bulkheadStats sem
+  }
+}
+
+pub scoped layer DefaultBulkheadLayer : Bulkhead = {
+  acquire = newRawPermitSem 4,
+  release = \_ -> (),
+  make = \sem -> {
+    tryAcquire = \n -> tryAcquirePermits sem n,
+    release = \n -> releasePermits sem n,
+    stats = \_ -> bulkheadStats sem
+  }
+}
+
+pub fn runWithBulkhead : Int -> (Unit -> a ! [ResilienceError]) -> a ! [ResilienceError] with { Bulkhead }
+pub fn runWithBulkhead count body =
+  if count <= 0 then
+    raise (ResilienceError {
+      kind = InvalidPermitCount,
+      attempts = 0,
+      message = "bulkhead permit count must be positive"
+    })
+  else
+    @scope.acquireRelease
+      (\() ->
+        if Bulkhead.tryAcquire count then
+          ()
+        else
+          raise (ResilienceError {
+            kind = PermitsUnavailable,
+            attempts = 0,
+            message = "bulkhead saturated"
+          }))
+      (\_ -> Bulkhead.release count)
+      (\_ -> body ())
+
+-- ---- LoadShedder ----
+
+pub(all) record LoadShedderStats {
+  maxInFlight : Int,
+  currentInFlight : Int,
+  admittedTotal : Int,
+  shedTotal : Int
+} deriving (Schema)
+
+record LoadShedderState {
+  mu : Semaphore,
+  maxInFlight : Int,
+  inFlightRef : Ref,
+  admittedRef : Ref,
+  shedRef : Ref
+}
+
+pub type LoadShedder =
+  | LoadShedder LoadShedderState
+
+fn newRawLoadShedder : Int -> LoadShedder
+fn newRawLoadShedder rawMax =
+  let maxF = if rawMax < 1 then 1 else rawMax
+  LoadShedder (LoadShedderState {
+    mu = @semaphore.make 1,
+    maxInFlight = maxF,
+    inFlightRef = @ref.new 0,
+    admittedRef = @ref.new 0,
+    shedRef = @ref.new 0
+  })
+
+pub fn makeLoadShedder : Int -> Result LoadShedder ResilienceError
+pub fn makeLoadShedder maxInFlight =
+  if maxInFlight < 1 then
+    Err (ResilienceError {
+      kind = InvalidPolicy,
+      attempts = 0,
+      message = "load shedder maxInFlight must be >= 1"
+    })
+  else
+    Ok (newRawLoadShedder maxInFlight)
+
+pub fn makeLoadShedderOrRaise : Int -> LoadShedder ! [ResilienceError]
+pub fn makeLoadShedderOrRaise maxInFlight =
+  match makeLoadShedder maxInFlight with
+    | Ok s -> s
+    | Err err -> raise err
+
+fn lsTryEnter : LoadShedder -> Bool
+fn lsTryEnter ls =
+  match ls with
+    | LoadShedder st ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let cur = @ref.get st.inFlightRef
+        if cur < st.maxInFlight then
+          let _ = @ref.set st.inFlightRef (cur + 1)
+          let _ = @ref.inc st.admittedRef
+          true
+        else
+          let _ = @ref.inc st.shedRef
+          false)
+
+fn lsLeave : LoadShedder -> Unit
+fn lsLeave ls =
+  match ls with
+    | LoadShedder st ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        let cur = @ref.get st.inFlightRef
+        let next = cur - 1
+        @ref.set st.inFlightRef (if next < 0 then 0 else next))
+
+pub fn loadShedderStats : LoadShedder -> LoadShedderStats
+pub fn loadShedderStats ls =
+  match ls with
+    | LoadShedder st ->
+      @semaphore.withPermits st.mu 1 (\() ->
+        LoadShedderStats {
+          maxInFlight = st.maxInFlight,
+          currentInFlight = @ref.get st.inFlightRef,
+          admittedTotal = @ref.get st.admittedRef,
+          shedTotal = @ref.get st.shedRef
+        })
+
+pub fn runWithLoadShedder : LoadShedder -> (Unit -> a ! [ResilienceError]) -> a ! [ResilienceError]
+pub fn runWithLoadShedder ls body =
+  @scope.acquireRelease
+    (\() ->
+      if lsTryEnter ls then
+        ()
+      else
+        raise (ResilienceError {
+          kind = LoadShed,
+          attempts = 0,
+          message = "request shed due to load saturation"
+        }))
+    (\_ -> lsLeave ls)
+    (\_ -> body ())
+
+pub capability LoadShedderConfig {
+  maxInFlight : Unit -> Int ! Never
+}
+
+pub layer DefaultLoadShedderConfig : LoadShedderConfig = {
+  maxInFlight = \_ -> 8
+}
+
+pub capability LoadShedding {
+  tryEnter : Unit -> Bool ! Never,
+  leave : Unit -> Unit ! Never,
+  stats : Unit -> LoadShedderStats ! Never
+}
+
+pub scoped layer LoadShedderLayer : LoadShedding with { LoadShedderConfig } = {
+  acquire = newRawLoadShedder (LoadShedderConfig.maxInFlight ()),
+  release = \_ -> (),
+  make = \ls -> {
+    tryEnter = \_ -> lsTryEnter ls,
+    leave = \_ -> lsLeave ls,
+    stats = \_ -> loadShedderStats ls
+  }
+}
+
+pub scoped layer DefaultLoadShedderLayer : LoadShedding = {
+  acquire = newRawLoadShedder 8,
+  release = \_ -> (),
+  make = \ls -> {
+    tryEnter = \_ -> lsTryEnter ls,
+    leave = \_ -> lsLeave ls,
+    stats = \_ -> loadShedderStats ls
+  }
+}
+
+-- ---- Deadline Guard ----
+
+pub(all) record Deadline {
+  deadlineMs : Int
+}
+
+pub fn deadlineFromEpochMs : Int -> Deadline
+pub fn deadlineFromEpochMs ms = Deadline { deadlineMs = ms }
+
+pub fn deadlineAfter : @duration.Duration -> Deadline ! Never with { Clock }
+pub fn deadlineAfter dur =
+  Deadline { deadlineMs = @clock.nowMs () + @duration.toMillis dur }
+
+pub fn remainingMs : Deadline -> Int ! Never with { Clock }
+pub fn remainingMs d =
+  let rem = d.deadlineMs - @clock.nowMs ()
+  if rem < 0 then 0 else rem
+
+pub fn isDeadlineExpired : Deadline -> Bool ! Never with { Clock }
+pub fn isDeadlineExpired d =
+  @clock.nowMs () >= d.deadlineMs
+
+pub fn checkDeadline : Deadline -> Unit ! [ResilienceError] with { Clock }
+pub fn checkDeadline d =
+  if isDeadlineExpired d then
+    raise (ResilienceError {
+      kind = DeadlineExceeded,
+      attempts = 0,
+      message = "deadline exceeded"
+    })
+  else
+    ()
+
+pub fn withDeadline : Deadline -> (Unit -> a ! [ResilienceError]) -> a ! [ResilienceError] with { Clock }
+pub fn withDeadline d body =
+  let rem = d.deadlineMs - @clock.nowMs ()
+  if rem <= 0 then
+    raise (ResilienceError {
+      kind = DeadlineExceeded,
+      attempts = 0,
+      message = "deadline already expired"
+    })
+  else
+    (@clock.timeout rem (\() -> body ()))
+      |> catch
+        | TimeoutError { message } ->
+          raise (ResilienceError {
+            kind = DeadlineExceeded,
+            attempts = 0,
+            message = "deadline exceeded: " ++ message
+          })
+
+pub fn withTimeout : @duration.Duration -> (Unit -> a ! [ResilienceError]) -> a ! [ResilienceError] with { Clock }
+pub fn withTimeout dur body =
+  withDeadline (deadlineAfter dur) body

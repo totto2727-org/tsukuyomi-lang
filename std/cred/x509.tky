@@ -1,0 +1,614 @@
+-- Pure ASN.1 DER X.509 certificate metadata parser, PEM decoder,
+-- validity-window / subject-issuer checker, and Ed25519 X.509 v3 builder (@cred)
+
+pub(all) record X509Name {
+  commonName : Option String,
+  organization : Option String,
+  organizationalUnit : Option String,
+  country : Option String,
+  rawRdns : Array (String, String)
+}
+
+pub(all) record X509Cert {
+  version : Int,
+  serialHex : String,
+  signatureAlgOid : String,
+  issuer : X509Name,
+  subject : X509Name,
+  notBeforeEpochSecs : Int,
+  notAfterEpochSecs : Int,
+  publicKeyAlgOid : String,
+  publicKeyBytes : Array Int,
+  fingerprintSha256 : String
+}
+
+record DerTlv {
+  tag : Int,
+  valStart : Int,
+  valEnd : Int,
+  nextPos : Int
+}
+
+fn readDerLength : Array Int -> Int -> Int -> Result (Int, Int) CredError
+fn readDerLength data pos limit =
+  if pos >= limit then
+    credErr MalformedDer "truncated DER length"
+  else
+    let first = @binary.normU8 (@array.get data pos)
+    if first < 128 then
+      let valStart = pos + 1
+      if valStart + first > limit then
+        credErr MalformedDer "DER content exceeds parent boundary"
+      else
+        Ok (first, valStart)
+    else if first == 128 then
+      credErr MalformedDer "indefinite DER length is forbidden"
+    else
+      let numBytes = first - 128
+      if numBytes > 4 || pos + 1 + numBytes > limit then
+        credErr MalformedDer "invalid or truncated long-form DER length"
+      else
+        readDerLenLoop data (pos + 1) numBytes 0 limit
+
+fn readDerLenLoop : Array Int -> Int -> Int -> Int -> Int -> Result (Int, Int) CredError
+fn readDerLenLoop data pos rem acc limit =
+  if rem <= 0 then
+    if pos + acc > limit then
+      credErr MalformedDer "DER long-form content exceeds parent boundary"
+    else
+      Ok (acc, pos)
+  else
+    let b = @binary.normU8 (@array.get data pos)
+    readDerLenLoop data (pos + 1) (rem - 1) (acc * 256 + b) limit
+
+fn readTlv : Array Int -> Int -> Int -> Result DerTlv CredError
+fn readTlv data pos limit =
+  if pos >= limit then
+    credErr MalformedDer "unexpected end of DER structure"
+  else
+    let tag = @binary.normU8 (@array.get data pos)
+    match readDerLength data (pos + 1) limit with
+      | Err e -> Err e
+      | Ok lenPair ->
+        let (len, valStart) = lenPair
+        let valEnd = valStart + len
+        Ok (DerTlv { tag = tag, valStart = valStart, valEnd = valEnd, nextPos = valEnd })
+
+fn expectTag : Array Int -> Int -> Int -> Int -> String -> Result DerTlv CredError
+fn expectTag data pos limit expectedTag label =
+  match readTlv data pos limit with
+    | Err e -> Err e
+    | Ok tlv ->
+      if tlv.tag != expectedTag then
+        credErr MalformedDer ("expected DER tag " ++ @int.toString expectedTag ++ " for " ++ label ++ ", got " ++ @int.toString tlv.tag)
+      else
+        Ok tlv
+
+fn decodeOidSubId : Array Int -> Int -> Int -> Int -> Result (Int, Int) CredError
+fn decodeOidSubId data pos limit acc =
+  if pos >= limit then
+    credErr MalformedDer "truncated DER OID sub-identifier"
+  else
+    let b = @binary.normU8 (@array.get data pos)
+    let nextAcc = acc * 128 + (b % 128)
+    if b < 128 then
+      Ok (nextAcc, pos + 1)
+    else
+      decodeOidSubId data (pos + 1) limit nextAcc
+
+fn decodeOidLoop : Array Int -> Int -> Int -> MutableBuffer -> Result String CredError
+fn decodeOidLoop data pos limit buf =
+  if pos >= limit then
+    Ok (@mutableBuffer.toString buf)
+  else
+    match decodeOidSubId data pos limit 0 with
+      | Err e -> Err e
+      | Ok pair ->
+        let (subId, nextPos) = pair
+        let _ = @mutableBuffer.pushByte buf 46
+        let _ = @mutableBuffer.pushStr buf (@int.toString subId)
+        decodeOidLoop data nextPos limit buf
+
+fn decodeOid : Array Int -> Int -> Int -> Result String CredError
+fn decodeOid data start endIdx =
+  if start >= endIdx then
+    credErr MalformedDer "empty DER OID"
+  else
+    let first = @binary.normU8 (@array.get data start)
+    let arc0 = if first < 40 then 0 else if first < 80 then 1 else 2
+    let arc1 = if first < 40 then first else if first < 80 then first - 40 else first - 80
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf (@int.toString arc0)
+    let _ = @mutableBuffer.pushByte buf 46
+    let _ = @mutableBuffer.pushStr buf (@int.toString arc1)
+    decodeOidLoop data (start + 1) endIdx buf
+
+fn parseAlgIdentifierOid : Array Int -> Int -> Int -> Result (String, Int) CredError
+fn parseAlgIdentifierOid data pos limit =
+  match expectTag data pos limit 48 "AlgorithmIdentifier" with
+    | Err e -> Err e
+    | Ok seqTlv ->
+      match expectTag data seqTlv.valStart seqTlv.valEnd 6 "algorithm OID" with
+        | Err e -> Err e
+        | Ok oidTlv ->
+          match decodeOid data oidTlv.valStart oidTlv.valEnd with
+            | Err e -> Err e
+            | Ok oid -> Ok (oid, seqTlv.nextPos)
+
+fn decodeDerString : Array Int -> Int -> Int -> Result String CredError
+fn decodeDerString data start endIdx =
+  let slice = @array.slice data start endIdx
+  Ok (@binary.bytesToString slice)
+
+fn isAsciiDigit : Int -> Bool
+fn isAsciiDigit b = b >= 48 && b <= 57
+
+fn parseAsciiUint : String -> Int -> Int -> Result Int CredError
+fn parseAsciiUint s lo hi =
+  parseAsciiUintLoop s lo hi 0
+
+fn parseAsciiUintLoop : String -> Int -> Int -> Int -> Result Int CredError
+fn parseAsciiUintLoop s i hi acc =
+  if i >= hi then
+    Ok acc
+  else
+    let b = @str.byteAt s i
+    if isAsciiDigit b then
+      parseAsciiUintLoop s (i + 1) hi (acc * 10 + (b - 48))
+    else
+      credErr MalformedDer "non-digit in X.509 time string"
+
+fn parseX509Time : Array Int -> Int -> Int -> Result (Int, Int) CredError
+fn parseX509Time data pos limit =
+  match readTlv data pos limit with
+    | Err e -> Err e
+    | Ok tlv ->
+      let raw = @binary.bytesToString (@array.slice data tlv.valStart tlv.valEnd)
+      let n = @str.len raw
+      if tlv.tag == 23 then
+        -- UTCTime: YYMMDDHHMMSSZ (RFC 5280: YY >= 50 -> 1900+YY, else 2000+YY)
+        if n != 13 || @str.byteAt raw 12 != 90 then
+          credErr MalformedDer ("invalid X.509 UTCTime: " ++ raw)
+        else
+          match parseAsciiUint raw 0 2 with
+            | Err e -> Err e
+            | Ok yy ->
+              let year = if yy >= 50 then 1900 + yy else 2000 + yy
+              finishTimeParse year raw 2 tlv.nextPos
+      else if tlv.tag == 24 then
+        -- GeneralizedTime: YYYYMMDDHHMMSSZ
+        if n != 15 || @str.byteAt raw 14 != 90 then
+          credErr MalformedDer ("invalid X.509 GeneralizedTime: " ++ raw)
+        else
+          match parseAsciiUint raw 0 4 with
+            | Err e -> Err e
+            | Ok year ->
+              finishTimeParse year raw 4 tlv.nextPos
+      else
+        credErr MalformedDer ("expected UTCTime or GeneralizedTime tag, got " ++ @int.toString tlv.tag)
+
+fn finishTimeParse : Int -> String -> Int -> Int -> Result (Int, Int) CredError
+fn finishTimeParse year raw start nextPos =
+  match parseAsciiUint raw start (start + 2) with
+    | Err e -> Err e
+    | Ok month ->
+      match parseAsciiUint raw (start + 2) (start + 4) with
+        | Err e -> Err e
+        | Ok day ->
+          match parseAsciiUint raw (start + 4) (start + 6) with
+            | Err e -> Err e
+            | Ok hour ->
+              match parseAsciiUint raw (start + 6) (start + 8) with
+                | Err e -> Err e
+                | Ok minute ->
+                  match parseAsciiUint raw (start + 8) (start + 10) with
+                    | Err e -> Err e
+                    | Ok second ->
+                      let civil = @datetime.YearMonthDayHMS {
+                        year = year,
+                        month = month,
+                        day = day,
+                        hour = hour,
+                        minute = minute,
+                        second = second,
+                        millisecond = 0
+                      }
+                      match @datetime.fromYearMonthDayHMS civil with
+                        | Err _ -> credErr MalformedDer ("invalid calendar time in X.509: " ++ raw)
+                        | Ok dt -> Ok (@datetime.toEpochMillis dt / 1000, nextPos)
+
+fn oidShortName : String -> String
+fn oidShortName oid =
+  match oid with
+    | "2.5.4.3" -> "CN"
+    | "2.5.4.6" -> "C"
+    | "2.5.4.7" -> "L"
+    | "2.5.4.8" -> "ST"
+    | "2.5.4.10" -> "O"
+    | "2.5.4.11" -> "OU"
+    | _ -> oid
+
+fn parseRdnSet : Array Int -> Int -> Int -> MutableArray (String, String) -> Result Unit CredError
+fn parseRdnSet data pos limit out =
+  if pos >= limit then
+    Ok ()
+  else
+    match expectTag data pos limit 48 "AttributeTypeAndValue" with
+      | Err e -> Err e
+      | Ok atv ->
+        match expectTag data atv.valStart atv.valEnd 6 "RDN OID" with
+          | Err e -> Err e
+          | Ok oidTlv ->
+            match decodeOid data oidTlv.valStart oidTlv.valEnd with
+              | Err e -> Err e
+              | Ok oid ->
+                match readTlv data oidTlv.nextPos atv.valEnd with
+                  | Err e -> Err e
+                  | Ok valTlv ->
+                    match decodeDerString data valTlv.valStart valTlv.valEnd with
+                      | Err e -> Err e
+                      | Ok valStr ->
+                        let _ = @mutableArray.push out (oidShortName oid, valStr)
+                        parseRdnSet data atv.nextPos limit out
+
+fn parseNameSets : Array Int -> Int -> Int -> MutableArray (String, String) -> Result Unit CredError
+fn parseNameSets data pos limit out =
+  if pos >= limit then
+    Ok ()
+  else
+    match expectTag data pos limit 49 "RelativeDistinguishedName" with
+      | Err e -> Err e
+      | Ok setTlv ->
+        match parseRdnSet data setTlv.valStart setTlv.valEnd out with
+          | Err e -> Err e
+          | Ok _ -> parseNameSets data setTlv.nextPos limit out
+
+fn findRdn : Array (String, String) -> String -> Int -> Int -> Option String
+fn findRdn rdns target i n =
+  if i >= n then
+    None
+  else
+    let pair = @array.get rdns i
+    let (k, v) = pair
+    if k == target then Some v else findRdn rdns target (i + 1) n
+
+fn parseX509Name : Array Int -> Int -> Int -> Result (X509Name, Int) CredError
+fn parseX509Name data pos limit =
+  match expectTag data pos limit 48 "Name" with
+    | Err e -> Err e
+    | Ok nameTlv ->
+      let out = @mutableArray.new ()
+      match parseNameSets data nameTlv.valStart nameTlv.valEnd out with
+        | Err e -> Err e
+        | Ok _ ->
+          let rdns = @mutableArray.toArray out
+          let n = @array.len rdns
+          Ok (X509Name {
+            commonName = findRdn rdns "CN" 0 n,
+            organization = findRdn rdns "O" 0 n,
+            organizationalUnit = findRdn rdns "OU" 0 n,
+            country = findRdn rdns "C" 0 n,
+            rawRdns = rdns
+          }, nameTlv.nextPos)
+
+fn parseVersionOpt : Array Int -> Int -> Int -> Result (Int, Int) CredError
+fn parseVersionOpt data pos limit =
+  if pos >= limit then
+    credErr MalformedDer "truncated TBSCertificate"
+  else
+    let firstTag = @binary.normU8 (@array.get data pos)
+    if firstTag == 160 then
+      match readTlv data pos limit with
+        | Err e -> Err e
+        | Ok wrap ->
+          match expectTag data wrap.valStart wrap.valEnd 2 "version INTEGER" with
+            | Err e -> Err e
+            | Ok intTlv ->
+              if intTlv.valEnd - intTlv.valStart != 1 then
+                credErr MalformedDer "invalid X.509 version integer length"
+              else
+                Ok (@binary.normU8 (@array.get data intTlv.valStart) + 1, wrap.nextPos)
+    else
+      Ok (1, pos)
+
+pub fn parseX509Der : Array Int -> Result X509Cert CredError
+pub fn parseX509Der der =
+  let totalLen = @array.len der
+  match expectTag der 0 totalLen 48 "Certificate" with
+    | Err e -> Err e
+    | Ok certTlv ->
+      match expectTag der certTlv.valStart certTlv.valEnd 48 "TBSCertificate" with
+        | Err e -> Err e
+        | Ok tbsTlv ->
+          match parseVersionOpt der tbsTlv.valStart tbsTlv.valEnd with
+            | Err e -> Err e
+            | Ok verPair ->
+              let (version, pAfterVer) = verPair
+              match expectTag der pAfterVer tbsTlv.valEnd 2 "serialNumber" with
+                | Err e -> Err e
+                | Ok serialTlv ->
+                  let serialHex = @binary.bytesToHex (@array.slice der serialTlv.valStart serialTlv.valEnd)
+                  match parseAlgIdentifierOid der serialTlv.nextPos tbsTlv.valEnd with
+                    | Err e -> Err e
+                    | Ok sigAlgPair ->
+                      let (sigAlgOid, pAfterSigAlg) = sigAlgPair
+                      match parseX509Name der pAfterSigAlg tbsTlv.valEnd with
+                        | Err e -> Err e
+                        | Ok issPair ->
+                          let (issuer, pAfterIss) = issPair
+                          match expectTag der pAfterIss tbsTlv.valEnd 48 "Validity" with
+                            | Err e -> Err e
+                            | Ok valTlv ->
+                              match parseX509Time der valTlv.valStart valTlv.valEnd with
+                                | Err e -> Err e
+                                | Ok nbPair ->
+                                  let (notBefore, pAfterNb) = nbPair
+                                  match parseX509Time der pAfterNb valTlv.valEnd with
+                                    | Err e -> Err e
+                                    | Ok naPair ->
+                                      let (notAfter, _) = naPair
+                                      match parseX509Name der valTlv.nextPos tbsTlv.valEnd with
+                                        | Err e -> Err e
+                                        | Ok subjPair ->
+                                          let (subject, pAfterSubj) = subjPair
+                                          match expectTag der pAfterSubj tbsTlv.valEnd 48 "SubjectPublicKeyInfo" with
+                                            | Err e -> Err e
+                                            | Ok spkiTlv ->
+                                              match parseAlgIdentifierOid der spkiTlv.valStart spkiTlv.valEnd with
+                                                | Err e -> Err e
+                                                | Ok pkAlgPair ->
+                                                  let (pkAlgOid, pAfterPkAlg) = pkAlgPair
+                                                  match expectTag der pAfterPkAlg spkiTlv.valEnd 3 "subjectPublicKey BIT STRING" with
+                                                    | Err e -> Err e
+                                                    | Ok bsTlv ->
+                                                      if bsTlv.valEnd <= bsTlv.valStart then
+                                                        credErr MalformedDer "empty subjectPublicKey BIT STRING"
+                                                      else
+                                                        let unusedBits = @binary.normU8 (@array.get der bsTlv.valStart)
+                                                        if unusedBits != 0 then
+                                                          credErr MalformedDer "non-zero unused bits in subjectPublicKey"
+                                                        else
+                                                          let pkBytes = @array.slice der (bsTlv.valStart + 1) bsTlv.valEnd
+                                                          let fp = @binary.bytesToHex (@crypto.sha256 der)
+                                                          Ok (X509Cert {
+                                                            version = version,
+                                                            serialHex = serialHex,
+                                                            signatureAlgOid = sigAlgOid,
+                                                            issuer = issuer,
+                                                            subject = subject,
+                                                            notBeforeEpochSecs = notBefore,
+                                                            notAfterEpochSecs = notAfter,
+                                                            publicKeyAlgOid = pkAlgOid,
+                                                            publicKeyBytes = pkBytes,
+                                                            fingerprintSha256 = fp
+                                                          })
+
+pub fn parseX509DerOrRaise : Array Int -> X509Cert ! [CredError]
+pub fn parseX509DerOrRaise der = orRaise (parseX509Der der)
+
+fn findSubstr : String -> String -> Int -> Int
+fn findSubstr hay needle start =
+  let hn = @str.len hay
+  let nn = @str.len needle
+  if nn == 0 then
+    start
+  else if start + nn > hn then
+    -1
+  else if @str.slice hay start (start + nn) == needle then
+    start
+  else
+    findSubstr hay needle (start + 1)
+
+fn stripPemWs : String -> Int -> Int -> MutableBuffer -> String
+fn stripPemWs s i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b != 10 && b != 13 && b != 32 && b != 9 then
+        @mutableBuffer.pushByte buf b
+      else
+        ()
+    stripPemWs s (i + 1) n buf
+
+pub fn decodePemCertificate : String -> Result (Array Int) CredError
+pub fn decodePemCertificate pem =
+  let beginMarker = "-----BEGIN CERTIFICATE-----"
+  let endMarker = "-----END CERTIFICATE-----"
+  let bIdx = findSubstr pem beginMarker 0
+  if bIdx < 0 then
+    credErr MalformedPem "missing PEM BEGIN CERTIFICATE header"
+  else
+    let bodyStart = bIdx + @str.len beginMarker
+    let eIdx = findSubstr pem endMarker bodyStart
+    if eIdx < 0 then
+      credErr MalformedPem "missing PEM END CERTIFICATE footer"
+    else
+      let bodySlice = @str.slice pem bodyStart eIdx
+      let cleanB64 = stripPemWs bodySlice 0 (@str.len bodySlice) (@mutableBuffer.new ())
+      if @str.len cleanB64 == 0 then
+        credErr MalformedPem "empty PEM certificate body"
+      else
+        match @encoding.base64DecodeBytes cleanB64 with
+          | Err _ -> credErr MalformedPem "invalid base64 inside PEM certificate"
+          | Ok der -> Ok der
+
+pub fn parseX509Pem : String -> Result X509Cert CredError
+pub fn parseX509Pem pem =
+  match decodePemCertificate pem with
+    | Err e -> Err e
+    | Ok der -> parseX509Der der
+
+pub fn parseX509PemOrRaise : String -> X509Cert ! [CredError]
+pub fn parseX509PemOrRaise pem = orRaise (parseX509Pem pem)
+
+pub fn checkCertValidityWithClock : X509Cert -> Unit ! [CredError] with { CredClock }
+pub fn checkCertValidityWithClock cert =
+  let nowSecs = CredClock.nowEpochSecs ()
+  if nowSecs < cert.notBeforeEpochSecs then
+    raise (CredError { kind = CertNotYetValid, message = "X.509 certificate is not yet valid" })
+  else if nowSecs > cert.notAfterEpochSecs then
+    raise (CredError { kind = CertExpired, message = "X.509 certificate has expired" })
+  else
+    ()
+
+pub fn checkCertValidity : X509Cert -> Unit ! [CredError] with { Clock }
+pub fn checkCertValidity cert =
+  checkCertValidityWithClock cert
+    |> Effect.provide SystemCredClockLayer
+
+pub fn checkCertSubjectIssuer : X509Cert -> Option String -> Option String -> Result Unit CredError
+pub fn checkCertSubjectIssuer cert expectedSubjectCn expectedIssuerCn =
+  let subjRes =
+    match expectedSubjectCn with
+      | None -> Ok ()
+      | Some want ->
+        let subj = cert.subject
+        match subj.commonName with
+          | Some got ->
+            if got == want then Ok ()
+            else credErr CertSubjectMismatch ("expected subject CN '" ++ want ++ "', got '" ++ got ++ "'")
+          | None -> credErr CertSubjectMismatch "certificate subject missing CN"
+  match subjRes with
+    | Err e -> Err e
+    | Ok _ ->
+      match expectedIssuerCn with
+        | None -> Ok ()
+        | Some want ->
+          let iss = cert.issuer
+          match iss.commonName with
+            | Some got ->
+              if got == want then Ok ()
+              else credErr CertIssuerMismatch ("expected issuer CN '" ++ want ++ "', got '" ++ got ++ "'")
+            | None -> credErr CertIssuerMismatch "certificate issuer missing CN"
+
+pub fn isCertIssuedBy : X509Cert -> X509Cert -> Bool
+pub fn isCertIssuedBy child parent =
+  let iss = child.issuer
+  let subj = parent.subject
+  iss.rawRdns == subj.rawRdns
+
+pub fn verifyX509CertWithClock :
+  X509Cert -> Option String -> Option String -> Unit ! [CredError] with { CredClock }
+pub fn verifyX509CertWithClock cert expectedSubjectCn expectedIssuerCn =
+  let _ = checkCertValidityWithClock cert
+  orRaise (checkCertSubjectIssuer cert expectedSubjectCn expectedIssuerCn)
+
+pub fn verifyX509Cert :
+  X509Cert -> Option String -> Option String -> Unit ! [CredError] with { Clock }
+pub fn verifyX509Cert cert expectedSubjectCn expectedIssuerCn =
+  verifyX509CertWithClock cert expectedSubjectCn expectedIssuerCn
+    |> Effect.provide SystemCredClockLayer
+
+-- ---- Pure RFC 5280 Ed25519 X.509 v3 DER / PEM Builder ----
+
+fn derEncodeLength : Int -> Array Int
+fn derEncodeLength len =
+  if len < 128 then
+    @array.fromList [len]
+  else if len < 256 then
+    @array.fromList [129, len]
+  else
+    @array.fromList [130, (len / 256) % 256, len % 256]
+
+fn appendBytes : MutableArray Int -> Array Int -> Int -> Int -> Unit
+fn appendBytes dst src i n =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableArray.push dst (@binary.normU8 (@array.get src i))
+    appendBytes dst src (i + 1) n
+
+fn derTlv : Int -> Array Int -> Array Int
+fn derTlv tag content =
+  let lenBytes = derEncodeLength (@array.len content)
+  let out = @mutableArray.withCapacity (1 + @array.len lenBytes + @array.len content)
+  let _ = @mutableArray.push out tag
+  let _ = appendBytes out lenBytes 0 (@array.len lenBytes)
+  let _ = appendBytes out content 0 (@array.len content)
+  @mutableArray.toArray out
+
+fn derConcat : Array Int -> Array Int -> Array Int
+fn derConcat a b =
+  @array.concat a b
+
+fn derEd25519AlgId : Unit -> Array Int
+fn derEd25519AlgId () =
+  -- SEQUENCE { OID 1.3.101.112 }
+  derTlv 48 (derTlv 6 (@array.fromList [43, 101, 112]))
+
+fn derCnName : String -> Array Int
+fn derCnName cn =
+  let oidCn = derTlv 6 (@array.fromList [85, 4, 3])
+  let valStr = derTlv 12 (@binary.bytesFromString cn)
+  let atv = derTlv 48 (derConcat oidCn valStr)
+  let rdn = derTlv 49 atv
+  derTlv 48 rdn
+
+fn twoDigits : Int -> String
+fn twoDigits v =
+  let s = @int.toString v
+  if @str.len s == 1 then "0" ++ s else s
+
+fn fourDigits : Int -> String
+fn fourDigits v =
+  let s = @int.toString v
+  let n = @str.len s
+  if n == 1 then "000" ++ s
+  else if n == 2 then "00" ++ s
+  else if n == 3 then "0" ++ s
+  else s
+
+fn derTime : @datetime.YearMonthDayHMS -> Array Int
+fn derTime c =
+  if c.year >= 1950 && c.year <= 2049 then
+    let yy = c.year % 100
+    let s = twoDigits yy ++ twoDigits c.month ++ twoDigits c.day ++ twoDigits c.hour ++ twoDigits c.minute ++ twoDigits c.second ++ "Z"
+    derTlv 23 (@binary.bytesFromString s)
+  else
+    let s = fourDigits c.year ++ twoDigits c.month ++ twoDigits c.day ++ twoDigits c.hour ++ twoDigits c.minute ++ twoDigits c.second ++ "Z"
+    derTlv 24 (@binary.bytesFromString s)
+
+pub fn buildEd25519CertDer :
+  @crypto.Ed25519Keypair -> String -> String -> Array Int ->
+  @datetime.YearMonthDayHMS -> @datetime.YearMonthDayHMS -> Array Int
+pub fn buildEd25519CertDer issuerKp issuerCn subjectCn subjectPublicKey notBefore notAfter =
+  let ver = derTlv 160 (derTlv 2 (@array.fromList [2]))
+  let serial = derTlv 2 (@array.fromList [1, 35, 69])
+  let algId = derEd25519AlgId ()
+  let issuer = derCnName issuerCn
+  let validity = derTlv 48 (derConcat (derTime notBefore) (derTime notAfter))
+  let subject = derCnName subjectCn
+  let spkiBitStr = derTlv 3 (derConcat (@array.fromList [0]) subjectPublicKey)
+  let spki = derTlv 48 (derConcat algId spkiBitStr)
+  let tbsBody = derConcat (derConcat (derConcat ver serial) (derConcat algId issuer)) (derConcat (derConcat validity subject) spki)
+  let tbs = derTlv 48 tbsBody
+  let sig = @crypto.ed25519SignWithKeypair issuerKp tbs
+  let sigBitStr = derTlv 3 (derConcat (@array.fromList [0]) sig)
+  derTlv 48 (derConcat (derConcat tbs algId) sigBitStr)
+
+pub fn buildEd25519SelfSignedCertDer :
+  @crypto.Ed25519Keypair -> String -> @datetime.YearMonthDayHMS -> @datetime.YearMonthDayHMS -> Array Int
+pub fn buildEd25519SelfSignedCertDer kp cn notBefore notAfter =
+  buildEd25519CertDer kp cn cn kp.publicKey notBefore notAfter
+
+pub fn encodeCertificatePem : Array Int -> String
+pub fn encodeCertificatePem der =
+  let b64 = @encoding.base64EncodeBytes der
+  let n = @str.len b64
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf "-----BEGIN CERTIFICATE-----\n"
+  let _ = wrapPemLines buf b64 0 n
+  let _ = @mutableBuffer.pushStr buf "-----END CERTIFICATE-----\n"
+  @mutableBuffer.toString buf
+
+fn wrapPemLines : MutableBuffer -> String -> Int -> Int -> Unit
+fn wrapPemLines buf b64 i n =
+  if i >= n then
+    ()
+  else
+    let endIdx = if i + 64 < n then i + 64 else n
+    let _ = @mutableBuffer.pushStr buf (@str.slice b64 i endIdx)
+    let _ = @mutableBuffer.pushByte buf 10
+    wrapPemLines buf b64 endIdx n

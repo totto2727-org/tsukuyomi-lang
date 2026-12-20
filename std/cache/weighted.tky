@@ -1,0 +1,509 @@
+-- Additive WeightedCache with count + weight caps, TTL, LRU eviction,
+-- Effect OrRaise loader memoization, stats, and eviction-reason listeners (@cache)
+
+pub(all) type CacheErrorKind =
+  | InvalidCapacity
+  | InvalidWeightCap
+  | InvalidEntryWeight
+  | EntryExceedsWeightCap
+  | LoaderFailed
+  deriving (Schema)
+
+pub error CacheError {
+  kind : CacheErrorKind,
+  key : String,
+  message : String
+}
+
+pub(all) record CacheErrorInfo {
+  kind : CacheErrorKind,
+  key : String,
+  message : String
+} deriving (Schema)
+
+pub fn toCacheErrorInfo : CacheError -> CacheErrorInfo
+pub fn toCacheErrorInfo err =
+  (
+    let _ = raise err
+    CacheErrorInfo { kind = LoaderFailed, key = "", message = "" }
+  )
+    |> catch
+      | CacheError { kind, key, message } ->
+        CacheErrorInfo { kind = kind, key = key, message = message }
+
+pub(all) type EvictionReason =
+  | EvictedExpired
+  | EvictedCapacity
+  | EvictedWeight
+  | EvictedInvalidated
+  | EvictedReplaced
+  deriving (Schema)
+
+pub(all) record EvictionEvent k {
+  key : k,
+  weight : Int,
+  reason : EvictionReason,
+  atMs : Int
+}
+
+pub(all) record CacheStats {
+  hits : Int,
+  misses : Int,
+  loads : Int,
+  loadErrors : Int,
+  evictions : Int,
+  evictionsExpired : Int,
+  evictionsCapacity : Int,
+  evictionsWeight : Int,
+  evictionsInvalidated : Int,
+  currentCount : Int,
+  currentWeight : Int
+} deriving (Schema)
+
+type WeightedEntry v =
+  | WEntry v Int Int Int
+
+record WeightedCounters {
+  seqRef : Ref,
+  weightRef : Ref,
+  hitsRef : Ref,
+  missesRef : Ref,
+  loadsRef : Ref,
+  loadErrorsRef : Ref,
+  evictionsRef : Ref,
+  evExpiredRef : Ref,
+  evCapRef : Ref,
+  evWeightRef : Ref,
+  evInvRef : Ref
+}
+
+pub type WeightedCache k v =
+  | WeightedCache Int Int Int Semaphore (MutableMap k (WeightedEntry v)) WeightedCounters (MutableArray (EvictionEvent k)) (MutableArray (EvictionEvent k -> Unit)) (v -> Int)
+
+fn newWeightedCounters : Unit -> WeightedCounters
+fn newWeightedCounters () =
+  WeightedCounters {
+    seqRef = @ref.new 0,
+    weightRef = @ref.new 0,
+    hitsRef = @ref.new 0,
+    missesRef = @ref.new 0,
+    loadsRef = @ref.new 0,
+    loadErrorsRef = @ref.new 0,
+    evictionsRef = @ref.new 0,
+    evExpiredRef = @ref.new 0,
+    evCapRef = @ref.new 0,
+    evWeightRef = @ref.new 0,
+    evInvRef = @ref.new 0
+  }
+
+pub fn makeWeighted :
+  Int -> Int -> @duration.Duration -> (v -> Int) -> Result (WeightedCache k v) CacheError
+pub fn makeWeighted maxCount maxWeight ttl weigher =
+  if maxCount < 1 then
+    Err (CacheError {
+      kind = InvalidCapacity,
+      key = "",
+      message = "weighted cache maxCount must be >= 1"
+    })
+  else if maxWeight < 1 then
+    Err (CacheError {
+      kind = InvalidWeightCap,
+      key = "",
+      message = "weighted cache maxWeight must be >= 1"
+    })
+  else
+    let rawTtl = @duration.toMillis ttl
+    let ttlMs = if rawTtl < 0 then 0 else rawTtl
+    let c = WeightedCache maxCount maxWeight ttlMs (@semaphore.make 1) (@mutableMap.new ()) (newWeightedCounters ()) (@mutableArray.new ()) (@mutableArray.new ()) weigher
+    Ok c
+
+pub fn makeWeightedOrRaise :
+  Int -> Int -> @duration.Duration -> (v -> Int) -> WeightedCache k v ! [CacheError]
+pub fn makeWeightedOrRaise maxCount maxWeight ttl weigher =
+  match makeWeighted maxCount maxWeight ttl weigher with
+    | Ok c -> c
+    | Err err -> raise err
+
+fn recordEvictionLocked :
+  WeightedCounters -> MutableArray (EvictionEvent k) -> MutableArray (EvictionEvent k) ->
+  k -> Int -> EvictionReason -> Int -> Unit
+fn recordEvictionLocked ctr evLog pending k w reason atMs =
+  let ev = EvictionEvent { key = k, weight = w, reason = reason, atMs = atMs }
+  let _ = @mutableArray.push evLog ev
+  let _ = @mutableArray.push pending ev
+  match reason with
+    | EvictedExpired ->
+      let _ = @ref.inc ctr.evictionsRef
+      let _ = @ref.inc ctr.evExpiredRef
+      ()
+    | EvictedCapacity ->
+      let _ = @ref.inc ctr.evictionsRef
+      let _ = @ref.inc ctr.evCapRef
+      ()
+    | EvictedWeight ->
+      let _ = @ref.inc ctr.evictionsRef
+      let _ = @ref.inc ctr.evWeightRef
+      ()
+    | EvictedInvalidated ->
+      let _ = @ref.inc ctr.evictionsRef
+      let _ = @ref.inc ctr.evInvRef
+      ()
+    | EvictedReplaced -> ()
+
+fn notifyListenersLoop : Array (EvictionEvent k -> Unit) -> Array (EvictionEvent k) -> Int -> Int -> Unit
+fn notifyListenersLoop listeners events ei en =
+  if ei >= en then
+    ()
+  else
+    let ev = @array.get events ei
+    let _ = callListenerList listeners ev 0 (@array.len listeners)
+    notifyListenersLoop listeners events (ei + 1) en
+
+fn callListenerList : Array (EvictionEvent k -> Unit) -> EvictionEvent k -> Int -> Int -> Unit
+fn callListenerList listeners ev li ln =
+  if li >= ln then
+    ()
+  else
+    let cb = @array.get listeners li
+    let _ = cb ev
+    callListenerList listeners ev (li + 1) ln
+
+fn purgeWeightedExpiredLoop :
+  MutableMap k (WeightedEntry v) -> WeightedCounters -> MutableArray (EvictionEvent k) ->
+  MutableArray (EvictionEvent k) -> List k -> Int -> Int -> Int -> Int -> Int
+fn purgeWeightedExpiredLoop entries ctr evLog pending ks i n now purged =
+  if i >= n then
+    purged
+  else
+    let k = @list.get ks i
+    let didPurge =
+      match @mutableMap.getOpt entries k with
+        | Some entry ->
+          match entry with
+            | WEntry _ w exp _ ->
+              if now >= exp then
+                let _ = @mutableMap.remove entries k
+                let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - w)
+                let _ = recordEvictionLocked ctr evLog pending k w EvictedExpired now
+                1
+              else
+                0
+        | None -> 0
+    purgeWeightedExpiredLoop entries ctr evLog pending ks (i + 1) n now (purged + didPurge)
+
+fn findWeightedVictim :
+  MutableMap k (WeightedEntry v) -> List k -> Int -> Int -> Option (k, Int) -> Int -> Option (k, Int)
+fn findWeightedVictim entries ks i n best bestSeq =
+  if i >= n then
+    best
+  else
+    let k = @list.get ks i
+    match @mutableMap.getOpt entries k with
+      | Some entry ->
+        match entry with
+          | WEntry _ w _ seq ->
+            match best with
+              | None ->
+                findWeightedVictim entries ks (i + 1) n (Some (k, w)) seq
+              | Some _ ->
+                if seq < bestSeq then
+                  findWeightedVictim entries ks (i + 1) n (Some (k, w)) seq
+                else
+                  findWeightedVictim entries ks (i + 1) n best bestSeq
+      | None ->
+        findWeightedVictim entries ks (i + 1) n best bestSeq
+
+fn evictWeightedLoop :
+  MutableMap k (WeightedEntry v) -> WeightedCounters -> MutableArray (EvictionEvent k) ->
+  MutableArray (EvictionEvent k) -> Int -> Int -> Int -> Int -> Unit
+fn evictWeightedLoop entries ctr evLog pending maxCount maxWeight newWeight now =
+  if @mutableMap.len entries >= maxCount then
+    let ks = @mutableMap.keys entries
+    match findWeightedVictim entries ks 0 (@list.len ks) None 0 with
+      | Some victimPair ->
+        let (vk, vw) = victimPair
+        let _ = @mutableMap.remove entries vk
+        let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - vw)
+        let _ = recordEvictionLocked ctr evLog pending vk vw EvictedCapacity now
+        evictWeightedLoop entries ctr evLog pending maxCount maxWeight newWeight now
+      | None -> ()
+  else if @ref.get ctr.weightRef + newWeight > maxWeight then
+    let ks = @mutableMap.keys entries
+    match findWeightedVictim entries ks 0 (@list.len ks) None 0 with
+      | Some victimPair ->
+        let (vk, vw) = victimPair
+        let _ = @mutableMap.remove entries vk
+        let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - vw)
+        let _ = recordEvictionLocked ctr evLog pending vk vw EvictedWeight now
+        evictWeightedLoop entries ctr evLog pending maxCount maxWeight newWeight now
+      | None -> ()
+  else
+    ()
+
+pub fn onEvict : WeightedCache k v -> (EvictionEvent k -> Unit) -> Unit
+pub fn onEvict cache listener =
+  match cache with
+    | WeightedCache _ _ _ mu _ _ _ listeners _ ->
+      @semaphore.withPermits mu 1 (\() -> @mutableArray.push listeners listener)
+
+pub fn weightedEvictionHistory : WeightedCache k v -> Array (EvictionEvent k)
+pub fn weightedEvictionHistory cache =
+  match cache with
+    | WeightedCache _ _ _ mu _ _ evLog _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @mutableArray.toArray evLog)
+
+pub fn weightedStats : WeightedCache k v -> CacheStats
+pub fn weightedStats cache =
+  match cache with
+    | WeightedCache _ _ _ mu entries ctr _ _ _ ->
+      @semaphore.withPermits mu 1 (\() ->
+        CacheStats {
+          hits = @ref.get ctr.hitsRef,
+          misses = @ref.get ctr.missesRef,
+          loads = @ref.get ctr.loadsRef,
+          loadErrors = @ref.get ctr.loadErrorsRef,
+          evictions = @ref.get ctr.evictionsRef,
+          evictionsExpired = @ref.get ctr.evExpiredRef,
+          evictionsCapacity = @ref.get ctr.evCapRef,
+          evictionsWeight = @ref.get ctr.evWeightRef,
+          evictionsInvalidated = @ref.get ctr.evInvRef,
+          currentCount = @mutableMap.len entries,
+          currentWeight = @ref.get ctr.weightRef
+        })
+
+pub fn weightedSize : WeightedCache k v -> Int
+pub fn weightedSize cache =
+  match cache with
+    | WeightedCache _ _ _ mu entries _ _ _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @mutableMap.len entries)
+
+pub fn weightedTotalWeight : WeightedCache k v -> Int
+pub fn weightedTotalWeight cache =
+  match cache with
+    | WeightedCache _ _ _ mu _ ctr _ _ _ ->
+      @semaphore.withPermits mu 1 (\() -> @ref.get ctr.weightRef)
+
+pub fn weightedGetOptAt : WeightedCache k v -> k -> Int -> Option v
+pub fn weightedGetOptAt cache key nowMs =
+  match cache with
+    | WeightedCache _ _ _ mu entries ctr evLog listeners _ ->
+      let pending = @mutableArray.new ()
+      let (res, lsSnap) =
+        @semaphore.withPermits mu 1 (\() ->
+          let out =
+            match @mutableMap.getOpt entries key with
+              | None ->
+                let _ = @ref.inc ctr.missesRef
+                None
+              | Some entry ->
+                match entry with
+                  | WEntry val w exp _ ->
+                    if nowMs >= exp then
+                      let _ = @mutableMap.remove entries key
+                      let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - w)
+                      let _ = recordEvictionLocked ctr evLog pending key w EvictedExpired nowMs
+                      let _ = @ref.inc ctr.missesRef
+                      None
+                    else
+                      let nextSeq = @ref.inc ctr.seqRef
+                      let _ = @mutableMap.set entries key (WEntry val w exp nextSeq)
+                      let _ = @ref.inc ctr.hitsRef
+                      Some val
+          (out, @mutableArray.toArray listeners))
+      let _ = notifyListenersLoop lsSnap (@mutableArray.toArray pending) 0 (@mutableArray.len pending)
+      res
+
+pub fn weightedGetOpt : WeightedCache k v -> k -> Option v ! Never with { Clock }
+pub fn weightedGetOpt cache key =
+  weightedGetOptAt cache key (@clock.nowMs ())
+
+pub fn weightedPutAt : WeightedCache k v -> k -> v -> Int -> Result Bool CacheError
+pub fn weightedPutAt cache key val nowMs =
+  match cache with
+    | WeightedCache maxCount maxWeight ttlMs mu entries ctr evLog listeners weigher ->
+      let w = weigher val
+      if w < 0 then
+        Err (CacheError {
+          kind = InvalidEntryWeight,
+          key = "",
+          message = "entry weight must be non-negative"
+        })
+      else
+        let pending = @mutableArray.new ()
+        let (stored, lsSnap) =
+          @semaphore.withPermits mu 1 (\() ->
+            let ks0 = @mutableMap.keys entries
+            let _ = purgeWeightedExpiredLoop entries ctr evLog pending ks0 0 (@list.len ks0) nowMs 0
+            let ok =
+              if w > maxWeight then
+                false
+              else
+                let _ =
+                  match @mutableMap.getOpt entries key with
+                    | Some oldEntry ->
+                      match oldEntry with
+                        | WEntry _ oldW _ _ ->
+                          let _ = @mutableMap.remove entries key
+                          let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - oldW)
+                          recordEvictionLocked ctr evLog pending key oldW EvictedReplaced nowMs
+                    | None -> ()
+                let _ = evictWeightedLoop entries ctr evLog pending maxCount maxWeight w nowMs
+                let nextSeq = @ref.inc ctr.seqRef
+                let _ = @mutableMap.set entries key (WEntry val w (nowMs + ttlMs) nextSeq)
+                let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef + w)
+                true
+            (ok, @mutableArray.toArray listeners))
+        let _ = notifyListenersLoop lsSnap (@mutableArray.toArray pending) 0 (@mutableArray.len pending)
+        Ok stored
+
+pub fn weightedPut : WeightedCache k v -> k -> v -> Result Bool CacheError ! Never with { Clock }
+pub fn weightedPut cache key val =
+  weightedPutAt cache key val (@clock.nowMs ())
+
+pub fn weightedPutOrRaise : WeightedCache k v -> k -> v -> Bool ! [CacheError] with { Clock }
+pub fn weightedPutOrRaise cache key val =
+  match weightedPut cache key val with
+    | Ok stored -> stored
+    | Err err -> raise err
+
+fn incLoadCounter : WeightedCache k v -> Unit
+fn incLoadCounter cache =
+  match cache with
+    | WeightedCache _ _ _ mu _ ctr _ _ _ ->
+      @semaphore.withPermits mu 1 (\() ->
+        let _ = @ref.inc ctr.loadsRef
+        ())
+
+fn incLoadErrorCounter : WeightedCache k v -> Unit
+fn incLoadErrorCounter cache =
+  match cache with
+    | WeightedCache _ _ _ mu _ ctr _ _ _ ->
+      @semaphore.withPermits mu 1 (\() ->
+        let _ = @ref.inc ctr.loadErrorsRef
+        ())
+
+pub fn weightedGetOrLoadAt :
+  WeightedCache k v -> k -> Int -> (k -> Result v e) -> Result v e
+pub fn weightedGetOrLoadAt cache key nowMs loader =
+  match weightedGetOptAt cache key nowMs with
+    | Some v -> Ok v
+    | None ->
+      let _ = incLoadCounter cache
+      match loader key with
+        | Err e ->
+          let _ = incLoadErrorCounter cache
+          Err e
+        | Ok v ->
+          let _ = weightedPutAt cache key v nowMs
+          Ok v
+
+pub fn weightedGetOrLoad :
+  WeightedCache k v -> k -> (k -> Result v e) -> Result v e ! Never with { Clock }
+pub fn weightedGetOrLoad cache key loader =
+  let now = @clock.nowMs ()
+  match weightedGetOptAt cache key now with
+    | Some v -> Ok v
+    | None ->
+      let _ = incLoadCounter cache
+      match loader key with
+        | Err e ->
+          let _ = incLoadErrorCounter cache
+          Err e
+        | Ok v ->
+          let _ = weightedPutAt cache key v (@clock.nowMs ())
+          Ok v
+
+pub fn weightedGetOrLoadOrRaise :
+  WeightedCache k v -> k -> (k -> v ! [CacheError]) -> v ! [CacheError] with { Clock }
+pub fn weightedGetOrLoadOrRaise cache key loader =
+  match weightedGetOpt cache key with
+    | Some v -> v
+    | None ->
+      let _ = incLoadCounter cache
+      let loadedRes =
+        (Ok (loader key))
+          |> catch
+            | CacheError { kind, key = ek, message } ->
+              Err (CacheError { kind = kind, key = ek, message = message })
+      match loadedRes with
+        | Err ce ->
+          let _ = incLoadErrorCounter cache
+          raise ce
+        | Ok v ->
+          let _ = weightedPutOrRaise cache key v
+          v
+
+pub fn weightedInvalidateAt : WeightedCache k v -> k -> Int -> Unit
+pub fn weightedInvalidateAt cache key nowMs =
+  match cache with
+    | WeightedCache _ _ _ mu entries ctr evLog listeners _ ->
+      let pending = @mutableArray.new ()
+      let lsSnap =
+        @semaphore.withPermits mu 1 (\() ->
+          let _ =
+            match @mutableMap.getOpt entries key with
+              | Some entry ->
+                match entry with
+                  | WEntry _ w _ _ ->
+                    let _ = @mutableMap.remove entries key
+                    let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - w)
+                    recordEvictionLocked ctr evLog pending key w EvictedInvalidated nowMs
+              | None -> ()
+          @mutableArray.toArray listeners)
+      notifyListenersLoop lsSnap (@mutableArray.toArray pending) 0 (@mutableArray.len pending)
+
+pub fn weightedInvalidate : WeightedCache k v -> k -> Unit ! Never with { Clock }
+pub fn weightedInvalidate cache key =
+  weightedInvalidateAt cache key (@clock.nowMs ())
+
+fn invalidateAllKeysLoop :
+  MutableMap k (WeightedEntry v) -> WeightedCounters -> MutableArray (EvictionEvent k) ->
+  MutableArray (EvictionEvent k) -> List k -> Int -> Int -> Int -> Unit
+fn invalidateAllKeysLoop entries ctr evLog pending ks i n nowMs =
+  if i >= n then
+    ()
+  else
+    let k = @list.get ks i
+    let _ =
+      match @mutableMap.getOpt entries k with
+        | Some entry ->
+          match entry with
+            | WEntry _ w _ _ ->
+              let _ = @mutableMap.remove entries k
+              let _ = @ref.set ctr.weightRef (@ref.get ctr.weightRef - w)
+              recordEvictionLocked ctr evLog pending k w EvictedInvalidated nowMs
+        | None -> ()
+    invalidateAllKeysLoop entries ctr evLog pending ks (i + 1) n nowMs
+
+pub fn weightedInvalidateAllAt : WeightedCache k v -> Int -> Unit
+pub fn weightedInvalidateAllAt cache nowMs =
+  match cache with
+    | WeightedCache _ _ _ mu entries ctr evLog listeners _ ->
+      let pending = @mutableArray.new ()
+      let lsSnap =
+        @semaphore.withPermits mu 1 (\() ->
+          let ks = @mutableMap.keys entries
+          let _ = invalidateAllKeysLoop entries ctr evLog pending ks 0 (@list.len ks) nowMs
+          @mutableArray.toArray listeners)
+      notifyListenersLoop lsSnap (@mutableArray.toArray pending) 0 (@mutableArray.len pending)
+
+pub fn weightedInvalidateAll : WeightedCache k v -> Unit ! Never with { Clock }
+pub fn weightedInvalidateAll cache =
+  weightedInvalidateAllAt cache (@clock.nowMs ())
+
+pub fn weightedPurgeExpiredAt : WeightedCache k v -> Int -> Int
+pub fn weightedPurgeExpiredAt cache nowMs =
+  match cache with
+    | WeightedCache _ _ _ mu entries ctr evLog listeners _ ->
+      let pending = @mutableArray.new ()
+      let (purged, lsSnap) =
+        @semaphore.withPermits mu 1 (\() ->
+          let ks = @mutableMap.keys entries
+          let count = purgeWeightedExpiredLoop entries ctr evLog pending ks 0 (@list.len ks) nowMs 0
+          (count, @mutableArray.toArray listeners))
+      let _ = notifyListenersLoop lsSnap (@mutableArray.toArray pending) 0 (@mutableArray.len pending)
+      purged
+
+pub fn weightedPurgeExpired : WeightedCache k v -> Int ! Never with { Clock }
+pub fn weightedPurgeExpired cache =
+  weightedPurgeExpiredAt cache (@clock.nowMs ())
