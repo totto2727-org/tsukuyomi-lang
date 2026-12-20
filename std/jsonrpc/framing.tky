@@ -1,0 +1,336 @@
+-- Pure immutable bidirectional Content-Length framing state machine & @stream adapter (@jsonrpc)
+
+pub(all) type FramePhase =
+  | ReadingHeaders
+  | ReadingBody Int
+
+pub(all) record FrameDecoder {
+  buffer : String,
+  phase : FramePhase,
+  maxFrameBytes : Int
+}
+
+pub fn defaultMaxFrameBytes : Unit -> Int
+pub fn defaultMaxFrameBytes () = 16777216
+
+pub fn newDecoder : Unit -> FrameDecoder
+pub fn newDecoder () =
+  FrameDecoder {
+    buffer = "",
+    phase = ReadingHeaders,
+    maxFrameBytes = defaultMaxFrameBytes ()
+  }
+
+pub fn newDecoderWithLimit : Int -> FrameDecoder
+pub fn newDecoderWithLimit limit =
+  let safeLimit = if limit < 1 then 1 else limit
+  FrameDecoder {
+    buffer = "",
+    phase = ReadingHeaders,
+    maxFrameBytes = safeLimit
+  }
+
+pub fn pendingBytes : FrameDecoder -> Int
+pub fn pendingBytes dec =
+  @str.len dec.buffer
+
+pub fn framePayload : String -> String
+pub fn framePayload payload =
+  let lenStr = @int.toString (@str.len payload)
+  "Content-Length: " ++ lenStr ++ "\r\n\r\n" ++ payload
+
+pub fn encodeFrame : Message -> String
+pub fn encodeFrame msg =
+  framePayload (stringifyMessage msg)
+
+pub fn encodePacketFrame : Packet -> String
+pub fn encodePacketFrame pkt =
+  framePayload (stringifyPacket pkt)
+
+-- ---- Header Parsing Helpers ----
+
+fn toLowerAsciiByte : Int -> Int
+fn toLowerAsciiByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn eqAsciiIgnoreCaseLoop : String -> String -> Int -> Int -> Bool
+fn eqAsciiIgnoreCaseLoop a b i n =
+  if i >= n then true
+  else if toLowerAsciiByte (@str.byteAt a i) != toLowerAsciiByte (@str.byteAt b i) then false
+  else eqAsciiIgnoreCaseLoop a b (i + 1) n
+
+fn eqAsciiIgnoreCase : String -> String -> Bool
+fn eqAsciiIgnoreCase a b =
+  let na = @str.len a
+  if na != @str.len b then false else eqAsciiIgnoreCaseLoop a b 0 na
+
+fn findColon : String -> Int -> Int -> Int
+fn findColon s i n =
+  if i >= n then -1
+  else if @str.byteAt s i == 58 then i
+  else findColon s (i + 1) n
+
+fn isAsciiDigitByte : Int -> Bool
+fn isAsciiDigitByte b = b >= 48 && b <= 57
+
+fn isAllDigitsLoop : String -> Int -> Int -> Bool
+fn isAllDigitsLoop s i n =
+  if i >= n then true
+  else if isAsciiDigitByte (@str.byteAt s i) then isAllDigitsLoop s (i + 1) n
+  else false
+
+pub fn parseContentLengthHeader : String -> @option.Option Int ! [JsonRpcError]
+pub fn parseContentLengthHeader line =
+  let trimmed = @str.trim line
+  if @str.len trimmed == 0 then
+    @option.None
+  else
+    let n = @str.len trimmed
+    let colon = findColon trimmed 0 n
+    if colon <= 0 then
+      raise (JsonRpcError { kind = InvalidHeader, code = codeParseError (), message = "malformed header line (missing colon)", detail = trimmed })
+    else
+      let key = @str.trim (@str.slice trimmed 0 colon)
+      if eqAsciiIgnoreCase key "content-length" then
+        let valStr = @str.trim (@str.slice trimmed (colon + 1) n)
+        let vn = @str.len valStr
+        if vn == 0 || not (isAllDigitsLoop valStr 0 vn) then
+          raise (JsonRpcError { kind = InvalidContentLength, code = codeParseError (), message = "invalid Content-Length value", detail = valStr })
+        else
+          let parsed = @str.parseInt valStr
+          if parsed < 0 then
+            raise (JsonRpcError { kind = InvalidContentLength, code = codeParseError (), message = "negative Content-Length value", detail = valStr })
+          else
+            @option.Some parsed
+      else
+        @option.None
+
+fn findHeaderEnd : String -> Int -> Int -> (Int, Int)
+fn findHeaderEnd s i n =
+  if i + 3 < n &&
+     @str.byteAt s i == 13 &&
+     @str.byteAt s (i + 1) == 10 &&
+     @str.byteAt s (i + 2) == 13 &&
+     @str.byteAt s (i + 3) == 10 then
+    (i, 4)
+  else if i + 1 < n &&
+          @str.byteAt s i == 10 &&
+          @str.byteAt s (i + 1) == 10 then
+    (i, 2)
+  else if i >= n then
+    (-1, 0)
+  else
+    findHeaderEnd s (i + 1) n
+
+fn parseHeaderLinesLoop : List String -> Int -> Int -> Int -> @option.Option Int -> Int ! [JsonRpcError]
+fn parseHeaderLinesLoop lines i n maxBytes foundLen =
+  if i >= n then
+    match foundLen with
+      | @option.Some len -> len
+      | @option.None ->
+        raise (JsonRpcError { kind = InvalidHeader, code = codeParseError (), message = "missing Content-Length header", detail = "" })
+  else
+    let line = @str.trim (@list.get lines i)
+    let nextLen =
+      if @str.len line == 0 then
+        foundLen
+      else
+        match parseContentLengthHeader line with
+          | @option.None -> foundLen
+          | @option.Some cl ->
+            if cl > maxBytes then
+              raise (JsonRpcError { kind = FrameTooLarge, code = codeInvalidRequest (), message = "Content-Length exceeds maxFrameBytes", detail = @int.toString cl })
+            else
+              @option.Some cl
+    parseHeaderLinesLoop lines (i + 1) n maxBytes nextLen
+
+fn drainDecoder : FrameDecoder -> Array String -> (FrameDecoder, Array String) ! [JsonRpcError]
+fn drainDecoder dec acc =
+  match dec.phase with
+    | ReadingHeaders ->
+      let buf = dec.buffer
+      let n = @str.len buf
+      let (headerEnd, sepLen) = findHeaderEnd buf 0 n
+      if headerEnd < 0 then
+        (dec, acc)
+      else
+        let headerBlock = @str.slice buf 0 headerEnd
+        let lines = @str.split headerBlock "\n"
+        let contentLen = parseHeaderLinesLoop lines 0 (@list.len lines) dec.maxFrameBytes @option.None
+        let rest = @str.slice buf (headerEnd + sepLen) n
+        let nextDec = FrameDecoder {
+          buffer = rest,
+          phase = ReadingBody contentLen,
+          maxFrameBytes = dec.maxFrameBytes
+        }
+        drainDecoder nextDec acc
+    | ReadingBody contentLen ->
+      let buf = dec.buffer
+      let n = @str.len buf
+      if n < contentLen then
+        (dec, acc)
+      else
+        let payload = @str.slice buf 0 contentLen
+        let rest = @str.slice buf contentLen n
+        let nextDec = FrameDecoder {
+          buffer = rest,
+          phase = ReadingHeaders,
+          maxFrameBytes = dec.maxFrameBytes
+        }
+        drainDecoder nextDec (@array.push acc payload)
+
+pub fn feedChunk : FrameDecoder -> String -> (FrameDecoder, Array String) ! [JsonRpcError]
+pub fn feedChunk dec chunk =
+  let combined = FrameDecoder {
+    buffer = dec.buffer ++ chunk,
+    phase = dec.phase,
+    maxFrameBytes = dec.maxFrameBytes
+  }
+  let emptyOut : Array String = @array.empty ()
+  drainDecoder combined emptyOut
+
+fn decodeMessagesLoop : Array String -> Int -> Int -> Array Message -> Array Message ! [JsonRpcError]
+fn decodeMessagesLoop payloads i n acc =
+  if i >= n then acc
+  else
+    let m = parseMessage (@array.get payloads i)
+    decodeMessagesLoop payloads (i + 1) n (@array.push acc m)
+
+pub fn feedMessages : FrameDecoder -> String -> (FrameDecoder, Array Message) ! [JsonRpcError]
+pub fn feedMessages dec chunk =
+  let (nextDec, payloads) = feedChunk dec chunk
+  let emptyMsgs : Array Message = @array.empty ()
+  let msgs = decodeMessagesLoop payloads 0 (@array.len payloads) emptyMsgs
+  (nextDec, msgs)
+
+fn decodePacketsLoop : Array String -> Int -> Int -> Array Packet -> Array Packet ! [JsonRpcError]
+fn decodePacketsLoop payloads i n acc =
+  if i >= n then acc
+  else
+    let pkt = parsePacket (@array.get payloads i)
+    decodePacketsLoop payloads (i + 1) n (@array.push acc pkt)
+
+pub fn feedPackets : FrameDecoder -> String -> (FrameDecoder, Array Packet) ! [JsonRpcError]
+pub fn feedPackets dec chunk =
+  let (nextDec, payloads) = feedChunk dec chunk
+  let emptyPkts : Array Packet = @array.empty ()
+  let pkts = decodePacketsLoop payloads 0 (@array.len payloads) emptyPkts
+  (nextDec, pkts)
+
+pub fn finishDecoder : FrameDecoder -> Unit ! [JsonRpcError]
+pub fn finishDecoder dec =
+  match dec.phase with
+    | ReadingBody expected ->
+      raise (JsonRpcError { kind = IncompleteFrame, code = codeParseError (), message = "truncated JSON-RPC frame body", detail = "expected " ++ @int.toString expected ++ " bytes, got " ++ @int.toString (@str.len dec.buffer) })
+    | ReadingHeaders ->
+      if @str.len dec.buffer > 0 then
+        raise (JsonRpcError { kind = IncompleteFrame, code = codeParseError (), message = "trailing incomplete JSON-RPC header bytes", detail = @int.toString (@str.len dec.buffer) })
+      else
+        ()
+
+-- ---- @stream.Stream Framing Adapters (! [JsonRpcError] with {}) ----
+
+fn feedChunkArrayLoop :
+  FrameDecoder -> Array String -> Int -> Int -> Array String ->
+  (Bool, FrameDecoder, Array String, RpcErrorPayload)
+fn feedChunkArrayLoop dec chunks i n acc =
+  if i >= n then
+    (true, dec, acc, makeRpcErrorPayload InternalError (codeInternalError ()) "" "")
+  else
+    let res =
+      (@result.Ok (feedChunk dec (@array.get chunks i)))
+        |> catch
+          | JsonRpcError { kind, code, message, detail } ->
+            @result.Err (makeRpcErrorPayload kind code message detail)
+    match res with
+      | @result.Err rpcErr -> (false, dec, acc, rpcErr)
+      | @result.Ok pair ->
+        let (nextDec, payloads) = pair
+        let merged = @array.concat acc payloads
+        feedChunkArrayLoop nextDec chunks (i + 1) n merged
+
+fn frameStepLoop :
+  FrameDecoder -> @stream.StreamStep String RpcErrorPayload ->
+  @stream.StreamStep String RpcErrorPayload
+fn frameStepLoop dec step =
+  match step with
+    | @stream.Done ->
+      let check =
+        (@result.Ok (finishDecoder dec))
+          |> catch
+            | JsonRpcError { kind, code, message, detail } ->
+              @result.Err (makeRpcErrorPayload kind code message detail)
+      match check with
+        | @result.Ok _ -> @stream.Done
+        | @result.Err rpcErr -> @stream.Fail rpcErr
+    | @stream.Fail rpcErr ->
+      @stream.Fail rpcErr
+    | @stream.Emit chunks nextFn ->
+      let emptyOut : Array String = @array.empty ()
+      let (ok, nextDec, payloads, rpcErr) = feedChunkArrayLoop dec chunks 0 (@array.len chunks) emptyOut
+      if not ok then
+        @stream.Fail rpcErr
+      else if @array.len payloads == 0 then
+        frameStepLoop nextDec (nextFn ())
+      else
+        @stream.Emit payloads (\() -> frameStepLoop nextDec (nextFn ()))
+
+pub fn frameChunkStream : @stream.Stream String RpcErrorPayload Unit -> @stream.Stream String RpcErrorPayload Unit
+pub fn frameChunkStream input =
+  match input with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> frameStepLoop (newDecoder ()) (pull ()))
+
+fn parsePayloadArrayLoop :
+  Array String -> Int -> Int -> Array Message ->
+  (Bool, Array Message, RpcErrorPayload)
+fn parsePayloadArrayLoop payloads i n acc =
+  if i >= n then
+    (true, acc, makeRpcErrorPayload InternalError (codeInternalError ()) "" "")
+  else
+    let parsed =
+      (@result.Ok (parseMessage (@array.get payloads i)))
+        |> catch
+          | JsonRpcError { kind, code, message, detail } ->
+            @result.Err (makeRpcErrorPayload kind code message detail)
+    match parsed with
+      | @result.Err rpcErr -> (false, acc, rpcErr)
+      | @result.Ok msg ->
+        parsePayloadArrayLoop payloads (i + 1) n (@array.push acc msg)
+
+fn decodeMsgStepLoop :
+  @stream.StreamStep String RpcErrorPayload ->
+  @stream.StreamStep Message RpcErrorPayload
+fn decodeMsgStepLoop step =
+  match step with
+    | @stream.Done -> @stream.Done
+    | @stream.Fail rpcErr -> @stream.Fail rpcErr
+    | @stream.Emit payloads nextFn ->
+      let emptyOut : Array Message = @array.empty ()
+      let (ok, msgs, rpcErr) = parsePayloadArrayLoop payloads 0 (@array.len payloads) emptyOut
+      if not ok then
+        @stream.Fail rpcErr
+      else if @array.len msgs == 0 then
+        decodeMsgStepLoop (nextFn ())
+      else
+        @stream.Emit msgs (\() -> decodeMsgStepLoop (nextFn ()))
+
+pub fn decodeMessageStream : @stream.Stream String RpcErrorPayload Unit -> @stream.Stream Message RpcErrorPayload Unit
+pub fn decodeMessageStream input =
+  match frameChunkStream input with
+    | @stream.Stream pull ->
+      @stream.Stream (\() -> decodeMsgStepLoop (pull ()))
+
+pub fn encodeMessageStream : @stream.Stream Message RpcErrorPayload Unit -> @stream.Stream String RpcErrorPayload Unit
+pub fn encodeMessageStream input =
+  @stream.map (\m -> encodeFrame m) input
+
+pub fn decodeStreamStrict : @stream.Stream String RpcErrorPayload Unit -> Array Message ! [JsonRpcError] with {}
+pub fn decodeStreamStrict input =
+  match @stream.runCollect (decodeMessageStream input) with
+    | @result.Ok msgs -> msgs
+    | @result.Err rpcErr -> raiseRpcError rpcErr
+
+pub fn encodeMessagesToStream : Array Message -> @stream.Stream String RpcErrorPayload Unit
+pub fn encodeMessagesToStream msgs =
+  encodeMessageStream (@stream.fromArray msgs)

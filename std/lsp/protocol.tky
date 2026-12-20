@@ -1,0 +1,385 @@
+-- Sans-IO LSP 3.17 client/server lifecycle state machine, framing & message constructors (@lsp)
+
+pub(all) type LifecyclePhase =
+  | Uninitialized
+  | Initializing
+  | Running
+  | ShuttingDown
+  | Exited
+
+pub fn lifecyclePhaseToString : LifecyclePhase -> String
+pub fn lifecyclePhaseToString p =
+  match p with
+    | Uninitialized -> "Uninitialized"
+    | Initializing -> "Initializing"
+    | Running -> "Running"
+    | ShuttingDown -> "ShuttingDown"
+    | Exited -> "Exited"
+
+pub(all) record LspSession {
+  phase : LifecyclePhase,
+  nextRequestId : Int,
+  tracker : @jsonrpc.PendingTracker,
+  serverCapabilities : @option.Option ServerCapabilities,
+  decoder : @jsonrpc.FrameDecoder,
+  exitCode : @option.Option Int
+}
+
+pub fn newSession : Unit -> LspSession
+pub fn newSession () =
+  LspSession {
+    phase = Uninitialized,
+    nextRequestId = 1,
+    tracker = @jsonrpc.emptyTracker (),
+    serverCapabilities = @option.None,
+    decoder = @jsonrpc.newDecoder (),
+    exitCode = @option.None
+  }
+
+pub fn frameLspMessage : @jsonrpc.Message -> String
+pub fn frameLspMessage msg =
+  @jsonrpc.encodeFrame msg
+
+-- ---- Client Sans-IO Lifecycle Transitions (! [LspError] with {}) ----
+
+pub fn beginInitialize :
+  LspSession -> InitializeParams ->
+  (LspSession, @jsonrpc.RequestId, String) ! [LspError] with {}
+pub fn beginInitialize session params =
+  match session.phase with
+    | Uninitialized ->
+      let reqId = @jsonrpc.IdInt session.nextRequestId
+      let req = @jsonrpc.makeRequest reqId "initialize" (@option.Some (initializeParamsToJson params))
+      let nextTracker =
+        @jsonrpc.registerOutgoing session.tracker req
+          |> catch
+            | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+              raiseLspFromRpc "initialize" code message detail
+      let framed = frameLspMessage (@jsonrpc.MsgRequest req)
+      let nextSession = LspSession {
+        phase = Initializing,
+        nextRequestId = session.nextRequestId + 1,
+        tracker = nextTracker,
+        serverCapabilities = session.serverCapabilities,
+        decoder = session.decoder,
+        exitCode = session.exitCode
+      }
+      (nextSession, reqId, framed)
+    | _ ->
+      raiseLspError InvalidLifecycleTransition (@jsonrpc.codeInvalidRequest ()) ("cannot initialize from phase " ++ lifecyclePhaseToString session.phase) "initialize"
+
+pub fn handleInitializeResponse :
+  LspSession -> @jsonrpc.Response ->
+  (LspSession, InitializeResult, String) ! [LspError] with {}
+pub fn handleInitializeResponse session resp =
+  match session.phase with
+    | Initializing ->
+      let (nextTracker, method) =
+        @jsonrpc.resolveIncoming session.tracker resp
+          |> catch
+            | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+              raiseLspFromRpc "initialize" code message detail
+      if method != "initialize" then
+        raiseLspError InvalidLifecycleTransition (@jsonrpc.codeInvalidRequest ()) ("expected initialize response, got " ++ method) method
+      else
+        match resp.errObj with
+          | @option.Some eo ->
+            raiseLspError RpcTransportError eo.code eo.message "initialize"
+          | @option.None ->
+            let rawResult =
+              match resp.resultVal with
+                | @option.Some v -> v
+                | @option.None -> @json.JNull
+            let initRes = initializeResultFromJson rawResult
+            let initNotif = @jsonrpc.makeNotification "initialized" (@option.Some (@json.JObject (@map.empty ())))
+            let framedNotif = frameLspMessage (@jsonrpc.MsgNotification initNotif)
+            let nextSession = LspSession {
+              phase = Running,
+              nextRequestId = session.nextRequestId,
+              tracker = nextTracker,
+              serverCapabilities = @option.Some initRes.capabilities,
+              decoder = session.decoder,
+              exitCode = session.exitCode
+            }
+            (nextSession, initRes, framedNotif)
+    | _ ->
+      raiseLspError InvalidLifecycleTransition (@jsonrpc.codeInvalidRequest ()) ("unexpected initialize response in phase " ++ lifecyclePhaseToString session.phase) "initialize"
+
+fn ensureRunning : LifecyclePhase -> String -> Unit ! [LspError]
+fn ensureRunning phase method =
+  match phase with
+    | Running -> ()
+    | Uninitialized ->
+      raiseLspError ServerNotInitialized (@jsonrpc.codeServerNotInitialized ()) "LSP server not initialized" method
+    | Initializing ->
+      raiseLspError ServerNotInitialized (@jsonrpc.codeServerNotInitialized ()) "LSP server initialization still in progress" method
+    | ShuttingDown ->
+      raiseLspError ServerShuttingDown (@jsonrpc.codeInvalidRequest ()) "LSP server is shutting down" method
+    | Exited ->
+      raiseLspError ServerExited (@jsonrpc.codeInvalidRequest ()) "LSP server has already exited" method
+
+pub fn sendRequest :
+  LspSession -> String -> @option.Option @json.JsonValue ->
+  (LspSession, @jsonrpc.RequestId, String) ! [LspError] with {}
+pub fn sendRequest session method params =
+  let _ = ensureRunning session.phase method
+  let reqId = @jsonrpc.IdInt session.nextRequestId
+  let req = @jsonrpc.makeRequest reqId method params
+  let nextTracker =
+    @jsonrpc.registerOutgoing session.tracker req
+      |> catch
+        | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+          raiseLspFromRpc method code message detail
+  let framed = frameLspMessage (@jsonrpc.MsgRequest req)
+  let nextSession = LspSession {
+    phase = session.phase,
+    nextRequestId = session.nextRequestId + 1,
+    tracker = nextTracker,
+    serverCapabilities = session.serverCapabilities,
+    decoder = session.decoder,
+    exitCode = session.exitCode
+  }
+  (nextSession, reqId, framed)
+
+pub fn sendNotification :
+  LspSession -> String -> @option.Option @json.JsonValue ->
+  (LspSession, String) ! [LspError] with {}
+pub fn sendNotification session method params =
+  let _ = ensureRunning session.phase method
+  let notif = @jsonrpc.makeNotification method params
+  (session, frameLspMessage (@jsonrpc.MsgNotification notif))
+
+pub fn handleResponse :
+  LspSession -> @jsonrpc.Response ->
+  (LspSession, String) ! [LspError] with {}
+pub fn handleResponse session resp =
+  let (nextTracker, method) =
+    @jsonrpc.resolveIncoming session.tracker resp
+      |> catch
+        | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+          raiseLspFromRpc "" code message detail
+  let nextSession = LspSession {
+    phase = session.phase,
+    nextRequestId = session.nextRequestId,
+    tracker = nextTracker,
+    serverCapabilities = session.serverCapabilities,
+    decoder = session.decoder,
+    exitCode = session.exitCode
+  }
+  (nextSession, method)
+
+pub fn beginShutdown :
+  LspSession ->
+  (LspSession, @jsonrpc.RequestId, String) ! [LspError] with {}
+pub fn beginShutdown session =
+  let _ = ensureRunning session.phase "shutdown"
+  let reqId = @jsonrpc.IdInt session.nextRequestId
+  let req = @jsonrpc.makeRequest reqId "shutdown" (@option.Some @json.JNull)
+  let nextTracker =
+    @jsonrpc.registerOutgoing session.tracker req
+      |> catch
+        | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+          raiseLspFromRpc "shutdown" code message detail
+  let framed = frameLspMessage (@jsonrpc.MsgRequest req)
+  let nextSession = LspSession {
+    phase = ShuttingDown,
+    nextRequestId = session.nextRequestId + 1,
+    tracker = nextTracker,
+    serverCapabilities = session.serverCapabilities,
+    decoder = session.decoder,
+    exitCode = session.exitCode
+  }
+  (nextSession, reqId, framed)
+
+pub fn handleShutdownResponse :
+  LspSession -> @jsonrpc.Response ->
+  LspSession ! [LspError] with {}
+pub fn handleShutdownResponse session resp =
+  match session.phase with
+    | ShuttingDown ->
+      let (nextTracker, method) =
+        @jsonrpc.resolveIncoming session.tracker resp
+          |> catch
+            | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+              raiseLspFromRpc "shutdown" code message detail
+      if method != "shutdown" then
+        raiseLspError InvalidLifecycleTransition (@jsonrpc.codeInvalidRequest ()) ("expected shutdown response, got " ++ method) method
+      else
+        match resp.errObj with
+          | @option.Some eo ->
+            raiseLspError RpcTransportError eo.code eo.message "shutdown"
+          | @option.None ->
+            LspSession {
+              phase = ShuttingDown,
+              nextRequestId = session.nextRequestId,
+              tracker = nextTracker,
+              serverCapabilities = session.serverCapabilities,
+              decoder = session.decoder,
+              exitCode = session.exitCode
+            }
+    | _ ->
+      raiseLspError InvalidLifecycleTransition (@jsonrpc.codeInvalidRequest ()) ("unexpected shutdown response in phase " ++ lifecyclePhaseToString session.phase) "shutdown"
+
+pub fn sendExit :
+  LspSession ->
+  (LspSession, String) ! [LspError] with {}
+pub fn sendExit session =
+  match session.phase with
+    | Exited ->
+      raiseLspError ServerExited (@jsonrpc.codeInvalidRequest ()) "LSP session already exited" "exit"
+    | _ ->
+      let isClean =
+        match session.phase with
+          | ShuttingDown -> @jsonrpc.pendingCount session.tracker == 0
+          | _ -> false
+      let exitNotif = @jsonrpc.makeNotification "exit" (@option.Some @json.JNull)
+      let framed = frameLspMessage (@jsonrpc.MsgNotification exitNotif)
+      let nextSession = LspSession {
+        phase = Exited,
+        nextRequestId = session.nextRequestId,
+        tracker = session.tracker,
+        serverCapabilities = session.serverCapabilities,
+        decoder = session.decoder,
+        exitCode = @option.Some (if isClean then 0 else 1)
+      }
+      (nextSession, framed)
+
+pub fn receiveChunk :
+  LspSession -> String ->
+  (LspSession, Array @jsonrpc.Message) ! [LspError] with {}
+pub fn receiveChunk session chunk =
+  let (nextDec, msgs) =
+    @jsonrpc.feedMessages session.decoder chunk
+      |> catch
+        | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+          raiseLspFromRpc "" code message detail
+  let nextSession = LspSession {
+    phase = session.phase,
+    nextRequestId = session.nextRequestId,
+    tracker = session.tracker,
+    serverCapabilities = session.serverCapabilities,
+    decoder = nextDec,
+    exitCode = session.exitCode
+  }
+  (nextSession, msgs)
+
+-- ---- Server Sans-IO Lifecycle Dispatch (ready for compiler/lsp adoption) ----
+
+pub(all) record ServerState {
+  phase : LifecyclePhase,
+  capabilities : ServerCapabilities,
+  serverInfo : ServerInfo
+}
+
+pub fn newServerState : ServerCapabilities -> ServerInfo -> ServerState
+pub fn newServerState capabilities serverInfo =
+  ServerState {
+    phase = Uninitialized,
+    capabilities = capabilities,
+    serverInfo = serverInfo
+  }
+
+pub fn serverDispatch :
+  ServerState -> @jsonrpc.Router -> @jsonrpc.Message ->
+  (ServerState, @option.Option @jsonrpc.Response, Bool)
+pub fn serverDispatch st router msg =
+  match msg with
+    | @jsonrpc.MsgResponse _ -> (st, @option.None, true)
+    | @jsonrpc.MsgNotification notif ->
+      match notif.method with
+        | "initialized" ->
+          let nextPhase =
+            match st.phase with
+              | Initializing -> Running
+              | _ -> st.phase
+          (ServerState { phase = nextPhase, capabilities = st.capabilities, serverInfo = st.serverInfo }, @option.None, true)
+        | "exit" ->
+          (ServerState { phase = Exited, capabilities = st.capabilities, serverInfo = st.serverInfo }, @option.None, false)
+        | _ ->
+          match st.phase with
+            | Running ->
+              let _ = @jsonrpc.dispatchMessage router msg
+              (st, @option.None, true)
+            | _ -> (st, @option.None, true)
+    | @jsonrpc.MsgRequest req ->
+      match req.method with
+        | "initialize" ->
+          match st.phase with
+            | Uninitialized ->
+              let resObj = InitializeResult {
+                capabilities = st.capabilities,
+                serverInfo = @option.Some st.serverInfo
+              }
+              let resp = @jsonrpc.responseOk req.id (initializeResultToJson resObj)
+              (ServerState { phase = Initializing, capabilities = st.capabilities, serverInfo = st.serverInfo }, @option.Some resp, true)
+            | _ ->
+              let resp = @jsonrpc.responseErrCode req.id (@jsonrpc.codeInvalidRequest ()) "server already initialized" @option.None
+              (st, @option.Some resp, true)
+        | "shutdown" ->
+          match st.phase with
+            | Running ->
+              let resp = @jsonrpc.responseOk req.id @json.JNull
+              (ServerState { phase = ShuttingDown, capabilities = st.capabilities, serverInfo = st.serverInfo }, @option.Some resp, true)
+            | _ ->
+              let resp = @jsonrpc.responseErrCode req.id (@jsonrpc.codeServerNotInitialized ()) "cannot shutdown in current phase" @option.None
+              (st, @option.Some resp, true)
+        | _ ->
+          match st.phase with
+            | Uninitialized ->
+              let resp = @jsonrpc.responseErrCode req.id (@jsonrpc.codeServerNotInitialized ()) "server not initialized" @option.None
+              (st, @option.Some resp, true)
+            | Initializing ->
+              let resp = @jsonrpc.responseErrCode req.id (@jsonrpc.codeServerNotInitialized ()) "server initialization incomplete" @option.None
+              (st, @option.Some resp, true)
+            | ShuttingDown ->
+              let resp = @jsonrpc.responseErrCode req.id (@jsonrpc.codeInvalidRequest ()) "server is shutting down" @option.None
+              (st, @option.Some resp, true)
+            | Exited ->
+              let resp = @jsonrpc.responseErrCode req.id (@jsonrpc.codeInvalidRequest ()) "server has exited" @option.None
+              (st, @option.Some resp, true)
+            | Running ->
+              (st, @jsonrpc.dispatchMessage router msg, true)
+
+-- ---- LSP Response & Notification Constructors ----
+
+pub fn publishDiagnosticsNotification : String -> Array Diagnostic -> @jsonrpc.Message
+pub fn publishDiagnosticsNotification uri diagnostics =
+  let p = PublishDiagnosticsParams { uri = uri, version = @option.None, diagnostics = diagnostics }
+  @jsonrpc.MsgNotification (@jsonrpc.makeNotification "textDocument/publishDiagnostics" (@option.Some (publishDiagnosticsParamsToJson p)))
+
+pub fn hoverResponse : @jsonrpc.RequestId -> Hover -> @jsonrpc.Message
+pub fn hoverResponse id hover =
+  @jsonrpc.MsgResponse (@jsonrpc.responseOk id (hoverToJson hover))
+
+pub fn locationResponse : @jsonrpc.RequestId -> Location -> @jsonrpc.Message
+pub fn locationResponse id loc =
+  @jsonrpc.MsgResponse (@jsonrpc.responseOk id (locationToJson loc))
+
+fn encodeCompletionsLoop : Array CompletionItem -> Int -> Int -> Array @json.JsonValue -> @json.JsonValue
+fn encodeCompletionsLoop items i n acc =
+  if i >= n then @json.JArray acc
+  else encodeCompletionsLoop items (i + 1) n (@array.push acc (completionItemToJson (@array.get items i)))
+
+pub fn completionResponse : @jsonrpc.RequestId -> Array CompletionItem -> @jsonrpc.Message
+pub fn completionResponse id items =
+  let emptyVals : Array @json.JsonValue = @array.empty ()
+  @jsonrpc.MsgResponse (@jsonrpc.responseOk id (encodeCompletionsLoop items 0 (@array.len items) emptyVals))
+
+fn encodeCodeLensesLoop : Array CodeLens -> Int -> Int -> Array @json.JsonValue -> @json.JsonValue
+fn encodeCodeLensesLoop lenses i n acc =
+  if i >= n then @json.JArray acc
+  else encodeCodeLensesLoop lenses (i + 1) n (@array.push acc (codeLensToJson (@array.get lenses i)))
+
+pub fn codeLensResponse : @jsonrpc.RequestId -> Array CodeLens -> @jsonrpc.Message
+pub fn codeLensResponse id lenses =
+  let emptyVals : Array @json.JsonValue = @array.empty ()
+  @jsonrpc.MsgResponse (@jsonrpc.responseOk id (encodeCodeLensesLoop lenses 0 (@array.len lenses) emptyVals))
+
+pub fn decodeLspStream :
+  @stream.Stream String @jsonrpc.RpcErrorPayload Unit ->
+  Array @jsonrpc.Message ! [LspError] with {}
+pub fn decodeLspStream input =
+  @jsonrpc.decodeStreamStrict input
+    |> catch
+      | @jsonrpc.JsonRpcError { kind = _, code, message, detail } ->
+        raiseLspFromRpc "" code message detail

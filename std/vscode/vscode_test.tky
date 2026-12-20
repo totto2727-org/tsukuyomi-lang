@@ -1,0 +1,144 @@
+-- Blackbox tests for std/vscode (@vscode) capabilities and Scope<->Disposable LIFO disposal
+
+test "all 5 Vscode capabilities and WorkspaceEdit work headlessly" =
+  let mockLayer =
+    @vscode.MockVscodeWindowLayer
+      |> Layer.provideMerge @vscode.MockVscodeWorkspaceLayer
+      |> Layer.provideMerge @vscode.MockVscodeCommandsLayer
+      |> Layer.provideMerge @vscode.MockVscodeLanguageClientLayer
+      |> Layer.provideMerge @vscode.MockVscodeEnvLayer
+
+  let flowOk =
+    (
+      let _ = @vscode.VscodeEnv.clipboardWriteText "hello-tky"
+      let clip = @vscode.VscodeEnv.clipboardReadText ()
+      let _ = @test.assertEq clip "hello-tky"
+      let _ =
+        match @vscode.showQuickPickOption ["native", "wasm"] "Target" with
+          | @option.Some chosen -> @test.assertEq chosen "native"
+          | @option.None -> @test.assertTrue false
+      let _ =
+        match @vscode.showInputBoxOption (@vscode.InputBoxOptions { prompt = "Name", placeHolder = "", value = "" }) with
+          | @option.Some txt -> @test.assertEq txt "mock-input"
+          | @option.None -> @test.assertTrue false
+      let edit = @lsp.WorkspaceEdit {
+        changes = @map.set (@map.empty ()) "file:///ws/a.tky" (@array.fromList [
+          @lsp.TextEdit {
+            range = @lsp.Range {
+              start = @lsp.Position { line = 0, character = 0 },
+              endPos = @lsp.Position { line = 0, character = 3 }
+            },
+            newText = "pub"
+          }
+        ])
+      }
+      let _ = @vscode.applyLspWorkspaceEdit edit
+      let resStr = @vscode.executeVscodeCommand "tsukuyomi.check" "[]"
+      let _ = @test.assertEq resStr "tsukuyomi.check"
+      true
+    )
+      |> catch
+        | @vscode.VscodeError { kind = _, code = _, message = _, detail = _ } -> false
+      |> Effect.provide mockLayer
+  @test.assertTrue flowOk
+
+test "Scope <-> Disposable disposes in strict LIFO order on normal exit, error, and double-close" =
+  let mockLayer =
+    @vscode.MockVscodeWindowLayer
+      |> Layer.provideMerge @vscode.MockVscodeWorkspaceLayer
+      |> Layer.provideMerge @vscode.MockVscodeCommandsLayer
+      |> Layer.provideMerge @vscode.MockVscodeLanguageClientLayer
+      |> Layer.provideMerge @vscode.MockVscodeEnvLayer
+  let (val, events) =
+    @vscode.withVscodeScopeLog (\ds ->
+      let outCh = @vscode.scopedOutputChannel ds "Tsukuyomi"
+      let _ = @vscode.VscodeWindow.appendOutputLine outCh.handleId "boot"
+      let _ = @vscode.scopedStatusBarItem ds "tky: ready" "left" 10
+      let _ = @vscode.scopedFileWatcher ds "**/*.tky"
+      let _ = @vscode.scopedRegisterCommand ds "tsukuyomi.check"
+      let opts = @vscode.LanguageClientOptions {
+        clientId = "tsukuyomi",
+        name = "Tsukuyomi LSP",
+        command = "tky",
+        args = @array.fromList ["lsp"],
+        cwd = "/ws",
+        envHints = @map.empty (),
+        trace = "off",
+        documentSelector = @array.fromList ["tsukuyomi"]
+      }
+      let lc = @vscode.scopedLanguageClient ds opts
+      let _ = @vscode.sendLspNotification lc.handleId "initialized" @option.None
+      let _ = @vscode.sendLspRequest lc.handleId "textDocument/hover" @option.None
+      "done")
+      |> catch
+        | @vscode.VscodeError { kind = _, code = _, message = _, detail = _ } ->
+          ("err", @array.empty ())
+      |> Effect.provide mockLayer
+  let _ = @test.assertEq val "done"
+  let _ = @test.assertEq (@array.len events) 5
+  let ev0 = @array.get events 0
+  let ev1 = @array.get events 1
+  let ev2 = @array.get events 2
+  let ev3 = @array.get events 3
+  let ev4 = @array.get events 4
+  let _ = @test.assertEq (@vscode.disposableKindToString ev0.kind) "languageClient"
+  let _ = @test.assertEq (@vscode.disposableKindToString ev1.kind) "command"
+  let _ = @test.assertEq (@vscode.disposableKindToString ev2.kind) "fileWatcher"
+  let _ = @test.assertEq (@vscode.disposableKindToString ev3.kind) "statusBar"
+  let _ = @test.assertEq (@vscode.disposableKindToString ev4.kind) "outputChannel"
+
+  -- Error path still runs LIFO disposal and double-close is idempotent
+  let log = @mutableArray.new ()
+  let errCaught =
+    @vscode.withDisposableScope (\ds ->
+      let _ = @vscode.registerDisposable ds @vscode.DispOutputChannel "out" (\() -> @mutableArray.push log "out")
+      let _ = @vscode.registerDisposable ds @vscode.DispStatusBar "bar" (\() -> @mutableArray.push log "bar")
+      let _ = @vscode.registerDisposable ds @vscode.DispLanguageClient "lsp" (\() -> @mutableArray.push log "lsp")
+      @vscode.raiseVscodeError @vscode.CommandExecutionFailed "BOOM" "boom" "")
+      |> catch
+        | @vscode.VscodeError { kind, code = _, message = _, detail = _ } ->
+          @vscode.vscodeErrorKindToString kind == "CommandExecutionFailed"
+  let _ = @test.assertTrue errCaught
+  let _ = @test.assertEq (@mutableArray.toList log) ["lsp", "bar", "out"]
+  let _ = @mutableArray.clear log
+
+  -- Closed scope rejects new registration with ScopeClosed and double-close never double-disposes
+  let ds2 = @vscode.newDisposableScope ()
+  let runs = @ref.new 0
+  let _ =
+    (let _ = @vscode.registerDisposable ds2 @vscode.DispCustom "once" (\() ->
+       let _ = @ref.inc runs
+       ())
+     ())
+      |> catch
+        | @vscode.VscodeError { kind = _, code = _, message = _, detail = _ } -> ()
+  let evs1 = @vscode.closeDisposableScope ds2
+  let evs2 = @vscode.closeDisposableScope ds2
+  let _ = @test.assertEq (@array.len evs1) 1
+  let _ = @test.assertEq (@array.len evs2) 1
+  let _ = @test.assertEq (@ref.get runs) 1
+  let rejected =
+    (let _ = @vscode.registerDisposable ds2 @vscode.DispCustom "late" (\() -> ())
+     false)
+      |> catch
+        | @vscode.VscodeError { kind, code = _, message = _, detail = _ } ->
+          @vscode.vscodeErrorKindToString kind == "ScopeClosed"
+  let _ = @vscode.releaseDisposableScope ds2
+  @test.assertTrue rejected
+
+test "Scope <-> Disposable runs LIFO disposal on fiber interruption" =
+  let log = @mutableArray.new ()
+  let timedOut =
+    (@clock.timeout 25 (\() ->
+      @vscode.withDisposableScope (\ds ->
+        let _ = @vscode.registerDisposable ds @vscode.DispOutputChannel "out" (\() -> @mutableArray.push log "out")
+        let _ = @vscode.registerDisposable ds @vscode.DispCommand "cmd" (\() -> @mutableArray.push log "cmd")
+        let _ = @vscode.registerDisposable ds @vscode.DispLanguageClient "lsp" (\() -> @mutableArray.push log "lsp")
+        let _ = @clock.sleepMs 500
+        "never")))
+      |> catch
+        | TimeoutError { message = _ } -> "timed-out"
+        | @vscode.VscodeError { kind = _, code = _, message = _, detail = _ } -> "vscode-err"
+  let _ = @test.assertEq timedOut "timed-out"
+  let _ = @test.assertEq (@mutableArray.toList log) ["lsp", "cmd", "out"]
+  @mutableArray.clear log

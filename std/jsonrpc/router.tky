@@ -1,0 +1,164 @@
+-- Typed JSON-RPC 2.0 method router, Schema adapters, and correlation tracker (@jsonrpc)
+
+pub(all) record Router {
+  requestHandlers : Map String (Request -> @json.JsonValue ! [JsonRpcError]),
+  notificationHandlers : Map String (Notification -> Unit ! [JsonRpcError])
+}
+
+pub fn emptyRouter : Unit -> Router
+pub fn emptyRouter () =
+  let reqs : Map String (Request -> @json.JsonValue ! [JsonRpcError]) = @map.empty ()
+  let notifs : Map String (Notification -> Unit ! [JsonRpcError]) = @map.empty ()
+  Router { requestHandlers = reqs, notificationHandlers = notifs }
+
+pub fn onRequest : Router -> String -> (Request -> @json.JsonValue ! [JsonRpcError]) -> Router
+pub fn onRequest router method handler =
+  Router {
+    requestHandlers = @map.set router.requestHandlers method handler,
+    notificationHandlers = router.notificationHandlers
+  }
+
+pub fn onTypedRequest :
+  Router -> String -> @schema.Schema p -> @schema.Schema r ->
+  (p -> r ! [JsonRpcError]) -> Router
+pub fn onTypedRequest router method paramSchema resultSchema handler =
+  let wrapped : Request -> @json.JsonValue ! [JsonRpcError] = \req ->
+    let Request { id = _, method = _, params } = req
+    let rawParams =
+      match params with
+        | @option.Some p -> p
+        | @option.None -> @json.JNull
+    let dec = paramSchema.decodeJson
+    let enc = resultSchema.encodeJson
+    let parsed =
+      dec rawParams
+        |> catch
+          | @schema.DecodeError { path, message } ->
+            raise (JsonRpcError { kind = InvalidParams, code = codeInvalidParams (), message = "invalid params for " ++ method, detail = path ++ ": " ++ message })
+    let outVal = handler parsed
+    enc outVal
+  onRequest router method wrapped
+
+pub fn onNotification : Router -> String -> (Notification -> Unit ! [JsonRpcError]) -> Router
+pub fn onNotification router method handler =
+  Router {
+    requestHandlers = router.requestHandlers,
+    notificationHandlers = @map.set router.notificationHandlers method handler
+  }
+
+pub fn onTypedNotification :
+  Router -> String -> @schema.Schema p ->
+  (p -> Unit ! [JsonRpcError]) -> Router
+pub fn onTypedNotification router method paramSchema handler =
+  let wrapped : Notification -> Unit ! [JsonRpcError] = \notif ->
+    let Notification { method = _, params } = notif
+    let rawParams =
+      match params with
+        | @option.Some p -> p
+        | @option.None -> @json.JNull
+    let dec = paramSchema.decodeJson
+    let parsed =
+      dec rawParams
+        |> catch
+          | @schema.DecodeError { path, message } ->
+            raise (JsonRpcError { kind = InvalidParams, code = codeInvalidParams (), message = "invalid notification params for " ++ method, detail = path ++ ": " ++ message })
+    handler parsed
+  onNotification router method wrapped
+
+fn dispatchRequest : Router -> Request -> Response
+fn dispatchRequest router req =
+  if @map.has router.requestHandlers req.method then
+    let defaultHandler = \_r -> raise (JsonRpcError { kind = MethodNotFound, code = codeMethodNotFound (), message = "method not found: " ++ req.method, detail = "" })
+    let handler = @map.getOr router.requestHandlers req.method defaultHandler
+    (responseOk req.id (handler req))
+      |> catch
+        | JsonRpcError { kind, code, message, detail } ->
+          let eo = errorObjectFromRpcError kind code message detail
+          responseErr req.id eo
+  else
+    responseErrCode req.id (codeMethodNotFound ()) ("method not found: " ++ req.method) @option.None
+
+fn dispatchNotification : Router -> Notification -> Unit
+fn dispatchNotification router notif =
+  if @map.has router.notificationHandlers notif.method then
+    let defaultHandler = \_n -> ()
+    let handler = @map.getOr router.notificationHandlers notif.method defaultHandler
+    (handler notif)
+      |> catch
+        | JsonRpcError { kind = _, code = _, message = _, detail = _ } -> ()
+  else
+    ()
+
+pub fn dispatchMessage : Router -> Message -> @option.Option Response
+pub fn dispatchMessage router msg =
+  match msg with
+    | MsgRequest req -> @option.Some (dispatchRequest router req)
+    | MsgNotification notif ->
+      let _ = dispatchNotification router notif
+      @option.None
+    | MsgResponse _ -> @option.None
+
+fn dispatchBatchLoop : Router -> Array Message -> Int -> Int -> Array Message -> Array Message
+fn dispatchBatchLoop router msgs i n acc =
+  if i >= n then acc
+  else
+    let nextAcc =
+      match dispatchMessage router (@array.get msgs i) with
+        | @option.Some resp -> @array.push acc (MsgResponse resp)
+        | @option.None -> acc
+    dispatchBatchLoop router msgs (i + 1) n nextAcc
+
+pub fn dispatchPacket : Router -> Packet -> @option.Option Packet
+pub fn dispatchPacket router pkt =
+  match pkt with
+    | Single msg ->
+      match dispatchMessage router msg with
+        | @option.Some resp -> @option.Some (Single (MsgResponse resp))
+        | @option.None -> @option.None
+    | Batch msgs ->
+      let emptyOut : Array Message = @array.empty ()
+      let responses = dispatchBatchLoop router msgs 0 (@array.len msgs) emptyOut
+      if @array.len responses == 0 then
+        @option.None
+      else
+        @option.Some (Batch responses)
+
+-- ---- Request / Response Correlation Tracker ----
+
+pub(all) record PendingTracker {
+  pending : Map String String
+}
+
+pub fn emptyTracker : Unit -> PendingTracker
+pub fn emptyTracker () =
+  let m : Map String String = @map.empty ()
+  PendingTracker { pending = m }
+
+pub fn pendingCount : PendingTracker -> Int
+pub fn pendingCount tr =
+  @map.len tr.pending
+
+pub fn hasPending : PendingTracker -> RequestId -> Bool
+pub fn hasPending tr id =
+  @map.has tr.pending (requestIdKey id)
+
+pub fn registerOutgoing : PendingTracker -> Request -> PendingTracker ! [JsonRpcError]
+pub fn registerOutgoing tr req =
+  match req.id with
+    | IdNull ->
+      raise (JsonRpcError { kind = InvalidRequest, code = codeInvalidRequest (), message = "outgoing request id cannot be null", detail = req.method })
+    | _ ->
+      let key = requestIdKey req.id
+      if @map.has tr.pending key then
+        raise (JsonRpcError { kind = DuplicateCorrelationId, code = codeInvalidRequest (), message = "duplicate in-flight request id", detail = key })
+      else
+        PendingTracker { pending = @map.set tr.pending key req.method }
+
+pub fn resolveIncoming : PendingTracker -> Response -> (PendingTracker, String) ! [JsonRpcError]
+pub fn resolveIncoming tr resp =
+  let key = requestIdKey resp.id
+  if not (@map.has tr.pending key) then
+    raise (JsonRpcError { kind = UnknownResponseId, code = codeInvalidRequest (), message = "unmatched response id", detail = key })
+  else
+    let method = @map.getOr tr.pending key ""
+    (PendingTracker { pending = @map.remove tr.pending key }, method)

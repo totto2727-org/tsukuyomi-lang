@@ -1,0 +1,374 @@
+-- Scope <-> Disposable deterministic LIFO lifecycle and high-level typed VS Code helpers (@vscode)
+
+-- Phase encoding: 0 = Open, 1 = Closing, 2 = Closed
+pub record DisposableScope {
+  mu : Semaphore,
+  phaseRef : Ref,
+  nextId : Ref,
+  entries : MutableArray (Disposable, Unit -> Unit),
+  disposedIds : MutableArray Int,
+  disposedLog : MutableArray DisposalEvent
+}
+
+pub fn newDisposableScope : Unit -> DisposableScope
+pub fn newDisposableScope () =
+  DisposableScope {
+    mu = @semaphore.make 1,
+    phaseRef = @ref.new 0,
+    nextId = @ref.new 0,
+    entries = @mutableArray.new (),
+    disposedIds = @mutableArray.new (),
+    disposedLog = @mutableArray.new ()
+  }
+
+fn containsIntLoop : MutableArray Int -> Int -> Int -> Int -> Bool
+fn containsIntLoop arr target i n =
+  if i >= n then false
+  else if @mutableArray.get arr i == target then true
+  else containsIntLoop arr target (i + 1) n
+
+fn copyEntriesWithoutLoop :
+  MutableArray (Disposable, Unit -> Unit) -> Int -> Int -> Int ->
+  MutableArray (Disposable, Unit -> Unit) -> Bool ->
+  (Bool, Unit -> Unit, DisposalEvent)
+fn copyEntriesWithoutLoop src i n targetId out found =
+  if i >= n then
+    (found, \() -> (), DisposalEvent { id = -1, kind = DispCustom, label = "" })
+  else
+    let entry = @mutableArray.get src i
+    let (disp, fnRel) = entry
+    if not found && disp.id == targetId then
+      let ev = DisposalEvent { id = disp.id, kind = disp.kind, label = disp.label }
+      let (f2, _, _) = copyEntriesWithoutLoop src (i + 1) n targetId out true
+      let _ = f2
+      (true, fnRel, ev)
+    else
+      let _ = @mutableArray.push out entry
+      copyEntriesWithoutLoop src (i + 1) n targetId out found
+
+pub fn registerDisposable :
+  DisposableScope -> DisposableKind -> String -> (Unit -> Unit) ->
+  Disposable ! [VscodeError]
+pub fn registerDisposable ds kind label releaseFn =
+  let DisposableScope { mu, phaseRef, nextId, entries, disposedIds = _, disposedLog = _ } = ds
+  let (ok, disp) =
+    @semaphore.withPermits mu 1 (\() ->
+      if @ref.get phaseRef != 0 then
+        (false, Disposable { id = -1, kind = kind, label = label })
+      else
+        let id = @ref.inc nextId
+        let d = Disposable { id = id, kind = kind, label = label }
+        let _ = @mutableArray.push entries (d, releaseFn)
+        (true, d))
+  if ok then
+    disp
+  else
+    raiseVscodeError ScopeClosed "SCOPE_CLOSED" ("cannot register disposable `" ++ label ++ "` on closed scope") (disposableKindToString kind)
+
+pub fn disposeDisposableById : DisposableScope -> Int -> Bool
+pub fn disposeDisposableById ds targetId =
+  let DisposableScope { mu, phaseRef = _, nextId = _, entries, disposedIds, disposedLog } = ds
+  let (shouldRun, releaseFn) =
+    @semaphore.withPermits mu 1 (\() ->
+      if containsIntLoop disposedIds targetId 0 (@mutableArray.len disposedIds) then
+        (false, \() -> ())
+      else
+        let n = @mutableArray.len entries
+        let kept = @mutableArray.new ()
+        let (found, fnRel, ev) = copyEntriesWithoutLoop entries 0 n targetId kept false
+        if found then
+          let _ = @mutableArray.clear entries
+          let _ = refillEntriesLoop kept 0 (@mutableArray.len kept) entries
+          let _ = @mutableArray.clear kept
+          let _ = @mutableArray.push disposedIds targetId
+          let _ = @mutableArray.push disposedLog ev
+          (true, fnRel)
+        else
+          let _ = @mutableArray.clear kept
+          (false, \() -> ()))
+  if shouldRun then
+    let _ = releaseFn ()
+    true
+  else
+    false
+
+fn refillEntriesLoop :
+  MutableArray (Disposable, Unit -> Unit) -> Int -> Int ->
+  MutableArray (Disposable, Unit -> Unit) -> Unit
+fn refillEntriesLoop src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    refillEntriesLoop src (i + 1) n dst
+
+fn collectLifoLoop :
+  MutableArray (Disposable, Unit -> Unit) -> Int ->
+  MutableArray Int -> MutableArray DisposalEvent ->
+  Array (Unit -> Unit) -> Array (Unit -> Unit)
+fn collectLifoLoop entries idx disposedIds disposedLog acc =
+  if idx < 0 then
+    acc
+  else
+    let (disp, relFn) = @mutableArray.get entries idx
+    let already = containsIntLoop disposedIds disp.id 0 (@mutableArray.len disposedIds)
+    let nextAcc =
+      if already then
+        acc
+      else
+        let _ = @mutableArray.push disposedIds disp.id
+        let _ = @mutableArray.push disposedLog (DisposalEvent { id = disp.id, kind = disp.kind, label = disp.label })
+        @array.push acc relFn
+    collectLifoLoop entries (idx - 1) disposedIds disposedLog nextAcc
+
+fn runReleaseFnsLoop : Array (Unit -> Unit) -> Int -> Int -> Unit
+fn runReleaseFnsLoop fns i n =
+  if i >= n then ()
+  else
+    let relFn = @array.get fns i
+    let _ = relFn ()
+    runReleaseFnsLoop fns (i + 1) n
+
+fn snapshotLogLoop : MutableArray DisposalEvent -> Int -> Int -> Array DisposalEvent -> Array DisposalEvent
+fn snapshotLogLoop logArr i n acc =
+  if i >= n then acc
+  else snapshotLogLoop logArr (i + 1) n (@array.push acc (@mutableArray.get logArr i))
+
+pub fn disposalHistory : DisposableScope -> Array DisposalEvent
+pub fn disposalHistory ds =
+  let DisposableScope { mu, phaseRef = _, nextId = _, entries = _, disposedIds = _, disposedLog } = ds
+  @semaphore.withPermits mu 1 (\() ->
+    let emptyEvs : Array DisposalEvent = @array.empty ()
+    snapshotLogLoop disposedLog 0 (@mutableArray.len disposedLog) emptyEvs)
+
+pub fn liveDisposableCount : DisposableScope -> Int
+pub fn liveDisposableCount ds =
+  let DisposableScope { mu, phaseRef = _, nextId = _, entries, disposedIds = _, disposedLog = _ } = ds
+  @semaphore.withPermits mu 1 (\() -> @mutableArray.len entries)
+
+pub fn closeDisposableScope : DisposableScope -> Array DisposalEvent
+pub fn closeDisposableScope ds =
+  let DisposableScope { mu, phaseRef, nextId = _, entries, disposedIds, disposedLog } = ds
+  let relFns =
+    @semaphore.withPermits mu 1 (\() ->
+      if @ref.get phaseRef == 2 then
+        let emptyFns : Array (Unit -> Unit) = @array.empty ()
+        emptyFns
+      else
+        let _ = @ref.set phaseRef 1
+        let emptyFns : Array (Unit -> Unit) = @array.empty ()
+        let collected = collectLifoLoop entries (@mutableArray.len entries - 1) disposedIds disposedLog emptyFns
+        let _ = @mutableArray.clear entries
+        collected)
+  let _ = runReleaseFnsLoop relFns 0 (@array.len relFns)
+  @semaphore.withPermits mu 1 (\() ->
+    let _ = @ref.set phaseRef 2
+    let emptyEvs : Array DisposalEvent = @array.empty ()
+    snapshotLogLoop disposedLog 0 (@mutableArray.len disposedLog) emptyEvs)
+
+pub fn releaseDisposableScope : DisposableScope -> Unit
+pub fn releaseDisposableScope ds =
+  let _ = closeDisposableScope ds
+  let DisposableScope { mu, phaseRef = _, nextId = _, entries, disposedIds, disposedLog } = ds
+  @semaphore.withPermits mu 1 (\() ->
+    let _ = @mutableArray.clear entries
+    let _ = @mutableArray.clear disposedIds
+    @mutableArray.clear disposedLog)
+
+pub fn withDisposableScope : (DisposableScope -> a ! [VscodeError]) -> a ! [VscodeError]
+pub fn withDisposableScope body =
+  @scope.acquireRelease
+    (\() -> newDisposableScope ())
+    (\ds -> releaseDisposableScope ds)
+    (\ds ->
+      @scope.onInterrupt
+        (\() -> body ds)
+        (\() ->
+          let _ = closeDisposableScope ds
+          ()))
+
+pub fn withDisposableScopeLog : (DisposableScope -> a ! [VscodeError]) -> (a, Array DisposalEvent) ! [VscodeError]
+pub fn withDisposableScopeLog body =
+  @scope.acquireRelease
+    (\() -> newDisposableScope ())
+    (\ds -> releaseDisposableScope ds)
+    (\ds ->
+      @scope.onInterrupt
+        (\() ->
+          let res = body ds
+          let events = closeDisposableScope ds
+          (res, events))
+        (\() ->
+          let _ = closeDisposableScope ds
+          ()))
+
+pub fn withVscodeScope :
+  (DisposableScope -> a ! [VscodeError] with { VscodeWindow, VscodeWorkspace, VscodeCommands, VscodeLanguageClient, VscodeEnv }) ->
+  a ! [VscodeError] with { VscodeWindow, VscodeWorkspace, VscodeCommands, VscodeLanguageClient, VscodeEnv }
+pub fn withVscodeScope body =
+  @scope.acquireRelease
+    (\() -> newDisposableScope ())
+    (\ds -> releaseDisposableScope ds)
+    (\ds ->
+      @scope.onInterrupt
+        (\() -> body ds)
+        (\() ->
+          let _ = closeDisposableScope ds
+          ()))
+
+pub fn withVscodeScopeLog :
+  (DisposableScope -> a ! [VscodeError] with { VscodeWindow, VscodeWorkspace, VscodeCommands, VscodeLanguageClient, VscodeEnv }) ->
+  (a, Array DisposalEvent) ! [VscodeError] with { VscodeWindow, VscodeWorkspace, VscodeCommands, VscodeLanguageClient, VscodeEnv }
+pub fn withVscodeScopeLog body =
+  @scope.acquireRelease
+    (\() -> newDisposableScope ())
+    (\ds -> releaseDisposableScope ds)
+    (\ds ->
+      @scope.onInterrupt
+        (\() ->
+          let res = body ds
+          let events = closeDisposableScope ds
+          (res, events))
+        (\() ->
+          let _ = closeDisposableScope ds
+          ()))
+
+-- ---- Scoped Resource Acquirers (register VS Code Disposable in Scope LIFO order) ----
+
+pub fn scopedOutputChannel :
+  DisposableScope -> String -> OutputChannelHandle ! [VscodeError] with { VscodeWindow }
+pub fn scopedOutputChannel ds name =
+  let raw = VscodeWindow.createOutputChannel name
+  let hid = parseOkIntStatus raw HostBridgeError ("createOutputChannel(" ++ name ++ ")")
+  let _ = registerDisposable ds DispOutputChannel ("outputChannel:" ++ name) (\() ->
+    let _ = VscodeWindow.disposeOutputChannel hid
+    ())
+  OutputChannelHandle { handleId = hid, name = name }
+
+pub fn scopedStatusBarItem :
+  DisposableScope -> String -> String -> Int ->
+  StatusBarItemHandle ! [VscodeError] with { VscodeWindow }
+pub fn scopedStatusBarItem ds text alignment priority =
+  let raw = VscodeWindow.createStatusBarItem text alignment priority
+  let hid = parseOkIntStatus raw HostBridgeError ("createStatusBarItem(" ++ text ++ ")")
+  let _ = registerDisposable ds DispStatusBar ("statusBar:" ++ text) (\() ->
+    let _ = VscodeWindow.disposeStatusBarItem hid
+    ())
+  StatusBarItemHandle { handleId = hid, text = text, alignment = alignment, priority = priority }
+
+pub fn scopedWebviewPanel :
+  DisposableScope -> String -> String ->
+  WebviewPanelHandle ! [VscodeError] with { VscodeWindow }
+pub fn scopedWebviewPanel ds viewType title =
+  let raw = VscodeWindow.createWebviewPanel viewType title
+  let hid = parseOkIntStatus raw HostBridgeError ("createWebviewPanel(" ++ viewType ++ ")")
+  let _ = registerDisposable ds DispWebviewPanel ("webview:" ++ viewType) (\() ->
+    let _ = VscodeWindow.disposeWebviewPanel hid
+    ())
+  WebviewPanelHandle { handleId = hid, viewType = viewType, title = title }
+
+pub fn scopedFileWatcher :
+  DisposableScope -> String ->
+  FileWatcherHandle ! [VscodeError] with { VscodeWorkspace }
+pub fn scopedFileWatcher ds globPattern =
+  let raw = VscodeWorkspace.createFileWatcher globPattern
+  let hid = parseOkIntStatus raw HostBridgeError ("createFileWatcher(" ++ globPattern ++ ")")
+  let _ = registerDisposable ds DispFileWatcher ("watcher:" ++ globPattern) (\() ->
+    let _ = VscodeWorkspace.disposeFileWatcher hid
+    ())
+  FileWatcherHandle { handleId = hid, globPattern = globPattern }
+
+pub fn scopedRegisterCommand :
+  DisposableScope -> String ->
+  Disposable ! [VscodeError] with { VscodeCommands }
+pub fn scopedRegisterCommand ds commandId =
+  let raw = VscodeCommands.registerCommand commandId
+  let hid = parseOkIntStatus raw HostBridgeError ("registerCommand(" ++ commandId ++ ")")
+  registerDisposable ds DispCommand ("command:" ++ commandId) (\() ->
+    let _ = VscodeCommands.disposeCommand hid
+    ())
+
+pub fn scopedLanguageClient :
+  DisposableScope -> LanguageClientOptions ->
+  LanguageClientHandle ! [VscodeError] with { VscodeLanguageClient }
+pub fn scopedLanguageClient ds opts =
+  let specJson = languageClientOptionsToJson opts
+  let raw = VscodeLanguageClient.startClient specJson
+  let hid = parseOkIntStatus raw LanguageClientStartFailed ("startClient(" ++ opts.clientId ++ ")")
+  let _ = registerDisposable ds DispLanguageClient ("lsp:" ++ opts.clientId) (\() ->
+    let _ = VscodeLanguageClient.stopClient hid
+    ())
+  LanguageClientHandle { handleId = hid, clientId = opts.clientId }
+
+-- ---- High-Level Typed Capability Helpers ----
+
+pub fn loadConfigWithSchema :
+  String -> @schema.Schema a -> a ! [VscodeError] with { VscodeWorkspace }
+pub fn loadConfigWithSchema section schema =
+  let raw = VscodeWorkspace.getConfigJson section
+  @schema.decodeString schema raw
+    |> catch
+      | @schema.DecodeError { path, message } ->
+        raiseVscodeError ConfigDecodeError "CONFIG_DECODE" ("failed to decode config section `" ++ section ++ "`") (path ++ ": " ++ message)
+
+pub fn applyLspWorkspaceEdit :
+  @lsp.WorkspaceEdit -> Unit ! [VscodeError] with { VscodeWorkspace }
+pub fn applyLspWorkspaceEdit edit =
+  let payload = @json.stringify (@lsp.workspaceEditToJson edit)
+  let raw = VscodeWorkspace.applyWorkspaceEditJson payload
+  parseOkUnitStatus raw WorkspaceEditFailed "applyWorkspaceEdit"
+
+pub fn sendLspRequest :
+  Int -> String -> @option.Option @json.JsonValue ->
+  @json.JsonValue ! [VscodeError] with { VscodeLanguageClient }
+pub fn sendLspRequest clientHandleId method params =
+  if not (VscodeLanguageClient.isClientRunning clientHandleId) then
+    raiseVscodeError LanguageClientNotRunning "LSP_NOT_RUNNING" ("language client is not running for " ++ method) (@int.toString clientHandleId)
+  else
+    let paramsJson =
+      match params with
+        | @option.Some p -> @json.stringify p
+        | @option.None -> "null"
+    let raw = VscodeLanguageClient.sendRequest clientHandleId method paramsJson
+    let payload = parseOkStringStatus raw LanguageClientRequestFailed ("sendRequest(" ++ method ++ ")")
+    match @json.parse payload with
+      | @result.Ok val -> val
+      | @result.Err errMsg ->
+        raiseVscodeError LanguageClientRequestFailed "LSP_BAD_JSON" ("malformed JSON response for " ++ method) errMsg
+
+pub fn sendLspNotification :
+  Int -> String -> @option.Option @json.JsonValue ->
+  Unit ! [VscodeError] with { VscodeLanguageClient }
+pub fn sendLspNotification clientHandleId method params =
+  if not (VscodeLanguageClient.isClientRunning clientHandleId) then
+    raiseVscodeError LanguageClientNotRunning "LSP_NOT_RUNNING" ("language client is not running for " ++ method) (@int.toString clientHandleId)
+  else
+    let paramsJson =
+      match params with
+        | @option.Some p -> @json.stringify p
+        | @option.None -> "null"
+    let raw = VscodeLanguageClient.sendNotification clientHandleId method paramsJson
+    parseOkUnitStatus raw LanguageClientRequestFailed ("sendNotification(" ++ method ++ ")")
+
+pub fn showQuickPickOption :
+  List String -> String -> @option.Option String ! Never with { VscodeWindow }
+pub fn showQuickPickOption items placeHolder =
+  let res = VscodeWindow.showQuickPick items placeHolder
+  if @str.startsWith res "ok:" then
+    @option.Some (@str.slice res 3 (@str.len res))
+  else
+    @option.None
+
+pub fn showInputBoxOption :
+  InputBoxOptions -> @option.Option String ! Never with { VscodeWindow }
+pub fn showInputBoxOption opts =
+  let res = VscodeWindow.showInputBox opts.prompt opts.placeHolder
+  if @str.startsWith res "ok:" then
+    @option.Some (@str.slice res 3 (@str.len res))
+  else
+    @option.None
+
+pub fn executeVscodeCommand :
+  String -> String -> String ! [VscodeError] with { VscodeCommands }
+pub fn executeVscodeCommand commandId argsJson =
+  let raw = VscodeCommands.executeCommand commandId argsJson
+  parseOkStringStatus raw CommandExecutionFailed ("executeCommand(" ++ commandId ++ ")")
