@@ -1,0 +1,711 @@
+use serde_json::{Value as JsonValue, json};
+use wasmtime::{AsContext, AsContextMut, Memory, StoreContextMut, TypedFunc};
+
+use crate::engine::BridgeError;
+
+pub const TKY_DONE_OK: i32 = 0;
+pub const TKY_DONE_ERR: i32 = 1;
+pub const TKY_DONE_CANCELLED: i32 = 2;
+
+pub const TKY_TAG_UNIT: u32 = 0;
+pub const TKY_TAG_INT: u32 = 1;
+pub const TKY_TAG_BOOL: u32 = 2;
+pub const TKY_TAG_OBJ: u32 = 3;
+
+pub const TKY_OBJ_STRING: u32 = 1;
+pub const TKY_OBJ_RECORD: u32 = 2;
+pub const TKY_OBJ_ADT: u32 = 3;
+pub const TKY_OBJ_TUPLE: u32 = 4;
+pub const TKY_OBJ_LIST: u32 = 5;
+pub const TKY_OBJ_ERROR: u32 = 8;
+pub const TKY_OBJ_MUTABLE_BUFFER: u32 = 25;
+
+pub const TKY_ERR_IO: u32 = 900_002;
+pub const TKY_ERR_TIMEOUT: u32 = 900_004;
+
+pub const TKY_CTX_CANCELLED_OFFSET: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TkyVal {
+    pub tag: u32,
+    pub val: i64,
+}
+
+pub type RunThunkFn = TypedFunc<(i32, i32, i32, i64, i32), i32>;
+pub type BoxNewFn = TypedFunc<(i32, i32, i32, i32), i32>;
+pub type BoxGetFn = TypedFunc<(i32, i64, i32, i32), ()>;
+
+#[derive(Clone)]
+pub struct TkyExports {
+    pub memory: Memory,
+    pub live_allocations: Option<TypedFunc<(), i64>>,
+    pub alloc_raw: Option<TypedFunc<(i32, i32), i32>>,
+    pub free_raw: Option<TypedFunc<i32, ()>>,
+    pub retain: Option<TypedFunc<(i32, i64), ()>>,
+    pub release: Option<TypedFunc<(i32, i64), ()>>,
+    pub fiber_ctx_new: Option<TypedFunc<(), i32>>,
+    pub fiber_ctx_free: Option<TypedFunc<i32, ()>>,
+    pub env_new: Option<TypedFunc<(), i32>>,
+    pub env_clone: Option<TypedFunc<i32, i32>>,
+    pub env_free: Option<TypedFunc<i32, ()>>,
+    pub run_thunk: Option<RunThunkFn>,
+    pub str_new: Option<TypedFunc<(i32, i32), i32>>,
+    pub box_new: Option<BoxNewFn>,
+    pub box_get: Option<BoxGetFn>,
+    pub make_fiber_handle: Option<TypedFunc<i32, i32>>,
+}
+
+impl TkyExports {
+    pub fn from_instance<T: 'static>(
+        store: &mut StoreContextMut<'_, T>,
+        instance: &wasmtime::Instance,
+    ) -> Result<Self, BridgeError> {
+        let memory = instance
+            .get_memory(store.as_context_mut(), "memory")
+            .ok_or_else(|| BridgeError::compile_error("wasm module does not export `memory`"))?;
+        Ok(Self {
+            memory,
+            live_allocations: instance
+                .get_typed_func(store.as_context_mut(), "tky_live_allocations")
+                .ok(),
+            alloc_raw: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_alloc_raw")
+                .ok(),
+            free_raw: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_free_raw")
+                .ok(),
+            retain: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_retain")
+                .ok(),
+            release: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_release")
+                .ok(),
+            fiber_ctx_new: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_fiber_ctx_new")
+                .ok(),
+            fiber_ctx_free: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_fiber_ctx_free")
+                .ok(),
+            env_new: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_env_new")
+                .ok(),
+            env_clone: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_env_clone")
+                .ok(),
+            env_free: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_env_free")
+                .ok(),
+            run_thunk: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_run_thunk")
+                .ok(),
+            str_new: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_str_new")
+                .ok(),
+            box_new: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_box_new")
+                .ok(),
+            box_get: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_box_get")
+                .ok(),
+            make_fiber_handle: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_make_fiber_handle")
+                .ok(),
+        })
+    }
+
+    pub fn require_alloc_raw(&self) -> Result<TypedFunc<(i32, i32), i32>, BridgeError> {
+        self.alloc_raw
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_alloc_raw`"))
+    }
+
+    pub fn require_free_raw(&self) -> Result<TypedFunc<i32, ()>, BridgeError> {
+        self.free_raw
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_free_raw`"))
+    }
+
+    pub fn require_retain(&self) -> Result<TypedFunc<(i32, i64), ()>, BridgeError> {
+        self.retain
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_retain`"))
+    }
+
+    pub fn require_release(&self) -> Result<TypedFunc<(i32, i64), ()>, BridgeError> {
+        self.release
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_release`"))
+    }
+
+    pub fn require_str_new(&self) -> Result<TypedFunc<(i32, i32), i32>, BridgeError> {
+        self.str_new
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_str_new`"))
+    }
+
+    pub fn require_box_new(&self) -> Result<BoxNewFn, BridgeError> {
+        self.box_new
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_box_new`"))
+    }
+
+    pub fn require_box_get(&self) -> Result<BoxGetFn, BridgeError> {
+        self.box_get
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_box_get`"))
+    }
+
+    pub fn require_fiber_ctx_new(&self) -> Result<TypedFunc<(), i32>, BridgeError> {
+        self.fiber_ctx_new
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_fiber_ctx_new`"))
+    }
+
+    pub fn require_fiber_ctx_free(&self) -> Result<TypedFunc<i32, ()>, BridgeError> {
+        self.fiber_ctx_free
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_fiber_ctx_free`"))
+    }
+
+    pub fn require_env_new(&self) -> Result<TypedFunc<(), i32>, BridgeError> {
+        self.env_new
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_env_new`"))
+    }
+
+    pub fn require_env_clone(&self) -> Result<TypedFunc<i32, i32>, BridgeError> {
+        self.env_clone
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_env_clone`"))
+    }
+
+    pub fn require_env_free(&self) -> Result<TypedFunc<i32, ()>, BridgeError> {
+        self.env_free
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_env_free`"))
+    }
+
+    pub fn require_run_thunk(&self) -> Result<RunThunkFn, BridgeError> {
+        self.run_thunk
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_run_thunk`"))
+    }
+
+    pub fn require_make_fiber_handle(&self) -> Result<TypedFunc<i32, i32>, BridgeError> {
+        self.make_fiber_handle.clone().ok_or_else(|| {
+            BridgeError::compile_error("missing export `tky_wasm_make_fiber_handle`")
+        })
+    }
+}
+
+pub fn read_u32_le<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+) -> Result<u32, BridgeError> {
+    let data = memory.data(store.as_context());
+    let start = ptr as usize;
+    let end = start
+        .checked_add(4)
+        .ok_or_else(|| BridgeError::runtime_trap("linear memory read overflow"))?;
+    let slice = data
+        .get(start..end)
+        .ok_or_else(|| BridgeError::runtime_trap(format!("out-of-bounds u32 read at {ptr}")))?;
+    let mut buf = [0u8; 4];
+    buf.copy_from_slice(slice);
+    Ok(u32::from_le_bytes(buf))
+}
+
+pub fn read_i32_le<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+) -> Result<i32, BridgeError> {
+    Ok(read_u32_le(store.as_context(), memory, ptr)? as i32)
+}
+
+pub fn read_i64_le<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+) -> Result<i64, BridgeError> {
+    let data = memory.data(store.as_context());
+    let start = ptr as usize;
+    let end = start
+        .checked_add(8)
+        .ok_or_else(|| BridgeError::runtime_trap("linear memory read overflow"))?;
+    let slice = data
+        .get(start..end)
+        .ok_or_else(|| BridgeError::runtime_trap(format!("out-of-bounds i64 read at {ptr}")))?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(slice);
+    Ok(i64::from_le_bytes(buf))
+}
+
+pub fn write_u32_le<T: 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    memory: Memory,
+    ptr: u32,
+    val: u32,
+) -> Result<(), BridgeError> {
+    let data = memory.data_mut(store.as_context_mut());
+    let start = ptr as usize;
+    let end = start
+        .checked_add(4)
+        .ok_or_else(|| BridgeError::runtime_trap("linear memory write overflow"))?;
+    let slice = data
+        .get_mut(start..end)
+        .ok_or_else(|| BridgeError::runtime_trap(format!("out-of-bounds u32 write at {ptr}")))?;
+    slice.copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+pub fn write_i64_le<T: 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    memory: Memory,
+    ptr: u32,
+    val: i64,
+) -> Result<(), BridgeError> {
+    let data = memory.data_mut(store.as_context_mut());
+    let start = ptr as usize;
+    let end = start
+        .checked_add(8)
+        .ok_or_else(|| BridgeError::runtime_trap("linear memory write overflow"))?;
+    let slice = data
+        .get_mut(start..end)
+        .ok_or_else(|| BridgeError::runtime_trap(format!("out-of-bounds i64 write at {ptr}")))?;
+    slice.copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+pub fn read_wasm_bytes<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+    len: u32,
+) -> Result<Vec<u8>, BridgeError> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let data = memory.data(store.as_context());
+    let start = ptr as usize;
+    let end = start
+        .checked_add(len as usize)
+        .ok_or_else(|| BridgeError::runtime_trap("linear memory slice overflow"))?;
+    let slice = data
+        .get(start..end)
+        .ok_or_else(|| BridgeError::runtime_trap(format!("out-of-bounds read at {ptr}+{len}")))?;
+    Ok(slice.to_vec())
+}
+
+pub fn write_wasm_bytes<T: 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    memory: Memory,
+    ptr: u32,
+    bytes: &[u8],
+) -> Result<(), BridgeError> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let data = memory.data_mut(store.as_context_mut());
+    let start = ptr as usize;
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or_else(|| BridgeError::runtime_trap("linear memory write overflow"))?;
+    let slice = data.get_mut(start..end).ok_or_else(|| {
+        BridgeError::runtime_trap(format!("out-of-bounds write at {ptr}+{}", bytes.len()))
+    })?;
+    slice.copy_from_slice(bytes);
+    Ok(())
+}
+
+pub fn read_wasm_str<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+    len: u32,
+) -> Result<String, BridgeError> {
+    let bytes = read_wasm_bytes(store.as_context(), memory, ptr, len)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn read_str_obj<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    obj_ptr: u32,
+) -> Result<String, BridgeError> {
+    let len = read_u32_le(store.as_context(), memory, obj_ptr.wrapping_add(16))?;
+    read_wasm_str(store.as_context(), memory, obj_ptr.wrapping_add(20), len)
+}
+
+pub fn read_mutable_buffer_bytes<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    buf_ptr: u32,
+) -> Result<Vec<u8>, BridgeError> {
+    if buf_ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let len = read_u32_le(store.as_context(), memory, buf_ptr.wrapping_add(16))?;
+    let data_ptr = read_u32_le(store.as_context(), memory, buf_ptr.wrapping_add(24))?;
+    if len == 0 || data_ptr == 0 {
+        return Ok(Vec::new());
+    }
+    read_wasm_bytes(store.as_context(), memory, data_ptr, len)
+}
+
+pub fn read_val<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+) -> Result<TkyVal, BridgeError> {
+    let tag = read_u32_le(store.as_context(), memory, ptr)?;
+    let val = read_i64_le(store.as_context(), memory, ptr.wrapping_add(8))?;
+    Ok(TkyVal { tag, val })
+}
+
+pub fn write_val<T: 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    memory: Memory,
+    ptr: u32,
+    v: TkyVal,
+) -> Result<(), BridgeError> {
+    write_u32_le(store, memory, ptr, v.tag)?;
+    write_u32_le(store, memory, ptr.wrapping_add(4), 0)?;
+    write_i64_le(store, memory, ptr.wrapping_add(8), v.val)?;
+    Ok(())
+}
+
+pub fn is_ctx_cancelled<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ctx_ptr: u32,
+) -> Result<bool, BridgeError> {
+    if ctx_ptr == 0 {
+        return Ok(false);
+    }
+    let flag = read_i32_le(
+        store.as_context(),
+        memory,
+        ctx_ptr.wrapping_add(TKY_CTX_CANCELLED_OFFSET as u32),
+    )?;
+    Ok(flag != 0)
+}
+
+pub async fn alloc_wasm_str_bytes<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    bytes: &[u8],
+) -> Result<u32, BridgeError> {
+    let alloc_raw = rt.require_alloc_raw()?;
+    let free_raw = rt.require_free_raw()?;
+    let str_new = rt.require_str_new()?;
+    let raw_size = i32::try_from(bytes.len().max(1))
+        .map_err(|_| BridgeError::runtime_trap("string too large for wasm32"))?;
+    let len_i32 = i32::try_from(bytes.len())
+        .map_err(|_| BridgeError::runtime_trap("string too large for wasm32"))?;
+    let tmp = alloc_raw
+        .call_async(store.as_context_mut(), (raw_size, 8))
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_alloc_raw trapped: {e}")))?;
+    if !bytes.is_empty() {
+        write_wasm_bytes(store, rt.memory, tmp as u32, bytes)?;
+    }
+    let obj_ptr = str_new
+        .call_async(store.as_context_mut(), (tmp, len_i32))
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_str_new trapped: {e}")))?;
+    free_raw
+        .call_async(store.as_context_mut(), tmp)
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_free_raw trapped: {e}")))?;
+    Ok(obj_ptr as u32)
+}
+
+pub async fn encode_str_list<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    items: &[String],
+) -> Result<u32, BridgeError> {
+    let alloc_raw = rt.require_alloc_raw()?;
+    let free_raw = rt.require_free_raw()?;
+    let box_new = rt.require_box_new()?;
+    let release = rt.require_release()?;
+    if items.is_empty() {
+        let ptr = box_new
+            .call_async(store.as_context_mut(), (TKY_OBJ_LIST as i32, 0, 0, 0))
+            .await
+            .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_box_new trapped: {e}")))?;
+        return Ok(ptr as u32);
+    }
+    let mut encoded = Vec::with_capacity(items.len());
+    for item in items {
+        encoded.push(alloc_wasm_str_bytes(store, rt, item.as_bytes()).await?);
+    }
+    let buf_size = i32::try_from(encoded.len().saturating_mul(16))
+        .map_err(|_| BridgeError::runtime_trap("list too large for wasm32"))?;
+    let buf_ptr = alloc_raw
+        .call_async(store.as_context_mut(), (buf_size, 8))
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_alloc_raw trapped: {e}")))?;
+    for (idx, &str_ptr) in encoded.iter().enumerate() {
+        let offset = (buf_ptr as u32).wrapping_add((idx * 16) as u32);
+        write_val(
+            store,
+            rt.memory,
+            offset,
+            TkyVal {
+                tag: TKY_TAG_OBJ,
+                val: i64::from(str_ptr),
+            },
+        )?;
+    }
+    let list_ptr = box_new
+        .call_async(
+            store.as_context_mut(),
+            (
+                TKY_OBJ_LIST as i32,
+                0,
+                i32::try_from(encoded.len())
+                    .map_err(|_| BridgeError::runtime_trap("list length overflow"))?,
+                buf_ptr,
+            ),
+        )
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_box_new trapped: {e}")))?;
+    for str_ptr in encoded {
+        release
+            .call_async(
+                store.as_context_mut(),
+                (TKY_TAG_OBJ as i32, i64::from(str_ptr)),
+            )
+            .await
+            .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_release trapped: {e}")))?;
+    }
+    free_raw
+        .call_async(store.as_context_mut(), buf_ptr)
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_free_raw trapped: {e}")))?;
+    Ok(list_ptr as u32)
+}
+
+pub fn decode_str_list<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    list_ptr: u32,
+) -> Result<Vec<String>, BridgeError> {
+    if list_ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let len = read_u32_le(store.as_context(), memory, list_ptr.wrapping_add(16))?;
+    let mut out = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        let elem = read_val(
+            store.as_context(),
+            memory,
+            list_ptr.wrapping_add(24 + idx * 16),
+        )?;
+        if elem.tag == TKY_TAG_OBJ && elem.val != 0 {
+            let p = elem.val as u32;
+            let kind = read_u32_le(store.as_context(), memory, p.wrapping_add(8))?;
+            if kind == TKY_OBJ_STRING {
+                out.push(read_str_obj(store.as_context(), memory, p)?);
+            } else {
+                out.push(decode_val_to_json(store.as_context(), memory, elem, 0)?.to_string());
+            }
+        } else if elem.tag == TKY_TAG_INT {
+            out.push(elem.val.to_string());
+        } else if elem.tag == TKY_TAG_BOOL {
+            out.push((elem.val != 0).to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_val_to_json<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    v: TkyVal,
+    depth: u32,
+) -> Result<JsonValue, BridgeError> {
+    if depth > 64 {
+        return Ok(json!({"_truncated": true}));
+    }
+    match v.tag {
+        TKY_TAG_UNIT => Ok(JsonValue::Null),
+        TKY_TAG_INT => Ok(json!(v.val)),
+        TKY_TAG_BOOL => Ok(json!(v.val != 0)),
+        TKY_TAG_OBJ => {
+            let ptr = v.val as u32;
+            if ptr == 0 {
+                return Ok(JsonValue::Null);
+            }
+            let kind = read_u32_le(store.as_context(), memory, ptr.wrapping_add(8))?;
+            let obj_tag = read_u32_le(store.as_context(), memory, ptr.wrapping_add(12))?;
+            match kind {
+                TKY_OBJ_STRING => Ok(JsonValue::String(read_str_obj(
+                    store.as_context(),
+                    memory,
+                    ptr,
+                )?)),
+                TKY_OBJ_LIST | TKY_OBJ_TUPLE => {
+                    let len = read_u32_le(store.as_context(), memory, ptr.wrapping_add(16))?;
+                    let mut arr = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        let field =
+                            read_val(store.as_context(), memory, ptr.wrapping_add(24 + i * 16))?;
+                        arr.push(decode_val_to_json(
+                            store.as_context(),
+                            memory,
+                            field,
+                            depth + 1,
+                        )?);
+                    }
+                    Ok(JsonValue::Array(arr))
+                }
+                TKY_OBJ_ERROR => {
+                    let len = read_u32_le(store.as_context(), memory, ptr.wrapping_add(16))?;
+                    let mut fields = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        let field =
+                            read_val(store.as_context(), memory, ptr.wrapping_add(24 + i * 16))?;
+                        fields.push(decode_val_to_json(
+                            store.as_context(),
+                            memory,
+                            field,
+                            depth + 1,
+                        )?);
+                    }
+                    Ok(json!({
+                        "_kind": "Error",
+                        "_tag": obj_tag,
+                        "fields": fields,
+                    }))
+                }
+                TKY_OBJ_RECORD | TKY_OBJ_ADT => {
+                    let len = read_u32_le(store.as_context(), memory, ptr.wrapping_add(16))?;
+                    let mut fields = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        let field =
+                            read_val(store.as_context(), memory, ptr.wrapping_add(24 + i * 16))?;
+                        fields.push(decode_val_to_json(
+                            store.as_context(),
+                            memory,
+                            field,
+                            depth + 1,
+                        )?);
+                    }
+                    Ok(json!({
+                        "_kind": if kind == TKY_OBJ_ADT { "Adt" } else { "Record" },
+                        "_tag": obj_tag,
+                        "fields": fields,
+                    }))
+                }
+                TKY_OBJ_MUTABLE_BUFFER => {
+                    let bytes = read_mutable_buffer_bytes(store.as_context(), memory, ptr)?;
+                    Ok(JsonValue::String(
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                    ))
+                }
+                _ => Ok(json!({
+                    "_ptr": ptr,
+                    "_kind": kind,
+                })),
+            }
+        }
+        _ => Ok(JsonValue::Null),
+    }
+}
+
+pub async fn make_tagged_error<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    error_tag: u32,
+    message: &str,
+    out_ptr: u32,
+) -> Result<i32, BridgeError> {
+    let alloc_raw = rt.require_alloc_raw()?;
+    let free_raw = rt.require_free_raw()?;
+    let box_new = rt.require_box_new()?;
+    let release = rt.require_release()?;
+    let msg_ptr = alloc_wasm_str_bytes(store, rt, message.as_bytes()).await?;
+    let fbuf = alloc_raw
+        .call_async(store.as_context_mut(), (16, 8))
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_alloc_raw trapped: {e}")))?;
+    write_val(
+        store,
+        rt.memory,
+        fbuf as u32,
+        TkyVal {
+            tag: TKY_TAG_OBJ,
+            val: i64::from(msg_ptr),
+        },
+    )?;
+    let err_ptr = box_new
+        .call_async(
+            store.as_context_mut(),
+            (TKY_OBJ_ERROR as i32, error_tag as i32, 1, fbuf),
+        )
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_box_new trapped: {e}")))?;
+    release
+        .call_async(
+            store.as_context_mut(),
+            (TKY_TAG_OBJ as i32, i64::from(msg_ptr)),
+        )
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_release trapped: {e}")))?;
+    free_raw
+        .call_async(store.as_context_mut(), fbuf)
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_free_raw trapped: {e}")))?;
+    write_val(
+        store,
+        rt.memory,
+        out_ptr,
+        TkyVal {
+            tag: TKY_TAG_OBJ,
+            val: i64::from(err_ptr as u32),
+        },
+    )?;
+    Ok(TKY_DONE_ERR)
+}
+
+pub async fn make_io_error<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    message: &str,
+    out_ptr: u32,
+) -> Result<i32, BridgeError> {
+    make_tagged_error(store, rt, TKY_ERR_IO, message, out_ptr).await
+}
+
+pub async fn make_timeout_error<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    ms: i64,
+    out_ptr: u32,
+) -> Result<i32, BridgeError> {
+    make_tagged_error(
+        store,
+        rt,
+        TKY_ERR_TIMEOUT,
+        &format!("operation timed out after {ms}ms"),
+        out_ptr,
+    )
+    .await
+}
+
+pub async fn live_allocations_async<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+) -> Result<i64, BridgeError> {
+    match rt.live_allocations.clone() {
+        Some(f) => f
+            .call_async(store.as_context_mut(), ())
+            .await
+            .map_err(|e| BridgeError::runtime_trap(format!("tky_live_allocations trapped: {e}"))),
+        None => Ok(0),
+    }
+}
