@@ -1858,6 +1858,620 @@ fn emitWasmBuiltinSys e dst name args =
       emitCheckSt e dst
     | _ -> emitSetUnit e dst
 
+-- ---- Perceus RC-Safe Tail Call Analysis & Emission ----
+
+record TailAbsState {
+  live : MutableArray Bool,
+  isScalar : MutableArray Bool,
+  isUnit : MutableArray Bool,
+  origin : MutableArray Int
+}
+
+fn absInitLoop : Int -> Int -> TailAbsState -> Unit
+fn absInitLoop i n st =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push st.live false
+    let _ = @mutableArray.push st.isScalar true
+    let _ = @mutableArray.push st.isUnit true
+    let _ = @mutableArray.push st.origin (-1)
+    absInitLoop (i + 1) n st
+
+fn absNew : Int -> TailAbsState
+fn absNew n =
+  let st = TailAbsState {
+    live = @mutableArray.new (),
+    isScalar = @mutableArray.new (),
+    isUnit = @mutableArray.new (),
+    origin = @mutableArray.new ()
+  }
+  let _ = absInitLoop 0 n st
+  st
+
+fn absCopyLoop : TailAbsState -> TailAbsState -> Int -> Int -> Unit
+fn absCopyLoop src dst i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst.live (@mutableArray.get src.live i)
+    let _ = @mutableArray.push dst.isScalar (@mutableArray.get src.isScalar i)
+    let _ = @mutableArray.push dst.isUnit (@mutableArray.get src.isUnit i)
+    let _ = @mutableArray.push dst.origin (@mutableArray.get src.origin i)
+    absCopyLoop src dst (i + 1) n
+
+fn absClone : TailAbsState -> TailAbsState
+fn absClone src =
+  let dst = TailAbsState {
+    live = @mutableArray.new (),
+    isScalar = @mutableArray.new (),
+    isUnit = @mutableArray.new (),
+    origin = @mutableArray.new ()
+  }
+  let _ = absCopyLoop src dst 0 (@mutableArray.len src.live)
+  dst
+
+fn absJoinLoop : TailAbsState -> TailAbsState -> Int -> Int -> Unit
+fn absJoinLoop dst other i n =
+  if i >= n then ()
+  else
+    let lv = @mutableArray.get dst.live i || @mutableArray.get other.live i
+    let sc = @mutableArray.get dst.isScalar i && @mutableArray.get other.isScalar i
+    let un = @mutableArray.get dst.isUnit i && @mutableArray.get other.isUnit i
+    let o1 = @mutableArray.get dst.origin i
+    let o2 = @mutableArray.get other.origin i
+    let orig = if o1 == o2 then o1 else (-1)
+    let _ = @mutableArray.set dst.live i lv
+    let _ = @mutableArray.set dst.isScalar i sc
+    let _ = @mutableArray.set dst.isUnit i un
+    let _ = @mutableArray.set dst.origin i orig
+    absJoinLoop dst other (i + 1) n
+
+fn absJoinInto : TailAbsState -> TailAbsState -> Unit
+fn absJoinInto dst other =
+  absJoinLoop dst other 0 (@mutableArray.len dst.live)
+
+fn absSetReleased : TailAbsState -> Int -> Unit
+fn absSetReleased st id =
+  if id >= 0 && id < @mutableArray.len st.live then
+    let _ = @mutableArray.set st.live id false
+    let _ = @mutableArray.set st.isScalar id true
+    let _ = @mutableArray.set st.isUnit id true
+    @mutableArray.set st.origin id (-1)
+  else ()
+
+fn absSetScalar : TailAbsState -> Int -> Bool -> Unit
+fn absSetScalar st id isUnitVal =
+  if id >= 0 && id < @mutableArray.len st.live then
+    let _ = @mutableArray.set st.live id true
+    let _ = @mutableArray.set st.isScalar id true
+    let _ = @mutableArray.set st.isUnit id isUnitVal
+    @mutableArray.set st.origin id (-1)
+  else ()
+
+fn absSetDirty : TailAbsState -> Int -> Unit
+fn absSetDirty st id =
+  if id >= 0 && id < @mutableArray.len st.live then
+    let _ = @mutableArray.set st.live id true
+    let _ = @mutableArray.set st.isScalar id false
+    let _ = @mutableArray.set st.isUnit id false
+    @mutableArray.set st.origin id (-1)
+  else ()
+
+fn absSetParamOrigin : TailAbsState -> Int -> Int -> Unit
+fn absSetParamOrigin st id pidx =
+  if id >= 0 && id < @mutableArray.len st.live then
+    let _ = @mutableArray.set st.live id true
+    let _ = @mutableArray.set st.isScalar id false
+    let _ = @mutableArray.set st.isUnit id false
+    @mutableArray.set st.origin id pidx
+  else ()
+
+fn isPureUnitBuiltin : String -> Bool
+fn isPureUnitBuiltin name =
+  name == "io.println" || name == "io.print" || name == "io.eprintln" ||
+  name == "clock.sleepMs" || name == "fiber.yieldNow" ||
+  name == "test.assertEq" || name == "test.assertTrue" ||
+  name == "ref.set" ||
+  name == "mutableArray.set" || name == "mutableArray.push" || name == "mutableArray.clear" ||
+  name == "mutableMap.set" || name == "mutableMap.remove" || name == "mutableMap.clear" ||
+  name == "mutableSet.add" || name == "mutableSet.remove" || name == "mutableSet.clear" ||
+  name == "mutableBuffer.pushByte" || name == "mutableBuffer.pushStr" || name == "mutableBuffer.clear"
+
+fn isPureScalarBuiltin : String -> Bool
+fn isPureScalarBuiltin name =
+  name == "clock.nowMs" || name == "fiber.workerId" ||
+  name == "slab.len" || name == "slab.get" || name == "list.len" ||
+  name == "rt.liveAllocations" || name == "rt.cowReuses" ||
+  name == "ref.get" || name == "ref.inc" ||
+  name == "str.len" || name == "str.byteAt" || name == "str.parseInt" ||
+  name == "str.contains" || name == "str.startsWith" || name == "str.endsWith" ||
+  name == "array.len" || name == "imap.len" || name == "imap.has" ||
+  name == "set.len" || name == "set.has" ||
+  name == "mutableArray.len" || name == "mutableMap.len" || name == "mutableMap.has" ||
+  name == "mutableSet.len" || name == "mutableSet.has" ||
+  name == "mutableBuffer.len" || name == "mutableBuffer.byteAt" ||
+  name == "queue.size" || name == "fs.isDir" || name == "fs.exists" ||
+  name == "deferred.succeed"
+
+fn absMarkDirtyPatBinds : TailAbsState -> List @mir.MirPatBind -> Int -> Int -> Unit
+fn absMarkDirtyPatBinds st bs i n =
+  if i >= n then ()
+  else
+    let _ = absSetDirty st (@list.get bs i).local
+    absMarkDirtyPatBinds st bs (i + 1) n
+
+fn absMarkDirtyFieldBinds : TailAbsState -> List @mir.MirFieldBind -> Int -> Int -> Unit
+fn absMarkDirtyFieldBinds st bs i n =
+  if i >= n then ()
+  else
+    let _ = absSetDirty st (@list.get bs i).local
+    absMarkDirtyFieldBinds st bs (i + 1) n
+
+fn absMarkDirtyStmts : TailAbsState -> List @mir.MirStmt -> Int -> Int -> Unit
+fn absMarkDirtyStmts st stmts lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    match @list.get stmts lo with
+      | @mir.MAssignCopy dst _ -> absSetDirty st dst
+      | @mir.MConstInt dst _ -> absSetDirty st dst
+      | @mir.MConstBool dst _ -> absSetDirty st dst
+      | @mir.MConstStr dst _ -> absSetDirty st dst
+      | @mir.MConstUnit dst -> absSetDirty st dst
+      | @mir.MUnary dst _ _ -> absSetDirty st dst
+      | @mir.MBinary dst _ _ _ -> absSetDirty st dst
+      | @mir.MMakeBox dst _ _ _ -> absSetDirty st dst
+      | @mir.MBoxGet dst _ _ -> absSetDirty st dst
+      | @mir.MBoxTag dst _ -> absSetDirty st dst
+      | @mir.MMakeList dst _ -> absSetDirty st dst
+      | @mir.MMakeClosure dst _ _ -> absSetDirty st dst
+      | @mir.MCallDirect dst _ _ _ -> absSetDirty st dst
+      | @mir.MCallClosure dst _ _ _ -> absSetDirty st dst
+      | @mir.MCallBuiltin dst _ _ _ -> absSetDirty st dst
+      | @mir.MCallForeign dst _ _ _ -> absSetDirty st dst
+      | @mir.MCallForeignTs dst _ _ _ _ -> absSetDirty st dst
+      | @mir.MCapGetOp dst _ _ _ -> absSetDirty st dst
+      | @mir.MMakeLayerSingle dst _ _ -> absSetDirty st dst
+      | @mir.MMakeLayerEffect dst _ _ -> absSetDirty st dst
+      | @mir.MMakeLayerScoped dst _ _ _ _ -> absSetDirty st dst
+      | @mir.MLayerMerge dst _ _ -> absSetDirty st dst
+      | @mir.MWithLayerEnv _ _ _ body -> absMarkDirtyStmts st body 0 (@list.len body)
+      | @mir.MIf _ tb eb dst _ _ ->
+        let _ = absMarkDirtyStmts st tb 0 (@list.len tb)
+        let _ = absMarkDirtyStmts st eb 0 (@list.len eb)
+        absSetDirty st dst
+      | @mir.MMatch _ arms dst ->
+        let _ = absMarkDirtyMatchArms st arms 0 (@list.len arms)
+        absSetDirty st dst
+      | @mir.MCatch tb _ errLocal arms dst ->
+        let _ = absMarkDirtyStmts st tb 0 (@list.len tb)
+        let _ = absSetDirty st errLocal
+        let _ = absMarkDirtyCatchArms st arms 0 (@list.len arms)
+        absSetDirty st dst
+      | _ -> ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = absMarkDirtyStmts st stmts lo mid
+    absMarkDirtyStmts st stmts mid hi
+
+fn absMarkDirtyMatchArms : TailAbsState -> List @mir.MirMatchArm -> Int -> Int -> Unit
+fn absMarkDirtyMatchArms st arms i n =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = absMarkDirtyPatBinds st arm.binds 0 (@list.len arm.binds)
+    let _ = absMarkDirtyStmts st arm.body 0 (@list.len arm.body)
+    absMarkDirtyMatchArms st arms (i + 1) n
+
+fn absMarkDirtyCatchArms : TailAbsState -> List @mir.MirCatchArm -> Int -> Int -> Unit
+fn absMarkDirtyCatchArms st arms i n =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = if arm.hasErrBind then absSetDirty st arm.errBind else ()
+    let _ = absMarkDirtyFieldBinds st arm.fieldBinds 0 (@list.len arm.fieldBinds)
+    let _ = absMarkDirtyStmts st arm.body 0 (@list.len arm.body)
+    absMarkDirtyCatchArms st arms (i + 1) n
+
+fn matchHasScalarCond : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn matchHasScalarCond arms i n =
+  if i >= n then false
+  else
+    let hit =
+      match (@list.get arms i).cond with
+        | @mir.CondIntEq _ -> true
+        | @mir.CondBoolEq _ -> true
+        | _ -> false
+    if hit then true else matchHasScalarCond arms (i + 1) n
+
+fn absEvalMatchArms : TailAbsState -> TailAbsState -> List @mir.MirMatchArm -> Int -> Int -> Bool -> Bool -> (Bool, Bool)
+fn absEvalMatchArms base joined arms i n dstScalar dstUnit =
+  if i >= n then (dstScalar, dstUnit)
+  else
+    let arm = @list.get arms i
+    let armAbs = absClone base
+    let _ = absMarkDirtyPatBinds armAbs arm.binds 0 (@list.len arm.binds)
+    let _ = absEvalStmts armAbs arm.body 0 (@list.len arm.body)
+    let rv = arm.resultVal
+    let rvSc = rv >= 0 && rv < @mutableArray.len armAbs.isScalar && @mutableArray.get armAbs.isScalar rv
+    let rvUn = rv >= 0 && rv < @mutableArray.len armAbs.isUnit && @mutableArray.get armAbs.isUnit rv
+    let _ = absJoinInto joined armAbs
+    absEvalMatchArms base joined arms (i + 1) n (dstScalar && rvSc) (dstUnit && rvUn)
+
+fn absEvalStmt : TailAbsState -> @mir.MirStmt -> Unit
+fn absEvalStmt st stmt =
+  match stmt with
+    | @mir.MRelease id -> absSetReleased st id
+    | @mir.MConstUnit dst -> absSetScalar st dst true
+    | @mir.MConstInt dst _ -> absSetScalar st dst false
+    | @mir.MConstBool dst _ -> absSetScalar st dst false
+    | @mir.MUnary dst _ _ -> absSetScalar st dst false
+    | @mir.MBoxTag dst _ -> absSetScalar st dst false
+    | @mir.MBinary dst opKind _ _ ->
+      match opKind with
+        | @syn.OpConcat -> absSetDirty st dst
+        | _ -> absSetScalar st dst false
+    | @mir.MAssignCopy dst place ->
+      match place with
+        | @mir.PLocal src ->
+          if src >= 0 && src < @mutableArray.len st.live then
+            let _ = @mutableArray.set st.live dst true
+            let _ = @mutableArray.set st.isScalar dst (@mutableArray.get st.isScalar src)
+            let _ = @mutableArray.set st.isUnit dst (@mutableArray.get st.isUnit src)
+            @mutableArray.set st.origin dst (@mutableArray.get st.origin src)
+          else
+            absSetDirty st dst
+        | @mir.PParam idx -> absSetParamOrigin st dst idx
+        | @mir.PCapture _ -> absSetDirty st dst
+    | @mir.MCallBuiltin dst name _ _ ->
+      if isPureUnitBuiltin name then absSetScalar st dst true
+      else if isPureScalarBuiltin name then absSetScalar st dst false
+      else absSetDirty st dst
+    | @mir.MConstStr dst _ -> absSetDirty st dst
+    | @mir.MMakeBox dst _ _ _ -> absSetDirty st dst
+    | @mir.MBoxGet dst _ _ -> absSetDirty st dst
+    | @mir.MMakeList dst _ -> absSetDirty st dst
+    | @mir.MMakeClosure dst _ _ -> absSetDirty st dst
+    | @mir.MCallDirect dst _ _ _ -> absSetDirty st dst
+    | @mir.MCallClosure dst _ _ _ -> absSetDirty st dst
+    | @mir.MCallForeign dst _ _ _ -> absSetDirty st dst
+    | @mir.MCallForeignTs dst _ _ _ _ -> absSetDirty st dst
+    | @mir.MCapGetOp dst _ _ _ -> absSetDirty st dst
+    | @mir.MMakeLayerSingle dst _ _ -> absSetDirty st dst
+    | @mir.MMakeLayerEffect dst _ _ -> absSetDirty st dst
+    | @mir.MMakeLayerScoped dst _ _ _ _ -> absSetDirty st dst
+    | @mir.MLayerMerge dst _ _ -> absSetDirty st dst
+    | @mir.MWithLayerEnv _ _ _ body -> absMarkDirtyStmts st body 0 (@list.len body)
+    | @mir.MIf _ tb eb dst tv ev ->
+      let tAbs = absClone st
+      let eAbs = absClone st
+      let _ = absEvalStmts tAbs tb 0 (@list.len tb)
+      let _ = absEvalStmts eAbs eb 0 (@list.len eb)
+      let tSc = tv >= 0 && tv < @mutableArray.len tAbs.isScalar && @mutableArray.get tAbs.isScalar tv
+      let eSc = ev >= 0 && ev < @mutableArray.len eAbs.isScalar && @mutableArray.get eAbs.isScalar ev
+      let tUn = tv >= 0 && tv < @mutableArray.len tAbs.isUnit && @mutableArray.get tAbs.isUnit tv
+      let eUn = ev >= 0 && ev < @mutableArray.len eAbs.isUnit && @mutableArray.get eAbs.isUnit ev
+      let dstSc = tSc && eSc
+      let dstUn = tUn && eUn
+      let _ = absJoinInto tAbs eAbs
+      let _ = absCopyOverwrite tAbs st 0 (@mutableArray.len st.live)
+      if dstSc then absSetScalar st dst dstUn else absSetDirty st dst
+    | @mir.MMatch scrut arms dst ->
+      let _ =
+        if matchHasScalarCond arms 0 (@list.len arms) && scrut >= 0 && scrut < @mutableArray.len st.isScalar then
+          @mutableArray.set st.isScalar scrut true
+        else ()
+      let base = absClone st
+      let joined = absClone st
+      let (dstSc, dstUn) = absEvalMatchArms base joined arms 0 (@list.len arms) true true
+      let _ = absCopyOverwrite joined st 0 (@mutableArray.len st.live)
+      if dstSc then absSetScalar st dst dstUn else absSetDirty st dst
+    | @mir.MCatch tb _ errLocal arms dst ->
+      let _ = absMarkDirtyStmts st tb 0 (@list.len tb)
+      let _ = absSetDirty st errLocal
+      let _ = absMarkDirtyCatchArms st arms 0 (@list.len arms)
+      absSetDirty st dst
+    | _ -> ()
+
+fn absCopyOverwrite : TailAbsState -> TailAbsState -> Int -> Int -> Unit
+fn absCopyOverwrite src dst i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.set dst.live i (@mutableArray.get src.live i)
+    let _ = @mutableArray.set dst.isScalar i (@mutableArray.get src.isScalar i)
+    let _ = @mutableArray.set dst.isUnit i (@mutableArray.get src.isUnit i)
+    let _ = @mutableArray.set dst.origin i (@mutableArray.get src.origin i)
+    absCopyOverwrite src dst (i + 1) n
+
+fn absEvalStmts : TailAbsState -> List @mir.MirStmt -> Int -> Int -> Unit
+fn absEvalStmts st stmts lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    absEvalStmt st (@list.get stmts lo)
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = absEvalStmts st stmts lo mid
+    absEvalStmts st stmts mid hi
+
+fn findTailStmtIdx : List @mir.MirStmt -> Int -> Int
+fn findTailStmtIdx stmts i =
+  if i < 0 then (-1)
+  else
+    match @list.get stmts i with
+      | @mir.MRelease _ -> findTailStmtIdx stmts (i - 1)
+      | _ -> i
+
+fn matchArmsHaveTailCandidate : List @mir.MirMatchArm -> Int -> Int -> Bool
+fn matchArmsHaveTailCandidate arms i n =
+  if i >= n then false
+  else
+    let arm = @list.get arms i
+    if hasTailCallCandidate arm.body arm.resultVal then true
+    else matchArmsHaveTailCandidate arms (i + 1) n
+
+fn hasTailCallCandidate : List @mir.MirStmt -> Int -> Bool
+fn hasTailCallCandidate stmts targetLocal =
+  let tailIdx = findTailStmtIdx stmts (@list.len stmts - 1)
+  if tailIdx < 0 then false
+  else
+    match @list.get stmts tailIdx with
+      | @mir.MCallDirect dst _ _ _ -> dst == targetLocal
+      | @mir.MCallClosure dst _ _ _ -> dst == targetLocal
+      | @mir.MIf _ tb eb dst tv ev ->
+        dst == targetLocal && (hasTailCallCandidate tb tv || hasTailCallCandidate eb ev)
+      | @mir.MMatch _ arms dst ->
+        dst == targetLocal && matchArmsHaveTailCandidate arms 0 (@list.len arms)
+      | _ -> false
+
+fn tailArgsSafeDirect : WasmEmit -> TailAbsState -> List Int -> Int -> Int -> Bool
+fn tailArgsSafeDirect e abs args i n =
+  if i >= n then true
+  else
+    let a = @list.get args i
+    let ok =
+      @mutableArray.get abs.isScalar a ||
+      (not e.isClosure && @mutableArray.get abs.origin a >= 0)
+    if ok then tailArgsSafeDirect e abs args (i + 1) n else false
+
+fn canTailCallDirect : WasmEmit -> TailAbsState -> String -> List Int -> String -> Bool
+fn canTailCallDirect e abs sym args envVar =
+  @mutableArray.len e.catchStack == 0 &&
+  @str.len envVar == 0 &&
+  @mutableMap.has e.fnIdx sym &&
+  tailArgsSafeDirect e abs args 0 (@list.len args)
+
+fn releaseTailLiveNonScalarLocals : WasmEmit -> TailAbsState -> Int -> Int -> Unit
+fn releaseTailLiveNonScalarLocals e abs k n =
+  if k >= n then ()
+  else
+    let _ =
+      if @mutableArray.get abs.live k && not (@mutableArray.get abs.isScalar k) then
+        emitSetUnit e k
+      else ()
+    releaseTailLiveNonScalarLocals e abs (k + 1) n
+
+fn pushTailDirectArgs : WasmEmit -> TailAbsState -> List Int -> Int -> Int -> Unit
+fn pushTailDirectArgs e abs args i n =
+  if i >= n then ()
+  else
+    let a = @list.get args i
+    let _ =
+      if @mutableArray.get abs.isScalar a then
+        let _ = localGet e.fb (@mutableArray.get e.vTag a)
+        localGet e.fb (@mutableArray.get e.vVal a)
+      else
+        let pidx = @mutableArray.get abs.origin a
+        let _ = localGet e.fb (2 + pidx * 2)
+        localGet e.fb (2 + pidx * 2 + 1)
+    pushTailDirectArgs e abs args (i + 1) n
+
+fn emitTailCallDirect : WasmEmit -> TailAbsState -> String -> List Int -> Unit
+fn emitTailCallDirect e abs sym args =
+  let fidx = @mutableMap.getOr e.fnIdx sym 0
+  let _ = releaseTailLiveNonScalarLocals e abs 0 (@mutableArray.len abs.live)
+  let _ = localGet e.fb 0
+  let _ = localGet e.fb e.framePtr
+  let _ = i32Store e.fb 2 16
+  let _ = localGet e.fb 0
+  let _ = localGet e.fb 1
+  let _ = pushTailDirectArgs e abs args 0 (@list.len args)
+  let _ = localGet e.fb e.outParam
+  returnCall e.fb fidx
+
+fn tailOtherLocalsSafeClosure : TailAbsState -> Int -> Int -> Int -> Bool
+fn tailOtherLocalsSafeClosure abs clos k n =
+  if k >= n then true
+  else if k == clos then tailOtherLocalsSafeClosure abs clos (k + 1) n
+  else
+    let ok = not (@mutableArray.get abs.live k) || @mutableArray.get abs.isScalar k
+    if ok then tailOtherLocalsSafeClosure abs clos (k + 1) n else false
+
+fn canTailCallClosure : WasmEmit -> TailAbsState -> Int -> List Int -> String -> Bool
+fn canTailCallClosure e abs clos args envVar =
+  let na = @list.len args
+  let argsOk = na == 0 || (na == 1 && @mutableArray.get abs.isUnit (@list.get args 0))
+  @mutableArray.len e.catchStack == 0 &&
+  @str.len envVar == 0 &&
+  argsOk &&
+  tailOtherLocalsSafeClosure abs clos 0 (@mutableArray.len abs.live)
+
+fn emitTailCallClosureGuarded : WasmEmit -> TailAbsState -> Int -> Int -> List Int -> String -> Unit
+fn emitTailCallClosureGuarded e abs dst clos args envVar =
+  let na = @list.len args
+  let closParam = if e.isClosure then (-1) else @mutableArray.get abs.origin clos
+  -- Guard: tag == 3 (OBJ), ptr != 0, tidx >= 0 (excludes JSPI host closures), and (closParam >= 0 || ncap == 0)
+  let _ = localGet e.fb (@mutableArray.get e.vTag clos)
+  let _ = i32Const e.fb 3
+  let _ = op e.fb 70
+  let _ = ifEmpty e.fb
+  let _ = localGet e.fb (@mutableArray.get e.vVal clos)
+  let _ = op e.fb 167
+  let _ = localTee e.fb e.tmpI32
+  let _ = i32Const e.fb 0
+  let _ = op e.fb 71
+  let _ = ifEmpty e.fb
+  let _ = localGet e.fb e.tmpI32
+  let _ = i32Load e.fb 2 16
+  let _ = localTee e.fb e.curT
+  let _ = i32Const e.fb 0
+  let _ = op e.fb 78
+  let _ = ifEmpty e.fb
+  let _ =
+    if closParam < 0 then
+      let _ = localGet e.fb e.tmpI32
+      let _ = i32Load e.fb 2 20
+      let _ = op e.fb 69
+      ifEmpty e.fb
+    else ()
+  -- Fast path: release local copy, pop shadow frame, and return_call_indirect
+  let _ = emitSetUnit e clos
+  let _ = localGet e.fb 0
+  let _ = localGet e.fb e.framePtr
+  let _ = i32Store e.fb 2 16
+  let _ = localGet e.fb 0
+  let _ = localGet e.fb 1
+  let _ =
+    if closParam >= 0 then
+      let _ = localGet e.fb e.tmpI32
+      let _ = i32Const e.fb 24
+      op e.fb 106
+    else
+      i32Const e.fb 0
+  let _ = i32Const e.fb na
+  let _ = if na == 0 then i32Const e.fb 0 else i32Const e.fb 16
+  let _ = localGet e.fb e.outParam
+  let _ = localGet e.fb e.curT
+  let _ = returnCallIndirect e.fb e.rt.closTypeIdx 0
+  let _ = if closParam < 0 then endOp e.fb else ()
+  let _ = endOp e.fb
+  let _ = endOp e.fb
+  let _ = endOp e.fb
+  -- Fallback slow path for JSPI host closures or owned closures with captures
+  emitWasmCallClosure e dst clos args envVar
+
+fn emitWasmMatchArmsTail : WasmEmit -> TailAbsState -> List @mir.MirMatchArm -> Int -> Int -> Int -> Int -> Int -> Unit
+fn emitWasmMatchArmsTail e base arms i n scrut dst doneD =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ =
+      match arm.cond with
+        | @mir.CondAlways -> i32Const e.fb 1
+        | @mir.CondIntEq v ->
+          let _ = localGet e.fb (@mutableArray.get e.vVal scrut)
+          let _ = i64Const e.fb v
+          op e.fb 81
+        | @mir.CondBoolEq b ->
+          let _ = localGet e.fb (@mutableArray.get e.vVal scrut)
+          let _ = i64Const e.fb (if b then 1 else 0)
+          op e.fb 81
+        | @mir.CondStrEq lit ->
+          let off = @mutableMap.getOr e.si.offsets lit 64
+          let len = @mutableMap.getOr e.si.lens lit 0
+          let _ = i32Const e.fb off
+          let _ = i32Const e.fb len
+          let _ = callFn e.fb e.rt.strNew
+          let _ = localSet e.fb e.tmpI32
+          let _ = localGet e.fb (@mutableArray.get e.vTag scrut)
+          let _ = localGet e.fb (@mutableArray.get e.vVal scrut)
+          let _ = i32Const e.fb 3
+          let _ = localGet e.fb e.tmpI32
+          let _ = op e.fb 173
+          let _ = callFn e.fb e.rt.valEq
+          let _ = localSet e.fb e.nvTag
+          let _ = i32Const e.fb 3
+          let _ = localGet e.fb e.tmpI32
+          let _ = op e.fb 173
+          let _ = callFn e.fb e.rt.release
+          localGet e.fb e.nvTag
+        | @mir.CondTagEq t ->
+          let _ = localGet e.fb (@mutableArray.get e.vTag scrut)
+          let _ = localGet e.fb (@mutableArray.get e.vVal scrut)
+          let _ = callFn e.fb e.rt.boxTag
+          let _ = i32Const e.fb t
+          op e.fb 70
+    let _ = ifEmpty e.fb
+    let _ = emitWasmMatchBinds e arm.binds 0 (@list.len arm.binds) scrut
+    let armAbs = absClone base
+    let _ = absMarkDirtyPatBinds armAbs arm.binds 0 (@list.len arm.binds)
+    let didRet = emitWasmStmtsTail e armAbs arm.body arm.resultVal
+    let _ =
+      if not didRet then
+        let _ = emitCopyLocal e dst arm.resultVal
+        brTo e.fb doneD
+      else ()
+    let _ = endOp e.fb
+    emitWasmMatchArmsTail e base arms (i + 1) n scrut dst doneD
+
+fn emitWasmStmtsTail : WasmEmit -> TailAbsState -> List @mir.MirStmt -> Int -> Bool
+fn emitWasmStmtsTail e abs stmts targetLocal =
+  let n = @list.len stmts
+  let tailIdx = findTailStmtIdx stmts (n - 1)
+  if tailIdx < 0 then
+    let _ = emitWasmStmts e stmts 0 n
+    false
+  else
+    let _ = if tailIdx > 0 then absEvalStmts abs stmts 0 tailIdx else ()
+    let _ = if tailIdx > 0 then emitWasmStmts e stmts 0 tailIdx else ()
+    let tailStmt = @list.get stmts tailIdx
+    match tailStmt with
+      | @mir.MIf cond tb eb dst tv ev ->
+        if dst == targetLocal then
+          let _ = localGet e.fb (@mutableArray.get e.vVal cond)
+          let _ = op e.fb 167
+          let _ = ifEmpty e.fb
+          let tAbs = absClone abs
+          let tRet = emitWasmStmtsTail e tAbs tb tv
+          let _ = if not tRet then emitCopyLocal e dst tv else ()
+          let _ = elseOp e.fb
+          let eRet = emitWasmStmtsTail e abs eb ev
+          let _ = if not eRet then emitCopyLocal e dst ev else ()
+          let _ = endOp e.fb
+          let bothRet = tRet && eRet
+          let _ =
+            if not bothRet && tailIdx + 1 < n then
+              emitWasmStmts e stmts (tailIdx + 1) n
+            else ()
+          bothRet
+        else
+          let _ = emitWasmStmt e tailStmt
+          let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+          false
+      | @mir.MMatch scrut arms dst ->
+        if dst == targetLocal then
+          let _ =
+            if matchHasScalarCond arms 0 (@list.len arms) && scrut >= 0 && scrut < @mutableArray.len abs.isScalar then
+              @mutableArray.set abs.isScalar scrut true
+            else ()
+          let doneD = blockEmpty e.fb
+          let _ = emitWasmMatchArmsTail e abs arms 0 (@list.len arms) scrut dst doneD
+          let _ = endOp e.fb
+          let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+          false
+        else
+          let _ = emitWasmStmt e tailStmt
+          let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+          false
+      | @mir.MCallDirect dst sym args envVar ->
+        if dst == targetLocal && canTailCallDirect e abs sym args envVar then
+          let _ = emitTailCallDirect e abs sym args
+          true
+        else
+          let _ = emitWasmStmt e tailStmt
+          let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+          false
+      | @mir.MCallClosure dst clos args envVar ->
+        if dst == targetLocal && canTailCallClosure e abs clos args envVar then
+          let _ = emitTailCallClosureGuarded e abs dst clos args envVar
+          let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+          false
+        else
+          let _ = emitWasmStmt e tailStmt
+          let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+          false
+      | _ ->
+        let _ = emitWasmStmt e tailStmt
+        let _ = if tailIdx + 1 < n then emitWasmStmts e stmts (tailIdx + 1) n else ()
+        false
+
 -- ---- Function / Closure Compilation ----
 
 fn allocLocalsLoop : FuncBuf -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit
@@ -1921,17 +2535,26 @@ fn emitMirBody rt si fnIdx closTabIdx isClosure paramCount localsCount stmts ret
     curT = curT, curV = curV, vTag = vTag, vVal = vVal,
     cleanupDepth = cleanupDepth, catchStack = @mutableArray.new ()
   }
-  let _ = emitWasmStmts em stmts 0 (@list.len stmts)
-  let _ = localGet fb outParam
-  let _ = localGet fb (@mutableArray.get vTag retLocal)
-  let _ = i32Store fb 2 0
-  let _ = localGet fb outParam
-  let _ = localGet fb (@mutableArray.get vVal retLocal)
-  let _ = i64Store fb 3 8
-  let _ = i32Const fb 0
-  let _ = localSet fb (@mutableArray.get vTag retLocal)
-  let _ = i64Const fb 0
-  let _ = localSet fb (@mutableArray.get vVal retLocal)
+  let alreadyReturned =
+    if hasTailCallCandidate stmts retLocal then
+      let abs = absNew localsCount
+      emitWasmStmtsTail em abs stmts retLocal
+    else
+      let _ = emitWasmStmts em stmts 0 (@list.len stmts)
+      false
+  let _ =
+    if not alreadyReturned then
+      let _ = localGet fb outParam
+      let _ = localGet fb (@mutableArray.get vTag retLocal)
+      let _ = i32Store fb 2 0
+      let _ = localGet fb outParam
+      let _ = localGet fb (@mutableArray.get vVal retLocal)
+      let _ = i64Store fb 3 8
+      let _ = i32Const fb 0
+      let _ = localSet fb (@mutableArray.get vTag retLocal)
+      let _ = i64Const fb 0
+      localSet fb (@mutableArray.get vVal retLocal)
+    else ()
   let _ = endOp fb
   let _ = releaseLocalsLoop fb rt vTag vVal 0 localsCount
   let _ = localGet fb 0
