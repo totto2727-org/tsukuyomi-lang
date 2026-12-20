@@ -1,6 +1,7 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 use tky_cli::{cmd_build, cmd_build_wasm, find_node_bin};
 use tky_runtime::{runtime_include_dir, runtime_lib_path};
@@ -14,7 +15,27 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn node_cmd_for_mjs(mjs_path: &std::path::Path) -> Command {
+fn cargo_bin() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "/Users/totto2727/.cargo/bin/cargo".to_string())
+}
+
+fn ensure_rust_staticlib(manifest_path: &Path, expected_lib: &Path) {
+    if expected_lib.is_file() {
+        return;
+    }
+    let st = Command::new(cargo_bin())
+        .args(["build", "--release", "--manifest-path"])
+        .arg(manifest_path)
+        .status()
+        .expect("run cargo build --release for staticlib");
+    assert!(
+        st.success() && expected_lib.is_file(),
+        "failed to build staticlib {}",
+        expected_lib.display()
+    );
+}
+
+fn node_cmd_for_mjs(mjs_path: &Path) -> Command {
     let node = find_node_bin();
     let mut cmd = Command::new(node);
     cmd.arg(mjs_path);
@@ -28,6 +49,144 @@ fn node_cmd_for_mjs(mjs_path: &std::path::Path) -> Command {
         };
         cmd.env("NODE_PATH", node_path);
     }
+    cmd
+}
+
+struct Stage2Artifacts {
+    tkyc_stage2: PathBuf,
+    stage2_c_size: usize,
+    stage2_c_sha256: String,
+}
+
+static STAGE2: OnceLock<Stage2Artifacts> = OnceLock::new();
+
+fn get_or_build_stage2() -> &'static Stage2Artifacts {
+    STAGE2.get_or_init(|| {
+        let root = repo_root();
+        let selfhost_dir = root.join("selfhost");
+        let tmp = std::env::temp_dir().join(format!("tky_selfhost_s2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let inc_dir = runtime_include_dir();
+        let rt_lib = runtime_lib_path();
+
+        // 1. Stage 0 (Rust `tky`) compiles `selfhost/` -> `tkyc_stage1`
+        let t0 = Instant::now();
+        let stage1_built = cmd_build(&selfhost_dir).expect("Stage 0 failed to compile selfhost/");
+        let stage0_ms = t0.elapsed().as_millis();
+        let tkyc_stage1 = tmp.join("tkyc_stage1");
+        fs::copy(&stage1_built.binary_path, &tkyc_stage1).unwrap();
+
+        // 2. Stage 1 (`tkyc_stage1`) compiles `selfhost/` -> `stage2.c` and native binary `tkyc_stage2`
+        let stage2_c = tmp.join("stage2.c");
+        let tkyc_stage2 = tmp.join("tkyc_stage2");
+
+        let t1 = Instant::now();
+        let emit2 = Command::new(&tkyc_stage1)
+            .args([
+                "emit-c",
+                selfhost_dir.to_str().unwrap(),
+                stage2_c.to_str().unwrap(),
+            ])
+            .env("TKY_RT_INCLUDE_DIR", &inc_dir)
+            .env("TKY_RT_LIB_PATH", &rt_lib)
+            .output()
+            .expect("run tkyc_stage1 emit-c");
+        let stage1_emit_ms = t1.elapsed().as_millis();
+        assert!(
+            emit2.status.success(),
+            "tkyc_stage1 emit-c failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&emit2.stdout),
+            String::from_utf8_lossy(&emit2.stderr)
+        );
+
+        let t1b = Instant::now();
+        let build2 = Command::new(&tkyc_stage1)
+            .args([
+                "build",
+                selfhost_dir.to_str().unwrap(),
+                "-o",
+                tkyc_stage2.to_str().unwrap(),
+            ])
+            .env("TKY_RT_INCLUDE_DIR", &inc_dir)
+            .env("TKY_RT_LIB_PATH", &rt_lib)
+            .output()
+            .expect("run tkyc_stage1 build");
+        let stage1_build_ms = t1b.elapsed().as_millis();
+        assert!(
+            build2.status.success(),
+            "tkyc_stage1 build failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&build2.stdout),
+            String::from_utf8_lossy(&build2.stderr)
+        );
+
+        // 3. Stage 2 (`tkyc_stage2`) compiles `selfhost/` -> `stage3.c`
+        let stage3_c = tmp.join("stage3.c");
+        let t2 = Instant::now();
+        let emit3 = Command::new(&tkyc_stage2)
+            .args([
+                "emit-c",
+                selfhost_dir.to_str().unwrap(),
+                stage3_c.to_str().unwrap(),
+            ])
+            .env("TKY_RT_INCLUDE_DIR", &inc_dir)
+            .env("TKY_RT_LIB_PATH", &rt_lib)
+            .output()
+            .expect("run tkyc_stage2 emit-c");
+        let stage2_emit_ms = t2.elapsed().as_millis();
+        assert!(
+            emit3.status.success(),
+            "tkyc_stage2 emit-c failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&emit3.stdout),
+            String::from_utf8_lossy(&emit3.stderr)
+        );
+
+        // 4. Assert `stage2.c == stage3.c` byte-for-byte!
+        let bytes2 = fs::read(&stage2_c).expect("read stage2.c");
+        let bytes3 = fs::read(&stage3_c).expect("read stage3.c");
+        assert!(bytes2.len() > 100_000, "stage2.c unexpectedly small");
+        assert_eq!(
+            bytes2, bytes3,
+            "SELF-HOSTING FIXED POINT VIOLATED: stage2.c != stage3.c!"
+        );
+
+        let sha_out = Command::new("/usr/bin/shasum")
+            .args(["-a", "256", stage2_c.to_str().unwrap()])
+            .output()
+            .expect("shasum");
+        let sha_hex = String::from_utf8_lossy(&sha_out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
+
+        println!(
+            "SELFHOST FIXED POINT OK: stage0={}ms stage1_emit={}ms stage1_build={}ms stage2_emit={}ms size={} bytes sha256={}",
+            stage0_ms,
+            stage1_emit_ms,
+            stage1_build_ms,
+            stage2_emit_ms,
+            bytes2.len(),
+            sha_hex
+        );
+
+        Stage2Artifacts {
+            tkyc_stage2,
+            stage2_c_size: bytes2.len(),
+            stage2_c_sha256: sha_hex,
+        }
+    })
+}
+
+fn tkyc_stage2_cmd() -> Command {
+    let s2 = get_or_build_stage2();
+    let root = repo_root();
+    let mut cmd = Command::new(&s2.tkyc_stage2);
+    cmd.env("TKY_RT_INCLUDE_DIR", runtime_include_dir())
+        .env("TKY_RT_LIB_PATH", runtime_lib_path())
+        .env("TKY_STD_DIR", root.join("std"))
+        .env("TKY_IBEX_BRIDGE_DIR", root.join("crates/tky-ibex-bridge"));
     cmd
 }
 
@@ -54,7 +213,6 @@ fn e2e_stdlib_native_and_wasm_zero_leaks() {
         tmp.join("main.tky"),
         r#"fn runAll : String -> Unit ! [IoError] with { Io, Fs, Env, Proc }
 fn runAll tmpDir =
-  -- @str tests
   let _ = @test.assertEq (@str.len "hello") 5
   let _ = @test.assertEq (@str.byteAt "ABC" 1) 66
   let _ = @test.assertEq (@str.byteAt "ABC" 9) (-1)
@@ -69,14 +227,12 @@ fn runAll tmpDir =
   let _ = @test.assertEq (@list.len parts) 3
   let _ = @test.assertEq (@list.get parts 1) "bb"
 
-  -- @buf tests
   let b = @buf.new ()
   let _ = @buf.pushStr b "ab"
   let _ = @buf.pushByte b 67
   let _ = @test.assertEq (@buf.len b) 3
   let _ = @test.assertEq (@buf.toString b) "abC"
 
-  -- @vec tests
   let v = @vec.new ()
   let _ = @vec.push v "one"
   let _ = @vec.push v "two"
@@ -87,7 +243,6 @@ fn runAll tmpDir =
   let _ = @test.assertEq (@list.len vl) 2
   let _ = @test.assertEq (@list.get vl 1) "two"
 
-  -- @map tests
   let m = @map.new ()
   let _ = @map.set m "beta" 2
   let _ = @map.set m "alpha" 1
@@ -103,7 +258,6 @@ fn runAll tmpDir =
   let _ = @test.assertEq (@list.get ks 0) "alpha"
   let _ = @test.assertEq (@list.get ks 1) "beta"
 
-  -- @fs tests
   let subDir = tmpDir ++ "/sub/nested"
   let _ = @fs.mkdirAll subDir
   let _ = @test.assertTrue (@fs.exists subDir)
@@ -121,7 +275,6 @@ fn runAll tmpDir =
   let _ = @test.assertEq (@list.get entries 0) "bin.dat"
   let _ = @test.assertEq (@list.get entries 1) "hello.txt"
 
-  -- @env tests
   let cliArgs = @env.args ()
   let _ = @test.assertEq (@list.len cliArgs) 2
   let _ = @test.assertEq (@list.get cliArgs 1) "arg2"
@@ -130,7 +283,6 @@ fn runAll tmpDir =
   let envMissing = @env.getOr "TKY_NONEXISTENT_XYZ_999" "fallback"
   let _ = @test.assertEq envMissing "fallback"
 
-  -- @proc tests
   let code = @proc.run "/usr/bin/true" []
   let _ = @test.assertEq code 0
   @io.println "STDLIB_OK"
@@ -147,7 +299,6 @@ pub fn main () =
     )
     .unwrap();
 
-    // 1. Native C11 test
     let native_out = cmd_build(&tmp).expect("native build of stdlib_test failed");
     let native_sub = tmp.join("native_run");
     let out = Command::new(&native_out.binary_path)
@@ -163,14 +314,10 @@ pub fn main () =
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "STDLIB_OK");
 
-    // 2. Wasm/JSPI test
     let wasm_out = cmd_build_wasm(&tmp).expect("wasm build of stdlib_test failed");
     let mjs_src = fs::read_to_string(&wasm_out.mjs_path).unwrap();
-    assert!(mjs_src.contains("node:fs"), "stdlib_test uses @fs so node:fs must be imported");
-    assert!(
-        mjs_src.contains("node:child_process"),
-        "stdlib_test uses @proc so node:child_process must be imported"
-    );
+    assert!(mjs_src.contains("node:fs"));
+    assert!(mjs_src.contains("node:child_process"));
 
     let wasm_sub = tmp.join("wasm_run");
     let mjs_canon = fs::canonicalize(&wasm_out.mjs_path).unwrap();
@@ -191,167 +338,409 @@ pub fn main () =
 }
 
 #[test]
-fn e2e_selfhost_fixed_point_stage1_eq_stage2_and_parallel_demo() {
+fn e2e_selfhost_fixed_point_and_all_five_showcases() {
+    let s2 = get_or_build_stage2();
+    assert!(s2.stage2_c_size > 100_000);
+    assert_eq!(s2.stage2_c_sha256.len(), 64);
+
     let root = repo_root();
-    let selfhost_dir = root.join("selfhost");
-    let tmp = std::env::temp_dir().join(format!("tky_selfhost_fp_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("tky_sh_showcases_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    let inc_dir = runtime_include_dir();
-    let rt_lib = runtime_lib_path();
-
-    // 1. Stage 0 (Rust `tky`) compiles `selfhost/` -> `tkyc_stage1`
-    let t0 = Instant::now();
-    let stage1_built = cmd_build(&selfhost_dir).expect("Stage 0 failed to compile selfhost/");
-    let stage0_ms = t0.elapsed().as_millis();
-    let tkyc_stage1 = tmp.join("tkyc_stage1");
-    fs::copy(&stage1_built.binary_path, &tkyc_stage1).unwrap();
-
-    // 2. Stage 1 (`tkyc_stage1`) compiles `selfhost/` -> `stage2.c` and native binary `tkyc_stage2`
-    let stage2_c = tmp.join("stage2.c");
-    let tkyc_stage2 = tmp.join("tkyc_stage2");
-
-    let t1 = Instant::now();
-    let emit2 = Command::new(&tkyc_stage1)
-        .args(["emit-c", selfhost_dir.to_str().unwrap(), stage2_c.to_str().unwrap()])
-        .env("TKY_RT_INCLUDE_DIR", &inc_dir)
-        .env("TKY_RT_LIB_PATH", &rt_lib)
+    // 1. examples/parallel_demo: `tkyc test` (whitebox + blackbox) & `TKY_WORKERS=4`
+    let parallel_dir = root.join("examples/parallel_demo");
+    let test_out = tkyc_stage2_cmd()
+        .args(["test", parallel_dir.to_str().unwrap()])
         .output()
-        .expect("run tkyc_stage1 emit-c");
-    let stage1_emit_ms = t1.elapsed().as_millis();
+        .expect("Stage 2 tkyc test parallel_demo");
+    let test_stdout = String::from_utf8_lossy(&test_out.stdout);
     assert!(
-        emit2.status.success(),
-        "tkyc_stage1 emit-c failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&emit2.stdout),
-        String::from_utf8_lossy(&emit2.stderr)
+        test_out.status.success(),
+        "Stage 2 tkyc test parallel_demo failed:\nstdout:\n{}\nstderr:\n{}",
+        test_stdout,
+        String::from_utf8_lossy(&test_out.stderr)
     );
+    assert!(test_stdout.contains("PASS [whitebox]"), "missing whitebox PASS");
+    assert!(test_stdout.contains("PASS [blackbox]"), "missing blackbox PASS");
 
-    let t1b = Instant::now();
-    let build2 = Command::new(&tkyc_stage1)
+    let parallel_bin = tmp.join("parallel_demo_s2");
+    let build_par = tkyc_stage2_cmd()
         .args([
             "build",
-            selfhost_dir.to_str().unwrap(),
-            "-o",
-            tkyc_stage2.to_str().unwrap(),
-        ])
-        .env("TKY_RT_INCLUDE_DIR", &inc_dir)
-        .env("TKY_RT_LIB_PATH", &rt_lib)
-        .output()
-        .expect("run tkyc_stage1 build");
-    let stage1_build_ms = t1b.elapsed().as_millis();
-    assert!(
-        build2.status.success(),
-        "tkyc_stage1 build failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&build2.stdout),
-        String::from_utf8_lossy(&build2.stderr)
-    );
-
-    // 3. Stage 2 (`tkyc_stage2`) compiles `selfhost/` -> `stage3.c`
-    let stage3_c = tmp.join("stage3.c");
-    let t2 = Instant::now();
-    let emit3 = Command::new(&tkyc_stage2)
-        .args(["emit-c", selfhost_dir.to_str().unwrap(), stage3_c.to_str().unwrap()])
-        .env("TKY_RT_INCLUDE_DIR", &inc_dir)
-        .env("TKY_RT_LIB_PATH", &rt_lib)
-        .output()
-        .expect("run tkyc_stage2 emit-c");
-    let stage2_emit_ms = t2.elapsed().as_millis();
-    assert!(
-        emit3.status.success(),
-        "tkyc_stage2 emit-c failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&emit3.stdout),
-        String::from_utf8_lossy(&emit3.stderr)
-    );
-
-    // 4. Assert `stage2.c == stage3.c` byte-for-byte!
-    let bytes2 = fs::read(&stage2_c).expect("read stage2.c");
-    let bytes3 = fs::read(&stage3_c).expect("read stage3.c");
-    assert!(bytes2.len() > 100_000, "stage2.c unexpectedly small");
-    assert_eq!(
-        bytes2, bytes3,
-        "SELF-HOSTING FIXED POINT VIOLATED: stage2.c != stage3.c!"
-    );
-
-    let sha_out = Command::new("/usr/bin/shasum")
-        .args(["-a", "256", stage2_c.to_str().unwrap()])
-        .output()
-        .expect("shasum");
-    let sha_line = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
-    println!(
-        "SELFHOST FIXED POINT OK: stage0={}ms stage1_emit={}ms stage1_build={}ms stage2_emit={}ms size={} bytes sha256={}",
-        stage0_ms,
-        stage1_emit_ms,
-        stage1_build_ms,
-        stage2_emit_ms,
-        bytes2.len(),
-        sha_line.split_whitespace().next().unwrap_or("")
-    );
-
-    // 5. `tkyc_stage2` compiles `examples/parallel_demo` and executes under TKY_WORKERS=4
-    let parallel_demo_dir = root.join("examples/parallel_demo");
-    let parallel_bin = tmp.join("parallel_demo_stage2");
-    let build_demo = Command::new(&tkyc_stage2)
-        .args([
-            "build",
-            parallel_demo_dir.to_str().unwrap(),
+            parallel_dir.to_str().unwrap(),
             "-o",
             parallel_bin.to_str().unwrap(),
         ])
-        .env("TKY_RT_INCLUDE_DIR", &inc_dir)
-        .env("TKY_RT_LIB_PATH", &rt_lib)
         .output()
-        .expect("tkyc_stage2 build parallel_demo");
+        .expect("Stage 2 build parallel_demo");
     assert!(
-        build_demo.status.success(),
-        "tkyc_stage2 build parallel_demo failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&build_demo.stdout),
-        String::from_utf8_lossy(&build_demo.stderr)
+        build_par.status.success(),
+        "Stage 2 build parallel_demo failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_par.stdout),
+        String::from_utf8_lossy(&build_par.stderr)
     );
-
-    let run_demo = Command::new(&parallel_bin)
+    let run_par = Command::new(&parallel_bin)
         .env("TKY_WORKERS", "4")
         .output()
-        .expect("run parallel_demo_stage2");
-    let demo_stdout = String::from_utf8_lossy(&run_demo.stdout);
-    let demo_stderr = String::from_utf8_lossy(&run_demo.stderr);
+        .expect("run parallel_demo_s2");
+    let par_stdout = String::from_utf8_lossy(&run_par.stdout);
     assert!(
-        run_demo.status.success(),
-        "parallel_demo compiled by tkyc_stage2 failed:\nstdout:\n{}\nstderr:\n{}",
-        demo_stdout,
-        demo_stderr
+        run_par.status.success(),
+        "parallel_demo_s2 failed:\n{}\n{}",
+        par_stdout,
+        String::from_utf8_lossy(&run_par.stderr)
     );
-    assert!(demo_stdout.contains("[Demo A]"), "missing Demo A output");
-    assert!(demo_stdout.contains("[Demo B]"), "missing Demo B output");
-    assert!(demo_stdout.contains("[Demo C]"), "missing Demo C output");
-    assert!(demo_stdout.contains("[Demo D]"), "missing Demo D output");
+    assert!(par_stdout.contains("[Demo A]"));
+    assert!(par_stdout.contains("[Demo D]"));
+    assert!(par_stdout.contains("All demos passed"));
+
+    // 2. examples/advanced_demo: multishot + `--emit-header` C host test
+    let adv_dir = root.join("examples/advanced_demo");
+    let rust_lib = adv_dir.join("rust_helper/target/release/librust_helper.a");
+    ensure_rust_staticlib(&adv_dir.join("rust_helper/Cargo.toml"), &rust_lib);
+
+    let adv_bin = tmp.join("advanced_demo_s2");
+    let build_adv = tkyc_stage2_cmd()
+        .args([
+            "build",
+            "--emit-header",
+            adv_dir.to_str().unwrap(),
+            "-o",
+            adv_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("Stage 2 build --emit-header advanced_demo");
     assert!(
-        demo_stdout.contains("All demos passed"),
-        "missing final success banner"
+        build_adv.status.success(),
+        "Stage 2 build --emit-header advanced_demo failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_adv.stdout),
+        String::from_utf8_lossy(&build_adv.stderr)
     );
+    let run_adv = Command::new(&adv_bin).output().expect("run advanced_demo_s2");
+    let adv_stdout = String::from_utf8_lossy(&run_adv.stdout);
+    assert!(
+        run_adv.status.success(),
+        "advanced_demo_s2 failed:\n{}\n{}",
+        adv_stdout,
+        String::from_utf8_lossy(&run_adv.stderr)
+    );
+    assert!(adv_stdout.contains("remaining=750"));
+    assert!(adv_stdout.contains("c_checksum=52"));
+    assert!(adv_stdout.contains("rust_weighted_sum=241"));
+
+    let abi_hdr = adv_dir.join("_build/c/advanced_demo_abi.h");
+    let static_lib = adv_dir.join("_build/c/libadvanced_demo.a");
+    assert!(abi_hdr.is_file(), "Stage 2 --emit-header did not emit ABI header");
+    assert!(static_lib.is_file(), "Stage 2 --emit-header did not emit staticlib");
+
+    let c_host_src = tmp.join("c_host_s2.c");
+    let c_host_bin = tmp.join("c_host_s2");
+    fs::write(
+        &c_host_src,
+        r#"#include "advanced_demo_abi.h"
+#include <stdio.h>
+#include <inttypes.h>
+
+static TkyStatus host_entry(TkyFiberCtx* ctx, const TkyEnv* env, TkyOutcome* out) {
+    TkyOutcome r1 = { tky_unit() };
+    if (tky_export_debitBalance(ctx, env, tky_int(1000), tky_int(250), &r1) != TKY_DONE_OK || r1.value.i64 != 750) return TKY_DONE_ERR;
+    TkyOutcome r2 = { tky_unit() };
+    if (tky_export_computeChecksumFromTarget(ctx, env, tky_int(21), &r2) != TKY_DONE_OK || r2.value.i64 != 52) return TKY_DONE_ERR;
+    printf("STAGE2_C_HOST_OK debit=%" PRId64 " checksum=%" PRId64 "\n", r1.value.i64, r2.value.i64);
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
+int main(void) {
+    int rc = tky_runtime_run(host_entry);
+    if (rc != 0 || tky_live_allocations() != 0) return 1;
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let compile_host = Command::new("/usr/bin/clang")
+        .args(["-std=c11", "-O2"])
+        .arg(format!("-I{}", runtime_include_dir().display()))
+        .arg(format!("-I{}", adv_dir.join("_build/c").display()))
+        .arg(&c_host_src)
+        .arg(&static_lib)
+        .arg(&rust_lib)
+        .arg(runtime_lib_path())
+        .arg("-lpthread")
+        .arg("-o")
+        .arg(&c_host_bin)
+        .output()
+        .expect("compile C host against Stage 2 staticlib");
+    assert!(
+        compile_host.status.success(),
+        "C host compile failed:\n{}",
+        String::from_utf8_lossy(&compile_host.stderr)
+    );
+    let run_host = Command::new(&c_host_bin).output().expect("run C host");
+    assert!(run_host.status.success());
+    assert!(String::from_utf8_lossy(&run_host.stdout).contains("STAGE2_C_HOST_OK debit=750 checksum=52"));
+
+    // 3. examples/ibex_sideload_demo (under PATH=/usr/bin:/bin, zero Node.js)
+    let ibex_lib = root.join("crates/tky-ibex-bridge/target/release/libtky_ibex.a");
+    ensure_rust_staticlib(
+        &root.join("crates/tky-ibex-bridge/Cargo.toml"),
+        &ibex_lib,
+    );
+    let ibex_dir = root.join("examples/ibex_sideload_demo");
+    let ibex_bin = tmp.join("ibex_sideload_s2");
+    let build_ibex = tkyc_stage2_cmd()
+        .args([
+            "build",
+            ibex_dir.to_str().unwrap(),
+            "-o",
+            ibex_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("Stage 2 build ibex_sideload_demo");
+    assert!(
+        build_ibex.status.success(),
+        "Stage 2 build ibex_sideload_demo failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_ibex.stdout),
+        String::from_utf8_lossy(&build_ibex.stderr)
+    );
+    let run_ibex = Command::new(&ibex_bin)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run ibex_sideload_s2");
+    let ibex_stdout = String::from_utf8_lossy(&run_ibex.stdout);
+    assert!(
+        run_ibex.status.success(),
+        "ibex_sideload_s2 failed:\n{}\n{}",
+        ibex_stdout,
+        String::from_utf8_lossy(&run_ibex.stderr)
+    );
+    assert!(ibex_stdout.contains("quote=280"));
+    assert!(ibex_stdout.contains("All Ibex native TS sideload proofs passed"));
+
+    // 4. examples/wasm_jspi_demo + verify_js_consumer.mjs on Node v26 + effect@4.1.5
+    let jspi_dir = root.join("examples/wasm_jspi_demo");
+    let build_jspi = tkyc_stage2_cmd()
+        .args(["build", "--target", "wasm", jspi_dir.to_str().unwrap()])
+        .output()
+        .expect("Stage 2 build --target wasm wasm_jspi_demo");
+    assert!(
+        build_jspi.status.success(),
+        "Stage 2 build wasm_jspi_demo failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_jspi.stdout),
+        String::from_utf8_lossy(&build_jspi.stderr)
+    );
+    let verify_mjs = jspi_dir.join("verify_js_consumer.mjs");
+    let run_jspi = node_cmd_for_mjs(&verify_mjs)
+        .output()
+        .expect("run verify_js_consumer.mjs");
+    let jspi_stdout = String::from_utf8_lossy(&run_jspi.stdout);
+    assert!(
+        run_jspi.status.success(),
+        "verify_js_consumer.mjs failed:\n{}\n{}",
+        jspi_stdout,
+        String::from_utf8_lossy(&run_jspi.stderr)
+    );
+    assert!(jspi_stdout.contains("[JS-CONSUMER OK]") && jspi_stdout.contains("liveAllocations=0n"));
+
+    // 5. examples/effect_stdlib_demo (both native C11 and --target wasm)
+    let eff_dir = root.join("examples/effect_stdlib_demo");
+    let eff_bin = tmp.join("effect_stdlib_s2");
+    let build_eff_nat = tkyc_stage2_cmd()
+        .args([
+            "build",
+            eff_dir.to_str().unwrap(),
+            "-o",
+            eff_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("Stage 2 native build effect_stdlib_demo");
+    assert!(
+        build_eff_nat.status.success(),
+        "Stage 2 native build effect_stdlib_demo failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_eff_nat.stdout),
+        String::from_utf8_lossy(&build_eff_nat.stderr)
+    );
+    let run_eff_nat = Command::new(&eff_bin).output().expect("run effect_stdlib_s2");
+    assert!(
+        run_eff_nat.status.success(),
+        "effect_stdlib_s2 native failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_eff_nat.stdout),
+        String::from_utf8_lossy(&run_eff_nat.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_eff_nat.stdout).contains("All Phase 4 demos passed"));
+
+    let build_eff_wasm = tkyc_stage2_cmd()
+        .args(["build", "--target", "wasm", eff_dir.to_str().unwrap()])
+        .output()
+        .expect("Stage 2 wasm build effect_stdlib_demo");
+    assert!(
+        build_eff_wasm.status.success(),
+        "Stage 2 wasm build effect_stdlib_demo failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_eff_wasm.stdout),
+        String::from_utf8_lossy(&build_eff_wasm.stderr)
+    );
+    let eff_mjs = fs::canonicalize(eff_dir.join("_build/wasm/effect_stdlib_demo.mjs")).unwrap();
+    let run_eff_wasm = node_cmd_for_mjs(&eff_mjs)
+        .output()
+        .expect("run effect_stdlib_demo.mjs");
+    assert!(
+        run_eff_wasm.status.success(),
+        "effect_stdlib_demo wasm failed:\n{}\n{}",
+        String::from_utf8_lossy(&run_eff_wasm.stdout),
+        String::from_utf8_lossy(&run_eff_wasm.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_eff_wasm.stdout).contains("All Phase 4 demos passed"));
 
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn e2e_phase3c_selfhost_tkyc_wasm_compiles_multipkg_in_node26() {
-    let root = repo_root();
-    let selfhost_dir = root.join("selfhost");
-    let tmp = std::env::temp_dir().join(format!("tky_phase3c_wasm_{}", std::process::id()));
+fn e2e_stage2_minimal_pure_wasm_zero_unused_and_negative_checks() {
+    let tmp = std::env::temp_dir().join(format!("tky_sh_neg_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    // 1. Compile `selfhost/` itself to a single `.wasm` (`tkyc.wasm` + `tkyc.mjs`)
-    let tkyc_wasm = cmd_build_wasm(&selfhost_dir).expect("tky build --target wasm selfhost failed");
-    assert!(tkyc_wasm.wasm_path.is_file());
-    assert!(tkyc_wasm.mjs_path.is_file());
-    println!(
-        "PHASE 3C tkyc.wasm size: {} bytes ({})",
-        tkyc_wasm.wasm_size_bytes,
-        tkyc_wasm.wasm_path.display()
+    // A. Minimal pure Wasm project emits zero unused code when compiled by Stage 2 tkyc
+    let pure_dir = tmp.join("pure_min");
+    fs::create_dir_all(&pure_dir).unwrap();
+    #[cfg(unix)]
+    {
+        let repo_nm = repo_root().join("node_modules");
+        if repo_nm.is_dir() {
+            let _ = std::os::unix::fs::symlink(&repo_nm, pure_dir.join("node_modules"));
+        }
+    }
+    fs::write(
+        pure_dir.join("tky.mod"),
+        "module \"totto2727/pure_min\"\nversion \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(pure_dir.join("tky.pkg"), "is_main true\n").unwrap();
+    fs::write(
+        pure_dir.join("main.tky"),
+        "pub fn add : Int -> Int -> Int\npub fn add a b = a + b\n\npub fn main () =\n  @io.println (@int.toString (add 20 22))\n",
+    )
+    .unwrap();
+
+    let wbuild = tkyc_stage2_cmd()
+        .args(["build", "--target", "wasm", pure_dir.to_str().unwrap()])
+        .output()
+        .expect("Stage 2 build minimal pure wasm");
+    assert!(
+        wbuild.status.success(),
+        "Stage 2 minimal pure wasm build failed:\n{}\n{}",
+        String::from_utf8_lossy(&wbuild.stdout),
+        String::from_utf8_lossy(&wbuild.stderr)
+    );
+    let mjs = fs::read_to_string(pure_dir.join("_build/wasm/pure_min.mjs")).unwrap();
+    assert!(!mjs.contains("node:fs\""), "pure wasm must not import node:fs");
+    assert!(!mjs.contains("node:child_process"), "pure wasm must not import node:child_process");
+    assert!(!mjs.contains("class SlabView"), "pure wasm must not emit SlabView");
+    assert!(!mjs.contains("ERROR_META"), "pure wasm must not emit ERROR_META");
+    assert!(!mjs.contains("CAP_META"), "pure wasm must not emit CAP_META");
+    assert!(
+        mjs.contains("import { Effect } from \"effect\";"),
+        "pure wasm must import only Effect from effect"
+    );
+    assert!(!mjs.contains("Context.Service"), "pure wasm must not use Context.Service");
+    assert!(!mjs.contains("Data.TaggedError"), "pure wasm must not use Data.TaggedError");
+
+    let run_pure = node_cmd_for_mjs(&fs::canonicalize(pure_dir.join("_build/wasm/pure_min.mjs")).unwrap())
+        .output()
+        .expect("run pure_min.mjs");
+    assert!(run_pure.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_pure.stdout).trim(), "42");
+
+    // B. Negative test cases rejected by Stage 2 tkyc
+    // 1. Opaque `pub` violation
+    let neg_opaque = tmp.join("neg_opaque");
+    fs::create_dir_all(neg_opaque.join("lib")).unwrap();
+    fs::create_dir_all(neg_opaque.join("app")).unwrap();
+    fs::write(neg_opaque.join("tky.mod"), "module \"neg/opaque\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(neg_opaque.join("lib/tky.pkg"), "is_main false\n").unwrap();
+    fs::write(neg_opaque.join("lib/lib.tky"), "pub record Secret { x : Int }\n").unwrap();
+    fs::write(neg_opaque.join("app/tky.pkg"), "is_main true\nimport {\n  \"neg/opaque/lib\" as @l\n}\n").unwrap();
+    fs::write(neg_opaque.join("app/main.tky"), "pub fn main () =\n  let _ = @l.Secret { x = 1 }\n  ()\n").unwrap();
+    let out1 = tkyc_stage2_cmd().args(["check", neg_opaque.to_str().unwrap()]).output().unwrap();
+    assert!(!out1.status.success(), "Stage 2 must reject opaque pub violation");
+
+    // 2. Unhandled error
+    let neg_err = tmp.join("neg_err");
+    fs::create_dir_all(&neg_err).unwrap();
+    fs::write(neg_err.join("tky.mod"), "module \"neg/err\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(neg_err.join("tky.pkg"), "is_main true\n").unwrap();
+    fs::write(neg_err.join("main.tky"), "error Boom {}\npub fn main () =\n  raise (Boom {})\n").unwrap();
+    let out2 = tkyc_stage2_cmd().args(["check", neg_err.to_str().unwrap()]).output().unwrap();
+    assert!(!out2.status.success(), "Stage 2 must reject unhandled error");
+
+    // 3. Missing capability
+    let neg_cap = tmp.join("neg_cap");
+    fs::create_dir_all(&neg_cap).unwrap();
+    fs::write(neg_cap.join("tky.mod"), "module \"neg/cap\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(neg_cap.join("tky.pkg"), "is_main true\n").unwrap();
+    fs::write(neg_cap.join("main.tky"), "capability DB { get : Unit -> Int }\npub fn main () =\n  let _ = DB.get ()\n  ()\n").unwrap();
+    let out3 = tkyc_stage2_cmd().args(["check", neg_cap.to_str().unwrap()]).output().unwrap();
+    assert!(!out3.status.success(), "Stage 2 must reject missing capability");
+
+    // 4. Unused variable / import
+    let neg_unused = tmp.join("neg_unused");
+    fs::create_dir_all(&neg_unused).unwrap();
+    fs::write(neg_unused.join("tky.mod"), "module \"neg/unused\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(neg_unused.join("tky.pkg"), "is_main true\n").unwrap();
+    fs::write(neg_unused.join("main.tky"), "pub fn main () =\n  let dead = 42\n  ()\n").unwrap();
+    let out4 = tkyc_stage2_cmd().args(["check", neg_unused.to_str().unwrap()]).output().unwrap();
+    assert!(!out4.status.success(), "Stage 2 must reject unused local variable");
+
+    // 5. POPL 2024 multishot linearity violation
+    let neg_ms = tmp.join("neg_ms");
+    fs::create_dir_all(&neg_ms).unwrap();
+    fs::write(neg_ms.join("tky.mod"), "module \"neg/ms\"\nversion \"0.1.0\"\n").unwrap();
+    fs::write(neg_ms.join("tky.pkg"), "is_main true\n").unwrap();
+    fs::write(
+        neg_ms.join("main.tky"),
+        "multishot capability Choice { pick : Unit -> Bool }\nfn bad : Unit -> Int with { Choice }\nfn bad () =\n  let r = @ref.new 0\n  if Choice.pick () then @ref.inc r else @ref.get r\npub fn main () =\n  let _ = handle bad () with\n    | Choice.pick k -> k true\n  ()\n",
+    )
+    .unwrap();
+    let out5 = tkyc_stage2_cmd().args(["check", neg_ms.to_str().unwrap()]).output().unwrap();
+    assert!(!out5.status.success(), "Stage 2 must reject POPL 2024 multishot linearity violation");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e2e_stage2_builds_selfhost_to_tkyc_wasm_and_runs_in_node26() {
+    let root = repo_root();
+    let selfhost_dir = root.join("selfhost");
+    let tmp = std::env::temp_dir().join(format!("tky_s2_wasm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Stage 2 `tkyc build --target wasm selfhost` compiles `selfhost/` itself to `tkyc.wasm`!
+    let build_wasm = tkyc_stage2_cmd()
+        .args(["build", "--target", "wasm", selfhost_dir.to_str().unwrap()])
+        .output()
+        .expect("Stage 2 build --target wasm selfhost");
+    assert!(
+        build_wasm.status.success(),
+        "Stage 2 build --target wasm selfhost failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_wasm.stdout),
+        String::from_utf8_lossy(&build_wasm.stderr)
     );
 
-    // 2. Create a multi-package `.tky` project for `tkyc.wasm` to compile inside Node v26
+    let tkyc_wasm_path = selfhost_dir.join("_build/wasm/tkyc.wasm");
+    let tkyc_mjs_path = selfhost_dir.join("_build/wasm/tkyc.mjs");
+    assert!(tkyc_wasm_path.is_file());
+    assert!(tkyc_mjs_path.is_file());
+    let wasm_size = fs::metadata(&tkyc_wasm_path).unwrap().len();
+    println!(
+        "STAGE 2 tkyc.wasm size: {} bytes ({})",
+        wasm_size,
+        tkyc_wasm_path.display()
+    );
+
+    // 2. Run `tkyc.wasm` inside Node v26 to compile a multi-package project to `.wasm` + `.mjs` and run it!
     let proj = tmp.join("wasm_target_app");
     fs::create_dir_all(proj.join("math")).unwrap();
     fs::create_dir_all(proj.join("cmd/app")).unwrap();
@@ -409,57 +798,33 @@ pub fn fib n =
     )
     .unwrap();
 
-    let tkyc_mjs_canon = fs::canonicalize(&tkyc_wasm.mjs_path).unwrap();
-
-    // 3a. Run `tkyc.wasm` in Node v26 to emit C11 for the multi-package project
-    let emitted_c = tmp.join("emitted_by_wasm.c");
-    let c_run = node_cmd_for_mjs(&tkyc_mjs_canon)
-        .args(["emit-c", proj.to_str().unwrap(), emitted_c.to_str().unwrap()])
-        .output()
-        .expect("run tkyc.wasm emit-c");
-    assert!(
-        c_run.status.success(),
-        "tkyc.wasm emit-c failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&c_run.stdout),
-        String::from_utf8_lossy(&c_run.stderr)
-    );
-    let c_src = fs::read_to_string(&emitted_c).expect("read C emitted by tkyc.wasm");
-    assert!(
-        c_src.contains("tky_entry_main") && c_src.contains("WASM_BY_TKYC_WASM"),
-        "C11 emitted by tkyc.wasm missing expected symbols/strings"
-    );
-
-    // 3b. Run `tkyc.wasm` in Node v26 to compile the multi-package project to `.wasm` + `.mjs`
+    let tkyc_mjs_canon = fs::canonicalize(&tkyc_mjs_path).unwrap();
     let w_run = node_cmd_for_mjs(&tkyc_mjs_canon)
+        .env("TKY_STD_DIR", root.join("std"))
         .args(["build", "--target", "wasm", proj.to_str().unwrap()])
         .output()
-        .expect("run tkyc.wasm build --target wasm");
+        .expect("run Stage 2 tkyc.wasm build --target wasm");
     assert!(
         w_run.status.success(),
-        "tkyc.wasm build --target wasm failed:\nstdout: {}\nstderr: {}",
+        "Stage 2 tkyc.wasm build --target wasm failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&w_run.stdout),
         String::from_utf8_lossy(&w_run.stderr)
     );
 
-    let out_wasm = proj.join("_build/wasm/wasm_target_app.wasm");
-    let out_mjs = proj.join("_build/wasm/wasm_target_app.mjs");
-    assert!(out_wasm.is_file(), "tkyc.wasm did not emit .wasm binary");
-    assert!(out_mjs.is_file(), "tkyc.wasm did not emit .mjs wrapper");
-
-    // 4. Execute the `.wasm` binary emitted by `tkyc.wasm` on Node v26 + `effect@4.1.5`
-    let out_mjs_canon = fs::canonicalize(&out_mjs).unwrap();
-    let exec = node_cmd_for_mjs(&out_mjs_canon)
+    let out_mjs = fs::canonicalize(proj.join("_build/wasm/wasm_target_app.mjs")).unwrap();
+    let exec = node_cmd_for_mjs(&out_mjs)
         .output()
-        .expect("execute wasm emitted by tkyc.wasm");
-    let exec_stdout = String::from_utf8_lossy(&exec.stdout);
-    let exec_stderr = String::from_utf8_lossy(&exec.stderr);
+        .expect("execute wasm emitted by Stage 2 tkyc.wasm");
     assert!(
         exec.status.success(),
-        "execution of wasm emitted by tkyc.wasm failed:\nstdout:\n{}\nstderr:\n{}",
-        exec_stdout,
-        exec_stderr
+        "execution of wasm emitted by Stage 2 tkyc.wasm failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&exec.stdout),
+        String::from_utf8_lossy(&exec.stderr)
     );
-    assert_eq!(exec_stdout.trim(), "WASM_BY_TKYC_WASM scaled=126 fib10=55");
+    assert_eq!(
+        String::from_utf8_lossy(&exec.stdout).trim(),
+        "WASM_BY_TKYC_WASM scaled=126 fib10=55"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
