@@ -142,3 +142,99 @@ try {
 }
 
 console.log("PASS: tky lsp stdio E2E (initialize, didOpen, hover, definition, didChange diagnostics, shutdown, exit)");
+
+// Test 3: foreign swift hover/definition + SwiftBridgeError hover + view TemplatePlan hover
+{
+  const swiftMainFile = path.join(repoRoot, "examples/foreign_swift_kotlin_demo/swift_demo/main.tky");
+  const swiftSrc = fs.readFileSync(swiftMainFile, "utf8");
+  const findPos = (src, needle, offset = 0) => {
+    const lines = src.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const idx = lines[i].indexOf(needle);
+      if (idx >= 0) return { line: i, character: idx + offset };
+    }
+    throw new Error(`could not find ${needle}`);
+  };
+  const fnCallPos = findPos(swiftSrc, "transformSlabWithAudit input", 2);
+  const errPos = findPos(swiftSrc, "SwiftBridgeError {", 2);
+  const input3 = [
+    frame({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    frame({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri: `file://${swiftMainFile}`, languageId: "tsukuyomi", version: 1, text: swiftSrc } },
+    }),
+    frame({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "textDocument/hover",
+      params: { textDocument: { uri: `file://${swiftMainFile}` }, position: fnCallPos },
+    }),
+    frame({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "textDocument/definition",
+      params: { textDocument: { uri: `file://${swiftMainFile}` }, position: fnCallPos },
+    }),
+    frame({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "textDocument/hover",
+      params: { textDocument: { uri: `file://${swiftMainFile}` }, position: errPos },
+    }),
+    frame({ jsonrpc: "2.0", id: 5, method: "shutdown", params: null }),
+    frame({ jsonrpc: "2.0", method: "exit", params: null }),
+  ].join("");
+  const res3 = spawnSync(tkyBin, ["lsp"], { input: input3 });
+  if (res3.status !== 0) throw new Error(`tky lsp swift hover test failed: ${res3.stderr.toString("utf8")}`);
+  const stderr3 = res3.stderr.toString("utf8");
+  if (stderr3.includes("PERCEUS RC LEAK")) throw new Error(`Perceus RC leak in tky lsp swift test:\n${stderr3}`);
+  const msgs3 = parseFrames(res3.stdout);
+  const swiftHover = msgs3.find((m) => m.id === 2)?.result?.contents?.value ?? "";
+  if (!swiftHover.includes("foreign swift") || !swiftHover.includes("transformSlabWithAudit")) {
+    throw new Error(`unexpected foreign swift hover: ${swiftHover}`);
+  }
+  const swiftDefUri = msgs3.find((m) => m.id === 3)?.result?.uri ?? "";
+  if (!swiftDefUri.endsWith("/swift_demo/main.tky")) {
+    throw new Error(`unexpected foreign swift definition uri: ${swiftDefUri}`);
+  }
+  const errHover = msgs3.find((m) => m.id === 4)?.result?.contents?.value ?? "";
+  if (!errHover.includes("900005") || !errHover.includes("SwiftBridgeError")) {
+    throw new Error(`unexpected SwiftBridgeError hover: ${errHover}`);
+  }
+
+  const uiMainFile = path.join(repoRoot, "examples/foreign_swift_kotlin_demo/ui_app_demo/main.tky");
+  const uiSrc = fs.readFileSync(uiMainFile, "utf8");
+  const viewDefPos = findPos(uiSrc, "pub fn view model", 8);
+  const input4 = [
+    frame({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    frame({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri: `file://${uiMainFile}`, languageId: "tsukuyomi", version: 1, text: uiSrc } },
+    }),
+    frame({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "textDocument/hover",
+      params: { textDocument: { uri: `file://${uiMainFile}` }, position: viewDefPos },
+    }),
+    frame({ jsonrpc: "2.0", id: 3, method: "shutdown", params: null }),
+    frame({ jsonrpc: "2.0", method: "exit", params: null }),
+  ].join("");
+  const res4 = spawnSync(tkyBin, ["lsp"], { input: input4 });
+  if (res4.status !== 0) throw new Error(`tky lsp ui hover test failed: ${res4.stderr.toString("utf8")}`);
+  const stderr4 = res4.stderr.toString("utf8");
+  if (stderr4.includes("PERCEUS RC LEAK")) throw new Error(`Perceus RC leak in tky lsp ui test:\n${stderr4}`);
+  const msgs4 = parseFrames(res4.stdout);
+  const viewHover = msgs4.find((m) => m.id === 2)?.result?.contents?.value ?? "";
+  if (
+    !viewHover.includes("ui_plan view(model):") ||
+    !viewHover.includes("slots=5") ||
+    !viewHover.includes("keyed=1") ||
+    !viewHover.includes("model.title")
+  ) {
+    throw new Error(`unexpected view hover (missing ui_plan summary): ${viewHover}`);
+  }
+  console.log("PASS: tky lsp foreign swift / SwiftBridgeError / view TemplatePlan hover & definition");
+}

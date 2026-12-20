@@ -592,3 +592,225 @@ for (const tc of schemaNegativeCases) {
     fs.rmSync(cacheTmp, { recursive: true, force: true });
   }
 }
+
+// 8. Item 278 Phase 3: foreign swift/kotlin diagnostics, Wasm rejection/DCE, E2E demos, TemplatePlan, app CLI packaging/dev
+{
+  const runChecked = (label, args, expectStdout) => {
+    const res = spawnSync(tkyBin, args, { encoding: "utf8" });
+    const combined = `${res.stdout}\n${res.stderr}`;
+    if (res.status !== 0) {
+      throw new Error(`${label} failed (exit ${res.status}):\n${combined}`);
+    }
+    if (res.stderr.includes("PERCEUS RC LEAK")) {
+      throw new Error(`${label} reported Perceus RC leak:\n${res.stderr}`);
+    }
+    if (expectStdout && !res.stdout.includes(expectStdout)) {
+      throw new Error(`${label} missing expected stdout '${expectStdout}':\n${combined}`);
+    }
+    return res;
+  };
+
+  // 8a. Negative ForeignTy & CapSec checks for foreign swift / kotlin
+  const foreignNegCases = [
+    {
+      name: "foreign swift rejects TFn parameter",
+      expect: "function values are not permitted",
+      src: 'pub foreign swift "Host.swift" "bad" fn bad : (Int -> Int) -> Int\npub fn main () = ()\n',
+    },
+    {
+      name: "foreign swift rejects Slab String",
+      expect: "only `Slab Int` is supported",
+      src: 'pub foreign swift "Host.swift" "bad" fn bad : Slab String -> Int\npub fn main () = ()\n',
+    },
+    {
+      name: "foreign swift rejects Fs capability",
+      expect: "not permitted",
+      src: 'pub foreign swift "Host.swift" "bad" fn bad : Int -> Int with { Fs }\npub fn main () = ()\n',
+    },
+    {
+      name: "foreign kotlin rejects TFn parameter",
+      expect: "function values are not permitted",
+      src: 'pub foreign kotlin "Host.kt" "bad" fn bad : (Int -> Int) -> Int\npub fn main () = ()\n',
+    },
+    {
+      name: "foreign kotlin rejects Slab String",
+      expect: "only `Slab Int` is supported",
+      src: 'pub foreign kotlin "Host.kt" "bad" fn bad : Slab String -> Int\npub fn main () = ()\n',
+    },
+    {
+      name: "foreign kotlin rejects Fs capability",
+      expect: "not permitted",
+      src: 'pub foreign kotlin "Host.kt" "bad" fn bad : Int -> Int with { Fs }\npub fn main () = ()\n',
+    },
+  ];
+  for (const tc of foreignNegCases) {
+    const dir = makeTmpProject("fneg", {
+      "tky.mod": 'module "fneg"\nversion "0.1.0"\n',
+      "tky.pkg": "is_main true\n",
+      "main.tky": tc.src,
+    });
+    try {
+      const res = runTky(["check", dir]);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      if (res.status === 0) {
+        throw new Error(`negative foreign test '${tc.name}' unexpectedly succeeded!\n${combined}`);
+      }
+      if (!combined.toLowerCase().includes(tc.expect.toLowerCase())) {
+        throw new Error(`negative foreign test '${tc.name}' missing '${tc.expect}':\n${combined}`);
+      }
+      console.log(`PASS: negative diagnostic (${tc.name})`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 8b. Wasm/Web rejection for live foreign swift/kotlin + DCE acceptance for unused decls
+  const wasmRejectCases = [
+    {
+      name: "live foreign swift rejected on --target wasm",
+      target: "wasm",
+      expect: "foreign swift",
+      src: 'pub foreign swift "Host.swift" "live" fn live : Int -> Int\npub fn main () =\n  let _ = live 1\n  ()\n',
+    },
+    {
+      name: "live foreign swift rejected on --target web",
+      target: "web",
+      expect: "foreign swift",
+      src: 'pub foreign swift "Host.swift" "live" fn live : Int -> Int\npub fn main () =\n  let _ = live 1\n  ()\n',
+    },
+    {
+      name: "live foreign kotlin rejected on --target wasm",
+      target: "wasm",
+      expect: "foreign kotlin",
+      src: 'pub foreign kotlin "Host.kt" "live" fn live : Int -> Int\npub fn main () =\n  let _ = live 1\n  ()\n',
+    },
+    {
+      name: "live foreign kotlin rejected on --target web",
+      target: "web",
+      expect: "foreign kotlin",
+      src: 'pub foreign kotlin "Host.kt" "live" fn live : Int -> Int\npub fn main () =\n  let _ = live 1\n  ()\n',
+    },
+  ];
+  for (const tc of wasmRejectCases) {
+    const dir = makeTmpProject("wrej", {
+      "tky.mod": 'module "wrej"\nversion "0.1.0"\n',
+      "tky.pkg": "is_main true\n",
+      "main.tky": tc.src,
+    });
+    try {
+      const res = runTky(["build", "--target", tc.target, dir]);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      if (res.status === 0) {
+        throw new Error(`wasm rejection '${tc.name}' unexpectedly succeeded!\n${combined}`);
+      }
+      if (!combined.toLowerCase().includes(tc.expect.toLowerCase())) {
+        throw new Error(`wasm rejection '${tc.name}' missing '${tc.expect}':\n${combined}`);
+      }
+      console.log(`PASS: ${tc.name}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  {
+    const dir = makeTmpProject("wdce", {
+      "tky.mod": 'module "wdce"\nversion "0.1.0"\n',
+      "tky.pkg": "is_main true\n",
+      "main.tky": [
+        'pub foreign swift "Missing.swift" "deadSwift" fn deadSwift : Int -> Int',
+        'pub foreign kotlin "Missing.kt" "deadKotlin" fn deadKotlin : Int -> Int',
+        'pub fn main () = @io.println "DEAD_DCE_OK"',
+        "",
+      ].join("\n"),
+    });
+    try {
+      runChecked("dead foreign swift/kotlin wasm build", ["build", "--target", "wasm", dir]);
+      console.log("PASS: dead unused foreign swift/kotlin stripped by DCE under --target wasm");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 8c. End-to-end Swift, Kotlin, and UI TemplatePlan demos (C11, Cranelift, and Web for UI)
+  const swiftDemoDir = path.join(repoRoot, "examples/foreign_swift_kotlin_demo/swift_demo");
+  const kotlinDemoDir = path.join(repoRoot, "examples/foreign_swift_kotlin_demo/kotlin_demo");
+  const uiDemoDir = path.join(repoRoot, "examples/foreign_swift_kotlin_demo/ui_app_demo");
+
+  runChecked("swift_demo C11", ["run", swiftDemoDir], "SWIFT_DEMO_OK");
+  runChecked("swift_demo Cranelift", ["run", "--backend", "cranelift", swiftDemoDir], "SWIFT_DEMO_OK");
+  console.log("PASS: swift_demo E2E (C11 & Cranelift)");
+
+  runChecked("kotlin_demo C11", ["run", kotlinDemoDir], "KOTLIN_DEMO_OK");
+  runChecked("kotlin_demo Cranelift", ["run", "--backend", "cranelift", kotlinDemoDir], "KOTLIN_DEMO_OK");
+  console.log("PASS: kotlin_demo E2E (C11 & Cranelift)");
+
+  runChecked("ui_app_demo C11", ["run", uiDemoDir], "UI_PLAN_DEMO_OK");
+  const planJsonPath = path.join(uiDemoDir, "_build/ui_plan/view.plan.json");
+  if (!fs.existsSync(planJsonPath)) {
+    throw new Error(`missing generated TemplatePlan sidecar: ${planJsonPath}`);
+  }
+  runChecked("ui_app_demo Cranelift", ["run", "--backend", "cranelift", uiDemoDir], "UI_PLAN_DEMO_OK");
+  runChecked("ui_app_demo web", ["run", "--target", "web", uiDemoDir], "UI_PLAN_DEMO_OK");
+  console.log("PASS: ui_app_demo E2E (C11, Cranelift, Web + view.plan.json)");
+
+  // 8d. Multi-target packaging (all 7 targets) + zero WebView/WKWebView + dev --once + tky.mod fallback
+  const walkFiles = (root) => {
+    const out = [];
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      const full = path.join(root, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...walkFiles(full));
+      } else {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+  const allTargets = ["web", "macos", "linux", "ios", "android", "tui", "headless"];
+  for (const tgt of allTargets) {
+    const pkgRes = runChecked(`ui_app_demo package --target ${tgt}`, ["package", "--target", tgt, uiDemoDir], `Packaged ${tgt}:`);
+    const match = pkgRes.stdout.match(new RegExp(`Packaged ${tgt}: (\\S+)`));
+    if (!match) {
+      throw new Error(`could not parse bundleRoot from stdout for target ${tgt}: ${pkgRes.stdout}`);
+    }
+    const bundleDir = match[1];
+    if (!fs.existsSync(bundleDir)) {
+      throw new Error(`missing bundle dir for target ${tgt}: ${bundleDir}`);
+    }
+    const files = walkFiles(bundleDir);
+    if (files.length === 0) {
+      throw new Error(`empty bundle dir for target ${tgt}: ${bundleDir}`);
+    }
+    for (const f of files) {
+      const ext = path.extname(f);
+      if ([".json", ".plist", ".xml", ".kt", ".swift", ".html", ".css", ".mjs", ".js", ".ts", ".txt", ".md"].includes(ext)) {
+        const text = fs.readFileSync(f, "utf8");
+        if (text.includes("WKWebView") || text.includes("WebView")) {
+          throw new Error(`unexpected WebView/WKWebView reference in ${f}`);
+        }
+        if (ext === ".mjs" || ext === ".ts" || ext === ".js") {
+          for (const badTs of ["readonly ", "Readonly<", "Layer.merge(", "Layer.mergeAll("]) {
+            if (text.includes(badTs)) {
+              throw new Error(`generated JS/TS artifact ${f} must not contain \`${badTs}\``);
+            }
+          }
+        }
+      }
+    }
+  }
+  console.log("PASS: ui_app_demo tky package for all 7 targets (zero WebView/WKWebView)");
+
+  runChecked("ui_app_demo dev --once", ["dev", "--once", "--target", "headless", uiDemoDir], "dev --once: ok");
+  console.log("PASS: ui_app_demo tky dev --once --target headless");
+
+  const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), "tky-e2e-appmod-"));
+  try {
+    fs.cpSync(uiDemoDir, fallbackDir, {
+      recursive: true,
+      filter: (src) => path.basename(src) !== "_build" && path.basename(src) !== "tky.app.json",
+    });
+    runChecked("ui_app_demo tky.mod [app] fallback package", ["package", "--target", "headless", fallbackDir], "Packaged headless:");
+    console.log("PASS: tky.mod [app]/[app.window] fallback manifest packaging");
+  } finally {
+    fs.rmSync(fallbackDir, { recursive: true, force: true });
+  }
+}
