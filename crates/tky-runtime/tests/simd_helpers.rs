@@ -149,7 +149,7 @@ fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
         };
         let st = tky_simd_bounds_error(&mut out, 48, 16, 50);
         assert_eq!(st, 1, "expected TKY_DONE_ERR");
-        assert_eq!(tky_box_tag(out.value), 900005);
+        assert_eq!(tky_box_tag(out.value), 900007);
         release(out.value);
 
         assert_eq!(

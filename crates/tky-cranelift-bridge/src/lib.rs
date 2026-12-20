@@ -597,7 +597,7 @@ mod tests {
         push(format!(r#"{{"op":"ConstInt","dst":18,"value":{}}}"#, 7.0f64.to_bits() as i64));
         push(r#"{"op":"CallBuiltin","dst":15,"builtin":"TestAssertEq","args":[17,18]}"#.to_string());
 
-        // Bounds-checked OOB SimdLoad caught cleanly via Catch (tag 900005) with zero leaks
+        // Bounds-checked OOB SimdLoad caught cleanly via Catch (tag 900007) with zero leaks
         push(r#"{"op":"ConstInt","dst":26,"value":10000}"#.to_string());
         push(r#"{"op":"ConstBool","dst":23,"value":false}"#.to_string());
         push(r#"{"op":"ConstBool","dst":11,"value":true}"#.to_string());
@@ -609,7 +609,7 @@ mod tests {
           "try_val": 23,
           "err_local": 24,
           "arms": [
-            {"error_tag":900005,"err_bind":null,"field_binds":[],"body":[],"result_val":11}
+            {"error_tag":900007,"err_bind":null,"field_binds":[],"body":[],"result_val":11}
           ],
           "dst": 25
         }"#.to_string());
