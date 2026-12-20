@@ -355,6 +355,7 @@ fn markClosureTargetsStmts stmts i n out =
       match @list.get stmts i with
         | MMakeClosure _ sym _ -> @mutableMap.set out sym 1
         | MWithLayerEnv _ _ _ body -> markClosureTargetsStmts body 0 (@list.len body) out
+        | MStripMinedLoop _ _ _ _ _ body -> markClosureTargetsStmts body 0 (@list.len body) out
         | MIf _ tb eb _ _ _ ->
           let _ = markClosureTargetsStmts tb 0 (@list.len tb) out
           markClosureTargetsStmts eb 0 (@list.len eb) out
@@ -397,13 +398,42 @@ fn markClosureTargetsClosures cs i n out =
     let _ = markClosureTargetsStmts b 0 (@list.len b) out
     markClosureTargetsClosures cs (i + 1) n out
 
+fn branchSetsConstBool : List MirStmt -> Int -> Bool -> Bool
+fn branchSetsConstBool stmts targetLocal expected =
+  if @list.len stmts == 1 then
+    match @list.get stmts 0 with
+      | MConstBool id b -> id == targetLocal && b == expected
+      | _ -> false
+  else false
+
+fn preserveShortCircuitBoolProp : PgoState -> Int -> Int -> PgoState -> List MirStmt -> PgoState -> List MirStmt -> Int -> Int -> Unit
+fn preserveShortCircuitBoolProp st cond dst endTb tb endEb eb tv ev =
+  let ck = @int.toString cond
+  let dk = @int.toString dst
+  if @mutableMap.has st.boolProps ck then
+    let cProp = @mutableMap.getOr st.boolProps ck @prove.PTrue
+    let tvk = @int.toString tv
+    let evk = @int.toString ev
+    if branchSetsConstBool eb ev false && @mutableMap.has endTb.boolProps tvk then
+      @mutableMap.set st.boolProps dk (@prove.PAnd cProp (@mutableMap.getOr endTb.boolProps tvk @prove.PTrue))
+    else if branchSetsConstBool tb tv true && @mutableMap.has endEb.boolProps evk then
+      @mutableMap.set st.boolProps dk (@prove.POr cProp (@mutableMap.getOr endEb.boolProps evk @prove.PTrue))
+    else ()
+  else ()
+
 fn scanStmtsCallSites : String -> List MirStmt -> Int -> Int -> PgoState -> MutableMap String (MutableArray CallSiteArgs) -> PgoState
-fn scanStmtsCallSites callerSym stmts i n st callMap =
-  if i >= n then st
+fn scanStmtsCallSites callerSym stmts lo hi st callMap =
+  if lo >= hi then st
+  else if hi - lo == 1 then
+    scanOneStmtCallSite callerSym (@list.get stmts lo) lo st callMap
   else
-    let s = @list.get stmts i
-    let stNext =
-      match s with
+    let mid = lo + (hi - lo) / 2
+    let midSt = scanStmtsCallSites callerSym stmts lo mid st callMap
+    scanStmtsCallSites callerSym stmts mid hi midSt callMap
+
+fn scanOneStmtCallSite : String -> MirStmt -> Int -> PgoState -> MutableMap String (MutableArray CallSiteArgs) -> PgoState
+fn scanOneStmtCallSite callerSym s i st callMap =
+  match s with
         | MAssignCopy dst src ->
           let _ = clearLocalFacts st dst
           let _ =
@@ -478,15 +508,16 @@ fn scanStmtsCallSites callerSym stmts i n st callMap =
           let _ = invalidateAllMutLenVars st
           let _ = clearLocalFacts st dst
           st
-        | MIf cond tb eb dst _ _ ->
+        | MIf cond tb eb dst tv ev ->
           let ck = @int.toString cond
           let tSt = cloneState st
           let eSt = cloneState st
           let tSt2 = if @mutableMap.has st.boolProps ck then addProp tSt (@mutableMap.getOr st.boolProps ck @prove.PTrue) else tSt
           let eSt2 = if @mutableMap.has st.boolProps ck then addProp eSt (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue)) else eSt
-          let _ = scanStmtsCallSites callerSym tb 0 (@list.len tb) tSt2 callMap
-          let _ = scanStmtsCallSites callerSym eb 0 (@list.len eb) eSt2 callMap
+          let endTb = scanStmtsCallSites callerSym tb 0 (@list.len tb) tSt2 callMap
+          let endEb = scanStmtsCallSites callerSym eb 0 (@list.len eb) eSt2 callMap
           let _ = clearLocalFacts st dst
+          let _ = preserveShortCircuitBoolProp st cond dst endTb tb endEb eb tv ev
           st
         | MMatch _ arms dst ->
           let _ = scanMatchArmsCallSites callerSym arms 0 (@list.len arms) st callMap
@@ -500,8 +531,18 @@ fn scanStmtsCallSites callerSym stmts i n st callMap =
         | MWithLayerEnv _ _ _ body ->
           let _ = scanStmtsCallSites callerSym body 0 (@list.len body) (cloneState st) callMap
           st
+        | MStripMinedLoop idxL _ _ _ _ body ->
+          let _ = scanStmtsCallSites callerSym body 0 (@list.len body) (cloneState st) callMap
+          let _ = invalidateAllMutLenVars st
+          let _ = clearLocalFacts st idxL
+          st
+        | MSimdExtractLane dst _ _ _ ->
+          let _ = clearLocalFacts st dst
+          st
+        | MSimdReduce dst _ _ _ _ ->
+          let _ = clearLocalFacts st dst
+          st
         | _ -> st
-    scanStmtsCallSites callerSym stmts (i + 1) n stNext callMap
 
 fn scanMatchArmsCallSites : String -> List MirMatchArm -> Int -> Int -> PgoState -> MutableMap String (MutableArray CallSiteArgs) -> Unit
 fn scanMatchArmsCallSites callerSym arms i n st callMap =
@@ -959,12 +1000,18 @@ fn checkRefiDecoderElide pctx st dst sym args =
     else false
 
 fn rewriteStmtsLoop : PgoCtx -> List MirStmt -> Int -> Int -> PgoState -> MutableArray MirStmt -> PgoState
-fn rewriteStmtsLoop pctx stmts i n st out =
-  if i >= n then st
+fn rewriteStmtsLoop pctx stmts lo hi st out =
+  if lo >= hi then st
+  else if hi - lo == 1 then
+    rewriteOneStmt pctx (@list.get stmts lo) st out
   else
-    let s = @list.get stmts i
-    let nextSt =
-      match s with
+    let mid = lo + (hi - lo) / 2
+    let midSt = rewriteStmtsLoop pctx stmts lo mid st out
+    rewriteStmtsLoop pctx stmts mid hi midSt out
+
+fn rewriteOneStmt : PgoCtx -> MirStmt -> PgoState -> MutableArray MirStmt -> PgoState
+fn rewriteOneStmt pctx s st out =
+  match s with
         | MAssignCopy dst src ->
           let _ = clearLocalFacts st dst
           let _ =
@@ -1160,10 +1207,11 @@ fn rewriteStmtsLoop pctx stmts i n st out =
             let eSt = cloneState st
             let tSt2 = if @mutableMap.has st.boolProps ck then addProp tSt (@mutableMap.getOr st.boolProps ck @prove.PTrue) else tSt
             let eSt2 = if @mutableMap.has st.boolProps ck then addProp eSt (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue)) else eSt
-            let (tb2, _) = rewriteStmts pctx tb tSt2
-            let (eb2, _) = rewriteStmts pctx eb eSt2
+            let (tb2, endTb) = rewriteStmts pctx tb tSt2
+            let (eb2, endEb) = rewriteStmts pctx eb eSt2
             let _ = @mutableArray.push out (MIf cond tb2 eb2 dst tv ev)
             let _ = clearLocalFacts st dst
+            let _ = preserveShortCircuitBoolProp st cond dst endTb tb2 endEb eb2 tv ev
             st
         | MMatch scrut arms dst ->
           let sk = @int.toString scrut
@@ -1196,10 +1244,23 @@ fn rewriteStmtsLoop pctx stmts i n st out =
           let (b2, _) = rewriteStmts pctx body (cloneState st)
           let _ = @mutableArray.push out (MWithLayerEnv ename penv layLoc b2)
           st
+        | MStripMinedLoop idxL startL endL step chunk body ->
+          let (b2, _) = rewriteStmts pctx body (cloneState st)
+          let _ = @mutableArray.push out (MStripMinedLoop idxL startL endL step chunk b2)
+          let _ = invalidateAllMutLenVars st
+          let _ = clearLocalFacts st idxL
+          st
+        | MSimdExtractLane dst _ _ _ ->
+          let _ = @mutableArray.push out s
+          let _ = clearLocalFacts st dst
+          st
+        | MSimdReduce dst _ _ _ _ ->
+          let _ = @mutableArray.push out s
+          let _ = clearLocalFacts st dst
+          st
         | _ ->
           let _ = @mutableArray.push out s
           st
-    rewriteStmtsLoop pctx stmts (i + 1) n nextSt out
 
 fn seedFnEntryState : PgoCtx -> MirFn -> PgoState
 fn seedFnEntryState pctx f =
@@ -1271,6 +1332,7 @@ fn stmtsContainCall stmts lo hi =
       | MCatch tb _ _ arms _ ->
         stmtsContainCall tb 0 (@list.len tb) || catchArmsContainCall arms 0 (@list.len arms)
       | MWithLayerEnv _ _ _ body -> stmtsContainCall body 0 (@list.len body)
+      | MStripMinedLoop _ _ _ _ _ body -> stmtsContainCall body 0 (@list.len body)
       | MIf _ tb eb _ _ _ ->
         stmtsContainCall tb 0 (@list.len tb) || stmtsContainCall eb 0 (@list.len eb)
       | MMatch _ arms _ -> armsContainCall arms 0 (@list.len arms)

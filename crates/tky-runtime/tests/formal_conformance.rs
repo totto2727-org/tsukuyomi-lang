@@ -29,7 +29,7 @@ const TKY_TAG_INT: u32 = 1;
 const TKY_OBJ_RECORD: u32 = 2;
 const TKY_OBJ_ERROR: u32 = 8;
 
-const TKY_MAX_CAPS: usize = 64;
+const TKY_MAX_CAPS: usize = 256;
 
 #[repr(C)]
 #[derive(Copy, Clone)]

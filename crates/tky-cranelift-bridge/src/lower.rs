@@ -27,7 +27,7 @@ const NS_EXTERN_FN: u32 = 1;
 const NS_DATA: u32 = 2;
 
 const VAL_SIZE: u32 = 16;
-const ENV_SIZE: u32 = 64 * 16;
+const ENV_SIZE: u32 = 256 * 16;
 
 pub(crate) const TKY_TAG_UNIT: i64 = 0;
 pub(crate) const TKY_TAG_INT: i64 = 1;

@@ -251,6 +251,8 @@ fn summarizeExpr e =
       let _ = @mutableBuffer.pushStr buf "]"
       @mutableBuffer.toString buf
     | @syn.ERecordLit q _ _ -> qnameStr q ++ " { ... }"
+    | @syn.EAnonRecord _ _ -> "{ ... }"
+    | @syn.EAnn inner _ _ -> summarizeExpr inner
     | @syn.EField target f _ -> summarizeExpr target ++ "." ++ f
     | @syn.EApp callee args _ ->
       let buf = @mutableBuffer.new ()
@@ -291,6 +293,7 @@ fn patternTagKey pat =
     | @syn.PatTuple _ _ -> "tuple"
     | @syn.PatCtor q _ _ -> qnameStr q
     | @syn.PatRecord q _ _ -> qnameStr q
+    | @syn.PatAnonRecord _ _ -> "{ ... }"
 
 fn attrKeyStr : @syn.Expr -> String
 fn attrKeyStr e =
@@ -415,6 +418,7 @@ fn bindPatternDeps pat deps sc =
     | @syn.PatTuple elems _ -> bindPatternListDeps elems 0 (@list.len elems) deps sc
     | @syn.PatCtor _ args _ -> bindPatternListDeps args 0 (@list.len args) deps sc
     | @syn.PatRecord _ fields _ -> bindFieldPatDeps fields 0 (@list.len fields) deps sc
+    | @syn.PatAnonRecord fields _ -> bindFieldPatDeps fields 0 (@list.len fields) deps sc
     | _ -> sc
 
 fn bindPatternListDeps : List @syn.Pattern -> Int -> Int -> Set String -> AnalysisScope -> AnalysisScope
@@ -459,6 +463,8 @@ fn collectDepsInto sc e acc =
     | @syn.ETuple elems _ -> collectDepsList sc elems 0 (@list.len elems) acc
     | @syn.EList elems _ -> collectDepsList sc elems 0 (@list.len elems) acc
     | @syn.ERecordLit _ fields _ -> collectDepsFields sc fields 0 (@list.len fields) acc
+    | @syn.EAnonRecord fields _ -> collectDepsFields sc fields 0 (@list.len fields) acc
+    | @syn.EAnn inner _ _ -> collectDepsInto sc inner acc
     | @syn.EOpTable ops _ -> collectDepsLayerOps sc ops 0 (@list.len ops) acc
     | @syn.EApp callee args _ ->
       let _ = collectDepsInto sc callee acc
@@ -722,6 +728,7 @@ fn isAttrsContainerExpr : @syn.Expr -> Int -> Bool
 fn isAttrsContainerExpr e totalArgs =
   match e with
     | @syn.ERecordLit _ _ _ -> true
+    | @syn.EAnonRecord _ _ -> true
     | @syn.EList elems _ ->
       let n = @list.len elems
       if n == 0 then
@@ -908,6 +915,8 @@ fn lowerAttrsContainer st sc targetNodeId attrsE staticProps staticStyles eventH
     | @syn.EList elems _ ->
       lowerAttrList st sc targetNodeId elems 0 (@list.len elems) staticProps staticStyles eventHandlers slotsAcc
     | @syn.ERecordLit _ fields _ ->
+      lowerAttrFields st sc targetNodeId fields 0 (@list.len fields) staticProps staticStyles eventHandlers slotsAcc
+    | @syn.EAnonRecord fields _ ->
       lowerAttrFields st sc targetNodeId fields 0 (@list.len fields) staticProps staticStyles eventHandlers slotsAcc
     | _ -> ()
 
@@ -2048,3 +2057,143 @@ fn lvLowerExpr st sc letEnv treePath e slotsAcc =
 pub fn buildLoweredViewPlan : String -> String -> @syn.Expr -> LoweredViewPlan
 pub fn buildLoweredViewPlan viewName modelParam body =
   lvLowerSubPlan (newPlanState ()) viewName modelParam (makeScope modelParam) [] body
+
+-- ---- Fail-Closed Static View Validator (for std/ui comptime @quote.Expr entrypoint) ----
+
+fn validateStaticChildList : String -> List @syn.Expr -> Int -> Int -> PlanResult
+fn validateStaticChildList modelParam elems i n =
+  if i >= n then PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+  else
+    let e = @list.get elems i
+    let (isArrLit, arrElems) = matchArrayFromList e
+    let res =
+      if isArrLit then
+        validateStaticChildList modelParam arrElems 0 (@list.len arrElems)
+      else
+        match e with
+          | @syn.EList nested _ -> validateStaticChildList modelParam nested 0 (@list.len nested)
+          | _ -> validateNodePosExpr modelParam e
+    match res with
+      | PlanErr msg -> PlanErr msg
+      | PlanOk _ -> validateStaticChildList modelParam elems (i + 1) n
+
+fn validateStaticMatchArms : String -> List @syn.MatchArm -> Int -> Int -> PlanResult
+fn validateStaticMatchArms modelParam arms i n =
+  if i >= n then PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+  else
+    match validateNodePosExpr modelParam (@list.get arms i).body with
+      | PlanErr msg -> PlanErr msg
+      | PlanOk _ -> validateStaticMatchArms modelParam arms (i + 1) n
+
+fn validateNodePosExpr : String -> @syn.Expr -> PlanResult
+fn validateNodePosExpr modelParam e =
+  match e with
+    | @syn.EAnn inner _ _ -> validateNodePosExpr modelParam inner
+    | @syn.EStr _ _ -> PlanOk (analyzeViewExpr "" modelParam e)
+    | @syn.EUnit _ -> PlanOk (analyzeViewExpr "" modelParam e)
+    | @syn.EBlock stmts _ ->
+      let n = @list.len stmts
+      if n == 0 then PlanErr "empty block in static view"
+      else
+        match @list.get stmts (n - 1) with
+          | @syn.StmtExpr lastE -> validateNodePosExpr modelParam lastE
+          | @syn.StmtLet _ _ -> PlanErr "block in static view must end with a UI node expression"
+    | @syn.EIf _ t f _ ->
+      match validateNodePosExpr modelParam t with
+        | PlanErr msg -> PlanErr msg
+        | PlanOk _ -> validateNodePosExpr modelParam f
+    | @syn.EMatch _ arms _ ->
+      if @list.len arms == 0 then PlanErr "empty match in static view"
+      else validateStaticMatchArms modelParam arms 0 (@list.len arms)
+    | @syn.EApp callee args _ ->
+      let (isSig, _, _) = matchSignalRead e
+      if isSig then
+        PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+      else if isKeyedEachCallee callee && @list.len args == 3 then
+        match @list.get args 2 with
+          | @syn.ELam _ itemBody _ -> validateNodePosExpr modelParam itemBody
+          | other -> PlanErr ("keyedEach item renderer must be a static lambda, found `" ++ summarizeExpr other ++ "`")
+      else if isUiCallee callee "show" && @list.len args >= 2 then
+        match validateNodePosExpr modelParam (@list.get args 1) with
+          | PlanErr msg -> PlanErr msg
+          | PlanOk _ ->
+            if @list.len args >= 3 then validateNodePosExpr modelParam (@list.get args 2)
+            else PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+      else if isUiTextCallee callee && @list.len args == 1 then
+        PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+      else if isUiCallee callee "nodeWithProp" && @list.len args == 3 then
+        validateNodePosExpr modelParam (@list.get args 2)
+      else if isUiCallee callee "nodeWithTestId" && @list.len args == 2 then
+        validateNodePosExpr modelParam (@list.get args 1)
+      else if isUiCallee callee "nodeWithStyle" && @list.len args == 2 then
+        validateNodePosExpr modelParam (@list.get args 1)
+      else if isUiCallee callee "nodeWithOnClick" && @list.len args == 2 then
+        validateNodePosExpr modelParam (@list.get args 1)
+      else if isUiCallee callee "nodeWithText" && @list.len args == 2 then
+        validateNodePosExpr modelParam (@list.get args 1)
+      else
+        let tag = elementTagFromCallee callee
+        if @str.len tag > 0 then
+          if tag == "button" || tag == "input" then
+            PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+          else
+            let nargs = @list.len args
+            let startIdx = if nargs >= 1 && isAttrsContainerExpr (@list.get args 0) nargs then 1 else 0
+            if startIdx >= nargs then
+              PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+            else
+              let c0 = @list.get args startIdx
+              let (isArrLit, arrElems) = matchArrayFromList c0
+              let isArrEmpty =
+                match c0 with
+                  | @syn.EApp cc _ _ -> isCalleeVar cc "array" "empty"
+                  | _ -> false
+              if isArrEmpty then
+                PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+              else if isArrLit then
+                match validateStaticChildList modelParam arrElems 0 (@list.len arrElems) with
+                  | PlanErr msg -> PlanErr msg
+                  | PlanOk _ ->
+                    if startIdx + 1 < nargs then
+                      validateStaticChildList modelParam args (startIdx + 1) nargs
+                    else
+                      PlanOk (analyzeViewExpr "" modelParam (@syn.EUnit (@syn.Span { file = "", line = 0, col = 0 })))
+              else
+                match c0 with
+                  | @syn.EList nested _ ->
+                    validateStaticChildList modelParam nested 0 (@list.len nested)
+                  | _ ->
+                    PlanErr ("dynamic child expression `" ++ summarizeExpr c0 ++ "` cannot compile to a static TemplatePlan")
+        else
+          PlanErr ("non-static view call `" ++ summarizeExpr e ++ "` cannot compile to a static TemplatePlan")
+    | _ ->
+      PlanErr ("non-static view expression `" ++ summarizeExpr e ++ "` cannot compile to a static TemplatePlan")
+
+fn unwrapQuoteViewArg : @syn.Expr -> @syn.Expr
+fn unwrapQuoteViewArg expr =
+  match expr with
+    | @syn.EAnn inner _ _ -> unwrapQuoteViewArg inner
+    | @syn.EApp callee args _ ->
+      if @list.len args == 1 then
+        match callee with
+          | @syn.EVar q ->
+            if @str.len q.alias > 0 && q.name == "quote" then unwrapQuoteViewArg (@list.get args 0)
+            else expr
+          | _ -> expr
+      else expr
+    | _ -> expr
+
+pub fn validateStaticViewExpr : String -> @syn.Expr -> PlanResult
+pub fn validateStaticViewExpr viewName expr =
+  let unwrapped = unwrapQuoteViewArg expr
+  match unwrapped with
+    | @syn.ELam params body _ ->
+      if @list.len params != 1 then
+        PlanErr ("view `" ++ viewName ++ "` lambda must take exactly 1 model parameter")
+      else
+        let modelParam = @list.get params 0
+        match validateNodePosExpr modelParam body with
+          | PlanErr msg -> PlanErr msg
+          | PlanOk _ -> PlanOk (analyzeViewExpr viewName modelParam body)
+    | _ ->
+      PlanErr ("view `" ++ viewName ++ "` requires a static view lambda `\\model -> ...`")
