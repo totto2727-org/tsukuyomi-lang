@@ -1,12 +1,42 @@
+use std::path::PathBuf;
 use tky_syntax::ast::{BinOp, UnOp};
 
 pub type LocalId = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignTy {
+    Int,
+    Bool,
+    String,
+    Unit,
+    SlabInt,
+    Val,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirForeignDecl {
+    pub c_symbol: String,
+    pub params: Vec<ForeignTy>,
+    pub ret: ForeignTy,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirExport {
+    pub pkg_path: String,
+    pub fn_name: String,
+    pub c_symbol: String,
+    pub param_count: usize,
+}
 
 #[derive(Debug, Clone)]
 pub struct MirProgram {
     pub module_name: String,
     pub functions: Vec<MirFn>,
     pub closures: Vec<MirClosureFn>,
+    pub foreign_decls: Vec<MirForeignDecl>,
+    pub exports: Vec<MirExport>,
+    pub c_sources: Vec<PathBuf>,
+    pub native_libs: Vec<PathBuf>,
     pub entry_fn: String,
 }
 
@@ -59,6 +89,13 @@ pub enum MirStmt {
     CallClosure { dst: LocalId, closure: LocalId, args: Vec<LocalId>, env_var: Option<String> },
     /// Builtin runtime call
     CallBuiltin { dst: LocalId, builtin: BuiltinOp, args: Vec<LocalId>, env_var: Option<String> },
+    /// Foreign C / Rust FFI call (zero-copy Slab pointer when ForeignTy::SlabInt)
+    CallForeign {
+        dst: LocalId,
+        c_symbol: String,
+        args: Vec<(LocalId, ForeignTy)>,
+        ret: ForeignTy,
+    },
     /// Capability operation lookup from TkyEnv
     CapGetOp { dst: LocalId, cap_slot: u32, op_idx: u32, env_var: Option<String> },
     /// Layer construction / merge
@@ -158,6 +195,7 @@ pub enum BuiltinOp {
     IntToString,
     StrConcat,
     ListLen,
+    ListGet,
     ListMap,
     ListFold,
     TestAssertEq,

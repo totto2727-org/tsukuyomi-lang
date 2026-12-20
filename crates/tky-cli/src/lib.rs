@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tky_codegen_c::{emit_and_compile, BuildOutput};
+use tky_codegen_c::{emit_and_compile, emit_and_compile_with_options, BuildOutput};
 use tky_mir::{lower_workspace, sanitize_ident, LowerMode};
 use tky_pkg::discover_workspace;
+use tky_prove::{prove_workspace, ProofReport};
 use tky_types::{check_workspace, CheckMode};
 
 pub fn cmd_check(dir: &Path) -> Result<(), String> {
@@ -11,13 +12,33 @@ pub fn cmd_check(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn cmd_build(dir: &Path) -> Result<BuildOutput, String> {
+pub fn cmd_prove(dir: &Path) -> Result<ProofReport, String> {
     let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
     let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
-    let mir = lower_workspace(&checked, LowerMode::Main)?;
+    let build_dir = dir.join("_build");
+    let report = prove_workspace(&checked, &build_dir)?;
+    if !report.all_passed() {
+        return Err(format!("verification failed:\n{}", report.format_summary()));
+    }
+    Ok(report)
+}
+
+pub fn cmd_build(dir: &Path) -> Result<BuildOutput, String> {
+    cmd_build_with_options(dir, false)
+}
+
+pub fn cmd_build_with_options(dir: &Path, emit_header: bool) -> Result<BuildOutput, String> {
+    let graph = discover_workspace(dir).map_err(|e| e.to_string())?;
+    let checked = check_workspace(&graph, CheckMode::Normal).map_err(|e| e.to_string())?;
+    let has_main = checked
+        .packages
+        .iter()
+        .any(|p| p.is_main && p.functions.contains_key("main"));
+    let mode = if has_main { LowerMode::Main } else { LowerMode::Library };
+    let mir = lower_workspace(&checked, mode)?;
     let build_dir = dir.join("_build");
     let bin_name = sanitize_ident(graph.module.name.rsplit('/').next().unwrap_or(&graph.module.name));
-    emit_and_compile(&mir, &build_dir, &bin_name)
+    emit_and_compile_with_options(&mir, &build_dir, &bin_name, emit_header)
 }
 
 pub fn cmd_run(dir: &Path, args: &[String]) -> Result<i32, String> {

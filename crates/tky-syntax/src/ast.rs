@@ -35,13 +35,68 @@ pub struct ModuleFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decl {
     TypeAdt(TypeAdtDecl),
+    TypeRefinement(TypeRefinementDecl),
     Record(RecordDecl),
     Error(ErrorDecl),
     Capability(CapabilityDecl),
     Layer(LayerDecl),
+    Flow(FlowDecl),
+    ForeignFn(ForeignFnDecl),
     FnSig(FnSigDecl),
     FnDef(FnDefDecl),
     Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRefinementDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub base_ty: TypeExpr,
+    pub predicate: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowDecl {
+    pub vis: Visibility,
+    pub name: String,
+    pub adt: QualifiedName,
+    pub init: String,
+    pub steps: Vec<FlowStep>,
+    pub terminals: Vec<String>,
+    pub invariants: Vec<FlowInvariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowStep {
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowInvariant {
+    pub name: String,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignAbi {
+    C,
+    Rust,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignFnDecl {
+    pub vis: Visibility,
+    pub abi: ForeignAbi,
+    pub symbol: String,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +140,7 @@ pub struct ErrorDecl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityDecl {
     pub vis: Visibility,
+    pub is_multishot: bool,
     pub name: String,
     pub ops: Vec<CapOpDecl>,
     pub span: Span,
@@ -119,6 +175,8 @@ pub struct FnSigDecl {
     pub vis: Visibility,
     pub name: String,
     pub ty: TypeExpr,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
     pub span: Span,
 }
 
@@ -137,6 +195,8 @@ pub struct FnDefDecl {
     pub ret_ty: Option<TypeExpr>,
     pub errors: Option<Vec<QualifiedName>>,
     pub caps: Option<Vec<QualifiedName>>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
     pub body: Expr,
     pub span: Span,
 }
@@ -231,6 +291,16 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleOpArm {
+    pub cap: QualifiedName,
+    pub op: String,
+    pub params: Vec<String>,
+    pub k_param: String,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Int(i64, Span),
     Bool(bool, Span),
@@ -307,6 +377,12 @@ pub enum Expr {
         other: Box<Expr>,
         span: Span,
     },
+    Handle {
+        body: Box<Expr>,
+        op_arms: Vec<HandleOpArm>,
+        return_arm: Option<(String, Box<Expr>)>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -331,7 +407,8 @@ impl Expr {
             | Expr::Raise { span: s, .. }
             | Expr::Catch { span: s, .. }
             | Expr::Provide { span: s, .. }
-            | Expr::ProvideMerge { span: s, .. } => *s,
+            | Expr::ProvideMerge { span: s, .. }
+            | Expr::Handle { span: s, .. } => *s,
             Expr::Var(q) => q.span,
         }
     }

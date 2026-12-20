@@ -1,12 +1,13 @@
 use std::env;
 use std::process;
-use tky_cli::{cmd_build, cmd_check, cmd_run, cmd_test, resolve_dir};
+use tky_cli::{cmd_build_with_options, cmd_check, cmd_prove, cmd_run, cmd_test, resolve_dir};
 
 fn print_usage() {
     eprintln!("Tsukuyomi (tky) Stage 0 Compiler & Runtime");
     eprintln!("Usage:");
     eprintln!("  tky check [dir]");
-    eprintln!("  tky build [dir]");
+    eprintln!("  tky prove [dir]");
+    eprintln!("  tky build [--emit-header] [dir]");
     eprintln!("  tky run [dir] [-- args...]");
     eprintln!("  tky test [dir]");
 }
@@ -29,10 +30,40 @@ fn main() {
                 0
             })
         }
-        "build" => {
+        "prove" => {
             let dir = resolve_dir(rest.first().map(|s| s.as_str()));
-            cmd_build(&dir).map(|out| {
-                println!("Built: {}", out.binary_path.display());
+            cmd_prove(&dir).map(|report| {
+                print!("{}", report.format_summary());
+                println!(
+                    "OK: proved {} contract obligation(s) and {} flow(s) in {}",
+                    report.contracts.len(),
+                    report.flows.len(),
+                    dir.display()
+                );
+                0
+            })
+        }
+        "build" => {
+            let mut emit_header = false;
+            let mut dir_arg: Option<&str> = None;
+            for a in rest {
+                if a == "--emit-header" {
+                    emit_header = true;
+                } else if dir_arg.is_none() {
+                    dir_arg = Some(a.as_str());
+                }
+            }
+            let dir = resolve_dir(dir_arg);
+            cmd_build_with_options(&dir, emit_header).map(|out| {
+                if out.binary_path.is_file() {
+                    println!("Built: {}", out.binary_path.display());
+                }
+                if let Some(h) = &out.abi_header {
+                    println!("Header: {}", h.display());
+                }
+                if let Some(a) = &out.static_archive {
+                    println!("Archive: {}", a.display());
+                }
                 0
             })
         }

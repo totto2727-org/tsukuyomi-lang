@@ -20,6 +20,8 @@ pub struct PkgImport {
 pub struct PkgManifest {
     pub is_main: bool,
     pub imports: Vec<PkgImport>,
+    pub c_sources: Vec<String>,
+    pub native_libs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,12 +134,32 @@ pub fn parse_mod_manifest(path: &Path, content: &str) -> Result<ModManifest, Pkg
 pub fn parse_pkg_manifest(path: &Path, content: &str) -> Result<PkgManifest, PkgError> {
     let mut is_main = false;
     let mut imports = Vec::new();
+    let mut c_sources = Vec::new();
+    let mut native_libs = Vec::new();
     let mut in_import_block = false;
+    let mut in_list_block: Option<&str> = None;
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.split("--").next().unwrap_or("").trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some(kind) = in_list_block {
+            if line == "]" {
+                in_list_block = None;
+                continue;
+            }
+            let entry = line.trim_end_matches(',').trim();
+            let p = parse_quoted(entry).ok_or_else(|| PkgError::Parse {
+                path: path.to_path_buf(),
+                line: line_no,
+                message: format!("expected quoted path in `{}` list, found `{}`", kind, entry),
+            })?;
+            match kind {
+                "c_sources" => c_sources.push(p.to_string()),
+                _ => native_libs.push(p.to_string()),
+            }
             continue;
         }
         if in_import_block {
@@ -203,6 +225,38 @@ pub fn parse_pkg_manifest(path: &Path, content: &str) -> Result<PkgManifest, Pkg
                     message: "expected `{` after `import`".to_string(),
                 });
             }
+        } else if let Some((kind, rest)) = line
+            .strip_prefix("c_sources")
+            .map(|r| ("c_sources", r))
+            .or_else(|| line.strip_prefix("native_libs").map(|r| ("native_libs", r)))
+            .or_else(|| line.strip_prefix("static_libs").map(|r| ("native_libs", r)))
+            .or_else(|| line.strip_prefix("rust_libs").map(|r| ("native_libs", r)))
+        {
+            let rest = rest.trim();
+            if rest == "[" {
+                in_list_block = Some(kind);
+            } else if rest.starts_with('[') && rest.ends_with(']') {
+                let inner = rest[1..rest.len() - 1].trim();
+                if !inner.is_empty() {
+                    for part in inner.split(',') {
+                        let p = parse_quoted(part.trim()).ok_or_else(|| PkgError::Parse {
+                            path: path.to_path_buf(),
+                            line: line_no,
+                            message: format!("expected quoted path in `{}`, found `{}`", kind, part.trim()),
+                        })?;
+                        match kind {
+                            "c_sources" => c_sources.push(p.to_string()),
+                            _ => native_libs.push(p.to_string()),
+                        }
+                    }
+                }
+            } else {
+                return Err(PkgError::Parse {
+                    path: path.to_path_buf(),
+                    line: line_no,
+                    message: format!("expected `[...]` after `{}`", kind),
+                });
+            }
         } else {
             return Err(PkgError::Parse {
                 path: path.to_path_buf(),
@@ -219,8 +273,20 @@ pub fn parse_pkg_manifest(path: &Path, content: &str) -> Result<PkgManifest, Pkg
             message: "unclosed `import {` block in tky.pkg".to_string(),
         });
     }
+    if let Some(kind) = in_list_block {
+        return Err(PkgError::Parse {
+            path: path.to_path_buf(),
+            line: content.lines().count().max(1),
+            message: format!("unclosed `{} [` list in tky.pkg", kind),
+        });
+    }
 
-    Ok(PkgManifest { is_main, imports })
+    Ok(PkgManifest {
+        is_main,
+        imports,
+        c_sources,
+        native_libs,
+    })
 }
 
 fn collect_pkg_dirs(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<(), PkgError> {

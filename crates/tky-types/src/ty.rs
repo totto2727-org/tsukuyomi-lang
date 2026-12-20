@@ -25,10 +25,20 @@ impl fmt::Display for CapId {
     }
 }
 
+pub const BUILTIN_REFINEMENT_ERROR_TAG: u32 = 900_001;
+
+pub fn builtin_refinement_error_id() -> DefId {
+    DefId {
+        pkg: usize::MAX,
+        name: "RefinementError".to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EffectRow {
     pub errors: BTreeSet<DefId>,
     pub caps: BTreeSet<CapId>,
+    pub has_linear_resource: bool,
 }
 
 impl EffectRow {
@@ -36,9 +46,18 @@ impl EffectRow {
         Self::default()
     }
 
+    pub fn linear() -> Self {
+        Self {
+            errors: BTreeSet::new(),
+            caps: BTreeSet::new(),
+            has_linear_resource: true,
+        }
+    }
+
     pub fn union(&mut self, other: &EffectRow) {
         self.errors.extend(other.errors.iter().cloned());
         self.caps.extend(other.caps.iter().cloned());
+        self.has_linear_resource |= other.has_linear_resource;
     }
 
     pub fn merged(&self, other: &EffectRow) -> Self {
@@ -62,6 +81,7 @@ pub enum Ty {
     Slab(Box<Ty>),
     Fiber(Box<Ty>, EffectRow),
     Named(DefId),
+    Refined(DefId, Box<Ty>),
     Error(DefId),
     Layer {
         provides: BTreeSet<CapId>,
@@ -98,6 +118,7 @@ impl fmt::Display for Ty {
             Ty::Slab(inner) => write!(f, "Slab {}", inner),
             Ty::Fiber(inner, _) => write!(f, "Fiber {}", inner),
             Ty::Named(d) => write!(f, "{}", d.name),
+            Ty::Refined(d, _) => write!(f, "{}", d.name),
             Ty::Error(d) => write!(f, "error {}", d.name),
             Ty::Layer { provides, requires } => {
                 let p: Vec<_> = provides.iter().map(|c| c.to_string()).collect();

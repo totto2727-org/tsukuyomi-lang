@@ -231,11 +231,17 @@ impl Parser {
 
         let vis = self.parse_visibility()?;
         match self.peek().kind {
-            TokenKind::KwType => self.parse_type_adt(vis, start_span, decl_col),
+            TokenKind::KwType => self.parse_type_decl(vis, start_span, decl_col),
             TokenKind::KwRecord => self.parse_record_decl(vis, start_span),
             TokenKind::KwError => self.parse_error_decl(vis, start_span),
-            TokenKind::KwCapability => self.parse_capability_decl(vis, start_span, decl_col),
+            TokenKind::KwMultishot => {
+                self.bump();
+                self.parse_capability_decl(vis, true, start_span, decl_col)
+            }
+            TokenKind::KwCapability => self.parse_capability_decl(vis, false, start_span, decl_col),
             TokenKind::KwLayer => self.parse_layer_decl(vis, start_span, decl_col),
+            TokenKind::KwFlow => self.parse_flow_decl(vis, start_span, decl_col),
+            TokenKind::KwForeign => self.parse_foreign_fn_decl(vis, start_span),
             TokenKind::KwFn => self.parse_fn_decl(vis, start_span, decl_col),
             _ => {
                 let t = self.peek();
@@ -247,10 +253,29 @@ impl Parser {
         }
     }
 
-    fn parse_type_adt(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
+    fn parse_type_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
         self.expect(&TokenKind::KwType)?;
         let (name, _) = self.expect_upper_ident()?;
         self.expect(&TokenKind::Eq)?;
+
+        // Check if this is a refinement type alias: `type Amount = Int where ...`
+        // Look ahead: if not starting with `|`, try parsing a base type and check for `KwWhere`.
+        let saved_pos = self.pos;
+        if !self.check(&TokenKind::Pipe) {
+            if let Ok(base_ty) = self.parse_type_app_or_tuple() {
+                if self.eat(&TokenKind::KwWhere) {
+                    let predicate = self.parse_expr(decl_col)?;
+                    return Ok(Decl::TypeRefinement(TypeRefinementDecl {
+                        vis,
+                        name,
+                        base_ty,
+                        predicate,
+                        span: start_span,
+                    }));
+                }
+            }
+            self.pos = saved_pos;
+        }
 
         let mut variants = Vec::new();
         // Optional leading `|`
@@ -275,6 +300,128 @@ impl Parser {
             }
         }
         Ok(Decl::TypeAdt(TypeAdtDecl { vis, name, variants, span: start_span }))
+    }
+
+    fn parse_flow_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
+        self.expect(&TokenKind::KwFlow)?;
+        let (name, _) = self.expect_upper_ident()?;
+        let (over_kw, over_span) = self.expect_lower_ident()?;
+        if over_kw != "over" {
+            return Err(ParseError {
+                span: over_span,
+                message: format!("expected `over` in flow declaration, found `{}`", over_kw),
+            });
+        }
+        let adt = self.parse_qualified_upper()?;
+        self.expect(&TokenKind::Eq)?;
+
+        let mut init: Option<String> = None;
+        let mut steps = Vec::new();
+        let mut terminals = Vec::new();
+        let mut invariants = Vec::new();
+
+        let body_col = self.peek().span.col;
+        while !self.check(&TokenKind::Eof) && self.peek().span.col >= body_col && self.peek().span.col > decl_col {
+            let clause_col = self.peek().span.col;
+            let (kw, kw_span) = self.expect_lower_ident()?;
+            match kw.as_str() {
+                "init" => {
+                    let (v, _) = self.expect_upper_ident()?;
+                    init = Some(v);
+                }
+                "step" => {
+                    let (sname, sspan) = self.expect_lower_ident()?;
+                    self.expect(&TokenKind::Colon)?;
+                    let (from, _) = self.expect_upper_ident()?;
+                    self.expect(&TokenKind::Arrow)?;
+                    let (to, _) = self.expect_upper_ident()?;
+                    steps.push(FlowStep { name: sname, from, to, span: sspan });
+                }
+                "terminal" => {
+                    let (v, _) = self.expect_upper_ident()?;
+                    terminals.push(v);
+                    while self.eat(&TokenKind::Comma) {
+                        let (v2, _) = self.expect_upper_ident()?;
+                        terminals.push(v2);
+                    }
+                }
+                "invariant" => {
+                    let name_tok = self.bump();
+                    let inv_name = match name_tok.kind {
+                        TokenKind::String(s) => s,
+                        TokenKind::LowerIdent(s) | TokenKind::UpperIdent(s) => s,
+                        _ => {
+                            return Err(ParseError {
+                                span: name_tok.span,
+                                message: "expected invariant name string or identifier".to_string(),
+                            });
+                        }
+                    };
+                    self.expect(&TokenKind::Eq)?;
+                    let expr = self.parse_expr(clause_col)?;
+                    invariants.push(FlowInvariant { name: inv_name, expr, span: kw_span });
+                }
+                other => {
+                    return Err(ParseError {
+                        span: kw_span,
+                        message: format!("unexpected flow clause `{}` (expected init, step, terminal, or invariant)", other),
+                    });
+                }
+            }
+        }
+
+        let init = init.ok_or_else(|| ParseError {
+            span: start_span,
+            message: format!("flow `{}` is missing `init <Variant>` clause", name),
+        })?;
+
+        Ok(Decl::Flow(FlowDecl {
+            vis,
+            name,
+            adt,
+            init,
+            steps,
+            terminals,
+            invariants,
+            span: start_span,
+        }))
+    }
+
+    fn parse_foreign_fn_decl(&mut self, vis: Visibility, start_span: Span) -> Result<Decl, ParseError> {
+        self.expect(&TokenKind::KwForeign)?;
+        let (abi_str, abi_span) = self.expect_lower_ident()?;
+        let abi = match abi_str.as_str() {
+            "c" => ForeignAbi::C,
+            "rust" => ForeignAbi::Rust,
+            other => {
+                return Err(ParseError {
+                    span: abi_span,
+                    message: format!("expected foreign ABI `c` or `rust`, found `{}`", other),
+                });
+            }
+        };
+        let sym_tok = self.bump();
+        let symbol = match sym_tok.kind {
+            TokenKind::String(s) => s,
+            _ => {
+                return Err(ParseError {
+                    span: sym_tok.span,
+                    message: "expected quoted foreign symbol string".to_string(),
+                });
+            }
+        };
+        self.expect(&TokenKind::KwFn)?;
+        let (name, _) = self.expect_lower_ident()?;
+        self.expect(&TokenKind::Colon)?;
+        let ty = self.parse_type_expr()?;
+        Ok(Decl::ForeignFn(ForeignFnDecl {
+            vis,
+            abi,
+            symbol,
+            name,
+            ty,
+            span: start_span,
+        }))
     }
 
     fn parse_field_list_braced(&mut self) -> Result<Vec<FieldDecl>, ParseError> {
@@ -309,7 +456,7 @@ impl Parser {
         Ok(Decl::Error(ErrorDecl { vis, name, fields, span: start_span }))
     }
 
-    fn parse_capability_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
+    fn parse_capability_decl(&mut self, vis: Visibility, is_multishot: bool, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
         self.expect(&TokenKind::KwCapability)?;
         let (name, _) = self.expect_upper_ident()?;
         let mut ops = Vec::new();
@@ -334,7 +481,7 @@ impl Parser {
                 }
             }
         }
-        Ok(Decl::Capability(CapabilityDecl { vis, name, ops, span: start_span }))
+        Ok(Decl::Capability(CapabilityDecl { vis, is_multishot, name, ops, span: start_span }))
     }
 
     fn parse_layer_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
@@ -373,6 +520,23 @@ impl Parser {
         Ok(Decl::Layer(LayerDecl { vis, name, provides, requires, ops, span: start_span }))
     }
 
+    fn parse_contracts(&mut self, decl_col: usize) -> Result<(Vec<Expr>, Vec<Expr>), ParseError> {
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        while self.check(&TokenKind::KwRequires) || self.check(&TokenKind::KwEnsures) {
+            let kw_col = self.peek().span.col;
+            if kw_col < decl_col {
+                break;
+            }
+            if self.eat(&TokenKind::KwRequires) {
+                requires.push(self.parse_expr(kw_col)?);
+            } else if self.eat(&TokenKind::KwEnsures) {
+                ensures.push(self.parse_expr(kw_col)?);
+            }
+        }
+        Ok((requires, ensures))
+    }
+
     fn parse_fn_decl(&mut self, vis: Visibility, start_span: Span, decl_col: usize) -> Result<Decl, ParseError> {
         self.expect(&TokenKind::KwFn)?;
         let (name, _) = self.expect_lower_ident()?;
@@ -380,12 +544,18 @@ impl Parser {
         // Form A: `pub fn compute : Int -> Int ! [Timeout] with { Clock }`
         if self.eat(&TokenKind::Colon) {
             let ty = self.parse_type_expr()?;
-            return Ok(Decl::FnSig(FnSigDecl { vis, name, ty, span: start_span }));
+            let (requires, ensures) = self.parse_contracts(decl_col)?;
+            return Ok(Decl::FnSig(FnSigDecl { vis, name, ty, requires, ensures, span: start_span }));
         }
 
         // Form B / C: `pub fn compute x y = ...` or `pub fn compute (x : Int) : Int ! [...] with {...} = ...`
         let mut params = Vec::new();
-        while !self.check(&TokenKind::Eq) && !self.check(&TokenKind::Colon) && !self.check(&TokenKind::Eof) {
+        while !self.check(&TokenKind::Eq)
+            && !self.check(&TokenKind::Colon)
+            && !self.check(&TokenKind::KwRequires)
+            && !self.check(&TokenKind::KwEnsures)
+            && !self.check(&TokenKind::Eof)
+        {
             if self.eat(&TokenKind::LParen) {
                 if self.eat(&TokenKind::RParen) {
                     // `fn main () = ...` -> unit parameter
@@ -423,6 +593,8 @@ impl Parser {
             }
         }
 
+        let (requires, ensures) = self.parse_contracts(decl_col)?;
+
         self.expect(&TokenKind::Eq)?;
         let body = self.parse_block(decl_col + 1)?;
         Ok(Decl::FnDef(FnDefDecl {
@@ -432,6 +604,8 @@ impl Parser {
             ret_ty,
             errors,
             caps,
+            requires,
+            ensures,
             body,
             span: start_span,
         }))
@@ -619,6 +793,7 @@ impl Parser {
                         | TokenKind::Pipe
                         | TokenKind::KwElse
                         | TokenKind::KwThen
+                        | TokenKind::KwWith
                 ) {
                     break;
                 }
@@ -692,7 +867,9 @@ impl Parser {
 
     fn parse_or_expr(&mut self, block_col: usize) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_and_expr(block_col)?;
-        while self.check(&TokenKind::PipePipe) && self.can_continue(block_col, self.prev_span().line) {
+        while (self.check(&TokenKind::PipePipe) || self.check(&TokenKind::KwOr))
+            && self.can_continue(block_col, self.prev_span().line)
+        {
             let op_tok = self.bump();
             let rhs = self.parse_and_expr(block_col)?;
             lhs = Expr::Binary {
@@ -707,7 +884,9 @@ impl Parser {
 
     fn parse_and_expr(&mut self, block_col: usize) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_cmp_expr(block_col)?;
-        while self.check(&TokenKind::AmpAmp) && self.can_continue(block_col, self.prev_span().line) {
+        while (self.check(&TokenKind::AmpAmp) || self.check(&TokenKind::KwAnd))
+            && self.can_continue(block_col, self.prev_span().line)
+        {
             let op_tok = self.bump();
             let rhs = self.parse_cmp_expr(block_col)?;
             lhs = Expr::Binary {
@@ -802,7 +981,7 @@ impl Parser {
                 let e = self.parse_unary_expr(block_col)?;
                 Ok(Expr::Unary { op: UnOp::Neg, expr: Box::new(e), span: tok.span })
             }
-            TokenKind::Bang => {
+            TokenKind::Bang | TokenKind::KwNot => {
                 let tok = self.bump();
                 let e = self.parse_unary_expr(block_col)?;
                 Ok(Expr::Unary { op: UnOp::Not, expr: Box::new(e), span: tok.span })
@@ -838,6 +1017,7 @@ impl Parser {
         match self.peek().kind {
             TokenKind::KwIf => return self.parse_if_expr(block_col),
             TokenKind::KwMatch => return self.parse_match_expr(block_col),
+            TokenKind::KwHandle => return self.parse_handle_expr(block_col),
             TokenKind::Backslash => return self.parse_lambda_expr(),
             _ => {}
         }
@@ -1009,6 +1189,76 @@ impl Parser {
             cond: Box::new(cond),
             then_branch: Box::new(then_branch),
             else_branch: Box::new(else_branch),
+            span: start,
+        })
+    }
+
+    fn parse_handle_expr(&mut self, block_col: usize) -> Result<Expr, ParseError> {
+        let start = self.expect(&TokenKind::KwHandle)?.span;
+        let body = self.parse_block(block_col + 1)?;
+        self.expect(&TokenKind::KwWith)?;
+
+        let mut op_arms = Vec::new();
+        let mut return_arm: Option<(String, Box<Expr>)> = None;
+
+        let arm_col = if self.check(&TokenKind::Pipe) {
+            self.peek().span.col
+        } else {
+            return Err(ParseError {
+                span: self.peek().span,
+                message: "expected `|` to start handle arm".to_string(),
+            });
+        };
+
+        while self.check(&TokenKind::Pipe) {
+            let pspan = self.peek().span;
+            if pspan.col < block_col && block_col > 0 {
+                break;
+            }
+            if (!op_arms.is_empty() || return_arm.is_some()) && pspan.col != arm_col {
+                break;
+            }
+            self.bump();
+
+            if matches!(&self.peek().kind, TokenKind::LowerIdent(s) if s == "return") {
+                self.bump();
+                let (vname, _) = self.expect_lower_ident()?;
+                self.expect(&TokenKind::Arrow)?;
+                let arm_body = self.parse_block(arm_col + 1)?;
+                return_arm = Some((vname, Box::new(arm_body)));
+            } else {
+                let cap = self.parse_qualified_upper()?;
+                self.expect(&TokenKind::Dot)?;
+                let (op, _) = self.expect_member_name()?;
+                let mut idents = Vec::new();
+                while !self.check(&TokenKind::Arrow) && !self.check(&TokenKind::Eof) {
+                    let (p, _) = self.expect_lower_ident()?;
+                    idents.push(p);
+                }
+                if idents.is_empty() {
+                    return Err(ParseError {
+                        span: pspan,
+                        message: format!("handle arm `{}.{}` must bind continuation parameter `k`", cap.name, op),
+                    });
+                }
+                let k_param = idents.pop().unwrap();
+                self.expect(&TokenKind::Arrow)?;
+                let arm_body = self.parse_block(arm_col + 1)?;
+                op_arms.push(HandleOpArm {
+                    cap,
+                    op,
+                    params: idents,
+                    k_param,
+                    body: arm_body,
+                    span: pspan,
+                });
+            }
+        }
+
+        Ok(Expr::Handle {
+            body: Box::new(body),
+            op_arms,
+            return_arm,
             span: start,
         })
     }

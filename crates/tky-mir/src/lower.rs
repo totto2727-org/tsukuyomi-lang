@@ -1,12 +1,15 @@
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet};
 use tky_syntax::ast::*;
-use tky_types::{CapId, CheckedWorkspace, DefId, PkgId, Ty};
+use tky_types::{
+    CapId, CheckedWorkspace, DefId, FnInfo, PkgId, Ty, BUILTIN_REFINEMENT_ERROR_TAG,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LowerMode {
     Main,
     Test,
+    Library,
 }
 
 pub fn sanitize_ident(s: &str) -> String {
@@ -19,8 +22,35 @@ pub fn fn_c_symbol(pkg: PkgId, name: &str) -> String {
     format!("tky_fn_p{}_{}", pkg, sanitize_ident(name))
 }
 
+pub fn decode_c_symbol(pkg: PkgId, name: &str) -> String {
+    format!("tky_decode_p{}_{}", pkg, sanitize_ident(name))
+}
+
 pub fn layer_c_symbol(pkg: PkgId, name: &str) -> String {
     format!("tky_layer_p{}_{}", pkg, sanitize_ident(name))
+}
+
+fn ty_to_foreign(ty: &Ty) -> ForeignTy {
+    match ty {
+        Ty::Int => ForeignTy::Int,
+        Ty::Bool => ForeignTy::Bool,
+        Ty::String => ForeignTy::String,
+        Ty::Unit => ForeignTy::Unit,
+        Ty::Slab(_) => ForeignTy::SlabInt,
+        Ty::Refined(_, inner) => ty_to_foreign(inner),
+        _ => ForeignTy::Val,
+    }
+}
+
+fn is_multishot_fn(ws: &CheckedWorkspace, finfo: &FnInfo) -> bool {
+    finfo.effects.caps.iter().any(|c| match c {
+        CapId::User(d) => ws.packages[d.pkg]
+            .capabilities
+            .get(&d.name)
+            .map(|ci| ci.is_multishot)
+            .unwrap_or(false),
+        CapId::Builtin(_) => false,
+    })
 }
 
 pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProgram, String> {
@@ -32,6 +62,70 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         next_env_id: 0,
         fn_wrappers: BTreeMap::new(),
     };
+
+    let mut foreign_decls = Vec::new();
+    let mut seen_foreign = BTreeSet::new();
+    let mut c_sources = Vec::new();
+    let mut native_libs = Vec::new();
+    let mut exports = Vec::new();
+
+    // 0. Collect foreign declarations, native sources/libs, and lower refinement boundary decoders
+    for pkg in &ws.packages {
+        c_sources.extend(pkg.c_sources.iter().cloned());
+        native_libs.extend(pkg.native_libs.iter().cloned());
+        for ff in pkg.foreign_fns.values() {
+            if seen_foreign.insert(ff.symbol.clone()) {
+                foreign_decls.push(MirForeignDecl {
+                    c_symbol: ff.symbol.clone(),
+                    params: ff.params.iter().map(ty_to_foreign).collect(),
+                    ret: ty_to_foreign(&ff.ret),
+                });
+            }
+        }
+        // Generate boundary validation decoders `Amount.decode`
+        for (rname, refi) in &pkg.refinements {
+            let sym = decode_c_symbol(pkg.pkg_id, rname);
+            let mut fl = FnLowerer::new(&mut ctx, Some(pkg.pkg_id), &pkg.imports, false);
+            fl.vars.insert("self".to_string(), MirPlace::Param(0));
+            let cond = fl.lower_expr(&refi.predicate, None)?;
+            let dst = fl.alloc_local();
+            let saved = std::mem::take(&mut fl.stmts);
+
+            // then: return self
+            let ok_val = fl.alloc_local();
+            fl.emit(MirStmt::AssignCopy { dst: ok_val, src: MirPlace::Param(0) });
+            let then_body = std::mem::replace(&mut fl.stmts, Vec::new());
+
+            // else: raise RefinementError { message = "..." }
+            let msg = fl.alloc_local();
+            fl.emit(MirStmt::ConstString {
+                dst: msg,
+                value: format!("refinement check failed for `{}`", rname),
+            });
+            let err_box = fl.alloc_local();
+            fl.emit(MirStmt::MakeBox {
+                dst: err_box,
+                kind: BoxKind::Error,
+                tag: BUILTIN_REFINEMENT_ERROR_TAG,
+                fields: vec![msg],
+            });
+            fl.emit(MirStmt::Raise { err: err_box });
+            let else_val = fl.alloc_local();
+            fl.emit(MirStmt::ConstUnit { dst: else_val });
+            let else_body = std::mem::replace(&mut fl.stmts, saved);
+
+            fl.emit(MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                dst,
+                then_val: ok_val,
+                else_val,
+            });
+            let mir_fn = fl.finish_fn(sym, vec!["arg_0".to_string()], dst);
+            ctx.functions.push(mir_fn);
+        }
+    }
 
     // 1. Lower all layer builders
     for pkg in &ws.packages {
@@ -66,13 +160,22 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         }
     }
 
-    // 2. Lower all regular functions
+    // 2. Lower all regular functions (selective CPS for multishot functions!)
     let mut main_entry: Option<String> = None;
     for pkg in &ws.packages {
         for (fname, finfo) in &pkg.functions {
             let sym = fn_c_symbol(pkg.pkg_id, fname);
+            let is_ms = is_multishot_fn(ws, finfo);
             if pkg.is_main && fname == "main" {
                 main_entry = Some(sym.clone());
+            }
+            if finfo.vis != Visibility::Private && !is_ms && fname != "main" {
+                exports.push(MirExport {
+                    pkg_path: pkg.path.clone(),
+                    fn_name: fname.clone(),
+                    c_symbol: sym.clone(),
+                    param_count: finfo.params.len(),
+                });
             }
             let mut fl = FnLowerer::new(&mut ctx, Some(pkg.pkg_id), &pkg.imports, false);
             let mut param_names = Vec::new();
@@ -86,13 +189,25 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
                 }
             }
             fl.emit(MirStmt::Safepoint);
-            let ret = fl.lower_expr(&finfo.body, None)?;
+            let ret = if is_ms {
+                let k_idx = finfo.params.len();
+                param_names.push(format!("arg_{}", k_idx));
+                let k_local = fl.alloc_local();
+                fl.emit(MirStmt::AssignCopy { dst: k_local, src: MirPlace::Param(k_idx) });
+                fl.lower_expr_cps(&finfo.body, k_local, None)?
+            } else {
+                fl.lower_expr(&finfo.body, None)?
+            };
             let mir_fn = fl.finish_fn(sym, param_names, ret);
             ctx.functions.push(mir_fn);
         }
     }
 
     let entry_fn = match mode {
+        LowerMode::Library => {
+            // Library-only build: no main required
+            String::new()
+        }
         LowerMode::Main => {
             let main_sym = main_entry.ok_or_else(|| "no `main` function found in an `is_main true` package".to_string())?;
             // Create standard 0-arg entry wrapper matching TkyMainFn
@@ -169,6 +284,10 @@ pub fn lower_workspace(ws: &CheckedWorkspace, mode: LowerMode) -> Result<MirProg
         module_name: ws.module_name.clone(),
         functions: ctx.functions,
         closures: ctx.closures,
+        foreign_decls,
+        exports,
+        c_sources,
+        native_libs,
         entry_fn,
     })
 }
@@ -600,12 +719,24 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             (None, Some(bl), Vec::new())
                         }
                         Pattern::Record { name, fields, .. } => {
-                            let pid = self.resolve_pkg(name).unwrap();
-                            let einfo = &self.ctx.ws.packages[pid].errors[&name.name];
-                            let tag = einfo.tag;
+                            let (tag, einfo_fields) = if name.alias.is_none() && name.name == "RefinementError" {
+                                if let Some(pid) = self.resolve_pkg(name) {
+                                    if let Some(ei) = self.ctx.ws.packages[pid].errors.get(&name.name) {
+                                        (ei.tag, ei.fields.clone())
+                                    } else {
+                                        (BUILTIN_REFINEMENT_ERROR_TAG, vec![("message".to_string(), Ty::String)])
+                                    }
+                                } else {
+                                    (BUILTIN_REFINEMENT_ERROR_TAG, vec![("message".to_string(), Ty::String)])
+                                }
+                            } else {
+                                let pid = self.resolve_pkg(name).unwrap();
+                                let einfo = &self.ctx.ws.packages[pid].errors[&name.name];
+                                (einfo.tag, einfo.fields.clone())
+                            };
                             let mut fbinds = Vec::new();
                             for (fname, subpat) in fields {
-                                let idx = einfo.fields.iter().position(|(n, _)| n == fname).unwrap() as u32;
+                                let idx = einfo_fields.iter().position(|(n, _)| n == fname).unwrap() as u32;
                                 let bl = self.alloc_local();
                                 fbinds.push((idx, bl));
                                 match subpat {
@@ -621,9 +752,16 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             (Some(tag), None, fbinds)
                         }
                         Pattern::Ctor { name, .. } => {
-                            let pid = self.resolve_pkg(name).unwrap();
-                            let einfo = &self.ctx.ws.packages[pid].errors[&name.name];
-                            (Some(einfo.tag), None, Vec::new())
+                            let tag = if name.alias.is_none() && name.name == "RefinementError" {
+                                self.resolve_pkg(name)
+                                    .and_then(|pid| self.ctx.ws.packages[pid].errors.get(&name.name))
+                                    .map(|e| e.tag)
+                                    .unwrap_or(BUILTIN_REFINEMENT_ERROR_TAG)
+                            } else {
+                                let pid = self.resolve_pkg(name).unwrap();
+                                self.ctx.ws.packages[pid].errors[&name.name].tag
+                            };
+                            (Some(tag), None, Vec::new())
                         }
                         _ => (None, None, Vec::new()),
                     };
@@ -704,10 +842,615 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.emit(MirStmt::LayerMerge { dst: d, base: b, other: o });
                 Ok(d)
             }
+            Expr::Handle { body, op_arms, return_arm, .. } => {
+                self.lower_handle(body, op_arms, return_arm.as_ref(), env_var)
+            }
         }
     }
 
+    fn lower_handle(
+        &mut self,
+        body: &Expr,
+        op_arms: &[HandleOpArm],
+        return_arm: Option<&(String, Box<Expr>)>,
+        env_var: Option<&str>,
+    ) -> Result<LocalId, String> {
+        // Group handler arms by capability DefId
+        let mut by_cap: BTreeMap<DefId, Vec<&HandleOpArm>> = BTreeMap::new();
+        for arm in op_arms {
+            let pid = self.resolve_pkg(&arm.cap).ok_or_else(|| format!("unresolved cap `{}`", arm.cap.name))?;
+            let cap_id = self.ctx.ws.packages[pid].capabilities[&arm.cap.name].id.clone();
+            by_cap.entry(cap_id).or_default().push(arm);
+        }
+
+        // Build TkyLayer for each handled capability
+        let mut combined_layer: Option<LocalId> = None;
+        for (cap_id, arms) in by_cap {
+            let cap_info = self.ctx.ws.packages[cap_id.pkg].capabilities[&cap_id.name].clone();
+            let mut op_closures = Vec::new();
+            for (op_name, _) in &cap_info.ops {
+                let arm = arms
+                    .iter()
+                    .find(|a| &a.op == op_name)
+                    .ok_or_else(|| format!("missing handle arm for `{}.{}`", cap_id.name, op_name))?;
+                // Compile handler arm as a closure taking (params..., k_param)
+                let mut bound: BTreeSet<String> = arm.params.iter().cloned().collect();
+                bound.insert(arm.k_param.clone());
+                let mut free_names = Vec::new();
+                let mut seen = BTreeSet::new();
+                collect_free_vars(&arm.body, &mut bound, &self.vars, &mut seen, &mut free_names);
+
+                let mut cap_locals = Vec::new();
+                let mut cap_tys = Vec::new();
+                for name in &free_names {
+                    let place = self.vars[name].clone();
+                    let l = self.alloc_local();
+                    self.emit(MirStmt::AssignCopy { dst: l, src: place });
+                    cap_locals.push(l);
+                    cap_tys.push(self.var_named_ty.get(name).cloned());
+                }
+
+                let cid = self.ctx.next_closure_id;
+                self.ctx.next_closure_id += 1;
+                let csym = format!("tky_hdl_{}", cid);
+
+                let cur_pkg = self.current_pkg;
+                let imports = self.imports;
+                let mut cl = FnLowerer::new(self.ctx, cur_pkg, imports, true);
+                for (i, name) in free_names.iter().enumerate() {
+                    cl.vars.insert(name.clone(), MirPlace::Capture(i));
+                    if let Some(Some(dt)) = cap_tys.get(i) {
+                        cl.var_named_ty.insert(name.clone(), dt.clone());
+                    }
+                }
+                for (i, p) in arm.params.iter().enumerate() {
+                    if p != "_" {
+                        cl.vars.insert(p.clone(), MirPlace::Param(i));
+                    }
+                }
+                let k_idx = arm.params.len();
+                if arm.k_param != "_" {
+                    cl.vars.insert(arm.k_param.clone(), MirPlace::Param(k_idx));
+                }
+                cl.emit(MirStmt::Safepoint);
+                let ret = cl.lower_expr(&arm.body, None)?;
+                let closure_fn = cl.finish_closure(csym.clone(), free_names.len(), k_idx + 1, ret);
+                self.ctx.closures.push(closure_fn);
+
+                let c_local = self.alloc_local();
+                self.emit(MirStmt::MakeClosure {
+                    dst: c_local,
+                    fn_symbol: csym,
+                    captures: cap_locals,
+                });
+                op_closures.push(c_local);
+            }
+
+            let vtable = self.alloc_local();
+            self.emit(MirStmt::MakeBox {
+                dst: vtable,
+                kind: BoxKind::Record,
+                tag: 0,
+                fields: op_closures,
+            });
+            let layer_local = self.alloc_local();
+            self.emit(MirStmt::MakeLayerSingle {
+                dst: layer_local,
+                cap_slot: cap_info.cap_slot,
+                vtable,
+            });
+            combined_layer = Some(match combined_layer {
+                None => layer_local,
+                Some(prev) => {
+                    let merged = self.alloc_local();
+                    self.emit(MirStmt::LayerMerge { dst: merged, base: prev, other: layer_local });
+                    merged
+                }
+            });
+        }
+
+        // Build initial return continuation `k_init`
+        let k_init_local = {
+            let cid = self.ctx.next_closure_id;
+            self.ctx.next_closure_id += 1;
+            let csym = format!("tky_kret_{}", cid);
+
+            let (cap_locals, free_names, cap_tys) = if let Some((vname, rbody)) = return_arm {
+                let mut bound = BTreeSet::new();
+                bound.insert(vname.clone());
+                let mut fns = Vec::new();
+                let mut seen = BTreeSet::new();
+                collect_free_vars(rbody, &mut bound, &self.vars, &mut seen, &mut fns);
+                let mut clocs = Vec::new();
+                let mut ctys = Vec::new();
+                for name in &fns {
+                    let place = self.vars[name].clone();
+                    let l = self.alloc_local();
+                    self.emit(MirStmt::AssignCopy { dst: l, src: place });
+                    clocs.push(l);
+                    ctys.push(self.var_named_ty.get(name).cloned());
+                }
+                (clocs, fns, ctys)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+
+            let cur_pkg = self.current_pkg;
+            let imports = self.imports;
+            let mut cl = FnLowerer::new(self.ctx, cur_pkg, imports, true);
+            for (i, name) in free_names.iter().enumerate() {
+                cl.vars.insert(name.clone(), MirPlace::Capture(i));
+                if let Some(Some(dt)) = cap_tys.get(i) {
+                    cl.var_named_ty.insert(name.clone(), dt.clone());
+                }
+            }
+            let ret = if let Some((vname, rbody)) = return_arm {
+                if vname != "_" {
+                    cl.vars.insert(vname.clone(), MirPlace::Param(0));
+                }
+                cl.lower_expr(rbody, None)?
+            } else {
+                let r = cl.alloc_local();
+                cl.emit(MirStmt::AssignCopy { dst: r, src: MirPlace::Param(0) });
+                r
+            };
+            let closure_fn = cl.finish_closure(csym.clone(), free_names.len(), 1, ret);
+            self.ctx.closures.push(closure_fn);
+
+            let d = self.alloc_local();
+            self.emit(MirStmt::MakeClosure {
+                dst: d,
+                fn_symbol: csym,
+                captures: cap_locals,
+            });
+            d
+        };
+
+        let layer_local = combined_layer.ok_or_else(|| "handle requires at least one capability arm".to_string())?;
+        let eid = self.ctx.next_env_id;
+        self.ctx.next_env_id += 1;
+        let env_name = format!("env_{}", eid);
+
+        let saved = std::mem::take(&mut self.stmts);
+        let body_res = self.lower_expr_cps(body, k_init_local, Some(&env_name))?;
+        let body_stmts = std::mem::replace(&mut self.stmts, saved);
+
+        self.emit(MirStmt::WithLayerEnv {
+            env_name,
+            parent_env: env_var.map(|s| s.to_string()),
+            layer: layer_local,
+            body: body_stmts,
+        });
+        Ok(body_res)
+    }
+
+    fn is_multishot_cap_op(&self, cap: &QualifiedName) -> bool {
+        if let Some(pid) = self.resolve_pkg(cap) {
+            if let Some(ci) = self.ctx.ws.packages[pid].capabilities.get(&cap.name) {
+                return ci.is_multishot;
+            }
+        }
+        false
+    }
+
+    fn is_multishot_fn_var(&self, q: &QualifiedName) -> bool {
+        if q.alias.is_none() && self.vars.contains_key(&q.name) {
+            return false;
+        }
+        if let Some(pid) = self.resolve_pkg(q) {
+            if let Some(fi) = self.ctx.ws.packages[pid].functions.get(&q.name) {
+                return is_multishot_fn(self.ctx.ws, fi);
+            }
+        }
+        false
+    }
+
+    fn expr_may_multishot(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::App { callee, args, .. } => {
+                if let Expr::CapOp { cap, .. } = callee.as_ref() {
+                    if self.is_multishot_cap_op(cap) {
+                        return true;
+                    }
+                }
+                if let Expr::Var(q) = callee.as_ref() {
+                    if self.is_multishot_fn_var(q) {
+                        return true;
+                    }
+                }
+                self.expr_may_multishot(callee) || args.iter().any(|a| self.expr_may_multishot(a))
+            }
+            Expr::Block(stmts, _) => stmts.iter().any(|s| match s {
+                Stmt::Let { value, .. } => self.expr_may_multishot(value),
+                Stmt::Expr(e) => self.expr_may_multishot(e),
+            }),
+            Expr::If { cond, then_branch, else_branch, .. } => {
+                self.expr_may_multishot(cond)
+                    || self.expr_may_multishot(then_branch)
+                    || self.expr_may_multishot(else_branch)
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                self.expr_may_multishot(scrutinee) || arms.iter().any(|a| self.expr_may_multishot(&a.body))
+            }
+            Expr::Binary { lhs, rhs, .. } => self.expr_may_multishot(lhs) || self.expr_may_multishot(rhs),
+            Expr::Unary { expr, .. } | Expr::FieldAccess { target: expr, .. } | Expr::Raise { expr, .. } => {
+                self.expr_may_multishot(expr)
+            }
+            Expr::Tuple(es, _) | Expr::List(es, _) => es.iter().any(|e| self.expr_may_multishot(e)),
+            Expr::RecordLit { fields, .. } => fields.iter().any(|(_, e)| self.expr_may_multishot(e)),
+            Expr::Provide { layer, body, .. } => self.expr_may_multishot(layer) || self.expr_may_multishot(body),
+            Expr::Catch { expr, arms, .. } => {
+                self.expr_may_multishot(expr) || arms.iter().any(|a| self.expr_may_multishot(&a.body))
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_expr_cps(&mut self, expr: &Expr, k_local: LocalId, env_var: Option<&str>) -> Result<LocalId, String> {
+        if !self.expr_may_multishot(expr) {
+            let v = self.lower_expr(expr, env_var)?;
+            let d = self.alloc_local();
+            self.emit(MirStmt::CallClosure {
+                dst: d,
+                closure: k_local,
+                args: vec![v],
+                env_var: env_var.map(|s| s.to_string()),
+            });
+            return Ok(d);
+        }
+
+        match expr {
+            Expr::Block(stmts, _) => self.lower_stmts_cps(stmts, k_local, env_var),
+            Expr::If { cond, then_branch, else_branch, .. } => {
+                if self.expr_may_multishot(cond) {
+                    let tmp_name = format!("__cps_cond_{}", self.ctx.next_closure_id);
+                    let rest = Expr::If {
+                        cond: Box::new(Expr::Var(QualifiedName {
+                            alias: None,
+                            name: tmp_name.clone(),
+                            span: cond.span(),
+                        })),
+                        then_branch: then_branch.clone(),
+                        else_branch: else_branch.clone(),
+                        span: expr.span(),
+                    };
+                    let stmts = vec![
+                        Stmt::Let {
+                            pat: Pattern::Var(tmp_name, cond.span()),
+                            ty: None,
+                            value: (**cond).clone(),
+                            span: cond.span(),
+                        },
+                        Stmt::Expr(rest),
+                    ];
+                    return self.lower_stmts_cps(&stmts, k_local, env_var);
+                }
+                let c = self.lower_expr(cond, env_var)?;
+                let dst = self.alloc_local();
+                let saved = std::mem::take(&mut self.stmts);
+                let then_val = self.lower_expr_cps(then_branch, k_local, env_var)?;
+                let then_body = std::mem::replace(&mut self.stmts, Vec::new());
+                let else_val = self.lower_expr_cps(else_branch, k_local, env_var)?;
+                let else_body = std::mem::replace(&mut self.stmts, saved);
+                self.emit(MirStmt::If {
+                    cond: c,
+                    then_body,
+                    else_body,
+                    dst,
+                    then_val,
+                    else_val,
+                });
+                Ok(dst)
+            }
+            Expr::Match { scrutinee, arms, .. } => {
+                let scrut_local = self.lower_expr(scrutinee, env_var)?;
+                let dst = self.alloc_local();
+                let saved = std::mem::take(&mut self.stmts);
+                let mut mir_arms = Vec::new();
+                for arm in arms {
+                    let saved_vars = self.vars.clone();
+                    let mut binds = Vec::new();
+                    let cond = self.lower_match_pattern(&arm.pat, &mut binds)?;
+                    let res_val = self.lower_expr_cps(&arm.body, k_local, env_var)?;
+                    let arm_body = std::mem::take(&mut self.stmts);
+                    self.vars = saved_vars;
+                    mir_arms.push(MirMatchArm {
+                        cond,
+                        binds,
+                        body: arm_body,
+                        result_val: res_val,
+                    });
+                }
+                self.stmts = saved;
+                self.emit(MirStmt::Match {
+                    scrutinee: scrut_local,
+                    arms: mir_arms,
+                    dst,
+                });
+                Ok(dst)
+            }
+            Expr::App { callee, args, .. } => {
+                // If any argument itself is multishot, ANF-lift it into a `let` first
+                for (i, a) in args.iter().enumerate() {
+                    if self.expr_may_multishot(a) {
+                        let tmp_name = format!("__cps_arg_{}", self.ctx.next_closure_id);
+                        let mut new_args = args.clone();
+                        new_args[i] = Expr::Var(QualifiedName {
+                            alias: None,
+                            name: tmp_name.clone(),
+                            span: a.span(),
+                        });
+                        let stmts = vec![
+                            Stmt::Let {
+                                pat: Pattern::Var(tmp_name, a.span()),
+                                ty: None,
+                                value: a.clone(),
+                                span: a.span(),
+                            },
+                            Stmt::Expr(Expr::App {
+                                callee: callee.clone(),
+                                args: new_args,
+                                span: expr.span(),
+                            }),
+                        ];
+                        return self.lower_stmts_cps(&stmts, k_local, env_var);
+                    }
+                }
+                // Direct multishot capability op call: `Nondet.choose xs` -> invoke handler op with (xs..., k_local)
+                if let Expr::CapOp { cap, op, .. } = callee.as_ref() {
+                    if self.is_multishot_cap_op(cap) {
+                        let pid = self.resolve_pkg(cap).ok_or_else(|| format!("unresolved cap `{}`", cap.name))?;
+                        let cap_info = &self.ctx.ws.packages[pid].capabilities[&cap.name];
+                        let cap_slot = cap_info.cap_slot;
+                        let op_idx = cap_info.ops.iter().position(|(n, _)| n == op).unwrap() as u32;
+                        let mut arg_locals = Vec::new();
+                        for a in args {
+                            arg_locals.push(self.lower_expr(a, env_var)?);
+                        }
+                        arg_locals.push(k_local);
+                        let op_fn = self.alloc_local();
+                        self.emit(MirStmt::CapGetOp {
+                            dst: op_fn,
+                            cap_slot,
+                            op_idx,
+                            env_var: env_var.map(|s| s.to_string()),
+                        });
+                        let d = self.alloc_local();
+                        self.emit(MirStmt::CallClosure {
+                            dst: d,
+                            closure: op_fn,
+                            args: arg_locals,
+                            env_var: env_var.map(|s| s.to_string()),
+                        });
+                        return Ok(d);
+                    }
+                }
+                // Direct multishot function call: `search ...` -> CallDirect with (args..., k_local)
+                if let Expr::Var(q) = callee.as_ref() {
+                    if self.is_multishot_fn_var(q) {
+                        let pid = self.resolve_pkg(q).unwrap();
+                        let mut arg_locals = Vec::new();
+                        for a in args {
+                            arg_locals.push(self.lower_expr(a, env_var)?);
+                        }
+                        arg_locals.push(k_local);
+                        let d = self.alloc_local();
+                        self.emit(MirStmt::CallDirect {
+                            dst: d,
+                            symbol: fn_c_symbol(pid, &q.name),
+                            args: arg_locals,
+                            env_var: env_var.map(|s| s.to_string()),
+                        });
+                        return Ok(d);
+                    }
+                }
+                // Otherwise normal direct call then invoke k_local
+                let v = self.lower_app(callee, args, env_var)?;
+                let d = self.alloc_local();
+                self.emit(MirStmt::CallClosure {
+                    dst: d,
+                    closure: k_local,
+                    args: vec![v],
+                    env_var: env_var.map(|s| s.to_string()),
+                });
+                Ok(d)
+            }
+            Expr::Binary { op, lhs, rhs, span } => {
+                if self.expr_may_multishot(lhs) {
+                    let tmp = format!("__cps_l_{}", self.ctx.next_closure_id);
+                    let stmts = vec![
+                        Stmt::Let {
+                            pat: Pattern::Var(tmp.clone(), lhs.span()),
+                            ty: None,
+                            value: (**lhs).clone(),
+                            span: lhs.span(),
+                        },
+                        Stmt::Expr(Expr::Binary {
+                            op: *op,
+                            lhs: Box::new(Expr::Var(QualifiedName { alias: None, name: tmp, span: lhs.span() })),
+                            rhs: rhs.clone(),
+                            span: *span,
+                        }),
+                    ];
+                    return self.lower_stmts_cps(&stmts, k_local, env_var);
+                }
+                if self.expr_may_multishot(rhs) {
+                    let tmp = format!("__cps_r_{}", self.ctx.next_closure_id);
+                    let stmts = vec![
+                        Stmt::Let {
+                            pat: Pattern::Var(tmp.clone(), rhs.span()),
+                            ty: None,
+                            value: (**rhs).clone(),
+                            span: rhs.span(),
+                        },
+                        Stmt::Expr(Expr::Binary {
+                            op: *op,
+                            lhs: lhs.clone(),
+                            rhs: Box::new(Expr::Var(QualifiedName { alias: None, name: tmp, span: rhs.span() })),
+                            span: *span,
+                        }),
+                    ];
+                    return self.lower_stmts_cps(&stmts, k_local, env_var);
+                }
+                let v = self.lower_expr(expr, env_var)?;
+                let d = self.alloc_local();
+                self.emit(MirStmt::CallClosure {
+                    dst: d,
+                    closure: k_local,
+                    args: vec![v],
+                    env_var: env_var.map(|s| s.to_string()),
+                });
+                Ok(d)
+            }
+            _ => {
+                let v = self.lower_expr(expr, env_var)?;
+                let d = self.alloc_local();
+                self.emit(MirStmt::CallClosure {
+                    dst: d,
+                    closure: k_local,
+                    args: vec![v],
+                    env_var: env_var.map(|s| s.to_string()),
+                });
+                Ok(d)
+            }
+        }
+    }
+
+    fn lower_stmts_cps(&mut self, stmts: &[Stmt], k_local: LocalId, env_var: Option<&str>) -> Result<LocalId, String> {
+        let saved_vars = self.vars.clone();
+        let saved_tys = self.var_named_ty.clone();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            let is_last = idx + 1 == stmts.len();
+            match stmt {
+                Stmt::Let { pat, value, .. } => {
+                    if !self.expr_may_multishot(value) {
+                        let vl = self.lower_expr(value, env_var)?;
+                        let rec_ty = self.infer_expr_record_ty(value);
+                        self.bind_pattern_mir(pat, vl, rec_ty)?;
+                    } else {
+                        // Build Perceus-managed continuation closure for `stmts[idx + 1..]`!
+                        let rest_stmts = &stmts[idx + 1..];
+                        let k_next = self.build_cps_rest_closure(pat, rest_stmts, k_local)?;
+                        let res = self.lower_expr_cps(value, k_next, env_var)?;
+                        self.vars = saved_vars;
+                        self.var_named_ty = saved_tys;
+                        return Ok(res);
+                    }
+                }
+                Stmt::Expr(e) => {
+                    if is_last {
+                        let res = self.lower_expr_cps(e, k_local, env_var)?;
+                        self.vars = saved_vars;
+                        self.var_named_ty = saved_tys;
+                        return Ok(res);
+                    } else if !self.expr_may_multishot(e) {
+                        let _ = self.lower_expr(e, env_var)?;
+                    } else {
+                        let rest_stmts = &stmts[idx + 1..];
+                        let k_next = self.build_cps_rest_closure(&Pattern::Wildcard(e.span()), rest_stmts, k_local)?;
+                        let res = self.lower_expr_cps(e, k_next, env_var)?;
+                        self.vars = saved_vars;
+                        self.var_named_ty = saved_tys;
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+        self.vars = saved_vars;
+        self.var_named_ty = saved_tys;
+        let u = self.alloc_local();
+        self.emit(MirStmt::ConstUnit { dst: u });
+        let d = self.alloc_local();
+        self.emit(MirStmt::CallClosure {
+            dst: d,
+            closure: k_local,
+            args: vec![u],
+            env_var: env_var.map(|s| s.to_string()),
+        });
+        Ok(d)
+    }
+
+    fn build_cps_rest_closure(
+        &mut self,
+        pat: &Pattern,
+        rest_stmts: &[Stmt],
+        outer_k: LocalId,
+    ) -> Result<LocalId, String> {
+        let mut bound = BTreeSet::new();
+        collect_pat_names(pat, &mut bound);
+        let rest_block = Expr::Block(rest_stmts.to_vec(), Span::dummy());
+        let mut free_names = Vec::new();
+        let mut seen = BTreeSet::new();
+        collect_free_vars(&rest_block, &mut bound, &self.vars, &mut seen, &mut free_names);
+
+        let mut cap_locals = Vec::new();
+        let mut cap_tys = Vec::new();
+        for name in &free_names {
+            let place = self.vars[name].clone();
+            let l = self.alloc_local();
+            self.emit(MirStmt::AssignCopy { dst: l, src: place });
+            cap_locals.push(l);
+            cap_tys.push(self.var_named_ty.get(name).cloned());
+        }
+        // Always capture outer continuation `k` as the last capture slot
+        let k_cap_idx = cap_locals.len();
+        cap_locals.push(outer_k);
+
+        let cid = self.ctx.next_closure_id;
+        self.ctx.next_closure_id += 1;
+        let csym = format!("tky_cps_{}", cid);
+
+        let cur_pkg = self.current_pkg;
+        let imports = self.imports;
+        let mut cl = FnLowerer::new(self.ctx, cur_pkg, imports, true);
+        for (i, name) in free_names.iter().enumerate() {
+            cl.vars.insert(name.clone(), MirPlace::Capture(i));
+            if let Some(Some(dt)) = cap_tys.get(i) {
+                cl.var_named_ty.insert(name.clone(), dt.clone());
+            }
+        }
+        let inner_k = cl.alloc_local();
+        cl.emit(MirStmt::AssignCopy { dst: inner_k, src: MirPlace::Capture(k_cap_idx) });
+        let param_val = cl.alloc_local();
+        cl.emit(MirStmt::AssignCopy { dst: param_val, src: MirPlace::Param(0) });
+        cl.bind_pattern_mir(pat, param_val, None)?;
+        cl.emit(MirStmt::Safepoint);
+        let ret = cl.lower_stmts_cps(rest_stmts, inner_k, None)?;
+        let closure_fn = cl.finish_closure(csym.clone(), cap_locals.len(), 1, ret);
+        self.ctx.closures.push(closure_fn);
+
+        let d = self.alloc_local();
+        self.emit(MirStmt::MakeClosure {
+            dst: d,
+            fn_symbol: csym,
+            captures: cap_locals,
+        });
+        Ok(d)
+    }
+
     fn lower_app(&mut self, callee: &Expr, args: &[Expr], env_var: Option<&str>) -> Result<LocalId, String> {
+        // Check refinement boundary decoder: `Amount.decode x`
+        if let Expr::CapOp { cap, op, .. } = callee {
+            if op == "decode" {
+                if let Some(pid) = self.resolve_pkg(cap) {
+                    if self.ctx.ws.packages[pid].refinements.contains_key(&cap.name) {
+                        let mut arg_locals = Vec::new();
+                        for a in args {
+                            arg_locals.push(self.lower_expr(a, env_var)?);
+                        }
+                        let d = self.alloc_local();
+                        self.emit(MirStmt::CallDirect {
+                            dst: d,
+                            symbol: decode_c_symbol(pid, &cap.name),
+                            args: arg_locals,
+                            env_var: env_var.map(|s| s.to_string()),
+                        });
+                        return Ok(d);
+                    }
+                }
+            }
+        }
+
         // Check builtins first
         if let Expr::Var(q) = callee {
             if let Some(alias) = &q.alias {
@@ -747,6 +1490,22 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             });
                             return Ok(d);
                         }
+                    }
+                    // Foreign C / Rust function?
+                    if let Some(ff) = pkg.foreign_fns.get(&q.name).cloned() {
+                        let mut arg_pairs = Vec::new();
+                        for (a, pty) in args.iter().zip(ff.params.iter()) {
+                            let l = self.lower_expr(a, env_var)?;
+                            arg_pairs.push((l, ty_to_foreign(pty)));
+                        }
+                        let d = self.alloc_local();
+                        self.emit(MirStmt::CallForeign {
+                            dst: d,
+                            c_symbol: ff.symbol.clone(),
+                            args: arg_pairs,
+                            ret: ty_to_foreign(&ff.ret),
+                        });
+                        return Ok(d);
                     }
                     // Direct top-level function?
                     if pkg.functions.contains_key(&q.name) {
@@ -966,6 +1725,7 @@ fn lookup_builtin_op(alias: &str, name: &str) -> Option<BuiltinOp> {
         ("int", "toString") => Some(BuiltinOp::IntToString),
         ("str", "concat") => Some(BuiltinOp::StrConcat),
         ("list", "len") => Some(BuiltinOp::ListLen),
+        ("list", "get") => Some(BuiltinOp::ListGet),
         ("list", "map") => Some(BuiltinOp::ListMap),
         ("list", "fold") => Some(BuiltinOp::ListFold),
         ("test", "assertEq") => Some(BuiltinOp::TestAssertEq),
@@ -1063,6 +1823,22 @@ fn collect_free_vars(
         Expr::ProvideMerge { base, other, .. } => {
             collect_free_vars(base, bound, outer, seen, out);
             collect_free_vars(other, bound, outer, seen, out);
+        }
+        Expr::Handle { body, op_arms, return_arm, .. } => {
+            collect_free_vars(body, bound, outer, seen, out);
+            for arm in op_arms {
+                let mut local_bound = bound.clone();
+                for p in &arm.params {
+                    local_bound.insert(p.clone());
+                }
+                local_bound.insert(arm.k_param.clone());
+                collect_free_vars(&arm.body, &mut local_bound, outer, seen, out);
+            }
+            if let Some((vname, rbody)) = return_arm {
+                let mut local_bound = bound.clone();
+                local_bound.insert(vname.clone());
+                collect_free_vars(rbody, &mut local_bound, outer, seen, out);
+            }
         }
         _ => {}
     }

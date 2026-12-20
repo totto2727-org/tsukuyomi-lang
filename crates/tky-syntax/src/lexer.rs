@@ -32,6 +32,16 @@ pub enum TokenKind {
     KwCatch,
     KwTrue,
     KwFalse,
+    KwWhere,
+    KwRequires,
+    KwEnsures,
+    KwFlow,
+    KwMultishot,
+    KwHandle,
+    KwForeign,
+    KwAnd,
+    KwOr,
+    KwNot,
 
     // Punctuation & Operators
     LParen,
@@ -255,6 +265,16 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                 "catch" => TokenKind::KwCatch,
                 "true" => TokenKind::KwTrue,
                 "false" => TokenKind::KwFalse,
+                "where" => TokenKind::KwWhere,
+                "requires" => TokenKind::KwRequires,
+                "ensures" => TokenKind::KwEnsures,
+                "flow" => TokenKind::KwFlow,
+                "multishot" => TokenKind::KwMultishot,
+                "handle" => TokenKind::KwHandle,
+                "foreign" => TokenKind::KwForeign,
+                "and" => TokenKind::KwAnd,
+                "or" => TokenKind::KwOr,
+                "not" => TokenKind::KwNot,
                 _ => {
                     if text.starts_with(|c: char| c.is_ascii_uppercase()) {
                         TokenKind::UpperIdent(text.to_string())
