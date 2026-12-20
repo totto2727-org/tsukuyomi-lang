@@ -410,7 +410,20 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
     parent.join(format!(".{file_name}.tmp.{pid}.{seq}"))
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
+pub(crate) fn insert_rgba_canvas(width: u32, height: u32, pixels: Vec<u8>) -> Option<i64> {
+    let dims = CanvasDims::try_new(i64::from(width), i64::from(height))?;
+    if pixels.len() != dims.byte_len()? {
+        return None;
+    }
+    let canvas = RasterCanvas {
+        dims,
+        pixels,
+        cached_png: None,
+    };
+    RASTER_TABLES.insert(canvas).map(HandleId::as_raw)
+}
+
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
     let tmp_path = temp_sibling_path(target);
     let mut file = OpenOptions::new()
         .write(true)

@@ -1,0 +1,933 @@
+-- Ed25519 signed packages, trust store, revocations, and OTA update manifests
+-- matching longbridge/nsh `sign.rs`, `nsh-package`, and `updater.rs`.
+
+pub(all) record KeygenResult {
+  ok : Bool,
+  keyId : String,
+  secretPath : String,
+  publicPath : String,
+  publicKeyB64 : String,
+  message : String
+}
+
+pub(all) record CertifyRequest {
+  rootSecretPath : String,
+  releasePubPath : String,
+  apps : Array String,
+  days : Int,
+  notBeforeUnix : Int,
+  outCertPath : String
+}
+
+pub(all) record CertifyResult {
+  ok : Bool,
+  certPath : String,
+  certJson : String,
+  keyId : String,
+  rootKeyId : String,
+  notBefore : Int,
+  notAfter : Int,
+  message : String
+}
+
+pub(all) record SignPackageRequest {
+  appId : String,
+  appName : String,
+  version : String,
+  build : Int,
+  payload : String,
+  releaseSecretPath : String,
+  certPath : String,
+  signedAtUnix : Int,
+  outPackagePath : String
+}
+
+pub(all) record SignedPackageResult {
+  ok : Bool,
+  packagePath : String,
+  packageJson : String,
+  packageSha256 : String,
+  keyId : String,
+  message : String
+}
+
+pub(all) record RevokeRequest {
+  rootSecretPath : String,
+  previousListPath : String,
+  sequence : Int,
+  issuedAtUnix : Int,
+  keyIds : Array String,
+  packageHashes : Array String,
+  outListPath : String
+}
+
+pub(all) record RevokeResult {
+  ok : Bool,
+  listPath : String,
+  listJson : String,
+  sequence : Int,
+  message : String
+}
+
+pub(all) record TrustStore {
+  roots : Array String,
+  revokedKeys : Set String,
+  revokedPackages : Set String,
+  revocationSequence : Int
+}
+
+pub(all) type TrustStoreResult =
+  | TrustStoreOk TrustStore
+  | TrustStoreErr String
+
+pub(all) record VerifyResult {
+  ok : Bool,
+  appId : String,
+  appName : String,
+  version : String,
+  build : Int,
+  keyId : String,
+  packageSha256 : String,
+  payload : String,
+  message : String
+}
+
+pub(all) record UpdateAsset {
+  platform : String,
+  url : String,
+  sha256 : String,
+  size : Int
+}
+
+pub(all) record UpdateManifestRequest {
+  appId : String,
+  version : String,
+  build : Int,
+  notes : String,
+  pubDate : String,
+  assets : Array UpdateAsset,
+  packageUrl : String,
+  packageSha256 : String,
+  packageSize : Int,
+  signingSecretPath : String,
+  outManifestPath : String,
+  outSigPath : String
+}
+
+pub(all) record UpdateManifestResult {
+  ok : Bool,
+  manifestPath : String,
+  sigPath : String,
+  manifestJson : String,
+  signatureB64 : String,
+  message : String
+}
+
+fn sgCtxCertificate : Unit -> String
+fn sgCtxCertificate () = "nsh-certificate-v1"
+
+fn sgCtxRevocations : Unit -> String
+fn sgCtxRevocations () = "nsh-revocations-v1"
+
+fn sgCtxPackage : Unit -> String
+fn sgCtxPackage () = "nsh-package-v1"
+
+fn sgCtxUpdateManifest : Unit -> String
+fn sgCtxUpdateManifest () = "nsh-updater-manifest"
+
+fn sgPkcs8PrefixHex : Unit -> String
+fn sgPkcs8PrefixHex () = "302e020100300506032b657004220420"
+
+fn sgSpkiPrefixHex : Unit -> String
+fn sgSpkiPrefixHex () = "302a300506032b6570032100"
+
+fn sgFindLastSlash : String -> Int -> Int
+fn sgFindLastSlash s i =
+  if i < 0 then (-1)
+  else if @str.byteAt s i == 47 then i
+  else sgFindLastSlash s (i - 1)
+
+fn sgParentDir : String -> String
+fn sgParentDir p =
+  let idx = sgFindLastSlash p (@str.len p - 1)
+  if idx < 0 then ""
+  else if idx == 0 then "/"
+  else @str.slice p 0 idx
+
+fn sgBaseName : String -> String
+fn sgBaseName p =
+  let idx = sgFindLastSlash p (@str.len p - 1)
+  if idx < 0 then p
+  else @str.slice p (idx + 1) (@str.len p)
+
+fn sgCleanupDir : String -> Unit ! [IoError] with { Proc }
+fn sgCleanupDir dir =
+  let _ = @proc.run "/bin/rm" ["-rf", dir]
+  ()
+
+fn sgMakeTmpDir : String -> String ! [IoError] with { Fs, Proc, Clock }
+fn sgMakeTmpDir tag =
+  let ts = @clock.nowMs ()
+  let dir = "/tmp/tky_sign_" ++ tag ++ "_" ++ @int.toString ts
+  let _ = sgCleanupDir dir
+  let _ = @fs.mkdirAll dir
+  let _ = @proc.run "/bin/chmod" ["0700", dir]
+  dir
+
+fn sgSeedToPkcs8Der : String -> (Bool, String, String)
+fn sgSeedToPkcs8Der seed =
+  if @str.len seed != 32 then (false, "", "Ed25519 secret key seed must be 32 bytes")
+  else (
+    let (ok, prefix, errMsg) = hexDecode (sgPkcs8PrefixHex ())
+    if not ok then (false, "", errMsg)
+    else (true, prefix ++ seed, "")
+  )
+
+fn sgPubToSpkiDer : String -> (Bool, String, String)
+fn sgPubToSpkiDer pubRaw =
+  if @str.len pubRaw != 32 then (false, "", "Ed25519 public key must be 32 bytes")
+  else (
+    let (ok, prefix, errMsg) = hexDecode (sgSpkiPrefixHex ())
+    if not ok then (false, "", errMsg)
+    else (true, prefix ++ pubRaw, "")
+  )
+
+fn sgFramedDigest : String -> String -> String
+fn sgFramedDigest ctx msg =
+  ctx ++ @str.fromByte 0 ++ sha256Bytes msg
+
+fn sgWriteFileWithParent : String -> String -> Unit ! [IoError] with { Fs }
+fn sgWriteFileWithParent path content =
+  let parent = sgParentDir path
+  let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
+  @fs.writeFile path content
+
+fn sgWriteSecret0600 : String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn sgWriteSecret0600 path content =
+  let parent = sgParentDir path
+  let _ = if @str.len parent > 0 then @fs.mkdirAll parent else ()
+  let _ = @fs.writeFile path ""
+  let _ = @proc.run "/bin/chmod" ["0600", path]
+  @fs.writeFile path content
+
+fn sgReadKeyBytes32 : String -> String -> (Bool, String, String) ! [IoError] with { Fs }
+fn sgReadKeyBytes32 path label =
+  if not (@fs.exists path) then (false, "", label ++ " not found: " ++ path)
+  else (
+    let text = @str.trim (@fs.readFile path)
+    let (ok, raw, errMsg) = base64Decode text
+    if not ok then (false, "", label ++ " invalid base64: " ++ errMsg)
+    else if @str.len raw != 32 then (false, "", label ++ " must be 32 bytes")
+    else (true, raw, "")
+  )
+
+fn sgDecodeKeyBytes32 : String -> String -> (Bool, String, String)
+fn sgDecodeKeyBytes32 b64 label =
+  let (ok, raw, errMsg) = base64Decode (@str.trim b64)
+  if not ok then (false, "", label ++ " invalid base64: " ++ errMsg)
+  else if @str.len raw != 32 then (false, "", label ++ " must be 32 bytes")
+  else (true, raw, "")
+
+pub fn publicKeyId : String -> (Bool, String, String)
+pub fn publicKeyId pubB64 =
+  let (ok, raw, errMsg) = sgDecodeKeyBytes32 pubB64 "public key"
+  if not ok then (false, "", errMsg)
+  else (true, sha256ShortHex raw 16, "")
+
+fn sgDerivePubFromSeed : String -> String -> (Bool, String, String) ! [IoError] with { Fs, Proc, Clock }
+fn sgDerivePubFromSeed opensslBin seed =
+  let (okP, derPriv, errP) = sgSeedToPkcs8Der seed
+  if not okP then (false, "", errP)
+  else (
+    let tmp = sgMakeTmpDir "pub"
+    let privPath = tmp ++ "/priv.der"
+    let pubPath = tmp ++ "/pub.der"
+    let _ = @fs.writeFile privPath derPriv
+    let (rc, _out, errStr) = @proc.capture opensslBin [
+      "pkey", "-inform", "DER", "-in", privPath, "-pubout", "-outform", "DER", "-out", pubPath
+    ]
+    let res =
+      if rc != 0 then (false, "", "openssl pkey failed: " ++ @str.trim errStr)
+      else (
+        let pubDer = @fs.readFile pubPath
+        if @str.len pubDer != 44 then (false, "", "unexpected Ed25519 SPKI DER length")
+        else (true, @str.slice pubDer 12 44, "")
+      )
+    let _ = sgCleanupDir tmp
+    res
+  )
+
+fn sgSignRaw : String -> String -> String -> (Bool, String, String) ! [IoError] with { Fs, Env, Proc, Clock }
+fn sgSignRaw seed ctx msg =
+  let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+  if not okO then (false, "", errO)
+  else (
+    let (okP, derPriv, errP) = sgSeedToPkcs8Der seed
+    if not okP then (false, "", errP)
+    else (
+      let tmp = sgMakeTmpDir "sign"
+      let privPath = tmp ++ "/priv.der"
+      let msgPath = tmp ++ "/msg.bin"
+      let sigPath = tmp ++ "/sig.bin"
+      let _ = @fs.writeFile privPath derPriv
+      let _ = @fs.writeFile msgPath (sgFramedDigest ctx msg)
+      let (rc, _out, errStr) = @proc.capture opensslBin [
+        "pkeyutl", "-sign", "-inkey", privPath, "-keyform", "DER", "-rawin", "-in", msgPath, "-out", sigPath
+      ]
+      let res =
+        if rc != 0 then (false, "", "openssl sign failed: " ++ @str.trim errStr)
+        else (
+          let sigRaw = @fs.readFile sigPath
+          if @str.len sigRaw != 64 then (false, "", "unexpected Ed25519 signature length")
+          else (true, base64Encode sigRaw, "")
+        )
+      let _ = sgCleanupDir tmp
+      res
+    )
+  )
+
+fn sgVerifyRaw : String -> String -> String -> String -> (Bool, String) ! [IoError] with { Fs, Env, Proc, Clock }
+fn sgVerifyRaw pubRaw ctx msg sigB64 =
+  let (okS, sigRaw, _errS) = base64Decode (@str.trim sigB64)
+  if not okS || @str.len sigRaw != 64 then (false, "invalid Ed25519 signature encoding")
+  else (
+    let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+    if not okO then (false, errO)
+    else (
+      let (okP, derPub, errP) = sgPubToSpkiDer pubRaw
+      if not okP then (false, errP)
+      else (
+        let tmp = sgMakeTmpDir "verify"
+        let pubPath = tmp ++ "/pub.der"
+        let msgPath = tmp ++ "/msg.bin"
+        let sigPath = tmp ++ "/sig.bin"
+        let _ = @fs.writeFile pubPath derPub
+        let _ = @fs.writeFile msgPath (sgFramedDigest ctx msg)
+        let _ = @fs.writeFile sigPath sigRaw
+        let (rc, _out, _errStr) = @proc.capture opensslBin [
+          "pkeyutl", "-verify", "-pubin", "-inkey", pubPath, "-keyform", "DER", "-rawin", "-in", msgPath, "-sigfile", sigPath
+        ]
+        let _ = sgCleanupDir tmp
+        if rc == 0 then (true, "") else (false, "Ed25519 signature verification failed")
+      )
+    )
+  )
+
+fn sgStripKeySuffix : String -> String
+fn sgStripKeySuffix name =
+  if @str.endsWith name ".secret" then @str.slice name 0 (@str.len name - 7)
+  else if @str.endsWith name ".pub" then @str.slice name 0 (@str.len name - 4)
+  else name
+
+pub fn keygen : String -> KeygenResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn keygen rawName =
+  let base = sgStripKeySuffix (@str.trim rawName)
+  let leaf = sgBaseName base
+  if @str.len base == 0 || @str.len leaf == 0 then
+    KeygenResult { ok = false, keyId = "", secretPath = "", publicPath = "", publicKeyB64 = "", message = "give the key a name, as in keys/root" }
+  else (
+    let secretPath = base ++ ".secret"
+    let publicPath = base ++ ".pub"
+    if @fs.exists secretPath then
+      KeygenResult { ok = false, keyId = "", secretPath = secretPath, publicPath = publicPath, publicKeyB64 = "", message = secretPath ++ " exists; keys are never overwritten" }
+    else if @fs.exists publicPath then
+      KeygenResult { ok = false, keyId = "", secretPath = secretPath, publicPath = publicPath, publicKeyB64 = "", message = publicPath ++ " exists; keys are never overwritten" }
+    else (
+      let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+      if not okO then
+        KeygenResult { ok = false, keyId = "", secretPath = secretPath, publicPath = publicPath, publicKeyB64 = "", message = errO }
+      else (
+        let tmp = sgMakeTmpDir "keygen"
+        let privDerPath = tmp ++ "/priv.der"
+        let pubDerPath = tmp ++ "/pub.der"
+        let (rc1, _o1, e1) = @proc.capture opensslBin ["genpkey", "-algorithm", "ED25519", "-outform", "DER", "-out", privDerPath]
+        if rc1 != 0 then (
+          let _ = sgCleanupDir tmp
+          KeygenResult { ok = false, keyId = "", secretPath = secretPath, publicPath = publicPath, publicKeyB64 = "", message = "openssl genpkey failed: " ++ @str.trim e1 }
+        ) else (
+          let (rc2, _o2, e2) = @proc.capture opensslBin ["pkey", "-inform", "DER", "-in", privDerPath, "-pubout", "-outform", "DER", "-out", pubDerPath]
+          if rc2 != 0 then (
+            let _ = sgCleanupDir tmp
+            KeygenResult { ok = false, keyId = "", secretPath = secretPath, publicPath = publicPath, publicKeyB64 = "", message = "openssl pkey failed: " ++ @str.trim e2 }
+          ) else (
+            let privDer = @fs.readFile privDerPath
+            let pubDer = @fs.readFile pubDerPath
+            let _ = sgCleanupDir tmp
+            if @str.len privDer != 48 || @str.len pubDer != 44 then
+              KeygenResult { ok = false, keyId = "", secretPath = secretPath, publicPath = publicPath, publicKeyB64 = "", message = "unexpected Ed25519 DER key length" }
+            else (
+              let seed = @str.slice privDer 16 48
+              let pubRaw = @str.slice pubDer 12 44
+              let secB64 = base64Encode seed
+              let pubB64 = base64Encode pubRaw
+              let keyId = sha256ShortHex pubRaw 16
+              let _ = sgWriteSecret0600 secretPath (secB64 ++ "\n")
+              let _ = sgWriteFileWithParent publicPath (pubB64 ++ "\n")
+              KeygenResult {
+                ok = true,
+                keyId = keyId,
+                secretPath = secretPath,
+                publicPath = publicPath,
+                publicKeyB64 = pubB64,
+                message = ""
+              }
+            )
+          )
+        )
+      )
+    )
+  )
+
+pub fn appIdMatches : String -> String -> Bool
+pub fn appIdMatches pattern appId =
+  let p = @str.trim pattern
+  if p == "*" then true
+  else if @str.endsWith p ".*" then (
+    let prefixWithDot = @str.slice p 0 (@str.len p - 1)
+    @str.startsWith appId prefixWithDot
+  ) else
+    appId == p
+
+fn sgAnyAppMatches : Array String -> Int -> Int -> String -> Bool
+fn sgAnyAppMatches patterns i n appId =
+  if i >= n then false
+  else if appIdMatches (@array.get patterns i) appId then true
+  else sgAnyAppMatches patterns (i + 1) n appId
+
+fn sgStrArrToJson : Array String -> @json.Json
+fn sgStrArrToJson arr =
+  let jArr = @array.map (\s -> @json.JStr s) arr
+  @json.JArr (@array.toList jArr)
+
+fn sgJsonToStrArrLoop : List @json.Json -> Int -> Int -> MutableArray String -> (Bool, Array String)
+fn sgJsonToStrArrLoop xs i n acc =
+  if i >= n then (true, @mutableArray.toArray acc)
+  else (
+    match @list.get xs i with
+      | @json.JStr s ->
+        let _ = @mutableArray.push acc s
+        sgJsonToStrArrLoop xs (i + 1) n acc
+      | _ -> (false, @array.empty ())
+  )
+
+fn sgSignEnvelope : String -> String -> String -> String -> (Bool, String, String) ! [IoError] with { Fs, Env, Proc, Clock }
+fn sgSignEnvelope seed ctx bodyJson signerId =
+  let (ok, sigB64, errMsg) = sgSignRaw seed ctx bodyJson
+  if not ok then (false, "", errMsg)
+  else (
+    let env = @json.JObj [
+      ("body", @json.JStr (base64Encode bodyJson)),
+      ("signer", @json.JStr signerId),
+      ("signature", @json.JStr sigB64)
+    ]
+    (true, @json.stringify env, "")
+  )
+
+record SgOpenedEnvelope {
+  ok : Bool,
+  bodyJson : String,
+  signerId : String,
+  signatureB64 : String,
+  message : String
+}
+
+fn sgParseEnvelope : String -> SgOpenedEnvelope
+fn sgParseEnvelope jsonStr =
+  match @json.parse jsonStr with
+    | @json.JErr errMsg ->
+      SgOpenedEnvelope { ok = false, bodyJson = "", signerId = "", signatureB64 = "", message = "invalid signed envelope JSON: " ++ errMsg }
+    | @json.JOk root ->
+      let bodyB64 = @json.objGetStr root "body" ""
+      let signer = toLowerAscii (@json.objGetStr root "signer" "")
+      let sigB64 = @json.objGetStr root "signature" ""
+      if @str.len bodyB64 == 0 || @str.len signer == 0 || @str.len sigB64 == 0 then
+        SgOpenedEnvelope { ok = false, bodyJson = "", signerId = "", signatureB64 = "", message = "signed envelope missing body/signer/signature" }
+      else (
+        let (okB, bodyRaw, errB) = base64Decode bodyB64
+        if not okB then
+          SgOpenedEnvelope { ok = false, bodyJson = "", signerId = "", signatureB64 = "", message = "invalid signed body base64: " ++ errB }
+        else
+          SgOpenedEnvelope { ok = true, bodyJson = bodyRaw, signerId = signer, signatureB64 = sigB64, message = "" }
+      )
+
+fn sgFindMatchingRoot : Array String -> Int -> Int -> String -> (Bool, String)
+fn sgFindMatchingRoot roots i n signerId =
+  if i >= n then (false, "")
+  else (
+    let pubB64 = @array.get roots i
+    let (ok, kid, _err) = publicKeyId pubB64
+    if ok && kid == signerId then (true, pubB64)
+    else sgFindMatchingRoot roots (i + 1) n signerId
+  )
+
+fn sgVerifyEnvelopeWithRoots : String -> String -> Array String -> (Bool, String, String, String) ! [IoError] with { Fs, Env, Proc, Clock }
+fn sgVerifyEnvelopeWithRoots jsonStr ctx roots =
+  let env = sgParseEnvelope jsonStr
+  if not env.ok then (false, "", "", env.message)
+  else (
+    let (found, rootPubB64) = sgFindMatchingRoot roots 0 (@array.len roots) env.signerId
+    if not found then (false, "", "", "unknown signer key id: " ++ env.signerId)
+    else (
+      let (okD, rootPubRaw, errD) = sgDecodeKeyBytes32 rootPubB64 "root public key"
+      if not okD then (false, "", "", errD)
+      else (
+        let (okV, errV) = sgVerifyRaw rootPubRaw ctx env.bodyJson env.signatureB64
+        if not okV then (false, "", "", errV)
+        else (true, env.bodyJson, env.signerId, "")
+      )
+    )
+  )
+
+pub fn certify : CertifyRequest -> CertifyResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn certify req =
+  if @array.len req.apps == 0 then
+    CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = "name the app ids the key may sign for (apps must not be empty)" }
+  else if req.days <= 0 || req.days > 36500000 then
+    CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = "days must be between 1 and 36500000" }
+  else (
+    let (okR, rootSeed, errR) = sgReadKeyBytes32 req.rootSecretPath "root secret key"
+    if not okR then
+      CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = errR }
+    else (
+      let (okK, relPubRaw, errK) = sgReadKeyBytes32 req.releasePubPath "release public key"
+      if not okK then
+        CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = errK }
+      else (
+        let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+        if not okO then
+          CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = errO }
+        else (
+          let (okRP, rootPubRaw, errRP) = sgDerivePubFromSeed opensslBin rootSeed
+          if not okRP then
+            CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = errRP }
+          else (
+            let rootId = sha256ShortHex rootPubRaw 16
+            let relId = sha256ShortHex relPubRaw 16
+            let notBefore = req.notBeforeUnix
+            let notAfter = notBefore + req.days * 86400
+            let body = @json.JObj [
+              ("format", @json.JInt 1),
+              ("key", @json.JStr (base64Encode relPubRaw)),
+              ("notBefore", @json.JInt notBefore),
+              ("notAfter", @json.JInt notAfter),
+              ("apps", sgStrArrToJson req.apps)
+            ]
+            let (okEnv, certJson, errEnv) = sgSignEnvelope rootSeed (sgCtxCertificate ()) (@json.stringify body) rootId
+            if not okEnv then
+              CertifyResult { ok = false, certPath = req.outCertPath, certJson = "", keyId = "", rootKeyId = "", notBefore = 0, notAfter = 0, message = errEnv }
+            else (
+              let _ = if @str.len req.outCertPath > 0 then sgWriteFileWithParent req.outCertPath (certJson ++ "\n") else ()
+              CertifyResult {
+                ok = true,
+                certPath = req.outCertPath,
+                certJson = certJson,
+                keyId = relId,
+                rootKeyId = rootId,
+                notBefore = notBefore,
+                notAfter = notAfter,
+                message = ""
+              }
+            )
+          )
+        )
+      )
+    )
+  )
+
+record SgCertBody {
+  ok : Bool,
+  keyB64 : String,
+  keyRaw : String,
+  keyId : String,
+  notBefore : Int,
+  notAfter : Int,
+  apps : Array String,
+  message : String
+}
+
+fn sgParseCertBody : String -> SgCertBody
+fn sgParseCertBody bodyJson =
+  match @json.parse bodyJson with
+    | @json.JErr errMsg ->
+      SgCertBody { ok = false, keyB64 = "", keyRaw = "", keyId = "", notBefore = 0, notAfter = 0, apps = @array.empty (), message = "invalid certificate body: " ++ errMsg }
+    | @json.JOk root ->
+      let fmt = @json.objGetInt root "format" 0
+      let keyB64 = @json.objGetStr root "key" ""
+      let nb = @json.objGetInt root "notBefore" (-1)
+      let na = @json.objGetInt root "notAfter" (-1)
+      let (okApps, apps) = sgJsonToStrArrLoop (@json.objGetArr root "apps") 0 (@list.len (@json.objGetArr root "apps")) (@mutableArray.new ())
+      if fmt != 1 then
+        SgCertBody { ok = false, keyB64 = "", keyRaw = "", keyId = "", notBefore = 0, notAfter = 0, apps = @array.empty (), message = "unsupported certificate format" }
+      else if not okApps || nb < 0 || na < nb then
+        SgCertBody { ok = false, keyB64 = "", keyRaw = "", keyId = "", notBefore = 0, notAfter = 0, apps = @array.empty (), message = "invalid certificate validity or apps" }
+      else (
+        let (okK, keyRaw, errK) = sgDecodeKeyBytes32 keyB64 "certificate key"
+        if not okK then
+          SgCertBody { ok = false, keyB64 = "", keyRaw = "", keyId = "", notBefore = 0, notAfter = 0, apps = @array.empty (), message = errK }
+        else
+          SgCertBody {
+            ok = true,
+            keyB64 = keyB64,
+            keyRaw = keyRaw,
+            keyId = sha256ShortHex keyRaw 16,
+            notBefore = nb,
+            notAfter = na,
+            apps = apps,
+            message = ""
+          }
+      )
+
+pub fn signPackage : SignPackageRequest -> SignedPackageResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn signPackage req =
+  let (okR, relSeed, errR) = sgReadKeyBytes32 req.releaseSecretPath "release secret key"
+  if not okR then
+    SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = errR }
+  else if not (@fs.exists req.certPath) then
+    SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = "certificate not found: " ++ req.certPath }
+  else (
+    let certStr = @fs.readFile req.certPath
+    let certEnv = sgParseEnvelope certStr
+    if not certEnv.ok then
+      SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = certEnv.message }
+    else (
+      let certBody = sgParseCertBody certEnv.bodyJson
+      if not certBody.ok then
+        SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = certBody.message }
+      else (
+        let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+        if not okO then
+          SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = errO }
+        else (
+          let (okP, relPubRaw, errP) = sgDerivePubFromSeed opensslBin relSeed
+          if not okP then
+            SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = errP }
+          else (
+            let relKeyId = sha256ShortHex relPubRaw 16
+            if relKeyId != certBody.keyId then
+              SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = "release key does not match certificate key" }
+            else if not (sgAnyAppMatches certBody.apps 0 (@array.len certBody.apps) req.appId) then
+              SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = "certificate does not cover appId '" ++ req.appId ++ "'" }
+            else if req.signedAtUnix < certBody.notBefore || req.signedAtUnix > certBody.notAfter then
+              SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = "certificate is not valid at signedAt timestamp" }
+            else (
+              let payloadSha = sha256Hex req.payload
+              let headerObj = @json.JObj [
+                ("format", @json.JInt 1),
+                ("appId", @json.JStr req.appId),
+                ("appName", @json.JStr req.appName),
+                ("version", @json.JStr req.version),
+                ("build", @json.JInt req.build),
+                ("signedAt", @json.JInt req.signedAtUnix),
+                ("payloadSha256", @json.JStr payloadSha)
+              ]
+              let headerJson = @json.stringify headerObj
+              let (okSig, sigB64, errSig) = sgSignRaw relSeed (sgCtxPackage ()) headerJson
+              if not okSig then
+                SignedPackageResult { ok = false, packagePath = req.outPackagePath, packageJson = "", packageSha256 = "", keyId = "", message = errSig }
+              else (
+                let certParsed =
+                  match @json.parse certStr with
+                    | @json.JOk cv -> cv
+                    | @json.JErr _ -> @json.JNull
+                let pkgObj = @json.JObj [
+                  ("format", @json.JInt 1),
+                  ("certificate", certParsed),
+                  ("header", @json.JStr (base64Encode headerJson)),
+                  ("keyId", @json.JStr relKeyId),
+                  ("signature", @json.JStr sigB64),
+                  ("payload", @json.JStr (base64Encode req.payload))
+                ]
+                let pkgJson = @json.stringify pkgObj
+                let pkgSha = sha256Hex pkgJson
+                let _ = if @str.len req.outPackagePath > 0 then sgWriteFileWithParent req.outPackagePath (pkgJson ++ "\n") else ()
+                SignedPackageResult {
+                  ok = true,
+                  packagePath = req.outPackagePath,
+                  packageJson = pkgJson,
+                  packageSha256 = pkgSha,
+                  keyId = relKeyId,
+                  message = ""
+                }
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+fn sgAddNormalizedIds : Array String -> Int -> Int -> Int -> String -> Set String -> (Bool, Set String, String)
+fn sgAddNormalizedIds ids i n expectedHexLen label acc =
+  if i >= n then (true, acc, "")
+  else (
+    let norm = toLowerAscii (@str.trim (@array.get ids i))
+    if not (isHexStringOfLen norm expectedHexLen) then
+      (false, acc, label ++ " '" ++ @array.get ids i ++ "' must be exactly " ++ @int.toString expectedHexLen ++ " hex characters")
+    else
+      sgAddNormalizedIds ids (i + 1) n expectedHexLen label (@set.add acc norm)
+  )
+
+fn sgMergeStrSetFromJson : List @json.Json -> Int -> Int -> Set String -> Set String
+fn sgMergeStrSetFromJson xs i n acc =
+  if i >= n then acc
+  else (
+    let nextAcc =
+      match @list.get xs i with
+        | @json.JStr s -> @set.add acc (toLowerAscii s)
+        | _ -> acc
+    sgMergeStrSetFromJson xs (i + 1) n nextAcc
+  )
+
+pub fn revoke : RevokeRequest -> RevokeResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn revoke req =
+  let (okR, rootSeed, errR) = sgReadKeyBytes32 req.rootSecretPath "root secret key"
+  if not okR then
+    RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errR }
+  else (
+    let emptySet : Set String = @set.empty ()
+    let (prevSeq, prevKeys, prevPkgs, prevOk, prevErr) =
+      if @str.len req.previousListPath > 0 && @fs.exists req.previousListPath then (
+        let prevEnv = sgParseEnvelope (@fs.readFile req.previousListPath)
+        if not prevEnv.ok then (0, emptySet, emptySet, false, prevEnv.message)
+        else (
+          match @json.parse prevEnv.bodyJson with
+            | @json.JErr eMsg -> (0, emptySet, emptySet, false, "invalid previous revocation list: " ++ eMsg)
+            | @json.JOk pRoot ->
+              let ps = @json.objGetInt pRoot "sequence" 0
+              let pk = sgMergeStrSetFromJson (@json.objGetArr pRoot "keys") 0 (@list.len (@json.objGetArr pRoot "keys")) emptySet
+              let pp = sgMergeStrSetFromJson (@json.objGetArr pRoot "packages") 0 (@list.len (@json.objGetArr pRoot "packages")) emptySet
+              (ps, pk, pp, true, "")
+        )
+      ) else
+        (0, emptySet, emptySet, true, "")
+    if not prevOk then
+      RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = prevErr }
+    else (
+      let nextSeq = if req.sequence > 0 then req.sequence else prevSeq + 1
+      if nextSeq <= prevSeq then
+        RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = "revocation sequence must exceed previous sequence " ++ @int.toString prevSeq }
+      else (
+        let (okKeys, allKeys, errKeys) = sgAddNormalizedIds req.keyIds 0 (@array.len req.keyIds) 16 "revoked key id" prevKeys
+        if not okKeys then
+          RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errKeys }
+        else (
+          let (okPkgs, allPkgs, errPkgs) = sgAddNormalizedIds req.packageHashes 0 (@array.len req.packageHashes) 64 "revoked package sha256" prevPkgs
+          if not okPkgs then
+            RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errPkgs }
+          else (
+            let (okO, opensslBin, errO) = findEd25519OpenSsl ()
+            if not okO then
+              RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errO }
+            else (
+              let (okRP, rootPubRaw, errRP) = sgDerivePubFromSeed opensslBin rootSeed
+              if not okRP then
+                RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errRP }
+              else (
+                let rootId = sha256ShortHex rootPubRaw 16
+                let body = @json.JObj [
+                  ("format", @json.JInt 1),
+                  ("sequence", @json.JInt nextSeq),
+                  ("issuedAt", @json.JInt req.issuedAtUnix),
+                  ("keys", sgStrArrToJson (@set.toArray allKeys)),
+                  ("packages", sgStrArrToJson (@set.toArray allPkgs))
+                ]
+                let (okEnv, listJson, errEnv) = sgSignEnvelope rootSeed (sgCtxRevocations ()) (@json.stringify body) rootId
+                if not okEnv then
+                  RevokeResult { ok = false, listPath = req.outListPath, listJson = "", sequence = 0, message = errEnv }
+                else (
+                  let _ = if @str.len req.outListPath > 0 then sgWriteFileWithParent req.outListPath (listJson ++ "\n") else ()
+                  RevokeResult { ok = true, listPath = req.outListPath, listJson = listJson, sequence = nextSeq, message = "" }
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+pub fn newTrustStore : Array String -> TrustStore
+pub fn newTrustStore roots =
+  let emptyKeys : Set String = @set.empty ()
+  let emptyPkgs : Set String = @set.empty ()
+  TrustStore {
+    roots = roots,
+    revokedKeys = emptyKeys,
+    revokedPackages = emptyPkgs,
+    revocationSequence = 0
+  }
+
+pub fn applyRevocationList : TrustStore -> String -> TrustStoreResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn applyRevocationList store listJson =
+  let (okV, bodyJson, _signer, errV) = sgVerifyEnvelopeWithRoots listJson (sgCtxRevocations ()) store.roots
+  if not okV then TrustStoreErr ("revocation list rejected: " ++ errV)
+  else (
+    match @json.parse bodyJson with
+      | @json.JErr eMsg -> TrustStoreErr ("invalid revocation list body: " ++ eMsg)
+      | @json.JOk root ->
+        let fmt = @json.objGetInt root "format" 0
+        let seq = @json.objGetInt root "sequence" 0
+        if fmt != 1 then
+          TrustStoreErr "unsupported revocation list format"
+        else if seq <= store.revocationSequence then
+          TrustStoreErr ("revocation list sequence " ++ @int.toString seq ++ " is not newer than " ++ @int.toString store.revocationSequence)
+        else (
+          let nextKeys = sgMergeStrSetFromJson (@json.objGetArr root "keys") 0 (@list.len (@json.objGetArr root "keys")) store.revokedKeys
+          let nextPkgs = sgMergeStrSetFromJson (@json.objGetArr root "packages") 0 (@list.len (@json.objGetArr root "packages")) store.revokedPackages
+          TrustStoreOk (TrustStore {
+            roots = store.roots,
+            revokedKeys = nextKeys,
+            revokedPackages = nextPkgs,
+            revocationSequence = seq
+          })
+        )
+  )
+
+fn sgVerifyFail : String -> VerifyResult
+fn sgVerifyFail msg =
+  VerifyResult {
+    ok = false, appId = "", appName = "", version = "", build = 0,
+    keyId = "", packageSha256 = "", payload = "", message = msg
+  }
+
+pub fn verifySignedPackage : TrustStore -> String -> String -> Int -> VerifyResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn verifySignedPackage store rawPkgJson expectedAppId nowUnix =
+  let trimmed = @str.trim rawPkgJson
+  let pkgSha = sha256Hex trimmed
+  if @set.has store.revokedPackages pkgSha then
+    sgVerifyFail ("package is revoked: " ++ pkgSha)
+  else (
+    match @json.parse trimmed with
+      | @json.JErr eMsg -> sgVerifyFail ("invalid package JSON: " ++ eMsg)
+      | @json.JOk pkgRoot ->
+        let fmt = @json.objGetInt pkgRoot "format" 0
+        if fmt != 1 then sgVerifyFail "unsupported package format"
+        else (
+          let certJsonStr = @json.stringify (@json.objGet pkgRoot "certificate")
+          let (okCert, certBodyJson, _rootSigner, errCert) = sgVerifyEnvelopeWithRoots certJsonStr (sgCtxCertificate ()) store.roots
+          if not okCert then sgVerifyFail ("certificate rejected: " ++ errCert)
+          else (
+            let cert = sgParseCertBody certBodyJson
+            if not cert.ok then sgVerifyFail cert.message
+            else if @set.has store.revokedKeys cert.keyId then
+              sgVerifyFail ("release key is revoked: " ++ cert.keyId)
+            else if nowUnix < cert.notBefore || nowUnix > cert.notAfter then
+              sgVerifyFail "certificate has expired or is not yet valid"
+            else (
+              let claimedKeyId = toLowerAscii (@json.objGetStr pkgRoot "keyId" "")
+              if claimedKeyId != cert.keyId then
+                sgVerifyFail "package keyId does not match certified key"
+              else (
+                let headerB64 = @json.objGetStr pkgRoot "header" ""
+                let sigB64 = @json.objGetStr pkgRoot "signature" ""
+                let payloadB64 = @json.objGetStr pkgRoot "payload" ""
+                let (okH, headerJson, errH) = base64Decode headerB64
+                let (okPl, payloadRaw, errPl) = base64Decode payloadB64
+                if not okH then sgVerifyFail ("invalid package header base64: " ++ errH)
+                else if not okPl then sgVerifyFail ("invalid package payload base64: " ++ errPl)
+                else (
+                  let (okSig, errSig) = sgVerifyRaw cert.keyRaw (sgCtxPackage ()) headerJson sigB64
+                  if not okSig then sgVerifyFail ("package signature rejected: " ++ errSig)
+                  else (
+                    match @json.parse headerJson with
+                      | @json.JErr eMsg -> sgVerifyFail ("invalid package header JSON: " ++ eMsg)
+                      | @json.JOk hdr ->
+                        let appId = @json.objGetStr hdr "appId" ""
+                        let appName = @json.objGetStr hdr "appName" ""
+                        let version = @json.objGetStr hdr "version" ""
+                        let build = @json.objGetInt hdr "build" 0
+                        let signedAt = @json.objGetInt hdr "signedAt" (-1)
+                        let expectedPayloadSha = toLowerAscii (@json.objGetStr hdr "payloadSha256" "")
+                        if signedAt < cert.notBefore || signedAt > cert.notAfter then
+                          sgVerifyFail "package signedAt is outside certificate validity window"
+                        else if @str.len expectedAppId > 0 && appId != expectedAppId then
+                          sgVerifyFail ("package appId '" ++ appId ++ "' does not match expected '" ++ expectedAppId ++ "'")
+                        else if not (sgAnyAppMatches cert.apps 0 (@array.len cert.apps) appId) then
+                          sgVerifyFail ("certificate does not allow appId '" ++ appId ++ "'")
+                        else if sha256Hex payloadRaw != expectedPayloadSha then
+                          sgVerifyFail "package payload SHA-256 mismatch (tampered payload)"
+                        else
+                          VerifyResult {
+                            ok = true,
+                            appId = appId,
+                            appName = appName,
+                            version = version,
+                            build = build,
+                            keyId = cert.keyId,
+                            packageSha256 = pkgSha,
+                            payload = payloadRaw,
+                            message = ""
+                          }
+                  )
+                )
+              )
+            )
+          )
+        )
+  )
+
+fn sgAssetsToJsonObj : Array UpdateAsset -> Int -> Int -> MutableArray (String, @json.Json) -> @json.Json
+fn sgAssetsToJsonObj assets i n acc =
+  if i >= n then @json.JObj (@mutableArray.toList acc)
+  else (
+    let a = @array.get assets i
+    let _ = @mutableArray.push acc (a.platform, @json.JObj [
+      ("url", @json.JStr a.url),
+      ("sha256", @json.JStr (toLowerAscii a.sha256)),
+      ("size", @json.JInt a.size)
+    ])
+    sgAssetsToJsonObj assets (i + 1) n acc
+  )
+
+pub fn generateUpdateManifest : UpdateManifestRequest -> UpdateManifestResult ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn generateUpdateManifest req =
+  if @str.len (@str.trim req.appId) == 0 || @str.len (@str.trim req.version) == 0 then
+    UpdateManifestResult { ok = false, manifestPath = "", sigPath = "", manifestJson = "", signatureB64 = "", message = "update manifest requires appId and version" }
+  else (
+    let fields : MutableArray (String, @json.Json) = @mutableArray.new ()
+    let _ = @mutableArray.push fields ("id", @json.JStr req.appId)
+    let _ = @mutableArray.push fields ("version", @json.JStr req.version)
+    let _ = @mutableArray.push fields ("build", @json.JInt req.build)
+    let _ = if @str.len req.notes > 0 then @mutableArray.push fields ("notes", @json.JStr req.notes) else ()
+    let _ = if @str.len req.pubDate > 0 then @mutableArray.push fields ("pubDate", @json.JStr req.pubDate) else ()
+    let _ = @mutableArray.push fields ("assets", sgAssetsToJsonObj req.assets 0 (@array.len req.assets) (@mutableArray.new ()))
+    let _ =
+      if @str.len req.packageUrl > 0 then
+        @mutableArray.push fields ("package", @json.JObj [
+          ("url", @json.JStr req.packageUrl),
+          ("sha256", @json.JStr (toLowerAscii req.packageSha256)),
+          ("size", @json.JInt req.packageSize)
+        ])
+      else ()
+    let manifestJson = @json.stringify (@json.JObj (@mutableArray.toList fields))
+    let _ = if @str.len req.outManifestPath > 0 then sgWriteFileWithParent req.outManifestPath (manifestJson ++ "\n") else ()
+    if @str.len req.signingSecretPath == 0 then
+      UpdateManifestResult { ok = true, manifestPath = req.outManifestPath, sigPath = "", manifestJson = manifestJson, signatureB64 = "", message = "" }
+    else (
+      let (okR, seed, errR) = sgReadKeyBytes32 req.signingSecretPath "update manifest secret key"
+      if not okR then
+        UpdateManifestResult { ok = false, manifestPath = req.outManifestPath, sigPath = "", manifestJson = manifestJson, signatureB64 = "", message = errR }
+      else (
+        let (okS, sigB64, errS) = sgSignRaw seed (sgCtxUpdateManifest ()) manifestJson
+        if not okS then
+          UpdateManifestResult { ok = false, manifestPath = req.outManifestPath, sigPath = "", manifestJson = manifestJson, signatureB64 = "", message = errS }
+        else (
+          let _ = if @str.len req.outSigPath > 0 then sgWriteFileWithParent req.outSigPath (sigB64 ++ "\n") else ()
+          UpdateManifestResult {
+            ok = true,
+            manifestPath = req.outManifestPath,
+            sigPath = req.outSigPath,
+            manifestJson = manifestJson,
+            signatureB64 = sigB64,
+            message = ""
+          }
+        )
+      )
+    )
+  )
+
+pub fn verifyUpdateManifest : String -> String -> String -> (Bool, String) ! [IoError] with { Fs, Env, Proc, Clock }
+pub fn verifyUpdateManifest manifestBytes sigB64 pubKeyB64 =
+  let (okK, pubRaw, errK) = sgDecodeKeyBytes32 pubKeyB64 "update manifest public key"
+  if not okK then (false, errK)
+  else sgVerifyRaw pubRaw (sgCtxUpdateManifest ()) manifestBytes sigB64
