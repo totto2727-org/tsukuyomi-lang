@@ -10,7 +10,12 @@ pub fn moduleStem modName =
 
 pub fn compileWorkspaceWithMeta : String -> @typ.CheckMode -> @mir.LowerMode -> (@typ.CheckedWorkspace, @mir.MirProgram, @mir.MirOptMeta) ! [IoError] with { Fs, Env }
 pub fn compileWorkspaceWithMeta dir checkMode lowerMode =
-  let graph = @pkg.discoverWorkspace dir
+  let dmode =
+    match lowerMode with
+      | @mir.ModeTest -> @pkg.DiscoverTest
+      | @mir.ModeMain -> @pkg.DiscoverBuild
+      | _ -> @pkg.DiscoverWorkspace
+  let graph = @pkg.discoverWorkspaceWithMode dir dmode
   let checked = @typ.checkWorkspaceWithMode graph checkMode
   let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lowerMode
   (checked, mirProg, optMeta)
@@ -865,8 +870,7 @@ pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit asynci
 fn runWasmReleaseOpt : String -> Unit ! [IoError] with { Fs, Env, Proc }
 fn runWasmReleaseOpt wasmPath =
   (
-    let _ = @wasm_release.optimizeWasmInPlace wasmPath
-    ()
+    @wasm_release.optimizeWasmFastInPlace wasmPath
   )
     |> catch
       | @wasm_release.WasmOptMissingError { message, searched = _ } ->
@@ -913,9 +917,9 @@ fn readBytesAsBuffer path =
   let _ = @mutableBuffer.pushStr buf raw
   buf
 
-fn makeBuildStats : @cache.CachePlan -> Bool -> Bool -> Int -> @cache.BuildStats ! [IoError] with { Fs }
-fn makeBuildStats plan codegenSkipped linkSkipped elapsedMs =
-  let (cFiles, cBytes) = @cache.measureCacheDir plan.cacheDir
+fn makeBuildStats : @cache.CachePlan -> Bool -> Bool -> Int -> Bool -> @cache.BuildStats ! [IoError] with { Fs }
+fn makeBuildStats plan codegenSkipped linkSkipped elapsedMs wantMeasure =
+  let (cFiles, cBytes) = if wantMeasure then @cache.measureCacheDir plan.cacheDir else (0, 0)
   let safeElapsed = if elapsedMs < 0 then 0 else elapsedMs
   @cache.BuildStats {
     packagesTotal = plan.packagesTotal,
@@ -1089,13 +1093,16 @@ fn emitGoReverseIfRequested checked buildDir modName =
 -- ---- Native C11 & Cranelift Builders ----
 
 fn buildNativeWithGraph :
-  @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool -> Bool ->
-  (String, List String) ! [IoError] with { Fs, Env, Proc }
-fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enableAppKit enableAndroid =
+  @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool ->
+  (String, List String, @cache.BuildTimings) ! [IoError] with { Fs, Env, Proc, Clock }
+fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enableAppKit enableAndroid release =
+  let tFe0 = @clock.nowMs ()
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  let tFe1 = @clock.nowMs ()
   let hasMain = hasMainFn checked.packages 0 (@list.len checked.packages)
   let lmode = if hasMain then (if emitHeader then @mir.ModeMainAndExports else @mir.ModeMain) else @mir.ModeLibrary
   let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lmode
+  let tMir1 = @clock.nowMs ()
   let cCode = @cgen.generateCWithMeta mirProg optMeta
   let cDir = buildDir ++ "/c"
   let _ = @fs.mkdirAll cDir
@@ -1103,6 +1110,7 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
   let stem = moduleStem mirProg.moduleName
   let cPath = cDir ++ "/" ++ stem ++ ".c"
   let _ = @fs.writeFile cPath cCode
+  let tCg1 = @clock.nowMs ()
   let incDir = findRtIncDir dir
   let rtLib = findRtLibPath dir
   let repoRoot = findBridgesRoot dir incDir
@@ -1148,96 +1156,121 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
   let _ = if emitGo then emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
   let goOutFiles = if emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
   let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem
-  if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
-    let mainObj = cDir ++ "/" ++ stem ++ ".o"
-    let objArgs = @mutableArray.new ()
-    let _ = appendStrings [
-      "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
-      "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-      "-I" ++ incDir
-    ] 0 9 objArgs
-    let _ = if usesIbex then @mutableArray.push objArgs ("-I" ++ ibexInc) else ()
-    let _ = appendStrings ["-c", cPath, "-o", mainObj] 0 4 objArgs
-    let orc = @proc.run "/usr/bin/clang" (@mutableArray.toList objArgs)
-    if orc != 0 then
-      raise (IoError { message = "clang failed compiling C11 object for Swift link (exit " ++ @int.toString orc ++ ")" })
-    else
-      let cObjVec = @mutableArray.new ()
-      let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
-      let _ =
-        if usesGo then
-          let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
-          let _ = @mutableArray.push cObjVec goArchive
-          appendStrings goFlags 0 (@list.len goFlags) cObjVec
-        else ()
-      let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
-      let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
-      let outVec = @mutableArray.fromList (if emitHeader then [binPath, hdrPath, staticLib] else [binPath])
-      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-      (binPath, @mutableArray.toList outVec)
-  else if usesKotlin then
-    let extraObjs = @mutableArray.new ()
-    let _ =
-      if usesSwift then
-        let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
-        appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
-      else ()
-    let _ =
-      if usesGo then
-        let _ = appendStrings goObjs 0 (@list.len goObjs) extraObjs
-        let _ = @mutableArray.push extraObjs goArchive
-        appendStrings goFlags 0 (@list.len goFlags) extraObjs
-      else ()
-    let (dylibPath, jarPath, _) =
-      buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false enableAndroid
-    let outVec = @mutableArray.fromList (if @str.len mirProg.entryFn > 0 then [binPath, dylibPath, jarPath] else [dylibPath, jarPath])
-    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-    (binPath, @mutableArray.toList outVec)
-  else
-    let _ =
-      if @str.len mirProg.entryFn > 0 then
-        let clangArgs = @mutableArray.new ()
-        let _ = appendStrings [
-          "-std=c11", "-O3", "-mno-outline", "-Wall", "-Wextra", "-Wno-unused-parameter",
-          "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-          "-I" ++ incDir
-        ] 0 10 clangArgs
-        let _ = if usesIbex then @mutableArray.push clangArgs ("-I" ++ ibexInc) else ()
-        let _ = @mutableArray.push clangArgs cPath
-        let _ = appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
+  let (resBin, resOuts) =
+    if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
+      let mainObj = cDir ++ "/" ++ stem ++ ".o"
+      let objArgs = @mutableArray.new ()
+      let _ = appendStrings [
+        "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
+        "-I" ++ incDir
+      ] 0 9 objArgs
+      let _ = if usesIbex then @mutableArray.push objArgs ("-I" ++ ibexInc) else ()
+      let _ = appendStrings ["-c", cPath, "-o", mainObj] 0 4 objArgs
+      let orc = @proc.run "/usr/bin/clang" (@mutableArray.toList objArgs)
+      if orc != 0 then
+        raise (IoError { message = "clang failed compiling C11 object for Swift link (exit " ++ @int.toString orc ++ ")" })
+      else
+        let cObjVec = @mutableArray.new ()
+        let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
         let _ =
           if usesGo then
-            let _ = appendStrings goObjs 0 (@list.len goObjs) clangArgs
-            @mutableArray.push clangArgs goArchive
+            let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
+            let _ = @mutableArray.push cObjVec goArchive
+            appendStrings goFlags 0 (@list.len goFlags) cObjVec
           else ()
-        let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
-        let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
-        let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
-        let _ = if usesGo then appendStrings goFlags 0 (@list.len goFlags) clangArgs else ()
-        let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
-        let _ = appendStrings ["-o", binPath] 0 2 clangArgs
-        let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
-        if rc != 0 then
-          raise (IoError { message = "clang failed with exit code " ++ @int.toString rc })
+        let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
+        let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
+        let outVec = @mutableArray.fromList (if emitHeader then [binPath, hdrPath, staticLib] else [binPath])
+        let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+        (binPath, @mutableArray.toList outVec)
+    else if usesKotlin then
+      let extraObjs = @mutableArray.new ()
+      let _ =
+        if usesSwift then
+          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
+          appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
         else ()
-      else ()
-    let baseOuts =
-      if @str.len mirProg.entryFn > 0 then
-        if emitHeader then [binPath, hdrPath, staticLib] else [binPath]
-      else
-        if emitHeader then [cPath, hdrPath, staticLib] else [cPath]
-    let outVec = @mutableArray.fromList baseOuts
-    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-    (binPath, @mutableArray.toList outVec)
+      let _ =
+        if usesGo then
+          let _ = appendStrings goObjs 0 (@list.len goObjs) extraObjs
+          let _ = @mutableArray.push extraObjs goArchive
+          appendStrings goFlags 0 (@list.len goFlags) extraObjs
+        else ()
+      let (dylibPath, jarPath, _) =
+        buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false enableAndroid
+      let outVec = @mutableArray.fromList (if @str.len mirProg.entryFn > 0 then [binPath, dylibPath, jarPath] else [dylibPath, jarPath])
+      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+      (binPath, @mutableArray.toList outVec)
+    else
+      let _ =
+        if @str.len mirProg.entryFn > 0 then
+          let clangArgs = @mutableArray.new ()
+          let _ = @mutableArray.push clangArgs "-std=c11"
+          let _ =
+            if release then
+              let _ = @mutableArray.push clangArgs "-O3"
+              @mutableArray.push clangArgs "-mno-outline"
+            else
+              @mutableArray.push clangArgs "-O0"
+          let _ = appendStrings [
+            "-Wall", "-Wextra", "-Wno-unused-parameter",
+            "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
+            "-I" ++ incDir
+          ] 0 7 clangArgs
+          let _ = if usesIbex then @mutableArray.push clangArgs ("-I" ++ ibexInc) else ()
+          let _ = @mutableArray.push clangArgs cPath
+          let _ = appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
+          let _ =
+            if usesGo then
+              let _ = appendStrings goObjs 0 (@list.len goObjs) clangArgs
+              @mutableArray.push clangArgs goArchive
+            else ()
+          let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+          let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+          let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
+          let _ = if usesGo then appendStrings goFlags 0 (@list.len goFlags) clangArgs else ()
+          let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
+          let _ = appendStrings ["-o", binPath] 0 2 clangArgs
+          let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
+          if rc != 0 then
+            raise (IoError { message = "clang failed with exit code " ++ @int.toString rc })
+          else ()
+        else ()
+      let baseOuts =
+        if @str.len mirProg.entryFn > 0 then
+          if emitHeader then [binPath, hdrPath, staticLib] else [binPath]
+        else
+          if emitHeader then [cPath, hdrPath, staticLib] else [cPath]
+      let outVec = @mutableArray.fromList baseOuts
+      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+      (binPath, @mutableArray.toList outVec)
+  let tLink1 = @clock.nowMs ()
+  let pt = @cache.BuildTimings {
+    discoverCacheMs = 0,
+    frontendMs = tFe1 - tFe0,
+    mirOptMs = tMir1 - tFe1,
+    codegenEmitMs = tCg1 - tMir1,
+    wasmOptMs = 0,
+    linkMs = tLink1 - tCg1,
+    totalMs = 0,
+    packagesTotal = @list.len graph.packages,
+    packagesCached = 0,
+    packagesCompiled = @list.len graph.packages
+  }
+  (resBin, resOuts, pt)
 
 fn buildCraneliftWithGraph :
   @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool ->
-  (@clgen.CraneliftBuildOutput, List String) ! [IoError] with { Fs, Env, Proc }
+  (@clgen.CraneliftBuildOutput, List String, @cache.BuildTimings) ! [IoError] with { Fs, Env, Proc, Clock }
 fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit enableAndroid =
+  let tFe0 = @clock.nowMs ()
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  let tFe1 = @clock.nowMs ()
   let hasMain = hasMainFn checked.packages 0 (@list.len checked.packages)
   let lmode = if hasMain then @mir.ModeMain else @mir.ModeLibrary
   let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lmode
+  let tMir1 = @clock.nowMs ()
   let _ = emitUiPlansIfAny checked buildDir
   let incDir = findRtIncDir dir
   let rtLib = findRtLibPath dir
@@ -1254,94 +1287,634 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit
   let goOutFiles = if emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
   let useCompatCopy = @str.len outBinOverride == 0
   let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
-  if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
-    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
-    let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
-    let cDir = buildDir ++ "/c"
-    let _ = @fs.mkdirAll cDir
-    let cObjVec = @mutableArray.new ()
-    let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
-    let _ =
-      if usesGo then
-        let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
-        let _ = @mutableArray.push cObjVec goArchive
-        appendStrings goFlags 0 (@list.len goFlags) cObjVec
-      else ()
-    let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
-    let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
-    let _ = if useCompatCopy then copyFileChecked binPath compatPath else ()
-    let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
-    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec)
-  else if usesKotlin then
-    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
-    let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
-    let extraObjs = @mutableArray.new ()
-    let _ =
-      if usesSwift then
-        let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
-        appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
-      else ()
-    let _ =
-      if usesGo then
-        let _ = appendStrings goObjs 0 (@list.len goObjs) extraObjs
-        let _ = @mutableArray.push extraObjs goArchive
-        appendStrings goFlags 0 (@list.len goFlags) extraObjs
-      else ()
-    let (dylibPath, jarPath, _) =
-      buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true enableAndroid
-    let _ = if useCompatCopy && @str.len mirProg.entryFn > 0 then copyFileChecked binPath compatPath else ()
-    let baseOuts =
-      if useCompatCopy && @str.len mirProg.entryFn > 0 then [objPath, binPath, compatPath, dylibPath, jarPath]
-      else [objPath, binPath, dylibPath, jarPath]
-    let outVec = @mutableArray.fromList baseOuts
-    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-    (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec)
-  else if usesGo && @str.len mirProg.entryFn > 0 then
-    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
-    let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
-    let cDir = buildDir ++ "/c"
-    let _ = @fs.mkdirAll cDir
-    let cObjVec = @mutableArray.new ()
-    let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
-    let clangArgs = @mutableArray.new ()
-    let _ = @mutableArray.push clangArgs objPath
-    let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
-    let _ = appendStrings goObjs 0 (@list.len goObjs) clangArgs
-    let _ = @mutableArray.push clangArgs goArchive
-    let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
-    let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
-    let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
-    let _ = appendStrings goFlags 0 (@list.len goFlags) clangArgs
-    let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
-    let _ = appendStrings ["-o", binPath] 0 2 clangArgs
-    let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
-    if rc != 0 then
-      raise (IoError { message = "clang failed linking cranelift object with Go archive (exit " ++ @int.toString rc ++ ")" })
-    else
+  let tCg0 = @clock.nowMs ()
+  let (resOut, resOuts, cgMs, linkMs) =
+    if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
+      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let tLink0 = @clock.nowMs ()
+      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+      let cDir = buildDir ++ "/c"
+      let _ = @fs.mkdirAll cDir
+      let cObjVec = @mutableArray.new ()
+      let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+      let _ =
+        if usesGo then
+          let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
+          let _ = @mutableArray.push cObjVec goArchive
+          appendStrings goFlags 0 (@list.len goFlags) cObjVec
+        else ()
+      let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
+      let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
       let _ = if useCompatCopy then copyFileChecked binPath compatPath else ()
       let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
       let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-      (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec)
+      let tLink1 = @clock.nowMs ()
+      (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
+    else if usesKotlin then
+      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let tLink0 = @clock.nowMs ()
+      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+      let extraObjs = @mutableArray.new ()
+      let _ =
+        if usesSwift then
+          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
+          appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
+        else ()
+      let _ =
+        if usesGo then
+          let _ = appendStrings goObjs 0 (@list.len goObjs) extraObjs
+          let _ = @mutableArray.push extraObjs goArchive
+          appendStrings goFlags 0 (@list.len goFlags) extraObjs
+        else ()
+      let (dylibPath, jarPath, _) =
+        buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true enableAndroid
+      let _ = if useCompatCopy && @str.len mirProg.entryFn > 0 then copyFileChecked binPath compatPath else ()
+      let baseOuts =
+        if useCompatCopy && @str.len mirProg.entryFn > 0 then [objPath, binPath, compatPath, dylibPath, jarPath]
+        else [objPath, binPath, dylibPath, jarPath]
+      let outVec = @mutableArray.fromList baseOuts
+      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+      let tLink1 = @clock.nowMs ()
+      (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
+    else if usesGo && @str.len mirProg.entryFn > 0 then
+      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let tLink0 = @clock.nowMs ()
+      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+      let cDir = buildDir ++ "/c"
+      let _ = @fs.mkdirAll cDir
+      let cObjVec = @mutableArray.new ()
+      let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+      let clangArgs = @mutableArray.new ()
+      let _ = @mutableArray.push clangArgs objPath
+      let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
+      let _ = appendStrings goObjs 0 (@list.len goObjs) clangArgs
+      let _ = @mutableArray.push clangArgs goArchive
+      let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+      let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+      let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
+      let _ = appendStrings goFlags 0 (@list.len goFlags) clangArgs
+      let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
+      let _ = appendStrings ["-o", binPath] 0 2 clangArgs
+      let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList clangArgs)
+      if rc != 0 then
+        raise (IoError { message = "clang failed linking cranelift object with Go archive (exit " ++ @int.toString rc ++ ")" })
+      else
+        let _ = if useCompatCopy then copyFileChecked binPath compatPath else ()
+        let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
+        let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+        let tLink1 = @clock.nowMs ()
+        (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
+    else
+      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let tLink0 = @clock.nowMs ()
+      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+      let _ =
+        if @str.len mirProg.entryFn > 0 then
+          let clangArgs = @mutableArray.new ()
+          let _ = @mutableArray.push clangArgs objPath
+          let _ =
+            if @list.len mirProg.cSources > 0 then
+              let _ = @mutableArray.push clangArgs ("-I" ++ incDir)
+              appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
+            else ()
+          let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+          let _ = if usesIbex && @str.len ibexLib > 0 then @mutableArray.push clangArgs ibexLib else ()
+          let _ = @mutableArray.push clangArgs rtLib
+          let _ = @mutableArray.push clangArgs "-lpthread"
+          let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
+          let _ = @mutableArray.push clangArgs "-o"
+          let _ = @mutableArray.push clangArgs binPath
+          let (lrc, _, lerr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList clangArgs)
+          if lrc != 0 then
+            raise (IoError { message = "clang link failed for cranelift object (exit " ++ @int.toString lrc ++ "): " ++ @str.trim lerr })
+          else if useCompatCopy then
+            copyFileChecked binPath compatPath
+          else ()
+        else ()
+      let out = @clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }
+      let baseOuts =
+        if @str.len mirProg.entryFn > 0 then
+          if useCompatCopy then [out.objectPath, out.binaryPath, compatPath]
+          else [out.objectPath, out.binaryPath]
+        else [out.objectPath]
+      let outVec = @mutableArray.fromList baseOuts
+      let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
+      let tLink1 = @clock.nowMs ()
+      (out, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
+  let pt = @cache.BuildTimings {
+    discoverCacheMs = 0,
+    frontendMs = tFe1 - tFe0,
+    mirOptMs = tMir1 - tFe1,
+    codegenEmitMs = cgMs,
+    wasmOptMs = 0,
+    linkMs = linkMs,
+    totalMs = 0,
+    packagesTotal = @list.len graph.packages,
+    packagesCached = 0,
+    packagesCompiled = @list.len graph.packages
+  }
+  (resOut, resOuts, pt)
+
+-- ---- Incremental Per-Package Cache Helpers (Native & Wasm) ----
+
+record MissedNativeUnit {
+  pkgPath : String,
+  unitTag : String,
+  pkgCacheBase : String,
+  safePath : String,
+  objFile : String,
+  fns : List @mir.MirFn,
+  closures : List @mir.MirClosureFn,
+  foreignDecls : List @mir.MirForeignDecl,
+  entrySym : String
+}
+
+fn hasMainPkgInfo : List @pkg.PackageInfo -> Int -> Int -> Bool
+fn hasMainPkgInfo pkgs i n =
+  if i >= n then false
+  else if (@list.get pkgs i).isMain then true
+  else hasMainPkgInfo pkgs (i + 1) n
+
+fn hasStdNativeDeps : List @pkg.PackageInfo -> Int -> Int -> Bool
+fn hasStdNativeDeps pkgs i n =
+  if i >= n then false
   else
-    let out = @clgen.buildCraneliftWithIbexAndMeta mirProg optMeta dir outBinOverride incDir rtLib ibexLib
-    let baseOuts =
-      if @str.len mirProg.entryFn > 0 then
-        if useCompatCopy then [out.objectPath, out.binaryPath, compatPath]
-        else [out.objectPath, out.binaryPath]
-      else [out.objectPath]
-    let outVec = @mutableArray.fromList baseOuts
-    let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
-    (out, @mutableArray.toList outVec)
+    let p = @list.get pkgs i
+    if p.isStd && (@list.len p.cSources > 0 || @list.len p.nativeLibs > 0) then true
+    else hasStdNativeDeps pkgs (i + 1) n
 
--- ---- 3-Target Wasm Builder (`wasm-core`, `wasm-jspi`, `wasm-cm`) ----
+fn indexCacheEntries : List @cache.PkgCacheEntry -> Int -> Int -> MutableMap String @cache.PkgCacheEntry -> Unit
+fn indexCacheEntries entries i n out =
+  if i >= n then ()
+  else
+    let e = @list.get entries i
+    let _ = @mutableMap.set out e.pkgPath e
+    indexCacheEntries entries (i + 1) n out
 
-fn buildWasmTarget :
-  GlobalOpts -> @pkg.WorkspaceGraph -> String -> @pkg.ResolvedArtifactOpts -> Bool -> String ->
-  (String, String, List String) ! [IoError] with { Io, Fs, Env, Proc }
-fn buildWasmTarget g graph buildDir artOpts forceEmitJs outOverride =
-  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
-  let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMainAndExports
+fn dummyCacheEntry : Unit -> @cache.PkgCacheEntry
+fn dummyCacheEntry () =
+  @cache.PkgCacheEntry { pkgPath = "", pkgHash = "", cacheFile = "", hit = false }
+
+fn resolveStdCacheDir : String -> String -> String -> String with { Fs, Env }
+fn resolveStdCacheDir dir buildDir baseCompilerId =
+  let envDir = @env.getOr "TKY_STD_CACHE_DIR" ""
+  if @str.len envDir > 0 then envDir
+  else
+    let stdDir = @pkg.findStdDir dir
+    if @str.len stdDir > 0 && @str.endsWith stdDir "/std" then
+      let parent = @str.slice stdDir 0 (@str.len stdDir - 4)
+      let parentBuild = parent ++ "/_build"
+      if @fs.exists parentBuild && @fs.isDir parentBuild then
+        parentBuild ++ "/std_cache/" ++ baseCompilerId
+      else
+        buildDir ++ "/cache/std/" ++ baseCompilerId
+    else
+      buildDir ++ "/cache/std/" ++ baseCompilerId
+
+fn mapCodesToValTys : List Int -> Int -> Int -> MutableArray @mir.MirValTy -> List @mir.MirValTy
+fn mapCodesToValTys cs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@mir.mirCodeToValTy (@list.get cs i))
+    mapCodesToValTys cs (i + 1) n out
+
+fn mapValTysToCodes : List @mir.MirValTy -> Int -> Int -> MutableArray Int -> List Int
+fn mapValTysToCodes ts i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@mir.mirValTyToCode (@list.get ts i))
+    mapValTysToCodes ts (i + 1) n out
+
+fn seedFastSigsFromCache : List @typ.PkgFastSigSummary -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit
+fn seedFastSigsFromCache sigs i n out =
+  if i >= n then ()
+  else
+    let s = @list.get sigs i
+    let _ = @mutableMap.set out s.symbol (@mir.MirFnFastMeta {
+      symbol = s.symbol,
+      paramTys = mapCodesToValTys s.paramTyCodes 0 (@list.len s.paramTyCodes) (@mutableArray.new ()),
+      retTy = @mir.mirCodeToValTy s.retTyCode,
+      localTys = [],
+      invariantObjParams = [],
+      borrowedParam = []
+    })
+    seedFastSigsFromCache sigs (i + 1) n out
+
+fn seedAritiesFromCache : List (String, Int) -> Int -> Int -> MutableMap String Int -> Unit
+fn seedAritiesFromCache ars i n out =
+  if i >= n then ()
+  else
+    let (sym, ar) = @list.get ars i
+    let _ = @mutableMap.set out sym ar
+    seedAritiesFromCache ars (i + 1) n out
+
+fn collectUnitArities : List @mir.MirFn -> Int -> Int -> MutableMap String Int -> MutableArray (String, Int) -> Unit
+fn collectUnitArities fns i n allOut pkgOut =
+  if i >= n then ()
+  else
+    let f = @list.get fns i
+    let _ = @mutableMap.set allOut f.symbol f.paramCount
+    let _ = @mutableArray.push pkgOut (f.symbol, f.paramCount)
+    collectUnitArities fns (i + 1) n allOut pkgOut
+
+fn buildFastSigSummaries : List @mir.MirFnFastMeta -> Int -> Int -> MutableArray @typ.PkgFastSigSummary -> List @typ.PkgFastSigSummary
+fn buildFastSigSummaries fms i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fm = @list.get fms i
+    let _ = @mutableArray.push out (@typ.PkgFastSigSummary {
+      symbol = fm.symbol,
+      paramTyCodes = mapValTysToCodes fm.paramTys 0 (@list.len fm.paramTys) (@mutableArray.new ()),
+      retTyCode = @mir.mirValTyToCode fm.retTy
+    })
+    buildFastSigSummaries fms (i + 1) n out
+
+fn registerUnitFastMetasLocal : List @mir.MirFnFastMeta -> Int -> Int -> MutableMap String @mir.MirFnFastMeta -> Unit
+fn registerUnitFastMetasLocal fms i n out =
+  if i >= n then ()
+  else
+    let fm = @list.get fms i
+    let _ = @mutableMap.set out fm.symbol fm
+    registerUnitFastMetasLocal fms (i + 1) n out
+
+fn collectGraphMainDirectImports : List @pkg.PackageInfo -> Int -> Int -> MutableMap String Int -> Unit
+fn collectGraphMainDirectImports pkgs i n out =
+  if i >= n then ()
+  else
+    let p = @list.get pkgs i
+    let _ =
+      if p.isMain then
+        collectImpPaths p.imports 0 (@list.len p.imports) out
+      else ()
+    collectGraphMainDirectImports pkgs (i + 1) n out
+
+fn collectImpPaths : List @pkg.ImportSpec -> Int -> Int -> MutableMap String Int -> Unit
+fn collectImpPaths imps i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableMap.set out (@list.get imps i).path 1
+    collectImpPaths imps (i + 1) n out
+
+fn populateNativeIfacePaths :
+  List @pkg.PackageInfo -> Int -> Int ->
+  MutableMap String @cache.PkgCacheEntry -> String -> String ->
+  MutableMap String String -> MutableMap String String -> MutableMap String String -> Unit with { Fs }
+fn populateNativeIfacePaths pkgs i n entryByPath buildDir stdCacheDir ifaceMap objMap baseMap =
+  if i >= n then ()
+  else
+    let p = @list.get pkgs i
+    let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+    let unitTag = e.pkgHash ++ "_p" ++ @int.toString p.pkgId
+    let pkgCacheBase = if p.isStd then stdCacheDir else buildDir ++ "/cache"
+    let safePath = @pkg.sanitizeIdent p.path
+    let ifaceFile = pkgCacheBase ++ "/ifaces/" ++ safePath ++ "_" ++ unitTag ++ ".iface"
+    let objFile = pkgCacheBase ++ "/objs/" ++ safePath ++ "_" ++ unitTag ++ ".o"
+    let _ = @mutableMap.set baseMap p.path pkgCacheBase
+    let _ = @mutableMap.set objMap p.path objFile
+    let _ = if @fs.exists objFile then @mutableMap.set ifaceMap p.path ifaceFile else ()
+    populateNativeIfacePaths pkgs (i + 1) n entryByPath buildDir stdCacheDir ifaceMap objMap baseMap
+
+fn populateWasmIfacePaths :
+  List @pkg.PackageInfo -> Int -> Int ->
+  MutableMap String @cache.PkgCacheEntry -> String -> String ->
+  Bool -> MutableMap String Int ->
+  MutableMap String String -> MutableMap String String -> MutableMap String String -> Unit with { Fs }
+fn populateWasmIfacePaths pkgs i n entryByPath buildDir stdCacheDir wsHasMain mainDirectImports ifaceMap mirMap baseMap =
+  if i >= n then ()
+  else
+    let p = @list.get pkgs i
+    let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+    let unitTag = e.pkgHash ++ "_p" ++ @int.toString p.pkgId
+    let mTag = if wsHasMain then "1" else "0"
+    let eTag = if @mutableMap.has mainDirectImports p.path then "1" else "0"
+    let pkgCacheBase = if p.isStd then stdCacheDir else buildDir ++ "/cache"
+    let safePath = @pkg.sanitizeIdent p.path
+    let ifaceFile = pkgCacheBase ++ "/ifaces/" ++ safePath ++ "_" ++ unitTag ++ ".iface"
+    let mirFile = pkgCacheBase ++ "/mirs/" ++ safePath ++ "_" ++ unitTag ++ "_m" ++ mTag ++ "_e" ++ eTag ++ ".mir"
+    let _ = @mutableMap.set baseMap p.path pkgCacheBase
+    let _ = @mutableMap.set mirMap p.path mirFile
+    let _ = if @fs.exists mirFile then @mutableMap.set ifaceMap p.path ifaceFile else ()
+    populateWasmIfacePaths pkgs (i + 1) n entryByPath buildDir stdCacheDir wsHasMain mainDirectImports ifaceMap mirMap baseMap
+
+fn lowerNativeUnitsLoop :
+  @typ.CheckedWorkspace -> @typ.IncrementalCheckResult ->
+  List @typ.CheckedPkg -> Int -> Int ->
+  Bool -> MutableMap String Int ->
+  MutableMap String @cache.PkgCacheEntry -> MutableMap String String -> MutableMap String String -> MutableMap String String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableArray String -> MutableArray MissedNativeUnit -> MutableArray String -> MutableArray String ->
+  String -> (Bool, String) ! [IoError] with { Fs }
+fn lowerNativeUnitsLoop ws checkRes pkgs i n wsHasMain mainDirectImports entryByPath baseMap objMap ifaceMap accumFastFns allArities linkObjs missedUnits cSrcs nLibs mainObj =
+  if i >= n then (true, mainObj)
+  else
+    let p = @list.get pkgs i
+    let objFile = @mutableMap.getOr objMap p.path ""
+    let isCached = @mutableMap.getOr checkRes.pkgCached p.path false
+    if @list.len p.foreignFnNames > 0 then (false, "")
+    else if isCached && @fs.exists objFile then
+      let fSigs = @mutableMap.getOr checkRes.cachedFastSigs p.path []
+      let ars = @mutableMap.getOr checkRes.cachedArities p.path []
+      let _ = seedFastSigsFromCache fSigs 0 (@list.len fSigs) accumFastFns
+      let _ = seedAritiesFromCache ars 0 (@list.len ars) allArities
+      let _ = @mutableArray.push linkObjs objFile
+      let nextMainObj = if p.isMain then objFile else mainObj
+      lowerNativeUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap objMap ifaceMap accumFastFns allArities linkObjs missedUnits cSrcs nLibs nextMainObj
+    else
+      let unit = @mir.lowerSinglePackage ws p wsHasMain mainDirectImports accumFastFns
+      if unit.usesSpecialForeign || @list.len unit.foreignDecls > 0 then (false, "")
+      else
+        let _ = appendStrings unit.cSources 0 (@list.len unit.cSources) cSrcs
+        let _ = appendStrings unit.nativeLibs 0 (@list.len unit.nativeLibs) nLibs
+        let pkgArities = @mutableArray.new ()
+        let _ = collectUnitArities unit.functions 0 (@list.len unit.functions) allArities pkgArities
+        let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+        let unitTag = e.pkgHash ++ "_p" ++ @int.toString p.pkgId
+        let pkgCacheBase = @mutableMap.getOr baseMap p.path ""
+        let safePath = @pkg.sanitizeIdent p.path
+        let ifaceDir = pkgCacheBase ++ "/ifaces"
+        let ifaceFile = ifaceDir ++ "/" ++ safePath ++ "_" ++ unitTag ++ ".iface"
+        let _ =
+          if @typ.isPkgInterfaceCacheable p then
+            let _ = @fs.mkdirAll ifaceDir
+            let inErr = @mutableMap.getOr checkRes.pkgInErrTag p.path 0
+            let inCap = @mutableMap.getOr checkRes.pkgInCapSlot p.path 0
+            let outErr = @mutableMap.getOr checkRes.pkgOutErrTag p.path 0
+            let outCap = @mutableMap.getOr checkRes.pkgOutCapSlot p.path 0
+            let summaries = buildFastSigSummaries unit.fastMetas 0 (@list.len unit.fastMetas) (@mutableArray.new ())
+            let raw = @typ.serializePkgIface p inErr inCap outErr outCap summaries (@mutableArray.toList pkgArities)
+            @fs.writeFile ifaceFile raw
+          else ()
+        let fnsVec = @mutableArray.fromList unit.functions
+        let (entrySym, nextMainObj) =
+          if unit.hasMain then
+            let entryFn = @mir.synthesizeMainEntryFn unit.mainSymbol unit.mainParamCount
+            let _ = @mutableArray.push fnsVec entryFn
+            (entryFn.symbol, objFile)
+          else
+            ("", mainObj)
+        let _ = @mutableArray.push missedUnits (MissedNativeUnit {
+          pkgPath = p.path,
+          unitTag = unitTag,
+          pkgCacheBase = pkgCacheBase,
+          safePath = safePath,
+          objFile = objFile,
+          fns = @mutableArray.toList fnsVec,
+          closures = unit.closures,
+          foreignDecls = unit.foreignDecls,
+          entrySym = entrySym
+        })
+        let _ = @mutableArray.push linkObjs objFile
+        lowerNativeUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap objMap ifaceMap accumFastFns allArities linkObjs missedUnits cSrcs nLibs nextMainObj
+
+fn writeCraneliftUnitJsons :
+  String -> List MissedNativeUnit -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableArray (String, String) -> Unit ! [IoError] with { Fs }
+fn writeCraneliftUnitJsons moduleName units i n accumFastFns pairsOut =
+  if i >= n then ()
+  else
+    let u = @list.get units i
+    let objDir = u.pkgCacheBase ++ "/objs"
+    let _ = @fs.mkdirAll objDir
+    let jsonPath = objDir ++ "/" ++ u.safePath ++ "_" ++ u.unitTag ++ ".mir.json"
+    let json = @mir.serializeMirUnitWireJson moduleName u.fns u.closures u.foreignDecls u.entrySym accumFastFns
+    let _ = @fs.writeFile jsonPath json
+    let _ = @mutableArray.push pairsOut (jsonPath, u.objFile)
+    writeCraneliftUnitJsons moduleName units (i + 1) n accumFastFns pairsOut
+
+fn writeCUnitSources :
+  List MissedNativeUnit -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableArray (String, String) -> Unit ! [IoError] with { Fs }
+fn writeCUnitSources units i n accumFastFns allArities pairsOut =
+  if i >= n then ()
+  else
+    let u = @list.get units i
+    let objDir = u.pkgCacheBase ++ "/objs"
+    let _ = @fs.mkdirAll objDir
+    let cPath = objDir ++ "/" ++ u.safePath ++ "_" ++ u.unitTag ++ ".c"
+    let cCode = @cgen.generatePkgUnitC u.fns u.closures u.foreignDecls u.entrySym accumFastFns allArities
+    let _ = @fs.writeFile cPath cCode
+    let _ = @mutableArray.push pairsOut (cPath, u.objFile)
+    writeCUnitSources units (i + 1) n accumFastFns allArities pairsOut
+
+fn compileCUnitPairs : List (String, String) -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc }
+fn compileCUnitPairs pairs incDir listDir release =
+  let n = @list.len pairs
+  if n == 0 then ()
+  else if n == 1 then
+    let (cPath, objPath) = @list.get pairs 0
+    let args = @mutableArray.new ()
+    let _ = @mutableArray.push args "-std=c11"
+    let _ =
+      if release then
+        let _ = @mutableArray.push args "-O3"
+        @mutableArray.push args "-mno-outline"
+      else
+        @mutableArray.push args "-O0"
+    let _ = appendStrings [
+      "-Wall", "-Wextra", "-Wno-unused-parameter",
+      "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
+      "-I" ++ incDir, "-c", cPath, "-o", objPath
+    ] 0 11 args
+    let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList args)
+    if rc != 0 then
+      raise (IoError { message = "clang failed compiling unit " ++ cPath ++ " (exit " ++ @int.toString rc ++ ")" })
+    else ()
+  else
+    let _ = @fs.mkdirAll listDir
+    let listFile = listDir ++ "/c_units.nul"
+    let buf = @mutableBuffer.new ()
+    let _ = writeNulPairs pairs 0 n buf
+    let _ = @fs.writeBuffer listFile buf
+    let shellCmd =
+      if release then
+        "exec /usr/bin/xargs -0 -P 8 -n 2 /bin/sh -c 'exec /usr/bin/clang -std=c11 -O3 -mno-outline -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$0\" -c \"$1\" -o \"$2\"' \"$2\" < \"$1\""
+      else
+        "exec /usr/bin/xargs -0 -P 8 -n 2 /bin/sh -c 'exec /usr/bin/clang -std=c11 -O0 -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$0\" -c \"$1\" -o \"$2\"' \"$2\" < \"$1\""
+    let rc = @proc.run "/bin/sh" ["-c", shellCmd, "_", listFile, incDir]
+    if rc != 0 then
+      raise (IoError { message = "parallel clang unit compilation failed (exit " ++ @int.toString rc ++ ")" })
+    else ()
+
+fn writeNulPairs : List (String, String) -> Int -> Int -> MutableBuffer -> Unit
+fn writeNulPairs pairs i n buf =
+  if i >= n then ()
+  else
+    let (a, b) = @list.get pairs i
+    let _ = @mutableBuffer.pushStr buf a
+    let _ = @mutableBuffer.pushByte buf 0
+    let _ = @mutableBuffer.pushStr buf b
+    let _ = @mutableBuffer.pushByte buf 0
+    writeNulPairs pairs (i + 1) n buf
+
+fn tryBuildNativeIncremental :
+  @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String -> String -> String ->
+  Bool -> MutableMap String String ->
+  (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Fs, Env, Proc, Clock }
+fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride baseCompilerId release fileContents =
+  if not (hasMainPkgInfo graph.packages 0 (@list.len graph.packages)) || hasStdNativeDeps graph.packages 0 (@list.len graph.packages) then
+    (false, "", "", [], @cache.emptyBuildTimings ())
+  else
+    let n = @list.len graph.packages
+    let entryByPath = @mutableMap.new ()
+    let _ = indexCacheEntries plan.entries 0 (@list.len plan.entries) entryByPath
+    let stdCacheDir = resolveStdCacheDir dir buildDir baseCompilerId
+    let ifaceMap = @mutableMap.new ()
+    let objMap = @mutableMap.new ()
+    let baseMap = @mutableMap.new ()
+    let _ = populateNativeIfacePaths graph.packages 0 n entryByPath buildDir stdCacheDir ifaceMap objMap baseMap
+    let tFe0 = @clock.nowMs ()
+    let checkRes = @typ.checkWorkspaceIncremental graph @typ.ModeNormal fileContents ifaceMap false
+    let tFe1 = @clock.nowMs ()
+    let checked = checkRes.ws
+    let wsHasMain = true
+    let mainDirectImports = @mutableMap.new ()
+    let _ = collectGraphMainDirectImports graph.packages 0 n mainDirectImports
+    let accumFastFns = @mutableMap.new ()
+    let allArities = @mutableMap.new ()
+    let linkObjs = @mutableArray.new ()
+    let missedUnits = @mutableArray.new ()
+    let cSrcs = @mutableArray.new ()
+    let nLibs = @mutableArray.new ()
+    let (ok, mainObj) =
+      lowerNativeUnitsLoop checked checkRes checked.packages 0 (@list.len checked.packages) wsHasMain mainDirectImports entryByPath baseMap objMap ifaceMap accumFastFns allArities linkObjs missedUnits cSrcs nLibs ""
+    let tMir1 = @clock.nowMs ()
+    if not ok || @str.len mainObj == 0 then
+      (false, "", "", [], @cache.emptyBuildTimings ())
+    else
+      let _ = emitUiPlansIfAny checked buildDir
+      let incDir = findRtIncDir dir
+      let rtLib = findRtLibPath dir
+      let stem = moduleStem checked.moduleName
+      let isCranelift = effBackend == "cranelift"
+      let useCompatCopy = isCranelift && @str.len outBinOverride == 0
+      let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem
+      let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
+      let missedList = @mutableArray.toList missedUnits
+      let (cgMs, linkMs) =
+        if isCranelift then
+          let tCg0 = @clock.nowMs ()
+          let clPairs = @mutableArray.new ()
+          let _ = writeCraneliftUnitJsons checked.moduleName missedList 0 (@list.len missedList) accumFastFns clPairs
+          let _ = @clgen.emitCraneliftObjectsMulti (@mutableArray.toList clPairs) dir
+          let tCg1 = @clock.nowMs ()
+          let cObjVec = @mutableArray.new ()
+          let cDir = buildDir ++ "/c"
+          let _ = if @mutableArray.len cSrcs > 0 then @fs.mkdirAll cDir else ()
+          let _ = compileCSources (@mutableArray.toList cSrcs) 0 (@mutableArray.len cSrcs) incDir cDir cObjVec
+          let clangArgs = @mutableArray.new ()
+          let _ = appendStrings (@mutableArray.toList linkObjs) 0 (@mutableArray.len linkObjs) clangArgs
+          let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
+          let _ = appendStrings (@mutableArray.toList nLibs) 0 (@mutableArray.len nLibs) clangArgs
+          let _ = appendStrings [rtLib, "-lpthread", "-o", binPath] 0 4 clangArgs
+          let (lrc, _, lerr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList clangArgs)
+          if lrc != 0 then
+            raise (IoError { message = "clang link failed for incremental cranelift objects (exit " ++ @int.toString lrc ++ "): " ++ @str.trim lerr })
+          else if useCompatCopy then
+            copyFileChecked binPath compatPath
+          else ()
+          let tLink1 = @clock.nowMs ()
+          (tCg1 - tCg0, tLink1 - tCg1)
+        else
+          let tCg0 = @clock.nowMs ()
+          let cPairs = @mutableArray.new ()
+          let _ = writeCUnitSources missedList 0 (@list.len missedList) accumFastFns allArities cPairs
+          let tCg1 = @clock.nowMs ()
+          let cDir = buildDir ++ "/c"
+          let _ = compileCUnitPairs (@mutableArray.toList cPairs) incDir cDir release
+          let cObjVec = @mutableArray.new ()
+          let _ = if @mutableArray.len cSrcs > 0 then @fs.mkdirAll cDir else ()
+          let _ = compileCSources (@mutableArray.toList cSrcs) 0 (@mutableArray.len cSrcs) incDir cDir cObjVec
+          let clangArgs = @mutableArray.new ()
+          let _ = appendStrings (@mutableArray.toList linkObjs) 0 (@mutableArray.len linkObjs) clangArgs
+          let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
+          let _ = appendStrings (@mutableArray.toList nLibs) 0 (@mutableArray.len nLibs) clangArgs
+          let _ = appendStrings [rtLib, "-lpthread", "-o", binPath] 0 4 clangArgs
+          let (lrc, _, lerr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList clangArgs)
+          if lrc != 0 then
+            raise (IoError { message = "clang link failed for incremental C11 objects (exit " ++ @int.toString lrc ++ "): " ++ @str.trim lerr })
+          else ()
+          let tLink1 = @clock.nowMs ()
+          (tCg1 - tCg0, tLink1 - tCg1)
+      let outs =
+        if isCranelift then
+          if useCompatCopy then [mainObj, binPath, compatPath] else [mainObj, binPath]
+        else
+          [binPath]
+      let prim = if isCranelift then mainObj else binPath
+      let sec = if isCranelift then binPath else ""
+      let pt = @cache.BuildTimings {
+        discoverCacheMs = 0,
+        frontendMs = tFe1 - tFe0,
+        mirOptMs = tMir1 - tFe1,
+        codegenEmitMs = cgMs,
+        wasmOptMs = 0,
+        linkMs = linkMs,
+        totalMs = 0,
+        packagesTotal = n,
+        packagesCached = checkRes.packagesCached,
+        packagesCompiled = checkRes.packagesCompiled
+      }
+      (true, prim, sec, outs, pt)
+
+fn lowerWasmUnitsLoop :
+  @typ.CheckedWorkspace -> @typ.IncrementalCheckResult ->
+  List @typ.CheckedPkg -> Int -> Int ->
+  Bool -> MutableMap String Int ->
+  MutableMap String @cache.PkgCacheEntry -> MutableMap String String -> MutableMap String String ->
+  MutableMap String @mir.MirFnFastMeta -> MutableArray @mir.PkgMirUnit ->
+  Bool ! [IoError] with { Fs }
+fn lowerWasmUnitsLoop ws checkRes pkgs i n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns unitsOut =
+  if i >= n then true
+  else
+    let p = @list.get pkgs i
+    let mirFile = @mutableMap.getOr mirMap p.path ""
+    let isCached = @mutableMap.getOr checkRes.pkgCached p.path false
+    let loadedOpt =
+      if isCached && @fs.exists mirFile then
+        @mir.deserializePkgMirUnit (@fs.readFile mirFile)
+      else None
+    match loadedOpt with
+      | Some u ->
+        if u.usesSpecialForeign then false
+        else
+          let _ = registerUnitFastMetasLocal u.fastMetas 0 (@list.len u.fastMetas) accumFastFns
+          let _ = @mutableArray.push unitsOut u
+          lowerWasmUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns unitsOut
+      | None ->
+        let unit = @mir.lowerSinglePackage ws p wsHasMain mainDirectImports accumFastFns
+        if unit.usesSpecialForeign then false
+        else
+          let e = @mutableMap.getOr entryByPath p.path (dummyCacheEntry ())
+          let unitTag = e.pkgHash ++ "_p" ++ @int.toString p.pkgId
+          let pkgCacheBase = @mutableMap.getOr baseMap p.path ""
+          let safePath = @pkg.sanitizeIdent p.path
+          let mirDir = pkgCacheBase ++ "/mirs"
+          let _ = @fs.mkdirAll mirDir
+          let _ = @fs.writeFile mirFile (@mir.serializePkgMirUnit unit)
+          let _ =
+            if @typ.isPkgInterfaceCacheable p then
+              let ifaceDir = pkgCacheBase ++ "/ifaces"
+              let _ = @fs.mkdirAll ifaceDir
+              let ifaceFile = ifaceDir ++ "/" ++ safePath ++ "_" ++ unitTag ++ ".iface"
+              let inErr = @mutableMap.getOr checkRes.pkgInErrTag p.path 0
+              let inCap = @mutableMap.getOr checkRes.pkgInCapSlot p.path 0
+              let outErr = @mutableMap.getOr checkRes.pkgOutErrTag p.path 0
+              let outCap = @mutableMap.getOr checkRes.pkgOutCapSlot p.path 0
+              let summaries = buildFastSigSummaries unit.fastMetas 0 (@list.len unit.fastMetas) (@mutableArray.new ())
+              let pkgArities = @mutableArray.new ()
+              let _ = collectUnitArities unit.functions 0 (@list.len unit.functions) (@mutableMap.new ()) pkgArities
+              let raw = @typ.serializePkgIface p inErr inCap outErr outCap summaries (@mutableArray.toList pkgArities)
+              @fs.writeFile ifaceFile raw
+            else ()
+          let _ = @mutableArray.push unitsOut unit
+          lowerWasmUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns unitsOut
+
+fn emitWasmFromProgram :
+  GlobalOpts -> @typ.CheckedWorkspace -> @mir.MirProgram -> @mir.MirOptMeta ->
+  String -> @pkg.ResolvedArtifactOpts -> Bool -> String ->
+  (String, String, List String, Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock }
+fn emitWasmFromProgram g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride =
   let _ = rejectForeignForWasm mirProg artOpts.target
   let _ = rejectGoForeignForWasm checked mirProg artOpts.target
   let _ = emitUiPlansIfAny checked buildDir
@@ -1360,40 +1933,51 @@ fn buildWasmTarget g graph buildDir artOpts forceEmitJs outOverride =
     let guardReport = @wasm_cm.checkMirProgramForWasmCore mirProg artOpts.asyncify
     if not guardReport.ok then
       raise (IoError { message = @wasm_cm.formatSyncGuardReport guardReport })
-    else
+    else if artOpts.asyncify then
+      let tCg0 = @clock.nowMs ()
       let stagedWasm = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked stageDir
+      let tCg1 = @clock.nowMs ()
+      let tOpt0 = @clock.nowMs ()
+      let _ = if not g.quiet then @io.eprintln (@wasm_cm.asyncifyDeprecationNotice ()) else ()
       let _ =
-        if artOpts.asyncify then (
-          let _ = if not g.quiet then @io.eprintln (@wasm_cm.asyncifyDeprecationNotice ()) else ()
-          let _ =
-            (
-              let _ = @wasm_cm.transformWasmWithAsyncify (@wasm_cm.defaultAsyncifyConfig artOpts.wasmOpt) stagedWasm finalWasm
-              ()
-            ) |> catch
-              | @wasm_cm.AsyncifyTransformError { message, stderr } ->
-                raise (IoError { message = message ++ ": " ++ stderr })
+        (
+          let _ = @wasm_cm.transformWasmWithAsyncify (@wasm_cm.defaultAsyncifyConfig artOpts.wasmOpt) stagedWasm finalWasm
           ()
-        ) else (
-          let _ = copyFileChecked stagedWasm finalWasm
-          if artOpts.wasmOpt then runWasmReleaseOpt finalWasm else ()
-        )
+        ) |> catch
+          | @wasm_cm.AsyncifyTransformError { message, stderr } ->
+            raise (IoError { message = message ++ ": " ++ stderr })
+      let tOpt1 = @clock.nowMs ()
       let outputs =
         if wantJs then (
-          let (mjsSrc, dtsSrc) =
-            if artOpts.asyncify then
-              @wasm_cm.generateAsyncifyJsAndDts mirProg checked wasmFilename
-            else
-              @wasm_cm.generateCoreJsAndDts mirProg checked wasmFilename
+          let (mjsSrc, dtsSrc) = @wasm_cm.generateAsyncifyJsAndDts mirProg checked wasmFilename
           let _ = @fs.writeFile mjsPath mjsSrc
           let _ = @fs.writeFile dtsPath dtsSrc
           [finalWasm, mjsPath, dtsPath]
-        ) else
-          [finalWasm]
+        ) else [finalWasm]
       let _ = removeDirQuiet stageDir
-      (finalWasm, if wantJs then mjsPath else "", outputs)
+      (finalWasm, if wantJs then mjsPath else "", outputs, tCg1 - tCg0, tOpt1 - tOpt0)
+    else
+      let tCg0 = @clock.nowMs ()
+      let _ = @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked finalWasm wasmFilename false mjsPath dtsPath
+      let tCg1 = @clock.nowMs ()
+      let tOpt0 = @clock.nowMs ()
+      let _ = if artOpts.wasmOpt then runWasmReleaseOpt finalWasm else ()
+      let tOpt1 = @clock.nowMs ()
+      let outputs =
+        if wantJs then (
+          let (mjsSrc, dtsSrc) = @wasm_cm.generateCoreJsAndDts mirProg checked wasmFilename
+          let _ = @fs.writeFile mjsPath mjsSrc
+          let _ = @fs.writeFile dtsPath dtsSrc
+          [finalWasm, mjsPath, dtsPath]
+        ) else [finalWasm]
+      (finalWasm, if wantJs then mjsPath else "", outputs, tCg1 - tCg0, tOpt1 - tOpt0)
   else if artOpts.target == "wasm-cm" then
+    let tCg0 = @clock.nowMs ()
     let stagedWasm = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked stageDir
+    let tCg1 = @clock.nowMs ()
+    let tOpt0 = @clock.nowMs ()
     let _ = if artOpts.wasmOpt then runWasmReleaseOpt stagedWasm else ()
+    let tOpt1 = @clock.nowMs ()
     let coreBuf = readBytesAsBuffer stagedWasm
     let enc = @wasm_cm.newComponentEncoder ()
     let _ = @wasm_cm.addCoreModule enc coreBuf
@@ -1404,28 +1988,95 @@ fn buildWasmTarget g graph buildDir artOpts forceEmitJs outOverride =
         let witSrc = @wasm_cm.emitWitFromWorkspace checked wStem "0.1.0"
         let _ = @fs.writeFile witPath witSrc
         [finalWasm, witPath]
-      ) else
-        [finalWasm]
+      ) else [finalWasm]
     let _ = removeDirQuiet stageDir
-    (finalWasm, if artOpts.emitWit then witPath else "", outputs)
+    (finalWasm, if artOpts.emitWit then witPath else "", outputs, tCg1 - tCg0, tOpt1 - tOpt0)
   else
-    let stagedWasm = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked stageDir
-    let _ = copyFileChecked stagedWasm finalWasm
+    let tCg0 = @clock.nowMs ()
+    let _ = @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked finalWasm wasmFilename wantJs mjsPath dtsPath
+    let tCg1 = @clock.nowMs ()
+    let tOpt0 = @clock.nowMs ()
     let _ = if artOpts.wasmOpt then runWasmReleaseOpt finalWasm else ()
-    let stagedMjs = stageDir ++ "/wasm/" ++ rawStem ++ ".mjs"
-    let stagedDts = stageDir ++ "/wasm/" ++ rawStem ++ ".d.ts"
+    let tOpt1 = @clock.nowMs ()
     let outputs =
-      if wantJs then (
-        let rawMjs = @fs.readFile stagedMjs
-        let rawDts = @fs.readFile stagedDts
-        let mjsFixed = if rawStem != wStem then replaceAllStr rawMjs (rawStem ++ ".wasm") wasmFilename else rawMjs
-        let _ = @fs.writeFile mjsPath mjsFixed
-        let _ = @fs.writeFile dtsPath rawDts
+      if wantJs then
+        let _ =
+          if rawStem != wStem then
+            let rawMjs = @fs.readFile mjsPath
+            @fs.writeFile mjsPath (replaceAllStr rawMjs (rawStem ++ ".wasm") wasmFilename)
+          else ()
         [finalWasm, mjsPath, dtsPath]
-      ) else
-        [finalWasm]
-    let _ = removeDirQuiet stageDir
-    (finalWasm, if wantJs then mjsPath else "", outputs)
+      else [finalWasm]
+    (finalWasm, if wantJs then mjsPath else "", outputs, tCg1 - tCg0, tOpt1 - tOpt0)
+
+fn tryBuildWasmIncremental :
+  GlobalOpts -> @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String ->
+  @pkg.ResolvedArtifactOpts -> Bool -> String -> MutableMap String String ->
+  (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock }
+fn tryBuildWasmIncremental g graph plan dir buildDir baseCompilerId artOpts forceEmitJs outOverride fileContents =
+  let n = @list.len graph.packages
+  let entryByPath = @mutableMap.new ()
+  let _ = indexCacheEntries plan.entries 0 (@list.len plan.entries) entryByPath
+  let stdCacheDir = resolveStdCacheDir dir buildDir baseCompilerId
+  let wsHasMain = hasMainPkgInfo graph.packages 0 n
+  let mainDirectImports = @mutableMap.new ()
+  let _ = if wsHasMain then collectGraphMainDirectImports graph.packages 0 n mainDirectImports else ()
+  let ifaceMap = @mutableMap.new ()
+  let mirMap = @mutableMap.new ()
+  let baseMap = @mutableMap.new ()
+  let _ = populateWasmIfacePaths graph.packages 0 n entryByPath buildDir stdCacheDir wsHasMain mainDirectImports ifaceMap mirMap baseMap
+  let tFe0 = @clock.nowMs ()
+  let checkRes = @typ.checkWorkspaceIncremental graph @typ.ModeNormal fileContents ifaceMap false
+  let tFe1 = @clock.nowMs ()
+  let checked = checkRes.ws
+  let accumFastFns = @mutableMap.new ()
+  let unitsVec = @mutableArray.new ()
+  let ok = lowerWasmUnitsLoop checked checkRes checked.packages 0 (@list.len checked.packages) wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns unitsVec
+  if not ok then
+    (false, "", "", [], @cache.emptyBuildTimings ())
+  else
+    let (mirProg, optMeta) = @mir.assembleMirProgram checked (@mutableArray.toList unitsVec) @mir.ModeMainAndExports
+    let tMir1 = @clock.nowMs ()
+    let (resW, resS, resOuts, cgMs, optMs) = emitWasmFromProgram g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride
+    let pt = @cache.BuildTimings {
+      discoverCacheMs = 0,
+      frontendMs = tFe1 - tFe0,
+      mirOptMs = tMir1 - tFe1,
+      codegenEmitMs = cgMs,
+      wasmOptMs = optMs,
+      linkMs = 0,
+      totalMs = 0,
+      packagesTotal = n,
+      packagesCached = checkRes.packagesCached,
+      packagesCompiled = checkRes.packagesCompiled
+    }
+    (true, resW, resS, resOuts, pt)
+
+-- ---- 3-Target Wasm Builder (`wasm-core`, `wasm-jspi`, `wasm-cm`) ----
+
+fn buildWasmTarget :
+  GlobalOpts -> @pkg.WorkspaceGraph -> String -> @pkg.ResolvedArtifactOpts -> Bool -> String ->
+  (String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock }
+fn buildWasmTarget g graph buildDir artOpts forceEmitJs outOverride =
+  let tFe0 = @clock.nowMs ()
+  let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+  let tFe1 = @clock.nowMs ()
+  let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMainAndExports
+  let tMir1 = @clock.nowMs ()
+  let (resW, resS, resOuts, cgMs, optMs) = emitWasmFromProgram g checked mirProg optMeta buildDir artOpts forceEmitJs outOverride
+  let pt = @cache.BuildTimings {
+    discoverCacheMs = 0,
+    frontendMs = tFe1 - tFe0,
+    mirOptMs = tMir1 - tFe1,
+    codegenEmitMs = cgMs,
+    wasmOptMs = optMs,
+    linkMs = 0,
+    totalMs = 0,
+    packagesTotal = @list.len graph.packages,
+    packagesCached = 0,
+    packagesCompiled = @list.len graph.packages
+  }
+  (resW, resS, resOuts, pt)
 
 fn validateManifestTargetIfPresent : String -> String -> Unit ! [IoError] with { Fs }
 fn validateManifestTargetIfPresent dir targetName =
@@ -1442,7 +2093,7 @@ fn validateManifestTargetIfPresent dir targetName =
 
 pub fn runBuildWithCache :
   GlobalOpts -> BuildOpts -> Bool ->
-  (String, String, @cache.BuildStats) ! [IoError] with { Io, Fs, Env, Proc, Clock }
+  (String, String, @cache.BuildStats, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock }
 pub fn runBuildWithCache g bOpts forceEmitJs =
   let t0 = @clock.nowMs ()
   let dir = bOpts.dir
@@ -1450,7 +2101,8 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let effTarget = bOpts.target
   let _ = validateManifestTargetIfPresent dir effTarget
   let isWasm = isWasmCompileTarget effTarget
-  let graph = @pkg.discoverWorkspace dir
+  let fileContents = @mutableMap.new ()
+  let graph = @pkg.discoverWorkspaceWithModeAndCache dir @pkg.DiscoverBuild fileContents
   let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.asyncify bOpts.release
   let wStem = resolveWasmArtifactStem graph.moduleName
   let nStem = moduleStem graph.moduleName
@@ -1460,6 +2112,11 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       if artOpts.wasmOpt then effTarget ++ "-release" else effTarget
     else
       resolveNativeBackend bOpts.backend artOpts.emitHeader bOpts.release
+  let cacheBackend =
+    if not isWasm && effBackend == "c" then
+      if bOpts.release then "c-release" else "c-dev"
+    else
+      effBackend
   let rtLib = if isWasm then "" else findRtLibPath dir
   let extraTool = if isWasm then "" else if effBackend == "cranelift" then findCraneliftEmitBin dir else "/usr/bin/clang"
   let baseCompilerId = @cache.computeCompilerId dir "" rtLib extraTool cacheTarget
@@ -1468,6 +2125,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let enableAppKit = effTarget == "macos"
   let enableAndroid = effTarget == "android"
   let wantJs = artOpts.emitJs || forceEmitJs
+  let wantMeasure = bOpts.buildStats || g.outputJson
   let (outKey, expectedOutputs, primaryDefault, secondaryDefault) =
     if isWasm then
       let wasmDir = buildDir ++ "/wasm"
@@ -1506,33 +2164,136 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       let _ = appendStrings goExp 0 (@list.len goExp) ev
       (binPath, @mutableArray.toList ev, binPath, "")
   if g.dryRun then
-    let plan = @cache.planBuildCache dir graph cacheTarget effBackend artOpts.emitHeader compilerId outKey expectedOutputs true
-    let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
-    (primaryDefault, secondaryDefault, stats)
+    let plan = @cache.planBuildCacheWithFiles dir graph cacheTarget cacheBackend artOpts.emitHeader compilerId outKey expectedOutputs true fileContents
+    let totalMs = @clock.nowMs () - t0
+    let stats = makeBuildStats plan false false totalMs wantMeasure
+    let timings = @cache.BuildTimings {
+      discoverCacheMs = totalMs,
+      frontendMs = 0,
+      mirOptMs = 0,
+      codegenEmitMs = 0,
+      wasmOptMs = 0,
+      linkMs = 0,
+      totalMs = totalMs,
+      packagesTotal = plan.packagesTotal,
+      packagesCached = plan.packagesCached,
+      packagesCompiled = 0
+    }
+    (primaryDefault, secondaryDefault, stats, timings)
   else
-    let plan = @cache.planBuildCache dir graph cacheTarget effBackend artOpts.emitHeader compilerId outKey expectedOutputs bOpts.noCache
+    let plan = @cache.planBuildCacheWithFiles dir graph cacheTarget cacheBackend artOpts.emitHeader compilerId outKey expectedOutputs bOpts.noCache fileContents
+    let tCache1 = @clock.nowMs ()
     if plan.fullHit then
-      let stats = makeBuildStats plan true true (@clock.nowMs () - t0)
-      (primaryDefault, secondaryDefault, stats)
+      let totalMs = @clock.nowMs () - t0
+      let stats = makeBuildStats plan true true totalMs wantMeasure
+      let timings = @cache.BuildTimings {
+        discoverCacheMs = tCache1 - t0,
+        frontendMs = 0,
+        mirOptMs = 0,
+        codegenEmitMs = 0,
+        wasmOptMs = 0,
+        linkMs = 0,
+        totalMs = totalMs,
+        packagesTotal = plan.packagesTotal,
+        packagesCached = plan.packagesCached,
+        packagesCompiled = 0
+      }
+      (primaryDefault, secondaryDefault, stats, timings)
     else if isWasm then
-      let (wOut, sOut, outputs) = buildWasmTarget g graph buildDir artOpts forceEmitJs bOpts.outPath
-      let _ = @cache.commitBuildCache dir plan cacheTarget effBackend compilerId outputs
-      let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
-      (wOut, sOut, stats)
-    else if effBackend == "cranelift" then
-      let (out, outputs) = buildCraneliftWithGraph graph dir buildDir bOpts.outPath bOpts.emitGo enableAppKit enableAndroid
-      let _ = @cache.commitBuildCache dir plan cacheTarget effBackend compilerId outputs
-      let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
-      (out.objectPath, out.binaryPath, stats)
+      let (incOk, iwOut, isOut, iOutputs, ipt) =
+        if bOpts.noCache then
+          (false, "", "", [], @cache.emptyBuildTimings ())
+        else
+          tryBuildWasmIncremental g graph plan dir buildDir baseCompilerId artOpts forceEmitJs bOpts.outPath fileContents
+      let (wOut, sOut, outputs, pt) =
+        if incOk then (iwOut, isOut, iOutputs, ipt)
+        else buildWasmTarget g graph buildDir artOpts forceEmitJs bOpts.outPath
+      let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs
+      let totalMs = @clock.nowMs () - t0
+      let stats = makeBuildStats plan false false totalMs wantMeasure
+      let timings = @cache.BuildTimings {
+        discoverCacheMs = tCache1 - t0,
+        frontendMs = pt.frontendMs,
+        mirOptMs = pt.mirOptMs,
+        codegenEmitMs = pt.codegenEmitMs,
+        wasmOptMs = pt.wasmOptMs,
+        linkMs = pt.linkMs,
+        totalMs = totalMs,
+        packagesTotal = pt.packagesTotal,
+        packagesCached = pt.packagesCached,
+        packagesCompiled = pt.packagesCompiled
+      }
+      (wOut, sOut, stats, timings)
     else
-      let (binPath, outputs) = buildNativeWithGraph graph dir buildDir bOpts.outPath artOpts.emitHeader bOpts.emitGo enableAppKit enableAndroid
-      let _ = @cache.commitBuildCache dir plan cacheTarget effBackend compilerId outputs
-      let stats = makeBuildStats plan false false (@clock.nowMs () - t0)
-      (binPath, "", stats)
+      let canNativeInc =
+        (not bOpts.noCache)
+          && (not artOpts.emitHeader)
+          && (not bOpts.emitGo)
+          && (not enableAppKit)
+          && (not enableAndroid)
+      let (incOk, iPrim, iSec, iOutputs, ipt) =
+        if canNativeInc then
+          tryBuildNativeIncremental graph plan dir buildDir effBackend bOpts.outPath baseCompilerId bOpts.release fileContents
+        else
+          (false, "", "", [], @cache.emptyBuildTimings ())
+      if incOk then
+        let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId iOutputs
+        let totalMs = @clock.nowMs () - t0
+        let stats = makeBuildStats plan false false totalMs wantMeasure
+        let timings = @cache.BuildTimings {
+          discoverCacheMs = tCache1 - t0,
+          frontendMs = ipt.frontendMs,
+          mirOptMs = ipt.mirOptMs,
+          codegenEmitMs = ipt.codegenEmitMs,
+          wasmOptMs = ipt.wasmOptMs,
+          linkMs = ipt.linkMs,
+          totalMs = totalMs,
+          packagesTotal = ipt.packagesTotal,
+          packagesCached = ipt.packagesCached,
+          packagesCompiled = ipt.packagesCompiled
+        }
+        (iPrim, iSec, stats, timings)
+      else if effBackend == "cranelift" then
+        let (out, outputs, pt) = buildCraneliftWithGraph graph dir buildDir bOpts.outPath bOpts.emitGo enableAppKit enableAndroid
+        let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs
+        let totalMs = @clock.nowMs () - t0
+        let stats = makeBuildStats plan false false totalMs wantMeasure
+        let timings = @cache.BuildTimings {
+          discoverCacheMs = tCache1 - t0,
+          frontendMs = pt.frontendMs,
+          mirOptMs = pt.mirOptMs,
+          codegenEmitMs = pt.codegenEmitMs,
+          wasmOptMs = pt.wasmOptMs,
+          linkMs = pt.linkMs,
+          totalMs = totalMs,
+          packagesTotal = pt.packagesTotal,
+          packagesCached = pt.packagesCached,
+          packagesCompiled = pt.packagesCompiled
+        }
+        (out.objectPath, out.binaryPath, stats, timings)
+      else
+        let (binPath, outputs, pt) = buildNativeWithGraph graph dir buildDir bOpts.outPath artOpts.emitHeader bOpts.emitGo enableAppKit enableAndroid bOpts.release
+        let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs
+        let totalMs = @clock.nowMs () - t0
+        let stats = makeBuildStats plan false false totalMs wantMeasure
+        let timings = @cache.BuildTimings {
+          discoverCacheMs = tCache1 - t0,
+          frontendMs = pt.frontendMs,
+          mirOptMs = pt.mirOptMs,
+          codegenEmitMs = pt.codegenEmitMs,
+          wasmOptMs = pt.wasmOptMs,
+          linkMs = pt.linkMs,
+          totalMs = totalMs,
+          packagesTotal = pt.packagesTotal,
+          packagesCached = pt.packagesCached,
+          packagesCompiled = pt.packagesCompiled
+        }
+        (binPath, "", stats, timings)
 
 pub fn execBuild : GlobalOpts -> BuildOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock }
 pub fn execBuild g bOpts =
-  let (primaryOut, secondaryOut, stats) = runBuildWithCache g bOpts false
+  let (primaryOut, secondaryOut, stats, timings) = runBuildWithCache g bOpts false
+  let _ = if bOpts.timings && not g.dryRun then @io.eprintln (@cache.formatBuildTimingsHuman timings) else ()
   if g.dryRun then
     if g.outputJson then
       @io.println (@json.stringify (@json.JObj [
@@ -1544,7 +2305,7 @@ pub fn execBuild g bOpts =
     else
       @io.println ("[dry-run] build --target " ++ bOpts.target ++ " -> " ++ primaryOut)
   else if bOpts.buildStats || g.outputJson then
-    @io.println (@cache.formatBuildStatsJson stats)
+    @io.println (@cache.formatBuildStatsWithTimingsJson stats timings)
   else if g.quiet then
     ()
   else if isWasmCompileTarget bOpts.target then
@@ -1575,10 +2336,12 @@ pub fn execRun g rOpts =
     emitGo = false,
     release = rOpts.release,
     noCache = rOpts.noCache,
-    buildStats = rOpts.buildStats
+    buildStats = rOpts.buildStats,
+    timings = rOpts.timings
   }
-  let (primaryOut, secondaryOut, stats) = runBuildWithCache g bOpts forceJs
-  let _ = if rOpts.buildStats then @io.eprintln (@cache.formatBuildStatsJson stats) else ()
+  let (primaryOut, secondaryOut, stats, timings) = runBuildWithCache g bOpts forceJs
+  let _ = if rOpts.timings then @io.eprintln (@cache.formatBuildTimingsHuman timings) else ()
+  let _ = if rOpts.buildStats then @io.eprintln (@cache.formatBuildStatsWithTimingsJson stats timings) else ()
   if g.dryRun then
     @io.println ("[dry-run] run --target " ++ rOpts.target ++ " -> " ++ primaryOut)
   else if rOpts.target == "wasm-core" && not wantAsyncify then (
@@ -1716,9 +2479,10 @@ pub fn execPackage g pOpts =
       emitGo = false,
       release = false,
       noCache = pOpts.noCache,
-      buildStats = false
+      buildStats = false,
+      timings = false
     }
-    let (primaryOut, secondaryOut, _) = runBuildWithCache g bOpts (resolved.canonicalName == "web")
+    let (primaryOut, secondaryOut, _, _) = runBuildWithCache g bOpts (resolved.canonicalName == "web")
     let binBytes =
       if resolved.canonicalName == "macos" || resolved.canonicalName == "linux" || resolved.canonicalName == "tui" || resolved.canonicalName == "headless" then
         let bPath = if effBackend == "cranelift" then secondaryOut else primaryOut

@@ -335,16 +335,26 @@ fn resolvePkgIdOpt curPkg imports alias =
   else
     @mutableMap.getOr imports alias (-1)
 
-fn parseFilesInto : List String -> Int -> Int -> MutableArray @syn.Decl -> Unit ! [IoError] with { Fs }
-fn parseFilesInto files i n out =
+fn parseFilesIntoCached : List String -> Int -> Int -> MutableArray @syn.Decl -> MutableMap String String -> Unit ! [IoError] with { Fs }
+fn parseFilesIntoCached files i n out fileContents =
   if i >= n then
     ()
   else
     let path = @list.get files i
-    let src = @fs.readFile path
+    let src =
+      if @mutableMap.has fileContents path then
+        @mutableMap.getOr fileContents path ""
+      else
+        let s = @fs.readFile path
+        let _ = @mutableMap.set fileContents path s
+        s
     let mf = @syn.parseSourceWithFile path src
     let _ = pushDecls mf.decls 0 (@list.len mf.decls) out
-    parseFilesInto files (i + 1) n out
+    parseFilesIntoCached files (i + 1) n out fileContents
+
+fn parseFilesInto : List String -> Int -> Int -> MutableArray @syn.Decl -> Unit ! [IoError] with { Fs }
+fn parseFilesInto files i n out =
+  parseFilesIntoCached files i n out (@mutableMap.new ())
 
 fn pushDecls : List @syn.Decl -> Int -> Int -> MutableArray @syn.Decl -> Unit
 fn pushDecls decls i n out =
@@ -3238,19 +3248,43 @@ fn isTestMode m =
     | ModeTest -> true
     | ModeNormal -> false
 
-fn checkPackagesLoop :
-  CheckerCtx -> @pkg.WorkspaceGraph -> CheckMode -> Int -> Int -> Unit ! [IoError] with { Fs }
-fn checkPackagesLoop ctx graph mode i n =
-  if i >= n then
-    ()
+pub(all) record IncrementalCheckResult {
+  ws : CheckedWorkspace,
+  pkgCached : MutableMap String Bool,
+  pkgInErrTag : MutableMap String Int,
+  pkgInCapSlot : MutableMap String Int,
+  pkgOutErrTag : MutableMap String Int,
+  pkgOutCapSlot : MutableMap String Int,
+  cachedFastSigs : MutableMap String (List PkgFastSigSummary),
+  cachedArities : MutableMap String (List (String, Int)),
+  packagesCompiled : Int,
+  packagesCached : Int
+}
+
+fn registerLoadedErrTags : MutableMap String ErrorInfo -> List String -> Int -> Int -> MutableMap String Int -> Unit
+fn registerLoadedErrTags errs ks i n out =
+  if i >= n then ()
   else
-    let p = @list.get graph.packages i
-    let imports = @mutableMap.new ()
-    let _ = buildImportMap p.imports 0 (@list.len p.imports) graph.byPath imports
-    let _ = if not p.isStd then autoImportStd graph.packages 0 n imports else ()
+    let k = @list.get ks i
+    let e = @mutableMap.getOr errs k (dummyErr ())
+    let _ = @mutableMap.set out (defKey e.id) e.tag
+    registerLoadedErrTags errs ks (i + 1) n out
+
+fn registerLoadedCapSlots : MutableMap String CapInfo -> List String -> Int -> Int -> MutableMap String Int -> Unit
+fn registerLoadedCapSlots caps ks i n out =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let c = @mutableMap.getOr caps k (dummyCap ())
+    let _ = @mutableMap.set out (defKey c.id) c.capSlot
+    registerLoadedCapSlots caps ks (i + 1) n out
+
+fn checkSinglePackageFresh :
+  CheckerCtx -> @pkg.WorkspaceGraph -> @pkg.PackageInfo -> CheckMode -> Int -> MutableMap String Int -> MutableMap String String -> Unit ! [IoError] with { Fs }
+fn checkSinglePackageFresh ctx _graph p mode _n imports fileContents =
     let declVec = @mutableArray.new ()
-    let _ = parseFilesInto p.sourceFiles 0 (@list.len p.sourceFiles) declVec
-    let _ = if isTestMode mode then parseFilesInto p.wbtestFiles 0 (@list.len p.wbtestFiles) declVec else ()
+    let _ = parseFilesIntoCached p.sourceFiles 0 (@list.len p.sourceFiles) declVec fileContents
+    let _ = if isTestMode mode then parseFilesIntoCached p.wbtestFiles 0 (@list.len p.wbtestFiles) declVec fileContents else ()
     let decls = @mutableArray.toList declVec
     let adts = @mutableMap.new ()
     let ctors = @mutableMap.new ()
@@ -3267,7 +3301,6 @@ fn checkPackagesLoop ctx graph mode i n =
     let sigs = @mutableMap.new ()
     let fns = @mutableMap.new ()
     let _ = pass1aStubs ctx p.pkgId decls 0 (@list.len decls) adts refis records errors caps
-    -- Push stub CheckedPkg so self-references resolve during Pass 1b and Pass 2
     let _ = @mutableArray.push ctx.pkgs (CheckedPkg {
       pkgId = p.pkgId,
       path = p.path,
@@ -3300,7 +3333,6 @@ fn checkPackagesLoop ctx graph mode i n =
     let u = newUnifier ()
     let _ = pass1bResolve ctx p.pkgId imports decls 0 (@list.len decls) adts ctors ctorToAdt refis records errors caps layers flows foreignFns sigs
     let _ = pass1bRegisterFns u decls 0 (@list.len decls) sigs fns
-    -- Pass 2: validate foreign ABIs, register static UI TemplatePlans, check refinements, derived schemas, layers, functions, whitebox tests
     let ffKeys = @mutableMap.keys foreignFns
     let _ = validateForeignAbiPass2 ctx u foreignFns ffKeys 0 (@list.len ffKeys)
     let fKeys = @mutableMap.keys fns
@@ -3312,10 +3344,8 @@ fn checkPackagesLoop ctx graph mode i n =
     let _ = checkFnsPass2 ctx u p.pkgId p.isMain imports fns fKeys 0 (@list.len fKeys)
     let _ = registerUiViewsPass2 ctx u p.pkgId imports p.isStd fns fKeys 0 (@list.len fKeys) uiViews uiPlansVec
     let _ = if isTestMode mode then checkWbTestsPass2 ctx u p.pkgId imports decls 0 (@list.len decls) else ()
-    -- Unused-code check for this package
     let _ = checkPkgUnused p decls ctorToAdt fns
-    -- Finalize package lists in ctx.pkgs[p.pkgId]
-    let _ = @mutableArray.set ctx.pkgs p.pkgId (CheckedPkg {
+    @mutableArray.set ctx.pkgs p.pkgId (CheckedPkg {
       pkgId = p.pkgId,
       path = p.path,
       dir = p.dir,
@@ -3344,10 +3374,56 @@ fn checkPackagesLoop ctx graph mode i n =
       uiViewNames = @mutableMap.keys uiViews,
       uiPlans = @mutableArray.toList uiPlansVec
     })
-    checkPackagesLoop ctx graph mode (i + 1) n
 
-pub fn checkWorkspaceWithMode : @pkg.WorkspaceGraph -> CheckMode -> CheckedWorkspace ! [IoError] with { Fs }
-pub fn checkWorkspaceWithMode graph mode =
+fn checkPackagesIncrementalLoop :
+  CheckerCtx -> @pkg.WorkspaceGraph -> CheckMode -> Int -> Int ->
+  MutableMap String String -> MutableMap String String -> Bool ->
+  MutableMap String Bool -> MutableMap String Int -> MutableMap String Int ->
+  MutableMap String Int -> MutableMap String Int ->
+  MutableMap String (List PkgFastSigSummary) -> MutableMap String (List (String, Int)) ->
+  Ref -> Ref -> Unit ! [IoError] with { Fs }
+fn checkPackagesIncrementalLoop ctx graph mode i n fileContents ifacePaths noCache pkgCached inErrMap inCapMap outErrMap outCapMap cachedFastSigs cachedArities compiledRef cachedRef =
+  if i >= n then ()
+  else
+    let p = @list.get graph.packages i
+    let imports = @mutableMap.new ()
+    let _ = buildImportMap p.imports 0 (@list.len p.imports) graph.byPath imports
+    let _ = if not p.isStd then autoImportStd graph.packages 0 n imports else ()
+    let inErr = @ref.get ctx.nextErrTag
+    let inCap = @ref.get ctx.nextCapSlot
+    let _ = @mutableMap.set inErrMap p.path inErr
+    let _ = @mutableMap.set inCapMap p.path inCap
+    let ifacePath = @mutableMap.getOr ifacePaths p.path ""
+    let loadedOpt =
+      if (not noCache) && (not (isTestMode mode)) && @str.len ifacePath > 0 && @fs.exists ifacePath then
+        deserializePkgIface (@fs.readFile ifacePath) p imports inErr inCap
+      else None
+    let _ =
+      match loadedOpt with
+        | Some rec ->
+          let _ = registerLoadedErrTags rec.pkg.errors rec.pkg.errorNames 0 (@list.len rec.pkg.errorNames) ctx.errorTags
+          let _ = registerLoadedCapSlots rec.pkg.caps rec.pkg.capNames 0 (@list.len rec.pkg.capNames) ctx.capSlots
+          let _ = @ref.set ctx.nextErrTag rec.outNextErrTag
+          let _ = @ref.set ctx.nextCapSlot rec.outNextCapSlot
+          let _ = @mutableArray.push ctx.pkgs rec.pkg
+          let _ = @mutableMap.set pkgCached p.path true
+          let _ = @mutableMap.set outErrMap p.path rec.outNextErrTag
+          let _ = @mutableMap.set outCapMap p.path rec.outNextCapSlot
+          let _ = @mutableMap.set cachedFastSigs p.path rec.fastSigs
+          let _ = @mutableMap.set cachedArities p.path rec.fnArities
+          let _ = @ref.inc cachedRef
+          ()
+        | None ->
+          let _ = checkSinglePackageFresh ctx graph p mode n imports fileContents
+          let _ = @mutableMap.set pkgCached p.path false
+          let _ = @mutableMap.set outErrMap p.path (@ref.get ctx.nextErrTag)
+          let _ = @mutableMap.set outCapMap p.path (@ref.get ctx.nextCapSlot)
+          let _ = @ref.inc compiledRef
+          ()
+    checkPackagesIncrementalLoop ctx graph mode (i + 1) n fileContents ifacePaths noCache pkgCached inErrMap inCapMap outErrMap outCapMap cachedFastSigs cachedArities compiledRef cachedRef
+
+fn newCheckerCtx : Unit -> CheckerCtx
+fn newCheckerCtx () =
   let errTags = @mutableMap.new ()
   let _ = @mutableMap.set errTags (defKey (builtinErrDef "RefinementError")) 900001
   let _ = @mutableMap.set errTags (defKey (builtinErrDef "IoError")) 900002
@@ -3356,7 +3432,7 @@ pub fn checkWorkspaceWithMode graph mode =
   let _ = @mutableMap.set errTags (defKey (builtinErrDef "SwiftBridgeError")) 900005
   let _ = @mutableMap.set errTags (defKey (builtinErrDef "KotlinBridgeError")) 900006
   let _ = @mutableMap.set errTags (defKey (builtinErrDef "GoError")) 900008
-  let ctx = CheckerCtx {
+  CheckerCtx {
     pkgs = @mutableArray.new (),
     tests = @mutableArray.new (),
     errorTags = errTags,
@@ -3364,16 +3440,48 @@ pub fn checkWorkspaceWithMode graph mode =
     nextErrTag = @ref.new 0,
     nextCapSlot = @ref.new 0
   }
+
+pub fn checkWorkspaceIncremental :
+  @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool ->
+  IncrementalCheckResult ! [IoError] with { Fs }
+pub fn checkWorkspaceIncremental graph mode fileContents ifacePaths noCache =
+  let ctx = newCheckerCtx ()
+  let pkgCached = @mutableMap.new ()
+  let inErrMap = @mutableMap.new ()
+  let inCapMap = @mutableMap.new ()
+  let outErrMap = @mutableMap.new ()
+  let outCapMap = @mutableMap.new ()
+  let cachedFastSigs = @mutableMap.new ()
+  let cachedArities = @mutableMap.new ()
+  let compiledRef = @ref.new 0
+  let cachedRef = @ref.new 0
   let n = @list.len graph.packages
-  let _ = checkPackagesLoop ctx graph mode 0 n
+  let _ = checkPackagesIncrementalLoop ctx graph mode 0 n fileContents ifacePaths noCache pkgCached inErrMap inCapMap outErrMap outCapMap cachedFastSigs cachedArities compiledRef cachedRef
   let _ = if isTestMode mode then checkBbTestsForAll ctx graph.packages 0 n else ()
-  CheckedWorkspace {
+  let ws = CheckedWorkspace {
     moduleName = graph.moduleName,
     packages = @mutableArray.toList ctx.pkgs,
     tests = @mutableArray.toList ctx.tests,
     errorTags = ctx.errorTags,
     capSlots = ctx.capSlots
   }
+  IncrementalCheckResult {
+    ws = ws,
+    pkgCached = pkgCached,
+    pkgInErrTag = inErrMap,
+    pkgInCapSlot = inCapMap,
+    pkgOutErrTag = outErrMap,
+    pkgOutCapSlot = outCapMap,
+    cachedFastSigs = cachedFastSigs,
+    cachedArities = cachedArities,
+    packagesCompiled = @ref.get compiledRef,
+    packagesCached = @ref.get cachedRef
+  }
+
+pub fn checkWorkspaceWithMode : @pkg.WorkspaceGraph -> CheckMode -> CheckedWorkspace ! [IoError] with { Fs }
+pub fn checkWorkspaceWithMode graph mode =
+  let res = checkWorkspaceIncremental graph mode (@mutableMap.new ()) (@mutableMap.new ()) true
+  res.ws
 
 pub fn checkWorkspace : @pkg.WorkspaceGraph -> CheckedWorkspace ! [IoError] with { Fs }
 pub fn checkWorkspace graph = checkWorkspaceWithMode graph ModeNormal

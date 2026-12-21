@@ -214,6 +214,15 @@ pub struct MirWireTsForeignDecl {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct MirWireExternFastSig {
+    pub symbol: String,
+    #[serde(default)]
+    pub param_tys: Vec<WireValTy>,
+    #[serde(default)]
+    pub ret_ty: WireValTy,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct MirWireProgram {
     #[serde(default)]
     pub module_name: String,
@@ -227,6 +236,8 @@ pub struct MirWireProgram {
     pub ts_foreign_decls: Vec<MirWireTsForeignDecl>,
     #[serde(default)]
     pub exports: Vec<MirWireExport>,
+    #[serde(default)]
+    pub extern_fast_sigs: Vec<MirWireExternFastSig>,
     #[serde(default)]
     pub entry_fn: String,
 }

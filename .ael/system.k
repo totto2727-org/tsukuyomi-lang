@@ -579,8 +579,10 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/pkg/pkg.tky", "Module/package manifest parser and topological discovery"),
         impl.file("compiler/syntax/parser.tky", "Offside-rule parser"),
         impl.file("compiler/types/checker.tky", "Bidirectional Hindley-Milner and row-effect type checker"),
+        impl.file("compiler/types/iface_codec.tky", "Per-package typed interface serializer and deserializer (.iface)"),
         impl.file("compiler/types/comptime.tky", "Compile-time folding and @quote/@ui static plan evaluator"),
         impl.file("compiler/mir/lower.tky", "MIR lowering, Perceus RC insertion, PGO, and SIMD pipeline"),
+        impl.file("compiler/mir/mir_codec.tky", "Per-package lowered MIR unit serializer and deserializer (.mir)"),
         impl.file("compiler/prove/solver.tky", "Fourier-Motzkin linear arithmetic solver for tky prove"),
         impl.file("compiler/codegen_c/codegen_c.tky", "Warning-clean C11 TKY-ABI code generator"),
         impl.file("compiler/codegen_wasm/codegen_wasm.tky", "Zero-LLVM direct WebAssembly binary encoder"),
@@ -620,6 +622,7 @@ impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
     verified_by = [
         impl.file("specs/compiler_and_core/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
         impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Build cache invalidation conformance tests"),
+        impl.file("compiler/cache/cache_test.tky", "Build cache hashing, BuildTimings, and stats JSON unit tests"),
     ]
 }
 

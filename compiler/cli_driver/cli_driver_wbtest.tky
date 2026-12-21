@@ -162,3 +162,161 @@ test "collectWorkspaceGoReverseExports extracts public primitive ABI functions o
         let _ = @io.eprintln message
         false
   @test.assertTrue ok
+
+fn makeTestGlobalOpts : String -> GlobalOpts
+fn makeTestGlobalOpts dir =
+  GlobalOpts {
+    dir = dir,
+    targetDir = "",
+    outputJson = false,
+    quiet = true,
+    verbose = false,
+    dryRun = false,
+    jobs = 0,
+    denyWarn = false,
+    frozen = false,
+    showSchema = false
+  }
+
+fn makeTestBuildOpts : String -> String -> String -> Bool -> Option Bool -> BuildOpts
+fn makeTestBuildOpts dir target backend release emitJs =
+  BuildOpts {
+    dir = dir,
+    target = target,
+    backend = backend,
+    outPath = "",
+    emitHeader = None,
+    emitJs = emitJs,
+    emitWit = None,
+    asyncify = None,
+    emitGo = false,
+    release = release,
+    noCache = false,
+    buildStats = true,
+    timings = false
+  }
+
+test "incremental cache invalidation handles leaf, mid, fast-ABI, release, emit-js, and separate objs" =
+  let ok =
+    (
+      let (mkRc, mkOut, _) = @proc.capture "/usr/bin/mktemp" ["-d", "/tmp/tky-inc-wb-XXXXXXXXXX"]
+      let _ = @test.assertEq mkRc 0
+      let tmp = @str.trim mkOut
+      let _ = @fs.mkdirAll (tmp ++ "/mid")
+      let _ = @fs.mkdirAll (tmp ++ "/app")
+      let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"inc_wb\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (tmp ++ "/mid/tky.pkg") "is_main false\n"
+      let _ = @fs.writeFile (tmp ++ "/mid/mid.tky") (
+        "pub(all) type Wrap =\n"
+          ++ "  | Val Int\n"
+          ++ "  | Pair Int Int\n"
+          ++ "pub fn compute : Int -> Int\n"
+          ++ "pub fn compute x = x * 2\n"
+          ++ "pub fn unwrap : Wrap -> Int\n"
+          ++ "pub fn unwrap w =\n"
+          ++ "  match w with\n"
+          ++ "    | Val v -> v\n"
+          ++ "    | Pair a b -> a + b\n"
+      )
+      let _ = @fs.writeFile (tmp ++ "/app/tky.pkg") "is_main true\nimport {\n  \"inc_wb/mid\" as @mid\n}\n"
+      let _ = @fs.writeFile (tmp ++ "/app/main.tky") (
+        "pub fn main () =\n"
+          ++ "  let v = @mid.compute 10 + @mid.unwrap (@mid.Pair 1 21)\n"
+          ++ "  @io.println (@int.toString v)\n"
+      )
+      let g = makeTestGlobalOpts tmp
+      -- 1. Cranelift cold build (separate .o objects + cross-unit _fast call + ADT)
+      let (_, clBin1, _, clT1) = runBuildWithCache g (makeTestBuildOpts tmp "native" "cranelift" false None) false
+      let _ = @test.assertTrue (clT1.packagesTotal <= 6)
+      let (rc1, out1, err1) = @proc.capture clBin1 []
+      let _ = @test.assertEq rc1 0
+      let _ = @test.assertEq (@str.trim err1) ""
+      let _ = @test.assertEq (@str.trim out1) "42"
+
+      -- 2. 1-leaf body edit -> only 1 package recompiled
+      let _ = @fs.writeFile (tmp ++ "/app/main.tky") (
+        "pub fn main () =\n"
+          ++ "  let v = @mid.compute 10 + @mid.unwrap (@mid.Pair 2 21)\n"
+          ++ "  @io.println (@int.toString v)\n"
+      )
+      let (_, clBin2, _, clT2) = runBuildWithCache g (makeTestBuildOpts tmp "native" "cranelift" false None) false
+      let _ = @test.assertEq clT2.packagesCompiled 1
+      let _ = @test.assertEq clT2.packagesCached (clT2.packagesTotal - 1)
+      let (rc2, out2, _) = @proc.capture clBin2 []
+      let _ = @test.assertEq rc2 0
+      let _ = @test.assertEq (@str.trim out2) "43"
+
+      -- 3. 1-mid body edit -> mid and app rebuilt, output updated
+      let _ = @fs.writeFile (tmp ++ "/mid/mid.tky") (
+        "pub(all) type Wrap =\n"
+          ++ "  | Val Int\n"
+          ++ "  | Pair Int Int\n"
+          ++ "pub fn compute : Int -> Int\n"
+          ++ "pub fn compute x = x * 3\n"
+          ++ "pub fn unwrap : Wrap -> Int\n"
+          ++ "pub fn unwrap w =\n"
+          ++ "  match w with\n"
+          ++ "    | Val v -> v\n"
+          ++ "    | Pair a b -> a + b\n"
+      )
+      let (_, clBin3, _, clT3) = runBuildWithCache g (makeTestBuildOpts tmp "native" "cranelift" false None) false
+      let _ = @test.assertTrue (clT3.packagesCompiled >= 2)
+      let (rc3, out3, _) = @proc.capture clBin3 []
+      let _ = @test.assertEq rc3 0
+      let _ = @test.assertEq (@str.trim out3) "53"
+
+      -- 4. 1-mid pure -> impure (_fast ABI flip) -> links cleanly with zero leaks
+      let _ = @fs.writeFile (tmp ++ "/mid/mid.tky") (
+        "pub(all) type Wrap =\n"
+          ++ "  | Val Int\n"
+          ++ "  | Pair Int Int\n"
+          ++ "pub fn compute : Int -> Int with { Io }\n"
+          ++ "pub fn compute x =\n"
+          ++ "  let _ = @io.println \"side\"\n"
+          ++ "  x * 4\n"
+          ++ "pub fn unwrap : Wrap -> Int\n"
+          ++ "pub fn unwrap w =\n"
+          ++ "  match w with\n"
+          ++ "    | Val v -> v\n"
+          ++ "    | Pair a b -> a + b\n"
+      )
+      let (_, clBin4, _, _) = runBuildWithCache g (makeTestBuildOpts tmp "native" "cranelift" false None) false
+      let (rc4, out4, _) = @proc.capture clBin4 []
+      let _ = @test.assertEq rc4 0
+      let _ = @test.assertEq (@str.trim out4) "side\n63"
+
+      -- 5. C11 dev vs --release toggle invalidates cache and links separate .o cleanly
+      let (cBinDev, _, _, _) = runBuildWithCache g (makeTestBuildOpts tmp "native" "c" false None) false
+      let (rc5, out5, _) = @proc.capture cBinDev []
+      let _ = @test.assertEq rc5 0
+      let _ = @test.assertEq (@str.trim out5) "side\n63"
+      let (cBinRel, _, cStatsRel, _) = runBuildWithCache g (makeTestBuildOpts tmp "native" "c" true None) false
+      let _ = @test.assertEq cStatsRel.packagesCached 0
+      let (rc6, out6, _) = @proc.capture cBinRel []
+      let _ = @test.assertEq rc6 0
+      let _ = @test.assertEq (@str.trim out6) "side\n63"
+
+      -- 6. Wasm-jspi dev -> 1-leaf inc -> --emit-js toggle -> --release toggle
+      let (wOut1, _, _, wT1) = runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" false (Some false)) false
+      let _ = @test.assertTrue (@fs.exists wOut1)
+      let _ = @test.assertTrue (wT1.packagesTotal <= 6)
+      let _ = @fs.writeFile (tmp ++ "/app/main.tky") (
+        "pub fn main () =\n"
+          ++ "  let v = @mid.compute 10 + @mid.unwrap (@mid.Pair 3 21)\n"
+          ++ "  @io.println (@int.toString v)\n"
+      )
+      let (wOut2, _, _, wT2) = runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" false (Some false)) false
+      let _ = @test.assertTrue (@fs.exists wOut2)
+      let _ = @test.assertEq wT2.packagesCompiled 1
+      let (_, wMjs, wStatsJs, _) = runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" false (Some true)) false
+      let _ = @test.assertEq wStatsJs.packagesCached 0
+      let _ = @test.assertTrue (@fs.exists wMjs)
+      let (_, _, wStatsRel, _) = runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" true (Some true)) false
+      let _ = @test.assertEq wStatsRel.packagesCached 0
+      let _ = @proc.run "/bin/rm" ["-rf", tmp]
+      true
+    ) |> catch
+      | IoError { message } ->
+        let _ = @io.eprintln message
+        false
+  @test.assertTrue ok

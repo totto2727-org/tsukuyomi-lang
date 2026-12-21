@@ -20,7 +20,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const NS_INTERNAL_FN: u32 = 0;
 const NS_EXTERN_FN: u32 = 1;
@@ -67,6 +67,7 @@ pub struct ProgramCompiler<'a> {
     obj: &'a mut NativeObjectEmitter,
     user_symbols: BTreeMap<(u32, u32), String>,
     fn_indices: BTreeMap<String, (u32, u32)>,
+    defined_syms: BTreeSet<String>,
     ts_foreign_decls: Vec<MirWireTsForeignDecl>,
     fast_fns: BTreeMap<String, FastFnSig>,
     next_internal_id: u32,
@@ -86,6 +87,7 @@ impl<'a> ProgramCompiler<'a> {
             obj,
             user_symbols: BTreeMap::new(),
             fn_indices: BTreeMap::new(),
+            defined_syms: BTreeSet::new(),
             ts_foreign_decls: Vec::new(),
             fast_fns: BTreeMap::new(),
             next_internal_id: 0,
@@ -135,10 +137,11 @@ impl<'a> ProgramCompiler<'a> {
         let user_ref = builder
             .func
             .declare_imported_user_function(UserExternalName::new(ns, idx));
+        let colocated = self.defined_syms.contains(name);
         builder.import_function(ExtFuncData {
             name: ExternalName::User(user_ref),
             signature: sig_ref,
-            colocated: true,
+            colocated,
             patchable: false,
         })
     }
@@ -210,10 +213,31 @@ impl<'a> ProgramCompiler<'a> {
     pub fn compile_program(&mut self, program: &MirProgram) -> Result<(), String> {
         self.ts_foreign_decls = program.ts_foreign_decls.clone();
         self.fast_fns.clear();
+        self.defined_syms.clear();
+        for ef in &program.extern_fast_sigs {
+            if ef.ret_ty != ValTy::Val && ef.param_tys.iter().all(|t| *t != ValTy::Val) {
+                let fast_sym = format!("{}_fast", ef.symbol);
+                self.register_extern_fn(&ef.symbol);
+                self.register_extern_fn(&fast_sym);
+                self.fast_fns.insert(
+                    ef.symbol.clone(),
+                    FastFnSig {
+                        fast_sym,
+                        param_tys: ef.param_tys.clone(),
+                        ret_ty: ef.ret_ty,
+                        local_tys: Vec::new(),
+                        invariant_obj_params: Vec::new(),
+                        borrowed_param: Vec::new(),
+                    },
+                );
+            }
+        }
         for c in &program.closures {
+            self.defined_syms.insert(c.symbol.clone());
             self.register_internal_fn(&c.symbol);
         }
         for f in &program.functions {
+            self.defined_syms.insert(f.symbol.clone());
             self.register_internal_fn(&f.symbol);
             if f.is_fast
                 && f.param_tys.len() == f.params.len()
@@ -222,6 +246,7 @@ impl<'a> ProgramCompiler<'a> {
                 && f.param_tys.iter().all(|t| *t != ValTy::Val)
             {
                 let fast_sym = format!("{}_fast", f.symbol);
+                self.defined_syms.insert(fast_sym.clone());
                 self.register_internal_fn(&fast_sym);
                 self.fast_fns.insert(
                     f.symbol.clone(),
@@ -293,7 +318,7 @@ impl<'a> ProgramCompiler<'a> {
         let entry_fref = ctx.func.import_function(ExtFuncData {
             name: ExternalName::User(entry_name_ref),
             signature: entry_sig_ref,
-            colocated: true,
+            colocated: self.defined_syms.contains(entry_fn),
             patchable: false,
         });
 
@@ -619,10 +644,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             .builder
             .func
             .declare_imported_user_function(UserExternalName::new(ns, idx));
+        let colocated = self.compiler.defined_syms.contains(name);
         let fref = self.builder.import_function(ExtFuncData {
             name: ExternalName::User(user_ref),
             signature: sig_ref,
-            colocated: true,
+            colocated,
             patchable: false,
         });
         self.func_refs.insert(name.to_string(), fref);

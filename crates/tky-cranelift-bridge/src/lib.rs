@@ -12,6 +12,7 @@ pub mod wire;
 use crate::lower::ProgramCompiler;
 use crate::obj_emit::NativeObjectEmitter;
 use crate::wire::MirWireProgram;
+use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -72,8 +73,8 @@ pub fn emit_object_for_triple(
     Ok(bytes.len())
 }
 
-/// Compile a parsed `MirWireProgram` directly to a native host `.o` object file.
-pub fn emit_object(program: &MirWireProgram, object_path: &Path) -> Result<usize, String> {
+/// Build the host `OwnedTargetIsa` and `Triple` once so multi-object compilation reuses it.
+pub fn build_host_isa() -> Result<(OwnedTargetIsa, Triple), String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")
@@ -87,11 +88,19 @@ pub fn emit_object(program: &MirWireProgram, object_path: &Path) -> Result<usize
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("failed to build host TargetIsa: {}", e))?;
+    Ok((isa, Triple::host()))
+}
 
-    let triple = Triple::host();
-    let mut obj = NativeObjectEmitter::new(&triple)?;
+/// Compile a parsed `MirWireProgram` using a pre-built `OwnedTargetIsa` and `Triple`.
+pub fn emit_object_with_isa(
+    isa: &OwnedTargetIsa,
+    triple: &Triple,
+    program: &MirWireProgram,
+    object_path: &Path,
+) -> Result<usize, String> {
+    let mut obj = NativeObjectEmitter::new(triple)?;
     {
-        let mut compiler = ProgramCompiler::new(&isa, &mut obj);
+        let mut compiler = ProgramCompiler::new(isa, &mut obj);
         compiler.compile_program(program)?;
     }
 
@@ -105,6 +114,24 @@ pub fn emit_object(program: &MirWireProgram, object_path: &Path) -> Result<usize
     fs::write(object_path, &bytes)
         .map_err(|e| format!("failed to write object {}: {}", object_path.display(), e))?;
     Ok(bytes.len())
+}
+
+/// Compile a parsed `MirWireProgram` directly to a native host `.o` object file.
+pub fn emit_object(program: &MirWireProgram, object_path: &Path) -> Result<usize, String> {
+    let (isa, triple) = build_host_isa()?;
+    emit_object_with_isa(&isa, &triple, program, object_path)
+}
+
+/// Parse a `MirWireProgram` JSON string and emit a native host `.o` object file using a pre-built ISA.
+pub fn emit_object_from_json_with_isa(
+    isa: &OwnedTargetIsa,
+    triple: &Triple,
+    mir_json: &str,
+    object_path: &Path,
+) -> Result<usize, String> {
+    let program: MirWireProgram = serde_json::from_str(mir_json)
+        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    emit_object_with_isa(isa, triple, &program, object_path)
 }
 
 /// Parse a `MirWireProgram` JSON string and emit a native host `.o` object file at `object_path`.
@@ -1090,6 +1117,92 @@ mod tests {
         emit_object_for_triple(&program, &Triple::host(), &obj_path)
             .expect("CallForeignTs should emit");
         assert!(obj_path.is_file());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn separate_objects_link_cross_unit_fast_calls_zero_leaks() {
+        let tmp_dir = std::env::temp_dir().join(format!("tky_cl_multi_obj_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+
+        let rt_a = build_runtime_staticlib(&tmp_dir);
+        let obj_a = tmp_dir.join("pkg_a.o");
+        let obj_b = tmp_dir.join("pkg_b.o");
+        let bin_path = tmp_dir.join("multi_obj_bin");
+
+        let json_a = r#"{
+          "module_name": "pkg_a",
+          "entry_fn": "",
+          "functions": [
+            {
+              "symbol": "tky_fn_p0_add",
+              "params": ["p0", "p1"],
+              "locals_count": 3,
+              "ret_local": 2,
+              "is_fast": true,
+              "param_tys": ["Int", "Int"],
+              "ret_ty": "Int",
+              "local_tys": ["Int", "Int", "Int"],
+              "invariant_obj_params": [false, false],
+              "borrowed_param": [-1, -1],
+              "body": [
+                { "op": "AssignCopy", "dst": 0, "src": { "kind": "Param", "index": 0 } },
+                { "op": "AssignCopy", "dst": 1, "src": { "kind": "Param", "index": 1 } },
+                { "op": "Binary", "dst": 2, "binop": "Add", "lhs": 0, "rhs": 1 }
+              ]
+            }
+          ]
+        }"#;
+        let json_b = r#"{
+          "module_name": "pkg_b",
+          "entry_fn": "tky_entry_main",
+          "extern_fast_sigs": [
+            { "symbol": "tky_fn_p0_add", "param_tys": ["Int", "Int"], "ret_ty": "Int" }
+          ],
+          "functions": [
+            {
+              "symbol": "tky_entry_main",
+              "params": [],
+              "locals_count": 6,
+              "ret_local": 5,
+              "body": [
+                { "op": "ConstInt", "dst": 0, "value": 19 },
+                { "op": "ConstInt", "dst": 1, "value": 23 },
+                { "op": "CallDirect", "dst": 2, "symbol": "tky_fn_p0_add", "args": [0, 1] },
+                { "op": "CallBuiltin", "dst": 3, "builtin": "IntToString", "args": [2] },
+                { "op": "CallBuiltin", "dst": 4, "builtin": "IoPrintln", "args": [3] },
+                { "op": "ConstUnit", "dst": 5 }
+              ]
+            }
+          ]
+        }"#;
+
+        let (isa, triple) = build_host_isa().expect("host isa");
+        emit_object_from_json_with_isa(&isa, &triple, json_a, &obj_a).expect("emit pkg_a.o");
+        emit_object_from_json_with_isa(&isa, &triple, json_b, &obj_b).expect("emit pkg_b.o");
+
+        let link = Command::new("/usr/bin/clang")
+            .arg(&obj_a)
+            .arg(&obj_b)
+            .arg(&rt_a)
+            .arg("-lpthread")
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("link multi obj binary");
+        assert!(
+            link.status.success(),
+            "multi obj link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&bin_path).output().expect("run multi obj");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "stderr={}", stderr);
+        assert_eq!(stdout, "42\n");
+        assert!(!stderr.contains("PERCEUS RC LEAK"), "stderr={}", stderr);
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
