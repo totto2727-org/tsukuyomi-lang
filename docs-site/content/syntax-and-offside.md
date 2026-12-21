@@ -143,7 +143,7 @@ fn distX a b =
 pub   all   type   record   deriving   error   capability   layer
 fn    test  let    if       then       else    match        with
 raise catch true   false    where      requires ensures     flow
-multishot   handle foreign  and        or      not
+handle      foreign  and        or      not
 ```
 
 > [!WARNING]

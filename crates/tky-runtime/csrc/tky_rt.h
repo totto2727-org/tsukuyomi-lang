@@ -1,6 +1,10 @@
 #ifndef TKY_RT_H
 #define TKY_RT_H
 
+#ifndef TKY_RT_STATS
+#define TKY_RT_STATS 1
+#endif
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>

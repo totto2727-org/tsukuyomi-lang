@@ -1,6 +1,6 @@
 ---
 title: "Effect・Layer・ファイバ並行性"
-description: "行多相なエラー・ケーパビリティ (A ! E with R)、Layer / Scoped Layer の LIFO 解放、M:N ファイバ並行性、限定 multi-shot 継続。"
+description: "行多相なエラー・ケーパビリティ (A ! E with R)、Layer / Scoped Layer の LIFO 解放、M:N ファイバ並行性、ワンショット限定継続。"
 section: "言語仕様"
 order: 4
 slug: "effects-and-layers"
@@ -149,29 +149,22 @@ TKY_WORKERS=4 ./_build/bin/tky run examples/parallel_demo
 > [!NOTE]
 > スケジューラのウェイクアップ整合性は `specs/mn_scheduler_wakeup.tla`（TLA+）で、ファイバライフサイクルは `specs/runtime_fiber_lifecycle.fsl`（FSL 5）で検証されています。
 
-## オプトイン限定 Multi-Shot 継続 {#multishot}
+## ワンショット限定継続 (`handle`) {#one-shot-handle}
 
-バックトラックや探索など複数回再開が必要な場面に限り、`multishot capability` と `handle` による選択的 CPS 変換を利用できます（POPL 2024 制御フロー線形性検査と Perceus RC 対応）。通常の単発エフェクトには一切の CPS オーバーヘッドがかかりません。
+Tsukuyomi の限定継続は **one-shot（および tail-resumptive）のみ**に制限されています。`handle` アームの継続 `k` は最大 1 回までしか再開できず、静的に検出可能な複数回再開は型チェッカで拒否され、ファーストクラスにエスケープした継続の 2 回目の呼び出しは軽量な consumed フラグにより実行時にトラップされます。
 
 ```tky
-pub multishot capability Nondet {
-  choose : List Int -> Int
+pub capability Ask {
+  get : Unit -> Int
 }
 
-fn tryChoices : List Int -> Int -> (Int -> List Int) -> List Int
-fn tryChoices xs idx k =
-  if idx >= @list.len xs then []
-  else
-    let res = k (@list.get xs idx)
-    if @list.len res > 0 then res
-    else tryChoices xs (idx + 1) k
-
-pub fn solve : Unit -> List Int
-pub fn solve () =
+pub fn withDefault : Unit -> Int
+pub fn withDefault () =
   handle (
-    let a = Nondet.choose [3, 5, 7]
-    let b = Nondet.choose [3, 5, 7]
-    if a + b == 10 then [a, b] else []
+    let x = Ask.get ()
+    x + 10
   ) with
-    | Nondet.choose xs k -> tryChoices xs 0 k
+    | Ask.get _ k -> k 32
 ```
+
+非決定性探索やバックトラックのような複数回分岐は、言語コアの multi-shot 継続ではなく、ユーザーランドの `std/quote`（`Expr t`）＋ CPS インタプリタで記述します。

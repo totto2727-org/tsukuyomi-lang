@@ -1,0 +1,254 @@
+-- Bounded Small Pure MIR Inlining Pass
+-- Inlines small non-recursive leaf `! Never with {}` pure scalar helper
+-- functions (<= 16 MIR instructions, RC-neutral, non-escaping) prior to
+-- `_fast` analysis and Wasm/native lowering.
+
+fn inlineCountCostStmts : List MirStmt -> Int -> Int -> Int -> Int
+fn inlineCountCostStmts stmts i n acc =
+  if acc > 16 || i >= n then acc
+  else
+    let c = inlineCountCostStmt (@list.get stmts i) acc
+    inlineCountCostStmts stmts (i + 1) n c
+
+fn inlineCountCostArms : List MirMatchArm -> Int -> Int -> Int -> Int
+fn inlineCountCostArms arms i n acc =
+  if acc > 16 || i >= n then acc
+  else
+    let arm = @list.get arms i
+    let condOk =
+      match arm.cond with
+        | CondAlways -> true
+        | CondIntEq _ -> true
+        | CondBoolEq _ -> true
+        | _ -> false
+    if not condOk || @list.len arm.binds > 0 then 999
+    else
+      let c = inlineCountCostStmts arm.body 0 (@list.len arm.body) (acc + 1)
+      inlineCountCostArms arms (i + 1) n c
+
+fn inlineCountCostStmt : MirStmt -> Int -> Int
+fn inlineCountCostStmt stmt acc =
+  match stmt with
+    | MSafepoint -> acc
+    | MAssignCopy _ place ->
+      match place with
+        | PLocal _ -> acc + 1
+        | PParam _ -> acc + 1
+        | PCapture _ -> 999
+    | MConstInt _ _ -> acc + 1
+    | MConstBool _ _ -> acc + 1
+    | MConstUnit _ -> acc + 1
+    | MUnary _ _ _ -> acc + 1
+    | MBinary _ _ _ _ -> acc + 1
+    | MBinarySafe _ _ _ _ -> acc + 1
+    | MIf _ tb eb _ _ _ ->
+      let c1 = inlineCountCostStmts tb 0 (@list.len tb) (acc + 1)
+      inlineCountCostStmts eb 0 (@list.len eb) c1
+    | MMatch _ arms _ ->
+      inlineCountCostArms arms 0 (@list.len arms) (acc + 1)
+    | _ -> 999
+
+fn isInlineablePureScalar : MirFn -> String -> Bool
+fn isInlineablePureScalar f entryFn =
+  if f.symbol == entryFn then false
+  else
+    let cost = inlineCountCostStmts f.body 0 (@list.len f.body) 0
+    cost > 0 && cost <= 16
+
+fn collectInlineables : List MirFn -> String -> Int -> Int -> MutableMap String MirFn -> Unit
+fn collectInlineables fns entryFn lo hi out =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let f = @list.get fns lo
+    if isInlineablePureScalar f entryFn then
+      @mutableMap.set out f.symbol f
+    else ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = collectInlineables fns entryFn lo mid out
+    collectInlineables fns entryFn mid hi out
+
+fn remapInlineStmts : List MirStmt -> Int -> Int -> Int -> List Int -> MutableArray MirStmt -> Unit
+fn remapInlineStmts stmts i n base args out =
+  if i >= n then ()
+  else
+    let _ = remapInlineStmt (@list.get stmts i) base args out
+    remapInlineStmts stmts (i + 1) n base args out
+
+fn remapInlineArms : List MirMatchArm -> Int -> Int -> Int -> List Int -> MutableArray MirMatchArm -> List MirMatchArm
+fn remapInlineArms arms i n base args out =
+  if i >= n then @mutableArray.toList out
+  else
+    let arm = @list.get arms i
+    let bodyOut = @mutableArray.new ()
+    let _ = remapInlineStmts arm.body 0 (@list.len arm.body) base args bodyOut
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = arm.cond,
+      binds = [],
+      body = @mutableArray.toList bodyOut,
+      resultVal = base + arm.resultVal
+    })
+    remapInlineArms arms (i + 1) n base args out
+
+fn remapInlineStmt : MirStmt -> Int -> List Int -> MutableArray MirStmt -> Unit
+fn remapInlineStmt stmt base args out =
+  match stmt with
+    | MSafepoint -> ()
+    | MAssignCopy dst place ->
+      match place with
+        | PLocal id -> @mutableArray.push out (MAssignCopy (base + dst) (PLocal (base + id)))
+        | PParam idx -> @mutableArray.push out (MAssignCopy (base + dst) (PLocal (@list.get args idx)))
+        | PCapture _ -> ()
+    | MConstInt dst v -> @mutableArray.push out (MConstInt (base + dst) v)
+    | MConstBool dst v -> @mutableArray.push out (MConstBool (base + dst) v)
+    | MConstUnit dst -> @mutableArray.push out (MConstUnit (base + dst))
+    | MUnary dst op a -> @mutableArray.push out (MUnary (base + dst) op (base + a))
+    | MBinary dst op a b -> @mutableArray.push out (MBinary (base + dst) op (base + a) (base + b))
+    | MBinarySafe dst op a b -> @mutableArray.push out (MBinarySafe (base + dst) op (base + a) (base + b))
+    | MIf cond tb eb dst tv ev ->
+      let tbOut = @mutableArray.new ()
+      let ebOut = @mutableArray.new ()
+      let _ = remapInlineStmts tb 0 (@list.len tb) base args tbOut
+      let _ = remapInlineStmts eb 0 (@list.len eb) base args ebOut
+      @mutableArray.push out (MIf (base + cond) (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) (base + dst) (base + tv) (base + ev))
+    | MMatch scrut arms dst ->
+      let newArms = remapInlineArms arms 0 (@list.len arms) base args (@mutableArray.new ())
+      @mutableArray.push out (MMatch (base + scrut) newArms (base + dst))
+    | _ -> ()
+
+fn inlineDummyFn : Unit -> MirFn
+fn inlineDummyFn () = MirFn { symbol = "", paramCount = 0, localsCount = 0, body = [], retLocal = 0 }
+
+fn rewriteStmtsInline : MutableMap String MirFn -> String -> List MirStmt -> Int -> Int -> Ref -> MutableArray MirStmt -> Unit
+fn rewriteStmtsInline cands selfSym stmts i n nextLocal out =
+  if i >= n then ()
+  else
+    let stmt = @list.get stmts i
+    let _ =
+      match stmt with
+        | MCallDirect dst sym args envVar ->
+          if @str.len envVar == 0 && sym != selfSym && @mutableMap.has cands sym then
+            let callee = @mutableMap.getOr cands sym (inlineDummyFn ())
+            if @list.len args == callee.paramCount then
+              let base = @ref.get nextLocal
+              let _ = @ref.set nextLocal (base + callee.localsCount)
+              let _ = remapInlineStmts callee.body 0 (@list.len callee.body) base args out
+              @mutableArray.push out (MAssignCopy dst (PLocal (base + callee.retLocal)))
+            else
+              @mutableArray.push out stmt
+          else
+            @mutableArray.push out stmt
+        | MIf cond tb eb dst tv ev ->
+          let tbOut = @mutableArray.new ()
+          let ebOut = @mutableArray.new ()
+          let _ = rewriteStmtsInline cands selfSym tb 0 (@list.len tb) nextLocal tbOut
+          let _ = rewriteStmtsInline cands selfSym eb 0 (@list.len eb) nextLocal ebOut
+          @mutableArray.push out (MIf cond (@mutableArray.toList tbOut) (@mutableArray.toList ebOut) dst tv ev)
+        | MMatch scrut arms dst ->
+          let newArms = rewriteMatchArmsInline cands selfSym arms 0 (@list.len arms) nextLocal (@mutableArray.new ())
+          @mutableArray.push out (MMatch scrut newArms dst)
+        | MCatch tb tv errLoc arms dst ->
+          let tbOut = @mutableArray.new ()
+          let _ = rewriteStmtsInline cands selfSym tb 0 (@list.len tb) nextLocal tbOut
+          let newArms = rewriteCatchArmsInline cands selfSym arms 0 (@list.len arms) nextLocal (@mutableArray.new ())
+          @mutableArray.push out (MCatch (@mutableArray.toList tbOut) tv errLoc newArms dst)
+        | MWithLayerEnv ev bv lv body ->
+          let bOut = @mutableArray.new ()
+          let _ = rewriteStmtsInline cands selfSym body 0 (@list.len body) nextLocal bOut
+          @mutableArray.push out (MWithLayerEnv ev bv lv (@mutableArray.toList bOut))
+        | MStripMinedLoop idxL loL hiL stepL accL body ->
+          let bOut = @mutableArray.new ()
+          let _ = rewriteStmtsInline cands selfSym body 0 (@list.len body) nextLocal bOut
+          @mutableArray.push out (MStripMinedLoop idxL loL hiL stepL accL (@mutableArray.toList bOut))
+        | _ -> @mutableArray.push out stmt
+    rewriteStmtsInline cands selfSym stmts (i + 1) n nextLocal out
+
+fn rewriteMatchArmsInline : MutableMap String MirFn -> String -> List MirMatchArm -> Int -> Int -> Ref -> MutableArray MirMatchArm -> List MirMatchArm
+fn rewriteMatchArmsInline cands selfSym arms i n nextLocal out =
+  if i >= n then @mutableArray.toList out
+  else
+    let arm = @list.get arms i
+    let bOut = @mutableArray.new ()
+    let _ = rewriteStmtsInline cands selfSym arm.body 0 (@list.len arm.body) nextLocal bOut
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = arm.cond, binds = arm.binds, body = @mutableArray.toList bOut, resultVal = arm.resultVal
+    })
+    rewriteMatchArmsInline cands selfSym arms (i + 1) n nextLocal out
+
+fn rewriteCatchArmsInline : MutableMap String MirFn -> String -> List MirCatchArm -> Int -> Int -> Ref -> MutableArray MirCatchArm -> List MirCatchArm
+fn rewriteCatchArmsInline cands selfSym arms i n nextLocal out =
+  if i >= n then @mutableArray.toList out
+  else
+    let arm = @list.get arms i
+    let bOut = @mutableArray.new ()
+    let _ = rewriteStmtsInline cands selfSym arm.body 0 (@list.len arm.body) nextLocal bOut
+    let _ = @mutableArray.push out (MirCatchArm {
+      hasTag = arm.hasTag, errorTag = arm.errorTag, hasErrBind = arm.hasErrBind,
+      errBind = arm.errBind, fieldBinds = arm.fieldBinds, body = @mutableArray.toList bOut, resultVal = arm.resultVal
+    })
+    rewriteCatchArmsInline cands selfSym arms (i + 1) n nextLocal out
+
+fn inlineInFns : MutableMap String MirFn -> List MirFn -> Int -> Int -> MutableArray MirFn -> Unit
+fn inlineInFns cands fns lo hi out =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let f = @list.get fns lo
+    let nextLocal = @ref.new f.localsCount
+    let bOut = @mutableArray.new ()
+    let _ = rewriteStmtsInline cands f.symbol f.body 0 (@list.len f.body) nextLocal bOut
+    @mutableArray.push out (MirFn {
+      symbol = f.symbol,
+      paramCount = f.paramCount,
+      localsCount = @ref.get nextLocal,
+      body = @mutableArray.toList bOut,
+      retLocal = f.retLocal
+    })
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = inlineInFns cands fns lo mid out
+    inlineInFns cands fns mid hi out
+
+fn inlineInClosures : MutableMap String MirFn -> List MirClosureFn -> Int -> Int -> MutableArray MirClosureFn -> Unit
+fn inlineInClosures cands cs lo hi out =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    let c = @list.get cs lo
+    let nextLocal = @ref.new c.localsCount
+    let bOut = @mutableArray.new ()
+    let _ = rewriteStmtsInline cands c.symbol c.body 0 (@list.len c.body) nextLocal bOut
+    @mutableArray.push out (MirClosureFn {
+      symbol = c.symbol,
+      captureCount = c.captureCount,
+      paramCount = c.paramCount,
+      localsCount = @ref.get nextLocal,
+      body = @mutableArray.toList bOut,
+      retLocal = c.retLocal
+    })
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = inlineInClosures cands cs lo mid out
+    inlineInClosures cands cs mid hi out
+
+fn inlineSmallPureMir : MirProgram -> MirProgram
+fn inlineSmallPureMir prog =
+  let cands = @mutableMap.new ()
+  let _ = collectInlineables prog.functions prog.entryFn 0 (@list.len prog.functions) cands
+  if @mutableMap.len cands == 0 then prog
+  else
+    let newFns = @mutableArray.new ()
+    let newClos = @mutableArray.new ()
+    let _ = inlineInFns cands prog.functions 0 (@list.len prog.functions) newFns
+    let _ = inlineInClosures cands prog.closures 0 (@list.len prog.closures) newClos
+    MirProgram {
+      moduleName = prog.moduleName,
+      functions = @mutableArray.toList newFns,
+      closures = @mutableArray.toList newClos,
+      foreignDecls = prog.foreignDecls,
+      tsForeignDecls = prog.tsForeignDecls,
+      swiftForeignDecls = prog.swiftForeignDecls,
+      kotlinForeignDecls = prog.kotlinForeignDecls,
+      exports = prog.exports,
+      cSources = prog.cSources,
+      nativeLibs = prog.nativeLibs,
+      entryFn = prog.entryFn
+    }

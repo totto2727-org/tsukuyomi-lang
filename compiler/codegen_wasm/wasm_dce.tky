@@ -1,0 +1,515 @@
+-- Function-Level Wasm Module Reachability DCE & Index Remapper
+-- Computes transitive reachability from module exports (and table elements
+-- when call_indirect/return_call_indirect is reachable) across user functions,
+-- runtime helpers, host imports, globals, and function types, then rewrites
+-- every reachable function body, export, import, and element segment with
+-- compact remapped indices.
+
+fn dceReadUleb : MutableBuffer -> Ref -> Int
+fn dceReadUleb buf pos =
+  dceReadUlebLoop buf pos 0 0
+
+fn dceReadUlebLoop : MutableBuffer -> Ref -> Int -> Int -> Int
+fn dceReadUlebLoop buf pos res shift =
+  let p = @ref.get pos
+  let b = @mutableBuffer.byteAt buf p
+  let _ = @ref.set pos (p + 1)
+  let next = res + ((b % 128) * dcePow2 shift)
+  if b < 128 then next
+  else dceReadUlebLoop buf pos next (shift + 7)
+
+fn dcePow2 : Int -> Int
+fn dcePow2 n =
+  if n <= 0 then 1
+  else if n == 7 then 128
+  else if n == 14 then 16384
+  else if n == 21 then 2097152
+  else if n == 28 then 268435456
+  else 2 * dcePow2 (n - 1)
+
+fn dceSkipLeb : MutableBuffer -> Ref -> Unit
+fn dceSkipLeb buf pos =
+  let p = @ref.get pos
+  let b = @mutableBuffer.byteAt buf p
+  let _ = @ref.set pos (p + 1)
+  if b < 128 then ()
+  else dceSkipLeb buf pos
+
+fn dceSkipUlebs : MutableBuffer -> Ref -> Int -> Unit
+fn dceSkipUlebs buf pos count =
+  if count <= 0 then ()
+  else
+    let _ = dceSkipLeb buf pos
+    dceSkipUlebs buf pos (count - 1)
+
+fn dceCopyBytes : MutableBuffer -> Int -> Int -> MutableBuffer -> Unit
+fn dceCopyBytes src start endPos dst =
+  if start >= endPos then ()
+  else
+    let _ = @mutableBuffer.pushByte dst (@mutableBuffer.byteAt src start)
+    dceCopyBytes src (start + 1) endPos dst
+
+fn dceSkipLocalDecls : MutableBuffer -> Ref -> Int -> Unit
+fn dceSkipLocalDecls buf pos n =
+  if n <= 0 then ()
+  else
+    let _ = dceSkipLeb buf pos
+    let _ = @ref.set pos (@ref.get pos + 1)
+    dceSkipLocalDecls buf pos (n - 1)
+
+fn dceIsSimpleBlockType : Int -> Bool
+fn dceIsSimpleBlockType b =
+  b == 64 || b == 127 || b == 126 || b == 125 || b == 124 || b == 123 || b == 112 || b == 111
+
+fn dceScanBody :
+  MutableBuffer ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  Ref ->
+  Unit
+fn dceScanBody buf fnRefs globRefs typeRefs usesTable =
+  let n = @mutableBuffer.len buf
+  if n == 0 then ()
+  else
+    let pos = @ref.new 0
+    let nLoc = dceReadUleb buf pos
+    let _ = dceSkipLocalDecls buf pos nLoc
+    dceScanInstrs buf pos n fnRefs globRefs typeRefs usesTable
+
+fn dceScanInstrs :
+  MutableBuffer ->
+  Ref ->
+  Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  Ref ->
+  Unit
+fn dceScanInstrs buf pos endPos fnRefs globRefs typeRefs usesTable =
+  let p = @ref.get pos
+  if p >= endPos then ()
+  else
+    let opByte = @mutableBuffer.byteAt buf p
+    let _ = @ref.set pos (p + 1)
+    let _ =
+      if opByte == 2 || opByte == 3 || opByte == 4 then
+        let bt = @mutableBuffer.byteAt buf (@ref.get pos)
+        if dceIsSimpleBlockType bt then
+          @ref.set pos (@ref.get pos + 1)
+        else
+          let tidx = dceReadUleb buf pos
+          @mutableArray.push typeRefs tidx
+      else if opByte == 12 || opByte == 13 || opByte == 32 || opByte == 33 || opByte == 34 || opByte == 63 || opByte == 64 then
+        dceSkipLeb buf pos
+      else if opByte == 14 then
+        let cnt = dceReadUleb buf pos
+        dceSkipUlebs buf pos (cnt + 1)
+      else if opByte == 16 || opByte == 18 || opByte == 210 then
+        let fidx = dceReadUleb buf pos
+        @mutableArray.push fnRefs fidx
+      else if opByte == 17 || opByte == 19 then
+        let tidx = dceReadUleb buf pos
+        let _ = dceSkipLeb buf pos
+        let _ = @mutableArray.push typeRefs tidx
+        @ref.set usesTable 1
+      else if opByte == 28 then
+        let cnt = dceReadUleb buf pos
+        @ref.set pos (@ref.get pos + cnt)
+      else if opByte == 35 || opByte == 36 then
+        let gidx = dceReadUleb buf pos
+        @mutableArray.push globRefs gidx
+      else if opByte >= 40 && opByte <= 62 then
+        let _ = dceSkipLeb buf pos
+        dceSkipLeb buf pos
+      else if opByte == 65 || opByte == 66 || opByte == 208 then
+        dceSkipLeb buf pos
+      else if opByte == 67 then
+        @ref.set pos (@ref.get pos + 4)
+      else if opByte == 68 then
+        @ref.set pos (@ref.get pos + 8)
+      else if opByte == 252 then
+        let sub = dceReadUleb buf pos
+        if sub == 8 then
+          let _ = dceSkipLeb buf pos
+          @ref.set pos (@ref.get pos + 1)
+        else if sub == 9 || sub == 11 || sub == 13 || sub == 15 || sub == 16 || sub == 17 then
+          dceSkipLeb buf pos
+        else if sub == 10 || sub == 12 || sub == 14 then
+          let _ = dceSkipLeb buf pos
+          dceSkipLeb buf pos
+        else ()
+      else if opByte == 253 then
+        let sub = dceReadUleb buf pos
+        if (sub >= 0 && sub <= 11) || sub == 92 || sub == 93 then
+          let _ = dceSkipLeb buf pos
+          dceSkipLeb buf pos
+        else if sub == 12 || sub == 13 then
+          @ref.set pos (@ref.get pos + 16)
+        else if sub >= 21 && sub <= 34 then
+          @ref.set pos (@ref.get pos + 1)
+        else if sub >= 84 && sub <= 91 then
+          let _ = dceSkipLeb buf pos
+          let _ = dceSkipLeb buf pos
+          @ref.set pos (@ref.get pos + 1)
+        else ()
+      else ()
+    dceScanInstrs buf pos endPos fnRefs globRefs typeRefs usesTable
+
+fn dceRewriteBody :
+  MutableBuffer ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableBuffer
+fn dceRewriteBody buf funcMap globMap typeMap =
+  let n = @mutableBuffer.len buf
+  let out = @mutableBuffer.new ()
+  if n == 0 then out
+  else
+    let pos = @ref.new 0
+    let nLoc = dceReadUleb buf pos
+    let _ = dceSkipLocalDecls buf pos nLoc
+    let _ = dceCopyBytes buf 0 (@ref.get pos) out
+    let _ = dceRewriteInstrs buf pos n funcMap globMap typeMap out
+    out
+
+fn dceRewriteInstrs :
+  MutableBuffer ->
+  Ref ->
+  Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableBuffer ->
+  Unit
+fn dceRewriteInstrs buf pos endPos funcMap globMap typeMap out =
+  let p = @ref.get pos
+  if p >= endPos then ()
+  else
+    let opByte = @mutableBuffer.byteAt buf p
+    let _ = @ref.set pos (p + 1)
+    let _ = @mutableBuffer.pushByte out opByte
+    let _ =
+      if opByte == 2 || opByte == 3 || opByte == 4 then
+        let bt = @mutableBuffer.byteAt buf (@ref.get pos)
+        if dceIsSimpleBlockType bt then
+          let _ = @mutableBuffer.pushByte out bt
+          @ref.set pos (@ref.get pos + 1)
+        else
+          let tidx = dceReadUleb buf pos
+          writeUleb out (@mutableArray.get typeMap tidx)
+      else if opByte == 12 || opByte == 13 || opByte == 32 || opByte == 33 || opByte == 34 || opByte == 63 || opByte == 64 then
+        let s = @ref.get pos
+        let _ = dceSkipLeb buf pos
+        dceCopyBytes buf s (@ref.get pos) out
+      else if opByte == 14 then
+        let s = @ref.get pos
+        let cnt = dceReadUleb buf pos
+        let _ = dceSkipUlebs buf pos (cnt + 1)
+        dceCopyBytes buf s (@ref.get pos) out
+      else if opByte == 16 || opByte == 18 || opByte == 210 then
+        let fidx = dceReadUleb buf pos
+        writeUleb out (@mutableArray.get funcMap fidx)
+      else if opByte == 17 || opByte == 19 then
+        let tidx = dceReadUleb buf pos
+        let tabIdx = dceReadUleb buf pos
+        let _ = writeUleb out (@mutableArray.get typeMap tidx)
+        writeUleb out tabIdx
+      else if opByte == 28 then
+        let s = @ref.get pos
+        let cnt = dceReadUleb buf pos
+        let _ = @ref.set pos (@ref.get pos + cnt)
+        dceCopyBytes buf s (@ref.get pos) out
+      else if opByte == 35 || opByte == 36 then
+        let gidx = dceReadUleb buf pos
+        writeUleb out (@mutableArray.get globMap gidx)
+      else if opByte >= 40 && opByte <= 62 then
+        let s = @ref.get pos
+        let _ = dceSkipLeb buf pos
+        let _ = dceSkipLeb buf pos
+        dceCopyBytes buf s (@ref.get pos) out
+      else if opByte == 65 || opByte == 66 || opByte == 208 then
+        let s = @ref.get pos
+        let _ = dceSkipLeb buf pos
+        dceCopyBytes buf s (@ref.get pos) out
+      else if opByte == 67 then
+        let s = @ref.get pos
+        let _ = @ref.set pos (s + 4)
+        dceCopyBytes buf s (s + 4) out
+      else if opByte == 68 then
+        let s = @ref.get pos
+        let _ = @ref.set pos (s + 8)
+        dceCopyBytes buf s (s + 8) out
+      else if opByte == 252 then
+        let s = @ref.get pos
+        let sub = dceReadUleb buf pos
+        let _ =
+          if sub == 8 then
+            let _ = dceSkipLeb buf pos
+            @ref.set pos (@ref.get pos + 1)
+          else if sub == 9 || sub == 11 || sub == 13 || sub == 15 || sub == 16 || sub == 17 then
+            dceSkipLeb buf pos
+          else if sub == 10 || sub == 12 || sub == 14 then
+            let _ = dceSkipLeb buf pos
+            dceSkipLeb buf pos
+          else ()
+        dceCopyBytes buf s (@ref.get pos) out
+      else if opByte == 253 then
+        let s = @ref.get pos
+        let sub = dceReadUleb buf pos
+        let _ =
+          if (sub >= 0 && sub <= 11) || sub == 92 || sub == 93 then
+            let _ = dceSkipLeb buf pos
+            dceSkipLeb buf pos
+          else if sub == 12 || sub == 13 then
+            @ref.set pos (@ref.get pos + 16)
+          else if sub >= 21 && sub <= 34 then
+            @ref.set pos (@ref.get pos + 1)
+          else if sub >= 84 && sub <= 91 then
+            let _ = dceSkipLeb buf pos
+            let _ = dceSkipLeb buf pos
+            @ref.set pos (@ref.get pos + 1)
+          else ()
+        dceCopyBytes buf s (@ref.get pos) out
+      else ()
+    dceRewriteInstrs buf pos endPos funcMap globMap typeMap out
+
+fn dceInitIntArr : MutableArray Int -> Int -> Int -> Unit
+fn dceInitIntArr arr n val =
+  if n <= 0 then ()
+  else
+    let _ = @mutableArray.push arr val
+    dceInitIntArr arr (n - 1) val
+
+fn dceEnqueueFunc : Int -> MutableArray Int -> MutableArray Int -> Unit
+fn dceEnqueueFunc fidx liveFunc queue =
+  if fidx >= 0 && fidx < @mutableArray.len liveFunc && @mutableArray.get liveFunc fidx == 0 then
+    let _ = @mutableArray.set liveFunc fidx 1
+    @mutableArray.push queue fidx
+  else ()
+
+fn dceSeedExports : MutableArray ExportEntry -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Unit
+fn dceSeedExports exps i n liveFunc liveGlob queue =
+  if i >= n then ()
+  else
+    let ex = @mutableArray.get exps i
+    let _ =
+      if ex.kind == 0 then dceEnqueueFunc ex.index liveFunc queue
+      else if ex.kind == 3 && ex.index >= 0 && ex.index < @mutableArray.len liveGlob then
+        @mutableArray.set liveGlob ex.index 1
+      else ()
+    dceSeedExports exps (i + 1) n liveFunc liveGlob queue
+
+fn dceEnqueueAll : MutableArray Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit
+fn dceEnqueueAll refs i n liveFunc queue =
+  if i >= n then ()
+  else
+    let _ = dceEnqueueFunc (@mutableArray.get refs i) liveFunc queue
+    dceEnqueueAll refs (i + 1) n liveFunc queue
+
+fn dceMarkAll : MutableArray Int -> Int -> Int -> MutableArray Int -> Unit
+fn dceMarkAll refs i n liveArr =
+  if i >= n then ()
+  else
+    let idx = @mutableArray.get refs i
+    let _ = if idx >= 0 && idx < @mutableArray.len liveArr then @mutableArray.set liveArr idx 1 else ()
+    dceMarkAll refs (i + 1) n liveArr
+
+fn dceBfsLoop :
+  WasmMod ->
+  Int ->
+  MutableArray Int ->
+  Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  Ref ->
+  Unit
+fn dceBfsLoop m numImports queue qIdx liveFunc liveGlob liveType usesTable =
+  if qIdx >= @mutableArray.len queue then ()
+  else
+    let fidx = @mutableArray.get queue qIdx
+    let _ =
+      if fidx < numImports then
+        let imp = @mutableArray.get m.imports fidx
+        @mutableArray.set liveType imp.typeIdx 1
+      else
+        let defIdx = fidx - numImports
+        let tidx = @mutableArray.get m.funcTypes defIdx
+        let _ = @mutableArray.set liveType tidx 1
+        let fnRefs = @mutableArray.new ()
+        let globRefs = @mutableArray.new ()
+        let typeRefs = @mutableArray.new ()
+        let _ = dceScanBody (@mutableArray.get m.funcBodies defIdx) fnRefs globRefs typeRefs usesTable
+        let _ = dceEnqueueAll fnRefs 0 (@mutableArray.len fnRefs) liveFunc queue
+        let _ = dceMarkAll globRefs 0 (@mutableArray.len globRefs) liveGlob
+        dceMarkAll typeRefs 0 (@mutableArray.len typeRefs) liveType
+    dceBfsLoop m numImports queue (qIdx + 1) liveFunc liveGlob liveType usesTable
+
+fn dceBuildCompactTypes : MutableArray FuncType -> MutableArray Int -> Int -> Int -> MutableArray FuncType -> MutableArray Int -> Unit
+fn dceBuildCompactTypes oldTypes liveType i n newTypes typeMap =
+  if i >= n then ()
+  else
+    let _ =
+      if @mutableArray.get liveType i != 0 then
+        let newIdx = @mutableArray.len newTypes
+        let _ = @mutableArray.set typeMap i newIdx
+        @mutableArray.push newTypes (@mutableArray.get oldTypes i)
+      else ()
+    dceBuildCompactTypes oldTypes liveType (i + 1) n newTypes typeMap
+
+fn dceBuildCompactImports : MutableArray ImportEntry -> MutableArray Int -> MutableArray Int -> Int -> Int -> MutableArray ImportEntry -> MutableArray Int -> Unit
+fn dceBuildCompactImports oldImps liveFunc typeMap i n newImps funcMap =
+  if i >= n then ()
+  else
+    let _ =
+      if @mutableArray.get liveFunc i != 0 then
+        let oldImp = @mutableArray.get oldImps i
+        let newIdx = @mutableArray.len newImps
+        let _ = @mutableArray.set funcMap i newIdx
+        @mutableArray.push newImps (ImportEntry {
+          modName = oldImp.modName,
+          fieldName = oldImp.fieldName,
+          typeIdx = @mutableArray.get typeMap oldImp.typeIdx
+        })
+      else ()
+    dceBuildCompactImports oldImps liveFunc typeMap (i + 1) n newImps funcMap
+
+fn dceAssignDefFuncIndices : Int -> Int -> MutableArray Int -> Int -> Int -> Ref -> MutableArray Int -> Unit
+fn dceAssignDefFuncIndices numOldImps numDefs liveFunc i n nextFidx funcMap =
+  if i >= n then ()
+  else
+    let oldFidx = numOldImps + i
+    let _ =
+      if @mutableArray.get liveFunc oldFidx != 0 then
+        let nf = @ref.get nextFidx
+        let _ = @ref.set nextFidx (nf + 1)
+        @mutableArray.set funcMap oldFidx nf
+      else ()
+    dceAssignDefFuncIndices numOldImps numDefs liveFunc (i + 1) n nextFidx funcMap
+
+fn dceBuildCompactGlobals : MutableArray GlobalEntry -> MutableArray Int -> Int -> Int -> MutableArray GlobalEntry -> MutableArray Int -> Unit
+fn dceBuildCompactGlobals oldGlobs liveGlob i n newGlobs globMap =
+  if i >= n then ()
+  else
+    let _ =
+      if @mutableArray.get liveGlob i != 0 then
+        let newIdx = @mutableArray.len newGlobs
+        let _ = @mutableArray.set globMap i newIdx
+        @mutableArray.push newGlobs (@mutableArray.get oldGlobs i)
+      else ()
+    dceBuildCompactGlobals oldGlobs liveGlob (i + 1) n newGlobs globMap
+
+fn dceBuildCompactDefs :
+  WasmMod ->
+  Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  MutableArray Int ->
+  Int ->
+  Int ->
+  MutableArray Int ->
+  MutableArray MutableBuffer ->
+  Unit
+fn dceBuildCompactDefs m numOldImps liveFunc funcMap globMap typeMap i n newFuncTypes newFuncBodies =
+  if i >= n then ()
+  else
+    let oldFidx = numOldImps + i
+    let _ =
+      if @mutableArray.get liveFunc oldFidx != 0 then
+        let oldTidx = @mutableArray.get m.funcTypes i
+        let _ = @mutableArray.push newFuncTypes (@mutableArray.get typeMap oldTidx)
+        let rewritten = dceRewriteBody (@mutableArray.get m.funcBodies i) funcMap globMap typeMap
+        @mutableArray.push newFuncBodies rewritten
+      else ()
+    dceBuildCompactDefs m numOldImps liveFunc funcMap globMap typeMap (i + 1) n newFuncTypes newFuncBodies
+
+fn dceRemapExports : MutableArray ExportEntry -> MutableArray Int -> MutableArray Int -> Int -> Int -> MutableArray ExportEntry -> Unit
+fn dceRemapExports oldExps funcMap globMap i n newExps =
+  if i >= n then ()
+  else
+    let ex = @mutableArray.get oldExps i
+    let newIdx =
+      if ex.kind == 0 then @mutableArray.get funcMap ex.index
+      else if ex.kind == 3 then @mutableArray.get globMap ex.index
+      else ex.index
+    let _ = @mutableArray.push newExps (ExportEntry { name = ex.name, kind = ex.kind, index = newIdx })
+    dceRemapExports oldExps funcMap globMap (i + 1) n newExps
+
+fn dceRemapTableFuncs : MutableArray Int -> MutableArray Int -> Int -> Int -> MutableArray Int -> Unit
+fn dceRemapTableFuncs oldTab funcMap i n newTab =
+  if i >= n then ()
+  else
+    let oldFidx = @mutableArray.get oldTab i
+    let _ = @mutableArray.push newTab (@mutableArray.get funcMap oldFidx)
+    dceRemapTableFuncs oldTab funcMap (i + 1) n newTab
+
+fn dceWasmModule : WasmMod -> WasmMod
+fn dceWasmModule m =
+  let numImports = @mutableArray.len m.imports
+  let numDefs = @mutableArray.len m.funcTypes
+  let totalFuncs = numImports + numDefs
+  let numGlobs = @mutableArray.len m.globals
+  let numTypes = @mutableArray.len m.types
+  let liveFunc = @mutableArray.new ()
+  let liveGlob = @mutableArray.new ()
+  let liveType = @mutableArray.new ()
+  let _ = dceInitIntArr liveFunc totalFuncs 0
+  let _ = dceInitIntArr liveGlob numGlobs 0
+  let _ = dceInitIntArr liveType numTypes 0
+  let queue = @mutableArray.new ()
+  let _ = dceSeedExports m.exports 0 (@mutableArray.len m.exports) liveFunc liveGlob queue
+  let usesTable = @ref.new 0
+  let _ = dceBfsLoop m numImports queue 0 liveFunc liveGlob liveType usesTable
+  let _ =
+    if @ref.get usesTable != 0 then
+      let startIdx = @mutableArray.len queue
+      let _ = dceEnqueueAll m.tableFuncs 0 (@mutableArray.len m.tableFuncs) liveFunc queue
+      dceBfsLoop m numImports queue startIdx liveFunc liveGlob liveType usesTable
+    else ()
+
+  let newTypes = @mutableArray.new ()
+  let typeMap = @mutableArray.new ()
+  let _ = dceInitIntArr typeMap numTypes (-1)
+  let _ = dceBuildCompactTypes m.types liveType 0 numTypes newTypes typeMap
+
+  let newImps = @mutableArray.new ()
+  let funcMap = @mutableArray.new ()
+  let _ = dceInitIntArr funcMap totalFuncs (-1)
+  let _ = dceBuildCompactImports m.imports liveFunc typeMap 0 numImports newImps funcMap
+
+  let nextFidx = @ref.new (@mutableArray.len newImps)
+  let _ = dceAssignDefFuncIndices numImports numDefs liveFunc 0 numDefs nextFidx funcMap
+
+  let newGlobs = @mutableArray.new ()
+  let globMap = @mutableArray.new ()
+  let _ = dceInitIntArr globMap numGlobs (-1)
+  let _ = dceBuildCompactGlobals m.globals liveGlob 0 numGlobs newGlobs globMap
+
+  let newFuncTypes = @mutableArray.new ()
+  let newFuncBodies = @mutableArray.new ()
+  let _ = dceBuildCompactDefs m numImports liveFunc funcMap globMap typeMap 0 numDefs newFuncTypes newFuncBodies
+
+  let newExps = @mutableArray.new ()
+  let _ = dceRemapExports m.exports funcMap globMap 0 (@mutableArray.len m.exports) newExps
+
+  let newTab = @mutableArray.new ()
+  let _ =
+    if @ref.get usesTable != 0 then
+      dceRemapTableFuncs m.tableFuncs funcMap 0 (@mutableArray.len m.tableFuncs) newTab
+    else ()
+
+  WasmMod {
+    types = newTypes,
+    typeMap = @mutableMap.new (),
+    imports = newImps,
+    funcTypes = newFuncTypes,
+    funcBodies = newFuncBodies,
+    globals = newGlobs,
+    exports = newExps,
+    tableFuncs = newTab,
+    dataSegs = m.dataSegs,
+    initPages = m.initPages
+  }
