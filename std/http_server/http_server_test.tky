@@ -199,3 +199,99 @@ test "withScopedServer closes cleanly on exit and fiber cancellation" =
       |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ("err", true)
   let _ = @test.assertEq timedOut "timed-out"
   @test.assertTrue (not stillRunning)
+
+test "Http2FrameDosGuard enforces Rapid Reset, CONTINUATION flood, and HPACK table caps" =
+  let defCfg = @http_server.defaultHttp2HardeningConfig ()
+  let _ =
+    match @http_server.validateHttp2HardeningConfig defCfg with
+      | @result.Ok () -> ()
+      | @result.Err _ -> @test.assertTrue false
+  let cfg = @http_server.Http2HardeningConfig {
+    maxConcurrentStreams = 2,
+    maxResetStreamsPerWindow = 2,
+    resetWindowMs = 1000,
+    maxContinuationFrames = 2,
+    maxHeaderListSize = 1024,
+    maxHeaderCount = 8,
+    maxDynamicTableSize = 4096,
+    maxDecodedHeaderBytes = 1024
+  }
+  -- Rapid Reset triggers EnhanceYourCalm
+  let s0 = @http_server.h2GuardInit cfg
+  let (s1, ok1) = @http_server.h2GuardOnStreamOpen s0
+  let (s2, ok2) = @http_server.h2GuardOnResetStream s1
+  let (s3, ok3) = @http_server.h2GuardOnStreamOpen s2
+  let (s4, ok4) = @http_server.h2GuardOnResetStream s3
+  let (s5, ok5) = @http_server.h2GuardOnStreamOpen s4
+  let (s6, ok6) = @http_server.h2GuardOnResetStream s5
+  let _ = @test.assertTrue (ok1 && ok2 && ok3 && ok4 && ok5 && (not ok6))
+  let _ = @test.assertEq (@http_server.h2PhaseName s6.phase) "ClosedGoAway"
+  let _ = @test.assertEq (@http_server.h2ErrorCodeName s6.errorCode) "EnhanceYourCalm"
+  -- CONTINUATION flood triggers EnhanceYourCalm
+  let h0 = @http_server.h2GuardInit cfg
+  let (h1, hok1) = @http_server.h2GuardOnHeadersStart h0 1 64
+  let (h2, hok2) = @http_server.h2GuardOnContinuation h1 1 32 false
+  let (h3, hok3) = @http_server.h2GuardOnContinuation h2 1 32 false
+  let (h4, hok4) = @http_server.h2GuardOnContinuation h3 1 32 true
+  let _ = @test.assertTrue (hok1 && hok2 && hok3 && (not hok4))
+  let _ = @test.assertEq (@http_server.h2ErrorCodeName h4.errorCode) "EnhanceYourCalm"
+  -- HPACK dynamic table bomb triggers CompressionError
+  let t0 = @http_server.h2GuardInit cfg
+  let (t1, tok1) = @http_server.h2GuardOnDynamicTableUpdate t0 4096
+  let (t2, tok2) = @http_server.h2GuardOnDynamicTableUpdate t1 4097
+  let _ = @test.assertTrue (tok1 && (not tok2))
+  @test.assertEq (@http_server.h2ErrorCodeName t2.errorCode) "CompressionError"
+
+test "LoopbackHttpServerLayer serves real loopback socket via HttpRouter and @fiber.zip" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_server.LoopbackHttpServerLayer
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerGet r "/live/:name" (@http_server.HttpHandler (\req ->
+        let nm = @map.getOr (@http_server.requestPathParams req) "name" ""
+        @http_server.responseText 200 ("hi:" ++ nm)
+      )))
+  let (served, respStatus, respBody, totalReqs) =
+    (
+      let _ = @http_server.LoopbackHttpServer.mount router
+      let url = @http_server.LoopbackHttpServer.baseUrl () ++ "/live/tsukuyomi"
+      let (sv, rpPair) =
+        @fiber.zip
+          (\() ->
+            (@http_server.LoopbackHttpServer.serveNext 5000)
+              |> catch
+                | @http_server.HttpServerError { kind = _, status = _, message = _ } -> false)
+          (\() ->
+            let r =
+              (@http_tls.sendDefault (@platform.httpGet url))
+                |> catch
+                  | @platform.HttpError { kind = _, status = s, message = m } ->
+                    @platform.HttpResponse { headers = @map.empty (), body = m, status = s }
+            let @platform.HttpResponse { headers = _, body = rb, status = rs } = r
+            (rs, rb))
+      let (rs, rb) = rpPair
+      let st =
+        (@http_server.LoopbackHttpServer.stats ())
+          |> catch
+            | @http_server.HttpServerError { kind = _, status = _, message = _ } ->
+              @http_tls.LoopbackServerStats {
+                acceptedConnections = 0,
+                totalRequests = 0,
+                h1Requests = 0,
+                h2Requests = 0,
+                rejectedRapidResets = 0,
+                rejectedHeaderFloods = 0
+              }
+      (sv, rs, rb, st.totalRequests)
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = m } -> (false, s, m, 0)
+  let _ = @test.assertTrue served
+  let _ = @test.assertEq respStatus 200
+  let _ = @test.assertEq respBody "hi:tsukuyomi"
+  @test.assertEq totalReqs 1

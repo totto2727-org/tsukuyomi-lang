@@ -146,6 +146,13 @@ ael.Invariant("std_p2c_cred_and_core_security") {
     scope = [ref.component("std_p2_services")]
 }
 
+ael.Invariant("std_http_tls_security_and_h2_dos_guards") {
+    title = "HTTP/TLS SSRF, header injection, redirect stripping, and HTTP/2 DoS guards"
+    statement = "HTTP/TLS clients allow only http/https schemes, reject CR/LF/NUL headers, strip Authorization and Cookie on cross-origin redirects, enforce timeouts and streaming body limits, and HTTP/2 servers bound streams, Rapid Reset bursts, CONTINUATION frames, and HPACK dynamic tables."
+    category = "security"
+    scope = [ref.component("std_p2_services")]
+}
+
 ael.Invariant("std_p3_archive_dns_proto_mcp_safety") {
     title = "P3-A/P3-B archive traversal guard, DNS pointer loops, Protobuf, and MCP lifecycle"
     statement = "TAR/ZIP reject path traversal and verify checksums, Deque/Heap preserve ordering, DNS bounds compression jumps, Protobuf round-trips wire fields losslessly, and MCP gates session capabilities via Scope."
@@ -301,6 +308,7 @@ ael.Component("std_p2_services") {
     preserves = [
         ref.invariant("std_p2a_p2b_service_and_algorithm_contracts"),
         ref.invariant("std_p2c_cred_and_core_security"),
+        ref.invariant("std_http_tls_security_and_h2_dos_guards"),
     ]
 }
 
@@ -496,6 +504,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("bridges/swift/**", "Swift 6.3 zero-copy IBSL v1 bridge"),
         impl.glob("bridges/kotlin/**", "Kotlin/JNI DirectByteBuffer bridge and pthread trampoline"),
         impl.glob("crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
+        impl.glob("crates/tky-tls-bridge/**", "Selective rustls + HTTP/2 + loopback transport C-ABI bridge"),
         impl.glob("crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Caseyard C-ABI bridge"),
         impl.glob("crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
         impl.glob("crates/tky-ibex-bridge/**", "Optional expo/ibex CapSec foreign ts staticlib bridge"),
@@ -504,6 +513,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh", "Swift 6.3 zero-copy IBSL v1 Slab, async throws, AppKit host, and live_allocations == 0 E2E"),
         impl.file("examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh", "Kotlin/JNI DirectByteBuffer Slab, pthread trampoline, Android view host, and live_allocations == 0 E2E"),
         impl.file("crates/tky-sqlite-bridge/src/lib.rs", "SQLite bridge unit and memory/file persistence tests"),
+        impl.file("crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 + loopback transport bridge unit and integration tests"),
         impl.file("crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs VM snapshot/clone/exec/tar/isolation integration tests"),
         impl.file("crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
     ]
@@ -909,6 +919,7 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.glob("specs/std_p2a_obs_service/**", "Formal FSL 5 specs for HTTP router, metrics, OTEL spans, and RPC streams"),
         impl.glob("specs/std_p2b_num_graph_parser_i18n/**", "Formal FSL 5 specs for graph, i18n, decimal/rational math, and chunk parser"),
         impl.glob("specs/std_p2c_cred_core/**", "Formal FSL 5 specs for JWT verification, cron monotonicity, semaphores, and weighted cache"),
+        impl.glob("specs/std_http_tls/**", "Formal FSL 5 specs for HTTP/TLS client security guards and HTTP/2 DoS defenses"),
     ]
     verified_by = [
         impl.file("specs/std_p2a_obs_service/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
@@ -937,6 +948,11 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("std/parser/parser_test.tky", "@parser unit tests"),
         impl.file("std/cred/cred_test.tky", "@cred unit tests"),
         impl.file("std/datetime/datetime_test.tky", "@datetime unit tests"),
+        impl.file("specs/std_http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
+        impl.file("specs/std_http_tls/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
+        impl.file("examples/std_http_tls_proof/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
+        impl.file("crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 bridge tests"),
+        impl.file("std/http_tls/http_tls_test.tky", "@http_tls unit tests"),
     ]
 }
 
@@ -963,6 +979,16 @@ impl.Bind(ref.invariant("std_p2c_cred_and_core_security")) {
         impl.file("specs/std_p2c_cred_core/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
         impl.file("examples/std_p2c_cred_core_proof/integration_test.tky", "P2-C integration tests"),
         impl.file("examples/std_p2c_cred_core_proof/pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_http_tls_security_and_h2_dos_guards")) {
+    verified_by = [
+        impl.file("specs/std_http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
+        impl.file("specs/std_http_tls/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
+        impl.file("examples/std_http_tls_proof/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
+        impl.file("crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 bridge tests"),
+        impl.file("std/http_tls/http_tls_test.tky", "@http_tls unit tests"),
     ]
 }
 

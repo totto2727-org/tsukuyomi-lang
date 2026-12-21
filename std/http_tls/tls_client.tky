@@ -1,0 +1,258 @@
+-- Native rustls + HTTP/2 client layer implementation backed by crates/tky-tls-bridge.
+-- All foreign rust declarations are package-private so MIR DCE strips them when unused.
+
+foreign rust "tky_tls_http_send" fn rtTlsHttpSend : String -> String
+foreign rust "tky_tls_client_pool_clear" fn rtTlsClientPoolClear : Unit -> String
+
+pub capability HttpClientConfigProvider {
+  config : Unit -> HttpClientConfig ! Never
+}
+
+pub layer DefaultHttpClientConfigLayer : HttpClientConfigProvider = {
+  config = \_ -> defaultHttpClientConfig ()
+}
+
+pub capability DetailedHttpClient {
+  sendDetailed : @platform.HttpRequest -> HttpDetailedResponse ! [@platform.HttpError]
+}
+
+fn jsonFieldStr : @json.JsonValue -> String -> String
+fn jsonFieldStr obj key =
+  match @json.getField obj key with
+    | @option.Some v ->
+      match v with
+        | @json.JString s -> s
+        | _ -> ""
+    | @option.None -> ""
+
+fn jsonFieldInt : @json.JsonValue -> String -> Int
+fn jsonFieldInt obj key =
+  match @json.getField obj key with
+    | @option.Some v ->
+      match v with
+        | @json.JInt n -> n
+        | _ -> 0
+    | @option.None -> 0
+
+fn jsonFieldBool : @json.JsonValue -> String -> Bool
+fn jsonFieldBool obj key =
+  match @json.getField obj key with
+    | @option.Some v ->
+      match v with
+        | @json.JBool b -> b
+        | _ -> false
+    | @option.None -> false
+
+fn jsonHeadersToMap : @json.JsonValue -> Map String String
+fn jsonHeadersToMap j =
+  match j with
+    | @json.JObject fields ->
+      let ks = @map.keys fields
+      jsonHeadersLoop fields ks 0 (@list.len ks) (@mutableMap.new ())
+    | _ -> @map.empty ()
+
+fn jsonHeadersLoop : Map String @json.JsonValue -> List String -> Int -> Int -> MutableMap String String -> Map String String
+fn jsonHeadersLoop src ks i n dst =
+  if i >= n then @mutableMap.toMap dst
+  else
+    let k = @list.get ks i
+    let v =
+      match @map.getOr src k @json.JNull with
+        | @json.JString s -> s
+        | _ -> ""
+    let _ = @mutableMap.set dst k v
+    jsonHeadersLoop src ks (i + 1) n dst
+
+fn mapToJsonObj : Map String String -> @json.JsonValue
+fn mapToJsonObj m =
+  let ks = @map.keys m
+  mapToJsonLoop m ks 0 (@list.len ks) (@mutableMap.new ())
+
+fn mapToJsonLoop : Map String String -> List String -> Int -> Int -> MutableMap String @json.JsonValue -> @json.JsonValue
+fn mapToJsonLoop src ks i n dst =
+  if i >= n then @json.JObject (@mutableMap.toMap dst)
+  else
+    let k = @list.get ks i
+    let v = @map.getOr src k ""
+    let _ = @mutableMap.set dst k (@json.JString v)
+    mapToJsonLoop src ks (i + 1) n dst
+
+fn mapBridgeErrorKind : String -> @platform.HttpErrorKind
+fn mapBridgeErrorKind code =
+  if code == "invalid_url" || code == "header_injection" || code == "invalid_input" then
+    @platform.InvalidUrl
+  else if code == "timeout" then
+    @platform.Timeout
+  else if code == "bad_response" || code == "body_too_large" || code == "redirect_limit" then
+    @platform.BadResponse
+  else
+    @platform.ConnectionFailed
+
+fn encodeSendRequest : @platform.HttpRequest -> HttpClientConfig -> String
+fn encodeSendRequest req cfg =
+  let @platform.HttpRequest { headers, body, method, url } = req
+  let effMethod = if @str.len method == 0 then "GET" else method
+  let out = @mutableMap.new ()
+  let _ = @mutableMap.set out "method" (@json.JString effMethod)
+  let _ = @mutableMap.set out "url" (@json.JString url)
+  let _ = @mutableMap.set out "headers" (mapToJsonObj headers)
+  let _ = @mutableMap.set out "body" (@json.JString body)
+  let _ = @mutableMap.set out "connect_timeout_ms" (@json.JInt cfg.connectTimeoutMs)
+  let _ = @mutableMap.set out "total_timeout_ms" (@json.JInt cfg.totalTimeoutMs)
+  let _ = @mutableMap.set out "max_redirects" (@json.JInt cfg.maxRedirects)
+  let _ = @mutableMap.set out "max_response_body_bytes" (@json.JInt cfg.maxResponseBodyBytes)
+  let _ = @mutableMap.set out "allow_http2" (@json.JBool cfg.allowHttp2)
+  let _ = @mutableMap.set out "ignore_env_proxy" (@json.JBool cfg.ignoreEnvProxy)
+  let _ = if @str.len cfg.caCertPem > 0 then @mutableMap.set out "ca_cert_pem" (@json.JString cfg.caCertPem) else ()
+  let _ = if @str.len cfg.sslCertFile > 0 then @mutableMap.set out "ssl_cert_file" (@json.JString cfg.sslCertFile) else ()
+  let _ = if @str.len cfg.sslCertDir > 0 then @mutableMap.set out "ssl_cert_dir" (@json.JString cfg.sslCertDir) else ()
+  let _ = if @str.len cfg.httpProxy > 0 then @mutableMap.set out "http_proxy" (@json.JString cfg.httpProxy) else ()
+  let _ = if @str.len cfg.httpsProxy > 0 then @mutableMap.set out "https_proxy" (@json.JString cfg.httpsProxy) else ()
+  let _ = if @str.len cfg.noProxy > 0 then @mutableMap.set out "no_proxy" (@json.JString cfg.noProxy) else ()
+  let _ = if @str.len cfg.poolKey > 0 then @mutableMap.set out "pool_key" (@json.JString cfg.poolKey) else ()
+  @json.stringify (@json.JObject (@mutableMap.toMap out))
+
+fn decodeSendResponse : String -> HttpDetailedResponse ! [@platform.HttpError]
+fn decodeSendResponse raw =
+  match @json.parse raw with
+    | @result.Err msg ->
+      raise (@platform.HttpError {
+        kind = @platform.BadResponse,
+        status = 0,
+        message = "invalid TLS bridge JSON response: " ++ msg
+      })
+    | @result.Ok val ->
+      if not (jsonFieldBool val "ok") then
+        let code = jsonFieldStr val "error_kind"
+        let status = jsonFieldInt val "status"
+        let msg = jsonFieldStr val "message"
+        raise (@platform.HttpError {
+          kind = mapBridgeErrorKind code,
+          status = status,
+          message = if @str.len msg > 0 then msg else "TLS HTTP request failed"
+        })
+      else
+        let hdrs =
+          match @json.getField val "headers" with
+            | @option.Some h -> jsonHeadersToMap h
+            | @option.None -> @map.empty ()
+        HttpDetailedResponse {
+          status = jsonFieldInt val "status",
+          httpVersion = jsonFieldStr val "http_version",
+          finalUrl = jsonFieldStr val "final_url",
+          redirectCount = jsonFieldInt val "redirect_count",
+          headers = hdrs,
+          body = jsonFieldStr val "body"
+        }
+
+pub fn sendDetailedWithConfig : HttpClientConfig -> @platform.HttpRequest -> HttpDetailedResponse ! [@platform.HttpError]
+pub fn sendDetailedWithConfig cfg req =
+  match validateHttpClientConfig cfg with
+    | @result.Err err -> raise err
+    | @result.Ok () ->
+      let @platform.HttpRequest { headers, body = _body, method = _method, url } = req
+      if not (isAllowedScheme url) then
+        raise (@platform.HttpError {
+          kind = @platform.InvalidUrl,
+          status = 0,
+          message = "disallowed or invalid HTTP URL: " ++ url
+        })
+      else
+        match validateRequestHeaders headers with
+          | @result.Err msg ->
+            raise (@platform.HttpError {
+              kind = @platform.InvalidUrl,
+              status = 0,
+              message = msg
+            })
+          | @result.Ok () ->
+            let payload = encodeSendRequest req cfg
+            let rawResp = rtTlsHttpSend payload
+            decodeSendResponse rawResp
+
+pub fn sendWithConfig : HttpClientConfig -> @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError]
+pub fn sendWithConfig cfg req =
+  let detailed = sendDetailedWithConfig cfg req
+  @platform.HttpResponse {
+    headers = detailed.headers,
+    body = detailed.body,
+    status = detailed.status
+  }
+
+pub fn sendDefault : @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError]
+pub fn sendDefault req =
+  sendWithConfig (defaultHttpClientConfig ()) req
+
+pub fn clearClientPool : Unit -> Unit
+pub fn clearClientPool () =
+  let _ = rtTlsClientPoolClear ()
+  ()
+
+pub layer RustlsHttpClientLayer : @platform.HttpClient = {
+  send = \req -> sendDefault req
+}
+
+pub layer ConfiguredRustlsHttpClientLayer : @platform.HttpClient with { HttpClientConfigProvider } = {
+  send = \req -> sendWithConfig (HttpClientConfigProvider.config ()) req
+}
+
+pub layer RustlsDetailedHttpClientLayer : DetailedHttpClient with { HttpClientConfigProvider } = {
+  sendDetailed = \req -> sendDetailedWithConfig (HttpClientConfigProvider.config ()) req
+}
+
+pub type MockTlsRegistry =
+  | MockTlsRegistry Semaphore (MutableMap String HttpDetailedResponse)
+
+pub fn makeMockTls : Unit -> MockTlsRegistry
+pub fn makeMockTls () =
+  MockTlsRegistry (@semaphore.make 1) (@mutableMap.new ())
+
+fn clearMockTls : MockTlsRegistry -> Unit
+fn clearMockTls reg =
+  match reg with
+    | MockTlsRegistry sem routes ->
+      @semaphore.withPermits sem 1 (\() -> @mutableMap.clear routes)
+
+pub fn mockTlsRegister : MockTlsRegistry -> String -> String -> HttpDetailedResponse -> Unit
+pub fn mockTlsRegister reg method url resp =
+  match reg with
+    | MockTlsRegistry sem routes ->
+      let key = method ++ " " ++ url
+      @semaphore.withPermits sem 1 (\() -> @mutableMap.set routes key resp)
+
+pub fn mockTlsSend : MockTlsRegistry -> @platform.HttpRequest -> @platform.HttpResponse ! [@platform.HttpError]
+pub fn mockTlsSend reg req =
+  let @platform.HttpRequest { headers = _h, body, method, url } = req
+  if not (isAllowedScheme url) then
+    raise (@platform.HttpError {
+      kind = @platform.InvalidUrl,
+      status = 0,
+      message = "disallowed or invalid HTTP URL: " ++ url
+    })
+  else
+    let key = method ++ " " ++ url
+    let found =
+      match reg with
+        | MockTlsRegistry sem routes ->
+          @semaphore.withPermits sem 1 (\() -> @mutableMap.getOpt routes key)
+    match found with
+      | @option.Some resp ->
+        @platform.HttpResponse {
+          headers = resp.headers,
+          body = resp.body,
+          status = resp.status
+        }
+      | @option.None ->
+        @platform.HttpResponse {
+          headers = @map.fromList [("x-mock-tls", "true")],
+          body = if @str.len body > 0 then body else (method ++ " " ++ url),
+          status = 200
+        }
+
+pub scoped layer MockTlsHttpClientLayer : @platform.HttpClient = {
+  acquire = makeMockTls (),
+  release = \reg -> clearMockTls reg,
+  make = \reg -> {
+    send = \req -> mockTlsSend reg req
+  }
+}
