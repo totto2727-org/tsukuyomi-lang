@@ -67,7 +67,6 @@ pub(all) record CapInfo {
   id : DefId,
   name : String,
   vis : @syn.Vis,
-  isMultishot : Bool,
   capSlot : Int,
   opNames : List String,
   opTys : List Ty,
@@ -227,7 +226,7 @@ fn dummyErr : Unit -> ErrorInfo
 fn dummyErr () = ErrorInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldTys = [], fieldIndex = @mutableMap.new (), span = dummySpan () }
 
 fn dummyCap : Unit -> CapInfo
-fn dummyCap () = CapInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, isMultishot = false, capSlot = 0, opNames = [], opTys = [], opIndex = @mutableMap.new (), span = dummySpan () }
+fn dummyCap () = CapInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, capSlot = 0, opNames = [], opTys = [], opIndex = @mutableMap.new (), span = dummySpan () }
 
 fn dummyLayer : Unit -> LayerInfo
 fn dummyLayer () = LayerInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, provides = CapBuiltin "", capSlot = 0, errors = @mutableMap.new (), reqCaps = @mutableMap.new (), kind = @syn.LayerPure [], opNames = [], span = dummySpan () }
@@ -708,29 +707,123 @@ fn resolveNamedType ctx curPkg imports q =
   else
     failType q.span ("unknown type `" ++ q.name ++ "`")
 
--- ---- Multishot Linearity Helpers ----
+-- ---- One-Shot Continuation Static Multi-Resume Checker ----
 
-fn hasMultishotCap : CheckerCtx -> MutableMap String CapId -> Bool
-fn hasMultishotCap ctx capMap =
-  let ks = @mutableMap.keys capMap
-  hasMultishotCapLoop ctx capMap ks 0 (@list.len ks)
+fn maxIntVal : Int -> Int -> Int
+fn maxIntVal a b = if a > b then a else b
 
-fn hasMultishotCapLoop : CheckerCtx -> MutableMap String CapId -> List String -> Int -> Int -> Bool
-fn hasMultishotCapLoop ctx capMap ks i n =
-  if i >= n then
-    false
+fn strListHas : List String -> Int -> Int -> String -> Bool
+fn strListHas xs i n target =
+  if i >= n then false
+  else if @list.get xs i == target then true
+  else strListHas xs (i + 1) n target
+
+fn patBindsVar : @syn.Pattern -> String -> Bool
+fn patBindsVar pat name =
+  match pat with
+    | @syn.PatVar v _ -> v == name
+    | @syn.PatTuple ps _ -> patListBindsVar ps 0 (@list.len ps) name
+    | @syn.PatCtor _ ps _ -> patListBindsVar ps 0 (@list.len ps) name
+    | @syn.PatRecord _ fps _ -> fieldPatsBindVar fps 0 (@list.len fps) name
+    | @syn.PatAnonRecord fps _ -> fieldPatsBindVar fps 0 (@list.len fps) name
+    | _ -> false
+
+fn patListBindsVar : List @syn.Pattern -> Int -> Int -> String -> Bool
+fn patListBindsVar ps i n name =
+  if i >= n then false
+  else if patBindsVar (@list.get ps i) name then true
+  else patListBindsVar ps (i + 1) n name
+
+fn fieldPatsBindVar : List @syn.FieldPat -> Int -> Int -> String -> Bool
+fn fieldPatsBindVar fps i n name =
+  if i >= n then false
   else
-    let c = @mutableMap.getOr capMap (@list.get ks i) (CapBuiltin "")
-    let isMs =
-      match c with
-        | CapBuiltin _ -> false
-        | CapUser d ->
-          if d.pkg >= 0 && d.pkg < @mutableArray.len ctx.pkgs then
-            let p = @mutableArray.get ctx.pkgs d.pkg
-            (@mutableMap.getOr p.caps d.name (dummyCap ())).isMultishot
-          else
-            false
-    if isMs then true else hasMultishotCapLoop ctx capMap ks (i + 1) n
+    let fp = @list.get fps i
+    let matched = if fp.hasSub then patBindsVar fp.sub name else fp.name == name
+    if matched then true
+    else fieldPatsBindVar fps (i + 1) n name
+
+fn countContUses : @syn.Expr -> String -> Int
+fn countContUses expr kName =
+  match expr with
+    | @syn.EVar q ->
+      if @str.len q.alias == 0 && q.name == kName then 1 else 0
+    | @syn.EApp callee args _ ->
+      countContUses callee kName + countContUsesList args 0 (@list.len args) kName
+    | @syn.EBinary _ l r _ ->
+      countContUses l kName + countContUses r kName
+    | @syn.EUnary _ inner _ -> countContUses inner kName
+    | @syn.EAnn inner _ _ -> countContUses inner kName
+    | @syn.EField inner _ _ -> countContUses inner kName
+    | @syn.ERaise inner _ -> countContUses inner kName
+    | @syn.ETuple xs _ -> countContUsesList xs 0 (@list.len xs) kName
+    | @syn.EList xs _ -> countContUsesList xs 0 (@list.len xs) kName
+    | @syn.ERecordLit _ fs _ -> countContUsesFields fs 0 (@list.len fs) kName
+    | @syn.EAnonRecord fs _ -> countContUsesFields fs 0 (@list.len fs) kName
+    | @syn.EOpTable ops _ -> countContUsesLayerOps ops 0 (@list.len ops) kName
+    | @syn.EIf c t e _ ->
+      countContUses c kName + maxIntVal (countContUses t kName) (countContUses e kName)
+    | @syn.EMatch s arms _ ->
+      countContUses s kName + countContUsesArms arms 0 (@list.len arms) kName 0
+    | @syn.ECatch inner arms _ ->
+      countContUses inner kName + countContUsesArms arms 0 (@list.len arms) kName 0
+    | @syn.EBlock stmts _ ->
+      countContUsesStmts stmts 0 (@list.len stmts) kName 0
+    | @syn.ELam params body _ ->
+      if strListHas params 0 (@list.len params) kName then 0
+      else countContUses body kName
+    | @syn.EProvide lay body _ ->
+      countContUses lay kName + countContUses body kName
+    | @syn.EProvideMerge a b _ ->
+      countContUses a kName + countContUses b kName
+    | @syn.EHandle body opArms hasRet retVar retBody _ ->
+      let retUses = if hasRet && retVar != kName then countContUses retBody kName else 0
+      countContUses body kName + countContUsesHandleArms opArms 0 (@list.len opArms) kName + retUses
+    | _ -> 0
+
+fn countContUsesList : List @syn.Expr -> Int -> Int -> String -> Int
+fn countContUsesList xs i n kName =
+  if i >= n then 0
+  else countContUses (@list.get xs i) kName + countContUsesList xs (i + 1) n kName
+
+fn countContUsesFields : List @syn.FieldInit -> Int -> Int -> String -> Int
+fn countContUsesFields fs i n kName =
+  if i >= n then 0
+  else countContUses (@list.get fs i).value kName + countContUsesFields fs (i + 1) n kName
+
+fn countContUsesLayerOps : List @syn.LayerOpDef -> Int -> Int -> String -> Int
+fn countContUsesLayerOps ops i n kName =
+  if i >= n then 0
+  else countContUses (@list.get ops i).body kName + countContUsesLayerOps ops (i + 1) n kName
+
+fn countContUsesStmts : List @syn.Stmt -> Int -> Int -> String -> Int -> Int
+fn countContUsesStmts stmts i n kName acc =
+  if i >= n then acc
+  else
+    match @list.get stmts i with
+      | @syn.StmtLet pat rhs ->
+        let nextAcc = acc + countContUses rhs kName
+        if patBindsVar pat kName then nextAcc
+        else countContUsesStmts stmts (i + 1) n kName nextAcc
+      | @syn.StmtExpr e ->
+        countContUsesStmts stmts (i + 1) n kName (acc + countContUses e kName)
+
+fn countContUsesArms : List @syn.MatchArm -> Int -> Int -> String -> Int -> Int
+fn countContUsesArms arms i n kName best =
+  if i >= n then best
+  else
+    let arm = @list.get arms i
+    let u = if patBindsVar arm.pat kName then 0 else countContUses arm.body kName
+    countContUsesArms arms (i + 1) n kName (maxIntVal best u)
+
+fn countContUsesHandleArms : List @syn.HandleOpArm -> Int -> Int -> String -> Int
+fn countContUsesHandleArms arms i n kName =
+  if i >= n then 0
+  else
+    let a = @list.get arms i
+    let shadowed = a.kParam == kName || strListHas a.params 0 (@list.len a.params) kName
+    let u = if shadowed then 0 else countContUses a.body kName
+    u + countContUsesHandleArms arms (i + 1) n kName
 
 fn checkMainCaps : List String -> MutableMap String CapId -> Int -> Int -> @syn.Span -> Unit ! [IoError]
 fn checkMainCaps ks capMap i n sp =
@@ -2150,7 +2243,7 @@ fn checkHandle :
   CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
   @syn.Expr -> List @syn.HandleOpArm -> Bool -> String -> @syn.Expr -> @syn.Span ->
   (Ty, EffectRow) ! [IoError]
-fn checkHandle ctx u curPkg imports locals body opArms hasRet retVar retBody sp =
+fn checkHandle ctx u curPkg imports locals body opArms hasRet retVar retBody _sp =
   let (bodyTy, bodyEff) = checkExpr ctx u curPkg imports locals body
   let (resTy, retEff) =
     if hasRet then
@@ -2160,24 +2253,19 @@ fn checkHandle ctx u curPkg imports locals body opArms hasRet retVar retBody sp 
     else
       (bodyTy, pureRow ())
   let handledCaps = @mutableMap.new ()
-  let (handledMs, armsEff) =
-    checkHandleArms ctx u curPkg imports locals resTy opArms 0 (@list.len opArms) handledCaps false (pureRow ())
-  let _ =
-    if bodyEff.hasLinear && (handledMs || hasMultishotCap ctx bodyEff.caps) then
-      failType sp "control-flow linearity violation: linear resources (@scope/@fiber/@ref/foreign/sync) cannot be used inside a `multishot` handler"
-    else
-      ()
+  let armsEff =
+    checkHandleArms ctx u curPkg imports locals resTy opArms 0 (@list.len opArms) handledCaps (pureRow ())
   let remCaps = subtractCapMap bodyEff.caps handledCaps
   let bodyAfter = EffectRow { errors = cloneDefMap bodyEff.errors, caps = remCaps, hasLinear = bodyEff.hasLinear }
   (resolveTy u resTy, unionRow bodyAfter (unionRow retEff armsEff))
 
 fn checkHandleArms :
   CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> Ty ->
-  List @syn.HandleOpArm -> Int -> Int -> MutableMap String CapId -> Bool -> EffectRow ->
-  (Bool, EffectRow) ! [IoError]
-fn checkHandleArms ctx u curPkg imports locals resTy arms i n handledCaps handledMs accEff =
+  List @syn.HandleOpArm -> Int -> Int -> MutableMap String CapId -> EffectRow ->
+  EffectRow ! [IoError]
+fn checkHandleArms ctx u curPkg imports locals resTy arms i n handledCaps accEff =
   if i >= n then
-    (handledMs, accEff)
+    accEff
   else
     let arm = @list.get arms i
     let pid = resolvePkgId curPkg imports arm.cap.alias arm.span
@@ -2192,19 +2280,23 @@ fn checkHandleArms ctx u curPkg imports locals resTy arms i n handledCaps handle
         failType arm.span ("unknown operation `" ++ arm.op ++ "` on capability `" ++ cinfo.name ++ "`")
       else
         let _ = @mutableMap.set handledCaps (capKey (CapUser cinfo.id)) (CapUser cinfo.id)
-        let nextMs = handledMs || cinfo.isMultishot
         let opTy = instantiateParams u (@list.get cinfo.opTys oidx) (@mutableMap.new ())
         let (opParams, opRet, _) = expectFnTy u opTy arm.span
         if @list.len arm.params != @list.len opParams then
           failType arm.span ("handle arm `" ++ cinfo.name ++ "." ++ arm.op ++ "` parameter count mismatch")
         else
+          let _ =
+            if arm.kParam != "_" && countContUses arm.body arm.kParam > 1 then
+              failType arm.span ("one-shot continuation `" ++ arm.kParam ++ "` cannot be resumed more than once")
+            else
+              ()
           let armLocals = cloneLocals locals
           let _ = bindNamedParams arm.params opParams 0 (@list.len arm.params) armLocals
           let kTy = TFn [opRet] resTy (pureRow ())
           let _ = if arm.kParam != "_" then @mutableMap.set armLocals arm.kParam kTy else ()
           let (bt, beff) = checkExpr ctx u curPkg imports armLocals arm.body
           let _ = unifyTy u resTy bt
-          checkHandleArms ctx u curPkg imports locals resTy arms (i + 1) n handledCaps nextMs (unionRow accEff beff)
+          checkHandleArms ctx u curPkg imports locals resTy arms (i + 1) n handledCaps (unionRow accEff beff)
 
 fn bindNamedParams : List String -> List Ty -> Int -> Int -> MutableMap String Ty -> Unit
 fn bindNamedParams names tys i n locals =
@@ -2248,11 +2340,11 @@ fn pass1aStubOne ctx pkgId d adts refis records errors caps =
           let did = DefId { pkg = pkgId, name = name }
           let _ = @mutableMap.set ctx.errorTags (defKey did) tag
           @mutableMap.set errors name (ErrorInfo { id = did, name = name, vis = vis, tag = tag, fieldNames = [], fieldTys = [], fieldIndex = @mutableMap.new (), span = sp })
-        | @syn.DeclCap vis isMs name _ sp ->
+        | @syn.DeclCap vis name _ sp ->
           let slot = @ref.inc ctx.nextCapSlot
           let did = DefId { pkg = pkgId, name = name }
           let _ = @mutableMap.set ctx.capSlots (defKey did) slot
-          @mutableMap.set caps name (CapInfo { id = did, name = name, vis = vis, isMultishot = isMs, capSlot = slot, opNames = [], opTys = [], opIndex = @mutableMap.new (), span = sp })
+          @mutableMap.set caps name (CapInfo { id = did, name = name, vis = vis, capSlot = slot, opNames = [], opTys = [], opIndex = @mutableMap.new (), span = sp })
         | _ -> ()
 
 fn pass1aStubs :
@@ -2352,10 +2444,10 @@ fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records error
           let prev = @mutableMap.getOr errors name (dummyErr ())
           let (fnames, ftys, fidx) = resolveFields ctx pkgId imports fields 0 (@list.len fields) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
           @mutableMap.set errors name (ErrorInfo { id = prev.id, name = name, vis = vis, tag = prev.tag, fieldNames = fnames, fieldTys = ftys, fieldIndex = fidx, span = sp })
-        | @syn.DeclCap vis isMs name ops sp ->
+        | @syn.DeclCap vis name ops sp ->
           let prev = @mutableMap.getOr caps name (dummyCap ())
           let (onames, otys, oidx) = resolveFields ctx pkgId imports ops 0 (@list.len ops) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
-          @mutableMap.set caps name (CapInfo { id = prev.id, name = name, vis = vis, isMultishot = isMs, capSlot = prev.capSlot, opNames = onames, opTys = otys, opIndex = oidx, span = sp })
+          @mutableMap.set caps name (CapInfo { id = prev.id, name = name, vis = vis, capSlot = prev.capSlot, opNames = onames, opTys = otys, opIndex = oidx, span = sp })
         | @syn.DeclLayer vis name provides errs reqs kind sp ->
           let provCap = resolveCapQName ctx pkgId imports provides
           match provCap with
@@ -2839,10 +2931,7 @@ fn validateForeignCaps ctx u capMap ks i n sp label =
             let cp = @mutableArray.get ctx.pkgs d.pkg
             if @mutableMap.has cp.caps d.name then
               let cinfo = @mutableMap.getOr cp.caps d.name (dummyCap ())
-              if cinfo.isMultishot then
-                failType sp ("multishot capability `" ++ cinfo.name ++ "` is not permitted on `foreign " ++ label ++ "` declaration")
-              else
-                validateForeignCapOps u cinfo.opTys 0 (@list.len cinfo.opTys) sp label
+              validateForeignCapOps u cinfo.opTys 0 (@list.len cinfo.opTys) sp label
             else ()
           else ()
     validateForeignCaps ctx u capMap ks (i + 1) n sp label
@@ -3087,16 +3176,6 @@ fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
     let _ = unifyTy u bt finfo.retTy
     let _ = checkRequiresExprs ctx u pkgId imports locs finfo.reqExprs 0 (@list.len finfo.reqExprs)
     let _ = checkEnsuresExprs ctx u pkgId imports locs (resolveTy u finfo.retTy) finfo.ensExprs 0 (@list.len finfo.ensExprs)
-    let activeCaps =
-      if finfo.hasExplicitSig then
-        (unionRow finfo.effects bodyEff).caps
-      else
-        bodyEff.caps
-    let _ =
-      if bodyEff.hasLinear && hasMultishotCap ctx activeCaps then
-        failType finfo.span ("control-flow linearity violation in `" ++ fname ++ "`: linear resources cannot be used with `multishot` capability")
-      else
-        ()
     let updatedEff =
       if finfo.hasExplicitSig then
         let eks = @mutableMap.keys bodyEff.errors
