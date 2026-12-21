@@ -3347,6 +3347,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let fref = self.get_extern_fref("tky_cl_array_concat", &[p, p, p], None);
                 self.builder.ins().call(fref, &[d, a0, a1]);
             }
+            BuiltinOp::ArrayConcatChunks => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_array_concat_chunks", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
             BuiltinOp::ArrayMap => {
                 let env_p = self.env_ptr(env_var);
                 let a0 = self.local_ptr(args[0]);
@@ -3390,6 +3396,145 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     .builder
                     .ins()
                     .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayTabulate => {
+                let env_p = self.env_ptr(env_var);
+                let n = self.load_i64(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_tabulate",
+                    &[p, p, types::I64, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, n, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayMapWithIndex => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_map_with_index",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayParallelFill => {
+                let env_p = self.env_ptr(env_var);
+                let n = self.load_i64(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_parallel_fill",
+                    &[p, p, types::I64, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, n, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayParallelMap => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_parallel_map",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayParallelMapWithIndex => {
+                let env_p = self.env_ptr(env_var);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_parallel_map_with_index",
+                    &[p, p, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, a0, a1, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayParallelFillChunked => {
+                let env_p = self.env_ptr(env_var);
+                let cs = self.load_i64(args[0]);
+                let n = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_parallel_fill_chunked",
+                    &[p, p, types::I64, types::I64, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, cs, n, a2, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayParallelMapChunked => {
+                let env_p = self.env_ptr(env_var);
+                let cs = self.load_i64(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_parallel_map_chunked",
+                    &[p, p, types::I64, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, cs, a1, a2, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::ArrayParallelMapWithIndexChunked => {
+                let env_p = self.env_ptr(env_var);
+                let cs = self.load_i64(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_parallel_map_with_index_chunked",
+                    &[p, p, types::I64, p, p, p],
+                    Some(types::I32),
+                );
+                let call = self
+                    .builder
+                    .ins()
+                    .call(fref, &[self.ctx_val, env_p, cs, a1, a2, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }

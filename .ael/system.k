@@ -598,6 +598,7 @@ impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
 impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
         impl.glob("specs/compiler_and_core/**", "Formal FSL 5 compiler cache, Perceus COW, Wasm matrix, and core stdlib specs"),
+        impl.glob("specs/std_array_parallel/**", "Formal FSL 5 std/array data-parallel dispatch, threshold fallback, and cancellation spec"),
     ]
     code = [
         impl.file("compiler/pkg/pkg.tky", "Module/package manifest parser and topological discovery"),
@@ -623,6 +624,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/tkyx/runner.tky", "Single-file .tkyx script runner"),
         impl.file("compiler/fsl_target/codegen.tky", "fsl-testgen target code generator"),
         impl.file("cmd/tkyx/main.tky", "tkyx CLI entrypoint"),
+        impl.file("std/array/array.tky", "@array immutable helpers and data-parallel primitives"),
         impl.file("tools/fsl_testgen_target_tky/main.tky", "fsl-testgen-target-tky CLI entrypoint"),
     ]
     verified_by = [
@@ -632,6 +634,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("specs/compiler_and_core/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
         impl.file("specs/compiler_and_core/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution and Editor order proof"),
         impl.file("specs/compiler_and_core/std_collections_cow.fsl", "FSL 5 immutable collections COW isolation proof"),
+        impl.file("specs/std_array_parallel/array_parallel_dispatch.fsl", "FSL 5 std/array data-parallel chunk dispatch and structured cancellation proof"),
         impl.file("specs/compiler_and_core/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
         impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Compiler cache, Perceus, and Wasm matrix conformance tests"),
         impl.file("examples/formal_compiler_core_proof/std_collections_schema_test.tky", "Collections COW and schema nullability conformance tests"),
@@ -640,6 +643,8 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("std/pool/pool_test.tky", "@pool unit tests"),
         impl.file("std/pubsub/pubsub_test.tky", "@pubsub unit tests"),
         impl.file("std/cli/cli_test.tky", "@cli unit tests"),
+        impl.file("std/array/array_test.tky", "@array data-parallel unit and differential tests"),
+        impl.file("examples/std_array_parallel_proof/main.tky", "std/array data-parallel conformance and differential proof suite"),
     ]
 }
 
