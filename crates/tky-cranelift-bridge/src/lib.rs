@@ -19,7 +19,43 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::raw::c_char;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use target_lexicon::Triple;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|| "out.o".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!("{}.tmp.{}.{}", file_name, std::process::id(), seq));
+    if let Err(e) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp object {}: {}",
+            tmp_path.display(),
+            e
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename object {} -> {}: {}",
+            tmp_path.display(),
+            path.display(),
+            e
+        ));
+    }
+    Ok(())
+}
 
 thread_local! {
     static LAST_RESULT: RefCell<CString> = RefCell::new(CString::default());
@@ -62,14 +98,7 @@ pub fn emit_object_for_triple(
     }
 
     let bytes = obj.finish()?;
-    if let Some(parent) = object_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
-        }
-    }
-    fs::write(object_path, &bytes)
-        .map_err(|e| format!("failed to write object {}: {}", object_path.display(), e))?;
+    write_bytes_atomic(object_path, &bytes)?;
     Ok(bytes.len())
 }
 
@@ -105,14 +134,7 @@ pub fn emit_object_with_isa(
     }
 
     let bytes = obj.finish()?;
-    if let Some(parent) = object_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
-        }
-    }
-    fs::write(object_path, &bytes)
-        .map_err(|e| format!("failed to write object {}: {}", object_path.display(), e))?;
+    write_bytes_atomic(object_path, &bytes)?;
     Ok(bytes.len())
 }
 

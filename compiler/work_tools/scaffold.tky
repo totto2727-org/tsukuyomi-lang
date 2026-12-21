@@ -288,17 +288,11 @@ fn wsIsSafeDeletePath p =
   let t = @str.trim p
   @str.len t > 0 && t != "/" && t != "." && t != ".." && not (@str.contains t "\n") && not (@str.contains t "\r")
 
-fn wsResolveCacheBase : String -> String with { Env }
+fn wsResolveCacheBase : String -> String with { Fs, Env }
 fn wsResolveCacheBase suffix =
-  let xdg = @str.trim (@env.getOr "XDG_CACHE_HOME" "")
-  if @str.len xdg > 0 then
-    wsTrimTrailingSlash xdg ++ "/tsukuyomi/" ++ suffix
-  else
-    let home = @str.trim (@env.getOr "HOME" "")
-    if @str.len home > 0 then
-      wsTrimTrailingSlash home ++ "/.cache/tsukuyomi/" ++ suffix
-    else
-      "/tmp/tsukuyomi-" ++ suffix
+  let root = @cache.resolveGlobalCacheRoot "."
+  if @str.len suffix == 0 then root
+  else root ++ "/" ++ suffix
 
 fn wsCleanOneTarget : String -> String -> Bool -> CleanTargetReport ! [IoError] with { Fs, Proc }
 fn wsCleanOneTarget label path dryRun =
@@ -324,6 +318,109 @@ fn wsCleanOneTarget label path dryRun =
       fileCount = files,
       byteCount = bytes
     }
+
+pub(all) record CleanCliOptions {
+  rootDir : String,
+  targetDir : String,
+  includeGlobalCache : Bool,
+  includePluginCache : Bool,
+  cleanAll : Bool,
+  prune : Bool,
+  maxSizeMb : Int,
+  maxAgeDays : Int,
+  dryRun : Bool,
+  outputJson : Bool
+}
+
+fn wsCleanOneTargetFast : String -> String -> Bool -> CleanTargetReport ! [IoError] with { Fs, Proc, @cache.CacheOs }
+fn wsCleanOneTargetFast label path dryRun =
+  let existed = @fs.exists path
+  if not existed then
+    CleanTargetReport {
+      label = label, path = path, existed = false, removed = false, fileCount = 0, byteCount = 0
+    }
+  else
+    let (files, bytes) =
+      if @fs.isDir path then @cache.measureCacheDirFast path
+      else (1, @str.len (@fs.readFile path))
+    let removed =
+      if dryRun || not (wsIsSafeDeletePath path) then
+        false
+      else
+        @proc.run "/bin/rm" ["-rf", path] == 0
+    CleanTargetReport {
+      label = label,
+      path = path,
+      existed = true,
+      removed = removed,
+      fileCount = files,
+      byteCount = bytes
+    }
+
+pub fn planAndRunCleanCli : CleanCliOptions -> CleanReport ! [IoError] with { Fs, Env, Proc, @cache.CacheOs }
+pub fn planAndRunCleanCli opts =
+  let root = wsTrimTrailingSlash (if @str.len (@str.trim opts.rootDir) > 0 then opts.rootDir else ".")
+  let buildTarget =
+    if @str.len (@str.trim opts.targetDir) > 0 then wsTrimTrailingSlash opts.targetDir
+    else root ++ "/_build"
+  let globalRoot = wsTrimTrailingSlash (@cache.resolveGlobalCacheRoot root)
+  let globalV1 = globalRoot ++ "/v1"
+  let wantPrune = opts.prune || opts.maxSizeMb >= 0 || opts.maxAgeDays >= 0
+  let wantBuild = opts.cleanAll || (not opts.includeGlobalCache && not opts.includePluginCache && not wantPrune)
+  let wantGlobal = opts.cleanAll || opts.includeGlobalCache
+  let wantPlugin = opts.includePluginCache && not wantGlobal
+  let out = @mutableArray.new ()
+  let (t1, b1, rm1) =
+    if wantBuild then
+      let r = wsCleanOneTargetFast "build" buildTarget opts.dryRun
+      let _ = @mutableArray.push out r
+      (r.fileCount, r.byteCount, if r.removed then 1 else 0)
+    else (0, 0, 0)
+  let (t2, b2, rm2) =
+    if wantGlobal then
+      let r = wsCleanOneTargetFast "global_cache" globalRoot opts.dryRun
+      let _ = @mutableArray.push out r
+      (t1 + r.fileCount, b1 + r.byteCount, rm1 + (if r.removed then 1 else 0))
+    else (t1, b1, rm1)
+  let (t3, b3, rm3) =
+    if wantPlugin then
+      let r = wsCleanOneTargetFast "plugin_cache" (globalV1 ++ "/plugins") opts.dryRun
+      let _ = @mutableArray.push out r
+      (t2 + r.fileCount, b2 + r.byteCount, rm2 + (if r.removed then 1 else 0))
+    else (t2, b2, rm2)
+  let (t4, b4, rm4) =
+    if wantPrune && not wantGlobal then
+      let existed = @fs.exists globalV1 && @fs.isDir globalV1
+      if not existed then
+        let _ = @mutableArray.push out (CleanTargetReport {
+          label = "global_cache_prune", path = globalV1, existed = false, removed = false, fileCount = 0, byteCount = 0
+        })
+        (t3, b3, rm3)
+      else if opts.dryRun then
+        let (pf, pb) = @cache.measureCacheDirFast globalV1
+        let _ = @mutableArray.push out (CleanTargetReport {
+          label = "global_cache_prune", path = globalV1, existed = true, removed = false, fileCount = pf, byteCount = pb
+        })
+        (t3 + pf, b3 + pb, rm3)
+      else
+        let effMaxMb = if opts.maxSizeMb >= 0 then opts.maxSizeMb else @cache.resolveCacheMaxMb ()
+        let maxBytes = effMaxMb * 1048576
+        let maxAgeSecs = if opts.maxAgeDays > 0 then opts.maxAgeDays * 86400 else 0
+        let (prunedFiles, prunedBytes) = @cache.pruneCacheDir globalV1 maxBytes maxAgeSecs 0
+        let _ = @mutableArray.push out (CleanTargetReport {
+          label = "global_cache_prune", path = globalV1, existed = true, removed = prunedFiles > 0, fileCount = prunedFiles, byteCount = prunedBytes
+        })
+        (t3 + prunedFiles, b3 + prunedBytes, rm3 + (if prunedFiles > 0 then 1 else 0))
+    else (t3, b3, rm3)
+  let targets = @mutableArray.toArray out
+  let _ = @mutableArray.clear out
+  CleanReport {
+    dryRun = opts.dryRun,
+    targets = targets,
+    totalFiles = t4,
+    totalBytes = b4,
+    removedTargets = rm4
+  }
 
 pub fn planAndRunClean : CleanOptions -> CleanReport ! [IoError] with { Fs, Env, Proc }
 pub fn planAndRunClean opts =

@@ -5,7 +5,11 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -583,41 +587,130 @@ TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
+static _Atomic uint64_t g_tmp_seq = 1U;
+
+static void tky_format_tmp_path(const char* p, char* out, size_t cap) {
+    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1U, memory_order_relaxed);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t mix = ((uint64_t)(uintptr_t)&seq) ^ ((uint64_t)ts.tv_nsec * 2654435761ULL) ^ (seq * 0x9e3779b97f4a7c15ULL);
+    snprintf(out, cap, "%s.tmp.%lu.%" PRIu64 ".%08" PRIx64, p, (unsigned long)getpid(), seq, mix & 0xffffffffULL);
+}
+
+static bool tky_write_all_fd(int fd, const uint8_t* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool tky_fs_write_bytes_atomic(const char* p, const uint8_t* data, size_t len, char* errbuf, size_t errcap) {
+    bool preserve_mode = false;
+    mode_t existing_mode = 0644;
+    struct stat st;
+    if (stat(p, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            FILE* f = fopen(p, "wb");
+            if (!f) {
+                snprintf(errbuf, errcap, "failed to write file '%s': %s", p, strerror(errno));
+                return false;
+            }
+            if (len > 0 && fwrite(data, 1, len, f) != len) {
+                int saved = errno;
+                fclose(f);
+                snprintf(errbuf, errcap, "fwrite failed for '%s': %s", p, strerror(saved));
+                return false;
+            }
+            if (fclose(f) != 0) {
+                snprintf(errbuf, errcap, "fclose failed for '%s': %s", p, strerror(errno));
+                return false;
+            }
+            return true;
+        }
+        preserve_mode = true;
+        existing_mode = st.st_mode & 0777;
+    }
+
+    size_t plen = strlen(p);
+    size_t tcap = plen + 96U;
+    char* tmp = (char*)malloc(tcap);
+    if (!tmp) {
+        snprintf(errbuf, errcap, "out of memory allocating temp path for '%s'", p);
+        return false;
+    }
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        tky_format_tmp_path(p, tmp, tcap);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, preserve_mode ? existing_mode : 0644);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        int saved = errno;
+        snprintf(errbuf, errcap, "failed to create temp file for '%s': %s", p, strerror(saved));
+        free(tmp);
+        return false;
+    }
+    if (preserve_mode) {
+        (void)fchmod(fd, existing_mode);
+    }
+    if (len > 0 && !tky_write_all_fd(fd, data, len)) {
+        int saved = errno;
+        close(fd);
+        unlink(tmp);
+        snprintf(errbuf, errcap, "write failed for '%s': %s", p, strerror(saved));
+        free(tmp);
+        return false;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        unlink(tmp);
+        snprintf(errbuf, errcap, "close failed for '%s': %s", p, strerror(saved));
+        free(tmp);
+        return false;
+    }
+    if (rename(tmp, p) != 0) {
+        int saved = errno;
+        unlink(tmp);
+        snprintf(errbuf, errcap, "rename failed for '%s': %s", p, strerror(saved));
+        free(tmp);
+        return false;
+    }
+    free(tmp);
+    return true;
+}
+
 TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out) {
     const char* p = tky_str_cstr(path);
-    FILE* f = fopen(p, "wb");
-    if (!f) {
-        char buf[512];
-        snprintf(buf, sizeof(buf), "failed to write file '%s': %s", p, strerror(errno));
-        return tky_make_io_error(buf, out);
-    }
     size_t len = tky_str_len(content);
-    if (len > 0 && fwrite(tky_str_cstr(content), 1, len, f) != len) {
-        fclose(f);
-        return tky_make_io_error("fwrite failed", out);
+    const uint8_t* bytes = (const uint8_t*)tky_str_cstr(content);
+    char errbuf[512];
+    if (!tky_fs_write_bytes_atomic(p, bytes, len, errbuf, sizeof(errbuf))) {
+        return tky_make_io_error(errbuf, out);
     }
-    fclose(f);
     out->value = tky_unit();
     return TKY_DONE_OK;
 }
 
 TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out) {
     const char* p = tky_str_cstr(path);
-    FILE* f = fopen(p, "wb");
-    if (!f) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "failed to write buffer '%s': %s", p, strerror(errno));
-        return tky_make_io_error(msg, out);
-    }
-    if (buf.tag == TKY_TAG_OBJ && buf.obj &&
-        buf.obj->kind == TKY_OBJ_MUT_BUF) {
+    const uint8_t* bytes = NULL;
+    size_t len = 0;
+    if (buf.tag == TKY_TAG_OBJ && buf.obj && buf.obj->kind == TKY_OBJ_MUT_BUF) {
         TkyBuf* b = (TkyBuf*)buf.obj;
-        if (b->len > 0 && fwrite(b->data, 1, b->len, f) != b->len) {
-            fclose(f);
-            return tky_make_io_error("fwrite buffer failed", out);
-        }
+        bytes = b->data;
+        len = b->len;
     }
-    fclose(f);
+    char errbuf[512];
+    if (!tky_fs_write_bytes_atomic(p, bytes, len, errbuf, sizeof(errbuf))) {
+        return tky_make_io_error(errbuf, out);
+    }
     out->value = tky_unit();
     return TKY_DONE_OK;
 }
@@ -4982,6 +5075,496 @@ void tky_promote_shared_obj(TkyObjHeader* obj) {
         default:
             break;
     }
+}
+
+/* ---- Atomic Cache, Content-Digest & Prune Primitives (Pure POSIX) ---- */
+
+static _Thread_local char tl_cache_path_buf[4096];
+static _Thread_local char tl_cache_sig_buf[160];
+static _Thread_local char tl_cache_stats_buf[96];
+
+static uint32_t tky_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t data[64];
+    size_t datalen;
+} TkySha256Ctx;
+
+static const uint32_t k_sha256_k[64] = {
+    0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+    0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+    0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+    0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+    0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+    0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+    0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+    0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+};
+
+static void tky_sha256_init(TkySha256Ctx* ctx) {
+    ctx->datalen = 0;
+    ctx->bitlen = 0;
+    ctx->state[0] = 0x6a09e667U;
+    ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U;
+    ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU;
+    ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU;
+    ctx->state[7] = 0x5be0cd19U;
+}
+
+static void tky_sha256_transform(TkySha256Ctx* ctx, const uint8_t data[64]) {
+    uint32_t m[64];
+    for (size_t i = 0, j = 0; i < 16; i++, j += 4) {
+        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j + 1] << 16) |
+               ((uint32_t)data[j + 2] << 8) | ((uint32_t)data[j + 3]);
+    }
+    for (size_t i = 16; i < 64; i++) {
+        uint32_t s0 = tky_rotr32(m[i - 15], 7U) ^ tky_rotr32(m[i - 15], 18U) ^ (m[i - 15] >> 3);
+        uint32_t s1 = tky_rotr32(m[i - 2], 17U) ^ tky_rotr32(m[i - 2], 19U) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
+    for (size_t i = 0; i < 64; i++) {
+        uint32_t S1 = tky_rotr32(e, 6U) ^ tky_rotr32(e, 11U) ^ tky_rotr32(e, 25U);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k_sha256_k[i] + m[i];
+        uint32_t S0 = tky_rotr32(a, 2U) ^ tky_rotr32(a, 13U) ^ tky_rotr32(a, 22U);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+}
+
+static void tky_sha256_update(TkySha256Ctx* ctx, const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ctx->data[ctx->datalen++] = data[i];
+        if (ctx->datalen == 64U) {
+            tky_sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512U;
+            ctx->datalen = 0;
+        }
+    }
+}
+
+static void tky_sha256_final_hex(TkySha256Ctx* ctx, char out_hex[65]) {
+    size_t i = ctx->datalen;
+    ctx->data[i++] = 0x80U;
+    if (i > 56U) {
+        while (i < 64U) ctx->data[i++] = 0x00U;
+        tky_sha256_transform(ctx, ctx->data);
+        i = 0;
+    }
+    while (i < 56U) ctx->data[i++] = 0x00U;
+    ctx->bitlen += (uint64_t)ctx->datalen * 8U;
+    for (int shift = 56, idx = 56; shift >= 0; shift -= 8, idx++) {
+        ctx->data[idx] = (uint8_t)((ctx->bitlen >> shift) & 0xffU);
+    }
+    tky_sha256_transform(ctx, ctx->data);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t s = 0; s < 8; s++) {
+        uint32_t w = ctx->state[s];
+        out_hex[s * 8 + 0] = hex[(w >> 28) & 0xfU];
+        out_hex[s * 8 + 1] = hex[(w >> 24) & 0xfU];
+        out_hex[s * 8 + 2] = hex[(w >> 20) & 0xfU];
+        out_hex[s * 8 + 3] = hex[(w >> 16) & 0xfU];
+        out_hex[s * 8 + 4] = hex[(w >> 12) & 0xfU];
+        out_hex[s * 8 + 5] = hex[(w >> 8) & 0xfU];
+        out_hex[s * 8 + 6] = hex[(w >> 4) & 0xfU];
+        out_hex[s * 8 + 7] = hex[w & 0xfU];
+    }
+    out_hex[64] = '\0';
+}
+
+static bool tky_mkdir_p_c(const char* p) {
+    if (!p || p[0] == '\0') return false;
+    size_t len = strlen(p);
+    char* tmp = (char*)malloc(len + 1U);
+    if (!tmp) return false;
+    memcpy(tmp, p, len + 1U);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                free(tmp);
+                return false;
+            }
+            tmp[i] = '/';
+        }
+    }
+    bool ok = (mkdir(tmp, 0755) == 0 || errno == EEXIST);
+    free(tmp);
+    return ok;
+}
+
+static int64_t tky_stat_mtime_sec(const struct stat* st) {
+#ifdef __APPLE__
+    return (int64_t)st->st_mtimespec.tv_sec;
+#else
+    return (int64_t)st->st_mtim.tv_sec;
+#endif
+}
+
+static int64_t tky_stat_mtime_nsec(const struct stat* st) {
+#ifdef __APPLE__
+    return (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+const char* tky_rt_self_exe_path(void) {
+    tl_cache_path_buf[0] = '\0';
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)sizeof(tl_cache_path_buf);
+    char raw[4096];
+    if (_NSGetExecutablePath(raw, &sz) == 0) {
+        if (realpath(raw, tl_cache_path_buf) == NULL) {
+            snprintf(tl_cache_path_buf, sizeof(tl_cache_path_buf), "%s", raw);
+        }
+    }
+#else
+    ssize_t n = readlink("/proc/self/exe", tl_cache_path_buf, sizeof(tl_cache_path_buf) - 1U);
+    if (n > 0) {
+        tl_cache_path_buf[n] = '\0';
+    }
+#endif
+    return tl_cache_path_buf;
+}
+
+const char* tky_rt_tmp_path(const char* target) {
+    if (!target || target[0] == '\0') {
+        tl_cache_path_buf[0] = '\0';
+        return tl_cache_path_buf;
+    }
+    tky_format_tmp_path(target, tl_cache_path_buf, sizeof(tl_cache_path_buf));
+    return tl_cache_path_buf;
+}
+
+int64_t tky_rt_atomic_rename(const char* src, const char* dst) {
+    if (!src || !dst) return -1;
+    return rename(src, dst) == 0 ? 0 : -1;
+}
+
+int64_t tky_rt_unlink_file(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    if (unlink(path) == 0 || errno == ENOENT) return 0;
+    return -1;
+}
+
+int64_t tky_rt_copy_atomic(const char* src, const char* dst) {
+    if (!src || !dst) return -1;
+    struct stat st;
+    if (stat(src, &st) != 0) return -1;
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) return -1;
+
+    size_t dlen = strlen(dst);
+    size_t tcap = dlen + 96U;
+    char* tmp = (char*)malloc(tcap);
+    if (!tmp) {
+        close(in_fd);
+        return -1;
+    }
+    int out_fd = -1;
+    for (int attempt = 0; attempt < 16; attempt++) {
+        tky_format_tmp_path(dst, tmp, tcap);
+        out_fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (out_fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (out_fd < 0) {
+        free(tmp);
+        close(in_fd);
+        return -1;
+    }
+    uint8_t buf[65536];
+    bool ok = true;
+    for (;;) {
+        ssize_t n = read(in_fd, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (!tky_write_all_fd(out_fd, buf, (size_t)n)) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok) {
+        (void)fchmod(out_fd, st.st_mode & 0777);
+    }
+    close(in_fd);
+    if (close(out_fd) != 0) ok = false;
+    if (!ok || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+    free(tmp);
+    return 0;
+}
+
+const char* tky_rt_file_content_sig(const char* path, const char* memo_dir) {
+    tl_cache_sig_buf[0] = '\0';
+    if (!path || path[0] == '\0') return tl_cache_sig_buf;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return tl_cache_sig_buf;
+
+    char memo_path[4096];
+    bool has_memo = (memo_dir != NULL && memo_dir[0] != '\0');
+    if (has_memo) {
+        int written = snprintf(
+            memo_path,
+            sizeof(memo_path),
+            "%s/%llu_%llu_%" PRId64 "_%" PRId64 "_%" PRId64 ".sig",
+            memo_dir,
+            (unsigned long long)st.st_dev,
+            (unsigned long long)st.st_ino,
+            (int64_t)st.st_size,
+            tky_stat_mtime_sec(&st),
+            tky_stat_mtime_nsec(&st)
+        );
+        if (written > 0 && (size_t)written < sizeof(memo_path)) {
+            FILE* mf = fopen(memo_path, "rb");
+            if (mf) {
+                size_t nr = fread(tl_cache_sig_buf, 1, sizeof(tl_cache_sig_buf) - 1U, mf);
+                fclose(mf);
+                tl_cache_sig_buf[nr] = '\0';
+                if (nr > 0) return tl_cache_sig_buf;
+            }
+        } else {
+            has_memo = false;
+        }
+    }
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return tl_cache_sig_buf;
+    TkySha256Ctx sha;
+    tky_sha256_init(&sha);
+    uint8_t buf[65536];
+    uint64_t total = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            tl_cache_sig_buf[0] = '\0';
+            return tl_cache_sig_buf;
+        }
+        tky_sha256_update(&sha, buf, (size_t)n);
+        total += (uint64_t)n;
+    }
+    close(fd);
+    char hex[65];
+    tky_sha256_final_hex(&sha, hex);
+    int sig_len = snprintf(tl_cache_sig_buf, sizeof(tl_cache_sig_buf), "%" PRIu64 ":%s", total, hex);
+    if (has_memo && sig_len > 0 && tky_mkdir_p_c(memo_dir)) {
+        char errbuf[256];
+        (void)tky_fs_write_bytes_atomic(memo_path, (const uint8_t*)tl_cache_sig_buf, (size_t)sig_len, errbuf, sizeof(errbuf));
+    }
+    return tl_cache_sig_buf;
+}
+
+static void tky_dir_stats_walk(const char* dir, int64_t* files_out, int64_t* bytes_out) {
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (strcmp(ent->d_name, ".last_prune") == 0) continue;
+        size_t full_cap = strlen(dir) + strlen(ent->d_name) + 2U;
+        char* full = (char*)malloc(full_cap);
+        if (!full) continue;
+        snprintf(full, full_cap, "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (lstat(full, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                tky_dir_stats_walk(full, files_out, bytes_out);
+            } else if (S_ISREG(st.st_mode)) {
+                *files_out += 1;
+                *bytes_out += (int64_t)st.st_size;
+            }
+        }
+        free(full);
+    }
+    closedir(d);
+}
+
+const char* tky_rt_dir_stats(const char* root) {
+    int64_t files = 0;
+    int64_t bytes = 0;
+    if (root && root[0] != '\0') {
+        tky_dir_stats_walk(root, &files, &bytes);
+    }
+    snprintf(tl_cache_stats_buf, sizeof(tl_cache_stats_buf), "%" PRId64 ":%" PRId64, files, bytes);
+    return tl_cache_stats_buf;
+}
+
+typedef struct {
+    char* path;
+    int64_t size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+} TkyCacheFileEnt;
+
+typedef struct {
+    TkyCacheFileEnt* items;
+    size_t len;
+    size_t cap;
+} TkyCacheFileList;
+
+static void tky_cache_list_push(TkyCacheFileList* list, char* path, int64_t size, int64_t msec, int64_t mnsec) {
+    if (list->len == list->cap) {
+        size_t next = list->cap == 0 ? 64U : list->cap * 2U;
+        TkyCacheFileEnt* grown = (TkyCacheFileEnt*)realloc(list->items, next * sizeof(TkyCacheFileEnt));
+        if (!grown) {
+            free(path);
+            return;
+        }
+        list->items = grown;
+        list->cap = next;
+    }
+    list->items[list->len].path = path;
+    list->items[list->len].size = size;
+    list->items[list->len].mtime_sec = msec;
+    list->items[list->len].mtime_nsec = mnsec;
+    list->len++;
+}
+
+static int tky_cmp_cache_file_ent(const void* a, const void* b) {
+    const TkyCacheFileEnt* ea = (const TkyCacheFileEnt*)a;
+    const TkyCacheFileEnt* eb = (const TkyCacheFileEnt*)b;
+    if (ea->mtime_sec < eb->mtime_sec) return -1;
+    if (ea->mtime_sec > eb->mtime_sec) return 1;
+    if (ea->mtime_nsec < eb->mtime_nsec) return -1;
+    if (ea->mtime_nsec > eb->mtime_nsec) return 1;
+    return strcmp(ea->path, eb->path);
+}
+
+static void tky_prune_walk(
+    const char* dir,
+    int64_t now_sec,
+    int64_t max_age_secs,
+    int64_t tmp_min_age_secs,
+    TkyCacheFileList* kept,
+    int64_t* removed_files,
+    int64_t* removed_bytes
+) {
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (strcmp(ent->d_name, ".last_prune") == 0) continue;
+        size_t full_cap = strlen(dir) + strlen(ent->d_name) + 2U;
+        char* full = (char*)malloc(full_cap);
+        if (!full) continue;
+        snprintf(full, full_cap, "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (lstat(full, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                tky_prune_walk(full, now_sec, max_age_secs, tmp_min_age_secs, kept, removed_files, removed_bytes);
+                free(full);
+            } else if (S_ISREG(st.st_mode)) {
+                int64_t msec = tky_stat_mtime_sec(&st);
+                int64_t mnsec = tky_stat_mtime_nsec(&st);
+                int64_t age = now_sec - msec;
+                if (age < 0) age = 0;
+                bool is_tmp = strstr(ent->d_name, ".tmp.") != NULL;
+                if (is_tmp && tmp_min_age_secs >= 0 && age >= tmp_min_age_secs) {
+                    if (unlink(full) == 0) {
+                        *removed_files += 1;
+                        *removed_bytes += (int64_t)st.st_size;
+                    }
+                    free(full);
+                } else if (max_age_secs > 0 && age >= max_age_secs) {
+                    if (unlink(full) == 0) {
+                        *removed_files += 1;
+                        *removed_bytes += (int64_t)st.st_size;
+                    }
+                    free(full);
+                } else {
+                    tky_cache_list_push(kept, full, (int64_t)st.st_size, msec, mnsec);
+                }
+            } else {
+                free(full);
+            }
+        } else {
+            free(full);
+        }
+    }
+    closedir(d);
+}
+
+const char* tky_rt_prune_cache(const char* root, int64_t max_bytes, int64_t max_age_secs, int64_t tmp_min_age_secs) {
+    int64_t removed_files = 0;
+    int64_t removed_bytes = 0;
+    if (root && root[0] != '\0') {
+        TkyCacheFileList kept = { NULL, 0, 0 };
+        time_t now = time(NULL);
+        tky_prune_walk(root, (int64_t)now, max_age_secs, tmp_min_age_secs, &kept, &removed_files, &removed_bytes);
+        if (max_bytes >= 0 && kept.len > 0) {
+            int64_t total = 0;
+            for (size_t i = 0; i < kept.len; i++) total += kept.items[i].size;
+            if (total > max_bytes) {
+                qsort(kept.items, kept.len, sizeof(TkyCacheFileEnt), tky_cmp_cache_file_ent);
+                for (size_t i = 0; i < kept.len && total > max_bytes; i++) {
+                    if (unlink(kept.items[i].path) == 0) {
+                        total -= kept.items[i].size;
+                        removed_files += 1;
+                        removed_bytes += kept.items[i].size;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < kept.len; i++) free(kept.items[i].path);
+        free(kept.items);
+    }
+    snprintf(tl_cache_stats_buf, sizeof(tl_cache_stats_buf), "%" PRId64 ":%" PRId64, removed_files, removed_bytes);
+    return tl_cache_stats_buf;
+}
+
+int64_t tky_rt_maybe_auto_prune(const char* root, int64_t max_bytes, int64_t tmp_min_age_secs, int64_t min_interval_secs) {
+    if (!root || root[0] == '\0') return 0;
+    size_t cap = strlen(root) + 32U;
+    char* stamp = (char*)malloc(cap);
+    if (!stamp) return 0;
+    snprintf(stamp, cap, "%s/.last_prune", root);
+    time_t now = time(NULL);
+    struct stat st;
+    if (stat(stamp, &st) == 0) {
+        int64_t age = (int64_t)now - tky_stat_mtime_sec(&st);
+        if (age >= 0 && age < min_interval_secs) {
+            free(stamp);
+            return 0;
+        }
+    }
+    if (!tky_mkdir_p_c(root)) {
+        free(stamp);
+        return 0;
+    }
+    char ts_buf[32];
+    int ts_len = snprintf(ts_buf, sizeof(ts_buf), "%" PRId64 "\n", (int64_t)now);
+    char errbuf[256];
+    if (ts_len > 0) {
+        (void)tky_fs_write_bytes_atomic(stamp, (const uint8_t*)ts_buf, (size_t)ts_len, errbuf, sizeof(errbuf));
+    }
+    free(stamp);
+    (void)tky_rt_prune_cache(root, max_bytes, 0, tmp_min_age_secs);
+    return 1;
 }
 
 int tky_cl_main(int argc, char** argv, TkyMainFn entry) {

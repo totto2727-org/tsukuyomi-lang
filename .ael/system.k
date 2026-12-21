@@ -588,7 +588,8 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/codegen_wasm/codegen_wasm.tky", "Zero-LLVM direct WebAssembly binary encoder"),
         impl.file("compiler/wasm_cm/component_enc.tky", "WebAssembly Component Model binary encoder"),
         impl.file("compiler/wasm_release/wasm_release.tky", "Release Wasm optimization and artifact pipeline"),
-        impl.file("compiler/cache/cache.tky", "Content-hashed incremental build cache"),
+        impl.file("compiler/cache/cache.tky", "Content-hashed incremental build cache and CacheOs/PureCacheOs"),
+        impl.file("compiler/cache_native/cache_native.tky", "Native POSIX CacheOs layer (atomic rename, content digest, dir stats, prune)"),
         impl.file("compiler/check_lint/check_lint.tky", "Unified tky check lint pass"),
         impl.file("compiler/fmt/fmt.tky", "Tsukuyomi formatter"),
         impl.file("compiler/ide/ide.tky", "Semantic IDE query engine"),
@@ -623,6 +624,8 @@ impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
         impl.file("specs/compiler_and_core/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
         impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Build cache invalidation conformance tests"),
         impl.file("compiler/cache/cache_test.tky", "Build cache hashing, BuildTimings, and stats JSON unit tests"),
+        impl.file("compiler/cache_native/cache_native_test.tky", "NativeCacheOs atomic file, content-digest, and prune unit tests"),
+        impl.file("crates/tky-runtime/tests/cache_atomic.rs", "C11 runtime atomic write, content-digest, and cache prune integration tests"),
     ]
 }
 

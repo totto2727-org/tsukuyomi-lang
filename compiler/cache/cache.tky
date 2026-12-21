@@ -249,7 +249,160 @@ pub fn formatBuildStatsWithTimingsJson stats timings =
   let _ = @mutableBuffer.pushByte buf 125
   @mutableBuffer.toString buf
 
--- ---- Compiler identity ----
+-- ---- OS Cache Primitives Capability (zero foreign c; NativeCacheOs in compiler/cache_native) ----
+
+pub capability CacheOs {
+  selfExePath : Unit -> String,
+  tmpPath : String -> String,
+  atomicRename : String -> String -> Int,
+  unlinkFile : String -> Int,
+  copyAtomic : String -> String -> Int,
+  fileContentSig : String -> String -> String,
+  dirStats : String -> String,
+  pruneCache : String -> Int -> Int -> Int -> String,
+  maybeAutoPrune : String -> Int -> Int -> Int -> Int
+}
+
+pub fn selfExePath : Unit -> String with { CacheOs }
+pub fn selfExePath () = CacheOs.selfExePath ()
+
+pub fn uniqueTmpPath : String -> String with { CacheOs }
+pub fn uniqueTmpPath target = CacheOs.tmpPath target
+
+pub fn atomicRename : String -> String -> Bool with { CacheOs }
+pub fn atomicRename src dst = CacheOs.atomicRename src dst == 0
+
+pub fn unlinkFile : String -> Bool with { CacheOs }
+pub fn unlinkFile path = CacheOs.unlinkFile path == 0
+
+pub fn copyFileAtomic : String -> String -> Bool with { CacheOs }
+pub fn copyFileAtomic src dst = CacheOs.copyAtomic src dst == 0
+
+pub fn fileContentSig : String -> String -> String with { CacheOs }
+pub fn fileContentSig path memoDir = CacheOs.fileContentSig path memoDir
+
+fn parseColonPair : String -> (Int, Int)
+fn parseColonPair raw =
+  let parts = @str.split (@str.trim raw) ":"
+  if @list.len parts < 2 then (0, 0)
+  else
+    let a = @str.parseInt (@str.trim (@list.get parts 0))
+    let b = @str.parseInt (@str.trim (@list.get parts 1))
+    (if a < 0 then 0 else a, if b < 0 then 0 else b)
+
+pub fn measureCacheDirFast : String -> (Int, Int) with { CacheOs }
+pub fn measureCacheDirFast cacheDir =
+  parseColonPair (CacheOs.dirStats cacheDir)
+
+pub fn pruneCacheDir : String -> Int -> Int -> Int -> (Int, Int) with { CacheOs }
+pub fn pruneCacheDir root maxBytes maxAgeSecs tmpMinAgeSecs =
+  parseColonPair (CacheOs.pruneCache root maxBytes maxAgeSecs tmpMinAgeSecs)
+
+pub fn maybeAutoPruneCache : String -> Int -> Int -> Int -> Bool with { CacheOs }
+pub fn maybeAutoPruneCache root maxBytes tmpMinAgeSecs minIntervalSecs =
+  CacheOs.maybeAutoPrune root maxBytes tmpMinAgeSecs minIntervalSecs != 0
+
+fn pureAtomicRename : String -> String -> Int with { Proc }
+fn pureAtomicRename src dst =
+  (
+    let rc = @proc.run "/bin/mv" ["-f", src, dst]
+    if rc == 0 then 0 else -1
+  ) |> catch
+    | IoError { message = _ } -> -1
+
+fn pureUnlinkFile : String -> Int with { Proc }
+fn pureUnlinkFile path =
+  (
+    let rc = @proc.run "/bin/rm" ["-f", path]
+    if rc == 0 then 0 else -1
+  ) |> catch
+    | IoError { message = _ } -> -1
+
+fn pureCopyAtomic : String -> String -> Int with { Fs }
+fn pureCopyAtomic src dst =
+  (
+    let data = @fs.readFile src
+    let _ = @fs.writeFile dst data
+    0
+  ) |> catch
+    | IoError { message = _ } -> -1
+
+fn pureFileContentSig : String -> String -> String with { Fs }
+fn pureFileContentSig path _memoDir =
+  (
+    if not (@fs.exists path) then ""
+    else
+      let data = @fs.readFile path
+      @int.toString (@str.len data) ++ ":" ++ hashString data
+  ) |> catch
+    | IoError { message = _ } -> ""
+
+fn pureDirStats : String -> String with { Fs }
+fn pureDirStats root =
+  (
+    let (files, bytes) = measureCacheDir root
+    @int.toString files ++ ":" ++ @int.toString bytes
+  ) |> catch
+    | IoError { message = _ } -> "0:0"
+
+pub layer PureCacheOs : CacheOs with { Fs, Proc } = {
+  selfExePath = \() -> "",
+  tmpPath = \target -> target ++ ".tmp.pure",
+  atomicRename = \src dst -> pureAtomicRename src dst,
+  unlinkFile = \path -> pureUnlinkFile path,
+  copyAtomic = \src dst -> pureCopyAtomic src dst,
+  fileContentSig = \path memoDir -> pureFileContentSig path memoDir,
+  dirStats = \root -> pureDirStats root,
+  pruneCache = \_root _maxBytes _maxAgeSecs _tmpMinAgeSecs -> "0:0",
+  maybeAutoPrune = \_root _maxBytes _tmpMinAgeSecs _minIntervalSecs -> 0
+}
+
+-- ---- Global user-level cache root & cap resolution ----
+
+fn trimTrailingSlashCache : String -> String
+fn trimTrailingSlashCache p =
+  let n = @str.len p
+  if n > 1 && @str.byteAt p (n - 1) == 47 then
+    trimTrailingSlashCache (@str.slice p 0 (n - 1))
+  else
+    p
+
+pub fn resolveGlobalCacheRootFrom : String -> String -> String -> Bool -> String -> String
+pub fn resolveGlobalCacheRootFrom envTkyCache envXdgCache envHome hasMacLibCaches workspaceRoot =
+  let c = @str.trim envTkyCache
+  if @str.len c > 0 then
+    trimTrailingSlashCache c
+  else
+    let xdg = @str.trim envXdgCache
+    if @str.len xdg > 0 then
+      trimTrailingSlashCache xdg ++ "/tsukuyomi"
+    else
+      let home = @str.trim envHome
+      if @str.len home > 0 then
+        let h = trimTrailingSlashCache home
+        if hasMacLibCaches then h ++ "/Library/Caches/tsukuyomi"
+        else h ++ "/.cache/tsukuyomi"
+      else
+        let ws = trimTrailingSlashCache (if @str.len (@str.trim workspaceRoot) > 0 then workspaceRoot else ".")
+        ws ++ "/_build/cache"
+
+pub fn resolveGlobalCacheRoot : String -> String with { Fs, Env }
+pub fn resolveGlobalCacheRoot workspaceRoot =
+  let tkyCache = @env.getOr "TKY_CACHE_DIR" ""
+  let xdgCache = @env.getOr "XDG_CACHE_HOME" ""
+  let home = @env.getOr "HOME" ""
+  let hasMacCaches = @str.len (@str.trim home) > 0 && @fs.isDir (trimTrailingSlashCache (@str.trim home) ++ "/Library/Caches")
+  resolveGlobalCacheRootFrom tkyCache xdgCache home hasMacCaches workspaceRoot
+
+pub fn resolveCacheMaxMb : Unit -> Int with { Env }
+pub fn resolveCacheMaxMb () =
+  let raw = @str.trim (@env.getOr "TKY_CACHE_MAX_MB" "")
+  if @str.len raw == 0 then 2048
+  else
+    let parsed = @str.parseInt raw
+    if parsed <= 0 then 2048 else parsed
+
+-- ---- Compiler identity (100% content-addressed, zero paths/inodes/mtimes) ----
 
 fn firstExistingPath : List String -> Int -> Int -> String with { Fs }
 fn firstExistingPath cands i n =
@@ -270,62 +423,46 @@ fn collectExistingPaths cands i n out =
     let _ = if @str.len p > 0 && @fs.exists p then @mutableArray.push out p else ()
     collectExistingPaths cands (i + 1) n out
 
-fn appendBatchFileSigs : MutableBuffer -> List String -> List String -> Int -> Int -> Unit
-fn appendBatchFileSigs buf paths lines i n =
+fn appendContentSigs : MutableBuffer -> List String -> Int -> Int -> String -> Unit with { CacheOs }
+fn appendContentSigs buf paths i n memoDir =
   if i >= n then ()
   else
     let p = @list.get paths i
-    let sig = if i < @list.len lines then @str.trim (@list.get lines i) else "exists"
-    let _ = @mutableBuffer.pushStr buf p
-    let _ = @mutableBuffer.pushByte buf 58
+    let sig = fileContentSig p memoDir
     let _ = @mutableBuffer.pushStr buf (if @str.len sig > 0 then sig else "exists")
     let _ = @mutableBuffer.pushByte buf 124
-    appendBatchFileSigs buf paths lines (i + 1) n
+    appendContentSigs buf paths (i + 1) n memoDir
 
-pub fn computeCompilerId : String -> String -> String -> String -> String -> String ! [IoError] with { Fs, Env, Proc }
-pub fn computeCompilerId dir tkyBinHint rtLib extraToolPath target =
+pub fn computeCompilerIdWithCacheOs : String -> String -> String -> String -> String -> String -> String ! [IoError] with { Fs, Env, CacheOs }
+pub fn computeCompilerIdWithCacheOs dir tkyBinHint rtLib extraToolPath target memoDir =
   let envId = @env.getOr "TKY_COMPILER_ID" ""
   if @str.len envId > 0 then
     hashString envId
   else
     let envTky = @env.getOr "TKY_BIN" ""
+    let selfExe = selfExePath ()
     let compilerBin = firstExistingPath [
       envTky,
       tkyBinHint,
+      selfExe,
       "_build/bin/tky",
       dir ++ "/_build/bin/tky",
       dir ++ "/../../_build/bin/tky"
-    ] 0 5
+    ] 0 6
     let pathVec = @mutableArray.new ()
     let _ = collectExistingPaths [compilerBin, rtLib, extraToolPath] 0 3 pathVec
     let paths = @mutableArray.toList pathVec
     let buf = @mutableBuffer.new ()
-    let _ = @mutableBuffer.pushStr buf "tky-cache-v1|"
+    let _ = @mutableBuffer.pushStr buf "tky-cache-v2|"
     let _ = @mutableBuffer.pushStr buf target
     let _ = @mutableBuffer.pushByte buf 124
-    let _ =
-      if @list.len paths > 0 then
-        let statArgs = @mutableArray.new ()
-        let _ = @mutableArray.push statArgs "-f"
-        let _ = @mutableArray.push statArgs "%i:%z:%m"
-        let _ = copyStatPaths paths 0 (@list.len paths) statArgs
-        let lines =
-          (
-            let (rc, out, _) = @proc.capture "/usr/bin/stat" (@mutableArray.toList statArgs)
-            if rc == 0 then @str.split (@str.trim out) "\n" else []
-          )
-            |> catch
-              | IoError { message = _ } -> []
-        appendBatchFileSigs buf paths lines 0 (@list.len paths)
-      else ()
+    let _ = appendContentSigs buf paths 0 (@list.len paths) memoDir
     hashString (@mutableBuffer.toString buf)
 
-fn copyStatPaths : List String -> Int -> Int -> MutableArray String -> Unit
-fn copyStatPaths paths i n out =
-  if i >= n then ()
-  else
-    let _ = @mutableArray.push out (@list.get paths i)
-    copyStatPaths paths (i + 1) n out
+pub fn computeCompilerId : String -> String -> String -> String -> String -> String ! [IoError] with { Fs, Env, Proc }
+pub fn computeCompilerId dir tkyBinHint rtLib extraToolPath target =
+  computeCompilerIdWithCacheOs dir tkyBinHint rtLib extraToolPath target ""
+    |> Effect.provide PureCacheOs
 
 -- ---- Deterministic sorting & tagged hashing helpers ----
 
@@ -344,33 +481,6 @@ fn strCmpAt a b i na nb =
 fn strLess : String -> String -> Bool
 fn strLess a b =
   strCmpAt a b 0 (@str.len a) (@str.len b) < 0
-
-fn insertStrShift : MutableArray String -> Int -> String -> Unit
-fn insertStrShift arr j key =
-  if j <= 0 then
-    @mutableArray.set arr 0 key
-  else
-    let prev = @mutableArray.get arr (j - 1)
-    if strLess key prev then (
-      let _ = @mutableArray.set arr j prev
-      insertStrShift arr (j - 1) key
-    ) else
-      @mutableArray.set arr j key
-
-fn sortStrLoop : MutableArray String -> Int -> Int -> Unit
-fn sortStrLoop arr i n =
-  if i >= n then
-    ()
-  else
-    let key = @mutableArray.get arr i
-    let _ = insertStrShift arr i key
-    sortStrLoop arr (i + 1) n
-
-fn sortStrings : List String -> List String
-fn sortStrings xs =
-  let arr = @mutableArray.fromList xs
-  let _ = sortStrLoop arr 1 (@mutableArray.len arr)
-  @mutableArray.toList arr
 
 fn insertImpShift : MutableArray @pkg.ImportSpec -> Int -> @pkg.ImportSpec -> Unit
 fn insertImpShift arr j key =
@@ -419,6 +529,7 @@ pub(all) record PkgCacheEntry {
 
 pub(all) record CachePlan {
   cacheDir : String,
+  pkgMarkerDir : String,
   artifactHash : String,
   artifactFile : String,
   lastFile : String,
@@ -429,13 +540,55 @@ pub(all) record CachePlan {
   entries : List PkgCacheEntry
 }
 
-fn hashSourceFilesCached : MutableBuffer -> List String -> Int -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs }
+fn relToPkgDir : String -> String -> String
+fn relToPkgDir pkgDir fullPath =
+  let normDir = trimTrailingSlashCache pkgDir
+  let prefix = normDir ++ "/"
+  if @str.len normDir > 0 && @str.startsWith fullPath prefix then
+    @str.slice fullPath (@str.len prefix) (@str.len fullPath)
+  else if normDir == "." && @str.startsWith fullPath "./" then
+    @str.slice fullPath 2 (@str.len fullPath)
+  else
+    fullPath
+
+fn insertRelPairShift : MutableArray (String, String) -> Int -> (String, String) -> Unit
+fn insertRelPairShift arr j key =
+  if j <= 0 then
+    @mutableArray.set arr 0 key
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    let (kr, _) = key
+    let (pr, _) = prev
+    if strLess kr pr then (
+      let _ = @mutableArray.set arr j prev
+      insertRelPairShift arr (j - 1) key
+    ) else
+      @mutableArray.set arr j key
+
+fn sortRelPairsLoop : MutableArray (String, String) -> Int -> Int -> Unit
+fn sortRelPairsLoop arr i n =
+  if i >= n then ()
+  else
+    let key = @mutableArray.get arr i
+    let _ = insertRelPairShift arr i key
+    sortRelPairsLoop arr (i + 1) n
+
+fn buildRelSourcePairs : String -> List String -> Int -> Int -> MutableArray (String, String) -> Unit
+fn buildRelSourcePairs pkgDir files i n out =
+  if i >= n then ()
+  else
+    let sf = @list.get files i
+    let rel = relToPkgDir pkgDir sf
+    let _ = @mutableArray.push out (rel, sf)
+    buildRelSourcePairs pkgDir files (i + 1) n out
+
+fn hashSourceFilesCached : MutableBuffer -> List (String, String) -> Int -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs }
 fn hashSourceFilesCached buf files i n fileContents =
   if i >= n then
     ()
   else
-    let sf = @list.get files i
-    let _ = pushTagged buf "src_path" sf
+    let (rel, sf) = @list.get files i
+    let _ = pushTagged buf "src_path" rel
     let _ =
       if @mutableMap.has fileContents sf then
         pushTagged buf "src" (@mutableMap.getOr fileContents sf "")
@@ -444,7 +597,7 @@ fn hashSourceFilesCached buf files i n fileContents =
         let _ = @mutableMap.set fileContents sf s
         pushTagged buf "src" s
       else
-        pushTagged buf "src_missing" sf
+        pushTagged buf "src_missing" rel
     hashSourceFilesCached buf files (i + 1) n fileContents
 
 fn hashCSources : MutableBuffer -> String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs }
@@ -493,13 +646,13 @@ fn planPackages :
   List @pkg.PackageInfo -> Int -> Int ->
   MutableMap String String -> MutableArray String -> MutableArray PkgCacheEntry -> MutableMap String String ->
   (Int, Int) ! [IoError] with { Fs }
-fn planPackages dir cacheDir compilerId target backend emitHeader noCache pkgs i n pkgHashes stdHashes entriesOut fileContents =
+fn planPackages dir pkgMarkerDir compilerId target backend emitHeader noCache pkgs i n pkgHashes stdHashes entriesOut fileContents =
   if i >= n then
     (0, 0)
   else
     let p = @list.get pkgs i
     let buf = @mutableBuffer.new ()
-    let _ = pushTagged buf "v" "tky-pkg-v1"
+    let _ = pushTagged buf "v" "tky-pkg-v2"
     let _ = pushTagged buf "cid" compilerId
     let _ = pushTagged buf "target" target
     let _ = pushTagged buf "backend" backend
@@ -525,8 +678,11 @@ fn planPackages dir cacheDir compilerId target backend emitHeader noCache pkgs i
         let _ = @mutableMap.set fileContents pkgFile ps
         pushTagged buf "pkg" ps
       else ()
-    let sortedSrcs = sortStrings p.sourceFiles
-    let _ = hashSourceFilesCached buf sortedSrcs 0 (@list.len sortedSrcs) fileContents
+    let relPairsVec = @mutableArray.new ()
+    let _ = buildRelSourcePairs p.dir p.sourceFiles 0 (@list.len p.sourceFiles) relPairsVec
+    let _ = sortRelPairsLoop relPairsVec 1 (@mutableArray.len relPairsVec)
+    let sortedRelPairs = @mutableArray.toList relPairsVec
+    let _ = hashSourceFilesCached buf sortedRelPairs 0 (@list.len sortedRelPairs) fileContents
     let _ = hashCSources buf p.dir p.cSources 0 (@list.len p.cSources)
     let _ = hashNativeLibs buf p.nativeLibs 0 (@list.len p.nativeLibs)
     let sortedImps = sortImports p.imports
@@ -540,7 +696,7 @@ fn planPackages dir cacheDir compilerId target backend emitHeader noCache pkgs i
     let pkgHash = hashString (@mutableBuffer.toString buf)
     let _ = @mutableMap.set pkgHashes p.path pkgHash
     let _ = if p.isStd then @mutableArray.push stdHashes pkgHash else ()
-    let cacheFile = cacheDir ++ "/pkg_" ++ @pkg.sanitizeIdent p.path ++ "_" ++ pkgHash ++ ".json"
+    let cacheFile = pkgMarkerDir ++ "/pkg_" ++ @pkg.sanitizeIdent p.path ++ "_" ++ pkgHash ++ ".json"
     let hit = (not noCache) && @fs.exists cacheFile
     let _ = @mutableArray.push entriesOut (PkgCacheEntry {
       pkgPath = p.path,
@@ -549,7 +705,7 @@ fn planPackages dir cacheDir compilerId target backend emitHeader noCache pkgs i
       hit = hit
     })
     let (restCached, restRebuilt) =
-      planPackages dir cacheDir compilerId target backend emitHeader noCache pkgs (i + 1) n pkgHashes stdHashes entriesOut fileContents
+      planPackages dir pkgMarkerDir compilerId target backend emitHeader noCache pkgs (i + 1) n pkgHashes stdHashes entriesOut fileContents
     if hit then (restCached + 1, restRebuilt) else (restCached, restRebuilt + 1)
 
 fn hashEntryPairs : MutableBuffer -> List PkgCacheEntry -> Int -> Int -> Unit
@@ -606,15 +762,16 @@ fn checkArtifactOutputsExist artifactFile expectedOutputs =
     else
       false
 
-pub fn planBuildCacheWithFiles : String -> @pkg.WorkspaceGraph -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs }
-pub fn planBuildCacheWithFiles dir graph target backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
+pub fn planBuildCacheWithGlobal : String -> String -> @pkg.WorkspaceGraph -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs }
+pub fn planBuildCacheWithGlobal dir pkgMarkerDir graph target backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
   let cacheDir = dir ++ "/_build/cache"
+  let effMarkerDir = if @str.len pkgMarkerDir > 0 then pkgMarkerDir else cacheDir
   let pkgHashes = @mutableMap.new ()
   let stdHashes = @mutableArray.new ()
   let entriesOut = @mutableArray.new ()
   let total = @list.len graph.packages
   let (cachedCount, rebuiltCount) =
-    planPackages dir cacheDir compilerId target backend emitHeader noCache graph.packages 0 total pkgHashes stdHashes entriesOut fileContents
+    planPackages dir effMarkerDir compilerId target backend emitHeader noCache graph.packages 0 total pkgHashes stdHashes entriesOut fileContents
   let entries = @mutableArray.toList entriesOut
   let artBuf = @mutableBuffer.new ()
   let _ = pushTagged artBuf "v" "tky-art-v1"
@@ -632,6 +789,7 @@ pub fn planBuildCacheWithFiles dir graph target backend emitHeader compilerId ou
   let fullHit = (not noCache) && rebuiltCount == 0 && allOutputsExist
   CachePlan {
     cacheDir = cacheDir,
+    pkgMarkerDir = effMarkerDir,
     artifactHash = artifactHash,
     artifactFile = artifactFile,
     lastFile = lastFile,
@@ -641,6 +799,10 @@ pub fn planBuildCacheWithFiles dir graph target backend emitHeader compilerId ou
     fullHit = fullHit,
     entries = entries
   }
+
+pub fn planBuildCacheWithFiles : String -> @pkg.WorkspaceGraph -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs }
+pub fn planBuildCacheWithFiles dir graph target backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
+  planBuildCacheWithGlobal dir (dir ++ "/_build/cache") graph target backend emitHeader compilerId outKey expectedOutputs noCache fileContents
 
 pub fn planBuildCache : String -> @pkg.WorkspaceGraph -> String -> String -> Bool -> String -> String -> List String -> Bool -> CachePlan ! [IoError] with { Fs }
 pub fn planBuildCache dir graph target backend emitHeader compilerId outKey expectedOutputs noCache =
@@ -677,7 +839,9 @@ fn stringsToJsonArr xs i n out =
 pub fn commitBuildCache : String -> CachePlan -> String -> String -> String -> List String -> Unit ! [IoError] with { Fs }
 pub fn commitBuildCache dir plan target backend compilerId outputs =
   let cacheDir = if @str.len plan.cacheDir > 0 then plan.cacheDir else dir ++ "/_build/cache"
+  let pkgMarkerDir = if @str.len plan.pkgMarkerDir > 0 then plan.pkgMarkerDir else cacheDir
   let _ = @fs.mkdirAll cacheDir
+  let _ = if pkgMarkerDir != cacheDir then @fs.mkdirAll pkgMarkerDir else ()
   let _ = writeMissedEntries plan.entries 0 (@list.len plan.entries) target backend compilerId
   let outArr = stringsToJsonArr outputs 0 (@list.len outputs) (@mutableArray.new ())
   let artObj = @json.JObj [

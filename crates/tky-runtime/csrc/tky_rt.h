@@ -1098,6 +1098,18 @@ void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b);
 void tky_cl_test_assert_true(uint8_t cond);
 int tky_cl_main(int argc, char** argv, TkyMainFn entry);
 
+/* ---- Atomic Cache, Content-Digest & Prune Primitives (Pure POSIX) ---- */
+const char* tky_rt_self_exe_path(void);
+const char* tky_rt_tmp_path(const char* target);
+int64_t tky_rt_atomic_rename(const char* src, const char* dst);
+int64_t tky_rt_unlink_file(const char* path);
+int64_t tky_rt_copy_atomic(const char* src, const char* dst);
+const char* tky_rt_file_content_sig(const char* path, const char* memo_dir);
+const char* tky_rt_dir_stats(const char* root);
+/* max_bytes >= 0 enforces size cap (0 evicts all regular files); max_bytes < 0 disables size cap. */
+const char* tky_rt_prune_cache(const char* root, int64_t max_bytes, int64_t max_age_secs, int64_t tmp_min_age_secs);
+int64_t tky_rt_maybe_auto_prune(const char* root, int64_t max_bytes, int64_t tmp_min_age_secs, int64_t min_interval_secs);
+
 #ifdef __cplusplus
 }
 #endif
