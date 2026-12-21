@@ -162,7 +162,7 @@ For standard library coverage across `moonbitlang/core`, `moonbitlang/x`, `moonb
 
 ## Development
 
-For repository layout, contributor workflows, `vp run ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For cold bootstrapping from Git history and `tky.wasm` Wasmtime seed execution, see [BOOTSTRAP.md](BOOTSTRAP.md).
+For repository layout, contributor workflows, `vp run ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For cold bootstrapping from Git history and `tky.wasm` Wasmtime seed execution, see [BOOTSTRAP.md](BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 
