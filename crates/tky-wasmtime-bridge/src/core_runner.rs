@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -12,11 +12,12 @@ use crate::engine::{
     BridgeError, DEFAULT_CORE_FUEL_LIMIT, DEFAULT_FUEL_YIELD_INTERVAL, build_tokio_runtime,
 };
 use crate::tky_abi::{
-    TKY_DONE_CANCELLED, TKY_DONE_ERR, TKY_DONE_OK, TKY_OBJ_LIST, TKY_OBJ_TUPLE, TKY_TAG_INT,
-    TKY_TAG_OBJ, TKY_TAG_UNIT, TkyExports, TkyVal, alloc_wasm_str_bytes, decode_str_list,
-    decode_val_to_json, encode_str_list, is_ctx_cancelled, live_allocations_async, make_io_error,
-    make_timeout_error, read_i32_le, read_mutable_buffer_bytes, read_u32_le, read_val,
-    read_wasm_bytes, read_wasm_str, write_val,
+    TKY_DONE_CANCELLED, TKY_DONE_ERR, TKY_DONE_OK, TKY_OBJ_LIST, TKY_OBJ_STRING, TKY_OBJ_TUPLE,
+    TKY_TAG_BOOL, TKY_TAG_INT, TKY_TAG_OBJ, TKY_TAG_UNIT, TkyExports, TkyVal,
+    alloc_wasm_mut_buf_bytes, alloc_wasm_str_bytes, decode_str_list, decode_val_to_json,
+    encode_i64_array, encode_str_array, encode_str_list, is_ctx_cancelled, live_allocations_async,
+    make_io_error, make_timeout_error, read_i32_le, read_mutable_buffer_bytes, read_str_obj,
+    read_u32_le, read_val, read_wasm_bytes, read_wasm_str, write_val,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +55,7 @@ pub struct CoreHostState {
     start_instant: Instant,
     args: Vec<String>,
     capture_stdio: bool,
+    exit_code: i32,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
     next_fork_id: i32,
@@ -71,6 +73,7 @@ impl CoreHostState {
             start_instant: Instant::now(),
             args,
             capture_stdio,
+            exit_code: 0,
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
             next_fork_id: 1,
@@ -345,6 +348,80 @@ fn add_core_host_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bridg
                     .map_err(to_wasm_err)?;
                     Ok(TKY_DONE_OK)
                 })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "io_read_stdin_bytes",
+            |mut caller: Caller<'_, CoreHostState>, (out_ptr,): (i32,)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let mut buf = Vec::new();
+                    if let Err(e) = io::stdin().read_to_end(&mut buf) {
+                        let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                        return make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                            .await
+                            .map_err(to_wasm_err);
+                    }
+                    let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                    let buf_ptr = alloc_wasm_mut_buf_bytes(&mut ctx, &rt, &buf)
+                        .await
+                        .map_err(to_wasm_err)?;
+                    write_val(
+                        &mut ctx,
+                        rt.memory,
+                        out_ptr as u32,
+                        TkyVal {
+                            tag: TKY_TAG_OBJ,
+                            val: i64::from(buf_ptr),
+                        },
+                    )
+                    .map_err(to_wasm_err)?;
+                    Ok(TKY_DONE_OK)
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "io_is_tty",
+            |_caller: Caller<'_, CoreHostState>, fd: i64| -> i32 {
+                let is_tty = match fd {
+                    0 => io::stdin().is_terminal(),
+                    1 => io::stdout().is_terminal(),
+                    2 => io::stderr().is_terminal(),
+                    _ => false,
+                };
+                if is_tty { 1 } else { 0 }
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "io_write_stdout_bytes",
+            |mut caller: Caller<'_, CoreHostState>, buf_ptr: i32| -> Result<(), wasmtime::Error> {
+                let mem = caller_memory(&mut caller)?;
+                let bytes = read_mutable_buffer_bytes(
+                    wasmtime::AsContext::as_context(&caller),
+                    mem,
+                    buf_ptr as u32,
+                )
+                .map_err(to_wasm_err)?;
+                if !bytes.is_empty() {
+                    if caller.data().capture_stdio {
+                        caller.data_mut().stdout_buf.extend_from_slice(&bytes);
+                    } else {
+                        let _ = io::stdout().write_all(&bytes);
+                    }
+                }
+                Ok(())
             },
         )
         .map_err(|e| BridgeError::compile_error(e.to_string()))?;
@@ -805,7 +882,7 @@ fn add_core_host_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bridg
         .func_wrap(
             "tky_host",
             "assert_fail",
-            |_caller: Caller<'_, CoreHostState>,
+            |mut caller: Caller<'_, CoreHostState>,
              kind: i32,
              a_tag: i32,
              a_val: i64,
@@ -813,8 +890,41 @@ fn add_core_host_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bridg
              b_val: i64|
              -> Result<(), wasmtime::Error> {
                 if kind == 0 {
+                    let mem = caller_memory(&mut caller).ok();
+                    let fmt_val = |t: i32, v: i64| -> String {
+                        let tu = t as u32;
+                        if tu == TKY_TAG_UNIT {
+                            "()".to_string()
+                        } else if tu == TKY_TAG_INT {
+                            v.to_string()
+                        } else if tu == TKY_TAG_BOOL {
+                            if v != 0 {
+                                "true".to_string()
+                            } else {
+                                "false".to_string()
+                            }
+                        } else if tu == TKY_TAG_OBJ
+                            && v != 0
+                            && let Some(m) = mem
+                            && read_u32_le(
+                                wasmtime::AsContext::as_context(&caller),
+                                m,
+                                (v as u32).wrapping_add(8),
+                            )
+                            .ok()
+                                == Some(TKY_OBJ_STRING)
+                            && let Ok(s) =
+                                read_str_obj(wasmtime::AsContext::as_context(&caller), m, v as u32)
+                        {
+                            format!("{s:?}")
+                        } else {
+                            format!("(tag={t}, val={v})")
+                        }
+                    };
                     Err(wasmtime::Error::msg(format!(
-                        "TEST ASSERTION FAILED: values not equal (tags {a_tag} vs {b_tag}, vals {a_val} vs {b_val})"
+                        "TEST ASSERTION FAILED: expected {} != actual {}",
+                        fmt_val(a_tag, a_val),
+                        fmt_val(b_tag, b_val)
                     )))
                 } else {
                     Err(wasmtime::Error::msg(
@@ -829,6 +939,48 @@ fn add_core_host_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bridg
     add_sync_imports(linker)?;
     add_env_compat_imports(linker)?;
     Ok(())
+}
+
+fn metadata_to_i64_array(meta_res: io::Result<std::fs::Metadata>) -> [i64; 9] {
+    match meta_res {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            let kind = if ft.is_file() {
+                1i64
+            } else if ft.is_dir() {
+                2i64
+            } else if ft.is_symlink() {
+                3i64
+            } else {
+                4i64
+            };
+            let size_bytes = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            #[cfg(unix)]
+            let (disk_bytes, dev, ino, nlink, mode, mtime_ms) = {
+                use std::os::unix::fs::MetadataExt;
+                let db = i64::try_from(meta.blocks().saturating_mul(512)).unwrap_or(size_bytes);
+                let ms = meta
+                    .mtime()
+                    .saturating_mul(1000)
+                    .saturating_add(meta.mtime_nsec() / 1_000_000);
+                (
+                    db,
+                    meta.dev() as i64,
+                    meta.ino() as i64,
+                    meta.nlink() as i64,
+                    meta.mode() as i64,
+                    ms,
+                )
+            };
+            #[cfg(not(unix))]
+            let (disk_bytes, dev, ino, nlink, mode, mtime_ms) =
+                (size_bytes, 0i64, 0i64, 0i64, 0i64, 0i64);
+            [
+                1, kind, size_bytes, disk_bytes, dev, ino, nlink, mode, mtime_ms,
+            ]
+        }
+        Err(_) => [0i64; 9],
+    }
 }
 
 fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), BridgeError> {
@@ -970,6 +1122,230 @@ fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bri
                         }
                     }
                 })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_lstat",
+            |mut caller: Caller<'_, CoreHostState>, (path_ptr, path_len): (i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    let vals = metadata_to_i64_array(std::fs::symlink_metadata(&path));
+                    let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                    let arr_ptr = encode_i64_array(&mut ctx, &rt, &vals)
+                        .await
+                        .map_err(to_wasm_err)?;
+                    Ok(arr_ptr as i32)
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_stat",
+            |mut caller: Caller<'_, CoreHostState>, (path_ptr, path_len): (i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    let vals = metadata_to_i64_array(std::fs::metadata(&path));
+                    let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                    let arr_ptr = encode_i64_array(&mut ctx, &rt, &vals)
+                        .await
+                        .map_err(to_wasm_err)?;
+                    Ok(arr_ptr as i32)
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_list_dir_types",
+            |mut caller: Caller<'_, CoreHostState>,
+             (path_ptr, path_len, out_ptr): (i32, i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    let entries_res = std::fs::read_dir(&path).and_then(|iter| {
+                        let mut entries = Vec::new();
+                        for entry in iter {
+                            let e = entry?;
+                            let kch = match e.file_type() {
+                                Ok(ft) if ft.is_file() => '1',
+                                Ok(ft) if ft.is_dir() => '2',
+                                Ok(ft) if ft.is_symlink() => '3',
+                                Ok(_) => '4',
+                                Err(_) => '0',
+                            };
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            let mut s = String::with_capacity(1 + name.len());
+                            s.push(kch);
+                            s.push_str(&name);
+                            entries.push(s);
+                        }
+                        Ok(entries)
+                    });
+                    match entries_res {
+                        Ok(entries) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            let arr_ptr = encode_str_array(&mut ctx, &rt, &entries)
+                                .await
+                                .map_err(to_wasm_err)?;
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_OBJ,
+                                    val: i64::from(arr_ptr),
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_read_bytes",
+            |mut caller: Caller<'_, CoreHostState>,
+             (path_ptr, path_len, out_ptr): (i32, i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            let buf_ptr = alloc_wasm_mut_buf_bytes(&mut ctx, &rt, &bytes)
+                                .await
+                                .map_err(to_wasm_err)?;
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_OBJ,
+                                    val: i64::from(buf_ptr),
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "fs_write_bytes",
+            |mut caller: Caller<'_, CoreHostState>,
+             path_ptr: i32,
+             path_len: i32,
+             buf_ptr: i32|
+             -> Result<i32, wasmtime::Error> {
+                let mem = caller_memory(&mut caller)?;
+                let path = read_wasm_str(
+                    wasmtime::AsContext::as_context(&caller),
+                    mem,
+                    path_ptr as u32,
+                    path_len as u32,
+                )
+                .map_err(to_wasm_err)?;
+                let bytes = read_mutable_buffer_bytes(
+                    wasmtime::AsContext::as_context(&caller),
+                    mem,
+                    buf_ptr as u32,
+                )
+                .map_err(to_wasm_err)?;
+                Ok(if std::fs::write(&path, &bytes).is_ok() {
+                    1
+                } else {
+                    0
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "fs_append_bytes",
+            |mut caller: Caller<'_, CoreHostState>,
+             path_ptr: i32,
+             path_len: i32,
+             buf_ptr: i32|
+             -> Result<i32, wasmtime::Error> {
+                let mem = caller_memory(&mut caller)?;
+                let path = read_wasm_str(
+                    wasmtime::AsContext::as_context(&caller),
+                    mem,
+                    path_ptr as u32,
+                    path_len as u32,
+                )
+                .map_err(to_wasm_err)?;
+                let bytes = read_mutable_buffer_bytes(
+                    wasmtime::AsContext::as_context(&caller),
+                    mem,
+                    buf_ptr as u32,
+                )
+                .map_err(to_wasm_err)?;
+                let res = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(&bytes));
+                Ok(if res.is_ok() { 1 } else { 0 })
             },
         )
         .map_err(|e| BridgeError::compile_error(e.to_string()))?;
@@ -1326,6 +1702,16 @@ fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bri
                         }
                     }
                 })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "proc_set_exit_code",
+            |mut caller: Caller<'_, CoreHostState>, code: i64| {
+                caller.data_mut().exit_code = code as i32;
             },
         )
         .map_err(|e| BridgeError::compile_error(e.to_string()))?;
@@ -1819,10 +2205,16 @@ pub async fn run_core_module_async(
         let _ = env_free.call_async(&mut store, env).await;
         let _ = ctx_free.call_async(&mut store, fiber_ctx).await;
 
-        let status = call_res
-            .map_err(|e| BridgeError::runtime_trap(format!("entry `{entry_name}` trapped: {e}")))?;
+        let status = call_res.map_err(|e| {
+            BridgeError::runtime_trap(format!("entry `{entry_name}` trapped: {e:#}"))
+        })?;
         let (_, json_val) = decoded?;
-        (status, json_val)
+        let final_exit = if status == TKY_DONE_OK {
+            store.data().exit_code
+        } else {
+            status
+        };
+        (final_exit, json_val)
     } else if let Ok(f) = instance.get_typed_func::<(), ()>(&mut store, &entry_name) {
         f.call_async(&mut store, ())
             .await

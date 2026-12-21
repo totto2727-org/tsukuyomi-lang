@@ -160,6 +160,13 @@ ael.Invariant("std_p3_archive_dns_proto_mcp_safety") {
     scope = [ref.component("std_p3_protocols_and_archives")]
 }
 
+ael.Invariant("std_cli_foundation_contracts") {
+    title = "CLI foundation SIMD byte scan, gitignore walk, UTF-8/NDJSON, and color policy contracts"
+    statement = "std/bytes SIMD lanes and 8192-byte NUL prefix cap stay bounded, std/fs_walk prunes excluded parents and guards symlinks and duplicate (dev, ino) inodes, std/json decodes valid UTF-8 and surrogate pairs while framing NDJSON cleanly, and std/term resolves color gating deterministically."
+    category = "safety"
+    scope = [ref.component("std_cli_foundation")]
+}
+
 # ---- Interfaces ----
 
 ael.Interface("tky_rt_abi") {
@@ -318,6 +325,12 @@ ael.Component("std_p3_protocols_and_archives") {
     preserves = [ref.invariant("std_p3_archive_dns_proto_mcp_safety")]
 }
 
+ael.Component("std_cli_foundation") {
+    title = "CLI Dogfooding Standard Library Foundation (bytes, term, fs_walk, json)"
+    statement = "Provides SIMD-accelerated byte scanning, Effect-native terminal color policy and formatting, hierarchical gitignore and parallel directory walking, and UTF-8 surrogate-pair plus order- and float-preserving JsonDoc/NDJSON parsing."
+    preserves = [ref.invariant("std_cli_foundation_contracts")]
+}
+
 # ---- States ----
 
 ael.State(ref.component("tky_runtime"), "fiber_scheduler") {
@@ -455,6 +468,7 @@ impl.Bind(ref.component("tky_runtime")) {
         impl.file("crates/tky-runtime/tests/tsan_stress.c", "6-worker ThreadSanitizer stress suite"),
         impl.file("crates/tky-runtime/tests/collections_cow.rs", "Perceus COW collection isolation runtime tests"),
         impl.file("crates/tky-runtime/tests/simd_helpers.rs", "Portable SIMD runtime helper parity tests"),
+        impl.file("crates/tky-runtime/tests/cli_foundation_rt.rs", "CLI foundation C11 runtime string search, lstat, readdir, binary I/O, and TTY tests"),
     ]
 }
 
@@ -1025,5 +1039,44 @@ impl.Bind(ref.invariant("std_p3_archive_dns_proto_mcp_safety")) {
         impl.file("specs/std_p3b_dns_proto_mcp/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
         impl.file("examples/std_p3a_math_ds_archive_proof/pbt_oracle_wbtest.tky", "P3-A PBT/oracle tests"),
         impl.file("examples/std_p3b_dns_proto_mcp_proof/pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
+    ]
+}
+
+# ---- Bindings: CLI Foundation ----
+
+impl.Bind(ref.component("std_cli_foundation")) {
+    owns = [
+        impl.glob("specs/std_cli_foundation/**", "Formal FSL 5 specs for bytes SIMD search, fs_walk gitignore/inode dedup, JSON UTF-8/NDJSON, and term color policy"),
+    ]
+    code = [
+        impl.file("std/bytes/bytes.tky", "Portable SIMD and unrolled byte/string scanner with zero-alloc line/field ranges"),
+        impl.file("std/term/term.tky", "Effect-native Terminal capability, ANSI SGR helpers, size formatters, and bar renderer"),
+        impl.file("std/fs_walk/fs_walk.tky", "Effect-native FsMetadata capability, gitignore stack, InodeSet, and parallel directory walker"),
+        impl.file("std/json/json.tky", "Backward-compatible JsonValue AST, RFC 8259 UTF-8 surrogate-pair decoder, and pretty printer"),
+        impl.file("std/json/doc.tky", "Order- and float-lexeme-preserving JsonDoc, NDJSON, multi-doc, and stream adapter"),
+        impl.file("std/num/float64.tky", "Exact IEEE-754 binary64 parsing, safe i64 arithmetic, Dragon4 shortest round-trip formatting, and printf"),
+    ]
+    verified_by = [
+        impl.file("specs/std_cli_foundation/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search and 8192-byte NUL prefix cap proof"),
+        impl.file("specs/std_cli_foundation/std_fs_ignore_walk.fsl", "FSL 5 hierarchical gitignore, symlink guard, and inode dedup proof"),
+        impl.file("specs/std_cli_foundation/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8 surrogate-pair decoder and NDJSON carry framing proof"),
+        impl.file("specs/std_cli_foundation/std_term_color_policy.fsl", "FSL 5 terminal color policy lattice and ANSI gating proof"),
+        impl.file("examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
+        impl.file("std/bytes/bytes_test.tky", "@bytes unit tests"),
+        impl.file("std/term/term_test.tky", "@term blackbox unit tests"),
+        impl.file("std/term/term_wbtest.tky", "@term whitebox MockTerminalLayer DI tests"),
+        impl.file("std/fs_walk/fs_walk_test.tky", "@fs_walk blackbox unit tests"),
+        impl.file("std/fs_walk/fs_walk_wbtest.tky", "@fs_walk whitebox MockFsMetadataLayer, gitignore, symlink, and parallel walk tests"),
+        impl.file("std/json/json_test.tky", "@json UTF-8 surrogate, pretty-print, JsonDoc, and NDJSON unit tests"),
+    ]
+}
+
+impl.Bind(ref.invariant("std_cli_foundation_contracts")) {
+    verified_by = [
+        impl.file("specs/std_cli_foundation/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search proof"),
+        impl.file("specs/std_cli_foundation/std_fs_ignore_walk.fsl", "FSL 5 gitignore walk proof"),
+        impl.file("specs/std_cli_foundation/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8/NDJSON proof"),
+        impl.file("specs/std_cli_foundation/std_term_color_policy.fsl", "FSL 5 term color policy proof"),
+        impl.file("examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
     ]
 }

@@ -1,0 +1,163 @@
+-- Whitebox tests for std/fs_walk MockFsMetadataLayer, hierarchical .gitignore/.ignore,
+-- excluded parent non-descent vs ! negation, symlink handling, hardlinks, and parallel walk.
+
+fn hasRelPath : Array DirEntry -> String -> Int -> Int -> Bool
+fn hasRelPath entries target i n =
+  if i >= n then false
+  else if (@array.get entries i).relPath == target then true
+  else hasRelPath entries target (i + 1) n
+
+layer GitignoreWalkSeed : MockFsSeed = {
+  buildStore = \() ->
+    let store = newMockFsStore ()
+    let _ = mockAddDir store "root"
+    let _ = mockAddFile store "root/.gitignore" "build/\n*.log\n"
+    let _ = mockAddFile store "root/keep.txt" "ok"
+    let _ = mockAddFile store "root/skip.log" "no"
+    let _ = mockAddFile store "root/.secret" "hidden"
+    let _ = mockAddDir store "root/.git"
+    let _ = mockAddFile store "root/.git/config" "git"
+    let _ = mockAddDir store "root/build"
+    let _ = mockAddFile store "root/build/.gitignore" "!keep.log\n"
+    let _ = mockAddFile store "root/build/keep.log" "must stay ignored"
+    let _ = mockAddDir store "root/sub"
+    let _ = mockAddFile store "root/sub/.gitignore" "!keep.log\n"
+    let _ = mockAddFile store "root/sub/keep.log" "re-included"
+    let _ = mockAddFile store "root/sub/drop.log" "still ignored"
+    let _ = mockAddSymlink store "root/sym_dir" "root/sub"
+    let _ = mockAddHardlink store "root/keep_hl.txt" "root/keep.txt"
+    let _ = mockSetStdin store "stdin-payload"
+    store
+}
+
+layer ParallelWalkSeed : MockFsSeed = {
+  buildStore = \() ->
+    let store = newMockFsStore ()
+    let _ = mockAddDir store "p"
+    let _ = mockAddFile store "p/a.txt" "a"
+    let _ = mockAddDir store "p/d1"
+    let _ = mockAddFile store "p/d1/b.txt" "b"
+    let _ = mockAddDir store "p/d2"
+    let _ = mockAddFile store "p/d2/c.txt" "c"
+    let _ = mockAddDir store "p/d1/deep"
+    let _ = mockAddFile store "p/d1/deep/z.txt" "z"
+    store
+}
+
+test "fs_walk respects hierarchical .gitignore, parent-dir exclusion vs negation, hidden files, and symlinks" =
+  let fsLayer =
+    GitignoreWalkSeed
+      |> Layer.provideMerge MockFsStoreLayer
+      |> Layer.provideMerge MockFsMetadataLayer
+  let opts = defaultWalkOptions ()
+  let (entries, followed, readBack, stdinText, hlSameIno) =
+    (
+      let e = walkTree "root" opts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let followOpts = WalkOptions {
+        includeHidden = false, respectGitignore = true, followSymlinks = true,
+        maxDepth = -1, threads = 1, sortOutput = true
+      }
+      let f = walkTree "root" followOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let _ = FsMetadata.writeBytes "root/out.bin" (@mutableBuffer.fromString "saved") |> catch | FsWalkError { kind = _, path = _, message = _ } -> ()
+      let rb = FsMetadata.readBytes "root/out.bin" |> catch | FsWalkError { kind = _, path = _, message = _ } -> @mutableBuffer.new ()
+      let sb = FsMetadata.readStdinBytes () |> catch | FsWalkError { kind = _, path = _, message = _ } -> @mutableBuffer.new ()
+      let st1 = FsMetadata.lstat "root/keep.txt" |> catch | FsWalkError { kind = _, path = _, message = _ } -> FileStat { exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0, dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0 }
+      let st2 = FsMetadata.lstat "root/keep_hl.txt" |> catch | FsWalkError { kind = _, path = _, message = _ } -> FileStat { exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0, dev = 0, ino = -1, nlink = 0, mode = 0, mtimeMs = 0 }
+      (e, f, @mutableBuffer.toString rb, @mutableBuffer.toString sb, st1.exists && st2.exists && st1.dev == st2.dev && st1.ino == st2.ino)
+    )
+      |> Effect.provide fsLayer
+  let n = @array.len entries
+  let _ = @test.assertTrue (hasRelPath entries "keep.txt" 0 n)
+  let _ = @test.assertTrue (hasRelPath entries "sub" 0 n)
+  let _ = @test.assertTrue (hasRelPath entries "sub/keep.log" 0 n)
+  let _ = @test.assertTrue (hasRelPath entries "sym_dir" 0 n)
+  let _ = @test.assertEq (hasRelPath entries "skip.log" 0 n) false
+  let _ = @test.assertEq (hasRelPath entries ".secret" 0 n) false
+  let _ = @test.assertEq (hasRelPath entries ".git" 0 n) false
+  let _ = @test.assertEq (hasRelPath entries "build" 0 n) false
+  let _ = @test.assertEq (hasRelPath entries "build/keep.log" 0 n) false
+  let _ = @test.assertEq (hasRelPath entries "sub/drop.log" 0 n) false
+  let _ = @test.assertEq (hasRelPath entries "sym_dir/keep.log" 0 n) false
+  let _ = @test.assertTrue (hasRelPath followed "sym_dir/keep.log" 0 (@array.len followed))
+  let _ = @test.assertEq readBack "saved"
+  let _ = @test.assertEq stdinText "stdin-payload"
+  @test.assertTrue hlSameIno
+
+test "fs_walk supports maxDepth and threads=4 parallel walk" =
+  let fsLayer =
+    ParallelWalkSeed
+      |> Layer.provideMerge MockFsStoreLayer
+      |> Layer.provideMerge MockFsMetadataLayer
+  let shallowOpts = WalkOptions {
+    includeHidden = false, respectGitignore = true, followSymlinks = false,
+    maxDepth = 0, threads = 1, sortOutput = true
+  }
+  let shallow =
+    (walkTree "p" shallowOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ())
+      |> Effect.provide fsLayer
+  let _ = @test.assertEq (hasRelPath shallow "d1/b.txt" 0 (@array.len shallow)) false
+  let parOpts = WalkOptions {
+    includeHidden = false, respectGitignore = true, followSymlinks = false,
+    maxDepth = -1, threads = 4, sortOutput = true
+  }
+  let par =
+    (walkTree "p" parOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ())
+      |> Effect.provide fsLayer
+  let _ = @test.assertTrue (hasRelPath par "a.txt" 0 (@array.len par))
+  let _ = @test.assertTrue (hasRelPath par "d1/deep/z.txt" 0 (@array.len par))
+  @test.assertTrue (hasRelPath par "d2/c.txt" 0 (@array.len par))
+
+test "fs_walk LiveFsMetadataLayer verifies fs_walk.tky and tky.pkg exist" =
+  let opts = defaultWalkOptions ()
+  let entries =
+    (walkTree "std/fs_walk" opts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ())
+      |> Effect.provide LiveFsMetadataLayer
+  let _ = @test.assertTrue (hasRelPath entries "fs_walk.tky" 0 (@array.len entries))
+  @test.assertTrue (hasRelPath entries "tky.pkg" 0 (@array.len entries))
+
+layer AncestorCycleSeed : MockFsSeed = {
+  buildStore = \() ->
+    let store = newMockFsStore ()
+    let _ = mockAddDir store "repo"
+    let _ = mockAddDir store "repo/.git"
+    let _ = mockAddFile store "repo/.gitignore" "*.tmp\n"
+    let _ = mockAddDir store "repo/pkg"
+    let _ = mockAddFile store "repo/pkg/keep.txt" "ok"
+    let _ = mockAddFile store "repo/pkg/drop.tmp" "no"
+    let _ = mockAddDir store "repo/pkg/target"
+    let _ = mockAddFile store "repo/pkg/target/a.txt" "a"
+    let _ = mockAddSymlink store "repo/pkg/sym1" "repo/pkg/target"
+    let _ = mockAddSymlink store "repo/pkg/sym2" "repo/pkg/target"
+    let _ = mockAddSymlink store "repo/pkg/target/loop" "repo/pkg"
+    store
+}
+
+test "fs_walk stat, appendBytes, ancestor .gitignore, sibling symlinks, and cycle guard" =
+  let fsLayer =
+    AncestorCycleSeed
+      |> Layer.provideMerge MockFsStoreLayer
+      |> Layer.provideMerge MockFsMetadataLayer
+  let followOpts = WalkOptions {
+    includeHidden = false, respectGitignore = true, followSymlinks = true,
+    maxDepth = -1, threads = 1, sortOutput = true
+  }
+  let (entries, symStatKind, appended, ancIgnored) =
+    (
+      let es = walkTree "repo/pkg" followOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let st = FsMetadata.stat "repo/pkg/sym1" |> catch | FsWalkError { kind = _, path = _, message = _ } -> FileStat { exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0, dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0 }
+      let _ = FsMetadata.appendBytes "repo/pkg/log.bin" (@mutableBuffer.fromString "hi ") |> catch | FsWalkError { kind = _, path = _, message = _ } -> ()
+      let _ = FsMetadata.appendBytes "repo/pkg/log.bin" (@mutableBuffer.fromString "there") |> catch | FsWalkError { kind = _, path = _, message = _ } -> ()
+      let rb = FsMetadata.readBytes "repo/pkg/log.bin" |> catch | FsWalkError { kind = _, path = _, message = _ } -> @mutableBuffer.new ()
+      let ancStack = loadAncestorIgnoreStack "repo/pkg" followOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> emptyIgnoreStack ()
+      (es, st.kind, @mutableBuffer.toString rb, isEntryIgnoredDirect ancStack "pkg/drop.tmp" false)
+    )
+      |> Effect.provide fsLayer
+  let n = @array.len entries
+  let _ = @test.assertTrue (hasRelPath entries "keep.txt" 0 n)
+  let _ = @test.assertEq (hasRelPath entries "drop.tmp" 0 n) false
+  let _ = @test.assertTrue (hasRelPath entries "sym1/a.txt" 0 n)
+  let _ = @test.assertTrue (hasRelPath entries "sym2/a.txt" 0 n)
+  let _ = @test.assertEq (hasRelPath entries "target/loop/keep.txt" 0 n) false
+  let _ = @test.assertEq symStatKind Directory
+  let _ = @test.assertEq appended "hi there"
+  @test.assertTrue ancIgnored

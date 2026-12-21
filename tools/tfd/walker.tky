@@ -1,0 +1,612 @@
+-- d_type-guided parallel filesystem walker with ancestor .gitignore discovery,
+-- in-memory ignore-file detection, symlink cycle guard, and O(N log N) merge sort.
+
+pub(all) record TfdResult {
+  outPath : String,
+  fullPath : String,
+  kind : @fs_walk.EntryKind
+}
+
+record SubdirTask {
+  cleanRoot : String,
+  fullPath : String,
+  relPath : String,
+  ignoreRel : String,
+  depth : Int,
+  stack : @fs_walk.IgnoreStack,
+  ancestors : Set String
+}
+
+fn tfdIgnoreNames : Unit -> Array String
+fn tfdIgnoreNames () =
+  @array.fromList [".gitignore", ".ignore", ".fdignore"]
+
+fn tfdWalkOpts : Bool -> @fs_walk.WalkOptions
+fn tfdWalkOpts noIgnore =
+  @fs_walk.WalkOptions {
+    includeHidden = false,
+    respectGitignore = not noIgnore,
+    followSymlinks = false,
+    maxDepth = -1,
+    threads = 1,
+    sortOutput = false
+  }
+
+fn stripTrailingSlashKeepRoot : String -> String
+fn stripTrailingSlashKeepRoot p =
+  let n = @str.len p
+  if n > 1 && @str.byteAt p (n - 1) == 47 then
+    stripTrailingSlashKeepRoot (@str.slice p 0 (n - 1))
+  else
+    p
+
+fn joinPath : String -> String -> String
+fn joinPath parent name =
+  if parent == "/" then "/" ++ name
+  else if @str.endsWith parent "/" then parent ++ name
+  else parent ++ "/" ++ name
+
+fn joinRel : String -> String -> String
+fn joinRel base name =
+  if @str.len base == 0 then name
+  else base ++ "/" ++ name
+
+fn formatDisplayPath : String -> Bool -> String -> String
+fn formatDisplayPath cleanRoot implicitDot relPath =
+  if implicitDot then relPath
+  else if cleanRoot == "/" then "/" ++ relPath
+  else cleanRoot ++ "/" ++ relPath
+
+fn isDirKind : @fs_walk.EntryKind -> Bool
+fn isDirKind k =
+  match k with
+    | @fs_walk.Directory -> true
+    | _ -> false
+
+fn isRegKind : @fs_walk.EntryKind -> Bool
+fn isRegKind k =
+  match k with
+    | @fs_walk.RegularFile -> true
+    | _ -> false
+
+fn isSymKind : @fs_walk.EntryKind -> Bool
+fn isSymKind k =
+  match k with
+    | @fs_walk.Symlink -> true
+    | _ -> false
+
+pub fn isExecutableMode : Int -> Bool
+pub fn isExecutableMode mode =
+  ((mode / 64) % 2 == 1) || ((mode / 8) % 2 == 1) || (mode % 2 == 1)
+
+-- ---- Ancestor .gitignore / .ignore / .fdignore Discovery (via @fs_walk) ----
+
+fn pushDirIgnoresFromRaw : @fs_walk.IgnoreStack -> String -> String -> Array @fs_walk.RawDirEntry -> Bool -> @fs_walk.IgnoreStack ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn pushDirIgnoresFromRaw stack dirFull dirRel rawEntries noIgnore =
+  if noIgnore then stack
+  else @fs_walk.pushDirIgnoresFromRaw stack dirFull dirRel rawEntries (tfdIgnoreNames ())
+
+fn loadAncestorIgnores : String -> Bool -> (@fs_walk.IgnoreStack, String) ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn loadAncestorIgnores rootPath noIgnore =
+  if noIgnore then
+    (@fs_walk.emptyIgnoreStack (), "")
+  else
+    @fs_walk.loadAncestorIgnoreStackWith rootPath (tfdIgnoreNames ()) (tfdWalkOpts noIgnore)
+
+-- ---- Type Matching (Lazy lstat / readdir) ----
+
+fn isDirEmpty : String -> Bool ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn isDirEmpty full =
+  let entries =
+    (@fs_walk.FsMetadata.readDirEntries full)
+      |> catch
+        | @fs_walk.FsWalkError { kind = _, path = _, message = _ } ->
+          @array.fromList [@fs_walk.RawDirEntry { name = "?", kindOpt = @option.None }]
+  @array.len entries == 0
+
+fn typeMatches :
+  TfdTypeFilter -> String -> @fs_walk.EntryKind -> @option.Option @fs_walk.FileStat ->
+  @option.Option Int -> Bool ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn typeMatches tf full effKind cachedStat knownFileSize =
+  if not tf.hasPrimary && not tf.wantEmpty then
+    true
+  else
+    let isReg = isRegKind effKind
+    let isDir = isDirKind effKind
+    let isSym = isSymKind effKind
+    let primaryOk =
+      if not tf.hasPrimary then true
+      else if tf.wantFile && isReg then true
+      else if tf.wantDir && isDir then true
+      else if tf.wantSymlink && isSym then true
+      else if tf.wantExec && isReg then
+        let st =
+          match cachedStat with
+            | @option.Some s -> s
+            | @option.None -> @fs_walk.FsMetadata.lstat full
+        st.exists && isExecutableMode st.mode
+      else false
+    if not primaryOk then
+      false
+    else if not tf.wantEmpty then
+      true
+    else if isDir then
+      isDirEmpty full
+    else if isReg then
+      match knownFileSize with
+        | @option.Some sz -> sz == 0
+        | @option.None ->
+          let st =
+            match cachedStat with
+              | @option.Some s -> s
+              | @option.None -> @fs_walk.FsMetadata.lstat full
+          st.exists && st.sizeBytes == 0
+    else
+      false
+
+-- ---- Recursive d_type-Guided Traversal ----
+
+fn resolveSymlinkFollow :
+  String -> TfdTypeFilter -> Set String ->
+  (@fs_walk.EntryKind, @option.Option @fs_walk.FileStat, @option.Option Int, Bool, String) ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn resolveSymlinkFollow full _tf ancestors =
+  let stOpt =
+    (@option.Some (@fs_walk.FsMetadata.stat full))
+      |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> @option.None
+  match stOpt with
+    | @option.None -> (@fs_walk.Symlink, @option.None, @option.None, false, "")
+    | @option.Some st ->
+      if not st.exists then
+        (@fs_walk.Symlink, @option.Some st, @option.None, false, "")
+      else if isDirKind st.kind then
+        let key = @fs_walk.inodeKey st.dev st.ino
+        let cyclic = @set.has ancestors key
+        (@fs_walk.Directory, @option.Some st, @option.None, not cyclic, key)
+      else if isRegKind st.kind then
+        (@fs_walk.RegularFile, @option.Some st, @option.Some st.sizeBytes, false, "")
+      else
+        (st.kind, @option.Some st, @option.None, false, "")
+
+fn handleReadDirErr : @fs_walk.FsWalkErrorKind -> String -> String -> Array @fs_walk.RawDirEntry ! [@fs_walk.FsWalkError]
+fn handleReadDirErr kind path message =
+  match kind with
+    | @fs_walk.PermissionDenied -> @array.empty ()
+    | @fs_walk.NotFound -> @array.empty ()
+    | @fs_walk.NotADirectory -> @array.empty ()
+    | _ -> raise (@fs_walk.FsWalkError { kind = kind, path = path, message = message })
+
+fn walkDirRec :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> String ->
+  String -> String -> String -> Int -> @fs_walk.IgnoreStack -> Set String ->
+  MutableArray TfdResult -> Unit ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn walkDirRec cfg matcher excludes cleanRoot dirFull dirRel dirIgnoreRel depth parentStack ancestors out =
+  if cfg.maxOne && @mutableArray.len out >= 1 then ()
+  else
+    let rawEntries =
+      (@fs_walk.FsMetadata.readDirEntries dirFull)
+        |> catch
+          | @fs_walk.FsWalkError { kind, path, message } -> handleReadDirErr kind path message
+    let stack = pushDirIgnoresFromRaw parentStack dirFull dirIgnoreRel rawEntries cfg.noIgnore
+    walkEntriesLoop cfg matcher excludes cleanRoot dirFull dirRel dirIgnoreRel depth stack ancestors rawEntries 0 (@array.len rawEntries) out
+
+fn walkEntriesLoop :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> String ->
+  String -> String -> String -> Int -> @fs_walk.IgnoreStack -> Set String ->
+  Array @fs_walk.RawDirEntry -> Int -> Int ->
+  MutableArray TfdResult -> Unit ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn walkEntriesLoop cfg matcher excludes cleanRoot dirFull dirRel dirIgnoreRel depth stack ancestors rawEntries i n out =
+  if i >= n || (cfg.maxOne && @mutableArray.len out >= 1) then ()
+  else
+    let raw = @array.get rawEntries i
+    let nm = raw.name
+    let isHidden = @str.len nm > 0 && @str.byteAt nm 0 == 46
+    let _ =
+      if not cfg.includeHidden && isHidden then ()
+      else
+        let full = joinPath dirFull nm
+        let rel = joinRel dirRel nm
+        let ignoreRel = joinRel dirIgnoreRel nm
+        if @array.len excludes > 0 && isExcluded excludes nm rel then ()
+        else
+          let (rawKind, stat0) =
+            match raw.kindOpt with
+              | @option.Some k -> (k, @option.None)
+              | @option.None ->
+                let st = @fs_walk.FsMetadata.lstat full
+                (st.kind, @option.Some st)
+          let skipGitDir = not cfg.noIgnore && not cfg.includeHidden && nm == ".git" && isDirKind rawKind
+          if skipGitDir then ()
+          else
+            let (effKind, cachedStat, knownSize, followDescend, symKey) =
+              if cfg.followSymlinks && isSymKind rawKind then
+                resolveSymlinkFollow full cfg.typeFilter ancestors
+              else
+                (rawKind, stat0, @option.None, false, "")
+            let isEffDir = isDirKind effKind
+            if not cfg.noIgnore && @fs_walk.isEntryIgnoredDirect stack ignoreRel isEffDir then ()
+            else
+              let isCyclicSym = cfg.followSymlinks && isSymKind rawKind && isEffDir && not followDescend
+              let display = formatDisplayPath cleanRoot cfg.implicitDot rel
+              let matchTarget = if cfg.fullPath then display else nm
+              let _ =
+                if not isCyclicSym && matchesPattern matcher matchTarget && matchesExtensions cfg.extensions nm then
+                  if typeMatches cfg.typeFilter full effKind cachedStat knownSize then
+                    let outPath = if isEffDir then display ++ "/" else display
+                    @mutableArray.push out (TfdResult { outPath = outPath, fullPath = full, kind = effKind })
+                  else ()
+                else ()
+              let canDescend =
+                (not cfg.maxOne || @mutableArray.len out == 0) &&
+                (cfg.maxDepth < 0 || depth < cfg.maxDepth)
+              if not canDescend then ()
+              else if isDirKind rawKind then
+                let nextAnc =
+                  if cfg.followSymlinks then
+                    let st =
+                      match cachedStat with
+                        | @option.Some s -> s
+                        | @option.None -> @fs_walk.FsMetadata.lstat full
+                    if st.exists then
+                      @set.add ancestors (@fs_walk.inodeKey st.dev st.ino)
+                    else ancestors
+                  else ancestors
+                walkDirRec cfg matcher excludes cleanRoot full rel ignoreRel (depth + 1) stack nextAnc out
+              else if followDescend then
+                let nextAnc =
+                  if @str.len symKey > 0 then @set.add ancestors symKey else ancestors
+                walkDirRec cfg matcher excludes cleanRoot full rel ignoreRel (depth + 1) stack nextAnc out
+              else ()
+    walkEntriesLoop cfg matcher excludes cleanRoot dirFull dirRel dirIgnoreRel depth stack ancestors rawEntries (i + 1) n out
+
+-- ---- Parallel Top-Level Partitioning ----
+
+fn makeSubdirTask : String -> String -> String -> String -> Int -> @fs_walk.IgnoreStack -> Set String -> SubdirTask
+fn makeSubdirTask cleanRoot full rel ignoreRel depth stack anc =
+  SubdirTask {
+    cleanRoot = cleanRoot,
+    fullPath = full,
+    relPath = rel,
+    ignoreRel = ignoreRel,
+    depth = depth,
+    stack = stack,
+    ancestors = anc
+  }
+
+fn collectTopLevel :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> String ->
+  String -> String -> @fs_walk.IgnoreStack -> Set String ->
+  Array @fs_walk.RawDirEntry -> Int -> Int ->
+  MutableArray TfdResult -> MutableArray SubdirTask -> Unit ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn collectTopLevel cfg matcher excludes cleanRoot dirFull dirIgnoreRel stack ancestors rawEntries i n out tasks =
+  if i >= n then ()
+  else
+    let raw = @array.get rawEntries i
+    let nm = raw.name
+    let isHidden = @str.len nm > 0 && @str.byteAt nm 0 == 46
+    let _ =
+      if not cfg.includeHidden && isHidden then ()
+      else
+        let full = joinPath dirFull nm
+        let rel = nm
+        let ignoreRel = joinRel dirIgnoreRel nm
+        if @array.len excludes > 0 && isExcluded excludes nm rel then ()
+        else
+          let (rawKind, stat0) =
+            match raw.kindOpt with
+              | @option.Some k -> (k, @option.None)
+              | @option.None ->
+                let st = @fs_walk.FsMetadata.lstat full
+                (st.kind, @option.Some st)
+          let skipGitDir = not cfg.noIgnore && not cfg.includeHidden && nm == ".git" && isDirKind rawKind
+          if skipGitDir then ()
+          else
+            let (effKind, cachedStat, knownSize, followDescend, symKey) =
+              if cfg.followSymlinks && isSymKind rawKind then
+                resolveSymlinkFollow full cfg.typeFilter ancestors
+              else
+                (rawKind, stat0, @option.None, false, "")
+            let isEffDir = isDirKind effKind
+            if not cfg.noIgnore && @fs_walk.isEntryIgnoredDirect stack ignoreRel isEffDir then ()
+            else
+              let isCyclicSym = cfg.followSymlinks && isSymKind rawKind && isEffDir && not followDescend
+              let display = formatDisplayPath cleanRoot cfg.implicitDot rel
+              let matchTarget = if cfg.fullPath then display else nm
+              let _ =
+                if not isCyclicSym && matchesPattern matcher matchTarget && matchesExtensions cfg.extensions nm then
+                  if typeMatches cfg.typeFilter full effKind cachedStat knownSize then
+                    let outPath = if isEffDir then display ++ "/" else display
+                    @mutableArray.push out (TfdResult { outPath = outPath, fullPath = full, kind = effKind })
+                  else ()
+                else ()
+              let canDescend = cfg.maxDepth < 0 || 1 < cfg.maxDepth
+              if not canDescend then ()
+              else if isDirKind rawKind then
+                let nextAnc =
+                  if cfg.followSymlinks then
+                    let st =
+                      match cachedStat with
+                        | @option.Some s -> s
+                        | @option.None -> @fs_walk.FsMetadata.lstat full
+                    if st.exists then
+                      @set.add ancestors (@fs_walk.inodeKey st.dev st.ino)
+                    else ancestors
+                  else ancestors
+                @mutableArray.push tasks (makeSubdirTask cleanRoot full rel ignoreRel 2 stack nextAnc)
+              else if followDescend then
+                let nextAnc =
+                  if @str.len symKey > 0 then @set.add ancestors symKey else ancestors
+                @mutableArray.push tasks (makeSubdirTask cleanRoot full rel ignoreRel 2 stack nextAnc)
+              else ()
+    collectTopLevel cfg matcher excludes cleanRoot dirFull dirIgnoreRel stack ancestors rawEntries (i + 1) n out tasks
+
+fn runTaskChunk :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude ->
+  Array SubdirTask -> Int -> Int -> Array TfdResult ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn runTaskChunk cfg matcher excludes tasks lo hi =
+  let localOut = @mutableArray.new ()
+  let _ = runTaskChunkLoop cfg matcher excludes tasks lo hi localOut
+  @mutableArray.toArray localOut
+
+fn runTaskChunkLoop :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude ->
+  Array SubdirTask -> Int -> Int -> MutableArray TfdResult -> Unit ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn runTaskChunkLoop cfg matcher excludes tasks i hi out =
+  if i >= hi then ()
+  else
+    let t = @array.get tasks i
+    let _ = walkDirRec cfg matcher excludes t.cleanRoot t.fullPath t.relPath t.ignoreRel t.depth t.stack t.ancestors out
+    runTaskChunkLoop cfg matcher excludes tasks (i + 1) hi out
+
+fn buildTaskThunks :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude ->
+  Array SubdirTask -> Int -> Int -> Int ->
+  MutableArray (Unit -> Array TfdResult ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }) ->
+  List (Unit -> Array TfdResult ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata })
+fn buildTaskThunks cfg matcher excludes tasks lo n chunkSize out =
+  if lo >= n then @mutableArray.toList out
+  else
+    let hi = if lo + chunkSize < n then lo + chunkSize else n
+    let _ = @mutableArray.push out (\() -> runTaskChunk cfg matcher excludes tasks lo hi)
+    buildTaskThunks cfg matcher excludes tasks hi n chunkSize out
+
+fn collectRootTopTasks :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> String ->
+  MutableArray TfdResult -> MutableArray SubdirTask -> Unit ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+fn collectRootTopTasks cfg matcher excludes rootPath out tasksMut =
+  if cfg.maxDepth == 0 then ()
+  else
+    let cleanRoot = stripTrailingSlashKeepRoot rootPath
+    let rootStat = @fs_walk.FsMetadata.lstat cleanRoot
+    if not rootStat.exists then
+      raise (@fs_walk.FsWalkError { kind = @fs_walk.NotFound, path = rootPath, message = "path not found" })
+    else if not (isDirKind rootStat.kind) then
+      if cfg.followSymlinks && isSymKind rootStat.kind then
+        let initAnc = @set.empty ()
+        let (effKind, _st, _sz, canDescend, symKey) = resolveSymlinkFollow cleanRoot cfg.typeFilter initAnc
+        if isDirKind effKind && canDescend then
+          let (ancStack, rootIgnoreRel) = loadAncestorIgnores cleanRoot cfg.noIgnore
+          let nextAnc = if @str.len symKey > 0 then @set.add initAnc symKey else initAnc
+          @mutableArray.push tasksMut (makeSubdirTask cleanRoot cleanRoot "" rootIgnoreRel 1 ancStack nextAnc)
+        else ()
+      else ()
+    else
+      let (ancStack, rootIgnoreRel) = loadAncestorIgnores cleanRoot cfg.noIgnore
+      let initAnc =
+        if cfg.followSymlinks then
+          @set.add (@set.empty ()) (@fs_walk.inodeKey rootStat.dev rootStat.ino)
+        else
+          @set.empty ()
+      if cfg.maxDepth == 1 then
+        walkDirRec cfg matcher excludes cleanRoot cleanRoot "" rootIgnoreRel 1 ancStack initAnc out
+      else
+        let rawEntries = @fs_walk.FsMetadata.readDirEntries cleanRoot
+        let rootStack = pushDirIgnoresFromRaw ancStack cleanRoot rootIgnoreRel rawEntries cfg.noIgnore
+        collectTopLevel cfg matcher excludes cleanRoot cleanRoot rootIgnoreRel rootStack initAnc rawEntries 0 (@array.len rawEntries) out tasksMut
+
+fn runSingleTask :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> Array SubdirTask ->
+  MutableArray TfdResult -> Unit ! Never with { @fs_walk.FsMetadata, @term.Terminal }
+fn runSingleTask cfg matcher excludes tasks acc =
+  (runTaskChunkLoop cfg matcher excludes tasks 0 1 acc)
+    |> catch
+      | @fs_walk.FsWalkError { kind = _, path, message } ->
+        @term.Terminal.writeStderr ("tfd: " ++ path ++ ": " ++ message)
+
+pub fn walkAllRoots :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> Array String ->
+  MutableArray TfdResult -> Bool ! Never with { @fs_walk.FsMetadata, @term.Terminal }
+pub fn walkAllRoots cfg matcher excludes roots acc =
+  let nr = @array.len roots
+  if cfg.maxOne || cfg.threads <= 1 then
+    walkAllRootsSeq cfg matcher excludes roots 0 nr acc false
+  else
+    let tasksMut = @mutableArray.new ()
+    let hadErr = collectAllRootsLoop cfg matcher excludes roots 0 nr acc tasksMut false
+    let tasks = @mutableArray.toArray tasksMut
+    let nt = @array.len tasks
+    let _ =
+      if nt == 0 then ()
+      else if nt == 1 then runSingleTask cfg matcher excludes tasks acc
+      else
+        let k = if cfg.threads < nt then cfg.threads else nt
+        let chunkSize = (nt + k - 1) / k
+        let thunks = buildTaskThunks cfg matcher excludes tasks 0 nt chunkSize (@mutableArray.new ())
+        let partsRes =
+          (@result.Ok (@fiber.all thunks))
+            |> catch
+              | @fs_walk.FsWalkError { kind = _, path, message } ->
+                let _ = @term.Terminal.writeStderr ("tfd: " ++ path ++ ": " ++ message)
+                @result.Err ()
+        match partsRes with
+          | @result.Ok parts -> flattenResults parts 0 (@list.len parts) acc
+          | @result.Err _ -> ()
+    hadErr
+
+fn collectAllRootsLoop :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> Array String -> Int -> Int ->
+  MutableArray TfdResult -> MutableArray SubdirTask -> Bool -> Bool ! Never with { @fs_walk.FsMetadata, @term.Terminal }
+fn collectAllRootsLoop cfg matcher excludes roots i n acc tasksMut hadErr =
+  if i >= n then hadErr
+  else
+    let root = @array.get roots i
+    let nextErr =
+      (
+        let _ = collectRootTopTasks cfg matcher excludes root acc tasksMut
+        hadErr
+      )
+        |> catch
+          | @fs_walk.FsWalkError { kind = _, path, message } ->
+            let _ = @term.Terminal.writeStderr ("tfd: " ++ path ++ ": " ++ message)
+            true
+    collectAllRootsLoop cfg matcher excludes roots (i + 1) n acc tasksMut nextErr
+
+fn walkAllRootsSeq :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> Array String -> Int -> Int ->
+  MutableArray TfdResult -> Bool -> Bool ! Never with { @fs_walk.FsMetadata, @term.Terminal }
+fn walkAllRootsSeq cfg matcher excludes roots i n acc hadErr =
+  if i >= n || (cfg.maxOne && @mutableArray.len acc >= 1) then hadErr
+  else
+    let root = @array.get roots i
+    let nextErr =
+      (
+        let items = walkRoot cfg matcher excludes root
+        let _ =
+          if cfg.maxOne && @array.len items > 0 then
+            @mutableArray.push acc (@array.get items 0)
+          else
+            pushArrResults items 0 (@array.len items) acc
+        hadErr
+      )
+        |> catch
+          | @fs_walk.FsWalkError { kind = _, path, message } ->
+            let _ = @term.Terminal.writeStderr ("tfd: " ++ path ++ ": " ++ message)
+            true
+    walkAllRootsSeq cfg matcher excludes roots (i + 1) n acc nextErr
+
+fn pushArrResults : Array TfdResult -> Int -> Int -> MutableArray TfdResult -> Unit
+fn pushArrResults src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    pushArrResults src (i + 1) n dst
+
+fn flattenResults : List (Array TfdResult) -> Int -> Int -> MutableArray TfdResult -> Unit
+fn flattenResults parts i n dst =
+  if i >= n then ()
+  else
+    let chunk = @list.get parts i
+    let _ = pushArrResults chunk 0 (@array.len chunk) dst
+    flattenResults parts (i + 1) n dst
+
+pub fn walkRoot :
+  TfdConfig -> CompiledMatcher -> Array CompiledExclude -> String ->
+  Array TfdResult ! [@fs_walk.FsWalkError] with { @fs_walk.FsMetadata }
+pub fn walkRoot cfg matcher excludes rootPath =
+  if cfg.maxDepth == 0 then
+    @array.empty ()
+  else
+    let cleanRoot = stripTrailingSlashKeepRoot rootPath
+    let rootStat = @fs_walk.FsMetadata.lstat cleanRoot
+    if not rootStat.exists then
+      raise (@fs_walk.FsWalkError { kind = @fs_walk.NotFound, path = rootPath, message = "path not found" })
+    else if not (isDirKind rootStat.kind) then
+      if cfg.followSymlinks && isSymKind rootStat.kind then
+        let initAnc = @set.empty ()
+        let (effKind, _st, _sz, canDescend, symKey) = resolveSymlinkFollow cleanRoot cfg.typeFilter initAnc
+        if isDirKind effKind && canDescend then
+          let (ancStack, rootIgnoreRel) = loadAncestorIgnores cleanRoot cfg.noIgnore
+          let nextAnc = if @str.len symKey > 0 then @set.add initAnc symKey else initAnc
+          let out = @mutableArray.new ()
+          let _ = walkDirRec cfg matcher excludes cleanRoot cleanRoot "" rootIgnoreRel 1 ancStack nextAnc out
+          @mutableArray.toArray out
+        else
+          @array.empty ()
+      else
+        @array.empty ()
+    else
+      let (ancStack, rootIgnoreRel) = loadAncestorIgnores cleanRoot cfg.noIgnore
+      let initAnc =
+        if cfg.followSymlinks then
+          @set.add (@set.empty ()) (@fs_walk.inodeKey rootStat.dev rootStat.ino)
+        else
+          @set.empty ()
+      let out = @mutableArray.new ()
+      let _ =
+        if cfg.maxOne || cfg.threads <= 1 || cfg.maxDepth == 1 then
+          walkDirRec cfg matcher excludes cleanRoot cleanRoot "" rootIgnoreRel 1 ancStack initAnc out
+        else
+          let rawEntries = @fs_walk.FsMetadata.readDirEntries cleanRoot
+          let rootStack = pushDirIgnoresFromRaw ancStack cleanRoot rootIgnoreRel rawEntries cfg.noIgnore
+          let tasksMut = @mutableArray.new ()
+          let _ = collectTopLevel cfg matcher excludes cleanRoot cleanRoot rootIgnoreRel rootStack initAnc rawEntries 0 (@array.len rawEntries) out tasksMut
+          let tasks = @mutableArray.toArray tasksMut
+          let nt = @array.len tasks
+          if nt == 0 then ()
+          else if nt == 1 then
+            runTaskChunkLoop cfg matcher excludes tasks 0 1 out
+          else
+            let k = if cfg.threads < nt then cfg.threads else nt
+            let chunkSize = (nt + k - 1) / k
+            let thunks = buildTaskThunks cfg matcher excludes tasks 0 nt chunkSize (@mutableArray.new ())
+            let parts = @fiber.all thunks
+            flattenResults parts 0 (@list.len parts) out
+      @mutableArray.toArray out
+
+-- ---- O(N log N) Lexicographical Merge Sort ----
+
+fn cmpBytesLex : String -> String -> Int -> Int -> Int -> Int
+fn cmpBytesLex a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpBytesLex a b (i + 1) na nb
+
+fn mergeSlice : MutableArray TfdResult -> MutableArray TfdResult -> Int -> Int -> Int -> Int -> Int -> Int -> Unit
+fn mergeSlice src dst i mid j hi k _unused =
+  if k >= hi then ()
+  else if i >= mid then
+    let _ = @mutableArray.set dst k (@mutableArray.get src j)
+    mergeSlice src dst i mid (j + 1) hi (k + 1) 0
+  else if j >= hi then
+    let _ = @mutableArray.set dst k (@mutableArray.get src i)
+    mergeSlice src dst (i + 1) mid j hi (k + 1) 0
+  else
+    let a = @mutableArray.get src i
+    let b = @mutableArray.get src j
+    if cmpBytesLex a.outPath b.outPath 0 (@str.len a.outPath) (@str.len b.outPath) <= 0 then
+      let _ = @mutableArray.set dst k a
+      mergeSlice src dst (i + 1) mid j hi (k + 1) 0
+    else
+      let _ = @mutableArray.set dst k b
+      mergeSlice src dst i mid (j + 1) hi (k + 1) 0
+
+fn mergePass : MutableArray TfdResult -> MutableArray TfdResult -> Int -> Int -> Int -> Unit
+fn mergePass src dst lo width n =
+  if lo >= n then ()
+  else
+    let mid = if lo + width < n then lo + width else n
+    let hi = if lo + width * 2 < n then lo + width * 2 else n
+    let _ = mergeSlice src dst lo mid mid hi lo 0
+    mergePass src dst (lo + width * 2) width n
+
+fn mergeSortLoop : MutableArray TfdResult -> MutableArray TfdResult -> Int -> Int -> MutableArray TfdResult
+fn mergeSortLoop src dst width n =
+  if width >= n then src
+  else
+    let _ = mergePass src dst 0 width n
+    mergeSortLoop dst src (width * 2) n
+
+pub fn sortTfdResults : Array TfdResult -> Array TfdResult
+pub fn sortTfdResults arr =
+  let n = @array.len arr
+  if n <= 1 then arr
+  else
+    let a = @mutableArray.fromArray arr
+    let b = @mutableArray.fromArray arr
+    let sorted = mergeSortLoop a b 1 n
+    @mutableArray.toArray sorted

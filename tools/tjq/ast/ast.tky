@@ -1,0 +1,890 @@
+-- jq filter AST and parser built on @parser combinators.
+
+pub(all) type BinOp =
+  | OpEq
+  | OpNe
+  | OpLt
+  | OpLe
+  | OpGt
+  | OpGe
+  | OpAdd
+  | OpSub
+  | OpMul
+  | OpDiv
+  | OpMod
+
+pub(all) type InterpPart =
+  | ILit String
+  | IExpr Filter
+
+pub(all) type ObjKey =
+  | KeyLit String
+  | KeyExpr Filter
+
+pub(all) record ObjField {
+  key : ObjKey,
+  val : Filter
+}
+
+pub(all) type Filter =
+  | FIdentity
+  | FRecurse
+  | FLitNull
+  | FLitBool Bool
+  | FLitInt Int
+  | FLitFloat String
+  | FLitStr String
+  | FStrInterp (Array InterpPart)
+  | FVar String
+  | FField String Bool
+  | FIndex Filter Bool
+  | FSlice (@option.Option Filter) (@option.Option Filter) Bool
+  | FIter Bool
+  | FPipe Filter Filter
+  | FComma Filter Filter
+  | FArray Filter
+  | FEmptyArray
+  | FObject (Array ObjField)
+  | FAs Filter String Filter
+  | FReduce Filter String Filter Filter
+  | FIf (Array (Filter, Filter)) Filter
+  | FTry Filter (@option.Option Filter)
+  | FAlt Filter Filter
+  | FNot Filter
+  | FNeg Filter
+  | FAnd Filter Filter
+  | FOr Filter Filter
+  | FBin BinOp Filter Filter
+  | FFormat String
+  | FCall String (Array Filter)
+
+-- ---- Low-level Parser Helpers (layered on @parser.ParseState) ----
+
+fn isWs : Int -> Bool
+fn isWs b = b == 32 || b == 9 || b == 10 || b == 13
+
+fn isDigit : Int -> Bool
+fn isDigit b = b >= 48 && b <= 57
+
+fn isIdentStart : Int -> Bool
+fn isIdentStart b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+fn isIdentCont : Int -> Bool
+fn isIdentCont b = isIdentStart b || isDigit b
+
+fn peekAt : @parser.ParseState -> Int -> Int
+fn peekAt st off =
+  let idx = st.offset + off
+  if idx < 0 || idx >= @str.len st.input then -1
+  else @str.byteAt st.input idx
+
+fn advN : @parser.ParseState -> Int -> @parser.ParseState
+fn advN st k =
+  if k <= 0 || st.offset >= @str.len st.input then st
+  else
+    let b = @str.byteAt st.input st.offset
+    let (no, nl, nc) = @parser.advancePos st.offset st.line st.col b
+    advN (@parser.ParseState { input = st.input, offset = no, line = nl, col = nc }) (k - 1)
+
+fn skipComment : @parser.ParseState -> @parser.ParseState
+fn skipComment st =
+  let b = peekAt st 0
+  if b < 0 then st
+  else if b == 10 then advN st 1
+  else skipComment (advN st 1)
+
+fn skipWsComments : @parser.ParseState -> @parser.ParseState
+fn skipWsComments st =
+  let b = peekAt st 0
+  if b >= 0 && isWs b then
+    skipWsComments (advN st 1)
+  else if b == 35 then
+    skipWsComments (skipComment (advN st 1))
+  else
+    st
+
+fn matchKw : @parser.ParseState -> String -> @option.Option @parser.ParseState
+fn matchKw st kw =
+  match @parser.runParser (@parser.attempt (@parser.tag kw)) st with
+    | @parser.ParseFail _ _ -> @option.None
+    | @parser.ParseOk _ next _ ->
+      let nb = peekAt next 0
+      if nb >= 0 && isIdentCont nb then @option.None
+      else @option.Some next
+
+fn matchTok : @parser.ParseState -> String -> @option.Option @parser.ParseState
+fn matchTok st tok =
+  match @parser.runParser (@parser.attempt (@parser.tag tok)) st with
+    | @parser.ParseFail _ _ -> @option.None
+    | @parser.ParseOk _ next _ -> @option.Some next
+
+fn parseIdentRaw : @parser.ParseState -> @option.Option (String, @parser.ParseState)
+fn parseIdentRaw st =
+  match @parser.runParser (@parser.ident ()) st with
+    | @parser.ParseOk name next _ -> @option.Some (name, next)
+    | @parser.ParseFail _ _ -> @option.None
+
+fn failSt : @parser.ParseState -> String -> @result.Result a String
+fn failSt st msg =
+  @result.Err ("jq parse error at line " ++ @int.toString st.line ++ ", col " ++ @int.toString st.col ++ ": " ++ msg)
+
+fn hexVal : Int -> Int
+fn hexVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 97 && b <= 102 then b - 97 + 10
+  else if b >= 65 && b <= 70 then b - 65 + 10
+  else -1
+
+fn parseHex4St : @parser.ParseState -> @option.Option (Int, @parser.ParseState)
+fn parseHex4St st =
+  let h0 = hexVal (peekAt st 0)
+  let h1 = hexVal (peekAt st 1)
+  let h2 = hexVal (peekAt st 2)
+  let h3 = hexVal (peekAt st 3)
+  if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 then @option.None
+  else @option.Some (h0 * 4096 + h1 * 256 + h2 * 16 + h3, advN st 4)
+
+fn pushUtf8Cp : MutableBuffer -> Int -> Unit
+fn pushUtf8Cp buf cp =
+  if cp < 128 then @mutableBuffer.pushByte buf cp
+  else if cp < 2048 then
+    let _ = @mutableBuffer.pushByte buf (192 + (cp / 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+  else if cp < 65536 then
+    let _ = @mutableBuffer.pushByte buf (224 + (cp / 4096))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+  else
+    let _ = @mutableBuffer.pushByte buf (240 + (cp / 262144))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 4096) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    @mutableBuffer.pushByte buf (128 + (cp % 64))
+
+fn flushLitBuf : MutableBuffer -> MutableArray InterpPart -> Unit
+fn flushLitBuf buf parts =
+  if @mutableBuffer.len buf > 0 then
+    let _ = @mutableArray.push parts (ILit (@mutableBuffer.toString buf))
+    @mutableBuffer.clear buf
+  else
+    ()
+
+fn parseStrLoop : @parser.ParseState -> MutableBuffer -> MutableArray InterpPart -> Bool -> @result.Result (Filter, @parser.ParseState) String
+fn parseStrLoop st buf parts hasInterp =
+  let b = peekAt st 0
+  if b < 0 then failSt st "unterminated string literal"
+  else if b == 34 then
+    let next = advN st 1
+    if not hasInterp then
+      @result.Ok (FLitStr (@mutableBuffer.toString buf), next)
+    else
+      let _ = flushLitBuf buf parts
+      @result.Ok (FStrInterp (@mutableArray.toArray parts), next)
+  else if b == 92 then
+    let esc = peekAt st 1
+    if esc < 0 then failSt st "unterminated escape sequence"
+    else if esc == 40 then
+      let _ = flushLitBuf buf parts
+      match parsePipe (advN st 2) true with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (expr, afterExpr0) = pair
+          let afterExpr = skipWsComments afterExpr0
+          if peekAt afterExpr 0 != 41 then
+            failSt afterExpr "expected ')' to close string interpolation"
+          else
+            let _ = @mutableArray.push parts (IExpr expr)
+            parseStrLoop (advN afterExpr 1) buf parts true
+    else if esc == 34 then
+      let _ = @mutableBuffer.pushByte buf 34
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 92 then
+      let _ = @mutableBuffer.pushByte buf 92
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 47 then
+      let _ = @mutableBuffer.pushByte buf 47
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 98 then
+      let _ = @mutableBuffer.pushByte buf 8
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 102 then
+      let _ = @mutableBuffer.pushByte buf 12
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 110 then
+      let _ = @mutableBuffer.pushByte buf 10
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 114 then
+      let _ = @mutableBuffer.pushByte buf 13
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 116 then
+      let _ = @mutableBuffer.pushByte buf 9
+      parseStrLoop (advN st 2) buf parts hasInterp
+    else if esc == 117 then
+      match parseHex4St (advN st 2) with
+        | @option.None -> failSt st "invalid \\uXXXX escape"
+        | @option.Some pair ->
+          let (code, st1) = pair
+          if code >= 55296 && code <= 56319 then
+            if peekAt st1 0 == 92 && peekAt st1 1 == 117 then
+              match parseHex4St (advN st1 2) with
+                | @option.None -> failSt st1 "invalid surrogate pair"
+                | @option.Some pair2 ->
+                  let (low, st2) = pair2
+                  if low < 56320 || low > 57343 then failSt st1 "invalid low surrogate"
+                  else
+                    let cp = 65536 + (code - 55296) * 1024 + (low - 56320)
+                    let _ = pushUtf8Cp buf cp
+                    parseStrLoop st2 buf parts hasInterp
+            else
+              failSt st1 "unpaired high surrogate"
+          else
+            let _ = pushUtf8Cp buf code
+            parseStrLoop st1 buf parts hasInterp
+    else
+      let _ = @mutableBuffer.pushByte buf esc
+      parseStrLoop (advN st 2) buf parts hasInterp
+  else
+    let _ = @mutableBuffer.pushByte buf b
+    parseStrLoop (advN st 1) buf parts hasInterp
+
+fn parseStringFilter : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseStringFilter st =
+  parseStrLoop (advN st 1) (@mutableBuffer.new ()) (@mutableArray.new ()) false
+
+fn scanDigits : @parser.ParseState -> MutableBuffer -> (Bool, @parser.ParseState)
+fn scanDigits st buf =
+  let b = peekAt st 0
+  if b >= 0 && isDigit b then
+    let _ = @mutableBuffer.pushByte buf b
+    let (_, next) = scanDigits (advN st 1) buf
+    (true, next)
+  else
+    (false, st)
+
+fn parseNumberFilter : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseNumberFilter st =
+  let buf = @mutableBuffer.new ()
+  let (hasInt, st1) = scanDigits st buf
+  let (hasDot, st2) =
+    if peekAt st1 0 == 46 && isDigit (peekAt st1 1) then
+      let _ = @mutableBuffer.pushByte buf 46
+      let (_, sAfter) = scanDigits (advN st1 1) buf
+      (true, sAfter)
+    else
+      (false, st1)
+  let _ = hasInt
+  let (hasExp, st3) =
+    let eb = peekAt st2 0
+    if eb == 101 || eb == 69 then
+      let _ = @mutableBuffer.pushByte buf eb
+      let p1 = advN st2 1
+      let sb = peekAt p1 0
+      let p2 =
+        if sb == 43 || sb == 45 then
+          let _ = @mutableBuffer.pushByte buf sb
+          advN p1 1
+        else
+          p1
+      let (gotD, p3) = scanDigits p2 buf
+      if not gotD then (false, st2) else (true, p3)
+    else
+      (false, st2)
+  let raw = @mutableBuffer.toString buf
+  if not hasDot && not hasExp && @str.len raw <= 18 then
+    @result.Ok (FLitInt (@str.parseInt raw), st3)
+  else if not hasDot && not hasExp then
+    @result.Ok (FLitFloat raw, st3)
+  else
+    @result.Ok (FLitFloat raw, st3)
+
+-- ---- Expression Grammar ----
+
+fn parseBracketSuffix : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseBracketSuffix st0 =
+  let st = skipWsComments st0
+  if peekAt st 0 == 93 then
+    let st1 = advN st 1
+    let (opt, st2) =
+      if peekAt st1 0 == 63 then (true, advN st1 1) else (false, st1)
+    @result.Ok (FIter opt, st2)
+  else if peekAt st 0 == 58 then
+    let st1 = skipWsComments (advN st 1)
+    if peekAt st1 0 == 93 then
+      let st2 = advN st1 1
+      let (opt, st3) = if peekAt st2 0 == 63 then (true, advN st2 1) else (false, st2)
+      @result.Ok (FSlice @option.None @option.None opt, st3)
+    else
+      match parsePipe st1 true with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (endExpr, st2) = pair
+          let st3 = skipWsComments st2
+          if peekAt st3 0 != 93 then failSt st3 "expected ']'"
+          else
+            let st4 = advN st3 1
+            let (opt, st5) = if peekAt st4 0 == 63 then (true, advN st4 1) else (false, st4)
+            @result.Ok (FSlice @option.None (@option.Some endExpr) opt, st5)
+  else
+    match parsePipe st true with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (firstExpr, st1) = pair
+        let st2 = skipWsComments st1
+        if peekAt st2 0 == 58 then
+          let st3 = skipWsComments (advN st2 1)
+          if peekAt st3 0 == 93 then
+            let st4 = advN st3 1
+            let (opt, st5) = if peekAt st4 0 == 63 then (true, advN st4 1) else (false, st4)
+            @result.Ok (FSlice (@option.Some firstExpr) @option.None opt, st5)
+          else
+            match parsePipe st3 true with
+              | @result.Err e -> @result.Err e
+              | @result.Ok pair2 ->
+                let (endExpr, st4) = pair2
+                let st5 = skipWsComments st4
+                if peekAt st5 0 != 93 then failSt st5 "expected ']'"
+                else
+                  let st6 = advN st5 1
+                  let (opt, st7) = if peekAt st6 0 == 63 then (true, advN st6 1) else (false, st6)
+                  @result.Ok (FSlice (@option.Some firstExpr) (@option.Some endExpr) opt, st7)
+        else if peekAt st2 0 == 93 then
+          let st3 = advN st2 1
+          let (opt, st4) = if peekAt st3 0 == 63 then (true, advN st3 1) else (false, st3)
+          @result.Ok (FIndex firstExpr opt, st4)
+        else
+          failSt st2 "expected ']' or ':'"
+
+fn chainPostfix : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn chainPostfix acc st0 =
+  let b = peekAt st0 0
+  if b == 63 then
+    chainPostfix (FTry acc @option.None) (advN st0 1)
+  else if b == 91 then
+    match parseBracketSuffix (advN st0 1) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (step, next) = pair
+        chainPostfix (FPipe acc step) next
+  else if b == 46 then
+    let b1 = peekAt st0 1
+    if b1 == 46 then
+      @result.Ok (acc, st0)
+    else if b1 == 34 then
+      match parseStringFilter (advN st0 1) with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (sf, st1) = pair
+          let name =
+            match sf with
+              | FLitStr s -> s
+              | _ -> ""
+          let (opt, st2) = if peekAt st1 0 == 63 then (true, advN st1 1) else (false, st1)
+          chainPostfix (FPipe acc (FField name opt)) st2
+    else if b1 >= 0 && isIdentStart b1 then
+      match parseIdentRaw (advN st0 1) with
+        | @option.None -> @result.Ok (acc, st0)
+        | @option.Some pair ->
+          let (name, st1) = pair
+          let (opt, st2) = if peekAt st1 0 == 63 then (true, advN st1 1) else (false, st1)
+          let fieldStep =
+            match acc with
+              | FIdentity -> FField name opt
+              | _ -> FPipe acc (FField name opt)
+          chainPostfix fieldStep st2
+    else
+      @result.Ok (acc, st0)
+  else
+    let stWs = skipWsComments st0
+    if peekAt stWs 0 == 63 then
+      chainPostfix (FTry acc @option.None) (advN stWs 1)
+    else
+      @result.Ok (acc, st0)
+
+fn parseIfBranches : @parser.ParseState -> MutableArray (Filter, Filter) -> @result.Result (Filter, @parser.ParseState) String
+fn parseIfBranches st0 branches =
+  match parsePipe (skipWsComments st0) true with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (cond, st1) = pair
+      let st2 = skipWsComments st1
+      match matchKw st2 "then" with
+        | @option.None -> failSt st2 "expected 'then' in if expression"
+        | @option.Some st3 ->
+          match parsePipe (skipWsComments st3) true with
+            | @result.Err e -> @result.Err e
+            | @result.Ok pair2 ->
+              let (thenBr, st4) = pair2
+              let _ = @mutableArray.push branches (cond, thenBr)
+              let st5 = skipWsComments st4
+              match matchKw st5 "elif" with
+                | @option.Some stElif -> parseIfBranches stElif branches
+                | @option.None ->
+                  match matchKw st5 "else" with
+                    | @option.Some stElse ->
+                      match parsePipe (skipWsComments stElse) true with
+                        | @result.Err e -> @result.Err e
+                        | @result.Ok pair3 ->
+                          let (elseBr, st6) = pair3
+                          let st7 = skipWsComments st6
+                          match matchKw st7 "end" with
+                            | @option.None -> failSt st7 "expected 'end' to close if expression"
+                            | @option.Some stEnd ->
+                              @result.Ok (FIf (@mutableArray.toArray branches) elseBr, stEnd)
+                    | @option.None ->
+                      match matchKw st5 "end" with
+                        | @option.None -> failSt st5 "expected 'elif', 'else', or 'end'"
+                        | @option.Some stEnd ->
+                          @result.Ok (FIf (@mutableArray.toArray branches) FIdentity, stEnd)
+
+fn parseObjFieldKey : @parser.ParseState -> @result.Result (ObjKey, @option.Option Filter, @parser.ParseState) String
+fn parseObjFieldKey st =
+  let b = peekAt st 0
+  if b == 40 then
+    match parsePipe (skipWsComments (advN st 1)) true with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (kexpr, st1) = pair
+        let st2 = skipWsComments st1
+        if peekAt st2 0 != 41 then failSt st2 "expected ')' after object key expression"
+        else @result.Ok (KeyExpr kexpr, @option.None, advN st2 1)
+  else if b == 34 then
+    match parseStringFilter st with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (sf, st1) = pair
+        match sf with
+          | FLitStr s -> @result.Ok (KeyLit s, @option.Some (FField s false), st1)
+          | _ -> @result.Ok (KeyExpr sf, @option.None, st1)
+  else if b == 36 then
+    match parseIdentRaw (advN st 1) with
+      | @option.None -> failSt st "expected variable name after '$'"
+      | @option.Some pair ->
+        let (name, st1) = pair
+        @result.Ok (KeyLit name, @option.Some (FVar name), st1)
+  else if b >= 0 && isIdentStart b then
+    match parseIdentRaw st with
+      | @option.None -> failSt st "expected object key"
+      | @option.Some pair ->
+        let (name, st1) = pair
+        @result.Ok (KeyLit name, @option.Some (FField name false), st1)
+  else
+    failSt st "expected object entry key"
+
+fn parseObjEntries : @parser.ParseState -> MutableArray ObjField -> @result.Result (Filter, @parser.ParseState) String
+fn parseObjEntries st0 entries =
+  let st = skipWsComments st0
+  if peekAt st 0 == 125 then
+    @result.Ok (FObject (@mutableArray.toArray entries), advN st 1)
+  else
+    match parseObjFieldKey st with
+      | @result.Err e -> @result.Err e
+      | @result.Ok triple ->
+        let (key, shorthandOpt, st1) = triple
+        let st2 = skipWsComments st1
+        if peekAt st2 0 == 58 then
+          match parsePipe (skipWsComments (advN st2 1)) false with
+            | @result.Err e -> @result.Err e
+            | @result.Ok pair ->
+              let (valExpr, st3) = pair
+              let _ = @mutableArray.push entries (ObjField { key = key, val = valExpr })
+              let st4 = skipWsComments st3
+              if peekAt st4 0 == 44 then parseObjEntries (advN st4 1) entries
+              else if peekAt st4 0 == 125 then @result.Ok (FObject (@mutableArray.toArray entries), advN st4 1)
+              else failSt st4 "expected ',' or '}' in object constructor"
+        else
+          match shorthandOpt with
+            | @option.None -> failSt st2 "expected ':' after computed object key"
+            | @option.Some defVal ->
+              let _ = @mutableArray.push entries (ObjField { key = key, val = defVal })
+              if peekAt st2 0 == 44 then parseObjEntries (advN st2 1) entries
+              else if peekAt st2 0 == 125 then @result.Ok (FObject (@mutableArray.toArray entries), advN st2 1)
+              else failSt st2 "expected ',' or '}' in object constructor"
+
+fn parseCallArgs : @parser.ParseState -> MutableArray Filter -> @result.Result (Array Filter, @parser.ParseState) String
+fn parseCallArgs st0 args =
+  let st = skipWsComments st0
+  match parsePipe st true with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (arg, st1) = pair
+      let _ = @mutableArray.push args arg
+      let st2 = skipWsComments st1
+      if peekAt st2 0 == 59 then
+        parseCallArgs (advN st2 1) args
+      else if peekAt st2 0 == 41 then
+        @result.Ok (@mutableArray.toArray args, advN st2 1)
+      else
+        failSt st2 "expected ';' or ')' in function call"
+
+fn parsePrimary : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parsePrimary st0 =
+  let st = skipWsComments st0
+  let b = peekAt st 0
+  if b < 0 then failSt st "unexpected end of filter"
+  else if b == 46 then
+    if peekAt st 1 == 46 then
+      @result.Ok (FRecurse, advN st 2)
+    else if peekAt st 1 == 91 then
+      chainPostfix FIdentity (advN st 1)
+    else if peekAt st 1 == 34 || (peekAt st 1 >= 0 && isIdentStart (peekAt st 1)) then
+      chainPostfix FIdentity st
+    else
+      chainPostfix FIdentity (advN st 1)
+  else if b == 40 then
+    match parsePipe (skipWsComments (advN st 1)) true with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (inner, st1) = pair
+        let st2 = skipWsComments st1
+        if peekAt st2 0 != 41 then failSt st2 "expected ')'"
+        else chainPostfix inner (advN st2 1)
+  else if b == 91 then
+    let st1 = skipWsComments (advN st 1)
+    if peekAt st1 0 == 93 then
+      chainPostfix FEmptyArray (advN st1 1)
+    else
+      match parsePipe st1 true with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (inner, st2) = pair
+          let st3 = skipWsComments st2
+          if peekAt st3 0 != 93 then failSt st3 "expected ']'"
+          else chainPostfix (FArray inner) (advN st3 1)
+  else if b == 123 then
+    match parseObjEntries (advN st 1) (@mutableArray.new ()) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (objF, st1) = pair
+        chainPostfix objF st1
+  else if b == 34 then
+    match parseStringFilter st with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (sf, st1) = pair
+        chainPostfix sf st1
+  else if b == 36 then
+    match parseIdentRaw (advN st 1) with
+      | @option.None -> failSt st "expected variable name after '$'"
+      | @option.Some pair ->
+        let (name, st1) = pair
+        chainPostfix (FVar name) st1
+  else if b == 64 then
+    match parseIdentRaw (advN st 1) with
+      | @option.None -> failSt st "expected format name after '@'"
+      | @option.Some pair ->
+        let (fmt, st1) = pair
+        chainPostfix (FFormat fmt) st1
+  else if isDigit b then
+    match parseNumberFilter st with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (nf, st1) = pair
+        chainPostfix nf st1
+  else if isIdentStart b then
+    match matchKw st "true" with
+      | @option.Some st1 -> chainPostfix (FLitBool true) st1
+      | @option.None ->
+        match matchKw st "false" with
+          | @option.Some st1 -> chainPostfix (FLitBool false) st1
+          | @option.None ->
+            match matchKw st "null" with
+              | @option.Some st1 -> chainPostfix FLitNull st1
+              | @option.None ->
+                match matchKw st "not" with
+                  | @option.Some st1 -> chainPostfix (FNot FIdentity) st1
+                  | @option.None ->
+                    match matchKw st "if" with
+                      | @option.Some st1 ->
+                        match parseIfBranches st1 (@mutableArray.new ()) with
+                          | @result.Err e -> @result.Err e
+                          | @result.Ok pair ->
+                            let (f, st2) = pair
+                            chainPostfix f st2
+                      | @option.None ->
+                        match matchKw st "try" with
+                          | @option.Some st1 ->
+                            match parseAlt (skipWsComments st1) with
+                              | @result.Err e -> @result.Err e
+                              | @result.Ok pair ->
+                                let (body, st2) = pair
+                                let st3 = skipWsComments st2
+                                match matchKw st3 "catch" with
+                                  | @option.None -> chainPostfix (FTry body @option.None) st3
+                                  | @option.Some st4 ->
+                                    match parsePrimary (skipWsComments st4) with
+                                      | @result.Err e -> @result.Err e
+                                      | @result.Ok pair2 ->
+                                        let (handler, st5) = pair2
+                                        chainPostfix (FTry body (@option.Some handler)) st5
+                          | @option.None ->
+                            match matchKw st "reduce" with
+                              | @option.Some st1 ->
+                                match parseOr (skipWsComments st1) with
+                                  | @result.Err e -> @result.Err e
+                                  | @result.Ok pair ->
+                                    let (srcExpr, st2) = pair
+                                    let st3 = skipWsComments st2
+                                    match matchKw st3 "as" with
+                                      | @option.None -> failSt st3 "expected 'as' in reduce expression"
+                                      | @option.Some st4 ->
+                                        let st5 = skipWsComments st4
+                                        if peekAt st5 0 != 36 then failSt st5 "expected '$var' in reduce"
+                                        else
+                                          match parseIdentRaw (advN st5 1) with
+                                            | @option.None -> failSt st5 "expected variable name"
+                                            | @option.Some pairV ->
+                                              let (varName, st6) = pairV
+                                              let st7 = skipWsComments st6
+                                              if peekAt st7 0 != 40 then failSt st7 "expected '(' in reduce"
+                                              else
+                                                match parsePipe (skipWsComments (advN st7 1)) true with
+                                                  | @result.Err e -> @result.Err e
+                                                  | @result.Ok pairI ->
+                                                    let (initExpr, st8) = pairI
+                                                    let st9 = skipWsComments st8
+                                                    if peekAt st9 0 != 59 then failSt st9 "expected ';' in reduce"
+                                                    else
+                                                      match parsePipe (skipWsComments (advN st9 1)) true with
+                                                        | @result.Err e -> @result.Err e
+                                                        | @result.Ok pairU ->
+                                                          let (updExpr, st10) = pairU
+                                                          let st11 = skipWsComments st10
+                                                          if peekAt st11 0 != 41 then failSt st11 "expected ')' in reduce"
+                                                          else
+                                                            chainPostfix (FReduce srcExpr varName initExpr updExpr) (advN st11 1)
+                              | @option.None ->
+                                match parseIdentRaw st with
+                                  | @option.None -> failSt st "expected identifier"
+                                  | @option.Some pair ->
+                                    let (name, st1) = pair
+                                    let st2 = skipWsComments st1
+                                    if peekAt st2 0 == 40 then
+                                      match parseCallArgs (advN st2 1) (@mutableArray.new ()) with
+                                        | @result.Err e -> @result.Err e
+                                        | @result.Ok pairA ->
+                                          let (args, st3) = pairA
+                                          chainPostfix (FCall name args) st3
+                                    else
+                                      chainPostfix (FCall name (@array.empty ())) st1
+  else
+    failSt st ("unexpected token '" ++ @str.fromByte b ++ "'")
+
+fn parseUnary : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseUnary st0 =
+  let st = skipWsComments st0
+  if peekAt st 0 == 45 then
+    match parseUnary (advN st 1) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (inner, next) = pair
+        @result.Ok (FNeg inner, next)
+  else
+    parsePrimary st
+
+fn parseMulLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseMulLoop lhs st0 =
+  let st = skipWsComments st0
+  let b = peekAt st 0
+  if b == 42 || b == 37 || (b == 47 && peekAt st 1 != 47) then
+    let op = if b == 42 then OpMul else if b == 47 then OpDiv else OpMod
+    match parseUnary (advN st 1) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (rhs, next) = pair
+        parseMulLoop (FBin op lhs rhs) next
+  else
+    @result.Ok (lhs, st0)
+
+fn parseMul : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseMul st =
+  match parseUnary st with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, next) = pair
+      parseMulLoop lhs next
+
+fn parseAddLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseAddLoop lhs st0 =
+  let st = skipWsComments st0
+  let b = peekAt st 0
+  if b == 43 || b == 45 then
+    let op = if b == 43 then OpAdd else OpSub
+    match parseMul (advN st 1) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (rhs, next) = pair
+        parseAddLoop (FBin op lhs rhs) next
+  else
+    @result.Ok (lhs, st0)
+
+fn parseAdd : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseAdd st =
+  match parseMul st with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, next) = pair
+      parseAddLoop lhs next
+
+fn parseCmpLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseCmpLoop lhs st0 =
+  let st = skipWsComments st0
+  let matched =
+    match matchTok st "==" with
+      | @option.Some next -> @option.Some (OpEq, next)
+      | @option.None ->
+        match matchTok st "!=" with
+          | @option.Some next -> @option.Some (OpNe, next)
+          | @option.None ->
+            match matchTok st "<=" with
+              | @option.Some next -> @option.Some (OpLe, next)
+              | @option.None ->
+                match matchTok st ">=" with
+                  | @option.Some next -> @option.Some (OpGe, next)
+                  | @option.None ->
+                    match matchTok st "<" with
+                      | @option.Some next -> @option.Some (OpLt, next)
+                      | @option.None ->
+                        match matchTok st ">" with
+                          | @option.Some next -> @option.Some (OpGt, next)
+                          | @option.None -> @option.None
+  match matched with
+    | @option.None -> @result.Ok (lhs, st0)
+    | @option.Some pair ->
+      let (op, st1) = pair
+      match parseAdd st1 with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair2 ->
+          let (rhs, next) = pair2
+          parseCmpLoop (FBin op lhs rhs) next
+
+fn parseCmp : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseCmp st =
+  match parseAdd st with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, next) = pair
+      parseCmpLoop lhs next
+
+fn parseAndLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseAndLoop lhs st0 =
+  let st = skipWsComments st0
+  match matchKw st "and" with
+    | @option.None -> @result.Ok (lhs, st0)
+    | @option.Some st1 ->
+      match parseCmp st1 with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (rhs, next) = pair
+          parseAndLoop (FAnd lhs rhs) next
+
+fn parseAnd : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseAnd st =
+  match parseCmp st with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, next) = pair
+      parseAndLoop lhs next
+
+fn parseOrLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseOrLoop lhs st0 =
+  let st = skipWsComments st0
+  match matchKw st "or" with
+    | @option.None -> @result.Ok (lhs, st0)
+    | @option.Some st1 ->
+      match parseAnd st1 with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (rhs, next) = pair
+          parseOrLoop (FOr lhs rhs) next
+
+fn parseOr : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseOr st =
+  match parseAnd st with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, next) = pair
+      parseOrLoop lhs next
+
+fn parseAltLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseAltLoop lhs st0 =
+  let st = skipWsComments st0
+  match matchTok st "//" with
+    | @option.None -> @result.Ok (lhs, st0)
+    | @option.Some st1 ->
+      match parseOr st1 with
+        | @result.Err e -> @result.Err e
+        | @result.Ok pair ->
+          let (rhs, next) = pair
+          parseAltLoop (FAlt lhs rhs) next
+
+fn parseAlt : @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseAlt st =
+  match parseOr st with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, next) = pair
+      parseAltLoop lhs next
+
+fn parseCommaLoop : Filter -> @parser.ParseState -> @result.Result (Filter, @parser.ParseState) String
+fn parseCommaLoop lhs st0 =
+  let st = skipWsComments st0
+  if peekAt st 0 == 44 then
+    match parseAlt (advN st 1) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (rhs, next) = pair
+        parseCommaLoop (FComma lhs rhs) next
+  else
+    @result.Ok (lhs, st0)
+
+fn parsePipe : @parser.ParseState -> Bool -> @result.Result (Filter, @parser.ParseState) String
+fn parsePipe st0 allowComma =
+  let firstRes =
+    match parseAlt st0 with
+      | @result.Err e -> @result.Err e
+      | @result.Ok pair ->
+        let (lhs, st1) = pair
+        if allowComma then parseCommaLoop lhs st1 else @result.Ok (lhs, st1)
+  match firstRes with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (lhs, st1) = pair
+      let st2 = skipWsComments st1
+      match matchKw st2 "as" with
+        | @option.Some stAs ->
+          let stVar = skipWsComments stAs
+          if peekAt stVar 0 != 36 then failSt stVar "expected '$var' after 'as'"
+          else
+            match parseIdentRaw (advN stVar 1) with
+              | @option.None -> failSt stVar "expected variable name"
+              | @option.Some pairV ->
+                let (vname, stAfterV) = pairV
+                let stBar = skipWsComments stAfterV
+                if peekAt stBar 0 != 124 then failSt stBar "expected '|' after 'as $var'"
+                else
+                  match parsePipe (advN stBar 1) allowComma with
+                    | @result.Err e -> @result.Err e
+                    | @result.Ok pairR ->
+                      let (rhs, next) = pairR
+                      @result.Ok (FAs lhs vname rhs, next)
+        | @option.None ->
+          if peekAt st2 0 == 124 then
+            match parsePipe (advN st2 1) allowComma with
+              | @result.Err e -> @result.Err e
+              | @result.Ok pairR ->
+                let (rhs, next) = pairR
+                @result.Ok (FPipe lhs rhs, next)
+          else
+            @result.Ok (lhs, st1)
+
+pub fn parseFilter : String -> @result.Result Filter String
+pub fn parseFilter src =
+  let st0 = @parser.stateFromString src
+  match parsePipe (skipWsComments st0) true with
+    | @result.Err e -> @result.Err e
+    | @result.Ok pair ->
+      let (f, st1) = pair
+      let st2 = skipWsComments st1
+      if st2.offset < @str.len st2.input then
+        failSt st2 ("unexpected trailing token '" ++ @str.fromByte (peekAt st2 0) ++ "'")
+      else
+        @result.Ok f

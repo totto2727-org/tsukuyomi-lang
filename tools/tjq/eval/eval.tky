@@ -1,0 +1,2363 @@
+-- Generator-stream evaluator, jq total-order comparator, builtins, formatters,
+-- and JSON output printer for tjq.
+
+pub(all) record EvalCtx {
+  vars : Map String @json.JsonDoc,
+  regexCache : MutableMap String @regex.Regex
+}
+
+pub fn newEvalCtx : Map String @json.JsonDoc -> EvalCtx
+pub fn newEvalCtx vars =
+  EvalCtx { vars = vars, regexCache = @mutableMap.new () }
+
+fn withVar : EvalCtx -> String -> @json.JsonDoc -> EvalCtx
+fn withVar ctx name val =
+  EvalCtx { vars = @map.set ctx.vars name val, regexCache = ctx.regexCache }
+
+-- ---- Truthiness, Type Name & Total Order ----
+
+pub fn jqIsTruthy : @json.JsonDoc -> Bool
+pub fn jqIsTruthy doc =
+  match doc with
+    | @json.JdNull -> false
+    | @json.JdBool b -> b
+    | _ -> true
+
+pub fn jqTypeName : @json.JsonDoc -> String
+pub fn jqTypeName doc =
+  match doc with
+    | @json.JdNull -> "null"
+    | @json.JdBool _ -> "boolean"
+    | @json.JdInt _ -> "number"
+    | @json.JdFloat _ -> "number"
+    | @json.JdString _ -> "string"
+    | @json.JdArray _ -> "array"
+    | @json.JdObject _ -> "object"
+
+fn jqTypeRank : @json.JsonDoc -> Int
+fn jqTypeRank doc =
+  match doc with
+    | @json.JdNull -> 0
+    | @json.JdBool b -> if b then 2 else 1
+    | @json.JdInt _ -> 3
+    | @json.JdFloat _ -> 3
+    | @json.JdString _ -> 4
+    | @json.JdArray _ -> 5
+    | @json.JdObject _ -> 6
+
+fn cmpStrLex : String -> String -> Int -> Int -> Int -> Int
+fn cmpStrLex a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrLex a b (i + 1) na nb
+
+pub fn cmpStr : String -> String -> Int
+pub fn cmpStr a b =
+  cmpStrLex a b 0 (@str.len a) (@str.len b)
+
+fn sortStrInsert : MutableArray String -> Int -> String -> Unit
+fn sortStrInsert arr j key =
+  if j <= 0 then @mutableArray.set arr 0 key
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    if cmpStr prev key > 0 then
+      let _ = @mutableArray.set arr j prev
+      sortStrInsert arr (j - 1) key
+    else
+      @mutableArray.set arr j key
+
+fn mergeStrArrays : Array String -> Array String -> Int -> Int -> Int -> Int -> MutableArray String -> Array String
+fn mergeStrArrays a b i j na nb out =
+  if i >= na && j >= nb then @mutableArray.toArray out
+  else if i >= na then
+    let _ = @mutableArray.push out (@array.get b j)
+    mergeStrArrays a b i (j + 1) na nb out
+  else if j >= nb then
+    let _ = @mutableArray.push out (@array.get a i)
+    mergeStrArrays a b (i + 1) j na nb out
+  else
+    let sa = @array.get a i
+    let sb = @array.get b j
+    if cmpStr sa sb <= 0 then
+      let _ = @mutableArray.push out sa
+      mergeStrArrays a b (i + 1) j na nb out
+    else
+      let _ = @mutableArray.push out sb
+      mergeStrArrays a b i (j + 1) na nb out
+
+pub fn sortStrings : Array String -> Array String
+pub fn sortStrings arr =
+  let n = @array.len arr
+  if n <= 1 then arr
+  else if n <= 16 then
+    let m = @mutableArray.fromArray arr
+    let _ = sortStrLoop m 1 n
+    @mutableArray.toArray m
+  else
+    let mid = n / 2
+    let left = sortStrings (@array.slice arr 0 mid)
+    let right = sortStrings (@array.slice arr mid n)
+    mergeStrArrays left right 0 0 (@array.len left) (@array.len right) (@mutableArray.withCapacity n)
+
+fn sortStrLoop : MutableArray String -> Int -> Int -> Unit
+fn sortStrLoop arr i n =
+  if i >= n then ()
+  else
+    let _ = sortStrInsert arr i (@mutableArray.get arr i)
+    sortStrLoop arr (i + 1) n
+
+fn objGetOpt : Array (String, @json.JsonDoc) -> String -> Int -> @option.Option @json.JsonDoc
+fn objGetOpt fields key i =
+  if i < 0 then @option.None
+  else
+    let (k, v) = @array.get fields i
+    if k == key then @option.Some v
+    else objGetOpt fields key (i - 1)
+
+fn objKeysArray : Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray String -> Array String
+fn objKeysArray fields i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let (k, _) = @array.get fields i
+    let _ = @mutableArray.push out k
+    objKeysArray fields (i + 1) n out
+
+fn objDedupKeysSorted : Array String -> Int -> Int -> MutableArray String -> Array String
+fn objDedupKeysSorted sorted i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let k = @array.get sorted i
+    let _ =
+      if i == 0 || @array.get sorted (i - 1) != k then
+        @mutableArray.push out k
+      else ()
+    objDedupKeysSorted sorted (i + 1) n out
+
+fn objSortedUniqueKeys : Array (String, @json.JsonDoc) -> Array String
+fn objSortedUniqueKeys fields =
+  let raw = objKeysArray fields 0 (@array.len fields) (@mutableArray.withCapacity (@array.len fields))
+  let sorted = sortStrings raw
+  objDedupKeysSorted sorted 0 (@array.len sorted) (@mutableArray.withCapacity (@array.len sorted))
+
+fn cmpArrays : Array @json.JsonDoc -> Array @json.JsonDoc -> Int -> Int -> Int -> Int
+fn cmpArrays a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let c = jqCompare (@array.get a i) (@array.get b i)
+    if c != 0 then c
+    else cmpArrays a b (i + 1) na nb
+
+fn cmpStrArrays : Array String -> Array String -> Int -> Int -> Int -> Int
+fn cmpStrArrays a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let c = cmpStr (@array.get a i) (@array.get b i)
+    if c != 0 then c
+    else cmpStrArrays a b (i + 1) na nb
+
+fn objGetOrNull : Array (String, @json.JsonDoc) -> String -> @json.JsonDoc
+fn objGetOrNull fields key =
+  match objGetOpt fields key (@array.len fields - 1) with
+    | @option.Some v -> v
+    | @option.None -> @json.JdNull
+
+fn cmpObjValsByKeys : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc) -> Array String -> Int -> Int -> Int
+fn cmpObjValsByKeys a b keys i n =
+  if i >= n then 0
+  else
+    let k = @array.get keys i
+    let va = objGetOrNull a k
+    let vb = objGetOrNull b k
+    let c = jqCompare va vb
+    if c != 0 then c
+    else cmpObjValsByKeys a b keys (i + 1) n
+
+pub fn jqCompare : @json.JsonDoc -> @json.JsonDoc -> Int
+pub fn jqCompare a b =
+  let ra = jqTypeRank a
+  let rb = jqTypeRank b
+  if ra != rb then
+    if ra < rb then -1 else 1
+  else
+    match (a, b) with
+      | (@json.JdNull, @json.JdNull) -> 0
+      | (@json.JdBool _, @json.JdBool _) -> 0
+      | (@json.JdInt _, @json.JdInt _) -> @num.jqNumCompare a b
+      | (@json.JdInt _, @json.JdFloat _) -> @num.jqNumCompare a b
+      | (@json.JdFloat _, @json.JdInt _) -> @num.jqNumCompare a b
+      | (@json.JdFloat _, @json.JdFloat _) -> @num.jqNumCompare a b
+      | (@json.JdString sa, @json.JdString sb) -> cmpStr sa sb
+      | (@json.JdArray aa, @json.JdArray ab) -> cmpArrays aa ab 0 (@array.len aa) (@array.len ab)
+      | (@json.JdObject fa, @json.JdObject fb) ->
+        let ka = objSortedUniqueKeys fa
+        let kb = objSortedUniqueKeys fb
+        let kc = cmpStrArrays ka kb 0 (@array.len ka) (@array.len kb)
+        if kc != 0 then kc
+        else cmpObjValsByKeys fa fb ka 0 (@array.len ka)
+      | _ -> 0
+
+pub fn jqEqual : @json.JsonDoc -> @json.JsonDoc -> Bool
+pub fn jqEqual a b =
+  jqCompare a b == 0
+
+-- ---- Object Helpers ----
+
+fn objSetField : Array (String, @json.JsonDoc) -> String -> @json.JsonDoc -> Array (String, @json.JsonDoc)
+fn objSetField fields key val =
+  let n = @array.len fields
+  let out = @mutableArray.withCapacity (n + 1)
+  let found = objReplaceLoop fields key val 0 n false out
+  let _ = if not found then @mutableArray.push out (key, val) else ()
+  @mutableArray.toArray out
+
+fn objReplaceLoop : Array (String, @json.JsonDoc) -> String -> @json.JsonDoc -> Int -> Int -> Bool -> MutableArray (String, @json.JsonDoc) -> Bool
+fn objReplaceLoop fields key val i n found out =
+  if i >= n then found
+  else
+    let (k, v) = @array.get fields i
+    if k == key then
+      let _ = @mutableArray.push out (k, val)
+      objReplaceLoop fields key val (i + 1) n true out
+    else
+      let _ = @mutableArray.push out (k, v)
+      objReplaceLoop fields key val (i + 1) n found out
+
+fn objMergeShallow : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc)
+fn objMergeShallow a b =
+  objMergeLoop a b 0 (@array.len b)
+
+fn objMergeLoop : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc) -> Int -> Int -> Array (String, @json.JsonDoc)
+fn objMergeLoop acc b i n =
+  if i >= n then acc
+  else
+    let (k, v) = @array.get b i
+    objMergeLoop (objSetField acc k v) b (i + 1) n
+
+fn objMergeDeep : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc)
+fn objMergeDeep a b =
+  objMergeDeepLoop a b 0 (@array.len b)
+
+fn objMergeDeepLoop : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc) -> Int -> Int -> Array (String, @json.JsonDoc)
+fn objMergeDeepLoop acc b i n =
+  if i >= n then acc
+  else
+    let (k, bv) = @array.get b i
+    let merged =
+      match (objGetOpt acc k (@array.len acc - 1), bv) with
+        | (@option.Some (@json.JdObject fa), @json.JdObject fb) ->
+          @json.JdObject (objMergeDeep fa fb)
+        | _ -> bv
+    objMergeDeepLoop (objSetField acc k merged) b (i + 1) n
+
+fn sortObjFields : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc)
+fn sortObjFields fields =
+  let keys = objSortedUniqueKeys fields
+  let n = @array.len keys
+  let out = @mutableArray.withCapacity n
+  let _ = sortObjFieldsLoop fields keys 0 n out
+  @mutableArray.toArray out
+
+fn sortObjFieldsLoop : Array (String, @json.JsonDoc) -> Array String -> Int -> Int -> MutableArray (String, @json.JsonDoc) -> Unit
+fn sortObjFieldsLoop fields keys i n out =
+  if i >= n then ()
+  else
+    let k = @array.get keys i
+    let v = objGetOrNull fields k
+    let _ = @mutableArray.push out (k, v)
+    sortObjFieldsLoop fields keys (i + 1) n out
+
+-- ---- UTF-8 Codepoint Helpers ----
+
+fn utf8CharCountLoop : String -> Int -> Int -> Int -> Int
+fn utf8CharCountLoop s i n acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAt s i
+    let step =
+      if b < 128 then 1
+      else if b >= 192 && b < 224 then 2
+      else if b >= 224 && b < 240 then 3
+      else if b >= 240 then 4
+      else 1
+    utf8CharCountLoop s (i + step) n (acc + 1)
+
+fn utf8CharOffsets : String -> Array Int
+fn utf8CharOffsets s =
+  let n = @str.len s
+  let out = @mutableArray.withCapacity (n + 1)
+  let _ = utf8CharOffsetsLoop s 0 n out
+  let _ = @mutableArray.push out n
+  @mutableArray.toArray out
+
+fn utf8CharOffsetsLoop : String -> Int -> Int -> MutableArray Int -> Unit
+fn utf8CharOffsetsLoop s i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out i
+    let b = @str.byteAt s i
+    let step =
+      if b < 128 then 1
+      else if b >= 192 && b < 224 then 2
+      else if b >= 224 && b < 240 then 3
+      else if b >= 240 then 4
+      else 1
+    utf8CharOffsetsLoop s (i + step) n out
+
+-- ---- String & Format Helpers ----
+
+fn asciiDowncase : String -> String
+fn asciiDowncase s =
+  let n = @str.len s
+  let buf = @mutableBuffer.withCapacity n
+  let _ = asciiDownLoop s 0 n buf
+  @mutableBuffer.toString buf
+
+fn asciiDownLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn asciiDownLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ = @mutableBuffer.pushByte buf (if b >= 65 && b <= 90 then b + 32 else b)
+    asciiDownLoop s (i + 1) n buf
+
+fn asciiUpcase : String -> String
+fn asciiUpcase s =
+  let n = @str.len s
+  let buf = @mutableBuffer.withCapacity n
+  let _ = asciiUpLoop s 0 n buf
+  @mutableBuffer.toString buf
+
+fn asciiUpLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn asciiUpLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ = @mutableBuffer.pushByte buf (if b >= 97 && b <= 122 then b - 32 else b)
+    asciiUpLoop s (i + 1) n buf
+
+fn docToTextString : @json.JsonDoc -> String
+fn docToTextString doc =
+  match doc with
+    | @json.JdString s -> s
+    | _ -> @json.stringifyJsonDoc doc
+
+fn pushCsvField : MutableBuffer -> @json.JsonDoc -> @result.Result Unit String
+fn pushCsvField buf doc =
+  match doc with
+    | @json.JdNull -> @result.Ok ()
+    | @json.JdBool b ->
+      let _ = @mutableBuffer.pushStr buf (if b then "true" else "false")
+      @result.Ok ()
+    | @json.JdInt n ->
+      let _ = @mutableBuffer.pushStr buf (@int.toString n)
+      @result.Ok ()
+    | @json.JdFloat raw ->
+      let _ = @mutableBuffer.pushStr buf raw
+      @result.Ok ()
+    | @json.JdString s ->
+      let _ = @mutableBuffer.pushByte buf 34
+      let _ = pushCsvEscaped s 0 (@str.len s) buf
+      let _ = @mutableBuffer.pushByte buf 34
+      @result.Ok ()
+    | _ -> @result.Err (jqTypeName doc ++ " (" ++ @json.stringifyJsonDoc doc ++ ") cannot be csv-formatted, only scalar")
+
+fn pushCsvEscaped : String -> Int -> Int -> MutableBuffer -> Unit
+fn pushCsvEscaped s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\"\""
+      else @mutableBuffer.pushByte buf b
+    pushCsvEscaped s (i + 1) n buf
+
+fn pushTsvEscaped : String -> Int -> Int -> MutableBuffer -> Unit
+fn pushTsvEscaped s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else @mutableBuffer.pushByte buf b
+    pushTsvEscaped s (i + 1) n buf
+
+fn pushTsvField : MutableBuffer -> @json.JsonDoc -> @result.Result Unit String
+fn pushTsvField buf doc =
+  match doc with
+    | @json.JdNull -> @result.Ok ()
+    | @json.JdBool b ->
+      let _ = @mutableBuffer.pushStr buf (if b then "true" else "false")
+      @result.Ok ()
+    | @json.JdInt n ->
+      let _ = @mutableBuffer.pushStr buf (@int.toString n)
+      @result.Ok ()
+    | @json.JdFloat raw ->
+      let _ = @mutableBuffer.pushStr buf raw
+      @result.Ok ()
+    | @json.JdString s ->
+      let _ = pushTsvEscaped s 0 (@str.len s) buf
+      @result.Ok ()
+    | _ -> @result.Err (jqTypeName doc ++ " (" ++ @json.stringifyJsonDoc doc ++ ") cannot be tsv-formatted, only scalar")
+
+-- ---- Cached Regex (with ASCII 'i' flag rewrite) ----
+
+fn expandIgnoreCaseLoop : String -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn expandIgnoreCaseLoop pat i n inClass buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt pat i
+    if b == 92 && i + 1 < n then
+      let _ = @mutableBuffer.pushByte buf b
+      let _ = @mutableBuffer.pushByte buf (@str.byteAt pat (i + 1))
+      expandIgnoreCaseLoop pat (i + 2) n inClass buf
+    else if b == 91 && not inClass then
+      let _ = @mutableBuffer.pushByte buf b
+      expandIgnoreCaseLoop pat (i + 1) n true buf
+    else if b == 93 && inClass then
+      let _ = @mutableBuffer.pushByte buf b
+      expandIgnoreCaseLoop pat (i + 1) n false buf
+    else if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) then
+      let lo = if b <= 90 then b + 32 else b
+      let hi = lo - 32
+      let _ =
+        if inClass then
+          let _ = @mutableBuffer.pushByte buf lo
+          @mutableBuffer.pushByte buf hi
+        else
+          let _ = @mutableBuffer.pushByte buf 91
+          let _ = @mutableBuffer.pushByte buf lo
+          let _ = @mutableBuffer.pushByte buf hi
+          @mutableBuffer.pushByte buf 93
+      expandIgnoreCaseLoop pat (i + 1) n inClass buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      expandIgnoreCaseLoop pat (i + 1) n inClass buf
+
+fn getCompiledRegex : EvalCtx -> String -> String -> @result.Result @regex.Regex String
+fn getCompiledRegex ctx pat flags =
+  let ic = @str.contains flags "i"
+  let key = (if ic then "i:" else "s:") ++ pat
+  match @mutableMap.getOpt ctx.regexCache key with
+    | @option.Some re -> @result.Ok re
+    | @option.None ->
+      let effPat =
+        if ic then
+          let buf = @mutableBuffer.withCapacity (@str.len pat * 2 + 8)
+          let _ = expandIgnoreCaseLoop pat 0 (@str.len pat) false buf
+          @mutableBuffer.toString buf
+        else
+          pat
+      match @regex.compile effPat with
+        | @result.Ok re ->
+          let _ = @mutableMap.set ctx.regexCache key re
+          @result.Ok re
+        | @result.Err err ->
+          let info = @regex.toErrorInfo err
+          @result.Err ("Regex compile error: " ++ info.message)
+
+-- ---- Sorting Helpers (stable merge sort by key) ----
+
+fn mergeSortPairs : Array (@json.JsonDoc, @json.JsonDoc) -> Array (@json.JsonDoc, @json.JsonDoc)
+fn mergeSortPairs arr =
+  let n = @array.len arr
+  if n <= 1 then arr
+  else
+    let mid = n / 2
+    let left = mergeSortPairs (@array.slice arr 0 mid)
+    let right = mergeSortPairs (@array.slice arr mid n)
+    mergePairLoop left right 0 0 (@array.len left) (@array.len right) (@mutableArray.withCapacity n)
+
+fn mergePairLoop : Array (@json.JsonDoc, @json.JsonDoc) -> Array (@json.JsonDoc, @json.JsonDoc) -> Int -> Int -> Int -> Int -> MutableArray (@json.JsonDoc, @json.JsonDoc) -> Array (@json.JsonDoc, @json.JsonDoc)
+fn mergePairLoop left right i j nl nr out =
+  if i >= nl && j >= nr then @mutableArray.toArray out
+  else if i >= nl then
+    let _ = @mutableArray.push out (@array.get right j)
+    mergePairLoop left right i (j + 1) nl nr out
+  else if j >= nr then
+    let _ = @mutableArray.push out (@array.get left i)
+    mergePairLoop left right (i + 1) j nl nr out
+  else
+    let lp = @array.get left i
+    let rp = @array.get right j
+    let (lk, _) = lp
+    let (rk, _) = rp
+    if jqCompare lk rk <= 0 then
+      let _ = @mutableArray.push out lp
+      mergePairLoop left right (i + 1) j nl nr out
+    else
+      let _ = @mutableArray.push out rp
+      mergePairLoop left right i (j + 1) nl nr out
+
+-- ---- Recursive Contains & Array Subtract ----
+
+fn arrayHasDoc : Array @json.JsonDoc -> @json.JsonDoc -> Int -> Int -> Bool
+fn arrayHasDoc arr target i n =
+  if i >= n then false
+  else if jqEqual (@array.get arr i) target then true
+  else arrayHasDoc arr target (i + 1) n
+
+fn arraySubtract : Array @json.JsonDoc -> Array @json.JsonDoc -> Array @json.JsonDoc
+fn arraySubtract a b =
+  let out = @mutableArray.withCapacity (@array.len a)
+  let _ = arraySubLoop a b 0 (@array.len a) out
+  @mutableArray.toArray out
+
+fn arraySubLoop : Array @json.JsonDoc -> Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn arraySubLoop a b i n out =
+  if i >= n then ()
+  else
+    let item = @array.get a i
+    let _ = if not (arrayHasDoc b item 0 (@array.len b)) then @mutableArray.push out item else ()
+    arraySubLoop a b (i + 1) n out
+
+pub fn jqContains : @json.JsonDoc -> @json.JsonDoc -> Bool
+pub fn jqContains a b =
+  match (a, b) with
+    | (@json.JdString sa, @json.JdString sb) -> @str.contains sa sb
+    | (@json.JdArray aa, @json.JdArray ab) -> arrayContainsAll aa ab 0 (@array.len ab)
+    | (@json.JdObject fa, @json.JdObject fb) -> objContainsAll fa fb 0 (@array.len fb)
+    | _ -> jqEqual a b
+
+fn arrayContainsAll : Array @json.JsonDoc -> Array @json.JsonDoc -> Int -> Int -> Bool
+fn arrayContainsAll aa ab j nb =
+  if j >= nb then true
+  else if arrayContainsOne aa (@array.get ab j) 0 (@array.len aa) then
+    arrayContainsAll aa ab (j + 1) nb
+  else
+    false
+
+fn arrayContainsOne : Array @json.JsonDoc -> @json.JsonDoc -> Int -> Int -> Bool
+fn arrayContainsOne aa target i na =
+  if i >= na then false
+  else if jqContains (@array.get aa i) target then true
+  else arrayContainsOne aa target (i + 1) na
+
+fn objContainsAll : Array (String, @json.JsonDoc) -> Array (String, @json.JsonDoc) -> Int -> Int -> Bool
+fn objContainsAll fa fb j nb =
+  if j >= nb then true
+  else
+    let (k, bv) = @array.get fb j
+    match objGetOpt fa k (@array.len fa - 1) with
+      | @option.None -> false
+      | @option.Some av ->
+        if jqContains av bv then objContainsAll fa fb (j + 1) nb
+        else false
+
+-- ---- Recursive Descent (..) ----
+
+fn pushRecurse : @json.JsonDoc -> MutableArray @json.JsonDoc -> Unit
+fn pushRecurse doc out =
+  let _ = @mutableArray.push out doc
+  match doc with
+    | @json.JdArray items -> pushRecurseArr items 0 (@array.len items) out
+    | @json.JdObject fields -> pushRecurseObj fields 0 (@array.len fields) out
+    | _ -> ()
+
+fn pushRecurseArr : Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushRecurseArr items i n out =
+  if i >= n then ()
+  else
+    let _ = pushRecurse (@array.get items i) out
+    pushRecurseArr items (i + 1) n out
+
+fn pushRecurseObj : Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushRecurseObj fields i n out =
+  if i >= n then ()
+  else
+    let (_, v) = @array.get fields i
+    let _ = pushRecurse v out
+    pushRecurseObj fields (i + 1) n out
+
+-- ---- Binary Operator Evaluator ----
+
+fn repeatString : String -> Int -> String
+fn repeatString s count =
+  if count <= 0 then ""
+  else
+    let buf = @mutableBuffer.withCapacity (@str.len s * count)
+    let _ = repeatStrLoop buf s count
+    @mutableBuffer.toString buf
+
+fn repeatStrLoop : MutableBuffer -> String -> Int -> Unit
+fn repeatStrLoop buf s k =
+  if k <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushStr buf s
+    repeatStrLoop buf s (k - 1)
+
+fn splitStrToDocs : String -> String -> Array @json.JsonDoc
+fn splitStrToDocs s sep =
+  if @str.len sep == 0 then
+    let offs = utf8CharOffsets s
+    let cnt = @array.len offs - 1
+    let out = @mutableArray.withCapacity cnt
+    let _ = splitCharsLoop s offs 0 cnt out
+    @mutableArray.toArray out
+  else
+    let parts = @str.split s sep
+    let n = @list.len parts
+    let out = @mutableArray.withCapacity n
+    let _ = splitPartsLoop parts 0 n out
+    @mutableArray.toArray out
+
+fn splitCharsLoop : String -> Array Int -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn splitCharsLoop s offs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdString (@str.slice s (@array.get offs i) (@array.get offs (i + 1))))
+    splitCharsLoop s offs (i + 1) n out
+
+fn splitPartsLoop : List String -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn splitPartsLoop parts i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdString (@list.get parts i))
+    splitPartsLoop parts (i + 1) n out
+
+pub fn evalAddDocs : @json.JsonDoc -> @json.JsonDoc -> @result.Result @json.JsonDoc String
+pub fn evalAddDocs a b =
+  match (a, b) with
+    | (@json.JdNull, _) -> @result.Ok b
+    | (_, @json.JdNull) -> @result.Ok a
+    | (@json.JdString sa, @json.JdString sb) -> @result.Ok (@json.JdString (sa ++ sb))
+    | (@json.JdArray aa, @json.JdArray ab) -> @result.Ok (@json.JdArray (@array.concat aa ab))
+    | (@json.JdObject fa, @json.JdObject fb) -> @result.Ok (@json.JdObject (objMergeShallow fa fb))
+    | (@json.JdInt _, @json.JdInt _) -> @num.jqNumAdd a b
+    | (@json.JdInt _, @json.JdFloat _) -> @num.jqNumAdd a b
+    | (@json.JdFloat _, @json.JdInt _) -> @num.jqNumAdd a b
+    | (@json.JdFloat _, @json.JdFloat _) -> @num.jqNumAdd a b
+    | _ -> @result.Err (jqTypeName a ++ " and " ++ jqTypeName b ++ " cannot be added")
+
+fn evalBinOp : @ast.BinOp -> @json.JsonDoc -> @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalBinOp op a b =
+  match op with
+    | @ast.OpEq -> @result.Ok (@json.JdBool (jqEqual a b))
+    | @ast.OpNe -> @result.Ok (@json.JdBool (not (jqEqual a b)))
+    | @ast.OpLt -> @result.Ok (@json.JdBool (jqCompare a b < 0))
+    | @ast.OpLe -> @result.Ok (@json.JdBool (jqCompare a b <= 0))
+    | @ast.OpGt -> @result.Ok (@json.JdBool (jqCompare a b > 0))
+    | @ast.OpGe -> @result.Ok (@json.JdBool (jqCompare a b >= 0))
+    | @ast.OpAdd -> evalAddDocs a b
+    | @ast.OpSub ->
+      match (a, b) with
+        | (@json.JdArray aa, @json.JdArray ab) -> @result.Ok (@json.JdArray (arraySubtract aa ab))
+        | _ -> @num.jqNumSub a b
+    | @ast.OpMul ->
+      match (a, b) with
+        | (@json.JdObject fa, @json.JdObject fb) -> @result.Ok (@json.JdObject (objMergeDeep fa fb))
+        | (@json.JdString s, @json.JdInt n) ->
+          if n <= 0 then @result.Ok @json.JdNull
+          else @result.Ok (@json.JdString (repeatString s n))
+        | (@json.JdInt n, @json.JdString s) ->
+          if n <= 0 then @result.Ok @json.JdNull
+          else @result.Ok (@json.JdString (repeatString s n))
+        | _ -> @num.jqNumMul a b
+    | @ast.OpDiv ->
+      match (a, b) with
+        | (@json.JdString s, @json.JdString sep) -> @result.Ok (@json.JdArray (splitStrToDocs s sep))
+        | _ -> @num.jqNumDiv a b
+    | @ast.OpMod -> @num.jqNumMod a b
+
+-- ---- Accessors & Slices ----
+
+fn docToIntTrunc : @json.JsonDoc -> @option.Option Int
+fn docToIntTrunc d =
+  match d with
+    | @json.JdInt n -> @option.Some n
+    | @json.JdFloat _ ->
+      match @num.jqNumFloor d with
+        | @result.Ok (@json.JdInt n) -> @option.Some n
+        | _ -> @option.None
+    | _ -> @option.None
+
+fn evalFieldAccess : @json.JsonDoc -> String -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalFieldAccess input name optional out =
+  match input with
+    | @json.JdNull ->
+      let _ = @mutableArray.push out @json.JdNull
+      @result.Ok ()
+    | @json.JdObject fields ->
+      let v = objGetOrNull fields name
+      let _ = @mutableArray.push out v
+      @result.Ok ()
+    | _ ->
+      if optional then @result.Ok ()
+      else @result.Err ("Cannot index " ++ jqTypeName input ++ " with string \"" ++ name ++ "\"")
+
+fn evalIndexValue : @json.JsonDoc -> @json.JsonDoc -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalIndexValue input idx optional out =
+  match (input, idx) with
+    | (@json.JdNull, _) ->
+      let _ = @mutableArray.push out @json.JdNull
+      @result.Ok ()
+    | (@json.JdObject fields, @json.JdString key) ->
+      let v = objGetOrNull fields key
+      let _ = @mutableArray.push out v
+      @result.Ok ()
+    | (@json.JdArray items, _) ->
+      match docToIntTrunc idx with
+        | @option.Some rawI ->
+          let n = @array.len items
+          let i = if rawI < 0 then n + rawI else rawI
+          let v = if i >= 0 && i < n then @array.get items i else @json.JdNull
+          let _ = @mutableArray.push out v
+          @result.Ok ()
+        | @option.None ->
+          if optional then @result.Ok ()
+          else @result.Err ("Cannot index array with " ++ jqTypeName idx)
+    | _ ->
+      if optional then @result.Ok ()
+      else @result.Err ("Cannot index " ++ jqTypeName input ++ " with " ++ jqTypeName idx)
+
+fn clampSliceIdx : Int -> Int -> Int
+fn clampSliceIdx raw n =
+  let adj = if raw < 0 then n + raw else raw
+  if adj < 0 then 0 else if adj > n then n else adj
+
+fn sliceBound : @option.Option @json.JsonDoc -> Int -> Int
+fn sliceBound boundOpt n =
+  match boundOpt with
+    | @option.None -> -1
+    | @option.Some d ->
+      match docToIntTrunc d with
+        | @option.Some i -> clampSliceIdx i n
+        | @option.None -> -1
+
+fn evalSliceValue : @json.JsonDoc -> @option.Option @json.JsonDoc -> @option.Option @json.JsonDoc -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalSliceValue input startOpt endOpt optional out =
+  match input with
+    | @json.JdNull ->
+      let _ = @mutableArray.push out @json.JdNull
+      @result.Ok ()
+    | @json.JdArray items ->
+      let n = @array.len items
+      let sRaw = sliceBound startOpt n
+      let s0 = if sRaw < 0 then 0 else sRaw
+      let eRaw = sliceBound endOpt n
+      let e0 = if eRaw < 0 then n else eRaw
+      let res = if s0 >= e0 then @array.empty () else @array.slice items s0 e0
+      let _ = @mutableArray.push out (@json.JdArray res)
+      @result.Ok ()
+    | @json.JdString s ->
+      let offs = utf8CharOffsets s
+      let n = @array.len offs - 1
+      let sRaw = sliceBound startOpt n
+      let s0 = if sRaw < 0 then 0 else sRaw
+      let eRaw = sliceBound endOpt n
+      let e0 = if eRaw < 0 then n else eRaw
+      let res = if s0 >= e0 then "" else @str.slice s (@array.get offs s0) (@array.get offs e0)
+      let _ = @mutableArray.push out (@json.JdString res)
+      @result.Ok ()
+    | _ ->
+      if optional then @result.Ok ()
+      else @result.Err ("Cannot slice " ++ jqTypeName input)
+
+fn evalIter : @json.JsonDoc -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalIter input optional out =
+  match input with
+    | @json.JdArray items ->
+      let _ = pushDocArray items 0 (@array.len items) out
+      @result.Ok ()
+    | @json.JdObject fields ->
+      let _ = pushObjVals fields 0 (@array.len fields) out
+      @result.Ok ()
+    | _ ->
+      if optional then @result.Ok ()
+      else @result.Err ("Cannot iterate over " ++ jqTypeName input ++ " (" ++ @json.stringifyJsonDoc input ++ ")")
+
+fn pushDocArray : Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushDocArray items i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get items i)
+    pushDocArray items (i + 1) n out
+
+fn pushObjVals : Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushObjVals fields i n out =
+  if i >= n then ()
+  else
+    let (_, v) = @array.get fields i
+    let _ = @mutableArray.push out v
+    pushObjVals fields (i + 1) n out
+
+-- ---- Built-in Function Helpers ----
+
+fn evalFormat : String -> @json.JsonDoc -> @result.Result String String
+fn evalFormat fmt input =
+  if fmt == "text" then @result.Ok (docToTextString input)
+  else if fmt == "json" then @result.Ok (@json.stringifyJsonDoc input)
+  else if fmt == "base64" then @result.Ok (@encoding.base64Encode (docToTextString input))
+  else if fmt == "base64d" then
+    match @encoding.base64Decode (docToTextString input) with
+      | @result.Ok s -> @result.Ok s
+      | @result.Err err ->
+        let info = @encoding.toErrorInfo err
+        @result.Err ("base64d failed: " ++ info.message)
+  else if fmt == "csv" then
+    match input with
+      | @json.JdArray items ->
+        let buf = @mutableBuffer.new ()
+        match formatCsvLoop items 0 (@array.len items) buf with
+          | @result.Ok _ -> @result.Ok (@mutableBuffer.toString buf)
+          | @result.Err e -> @result.Err e
+      | _ -> @result.Err (jqTypeName input ++ " (" ++ @json.stringifyJsonDoc input ++ ") cannot be csv-formatted, only array")
+  else if fmt == "tsv" then
+    match input with
+      | @json.JdArray items ->
+        let buf = @mutableBuffer.new ()
+        match formatTsvLoop items 0 (@array.len items) buf with
+          | @result.Ok _ -> @result.Ok (@mutableBuffer.toString buf)
+          | @result.Err e -> @result.Err e
+      | _ -> @result.Err (jqTypeName input ++ " (" ++ @json.stringifyJsonDoc input ++ ") cannot be tsv-formatted, only array")
+  else
+    @result.Err ("unknown format @" ++ fmt)
+
+fn formatCsvLoop : Array @json.JsonDoc -> Int -> Int -> MutableBuffer -> @result.Result Unit String
+fn formatCsvLoop items i n buf =
+  if i >= n then @result.Ok ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    match pushCsvField buf (@array.get items i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> formatCsvLoop items (i + 1) n buf
+
+fn formatTsvLoop : Array @json.JsonDoc -> Int -> Int -> MutableBuffer -> @result.Result Unit String
+fn formatTsvLoop items i n buf =
+  if i >= n then @result.Ok ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 9 else ()
+    match pushTsvField buf (@array.get items i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> formatTsvLoop items (i + 1) n buf
+
+fn flattenDoc : Array @json.JsonDoc -> Int -> MutableArray @json.JsonDoc -> Unit
+fn flattenDoc items depth out =
+  flattenLoop items 0 (@array.len items) depth out
+
+fn flattenLoop : Array @json.JsonDoc -> Int -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn flattenLoop items i n depth out =
+  if i >= n then ()
+  else
+    let el = @array.get items i
+    let _ =
+      if depth != 0 then
+        match el with
+          | @json.JdArray inner -> flattenDoc inner (if depth < 0 then -1 else depth - 1) out
+          | _ -> @mutableArray.push out el
+      else
+        @mutableArray.push out el
+    flattenLoop items (i + 1) n depth out
+
+fn evalRangeLoop : Int -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn evalRangeLoop cur stop step out =
+  if step > 0 && cur < stop then
+    let _ = @mutableArray.push out (@json.JdInt cur)
+    evalRangeLoop (cur + step) stop step out
+  else if step < 0 && cur > stop then
+    let _ = @mutableArray.push out (@json.JdInt cur)
+    evalRangeLoop (cur + step) stop step out
+  else
+    ()
+
+fn evalRangeLoopF64 : Int -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn evalRangeLoopF64 cur stop step out =
+  let pos = @simd.f64Gt step (@binary.f64PosZero ())
+  let neg = @simd.f64Lt step (@binary.f64PosZero ())
+  if pos && @simd.f64Lt cur stop then
+    let _ = @mutableArray.push out (@num.jqNumFromF64 cur)
+    evalRangeLoopF64 (@simd.f64Add cur step) stop step out
+  else if neg && @simd.f64Gt cur stop then
+    let _ = @mutableArray.push out (@num.jqNumFromF64 cur)
+    evalRangeLoopF64 (@simd.f64Add cur step) stop step out
+  else
+    ()
+
+fn evalLength : @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalLength doc =
+  match doc with
+    | @json.JdNull -> @result.Ok (@json.JdInt 0)
+    | @json.JdString s -> @result.Ok (@json.JdInt (utf8CharCountLoop s 0 (@str.len s) 0))
+    | @json.JdArray items -> @result.Ok (@json.JdInt (@array.len items))
+    | @json.JdObject fields -> @result.Ok (@json.JdInt (@array.len (objSortedUniqueKeys fields)))
+    | @json.JdInt _ -> @num.jqNumAbs doc
+    | @json.JdFloat _ -> @num.jqNumAbs doc
+    | _ -> @result.Err (jqTypeName doc ++ " has no length")
+
+fn evalHas : @json.JsonDoc -> @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalHas container key =
+  match (container, key) with
+    | (@json.JdObject fields, @json.JdString k) ->
+      let found =
+        match objGetOpt fields k (@array.len fields - 1) with
+          | @option.Some _ -> true
+          | @option.None -> false
+      @result.Ok (@json.JdBool found)
+    | (@json.JdArray items, @json.JdInt i) ->
+      @result.Ok (@json.JdBool (i >= 0 && i < @array.len items))
+    | (@json.JdNull, _) -> @result.Ok (@json.JdBool false)
+    | _ -> @result.Err ("Cannot check whether " ++ jqTypeName container ++ " has a " ++ jqTypeName key ++ " key")
+
+fn evalFromEntries : @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalFromEntries doc =
+  match doc with
+    | @json.JdArray items ->
+      match fromEntriesLoop items 0 (@array.len items) (@array.empty ()) with
+        | @result.Ok fields -> @result.Ok (@json.JdObject fields)
+        | @result.Err e -> @result.Err e
+    | _ -> @result.Err ("from_entries requires an array")
+
+fn extractEntryKey : Array (String, @json.JsonDoc) -> @result.Result String String
+fn extractEntryKey fields =
+  let candidates =
+    match objGetOpt fields "key" (@array.len fields - 1) with
+      | @option.Some v -> @option.Some v
+      | @option.None ->
+        match objGetOpt fields "Key" (@array.len fields - 1) with
+          | @option.Some v -> @option.Some v
+          | @option.None ->
+            match objGetOpt fields "name" (@array.len fields - 1) with
+              | @option.Some v -> @option.Some v
+              | @option.None -> objGetOpt fields "Name" (@array.len fields - 1)
+  match candidates with
+    | @option.Some (@json.JdString s) -> @result.Ok s
+    | @option.Some v -> @result.Err ("Cannot use " ++ jqTypeName v ++ " as object key")
+    | @option.None -> @result.Err "from_entries item missing key/name"
+
+fn extractEntryVal : Array (String, @json.JsonDoc) -> @json.JsonDoc
+fn extractEntryVal fields =
+  match objGetOpt fields "value" (@array.len fields - 1) with
+    | @option.Some v -> v
+    | @option.None ->
+      match objGetOpt fields "Value" (@array.len fields - 1) with
+        | @option.Some v -> v
+        | @option.None -> @json.JdNull
+
+fn fromEntriesLoop : Array @json.JsonDoc -> Int -> Int -> Array (String, @json.JsonDoc) -> @result.Result (Array (String, @json.JsonDoc)) String
+fn fromEntriesLoop items i n acc =
+  if i >= n then @result.Ok acc
+  else
+    match @array.get items i with
+      | @json.JdObject fields ->
+        match extractEntryKey fields with
+          | @result.Err e -> @result.Err e
+          | @result.Ok k ->
+            fromEntriesLoop items (i + 1) n (objSetField acc k (extractEntryVal fields))
+      | other -> @result.Err ("from_entries expects object elements, got " ++ jqTypeName other)
+
+fn evalToEntries : @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalToEntries doc =
+  match doc with
+    | @json.JdObject fields ->
+      let n = @array.len fields
+      let out = @mutableArray.withCapacity n
+      let _ = toEntriesObjLoop fields 0 n out
+      @result.Ok (@json.JdArray (@mutableArray.toArray out))
+    | @json.JdArray items ->
+      let n = @array.len items
+      let out = @mutableArray.withCapacity n
+      let _ = toEntriesArrLoop items 0 n out
+      @result.Ok (@json.JdArray (@mutableArray.toArray out))
+    | _ -> @result.Err ("Cannot convert " ++ jqTypeName doc ++ " to entries")
+
+fn toEntriesObjLoop : Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn toEntriesObjLoop fields i n out =
+  if i >= n then ()
+  else
+    let (k, v) = @array.get fields i
+    let entry = @json.JdObject (@array.fromList [("key", @json.JdString k), ("value", v)])
+    let _ = @mutableArray.push out entry
+    toEntriesObjLoop fields (i + 1) n out
+
+fn toEntriesArrLoop : Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn toEntriesArrLoop items i n out =
+  if i >= n then ()
+  else
+    let entry = @json.JdObject (@array.fromList [("key", @json.JdInt i), ("value", @array.get items i)])
+    let _ = @mutableArray.push out entry
+    toEntriesArrLoop items (i + 1) n out
+
+fn evalJoin : @json.JsonDoc -> String -> @result.Result @json.JsonDoc String
+fn evalJoin input sep =
+  match input with
+    | @json.JdArray items ->
+      let buf = @mutableBuffer.new ()
+      match joinDocsLoop items sep 0 (@array.len items) buf with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> @result.Ok (@json.JdString (@mutableBuffer.toString buf))
+    | _ -> @result.Err ("Cannot join " ++ jqTypeName input)
+
+fn joinDocsLoop : Array @json.JsonDoc -> String -> Int -> Int -> MutableBuffer -> @result.Result Unit String
+fn joinDocsLoop items sep i n buf =
+  if i >= n then @result.Ok ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    match @array.get items i with
+      | @json.JdNull -> joinDocsLoop items sep (i + 1) n buf
+      | @json.JdString s ->
+        let _ = @mutableBuffer.pushStr buf s
+        joinDocsLoop items sep (i + 1) n buf
+      | @json.JdBool b ->
+        let _ = @mutableBuffer.pushStr buf (if b then "true" else "false")
+        joinDocsLoop items sep (i + 1) n buf
+      | @json.JdInt v ->
+        let _ = @mutableBuffer.pushStr buf (@int.toString v)
+        joinDocsLoop items sep (i + 1) n buf
+      | @json.JdFloat raw ->
+        let _ = @mutableBuffer.pushStr buf raw
+        joinDocsLoop items sep (i + 1) n buf
+      | other -> @result.Err ("Cannot join " ++ jqTypeName other)
+
+-- ---- Built-in Call Dispatcher ----
+
+fn evalSortKeyPairs : EvalCtx -> Array @json.JsonDoc -> @ast.Filter -> Int -> Int -> MutableArray (@json.JsonDoc, @json.JsonDoc) -> @result.Result (Array (@json.JsonDoc, @json.JsonDoc)) String
+fn evalSortKeyPairs ctx items keyFilter i n out =
+  if i >= n then @result.Ok (@mutableArray.toArray out)
+  else
+    let item = @array.get items i
+    let keys = @mutableArray.new ()
+    match evalFilter ctx keyFilter item keys with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let keyArr = @mutableArray.toArray keys
+        let keyDoc =
+          if @array.len keyArr == 1 then @array.get keyArr 0
+          else @json.JdArray keyArr
+        let _ = @mutableArray.push out (keyDoc, item)
+        evalSortKeyPairs ctx items keyFilter (i + 1) n out
+
+fn extractSortedValues : Array (@json.JsonDoc, @json.JsonDoc) -> Int -> Int -> MutableArray @json.JsonDoc -> Array @json.JsonDoc
+fn extractSortedValues pairs i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let (_, v) = @array.get pairs i
+    let _ = @mutableArray.push out v
+    extractSortedValues pairs (i + 1) n out
+
+fn dedupSortedPairs : Array (@json.JsonDoc, @json.JsonDoc) -> Int -> Int -> MutableArray @json.JsonDoc -> Array @json.JsonDoc
+fn dedupSortedPairs pairs i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let (k, v) = @array.get pairs i
+    let _ =
+      if i == 0 then
+        @mutableArray.push out v
+      else
+        let (prevK, _) = @array.get pairs (i - 1)
+        if not (jqEqual prevK k) then @mutableArray.push out v else ()
+    dedupSortedPairs pairs (i + 1) n out
+
+fn groupSortedPairs : Array (@json.JsonDoc, @json.JsonDoc) -> Int -> Int -> @option.Option @json.JsonDoc -> MutableArray @json.JsonDoc -> MutableArray @json.JsonDoc -> Array @json.JsonDoc
+fn groupSortedPairs pairs i n curKeyOpt curGroup out =
+  if i >= n then
+    let _ =
+      if @mutableArray.len curGroup > 0 then
+        @mutableArray.push out (@json.JdArray (@mutableArray.toArray curGroup))
+      else ()
+    @mutableArray.toArray out
+  else
+    let (k, v) = @array.get pairs i
+    match curKeyOpt with
+      | @option.None ->
+        let _ = @mutableArray.push curGroup v
+        groupSortedPairs pairs (i + 1) n (@option.Some k) curGroup out
+      | @option.Some ck ->
+        if jqEqual ck k then
+          let _ = @mutableArray.push curGroup v
+          groupSortedPairs pairs (i + 1) n curKeyOpt curGroup out
+        else
+          let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray curGroup))
+          let nextGroup = @mutableArray.new ()
+          let _ = @mutableArray.push nextGroup v
+          groupSortedPairs pairs (i + 1) n (@option.Some k) nextGroup out
+
+fn evalOneArg : EvalCtx -> @ast.Filter -> @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalOneArg ctx f input =
+  let tmp = @mutableArray.new ()
+  match evalFilter ctx f input tmp with
+    | @result.Err e -> @result.Err e
+    | @result.Ok _ ->
+      if @mutableArray.len tmp == 0 then @result.Err "expression produced no output"
+      else @result.Ok (@mutableArray.get tmp 0)
+
+fn evalCall : EvalCtx -> String -> Array @ast.Filter -> @json.JsonDoc -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalCall ctx name args input out =
+  let nargs = @array.len args
+  if name == "empty" && nargs == 0 then
+    @result.Ok ()
+  else if name == "not" && nargs == 0 then
+    let _ = @mutableArray.push out (@json.JdBool (not (jqIsTruthy input)))
+    @result.Ok ()
+  else if name == "error" then
+    if nargs == 0 then @result.Err (docToTextString input)
+    else
+      match evalOneArg ctx (@array.get args 0) input with
+        | @result.Err e -> @result.Err e
+        | @result.Ok d -> @result.Err (docToTextString d)
+  else if name == "select" && nargs == 1 then
+    let conds = @mutableArray.new ()
+    match evalFilter ctx (@array.get args 0) input conds with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let _ = selectEmitLoop input conds 0 (@mutableArray.len conds) out
+        @result.Ok ()
+  else if name == "map" && nargs == 1 then
+    match input with
+      | @json.JdArray items ->
+        let res = @mutableArray.new ()
+        match mapItemsLoop ctx (@array.get args 0) items 0 (@array.len items) res with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+            @result.Ok ()
+      | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+  else if name == "map_values" && nargs == 1 then
+    match input with
+      | @json.JdArray items ->
+        let res = @mutableArray.new ()
+        match mapItemsLoop ctx (@array.get args 0) items 0 (@array.len items) res with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+            @result.Ok ()
+      | @json.JdObject fields ->
+        let res = @mutableArray.new ()
+        match mapObjValuesLoop ctx (@array.get args 0) fields 0 (@array.len fields) res with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            let _ = @mutableArray.push out (@json.JdObject (@mutableArray.toArray res))
+            @result.Ok ()
+      | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+  else if name == "length" && nargs == 0 then
+    match evalLength input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        @result.Ok ()
+  else if name == "utf8bytelength" && nargs == 0 then
+    match input with
+      | @json.JdString s ->
+        let _ = @mutableArray.push out (@json.JdInt (@str.len s))
+        @result.Ok ()
+      | _ -> @result.Err (jqTypeName input ++ " only strings have length")
+  else if name == "keys" && nargs == 0 then
+    match input with
+      | @json.JdObject fields ->
+        let ks = objSortedUniqueKeys fields
+        let res = @mutableArray.withCapacity (@array.len ks)
+        let _ = pushStrDocs ks 0 (@array.len ks) res
+        let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+        @result.Ok ()
+      | @json.JdArray items ->
+        let n = @array.len items
+        let res = @mutableArray.withCapacity n
+        let _ = pushIntRangeDocs 0 n res
+        let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+        @result.Ok ()
+      | _ -> @result.Err (jqTypeName input ++ " has no keys")
+  else if name == "keys_unsorted" && nargs == 0 then
+    match input with
+      | @json.JdObject fields ->
+        let res = @mutableArray.withCapacity (@array.len fields)
+        let _ = pushObjKeyDocs fields 0 (@array.len fields) res
+        let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+        @result.Ok ()
+      | @json.JdArray items ->
+        let n = @array.len items
+        let res = @mutableArray.withCapacity n
+        let _ = pushIntRangeDocs 0 n res
+        let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+        @result.Ok ()
+      | _ -> @result.Err (jqTypeName input ++ " has no keys")
+  else if name == "values" && nargs == 0 then
+    let _ =
+      match input with
+        | @json.JdNull -> ()
+        | _ -> @mutableArray.push out input
+    @result.Ok ()
+  else if name == "has" && nargs == 1 then
+    let ks = @mutableArray.new ()
+    match evalFilter ctx (@array.get args 0) input ks with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> hasLoop input ks 0 (@mutableArray.len ks) out
+  else if name == "in" && nargs == 1 then
+    let cs = @mutableArray.new ()
+    match evalFilter ctx (@array.get args 0) input cs with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> inLoop input cs 0 (@mutableArray.len cs) out
+  else if name == "contains" && nargs == 1 then
+    let bs = @mutableArray.new ()
+    match evalFilter ctx (@array.get args 0) input bs with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let _ = containsLoop input bs 0 (@mutableArray.len bs) out
+        @result.Ok ()
+  else if name == "add" && nargs == 0 then
+    match input with
+      | @json.JdArray items ->
+        if @array.len items == 0 then
+          let _ = @mutableArray.push out @json.JdNull
+          @result.Ok ()
+        else
+          match addFoldLoop items 1 (@array.len items) (@array.get items 0) with
+            | @result.Err e -> @result.Err e
+            | @result.Ok sum ->
+              let _ = @mutableArray.push out sum
+              @result.Ok ()
+      | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+  else if name == "any" then
+    evalAnyAll ctx args input true out
+  else if name == "all" then
+    evalAnyAll ctx args input false out
+  else if name == "min" && nargs == 0 then
+    evalMinMax input false out
+  else if name == "max" && nargs == 0 then
+    evalMinMax input true out
+  else if name == "min_by" && nargs == 1 then
+    evalMinMaxBy ctx (@array.get args 0) input false out
+  else if name == "max_by" && nargs == 1 then
+    evalMinMaxBy ctx (@array.get args 0) input true out
+  else if name == "sort" && nargs == 0 then
+    match input with
+      | @json.JdArray items ->
+        let pairs = wrapIdentityPairs items 0 (@array.len items) (@mutableArray.withCapacity (@array.len items))
+        let sorted = mergeSortPairs pairs
+        let _ = @mutableArray.push out (@json.JdArray (extractSortedValues sorted 0 (@array.len sorted) (@mutableArray.withCapacity (@array.len sorted))))
+        @result.Ok ()
+      | _ -> @result.Err ("Cannot sort " ++ jqTypeName input)
+  else if name == "sort_by" && nargs == 1 then
+    match input with
+      | @json.JdArray items ->
+        match evalSortKeyPairs ctx items (@array.get args 0) 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)) with
+          | @result.Err e -> @result.Err e
+          | @result.Ok pairs ->
+            let sorted = mergeSortPairs pairs
+            let _ = @mutableArray.push out (@json.JdArray (extractSortedValues sorted 0 (@array.len sorted) (@mutableArray.withCapacity (@array.len sorted))))
+            @result.Ok ()
+      | _ -> @result.Err ("Cannot sort " ++ jqTypeName input)
+  else if name == "reverse" && nargs == 0 then
+    match input with
+      | @json.JdArray items ->
+        let n = @array.len items
+        let res = @mutableArray.withCapacity n
+        let _ = reverseCopy items (n - 1) res
+        let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+        @result.Ok ()
+      | _ -> @result.Err ("Cannot reverse " ++ jqTypeName input)
+  else if name == "unique" && nargs == 0 then
+    match input with
+      | @json.JdArray items ->
+        let pairs = wrapIdentityPairs items 0 (@array.len items) (@mutableArray.withCapacity (@array.len items))
+        let sorted = mergeSortPairs pairs
+        let _ = @mutableArray.push out (@json.JdArray (dedupSortedPairs sorted 0 (@array.len sorted) (@mutableArray.new ())))
+        @result.Ok ()
+      | _ -> @result.Err ("Cannot deduplicate " ++ jqTypeName input)
+  else if name == "unique_by" && nargs == 1 then
+    match input with
+      | @json.JdArray items ->
+        match evalSortKeyPairs ctx items (@array.get args 0) 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)) with
+          | @result.Err e -> @result.Err e
+          | @result.Ok pairs ->
+            let sorted = mergeSortPairs pairs
+            let _ = @mutableArray.push out (@json.JdArray (dedupSortedPairs sorted 0 (@array.len sorted) (@mutableArray.new ())))
+            @result.Ok ()
+      | _ -> @result.Err ("Cannot deduplicate " ++ jqTypeName input)
+  else if name == "group_by" && nargs == 1 then
+    match input with
+      | @json.JdArray items ->
+        match evalSortKeyPairs ctx items (@array.get args 0) 0 (@array.len items) (@mutableArray.withCapacity (@array.len items)) with
+          | @result.Err e -> @result.Err e
+          | @result.Ok pairs ->
+            let sorted = mergeSortPairs pairs
+            let grouped = groupSortedPairs sorted 0 (@array.len sorted) @option.None (@mutableArray.new ()) (@mutableArray.new ())
+            let _ = @mutableArray.push out (@json.JdArray grouped)
+            @result.Ok ()
+      | _ -> @result.Err ("Cannot group " ++ jqTypeName input)
+  else if name == "flatten" then
+    match input with
+      | @json.JdArray items ->
+        if nargs == 0 then
+          let res = @mutableArray.new ()
+          let _ = flattenDoc items (-1) res
+          let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+          @result.Ok ()
+        else
+          match evalOneArg ctx (@array.get args 0) input with
+            | @result.Err e -> @result.Err e
+            | @result.Ok depthDoc ->
+              match docToIntTrunc depthDoc with
+                | @option.None -> @result.Err "flatten depth must be a number"
+                | @option.Some d ->
+                  if d < 0 then @result.Err "Flatten depth must not be negative"
+                  else
+                    let res = @mutableArray.new ()
+                    let _ = flattenDoc items d res
+                    let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray res))
+                    @result.Ok ()
+      | _ -> @result.Err ("Cannot flatten " ++ jqTypeName input)
+  else if name == "first" then
+    if nargs == 0 then
+      match input with
+        | @json.JdArray items ->
+          let v = if @array.len items > 0 then @array.get items 0 else @json.JdNull
+          let _ = @mutableArray.push out v
+          @result.Ok ()
+        | _ -> @result.Err ("Cannot index " ++ jqTypeName input ++ " with number")
+    else
+      let tmp = @mutableArray.new ()
+      match evalFilter ctx (@array.get args 0) input tmp with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          let _ = if @mutableArray.len tmp > 0 then @mutableArray.push out (@mutableArray.get tmp 0) else ()
+          @result.Ok ()
+  else if name == "last" then
+    if nargs == 0 then
+      match input with
+        | @json.JdArray items ->
+          let n = @array.len items
+          let v = if n > 0 then @array.get items (n - 1) else @json.JdNull
+          let _ = @mutableArray.push out v
+          @result.Ok ()
+        | _ -> @result.Err ("Cannot index " ++ jqTypeName input ++ " with number")
+    else
+      let tmp = @mutableArray.new ()
+      match evalFilter ctx (@array.get args 0) input tmp with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          let n = @mutableArray.len tmp
+          let _ = if n > 0 then @mutableArray.push out (@mutableArray.get tmp (n - 1)) else ()
+          @result.Ok ()
+  else if name == "range" then
+    evalRangeCall ctx args input out
+  else if name == "limit" && nargs == 2 then
+    match evalOneArg ctx (@array.get args 0) input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok limDoc ->
+        match docToIntTrunc limDoc with
+          | @option.None -> @result.Err "limit count must be a number"
+          | @option.Some lim ->
+            if lim <= 0 then @result.Ok ()
+            else
+              let tmp = @mutableArray.new ()
+              match evalFilter ctx (@array.get args 1) input tmp with
+                | @result.Err e -> @result.Err e
+                | @result.Ok _ ->
+                  let take = if lim < @mutableArray.len tmp then lim else @mutableArray.len tmp
+                  let _ = pushMutSlice tmp 0 take out
+                  @result.Ok ()
+  else if name == "type" && nargs == 0 then
+    let _ = @mutableArray.push out (@json.JdString (jqTypeName input))
+    @result.Ok ()
+  else if name == "tonumber" && nargs == 0 then
+    match input with
+      | @json.JdInt _ ->
+        let _ = @mutableArray.push out input
+        @result.Ok ()
+      | @json.JdFloat _ ->
+        let _ = @mutableArray.push out input
+        @result.Ok ()
+      | @json.JdString s ->
+        match @num.jqParseNumberLiteral s with
+          | @result.Err e -> @result.Err e
+          | @result.Ok n ->
+            let _ = @mutableArray.push out n
+            @result.Ok ()
+      | _ -> @result.Err (jqTypeName input ++ " cannot be parsed as a number")
+  else if name == "tostring" && nargs == 0 then
+    let _ = @mutableArray.push out (@json.JdString (docToTextString input))
+    @result.Ok ()
+  else if name == "to_entries" && nargs == 0 then
+    match evalToEntries input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        @result.Ok ()
+  else if name == "from_entries" && nargs == 0 then
+    match evalFromEntries input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        @result.Ok ()
+  else if name == "with_entries" && nargs == 1 then
+    match evalToEntries input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok (@json.JdArray entries) ->
+        let mapped = @mutableArray.new ()
+        match mapItemsLoop ctx (@array.get args 0) entries 0 (@array.len entries) mapped with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            match evalFromEntries (@json.JdArray (@mutableArray.toArray mapped)) with
+              | @result.Err e -> @result.Err e
+              | @result.Ok obj ->
+                let _ = @mutableArray.push out obj
+                @result.Ok ()
+      | @result.Ok _ -> @result.Err "with_entries internal error"
+  else if name == "ascii_downcase" && nargs == 0 then
+    match input with
+      | @json.JdString s ->
+        let _ = @mutableArray.push out (@json.JdString (asciiDowncase s))
+        @result.Ok ()
+      | _ -> @result.Err (jqTypeName input ++ " cannot be downcased")
+  else if name == "ascii_upcase" && nargs == 0 then
+    match input with
+      | @json.JdString s ->
+        let _ = @mutableArray.push out (@json.JdString (asciiUpcase s))
+        @result.Ok ()
+      | _ -> @result.Err (jqTypeName input ++ " cannot be upcased")
+  else if name == "startswith" && nargs == 1 then
+    match (input, evalOneArg ctx (@array.get args 0) input) with
+      | (@json.JdString s, @result.Ok (@json.JdString p)) ->
+        let _ = @mutableArray.push out (@json.JdBool (@str.startsWith s p))
+        @result.Ok ()
+      | (_, @result.Err e) -> @result.Err e
+      | _ -> @result.Err "startswith requires strings"
+  else if name == "endswith" && nargs == 1 then
+    match (input, evalOneArg ctx (@array.get args 0) input) with
+      | (@json.JdString s, @result.Ok (@json.JdString p)) ->
+        let _ = @mutableArray.push out (@json.JdBool (@str.endsWith s p))
+        @result.Ok ()
+      | (_, @result.Err e) -> @result.Err e
+      | _ -> @result.Err "endswith requires strings"
+  else if name == "ltrimstr" && nargs == 1 then
+    match (input, evalOneArg ctx (@array.get args 0) input) with
+      | (@json.JdString s, @result.Ok (@json.JdString p)) ->
+        let outS = if @str.startsWith s p then @str.slice s (@str.len p) (@str.len s) else s
+        let _ = @mutableArray.push out (@json.JdString outS)
+        @result.Ok ()
+      | (_, @result.Err e) -> @result.Err e
+      | _ -> @result.Err "ltrimstr requires strings"
+  else if name == "rtrimstr" && nargs == 1 then
+    match (input, evalOneArg ctx (@array.get args 0) input) with
+      | (@json.JdString s, @result.Ok (@json.JdString p)) ->
+        let outS = if @str.endsWith s p then @str.slice s 0 (@str.len s - @str.len p) else s
+        let _ = @mutableArray.push out (@json.JdString outS)
+        @result.Ok ()
+      | (_, @result.Err e) -> @result.Err e
+      | _ -> @result.Err "rtrimstr requires strings"
+  else if name == "split" && nargs == 1 then
+    match (input, evalOneArg ctx (@array.get args 0) input) with
+      | (@json.JdString s, @result.Ok (@json.JdString sep)) ->
+        let _ = @mutableArray.push out (@json.JdArray (splitStrToDocs s sep))
+        @result.Ok ()
+      | (_, @result.Err e) -> @result.Err e
+      | _ -> @result.Err "split requires strings"
+  else if name == "join" && nargs == 1 then
+    match evalOneArg ctx (@array.get args 0) input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok (@json.JdString sep) ->
+        match evalJoin input sep with
+          | @result.Err e -> @result.Err e
+          | @result.Ok v ->
+            let _ = @mutableArray.push out v
+            @result.Ok ()
+      | _ -> @result.Err "join separator must be a string"
+  else if name == "test" && (nargs == 1 || nargs == 2) then
+    match input with
+      | @json.JdString s ->
+        match evalOneArg ctx (@array.get args 0) input with
+          | @result.Err e -> @result.Err e
+          | @result.Ok (@json.JdString pat) ->
+            let flagsRes = if nargs == 2 then evalOneArg ctx (@array.get args 1) input else @result.Ok (@json.JdString "")
+            match flagsRes with
+              | @result.Err e -> @result.Err e
+              | @result.Ok (@json.JdString flags) ->
+                match getCompiledRegex ctx pat flags with
+                  | @result.Err e -> @result.Err e
+                  | @result.Ok re ->
+                    let _ = @mutableArray.push out (@json.JdBool (@regex.isMatch re s))
+                    @result.Ok ()
+              | _ -> @result.Err "test flags must be a string"
+          | _ -> @result.Err "test pattern must be a string"
+      | _ -> @result.Err ("test requires a string input, got " ++ jqTypeName input)
+  else if (name == "sub" || name == "gsub") && (nargs == 2 || nargs == 3) then
+    match input with
+      | @json.JdString s ->
+        match (evalOneArg ctx (@array.get args 0) input, evalOneArg ctx (@array.get args 1) input) with
+          | (@result.Ok (@json.JdString pat), @result.Ok (@json.JdString repl)) ->
+            let flagsRes = if nargs == 3 then evalOneArg ctx (@array.get args 2) input else @result.Ok (@json.JdString "")
+            match flagsRes with
+              | @result.Err e -> @result.Err e
+              | @result.Ok (@json.JdString flags) ->
+                match getCompiledRegex ctx pat flags with
+                  | @result.Err e -> @result.Err e
+                  | @result.Ok re ->
+                    let res = if name == "gsub" then @regex.replaceAll re s repl else @regex.replace re s repl
+                    let _ = @mutableArray.push out (@json.JdString res)
+                    @result.Ok ()
+              | _ -> @result.Err (name ++ " flags must be a string")
+          | (@result.Err e, _) -> @result.Err e
+          | (_, @result.Err e) -> @result.Err e
+          | _ -> @result.Err (name ++ " requires string pattern and replacement")
+      | _ -> @result.Err (name ++ " requires string input")
+  else if name == "floor" && nargs == 0 then
+    pushResultDoc (@num.jqNumFloor input) out
+  else if name == "ceil" && nargs == 0 then
+    pushResultDoc (@num.jqNumCeil input) out
+  else if name == "round" && nargs == 0 then
+    pushResultDoc (@num.jqNumRound input) out
+  else if name == "abs" && nargs == 0 then
+    pushResultDoc (@num.jqNumAbs input) out
+  else
+    @result.Err (name ++ "/" ++ @int.toString nargs ++ " is not defined")
+
+fn pushResultDoc : @result.Result @json.JsonDoc String -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn pushResultDoc res out =
+  match res with
+    | @result.Err e -> @result.Err e
+    | @result.Ok v ->
+      let _ = @mutableArray.push out v
+      @result.Ok ()
+
+fn selectEmitLoop : @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn selectEmitLoop input conds i n out =
+  if i >= n then ()
+  else
+    let _ = if jqIsTruthy (@mutableArray.get conds i) then @mutableArray.push out input else ()
+    selectEmitLoop input conds (i + 1) n out
+
+fn mapItemsLoop : EvalCtx -> @ast.Filter -> Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn mapItemsLoop ctx f items i n out =
+  if i >= n then @result.Ok ()
+  else
+    match evalFilter ctx f (@array.get items i) out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> mapItemsLoop ctx f items (i + 1) n out
+
+fn mapObjValuesLoop : EvalCtx -> @ast.Filter -> Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray (String, @json.JsonDoc) -> @result.Result Unit String
+fn mapObjValuesLoop ctx f fields i n out =
+  if i >= n then @result.Ok ()
+  else
+    let (k, v) = @array.get fields i
+    let tmp = @mutableArray.new ()
+    match evalFilter ctx f v tmp with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let _ =
+          if @mutableArray.len tmp > 0 then
+            @mutableArray.push out (k, @mutableArray.get tmp 0)
+          else ()
+        mapObjValuesLoop ctx f fields (i + 1) n out
+
+fn pushStrDocs : Array String -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushStrDocs arr i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdString (@array.get arr i))
+    pushStrDocs arr (i + 1) n out
+
+fn pushObjKeyDocs : Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushObjKeyDocs fields i n out =
+  if i >= n then ()
+  else
+    let (k, _) = @array.get fields i
+    let _ = @mutableArray.push out (@json.JdString k)
+    pushObjKeyDocs fields (i + 1) n out
+
+fn pushIntRangeDocs : Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushIntRangeDocs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdInt i)
+    pushIntRangeDocs (i + 1) n out
+
+fn pushMutSlice : MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushMutSlice src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    pushMutSlice src (i + 1) n dst
+
+fn hasLoop : @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn hasLoop input ks i n out =
+  if i >= n then @result.Ok ()
+  else
+    match evalHas input (@mutableArray.get ks i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        hasLoop input ks (i + 1) n out
+
+fn inLoop : @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn inLoop input cs i n out =
+  if i >= n then @result.Ok ()
+  else
+    match evalHas (@mutableArray.get cs i) input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        inLoop input cs (i + 1) n out
+
+fn containsLoop : @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn containsLoop input bs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdBool (jqContains input (@mutableArray.get bs i)))
+    containsLoop input bs (i + 1) n out
+
+fn addFoldLoop : Array @json.JsonDoc -> Int -> Int -> @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn addFoldLoop items i n acc =
+  if i >= n then @result.Ok acc
+  else
+    match evalAddDocs acc (@array.get items i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok next -> addFoldLoop items (i + 1) n next
+
+fn anyAllItemsLoop : EvalCtx -> @ast.Filter -> Array @json.JsonDoc -> Int -> Int -> Bool -> @result.Result Bool String
+fn anyAllItemsLoop ctx cond items i n isAny =
+  if i >= n then @result.Ok (not isAny)
+  else
+    let tmp = @mutableArray.new ()
+    match evalFilter ctx cond (@array.get items i) tmp with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let ok = anyAllBuf tmp 0 (@mutableArray.len tmp) isAny
+        if isAny && ok then @result.Ok true
+        else if (not isAny) && (not ok) then @result.Ok false
+        else anyAllItemsLoop ctx cond items (i + 1) n isAny
+
+fn anyAllBuf : MutableArray @json.JsonDoc -> Int -> Int -> Bool -> Bool
+fn anyAllBuf items i n isAny =
+  if i >= n then not isAny
+  else
+    let t = jqIsTruthy (@mutableArray.get items i)
+    if isAny && t then true
+    else if (not isAny) && (not t) then false
+    else anyAllBuf items (i + 1) n isAny
+
+fn evalAnyAll : EvalCtx -> Array @ast.Filter -> @json.JsonDoc -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalAnyAll ctx args input isAny out =
+  let nargs = @array.len args
+  if nargs == 0 then
+    match input with
+      | @json.JdArray items ->
+        let res = anyAllDocArr items 0 (@array.len items) isAny
+        let _ = @mutableArray.push out (@json.JdBool res)
+        @result.Ok ()
+      | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+  else if nargs == 1 then
+    match input with
+      | @json.JdArray items ->
+        match anyAllItemsLoop ctx (@array.get args 0) items 0 (@array.len items) isAny with
+          | @result.Err e -> @result.Err e
+          | @result.Ok b ->
+            let _ = @mutableArray.push out (@json.JdBool b)
+            @result.Ok ()
+      | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+  else if nargs == 2 then
+    let genOut = @mutableArray.new ()
+    match evalFilter ctx (@array.get args 0) input genOut with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        match anyAllItemsLoop ctx (@array.get args 1) (@mutableArray.toArray genOut) 0 (@mutableArray.len genOut) isAny with
+          | @result.Err e -> @result.Err e
+          | @result.Ok b ->
+            let _ = @mutableArray.push out (@json.JdBool b)
+            @result.Ok ()
+  else
+    @result.Err "any/all expects 0, 1, or 2 arguments"
+
+fn anyAllDocArr : Array @json.JsonDoc -> Int -> Int -> Bool -> Bool
+fn anyAllDocArr items i n isAny =
+  if i >= n then not isAny
+  else
+    let t = jqIsTruthy (@array.get items i)
+    if isAny && t then true
+    else if (not isAny) && (not t) then false
+    else anyAllDocArr items (i + 1) n isAny
+
+fn wrapIdentityPairs : Array @json.JsonDoc -> Int -> Int -> MutableArray (@json.JsonDoc, @json.JsonDoc) -> Array (@json.JsonDoc, @json.JsonDoc)
+fn wrapIdentityPairs items i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let x = @array.get items i
+    let _ = @mutableArray.push out (x, x)
+    wrapIdentityPairs items (i + 1) n out
+
+fn reverseCopy : Array @json.JsonDoc -> Int -> MutableArray @json.JsonDoc -> Unit
+fn reverseCopy items i out =
+  if i < 0 then ()
+  else
+    let _ = @mutableArray.push out (@array.get items i)
+    reverseCopy items (i - 1) out
+
+fn evalMinMax : @json.JsonDoc -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalMinMax input isMax out =
+  match input with
+    | @json.JdArray items ->
+      let n = @array.len items
+      if n == 0 then
+        let _ = @mutableArray.push out @json.JdNull
+        @result.Ok ()
+      else
+        let best = minMaxLoop items 1 n (@array.get items 0) isMax
+        let _ = @mutableArray.push out best
+        @result.Ok ()
+    | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+
+fn minMaxLoop : Array @json.JsonDoc -> Int -> Int -> @json.JsonDoc -> Bool -> @json.JsonDoc
+fn minMaxLoop items i n best isMax =
+  if i >= n then best
+  else
+    let cur = @array.get items i
+    let c = jqCompare cur best
+    let next = if (isMax && c > 0) || ((not isMax) && c < 0) then cur else best
+    minMaxLoop items (i + 1) n next isMax
+
+fn evalMinMaxBy : EvalCtx -> @ast.Filter -> @json.JsonDoc -> Bool -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalMinMaxBy ctx keyF input isMax out =
+  match input with
+    | @json.JdArray items ->
+      let n = @array.len items
+      if n == 0 then
+        let _ = @mutableArray.push out @json.JdNull
+        @result.Ok ()
+      else
+        match evalSortKeyPairs ctx items keyF 0 n (@mutableArray.withCapacity n) with
+          | @result.Err e -> @result.Err e
+          | @result.Ok pairs ->
+            let (_, bestVal) = minMaxPairLoop pairs 1 n (@array.get pairs 0) isMax
+            let _ = @mutableArray.push out bestVal
+            @result.Ok ()
+    | _ -> @result.Err ("Cannot iterate over " ++ jqTypeName input)
+
+fn minMaxPairLoop : Array (@json.JsonDoc, @json.JsonDoc) -> Int -> Int -> (@json.JsonDoc, @json.JsonDoc) -> Bool -> (@json.JsonDoc, @json.JsonDoc)
+fn minMaxPairLoop pairs i n best isMax =
+  if i >= n then best
+  else
+    let cur = @array.get pairs i
+    let (ck, _) = cur
+    let (bk, _) = best
+    let c = jqCompare ck bk
+    let next = if (isMax && c > 0) || ((not isMax) && c < 0) then cur else best
+    minMaxPairLoop pairs (i + 1) n next isMax
+
+fn evalRangeCall : EvalCtx -> Array @ast.Filter -> @json.JsonDoc -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalRangeCall ctx args input out =
+  let nargs = @array.len args
+  if nargs == 1 then
+    match evalOneArg ctx (@array.get args 0) input with
+      | @result.Err e -> @result.Err e
+      | @result.Ok (@json.JdInt stop) ->
+        let _ = evalRangeLoop 0 stop 1 out
+        @result.Ok ()
+      | @result.Ok stopDoc ->
+        match @num.jqToF64 stopDoc with
+          | @option.Some stopF ->
+            let _ = evalRangeLoopF64 0 stopF (@binary.f64One ()) out
+            @result.Ok ()
+          | @option.None -> @result.Err "range requires numbers"
+  else if nargs == 2 then
+    match (evalOneArg ctx (@array.get args 0) input, evalOneArg ctx (@array.get args 1) input) with
+      | (@result.Ok (@json.JdInt a), @result.Ok (@json.JdInt b)) ->
+        let _ = evalRangeLoop a b 1 out
+        @result.Ok ()
+      | (@result.Ok da, @result.Ok db) ->
+        match (@num.jqToF64 da, @num.jqToF64 db) with
+          | (@option.Some fa, @option.Some fb) ->
+            let _ = evalRangeLoopF64 fa fb (@binary.f64One ()) out
+            @result.Ok ()
+          | _ -> @result.Err "range requires numbers"
+      | (@result.Err e, _) -> @result.Err e
+      | (_, @result.Err e) -> @result.Err e
+  else if nargs == 3 then
+    match (evalOneArg ctx (@array.get args 0) input, evalOneArg ctx (@array.get args 1) input, evalOneArg ctx (@array.get args 2) input) with
+      | (@result.Ok (@json.JdInt a), @result.Ok (@json.JdInt b), @result.Ok (@json.JdInt step)) ->
+        let _ = evalRangeLoop a b step out
+        @result.Ok ()
+      | (@result.Ok da, @result.Ok db, @result.Ok ds) ->
+        match (@num.jqToF64 da, @num.jqToF64 db, @num.jqToF64 ds) with
+          | (@option.Some fa, @option.Some fb, @option.Some fs) ->
+            let _ = evalRangeLoopF64 fa fb fs out
+            @result.Ok ()
+          | _ -> @result.Err "range requires numbers"
+      | (@result.Err e, _, _) -> @result.Err e
+      | (_, @result.Err e, _) -> @result.Err e
+      | (_, _, @result.Err e) -> @result.Err e
+  else
+    @result.Err "range expects 1, 2, or 3 arguments"
+
+-- ---- Core Generator-Stream Evaluator ----
+
+fn evalPipeLoop : EvalCtx -> @ast.Filter -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalPipeLoop ctx rhs mids i n out =
+  if i >= n then @result.Ok ()
+  else
+    match evalFilter ctx rhs (@mutableArray.get mids i) out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalPipeLoop ctx rhs mids (i + 1) n out
+
+fn evalAsLoop : EvalCtx -> String -> @ast.Filter -> @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalAsLoop ctx varName body input vals i n out =
+  if i >= n then @result.Ok ()
+  else
+    let nextCtx = withVar ctx varName (@mutableArray.get vals i)
+    match evalFilter nextCtx body input out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalAsLoop ctx varName body input vals (i + 1) n out
+
+fn evalReduceLoop : EvalCtx -> String -> @ast.Filter -> MutableArray @json.JsonDoc -> Int -> Int -> @json.JsonDoc -> @result.Result @json.JsonDoc String
+fn evalReduceLoop ctx varName upd vals i n acc =
+  if i >= n then @result.Ok acc
+  else
+    let nextCtx = withVar ctx varName (@mutableArray.get vals i)
+    let tmp = @mutableArray.new ()
+    match evalFilter nextCtx upd acc tmp with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let nextAcc = if @mutableArray.len tmp > 0 then @mutableArray.get tmp (@mutableArray.len tmp - 1) else @json.JdNull
+        evalReduceLoop ctx varName upd vals (i + 1) n nextAcc
+
+fn evalIfBranches : EvalCtx -> Array (@ast.Filter, @ast.Filter) -> @ast.Filter -> @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalIfBranches ctx branches elseBr input i n out =
+  if i >= n then
+    evalFilter ctx elseBr input out
+  else
+    let (cond, thenBr) = @array.get branches i
+    let cVals = @mutableArray.new ()
+    match evalFilter ctx cond input cVals with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        evalIfCondVals ctx branches elseBr input i n thenBr cVals 0 (@mutableArray.len cVals) out
+
+fn evalIfCondVals : EvalCtx -> Array (@ast.Filter, @ast.Filter) -> @ast.Filter -> @json.JsonDoc -> Int -> Int -> @ast.Filter -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalIfCondVals ctx branches elseBr input i n thenBr cVals j m out =
+  if j >= m then @result.Ok ()
+  else
+    let res =
+      if jqIsTruthy (@mutableArray.get cVals j) then
+        evalFilter ctx thenBr input out
+      else
+        evalIfBranches ctx branches elseBr input (i + 1) n out
+    match res with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalIfCondVals ctx branches elseBr input i n thenBr cVals (j + 1) m out
+
+fn evalBinCross : MutableArray @json.JsonDoc -> MutableArray @json.JsonDoc -> @ast.BinOp -> Int -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalBinCross ls rs op i nl nr out =
+  if i >= nl then @result.Ok ()
+  else
+    match evalBinInner (@mutableArray.get ls i) rs op 0 nr out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalBinCross ls rs op (i + 1) nl nr out
+
+fn evalBinInner : @json.JsonDoc -> MutableArray @json.JsonDoc -> @ast.BinOp -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalBinInner l rs op j nr out =
+  if j >= nr then @result.Ok ()
+  else
+    match evalBinOp op l (@mutableArray.get rs j) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        evalBinInner l rs op (j + 1) nr out
+
+fn evalObjBuild : EvalCtx -> Array @ast.ObjField -> @json.JsonDoc -> Int -> Int -> Array (String, @json.JsonDoc) -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalObjBuild ctx entries input i n acc out =
+  if i >= n then
+    let _ = @mutableArray.push out (@json.JdObject acc)
+    @result.Ok ()
+  else
+    let entry = @array.get entries i
+    let keys = @mutableArray.new ()
+    let keyRes =
+      match entry.key with
+        | @ast.KeyLit s ->
+          let _ = @mutableArray.push keys (@json.JdString s)
+          @result.Ok ()
+        | @ast.KeyExpr kf -> evalFilter ctx kf input keys
+    match keyRes with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ ->
+        let vals = @mutableArray.new ()
+        match evalFilter ctx entry.val input vals with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            evalObjKeysLoop ctx entries input i n acc keys vals 0 (@mutableArray.len keys) out
+
+fn evalObjKeysLoop : EvalCtx -> Array @ast.ObjField -> @json.JsonDoc -> Int -> Int -> Array (String, @json.JsonDoc) -> MutableArray @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalObjKeysLoop ctx entries input i n acc keys vals ki nk out =
+  if ki >= nk then @result.Ok ()
+  else
+    match @mutableArray.get keys ki with
+      | @json.JdString k ->
+        match evalObjValsLoop ctx entries input i n acc k vals 0 (@mutableArray.len vals) out with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ -> evalObjKeysLoop ctx entries input i n acc keys vals (ki + 1) nk out
+      | other -> @result.Err ("Cannot use " ++ jqTypeName other ++ " as object key")
+
+fn evalObjValsLoop : EvalCtx -> Array @ast.ObjField -> @json.JsonDoc -> Int -> Int -> Array (String, @json.JsonDoc) -> String -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalObjValsLoop ctx entries input i n acc key vals vi nv out =
+  if vi >= nv then @result.Ok ()
+  else
+    let nextAcc = objSetField acc key (@mutableArray.get vals vi)
+    match evalObjBuild ctx entries input (i + 1) n nextAcc out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalObjValsLoop ctx entries input i n acc key vals (vi + 1) nv out
+
+fn evalInterp : EvalCtx -> Array @ast.InterpPart -> @json.JsonDoc -> Int -> Int -> String -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalInterp ctx parts input i n prefix out =
+  if i >= n then
+    let _ = @mutableArray.push out (@json.JdString prefix)
+    @result.Ok ()
+  else
+    match @array.get parts i with
+      | @ast.ILit s -> evalInterp ctx parts input (i + 1) n (prefix ++ s) out
+      | @ast.IExpr f ->
+        let vals = @mutableArray.new ()
+        match evalFilter ctx f input vals with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            evalInterpValsLoop ctx parts input i n prefix vals 0 (@mutableArray.len vals) out
+
+fn evalInterpValsLoop : EvalCtx -> Array @ast.InterpPart -> @json.JsonDoc -> Int -> Int -> String -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalInterpValsLoop ctx parts input i n prefix vals j m out =
+  if j >= m then @result.Ok ()
+  else
+    let piece = docToTextString (@mutableArray.get vals j)
+    match evalInterp ctx parts input (i + 1) n (prefix ++ piece) out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalInterpValsLoop ctx parts input i n prefix vals (j + 1) m out
+
+fn evalAltLoop : MutableArray @json.JsonDoc -> Int -> Int -> Bool -> MutableArray @json.JsonDoc -> Bool
+fn evalAltLoop vals i n emittedTruthy out =
+  if i >= n then emittedTruthy
+  else
+    let v = @mutableArray.get vals i
+    let next =
+      if jqIsTruthy v then
+        let _ = @mutableArray.push out v
+        true
+      else
+        emittedTruthy
+    evalAltLoop vals (i + 1) n next out
+
+fn evalBoolAndLoop : EvalCtx -> @ast.Filter -> @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalBoolAndLoop ctx rhs input lVals i n out =
+  if i >= n then @result.Ok ()
+  else
+    let res =
+      if not (jqIsTruthy (@mutableArray.get lVals i)) then
+        let _ = @mutableArray.push out (@json.JdBool false)
+        @result.Ok ()
+      else
+        let rVals = @mutableArray.new ()
+        match evalFilter ctx rhs input rVals with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            let _ = pushBoolTruth rVals 0 (@mutableArray.len rVals) out
+            @result.Ok ()
+    match res with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalBoolAndLoop ctx rhs input lVals (i + 1) n out
+
+fn evalBoolOrLoop : EvalCtx -> @ast.Filter -> @json.JsonDoc -> MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalBoolOrLoop ctx rhs input lVals i n out =
+  if i >= n then @result.Ok ()
+  else
+    let res =
+      if jqIsTruthy (@mutableArray.get lVals i) then
+        let _ = @mutableArray.push out (@json.JdBool true)
+        @result.Ok ()
+      else
+        let rVals = @mutableArray.new ()
+        match evalFilter ctx rhs input rVals with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            let _ = pushBoolTruth rVals 0 (@mutableArray.len rVals) out
+            @result.Ok ()
+    match res with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalBoolOrLoop ctx rhs input lVals (i + 1) n out
+
+fn pushBoolTruth : MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushBoolTruth vals i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdBool (jqIsTruthy (@mutableArray.get vals i)))
+    pushBoolTruth vals (i + 1) n out
+
+pub fn evalFilter : EvalCtx -> @ast.Filter -> @json.JsonDoc -> MutableArray @json.JsonDoc -> @result.Result Unit String
+pub fn evalFilter ctx flt input out =
+  match flt with
+    | @ast.FIdentity ->
+      let _ = @mutableArray.push out input
+      @result.Ok ()
+    | @ast.FRecurse ->
+      let _ = pushRecurse input out
+      @result.Ok ()
+    | @ast.FLitNull ->
+      let _ = @mutableArray.push out @json.JdNull
+      @result.Ok ()
+    | @ast.FLitBool b ->
+      let _ = @mutableArray.push out (@json.JdBool b)
+      @result.Ok ()
+    | @ast.FLitInt n ->
+      let _ = @mutableArray.push out (@json.JdInt n)
+      @result.Ok ()
+    | @ast.FLitFloat raw ->
+      let _ = @mutableArray.push out (@json.JdFloat raw)
+      @result.Ok ()
+    | @ast.FLitStr s ->
+      let _ = @mutableArray.push out (@json.JdString s)
+      @result.Ok ()
+    | @ast.FStrInterp parts ->
+      evalInterp ctx parts input 0 (@array.len parts) "" out
+    | @ast.FVar name ->
+      match @map.getOpt ctx.vars name with
+        | @option.Some v ->
+          let _ = @mutableArray.push out v
+          @result.Ok ()
+        | @option.None -> @result.Err ("$" ++ name ++ " is not defined")
+    | @ast.FField name opt ->
+      evalFieldAccess input name opt out
+    | @ast.FIndex idxExpr opt ->
+      let idxs = @mutableArray.new ()
+      match evalFilter ctx idxExpr input idxs with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> evalIndexLoop input idxs opt 0 (@mutableArray.len idxs) out
+    | @ast.FSlice startOpt endOpt opt ->
+      let sDoc =
+        match startOpt with
+          | @option.None -> @result.Ok @option.None
+          | @option.Some f ->
+            match evalOneArg ctx f input with
+              | @result.Err e -> @result.Err e
+              | @result.Ok d -> @result.Ok (@option.Some d)
+      match sDoc with
+        | @result.Err e -> @result.Err e
+        | @result.Ok sd ->
+          let eDoc =
+            match endOpt with
+              | @option.None -> @result.Ok @option.None
+              | @option.Some f ->
+                match evalOneArg ctx f input with
+                  | @result.Err e -> @result.Err e
+                  | @result.Ok d -> @result.Ok (@option.Some d)
+          match eDoc with
+            | @result.Err e -> @result.Err e
+            | @result.Ok ed -> evalSliceValue input sd ed opt out
+    | @ast.FIter opt ->
+      evalIter input opt out
+    | @ast.FPipe lhs rhs ->
+      let mids = @mutableArray.new ()
+      match evalFilter ctx lhs input mids with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> evalPipeLoop ctx rhs mids 0 (@mutableArray.len mids) out
+    | @ast.FComma lhs rhs ->
+      match evalFilter ctx lhs input out with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> evalFilter ctx rhs input out
+    | @ast.FEmptyArray ->
+      let _ = @mutableArray.push out (@json.JdArray (@array.empty ()))
+      @result.Ok ()
+    | @ast.FArray inner ->
+      let items = @mutableArray.new ()
+      match evalFilter ctx inner input items with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          let _ = @mutableArray.push out (@json.JdArray (@mutableArray.toArray items))
+          @result.Ok ()
+    | @ast.FObject entries ->
+      evalObjBuild ctx entries input 0 (@array.len entries) (@array.empty ()) out
+    | @ast.FAs src varName body ->
+      let vals = @mutableArray.new ()
+      match evalFilter ctx src input vals with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> evalAsLoop ctx varName body input vals 0 (@mutableArray.len vals) out
+    | @ast.FReduce src varName initExpr updExpr ->
+      let initRes = evalOneArg ctx initExpr input
+      match initRes with
+        | @result.Err e -> @result.Err e
+        | @result.Ok initVal ->
+          let vals = @mutableArray.new ()
+          match evalFilter ctx src input vals with
+            | @result.Err e -> @result.Err e
+            | @result.Ok _ ->
+              match evalReduceLoop ctx varName updExpr vals 0 (@mutableArray.len vals) initVal with
+                | @result.Err e -> @result.Err e
+                | @result.Ok finalVal ->
+                  let _ = @mutableArray.push out finalVal
+                  @result.Ok ()
+    | @ast.FIf branches elseBr ->
+      evalIfBranches ctx branches elseBr input 0 (@array.len branches) out
+    | @ast.FTry body handlerOpt ->
+      let tmp = @mutableArray.new ()
+      match evalFilter ctx body input tmp with
+        | @result.Ok _ ->
+          let _ = pushMutSlice tmp 0 (@mutableArray.len tmp) out
+          @result.Ok ()
+        | @result.Err errMsg ->
+          let _ = pushMutSlice tmp 0 (@mutableArray.len tmp) out
+          match handlerOpt with
+            | @option.None -> @result.Ok ()
+            | @option.Some h -> evalFilter ctx h (@json.JdString errMsg) out
+    | @ast.FAlt lhs rhs ->
+      let tmp = @mutableArray.new ()
+      match evalFilter ctx lhs input tmp with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          if evalAltLoop tmp 0 (@mutableArray.len tmp) false out then
+            @result.Ok ()
+          else
+            evalFilter ctx rhs input out
+    | @ast.FNot inner ->
+      let tmp = @mutableArray.new ()
+      match evalFilter ctx inner input tmp with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          let _ = negateAllLoop tmp 0 (@mutableArray.len tmp) out
+          @result.Ok ()
+    | @ast.FNeg inner ->
+      let tmp = @mutableArray.new ()
+      match evalFilter ctx inner input tmp with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> negNumLoop tmp 0 (@mutableArray.len tmp) out
+    | @ast.FAnd lhs rhs ->
+      let ls = @mutableArray.new ()
+      match evalFilter ctx lhs input ls with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> evalBoolAndLoop ctx rhs input ls 0 (@mutableArray.len ls) out
+    | @ast.FOr lhs rhs ->
+      let ls = @mutableArray.new ()
+      match evalFilter ctx lhs input ls with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ -> evalBoolOrLoop ctx rhs input ls 0 (@mutableArray.len ls) out
+    | @ast.FBin op lhs rhs ->
+      let ls = @mutableArray.new ()
+      let rs = @mutableArray.new ()
+      match evalFilter ctx rhs input rs with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          match evalFilter ctx lhs input ls with
+            | @result.Err e -> @result.Err e
+            | @result.Ok _ -> evalBinCross ls rs op 0 (@mutableArray.len ls) (@mutableArray.len rs) out
+    | @ast.FFormat fmt ->
+      match evalFormat fmt input with
+        | @result.Err e -> @result.Err e
+        | @result.Ok s ->
+          let _ = @mutableArray.push out (@json.JdString s)
+          @result.Ok ()
+    | @ast.FCall name args ->
+      evalCall ctx name args input out
+
+fn evalIndexLoop : @json.JsonDoc -> MutableArray @json.JsonDoc -> Bool -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn evalIndexLoop input idxs opt i n out =
+  if i >= n then @result.Ok ()
+  else
+    match evalIndexValue input (@mutableArray.get idxs i) opt out with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> evalIndexLoop input idxs opt (i + 1) n out
+
+fn negateAllLoop : MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn negateAllLoop tmp i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@json.JdBool (not (jqIsTruthy (@mutableArray.get tmp i))))
+    negateAllLoop tmp (i + 1) n out
+
+fn negNumLoop : MutableArray @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String
+fn negNumLoop tmp i n out =
+  if i >= n then @result.Ok ()
+  else
+    match @num.jqNumNeg (@mutableArray.get tmp i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok v ->
+        let _ = @mutableArray.push out v
+        negNumLoop tmp (i + 1) n out
+
+-- ---- Output Formatting ----
+
+pub fn sortKeysDeep : @json.JsonDoc -> @json.JsonDoc
+pub fn sortKeysDeep doc =
+  match doc with
+    | @json.JdArray items ->
+      let n = @array.len items
+      let out = @mutableArray.withCapacity n
+      let _ = sortArrDeepLoop items 0 n out
+      @json.JdArray (@mutableArray.toArray out)
+    | @json.JdObject fields ->
+      let sorted = sortObjFields fields
+      let n = @array.len sorted
+      let out = @mutableArray.withCapacity n
+      let _ = sortObjDeepLoop sorted 0 n out
+      @json.JdObject (@mutableArray.toArray out)
+    | _ -> doc
+
+fn sortArrDeepLoop : Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn sortArrDeepLoop items i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (sortKeysDeep (@array.get items i))
+    sortArrDeepLoop items (i + 1) n out
+
+fn sortObjDeepLoop : Array (String, @json.JsonDoc) -> Int -> Int -> MutableArray (String, @json.JsonDoc) -> Unit
+fn sortObjDeepLoop fields i n out =
+  if i >= n then ()
+  else
+    let (k, v) = @array.get fields i
+    let _ = @mutableArray.push out (k, sortKeysDeep v)
+    sortObjDeepLoop fields (i + 1) n out
+
+fn pushTabIndent : MutableBuffer -> Int -> Unit
+fn pushTabIndent buf depth =
+  if depth <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf 9
+    pushTabIndent buf (depth - 1)
+
+fn hexLower : Int -> Int
+fn hexLower v = if v < 10 then 48 + v else 97 + (v - 10)
+
+fn pushJsonEscaped : MutableBuffer -> String -> Int -> Int -> Unit
+fn pushJsonEscaped buf s i n =
+  if i >= n then ()
+  else
+    let b = @str.byteAt s i
+    let _ =
+      if b == 34 then @mutableBuffer.pushStr buf "\\\""
+      else if b == 92 then @mutableBuffer.pushStr buf "\\\\"
+      else if b == 8 then @mutableBuffer.pushStr buf "\\b"
+      else if b == 12 then @mutableBuffer.pushStr buf "\\f"
+      else if b == 10 then @mutableBuffer.pushStr buf "\\n"
+      else if b == 13 then @mutableBuffer.pushStr buf "\\r"
+      else if b == 9 then @mutableBuffer.pushStr buf "\\t"
+      else if b < 32 then
+        let _ = @mutableBuffer.pushStr buf "\\u00"
+        let _ = @mutableBuffer.pushByte buf (hexLower (b / 16))
+        @mutableBuffer.pushByte buf (hexLower (b % 16))
+      else
+        @mutableBuffer.pushByte buf b
+    pushJsonEscaped buf s (i + 1) n
+
+fn stringifyCompactInto : MutableBuffer -> @json.JsonDoc -> Unit
+fn stringifyCompactInto buf doc =
+  match doc with
+    | @json.JdNull -> @mutableBuffer.pushStr buf "null"
+    | @json.JdBool b -> @mutableBuffer.pushStr buf (if b then "true" else "false")
+    | @json.JdInt n -> @mutableBuffer.pushStr buf (@int.toString n)
+    | @json.JdFloat raw -> @mutableBuffer.pushStr buf raw
+    | @json.JdString s ->
+      let _ = @mutableBuffer.pushByte buf 34
+      let _ = pushJsonEscaped buf s 0 (@str.len s)
+      @mutableBuffer.pushByte buf 34
+    | @json.JdArray items ->
+      let n = @array.len items
+      if n == 0 then @mutableBuffer.pushStr buf "[]"
+      else
+        let _ = @mutableBuffer.pushByte buf 91
+        let _ = compactArrLoop buf items 0 n
+        @mutableBuffer.pushByte buf 93
+    | @json.JdObject fields ->
+      let n = @array.len fields
+      if n == 0 then @mutableBuffer.pushStr buf "{}"
+      else
+        let _ = @mutableBuffer.pushByte buf 123
+        let _ = compactObjLoop buf fields 0 n
+        @mutableBuffer.pushByte buf 125
+
+fn compactArrLoop : MutableBuffer -> Array @json.JsonDoc -> Int -> Int -> Unit
+fn compactArrLoop buf items i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = stringifyCompactInto buf (@array.get items i)
+    compactArrLoop buf items (i + 1) n
+
+fn compactObjLoop : MutableBuffer -> Array (String, @json.JsonDoc) -> Int -> Int -> Unit
+fn compactObjLoop buf fields i n =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let (k, v) = @array.get fields i
+    let _ = @mutableBuffer.pushByte buf 34
+    let _ = pushJsonEscaped buf k 0 (@str.len k)
+    let _ = @mutableBuffer.pushStr buf "\":"
+    let _ = stringifyCompactInto buf v
+    compactObjLoop buf fields (i + 1) n
+
+fn pushSpaceIndent : MutableBuffer -> Int -> Unit
+fn pushSpaceIndent buf depth =
+  if depth <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushStr buf "  "
+    pushSpaceIndent buf (depth - 1)
+
+fn stringifyPrettyInto : MutableBuffer -> @json.JsonDoc -> Int -> Bool -> Unit
+fn stringifyPrettyInto buf doc depth useTab =
+  match doc with
+    | @json.JdNull -> @mutableBuffer.pushStr buf "null"
+    | @json.JdBool b -> @mutableBuffer.pushStr buf (if b then "true" else "false")
+    | @json.JdInt n -> @mutableBuffer.pushStr buf (@int.toString n)
+    | @json.JdFloat raw -> @mutableBuffer.pushStr buf raw
+    | @json.JdString s ->
+      let _ = @mutableBuffer.pushByte buf 34
+      let _ = pushJsonEscaped buf s 0 (@str.len s)
+      @mutableBuffer.pushByte buf 34
+    | @json.JdArray items ->
+      let n = @array.len items
+      if n == 0 then @mutableBuffer.pushStr buf "[]"
+      else
+        let _ = @mutableBuffer.pushStr buf "[\n"
+        let _ = prettyArrLoop buf items 0 n depth useTab
+        let _ = @mutableBuffer.pushByte buf 10
+        let _ = if useTab then pushTabIndent buf depth else pushSpaceIndent buf depth
+        @mutableBuffer.pushByte buf 93
+    | @json.JdObject fields ->
+      let n = @array.len fields
+      if n == 0 then @mutableBuffer.pushStr buf "{}"
+      else
+        let _ = @mutableBuffer.pushStr buf "{\n"
+        let _ = prettyObjLoop buf fields 0 n depth useTab
+        let _ = @mutableBuffer.pushByte buf 10
+        let _ = if useTab then pushTabIndent buf depth else pushSpaceIndent buf depth
+        @mutableBuffer.pushByte buf 125
+
+fn prettyArrLoop : MutableBuffer -> Array @json.JsonDoc -> Int -> Int -> Int -> Bool -> Unit
+fn prettyArrLoop buf items i n depth useTab =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ",\n" else ()
+    let _ = if useTab then pushTabIndent buf (depth + 1) else pushSpaceIndent buf (depth + 1)
+    let _ = stringifyPrettyInto buf (@array.get items i) (depth + 1) useTab
+    prettyArrLoop buf items (i + 1) n depth useTab
+
+fn prettyObjLoop : MutableBuffer -> Array (String, @json.JsonDoc) -> Int -> Int -> Int -> Bool -> Unit
+fn prettyObjLoop buf fields i n depth useTab =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ",\n" else ()
+    let _ = if useTab then pushTabIndent buf (depth + 1) else pushSpaceIndent buf (depth + 1)
+    let (k, v) = @array.get fields i
+    let _ = @mutableBuffer.pushByte buf 34
+    let _ = pushJsonEscaped buf k 0 (@str.len k)
+    let _ = @mutableBuffer.pushStr buf "\": "
+    let _ = stringifyPrettyInto buf v (depth + 1) useTab
+    prettyObjLoop buf fields (i + 1) n depth useTab
+
+pub fn formatDocInto : MutableBuffer -> @json.JsonDoc -> Bool -> Bool -> Bool -> Bool -> Unit
+pub fn formatDocInto buf doc compact raw sortKeys useTab =
+  if raw then
+    match doc with
+      | @json.JdString s -> @mutableBuffer.pushStr buf s
+      | _ -> formatDocInto buf doc compact false sortKeys useTab
+  else
+    let target = if sortKeys then sortKeysDeep doc else doc
+    if compact then stringifyCompactInto buf target
+    else stringifyPrettyInto buf target 0 useTab
+
+pub fn formatDoc : @json.JsonDoc -> Bool -> Bool -> Bool -> Bool -> String
+pub fn formatDoc doc compact raw sortKeys useTab =
+  let buf = @mutableBuffer.new ()
+  let _ = formatDocInto buf doc compact raw sortKeys useTab
+  @mutableBuffer.toString buf

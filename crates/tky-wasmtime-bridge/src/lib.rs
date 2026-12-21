@@ -683,4 +683,58 @@ mod tests {
         unsafe { tky_wasmtime_free_string(std::ptr::null_mut()) };
         Ok(())
     }
+
+    #[test]
+    fn core_runner_supports_phase3_host_builtins_and_readable_assert_fail()
+    -> Result<(), BridgeError> {
+        let _ = tky_wasmtime_cache_clear();
+        let wat = r#"
+          (module
+            (import "tky_host" "proc_set_exit_code" (func $set_exit (param i64)))
+            (import "tky_host" "assert_fail" (func $assert_fail (param i32 i32 i64 i32 i64)))
+            (memory (export "memory") 1)
+            (func (export "tky_live_allocations") (result i64) (i64.const 0))
+            (func (export "tky_wasm_fiber_ctx_new") (result i32) (i32.const 64))
+            (func (export "tky_wasm_fiber_ctx_free") (param i32))
+            (func (export "tky_wasm_env_new") (result i32) (i32.const 128))
+            (func (export "tky_wasm_env_free") (param i32))
+            (func (export "tky_wasm_alloc_raw") (param i32 i32) (result i32) (i32.const 256))
+            (func (export "tky_wasm_free_raw") (param i32))
+            (func (export "tky_wasm_release") (param i32 i64))
+            (func (export "tky_entry_main") (param i32 i32 i32) (result i32)
+              (call $set_exit (i64.const 7))
+              (i32.const 0))
+            (func (export "tky_entry_assert") (param i32 i32 i32) (result i32)
+              (call $assert_fail (i32.const 0) (i32.const 1) (i64.const 10) (i32.const 1) (i64.const 20))
+              (i32.const 0))
+          )
+        "#;
+        let path = temp_wasm_file("phase3_builtins", wat.as_bytes())?;
+        let resp = run_core_module(
+            path.to_str().unwrap_or(""),
+            "tky_entry_main",
+            Vec::new(),
+            10_000,
+            true,
+        )?;
+        assert!(resp.ok);
+        assert_eq!(resp.exit_code, 7);
+        assert_eq!(resp.live_allocations, 0);
+
+        let err = run_core_module(
+            path.to_str().unwrap_or(""),
+            "tky_entry_assert",
+            Vec::new(),
+            10_000,
+            true,
+        )
+        .expect_err("assert_fail should trap");
+        assert!(
+            err.message.contains("expected 10 != actual 20"),
+            "unexpected assert_fail message: {}",
+            err.message
+        );
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
 }

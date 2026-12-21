@@ -1336,4 +1336,104 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn boxed_self_tail_call_loops_60k_with_heap_string_zero_leaks_and_exit_code() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("tky_cranelift_btco_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+
+        let rt_a = build_runtime_staticlib(&tmp_dir);
+        let obj_path = tmp_dir.join("btco.o");
+        let bin_path = tmp_dir.join("btco");
+
+        // Non-_fast function tky_boxed_loop(n, acc_str):
+        //   if n <= 0 then acc_str else tky_boxed_loop(n - 1, intToString(n))
+        // Runs 60,000 iterations with freshly heap-allocated String args every turn.
+        let mir_json = r#"{
+          "module_name": "btco_test",
+          "entry_fn": "tky_btco_main",
+          "functions": [
+            {
+              "symbol": "tky_boxed_loop",
+              "params": ["n", "acc"],
+              "locals_count": 9,
+              "ret_local": 8,
+              "body": [
+                { "op": "AssignCopy", "dst": 0, "src": { "kind": "Param", "index": 0 } },
+                { "op": "AssignCopy", "dst": 1, "src": { "kind": "Param", "index": 1 } },
+                { "op": "ConstInt", "dst": 2, "value": 0 },
+                { "op": "Binary", "dst": 3, "binop": "Le", "lhs": 0, "rhs": 2 },
+                {
+                  "op": "If",
+                  "cond": 3,
+                  "then_body": [
+                    { "op": "AssignCopy", "dst": 4, "src": { "kind": "Local", "index": 1 } }
+                  ],
+                  "then_val": 4,
+                  "else_body": [
+                    { "op": "ConstInt", "dst": 5, "value": 1 },
+                    { "op": "Binary", "dst": 6, "binop": "Sub", "lhs": 0, "rhs": 5 },
+                    { "op": "CallBuiltin", "dst": 7, "builtin": "IntToString", "args": [6] },
+                    { "op": "CallDirect", "dst": 4, "symbol": "tky_boxed_loop", "args": [6, 7] }
+                  ],
+                  "else_val": 4,
+                  "dst": 8
+                }
+              ]
+            },
+            {
+              "symbol": "tky_btco_main",
+              "params": [],
+              "locals_count": 7,
+              "ret_local": 6,
+              "body": [
+                { "op": "ConstInt", "dst": 0, "value": 60000 },
+                { "op": "ConstString", "dst": 1, "value": "init" },
+                { "op": "CallDirect", "dst": 2, "symbol": "tky_boxed_loop", "args": [0, 1] },
+                { "op": "CallBuiltin", "dst": 3, "builtin": "IoPrint", "args": [2] },
+                { "op": "ConstInt", "dst": 4, "value": 7 },
+                { "op": "CallBuiltin", "dst": 5, "builtin": "ProcSetExitCode", "args": [4] },
+                { "op": "ConstUnit", "dst": 6 }
+              ]
+            }
+          ]
+        }"#;
+
+        let c_json = CString::new(mir_json).expect("c_json");
+        let c_obj = CString::new(obj_path.to_str().expect("obj_path")).expect("c_obj");
+        let err_ptr = unsafe { tky_cranelift_emit_object_cstr(c_json.as_ptr(), c_obj.as_ptr()) };
+        let err_msg = unsafe { CStr::from_ptr(err_ptr) }
+            .to_str()
+            .expect("utf8 err");
+        assert!(err_msg.is_empty(), "expected empty error, got: {}", err_msg);
+
+        let link = Command::new("/usr/bin/clang")
+            .arg(&obj_path)
+            .arg(&rt_a)
+            .arg("-lpthread")
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("link binary");
+        assert!(
+            link.status.success(),
+            "link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+
+        let run = Command::new(&bin_path).output().expect("run binary");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(7), "stderr:\n{}", stderr);
+        assert_eq!(stdout, "0");
+        assert!(
+            !stderr.contains("PERCEUS RC LEAK"),
+            "unexpected Perceus RC leak:\n{}",
+            stderr
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

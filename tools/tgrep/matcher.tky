@@ -1,0 +1,570 @@
+-- Pattern compilation, literal SIMD pre-filter extraction, ASCII case-folding,
+-- word/line boundary matching, and whole-buffer hit jumping for tgrep.
+
+pub(all) record CompiledPattern {
+  raw : String,
+  isLiteral : Bool,
+  literalNeedle : String,
+  literalHint : String,
+  regexOpt : @option.Option @regex.Regex,
+  hasStartAnchor : Bool,
+  ignoreCase : Bool,
+  wordRegexp : Bool,
+  lineRegexp : Bool
+}
+
+pub(all) record CompiledMatcher {
+  patterns : Array CompiledPattern,
+  invertMatch : Bool,
+  fixedStrings : Bool,
+  ignoreCase : Bool,
+  wordRegexp : Bool,
+  lineRegexp : Bool,
+  sharedHint : String,
+  canPrefilterBuffer : Bool
+}
+
+pub fn isWordByte : Int -> Bool
+pub fn isWordByte b =
+  (b >= 48 && b <= 57) ||
+    (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    b == 95
+
+fn hasUpperAsciiLeaf : String -> Int -> Int -> Bool
+fn hasUpperAsciiLeaf s i hi =
+  if i >= hi then false
+  else
+    let b = @str.byteAt s i
+    if b >= 65 && b <= 90 then true
+    else hasUpperAsciiLeaf s (i + 1) hi
+
+fn hasUpperAscii : String -> Int -> Int -> Bool
+fn hasUpperAscii s lo hi =
+  if lo >= hi then false
+  else if hi - lo <= 64 then
+    hasUpperAsciiLeaf s lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    if hasUpperAscii s lo mid then true
+    else hasUpperAscii s mid hi
+
+fn toLowerAsciiByte : Int -> Int
+fn toLowerAsciiByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+pub fn toLowerAsciiStr : String -> String
+pub fn toLowerAsciiStr s =
+  let n = @str.len s
+  if not (hasUpperAscii s 0 n) then s
+  else
+    let buf = @mutableBuffer.withCapacity n
+    let _ = toLowerChunked s 0 n buf
+    @mutableBuffer.toString buf
+
+fn toLowerLeaf : String -> Int -> Int -> MutableBuffer -> Unit
+fn toLowerLeaf s i hi buf =
+  if i >= hi then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (toLowerAsciiByte (@str.byteAt s i))
+    toLowerLeaf s (i + 1) hi buf
+
+fn toLowerChunked : String -> Int -> Int -> MutableBuffer -> Unit
+fn toLowerChunked s lo hi buf =
+  if lo >= hi then ()
+  else if hi - lo <= 64 then
+    toLowerLeaf s lo hi buf
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = toLowerChunked s lo mid buf
+    toLowerChunked s mid hi buf
+
+fn isRegexMeta : Int -> Bool
+fn isRegexMeta b =
+  b == 46 || b == 42 || b == 43 || b == 63 ||
+    b == 40 || b == 41 || b == 91 || b == 93 ||
+    b == 123 || b == 125 || b == 124 || b == 94 || b == 36
+
+fn isShorthandEscape : Int -> Bool
+fn isShorthandEscape b =
+  b == 100 || b == 68 || b == 119 || b == 87 || b == 115 || b == 83
+
+fn isOptionalQuantAt : String -> Int -> Int -> Bool
+fn isOptionalQuantAt pat idx n =
+  if idx >= n then false
+  else
+    let b = @str.byteAt pat idx
+    if b == 42 || b == 63 then true
+    else if b == 123 && idx + 1 < n && @str.byteAt pat (idx + 1) == 48 then true
+    else false
+
+fn decodeEscapedLit : Int -> Int
+fn decodeEscapedLit esc =
+  if esc == 110 then 10
+  else if esc == 114 then 13
+  else if esc == 116 then 9
+  else esc
+
+fn flushRun : MutableBuffer -> String -> String
+fn flushRun cur best =
+  let curLen = @mutableBuffer.len cur
+  let res =
+    if curLen > @str.len best then
+      @mutableBuffer.toString cur
+    else
+      best
+  let _ = @mutableBuffer.clear cur
+  res
+
+fn analyzeLoop : String -> Int -> Int -> Int -> Bool -> Bool -> MutableBuffer -> String -> (Bool, String)
+fn analyzeLoop pat i n depth inClass pureSoFar cur best =
+  if i >= n then
+    let finalBest = flushRun cur best
+    (pureSoFar, finalBest)
+  else
+    let b = @str.byteAt pat i
+    if inClass then
+      if b == 92 && i + 1 < n then
+        analyzeLoop pat (i + 2) n depth true false cur best
+      else if b == 93 then
+        analyzeLoop pat (i + 1) n depth false false cur best
+      else
+        analyzeLoop pat (i + 1) n depth true false cur best
+    else if b == 92 then
+      if i + 1 >= n then
+        (false, flushRun cur best)
+      else
+        let esc = @str.byteAt pat (i + 1)
+        if isShorthandEscape esc then
+          let nb = flushRun cur best
+          analyzeLoop pat (i + 2) n depth false false cur nb
+        else
+          let ch = decodeEscapedLit esc
+          let nextIdx = i + 2
+          let isPureNext = pureSoFar && depth == 0 && (esc == 110 || esc == 114 || esc == 116 || isRegexMeta esc || esc == 92)
+          if depth == 0 then
+            if isOptionalQuantAt pat nextIdx n then
+              let nb = flushRun cur best
+              analyzeLoop pat nextIdx n depth false false cur nb
+            else
+              let _ = @mutableBuffer.pushByte cur ch
+              analyzeLoop pat nextIdx n depth false isPureNext cur best
+          else
+            analyzeLoop pat nextIdx n depth false false cur best
+    else if b == 91 then
+      let nb = flushRun cur best
+      analyzeLoop pat (i + 1) n depth true false cur nb
+    else if b == 40 then
+      let nb = flushRun cur best
+      let nextI =
+        if i + 2 < n && @str.byteAt pat (i + 1) == 63 && @str.byteAt pat (i + 2) == 58 then
+          i + 3
+        else
+          i + 1
+      analyzeLoop pat nextI n (depth + 1) false false cur nb
+    else if b == 41 then
+      let nd = if depth > 0 then depth - 1 else 0
+      let nb = flushRun cur best
+      analyzeLoop pat (i + 1) n nd false false cur nb
+    else if b == 124 then
+      if depth == 0 then
+        (false, "")
+      else
+        analyzeLoop pat (i + 1) n depth false false cur best
+    else if isRegexMeta b then
+      let nb = flushRun cur best
+      analyzeLoop pat (i + 1) n depth false false cur nb
+    else
+      if depth == 0 then
+        if isOptionalQuantAt pat (i + 1) n then
+          let nb = flushRun cur best
+          analyzeLoop pat (i + 1) n depth false false cur nb
+        else
+          let _ = @mutableBuffer.pushByte cur b
+          analyzeLoop pat (i + 1) n depth false pureSoFar cur best
+      else
+        analyzeLoop pat (i + 1) n depth false false cur best
+
+pub fn analyzeRegexPattern : String -> (Bool, String)
+pub fn analyzeRegexPattern pat =
+  let n = @str.len pat
+  if n == 0 then
+    (true, "")
+  else
+    let (isPure, best) = analyzeLoop pat 0 n 0 false true (@mutableBuffer.new ()) ""
+    (isPure, best)
+
+fn pushLowerRange : MutableBuffer -> Int -> Int -> Unit
+fn pushLowerRange buf lo hi =
+  if lo >= 65 && hi <= 90 then
+    let _ = @mutableBuffer.pushByte buf (lo + 32)
+    let _ = @mutableBuffer.pushByte buf 45
+    @mutableBuffer.pushByte buf (hi + 32)
+  else if lo >= 65 && lo <= 90 && hi > 90 then
+    let _ = @mutableBuffer.pushByte buf (lo + 32)
+    let _ = @mutableBuffer.pushByte buf 45
+    let _ = @mutableBuffer.pushByte buf 122
+    let _ = @mutableBuffer.pushByte buf 91
+    let _ = @mutableBuffer.pushByte buf 45
+    @mutableBuffer.pushByte buf hi
+  else if lo < 65 && hi >= 65 && hi <= 90 then
+    let _ = @mutableBuffer.pushByte buf lo
+    let _ = @mutableBuffer.pushByte buf 45
+    let _ = @mutableBuffer.pushByte buf 64
+    let _ = @mutableBuffer.pushByte buf 97
+    let _ = @mutableBuffer.pushByte buf 45
+    @mutableBuffer.pushByte buf (hi + 32)
+  else
+    let _ = @mutableBuffer.pushByte buf lo
+    let _ = @mutableBuffer.pushByte buf 45
+    @mutableBuffer.pushByte buf hi
+
+fn lowerRegexLoop : String -> Int -> Int -> Bool -> Bool -> MutableBuffer -> Unit
+fn lowerRegexLoop pat i n inClass firstInClass buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAt pat i
+    if inClass then
+      if b == 94 && firstInClass then
+        let _ = @mutableBuffer.pushByte buf b
+        lowerRegexLoop pat (i + 1) n true true buf
+      else if b == 92 && i + 1 < n then
+        let esc = @str.byteAt pat (i + 1)
+        let _ = @mutableBuffer.pushByte buf 92
+        let _ =
+          if isShorthandEscape esc then
+            @mutableBuffer.pushByte buf esc
+          else
+            @mutableBuffer.pushByte buf (toLowerAsciiByte esc)
+        lowerRegexLoop pat (i + 2) n true false buf
+      else if b == 93 && not firstInClass then
+        let _ = @mutableBuffer.pushByte buf 93
+        lowerRegexLoop pat (i + 1) n false false buf
+      else if i + 2 < n && @str.byteAt pat (i + 1) == 45 && @str.byteAt pat (i + 2) != 93 then
+        let hi = @str.byteAt pat (i + 2)
+        let _ = pushLowerRange buf b hi
+        lowerRegexLoop pat (i + 3) n true false buf
+      else
+        let _ = @mutableBuffer.pushByte buf (toLowerAsciiByte b)
+        lowerRegexLoop pat (i + 1) n true false buf
+    else if b == 92 && i + 1 < n then
+      let esc = @str.byteAt pat (i + 1)
+      let _ = @mutableBuffer.pushByte buf 92
+      let _ =
+        if isShorthandEscape esc then
+          @mutableBuffer.pushByte buf esc
+        else
+          @mutableBuffer.pushByte buf (toLowerAsciiByte esc)
+      lowerRegexLoop pat (i + 2) n false false buf
+    else if b == 91 then
+      let _ = @mutableBuffer.pushByte buf 91
+      lowerRegexLoop pat (i + 1) n true true buf
+    else
+      let _ = @mutableBuffer.pushByte buf (toLowerAsciiByte b)
+      lowerRegexLoop pat (i + 1) n false false buf
+
+pub fn lowerRegexIgnoreCase : String -> String
+pub fn lowerRegexIgnoreCase pat =
+  let buf = @mutableBuffer.withCapacity (@str.len pat + 8)
+  let _ = lowerRegexLoop pat 0 (@str.len pat) false false buf
+  @mutableBuffer.toString buf
+
+fn hasLeadingStartAnchor : String -> Bool
+fn hasLeadingStartAnchor pat =
+  @str.len pat > 0 && @str.byteAt pat 0 == 94
+
+fn compileSinglePattern :
+  String -> Bool -> Bool -> Bool -> Bool -> @result.Result CompiledPattern String
+fn compileSinglePattern raw fixedStrings ignoreCase wordRegexp lineRegexp =
+  if fixedStrings then
+    let needle = if ignoreCase then toLowerAsciiStr raw else raw
+    @result.Ok (CompiledPattern {
+      raw = raw,
+      isLiteral = true,
+      literalNeedle = needle,
+      literalHint = needle,
+      regexOpt = @option.None,
+      hasStartAnchor = false,
+      ignoreCase = ignoreCase,
+      wordRegexp = wordRegexp,
+      lineRegexp = lineRegexp
+    })
+  else
+    let (isPure, hintRaw) = analyzeRegexPattern raw
+    if isPure && (not wordRegexp || @str.len hintRaw > 0) then
+      let needle = if ignoreCase then toLowerAsciiStr hintRaw else hintRaw
+      @result.Ok (CompiledPattern {
+        raw = raw,
+        isLiteral = true,
+        literalNeedle = needle,
+        literalHint = needle,
+        regexOpt = @option.None,
+        hasStartAnchor = false,
+        ignoreCase = ignoreCase,
+        wordRegexp = wordRegexp,
+        lineRegexp = lineRegexp
+      })
+    else
+      let finalPat = if lineRegexp then "^(?:" ++ raw ++ ")$" else raw
+      let compRes = if ignoreCase then @regex.compileIgnoreCase finalPat else @regex.compile finalPat
+      match compRes with
+        | @result.Err err ->
+          let info = @regex.toErrorInfo err
+          @result.Err ("regex parse error in `" ++ raw ++ "`: " ++ info.message)
+        | @result.Ok re ->
+          let hint = if ignoreCase then toLowerAsciiStr hintRaw else hintRaw
+          @result.Ok (CompiledPattern {
+            raw = raw,
+            isLiteral = false,
+            literalNeedle = "",
+            literalHint = hint,
+            regexOpt = @option.Some re,
+            hasStartAnchor = lineRegexp || hasLeadingStartAnchor finalPat,
+            ignoreCase = ignoreCase,
+            wordRegexp = wordRegexp,
+            lineRegexp = lineRegexp
+          })
+
+pub fn compileMatcher :
+  Array String -> Bool -> Bool -> Bool -> Bool -> Bool -> @result.Result CompiledMatcher String
+pub fn compileMatcher rawPatterns fixedStrings ignoreCase invertMatch wordRegexp lineRegexp =
+  let n = @array.len rawPatterns
+  if n == 0 then
+    @result.Err "missing search pattern"
+  else
+    let out = @mutableArray.withCapacity n
+    match compileAllPatterns rawPatterns 0 n fixedStrings ignoreCase wordRegexp lineRegexp out with
+      | @result.Err msg -> @result.Err msg
+      | @result.Ok _ ->
+        let compiled = @mutableArray.toArray out
+        let (canPrefilter, sharedHint) =
+          if invertMatch || n != 1 then
+            (false, "")
+          else
+            let p0 = @array.get compiled 0
+            (@str.len p0.literalHint > 0, p0.literalHint)
+        @result.Ok (CompiledMatcher {
+          patterns = compiled,
+          invertMatch = invertMatch,
+          fixedStrings = fixedStrings,
+          ignoreCase = ignoreCase,
+          wordRegexp = wordRegexp,
+          lineRegexp = lineRegexp,
+          sharedHint = sharedHint,
+          canPrefilterBuffer = canPrefilter
+        })
+
+fn compileAllPatterns :
+  Array String -> Int -> Int -> Bool -> Bool -> Bool -> Bool -> MutableArray CompiledPattern ->
+  @result.Result Unit String
+fn compileAllPatterns rawPatterns i n fixedStrings ignoreCase wordRegexp lineRegexp out =
+  if i >= n then @result.Ok ()
+  else
+    match compileSinglePattern (@array.get rawPatterns i) fixedStrings ignoreCase wordRegexp lineRegexp with
+      | @result.Err msg -> @result.Err msg
+      | @result.Ok cp ->
+        let _ = @mutableArray.push out cp
+        compileAllPatterns rawPatterns (i + 1) n fixedStrings ignoreCase wordRegexp lineRegexp out
+
+fn checkWordBounds : String -> Int -> Int -> Int -> Bool
+fn checkWordBounds line slen s e =
+  let leftOk = s == 0 || not (isWordByte (@str.byteAt line (s - 1)))
+  let rightOk = e >= slen || not (isWordByte (@str.byteAt line e))
+  leftOk && rightOk
+
+fn findLiteralAt : String -> String -> Bool -> Int -> Int
+fn findLiteralAt line needle ignoreCase from =
+  if ignoreCase then
+    @bytes.indexOfSliceStrIgnoreAsciiCase line needle from
+  else
+    @bytes.indexOfSliceStrFrom line needle from
+
+fn matchLiteralBool : CompiledPattern -> String -> Bool
+fn matchLiteralBool cp line =
+  let slen = @str.len line
+  let nlen = @str.len cp.literalNeedle
+  if cp.lineRegexp then
+    if slen != nlen then false
+    else if nlen == 0 then true
+    else findLiteralAt line cp.literalNeedle cp.ignoreCase 0 == 0
+  else if nlen == 0 then
+    true
+  else if not cp.wordRegexp then
+    findLiteralAt line cp.literalNeedle cp.ignoreCase 0 >= 0
+  else
+    matchLiteralWordLoop line slen cp.literalNeedle nlen cp.ignoreCase 0
+
+fn matchLiteralWordLoop : String -> Int -> String -> Int -> Bool -> Int -> Bool
+fn matchLiteralWordLoop line slen needle nlen ignoreCase from =
+  if from + nlen > slen then false
+  else
+    let hit = findLiteralAt line needle ignoreCase from
+    if hit < 0 then false
+    else if checkWordBounds line slen hit (hit + nlen) then true
+    else matchLiteralWordLoop line slen needle nlen ignoreCase (hit + 1)
+
+fn matchRegexBool : CompiledPattern -> String -> Bool
+fn matchRegexBool cp line =
+  match cp.regexOpt with
+    | @option.None -> false
+    | @option.Some re ->
+      if not cp.wordRegexp then
+        @regex.isMatch re line
+      else
+        matchRegexWordLoop re line (@str.len line) cp.hasStartAnchor 0
+
+fn matchRegexWordLoop : @regex.Regex -> String -> Int -> Bool -> Int -> Bool
+fn matchRegexWordLoop re target slen anchored pos =
+  if pos > slen then false
+  else if anchored && pos > 0 then false
+  else
+    match @regex.findFrom re target pos with
+      | @option.None -> false
+      | @option.Some m ->
+        if checkWordBounds target slen m.start m.end then true
+        else matchRegexWordLoop re target slen anchored (m.start + 1)
+
+fn matchPatternBool : CompiledPattern -> String -> Bool
+fn matchPatternBool cp line =
+  if cp.isLiteral then
+    matchLiteralBool cp line
+  else
+    matchRegexBool cp line
+
+fn anyPatternMatches : Array CompiledPattern -> String -> Int -> Int -> Bool
+fn anyPatternMatches pats line i n =
+  if i >= n then false
+  else if matchPatternBool (@array.get pats i) line then true
+  else anyPatternMatches pats line (i + 1) n
+
+pub fn lineMatches : CompiledMatcher -> String -> Bool
+pub fn lineMatches matcher line =
+  let rawHit = anyPatternMatches matcher.patterns line 0 (@array.len matcher.patterns)
+  if matcher.invertMatch then not rawHit else rawHit
+
+pub fn bufferMayMatch : CompiledMatcher -> MutableBuffer -> Bool
+pub fn bufferMayMatch matcher buf =
+  if not matcher.canPrefilterBuffer then
+    true
+  else if matcher.ignoreCase then
+    @bytes.indexOfSliceIgnoreAsciiCase buf matcher.sharedHint 0 >= 0
+  else
+    @bytes.indexOfSlice buf matcher.sharedHint >= 0
+
+fn collectLiteralRanges : CompiledPattern -> String -> MutableArray (Int, Int) -> Unit
+fn collectLiteralRanges cp line out =
+  let slen = @str.len line
+  let nlen = @str.len cp.literalNeedle
+  if cp.lineRegexp then
+    if slen == nlen && (nlen == 0 || findLiteralAt line cp.literalNeedle cp.ignoreCase 0 == 0) then
+      @mutableArray.push out (0, slen)
+    else ()
+  else if nlen == 0 then
+    if slen > 0 then @mutableArray.push out (0, 0) else ()
+  else
+    collectLiteralLoop line slen cp.literalNeedle nlen cp.ignoreCase cp.wordRegexp 0 out
+
+fn collectLiteralLoop : String -> Int -> String -> Int -> Bool -> Bool -> Int -> MutableArray (Int, Int) -> Unit
+fn collectLiteralLoop line slen needle nlen ignoreCase wordRegexp from out =
+  if from + nlen > slen then ()
+  else
+    let hit = findLiteralAt line needle ignoreCase from
+    if hit < 0 then ()
+    else
+      let e = hit + nlen
+      if not wordRegexp || checkWordBounds line slen hit e then
+        let _ = @mutableArray.push out (hit, e)
+        collectLiteralLoop line slen needle nlen ignoreCase wordRegexp e out
+      else
+        collectLiteralLoop line slen needle nlen ignoreCase wordRegexp (hit + 1) out
+
+fn collectRegexRanges : CompiledPattern -> String -> MutableArray (Int, Int) -> Unit
+fn collectRegexRanges cp line out =
+  match cp.regexOpt with
+    | @option.None -> ()
+    | @option.Some re ->
+      let slen = @str.len line
+      if not cp.wordRegexp then
+        let ms = @regex.findAll re line
+        pushRegexMatches ms 0 (@array.len ms) out
+      else
+        collectRegexWordLoop re line slen cp.hasStartAnchor 0 out
+
+fn pushRegexMatches : Array @regex.Match -> Int -> Int -> MutableArray (Int, Int) -> Unit
+fn pushRegexMatches ms i n out =
+  if i >= n then ()
+  else
+    let m = @array.get ms i
+    let _ = @mutableArray.push out (m.start, m.end)
+    pushRegexMatches ms (i + 1) n out
+
+fn collectRegexWordLoop : @regex.Regex -> String -> Int -> Bool -> Int -> MutableArray (Int, Int) -> Unit
+fn collectRegexWordLoop re target slen anchored pos out =
+  if pos > slen then ()
+  else if anchored && pos > 0 then ()
+  else
+    match @regex.findFrom re target pos with
+      | @option.None -> ()
+      | @option.Some m ->
+        if checkWordBounds target slen m.start m.end then
+          let _ = @mutableArray.push out (m.start, m.end)
+          let nextPos = if m.end > m.start then m.end else m.start + 1
+          collectRegexWordLoop re target slen anchored nextPos out
+        else
+          collectRegexWordLoop re target slen anchored (m.start + 1) out
+
+fn insertRangeSorted : MutableArray (Int, Int) -> Int -> (Int, Int) -> Unit
+fn insertRangeSorted arr j item =
+  if j <= 0 then
+    @mutableArray.set arr 0 item
+  else
+    let (ps, pe) = @mutableArray.get arr (j - 1)
+    let (cs, ce) = item
+    if ps > cs || (ps == cs && pe < ce) then
+      let _ = @mutableArray.set arr j (ps, pe)
+      insertRangeSorted arr (j - 1) item
+    else
+      @mutableArray.set arr j item
+
+fn sortRanges : MutableArray (Int, Int) -> Int -> Int -> Unit
+fn sortRanges arr i n =
+  if i >= n then ()
+  else
+    let item = @mutableArray.get arr i
+    let _ = insertRangeSorted arr i item
+    sortRanges arr (i + 1) n
+
+fn dedupNonOverlapping : MutableArray (Int, Int) -> Int -> Int -> Int -> MutableArray (Int, Int) -> Array (Int, Int)
+fn dedupNonOverlapping arr i n lastEnd out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let (s, e) = @mutableArray.get arr i
+    if s >= lastEnd then
+      let _ = @mutableArray.push out (s, e)
+      dedupNonOverlapping arr (i + 1) n (if e > s then e else s) out
+    else
+      dedupNonOverlapping arr (i + 1) n lastEnd out
+
+pub fn findLineMatchRanges : CompiledMatcher -> String -> Array (Int, Int)
+pub fn findLineMatchRanges matcher line =
+  if matcher.invertMatch then
+    @array.empty ()
+  else
+    let raw = @mutableArray.new ()
+    let _ = collectAllPatternsRanges matcher.patterns line 0 (@array.len matcher.patterns) raw
+    let n = @mutableArray.len raw
+    if n <= 1 then
+      @mutableArray.toArray raw
+    else
+      let _ = sortRanges raw 1 n
+      dedupNonOverlapping raw 0 n 0 (@mutableArray.new ())
+
+fn collectAllPatternsRanges : Array CompiledPattern -> String -> Int -> Int -> MutableArray (Int, Int) -> Unit
+fn collectAllPatternsRanges pats line i n out =
+  if i >= n then ()
+  else
+    let p = @array.get pats i
+    let _ =
+      if p.isLiteral then collectLiteralRanges p line out
+      else collectRegexRanges p line out
+    collectAllPatternsRanges pats line (i + 1) n out

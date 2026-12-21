@@ -1,0 +1,300 @@
+-- Conformance adapter wiring StdFsIgnoreWalk directly to real @fs_walk.
+
+record WalkAdapterState {
+  status : String,
+  followSymlinks : Bool,
+  parentIgnored : Bool,
+  childNegated : Bool,
+  reIncluded : Bool,
+  symlinkDescended : Bool,
+  visitedInodes : Int,
+  duplicateBlocked : Bool
+}
+
+layer ConfWalkSeed : @fs_walk.MockFsSeed = {
+  buildStore = \() ->
+    let store = @fs_walk.newMockFsStore ()
+    let _ = @fs_walk.mockAddDir store "root"
+    let _ = @fs_walk.mockAddFile store "root/.gitignore" "build/\n*.log\n"
+    let _ = @fs_walk.mockAddFile store "root/keep.txt" "ok"
+    let _ = @fs_walk.mockAddDir store "root/build"
+    let _ = @fs_walk.mockAddFile store "root/build/.gitignore" "!keep.log\n"
+    let _ = @fs_walk.mockAddFile store "root/build/keep.log" "blocked"
+    let _ = @fs_walk.mockAddDir store "root/sub"
+    let _ = @fs_walk.mockAddFile store "root/sub/.gitignore" "!keep.log\n"
+    let _ = @fs_walk.mockAddFile store "root/sub/keep.log" "allowed"
+    let _ = @fs_walk.mockAddSymlink store "root/sym_dir" "root/sub"
+    store
+}
+
+fn hasRel : Array @fs_walk.DirEntry -> String -> Int -> Int -> Bool
+fn hasRel entries target i n =
+  if i >= n then false
+  else if (@array.get entries i).relPath == target then true
+  else hasRel entries target (i + 1) n
+
+fn buildIgnoreStack : Unit -> @fs_walk.IgnoreStack
+fn buildIgnoreStack () =
+  let s0 = @fs_walk.emptyIgnoreStack ()
+  let s1 = @fs_walk.pushIgnoreFile s0 "" "build/\n*.log\n" |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> s0
+  let s2 = @fs_walk.pushIgnoreFile s1 "build" "!keep.log\n" |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> s1
+  @fs_walk.pushIgnoreFile s2 "sub" "!keep.log\n" |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> s2
+
+fn walkWithFollow : Bool -> Array @fs_walk.DirEntry
+fn walkWithFollow follow =
+  let fsLayer =
+    ConfWalkSeed
+      |> Layer.provideMerge @fs_walk.MockFsStoreLayer
+      |> Layer.provideMerge @fs_walk.MockFsMetadataLayer
+  let opts = @fs_walk.WalkOptions {
+    includeHidden = false,
+    respectGitignore = true,
+    followSymlinks = follow,
+    maxDepth = -1,
+    threads = 1,
+    sortOutput = true
+  }
+  (@fs_walk.walkTree "root" opts |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> @array.empty ())
+    |> Effect.provide fsLayer
+
+fn initialWalkState : Unit -> WalkAdapterState
+fn initialWalkState () =
+  WalkAdapterState {
+    status = "Idle",
+    followSymlinks = false,
+    parentIgnored = false,
+    childNegated = false,
+    reIncluded = false,
+    symlinkDescended = false,
+    visitedInodes = 0,
+    duplicateBlocked = false
+  }
+
+fn observeWalkState : WalkAdapterState -> Map String @json.JsonValue
+fn observeWalkState st =
+  @map.fromList [
+    ("status", @json.JString st.status),
+    ("follow_symlinks", @json.JBool st.followSymlinks),
+    ("parent_ignored", @json.JBool st.parentIgnored),
+    ("child_negated", @json.JBool st.childNegated),
+    ("re_included", @json.JBool st.reIncluded),
+    ("symlink_descended", @json.JBool st.symlinkDescended),
+    ("visited_inodes", @json.JInt st.visitedInodes),
+    ("duplicate_blocked", @json.JBool st.duplicateBlocked)
+  ]
+
+fn stepWalkState : MutableArray WalkAdapterState -> String -> @oracle.StepOutcome
+fn stepWalkState cell action =
+  let st = @mutableArray.get cell 0
+  match action with
+    | "toggle_follow_symlinks" ->
+      if st.status != "Idle" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.set cell 0 (WalkAdapterState {
+          status = st.status,
+          followSymlinks = not st.followSymlinks,
+          parentIgnored = st.parentIgnored,
+          childNegated = st.childNegated,
+          reIncluded = st.reIncluded,
+          symlinkDescended = st.symlinkDescended,
+          visitedInodes = st.visitedInodes,
+          duplicateBlocked = st.duplicateBlocked
+        })
+        @oracle.stepOk ()
+    | "enter_root" ->
+      if st.status != "Idle" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let set = @fs_walk.newInodeSet ()
+        if not (@fs_walk.recordInode set 1 1) then
+          @oracle.stepRejected "root_inode_failed"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "AtRoot",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = false,
+            childNegated = false,
+            reIncluded = false,
+            symlinkDescended = false,
+            visitedInodes = 1,
+            duplicateBlocked = false
+          })
+          @oracle.stepOk ()
+    | "visit_allowed_dir" ->
+      if st.status != "AtRoot" || st.visitedInodes >= 2 then
+        @oracle.stepRejected "requires_failed"
+      else
+        let stack = buildIgnoreStack ()
+        if @fs_walk.isPathIgnored stack "sub" true then
+          @oracle.stepRejected "sub_should_not_be_ignored"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "InAllowedDir",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = false,
+            childNegated = st.childNegated,
+            reIncluded = st.reIncluded,
+            symlinkDescended = st.symlinkDescended,
+            visitedInodes = st.visitedInodes + 1,
+            duplicateBlocked = st.duplicateBlocked
+          })
+          @oracle.stepOk ()
+    | "prune_excluded_dir" ->
+      if st.status != "AtRoot" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let stack = buildIgnoreStack ()
+        if not (@fs_walk.isPathIgnored stack "build" true) then
+          @oracle.stepRejected "build_should_be_ignored"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "PrunedExcludedDir",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = true,
+            childNegated = false,
+            reIncluded = false,
+            symlinkDescended = st.symlinkDescended,
+            visitedInodes = st.visitedInodes,
+            duplicateBlocked = st.duplicateBlocked
+          })
+          @oracle.stepOk ()
+    | "child_negation_blocked" ->
+      if st.status != "PrunedExcludedDir" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let stack = buildIgnoreStack ()
+        if not (@fs_walk.isPathIgnored stack "build/keep.log" false) then
+          @oracle.stepRejected "negation_leaked_into_excluded_parent"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "PrunedExcludedDir",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = true,
+            childNegated = true,
+            reIncluded = false,
+            symlinkDescended = st.symlinkDescended,
+            visitedInodes = st.visitedInodes,
+            duplicateBlocked = st.duplicateBlocked
+          })
+          @oracle.stepOk ()
+    | "child_negation_allowed" ->
+      if st.status != "InAllowedDir" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let stack = buildIgnoreStack ()
+        if @fs_walk.isPathIgnored stack "sub/keep.log" false then
+          @oracle.stepRejected "negation_failed_in_allowed_dir"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "InAllowedDir",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = false,
+            childNegated = true,
+            reIncluded = true,
+            symlinkDescended = st.symlinkDescended,
+            visitedInodes = st.visitedInodes,
+            duplicateBlocked = st.duplicateBlocked
+          })
+          @oracle.stepOk ()
+    | "encounter_symlink_skip" ->
+      if st.status != "AtRoot" || st.followSymlinks then
+        @oracle.stepRejected "requires_failed"
+      else
+        let entries = walkWithFollow false
+        if hasRel entries "sym_dir/keep.log" 0 (@array.len entries) then
+          @oracle.stepRejected "symlink_descended_when_disabled"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "SkippedSymlink",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = st.parentIgnored,
+            childNegated = st.childNegated,
+            reIncluded = st.reIncluded,
+            symlinkDescended = false,
+            visitedInodes = st.visitedInodes,
+            duplicateBlocked = st.duplicateBlocked
+          })
+          @oracle.stepOk ()
+    | "encounter_symlink_follow" ->
+      if st.status != "AtRoot" || not st.followSymlinks || st.visitedInodes >= 2 then
+        @oracle.stepRejected "requires_failed"
+      else
+        let entries = walkWithFollow true
+        if not (hasRel entries "sym_dir/keep.log" 0 (@array.len entries)) then
+          @oracle.stepRejected "symlink_not_followed_when_enabled"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "InAllowedDir",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = false,
+            childNegated = st.childNegated,
+            reIncluded = st.reIncluded,
+            symlinkDescended = true,
+            visitedInodes = st.visitedInodes + 1,
+            duplicateBlocked = st.duplicateBlocked
+          })
+          @oracle.stepOk ()
+    | "encounter_dup_inode" ->
+      if (st.status != "AtRoot" && st.status != "InAllowedDir") || st.visitedInodes < 1 then
+        @oracle.stepRejected "requires_failed"
+      else
+        let set = @fs_walk.newInodeSet ()
+        let first = @fs_walk.recordInode set 1 42
+        let second = @fs_walk.recordInode set 1 42
+        if not first || second then
+          @oracle.stepRejected "inode_dedup_broken"
+        else
+          let _ = @mutableArray.set cell 0 (WalkAdapterState {
+            status = "SkippedDupInode",
+            followSymlinks = st.followSymlinks,
+            parentIgnored = st.parentIgnored,
+            childNegated = st.childNegated,
+            reIncluded = st.reIncluded,
+            symlinkDescended = st.symlinkDescended,
+            visitedInodes = st.visitedInodes,
+            duplicateBlocked = true
+          })
+          @oracle.stepOk ()
+    | "finish_walk" ->
+      if st.status == "Idle" || st.status == "Done" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.set cell 0 (WalkAdapterState {
+          status = "Done",
+          followSymlinks = st.followSymlinks,
+          parentIgnored = st.parentIgnored,
+          childNegated = st.childNegated,
+          reIncluded = st.reIncluded,
+          symlinkDescended = st.symlinkDescended,
+          visitedInodes = st.visitedInodes,
+          duplicateBlocked = st.duplicateBlocked
+        })
+        @oracle.stepOk ()
+    | "reset" ->
+      if st.status == "Idle" then
+        @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.set cell 0 (WalkAdapterState {
+          status = "Idle",
+          followSymlinks = st.followSymlinks,
+          parentIgnored = false,
+          childNegated = false,
+          reIncluded = false,
+          symlinkDescended = false,
+          visitedInodes = 0,
+          duplicateBlocked = false
+        })
+        @oracle.stepOk ()
+    | _ ->
+      @oracle.stepRejected "unknown_action"
+
+pub fn realAdapter : Unit -> @oracle.ConformanceAdapter
+pub fn realAdapter () =
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push cell (initialWalkState ())
+  @oracle.ConformanceAdapter {
+    reset = \_ -> @mutableArray.set cell 0 (initialWalkState ()),
+    step = \action _params -> stepWalkState cell action,
+    observe = \_ -> observeWalkState (@mutableArray.get cell 0)
+  }

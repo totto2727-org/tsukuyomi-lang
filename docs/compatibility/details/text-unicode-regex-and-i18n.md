@@ -57,9 +57,9 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 
 #### Key APIs
 
-| Tsukuyomi API                                       | Kind | Source Equivalents                  | Effect Contract | Notes                        |
-| --------------------------------------------------- | ---- | ----------------------------------- | --------------- | ---------------------------- |
-| `matchGlob / parseIgnore / isIgnored / safeResolve` | `fn` | moonglob / Effect Glob / IgnoreFile | Pure            | Prevents directory traversal |
+| Tsukuyomi API                                                                                                                                                                | Kind | Source Equivalents                  | Effect Contract | Notes                                                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ----------------------------------- | --------------- | ---------------------------------------------------------------------------------------------- |
+| `matchGlob / parseIgnore / isIgnored / safeResolve / GitignoreRule / GitignoreRules / evaluateGitignoreDirect / IncludeGlobFilter / compileIncludeGlobs / includeGlobAllows` | `fn` | moonglob / Effect Glob / IgnoreFile | Pure            | Prevents directory traversal; exports direct rule evaluation and positive include-glob filters |
 
 #### Constraints and Differences
 
@@ -75,9 +75,9 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 
 #### Key APIs
 
-| Tsukuyomi API                         | Kind | Source Equivalents        | Effect Contract | Notes                        |
-| ------------------------------------- | ---- | ------------------------- | --------------- | ---------------------------- |
-| `compile / match / findAll / replace` | `fn` | moonregex / Effect RegExp | Pure / Result   | No hidden backtracking bombs |
+| Tsukuyomi API                                                        | Kind | Source Equivalents        | Effect Contract | Notes                                                                                        |
+| -------------------------------------------------------------------- | ---- | ------------------------- | --------------- | -------------------------------------------------------------------------------------------- |
+| `compile / compileIgnoreCase / match / findFrom / findAll / replace` | `fn` | moonregex / Effect RegExp | Pure / Result   | Linear-time NFA with (?i)/(?-i) scoped flags, \b/\B word boundaries, and slice-free findFrom |
 
 #### Constraints and Differences
 

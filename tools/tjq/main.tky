@@ -1,0 +1,284 @@
+-- tjq: jq/jaq-equivalent JSON query CLI built on @cli, @parser, @json, @regex, @encoding, and @fs_walk.
+
+pub(all) record TjqOptions {
+  compact : Bool,
+  raw : Bool,
+  slurp : Bool,
+  nullInput : Bool,
+  exitStatus : Bool,
+  sortKeys : Bool,
+  useTab : Bool,
+  ndjson : Bool,
+  filterSrc : String,
+  files : Array String,
+  vars : Map String @json.JsonDoc
+}
+
+pub(all) record TjqResult {
+  exitCode : Int,
+  stderrMsg : String
+}
+
+fn bindArgPairs : Array (String, String) -> Int -> Int -> MutableMap String @json.JsonDoc -> Unit
+fn bindArgPairs pairs i n out =
+  if i >= n then ()
+  else
+    let (k, v) = @array.get pairs i
+    let _ = @mutableMap.set out k (@json.JdString v)
+    bindArgPairs pairs (i + 1) n out
+
+fn bindArgJsonPairs : Array (String, String) -> Int -> Int -> MutableMap String @json.JsonDoc -> @result.Result Unit String
+fn bindArgJsonPairs pairs i n out =
+  if i >= n then @result.Ok ()
+  else
+    let (k, rawJson) = @array.get pairs i
+    match @json.parseJsonDoc rawJson with
+      | @result.Err info ->
+        @result.Err ("invalid JSON text passed to --argjson " ++ k ++ ": " ++ info.message)
+      | @result.Ok doc ->
+        let _ = @mutableMap.set out k doc
+        bindArgJsonPairs pairs (i + 1) n out
+
+pub fn parseTjqArgs : Array String -> @result.Result TjqOptions (Int, String)
+pub fn parseTjqArgs rawArgv =
+  let optCompact = @cli.optDesc "Compact instead of pretty-printed output" (@cli.optShort "c" (@cli.boolOpt "compact-output"))
+  let optRaw = @cli.optDesc "Output raw strings, not JSON texts" (@cli.optShort "r" (@cli.boolOpt "raw-output"))
+  let optSlurp = @cli.optDesc "Read entire input into a single array" (@cli.optShort "s" (@cli.boolOpt "slurp"))
+  let optNull = @cli.optDesc "Use null as the single input value" (@cli.optShort "n" (@cli.boolOpt "null-input"))
+  let optExit = @cli.optDesc "Set exit status code based on output" (@cli.optShort "e" (@cli.boolOpt "exit-status"))
+  let optSort = @cli.optDesc "Sort keys of objects on output" (@cli.optShort "S" (@cli.boolOpt "sort-keys"))
+  let optTab = @cli.optDesc "Use tabs for indentation" (@cli.boolOpt "tab")
+  let optNdjson = @cli.optDesc "Streaming line-by-line NDJSON mode" (@cli.boolOpt "ndjson")
+  let optArg = @cli.optDesc "Set variable to string value" (@cli.pairStringsOpt "arg")
+  let optArgJson = @cli.optDesc "Set variable to parsed JSON value" (@cli.pairStringsOpt "argjson")
+  let posFilter = @cli.posDesc "jq filter expression" (@cli.optionalPos "filter")
+  let posFiles = @cli.posDesc "Input files" (@cli.variadicPos "files")
+  let app =
+    @cli.cliApp "tjq"
+      |> @cli.withAppVersion "0.1.0"
+      |> @cli.withAppDesc "Tsukuyomi JSON query processor (jq/jaq equivalent)"
+      |> @cli.withAppOpt optCompact
+      |> @cli.withAppOpt optRaw
+      |> @cli.withAppOpt optSlurp
+      |> @cli.withAppOpt optNull
+      |> @cli.withAppOpt optExit
+      |> @cli.withAppOpt optSort
+      |> @cli.withAppOpt optTab
+      |> @cli.withAppOpt optNdjson
+      |> @cli.withAppOpt optArg
+      |> @cli.withAppOpt optArgJson
+      |> @cli.withAppPos posFilter
+      |> @cli.withAppPos posFiles
+  (
+    let resolved = @cli.dispatch app (@cli.defaultRunConfig rawArgv)
+    let ctx = resolved.resContext
+    let varsMap = @mutableMap.new ()
+    let argPairs = @cli.getStringPairs ctx optArg
+    let _ = bindArgPairs argPairs 0 (@array.len argPairs) varsMap
+    let argJsonPairs = @cli.getStringPairs ctx optArgJson
+    match bindArgJsonPairs argJsonPairs 0 (@array.len argJsonPairs) varsMap with
+      | @result.Err msg -> @result.Err (2, msg)
+      | @result.Ok _ ->
+        let fOpt = @cli.getPosString ctx posFilter
+        let rawFiles = @cli.getPosStrings ctx posFiles
+        let pass = @cli.getPassthrough ctx
+        let headPos =
+          match fOpt with
+            | @option.Some s -> @array.fromList [s]
+            | @option.None -> @array.empty ()
+        let allPos = @array.concat headPos (@array.concat rawFiles pass)
+        let (filterSrc, files) =
+          if @array.len allPos == 0 then (".", @array.empty ())
+          else (@array.get allPos 0, @array.slice allPos 1 (@array.len allPos))
+        @result.Ok (TjqOptions {
+          compact = @cli.getBool ctx optCompact,
+          raw = @cli.getBool ctx optRaw,
+          slurp = @cli.getBool ctx optSlurp,
+          nullInput = @cli.getBool ctx optNull,
+          exitStatus = @cli.getBool ctx optExit,
+          sortKeys = @cli.getBool ctx optSort,
+          useTab = @cli.getBool ctx optTab,
+          ndjson = @cli.getBool ctx optNdjson,
+          filterSrc = filterSrc,
+          files = files,
+          vars = @mutableMap.toMap varsMap
+        })
+  ) |> catch
+    | @cli.CliError { kind, message } ->
+      match kind with
+        | @cli.HelpRequested text -> @result.Err (0, text)
+        | @cli.VersionRequested text -> @result.Err (0, text)
+        | _ -> @result.Err (2, message)
+
+fn flushOutBuf : MutableBuffer -> Bool -> Unit with { Io }
+fn flushOutBuf buf force =
+  if force || @mutableBuffer.len buf >= 65536 then
+    if @mutableBuffer.len buf > 0 then
+      let _ = @io.writeStdoutBytes buf
+      @mutableBuffer.clear buf
+    else ()
+  else ()
+
+fn emitResults : MutableArray @json.JsonDoc -> Int -> Int -> TjqOptions -> MutableBuffer -> Ref -> Ref -> Bool -> Unit with { Io }
+fn emitResults results i n opts outBuf emittedCount lastTruthy liveFlush =
+  if i >= n then ()
+  else
+    let doc = @mutableArray.get results i
+    let _ = @eval.formatDocInto outBuf doc opts.compact opts.raw opts.sortKeys opts.useTab
+    let _ = @mutableBuffer.pushByte outBuf 10
+    let _ = @ref.inc emittedCount
+    let _ = @ref.set lastTruthy (if @eval.jqIsTruthy doc then 1 else 0)
+    let _ = if liveFlush then flushOutBuf outBuf false else ()
+    emitResults results (i + 1) n opts outBuf emittedCount lastTruthy liveFlush
+
+fn evalDocInto : @eval.EvalCtx -> @ast.Filter -> @json.JsonDoc -> TjqOptions -> MutableBuffer -> Ref -> Ref -> Bool -> @result.Result Unit String with { Io }
+fn evalDocInto ctx flt doc opts outBuf emittedCount lastTruthy liveFlush =
+  let results = @mutableArray.new ()
+  match @eval.evalFilter ctx flt doc results with
+    | @result.Err e -> @result.Err e
+    | @result.Ok _ ->
+      let _ = emitResults results 0 (@mutableArray.len results) opts outBuf emittedCount lastTruthy liveFlush
+      @result.Ok ()
+
+fn readInputBuf : String -> @result.Result MutableBuffer String with { @fs_walk.FsMetadata }
+fn readInputBuf path =
+  (
+    let b = if path == "-" then @fs_walk.FsMetadata.readStdinBytes () else @fs_walk.FsMetadata.readBytes path
+    @result.Ok b
+  ) |> catch
+    | @fs_walk.FsWalkError { kind = _, path = p, message } ->
+      @result.Err ("tjq: " ++ p ++ ": " ++ message)
+
+fn processNdjsonLoop : @eval.EvalCtx -> @ast.Filter -> MutableBuffer -> Int -> TjqOptions -> MutableBuffer -> Ref -> Ref -> Bool -> @result.Result Unit String with { Io }
+fn processNdjsonLoop ctx flt buf pos opts outBuf emittedCount lastTruthy liveFlush =
+  match @bytes.nextLineRange buf pos with
+    | @option.None -> @result.Ok ()
+    | @option.Some pair ->
+      let (rng, nextPos) = pair
+      let line = @str.trim (@bytes.sliceToString buf rng.start rng.end)
+      if @str.len line == 0 then
+        processNdjsonLoop ctx flt buf nextPos opts outBuf emittedCount lastTruthy liveFlush
+      else
+        match @json.parseJsonDoc line with
+          | @result.Err info -> @result.Err ("parse error: " ++ info.message)
+          | @result.Ok doc ->
+            match evalDocInto ctx flt doc opts outBuf emittedCount lastTruthy liveFlush with
+              | @result.Err err -> @result.Err err
+              | @result.Ok _ ->
+                processNdjsonLoop ctx flt buf nextPos opts outBuf emittedCount lastTruthy liveFlush
+
+fn processMultiLoop : @eval.EvalCtx -> @ast.Filter -> String -> Int -> TjqOptions -> MutableBuffer -> Ref -> Ref -> Bool -> @result.Result Unit String with { Io }
+fn processMultiLoop ctx flt text pos opts outBuf emittedCount lastTruthy liveFlush =
+  match @json.parseNextJsonDoc text pos with
+    | @option.None -> @result.Ok ()
+    | @option.Some res ->
+      match res with
+        | @result.Err info ->
+          @result.Err ("parse error at offset " ++ @int.toString info.offset ++ ": " ++ info.message)
+        | @result.Ok pair ->
+          let (doc, nextPos) = pair
+          match evalDocInto ctx flt doc opts outBuf emittedCount lastTruthy liveFlush with
+            | @result.Err err -> @result.Err err
+            | @result.Ok _ ->
+              processMultiLoop ctx flt text nextPos opts outBuf emittedCount lastTruthy liveFlush
+
+fn parseMultiBuf : MutableBuffer -> @result.Result (Array @json.JsonDoc) String
+fn parseMultiBuf buf =
+  let text = @mutableBuffer.toString buf
+  (
+    @result.Ok (@json.parseMultiJsonDocsOrRaise text)
+  ) |> catch
+    | @json.JsonParseError { offset, message } ->
+      @result.Err ("parse error at offset " ++ @int.toString offset ++ ": " ++ message)
+
+fn collectSlurpFiles : Array String -> Int -> Int -> MutableArray @json.JsonDoc -> @result.Result Unit String with { @fs_walk.FsMetadata }
+fn collectSlurpFiles files i n acc =
+  if i >= n then @result.Ok ()
+  else
+    match readInputBuf (@array.get files i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok buf ->
+        match parseMultiBuf buf with
+          | @result.Err e -> @result.Err e
+          | @result.Ok docs ->
+            let _ = pushAllDocs docs 0 (@array.len docs) acc
+            collectSlurpFiles files (i + 1) n acc
+
+fn pushAllDocs : Array @json.JsonDoc -> Int -> Int -> MutableArray @json.JsonDoc -> Unit
+fn pushAllDocs docs i n acc =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push acc (@array.get docs i)
+    pushAllDocs docs (i + 1) n acc
+
+fn processFilesLoop : @eval.EvalCtx -> @ast.Filter -> Array String -> Int -> Int -> TjqOptions -> MutableBuffer -> Ref -> Ref -> Bool -> @result.Result Unit String with { Io, @fs_walk.FsMetadata }
+fn processFilesLoop ctx flt files i n opts outBuf emittedCount lastTruthy liveFlush =
+  if i >= n then @result.Ok ()
+  else
+    match readInputBuf (@array.get files i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok buf ->
+        let stepRes =
+          if opts.ndjson then
+            processNdjsonLoop ctx flt buf 0 opts outBuf emittedCount lastTruthy liveFlush
+          else
+            let text = @mutableBuffer.toString buf
+            processMultiLoop ctx flt text 0 opts outBuf emittedCount lastTruthy liveFlush
+        match stepRes with
+          | @result.Err e -> @result.Err e
+          | @result.Ok _ ->
+            processFilesLoop ctx flt files (i + 1) n opts outBuf emittedCount lastTruthy liveFlush
+
+pub fn runTjq : Array String -> MutableBuffer -> Bool -> TjqResult with { Io, @fs_walk.FsMetadata }
+pub fn runTjq rawArgv outBuf liveFlush =
+  match parseTjqArgs rawArgv with
+    | @result.Err pair ->
+      let (code, msg) = pair
+      if code == 0 then
+        let _ = @mutableBuffer.pushStr outBuf (msg ++ "\n")
+        let _ = if liveFlush then flushOutBuf outBuf true else ()
+        TjqResult { exitCode = 0, stderrMsg = "" }
+      else
+        TjqResult { exitCode = code, stderrMsg = "tjq: " ++ msg }
+    | @result.Ok opts ->
+      match @ast.parseFilter opts.filterSrc with
+        | @result.Err perr ->
+          TjqResult { exitCode = 3, stderrMsg = "tjq: " ++ perr }
+        | @result.Ok flt ->
+          let ctx = @eval.newEvalCtx opts.vars
+          let emittedCount = @ref.new 0
+          let lastTruthy = @ref.new 0
+          let inputs = if @array.len opts.files == 0 then @array.fromList ["-"] else opts.files
+          let runRes =
+            if opts.nullInput then
+              evalDocInto ctx flt @json.JdNull opts outBuf emittedCount lastTruthy liveFlush
+            else if opts.slurp then
+              let acc = @mutableArray.new ()
+              match collectSlurpFiles inputs 0 (@array.len inputs) acc with
+                | @result.Err e -> @result.Err e
+                | @result.Ok _ ->
+                  evalDocInto ctx flt (@json.JdArray (@mutableArray.toArray acc)) opts outBuf emittedCount lastTruthy liveFlush
+            else
+              processFilesLoop ctx flt inputs 0 (@array.len inputs) opts outBuf emittedCount lastTruthy liveFlush
+          let _ = if liveFlush then flushOutBuf outBuf true else ()
+          match runRes with
+            | @result.Err e -> TjqResult { exitCode = 5, stderrMsg = "tjq: " ++ e }
+            | @result.Ok _ ->
+              if opts.exitStatus then
+                if @ref.get emittedCount == 0 then
+                  TjqResult { exitCode = 4, stderrMsg = "" }
+                else if @ref.get lastTruthy == 1 then
+                  TjqResult { exitCode = 0, stderrMsg = "" }
+                else
+                  TjqResult { exitCode = 1, stderrMsg = "" }
+              else
+                TjqResult { exitCode = 0, stderrMsg = "" }
+
+pub fn main () =
+  let argv = @array.fromList (@env.args ())
+  let outBuf = @mutableBuffer.withCapacity 65536
+  let res =
+    runTjq argv outBuf true
+      |> Effect.provide @fs_walk.LiveFsMetadataLayer
+  let _ = if @str.len res.stderrMsg > 0 then @io.eprintln res.stderrMsg else ()
+  if res.exitCode != 0 then @proc.setExitCode res.exitCode else ()
