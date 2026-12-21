@@ -364,8 +364,105 @@ fn fillExportSymSet xs i n out =
     let _ = @mutableMap.set out (@list.get xs i).cSymbol 1
     fillExportSymSet xs (i + 1) n out
 
-fn emitFnExportsPkg : MutableBuffer -> MutableMap String Int -> @typ.CheckedPkg -> Int -> Int -> Unit
-fn emitFnExportsPkg b exportSyms pkg i n =
+fn isSuspendingBuiltinName : String -> Bool
+fn isSuspendingBuiltinName name =
+  name == "clock.sleepMs" || name == "clock.timeout" || name == "schedule.retry" ||
+  name == "fiber.fork" || name == "fiber.join" || name == "fiber.zip" ||
+  name == "fiber.all" || name == "fiber.race" ||
+  name == "deferred.await" || name == "queue.offer" || name == "queue.take" ||
+  name == "semaphore.acquire" || name == "semaphore.withPermits"
+
+fn jwStmtIsAsync : @mir.MirStmt -> MutableMap String Int -> Bool -> Bool
+fn jwStmtIsAsync s asyncSyms anyClosAsync =
+  match s with
+    | @mir.MCallBuiltin _ name _ _ -> isSuspendingBuiltinName name
+    | @mir.MCallBuiltinUnchecked _ name _ _ -> isSuspendingBuiltinName name
+    | @mir.MCapGetOp _ _ _ _ -> true
+    | @mir.MConstStr _ lit -> lit == "__TKY_WASM_HTTP_FETCH_V1__:"
+    | @mir.MCallDirect _ sym _ _ -> @mutableMap.has asyncSyms sym
+    | @mir.MMakeClosure _ sym _ -> @mutableMap.has asyncSyms sym
+    | @mir.MCallClosure _ _ _ _ -> anyClosAsync
+    | @mir.MIf _ tb eb _ _ _ ->
+      jwStmtsAreAsync tb 0 (@list.len tb) asyncSyms anyClosAsync ||
+      jwStmtsAreAsync eb 0 (@list.len eb) asyncSyms anyClosAsync
+    | @mir.MMatch _ arms _ -> jwMatchArmsAreAsync arms 0 (@list.len arms) asyncSyms anyClosAsync
+    | @mir.MCatch tb _ _ arms _ ->
+      jwStmtsAreAsync tb 0 (@list.len tb) asyncSyms anyClosAsync ||
+      jwCatchArmsAreAsync arms 0 (@list.len arms) asyncSyms anyClosAsync
+    | @mir.MWithLayerEnv _ _ _ body -> jwStmtsAreAsync body 0 (@list.len body) asyncSyms anyClosAsync
+    | @mir.MStripMinedLoop _ _ _ _ _ body -> jwStmtsAreAsync body 0 (@list.len body) asyncSyms anyClosAsync
+    | _ -> false
+
+fn jwStmtsAreAsync : List @mir.MirStmt -> Int -> Int -> MutableMap String Int -> Bool -> Bool
+fn jwStmtsAreAsync stmts i n asyncSyms anyClosAsync =
+  if i >= n then false
+  else if jwStmtIsAsync (@list.get stmts i) asyncSyms anyClosAsync then true
+  else jwStmtsAreAsync stmts (i + 1) n asyncSyms anyClosAsync
+
+fn jwMatchArmsAreAsync : List @mir.MirMatchArm -> Int -> Int -> MutableMap String Int -> Bool -> Bool
+fn jwMatchArmsAreAsync arms i n asyncSyms anyClosAsync =
+  if i >= n then false
+  else
+    let b = (@list.get arms i).body
+    if jwStmtsAreAsync b 0 (@list.len b) asyncSyms anyClosAsync then true
+    else jwMatchArmsAreAsync arms (i + 1) n asyncSyms anyClosAsync
+
+fn jwCatchArmsAreAsync : List @mir.MirCatchArm -> Int -> Int -> MutableMap String Int -> Bool -> Bool
+fn jwCatchArmsAreAsync arms i n asyncSyms anyClosAsync =
+  if i >= n then false
+  else
+    let b = (@list.get arms i).body
+    if jwStmtsAreAsync b 0 (@list.len b) asyncSyms anyClosAsync then true
+    else jwCatchArmsAreAsync arms (i + 1) n asyncSyms anyClosAsync
+
+fn jwAnyClosMarkedAsync : List @mir.MirClosureFn -> Int -> Int -> MutableMap String Int -> Bool
+fn jwAnyClosMarkedAsync cs i n asyncSyms =
+  if i >= n then false
+  else if @mutableMap.has asyncSyms (@list.get cs i).symbol then true
+  else jwAnyClosMarkedAsync cs (i + 1) n asyncSyms
+
+fn jwPropAsyncFns : List @mir.MirFn -> Int -> Int -> MutableMap String Int -> Bool -> Bool
+fn jwPropAsyncFns fns i n asyncSyms anyClosAsync =
+  if i >= n then false
+  else
+    let f = @list.get fns i
+    let added =
+      if not (@mutableMap.has asyncSyms f.symbol) && jwStmtsAreAsync f.body 0 (@list.len f.body) asyncSyms anyClosAsync then
+        let _ = @mutableMap.set asyncSyms f.symbol 1
+        true
+      else false
+    let rest = jwPropAsyncFns fns (i + 1) n asyncSyms anyClosAsync
+    added || rest
+
+fn jwPropAsyncClos : List @mir.MirClosureFn -> Int -> Int -> MutableMap String Int -> Bool -> Bool
+fn jwPropAsyncClos cs i n asyncSyms anyClosAsync =
+  if i >= n then false
+  else
+    let c = @list.get cs i
+    let added =
+      if not (@mutableMap.has asyncSyms c.symbol) && jwStmtsAreAsync c.body 0 (@list.len c.body) asyncSyms anyClosAsync then
+        let _ = @mutableMap.set asyncSyms c.symbol 1
+        true
+      else false
+    let rest = jwPropAsyncClos cs (i + 1) n asyncSyms anyClosAsync
+    added || rest
+
+fn jwComputeAsyncLoop : @mir.MirProgram -> MutableMap String Int -> Unit
+fn jwComputeAsyncLoop prog asyncSyms =
+  let anyClosAsync = jwAnyClosMarkedAsync prog.closures 0 (@list.len prog.closures) asyncSyms
+  let c1 = jwPropAsyncClos prog.closures 0 (@list.len prog.closures) asyncSyms anyClosAsync
+  let anyClosAsync2 = anyClosAsync || c1
+  let c2 = jwPropAsyncFns prog.functions 0 (@list.len prog.functions) asyncSyms anyClosAsync2
+  if c1 || c2 then jwComputeAsyncLoop prog asyncSyms else ()
+
+fn computeAsyncSymSet : @mir.MirProgram -> MutableMap String Int
+fn computeAsyncSymSet prog =
+  let asyncSyms = @mutableMap.new ()
+  let _ = jwComputeAsyncLoop prog asyncSyms
+  asyncSyms
+
+fn emitFnExportsPkg : MutableBuffer -> MutableMap String Int -> MutableMap String Int -> @typ.CheckedPkg -> Int -> Int -> Unit
+fn emitFnExportsPkg b exportSyms asyncSyms pkg i n =
   if i >= n then ()
   else
     let fname = @list.get pkg.fnNames i
@@ -379,10 +476,15 @@ fn emitFnExportsPkg b exportSyms pkg i n =
           else lastPathSeg pkg.path ++ "_" ++ fname
         let pcount = @int.toString (@list.len finfo.params)
         let ucaps = collectUserCaps finfo.effects.caps
+        let isSync = @list.len ucaps == 0 && not (@mutableMap.has asyncSyms sym)
+        let canFail = @mutableMap.len finfo.effects.errors > 0
         let qName = jsQuote jsName
         let qSym = jsQuote sym
         let _ =
-          if @list.len ucaps == 0 then
+          if isSync then
+            let failFlag = if canFail then "true" else "false"
+            wl b ("  effects[" ++ qName ++ "] = (...args) => invokeSyncEffect(" ++ qSym ++ ", args, " ++ pcount ++ ", " ++ failFlag ++ ");")
+          else if @list.len ucaps == 0 then
             wl b ("  effects[" ++ qName ++ "] = (...args) => invokeEffect(" ++ qSym ++ ", args, [], " ++ pcount ++ ");")
           else
             let _ = wl b ("  effects[" ++ qName ++ "] = (...args) => Effect.gen(function* () {")
@@ -391,23 +493,24 @@ fn emitFnExportsPkg b exportSyms pkg i n =
             let _ = wl b ("    return yield* invokeEffect(" ++ qSym ++ ", args, __caps, " ++ pcount ++ ");")
             wl b "  });"
         wl b ("  fn[" ++ qName ++ "] = (...args) => invokeRaw(" ++ qSym ++ ", args, [], " ++ pcount ++ ");")
-    emitFnExportsPkg b exportSyms pkg (i + 1) n
+    emitFnExportsPkg b exportSyms asyncSyms pkg (i + 1) n
 
-fn emitFnExportsPkgs : MutableBuffer -> MutableMap String Int -> List @typ.CheckedPkg -> Int -> Int -> Unit
-fn emitFnExportsPkgs b exportSyms pkgs i n =
+fn emitFnExportsPkgs : MutableBuffer -> MutableMap String Int -> MutableMap String Int -> List @typ.CheckedPkg -> Int -> Int -> Unit
+fn emitFnExportsPkgs b exportSyms asyncSyms pkgs i n =
   if i >= n then ()
   else
     let pkg = @list.get pkgs i
     let _ =
       if pkg.isStd then ()
-      else emitFnExportsPkg b exportSyms pkg 0 (@list.len pkg.fnNames)
-    emitFnExportsPkgs b exportSyms pkgs (i + 1) n
+      else emitFnExportsPkg b exportSyms asyncSyms pkg 0 (@list.len pkg.fnNames)
+    emitFnExportsPkgs b exportSyms asyncSyms pkgs (i + 1) n
 
 fn buildFnExportsJs : @mir.MirProgram -> @typ.CheckedWorkspace -> String
 fn buildFnExportsJs prog ws =
   let b = @mutableBuffer.new ()
   let exportSyms = buildExportSymSet prog
-  let _ = emitFnExportsPkgs b exportSyms ws.packages 0 (@list.len ws.packages)
+  let asyncSyms = computeAsyncSymSet prog
+  let _ = emitFnExportsPkgs b exportSyms asyncSyms ws.packages 0 (@list.len ws.packages)
   @mutableBuffer.toString b
 
 -- ---- Conditional JS Section Emitters ----
@@ -1695,6 +1798,62 @@ fn emitInvokeAndExportsJs b prog ws feat =
   let _ = wl b "    throw new Error(\"Tsukuyomi fiber interrupted\");"
   let _ = wl b "  }"
   let _ = wl b ""
+  let _ = wl b "  function invokeSyncOnce(symbol, jsArgs = [], expectedParams = null) {"
+  let _ = wl b "    const rawFn = rt.exports[symbol];"
+  let _ = wl b "    if (typeof rawFn !== \"function\") {"
+  let _ = wl b "      throw new Error(`Wasm export not found: ${symbol}`);"
+  let _ = wl b "    }"
+  let _ = wl b "    const ctx = rt.exports.tky_wasm_fiber_ctx_new();"
+  let _ = wl b "    const env = rt.exports.tky_wasm_env_new();"
+  let _ = wl b "    const outPtr = rt.exports.tky_wasm_alloc_raw(16, 8);"
+  let _ = wl b "    writeVal(outPtr, TKY_TAG_UNIT, 0n);"
+  let _ = wl b "    const paddedArgs ="
+  let _ = wl b "      expectedParams !== null && jsArgs.length < expectedParams"
+  let _ = wl b "        ? [...jsArgs, ...Array(expectedParams - jsArgs.length).fill(undefined)]"
+  let _ = wl b "        : jsArgs;"
+  let _ = wl b "    const encodedArgs = paddedArgs.map((a) => encodeVal(a));"
+  let _ = wl b "    const flatArgs = [];"
+  let _ = wl b "    for (const e of encodedArgs) {"
+  let _ = wl b "      flatArgs.push(e.tag, e.val);"
+  let _ = wl b "    }"
+  let _ = wl b "    try {"
+  let _ = wl b "      const status = rawFn(ctx, env, ...flatArgs, outPtr);"
+  let _ = wl b "      const outVal = readVal(outPtr);"
+  let _ = wl b "      const decoded = decodeVal(outVal.tag, outVal.val);"
+  let _ = wl b "      rt.exports.tky_wasm_release(outVal.tag, outVal.val);"
+  let _ = wl b "      return { status, decoded };"
+  let _ = wl b "    } finally {"
+  let _ = wl b "      for (const e of encodedArgs) rt.exports.tky_wasm_release(e.tag, e.val);"
+  let _ = wl b "      rt.exports.tky_wasm_free_raw(outPtr);"
+  let _ = wl b "      rt.exports.tky_wasm_env_free(env);"
+  let _ = wl b "      rt.exports.tky_wasm_fiber_ctx_free(ctx);"
+  let _ = wl b "    }"
+  let _ = wl b "  }"
+  let _ = wl b ""
+  let _ = wl b "  function invokeSyncEffect(symbol, jsArgs = [], expectedParams = null, canFail = false) {"
+  let _ = wl b "    if (!canFail) {"
+  let _ = wl b "      return Effect.suspend(() => {"
+  let _ = wl b "        if (rt.fiberByCtx.size > 0) {"
+  let _ = wl b "          return invokeEffect(symbol, jsArgs, [], expectedParams);"
+  let _ = wl b "        }"
+  let _ = wl b "        return Effect.sync(() => {"
+  let _ = wl b "          const res = invokeSyncOnce(symbol, jsArgs, expectedParams);"
+  let _ = wl b "          if (res.status === TKY_DONE_OK) return res.decoded;"
+  let _ = wl b "          throw res.decoded;"
+  let _ = wl b "        });"
+  let _ = wl b "      });"
+  let _ = wl b "    }"
+  let _ = wl b "    return Effect.suspend(() => {"
+  let _ = wl b "      if (rt.fiberByCtx.size > 0) {"
+  let _ = wl b "        return invokeEffect(symbol, jsArgs, [], expectedParams);"
+  let _ = wl b "      }"
+  let _ = wl b "      const res = invokeSyncOnce(symbol, jsArgs, expectedParams);"
+  let _ = wl b "      if (res.status === TKY_DONE_OK) return Effect.succeed(res.decoded);"
+  let _ = wl b "      if (res.status === TKY_DONE_ERR) return Effect.fail(res.decoded);"
+  let _ = wl b "      return Effect.interrupt;"
+  let _ = wl b "    });"
+  let _ = wl b "  }"
+  let _ = wl b ""
   let _ = wl b "  function invokeEffect(symbol, jsArgs = [], capBindings = [], expectedParams = null) {"
   let _ = wl b "    return Effect.callback((resume, signal) => {"
   let _ = wl b "      const promisingFn = getPromisingExport(symbol);"
@@ -2119,7 +2278,7 @@ fn buildMjs prog ws wasmFilename feat =
   let _ = wl b "  const { instance } = await WebAssembly.instantiate(wasmBytes, imports);"
   let _ = wl b "  rt.exports = instance.exports;"
   let _ = wl b "  rt.memory = instance.exports.memory;"
-  let _ = wl b "  rt.runThunkPromising = WebAssembly.promising(instance.exports.tky_wasm_run_thunk);"
+  let _ = wl b "  rt.runThunkPromising = typeof instance.exports.tky_wasm_run_thunk === \"function\" ? WebAssembly.promising(instance.exports.tky_wasm_run_thunk) : null;"
   let _ = wl b ""
   let _ = emitBuildEnvJs b feat.hasUserCaps
   let _ = wl b ""

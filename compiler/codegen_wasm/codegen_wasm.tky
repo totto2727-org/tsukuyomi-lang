@@ -175,6 +175,8 @@ record WasmEmit {
   fnIdx : MutableMap String Int,
   fastFns : MutableMap String @mir.MirFnFastMeta,
   fastFnIdx : MutableMap String Int,
+  fastPureFnIdx : MutableMap String Int,
+  fastPureNeedsCtx : MutableMap String Int,
   closTabIdx : MutableMap String Int,
   frame : FramePlan,
   isClosure : Bool,
@@ -592,7 +594,8 @@ fn emitWasmCatch e tryBody tryVal errLocal arms dst =
   let newStack = cloneWasmCatchStack e.catchStack
   let _ = @mutableArray.push newStack (WasmCatchFrame { handlerDepth = handlerDepth, errLocal = errLocal })
   let inner = WasmEmit {
-    fb = e.fb, rt = e.rt, si = e.si, fnIdx = e.fnIdx, fastFns = e.fastFns, fastFnIdx = e.fastFnIdx, closTabIdx = e.closTabIdx,
+    fb = e.fb, rt = e.rt, si = e.si, fnIdx = e.fnIdx, fastFns = e.fastFns, fastFnIdx = e.fastFnIdx,
+    fastPureFnIdx = e.fastPureFnIdx, fastPureNeedsCtx = e.fastPureNeedsCtx, closTabIdx = e.closTabIdx,
     frame = e.frame, isClosure = e.isClosure, fnSym = e.fnSym, paramCount = e.paramCount,
     ownedParamsLocal = e.ownedParamsLocal, taTag = e.taTag, taVal = e.taVal, tailLoopDepth = (-1),
     outParam = e.outParam, stLocal = e.stLocal,
@@ -745,9 +748,27 @@ fn emitWasmStmt e stmt =
       if @str.len envVar == 0 && @mutableMap.has e.fastFnIdx sym then
         let fm = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
         let fidx = @mutableMap.getOr e.fastFnIdx sym 0
-        let _ = localGet e.fb 0
-        let _ = pushNormalToFastArgs e args fm.paramTys 0 (@list.len args)
-        let _ = callFn e.fb fidx
+        let _ =
+          if @mutableMap.has e.fastPureFnIdx sym then
+            let pidx = @mutableMap.getOr e.fastPureFnIdx sym fidx
+            let _ = globalGet e.fb e.rt.gNeedSafepoint
+            let _ = op e.fb 69
+            let _ =
+              match fm.retTy with
+                | @mir.MvUnit -> ifEmpty e.fb
+                | @mir.MvInt -> ifI64 e.fb
+                | _ -> ifI32 e.fb
+            let _ = pushNormalToFastArgs e args fm.paramTys 0 (@list.len args)
+            let _ = callFn e.fb pidx
+            let _ = elseOp e.fb
+            let _ = localGet e.fb 0
+            let _ = pushNormalToFastArgs e args fm.paramTys 0 (@list.len args)
+            let _ = callFn e.fb fidx
+            endOp e.fb
+          else
+            let _ = localGet e.fb 0
+            let _ = pushNormalToFastArgs e args fm.paramTys 0 (@list.len args)
+            callFn e.fb fidx
         match fm.retTy with
           | @mir.MvUnit ->
             let _ = localGet e.fb 0
@@ -3115,8 +3136,8 @@ fn releaseLocalsLoop fb rt vTag vVal lo hi =
       let _ = releaseLocalsLoop fb rt vTag vVal lo mid
       releaseLocalsLoop fb rt vTag vVal mid hi
 
-fn emitMirBody : WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> Bool -> String -> Int -> Int -> List @mir.MirStmt -> Int -> FuncBuf
-fn emitMirBody rt si fnIdx fastFns fastFnIdx closTabIdx isClosure fnSym paramCount localsCount stmts retLocal =
+fn emitMirBody : WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> String -> Int -> Int -> List @mir.MirStmt -> Int -> FuncBuf
+fn emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx isClosure fnSym paramCount localsCount stmts retLocal =
   let frame = computeFramePlan stmts
   let totalParams = if isClosure then 6 else 2 + paramCount * 2 + 1
   let outParam = if isClosure then 5 else totalParams - 1
@@ -3159,7 +3180,8 @@ fn emitMirBody rt si fnIdx fastFns fastFnIdx closTabIdx isClosure fnSym paramCou
   let cleanupDepth = blockEmpty fb
   let tailLoopDepth = if useTailLoop then loopEmpty fb else (-1)
   let em = WasmEmit {
-    fb = fb, rt = rt, si = si, fnIdx = fnIdx, fastFns = fastFns, fastFnIdx = fastFnIdx, closTabIdx = closTabIdx,
+    fb = fb, rt = rt, si = si, fnIdx = fnIdx, fastFns = fastFns, fastFnIdx = fastFnIdx,
+    fastPureFnIdx = fastPureFnIdx, fastPureNeedsCtx = fastPureNeedsCtx, closTabIdx = closTabIdx,
     frame = frame, isClosure = isClosure, fnSym = fnSym, paramCount = paramCount,
     ownedParamsLocal = ownedParamsLocal, taTag = taTag, taVal = taVal, tailLoopDepth = tailLoopDepth,
     outParam = outParam, stLocal = stLocal,
@@ -3225,8 +3247,71 @@ fn declareAllClosures m cs i n closTabIdx closFidxs =
     let _ = @mutableArray.push closFidxs fidx
     declareAllClosures m cs (i + 1) n closTabIdx closFidxs
 
-fn declareAllFns : WasmMod -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> Bool -> List @mir.MirFn -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableArray Int -> Unit
-fn declareAllFns m fastFns exportSyms exportAll fns lo hi fnIdx fastFnIdx fidxs =
+fn stmtCallsAnyInSet : @mir.MirStmt -> MutableMap String Int -> Bool
+fn stmtCallsAnyInSet s needsCtx =
+  match s with
+    | @mir.MCallDirect _ sym _ _ -> @mutableMap.has needsCtx sym
+    | @mir.MIf _ tb eb _ _ _ ->
+      stmtsCallAnyInSet tb 0 (@list.len tb) needsCtx || stmtsCallAnyInSet eb 0 (@list.len eb) needsCtx
+    | @mir.MMatch _ arms _ -> armsCallAnyInSet arms 0 (@list.len arms) needsCtx
+    | _ -> false
+
+fn stmtsCallAnyInSet : List @mir.MirStmt -> Int -> Int -> MutableMap String Int -> Bool
+fn stmtsCallAnyInSet stmts i n needsCtx =
+  if i >= n then false
+  else if stmtCallsAnyInSet (@list.get stmts i) needsCtx then true
+  else stmtsCallAnyInSet stmts (i + 1) n needsCtx
+
+fn armsCallAnyInSet : List @mir.MirMatchArm -> Int -> Int -> MutableMap String Int -> Bool
+fn armsCallAnyInSet arms i n needsCtx =
+  if i >= n then false
+  else
+    let b = (@list.get arms i).body
+    if stmtsCallAnyInSet b 0 (@list.len b) needsCtx then true
+    else armsCallAnyInSet arms (i + 1) n needsCtx
+
+fn seedFastPureNeedsCtx : List @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> Int -> Int -> MutableMap String Int -> Unit
+fn seedFastPureNeedsCtx fns fastFns i n needsCtx =
+  if i >= n then ()
+  else
+    let f = @list.get fns i
+    let _ =
+      if @mutableMap.has fastFns f.symbol then
+        let fm = @mutableMap.getOr fastFns f.symbol (fastDummyMeta ())
+        if fastFnDirectNeedsFrame f fm then @mutableMap.set needsCtx f.symbol 1 else ()
+      else ()
+    seedFastPureNeedsCtx fns fastFns (i + 1) n needsCtx
+
+fn propFastPureNeedsCtxPass : List @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> Int -> Int -> MutableMap String Int -> Bool
+fn propFastPureNeedsCtxPass fns fastFns i n needsCtx =
+  if i >= n then false
+  else
+    let f = @list.get fns i
+    let added =
+      if @mutableMap.has fastFns f.symbol && not (@mutableMap.has needsCtx f.symbol) then
+        if stmtsCallAnyInSet f.body 0 (@list.len f.body) needsCtx then
+          let _ = @mutableMap.set needsCtx f.symbol 1
+          true
+        else false
+      else false
+    let rest = propFastPureNeedsCtxPass fns fastFns (i + 1) n needsCtx
+    added || rest
+
+fn propFastPureNeedsCtxLoop : List @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> Unit
+fn propFastPureNeedsCtxLoop fns fastFns needsCtx =
+  if propFastPureNeedsCtxPass fns fastFns 0 (@list.len fns) needsCtx then
+    propFastPureNeedsCtxLoop fns fastFns needsCtx
+  else ()
+
+fn computeFastPureNeedsCtx : List @mir.MirFn -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int
+fn computeFastPureNeedsCtx fns fastFns =
+  let needsCtx = @mutableMap.new ()
+  let _ = seedFastPureNeedsCtx fns fastFns 0 (@list.len fns) needsCtx
+  let _ = propFastPureNeedsCtxLoop fns fastFns needsCtx
+  needsCtx
+
+fn declareAllFns : WasmMod -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> Bool -> List @mir.MirFn -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray Int -> Unit
+fn declareAllFns m fastFns fastPureNeedsCtx exportSyms exportAll fns lo hi fnIdx fastFnIdx fastPureFnIdx fidxs =
   if lo >= hi then ()
   else
     if hi - lo == 1 then
@@ -3248,13 +3333,19 @@ fn declareAllFns m fastFns exportSyms exportAll fns lo hi fnIdx fastFnIdx fidxs 
           let _ = @mutableArray.push fpvec (vtI32 ())
           let _ = pushFastParamWasmTys fpvec fm.paramTys 0 (@list.len fm.paramTys)
           let ffidx = declareFunc m (@mutableArray.toList fpvec) (fastRetWasmTys fm.retTy)
-          @mutableMap.set fastFnIdx f.symbol ffidx
+          let _ = @mutableMap.set fastFnIdx f.symbol ffidx
+          if not (@mutableMap.has fastPureNeedsCtx f.symbol) then
+            let ppvec = @mutableArray.new ()
+            let _ = pushFastParamWasmTys ppvec fm.paramTys 0 (@list.len fm.paramTys)
+            let pfidx = declareFunc m (@mutableArray.toList ppvec) (fastRetWasmTys fm.retTy)
+            @mutableMap.set fastPureFnIdx f.symbol pfidx
+          else ()
         else ()
       @mutableArray.push fidxs fidx
     else
       let mid = lo + (hi - lo) / 2
-      let _ = declareAllFns m fastFns exportSyms exportAll fns lo mid fnIdx fastFnIdx fidxs
-      declareAllFns m fastFns exportSyms exportAll fns mid hi fnIdx fastFnIdx fidxs
+      let _ = declareAllFns m fastFns fastPureNeedsCtx exportSyms exportAll fns lo mid fnIdx fastFnIdx fastPureFnIdx fidxs
+      declareAllFns m fastFns fastPureNeedsCtx exportSyms exportAll fns mid hi fnIdx fastFnIdx fastPureFnIdx fidxs
 
 fn addExportList : List @mir.MirExport -> Int -> Int -> MutableMap String Int -> Unit
 fn addExportList exps i n out =
@@ -3278,21 +3369,21 @@ fn pushFastParamWasmTys out ptys i n =
     let _ = @mutableArray.push out (fastValWasmTy (@list.get ptys i))
     pushFastParamWasmTys out ptys (i + 1) n
 
-fn emitAllClosures : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> List @mir.MirClosureFn -> MutableArray Int -> Int -> Int -> Unit
-fn emitAllClosures m rt si fnIdx fastFns fastFnIdx closTabIdx cs fidxs lo hi =
+fn emitAllClosures : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirClosureFn -> MutableArray Int -> Int -> Int -> Unit
+fn emitAllClosures m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs lo hi =
   if lo >= hi then ()
   else
     if hi - lo == 1 then
       let c = @list.get cs lo
-      let fb = emitMirBody rt si fnIdx fastFns fastFnIdx closTabIdx true "" 0 c.localsCount c.body c.retLocal
+      let fb = emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx true "" 0 c.localsCount c.body c.retLocal
       defineFunc m (@mutableArray.get fidxs lo) fb
     else
       let mid = lo + (hi - lo) / 2
-      let _ = emitAllClosures m rt si fnIdx fastFns fastFnIdx closTabIdx cs fidxs lo mid
-      emitAllClosures m rt si fnIdx fastFns fastFnIdx closTabIdx cs fidxs mid hi
+      let _ = emitAllClosures m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs lo mid
+      emitAllClosures m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs mid hi
 
-fn emitAllFns : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> List @mir.MirFn -> MutableArray Int -> Int -> Int -> Unit
-fn emitAllFns m rt si fnIdx fastFns fastFnIdx closTabIdx fns fidxs lo hi =
+fn emitAllFns : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirFn -> MutableArray Int -> Int -> Int -> Unit
+fn emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs lo hi =
   if lo >= hi then ()
   else
     if hi - lo == 1 then
@@ -3300,17 +3391,24 @@ fn emitAllFns m rt si fnIdx fastFns fastFnIdx closTabIdx fns fidxs lo hi =
       if @mutableMap.has fastFnIdx f.symbol then
         let fm = @mutableMap.getOr fastFns f.symbol (fastDummyMeta ())
         let ffidx = @mutableMap.getOr fastFnIdx f.symbol 0
-        let fastFb = emitFastWasmFn rt si fastFns fastFnIdx f fm
+        let fastFb = emitFastWasmFnMode rt si fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx false f fm
         let _ = defineFunc m ffidx fastFb
-        let wrapFb = emitFastWasmWrapper rt ffidx f fm
+        let hasPure = @mutableMap.has fastPureFnIdx f.symbol
+        let pfidx = @mutableMap.getOr fastPureFnIdx f.symbol (-1)
+        let _ =
+          if hasPure then
+            let pureFb = emitFastWasmFnMode rt si fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx true f fm
+            defineFunc m pfidx pureFb
+          else ()
+        let wrapFb = emitFastWasmWrapper rt ffidx pfidx f fm
         defineFunc m (@mutableArray.get fidxs lo) wrapFb
       else
-        let fb = emitMirBody rt si fnIdx fastFns fastFnIdx closTabIdx false f.symbol f.paramCount f.localsCount f.body f.retLocal
+        let fb = emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx false f.symbol f.paramCount f.localsCount f.body f.retLocal
         defineFunc m (@mutableArray.get fidxs lo) fb
     else
       let mid = lo + (hi - lo) / 2
-      let _ = emitAllFns m rt si fnIdx fastFns fastFnIdx closTabIdx fns fidxs lo mid
-      emitAllFns m rt si fnIdx fastFns fastFnIdx closTabIdx fns fidxs mid hi
+      let _ = emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs lo mid
+      emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs mid hi
 
 fn moduleStem : String -> String
 fn moduleStem modName =
@@ -3375,13 +3473,16 @@ fn encodeWasmModuleBuffer prog meta rtStats =
     let _ = declareAllClosures m prog.closures 0 (@list.len prog.closures) closTabIdx closFidxs
     let fnIdx = @mutableMap.new ()
     let fastFnIdx = @mutableMap.new ()
+    let fastPureFnIdx = @mutableMap.new ()
+    let fastPureNeedsCtx = computeFastPureNeedsCtx prog.functions meta.fastFns
     let fnFidxs = @mutableArray.new ()
     let (exportSyms, exportAll) = buildWasmExportSet prog
-    let _ = declareAllFns m meta.fastFns exportSyms exportAll prog.functions 0 (@list.len prog.functions) fnIdx fastFnIdx fnFidxs
+    let _ = declareAllFns m meta.fastFns fastPureNeedsCtx exportSyms exportAll prog.functions 0 (@list.len prog.functions) fnIdx fastFnIdx fastPureFnIdx fnFidxs
     let _ = emitRtBodies m rt stdFeat
-    let _ = emitAllClosures m rt si fnIdx meta.fastFns fastFnIdx closTabIdx prog.closures closFidxs 0 (@list.len prog.closures)
-    let _ = emitAllFns m rt si fnIdx meta.fastFns fastFnIdx closTabIdx prog.functions fnFidxs 0 (@list.len prog.functions)
-    encodeModule m
+    let _ = emitAllClosures m rt si fnIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures closFidxs 0 (@list.len prog.closures)
+    let _ = emitAllFns m rt si fnIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.functions fnFidxs 0 (@list.len prog.functions)
+    let compactMod = dceWasmModule m
+    encodeModule compactMod
 
 pub fn emitWasmDirectWithWsAndMeta :
   @mir.MirProgram -> @mir.MirOptMeta -> @typ.CheckedWorkspace -> String -> String -> Bool -> String -> String -> Bool -> Unit ! [IoError] with { Fs }
