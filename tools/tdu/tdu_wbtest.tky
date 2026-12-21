@@ -1,0 +1,148 @@
+-- Whitebox tests for tdu block rounding, hardlink deduplication (seq & parallel),
+-- diskBytes vs apparentSize, -x device filter, --exclude, visual bars, and live du -k parity.
+
+layer TduMockTermConfig : @term.MockTerminalConfig = {
+  options = \() -> @term.MockTerminalOptions {
+    stdoutTty = false,
+    stderrTty = false,
+    noColor = "",
+    term = "xterm-256color",
+    clicolorForce = ""
+  }
+}
+
+fn mockSetFileStat : @fs_walk.MockFsStore -> String -> Int -> Int -> Int -> Int -> Unit
+fn mockSetFileStat store path sizeBytes diskBytes dev nlink =
+  let emptyStat = @fs_walk.FileStat {
+    exists = false,
+    kind = @fs_walk.OtherKind,
+    sizeBytes = 0,
+    diskBytes = 0,
+    dev = 0,
+    ino = 0,
+    nlink = 0,
+    mode = 0,
+    mtimeMs = 0
+  }
+  let fallback = @fs_walk.MockFsNode {
+    stat = emptyStat,
+    content = @mutableBuffer.new (),
+    children = @mutableArray.new (),
+    target = ""
+  }
+  let node = @mutableMap.getOr store.nodes path fallback
+  let st = node.stat
+  let nextStat = @fs_walk.FileStat {
+    exists = st.exists,
+    kind = st.kind,
+    sizeBytes = sizeBytes,
+    diskBytes = diskBytes,
+    dev = dev,
+    ino = st.ino,
+    nlink = nlink,
+    mode = st.mode,
+    mtimeMs = st.mtimeMs
+  }
+  let nextNode = @fs_walk.MockFsNode {
+    stat = nextStat,
+    content = node.content,
+    children = node.children,
+    target = node.target
+  }
+  @mutableMap.set store.nodes path nextNode
+
+layer TduMockFsSeed : @fs_walk.MockFsSeed = {
+  buildStore = \() ->
+    let store = @fs_walk.newMockFsStore ()
+    let _ = @fs_walk.mockAddDir store "tree"
+    let _ = @fs_walk.mockAddDir store "tree/a"
+    let _ = @fs_walk.mockAddDir store "tree/b"
+    let _ = @fs_walk.mockAddDir store "tree/skip"
+    let _ = @fs_walk.mockAddDir store "tree/mnt"
+    let _ = @fs_walk.mockAddFile store "tree/a/shared.bin" "abcd"
+    let _ = mockSetFileStat store "tree/a/shared.bin" 100 4096 1 2
+    let _ = @fs_walk.mockAddHardlink store "tree/b/shared_hl.bin" "tree/a/shared.bin"
+    let _ = @fs_walk.mockAddFile store "tree/a/only_a.bin" "12345"
+    let _ = mockSetFileStat store "tree/a/only_a.bin" 1500 4096 1 1
+    let _ = @fs_walk.mockAddFile store "tree/b/only_b.bin" "123"
+    let _ = mockSetFileStat store "tree/b/only_b.bin" 500 1024 1 1
+    let _ = @fs_walk.mockAddFile store "tree/skip/ignored.bin" "x"
+    let _ = mockSetFileStat store "tree/skip/ignored.bin" 9999 16384 1 1
+    let _ = @fs_walk.mockAddFile store "tree/mnt/foreign.bin" "f"
+    let _ = mockSetFileStat store "tree/mnt/foreign.bin" 8192 8192 2 1
+    let _ = @fs_walk.mockAddSymlink store "tree/sym_dir" "tree/a"
+    store
+}
+
+fn runMockTdu : Array String -> (Int, String, String)
+fn runMockTdu argv =
+  let fsLayer =
+    TduMockFsSeed
+      |> Layer.provideMerge @fs_walk.MockFsStoreLayer
+      |> Layer.provideMerge @fs_walk.MockFsMetadataLayer
+  let termLayer =
+    TduMockTermConfig
+      |> Layer.provideMerge @term.MockTerminalStoreLayer
+      |> Layer.provideMerge @term.MockTerminalLayer
+  (
+    let rc = runTdu argv
+    (rc, @term.readMockStdout (), @term.readMockStderr ())
+  )
+    |> Effect.provide fsLayer
+    |> Effect.provide termLayer
+
+test "tdu rounds partial 1024-byte blocks matching macOS du -k" =
+  let _ = @test.assertEq (bytesTo1024Blocks 0) 0
+  let _ = @test.assertEq (bytesTo1024Blocks 1) 1
+  let _ = @test.assertEq (bytesTo1024Blocks 512) 1
+  let _ = @test.assertEq (bytesTo1024Blocks 1024) 1
+  let _ = @test.assertEq (bytesTo1024Blocks 1025) 2
+  let _ = @test.assertEq (bytesTo1024Blocks 1536) 2
+  @test.assertEq (bytesTo1024Blocks 4096) 4
+
+test "tdu deduplicates hardlinks sequentially and in parallel and respects -b, -x, --exclude" =
+  -- Without skip/mnt: a/only_a (4096) + a/shared (4096) + b/only_b (1024) = 9216B -> 9 KiB blocks
+  let (rcSeq, outSeq, _) = runMockTdu (@array.fromList ["-k", "-s", "-x", "--exclude", "skip", "-j", "1", "tree"])
+  let (rcPar, outPar, _) = runMockTdu (@array.fromList ["-k", "-s", "-x", "--exclude", "skip", "-j", "4", "tree"])
+  let _ = @test.assertEq rcSeq 0
+  let _ = @test.assertEq rcPar 0
+  let _ = @test.assertEq outSeq "9\ttree\n"
+  let _ = @test.assertEq outPar "9\ttree\n"
+  -- Apparent size: 100 + 1500 + 500 = 2100B -> ceil(2100/1024) = 3 blocks
+  let (rcApp, outApp, _) = runMockTdu (@array.fromList ["-k", "-b", "-s", "-x", "--exclude", "skip", "tree"])
+  let _ = @test.assertEq rcApp 0
+  let _ = @test.assertEq outApp "3\ttree\n"
+  -- Without -x: includes foreign dev file (8192B -> +8 blocks => 17)
+  let (rcAllDev, outAllDev, _) = runMockTdu (@array.fromList ["-k", "-s", "--exclude", "skip", "tree"])
+  let _ = @test.assertEq rcAllDev 0
+  let _ = @test.assertEq outAllDev "17\ttree\n"
+  -- -d 1 with -a and -n 2 in visual mode with SI units and color
+  let (rcVis, outVis, _) = runMockTdu (@array.fromList ["-d", "1", "-x", "--exclude", "skip", "-H", "-b", "-n", "2", "--color", "always", "tree"])
+  let _ = @test.assertEq rcVis 0
+  let _ = @test.assertTrue (@str.contains outVis "2.1 KB")
+  let _ = @test.assertTrue (@str.contains outVis "█")
+  let _ = @test.assertTrue (@str.contains outVis (@str.fromByte 27 ++ "[36m"))
+  -- Show all with hardlink dedup matches seq and par
+  let (rcASeq, outASeq, _) = runMockTdu (@array.fromList ["-k", "-a", "-x", "--exclude", "skip", "-j", "1", "tree"])
+  let (rcAPar, outAPar, _) = runMockTdu (@array.fromList ["-k", "-a", "-x", "--exclude", "skip", "-j", "4", "tree"])
+  let _ = @test.assertEq rcASeq 0
+  let _ = @test.assertEq rcAPar 0
+  let _ = @test.assertTrue (@str.contains outASeq "4\ttree/a/shared.bin\n")
+  let _ = @test.assertEq (@str.contains outASeq "tree/b/shared_hl.bin") false
+  let _ = @test.assertTrue (@str.contains outAPar "4\ttree/a/shared.bin\n")
+  @test.assertEq (@str.contains outAPar "tree/b/shared_hl.bin") false
+
+test "tdu LiveFsMetadataLayer matches macOS du -k -s on std/fs_walk" =
+  let termLayer =
+    TduMockTermConfig
+      |> Layer.provideMerge @term.MockTerminalStoreLayer
+      |> Layer.provideMerge @term.MockTerminalLayer
+  let (rc, out) =
+    (
+      let c = runTdu (@array.fromList ["-k", "-s", "std/fs_walk"])
+      (c, @term.readMockStdout ())
+    )
+      |> Effect.provide @fs_walk.LiveFsMetadataLayer
+      |> Effect.provide termLayer
+  let _ = @test.assertEq rc 0
+  @test.assertEq out "48\tstd/fs_walk\n"
