@@ -1,0 +1,134 @@
+-- Blackbox unit tests for @http_tls pure security guards, mock layer, and loopback TLS client
+
+test "isAllowedScheme and validateRequestHeaders enforce SSRF and CR/LF/NUL defenses" =
+  let _ = @test.assertTrue (@http_tls.isAllowedScheme "https://example.com/path")
+  let _ = @test.assertTrue (@http_tls.isAllowedScheme "HTTP://127.0.0.1:8080/")
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme "file:///etc/passwd"))
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme "gopher://127.0.0.1:70/"))
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme "dict://127.0.0.1:2628/"))
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme "ftp://example.com/a"))
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme "http://"))
+  let okHdrs = @map.fromList [("Authorization", "Bearer tok"), ("X-Trace", "123")]
+  let _ =
+    match @http_tls.validateRequestHeaders okHdrs with
+      | @result.Ok () -> ()
+      | @result.Err _ -> @test.assertTrue false
+  let crlfHdrs = @map.fromList [("X-Evil", "val\r\nInjected: 1")]
+  let _ =
+    match @http_tls.validateRequestHeaders crlfHdrs with
+      | @result.Err _ -> ()
+      | @result.Ok () -> @test.assertTrue false
+  let lfHdrs = @map.fromList [("X-Evil", "val\nInjected: 1")]
+  let _ =
+    match @http_tls.validateRequestHeaders lfHdrs with
+      | @result.Err _ -> ()
+      | @result.Ok () -> @test.assertTrue false
+  let nulHdrs = @map.fromList [("X-Evil", "val" ++ @str.fromByte 0 ++ "end")]
+  match @http_tls.validateRequestHeaders nulHdrs with
+    | @result.Err _ -> ()
+    | @result.Ok () -> @test.assertTrue false
+
+test "stripSensitiveHeadersOnCrossOrigin keeps same-origin and strips cross-origin credentials" =
+  let hdrs = @map.fromList [
+    ("Authorization", "Bearer secret"),
+    ("Proxy-Authorization", "Basic abc"),
+    ("Cookie", "sid=1"),
+    ("X-Custom", "keep")
+]
+  let same = @http_tls.stripSensitiveHeadersOnCrossOrigin "https://a.test:443/x" "https://a.test/y" hdrs
+  let _ = @test.assertTrue (@map.has same "Authorization")
+  let _ = @test.assertTrue (@map.has same "Cookie")
+  let crossPort = @http_tls.stripSensitiveHeadersOnCrossOrigin "https://a.test:8443/x" "https://a.test:9443/y" hdrs
+  let _ = @test.assertTrue (not (@map.has crossPort "Authorization"))
+  let _ = @test.assertTrue (not (@map.has crossPort "Proxy-Authorization"))
+  let _ = @test.assertTrue (not (@map.has crossPort "Cookie"))
+  let _ = @test.assertEq (@map.getOr crossPort "X-Custom" "") "keep"
+  let crossScheme = @http_tls.stripSensitiveHeadersOnCrossOrigin "https://a.test/x" "http://a.test/y" hdrs
+  @test.assertTrue (not (@map.has crossScheme "Authorization"))
+
+test "MockTlsHttpClientLayer rejects bad schemes and returns deterministic responses" =
+  let (okStatus, okBody, badKind) =
+    (
+      let r = @platform.HttpClient.send (@platform.httpPost "https://mock.tls/echo" "hi")
+      let bad =
+        (@platform.HttpClient.send (@platform.httpGet "file:///etc/passwd") |> (\_ -> "ok"))
+          |> catch
+            | @platform.HttpError { kind, status = _, message = _ } ->
+              match kind with
+                | @platform.InvalidUrl -> "invalid_url"
+                | _ -> "other"
+      (r.status, r.body, bad)
+    )
+      |> Effect.provide @http_tls.MockTlsHttpClientLayer
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } -> (-1, "", "err")
+  let _ = @test.assertEq okStatus 200
+  let _ = @test.assertEq okBody "hi"
+  @test.assertEq badKind "invalid_url"
+
+test "RustlsHttpClientLayer negotiates HTTP/2 over loopback TLS with test CA" =
+  let certs =
+    @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackTlsCerts { caCertPem = "", serverCertPem = "", serverKeyPem = "" }
+  let baseCfg = @http_tls.defaultLoopbackServerConfig ()
+  let srvCfg = @http_tls.LoopbackServerConfig {
+    mode = "routes",
+    port = 0,
+    certPem = certs.serverCertPem,
+    keyPem = certs.serverKeyPem,
+    enableH2 = true,
+    stallTlsHandshakeMs = 0,
+    maxConcurrentStreams = baseCfg.maxConcurrentStreams,
+    maxResetStreamsPerWindow = baseCfg.maxResetStreamsPerWindow,
+    resetWindowMs = baseCfg.resetWindowMs,
+    maxContinuationFrames = baseCfg.maxContinuationFrames,
+    maxHeaderListSize = baseCfg.maxHeaderListSize,
+    maxHeaderCount = baseCfg.maxHeaderCount,
+    maxDynamicTableSize = baseCfg.maxDynamicTableSize,
+    maxDecodedHeaderBytes = baseCfg.maxDecodedHeaderBytes
+}
+  let srv =
+    @http_tls.startLoopbackServer srvCfg
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackServerHandle { serverHandle = 0, port = 0, scheme = "", baseUrl = "" }
+  let _ =
+    @http_tls.addStaticRoute srv "/ok" 200 "tls-h2-ok" (@map.empty ()) 0
+      |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let defCli = @http_tls.defaultHttpClientConfig ()
+  let cliCfg = @http_tls.HttpClientConfig {
+    connectTimeoutMs = 5000,
+    totalTimeoutMs = 5000,
+    maxRedirects = defCli.maxRedirects,
+    maxResponseBodyBytes = defCli.maxResponseBodyBytes,
+    allowHttp2 = true,
+    caCertPem = certs.caCertPem,
+    sslCertFile = "",
+    sslCertDir = "",
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = true,
+    poolKey = "http-tls-unit-h2"
+}
+  let resp =
+    @http_tls.sendDetailedWithConfig cliCfg (@platform.httpGet (srv.baseUrl ++ "/ok"))
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.HttpDetailedResponse {
+            status = 0,
+            httpVersion = "",
+            finalUrl = "",
+            redirectCount = 0,
+            headers = @map.empty (),
+            body = ""
+}
+  let _ = @http_tls.closeLoopbackServer srv
+  let _ = @test.assertEq resp.status 200
+  let _ = @test.assertEq resp.httpVersion "HTTP/2"
+  @test.assertEq resp.body "tls-h2-ok"

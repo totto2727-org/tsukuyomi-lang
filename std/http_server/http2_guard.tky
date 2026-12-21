@@ -1,0 +1,372 @@
+-- Configurable HTTP/2 hardening defaults and pure DoS guard state machine
+-- (Rapid Reset CVE-2023-44487, CONTINUATION Flood, and HPACK Bomb defenses).
+-- Mirrors specs/std_http_tls/http2_frame_dos_guard.fsl.
+
+pub(all) record Http2HardeningConfig {
+  maxConcurrentStreams : Int,
+  maxResetStreamsPerWindow : Int,
+  resetWindowMs : Int,
+  maxContinuationFrames : Int,
+  maxHeaderListSize : Int,
+  maxHeaderCount : Int,
+  maxDynamicTableSize : Int,
+  maxDecodedHeaderBytes : Int
+} deriving (Schema)
+
+pub(all) type Http2ErrorCode =
+  | H2NoError
+  | H2ProtocolError
+  | H2EnhanceYourCalm
+  | H2FrameSizeError
+  | H2CompressionError
+  deriving (Schema)
+
+pub(all) type Http2GuardPhase =
+  | H2Open
+  | H2ReadingHeaders
+  | H2ClosedGoAway
+  deriving (Schema)
+
+pub(all) record Http2GuardState {
+  phase : Http2GuardPhase,
+  activeStreams : Int,
+  maxStreams : Int,
+  resetsInWindow : Int,
+  maxResets : Int,
+  continuationCount : Int,
+  maxContinuations : Int,
+  decodedHeaderBytes : Int,
+  maxDecodedHeaderBytes : Int,
+  headerCount : Int,
+  maxHeaderCount : Int,
+  dynamicTableBytes : Int,
+  maxDynamicTableBytes : Int,
+  errorCode : Http2ErrorCode
+}
+
+pub fn defaultHttp2HardeningConfig : Unit -> Http2HardeningConfig
+pub fn defaultHttp2HardeningConfig () =
+  Http2HardeningConfig {
+    maxConcurrentStreams = 128,
+    maxResetStreamsPerWindow = 32,
+    resetWindowMs = 10000,
+    maxContinuationFrames = 8,
+    maxHeaderListSize = 65536,
+    maxHeaderCount = 100,
+    maxDynamicTableSize = 4096,
+    maxDecodedHeaderBytes = 65536
+  }
+
+pub fn validateHttp2HardeningConfig : Http2HardeningConfig -> @result.Result Unit HttpServerError
+pub fn validateHttp2HardeningConfig cfg =
+  if cfg.maxConcurrentStreams <= 0 then
+    @result.Err (httpError BadRequest "maxConcurrentStreams must be positive")
+  else if cfg.maxResetStreamsPerWindow <= 0 then
+    @result.Err (httpError BadRequest "maxResetStreamsPerWindow must be positive")
+  else if cfg.resetWindowMs <= 0 then
+    @result.Err (httpError BadRequest "resetWindowMs must be positive")
+  else if cfg.maxContinuationFrames <= 0 then
+    @result.Err (httpError BadRequest "maxContinuationFrames must be positive")
+  else if cfg.maxHeaderListSize <= 0 || cfg.maxDecodedHeaderBytes <= 0 then
+    @result.Err (httpError BadRequest "HTTP/2 header size limits must be positive")
+  else if cfg.maxHeaderCount <= 0 then
+    @result.Err (httpError BadRequest "maxHeaderCount must be positive")
+  else if cfg.maxDynamicTableSize < 0 then
+    @result.Err (httpError BadRequest "maxDynamicTableSize must be non-negative")
+  else
+    @result.Ok ()
+
+pub fn h2PhaseName : Http2GuardPhase -> String
+pub fn h2PhaseName p =
+  match p with
+    | H2Open -> "Open"
+    | H2ReadingHeaders -> "ReadingHeaders"
+    | H2ClosedGoAway -> "ClosedGoAway"
+
+pub fn h2ErrorCodeName : Http2ErrorCode -> String
+pub fn h2ErrorCodeName c =
+  match c with
+    | H2NoError -> "NoError"
+    | H2ProtocolError -> "ProtocolError"
+    | H2EnhanceYourCalm -> "EnhanceYourCalm"
+    | H2FrameSizeError -> "FrameSizeError"
+    | H2CompressionError -> "CompressionError"
+
+fn h2IsOpen : Http2GuardPhase -> Bool
+fn h2IsOpen p =
+  match p with
+    | H2Open -> true
+    | _ -> false
+
+fn h2IsReadingHeaders : Http2GuardPhase -> Bool
+fn h2IsReadingHeaders p =
+  match p with
+    | H2ReadingHeaders -> true
+    | _ -> false
+
+fn h2IsClosed : Http2GuardPhase -> Bool
+fn h2IsClosed p =
+  match p with
+    | H2ClosedGoAway -> true
+    | _ -> false
+
+pub fn h2GuardInit : Http2HardeningConfig -> Http2GuardState
+pub fn h2GuardInit cfg =
+  Http2GuardState {
+    phase = H2Open,
+    activeStreams = 0,
+    maxStreams = cfg.maxConcurrentStreams,
+    resetsInWindow = 0,
+    maxResets = cfg.maxResetStreamsPerWindow,
+    continuationCount = 0,
+    maxContinuations = cfg.maxContinuationFrames,
+    decodedHeaderBytes = 0,
+    maxDecodedHeaderBytes = cfg.maxDecodedHeaderBytes,
+    headerCount = 0,
+    maxHeaderCount = cfg.maxHeaderCount,
+    dynamicTableBytes = 0,
+    maxDynamicTableBytes = cfg.maxDynamicTableSize,
+    errorCode = H2NoError
+  }
+
+fn h2Fail : Http2GuardState -> Http2ErrorCode -> Http2GuardState
+fn h2Fail st code =
+  Http2GuardState {
+    phase = H2ClosedGoAway,
+    activeStreams = st.activeStreams,
+    maxStreams = st.maxStreams,
+    resetsInWindow = st.resetsInWindow,
+    maxResets = st.maxResets,
+    continuationCount = st.continuationCount,
+    maxContinuations = st.maxContinuations,
+    decodedHeaderBytes = st.decodedHeaderBytes,
+    maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+    headerCount = st.headerCount,
+    maxHeaderCount = st.maxHeaderCount,
+    dynamicTableBytes = st.dynamicTableBytes,
+    maxDynamicTableBytes = st.maxDynamicTableBytes,
+    errorCode = code
+  }
+
+pub fn h2GuardOnStreamOpen : Http2GuardState -> (Http2GuardState, Bool)
+pub fn h2GuardOnStreamOpen st =
+  if not (h2IsOpen st.phase) then
+    (h2Fail st H2ProtocolError, false)
+  else if st.activeStreams >= st.maxStreams then
+    (h2Fail st H2EnhanceYourCalm, false)
+  else
+    (Http2GuardState {
+      phase = st.phase,
+      activeStreams = st.activeStreams + 1,
+      maxStreams = st.maxStreams,
+      resetsInWindow = st.resetsInWindow,
+      maxResets = st.maxResets,
+      continuationCount = st.continuationCount,
+      maxContinuations = st.maxContinuations,
+      decodedHeaderBytes = st.decodedHeaderBytes,
+      maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+      headerCount = st.headerCount,
+      maxHeaderCount = st.maxHeaderCount,
+      dynamicTableBytes = st.dynamicTableBytes,
+      maxDynamicTableBytes = st.maxDynamicTableBytes,
+      errorCode = st.errorCode
+    }, true)
+
+pub fn h2GuardOnStreamClose : Http2GuardState -> (Http2GuardState, Bool)
+pub fn h2GuardOnStreamClose st =
+  if not (h2IsOpen st.phase) || st.activeStreams <= 0 then
+    (st, false)
+  else
+    (Http2GuardState {
+      phase = st.phase,
+      activeStreams = st.activeStreams - 1,
+      maxStreams = st.maxStreams,
+      resetsInWindow = st.resetsInWindow,
+      maxResets = st.maxResets,
+      continuationCount = st.continuationCount,
+      maxContinuations = st.maxContinuations,
+      decodedHeaderBytes = st.decodedHeaderBytes,
+      maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+      headerCount = st.headerCount,
+      maxHeaderCount = st.maxHeaderCount,
+      dynamicTableBytes = st.dynamicTableBytes,
+      maxDynamicTableBytes = st.maxDynamicTableBytes,
+      errorCode = st.errorCode
+    }, true)
+
+pub fn h2GuardOnResetStream : Http2GuardState -> (Http2GuardState, Bool)
+pub fn h2GuardOnResetStream st =
+  if not (h2IsOpen st.phase) || st.activeStreams <= 0 then
+    (st, false)
+  else
+    let nextActive = st.activeStreams - 1
+    let nextResets = st.resetsInWindow + 1
+    if nextResets > st.maxResets then
+      (Http2GuardState {
+        phase = H2ClosedGoAway,
+        activeStreams = nextActive,
+        maxStreams = st.maxStreams,
+        resetsInWindow = st.resetsInWindow,
+        maxResets = st.maxResets,
+        continuationCount = st.continuationCount,
+        maxContinuations = st.maxContinuations,
+        decodedHeaderBytes = st.decodedHeaderBytes,
+        maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+        headerCount = st.headerCount,
+        maxHeaderCount = st.maxHeaderCount,
+        dynamicTableBytes = st.dynamicTableBytes,
+        maxDynamicTableBytes = st.maxDynamicTableBytes,
+        errorCode = H2EnhanceYourCalm
+      }, false)
+    else
+      (Http2GuardState {
+        phase = st.phase,
+        activeStreams = nextActive,
+        maxStreams = st.maxStreams,
+        resetsInWindow = nextResets,
+        maxResets = st.maxResets,
+        continuationCount = st.continuationCount,
+        maxContinuations = st.maxContinuations,
+        decodedHeaderBytes = st.decodedHeaderBytes,
+        maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+        headerCount = st.headerCount,
+        maxHeaderCount = st.maxHeaderCount,
+        dynamicTableBytes = st.dynamicTableBytes,
+        maxDynamicTableBytes = st.maxDynamicTableBytes,
+        errorCode = st.errorCode
+      }, true)
+
+pub fn h2GuardAdvanceWindow : Http2GuardState -> (Http2GuardState, Bool)
+pub fn h2GuardAdvanceWindow st =
+  if h2IsClosed st.phase || st.resetsInWindow <= 0 then
+    (st, false)
+  else
+    (Http2GuardState {
+      phase = st.phase,
+      activeStreams = st.activeStreams,
+      maxStreams = st.maxStreams,
+      resetsInWindow = 0,
+      maxResets = st.maxResets,
+      continuationCount = st.continuationCount,
+      maxContinuations = st.maxContinuations,
+      decodedHeaderBytes = st.decodedHeaderBytes,
+      maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+      headerCount = st.headerCount,
+      maxHeaderCount = st.maxHeaderCount,
+      dynamicTableBytes = st.dynamicTableBytes,
+      maxDynamicTableBytes = st.maxDynamicTableBytes,
+      errorCode = st.errorCode
+    }, true)
+
+pub fn h2GuardOnHeadersStart : Http2GuardState -> Int -> Int -> (Http2GuardState, Bool)
+pub fn h2GuardOnHeadersStart st headerCount decodedBytes =
+  if not (h2IsOpen st.phase) then
+    (h2Fail st H2ProtocolError, false)
+  else if headerCount > st.maxHeaderCount || decodedBytes > st.maxDecodedHeaderBytes then
+    (h2Fail st H2EnhanceYourCalm, false)
+  else
+    (Http2GuardState {
+      phase = H2ReadingHeaders,
+      activeStreams = st.activeStreams,
+      maxStreams = st.maxStreams,
+      resetsInWindow = st.resetsInWindow,
+      maxResets = st.maxResets,
+      continuationCount = 0,
+      maxContinuations = st.maxContinuations,
+      decodedHeaderBytes = decodedBytes,
+      maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+      headerCount = headerCount,
+      maxHeaderCount = st.maxHeaderCount,
+      dynamicTableBytes = st.dynamicTableBytes,
+      maxDynamicTableBytes = st.maxDynamicTableBytes,
+      errorCode = st.errorCode
+    }, true)
+
+pub fn h2GuardOnContinuation : Http2GuardState -> Int -> Int -> Bool -> (Http2GuardState, Bool)
+pub fn h2GuardOnContinuation st extraHeaders extraBytes endHeaders =
+  if not (h2IsReadingHeaders st.phase) then
+    (h2Fail st H2ProtocolError, false)
+  else
+    let nextCont = st.continuationCount + 1
+    if nextCont > st.maxContinuations then
+      (h2Fail st H2EnhanceYourCalm, false)
+    else
+      let nextHeaders = st.headerCount + extraHeaders
+      let nextBytes = st.decodedHeaderBytes + extraBytes
+      if nextHeaders > st.maxHeaderCount || nextBytes > st.maxDecodedHeaderBytes then
+        (h2Fail st H2FrameSizeError, false)
+      else
+        (Http2GuardState {
+          phase = if endHeaders then H2Open else H2ReadingHeaders,
+          activeStreams = st.activeStreams,
+          maxStreams = st.maxStreams,
+          resetsInWindow = st.resetsInWindow,
+          maxResets = st.maxResets,
+          continuationCount = if endHeaders then 0 else nextCont,
+          maxContinuations = st.maxContinuations,
+          decodedHeaderBytes = nextBytes,
+          maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+          headerCount = nextHeaders,
+          maxHeaderCount = st.maxHeaderCount,
+          dynamicTableBytes = st.dynamicTableBytes,
+          maxDynamicTableBytes = st.maxDynamicTableBytes,
+          errorCode = st.errorCode
+        }, true)
+
+pub fn h2GuardAccumulateHeaderBytes : Http2GuardState -> Int -> Int -> (Http2GuardState, Bool)
+pub fn h2GuardAccumulateHeaderBytes st extraHeaders extraBytes =
+  if not (h2IsReadingHeaders st.phase) then
+    (h2Fail st H2ProtocolError, false)
+  else
+    let nextHeaders = st.headerCount + extraHeaders
+    let nextBytes = st.decodedHeaderBytes + extraBytes
+    if nextHeaders > st.maxHeaderCount || nextBytes > st.maxDecodedHeaderBytes then
+      (h2Fail st H2FrameSizeError, false)
+    else
+      (Http2GuardState {
+        phase = st.phase,
+        activeStreams = st.activeStreams,
+        maxStreams = st.maxStreams,
+        resetsInWindow = st.resetsInWindow,
+        maxResets = st.maxResets,
+        continuationCount = st.continuationCount,
+        maxContinuations = st.maxContinuations,
+        decodedHeaderBytes = nextBytes,
+        maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+        headerCount = nextHeaders,
+        maxHeaderCount = st.maxHeaderCount,
+        dynamicTableBytes = st.dynamicTableBytes,
+        maxDynamicTableBytes = st.maxDynamicTableBytes,
+        errorCode = st.errorCode
+      }, true)
+
+pub fn h2GuardOnDynamicTableUpdate : Http2GuardState -> Int -> (Http2GuardState, Bool)
+pub fn h2GuardOnDynamicTableUpdate st tableBytes =
+  if h2IsClosed st.phase then
+    (st, false)
+  else if tableBytes > st.maxDynamicTableBytes then
+    (h2Fail st H2CompressionError, false)
+  else
+    (Http2GuardState {
+      phase = st.phase,
+      activeStreams = st.activeStreams,
+      maxStreams = st.maxStreams,
+      resetsInWindow = st.resetsInWindow,
+      maxResets = st.maxResets,
+      continuationCount = st.continuationCount,
+      maxContinuations = st.maxContinuations,
+      decodedHeaderBytes = st.decodedHeaderBytes,
+      maxDecodedHeaderBytes = st.maxDecodedHeaderBytes,
+      headerCount = st.headerCount,
+      maxHeaderCount = st.maxHeaderCount,
+      dynamicTableBytes = tableBytes,
+      maxDynamicTableBytes = st.maxDynamicTableBytes,
+      errorCode = st.errorCode
+    }, true)
+
+pub fn h2GuardReset : Http2GuardState -> Http2HardeningConfig -> (Http2GuardState, Bool)
+pub fn h2GuardReset st cfg =
+  if not (h2IsClosed st.phase) then
+    (st, false)
+  else
+    (h2GuardInit cfg, true)

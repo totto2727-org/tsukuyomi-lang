@@ -1,0 +1,538 @@
+-- End-to-end blackbox consumer test suite for RustlsHttpClientLayer,
+-- std/platform_native NativeHttpClient (zero /usr/bin/curl), and std/http_server LoopbackHttpServerLayer.
+
+test "HTTPS HTTP/2 negotiation, HTTP/1.1 fallback, untrusted CA rejection, and Keep-Alive reuse" =
+  let certs =
+    @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackTlsCerts { caCertPem = "", serverCertPem = "", serverKeyPem = "" }
+  let mkTlsSrvCfg = \enableH2 stallMs ->
+    let base = @http_tls.defaultLoopbackServerConfig ()
+    @http_tls.LoopbackServerConfig {
+      mode = "routes",
+      port = 0,
+      certPem = certs.serverCertPem,
+      keyPem = certs.serverKeyPem,
+      enableH2 = enableH2,
+      stallTlsHandshakeMs = stallMs,
+      maxConcurrentStreams = base.maxConcurrentStreams,
+      maxResetStreamsPerWindow = base.maxResetStreamsPerWindow,
+      resetWindowMs = base.resetWindowMs,
+      maxContinuationFrames = base.maxContinuationFrames,
+      maxHeaderListSize = base.maxHeaderListSize,
+      maxHeaderCount = base.maxHeaderCount,
+      maxDynamicTableSize = base.maxDynamicTableSize,
+      maxDecodedHeaderBytes = base.maxDecodedHeaderBytes
+    }
+  let mkCliCfg = \caPem poolKey ->
+    @http_tls.HttpClientConfig {
+      connectTimeoutMs = 5000,
+      totalTimeoutMs = 5000,
+      maxRedirects = 5,
+      maxResponseBodyBytes = 1048576,
+      allowHttp2 = true,
+      caCertPem = caPem,
+      sslCertFile = "",
+      sslCertDir = "",
+      httpProxy = "",
+      httpsProxy = "",
+      noProxy = "",
+      ignoreEnvProxy = true,
+      poolKey = poolKey
+    }
+  let mustStartSrv = \cfg ->
+    @http_tls.startLoopbackServer cfg
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackServerHandle { serverHandle = 0, port = 0, scheme = "", baseUrl = "" }
+  let mustStats = \srv ->
+    @http_tls.loopbackServerStats srv
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          @http_tls.LoopbackServerStats {
+            acceptedConnections = -1,
+            totalRequests = -1,
+            h1Requests = -1,
+            h2Requests = -1,
+            rejectedRapidResets = -1,
+            rejectedHeaderFloods = -1
+          }
+  let sendDetailedSafe = \cfg req ->
+    @http_tls.sendDetailedWithConfig cfg req
+      |> catch
+        | @platform.HttpError { kind = _, status = s, message = m } ->
+          @http_tls.HttpDetailedResponse {
+            status = s,
+            httpVersion = "ERR",
+            finalUrl = "",
+            redirectCount = 0,
+            headers = @map.empty (),
+            body = m
+          }
+  let h2Srv = mustStartSrv (mkTlsSrvCfg true 0)
+  let _ =
+    @http_tls.addStaticRoute h2Srv "/ping" 200 "h2-pong" (@map.empty ()) 0
+      |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  -- Untrusted CA rejected
+  let untrustedCfg = mkCliCfg "" "e2e-untrusted"
+  let untrustedRes =
+    (@http_tls.sendDetailedWithConfig untrustedCfg (@platform.httpGet (h2Srv.baseUrl ++ "/ping")) |> (\_ -> "ok"))
+      |> catch
+        | @platform.HttpError { kind, status = _, message = _ } ->
+          match kind with
+            | @platform.InvalidUrl -> "invalid_url"
+            | @platform.Timeout -> "timeout"
+            | @platform.BadResponse -> "bad_response"
+            | @platform.ConnectionFailed -> "connection_failed"
+            | @platform.HttpUnsupported -> "unsupported"
+  let _ = @test.assertEq untrustedRes "connection_failed"
+  -- HTTP/2 negotiation + Keep-Alive reuse (10 requests on 1 accepted connection)
+  let beforeH2 = mustStats h2Srv
+  let h2Cfg = mkCliCfg certs.caCertPem "e2e-h2-ka"
+  let firstH2 = sendDetailedSafe h2Cfg (@platform.httpGet (h2Srv.baseUrl ++ "/ping"))
+  let remOkH2 =
+    @list.fold (\acc _ ->
+      let r = sendDetailedSafe h2Cfg (@platform.httpGet (h2Srv.baseUrl ++ "/ping"))
+      if r.status == 200 then acc + 1 else acc) 0 [0, 1, 2, 3, 4, 5, 6, 7, 8]
+  let afterH2 = mustStats h2Srv
+  let _ = @test.assertEq firstH2.status 200
+  let _ = @test.assertEq firstH2.httpVersion "HTTP/2"
+  let _ = @test.assertEq firstH2.body "h2-pong"
+  let _ = @test.assertEq remOkH2 9
+  let _ = @test.assertEq afterH2.totalRequests 10
+  let _ = @test.assertEq afterH2.h2Requests 10
+  let _ = @test.assertTrue (afterH2.acceptedConnections - beforeH2.acceptedConnections <= 2)
+  let _ = @http_tls.closeLoopbackServer h2Srv
+  -- HTTP/1.1 TLS fallback
+  let h1TlsSrv = mustStartSrv (mkTlsSrvCfg false 0)
+  let _ =
+    @http_tls.addStaticRoute h1TlsSrv "/fb" 200 "h1-tls-ok" (@map.empty ()) 0
+      |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let fbCfg = mkCliCfg certs.caCertPem "e2e-h1-fb"
+  let fbResp = sendDetailedSafe fbCfg (@platform.httpGet (h1TlsSrv.baseUrl ++ "/fb"))
+  let _ = @http_tls.closeLoopbackServer h1TlsSrv
+  let _ = @test.assertEq fbResp.status 200
+  let _ = @test.assertEq fbResp.httpVersion "HTTP/1.1"
+  let _ = @test.assertEq fbResp.body "h1-tls-ok"
+  -- Cleartext HTTP/1.1 Keep-Alive reuse (10 requests)
+  let plainSrv = mustStartSrv (@http_tls.defaultLoopbackServerConfig ())
+  let _ =
+    @http_tls.addStaticRoute plainSrv "/plain" 200 "plain-ok" (@map.empty ()) 0
+      |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let plainCfg = mkCliCfg "" "e2e-plain-ka"
+  let plainOk =
+    @list.fold (\acc _ ->
+      let r = sendDetailedSafe plainCfg (@platform.httpGet (plainSrv.baseUrl ++ "/plain"))
+      if r.status == 200 then acc + 1 else acc) 0 [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  let plainStats = mustStats plainSrv
+  let _ = @http_tls.closeLoopbackServer plainSrv
+  let _ = @test.assertEq plainOk 10
+  let _ = @test.assertEq plainStats.totalRequests 10
+  @test.assertTrue (plainStats.acceptedConnections <= 2)
+
+test "HTTPS_PROXY CONNECT tunnel, NO_PROXY bypass, and ambient SSL_CERT_FILE env probe" =
+  let base = @http_tls.defaultLoopbackServerConfig ()
+  let certs =
+    @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackTlsCerts { caCertPem = "", serverCertPem = "", serverKeyPem = "" }
+  let srvCfg = @http_tls.LoopbackServerConfig {
+    mode = "routes",
+    port = 0,
+    certPem = certs.serverCertPem,
+    keyPem = certs.serverKeyPem,
+    enableH2 = true,
+    stallTlsHandshakeMs = 0,
+    maxConcurrentStreams = base.maxConcurrentStreams,
+    maxResetStreamsPerWindow = base.maxResetStreamsPerWindow,
+    resetWindowMs = base.resetWindowMs,
+    maxContinuationFrames = base.maxContinuationFrames,
+    maxHeaderListSize = base.maxHeaderListSize,
+    maxHeaderCount = base.maxHeaderCount,
+    maxDynamicTableSize = base.maxDynamicTableSize,
+    maxDecodedHeaderBytes = base.maxDecodedHeaderBytes
+  }
+  let srv =
+    @http_tls.startLoopbackServer srvCfg
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackServerHandle { serverHandle = 0, port = 0, scheme = "", baseUrl = "" }
+  let _ =
+    @http_tls.addStaticRoute srv "/secret" 200 "via-proxy-ok" (@map.empty ()) 0
+      |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let px =
+    @http_tls.startLoopbackProxy ""
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackProxyHandle { proxyHandle = 0, port = 0, url = "" }
+  let mkCliCfg = \noProxy poolKey ->
+    @http_tls.HttpClientConfig {
+      connectTimeoutMs = 5000,
+      totalTimeoutMs = 5000,
+      maxRedirects = 5,
+      maxResponseBodyBytes = 1048576,
+      allowHttp2 = true,
+      caCertPem = certs.caCertPem,
+      sslCertFile = "",
+      sslCertDir = "",
+      httpProxy = "",
+      httpsProxy = px.url,
+      noProxy = noProxy,
+      ignoreEnvProxy = true,
+      poolKey = poolKey
+    }
+  let sendDetailedSafe = \cfg req ->
+    @http_tls.sendDetailedWithConfig cfg req
+      |> catch
+        | @platform.HttpError { kind = _, status = s, message = m } ->
+          @http_tls.HttpDetailedResponse {
+            status = s,
+            httpVersion = "ERR",
+            finalUrl = "",
+            redirectCount = 0,
+            headers = @map.empty (),
+            body = m
+          }
+  -- Explicit proxy config
+  let pxResp = sendDetailedSafe (mkCliCfg "" "e2e-proxy") (@platform.httpGet (srv.baseUrl ++ "/secret"))
+  let pxStats1 =
+    @http_tls.loopbackProxyStats px
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          @http_tls.LoopbackProxyStats { connectCount = 0, httpForwardCount = 0, authRejectedCount = 0 }
+  let _ = @test.assertEq pxResp.status 200
+  let _ = @test.assertEq pxResp.httpVersion "HTTP/2"
+  let _ = @test.assertEq pxResp.body "via-proxy-ok"
+  let _ = @test.assertTrue (pxStats1.connectCount >= 1)
+  -- NO_PROXY bypass
+  let bypassResp = sendDetailedSafe (mkCliCfg "127.0.0.1" "e2e-noproxy") (@platform.httpGet (srv.baseUrl ++ "/secret"))
+  let pxStats2 =
+    @http_tls.loopbackProxyStats px
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          @http_tls.LoopbackProxyStats { connectCount = -1, httpForwardCount = 0, authRejectedCount = 0 }
+  let _ = @test.assertEq bypassResp.status 200
+  let _ = @test.assertEq pxStats2.connectCount pxStats1.connectCount
+  -- Ambient process SSL_CERT_FILE + HTTPS_PROXY env vars via compiled binary (if built)
+  let probeBin = "_build/bin/std_http_tls_proof"
+  let _ =
+    if @fs.exists probeBin then
+      let caFile = "/tmp/tky-http-tls-test-ca-" ++ @int.toString (@clock.nowMs ()) ++ ".pem"
+      let _ = @fs.writeFile caFile certs.caCertPem |> catch | IoError { message = _ } -> ()
+      let (rc, out, _err) =
+        @proc.capture "/usr/bin/env" [
+          "-u",
+          "NO_PROXY",
+          "-u",
+          "no_proxy",
+          "-u",
+          "HTTP_PROXY",
+          "-u",
+          "http_proxy",
+          "-u",
+          "ALL_PROXY",
+          "-u",
+          "all_proxy",
+          "SSL_CERT_FILE=" ++ caFile,
+          "HTTPS_PROXY=" ++ px.url,
+          probeBin,
+          "--probe-env",
+          srv.baseUrl ++ "/secret"
+        ]
+          |> catch | IoError { message = _ } -> (-1, "", "")
+      let _ = @proc.run "/bin/rm" ["-f", "--", caFile] |> catch | IoError { message = _ } -> 0
+      let pxStats3 =
+        @http_tls.loopbackProxyStats px
+          |> catch
+            | @platform.HttpError { kind = _, status = _, message = _ } ->
+              @http_tls.LoopbackProxyStats { connectCount = 0, httpForwardCount = 0, authRejectedCount = 0 }
+      let _ = @test.assertEq rc 0
+      let _ = @test.assertEq (@str.trim out) "200|HTTP/2|via-proxy-ok"
+      @test.assertTrue (pxStats3.connectCount > pxStats2.connectCount)
+    else ()
+  let _ = @http_tls.closeLoopbackProxy px
+  @http_tls.closeLoopbackServer srv
+
+test "Redirects preserve same-origin auth, strip cross-origin auth/cookie, and block SSRF" =
+  let base = @http_tls.defaultLoopbackServerConfig ()
+  let certs =
+    @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackTlsCerts { caCertPem = "", serverCertPem = "", serverKeyPem = "" }
+  let srvCfg = @http_tls.LoopbackServerConfig {
+    mode = "routes",
+    port = 0,
+    certPem = certs.serverCertPem,
+    keyPem = certs.serverKeyPem,
+    enableH2 = true,
+    stallTlsHandshakeMs = 0,
+    maxConcurrentStreams = base.maxConcurrentStreams,
+    maxResetStreamsPerWindow = base.maxResetStreamsPerWindow,
+    resetWindowMs = base.resetWindowMs,
+    maxContinuationFrames = base.maxContinuationFrames,
+    maxHeaderListSize = base.maxHeaderListSize,
+    maxHeaderCount = base.maxHeaderCount,
+    maxDynamicTableSize = base.maxDynamicTableSize,
+    maxDecodedHeaderBytes = base.maxDecodedHeaderBytes
+  }
+  let mustStartSrv = \c ->
+    @http_tls.startLoopbackServer c
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackServerHandle { serverHandle = 0, port = 0, scheme = "", baseUrl = "" }
+  let s1 = mustStartSrv srvCfg
+  let s2 = mustStartSrv srvCfg
+  let _ = @http_tls.addEchoRoute s1 "/echo" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addEchoRoute s2 "/echo" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addRedirectRoute s1 "/same" 302 "/echo" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addRedirectRoute s1 "/cross" 302 (s2.baseUrl ++ "/echo") |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addRedirectRoute s1 "/loop" 302 "/loop" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addRedirectRoute s1 "/ssrf-file" 302 "file:///etc/passwd" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addRedirectRoute s1 "/ssrf-gopher" 302 "gopher://127.0.0.1:70/" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let cfg = @http_tls.HttpClientConfig {
+    connectTimeoutMs = 5000,
+    totalTimeoutMs = 5000,
+    maxRedirects = 3,
+    maxResponseBodyBytes = 1048576,
+    allowHttp2 = true,
+    caCertPem = certs.caCertPem,
+    sslCertFile = "",
+    sslCertDir = "",
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = true,
+    poolKey = "e2e-redir"
+  }
+  let sendDetailedSafe = \req ->
+    @http_tls.sendDetailedWithConfig cfg req
+      |> catch
+        | @platform.HttpError { kind = _, status = s, message = m } ->
+          @http_tls.HttpDetailedResponse {
+            status = s,
+            httpVersion = "ERR",
+            finalUrl = "",
+            redirectCount = 0,
+            headers = @map.empty (),
+            body = m
+          }
+  let sendExpectErrKind = \req ->
+    (@http_tls.sendDetailedWithConfig cfg req |> (\_ -> "ok"))
+      |> catch
+        | @platform.HttpError { kind, status = _, message = _ } ->
+          match kind with
+            | @platform.InvalidUrl -> "invalid_url"
+            | @platform.Timeout -> "timeout"
+            | @platform.BadResponse -> "bad_response"
+            | @platform.ConnectionFailed -> "connection_failed"
+            | @platform.HttpUnsupported -> "unsupported"
+  let credHdrs = @map.fromList [("Authorization", "Bearer top-secret"), ("Cookie", "sid=xyz"), ("X-Custom", "kept")]
+  -- Same-origin keeps Authorization & Cookie
+  let sameResp = sendDetailedSafe (@platform.httpGetWithHeaders (s1.baseUrl ++ "/same") credHdrs)
+  let _ = @test.assertEq sameResp.status 200
+  let _ = @test.assertEq sameResp.redirectCount 1
+  let _ = @test.assertTrue (@str.contains sameResp.body "top-secret")
+  let _ = @test.assertTrue (@str.contains sameResp.body "sid=xyz")
+  -- Cross-origin strips Authorization & Cookie while keeping X-Custom
+  let crossResp = sendDetailedSafe (@platform.httpGetWithHeaders (s1.baseUrl ++ "/cross") credHdrs)
+  let _ = @test.assertEq crossResp.status 200
+  let _ = @test.assertEq crossResp.redirectCount 1
+  let _ = @test.assertTrue (not (@str.contains crossResp.body "top-secret"))
+  let _ = @test.assertTrue (not (@str.contains crossResp.body "sid=xyz"))
+  let _ = @test.assertTrue (@str.contains crossResp.body "kept")
+  -- Redirect loop hits maxRedirects
+  let _ = @test.assertEq (sendExpectErrKind (@platform.httpGet (s1.baseUrl ++ "/loop"))) "bad_response"
+  -- Direct and redirect SSRF attempts rejected with InvalidUrl
+  let _ = @test.assertEq (sendExpectErrKind (@platform.httpGet "file:///etc/passwd")) "invalid_url"
+  let _ = @test.assertEq (sendExpectErrKind (@platform.httpGet "gopher://127.0.0.1:70/")) "invalid_url"
+  let _ = @test.assertEq (sendExpectErrKind (@platform.httpGet "dict://127.0.0.1:2628/")) "invalid_url"
+  let _ = @test.assertEq (sendExpectErrKind (@platform.httpGet (s1.baseUrl ++ "/ssrf-file"))) "invalid_url"
+  let _ = @test.assertEq (sendExpectErrKind (@platform.httpGet (s1.baseUrl ++ "/ssrf-gopher"))) "invalid_url"
+  let _ = @http_tls.closeLoopbackServer s1
+  @http_tls.closeLoopbackServer s2
+
+test "CR/LF/NUL header injection blocked pre-flight, streaming cutoff, and connect/total timeouts" =
+  let base = @http_tls.defaultLoopbackServerConfig ()
+  let certs =
+    @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackTlsCerts { caCertPem = "", serverCertPem = "", serverKeyPem = "" }
+  let mkTlsSrvCfg = \stallMs ->
+    @http_tls.LoopbackServerConfig {
+      mode = "routes",
+      port = 0,
+      certPem = certs.serverCertPem,
+      keyPem = certs.serverKeyPem,
+      enableH2 = true,
+      stallTlsHandshakeMs = stallMs,
+      maxConcurrentStreams = base.maxConcurrentStreams,
+      maxResetStreamsPerWindow = base.maxResetStreamsPerWindow,
+      resetWindowMs = base.resetWindowMs,
+      maxContinuationFrames = base.maxContinuationFrames,
+      maxHeaderListSize = base.maxHeaderListSize,
+      maxHeaderCount = base.maxHeaderCount,
+      maxDynamicTableSize = base.maxDynamicTableSize,
+      maxDecodedHeaderBytes = base.maxDecodedHeaderBytes
+    }
+  let mkCliCfg = \connectMs totalMs maxBody poolKey ->
+    @http_tls.HttpClientConfig {
+      connectTimeoutMs = connectMs,
+      totalTimeoutMs = totalMs,
+      maxRedirects = 3,
+      maxResponseBodyBytes = maxBody,
+      allowHttp2 = true,
+      caCertPem = certs.caCertPem,
+      sslCertFile = "",
+      sslCertDir = "",
+      httpProxy = "",
+      httpsProxy = "",
+      noProxy = "",
+      ignoreEnvProxy = true,
+      poolKey = poolKey
+    }
+  let mustStartSrv = \c ->
+    @http_tls.startLoopbackServer c
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackServerHandle { serverHandle = 0, port = 0, scheme = "", baseUrl = "" }
+  let sendExpectErrKind = \cfg req ->
+    (@http_tls.sendDetailedWithConfig cfg req |> (\_ -> "ok"))
+      |> catch
+        | @platform.HttpError { kind, status = _, message = _ } ->
+          match kind with
+            | @platform.InvalidUrl -> "invalid_url"
+            | @platform.Timeout -> "timeout"
+            | @platform.BadResponse -> "bad_response"
+            | @platform.ConnectionFailed -> "connection_failed"
+            | @platform.HttpUnsupported -> "unsupported"
+  let srv = mustStartSrv (mkTlsSrvCfg 0)
+  let _ = @http_tls.addStaticRoute srv "/ok" 200 "ok" (@map.empty ()) 0 |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addStreamBytesRoute srv "/big" 131072 4096 |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addStaticRoute srv "/slow" 200 "too-late" (@map.empty ()) 1500 |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let cfg = mkCliCfg 5000 5000 4096 "e2e-sec"
+  let r1 = sendExpectErrKind cfg (@platform.httpGetWithHeaders (srv.baseUrl ++ "/ok") (@map.fromList [("X-Bad", "a\r\nX-Evil: 1")]))
+  let r2 = sendExpectErrKind cfg (@platform.httpGetWithHeaders (srv.baseUrl ++ "/ok") (@map.fromList [("X-Bad", "a\nX-Evil: 1")]))
+  let r3 = sendExpectErrKind cfg (@platform.httpGetWithHeaders (srv.baseUrl ++ "/ok") (@map.fromList [("X-Bad", "a\rX-Evil: 1")]))
+  let r4 = sendExpectErrKind cfg (@platform.httpGetWithHeaders (srv.baseUrl ++ "/ok") (@map.fromList [("X-Bad", "a" ++ @str.fromByte 0 ++ "b")]))
+  let stAfterInj =
+    @http_tls.loopbackServerStats srv
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          @http_tls.LoopbackServerStats {
+            acceptedConnections = -1,
+            totalRequests = -1,
+            h1Requests = -1,
+            h2Requests = -1,
+            rejectedRapidResets = -1,
+            rejectedHeaderFloods = -1
+          }
+  let _ = @test.assertEq r1 "invalid_url"
+  let _ = @test.assertEq r2 "invalid_url"
+  let _ = @test.assertEq r3 "invalid_url"
+  let _ = @test.assertEq r4 "invalid_url"
+  let _ = @test.assertEq stAfterInj.totalRequests 0
+  -- Streaming response body cutoff
+  let _ = @test.assertEq (sendExpectErrKind cfg (@platform.httpGet (srv.baseUrl ++ "/big"))) "bad_response"
+  -- Total timeout
+  let totalTmoCfg = mkCliCfg 5000 150 65536 "e2e-tot-tmo"
+  let _ = @test.assertEq (sendExpectErrKind totalTmoCfg (@platform.httpGet (srv.baseUrl ++ "/slow"))) "timeout"
+  let _ = @http_tls.closeLoopbackServer srv
+  -- Connect timeout against stalled TLS handshake
+  let stallSrv = mustStartSrv (mkTlsSrvCfg 800)
+  let connTmoCfg = mkCliCfg 150 3000 65536 "e2e-conn-tmo"
+  let _ = @test.assertEq (sendExpectErrKind connTmoCfg (@platform.httpGet (stallSrv.baseUrl ++ "/stall"))) "timeout"
+  @http_tls.closeLoopbackServer stallSrv
+
+test "std/http_server LoopbackHttpServerLayer serves concurrent HttpRouter + middleware via @fiber.zip" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_server.LoopbackHttpServerLayer
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerUse r (@http_server.errorMappingMiddleware ()))
+      |> (\r -> @http_server.routerUse r (@http_server.metricsMiddleware "lb"))
+      |> (\r -> @http_server.routerUse r (@http_server.tracingMiddleware "lb"))
+      |> (\r -> @http_server.routerGet r "/item/:id" (@http_server.HttpHandler (\req ->
+        @http_server.responseText 200 ("item=" ++ @map.getOr (@http_server.requestPathParams req) "id" "")
+      )))
+  let (servedA, servedB, bodyA, bodyB, spansLen) =
+    (
+      let _ = @http_server.LoopbackHttpServer.mount router
+      let base = @http_server.LoopbackHttpServer.baseUrl ()
+      let (pRes, cRes) =
+        @fiber.zip
+          (\() ->
+            let a = (@http_server.LoopbackHttpServer.serveNext 5000) |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> false
+            let b = (@http_server.LoopbackHttpServer.serveNext 5000) |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> false
+            (a, b))
+          (\() ->
+            let ra = (@http_tls.sendDefault (@platform.httpGet (base ++ "/item/alpha"))) |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @platform.HttpResponse { headers = @map.empty (), body = m, status = -1 }
+            let rb = (@http_tls.sendDefault (@platform.httpGet (base ++ "/item/beta"))) |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @platform.HttpResponse { headers = @map.empty (), body = m, status = -1 }
+            let @platform.HttpResponse { headers = _, body = ba, status = _ } = ra
+            let @platform.HttpResponse { headers = _, body = bb, status = _ } = rb
+            (ba, bb))
+      let (sa, sb) = pRes
+      let (ba, bb) = cRes
+      (sa, sb, ba, bb, @array.len (@otel.Tracer.exportedSpans ()))
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> (false, false, "", "", 0)
+  let _ = @test.assertTrue (servedA && servedB)
+  let _ = @test.assertEq bodyA "item=alpha"
+  let _ = @test.assertEq bodyB "item=beta"
+  @test.assertEq spansLen 2
+
+test "std/platform_native NativeHttpClient works directly against loopback and optional live HTTPS" =
+  let srv =
+    @http_tls.startLoopbackServer (@http_tls.defaultLoopbackServerConfig ())
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          @http_tls.LoopbackServerHandle { serverHandle = 0, port = 0, scheme = "", baseUrl = "" }
+  let _ = @http_tls.addStaticRoute srv "/hello" 200 "native-no-curl" (@map.empty ()) 0 |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let _ = @http_tls.addEchoRoute srv "/echo" |> catch | @platform.HttpError { kind = _, status = _, message = m } -> @test.assertEq m ""
+  let (gs, gb, ps, pb) =
+    (
+      let g = @platform.HttpClient.send (@platform.httpGet (srv.baseUrl ++ "/hello"))
+      let p = @platform.HttpClient.send (@platform.httpPost (srv.baseUrl ++ "/echo") "payload-123")
+      let @platform.HttpResponse { headers = _, body = gb0, status = gs0 } = g
+      let @platform.HttpResponse { headers = _, body = pb0, status = ps0 } = p
+      (gs0, gb0, ps0, pb0)
+    )
+      |> Effect.provide @platform_native.NativeHttpClient
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = m } ->
+          let _ = @test.assertEq m ""
+          (-1, "", -1, "")
+  let _ = @http_tls.closeLoopbackServer srv
+  let _ = @test.assertEq gs 200
+  let _ = @test.assertEq gb "native-no-curl"
+  let _ = @test.assertEq ps 200
+  let _ = @test.assertTrue (@str.contains pb "payload-123")
+  if @env.getOr "TKY_LIVE_HTTP_TEST" "" == "1" then
+    let live =
+      @http_tls.sendDetailedWithConfig (@http_tls.defaultHttpClientConfig ()) (@platform.httpGet "https://example.com/")
+        |> catch
+          | @platform.HttpError { kind = _, status = s, message = m } ->
+            @http_tls.HttpDetailedResponse { status = s, httpVersion = "ERR", finalUrl = "", redirectCount = 0, headers = @map.empty (), body = m }
+    let _ = @test.assertEq live.status 200
+    @test.assertTrue (@str.contains live.body "Example Domain")
+  else
+    ()
