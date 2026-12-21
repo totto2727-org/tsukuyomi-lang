@@ -16,8 +16,8 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Unified sources: `moonbitstack/moonjrpc`
 - Effect signature: ! [JsonRpcError] with transport capability (Sans-IO core pure)
 - Layer / Scope / Stream contract: Bidirectional JSON-RPC 2.0 framing, Content-Length codec, method dispatch table, and request correlation; shared base for std/lsp, std/ai_mcp, std/ai_a2a, and std/ai_acp.
-- FSL spec: `specs/std_lsp_vscode/std_jsonrpc_framing.fsl`
-- Tests: `std/jsonrpc/jsonrpc_test.tky`, `specs/std_lsp_vscode/std_jsonrpc_framing.testplan.json`
+- FSL spec: `std/jsonrpc/std_jsonrpc_framing.fsl`
+- Tests: `std/jsonrpc/jsonrpc_test.tky`, `std/jsonrpc/std_jsonrpc_framing.testplan.json`
 
 #### Key APIs
 
@@ -30,15 +30,15 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 #### Constraints and Differences
 
 - Pinned reference: moonbitstack/moonjrpc commit 73d537355d650c7ded1a39eef658c6c0de909959.
-- In progress on feat/std-lsp-vscode; FSL spec lives at specs/std_lsp_vscode/.
+- In progress on feat/std-lsp-vscode; FSL spec lives at std/lsp/.
 
 ### `std/ip` (`implemented`)
 
 - Unified sources: `moonbitstack/moonip`
 - Effect signature: Pure IPv4/IPv6, CIDR prefix, and address classification
 - Layer / Scope / Stream contract: Zero IO.
-- FSL spec: `specs/std_p1d_net_id_text/std_ip_cidr.fsl`
-- Tests: `examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky`, `specs/std_p1d_net_id_text/std_ip_cidr.testplan.json`
+- FSL spec: `std/ip/std_ip_cidr.fsl`
+- Tests: `std/glob/glob_semver_ip_conformance_test.tky`, `std/ip/std_ip_cidr.testplan.json`
 
 #### Key APIs
 
@@ -55,8 +55,8 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Unified sources: `moonbitlang/core:async/http`, `moonbitstack/moonhttp`, `moonbitstack/moonfetch`, `moonbitstack/moonapi`, `moonbitstack/moonasgi`, `moonbitstack/mooncat`, `moonbitstack/moonzero`, `effect/http`, `effect/http-api`
 - Effect signature: ! [HttpError] with { HttpClient } / HttpMiddleware
 - Layer / Scope / Stream contract: Sans-IO HTTP/1-3/SSE/multipart codec + composable HttpMiddleware guards + Scope-managed body streams.
-- FSL spec: `specs/std_p2a_obs_service/std_http_router_middleware.fsl`
-- Tests: `std/http_server/http_server_test.tky`, `specs/std_p2a_obs_service/std_http_router_middleware.testplan.json`
+- FSL spec: `std/http_server/std_http_router_middleware.fsl`
+- Tests: `std/http_server/http_server_test.tky`, `std/http_server/std_http_router_middleware.testplan.json`
 
 #### Key APIs
 
@@ -74,8 +74,8 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Unified sources: `moonbitstack/moonfetch`
 - Effect signature: ! [HttpError] with { HttpClient }
 - Layer / Scope / Stream contract: Selective-link native rustls/HTTP1/HTTP2 client and loopback bridge with SSRF/redirect/header security guards and zero curl subprocess dependency.
-- FSL spec: `specs/std_http_tls/http_client_security_guard.fsl`
-- Tests: `std/http_tls/http_tls_test.tky`, `examples/std_http_tls_proof/http_tls_integration_test.tky`, `specs/std_http_tls/http_client_security_guard.testplan.json`, `specs/std_http_tls/http2_frame_dos_guard.testplan.json`
+- FSL spec: `std/http_tls/http_client_security_guard.fsl`
+- Tests: `std/http_tls/http_tls_test.tky`, `std/http_server/http_tls_integration_test.tky`, `std/http_tls/http_client_security_guard.testplan.json`, `std/http_server/http2_frame_dos_guard.testplan.json`
 
 #### Key APIs
 
@@ -92,8 +92,8 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Unified sources: `moonbitstack/moonrpc`, `effect/rpc`
 - Effect signature: ! [RpcError] with { RpcClient }
 - Layer / Scope / Stream contract: Schema-typed RPC endpoints with Stream responses and Layer transport swapping.
-- FSL spec: `specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl`
-- Tests: `std/rpc/rpc_test.tky`, `specs/std_p2a_obs_service/std_rpc_protocol_stream.testplan.json`
+- FSL spec: `std/rpc/std_rpc_protocol_stream.fsl`
+- Tests: `std/rpc/rpc_test.tky`, `std/rpc/std_rpc_protocol_stream.testplan.json`
 
 #### Key APIs
 
@@ -110,8 +110,8 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Unified sources: `moonbitlang/core:net/url`, `moonbitlang/core:encoding/percent`, `moonbitlang/x:encoding/percent`, `moonbitstack/moonurl`
 - Effect signature: Pure RFC 3986 URI/URL parser, resolver, and percent-encoding
 - Layer / Scope / Stream contract: Zero IO.
-- FSL spec: `specs/std_p1a/std_url_normalization.fsl`
-- Tests: `std/url/url_test.tky`, `specs/std_p1a/std_url_normalization.testplan.json`
+- FSL spec: `std/url/std_url_normalization.fsl`
+- Tests: `std/url/url_test.tky`, `std/url/std_url_normalization.testplan.json`
 
 #### Key APIs
 
@@ -128,8 +128,8 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Unified sources: `moonbitstack:moondns`
 - Effect signature: ! [DnsError] with { DnsResolver, Clock }
 - Layer / Scope / Stream contract: DNS wire codec with pointer-compression loop guard and TTL cache.
-- FSL spec: `specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl`
-- Tests: `std/dns/dns_test.tky`, `std/dns/dns_wbtest.tky`, `specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.testplan.json`
+- FSL spec: `std/dns/dns_pointer_loop_guard.fsl`
+- Tests: `std/dns/dns_test.tky`, `std/dns/dns_wbtest.tky`, `std/dns/dns_pointer_loop_guard.testplan.json`
 
 #### Key APIs
 
@@ -139,41 +139,41 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 
 #### Constraints and Differences
 
-- Formalized by specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl.
+- Formalized by std/dns/dns_pointer_loop_guard.fsl.
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package                     | SHA            | Tsukuyomi Target  | Status        | FSL Spec                                                   | Effect / Design Notes                                                                 |
-| ------------------ | ---------------------------------- | -------------- | ----------------- | ------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `moonbitlang-core` | `async/http`                       | `a11aff7557b4` | `std/http`        | `planned`     | -                                                          | Unified HTTP/1-3 client/server over Platform HttpClient capability                    |
-| `moonbitlang-core` | `async/socket`                     | `a11aff7557b4` | `std/net`         | `planned`     | -                                                          | Unified TCP/UDP socket Layer with Scope-managed lifetime                              |
-| `moonbitlang-core` | `async/tls`                        | `a11aff7557b4` | `std/tls`         | `planned`     | -                                                          | Unified TLS 1.2/1.3 transport Layer with typed TlsError                               |
-| `moonbitlang-core` | `async/websocket`                  | `a11aff7557b4` | `std/ws`          | `planned`     | -                                                          | Unified WebSocket framing and Stream transport                                        |
-| `moonbitlang-core` | `encoding/percent`                 | `a11aff7557b4` | `std/url`         | `implemented` | `specs/std_p1a/std_url_normalization.fsl`                  | RFC 3986 percent-encoding under unified std/url                                       |
-| `moonbitlang-core` | `net/url`                          | `a11aff7557b4` | `std/url`         | `implemented` | `specs/std_p1a/std_url_normalization.fsl`                  | Unified RFC 3986 URI/URL parser and builder                                           |
-| `moonbitlang-x`    | `encoding/percent`                 | `b690ab151440` | `std/url`         | `implemented` | `specs/std_p1a/std_url_normalization.fsl`                  | Unified RFC 3986 percent-encoding under std/url                                       |
-| `moonbitstack`     | `moonapi`                          | `533c3926584e` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Typed HTTP API router unified with effect/http-api                                    |
-| `moonbitstack`     | `moonasgi`                         | `07d92485ad49` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Server/handler interface unified under std/http                                       |
-| `moonbitstack`     | `mooncat`                          | `37667bf3b717` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Native HTTP/ASGI server unified under std/http                                        |
-| `moonbitstack`     | `moondns`                          | `4a2ae36997eb` | `std/dns`         | `implemented` | `specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl`   | Sans-IO DNS wire codec (RFC 1035/EDNS0/mDNS/DoT/DoH)                                  |
-| `moonbitstack`     | `moonfetch`                        | `d7d196e1d5f3` | `std/http_tls`    | `implemented` | `specs/std_http_tls/http_client_security_guard.fsl`        | Native rustls HTTPS/HTTP2 HttpClient Layer replacing curl subprocesses                |
-| `moonbitstack`     | `moongql`                          | `cfc9f2ed941d` | `std/graphql`     | `planned`     | -                                                          | Unified code-first GraphQL with effect/graphql                                        |
-| `moonbitstack`     | `moonhttp`                         | `870a7a51a810` | `std/http`        | `planned`     | -                                                          | Sans-IO HTTP/1-3, WebSocket, SSE, and multipart wire codecs                           |
-| `moonbitstack`     | `moonip`                           | `0aa86a207af1` | `std/ip`          | `implemented` | `specs/std_p1d_net_id_text/std_ip_cidr.fsl`                | Pure IPv4/IPv6, CIDR prefix, and address classification                               |
-| `moonbitstack`     | `moonjrpc`                         | `73d537355d65` | `std/jsonrpc`     | `implemented` | `specs/std_lsp_vscode/std_jsonrpc_framing.fsl`             | Unified JSON-RPC 2.0 wire messages, method dispatch, bidirectional calls, and framing |
-| `moonbitstack`     | `moonmail`                         | `cf5e97c4e493` | `std/mail`        | `planned`     | -                                                          | Email message codec and SMTP/IMAP/POP3 client Layers                                  |
-| `moonbitstack`     | `moonnet`                          | `b7300b5144ec` | `std/net`         | `planned`     | -                                                          | Unified TCP/TLS/QUIC listener and dialer capabilities                                 |
-| `moonbitstack`     | `moonquic`                         | `dd97f2af3a55` | `std/net`         | `planned`     | -                                                          | QUIC transport Layer unified under std/net                                            |
-| `moonbitstack`     | `moonrpc`                          | `fcc6a5c76ff3` | `std/rpc`         | `implemented` | `specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl`    | Unified gRPC/typed RPC Layer with effect/rpc                                          |
-| `moonbitstack`     | `moonrtc`                          | `c13b017e9d4c` | `std/rtc`         | `planned`     | -                                                          | WebRTC signaling/transport roadmap                                                    |
-| `moonbitstack`     | `moontls`                          | `47abda4ffe28` | `std/tls`         | `planned`     | -                                                          | TLS 1.2/1.3 and DTLS 1.3 transport Layer                                              |
-| `moonbitstack`     | `moonurl`                          | `594fb12805e1` | `std/url`         | `implemented` | `specs/std_p1a/std_url_normalization.fsl`                  | Unified RFC 3986 URI reference codec                                                  |
-| `moonbitstack`     | `moonzero`                         | `05059b37175c` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Service framework unified onto std/http + Layer DI                                    |
-| `effect-ts`        | `packages/tools/graphql-generator` | `53597b351b66` | `std/graphql`     | `planned`     | -                                                          | Codegen companion for unified std/graphql                                             |
-| `effect-ts`        | `packages/tools/openapi-generator` | `53597b351b66` | `std/http`        | `planned`     | -                                                          | OpenAPI projection from std/schema + std/http                                         |
-| `effect-ts`        | `effect/graphql`                   | `53597b351b66` | `std/graphql`     | `planned`     | -                                                          | Unified GraphQL execution/schema with moongql                                         |
-| `effect-ts`        | `effect/http`                      | `53597b351b66` | `std/http`        | `planned`     | -                                                          | Unified HTTP client/server, middleware, cookies, SSE                                  |
-| `effect-ts`        | `effect/http-api`                  | `53597b351b66` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Typed schema-derived HTTP API endpoints and OpenAPI                                   |
-| `effect-ts`        | `effect/net`                       | `53597b351b66` | `std/net`         | `planned`     | -                                                          | Unified TCP/UDP/TLS networking capability                                             |
-| `effect-ts`        | `effect/rpc`                       | `53597b351b66` | `std/rpc`         | `implemented` | `specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl`    | Unified typed RPC protocol with Schema codecs and Stream                              |
-| `effect-ts`        | `effect/socket`                    | `53597b351b66` | `std/net`         | `planned`     | -                                                          | Scoped bidirectional socket Stream abstraction                                        |
+| Ecosystem          | Source Package                     | SHA            | Tsukuyomi Target  | Status        | FSL Spec                                         | Effect / Design Notes                                                                 |
+| ------------------ | ---------------------------------- | -------------- | ----------------- | ------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| `moonbitlang-core` | `async/http`                       | `a11aff7557b4` | `std/http`        | `planned`     | -                                                | Unified HTTP/1-3 client/server over Platform HttpClient capability                    |
+| `moonbitlang-core` | `async/socket`                     | `a11aff7557b4` | `std/net`         | `planned`     | -                                                | Unified TCP/UDP socket Layer with Scope-managed lifetime                              |
+| `moonbitlang-core` | `async/tls`                        | `a11aff7557b4` | `std/tls`         | `planned`     | -                                                | Unified TLS 1.2/1.3 transport Layer with typed TlsError                               |
+| `moonbitlang-core` | `async/websocket`                  | `a11aff7557b4` | `std/ws`          | `planned`     | -                                                | Unified WebSocket framing and Stream transport                                        |
+| `moonbitlang-core` | `encoding/percent`                 | `a11aff7557b4` | `std/url`         | `implemented` | `std/url/std_url_normalization.fsl`              | RFC 3986 percent-encoding under unified std/url                                       |
+| `moonbitlang-core` | `net/url`                          | `a11aff7557b4` | `std/url`         | `implemented` | `std/url/std_url_normalization.fsl`              | Unified RFC 3986 URI/URL parser and builder                                           |
+| `moonbitlang-x`    | `encoding/percent`                 | `b690ab151440` | `std/url`         | `implemented` | `std/url/std_url_normalization.fsl`              | Unified RFC 3986 percent-encoding under std/url                                       |
+| `moonbitstack`     | `moonapi`                          | `533c3926584e` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Typed HTTP API router unified with effect/http-api                                    |
+| `moonbitstack`     | `moonasgi`                         | `07d92485ad49` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Server/handler interface unified under std/http                                       |
+| `moonbitstack`     | `mooncat`                          | `37667bf3b717` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Native HTTP/ASGI server unified under std/http                                        |
+| `moonbitstack`     | `moondns`                          | `4a2ae36997eb` | `std/dns`         | `implemented` | `std/dns/dns_pointer_loop_guard.fsl`             | Sans-IO DNS wire codec (RFC 1035/EDNS0/mDNS/DoT/DoH)                                  |
+| `moonbitstack`     | `moonfetch`                        | `d7d196e1d5f3` | `std/http_tls`    | `implemented` | `std/http_tls/http_client_security_guard.fsl`    | Native rustls HTTPS/HTTP2 HttpClient Layer replacing curl subprocesses                |
+| `moonbitstack`     | `moongql`                          | `cfc9f2ed941d` | `std/graphql`     | `planned`     | -                                                | Unified code-first GraphQL with effect/graphql                                        |
+| `moonbitstack`     | `moonhttp`                         | `870a7a51a810` | `std/http`        | `planned`     | -                                                | Sans-IO HTTP/1-3, WebSocket, SSE, and multipart wire codecs                           |
+| `moonbitstack`     | `moonip`                           | `0aa86a207af1` | `std/ip`          | `implemented` | `std/ip/std_ip_cidr.fsl`                         | Pure IPv4/IPv6, CIDR prefix, and address classification                               |
+| `moonbitstack`     | `moonjrpc`                         | `73d537355d65` | `std/jsonrpc`     | `implemented` | `std/jsonrpc/std_jsonrpc_framing.fsl`            | Unified JSON-RPC 2.0 wire messages, method dispatch, bidirectional calls, and framing |
+| `moonbitstack`     | `moonmail`                         | `cf5e97c4e493` | `std/mail`        | `planned`     | -                                                | Email message codec and SMTP/IMAP/POP3 client Layers                                  |
+| `moonbitstack`     | `moonnet`                          | `b7300b5144ec` | `std/net`         | `planned`     | -                                                | Unified TCP/TLS/QUIC listener and dialer capabilities                                 |
+| `moonbitstack`     | `moonquic`                         | `dd97f2af3a55` | `std/net`         | `planned`     | -                                                | QUIC transport Layer unified under std/net                                            |
+| `moonbitstack`     | `moonrpc`                          | `fcc6a5c76ff3` | `std/rpc`         | `implemented` | `std/rpc/std_rpc_protocol_stream.fsl`            | Unified gRPC/typed RPC Layer with effect/rpc                                          |
+| `moonbitstack`     | `moonrtc`                          | `c13b017e9d4c` | `std/rtc`         | `planned`     | -                                                | WebRTC signaling/transport roadmap                                                    |
+| `moonbitstack`     | `moontls`                          | `47abda4ffe28` | `std/tls`         | `planned`     | -                                                | TLS 1.2/1.3 and DTLS 1.3 transport Layer                                              |
+| `moonbitstack`     | `moonurl`                          | `594fb12805e1` | `std/url`         | `implemented` | `std/url/std_url_normalization.fsl`              | Unified RFC 3986 URI reference codec                                                  |
+| `moonbitstack`     | `moonzero`                         | `05059b37175c` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Service framework unified onto std/http + Layer DI                                    |
+| `effect-ts`        | `packages/tools/graphql-generator` | `53597b351b66` | `std/graphql`     | `planned`     | -                                                | Codegen companion for unified std/graphql                                             |
+| `effect-ts`        | `packages/tools/openapi-generator` | `53597b351b66` | `std/http`        | `planned`     | -                                                | OpenAPI projection from std/schema + std/http                                         |
+| `effect-ts`        | `effect/graphql`                   | `53597b351b66` | `std/graphql`     | `planned`     | -                                                | Unified GraphQL execution/schema with moongql                                         |
+| `effect-ts`        | `effect/http`                      | `53597b351b66` | `std/http`        | `planned`     | -                                                | Unified HTTP client/server, middleware, cookies, SSE                                  |
+| `effect-ts`        | `effect/http-api`                  | `53597b351b66` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Typed schema-derived HTTP API endpoints and OpenAPI                                   |
+| `effect-ts`        | `effect/net`                       | `53597b351b66` | `std/net`         | `planned`     | -                                                | Unified TCP/UDP/TLS networking capability                                             |
+| `effect-ts`        | `effect/rpc`                       | `53597b351b66` | `std/rpc`         | `implemented` | `std/rpc/std_rpc_protocol_stream.fsl`            | Unified typed RPC protocol with Schema codecs and Stream                              |
+| `effect-ts`        | `effect/socket`                    | `53597b351b66` | `std/net`         | `planned`     | -                                                | Scoped bidirectional socket Stream abstraction                                        |

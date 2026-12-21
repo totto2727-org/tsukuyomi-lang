@@ -39,8 +39,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `moonbitlang/core:async/io`, `moonbitlang/core:lazy_list`, `effect/Stream`, `effect/Sink`, `effect/Channel`, `effect/Pull`, `effect/Take`
 - Effect signature: Stream a e r (typed element, error, capability row)
 - Layer / Scope / Stream contract: Pull-based backpressure with explicit StreamStep Done/Chunk/Fail and Scope teardown on early termination.
-- FSL spec: `specs/std_domain/std_stream_backpressure.fsl`
-- Tests: `std/stream/stream_test.tky`, `specs/std_domain/std_stream_backpressure.testplan.json`
+- FSL spec: `std/stream/std_stream_backpressure.fsl`
+- Tests: `std/stream/stream_test.tky`, `std/stream/std_stream_backpressure.testplan.json`
 
 #### Key APIs
 
@@ -51,15 +51,15 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 
 #### Constraints and Differences
 
-- Formalized by FSL 5 model specs/std_domain/std_stream_backpressure.fsl.
+- Formalized by FSL 5 model std/stream/std_stream_backpressure.fsl.
 
 ### `std/resilience` (`implemented`)
 
 - Unified sources: `moonbitstack/moonward`, `moonbitstack/moonpool (retry/backoff)`, `effect/Schedule`, `effect/ExecutionPlan`, `effect/RequestResolver`
 - Effect signature: ! [CircuitOpenError, RateLimitError] with { CircuitBreaker, RateLimiter }
 - Layer / Scope / Stream contract: Config capabilities (CircuitBreakerConfig, RateLimiterConfig) injected via Layer.provideMerge; default Layers provided.
-- FSL spec: `specs/std_domain/std_resilience.fsl`
-- Tests: `std/resilience/resilience_test.tky`, `specs/std_domain/std_resilience.testplan.json`
+- FSL spec: `std/resilience/std_resilience.fsl`
+- Tests: `std/resilience/resilience_test.tky`, `std/resilience/std_resilience.testplan.json`
 
 #### Key APIs
 
@@ -78,8 +78,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `moonbitstack/moonkart`, `effect/Cache`, `effect/ScopedCache`
 - Effect signature: get : Cache k v e -> k -> Result v e ! Never with { Clock }
 - Layer / Scope / Stream contract: Bounded capacity and TTL driven strictly by Clock capability for deterministic virtual-clock testing.
-- FSL spec: `specs/compiler_and_core/std_cache_pool_pubsub.fsl`
-- Tests: `std/cache/cache_test.tky`, `specs/compiler_and_core/std_cache_pool_pubsub.testplan.json`
+- FSL spec: `std/cache/std_cache_pool_pubsub.fsl`
+- Tests: `std/cache/cache_test.tky`, `std/cache/std_cache_pool_pubsub.testplan.json`
 
 #### Key APIs
 
@@ -97,8 +97,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `moonbitstack/moonpool`, `effect/Pool`
 - Effect signature: Pure handle with scoped acquire/destroy callbacks
 - Layer / Scope / Stream contract: pool.scoped ensures LIFO shutdown of idle and newly created resources.
-- FSL spec: `specs/compiler_and_core/std_cache_pool_pubsub.fsl`
-- Tests: `std/pool/pool_test.tky`, `specs/compiler_and_core/std_cache_pool_pubsub.testplan.json`
+- FSL spec: `std/cache/std_cache_pool_pubsub.fsl`
+- Tests: `std/pool/pool_test.tky`, `std/cache/std_cache_pool_pubsub.testplan.json`
 
 #### Key APIs
 
@@ -116,8 +116,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `effect/PubSub`, `effect/SubscriptionRef`
 - Effect signature: Pure broadcast handle backed by Queue subscribers
 - Layer / Scope / Stream contract: subscribe brackets subscriber Queue lifetime inside callback scope.
-- FSL spec: `specs/compiler_and_core/std_cache_pool_pubsub.fsl`
-- Tests: `std/pubsub/pubsub_test.tky`, `specs/compiler_and_core/std_cache_pool_pubsub.testplan.json`
+- FSL spec: `std/cache/std_cache_pool_pubsub.fsl`
+- Tests: `std/pubsub/pubsub_test.tky`, `std/cache/std_cache_pool_pubsub.testplan.json`
 
 #### Key APIs
 
@@ -131,73 +131,73 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package                | SHA            | Tsukuyomi Target    | Status        | FSL Spec                                            | Effect / Design Notes                                                      |
-| ------------------ | ----------------------------- | -------------- | ------------------- | ------------- | --------------------------------------------------- | -------------------------------------------------------------------------- |
-| `moonbitlang-core` | `async`                       | `a11aff7557b4` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | M:N cooperative stackful fibers with structured zip/race/all               |
-| `moonbitlang-core` | `async/aqueue`                | `a11aff7557b4` | `runtime/queue`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin @queue bounded/unbounded MPSC async queue                          |
-| `moonbitlang-core` | `async/cond_var`              | `a11aff7557b4` | `std/sync`          | `planned`     | -                                                   | Fiber-aware condition variable / Latch primitives atop @deferred           |
-| `moonbitlang-core` | `async/io`                    | `a11aff7557b4` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | Pull-based async byte/chunk Stream with backpressure and Scope cleanup     |
-| `moonbitlang-core` | `async/semaphore`             | `a11aff7557b4` | `runtime/semaphore` | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin @semaphore withPermit bracketed by Scope cleanup                   |
-| `moonbitlang-core` | `lazy_list`                   | `a11aff7557b4` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | Replaced by pull-based Effect Stream with typed errors                     |
-| `moonbitlang-core` | `ref`                         | `a11aff7557b4` | `runtime/ref`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin linear/atomic @ref primitive                                       |
-| `moonbitstack`     | `moondi`                      | `a79acdb4f67c` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Replaced by Evidence Passing capabilities and Layer.provideMerge           |
-| `moonbitstack`     | `moonkart`                    | `21ae439376fd` | `std/cache`         | `implemented` | `specs/compiler_and_core/std_cache_pool_pubsub.fsl` | Unified bounded TTL Cache with Clock capability                            |
-| `moonbitstack`     | `moonpool`                    | `493a140f4b50` | `std/pool`          | `implemented` | `specs/compiler_and_core/std_cache_pool_pubsub.fsl` | Unified resource pool; backoff/retries mapped to std/resilience            |
-| `moonbitstack`     | `moonsync`                    | `1437b7dfc12c` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | M:N fiber concurrency, Queue/Deferred/Semaphore/Scope primitives           |
-| `moonbitstack`     | `moonward`                    | `885cbd51c518` | `std/resilience`    | `implemented` | `specs/std_domain/std_resilience.fsl`               | Unified circuit breaker, rate limiter, deadline, retry, and load shedding  |
-| `effect-ts`        | `packages/effect`             | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Core Effect/Layer/Scope/Stream/Schema model mapped natively to tky         |
-| `effect-ts`        | `effect/Cache`                | `53597b351b66` | `std/cache`         | `implemented` | `specs/compiler_and_core/std_cache_pool_pubsub.fsl` | Bounded TTL Cache with Clock capability                                    |
-| `effect-ts`        | `effect/Cause`                | `53597b351b66` | `runtime/core`      | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Typed error channel + Defect + Interrupt distinction                       |
-| `effect-ts`        | `effect/Channel`              | `53597b351b66` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | Pull-based stream/channel algebra in std/stream                            |
-| `effect-ts`        | `effect/Context`              | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Evidence Passing capability declarations (replaces Context.Tag/ServiceMap) |
-| `effect-ts`        | `effect/Deferred`             | `53597b351b66` | `runtime/deferred`  | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin @deferred one-shot async promise                                   |
-| `effect-ts`        | `effect/Effect`               | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Direct-style A ! E with R via Evidence Passing                             |
-| `effect-ts`        | `effect/Effectable`           | `53597b351b66` | `runtime/layers`    | `implemented` | -                                                   | Direct-style Effect signatures supersede JS Effectable                     |
-| `effect-ts`        | `effect/ExecutionPlan`        | `53597b351b66` | `std/resilience`    | `planned`     | -                                                   | Multi-provider fallback plan roadmap for std/resilience                    |
-| `effect-ts`        | `effect/Exit`                 | `53597b351b66` | `std/result`        | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Ok/Err/Cancelled fiber outcome and Result ADT                              |
-| `effect-ts`        | `effect/Fiber`                | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Structured fork/join/zip/race/all/yieldNow                                 |
-| `effect-ts`        | `effect/FiberHandle`          | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                                   | Scoped replaceable fiber handle helper                                     |
-| `effect-ts`        | `effect/FiberMap`             | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                                   | Keyed scoped fiber registry helper                                         |
-| `effect-ts`        | `effect/FiberSet`             | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                                   | Scoped dynamic fiber group helper                                          |
-| `effect-ts`        | `effect/Latch`                | `53597b351b66` | `runtime/deferred`  | `planned`     | -                                                   | Reusable gate/latch primitive atop @deferred                               |
-| `effect-ts`        | `effect/Layer`                | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Single-chain Layer.provideMerge composition (no Layer.merge)               |
-| `effect-ts`        | `effect/LayerMap`             | `53597b351b66` | `runtime/layers`    | `planned`     | -                                                   | Dynamic keyed Layer cache roadmap                                          |
-| `effect-ts`        | `effect/LayerRef`             | `53597b351b66` | `runtime/layers`    | `planned`     | -                                                   | Mutable/reloadable Layer reference roadmap                                 |
-| `effect-ts`        | `effect/ManagedRuntime`       | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Top-level tky_runtime_run and Effect.provide lifecycle                     |
-| `effect-ts`        | `effect/MutableRef`           | `53597b351b66` | `runtime/ref`       | `implemented` | -                                                   | Builtin @ref primitive                                                     |
-| `effect-ts`        | `effect/PartitionedSemaphore` | `53597b351b66` | `std/resilience`    | `planned`     | -                                                   | Per-key permit partitioning atop @semaphore                                |
-| `effect-ts`        | `effect/Pool`                 | `53597b351b66` | `std/pool`          | `implemented` | `specs/compiler_and_core/std_cache_pool_pubsub.fsl` | Unified scoped resource Pool                                               |
-| `effect-ts`        | `effect/PubSub`               | `53597b351b66` | `std/pubsub`        | `implemented` | `specs/compiler_and_core/std_cache_pool_pubsub.fsl` | Scoped broadcast PubSub with Queue subscribers                             |
-| `effect-ts`        | `effect/Pull`                 | `53597b351b66` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | StreamStep pull model inside std/stream                                    |
-| `effect-ts`        | `effect/Queue`                | `53597b351b66` | `runtime/queue`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin @queue bounded/unbounded                                           |
-| `effect-ts`        | `effect/RcMap`                | `53597b351b66` | `std/cache`         | `planned`     | -                                                   | Ref-counted scoped resource map extension                                  |
-| `effect-ts`        | `effect/RcRef`                | `53597b351b66` | `runtime/ref`       | `planned`     | -                                                   | Ref-counted scoped resource reference extension                            |
-| `effect-ts`        | `effect/Ref`                  | `53597b351b66` | `runtime/ref`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin atomic @ref                                                        |
-| `effect-ts`        | `effect/References`           | `53597b351b66` | `runtime/layers`    | `implemented` | -                                                   | Defaulted capability layers replace JS FiberRef/References                 |
-| `effect-ts`        | `effect/Request`              | `53597b351b66` | `std/resilience`    | `planned`     | -                                                   | Batched/deduped Request descriptor roadmap                                 |
-| `effect-ts`        | `effect/RequestResolver`      | `53597b351b66` | `std/resilience`    | `planned`     | -                                                   | Batched request resolver roadmap                                           |
-| `effect-ts`        | `effect/Resource`             | `53597b351b66` | `runtime/scope`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Managed via @scope.acquireRelease LIFO finalizers                          |
-| `effect-ts`        | `effect/Runtime`              | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Native C11 M:N scheduler and Wasm JSPI runtime                             |
-| `effect-ts`        | `effect/Schedule`             | `53597b351b66` | `std/resilience`    | `implemented` | `specs/std_domain/std_resilience.fsl`               | Builtin @schedule (recurs/spaced/exponential/maxRetries) + std/resilience  |
-| `effect-ts`        | `effect/Scheduler`            | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Work-stealing M:N fiber scheduler                                          |
-| `effect-ts`        | `effect/Scope`                | `53597b351b66` | `runtime/scope`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Strict uninterruptible LIFO @scope.acquireRelease                          |
-| `effect-ts`        | `effect/ScopedCache`          | `53597b351b66` | `std/cache`         | `planned`     | -                                                   | Resource-owning cache entries integrated with Scope                        |
-| `effect-ts`        | `effect/ScopedRef`            | `53597b351b66` | `std/cache`         | `planned`     | -                                                   | Resource-owning reloadable reference                                       |
-| `effect-ts`        | `effect/Semaphore`            | `53597b351b66` | `runtime/semaphore` | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                 | Builtin @semaphore withPermits                                             |
-| `effect-ts`        | `effect/Sink`                 | `53597b351b66` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | Stream consumers/folds inside std/stream                                   |
-| `effect-ts`        | `effect/Stream`               | `53597b351b66` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | Pure pull-based Stream a e r with backpressure                             |
-| `effect-ts`        | `effect/SubscriptionRef`      | `53597b351b66` | `std/pubsub`        | `planned`     | -                                                   | Reactive ref broadcasting changes via PubSub/Stream                        |
-| `effect-ts`        | `effect/Supervisor`           | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                                   | Fiber supervision hooks roadmap                                            |
-| `effect-ts`        | `effect/SynchronizedRef`      | `53597b351b66` | `runtime/ref`       | `planned`     | -                                                   | Effectful atomic ref update helper                                         |
-| `effect-ts`        | `effect/Take`                 | `53597b351b66` | `std/stream`        | `implemented` | `specs/std_domain/std_stream_backpressure.fsl`      | StreamStep chunk/done/fail representation                                  |
-| `effect-ts`        | `effect/TxChunk`              | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional chunk roadmap                                            |
-| `effect-ts`        | `effect/TxDeferred`           | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional deferred roadmap                                         |
-| `effect-ts`        | `effect/TxHashMap`            | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional map roadmap                                              |
-| `effect-ts`        | `effect/TxHashSet`            | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional set roadmap                                              |
-| `effect-ts`        | `effect/TxPriorityQueue`      | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional priority queue roadmap                                   |
-| `effect-ts`        | `effect/TxPubSub`             | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional pubsub roadmap                                           |
-| `effect-ts`        | `effect/TxQueue`              | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional queue roadmap                                            |
-| `effect-ts`        | `effect/TxReentrantLock`      | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM reentrant lock roadmap                                                 |
-| `effect-ts`        | `effect/TxRef`                | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional ref roadmap                                              |
-| `effect-ts`        | `effect/TxSemaphore`          | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional semaphore roadmap                                        |
-| `effect-ts`        | `effect/TxSubscriptionRef`    | `53597b351b66` | `std/stm`           | `planned`     | -                                                   | STM transactional subscription ref roadmap                                 |
+| Ecosystem          | Source Package                | SHA            | Tsukuyomi Target    | Status        | FSL Spec                                 | Effect / Design Notes                                                      |
+| ------------------ | ----------------------------- | -------------- | ------------------- | ------------- | ---------------------------------------- | -------------------------------------------------------------------------- |
+| `moonbitlang-core` | `async`                       | `a11aff7557b4` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | M:N cooperative stackful fibers with structured zip/race/all               |
+| `moonbitlang-core` | `async/aqueue`                | `a11aff7557b4` | `runtime/queue`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin @queue bounded/unbounded MPSC async queue                          |
+| `moonbitlang-core` | `async/cond_var`              | `a11aff7557b4` | `std/sync`          | `planned`     | -                                        | Fiber-aware condition variable / Latch primitives atop @deferred           |
+| `moonbitlang-core` | `async/io`                    | `a11aff7557b4` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Pull-based async byte/chunk Stream with backpressure and Scope cleanup     |
+| `moonbitlang-core` | `async/semaphore`             | `a11aff7557b4` | `runtime/semaphore` | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin @semaphore withPermit bracketed by Scope cleanup                   |
+| `moonbitlang-core` | `lazy_list`                   | `a11aff7557b4` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Replaced by pull-based Effect Stream with typed errors                     |
+| `moonbitlang-core` | `ref`                         | `a11aff7557b4` | `runtime/ref`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin linear/atomic @ref primitive                                       |
+| `moonbitstack`     | `moondi`                      | `a79acdb4f67c` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Replaced by Evidence Passing capabilities and Layer.provideMerge           |
+| `moonbitstack`     | `moonkart`                    | `21ae439376fd` | `std/cache`         | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Unified bounded TTL Cache with Clock capability                            |
+| `moonbitstack`     | `moonpool`                    | `493a140f4b50` | `std/pool`          | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Unified resource pool; backoff/retries mapped to std/resilience            |
+| `moonbitstack`     | `moonsync`                    | `1437b7dfc12c` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | M:N fiber concurrency, Queue/Deferred/Semaphore/Scope primitives           |
+| `moonbitstack`     | `moonward`                    | `885cbd51c518` | `std/resilience`    | `implemented` | `std/resilience/std_resilience.fsl`      | Unified circuit breaker, rate limiter, deadline, retry, and load shedding  |
+| `effect-ts`        | `packages/effect`             | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Core Effect/Layer/Scope/Stream/Schema model mapped natively to tky         |
+| `effect-ts`        | `effect/Cache`                | `53597b351b66` | `std/cache`         | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Bounded TTL Cache with Clock capability                                    |
+| `effect-ts`        | `effect/Cause`                | `53597b351b66` | `runtime/core`      | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Typed error channel + Defect + Interrupt distinction                       |
+| `effect-ts`        | `effect/Channel`              | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Pull-based stream/channel algebra in std/stream                            |
+| `effect-ts`        | `effect/Context`              | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Evidence Passing capability declarations (replaces Context.Tag/ServiceMap) |
+| `effect-ts`        | `effect/Deferred`             | `53597b351b66` | `runtime/deferred`  | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin @deferred one-shot async promise                                   |
+| `effect-ts`        | `effect/Effect`               | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Direct-style A ! E with R via Evidence Passing                             |
+| `effect-ts`        | `effect/Effectable`           | `53597b351b66` | `runtime/layers`    | `implemented` | -                                        | Direct-style Effect signatures supersede JS Effectable                     |
+| `effect-ts`        | `effect/ExecutionPlan`        | `53597b351b66` | `std/resilience`    | `planned`     | -                                        | Multi-provider fallback plan roadmap for std/resilience                    |
+| `effect-ts`        | `effect/Exit`                 | `53597b351b66` | `std/result`        | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Ok/Err/Cancelled fiber outcome and Result ADT                              |
+| `effect-ts`        | `effect/Fiber`                | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Structured fork/join/zip/race/all/yieldNow                                 |
+| `effect-ts`        | `effect/FiberHandle`          | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                        | Scoped replaceable fiber handle helper                                     |
+| `effect-ts`        | `effect/FiberMap`             | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                        | Keyed scoped fiber registry helper                                         |
+| `effect-ts`        | `effect/FiberSet`             | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                        | Scoped dynamic fiber group helper                                          |
+| `effect-ts`        | `effect/Latch`                | `53597b351b66` | `runtime/deferred`  | `planned`     | -                                        | Reusable gate/latch primitive atop @deferred                               |
+| `effect-ts`        | `effect/Layer`                | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Single-chain Layer.provideMerge composition (no Layer.merge)               |
+| `effect-ts`        | `effect/LayerMap`             | `53597b351b66` | `runtime/layers`    | `planned`     | -                                        | Dynamic keyed Layer cache roadmap                                          |
+| `effect-ts`        | `effect/LayerRef`             | `53597b351b66` | `runtime/layers`    | `planned`     | -                                        | Mutable/reloadable Layer reference roadmap                                 |
+| `effect-ts`        | `effect/ManagedRuntime`       | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Top-level tky_runtime_run and Effect.provide lifecycle                     |
+| `effect-ts`        | `effect/MutableRef`           | `53597b351b66` | `runtime/ref`       | `implemented` | -                                        | Builtin @ref primitive                                                     |
+| `effect-ts`        | `effect/PartitionedSemaphore` | `53597b351b66` | `std/resilience`    | `planned`     | -                                        | Per-key permit partitioning atop @semaphore                                |
+| `effect-ts`        | `effect/Pool`                 | `53597b351b66` | `std/pool`          | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Unified scoped resource Pool                                               |
+| `effect-ts`        | `effect/PubSub`               | `53597b351b66` | `std/pubsub`        | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Scoped broadcast PubSub with Queue subscribers                             |
+| `effect-ts`        | `effect/Pull`                 | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | StreamStep pull model inside std/stream                                    |
+| `effect-ts`        | `effect/Queue`                | `53597b351b66` | `runtime/queue`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin @queue bounded/unbounded                                           |
+| `effect-ts`        | `effect/RcMap`                | `53597b351b66` | `std/cache`         | `planned`     | -                                        | Ref-counted scoped resource map extension                                  |
+| `effect-ts`        | `effect/RcRef`                | `53597b351b66` | `runtime/ref`       | `planned`     | -                                        | Ref-counted scoped resource reference extension                            |
+| `effect-ts`        | `effect/Ref`                  | `53597b351b66` | `runtime/ref`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin atomic @ref                                                        |
+| `effect-ts`        | `effect/References`           | `53597b351b66` | `runtime/layers`    | `implemented` | -                                        | Defaulted capability layers replace JS FiberRef/References                 |
+| `effect-ts`        | `effect/Request`              | `53597b351b66` | `std/resilience`    | `planned`     | -                                        | Batched/deduped Request descriptor roadmap                                 |
+| `effect-ts`        | `effect/RequestResolver`      | `53597b351b66` | `std/resilience`    | `planned`     | -                                        | Batched request resolver roadmap                                           |
+| `effect-ts`        | `effect/Resource`             | `53597b351b66` | `runtime/scope`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Managed via @scope.acquireRelease LIFO finalizers                          |
+| `effect-ts`        | `effect/Runtime`              | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Native C11 M:N scheduler and Wasm JSPI runtime                             |
+| `effect-ts`        | `effect/Schedule`             | `53597b351b66` | `std/resilience`    | `implemented` | `std/resilience/std_resilience.fsl`      | Builtin @schedule (recurs/spaced/exponential/maxRetries) + std/resilience  |
+| `effect-ts`        | `effect/Scheduler`            | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Work-stealing M:N fiber scheduler                                          |
+| `effect-ts`        | `effect/Scope`                | `53597b351b66` | `runtime/scope`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Strict uninterruptible LIFO @scope.acquireRelease                          |
+| `effect-ts`        | `effect/ScopedCache`          | `53597b351b66` | `std/cache`         | `planned`     | -                                        | Resource-owning cache entries integrated with Scope                        |
+| `effect-ts`        | `effect/ScopedRef`            | `53597b351b66` | `std/cache`         | `planned`     | -                                        | Resource-owning reloadable reference                                       |
+| `effect-ts`        | `effect/Semaphore`            | `53597b351b66` | `runtime/semaphore` | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin @semaphore withPermits                                             |
+| `effect-ts`        | `effect/Sink`                 | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Stream consumers/folds inside std/stream                                   |
+| `effect-ts`        | `effect/Stream`               | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Pure pull-based Stream a e r with backpressure                             |
+| `effect-ts`        | `effect/SubscriptionRef`      | `53597b351b66` | `std/pubsub`        | `planned`     | -                                        | Reactive ref broadcasting changes via PubSub/Stream                        |
+| `effect-ts`        | `effect/Supervisor`           | `53597b351b66` | `runtime/fiber`     | `planned`     | -                                        | Fiber supervision hooks roadmap                                            |
+| `effect-ts`        | `effect/SynchronizedRef`      | `53597b351b66` | `runtime/ref`       | `planned`     | -                                        | Effectful atomic ref update helper                                         |
+| `effect-ts`        | `effect/Take`                 | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | StreamStep chunk/done/fail representation                                  |
+| `effect-ts`        | `effect/TxChunk`              | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional chunk roadmap                                            |
+| `effect-ts`        | `effect/TxDeferred`           | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional deferred roadmap                                         |
+| `effect-ts`        | `effect/TxHashMap`            | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional map roadmap                                              |
+| `effect-ts`        | `effect/TxHashSet`            | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional set roadmap                                              |
+| `effect-ts`        | `effect/TxPriorityQueue`      | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional priority queue roadmap                                   |
+| `effect-ts`        | `effect/TxPubSub`             | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional pubsub roadmap                                           |
+| `effect-ts`        | `effect/TxQueue`              | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional queue roadmap                                            |
+| `effect-ts`        | `effect/TxReentrantLock`      | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM reentrant lock roadmap                                                 |
+| `effect-ts`        | `effect/TxRef`                | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional ref roadmap                                              |
+| `effect-ts`        | `effect/TxSemaphore`          | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional semaphore roadmap                                        |
+| `effect-ts`        | `effect/TxSubscriptionRef`    | `53597b351b66` | `std/stm`           | `planned`     | -                                        | STM transactional subscription ref roadmap                                 |

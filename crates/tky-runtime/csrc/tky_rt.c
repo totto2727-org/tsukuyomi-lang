@@ -676,7 +676,7 @@ static void tky_format_tmp_path(const char* p, char* out, size_t cap) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     uint64_t mix = ((uint64_t)(uintptr_t)&seq) ^ ((uint64_t)ts.tv_nsec * 2654435761ULL) ^ (seq * 0x9e3779b97f4a7c15ULL);
-    snprintf(out, cap, "%s.tmp.%lu.%" PRIu64 ".%08" PRIx64, p, (unsigned long)getpid(), seq, mix & 0xffffffffULL);
+    snprintf(out, cap, "%s.tmp.%lu.%" PRIu64 ".%08" PRIx64, p, (unsigned long)getpid(), seq, (uint64_t)(mix & 0xffffffffULL));
 }
 
 static bool tky_write_all_fd(int fd, const uint8_t* data, size_t len) {
@@ -3691,6 +3691,23 @@ void tky_io_eprintln(TkyVal s) {
     fflush(stderr);
 }
 
+void tky_todo_panic(TkyVal msg) {
+    size_t len = tky_str_len(msg);
+    const char* s = len > 0 ? tky_str_cstr(msg) : "";
+    if (len > 0) {
+        (void)fwrite(s, 1, len, stderr);
+    }
+    if (len == 0 || s[len - 1] != '\n') {
+        fputc('\n', stderr);
+    }
+    fflush(stderr);
+    exit(1);
+}
+
+void tky_contract_panic(TkyVal msg) {
+    tky_todo_panic(msg);
+}
+
 TkyStatus tky_io_read_line(TkyOutcome* out) {
     char* line = NULL;
     size_t cap = 0;
@@ -4062,6 +4079,14 @@ void tky_cl_io_print(const TkyVal* s) {
 
 void tky_cl_io_eprintln(const TkyVal* s) {
     tky_io_eprintln(*s);
+}
+
+void tky_cl_todo_panic(const TkyVal* msg) {
+    tky_todo_panic(*msg);
+}
+
+void tky_cl_contract_panic(const TkyVal* msg) {
+    tky_contract_panic(*msg);
 }
 
 TkyStatus tky_cl_io_read_line(TkyOutcome* out) {

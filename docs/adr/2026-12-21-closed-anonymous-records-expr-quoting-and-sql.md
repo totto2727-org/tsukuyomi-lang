@@ -24,7 +24,7 @@ Metaprogramming uses expected-type pure `Expr t` auto-quoting (`std/quote`) pair
 
 Dedicated UI `view` syntax consolidates onto mandatory `comptime` `TemplatePlan` lowering (`compiler/ui_plan`, `std/ui*`, diagnostics `TKY-UI-001` through `TKY-UI-003`). UI views compile to VDOM-free fine-grained Signal plans with zero silent runtime fallback; non-pure or invalid view definitions fail compilation instead of degrading at runtime.
 
-SQL and database tooling follow an Acadia-style typed functional query model in `std/sql`, built over quoted `Expr` predicates, algebraic data types (ADTs), N+1-free query combinators, and table-level row-level authorization policies. Schema lifecycle management uses Atlas-style declarative inspection and versioned, checksum-chained migrations under `tky db schema` and `tky db migrate` (`compiler/db_cli`).
+SQL and database tooling follow a typed functional query model in `std/sql`, built over quoted `Expr` predicates, algebraic data types (ADTs), N+1-free query combinators, and table-level row-level authorization policies. Schema lifecycle management uses declarative inspection and versioned, checksum-chained migrations under `tky db schema` and `tky db migrate` (`compiler/db_cli`).
 
 <!-- prettier-ignore-start -->
 
@@ -40,7 +40,7 @@ SQL and database tooling follow an Acadia-style typed functional query model in 
 
 ## Consequences
 
-- **Added:** Closed anonymous record types, expected-type pure `@quote.Expr t` auto-quoting with static-skeleton and capture-slot separation, staged `comptime` folding, mandatory `comptime` `TemplatePlan` UI lowering (`TKY-UI-001`..`003`), Acadia-style `std/sql` queries with row-level policies, and Atlas-style `tky db schema` / `migrate` commands.
+- **Added:** Closed anonymous record types, expected-type pure `@quote.Expr t` auto-quoting with static-skeleton and capture-slot separation, staged `comptime` folding, mandatory `comptime` `TemplatePlan` UI lowering (`TKY-UI-001`..`003`), typed functional `std/sql` queries with row-level policies, and declarative `tky db schema` / `migrate` commands.
 - **Existing impact:** UI views must remain pure single-model functions returning static-rooted `@ui.UiNode` values (`TKY-UI-001`..`003`). Database queries express predicates through typed quoted expressions rather than raw SQL concatenation. Callers projecting subsets of records construct explicit closed anonymous records.
 - **Future constraints:** New DSLs (queries, views, CPS combinators) must build on pure `Expr t` quoting and staged `comptime` rather than introducing host-executed build plugins. Record types must not introduce implicit width coercion.
 - **Costs and limitations:** Developers projecting extra fields must enumerate the target fields explicitly instead of relying on implicit structural subtyping. Some highly dynamic UI trees require explicit combinators rather than arbitrary runtime tree swaps so `TemplatePlan` stays statically patchable.

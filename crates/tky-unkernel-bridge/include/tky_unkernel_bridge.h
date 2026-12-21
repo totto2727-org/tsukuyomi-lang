@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /**
- * C11 ABI bridge to `unkernel-rs` for Tsukuyomi / Caseyard.
+ * C11 ABI bridge to `unkernel-rs` for Tsukuyomi / Sandbox VM.
  *
  * Ownership contract for all functions returning `const char*`:
  *   - Returned pointers reference a thread-local NUL-terminated UTF-8 JSON buffer

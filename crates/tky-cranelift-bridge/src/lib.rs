@@ -99,14 +99,23 @@ pub fn emit_object_for_triple(
     emit_object_with_isa(&isa, &resolved_triple, program, object_path)
 }
 
+fn parse_mir_wire_program(mir_json: &str) -> Result<MirWireProgram, String> {
+    let mut de = serde_json::Deserializer::from_str(mir_json);
+    de.disable_recursion_limit();
+    let program = serde::Deserialize::deserialize(&mut de)
+        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    de.end()
+        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    Ok(program)
+}
+
 /// Parse a `MirWireProgram` JSON string and emit an object file for an explicit target `Triple`.
 pub fn emit_object_from_json_for_triple(
     mir_json: &str,
     triple: &Triple,
     object_path: &Path,
 ) -> Result<usize, String> {
-    let program: MirWireProgram = serde_json::from_str(mir_json)
-        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    let program = parse_mir_wire_program(mir_json)?;
     emit_object_for_triple(&program, triple, object_path)
 }
 
@@ -159,15 +168,13 @@ pub fn emit_object_from_json_with_isa(
     mir_json: &str,
     object_path: &Path,
 ) -> Result<usize, String> {
-    let program: MirWireProgram = serde_json::from_str(mir_json)
-        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    let program = parse_mir_wire_program(mir_json)?;
     emit_object_with_isa(isa, triple, &program, object_path)
 }
 
 /// Parse a `MirWireProgram` JSON string and emit a native host `.o` object file at `object_path`.
 pub fn emit_object_from_json(mir_json: &str, object_path: &Path) -> Result<usize, String> {
-    let program: MirWireProgram = serde_json::from_str(mir_json)
-        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    let program = parse_mir_wire_program(mir_json)?;
     emit_object(&program, object_path)
 }
 

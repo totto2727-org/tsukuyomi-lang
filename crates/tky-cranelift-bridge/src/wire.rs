@@ -773,6 +773,8 @@ pub enum WireBuiltinOp {
     TestAssertTrue,
     RtLiveAllocations,
     RtCowReuses,
+    RtTodoPanic,
+    RtContractPanic,
     RefNew,
     RefGet,
     RefSet,

@@ -29,10 +29,20 @@ Expected result:
 0 errors
 ```
 
-Verify refinement types (`where`), contracts (`requires` / `ensures`), and FSL 5 state-machine flows:
+Verify refinement types (`where`), contracts (`requires` / `ensures`), and existing co-located FSL 5 specifications (`*.fsl`). Creating a brand-new `*.fsl` is explicit opt-in via `tky fsl init <dir>` (`--init-fsl` alias). By default `tky prove` (and `tky fsl sync`) updates only packages that already have `*.fsl`, preserving handwritten `action`/`invariant`/`reachable`, then runs `fslc check`/`verify`; `--no-sync` (alias `--check-sync`) is read-only for CI (`TKY-FSL-001` on drift). `tky check` and `tky build` never rewrite `*.fsl` or test files.
 
 ```bash
+tky fsl init my_stateful_pkg
 tky prove examples/advanced_demo
+tky fsl sync examples/advanced_demo
+tky prove --no-sync examples/advanced_demo
+```
+
+Sync split `@oracle` conformance suites from `*.fsl` (`*_fsl_oracle_test.tky` overwritten on hash change, `*_fsl_adapter_test.tky` created once with `todo` and never overwritten). Default `tky test` refreshes existing oracle suites via a SHA-256 hash-cached no-op fast path AND synthesizes `where`/`requires`/`ensures` tests inside `_build/cache/synth_constraints/` (boundary-first + deterministic seeded PRNG default `--pbt-runs 32`, excluded from coverage denominator); `--no-sync` (`--check-sync`) fails closed with `TKY-FSL-003` in CI:
+
+```bash
+tky fsl test sync examples/advanced_demo
+tky test --no-sync .
 ```
 
 Expected result:
@@ -40,6 +50,22 @@ Expected result:
 ```text
 proved
 ```
+
+Generate `@oracle` and constraint-based test skeletons from `.tky` signatures and `fsl-testgen` output:
+
+```bash
+tky test --gen examples/advanced_demo
+```
+
+Use polymorphic pure `todo` / `todo "reason"` placeholders while writing signatures and specs first: dev/check emits `TKY-TODO-001` warning, dev execution traps with `<file>:<line>: <reason>`, and `tky build --release` fails closed with `TKY-TODO-001` across native and Wasm targets.
+
+Recommended 5-step workflow (pure functions without state machines take `1 -> 4 -> 5`):
+
+1. Write `.tky` types, signatures, `where` / `requires` / `ensures`, and `todo` placeholders.
+2. Create a new spec with `tky fsl init` when stateful, and run `tky prove` (or `tky fsl sync`) to refresh existing `TKY-SYNC` blocks (`--no-sync` / `--check-sync` for read-only CI).
+3. Write `action` / `invariant` / `reachable` rules outside `TKY-SYNC` blocks and verify with `fslc check` / `verify`.
+4. Run `tky fsl test sync` for split `@oracle` suites (`*_fsl_oracle_test.tky` overwritten, `*_fsl_adapter_test.tky` write-once `todo`). Pure `where`/`requires`/`ensures` tests synthesize automatically in `_build/cache/synth_constraints/` during `tky test` (`--pbt-runs 32`).
+5. Implement bodies and adapter bridges (removing every `todo`), run `tky check --fix`, `tky prove`, `tky test`, and reach 100% coverage.
 
 Build a WebAssembly module for V8 JSPI environments with an `effect@4.1.5` `.mjs` / `.d.ts` wrapper:
 
@@ -70,11 +96,11 @@ PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run wi
 ## Key features
 
 - **Effect, Layer, and Scope model**: Row-polymorphic typed errors and capabilities (`A ! E with R`), `capability`, one-shot and tail-resumptive `handle`, `effect layer`, `scoped layer`, `Layer.provideMerge` pipelines, and uninterruptible LIFO `@scope.acquireRelease` finalizers on an M:N stackful fiber runtime.
-- **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, direct Cranelift lowering, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization (`rattle` and `zerolang` design). Unproven, aliased, or budget-exceeded sites keep full runtime checks.
-- **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for Acadia-style `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
+- **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, direct Cranelift lowering, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization. Unproven, aliased, or budget-exceeded sites keep full runtime checks.
+- **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for typed `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
 - **Cranelift dev default, C11 release, and Wasm 3-target split**: Uses Cranelift by default for fast development builds, C11 for `--release` native builds, and a zero-LLVM WebAssembly encoder split into three explicit targets (`wasm-core` with optional temporary `--asyncify`, `wasm-jspi`, and `wasm-cm`; no `--target wasm` alias). Supports `--emit-js`, `--emit-wit`, `wasm-opt -O3`, and single-file `tky.wasm` execution via Wasmtime.
-- **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded `expo/ibex` CapSec sandbox), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
-- **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky cf` with local multi-cluster `workerd`, Atlas-style `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
+- **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded capability-sandboxed TypeScript runtime), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
+- **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky cf` with local multi-cluster `workerd`, declarative `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
 
 ## Prerequisites
 
@@ -143,7 +169,7 @@ tky cf dev --cluster local
 
 ### `tky db`
 
-Atlas-style schema inspection, diffing, checksum verification, destructive-change linting, and transactional migrations (`schema`, `migrate`).
+Declarative schema inspection, diffing, checksum verification, destructive-change linting, and transactional migrations (`schema`, `migrate`).
 
 ```bash
 tky db migrate lint --dialect sqlite --migrations-dir migrations
@@ -158,7 +184,7 @@ tky ide --help
 tky explain --help
 ```
 
-For standard library coverage across `moonbitlang/core`, `moonbitlang/x`, `moonbitstack`, `Effect-TS/effect`, and platform specifications, see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+For standard library and ecosystem coverage, see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Development
 

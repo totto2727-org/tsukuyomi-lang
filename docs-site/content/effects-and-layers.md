@@ -1,6 +1,6 @@
 ---
 title: "Effect・Layer・ファイバ並行性"
-description: "行多相なエラー・ケーパビリティ (A ! E with R)、Layer / Scoped Layer の LIFO 解放、M:N ファイバ並行性、ワンショット限定継続。"
+description: "型付きエラー (A ! E with R)、capability と effect / scoped layer、Layer.provideMerge、Scope、ワンショット handle、Fiber、@fiber_local 境界検査。"
 section: "言語仕様"
 order: 4
 slug: "effects-and-layers"
@@ -8,15 +8,14 @@ slug: "effects-and-layers"
 
 # Effect・Layer・ファイバ並行性
 
-Tsukuyomi の関数型は戻り値型・型付きエラー集合・必要ケーパビリティ集合を 1 本のシグネチャ **`A ! E with R`** で表現します。内部表現には Evidence Passing を用い、ホットパスでのディスパッチオーバーヘッドを抑えます。
+Tsukuyomi では「戻り値型・発生しうるエラー・必要な依存」を 1 つの型 **`A ! E with R`** に書きます。例外の見落としやリソースの解放漏れ、テスト時のモック差し替え漏れをコンパイル時に防げます。
 
-## 型付きエラー（`A ! [E]`、`raise` / `catch`） {#errors}
+## 型付きエラー（`raise` / `catch`） {#errors}
 
-`pub error` で独自エラー型を定義し、戻り値型の `! [...]` に列挙します。エラーを投げない純粋関数は `! Never`（または省略）で表します。
+`pub error` でエラーを宣言し、`catch` で処理すると戻り値のエラー集合からその型が取り除かれます。
 
 ```tky
 pub error InitError { reason : String }
-pub error TransientError { attempt : Int }
 
 fn validatePort : Int -> Int ! [InitError]
 fn validatePort port =
@@ -32,27 +31,11 @@ pub fn resolvePort raw =
       | InitError { reason = _ } -> 8080
 ```
 
-`catch` で特定のエラーを捕捉すると、型システムがそのエラーを行（`E`）から引き算します。
+組み込みエラーには `RefinementError`（`where` 境界検証）、`IoError`（入出力）、`TimeoutError`（期限超過）、`TsEvalError`（`foreign ts`）、`SwiftBridgeError`、`KotlinBridgeError`、`GoError`、`SimdBoundsError` があります。
 
-### 組み込みエラータグ一覧
+## `capability` と `layer`（`effect` / `scoped`） {#layers}
 
-| エラー型 | 内部タグ | 主な発生元 |
-| --- | --- | --- |
-| `RefinementError` | `900001` | `where` 精化型の境界デコード（`Type.decode`）失敗 |
-| `IoError` | `900002` | `@io` / `@fs` / `@proc` の入出力・プロセス失敗 |
-| `TsEvalError` | `900003` | `foreign ts`（埋め込み `expo/ibex`）実行エラー・CapSec 拒否 |
-| `TimeoutError` | `900004` | `@clock.timeout` / `Effect.timeout` のタイムアウト |
-| `SwiftBridgeError` | `900005` | `foreign swift` ブリッジ呼び出しエラー |
-| `KotlinBridgeError` | `900006` | `foreign kotlin` ブリッジ呼び出しエラー |
-| `SimdBoundsError` | `900007` | `@simd` レーン・スライス境界違反 |
-
-## Capability と Layer（`effect layer` / `scoped layer`） {#layers}
-
-外部依存や抽象インターフェースは `capability` で宣言し、`layer`・`effect layer`・`scoped layer` で実装を供給します。
-
-- **`layer`**: 純粋なサービス構築
-- **`effect layer`**: 構築時に型付きエラーや他ケーパビリティを使えるサービス構築
-- **`scoped layer`**: `acquire` / `release` / `make` を備え、成功・エラー・キャンセルのいずれでも **厳密な LIFO 順** で解放
+外部依存は `capability` で定義し、実装を `layer`（純粋）・`effect layer`（失敗や他依存あり）・`scoped layer`（確保と厳密 LIFO 解放付き）で提供します。
 
 ```tky
 pub capability Trace {
@@ -101,13 +84,16 @@ pub scoped layer ChildRepoLayer : ChildRepo ! [InitError] with { Trace, BaseConn
 }
 ```
 
-### `Layer.provideMerge` と `Effect.provide`
+### `Layer.provideMerge` で 1 本ずつ合成
 
-Layer の合成には `Layer.provideMerge` のパイプラインチェーンを使います。上記 `BaseConnLayer` と `ChildRepoLayer` を合成すると、取得は `1 -> 2`、解放は厳密な LIFO で `3 -> 4` の順に実行されます。
+依存先から提供先へ `.pipe(Layer.provideMerge(...))`（または `|>` パイプ）のチェーンでつなぎ、`Effect.provide` で注入します。確保は `1 -> 2`、解放は厳密な LIFO 順で `3 -> 4` になります。
 
 ```tky
-let repoLayer = BaseConnLayer |> Layer.provideMerge ChildRepoLayer
-let result =
+let repoLayer =
+  BaseConnLayer
+    |> Layer.provideMerge ChildRepoLayer
+
+let traceCode =
   (
     let _ = ChildRepo.query 42
     Trace.read ()
@@ -116,50 +102,39 @@ let result =
     |> Effect.provide TraceLayer
 ```
 
-> [!IMPORTANT]
-> `Layer.provideMerge` は依存先と提供先を 1 本ずつ明示的に注入し、解放順序を決定的に保ちます。
+テストでは本番 Layer をモック Layer に差し替えるだけで、本体コードにテスト用分岐を持ち込まずに検証できます。
 
-## スコープ・タイムアウト・リトライ {#scope-and-resilience}
+## `Scope`・タイムアウト・リトライ {#scope}
 
-| プリミティブ | 用途 |
-| --- | --- |
-| `@scope.acquireRelease` | 任意の acquire / release ペアを現在のスコープに登録 |
-| `Effect.ensuring` / `@scope.ensuring` | 成功・失敗・中断を問わず終了処理を実行 |
-| `Effect.onInterrupt` / `@scope.onInterrupt` | ファイバ中断時のみの補償処理を実行 |
-| `@clock.timeout` / `Effect.timeout` | 期限超過時に子を中断して `TimeoutError`（`900004`）を送出 |
-| `Effect.retry` + `@schedule` | `recurs` / `spaced` / `exponential` / `maxRetries` による再試行 |
+任意の確保・解放ペアは `@scope.acquireRelease` に登録でき、成功・エラー・中断のいずれでも逆順に解放されます。
 
-組み込みケーパビリティとして `Io`（`@io`）、`Clock`（`@clock`）、`Fs`（`@fs`）、`Env`（`@env`）、`Proc`（`@proc`）が提供されています。
-
-## M:N スタックフルファイバと同期プリミティブ {#fibers}
-
-ネイティブランタイム（`crates/tky-runtime`、`libtky_rt.a`）は `mmap` ガードページと非ブロッキングタイマ最小ヒープを備えた M:N マルチコアファイバスケジューラを実装しています。環境変数 `TKY_WORKERS` でワーカースレッド数を指定できます。
-
-```sh
-TKY_WORKERS=4 ./_build/bin/tky run examples/parallel_demo
+```tky
+pub fn withDeadline : Int -> (Unit -> Int ! [TimeoutError] with { Clock }) -> Int ! [TimeoutError] with { Clock }
+pub fn withDeadline ms work =
+  @clock.timeout ms work
 ```
 
-| 名前空間 | 主な関数 | 説明 |
-| --- | --- | --- |
-| `@fiber` | `zip`, `all`, `race`, `fork`, `join`, `yieldNow`, `workerId` | 構造化並行性（`race` は敗者を中断・`join` してから復帰） |
-| `@deferred` | `make`, `succeed`, `await` | ファイバをパークさせる 1 回限り完了値 |
-| `@queue` | `bounded`, `unbounded`, `offer`, `take`, `size` | バックプレッシャ付き境界/非境界キュー |
-| `@semaphore` | `make`, `withPermits` | 同時実行数制御セマフォ |
+| プリミティブ | 役割 |
+| --- | --- |
+| `@scope.acquireRelease` | 現在の `Scope` へ確保・解放処理を登録 |
+| `Effect.ensuring` / `@scope.ensuring` | 成功・失敗・中断を問わず終了処理を実行 |
+| `Effect.onInterrupt` / `@scope.onInterrupt` | 中断時のみの補償処理を実行 |
+| `@clock.timeout` / `Effect.timeout` | 期限超過時に子を中断して `TimeoutError` |
+| `Effect.retry` + `@schedule` | `recurs` / `spaced` / `exponential` による再試行 |
 
-> [!NOTE]
-> スケジューラのウェイクアップ整合性は `specs/mn_scheduler_wakeup.tla`（TLA+）で、ファイバライフサイクルは `specs/runtime_fiber_lifecycle.fsl`（FSL 5）で検証されています。
+標準の組み込みケーパビリティとして `Io`（`@io`）、`Clock`（`@clock`）、`Fs`（`@fs`）、`Env`（`@env`）、`Proc`（`@proc`）が使えます。
 
-## ワンショット限定継続 (`handle`) {#one-shot-handle}
+## ワンショット限定継続（`handle`） {#one-shot-handle}
 
-Tsukuyomi の限定継続は **one-shot（および tail-resumptive）のみ**に制限されています。`handle` アームの継続 `k` は最大 1 回までしか再開できず、静的に検出可能な複数回再開は型チェッカで拒否され、ファーストクラスにエスケープした継続の 2 回目の呼び出しは軽量な consumed フラグにより実行時にトラップされます。
+`handle` の継続 `k` は最大 1 回まで再開でき、状態注入や軽量な DSL 解釈に使えます。複数回の再開は静的に拒否されます。
 
 ```tky
 pub capability Ask {
   get : Unit -> Int
 }
 
-pub fn withDefault : Unit -> Int
-pub fn withDefault () =
+pub fn withAnswer : Unit -> Int
+pub fn withAnswer () =
   handle (
     let x = Ask.get ()
     x + 10
@@ -167,4 +142,37 @@ pub fn withDefault () =
     | Ask.get _ k -> k 32
 ```
 
-非決定性探索やバックトラックのような複数回分岐は、言語コアの multi-shot 継続ではなく、ユーザーランドの `std/quote`（`Expr t`）＋ CPS インタプリタで記述します。
+## `Fiber` 並行性と `@fiber_local` 境界検査 {#fibers}
+
+軽量なスタックフル `Fiber` を使って並行処理を書けます。環境変数 `TKY_WORKERS` でワーカー数を調整できます。
+
+```sh
+TKY_WORKERS=4 tky run examples/parallel_demo
+```
+
+```tky
+pub fn fetchPair : Unit -> (Int, Int)
+pub fn fetchPair () =
+  @fiber.zip (\() -> 20 + 1) (\() -> 20 + 1)
+```
+
+| 名前空間 | 主な関数 | 説明 |
+| --- | --- | --- |
+| `@fiber` | `zip`, `all`, `race`, `fork`, `join`, `yieldNow`, `workerId` | 構造化並行性（`race` は敗者を停止・待機して復帰） |
+| `@deferred` | `make`, `succeed`, `await` | 1 回限り完了値 |
+| `@queue` | `bounded`, `unbounded`, `offer`, `take`, `size` | バックプレッシャ付きキュー |
+| `@semaphore` | `make`, `withPermits` | 同時実行数の制限 |
+
+`MutableArray` / `MutableBuffer` / `MutableMap` / `MutableSet` とユーザー定義の `@fiber_local` 型は、Fiber をまたぐキャプチャや返却が `TKY-TYPE-007` でコンパイルエラーになります。
+
+```tky
+-- 推奨: Fiber 境界では不変値へ変換してから渡す
+let buf = @mutableBuffer.new ()
+let _ = @mutableBuffer.pushStr buf "ready"
+let msg = @mutableBuffer.toString buf
+let f = @fiber.fork (\() -> @str.len msg)
+let _ = @fiber.join f
+```
+
+> [!TIP]
+> 複数 Fiber 間で可変状態を共有したい場合は `@ref`、`@queue`、`@deferred`、`@semaphore`、または `std/pubsub` を使ってください。

@@ -6,16 +6,22 @@ All sandbox package references below use neutral post-rename naming (`std/sandbo
 
 ## Deferred Candidates
 
-| # | Item                                                                | Related ADRs                                                                                                                               | Status   |
-| - | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
-| 1 | [Higher-Kinded Types (`HKT`)](#1-higher-kinded-types-hkt)           | [ADR 3](adr/2026-12-21-closed-anonymous-records-expr-quoting-and-sql.md)                                                                   | Deferred |
-| 2 | [`tky ide hints --fn / --lines`](#2-tky-ide-hints---fn----lines)   | [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md)                                                                    | Deferred |
-| 3 | [Ultra-Large Monorepo Compiler Speedup Round 2](#3-ultra-large-monorepo-compiler-speedup-round-2) | [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md)                                                      | Deferred |
-| 4 | [HTTP/2 Multi-Core Scaling & Fiber Stack Pooling](#4-http2-multi-core-scaling-and-fiber-stack-pooling) | [ADR 2](adr/2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md), [ADR 5](adr/2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md) | Deferred |
-| 5 | [MIR Continuation-Frame Transformation](#5-mir-continuation-frame-transformation) | [ADR 2](adr/2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md), [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md) | Deferred |
-| 6 | [Optimization Round 3 Candidates](#6-optimization-round-3-candidates) | [ADR 1](adr/2026-12-21-memory-safety-perceus-and-fiber-local.md), [ADR 2](adr/2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md), [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md) | Deferred |
-| 7 | [Thread-Safe Parallel Data Structures](#7-thread-safe-parallel-data-structures) | [ADR 1](adr/2026-12-21-memory-safety-perceus-and-fiber-local.md)                                                             | Deferred |
-| 8 | [Chrome Extension (`Manifest V3` / `std/webext`)](#8-chrome-extension-manifest-v3--stdwebext) | [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md), [ADR 5](adr/2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md) | Deferred |
+| #   | Item                                                                                                                                                                                                                 | Related ADRs                                                                                                                                                                                                           | Status   |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| 1   | [Higher-Kinded Types (`HKT`)](#1-higher-kinded-types-hkt)                                                                                                                                                            | [ADR 3](adr/2026-12-21-closed-anonymous-records-expr-quoting-and-sql.md)                                                                                                                                               | Deferred |
+| 2   | [`tky ide hints --fn / --lines`](#2-tky-ide-hints---fn----lines)                                                                                                                                                     | [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md)                                                                                                                                                | Deferred |
+| 3   | [Ultra-Large Monorepo Compiler Speedup Round 2](#3-ultra-large-monorepo-compiler-speedup-round-2)                                                                                                                    | [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md)                                                                                                                                                | Deferred |
+| 4   | [HTTP/2 Multi-Core Scaling & Fiber Stack Pooling](#4-http2-multi-core-scaling-and-fiber-stack-pooling)                                                                                                               | [ADR 2](adr/2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md), [ADR 5](adr/2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md)                                                               | Deferred |
+| 5   | [MIR Continuation-Frame Transformation](#5-mir-continuation-frame-transformation)                                                                                                                                    | [ADR 2](adr/2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md), [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md)                                                                   | Deferred |
+| 6   | [Optimization Round 3 Candidates](#6-optimization-round-3-candidates)                                                                                                                                                | [ADR 1](adr/2026-12-21-memory-safety-perceus-and-fiber-local.md), [ADR 2](adr/2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md), [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md) | Deferred |
+| 7   | [Thread-Safe Parallel Data Structures](#7-thread-safe-parallel-data-structures)                                                                                                                                      | [ADR 1](adr/2026-12-21-memory-safety-perceus-and-fiber-local.md)                                                                                                                                                       | Deferred |
+| 8   | [Chrome Extension (`Manifest V3` / `std/webext`)](#8-chrome-extension-manifest-v3--stdwebext)                                                                                                                        | [ADR 4](adr/2026-12-21-targets-backends-cross-compile-cache-and-cli.md), [ADR 5](adr/2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md)                                                                   | Deferred |
+| 9   | [MIR Path Conditions to Z3 (SMT-LIB2) Branch Inversion & Coverage-Guided Fuzzing](#9-mir-path-conditions-to-z3-smt-lib2-branch-inversion--coverage-guided-fuzzing)                                                   | [ADR 6](adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md)                                                                                                                                                       | Deferred |
+| 10  | [Opt-in Termination Checking (`decreases`)](#10-opt-in-termination-checking-decreases)                                                                                                                               | [ADR 6](adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md)                                                                                                                                                       | Deferred |
+| 11  | [Test-Plan Regression Detection (`plan compare` / `--retain`)](#11-test-plan-regression-detection-plan-compare----retain)                                                                                            | [ADR 6](adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md)                                                                                                                                                       | Deferred |
+| 12  | [Test-Plan Redundant-Case Minimization (`plan reduce`)](#12-test-plan-redundant-case-minimization-plan-reduce)                                                                                                       | [ADR 6](adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md)                                                                                                                                                       | Deferred |
+| 13  | [Unobserved Gap Extraction & Prioritized Suggestions (`--unit-gaps` / `plan guide`)](#13-unobserved-gap-extraction--prioritized-suggestions---unit-gaps--plan-guide)                                                 | [ADR 6](adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md)                                                                                                                                                       | Deferred |
+| 14  | [Surviving Mutant Classification & Multi-Seed Counterexample Triage (`--explain-survivors` / `test triage`)](#14-surviving-mutant-classification--multi-seed-counterexample-triage---explain-survivors--test-triage) | [ADR 6](adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md)                                                                                                                                                       | Deferred |
 
 ---
 
@@ -35,7 +41,7 @@ All sandbox package references below use neutral post-rename naming (`std/sandbo
 
 ## 3. Ultra-Large Monorepo Compiler Speedup Round 2
 
-- **Summary:** Apply RustTurboQ-style incremental compilation optimizations: semantic equivalence caching with `.tkyi` Early Cutoff (skip downstream rebuilds when public interfaces are unchanged), pipelined front-end checking across DAG levels, and load-adaptive worker thread arbitration.
+- **Summary:** Apply incremental compilation optimizations: semantic equivalence caching with `.tkyi` Early Cutoff (skip downstream rebuilds when public interfaces are unchanged), pipelined front-end checking across DAG levels, and load-adaptive worker thread arbitration.
 - **Why Deferred:** Round 1 (`ec4b938` and `20f69a2`) already delivered transitive `std/` closure pruning, incremental per-package caching, `--timings`, and a user-level cross-worktree content-addressed cache. Round 2 complexity should target measured bottlenecks from 64-80-package DAG profiling rather than speculation.
 - **Trade-offs / Risks:** Early Cutoff requires exact semantic equality hashing of `.tkyi` interfaces (including `@fiber_local`, refinements, and effect rows); any false positive causes stale binaries. Pipelined checking and adaptive thread scheduling increase scheduler and cache-invalidation complexity.
 - **Re-evaluation Trigger:** 64-80-package DAG `--timings` measurements showing frontend checking, downstream invalidation cascades, or worker oversubscription exceeding link and `wasm-opt` overhead.
@@ -46,37 +52,40 @@ Measured in `tsukuyomi-benchmarks` against `tsukuyomi-lang@20f69a2` (Apple M1 Pr
 
 | Target                                    | Cold (ms) | 1-Leaf Inc (ms) | Cache Hit (ms) | Cross-WT Hit (ms) | Speedup vs `f67a4f4` (94 pkg)                                   |
 | ----------------------------------------- | --------: | --------------: | -------------: | ----------------: | --------------------------------------------------------------- |
-| Tsukuyomi (native Cranelift dev)          |    548.68 |           77.01 |          18.66 |  66.09 (0 built)  | Cold `4.95x` (`2715.39`), Inc `34.86x` (`2684.37`), Hit `5.89x` |
-| Tsukuyomi (native C11 dev)                |    612.42 |          110.74 |          18.03 |  64.48 (0 built)  | n/a (new Round 1 mode)                                          |
-| Tsukuyomi (native C11 --release)          |    678.95 |          129.16 |          18.18 |  64.55 (0 built)  | Cold `4.83x` (`3282.26`), Inc `25.26x` (`3263.12`), Hit `6.38x` |
-| Tsukuyomi (wasm-jspi dev)                 |    437.63 |           42.68 |          17.32 |  39.46 (0 built)  | n/a (new Round 1 mode)                                          |
-| Tsukuyomi (wasm-jspi --emit-js --release) |    550.76 |          160.28 |          18.02 | 150.29 (0 built)  | Cold `4.84x` (`2664.27`), Inc `16.46x` (`2638.36`), Hit `4.90x` |
+| Tsukuyomi (native Cranelift dev)          |    548.68 |           77.01 |          18.66 |   66.09 (0 built) | Cold `4.95x` (`2715.39`), Inc `34.86x` (`2684.37`), Hit `5.89x` |
+| Tsukuyomi (native C11 dev)                |    612.42 |          110.74 |          18.03 |   64.48 (0 built) | n/a (new Round 1 mode)                                          |
+| Tsukuyomi (native C11 --release)          |    678.95 |          129.16 |          18.18 |   64.55 (0 built) | Cold `4.83x` (`3282.26`), Inc `25.26x` (`3263.12`), Hit `6.38x` |
+| Tsukuyomi (wasm-jspi dev)                 |    437.63 |           42.68 |          17.32 |   39.46 (0 built) | n/a (new Round 1 mode)                                          |
+| Tsukuyomi (wasm-jspi --emit-js --release) |    550.76 |          160.28 |          18.02 |  150.29 (0 built) | Cold `4.84x` (`2664.27`), Inc `16.46x` (`2638.36`), Hit `4.90x` |
 
 Median-run `timingsMs` breakdown (Cold / 1-Leaf Inc / Cache Hit / Cross-WT Hit, ms):
 
-| Target                                    | `discover_cache`   | `frontend`     | `mir_opt`       | `codegen_emit`  | `wasm_opt`         | `link`             | `total`             |
-| ----------------------------------------- | -----------------: | -------------: | --------------: | --------------: | -----------------: | -----------------: | ------------------: |
-| Tsukuyomi (native Cranelift dev)          |  413 / 9 / 9 / 9   | 21 / 3 / 0 / 2 |  29 / 2 / 0 / 0 |  27 / 7 / 0 / 0 |   0 / 0 / 0 / 0    |   47 / 45 / 0 / 46 |  540 / 66 / 9 / 57  |
-| Tsukuyomi (native C11 dev)                | 366 / 9 / 9 / 10   | 20 / 3 / 0 / 1 |  29 / 2 / 0 / 0 |  10 / 1 / 0 / 0 |   0 / 0 / 0 / 0    |  176 / 87 / 0 / 45 |  604 / 102 / 9 / 56 |
-| Tsukuyomi (native C11 --release)          |  364 / 9 / 10 / 9  | 20 / 3 / 0 / 2 |  29 / 2 / 0 / 0 |  10 / 1 / 0 / 0 |   0 / 0 / 0 / 0    | 244 / 105 / 0 / 44 | 670 / 120 / 10 / 55 |
-| Tsukuyomi (wasm-jspi dev)                 |  362 / 9 / 9 / 9   | 20 / 2 / 0 / 1 | 34 / 12 / 0 / 10 | 10 / 10 / 0 / 10 |   0 / 0 / 0 / 0    |   0 / 0 / 0 / 0    |  428 / 34 / 9 / 31  |
-| Tsukuyomi (wasm-jspi --emit-js --release) |  363 / 9 / 9 / 9   | 20 / 2 / 0 / 2 | 35 / 12 / 0 / 9 |  9 / 10 / 0 / 9 | 111 / 117 / 0 / 111 |   0 / 0 / 0 / 0    | 541 / 151 / 9 / 141 |
+| Target                                    | `discover_cache` |     `frontend` |        `mir_opt` |   `codegen_emit` |          `wasm_opt` |             `link` |             `total` |
+| ----------------------------------------- | ---------------: | -------------: | ---------------: | ---------------: | ------------------: | -----------------: | ------------------: |
+| Tsukuyomi (native Cranelift dev)          |  413 / 9 / 9 / 9 | 21 / 3 / 0 / 2 |   29 / 2 / 0 / 0 |   27 / 7 / 0 / 0 |       0 / 0 / 0 / 0 |   47 / 45 / 0 / 46 |   540 / 66 / 9 / 57 |
+| Tsukuyomi (native C11 dev)                | 366 / 9 / 9 / 10 | 20 / 3 / 0 / 1 |   29 / 2 / 0 / 0 |   10 / 1 / 0 / 0 |       0 / 0 / 0 / 0 |  176 / 87 / 0 / 45 |  604 / 102 / 9 / 56 |
+| Tsukuyomi (native C11 --release)          | 364 / 9 / 10 / 9 | 20 / 3 / 0 / 2 |   29 / 2 / 0 / 0 |   10 / 1 / 0 / 0 |       0 / 0 / 0 / 0 | 244 / 105 / 0 / 44 | 670 / 120 / 10 / 55 |
+| Tsukuyomi (wasm-jspi dev)                 |  362 / 9 / 9 / 9 | 20 / 2 / 0 / 1 | 34 / 12 / 0 / 10 | 10 / 10 / 0 / 10 |       0 / 0 / 0 / 0 |      0 / 0 / 0 / 0 |   428 / 34 / 9 / 31 |
+| Tsukuyomi (wasm-jspi --emit-js --release) |  363 / 9 / 9 / 9 | 20 / 2 / 0 / 2 |  35 / 12 / 0 / 9 |   9 / 10 / 0 / 9 | 111 / 117 / 0 / 111 |      0 / 0 / 0 / 0 | 541 / 151 / 9 / 141 |
 
 Key Round 1 finding: warm `discover_cache` takes `9-10 ms` (Cold `362-413 ms` is one-time compiler binary content hashing). On 12 packages, 1-leaf incremental wall time is dominated by native linking (`45-105 ms`) and `wasm-opt` (`117 ms`), not frontend checking (`2-3 ms`).
 
-### Pending Integration: 64-80-Package DAG `--timings` Findings (Item 323 -> Item 321)
+### Verified 65-Package (27,339 LOC) Reachable DAG `--timings` Findings (Item 323)
 
-Reserved for **Item 321** to insert verified results directly after **Item 323** finishes:
+Measured in `tsukuyomi-benchmarks` `main` @ `20735b72c0da6c0f1887533f249823c99ae95f11` against `tsukuyomi@f73442b1` (Apple M1 Pro, 10 cores, `darwin arm64 27.2.0`, 5 timed iterations, 1 warmup, 65 packages / 27,339 LOC, 100% reachable, checksum `salt=0`: `878816117`, `salt=1`: `475976139`):
 
-| Target                                    | Packages | Cold (ms) | 1-Leaf Inc (ms) | Cache Hit (ms) | Cross-WT Hit (ms) | Dominant `--timings` Phase | Peak RSS |
-| ----------------------------------------- | -------: | --------: | --------------: | -------------: | ----------------: | -------------------------- | -------: |
-| Tsukuyomi (native Cranelift dev)          |  pending |   pending |         pending |        pending |           pending | pending                    |  pending |
-| Tsukuyomi (native C11 --release)          |  pending |   pending |         pending |        pending |           pending | pending                    |  pending |
-| Tsukuyomi (wasm-jspi --emit-js --release) |  pending |   pending |         pending |        pending |           pending | pending                    |  pending |
+| Target                                    | Packages | Cold (ms) | 1-Leaf Inc (ms) | Cache Hit (ms) | Cross-WT Hit (ms) | Dominant `--timings` Phase                                                                                                                                                                                |   Peak RSS |
+| ----------------------------------------- | -------: | --------: | --------------: | -------------: | ----------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------: |
+| Tsukuyomi (native Cranelift dev)          |       65 |  2,354.83 |           236.3 |         131.62 |               n/a | Cold: `codegen_emit=659 ms` (28.2%), `mir_opt=587 ms`, `frontend=452 ms`, `link=61 ms`; Inc: `discover_cache=122 ms` (~53%), `link=63 ms`, `frontend=39 ms`, `codegen_emit=0 ms`                          | 728.83 MiB |
+| Tsukuyomi (native C11 --release)          |       65 |   5,261.2 |          225.76 |         130.15 |               n/a | Cold: `link`/parallel `clang -O3` `2,591 ms` (49.4%), `discover_cache=1,435 ms`, `mir_opt=602 ms`, `frontend=455 ms`, `codegen_emit=148 ms`; Inc: `discover_cache=121 ms`, `link=52 ms`, `frontend=40 ms` | 114.84 MiB |
+| Tsukuyomi (wasm-jspi dev)                 |       65 |  3,267.49 |        1,977.12 |         123.07 |               n/a | Cold: `codegen_emit=1,609 ms`, `mir_opt=657 ms`, `discover_cache=506 ms`, `frontend=453 ms`; Inc: `codegen_emit=1,620 ms`, `mir_opt=188 ms`, `discover_cache=113 ms`, `frontend=38 ms`                    |  88.19 MiB |
+| Tsukuyomi (wasm-jspi --emit-js --release) |       65 |  5,444.07 |        4,135.92 |         124.31 |               n/a | Cold: `wasm_opt=2,259 ms`, `codegen_emit=1,617 ms`, `mir_opt=646 ms`, `frontend=452 ms`; Inc: `wasm_opt=2,148 ms`, `codegen_emit=1,609 ms`, `mir_opt=189 ms`, `discover_cache=113 ms`, `frontend=39 ms`   | 246.73 MiB |
 
-- **Bottleneck diagnosis:** Pending Item 323 output.
-- **Early Cutoff & pipelining priority:** Pending Item 323 output.
-- **Thread arbitration decision:** Pending Item 323 output.
+Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmarks`): reference native compiler (`7,882.61 ms` Cold / `7,598.93 ms` Inc) — Tsukuyomi Cranelift dev is **`3.35x` faster Cold** and **`32.2x` faster 1-Leaf Inc**.
+
+- **Bottleneck diagnosis:** On native 1-leaf incremental builds (`225.76–236.3 ms`), per-package `.o` caching already skips 64/65 packages, making `discover_cache` (`119–122 ms`, ~53%) the dominant fixed floor while `frontend` is only `39–40 ms` and `codegen_emit` is `0 ms`. On C11 `--release` cold (`5,261.2 ms`), parallel `clang -O3` + link takes `2,591 ms` (49.4%). On Wasm JSPI incremental builds (`1,977.12 ms` dev / `4,135.92 ms` release), whole-module `codegen_emit` (`1,609–1,620 ms`) and Binaryen `wasm_opt` (`2,148 ms`) re-run across all 65 packages.
+- **Early Cutoff & pipelining priority:** Highest-ROI **Item 327** targets are (1) fast `discover_cache` (eliminating the ~120 ms fixed floor on 65-package native incremental builds and cache hits) and (2) incremental Wasm emission (avoiding whole-module `codegen_emit` and full-module `wasm-opt` on 1-leaf edits). `.tkyi` Early Cutoff and frontend pipelining rank behind those two because `frontend` is already `39–40 ms` on 1-leaf edits.
+- **Thread arbitration decision:** Keep current parallelism defaults for native Cranelift and C11 builds; revisit adaptive worker throttling only if cold RSS (`728.83 MiB` on Cranelift dev) or oversubscription exceeds workstation budgets after incremental Wasm and `discover_cache` speedups land.
 
 ## 4. HTTP/2 Multi-Core Scaling and Fiber Stack Pooling
 
@@ -117,6 +126,48 @@ Reserved for **Item 321** to insert verified results directly after **Item 323**
 - **Why Deferred:** Core language, runtime, CLI, `std/sandbox*`, and `docs-site/` stability take priority over browser-specific extension SDKs.
 - **Trade-offs / Risks:** Browser extension APIs churn frequently across Chromium versions and impose strict CSP constraints on WebAssembly instantiation and worker lifetimes.
 - **Re-evaluation Trigger:** Dedicated user demand to ship a production Chrome extension built in Tsukuyomi with `tky build --target wasm-jspi --emit-js`.
+
+## 9. MIR Path Conditions to Z3 (SMT-LIB2) Branch Inversion & Coverage-Guided Fuzzing
+
+- **Summary:** Lower MIR branch and guard path conditions to SMT-LIB2 queries backed by Z3 to invert hard-to-reach branches, synthesize targeted seed inputs, and pair them with coverage-guided fuzzing alongside `tky test --gen` (`fsl-testgen` + `.tky` constraint generators).
+- **Why Deferred:** Lightweight `tky prove` (Fourier-Motzkin linear arithmetic in `compiler/prove/solver.tky`), co-located `*.fsl` model checking via `fslc`, and `tky test --gen` already deliver fast deterministic verification and `@oracle` test generation without pulling an external SMT solver binary into default builds or CI.
+- **Trade-offs / Risks:** Introducing Z3 increases toolchain footprint, solver-timeout nondeterminism, and SMT encoding maintenance whenever MIR constructs evolve. Coverage-guided fuzzing also adds corpus curation and flaky-timeout risk for effectful or stateful packages.
+- **Re-evaluation Trigger:** Real-world packages hitting branch-coverage plateaus where `where`/`requires`/`ensures` constraint sampling and `fsl-testgen` testplans fail to exercise deep nonlinear or multi-branch MIR paths.
+
+## 10. Opt-in Termination Checking (`decreases`)
+
+- **Summary:** Support an optional termination measure (`decreases <expr>`) on recursive functions checked by the contract solver so recursive calls must strictly decrease a well-founded measure.
+- **Why Deferred:** The current Fourier-Motzkin linear integer arithmetic solver cannot cleanly cover non-linear termination measures (`n / 2`, bit shifts, or structural/container size decreases), and termination proofs do not directly feed MIR PGO bounds/div elimination optimizations.
+- **Trade-offs / Risks:** Adding a partial linear-only `decreases` checker risks false rejections on idiomatic divide-and-conquer or container recursion and increases surface syntax/maintenance before a richer solver backend exists.
+- **Re-evaluation Trigger:** Adoption of a richer SMT/Z3 backend (see §9) or explicit demand for verified terminating recursion in core algorithms.
+
+## 11. Test-Plan Regression Detection (`plan compare` / `--retain`)
+
+- **Summary:** Diff old vs new `testplan.json` before `fsl test sync` overwrites generated oracle suites to detect and optionally retain dropped reachable or forbidden transition cases or weakened assertions.
+- **Why Deferred:** Current `tky fsl test sync` already ensures deterministic two-file separation and hash-cached regeneration from co-located `*.fsl` specs, keeping the core sync loop small and predictable.
+- **Trade-offs / Risks:** Retaining stale cases across intentional model refactors can accumulate obsolete assertions or mask spec changes unless users curate retained snapshots carefully.
+- **Re-evaluation Trigger:** Repeated regressions where `fslc` test-plan regeneration drops high-value transition cases during model refactoring across large stateful packages.
+
+## 12. Test-Plan Redundant-Case Minimization (`plan reduce`)
+
+- **Summary:** Combine `testplan.json` with per-case `compiler/coverage` hit records to minimize redundant conformance cases without losing line/branch coverage or fault detection.
+- **Why Deferred:** Sharded native test batching and fast Cranelift dev builds already execute the full conformance suite reliably, so case-reduction tooling is not yet a primary bottleneck.
+- **Trade-offs / Risks:** Coverage-equivalent minimization can inadvertently discard cases that distinguish distinct edge states or mutation faults unless paired with mutation survival checks.
+- **Re-evaluation Trigger:** Conformance suite sizes or CI runtimes growing enough that redundant `testplan.json` walks dominate test wall time.
+
+## 13. Unobserved Gap Extraction & Prioritized Suggestions (`--unit-gaps` / `plan guide`)
+
+- **Summary:** Cross-reference `.tky` AST and types (all `match` arms, `Error` variants, parameter types), co-located `*.fsl` transitions, and `compiler/coverage` misses to suggest prioritized missing test cases within a budget.
+- **Why Deferred:** Option A in-cache constraint test synthesis and `tky coverage` already cover routine `where`/`requires`/`ensures` boundaries and highlight uncovered lines without extra ranking heuristics.
+- **Trade-offs / Risks:** Poor prioritization produces noisy suggestions on intentionally unreachable defensive branches, while AST/spec correlation requires ongoing maintenance as compiler metadata evolves.
+- **Re-evaluation Trigger:** Large packages exhibiting persistent `Error`-variant or `match`-arm blind spots where manual coverage inspection becomes slow.
+
+## 14. Surviving Mutant Classification & Multi-Seed Counterexample Triage (`--explain-survivors` / `test triage`)
+
+- **Summary:** Cross-reference `compiler/mutate` survivors with `compiler/coverage` to separate uncovered lines from reached-but-weakly-asserted lines, plus process-isolated multi-seed counterexample collection.
+- **Why Deferred:** Existing `compiler/mutate` and deterministic `@pbt` seed reproduction satisfy current verification needs while avoiding orchestration complexity around multi-process triage runs.
+- **Trade-offs / Risks:** Process-isolated multi-seed execution multiplies CI/CPU cost and adds flakiness/classification noise for equivalent mutants.
+- **Re-evaluation Trigger:** Systematic mutation-testing audits where triaging surviving mutants and rare seed-dependent failures manually becomes a recurring bottleneck.
 
 ## Related Documentation
 

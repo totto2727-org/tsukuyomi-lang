@@ -44,3 +44,32 @@ All five verification layers for `crates/tky-runtime` pass with zero errors and 
    - Upgraded `g_live_allocs` updates to `memory_order_acq_rel` to synchronize with `tky_live_allocations()` (`memory_order_acquire`).
    - Added TSan fiber hooks (`__tsan_get_current_fiber`, `__tsan_create_fiber`, `__tsan_switch_to_fiber`, `__tsan_destroy_fiber`) guarded by `__has_feature(thread_sanitizer)`.
    - Exported non-inline FFI wrappers `tky_rt_retain`, `tky_rt_release`, `tky_rt_is_unique`, and `tky_rt_safepoint` for Rust conformance testing against `libtky_rt.a`.
+
+## Co-located Package Specifications (ADR 6)
+
+Per [ADR 6](../docs/adr/2026-12-21-todo-fsl-model-sync-and-minimal-scope.md), `specs/` retains only repository-wide runtime models (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.tla`, `mn_scheduler_wakeup.cfg`), `specs/testplans/` (replayed by `crates/tky-runtime/tests/formal_conformance.rs`), and this summary report.
+
+Package-owned `.fsl` / `.testplan.json` specification pairs (previously under `specs/<group>/` and `examples/*_proof/`) live directly beside their owning `std/<pkg>/` or `compiler/<pkg>/` packages. Former `flow` declarations have been retired in favor of `.tky`-to-`*.fsl` `TKY-SYNC` model sync (auto-synced by `tky prove`; read-only CI check via `tky prove --no-sync` / `--check-sync`, drift error `TKY-FSL-001`), including `std/ui/std_ui_markdown.fsl` and `examples/advanced_demo/order_lifecycle.fsl`:
+
+| Previous Group | Migrated Owning Package Locations |
+| --- | --- |
+| `specs/compiler_and_core/` | `compiler/cache/compiler_build_cache.{fsl,testplan.json}`, `compiler/mir/compiler_perceus_mir_cow.{fsl,testplan.json}`, `compiler/codegen_wasm/compiler_wasm_target_matrix.{fsl,testplan.json}`, `std/cache/std_cache_pool_pubsub.{fsl,testplan.json}`, `std/cli/std_cli_resolution_editor.{fsl,testplan.json}`, `std/array/std_collections_cow.{fsl,testplan.json}`, `std/schema/std_schema_nullability.{fsl,testplan.json}` |
+| `specs/foreign_go/` | `compiler/foreign_go/foreign_go_cgo_ownership.{fsl,testplan.json}` |
+| `specs/std_array_parallel/` | `std/array/array_parallel_dispatch.{fsl,testplan.json}` |
+| `specs/std_cli_foundation/` | `std/bytes/std_bytes_simd_search.{fsl,testplan.json}`, `std/fs_walk/std_fs_ignore_walk.{fsl,testplan.json}`, `std/json/std_json_utf8_ndjson.{fsl,testplan.json}`, `std/term/std_term_color_policy.{fsl,testplan.json}` |
+| `specs/std_cloudflare/` | `std/cloudflare/{hybrid_resource_resolution,per_request_env_isolation,workerd_multicluster_lifecycle}.{fsl,testplan.json}` |
+| `specs/std_domain/` | `std/sandbox_vm/std_sandbox_vm.{fsl,testplan.json}`, `std/resilience/std_resilience.{fsl,testplan.json}`, `std/sql/std_sql_tx.{fsl,testplan.json}`, `std/stream/std_stream_backpressure.{fsl,testplan.json}`, `std/ui/std_ui_signal_scope.{fsl,testplan.json}` |
+| `specs/std_http_tls/` | `std/http_tls/http_client_security_guard.{fsl,testplan.json}`, `std/http_server/http2_frame_dos_guard.{fsl,testplan.json}` |
+| `specs/std_lsp_vscode/` | `std/jsonrpc/std_jsonrpc_framing.{fsl,testplan.json}`, `std/lsp/std_lsp_lifecycle.{fsl,testplan.json}`, `std/vscode/std_vscode_scope_disposal.{fsl,testplan.json}` |
+| `specs/std_p1a/` | `std/csv/std_csv_toml_parser.{fsl,testplan.json}`, `std/encoding/std_encoding_roundtrip.{fsl,testplan.json}`, `std/regex/std_regex_linear_nfa.{fsl,testplan.json}`, `std/url/std_url_normalization.{fsl,testplan.json}` |
+| `specs/std_p1b/` | `std/binary/std_binary_bounds.{fsl,testplan.json}`, `std/compress/std_compress_frame_integrity.{fsl,testplan.json}`, `std/crypto/std_crypto_mac_ed25519.{fsl,testplan.json}` |
+| `specs/std_p1c_formats/` | `std/markdown/std_markdown_stream.{fsl,testplan.json}`, `std/mime/std_mime_multipart.{fsl,testplan.json}`, `std/xml/std_xml_stack.{fsl,testplan.json}`, `std/yaml/std_yaml_anchors.{fsl,testplan.json}` |
+| `specs/std_p1d_net_id_text/` | `std/glob/std_glob_sandbox.{fsl,testplan.json}`, `std/ip/std_ip_cidr.{fsl,testplan.json}`, `std/semver/std_semver_order.{fsl,testplan.json}`, `std/unicode/std_unicode_grapheme.{fsl,testplan.json}`, `std/uuid/std_uuid_v1_v8.{fsl,testplan.json}`, `std/varint/std_varint_codec.{fsl,testplan.json}` |
+| `specs/std_p2a_obs_service/` | `std/http_server/std_http_router_middleware.{fsl,testplan.json}`, `std/metrics/std_metrics_registry.{fsl,testplan.json}`, `std/otel/std_otel_span_scope.{fsl,testplan.json}`, `std/rpc/std_rpc_protocol_stream.{fsl,testplan.json}` |
+| `specs/std_p2b_num_graph_parser_i18n/` | `std/graph/std_graph_topo_rbt.{fsl,testplan.json}`, `std/i18n/std_i18n_bcp47_plural.{fsl,testplan.json}`, `std/num/std_num_decimal_rational.{fsl,testplan.json}`, `std/parser/std_parser_chunk_attempt.{fsl,testplan.json}` |
+| `specs/std_p2c_cred_core/` | `std/cred/cred_jwt_verification.{fsl,testplan.json}`, `std/datetime/cron_schedule_monotonicity.{fsl,testplan.json}`, `std/resilience/resilience_schedule_semaphore.{fsl,testplan.json}`, `std/cache/weighted_cache_lru_ttl.{fsl,testplan.json}` |
+| `specs/std_p3a_math_ds_archive/` | `std/archive/archive_tar_zip_roundtrip_traversal_guard.{fsl,testplan.json}`, `std/deque/deque_fifo_lifo_invariants.{fsl,testplan.json}`, `std/heap/heap_priority_order.{fsl,testplan.json}` |
+| `specs/std_p3b_dns_proto_mcp/` | `std/dns/dns_pointer_loop_guard.{fsl,testplan.json}`, `std/mcp/mcp_session_capability_lifecycle.{fsl,testplan.json}`, `std/proto/proto_wire_roundtrip.{fsl,testplan.json}` |
+| `specs/std_quote_sql_db/` | `compiler/db_cli/db_migrate_checksum_lint.{fsl,testplan.json}`, `std/quote/quote_capture_purity.{fsl,testplan.json}`, `std/sql/sql_query_rls_join.{fsl,testplan.json}` |
+
+Conforming `@oracle`/`@pbt`/`@expect` or native-bridge suites that would cycle inside a low-level dependency live in their narrowest enclosing non-cyclic package (`std/oracle/json_conformance_test.tky`, `std/sandbox_local/sandbox_conformance_test.tky`, `std/resilience/stream_resilience_conformance_test.tky`, `std/ui_test/ui_signal_conformance_test.tky`, `std/http_server/http_tls_integration_test.tky`, and `compiler/db_cli/live_sqlite_conformance_test.tky`).

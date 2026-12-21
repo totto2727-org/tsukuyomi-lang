@@ -1,28 +1,30 @@
 ---
-title: "多言語 FFI と IBSL v1"
-description: "ゼロコピー IBSL v1 Slab を共有する foreign c / rust / ts (expo/ibex CapSec) / swift / kotlin の連携仕様。"
+title: "多言語 FFI とゼロコピー Slab"
+description: "foreign c / rust / ts（組み込み TypeScript ランタイム）/ swift / kotlin / go と、64 バイト整列ゼロコピー Slab の使い方。"
 section: "ターゲット & 実行環境"
 order: 9
 slug: "foreign-ffi"
 ---
 
-# 多言語 FFI と IBSL v1
+# 多言語 FFI とゼロコピー `Slab`
 
-Tsukuyomi は `foreign c`、`foreign rust`、`foreign ts`、`foreign swift`、`foreign kotlin` の 5 つの外部言語バインディングをサポートし、**`IBSL v1`** の 64 バイト整列ゼロコピーバッファ（`Slab Int`）と選択的リンクにより、不要なブリッジの混入を防ぎます。
+Tsukuyomi は `c`・`rust`・`ts`・`swift`・`kotlin`・`go` の外部関数呼び出しに対応し、64 バイト整列バッファ **`Slab Int`** をコピーせずに共有できます。使わない外部言語のランタイムは最終バイナリに含まれません。
 
-## ゼロコピー `IBSL v1` `Slab` {#ibsl-slab}
+## ゼロコピー `Slab` {#slab}
 
-`Slab Int` は C11 ランタイム・Rust・Ibex TS・Swift・Kotlin・Wasm 線形メモリ（`SlabView`）間でコピーせずに共有できる 64 バイト整列バッファです。
+`Slab Int` はネイティブ各言語と Wasm 消費側（`SlabView`）のあいだで配列データをコピーせず受け渡すためのバッファです。
 
-| 関数 | シグネチャ | 説明 |
-| --- | --- | --- |
-| `@slab.fromList` | `List Int -> Slab Int` | リストから 64 バイト整列 `Slab` を生成 |
-| `@slab.len` | `Slab a -> Int` | 要素数を返す |
-| `@slab.get` | `Slab a -> Int -> a` | 指定インデックスの要素を参照 |
+```tky
+let slab = @slab.fromList [10, 20, 30, 40]
+let n = @slab.len slab
+let head = @slab.get slab 0
+let _ = @test.assertEq n 4
+let _ = @test.assertEq head 10
+```
 
-## `foreign c` と `foreign rust`（`TKY-ABI`） {#c-rust}
+## `foreign c` と `foreign rust` {#c-rust}
 
-`TKY-ABI` を介して C11 および Rust の静的ライブラリを直接呼び出せます。`tky.pkg` に `c_sources` や `native_libs` を列挙し、`--emit-header` を指定すると `<module>_abi.h` が生成されます。
+静的ライブラリや C ソースを `tky.pkg` に指定して直接呼び出せます。`--emit-header` を付けると C ABI ヘッダも出力されます。
 
 ```tky
 pub foreign c "fast_slab_checksum" fn fastChecksum : Slab Int -> Int
@@ -35,19 +37,15 @@ pub fn compute xs =
 ```
 
 ```tky
--- tky.pkg の例
+-- tky.pkg
 is_main true
 c_sources ["native_helper.c"]
 native_libs ["rust_helper/target/release/librust_helper.a"]
 ```
 
-## `foreign ts`（埋め込み `expo/ibex` と CapSec） {#ts-ibex}
+## 組み込み TypeScript ランタイム（`foreign ts`） {#ts-runtime}
 
-`crates/tky-ibex-bridge`（`libtky_ibex.a`）は `expo/ibex`（`df84f720a958faaaaff78c425be40b92bf6266e7`）をネイティブ実行ファイル内に埋め込み、**Node.js 不要のインプロセス実行** で TypeScript を呼び出します。
-
-- ゼロコピー `IBSL v1` `Slab` の受け渡し
-- `.tky` 側 `Layer` への型付きケーパビリティコールバック
-- 静的＋実行時の **Ibex CapSec** 隔離（`process.env` 等の環境参照や、`with { ... }` に含まれないケーパビリティ呼び出しを `TsEvalError`（`900003`）で拒否）
+Node.js を別途起動せず、プロセス内に組み込まれた TypeScript ランタイムで `.ts` 関数を呼び出せます。宣言した `with { ... }` 以外のケーパビリティや環境変数アクセスは静的に禁止され、実行エラーは `TsEvalError` になります。
 
 ```tky
 pub capability PricingPolicy {
@@ -63,32 +61,48 @@ pub foreign ts "./pricing.ts" "computeQuote" fn computeQuote :
   Slab Int -> Int ! [TsEvalError] with { Clock, PricingPolicy, AuditTrail }
 ```
 
-> [!IMPORTANT]
-> `foreign ts` を使用しないバイナリ（`parallel_demo` や `schema_demo` など）には `libtky_ibex.a` のシンボル（`tky_ibex_*`）はリンクされません。
+> [!NOTE]
+> `foreign ts` を使わないバイナリには TypeScript ランタイムはリンクされません。
 
 ## `foreign swift` と `foreign kotlin` {#swift-kotlin}
 
-Apple（Swift 6.3.3）および JVM/Android（Kotlin 2.5.0 / JNI）向けにも、`async` 対応かつ `Layer` コールバック付きのゼロコピー `Slab` ブリッジを備えています。
-
-### Swift の例
+Apple（Swift）や JVM / Android（Kotlin）のホスト API へ、`async` や `Layer` コールバック付きで `Slab` を渡せます。
 
 ```tky
+-- Swift
 pub foreign swift async "Sources/HostApi.swift" "transformSlabWithAudit"
-  fn transformSlabWithAudit : Slab Int -> Int -> Slab Int ! [SwiftBridgeError] with { Clock, AuditTrail }
+  fn transformSwift : Slab Int -> Int -> Slab Int ! [SwiftBridgeError] with { Clock, AuditTrail }
+
+-- Kotlin
+pub foreign kotlin "src/HostApi.kt" "dev.tsukuyomi.demo.transformSlabWithAudit"
+  fn transformKotlin : Slab Int -> Int -> Slab Int ! [KotlinBridgeError] with { Clock, AuditTrail }
 ```
 
-### Kotlin の例
+| 項目 | `foreign swift` | `foreign kotlin` |
+| --- | --- | --- |
+| エラー型 | `SwiftBridgeError` | `KotlinBridgeError` |
+| 未使用宣言 | 自動除去 | 自動除去 |
+| Wasm ターゲット | コンパイル時エラー | コンパイル時エラー |
+
+## `foreign go` と Go 向け逆バインディング {#go}
+
+Go パッケージの関数を呼び出せるほか、`--emit-go` で Tsukuyomi ライブラリを Go から呼ぶクライアントパッケージも生成できます。
 
 ```tky
-pub foreign kotlin "src/HostApi.kt" "dev.tsukuyomi.demo.transformSlabWithAudit"
-  fn transformSlabWithAudit : Slab Int -> Int -> Slab Int ! [KotlinBridgeError] with { Clock, AuditTrail }
+pub foreign go "example.com/math" "Add"
+  fn goAdd : Int -> Int -> Int ! [GoError]
 ```
 
-| 特性 | `foreign swift` | `foreign kotlin` |
-| --- | --- | --- |
-| 組み込みエラー型 | `SwiftBridgeError`（`900005`） | `KotlinBridgeError`（`900006`） |
-| 死んだ宣言の除去 | 未使用の `foreign swift` 宣言は DCE で自動除去 | 未使用の `foreign kotlin` 宣言は DCE で自動除去 |
-| 非対応ターゲット検査 | Wasm ターゲット上でライブ宣言がある場合はコンパイル時エラー | Wasm ターゲット上でライブ宣言がある場合はコンパイル時エラー |
+```sh
+# 複数 Go パッケージの統合アーカイブ計画 + Go 向けクライアント生成
+tky go-archive --emit-go --go-package tkyclient --go-module example.com/tkyclient .
+```
+
+| 項目 | `foreign go` |
+| --- | --- |
+| エラー型 | `GoError` |
+| 未使用宣言 | 自動除去（Go ランタイム非リンク） |
+| 逆バインディング出力 | `tky build --emit-go` / `tky go-archive --emit-go` |
 
 > [!WARNING]
-> Wasm ターゲット（`wasm-core`/`wasm-jspi`/`wasm-cm`）ではライブな `foreign swift` / `foreign kotlin` 宣言は利用できません。`compiler/foreign_emit` と `cmd/tky` がコンパイル時に明示的に拒否します。
+> `foreign swift` / `foreign kotlin` をライブに使用するコードは Wasm ターゲットへビルドできません。

@@ -1,0 +1,447 @@
+-- Co-located FSL 5 conformance suite (http_rtr) for std/http_server.
+
+-- Real @http_server conformance adapter for StdHttpRouterMiddleware (std/http_server/std_http_router_middleware.fsl)
+
+fn buildConfHttpRouter : Unit -> @http_server.HttpRouter
+fn buildConfHttpRouter () =
+  let allowed = @set.add (@set.empty ()) "valid-token"
+  @http_server.routerEmpty ()
+    |> (\r -> @http_server.routerUse r (@http_server.errorMappingMiddleware ()))
+    |> (\r -> @http_server.routerUse r (@http_server.metricsMiddleware "http"))
+    |> (\r -> @http_server.routerUse r (@http_server.tracingMiddleware "conf"))
+    |> (\r -> @http_server.routerUse r (@http_server.bearerTokenSetAuthMiddleware allowed))
+    |> (\r -> @http_server.routerGet r "/ok" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
+    |> (\r -> @http_server.routerGet r "/boom" (@http_server.HttpHandler (\_ ->
+      raise (@http_server.httpError @http_server.InternalError "boom")
+    )))
+
+fn statusToClass : Int -> String
+fn statusToClass code =
+  match code with
+    | 200 -> "St200"
+    | 401 -> "St401"
+    | 403 -> "St403"
+    | 404 -> "St404"
+    | 405 -> "St405"
+    | 500 -> "St500"
+    | _ -> "StNone"
+
+fn dispatchConfHttp : @http_server.HttpMethod -> String -> Map String String -> (Int, Bool, Bool)
+fn dispatchConfHttp method path hdrs =
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  (
+    let _ =
+      @http_server.HttpServer.mount (buildConfHttpRouter ())
+        |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+    let resp =
+      @http_server.HttpServer.dispatch (@http_server.makeRequest method path hdrs "")
+        |> catch
+          | @http_server.HttpServerError { kind = _, status = s, message = m } ->
+            @http_server.responseText s m
+    let spans = @otel.Tracer.exportedSpans ()
+    let depth = @otel.Tracer.activeDepth ()
+    let prom = @metrics.Metrics.renderPrometheus ()
+    (@http_server.responseStatus resp, @array.len spans >= 1 && depth == 0, @str.contains prom "http_requests_total")
+  )
+    |> Effect.provide baseLayer
+
+fn httpReplaySteps : Array String -> (String, Bool, Bool, Bool, Bool, String)
+fn httpReplaySteps history =
+  let authHdr = @map.fromList [("Authorization", "Bearer valid-token")]
+  let badHdr = @map.fromList [("Authorization", "Bearer wrong")]
+  @array.fold (\st act ->
+    let (_, _, _, _, _, _) = st
+    match act with
+      | "enter_authed" -> ("Authed", true, false, false, false, "StNone")
+      | "reject_401" ->
+        let (code, spClosed, metRec) = dispatchConfHttp @http_server.GET "/ok" (@map.empty ())
+        ("Responded", false, spClosed, metRec, code != 200, statusToClass code)
+      | "reject_403" ->
+        let (code, spClosed, metRec) = dispatchConfHttp @http_server.GET "/ok" badHdr
+        ("Responded", false, spClosed, metRec, code != 200, statusToClass code)
+      | "dispatch_200" ->
+        let (code, _, _) = dispatchConfHttp @http_server.GET "/ok" authHdr
+        ("Handled", true, false, false, false, statusToClass code)
+      | "dispatch_404" ->
+        let (code, _, _) = dispatchConfHttp @http_server.GET "/missing" authHdr
+        ("Handled", true, false, false, code != 200, statusToClass code)
+      | "dispatch_405" ->
+        let (code, _, _) = dispatchConfHttp @http_server.POST "/ok" authHdr
+        ("Handled", true, false, false, code != 200, statusToClass code)
+      | "dispatch_500" ->
+        let (code, _, _) = dispatchConfHttp @http_server.GET "/boom" authHdr
+        ("Handled", true, false, false, code != 200, statusToClass code)
+      | "finalize_response" ->
+        let (_, _, _, _, errMapped, stCls) = st
+        let (path, method) =
+          match stCls with
+            | "St404" -> ("/missing", @http_server.GET)
+            | "St405" -> ("/ok", @http_server.POST)
+            | "St500" -> ("/boom", @http_server.GET)
+            | _ -> ("/ok", @http_server.GET)
+        let (code, spClosed, metRec) = dispatchConfHttp method path authHdr
+        ("Responded", false, spClosed, metRec, errMapped || code != 200, statusToClass code)
+      | "reset" -> ("Idle", false, false, false, false, "StNone")
+      | _ -> st
+  ) ("Idle", false, false, false, false, "StNone") history
+
+fn httpConformanceAdapter : Unit -> @oracle.ConformanceAdapter
+fn httpConformanceAdapter () =
+  let history : MutableArray String = @mutableArray.new ()
+  @oracle.ConformanceAdapter {
+    reset = \() ->
+      @mutableArray.clear history,
+    step = \action _params ->
+      let (stage, _, _, _, _, _) = httpReplaySteps (@mutableArray.toArray history)
+      let allowed =
+        match action with
+          | "enter_authed" -> stage == "Idle"
+          | "reject_401" -> stage == "Idle"
+          | "reject_403" -> stage == "Idle"
+          | "dispatch_200" -> stage == "Authed"
+          | "dispatch_404" -> stage == "Authed"
+          | "dispatch_405" -> stage == "Authed"
+          | "dispatch_500" -> stage == "Authed"
+          | "finalize_response" -> stage == "Handled"
+          | "reset" -> stage == "Responded"
+          | _ -> false
+      if not allowed then
+        @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.push history action
+        @oracle.stepOk (),
+    observe = \() ->
+      let (stage, spanOpen, spanClosed, metricsRec, errMapped, status) = httpReplaySteps (@mutableArray.toArray history)
+      @map.fromList [
+        ("error_mapped", @json.JBool errMapped),
+        ("metrics_recorded", @json.JBool metricsRec),
+        ("span_closed", @json.JBool spanClosed),
+        ("span_open", @json.JBool spanOpen),
+        ("stage", @json.JString stage),
+        ("status", @json.JString status)
+      ]
+  }
+
+-- Auto-generated FSL conformance tests (Tsukuyomi @oracle / @pbt / @expect).
+-- Spec: StdHttpRouterMiddleware | Dialect: testplan | Source: StdHttpRouterMiddleware.testplan.json
+-- Unwired adapter mode: fail
+-- Wire http_rtr_makeAdapter() to your implementation before running.
+
+fn http_rtr_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter
+fn http_rtr_makeAdapter () = @option.Some (httpConformanceAdapter ())
+
+fn http_rtr_defaultPbtSeed : Unit -> @pbt.PrngState
+fn http_rtr_defaultPbtSeed () = @pbt.seedFromInt 1337
+
+fn http_rtr_assertConfStatus : String -> @oracle.ConformanceStatus -> Unit ! Never with { Io }
+fn http_rtr_assertConfStatus label status =
+  match status with
+    | @oracle.ConfPassed -> ()
+    | @oracle.ConfSkipped msg -> @io.println ("SKIP [unwired] " ++ label ++ ": " ++ msg)
+    | @oracle.ConfFailed msg ->
+      (
+        @expect.expect msg (@expect.matcher "conformance pass" (\m -> @expect.MatchFail m))
+      ) |> catch
+        | @expect.AssertionError { message } ->
+          let _ = @io.eprintln ("FAIL [" ++ label ++ "] " ++ message)
+          @test.assertTrue false
+
+fn http_rtr_runStepExpectPartial : @oracle.ConformanceAdapter -> String -> Map String @json.JsonValue -> Map String @json.JsonValue -> @result.Result Unit String
+fn http_rtr_runStepExpectPartial adapter action params expected =
+  let stepFn = adapter.step
+  let obsFn = adapter.observe
+  let outcome = stepFn action params
+  if not outcome.ok then
+    @result.Err ("step `" ++ action ++ "` unexpectedly failed")
+  else
+    @oracle.assertPartialState (obsFn ()) expected
+
+fn http_rtr_runStepExpectExact : @oracle.ConformanceAdapter -> String -> Map String @json.JsonValue -> Map String @json.JsonValue -> @result.Result Unit String
+fn http_rtr_runStepExpectExact adapter action params expected =
+  let stepFn = adapter.step
+  let obsFn = adapter.observe
+  let outcome = stepFn action params
+  if not outcome.ok then
+    @result.Err ("walk step `" ++ action ++ "` unexpectedly failed")
+  else
+    @oracle.assertExactState (obsFn ()) expected
+
+fn http_rtr_runStepsPartial : @oracle.ConformanceAdapter -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> @result.Result Unit String
+fn http_rtr_runStepsPartial adapter steps =
+  let n = @array.len steps
+  let (_, errMsg) = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let (act, params, expState) = @array.get steps i
+    match http_rtr_runStepExpectPartial adapter act params expState with
+      | @result.Ok _ -> (true, (i + 1, ""))
+      | @result.Err msg -> (false, (i + 1, msg))
+  ) (0, "")
+  if @str.len errMsg > 0 then @result.Err errMsg else @result.Ok ()
+
+fn http_rtr_runStepsExact : @oracle.ConformanceAdapter -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> @result.Result Unit String
+fn http_rtr_runStepsExact adapter steps =
+  let n = @array.len steps
+  let (_, errMsg) = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let (act, params, expState) = @array.get steps i
+    match http_rtr_runStepExpectExact adapter act params expState with
+      | @result.Ok _ -> (true, (i + 1, ""))
+      | @result.Err msg -> (false, (i + 1, msg))
+  ) (0, "")
+  if @str.len errMsg > 0 then @result.Err errMsg else @result.Ok ()
+
+fn http_rtr_allowUnwiredFlag : Unit -> Bool
+fn http_rtr_allowUnwiredFlag () = false
+
+fn http_rtr_runPlanBody : @oracle.ConformanceAdapter -> Map String @json.JsonValue -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> String -> Map String @json.JsonValue -> String -> Map String @json.JsonValue -> @result.Result Unit String
+fn http_rtr_runPlanBody adapter initState setup targetAct targetParams outcomeKind expectedState =
+  let obsFn = adapter.observe
+  let stepFn = adapter.step
+  match @oracle.assertExactState (obsFn ()) initState with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      match http_rtr_runStepsExact adapter setup with
+        | @result.Err msg -> @result.Err msg
+        | @result.Ok _ ->
+          let outcome = stepFn targetAct targetParams
+          if outcomeKind == "ok" then
+            if not outcome.ok then @result.Err ("expected target `" ++ targetAct ++ "` to succeed")
+            else @oracle.assertExactState (obsFn ()) expectedState
+          else
+            match @oracle.assertForbiddenRejection outcome (@option.Some outcomeKind) with
+              | @result.Err msg -> @result.Err msg
+              | @result.Ok _ -> @oracle.assertExactState (obsFn ()) expectedState
+
+fn http_rtr_runPlanCase : @option.Option @oracle.ConformanceAdapter -> String -> Map String @json.JsonValue -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> String -> Map String @json.JsonValue -> String -> Map String @json.JsonValue -> @oracle.ConformanceStatus
+fn http_rtr_runPlanCase adapterOpt label initState setup targetAct targetParams outcomeKind expectedState =
+  @oracle.runWithAdapter (http_rtr_allowUnwiredFlag ()) adapterOpt label (\adapter ->
+    http_rtr_runPlanBody adapter initState setup targetAct targetParams outcomeKind expectedState
+  )
+
+fn http_rtr_runPlan_failure_s0_v0 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s0_v0 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s0_v0" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.empty ()) "dispatch_200" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s0_v0" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s0_v0" (http_rtr_runPlan_failure_s0_v0 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s0_v1 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s0_v1 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s0_v1" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.empty ()) "dispatch_404" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s0_v1" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s0_v1" (http_rtr_runPlan_failure_s0_v1 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s0_v2 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s0_v2 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s0_v2" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.empty ()) "dispatch_405" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s0_v2" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s0_v2" (http_rtr_runPlan_failure_s0_v2 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s0_v3 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s0_v3 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s0_v3" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.empty ()) "dispatch_500" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s0_v3" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s0_v3" (http_rtr_runPlan_failure_s0_v3 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s0_v5 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s0_v5 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s0_v5" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.empty ()) "finalize_response" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s0_v5" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s0_v5" (http_rtr_runPlan_failure_s0_v5 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s0_v8 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s0_v8 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s0_v8" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.empty ()) "reset" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s0_v8" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s0_v8" (http_rtr_runPlan_failure_s0_v8 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s1_v13 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s1_v13 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s1_v13" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("enter_authed", @map.empty (), @map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])]) "enter_authed" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s1_v13" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s1_v13" (http_rtr_runPlan_failure_s1_v13 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s1_v14 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s1_v14 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s1_v14" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("enter_authed", @map.empty (), @map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])]) "finalize_response" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s1_v14" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s1_v14" (http_rtr_runPlan_failure_s1_v14 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s1_v15 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s1_v15 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s1_v15" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("enter_authed", @map.empty (), @map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])]) "reject_401" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s1_v15" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s1_v15" (http_rtr_runPlan_failure_s1_v15 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s1_v16 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s1_v16 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s1_v16" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("enter_authed", @map.empty (), @map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])]) "reject_403" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s1_v16" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s1_v16" (http_rtr_runPlan_failure_s1_v16 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s1_v17 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s1_v17 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s1_v17" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("enter_authed", @map.empty (), @map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])]) "reset" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Authed"), ("span_open", @json.JBool true), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s1_v17" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s1_v17" (http_rtr_runPlan_failure_s1_v17 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v18 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v18 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v18" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "dispatch_200" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v18" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v18" (http_rtr_runPlan_failure_s2_v18 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v19 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v19 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v19" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "dispatch_404" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v19" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v19" (http_rtr_runPlan_failure_s2_v19 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v20 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v20 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v20" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "dispatch_405" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v20" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v20" (http_rtr_runPlan_failure_s2_v20 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v21 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v21 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v21" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "dispatch_500" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v21" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v21" (http_rtr_runPlan_failure_s2_v21 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v22 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v22 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v22" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "enter_authed" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v22" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v22" (http_rtr_runPlan_failure_s2_v22 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v23 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v23 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v23" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "finalize_response" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v23" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v23" (http_rtr_runPlan_failure_s2_v23 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v24 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v24 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v24" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "reject_401" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v24" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v24" (http_rtr_runPlan_failure_s2_v24 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s2_v25 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s2_v25 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s2_v25" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_401", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])]) "reject_403" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St401")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s2_v25" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s2_v25" (http_rtr_runPlan_failure_s2_v25 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v27 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v27 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v27" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "dispatch_200" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v27" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v27" (http_rtr_runPlan_failure_s3_v27 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v28 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v28 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v28" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "dispatch_404" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v28" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v28" (http_rtr_runPlan_failure_s3_v28 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v29 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v29 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v29" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "dispatch_405" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v29" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v29" (http_rtr_runPlan_failure_s3_v29 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v30 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v30 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v30" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "dispatch_500" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v30" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v30" (http_rtr_runPlan_failure_s3_v30 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v31 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v31 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v31" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "enter_authed" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v31" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v31" (http_rtr_runPlan_failure_s3_v31 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v32 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v32 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v32" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "finalize_response" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v32" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v32" (http_rtr_runPlan_failure_s3_v32 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v33 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v33 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v33" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "reject_401" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v33" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v33" (http_rtr_runPlan_failure_s3_v33 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runPlan_failure_s3_v34 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn http_rtr_runPlan_failure_s3_v34 adapterOpt =
+  http_rtr_runPlanCase adapterOpt "StdHttpRouterMiddleware [testplan] failure_s3_v34" (@map.fromList [("stage", @json.JString "Idle"), ("span_open", @json.JBool false), ("span_closed", @json.JBool false), ("metrics_recorded", @json.JBool false), ("error_mapped", @json.JBool false), ("status", @json.JString "StNone")]) (@array.fromList [("reject_403", @map.empty (), @map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])]) "reject_403" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Responded"), ("span_open", @json.JBool false), ("span_closed", @json.JBool true), ("metrics_recorded", @json.JBool true), ("error_mapped", @json.JBool true), ("status", @json.JString "St403")])
+
+test "StdHttpRouterMiddleware [testplan] failure_s3_v34" =
+  http_rtr_assertConfStatus "StdHttpRouterMiddleware [testplan] failure_s3_v34" (http_rtr_runPlan_failure_s3_v34 (http_rtr_makeAdapter ()))
+
+fn http_rtr_runAllConformanceChecks : Unit -> Array (String, @oracle.ConformanceStatus)
+fn http_rtr_runAllConformanceChecks () =
+  let adapterOpt = http_rtr_makeAdapter ()
+  let _ = http_rtr_defaultPbtSeed ()
+  @array.fromList [
+    ("StdHttpRouterMiddleware [testplan] failure_s0_v0", http_rtr_runPlan_failure_s0_v0 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s0_v1", http_rtr_runPlan_failure_s0_v1 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s0_v2", http_rtr_runPlan_failure_s0_v2 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s0_v3", http_rtr_runPlan_failure_s0_v3 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s0_v5", http_rtr_runPlan_failure_s0_v5 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s0_v8", http_rtr_runPlan_failure_s0_v8 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s1_v13", http_rtr_runPlan_failure_s1_v13 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s1_v14", http_rtr_runPlan_failure_s1_v14 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s1_v15", http_rtr_runPlan_failure_s1_v15 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s1_v16", http_rtr_runPlan_failure_s1_v16 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s1_v17", http_rtr_runPlan_failure_s1_v17 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v18", http_rtr_runPlan_failure_s2_v18 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v19", http_rtr_runPlan_failure_s2_v19 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v20", http_rtr_runPlan_failure_s2_v20 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v21", http_rtr_runPlan_failure_s2_v21 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v22", http_rtr_runPlan_failure_s2_v22 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v23", http_rtr_runPlan_failure_s2_v23 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v24", http_rtr_runPlan_failure_s2_v24 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s2_v25", http_rtr_runPlan_failure_s2_v25 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v27", http_rtr_runPlan_failure_s3_v27 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v28", http_rtr_runPlan_failure_s3_v28 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v29", http_rtr_runPlan_failure_s3_v29 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v30", http_rtr_runPlan_failure_s3_v30 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v31", http_rtr_runPlan_failure_s3_v31 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v32", http_rtr_runPlan_failure_s3_v32 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v33", http_rtr_runPlan_failure_s3_v33 adapterOpt),
+    ("StdHttpRouterMiddleware [testplan] failure_s3_v34", http_rtr_runPlan_failure_s3_v34 adapterOpt)
+  ]

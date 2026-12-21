@@ -16,8 +16,8 @@ Unified cryptographic primitives (std/crypto), non-crypto hashes (std/hash), cre
 - Unified sources: `moonbitlang/core:crypto`, `moonbitlang/x:crypto`, `moonbitlang/x:bcrypt`, `moonbitstack/mooncrypt`, `moonbitstack/moonseal`, `effect/crypto`
 - Effect signature: ! [CryptoError] with { CryptoRandom }
 - Layer / Scope / Stream contract: CSPRNG operations require explicit Random capability; pure hashes remain pure.
-- FSL spec: `specs/std_p1b/std_crypto_mac_ed25519.fsl`
-- Tests: `std/crypto/crypto_test.tky`, `specs/std_p1b/std_crypto_mac_ed25519.testplan.json`
+- FSL spec: `std/crypto/std_crypto_mac_ed25519.fsl`
+- Tests: `std/crypto/crypto_test.tky`, `std/crypto/std_crypto_mac_ed25519.testplan.json`
 
 #### Key APIs
 
@@ -34,8 +34,8 @@ Unified cryptographic primitives (std/crypto), non-crypto hashes (std/hash), cre
 - Unified sources: `moonbitlang/core:encoding/pem`, `moonbitlang/x:jwt`, `moonbitstack/mooncred`, `effect/jose`
 - Effect signature: ! [CredError] with { Clock }
 - Layer / Scope / Stream contract: Expiry checks route through Clock capability for deterministic testing.
-- FSL spec: `specs/std_p2c_cred_core/cred_jwt_verification.fsl`
-- Tests: `std/cred/cred_test.tky`, `std/cred/cred_wbtest.tky`, `specs/std_p2c_cred_core/cred_jwt_verification.testplan.json`
+- FSL spec: `std/cred/cred_jwt_verification.fsl`
+- Tests: `std/cred/cred_test.tky`, `std/cred/cred_wbtest.tky`, `std/cred/cred_jwt_verification.testplan.json`
 
 #### Key APIs
 
@@ -49,35 +49,35 @@ Unified cryptographic primitives (std/crypto), non-crypto hashes (std/hash), cre
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package      | SHA            | Tsukuyomi Target | Status        | FSL Spec                                            | Effect / Design Notes                                        |
-| ------------------ | ------------------- | -------------- | ---------------- | ------------- | --------------------------------------------------- | ------------------------------------------------------------ |
-| `moonbitlang-core` | `crypto`            | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Unified crypto umbrella returning ! [CryptoError]            |
-| `moonbitlang-core` | `crypto/aes`        | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | AES-GCM/CBC sub-module under unified std/crypto              |
-| `moonbitlang-core` | `crypto/ecdh`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | ECDH key agreement under unified std/crypto                  |
-| `moonbitlang-core` | `crypto/ed25519`    | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Ed25519 signing/verification under unified std/crypto        |
-| `moonbitlang-core` | `crypto/hkdf`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | HKDF key derivation under unified std/crypto                 |
-| `moonbitlang-core` | `crypto/hmac`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | HMAC authentication under unified std/crypto                 |
-| `moonbitlang-core` | `crypto/md5`        | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Legacy MD5 checksum under std/crypto (non-security use)      |
-| `moonbitlang-core` | `crypto/pbkdf2`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | PBKDF2 password KDF under unified std/crypto                 |
-| `moonbitlang-core` | `crypto/sha1`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Legacy SHA-1 digest under std/crypto                         |
-| `moonbitlang-core` | `crypto/sha256`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | SHA-256 digest (shared with compiler/tkyx cache)             |
-| `moonbitlang-core` | `crypto/sha3`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | SHA-3/Keccak digest under unified std/crypto                 |
-| `moonbitlang-core` | `crypto/sha512`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | SHA-512 digest under unified std/crypto                      |
-| `moonbitlang-core` | `crypto/subtle`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Constant-time comparison helpers under std/crypto            |
-| `moonbitlang-core` | `encoding/pem`      | `a11aff7557b4` | `std/cred`       | `implemented` | `specs/std_p2c_cred_core/cred_jwt_verification.fsl` | PEM armor codec unified with JWK/X.509 credentials           |
-| `moonbitlang-core` | `hash/adler32`      | `a11aff7557b4` | `std/hash`       | `planned`     | -                                                   | Non-cryptographic Adler-32 checksum                          |
-| `moonbitlang-core` | `hash/crc32`        | `a11aff7557b4` | `std/hash`       | `planned`     | -                                                   | Non-cryptographic CRC-32 checksum                            |
-| `moonbitlang-core` | `hash/crc64`        | `a11aff7557b4` | `std/hash`       | `planned`     | -                                                   | Non-cryptographic CRC-64 checksum                            |
-| `moonbitlang-core` | `hash/fnv`          | `a11aff7557b4` | `std/hash`       | `planned`     | -                                                   | FNV-1a fast non-cryptographic hash                           |
-| `moonbitlang-core` | `hash/maphash`      | `a11aff7557b4` | `std/hash`       | `planned`     | -                                                   | Seeded SipHash/maphash with optional Random seed             |
-| `moonbitlang-x`    | `bcrypt`            | `b690ab151440` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Password hashing sub-module under unified std/crypto         |
-| `moonbitlang-x`    | `crypto`            | `b690ab151440` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Unified crypto umbrella with typed ! [CryptoError]           |
-| `moonbitlang-x`    | `jwt`               | `b690ab151440` | `std/cred`       | `implemented` | `specs/std_p2c_cred_core/cred_jwt_verification.fsl` | JWT codec unified with mooncred and effect/jose              |
-| `moonbitstack`     | `mooncred`          | `f8824c283c62` | `std/cred`       | `implemented` | `specs/std_p2c_cred_core/cred_jwt_verification.fsl` | Unified JWT/JWK/X.509 credentials with effect/jose           |
-| `moonbitstack`     | `mooncrypt`         | `0a78fe59564b` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Unified cryptographic primitives under std/crypto            |
-| `moonbitstack`     | `moonseal`          | `07bea8d05699` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | age file/message encryption Layer under std/crypto           |
-| `effect-ts`        | `effect/crypto`     | `53597b351b66` | `std/crypto`     | `implemented` | `specs/std_p1b/std_crypto_mac_ed25519.fsl`          | Unified WebCrypto/native digest, HMAC, and cipher capability |
-| `effect-ts`        | `effect/jose`       | `53597b351b66` | `std/cred`       | `implemented` | `specs/std_p2c_cred_core/cred_jwt_verification.fsl` | JWS/JWT/JWK unified with mooncred                            |
-| `effect-ts`        | `effect/Hash`       | `53597b351b66` | `std/hash`       | `planned`     | -                                                   | Unified hashing helpers                                      |
-| `effect-ts`        | `effect/Redactable` | `53597b351b66` | `std/config`     | `planned`     | -                                                   | Secret masking helper integrated with std/config and std/log |
-| `effect-ts`        | `effect/Redacted`   | `53597b351b66` | `std/config`     | `planned`     | -                                                   | Opaque secret wrapper preventing accidental log leakage      |
+| Ecosystem          | Source Package      | SHA            | Tsukuyomi Target | Status        | FSL Spec                                | Effect / Design Notes                                        |
+| ------------------ | ------------------- | -------------- | ---------------- | ------------- | --------------------------------------- | ------------------------------------------------------------ |
+| `moonbitlang-core` | `crypto`            | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Unified crypto umbrella returning ! [CryptoError]            |
+| `moonbitlang-core` | `crypto/aes`        | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | AES-GCM/CBC sub-module under unified std/crypto              |
+| `moonbitlang-core` | `crypto/ecdh`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | ECDH key agreement under unified std/crypto                  |
+| `moonbitlang-core` | `crypto/ed25519`    | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Ed25519 signing/verification under unified std/crypto        |
+| `moonbitlang-core` | `crypto/hkdf`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | HKDF key derivation under unified std/crypto                 |
+| `moonbitlang-core` | `crypto/hmac`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | HMAC authentication under unified std/crypto                 |
+| `moonbitlang-core` | `crypto/md5`        | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Legacy MD5 checksum under std/crypto (non-security use)      |
+| `moonbitlang-core` | `crypto/pbkdf2`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | PBKDF2 password KDF under unified std/crypto                 |
+| `moonbitlang-core` | `crypto/sha1`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Legacy SHA-1 digest under std/crypto                         |
+| `moonbitlang-core` | `crypto/sha256`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | SHA-256 digest (shared with compiler/tkyx cache)             |
+| `moonbitlang-core` | `crypto/sha3`       | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | SHA-3/Keccak digest under unified std/crypto                 |
+| `moonbitlang-core` | `crypto/sha512`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | SHA-512 digest under unified std/crypto                      |
+| `moonbitlang-core` | `crypto/subtle`     | `a11aff7557b4` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Constant-time comparison helpers under std/crypto            |
+| `moonbitlang-core` | `encoding/pem`      | `a11aff7557b4` | `std/cred`       | `implemented` | `std/cred/cred_jwt_verification.fsl`    | PEM armor codec unified with JWK/X.509 credentials           |
+| `moonbitlang-core` | `hash/adler32`      | `a11aff7557b4` | `std/hash`       | `planned`     | -                                       | Non-cryptographic Adler-32 checksum                          |
+| `moonbitlang-core` | `hash/crc32`        | `a11aff7557b4` | `std/hash`       | `planned`     | -                                       | Non-cryptographic CRC-32 checksum                            |
+| `moonbitlang-core` | `hash/crc64`        | `a11aff7557b4` | `std/hash`       | `planned`     | -                                       | Non-cryptographic CRC-64 checksum                            |
+| `moonbitlang-core` | `hash/fnv`          | `a11aff7557b4` | `std/hash`       | `planned`     | -                                       | FNV-1a fast non-cryptographic hash                           |
+| `moonbitlang-core` | `hash/maphash`      | `a11aff7557b4` | `std/hash`       | `planned`     | -                                       | Seeded SipHash/maphash with optional Random seed             |
+| `moonbitlang-x`    | `bcrypt`            | `b690ab151440` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Password hashing sub-module under unified std/crypto         |
+| `moonbitlang-x`    | `crypto`            | `b690ab151440` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Unified crypto umbrella with typed ! [CryptoError]           |
+| `moonbitlang-x`    | `jwt`               | `b690ab151440` | `std/cred`       | `implemented` | `std/cred/cred_jwt_verification.fsl`    | JWT codec unified with mooncred and effect/jose              |
+| `moonbitstack`     | `mooncred`          | `f8824c283c62` | `std/cred`       | `implemented` | `std/cred/cred_jwt_verification.fsl`    | Unified JWT/JWK/X.509 credentials with effect/jose           |
+| `moonbitstack`     | `mooncrypt`         | `0a78fe59564b` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Unified cryptographic primitives under std/crypto            |
+| `moonbitstack`     | `moonseal`          | `07bea8d05699` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | age file/message encryption Layer under std/crypto           |
+| `effect-ts`        | `effect/crypto`     | `53597b351b66` | `std/crypto`     | `implemented` | `std/crypto/std_crypto_mac_ed25519.fsl` | Unified WebCrypto/native digest, HMAC, and cipher capability |
+| `effect-ts`        | `effect/jose`       | `53597b351b66` | `std/cred`       | `implemented` | `std/cred/cred_jwt_verification.fsl`    | JWS/JWT/JWK unified with mooncred                            |
+| `effect-ts`        | `effect/Hash`       | `53597b351b66` | `std/hash`       | `planned`     | -                                       | Unified hashing helpers                                      |
+| `effect-ts`        | `effect/Redactable` | `53597b351b66` | `std/config`     | `planned`     | -                                       | Secret masking helper integrated with std/config and std/log |
+| `effect-ts`        | `effect/Redacted`   | `53597b351b66` | `std/config`     | `planned`     | -                                       | Opaque secret wrapper preventing accidental log leakage      |

@@ -444,7 +444,9 @@ pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
 }
 
 /// Fallback hollow box glyph for bytes outside printable ASCII (`0x20..=0x7E`).
-const UNKNOWN_GLYPH: [u8; 7] = [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111];
+const UNKNOWN_GLYPH: [u8; 7] = [
+    0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111,
+];
 
 /// Deterministic 5x7 bitmap font covering printable ASCII `0x20..=0x7E`.
 const FONT_5X7: [[u8; 7]; 95] = [
@@ -686,7 +688,9 @@ pub unsafe extern "C" fn tky_ui_raster_get_pixel(handle: i64, x: i64, y: i64) ->
         return ERR_INVALID;
     };
     RASTER_TABLES
-        .with(id, |canvas| canvas.get_pixel(x, y).map(RgbaColor::to_packed))
+        .with(id, |canvas| {
+            canvas.get_pixel(x, y).map(RgbaColor::to_packed)
+        })
         .flatten()
         .unwrap_or(ERR_INVALID)
 }
@@ -791,10 +795,7 @@ mod tests {
     use std::ffi::CString;
 
     fn pack(r: u8, g: u8, b: u8, a: u8) -> i64 {
-        ((i64::from(r)) << 24)
-            | ((i64::from(g)) << 16)
-            | ((i64::from(b)) << 8)
-            | i64::from(a)
+        ((i64::from(r)) << 24) | ((i64::from(g)) << 16) | ((i64::from(b)) << 8) | i64::from(a)
     }
 
     #[test]
@@ -935,7 +936,11 @@ mod tests {
                 -1
             );
             assert_eq!(
-                tky_ui_raster_draw_text_box(h, TestSlab::new_i64(&[0; 7]).as_ptr(), core::ptr::null()),
+                tky_ui_raster_draw_text_box(
+                    h,
+                    TestSlab::new_i64(&[0; 7]).as_ptr(),
+                    core::ptr::null()
+                ),
                 -1
             );
             assert_eq!(tky_ui_raster_write_png(h, core::ptr::null()), -1);

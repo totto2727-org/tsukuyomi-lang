@@ -34,6 +34,7 @@ record LowerCtx {
   refiDecoders : MutableArray MirRefiDecoderInfo,
   fnProofs : MutableMap String MirFnProofMeta,
   paramRetMeta : MutableMap String MirFnParamRetMeta,
+  elideRequiresSyms : MutableMap String Int,
   hasMain : Bool,
   mainDirectImports : MutableMap String Int,
   nextClosureId : Ref,
@@ -1589,6 +1590,17 @@ fn lowerExpr st expr envVar =
       d
     | @syn.EHandle body opArms hasRet retVar retBody _ ->
       lowerHandle st body opArms hasRet retVar retBody envVar
+    | @syn.ETodo reason sp ->
+      let locMsg =
+        if @str.len reason > 0 then
+          "unimplemented (todo) at " ++ sp.file ++ ":" ++ @int.toString sp.line ++ ": " ++ reason
+        else
+          "unimplemented (todo) at " ++ sp.file ++ ":" ++ @int.toString sp.line
+      let msgL = allocLocal st
+      let _ = emit st (MConstStr msgL locMsg)
+      let d = allocLocal st
+      let _ = emit st (MCallBuiltin d "rt.todoPanic" [msgL] "")
+      d
 
 fn extractOpNames : List @syn.LayerOpDef -> Int -> Int -> MutableArray String -> List String
 fn extractOpNames ops i n out =
@@ -3293,6 +3305,108 @@ fn wsHasMainPkg pkgs i n =
     if p.isMain then true
     else wsHasMainPkg pkgs (i + 1) n
 
+fn reqExprSpan : @syn.Expr -> @syn.Span
+fn reqExprSpan e =
+  match e with
+    | @syn.EInt _ sp -> sp
+    | @syn.EBool _ sp -> sp
+    | @syn.EStr _ sp -> sp
+    | @syn.EUnit sp -> sp
+    | @syn.EVar q -> q.span
+    | @syn.ECapOp _ _ sp -> sp
+    | @syn.EOpTable _ sp -> sp
+    | @syn.ETuple _ sp -> sp
+    | @syn.EList _ sp -> sp
+    | @syn.ERecordLit _ _ sp -> sp
+    | @syn.EAnonRecord _ sp -> sp
+    | @syn.EAnn _ _ sp -> sp
+    | @syn.EField _ _ sp -> sp
+    | @syn.EApp _ _ sp -> sp
+    | @syn.EUnary _ _ sp -> sp
+    | @syn.EBinary _ _ _ sp -> sp
+    | @syn.EIf _ _ _ sp -> sp
+    | @syn.EMatch _ _ sp -> sp
+    | @syn.EBlock _ sp -> sp
+    | @syn.ELam _ _ sp -> sp
+    | @syn.ERaise _ sp -> sp
+    | @syn.ECatch _ _ sp -> sp
+    | @syn.EProvide _ _ sp -> sp
+    | @syn.EProvideMerge _ _ sp -> sp
+    | @syn.EHandle _ _ _ _ _ sp -> sp
+    | @syn.ETodo _ sp -> sp
+
+fn formatBinOpSym : @syn.BinOp -> String
+fn formatBinOpSym op =
+  match op with
+    | @syn.OpAdd -> "+"
+    | @syn.OpSub -> "-"
+    | @syn.OpMul -> "*"
+    | @syn.OpDiv -> "/"
+    | @syn.OpMod -> "%"
+    | @syn.OpEq -> "=="
+    | @syn.OpNeq -> "!="
+    | @syn.OpLt -> "<"
+    | @syn.OpLe -> "<="
+    | @syn.OpGt -> ">"
+    | @syn.OpGe -> ">="
+    | @syn.OpAnd -> "&&"
+    | @syn.OpOr -> "||"
+    | @syn.OpConcat -> "++"
+
+fn formatReqQName : @syn.QName -> String
+fn formatReqQName q =
+  if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+
+fn formatReqArgs : List @syn.Expr -> Int -> Int -> String
+fn formatReqArgs args i n =
+  if i >= n then ""
+  else
+    let part = formatReqCondition (@list.get args i)
+    if i + 1 >= n then part else part ++ " " ++ formatReqArgs args (i + 1) n
+
+fn formatReqCondition : @syn.Expr -> String
+fn formatReqCondition e =
+  match e with
+    | @syn.EInt n _ -> @int.toString n
+    | @syn.EBool b _ -> if b then "true" else "false"
+    | @syn.EStr s _ -> "\"" ++ s ++ "\""
+    | @syn.EUnit _ -> "()"
+    | @syn.EVar q -> formatReqQName q
+    | @syn.EField target fname _ -> formatReqCondition target ++ "." ++ fname
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg -> "-" ++ formatReqCondition inner
+        | @syn.OpNot -> "not (" ++ formatReqCondition inner ++ ")"
+    | @syn.EBinary op lhs rhs _ ->
+      "(" ++ formatReqCondition lhs ++ " " ++ formatBinOpSym op ++ " " ++ formatReqCondition rhs ++ ")"
+    | @syn.EApp callee args _ ->
+      if @list.len args == 0 then formatReqCondition callee ++ " ()"
+      else formatReqCondition callee ++ " " ++ formatReqArgs args 0 (@list.len args)
+    | _ -> "<requires predicate>"
+
+fn emitRequiresGuards : FnState -> @typ.FnInfo -> List @syn.Expr -> Int -> Int -> Unit ! [IoError]
+fn emitRequiresGuards st finfo reqs i n =
+  if i >= n then ()
+  else
+    let req = @list.get reqs i
+    let sp0 = reqExprSpan req
+    let sp = if sp0.line > 0 then sp0 else finfo.span
+    let condL = lowerExpr st req ""
+    let okSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
+    let okL = allocLocal okSub
+    let _ = emit okSub (MConstUnit okL)
+    let failSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
+    let msg =
+      "contract violation (requires) at " ++ sp.file ++ ":" ++ @int.toString sp.line ++
+      " in `" ++ finfo.name ++ "`: requires " ++ formatReqCondition req
+    let msgL = allocLocal failSub
+    let _ = emit failSub (MConstStr msgL msg)
+    let panicL = allocLocal failSub
+    let _ = emit failSub (MCallBuiltin panicL "rt.contractPanic" [msgL] "")
+    let guardL = allocLocal st
+    let _ = emit st (MIf condL (@mutableArray.toList okSub.stmts) (@mutableArray.toList failSub.stmts) guardL okL panicL)
+    emitRequiresGuards st finfo reqs (i + 1) n
+
 fn lowerOnePkgFn : LowerCtx -> @typ.CheckedPkg -> String -> MutableArray MirFn -> Unit ! [IoError]
 fn lowerOnePkgFn ctx pkg fname out =
     let finfo = @mutableMap.getOr pkg.fns fname (dummyFn ())
@@ -3315,7 +3429,10 @@ fn lowerOnePkgFn ctx pkg fname out =
         })
       else
         ()
-    let entryProps = @prove.collectFnEntryProps ctx.ws finfo
+    let hasReqGuard = @list.len finfo.reqExprs > 0 && not (@mutableMap.has ctx.elideRequiresSyms sym)
+    let entryProps =
+      if hasReqGuard then []
+      else @prove.collectFnEntryPropsInPkg ctx.ws pkg.pkgId finfo
     let pRefiTags = paramRefiTagsLoop finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
     let rRefiTag = refiTagOfTy finfo.retTy
     let _ =
@@ -3345,6 +3462,10 @@ fn lowerOnePkgFn ctx pkg fname out =
       varTys = varTys
     }
     let _ = emit st MSafepoint
+    let _ =
+      if hasReqGuard then
+        emitRequiresGuards st finfo finfo.reqExprs 0 (@list.len finfo.reqExprs)
+      else ()
     let pCount = @list.len finfo.params
     let ret = lowerExpr st finfo.body ""
     @mutableArray.push out (MirFn {
@@ -3395,7 +3516,7 @@ fn lowerTests ctx tests i n fns entryStmts nextL =
     let tsym = "tky_test_" ++ @int.toString i
     let st = FnState {
       ctx = ctx,
-      pkgId = if t.isBlackbox then -1 else t.pkgId,
+      pkgId = t.pkgId,
       imports = t.imports,
       isClosure = false,
       activeCapOpOrder = [],
@@ -3548,6 +3669,7 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
     refiDecoders = @mutableArray.new (),
     fnProofs = @mutableMap.new (),
     paramRetMeta = @mutableMap.new (),
+    elideRequiresSyms = @mutableMap.new (),
     hasMain = wsHasMain,
     mainDirectImports = mainDirectImports,
     nextClosureId = @ref.new 0,
@@ -3723,8 +3845,150 @@ pub fn assembleMirProgram ws units mode =
   let dceProg = eliminateDeadCode rawProg keepExports
   (dceProg, MirOptMeta { fastFns = fastFns })
 
-pub fn lowerWorkspaceWithModeAndMeta : @typ.CheckedWorkspace -> LowerMode -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
-pub fn lowerWorkspaceWithModeAndMeta ws mode =
+fn finalizeMirProgram : @typ.CheckedWorkspace -> LowerCtx -> MirProgram -> Bool -> (MirProgram, MirOptMeta)
+fn finalizeMirProgram ws ctx rawProg keepExports =
+  let dceProg1 = eliminateDeadCode rawProg keepExports
+  let inlinedProg = inlineSmallPureMir dceProg1
+  let pgoProg = optimizeMirWithProofs inlinedProg ctx.fnProofs (@mutableArray.toList ctx.refiDecoders)
+  let simdProg = optimizeSimdMir pgoProg
+  let dceProg = eliminateDeadCode simdProg keepExports
+  let seenC = @mutableMap.new ()
+  let seenLib = @mutableMap.new ()
+  let _ = seedSeenMap dceProg.cSources 0 (@list.len dceProg.cSources) seenC
+  let _ = seedSeenMap dceProg.nativeLibs 0 (@list.len dceProg.nativeLibs) seenLib
+  let liveC = @mutableArray.fromList dceProg.cSources
+  let liveLibs = @mutableArray.fromList dceProg.nativeLibs
+  let _ = collectLiveStdDeps ws.packages dceProg.foreignDecls 0 (@list.len dceProg.foreignDecls) ctx.foreignSymPkg seenC seenLib liveC liveLibs
+  let filteredProg = MirProgram {
+    moduleName = dceProg.moduleName,
+    functions = dceProg.functions,
+    closures = dceProg.closures,
+    foreignDecls = dceProg.foreignDecls,
+    tsForeignDecls = dceProg.tsForeignDecls,
+    swiftForeignDecls = dceProg.swiftForeignDecls,
+    kotlinForeignDecls = dceProg.kotlinForeignDecls,
+    exports = dceProg.exports,
+    cSources = @mutableArray.toList liveC,
+    nativeLibs = @mutableArray.toList liveLibs,
+    entryFn = dceProg.entryFn
+  }
+  let optMeta = analyzeFastFunctions filteredProg ctx.paramRetMeta
+  (insertPerceusReleases filteredProg, optMeta)
+
+fn sliceCheckedTests : List @typ.CheckedTest -> Int -> Int -> MutableArray @typ.CheckedTest -> List @typ.CheckedTest
+fn sliceCheckedTests xs i hi out =
+  if i >= hi then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    sliceCheckedTests xs (i + 1) hi out
+
+fn lowerTestBatchesLoop :
+  @typ.CheckedWorkspace -> LowerCtx ->
+  List MirFn -> List MirClosureFn -> List MirForeignDecl ->
+  List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl ->
+  List MirExport -> List MirRefiDecoderInfo -> List String -> List String ->
+  Int -> Int -> Int -> MutableArray (MirProgram, MirOptMeta) -> Unit ! [IoError]
+fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs start batchSize total out =
+  if start >= total then ()
+  else
+    let end = if start + batchSize < total then start + batchSize else total
+    let batchTests = sliceCheckedTests ws.tests start end (@mutableArray.new ())
+    let batchCtx = LowerCtx {
+      ws = ws,
+      closures = @mutableArray.fromList baseClosures,
+      foreignDecls = @mutableArray.fromList baseForeigns,
+      seenForeigns = cloneIntMap baseCtx.seenForeigns,
+      foreignSymPkg = cloneIntMap baseCtx.foreignSymPkg,
+      tsForeignDecls = @mutableArray.fromList baseTs,
+      tsForeignIds = cloneIntMap baseCtx.tsForeignIds,
+      swiftForeignDecls = @mutableArray.fromList baseSwift,
+      swiftForeignIds = cloneIntMap baseCtx.swiftForeignIds,
+      kotlinForeignDecls = @mutableArray.fromList baseKotlin,
+      kotlinForeignIds = cloneIntMap baseCtx.kotlinForeignIds,
+      exports = @mutableArray.fromList baseExports,
+      refiDecoders = @mutableArray.fromList baseRefis,
+      fnProofs = baseCtx.fnProofs,
+      paramRetMeta = baseCtx.paramRetMeta,
+      elideRequiresSyms = baseCtx.elideRequiresSyms,
+      hasMain = baseCtx.hasMain,
+      mainDirectImports = baseCtx.mainDirectImports,
+      nextClosureId = @ref.new (@ref.get baseCtx.nextClosureId),
+      nextEnvId = @ref.new (@ref.get baseCtx.nextEnvId),
+      nextCpsVar = @ref.new (@ref.get baseCtx.nextCpsVar)
+    }
+    let batchFnsVec = @mutableArray.fromList baseFns
+    let entrySym = "tky_entry_tests"
+    let estmts = @mutableArray.new ()
+    let nextL = @ref.new 0
+    let _ = lowerTests batchCtx batchTests 0 (@list.len batchTests) batchFnsVec estmts nextL
+    let unitL = @ref.get nextL
+    let _ = @ref.set nextL (unitL + 1)
+    let _ = @mutableArray.push estmts (MConstUnit unitL)
+    let _ = @mutableArray.push batchFnsVec (MirFn {
+      symbol = entrySym,
+      paramCount = 0,
+      localsCount = @ref.get nextL,
+      body = @mutableArray.toList estmts,
+      retLocal = unitL
+    })
+    let rawProg = MirProgram {
+      moduleName = ws.moduleName,
+      functions = @mutableArray.toList batchFnsVec,
+      closures = @mutableArray.toList batchCtx.closures,
+      foreignDecls = @mutableArray.toList batchCtx.foreignDecls,
+      tsForeignDecls = @mutableArray.toList batchCtx.tsForeignDecls,
+      swiftForeignDecls = @mutableArray.toList batchCtx.swiftForeignDecls,
+      kotlinForeignDecls = @mutableArray.toList batchCtx.kotlinForeignDecls,
+      exports = @mutableArray.toList batchCtx.exports,
+      cSources = baseCSrcs,
+      nativeLibs = baseNLibs,
+      entryFn = entrySym
+    }
+    let _ = @mutableArray.push out (finalizeMirProgram ws batchCtx rawProg false)
+    lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs end batchSize total out
+
+pub fn lowerWorkspaceTestBatches : @typ.CheckedWorkspace -> Int -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceTestBatches ws batchSize =
+  let total = @list.len ws.tests
+  if batchSize <= 0 || total <= batchSize then
+    [lowerWorkspaceWithModeAndMeta ws ModeTest]
+  else
+    let mainImports = @mutableMap.new ()
+    let _ = collectMainDirectImports ws.packages 0 (@list.len ws.packages) mainImports
+    let hasMain = wsHasMainPkg ws.packages 0 (@list.len ws.packages)
+    let baseCtx = LowerCtx {
+      ws = ws,
+      closures = @mutableArray.new (),
+      foreignDecls = @mutableArray.new (),
+      seenForeigns = @mutableMap.new (),
+      foreignSymPkg = @mutableMap.new (),
+      tsForeignDecls = @mutableArray.new (),
+      tsForeignIds = @mutableMap.new (),
+      swiftForeignDecls = @mutableArray.new (),
+      swiftForeignIds = @mutableMap.new (),
+      kotlinForeignDecls = @mutableArray.new (),
+      kotlinForeignIds = @mutableMap.new (),
+      exports = @mutableArray.new (),
+      refiDecoders = @mutableArray.new (),
+      fnProofs = @mutableMap.new (),
+      paramRetMeta = @mutableMap.new (),
+      elideRequiresSyms = @mutableMap.new (),
+      hasMain = hasMain,
+      mainDirectImports = mainImports,
+      nextClosureId = @ref.new 0,
+      nextEnvId = @ref.new 0,
+      nextCpsVar = @ref.new 0
+    }
+    let baseFnsVec = @mutableArray.new ()
+    let baseCSrcsVec = @mutableArray.new ()
+    let baseNLibsVec = @mutableArray.new ()
+    let _ = lowerPackages baseCtx ws.packages 0 (@list.len ws.packages) baseFnsVec baseCSrcsVec baseNLibsVec ""
+    let out = @mutableArray.new ()
+    let _ = lowerTestBatchesLoop ws baseCtx (@mutableArray.toList baseFnsVec) (@mutableArray.toList baseCtx.closures) (@mutableArray.toList baseCtx.foreignDecls) (@mutableArray.toList baseCtx.tsForeignDecls) (@mutableArray.toList baseCtx.swiftForeignDecls) (@mutableArray.toList baseCtx.kotlinForeignDecls) (@mutableArray.toList baseCtx.exports) (@mutableArray.toList baseCtx.refiDecoders) (@mutableArray.toList baseCSrcsVec) (@mutableArray.toList baseNLibsVec) 0 batchSize total out
+    @mutableArray.toList out
+
+pub fn lowerWorkspaceWithModeAndMetaEliding : @typ.CheckedWorkspace -> LowerMode -> MutableMap String Int -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceWithModeAndMetaEliding ws mode elideRequiresSyms =
   let mainImports = @mutableMap.new ()
   let _ = collectMainDirectImports ws.packages 0 (@list.len ws.packages) mainImports
   let hasMain = wsHasMainPkg ws.packages 0 (@list.len ws.packages)
@@ -3744,6 +4008,7 @@ pub fn lowerWorkspaceWithModeAndMeta ws mode =
     refiDecoders = @mutableArray.new (),
     fnProofs = @mutableMap.new (),
     paramRetMeta = @mutableMap.new (),
+    elideRequiresSyms = elideRequiresSyms,
     hasMain = hasMain,
     mainDirectImports = mainImports,
     nextClosureId = @ref.new 0,
@@ -3814,33 +4079,11 @@ pub fn lowerWorkspaceWithModeAndMeta ws mode =
     nativeLibs = @mutableArray.toList nLibs,
     entryFn = entry
   }
-  let dceProg1 = eliminateDeadCode rawProg keepExports
-  let inlinedProg = inlineSmallPureMir dceProg1
-  let pgoProg = optimizeMirWithProofs inlinedProg ctx.fnProofs (@mutableArray.toList ctx.refiDecoders)
-  let simdProg = optimizeSimdMir pgoProg
-  let dceProg = eliminateDeadCode simdProg keepExports
-  let seenC = @mutableMap.new ()
-  let seenLib = @mutableMap.new ()
-  let _ = seedSeenMap dceProg.cSources 0 (@list.len dceProg.cSources) seenC
-  let _ = seedSeenMap dceProg.nativeLibs 0 (@list.len dceProg.nativeLibs) seenLib
-  let liveC = @mutableArray.fromList dceProg.cSources
-  let liveLibs = @mutableArray.fromList dceProg.nativeLibs
-  let _ = collectLiveStdDeps ws.packages dceProg.foreignDecls 0 (@list.len dceProg.foreignDecls) ctx.foreignSymPkg seenC seenLib liveC liveLibs
-  let filteredProg = MirProgram {
-    moduleName = dceProg.moduleName,
-    functions = dceProg.functions,
-    closures = dceProg.closures,
-    foreignDecls = dceProg.foreignDecls,
-    tsForeignDecls = dceProg.tsForeignDecls,
-    swiftForeignDecls = dceProg.swiftForeignDecls,
-    kotlinForeignDecls = dceProg.kotlinForeignDecls,
-    exports = dceProg.exports,
-    cSources = @mutableArray.toList liveC,
-    nativeLibs = @mutableArray.toList liveLibs,
-    entryFn = dceProg.entryFn
-  }
-  let optMeta = analyzeFastFunctions filteredProg ctx.paramRetMeta
-  (insertPerceusReleases filteredProg, optMeta)
+  finalizeMirProgram ws ctx rawProg keepExports
+
+pub fn lowerWorkspaceWithModeAndMeta : @typ.CheckedWorkspace -> LowerMode -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceWithModeAndMeta ws mode =
+  lowerWorkspaceWithModeAndMetaEliding ws mode (@mutableMap.new ())
 
 pub fn lowerWorkspaceWithMode : @typ.CheckedWorkspace -> LowerMode -> MirProgram ! [IoError] with { Fs }
 pub fn lowerWorkspaceWithMode ws mode =

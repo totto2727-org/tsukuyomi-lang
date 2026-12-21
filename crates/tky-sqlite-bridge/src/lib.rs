@@ -315,7 +315,11 @@ unsafe fn write_err_buf(err_buf: *mut c_char, err_buf_len: usize, message: &str)
     }
 }
 
-unsafe fn finish_unit_buf(result: Result<(), String>, err_buf: *mut c_char, err_buf_len: usize) -> i32 {
+unsafe fn finish_unit_buf(
+    result: Result<(), String>,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> i32 {
     match result {
         Ok(()) => STATUS_OK,
         Err(msg) => {
@@ -463,7 +467,13 @@ pub unsafe extern "C" fn tky_sqlite_begin_immediate_buf(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
-    unsafe { finish_unit_buf(tx_exec_inner(handle, "BEGIN IMMEDIATE"), err_buf, err_buf_len) }
+    unsafe {
+        finish_unit_buf(
+            tx_exec_inner(handle, "BEGIN IMMEDIATE"),
+            err_buf,
+            err_buf_len,
+        )
+    }
 }
 
 /// Execute `COMMIT` on the given connection handle (explicit out-buffer API).
@@ -663,7 +673,8 @@ mod tests {
     fn buf_api_crud_all_param_and_cell_types() -> Result<(), String> {
         let mut err_buf = [0 as c_char; 512];
         let mem = cstr(":memory:")?;
-        let handle = unsafe { tky_sqlite_open_buf(mem.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        let handle =
+            unsafe { tky_sqlite_open_buf(mem.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
         assert!(handle > 0);
 
         let create_sql = cstr(
@@ -821,7 +832,8 @@ mod tests {
         let mut out: *mut c_char = std::ptr::null_mut();
         let empty = cstr("[]")?;
 
-        let h1 = unsafe { tky_sqlite_open_buf(path_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        let h1 =
+            unsafe { tky_sqlite_open_buf(path_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
         assert!(h1 > 0);
         let ddl = cstr("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)")?;
         assert_eq!(
@@ -895,7 +907,8 @@ mod tests {
         );
 
         // Reopen file to verify committed row persisted and rolled-back row did not.
-        let h2 = unsafe { tky_sqlite_open_buf(path_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        let h2 =
+            unsafe { tky_sqlite_open_buf(path_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
         assert!(h2 > 0);
         let sel = cstr("SELECT k, v FROM kv ORDER BY k ASC")?;
         assert_eq!(
@@ -990,18 +1003,25 @@ mod tests {
 
         // SQL syntax error.
         let bad_sql = cstr("SELECT FROM WHERE")?;
-        let syn_err = parse_tls_ptr(unsafe { tky_sqlite_query(handle, bad_sql.as_ptr(), empty.as_ptr()) })?;
+        let syn_err =
+            parse_tls_ptr(unsafe { tky_sqlite_query(handle, bad_sql.as_ptr(), empty.as_ptr()) })?;
         assert_eq!(syn_err["ok"], json!(false));
         assert!(syn_err["error"].as_str().is_some());
 
         // Invalid params JSON (unknown field, bad tag, malformed JSON).
         let bad_json = cstr(r#"[{"t":"null","extra":1}]"#)?;
-        let json_err = parse_tls_ptr(unsafe { tky_sqlite_exec(handle, ins.as_ptr(), bad_json.as_ptr()) })?;
+        let json_err =
+            parse_tls_ptr(unsafe { tky_sqlite_exec(handle, ins.as_ptr(), bad_json.as_ptr()) })?;
         assert_eq!(json_err["ok"], json!(false));
-        assert!(json_err["error"].as_str().is_some_and(|s| s.contains("invalid params JSON")));
+        assert!(
+            json_err["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("invalid params JSON"))
+        );
 
         let bad_tag = cstr(r#"[{"t":"float","v":1.5}]"#)?;
-        let tag_err = parse_tls_ptr(unsafe { tky_sqlite_exec(handle, ins.as_ptr(), bad_tag.as_ptr()) })?;
+        let tag_err =
+            parse_tls_ptr(unsafe { tky_sqlite_exec(handle, ins.as_ptr(), bad_tag.as_ptr()) })?;
         assert_eq!(tag_err["ok"], json!(false));
 
         let malformed = cstr("not-json")?;
@@ -1012,16 +1032,25 @@ mod tests {
         // Invalid handles and null pointers.
         let neg_err = parse_tls_ptr(unsafe { tky_sqlite_close(-5) })?;
         assert_eq!(neg_err["ok"], json!(false));
-        assert!(neg_err["error"].as_str().is_some_and(|s| s.contains("invalid SQLite handle")));
+        assert!(
+            neg_err["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("invalid SQLite handle"))
+        );
 
         let zero_err = parse_tls_ptr(unsafe { tky_sqlite_begin_immediate(0) })?;
         assert_eq!(zero_err["ok"], json!(false));
 
         let null_path_err = parse_tls_ptr(unsafe { tky_sqlite_open(std::ptr::null()) })?;
         assert_eq!(null_path_err["ok"], json!(false));
-        assert!(null_path_err["error"].as_str().is_some_and(|s| s.contains("path pointer is null")));
+        assert!(
+            null_path_err["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("path pointer is null"))
+        );
 
-        let null_sql_err = parse_tls_ptr(unsafe { tky_sqlite_exec(handle, std::ptr::null(), empty.as_ptr()) })?;
+        let null_sql_err =
+            parse_tls_ptr(unsafe { tky_sqlite_exec(handle, std::ptr::null(), empty.as_ptr()) })?;
         assert_eq!(null_sql_err["ok"], json!(false));
 
         let null_params_err =

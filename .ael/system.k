@@ -91,8 +91,8 @@ ael.Invariant("foreign_go_cgo_ownership") {
 }
 
 ael.Invariant("std_domain_safety_contracts") {
-    title = "Domain stdlib safety for Caseyard, Resilience, SQL, Stream, and UI"
-    statement = "Caseyard VMs isolate snapshots and release via Scope, Resilience bounds permits, SQL transactions roll back on Err/Cancel, Streams obey pull backpressure, and UI views compile to static Signal plans."
+    title = "Domain stdlib safety for Sandbox, Resilience, SQL, Stream, and UI"
+    statement = "Sandbox VMs isolate snapshots and release via Scope, Resilience bounds permits, SQL transactions roll back on Err/Cancel, Streams obey pull backpressure, and UI views compile to static Signal plans."
     category = "safety"
     scope = [ref.component("std_domain_runtime")]
 }
@@ -183,7 +183,7 @@ ael.Interface("tky_rt_abi") {
 
 ael.Interface("tky_optional_bridge_abi") {
     title = "Optional Native Bridge C/JNI ABI"
-    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Caseyard VMs, Taffy UI layout/raster/PNG, and optional expo/ibex."
+    statement = "Selectively-linked C-ABI and JNI bridges for Swift 6.3, Kotlin/JVM, SQLite, unkernel-rs Sandbox VMs, Taffy UI layout/raster/PNG, and optional optional JS/TS engine."
     mechanism = "api"
     preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
 }
@@ -238,7 +238,7 @@ ael.Component("tky_runtime") {
 
 ael.Component("tky_optional_bridges") {
     title = "Selectively-Linked Optional Native Bridges"
-    statement = "Provides Swift, Kotlin/JNI, SQLite, unkernel-rs, Taffy UI layout/PNG, and optional expo/ibex static libraries linked only when imported by user programs."
+    statement = "Provides Swift, Kotlin/JNI, SQLite, unkernel-rs, Taffy UI layout/PNG, and optional optional JS/TS engine static libraries linked only when imported by user programs."
     implements = [ref.interface("tky_optional_bridge_abi")]
     preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
 }
@@ -277,14 +277,14 @@ ael.Component("tky_foreign_go") {
 }
 
 ael.Component("std_domain_runtime") {
-    title = "Domain Standard Library (Caseyard, Resilience, SQL, Stream, UI)"
-    statement = "Provides Effect-native Caseyard VM orchestration, resilience primitives, SQL transaction abstractions, pull-based streams, static UI Signal template plans, and the Linux guest syscall driver."
+    title = "Domain Standard Library (Sandbox, Resilience, SQL, Stream, UI)"
+    statement = "Provides Effect-native Sandbox VM orchestration, resilience primitives, SQL transaction abstractions, pull-based streams, static UI Signal template plans, and the Linux guest syscall driver."
     preserves = [ref.invariant("std_domain_safety_contracts")]
 }
 
 ael.Component("std_quote_sql_db") {
-    title = "Typed Quoting, Acadia SQL, and Atlas Migrations"
-    statement = "Provides static-skeleton @quote expressions, parameterized RLS-aware @sql query plans, and Atlas-style compiler/db_cli schema diff, checksum, and migration execution."
+    title = "Typed Quoting, Typed Relational SQL, and Declarative Migrations"
+    statement = "Provides static-skeleton @quote expressions, parameterized RLS-aware @sql query plans, and Declarative compiler/db_cli schema diff, checksum, and migration execution."
     preserves = [ref.invariant("quote_sql_db_integrity")]
 }
 
@@ -438,11 +438,11 @@ ael.Decision("hotspot_jni_pthread_trampoline") {
 
 ael.Decision("selective_optional_bridge_linking") {
     title = "Link optional native bridges only when imported"
-    statement = "Keep Swift/Kotlin/SQLite/unkernel-rs/Taffy/Ibex native libraries outside libtky_rt.a and link them only for programs importing the corresponding stdlib module."
+    statement = "Keep Swift/Kotlin/SQLite/unkernel-rs/Taffy/JS/TS bridge native libraries outside libtky_rt.a and link them only for programs importing the corresponding stdlib module."
     rationale = "Guarantees zero unused native symbol leakage in minimal native binaries and pure tky.wasm builds."
     governs = [ref.component("tky_optional_bridges")]
     rejected_alternatives = {
-        always_link_bridges = "Bloats minimal native executables and leaks unrequested native symbols into non-UI/non-DB/non-Caseyard builds."
+        always_link_bridges = "Bloats minimal native executables and leaks unrequested native symbols into non-UI/non-DB/non-Sandbox builds."
     }
 }
 
@@ -520,9 +520,9 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
         impl.glob("crates/tky-tls-bridge/**", "Selective rustls + HTTP/2 + loopback transport C-ABI bridge"),
         impl.glob("crates/tky-clipboard-bridge/**", "Selective arboard cross-platform clipboard C-ABI bridge"),
-        impl.glob("crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Caseyard C-ABI bridge"),
+        impl.glob("crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Sandbox C-ABI bridge"),
         impl.glob("crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
-        impl.glob("crates/tky-ibex-bridge/**", "Optional expo/ibex CapSec foreign ts staticlib bridge"),
+        impl.glob("crates/tky-ibex-bridge/**", "Optional JS/TS engine CapSec foreign ts staticlib bridge"),
     ]
     verified_by = [
         impl.file("examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh", "Swift 6.3 zero-copy IBSL v1 Slab, async throws, AppKit host, and live_allocations == 0 E2E"),
@@ -552,7 +552,7 @@ impl.Bind(ref.component("tky_cranelift_backend")) {
         impl.file("compiler/simd_opt/autovec.tky", "Portable 128-bit SIMD auto-vectorizer"),
     ]
     verified_by = [
-        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW reuse proof"),
+        impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW reuse proof"),
         impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
         impl.file("std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
     ]
@@ -560,7 +560,7 @@ impl.Bind(ref.component("tky_cranelift_backend")) {
 
 impl.Bind(ref.invariant("cranelift_pgo_fail_closed")) {
     verified_by = [
-        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "Fail-closed Perceus and COW preservation model"),
+        impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "Fail-closed Perceus and COW preservation model"),
         impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime parity checks"),
         impl.file("std/simd/simd_test.tky", "SIMD unit tests"),
     ]
@@ -583,7 +583,7 @@ impl.Bind(ref.component("tky_wasmtime_host")) {
     ]
     verified_by = [
         impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime async interleaving, sandbox allow-list, and Component zero-leak tests"),
-        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix specification"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix specification"),
         impl.file("std/wasm/wasm_test.tky", "@wasm stdlib unit tests"),
     ]
 }
@@ -591,7 +591,7 @@ impl.Bind(ref.component("tky_wasmtime_host")) {
 impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
     verified_by = [
         impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime sandbox import rejection and zero-leak unit tests"),
-        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm target exclusivity model"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm target exclusivity model"),
         impl.file("std/wasm/wasm_test.tky", "@wasm unit tests"),
     ]
 }
@@ -600,8 +600,14 @@ impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
 
 impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
-        impl.glob("specs/compiler_and_core/**", "Formal FSL 5 compiler cache, Perceus COW, Wasm matrix, and core stdlib specs"),
-        impl.glob("specs/std_array_parallel/**", "Formal FSL 5 std/array data-parallel dispatch, threshold fallback, and cancellation spec"),
+        impl.glob("compiler/cache/compiler_build_cache.fsl", "Formal FSL 5 incremental build cache spec"),
+        impl.glob("compiler/mir/compiler_perceus_mir_cow.fsl", "Formal FSL 5 MIR Perceus RC/COW spec"),
+        impl.glob("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "Formal FSL 5 Wasm three-target matrix spec"),
+        impl.glob("std/array/array_parallel_dispatch.fsl", "Formal FSL 5 std/array data-parallel dispatch spec"),
+        impl.glob("std/array/std_collections_cow.fsl", "Formal FSL 5 immutable collection COW spec"),
+        impl.glob("std/cache/std_cache_pool_pubsub.fsl", "Formal FSL 5 cache, pool, and pubsub spec"),
+        impl.glob("std/cli/std_cli_resolution_editor.fsl", "Formal FSL 5 CLI resolution and Editor order spec"),
+        impl.glob("std/schema/std_schema_nullability.fsl", "Formal FSL 5 schema nullability spec"),
     ]
     code = [
         impl.file("compiler/pkg/pkg.tky", "Module/package manifest parser and topological discovery"),
@@ -612,6 +618,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/mir/lower.tky", "MIR lowering, Perceus RC insertion, PGO, and SIMD pipeline"),
         impl.file("compiler/mir/mir_codec.tky", "Per-package lowered MIR unit serializer and deserializer (.mir)"),
         impl.file("compiler/prove/solver.tky", "Fourier-Motzkin linear arithmetic solver for tky prove"),
+        impl.file("compiler/prove/testgen.tky", "Automated @oracle and constraint test generator for tky test --gen"),
         impl.file("compiler/codegen_c/codegen_c.tky", "Warning-clean C11 TKY-ABI code generator"),
         impl.file("compiler/codegen_wasm/codegen_wasm.tky", "Zero-LLVM direct WebAssembly binary encoder"),
         impl.file("compiler/wasm_cm/component_enc.tky", "WebAssembly Component Model binary encoder"),
@@ -623,6 +630,9 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/ide/ide.tky", "Semantic IDE query engine"),
         impl.file("compiler/tkyi/tkyi.tky", "Package interface inspector (tky info)"),
         impl.file("compiler/explain/explain.tky", "Diagnostic and attribute explainer"),
+        impl.file("compiler/docgen/fsl_svg.tky", "Inline SVG state-transition diagram generator from co-located *.fsl specs for tky doc --html"),
+        impl.file("compiler/prove/fsl_test_sync.tky", "Hash-cached two-file FSL @oracle conformance suite synchronization for tky fsl test sync and tky test"),
+        impl.file("compiler/prove/synth_constraints.tky", "Option A in-cache .tky constraint test synthesis (boundary-first + seeded PRNG) excluded from coverage denominator"),
         impl.file("compiler/lsp/server.tky", "Pure-.tky LSP stdio server"),
         impl.file("compiler/tkyx/runner.tky", "Single-file .tkyx script runner"),
         impl.file("compiler/fsl_target/codegen.tky", "fsl-testgen target code generator"),
@@ -631,30 +641,33 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("tools/fsl_testgen_target_tky/main.tky", "fsl-testgen-target-tky CLI entrypoint"),
     ]
     verified_by = [
-        impl.file("specs/compiler_and_core/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
-        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
-        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm 3-target matrix proof"),
-        impl.file("specs/compiler_and_core/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
-        impl.file("specs/compiler_and_core/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution and Editor order proof"),
-        impl.file("specs/compiler_and_core/std_collections_cow.fsl", "FSL 5 immutable collections COW isolation proof"),
-        impl.file("specs/std_array_parallel/array_parallel_dispatch.fsl", "FSL 5 std/array data-parallel chunk dispatch and structured cancellation proof"),
-        impl.file("specs/compiler_and_core/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
-        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Compiler cache, Perceus, and Wasm matrix conformance tests"),
-        impl.file("examples/formal_compiler_core_proof/std_collections_schema_test.tky", "Collections COW and schema nullability conformance tests"),
-        impl.file("examples/formal_compiler_core_proof/std_runtime_core_test.tky", "Cache, pool, pubsub, and CLI precedence conformance tests"),
+        impl.file("compiler/cache/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
+        impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm 3-target matrix proof"),
+        impl.file("std/cache/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
+        impl.file("std/cli/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution and Editor order proof"),
+        impl.file("std/array/std_collections_cow.fsl", "FSL 5 immutable collections COW isolation proof"),
+        impl.file("std/array/array_parallel_dispatch.fsl", "FSL 5 std/array data-parallel chunk dispatch and structured cancellation proof"),
+        impl.file("std/schema/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
+        impl.file("compiler/cache/cache_conformance_wbtest.tky", "Compiler cache, Perceus, and Wasm matrix conformance tests"),
+        impl.file("compiler/types/todo_wbtest.tky", "Polymorphic todo placeholder diagnostic and release-gate tests"),
+        impl.file("compiler/types/comptime_depth_wbtest.tky", "Compile-time call depth guard whitebox tests"),
+        impl.file("examples/advanced_demo/order_lifecycle.fsl", "Co-located FSL 5 OrderLifecycle spec auto-synced from .tky types via tky prove"),
+        impl.file("std/schema/schema_conformance_wbtest.tky", "Collections COW and schema nullability conformance tests"),
+        impl.file("std/cache/runtime_core_conformance_test.tky", "Cache, pool, pubsub, and CLI precedence conformance tests"),
         impl.file("std/cache/cache_test.tky", "@cache unit tests"),
         impl.file("std/pool/pool_test.tky", "@pool unit tests"),
         impl.file("std/pubsub/pubsub_test.tky", "@pubsub unit tests"),
         impl.file("std/cli/cli_test.tky", "@cli unit tests"),
         impl.file("std/array/array_test.tky", "@array data-parallel unit and differential tests"),
-        impl.file("examples/std_array_parallel_proof/main.tky", "std/array data-parallel conformance and differential proof suite"),
+        impl.file("std/array/array_differential_test.tky", "std/array data-parallel conformance and differential proof suite"),
     ]
 }
 
 impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
     verified_by = [
-        impl.file("specs/compiler_and_core/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
-        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Build cache invalidation conformance tests"),
+        impl.file("compiler/cache/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
+        impl.file("compiler/cache/cache_conformance_wbtest.tky", "Build cache invalidation conformance tests"),
         impl.file("compiler/cache/cache_test.tky", "Build cache hashing, BuildTimings, and stats JSON unit tests"),
         impl.file("compiler/cache_native/cache_native_test.tky", "NativeCacheOs atomic file, content-digest, and prune unit tests"),
         impl.file("crates/tky-runtime/tests/cache_atomic.rs", "C11 runtime atomic write, content-digest, and cache prune integration tests"),
@@ -663,26 +676,26 @@ impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
 
 impl.Bind(ref.invariant("perceus_mir_cow_balance")) {
     verified_by = [
-        impl.file("specs/compiler_and_core/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
-        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Perceus MIR COW conformance tests"),
+        impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
+        impl.file("compiler/cache/cache_conformance_wbtest.tky", "Perceus MIR COW conformance tests"),
     ]
 }
 
 impl.Bind(ref.invariant("wasm_three_target_exclusivity")) {
     verified_by = [
-        impl.file("specs/compiler_and_core/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix proof"),
-        impl.file("examples/formal_compiler_core_proof/compiler_conformance_test.tky", "Wasm matrix exclusivity conformance tests"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix proof"),
+        impl.file("compiler/cache/cache_conformance_wbtest.tky", "Wasm matrix exclusivity conformance tests"),
     ]
 }
 
 impl.Bind(ref.invariant("std_core_collections_schema_cli_contracts")) {
     verified_by = [
-        impl.file("specs/compiler_and_core/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
-        impl.file("specs/compiler_and_core/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution lattice proof"),
-        impl.file("specs/compiler_and_core/std_collections_cow.fsl", "FSL 5 collections COW proof"),
-        impl.file("specs/compiler_and_core/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
-        impl.file("examples/formal_compiler_core_proof/std_collections_schema_test.tky", "Collections and schema conformance tests"),
-        impl.file("examples/formal_compiler_core_proof/std_runtime_core_test.tky", "Cache, pool, pubsub, and CLI conformance tests"),
+        impl.file("std/cache/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
+        impl.file("std/cli/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution lattice proof"),
+        impl.file("std/array/std_collections_cow.fsl", "FSL 5 collections COW proof"),
+        impl.file("std/schema/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
+        impl.file("std/schema/schema_conformance_wbtest.tky", "Collections and schema conformance tests"),
+        impl.file("std/cache/runtime_core_conformance_test.tky", "Cache, pool, pubsub, and CLI conformance tests"),
     ]
 }
 
@@ -691,7 +704,7 @@ impl.Bind(ref.invariant("std_core_collections_schema_cli_contracts")) {
 impl.Bind(ref.component("tky_foreign_go")) {
     owns = [
         impl.glob("bridges/go/**", "Go C-ABI bridge and tkygo runtime package"),
-        impl.glob("specs/foreign_go/**", "Formal FSL 5 foreign go cgo ownership and c-archive spec"),
+        impl.glob("compiler/foreign_go/foreign_go_cgo_ownership.fsl", "Formal FSL 5 foreign go cgo ownership spec"),
     ]
     code = [
         impl.file("bridges/go/include/tky_go_bridge.h", "Go C-ABI bridge header"),
@@ -702,14 +715,14 @@ impl.Bind(ref.component("tky_foreign_go")) {
         impl.file("std/go_bridge/go_bridge.tky", "@go_bridge stdlib module"),
     ]
     verified_by = [
-        impl.file("specs/foreign_go/foreign_go_cgo_ownership.fsl", "FSL 5 foreign Go cgo ownership proof"),
+        impl.file("compiler/foreign_go/foreign_go_cgo_ownership.fsl", "FSL 5 foreign Go cgo ownership proof"),
         impl.file("examples/foreign_go_demo/conformance/foreign_go_cgo_ownership_conformance.tky", "Foreign Go conformance replay"),
     ]
 }
 
 impl.Bind(ref.invariant("foreign_go_cgo_ownership")) {
     verified_by = [
-        impl.file("specs/foreign_go/foreign_go_cgo_ownership.fsl", "FSL 5 foreign Go cgo ownership proof"),
+        impl.file("compiler/foreign_go/foreign_go_cgo_ownership.fsl", "FSL 5 foreign Go cgo ownership proof"),
         impl.file("examples/foreign_go_demo/conformance/foreign_go_cgo_ownership_conformance.tky", "Foreign Go conformance replay"),
     ]
 }
@@ -718,44 +731,54 @@ impl.Bind(ref.invariant("foreign_go_cgo_ownership")) {
 
 impl.Bind(ref.component("std_domain_runtime")) {
     owns = [
-        impl.glob("specs/std_domain/**", "Formal FSL 5 domain specs for Caseyard, Resilience, SQL tx, Stream, and UI Signal"),
-        impl.glob("std/caseyard_guest_driver/**", "Caseyard Linux guest syscall C driver"),
+        impl.glob("std/sandbox_vm/**", "Formal FSL 5 domain specs for Sandbox, Resilience, SQL tx, Stream, and UI Signal"),
+        impl.glob("std/sandbox_guest_driver/**", "Sandbox Linux guest syscall C driver"),
+        impl.glob("std/resilience/std_resilience.fsl", "Formal FSL 5 Resilience permit conservation spec"),
+        impl.glob("std/sql/std_sql_tx.fsl", "Formal FSL 5 SQL nested SAVEPOINT atomicity spec"),
+        impl.glob("std/stream/std_stream_backpressure.fsl", "Formal FSL 5 Stream backpressure spec"),
+        impl.glob("std/ui/std_ui_markdown.fsl", "Formal FSL 5 @ui Markdown URL sanitization and HTML escaping spec"),
+        impl.glob("std/ui/std_ui_signal_scope.fsl", "Formal FSL 5 UI Signal Scope spec"),
     ]
     code = [
-        impl.file("std/caseyard_guest_driver/guest_sys.c", "Caseyard Linux guest syscall C implementation"),
-        impl.file("std/caseyard/caseyard.tky", "@caseyard VM capability API"),
+        impl.file("std/sandbox_guest_driver/guest_sys.c", "Sandbox Linux guest syscall C implementation"),
+        impl.file("std/sandbox/sandbox.tky", "@sandbox VM capability API"),
         impl.file("std/resilience/resilience.tky", "@resilience circuit breaker and rate limiter"),
         impl.file("std/sql/sql.tky", "@sql transaction and query interface"),
         impl.file("std/stream/stream.tky", "@stream pull-based backpressure stream"),
         impl.file("std/ui/view.tky", "@ui static compile-time view entrypoints"),
+        impl.file("std/ui/markdown.tky", "@ui XSS-safe Markdown parser and renderer"),
         impl.file("compiler/ui_plan/ui_plan.tky", "Static Signal TemplatePlan analyzer"),
     ]
     verified_by = [
-        impl.file("specs/std_domain/std_caseyard_vm.fsl", "FSL 5 Caseyard VM lifecycle proof"),
-        impl.file("specs/std_domain/std_resilience.fsl", "FSL 5 Resilience permit conservation proof"),
-        impl.file("specs/std_domain/std_sql_tx.fsl", "FSL 5 SQL nested SAVEPOINT atomicity proof"),
-        impl.file("specs/std_domain/std_stream_backpressure.fsl", "FSL 5 Stream backpressure proof"),
-        impl.file("specs/std_domain/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
-        impl.file("examples/formal_domain_proof/caseyard_ui_test.tky", "Caseyard and UI conformance tests"),
-        impl.file("examples/formal_domain_proof/sql_ai_test.tky", "SQL and AI conformance tests"),
-        impl.file("examples/formal_domain_proof/stream_resilience_test.tky", "Stream and Resilience conformance tests"),
-        impl.file("std/caseyard/caseyard_test.tky", "@caseyard unit tests"),
+        impl.file("std/sandbox_vm/std_sandbox_vm.fsl", "FSL 5 Sandbox VM lifecycle proof"),
+        impl.file("std/resilience/std_resilience.fsl", "FSL 5 Resilience permit conservation proof"),
+        impl.file("std/sql/std_sql_tx.fsl", "FSL 5 SQL nested SAVEPOINT atomicity proof"),
+        impl.file("std/stream/std_stream_backpressure.fsl", "FSL 5 Stream backpressure proof"),
+        impl.file("std/ui/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
+        impl.file("std/sandbox_local/sandbox_conformance_test.tky", "Sandbox conformance tests"),
+        impl.file("std/ui_test/ui_signal_conformance_test.tky", "UI Signal Scope conformance tests"),
+        impl.file("compiler/db_cli/sql_ai_conformance_test.tky", "SQL and AI conformance tests"),
+        impl.file("std/resilience/stream_resilience_conformance_test.tky", "Stream and Resilience conformance tests"),
+        impl.file("std/sandbox/sandbox_test.tky", "@sandbox unit tests"),
         impl.file("std/resilience/resilience_test.tky", "@resilience unit tests"),
         impl.file("std/stream/stream_test.tky", "@stream unit tests"),
         impl.file("std/ui/ui_test.tky", "@ui unit tests"),
+        impl.file("std/ui/std_ui_markdown.fsl", "Co-located FSL 5 specification for @ui Markdown URL sanitization and HTML escaping"),
+        impl.file("std/ui/markdown_test.tky", "@ui Markdown XSS sanitization tests"),
     ]
 }
 
 impl.Bind(ref.invariant("std_domain_safety_contracts")) {
     verified_by = [
-        impl.file("specs/std_domain/std_caseyard_vm.fsl", "FSL 5 Caseyard VM proof"),
-        impl.file("specs/std_domain/std_resilience.fsl", "FSL 5 Resilience proof"),
-        impl.file("specs/std_domain/std_sql_tx.fsl", "FSL 5 SQL tx proof"),
-        impl.file("specs/std_domain/std_stream_backpressure.fsl", "FSL 5 Stream proof"),
-        impl.file("specs/std_domain/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
-        impl.file("examples/formal_domain_proof/caseyard_ui_test.tky", "Caseyard and UI conformance tests"),
-        impl.file("examples/formal_domain_proof/sql_ai_test.tky", "SQL and AI conformance tests"),
-        impl.file("examples/formal_domain_proof/stream_resilience_test.tky", "Stream and Resilience conformance tests"),
+        impl.file("std/sandbox_vm/std_sandbox_vm.fsl", "FSL 5 Sandbox VM proof"),
+        impl.file("std/resilience/std_resilience.fsl", "FSL 5 Resilience proof"),
+        impl.file("std/sql/std_sql_tx.fsl", "FSL 5 SQL tx proof"),
+        impl.file("std/stream/std_stream_backpressure.fsl", "FSL 5 Stream proof"),
+        impl.file("std/ui/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
+        impl.file("std/sandbox_local/sandbox_conformance_test.tky", "Sandbox conformance tests"),
+        impl.file("std/ui_test/ui_signal_conformance_test.tky", "UI Signal Scope conformance tests"),
+        impl.file("compiler/db_cli/sql_ai_conformance_test.tky", "SQL and AI conformance tests"),
+        impl.file("std/resilience/stream_resilience_conformance_test.tky", "Stream and Resilience conformance tests"),
     ]
 }
 
@@ -763,20 +786,22 @@ impl.Bind(ref.invariant("std_domain_safety_contracts")) {
 
 impl.Bind(ref.component("std_quote_sql_db")) {
     owns = [
-        impl.glob("specs/std_quote_sql_db/**", "Formal FSL 5 specs for @quote capture purity, Acadia @sql RLS/join, and Atlas db_cli migrations"),
+        impl.glob("std/quote/quote_capture_purity.fsl", "Formal FSL 5 @quote capture purity spec"),
+        impl.glob("std/sql/sql_query_rls_join.fsl", "Formal FSL 5 @sql RLS/join spec"),
+        impl.glob("compiler/db_cli/db_migrate_checksum_lint.fsl", "Formal FSL 5 migration checksum/lint spec"),
     ]
     code = [
         impl.file("std/quote/quote.tky", "Typed static-skeleton @quote expression library"),
-        impl.file("std/sql/sql.tky", "Acadia-style @sql query and RLS API"),
-        impl.file("compiler/db_cli/migrate.tky", "Atlas-style migration checksum and lint engine"),
+        impl.file("std/sql/sql.tky", "Typed relational @sql query and RLS API"),
+        impl.file("compiler/db_cli/migrate.tky", "Declarative migration checksum and lint engine"),
         impl.file("compiler/db_cli/diff.tky", "Schema diff planner"),
         impl.file("compiler/mir/quote_lower.tky", "MIR lowering for @quote expressions"),
     ]
     verified_by = [
-        impl.file("specs/std_quote_sql_db/db_migrate_checksum_lint.fsl", "FSL 5 migration checksum and lint proof"),
-        impl.file("specs/std_quote_sql_db/quote_capture_purity.fsl", "FSL 5 @quote capture purity proof"),
-        impl.file("specs/std_quote_sql_db/sql_query_rls_join.fsl", "FSL 5 @sql RLS and join proof"),
-        impl.file("examples/std_quote_sql_db_proof/pbt_oracle_test.tky", "Quote, SQL, and db_cli PBT/oracle tests"),
+        impl.file("compiler/db_cli/db_migrate_checksum_lint.fsl", "FSL 5 migration checksum and lint proof"),
+        impl.file("std/quote/quote_capture_purity.fsl", "FSL 5 @quote capture purity proof"),
+        impl.file("std/sql/sql_query_rls_join.fsl", "FSL 5 @sql RLS and join proof"),
+        impl.file("compiler/db_cli/quote_sql_db_pbt_test.tky", "Quote, SQL, and db_cli PBT/oracle tests"),
         impl.file("std/quote/quote_test.tky", "@quote unit tests"),
         impl.file("std/sql/schema_query_test.tky", "@sql schema query tests"),
         impl.file("std/sql/sql_test.tky", "@sql unit tests"),
@@ -785,10 +810,10 @@ impl.Bind(ref.component("std_quote_sql_db")) {
 
 impl.Bind(ref.invariant("quote_sql_db_integrity")) {
     verified_by = [
-        impl.file("specs/std_quote_sql_db/db_migrate_checksum_lint.fsl", "FSL 5 migration checksum and lint proof"),
-        impl.file("specs/std_quote_sql_db/quote_capture_purity.fsl", "FSL 5 @quote capture purity proof"),
-        impl.file("specs/std_quote_sql_db/sql_query_rls_join.fsl", "FSL 5 @sql RLS and join proof"),
-        impl.file("examples/std_quote_sql_db_proof/pbt_oracle_test.tky", "Quote, SQL, and db_cli PBT/oracle tests"),
+        impl.file("compiler/db_cli/db_migrate_checksum_lint.fsl", "FSL 5 migration checksum and lint proof"),
+        impl.file("std/quote/quote_capture_purity.fsl", "FSL 5 @quote capture purity proof"),
+        impl.file("std/sql/sql_query_rls_join.fsl", "FSL 5 @sql RLS and join proof"),
+        impl.file("compiler/db_cli/quote_sql_db_pbt_test.tky", "Quote, SQL, and db_cli PBT/oracle tests"),
     ]
 }
 
@@ -796,7 +821,9 @@ impl.Bind(ref.invariant("quote_sql_db_integrity")) {
 
 impl.Bind(ref.component("std_cloudflare_workerd")) {
     owns = [
-        impl.glob("specs/std_cloudflare/**", "Formal FSL 5 specs for per-request env isolation, hybrid resource resolution, and workerd lifecycle"),
+        impl.glob("std/cloudflare/per_request_env_isolation.fsl", "Formal FSL 5 per-request env isolation spec"),
+        impl.glob("std/cloudflare/hybrid_resource_resolution.fsl", "Formal FSL 5 hybrid resource resolution spec"),
+        impl.glob("std/cloudflare/workerd_multicluster_lifecycle.fsl", "Formal FSL 5 workerd lifecycle spec"),
     ]
     code = [
         impl.file("std/cloudflare/env.tky", "Per-request Cloudflare env injection"),
@@ -806,20 +833,20 @@ impl.Bind(ref.component("std_cloudflare_workerd")) {
         impl.file("compiler/cf_deploy/workerd_orchestrator.tky", "Local workerd cluster orchestrator"),
     ]
     verified_by = [
-        impl.file("specs/std_cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
-        impl.file("specs/std_cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
-        impl.file("specs/std_cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
-        impl.file("examples/std_cloudflare_proof/e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
+        impl.file("std/cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
+        impl.file("std/cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
+        impl.file("std/cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
+        impl.file("std/cloudflare/cloudflare_e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
         impl.file("std/cloudflare/cloudflare_test.tky", "@cloudflare unit tests"),
     ]
 }
 
 impl.Bind(ref.invariant("cloudflare_per_request_env_isolation")) {
     verified_by = [
-        impl.file("specs/std_cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
-        impl.file("specs/std_cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
-        impl.file("specs/std_cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
-        impl.file("examples/std_cloudflare_proof/e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
+        impl.file("std/cloudflare/hybrid_resource_resolution.fsl", "FSL 5 hybrid resource resolution proof"),
+        impl.file("std/cloudflare/per_request_env_isolation.fsl", "FSL 5 per-request env isolation proof"),
+        impl.file("std/cloudflare/workerd_multicluster_lifecycle.fsl", "FSL 5 workerd multi-cluster lifecycle proof"),
+        impl.file("std/cloudflare/cloudflare_e2e_pbt_oracle_test.tky", "Cloudflare E2E PBT/oracle tests"),
     ]
 }
 
@@ -827,7 +854,8 @@ impl.Bind(ref.invariant("cloudflare_per_request_env_isolation")) {
 
 impl.Bind(ref.component("std_lsp_vscode")) {
     owns = [
-        impl.glob("specs/std_lsp_vscode/**", "Formal FSL 5 specs for JSON-RPC framing, LSP lifecycle, and VS Code Scope disposal"),
+        impl.glob("std/lsp/**", "Formal FSL 5 specs for JSON-RPC framing, LSP lifecycle, and VS Code Scope disposal"),
+        impl.glob("std/jsonrpc/std_jsonrpc_framing.fsl", "Formal FSL 5 JSON-RPC framing spec"),
         impl.glob("std/vscode/**", "VS Code Effect v4 host bridge JS module"),
     ]
     code = [
@@ -837,10 +865,10 @@ impl.Bind(ref.component("std_lsp_vscode")) {
         impl.file("std/vscode/scope.tky", "VS Code disposable Scope manager"),
     ]
     verified_by = [
-        impl.file("specs/std_lsp_vscode/std_jsonrpc_framing.fsl", "FSL 5 JSON-RPC framing proof"),
-        impl.file("specs/std_lsp_vscode/std_lsp_lifecycle.fsl", "FSL 5 LSP lifecycle proof"),
-        impl.file("specs/std_lsp_vscode/std_vscode_scope_disposal.fsl", "FSL 5 VS Code Scope disposal proof"),
-        impl.file("examples/std_lsp_vscode_proof/std_lsp_vscode_proof_test.tky", "JSON-RPC, LSP, and VS Code conformance tests"),
+        impl.file("std/jsonrpc/std_jsonrpc_framing.fsl", "FSL 5 JSON-RPC framing proof"),
+        impl.file("std/lsp/std_lsp_lifecycle.fsl", "FSL 5 LSP lifecycle proof"),
+        impl.file("std/vscode/std_vscode_scope_disposal.fsl", "FSL 5 VS Code Scope disposal proof"),
+        impl.file("std/vscode/lsp_vscode_conformance_test.tky", "JSON-RPC, LSP, and VS Code conformance tests"),
         impl.file("std/jsonrpc/jsonrpc_test.tky", "@jsonrpc unit tests"),
         impl.file("std/lsp/lsp_test.tky", "@lsp unit tests"),
         impl.file("std/vscode/vscode_test.tky", "@vscode unit tests"),
@@ -849,10 +877,10 @@ impl.Bind(ref.component("std_lsp_vscode")) {
 
 impl.Bind(ref.invariant("lsp_vscode_scope_and_framing")) {
     verified_by = [
-        impl.file("specs/std_lsp_vscode/std_jsonrpc_framing.fsl", "FSL 5 JSON-RPC framing proof"),
-        impl.file("specs/std_lsp_vscode/std_lsp_lifecycle.fsl", "FSL 5 LSP lifecycle proof"),
-        impl.file("specs/std_lsp_vscode/std_vscode_scope_disposal.fsl", "FSL 5 VS Code Scope disposal proof"),
-        impl.file("examples/std_lsp_vscode_proof/std_lsp_vscode_proof_test.tky", "JSON-RPC, LSP, and VS Code conformance tests"),
+        impl.file("std/jsonrpc/std_jsonrpc_framing.fsl", "FSL 5 JSON-RPC framing proof"),
+        impl.file("std/lsp/std_lsp_lifecycle.fsl", "FSL 5 LSP lifecycle proof"),
+        impl.file("std/vscode/std_vscode_scope_disposal.fsl", "FSL 5 VS Code Scope disposal proof"),
+        impl.file("std/vscode/lsp_vscode_conformance_test.tky", "JSON-RPC, LSP, and VS Code conformance tests"),
     ]
 }
 
@@ -860,35 +888,48 @@ impl.Bind(ref.invariant("lsp_vscode_scope_and_framing")) {
 
 impl.Bind(ref.component("std_p1_foundations")) {
     owns = [
-        impl.glob("specs/std_p1a/**", "Formal FSL 5 specs for CSV/TOML, Encoding, linear NFA Regex, and URL"),
-        impl.glob("specs/std_p1b/**", "Formal FSL 5 specs for Binary bounds, Compress framing, and Crypto Ed25519/MAC"),
-        impl.glob("specs/std_p1c_formats/**", "Formal FSL 5 specs for Markdown, MIME, XML, and YAML"),
-        impl.glob("specs/std_p1d_net_id_text/**", "Formal FSL 5 specs for Glob, IP/CIDR, SemVer, Unicode, UUID, and Varint"),
+        impl.glob("std/csv/std_csv_toml_parser.fsl", "Formal FSL 5 CSV/TOML parser spec"),
+        impl.glob("std/encoding/std_encoding_roundtrip.fsl", "Formal FSL 5 encoding round-trip spec"),
+        impl.glob("std/regex/std_regex_linear_nfa.fsl", "Formal FSL 5 linear NFA regex spec"),
+        impl.glob("std/url/std_url_normalization.fsl", "Formal FSL 5 URL normalization spec"),
+        impl.glob("std/binary/std_binary_bounds.fsl", "Formal FSL 5 binary bounds spec"),
+        impl.glob("std/compress/std_compress_frame_integrity.fsl", "Formal FSL 5 compression frame spec"),
+        impl.glob("std/crypto/std_crypto_mac_ed25519.fsl", "Formal FSL 5 crypto MAC/Ed25519 spec"),
+        impl.glob("std/markdown/std_markdown_stream.fsl", "Formal FSL 5 Markdown stream spec"),
+        impl.glob("std/mime/std_mime_multipart.fsl", "Formal FSL 5 MIME multipart spec"),
+        impl.glob("std/xml/std_xml_stack.fsl", "Formal FSL 5 XML stack spec"),
+        impl.glob("std/yaml/std_yaml_anchors.fsl", "Formal FSL 5 YAML anchor spec"),
+        impl.glob("std/glob/std_glob_sandbox.fsl", "Formal FSL 5 glob sandbox spec"),
+        impl.glob("std/ip/std_ip_cidr.fsl", "Formal FSL 5 IP/CIDR spec"),
+        impl.glob("std/semver/std_semver_order.fsl", "Formal FSL 5 SemVer order spec"),
+        impl.glob("std/unicode/std_unicode_grapheme.fsl", "Formal FSL 5 Unicode grapheme spec"),
+        impl.glob("std/uuid/std_uuid_v1_v8.fsl", "Formal FSL 5 UUID v1-v8 spec"),
+        impl.glob("std/varint/std_varint_codec.fsl", "Formal FSL 5 varint codec spec"),
     ]
     verified_by = [
-        impl.file("specs/std_p1a/std_csv_toml_parser.fsl", "FSL 5 CSV and TOML parser proof"),
-        impl.file("specs/std_p1a/std_encoding_roundtrip.fsl", "FSL 5 encoding round-trip proof"),
-        impl.file("specs/std_p1a/std_regex_linear_nfa.fsl", "FSL 5 linear NFA regex proof"),
-        impl.file("specs/std_p1a/std_url_normalization.fsl", "FSL 5 URL normalization proof"),
-        impl.file("specs/std_p1b/std_binary_bounds.fsl", "FSL 5 binary decoder bounds proof"),
-        impl.file("specs/std_p1b/std_compress_frame_integrity.fsl", "FSL 5 compression frame integrity proof"),
-        impl.file("specs/std_p1b/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
-        impl.file("specs/std_p1c_formats/std_markdown_stream.fsl", "FSL 5 Markdown stream proof"),
-        impl.file("specs/std_p1c_formats/std_mime_multipart.fsl", "FSL 5 MIME multipart proof"),
-        impl.file("specs/std_p1c_formats/std_xml_stack.fsl", "FSL 5 XML stack proof"),
-        impl.file("specs/std_p1c_formats/std_yaml_anchors.fsl", "FSL 5 YAML anchor proof"),
-        impl.file("specs/std_p1d_net_id_text/std_glob_sandbox.fsl", "FSL 5 glob sandbox proof"),
-        impl.file("specs/std_p1d_net_id_text/std_ip_cidr.fsl", "FSL 5 IP/CIDR proof"),
-        impl.file("specs/std_p1d_net_id_text/std_semver_order.fsl", "FSL 5 SemVer order proof"),
-        impl.file("specs/std_p1d_net_id_text/std_unicode_grapheme.fsl", "FSL 5 Unicode grapheme proof"),
-        impl.file("specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl", "FSL 5 UUID v1-v8 proof"),
-        impl.file("specs/std_p1d_net_id_text/std_varint_codec.fsl", "FSL 5 varint codec proof"),
-        impl.file("examples/std_p1a_formal_proof/conformance_test.tky", "P1-A conformance tests"),
-        impl.file("examples/std_p1b_formal_proof/conformance_test.tky", "P1-B conformance tests"),
-        impl.file("examples/std_p1c_formats_proof/markdown_mime_test.tky", "P1-C Markdown/MIME conformance tests"),
-        impl.file("examples/std_p1c_formats_proof/yaml_xml_test.tky", "P1-C YAML/XML conformance tests"),
-        impl.file("examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
-        impl.file("examples/std_p1d_net_id_text_proof/uuid_unicode_varint_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
+        impl.file("std/csv/std_csv_toml_parser.fsl", "FSL 5 CSV and TOML parser proof"),
+        impl.file("std/encoding/std_encoding_roundtrip.fsl", "FSL 5 encoding round-trip proof"),
+        impl.file("std/regex/std_regex_linear_nfa.fsl", "FSL 5 linear NFA regex proof"),
+        impl.file("std/url/std_url_normalization.fsl", "FSL 5 URL normalization proof"),
+        impl.file("std/binary/std_binary_bounds.fsl", "FSL 5 binary decoder bounds proof"),
+        impl.file("std/compress/std_compress_frame_integrity.fsl", "FSL 5 compression frame integrity proof"),
+        impl.file("std/crypto/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
+        impl.file("std/markdown/std_markdown_stream.fsl", "FSL 5 Markdown stream proof"),
+        impl.file("std/mime/std_mime_multipart.fsl", "FSL 5 MIME multipart proof"),
+        impl.file("std/xml/std_xml_stack.fsl", "FSL 5 XML stack proof"),
+        impl.file("std/yaml/std_yaml_anchors.fsl", "FSL 5 YAML anchor proof"),
+        impl.file("std/glob/std_glob_sandbox.fsl", "FSL 5 glob sandbox proof"),
+        impl.file("std/ip/std_ip_cidr.fsl", "FSL 5 IP/CIDR proof"),
+        impl.file("std/semver/std_semver_order.fsl", "FSL 5 SemVer order proof"),
+        impl.file("std/unicode/std_unicode_grapheme.fsl", "FSL 5 Unicode grapheme proof"),
+        impl.file("std/uuid/std_uuid_v1_v8.fsl", "FSL 5 UUID v1-v8 proof"),
+        impl.file("std/varint/std_varint_codec.fsl", "FSL 5 varint codec proof"),
+        impl.file("std/csv/p1a_conformance_test.tky", "P1-A conformance tests"),
+        impl.file("std/crypto/p1b_conformance_test.tky", "P1-B conformance tests"),
+        impl.file("std/markdown/markdown_mime_conformance_test.tky", "P1-C Markdown/MIME conformance tests"),
+        impl.file("std/yaml/yaml_xml_conformance_test.tky", "P1-C YAML/XML conformance tests"),
+        impl.file("std/glob/glob_semver_ip_conformance_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
+        impl.file("std/uuid/uuid_unicode_varint_conformance_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
         impl.file("std/csv/csv_test.tky", "@csv unit tests"),
         impl.file("std/toml/toml_test.tky", "@toml unit tests"),
         impl.file("std/encoding/encoding_test.tky", "@encoding unit tests"),
@@ -903,34 +944,34 @@ impl.Bind(ref.component("std_p1_foundations")) {
 
 impl.Bind(ref.invariant("std_p1a_p1b_parsing_and_crypto_safety")) {
     verified_by = [
-        impl.file("specs/std_p1a/std_csv_toml_parser.fsl", "FSL 5 CSV and TOML parser proof"),
-        impl.file("specs/std_p1a/std_encoding_roundtrip.fsl", "FSL 5 encoding round-trip proof"),
-        impl.file("specs/std_p1a/std_regex_linear_nfa.fsl", "FSL 5 linear NFA regex proof"),
-        impl.file("specs/std_p1a/std_url_normalization.fsl", "FSL 5 URL normalization proof"),
-        impl.file("specs/std_p1b/std_binary_bounds.fsl", "FSL 5 binary decoder bounds proof"),
-        impl.file("specs/std_p1b/std_compress_frame_integrity.fsl", "FSL 5 compression frame integrity proof"),
-        impl.file("specs/std_p1b/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
-        impl.file("examples/std_p1a_formal_proof/conformance_test.tky", "P1-A conformance tests"),
-        impl.file("examples/std_p1b_formal_proof/conformance_test.tky", "P1-B conformance tests"),
+        impl.file("std/csv/std_csv_toml_parser.fsl", "FSL 5 CSV and TOML parser proof"),
+        impl.file("std/encoding/std_encoding_roundtrip.fsl", "FSL 5 encoding round-trip proof"),
+        impl.file("std/regex/std_regex_linear_nfa.fsl", "FSL 5 linear NFA regex proof"),
+        impl.file("std/url/std_url_normalization.fsl", "FSL 5 URL normalization proof"),
+        impl.file("std/binary/std_binary_bounds.fsl", "FSL 5 binary decoder bounds proof"),
+        impl.file("std/compress/std_compress_frame_integrity.fsl", "FSL 5 compression frame integrity proof"),
+        impl.file("std/crypto/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
+        impl.file("std/csv/p1a_conformance_test.tky", "P1-A conformance tests"),
+        impl.file("std/crypto/p1b_conformance_test.tky", "P1-B conformance tests"),
     ]
 }
 
 impl.Bind(ref.invariant("std_p1c_p1d_formats_and_sandbox_safety")) {
     verified_by = [
-        impl.file("specs/std_p1c_formats/std_markdown_stream.fsl", "FSL 5 Markdown stream proof"),
-        impl.file("specs/std_p1c_formats/std_mime_multipart.fsl", "FSL 5 MIME multipart proof"),
-        impl.file("specs/std_p1c_formats/std_xml_stack.fsl", "FSL 5 XML stack proof"),
-        impl.file("specs/std_p1c_formats/std_yaml_anchors.fsl", "FSL 5 YAML anchor proof"),
-        impl.file("specs/std_p1d_net_id_text/std_glob_sandbox.fsl", "FSL 5 glob sandbox proof"),
-        impl.file("specs/std_p1d_net_id_text/std_ip_cidr.fsl", "FSL 5 IP/CIDR proof"),
-        impl.file("specs/std_p1d_net_id_text/std_semver_order.fsl", "FSL 5 SemVer order proof"),
-        impl.file("specs/std_p1d_net_id_text/std_unicode_grapheme.fsl", "FSL 5 Unicode grapheme proof"),
-        impl.file("specs/std_p1d_net_id_text/std_uuid_v1_v8.fsl", "FSL 5 UUID v1-v8 proof"),
-        impl.file("specs/std_p1d_net_id_text/std_varint_codec.fsl", "FSL 5 varint codec proof"),
-        impl.file("examples/std_p1c_formats_proof/markdown_mime_test.tky", "P1-C Markdown/MIME conformance tests"),
-        impl.file("examples/std_p1c_formats_proof/yaml_xml_test.tky", "P1-C YAML/XML conformance tests"),
-        impl.file("examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
-        impl.file("examples/std_p1d_net_id_text_proof/uuid_unicode_varint_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
+        impl.file("std/markdown/std_markdown_stream.fsl", "FSL 5 Markdown stream proof"),
+        impl.file("std/mime/std_mime_multipart.fsl", "FSL 5 MIME multipart proof"),
+        impl.file("std/xml/std_xml_stack.fsl", "FSL 5 XML stack proof"),
+        impl.file("std/yaml/std_yaml_anchors.fsl", "FSL 5 YAML anchor proof"),
+        impl.file("std/glob/std_glob_sandbox.fsl", "FSL 5 glob sandbox proof"),
+        impl.file("std/ip/std_ip_cidr.fsl", "FSL 5 IP/CIDR proof"),
+        impl.file("std/semver/std_semver_order.fsl", "FSL 5 SemVer order proof"),
+        impl.file("std/unicode/std_unicode_grapheme.fsl", "FSL 5 Unicode grapheme proof"),
+        impl.file("std/uuid/std_uuid_v1_v8.fsl", "FSL 5 UUID v1-v8 proof"),
+        impl.file("std/varint/std_varint_codec.fsl", "FSL 5 varint codec proof"),
+        impl.file("std/markdown/markdown_mime_conformance_test.tky", "P1-C Markdown/MIME conformance tests"),
+        impl.file("std/yaml/yaml_xml_conformance_test.tky", "P1-C YAML/XML conformance tests"),
+        impl.file("std/glob/glob_semver_ip_conformance_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
+        impl.file("std/uuid/uuid_unicode_varint_conformance_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
     ]
 }
 
@@ -938,28 +979,38 @@ impl.Bind(ref.invariant("std_p1c_p1d_formats_and_sandbox_safety")) {
 
 impl.Bind(ref.component("std_p2_services")) {
     owns = [
-        impl.glob("specs/std_p2a_obs_service/**", "Formal FSL 5 specs for HTTP router, metrics, OTEL spans, and RPC streams"),
-        impl.glob("specs/std_p2b_num_graph_parser_i18n/**", "Formal FSL 5 specs for graph, i18n, decimal/rational math, and chunk parser"),
-        impl.glob("specs/std_p2c_cred_core/**", "Formal FSL 5 specs for JWT verification, cron monotonicity, semaphores, and weighted cache"),
-        impl.glob("specs/std_http_tls/**", "Formal FSL 5 specs for HTTP/TLS client security guards and HTTP/2 DoS defenses"),
+        impl.glob("std/http_server/std_http_router_middleware.fsl", "Formal FSL 5 HTTP router middleware spec"),
+        impl.glob("std/metrics/std_metrics_registry.fsl", "Formal FSL 5 metrics registry spec"),
+        impl.glob("std/otel/std_otel_span_scope.fsl", "Formal FSL 5 OTEL span Scope spec"),
+        impl.glob("std/rpc/std_rpc_protocol_stream.fsl", "Formal FSL 5 RPC protocol stream spec"),
+        impl.glob("std/graph/std_graph_topo_rbt.fsl", "Formal FSL 5 graph topo/RBT spec"),
+        impl.glob("std/i18n/std_i18n_bcp47_plural.fsl", "Formal FSL 5 i18n BCP47 plural spec"),
+        impl.glob("std/num/std_num_decimal_rational.fsl", "Formal FSL 5 decimal/rational math spec"),
+        impl.glob("std/parser/std_parser_chunk_attempt.fsl", "Formal FSL 5 chunk parser attempt spec"),
+        impl.glob("std/cred/cred_jwt_verification.fsl", "Formal FSL 5 JWT verification spec"),
+        impl.glob("std/datetime/cron_schedule_monotonicity.fsl", "Formal FSL 5 cron monotonicity spec"),
+        impl.glob("std/resilience/resilience_schedule_semaphore.fsl", "Formal FSL 5 semaphore spec"),
+        impl.glob("std/cache/weighted_cache_lru_ttl.fsl", "Formal FSL 5 weighted cache LRU/TTL spec"),
+        impl.glob("std/http_tls/http_client_security_guard.fsl", "Formal FSL 5 HTTP/TLS client security guard spec"),
+        impl.glob("std/http_server/http2_frame_dos_guard.fsl", "Formal FSL 5 HTTP/2 DoS guard spec"),
     ]
     verified_by = [
-        impl.file("specs/std_p2a_obs_service/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
-        impl.file("specs/std_p2a_obs_service/std_metrics_registry.fsl", "FSL 5 metrics registry proof"),
-        impl.file("specs/std_p2a_obs_service/std_otel_span_scope.fsl", "FSL 5 OTEL span Scope proof"),
-        impl.file("specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl", "FSL 5 RPC protocol stream proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl", "FSL 5 graph topo/RBT proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl", "FSL 5 i18n BCP47 plural proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl", "FSL 5 decimal/rational math proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl", "FSL 5 chunk parser attempt proof"),
-        impl.file("specs/std_p2c_cred_core/cred_jwt_verification.fsl", "FSL 5 JWT verification proof"),
-        impl.file("specs/std_p2c_cred_core/cron_schedule_monotonicity.fsl", "FSL 5 cron schedule monotonicity proof"),
-        impl.file("specs/std_p2c_cred_core/resilience_schedule_semaphore.fsl", "FSL 5 resilience semaphore proof"),
-        impl.file("specs/std_p2c_cred_core/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
-        impl.file("examples/std_p2a_obs_service_proof/pbt_oracle_test.tky", "P2-A PBT/oracle tests"),
-        impl.file("examples/std_p2b_num_graph_parser_i18n_proof/pbt_oracle_test.tky", "P2-B PBT/oracle tests"),
-        impl.file("examples/std_p2c_cred_core_proof/integration_test.tky", "P2-C integration tests"),
-        impl.file("examples/std_p2c_cred_core_proof/pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
+        impl.file("std/http_server/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
+        impl.file("std/metrics/std_metrics_registry.fsl", "FSL 5 metrics registry proof"),
+        impl.file("std/otel/std_otel_span_scope.fsl", "FSL 5 OTEL span Scope proof"),
+        impl.file("std/rpc/std_rpc_protocol_stream.fsl", "FSL 5 RPC protocol stream proof"),
+        impl.file("std/graph/std_graph_topo_rbt.fsl", "FSL 5 graph topo/RBT proof"),
+        impl.file("std/i18n/std_i18n_bcp47_plural.fsl", "FSL 5 i18n BCP47 plural proof"),
+        impl.file("std/num/std_num_decimal_rational.fsl", "FSL 5 decimal/rational math proof"),
+        impl.file("std/parser/std_parser_chunk_attempt.fsl", "FSL 5 chunk parser attempt proof"),
+        impl.file("std/cred/cred_jwt_verification.fsl", "FSL 5 JWT verification proof"),
+        impl.file("std/datetime/cron_schedule_monotonicity.fsl", "FSL 5 cron schedule monotonicity proof"),
+        impl.file("std/resilience/resilience_schedule_semaphore.fsl", "FSL 5 resilience semaphore proof"),
+        impl.file("std/cache/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
+        impl.file("std/rpc/p2a_pbt_oracle_test.tky", "P2-A PBT/oracle tests"),
+        impl.file("std/i18n/p2b_pbt_oracle_test.tky", "P2-B PBT/oracle tests"),
+        impl.file("std/resilience/p2c_compat_test.tky", "P2-C integration tests"),
+        impl.file("std/resilience/p2c_pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
         impl.file("std/http_server/http_server_test.tky", "@http_server unit tests"),
         impl.file("std/metrics/metrics_test.tky", "@metrics unit tests"),
         impl.file("std/otel/otel_test.tky", "@otel unit tests"),
@@ -970,9 +1021,9 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("std/parser/parser_test.tky", "@parser unit tests"),
         impl.file("std/cred/cred_test.tky", "@cred unit tests"),
         impl.file("std/datetime/datetime_test.tky", "@datetime unit tests"),
-        impl.file("specs/std_http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
-        impl.file("specs/std_http_tls/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
-        impl.file("examples/std_http_tls_proof/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
+        impl.file("std/http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
+        impl.file("std/http_server/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
+        impl.file("std/http_server/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
         impl.file("crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 bridge tests"),
         impl.file("std/http_tls/http_tls_test.tky", "@http_tls unit tests"),
     ]
@@ -980,35 +1031,35 @@ impl.Bind(ref.component("std_p2_services")) {
 
 impl.Bind(ref.invariant("std_p2a_p2b_service_and_algorithm_contracts")) {
     verified_by = [
-        impl.file("specs/std_p2a_obs_service/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
-        impl.file("specs/std_p2a_obs_service/std_metrics_registry.fsl", "FSL 5 metrics registry proof"),
-        impl.file("specs/std_p2a_obs_service/std_otel_span_scope.fsl", "FSL 5 OTEL span Scope proof"),
-        impl.file("specs/std_p2a_obs_service/std_rpc_protocol_stream.fsl", "FSL 5 RPC protocol stream proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_graph_topo_rbt.fsl", "FSL 5 graph topo/RBT proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl", "FSL 5 i18n BCP47 plural proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl", "FSL 5 decimal/rational math proof"),
-        impl.file("specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl", "FSL 5 chunk parser attempt proof"),
-        impl.file("examples/std_p2a_obs_service_proof/pbt_oracle_test.tky", "P2-A PBT/oracle tests"),
-        impl.file("examples/std_p2b_num_graph_parser_i18n_proof/pbt_oracle_test.tky", "P2-B PBT/oracle tests"),
+        impl.file("std/http_server/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
+        impl.file("std/metrics/std_metrics_registry.fsl", "FSL 5 metrics registry proof"),
+        impl.file("std/otel/std_otel_span_scope.fsl", "FSL 5 OTEL span Scope proof"),
+        impl.file("std/rpc/std_rpc_protocol_stream.fsl", "FSL 5 RPC protocol stream proof"),
+        impl.file("std/graph/std_graph_topo_rbt.fsl", "FSL 5 graph topo/RBT proof"),
+        impl.file("std/i18n/std_i18n_bcp47_plural.fsl", "FSL 5 i18n BCP47 plural proof"),
+        impl.file("std/num/std_num_decimal_rational.fsl", "FSL 5 decimal/rational math proof"),
+        impl.file("std/parser/std_parser_chunk_attempt.fsl", "FSL 5 chunk parser attempt proof"),
+        impl.file("std/rpc/p2a_pbt_oracle_test.tky", "P2-A PBT/oracle tests"),
+        impl.file("std/i18n/p2b_pbt_oracle_test.tky", "P2-B PBT/oracle tests"),
     ]
 }
 
 impl.Bind(ref.invariant("std_p2c_cred_and_core_security")) {
     verified_by = [
-        impl.file("specs/std_p2c_cred_core/cred_jwt_verification.fsl", "FSL 5 JWT verification proof"),
-        impl.file("specs/std_p2c_cred_core/cron_schedule_monotonicity.fsl", "FSL 5 cron schedule monotonicity proof"),
-        impl.file("specs/std_p2c_cred_core/resilience_schedule_semaphore.fsl", "FSL 5 resilience semaphore proof"),
-        impl.file("specs/std_p2c_cred_core/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
-        impl.file("examples/std_p2c_cred_core_proof/integration_test.tky", "P2-C integration tests"),
-        impl.file("examples/std_p2c_cred_core_proof/pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
+        impl.file("std/cred/cred_jwt_verification.fsl", "FSL 5 JWT verification proof"),
+        impl.file("std/datetime/cron_schedule_monotonicity.fsl", "FSL 5 cron schedule monotonicity proof"),
+        impl.file("std/resilience/resilience_schedule_semaphore.fsl", "FSL 5 resilience semaphore proof"),
+        impl.file("std/cache/weighted_cache_lru_ttl.fsl", "FSL 5 weighted cache LRU/TTL proof"),
+        impl.file("std/resilience/p2c_compat_test.tky", "P2-C integration tests"),
+        impl.file("std/resilience/p2c_pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
     ]
 }
 
 impl.Bind(ref.invariant("std_http_tls_security_and_h2_dos_guards")) {
     verified_by = [
-        impl.file("specs/std_http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
-        impl.file("specs/std_http_tls/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
-        impl.file("examples/std_http_tls_proof/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
+        impl.file("std/http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
+        impl.file("std/http_server/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
+        impl.file("std/http_server/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
         impl.file("crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 bridge tests"),
         impl.file("std/http_tls/http_tls_test.tky", "@http_tls unit tests"),
     ]
@@ -1018,18 +1069,22 @@ impl.Bind(ref.invariant("std_http_tls_security_and_h2_dos_guards")) {
 
 impl.Bind(ref.component("std_p3_protocols_and_archives")) {
     owns = [
-        impl.glob("specs/std_p3a_math_ds_archive/**", "Formal FSL 5 specs for TAR/ZIP archives, Deque, and Heap"),
-        impl.glob("specs/std_p3b_dns_proto_mcp/**", "Formal FSL 5 specs for DNS pointer guards, Protobuf wire, and MCP lifecycle"),
+        impl.glob("std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "Formal FSL 5 archive traversal guard spec"),
+        impl.glob("std/deque/deque_fifo_lifo_invariants.fsl", "Formal FSL 5 Deque FIFO/LIFO spec"),
+        impl.glob("std/heap/heap_priority_order.fsl", "Formal FSL 5 Heap priority order spec"),
+        impl.glob("std/dns/dns_pointer_loop_guard.fsl", "Formal FSL 5 DNS pointer loop guard spec"),
+        impl.glob("std/mcp/mcp_session_capability_lifecycle.fsl", "Formal FSL 5 MCP session capability spec"),
+        impl.glob("std/proto/proto_wire_roundtrip.fsl", "Formal FSL 5 Protobuf wire round-trip spec"),
     ]
     verified_by = [
-        impl.file("specs/std_p3a_math_ds_archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
-        impl.file("specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
-        impl.file("specs/std_p3a_math_ds_archive/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
-        impl.file("specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
-        impl.file("specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
-        impl.file("specs/std_p3b_dns_proto_mcp/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
-        impl.file("examples/std_p3a_math_ds_archive_proof/pbt_oracle_wbtest.tky", "P3-A PBT/oracle tests"),
-        impl.file("examples/std_p3b_dns_proto_mcp_proof/pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
+        impl.file("std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
+        impl.file("std/deque/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
+        impl.file("std/heap/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
+        impl.file("std/dns/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
+        impl.file("std/mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
+        impl.file("std/proto/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
+        impl.file("std/archive/p3a_pbt_oracle_test.tky", "P3-A PBT/oracle tests"),
+        impl.file("std/mcp/p3b_pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
         impl.file("std/heap/heap_test.tky", "@heap unit tests"),
         impl.file("std/dns/dns_test.tky", "@dns unit tests"),
         impl.file("std/mcp/mcp_test.tky", "@mcp unit tests"),
@@ -1039,14 +1094,14 @@ impl.Bind(ref.component("std_p3_protocols_and_archives")) {
 
 impl.Bind(ref.invariant("std_p3_archive_dns_proto_mcp_safety")) {
     verified_by = [
-        impl.file("specs/std_p3a_math_ds_archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
-        impl.file("specs/std_p3a_math_ds_archive/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
-        impl.file("specs/std_p3a_math_ds_archive/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
-        impl.file("specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
-        impl.file("specs/std_p3b_dns_proto_mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
-        impl.file("specs/std_p3b_dns_proto_mcp/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
-        impl.file("examples/std_p3a_math_ds_archive_proof/pbt_oracle_wbtest.tky", "P3-A PBT/oracle tests"),
-        impl.file("examples/std_p3b_dns_proto_mcp_proof/pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
+        impl.file("std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
+        impl.file("std/deque/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
+        impl.file("std/heap/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
+        impl.file("std/dns/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
+        impl.file("std/mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
+        impl.file("std/proto/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
+        impl.file("std/archive/p3a_pbt_oracle_test.tky", "P3-A PBT/oracle tests"),
+        impl.file("std/mcp/p3b_pbt_oracle_test.tky", "P3-B PBT/oracle tests"),
     ]
 }
 
@@ -1054,7 +1109,10 @@ impl.Bind(ref.invariant("std_p3_archive_dns_proto_mcp_safety")) {
 
 impl.Bind(ref.component("std_cli_foundation")) {
     owns = [
-        impl.glob("specs/std_cli_foundation/**", "Formal FSL 5 specs for bytes SIMD search, fs_walk gitignore/inode dedup, JSON UTF-8/NDJSON, and term color policy"),
+        impl.glob("std/bytes/std_bytes_simd_search.fsl", "Formal FSL 5 SIMD byte search spec"),
+        impl.glob("std/fs_walk/std_fs_ignore_walk.fsl", "Formal FSL 5 gitignore walk spec"),
+        impl.glob("std/json/std_json_utf8_ndjson.fsl", "Formal FSL 5 UTF-8/NDJSON spec"),
+        impl.glob("std/term/std_term_color_policy.fsl", "Formal FSL 5 term color policy spec"),
     ]
     code = [
         impl.file("std/bytes/bytes.tky", "Portable SIMD and unrolled byte/string scanner with zero-alloc line/field ranges"),
@@ -1065,11 +1123,11 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("std/num/float64.tky", "Exact IEEE-754 binary64 parsing, safe i64 arithmetic, Dragon4 shortest round-trip formatting, and printf"),
     ]
     verified_by = [
-        impl.file("specs/std_cli_foundation/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search and 8192-byte NUL prefix cap proof"),
-        impl.file("specs/std_cli_foundation/std_fs_ignore_walk.fsl", "FSL 5 hierarchical gitignore, symlink guard, and inode dedup proof"),
-        impl.file("specs/std_cli_foundation/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8 surrogate-pair decoder and NDJSON carry framing proof"),
-        impl.file("specs/std_cli_foundation/std_term_color_policy.fsl", "FSL 5 terminal color policy lattice and ANSI gating proof"),
-        impl.file("examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
+        impl.file("std/bytes/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search and 8192-byte NUL prefix cap proof"),
+        impl.file("std/fs_walk/std_fs_ignore_walk.fsl", "FSL 5 hierarchical gitignore, symlink guard, and inode dedup proof"),
+        impl.file("std/json/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8 surrogate-pair decoder and NDJSON carry framing proof"),
+        impl.file("std/term/std_term_color_policy.fsl", "FSL 5 terminal color policy lattice and ANSI gating proof"),
+        impl.file("std/cli/cli_foundation_pbt_test.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
         impl.file("std/bytes/bytes_test.tky", "@bytes unit tests"),
         impl.file("std/term/term_test.tky", "@term blackbox unit tests"),
         impl.file("std/term/term_wbtest.tky", "@term whitebox MockTerminalLayer DI tests"),
@@ -1081,10 +1139,10 @@ impl.Bind(ref.component("std_cli_foundation")) {
 
 impl.Bind(ref.invariant("std_cli_foundation_contracts")) {
     verified_by = [
-        impl.file("specs/std_cli_foundation/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search proof"),
-        impl.file("specs/std_cli_foundation/std_fs_ignore_walk.fsl", "FSL 5 gitignore walk proof"),
-        impl.file("specs/std_cli_foundation/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8/NDJSON proof"),
-        impl.file("specs/std_cli_foundation/std_term_color_policy.fsl", "FSL 5 term color policy proof"),
-        impl.file("examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
+        impl.file("std/bytes/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search proof"),
+        impl.file("std/fs_walk/std_fs_ignore_walk.fsl", "FSL 5 gitignore walk proof"),
+        impl.file("std/json/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8/NDJSON proof"),
+        impl.file("std/term/std_term_color_policy.fsl", "FSL 5 term color policy proof"),
+        impl.file("std/cli/cli_foundation_pbt_test.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
     ]
 }

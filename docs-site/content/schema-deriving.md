@@ -1,6 +1,6 @@
 ---
 title: "Schema と deriving (Schema)"
-description: "deriving (Schema) による自動導出、4 値フィールド意味論 (Option/Nullable/Nullish/Option (Nullable a))、JSON 変換と .d.ts 出力。"
+description: "deriving (Schema) による自動導出、Option / Nullable / Nullish / Option (Nullable a)、where 精化型と <Type>.decode。"
 section: "標準ライブラリ"
 order: 7
 slug: "schema-deriving"
@@ -8,45 +8,27 @@ slug: "schema-deriving"
 
 # Schema と `deriving (Schema)`
 
-Tsukuyomi の `std/schema`（`@schema`）とコンパイラ組み込みの `deriving (Schema)` は、型安全な双方向エンコード／デコード、精化型の境界検証、および TypeScript `.d.ts` 連携を提供します。
+`deriving (Schema)` を付けるだけで、JSON の相互変換・`where` 精化型の境界検査・TypeScript `.d.ts` 出力を自動生成できます。
 
 ## `deriving (Schema)` の基本 {#deriving}
 
-精化型、`pub record`（オペーク型）、`pub(all) record`、ADT のいずれにも `deriving (Schema)` を付与できます。
+精化型、オペーク `pub record`、公開 `pub(all) record`、ADT のいずれにも付与できます。
 
 ```tky
 pub type PositiveInt = Int where self > 0 deriving (Schema)
 
--- オペークレコード: フィールドを非公開のまま境界デコードを保証
-pub record OpaqueAccount {
+pub record Account {
   id : PositiveInt,
   email : String
 } deriving (Schema)
 
-pub fn accountEmail : OpaqueAccount -> String
-pub fn accountEmail acc = acc.email
-
-pub(all) type Role =
-  | Admin
-  | Member
-  | Guest
-  deriving (Schema)
-
-pub(all) record ChangesPayload {
-  summary : String,
-  blocking : Bool,
-  note : Option String
-} deriving (Schema)
-
 pub(all) type Review =
   | Approved
-  | ChangesRequested ChangesPayload
   | Escalated Int
-  | Point Int Int
   deriving (Schema)
 ```
 
-生成されたスキーマは `<TypeName>.schema` として公開され、`@schema.decodeString` / `@schema.encodeString` で JSON 文字列と相互変換できます。デコード失敗時はパス情報付きの `@schema.DecodeError` が送出されます。
+生成された `<Type>.schema` を `@schema.decodeString` / `@schema.encodeString` に渡して変換します。
 
 ```tky
 let decoded =
@@ -57,9 +39,23 @@ let decoded =
         0
 ```
 
-## 4 値フィールド意味論 {#four-way}
+## `where` 精化型と `<Type>.decode` {#decode}
 
-JSON / TypeScript の API 境界で頻発する「キー欠損（`undefined`）」と「明示的 `null`」の混同を防ぐため、4 種類のフィールド型を厳密に区別します。
+数値や文字列の制約は `where` に書き、外部入力を受け取る境界で `<Type>.decode` を呼びます。
+
+```tky
+pub type Amount = Int where self > 0 and self <= 1000000 deriving (Schema)
+
+pub fn parseAmount : Int -> Int ! [RefinementError]
+pub fn parseAmount raw =
+  Amount.decode raw
+```
+
+違反時は `RefinementError` として型安全に失敗するため、呼び出し元での処理漏れをコンパイル時に検出できます。
+
+## `Option` / `Nullable` / `Nullish` の 4 値表現 {#four-way}
+
+JSON の「キー欠損」と「明示的 `null`」を型で区別できるため、PATCH 更新 API での取り違えを防げます。
 
 ```tky
 pub(all) record PatchUser {
@@ -71,33 +67,16 @@ pub(all) record PatchUser {
 } deriving (Schema)
 ```
 
-| `.tky` の型 | JSON キー欠損 | JSON 値 `null` | JSON 値 `"alice"` | 主な用途 |
+| 型 | キー欠損 | `null` | `"alice"` | 主な用途 |
 | --- | --- | --- | --- | --- |
-| `Option a` | `None` | **DecodeError** | `Some "alice"` | 任意プロパティ（`prop?: T`） |
-| `Nullable a` | **DecodeError** | `Null` | `Value "alice"` | 必須だが null 許容（`prop: T \| null`） |
-| `Nullish a` | `Missing` / `Null` | `Missing` / `Null` | `Value "alice"` | 欠損と `null` を同一視（`prop?: T \| null`） |
-| `Option (Nullable a)` | `None` | `Some Null` | `Some (Value "alice")` | PATCH 更新 API（未指定／消去／更新の 3 状態） |
+| `Option a` | `None` | エラー | `Some "alice"` | 任意項目（`prop?: T`） |
+| `Nullable a` | エラー | `Null` | `Value "alice"` | 必須 null 許容（`prop: T \| null`） |
+| `Nullish a` | `Missing` / `Null` | `Missing` / `Null` | `Value "alice"` | 欠損と `null` を同一視 |
+| `Option (Nullable a)` | `None` | `Some Null` | `Some (Value "alice")` | PATCH（未変更 / 消去 / 更新） |
 
-> [!IMPORTANT]
-> `Option (Nullable a)` を使うことで、PATCH リクエストにおける「変更しない（欠損）」「値を消去する（`null`）」「新しい値に更新する（文字列）」をコンパイラレベルで取り違えなく扱えます。
+## コンビネータ（`@schema`） {#combinators}
 
-## スキーマコンビネータ（`@schema`） {#combinators}
-
-手書きスキーマや導出スキーマの拡張に利用できる主なコンビネータです。
-
-| 関数 | シグネチャ概要 | 説明 |
-| --- | --- | --- |
-| `@schema.int ()` / `bool` / `string` / `unit` | `Unit -> Schema T` | 基本プリミティブスキーマ |
-| `@schema.jsonValue ()` | `Unit -> Schema @json.JsonValue` | 生 JSON 値の透過スキーマ |
-| `@schema.array` / `list` / `map` | `Schema a -> Schema (C a)` | コレクションスキーマ |
-| `@schema.option` / `nullable` / `nullish` | `Schema a -> Schema (... a)` | 4 値フィールド用コンビネータ |
-| `@schema.nullishAsNull` | `String -> Schema a -> Schema a` | エンコード時に欠損を `null` として出力 |
-| `@schema.refine` | `String -> (a -> Bool) -> Schema a -> Schema a` | 任意の述語検査とエラーメッセージ付与 |
-| `@schema.transform` | `(a -> b ! [DecodeError]) -> (b -> a) -> Schema a -> Schema b` | 双方向変換（Newtype や時刻変換など） |
-| `@schema.stringEnum` | `List (String, a) -> Schema a` | 文字列列挙とバリアントの対応付け |
-| `@schema.withTagField` | `String -> Schema a -> Schema a` | ADT 判別タグフィールド名の指定 |
-| `@schema.decodeString` | `Schema a -> String -> a ! [DecodeError]` | JSON 文字列からのデコード |
-| `@schema.encodeString` | `Schema a -> a -> String` | JSON 文字列へのエンコード |
+手書きスキーマや追加バリデーションには `@schema` コンビネータを組み合わせます。
 
 ```tky
 let portSchema =
@@ -105,17 +84,28 @@ let portSchema =
     |> @schema.refine "port must be 1..65535" (\p -> p >= 1 and p <= 65535)
 ```
 
-## TypeScript `.d.ts` 出力 {#dts}
+| 関数 | 役割 |
+| --- | --- |
+| `@schema.int ()` / `bool` / `string` / `unit` | 基本型スキーマ |
+| `@schema.array` / `list` / `map` | コレクションスキーマ |
+| `@schema.option` / `nullable` / `nullish` | 4 値フィールド用 |
+| `@schema.nullishAsNull` | 欠損を `null` として出力 |
+| `@schema.refine` | 追加の検証述語を付与 |
+| `@schema.transform` | 双方向変換（Newtype など） |
+| `@schema.stringEnum` | 文字列列挙とバリアントの対応 |
+| `@schema.withTagField` | ADT の判別フィールド名を変更 |
+| `@schema.decodeString` / `encodeString` | JSON 文字列との相互変換 |
 
-Wasm ターゲット（`--target wasm-core` / `wasm-jspi` で `--emit-js` 指定時）では、`deriving (Schema)` と公開 API の型情報から `effect@4.1.5` 対応の `.mjs` および `.d.ts` バインディングが生成されます。4 値フィールド表現はそのまま TypeScript 側のオプショナル／`null` 合併型に対応付けられ、JavaScript / TypeScript 消費側でも型安全性が保たれます。
+## TypeScript `.d.ts` の自動出力 {#dts}
+
+`--target wasm-core` または `--target wasm-jspi` に `--emit-js` を付けると、4 値表現を保った `.mjs` / `.d.ts` が生成されます。
 
 ```text
---tky--                              -- .d.ts --
-Option String                        tag?: string
-Nullable String                      deletedAt: string | null
-Nullish String                       bio?: string | null
-Option (Nullable String)             nickname?: string | null
+Option String                  -> tag?: string
+Nullable String                -> deletedAt: string | null
+Nullish String                 -> bio?: string | null
+Option (Nullable String)       -> nickname?: string | null
 ```
 
 > [!TIP]
-> 実際の Wasm ラッパー生成と消費側検証は [WebAssembly ターゲット](wasm-targets.md) および `examples/schema_demo`、`examples/wasm_jspi_demo` を確認してください。
+> ビルド手順は [WebAssembly ターゲット](wasm-targets.md) を参照してください。

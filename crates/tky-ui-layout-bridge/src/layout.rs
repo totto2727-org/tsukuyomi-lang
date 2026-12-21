@@ -188,7 +188,8 @@ impl ParsedStyle {
         }
         if grid_rows > 0 {
             if grid_row_px > 0 {
-                style.grid_template_rows = vec![repeat(grid_rows, vec![length(grid_row_px as f32)])];
+                style.grid_template_rows =
+                    vec![repeat(grid_rows, vec![length(grid_row_px as f32)])];
             } else {
                 style.grid_template_rows = evenly_sized_tracks(grid_rows);
             }
@@ -446,7 +447,9 @@ fn get_rect_field(handle: i64, node_idx: i64, field: RectField) -> i64 {
         return ERR_INVALID;
     };
     LAYOUT_TABLES
-        .with(id, |engine| engine.get_rect(node_idx).map(|r| r.field(field)))
+        .with(id, |engine| {
+            engine.get_rect(node_idx).map(|r| r.field(field))
+        })
         .flatten()
         .unwrap_or(ERR_INVALID)
 }

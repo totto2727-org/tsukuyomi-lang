@@ -34,8 +34,8 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 - Unified sources: `moonbitlang/core:char`, `moonbitlang/core:encoding/utf8`, `moonbitlang/core:encoding/utf16`, `moonbitlang/x:unicode`, `moonbitstack/moonucd`
 - Effect signature: Pure UCD lookup, display width, normalization, and grapheme segmentation
 - Layer / Scope / Stream contract: Zero IO.
-- FSL spec: `specs/std_p1d_net_id_text/std_unicode_grapheme.fsl`
-- Tests: `examples/std_p1d_net_id_text_proof/uuid_unicode_varint_test.tky`, `specs/std_p1d_net_id_text/std_unicode_grapheme.testplan.json`
+- FSL spec: `std/unicode/std_unicode_grapheme.fsl`
+- Tests: `std/uuid/uuid_unicode_varint_conformance_test.tky`, `std/unicode/std_unicode_grapheme.testplan.json`
 
 #### Key APIs
 
@@ -52,8 +52,8 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 - Unified sources: `moonbitstack/moonglob`, `effect/Glob`, `effect/IgnoreFile`, `effect/PathFilter`
 - Effect signature: Pure zero-IO path algebra, sandbox traversal guards, glob, and .gitignore matching
 - Layer / Scope / Stream contract: Feeds std/cli file discovery without ambient Fs calls.
-- FSL spec: `specs/std_p1d_net_id_text/std_glob_sandbox.fsl`
-- Tests: `examples/std_p1d_net_id_text_proof/glob_semver_ip_test.tky`, `specs/std_p1d_net_id_text/std_glob_sandbox.testplan.json`
+- FSL spec: `std/glob/std_glob_sandbox.fsl`
+- Tests: `std/glob/glob_semver_ip_conformance_test.tky`, `std/glob/std_glob_sandbox.testplan.json`
 
 #### Key APIs
 
@@ -70,8 +70,8 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 - Unified sources: `moonbitstack/moonregex`, `effect/RegExp`
 - Effect signature: Pure compiled regex with typed ! [RegexError]
 - Layer / Scope / Stream contract: Linear-time engine priority to avoid ReDoS.
-- FSL spec: `specs/std_p1a/std_regex_linear_nfa.fsl`
-- Tests: `std/regex/regex_test.tky`, `specs/std_p1a/std_regex_linear_nfa.testplan.json`
+- FSL spec: `std/regex/std_regex_linear_nfa.fsl`
+- Tests: `std/regex/regex_test.tky`, `std/regex/std_regex_linear_nfa.testplan.json`
 
 #### Key APIs
 
@@ -88,8 +88,8 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 - Unified sources: `moonbitlang/core:lexbuf`, `moonbitstack/moonpsec`
 - Effect signature: Pure incremental parser combinators
 - Layer / Scope / Stream contract: Reports line/column errors and merged expected sets.
-- FSL spec: `specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl`
-- Tests: `std/parser/parser_test.tky`, `std/parser/parser_wbtest.tky`, `specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.testplan.json`
+- FSL spec: `std/parser/std_parser_chunk_attempt.fsl`
+- Tests: `std/parser/parser_test.tky`, `std/parser/parser_wbtest.tky`, `std/parser/std_parser_chunk_attempt.testplan.json`
 
 #### Key APIs
 
@@ -106,8 +106,8 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 - Unified sources: `moonbitstack:mooni18n`
 - Effect signature: with { Locale }
 - Layer / Scope / Stream contract: BCP-47 locale tags and CLDR plural rules with ScopedLocaleLayer.
-- FSL spec: `specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl`
-- Tests: `std/i18n/i18n_test.tky`, `std/i18n/i18n_wbtest.tky`, `specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.testplan.json`
+- FSL spec: `std/i18n/std_i18n_bcp47_plural.fsl`
+- Tests: `std/i18n/i18n_test.tky`, `std/i18n/i18n_wbtest.tky`, `std/i18n/std_i18n_bcp47_plural.testplan.json`
 
 #### Key APIs
 
@@ -117,30 +117,30 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 
 #### Constraints and Differences
 
-- Formalized by specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl.
+- Formalized by std/i18n/std_i18n_bcp47_plural.fsl.
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package      | SHA            | Tsukuyomi Target | Status        | FSL Spec                                                           | Effect / Design Notes                                               |
-| ------------------ | ------------------- | -------------- | ---------------- | ------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| `moonbitlang-core` | `char`              | `a11aff7557b4` | `std/unicode`    | `implemented` | `specs/std_p1d_net_id_text/std_unicode_grapheme.fsl`               | Unified with moonucd for scalar/UTF-8 char classification           |
-| `moonbitlang-core` | `diff`              | `a11aff7557b4` | `std/diff`       | `planned`     | -                                                                  | Unified text/sequence diff returning structured hunks               |
-| `moonbitlang-core` | `encoding/utf16`    | `a11aff7557b4` | `std/unicode`    | `implemented` | `specs/std_p1d_net_id_text/std_unicode_grapheme.fsl`               | UTF-16 codec and surrogate handling under std/unicode               |
-| `moonbitlang-core` | `encoding/utf8`     | `a11aff7557b4` | `std/unicode`    | `implemented` | `specs/std_p1d_net_id_text/std_unicode_grapheme.fsl`               | Strict UTF-8 validation/decoding under std/unicode                  |
-| `moonbitlang-core` | `lexbuf`            | `a11aff7557b4` | `std/parser`     | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl` | Unified with moonpsec parser combinators and scanner                |
-| `moonbitlang-core` | `string`            | `a11aff7557b4` | `runtime/str`    | `implemented` | -                                                                  | Builtin UTF-8 @str primitives (len/slice/split/trim/contains)       |
-| `moonbitlang-x`    | `unicode`           | `b690ab151440` | `std/unicode`    | `implemented` | `specs/std_p1d_net_id_text/std_unicode_grapheme.fsl`               | Unified with moonucd for UCD tables and normalization               |
-| `moonbitstack`     | `moonglob`          | `8a5ce7895952` | `std/glob`       | `implemented` | `specs/std_p1d_net_id_text/std_glob_sandbox.fsl`                   | Zero-IO path algebra, traversal guard, glob, and .gitignore matcher |
-| `moonbitstack`     | `mooni18n`          | `54be5c6e00dd` | `std/i18n`       | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_i18n_bcp47_plural.fsl`    | Zero-IO BCP 47, CLDR plural rules, ICU/Fluent/PO catalogs           |
-| `moonbitstack`     | `moonpsec`          | `84ba935007bf` | `std/parser`     | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_parser_chunk_attempt.fsl` | Incremental parser combinators with structured line/col errors      |
-| `moonbitstack`     | `moonpug`           | `046b607f7857` | `std/template`   | `planned`     | -                                                                  | Safe escaped template engine (complements std/ui_web SSR)           |
-| `moonbitstack`     | `moonregex`         | `43e537a2d880` | `std/regex`      | `implemented` | `specs/std_p1a/std_regex_linear_nfa.fsl`                           | Unified regular expressions with Effect RegExp                      |
-| `moonbitstack`     | `moonucd`           | `f7c050a4dc5d` | `std/unicode`    | `implemented` | `specs/std_p1d_net_id_text/std_unicode_grapheme.fsl`               | UCD tables, width, normalization, and grapheme segmentation         |
-| `effect-ts`        | `effect/Differ`     | `53597b351b66` | `std/diff`       | `planned`     | -                                                                  | Structured patch/diff algebra                                       |
-| `effect-ts`        | `effect/Formatter`  | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Formatting helpers across stdlib                                    |
-| `effect-ts`        | `effect/Glob`       | `53597b351b66` | `std/glob`       | `implemented` | `specs/std_p1d_net_id_text/std_glob_sandbox.fsl`                   | Unified with moonbitstack/moonglob                                  |
-| `effect-ts`        | `effect/IgnoreFile` | `53597b351b66` | `std/glob`       | `implemented` | `specs/std_p1d_net_id_text/std_glob_sandbox.fsl`                   | Unified .gitignore matching with moonglob and std/cli discovery     |
-| `effect-ts`        | `effect/PathFilter` | `53597b351b66` | `std/glob`       | `implemented` | `specs/std_p1d_net_id_text/std_glob_sandbox.fsl`                   | Unified glob/ignore filtering with moonglob                         |
-| `effect-ts`        | `effect/RegExp`     | `53597b351b66` | `std/regex`      | `implemented` | `specs/std_p1a/std_regex_linear_nfa.fsl`                           | Unified regex engine with moonregex                                 |
-| `effect-ts`        | `effect/String`     | `53597b351b66` | `runtime/str`    | `implemented` | -                                                                  | Builtin UTF-8 @str operations                                       |
-| `effect-ts`        | `effect/TextDiff`   | `53597b351b66` | `std/diff`       | `planned`     | -                                                                  | Unified text diff with moonbitlang/core diff                        |
+| Ecosystem          | Source Package      | SHA            | Tsukuyomi Target | Status        | FSL Spec                                  | Effect / Design Notes                                               |
+| ------------------ | ------------------- | -------------- | ---------------- | ------------- | ----------------------------------------- | ------------------------------------------------------------------- |
+| `moonbitlang-core` | `char`              | `a11aff7557b4` | `std/unicode`    | `implemented` | `std/unicode/std_unicode_grapheme.fsl`    | Unified with moonucd for scalar/UTF-8 char classification           |
+| `moonbitlang-core` | `diff`              | `a11aff7557b4` | `std/diff`       | `planned`     | -                                         | Unified text/sequence diff returning structured hunks               |
+| `moonbitlang-core` | `encoding/utf16`    | `a11aff7557b4` | `std/unicode`    | `implemented` | `std/unicode/std_unicode_grapheme.fsl`    | UTF-16 codec and surrogate handling under std/unicode               |
+| `moonbitlang-core` | `encoding/utf8`     | `a11aff7557b4` | `std/unicode`    | `implemented` | `std/unicode/std_unicode_grapheme.fsl`    | Strict UTF-8 validation/decoding under std/unicode                  |
+| `moonbitlang-core` | `lexbuf`            | `a11aff7557b4` | `std/parser`     | `implemented` | `std/parser/std_parser_chunk_attempt.fsl` | Unified with moonpsec parser combinators and scanner                |
+| `moonbitlang-core` | `string`            | `a11aff7557b4` | `runtime/str`    | `implemented` | -                                         | Builtin UTF-8 @str primitives (len/slice/split/trim/contains)       |
+| `moonbitlang-x`    | `unicode`           | `b690ab151440` | `std/unicode`    | `implemented` | `std/unicode/std_unicode_grapheme.fsl`    | Unified with moonucd for UCD tables and normalization               |
+| `moonbitstack`     | `moonglob`          | `8a5ce7895952` | `std/glob`       | `implemented` | `std/glob/std_glob_sandbox.fsl`           | Zero-IO path algebra, traversal guard, glob, and .gitignore matcher |
+| `moonbitstack`     | `mooni18n`          | `54be5c6e00dd` | `std/i18n`       | `implemented` | `std/i18n/std_i18n_bcp47_plural.fsl`      | Zero-IO BCP 47, CLDR plural rules, ICU/Fluent/PO catalogs           |
+| `moonbitstack`     | `moonpsec`          | `84ba935007bf` | `std/parser`     | `implemented` | `std/parser/std_parser_chunk_attempt.fsl` | Incremental parser combinators with structured line/col errors      |
+| `moonbitstack`     | `moonpug`           | `046b607f7857` | `std/template`   | `planned`     | -                                         | Safe escaped template engine (complements std/ui_web SSR)           |
+| `moonbitstack`     | `moonregex`         | `43e537a2d880` | `std/regex`      | `implemented` | `std/regex/std_regex_linear_nfa.fsl`      | Unified regular expressions with Effect RegExp                      |
+| `moonbitstack`     | `moonucd`           | `f7c050a4dc5d` | `std/unicode`    | `implemented` | `std/unicode/std_unicode_grapheme.fsl`    | UCD tables, width, normalization, and grapheme segmentation         |
+| `effect-ts`        | `effect/Differ`     | `53597b351b66` | `std/diff`       | `planned`     | -                                         | Structured patch/diff algebra                                       |
+| `effect-ts`        | `effect/Formatter`  | `53597b351b66` | `std/core`       | `implemented` | -                                         | Formatting helpers across stdlib                                    |
+| `effect-ts`        | `effect/Glob`       | `53597b351b66` | `std/glob`       | `implemented` | `std/glob/std_glob_sandbox.fsl`           | Unified with moonbitstack/moonglob                                  |
+| `effect-ts`        | `effect/IgnoreFile` | `53597b351b66` | `std/glob`       | `implemented` | `std/glob/std_glob_sandbox.fsl`           | Unified .gitignore matching with moonglob and std/cli discovery     |
+| `effect-ts`        | `effect/PathFilter` | `53597b351b66` | `std/glob`       | `implemented` | `std/glob/std_glob_sandbox.fsl`           | Unified glob/ignore filtering with moonglob                         |
+| `effect-ts`        | `effect/RegExp`     | `53597b351b66` | `std/regex`      | `implemented` | `std/regex/std_regex_linear_nfa.fsl`      | Unified regex engine with moonregex                                 |
+| `effect-ts`        | `effect/String`     | `53597b351b66` | `runtime/str`    | `implemented` | -                                         | Builtin UTF-8 @str operations                                       |
+| `effect-ts`        | `effect/TextDiff`   | `53597b351b66` | `std/diff`       | `planned`     | -                                         | Unified text diff with moonbitlang/core diff                        |

@@ -1,97 +1,184 @@
 ---
-title: "標準ライブラリ (std/) カタログ"
-description: "バンドル済み std/ パッケージ一覧（@option, @result, @json, @cache, @pool, @pubsub, @stream, @resilience, @sql, @ai, @caseyard, @expect, @cli, @platform 等）。"
+title: "標準ライブラリ (std/)"
+description: "std/array・bytes・term・fs_walk・http_tls・http_server・json (JsonDoc/NDJSON)・sql・cloudflare・sandbox・ui・oracle の実践リファレンス。"
 section: "標準ライブラリ"
 order: 6
 slug: "stdlib"
 ---
 
-# 標準ライブラリ (`std/`) カタログ
+# 標準ライブラリ (`std/`)
 
-Tsukuyomi の標準ライブラリ `std/` は純粋 `.tky`（必要な場合のみ選択リンクのブリッジ付き）で構成され、コンパイラの `compiler/pkg` によって自動検出されます。未使用の関数やパッケージは MIR の到達可能性 DCE により最終バイナリから自動除去されます。
+よく使う機能は `std/` に同梱されており、参照したパッケージ・関数だけが最終バイナリに含まれます。全公開シンボルの一覧と検索は [`std/` API & `*.fsl` リファレンス](./api/index.html) を開いてください。
 
 ## コア型とデータ表現 {#core-types}
 
-| パッケージ | エイリアス | 役割 |
-| --- | --- | --- |
-| `std/core` | `@core` | `clampInt` / `minInt` / `maxInt` などの基本純粋ユーティリティ |
-| `std/option` | `@option` | `Option a`（`Some` / `None`、未定義・欠損表現） |
-| `std/result` | `@result` | `Result a e`（`Ok` / `Err`） |
-| `std/nullable` | `@nullable` | `Nullable a`（JSON の `null` を `Option` と分離表現） |
-| `std/nullish` | `@nullish` | `Nullish a`（欠損と `null` の双方を統一表現） |
-| `std/duration` | `@duration` | ナノ秒・ミリ秒・秒・分の時間長計算 |
-| `std/datetime` | `@datetime` | ISO 8601 パース・フォーマット・エポック計算（`DateTimeError`） |
-| `std/uuid` | `@uuid` | `@random` Layer を利用する UUID v4 / v7 生成・パース |
-| `std/random` | `@random` | `Random` ケーパビリティ（再現可能な `SeededLayer` / `layerLive`） |
-| `std/log` | `@log` | 構造化ログ・ネストした `withSpan`・テスト用 `layerMemory` |
-| `std/config` | `@config` | 環境変数・設定値の型付き読み込み |
-| `std/simd` | `@simd` | ポータブル 128-bit SIMD 演算と数値カーネル |
-
-## JSON と Schema {#data-schema}
-
-| パッケージ | エイリアス | 主な公開 API |
-| --- | --- | --- |
-| `std/json` | `@json` | `JsonValue`（`JNull`/`JBool`/`JInt`/`JString`/`JArray`/`JObject`）、`parse`、`stringify`、`escapeString`、`getField`、`hasField` |
-| `std/schema` | `@schema` | `Schema a`、`decodeString`、`encodeString`、`int`/`bool`/`string`/`array`/`list`/`map`/`option`/`nullable`/`nullish`/`refine`/`transform`/`stringEnum`/`withTagField`/`nullishAsNull` |
-
-4 値フィールド表現や `deriving (Schema)` の詳細は [Schema と deriving (Schema)](schema-deriving.md) を参照してください。
-
-## 並行・ストリーム・耐障害性 {#concurrency}
-
-| パッケージ | エイリアス | 主な公開 API・役割 |
-| --- | --- | --- |
-| `std/cache` | `@cache` | 有界 TTL コアレッシングキャッシュ（同一キーの同時フェッチを合流） |
-| `std/pool` | `@pool` | `make maxSize create destroy`、`shutdown` を持つリソースプール |
-| `std/pubsub` | `@pubsub` | `make`、`publish` を備えたファンアウト型 Pub/Sub |
-| `std/stream` | `@stream` | `StreamStep a e`、`Stream a e r`、`empty`、`fail`、`fromArray` による遅延・合成可能ストリーム |
-| `std/resilience` | `@resilience` | `CircuitBreaker`、`CircuitBreakerConfig`、`CircuitState`、`CircuitOpenError`、`RateLimitError` |
+`std/option`・`std/result`・`std/nullable`・`std/nullish`・`std/datetime`・`std/duration`・`std/uuid`・`std/random`・`std/log`・`std/config`・`std/cli`・`std/simd` が基本型と設定処理を支えます。
 
 ```tky
-let pool = @pool.make 4 (\() -> openConn ()) (\c -> closeConn c)
-let _ = @pool.shutdown pool
+let port =
+  @config.int "PORT"
+    |> @config.withDefault 8080
+    |> @config.load
 ```
 
-## SQL と AI {#sql-ai}
+## データ並列配列とバイト走査（`std/array` / `std/bytes`） {#array-bytes}
 
-| パッケージ | エイリアス | 主な公開 API・役割 |
-| --- | --- | --- |
-| `std/sql` | `@sql` | `SqlError`、`SqlParam`、`SqlValue`、`SqlRow`、`ExecResult`、`emptyRow`、`rowFromMap`、`rowGet` |
-| `std/sql_sqlite` | `@sql_sqlite` | `crates/tky-sqlite-bridge` を選択リンクする SQLite 実装 Layer |
-| `std/ai` | `@ai` | `AiError`、`ChatRole`、`ChatMessage`（`systemMsg`/`userMsg`/`assistantMsg`/`toolMsg`）、`decodeStructuredJson` |
-| `std/ai_openai` | `@ai_openai` | OpenAI 互換 API プロバイダ Layer（`std/stream` 対応） |
+`@array` の並列変換と、`@bytes` の 16 バイト一括スキャン・行ストリーミングです。
 
-> [!TIP]
-> `std/sql_sqlite` などのネイティブブリッジ付きパッケージは、実際にインポート・参照したバイナリにのみ静的ライブラリがリンクされます。
+```tky
+let nums = @array.parallelFill 1024 (\i -> i * 2)
+let shifted = @array.parallelMapWithIndex (\i x -> x + i) nums
 
-## Caseyard E2E と Expect {#caseyard-expect}
+let buf = @mutableBuffer.fromString "alpha\nbeta\ngamma\n"
+let firstNl = @bytes.indexOfByteSimd buf 10 0
+let nlCount = @bytes.countByteSimd buf 10 0 (@mutableBuffer.len buf)
+let _ = shifted
+let _ = (firstNl, nlCount)
+```
 
-| パッケージ | エイリアス | 主な公開 API・役割 |
-| --- | --- | --- |
-| `std/caseyard` | `@caseyard` | `CaseyardError`、`Command`（`command`/`withWorkingDir`/`withEnv`）、`GuestEnv` ケーパビリティ、プロトコル補助 |
-| `std/caseyard_local` | `@caseyard_local` | ホストサンドボックスおよび純粋インメモリ `GuestEnv` Layer |
-| `std/caseyard_unkernel` | `@caseyard_unkernel` | `crates/tky-unkernel-bridge`（`unkernel-rs` + `nixos-kw-init-slim`）向け `GuestEnv` アダプタ |
-| `std/caseyard_guest_driver` | `@caseyard_guest_driver` | ゲスト VM 内で動作するドライバ（`guest_sys.c` 同梱） |
-| `std/expect` | `@expect` | `AssertionError`、`MatchOutcome`、`Matcher a`、`expect`、`assertThat`、`toEqual` |
+チャンク分割された入力は `@bytes.streamLinesFromChunks` で 1 行ずつのストリームに変換できます。
+
+## ターミナル出力とファイル探索（`std/term` / `std/fs_walk`） {#term-fs}
+
+`@term` は `NO_COLOR` や TTY 判定を考慮して色付けし、`@fs_walk` は `.gitignore` を尊重しながら並列にディレクトリを走査します。
+
+```tky
+let useColor =
+  @term.resolveColorPolicy (@term.ColorEnv {
+    choice = @term.ColorAuto,
+    isTty = true,
+    noColor = "",
+    term = "xterm-256color",
+    clicolorForce = ""
+  })
+let label = @term.paint useColor "32" "OK"
+
+let opts = @fs_walk.defaultWalkOptions ()
+let entries = @fs_walk.walkTree "." opts
+let _ = (label, @array.len entries)
+```
+
+## HTTP クライアントとサーバー（`std/http_tls` / `std/http_server`） {#http}
+
+`@http_tls` は TLS + HTTP/2 対応のクライアント、`@http_server` はミドルウェア合成と `Scope` 管理付きルーターです。
+
+```tky
+-- HTTP クライアント
+let req = @platform.HttpRequest {
+  method = "GET",
+  url = "https://example.com/health",
+  headers = @map.empty (),
+  body = ""
+}
+let resp =
+  @http_tls.sendDefault req
+    |> Effect.provide @http_tls.RustlsHttpClientLayer
+
+-- HTTP ルーター（テスト時は MemoryHttpServerLayer でインメモリ検証）
+let router =
+  @http_server.routerEmpty ()
+    |> (\r -> @http_server.routerGet r "/health" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
+let _ = (resp, router)
+```
+
+## JSON・`JsonDoc`・NDJSON（`std/json`） {#json}
+
+キー順と浮動小数点表現をそのまま保持したい場合は `JsonDoc` を使い、ログなどの改行区切り JSON は NDJSON API で扱います。
+
+```tky
+let parsed = @json.parseJsonDoc "{\"z\":1,\"a\":2.50}"
+let lines = @json.parseNdjsonDocs "{\"id\":1}\n{\"id\":2}\n"
+let _ = (parsed, lines)
+```
+
+ストリーム入力には `@json.streamNdjsonDocs` を組み合わせられます。
+
+## 型付き SQL と Cloudflare Workers（`std/sql` / `std/cloudflare`） {#sql-cloudflare}
+
+`@sql` は `Expr Bool` によるフィルタとスキーマ定義をまとめて扱い、`@cloudflare` はリクエストごとに `env` を分離注入する `CfEnv` / `CfSecret` / `CfD1` を提供します。
+
+```tky
+let users = @sql.table "users" [
+  @sql.colPrimaryKey (@sql.column "id" @sql.ColInt),
+  @sql.column "name" @sql.ColText
+]
+let schema = @sql.dbSchema [users] []
+
+let envSnap =
+  @cloudflare.cfEnvEmpty "req-1" 1
+    |> @cloudflare.cfEnvWithSecret "API_TOKEN" "secret-value"
+let _ = (schema, envSnap)
+```
+
+> [!IMPORTANT]
+> Cloudflare Workers では `env` やバインディングをグローバルキャッシュに閉じ込めず、リクエスト単位で注入・解放します。
+
+## 隔離実行サンドボックス（`std/sandbox` / `std/sandbox_local` / `std/sandbox_vm`） {#sandbox}
+
+同じテストコードを、純粋インメモリ（`MemorySandboxLayer`）・ローカル一時ディレクトリ（`LocalSandboxLayer`）・Linux VM（`SandboxVmLayer`）へ `Effect.provide` の差し替えだけで実行できます。
 
 ```tky
 let cmd =
-  @caseyard.command ["echo", "ok"]
-    |> @caseyard.withWorkingDir "/tmp"
-    |> @caseyard.withEnv ["LANG=C"]
-let _ = cmd
+  @sandbox.command ["echo", "ok"]
+    |> @sandbox.withWorkingDir "/tmp"
+    |> @sandbox.withEnv ["LANG=C"]
+let _ =
+  @sandbox.GuestEnv.run cmd
+    |> Effect.provide @sandbox_local.MemorySandboxLayer
 ```
 
-## CLI・Platform・UI パッケージ {#cli-platform}
+```sh
+tky run examples/sandbox_demo
+```
 
-| パッケージ | エイリアス | 役割 |
-| --- | --- | --- |
-| `std/cli`（設計準拠: `@cli`） | `@cli` | Admiral（`totto2727-org/admiral`）互換の宣言的オプション、`argv > env > config > default` の 4 段解決、フィールド単位対話 `Editor`、`renderSchema`、`.gitignore` 対応ファイル探索 |
-| `std/platform` | `@platform` | クロスプラットフォーム共通インターフェース（`HttpClient`、`HttpRequest`、`HttpResponse`、`HttpError`、パス操作） |
-| `std/platform_native` | `@platform_native` | ネイティブ実行向け Layer 実装およびファイルベース KV 補助 |
-| `std/platform_wasm` | `@platform_wasm` | Wasm 実行向け仮想プラットフォーム Layer 実装 |
-| `std/posix` | `@posix` | POSIX システム連携 |
-| `std/wasm` | `@wasm` | Wasm 環境固有ヘルパ |
-| `std/ui`〜`std/ui_web` | `@ui*` | クロスプラットフォーム UI 基盤（詳細は [UI フレームワーク (std/ui) & NSH](ui-and-nsh.md)） |
+## XSS 安全な Markdown（`std/ui`） {#ui-markdown}
 
-> [!NOTE]
-> `std/cli` の設計ベースとなる `totto2727-org/admiral` 参照コミットや各外部リポジトリの SHA は `docs/REFERENCES.md` に記録されています。
+`@ui.markdown` は `UiNode` ツリー、`@ui.markdownHtml` は危険なタグや URL スキームを無害化した HTML 文字列を返します。
+
+```tky
+let src = "## こんにちは\n\n[安全](https://example.com) [危険](javascript:alert(1))"
+let node = @ui.markdown src
+let html = @ui.markdownHtml src
+let _ = (node, html)
+```
+
+外部の `http://` / `https://` リンクには自動で `rel="noopener noreferrer"` が付きます。
+
+## 決定的並行スケジュール検証（`std/oracle`） {#oracle}
+
+仮想クロックとタスク切り替え探索で並行バグを再現し、`tky-oracle-sched:v1:` トークンで失敗スケジュールをそのまま再実行できます。
+
+```tky
+let token = @oracle.encodeScheduleToken 777 (@array.fromList [0, 1, 0])
+let decoded = @oracle.decodeScheduleToken token
+-- token == "tky-oracle-sched:v1:777:0,1,0"
+let _ = decoded
+```
+
+使い方は [形式検証 (`tky prove`)・テスト](formal-and-testing.md) で詳しく解説します。
+
+## CLI ユーティリティ構築の例 {#cli-utils}
+
+`std/` の部品を組み合わせるだけで、`tgrep`・`tfd`・`tdu`・`tjq`・`tawk` 相当の高速 CLI ツールを短いコードで実装できます。
+
+| 作りたいツール | 主に使うパッケージ |
+| --- | --- |
+| `tgrep`（高速文字列検索） | `std/fs_walk` + `std/bytes`（`indexOfByteSimd` / `forEachLineRange`） + `std/term` |
+| `tfd`（ファイル一覧検索） | `std/fs_walk`（`.gitignore` 対応 `walkTree`） + `std/glob` + `std/term` |
+| `tdu`（容量集計） | `std/fs_walk` + `std/term`（サイズ表記・バー表示） |
+| `tjq`（JSON 整形・抽出） | `std/json`（`JsonDoc` / NDJSON） + `std/num` + `std/term` |
+| `tawk`（区切り行集計） | `std/bytes`（`splitFieldsRanges` / `streamLinesFromChunks`） + `std/num` |
+
+```tky
+-- tgrep / tfd 風の最小スキャナ骨組み
+let opts = @fs_walk.defaultWalkOptions ()
+let files = @fs_walk.walkTree "." opts
+let _ =
+  @array.map (\entry ->
+    let _ = @term.paint true "36" entry.relPath
+    ()
+  ) files
+```
+
+> [!TIP]
+> SQLite などのネイティブ連携付きパッケージも、実際にインポートして参照したバイナリにのみリンクされます。

@@ -21,7 +21,7 @@ Seven native runtime and bridge crates exist under `crates/` on `HEAD`:
 - `crates/tky-wasmtime-bridge`: Wasmtime 51 Core/Component host runner (`tky-wasmtime-run` + `libtky_wasmtime_bridge.a`) for `tky.wasm` and check-plugin sandboxing.
 - `crates/tky-sqlite-bridge`: Selective `rusqlite` 0.41 C-ABI bridge (`libtky_sqlite_bridge.a`).
 - `crates/tky-ui-layout-bridge`: Selective Taffy 0.15.1 layout, RGBA raster, and PNG C-ABI bridge (`libtky_ui_layout_bridge.a`).
-- `crates/tky-unkernel-bridge`: Selective `unkernel-rs` 0.12.0 Caseyard C-ABI bridge (`libtky_unkernel_bridge.a`).
+- `crates/tky-unkernel-bridge`: Selective `unkernel-rs` 0.12.0 Sandbox VM C-ABI bridge (`libtky_unkernel_bridge.a`).
 - `crates/tky-ibex-bridge`: Optional `expo/ibex` staticlib (`libtky_ibex.a`) for Node-free `foreign ts` native sideloading.
 
 ## One-Line Cold Bootstrap

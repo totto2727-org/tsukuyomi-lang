@@ -38,8 +38,8 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 - Unified sources: `moonbitlang/core:option`, `effect/Option`
 - Effect signature: Pure (no errors, no capabilities)
 - Layer / Scope / Stream contract: Pure value ADT; interoperates with std/schema 4-value fields.
-- FSL spec: `specs/compiler_and_core/std_schema_nullability.fsl`
-- Tests: `specs/compiler_and_core/std_schema_nullability.testplan.json`
+- FSL spec: `std/schema/std_schema_nullability.fsl`
+- Tests: `std/schema/std_schema_nullability.testplan.json`
 
 #### Key APIs
 
@@ -58,8 +58,8 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 - Unified sources: `moonbitlang/core:result`, `moonbitlang/core:error`, `effect/Result`, `effect/Exit`
 - Effect signature: Pure ADT bridging typed ! [E] channels
 - Layer / Scope / Stream contract: Pure value ADT; no Scope or Layer needed.
-- FSL spec: `specs/compiler_and_core/std_schema_nullability.fsl`
-- Tests: `specs/compiler_and_core/std_schema_nullability.testplan.json`
+- FSL spec: `std/schema/std_schema_nullability.fsl`
+- Tests: `std/schema/std_schema_nullability.testplan.json`
 
 #### Key APIs
 
@@ -78,8 +78,8 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 - Unified sources: `effect/Schema NullOr`
 - Effect signature: Pure
 - Layer / Scope / Stream contract: Used with std/schema deriving for explicit SQL/JSON null.
-- FSL spec: `specs/compiler_and_core/std_schema_nullability.fsl`
-- Tests: `specs/compiler_and_core/std_schema_nullability.testplan.json`
+- FSL spec: `std/schema/std_schema_nullability.fsl`
+- Tests: `std/schema/std_schema_nullability.testplan.json`
 
 #### Key APIs
 
@@ -97,8 +97,8 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 - Unified sources: `effect/UndefinedOr`
 - Effect signature: Pure
 - Layer / Scope / Stream contract: Used with std/schema deriving for JS/TS undefined/nullish fields.
-- FSL spec: `specs/compiler_and_core/std_schema_nullability.fsl`
-- Tests: `specs/compiler_and_core/std_schema_nullability.testplan.json`
+- FSL spec: `std/schema/std_schema_nullability.fsl`
+- Tests: `std/schema/std_schema_nullability.testplan.json`
 
 #### Key APIs
 
@@ -135,8 +135,8 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 - Unified sources: `moonbitlang/core:bigint`, `moonbitlang/x:decimal`, `moonbitlang/x:rational`, `moonbitstack/moonnum`, `effect/BigDecimal`, `effect/Rational`
 - Effect signature: Pure (division-by-zero / parse errors as ! [NumError])
 - Layer / Scope / Stream contract: No Layer or Scope required.
-- FSL spec: `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl`
-- Tests: `std/num/num_test.tky`, `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.testplan.json`
+- FSL spec: `std/num/std_num_decimal_rational.fsl`
+- Tests: `std/num/num_test.tky`, `std/num/std_num_decimal_rational.testplan.json`
 
 #### Key APIs
 
@@ -169,72 +169,72 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package           | SHA            | Tsukuyomi Target | Status        | FSL Spec                                                           | Effect / Design Notes                                                         |
-| ------------------ | ------------------------ | -------------- | ---------------- | ------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| `moonbitlang-core` | `abort`                  | `a11aff7557b4` | `runtime/core`   | `implemented` | `specs/runtime_fiber_lifecycle.fsl`                                | Defect / unrecoverable abort semantics in tky-runtime                         |
-| `moonbitlang-core` | `bigint`                 | `a11aff7557b4` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Arbitrary-precision Int/Decimal/Rational unified package                      |
-| `moonbitlang-core` | `bool`                   | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Core Bool type and pure combinators                                           |
-| `moonbitlang-core` | `builtin`                | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Core language primitives and @core combinators                                |
-| `moonbitlang-core` | `byte`                   | `a11aff7557b4` | `std/bytes`      | `implemented` | `specs/std_cli_foundation/std_bytes_simd_search.fsl`               | SIMD-accelerated byte primitives and inline mutableBuffer.indexOfByte helpers |
-| `moonbitlang-core` | `cmp`                    | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Ordering/comparison combinators in std/core                                   |
-| `moonbitlang-core` | `double`                 | `a11aff7557b4` | `std/math`       | `implemented` | -                                                                  | IEEE-754 f64 arithmetic and formatting helpers                                |
-| `moonbitlang-core` | `error`                  | `a11aff7557b4` | `std/result`     | `implemented` | -                                                                  | Typed error channel (! [E]) and Result conversions                            |
-| `moonbitlang-core` | `float`                  | `a11aff7557b4` | `std/math`       | `implemented` | -                                                                  | IEEE-754 f32/f64 math utilities                                               |
-| `moonbitlang-core` | `int`                    | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | 64-bit Int builtin with @int.toString and std/core helpers                    |
-| `moonbitlang-core` | `int16`                  | `a11aff7557b4` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Sized integer helpers under std/num                                           |
-| `moonbitlang-core` | `int64`                  | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Tsukuyomi Int is 64-bit signed integer                                        |
-| `moonbitlang-core` | `lazy`                   | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Deferred thunk evaluation patterns in pure .tky                               |
-| `moonbitlang-core` | `math`                   | `a11aff7557b4` | `std/math`       | `implemented` | -                                                                  | Portable math library matching IEEE-754 across native/wasm                    |
-| `moonbitlang-core` | `math/complex`           | `a11aff7557b4` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Complex numeric type under unified std/num                                    |
-| `moonbitlang-core` | `math/correctly_rounded` | `a11aff7557b4` | `std/math`       | `implemented` | -                                                                  | Correctly rounded transcendental math helpers                                 |
-| `moonbitlang-core` | `option`                 | `a11aff7557b4` | `std/option`     | `implemented` | `specs/compiler_and_core/std_schema_nullability.fsl`               | Pure Option ADT with map/flatMap/getOrElse                                    |
-| `moonbitlang-core` | `prelude`                | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Core combinators and builtin aliases                                          |
-| `moonbitlang-core` | `range`                  | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | Range helpers expressed via Int loops/slices                                  |
-| `moonbitlang-core` | `result`                 | `a11aff7557b4` | `std/result`     | `implemented` | `specs/compiler_and_core/std_schema_nullability.fsl`               | Pure Result ADT bridging typed ! [E] channels                                 |
-| `moonbitlang-core` | `simd`                   | `a11aff7557b4` | `std/simd`       | `implemented` | -                                                                  | Portable 128-bit SIMD intrinsics and scalar fallback                          |
-| `moonbitlang-core` | `strconv`                | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | String/Int conversions via @str.parseInt and @int.toString                    |
-| `moonbitlang-core` | `tuple`                  | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | First-class tuple syntax and core helpers                                     |
-| `moonbitlang-core` | `uint`                   | `a11aff7557b4` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Unsigned integer helpers under std/num                                        |
-| `moonbitlang-core` | `uint16`                 | `a11aff7557b4` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Unsigned 16-bit helpers under std/num                                         |
-| `moonbitlang-core` | `uint64`                 | `a11aff7557b4` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Unsigned 64-bit arithmetic helpers under std/num                              |
-| `moonbitlang-core` | `unit`                   | `a11aff7557b4` | `std/core`       | `implemented` | -                                                                  | First-class Unit type ()                                                      |
-| `moonbitlang-core` | `v128`                   | `a11aff7557b4` | `std/simd`       | `implemented` | -                                                                  | Unified 128-bit vector representation in std/simd                             |
-| `moonbitlang-x`    | `decimal`                | `b690ab151440` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Arbitrary-precision Decimal unified with Effect BigDecimal                    |
-| `moonbitlang-x`    | `num`                    | `b690ab151440` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Arbitrary-precision numeric tower                                             |
-| `moonbitlang-x`    | `rational`               | `b690ab151440` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Exact Rational unified with Effect Rational and moonnum                       |
-| `moonbitstack`     | `moonmath`               | `decb6ef61c81` | `std/math`       | `implemented` | -                                                                  | Vectors, matrices, quaternions, and geometry helpers                          |
-| `moonbitstack`     | `moonnum`                | `740a9d7b0882` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Arbitrary-precision Int/Float/Complex/Rational unified package                |
-| `moonbitstack`     | `moonopt`                | `31eccc0a8903` | `std/math`       | `implemented` | -                                                                  | Optimization algorithms roadmap under std/math (or separate pkg)              |
-| `moonbitstack`     | `moonstat`               | `29a1355a64c0` | `std/stats`      | `planned`     | -                                                                  | Statistical distributions, tests, and time-series analysis                    |
-| `moonbitstack`     | `moonvec`                | `3c7ce95b5531` | `std/simd`       | `implemented` | -                                                                  | 128-bit SIMD implemented; n-dim broadcasting planned extension                |
-| `effect-ts`        | `effect/BigDecimal`      | `53597b351b66` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Arbitrary-precision decimal unified with x/decimal                            |
-| `effect-ts`        | `effect/BigInt`          | `53597b351b66` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Arbitrary-precision integer unified with moonnum                              |
-| `effect-ts`        | `effect/Boolean`         | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Core Bool primitive                                                           |
-| `effect-ts`        | `effect/Brand`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Refinement/newtype semantics via opaque pub types and contracts               |
-| `effect-ts`        | `effect/ByteSize`        | `53597b351b66` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Typed byte size units                                                         |
-| `effect-ts`        | `effect/Combiner`        | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Pure algebraic folding combinators                                            |
-| `effect-ts`        | `effect/Data`            | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Value-equality records and ADTs built into .tky                               |
-| `effect-ts`        | `effect/Equal`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Structural equality builtin for records/ADTs/collections                      |
-| `effect-ts`        | `effect/Equivalence`     | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Equivalence combinators                                                       |
-| `effect-ts`        | `effect/Filter`          | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Filter predicates and @array.filter                                           |
-| `effect-ts`        | `effect/Function`        | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | identity/const/compose and /> pipe operator                                   |
-| `effect-ts`        | `effect/HKT`             | `53597b351b66` | `std/core`       | `planned`     | -                                                                  | Type-level abstraction study (Tsukuyomi prefers concrete capabilities)        |
-| `effect-ts`        | `effect/Match`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Exhaustive language-level match expressions                                   |
-| `effect-ts`        | `effect/Newtype`         | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Zero-cost single-constructor ADT / opaque pub type                            |
-| `effect-ts`        | `effect/Number`          | `53597b351b66` | `std/math`       | `implemented` | -                                                                  | Numeric helpers and IEEE-754 utilities                                        |
-| `effect-ts`        | `effect/Optic`           | `53597b351b66` | `std/core`       | `planned`     | -                                                                  | Composable lens/prism helpers roadmap                                         |
-| `effect-ts`        | `effect/Option`          | `53597b351b66` | `std/option`     | `implemented` | `specs/compiler_and_core/std_schema_nullability.fsl`               | Pure Option ADT                                                               |
-| `effect-ts`        | `effect/Order`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Total ordering combinators                                                    |
-| `effect-ts`        | `effect/Ordering`        | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | LT/EQ/GT ordering values                                                      |
-| `effect-ts`        | `effect/Pipeable`        | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Native /> pipe operator                                                       |
-| `effect-ts`        | `effect/Predicate`       | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Boolean predicate composition helpers                                         |
-| `effect-ts`        | `effect/Rational`        | `53597b351b66` | `std/num`        | `implemented` | `specs/std_p2b_num_graph_parser_i18n/std_num_decimal_rational.fsl` | Exact Rational unified with x/rational and moonnum                            |
-| `effect-ts`        | `effect/Reducer`         | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Fold/reduce combinators                                                       |
-| `effect-ts`        | `effect/Result`          | `53597b351b66` | `std/result`     | `implemented` | `specs/compiler_and_core/std_schema_nullability.fsl`               | Pure Result ADT (replaces legacy Either)                                      |
-| `effect-ts`        | `effect/Struct`          | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Named record types built into .tky                                            |
-| `effect-ts`        | `effect/Symbol`          | `53597b351b66` | `std/core`       | `planned`     | -                                                                  | Interned symbol helper roadmap                                                |
-| `effect-ts`        | `effect/Tuple`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | First-class tuples                                                            |
-| `effect-ts`        | `effect/Types`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | Static polymorphic type system in compiler/types                              |
-| `effect-ts`        | `effect/UndefinedOr`     | `53597b351b66` | `std/nullish`    | `implemented` | `specs/compiler_and_core/std_schema_nullability.fsl`               | Pure Nullish ADT representing absent/undefined values                         |
-| `effect-ts`        | `effect/Unify`           | `53597b351b66` | `compiler/types` | `implemented` | -                                                                  | HM + Evidence unification built into compiler/types                           |
-| `effect-ts`        | `effect/Utils`           | `53597b351b66` | `std/core`       | `implemented` | -                                                                  | General pure utilities in std/core                                            |
+| Ecosystem          | Source Package           | SHA            | Tsukuyomi Target | Status        | FSL Spec                                | Effect / Design Notes                                                         |
+| ------------------ | ------------------------ | -------------- | ---------------- | ------------- | --------------------------------------- | ----------------------------------------------------------------------------- |
+| `moonbitlang-core` | `abort`                  | `a11aff7557b4` | `runtime/core`   | `implemented` | `specs/runtime_fiber_lifecycle.fsl`     | Defect / unrecoverable abort semantics in tky-runtime                         |
+| `moonbitlang-core` | `bigint`                 | `a11aff7557b4` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Arbitrary-precision Int/Decimal/Rational unified package                      |
+| `moonbitlang-core` | `bool`                   | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Core Bool type and pure combinators                                           |
+| `moonbitlang-core` | `builtin`                | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Core language primitives and @core combinators                                |
+| `moonbitlang-core` | `byte`                   | `a11aff7557b4` | `std/bytes`      | `implemented` | `std/bytes/std_bytes_simd_search.fsl`   | SIMD-accelerated byte primitives and inline mutableBuffer.indexOfByte helpers |
+| `moonbitlang-core` | `cmp`                    | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Ordering/comparison combinators in std/core                                   |
+| `moonbitlang-core` | `double`                 | `a11aff7557b4` | `std/math`       | `implemented` | -                                       | IEEE-754 f64 arithmetic and formatting helpers                                |
+| `moonbitlang-core` | `error`                  | `a11aff7557b4` | `std/result`     | `implemented` | -                                       | Typed error channel (! [E]) and Result conversions                            |
+| `moonbitlang-core` | `float`                  | `a11aff7557b4` | `std/math`       | `implemented` | -                                       | IEEE-754 f32/f64 math utilities                                               |
+| `moonbitlang-core` | `int`                    | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | 64-bit Int builtin with @int.toString and std/core helpers                    |
+| `moonbitlang-core` | `int16`                  | `a11aff7557b4` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Sized integer helpers under std/num                                           |
+| `moonbitlang-core` | `int64`                  | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Tsukuyomi Int is 64-bit signed integer                                        |
+| `moonbitlang-core` | `lazy`                   | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Deferred thunk evaluation patterns in pure .tky                               |
+| `moonbitlang-core` | `math`                   | `a11aff7557b4` | `std/math`       | `implemented` | -                                       | Portable math library matching IEEE-754 across native/wasm                    |
+| `moonbitlang-core` | `math/complex`           | `a11aff7557b4` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Complex numeric type under unified std/num                                    |
+| `moonbitlang-core` | `math/correctly_rounded` | `a11aff7557b4` | `std/math`       | `implemented` | -                                       | Correctly rounded transcendental math helpers                                 |
+| `moonbitlang-core` | `option`                 | `a11aff7557b4` | `std/option`     | `implemented` | `std/schema/std_schema_nullability.fsl` | Pure Option ADT with map/flatMap/getOrElse                                    |
+| `moonbitlang-core` | `prelude`                | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Core combinators and builtin aliases                                          |
+| `moonbitlang-core` | `range`                  | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | Range helpers expressed via Int loops/slices                                  |
+| `moonbitlang-core` | `result`                 | `a11aff7557b4` | `std/result`     | `implemented` | `std/schema/std_schema_nullability.fsl` | Pure Result ADT bridging typed ! [E] channels                                 |
+| `moonbitlang-core` | `simd`                   | `a11aff7557b4` | `std/simd`       | `implemented` | -                                       | Portable 128-bit SIMD intrinsics and scalar fallback                          |
+| `moonbitlang-core` | `strconv`                | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | String/Int conversions via @str.parseInt and @int.toString                    |
+| `moonbitlang-core` | `tuple`                  | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | First-class tuple syntax and core helpers                                     |
+| `moonbitlang-core` | `uint`                   | `a11aff7557b4` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Unsigned integer helpers under std/num                                        |
+| `moonbitlang-core` | `uint16`                 | `a11aff7557b4` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Unsigned 16-bit helpers under std/num                                         |
+| `moonbitlang-core` | `uint64`                 | `a11aff7557b4` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Unsigned 64-bit arithmetic helpers under std/num                              |
+| `moonbitlang-core` | `unit`                   | `a11aff7557b4` | `std/core`       | `implemented` | -                                       | First-class Unit type ()                                                      |
+| `moonbitlang-core` | `v128`                   | `a11aff7557b4` | `std/simd`       | `implemented` | -                                       | Unified 128-bit vector representation in std/simd                             |
+| `moonbitlang-x`    | `decimal`                | `b690ab151440` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Arbitrary-precision Decimal unified with Effect BigDecimal                    |
+| `moonbitlang-x`    | `num`                    | `b690ab151440` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Arbitrary-precision numeric tower                                             |
+| `moonbitlang-x`    | `rational`               | `b690ab151440` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Exact Rational unified with Effect Rational and moonnum                       |
+| `moonbitstack`     | `moonmath`               | `decb6ef61c81` | `std/math`       | `implemented` | -                                       | Vectors, matrices, quaternions, and geometry helpers                          |
+| `moonbitstack`     | `moonnum`                | `740a9d7b0882` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Arbitrary-precision Int/Float/Complex/Rational unified package                |
+| `moonbitstack`     | `moonopt`                | `31eccc0a8903` | `std/math`       | `implemented` | -                                       | Optimization algorithms roadmap under std/math (or separate pkg)              |
+| `moonbitstack`     | `moonstat`               | `29a1355a64c0` | `std/stats`      | `planned`     | -                                       | Statistical distributions, tests, and time-series analysis                    |
+| `moonbitstack`     | `moonvec`                | `3c7ce95b5531` | `std/simd`       | `implemented` | -                                       | 128-bit SIMD implemented; n-dim broadcasting planned extension                |
+| `effect-ts`        | `effect/BigDecimal`      | `53597b351b66` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Arbitrary-precision decimal unified with x/decimal                            |
+| `effect-ts`        | `effect/BigInt`          | `53597b351b66` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Arbitrary-precision integer unified with moonnum                              |
+| `effect-ts`        | `effect/Boolean`         | `53597b351b66` | `std/core`       | `implemented` | -                                       | Core Bool primitive                                                           |
+| `effect-ts`        | `effect/Brand`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | Refinement/newtype semantics via opaque pub types and contracts               |
+| `effect-ts`        | `effect/ByteSize`        | `53597b351b66` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Typed byte size units                                                         |
+| `effect-ts`        | `effect/Combiner`        | `53597b351b66` | `std/core`       | `implemented` | -                                       | Pure algebraic folding combinators                                            |
+| `effect-ts`        | `effect/Data`            | `53597b351b66` | `std/core`       | `implemented` | -                                       | Value-equality records and ADTs built into .tky                               |
+| `effect-ts`        | `effect/Equal`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | Structural equality builtin for records/ADTs/collections                      |
+| `effect-ts`        | `effect/Equivalence`     | `53597b351b66` | `std/core`       | `implemented` | -                                       | Equivalence combinators                                                       |
+| `effect-ts`        | `effect/Filter`          | `53597b351b66` | `std/core`       | `implemented` | -                                       | Filter predicates and @array.filter                                           |
+| `effect-ts`        | `effect/Function`        | `53597b351b66` | `std/core`       | `implemented` | -                                       | identity/const/compose and /> pipe operator                                   |
+| `effect-ts`        | `effect/HKT`             | `53597b351b66` | `std/core`       | `planned`     | -                                       | Type-level abstraction study (Tsukuyomi prefers concrete capabilities)        |
+| `effect-ts`        | `effect/Match`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | Exhaustive language-level match expressions                                   |
+| `effect-ts`        | `effect/Newtype`         | `53597b351b66` | `std/core`       | `implemented` | -                                       | Zero-cost single-constructor ADT / opaque pub type                            |
+| `effect-ts`        | `effect/Number`          | `53597b351b66` | `std/math`       | `implemented` | -                                       | Numeric helpers and IEEE-754 utilities                                        |
+| `effect-ts`        | `effect/Optic`           | `53597b351b66` | `std/core`       | `planned`     | -                                       | Composable lens/prism helpers roadmap                                         |
+| `effect-ts`        | `effect/Option`          | `53597b351b66` | `std/option`     | `implemented` | `std/schema/std_schema_nullability.fsl` | Pure Option ADT                                                               |
+| `effect-ts`        | `effect/Order`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | Total ordering combinators                                                    |
+| `effect-ts`        | `effect/Ordering`        | `53597b351b66` | `std/core`       | `implemented` | -                                       | LT/EQ/GT ordering values                                                      |
+| `effect-ts`        | `effect/Pipeable`        | `53597b351b66` | `std/core`       | `implemented` | -                                       | Native /> pipe operator                                                       |
+| `effect-ts`        | `effect/Predicate`       | `53597b351b66` | `std/core`       | `implemented` | -                                       | Boolean predicate composition helpers                                         |
+| `effect-ts`        | `effect/Rational`        | `53597b351b66` | `std/num`        | `implemented` | `std/num/std_num_decimal_rational.fsl`  | Exact Rational unified with x/rational and moonnum                            |
+| `effect-ts`        | `effect/Reducer`         | `53597b351b66` | `std/core`       | `implemented` | -                                       | Fold/reduce combinators                                                       |
+| `effect-ts`        | `effect/Result`          | `53597b351b66` | `std/result`     | `implemented` | `std/schema/std_schema_nullability.fsl` | Pure Result ADT (replaces legacy Either)                                      |
+| `effect-ts`        | `effect/Struct`          | `53597b351b66` | `std/core`       | `implemented` | -                                       | Named record types built into .tky                                            |
+| `effect-ts`        | `effect/Symbol`          | `53597b351b66` | `std/core`       | `planned`     | -                                       | Interned symbol helper roadmap                                                |
+| `effect-ts`        | `effect/Tuple`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | First-class tuples                                                            |
+| `effect-ts`        | `effect/Types`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | Static polymorphic type system in compiler/types                              |
+| `effect-ts`        | `effect/UndefinedOr`     | `53597b351b66` | `std/nullish`    | `implemented` | `std/schema/std_schema_nullability.fsl` | Pure Nullish ADT representing absent/undefined values                         |
+| `effect-ts`        | `effect/Unify`           | `53597b351b66` | `compiler/types` | `implemented` | -                                       | HM + Evidence unification built into compiler/types                           |
+| `effect-ts`        | `effect/Utils`           | `53597b351b66` | `std/core`       | `implemented` | -                                       | General pure utilities in std/core                                            |

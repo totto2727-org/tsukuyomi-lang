@@ -1,6 +1,6 @@
 ---
 title: "WebAssembly ターゲット"
-description: "明示的な 3 ターゲット (wasm-core / wasm-jspi / wasm-cm)、--emit-js / --emit-wit、tky.pkg の link 設定、tky.wasm 配布。"
+description: "3 つの明示ターゲット (wasm-core [--asyncify] / wasm-jspi / wasm-cm)、--emit-js、--emit-wit、--release、Cloudflare Workers (tky cf)。"
 section: "ターゲット & 実行環境"
 order: 8
 slug: "wasm-targets"
@@ -8,48 +8,47 @@ slug: "wasm-targets"
 
 # WebAssembly ターゲット
 
-Tsukuyomi の WebAssembly バックエンド（`compiler/codegen_wasm`、`compiler/wasm_cm`、`compiler/wasm_release`）は LLVM に依存しない純粋 `.tky` の直接バイナリエンコーダです。曖昧さを避けるため、素の `--target wasm` エイリアスは廃止し、用途に応じた **3 つの明示ターゲット** を提供します。
+Tsukuyomi は用途に応じた **3 つの明示的な Wasm ターゲット** を提供し、`.wasm` と合わせて JS ラッパーや WIT 定義を直接出力できます。
 
 ## 3 つの明示ターゲット {#targets}
 
 | ターゲット | 特徴 | 非同期 / Fiber | 主な実行環境 |
 | --- | --- | --- | --- |
-| `wasm-core` | Core Wasm 1.0/MVP 同期モジュール | 同期専用（`sync_guard` で非同期演算を拒否。一時的な `--asyncify` のみ例外） | 最小 Wasm ランタイム・JSPI 非対応環境 |
-| `wasm-jspi` | Core Wasm + V8 JSPI（`WebAssembly.promising` / `Suspending`） | 完全対応（`sleepMs`、`@fiber.zip`/`all`/`race`、パーク同期プリミティブ） | Node / Chrome / Cloudflare Workers 等の JSPI 環境 |
-| `wasm-cm` | WebAssembly Component Model バイナリ（Canonical ABI） | コンポーネント境界 WIT 定義に準拠 | `wasmtime`（`45.0.2`）・マルチ言語ホスト |
-
-> [!WARNING]
-> `--asyncify`（Binaryen Asyncify 変換）は `--target wasm-core` 専用の一時的な互換オプションです。WasmFX 標準化後に削除される予定のため、新規開発では `wasm-jspi` を推奨します。
-
-## `--emit-js` と `--emit-wit` のマトリクス {#emit-flags}
-
-| フラグ | 許可ターゲット | 出力内容 |
-| --- | --- | --- |
-| `--emit-js` | `wasm-core`, `wasm-jspi`, `web`（`wasm-cm` では拒否） | `effect@4.1.5` 対応 `.mjs` / `.d.ts` ラッパー（`SlabView` 同梱） |
-| `--emit-wit` | `wasm-cm` のみ（`wasm-core`/`wasm-jspi`/`web` では拒否） | WIT インターフェース記述（`wasm-tools 1.249.0` 検証対応） |
-| `--asyncify` | `wasm-core` のみ | 非 JSPI 環境向け Asyncify 変換 |
-
-`build` で `--emit-js` も `--emit-wit` も指定しない場合は `.wasm` のみが出力されます。一方で次のコマンドでは利便性のため `--emit-js` が自動有効化されます。
-
-- `tky run --target wasm-core`
-- `tky run --target wasm-jspi`
-- `tky package --target web`
-- `tky dev --target web`
+| `wasm-core` | 同期 Core Wasm モジュール | 同期のみ（非 JSPI 環境向けに一時 `--asyncify` 可） | 最小 Wasm ランタイム |
+| `wasm-jspi` | JSPI 対応非同期 Wasm | 完全対応（`sleepMs`、`@fiber`、待機プリミティブ） | ブラウザ / Node / Cloudflare Workers |
+| `wasm-cm` | WebAssembly Component Model | コンポーネント WIT 境界に準拠 | コンポーネントホスト・多言語連携 |
 
 ```sh
-# 同期 Core Wasm ビルド
-./_build/bin/tky build --target wasm-core --emit-js examples/wasm_cm_demo/core_sync_app
+# 同期 Core Wasm
+tky build --target wasm-core --emit-js examples/wasm_cm_demo/core_sync_app
 
-# JSPI + effect@4.1.5 ラッパービルド & 実行
-./_build/bin/tky run --target wasm-jspi examples/wasm_jspi_demo
+# 非同期 JSPI Wasm（ビルドしてそのまま実行）
+tky run --target wasm-jspi examples/wasm_jspi_demo
 
 # Component Model + WIT 出力
-./_build/bin/tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/minimal_pure_app
+tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/minimal_pure_app
 ```
 
-## `tky.pkg` の `link` ブロック {#pkg-link}
+> [!WARNING]
+> `--asyncify` は `wasm-core` 専用の一時的な互換オプションです。新規アプリでは `wasm-jspi` を選んでください。
 
-`is_main true` のパッケージでは、`tky.pkg` の `link { <target> { ... } }` ブロックにターゲット別の既定成果物オプションを記述できます（`compiler/pkg/link_config.tky`）。これらの設定はビルドキャッシュキーにも自動的に織り込まれます。
+## `--emit-js`・`--emit-wit`・`--release` {#emit-flags}
+
+| フラグ | 許可ターゲット | 内容 |
+| --- | --- | --- |
+| `--emit-js` | `wasm-core`, `wasm-jspi`, `web` | `.mjs` と型定義 `.d.ts` を出力（`SlabView` 同梱） |
+| `--emit-wit` | `wasm-cm` のみ | WIT インターフェースファイルを出力 |
+| `--asyncify` | `wasm-core` のみ | 非 JSPI 環境向け互換変換 |
+| `--release` | 全 Wasm ターゲット | バイナリサイズと実行速度を最適化 |
+
+```sh
+tky build --target wasm-jspi --emit-js --release .
+tky build --target wasm-cm --emit-wit --release .
+```
+
+## `tky.pkg` の `link` 設定 {#pkg-link}
+
+ターゲット別の既定フラグは `tky.pkg` の `link { ... }` に固定できます。CLI で指定したフラグはこれらを上書きします。
 
 ```tky
 is_main true
@@ -76,25 +75,50 @@ link {
 }
 ```
 
-CLI で明示したフラグは `link` ブロックの既定値を上書きします。
+## Cloudflare Workers と `tky cf` {#cloudflare}
 
-## RC 安全末尾呼び出し最適化と `wasm-opt -O3` {#tail-and-opt}
+`std/cloudflare` と `tky cf` で、`wasm-jspi` または `wasm-core` を使った Workers アプリの開発・静的リソース確認・デプロイ計画を実行できます。
 
-`compiler/codegen_wasm` と `compiler/wasm_release` は、Perceus RC の安全性を損なわない範囲で Wasm 末尾呼び出し命令を出力し、Binaryen 129（`wasm-opt -O3`）と組み合わせて最適化します。
-
-- 直接・相互末尾再帰: `return_call`（`0x12`）
-- ガード付き間接クロージャ末尾呼び出し: `return_call_indirect`（`0x13`）
-- 呼び出し元に未解放の RC アロケーション、`@scope.acquireRelease`、`catch` ハンドラが残る場合: 安全のため通常 `call`（`0x10`）を維持
-
-## セルフホスト Wasm コンパイラ `tky.wasm` {#compiler-wasm}
-
-セルフホストされたコンパイラ自身の WebAssembly バイナリ名は **`tky.wasm`** に標準化されています。
-
-```text
-ローカルビルド出力:     _build/wasm/tky.wasm
-Nix パッケージ出力:     $out/share/tsukuyomi/wasm/tky.wasm
-バージョン付き配信 URL: /v/<version>/tky.wasm
+```tky
+let envSnap =
+  @cloudflare.cfEnvEmpty "req-1" 1
+    |> @cloudflare.cfEnvWithSecret "API_TOKEN" "secret-value"
+let entry = @cloudflare.WorkerEntryConfig {
+  workerName = "edge-api",
+  wasmModulePath = "./edge_api.wasm",
+  wasmMode = @cloudflare.CfWasmJspi,
+  compatibilityDate = "2026-12-01",
+  enableFetch = true,
+  enableScheduled = false,
+  enableQueue = false,
+  durableObjectClasses = @array.empty (),
+  requiredSecrets = @array.fromList ["API_TOKEN"],
+  bindings = @array.empty ()
+}
+let _ = (envSnap, entry)
 ```
 
-> [!NOTE]
-> `effect@4.1.5`（`e3aca1f1484e623cee09b7f3fa18d6ff5d66c0e8`）、`WebAssembly/binaryen` 129、`bytecodealliance/wasm-tools` `v1.249.0`、`bytecodealliance/wasmtime` `v45.0.2` のピン留め SHA は `docs/REFERENCES.md` を参照してください。
+```sh
+# 静的バインディング・リソースグラフの確認
+tky cf resources .
+
+# ローカル workerd 開発プランの生成
+tky cf dev --wasm-mode wasm-jspi --worker edge-api .
+
+# プレビュー / 本番デプロイ計画 / ロールバック計画
+tky cf preview --worker edge-api --migrations-dir migrations .
+tky cf deploy --worker edge-api --db-name app-db --migrations-dir migrations .
+tky cf rollback --worker edge-api --previous-version v1 .
+```
+
+| `tky cf` サブコマンド | 用途 |
+| --- | --- |
+| `dev` | ローカル `workerd` 開発プランと SQLite マイグレーション計画 |
+| `deploy` / `preview` | Worker と D1 マイグレーションの配備計画 |
+| `rollback` | 前バージョンへの切り戻し計画 |
+| `tail` | ログストリーム計画 |
+| `resources` | 静的リソースグラフの抽出・検証 |
+| `workerd` | マルチ Worker 用 `workerd.capnp` の生成 |
+
+> [!TIP]
+> すべての Workers ハンドラでは `env` をグローバル変数に保持せず、リクエストごとに分離注入して完了時に解放します。

@@ -24,7 +24,7 @@ Memory management uses Perceus reference counting with `rc == 1` in-place copy-o
 
 Fiber-boundary safety uses the negative marker attribute `@fiber_local` implemented in `compiler/types/fiber_safety.tky`. Builtin mutable containers and user-defined `@fiber_local` types propagate recursively through records, ADTs, closed anonymous records, tuples, containers, type arguments, and closures, with cycle detection via visited `DefId` tracking. Crossing any concurrent Fiber boundary (`@fiber.fork`, `forkDaemon`, `@fiber.zip`, `@fiber.race`, `@fiber.all`, parallel `@stream.mapPar`, and `@array.parallel*`) emits non-waivable type-level error `TKY-TYPE-007`. Inline suppression pragmas cannot waive it (`TKY-CHECK-006`). The checker contains zero hardcoded standard-library type names; opaque `std/` synchronization primitives that structurally wrap `Semaphore` remain shareable across Fibers automatically.
 
-Safe multi-core data parallelism is exposed in `std/array` via `parallelFill`, `parallelMap`, and `parallelMapWithIndex`, along with `*Chunked` variants (default grain threshold `256`). Closure captures and return types pass `@fiber_local` checks, and dispatch semantics are formally verified by `specs/std_array_parallel/array_parallel_dispatch.fsl`.
+Safe multi-core data parallelism is exposed in `std/array` via `parallelFill`, `parallelMap`, and `parallelMapWithIndex`, along with `*Chunked` variants (default grain threshold `256`). Closure captures and return types pass `@fiber_local` checks, and dispatch semantics are formally verified by `std/array/array_parallel_dispatch.fsl`.
 
 <!-- prettier-ignore-start -->
 

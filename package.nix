@@ -311,6 +311,7 @@ stdenv.mkDerivation {
     install -m 0755 ${tkyWasmtimeBridge}/bin/tky-wasmtime-run "$out/bin/tky-wasmtime-run"
 
     makeWrapper "$out/libexec/tsukuyomi/tky" "$out/bin/tky" \
+      --prefix PATH : "${binaryen}/bin" \
       --set-default TKY_STD_DIR "$share/std" \
       --set-default TKY_RT_INCLUDE_DIR "$share/crates/tky-runtime/csrc" \
       --set-default TKY_RT_LIB_PATH "$share/crates/tky-runtime/lib/libtky_rt.a" \

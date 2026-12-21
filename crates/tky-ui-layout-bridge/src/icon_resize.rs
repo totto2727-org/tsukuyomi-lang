@@ -345,7 +345,10 @@ fn fixed_huffman_tables() -> Option<(HuffTable, HuffTable)> {
         *item = 8;
     }
     let dist = [5u8; 32];
-    Some((HuffTable::from_lengths(&lit_len)?, HuffTable::from_lengths(&dist)?))
+    Some((
+        HuffTable::from_lengths(&lit_len)?,
+        HuffTable::from_lengths(&dist)?,
+    ))
 }
 
 fn read_dynamic_huffman_tables(reader: &mut BitReader<'_>) -> Option<(HuffTable, HuffTable)> {
@@ -528,8 +531,16 @@ fn unfilter_scanlines(raw: &[u8], width: usize, height: usize, bpp: usize) -> Op
         let dst_start = y * row_bytes;
         for x in 0..row_bytes {
             let cur = src[x];
-            let left = if x >= bpp { out[dst_start + x - bpp] } else { 0 };
-            let up = if y > 0 { out[dst_start - row_bytes + x] } else { 0 };
+            let left = if x >= bpp {
+                out[dst_start + x - bpp]
+            } else {
+                0
+            };
+            let up = if y > 0 {
+                out[dst_start - row_bytes + x]
+            } else {
+                0
+            };
             let up_left = if y > 0 && x >= bpp {
                 out[dst_start - row_bytes + x - bpp]
             } else {
@@ -864,7 +875,10 @@ mod tests {
 
         unsafe {
             assert_eq!(tky_ui_icon_resize_rgba(0, 64, slab.as_ptr(), 16, 16), -1);
-            assert_eq!(tky_ui_icon_resize_rgba(64, 64, core::ptr::null(), 16, 16), -1);
+            assert_eq!(
+                tky_ui_icon_resize_rgba(64, 64, core::ptr::null(), 16, 16),
+                -1
+            );
             let h = tky_ui_icon_resize_rgba(64, 64, slab.as_ptr(), 16, 16);
             assert!(h >= 1);
             let mut edges = 0usize;
@@ -904,8 +918,10 @@ mod tests {
             .collect();
         let slab = TestSlab::new_i64(&packed);
 
-        let src_path = std::env::temp_dir().join(format!("tky_icon_src_{}.png", std::process::id()));
-        let dst_path = std::env::temp_dir().join(format!("tky_icon_dst_{}.png", std::process::id()));
+        let src_path =
+            std::env::temp_dir().join(format!("tky_icon_src_{}.png", std::process::id()));
+        let dst_path =
+            std::env::temp_dir().join(format!("tky_icon_dst_{}.png", std::process::id()));
         let Ok(c_src) = CString::new(src_path.to_string_lossy().into_owned()) else {
             panic!("CString src failed");
         };
@@ -920,7 +936,10 @@ mod tests {
             assert!(tky_ui_raster_write_png(h, c_src.as_ptr()) > 0);
             assert_eq!(tky_ui_raster_destroy(h), 0);
 
-            assert_eq!(tky_ui_icon_resize_png(core::ptr::null(), 16, 16, c_dst.as_ptr()), -1);
+            assert_eq!(
+                tky_ui_icon_resize_png(core::ptr::null(), 16, 16, c_dst.as_ptr()),
+                -1
+            );
             let out_len = tky_ui_icon_resize_png(c_src.as_ptr(), 16, 16, c_dst.as_ptr());
             assert!(out_len > 33);
 

@@ -1,0 +1,447 @@
+-- Co-located Sandbox VM conformance replay and local COW isolation tests.
+
+-- Shared helpers, decoders, and JSON test-plan.v1 loader for examples/formal_domain_proof
+
+record TaskRow {
+  id : Int,
+  title : String,
+  done : Bool
+}
+
+fn decodeTaskRow : @sql.SqlRow -> TaskRow ! [@sql.SqlError]
+fn decodeTaskRow row =
+  let id = @sql.rowGetInt row "id"
+  let title = @sql.rowGetString row "title"
+  let done = @sql.rowGetBool row "done"
+  TaskRow { id = id, title = title, done = done }
+
+record AiSummary {
+  title : String,
+  score : Int,
+  ok : Bool
+}
+
+fn decodeAiSummary : @ai.JsonVal -> AiSummary ! [@ai.AiError]
+fn decodeAiSummary j =
+  let title = @ai.decodeReqString j "title"
+  let score = @ai.decodeReqInt j "score"
+  let ok = @ai.decodeReqBool j "ok"
+  AiSummary { title = title, score = score, ok = ok }
+
+fn resolveTestplanPath : String -> String
+fn resolveTestplanPath fileName =
+  if fileName == "std_sandbox_vm.testplan.json" then "std/sandbox_vm/std_sandbox_vm.testplan.json"
+  else if fileName == "std_ui_signal_scope.testplan.json" then "std/ui/std_ui_signal_scope.testplan.json"
+  else if fileName == "std_sql_tx.testplan.json" then "std/sql/std_sql_tx.testplan.json"
+  else if fileName == "std_resilience.testplan.json" then "std/resilience/std_resilience.testplan.json"
+  else if fileName == "std_stream_backpressure.testplan.json" then "std/stream/std_stream_backpressure.testplan.json"
+  else fileName
+
+fn jsonStr : @ai.JsonVal -> String -> String
+fn jsonStr obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JStr s -> s
+        | _ ->
+          let _ = @test.assertEq ("expected string for " ++ key) ""
+          ""
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      ""
+
+fn jsonInt : @ai.JsonVal -> String -> Int
+fn jsonInt obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JInt n -> n
+        | _ ->
+          let _ = @test.assertEq ("expected int for " ++ key) ""
+          0
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      0
+
+fn jsonBool : @ai.JsonVal -> String -> Bool
+fn jsonBool obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JBool b -> b
+        | _ ->
+          let _ = @test.assertEq ("expected bool for " ++ key) ""
+          false
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      false
+
+fn jsonArr : @ai.JsonVal -> String -> List @ai.JsonVal
+fn jsonArr obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JArr xs -> xs
+        | _ ->
+          let _ = @test.assertEq ("expected array for " ++ key) ""
+          []
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      []
+
+fn jsonObj : @ai.JsonVal -> String -> @ai.JsonVal
+fn jsonObj obj key =
+  match @ai.jsonGet obj key with
+    | Some val -> val
+    | None ->
+      let _ = @test.assertEq ("missing object key " ++ key) ""
+      @ai.JNull
+
+fn loadTestplanCases : String -> String -> List @ai.JsonVal with { Fs }
+fn loadTestplanCases fileName expectedSpec =
+  let path = resolveTestplanPath fileName
+  let raw =
+    @fs.readFile path
+      |> catch
+        | IoError { message } ->
+          let _ = @test.assertEq ("readFile failed for " ++ path ++ ": " ++ message) ""
+          ""
+  match @ai.parseJson raw with
+    | Err msg ->
+      let _ = @test.assertEq ("parseJson failed for " ++ path ++ ": " ++ msg) ""
+      []
+    | Ok root ->
+      let _ = @test.assertEq (jsonStr root "result") "testplan"
+      let _ = @test.assertEq (jsonStr root "spec") expectedSpec
+      let cov = jsonObj root "selection_coverage"
+      let selected = jsonInt cov "vectors_selected"
+      let _ = @test.assertTrue (selected > 0)
+      let cases = jsonArr root "cases"
+      let _ = @test.assertEq (@list.len cases) selected
+      cases
+
+fn assertBoolEq : Bool -> Bool -> String -> Unit
+fn assertBoolEq actual expected label =
+  if actual == expected then ()
+  else @test.assertEq (label ++ ": bool mismatch") ""
+
+
+-- ---- 4. StdSandboxVm Replay ----
+
+record CyModel {
+  phase : String,
+  snapLive : Bool,
+  snapBaseData : Int,
+  scopeOpen : Bool,
+  cloneA : String,
+  cloneAData : Int,
+  cloneB : String,
+  cloneBData : Int,
+  liveVms : Int
+}
+
+fn initCyModel : Unit -> CyModel
+fn initCyModel () =
+  CyModel {
+    phase = "Idle",
+    snapLive = false,
+    snapBaseData = 0,
+    scopeOpen = false,
+    cloneA = "CloneNone",
+    cloneAData = 0,
+    cloneB = "CloneNone",
+    cloneBData = 0,
+    liveVms = 0
+  }
+
+fn assertCyState : CyModel -> @ai.JsonVal -> String -> Unit
+fn assertCyState st exp label =
+  let _ = @test.assertEq st.phase (jsonStr exp "phase")
+  let _ = assertBoolEq st.snapLive (jsonBool exp "snap_live") (label ++ ".snap_live")
+  let _ = @test.assertEq st.snapBaseData (jsonInt exp "snap_base_data")
+  let _ = assertBoolEq st.scopeOpen (jsonBool exp "scope_open") (label ++ ".scope_open")
+  let _ = @test.assertEq st.cloneA (jsonStr exp "clone_a")
+  let _ = @test.assertEq st.cloneAData (jsonInt exp "clone_a_data")
+  let _ = @test.assertEq st.cloneB (jsonStr exp "clone_b")
+  let _ = @test.assertEq st.cloneBData (jsonInt exp "clone_b_data")
+  let _ = @test.assertEq st.liveVms (jsonInt exp "live_vms")
+  let expectedLive =
+    (if st.cloneA == "CloneAlive" then 1 else 0) +
+    (if st.cloneB == "CloneAlive" then 1 else 0)
+  @test.assertEq st.liveVms expectedLive
+
+fn stepCyAction : CyModel -> String -> (Bool, CyModel)
+fn stepCyAction st act =
+  if act == "boot_base_vm" then
+    if st.phase == "Idle" then
+      (true, CyModel {
+        phase = "Booted",
+        snapLive = false,
+        snapBaseData = 0,
+        scopeOpen = true,
+        cloneA = "CloneNone",
+        cloneAData = 0,
+        cloneB = "CloneNone",
+        cloneBData = 0,
+        liveVms = 0
+      })
+    else (false, st)
+  else if act == "take_snapshot" then
+    if st.phase == "Booted" && st.scopeOpen then
+      (true, CyModel {
+        phase = "Snapshotted",
+        snapLive = true,
+        snapBaseData = 0,
+        scopeOpen = st.scopeOpen,
+        cloneA = st.cloneA,
+        cloneAData = st.cloneAData,
+        cloneB = st.cloneB,
+        cloneBData = st.cloneBData,
+        liveVms = st.liveVms
+      })
+    else (false, st)
+  else if act == "clone_vm_a" then
+    if (st.phase == "Snapshotted" || st.phase == "Cloned") && st.scopeOpen && st.snapLive && st.cloneA == "CloneNone" && st.liveVms < 2 then
+      (true, CyModel {
+        phase = "Cloned",
+        snapLive = st.snapLive,
+        snapBaseData = st.snapBaseData,
+        scopeOpen = st.scopeOpen,
+        cloneA = "CloneAlive",
+        cloneAData = st.snapBaseData,
+        cloneB = st.cloneB,
+        cloneBData = st.cloneBData,
+        liveVms = st.liveVms + 1
+      })
+    else (false, st)
+  else if act == "clone_vm_b" then
+    if (st.phase == "Snapshotted" || st.phase == "Cloned") && st.scopeOpen && st.snapLive && st.cloneB == "CloneNone" && st.liveVms < 2 then
+      (true, CyModel {
+        phase = "Cloned",
+        snapLive = st.snapLive,
+        snapBaseData = st.snapBaseData,
+        scopeOpen = st.scopeOpen,
+        cloneA = st.cloneA,
+        cloneAData = st.cloneAData,
+        cloneB = "CloneAlive",
+        cloneBData = st.snapBaseData,
+        liveVms = st.liveVms + 1
+      })
+    else (false, st)
+  else if act == "write_clone_a" then
+    if st.phase == "Cloned" && st.cloneA == "CloneAlive" then
+      (true, CyModel {
+        phase = st.phase,
+        snapLive = st.snapLive,
+        snapBaseData = st.snapBaseData,
+        scopeOpen = st.scopeOpen,
+        cloneA = st.cloneA,
+        cloneAData = 1,
+        cloneB = st.cloneB,
+        cloneBData = st.cloneBData,
+        liveVms = st.liveVms
+      })
+    else (false, st)
+  else if act == "write_clone_b" then
+    if st.phase == "Cloned" && st.cloneB == "CloneAlive" then
+      (true, CyModel {
+        phase = st.phase,
+        snapLive = st.snapLive,
+        snapBaseData = st.snapBaseData,
+        scopeOpen = st.scopeOpen,
+        cloneA = st.cloneA,
+        cloneAData = st.cloneAData,
+        cloneB = st.cloneB,
+        cloneBData = 2,
+        liveVms = st.liveVms
+      })
+    else (false, st)
+  else if act == "destroy_clone_a" then
+    if st.phase == "Cloned" && st.cloneA == "CloneAlive" && st.liveVms > 0 then
+      (true, CyModel {
+        phase = st.phase,
+        snapLive = st.snapLive,
+        snapBaseData = st.snapBaseData,
+        scopeOpen = st.scopeOpen,
+        cloneA = "CloneDestroyed",
+        cloneAData = 0,
+        cloneB = st.cloneB,
+        cloneBData = st.cloneBData,
+        liveVms = st.liveVms - 1
+      })
+    else (false, st)
+  else if act == "destroy_clone_b" then
+    if st.phase == "Cloned" && st.cloneB == "CloneAlive" && st.liveVms > 0 then
+      (true, CyModel {
+        phase = st.phase,
+        snapLive = st.snapLive,
+        snapBaseData = st.snapBaseData,
+        scopeOpen = st.scopeOpen,
+        cloneA = st.cloneA,
+        cloneAData = st.cloneAData,
+        cloneB = "CloneDestroyed",
+        cloneBData = 0,
+        liveVms = st.liveVms - 1
+      })
+    else (false, st)
+  else if act == "scope_teardown_destroyed" then
+    if (st.phase == "Booted" || st.phase == "Snapshotted" || st.phase == "Cloned") && st.scopeOpen then
+      let nextA = if st.cloneA == "CloneAlive" then "CloneDestroyed" else st.cloneA
+      let nextB = if st.cloneB == "CloneAlive" then "CloneDestroyed" else st.cloneB
+      (true, CyModel {
+        phase = "Destroyed",
+        snapLive = false,
+        snapBaseData = 0,
+        scopeOpen = false,
+        cloneA = nextA,
+        cloneAData = 0,
+        cloneB = nextB,
+        cloneBData = 0,
+        liveVms = 0
+      })
+    else (false, st)
+  else if act == "reset_lifecycle" then
+    if st.phase == "Destroyed" then
+      (true, initCyModel ())
+    else (false, st)
+  else
+    let _ = @test.assertEq ("unknown sandbox action " ++ act) ""
+    (false, st)
+
+fn verifyCowInMemorySandbox : CyModel -> Unit
+fn verifyCowInMemorySandbox st =
+  if st.cloneA == "CloneAlive" && st.cloneB == "CloneAlive" then
+    let okA =
+      (
+        let _ = @sandbox.GuestEnv.writeFile "state.dat" (@int.toString st.cloneAData)
+        let _ = @expect.expectFile "state.dat" (@expect.toHaveFileContent (@int.toString st.cloneAData))
+        true
+      )
+        |> Effect.provide @sandbox_local.MemorySandboxLayer
+        |> catch
+          | @sandbox.SandboxError { code = _, message = _ } -> false
+          | @expect.AssertionError { message = _ } -> false
+    let okB =
+      (
+        let _ = @sandbox.GuestEnv.writeFile "state.dat" (@int.toString st.cloneBData)
+        let _ = @expect.expectFile "state.dat" (@expect.toHaveFileContent (@int.toString st.cloneBData))
+        true
+      )
+        |> Effect.provide @sandbox_local.MemorySandboxLayer
+        |> catch
+          | @sandbox.SandboxError { code = _, message = _ } -> false
+          | @expect.AssertionError { message = _ } -> false
+    let _ = @test.assertTrue okA
+    @test.assertTrue okB
+  else ()
+
+fn replayCySetup : CyModel -> List @ai.JsonVal -> Int -> Int -> String -> CyModel
+fn replayCySetup st steps i n caseName =
+  if i >= n then st
+  else
+    let step = @list.get steps i
+    let act = jsonStr step "action"
+    let exp = jsonObj step "expected"
+    let (ok, nextSt) = stepCyAction st act
+    let _ = @test.assertTrue ok
+    let _ = assertCyState nextSt exp (caseName ++ ".setup[" ++ @int.toString i ++ "]")
+    let _ = verifyCowInMemorySandbox nextSt
+    replayCySetup nextSt steps (i + 1) n caseName
+
+fn replayCyCases : List @ai.JsonVal -> Int -> Int -> Int -> Int
+fn replayCyCases cases i n totalSteps =
+  if i >= n then totalSteps
+  else
+    let c = @list.get cases i
+    let cname = jsonStr c "name"
+    let setup = jsonArr c "setup"
+    let stAfterSetup = replayCySetup (initCyModel ()) setup 0 (@list.len setup) cname
+    let target = jsonObj c "target"
+    let tact = jsonStr target "action"
+    let expObj = jsonObj c "expected"
+    let _ = @test.assertEq (jsonStr expObj "outcome_kind") "requires_failed"
+    let expState = jsonObj expObj "state"
+    let (ok, stAfterTarget) = stepCyAction stAfterSetup tact
+    let _ = @test.assertTrue (not ok)
+    let _ = assertCyState stAfterTarget expState (cname ++ ".target")
+    replayCyCases cases (i + 1) n (totalSteps + @list.len setup + 1)
+
+fn replaySandboxVmPlan : Unit -> (Int, Int) with { Fs }
+fn replaySandboxVmPlan () =
+  let cases = loadTestplanCases "std_sandbox_vm.testplan.json" "StdSandboxVm"
+  let n = @list.len cases
+  let totalSteps = replayCyCases cases 0 n 0
+  (n, totalSteps)
+
+-- Blackbox conformance replay tests for @sandbox/@sandbox_local/@expect
+
+test "FSL 5 testplan replay: StdSandboxVm (96 cases, positive setup + negative guards)" =
+  let (casesCount, totalSteps) = replaySandboxVmPlan ()
+  let _ = @test.assertEq casesCount 96
+  @test.assertEq totalSteps 376
+
+test "real @sandbox + @sandbox_local + @expect COW isolation and @scope terminal teardown" =
+  let cloneARes =
+    (
+      let _ = @sandbox.GuestEnv.run (@sandbox.command ["mkdir", "-p", "cow"])
+      let bin = @sandbox.stringFromBytes [0, 1, 65, 127, 255]
+      let _ = @sandbox.GuestEnv.writeFile "cow/data.bin" bin
+      let _ = @expect.expectFile "cow/data.bin" (@expect.toHaveFileBytes [0, 1, 65, 127, 255])
+      let _ = @sandbox.GuestEnv.writeFile "cow/only_a.txt" "clone-a"
+      let _ = @sandbox.GuestEnv.run (@sandbox.command ["ln", "-s", "data.bin", "cow/link"])
+      let _ = @expect.expectPath "cow/link" (@expect.toBeSymlinkTo "data.bin")
+      let snap = @sandbox.GuestEnv.snapshot ["cow/data.bin", "cow/link", "cow/only_a.txt", "cow/only_b.txt"]
+      let _ = @expect.expect snap (@expect.toMatchSnapshotEntries [
+        @sandbox.SnapshotEntry { snapPath = "cow/data.bin", snapState = @sandbox.StateFile bin },
+        @sandbox.SnapshotEntry { snapPath = "cow/link", snapState = @sandbox.StateSymlink "data.bin" },
+        @sandbox.SnapshotEntry { snapPath = "cow/only_a.txt", snapState = @sandbox.StateFile "clone-a" },
+        @sandbox.SnapshotEntry { snapPath = "cow/only_b.txt", snapState = @sandbox.StateMissing }
+      ])
+      let opts0 = @sandbox.defaultTerminalOptions ()
+      let opts = @sandbox.TerminalOptions {
+        termRows = opts0.termRows,
+        termCols = opts0.termCols,
+        termInput = Some "cy-ok\n",
+        termTimeoutSec = opts0.termTimeoutSec
+      }
+      let obs = @sandbox.GuestEnv.withTerminal (@sandbox.command ["cat"]) opts (\sess ->
+        let _ = @sandbox.expectOutput sess "stdout" "cy-ok" 5
+        @sandbox.waitTerminal sess 5)
+      let _ = @test.assertTrue obs.termiosRestored
+      let _ = @test.assertEq obs.termStatus (@sandbox.TermExited 0)
+      "ok"
+    )
+      |> Effect.provide @sandbox_local.MemorySandboxLayer
+      |> catch
+        | @sandbox.SandboxError { code, message } -> "cy:" ++ code ++ ":" ++ message
+        | @expect.AssertionError { message } -> "assert:" ++ message
+  let _ = @test.assertEq cloneARes "ok"
+
+  let cloneBRes =
+    (
+      let _ = @expect.expectPath "cow/only_a.txt" (@expect.toBeMissing ())
+      let _ = @sandbox.GuestEnv.writeFile "only_b.txt" "clone-b"
+      let _ = @expect.expectFile "only_b.txt" (@expect.toHaveFileContent "clone-b")
+      "ok"
+    )
+      |> Effect.provide @sandbox_local.MemorySandboxLayer
+      |> catch
+        | @sandbox.SandboxError { code, message } -> "cy:" ++ code ++ ":" ++ message
+        | @expect.AssertionError { message } -> "assert:" ++ message
+  let _ = @test.assertEq cloneBRes "ok"
+
+  let localRes =
+    (
+      let echo = @sandbox.GuestEnv.run (@sandbox.command ["/bin/echo", "local-cow"])
+      let _ = @expect.expect echo (@expect.toExitOk ())
+      let _ = @expect.expect echo (@expect.toHaveStdout "local-cow\n")
+      let _ = @sandbox.GuestEnv.writeFile "local.txt" "isolated"
+      let _ = @expect.expectFile "local.txt" (@expect.toHaveFileContent "isolated")
+      "ok"
+    )
+      |> Effect.provide @sandbox_local.LocalSandboxLayer
+      |> catch
+        | @sandbox.SandboxError { code, message } -> "cy:" ++ code ++ ":" ++ message
+        | @expect.AssertionError { message } -> "assert:" ++ message
+  @test.assertEq localRes "ok"
+

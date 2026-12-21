@@ -14,15 +14,15 @@ use std::sync::{Mutex, OnceLock};
 pub use icon_resize::{tky_ui_icon_resize_png, tky_ui_icon_resize_rgba};
 pub use layout::{
     tky_ui_layout_active_handles, tky_ui_layout_add_node, tky_ui_layout_compute,
-    tky_ui_layout_create, tky_ui_layout_destroy, tky_ui_layout_get_height,
-    tky_ui_layout_get_rel_x, tky_ui_layout_get_rel_y, tky_ui_layout_get_width,
-    tky_ui_layout_get_x, tky_ui_layout_get_y, tky_ui_layout_set_children,
+    tky_ui_layout_create, tky_ui_layout_destroy, tky_ui_layout_get_height, tky_ui_layout_get_rel_x,
+    tky_ui_layout_get_rel_y, tky_ui_layout_get_width, tky_ui_layout_get_x, tky_ui_layout_get_y,
+    tky_ui_layout_set_children,
 };
 pub use raster::{
     tky_ui_raster_active_handles, tky_ui_raster_blit_rgba_slab, tky_ui_raster_checksum,
-    tky_ui_raster_clear, tky_ui_raster_create, tky_ui_raster_destroy,
-    tky_ui_raster_draw_text_box, tky_ui_raster_encode_png, tky_ui_raster_fill_rect,
-    tky_ui_raster_get_pixel, tky_ui_raster_png_byte_at, tky_ui_raster_write_png,
+    tky_ui_raster_clear, tky_ui_raster_create, tky_ui_raster_destroy, tky_ui_raster_draw_text_box,
+    tky_ui_raster_encode_png, tky_ui_raster_fill_rect, tky_ui_raster_get_pixel,
+    tky_ui_raster_png_byte_at, tky_ui_raster_write_png,
 };
 
 const IBSL_MAGIC: [u8; 4] = *b"IBSL";
@@ -91,12 +91,19 @@ impl<T> HandleTable<T> {
     }
 
     fn allocate_id(&self) -> Option<HandleId> {
-        let raw = self
-            .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                cur.checked_add(1)
-            })
-            .ok()?;
+        let mut cur = self.next_id.load(Ordering::Relaxed);
+        let raw = loop {
+            let next = cur.checked_add(1)?;
+            match self.next_id.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(prev) => break prev,
+                Err(actual) => cur = actual,
+            }
+        };
         HandleId::try_from_raw(raw)
     }
 
@@ -203,7 +210,12 @@ pub(crate) mod test_support {
             Self::with_header(IBSL_MAGIC, IBSL_VERSION, IBSL_ELEM_SIZE_I64, values)
         }
 
-        pub(crate) fn new_custom(magic: [u8; 4], version: u32, elem_size: u64, values: &[i64]) -> Self {
+        pub(crate) fn new_custom(
+            magic: [u8; 4],
+            version: u32,
+            elem_size: u64,
+            values: &[i64],
+        ) -> Self {
             Self::with_header(magic, version, elem_size, values)
         }
 

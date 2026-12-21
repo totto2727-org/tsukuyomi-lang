@@ -1,6 +1,6 @@
 ---
 title: "エコシステム互換性"
-description: "Effect TS、moonbitlang/core、moonbitlang/x、moonbitstack 全リポジトリ、NSH、Admiral、LSP/VS Code、Cloudflare との 2 階層互換性マトリクス。"
+description: "Effect TS、既存パッケージエコシステム、クロスプラットフォーム UI、宣言的 CLI、LSP/VS Code、Cloudflare との 2 階層互換性マトリクス。"
 section: "検証 & エコシステム"
 order: 13
 slug: "compatibility"
@@ -8,7 +8,7 @@ slug: "compatibility"
 
 # エコシステム互換性
 
-Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れつつ、セルフホストコンパイラと Perceus RC ランタイムで一貫した Effect ネイティブ体験を実現しています。各参照リポジトリの正確な 40 桁コミット SHA は `docs/REFERENCES.md` と `docs/compatibility/data/namespaces.csv` に記録されています。
+Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れつつ、一貫した Effect ネイティブ体験を実現しています。各参照リポジトリの正確な 40 桁コミット SHA は `docs/REFERENCES.md` と `docs/compatibility/data/namespaces.csv` に記録されています。
 
 ## 2 階層互換性カバレッジ概要 {#coverage-summary}
 
@@ -50,7 +50,7 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 
 | 概念 | Effect TS (`effect@4.1.5`) | Tsukuyomi (`tky`) |
 | --- | --- | --- |
-| 型シグネチャ | `Effect<A, E, R>` | `A ! E with R`（Evidence Passing） |
+| 型シグネチャ | `Effect<A, E, R>` | `A ! E with R`（型付きエラー・ケーパビリティ） |
 | 依存性注入 | `Context.Tag` / `Layer.Layer` | `capability` / `layer` / `effect layer` / `scoped layer` |
 | Layer 合成 | `Layer.provideMerge` | `Layer.provideMerge` パイプラインチェーン |
 | 実行時注入 | `Effect.provide` | `Effect.provide` |
@@ -84,24 +84,24 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 
 | ターゲット | 状態 | 概要・設計参照 |
 | --- | --- | --- |
-| `std/jsonrpc` | `implemented` | `moonbitstack/moonjrpc` 統合の JSON-RPC 2.0 基盤（`specs/std_lsp_vscode/std_jsonrpc_framing.fsl`） |
-| `std/lsp` | `implemented` | `microsoft/vscode-languageserver-node` 参照の純粋 Sans-IO LSP 3.17（`specs/std_lsp_vscode/std_lsp_lifecycle.fsl`） |
-| `std/vscode` | `implemented` | `VscodeWindow` / `Workspace` / `Commands` / `LanguageClient` / `Env` + `Scope <-> Disposable`（`specs/std_lsp_vscode/std_vscode_scope_disposal.fsl`） |
+| `std/jsonrpc` | `implemented` | `moonbitstack/moonjrpc` 統合の JSON-RPC 2.0 基盤（`std/jsonrpc/std_jsonrpc_framing.fsl`） |
+| `std/lsp` | `implemented` | `microsoft/vscode-languageserver-node` 参照の純粋 Sans-IO LSP 3.17（`std/lsp/std_lsp_lifecycle.fsl`） |
+| `std/vscode` | `implemented` | `VscodeWindow` / `Workspace` / `Commands` / `LanguageClient` / `Env` + `Scope <-> Disposable`（`std/vscode/std_vscode_scope_disposal.fsl`） |
 | `std/webext` | `planned` | Chrome MV3 / WebExtensions 向け低優先度ロードマップ |
-| `std/cloudflare` | `implemented` | `voidzero-dev/void` 参照。`CfD1`〜`CfSecret` のリクエスト単位 `env` 注入と静的リソースグラフ抽出・`tky cf` CLI（`specs/std_cloudflare/per_request_env_isolation.fsl`） |
+| `std/cloudflare` | `implemented` | `voidzero-dev/void` 参照。`CfD1`〜`CfSecret` のリクエスト単位 `env` 注入と静的リソースグラフ抽出・`tky cf` CLI（`std/cloudflare/per_request_env_isolation.fsl`） |
 
 ## NSH（`longbridge/nsh` v0.6.0）との対応 {#nsh}
 
 参照: `longbridge/nsh` tag `v0.6.0`（`554163758e30d2f62f814096a6327937dcb4fe49`）、`totto2727-org/effect-ui-plugins`
 
-| 領域 | NSH v0.6.0 | Tsukuyomi UI (`std/ui*` / `compiler/app_cli`) |
+| 領域 | NSH v0.6.0 | Tsukuyomi UI (`std/ui*` / `tky package`) |
 | --- | --- | --- |
 | リアクティブモデル | 細粒度 Signal | `std/ui` Signal / Computed / Effect / Scope |
-| ビュー更新 | 静的骨格＋スロット更新 | `TemplatePlan` + `compiler/ui_plan`（ゼロ VDOM） |
-| スタイリング | ユーティリティクラス | `compiler/tailwind`（Strict-CSP CSS + 30-int Taffy Slab） |
+| ビュー更新 | 静的骨格＋スロット更新 | `TemplatePlan`（ゼロ VDOM） |
+| スタイリング | ユーティリティクラス | ユーティリティトークン生成（Strict-CSP CSS） |
 | ベースコンポーネント | NSH 基本プリミティブ | `std/ui_base` |
 | マルチターゲット | Web / Desktop / Mobile / TUI | `std/ui_web` / `ui_desktop` / `ui_mobile` / `ui_tui` / `ui_media`（ゼロ WebView） |
-| 配布・開発ループ | 署名・OTA・Dev 監視 | `tky package` / `tky dev`（`compiler/app_cli` + Lanczos3 アイコン） |
+| 配布・開発ループ | 署名・OTA・Dev 監視 | `tky package` / `tky dev`（Lanczos3 アイコン） |
 
 ## Admiral（`totto2727-org/admiral`）との対応 {#admiral}
 
@@ -124,4 +124,4 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 - 生成・鮮度検証（[単一ファイルスクリプト (.tkyx)](tkyx-scripts.md)）: `./scripts/gen_compatibility_docs.tkyx --check`
 
 > [!TIP]
-> 既存の TypeScript / Effect 資産と連携しながら段階的に移行する場合は、`foreign ts`（[多言語 FFI と IBSL v1](foreign-ffi.md#ts-ibex)）または `--target wasm-jspi --emit-js`（[WebAssembly ターゲット](wasm-targets.md)）の併用が効果的です。標準ライブラリ全体は [標準ライブラリ](stdlib.md)、形式検証は [形式検証とテスト](formal-and-testing.md)、UI 設計は [UI フレームワーク (std/ui) & NSH](ui-and-nsh.md) を参照してください。
+> 既存の TypeScript / Effect 資産と連携しながら段階的に移行する場合は、`foreign ts`（[多言語 FFI とゼロコピー共有バッファ](foreign-ffi.md#ts-runtime)）または `--target wasm-jspi --emit-js`（[WebAssembly ターゲット](wasm-targets.md)）の併用が効果的です。標準ライブラリ全体は [標準ライブラリ](stdlib.md)、形式検証は [形式検証とテスト](formal-and-testing.md)、UI 設計は [UI フレームワーク・アプリビルド＆配布](ui-and-apps.md) を参照してください。

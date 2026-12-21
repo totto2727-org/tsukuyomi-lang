@@ -36,8 +36,8 @@ Structured Logger capability (std/log) implemented today; OpenTelemetry tracing/
 - Unified sources: `moonbitstack/moontel`, `moonbitstack/moonlens`, `@effect/opentelemetry`, `effect/Tracer`, `effect/observability`
 - Effect signature: with { Tracer }
 - Layer / Scope / Stream contract: Scoped spans automatically finish and record status/errors via Scope LIFO.
-- FSL spec: `specs/std_p2a_obs_service/std_otel_span_scope.fsl`
-- Tests: `std/otel/otel_test.tky`, `specs/std_p2a_obs_service/std_otel_span_scope.testplan.json`
+- FSL spec: `std/otel/std_otel_span_scope.fsl`
+- Tests: `std/otel/otel_test.tky`, `std/otel/std_otel_span_scope.testplan.json`
 
 #### Key APIs
 
@@ -54,8 +54,8 @@ Structured Logger capability (std/log) implemented today; OpenTelemetry tracing/
 - Unified sources: `moonbitstack/moonp8s`, `effect/Metric`
 - Effect signature: with { Metrics }
 - Layer / Scope / Stream contract: Counters, gauges, histograms exportable to Prometheus text or OTLP.
-- FSL spec: `specs/std_p2a_obs_service/std_metrics_registry.fsl`
-- Tests: `std/metrics/metrics_test.tky`, `specs/std_p2a_obs_service/std_metrics_registry.testplan.json`
+- FSL spec: `std/metrics/std_metrics_registry.fsl`
+- Tests: `std/metrics/metrics_test.tky`, `std/metrics/std_metrics_registry.testplan.json`
 
 #### Key APIs
 
@@ -69,22 +69,22 @@ Structured Logger capability (std/log) implemented today; OpenTelemetry tracing/
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem          | Source Package                   | SHA            | Tsukuyomi Target | Status        | FSL Spec                                             | Effect / Design Notes                                                 |
-| ------------------ | -------------------------------- | -------------- | ---------------- | ------------- | ---------------------------------------------------- | --------------------------------------------------------------------- |
-| `moonbitlang-core` | `debug`                          | `a11aff7557b4` | `std/log`        | `implemented` | -                                                    | Structured inspection and Logger capability integration               |
-| `moonbitstack`     | `moonlens`                       | `4b84fd92bd53` | `std/otel`       | `implemented` | `specs/std_p2a_obs_service/std_otel_span_scope.fsl`  | OTLP observability/eval platform unified under std/otel               |
-| `moonbitstack`     | `moonlog`                        | `8927f25318b2` | `std/log`        | `implemented` | -                                                    | Unified structured Logger capability with console/memory Layers       |
-| `moonbitstack`     | `moonp8s`                        | `cfb1351bab33` | `std/metrics`    | `implemented` | `specs/std_p2a_obs_service/std_metrics_registry.fsl` | Prometheus metrics unified with Effect Metric capability              |
-| `moonbitstack`     | `moontel`                        | `14e080d5a0ff` | `std/otel`       | `implemented` | `specs/std_p2a_obs_service/std_otel_span_scope.fsl`  | Unified OpenTelemetry tracing/metrics/logs with @effect/opentelemetry |
-| `effect-ts`        | `packages/opentelemetry`         | `53597b351b66` | `std/otel`       | `implemented` | `specs/std_p2a_obs_service/std_otel_span_scope.fsl`  | Unified OpenTelemetry exporter Layer with moontel                     |
-| `effect-ts`        | `packages/tools/eventlog-server` | `53597b351b66` | `std/eventlog`   | `planned`     | -                                                    | EventLog sync server roadmap                                          |
-| `effect-ts`        | `effect/devtools`                | `53597b351b66` | `std/otel`       | `implemented` | `specs/std_p2a_obs_service/std_otel_span_scope.fsl`  | Runtime fiber/span devtools protocol                                  |
-| `effect-ts`        | `effect/eventlog`                | `53597b351b66` | `std/eventlog`   | `planned`     | -                                                    | Encrypted append-only event log sync                                  |
-| `effect-ts`        | `effect/observability`           | `53597b351b66` | `std/otel`       | `implemented` | `specs/std_p2a_obs_service/std_otel_span_scope.fsl`  | Unified logging/tracing/metrics observability wiring                  |
-| `effect-ts`        | `effect/ErrorReporter`           | `53597b351b66` | `std/log`        | `planned`     | -                                                    | Structured error sink hooked into std/log and std/otel                |
-| `effect-ts`        | `effect/FiberDiagnostics`        | `53597b351b66` | `runtime/fiber`  | `planned`     | -                                                    | Runtime fiber dump/trace hooks roadmap                                |
-| `effect-ts`        | `effect/Inspectable`             | `53597b351b66` | `std/log`        | `implemented` | -                                                    | Structured formatting in std/log and std/expect                       |
-| `effect-ts`        | `effect/LogLevel`                | `53597b351b66` | `std/log`        | `implemented` | -                                                    | LogLevel ADT in std/log                                               |
-| `effect-ts`        | `effect/Logger`                  | `53597b351b66` | `std/log`        | `implemented` | -                                                    | Logger capability with console/memory Layers                          |
-| `effect-ts`        | `effect/Metric`                  | `53597b351b66` | `std/metrics`    | `implemented` | `specs/std_p2a_obs_service/std_metrics_registry.fsl` | Unified counters/gauges/histograms with moonp8s                       |
-| `effect-ts`        | `effect/Tracer`                  | `53597b351b66` | `std/otel`       | `implemented` | `specs/std_p2a_obs_service/std_otel_span_scope.fsl`  | Unified distributed tracing capability with moontel                   |
+| Ecosystem          | Source Package                   | SHA            | Tsukuyomi Target | Status        | FSL Spec                               | Effect / Design Notes                                                 |
+| ------------------ | -------------------------------- | -------------- | ---------------- | ------------- | -------------------------------------- | --------------------------------------------------------------------- |
+| `moonbitlang-core` | `debug`                          | `a11aff7557b4` | `std/log`        | `implemented` | -                                      | Structured inspection and Logger capability integration               |
+| `moonbitstack`     | `moonlens`                       | `4b84fd92bd53` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | OTLP observability/eval platform unified under std/otel               |
+| `moonbitstack`     | `moonlog`                        | `8927f25318b2` | `std/log`        | `implemented` | -                                      | Unified structured Logger capability with console/memory Layers       |
+| `moonbitstack`     | `moonp8s`                        | `cfb1351bab33` | `std/metrics`    | `implemented` | `std/metrics/std_metrics_registry.fsl` | Prometheus metrics unified with Effect Metric capability              |
+| `moonbitstack`     | `moontel`                        | `14e080d5a0ff` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | Unified OpenTelemetry tracing/metrics/logs with @effect/opentelemetry |
+| `effect-ts`        | `packages/opentelemetry`         | `53597b351b66` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | Unified OpenTelemetry exporter Layer with moontel                     |
+| `effect-ts`        | `packages/tools/eventlog-server` | `53597b351b66` | `std/eventlog`   | `planned`     | -                                      | EventLog sync server roadmap                                          |
+| `effect-ts`        | `effect/devtools`                | `53597b351b66` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | Runtime fiber/span devtools protocol                                  |
+| `effect-ts`        | `effect/eventlog`                | `53597b351b66` | `std/eventlog`   | `planned`     | -                                      | Encrypted append-only event log sync                                  |
+| `effect-ts`        | `effect/observability`           | `53597b351b66` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | Unified logging/tracing/metrics observability wiring                  |
+| `effect-ts`        | `effect/ErrorReporter`           | `53597b351b66` | `std/log`        | `planned`     | -                                      | Structured error sink hooked into std/log and std/otel                |
+| `effect-ts`        | `effect/FiberDiagnostics`        | `53597b351b66` | `runtime/fiber`  | `planned`     | -                                      | Runtime fiber dump/trace hooks roadmap                                |
+| `effect-ts`        | `effect/Inspectable`             | `53597b351b66` | `std/log`        | `implemented` | -                                      | Structured formatting in std/log and std/expect                       |
+| `effect-ts`        | `effect/LogLevel`                | `53597b351b66` | `std/log`        | `implemented` | -                                      | LogLevel ADT in std/log                                               |
+| `effect-ts`        | `effect/Logger`                  | `53597b351b66` | `std/log`        | `implemented` | -                                      | Logger capability with console/memory Layers                          |
+| `effect-ts`        | `effect/Metric`                  | `53597b351b66` | `std/metrics`    | `implemented` | `std/metrics/std_metrics_registry.fsl` | Unified counters/gauges/histograms with moonp8s                       |
+| `effect-ts`        | `effect/Tracer`                  | `53597b351b66` | `std/otel`       | `implemented` | `std/otel/std_otel_span_scope.fsl`     | Unified distributed tracing capability with moontel                   |

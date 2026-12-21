@@ -1,143 +1,1045 @@
--- Pure-Tsukuyomi FSL 5 `.fsl` generator and `fslc` verifier runner via `@proc.capture`
+-- Pure-Tsukuyomi .tky -> co-located *.fsl TKY-SYNC generator, fail-closed drift checker
+-- (TKY-FSL-001), and fslc verifier runner via @proc.capture.
 
-pub(all) record FlowStep {
-  name : String,
-  fromState : String,
-  toState : String
+pub(all) record SyncFslResult {
+  pkgPath : String,
+  fslPath : String,
+  created : Bool,
+  updated : Bool
 }
 
-pub(all) record FlowInvariant {
-  name : String,
-  expr : String
-}
-
-pub(all) record FlowSpec {
-  name : String,
-  adtName : String,
-  variants : List String,
-  initState : String,
-  steps : List FlowStep,
-  terminals : List String,
-  invariants : List FlowInvariant
-}
-
-pub(all) record FlowProofResult {
-  flowName : String,
+pub(all) record FslCheckResult {
+  pkgPath : String,
+  fslPath : String,
+  kind : String,
   passed : Bool,
-  exitCode : Int,
-  fslSource : String,
-  stdout : String,
-  stderr : String
+  code : String,
+  message : String
 }
 
 pub fn defaultFslcPath : Unit -> String
 pub fn defaultFslcPath () =
   "/nix/store/lgzadd2s829pfkxhxd5bx0dh2k53rxj5-fsl-5.3.0/bin/fslc"
 
-fn joinComma : List String -> Int -> Int -> MutableBuffer -> Unit
-fn joinComma xs i n buf =
-  if i >= n then
-    ()
-  else (
-    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+fn findInPathDirs : List String -> String -> Int -> Int -> String with { Fs }
+fn findInPathDirs dirs binName i n =
+  if i >= n then ""
+  else
+    let dir = @str.trim (@list.get dirs i)
+    if @str.len dir == 0 then
+      findInPathDirs dirs binName (i + 1) n
+    else
+      let cand =
+        if @str.endsWith dir "/" then dir ++ binName
+        else dir ++ "/" ++ binName
+      if @fs.exists cand then cand
+      else findInPathDirs dirs binName (i + 1) n
+
+pub fn resolveFslcPath : Unit -> String with { Fs, Env }
+pub fn resolveFslcPath () =
+  let fromEnv = @str.trim (@env.getOr "TKY_FSLC" "")
+  if @str.len fromEnv > 0 && @fs.exists fromEnv then
+    fromEnv
+  else
+    let pathEnv = @env.getOr "PATH" ""
+    let found =
+      if @str.len pathEnv > 0 then
+        let dirs = @str.split pathEnv ":"
+        findInPathDirs dirs "fslc" 0 (@list.len dirs)
+      else ""
+    if @str.len found > 0 then found
+    else defaultFslcPath ()
+
+-- ---- String & Sorting Helpers ----
+
+fn cmpStrBytesLoop : String -> String -> Int -> Int -> Int -> Int
+fn cmpStrBytesLoop a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrBytesLoop a b (i + 1) na nb
+
+fn cmpStrLex : String -> String -> Int
+fn cmpStrLex a b = cmpStrBytesLoop a b 0 (@str.len a) (@str.len b)
+
+fn insertSortedStr : MutableArray String -> Int -> String -> Unit
+fn insertSortedStr arr j val =
+  if j <= 0 then
+    @mutableArray.set arr 0 val
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    if cmpStrLex prev val > 0 then
+      let _ = @mutableArray.set arr j prev
+      insertSortedStr arr (j - 1) val
+    else
+      @mutableArray.set arr j val
+
+fn sortStrArrayLoop : MutableArray String -> Int -> Int -> Unit
+fn sortStrArrayLoop arr i n =
+  if i >= n then ()
+  else
+    let v = @mutableArray.get arr i
+    let _ = insertSortedStr arr i v
+    sortStrArrayLoop arr (i + 1) n
+
+fn copyStrListToMut : List String -> Int -> Int -> MutableArray String -> Unit
+fn copyStrListToMut xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    copyStrListToMut xs (i + 1) n out
+
+pub fn sortStrings : List String -> List String
+pub fn sortStrings xs =
+  let arr = @mutableArray.new ()
+  let _ = copyStrListToMut xs 0 (@list.len xs) arr
+  let _ = sortStrArrayLoop arr 1 (@mutableArray.len arr)
+  @mutableArray.toList arr
+
+fn joinWith : List String -> String -> Int -> Int -> MutableBuffer -> Unit
+fn joinWith xs sep i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
     let _ = @mutableBuffer.pushStr buf (@list.get xs i)
-    joinComma xs (i + 1) n buf
-  )
+    joinWith xs sep (i + 1) n buf
 
-fn emitSteps : List FlowStep -> Int -> Int -> MutableBuffer -> Unit
-fn emitSteps steps i n buf =
+fn stripTrailingSlash : String -> String
+fn stripTrailingSlash s =
+  let n = @str.len s
+  if n > 1 && @str.endsWith s "/" then
+    stripTrailingSlash (@str.slice s 0 (n - 1))
+  else s
+
+fn leadingWsOf : String -> String
+fn leadingWsOf line =
+  let n = @str.len line
+  let endIdx = leadingWsIdx line 0 n
+  @str.slice line 0 endIdx
+
+fn leadingWsIdx : String -> Int -> Int -> Int
+fn leadingWsIdx s i n =
+  if i >= n then i
+  else
+    let b = @str.byteAt s i
+    if b == 32 || b == 9 then leadingWsIdx s (i + 1) n
+    else i
+
+fn stripLineComment : String -> String
+fn stripLineComment line =
+  let idx = findDoubleSlash line 0 (@str.len line)
+  if idx < 0 then line
+  else @str.slice line 0 idx
+
+fn findDoubleSlash : String -> Int -> Int -> Int
+fn findDoubleSlash s i n =
+  if i + 1 >= n then -1
+  else if @str.byteAt s i == 47 && @str.byteAt s (i + 1) == 47 then i
+  else findDoubleSlash s (i + 1) n
+
+fn isIdentCharByte : Int -> Bool
+fn isIdentCharByte b =
+  (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || b == 95
+
+fn isUpperByte : Int -> Bool
+fn isUpperByte b = b >= 65 && b <= 90
+
+fn sanitizePkgFileStem : String -> String
+fn sanitizePkgFileStem pkgPath =
+  let b = @mutableBuffer.new ()
+  let _ = sanitizeStemLoop pkgPath 0 (@str.len pkgPath) b
+  let res = @mutableBuffer.toString b
+  if @str.len res == 0 then "spec" else res
+
+fn sanitizeStemLoop : String -> Int -> Int -> MutableBuffer -> Unit
+fn sanitizeStemLoop s i n b =
+  if i >= n then ()
+  else
+    let c = @str.byteAt s i
+    let _ =
+      if isIdentCharByte c then
+        let out = if isUpperByte c then c + 32 else c
+        @mutableBuffer.pushByte b out
+      else
+        @mutableBuffer.pushByte b 95
+    sanitizeStemLoop s (i + 1) n b
+
+fn lastPathSegment : String -> String
+fn lastPathSegment p =
+  let parts = @str.split p "/"
+  let n = @list.len parts
+  if n == 0 then p
+  else @list.get parts (n - 1)
+
+fn toPascalCase : String -> String
+fn toPascalCase raw =
+  let b = @mutableBuffer.new ()
+  let _ = toPascalLoop raw 0 (@str.len raw) true b
+  let res = @mutableBuffer.toString b
+  if @str.len res == 0 then "Spec" else res
+
+fn toPascalLoop : String -> Int -> Int -> Bool -> MutableBuffer -> Unit
+fn toPascalLoop s i n capNext b =
+  if i >= n then ()
+  else
+    let c = @str.byteAt s i
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) then
+      let outC = if capNext && c >= 97 && c <= 122 then c - 32 else c
+      let _ = @mutableBuffer.pushByte b outC
+      toPascalLoop s (i + 1) n false b
+    else
+      toPascalLoop s (i + 1) n true b
+
+-- ---- Type Formatting & Bound Extraction ----
+
+fn dummyAdtInfo : Unit -> @typ.AdtInfo
+fn dummyAdtInfo () =
+  @typ.AdtInfo {
+    id = @typ.DefId { pkg = -1, name = "" },
+    vis = @syn.VisPrivate,
+    typeParams = [],
+    variants = [],
+    derivesSchema = false,
+    isFiberLocal = false,
+    span = @syn.Span { file = "", line = 1, col = 1 }
+  }
+
+fn dummyRefiInfo : Unit -> @typ.RefinementInfo
+fn dummyRefiInfo () =
+  @typ.RefinementInfo {
+    id = @typ.DefId { pkg = -1, name = "" },
+    vis = @syn.VisPrivate,
+    baseTy = @typ.TInt,
+    predicate = @syn.EBool true (@syn.Span { file = "", line = 1, col = 1 }),
+    derivesSchema = false,
+    isFiberLocal = false,
+    span = @syn.Span { file = "", line = 1, col = 1 }
+  }
+
+fn dummyRecordInfo : Unit -> @typ.RecordInfo
+fn dummyRecordInfo () =
+  @typ.RecordInfo {
+    id = @typ.DefId { pkg = -1, name = "" },
+    name = "",
+    vis = @syn.VisPrivate,
+    typeParams = [],
+    fieldNames = [],
+    fieldTys = [],
+    fieldIndex = @mutableMap.new (),
+    derivesSchema = false,
+    isFiberLocal = false,
+    span = @syn.Span { file = "", line = 1, col = 1 }
+  }
+
+fn formatTyList : List @typ.Ty -> String -> Int -> Int -> MutableBuffer -> Unit
+fn formatTyList ts sep i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf sep else ()
+    let _ = @mutableBuffer.pushStr buf (formatTy (@list.get ts i))
+    formatTyList ts sep (i + 1) n buf
+
+fn formatTyAtomList : List @typ.Ty -> Int -> Int -> MutableBuffer -> Unit
+fn formatTyAtomList ts i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf " " else ()
+    let _ = @mutableBuffer.pushStr buf (formatTyAtom (@list.get ts i))
+    formatTyAtomList ts (i + 1) n buf
+
+fn formatAnonFields : List (String, @typ.Ty) -> Int -> Int -> MutableBuffer -> Unit
+fn formatAnonFields fs i n buf =
+  if i >= n then ()
+  else
+    let (fname, fty) = @list.get fs i
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (fname ++ ": " ++ formatTy fty)
+    formatAnonFields fs (i + 1) n buf
+
+pub fn formatTyAtom : @typ.Ty -> String
+pub fn formatTyAtom t =
+  match t with
+    | @typ.TInt -> "Int"
+    | @typ.TBool -> "Bool"
+    | @typ.TString -> "String"
+    | @typ.TUnit -> "Unit"
+    | @typ.TNever -> "Never"
+    | @typ.TRef -> "Ref"
+    | @typ.TMutableBuffer -> "MutableBuffer"
+    | @typ.TSchedule -> "Schedule"
+    | @typ.TSemaphore -> "Semaphore"
+    | @typ.TVar i -> "t" ++ @int.toString i
+    | @typ.TParam s -> s
+    | @typ.TNamed d -> d.name
+    | @typ.TRefined d _ -> d.name
+    | @typ.TError d -> d.name
+    | @typ.TOpTable _ -> "OpTable"
+    | @typ.TLayer _ _ _ -> "Layer"
+    | @typ.TTuple _ -> formatTy t
+    | @typ.TAnonRecord _ -> formatTy t
+    | @typ.TApplied _ args ->
+      if @list.len args == 0 then formatTy t
+      else "(" ++ formatTy t ++ ")"
+    | _ -> "(" ++ formatTy t ++ ")"
+
+pub fn formatTy : @typ.Ty -> String
+pub fn formatTy t =
+  match t with
+    | @typ.TInt -> "Int"
+    | @typ.TBool -> "Bool"
+    | @typ.TString -> "String"
+    | @typ.TUnit -> "Unit"
+    | @typ.TNever -> "Never"
+    | @typ.TRef -> "Ref"
+    | @typ.TMutableBuffer -> "MutableBuffer"
+    | @typ.TSchedule -> "Schedule"
+    | @typ.TSemaphore -> "Semaphore"
+    | @typ.TVar i -> "t" ++ @int.toString i
+    | @typ.TParam s -> s
+    | @typ.TTuple ts ->
+      let b = @mutableBuffer.new ()
+      let _ = @mutableBuffer.pushStr b "("
+      let _ = formatTyList ts ", " 0 (@list.len ts) b
+      let _ = @mutableBuffer.pushStr b ")"
+      @mutableBuffer.toString b
+    | @typ.TAnonRecord fs ->
+      if @list.len fs == 0 then "{}"
+      else
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b "{ "
+        let _ = formatAnonFields fs 0 (@list.len fs) b
+        let _ = @mutableBuffer.pushStr b " }"
+        @mutableBuffer.toString b
+    | @typ.TComptime inner -> "Comptime " ++ formatTyAtom inner
+    | @typ.TList inner -> "List " ++ formatTyAtom inner
+    | @typ.TArray inner -> "Array " ++ formatTyAtom inner
+    | @typ.TMap k v -> "Map " ++ formatTyAtom k ++ " " ++ formatTyAtom v
+    | @typ.TSet inner -> "Set " ++ formatTyAtom inner
+    | @typ.TMutableArray inner -> "MutableArray " ++ formatTyAtom inner
+    | @typ.TMutableMap k v -> "MutableMap " ++ formatTyAtom k ++ " " ++ formatTyAtom v
+    | @typ.TMutableSet inner -> "MutableSet " ++ formatTyAtom inner
+    | @typ.TSlab inner -> "Slab " ++ formatTyAtom inner
+    | @typ.TDeferred inner -> "Deferred " ++ formatTyAtom inner
+    | @typ.TQueue inner -> "Queue " ++ formatTyAtom inner
+    | @typ.TFiber inner _ -> "Fiber " ++ formatTyAtom inner
+    | @typ.TNamed d -> d.name
+    | @typ.TApplied d args ->
+      if @list.len args == 0 then d.name
+      else
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b (d.name ++ " ")
+        let _ = formatTyAtomList args 0 (@list.len args) b
+        @mutableBuffer.toString b
+    | @typ.TRefined d _ -> d.name
+    | @typ.TError d -> d.name
+    | @typ.TOpTable _ -> "OpTable"
+    | @typ.TLayer _ _ _ -> "Layer"
+    | @typ.TFn ps ret _ ->
+      if @list.len ps == 0 then "Unit -> " ++ formatTy ret
+      else if @list.len ps == 1 then formatTyAtom (@list.get ps 0) ++ " -> " ++ formatTy ret
+      else
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b "("
+        let _ = formatTyList ps ", " 0 (@list.len ps) b
+        let _ = @mutableBuffer.pushStr b (") -> " ++ formatTy ret)
+        @mutableBuffer.toString b
+
+fn isZeroPayloadVariants : List @typ.VariantInfo -> Int -> Int -> Bool
+fn isZeroPayloadVariants vs i n =
+  if i >= n then true
+  else
+    let v = @list.get vs i
+    if v.arity != 0 || @list.len v.fieldTys != 0 then false
+    else isZeroPayloadVariants vs (i + 1) n
+
+pub fn isZeroPayloadAdt : @typ.AdtInfo -> Bool
+pub fn isZeroPayloadAdt adt =
+  let n = @list.len adt.variants
+  n > 0 && isZeroPayloadVariants adt.variants 0 n
+
+fn adtVariantNames : List @typ.VariantInfo -> Int -> Int -> MutableArray String -> List String
+fn adtVariantNames vs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.get vs i).name
+    adtVariantNames vs (i + 1) n out
+
+fn extractConstInt : @syn.Expr -> (Bool, Int)
+fn extractConstInt e =
+  match e with
+    | @syn.EInt n _ -> (true, n)
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg ->
+          match inner with
+            | @syn.EInt n _ -> (true, 0 - n)
+            | _ -> (false, 0)
+        | _ -> (false, 0)
+    | _ -> (false, 0)
+
+fn isSelfVar : @syn.Expr -> Bool
+fn isSelfVar e =
+  match e with
+    | @syn.EVar q -> @str.len q.alias == 0 && q.name == "self"
+    | _ -> false
+
+fn mergeBounds : (Bool, Int, Bool, Int) -> (Bool, Int, Bool, Int) -> (Bool, Int, Bool, Int)
+fn mergeBounds a b =
+  let (aHasLo, aLo, aHasHi, aHi) = a
+  let (bHasLo, bLo, bHasHi, bHi) = b
+  let (hasLo, lo) =
+    if aHasLo && bHasLo then (true, if bLo > aLo then bLo else aLo)
+    else if aHasLo then (true, aLo)
+    else (bHasLo, bLo)
+  let (hasHi, hi) =
+    if aHasHi && bHasHi then (true, if bHi < aHi then bHi else aHi)
+    else if aHasHi then (true, aHi)
+    else (bHasHi, bHi)
+  (hasLo, lo, hasHi, hi)
+
+pub fn extractIntRefinementBounds : @syn.Expr -> (Bool, Int, Bool, Int)
+pub fn extractIntRefinementBounds e =
+  match e with
+    | @syn.EBinary op lhs rhs _ ->
+      match op with
+        | @syn.OpAnd ->
+          mergeBounds (extractIntRefinementBounds lhs) (extractIntRefinementBounds rhs)
+        | @syn.OpGe ->
+          let (okR, r) = extractConstInt rhs
+          let (okL, l) = extractConstInt lhs
+          if isSelfVar lhs && okR then (true, r, false, 0)
+          else if okL && isSelfVar rhs then (false, 0, true, l)
+          else (false, 0, false, 0)
+        | @syn.OpGt ->
+          let (okR, r) = extractConstInt rhs
+          let (okL, l) = extractConstInt lhs
+          if isSelfVar lhs && okR then (true, r + 1, false, 0)
+          else if okL && isSelfVar rhs then (false, 0, true, l - 1)
+          else (false, 0, false, 0)
+        | @syn.OpLe ->
+          let (okR, r) = extractConstInt rhs
+          let (okL, l) = extractConstInt lhs
+          if isSelfVar lhs && okR then (false, 0, true, r)
+          else if okL && isSelfVar rhs then (true, l, false, 0)
+          else (false, 0, false, 0)
+        | @syn.OpLt ->
+          let (okR, r) = extractConstInt rhs
+          let (okL, l) = extractConstInt lhs
+          if isSelfVar lhs && okR then (false, 0, true, r - 1)
+          else if okL && isSelfVar rhs then (true, l + 1, false, 0)
+          else (false, 0, false, 0)
+        | @syn.OpEq ->
+          let (okR, r) = extractConstInt rhs
+          let (okL, l) = extractConstInt lhs
+          if isSelfVar lhs && okR then (true, r, true, r)
+          else if okL && isSelfVar rhs then (true, l, true, l)
+          else (false, 0, false, 0)
+        | _ -> (false, 0, false, 0)
+    | _ -> (false, 0, false, 0)
+
+-- ---- Managed TKY-SYNC Block Rendering ----
+
+fn syncBeginMarker : String -> String
+fn syncBeginMarker pkgPath = "// === TKY-SYNC:BEGIN " ++ pkgPath ++ " ==="
+
+fn syncEndMarker : Unit -> String
+fn syncEndMarker () = "// === TKY-SYNC:END ==="
+
+fn pushAdtSyncLines : @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray String -> Unit
+fn pushAdtSyncLines pkg names i n out =
+  if i >= n then ()
+  else
+    let nm = @list.get names i
+    let adt = @mutableMap.getOr pkg.adts nm (dummyAdtInfo ())
+    let _ =
+      if isZeroPayloadAdt adt then
+        let vars = adtVariantNames adt.variants 0 (@list.len adt.variants) (@mutableArray.new ())
+        let bPipe = @mutableBuffer.new ()
+        let _ = joinWith vars " | " 0 (@list.len vars) bPipe
+        let bComma = @mutableBuffer.new ()
+        let _ = joinWith vars ", " 0 (@list.len vars) bComma
+        let _ = @mutableArray.push out ("// @tky-adt " ++ nm ++ " = " ++ @mutableBuffer.toString bPipe)
+        @mutableArray.push out ("enum " ++ nm ++ " { " ++ @mutableBuffer.toString bComma ++ " }")
+      else ()
+    pushAdtSyncLines pkg names (i + 1) n out
+
+fn pushRefiSyncLines : @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray String -> Unit
+fn pushRefiSyncLines pkg names i n out =
+  if i >= n then ()
+  else
+    let nm = @list.get names i
+    let refi = @mutableMap.getOr pkg.refinements nm (dummyRefiInfo ())
+    let _ =
+      match refi.baseTy with
+        | @typ.TInt ->
+          let (hasLo, lo, hasHi, hi) = extractIntRefinementBounds refi.predicate
+          if hasLo && hasHi then
+            @mutableArray.push out ("// @tky-refinement " ++ nm ++ " : Int [" ++ @int.toString lo ++ ".." ++ @int.toString hi ++ "]")
+          else
+            @mutableArray.push out ("// @tky-refinement " ++ nm ++ " : Int")
+        | _ -> ()
+    pushRefiSyncLines pkg names (i + 1) n out
+
+fn pushRecordFieldsBuf : List String -> List @typ.Ty -> Int -> Int -> MutableBuffer -> Unit
+fn pushRecordFieldsBuf fnames ftys i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@list.get fnames i ++ ": " ++ formatTy (@list.get ftys i))
+    pushRecordFieldsBuf fnames ftys (i + 1) n buf
+
+fn pushRecordSyncLines : @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray String -> Unit
+fn pushRecordSyncLines pkg names i n out =
+  if i >= n then ()
+  else
+    let nm = @list.get names i
+    let rec = @mutableMap.getOr pkg.records nm (dummyRecordInfo ())
+    let fnCount = @list.len rec.fieldNames
+    let line =
+      if fnCount == 0 then
+        "// @tky-record " ++ nm ++ " {}"
+      else
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr b ("// @tky-record " ++ nm ++ " { ")
+        let _ = pushRecordFieldsBuf rec.fieldNames rec.fieldTys 0 fnCount b
+        let _ = @mutableBuffer.pushStr b " }"
+        @mutableBuffer.toString b
+    let _ = @mutableArray.push out line
+    pushRecordSyncLines pkg names (i + 1) n out
+
+pub fn renderSyncBlockLines : @typ.CheckedPkg -> List String
+pub fn renderSyncBlockLines pkg =
+  let out = @mutableArray.new ()
+  let _ = @mutableArray.push out (syncBeginMarker pkg.path)
+  let _ = @mutableArray.push out "// Generated from .tky types; run `tky prove <dir>` to refresh."
+  let adtNames = sortStrings (@mutableMap.keys pkg.adts)
+  let _ = pushAdtSyncLines pkg adtNames 0 (@list.len adtNames) out
+  let refiNames = sortStrings (@mutableMap.keys pkg.refinements)
+  let _ = pushRefiSyncLines pkg refiNames 0 (@list.len refiNames) out
+  let recNames = sortStrings (@mutableMap.keys pkg.records)
+  let _ = pushRecordSyncLines pkg recNames 0 (@list.len recNames) out
+  let _ = @mutableArray.push out (syncEndMarker ())
+  @mutableArray.toList out
+
+fn appendIndentedLines : List String -> String -> Int -> Int -> MutableBuffer -> Unit
+fn appendIndentedLines lines indent i n buf =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (indent ++ @list.get lines i)
+    appendIndentedLines lines indent (i + 1) n buf
+
+pub fn renderSyncBlockForPkg : @typ.CheckedPkg -> String
+pub fn renderSyncBlockForPkg pkg =
+  let lines = renderSyncBlockLines pkg
+  let b = @mutableBuffer.new ()
+  let _ = appendIndentedLines lines "" 0 (@list.len lines) b
+  @mutableBuffer.toString b
+
+fn findFirstZeroPayloadAdt : @typ.CheckedPkg -> List String -> Int -> Int -> (Bool, String, String)
+fn findFirstZeroPayloadAdt pkg names i n =
+  if i >= n then (false, "", "")
+  else
+    let nm = @list.get names i
+    let adt = @mutableMap.getOr pkg.adts nm (dummyAdtInfo ())
+    if isZeroPayloadAdt adt then
+      (true, nm, (@list.get adt.variants 0).name)
+    else
+      findFirstZeroPayloadAdt pkg names (i + 1) n
+
+pub fn renderSyncSkeleton : @typ.CheckedPkg -> String
+pub fn renderSyncSkeleton pkg =
+  let specName = toPascalCase (lastPathSegment pkg.path)
+  let syncLines = renderSyncBlockLines pkg
+  let adtNames = sortStrings (@mutableMap.keys pkg.adts)
+  let (hasAdt, adtName, firstVar) = findFirstZeroPayloadAdt pkg adtNames 0 (@list.len adtNames)
+  let b = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr b "fsl 5\n\n"
+  let _ = @mutableBuffer.pushStr b ("spec " ++ specName ++ " {\n")
+  let _ = appendIndentedLines syncLines "  " 0 (@list.len syncLines) b
+  let _ = @mutableBuffer.pushStr b "\n\n"
+  let _ =
+    if hasAdt then
+      let _ = @mutableBuffer.pushStr b "  state {\n"
+      let _ = @mutableBuffer.pushStr b ("    status: " ++ adtName ++ "\n")
+      let _ = @mutableBuffer.pushStr b "  }\n\n"
+      let _ = @mutableBuffer.pushStr b "  init {\n"
+      let _ = @mutableBuffer.pushStr b ("    status = " ++ firstVar ++ "\n")
+      @mutableBuffer.pushStr b "  }\n"
+    else
+      let _ = @mutableBuffer.pushStr b "  state {\n    ready: Bool\n  }\n\n"
+      @mutableBuffer.pushStr b "  init {\n    ready = false\n  }\n"
+  let _ = @mutableBuffer.pushStr b "}\n"
+  @mutableBuffer.toString b
+
+-- ---- Sync & Drift Detection Helpers ----
+
+fn findLineIdx : List String -> String -> Int -> Int -> Int
+fn findLineIdx lines needleTrimmed i n =
+  if i >= n then -1
+  else if @str.trim (@list.get lines i) == needleTrimmed then i
+  else findLineIdx lines needleTrimmed (i + 1) n
+
+fn hasAnySyncMarker : List String -> Int -> Int -> Bool
+fn hasAnySyncMarker lines i n =
+  if i >= n then false
+  else
+    let t = @str.trim (@list.get lines i)
+    if @str.startsWith t "// === TKY-SYNC:BEGIN " then true
+    else hasAnySyncMarker lines (i + 1) n
+
+fn collectFslFilesInDir : String -> Result (List String) String ! [IoError] with { Fs }
+fn collectFslFilesInDir dir =
+  if @str.len dir == 0 || not (@fs.exists dir) || not (@fs.isDir dir) then
+    Ok []
+  else
+    let entries = @fs.listDir dir
+    let out = @mutableArray.new ()
+    let _ = pushFslEntries dir entries 0 (@list.len entries) out
+    Ok (sortStrings (@mutableArray.toList out))
+
+fn pushFslEntries : String -> List String -> Int -> Int -> MutableArray String -> Unit
+fn pushFslEntries dir entries i n out =
+  if i >= n then ()
+  else
+    let name = @list.get entries i
+    let _ =
+      if @str.endsWith name ".fsl" then
+        @mutableArray.push out (stripTrailingSlash dir ++ "/" ++ name)
+      else ()
+    pushFslEntries dir entries (i + 1) n out
+
+pub fn syncFslContent : @typ.CheckedPkg -> String -> Result (String, Bool) String
+pub fn syncFslContent pkg content =
+  let lines = @str.split content "\n"
+  let n = @list.len lines
+  let beginMarker = syncBeginMarker pkg.path
+  let startIdx = findLineIdx lines beginMarker 0 n
+  if startIdx < 0 then
+    Err "missing TKY-SYNC:BEGIN marker"
+  else
+    let endIdx = findLineIdx lines (syncEndMarker ()) (startIdx + 1) n
+    if endIdx < 0 then
+      Err ("unterminated TKY-SYNC block for " ++ pkg.path)
+    else
+      let indent = leadingWsOf (@list.get lines startIdx)
+      let replacement = renderSyncBlockLines pkg
+      let outLines = @mutableArray.new ()
+      let _ = pushRangeLines lines 0 startIdx outLines
+      let _ = pushIndentedToArray replacement indent 0 (@list.len replacement) outLines
+      let _ = pushRangeLines lines (endIdx + 1) n outLines
+      let b = @mutableBuffer.new ()
+      let outList = @mutableArray.toList outLines
+      let _ = joinWith outList "\n" 0 (@list.len outList) b
+      let nextContent = @mutableBuffer.toString b
+      Ok (nextContent, nextContent != content)
+
+fn pushRangeLines : List String -> Int -> Int -> MutableArray String -> Unit
+fn pushRangeLines lines i stop out =
+  if i >= stop then ()
+  else
+    let _ = @mutableArray.push out (@list.get lines i)
+    pushRangeLines lines (i + 1) stop out
+
+fn pushIndentedToArray : List String -> String -> Int -> Int -> MutableArray String -> Unit
+fn pushIndentedToArray lines indent i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (indent ++ @list.get lines i)
+    pushIndentedToArray lines indent (i + 1) n out
+
+fn trySyncExistingFiles : @typ.CheckedPkg -> List String -> Int -> Int -> Result (Bool, SyncFslResult) String ! [IoError] with { Fs }
+fn trySyncExistingFiles pkg files i n =
   if i >= n then
-    ()
-  else (
-    let st = @list.get steps i
-    let _ = @mutableBuffer.pushStr buf ("  action " ++ st.name ++ "() {\n")
-    let _ = @mutableBuffer.pushStr buf ("    requires status == " ++ st.fromState ++ "\n")
-    let _ = @mutableBuffer.pushStr buf "    prev_status = status\n"
-    let _ = @mutableBuffer.pushStr buf ("    status = " ++ st.toState ++ "\n")
-    let _ = @mutableBuffer.pushStr buf "    has_stepped = true\n"
-    let _ = @mutableBuffer.pushStr buf ("    ensures status == " ++ st.toState ++ "\n")
-    let _ = @mutableBuffer.pushStr buf "  }\n\n"
-    emitSteps steps (i + 1) n buf
-  )
+    Ok (false, SyncFslResult { pkgPath = pkg.path, fslPath = "", created = false, updated = false })
+  else
+    let fp = @list.get files i
+    let content = @fs.readFile fp
+    let lines = @str.split content "\n"
+    let startIdx = findLineIdx lines (syncBeginMarker pkg.path) 0 (@list.len lines)
+    if startIdx >= 0 then
+      match syncFslContent pkg content with
+        | Err msg -> Err (fp ++ ": " ++ msg)
+        | Ok pair ->
+          let (nextContent, changed) = pair
+          let _ = if changed then @fs.writeFile fp nextContent else ()
+          Ok (true, SyncFslResult { pkgPath = pkg.path, fslPath = fp, created = false, updated = changed })
+    else
+      trySyncExistingFiles pkg files (i + 1) n
 
-fn emitInvariants : List FlowInvariant -> Int -> Int -> MutableBuffer -> Unit
-fn emitInvariants invs i n buf =
+pub fn syncPackageFsl : @typ.CheckedPkg -> String -> Result SyncFslResult String ! [IoError] with { Fs }
+pub fn syncPackageFsl pkg targetDirOverride =
+  let effDir =
+    if @str.len (@str.trim targetDirOverride) > 0 then stripTrailingSlash (@str.trim targetDirOverride)
+    else stripTrailingSlash pkg.dir
+  match collectFslFilesInDir effDir with
+    | Err msg -> Err msg
+    | Ok fslFiles ->
+      match trySyncExistingFiles pkg fslFiles 0 (@list.len fslFiles) with
+        | Err msg -> Err msg
+        | Ok pair ->
+          let (matched, res) = pair
+          if matched then
+            Ok res
+          else
+            let _ = @fs.mkdirAll effDir
+            let outPath = effDir ++ "/" ++ sanitizePkgFileStem pkg.path ++ ".fsl"
+            let skel = renderSyncSkeleton pkg
+            let _ = @fs.writeFile outPath skel
+            Ok (SyncFslResult { pkgPath = pkg.path, fslPath = outPath, created = true, updated = false })
+
+fn matchesTargetStdPkg : @typ.CheckedPkg -> String -> Bool
+fn matchesTargetStdPkg pkg normTarget =
+  if @str.len normTarget == 0 then false
+  else
+    let normPkgDir = stripTrailingSlash pkg.dir
+    normTarget == "std"
+      || @str.endsWith normTarget "/std"
+      || normPkgDir == normTarget
+      || pkg.path == normTarget
+      || @str.endsWith normTarget ("/" ++ pkg.path)
+
+fn selectNonStdPkgs : List @typ.CheckedPkg -> Int -> Int -> MutableArray @typ.CheckedPkg -> List @typ.CheckedPkg
+fn selectNonStdPkgs pkgs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let p = @list.get pkgs i
+    let _ = if not p.isStd then @mutableArray.push out p else ()
+    selectNonStdPkgs pkgs (i + 1) n out
+
+fn selectMatchingStdPkgs : List @typ.CheckedPkg -> String -> Int -> Int -> MutableArray @typ.CheckedPkg -> List @typ.CheckedPkg
+fn selectMatchingStdPkgs pkgs normTarget i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let p = @list.get pkgs i
+    let _ = if p.isStd && matchesTargetStdPkg p normTarget then @mutableArray.push out p else ()
+    selectMatchingStdPkgs pkgs normTarget (i + 1) n out
+
+pub fn selectTargetPackages : @typ.CheckedWorkspace -> String -> List @typ.CheckedPkg
+pub fn selectTargetPackages ws targetDir =
+  let normTarget = stripTrailingSlash (@str.trim targetDir)
+  let stdMatches = selectMatchingStdPkgs ws.packages normTarget 0 (@list.len ws.packages) (@mutableArray.new ())
+  if @list.len stdMatches > 0 then
+    stdMatches
+  else
+    selectNonStdPkgs ws.packages 0 (@list.len ws.packages) (@mutableArray.new ())
+
+fn syncPkgsLoop : List @typ.CheckedPkg -> Int -> Int -> MutableArray SyncFslResult -> List SyncFslResult ! [IoError] with { Fs }
+fn syncPkgsLoop pkgs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let pkg = @list.get pkgs i
+    match syncPackageFsl pkg pkg.dir with
+      | Err msg -> raise (IoError { message = "sync-fsl failed for " ++ pkg.path ++ ": " ++ msg })
+      | Ok res ->
+        let _ = @mutableArray.push out res
+        syncPkgsLoop pkgs (i + 1) n out
+
+fn syncExistingPkgsLoop : List @typ.CheckedPkg -> Int -> Int -> MutableArray SyncFslResult -> List SyncFslResult ! [IoError] with { Fs }
+fn syncExistingPkgsLoop pkgs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let pkg = @list.get pkgs i
+    let _ =
+      match collectFslFilesInDir pkg.dir with
+        | Err msg -> raise (IoError { message = "sync-fsl failed for " ++ pkg.path ++ ": " ++ msg })
+        | Ok fslFiles ->
+          match trySyncExistingFiles pkg fslFiles 0 (@list.len fslFiles) with
+            | Err msg -> raise (IoError { message = "sync-fsl failed for " ++ pkg.path ++ ": " ++ msg })
+            | Ok pair ->
+              let (matched, res) = pair
+              if matched then @mutableArray.push out res else ()
+    syncExistingPkgsLoop pkgs (i + 1) n out
+
+pub fn syncExistingWorkspaceFslForDir : @typ.CheckedWorkspace -> String -> List SyncFslResult ! [IoError] with { Fs }
+pub fn syncExistingWorkspaceFslForDir ws targetDir =
+  let targets = selectTargetPackages ws targetDir
+  syncExistingPkgsLoop targets 0 (@list.len targets) (@mutableArray.new ())
+
+pub fn syncWorkspaceFslForDir : @typ.CheckedWorkspace -> String -> List SyncFslResult ! [IoError] with { Fs }
+pub fn syncWorkspaceFslForDir ws targetDir =
+  let targets = selectTargetPackages ws targetDir
+  syncPkgsLoop targets 0 (@list.len targets) (@mutableArray.new ())
+
+pub fn syncWorkspaceFsl : @typ.CheckedWorkspace -> List SyncFslResult ! [IoError] with { Fs }
+pub fn syncWorkspaceFsl ws =
+  syncWorkspaceFslForDir ws ""
+
+-- ---- Rule A (managed TKY-SYNC block) & Rule B (unmarked enum mismatch) ----
+
+fn compareBlockLines : List String -> Int -> Int -> List String -> Int -> Int -> (Bool, String)
+fn compareBlockLines actualLines aIdx aEnd expected j expLen =
+  let aLen = aEnd - aIdx + 1
+  if j >= expLen && j >= aLen then
+    (true, "")
+  else if j >= expLen then
+    let actLine = @str.trim (@list.get actualLines (aIdx + j))
+    (false, "expected <end>, actual `" ++ actLine ++ "`")
+  else if j >= aLen then
+    let expLine = @list.get expected j
+    (false, "expected `" ++ expLine ++ "`, actual <end>")
+  else
+    let actLine = @str.trim (@list.get actualLines (aIdx + j))
+    let expLine = @list.get expected j
+    if actLine == expLine then
+      compareBlockLines actualLines aIdx aEnd expected (j + 1) expLen
+    else
+      (false, "expected `" ++ expLine ++ "`, actual `" ++ actLine ++ "`")
+
+fn stripCommentsJoin : List String -> Int -> Int -> MutableBuffer -> Unit
+fn stripCommentsJoin lines i n buf =
+  if i >= n then ()
+  else
+    let stripped = stripLineComment (@list.get lines i)
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 32 else ()
+    let _ = @mutableBuffer.pushStr buf stripped
+    stripCommentsJoin lines (i + 1) n buf
+
+fn parseEnumVariants : String -> List String
+fn parseEnumVariants body =
+  let rawParts = @str.split body ","
+  let out = @mutableArray.new ()
+  let _ = pushNonEmptyTrimmed rawParts 0 (@list.len rawParts) out
+  @mutableArray.toList out
+
+fn pushNonEmptyTrimmed : List String -> Int -> Int -> MutableArray String -> Unit
+fn pushNonEmptyTrimmed parts i n out =
+  if i >= n then ()
+  else
+    let tok = @str.trim (@list.get parts i)
+    let _ = if @str.len tok > 0 then @mutableArray.push out tok else ()
+    pushNonEmptyTrimmed parts (i + 1) n out
+
+fn findCharFrom : String -> Int -> Int -> Int -> Int
+fn findCharFrom s ch i n =
+  if i >= n then -1
+  else if @str.byteAt s i == ch then i
+  else findCharFrom s ch (i + 1) n
+
+fn isWordBoundaryByte : Int -> Bool
+fn isWordBoundaryByte b = not (isIdentCharByte b)
+
+fn parseEnumsFromFlat : String -> Int -> Int -> MutableArray (String, List String) -> List (String, List String)
+fn parseEnumsFromFlat flat i n out =
+  if i + 5 >= n then @mutableArray.toList out
+  else
+    let prevOk = if i == 0 then true else isWordBoundaryByte (@str.byteAt flat (i - 1))
+    let isEnumKw =
+      prevOk
+        && @str.byteAt flat i == 101
+        && @str.byteAt flat (i + 1) == 110
+        && @str.byteAt flat (i + 2) == 117
+        && @str.byteAt flat (i + 3) == 109
+        && isWordBoundaryByte (@str.byteAt flat (i + 4))
+    if not isEnumKw then
+      parseEnumsFromFlat flat (i + 1) n out
+    else
+      let wsStart = skipWsFlat flat (i + 4) n
+      let nameEnd = scanIdentEnd flat wsStart n
+      if nameEnd <= wsStart then
+        parseEnumsFromFlat flat (i + 4) n out
+      else
+        let enumName = @str.slice flat wsStart nameEnd
+        let afterName = skipWsFlat flat nameEnd n
+        if afterName < n && @str.byteAt flat afterName == 123 then
+          let closeIdx = findCharFrom flat 125 (afterName + 1) n
+          if closeIdx > afterName then
+            let body = @str.slice flat (afterName + 1) closeIdx
+            let vars = parseEnumVariants body
+            let _ = @mutableArray.push out (enumName, vars)
+            parseEnumsFromFlat flat (closeIdx + 1) n out
+          else
+            @mutableArray.toList out
+        else
+          parseEnumsFromFlat flat nameEnd n out
+
+fn skipWsFlat : String -> Int -> Int -> Int
+fn skipWsFlat s i n =
+  if i >= n then i
+  else
+    let b = @str.byteAt s i
+    if b == 32 || b == 9 || b == 10 || b == 13 then skipWsFlat s (i + 1) n
+    else i
+
+fn scanIdentEnd : String -> Int -> Int -> Int
+fn scanIdentEnd s i n =
+  if i >= n then i
+  else if isIdentCharByte (@str.byteAt s i) then scanIdentEnd s (i + 1) n
+  else i
+
+fn strListsEqual : List String -> List String -> Int -> Int -> Int -> Bool
+fn strListsEqual a b i na nb =
+  if na != nb then false
+  else if i >= na then true
+  else if @list.get a i != @list.get b i then false
+  else strListsEqual a b (i + 1) na nb
+
+fn formatPipeList : List String -> String
+fn formatPipeList xs =
+  let b = @mutableBuffer.new ()
+  let _ = joinWith xs " | " 0 (@list.len xs) b
+  @mutableBuffer.toString b
+
+fn checkUnmarkedEnums : @typ.CheckedPkg -> String -> List (String, List String) -> Int -> Int -> FslCheckResult
+fn checkUnmarkedEnums pkg fslPath enums i n =
   if i >= n then
-    ()
-  else (
-    let inv = @list.get invs i
-    let _ = @mutableBuffer.pushStr buf ("  invariant " ++ inv.name ++ " {\n")
-    let _ = @mutableBuffer.pushStr buf ("    " ++ inv.expr ++ "\n")
-    let _ = @mutableBuffer.pushStr buf "  }\n\n"
-    emitInvariants invs (i + 1) n buf
-  )
-
-fn emitTerminals : List String -> Int -> Int -> MutableBuffer -> Unit
-fn emitTerminals terms i n buf =
-  if i >= n then
-    ()
-  else (
-    let t = @list.get terms i
-    let _ = @mutableBuffer.pushStr buf ("  reachable Reach_" ++ t ++ " {\n")
-    let _ = @mutableBuffer.pushStr buf ("    status == " ++ t ++ "\n")
-    let _ = @mutableBuffer.pushStr buf "  }\n\n"
-    emitTerminals terms (i + 1) n buf
-  )
-
-pub fn emitFsl5 : FlowSpec -> String
-pub fn emitFsl5 spec =
-  let buf = @mutableBuffer.new ()
-  let _ = @mutableBuffer.pushStr buf "fsl 5\n"
-  let _ = @mutableBuffer.pushStr buf ("// Auto-generated by selfhost_ext/prove from flow `" ++ spec.name ++ "`\n")
-  let _ = @mutableBuffer.pushStr buf ("spec " ++ spec.name ++ " {\n")
-  let _ = @mutableBuffer.pushStr buf ("  enum " ++ spec.adtName ++ " { ")
-  let _ = joinComma spec.variants 0 (@list.len spec.variants) buf
-  let _ = @mutableBuffer.pushStr buf " }\n\n"
-  let _ = @mutableBuffer.pushStr buf "  state {\n"
-  let _ = @mutableBuffer.pushStr buf ("    status: " ++ spec.adtName ++ ",\n")
-  let _ = @mutableBuffer.pushStr buf ("    prev_status: " ++ spec.adtName ++ ",\n")
-  let _ = @mutableBuffer.pushStr buf "    has_stepped: Bool\n"
-  let _ = @mutableBuffer.pushStr buf "  }\n\n"
-  let _ = @mutableBuffer.pushStr buf "  init {\n"
-  let _ = @mutableBuffer.pushStr buf ("    status = " ++ spec.initState ++ "\n")
-  let _ = @mutableBuffer.pushStr buf ("    prev_status = " ++ spec.initState ++ "\n")
-  let _ = @mutableBuffer.pushStr buf "    has_stepped = false\n"
-  let _ = @mutableBuffer.pushStr buf "  }\n\n"
-  let _ = emitSteps spec.steps 0 (@list.len spec.steps) buf
-  let _ = emitInvariants spec.invariants 0 (@list.len spec.invariants) buf
-  let _ = emitTerminals spec.terminals 0 (@list.len spec.terminals) buf
-  let _ = @mutableBuffer.pushStr buf "}\n"
-  @mutableBuffer.toString buf
-
-pub fn verifyFlow : FlowSpec -> String -> FlowProofResult ! [IoError] with { Fs, Proc }
-pub fn verifyFlow spec fslPath =
-  let src = emitFsl5 spec
-  let _ = @fs.writeFile fslPath src
-  let fslc = defaultFslcPath ()
-  let (chkCode, chkOut, chkErr) = @proc.capture fslc ["check", fslPath]
-  if chkCode != 0 then
-    FlowProofResult {
-      flowName = spec.name,
-      passed = false,
-      exitCode = chkCode,
-      fslSource = src,
-      stdout = chkOut,
-      stderr = chkErr
+    FslCheckResult {
+      pkgPath = pkg.path,
+      fslPath = fslPath,
+      kind = "drift",
+      passed = true,
+      code = "",
+      message = "ok"
     }
   else
-    let (vCode, vOut, vErr) = @proc.capture fslc [
-      "verify",
-      "--engine", "explicit",
-      "--deadlock", "ignore",
-      "--vacuity", "error",
-      fslPath
-    ]
-    let ok = vCode == 0 && @str.contains vOut "\"result\": \"proved\""
-    FlowProofResult {
-      flowName = spec.name,
-      passed = ok,
-      exitCode = vCode,
-      fslSource = src,
-      stdout = vOut,
-      stderr = vErr
+    let (eName, eVars) = @list.get enums i
+    if @mutableMap.has pkg.adts eName then
+      let adt = @mutableMap.getOr pkg.adts eName (dummyAdtInfo ())
+      if isZeroPayloadAdt adt then
+        let expectedVars = adtVariantNames adt.variants 0 (@list.len adt.variants) (@mutableArray.new ())
+        if not (strListsEqual expectedVars eVars 0 (@list.len expectedVars) (@list.len eVars)) then
+          FslCheckResult {
+            pkgPath = pkg.path,
+            fslPath = fslPath,
+            kind = "drift",
+            passed = false,
+            code = "TKY-FSL-001",
+            message = "TKY-FSL-001: enum `" ++ eName ++ "` in " ++ fslPath ++ " drifted from .tky ADT `" ++ eName ++ "` (expected " ++ formatPipeList expectedVars ++ ", actual " ++ formatPipeList eVars ++ "); run `tky prove " ++ pkg.dir ++ "`"
+          }
+        else
+          checkUnmarkedEnums pkg fslPath enums (i + 1) n
+      else
+        checkUnmarkedEnums pkg fslPath enums (i + 1) n
+    else
+      checkUnmarkedEnums pkg fslPath enums (i + 1) n
+
+pub fn checkFslSourceDrift : @typ.CheckedPkg -> String -> String -> FslCheckResult
+pub fn checkFslSourceDrift pkg fslPath content =
+  let lines = @str.split content "\n"
+  let n = @list.len lines
+  let beginMarker = syncBeginMarker pkg.path
+  let startIdx = findLineIdx lines beginMarker 0 n
+  if startIdx >= 0 then
+    let endIdx = findLineIdx lines (syncEndMarker ()) (startIdx + 1) n
+    if endIdx < 0 then
+      FslCheckResult {
+        pkgPath = pkg.path,
+        fslPath = fslPath,
+        kind = "drift",
+        passed = false,
+        code = "TKY-FSL-001",
+        message = "TKY-FSL-001: unterminated TKY-SYNC block in " ++ fslPath ++ "; run `tky prove " ++ pkg.dir ++ "`"
+      }
+    else
+      let expected = renderSyncBlockLines pkg
+      let (ok, diffMsg) = compareBlockLines lines startIdx endIdx expected 0 (@list.len expected)
+      if ok then
+        FslCheckResult {
+          pkgPath = pkg.path,
+          fslPath = fslPath,
+          kind = "drift",
+          passed = true,
+          code = "",
+          message = "synced"
+        }
+      else
+        FslCheckResult {
+          pkgPath = pkg.path,
+          fslPath = fslPath,
+          kind = "drift",
+          passed = false,
+          code = "TKY-FSL-001",
+          message = "TKY-FSL-001: managed TKY-SYNC block drift in " ++ fslPath ++ " (" ++ diffMsg ++ "); run `tky prove " ++ pkg.dir ++ "`"
+        }
+  else if hasAnySyncMarker lines 0 n then
+    FslCheckResult {
+      pkgPath = pkg.path,
+      fslPath = fslPath,
+      kind = "drift",
+      passed = true,
+      code = "",
+      message = "synced-other-pkg"
     }
+  else
+    let flatBuf = @mutableBuffer.new ()
+    let _ = stripCommentsJoin lines 0 n flatBuf
+    let flat = @mutableBuffer.toString flatBuf
+    let enums = parseEnumsFromFlat flat 0 (@str.len flat) (@mutableArray.new ())
+    checkUnmarkedEnums pkg fslPath enums 0 (@list.len enums)
+
+fn checkFilesForPkg : @typ.CheckedPkg -> List String -> Int -> Int -> String -> Bool -> MutableArray FslCheckResult -> Unit ! [IoError] with { Fs, Proc }
+fn checkFilesForPkg pkg files i n fslc hasFslc out =
+  if i >= n then ()
+  else
+    let fp = @list.get files i
+    let content = @fs.readFile fp
+    let driftRes = checkFslSourceDrift pkg fp content
+    let _ = @mutableArray.push out driftRes
+    let _ =
+      if hasFslc then
+        let (chkCode, chkOut, chkErr) = @proc.capture fslc ["check", fp]
+        let ok = chkCode == 0
+        let msg =
+          if ok then "ok"
+          else
+            let raw = if @str.len (@str.trim chkErr) > 0 then @str.trim chkErr else @str.trim chkOut
+            "fslc check failed (exit " ++ @int.toString chkCode ++ "): " ++ raw
+        let _ = @mutableArray.push out (FslCheckResult {
+          pkgPath = pkg.path,
+          fslPath = fp,
+          kind = "fslc-check",
+          passed = ok,
+          code = if ok then "" else "TKY-FSL-002",
+          message = msg
+        })
+        if ok then
+          let (vCode, vOut, vErr) = @proc.capture fslc ["verify", "--engine", "explicit", "--deadlock", "ignore", "--vacuity", "error", fp]
+          let vOk = vCode == 0
+          let vMsg =
+            if vOk then "ok"
+            else
+              let vRaw = if @str.len (@str.trim vErr) > 0 then @str.trim vErr else @str.trim vOut
+              "fslc verify failed (exit " ++ @int.toString vCode ++ "): " ++ vRaw
+          @mutableArray.push out (FslCheckResult {
+            pkgPath = pkg.path,
+            fslPath = fp,
+            kind = "fslc-verify",
+            passed = vOk,
+            code = if vOk then "" else "TKY-FSL-002",
+            message = vMsg
+          })
+        else ()
+      else ()
+    checkFilesForPkg pkg files (i + 1) n fslc hasFslc out
+
+fn checkPkgsDriftLoop : List @typ.CheckedPkg -> Int -> Int -> String -> Bool -> MutableArray FslCheckResult -> Unit ! [IoError] with { Fs, Proc }
+fn checkPkgsDriftLoop pkgs i n fslc hasFslc out =
+  if i >= n then ()
+  else
+    let pkg = @list.get pkgs i
+    let _ =
+      match collectFslFilesInDir pkg.dir with
+        | Err _ -> ()
+        | Ok files -> checkFilesForPkg pkg files 0 (@list.len files) fslc hasFslc out
+    checkPkgsDriftLoop pkgs (i + 1) n fslc hasFslc out
+
+pub fn checkWorkspaceFslDriftForDir : @typ.CheckedWorkspace -> String -> List FslCheckResult ! [IoError] with { Fs, Proc, Env }
+pub fn checkWorkspaceFslDriftForDir ws targetDir =
+  let fslc = resolveFslcPath ()
+  let hasFslc = @fs.exists fslc
+  let targets = selectTargetPackages ws targetDir
+  let out = @mutableArray.new ()
+  let _ = checkPkgsDriftLoop targets 0 (@list.len targets) fslc hasFslc out
+  @mutableArray.toList out
+
+pub fn checkWorkspaceFslDrift : @typ.CheckedWorkspace -> List FslCheckResult ! [IoError] with { Fs, Proc, Env }
+pub fn checkWorkspaceFslDrift ws =
+  checkWorkspaceFslDriftForDir ws ""

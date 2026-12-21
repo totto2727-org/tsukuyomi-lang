@@ -189,7 +189,8 @@ mod tests {
             }
         }
         assert_eq!(pos + 4, zlib.len(), "trailing bytes after zlib stream");
-        let stored_adler = u32::from_be_bytes([zlib[pos], zlib[pos + 1], zlib[pos + 2], zlib[pos + 3]]);
+        let stored_adler =
+            u32::from_be_bytes([zlib[pos], zlib[pos + 1], zlib[pos + 2], zlib[pos + 3]]);
         assert_eq!(stored_adler, adler32(&raw));
         raw
     }

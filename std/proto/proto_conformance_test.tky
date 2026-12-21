@@ -1,0 +1,1057 @@
+-- Co-located FSL 5 conformance suite (proto_conf) for std/proto.
+
+-- Conformance adapter wiring ProtoWireRoundtrip directly to real @proto codecs.
+
+record ProtoAdapterState {
+  stage : String,
+  knownCount : Int,
+  unknownCount : Int,
+  preservedUnknown : Int,
+  zigzagExact : Bool,
+  packedExact : Bool,
+  lastJson : @option.Option @json.JsonValue,
+  lastUnknowns : Array @proto.UnknownField
+}
+
+fn protoTestDesc : Unit -> @proto.ProtoDescriptor
+fn protoTestDesc () =
+  @proto.ProtoDescriptor {
+    name = "ConformanceMsg",
+    fields = @array.fromList [
+      @proto.ProtoFieldSpec { fieldNumber = 1, jsonName = "id", kind = @proto.PfSint32 },
+      @proto.ProtoFieldSpec { fieldNumber = 2, jsonName = "vals", kind = @proto.PfPackedSint32 }
+    ]
+  }
+
+fn initialProtoState : Unit -> ProtoAdapterState
+fn initialProtoState () =
+  ProtoAdapterState {
+    stage = "Idle",
+    knownCount = 0,
+    unknownCount = 0,
+    preservedUnknown = 0,
+    zigzagExact = false,
+    packedExact = false,
+    lastJson = @option.None,
+    lastUnknowns = @array.empty ()
+  }
+
+fn observeProtoState : ProtoAdapterState -> Map String @json.JsonValue
+fn observeProtoState st =
+  @map.fromList [
+    ("stage", @json.JString st.stage),
+    ("known_count", @json.JInt st.knownCount),
+    ("unknown_count", @json.JInt st.unknownCount),
+    ("preserved_unknown", @json.JInt st.preservedUnknown),
+    ("zigzag_exact", @json.JBool st.zigzagExact),
+    ("packed_exact", @json.JBool st.packedExact)
+  ]
+
+fn buildSampleWire : Int -> Array Int ! [@proto.ProtoError]
+fn buildSampleWire unknownCnt =
+  let e0 = @proto.encoderNew ()
+  let e1 = @proto.encWriteSint32 e0 1 (-42)
+  let e2 = @proto.encWritePackedSint32 e1 2 (@array.fromList [-1, 0, 7])
+  let e3 =
+    if unknownCnt >= 1 then @proto.encWriteFixed32 e2 99 12345 else e2
+  let e4 =
+    if unknownCnt >= 2 then @proto.encWriteString e3 100 "fwd" else e3
+  @proto.encoderToBytes e4
+
+fn checkProtoErr : Array Int -> @proto.ProtoErrorKind -> Bool
+fn checkProtoErr wire want =
+  (
+    let _ = @proto.decodeRawMessage wire
+    false
+  )
+    |> catch | @proto.ProtoError { kind, offset = _, fieldNumber = _, message = _ } -> kind == want
+
+fn decodeAndStore : MutableArray ProtoAdapterState -> Int -> @oracle.StepOutcome
+fn decodeAndStore cell unkCnt =
+  (
+    let desc = protoTestDesc ()
+    let wire = buildSampleWire unkCnt
+    let dec = @proto.decodeToJsonWithUnknown desc wire 16
+    let gotUnk = @array.len dec.unknowns
+    let zzOk = @proto.zigzagDecode32 (@proto.zigzagEncode32 (-42)) == -42
+    let pkOk = @str.contains (@json.stringify dec.json) "[-1,0,7]"
+    if gotUnk != unkCnt || not zzOk || not pkOk then
+      @oracle.stepRejected "decode_mismatch"
+    else
+      let _ = @mutableArray.set cell 0 (ProtoAdapterState {
+        stage = "Decoded",
+        knownCount = 1,
+        unknownCount = gotUnk,
+        preservedUnknown = gotUnk,
+        zigzagExact = zzOk,
+        packedExact = pkOk,
+        lastJson = @option.Some dec.json,
+        lastUnknowns = dec.unknowns
+      })
+      @oracle.stepOk ()
+  )
+    |> catch | @proto.ProtoError { kind = _, offset = _, fieldNumber = _, message = _ } -> @oracle.stepRejected "proto_error"
+
+fn stepProtoState : MutableArray ProtoAdapterState -> String -> @oracle.StepOutcome
+fn stepProtoState cell action =
+  let st = @mutableArray.get cell 0
+  match action with
+    | "decode_known_only" ->
+      if st.stage != "Idle" then @oracle.stepRejected "requires_failed"
+      else decodeAndStore cell 0
+    | "decode_with_unknown" ->
+      if st.stage != "Idle" then @oracle.stepRejected "requires_failed"
+      else decodeAndStore cell 1
+    | "decode_extra_unknown" ->
+      if st.stage != "Decoded" || st.unknownCount != 1 then @oracle.stepRejected "requires_failed"
+      else decodeAndStore cell 2
+    | "decode_bad_tag" ->
+      if st.stage != "Idle" then @oracle.stepRejected "requires_failed"
+      else if not (checkProtoErr (@array.fromList [0, 1]) @proto.InvalidFieldNumber) then
+        @oracle.stepRejected "expected_bad_tag"
+      else
+        let _ = @mutableArray.set cell 0 (ProtoAdapterState {
+          stage = "ErrBadTag",
+          knownCount = 0,
+          unknownCount = 0,
+          preservedUnknown = 0,
+          zigzagExact = false,
+          packedExact = false,
+          lastJson = @option.None,
+          lastUnknowns = @array.empty ()
+        })
+        @oracle.stepOk ()
+    | "decode_varint_overflow" ->
+      if st.stage != "Idle" then @oracle.stepRejected "requires_failed"
+      else
+        let ovf = @array.fromList [8, 128, 128, 128, 128, 128, 128, 128, 128, 128, 2]
+        if not (checkProtoErr ovf @proto.VarintOverflow) then
+          @oracle.stepRejected "expected_overflow"
+        else
+          let _ = @mutableArray.set cell 0 (ProtoAdapterState {
+            stage = "ErrOverflow",
+            knownCount = 0,
+            unknownCount = 0,
+            preservedUnknown = 0,
+            zigzagExact = false,
+            packedExact = false,
+            lastJson = @option.None,
+            lastUnknowns = @array.empty ()
+          })
+          @oracle.stepOk ()
+    | "decode_truncated_eof" ->
+      if st.stage != "Idle" then @oracle.stepRejected "requires_failed"
+      else
+        let eof = @array.fromList [10, 5, 65, 66]
+        if not (checkProtoErr eof @proto.UnexpectedEof) then
+          @oracle.stepRejected "expected_eof"
+        else
+          let _ = @mutableArray.set cell 0 (ProtoAdapterState {
+            stage = "ErrEof",
+            knownCount = 0,
+            unknownCount = 0,
+            preservedUnknown = 0,
+            zigzagExact = false,
+            packedExact = false,
+            lastJson = @option.None,
+            lastUnknowns = @array.empty ()
+          })
+          @oracle.stepOk ()
+    | "reencode_roundtrip" ->
+      if st.stage != "Decoded" || st.unknownCount != st.preservedUnknown || not st.zigzagExact || not st.packedExact then
+        @oracle.stepRejected "requires_failed"
+      else
+        match st.lastJson with
+          | @option.None -> @oracle.stepRejected "missing_json"
+          | @option.Some jv ->
+            (
+              let desc = protoTestDesc ()
+              let wire = @proto.encodeFromJsonWithUnknown desc jv st.lastUnknowns 16
+              let re = @proto.decodeToJsonWithUnknown desc wire 16
+              if @json.stringify re.json != @json.stringify jv || @array.len re.unknowns != st.unknownCount then
+                @oracle.stepRejected "roundtrip_mismatch"
+              else
+                let _ = @mutableArray.set cell 0 (ProtoAdapterState {
+                  stage = "Reencoded",
+                  knownCount = st.knownCount,
+                  unknownCount = st.unknownCount,
+                  preservedUnknown = @array.len re.unknowns,
+                  zigzagExact = st.zigzagExact,
+                  packedExact = st.packedExact,
+                  lastJson = @option.Some re.json,
+                  lastUnknowns = re.unknowns
+                })
+                @oracle.stepOk ()
+            )
+              |> catch | @proto.ProtoError { kind = _, offset = _, fieldNumber = _, message = _ } -> @oracle.stepRejected "proto_error"
+    | "reset" ->
+      if st.stage == "Idle" then @oracle.stepRejected "requires_failed"
+      else
+        let _ = @mutableArray.set cell 0 (initialProtoState ())
+        @oracle.stepOk ()
+    | _ ->
+      @oracle.stepRejected "unknown_action"
+
+fn proto_conf_realAdapter : Unit -> @oracle.ConformanceAdapter
+fn proto_conf_realAdapter () =
+  let cell = @mutableArray.withCapacity 1
+  let _ = @mutableArray.push cell (initialProtoState ())
+  @oracle.ConformanceAdapter {
+    reset = \_ -> @mutableArray.set cell 0 (initialProtoState ()),
+    step = \action _params -> stepProtoState cell action,
+    observe = \_ -> observeProtoState (@mutableArray.get cell 0)
+  }
+
+-- Auto-generated FSL conformance tests (Tsukuyomi @oracle / @pbt / @expect).
+-- Spec: ProtoWireRoundtrip | Dialect: kernel | Source: proto_wire_roundtrip.fsl
+-- Unwired adapter mode: fail
+-- Wire proto_conf_makeAdapter() to your implementation before running.
+
+fn proto_conf_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter
+fn proto_conf_makeAdapter () = @option.Some (proto_conf_realAdapter ())
+
+fn proto_conf_defaultPbtSeed : Unit -> @pbt.PrngState
+fn proto_conf_defaultPbtSeed () = @pbt.seedFromInt 1337
+
+fn proto_conf_assertConfStatus : String -> @oracle.ConformanceStatus -> Unit ! Never with { Io }
+fn proto_conf_assertConfStatus label status =
+  match status with
+    | @oracle.ConfPassed -> ()
+    | @oracle.ConfSkipped msg -> @io.println ("SKIP [unwired] " ++ label ++ ": " ++ msg)
+    | @oracle.ConfFailed msg ->
+      (
+        @expect.expect msg (@expect.matcher "conformance pass" (\m -> @expect.MatchFail m))
+      ) |> catch
+        | @expect.AssertionError { message } ->
+          let _ = @io.eprintln ("FAIL [" ++ label ++ "] " ++ message)
+          @test.assertTrue false
+
+fn proto_conf_runStepExpectPartial : @oracle.ConformanceAdapter -> String -> Map String @json.JsonValue -> Map String @json.JsonValue -> @result.Result Unit String
+fn proto_conf_runStepExpectPartial adapter action params expected =
+  let stepFn = adapter.step
+  let obsFn = adapter.observe
+  let outcome = stepFn action params
+  if not outcome.ok then
+    @result.Err ("step `" ++ action ++ "` unexpectedly failed")
+  else
+    @oracle.assertPartialState (obsFn ()) expected
+
+fn proto_conf_runStepExpectExact : @oracle.ConformanceAdapter -> String -> Map String @json.JsonValue -> Map String @json.JsonValue -> @result.Result Unit String
+fn proto_conf_runStepExpectExact adapter action params expected =
+  let stepFn = adapter.step
+  let obsFn = adapter.observe
+  let outcome = stepFn action params
+  if not outcome.ok then
+    @result.Err ("walk step `" ++ action ++ "` unexpectedly failed")
+  else
+    @oracle.assertExactState (obsFn ()) expected
+
+fn proto_conf_runStepsPartial : @oracle.ConformanceAdapter -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> @result.Result Unit String
+fn proto_conf_runStepsPartial adapter steps =
+  let n = @array.len steps
+  let (_, errMsg) = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let (act, params, expState) = @array.get steps i
+    match proto_conf_runStepExpectPartial adapter act params expState with
+      | @result.Ok _ -> (true, (i + 1, ""))
+      | @result.Err msg -> (false, (i + 1, msg))
+  ) (0, "")
+  if @str.len errMsg > 0 then @result.Err errMsg else @result.Ok ()
+
+fn proto_conf_runStepsExact : @oracle.ConformanceAdapter -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> @result.Result Unit String
+fn proto_conf_runStepsExact adapter steps =
+  let n = @array.len steps
+  let (_, errMsg) = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let (act, params, expState) = @array.get steps i
+    match proto_conf_runStepExpectExact adapter act params expState with
+      | @result.Ok _ -> (true, (i + 1, ""))
+      | @result.Err msg -> (false, (i + 1, msg))
+  ) (0, "")
+  if @str.len errMsg > 0 then @result.Err errMsg else @result.Ok ()
+
+fn allowUnwiredFlag : Unit -> Bool
+fn allowUnwiredFlag () = false
+
+-- Scenario: cover_decode_known_only (kind=action_coverage)
+fn bodyScenario_cover_decode_known_only : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_decode_known_only adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_cover_decode_known_only : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_decode_known_only adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_decode_known_only" bodyScenario_cover_decode_known_only
+
+test "ProtoWireRoundtrip [action_coverage] cover_decode_known_only" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_decode_known_only" (runScenario_cover_decode_known_only (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_decode_with_unknown (kind=action_coverage)
+fn bodyScenario_cover_decode_with_unknown : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_decode_with_unknown adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_cover_decode_with_unknown : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_decode_with_unknown adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_decode_with_unknown" bodyScenario_cover_decode_with_unknown
+
+test "ProtoWireRoundtrip [action_coverage] cover_decode_with_unknown" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_decode_with_unknown" (runScenario_cover_decode_with_unknown (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_decode_extra_unknown (kind=action_coverage)
+fn bodyScenario_cover_decode_extra_unknown : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_decode_extra_unknown adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_cover_decode_extra_unknown : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_decode_extra_unknown adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_decode_extra_unknown" bodyScenario_cover_decode_extra_unknown
+
+test "ProtoWireRoundtrip [action_coverage] cover_decode_extra_unknown" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_decode_extra_unknown" (runScenario_cover_decode_extra_unknown (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_decode_bad_tag (kind=action_coverage)
+fn bodyScenario_cover_decode_bad_tag : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_decode_bad_tag adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_cover_decode_bad_tag : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_decode_bad_tag adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_decode_bad_tag" bodyScenario_cover_decode_bad_tag
+
+test "ProtoWireRoundtrip [action_coverage] cover_decode_bad_tag" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_decode_bad_tag" (runScenario_cover_decode_bad_tag (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_decode_varint_overflow (kind=action_coverage)
+fn bodyScenario_cover_decode_varint_overflow : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_decode_varint_overflow adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_cover_decode_varint_overflow : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_decode_varint_overflow adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_decode_varint_overflow" bodyScenario_cover_decode_varint_overflow
+
+test "ProtoWireRoundtrip [action_coverage] cover_decode_varint_overflow" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_decode_varint_overflow" (runScenario_cover_decode_varint_overflow (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_decode_truncated_eof (kind=action_coverage)
+fn bodyScenario_cover_decode_truncated_eof : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_decode_truncated_eof adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_cover_decode_truncated_eof : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_decode_truncated_eof adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_decode_truncated_eof" bodyScenario_cover_decode_truncated_eof
+
+test "ProtoWireRoundtrip [action_coverage] cover_decode_truncated_eof" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_decode_truncated_eof" (runScenario_cover_decode_truncated_eof (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_reencode_roundtrip (kind=action_coverage)
+fn bodyScenario_cover_reencode_roundtrip : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_reencode_roundtrip adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_cover_reencode_roundtrip : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_reencode_roundtrip adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_reencode_roundtrip" bodyScenario_cover_reencode_roundtrip
+
+test "ProtoWireRoundtrip [action_coverage] cover_reencode_roundtrip" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_reencode_roundtrip" (runScenario_cover_reencode_roundtrip (proto_conf_makeAdapter ()))
+
+-- Scenario: cover_reset (kind=action_coverage)
+fn bodyScenario_cover_reset : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_cover_reset adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reset", @map.empty (), @map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_cover_reset : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_cover_reset adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [action_coverage] cover_reset" bodyScenario_cover_reset
+
+test "ProtoWireRoundtrip [action_coverage] cover_reset" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [action_coverage] cover_reset" (runScenario_cover_reset (proto_conf_makeAdapter ()))
+
+-- Scenario: reach_ReachBadTag (kind=reachable)
+fn bodyScenario_reach_ReachBadTag : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_reach_ReachBadTag adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_reach_ReachBadTag : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_reach_ReachBadTag adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [reachable] reach_ReachBadTag" bodyScenario_reach_ReachBadTag
+
+test "ProtoWireRoundtrip [reachable] reach_ReachBadTag" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [reachable] reach_ReachBadTag" (runScenario_reach_ReachBadTag (proto_conf_makeAdapter ()))
+
+-- Scenario: reach_ReachReencodedKnownOnly (kind=reachable)
+fn bodyScenario_reach_ReachReencodedKnownOnly : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_reach_ReachReencodedKnownOnly adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_reach_ReachReencodedKnownOnly : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_reach_ReachReencodedKnownOnly adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [reachable] reach_ReachReencodedKnownOnly" bodyScenario_reach_ReachReencodedKnownOnly
+
+test "ProtoWireRoundtrip [reachable] reach_ReachReencodedKnownOnly" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [reachable] reach_ReachReencodedKnownOnly" (runScenario_reach_ReachReencodedKnownOnly (proto_conf_makeAdapter ()))
+
+-- Scenario: reach_ReachReencodedWithUnknowns (kind=reachable)
+fn bodyScenario_reach_ReachReencodedWithUnknowns : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_reach_ReachReencodedWithUnknowns adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_reach_ReachReencodedWithUnknowns : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_reach_ReachReencodedWithUnknowns adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [reachable] reach_ReachReencodedWithUnknowns" bodyScenario_reach_ReachReencodedWithUnknowns
+
+test "ProtoWireRoundtrip [reachable] reach_ReachReencodedWithUnknowns" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [reachable] reach_ReachReencodedWithUnknowns" (runScenario_reach_ReachReencodedWithUnknowns (proto_conf_makeAdapter ()))
+
+-- Scenario: reach_ReachTruncatedEof (kind=reachable)
+fn bodyScenario_reach_ReachTruncatedEof : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_reach_ReachTruncatedEof adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_reach_ReachTruncatedEof : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_reach_ReachTruncatedEof adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [reachable] reach_ReachTruncatedEof" bodyScenario_reach_ReachTruncatedEof
+
+test "ProtoWireRoundtrip [reachable] reach_ReachTruncatedEof" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [reachable] reach_ReachTruncatedEof" (runScenario_reach_ReachTruncatedEof (proto_conf_makeAdapter ()))
+
+-- Scenario: reach_ReachTwoUnknownsPreserved (kind=reachable)
+fn bodyScenario_reach_ReachTwoUnknownsPreserved : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_reach_ReachTwoUnknownsPreserved adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runScenario_reach_ReachTwoUnknownsPreserved : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_reach_ReachTwoUnknownsPreserved adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [reachable] reach_ReachTwoUnknownsPreserved" bodyScenario_reach_ReachTwoUnknownsPreserved
+
+test "ProtoWireRoundtrip [reachable] reach_ReachTwoUnknownsPreserved" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [reachable] reach_ReachTwoUnknownsPreserved" (runScenario_reach_ReachTwoUnknownsPreserved (proto_conf_makeAdapter ()))
+
+-- Scenario: reach_ReachVarintOverflow (kind=reachable)
+fn bodyScenario_reach_ReachVarintOverflow : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyScenario_reach_ReachVarintOverflow adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertPartialState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsPartial adapter (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])])
+
+fn runScenario_reach_ReachVarintOverflow : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runScenario_reach_ReachVarintOverflow adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [reachable] reach_ReachVarintOverflow" bodyScenario_reach_ReachVarintOverflow
+
+test "ProtoWireRoundtrip [reachable] reach_ReachVarintOverflow" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [reachable] reach_ReachVarintOverflow" (runScenario_reach_ReachVarintOverflow (proto_conf_makeAdapter ()))
+
+-- Conformance walk (preserves exact walk.initial key order)
+fn bodyWalk : @oracle.ConformanceAdapter -> @result.Result Unit String
+fn bodyWalk adapter =
+  let obsFn = adapter.observe
+  match @oracle.assertExactState (obsFn ()) (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      proto_conf_runStepsExact adapter (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])])
+
+fn runWalk : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runWalk adapterOpt =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt "ProtoWireRoundtrip [walk] conformance walk" bodyWalk
+
+test "ProtoWireRoundtrip [walk] conformance walk" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [walk] conformance walk" (runWalk (proto_conf_makeAdapter ()))
+
+fn runPlanBody : @oracle.ConformanceAdapter -> Map String @json.JsonValue -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> String -> Map String @json.JsonValue -> String -> Map String @json.JsonValue -> @result.Result Unit String
+fn runPlanBody adapter initState setup targetAct targetParams outcomeKind expectedState =
+  let obsFn = adapter.observe
+  let stepFn = adapter.step
+  match @oracle.assertExactState (obsFn ()) initState with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok _ ->
+      match proto_conf_runStepsExact adapter setup with
+        | @result.Err msg -> @result.Err msg
+        | @result.Ok _ ->
+          let outcome = stepFn targetAct targetParams
+          if outcomeKind == "ok" then
+            if not outcome.ok then @result.Err ("expected target `" ++ targetAct ++ "` to succeed")
+            else @oracle.assertExactState (obsFn ()) expectedState
+          else
+            match @oracle.assertForbiddenRejection outcome (@option.Some outcomeKind) with
+              | @result.Err msg -> @result.Err msg
+              | @result.Ok _ -> @oracle.assertExactState (obsFn ()) expectedState
+
+fn runPlanCase : @option.Option @oracle.ConformanceAdapter -> String -> Map String @json.JsonValue -> Array (String, Map String @json.JsonValue, Map String @json.JsonValue) -> String -> Map String @json.JsonValue -> String -> Map String @json.JsonValue -> @oracle.ConformanceStatus
+fn runPlanCase adapterOpt label initState setup targetAct targetParams outcomeKind expectedState =
+  @oracle.runWithAdapter (allowUnwiredFlag ()) adapterOpt label (\adapter ->
+    runPlanBody adapter initState setup targetAct targetParams outcomeKind expectedState
+  )
+
+fn runTestPlanCase_failure_s0_v1 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s0_v1 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s0_v1" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.empty ()) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s0_v1" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s0_v1" (runTestPlanCase_failure_s0_v1 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s0_v6 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s0_v6 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s0_v6" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.empty ()) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s0_v6" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s0_v6" (runTestPlanCase_failure_s0_v6 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s0_v7 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s0_v7 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s0_v7" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.empty ()) "reset" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s0_v7" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s0_v7" (runTestPlanCase_failure_s0_v7 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v10 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v10 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v10" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v10" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v10" (runTestPlanCase_failure_s1_v10 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v11 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v11 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v11" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v11" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v11" (runTestPlanCase_failure_s1_v11 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v12 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v12 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v12" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v12" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v12" (runTestPlanCase_failure_s1_v12 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v13 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v13 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v13" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v13" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v13" (runTestPlanCase_failure_s1_v13 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v14 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v14 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v14" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v14" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v14" (runTestPlanCase_failure_s1_v14 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v8 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v8 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v8" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v8" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v8" (runTestPlanCase_failure_s1_v8 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s1_v9 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s1_v9 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s1_v9" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_bad_tag", @map.empty (), @map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrBadTag"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s1_v9" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s1_v9" (runTestPlanCase_failure_s1_v9 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s2_v16 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s2_v16 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s2_v16" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s2_v16" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s2_v16" (runTestPlanCase_failure_s2_v16 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s2_v17 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s2_v17 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s2_v17" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s2_v17" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s2_v17" (runTestPlanCase_failure_s2_v17 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s2_v18 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s2_v18 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s2_v18" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s2_v18" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s2_v18" (runTestPlanCase_failure_s2_v18 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s2_v19 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s2_v19 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s2_v19" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s2_v19" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s2_v19" (runTestPlanCase_failure_s2_v19 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s2_v20 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s2_v20 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s2_v20" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s2_v20" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s2_v20" (runTestPlanCase_failure_s2_v20 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s2_v21 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s2_v21 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s2_v21" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s2_v21" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s2_v21" (runTestPlanCase_failure_s2_v21 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v24 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v24 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v24" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v24" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v24" (runTestPlanCase_failure_s3_v24 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v25 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v25 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v25" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v25" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v25" (runTestPlanCase_failure_s3_v25 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v26 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v26 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v26" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v26" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v26" (runTestPlanCase_failure_s3_v26 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v27 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v27 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v27" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v27" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v27" (runTestPlanCase_failure_s3_v27 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v28 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v28 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v28" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v28" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v28" (runTestPlanCase_failure_s3_v28 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v29 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v29 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v29" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v29" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v29" (runTestPlanCase_failure_s3_v29 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s3_v30 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s3_v30 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s3_v30" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_truncated_eof", @map.empty (), @map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrEof"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s3_v30" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s3_v30" (runTestPlanCase_failure_s3_v30 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v32 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v32 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v32" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v32" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v32" (runTestPlanCase_failure_s4_v32 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v33 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v33 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v33" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v33" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v33" (runTestPlanCase_failure_s4_v33 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v34 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v34 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v34" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v34" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v34" (runTestPlanCase_failure_s4_v34 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v35 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v35 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v35" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v35" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v35" (runTestPlanCase_failure_s4_v35 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v36 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v36 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v36" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v36" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v36" (runTestPlanCase_failure_s4_v36 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v37 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v37 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v37" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v37" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v37" (runTestPlanCase_failure_s4_v37 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s4_v38 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s4_v38 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s4_v38" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_varint_overflow", @map.empty (), @map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])]) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "ErrOverflow"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)])
+
+test "ProtoWireRoundtrip [testplan] failure_s4_v38" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s4_v38" (runTestPlanCase_failure_s4_v38 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s5_v40 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s5_v40 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s5_v40" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s5_v40" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s5_v40" (runTestPlanCase_failure_s5_v40 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s5_v42 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s5_v42 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s5_v42" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s5_v42" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s5_v42" (runTestPlanCase_failure_s5_v42 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s5_v43 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s5_v43 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s5_v43" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s5_v43" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s5_v43" (runTestPlanCase_failure_s5_v43 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s5_v44 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s5_v44 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s5_v44" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s5_v44" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s5_v44" (runTestPlanCase_failure_s5_v44 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s5_v45 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s5_v45 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s5_v45" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s5_v45" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s5_v45" (runTestPlanCase_failure_s5_v45 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v48 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v48 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v48" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v48" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v48" (runTestPlanCase_failure_s6_v48 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v49 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v49 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v49" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v49" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v49" (runTestPlanCase_failure_s6_v49 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v50 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v50 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v50" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v50" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v50" (runTestPlanCase_failure_s6_v50 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v51 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v51 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v51" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v51" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v51" (runTestPlanCase_failure_s6_v51 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v52 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v52 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v52" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v52" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v52" (runTestPlanCase_failure_s6_v52 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v53 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v53 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v53" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v53" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v53" (runTestPlanCase_failure_s6_v53 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s6_v54 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s6_v54 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s6_v54" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_known_only", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s6_v54" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s6_v54" (runTestPlanCase_failure_s6_v54 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s7_v56 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s7_v56 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s7_v56" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s7_v56" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s7_v56" (runTestPlanCase_failure_s7_v56 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s7_v57 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s7_v57 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s7_v57" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s7_v57" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s7_v57" (runTestPlanCase_failure_s7_v57 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s7_v58 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s7_v58 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s7_v58" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s7_v58" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s7_v58" (runTestPlanCase_failure_s7_v58 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s7_v59 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s7_v59 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s7_v59" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s7_v59" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s7_v59" (runTestPlanCase_failure_s7_v59 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s7_v60 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s7_v60 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s7_v60" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s7_v60" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s7_v60" (runTestPlanCase_failure_s7_v60 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s7_v61 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s7_v61 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s7_v61" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s7_v61" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s7_v61" (runTestPlanCase_failure_s7_v61 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v64 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v64 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v64" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v64" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v64" (runTestPlanCase_failure_s8_v64 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v65 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v65 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v65" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v65" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v65" (runTestPlanCase_failure_s8_v65 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v66 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v66 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v66" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v66" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v66" (runTestPlanCase_failure_s8_v66 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v67 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v67 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v67" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v67" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v67" (runTestPlanCase_failure_s8_v67 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v68 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v68 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v68" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v68" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v68" (runTestPlanCase_failure_s8_v68 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v69 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v69 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v69" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v69" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v69" (runTestPlanCase_failure_s8_v69 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s8_v70 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s8_v70 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s8_v70" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s8_v70" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s8_v70" (runTestPlanCase_failure_s8_v70 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v72 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v72 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v72" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_bad_tag" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v72" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v72" (runTestPlanCase_failure_s9_v72 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v73 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v73 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v73" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_extra_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v73" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v73" (runTestPlanCase_failure_s9_v73 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v74 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v74 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v74" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_known_only" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v74" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v74" (runTestPlanCase_failure_s9_v74 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v75 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v75 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v75" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_truncated_eof" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v75" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v75" (runTestPlanCase_failure_s9_v75 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v76 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v76 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v76" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_varint_overflow" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v76" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v76" (runTestPlanCase_failure_s9_v76 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v77 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v77 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v77" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "decode_with_unknown" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v77" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v77" (runTestPlanCase_failure_s9_v77 (proto_conf_makeAdapter ()))
+
+fn runTestPlanCase_failure_s9_v78 : @option.Option @oracle.ConformanceAdapter -> @oracle.ConformanceStatus
+fn runTestPlanCase_failure_s9_v78 adapterOpt =
+  runPlanCase adapterOpt "ProtoWireRoundtrip [testplan] failure_s9_v78" (@map.fromList [("stage", @json.JString "Idle"), ("known_count", @json.JInt 0), ("unknown_count", @json.JInt 0), ("preserved_unknown", @json.JInt 0), ("zigzag_exact", @json.JBool false), ("packed_exact", @json.JBool false)]) (@array.fromList [("decode_with_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 1), ("preserved_unknown", @json.JInt 1), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("decode_extra_unknown", @map.empty (), @map.fromList [("stage", @json.JString "Decoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)]), ("reencode_roundtrip", @map.empty (), @map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])]) "reencode_roundtrip" (@map.empty ()) "requires_failed" (@map.fromList [("stage", @json.JString "Reencoded"), ("known_count", @json.JInt 1), ("unknown_count", @json.JInt 2), ("preserved_unknown", @json.JInt 2), ("zigzag_exact", @json.JBool true), ("packed_exact", @json.JBool true)])
+
+test "ProtoWireRoundtrip [testplan] failure_s9_v78" =
+  proto_conf_assertConfStatus "ProtoWireRoundtrip [testplan] failure_s9_v78" (runTestPlanCase_failure_s9_v78 (proto_conf_makeAdapter ()))
+
+fn proto_conf_runAllConformanceChecks : Unit -> Array (String, @oracle.ConformanceStatus)
+fn proto_conf_runAllConformanceChecks () =
+  let adapterOpt = proto_conf_makeAdapter ()
+  let _ = proto_conf_defaultPbtSeed ()
+  @array.fromList [
+    ("ProtoWireRoundtrip [action_coverage] cover_decode_known_only", runScenario_cover_decode_known_only adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_decode_with_unknown", runScenario_cover_decode_with_unknown adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_decode_extra_unknown", runScenario_cover_decode_extra_unknown adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_decode_bad_tag", runScenario_cover_decode_bad_tag adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_decode_varint_overflow", runScenario_cover_decode_varint_overflow adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_decode_truncated_eof", runScenario_cover_decode_truncated_eof adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_reencode_roundtrip", runScenario_cover_reencode_roundtrip adapterOpt),
+    ("ProtoWireRoundtrip [action_coverage] cover_reset", runScenario_cover_reset adapterOpt),
+    ("ProtoWireRoundtrip [reachable] reach_ReachBadTag", runScenario_reach_ReachBadTag adapterOpt),
+    ("ProtoWireRoundtrip [reachable] reach_ReachReencodedKnownOnly", runScenario_reach_ReachReencodedKnownOnly adapterOpt),
+    ("ProtoWireRoundtrip [reachable] reach_ReachReencodedWithUnknowns", runScenario_reach_ReachReencodedWithUnknowns adapterOpt),
+    ("ProtoWireRoundtrip [reachable] reach_ReachTruncatedEof", runScenario_reach_ReachTruncatedEof adapterOpt),
+    ("ProtoWireRoundtrip [reachable] reach_ReachTwoUnknownsPreserved", runScenario_reach_ReachTwoUnknownsPreserved adapterOpt),
+    ("ProtoWireRoundtrip [reachable] reach_ReachVarintOverflow", runScenario_reach_ReachVarintOverflow adapterOpt),
+    ("ProtoWireRoundtrip [walk] conformance walk", runWalk adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s0_v1", runTestPlanCase_failure_s0_v1 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s0_v6", runTestPlanCase_failure_s0_v6 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s0_v7", runTestPlanCase_failure_s0_v7 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v10", runTestPlanCase_failure_s1_v10 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v11", runTestPlanCase_failure_s1_v11 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v12", runTestPlanCase_failure_s1_v12 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v13", runTestPlanCase_failure_s1_v13 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v14", runTestPlanCase_failure_s1_v14 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v8", runTestPlanCase_failure_s1_v8 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s1_v9", runTestPlanCase_failure_s1_v9 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s2_v16", runTestPlanCase_failure_s2_v16 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s2_v17", runTestPlanCase_failure_s2_v17 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s2_v18", runTestPlanCase_failure_s2_v18 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s2_v19", runTestPlanCase_failure_s2_v19 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s2_v20", runTestPlanCase_failure_s2_v20 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s2_v21", runTestPlanCase_failure_s2_v21 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v24", runTestPlanCase_failure_s3_v24 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v25", runTestPlanCase_failure_s3_v25 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v26", runTestPlanCase_failure_s3_v26 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v27", runTestPlanCase_failure_s3_v27 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v28", runTestPlanCase_failure_s3_v28 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v29", runTestPlanCase_failure_s3_v29 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s3_v30", runTestPlanCase_failure_s3_v30 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v32", runTestPlanCase_failure_s4_v32 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v33", runTestPlanCase_failure_s4_v33 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v34", runTestPlanCase_failure_s4_v34 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v35", runTestPlanCase_failure_s4_v35 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v36", runTestPlanCase_failure_s4_v36 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v37", runTestPlanCase_failure_s4_v37 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s4_v38", runTestPlanCase_failure_s4_v38 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s5_v40", runTestPlanCase_failure_s5_v40 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s5_v42", runTestPlanCase_failure_s5_v42 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s5_v43", runTestPlanCase_failure_s5_v43 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s5_v44", runTestPlanCase_failure_s5_v44 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s5_v45", runTestPlanCase_failure_s5_v45 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v48", runTestPlanCase_failure_s6_v48 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v49", runTestPlanCase_failure_s6_v49 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v50", runTestPlanCase_failure_s6_v50 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v51", runTestPlanCase_failure_s6_v51 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v52", runTestPlanCase_failure_s6_v52 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v53", runTestPlanCase_failure_s6_v53 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s6_v54", runTestPlanCase_failure_s6_v54 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s7_v56", runTestPlanCase_failure_s7_v56 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s7_v57", runTestPlanCase_failure_s7_v57 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s7_v58", runTestPlanCase_failure_s7_v58 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s7_v59", runTestPlanCase_failure_s7_v59 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s7_v60", runTestPlanCase_failure_s7_v60 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s7_v61", runTestPlanCase_failure_s7_v61 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v64", runTestPlanCase_failure_s8_v64 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v65", runTestPlanCase_failure_s8_v65 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v66", runTestPlanCase_failure_s8_v66 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v67", runTestPlanCase_failure_s8_v67 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v68", runTestPlanCase_failure_s8_v68 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v69", runTestPlanCase_failure_s8_v69 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s8_v70", runTestPlanCase_failure_s8_v70 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v72", runTestPlanCase_failure_s9_v72 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v73", runTestPlanCase_failure_s9_v73 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v74", runTestPlanCase_failure_s9_v74 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v75", runTestPlanCase_failure_s9_v75 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v76", runTestPlanCase_failure_s9_v76 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v77", runTestPlanCase_failure_s9_v77 adapterOpt),
+    ("ProtoWireRoundtrip [testplan] failure_s9_v78", runTestPlanCase_failure_s9_v78 adapterOpt)
+  ]

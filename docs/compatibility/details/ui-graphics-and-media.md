@@ -4,7 +4,7 @@
 
 [Back to Compatibility Matrix](../README.md) | [Top-Level Entry](../../COMPATIBILITY.md)
 
-Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), base components (std/ui_base), Tailwind dual-compiler, and Web/Desktop/Mobile/TUI/Media/Test hosts.
+Zero-VDOM, zero-WebView fine-grained Signal UI-inspired UI stack: fine-grained Signals (std/ui), base components (std/ui_base), Tailwind dual-compiler, and Web/Desktop/Mobile/TUI/Media/Test hosts.
 
 - Category slug: `ui-graphics-and-media`
 - Source entries: 20 (14 implemented, 0 in_progress, 6 planned, 0 out_of_scope)
@@ -16,33 +16,33 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `longbridge/nsh`, `totto2727-org/effect-ui-plugins`, `moonbitstack/moonsurf`, `moonbitstack/moondash`, `moonbitstack/moonegui`, `effect/ui`, `effect/reactivity`
 - Effect signature: Pure Signal/Computed/Effect + RendererHost/WindowHost/ClipboardHost/StorageHost/FileDialogHost
 - Layer / Scope / Stream contract: Strict Scope-owned reactive subscriptions dispose automatically on unmount; TemplatePlan eliminates virtual DOM diffing.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
-- Tests: `std/ui/ui_test.tky`, `specs/std_domain/std_ui_signal_scope.testplan.json`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
+- Tests: `std/ui/ui_test.tky`, `std/ui/std_ui_signal_scope.testplan.json`
 
 #### Key APIs
 
-| Tsukuyomi API                                                                                      | Kind         | Source Equivalents      | Effect Contract | Notes                                  |
-| -------------------------------------------------------------------------------------------------- | ------------ | ----------------------- | --------------- | -------------------------------------- |
-| `capability RendererHost / Vocabulary / WindowHost / ClipboardHost / StorageHost / FileDialogHost` | `capability` | NSH host traits         | with { ... }    | Abstracts Web/Desktop/Mobile/TUI/Media |
-| `type RenderPatch / Command msg / Query a / QueryState a / runQuery`                               | `type`       | effect-ui-plugins / NSH | Pure/Reactive   | Zero-VDOM state updates                |
+| Tsukuyomi API                                                                                      | Kind         | Source Equivalents                         | Effect Contract | Notes                                  |
+| -------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------ | --------------- | -------------------------------------- |
+| `capability RendererHost / Vocabulary / WindowHost / ClipboardHost / StorageHost / FileDialogHost` | `capability` | fine-grained Signal UI host traits         | with { ... }    | Abstracts Web/Desktop/Mobile/TUI/Media |
+| `type RenderPatch / Command msg / Query a / QueryState a / runQuery`                               | `type`       | effect-ui-plugins / fine-grained Signal UI | Pure/Reactive   | Zero-VDOM state updates                |
 
 #### Constraints and Differences
 
-- Formalized by FSL 5 specification specs/std_domain/std_ui_signal_scope.fsl.
+- Formalized by FSL 5 specification std/ui/std_ui_signal_scope.fsl.
 
 ### `std/ui_base` (`implemented`)
 
 - Unified sources: `longbridge/nsh`
 - Effect signature: Pure UiNode component builders
 - Layer / Scope / Stream contract: Styled via Tokens and compiler/tailwind dual-compiler.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_base/ui_base_test.tky`
 
 #### Key APIs
 
-| Tsukuyomi API                            | Kind | Source Equivalents  | Effect Contract | Notes                               |
-| ---------------------------------------- | ---- | ------------------- | --------------- | ----------------------------------- |
-| `tabs / listbox / selectControl / table` | `fn` | NSH base primitives | Pure            | Accessible headless+styled controls |
+| Tsukuyomi API                            | Kind | Source Equivalents                     | Effect Contract | Notes                               |
+| ---------------------------------------- | ---- | -------------------------------------- | --------------- | ----------------------------------- |
+| `tabs / listbox / selectControl / table` | `fn` | fine-grained Signal UI base primitives | Pure            | Accessible headless+styled controls |
 
 #### Constraints and Differences
 
@@ -53,7 +53,7 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `moonbitstack/moonpane`, `longbridge/nsh`
 - Effect signature: Pure DomOpBatch / SSR renderer
 - Layer / Scope / Stream contract: Outputs compact integer DomOp codes and static HTML/CSS for docs-site SSG.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_web/ui_web_test.tky`
 
 #### Key APIs
@@ -71,14 +71,14 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `moonbitstack/moonapp`, `longbridge/nsh`
 - Effect signature: with { DesktopBridge }
 - Layer / Scope / Stream contract: DesktopRendererLayer uses Taffy Flexbox/Grid slab layout (30-int records) and zero WebView.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_desktop/ui_desktop_test.tky`
 
 #### Key APIs
 
-| Tsukuyomi API                                                                           | Kind    | Source Equivalents | Effect Contract        | Notes                    |
-| --------------------------------------------------------------------------------------- | ------- | ------------------ | ---------------------- | ------------------------ |
-| `computeDesktopLayout / computeDesktopNodeRects / DesktopBridge / DesktopRendererLayer` | `layer` | NSH Desktop host   | with { DesktopBridge } | AppKit/GTK native bridge |
+| Tsukuyomi API                                                                           | Kind    | Source Equivalents                  | Effect Contract        | Notes                    |
+| --------------------------------------------------------------------------------------- | ------- | ----------------------------------- | ---------------------- | ------------------------ |
+| `computeDesktopLayout / computeDesktopNodeRects / DesktopBridge / DesktopRendererLayer` | `layer` | fine-grained Signal UI Desktop host | with { DesktopBridge } | AppKit/GTK native bridge |
 
 #### Constraints and Differences
 
@@ -89,14 +89,14 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `@effect/ui-native`, `longbridge/nsh`
 - Effect signature: Pure native view descriptors + SafeAreaInsets
 - Layer / Scope / Stream contract: Maps tags to UIKit (Swift) and Android View (Kotlin JNI) classes.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_mobile/ui_mobile_test.tky`
 
 #### Key APIs
 
-| Tsukuyomi API                                                                    | Kind | Source Equivalents | Effect Contract | Notes                       |
-| -------------------------------------------------------------------------------- | ---- | ------------------ | --------------- | --------------------------- |
-| `mapTagToAndroidView / formatAndroidJniCommand / mapTagToUiKit / SafeAreaInsets` | `fn` | NSH Mobile host    | Pure            | Zero-WebView native mapping |
+| Tsukuyomi API                                                                    | Kind | Source Equivalents                 | Effect Contract | Notes                       |
+| -------------------------------------------------------------------------------- | ---- | ---------------------------------- | --------------- | --------------------------- |
+| `mapTagToAndroidView / formatAndroidJniCommand / mapTagToUiKit / SafeAreaInsets` | `fn` | fine-grained Signal UI Mobile host | Pure            | Zero-WebView native mapping |
 
 #### Constraints and Differences
 
@@ -107,7 +107,7 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `moonbitstack/moonetui`, `@effect/ui-opentui`, `effect/Terminal`
 - Effect signature: Pure TermCell / Taffy cell layout / TuiInputEvent
 - Layer / Scope / Stream contract: Shares exact UiNode tree and Taffy layout with graphical hosts.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_tui/ui_tui_test.tky`
 
 #### Key APIs
@@ -125,7 +125,7 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `moonbitstack/moongfx`, `moonbitstack/moonimage`
 - Effect signature: with { MediaCanvas }
 - Layer / Scope / Stream contract: Software rasterizer and PNG encoder producing MutableBuffer from RGBA Slab.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_media/ui_media_test.tky`
 
 #### Key APIs
@@ -143,7 +143,7 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 - Unified sources: `@effect/ui-devtools`
 - Effect signature: with { UiTestDriver }
 - Layer / Scope / Stream contract: Headless tree snapshot and assertion driver over TestRendererLayer.
-- FSL spec: `specs/std_domain/std_ui_signal_scope.fsl`
+- FSL spec: `std/ui/std_ui_signal_scope.fsl`
 - Tests: `std/ui_test/ui_test_test.tky`
 
 #### Key APIs
@@ -158,25 +158,25 @@ Zero-VDOM, zero-WebView NSH-inspired UI stack: fine-grained Signals (std/ui), ba
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem              | Source Package         | SHA            | Tsukuyomi Target   | Status        | FSL Spec                                   | Effect / Design Notes                                                                                         |
-| ---------------------- | ---------------------- | -------------- | ------------------ | ------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `moonbitstack`         | `moonapp`              | `46e5da629fb3` | `std/ui_desktop`   | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Native desktop window/event-loop shell via DesktopBridge                                                      |
-| `moonbitstack`         | `moondash`             | `8d4886c64e04` | `std/ui`           | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Reactive UI dashboard patterns unified into Signal-based std/ui                                               |
-| `moonbitstack`         | `moonegui`             | `cc0751dd7b43` | `std/ui`           | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Immediate/retained UI patterns unified into zero-VDOM std/ui                                                  |
-| `moonbitstack`         | `moonetui`             | `506a2ddede2f` | `std/ui_tui`       | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Terminal UI renderer host using Taffy cell layout                                                             |
-| `moonbitstack`         | `moonfont`             | `d5ce6ddf1906` | `std/font`         | `planned`     | -                                          | Font parsing and integer glyph rasterization for UI/media                                                     |
-| `moonbitstack`         | `moongfx`              | `4a4a7fa21c8a` | `std/ui_media`     | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | 2D vector/raster drawing surface unified with std/ui_media                                                    |
-| `moonbitstack`         | `moonimage`            | `d7c61b61c290` | `std/ui_media`     | `implemented` | -                                          | Image codec foundation (PNG encoding implemented in std/ui_media)                                             |
-| `moonbitstack`         | `moonmedia`            | `e2377765abb6` | `std/media_stream` | `planned`     | -                                          | Streaming playlist/container codecs (HLS/DASH/fMP4/RTMP)                                                      |
-| `moonbitstack`         | `moonnaga`             | `2cd6ed0e5347` | `std/shader`       | `planned`     | -                                          | WGSL validator/translator roadmap (low priority)                                                              |
-| `moonbitstack`         | `moonpane`             | `5a71224db467` | `std/ui_web`       | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Browser DOM/Canvas host unified into std/ui_web                                                               |
-| `moonbitstack`         | `moonplot`             | `2eba4e0583d7` | `std/plot`         | `planned`     | -                                          | Grammar-of-graphics plotting built on std/ui and std/ui_media                                                 |
-| `moonbitstack`         | `moonrgba`             | `be0deb37d19b` | `std/color`        | `planned`     | -                                          | CSS color spaces, gamut mapping, and terminal colors                                                          |
-| `moonbitstack`         | `moonsurf`             | `36950f097f12` | `std/ui`           | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Unified input events and backend RendererHost contract                                                        |
-| `moonbitstack`         | `moonwgpu`             | `6c15bc5944cd` | `std/wgpu`         | `planned`     | -                                          | WebGPU compute/graphics capability binding (roadmap)                                                          |
-| `effect-ts`            | `packages/ui/devtools` | `53597b351b66` | `std/ui_test`      | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | UI tree inspection and snapshot diagnostics                                                                   |
-| `effect-ts`            | `packages/ui/native`   | `53597b351b66` | `std/ui_mobile`    | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Zero-WebView iOS/Android native host mapping                                                                  |
-| `effect-ts`            | `packages/ui/opentui`  | `53597b351b66` | `std/ui_tui`       | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Taffy cell-layout terminal UI host                                                                            |
-| `effect-ts`            | `effect/reactivity`    | `53597b351b66` | `std/ui`           | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Fine-grained Signal/Computed/Effect/Scope graph                                                               |
-| `effect-ts`            | `effect/ui`            | `53597b351b66` | `std/ui`           | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Model/Msg/init/update/view + TemplatePlan zero-VDOM UI                                                        |
-| `platform-and-editors` | `longbridge/nsh`       | `554163758e30` | `std/ui`           | `implemented` | `specs/std_domain/std_ui_signal_scope.fsl` | Fine-grained Signal/Computed/Effect/Scope, zero-VDOM TemplatePlan, Tailwind dual-compiler, multi-target hosts |
+| Ecosystem              | Source Package         | SHA            | Tsukuyomi Target   | Status        | FSL Spec                         | Effect / Design Notes                                                                                         |
+| ---------------------- | ---------------------- | -------------- | ------------------ | ------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `moonbitstack`         | `moonapp`              | `46e5da629fb3` | `std/ui_desktop`   | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Native desktop window/event-loop shell via DesktopBridge                                                      |
+| `moonbitstack`         | `moondash`             | `8d4886c64e04` | `std/ui`           | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Reactive UI dashboard patterns unified into Signal-based std/ui                                               |
+| `moonbitstack`         | `moonegui`             | `cc0751dd7b43` | `std/ui`           | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Immediate/retained UI patterns unified into zero-VDOM std/ui                                                  |
+| `moonbitstack`         | `moonetui`             | `506a2ddede2f` | `std/ui_tui`       | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Terminal UI renderer host using Taffy cell layout                                                             |
+| `moonbitstack`         | `moonfont`             | `d5ce6ddf1906` | `std/font`         | `planned`     | -                                | Font parsing and integer glyph rasterization for UI/media                                                     |
+| `moonbitstack`         | `moongfx`              | `4a4a7fa21c8a` | `std/ui_media`     | `implemented` | `std/ui/std_ui_signal_scope.fsl` | 2D vector/raster drawing surface unified with std/ui_media                                                    |
+| `moonbitstack`         | `moonimage`            | `d7c61b61c290` | `std/ui_media`     | `implemented` | -                                | Image codec foundation (PNG encoding implemented in std/ui_media)                                             |
+| `moonbitstack`         | `moonmedia`            | `e2377765abb6` | `std/media_stream` | `planned`     | -                                | Streaming playlist/container codecs (HLS/DASH/fMP4/RTMP)                                                      |
+| `moonbitstack`         | `moonnaga`             | `2cd6ed0e5347` | `std/shader`       | `planned`     | -                                | WGSL validator/translator roadmap (low priority)                                                              |
+| `moonbitstack`         | `moonpane`             | `5a71224db467` | `std/ui_web`       | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Browser DOM/Canvas host unified into std/ui_web                                                               |
+| `moonbitstack`         | `moonplot`             | `2eba4e0583d7` | `std/plot`         | `planned`     | -                                | Grammar-of-graphics plotting built on std/ui and std/ui_media                                                 |
+| `moonbitstack`         | `moonrgba`             | `be0deb37d19b` | `std/color`        | `planned`     | -                                | CSS color spaces, gamut mapping, and terminal colors                                                          |
+| `moonbitstack`         | `moonsurf`             | `36950f097f12` | `std/ui`           | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Unified input events and backend RendererHost contract                                                        |
+| `moonbitstack`         | `moonwgpu`             | `6c15bc5944cd` | `std/wgpu`         | `planned`     | -                                | WebGPU compute/graphics capability binding (roadmap)                                                          |
+| `effect-ts`            | `packages/ui/devtools` | `53597b351b66` | `std/ui_test`      | `implemented` | `std/ui/std_ui_signal_scope.fsl` | UI tree inspection and snapshot diagnostics                                                                   |
+| `effect-ts`            | `packages/ui/native`   | `53597b351b66` | `std/ui_mobile`    | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Zero-WebView iOS/Android native host mapping                                                                  |
+| `effect-ts`            | `packages/ui/opentui`  | `53597b351b66` | `std/ui_tui`       | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Taffy cell-layout terminal UI host                                                                            |
+| `effect-ts`            | `effect/reactivity`    | `53597b351b66` | `std/ui`           | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Fine-grained Signal/Computed/Effect/Scope graph                                                               |
+| `effect-ts`            | `effect/ui`            | `53597b351b66` | `std/ui`           | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Model/Msg/init/update/view + TemplatePlan zero-VDOM UI                                                        |
+| `platform-and-editors` | `longbridge/nsh`       | `554163758e30` | `std/ui`           | `implemented` | `std/ui/std_ui_signal_scope.fsl` | Fine-grained Signal/Computed/Effect/Scope, zero-VDOM TemplatePlan, Tailwind dual-compiler, multi-target hosts |

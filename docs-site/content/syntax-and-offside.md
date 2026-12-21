@@ -1,6 +1,6 @@
 ---
 title: "構文・オフサイドルール・型"
-description: "インデント駆動のオフサイドルール、関数、record、ADT、網羅的パターンマッチ、パイプライン演算子、予約語。"
+description: "オフサイドルール、関数・パイプライン、可視性、ADT、閉じた匿名レコード、@fiber_local、Expr t 自動クォートと comptime。"
 section: "言語仕様"
 order: 3
 slug: "syntax-and-offside"
@@ -8,11 +8,11 @@ slug: "syntax-and-offside"
 
 # 構文・オフサイドルール・型
 
-Tsukuyomi の構文は Haskell/ML のオフサイドルールと MoonBit のパッケージ可視性モデルを組み合わせています。
+Tsukuyomi はインデントでブロックを表す簡潔な構文に、網羅的な代数的データ型（ADT）、閉じた匿名レコード、Fiber 境界を静的に守る `@fiber_local`、コンパイル時クォート `Expr t` を備えています。
 
-## コメントとオフサイドルール {#offside-rule}
+## オフサイドルールとコメント {#offside-rule}
 
-行コメントは `--` で始めます。ブロック構造（`fn`、`let`、`if/then/else`、`match`、`capability`、`layer`）はインデントで表現し、不要な波括弧やセミコロンを減らしています。
+行コメントは `--` で始め、`fn`・`let`・`if/then/else`・`match`・`capability`・`layer` の本文はインデントで区切ります。
 
 ```tky
 -- 単一行コメント
@@ -21,60 +21,34 @@ fn clamp lo hi x =
   if x < lo then lo
   else if x > hi then hi
   else x
-```
 
-`let` 式は直後に続く式を本体として評価し、副作用のみの式は `let _ = ...` で束縛します。
-
-```tky
 fn formatScore : Int -> String
 fn formatScore raw =
   let clamped = clamp 0 100 raw
-  let prefix = "score="
-  prefix ++ @int.toString clamped
+  "score=" ++ @int.toString clamped
 ```
 
 ## 関数・ラムダ・パイプライン {#functions}
 
-関数は型注釈と本体を並べて定義します。ラムダは `\x -> expr` 形式で記述します。
+関数は型注釈と本体を並べて書き、`|>` で左辺の値を右辺の最終引数へ渡します。
 
 ```tky
 pub fn add : Int -> Int -> Int
 pub fn add a b = a + b
-
-pub fn twice : (Int -> Int) -> Int -> Int
-pub fn twice f x = f (f x)
 
 pub fn compute : Int -> Int
 pub fn compute start =
   start
     |> (\n -> n + 1)
     |> add 10
-    |> twice (\n -> n * 2)
 ```
 
-パイプライン演算子 `|>` は左辺の値を右辺の最終引数として渡すほか、`catch` や `Effect.provide` の合成にも用います。
+## 可視性（非公開 / `pub` / `pub(all)`） {#visibility}
+
+パッケージ外部への公開範囲は 3 段階で制御します。外部パッケージの公開シンボルは `@エイリアス.シンボル` で参照します。
 
 ```tky
-let safeValue =
-  parsePort raw
-    |> catch
-      | ParseError { message = _ } -> 8080
-```
-
-## 可視性と名前空間（`pub` vs `pub(all)`） {#visibility}
-
-パッケージ外部への公開範囲は MoonBit に倣い 2 段階で制御します。
-
-| 指定 | レコード | ADT | 用途 |
-| --- | --- | --- | --- |
-| 指定なし（既定） | 非公開 | 非公開 | パッケージ内部実装 |
-| `pub` | 抽象型（フィールド・コンストラクタ非公開） | 抽象型（バリアント非公開） | 不変条件や精化型を守るオペーク型 |
-| `pub(all)` | フィールド・構築を公開 | 全バリアントの構築・マッチを公開 | DTO・公開モデル・AST |
-
-他パッケージの公開シンボルは `@alias.symbol` 形式で参照します。
-
-```tky
--- フィールド構築をパッケージ内に閉じるオペーク型
+-- オペーク型: 外部は型名だけ見え、構築や内部フィールドは非公開
 pub record AccountId {
   raw : Int
 }
@@ -82,23 +56,24 @@ pub record AccountId {
 pub fn makeAccountId : Int -> AccountId
 pub fn makeAccountId n = AccountId { raw = n }
 
--- 外部からも構築・パターンマッチできる公開型
+-- 完全公開: 外部からも構築・パターンマッチが可能
 pub(all) record Point {
   x : Int,
   y : Int
 }
 ```
 
-## レコード・ADT・パターンマッチ {#adts-and-records}
+| 修飾 | レコード | ADT | 用途 |
+| --- | --- | --- | --- |
+| 省略 | 非公開 | 非公開 | パッケージ内部実装 |
+| `pub` | フィールド非公開 | バリアント非公開 | 不変条件を保つ抽象型 |
+| `pub(all)` | 全フィールド公開 | 全バリアント公開 | DTO・公開データ型 |
 
-ジェネリックな `record` と代数的データ型（`type`）をネイティブにサポートします。
+## ADT と網羅的パターンマッチ {#adts-and-records}
+
+バリアント型（`type`）とジェネリックな `record` を定義でき、`match` の取りこぼしはコンパイルエラーになります。
 
 ```tky
-pub(all) record Pair a b {
-  first : a,
-  second : b
-}
-
 pub(all) type Status =
   | Pending
   | Paid Int
@@ -112,39 +87,98 @@ pub fn statusLabel st =
     | Cancelled reason -> "キャンセル: " ++ reason
 ```
 
-レコードはドットアクセス（`p.x`）と分配束縛（`let Point { x, y = _ } = p`）の両方が使えます。
+## 閉じた匿名レコード {#anonymous-records}
+
+1 回きりの集計結果や API 応答は、事前に `record` 名を宣言せず閉じた匿名レコード `{ field : Type, ... }` で表現できます。フィールド順の違いは同じ型として扱われ、余計なフィールドの混入は型エラーになります。
 
 ```tky
-fn distX : Point -> Point -> Int
-fn distX a b =
-  let Point { x = ax, y = _ } = a
-  let Point { x = bx, y = _ } = b
-  if ax >= bx then ax - bx else bx - ax
+pub fn makeUserSummary : Int -> String -> { id : Int, name : String }
+pub fn makeUserSummary uid uname =
+  { name = uname, id = uid }
+
+pub fn formatUserSummary : { id : Int, name : String } -> String
+pub fn formatUserSummary rec =
+  let { name, id } = rec
+  match rec with
+    | { id = a, name = b } ->
+      if a == id && b == name then b ++ "#" ++ @int.toString a
+      else "mismatch"
 ```
 
-`match` 式は型検査器が網羅性を静的に検査するため、未処理のバリアントが残るとコンパイルエラーになります。
+## `@fiber_local`（単一 Fiber 専用の型） {#fiber-local}
 
-## 組み込みプリミティブ型とリテラル {#types}
+スレッドセーフでないローカルハンドルやバッファを `@fiber_local` で印付けすると、Fiber をまたぐキャプチャや返却がコンパイル時に拒否されます。組み込みの `MutableArray` / `MutableBuffer` / `MutableMap` / `MutableSet` にも自動で適用されます。
 
-- `Int`（64 ビット符号付き整数）、`Bool`、`String`、`Unit`（`()`）
-- タプル: `(a, b)`
-- 不変コレクション: `List a`、`Array a`、`Map k v`、`Set a`
-- 明示的可変コレクション: `MutableArray a`、`MutableMap k v`、`MutableSet a`、`MutableBuffer`、`Ref`
-- ゼロコピー共有バッファ: `Slab Int`（`IBSL v1` 64 バイト整列）
-- 並行プリミティブ: `Deferred a`、`Queue a`、`Semaphore`、`Schedule`
+```tky
+@fiber_local
+pub record Scratch {
+  handle : Int
+}
 
-コレクションの COW 最適化と使い分けは [Perceus RC・コレクション・SIMD](perceus-and-collections.md) を参照してください。
+-- OK: Fiber 内で作って消費し、不変値だけを返す
+pub fn runLocal : Unit -> String
+pub fn runLocal () =
+  let f = @fiber.fork (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = @mutableBuffer.pushStr buf "ok"
+    @mutableBuffer.toString buf
+  )
+  @fiber.join f
+```
 
-## 予約語一覧 {#keywords}
+> [!WARNING]
+> `@fiber_local` 値（およびそれを保持するレコード・ADT・匿名レコード・タプル・クロージャ）を `@fiber.fork` や `@array.parallelMap` の境界にまたがらせると、`TKY-TYPE-007` でコンパイルエラーになります。
 
-次の識別子はレキサー（`compiler/syntax/lexer.tky`）で予約されています。変数名・引数名・レコードフィールド名として使用できません。
+## `Expr t` 自動クォートと `comptime` {#expr-and-comptime}
+
+期待型が `@quote.Expr t` の場所では、純粋な式をそのまま渡すだけで自動的に構文木（スケルトン）へクォートされます。`comptime @quote.Expr t` 引数はコンパイル時に静的骨格を検証・折り畳むため、`std/sql` クエリや `std/ui` ビューで実行時の解析コストと不正な式をゼロにできます。
+
+```tky
+pub fn hashQuotedBool : @quote.Expr Bool -> String
+pub fn hashQuotedBool expr =
+  expr.skeleton.hashHex
+
+pub fn compileLimitPlan : comptime @quote.Expr Bool -> Int -> (Int, Int)
+pub fn compileLimitPlan pred limitN =
+  (@array.len pred.skeleton.slotNames, limitN)
+
+pub fn checkQuote : Int -> (String, Int, Int)
+pub fn checkQuote target =
+  let qAuto : @quote.Expr Bool = target > 5
+  let qExplicit = @quote.quote (target > 5)
+  let (slots, lim) = compileLimitPlan (target > 5) 25
+  (hashQuotedBool qAuto, slots, if hashQuotedBool qAuto == hashQuotedBool qExplicit then lim else 0)
+```
+
+## 実装前の `todo` プレースホルダ {#todo-placeholder}
+
+`todo` と `todo "reason"` は任意の期待型に単一化できる純粋式です。型・契約・`*.fsl` モデルを先に検証したい段階で、ダミー値を返さずに未実装箇所を明示できます。
+
+```tky
+pub fn computeDiscount : Int -> Int
+pub fn computeDiscount price =
+  if price > 1000 then
+    todo "apply tier discount"
+  else
+    0
+```
+
+| モード | 挙動 |
+| --- | --- |
+| `tky check` / 開発ビルド | 警告 **`TKY-TODO-001`** を出して続行 |
+| 開発ビルドでの実行時到達 | `unimplemented (todo) at <file>:<line>: <reason>` を表示し非ゼロ終了 |
+| `tky build --release` | ネイティブ・Wasm とも **`TKY-TODO-001`** でハードエラー |
+
+## 組み込み型と予約語 {#keywords}
+
+主な組み込み型は `Int`、`Bool`、`String`、`Unit`、`(a, b)`、`List a`、`Array a`、`Map k v`、`Set a`、`Mutable*`、`Slab Int`、`Deferred a`、`Queue a`、`Semaphore`、`Schedule` です。次の識別子は予約語のため変数名やフィールド名には使えません。
 
 ```text
 pub   all   type   record   deriving   error   capability   layer
 fn    test  let    if       then       else    match        with
-raise catch true   false    where      requires ensures     flow
-handle      foreign  and        or      not
+raise catch true   false    where      requires ensures     todo
+handle      foreign  comptime  and     or      not
 ```
 
-> [!WARNING]
-> **`error` は予約語です。** エラー値を束縛する変数名には `error` ではなく `err`、`diag`、`failure` などを使ってください。
+> [!TIP]
+> `error` は予約語です。エラー値の変数名には `err` や `failure` を使ってください。

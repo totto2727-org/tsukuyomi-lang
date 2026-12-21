@@ -1,0 +1,549 @@
+-- Co-located Cloudflare multi-worker E2E, @pbt, and @oracle tests.
+
+-- Realistic 2-Worker Cloudflare app (gateway-worker + storage-worker) exercising all 11 capabilities,
+-- HttpMiddleware guards, @ui/@ui_web SSR & SSG, Worker JS emitter, workerd.capnp emitter,
+-- and running the EXACT SAME handler across both existing-instance and rustfs-auto-provision modes.
+
+fn buildStaticRouter : Unit -> @cloudflare.CfStaticRouter
+fn buildStaticRouter () =
+  @cloudflare.routerEmpty ()
+    |> @cloudflare.routerAdd "GET" "/api/items" "list_items"
+    |> @cloudflare.routerAdd "GET" "/ssr" "ssr_page"
+    |> @cloudflare.routerAdd "GET" "/ssg" "ssg_page"
+
+fn buildMultiWorkerTopology : Unit -> @cloudflare.ClusterTopology
+fn buildMultiWorkerTopology () =
+  let bSvc = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindService,
+    bindingName = "STORAGE",
+    resourceName = "",
+    targetService = "storage-worker",
+    className = "",
+    required = true
+  }
+  let bR2Assets = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindR2,
+    bindingName = "ASSETS",
+    resourceName = "assets-bucket",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bR2Logs = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindR2,
+    bindingName = "LOGS",
+    resourceName = "logs-bucket",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bD1 = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindD1,
+    bindingName = "DB",
+    resourceName = "app-db",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bKv = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindKv,
+    bindingName = "CACHE",
+    resourceName = "edge-kv",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bQueue = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindQueue,
+    bindingName = "JOBS",
+    resourceName = "jobs-queue",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bDo = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindDurableObject,
+    bindingName = "ROOMS",
+    resourceName = "rooms",
+    targetService = "",
+    className = "ChatRoom",
+    required = true
+  }
+  let bWf = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindWorkflow,
+    bindingName = "INGEST",
+    resourceName = "ingest-wf",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bAi = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindAi,
+    bindingName = "AI",
+    resourceName = "workers-ai",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bEmail = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindEmail,
+    bindingName = "EMAIL",
+    resourceName = "mailer",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let bRl = @cloudflare.WorkerBindingEntry {
+    kind = @cloudflare.BindRateLimit,
+    bindingName = "LIMITER",
+    resourceName = "api-limit",
+    targetService = "",
+    className = "",
+    required = true
+  }
+  let gw = @cloudflare.ClusterWorkerSpec {
+    workerName = "gateway-worker",
+    modulePath = "./gateway.mjs",
+    compatibilityDate = "2026-12-01",
+    socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
+    healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 1000, timeoutMs = 500 },
+    bindings = @array.fromList [bSvc, bKv, bQueue, bDo, bWf, bAi, bEmail, bRl],
+    requiredSecrets = @array.fromList ["API_TOKEN"]
+  }
+  let st = @cloudflare.ClusterWorkerSpec {
+    workerName = "storage-worker",
+    modulePath = "./storage.mjs",
+    compatibilityDate = "2026-12-01",
+    socket = @cloudflare.SocketUnix "/tmp/storage-worker.sock",
+    healthProbe = @cloudflare.HealthProbeSpec { path = "/healthz", intervalMs = 1000, timeoutMs = 500 },
+    bindings = @array.fromList [bR2Assets, bR2Logs, bD1],
+    requiredSecrets = @array.empty ()
+  }
+  @cloudflare.ClusterTopology {
+    clusterName = "proof-cluster",
+    workers = @array.fromList [gw, st],
+    externalServices = @map.empty ()
+  }
+
+fn emitGatewayJsEntry : @cloudflare.WasmTargetMode -> String
+fn emitGatewayJsEntry mode =
+  let topo = buildMultiWorkerTopology ()
+  let gw = @array.get topo.workers 0
+  let cfg = @cloudflare.WorkerEntryConfig {
+    workerName = gw.workerName,
+    wasmModulePath = "./gateway.wasm",
+    wasmMode = mode,
+    compatibilityDate = gw.compatibilityDate,
+    enableFetch = true,
+    enableScheduled = true,
+    enableQueue = true,
+    durableObjectClasses = @array.fromList ["ChatRoom"],
+    requiredSecrets = gw.requiredSecrets,
+    bindings = gw.bindings
+  }
+  @cloudflare.emitWorkerEntryJs cfg
+
+fn emitMultiWorkerCapnp : @cloudflare.ExistingEndpointsConfig -> @result.Result String @cloudflare.CfError
+fn emitMultiWorkerCapnp endpoints =
+  let topo = buildMultiWorkerTopology ()
+  let plan = @cloudflare.resolveHybridResources topo endpoints
+  @cloudflare.emitWorkerdCapnp topo plan
+
+fn storageWorkerHandle : @cloudflare.CfRequest -> @cloudflare.CfResponse ! [@cloudflare.CfError] with { @cloudflare.CfR2, @cloudflare.CfD1, @sql.SqlClient }
+fn storageWorkerHandle req =
+  let _ =
+    (@sql.SqlClient.exec "CREATE TABLE IF NOT EXISTS notes (id INT, title TEXT)" [])
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (@cloudflare.cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+  let _ =
+    (@sql.SqlClient.exec "INSERT INTO notes (id, title) VALUES (?, ?)" [@sql.PInt 1, @sql.PString "hello"])
+      |> catch
+        | @sql.SqlError { message } ->
+          raise (@cloudflare.cfErrorFromSqlError "DB" (@sql.SqlError { message = message }))
+  let _ = @cloudflare.CfR2.putStream "assets/index.txt" (@stream.fromList ["r2:", req.path]) "text/plain"
+  let r2Info = @cloudflare.CfR2.backendInfo ()
+  let @cloudflare.R2BackendInfo { bucketName = _, endpoint = r2Endpoint, mode = r2Mode, autoProvisioned = _ } = r2Info
+  let d1Meta = @cloudflare.CfD1.meta ()
+  let @cloudflare.D1BindingMeta { bindingName = _, databaseName = _, backendMode = d1Mode, endpoint = d1Endpoint } = d1Meta
+  let body = "{\"r2Mode\":" ++ @json.escapeString r2Mode ++ ",\"r2Endpoint\":" ++ @json.escapeString r2Endpoint ++ ",\"d1Mode\":" ++ @json.escapeString d1Mode ++ ",\"d1Endpoint\":" ++ @json.escapeString d1Endpoint ++ "}"
+  @cloudflare.cfJsonResponse 200 body
+
+fn applyGatewayMiddleware :
+  String ->
+  Array String ->
+  @cloudflare.CfRequest ->
+  (Unit -> @cloudflare.CfResponse ! [@cloudflare.CfError] with { @cloudflare.CfSecret, @cloudflare.CfKv, @cloudflare.CfQueue, @cloudflare.CfDurableObject, @cloudflare.CfWorkflow, @ai.LanguageModel, @cloudflare.CfEmail, @cloudflare.CfRateLimit, @cloudflare.CfServiceBinding }) ->
+  @cloudflare.CfResponse with { @cloudflare.CfSecret, @cloudflare.CfKv, @cloudflare.CfQueue, @cloudflare.CfDurableObject, @cloudflare.CfWorkflow, @ai.LanguageModel, @cloudflare.CfEmail, @cloudflare.CfRateLimit, @cloudflare.CfServiceBinding }
+fn applyGatewayMiddleware secretKey allowedAccounts req inner =
+  (
+    let _ = @cloudflare.cfAuthGuard secretKey req
+    let _ = @cloudflare.cfAccountGuard allowedAccounts req
+    inner ()
+  )
+    |> catch
+      | @cloudflare.CfError { kind, code, binding, message, status } ->
+        @cloudflare.cfErrorResponse (@cloudflare.CfError {
+          kind = kind,
+          code = code,
+          binding = binding,
+          message = message,
+          status = status
+        })
+
+-- Exact same gateway handler used unchanged for both existing-instance and rustfs-auto-provision modes.
+fn gatewayWorkerHandle :
+  @cloudflare.CfStaticRouter ->
+  @cloudflare.CfRequest ->
+  @cloudflare.CfResponse with { @cloudflare.CfSecret, @cloudflare.CfKv, @cloudflare.CfQueue, @cloudflare.CfDurableObject, @cloudflare.CfWorkflow, @ai.LanguageModel, @cloudflare.CfEmail, @cloudflare.CfRateLimit, @cloudflare.CfServiceBinding }
+fn gatewayWorkerHandle router req =
+  applyGatewayMiddleware "API_TOKEN" (@array.fromList ["acct-prod"]) req (\() ->
+    let routeOpt = @cloudflare.routerMatch router req
+    match routeOpt with
+      | @option.None ->
+        raise (@cloudflare.cfErrorMake @cloudflare.TopologyError "router" ("unknown route: " ++ req.path))
+      | @option.Some routeId ->
+        if routeId == "ssr_page" then
+          @cloudflare.ssrNodeResponse "Tsukuyomi SSR" (@ui.uiText "Edge SSR Ready")
+        else if routeId == "ssg_page" then
+          @cloudflare.ssgTemplateResponse "Tsukuyomi SSG" (@ui.TemplatePlan { tpRoot = @ui.uiText "Edge SSG Cached", tpBindings = @array.empty () }) 600
+        else
+          let rl = @cloudflare.CfRateLimit.check "acct-prod"
+          let @cloudflare.RateLimitDecision { allowed = rlAllowed, remaining = _, limit = _ } = rl
+          if not rlAllowed then
+            raise (@cloudflare.cfErrorMake @cloudflare.RateLimited "LIMITER" "rate limit exceeded")
+          else
+            let _ = @cloudflare.CfKv.put "last_req" req.requestId @option.None
+            let _ = @cloudflare.CfQueue.send ("audit:" ++ req.requestId)
+            let _ = @cloudflare.CfWorkflow.createInstance ("wf-" ++ req.requestId) "ingest-wf"
+            let wfOut = @cloudflare.CfWorkflow.stepDo ("wf-" ++ req.requestId) "prepare" (\() -> "prepared")
+            let _ = @cloudflare.CfDurableObject.storagePut "wf" wfOut
+            let _ = @cloudflare.withScopedDoWebSocket ("ws-" ++ req.requestId) "ChatRoom" (\_sess ->
+              let _ = @cloudflare.CfDurableObject.hibernateWebSocket ("ws-" ++ req.requestId)
+              let _ = @cloudflare.CfDurableObject.wakeWebSocket ("ws-" ++ req.requestId)
+              @cloudflare.CfDurableObject.sendWebSocket ("ws-" ++ req.requestId) "ready"
+            )
+            let _ =
+              (@ai.LanguageModel.generateText [@ai.userMsg "summarize"])
+                |> catch
+                  | @ai.AiError { code, message } ->
+                    raise (@cloudflare.cfErrorFromAiError "AI" (@ai.AiError { code = code, message = message }))
+            let _ = @cloudflare.CfEmail.send (@cloudflare.CfEmailMessage {
+              fromAddr = "ops@example.com",
+              toAddr = "dev@example.com",
+              subject = "Deployed",
+              body = req.requestId
+            })
+            @cloudflare.CfServiceBinding.passthrough "storage-worker" req
+  )
+
+fn runMultiWorkerE2EWithConfig :
+  @cloudflare.ExistingEndpointsConfig ->
+  @cloudflare.CfEnvSnapshot ->
+  @cloudflare.CfRequest ->
+  (@cloudflare.HybridResolutionPlan, @cloudflare.CfResponse) ! [@cloudflare.CfError] with { Clock }
+fn runMultiWorkerE2EWithConfig endpoints envSnap req =
+  let topo = buildMultiWorkerTopology ()
+  let plan = @cloudflare.resolveHybridResources topo endpoints
+  let r2Info = @cloudflare.r2BackendInfoFromPlan plan "assets-bucket"
+  let d1Meta = @cloudflare.d1BindingMetaFromPlan plan "app-db"
+  let router = buildStaticRouter ()
+  let storageStack0 = @cloudflare.CfD1MemoryLayer |> Layer.provideMerge @cloudflare.SqlClientFromCfD1Layer
+  let storageStack = storageStack0 |> Layer.provideMerge @cloudflare.CfR2MemoryLayer
+  let gwStack0 = @cloudflare.CfKvMemoryLayer |> Layer.provideMerge @cloudflare.CfQueueMemoryLayer
+  let gwStack1 = gwStack0 |> Layer.provideMerge @cloudflare.CfDurableObjectMemoryLayer
+  let gwStack2 = gwStack1 |> Layer.provideMerge @cloudflare.CfWorkflowMemoryLayer
+  let gwStack3 = gwStack2 |> Layer.provideMerge @cloudflare.CfAiMemoryLayer
+  let gwStack4 = gwStack3 |> Layer.provideMerge @cloudflare.CfAiAsLanguageModelLayer
+  let gwStack5 = gwStack4 |> Layer.provideMerge @cloudflare.CfEmailMemoryLayer
+  let gwStack6 = gwStack5 |> Layer.provideMerge @cloudflare.DefaultCfRateLimitConfig
+  let gwStack7 = gwStack6 |> Layer.provideMerge @cloudflare.CfRateLimitMemoryLayer
+  let gwStack8 = gwStack7 |> Layer.provideMerge @cloudflare.CfServiceBindingMemoryLayer
+  let reqEnvLayer = @cloudflare.CfRequestEnvLayer |> Layer.provideMerge @cloudflare.CfSecretFromEnvLayer
+  let resp =
+    (
+      let _ = @cloudflare.CfServiceBinding.registerHandler "storage-worker" (\r ->
+        (
+          let _ = @cloudflare.CfR2.configureBackend r2Info
+          let _ = @cloudflare.CfD1.configureMeta d1Meta
+          storageWorkerHandle r
+        )
+          |> Effect.provide storageStack
+      )
+      (
+        let _ = @cloudflare.CfEnv.bindSnapshot envSnap
+        gatewayWorkerHandle router req
+      )
+        |> Effect.provide reqEnvLayer
+    )
+      |> Effect.provide gwStack8
+  (plan, resp)
+
+
+-- E2E, @pbt property-based, and @oracle concurrency-explorer/MBT tests for std/cloudflare & workerd multi-cluster
+
+test "generated Worker JS entries pass hygiene and workerd.capnp wires both Workers" =
+  let jsJspi = emitGatewayJsEntry @cloudflare.CfWasmJspi
+  let jsCore = emitGatewayJsEntry @cloudflare.CfWasmCore
+  let v1 =
+    match @cloudflare.validateWorkerEntryJs jsJspi with
+      | @result.Ok _ -> true
+      | @result.Err _ -> false
+  let v2 =
+    match @cloudflare.validateWorkerEntryJs jsCore with
+      | @result.Ok _ -> true
+      | @result.Err _ -> false
+  let _ = @test.assertTrue v1
+  let _ = @test.assertTrue v2
+  let _ = @test.assertTrue (@str.contains jsJspi "async fetch(")
+  let _ = @test.assertTrue (@str.contains jsJspi "async scheduled(")
+  let _ = @test.assertTrue (@str.contains jsJspi "async queue(")
+  let _ = @test.assertTrue (@str.contains jsJspi "export class ChatRoom extends DurableObject")
+  let _ = @test.assertTrue (@str.contains jsJspi "WebAssembly.promising")
+  let _ = @test.assertTrue (@str.contains jsCore "wasm-core")
+  let localCfg = @cloudflare.defaultLocalEndpoints "/tmp/cf-proof" 9000
+  let capnpOk =
+    match emitMultiWorkerCapnp localCfg with
+      | @result.Err _ -> false
+      | @result.Ok txt ->
+        @str.contains txt "gateway-worker"
+          && @str.contains txt "storage-worker"
+          && @str.contains txt "service = \"storage-worker\""
+          && @str.contains txt "r2:assets-bucket"
+          && @str.contains txt "r2:logs-bucket"
+          && @str.contains txt "d1:app-db"
+          && @str.contains txt "unix:/tmp/storage-worker.sock"
+  @test.assertTrue capnpOk
+
+test "exact same .tky handler runs in existing-instance and rustfs-auto-provision modes" =
+  let envSnap =
+    @cloudflare.cfEnvEmpty "e2e-1" 1
+      |> @cloudflare.cfEnvWithSecret "API_TOKEN" "tok-prod"
+  let req =
+    @cloudflare.cfRequestGet "https://edge.example.com/api/items" "e2e-1"
+      |> @cloudflare.cfRequestWithHeader "authorization" "Bearer tok-prod"
+      |> @cloudflare.cfRequestWithAccount "acct-prod"
+  let existCfg = @cloudflare.ExistingEndpointsConfig {
+    r2S3Endpoint = @option.Some "http://127.0.0.1:9999",
+    d1SqlitePath = @option.Some "/data/existing.sqlite",
+    kvEndpoint = @option.None,
+    queueEndpoint = @option.None,
+    dataRootDir = "/tmp/cf-e2e",
+    rustfsPort = 9000
+  }
+  let localCfg = @cloudflare.defaultLocalEndpoints "/tmp/cf-e2e" 9000
+  let existOk =
+    (
+      let (plan, resp) = runMultiWorkerE2EWithConfig existCfg envSnap req
+      let @cloudflare.HybridResolutionPlan { resources = _, rustfsPlan, sqliteFilesToInit = _, spawnedDaemonCount } = plan
+      let @cloudflare.RustfsLaunchPlan { enabled, listenAddress = _, endpointUrl = _, dataDir = _, bucketsToCreate = _ } = rustfsPlan
+      let @cloudflare.CfResponse { status, headers = _, body } = resp
+      status == 200
+        && not enabled
+        && spawnedDaemonCount == 0
+        && @str.contains body "existing-instance"
+    )
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let localOk =
+    (
+      let (plan, resp) = runMultiWorkerE2EWithConfig localCfg envSnap req
+      let @cloudflare.HybridResolutionPlan { resources = _, rustfsPlan, sqliteFilesToInit = _, spawnedDaemonCount } = plan
+      let @cloudflare.RustfsLaunchPlan { enabled, listenAddress = _, endpointUrl = _, dataDir = _, bucketsToCreate } = rustfsPlan
+      let @cloudflare.CfResponse { status, headers = _, body } = resp
+      status == 200
+        && enabled
+        && spawnedDaemonCount == 1
+        && @array.len bucketsToCreate == 2
+        && @str.contains body "rustfs-auto"
+        && @str.contains body "local-sqlite"
+    )
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let ssrReq =
+    @cloudflare.cfRequestGet "https://edge.example.com/ssr" "e2e-ssr"
+      |> @cloudflare.cfRequestWithHeader "authorization" "Bearer tok-prod"
+      |> @cloudflare.cfRequestWithAccount "acct-prod"
+  let ssrOk =
+    (
+      let (_, resp) = runMultiWorkerE2EWithConfig localCfg envSnap ssrReq
+      let @cloudflare.CfResponse { status, headers = _, body } = resp
+      status == 200 && @str.contains body "Edge SSR Ready"
+    )
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let ssgReq =
+    @cloudflare.cfRequestGet "https://edge.example.com/ssg" "e2e-ssg"
+      |> @cloudflare.cfRequestWithHeader "authorization" "Bearer tok-prod"
+      |> @cloudflare.cfRequestWithAccount "acct-prod"
+  let ssgOk =
+    (
+      let (_, resp) = runMultiWorkerE2EWithConfig localCfg envSnap ssgReq
+      let @cloudflare.CfResponse { status, headers = _, body } = resp
+      status == 200 && @str.contains body "Edge SSG Cached"
+    )
+      |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  let _ = @test.assertTrue existOk
+  let _ = @test.assertTrue localOk
+  let _ = @test.assertTrue ssrOk
+  @test.assertTrue ssgOk
+
+test "unwired adapter fails closed per Issue #1200" =
+  let status = cf_env_runPlan_failure_s0_v10 @option.None
+  let failedClosed =
+    match status with
+      | @oracle.ConfFailed msg -> @str.contains msg "adapter not wired"
+      | _ -> false
+  @test.assertTrue failedClosed
+
+test "@pbt per-request secret isolation and hybrid rustfs spawn deduplication" =
+  let cfg = @pbt.CheckConfig { seed = 2026, iterations = 60, maxShrinks = 20, maxSize = 12 }
+  let pairGen = @pbt.tuple2 (@pbt.asciiString 1 8) (@pbt.asciiString 1 8)
+  let isoRes = @pbt.checkWithConfig cfg pairGen (\pair ->
+    let (sa, sb) = pair
+    let snapA = @cloudflare.cfEnvWithSecret "SEC" sa (@cloudflare.cfEnvEmpty "a" 1)
+    let snapB = @cloudflare.cfEnvWithSecret "SEC" sb (@cloudflare.cfEnvEmpty "b" 2)
+    let (gotA, gotB) =
+      @fiber.zip
+        (\() ->
+          (@cloudflare.withPerRequestEnv snapA (\() -> @cloudflare.requireSecretCf "SEC"))
+            |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ""
+        )
+        (\() ->
+          (@cloudflare.withPerRequestEnv snapB (\() -> @cloudflare.requireSecretCf "SEC"))
+            |> catch | @cloudflare.CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ""
+        )
+    let trimA = @str.trim sa
+    let trimB = @str.trim sb
+    let okA = if @str.len trimA == 0 then gotA == "" else gotA == sa
+    let okB = if @str.len trimB == 0 then gotB == "" else gotB == sb
+    okA && okB
+  )
+  let _ =
+    match isoRes with
+      | @pbt.PropPassed n -> @test.assertEq n 60
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let hybGen = @pbt.tuple2 (@pbt.intRange 1 6) (@pbt.bool ())
+  let hybRes = @pbt.checkWithConfig cfg hybGen (\pair ->
+    let (bucketCount, useExisting) = pair
+    let binds = @mutableArray.new ()
+    let _ = @pbt.runLoop bucketCount (\i ->
+      let _ = @mutableArray.push binds (@cloudflare.WorkerBindingEntry {
+        kind = @cloudflare.BindR2,
+        bindingName = "R2_" ++ @int.toString i,
+        resourceName = "bucket-" ++ @int.toString i,
+        targetService = "",
+        className = "",
+        required = true
+      })
+      (true, i + 1)
+    ) 0
+    let w = @cloudflare.ClusterWorkerSpec {
+      workerName = "w", modulePath = "./w.mjs", compatibilityDate = "2026-12-01",
+      socket = @cloudflare.SocketHttp "127.0.0.1" 8787,
+      healthProbe = @cloudflare.HealthProbeSpec { path = "/health", intervalMs = 1000, timeoutMs = 500 },
+      bindings = @mutableArray.toArray binds,
+      requiredSecrets = @array.empty ()
+    }
+    let topo = @cloudflare.ClusterTopology {
+      clusterName = "pbt",
+      workers = @array.fromList [w],
+      externalServices = @map.empty ()
+    }
+    let epCfg = @cloudflare.ExistingEndpointsConfig {
+      r2S3Endpoint = if useExisting then @option.Some "http://127.0.0.1:9999" else @option.None,
+      d1SqlitePath = @option.None,
+      kvEndpoint = @option.None,
+      queueEndpoint = @option.None,
+      dataRootDir = "/tmp/pbt-cf",
+      rustfsPort = 9000
+    }
+    let plan = @cloudflare.resolveHybridResources topo epCfg
+    if useExisting then
+      plan.spawnedDaemonCount == 0 && @array.len plan.rustfsPlan.bucketsToCreate == 0
+    else
+      plan.spawnedDaemonCount == 1 && @array.len plan.rustfsPlan.bucketsToCreate == bucketCount
+  )
+  match hybRes with
+    | @pbt.PropPassed n -> @test.assertEq n 60
+    | @pbt.PropFailed _ -> @test.assertTrue false
+
+test "@oracle Schedule explorer explores concurrent request interleavings and MBT checks WorkerdClusterStatus" =
+  -- State: (secretA, obsA, disposedA, secretB, obsB, disposedB)
+  let initSt = \() -> (0, 0, false, 0, 0, false)
+  let taskA = @oracle.makeTask 0 "reqA" (\pc st _clk ->
+    let (sa, oa, da, sb, ob, db) = st
+    if pc == 0 then @oracle.yieldPoint (1, oa, false, sb, ob, db)
+    else if pc == 1 then @oracle.yieldPoint (sa, sa, da, sb, ob, db)
+    else @oracle.completeTask (0, 0, true, sb, ob, db)
+  )
+  let taskB = @oracle.makeTask 1 "reqB" (\pc st _clk ->
+    let (sa, oa, da, sb, ob, db) = st
+    if pc == 0 then @oracle.yieldPoint (sa, oa, da, 2, ob, false)
+    else if pc == 1 then @oracle.yieldPoint (sa, oa, da, sb, sb, db)
+    else @oracle.completeTask (sa, oa, da, 0, 0, true)
+  )
+  let inv = \st ->
+    let (sa, oa, da, sb, ob, db) = st
+    let okA = (oa == 0 || oa == 1) && (not da || (sa == 0 && oa == 0))
+    let okB = (ob == 0 || ob == 2) && (not db || (sb == 0 && ob == 0))
+    okA && okB
+  let simCfg = @oracle.SimConfig { seed = 1337, maxSchedules = 64, maxStepsPerRun = 16, maxShrinks = 20, pctDepth = 2 }
+  let simRes = @oracle.exploreInterleavings simCfg initSt (@array.fromList [taskA, taskB]) inv
+  let _ =
+    match simRes with
+      | @oracle.SimPassed count -> @test.assertEq count 64
+      | @oracle.SimFailed _ -> @test.assertTrue false
+  -- MBT over WorkerdClusterStatus lifecycle: cmd 0=provision, 1=start, 2=healthy, 3=drain, 4=stop, 5=failCleanup
+  let sm = @oracle.StateMachine {
+    initialModel = \() -> "Stopped",
+    initialSut = \() -> @cloudflare.wdInitStatus "mbt-cluster",
+    genCmd = \_model prng -> @pbt.nextRange 0 5 prng,
+    precondition = \model cmd ->
+      if cmd == 0 then model == "Stopped"
+      else if cmd == 1 then model == "Provisioning"
+      else if cmd == 2 then model == "Starting"
+      else if cmd == 3 then model == "Healthy"
+      else if cmd == 4 then model == "Draining"
+      else model == "Provisioning" || model == "Starting",
+    stepModel = \_model cmd ->
+      if cmd == 0 then ("Provisioning", "Provisioning")
+      else if cmd == 1 then ("Starting", "Starting")
+      else if cmd == 2 then ("Healthy", "Healthy")
+      else if cmd == 3 then ("Draining", "Draining")
+      else ("Stopped", "Stopped"),
+    runSut = \sut cmd ->
+      let next =
+        if cmd == 0 then
+          match @cloudflare.wdTransitionProvision sut true with
+            | @result.Ok s -> s
+            | @result.Err _ -> sut
+        else if cmd == 1 then
+          match @cloudflare.wdTransitionStart sut with
+            | @result.Ok s -> s
+            | @result.Err _ -> sut
+        else if cmd == 2 then
+          match @cloudflare.wdTransitionHealthy sut with
+            | @result.Ok s -> s
+            | @result.Err _ -> sut
+        else if cmd == 3 then
+          match @cloudflare.wdTransitionDrain sut with
+            | @result.Ok s -> s
+            | @result.Err _ -> sut
+        else if cmd == 4 then
+          match @cloudflare.wdTransitionStop sut with
+            | @result.Ok s -> s
+            | @result.Err _ -> sut
+        else
+          @cloudflare.wdTransitionFailCleanup sut "mbt fail"
+      (next, @cloudflare.wdStateName next.state),
+    postcondition = \_model _cmd modelRes sutRes -> modelRes == sutRes,
+    invariant = \modelState sutState ->
+      let @cloudflare.WorkerdClusterStatus { clusterName = _, state = wdSt, rustfsRunning = _, workerdRunning = _, activeProcessCount, logs = _ } = sutState
+      let sName = @cloudflare.wdStateName wdSt
+      let handlesOk = if sName == "Stopped" then activeProcessCount == 0 else true
+      modelState == sName && handlesOk,
+    formatCmd = \cmd -> "cmd:" ++ @int.toString cmd
+  }
+  let mbtCfg = @oracle.ModelConfig { seed = 99, runs = 40, maxSteps = 12, maxShrinks = 20, bfsMaxDepth = 5, bfsMaxStates = 100 }
+  match @oracle.runRandomModel mbtCfg sm with
+    | @oracle.ModelPassed _ _ -> ()
+    | @oracle.ModelFailed _ -> @test.assertTrue false
+

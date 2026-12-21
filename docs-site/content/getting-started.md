@@ -1,6 +1,6 @@
 ---
 title: "クイックスタート & CLI"
-description: "コールドブートストラップ、tky.mod / tky.pkg の書き方、tky CLI サブコマンドとキャッシュ設定。"
+description: "Nix による最短インストール、tky new からのプロジェクト作成、run / check / test / build の基本フロー。"
 section: "はじめに"
 order: 2
 slug: "getting-started"
@@ -8,36 +8,77 @@ slug: "getting-started"
 
 # クイックスタート & CLI
 
-Tsukuyomi のビルド、パッケージ構成、主要 CLI サブコマンド、ビルドキャッシュ、およびバックエンド切り替えの手順をまとめます。
+Nix を使って `tky` と `tkyx` を導入し、最初のプロジェクトを作成・検査・テスト・ビルドする最短手順です。
 
-## コールドブートストラップ {#bootstrap}
+## Nix でインストール {#install-nix}
 
-Git 履歴上のアーカイブ済み Stage 0 コンパイラ（タグ `stage0-rust-bootstrap`、`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`）からネイティブバイナリ `_build/bin/tky` とセルフホスト Wasm コンパイラ `_build/wasm/tky.wasm` を生成できます。
+用途に合わせて `nix profile install`・`nix run`・`flake.nix` の `devShell` から選べます。
+
+### プロファイルへ恒久インストール
 
 ```sh
-# 1. Stage 0 -> Stage 1 -> Stage 2 == Stage 3 をビルド
-./scripts/bootstrap.sh
-
-# 2. 検証・E2E テストスイート全体を実行
-./scripts/test.sh
+nix profile install github:totto2727-org/tsukuyomi
+tky --version
+tkyx --version
 ```
 
-セルフホスト Wasm コンパイラの成果物ファイル名は全経路で **`tky.wasm`** に統一されています。
+### インストールせずに 1 回実行
 
-| 配置経路 | パス |
-| --- | --- |
-| ローカルビルド出力 | `_build/wasm/tky.wasm` |
-| Nix パッケージ出力 | `$out/share/tsukuyomi/wasm/tky.wasm` |
-| バージョン付き配布 URL | `/v/<version>/tky.wasm` |
+```sh
+nix run github:totto2727-org/tsukuyomi -- --help
+nix run github:totto2727-org/tsukuyomi#tkyx -- ./hello.tkyx
+```
 
-## ワークスペース構成（`tky.mod` と `tky.pkg`） {#manifests}
+### プロジェクトの `flake.nix`（`devShell`）で固定
 
-モジュールルートに `tky.mod` を置き、各パッケージディレクトリに `tky.pkg` を置きます。
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    tsukuyomi.url = "github:totto2727-org/tsukuyomi";
+  };
+
+  outputs = { nixpkgs, tsukuyomi, ... }:
+    let
+      system = "aarch64-darwin"; # または x86_64-linux / aarch64-linux
+      pkgs = import nixpkgs {
+        inherit system;
+        overlays = [ tsukuyomi.overlays.default ];
+      };
+    in {
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [ pkgs.tsukuyomi ];
+      };
+    };
+}
+```
+
+```sh
+nix develop
+```
+
+## 最初のプロジェクト作成（`tky new`） {#first-project}
+
+アプリ（`--app`）、ライブラリ（`--lib`）、UI アプリ（`--ui`）のテンプレートからひな形を生成できます。
+
+```sh
+tky new --app hello_tky
+cd hello_tky
+```
+
+生成される最小構成は次の 3 ファイルです。
+
+```text
+hello_tky/
+├── tky.mod      # モジュール名・バージョン
+├── tky.pkg      # パッケージ単位のインポート・リンク設定
+└── main.tky     # エントリポイント
+```
 
 ### `tky.mod`
 
 ```tky
-module "my_app"
+module "hello_tky"
 version "0.1.0"
 ```
 
@@ -50,79 +91,89 @@ import {
   "std/option" as @option
   "std/result" as @result
   "std/json" as @json
-  "my_app/domain" as @domain
 }
 ```
 
-`tky.pkg` には、C/Rust ネイティブ依存やターゲット別リンク設定（`link { ... }`）も記述できます。詳しくは [WebAssembly ターゲット](wasm-targets.md#pkg-link) と [多言語 FFI と IBSL v1](foreign-ffi.md) を参照してください。
+### `main.tky`
 
-### ファイル命名規約
+```tky
+pub fn greet : String -> String
+pub fn greet name = "こんにちは、" ++ name ++ "!"
 
-| パターン | 用途 |
-| --- | --- |
-| `*.tky` | パッケージ本体ソース（同一ディレクトリ内は同一パッケージとして結合） |
-| `*_wbtest.tky` | ホワイトボックステスト（非公開シンボルを参照可能、`ModeTest` 時のみ読み込み） |
-| `*_test.tky` | ブラックボックステスト（パッケージ自身を `@<末尾名>` として公開 API 経由で検証） |
-
-> [!NOTE]
-> `std/*` パッケージはコンパイラの `compiler/pkg` が自動検出し、未使用の関数・パッケージは MIR DCE で最終バイナリから自動除去されます。
-
-## CLI リファレンス {#cli}
-
-```text
-tky <check|prove|build|package|run|dev|test|lsp|emit-c> [options] [dir] [-o <out>]
+pub fn main () =
+  @io.println (greet "Tsukuyomi")
 ```
 
-| サブコマンド | 説明 | 主なフラグ |
-| --- | --- | --- |
-| `check` | パッケージ探索・型/Effect 検査・Wasm 制約検査を実行（コード生成なし） | `--target` |
-| `prove` | `where`/`requires`/`ensures` の LIA 証明と `flow` の FSL 5 検証を実行 | `<dir>` |
-| `build` | ネイティブまたは Wasm 成果物をビルド | `--target`, `--backend`, `--emit-header`, `--no-cache`, `--build-stats`, `-o` |
-| `run` | ビルド後に即座に実行（`--` 以降はアプリ引数として転送） | `--target`, `--backend`, `--no-cache`, `--build-stats` |
-| `package` | アプリ配布バンドル（macOS/Linux/iOS/Android/Web/TUI/headless）を生成 | `--target`, `--backend`, `--no-cache` |
-| `dev` | ファイル変更を監視して再パッケージングを実行 | `--target`, `--backend`, `--once`, `--interval-ms` |
-| `test` | `*_test.tky` と `*_wbtest.tky` を実行し Perceus RC リークを検査 | `--target` |
-| `lsp` | 純粋 `.tky` 製 JSON-RPC 2.0 stdio Language Server を起動 | なし |
-| `emit-c` | 厳格 C11（`-Wall -Wextra -Werror=unused-*`）コードを出力 | `<dir> <out.c>` |
+## 基本ワークフロー（5 ステップ） {#workflow}
 
-## よく使うコマンド例 {#examples}
+仕様から実装まで次の 5 ステップで進めます（状態機械を持たない純粋関数は **`1 -> 4 -> 5`**）。
 
 ```sh
-# コンパイラと標準ライブラリの全テスト
-./_build/bin/tky test .
+# 1. .tky に型・契約・todo / todo "reason" を書いて型検査
+tky check .
 
-# マルチコア M:N ファイバ実行（C11 バックエンド / Cranelift バックエンド）
-TKY_WORKERS=4 ./_build/bin/tky run examples/parallel_demo
-TKY_WORKERS=4 ./_build/bin/tky run --backend cranelift examples/parallel_demo
+# 2. 状態機械が必要なら tky fsl init で新規作成し、既存 *.fsl の TKY-SYNC を自動同期（tky fsl sync と共通、CI は --no-sync）
+tky fsl init my_stateful_pkg
+tky prove .
 
-# 形式検証（契約 + FSL 5 flow）
-./_build/bin/tky prove examples/advanced_demo
+# 3. action / invariant / reachable を記述して fslc で検証
+fslc check ./order_lifecycle.fsl
+fslc verify --engine explicit --deadlock error --vacuity error ./order_lifecycle.fsl
 
-# ビルド統計 JSON の出力とキャッシュ無効化
-./_build/bin/tky build --build-stats examples/schema_demo
-./_build/bin/tky build --no-cache examples/schema_demo
+# 4. 2 ファイル分離の @oracle スイートを同期（*_fsl_oracle_test.tky は上書き、*_fsl_adapter_test.tky は初回のみ）
+tky fsl test sync .
 
-# WebAssembly ビルドと JSPI 実行
-./_build/bin/tky run --target wasm-jspi examples/wasm_jspi_demo
-
-# 埋め込み expo/ibex による Node 不要の foreign ts 実行
-./_build/bin/tky run examples/ibex_sideload_demo
-
-# Language Server の起動
-./_build/bin/tky lsp
+# 5. todo を実装に置き換え、整形・検証・テスト・ビルドを実行（where/requires/ensures はビルドキャッシュへ自動合成・--pbt-runs 32）
+tky check --fix .
+tky prove --no-sync .
+tky test --no-sync .
+tky run .
+tky build --release .
+tky build --target wasm-jspi --emit-js .
 ```
 
-> [!TIP]
-> 編集ループ中は C コンパイルを伴わない `./_build/bin/tky check <dir>` を回すと高速に型・Effect・未使用コードエラーを検出できます。
+```text
+こんにちは、Tsukuyomi!
+```
 
-## バックエンド選択 {#backends}
+> [!WARNING]
+> `todo` / `todo "reason"` が残ったコードは開発ビルドでは警告（`TKY-TODO-001`）と実行時トラップになりますが、`tky build --release` ではネイティブ・Wasm ともビルドエラー（`TKY-TODO-001`）で失敗します。
 
-| `--backend` / `--target` | 生成経路 | 用途 |
+## ファイル命名規約 {#conventions}
+
+同一ディレクトリ内の `.tky` ファイルは 1 つのパッケージとして結合され、テストファイルは接尾辞で自動的に区別されます。
+
+| パターン | 役割 |
+| --- | --- |
+| `*.tky` | パッケージ本体ソース |
+| `*_test.tky` | ブラックボックステスト（公開 API 経由で `@<パッケージ末尾名>` として参照） |
+| `*_wbtest.tky` | ホワイトボックステスト（非公開シンボルを参照可能） |
+| `*.fsl` | 隣接する FSL 5 形式仕様（`tky prove` で `TKY-SYNC` 自動同期、`--no-sync` で CI 検査） |
+
+## バックエンドとターゲットの選び方 {#backends}
+
+既定のネイティブビルドは高速な Cranelift を使い、リリースや C ヘッダ出力時は C11、ブラウザやエッジ環境には 3 種類の Wasm ターゲットを選べます。
+
+```sh
+# 高速開発ビルド（既定）
+tky build --backend cranelift .
+
+# リリース最適化（C11 -O3）
+tky build --backend c --release .
+
+# WebAssembly（同期 / 非同期 JSPI / Component Model）
+tky build --target wasm-core .
+tky build --target wasm-jspi --emit-js .
+tky build --target wasm-cm --emit-wit .
+```
+
+| 指定 | 出力 | 主な用途 |
 | --- | --- | --- |
-| `--backend c`（既定） | C11 → `clang -O2` + `libtky_rt.a` | 最大の最適化・`foreign c/rust/ts/swift/kotlin` 全対応 |
-| `--backend cranelift` | MIR JSON → `tky-cranelift-emit` → ネイティブ `.o` | 高速コンパイル・C コンパイラ依存低減 |
-| `--target wasm-core` | 直接 Wasm バイナリエンコード（ゼロ LLVM） | 同期 Wasm モジュール（必要時のみ一時 `--asyncify`） |
-| `--target wasm-jspi` | 直接 Wasm + V8 JSPI + `effect@4.1.5` ラッパー | ブラウザ / Node / Workers での非同期ファイバ実行 |
-| `--target wasm-cm` | Canonical ABI + Component Model バイナリ | WIT 連携・Wasmtime 等のコンポーネントホスト実行 |
+| `--backend cranelift` | ネイティブ実行ファイル | 日常の開発・テスト |
+| `--backend c --release` | 最適化済みネイティブバイナリ | 本番配布・`--emit-header` |
+| `--target wasm-core` | 同期 Wasm モジュール | 最小 Wasm 環境 |
+| `--target wasm-jspi` | 非同期対応 Wasm + `.mjs` / `.d.ts` | ブラウザ / Node / Workers |
+| `--target wasm-cm` | Component Model + `.wit` | 多言語ホスト連携 |
 
-ビルド後の環境変数 `TKY_RT_INCLUDE_DIR`、`TKY_RT_LIB_PATH`、`TKY_STD_DIR`、`TKY_CRANELIFT_EMIT_BIN`、`TKY_NODE` でツールチェーンやランタイムの参照先を上書きできます。
+> [!TIP]
+> 全 CLI サブコマンド（`ide`、`bench`、`info`、`explain`、`coverage`、`doc`、`work`、`db`、`cf`、`tkyx`）は [`.tkyx` スクリプトと CLI リファレンス](tkyx-scripts.md) にまとめています。

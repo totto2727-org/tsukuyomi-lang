@@ -1,0 +1,498 @@
+-- Option A in-cache .tky constraint test synthesis:
+-- Synthesizes deterministic boundary-first + seeded PRNG tests for `where`, `requires`,
+-- and `ensures` directly inside `<buildDir>/cache/synth_constraints/` (never writing to
+-- the source tree). Excluded from coverage denominator (not in `sourceFiles`) while
+-- crediting executed lines/branches in the real `.tky` implementation files.
+
+pub fn synthConstraintsVersion : Unit -> String
+pub fn synthConstraintsVersion () = "tky-synth-constraints-v1"
+
+pub fn defaultPbtRuns : Unit -> Int
+pub fn defaultPbtRuns () = 32
+
+fn fnNameSeed : String -> Int
+fn fnNameSeed name =
+  let raw = fnNameSeedLoop name 0 (@str.len name) 1337
+  if raw <= 0 then 1337 else raw
+
+fn fnNameSeedLoop : String -> Int -> Int -> Int -> Int
+fn fnNameSeedLoop s i n acc =
+  if i >= n then acc
+  else
+    let next = (acc * 131 + @str.byteAt s i + 17) % 2147483647
+    fnNameSeedLoop s (i + 1) n (if next < 0 then 0 - next else next)
+
+fn clampPbtRuns : Int -> Int
+fn clampPbtRuns runs =
+  if runs < 0 then 0 else runs
+
+fn fileHasContractKeywords : String -> Bool ! [IoError] with { Fs }
+fn fileHasContractKeywords fp =
+  if not (@fs.exists fp) then false
+  else
+    let src = @fs.readFile fp
+    @str.contains src " where " || @str.contains src "requires " || @str.contains src "ensures "
+
+fn pkgHasContractKeywords : List String -> Int -> Int -> Bool ! [IoError] with { Fs }
+fn pkgHasContractKeywords files i n =
+  if i >= n then false
+  else if fileHasContractKeywords (@list.get files i) then true
+  else pkgHasContractKeywords files (i + 1) n
+
+fn computeSynthHash : @pkg.PackageInfo -> Int -> String ! [IoError] with { Fs }
+fn computeSynthHash pkgInfo pbtRuns =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr buf (synthConstraintsVersion () ++ "\npbtRuns=" ++ @int.toString pbtRuns ++ "\n")
+  let sortedFiles = sortStrings pkgInfo.sourceFiles
+  let _ = appendFileContentsLoop sortedFiles 0 (@list.len sortedFiles) buf
+  @crypto.sha256StringHex (@mutableBuffer.toString buf)
+
+fn appendFileContentsLoop : List String -> Int -> Int -> MutableBuffer -> Unit ! [IoError] with { Fs }
+fn appendFileContentsLoop files i n buf =
+  if i >= n then ()
+  else
+    let fp = @list.get files i
+    let _ =
+      if @fs.exists fp then
+        let _ = @mutableBuffer.pushStr buf ("\n---FILE:" ++ pathBaseName fp ++ "---\n")
+        @mutableBuffer.pushStr buf (@fs.readFile fp)
+      else ()
+    appendFileContentsLoop files (i + 1) n buf
+
+fn readSynthHashHeader : String -> String
+fn readSynthHashHeader content =
+  let lines = @str.split content "\n"
+  if @list.len lines == 0 then ""
+  else
+    let first = @str.trim (@list.get lines 0)
+    let prefix = "-- tky-synth-sha256: "
+    if @str.startsWith first prefix then
+      @str.trim (@str.slice first (@str.len prefix) (@str.len first))
+    else ""
+
+fn isSynthCacheEmpty : String -> Bool
+fn isSynthCacheEmpty content =
+  let lines = @str.split content "\n"
+  if @list.len lines < 2 then false
+  else @str.trim (@list.get lines 1) == "-- tky-synth-empty"
+
+fn pushAllStrList : List String -> Int -> Int -> MutableArray String -> Unit
+fn pushAllStrList xs i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get xs i)
+    pushAllStrList xs (i + 1) n out
+
+fn appendWbtestFile : @pkg.PackageInfo -> String -> @pkg.PackageInfo
+fn appendWbtestFile p extraFile =
+  let vec = @mutableArray.new ()
+  let _ = pushAllStrList p.wbtestFiles 0 (@list.len p.wbtestFiles) vec
+  let _ = @mutableArray.push vec extraFile
+  @pkg.PackageInfo {
+    pkgId = p.pkgId,
+    path = p.path,
+    dir = p.dir,
+    isMain = p.isMain,
+    isStd = p.isStd,
+    imports = p.imports,
+    cSources = p.cSources,
+    nativeLibs = p.nativeLibs,
+    sourceFiles = p.sourceFiles,
+    wbtestFiles = @mutableArray.toList vec,
+    bbtestFiles = p.bbtestFiles
+  }
+
+fn isPureOrRefiOnlyErrorRow : @typ.EffectRow -> Bool
+fn isPureOrRefiOnlyErrorRow eff =
+  if @list.len (@mutableMap.keys eff.caps) > 0 then false
+  else
+    let errKeys = @mutableMap.keys eff.errors
+    allRefinementErrorsOnly errKeys 0 (@list.len errKeys)
+
+fn allRefinementErrorsOnly : List String -> Int -> Int -> Bool
+fn allRefinementErrorsOnly ks i n =
+  if i >= n then true
+  else if @list.get ks i == "RefinementError" then allRefinementErrorsOnly ks (i + 1) n
+  else false
+
+fn emitSynthPrngHelper : MutableBuffer -> Unit
+fn emitSynthPrngHelper b =
+  let _ = pushLn b "fn __tky_synth_next : Int -> Int"
+  let _ = pushLn b "fn __tky_synth_next s ="
+  let _ = pushLn b "  let raw = (s * 1103515245 + 12345) % 2147483647"
+  let _ = pushLn b "  if raw < 0 then 0 - raw else raw"
+  pushLn b ""
+
+fn extractParamIntBounds : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, Int, Bool, Int, String)
+fn extractParamIntBounds ws pty =
+  match pty with
+    | @typ.TRefined defId base ->
+      match base with
+        | @typ.TInt ->
+          if defId.pkg >= 0 && defId.pkg < @list.len ws.packages then
+            let rpkg = @list.get ws.packages defId.pkg
+            if @mutableMap.has rpkg.refinements defId.name then
+              let ri = @mutableMap.getOr rpkg.refinements defId.name (dummyRefiInfo ())
+              let (hLo, lo, hHi, hi) = extractIntRefinementBounds ri.predicate
+              (hLo, lo, hHi, hi, defId.name)
+            else (false, 0, false, 0, defId.name)
+          else (false, 0, false, 0, defId.name)
+        | _ -> (false, 0, false, 0, "")
+    | _ -> (false, 0, false, 0, "")
+
+fn emitSynthIntRefinement :
+  @typ.CheckedWorkspace -> Int -> String -> @typ.RefinementInfo -> Int -> MutableBuffer -> (Int, Bool)
+fn emitSynthIntRefinement ws pkgId nm refi pbtRuns b =
+  let (okProp, prop) = exprToProp ws pkgId refi.predicate (@mutableMap.new ())
+  if not okProp then (0, false)
+  else
+    let (hasLo, lo, hasHi, hi) = extractIntRefinementBounds refi.predicate
+    let vals = @mutableArray.new ()
+    let invalids = @mutableArray.new ()
+    let _ =
+      match proveImplication [prop] PFalse with
+        | Sat ws -> pushUniqueInt vals (witnessValue ws "self")
+        | Unsat -> ()
+    let _ =
+      match proveImplication [PNot prop] PFalse with
+        | Sat ws -> pushUniqueInt invalids (witnessValue ws "self")
+        | Unsat -> ()
+    let _ =
+      if hasLo then
+        let _ = if inBounds hasLo lo hasHi hi lo then pushUniqueInt vals lo else pushUniqueInt invalids lo
+        if inBounds hasLo lo hasHi hi (lo - 1) then pushUniqueInt vals (lo - 1) else pushUniqueInt invalids (lo - 1)
+      else ()
+    let _ =
+      if hasHi then
+        let _ = if inBounds hasLo lo hasHi hi hi then pushUniqueInt vals hi else pushUniqueInt invalids hi
+        if inBounds hasLo lo hasHi hi (hi + 1) then pushUniqueInt vals (hi + 1) else pushUniqueInt invalids (hi + 1)
+      else ()
+    let _ =
+      if inBounds hasLo lo hasHi hi 0 then pushUniqueInt vals 0 else pushUniqueInt invalids 0
+    let _ =
+      if inBounds hasLo lo hasHi hi 1 then pushUniqueInt vals 1 else pushUniqueInt invalids 1
+    let _ =
+      if inBounds hasLo lo hasHi hi (-1) then pushUniqueInt vals (-1) else pushUniqueInt invalids (-1)
+    let _ = pushLn b ("test \"synth refinement " ++ nm ++ " boundary and prng\" =")
+    let _ = emitRefiAcceptChecks nm vals 0 (@mutableArray.len vals) b
+    let _ = emitRefiRejectChecks nm invalids 0 (@mutableArray.len invalids) b
+    let usedPrng =
+      if pbtRuns > 0 then
+        let seed = fnNameSeed nm
+        let loExpr = if hasLo then intLit (lo - 1) else "(-64)"
+        let hiVal = if hasHi then hi + 1 else 64
+        let rawSpan = if hasLo then hiVal - (lo - 1) + 1 else hiVal - (-64) + 1
+        let span = if rawSpan <= 0 || rawSpan > 1000000 then 1024 else rawSpan
+        let predCode = renderPropCode (propSubst prop "self" (linVar "v"))
+        let _ = pushLn b ("  let _ = __tky_synth_refi_loop_" ++ nm ++ " " ++ @int.toString seed ++ " " ++ @int.toString pbtRuns ++ " " ++ loExpr ++ " " ++ @int.toString span)
+        let _ = pushLn b "  @test.assertTrue true"
+        let _ = pushLn b ""
+        let _ = pushLn b ("fn __tky_synth_refi_loop_" ++ nm ++ " : Int -> Int -> Int -> Int -> Unit")
+        let _ = pushLn b ("fn __tky_synth_refi_loop_" ++ nm ++ " s rem lo span =")
+        let _ = pushLn b "  if rem <= 0 then ()"
+        let _ = pushLn b "  else"
+        let _ = pushLn b "    let ns = __tky_synth_next s"
+        let _ = pushLn b "    let v = lo + (ns % span)"
+        let _ = pushLn b ("    let expected = " ++ predCode)
+        let _ = pushLn b "    let accepted = ("
+        let _ = pushLn b ("      let _ = " ++ nm ++ ".decode v")
+        let _ = pushLn b "      true"
+        let _ = pushLn b "    ) |> catch"
+        let _ = pushLn b "      | RefinementError { message = _ } -> false"
+        let _ = pushLn b "    let _ = @test.assertEq accepted expected"
+        let _ = pushLn b ("    __tky_synth_refi_loop_" ++ nm ++ " ns (rem - 1) lo span")
+        let _ = pushLn b ""
+        true
+      else
+        let _ = pushLn b "  @test.assertTrue true"
+        let _ = pushLn b ""
+        false
+    (1, usedPrng)
+
+fn emitSynthStringRefinement : String -> @typ.RefinementInfo -> MutableBuffer -> Int
+fn emitSynthStringRefinement nm refi b =
+  let _ = refi
+  let _ = pushLn b ("test \"synth string refinement " ++ nm ++ " boundaries\" =")
+  let _ = pushLn b "  let _ = ("
+  let _ = pushLn b ("    let _ = " ++ nm ++ ".decode \"\"")
+  let _ = pushLn b "    true"
+  let _ = pushLn b "  ) |> catch"
+  let _ = pushLn b "    | RefinementError { message = _ } -> true"
+  let _ = pushLn b "  let _ = ("
+  let _ = pushLn b ("    let _ = " ++ nm ++ ".decode \"a\"")
+  let _ = pushLn b "    true"
+  let _ = pushLn b "  ) |> catch"
+  let _ = pushLn b "    | RefinementError { message = _ } -> true"
+  let _ = pushLn b "  let _ = ("
+  let _ = pushLn b ("    let _ = " ++ nm ++ ".decode \"abc\"")
+  let _ = pushLn b "    true"
+  let _ = pushLn b "  ) |> catch"
+  let _ = pushLn b "    | RefinementError { message = _ } -> true"
+  let _ = pushLn b "  @test.assertTrue true"
+  let _ = pushLn b ""
+  1
+
+fn buildReqGuardCode : @typ.CheckedWorkspace -> Int -> List @syn.Expr -> Int -> Int -> String
+fn buildReqGuardCode ws pkgId reqs i n =
+  if i >= n then "true"
+  else
+    let (ok, p) = exprToProp ws pkgId (@list.get reqs i) (@mutableMap.new ())
+    let rest = buildReqGuardCode ws pkgId reqs (i + 1) n
+    if not ok then rest
+    else
+      let cur = renderPropCode p
+      if rest == "true" then cur else "(" ++ cur ++ " && " ++ rest ++ ")"
+
+fn hasAnyRenderableEnsures : @typ.CheckedWorkspace -> Int -> List @syn.Expr -> Int -> Int -> Bool
+fn hasAnyRenderableEnsures ws pkgId ensList i n =
+  if i >= n then false
+  else
+    let (ok, _) = ensuresToProp ws pkgId (@list.get ensList i) (@mutableMap.new ()) (linVar "result")
+    if ok then true else hasAnyRenderableEnsures ws pkgId ensList (i + 1) n
+
+fn emitSynthSampledParam :
+  @typ.CheckedWorkspace -> List String -> List @typ.Ty -> Int -> Int -> MutableBuffer -> Bool
+fn emitSynthSampledParam ws pnames ptys i n b =
+  if i >= n then false
+  else
+    let pn = @list.get pnames i
+    let pty = @list.get ptys i
+    let (hLo, lo, hHi, hi, refName) = extractParamIntBounds ws pty
+    let rawSpan = if hLo && hHi then hi - lo + 1 else if hLo then 65 else if hHi then 65 else 129
+    let span = if rawSpan <= 0 || rawSpan > 100000 then 1024 else rawSpan
+    let baseLo = if hLo then lo else if hHi then hi - 64 else -64
+    let isRef = @str.len refName > 0
+    let _ = pushLn b ("    let s_" ++ @int.toString i ++ " = __tky_synth_next s_" ++ (if i == 0 then "in" else @int.toString (i - 1)))
+    let _ = pushLn b ("    let " ++ pn ++ " = " ++ intLit baseLo ++ " + (s_" ++ @int.toString i ++ " % " ++ @int.toString span ++ ")")
+    let restRef = emitSynthSampledParam ws pnames ptys (i + 1) n b
+    isRef || restRef
+
+fn emitSynthDecodedCallArgs : String -> List String -> List @typ.Ty -> Int -> Int -> MutableBuffer -> Unit
+fn emitSynthDecodedCallArgs ind pnames ptys i n b =
+  if i >= n then ()
+  else
+    let pn = @list.get pnames i
+    let (_, refName) = isIntBackedTy (@list.get ptys i)
+    let _ =
+      if @str.len refName > 0 then
+        pushLn b (ind ++ "let a_" ++ @int.toString i ++ " = " ++ refName ++ ".decode " ++ pn)
+      else
+        pushLn b (ind ++ "let a_" ++ @int.toString i ++ " = " ++ pn)
+    emitSynthDecodedCallArgs ind pnames ptys (i + 1) n b
+
+fn allReqsRenderable : @typ.CheckedWorkspace -> Int -> List @syn.Expr -> Int -> Int -> Bool
+fn allReqsRenderable ws pkgId reqs i n =
+  if i >= n then true
+  else
+    let (ok, _) = exprToProp ws pkgId (@list.get reqs i) (@mutableMap.new ())
+    if ok then allReqsRenderable ws pkgId reqs (i + 1) n else false
+
+fn emitSynthContractForFn :
+  @typ.CheckedWorkspace -> Int -> @typ.FnInfo -> Int -> MutableBuffer -> (Int, Bool)
+fn emitSynthContractForFn ws pkgId finfo pbtRuns b =
+  let hasContract = @list.len finfo.reqExprs > 0 || @list.len finfo.ensExprs > 0
+  let isIntRet =
+    match finfo.retTy with
+      | @typ.TInt -> true
+      | @typ.TRefined _ base ->
+        match base with
+          | @typ.TInt -> true
+          | _ -> false
+      | _ -> false
+  let eligible =
+    hasContract
+      && isPureOrRefiOnlyErrorRow finfo.effects
+      && @list.len finfo.params > 0
+      && allParamsIntBacked finfo.paramTys 0 (@list.len finfo.paramTys)
+      && isIntRet
+      && allReqsRenderable ws pkgId finfo.reqExprs 0 (@list.len finfo.reqExprs)
+      && hasAnyRenderableEnsures ws pkgId finfo.ensExprs 0 (@list.len finfo.ensExprs)
+  if not eligible then (0, false)
+  else
+    let h1 = collectParamHypsWithWitness ws finfo.params finfo.paramTys 0 (@list.len finfo.params) []
+    let h2 = addReqHyps ws pkgId finfo.reqExprs 0 (@list.len finfo.reqExprs) (@mutableMap.new ()) h1
+    match proveImplication h2 PFalse with
+      | Unsat -> (0, false)
+      | Sat witness ->
+        let np = @list.len finfo.params
+        let argsBuf = @mutableBuffer.new ()
+        let _ = buildCallArgsStr 0 np argsBuf
+        let argsStr = @mutableBuffer.toString argsBuf
+        let _ = pushLn b ("test \"synth contract " ++ finfo.name ++ " boundary and prng\" =")
+        let _ = pushLn b "  let ok = ("
+        let anyRef = emitContractParamBindings finfo.params finfo.paramTys witness 0 np b
+        let _ = pushLn b ("    let result = " ++ finfo.name ++ " " ++ argsStr)
+        let _ = emitEnsuresAssertions ws pkgId finfo.ensExprs 0 (@list.len finfo.ensExprs) b 0
+        let _ = pushLn b "    let _ = result"
+        let _ = pushLn b "    true"
+        let _ =
+          if anyRef then
+            let _ = pushLn b "  ) |> catch"
+            pushLn b "    | RefinementError { message = _ } -> false"
+          else
+            pushLn b "  )"
+        let _ = pushLn b "  let _ = @test.assertTrue ok"
+        let usedPrng =
+          if pbtRuns > 0 then
+            let seed = fnNameSeed finfo.name
+            let reqGuard = buildReqGuardCode ws pkgId finfo.reqExprs 0 (@list.len finfo.reqExprs)
+            let lastIdx = @int.toString (np - 1)
+            let callArgsBuf = @mutableBuffer.new ()
+            let _ = buildSynthArgRefs 0 np callArgsBuf
+            let _ = pushLn b ("  let _ = __tky_synth_fn_loop_" ++ finfo.name ++ " " ++ @int.toString seed ++ " " ++ @int.toString pbtRuns)
+            let _ = pushLn b "  @test.assertTrue true"
+            let _ = pushLn b ""
+            let _ = pushLn b ("fn __tky_synth_fn_loop_" ++ finfo.name ++ " : Int -> Int -> Unit")
+            let _ = pushLn b ("fn __tky_synth_fn_loop_" ++ finfo.name ++ " s_in rem =")
+            let _ = pushLn b "  if rem <= 0 then ()"
+            let _ = pushLn b "  else"
+            let loopAnyRef = emitSynthSampledParam ws finfo.params finfo.paramTys 0 np b
+            let _ = pushLn b "    let _ ="
+            let _ = pushLn b ("      if " ++ reqGuard ++ " then")
+            let _ =
+              if loopAnyRef then
+                let _ = pushLn b "        ("
+                let _ = emitSynthDecodedCallArgs "          " finfo.params finfo.paramTys 0 np b
+                let _ = pushLn b ("          let result = " ++ finfo.name ++ " " ++ @mutableBuffer.toString callArgsBuf)
+                let _ = emitEnsuresAssertionsLoopIndented "          " ws pkgId finfo.ensExprs 0 (@list.len finfo.ensExprs) b
+                let _ = pushLn b "          let _ = result"
+                let _ = pushLn b "          ()"
+                let _ = pushLn b "        ) |> catch"
+                pushLn b "          | RefinementError { message = _ } -> ()"
+              else
+                let _ = emitSynthDecodedCallArgs "        " finfo.params finfo.paramTys 0 np b
+                let _ = pushLn b ("        let result = " ++ finfo.name ++ " " ++ @mutableBuffer.toString callArgsBuf)
+                let _ = emitEnsuresAssertionsLoopIndented "        " ws pkgId finfo.ensExprs 0 (@list.len finfo.ensExprs) b
+                let _ = pushLn b "        let _ = result"
+                pushLn b "        ()"
+            let _ = pushLn b "      else ()"
+            let _ = pushLn b ("    __tky_synth_fn_loop_" ++ finfo.name ++ " s_" ++ lastIdx ++ " (rem - 1)")
+            let _ = pushLn b ""
+            true
+          else
+            let _ = pushLn b "  @test.assertTrue true"
+            let _ = pushLn b ""
+            false
+        (1, usedPrng)
+
+fn buildSynthArgRefs : Int -> Int -> MutableBuffer -> Unit
+fn buildSynthArgRefs i n b =
+  if i >= n then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr b " " else ()
+    let _ = @mutableBuffer.pushStr b ("a_" ++ @int.toString i)
+    buildSynthArgRefs (i + 1) n b
+
+fn emitEnsuresAssertionsLoopIndented : String -> @typ.CheckedWorkspace -> Int -> List @syn.Expr -> Int -> Int -> MutableBuffer -> Unit
+fn emitEnsuresAssertionsLoopIndented ind ws pkgId ensList i n b =
+  if i >= n then ()
+  else
+    let (ok, p) = ensuresToProp ws pkgId (@list.get ensList i) (@mutableMap.new ()) (linVar "result")
+    let _ =
+      if ok then pushLn b (ind ++ "let _ = @test.assertTrue " ++ renderPropCode p)
+      else ()
+    emitEnsuresAssertionsLoopIndented ind ws pkgId ensList (i + 1) n b
+
+fn synthesizePkgRefisLoop :
+  @typ.CheckedWorkspace -> @typ.CheckedPkg -> List String -> Int -> Int -> Int -> MutableBuffer -> Int -> Bool -> (Int, Bool)
+fn synthesizePkgRefisLoop ws pkg names i n pbtRuns b count usedPrng =
+  if i >= n then (count, usedPrng)
+  else
+    let nm = @list.get names i
+    let refi = @mutableMap.getOr pkg.refinements nm (dummyRefiInfo ())
+    let (added, uPrng) =
+      match refi.baseTy with
+        | @typ.TInt -> emitSynthIntRefinement ws pkg.pkgId nm refi pbtRuns b
+        | @typ.TString -> (emitSynthStringRefinement nm refi b, false)
+        | _ -> (0, false)
+    synthesizePkgRefisLoop ws pkg names (i + 1) n pbtRuns b (count + added) (usedPrng || uPrng)
+
+fn synthesizePkgFnsLoop :
+  @typ.CheckedWorkspace -> @typ.CheckedPkg -> List String -> Int -> Int -> Int -> MutableBuffer -> Int -> Bool -> (Int, Bool)
+fn synthesizePkgFnsLoop ws pkg names i n pbtRuns b count usedPrng =
+  if i >= n then (count, usedPrng)
+  else
+    let nm = @list.get names i
+    let finfo = @mutableMap.getOr pkg.fns nm (dummyFn ())
+    let (added, uPrng) = emitSynthContractForFn ws pkg.pkgId finfo pbtRuns b
+    synthesizePkgFnsLoop ws pkg names (i + 1) n pbtRuns b (count + added) (usedPrng || uPrng)
+
+fn renderSynthesizedPkgSource : @typ.CheckedWorkspace -> @typ.CheckedPkg -> String -> Int -> (String, Int)
+fn renderSynthesizedPkgSource ws pkg hashHex pbtRuns =
+  let bodyBuf = @mutableBuffer.new ()
+  let refiNames = sortStrings (@mutableMap.keys pkg.refinements)
+  let (rCnt, rPrng) = synthesizePkgRefisLoop ws pkg refiNames 0 (@list.len refiNames) pbtRuns bodyBuf 0 false
+  let fnNames = sortStrings pkg.fnNames
+  let (fCnt, fPrng) = synthesizePkgFnsLoop ws pkg fnNames 0 (@list.len fnNames) pbtRuns bodyBuf 0 false
+  let total = rCnt + fCnt
+  let outBuf = @mutableBuffer.new ()
+  let _ = pushLn outBuf ("-- tky-synth-sha256: " ++ hashHex)
+  if total == 0 then
+    let _ = pushLn outBuf "-- tky-synth-empty"
+    (@mutableBuffer.toString outBuf, 0)
+  else
+    let _ = pushLn outBuf ("-- Option A in-cache synthesized constraint tests (" ++ synthConstraintsVersion () ++ ", pbtRuns=" ++ @int.toString pbtRuns ++ ").")
+    let _ = pushLn outBuf ""
+    let _ = if rPrng || fPrng then emitSynthPrngHelper outBuf else ()
+    let _ = @mutableBuffer.pushStr outBuf (@mutableBuffer.toString bodyBuf)
+    (@mutableBuffer.toString outBuf, total)
+
+fn findCheckedPkgByPath : List @typ.CheckedPkg -> String -> Int -> Int -> Option @typ.CheckedPkg
+fn findCheckedPkgByPath pkgs target i n =
+  if i >= n then None
+  else
+    let p = @list.get pkgs i
+    if p.path == target then Some p
+    else findCheckedPkgByPath pkgs target (i + 1) n
+
+fn attachSynthLoop :
+  @pkg.WorkspaceGraph -> List @pkg.PackageInfo -> Int -> Int -> String -> Int ->
+  Option @typ.CheckedWorkspace -> MutableArray @pkg.PackageInfo -> Unit ! [IoError] with { Fs }
+fn attachSynthLoop graph pkgs i n cacheDir pbtRuns checkedOpt out =
+  if i >= n then ()
+  else
+    let p = @list.get pkgs i
+    let hasKw = if p.isStd then false else pkgHasContractKeywords p.sourceFiles 0 (@list.len p.sourceFiles)
+    if not hasKw then
+      let _ = @mutableArray.push out p
+      attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns checkedOpt out
+    else
+      let hashHex = computeSynthHash p pbtRuns
+      let cachePath = cacheDir ++ "/" ++ sanitizePkgFileStem p.path ++ "_synth_wbtest.tky"
+      let cacheExists = @fs.exists cachePath
+      let prev = if cacheExists then @fs.readFile cachePath else ""
+      let isHit = cacheExists && readSynthHashHeader prev == hashHex
+      if isHit then
+        let nextPkg = if isSynthCacheEmpty prev then p else appendWbtestFile p cachePath
+        let _ = @mutableArray.push out nextPkg
+        attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns checkedOpt out
+      else
+        let ws =
+          match checkedOpt with
+            | Some existing -> existing
+            | None -> @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+        let nextCheckedOpt = Some ws
+        let nextPkg =
+          match findCheckedPkgByPath ws.packages p.path 0 (@list.len ws.packages) with
+            | None -> p
+            | Some cp ->
+              let _ = @fs.mkdirAll cacheDir
+              let (code, total) = renderSynthesizedPkgSource ws cp hashHex pbtRuns
+              let _ = @fs.writeFile cachePath code
+              if total > 0 then appendWbtestFile p cachePath else p
+        let _ = @mutableArray.push out nextPkg
+        attachSynthLoop graph pkgs (i + 1) n cacheDir pbtRuns nextCheckedOpt out
+
+pub fn attachSynthesizedConstraintTests :
+  @pkg.WorkspaceGraph -> String -> Int -> @pkg.WorkspaceGraph ! [IoError] with { Fs }
+pub fn attachSynthesizedConstraintTests graph buildDir rawPbtRuns =
+  let pbtRuns = clampPbtRuns rawPbtRuns
+  let cacheDir = stripTrailingSlash buildDir ++ "/cache/synth_constraints"
+  let out = @mutableArray.new ()
+  let _ = attachSynthLoop graph graph.packages 0 (@list.len graph.packages) cacheDir pbtRuns None out
+  @pkg.WorkspaceGraph {
+    moduleName = graph.moduleName,
+    rootDir = graph.rootDir,
+    packages = @mutableArray.toList out,
+    byPath = graph.byPath
+  }

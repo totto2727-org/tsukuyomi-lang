@@ -1,6 +1,6 @@
 ---
 title: "Tsukuyomi 概要"
-description: "100% セルフホストされた静的型付き関数型言語 Tsukuyomi (tky) の全体像とアーキテクチャ。"
+description: "型安全なエラーと依存性注入、マルチコア並行性、直接 WebAssembly 出力、組み込み UI / SQL / 形式検証を備えた関数型言語 Tsukuyomi (tky)。"
 section: "はじめに"
 order: 1
 slug: "index"
@@ -8,27 +8,14 @@ slug: "index"
 
 # Tsukuyomi (`tky`) 概要
 
-**Tsukuyomi（`tky`）** は、MoonBit 由来のパッケージ・可視性モデル（`pub` / `pub(all)`）、Haskell/ML 風のオフサイドルール構文、行多相な型付きエラー・ケーパビリティ（`A ! E with R`）、厳密な LIFO 解放を備えた `Layer` / `Scope`、Perceus アトミック参照カウント（RC）、ネイティブ形式検証（`tky prove`）、ゼロコピー FFI（`IBSL v1`）、M:N マルチコアファイバランタイム、ゼロ LLVM 直接 WebAssembly バックエンドを備えた **100% セルフホスト** の関数型言語です。
+**Tsukuyomi（`tky`）** は、アプリ・CLI・WebAssembly・UI・SQL・Cloudflare Workers を単一言語で書くための静的型付き関数型言語です。簡潔なインデント構文に、型付きエラー・依存性注入・自動メモリ解放・検証付き境界デコード・直接 Wasm 出力を統合しています。
 
-> [!NOTE]
-> コンパイラ全体（`compiler/*` と `cmd/tky/`）は `.tky` で記述されており、`stage2.c == stage3.c` のバイト単位不動点セルフホストを達成しています。ネイティブバイナリ（`_build/bin/tky`）と単一ファイル WebAssembly コンパイラ（`_build/wasm/tky.wasm`）の双方を自身から生成します。
+- [クイックスタート（Nix 導入 → `tky new` → 実行）](getting-started.md)
+- [`std/` API & `*.fsl` リファレンス](./api/index.html)
 
-## 主な特徴 {#highlights}
+## すぐ読める最小の例 {#quick-tour}
 
-| 領域 | 概要 | 参照ページ |
-| --- | --- | --- |
-| 型システム・構文 | オフサイドルール、`pub` / `pub(all)`、ジェネリック `record`、ADT、網羅的 `match`、`|>` パイプライン | [構文・オフサイドルール・型](syntax-and-offside.md) |
-| Effect & Layer | `A ! E with R`、`capability`、`layer` / `effect layer` / `scoped layer`、`Layer.provideMerge`、M:N ファイバ | [Effect・Layer・ファイバ並行性](effects-and-layers.md) |
-| メモリ & SIMD | Perceus RC、`rc == 1` COW、不変デフォルトコレクション、ポータブル 128-bit `@simd` | [Perceus RC・コレクション・SIMD](perceus-and-collections.md) |
-| Schema | `deriving (Schema)`、4 値フィールド表現（`Option`/`Nullable`/`Nullish`/`Option (Nullable a)`）、`.d.ts` 出力 | [Schema と deriving (Schema)](schema-deriving.md) |
-| Wasm 3 ターゲット | `wasm-core`（同期 + 一時 `--asyncify`）、`wasm-jspi`（V8 JSPI + `effect@4.1.5`）、`wasm-cm`（Component Model） | [WebAssembly ターゲット](wasm-targets.md) |
-| 多言語 FFI | `foreign c` / `rust` / `ts`（埋め込み `expo/ibex` CapSec）/ `swift` / `kotlin`、ゼロコピー `IBSL v1` `Slab` | [多言語 FFI と IBSL v1](foreign-ffi.md) |
-| UI & NSH | `std/ui` 細粒度 Signal + `TemplatePlan`、`compiler/tailwind`、`std/ui_web` SSR/SSG、Desktop/Mobile/TUI | [UI フレームワーク (std/ui) & NSH](ui-and-nsh.md) |
-| 形式検証 & テスト | `where` / `requires` / `ensures`、`flow` + FSL 5（`tky prove`）、`fsl-testgen`、`@pbt`、`@oracle`、変異テスト | [形式検証 (tky prove)・テスト](formal-and-testing.md) |
-
-## クイックツアー {#quick-tour}
-
-以下は、精化型（`where`）、事前・事後条件（`requires` / `ensures`）、型付きエラー処理（`catch`）、`Layer.provideMerge` による依存性注入を組み合わせた `.tky` の例です。
+精化型（`where`）、事前・事後条件（`requires` / `ensures`）、`todo` プレースホルダ、型付きエラー（`catch`）、`Layer` による依存性注入を 1 ファイルで組み合わせられます。
 
 ```tky
 pub type Amount = Int where self > 0 and self <= 1000000
@@ -48,6 +35,12 @@ pub fn debitBalance : Int -> Amount -> Int
 pub fn debitBalance balance amount =
   balance - amount
 
+-- 実装前は多相・純粋な todo プレースホルダで型検査を通せる
+-- （dev では TKY-TODO-001 警告・実行時トラップ、--release ではビルドエラー）
+pub fn formatReceipt : Int -> String
+pub fn formatReceipt remaining =
+  todo "format receipt message"
+
 pub fn runDebit : Int -> Int -> Int ! [RefinementError] with { AuditLog }
 pub fn runDebit balance rawAmount =
   let amt = Amount.decode rawAmount
@@ -66,27 +59,40 @@ pub fn main () =
   @test.assertEq remaining 750
 ```
 
+## 推奨 5 ステップ開発ワークフロー {#five-step-workflow}
+
+状態機械を持たない純粋関数は **`1 -> 4 -> 5`** の短縮ルートで進められます。
+
+1. `.tky` に型・シグネチャ・`where` / `requires` / `ensures` と `todo`（または `todo "reason"`）を書く
+2. 状態機械が必要なら `tky fsl init` で新規作成し、`tky prove`（または `tky fsl sync`）で既存 `*.fsl` の `TKY-SYNC` を同期する（CI は `--no-sync`、乖離時は `TKY-FSL-001`）
+3. `action` / `invariant` / `reachable` を追記し、`fslc check` / `fslc verify` で検証する
+4. `tky fsl test sync` で 2 ファイル分離の `@oracle` スイートを生成する（`where`/`requires`/`ensures` テストは `tky test` 時に `_build/cache/` へ自動合成、`--pbt-runs 32`）
+5. 本体とアダプタを実装して `todo` をすべて消し、`tky check --fix`・`tky prove`・`tky test`（ハッシュキャッシュ同期、`--no-sync` は CI 検査）でカバレッジ 100% を確認する
+
+```sh
+tky run .
+```
+
+```text
+remaining=750
+```
+
+## 主な機能マップ {#highlights}
+
+| 目的 | 主な機能 | ガイド |
+| --- | --- | --- |
+| すぐ始める | Nix 導入、`tky new`、`tky run` / `check` / `test` / `build` | [クイックスタート & CLI](getting-started.md) |
+| 言語の基本 | オフサイドルール、ADT、閉じた匿名レコード、`@fiber_local`、`Expr t` | [構文・オフサイドルール・型](syntax-and-offside.md) |
+| 副作用と並行性 | 型付きエラー、`capability` / `Layer.provideMerge`、`Scope`、`Fiber` | [Effect・Layer・ファイバ並行性](effects-and-layers.md) |
+| 速度とメモリ | 不変既定コレクション、`Mutable*` の O(1) 変換、データ並列 `@array` | [メモリ管理・コレクション・並列配列](memory-and-collections.md) |
+| 標準ライブラリ | HTTP/TLS、JSON/NDJSON、SQL、Workers、サンドボックス、Markdown、CLI | [標準ライブラリ (`std/`)](stdlib.md) |
+| API 検索 | 全 `std/` 公開シンボルと `*.fsl` 状態遷移図 SVG | [`std/` API & `*.fsl` リファレンス](./api/index.html) |
+| データ境界 | `deriving (Schema)`、4 値フィールド表現、`where`、`decode` | [Schema と `deriving (Schema)`](schema-deriving.md) |
+| Wasm / Workers | `wasm-core`、`wasm-jspi`、`wasm-cm`、`--emit-js`、`tky cf` | [WebAssembly ターゲット](wasm-targets.md) |
+| 多言語連携 | `foreign c` / `rust` / `ts` / `swift` / `kotlin` / `go`、`Slab` | [多言語 FFI とゼロコピー `Slab`](foreign-ffi.md) |
+| UI / アプリ配布 | `@ui.view`、`@ui.markdown`、Tailwind トークン、`tky dev` / `package` | [UI フレームワーク (`std/ui`) & アプリ](ui-and-apps.md) |
+| スクリプト & CLI | `.tkyx` 単一ファイル実行と全サブコマンド | [`.tkyx` スクリプトと CLI リファレンス](tkyx-scripts.md) |
+| テストと検証 | `test`、`tky test --gen`、PBT、`std/oracle`、`*.fsl` 同期、`tky prove` | [形式検証 (`tky prove`)・テスト](formal-and-testing.md) |
+
 > [!TIP]
-> 最初に環境構築と CLI 操作を試す場合は [クイックスタート & CLI](getting-started.md) から読み進めてください。
-
-## リポジトリ構成 {#layout}
-
-- `compiler/` — `.tky` 製セルフホストコンパイラ群（`pkg`、`syntax`、`types`、`mir`、`prove`、`json`、`codegen_c`、`codegen_cranelift`、`codegen_wasm`、`wasm_cm`、`wasm_release`、`simd_opt`、`tailwind`、`ui_plan`、`app_cli`、`foreign_emit`、`cache`、`lsp`）
-- `cmd/tky/` — `tky` CLI エントリポイント
-- `crates/` — 最小ネイティブランタイム・ブリッジ群（`tky-runtime`、`tky-cranelift-bridge`、`tky-ibex-bridge`、`tky-sqlite-bridge`、`tky-ui-layout-bridge`、`tky-unkernel-bridge`）
-- `std/` — バンドル済み標準ライブラリ（未使用パッケージは MIR DCE で自動除去）
-- `examples/` — `parallel_demo`、`advanced_demo`、`effect_stdlib_demo`、`schema_demo`、`wasm_jspi_demo`、`wasm_cm_demo`、`ibex_sideload_demo`、`ui_showcase_demo`、`pokedex_app` など
-- `specs/`・`.ael/` — FSL 5 仕様、TLA+ スケジューラ検証モデル、AEL アーキテクチャリンク
-- `docs-site/` — Markdown 単一情報源を `std/ui` + `std/ui_web` の 1 パス SSR でビルドする本ドキュメントサイト
-
-## このサイトの仕組み {#dogfooding}
-
-本サイト自体が Tsukuyomi のドッグフーディングです。
-
-1. `docs-site/content/*.md` を純粋 `.tky` の Markdown パーサ（`markdown.tky`）で解析
-2. `std/ui` の `UiNode` / `TemplatePlan` と `std/ui_web` の `renderTemplateToHtml` で 1 パス・ゼロ Signal の SSR HTML を生成
-3. `std/ui` の `defaultTokens ()` / `darkTokens ()` を基に `tailwind_tokens.tky` がライト／ダーク対応 CSS を生成
-4. `std/json` でクライアント検索用インデックス（`search-index.json`）を出力
-
-> [!IMPORTANT]
-> Stage 0 Rust コンパイラの 10 クレートは `HEAD` から削除済みで、タグ `stage0-rust-bootstrap`（コミット `7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`）にアーカイブされています。
+> 本ドキュメントサイト自身も、`std/ui` と `std/ui_web` の 1 パス SSR でビルドされています。

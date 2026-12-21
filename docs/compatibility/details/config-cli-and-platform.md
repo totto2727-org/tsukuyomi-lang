@@ -4,7 +4,7 @@
 
 [Back to Compatibility Matrix](../README.md) | [Top-Level Entry](../../COMPATIBILITY.md)
 
-Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unified Platform Fs/Env/Proc/KV/Posix/Wasm Layers, and planned Cloudflare Workers bindings.
+Declarative CLI (declarative option/editor/schema parity), typed ConfigProvider, unified Platform Fs/Env/Proc/KV/Posix/Wasm Layers, and planned Cloudflare Workers bindings.
 
 - Category slug: `config-cli-and-platform`
 - Source entries: 40 (38 implemented, 0 in_progress, 2 planned, 0 out_of_scope)
@@ -16,17 +16,17 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 - Unified sources: `totto2727-org/admiral`, `moonbitlang/core:argparse`, `moonbitstack/mooncli`, `effect/cli`
 - Effect signature: dispatch / runWith : ! [CliError] with { EditorRunner }
 - Layer / Scope / Stream contract: DirectEditorLayer and NoopEditorLayer swap cleanly via Effect.provide; pure RunConfig enables zero-IO unit tests.
-- FSL spec: `specs/compiler_and_core/std_cli_resolution_editor.fsl`
-- Tests: `std/cli/cli_test.tky`, `specs/compiler_and_core/std_cli_resolution_editor.testplan.json`
+- FSL spec: `std/cli/std_cli_resolution_editor.fsl`
+- Tests: `std/cli/cli_test.tky`, `std/cli/std_cli_resolution_editor.testplan.json`
 
 #### Key APIs
 
 | Tsukuyomi API                                                                                                            | Kind | Source Equivalents                             | Effect Contract | Notes                                                                                 |
 | ------------------------------------------------------------------------------------------------------------------------ | ---- | ---------------------------------------------- | --------------- | ------------------------------------------------------------------------------------- |
-| `cliApp / command / withOpt / withGlobalOpt / withPos / withSubcommand`                                                  | `fn` | Admiral / effect/cli / mooncli                 | Pure builders   | Immutable fluent API                                                                  |
+| `cliApp / command / withOpt / withGlobalOpt / withPos / withSubcommand`                                                  | `fn` | declarative CLI / schema / completion          | Pure builders   | Immutable fluent API                                                                  |
 | `boolOpt / stringOpt / intOpt / floatOpt / choiceOpt / stringsOpt / intsOpt / pairStringsOpt / schemaOpt / optInverseOf` | `fn` | Single-source-of-truth options                 | Pure            | Supports clustered short flags, last-flag-wins inverse pairs, and multi-arity options |
 | `dispatch / runWith / runApp`                                                                                            | `fn` | 4-stage resolver argv > env > config > default | ! [CliError]    | Structured Help/Version/Completion errors                                             |
-| `renderHelp / renderVersion / renderSchema / generateCompletion`                                                         | `fn` | Admiral renderSchema + bash/zsh/fish           | Pure            | Zero ambient stdout                                                                   |
+| `renderHelp / renderVersion / renderSchema / generateCompletion`                                                         | `fn` | declarative renderSchema + bash/zsh/fish       | Pure            | Zero ambient stdout                                                                   |
 
 #### Constraints and Differences
 
@@ -95,8 +95,8 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 - Unified sources: `moonbitlang/core:async/js_async`, `@effect/platform-browser`, `@effect/platform-bun`, `@effect/platform-deno`
 - Effect signature: Pure wire codecs + Wasm Layers
 - Layer / Scope / Stream contract: WasmCommandExecutor / WasmAppDirs / fetch wire bridge targeting effect@4.1.5 JSPI.
-- FSL spec: `specs/compiler_and_core/compiler_wasm_target_matrix.fsl`
-- Tests: `std/platform_wasm/platform_wasm_test.tky`, `specs/compiler_and_core/compiler_wasm_target_matrix.testplan.json`
+- FSL spec: `compiler/codegen_wasm/compiler_wasm_target_matrix.fsl`
+- Tests: `std/platform_wasm/platform_wasm_test.tky`, `compiler/codegen_wasm/compiler_wasm_target_matrix.testplan.json`
 
 #### Key APIs
 
@@ -133,8 +133,8 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 - Unified sources: `voidzero-dev/void`, `@effect/platform-cloudflare`, `@effect/ai-cloudflare`, `@effect/sql-d1`, `@effect/sql-sqlite-do`
 - Effect signature: ! [CfError] with { CfD1, CfR2, CfKv, CfQueue, CfDurableObject, CfWorkflow, CfAi, CfEmail, CfRateLimit, CfServiceBinding, CfSecret }
 - Layer / Scope / Stream contract: Strict per-request env injection via Effect Context/Layer (NEVER cached in isolate-level WeakMap<Env, ...>); static resource-graph extraction feeds tky cf CLI deployment.
-- FSL spec: `specs/std_cloudflare/per_request_env_isolation.fsl`
-- Tests: `std/cloudflare/cloudflare_test.tky`, `specs/std_cloudflare/per_request_env_isolation.testplan.json`
+- FSL spec: `std/cloudflare/per_request_env_isolation.fsl`
+- Tests: `std/cloudflare/cloudflare_test.tky`, `std/cloudflare/per_request_env_isolation.testplan.json`
 
 #### Key APIs
 
@@ -143,38 +143,38 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 | `capability CfD1 / CfR2 / CfKv / CfQueue`                               | `capability` | Void / Cloudflare Workers bindings             | with { Cf* }                         | D1 maps cleanly to std/sql                                            |
 | `capability CfDurableObject / CfWorkflow`                               | `capability` | DO + Workflows bindings                        | with { CfDurableObject, CfWorkflow } | Scoped state and durable replay                                       |
 | `capability CfAi / CfEmail / CfRateLimit / CfServiceBinding / CfSecret` | `capability` | Workers AI / Email / RateLimit / RPC / Secrets | with { Cf* }                         | No global env leakage; Service Binding stays passthrough              |
-| `tky cf (CLI integration)`                                              | `cli`        | voidzero-dev/void resource graph CLI           | Static extraction                    | Extracts Wrangler/Alchemy resource graph from capability declarations |
+| `tky cf (CLI integration)`                                              | `cli`        | edge SDK resource graph CLI                    | Static extraction                    | Extracts Wrangler/Alchemy resource graph from capability declarations |
 
 #### Constraints and Differences
 
 - Follows isolate safety rule: share only static Effect runtime/router across requests; inject env-derived bindings per request.
-- Reference: voidzero-dev/void commit d00bcf4d6ac0397a7aa929a4a329c4baad6e165d.
+- See docs/REFERENCES.md for exact upstream reference SHA.
 
 ### `compiler/cf_deploy` (`implemented`)
 
 - Unified sources: `voidzero-dev/void`
 - Effect signature: ! [CfDeployError]
 - Layer / Scope / Stream contract: Static Cloudflare binding extractor, deploy planner, and workerd multi-cluster capnp emitter.
-- FSL spec: `specs/std_cloudflare/hybrid_resource_resolution.fsl`
+- FSL spec: `std/cloudflare/hybrid_resource_resolution.fsl`
 - Tests: `compiler/cf_deploy/cf_deploy_test.tky`, `compiler/cf_deploy/cf_deploy_wbtest.tky`
 
 #### Key APIs
 
-| Tsukuyomi API                                                           | Kind | Source Equivalents | Effect Contract   | Notes                                                                                         |
-| ----------------------------------------------------------------------- | ---- | ------------------ | ----------------- | --------------------------------------------------------------------------------------------- |
-| `extractResourceGraphFromSource / buildCfDeployPlan / planMultiCluster` | `fn` | voidzero-dev/void  | ! [CfDeployError] | Static Cloudflare binding extractor, deploy planner, and workerd multi-cluster capnp emitter. |
+| Tsukuyomi API                                                           | Kind | Source Equivalents          | Effect Contract   | Notes                                                                                         |
+| ----------------------------------------------------------------------- | ---- | --------------------------- | ----------------- | --------------------------------------------------------------------------------------------- |
+| `extractResourceGraphFromSource / buildCfDeployPlan / planMultiCluster` | `fn` | edge SDK deployment planner | ! [CfDeployError] | Static Cloudflare binding extractor, deploy planner, and workerd multi-cluster capnp emitter. |
 
 #### Constraints and Differences
 
-- Formalized by specs/std_cloudflare/hybrid_resource_resolution.fsl.
+- Formalized by std/cloudflare/hybrid_resource_resolution.fsl.
 
 ### `std/term` (`implemented`)
 
 - Unified sources: `moonbitlang/core:async/tty`, `effect/Terminal`
 - Effect signature: with { Terminal }
 - Layer / Scope / Stream contract: LiveTerminalLayer (using @io.isTty and @io.writeStdoutBytes) and deterministic MockTerminalLayer swap cleanly via Effect.provide.
-- FSL spec: `specs/std_cli_foundation/std_term_color_policy.fsl`
-- Tests: `std/term/term_test.tky`, `std/term/term_wbtest.tky`, `examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky`, `specs/std_cli_foundation/std_term_color_policy.testplan.json`
+- FSL spec: `std/term/std_term_color_policy.fsl`
+- Tests: `std/term/term_test.tky`, `std/term/term_wbtest.tky`, `std/cli/cli_foundation_pbt_test.tky`, `std/term/std_term_color_policy.testplan.json`
 
 #### Key APIs
 
@@ -185,15 +185,15 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 
 #### Constraints and Differences
 
-- Formalized by specs/std_cli_foundation/std_term_color_policy.fsl.
+- Formalized by std/term/std_term_color_policy.fsl.
 
 ### `std/fs_walk` (`implemented`)
 
 - Unified sources: `moonbitlang/core:async/fs`, `effect/FileSystem`
 - Effect signature: ! [FsWalkError] with { FsMetadata }
 - Layer / Scope / Stream contract: LiveFsMetadataLayer (POSIX lstat/stat/readdir d_type/appendBytes) and in-memory MockFsMetadataLayer swap cleanly via Effect.provide.
-- FSL spec: `specs/std_cli_foundation/std_fs_ignore_walk.fsl`
-- Tests: `std/fs_walk/fs_walk_test.tky`, `std/fs_walk/fs_walk_wbtest.tky`, `examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky`, `specs/std_cli_foundation/std_fs_ignore_walk.testplan.json`
+- FSL spec: `std/fs_walk/std_fs_ignore_walk.fsl`
+- Tests: `std/fs_walk/fs_walk_test.tky`, `std/fs_walk/fs_walk_wbtest.tky`, `std/cli/cli_foundation_pbt_test.tky`, `std/fs_walk/std_fs_ignore_walk.testplan.json`
 
 #### Key APIs
 
@@ -204,49 +204,49 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 
 #### Constraints and Differences
 
-- Formalized by specs/std_cli_foundation/std_fs_ignore_walk.fsl.
+- Formalized by std/fs_walk/std_fs_ignore_walk.fsl.
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem              | Source Package                  | SHA            | Tsukuyomi Target      | Status        | FSL Spec                                                  | Effect / Design Notes                                                                                                                                                                 |
-| ---------------------- | ------------------------------- | -------------- | --------------------- | ------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `moonbitlang-core`     | `argparse`                      | `a11aff7557b4` | `std/cli`             | `implemented` | `specs/compiler_and_core/std_cli_resolution_editor.fsl`   | Unified with Admiral/mooncli into declarative @cli with 4-stage resolution                                                                                                            |
-| `moonbitlang-core`     | `async/fs`                      | `a11aff7557b4` | `std/platform_native` | `implemented` | -                                                         | Native FileSystem Layer backed by with { Fs } and PlatformError                                                                                                                       |
-| `moonbitlang-core`     | `async/js_async`                | `a11aff7557b4` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | Wasm JSPI promise bridge targeting effect@4.1.5                                                                                                                                       |
-| `moonbitlang-core`     | `async/os_error`                | `a11aff7557b4` | `std/posix`           | `implemented` | -                                                         | Typed PosixError/IoError mapping for OS failures                                                                                                                                      |
-| `moonbitlang-core`     | `async/process`                 | `a11aff7557b4` | `std/platform_native` | `implemented` | -                                                         | Native CommandExecutor Layer backed by with { Proc }                                                                                                                                  |
-| `moonbitlang-core`     | `async/raw_fd`                  | `a11aff7557b4` | `std/posix`           | `implemented` | -                                                         | Low-level POSIX capability boundary under std/posix                                                                                                                                   |
-| `moonbitlang-core`     | `async/shell`                   | `a11aff7557b4` | `std/platform_native` | `implemented` | -                                                         | Shell/command execution via CommandExecutor Layer                                                                                                                                     |
-| `moonbitlang-core`     | `async/signal`                  | `a11aff7557b4` | `std/posix`           | `planned`     | -                                                         | POSIX signal stream requiring with { Posix } and Scope                                                                                                                                |
-| `moonbitlang-core`     | `async/stdio`                   | `a11aff7557b4` | `runtime/io`          | `implemented` | -                                                         | Builtin @io println/print/eprintln/readLine/readBytes with { Io }                                                                                                                     |
-| `moonbitlang-core`     | `async/tty`                     | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                         | Terminal detection and capability hooks for CLI/TUI                                                                                                                                   |
-| `moonbitlang-core`     | `async/types`                   | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                         | Shared platform error and handle types                                                                                                                                                |
-| `moonbitlang-core`     | `env`                           | `a11aff7557b4` | `runtime/env`         | `implemented` | -                                                         | Builtin @env args/getOr requiring with { Env }                                                                                                                                        |
-| `moonbitlang-core`     | `path`                          | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                         | Pure path join/normalize/dirname/basename/isAbsolute                                                                                                                                  |
-| `moonbitlang-core`     | `path/error`                    | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                         | Mapped to PlatformError typed error channel                                                                                                                                           |
-| `moonbitlang-x`        | `fs`                            | `b690ab151440` | `std/platform`        | `implemented` | -                                                         | Unified FileSystem capability with Native/Wasm Layers                                                                                                                                 |
-| `moonbitlang-x`        | `path`                          | `b690ab151440` | `std/platform`        | `implemented` | -                                                         | Pure path algebra in std/platform                                                                                                                                                     |
-| `moonbitlang-x`        | `path/posix`                    | `b690ab151440` | `std/platform`        | `implemented` | -                                                         | POSIX path rules in std/platform                                                                                                                                                      |
-| `moonbitlang-x`        | `path/win32`                    | `b690ab151440` | `std/platform`        | `planned`     | -                                                         | Win32 path separator flavor extension for std/platform                                                                                                                                |
-| `moonbitlang-x`        | `sys`                           | `b690ab151440` | `std/posix`           | `implemented` | -                                                         | OS env/args/process boundary via std/posix and runtime builtins                                                                                                                       |
-| `moonbitstack`         | `mooncli`                       | `43f29228a683` | `std/cli`             | `implemented` | `specs/compiler_and_core/std_cli_resolution_editor.fsl`   | Unified with Admiral into @cli (4-stage resolution, completions, schema)                                                                                                              |
-| `moonbitstack`         | `moonconf`                      | `c6c2e9121350` | `std/config`          | `implemented` | -                                                         | Unified ConfigProvider Layer (env/map/file + ConfigError)                                                                                                                             |
-| `moonbitstack`         | `moonknob`                      | `4ec286cdda77` | `std/config`          | `implemented` | -                                                         | Precedence resolution unified into std/config and std/cli 4-stage resolution                                                                                                          |
-| `effect-ts`            | `packages/platform/browser`     | `53597b351b66` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | Browser/Wasm platform Layer with fetch wire bridge                                                                                                                                    |
-| `effect-ts`            | `packages/platform/bun`         | `53597b351b66` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | JS/Wasm JSPI host runtime adapter via effect@4.1.5                                                                                                                                    |
-| `effect-ts`            | `packages/platform/cloudflare`  | `53597b351b66` | `std/cloudflare`      | `implemented` | `specs/std_cloudflare/per_request_env_isolation.fsl`      | Cloudflare Workers platform bindings unified into std/cloudflare                                                                                                                      |
-| `effect-ts`            | `packages/platform/deno`        | `53597b351b66` | `std/platform_wasm`   | `implemented` | `specs/compiler_and_core/compiler_wasm_target_matrix.fsl` | JS/Wasm JSPI host runtime adapter via effect@4.1.5                                                                                                                                    |
-| `effect-ts`            | `packages/platform/node`        | `53597b351b66` | `std/platform_native` | `implemented` | -                                                         | Native FileSystem/CommandExecutor/FileKV host Layer                                                                                                                                   |
-| `effect-ts`            | `packages/platform/node-shared` | `53597b351b66` | `std/platform`        | `implemented` | -                                                         | Shared platform abstractions in std/platform                                                                                                                                          |
-| `effect-ts`            | `effect/cli`                    | `53597b351b66` | `std/cli`             | `implemented` | `specs/compiler_and_core/std_cli_resolution_editor.fsl`   | Declarative CLI options, 4-stage resolution, completions, schema                                                                                                                      |
-| `effect-ts`            | `effect/process`                | `53597b351b66` | `std/platform_native` | `implemented` | -                                                         | CommandExecutor Layer backed by with { Proc }                                                                                                                                         |
-| `effect-ts`            | `effect/Config`                 | `53597b351b66` | `std/config`          | `implemented` | -                                                         | Typed Config descriptors and validation                                                                                                                                               |
-| `effect-ts`            | `effect/ConfigProvider`         | `53597b351b66` | `std/config`          | `implemented` | -                                                         | EnvLayer and MapLayer ConfigProvider implementations                                                                                                                                  |
-| `effect-ts`            | `effect/Console`                | `53597b351b66` | `runtime/io`          | `implemented` | -                                                         | Builtin @io capability (println/print/eprintln/readLine)                                                                                                                              |
-| `effect-ts`            | `effect/FileSystem`             | `53597b351b66` | `std/platform`        | `implemented` | -                                                         | FileSystem capability with NativeFileSystem Layer                                                                                                                                     |
-| `effect-ts`            | `effect/Path`                   | `53597b351b66` | `std/platform`        | `implemented` | -                                                         | Pure cross-platform path operations                                                                                                                                                   |
-| `effect-ts`            | `effect/PlatformError`          | `53597b351b66` | `std/platform`        | `implemented` | -                                                         | Typed PlatformError in std/platform                                                                                                                                                   |
-| `effect-ts`            | `effect/Stdio`                  | `53597b351b66` | `runtime/io`          | `implemented` | -                                                         | Builtin @io capability                                                                                                                                                                |
-| `effect-ts`            | `effect/Terminal`               | `53597b351b66` | `std/ui_tui`          | `implemented` | -                                                         | Terminal IO/rendering integrated with std/cli and std/ui_tui                                                                                                                          |
-| `platform-and-editors` | `voidzero-dev/void`             | `d00bcf4d6ac0` | `std/cloudflare`      | `implemented` | `specs/std_cloudflare/per_request_env_isolation.fsl`      | CfD1/CfR2/CfKv/CfQueue/CfDurableObject/CfWorkflow/CfAi/CfEmail/CfRateLimit/CfServiceBinding/CfSecret with per-request env injection, static resource-graph extraction, and tky cf CLI |
-| `platform-and-editors` | `totto2727-org/admiral`         | `ffbecd2e41b0` | `std/cli`             | `implemented` | `specs/compiler_and_core/std_cli_resolution_editor.fsl`   | Declarative CLI options, 4-stage argv > env > config > default resolution, interactive Editor, renderSchema, .gitignore discovery                                                     |
+| Ecosystem              | Source Package                  | SHA            | Tsukuyomi Target      | Status        | FSL Spec                                                | Effect / Design Notes                                                                                                                                                                 |
+| ---------------------- | ------------------------------- | -------------- | --------------------- | ------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `moonbitlang-core`     | `argparse`                      | `a11aff7557b4` | `std/cli`             | `implemented` | `std/cli/std_cli_resolution_editor.fsl`                 | Unified into declarative @cli with 4-stage resolution                                                                                                                                 |
+| `moonbitlang-core`     | `async/fs`                      | `a11aff7557b4` | `std/platform_native` | `implemented` | -                                                       | Native FileSystem Layer backed by with { Fs } and PlatformError                                                                                                                       |
+| `moonbitlang-core`     | `async/js_async`                | `a11aff7557b4` | `std/platform_wasm`   | `implemented` | `compiler/codegen_wasm/compiler_wasm_target_matrix.fsl` | Wasm JSPI promise bridge targeting effect@4.1.5                                                                                                                                       |
+| `moonbitlang-core`     | `async/os_error`                | `a11aff7557b4` | `std/posix`           | `implemented` | -                                                       | Typed PosixError/IoError mapping for OS failures                                                                                                                                      |
+| `moonbitlang-core`     | `async/process`                 | `a11aff7557b4` | `std/platform_native` | `implemented` | -                                                       | Native CommandExecutor Layer backed by with { Proc }                                                                                                                                  |
+| `moonbitlang-core`     | `async/raw_fd`                  | `a11aff7557b4` | `std/posix`           | `implemented` | -                                                       | Low-level POSIX capability boundary under std/posix                                                                                                                                   |
+| `moonbitlang-core`     | `async/shell`                   | `a11aff7557b4` | `std/platform_native` | `implemented` | -                                                       | Shell/command execution via CommandExecutor Layer                                                                                                                                     |
+| `moonbitlang-core`     | `async/signal`                  | `a11aff7557b4` | `std/posix`           | `planned`     | -                                                       | POSIX signal stream requiring with { Posix } and Scope                                                                                                                                |
+| `moonbitlang-core`     | `async/stdio`                   | `a11aff7557b4` | `runtime/io`          | `implemented` | -                                                       | Builtin @io println/print/eprintln/readLine/readBytes with { Io }                                                                                                                     |
+| `moonbitlang-core`     | `async/tty`                     | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                       | Terminal detection and capability hooks for CLI/TUI                                                                                                                                   |
+| `moonbitlang-core`     | `async/types`                   | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                       | Shared platform error and handle types                                                                                                                                                |
+| `moonbitlang-core`     | `env`                           | `a11aff7557b4` | `runtime/env`         | `implemented` | -                                                       | Builtin @env args/getOr requiring with { Env }                                                                                                                                        |
+| `moonbitlang-core`     | `path`                          | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                       | Pure path join/normalize/dirname/basename/isAbsolute                                                                                                                                  |
+| `moonbitlang-core`     | `path/error`                    | `a11aff7557b4` | `std/platform`        | `implemented` | -                                                       | Mapped to PlatformError typed error channel                                                                                                                                           |
+| `moonbitlang-x`        | `fs`                            | `b690ab151440` | `std/platform`        | `implemented` | -                                                       | Unified FileSystem capability with Native/Wasm Layers                                                                                                                                 |
+| `moonbitlang-x`        | `path`                          | `b690ab151440` | `std/platform`        | `implemented` | -                                                       | Pure path algebra in std/platform                                                                                                                                                     |
+| `moonbitlang-x`        | `path/posix`                    | `b690ab151440` | `std/platform`        | `implemented` | -                                                       | POSIX path rules in std/platform                                                                                                                                                      |
+| `moonbitlang-x`        | `path/win32`                    | `b690ab151440` | `std/platform`        | `planned`     | -                                                       | Win32 path separator flavor extension for std/platform                                                                                                                                |
+| `moonbitlang-x`        | `sys`                           | `b690ab151440` | `std/posix`           | `implemented` | -                                                       | OS env/args/process boundary via std/posix and runtime builtins                                                                                                                       |
+| `moonbitstack`         | `mooncli`                       | `43f29228a683` | `std/cli`             | `implemented` | `std/cli/std_cli_resolution_editor.fsl`                 | Unified into @cli (4-stage resolution, completions, schema)                                                                                                                           |
+| `moonbitstack`         | `moonconf`                      | `c6c2e9121350` | `std/config`          | `implemented` | -                                                       | Unified ConfigProvider Layer (env/map/file + ConfigError)                                                                                                                             |
+| `moonbitstack`         | `moonknob`                      | `4ec286cdda77` | `std/config`          | `implemented` | -                                                       | Precedence resolution unified into std/config and std/cli 4-stage resolution                                                                                                          |
+| `effect-ts`            | `packages/platform/browser`     | `53597b351b66` | `std/platform_wasm`   | `implemented` | `compiler/codegen_wasm/compiler_wasm_target_matrix.fsl` | Browser/Wasm platform Layer with fetch wire bridge                                                                                                                                    |
+| `effect-ts`            | `packages/platform/bun`         | `53597b351b66` | `std/platform_wasm`   | `implemented` | `compiler/codegen_wasm/compiler_wasm_target_matrix.fsl` | JS/Wasm JSPI host runtime adapter via effect@4.1.5                                                                                                                                    |
+| `effect-ts`            | `packages/platform/cloudflare`  | `53597b351b66` | `std/cloudflare`      | `implemented` | `std/cloudflare/per_request_env_isolation.fsl`          | Cloudflare Workers platform bindings unified into std/cloudflare                                                                                                                      |
+| `effect-ts`            | `packages/platform/deno`        | `53597b351b66` | `std/platform_wasm`   | `implemented` | `compiler/codegen_wasm/compiler_wasm_target_matrix.fsl` | JS/Wasm JSPI host runtime adapter via effect@4.1.5                                                                                                                                    |
+| `effect-ts`            | `packages/platform/node`        | `53597b351b66` | `std/platform_native` | `implemented` | -                                                       | Native FileSystem/CommandExecutor/FileKV host Layer                                                                                                                                   |
+| `effect-ts`            | `packages/platform/node-shared` | `53597b351b66` | `std/platform`        | `implemented` | -                                                       | Shared platform abstractions in std/platform                                                                                                                                          |
+| `effect-ts`            | `effect/cli`                    | `53597b351b66` | `std/cli`             | `implemented` | `std/cli/std_cli_resolution_editor.fsl`                 | Declarative CLI options, 4-stage resolution, completions, schema                                                                                                                      |
+| `effect-ts`            | `effect/process`                | `53597b351b66` | `std/platform_native` | `implemented` | -                                                       | CommandExecutor Layer backed by with { Proc }                                                                                                                                         |
+| `effect-ts`            | `effect/Config`                 | `53597b351b66` | `std/config`          | `implemented` | -                                                       | Typed Config descriptors and validation                                                                                                                                               |
+| `effect-ts`            | `effect/ConfigProvider`         | `53597b351b66` | `std/config`          | `implemented` | -                                                       | EnvLayer and MapLayer ConfigProvider implementations                                                                                                                                  |
+| `effect-ts`            | `effect/Console`                | `53597b351b66` | `runtime/io`          | `implemented` | -                                                       | Builtin @io capability (println/print/eprintln/readLine)                                                                                                                              |
+| `effect-ts`            | `effect/FileSystem`             | `53597b351b66` | `std/platform`        | `implemented` | -                                                       | FileSystem capability with NativeFileSystem Layer                                                                                                                                     |
+| `effect-ts`            | `effect/Path`                   | `53597b351b66` | `std/platform`        | `implemented` | -                                                       | Pure cross-platform path operations                                                                                                                                                   |
+| `effect-ts`            | `effect/PlatformError`          | `53597b351b66` | `std/platform`        | `implemented` | -                                                       | Typed PlatformError in std/platform                                                                                                                                                   |
+| `effect-ts`            | `effect/Stdio`                  | `53597b351b66` | `runtime/io`          | `implemented` | -                                                       | Builtin @io capability                                                                                                                                                                |
+| `effect-ts`            | `effect/Terminal`               | `53597b351b66` | `std/ui_tui`          | `implemented` | -                                                       | Terminal IO/rendering integrated with std/cli and std/ui_tui                                                                                                                          |
+| `platform-and-editors` | `voidzero-dev/void`             | `d00bcf4d6ac0` | `std/cloudflare`      | `implemented` | `std/cloudflare/per_request_env_isolation.fsl`          | CfD1/CfR2/CfKv/CfQueue/CfDurableObject/CfWorkflow/CfAi/CfEmail/CfRateLimit/CfServiceBinding/CfSecret with per-request env injection, static resource-graph extraction, and tky cf CLI |
+| `platform-and-editors` | `totto2727-org/admiral`         | `ffbecd2e41b0` | `std/cli`             | `implemented` | `std/cli/std_cli_resolution_editor.fsl`                 | Declarative CLI options, 4-stage argv > env > config > default resolution, interactive Editor, renderSchema, .gitignore discovery                                                     |

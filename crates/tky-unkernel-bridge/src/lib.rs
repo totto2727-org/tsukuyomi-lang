@@ -1,4 +1,4 @@
-//! Standalone `unkernel-rs` C ABI bridge for Tsukuyomi / Caseyard.
+//! Standalone `unkernel-rs` C ABI bridge for Tsukuyomi / Sandbox VM.
 //!
 //! Provides deterministic EROFS + `.ukram` live RAM snapshot caching, snapshot save/load,
 //! fast VM cloning via `kw_resume`, structured `exec`, and binary-safe single-file transfer
@@ -431,10 +431,7 @@ fn build_installable_erofs(
         out_dir.join("nixos.erofs")
     };
     if !built_erofs.is_file() {
-        return Err(format!(
-            "expected EROFS image at {}",
-            built_erofs.display()
-        ));
+        return Err(format!("expected EROFS image at {}", built_erofs.display()));
     }
 
     atomic_copy_file(&built_erofs, target_path)
@@ -519,12 +516,8 @@ fn prepare_snapshot_impl(req: PrepareSnapshotRequest) -> Result<PrepareSnapshotR
     let cache_dir = req.cache_dir.map_or_else(default_cache_dir, PathBuf::from);
     let memory_mib = req.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
     let cpus = req.cpus.unwrap_or(DEFAULT_CPUS);
-    let default_user = req
-        .default_user
-        .unwrap_or_else(|| DEFAULT_USER.to_string());
-    let default_home = req
-        .default_home
-        .unwrap_or_else(|| DEFAULT_HOME.to_string());
+    let default_user = req.default_user.unwrap_or_else(|| DEFAULT_USER.to_string());
+    let default_home = req.default_home.unwrap_or_else(|| DEFAULT_HOME.to_string());
     let offline = req.offline.unwrap_or(false);
     let unkernel_cache_dir = req.unkernel_cache_dir.map(PathBuf::from);
 
@@ -659,12 +652,8 @@ fn snapshot_load_impl(req: SnapshotLoadRequest) -> Result<SnapshotLoadResponse, 
     };
 
     let saved_bytes = snapshot.saved_bytes();
-    let default_user = req
-        .default_user
-        .unwrap_or_else(|| DEFAULT_USER.to_string());
-    let default_home = req
-        .default_home
-        .unwrap_or_else(|| DEFAULT_HOME.to_string());
+    let default_user = req.default_user.unwrap_or_else(|| DEFAULT_USER.to_string());
+    let default_home = req.default_home.unwrap_or_else(|| DEFAULT_HOME.to_string());
 
     let snapshot_id = next_handle_id();
     let entry = Arc::new(PreparedSnapshot {
@@ -1055,9 +1044,7 @@ pub unsafe extern "C" fn tky_unkernel_vm_write_host_file(
     let bytes = match fs::read(&host_path_str) {
         Ok(b) => b,
         Err(err) => {
-            return set_error_result(&format!(
-                "failed to read host file {host_path_str}: {err}"
-            ));
+            return set_error_result(&format!("failed to read host file {host_path_str}: {err}"));
         }
     };
     match vm_write_file_bytes(vm_id, &guest_path_str, &bytes, mode) {
@@ -1376,7 +1363,10 @@ mod tests {
         let exec_res = read_result(unsafe { tky_unkernel_vm_exec(vm1, c_exec.as_ptr()) });
         assert_eq!(exec_res["ok"], true, "exec failed: {exec_res}");
         assert_eq!(exec_res["exitCode"], 0, "exec exit: {exec_res}");
-        assert!(exec_res["signal"].is_null(), "unexpected signal: {exec_res}");
+        assert!(
+            exec_res["signal"].is_null(),
+            "unexpected signal: {exec_res}"
+        );
         let stdout = BASE64_STANDARD
             .decode(exec_res["stdoutBase64"].as_str().expect("stdoutBase64"))
             .expect("decode stdout");
@@ -1395,7 +1385,8 @@ mod tests {
         });
         assert_eq!(write_res["ok"], true, "write_file failed: {write_res}");
 
-        let read_res = read_result(unsafe { tky_unkernel_vm_read_file(vm1, c_guest_path.as_ptr()) });
+        let read_res =
+            read_result(unsafe { tky_unkernel_vm_read_file(vm1, c_guest_path.as_ptr()) });
         assert_eq!(read_res["ok"], true, "read_file failed: {read_res}");
         let got_bytes = BASE64_STANDARD
             .decode(read_res["bytesBase64"].as_str().expect("bytesBase64"))

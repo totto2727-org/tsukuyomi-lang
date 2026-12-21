@@ -1,0 +1,603 @@
+-- Deterministic Virtual Clock & Step-Controlled Concurrency Explorer
+
+pub(all) record TimerEntry {
+  timerId : Int,
+  wakeAtMs : Int,
+  taskId : Int
+}
+
+pub(all) record VirtualClock {
+  nowMs : Int,
+  nextTimerId : Int,
+  timers : Array TimerEntry
+}
+
+pub fn newVirtualClock : Int -> VirtualClock
+pub fn newVirtualClock startMs =
+  VirtualClock {
+    nowMs = startMs,
+    nextTimerId = 1,
+    timers = @array.empty ()
+  }
+
+pub fn clockNowMs : VirtualClock -> Int
+pub fn clockNowMs clk = clk.nowMs
+
+pub fn clockPendingCount : VirtualClock -> Int
+pub fn clockPendingCount clk = @array.len clk.timers
+
+fn timerBefore : TimerEntry -> TimerEntry -> Bool
+fn timerBefore a b =
+  if a.wakeAtMs < b.wakeAtMs then
+    true
+  else if a.wakeAtMs == b.wakeAtMs then
+    a.timerId < b.timerId
+  else
+    false
+
+fn insertTimerSorted : Array TimerEntry -> TimerEntry -> Array TimerEntry
+fn insertTimerSorted timers entry =
+  let n = @array.len timers
+  let out = @mutableArray.new ()
+  let inserted = @ref.new 0
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let cur = @array.get timers i
+    let _ =
+      if @ref.get inserted == 0 && timerBefore entry cur then (
+        let _ = @mutableArray.push out entry
+        @ref.set inserted 1
+      ) else
+        ()
+    let _ = @mutableArray.push out cur
+    (true, (i + 1, ()))
+  ) (0, ())
+  let _ =
+    if @ref.get inserted == 0 then
+      @mutableArray.push out entry
+    else
+      ()
+  @mutableArray.toArray out
+
+pub fn clockSleepMs : VirtualClock -> Int -> Int -> (Int, VirtualClock)
+pub fn clockSleepMs clk taskId delayMs =
+  let safeDelay = if delayMs < 0 then 0 else delayMs
+  let wakeAt = clk.nowMs + safeDelay
+  let tid = clk.nextTimerId
+  let entry = TimerEntry { timerId = tid, wakeAtMs = wakeAt, taskId = taskId }
+  let nextTimers = insertTimerSorted clk.timers entry
+  (tid, VirtualClock {
+    nowMs = clk.nowMs,
+    nextTimerId = tid + 1,
+    timers = nextTimers
+  })
+
+pub fn clockAdvanceToNext : VirtualClock -> (@option.Option TimerEntry, VirtualClock)
+pub fn clockAdvanceToNext clk =
+  let n = @array.len clk.timers
+  if n == 0 then
+    (@option.None, clk)
+  else
+    let first = @array.get clk.timers 0
+    let rest = @array.slice clk.timers 1 n
+    let nextNow = if first.wakeAtMs > clk.nowMs then first.wakeAtMs else clk.nowMs
+    (@option.Some first, VirtualClock {
+      nowMs = nextNow,
+      nextTimerId = clk.nextTimerId,
+      timers = rest
+    })
+
+pub fn clockAdvanceBy : VirtualClock -> Int -> (Array TimerEntry, VirtualClock)
+pub fn clockAdvanceBy clk deltaMs =
+  let safeDelta = if deltaMs < 0 then 0 else deltaMs
+  let targetNow = clk.nowMs + safeDelta
+  let fired = @mutableArray.new ()
+  let kept = @mutableArray.new ()
+  let n = @array.len clk.timers
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let e = @array.get clk.timers i
+    let _ =
+      if e.wakeAtMs <= targetNow then
+        @mutableArray.push fired e
+      else
+        @mutableArray.push kept e
+    (true, (i + 1, ()))
+  ) (0, ())
+  (@mutableArray.toArray fired, VirtualClock {
+    nowMs = targetNow,
+    nextTimerId = clk.nextTimerId,
+    timers = @mutableArray.toArray kept
+  })
+
+-- ---- Deterministic Step-Controlled SimScheduler ----
+
+pub(all) record TaskId {
+  id : Int,
+  name : String
+}
+
+pub(all) type TaskStatus =
+  | TaskReady
+  | TaskSleeping Int
+  | TaskDone
+
+pub(all) type StepAction st =
+  | StepContinue st
+  | StepYield st
+  | StepSleep Int st
+  | StepComplete st
+
+pub(all) record SimTask st {
+  taskId : TaskId,
+  stepFn : Int -> st -> VirtualClock -> StepAction st
+}
+
+pub(all) record SimConfig {
+  seed : Int,
+  maxSchedules : Int,
+  maxStepsPerRun : Int,
+  maxShrinks : Int,
+  pctDepth : Int
+}
+
+pub fn defaultSimConfig : Unit -> SimConfig
+pub fn defaultSimConfig () =
+  SimConfig {
+    seed = 777,
+    maxSchedules = 128,
+    maxStepsPerRun = 200,
+    maxShrinks = 200,
+    pctDepth = 2
+  }
+
+pub(all) record InterleavingStep {
+  taskIdx : Int,
+  taskName : String,
+  pc : Int,
+  virtualTimeMs : Int
+}
+
+pub(all) record RaceFailure st {
+  seed : Int,
+  scheduleIndex : Int,
+  finalState : st,
+  finalTimeMs : Int,
+  originalSchedule : Array Int,
+  shrunkSchedule : Array Int,
+  trace : Array InterleavingStep,
+  reason : String,
+  replayToken : String
+}
+
+pub(all) type SimResult st =
+  | SimPassed Int
+  | SimFailed (RaceFailure st)
+
+pub fn continuePoint : st -> StepAction st
+pub fn continuePoint nextSt = StepContinue nextSt
+
+pub fn yieldPoint : st -> StepAction st
+pub fn yieldPoint nextSt = StepYield nextSt
+
+pub fn sleepPoint : Int -> st -> StepAction st
+pub fn sleepPoint delayMs nextSt = StepSleep delayMs nextSt
+
+pub fn completeTask : st -> StepAction st
+pub fn completeTask nextSt = StepComplete nextSt
+
+pub fn makeTask : Int -> String -> (Int -> st -> VirtualClock -> StepAction st) -> SimTask st
+pub fn makeTask id name stepFn =
+  SimTask {
+    taskId = TaskId { id = id, name = name },
+    stepFn = stepFn
+  }
+
+-- ---- Schedule Replay Token Codec (tky-oracle-sched:v1:<seed>:<scheduleCsv>) ----
+
+fn schedIsDigit : Int -> Bool
+fn schedIsDigit b = b >= 48 && b <= 57
+
+fn schedParseSigned : String -> @result.Result Int String
+fn schedParseSigned raw =
+  let n = @str.len raw
+  if n == 0 then
+    @result.Err "empty integer"
+  else
+    let neg = @str.byteAt raw 0 == 45
+    let start = if neg then 1 else 0
+    if start >= n then
+      @result.Err ("invalid integer `" ++ raw ++ "`")
+    else
+      let (_, ok) = @pbt.runLoop (n - start) (\st ->
+        let (i, acc) = st
+        if schedIsDigit (@str.byteAt raw i) then
+          (true, (i + 1, acc))
+        else
+          (false, (i + 1, false))
+      ) (start, true)
+      if not ok then
+        @result.Err ("invalid integer `" ++ raw ++ "`")
+      else
+        let mag = @str.parseInt (if neg then @str.slice raw 1 n else raw)
+        if neg then @result.Ok (0 - mag) else @result.Ok mag
+
+fn schedParseNonNeg : String -> @result.Result Int String
+fn schedParseNonNeg raw =
+  let n = @str.len raw
+  if n == 0 then
+    @result.Err "empty integer"
+  else
+    let (_, ok) = @pbt.runLoop n (\st ->
+      let (i, acc) = st
+      if schedIsDigit (@str.byteAt raw i) then
+        (true, (i + 1, acc))
+      else
+        (false, (i + 1, false))
+    ) (0, true)
+    if not ok then
+      @result.Err ("invalid non-negative integer `" ++ raw ++ "`")
+    else
+      @result.Ok (@str.parseInt raw)
+
+fn schedJoinCsv : Array Int -> String
+fn schedJoinCsv arr =
+  let buf = @mutableBuffer.new ()
+  let n = @array.len arr
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 44 else ()
+    let _ = @mutableBuffer.pushStr buf (@int.toString (@array.get arr i))
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableBuffer.toString buf
+
+fn schedParseCsv : String -> @result.Result (Array Int) String
+fn schedParseCsv raw =
+  if @str.len raw == 0 then
+    @result.Ok (@array.empty ())
+  else
+    let parts = @str.split raw ","
+    let n = @list.len parts
+    let out = @mutableArray.new ()
+    let (_, errMsg) = @pbt.runLoop n (\st ->
+      let (i, _) = st
+      match schedParseNonNeg (@list.get parts i) with
+        | @result.Ok v ->
+          let _ = @mutableArray.push out v
+          (true, (i + 1, ""))
+        | @result.Err msg ->
+          (false, (i + 1, msg))
+    ) (0, "")
+    if @str.len errMsg > 0 then
+      @result.Err errMsg
+    else
+      @result.Ok (@mutableArray.toArray out)
+
+pub fn encodeScheduleToken : Int -> Array Int -> String
+pub fn encodeScheduleToken seed sched =
+  "tky-oracle-sched:v1:" ++ @int.toString seed ++ ":" ++ schedJoinCsv sched
+
+pub fn decodeScheduleToken : String -> @result.Result (Int, Array Int) String
+pub fn decodeScheduleToken token =
+  let parts = @str.split token ":"
+  if @list.len parts != 4 then
+    @result.Err "expected replay token format tky-oracle-sched:v1:<seed>:<schedule>"
+  else if @list.get parts 0 != "tky-oracle-sched" || @list.get parts 1 != "v1" then
+    @result.Err "unsupported schedule token header; expected tky-oracle-sched:v1"
+  else
+    match schedParseSigned (@list.get parts 2) with
+      | @result.Err msg -> @result.Err ("invalid seed: " ++ msg)
+      | @result.Ok seedVal ->
+        match schedParseCsv (@list.get parts 3) with
+          | @result.Err msg -> @result.Err ("invalid schedule: " ++ msg)
+          | @result.Ok sched -> @result.Ok (seedVal, sched)
+
+-- ---- Execution Helpers ----
+
+fn readyTaskIndices : Array TaskStatus -> Array Int
+fn readyTaskIndices statuses =
+  let n = @array.len statuses
+  let out = @mutableArray.new ()
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let _ =
+      match @array.get statuses i with
+        | TaskReady -> @mutableArray.push out i
+        | _ -> ()
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn wakeSleepingTasks : Array TaskStatus -> Int -> Array TaskStatus
+fn wakeSleepingTasks statuses nowMs =
+  let n = @array.len statuses
+  let out = @mutableArray.new ()
+  let _ = @pbt.runLoop n (\st ->
+    let (i, _) = st
+    let nextS =
+      match @array.get statuses i with
+        | TaskSleeping wakeAt -> if wakeAt <= nowMs then TaskReady else TaskSleeping wakeAt
+        | other -> other
+    let _ = @mutableArray.push out nextS
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn initArrayOf : Int -> a -> Array a
+fn initArrayOf count val =
+  let out = @mutableArray.new ()
+  let _ = @pbt.runLoop count (\st ->
+    let (i, _) = st
+    let _ = @mutableArray.push out val
+    (true, (i + 1, ()))
+  ) (0, ())
+  @mutableArray.toArray out
+
+fn arrayContainsInt : Array Int -> Int -> Bool
+fn arrayContainsInt arr target =
+  let n = @array.len arr
+  let (_, hit) = @pbt.runLoop n (\st ->
+    let (i, acc) = st
+    if @array.get arr i == target then (false, (i + 1, true)) else (true, (i + 1, acc))
+  ) (0, false)
+  hit
+
+fn pickFromReady : Array Int -> Int -> Int
+fn pickFromReady ready desired =
+  if arrayContainsInt ready desired then
+    desired
+  else
+    @array.get ready 0
+
+fn runWithPicker : Int -> st -> Array (SimTask st) -> (st -> Bool) -> (Int -> Array Int -> Int) -> (Bool, st, Int, Array Int, Array InterleavingStep)
+fn runWithPicker maxSteps initState tasks invFn picker =
+  let nt = @array.len tasks
+  let pcs0 = initArrayOf nt 0
+  let stats0 = initArrayOf nt TaskReady
+  let clk0 = newVirtualClock 0
+  let schedOut = @mutableArray.new ()
+  let traceOut = @mutableArray.new ()
+  if not (invFn initState) then
+    (false, initState, 0, @array.empty (), @array.empty ())
+  else
+    let (_, curState, _, _, curClk, ok) = @pbt.runLoop maxSteps (\loopSt ->
+      let (stepIdx, stVal, pcs, statuses, clk, curOk) = loopSt
+      let ready0 = readyTaskIndices statuses
+      let (effStatuses, effClk, ready) =
+        if @array.len ready0 > 0 then
+          (statuses, clk, ready0)
+        else if clockPendingCount clk > 0 then
+          let (_, nextClk) = clockAdvanceToNext clk
+          let woken = wakeSleepingTasks statuses nextClk.nowMs
+          (woken, nextClk, readyTaskIndices woken)
+        else
+          (statuses, clk, ready0)
+      if @array.len ready == 0 then
+        (false, (stepIdx, stVal, pcs, effStatuses, effClk, curOk))
+      else
+        let pickedIdx = picker stepIdx ready
+        let task = @array.get tasks pickedIdx
+        let pc = @array.get pcs pickedIdx
+        let _ = @mutableArray.push schedOut pickedIdx
+        let _ = @mutableArray.push traceOut (InterleavingStep {
+          taskIdx = pickedIdx,
+          taskName = task.taskId.name,
+          pc = pc,
+          virtualTimeMs = effClk.nowMs
+        })
+        let stepFn = task.stepFn
+        let act = stepFn pc stVal effClk
+        let (nextSt, nextStatus, nextClk) =
+          match act with
+            | StepContinue ns -> (ns, TaskReady, effClk)
+            | StepYield ns -> (ns, TaskReady, effClk)
+            | StepSleep delay ns ->
+              let (_, c1) = clockSleepMs effClk task.taskId.id delay
+              (ns, TaskSleeping (effClk.nowMs + (if delay < 0 then 0 else delay)), c1)
+            | StepComplete ns -> (ns, TaskDone, effClk)
+        let nextPcs = @array.set pcs pickedIdx (pc + 1)
+        let nextStatuses = @array.set effStatuses pickedIdx nextStatus
+        if not (invFn nextSt) then
+          (false, (stepIdx + 1, nextSt, nextPcs, nextStatuses, nextClk, false))
+        else
+          (true, (stepIdx + 1, nextSt, nextPcs, nextStatuses, nextClk, curOk))
+    ) (0, initState, pcs0, stats0, clk0, true)
+    (ok, curState, curClk.nowMs, @mutableArray.toArray schedOut, @mutableArray.toArray traceOut)
+
+pub fn runSchedule : Array Int -> st -> Array (SimTask st) -> (st -> Bool) -> (Bool, st, Int, Array InterleavingStep)
+pub fn runSchedule sched initState tasks invFn =
+  let maxSteps = @array.len sched + @array.len tasks * 64 + 64
+  let (ok, finalSt, finalTime, _, trace) = runWithPicker maxSteps initState tasks invFn (\stepIdx ready ->
+    let desired =
+      if stepIdx < @array.len sched then
+        @array.get sched stepIdx
+      else
+        @array.get ready 0
+    pickFromReady ready desired
+  )
+  (ok, finalSt, finalTime, trace)
+
+-- ---- Interleaving Generators (Bounded DFS + PCT) ----
+
+fn countSwitches : Array Int -> Int
+fn countSwitches sched =
+  let n = @array.len sched
+  if n <= 1 then
+    0
+  else
+    let (_, sw) = @pbt.runLoop (n - 1) (\st ->
+      let (i, acc) = st
+      let nextAcc = if @array.get sched i != @array.get sched (i + 1) then acc + 1 else acc
+      (true, (i + 1, nextAcc))
+    ) (0, 0)
+    sw
+
+fn swapIdx : Array Int -> Int -> Int -> Array Int
+fn swapIdx arr i j =
+  let a = @array.get arr i
+  let b = @array.get arr j
+  @array.set (@array.set arr i b) j a
+
+fn shrinkSchedule : Array Int -> (Unit -> st) -> Array (SimTask st) -> (st -> Bool) -> Int -> (Array Int, st, Int, Array InterleavingStep)
+fn shrinkSchedule origSched initFn tasks invFn maxShrinks =
+  let (_, initFinalSt, initTime, initTrace) = runSchedule origSched (initFn ()) tasks invFn
+  -- Phase 1: find shortest failing prefix.
+  let n0 = @array.len origSched
+  let (_, bestPrefix, bestSt, bestTime, bestTrace) = @pbt.runLoop n0 (\st ->
+    let (k, curBest, curSt, curTime, curTrace) = st
+    let pref = @array.slice origSched 0 (k + 1)
+    let (ok, fSt, fTime, fTrace) = runSchedule pref (initFn ()) tasks invFn
+    if not ok then
+      (false, (k + 1, pref, fSt, fTime, fTrace))
+    else
+      (true, (k + 1, curBest, curSt, curTime, curTrace))
+  ) (0, origSched, initFinalSt, initTime, initTrace)
+  -- Phase 2: greedily swap adjacent elements when doing so reduces context switches and keeps failure.
+  let (finalSched, finalSt, finalTime, finalTrace) = @pbt.runLoop maxShrinks (\st ->
+    let (curSched, curSt, curTime, curTrace) = st
+    let curSw = countSwitches curSched
+    let len = @array.len curSched
+    if curSw == 0 || len <= 2 then
+      (false, (curSched, curSt, curTime, curTrace))
+    else
+      let (_, improvedOpt) = @pbt.runLoop (len - 1) (\ps ->
+        let (i, acc) = ps
+        if @array.get curSched i == @array.get curSched (i + 1) then
+          (true, (i + 1, acc))
+        else
+          let swapped = swapIdx curSched i (i + 1)
+          if countSwitches swapped < curSw then
+            let (ok, sSt, sTime, sTrace) = runSchedule swapped (initFn ()) tasks invFn
+            if not ok then
+              (false, (i + 1, @option.Some (swapped, sSt, sTime, sTrace)))
+            else
+              (true, (i + 1, acc))
+          else
+            (true, (i + 1, acc))
+      ) (0, @option.None)
+      match improvedOpt with
+        | @option.Some quad ->
+          let (ns, nst, nt, ntr) = quad
+          (true, (ns, nst, nt, ntr))
+        | @option.None -> (false, (curSched, curSt, curTime, curTrace))
+  ) (bestPrefix, bestSt, bestTime, bestTrace)
+  (finalSched, finalSt, finalTime, finalTrace)
+
+fn makePctPicker : Int -> Int -> Int -> Int -> Int -> (Int -> Array Int -> Int)
+fn makePctPicker seed schedIdx numTasks maxSteps pctDepth =
+  let prng0 = @pbt.iterSeed seed (schedIdx + 101)
+  let prios = @mutableArray.new ()
+  let _ = @pbt.runLoop numTasks (\st ->
+    let (i, p) = st
+    let (val, p1) = @pbt.nextRange 1 100000 p
+    let _ = @mutableArray.push prios val
+    (true, (i + 1, p1))
+  ) (0, prng0)
+  let prioArr = @mutableArray.toArray prios
+  let changePts = @mutableArray.new ()
+  let depthLimit = if pctDepth < 0 then 0 else pctDepth
+  let _ = @pbt.runLoop depthLimit (\st ->
+    let (i, p) = st
+    let maxPt = if maxSteps > 1 then maxSteps - 1 else 1
+    let (pt, p1) = @pbt.nextRange 0 maxPt p
+    let _ = @mutableArray.push changePts pt
+    (true, (i + 1, p1))
+  ) (0, @pbt.iterSeed seed (schedIdx + 7919))
+  let changeArr = @mutableArray.toArray changePts
+  let prioRef = @ref.new 0
+  let curPrios = @mutableArray.fromArray prioArr
+  \stepIdx ready ->
+    -- Pick highest-priority ready task.
+    let rn = @array.len ready
+    let (_, bestTask, _) = @pbt.runLoop rn (\st ->
+      let (i, bt, bp) = st
+      let tid = @array.get ready i
+      let pr = @mutableArray.get curPrios tid
+      if i == 0 || pr > bp then
+        (true, (i + 1, tid, pr))
+      else
+        (true, (i + 1, bt, bp))
+    ) (0, @array.get ready 0, -1000000)
+    let _ =
+      if arrayContainsInt changeArr stepIdx then (
+        let nextLow = @ref.get prioRef - 1
+        let _ = @ref.set prioRef nextLow
+        @mutableArray.set curPrios bestTask nextLow
+      ) else
+        ()
+    bestTask
+
+fn makeDfsPicker : Int -> Int -> (Int -> Array Int -> Int)
+fn makeDfsPicker pattern _numTasks =
+  \stepIdx ready ->
+    let rn = @array.len ready
+    if rn == 1 then
+      @array.get ready 0
+    else
+      let shift =
+        if stepIdx == 0 then pattern % rn
+        else if stepIdx == 1 then (pattern / 2) % rn
+        else if stepIdx == 2 then (pattern / 4) % rn
+        else if stepIdx == 3 then (pattern / 8) % rn
+        else if stepIdx == 4 then (pattern / 16) % rn
+        else (pattern + stepIdx) % rn
+      @array.get ready shift
+
+pub fn exploreInterleavings : SimConfig -> (Unit -> st) -> Array (SimTask st) -> (st -> Bool) -> SimResult st
+pub fn exploreInterleavings cfg initFn tasks invFn =
+  let total = if cfg.maxSchedules <= 0 then 1 else cfg.maxSchedules
+  let dfsBudget = if total / 2 < 64 then total / 2 else 64
+  let maxSteps = if cfg.maxStepsPerRun <= 0 then 64 else cfg.maxStepsPerRun
+  let nt = @array.len tasks
+  let (_, failOpt) = @pbt.runLoop total (\st ->
+    let (sIdx, curFail) = st
+    let picker =
+      if sIdx < dfsBudget then
+        makeDfsPicker sIdx nt
+      else
+        makePctPicker cfg.seed sIdx nt maxSteps cfg.pctDepth
+    let (ok, _, _, recordedSched, _) = runWithPicker maxSteps (initFn ()) tasks invFn picker
+    if ok then
+      (true, (sIdx + 1, curFail))
+    else
+      let (shrunk, sFinal, sTime, sTrace) = shrinkSchedule recordedSched initFn tasks invFn cfg.maxShrinks
+      let tok = encodeScheduleToken cfg.seed shrunk
+      let failure = RaceFailure {
+        seed = cfg.seed,
+        scheduleIndex = sIdx,
+        finalState = sFinal,
+        finalTimeMs = sTime,
+        originalSchedule = recordedSched,
+        shrunkSchedule = shrunk,
+        trace = sTrace,
+        reason = "invariant violated under interleaving schedule #" ++ @int.toString sIdx,
+        replayToken = tok
+      }
+      (false, (sIdx + 1, @option.Some failure))
+  ) (0, @option.None)
+  match failOpt with
+    | @option.None -> SimPassed total
+    | @option.Some failure -> SimFailed failure
+
+pub fn replaySchedule : String -> (Unit -> st) -> Array (SimTask st) -> (st -> Bool) -> @result.Result (SimResult st) String
+pub fn replaySchedule token initFn tasks invFn =
+  match decodeScheduleToken token with
+    | @result.Err msg -> @result.Err msg
+    | @result.Ok pair ->
+      let (seedVal, sched) = pair
+      let (ok, finalSt, finalTime, trace) = runSchedule sched (initFn ()) tasks invFn
+      if ok then
+        @result.Ok (SimPassed 1)
+      else
+        @result.Ok (SimFailed (RaceFailure {
+          seed = seedVal,
+          scheduleIndex = 0,
+          finalState = finalSt,
+          finalTimeMs = finalTime,
+          originalSchedule = sched,
+          shrunkSchedule = sched,
+          trace = trace,
+          reason = "replayed interleaving violated invariant",
+          replayToken = token
+        }))

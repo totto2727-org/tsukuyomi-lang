@@ -737,4 +737,258 @@ mod tests {
         let _ = std::fs::remove_file(path);
         Ok(())
     }
+
+    #[test]
+    fn plugin_sandbox_rejects_excessive_memory_and_table_growth() -> Result<(), BridgeError> {
+        let engine = build_engine()?;
+        let cache = Mutex::new(ModuleCache::new());
+
+        for (label, pages) in [("128mib", 2048u32), ("4gib", 65536u32)] {
+            let wat = format!(
+                r#"
+                (module
+                  (memory (export "memory") 1)
+                  (global $live (mut i64) (i64.const 0))
+                  (data (i32.const 64) "rejected")
+                  (data (i32.const 80) "allowed!")
+                  (func (export "tky_plugin_alloc") (param i32 i32) (result i32)
+                    (global.set $live (i64.add (global.get $live) (i64.const 1)))
+                    (i32.const 256))
+                  (func (export "tky_plugin_free") (param i32)
+                    (if (i32.eq (local.get 0) (i32.const 256))
+                      (then (global.set $live (i64.sub (global.get $live) (i64.const 1))))))
+                  (func (export "tky_live_allocations") (result i64)
+                    (global.get $live))
+                  (func (export "tky_plugin_check") (param i32 i32) (result i64)
+                    (local $grown i32)
+                    (local.set $grown (memory.grow (i32.const {pages})))
+                    (if (result i64) (i32.eq (local.get $grown) (i32.const -1))
+                      (then (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 8)))
+                      (else (i64.or (i64.shl (i64.const 80) (i64.const 32)) (i64.const 8)))))
+                )
+                "#
+            );
+            let resp = plugin_sandbox::eval_check_plugin_bytes(
+                &engine,
+                &cache,
+                wat.as_bytes(),
+                "{}",
+                1_000_000,
+            )?;
+            assert!(resp.ok, "{label}: expected ok response");
+            assert_eq!(
+                resp.diagnostics_json, "rejected",
+                "{label}: memory.grow({pages}) must return -1"
+            );
+            assert_eq!(resp.live_allocations, 0, "{label}: expected zero leaks");
+        }
+
+        let table_wat = r#"
+          (module
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (global $live (mut i64) (i64.const 0))
+            (data (i32.const 64) "rejected")
+            (data (i32.const 80) "allowed!")
+            (func (export "tky_plugin_alloc") (param i32 i32) (result i32)
+              (global.set $live (i64.add (global.get $live) (i64.const 1)))
+              (i32.const 256))
+            (func (export "tky_plugin_free") (param i32)
+              (if (i32.eq (local.get 0) (i32.const 256))
+                (then (global.set $live (i64.sub (global.get $live) (i64.const 1))))))
+            (func (export "tky_live_allocations") (result i64)
+              (global.get $live))
+            (func (export "tky_plugin_check") (param i32 i32) (result i64)
+              (local $grown i32)
+              (local.set $grown (table.grow (ref.null func) (i32.const 70000)))
+              (if (result i64) (i32.eq (local.get $grown) (i32.const -1))
+                (then (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 8)))
+                (else (i64.or (i64.shl (i64.const 80) (i64.const 32)) (i64.const 8)))))
+          )
+        "#;
+        let table_resp = plugin_sandbox::eval_check_plugin_bytes(
+            &engine,
+            &cache,
+            table_wat.as_bytes(),
+            "{}",
+            1_000_000,
+        )?;
+        assert!(table_resp.ok);
+        assert_eq!(
+            table_resp.diagnostics_json, "rejected",
+            "table.grow(70000) must return -1"
+        );
+        assert_eq!(table_resp.live_allocations, 0);
+
+        let initial_oom_wat = r#"
+          (module
+            (memory (export "memory") 1025)
+            (func (export "tky_plugin_alloc") (param i32 i32) (result i32) (i32.const 256))
+            (func (export "tky_plugin_check") (param i32 i32) (result i64) (i64.const 0))
+          )
+        "#;
+        let initial_err = plugin_sandbox::eval_check_plugin_bytes(
+            &engine,
+            &cache,
+            initial_oom_wat.as_bytes(),
+            "{}",
+            1_000_000,
+        )
+        .expect_err("initial memory > 64 MiB should fail instantiation");
+        assert_eq!(initial_err.kind, ErrorKind::CompileError);
+        Ok(())
+    }
+
+    #[test]
+    fn core_runner_rejects_excessive_memory_and_table_growth() -> Result<(), BridgeError> {
+        let engine = build_engine()?;
+        let runtime = build_tokio_runtime()?;
+
+        for (label, pages) in [("128mib", 2048u32), ("4gib", 65536u32)] {
+            let wat = format!(
+                r#"
+                (module
+                  (memory (export "memory") 1)
+                  (func (export "tky_live_allocations") (result i64) (i64.const 0))
+                  (func (export "tky_main") (result i32)
+                    (memory.grow (i32.const {pages})))
+                )
+                "#
+            );
+            let module = Module::new(&engine, wat.as_bytes())
+                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+            let resp = runtime.block_on(core_runner::run_core_module_async(
+                &engine,
+                &module,
+                "tky_main",
+                Vec::new(),
+                10_000,
+                true,
+            ))?;
+            assert!(resp.ok, "{label}: expected ok response");
+            assert_eq!(
+                resp.result_json, "-1",
+                "{label}: memory.grow({pages}) must return -1"
+            );
+            assert_eq!(resp.live_allocations, 0, "{label}: expected zero leaks");
+        }
+
+        let table_wat = r#"
+          (module
+            (memory (export "memory") 1)
+            (table 1 funcref)
+            (func (export "tky_live_allocations") (result i64) (i64.const 0))
+            (func (export "tky_main") (result i32)
+              (table.grow (ref.null func) (i32.const 70000)))
+          )
+        "#;
+        let table_module = Module::new(&engine, table_wat.as_bytes())
+            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+        let table_resp = runtime.block_on(core_runner::run_core_module_async(
+            &engine,
+            &table_module,
+            "tky_main",
+            Vec::new(),
+            10_000,
+            true,
+        ))?;
+        assert!(table_resp.ok);
+        assert_eq!(
+            table_resp.result_json, "-1",
+            "table.grow(70000) must return -1"
+        );
+        assert_eq!(table_resp.live_allocations, 0);
+
+        let initial_oom_wat = r#"
+          (module
+            (memory (export "memory") 2049)
+            (func (export "tky_main") (result i32) (i32.const 0))
+          )
+        "#;
+        let initial_module = Module::new(&engine, initial_oom_wat.as_bytes())
+            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+        let initial_err = runtime
+            .block_on(core_runner::run_core_module_async(
+                &engine,
+                &initial_module,
+                "tky_main",
+                Vec::new(),
+                10_000,
+                true,
+            ))
+            .expect_err("initial memory > 128 MiB should fail instantiation");
+        assert_eq!(initial_err.kind, ErrorKind::CompileError);
+        Ok(())
+    }
+
+    #[test]
+    fn infinite_loop_traps_on_fuel_exhaustion() -> Result<(), BridgeError> {
+        let engine = build_engine()?;
+        let cache = Mutex::new(ModuleCache::new());
+        let loop_wat = r#"
+          (module
+            (memory (export "memory") 1)
+            (global $live (mut i64) (i64.const 0))
+            (func (export "tky_plugin_alloc") (param i32 i32) (result i32) (i32.const 256))
+            (func (export "tky_live_allocations") (result i64) (global.get $live))
+            (func (export "tky_plugin_check") (param i32 i32) (result i64)
+              (loop (br 0))
+              (i64.const 0))
+          )
+        "#;
+        let err = plugin_sandbox::eval_check_plugin_bytes(
+            &engine,
+            &cache,
+            loop_wat.as_bytes(),
+            "{}",
+            50_000,
+        )
+        .expect_err("infinite loop must trap on fuel exhaustion");
+        assert_eq!(err.kind, ErrorKind::RuntimeTrap);
+        assert!(
+            err.message.to_lowercase().contains("fuel"),
+            "expected fuel exhaustion trap message, got: {}",
+            err.message
+        );
+
+        let runtime = build_tokio_runtime()?;
+        let module = Module::new(&engine, loop_wat.as_bytes())
+            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+        let live = runtime.block_on(async {
+            let mut store = Store::new(&engine, ());
+            store
+                .set_fuel(50_000)
+                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
+            store
+                .fuel_async_yield_interval(Some(10_000))
+                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
+            let instance = Linker::new(&engine)
+                .instantiate_async(&mut store, &module)
+                .await
+                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+            let check_fn = instance
+                .get_typed_func::<(i32, i32), i64>(&mut store, "tky_plugin_check")
+                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+            let trap_err = check_fn
+                .call_async(&mut store, (0, 0))
+                .await
+                .expect_err("infinite loop must exhaust fuel");
+            assert!(
+                format!("{trap_err:#}").to_lowercase().contains("fuel"),
+                "expected fuel trap, got: {trap_err:#}"
+            );
+            store
+                .set_fuel(1_000)
+                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
+            let live_fn = instance
+                .get_typed_func::<(), i64>(&mut store, "tky_live_allocations")
+                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+            live_fn
+                .call_async(&mut store, ())
+                .await
+                .map_err(|e| BridgeError::runtime_trap(e.to_string()))
+        })?;
+        assert_eq!(live, 0);
+        Ok(())
+    }
 }

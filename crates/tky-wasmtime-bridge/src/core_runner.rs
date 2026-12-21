@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
-use wasmtime::{Caller, Engine, Linker, Module, Store};
+use wasmtime::{Caller, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::engine::{
     BridgeError, DEFAULT_CORE_FUEL_LIMIT, DEFAULT_FUEL_YIELD_INTERVAL, build_tokio_runtime,
@@ -50,8 +50,14 @@ struct SemaphoreState {
     available: i64,
 }
 
+/// Maximum linear memory a core Wasm module may allocate (128 MiB).
+const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum table elements a core Wasm module may allocate.
+const DEFAULT_CORE_MAX_TABLE_ELEMENTS: usize = 65_536;
+
 pub struct CoreHostState {
     rt: Option<TkyExports>,
+    limits: StoreLimits,
     start_instant: Instant,
     args: Vec<String>,
     capture_stdio: bool,
@@ -68,8 +74,16 @@ pub struct CoreHostState {
 
 impl CoreHostState {
     pub fn new(args: Vec<String>, capture_stdio: bool) -> Self {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(DEFAULT_CORE_MAX_MEMORY_BYTES)
+            .table_elements(DEFAULT_CORE_MAX_TABLE_ELEMENTS)
+            .instances(8)
+            .memories(4)
+            .tables(8)
+            .build();
         Self {
             rt: None,
+            limits,
             start_instant: Instant::now(),
             args,
             capture_stdio,
@@ -2393,6 +2407,7 @@ pub async fn run_core_module_async(
         fuel_yield_interval
     };
     let mut store = Store::new(engine, CoreHostState::new(args, capture_stdio));
+    store.limiter(|state| &mut state.limits);
     store
         .set_fuel(DEFAULT_CORE_FUEL_LIMIT)
         .map_err(|e| BridgeError::runtime_trap(format!("set_fuel failed: {e}")))?;

@@ -345,15 +345,15 @@ async fn run_plugin_instance(
         let fiber_ctx = ctx_new
             .call_async(&mut store, ())
             .await
-            .map_err(|e| BridgeError::runtime_trap(format!("fiber_ctx_new trapped: {e}")))?;
+            .map_err(|e| BridgeError::runtime_trap(format!("fiber_ctx_new trapped: {e:#}")))?;
         let env = env_new
             .call_async(&mut store, ())
             .await
-            .map_err(|e| BridgeError::runtime_trap(format!("env_new trapped: {e}")))?;
+            .map_err(|e| BridgeError::runtime_trap(format!("env_new trapped: {e:#}")))?;
         let out_ptr = alloc_raw
             .call_async(&mut store, (16, 8))
             .await
-            .map_err(|e| BridgeError::runtime_trap(format!("alloc_raw trapped: {e}")))?;
+            .map_err(|e| BridgeError::runtime_trap(format!("alloc_raw trapped: {e:#}")))?;
         let input_ptr = {
             let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut store);
             write_val(
@@ -402,7 +402,7 @@ async fn run_plugin_instance(
         let _ = ctx_free.call_async(&mut store, fiber_ctx).await;
 
         let status = call_res.map_err(|e| {
-            BridgeError::runtime_trap(format!("plugin `{entry_name}` trapped: {e}"))
+            BridgeError::runtime_trap(format!("plugin `{entry_name}` trapped: {e:#}"))
         })?;
         let (_, json_val) = out_read?;
         if status != TKY_DONE_OK {
@@ -439,7 +439,7 @@ async fn run_plugin_instance(
         let in_ptr = alloc_fn
             .call_async(&mut store, (alloc_len, 8))
             .await
-            .map_err(|e| BridgeError::runtime_trap(format!("plugin alloc trapped: {e}")))?;
+            .map_err(|e| BridgeError::runtime_trap(format!("plugin alloc trapped: {e:#}")))?;
         {
             let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut store);
             write_wasm_bytes(&mut ctx, rt.memory, in_ptr as u32, bytes)?;
@@ -448,7 +448,7 @@ async fn run_plugin_instance(
             .call_async(&mut store, (in_ptr, in_len))
             .await
             .map_err(|e| {
-                BridgeError::runtime_trap(format!("plugin `{entry_name}` trapped: {e}"))
+                BridgeError::runtime_trap(format!("plugin `{entry_name}` trapped: {e:#}"))
             })?;
         let out_ptr = ((packed as u64) >> 32) as u32;
         let out_len = (packed as u64 & 0xffff_ffff) as u32;

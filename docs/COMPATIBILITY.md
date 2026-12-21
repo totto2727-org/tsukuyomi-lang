@@ -6,7 +6,7 @@ Canonical two-tier compatibility index covering **100%** of tracked packages and
 
 ## Overlap Unification Rule
 
-Overlapping capabilities across `moonbitlang/*`, `moonbitstack/*`, and `Effect-TS/effect` map to a **single Effect-native `std/<pkg>`** using typed errors (`! [DomainError]`), Evidence Passing capabilities (`with { ... }`), composable `Layer.provideMerge` pipelines, strict LIFO `Scope` finalizers, and pull-based `Stream` backpressure.
+Overlapping capabilities across `moonbitlang/*`, `moonbitstack/*`, and `Effect-TS/effect` map to a **single Effect-native `std/<pkg>`** using typed errors (`! [DomainError]`), capability rows (`with { ... }`), composable `Layer.provideMerge` pipelines, strict LIFO `Scope` finalizers, and pull-based `Stream` backpressure.
 
 Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/cache`, `Config` -> `std/config`, `Schema` -> `std/schema`, `CLI` -> `std/cli`, `HTTP` -> `std/http`, `SQL` -> `std/sql`, `JSON-RPC` -> `std/jsonrpc`, `LSP` -> `std/lsp`, `VS Code` -> `std/vscode`, `RPC` -> `std/rpc`, `Logging` -> `std/log`, `Tracing` -> `std/otel`, `Metrics` -> `std/metrics`, `DateTime`/`Cron` -> `std/datetime`, `Random` -> `std/random`, `Pool` -> `std/pool`, `Cloudflare` -> `std/cloudflare`.
 

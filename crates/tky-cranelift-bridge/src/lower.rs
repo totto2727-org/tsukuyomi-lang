@@ -2585,6 +2585,18 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.ins().call(fref, &[a0]);
                 self.store_unit(dst);
             }
+            BuiltinOp::RtTodoPanic => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_todo_panic", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::RtContractPanic => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_contract_panic", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
             BuiltinOp::IoReadLine => {
                 let tmp = self.tmp_out_ptr();
                 let fref = self.get_extern_fref("tky_cl_io_read_line", &[p], Some(types::I32));

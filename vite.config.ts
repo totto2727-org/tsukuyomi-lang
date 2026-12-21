@@ -44,26 +44,29 @@ const lintIgnorePatterns = [
   'examples/wasm_cm_demo/*.mjs',
 ]
 
-const buildTkyCommand = (subcommand: string): string => {
-  const script = [
-    'if [ -z "$TKY_RT_INCLUDE_DIR" ]; then TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"; fi',
-    'if [ -z "$TKY_RT_LIB_PATH" ]; then TKY_RT_LIB_PATH="$PWD/target/release/libtky_rt.a"; fi',
-    'if [ -z "$TKY_STD_DIR" ]; then TKY_STD_DIR="$PWD/std"; fi',
-    'if [ -z "$TKY_CRANELIFT_EMIT_BIN" ]; then TKY_CRANELIFT_EMIT_BIN="$PWD/target/release/tky-cranelift-emit"; fi',
-    'export TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR TKY_CRANELIFT_EMIT_BIN',
-    `exec ./_build/bin/tky ${subcommand} .`,
-  ].join(' && ')
-  return `sh -e -c '${script}'`
-}
-
-const compatCheckScript = [
+const tkyEnvPrefix = [
   'if [ -z "$TKY_RT_INCLUDE_DIR" ]; then TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"; fi',
   'if [ -z "$TKY_RT_LIB_PATH" ]; then TKY_RT_LIB_PATH="$PWD/target/release/libtky_rt.a"; fi',
   'if [ -z "$TKY_STD_DIR" ]; then TKY_STD_DIR="$PWD/std"; fi',
   'if [ -z "$TKY_CRANELIFT_EMIT_BIN" ]; then TKY_CRANELIFT_EMIT_BIN="$PWD/target/release/tky-cranelift-emit"; fi',
   'export TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR TKY_CRANELIFT_EMIT_BIN',
-  'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx; fi',
-  'PATH="$PWD/_build/bin:$PATH" exec ./scripts/gen_compatibility_docs.tkyx --check',
+]
+
+const buildTkyCommand = (subcommand: string): string => {
+  const script = [...tkyEnvPrefix, `exec ./_build/bin/tky ${subcommand} .`].join(' && ')
+  return `sh -e -c '${script}'`
+}
+
+const buildTkyxCommand = (scriptInvocation: string): string => {
+  const ensureTkyx =
+    'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx; fi'
+  const script = [...tkyEnvPrefix, ensureTkyx, `PATH="$PWD/_build/bin:$PATH" exec ${scriptInvocation}`].join(' && ')
+  return `sh -e -c '${script}'`
+}
+
+const docsApiScript = [
+  ...tkyEnvPrefix,
+  'exec ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
 ].join(' && ')
 
 const aelCheckScript = [
@@ -96,7 +99,14 @@ export default defineConfig({
     tasks: {
       check: {
         command: '',
-        dependsOn: ['check:js', 'check:rust', 'check:tky', 'check:ael', 'check:compat'],
+        dependsOn: ['check:js', 'check:rust', 'check:tky', 'check:prove', 'check:ael', 'check:compat'],
+      },
+      'check:ael': {
+        cache: {
+          env: ['AEL_BIN'],
+          input: ['.ael/**', 'cmd/**', 'compiler/**', 'crates/**', 'specs/**', 'std/**', '!crates/*/target/**'],
+        },
+        command: `sh -e -c '${aelCheckScript}'`,
       },
       'check:compat': {
         cache: {
@@ -111,20 +121,28 @@ export default defineConfig({
             'specs/**',
           ],
         },
-        command: `sh -e -c '${compatCheckScript}'`,
-      },
-      'check:ael': {
-        cache: {
-          env: ['AEL_BIN'],
-          input: ['.ael/**', 'cmd/**', 'compiler/**', 'crates/**', 'specs/**', 'std/**', '!crates/*/target/**'],
-        },
-        command: `sh -e -c '${aelCheckScript}'`,
+        command: buildTkyxCommand('./scripts/gen_compatibility_docs.tkyx --check'),
       },
       'check:js': {
         cache: {
           input: [{ auto: true }, '!_build/**', '!target/**', '!crates/*/target/**', '!.vite/**'],
         },
         command: 'vp check',
+      },
+      'check:prove': {
+        cache: {
+          env: ['TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          input: [
+            'tky.mod',
+            'cmd/**',
+            'compiler/**',
+            'std/**',
+            'specs/**',
+            'examples/advanced_demo/**',
+            '_build/bin/tky',
+          ],
+        },
+        command: `sh -e -c '${[...tkyEnvPrefix, './_build/bin/tky prove --no-sync .', './_build/bin/tky prove --no-sync std/ui', 'exec ./_build/bin/tky prove --no-sync examples/advanced_demo'].join(' && ')}'`,
       },
       'check:rust': {
         cache: {
@@ -145,12 +163,24 @@ export default defineConfig({
         command: '',
         dependsOn: ['check', 'test'],
       },
+      'docs:api': {
+        cache: false,
+        command: `sh -e -c '${docsApiScript}'`,
+      },
       fix: {
         command: 'vp check --fix',
       },
       test: {
         command: '',
         dependsOn: ['test:rust', 'test:tky'],
+      },
+      'test:e2e:qa': {
+        cache: false,
+        command: buildTkyxCommand('./scripts/e2e_host_qa.tkyx'),
+      },
+      'test:e2e:vm': {
+        cache: false,
+        command: buildTkyxCommand('./scripts/e2e_vm_qa.tkyx'),
       },
       'test:rust': {
         cache: {
@@ -162,7 +192,7 @@ export default defineConfig({
       },
       'test:tky': {
         cache: false,
-        command: buildTkyCommand('test'),
+        command: buildTkyCommand('test --no-sync'),
         dependsOn: ['check:tky'],
       },
     },
