@@ -1,0 +1,239 @@
+-- Whitebox unit & integration tests for tgrep (MockFsMetadataLayer & MockTerminalLayer DI).
+
+layer TgrepMockTermConfig : @term.MockTerminalConfig = {
+  options = \() -> @term.MockTerminalOptions {
+    stdoutTty = false,
+    stderrTty = false,
+    noColor = "",
+    term = "xterm-256color",
+    clicolorForce = ""
+  }
+}
+
+layer TgrepMockFsSeed : @fs_walk.MockFsSeed = {
+  buildStore = \() ->
+    let s = @fs_walk.newMockFsStore ()
+    let _ = @fs_walk.mockAddDir s "proj"
+    let _ = @fs_walk.mockAddFile s "proj/.gitignore" "ignored.tky\nbuild/\n"
+    let _ = @fs_walk.mockAddFile s "proj/a.tky" "alpha\nNeedle One\nneedle_two\nneedle\nomega\n"
+    let _ = @fs_walk.mockAddFile s "proj/b.tky" "first\nfoo123bar\nNEEDLE\nlast\n"
+    let _ = @fs_walk.mockAddFile s "proj/ignored.tky" "needle ignored\n"
+    let _ = @fs_walk.mockAddFile s "proj/.hidden.tky" "needle hidden\n"
+    let _ = @fs_walk.mockAddFile s "proj/notes.txt" "needle text\n"
+    let _ = @fs_walk.mockAddDir s "proj/build"
+    let _ = @fs_walk.mockAddFile s "proj/build/out.tky" "needle build\n"
+    let _ = @fs_walk.mockSetStdin s "stdin needle line\nother\n"
+    s
+}
+
+fn runWithMocks : Array String -> (Int, String, String) with { Proc }
+fn runWithMocks argv =
+  match parseArgsForTest argv false false with
+    | ParseExitZero text -> (0, text, "")
+    | ParseErr msg -> (2, "", msg)
+    | ParseOk opts ->
+      let envLayer =
+        TgrepMockFsSeed
+          |> Layer.provideMerge @fs_walk.MockFsStoreLayer
+          |> Layer.provideMerge @fs_walk.MockFsMetadataLayer
+          |> Layer.provideMerge TgrepMockTermConfig
+          |> Layer.provideMerge @term.MockTerminalStoreLayer
+          |> Layer.provideMerge @term.MockTerminalLayer
+      (
+        let rc = runSearch opts
+        (rc, @term.readMockStdout (), @term.readMockStderr ())
+      )
+        |> Effect.provide envLayer
+
+test "analyzeRegexPattern promotes pure literals and extracts guaranteed hints" =
+  let (p1, h1) = analyzeRegexPattern "pub fn ctz16"
+  let _ = @test.assertEq p1 true
+  let _ = @test.assertEq h1 "pub fn ctz16"
+  let (p2, h2) = analyzeRegexPattern "pub fn [a-z]+Byte"
+  let _ = @test.assertEq p2 false
+  let _ = @test.assertEq h2 "pub fn "
+  let (p3, h3) = analyzeRegexPattern "foo|bar"
+  let _ = @test.assertEq p3 false
+  let _ = @test.assertEq h3 ""
+  let (p4, h4) = analyzeRegexPattern "ab*c"
+  let _ = @test.assertEq p4 false
+  @test.assertEq h4 "a"
+
+test "tgrep mock fs tests flags, clustering, gitignore, globs, context, and exit codes" =
+  -- Basic sorted literal with -n and -w
+  let (rc1, out1, err1) = runWithMocks (@array.fromList ["-nw", "--sort-files", "needle", "proj"])
+  let _ = @test.assertEq rc1 0
+  let _ = @test.assertEq err1 ""
+  let _ = @test.assertEq out1 "proj/a.tky:4:needle\nproj/notes.txt:1:needle text\n"
+
+  -- Case-insensitive regex with -l
+  let (rc2, out2, _) = runWithMocks (@array.fromList ["-il", "--sort-files", "needle", "proj"])
+  let _ = @test.assertEq rc2 0
+  let _ = @test.assertEq out2 "proj/a.tky\nproj/b.tky\nproj/notes.txt\n"
+
+  -- Negated glob + -c
+  let (rc3, out3, _) = runWithMocks (@array.fromList ["-ci", "-g", "*.tky", "-g", "!b.tky", "--sort-files", "needle", "proj"])
+  let _ = @test.assertEq rc3 0
+  let _ = @test.assertEq out3 "proj/a.tky:3\n"
+
+  -- Context -C 1 with separator
+  let (rc4, out4, _) = runWithMocks (@array.fromList ["-C", "1", "-w", "needle", "proj/a.tky"])
+  let _ = @test.assertEq rc4 0
+  let _ = @test.assertEq out4 "needle_two\nneedle\nomega\n"
+
+  -- Hidden & no-ignore
+  let (rc5, out5, _) = runWithMocks (@array.fromList ["--hidden", "--no-ignore", "-l", "--sort-files", "needle", "proj"])
+  let _ = @test.assertEq rc5 0
+  let _ = @test.assertTrue (@str.contains out5 "proj/.hidden.tky")
+  let _ = @test.assertTrue (@str.contains out5 "proj/ignored.tky")
+  let _ = @test.assertTrue (@str.contains out5 "proj/build/out.tky")
+
+  -- No match exits 1; invalid regex exits 2
+  let (rc6, out6, _) = runWithMocks (@array.fromList ["DOES_NOT_EXIST", "proj"])
+  let _ = @test.assertEq rc6 1
+  let _ = @test.assertEq out6 ""
+  let (rc7, _, err7) = runWithMocks (@array.fromList ["[unclosed", "proj"])
+  let _ = @test.assertEq rc7 2
+  @test.assertTrue (@str.len err7 > 0)
+
+fn pushIntArrToBuf : Array Int -> Int -> Int -> MutableBuffer -> Unit
+fn pushIntArrToBuf arr i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte out (@array.get arr i)
+    pushIntArrToBuf arr (i + 1) n out
+
+test "tgrep decompressPure handles gzip, raw zstd, and uncompressed fallback" =
+  let payload = "hello compressed world\nline2 needle\n"
+  let gzArr = @compress.gzipCompressString payload
+  let gzBuf = @mutableBuffer.withCapacity (@array.len gzArr)
+  let _ = pushIntArrToBuf gzArr 0 (@array.len gzArr) gzBuf
+  let gzOut = decompressPure gzBuf
+  let _ = @test.assertEq (@mutableBuffer.toString gzOut) payload
+
+  let zsArr = @compress.zstdCompressString payload
+  let zsBuf = @mutableBuffer.withCapacity (@array.len zsArr)
+  let _ = pushIntArrToBuf zsArr 0 (@array.len zsArr) zsBuf
+  let zsOut = decompressPure zsBuf
+  let _ = @test.assertEq (@mutableBuffer.toString zsOut) payload
+
+  let plainBuf = @mutableBuffer.fromString "plain text"
+  let plainOut = decompressPure plainBuf
+  @test.assertEq (@mutableBuffer.toString plainOut) "plain text"
+
+test "tgrep binary detection skips NUL buffers unless -a is set" =
+  let binBuf = @mutableBuffer.fromString "needle X data"
+  let _ = @mutableBuffer.setByte binBuf 7 0
+  let matcher =
+    match compileMatcher (@array.fromList ["needle"]) false false false false false with
+      | @result.Ok m -> m
+      | @result.Err _ ->
+        CompiledMatcher {
+          patterns = @array.empty (), invertMatch = false, fixedStrings = true,
+          ignoreCase = false, wordRegexp = false, lineRegexp = false,
+          sharedHint = "", canPrefilterBuffer = false
+        }
+  let skipOpts =
+    match parseArgsForTest (@array.fromList ["needle", "-"]) false false with
+      | ParseOk o -> o
+      | _ ->
+        TgrepOptions {
+          patterns = @array.fromList ["needle"], paths = @array.fromList ["-"],
+          fixedStrings = false, ignoreCase = false, invertMatch = false,
+          wordRegexp = false, lineRegexp = false, lineNumber = false,
+          showFilename = false, showFilenameExplicit = @option.None,
+          countOnly = false, filesWithMatches = false, filesWithoutMatch = false,
+          onlyMatching = false, maxCount = -1, beforeContext = 0, afterContext = 0,
+          searchZip = false, text = false, includeHidden = false, noIgnore = false,
+          globs = @array.empty (), maxDepth = -1, threads = 1, sortFiles = false,
+          quiet = false, colorChoice = @term.ColorNever
+        }
+  let textOpts = TgrepOptions {
+    patterns = skipOpts.patterns, paths = skipOpts.paths,
+    fixedStrings = skipOpts.fixedStrings, ignoreCase = skipOpts.ignoreCase,
+    invertMatch = skipOpts.invertMatch, wordRegexp = skipOpts.wordRegexp,
+    lineRegexp = skipOpts.lineRegexp, lineNumber = skipOpts.lineNumber,
+    showFilename = skipOpts.showFilename, showFilenameExplicit = skipOpts.showFilenameExplicit,
+    countOnly = skipOpts.countOnly, filesWithMatches = skipOpts.filesWithMatches,
+    filesWithoutMatch = skipOpts.filesWithoutMatch, onlyMatching = skipOpts.onlyMatching,
+    maxCount = skipOpts.maxCount, beforeContext = skipOpts.beforeContext,
+    afterContext = skipOpts.afterContext, searchZip = skipOpts.searchZip,
+    text = true, includeHidden = skipOpts.includeHidden, noIgnore = skipOpts.noIgnore,
+    globs = skipOpts.globs, maxDepth = skipOpts.maxDepth, threads = skipOpts.threads,
+    sortFiles = skipOpts.sortFiles, quiet = skipOpts.quiet, colorChoice = skipOpts.colorChoice
+  }
+  let rSkip = searchSingleBuffer binBuf "-" matcher skipOpts false false
+  let rText = searchSingleBuffer binBuf "-" matcher textOpts false false
+  let _ = @test.assertEq rSkip.matched false
+  @test.assertEq rText.matched true
+
+fn buildLargeText : MutableBuffer -> Int -> Int -> Unit
+fn buildLargeText buf lo hi =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    buildLargeTextLeaf buf lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = buildLargeText buf lo mid
+    buildLargeText buf mid hi
+
+fn buildLargeTextLeaf : MutableBuffer -> Int -> Int -> Unit
+fn buildLargeTextLeaf buf i hi =
+  if i >= hi then ()
+  else
+    let _ =
+      if i == 1950 then
+        @mutableBuffer.pushStr buf "pub fn target_needle_sym\n"
+      else if i == 2100 then
+        @mutableBuffer.pushStr buf "pub fn other_needle_sym\n"
+      else
+        @mutableBuffer.pushStr buf "plain filler line without match\n"
+    buildLargeTextLeaf buf (i + 1) hi
+
+layer TgrepLargeFsSeed : @fs_walk.MockFsSeed = {
+  buildStore = \() ->
+    let s = @fs_walk.newMockFsStore ()
+    let _ = @fs_walk.mockAddDir s "big"
+    let b = @mutableBuffer.new ()
+    let _ = buildLargeText b 0 2400
+    let bigText = @mutableBuffer.toString b
+    let _ = @fs_walk.mockAddFile s "big/f1.tky" bigText
+    let _ = @fs_walk.mockAddFile s "big/f2.tky" bigText
+    let _ = @fs_walk.mockAddFile s "big/f3.tky" bigText
+    let _ = @fs_walk.mockAddFile s "big/f4.tky" bigText
+    s
+}
+
+fn runWithLargeMocks : Array String -> (Int, String, String) with { Proc }
+fn runWithLargeMocks argv =
+  match parseArgsForTest argv false false with
+    | ParseExitZero text -> (0, text, "")
+    | ParseErr msg -> (2, "", msg)
+    | ParseOk opts ->
+      let envLayer =
+        TgrepLargeFsSeed
+          |> Layer.provideMerge @fs_walk.MockFsStoreLayer
+          |> Layer.provideMerge @fs_walk.MockFsMetadataLayer
+          |> Layer.provideMerge TgrepMockTermConfig
+          |> Layer.provideMerge @term.MockTerminalStoreLayer
+          |> Layer.provideMerge @term.MockTerminalLayer
+      (
+        let rc = runSearch opts
+        (rc, @term.readMockStdout (), @term.readMockStderr ())
+      )
+        |> Effect.provide envLayer
+
+test "tgrep -j 4 handles multi-pattern -e and -l on 2400-line files without stack overflow" =
+  let (rc1, out1, err1) = runWithLargeMocks (@array.fromList ["-j", "4", "-l", "--sort-files", "target_needle_sym", "big"])
+  let _ = @test.assertEq rc1 0
+  let _ = @test.assertEq err1 ""
+  let _ = @test.assertEq out1 "big/f1.tky\nbig/f2.tky\nbig/f3.tky\nbig/f4.tky\n"
+  let (rc2, out2, err2) = runWithLargeMocks (@array.fromList ["-j", "4", "--sort-files", "-n", "-e", "target_needle_sym", "-e", "other_needle_sym", "big"])
+  let _ = @test.assertEq rc2 0
+  let _ = @test.assertEq err2 ""
+  let _ = @test.assertTrue (@str.contains out2 "big/f1.tky:1951:pub fn target_needle_sym\n")
+  let _ = @test.assertTrue (@str.contains out2 "big/f4.tky:2101:pub fn other_needle_sym\n")
+  let (rc3, out3, err3) = runWithLargeMocks (@array.fromList ["-j", "4", "-C", "1", "--sort-files", "target_needle_sym", "big/f1.tky"])
+  let _ = @test.assertEq rc3 0
+  let _ = @test.assertEq err3 ""
+  @test.assertEq out3 "plain filler line without match\npub fn target_needle_sym\nplain filler line without match\n"

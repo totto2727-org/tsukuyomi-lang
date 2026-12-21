@@ -1,0 +1,1143 @@
+-- Multi-core directory walking, ancestor .gitignore loading, -g glob filtering,
+-- binary skip, context grouping, and rg-compatible output formatting for tgrep.
+
+record FileTarget {
+  displayPath : String,
+  isStdin : Bool
+}
+
+record FileSearchOutput {
+  matched : Bool,
+  hasContextOut : Bool,
+  output : String,
+  errMsg : String
+}
+
+record GlobFilter {
+  rulesOpt : @option.Option @glob.GitignoreRules,
+  hasPositive : Bool,
+  active : Bool
+}
+
+fn joinClean : String -> String -> String
+fn joinClean parent name =
+  if @str.len parent == 0 || parent == "." then
+    name
+  else if parent == "/" then
+    "/" ++ name
+  else if @str.endsWith parent "/" then
+    parent ++ name
+  else
+    parent ++ "/" ++ name
+
+fn parentOf : String -> String
+fn parentOf p =
+  let n = @str.len p
+  let trimmed = if n > 1 && @str.byteAt p (n - 1) == 47 then @str.slice p 0 (n - 1) else p
+  let slash = @bytes.lastIndexOfByteStr trimmed 47
+  if slash < 0 then
+    if trimmed == "." then "" else "."
+  else if slash == 0 then
+    "/"
+  else
+    @str.slice trimmed 0 slash
+
+fn hasPositiveGlobStr : Array String -> Int -> Int -> Bool
+fn hasPositiveGlobStr globs i n =
+  if i >= n then false
+  else
+    let g = @str.trim (@array.get globs i)
+    if @str.len g == 0 || @str.byteAt g 0 == 35 then
+      hasPositiveGlobStr globs (i + 1) n
+    else if @str.byteAt g 0 != 33 then
+      true
+    else
+      hasPositiveGlobStr globs (i + 1) n
+
+fn buildGlobFilter : Array String -> @result.Result GlobFilter String
+fn buildGlobFilter globs =
+  let n = @array.len globs
+  if n == 0 then
+    @result.Ok (GlobFilter {
+      rulesOpt = @option.None,
+      hasPositive = false,
+      active = false
+    })
+  else
+    let joined = @mutableBuffer.new ()
+    let _ = joinGlobLines globs 0 n joined
+    let content = @mutableBuffer.toString joined
+    let res =
+      (@result.Ok (@glob.parseGitignore content))
+        |> catch | @glob.GlobError { kind = _, message } -> @result.Err message
+    match res with
+      | @result.Err msg -> @result.Err ("invalid glob pattern: " ++ msg)
+      | @result.Ok gr ->
+        @result.Ok (GlobFilter {
+          rulesOpt = @option.Some gr,
+          hasPositive = hasPositiveGlobStr globs 0 n,
+          active = true
+        })
+
+fn joinGlobLines : Array String -> Int -> Int -> MutableBuffer -> Unit
+fn joinGlobLines globs i n buf =
+  if i >= n then ()
+  else
+    let raw = @array.get globs i
+    let _ =
+      if @str.len raw > 0 && @str.byteAt raw 0 == 33 then
+        -- rg -g '!pat' excludes; invert to positive gitignore rule ('pat')
+        @mutableBuffer.pushStr buf (@str.slice raw 1 (@str.len raw))
+      else if @str.startsWith raw "\\!" then
+        -- rg -g '\!pat' includes literal '!pat'; invert to negated gitignore rule ('!\!pat')
+        let _ = @mutableBuffer.pushByte buf 33
+        @mutableBuffer.pushStr buf raw
+      else if @str.len raw > 0 then
+        -- rg -g 'pat' includes; invert to negated gitignore rule ('!pat')
+        let _ = @mutableBuffer.pushByte buf 33
+        @mutableBuffer.pushStr buf raw
+      else ()
+    let _ = @mutableBuffer.pushByte buf 10
+    joinGlobLines globs (i + 1) n buf
+
+fn globAllowsPath : GlobFilter -> String -> Bool
+fn globAllowsPath gf path =
+  if not gf.active then
+    true
+  else
+    match gf.rulesOpt with
+      | @option.None -> true
+      | @option.Some rules ->
+        match @glob.evaluateGitignore rules path false with
+          | @glob.Ignored _ -> false
+          | @glob.Unignored _ -> true
+          | @glob.NoMatch -> not gf.hasPositive
+
+fn missingStat : Unit -> @fs_walk.FileStat
+fn missingStat () =
+  @fs_walk.FileStat {
+    exists = false, kind = @fs_walk.OtherKind, sizeBytes = 0, diskBytes = 0,
+    dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0
+  }
+
+fn tryLoadIgnoreFile :
+  @fs_walk.IgnoreStack -> String -> String -> String ->
+  @fs_walk.IgnoreStack with { @fs_walk.FsMetadata }
+fn tryLoadIgnoreFile stack dirFull dirRel fileName =
+  let full = joinClean dirFull fileName
+  let st = (@fs_walk.FsMetadata.lstat full) |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> missingStat ()
+  if not st.exists then
+    stack
+  else
+    match st.kind with
+      | @fs_walk.RegularFile ->
+        let buf =
+          (@fs_walk.FsMetadata.readBytes full)
+            |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> @mutableBuffer.new ()
+        let text = @mutableBuffer.toString buf
+        if @str.len text == 0 then
+          stack
+        else
+          (@fs_walk.pushIgnoreFile stack dirRel text)
+            |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> stack
+      | _ -> stack
+
+fn pushDirIgnoreFrames :
+  @fs_walk.IgnoreStack -> String -> String -> Bool ->
+  @fs_walk.IgnoreStack with { @fs_walk.FsMetadata }
+fn pushDirIgnoreFrames stack dirFull dirRel noIgnore =
+  if noIgnore then stack
+  else
+    let s1 = tryLoadIgnoreFile stack dirFull dirRel ".gitignore"
+    tryLoadIgnoreFile s1 dirFull dirRel ".ignore"
+
+fn collectAncestorDirs : String -> Int -> MutableArray String -> Unit with { @fs_walk.FsMetadata }
+fn collectAncestorDirs dir depth out =
+  if depth > 24 || @str.len dir == 0 then
+    ()
+  else
+    let _ = @mutableArray.push out dir
+    let gitSt = (@fs_walk.FsMetadata.lstat (joinClean dir ".git")) |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> missingStat ()
+    if gitSt.exists then
+      ()
+    else
+      let par = parentOf dir
+      if @str.len par == 0 || par == dir then ()
+      else collectAncestorDirs par (depth + 1) out
+
+fn buildRootIgnoreStack : String -> Bool -> @fs_walk.IgnoreStack with { @fs_walk.FsMetadata }
+fn buildRootIgnoreStack rootDir noIgnore =
+  if noIgnore then
+    @fs_walk.emptyIgnoreStack ()
+  else
+    let start = parentOf rootDir
+    if @str.len start == 0 || rootDir == "." then
+      @fs_walk.emptyIgnoreStack ()
+    else
+      let ancestors = @mutableArray.new ()
+      let _ = collectAncestorDirs start 0 ancestors
+      applyAncestorsLoop ancestors (@mutableArray.len ancestors - 1) (@fs_walk.emptyIgnoreStack ())
+
+fn applyAncestorsLoop :
+  MutableArray String -> Int -> @fs_walk.IgnoreStack ->
+  @fs_walk.IgnoreStack with { @fs_walk.FsMetadata }
+fn applyAncestorsLoop ancestors i stack =
+  if i < 0 then stack
+  else
+    let dir = @mutableArray.get ancestors i
+    let next = pushDirIgnoreFrames stack dir "" false
+    applyAncestorsLoop ancestors (i - 1) next
+
+fn isEntryDir : @fs_walk.EntryKind -> Bool
+fn isEntryDir k =
+  match k with
+    | @fs_walk.Directory -> true
+    | _ -> false
+
+fn collectFilesWalk :
+  String -> String -> Int -> @fs_walk.IgnoreStack -> TgrepOptions -> GlobFilter -> @fs_walk.InodeSet ->
+  MutableArray FileTarget -> MutableArray String -> Unit with { @fs_walk.FsMetadata }
+fn collectFilesWalk dirFull dirRel depth parentStack opts gf seenDirs outFiles outErrs =
+  let stack = pushDirIgnoreFrames parentStack dirFull dirRel opts.noIgnore
+  let rawRes =
+    (@result.Ok (@fs_walk.FsMetadata.readDirEntries dirFull))
+      |> catch | @fs_walk.FsWalkError { kind = _, path = _, message } -> @result.Err message
+  match rawRes with
+    | @result.Err msg ->
+      @mutableArray.push outErrs (dirFull ++ ": " ++ msg)
+    | @result.Ok rawEntries ->
+      walkRawChunked dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries 0 (@array.len rawEntries)
+
+fn walkRawChunked :
+  String -> String -> Int -> @fs_walk.IgnoreStack -> TgrepOptions -> GlobFilter -> @fs_walk.InodeSet ->
+  MutableArray FileTarget -> MutableArray String -> Array @fs_walk.RawDirEntry -> Int -> Int ->
+  Unit with { @fs_walk.FsMetadata }
+fn walkRawChunked dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries lo hi =
+  if lo >= hi then ()
+  else if hi - lo <= 64 then
+    walkRawLoop dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = walkRawChunked dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries lo mid
+    walkRawChunked dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries mid hi
+
+fn walkRawLoop :
+  String -> String -> Int -> @fs_walk.IgnoreStack -> TgrepOptions -> GlobFilter -> @fs_walk.InodeSet ->
+  MutableArray FileTarget -> MutableArray String -> Array @fs_walk.RawDirEntry -> Int -> Int ->
+  Unit with { @fs_walk.FsMetadata }
+fn walkRawLoop dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries i n =
+  if i >= n then ()
+  else
+    let raw = @array.get rawEntries i
+    let nm = raw.name
+    let isHidden = @str.len nm > 0 && @str.byteAt nm 0 == 46
+    let isGit = nm == ".git"
+    let skipHidden = (not opts.includeHidden && isHidden) || (not opts.noIgnore && isGit)
+    let _ =
+      if skipHidden then ()
+      else
+        let full = joinClean dirFull nm
+        let rel = if @str.len dirRel == 0 then nm else dirRel ++ "/" ++ nm
+        let kind =
+          match raw.kindOpt with
+            | @option.Some k -> k
+            | @option.None ->
+              let st = (@fs_walk.FsMetadata.lstat full) |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> missingStat ()
+              st.kind
+        let dirFlag = isEntryDir kind
+        let ignored = (not opts.noIgnore) && @fs_walk.isPathIgnored stack rel dirFlag
+        if ignored then ()
+        else
+          match kind with
+            | @fs_walk.Directory ->
+              let canDescend = opts.maxDepth < 0 || depth < opts.maxDepth
+              if canDescend then
+                let st = (@fs_walk.FsMetadata.lstat full) |> catch | @fs_walk.FsWalkError { kind = _, path = _, message = _ } -> missingStat ()
+                if not st.exists || @fs_walk.recordInode seenDirs st.dev st.ino then
+                  collectFilesWalk full rel (depth + 1) stack opts gf seenDirs outFiles outErrs
+                else ()
+              else ()
+            | @fs_walk.RegularFile ->
+              if globAllowsPath gf full then
+                @mutableArray.push outFiles (FileTarget { displayPath = full, isStdin = false })
+              else ()
+            | _ -> ()
+    walkRawLoop dirFull dirRel depth stack opts gf seenDirs outFiles outErrs rawEntries (i + 1) n
+
+fn cmpStrLexLeaf : String -> String -> Int -> Int -> Int
+fn cmpStrLexLeaf a b i hi =
+  if i >= hi then 0
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrLexLeaf a b (i + 1) hi
+
+fn cmpStrLexChunked : String -> String -> Int -> Int -> Int
+fn cmpStrLexChunked a b lo hi =
+  if lo >= hi then 0
+  else if hi - lo <= 64 then
+    cmpStrLexLeaf a b lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let c = cmpStrLexChunked a b lo mid
+    if c != 0 then c else cmpStrLexChunked a b mid hi
+
+fn cmpTargetPath : FileTarget -> FileTarget -> Int
+fn cmpTargetPath a b =
+  let na = @str.len a.displayPath
+  let nb = @str.len b.displayPath
+  let minLen = if na < nb then na else nb
+  let c = cmpStrLexChunked a.displayPath b.displayPath 0 minLen
+  if c != 0 then c
+  else if na < nb then -1
+  else if na > nb then 1
+  else 0
+
+fn copyTargetSliceLeaf : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Unit
+fn copyTargetSliceLeaf src dst i hi =
+  if i >= hi then ()
+  else
+    let _ = @mutableArray.set dst i (@mutableArray.get src i)
+    copyTargetSliceLeaf src dst (i + 1) hi
+
+fn copyTargetSliceChunked : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Unit
+fn copyTargetSliceChunked src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo <= 64 then
+    copyTargetSliceLeaf src dst lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = copyTargetSliceChunked src dst lo mid
+    copyTargetSliceChunked src dst mid hi
+
+fn pushTargetCloneLeaf : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Unit
+fn pushTargetCloneLeaf src dst i hi =
+  if i >= hi then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    pushTargetCloneLeaf src dst (i + 1) hi
+
+fn appendTargetsChunked : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Unit
+fn appendTargetsChunked src dst lo hi =
+  if lo >= hi then ()
+  else if hi - lo <= 64 then
+    pushTargetCloneLeaf src dst lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = appendTargetsChunked src dst lo mid
+    appendTargetsChunked src dst mid hi
+
+fn lowerBoundTarget : MutableArray FileTarget -> FileTarget -> Int -> Int -> Int
+fn lowerBoundTarget arr pivot lo hi =
+  if lo >= hi then lo
+  else
+    let mid = lo + (hi - lo) / 2
+    if cmpTargetPath (@mutableArray.get arr mid) pivot < 0 then
+      lowerBoundTarget arr pivot (mid + 1) hi
+    else
+      lowerBoundTarget arr pivot lo mid
+
+fn upperBoundTarget : MutableArray FileTarget -> FileTarget -> Int -> Int -> Int
+fn upperBoundTarget arr pivot lo hi =
+  if lo >= hi then lo
+  else
+    let mid = lo + (hi - lo) / 2
+    if cmpTargetPath (@mutableArray.get arr mid) pivot <= 0 then
+      upperBoundTarget arr pivot (mid + 1) hi
+    else
+      upperBoundTarget arr pivot lo mid
+
+fn mergeSmallLoop : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Int -> Int -> Int -> Unit
+fn mergeSmallLoop arr tmp l1 r1 l2 r2 outIdx =
+  if l1 >= r1 && l2 >= r2 then ()
+  else if l1 >= r1 then
+    let _ = @mutableArray.set tmp outIdx (@mutableArray.get arr l2)
+    mergeSmallLoop arr tmp l1 r1 (l2 + 1) r2 (outIdx + 1)
+  else if l2 >= r2 then
+    let _ = @mutableArray.set tmp outIdx (@mutableArray.get arr l1)
+    mergeSmallLoop arr tmp (l1 + 1) r1 l2 r2 (outIdx + 1)
+  else
+    let a = @mutableArray.get arr l1
+    let b = @mutableArray.get arr l2
+    if cmpTargetPath a b <= 0 then
+      let _ = @mutableArray.set tmp outIdx a
+      mergeSmallLoop arr tmp (l1 + 1) r1 l2 r2 (outIdx + 1)
+    else
+      let _ = @mutableArray.set tmp outIdx b
+      mergeSmallLoop arr tmp l1 r1 (l2 + 1) r2 (outIdx + 1)
+
+fn mergeDac : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Int -> Int -> Int -> Unit
+fn mergeDac arr tmp l1 r1 l2 r2 outLo =
+  let len1 = r1 - l1
+  let len2 = r2 - l2
+  if len1 + len2 <= 32 then
+    mergeSmallLoop arr tmp l1 r1 l2 r2 outLo
+  else if len1 >= len2 then
+    let m1 = l1 + len1 / 2
+    let pivot = @mutableArray.get arr m1
+    let m2 = lowerBoundTarget arr pivot l2 r2
+    let mOut = outLo + (m1 - l1) + (m2 - l2)
+    let _ = @mutableArray.set tmp mOut pivot
+    let _ = mergeDac arr tmp l1 m1 l2 m2 outLo
+    mergeDac arr tmp (m1 + 1) r1 m2 r2 (mOut + 1)
+  else
+    let m2 = l2 + len2 / 2
+    let pivot = @mutableArray.get arr m2
+    let m1 = upperBoundTarget arr pivot l1 r1
+    let mOut = outLo + (m1 - l1) + (m2 - l2)
+    let _ = @mutableArray.set tmp mOut pivot
+    let _ = mergeDac arr tmp l1 m1 l2 m2 outLo
+    mergeDac arr tmp m1 r1 (m2 + 1) r2 (mOut + 1)
+
+fn mergeSortRange : MutableArray FileTarget -> MutableArray FileTarget -> Int -> Int -> Unit
+fn mergeSortRange arr tmp lo hi =
+  if hi - lo <= 1 then ()
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = mergeSortRange arr tmp lo mid
+    let _ = mergeSortRange arr tmp mid hi
+    let _ = mergeDac arr tmp lo mid mid hi lo
+    copyTargetSliceChunked tmp arr lo hi
+
+fn sortTargets : MutableArray FileTarget -> Int -> Unit
+fn sortTargets arr n =
+  if n <= 1 then ()
+  else
+    let tmp = @mutableArray.withCapacity n
+    let _ = appendTargetsChunked arr tmp 0 n
+    mergeSortRange arr tmp 0 n
+
+fn resolveTargets :
+  TgrepOptions -> GlobFilter ->
+  (Array FileTarget, Bool, Array String) with { @fs_walk.FsMetadata }
+fn resolveTargets opts gf =
+  let outFiles = @mutableArray.new ()
+  let outErrs = @mutableArray.new ()
+  let sawDir = @ref.new 0
+  let _ = resolvePathsLoop opts.paths 0 (@array.len opts.paths) opts gf outFiles outErrs sawDir
+  let showFn =
+    match opts.showFilenameExplicit with
+      | @option.Some b -> b
+      | @option.None -> @ref.get sawDir == 1 || @array.len opts.paths > 1
+  (@mutableArray.toArray outFiles, showFn, @mutableArray.toArray outErrs)
+
+fn resolvePathsLoop :
+  Array String -> Int -> Int -> TgrepOptions -> GlobFilter ->
+  MutableArray FileTarget -> MutableArray String -> Ref ->
+  Unit with { @fs_walk.FsMetadata }
+fn resolvePathsLoop paths i n opts gf outFiles outErrs sawDir =
+  if i >= n then ()
+  else
+    let p = @array.get paths i
+    let _ =
+      if p == "-" then
+        @mutableArray.push outFiles (FileTarget { displayPath = "-", isStdin = true })
+      else
+        let stRes =
+          (@result.Ok (@fs_walk.FsMetadata.lstat p))
+            |> catch | @fs_walk.FsWalkError { kind = _, path = _, message } -> @result.Err message
+        match stRes with
+          | @result.Err msg -> @mutableArray.push outErrs (p ++ ": " ++ msg)
+          | @result.Ok st ->
+            if not st.exists then
+              @mutableArray.push outErrs (p ++ ": No such file or directory")
+            else
+              match st.kind with
+                | @fs_walk.Directory ->
+                  let _ = @ref.set sawDir 1
+                  let seen = @fs_walk.newInodeSet ()
+                  let _ = @fs_walk.recordInode seen st.dev st.ino
+                  let initStack = buildRootIgnoreStack p opts.noIgnore
+                  let rootFiles = @mutableArray.new ()
+                  let _ = collectFilesWalk p "" 0 initStack opts gf seen rootFiles outErrs
+                  let rn = @mutableArray.len rootFiles
+                  let _ = if opts.sortFiles && rn > 1 then sortTargets rootFiles rn else ()
+                  appendTargetsChunked rootFiles outFiles 0 rn
+                | _ ->
+                  @mutableArray.push outFiles (FileTarget { displayPath = p, isStdin = false })
+    resolvePathsLoop paths (i + 1) n opts gf outFiles outErrs sawDir
+
+fn findLastNlSmall : MutableBuffer -> Int -> Int -> Int
+fn findLastNlSmall buf lo i =
+  if i < lo then -1
+  else if @mutableBuffer.byteAt buf i == 10 then i
+  else findLastNlSmall buf lo (i - 1)
+
+fn findLastNlBefore : MutableBuffer -> Int -> Int -> Int
+fn findLastNlBefore buf lo hi =
+  if lo >= hi then -1
+  else if hi - lo <= 32 then
+    findLastNlSmall buf lo (hi - 1)
+  else
+    let mid = lo + (hi - lo) / 2
+    let probe = @bytes.indexOfByteFrom buf 10 mid
+    if probe >= mid && probe < hi then
+      let r = findLastNlBefore buf mid hi
+      if r >= 0 then r else probe
+    else
+      findLastNlBefore buf lo mid
+
+fn findLineStartIn : MutableBuffer -> Int -> Int -> Int
+fn findLineStartIn buf lo pos =
+  if pos <= lo then lo
+  else
+    let nearLo = if pos - 128 > lo then pos - 128 else lo
+    let nl = findLastNlBefore buf nearLo pos
+    if nl >= 0 then nl + 1
+    else if nearLo == lo then lo
+    else
+      let nl2 = findLastNlBefore buf lo nearLo
+      if nl2 >= 0 then nl2 + 1 else lo
+
+fn findSplitNewline : MutableBuffer -> Int -> Int -> Int
+fn findSplitNewline buf lo hi =
+  if hi - lo <= 1 then -1
+  else
+    let mid = lo + (hi - lo) / 2
+    let nl = @bytes.indexOfByteFrom buf 10 mid
+    if nl >= mid && nl + 1 < hi then
+      nl + 1
+    else
+      let prevNl = findLastNlBefore buf lo mid
+      if prevNl >= lo && prevNl + 1 < hi then
+        prevNl + 1
+      else
+        -1
+
+fn findLineEndFwd : MutableBuffer -> Int -> Int -> Int
+fn findLineEndFwd buf pos hi =
+  let nl = @bytes.indexOfByteFrom buf 10 pos
+  if nl < 0 || nl >= hi then hi else nl
+
+fn stripCrEnd : MutableBuffer -> Int -> Int -> Int
+fn stripCrEnd buf s e =
+  if e > s && @mutableBuffer.byteAt buf (e - 1) == 13 then e - 1 else e
+
+fn emitPrefix : MutableBuffer -> String -> Int -> Bool -> Bool -> Bool -> String -> Unit
+fn emitPrefix out path lineNum showFn showLn colorEnabled sep =
+  let _ =
+    if showFn && path != "-" then
+      let _ = @mutableBuffer.pushStr out (@term.fgMagenta colorEnabled path)
+      @mutableBuffer.pushStr out (@term.fgCyan colorEnabled sep)
+    else ()
+  if showLn then
+    let _ = @mutableBuffer.pushStr out (@term.fgGreen colorEnabled (@int.toString lineNum))
+    @mutableBuffer.pushStr out (@term.fgCyan colorEnabled sep)
+  else ()
+
+fn emitMatchLine :
+  MutableBuffer -> String -> Int -> String -> CompiledMatcher ->
+  Bool -> Bool -> Bool -> Unit
+fn emitMatchLine out path lineNum line matcher showFn showLn colorEnabled =
+  let _ = emitPrefix out path lineNum showFn showLn colorEnabled ":"
+  let text =
+    if colorEnabled then
+      let ranges = findLineMatchRanges matcher line
+      @term.highlightRanges true "1;31" line ranges
+    else
+      line
+  let _ = @mutableBuffer.pushStr out text
+  @mutableBuffer.pushByte out 10
+
+fn emitOnlyMatching :
+  MutableBuffer -> String -> Int -> String -> Array (Int, Int) ->
+  Bool -> Bool -> Bool -> Unit
+fn emitOnlyMatching out path lineNum line ranges showFn showLn colorEnabled =
+  emitOnlyChunked out path lineNum line ranges 0 (@array.len ranges) showFn showLn colorEnabled
+
+fn emitOnlyChunked :
+  MutableBuffer -> String -> Int -> String -> Array (Int, Int) -> Int -> Int ->
+  Bool -> Bool -> Bool -> Unit
+fn emitOnlyChunked out path lineNum line ranges lo hi showFn showLn colorEnabled =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    emitOnlyLoop out path lineNum line ranges lo hi showFn showLn colorEnabled
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = emitOnlyChunked out path lineNum line ranges lo mid showFn showLn colorEnabled
+    emitOnlyChunked out path lineNum line ranges mid hi showFn showLn colorEnabled
+
+fn emitOnlyLoop :
+  MutableBuffer -> String -> Int -> String -> Array (Int, Int) -> Int -> Int ->
+  Bool -> Bool -> Bool -> Unit
+fn emitOnlyLoop out path lineNum line ranges i hi showFn showLn colorEnabled =
+  if i >= hi then ()
+  else
+    let (s, e) = @array.get ranges i
+    let _ = emitPrefix out path lineNum showFn showLn colorEnabled ":"
+    let frag = @str.slice line s e
+    let _ = @mutableBuffer.pushStr out (@term.paint colorEnabled "1;31" frag)
+    let _ = @mutableBuffer.pushByte out 10
+    emitOnlyLoop out path lineNum line ranges (i + 1) hi showFn showLn colorEnabled
+
+fn findHintInBuf : MutableBuffer -> CompiledMatcher -> Int -> Int
+fn findHintInBuf buf matcher pos =
+  if matcher.ignoreCase then
+    @bytes.indexOfSliceIgnoreAsciiCase buf matcher.sharedHint pos
+  else
+    @bytes.indexOfSliceFrom buf matcher.sharedHint pos
+
+fn searchFastHintJump :
+  MutableBuffer -> String -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  (Bool, Int, String)
+fn searchFastHintJump buf path matcher opts showFn colorEnabled =
+  let n = @mutableBuffer.len buf
+  let out = @mutableBuffer.new ()
+  let countRef = @ref.new 0
+  let lastPosRef = @ref.new 0
+  let lastLnRef = @ref.new 1
+  let _ = fastJumpChunk buf 0 n path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+  let count = @ref.get countRef
+  if opts.countOnly then
+    if count > 0 then
+      let _ =
+        if showFn && path != "-" then
+          let _ = @mutableBuffer.pushStr out (@term.fgMagenta colorEnabled path)
+          @mutableBuffer.pushStr out (@term.fgCyan colorEnabled ":")
+        else ()
+      let _ = @mutableBuffer.pushStr out (@int.toString count)
+      let _ = @mutableBuffer.pushByte out 10
+      (true, count, @mutableBuffer.toString out)
+    else
+      (false, 0, "")
+  else
+    (count > 0, count, @mutableBuffer.toString out)
+
+fn processFastLine :
+  MutableBuffer -> Int -> Int -> String -> CompiledMatcher -> TgrepOptions ->
+  Bool -> Bool -> Ref -> Ref -> Ref -> MutableBuffer -> Unit
+fn processFastLine buf ls leRaw path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out =
+  let le = stripCrEnd buf ls leRaw
+  let line = @bytes.sliceToString buf ls le
+  if lineMatches matcher line then
+    let _ = @ref.inc countRef
+    if opts.countOnly || opts.quiet then ()
+    else
+      let ln =
+        if opts.lineNumber then
+          let delta = @bytes.countByteRange buf 10 (@ref.get lastPosRef) ls
+          let cur = @ref.get lastLnRef + delta
+          let _ = @ref.set lastPosRef ls
+          let _ = @ref.set lastLnRef cur
+          cur
+        else 1
+      emitMatchLine out path ln line matcher showFn opts.lineNumber colorEnabled
+  else ()
+
+fn fastJumpLeaf :
+  MutableBuffer -> Int -> Int -> String -> CompiledMatcher -> TgrepOptions ->
+  Bool -> Bool -> Ref -> Ref -> Ref -> MutableBuffer -> Unit
+fn fastJumpLeaf buf pos hi path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out =
+  if pos >= hi || (opts.maxCount >= 0 && @ref.get countRef >= opts.maxCount) then ()
+  else
+    let hit = findHintInBuf buf matcher pos
+    if hit < 0 || hit >= hi then ()
+    else
+      let ls = findLineStartIn buf pos hit
+      let leRaw = findLineEndFwd buf hit hi
+      let nextPos = if leRaw < hi then leRaw + 1 else hi
+      let _ = processFastLine buf ls leRaw path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+      fastJumpLeaf buf nextPos hi path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+
+fn fastJumpChunk :
+  MutableBuffer -> Int -> Int -> String -> CompiledMatcher -> TgrepOptions ->
+  Bool -> Bool -> Ref -> Ref -> Ref -> MutableBuffer -> Unit
+fn fastJumpChunk buf lo hi path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out =
+  if lo >= hi || (opts.maxCount >= 0 && @ref.get countRef >= opts.maxCount) then ()
+  else
+    let hit = findHintInBuf buf matcher lo
+    if hit < 0 || hit >= hi then ()
+    else if hi - lo > 128 then
+      let split = findSplitNewline buf lo hi
+      if split > lo && split < hi then
+        let _ =
+          if hit < split then
+            fastJumpChunk buf lo split path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+          else ()
+        if opts.maxCount >= 0 && @ref.get countRef >= opts.maxCount then ()
+        else
+          fastJumpChunk buf split hi path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+      else
+        let leRaw = if hi > lo && @mutableBuffer.byteAt buf (hi - 1) == 10 then hi - 1 else hi
+        processFastLine buf lo leRaw path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+    else
+      fastJumpLeaf buf lo hi path matcher opts showFn colorEnabled countRef lastPosRef lastLnRef out
+
+fn collectLineRangesLeaf : MutableBuffer -> Int -> Int -> MutableArray @bytes.ByteRange -> Unit
+fn collectLineRangesLeaf buf pos hi out =
+  if pos >= hi then ()
+  else
+    let nl = findLineEndFwd buf pos hi
+    let le = stripCrEnd buf pos nl
+    let _ = @mutableArray.push out (@bytes.ByteRange { start = pos, end = le })
+    let nextPos = if nl < hi then nl + 1 else hi
+    collectLineRangesLeaf buf nextPos hi out
+
+fn collectLineRangesChunked : MutableBuffer -> Int -> Int -> MutableArray @bytes.ByteRange -> Unit
+fn collectLineRangesChunked buf lo hi out =
+  if lo >= hi then ()
+  else if hi - lo > 128 then
+    let split = findSplitNewline buf lo hi
+    if split > lo && split < hi then
+      let _ = collectLineRangesChunked buf lo split out
+      collectLineRangesChunked buf split hi out
+    else
+      let leRaw = if hi > lo && @mutableBuffer.byteAt buf (hi - 1) == 10 then hi - 1 else hi
+      let le = stripCrEnd buf lo leRaw
+      @mutableArray.push out (@bytes.ByteRange { start = lo, end = le })
+  else
+    collectLineRangesLeaf buf lo hi out
+
+fn scanMatchesLeaf :
+  MutableBuffer -> Array @bytes.ByteRange -> CompiledMatcher -> Int -> Int -> Int -> Ref ->
+  MutableArray Bool -> Unit
+fn scanMatchesLeaf buf lines matcher maxCount i hi countRef outFlags =
+  if i >= hi then ()
+  else if maxCount >= 0 && @ref.get countRef >= maxCount then
+    let _ = @mutableArray.push outFlags false
+    scanMatchesLeaf buf lines matcher maxCount (i + 1) hi countRef outFlags
+  else
+    let rg = @array.get lines i
+    let line = @bytes.sliceToString buf rg.start rg.end
+    let hit = lineMatches matcher line
+    let _ = @mutableArray.push outFlags hit
+    let _ = if hit then @ref.inc countRef else 0
+    scanMatchesLeaf buf lines matcher maxCount (i + 1) hi countRef outFlags
+
+fn scanMatchesChunked :
+  MutableBuffer -> Array @bytes.ByteRange -> CompiledMatcher -> Int -> Int -> Int -> Ref ->
+  MutableArray Bool -> Unit
+fn scanMatchesChunked buf lines matcher maxCount lo hi countRef outFlags =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    scanMatchesLeaf buf lines matcher maxCount lo hi countRef outFlags
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = scanMatchesChunked buf lines matcher maxCount lo mid countRef outFlags
+    scanMatchesChunked buf lines matcher maxCount mid hi countRef outFlags
+
+fn emitContextLines :
+  MutableBuffer -> Array @bytes.ByteRange -> Array Bool -> Int -> String -> CompiledMatcher ->
+  TgrepOptions -> Bool -> Bool -> MutableBuffer -> Bool
+fn emitContextLines buf lines isMatchArr totalLines path matcher opts showFn colorEnabled out =
+  let want = @mutableArray.withCapacity totalLines
+  let _ = initBoolArrChunked want 0 totalLines false
+  let _ = markContextChunked isMatchArr totalLines opts.beforeContext opts.afterContext 0 totalLines want
+  let lastEmittedRef = @ref.new (-1)
+  let emittedAnyRef = @ref.new 0
+  let _ = emitContextChunked buf lines isMatchArr want 0 totalLines path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out
+  @ref.get emittedAnyRef == 1
+
+fn initBoolArrLeaf : MutableArray Bool -> Int -> Bool -> Unit
+fn initBoolArrLeaf arr rem val =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push arr val
+    initBoolArrLeaf arr (rem - 1) val
+
+fn initBoolArrChunked : MutableArray Bool -> Int -> Int -> Bool -> Unit
+fn initBoolArrChunked arr lo hi val =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    initBoolArrLeaf arr (hi - lo) val
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = initBoolArrChunked arr lo mid val
+    initBoolArrChunked arr mid hi val
+
+fn markRangeTrueLeaf : MutableArray Bool -> Int -> Int -> Unit
+fn markRangeTrueLeaf arr i hi =
+  if i > hi then ()
+  else
+    let _ = @mutableArray.set arr i true
+    markRangeTrueLeaf arr (i + 1) hi
+
+fn markRangeTrueChunked : MutableArray Bool -> Int -> Int -> Unit
+fn markRangeTrueChunked arr lo hi =
+  if lo > hi then ()
+  else if hi - lo <= 32 then
+    markRangeTrueLeaf arr lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = markRangeTrueChunked arr lo mid
+    markRangeTrueChunked arr (mid + 1) hi
+
+fn markContextLeaf : Array Bool -> Int -> Int -> Int -> Int -> Int -> MutableArray Bool -> Unit
+fn markContextLeaf isMatchArr n before after i hi want =
+  if i >= hi then ()
+  else
+    let _ =
+      if @array.get isMatchArr i then
+        let lo = if i - before < 0 then 0 else i - before
+        let hiIdx = if i + after >= n then n - 1 else i + after
+        markRangeTrueChunked want lo hiIdx
+      else ()
+    markContextLeaf isMatchArr n before after (i + 1) hi want
+
+fn markContextChunked : Array Bool -> Int -> Int -> Int -> Int -> Int -> MutableArray Bool -> Unit
+fn markContextChunked isMatchArr n before after lo hi want =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    markContextLeaf isMatchArr n before after lo hi want
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = markContextChunked isMatchArr n before after lo mid want
+    markContextChunked isMatchArr n before after mid hi want
+
+fn emitContextLeaf :
+  MutableBuffer -> Array @bytes.ByteRange -> Array Bool -> MutableArray Bool ->
+  Int -> Int -> String -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  Ref -> Ref -> MutableBuffer -> Unit
+fn emitContextLeaf buf lines isMatchArr want i hi path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out =
+  if i >= hi then ()
+  else if not (@mutableArray.get want i) then
+    emitContextLeaf buf lines isMatchArr want (i + 1) hi path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out
+  else
+    let lastEmitted = @ref.get lastEmittedRef
+    let _ =
+      if lastEmitted >= 0 && i > lastEmitted + 1 then
+        @mutableBuffer.pushStr out "--\n"
+      else ()
+    let rg = @array.get lines i
+    let line = @bytes.sliceToString buf rg.start rg.end
+    let _ =
+      if @array.get isMatchArr i then
+        emitMatchLine out path (i + 1) line matcher showFn opts.lineNumber colorEnabled
+      else
+        let _ = emitPrefix out path (i + 1) showFn opts.lineNumber colorEnabled "-"
+        let _ = @mutableBuffer.pushStr out line
+        @mutableBuffer.pushByte out 10
+    let _ = @ref.set lastEmittedRef i
+    let _ = @ref.set emittedAnyRef 1
+    emitContextLeaf buf lines isMatchArr want (i + 1) hi path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out
+
+fn emitContextChunked :
+  MutableBuffer -> Array @bytes.ByteRange -> Array Bool -> MutableArray Bool ->
+  Int -> Int -> String -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  Ref -> Ref -> MutableBuffer -> Unit
+fn emitContextChunked buf lines isMatchArr want lo hi path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    emitContextLeaf buf lines isMatchArr want lo hi path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = emitContextChunked buf lines isMatchArr want lo mid path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out
+    emitContextChunked buf lines isMatchArr want mid hi path matcher opts showFn colorEnabled lastEmittedRef emittedAnyRef out
+
+fn shouldStopScan : TgrepOptions -> Ref -> Bool
+fn shouldStopScan opts countRef =
+  let c = @ref.get countRef
+  (opts.maxCount >= 0 && c >= opts.maxCount) ||
+    ((opts.quiet || opts.filesWithMatches || opts.filesWithoutMatch) && c > 0)
+
+fn scanOneLineForGeneral :
+  MutableBuffer -> Int -> Int -> Int -> Ref -> CompiledMatcher -> TgrepOptions ->
+  String -> Bool -> Bool -> MutableBuffer -> Unit
+fn scanOneLineForGeneral buf ls leRaw ln countRef matcher opts path showFn colorEnabled out =
+  let le = stripCrEnd buf ls leRaw
+  let line = @bytes.sliceToString buf ls le
+  if lineMatches matcher line then
+    let _ = @ref.inc countRef
+    if opts.quiet || opts.filesWithMatches || opts.filesWithoutMatch || opts.countOnly then ()
+    else if opts.onlyMatching then
+      let ranges = findLineMatchRanges matcher line
+      emitOnlyMatching out path ln line ranges showFn opts.lineNumber colorEnabled
+    else
+      emitMatchLine out path ln line matcher showFn opts.lineNumber colorEnabled
+  else ()
+
+fn scanLinesLeaf :
+  MutableBuffer -> Int -> Int -> Int -> Ref -> CompiledMatcher -> TgrepOptions ->
+  String -> Bool -> Bool -> MutableBuffer -> Unit
+fn scanLinesLeaf buf pos hi ln countRef matcher opts path showFn colorEnabled out =
+  if pos >= hi || shouldStopScan opts countRef then ()
+  else
+    let nl = findLineEndFwd buf pos hi
+    let nextPos = if nl < hi then nl + 1 else hi
+    let _ = scanOneLineForGeneral buf pos nl ln countRef matcher opts path showFn colorEnabled out
+    scanLinesLeaf buf nextPos hi (ln + 1) countRef matcher opts path showFn colorEnabled out
+
+fn scanLinesChunked :
+  MutableBuffer -> Int -> Int -> Int -> Ref -> CompiledMatcher -> TgrepOptions ->
+  String -> Bool -> Bool -> MutableBuffer -> Unit
+fn scanLinesChunked buf lo hi baseLn countRef matcher opts path showFn colorEnabled out =
+  if lo >= hi || shouldStopScan opts countRef then ()
+  else if hi - lo > 128 then
+    let split = findSplitNewline buf lo hi
+    if split > lo && split < hi then
+      let _ = scanLinesChunked buf lo split baseLn countRef matcher opts path showFn colorEnabled out
+      if shouldStopScan opts countRef then ()
+      else
+        let needLn = not opts.quiet && not opts.filesWithMatches && not opts.filesWithoutMatch && not opts.countOnly && opts.lineNumber
+        let rightLn = if needLn then baseLn + @bytes.countByteRange buf 10 lo split else 1
+        scanLinesChunked buf split hi rightLn countRef matcher opts path showFn colorEnabled out
+    else
+      let leRaw = if hi > lo && @mutableBuffer.byteAt buf (hi - 1) == 10 then hi - 1 else hi
+      scanOneLineForGeneral buf lo leRaw baseLn countRef matcher opts path showFn colorEnabled out
+  else
+    scanLinesLeaf buf lo hi baseLn countRef matcher opts path showFn colorEnabled out
+
+fn searchLinesGeneral :
+  MutableBuffer -> String -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  FileSearchOutput
+fn searchLinesGeneral buf path matcher opts showFn colorEnabled =
+  let hasCtx = opts.beforeContext > 0 || opts.afterContext > 0
+  if opts.onlyMatching && matcher.invertMatch then
+    FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+  else if hasCtx && not opts.countOnly && not opts.filesWithMatches && not opts.filesWithoutMatch && not opts.onlyMatching && not opts.quiet then
+    let lineVec = @mutableArray.new ()
+    let _ = collectLineRangesChunked buf 0 (@mutableBuffer.len buf) lineVec
+    let lines = @mutableArray.toArray lineVec
+    let total = @array.len lines
+    let flagVec = @mutableArray.withCapacity total
+    let countRef = @ref.new 0
+    let _ = scanMatchesChunked buf lines matcher opts.maxCount 0 total countRef flagVec
+    if @ref.get countRef == 0 then
+      FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+    else
+      let flags = @mutableArray.toArray flagVec
+      let out = @mutableBuffer.new ()
+      let emitted = emitContextLines buf lines flags total path matcher opts showFn colorEnabled out
+      FileSearchOutput { matched = true, hasContextOut = emitted, output = @mutableBuffer.toString out, errMsg = "" }
+  else
+    let out = @mutableBuffer.new ()
+    let countRef = @ref.new 0
+    let _ = scanLinesChunked buf 0 (@mutableBuffer.len buf) 1 countRef matcher opts path showFn colorEnabled out
+    let count = @ref.get countRef
+    if opts.filesWithoutMatch then
+      if count == 0 then
+        FileSearchOutput { matched = true, hasContextOut = false, output = path ++ "\n", errMsg = "" }
+      else
+        FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+    else if opts.filesWithMatches then
+      if count > 0 then
+        FileSearchOutput { matched = true, hasContextOut = false, output = path ++ "\n", errMsg = "" }
+      else
+        FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+    else if opts.countOnly then
+      if count > 0 then
+        let cbuf = @mutableBuffer.new ()
+        let _ =
+          if showFn && path != "-" then
+            let _ = @mutableBuffer.pushStr cbuf (@term.fgMagenta colorEnabled path)
+            @mutableBuffer.pushStr cbuf (@term.fgCyan colorEnabled ":")
+          else ()
+        let _ = @mutableBuffer.pushStr cbuf (@int.toString count)
+        let _ = @mutableBuffer.pushByte cbuf 10
+        FileSearchOutput { matched = true, hasContextOut = false, output = @mutableBuffer.toString cbuf, errMsg = "" }
+      else
+        FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+    else if opts.quiet then
+      FileSearchOutput { matched = count > 0, hasContextOut = false, output = "", errMsg = "" }
+    else
+      FileSearchOutput { matched = count > 0, hasContextOut = false, output = @mutableBuffer.toString out, errMsg = "" }
+
+fn searchSingleBuffer :
+  MutableBuffer -> String -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  FileSearchOutput
+fn searchSingleBuffer buf path matcher opts showFn colorEnabled =
+  if not opts.text && @bytes.isBinaryBuffer buf then
+    FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+  else if not (bufferMayMatch matcher buf) then
+    if opts.filesWithoutMatch then
+      FileSearchOutput { matched = true, hasContextOut = false, output = path ++ "\n", errMsg = "" }
+    else
+      FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+  else
+    let singleLineLit =
+      matcher.canPrefilterBuffer &&
+        @array.len matcher.patterns == 1 &&
+        not (@str.contains matcher.sharedHint "\n") &&
+        not (@str.contains matcher.sharedHint "\r") &&
+        (let p0 = @array.get matcher.patterns 0
+         p0.isLiteral && not p0.wordRegexp && not p0.lineRegexp)
+    let isWholeBoolMode = opts.filesWithMatches || opts.filesWithoutMatch || opts.quiet
+    if singleLineLit && isWholeBoolMode && opts.maxCount != 0 then
+      if opts.filesWithoutMatch then
+        FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = "" }
+      else if opts.filesWithMatches then
+        FileSearchOutput { matched = true, hasContextOut = false, output = path ++ "\n", errMsg = "" }
+      else
+        FileSearchOutput { matched = true, hasContextOut = false, output = "", errMsg = "" }
+    else
+      let useFastJump =
+        matcher.canPrefilterBuffer &&
+          not matcher.invertMatch &&
+          opts.beforeContext == 0 &&
+          opts.afterContext == 0 &&
+          not opts.onlyMatching &&
+          not opts.filesWithMatches &&
+          not opts.filesWithoutMatch &&
+          not opts.quiet &&
+          not (@str.contains matcher.sharedHint "\n") &&
+          not (@str.contains matcher.sharedHint "\r")
+      if useFastJump then
+        let (matched, _, text) = searchFastHintJump buf path matcher opts showFn colorEnabled
+        FileSearchOutput { matched = matched, hasContextOut = false, output = text, errMsg = "" }
+      else
+        searchLinesGeneral buf path matcher opts showFn colorEnabled
+
+fn searchOneTarget :
+  FileTarget -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  FileSearchOutput with { @fs_walk.FsMetadata, Proc }
+fn searchOneTarget target matcher opts showFn colorEnabled =
+  let rawRes =
+    if target.isStdin then
+      (@result.Ok (@fs_walk.FsMetadata.readStdinBytes ()))
+        |> catch | @fs_walk.FsWalkError { kind = _, path = _, message } -> @result.Err message
+    else
+      (@result.Ok (@fs_walk.FsMetadata.readBytes target.displayPath))
+        |> catch | @fs_walk.FsWalkError { kind = _, path = _, message } -> @result.Err message
+  match rawRes with
+    | @result.Err msg ->
+      FileSearchOutput { matched = false, hasContextOut = false, output = "", errMsg = target.displayPath ++ ": " ++ msg }
+    | @result.Ok rawBuf ->
+      let buf = maybeDecompressFile target.displayPath rawBuf opts.searchZip
+      searchSingleBuffer buf target.displayPath matcher opts showFn colorEnabled
+
+fn searchChunk :
+  Array FileTarget -> Int -> Int -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  Array FileSearchOutput with { @fs_walk.FsMetadata, Proc }
+fn searchChunk targets lo hi matcher opts showFn colorEnabled =
+  let out = @mutableArray.withCapacity (hi - lo)
+  let _ = searchChunkRange targets lo hi matcher opts showFn colorEnabled out
+  @mutableArray.toArray out
+
+fn searchChunkRange :
+  Array FileTarget -> Int -> Int -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  MutableArray FileSearchOutput -> Unit with { @fs_walk.FsMetadata, Proc }
+fn searchChunkRange targets lo hi matcher opts showFn colorEnabled out =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    searchChunkLoop targets lo hi matcher opts showFn colorEnabled out
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = searchChunkRange targets lo mid matcher opts showFn colorEnabled out
+    searchChunkRange targets mid hi matcher opts showFn colorEnabled out
+
+fn searchChunkLoop :
+  Array FileTarget -> Int -> Int -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  MutableArray FileSearchOutput -> Unit with { @fs_walk.FsMetadata, Proc }
+fn searchChunkLoop targets i hi matcher opts showFn colorEnabled out =
+  if i >= hi then ()
+  else
+    let res = searchOneTarget (@array.get targets i) matcher opts showFn colorEnabled
+    let _ = @mutableArray.push out res
+    searchChunkLoop targets (i + 1) hi matcher opts showFn colorEnabled out
+
+fn buildWorkerThunks :
+  Array FileTarget -> Int -> Int -> Int -> CompiledMatcher -> TgrepOptions -> Bool -> Bool ->
+  MutableArray (Unit -> Array FileSearchOutput with { @fs_walk.FsMetadata, Proc }) ->
+  List (Unit -> Array FileSearchOutput with { @fs_walk.FsMetadata, Proc })
+fn buildWorkerThunks targets lo n chunkSize matcher opts showFn colorEnabled out =
+  if lo >= n then @mutableArray.toList out
+  else
+    let hi = if lo + chunkSize < n then lo + chunkSize else n
+    let _ = @mutableArray.push out (\() -> searchChunk targets lo hi matcher opts showFn colorEnabled)
+    buildWorkerThunks targets hi n chunkSize matcher opts showFn colorEnabled out
+
+fn stitchChunkRange :
+  Array FileSearchOutput -> Int -> Int -> Bool -> Ref -> Ref -> Ref -> MutableBuffer ->
+  Unit with { @term.Terminal }
+fn stitchChunkRange chunk lo hi quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    stitchChunkOutputs chunk lo hi quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = stitchChunkRange chunk lo mid quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+    stitchChunkRange chunk mid hi quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+
+fn stitchChunkOutputs :
+  Array FileSearchOutput -> Int -> Int -> Bool -> Ref -> Ref -> Ref -> MutableBuffer ->
+  Unit with { @term.Terminal }
+fn stitchChunkOutputs chunk i hi quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf =
+  if i >= hi then ()
+  else
+    let r = @array.get chunk i
+    let _ =
+      if @str.len r.errMsg > 0 then
+        let _ = @term.Terminal.writeStderr ("tgrep: " ++ r.errMsg)
+        @ref.set anyErrRef 1
+      else ()
+    let _ = if r.matched then @ref.set anyMatchedRef 1 else ()
+    let _ =
+      if not quiet && @str.len r.output > 0 then
+        let prevCtx = @ref.get prevCtxOutRef == 1
+        let _ =
+          if prevCtx && r.hasContextOut then
+            @mutableBuffer.pushStr outBuf "--\n"
+          else ()
+        let _ = @mutableBuffer.pushStr outBuf r.output
+        if r.hasContextOut then @ref.set prevCtxOutRef 1 else ()
+      else ()
+    stitchChunkOutputs chunk (i + 1) hi quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+
+fn stitchAllParts :
+  List (Array FileSearchOutput) -> Int -> Int -> Bool -> Ref -> Ref -> Ref -> MutableBuffer ->
+  Unit with { @term.Terminal }
+fn stitchAllParts parts i n quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf =
+  if i >= n then ()
+  else
+    let part = @list.get parts i
+    let _ = stitchChunkRange part 0 (@array.len part) quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+    stitchAllParts parts (i + 1) n quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+
+fn writeErrList : Array String -> Int -> Int -> Unit with { @term.Terminal }
+fn writeErrList errs lo hi =
+  if lo >= hi then ()
+  else if hi - lo <= 32 then
+    writeErrListLeaf errs lo hi
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = writeErrList errs lo mid
+    writeErrList errs mid hi
+
+fn writeErrListLeaf : Array String -> Int -> Int -> Unit with { @term.Terminal }
+fn writeErrListLeaf errs i hi =
+  if i >= hi then ()
+  else
+    let _ = @term.Terminal.writeStderr ("tgrep: " ++ @array.get errs i)
+    writeErrListLeaf errs (i + 1) hi
+
+pub fn runSearch : TgrepOptions -> Int with { @fs_walk.FsMetadata, @term.Terminal, Proc }
+pub fn runSearch opts =
+  match compileMatcher opts.patterns opts.fixedStrings opts.ignoreCase opts.invertMatch opts.wordRegexp opts.lineRegexp with
+    | @result.Err msg ->
+      let _ = @term.Terminal.writeStderr ("tgrep: " ++ msg)
+      2
+    | @result.Ok matcher ->
+      match buildGlobFilter opts.globs with
+        | @result.Err msg ->
+          let _ = @term.Terminal.writeStderr ("tgrep: " ++ msg)
+          2
+        | @result.Ok gf ->
+          let (targets, showFn, walkErrs) = resolveTargets opts gf
+          let hasWalkErr = @array.len walkErrs > 0
+          let _ = if hasWalkErr then writeErrList walkErrs 0 (@array.len walkErrs) else ()
+          let n = @array.len targets
+          let colorEnabled = @term.Terminal.resolveColorMode opts.colorChoice
+          let outBuf = @mutableBuffer.new ()
+          let anyMatchedRef = @ref.new 0
+          let anyErrRef = @ref.new 0
+          let prevCtxOutRef = @ref.new 0
+          let _ =
+            if n == 0 then ()
+            else if opts.threads <= 1 || n == 1 then
+              let chunk = searchChunk targets 0 n matcher opts showFn colorEnabled
+              stitchChunkRange chunk 0 (@array.len chunk) opts.quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+            else
+              let k = if opts.threads < n then opts.threads else n
+              let chunkSize = (n + k - 1) / k
+              let thunks = buildWorkerThunks targets 0 n chunkSize matcher opts showFn colorEnabled (@mutableArray.new ())
+              let parts = @fiber.all thunks
+              stitchAllParts parts 0 (@list.len parts) opts.quiet anyMatchedRef anyErrRef prevCtxOutRef outBuf
+          let _ =
+            if not opts.quiet && @mutableBuffer.len outBuf > 0 then
+              @term.Terminal.writeStdout (@mutableBuffer.toString outBuf)
+            else ()
+          if hasWalkErr || @ref.get anyErrRef == 1 then 2
+          else if @ref.get anyMatchedRef == 1 then 0
+          else 1
