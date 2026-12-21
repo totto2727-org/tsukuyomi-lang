@@ -2074,6 +2074,8 @@ struct TkyFiber {
     /* Execution payload */
     bool is_main;
     TkyMainFn main_fn;
+    TkyStatus (*native_fn)(TkyFiberCtx* ctx, const TkyEnv* env, void* arg, TkyOutcome* out);
+    void* native_arg;
     TkyVal thunk;
     TkyEnv env;
 
@@ -2449,6 +2451,8 @@ void tky_fiber_entry(TkyFiber* f) {
 
     if (f->is_main && f->main_fn) {
         f->status = f->main_fn(&f->ctx, &f->env, &f->outcome);
+    } else if (f->native_fn) {
+        f->status = f->native_fn(&f->ctx, &f->env, f->native_arg, &f->outcome);
     } else {
         TkyVal unit_arg = tky_unit();
         f->status = tky_closure_call(&f->ctx, &f->env, f->thunk, 1, &unit_arg, &f->outcome);
@@ -4564,6 +4568,352 @@ TkyStatus tky_array_filter(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, T
     return TKY_DONE_OK;
 }
 
+TkyVal tky_array_concat_chunks(TkyVal chunks) {
+    if (chunks.tag != TKY_TAG_OBJ || !chunks.obj || chunks.obj->kind != TKY_OBJ_ARRAY) {
+        return tky_array_empty();
+    }
+    TkyVec* outer = (TkyVec*)chunks.obj;
+    if (outer->len == 0) return tky_array_empty();
+    if (outer->len == 1) {
+        TkyVal single = outer->data[0];
+        if (single.tag == TKY_TAG_OBJ && single.obj && single.obj->kind == TKY_OBJ_ARRAY) {
+            return tky_retain(single);
+        }
+        return tky_array_empty();
+    }
+    size_t total_len = 0;
+    for (size_t c = 0; c < outer->len; c++) {
+        TkyVal cv_val = outer->data[c];
+        if (cv_val.tag == TKY_TAG_OBJ && cv_val.obj && cv_val.obj->kind == TKY_OBJ_ARRAY) {
+            total_len += ((TkyVec*)cv_val.obj)->len;
+        }
+    }
+    if (total_len == 0) return tky_array_empty();
+    TkyVec* res = tky_arr_alloc(TKY_OBJ_ARRAY, total_len);
+    res->len = total_len;
+    size_t off = 0;
+    for (size_t c = 0; c < outer->len; c++) {
+        TkyVal cv_val = outer->data[c];
+        if (cv_val.tag == TKY_TAG_OBJ && cv_val.obj && cv_val.obj->kind == TKY_OBJ_ARRAY) {
+            TkyVec* cv = (TkyVec*)cv_val.obj;
+            for (size_t j = 0; j < cv->len; j++) {
+                res->data[off++] = tky_retain(cv->data[j]);
+            }
+        }
+    }
+    return tky_obj(&res->hdr);
+}
+
+TkyStatus tky_array_tabulate(TkyFiberCtx* ctx, const TkyEnv* env, int64_t n, TkyVal fn_val, TkyOutcome* out) {
+    if (n <= 0) {
+        out->value = tky_array_empty();
+        return TKY_DONE_OK;
+    }
+    size_t count = (size_t)n;
+    TkyVec* res = tky_arr_alloc(TKY_OBJ_ARRAY, count);
+    for (size_t i = 0; i < count; i++) {
+        TkyStatus st = tky_safepoint(ctx);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            return st;
+        }
+        TkyVal idx_val = tky_int((int64_t)i);
+        TkyOutcome item_out = { tky_unit() };
+        st = tky_closure_call(ctx, env, fn_val, 1, &idx_val, &item_out);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            *out = item_out;
+            return st;
+        }
+        res->data[res->len++] = item_out.value;
+    }
+    out->value = tky_obj(&res->hdr);
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_array_map_with_index(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) {
+        out->value = tky_array_empty();
+        return TKY_DONE_OK;
+    }
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (v->len == 0) {
+        out->value = tky_array_empty();
+        return TKY_DONE_OK;
+    }
+    TkyVec* res = tky_arr_alloc(TKY_OBJ_ARRAY, v->len);
+    for (size_t i = 0; i < v->len; i++) {
+        TkyStatus st = tky_safepoint(ctx);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            return st;
+        }
+        TkyVal elem = tky_retain(v->data[i]);
+        TkyVal args[2] = { tky_int((int64_t)i), elem };
+        TkyOutcome item_out = { tky_unit() };
+        st = tky_closure_call(ctx, env, fn_val, 2, args, &item_out);
+        tky_release(elem);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&res->hdr));
+            *out = item_out;
+            return st;
+        }
+        res->data[res->len++] = item_out.value;
+    }
+    out->value = tky_obj(&res->hdr);
+    return TKY_DONE_OK;
+}
+
+#define TKY_ARRAY_PAR_DEFAULT_THRESHOLD 256
+
+typedef struct {
+    int mode; /* 0 = fill, 1 = map, 2 = map_with_index */
+    TkyVal fn_val;
+    TkyVal src_arr;
+    size_t start;
+    size_t end;
+} TkyParChunkTask;
+
+static TkyStatus tky_par_chunk_worker(TkyFiberCtx* ctx, const TkyEnv* env, void* arg, TkyOutcome* out) {
+    TkyParChunkTask* task = (TkyParChunkTask*)arg;
+    size_t start = task->start;
+    size_t end = task->end;
+    size_t len = end - start;
+    TkyVec* chunk = tky_arr_alloc(TKY_OBJ_ARRAY, len);
+    TkyVec* src = (task->mode != 0 && task->src_arr.tag == TKY_TAG_OBJ && task->src_arr.obj)
+                      ? (TkyVec*)task->src_arr.obj
+                      : NULL;
+    for (size_t i = start; i < end; i++) {
+        TkyStatus st = tky_safepoint(ctx);
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&chunk->hdr));
+            return st;
+        }
+        TkyOutcome item_out = { tky_unit() };
+        if (task->mode == 0) {
+            TkyVal idx_val = tky_int((int64_t)i);
+            st = tky_closure_call(ctx, env, task->fn_val, 1, &idx_val, &item_out);
+        } else if (task->mode == 1) {
+            TkyVal elem = tky_retain(src->data[i]);
+            st = tky_closure_call(ctx, env, task->fn_val, 1, &elem, &item_out);
+            tky_release(elem);
+        } else {
+            TkyVal elem = tky_retain(src->data[i]);
+            TkyVal args[2] = { tky_int((int64_t)i), elem };
+            st = tky_closure_call(ctx, env, task->fn_val, 2, args, &item_out);
+            tky_release(elem);
+        }
+        if (st != TKY_DONE_OK) {
+            tky_release(tky_obj(&chunk->hdr));
+            *out = item_out;
+            return st;
+        }
+        chunk->data[chunk->len++] = item_out.value;
+    }
+    out->value = tky_obj(&chunk->hdr);
+    return TKY_DONE_OK;
+}
+
+static TkyStatus tky_array_parallel_exec(
+    TkyFiberCtx* ctx,
+    const TkyEnv* env,
+    int mode,
+    int64_t chunk_size_opt,
+    int64_t count,
+    TkyVal fn_val,
+    TkyVal src_arr,
+    TkyOutcome* out
+) {
+    int64_t n = 0;
+    if (mode == 0) {
+        n = count;
+    } else {
+        if (src_arr.tag != TKY_TAG_OBJ || !src_arr.obj || src_arr.obj->kind != TKY_OBJ_ARRAY) {
+            out->value = tky_array_empty();
+            return TKY_DONE_OK;
+        }
+        n = (int64_t)((TkyVec*)src_arr.obj)->len;
+    }
+    if (n <= 0) {
+        out->value = tky_array_empty();
+        return TKY_DONE_OK;
+    }
+
+    int nw = g_sched.num_workers;
+    bool use_seq = (ctx == NULL || ctx->fiber == NULL || nw <= 1);
+    size_t chunk_sz = (size_t)n;
+    size_t num_chunks = 1;
+
+    if (!use_seq) {
+        if (chunk_size_opt <= 0) {
+            if (n < TKY_ARRAY_PAR_DEFAULT_THRESHOLD) {
+                use_seq = true;
+            } else {
+                size_t target_chunks = (size_t)nw * 2;
+                if (target_chunks < 2) target_chunks = 2;
+                if (target_chunks > 64) target_chunks = 64;
+                chunk_sz = ((size_t)n + target_chunks - 1) / target_chunks;
+                if (chunk_sz < 64) chunk_sz = 64;
+                num_chunks = ((size_t)n + chunk_sz - 1) / chunk_sz;
+                if (num_chunks <= 1) use_seq = true;
+            }
+        } else {
+            chunk_sz = (size_t)chunk_size_opt;
+            if ((size_t)n <= chunk_sz) {
+                use_seq = true;
+            } else {
+                size_t max_fibers = (size_t)nw * 4;
+                if (max_fibers < 4) max_fibers = 4;
+                if (max_fibers > 64) max_fibers = 64;
+                num_chunks = ((size_t)n + chunk_sz - 1) / chunk_sz;
+                if (num_chunks > max_fibers) {
+                    chunk_sz = ((size_t)n + max_fibers - 1) / max_fibers;
+                    num_chunks = ((size_t)n + chunk_sz - 1) / chunk_sz;
+                }
+                if (num_chunks <= 1) use_seq = true;
+            }
+        }
+    }
+
+    if (use_seq) {
+        if (mode == 0) return tky_array_tabulate(ctx, env, n, fn_val, out);
+        if (mode == 1) return tky_array_map(ctx, env, fn_val, src_arr, out);
+        return tky_array_map_with_index(ctx, env, fn_val, src_arr, out);
+    }
+
+    /* Promote shared inputs before exposing to worker fibers on other OS threads */
+    tky_promote_shared_val(fn_val);
+    if (mode != 0) {
+        tky_promote_shared_val(src_arr);
+    }
+
+    TkyZipGroup* group = (TkyZipGroup*)calloc(1, sizeof(TkyZipGroup));
+    pthread_mutex_init(&group->mu, NULL);
+    atomic_init(&group->refs, (uint32_t)num_chunks);
+    group->count = (uint32_t)num_chunks;
+    group->fibers = (TkyFiber**)calloc(num_chunks, sizeof(TkyFiber*));
+
+    TkyFiber** children = (TkyFiber**)calloc(num_chunks, sizeof(TkyFiber*));
+    TkyParChunkTask* tasks = (TkyParChunkTask*)calloc(num_chunks, sizeof(TkyParChunkTask));
+
+    for (size_t c = 0; c < num_chunks; c++) {
+        size_t start = c * chunk_sz;
+        size_t end = start + chunk_sz;
+        if (end > (size_t)n) end = (size_t)n;
+        tasks[c].mode = mode;
+        tasks[c].fn_val = fn_val;
+        tasks[c].src_arr = src_arr;
+        tasks[c].start = start;
+        tasks[c].end = end;
+
+        TkyFiber* child = tky_fiber_create(false, NULL, tky_unit(), env);
+        child->native_fn = tky_par_chunk_worker;
+        child->native_arg = &tasks[c];
+        child->zip_group = group;
+        children[c] = child;
+        group->fibers[c] = child;
+    }
+
+    for (size_t c = 0; c < num_chunks; c++) {
+        sched_enqueue(children[c]);
+    }
+    for (size_t c = 0; c < num_chunks; c++) {
+        tky_fiber_join_raw(ctx, children[c]);
+    }
+
+    TkyStatus final_status = TKY_DONE_OK;
+    TkyVal err_val = tky_unit();
+    TkyVal* chunks = (TkyVal*)calloc(num_chunks, sizeof(TkyVal));
+    for (size_t c = 0; c < num_chunks; c++) {
+        chunks[c] = tky_unit();
+    }
+
+    for (size_t c = 0; c < num_chunks; c++) {
+        TkyStatus cs = children[c]->status;
+        if (cs == TKY_DONE_ERR && final_status != TKY_DONE_ERR) {
+            tky_release(err_val);
+            final_status = TKY_DONE_ERR;
+            err_val = children[c]->outcome.value;
+            children[c]->outcome.value = tky_unit();
+        } else if (final_status == TKY_DONE_OK && cs != TKY_DONE_OK) {
+            final_status = cs;
+            err_val = children[c]->outcome.value;
+            children[c]->outcome.value = tky_unit();
+        } else if (cs == TKY_DONE_OK) {
+            chunks[c] = children[c]->outcome.value;
+            children[c]->outcome.value = tky_unit();
+        } else {
+            tky_release(children[c]->outcome.value);
+            children[c]->outcome.value = tky_unit();
+        }
+        tky_fiber_unref(children[c]);
+    }
+    free(children);
+    free(tasks);
+
+    if (final_status != TKY_DONE_OK) {
+        for (size_t c = 0; c < num_chunks; c++) {
+            tky_release(chunks[c]);
+        }
+        free(chunks);
+        out->value = err_val;
+        return final_status;
+    }
+
+    TkyVec* res = tky_arr_alloc(TKY_OBJ_ARRAY, (size_t)n);
+    res->len = (size_t)n;
+    size_t offset = 0;
+    for (size_t c = 0; c < num_chunks; c++) {
+        TkyVal cv_val = chunks[c];
+        if (cv_val.tag == TKY_TAG_OBJ && cv_val.obj && cv_val.obj->kind == TKY_OBJ_ARRAY) {
+            TkyVec* cv = (TkyVec*)cv_val.obj;
+            if (tky_is_unique(cv_val)) {
+                if (cv->len > 0) {
+                    memcpy(&res->data[offset], cv->data, cv->len * sizeof(TkyVal));
+                    offset += cv->len;
+                    cv->len = 0;
+                    atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+                }
+            } else {
+                for (size_t j = 0; j < cv->len; j++) {
+                    res->data[offset++] = tky_retain(cv->data[j]);
+                }
+            }
+        }
+        tky_release(cv_val);
+    }
+    free(chunks);
+    out->value = tky_obj(&res->hdr);
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_array_parallel_fill(TkyFiberCtx* ctx, const TkyEnv* env, int64_t n, TkyVal fn_val, TkyOutcome* out) {
+    return tky_array_parallel_exec(ctx, env, 0, 0, n, fn_val, tky_unit(), out);
+}
+
+TkyStatus tky_array_parallel_map(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    return tky_array_parallel_exec(ctx, env, 1, 0, 0, fn_val, arr, out);
+}
+
+TkyStatus tky_array_parallel_map_with_index(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    return tky_array_parallel_exec(ctx, env, 2, 0, 0, fn_val, arr, out);
+}
+
+TkyStatus tky_array_parallel_fill_chunked(TkyFiberCtx* ctx, const TkyEnv* env, int64_t chunk_size, int64_t n, TkyVal fn_val, TkyOutcome* out) {
+    int64_t clamped = chunk_size < 1 ? 1 : chunk_size;
+    return tky_array_parallel_exec(ctx, env, 0, clamped, n, fn_val, tky_unit(), out);
+}
+
+TkyStatus tky_array_parallel_map_chunked(TkyFiberCtx* ctx, const TkyEnv* env, int64_t chunk_size, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    int64_t clamped = chunk_size < 1 ? 1 : chunk_size;
+    return tky_array_parallel_exec(ctx, env, 1, clamped, 0, fn_val, arr, out);
+}
+
+TkyStatus tky_array_parallel_map_with_index_chunked(TkyFiberCtx* ctx, const TkyEnv* env, int64_t chunk_size, TkyVal fn_val, TkyVal arr, TkyOutcome* out) {
+    int64_t clamped = chunk_size < 1 ? 1 : chunk_size;
+    return tky_array_parallel_exec(ctx, env, 2, clamped, 0, fn_val, arr, out);
+}
+
 /* ---- Generic Hash Table Helpers (shared by Map, Set, MutableMap, MutableSet) ---- */
 
 static TkyMap* tky_ht_alloc(uint32_t kind) {
@@ -5386,6 +5736,7 @@ void tky_cl_array_push(TkyVal* dst, const TkyVal* arr, const TkyVal* val) { tky_
 void tky_cl_array_set(TkyVal* dst, const TkyVal* arr, int64_t idx, const TkyVal* val) { tky_cl_store(dst, tky_array_set(*arr, idx, *val)); }
 void tky_cl_array_slice(TkyVal* dst, const TkyVal* arr, int64_t start, int64_t end) { tky_cl_store(dst, tky_array_slice(*arr, start, end)); }
 void tky_cl_array_concat(TkyVal* dst, const TkyVal* a, const TkyVal* b) { tky_cl_store(dst, tky_array_concat(*a, *b)); }
+void tky_cl_array_concat_chunks(TkyVal* dst, const TkyVal* chunks) { tky_cl_store(dst, tky_array_concat_chunks(*chunks)); }
 TkyStatus tky_cl_array_map(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
     return tky_array_map(ctx, env, *fn_val, *arr, out);
 }
@@ -5394,6 +5745,30 @@ TkyStatus tky_cl_array_fold(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* f
 }
 TkyStatus tky_cl_array_filter(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
     return tky_array_filter(ctx, env, *fn_val, *arr, out);
+}
+TkyStatus tky_cl_array_tabulate(TkyFiberCtx* ctx, const TkyEnv* env, int64_t n, const TkyVal* fn_val, TkyOutcome* out) {
+    return tky_array_tabulate(ctx, env, n, *fn_val, out);
+}
+TkyStatus tky_cl_array_map_with_index(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_map_with_index(ctx, env, *fn_val, *arr, out);
+}
+TkyStatus tky_cl_array_parallel_fill(TkyFiberCtx* ctx, const TkyEnv* env, int64_t n, const TkyVal* fn_val, TkyOutcome* out) {
+    return tky_array_parallel_fill(ctx, env, n, *fn_val, out);
+}
+TkyStatus tky_cl_array_parallel_map(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_parallel_map(ctx, env, *fn_val, *arr, out);
+}
+TkyStatus tky_cl_array_parallel_map_with_index(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_parallel_map_with_index(ctx, env, *fn_val, *arr, out);
+}
+TkyStatus tky_cl_array_parallel_fill_chunked(TkyFiberCtx* ctx, const TkyEnv* env, int64_t chunk_size, int64_t n, const TkyVal* fn_val, TkyOutcome* out) {
+    return tky_array_parallel_fill_chunked(ctx, env, chunk_size, n, *fn_val, out);
+}
+TkyStatus tky_cl_array_parallel_map_chunked(TkyFiberCtx* ctx, const TkyEnv* env, int64_t chunk_size, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_parallel_map_chunked(ctx, env, chunk_size, *fn_val, *arr, out);
+}
+TkyStatus tky_cl_array_parallel_map_with_index_chunked(TkyFiberCtx* ctx, const TkyEnv* env, int64_t chunk_size, const TkyVal* fn_val, const TkyVal* arr, TkyOutcome* out) {
+    return tky_array_parallel_map_with_index_chunked(ctx, env, chunk_size, *fn_val, *arr, out);
 }
 
 void tky_cl_imap_empty(TkyVal* dst) { tky_cl_store(dst, tky_imap_empty()); }

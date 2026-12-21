@@ -1,0 +1,146 @@
+-- Whitebox tests for `@fiber_local` type attribute, automatic recursive propagation,
+-- generic instantiation soundness, cross-package `.iface` persistence, and `TKY-TYPE-007`.
+
+fn flMkTmpDir : String -> String ! [IoError] with { Fs, Proc }
+fn flMkTmpDir tag =
+  let (rc, out, _) = @proc.capture "/usr/bin/mktemp" ["-d", "/tmp/tky-fl-" ++ tag ++ "-XXXXXX"]
+  if rc != 0 then raise (IoError { message = "mktemp failed" })
+  else @str.trim out
+
+fn flRmTmpDir : String -> Unit ! [IoError] with { Proc }
+fn flRmTmpDir dir =
+  let _ = @proc.run "/bin/rm" ["-rf", dir]
+  ()
+
+fn flCheckSinglePkg : String -> String -> String -> Result Unit String ! [IoError] with { Fs, Env, Proc }
+fn flCheckSinglePkg tag pkgHeader mainSrc =
+  let dir = flMkTmpDir tag
+  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"fltest\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (dir ++ "/tky.pkg") ("is_main true\n" ++ pkgHeader)
+  let _ = @fs.writeFile (dir ++ "/main.tky") mainSrc
+  let res =
+    (
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+      let _ = checkWorkspaceWithMode g ModeNormal
+      Ok ()
+    ) |> catch
+      | IoError { message } -> Err message
+  let _ = flRmTmpDir dir
+  res
+
+fn flAssertRejected : String -> String -> String -> String -> Unit ! [IoError] with { Fs, Env, Proc }
+fn flAssertRejected tag pkgHeader mainSrc expectedSubstr =
+  match flCheckSinglePkg tag pkgHeader mainSrc with
+    | Ok () -> @test.assertEq ("expected TKY-TYPE-007 error for " ++ tag) ""
+    | Err msg ->
+      let _ = @test.assertTrue (@str.contains msg "TKY-TYPE-007")
+      let _ = @test.assertTrue (@str.contains msg "fiber-local-across-fiber")
+      let _ = @test.assertTrue (@str.contains msg "Fiber 間でデータをやり取りする場合は、freeze して不変値として渡すか、スレッドセーフな Queue / PubSub / Ref を使用してください")
+      @test.assertTrue (@str.contains msg expectedSubstr)
+
+fn flAssertAccepted : String -> String -> String -> Unit ! [IoError] with { Fs, Env, Proc }
+fn flAssertAccepted tag pkgHeader mainSrc =
+  match flCheckSinglePkg tag pkgHeader mainSrc with
+    | Ok () -> @test.assertTrue true
+    | Err msg -> @test.assertEq (tag ++ " unexpectedly failed: " ++ msg) ""
+
+test "rejects direct MutableArray, MutableBuffer, MutableMap, and MutableSet across Fiber boundaries" =
+  (
+    let _ = flAssertRejected "mut-arr" "" "pub fn main () =\n  let arr = @mutableArray.new ()\n  let _ = @mutableArray.push arr 1\n  let f = @fiber.fork (\\() -> @mutableArray.len arr)\n  let _ = @fiber.join f\n  ()\n" "MutableArray"
+    let _ = flAssertRejected "mut-buf" "" "pub fn main () =\n  let buf = @mutableBuffer.new ()\n  let f = @fiber.fork (\\() -> @mutableBuffer.pushByte buf 65)\n  let _ = @fiber.join f\n  ()\n" "MutableBuffer"
+    let _ = flAssertRejected "mut-map" "" "pub fn main () =\n  let m = @mutableMap.new ()\n  let _ = @mutableMap.set m \"k\" 1\n  let _ = @fiber.zip (\\() -> @mutableMap.len m) (\\() -> 2)\n  ()\n" "MutableMap"
+    flAssertRejected "mut-set" "" "pub fn main () =\n  let s = @mutableSet.new ()\n  let _ = @mutableSet.add s 1\n  let _ = @fiber.race (\\() -> @mutableSet.len s) (\\() -> 0)\n  ()\n" "MutableSet"
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "rejects user @fiber_local types and transitive records, ADTs, closed anon records, tuples, and closures" =
+  (
+    let _ = flAssertRejected "user-fl-rec" "" "@fiber_local\npub(all) record LocalHandle { fd : Int }\npub fn main () =\n  let h = LocalHandle { fd = 3 }\n  let f = @fiber.fork (\\() -> h.fd)\n  let _ = @fiber.join f\n  ()\n" "LocalHandle (@fiber_local)"
+    let _ = flAssertRejected "user-fl-adt" "" "@fiber_local\npub(all) type Scratch = | Scratch Int\npub fn main () =\n  let s = Scratch 1\n  let f = @fiber.fork (\\() -> match s with | Scratch n -> n)\n  let _ = @fiber.join f\n  ()\n" "Scratch (@fiber_local)"
+    let _ = flAssertRejected "rec-wrap" "" "pub(all) record Box { buf : MutableBuffer }\npub fn main () =\n  let b = Box { buf = @mutableBuffer.new () }\n  let f = @fiber.fork (\\() -> @mutableBuffer.len b.buf)\n  let _ = @fiber.join f\n  ()\n" "Box.buf -> MutableBuffer"
+    let _ = flAssertRejected "adt-cyclic" "" "pub(all) type Node =\n  | Leaf MutableBuffer\n  | Branch Node Node\npub fn main () =\n  let n = Leaf (@mutableBuffer.new ())\n  let f = @fiber.fork (\\() ->\n    match n with\n      | Leaf b -> @mutableBuffer.len b\n      | Branch _ _ -> 0)\n  let _ = @fiber.join f\n  ()\n" "Node::Leaf -> MutableBuffer"
+    let _ = flAssertRejected "anon-rec" "" "pub fn main () =\n  let r = { buf = @mutableBuffer.new (), tag = 1 }\n  let f = @fiber.fork (\\() -> r.tag)\n  let _ = @fiber.join f\n  ()\n" "{buf} -> MutableBuffer"
+    let _ = flAssertRejected "tuple-wrap" "" "pub fn main () =\n  let p = (1, @mutableBuffer.new ())\n  let f = @fiber.fork (\\() ->\n    let (a, _) = p\n    a)\n  let _ = @fiber.join f\n  ()\n" "tuple.1 -> MutableBuffer"
+    flAssertRejected "closure-cap" "" "pub fn main () =\n  let buf = @mutableBuffer.new ()\n  let writer = \\() -> @mutableBuffer.pushByte buf 65\n  let f = @fiber.fork (\\() -> writer ())\n  let _ = @fiber.join f\n  ()\n" "MutableBuffer"
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "rejects @fiber_local Fiber return values, Stream.mapPar, and generic helper instantiation" =
+  (
+    let _ = flAssertRejected "ret-mut-arr" "" "pub fn main () =\n  let f = @fiber.fork (\\() ->\n    let a = @mutableArray.new ()\n    let _ = @mutableArray.push a 1\n    a)\n  let _ = @fiber.join f\n  ()\n" "MutableArray"
+    let _ = flAssertRejected "stream-mappar-cap" "import {\n  \"std/stream\" as @stream\n}\n" "pub fn main () =\n  let buf = @mutableBuffer.new ()\n  let s = @stream.fromArray (@array.fromList [1, 2])\n  let s2 = @stream.mapPar 2 (\\x ->\n    let _ = @mutableBuffer.pushByte buf x\n    x) s\n  let _ = @stream.runCollect s2\n  ()\n" "MutableBuffer"
+    let _ = flAssertRejected "stream-mappar-ret" "import {\n  \"std/stream\" as @stream\n}\n" "pub fn main () =\n  let s = @stream.fromArray (@array.fromList [1, 2])\n  let s2 = @stream.mapPar 2 (\\x ->\n    let a = @mutableArray.new ()\n    let _ = @mutableArray.push a x\n    a) s\n  let _ = @stream.runCollect s2\n  ()\n" "MutableArray"
+    flAssertRejected "generic-helper" "" "fn forkWith : a -> (a -> b) -> Fiber b\nfn forkWith x f = @fiber.fork (\\() -> f x)\npub fn main () =\n  let buf = @mutableBuffer.new ()\n  let f = forkWith buf (\\b -> @mutableBuffer.len b)\n  let _ = @fiber.join f\n  ()\n" "MutableBuffer"
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "accepts freeze immutable values, Queue/PubSub/Ref, local mutables inside Fiber, and immutable generic helpers" =
+  (
+    let _ = flAssertAccepted "ok-freeze" "" "pub fn main () =\n  let arr = @mutableArray.new ()\n  let _ = @mutableArray.push arr 1\n  let frozen = @mutableArray.toArray arr\n  let buf = @mutableBuffer.new ()\n  let _ = @mutableBuffer.pushStr buf \"hi\"\n  let s = @mutableBuffer.toString buf\n  let f = @fiber.fork (\\() -> @array.len frozen + @str.len s)\n  let _ = @fiber.join f\n  ()\n"
+    let _ = flAssertAccepted "ok-sync-prims" "import {\n  \"std/pubsub\" as @pubsub\n}\n" "pub fn main () =\n  let q = @queue.unbounded ()\n  let r = @ref.new 0\n  let ps = @pubsub.make ()\n  let f = @fiber.fork (\\() ->\n    let _ = @ref.inc r\n    let _ = @queue.offer q 42\n    @pubsub.publish ps 7)\n  let _ = @fiber.join f\n  ()\n"
+    let _ = flAssertAccepted "ok-local-inside" "" "@fiber_local\npub(all) record LocalScratch { raw : Int }\npub fn main () =\n  let f = @fiber.fork (\\() ->\n    let buf = @mutableBuffer.new ()\n    let _ = @mutableBuffer.pushStr buf \"local\"\n    let sc = LocalScratch { raw = @mutableBuffer.len buf }\n    sc.raw)\n  let _ = @fiber.join f\n  ()\n"
+    flAssertAccepted "ok-generic-immut" "" "fn forkWith : a -> (a -> b) -> Fiber b\nfn forkWith x f = @fiber.fork (\\() -> f x)\npub fn main () =\n  let f = forkWith 41 (\\n -> n + 1)\n  let _ = @fiber.join f\n  ()\n"
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "cross-package @fiber_local type is enforced both fresh and after .iface roundtrip" =
+  (
+    let dir = flMkTmpDir "cross-pkg"
+    let _ = @fs.mkdirAll (dir ++ "/lib")
+    let _ = @fs.mkdirAll (dir ++ "/app")
+    let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"flcross\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (dir ++ "/lib/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (dir ++ "/lib/lib.tky") "@fiber_local\npub record Token { id : Int }\npub fn makeToken : Int -> Token\npub fn makeToken n = Token { id = n }\npub fn tokenId : Token -> Int\npub fn tokenId t = t.id\n"
+    let _ = @fs.writeFile (dir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"flcross/lib\" as @lib\n}\n"
+    let _ = @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () =\n  let tok = @lib.makeToken 7\n  let f = @fiber.fork (\\() -> @lib.tokenId tok)\n  let _ = @fiber.join f\n  ()\n"
+    let freshRes =
+      (
+        let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+        let _ = checkWorkspaceWithMode g ModeNormal
+        Ok ()
+      ) |> catch | IoError { message } -> Err message
+    let _ =
+      match freshRes with
+        | Ok () -> @test.assertEq "expected cross-pkg TKY-TYPE-007" ""
+        | Err msg ->
+          let _ = @test.assertTrue (@str.contains msg "TKY-TYPE-007")
+          @test.assertTrue (@str.contains msg "Token (@fiber_local)")
+    let _ = @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () =\n  let tok = @lib.makeToken 7\n  let _ = @lib.tokenId tok\n  ()\n"
+    let gOk = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+    let inc1 = checkWorkspaceIncremental gOk ModeNormal (@mutableMap.new ()) (@mutableMap.new ()) true
+    let libPkg = @list.get inc1.ws.packages 0
+    let libRaw = serializePkgIface libPkg 0 0 (@mutableMap.getOr inc1.pkgOutErrTag libPkg.path 0) (@mutableMap.getOr inc1.pkgOutCapSlot libPkg.path 0) [] []
+    let ifaceFile = dir ++ "/lib.iface"
+    let _ = @fs.writeFile ifaceFile libRaw
+    let ifacePaths = @mutableMap.new ()
+    let _ = @mutableMap.set ifacePaths libPkg.path ifaceFile
+    let _ = @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () =\n  let tok = @lib.makeToken 7\n  let f = @fiber.fork (\\() -> @lib.tokenId tok)\n  let _ = @fiber.join f\n  ()\n"
+    let incRes =
+      (
+        let g2 = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+        let _ = checkWorkspaceIncremental g2 ModeNormal (@mutableMap.new ()) ifacePaths false
+        Ok ()
+      ) |> catch | IoError { message } -> Err message
+    let _ = flRmTmpDir dir
+    match incRes with
+      | Ok () -> @test.assertEq "expected cached cross-pkg TKY-TYPE-007" ""
+      | Err msg ->
+        let _ = @test.assertTrue (@str.contains msg "TKY-TYPE-007")
+        @test.assertTrue (@str.contains msg "Token (@fiber_local)")
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "rejects @fiber_local captures and return types across @array.parallelFill, parallelMap, and parallelMapWithIndex" =
+  (
+    let _ = flAssertRejected "par-fill-cap-mut-arr" "" "pub fn main () =\n  let acc = @mutableArray.new ()\n  let _ = @array.parallelFill 16 (\\i ->\n    let _ = @mutableArray.push acc i\n    i)\n  ()\n" "MutableArray"
+    let _ = flAssertRejected "par-fill-cap-mut-buf" "" "pub fn main () =\n  let buf = @mutableBuffer.new ()\n  let _ = @array.parallelFill 16 (\\i ->\n    let _ = @mutableBuffer.pushByte buf 65\n    i)\n  ()\n" "MutableBuffer"
+    let _ = flAssertRejected "par-fill-ret-fl" "" "@fiber_local\npub(all) record LocalCell { v : Int }\npub fn main () =\n  let _ = @array.parallelFill 16 (\\i -> LocalCell { v = i })\n  ()\n" "LocalCell (@fiber_local)"
+    let _ = flAssertRejected "par-map-cap-mut-map" "" "pub fn main () =\n  let m = @mutableMap.new ()\n  let xs = @array.fromList [1, 2, 3]\n  let _ = @array.parallelMap (\\x ->\n    let _ = @mutableMap.set m \"k\" x\n    x) xs\n  ()\n" "MutableMap"
+    let _ = flAssertRejected "par-map-ret-mut-arr" "" "pub fn main () =\n  let xs = @array.fromList [1, 2, 3]\n  let _ = @array.parallelMap (\\x ->\n    let a = @mutableArray.new ()\n    let _ = @mutableArray.push a x\n    a) xs\n  ()\n" "MutableArray"
+    let _ = flAssertRejected "par-map-idx-cap-fl" "" "@fiber_local\npub(all) record LocalCtx { id : Int }\npub fn main () =\n  let c = LocalCtx { id = 9 }\n  let xs = @array.fromList [1, 2, 3]\n  let _ = @array.parallelMapWithIndex (\\i x -> i + x + c.id) xs\n  ()\n" "LocalCtx (@fiber_local)"
+    let _ = flAssertRejected "par-map-idx-ret-mut-buf" "" "pub fn main () =\n  let xs = @array.fromList [1, 2, 3]\n  let _ = @array.parallelMapWithIndex (\\i x ->\n    let b = @mutableBuffer.new ()\n    let _ = @mutableBuffer.pushByte b (i + x)\n    b) xs\n  ()\n" "MutableBuffer"
+    let _ = flAssertRejected "par-fill-chunked-cap" "" "pub fn main () =\n  let acc = @mutableArray.new ()\n  let _ = @array.parallelFillChunked 4 16 (\\i ->\n    let _ = @mutableArray.push acc i\n    i)\n  ()\n" "MutableArray"
+    let _ = flAssertRejected "par-map-chunked-ret" "" "pub fn main () =\n  let xs = @array.fromList [1, 2, 3]\n  let _ = @array.parallelMapChunked 2 (\\_ -> @mutableBuffer.new ()) xs\n  ()\n" "MutableBuffer"
+    flAssertAccepted "par-pure-ok" "" "pub fn main () =\n  let a = @array.parallelFill 16 (\\i -> i * 2)\n  let b = @array.parallelMap (\\x -> x + 1) a\n  let c = @array.parallelMapWithIndex (\\i x -> i + x) b\n  let _ = @array.len c\n  ()\n"
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
