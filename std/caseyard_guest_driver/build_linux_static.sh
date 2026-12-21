@@ -3,23 +3,29 @@ set -euo pipefail
 
 DRIVER_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$DRIVER_DIR/../.." && pwd)"
-OUT_DIR="$DRIVER_DIR/target"
-OUT_C="$OUT_DIR/caseyard_guest_driver.c"
-OUT_BIN="$OUT_DIR/caseyard-guest-driver-linux-aarch64"
+OUT_DIR="${OUT_DIR:-$DRIVER_DIR/target}"
+OUT_BIN="${OUT_BIN:-$OUT_DIR/caseyard-guest-driver-linux-aarch64}"
+TRIPLE="${TRIPLE:-aarch64-unknown-linux-musl}"
+BACKEND="${TKY_BACKEND:-c}"
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$(dirname "$OUT_BIN")"
 
-TKY_STD_DIR="$REPO_ROOT/std" "$REPO_ROOT/_build/bin/tky" emit-c "$DRIVER_DIR" "$OUT_C"
+TKY_ARGS=(build --backend "$BACKEND" --release --triple "$TRIPLE" "$DRIVER_DIR" -o "$OUT_BIN")
+if [ -n "${CC:-}" ]; then
+  TKY_ARGS+=(--cc "$CC")
+fi
 
-/nix/var/nix/profiles/default/bin/nix shell nixpkgs#zig --command \
-  zig cc -target aarch64-linux-musl -static -std=c11 -O2 \
-  -D_GNU_SOURCE -Wl,-z,noexecstack \
-  -I "$REPO_ROOT/crates/tky-runtime/csrc" \
-  "$OUT_C" \
-  "$DRIVER_DIR/guest_sys.c" \
-  "$REPO_ROOT/crates/tky-runtime/csrc/tky_rt.c" \
-  "$REPO_ROOT/crates/tky-runtime/csrc/tky_ctx_switch.S" \
-  -lpthread -o "$OUT_BIN"
+export TKY_STD_DIR="$REPO_ROOT/std"
+export TKY_RT_INCLUDE_DIR="$REPO_ROOT/crates/tky-runtime/csrc"
+export TKY_RT_LIB_PATH="$REPO_ROOT/target/release/libtky_rt.a"
+export TKY_CRANELIFT_EMIT_BIN="$REPO_ROOT/target/release/tky-cranelift-emit"
+
+if [ -n "${CC:-}" ] || command -v zig >/dev/null 2>&1; then
+  "$REPO_ROOT/_build/bin/tky" "${TKY_ARGS[@]}"
+else
+  /nix/var/nix/profiles/default/bin/nix shell nixpkgs#zig --command \
+    "$REPO_ROOT/_build/bin/tky" "${TKY_ARGS[@]}"
+fi
 
 file "$OUT_BIN"
 wc -c "$OUT_BIN"

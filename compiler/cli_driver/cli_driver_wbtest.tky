@@ -185,6 +185,8 @@ fn makeTestBuildOpts dir target backend release emitJs =
     dir = dir,
     target = target,
     backend = backend,
+    triple = "",
+    cc = "",
     outPath = "",
     emitHeader = None,
     emitJs = emitJs,
@@ -526,6 +528,146 @@ test "tky clean flags and --no-cache bypass behave accurately" =
       let _ = @test.assertEq c3Rc 0
       let _ = @test.assertEq (@fs.exists (ws ++ "/_build")) false
       let _ = @test.assertEq (@fs.exists cacheDir) false
+
+      let _ = @proc.run "/bin/rm" ["-rf", base]
+      true
+    ) |> catch
+      | IoError { message } ->
+        let _ = @io.eprintln message
+        false
+  @test.assertTrue ok
+
+test "cross-compile CLI parses --triple/--cc, gates codesign, and enforces schema" =
+  let parsed = parseDriverArgs (DriverEnv {
+    argv = @array.fromList ["build", "--triple", "x86_64-unknown-linux-musl", "--cc", "/custom/cc", "--dry-run"],
+    env = @map.empty (),
+    config = @map.empty ()
+  })
+  let parseOk =
+    match parsed with
+      | ParseOk g cmd ->
+        match cmd with
+          | CmdBuild bo ->
+            g.dryRun && bo.triple == "x86_64-unknown-linux-musl" && bo.cc == "/custom/cc"
+          | _ -> false
+      | _ -> false
+  let _ = @test.assertTrue parseOk
+  let _ = @test.assertTrue (shouldCodesignForTriple "aarch64-apple-darwin")
+  let _ = @test.assertTrue (shouldCodesignForTriple "x86_64-apple-darwin")
+  let _ = @test.assertEq (shouldCodesignForTriple "x86_64-unknown-linux-musl") false
+  let _ = @test.assertEq (shouldCodesignForTriple "aarch64-unknown-linux-musl") false
+  let schema = renderCliSchema ()
+  let _ = @test.assertTrue (@str.contains schema "\"triple\"")
+  @test.assertTrue (@str.contains schema "\"cc\"")
+
+fn runTkyWithCustomEnv : String -> String -> String -> String -> List String -> (Int, String, String) ! [IoError] with { Proc }
+fn runTkyWithCustomEnv tkyBin cacheDir customPath customCc args =
+  let cmdArgs = @mutableArray.new ()
+  let _ = @mutableArray.push cmdArgs "-c"
+  let _ = @mutableArray.push cmdArgs "cdir=\"$1\"; cpath=\"$2\"; ccc=\"$3\"; bin=\"$4\"; shift 4; PATH=\"$cpath\" CC=\"$ccc\" TKY_CACHE_DIR=\"$cdir\" exec \"$bin\" \"$@\""
+  let _ = @mutableArray.push cmdArgs "_"
+  let _ = @mutableArray.push cmdArgs cacheDir
+  let _ = @mutableArray.push cmdArgs customPath
+  let _ = @mutableArray.push cmdArgs customCc
+  let _ = @mutableArray.push cmdArgs tkyBin
+  let _ = appendStrings args 0 (@list.len args) cmdArgs
+  @proc.capture "/bin/sh" (@mutableArray.toList cmdArgs)
+
+test "cross-compile toolchain paths: host without zig, missing cross error, mock --cc ELF & cache reuse" =
+  let ok =
+    (
+      let tkyBin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+      let (mkRc, mkOut, _) = @proc.capture "/usr/bin/mktemp" ["-d", "/tmp/tky-xtriple-test-XXXXXXXXXX"]
+      let _ = @test.assertEq mkRc 0
+      let base = @str.trim mkOut
+      let cacheDir = base ++ "/shared_cache"
+      let wtAlpha = base ++ "/wt_alpha"
+      let wtBeta = base ++ "/wt_beta"
+      let _ = writeMultiPkgFixture wtAlpha
+
+      -- 1. Host build succeeds with empty CC and PATH=/usr/bin:/bin (no zig)
+      let (hRc, _, hErr) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" ["build", "--backend", "cranelift", wtAlpha]
+      let _ = @test.assertEq hRc 0
+      let _ = if hRc != 0 then @io.eprintln hErr else ()
+      let (hRunRc, hRunOut, _) = @proc.capture (wtAlpha ++ "/_build/xwt_demo") []
+      let _ = @test.assertEq hRunRc 0
+      let _ = @test.assertEq (@str.trim hRunOut) "42"
+
+      -- 2. Cross build without CC and without zig fails with actionable message
+      let (fRc, fOut, fErr) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" ["build", "--triple", "x86_64-unknown-linux-musl", wtAlpha]
+      let _ = @test.assertTrue (fRc != 0)
+      let combinedErr = fOut ++ "\n" ++ fErr
+      let _ = @test.assertTrue (@str.contains combinedErr "クロスリンクには --cc / CC の指定、または zig の導入が必要です")
+      let _ = @test.assertTrue (@str.contains combinedErr "x86_64-unknown-linux-musl")
+
+      -- 3. Deterministic mock --cc records argv and emits dummy .o/.a/bin while Cranelift emits real ELF .o
+      let mockCc = base ++ "/mock_cc.sh"
+      let mockLog = base ++ "/mock_cc.log"
+      let mockScript =
+        "#!/bin/sh\n"
+          ++ "printf '%s\\n' \"$*\" >> \"" ++ mockLog ++ "\"\n"
+          ++ "out=\"\"\n"
+          ++ "while [ $# -gt 0 ]; do\n"
+          ++ "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\n"
+          ++ "done\n"
+          ++ "if [ -n \"$out\" ]; then printf 'MOCK' > \"$out\"; fi\n"
+          ++ "exit 0\n"
+      let _ = @fs.writeFile mockCc mockScript
+      let _ = @proc.run "/bin/chmod" ["+x", mockCc]
+
+      -- 3a. Cross build x86_64-unknown-linux-musl in wt_alpha
+      let (xRcA, xOutA, xErrA) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" [
+        "build", "--backend", "cranelift", "--triple", "x86_64-unknown-linux-musl", "--cc", mockCc,
+        "--build-stats", "--json", wtAlpha
+      ]
+      let _ = @test.assertEq xRcA 0
+      let _ = if xRcA != 0 then @io.eprintln xErrA else ()
+      let _ = @test.assertTrue (@str.contains xOutA "\"packages_cached\":0")
+      let logText = @fs.readFile mockLog
+      let _ = @test.assertTrue (@str.contains logText "-static")
+      let _ = @test.assertTrue (@str.contains logText "-Wl,-z,noexecstack")
+      let _ = @test.assertTrue (@str.contains logText "-lpthread")
+      let _ = @test.assertTrue (@str.contains logText (cacheDir ++ "/v1/rt/tky_rt_x86_64_unknown_linux_musl_"))
+      let (rtX64Rc, rtX64Out, _) = @proc.capture "/usr/bin/find" [cacheDir ++ "/v1/rt", "-name", "tky_rt_x86_64_unknown_linux_musl_*.o"]
+      let _ = @test.assertEq rtX64Rc 0
+      let _ = @test.assertTrue (@str.len (@str.trim rtX64Out) > 0)
+      let (objX64Rc, objX64Out, _) = @proc.capture "/usr/bin/find" [cacheDir ++ "/v1/objs", "-name", "*.o"]
+      let _ = @test.assertEq objX64Rc 0
+      let _ = @test.assertTrue (@str.len (@str.trim objX64Out) > 0)
+      let (fileX64Rc, fileX64Out, _) = @proc.capture "/bin/sh" ["-c", "file \"$1\"/*.o \"$1\"/*/*.o 2>/dev/null || true", "_", cacheDir ++ "/v1/objs"]
+      let _ = @test.assertEq fileX64Rc 0
+      let _ = @test.assertTrue (@str.contains fileX64Out "ELF 64-bit LSB relocatable, x86-64")
+
+      -- 3b. Cross build aarch64-unknown-linux-musl in wt_alpha (coexists with host & x86_64)
+      let (aRcA, aOutA, aErrA) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" [
+        "build", "--backend", "cranelift", "--triple", "aarch64-unknown-linux-musl", "--cc", mockCc,
+        "--build-stats", "--json", wtAlpha
+      ]
+      let _ = @test.assertEq aRcA 0
+      let _ = if aRcA != 0 then @io.eprintln aErrA else ()
+      let _ = @test.assertTrue (@str.contains aOutA "\"packages_cached\":0")
+      let (rtArmRc, rtArmOut, _) = @proc.capture "/usr/bin/find" [cacheDir ++ "/v1/rt", "-name", "tky_rt_aarch64_unknown_linux_musl_*.o"]
+      let _ = @test.assertEq rtArmRc 0
+      let _ = @test.assertTrue (@str.len (@str.trim rtArmOut) > 0)
+      let (_, fileArmOut, _) = @proc.capture "/bin/sh" ["-c", "file \"$1\"/*.o 2>/dev/null || true", "_", cacheDir ++ "/v1/objs"]
+      let _ = @test.assertTrue (@str.contains fileArmOut "ELF 64-bit LSB relocatable, ARM aarch64")
+      let _ = @test.assertTrue (@str.contains fileArmOut "ELF 64-bit LSB relocatable, x86-64")
+      let _ = @test.assertTrue (@str.contains fileArmOut "Mach-O 64-bit object arm64")
+
+      -- 3c. Cross-worktree reuse for x86_64-unknown-linux-musl in wt_beta -> 0 packages compiled
+      let _ = @fs.mkdirAll wtBeta
+      let (cpRc, _, _) = @proc.capture "/bin/cp" ["-R", wtAlpha ++ "/tky.mod", wtAlpha ++ "/mid", wtAlpha ++ "/app", wtBeta ++ "/"]
+      let _ = @test.assertEq cpRc 0
+      let (xRcB, xOutB, xErrB) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" [
+        "build", "--backend", "cranelift", "--triple", "x86_64-unknown-linux-musl", "--cc", mockCc,
+        "--build-stats", "--json", wtBeta
+      ]
+      let _ = @test.assertEq xRcB 0
+      let _ = if xRcB != 0 then @io.eprintln xErrB else ()
+      let _ = @test.assertTrue (@str.contains xOutB "\"packagesCompiled\":0")
+      let (tmpRc, tmpOut, _) = @proc.capture "/usr/bin/find" [cacheDir, "-name", "*.tmp.*"]
+      let _ = @test.assertEq tmpRc 0
+      let _ = @test.assertEq (@str.trim tmpOut) ""
 
       let _ = @proc.run "/bin/rm" ["-rf", base]
       true

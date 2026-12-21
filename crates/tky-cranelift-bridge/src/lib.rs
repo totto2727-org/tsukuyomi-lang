@@ -71,12 +71,8 @@ fn set_last_result(msg: &str) -> *const c_char {
     })
 }
 
-/// Compile a parsed `MirWireProgram` for an explicit target `Triple` (used for cross-target verification).
-pub fn emit_object_for_triple(
-    program: &MirWireProgram,
-    triple: &Triple,
-    object_path: &Path,
-) -> Result<usize, String> {
+/// Build an `OwnedTargetIsa` and resolved `Triple` for an explicit target `Triple`.
+pub fn build_isa_for_triple(triple: &Triple) -> Result<(OwnedTargetIsa, Triple), String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "speed")
@@ -90,16 +86,28 @@ pub fn emit_object_for_triple(
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("failed to build TargetIsa for {}: {}", triple, e))?;
+    Ok((isa, triple.clone()))
+}
 
-    let mut obj = NativeObjectEmitter::new(triple)?;
-    {
-        let mut compiler = ProgramCompiler::new(&isa, &mut obj);
-        compiler.compile_program(program)?;
-    }
+/// Compile a parsed `MirWireProgram` for an explicit target `Triple` (used for cross-target verification).
+pub fn emit_object_for_triple(
+    program: &MirWireProgram,
+    triple: &Triple,
+    object_path: &Path,
+) -> Result<usize, String> {
+    let (isa, resolved_triple) = build_isa_for_triple(triple)?;
+    emit_object_with_isa(&isa, &resolved_triple, program, object_path)
+}
 
-    let bytes = obj.finish()?;
-    write_bytes_atomic(object_path, &bytes)?;
-    Ok(bytes.len())
+/// Parse a `MirWireProgram` JSON string and emit an object file for an explicit target `Triple`.
+pub fn emit_object_from_json_for_triple(
+    mir_json: &str,
+    triple: &Triple,
+    object_path: &Path,
+) -> Result<usize, String> {
+    let program: MirWireProgram = serde_json::from_str(mir_json)
+        .map_err(|e| format!("invalid MirWireProgram JSON: {}", e))?;
+    emit_object_for_triple(&program, triple, object_path)
 }
 
 /// Build the host `OwnedTargetIsa` and `Triple` once so multi-object compilation reuses it.
@@ -1224,6 +1232,107 @@ mod tests {
         assert!(run.status.success(), "stderr={}", stderr);
         assert_eq!(stdout, "42\n");
         assert!(!stderr.contains("PERCEUS RC LEAK"), "stderr={}", stderr);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cross_triple_elf_x86_64_and_aarch64_emit_valid_objects() {
+        let tmp_dir = std::env::temp_dir().join(format!("tky_cl_xtriple_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+
+        let mir_json = r#"{
+          "module_name": "cross_triple_test",
+          "entry_fn": "tky_entry_main",
+          "functions": [
+            {
+              "symbol": "tky_fn_cross_add",
+              "params": ["p0", "p1"],
+              "locals_count": 3,
+              "ret_local": 2,
+              "is_fast": true,
+              "param_tys": ["Int", "Int"],
+              "ret_ty": "Int",
+              "local_tys": ["Int", "Int", "Int"],
+              "invariant_obj_params": [false, false],
+              "borrowed_param": [-1, -1],
+              "body": [
+                { "op": "AssignCopy", "dst": 0, "src": { "kind": "Param", "index": 0 } },
+                { "op": "AssignCopy", "dst": 1, "src": { "kind": "Param", "index": 1 } },
+                { "op": "Binary", "dst": 2, "binop": "Add", "lhs": 0, "rhs": 1 }
+              ]
+            },
+            {
+              "symbol": "tky_entry_main",
+              "params": [],
+              "locals_count": 6,
+              "ret_local": 5,
+              "body": [
+                { "op": "ConstString", "dst": 0, "value": "hello cross" },
+                { "op": "CallBuiltin", "dst": 1, "builtin": "IoPrintln", "args": [0] },
+                { "op": "ConstInt", "dst": 2, "value": 20 },
+                { "op": "ConstInt", "dst": 3, "value": 22 },
+                { "op": "CallDirect", "dst": 4, "symbol": "tky_fn_cross_add", "args": [2, 3] },
+                { "op": "CallBuiltin", "dst": 1, "builtin": "IntToString", "args": [4] },
+                { "op": "CallBuiltin", "dst": 1, "builtin": "IoPrintln", "args": [1] },
+                { "op": "ConstUnit", "dst": 5 }
+              ]
+            }
+          ]
+        }"#;
+        let program: MirWireProgram = serde_json::from_str(mir_json).expect("parse mir json");
+
+        let elf_cases = [
+            ("x86_64-unknown-linux-musl", 62u16, "x64.o", "x64_isa.o"),
+            (
+                "aarch64-unknown-linux-musl",
+                183u16,
+                "arm64.o",
+                "arm64_isa.o",
+            ),
+        ];
+        for (triple_str, expected_machine, name_direct, name_isa) in elf_cases {
+            let triple: Triple = triple_str.parse().expect("parse ELF triple");
+            let obj_direct = tmp_dir.join(name_direct);
+            let n_direct =
+                emit_object_for_triple(&program, &triple, &obj_direct).expect("emit direct ELF");
+            assert!(n_direct > 64);
+            let raw = fs::read(&obj_direct).expect("read ELF bytes");
+            assert_eq!(&raw[0..4], b"\x7fELF", "triple={}", triple_str);
+            assert_eq!(raw[4], 2, "ELF64 required for {}", triple_str);
+            assert_eq!(raw[5], 1, "little-endian required for {}", triple_str);
+            let e_machine = u16::from_le_bytes([raw[18], raw[19]]);
+            assert_eq!(e_machine, expected_machine, "triple={}", triple_str);
+
+            let (isa, resolved) = build_isa_for_triple(&triple).expect("build_isa_for_triple");
+            let obj_isa = tmp_dir.join(name_isa);
+            let n_isa = emit_object_from_json_with_isa(&isa, &resolved, mir_json, &obj_isa)
+                .expect("emit via prebuilt ISA");
+            assert!(n_isa > 64);
+            let raw_isa = fs::read(&obj_isa).expect("read ISA ELF bytes");
+            assert_eq!(&raw_isa[0..4], b"\x7fELF");
+            assert_eq!(
+                u16::from_le_bytes([raw_isa[18], raw_isa[19]]),
+                expected_machine
+            );
+        }
+
+        let macho_cases = [
+            ("x86_64-apple-darwin", 0x0100_0007u32, "mac_x64.o"),
+            ("aarch64-apple-darwin", 0x0100_000cu32, "mac_arm64.o"),
+        ];
+        for (triple_str, expected_cputype, name_obj) in macho_cases {
+            let triple: Triple = triple_str.parse().expect("parse Mach-O triple");
+            let obj_path = tmp_dir.join(name_obj);
+            let n = emit_object_for_triple(&program, &triple, &obj_path).expect("emit Mach-O");
+            assert!(n > 32);
+            let raw = fs::read(&obj_path).expect("read Mach-O bytes");
+            let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let cputype = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            assert_eq!(magic, 0xfeed_facf, "Mach-O 64 magic for {}", triple_str);
+            assert_eq!(cputype, expected_cputype, "cputype for {}", triple_str);
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
