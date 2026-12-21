@@ -1287,8 +1287,8 @@ fn decodeCompressedBlock buf pos blockSize fst out frameOutStart =
 
 -- ---- Block & Multi-Frame Decoding ----
 
-fn decodeZstdBlocksBuf : MutableBuffer -> Int -> Int -> ZstdFrameState -> MutableBuffer -> Int -> Result Int CompressError
-fn decodeZstdBlocksBuf buf pos n fst out frameOutStart =
+fn decodeZstdBlocksBuf : MutableBuffer -> Int -> Int -> ZstdFrameState -> MutableBuffer -> Int -> Int -> Result Int CompressError
+fn decodeZstdBlocksBuf buf pos n fst out frameOutStart maxBytes =
   if pos + 3 > n then
     Err (mkErr UnexpectedEof "truncated Zstd block header")
   else
@@ -1305,26 +1305,33 @@ fn decodeZstdBlocksBuf buf pos n fst out frameOutStart =
     else if blockType == 0 then
       if payloadPos + blockSize > n then
         Err (mkErr UnexpectedEof "truncated Zstd raw block")
+      else if @mutableBuffer.len out + blockSize > maxBytes then
+        Err (mkErr LengthMismatch "Zstd decompressed output exceeds maximum allowed size")
       else
         let _ = zCopyBufSlice buf payloadPos (payloadPos + blockSize) out
         let nextPos = payloadPos + blockSize
         if isLast then Ok nextPos
-        else decodeZstdBlocksBuf buf nextPos n fst out frameOutStart
+        else decodeZstdBlocksBuf buf nextPos n fst out frameOutStart maxBytes
     else if blockType == 1 then
       if payloadPos + 1 > n then
         Err (mkErr UnexpectedEof "truncated Zstd RLE block byte")
+      else if @mutableBuffer.len out + blockSize > maxBytes then
+        Err (mkErr LengthMismatch "Zstd decompressed output exceeds maximum allowed size")
       else
         let _ = zPushRleBuf out (@mutableBuffer.byteAt buf payloadPos) blockSize
         let nextPos = payloadPos + 1
         if isLast then Ok nextPos
-        else decodeZstdBlocksBuf buf nextPos n fst out frameOutStart
+        else decodeZstdBlocksBuf buf nextPos n fst out frameOutStart maxBytes
     else if blockType == 2 then
       match decodeCompressedBlock buf payloadPos blockSize fst out frameOutStart with
         | Err e -> Err e
         | Ok nextFst ->
-          let nextPos = payloadPos + blockSize
-          if isLast then Ok nextPos
-          else decodeZstdBlocksBuf buf nextPos n nextFst out frameOutStart
+          if @mutableBuffer.len out > maxBytes then
+            Err (mkErr LengthMismatch "Zstd decompressed output exceeds maximum allowed size")
+          else
+            let nextPos = payloadPos + blockSize
+            if isLast then Ok nextPos
+            else decodeZstdBlocksBuf buf nextPos n nextFst out frameOutStart maxBytes
     else
       Err (mkErr InvalidBlockType "reserved Zstd block type 3")
 
@@ -1336,8 +1343,8 @@ fn isSkippableMagic buf pos =
     @mutableBuffer.byteAt buf (pos + 2) == 77 &&
     @mutableBuffer.byteAt buf (pos + 3) == 24
 
-fn decodeZstdFramesLoop : MutableBuffer -> Int -> Int -> Int -> MutableBuffer -> Result Unit CompressError
-fn decodeZstdFramesLoop buf pos n frameCount out =
+fn decodeZstdFramesLoop : MutableBuffer -> Int -> Int -> Int -> MutableBuffer -> Int -> Result Unit CompressError
+fn decodeZstdFramesLoop buf pos n frameCount out maxBytes =
   if pos >= n then
     if frameCount == 0 then
       Err (mkErr UnexpectedEof "Zstd input is empty")
@@ -1353,7 +1360,7 @@ fn decodeZstdFramesLoop buf pos n frameCount out =
       if pos + 8 + skipLen > n then
         Err (mkErr UnexpectedEof "truncated Zstd skippable frame payload")
       else
-        decodeZstdFramesLoop buf (pos + 8 + skipLen) n (frameCount + 1) out
+        decodeZstdFramesLoop buf (pos + 8 + skipLen) n (frameCount + 1) out maxBytes
   else if pos + 8 > n then
     Err (mkErr UnexpectedEof "Zstd frame shorter than minimum header")
   else if @mutableBuffer.byteAt buf pos != zstdMagic0 () ||
@@ -1409,32 +1416,44 @@ fn decodeZstdFramesLoop buf pos n frameCount out =
               let hi = readZstdU32LEBuf buf (fcsPos + 4)
               (true, @binary.fromLimbs64 hi lo)
           let frameOutStart = @mutableBuffer.len out
-          match decodeZstdBlocksBuf buf hdrEnd n (initFrameState ()) out frameOutStart with
-            | Err e -> Err e
-            | Ok endPos ->
-              let decodedLen = @mutableBuffer.len out - frameOutStart
-              if hasFcs && decodedLen != expectedLen then
-                Err (mkErr LengthMismatch "Zstd frame content size mismatch")
-              else if checksumFlag then
-                if endPos + 4 > n then
-                  Err (mkErr UnexpectedEof "truncated Zstd content checksum")
-                else
-                  let expectedChk = readZstdU32LEBuf buf endPos
-                  let actualChk = xxhash64Low32BufRange out frameOutStart (@mutableBuffer.len out)
-                  if actualChk != expectedChk then
-                    Err (mkErr ChecksumMismatch "Zstd xxHash64 content checksum mismatch")
+          if hasFcs && (expectedLen < 0 || frameOutStart + expectedLen > maxBytes) then
+            Err (mkErr LengthMismatch "Zstd frame content size exceeds maximum allowed size")
+          else
+            match decodeZstdBlocksBuf buf hdrEnd n (initFrameState ()) out frameOutStart maxBytes with
+              | Err e -> Err e
+              | Ok endPos ->
+                let decodedLen = @mutableBuffer.len out - frameOutStart
+                if hasFcs && decodedLen != expectedLen then
+                  Err (mkErr LengthMismatch "Zstd frame content size mismatch")
+                else if checksumFlag then
+                  if endPos + 4 > n then
+                    Err (mkErr UnexpectedEof "truncated Zstd content checksum")
                   else
-                    decodeZstdFramesLoop buf (endPos + 4) n (frameCount + 1) out
-              else
-                decodeZstdFramesLoop buf endPos n (frameCount + 1) out
+                    let expectedChk = readZstdU32LEBuf buf endPos
+                    let actualChk = xxhash64Low32BufRange out frameOutStart (@mutableBuffer.len out)
+                    if actualChk != expectedChk then
+                      Err (mkErr ChecksumMismatch "Zstd xxHash64 content checksum mismatch")
+                    else
+                      decodeZstdFramesLoop buf (endPos + 4) n (frameCount + 1) out maxBytes
+                else
+                  decodeZstdFramesLoop buf endPos n (frameCount + 1) out maxBytes
+
+pub fn zstdDecompressBufWithLimit : MutableBuffer -> Int -> Result MutableBuffer CompressError
+pub fn zstdDecompressBufWithLimit buf maxBytes =
+  if maxBytes < 0 then
+    Err (mkErr LengthMismatch "Zstd output limit must be non-negative")
+  else
+    let n = @mutableBuffer.len buf
+    let initCap = if n < 64 then 64 else n * 2
+    let cappedCap = if initCap > maxBytes then maxBytes else initCap
+    let out = @mutableBuffer.withCapacity cappedCap
+    match decodeZstdFramesLoop buf 0 n 0 out maxBytes with
+      | Err e -> Err e
+      | Ok () -> Ok out
 
 pub fn zstdDecompressBuf : MutableBuffer -> Result MutableBuffer CompressError
 pub fn zstdDecompressBuf buf =
-  let n = @mutableBuffer.len buf
-  let out = @mutableBuffer.withCapacity (if n < 64 then 64 else n * 2)
-  match decodeZstdFramesLoop buf 0 n 0 out with
-    | Err e -> Err e
-    | Ok () -> Ok out
+  zstdDecompressBufWithLimit buf (defaultMaxDecompressBytes ())
 
 pub fn zstdDecompressBufEffect : MutableBuffer -> MutableBuffer ! [CompressError]
 pub fn zstdDecompressBufEffect buf = orRaise (zstdDecompressBuf buf)

@@ -76,6 +76,23 @@ static pthread_key_t g_tls_key;
 static pthread_once_t g_tls_key_once = PTHREAD_ONCE_INIT;
 static _Thread_local TkyTlsState* tl_state = NULL;
 
+/*
+ * Prevent LLVM -O3 from hoisting the TLS address of `tl_state` across
+ * `fiber_yield_to_sched` when a Fiber migrates between OS worker threads.
+ * Every read of `tl_state` MUST go through this `noinline` barrier helper.
+ */
+static __attribute__((noinline)) TkyTlsState* tky_tls_load_raw(void) {
+    TkyTlsState* tls = tl_state;
+    __asm__ volatile("" : "+r"(tls) : : "memory");
+    return tls;
+}
+
+static __attribute__((noinline)) void tky_tls_store_raw(TkyTlsState* tls) {
+    __asm__ volatile("" : "+r"(tls) : : "memory");
+    tl_state = tls;
+    __asm__ volatile("" : : : "memory");
+}
+
 static void tky_tls_drain_freelists(TkyTlsState* tls) {
     for (int c = 1; c < TKY_POOL_CLASSES; c++) {
         TkyFreeNode* node = (TkyFreeNode*)tls->freelists[c];
@@ -112,7 +129,7 @@ static void tky_tls_flush_and_unregister(TkyTlsState* tls) {
 
 static void tky_tls_destroy(void* ptr) {
     TkyTlsState* tls = (TkyTlsState*)ptr;
-    tl_state = NULL;
+    tky_tls_store_raw(NULL);
     tky_tls_flush_and_unregister(tls);
     free(tls);
 }
@@ -125,7 +142,7 @@ static __attribute__((noinline)) TkyTlsState* tky_tls_init_slow(void) {
     pthread_once(&g_tls_key_once, init_tls_key);
     TkyTlsState* tls = (TkyTlsState*)pthread_getspecific(g_tls_key);
     if (tls != NULL) {
-        tl_state = tls;
+        tky_tls_store_raw(tls);
         return tls;
     }
     tls = (TkyTlsState*)calloc(1, sizeof(TkyTlsState));
@@ -143,12 +160,12 @@ static __attribute__((noinline)) TkyTlsState* tky_tls_init_slow(void) {
     tls->registered = true;
     pthread_mutex_unlock(&g_tls_mu);
     pthread_setspecific(g_tls_key, tls);
-    tl_state = tls;
+    tky_tls_store_raw(tls);
     return tls;
 }
 
-static inline TkyTlsState* tky_tls_get(void) {
-    TkyTlsState* tls = tl_state;
+static __attribute__((noinline)) TkyTlsState* tky_tls_get(void) {
+    TkyTlsState* tls = tky_tls_load_raw();
     if (__builtin_expect(tls != NULL, 1)) {
         return tls;
     }
@@ -156,9 +173,9 @@ static inline TkyTlsState* tky_tls_get(void) {
 }
 
 static void tky_tls_cleanup_current_thread(void) {
-    TkyTlsState* tls = tl_state;
+    TkyTlsState* tls = tky_tls_load_raw();
     if (!tls) return;
-    tl_state = NULL;
+    tky_tls_store_raw(NULL);
     pthread_once(&g_tls_key_once, init_tls_key);
     pthread_setspecific(g_tls_key, NULL);
     tky_tls_flush_and_unregister(tls);
@@ -208,6 +225,10 @@ int64_t tky_cow_reuses(void) {
 }
 
 static void* tky_alloc_obj_inner(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*), bool zero_body) {
+    if (size > SIZE_MAX - sizeof(TkyObjMeta)) {
+        fprintf(stderr, "tky_rt: object allocation size overflow\n");
+        abort();
+    }
     size_t total = sizeof(TkyObjMeta) + size;
     uint8_t pc = tky_size_to_pool_class(total);
     TkyTlsState* tls = tky_tls_get();
@@ -527,9 +548,20 @@ static void* tky_alloc_aligned64(size_t size) {
 }
 
 static void tky_buf_reserve(TkyBuf* b, size_t extra) {
-    if (b->len + extra <= b->cap) return;
-    size_t ncap = b->cap == 0 ? 64 : b->cap * 2;
-    while (ncap < b->len + extra) ncap *= 2;
+    if (extra > SIZE_MAX - b->len) {
+        fprintf(stderr, "tky_rt: buffer capacity overflow\n");
+        abort();
+    }
+    size_t needed = b->len + extra;
+    if (needed <= b->cap) return;
+    size_t ncap = b->cap == 0 ? 64 : b->cap;
+    while (ncap < needed) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = needed;
+            break;
+        }
+        ncap *= 2;
+    }
     uint8_t* ndata = (uint8_t*)tky_alloc_aligned64(ncap);
     if (b->data != NULL && b->len > 0) {
         memcpy(ndata, b->data, b->len);
@@ -1972,6 +2004,10 @@ TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx)
 
 /* Slab (IBSL v1: 64-byte aligned header + 8-byte aligned payload, 64-byte pre-header for TkyObjMeta) */
 static TkySlab* tky_slab_alloc_raw(uint64_t len, uint64_t elem_size, size_t payload_bytes) {
+    if (payload_bytes > SIZE_MAX - 64U - sizeof(TkySlab)) {
+        fprintf(stderr, "tky_rt: IBSL Slab allocation size overflow\n");
+        abort();
+    }
     size_t total = 64U + sizeof(TkySlab) + payload_bytes;
     void* raw = NULL;
     if (posix_memalign(&raw, 64, total) != 0 || !raw) {
@@ -2011,6 +2047,10 @@ TkyVal tky_slab_from_list(TkyVal list) {
 }
 
 TkyVal tky_slab_from_i64_slice(const int64_t* data, uint64_t len) {
+    if (len > (uint64_t)(SIZE_MAX - 64U - sizeof(TkySlab)) / sizeof(int64_t)) {
+        fprintf(stderr, "tky_rt: IBSL Slab i64 slice length overflow\n");
+        abort();
+    }
     TkySlab* slab = tky_slab_alloc_raw(len, sizeof(int64_t), sizeof(int64_t) * (size_t)len);
     if (data != NULL && len > 0) {
         memcpy(slab->data, data, sizeof(int64_t) * (size_t)len);
@@ -2028,7 +2068,7 @@ int64_t tky_slab_len(TkyVal slab_val) {
 int64_t tky_slab_get(TkyVal slab_val, int64_t idx) {
     if (slab_val.tag == TKY_TAG_OBJ && slab_val.obj && slab_val.obj->kind == TKY_OBJ_SLAB) {
         TkySlab* s = (TkySlab*)slab_val.obj;
-        if (idx >= 0 && (uint64_t)idx < s->len) {
+        if (idx >= 0 && s->elem_size == sizeof(int64_t) && (uint64_t)idx < s->len) {
             return s->data[idx];
         }
     }
@@ -4351,10 +4391,22 @@ static int tky_kv_cmp_qsort(const void* a, const void* b) {
 /* ---- Array a (immutable, Perceus rc == 1 COW) ---- */
 
 static TkyVec* tky_arr_alloc(uint32_t kind, size_t cap) {
+    if (cap > SIZE_MAX / sizeof(TkyVal)) {
+        fprintf(stderr, "tky_rt: array capacity overflow\n");
+        abort();
+    }
     TkyVec* v = (TkyVec*)tky_alloc_obj(sizeof(TkyVec), kind, 0, tky_vec_drop);
     v->len = 0;
     v->cap = cap;
-    v->data = cap > 0 ? (TkyVal*)calloc(cap, sizeof(TkyVal)) : NULL;
+    if (cap > 0) {
+        v->data = (TkyVal*)calloc(cap, sizeof(TkyVal));
+        if (!v->data) {
+            fprintf(stderr, "tky_rt: out of memory allocating array (%zu elements)\n", cap);
+            abort();
+        }
+    } else {
+        v->data = NULL;
+    }
     return v;
 }
 
@@ -4422,8 +4474,17 @@ TkyVal tky_array_push(TkyVal arr, TkyVal val) {
         }
         TKY_RT_INC_COW_REUSE();
         if (v->len == v->cap) {
+            if (v->cap > (SIZE_MAX / sizeof(TkyVal)) / 2) {
+                fprintf(stderr, "tky_rt: array capacity overflow\n");
+                abort();
+            }
             size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
-            v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+            TkyVal* ndata = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+            if (!ndata) {
+                fprintf(stderr, "tky_rt: out of memory growing array\n");
+                abort();
+            }
+            v->data = ndata;
             v->cap = ncap;
         }
         v->data[v->len++] = tky_retain(val);
@@ -4485,10 +4546,26 @@ TkyVal tky_array_concat(TkyVal a, TkyVal b) {
             for (size_t i = 0; i < lb; i++) tky_promote_shared_val(vb->data[i]);
         }
         TKY_RT_INC_COW_REUSE();
+        if (lb > SIZE_MAX - la || (la + lb) > SIZE_MAX / sizeof(TkyVal)) {
+            fprintf(stderr, "tky_rt: array concat capacity overflow\n");
+            abort();
+        }
         if (la + lb > va->cap) {
+            size_t needed = la + lb;
             size_t ncap = va->cap == 0 ? 8 : va->cap;
-            while (ncap < la + lb) ncap *= 2;
-            va->data = (TkyVal*)realloc(va->data, ncap * sizeof(TkyVal));
+            while (ncap < needed) {
+                if (ncap > (SIZE_MAX / sizeof(TkyVal)) / 2) {
+                    ncap = needed;
+                    break;
+                }
+                ncap *= 2;
+            }
+            TkyVal* ndata = (TkyVal*)realloc(va->data, ncap * sizeof(TkyVal));
+            if (!ndata) {
+                fprintf(stderr, "tky_rt: out of memory concatenating array\n");
+                abort();
+            }
+            va->data = ndata;
             va->cap = ncap;
         }
         for (size_t i = 0; i < lb; i++) {
@@ -5389,8 +5466,17 @@ void tky_mut_array_push_slow(TkyVec* v, TkyVal val) {
         tky_promote_shared_val(val);
     }
     if (v->len == v->cap) {
+        if (v->cap > (SIZE_MAX / sizeof(TkyVal)) / 2) {
+            fprintf(stderr, "tky_rt: mutable array capacity overflow\n");
+            abort();
+        }
         size_t ncap = v->cap == 0 ? 8 : v->cap * 2;
-        v->data = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+        TkyVal* ndata = (TkyVal*)realloc(v->data, ncap * sizeof(TkyVal));
+        if (!ndata) {
+            fprintf(stderr, "tky_rt: out of memory growing mutable array\n");
+            abort();
+        }
+        v->data = ndata;
         v->cap = ncap;
     }
     v->data[v->len++] = tky_retain(val);
@@ -5907,6 +5993,10 @@ TkyVal tky_slab_alloc_bytes(int64_t byte_len) {
 
 TkyVal tky_slab_alloc_i64(int64_t len) {
     uint64_t n = len > 0 ? (uint64_t)len : 0;
+    if (n > (uint64_t)(SIZE_MAX - 64U - sizeof(TkySlab)) / sizeof(int64_t)) {
+        fprintf(stderr, "tky_rt: IBSL Slab i64 length overflow\n");
+        abort();
+    }
     TkySlab* slab = tky_slab_alloc_raw(n, sizeof(int64_t), sizeof(int64_t) * (size_t)n);
     return tky_obj(&slab->hdr);
 }

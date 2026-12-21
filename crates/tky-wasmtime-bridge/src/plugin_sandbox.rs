@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use serde::Serialize;
-use wasmtime::{Caller, Engine, Linker, Module, Store};
+use wasmtime::{Caller, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::engine::{
     BridgeError, DEFAULT_FUEL_YIELD_INTERVAL, DEFAULT_PLUGIN_FUEL_LIMIT, ModuleCache,
@@ -23,16 +23,29 @@ pub struct CheckPluginResponse {
     pub module_sha256: String,
 }
 
+/// Maximum linear memory a sandboxed `tky check` Wasm plugin may allocate (64 MiB).
+const DEFAULT_PLUGIN_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_PLUGIN_MAX_TABLE_ELEMENTS: usize = 65_536;
+
 struct PluginHostState {
     rt: Option<TkyExports>,
     logs: Vec<String>,
+    limits: StoreLimits,
 }
 
 impl PluginHostState {
     fn new() -> Self {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(DEFAULT_PLUGIN_MAX_MEMORY_BYTES)
+            .table_elements(DEFAULT_PLUGIN_MAX_TABLE_ELEMENTS)
+            .instances(8)
+            .memories(4)
+            .tables(8)
+            .build();
         Self {
             rt: None,
             logs: Vec::new(),
+            limits,
         }
     }
 }
@@ -300,6 +313,7 @@ async fn run_plugin_instance(
     add_sandbox_imports(&mut linker)?;
 
     let mut store = Store::new(engine, PluginHostState::new());
+    store.limiter(|state| &mut state.limits);
     store
         .set_fuel(fuel_limit)
         .map_err(|e| BridgeError::runtime_trap(format!("set_fuel failed: {e}")))?;
