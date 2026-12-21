@@ -519,6 +519,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("bridges/kotlin/**", "Kotlin/JNI DirectByteBuffer bridge and pthread trampoline"),
         impl.glob("crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
         impl.glob("crates/tky-tls-bridge/**", "Selective rustls + HTTP/2 + loopback transport C-ABI bridge"),
+        impl.glob("crates/tky-clipboard-bridge/**", "Selective arboard cross-platform clipboard C-ABI bridge"),
         impl.glob("crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Caseyard C-ABI bridge"),
         impl.glob("crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
         impl.glob("crates/tky-ibex-bridge/**", "Optional expo/ibex CapSec foreign ts staticlib bridge"),
@@ -528,6 +529,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh", "Kotlin/JNI DirectByteBuffer Slab, pthread trampoline, Android view host, and live_allocations == 0 E2E"),
         impl.file("crates/tky-sqlite-bridge/src/lib.rs", "SQLite bridge unit and memory/file persistence tests"),
         impl.file("crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 + loopback transport bridge unit and integration tests"),
+        impl.file("crates/tky-clipboard-bridge/src/lib.rs", "arboard cross-platform clipboard C-ABI bridge unit tests"),
+        impl.file("std/clipboard/clipboard_test.tky", "@clipboard selective-link and std/ external-binary regression guardrail tests"),
         impl.file("crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs VM snapshot/clone/exec/tar/isolation integration tests"),
         impl.file("crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
     ]

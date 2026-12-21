@@ -1491,6 +1491,182 @@ fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bri
     linker
         .func_wrap_async(
             "tky_host",
+            "fs_remove_all",
+            |mut caller: Caller<'_, CoreHostState>,
+             (path_ptr, path_len, out_ptr): (i32, i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    match remove_all_no_follow(Path::new(&path)) {
+                        Ok(()) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_UNIT,
+                                    val: 0,
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_readlink",
+            |mut caller: Caller<'_, CoreHostState>,
+             (path_ptr, path_len, out_ptr): (i32, i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    match std::fs::read_link(&path) {
+                        Ok(target) => {
+                            let target_str = target.to_string_lossy().into_owned();
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            let str_ptr =
+                                alloc_wasm_str_bytes(&mut ctx, &rt, target_str.as_bytes())
+                                    .await
+                                    .map_err(to_wasm_err)?;
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_OBJ,
+                                    val: i64::from(str_ptr),
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_chmod",
+            |mut caller: Caller<'_, CoreHostState>,
+             (path_ptr, path_len, mode, out_ptr): (i32, i32, i64, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let path = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        path_ptr as u32,
+                        path_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    match chmod_path(&path, mode) {
+                        Ok(()) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_UNIT,
+                                    val: 0,
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "fs_mkdtemp",
+            |mut caller: Caller<'_, CoreHostState>,
+             (prefix_ptr, prefix_len, out_ptr): (i32, i32, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let prefix = read_wasm_str(
+                        wasmtime::AsContext::as_context(&caller),
+                        rt.memory,
+                        prefix_ptr as u32,
+                        prefix_len as u32,
+                    )
+                    .map_err(to_wasm_err)?;
+                    match mkdtemp_path(&prefix) {
+                        Ok(created) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            let str_ptr = alloc_wasm_str_bytes(&mut ctx, &rt, created.as_bytes())
+                                .await
+                                .map_err(to_wasm_err)?;
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_OBJ,
+                                    val: i64::from(str_ptr),
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
             "env_args",
             |mut caller: Caller<'_, CoreHostState>, ()| {
                 Box::new(async move {
@@ -1503,6 +1679,92 @@ fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bri
                     Ok(ptr as i32)
                 })
             },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "env_entries",
+            |mut caller: Caller<'_, CoreHostState>, ()| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let entries: Vec<String> =
+                        std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+                    let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                    let ptr = encode_str_list(&mut ctx, &rt, &entries)
+                        .await
+                        .map_err(to_wasm_err)?;
+                    Ok(ptr as i32)
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
+            "sys_random_bytes",
+            |mut caller: Caller<'_, CoreHostState>, (count, out_ptr): (i64, i32)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    if !(0..=16 * 1024 * 1024).contains(&count) {
+                        let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                        return make_io_error(
+                            &mut ctx,
+                            &rt,
+                            "randomBytes count out of range",
+                            out_ptr as u32,
+                        )
+                        .await
+                        .map_err(to_wasm_err);
+                    }
+                    let mut raw = vec![0u8; count as usize];
+                    match fill_os_csprng(&mut raw) {
+                        Ok(()) => {
+                            let vals: Vec<i64> = raw.iter().map(|&b| i64::from(b)).collect();
+                            raw.fill(0);
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            let arr_ptr = encode_i64_array(&mut ctx, &rt, &vals)
+                                .await
+                                .map_err(to_wasm_err)?;
+                            write_val(
+                                &mut ctx,
+                                rt.memory,
+                                out_ptr as u32,
+                                TkyVal {
+                                    tag: TKY_TAG_OBJ,
+                                    val: i64::from(arr_ptr),
+                                },
+                            )
+                            .map_err(to_wasm_err)?;
+                            Ok(TKY_DONE_OK)
+                        }
+                        Err(e) => {
+                            let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                            make_io_error(&mut ctx, &rt, &e.to_string(), out_ptr as u32)
+                                .await
+                                .map_err(to_wasm_err)
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "sys_umask",
+            |_caller: Caller<'_, CoreHostState>| -> i64 { read_os_umask() },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "tky_host",
+            "sys_uid",
+            |_caller: Caller<'_, CoreHostState>| -> i64 { read_os_uid() },
         )
         .map_err(|e| BridgeError::compile_error(e.to_string()))?;
 
@@ -2287,4 +2549,157 @@ pub fn run_core_module(
         yield_interval,
         capture_stdio,
     ))
+}
+
+fn remove_all_no_follow(path: &Path) -> std::io::Result<()> {
+    let raw = path.as_os_str();
+    if raw.is_empty() || raw == "/" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to remove empty or root path",
+        ));
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            remove_all_no_follow(&entry.path())?;
+        }
+        match std::fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn chmod_path(path: &str, mode: i64) -> std::io::Result<()> {
+    if !(0..=0o7777).contains(&mode) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid chmod mode: {mode}"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode as u32))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn fill_os_csprng(buf: &mut [u8]) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        unsafe extern "C" {
+            fn arc4random_buf(buf: *mut std::ffi::c_void, nbytes: usize);
+        }
+        unsafe {
+            arc4random_buf(buf.as_mut_ptr().cast(), buf.len());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(buf)
+    }
+}
+
+fn mkdtemp_path(prefix: &str) -> std::io::Result<String> {
+    let base = prefix.strip_suffix("XXXXXX").unwrap_or(prefix);
+    let mut rnd = [0u8; 6];
+    for _ in 0..128 {
+        fill_os_csprng(&mut rnd)?;
+        let mut suffix = String::with_capacity(12);
+        for b in rnd {
+            use std::fmt::Write;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let candidate = format!("{base}{suffix}");
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "mkdtemp failed after maximum retries",
+    ))
+}
+
+#[cfg(unix)]
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_os_umask() -> i64 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn umask(mask: u32) -> u32;
+        }
+        let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = unsafe {
+            let prev = umask(0);
+            umask(prev);
+            prev
+        };
+        i64::from(m)
+    }
+    #[cfg(not(unix))]
+    {
+        0o022
+    }
+}
+
+fn read_os_uid() -> i64 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn getuid() -> u32;
+        }
+        i64::from(unsafe { getuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
 }

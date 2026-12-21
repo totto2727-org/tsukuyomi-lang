@@ -7,14 +7,6 @@ fn failCaseyard : String -> String -> a ! [@caseyard.CaseyardError]
 fn failCaseyard code msg =
   raise (@caseyard.CaseyardError { code = code, message = msg })
 
-fn stripSingleTrailingNewline : String -> String
-fn stripSingleTrailingNewline s =
-  let n = @str.len s
-  if n > 0 && @str.byteAt s (n - 1) == 10 then
-    @str.slice s 0 (n - 1)
-  else
-    s
-
 fn matchAtOffset : String -> Int -> String -> Int -> Int -> Bool
 fn matchAtOffset hay offset needle lo hi =
   if lo >= hi then
@@ -231,34 +223,35 @@ record LocalState {
   counter : Ref
 }
 
-fn localAcquire : Unit -> LocalState ! [@caseyard.CaseyardError] with { Proc }
+fn localAcquire : Unit -> LocalState ! [@caseyard.CaseyardError] with { Fs }
 fn localAcquire () =
-  let (code, out, err) =
-    (@proc.capture "/usr/bin/mktemp" ["-d", "/tmp/tky-caseyard-local-XXXXXXXXXX"])
+  let (ok, dir, err) =
+    (
+      let d = @fs.mkdtemp "/tmp/tky-caseyard-local-XXXXXX"
+      (true, d, "")
+    )
       |> catch
-        | IoError { message } -> (-1, "", message)
-  if code != 0 then
+        | IoError { message } -> (false, "", message)
+  if not ok then
     failCaseyard "sandbox_init_error" ("failed to create local sandbox temp dir: " ++ err)
+  else if @str.len dir == 0 then
+    failCaseyard "sandbox_init_error" "mkdtemp returned empty directory path"
   else
-    let dir = stripSingleTrailingNewline out
-    if @str.len dir == 0 then
-      failCaseyard "sandbox_init_error" "mktemp returned empty directory path"
-    else
-      LocalState {
-        rootDir = dir,
-        driverMap = @mutableMap.new (),
-        counter = @ref.new 0
-      }
+    LocalState {
+      rootDir = dir,
+      driverMap = @mutableMap.new (),
+      counter = @ref.new 0
+    }
 
-fn localRelease : LocalState -> Unit ! Never with { Proc }
+fn localRelease : LocalState -> Unit ! Never with { Fs }
 fn localRelease st =
   let _ = @mutableMap.clear st.driverMap
   let _ =
-    (@proc.run "/bin/rm" ["-rf", st.rootDir])
+    (@fs.removeAll st.rootDir)
       |> catch
         | IoError { message } ->
           let _ = message
-          0
+          ()
   ()
 
 fn localResolvePath : LocalState -> String -> String ! [@caseyard.CaseyardError]
@@ -276,14 +269,14 @@ fn localResolveWorkingDir st wdOpt =
     | None -> st.rootDir
     | Some d -> localResolvePath st d
 
-fn localRemoveTempFile : String -> Unit ! Never with { Proc }
+fn localRemoveTempFile : String -> Unit ! Never with { Fs }
 fn localRemoveTempFile path =
   let _ =
-    (@proc.run "/bin/rm" ["-f", path])
+    (@fs.removeAll path)
       |> catch
         | IoError { message } ->
           let _ = message
-          0
+          ()
   ()
 
 fn localRun : LocalState -> @caseyard.Command -> @caseyard.CommandResult ! [@caseyard.CaseyardError] with { Fs, Proc }
@@ -296,17 +289,18 @@ fn localRun st cmd =
         | None -> ()
         | Some u -> failCaseyard "unsupported_option" ("LocalSandboxLayer does not support user override: " ++ u)
     let cwd = localResolveWorkingDir st cmd.workingDir
+    -- User-command execution only: env/sh wrap the caller's explicit command with cwd/env/stdin.
     let execArgs =
       if @list.len cmd.env == 0 then
         cmd.args
       else
-        appendLists (appendLists ["/usr/bin/env"] cmd.env) cmd.args
+        appendLists (appendLists ["/usr/bin/env"] cmd.env) cmd.args -- caseyard-user-cmd
     match cmd.stdinBytes with
       | None ->
         let shArgs = appendLists ["-c", "cd \"$1\" || exit $?; shift; exec \"$@\"", "_", cwd] execArgs
         let (ok, code, out, err) =
           (
-            let (c, o, e) = @proc.capture "/bin/sh" shArgs
+            let (c, o, e) = @proc.capture "/bin/sh" shArgs -- caseyard-user-cmd
             (true, c, o, e)
           ) |> catch
             | IoError { message } -> (false, -1, "", message)
@@ -329,7 +323,7 @@ fn localRun st cmd =
           let shArgs = appendLists ["-c", "cd \"$1\" || exit $?; sf=\"$2\"; shift 2; exec \"$@\" < \"$sf\"", "_", cwd, stdinPath] execArgs
           let (ok, code, out, err) =
             (
-              let (c, o, e) = @proc.capture "/bin/sh" shArgs
+              let (c, o, e) = @proc.capture "/bin/sh" shArgs -- caseyard-user-cmd
               (true, c, o, e)
             ) |> catch
               | IoError { message } -> (false, -1, "", message)
@@ -339,59 +333,39 @@ fn localRun st cmd =
           else
             @caseyard.CommandResult { exitCode = code, stdout = out, stderr = err }
 
-fn localTestFlag : String -> String -> Bool ! [@caseyard.CaseyardError] with { Proc }
-fn localTestFlag flag path =
-  let (ok, code, err) =
-    (
-      let c = @proc.run "/bin/test" [flag, path]
-      (true, c, "")
-    ) |> catch
-      | IoError { message } -> (false, -1, message)
-  if not ok then
-    failCaseyard "proc_error" ("failed to inspect path with /bin/test: " ++ err)
-  else
-    code == 0
-
-fn localPathKind : LocalState -> String -> @caseyard.PathKind ! [@caseyard.CaseyardError] with { Proc }
+fn localPathKind : LocalState -> String -> @caseyard.PathKind ! [@caseyard.CaseyardError] with { Fs }
 fn localPathKind st rawPath =
   let resolved = localResolvePath st rawPath
-  if localTestFlag "-L" resolved then
-    @caseyard.Symlink
-  else if localTestFlag "-f" resolved then
-    @caseyard.File
-  else if localTestFlag "-d" resolved then
-    @caseyard.Directory
-  else if localTestFlag "-e" resolved then
-    @caseyard.Other
-  else
+  let stArr = @fs.lstat resolved
+  if @array.len stArr < 2 || @array.get stArr 0 == 0 then
     @caseyard.Missing
+  else
+    let k = @array.get stArr 1
+    if k == 3 then @caseyard.Symlink
+    else if k == 1 then @caseyard.File
+    else if k == 2 then @caseyard.Directory
+    else @caseyard.Other
 
-fn localReadSymlink : LocalState -> String -> String ! [@caseyard.CaseyardError] with { Proc }
+fn localReadSymlink : LocalState -> String -> String ! [@caseyard.CaseyardError] with { Fs }
 fn localReadSymlink st rawPath =
   let resolved = localResolvePath st rawPath
   let kind = localPathKind st rawPath
   match kind with
     | @caseyard.Symlink ->
-      let (ok, code, out, err) =
+      let (ok, target, err) =
         (
-          let (c, o, e) = @proc.capture "/usr/bin/readlink" ["--", resolved]
-          (true, c, o, e)
+          let t = @fs.readlink resolved
+          (true, t, "")
         ) |> catch
-          | IoError { message } -> (false, -1, "", message)
+          | IoError { message } -> (false, "", message)
       if not ok then
-        failCaseyard "readlink_error" ("failed to run readlink: " ++ err)
-      else if code != 0 then
         failCaseyard "readlink_error" ("readlink failed for " ++ rawPath ++ ": " ++ err)
-      else if @str.len err > 0 then
-        failCaseyard "readlink_error" ("readlink emitted stderr for " ++ rawPath ++ ": " ++ err)
-      else if not (@str.endsWith out "\n") then
-        failCaseyard "readlink_error" ("readlink output missing trailing newline for " ++ rawPath)
       else
-        stripSingleTrailingNewline out
+        target
     | _ ->
       failCaseyard "not_symlink" ("path is not a symlink (" ++ @caseyard.pathKindName kind ++ "): " ++ rawPath)
 
-fn localWriteFile : LocalState -> String -> String -> Unit ! [@caseyard.CaseyardError] with { Fs, Proc }
+fn localWriteFile : LocalState -> String -> String -> Unit ! [@caseyard.CaseyardError] with { Fs }
 fn localWriteFile st rawPath content =
   let resolved = localResolvePath st rawPath
   let parent = @caseyard.posixDirname resolved
@@ -414,7 +388,7 @@ fn localWriteFile st rawPath content =
         else
           ()
 
-fn localReadFile : LocalState -> String -> String ! [@caseyard.CaseyardError] with { Fs, Proc }
+fn localReadFile : LocalState -> String -> String ! [@caseyard.CaseyardError] with { Fs }
 fn localReadFile st rawPath =
   let resolved = localResolvePath st rawPath
   let kind = localPathKind st rawPath
@@ -433,7 +407,7 @@ fn localReadFile st rawPath =
     | _ ->
       failCaseyard "not_file" ("path is not a regular file (" ++ @caseyard.pathKindName kind ++ "): " ++ rawPath)
 
-fn localInstallDriver : LocalState -> String -> Unit ! [@caseyard.CaseyardError] with { Fs, Proc }
+fn localInstallDriver : LocalState -> String -> Unit ! [@caseyard.CaseyardError] with { Fs }
 fn localInstallDriver st bytes =
   if @str.len bytes == 0 then
     failCaseyard "invalid_driver" "driver bytes cannot be empty"
@@ -442,13 +416,13 @@ fn localInstallDriver st bytes =
   else
     let dir = st.rootDir ++ "/.caseyard-driver"
     let driverPath = dir ++ "/driver"
-    let (mkOk, mkCode, mkErr) =
+    let mkErr =
       (
-        let c = @proc.run "/bin/mkdir" ["-p", dir]
-        (true, c, "")
+        let _ = @fs.mkdirAll dir
+        ""
       ) |> catch
-        | IoError { message } -> (false, -1, message)
-    if not mkOk || mkCode != 0 then
+        | IoError { message } -> message
+    if @str.len mkErr > 0 then
       failCaseyard "driver_install_error" ("failed to create driver directory: " ++ mkErr)
     else
       let wErr =
@@ -460,18 +434,18 @@ fn localInstallDriver st bytes =
       if @str.len wErr > 0 then
         failCaseyard "driver_install_error" ("failed to write driver binary: " ++ wErr)
       else
-        let (chOk, chCode, chErr) =
+        let chErr =
           (
-            let c = @proc.run "/bin/chmod" ["0755", driverPath]
-            (true, c, "")
+            let _ = @fs.chmod driverPath 493
+            ""
           ) |> catch
-            | IoError { message } -> (false, -1, message)
-        if not chOk || chCode != 0 then
+            | IoError { message } -> message
+        if @str.len chErr > 0 then
           failCaseyard "driver_install_error" ("failed to chmod driver binary: " ++ chErr)
         else
           @mutableMap.set st.driverMap "path" driverPath
 
-fn localSnapshotLoop : LocalState -> List String -> Int -> Int -> MutableArray @caseyard.SnapshotEntry -> Unit ! [@caseyard.CaseyardError] with { Fs, Proc }
+fn localSnapshotLoop : LocalState -> List String -> Int -> Int -> MutableArray @caseyard.SnapshotEntry -> Unit ! [@caseyard.CaseyardError] with { Fs }
 fn localSnapshotLoop st paths i n out =
   if i >= n then
     ()
@@ -488,7 +462,7 @@ fn localSnapshotLoop st paths i n out =
     let _ = @mutableArray.push out (@caseyard.SnapshotEntry { snapPath = p, snapState = state })
     localSnapshotLoop st paths (i + 1) n out
 
-fn localSnapshot : LocalState -> List String -> @caseyard.FilesystemSnapshot ! [@caseyard.CaseyardError] with { Fs, Proc }
+fn localSnapshot : LocalState -> List String -> @caseyard.FilesystemSnapshot ! [@caseyard.CaseyardError] with { Fs }
 fn localSnapshot st paths =
   let sorted = @caseyard.sortUniqueStrings paths
   let n = @list.len sorted

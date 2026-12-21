@@ -8,7 +8,11 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #ifdef __APPLE__
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
+#endif
+#ifdef __linux__
+#include <sys/random.h>
 #endif
 #include <limits.h>
 #include <poll.h>
@@ -1002,6 +1006,144 @@ TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
+static int tky_fs_remove_all_impl(const char* path, char* err_buf, size_t err_cap) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) return 0;
+        snprintf(err_buf, err_cap, "lstat '%s' failed: %s", path, strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlink(path) != 0 && errno != ENOENT) {
+            snprintf(err_buf, err_cap, "unlink '%s' failed: %s", path, strerror(errno));
+            return -1;
+        }
+        return 0;
+    }
+    DIR* d = opendir(path);
+    if (!d) {
+        if (errno == ENOENT) return 0;
+        snprintf(err_buf, err_cap, "opendir '%s' failed: %s", path, strerror(errno));
+        return -1;
+    }
+    size_t plen = strlen(path);
+    int rc = 0;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t nlen = strlen(ent->d_name);
+        size_t clen = plen + 1 + nlen + 1;
+        char* child = (char*)malloc(clen);
+        if (!child) {
+            snprintf(err_buf, err_cap, "out of memory removing '%s'", path);
+            rc = -1;
+            break;
+        }
+        memcpy(child, path, plen);
+        child[plen] = '/';
+        memcpy(child + plen + 1, ent->d_name, nlen + 1);
+        rc = tky_fs_remove_all_impl(child, err_buf, err_cap);
+        free(child);
+        if (rc != 0) break;
+    }
+    closedir(d);
+    if (rc != 0) return rc;
+    if (rmdir(path) != 0 && errno != ENOENT) {
+        snprintf(err_buf, err_cap, "rmdir '%s' failed: %s", path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+TkyStatus tky_fs_remove_all(TkyVal path, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    if (!p || p[0] == '\0' || strcmp(p, "/") == 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "refusing to remove empty or root path: '%s'", p ? p : "");
+        return tky_make_io_error(msg, out);
+    }
+    char err_buf[512];
+    err_buf[0] = '\0';
+    if (tky_fs_remove_all_impl(p, err_buf, sizeof(err_buf)) != 0) {
+        return tky_make_io_error(err_buf, out);
+    }
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_fs_readlink(TkyVal path, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    size_t cap = 1024;
+    for (;;) {
+        char* buf = (char*)malloc(cap);
+        if (!buf) {
+            return tky_make_io_error("out of memory in readlink", out);
+        }
+        ssize_t n = readlink(p, buf, cap);
+        if (n < 0) {
+            int err = errno;
+            free(buf);
+            char msg[512];
+            snprintf(msg, sizeof(msg), "readlink '%s' failed: %s", p, strerror(err));
+            return tky_make_io_error(msg, out);
+        }
+        if ((size_t)n < cap) {
+            TkyVal s = tky_str_new(buf, (size_t)n);
+            free(buf);
+            out->value = s;
+            return TKY_DONE_OK;
+        }
+        free(buf);
+        if (cap >= 65536) {
+            return tky_make_io_error("readlink target exceeds maximum length", out);
+        }
+        cap *= 2;
+    }
+}
+
+TkyStatus tky_fs_chmod(TkyVal path, int64_t mode, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    if (mode < 0 || mode > 07777) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "invalid chmod mode: %" PRId64, mode);
+        return tky_make_io_error(msg, out);
+    }
+    if (chmod(p, (mode_t)mode) != 0) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "chmod '%s' failed: %s", p, strerror(errno));
+        return tky_make_io_error(msg, out);
+    }
+    out->value = tky_unit();
+    return TKY_DONE_OK;
+}
+
+TkyStatus tky_fs_mkdtemp(TkyVal prefix, TkyOutcome* out) {
+    const char* p = tky_str_cstr(prefix);
+    size_t plen = strlen(p);
+    bool has_xs = plen >= 6 && strcmp(p + plen - 6, "XXXXXX") == 0;
+    size_t total = plen + (has_xs ? 0 : 6);
+    char* tmpl = (char*)malloc(total + 1);
+    if (!tmpl) {
+        return tky_make_io_error("out of memory in mkdtemp", out);
+    }
+    memcpy(tmpl, p, plen);
+    if (!has_xs) {
+        memcpy(tmpl + plen, "XXXXXX", 6);
+    }
+    tmpl[total] = '\0';
+    if (!mkdtemp(tmpl)) {
+        int err = errno;
+        free(tmpl);
+        char msg[512];
+        snprintf(msg, sizeof(msg), "mkdtemp '%s' failed: %s", p, strerror(err));
+        return tky_make_io_error(msg, out);
+    }
+    TkyVal res = tky_str_from_cstr(tmpl);
+    free(tmpl);
+    out->value = res;
+    return TKY_DONE_OK;
+}
+
 TkyVal tky_env_args(void) {
     if (g_argc <= 1 || !g_argv) return tky_list_new(0, NULL);
     uint32_t n = (uint32_t)(g_argc - 1);
@@ -1019,6 +1161,114 @@ TkyVal tky_env_get_or(TkyVal key, TkyVal def_val) {
     const char* val = getenv(tky_str_cstr(key));
     if (val != NULL) return tky_str_from_cstr(val);
     return tky_retain(def_val);
+}
+
+TkyVal tky_env_entries(void) {
+#ifdef __APPLE__
+    char*** ep_ptr = _NSGetEnviron();
+    char** envp = ep_ptr ? *ep_ptr : NULL;
+#else
+    char** envp = environ;
+#endif
+    if (!envp) return tky_list_new(0, NULL);
+    uint32_t count = 0;
+    while (envp[count] != NULL) count++;
+    if (count == 0) return tky_list_new(0, NULL);
+    TkyVal* vals = (TkyVal*)calloc(count, sizeof(TkyVal));
+    if (!vals) return tky_list_new(0, NULL);
+    for (uint32_t i = 0; i < count; i++) {
+        vals[i] = tky_str_from_cstr(envp[i]);
+    }
+    TkyVal list = tky_list_new(count, vals);
+    for (uint32_t i = 0; i < count; i++) tky_release(vals[i]);
+    free(vals);
+    return list;
+}
+
+static int tky_fill_os_csprng(uint8_t* buf, size_t len) {
+    if (len == 0) return 0;
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(buf, len);
+    return 0;
+#else
+    size_t done = 0;
+#ifdef __linux__
+    while (done < len) {
+        ssize_t n = getrandom(buf + done, len - done, 0);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS) break;
+        return -1;
+    }
+    if (done == len) return 0;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    while (done < len) {
+        ssize_t n = read(fd, buf + done, len - done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+#endif
+}
+
+TkyStatus tky_sys_random_bytes(int64_t count, TkyOutcome* out) {
+    if (count < 0) {
+        return tky_make_io_error("randomBytes count must be non-negative", out);
+    }
+    if (count == 0) {
+        TkyVec* empty = tky_arr_alloc(TKY_OBJ_ARRAY, 0);
+        out->value = tky_obj(&empty->hdr);
+        return TKY_DONE_OK;
+    }
+    if (count > 16 * 1024 * 1024) {
+        return tky_make_io_error("randomBytes count exceeds maximum allocation", out);
+    }
+    size_t n = (size_t)count;
+    uint8_t* raw = (uint8_t*)malloc(n);
+    if (!raw) {
+        return tky_make_io_error("out of memory in randomBytes", out);
+    }
+    if (tky_fill_os_csprng(raw, n) != 0) {
+        int err = errno;
+        free(raw);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "OS CSPRNG failed: %s", strerror(err));
+        return tky_make_io_error(msg, out);
+    }
+    TkyVec* v = tky_arr_alloc(TKY_OBJ_ARRAY, n);
+    for (size_t i = 0; i < n; i++) {
+        v->data[i] = tky_int((int64_t)raw[i]);
+    }
+    v->len = n;
+    memset(raw, 0, n);
+    free(raw);
+    out->value = tky_obj(&v->hdr);
+    return TKY_DONE_OK;
+}
+
+static pthread_mutex_t g_tky_umask_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int64_t tky_sys_umask(void) {
+    pthread_mutex_lock(&g_tky_umask_mu);
+    mode_t m = umask(0);
+    umask(m);
+    pthread_mutex_unlock(&g_tky_umask_mu);
+    return (int64_t)m;
+}
+
+int64_t tky_sys_uid(void) {
+    return (int64_t)getuid();
 }
 
 TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
@@ -5088,6 +5338,38 @@ uint8_t tky_cl_fs_write_bytes(const TkyVal* path, const TkyVal* buf) {
 
 uint8_t tky_cl_fs_append_bytes(const TkyVal* path, const TkyVal* buf) {
     return tky_fs_append_bytes(*path, *buf) ? 1U : 0U;
+}
+
+TkyStatus tky_cl_fs_remove_all(const TkyVal* path, TkyOutcome* out) {
+    return tky_fs_remove_all(*path, out);
+}
+
+TkyStatus tky_cl_fs_readlink(const TkyVal* path, TkyOutcome* out) {
+    return tky_fs_readlink(*path, out);
+}
+
+TkyStatus tky_cl_fs_chmod(const TkyVal* path, int64_t mode, TkyOutcome* out) {
+    return tky_fs_chmod(*path, mode, out);
+}
+
+TkyStatus tky_cl_fs_mkdtemp(const TkyVal* prefix, TkyOutcome* out) {
+    return tky_fs_mkdtemp(*prefix, out);
+}
+
+void tky_cl_env_entries(TkyVal* dst) {
+    tky_cl_store(dst, tky_env_entries());
+}
+
+TkyStatus tky_cl_sys_random_bytes(int64_t count, TkyOutcome* out) {
+    return tky_sys_random_bytes(count, out);
+}
+
+int64_t tky_cl_sys_umask(void) {
+    return tky_sys_umask();
+}
+
+int64_t tky_cl_sys_uid(void) {
+    return tky_sys_uid();
 }
 
 int64_t tky_cl_cow_reuses(void) {
