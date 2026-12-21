@@ -3263,6 +3263,69 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let ext = self.builder.ins().uextend(types::I64, b);
                 self.store_primitive(dst, TKY_TAG_BOOL, ext);
             }
+            BuiltinOp::FsRemoveAll => {
+                let a0 = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_fs_remove_all", &[p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::FsReadlink => {
+                let a0 = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_fs_readlink", &[p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::FsChmod => {
+                let a0 = self.local_ptr(args[0]);
+                let mode = self.load_i64(args[1]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_fs_chmod", &[p, types::I64, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, mode, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::FsMkdtemp => {
+                let a0 = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_fs_mkdtemp", &[p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::EnvEntries => {
+                let d = self.local_ptr(dst);
+                let fref = self.get_extern_fref("tky_cl_env_entries", &[p], None);
+                self.builder.ins().call(fref, &[d]);
+            }
+            BuiltinOp::SysRandomBytes => {
+                let count = self.load_i64(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref(
+                    "tky_cl_sys_random_bytes",
+                    &[types::I64, p],
+                    Some(types::I32),
+                );
+                let call = self.builder.ins().call(fref, &[count, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::SysUmask => {
+                let fref = self.get_extern_fref("tky_cl_sys_umask", &[], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::SysUid => {
+                let fref = self.get_extern_fref("tky_cl_sys_uid", &[], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
             BuiltinOp::ProcSetExitCode => {
                 let code = self.load_i64(args[0]);
                 let fref = self.get_extern_fref("tky_cl_proc_set_exit_code", &[types::I64], None);
