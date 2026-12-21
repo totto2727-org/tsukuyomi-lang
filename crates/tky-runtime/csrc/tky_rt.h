@@ -108,6 +108,15 @@ _Static_assert(offsetof(TkyBox, fields) == 32, "TkyBox.fields offset must be 32"
 typedef struct {
     TkyObjHeader hdr;
     size_t len;
+    char data[];
+} TkyString;
+
+_Static_assert(offsetof(TkyString, len) == 24, "TkyString.len offset must be 24");
+_Static_assert(offsetof(TkyString, data) == 32, "TkyString.data offset must be 32");
+
+typedef struct {
+    TkyObjHeader hdr;
+    size_t len;
     size_t cap;
     TkyVal* data;
 } TkyVec;
@@ -355,6 +364,7 @@ TkyVal tky_str_concat(TkyVal a, TkyVal b);
 TkyVal tky_int_to_string(int64_t x);
 int64_t tky_str_len_i64(TkyVal s);
 int64_t tky_str_byte_at(TkyVal s, int64_t idx);
+int64_t tky_str_index_of(TkyVal hay, TkyVal needle);
 TkyVal tky_str_slice(TkyVal s, int64_t start, int64_t end);
 TkyVal tky_str_from_byte(int64_t b);
 int64_t tky_str_parse_int(TkyVal s);
@@ -449,6 +459,7 @@ TkyVal tky_mut_buf_new(void);
 TkyVal tky_mut_buf_with_capacity(int64_t cap);
 int64_t tky_mut_buf_len(TkyVal buf);
 int64_t tky_mut_buf_byte_at(TkyVal buf, int64_t idx);
+void tky_mut_buf_set_byte(TkyVal buf, int64_t idx, int64_t val);
 void tky_mut_buf_push_byte(TkyVal buf, int64_t b);
 void tky_mut_buf_push_str(TkyVal buf, TkyVal s);
 TkyVal tky_mut_buf_slice(TkyVal buf, int64_t start, int64_t end);
@@ -461,6 +472,10 @@ void tky_set_args(int argc, char** argv);
 TkyStatus tky_fs_read_file(TkyVal path, TkyOutcome* out);
 TkyStatus tky_fs_write_file(TkyVal path, TkyVal content, TkyOutcome* out);
 TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out);
+TkyVal tky_fs_lstat(TkyVal path);
+TkyStatus tky_fs_list_dir_types(TkyVal path, TkyOutcome* out);
+TkyStatus tky_fs_read_bytes(TkyVal path, TkyOutcome* out);
+bool tky_fs_write_bytes(TkyVal path, TkyVal buf);
 TkyStatus tky_fs_list_dir(TkyVal path, TkyOutcome* out);
 bool tky_fs_is_dir(TkyVal path);
 bool tky_fs_exists(TkyVal path);
@@ -575,6 +590,34 @@ static inline void tky_slab_set_inline(TkyVal slab, int64_t idx, int64_t val) {
 
 static inline void tky_slab_set_unchecked(TkyVal slab, int64_t idx, int64_t val) {
     tky_slab_set_obj_unchecked(slab.obj, idx, val);
+}
+
+static inline int64_t tky_str_len_obj_inline(const TkyObjHeader* obj) {
+    return obj ? (int64_t)((const TkyString*)obj)->len : 0;
+}
+
+static inline int64_t tky_str_byte_at_obj_unchecked(const TkyObjHeader* obj, int64_t idx) {
+    const char* restrict data = ((const TkyString*)obj)->data;
+    return (int64_t)(unsigned char)data[idx];
+}
+
+static inline int64_t tky_str_byte_at_obj_inline(const TkyObjHeader* obj, int64_t idx) {
+    if (__builtin_expect(obj == NULL, 0)) {
+        return -1;
+    }
+    const TkyString* s = (const TkyString*)obj;
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)s->len, 0)) {
+        return -1;
+    }
+    return tky_str_byte_at_obj_unchecked(obj, idx);
+}
+
+static inline int64_t tky_str_len_inline(TkyVal s) {
+    return (s.tag == TKY_TAG_OBJ && s.obj != NULL) ? tky_str_len_obj_inline(s.obj) : 0;
+}
+
+static inline int64_t tky_str_byte_at_inline(TkyVal s, int64_t idx) {
+    return (s.tag == TKY_TAG_OBJ && s.obj != NULL) ? tky_str_byte_at_obj_inline(s.obj, idx) : -1;
 }
 
 static inline int64_t tky_mut_buf_len_obj_inline(const TkyObjHeader* obj) {
@@ -847,6 +890,8 @@ void tky_io_print(TkyVal s);
 void tky_io_eprintln(TkyVal s);
 TkyStatus tky_io_read_line(TkyOutcome* out);
 TkyStatus tky_io_read_bytes(int64_t n, TkyOutcome* out);
+TkyStatus tky_io_read_stdin_bytes(TkyOutcome* out);
+bool tky_io_is_tty(int64_t fd);
 int64_t tky_clock_now_ms(void);
 TkyStatus tky_clock_sleep_ms(TkyFiberCtx* ctx, int64_t ms);
 TkyStatus tky_fiber_yield_now(TkyFiberCtx* ctx);
@@ -939,6 +984,10 @@ void tky_cl_str_split(TkyVal* dst, const TkyVal* s, const TkyVal* sep);
 TkyStatus tky_cl_fs_read_file(const TkyVal* path, TkyOutcome* out);
 TkyStatus tky_cl_fs_write_file(const TkyVal* path, const TkyVal* content, TkyOutcome* out);
 TkyStatus tky_cl_fs_write_buffer(const TkyVal* path, const TkyVal* buf, TkyOutcome* out);
+void tky_cl_fs_lstat(TkyVal* dst, const TkyVal* path);
+TkyStatus tky_cl_fs_list_dir_types(const TkyVal* path, TkyOutcome* out);
+TkyStatus tky_cl_fs_read_bytes(const TkyVal* path, TkyOutcome* out);
+uint8_t tky_cl_fs_write_bytes(const TkyVal* path, const TkyVal* buf);
 int64_t tky_cl_cow_reuses(void);
 void tky_cl_array_empty(TkyVal* dst);
 void tky_cl_array_from_list(TkyVal* dst, const TkyVal* list);
@@ -1012,6 +1061,7 @@ void tky_cl_mut_buf_new(TkyVal* dst);
 void tky_cl_mut_buf_with_capacity(TkyVal* dst, int64_t cap);
 int64_t tky_cl_mut_buf_len(const TkyVal* buf);
 int64_t tky_cl_mut_buf_byte_at(const TkyVal* buf, int64_t idx);
+void tky_cl_mut_buf_set_byte(const TkyVal* buf, int64_t idx, int64_t val);
 void tky_cl_mut_buf_push_byte(const TkyVal* buf, int64_t b);
 void tky_cl_mut_buf_push_str(const TkyVal* buf, const TkyVal* s);
 void tky_cl_mut_buf_slice(TkyVal* dst, const TkyVal* buf, int64_t start, int64_t end);
@@ -1070,6 +1120,8 @@ void tky_cl_io_print(const TkyVal* s);
 void tky_cl_io_eprintln(const TkyVal* s);
 TkyStatus tky_cl_io_read_line(TkyOutcome* out);
 TkyStatus tky_cl_io_read_bytes(int64_t n, TkyOutcome* out);
+TkyStatus tky_cl_io_read_stdin_bytes(TkyOutcome* out);
+uint8_t tky_cl_io_is_tty(int64_t fd);
 TkyStatus tky_cl_fiber_fork(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* thunk, TkyOutcome* out);
 TkyStatus tky_cl_fiber_join(TkyFiberCtx* ctx, const TkyVal* fiber_val, TkyOutcome* out);
 TkyStatus tky_cl_fiber_zip(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* left_thunk, const TkyVal* right_thunk, TkyOutcome* out);

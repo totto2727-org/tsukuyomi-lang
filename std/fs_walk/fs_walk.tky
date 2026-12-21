@@ -1,0 +1,819 @@
+-- Effect-native filesystem metadata capability, hierarchical .gitignore/.ignore stack,
+-- (dev, ino) hardlink/cycle deduplication, and parallel directory walker (@fs_walk).
+
+pub(all) type FsWalkErrorKind =
+  | NotFound
+  | PermissionDenied
+  | NotADirectory
+  | InvalidPattern
+  | IoFailure
+  deriving (Schema)
+
+pub error FsWalkError {
+  kind : FsWalkErrorKind,
+  path : String,
+  message : String
+}
+
+pub(all) record FsWalkErrorInfo {
+  kind : FsWalkErrorKind,
+  path : String,
+  message : String
+} deriving (Schema)
+
+pub(all) type EntryKind =
+  | RegularFile
+  | Directory
+  | Symlink
+  | OtherKind
+  deriving (Schema)
+
+pub(all) record FileStat {
+  exists : Bool,
+  kind : EntryKind,
+  sizeBytes : Int,
+  diskBytes : Int,
+  dev : Int,
+  ino : Int,
+  nlink : Int,
+  mode : Int,
+  mtimeMs : Int
+} deriving (Schema)
+
+pub(all) record RawDirEntry {
+  name : String,
+  kindOpt : @option.Option EntryKind
+}
+
+pub(all) record DirEntry {
+  name : String,
+  relPath : String,
+  fullPath : String,
+  kind : EntryKind,
+  depth : Int
+} deriving (Schema)
+
+pub(all) record WalkOptions {
+  includeHidden : Bool,
+  respectGitignore : Bool,
+  followSymlinks : Bool,
+  maxDepth : Int,
+  threads : Int,
+  sortOutput : Bool
+} deriving (Schema)
+
+pub fn defaultWalkOptions : Unit -> WalkOptions
+pub fn defaultWalkOptions () =
+  WalkOptions {
+    includeHidden = false,
+    respectGitignore = true,
+    followSymlinks = false,
+    maxDepth = -1,
+    threads = 1,
+    sortOutput = true
+  }
+
+fn entryKindFromCode : Int -> EntryKind
+fn entryKindFromCode code =
+  if code == 1 then RegularFile
+  else if code == 2 then Directory
+  else if code == 3 then Symlink
+  else OtherKind
+
+fn entryKindFromByte : Int -> @option.Option EntryKind
+fn entryKindFromByte b =
+  if b == 49 then @option.Some RegularFile
+  else if b == 50 then @option.Some Directory
+  else if b == 51 then @option.Some Symlink
+  else if b == 52 then @option.Some OtherKind
+  else @option.None
+
+fn statFromArray : Array Int -> FileStat
+fn statFromArray arr =
+  if @array.len arr < 9 || @array.get arr 0 == 0 then
+    FileStat {
+      exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0,
+      dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0
+    }
+  else
+    FileStat {
+      exists = true,
+      kind = entryKindFromCode (@array.get arr 1),
+      sizeBytes = @array.get arr 2,
+      diskBytes = @array.get arr 3,
+      dev = @array.get arr 4,
+      ino = @array.get arr 5,
+      nlink = @array.get arr 6,
+      mode = @array.get arr 7,
+      mtimeMs = @array.get arr 8
+    }
+
+fn classifyIoError : String -> String -> FsWalkError
+fn classifyIoError path msg =
+  let kind =
+    if @str.contains msg "No such file" || @str.contains msg "not found" then NotFound
+    else if @str.contains msg "Permission denied" || @str.contains msg "permission denied" then PermissionDenied
+    else if @str.contains msg "Not a directory" then NotADirectory
+    else IoFailure
+  FsWalkError { kind = kind, path = path, message = msg }
+
+fn parseRawDirEntries : Array String -> Int -> Int -> MutableArray RawDirEntry -> Array RawDirEntry
+fn parseRawDirEntries raw i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let s = @array.get raw i
+    let sn = @str.len s
+    let _ =
+      if sn >= 2 then
+        let kOpt = entryKindFromByte (@str.byteAt s 0)
+        let nm = @str.slice s 1 sn
+        @mutableArray.push out (RawDirEntry { name = nm, kindOpt = kOpt })
+      else ()
+    parseRawDirEntries raw (i + 1) n out
+
+pub capability FsMetadata {
+  lstat : String -> FileStat ! [FsWalkError],
+  readDirEntries : String -> Array RawDirEntry ! [FsWalkError],
+  readBytes : String -> MutableBuffer ! [FsWalkError],
+  writeBytes : String -> MutableBuffer -> Unit ! [FsWalkError],
+  readStdinBytes : Unit -> MutableBuffer ! [FsWalkError]
+}
+
+pub layer LiveFsMetadataLayer : FsMetadata with { Fs, Io } = {
+  lstat = \path -> statFromArray (@fs.lstat path),
+  readDirEntries = \path ->
+    (
+      let raw = @fs.listDirTypes path
+      parseRawDirEntries raw 0 (@array.len raw) (@mutableArray.new ())
+    )
+      |> catch | IoError { message } -> raise (classifyIoError path message),
+  readBytes = \path ->
+    (@fs.readBytes path)
+      |> catch | IoError { message } -> raise (classifyIoError path message),
+  writeBytes = \path buf ->
+    if @fs.writeBytes path buf then
+      ()
+    else
+      raise (FsWalkError { kind = IoFailure, path = path, message = "failed to write bytes" }),
+  readStdinBytes = \() ->
+    (@io.readStdinBytes ())
+      |> catch | IoError { message } -> raise (classifyIoError "<stdin>" message)
+}
+
+-- ---- Deterministic In-Memory Mock Filesystem ----
+
+pub(all) record MockFsNode {
+  stat : FileStat,
+  content : MutableBuffer,
+  children : MutableArray String,
+  target : String
+}
+
+pub(all) record MockFsStore {
+  nodes : MutableMap String MockFsNode,
+  nextIno : Ref,
+  stdinBuf : MutableBuffer
+}
+
+fn normMockPath : String -> String
+fn normMockPath p =
+  (@glob.normalize p) |> catch | @glob.GlobError { kind = _, message = _ } -> p
+
+pub fn newMockFsStore : Unit -> MockFsStore
+pub fn newMockFsStore () =
+  let store = MockFsStore {
+    nodes = @mutableMap.new (),
+    nextIno = @ref.new 1,
+    stdinBuf = @mutableBuffer.new ()
+  }
+  let _ = mockAddDir store "."
+  store
+
+fn mockAllocIno : MockFsStore -> Int
+fn mockAllocIno store =
+  @ref.inc store.nextIno
+
+fn mockEmptyNode : Unit -> MockFsNode
+fn mockEmptyNode () =
+  MockFsNode {
+    stat = FileStat {
+      exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0,
+      dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0
+    },
+    content = @mutableBuffer.new (),
+    children = @mutableArray.new (),
+    target = ""
+  }
+
+fn mockEnsureParentChild : MockFsStore -> String -> Unit
+fn mockEnsureParentChild store fullPath =
+  let p = normMockPath fullPath
+  if p == "." || p == "/" then ()
+  else
+    let slash = @bytes.lastIndexOfByteStr p 47
+    let parent = if slash < 0 then "." else if slash == 0 then "/" else @str.slice p 0 slash
+    let base = if slash < 0 then p else @str.slice p (slash + 1) (@str.len p)
+    let _ = if not (@mutableMap.has store.nodes parent) then mockAddDir store parent else ()
+    let pnode = @mutableMap.getOr store.nodes parent (mockEmptyNode ())
+    if not (arrHasStr pnode.children base 0 (@mutableArray.len pnode.children)) then
+      @mutableArray.push pnode.children base
+    else ()
+
+fn arrHasStr : MutableArray String -> String -> Int -> Int -> Bool
+fn arrHasStr xs target i n =
+  if i >= n then false
+  else if @mutableArray.get xs i == target then true
+  else arrHasStr xs target (i + 1) n
+
+pub fn mockAddDir : MockFsStore -> String -> Unit
+pub fn mockAddDir store rawPath =
+  let p = normMockPath rawPath
+  if @mutableMap.has store.nodes p then ()
+  else
+    let ino = mockAllocIno store
+    let node = MockFsNode {
+      stat = FileStat {
+        exists = true, kind = Directory, sizeBytes = 0, diskBytes = 0,
+        dev = 1, ino = ino, nlink = 2, mode = 16877, mtimeMs = 0
+      },
+      content = @mutableBuffer.new (),
+      children = @mutableArray.new (),
+      target = ""
+    }
+    let _ = @mutableMap.set store.nodes p node
+    mockEnsureParentChild store p
+
+pub fn mockAddFile : MockFsStore -> String -> String -> Unit
+pub fn mockAddFile store rawPath text =
+  let p = normMockPath rawPath
+  let buf = @mutableBuffer.fromString text
+  let ino = mockAllocIno store
+  let sz = @mutableBuffer.len buf
+  let node = MockFsNode {
+    stat = FileStat {
+      exists = true, kind = RegularFile, sizeBytes = sz, diskBytes = sz,
+      dev = 1, ino = ino, nlink = 1, mode = 33188, mtimeMs = 0
+    },
+    content = buf,
+    children = @mutableArray.new (),
+    target = ""
+  }
+  let _ = @mutableMap.set store.nodes p node
+  mockEnsureParentChild store p
+
+pub fn mockAddHardlink : MockFsStore -> String -> String -> Unit
+pub fn mockAddHardlink store rawPath existingPath =
+  let p = normMockPath rawPath
+  let ep = normMockPath existingPath
+  if @mutableMap.has store.nodes ep then
+    let existing = @mutableMap.getOr store.nodes ep (mockEmptyNode ())
+    let _ = @mutableMap.set store.nodes p existing
+    mockEnsureParentChild store p
+  else ()
+
+pub fn mockAddSymlink : MockFsStore -> String -> String -> Unit
+pub fn mockAddSymlink store rawPath target =
+  let p = normMockPath rawPath
+  let ino = mockAllocIno store
+  let node = MockFsNode {
+    stat = FileStat {
+      exists = true, kind = Symlink, sizeBytes = @str.len target, diskBytes = 0,
+      dev = 1, ino = ino, nlink = 1, mode = 41471, mtimeMs = 0
+    },
+    content = @mutableBuffer.new (),
+    children = @mutableArray.new (),
+    target = target
+  }
+  let _ = @mutableMap.set store.nodes p node
+  mockEnsureParentChild store p
+
+pub fn mockSetStdin : MockFsStore -> String -> Unit
+pub fn mockSetStdin store text =
+  let _ = @mutableBuffer.clear store.stdinBuf
+  @mutableBuffer.pushStr store.stdinBuf text
+
+pub capability MockFsSeed {
+  buildStore : Unit -> MockFsStore ! Never
+}
+
+pub capability MockFsStoreCap {
+  store : Unit -> MockFsStore ! Never
+}
+
+pub scoped layer MockFsStoreLayer : MockFsStoreCap with { MockFsSeed } = {
+  acquire = MockFsSeed.buildStore (),
+  release = \_ -> (),
+  make = \s -> {
+    store = \_ -> s
+  }
+}
+
+fn joinRemainingSegs : String -> List String -> Int -> Int -> String
+fn joinRemainingSegs base segs i n =
+  if i >= n then base
+  else
+    let seg = @list.get segs i
+    let next =
+      if @str.len seg == 0 || seg == "." then base
+      else if @str.len base == 0 then seg
+      else if base == "/" then "/" ++ seg
+      else base ++ "/" ++ seg
+    joinRemainingSegs next segs (i + 1) n
+
+fn mockResolveSegs : MockFsStore -> String -> List String -> Int -> Int -> String -> Bool -> Int -> String ! [FsWalkError]
+fn mockResolveSegs store rawPath segs i n cur followFinal hops =
+  if i >= n then
+    if @str.len cur == 0 then "." else cur
+  else
+    let seg = @list.get segs i
+    if @str.len seg == 0 || seg == "." then
+      mockResolveSegs store rawPath segs (i + 1) n cur followFinal hops
+    else
+      let next =
+        if @str.len cur == 0 then seg
+        else if cur == "/" then "/" ++ seg
+        else cur ++ "/" ++ seg
+      let shouldFollow = (i < n - 1) || followFinal
+      if shouldFollow && @mutableMap.has store.nodes next then
+        let node = @mutableMap.getOr store.nodes next (mockEmptyNode ())
+        match node.stat.kind with
+          | Symlink ->
+            if hops >= 8 then
+              raise (FsWalkError { kind = IoFailure, path = rawPath, message = "too many symlink levels" })
+            else
+              let targetNorm = normMockPath node.target
+              let rebuilt = joinRemainingSegs targetNorm segs (i + 1) n
+              mockResolvePath store rawPath (normMockPath rebuilt) followFinal (hops + 1)
+          | _ -> mockResolveSegs store rawPath segs (i + 1) n next followFinal hops
+      else
+        mockResolveSegs store rawPath segs (i + 1) n next followFinal hops
+
+fn mockResolvePath : MockFsStore -> String -> String -> Bool -> Int -> String ! [FsWalkError]
+fn mockResolvePath store rawPath normP followFinal hops =
+  let segs = @str.split normP "/"
+  let initCur = if @str.startsWith normP "/" then "/" else ""
+  mockResolveSegs store rawPath segs 0 (@list.len segs) initCur followFinal hops
+
+fn mockJoinChild : String -> String -> String
+fn mockJoinChild parent name =
+  if parent == "." then name
+  else if parent == "/" then "/" ++ name
+  else parent ++ "/" ++ name
+
+fn mockBuildEntries : MockFsStore -> String -> MutableArray String -> Int -> Int -> MutableArray RawDirEntry -> Array RawDirEntry
+fn mockBuildEntries store parent children i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let nm = @mutableArray.get children i
+    let full = normMockPath (mockJoinChild parent nm)
+    let kOpt =
+      if @mutableMap.has store.nodes full then
+        @option.Some (@mutableMap.getOr store.nodes full (mockEmptyNode ())).stat.kind
+      else
+        @option.None
+    let _ = @mutableArray.push out (RawDirEntry { name = nm, kindOpt = kOpt })
+    mockBuildEntries store parent children (i + 1) n out
+
+pub layer MockFsMetadataLayer : FsMetadata with { MockFsStoreCap } = {
+  lstat = \rawPath ->
+    let store = MockFsStoreCap.store ()
+    let p = mockResolvePath store rawPath (normMockPath rawPath) false 0
+    if @mutableMap.has store.nodes p then
+      (@mutableMap.getOr store.nodes p (mockEmptyNode ())).stat
+    else
+      FileStat {
+        exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0,
+        dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0
+      },
+  readDirEntries = \rawPath ->
+    let store = MockFsStoreCap.store ()
+    let resolvedPath = mockResolvePath store rawPath (normMockPath rawPath) true 0
+    if not (@mutableMap.has store.nodes resolvedPath) then
+      raise (FsWalkError { kind = NotFound, path = rawPath, message = "directory not found" })
+    else
+      let node = @mutableMap.getOr store.nodes resolvedPath (mockEmptyNode ())
+      match node.stat.kind with
+        | Directory -> mockBuildEntries store resolvedPath node.children 0 (@mutableArray.len node.children) (@mutableArray.new ())
+        | _ -> raise (FsWalkError { kind = NotADirectory, path = rawPath, message = "not a directory" }),
+  readBytes = \rawPath ->
+    let store = MockFsStoreCap.store ()
+    let p = mockResolvePath store rawPath (normMockPath rawPath) true 0
+    if not (@mutableMap.has store.nodes p) then
+      raise (FsWalkError { kind = NotFound, path = rawPath, message = "file not found" })
+    else
+      let node = @mutableMap.getOr store.nodes p (mockEmptyNode ())
+      match node.stat.kind with
+        | RegularFile ->
+          let copy = @mutableBuffer.fromString (@mutableBuffer.toString node.content)
+          copy
+        | _ -> raise (FsWalkError { kind = IoFailure, path = rawPath, message = "not a regular file" }),
+  writeBytes = \rawPath buf ->
+    let store = MockFsStoreCap.store ()
+    mockAddFile store rawPath (@mutableBuffer.toString buf),
+  readStdinBytes = \() ->
+    let store = MockFsStoreCap.store ()
+    @mutableBuffer.fromString (@mutableBuffer.toString store.stdinBuf)
+}
+
+-- ---- Hierarchical .gitignore / .ignore Stack ----
+
+pub(all) record IgnoreFrame {
+  baseDir : String,
+  rules : @glob.GitignoreRules
+}
+
+pub(all) record IgnoreStack {
+  frames : Array IgnoreFrame
+}
+
+pub fn emptyIgnoreStack : Unit -> IgnoreStack
+pub fn emptyIgnoreStack () =
+  IgnoreStack { frames = @array.empty () }
+
+pub fn pushIgnoreFile : IgnoreStack -> String -> String -> IgnoreStack ! [FsWalkError]
+pub fn pushIgnoreFile stack baseDir content =
+  let rules = (@glob.parseGitignore content) |> catch | @glob.GlobError { kind = _, message } -> raise (FsWalkError { kind = InvalidPattern, path = baseDir, message = message })
+  IgnoreStack { frames = @array.push stack.frames (IgnoreFrame { baseDir = baseDir, rules = rules }) }
+
+fn relToBase : String -> String -> @option.Option String
+fn relToBase baseDir relPath =
+  if @str.len baseDir == 0 || baseDir == "." then
+    @option.Some relPath
+  else if relPath == baseDir then
+    @option.None
+  else
+    let prefix = baseDir ++ "/"
+    if @str.startsWith relPath prefix then
+      @option.Some (@str.slice relPath (@str.len prefix) (@str.len relPath))
+    else
+      @option.None
+
+fn evalFramesLoop : Array IgnoreFrame -> String -> Bool -> Int -> Int -> Bool -> Bool
+fn evalFramesLoop frames relPath isDir i n acc =
+  if i >= n then acc
+  else
+    let frame = @array.get frames i
+    let nextAcc =
+      match relToBase frame.baseDir relPath with
+        | @option.None -> acc
+        | @option.Some subRel ->
+          match @glob.evaluateGitignore frame.rules subRel isDir with
+            | @glob.Ignored _ -> true
+            | @glob.Unignored _ -> false
+            | @glob.NoMatch -> acc
+    evalFramesLoop frames relPath isDir (i + 1) n nextAcc
+
+fn isAnyAncestorIgnored : Array IgnoreFrame -> String -> Int -> Int -> Bool
+fn isAnyAncestorIgnored frames relPath i n =
+  if i >= n then false
+  else if @str.byteAt relPath i == 47 then
+    let anc = @str.slice relPath 0 i
+    if evalFramesLoop frames anc true 0 (@array.len frames) false then true
+    else isAnyAncestorIgnored frames relPath (i + 1) n
+  else
+    isAnyAncestorIgnored frames relPath (i + 1) n
+
+pub fn isPathIgnored : IgnoreStack -> String -> Bool -> Bool
+pub fn isPathIgnored stack relPath isDir =
+  if @str.len relPath == 0 || relPath == "." then
+    false
+  else if isAnyAncestorIgnored stack.frames relPath 0 (@str.len relPath) then
+    true
+  else
+    evalFramesLoop stack.frames relPath isDir 0 (@array.len stack.frames) false
+
+-- ---- (dev, ino) Hardlink / Cycle Deduplication Set ----
+
+pub(all) record InodeSet {
+  seen : MutableSet String
+}
+
+pub fn newInodeSet : Unit -> InodeSet
+pub fn newInodeSet () =
+  InodeSet { seen = @mutableSet.new () }
+
+pub fn inodeKey : Int -> Int -> String
+pub fn inodeKey dev ino =
+  @int.toString dev ++ ":" ++ @int.toString ino
+
+pub fn recordInode : InodeSet -> Int -> Int -> Bool
+pub fn recordInode set dev ino =
+  let k = inodeKey dev ino
+  if @mutableSet.has set.seen k then
+    false
+  else
+    let _ = @mutableSet.add set.seen k
+    true
+
+pub fn hasInode : InodeSet -> Int -> Int -> Bool
+pub fn hasInode set dev ino =
+  @mutableSet.has set.seen (inodeKey dev ino)
+
+-- ---- Directory Walker ----
+
+fn joinPathSimple : String -> String -> String
+fn joinPathSimple parent name =
+  if parent == "." then name
+  else if parent == "/" then "/" ++ name
+  else if @str.endsWith parent "/" then parent ++ name
+  else parent ++ "/" ++ name
+
+fn tryLoadIgnore : IgnoreStack -> String -> String -> String -> IgnoreStack ! [FsWalkError] with { FsMetadata }
+fn tryLoadIgnore stack dirFull dirRel fileName =
+  let igPath = joinPathSimple dirFull fileName
+  let st = FsMetadata.lstat igPath
+  if not st.exists then
+    stack
+  else
+    match st.kind with
+      | RegularFile ->
+        let buf = FsMetadata.readBytes igPath
+        pushIgnoreFile stack dirRel (@mutableBuffer.toString buf)
+      | _ -> stack
+
+fn pushDirIgnores : IgnoreStack -> String -> String -> WalkOptions -> IgnoreStack ! [FsWalkError] with { FsMetadata }
+fn pushDirIgnores stack dirFull dirRel opts =
+  if not opts.respectGitignore then
+    stack
+  else
+    let s1 = tryLoadIgnore stack dirFull dirRel ".gitignore"
+    tryLoadIgnore s1 dirFull dirRel ".ignore"
+
+fn resolveKind : String -> RawDirEntry -> WalkOptions -> EntryKind ! [FsWalkError] with { FsMetadata }
+fn resolveKind full raw _opts =
+  match raw.kindOpt with
+    | @option.Some k -> k
+    | @option.None ->
+      let st = FsMetadata.lstat full
+      st.kind
+
+fn cmpStrLex : String -> String -> Int -> Int -> Int -> Int
+fn cmpStrLex a b i na nb =
+  if i >= na && i >= nb then 0
+  else if i >= na then -1
+  else if i >= nb then 1
+  else
+    let ba = @str.byteAt a i
+    let bb = @str.byteAt b i
+    if ba < bb then -1
+    else if ba > bb then 1
+    else cmpStrLex a b (i + 1) na nb
+
+fn sortEntriesInsert : MutableArray DirEntry -> Int -> DirEntry -> Unit
+fn sortEntriesInsert arr j item =
+  if j <= 0 then
+    @mutableArray.set arr 0 item
+  else
+    let prev = @mutableArray.get arr (j - 1)
+    if cmpStrLex prev.relPath item.relPath 0 (@str.len prev.relPath) (@str.len item.relPath) > 0 then
+      let _ = @mutableArray.set arr j prev
+      sortEntriesInsert arr (j - 1) item
+    else
+      @mutableArray.set arr j item
+
+fn sortEntriesLoop : MutableArray DirEntry -> Int -> Int -> Unit
+fn sortEntriesLoop arr i n =
+  if i >= n then ()
+  else
+    let item = @mutableArray.get arr i
+    let _ = sortEntriesInsert arr i item
+    sortEntriesLoop arr (i + 1) n
+
+fn sortDirEntries : MutableArray DirEntry -> Array DirEntry
+fn sortDirEntries arr =
+  let n = @mutableArray.len arr
+  let _ = if n > 1 then sortEntriesLoop arr 1 n else ()
+  @mutableArray.toArray arr
+
+fn handleFollowSymlinkErr : FsWalkErrorKind -> String -> String -> Unit ! [FsWalkError]
+fn handleFollowSymlinkErr kind path message =
+  match kind with
+    | NotADirectory -> ()
+    | NotFound -> ()
+    | PermissionDenied -> ()
+    | _ -> raise (FsWalkError { kind = kind, path = path, message = message })
+
+fn walkSymlinkDir :
+  String -> String -> Int -> IgnoreStack -> WalkOptions -> InodeSet -> MutableArray DirEntry ->
+  Unit ! [FsWalkError] with { FsMetadata }
+fn walkSymlinkDir full rel depth stack opts seenDirs out =
+  walkDirRec full rel depth stack opts seenDirs out |> catch | FsWalkError { kind, path, message } -> handleFollowSymlinkErr kind path message
+
+fn walkDirRec :
+  String -> String -> Int -> IgnoreStack -> WalkOptions -> InodeSet -> MutableArray DirEntry ->
+  Unit ! [FsWalkError] with { FsMetadata }
+fn walkDirRec dirFull dirRel depth parentStack opts seenDirs out =
+  let stack = pushDirIgnores parentStack dirFull dirRel opts
+  let rawEntries = FsMetadata.readDirEntries dirFull
+  walkEntriesLoop dirFull dirRel depth stack opts seenDirs out rawEntries 0 (@array.len rawEntries)
+
+fn isEntryDir : EntryKind -> Bool
+fn isEntryDir kind =
+  match kind with
+    | Directory -> true
+    | _ -> false
+
+fn walkEntriesLoop :
+  String -> String -> Int -> IgnoreStack -> WalkOptions -> InodeSet -> MutableArray DirEntry ->
+  Array RawDirEntry -> Int -> Int -> Unit ! [FsWalkError] with { FsMetadata }
+fn walkEntriesLoop dirFull dirRel depth stack opts seenDirs out rawEntries i n =
+  if i >= n then ()
+  else
+    let raw = @array.get rawEntries i
+    let nm = raw.name
+    let isHidden = @str.len nm > 0 && @str.byteAt nm 0 == 46
+    let isGitDir = nm == ".git"
+    let skipHidden = (not opts.includeHidden && isHidden) || (opts.respectGitignore && isGitDir)
+    let _ =
+      if skipHidden then ()
+      else
+        let full = joinPathSimple dirFull nm
+        let rel = if @str.len dirRel == 0 then nm else dirRel ++ "/" ++ nm
+        let kind = resolveKind full raw opts
+        let isDir = isEntryDir kind
+        if opts.respectGitignore && isPathIgnored stack rel isDir then ()
+        else
+          let _ = @mutableArray.push out (DirEntry {
+            name = nm, relPath = rel, fullPath = full, kind = kind, depth = depth
+          })
+          let canDescend = opts.maxDepth < 0 || depth < opts.maxDepth
+          if not canDescend then ()
+          else
+            match kind with
+              | Directory ->
+                let st = FsMetadata.lstat full
+                if not st.exists || recordInode seenDirs st.dev st.ino then
+                  walkDirRec full rel (depth + 1) stack opts seenDirs out
+                else ()
+              | Symlink ->
+                if opts.followSymlinks then
+                  let st = FsMetadata.lstat full
+                  if st.exists && recordInode seenDirs st.dev st.ino then
+                    walkSymlinkDir full rel (depth + 1) stack opts seenDirs out
+                  else ()
+                else ()
+              | _ -> ()
+    walkEntriesLoop dirFull dirRel depth stack opts seenDirs out rawEntries (i + 1) n
+
+fn buildSubtreeThunks :
+  Array DirEntry -> Int -> Int -> IgnoreStack -> WalkOptions ->
+  MutableArray (Unit -> Array DirEntry ! [FsWalkError] with { FsMetadata }) ->
+  List (Unit -> Array DirEntry ! [FsWalkError] with { FsMetadata })
+fn buildSubtreeThunks roots i n rootStack opts out =
+  if i >= n then @mutableArray.toList out
+  else
+    let entry = @array.get roots i
+    let _ = @mutableArray.push out (\() ->
+      let localSeen = newInodeSet ()
+      let localOut = @mutableArray.new ()
+      let _ =
+        match entry.kind with
+          | Symlink -> walkSymlinkDir entry.fullPath entry.relPath (entry.depth + 1) rootStack opts localSeen localOut
+          | _ -> walkDirRec entry.fullPath entry.relPath (entry.depth + 1) rootStack opts localSeen localOut
+      @mutableArray.toArray localOut)
+    buildSubtreeThunks roots (i + 1) n rootStack opts out
+
+fn pushArrEntries : Array DirEntry -> Int -> Int -> MutableArray DirEntry -> Unit
+fn pushArrEntries src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    pushArrEntries src (i + 1) n dst
+
+fn flattenEntryResults : List (Array DirEntry) -> Int -> Int -> MutableArray DirEntry -> Unit
+fn flattenEntryResults xs i n dst =
+  if i >= n then ()
+  else
+    let chunk = @list.get xs i
+    let _ = pushArrEntries chunk 0 (@array.len chunk) dst
+    flattenEntryResults xs (i + 1) n dst
+
+pub fn walkTree : String -> WalkOptions -> Array DirEntry ! [FsWalkError] with { FsMetadata }
+pub fn walkTree rootPath opts =
+  let rootStat = FsMetadata.lstat rootPath
+  if not rootStat.exists then
+    raise (FsWalkError { kind = NotFound, path = rootPath, message = "root path not found" })
+  else
+    match rootStat.kind with
+      | Directory ->
+        let out = @mutableArray.new ()
+        let seen = newInodeSet ()
+        let _ = recordInode seen rootStat.dev rootStat.ino
+        let _ =
+          if opts.threads <= 1 || opts.maxDepth == 0 then
+            walkDirRec rootPath "" 0 (emptyIgnoreStack ()) opts seen out
+          else
+            let rootStack = pushDirIgnores (emptyIgnoreStack ()) rootPath "" opts
+            let rawEntries = FsMetadata.readDirEntries rootPath
+            let subDirs = @mutableArray.new ()
+            let _ = collectTopEntries rootPath rootStack opts seen out subDirs rawEntries 0 (@array.len rawEntries)
+            let thunks = buildSubtreeThunks (@mutableArray.toArray subDirs) 0 (@mutableArray.len subDirs) rootStack opts (@mutableArray.new ())
+            let results = @fiber.all thunks
+            flattenEntryResults results 0 (@list.len results) out
+        if opts.sortOutput then sortDirEntries out else @mutableArray.toArray out
+      | _ ->
+        @array.fromList [DirEntry {
+          name = rootPath, relPath = rootPath, fullPath = rootPath, kind = rootStat.kind, depth = 0
+        }]
+
+fn collectTopEntries :
+  String -> IgnoreStack -> WalkOptions -> InodeSet -> MutableArray DirEntry -> MutableArray DirEntry ->
+  Array RawDirEntry -> Int -> Int -> Unit ! [FsWalkError] with { FsMetadata }
+fn collectTopEntries dirFull stack opts seenDirs out subDirs rawEntries i n =
+  if i >= n then ()
+  else
+    let raw = @array.get rawEntries i
+    let nm = raw.name
+    let isHidden = @str.len nm > 0 && @str.byteAt nm 0 == 46
+    let isGitDir = nm == ".git"
+    let skipHidden = (not opts.includeHidden && isHidden) || (opts.respectGitignore && isGitDir)
+    let _ =
+      if skipHidden then ()
+      else
+        let full = joinPathSimple dirFull nm
+        let kind = resolveKind full raw opts
+        let isDir = isEntryDir kind
+        if opts.respectGitignore && isPathIgnored stack nm isDir then ()
+        else
+          let entry = DirEntry { name = nm, relPath = nm, fullPath = full, kind = kind, depth = 0 }
+          let _ = @mutableArray.push out entry
+          match kind with
+            | Directory ->
+              let st = FsMetadata.lstat full
+              if not st.exists || recordInode seenDirs st.dev st.ino then
+                @mutableArray.push subDirs entry
+              else ()
+            | Symlink ->
+              if opts.followSymlinks then
+                let st = FsMetadata.lstat full
+                if st.exists && recordInode seenDirs st.dev st.ino then
+                  @mutableArray.push subDirs entry
+                else ()
+              else ()
+            | _ -> ()
+    collectTopEntries dirFull stack opts seenDirs out subDirs rawEntries (i + 1) n
+
+fn filterRegularFiles : Array DirEntry -> Int -> Int -> MutableArray DirEntry -> Array DirEntry
+fn filterRegularFiles entries i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let e = @array.get entries i
+    let _ =
+      match e.kind with
+        | RegularFile -> @mutableArray.push out e
+        | _ -> ()
+    filterRegularFiles entries (i + 1) n out
+
+fn mapFilesChunk : Array DirEntry -> Int -> Int -> (DirEntry -> a) -> Array a
+fn mapFilesChunk files lo hi f =
+  let out = @mutableArray.withCapacity (hi - lo)
+  let _ = mapFilesChunkLoop files lo hi f out
+  @mutableArray.toArray out
+
+fn mapFilesChunkLoop : Array DirEntry -> Int -> Int -> (DirEntry -> a) -> MutableArray a -> Unit
+fn mapFilesChunkLoop files i hi f out =
+  if i >= hi then ()
+  else
+    let _ = @mutableArray.push out (f (@array.get files i))
+    mapFilesChunkLoop files (i + 1) hi f out
+
+pub fn walkFilesParallel : String -> WalkOptions -> (DirEntry -> a) -> Array a ! [FsWalkError] with { FsMetadata }
+pub fn walkFilesParallel rootPath opts f =
+  let entries = walkTree rootPath opts
+  let files = filterRegularFiles entries 0 (@array.len entries) (@mutableArray.new ())
+  let n = @array.len files
+  if n == 0 then
+    @array.empty ()
+  else if opts.threads <= 1 || n == 1 then
+    mapFilesChunk files 0 n f
+  else
+    let k = if opts.threads < n then opts.threads else n
+    let chunkSize = (n + k - 1) / k
+    let thunks = buildMapThunks files 0 n chunkSize f (@mutableArray.new ())
+    let parts = @fiber.all thunks
+    let out = @mutableArray.withCapacity n
+    let _ = flattenGenericParts parts 0 (@list.len parts) out
+    @mutableArray.toArray out
+
+fn buildMapThunks : Array DirEntry -> Int -> Int -> Int -> (DirEntry -> a) -> MutableArray (Unit -> Array a) -> List (Unit -> Array a)
+fn buildMapThunks files lo n chunkSize f out =
+  if lo >= n then @mutableArray.toList out
+  else
+    let hi = if lo + chunkSize < n then lo + chunkSize else n
+    let _ = @mutableArray.push out (\() -> mapFilesChunk files lo hi f)
+    buildMapThunks files hi n chunkSize f out
+
+fn flattenGenericParts : List (Array a) -> Int -> Int -> MutableArray a -> Unit
+fn flattenGenericParts parts i n out =
+  if i >= n then ()
+  else
+    let arr = @list.get parts i
+    let _ = pushGenericArr arr 0 (@array.len arr) out
+    flattenGenericParts parts (i + 1) n out
+
+fn pushGenericArr : Array a -> Int -> Int -> MutableArray a -> Unit
+fn pushGenericArr src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@array.get src i)
+    pushGenericArr src (i + 1) n dst

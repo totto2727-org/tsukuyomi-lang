@@ -18,6 +18,7 @@ pub const TKY_OBJ_ADT: u32 = 3;
 pub const TKY_OBJ_TUPLE: u32 = 4;
 pub const TKY_OBJ_LIST: u32 = 5;
 pub const TKY_OBJ_ERROR: u32 = 8;
+pub const TKY_OBJ_ARRAY: u32 = 19;
 pub const TKY_OBJ_MUTABLE_BUFFER: u32 = 25;
 
 pub const TKY_ERR_IO: u32 = 900_002;
@@ -53,6 +54,8 @@ pub struct TkyExports {
     pub box_new: Option<BoxNewFn>,
     pub box_get: Option<BoxGetFn>,
     pub make_fiber_handle: Option<TypedFunc<i32, i32>>,
+    pub arr_alloc: Option<TypedFunc<(i32, i32), i32>>,
+    pub mut_buf_new: Option<TypedFunc<i32, i32>>,
 }
 
 impl TkyExports {
@@ -109,6 +112,12 @@ impl TkyExports {
                 .ok(),
             make_fiber_handle: instance
                 .get_typed_func(store.as_context_mut(), "tky_wasm_make_fiber_handle")
+                .ok(),
+            arr_alloc: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_arr_alloc")
+                .ok(),
+            mut_buf_new: instance
+                .get_typed_func(store.as_context_mut(), "tky_wasm_mut_buf_new")
                 .ok(),
         })
     }
@@ -195,6 +204,18 @@ impl TkyExports {
         self.make_fiber_handle.clone().ok_or_else(|| {
             BridgeError::compile_error("missing export `tky_wasm_make_fiber_handle`")
         })
+    }
+
+    pub fn require_arr_alloc(&self) -> Result<TypedFunc<(i32, i32), i32>, BridgeError> {
+        self.arr_alloc
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_arr_alloc`"))
+    }
+
+    pub fn require_mut_buf_new(&self) -> Result<TypedFunc<i32, i32>, BridgeError> {
+        self.mut_buf_new
+            .clone()
+            .ok_or_else(|| BridgeError::compile_error("missing export `tky_wasm_mut_buf_new`"))
     }
 }
 
@@ -420,6 +441,93 @@ pub async fn alloc_wasm_str_bytes<T: Send + 'static>(
         .await
         .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_free_raw trapped: {e}")))?;
     Ok(obj_ptr as u32)
+}
+
+pub async fn alloc_wasm_mut_buf_bytes<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    bytes: &[u8],
+) -> Result<u32, BridgeError> {
+    let mut_buf_new = rt.require_mut_buf_new()?;
+    let len_i32 = i32::try_from(bytes.len())
+        .map_err(|_| BridgeError::runtime_trap("buffer too large for wasm32"))?;
+    let buf_ptr = mut_buf_new
+        .call_async(store.as_context_mut(), len_i32)
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_mut_buf_new trapped: {e}")))?
+        as u32;
+    if !bytes.is_empty() {
+        let data_ptr = read_u32_le(store.as_context(), rt.memory, buf_ptr.wrapping_add(24))?;
+        write_wasm_bytes(store, rt.memory, data_ptr, bytes)?;
+    }
+    write_u32_le(store, rt.memory, buf_ptr.wrapping_add(16), len_i32 as u32)?;
+    Ok(buf_ptr)
+}
+
+pub async fn encode_i64_array<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    items: &[i64],
+) -> Result<u32, BridgeError> {
+    let arr_alloc = rt.require_arr_alloc()?;
+    let len_i32 = i32::try_from(items.len())
+        .map_err(|_| BridgeError::runtime_trap("array too large for wasm32"))?;
+    let arr_ptr = arr_alloc
+        .call_async(store.as_context_mut(), (TKY_OBJ_ARRAY as i32, len_i32))
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_arr_alloc trapped: {e}")))?
+        as u32;
+    if !items.is_empty() {
+        let data_ptr = read_u32_le(store.as_context(), rt.memory, arr_ptr.wrapping_add(24))?;
+        for (idx, &item) in items.iter().enumerate() {
+            write_val(
+                store,
+                rt.memory,
+                data_ptr.wrapping_add((idx * 16) as u32),
+                TkyVal {
+                    tag: TKY_TAG_INT,
+                    val: item,
+                },
+            )?;
+        }
+    }
+    write_u32_le(store, rt.memory, arr_ptr.wrapping_add(16), len_i32 as u32)?;
+    Ok(arr_ptr)
+}
+
+pub async fn encode_str_array<T: Send + 'static>(
+    store: &mut StoreContextMut<'_, T>,
+    rt: &TkyExports,
+    items: &[String],
+) -> Result<u32, BridgeError> {
+    let arr_alloc = rt.require_arr_alloc()?;
+    let mut encoded = Vec::with_capacity(items.len());
+    for item in items {
+        encoded.push(alloc_wasm_str_bytes(store, rt, item.as_bytes()).await?);
+    }
+    let len_i32 = i32::try_from(encoded.len())
+        .map_err(|_| BridgeError::runtime_trap("array too large for wasm32"))?;
+    let arr_ptr = arr_alloc
+        .call_async(store.as_context_mut(), (TKY_OBJ_ARRAY as i32, len_i32))
+        .await
+        .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_arr_alloc trapped: {e}")))?
+        as u32;
+    if !encoded.is_empty() {
+        let data_ptr = read_u32_le(store.as_context(), rt.memory, arr_ptr.wrapping_add(24))?;
+        for (idx, str_ptr) in encoded.into_iter().enumerate() {
+            write_val(
+                store,
+                rt.memory,
+                data_ptr.wrapping_add((idx * 16) as u32),
+                TkyVal {
+                    tag: TKY_TAG_OBJ,
+                    val: i64::from(str_ptr),
+                },
+            )?;
+        }
+    }
+    write_u32_le(store, rt.memory, arr_ptr.wrapping_add(16), len_i32 as u32)?;
+    Ok(arr_ptr)
 }
 
 pub async fn encode_str_list<T: Send + 'static>(

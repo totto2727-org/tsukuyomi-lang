@@ -1779,6 +1779,49 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let b64 = self.builder.ins().uextend(types::I64, b8);
                 self.store_primitive(dst, TKY_TAG_INT, b64);
             }
+            BuiltinOp::StrByteAt => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                if !unchecked {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let kp = self.string_literal_ptr("String");
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let addr = self.builder.ins().iadd(obj, idx);
+                let b8 = self
+                    .builder
+                    .ins()
+                    .load(types::I8, MachMemFlags::trusted(), addr, 32);
+                let b64 = self.builder.ins().uextend(types::I64, b8);
+                self.store_primitive(dst, TKY_TAG_INT, b64);
+            }
+            BuiltinOp::MutBufSetByte => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                let val = self.load_i64(args[2]);
+                if !unchecked {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let kp = self.string_literal_ptr("MutableBuffer");
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let data = self.builder.ins().load(p, MachMemFlags::trusted(), obj, 40);
+                let addr = self.builder.ins().iadd(data, idx);
+                let b8 = self.builder.ins().ireduce(types::I8, val);
+                self.builder
+                    .ins()
+                    .store(MachMemFlags::trusted(), b8, addr, 0);
+                self.store_unit(dst);
+            }
             BuiltinOp::ArrayLen | BuiltinOp::MutArrayLen => {
                 let obj = self.load_i64(args[0]);
                 let len = self
@@ -2093,6 +2136,22 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let call = self.builder.ins().call(fref, &[n, tmp]);
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::IoReadStdinBytes => {
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_io_read_stdin_bytes", &[p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::IoIsTty => {
+                let fd = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_io_is_tty", &[types::I64], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[fd]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
             }
             BuiltinOp::ClockSleepMs => {
                 let ms = self.load_i64(args[0]);
@@ -2684,6 +2743,38 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
+            BuiltinOp::FsLstat => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_fs_lstat", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::FsListDirTypes => {
+                let a0 = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_fs_list_dir_types", &[p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::FsReadBytes => {
+                let a0 = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref = self.get_extern_fref("tky_cl_fs_read_bytes", &[p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
+            BuiltinOp::FsWriteBytes => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_fs_write_bytes", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0, a1]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
             BuiltinOp::RtCowReuses => {
                 let fref = self.get_extern_fref("tky_cl_cow_reuses", &[], Some(types::I64));
                 let call = self.builder.ins().call(fref, &[]);
@@ -3203,6 +3294,18 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let call = self.builder.ins().call(fref, &[a0, idx]);
                 let n = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutBufSetByte => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let val = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_set_byte",
+                    &[p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[a0, idx, val]);
+                self.store_unit(dst);
             }
             BuiltinOp::MutBufPushByte => {
                 let a0 = self.local_ptr(args[0]);

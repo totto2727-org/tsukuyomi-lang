@@ -1,0 +1,244 @@
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+
+const TKY_TAG_OBJ: u32 = 3;
+const TKY_DONE_OK: i32 = 0;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TkyVal {
+    tag: u32,
+    pad: u32,
+    payload: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TkyOutcome {
+    value: TkyVal,
+}
+
+#[link(name = "tky_rt", kind = "static")]
+extern "C" {
+    fn tky_str_new(data: *const u8, len: usize) -> TkyVal;
+    fn tky_str_len_i64(s: TkyVal) -> i64;
+    fn tky_str_byte_at(s: TkyVal, idx: i64) -> i64;
+    fn tky_str_index_of(hay: TkyVal, needle: TkyVal) -> i64;
+    fn tky_str_contains(hay: TkyVal, needle: TkyVal) -> bool;
+    fn tky_str_slice(s: TkyVal, start: i64, end: i64) -> TkyVal;
+    fn tky_mut_buf_with_capacity(cap: i64) -> TkyVal;
+    fn tky_mut_buf_len(buf: TkyVal) -> i64;
+    fn tky_mut_buf_byte_at(buf: TkyVal, idx: i64) -> i64;
+    fn tky_mut_buf_push_byte(buf: TkyVal, b: i64);
+    fn tky_mut_buf_set_byte(buf: TkyVal, idx: i64, val: i64);
+    fn tky_mut_buf_is_aligned64(buf: TkyVal) -> bool;
+    fn tky_array_len(arr: TkyVal) -> i64;
+    fn tky_array_get(arr: TkyVal, idx: i64) -> TkyVal;
+    fn tky_fs_lstat(path: TkyVal) -> TkyVal;
+    fn tky_fs_list_dir_types(path: TkyVal, out: *mut TkyOutcome) -> i32;
+    fn tky_fs_read_bytes(path: TkyVal, out: *mut TkyOutcome) -> i32;
+    fn tky_fs_write_bytes(path: TkyVal, buf: TkyVal) -> bool;
+    fn tky_io_is_tty(fd: i64) -> bool;
+    fn tky_rt_release(v: TkyVal);
+    fn tky_live_allocations() -> i64;
+}
+
+unsafe fn mk_str(s: &[u8]) -> TkyVal {
+    tky_str_new(s.as_ptr(), s.len())
+}
+
+unsafe fn str_eq_bytes(v: TkyVal, expected: &[u8]) -> bool {
+    let n = tky_str_len_i64(v);
+    if n != expected.len() as i64 {
+        return false;
+    }
+    for (i, &b) in expected.iter().enumerate() {
+        if tky_str_byte_at(v, i as i64) != b as i64 {
+            return false;
+        }
+    }
+    true
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("tky-cli-rt-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).expect("create temp dir");
+    p
+}
+
+#[test]
+fn string_search_slice_and_buf_set_byte_zero_leak() {
+    unsafe {
+        let base = tky_live_allocations();
+        let hay = mk_str(b"abracadabra-needle-xyz");
+        let empty = mk_str(b"");
+        let one = mk_str(b"n");
+        let two = mk_str(b"xy");
+        let multi = mk_str(b"needle");
+        let miss = mk_str(b"nope");
+
+        assert_eq!(tky_str_index_of(hay, empty), 0);
+        assert_eq!(tky_str_index_of(hay, one), 12);
+        assert_eq!(tky_str_index_of(hay, two), 19);
+        assert_eq!(tky_str_index_of(hay, multi), 12);
+        assert_eq!(tky_str_index_of(hay, miss), -1);
+        assert!(tky_str_contains(hay, multi));
+        assert!(!tky_str_contains(hay, miss));
+
+        assert_eq!(tky_str_byte_at(hay, 0), b'a' as i64);
+        assert_eq!(tky_str_byte_at(hay, -1), -1);
+        assert_eq!(tky_str_byte_at(hay, 999), -1);
+
+        let same = tky_str_slice(hay, 0, tky_str_len_i64(hay));
+        assert_eq!(same.tag, TKY_TAG_OBJ);
+        assert_eq!(same.payload, hay.payload);
+        let empty_sl = tky_str_slice(hay, 5, 5);
+        assert_eq!(tky_str_len_i64(empty_sl), 0);
+
+        let buf = tky_mut_buf_with_capacity(8);
+        assert!(tky_mut_buf_is_aligned64(buf));
+        tky_mut_buf_push_byte(buf, 0x11);
+        tky_mut_buf_push_byte(buf, 0x22);
+        tky_mut_buf_push_byte(buf, 0x00);
+        tky_mut_buf_set_byte(buf, 1, 0x7f);
+        tky_mut_buf_set_byte(buf, -1, 0xff);
+        tky_mut_buf_set_byte(buf, 10, 0xff);
+        assert_eq!(tky_mut_buf_len(buf), 3);
+        assert_eq!(tky_mut_buf_byte_at(buf, 0), 0x11);
+        assert_eq!(tky_mut_buf_byte_at(buf, 1), 0x7f);
+        assert_eq!(tky_mut_buf_byte_at(buf, 2), 0x00);
+        assert_eq!(tky_mut_buf_byte_at(buf, 9), 0);
+
+        tky_rt_release(buf);
+        tky_rt_release(empty_sl);
+        tky_rt_release(same);
+        tky_rt_release(miss);
+        tky_rt_release(multi);
+        tky_rt_release(two);
+        tky_rt_release(one);
+        tky_rt_release(empty);
+        tky_rt_release(hay);
+        assert_eq!(tky_live_allocations(), base);
+    }
+}
+
+#[test]
+fn fs_lstat_list_dir_types_and_binary_roundtrip_zero_leak() {
+    let root = temp_dir("fs");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).expect("create sub");
+    let file_path = root.join("bin.dat");
+    let empty_path = root.join("empty.dat");
+    let link_path = root.join("link_to_bin");
+    let missing_path = root.join("does_not_exist");
+    symlink(&file_path, &link_path).expect("create symlink");
+    fs::write(&empty_path, []).expect("write empty");
+
+    let raw_bytes: [u8; 6] = [0x00, 0xff, 0x80, 0x01, 0x0a, 0x00];
+    let to_c = |p: &PathBuf| CString::new(p.to_string_lossy().as_bytes()).expect("cstr");
+
+    unsafe {
+        let base = tky_live_allocations();
+        let fp = mk_str(to_c(&file_path).as_bytes());
+        let ep = mk_str(to_c(&empty_path).as_bytes());
+        let dp = mk_str(to_c(&sub).as_bytes());
+        let lp = mk_str(to_c(&link_path).as_bytes());
+        let mp = mk_str(to_c(&missing_path).as_bytes());
+        let rp = mk_str(to_c(&root).as_bytes());
+
+        let wbuf = tky_mut_buf_with_capacity(6);
+        for &b in &raw_bytes {
+            tky_mut_buf_push_byte(wbuf, b as i64);
+        }
+        assert!(tky_fs_write_bytes(fp, wbuf));
+        assert!(!tky_fs_write_bytes(dp, wbuf));
+
+        let mut out = TkyOutcome {
+            value: TkyVal {
+                tag: 0,
+                pad: 0,
+                payload: 0,
+            },
+        };
+        assert_eq!(tky_fs_read_bytes(fp, &mut out), TKY_DONE_OK);
+        let rbuf = out.value;
+        assert!(tky_mut_buf_is_aligned64(rbuf));
+        assert_eq!(tky_mut_buf_len(rbuf), raw_bytes.len() as i64);
+        for (i, &b) in raw_bytes.iter().enumerate() {
+            assert_eq!(tky_mut_buf_byte_at(rbuf, i as i64), b as i64);
+        }
+        tky_rt_release(rbuf);
+
+        assert_eq!(tky_fs_read_bytes(ep, &mut out), TKY_DONE_OK);
+        let ebuf = out.value;
+        assert_eq!(tky_mut_buf_len(ebuf), 0);
+        tky_rt_release(ebuf);
+
+        assert_ne!(tky_fs_read_bytes(mp, &mut out), TKY_DONE_OK);
+        tky_rt_release(out.value);
+        assert_ne!(tky_fs_read_bytes(dp, &mut out), TKY_DONE_OK);
+        tky_rt_release(out.value);
+
+        let st_file = tky_fs_lstat(fp);
+        assert_eq!(tky_array_len(st_file), 9);
+        assert_eq!(tky_array_get(st_file, 0).payload, 1);
+        assert_eq!(tky_array_get(st_file, 1).payload, 1);
+        assert_eq!(tky_array_get(st_file, 2).payload, raw_bytes.len() as u64);
+
+        let st_dir = tky_fs_lstat(dp);
+        assert_eq!(tky_array_get(st_dir, 0).payload, 1);
+        assert_eq!(tky_array_get(st_dir, 1).payload, 2);
+
+        let st_link = tky_fs_lstat(lp);
+        assert_eq!(tky_array_get(st_link, 0).payload, 1);
+        assert_eq!(tky_array_get(st_link, 1).payload, 3);
+
+        let st_miss = tky_fs_lstat(mp);
+        assert_eq!(tky_array_get(st_miss, 0).payload, 0);
+        assert_eq!(tky_array_get(st_miss, 1).payload, 0);
+
+        assert_eq!(tky_fs_list_dir_types(rp, &mut out), TKY_DONE_OK);
+        let entries = out.value;
+        let count = tky_array_len(entries);
+        assert_eq!(count, 4);
+        let mut saw_file = false;
+        let mut saw_dir = false;
+        let mut saw_link = false;
+        let mut saw_empty = false;
+        for i in 0..count {
+            let item = tky_array_get(entries, i);
+            if str_eq_bytes(item, b"1bin.dat") {
+                saw_file = true;
+            } else if str_eq_bytes(item, b"1empty.dat") {
+                saw_empty = true;
+            } else if str_eq_bytes(item, b"2sub") {
+                saw_dir = true;
+            } else if str_eq_bytes(item, b"3link_to_bin") {
+                saw_link = true;
+            }
+            tky_rt_release(item);
+        }
+        assert!(saw_file && saw_dir && saw_link && saw_empty);
+        tky_rt_release(entries);
+
+        assert!(!tky_io_is_tty(-1));
+
+        tky_rt_release(st_miss);
+        tky_rt_release(st_link);
+        tky_rt_release(st_dir);
+        tky_rt_release(st_file);
+        tky_rt_release(wbuf);
+        tky_rt_release(rp);
+        tky_rt_release(mp);
+        tky_rt_release(lp);
+        tky_rt_release(dp);
+        tky_rt_release(ep);
+        tky_rt_release(fp);
+        assert_eq!(tky_live_allocations(), base);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

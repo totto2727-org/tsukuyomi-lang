@@ -1916,6 +1916,88 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     .load(types::I64, MachMemFlags::trusted(), addr, 0);
                 self.assign_int(dst, v);
             }
+            BuiltinOp::StrLen => {
+                let obj = self.load_obj(args[0]);
+                let len = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                self.assign_int(dst, len);
+            }
+            BuiltinOp::StrByteAt => {
+                let obj = self.load_obj(args[0]);
+                let idx = self.load_i64(args[1]);
+                if unchecked {
+                    let addr = self.builder.ins().iadd(obj, idx);
+                    let b8 = self
+                        .builder
+                        .ins()
+                        .load(types::I8, MachMemFlags::trusted(), addr, 32);
+                    let b64 = self.builder.ins().uextend(types::I64, b8);
+                    self.assign_int(dst, b64);
+                } else {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let inb = self.builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                    let in_blk = self.builder.create_block();
+                    let oob_blk = self.builder.create_block();
+                    let cont_blk = self.builder.create_block();
+                    self.builder.ins().brif(inb, in_blk, &[], oob_blk, &[]);
+                    self.builder.switch_to_block(in_blk);
+                    self.builder.seal_block(in_blk);
+                    let addr = self.builder.ins().iadd(obj, idx);
+                    let b8 = self
+                        .builder
+                        .ins()
+                        .load(types::I8, MachMemFlags::trusted(), addr, 32);
+                    let b64 = self.builder.ins().uextend(types::I64, b8);
+                    self.assign_int(dst, b64);
+                    self.builder.ins().jump(cont_blk, &[]);
+                    self.builder.switch_to_block(oob_blk);
+                    self.builder.seal_block(oob_blk);
+                    let neg1 = self.builder.ins().iconst(types::I64, -1);
+                    self.assign_int(dst, neg1);
+                    self.builder.ins().jump(cont_blk, &[]);
+                    self.builder.switch_to_block(cont_blk);
+                    self.builder.seal_block(cont_blk);
+                }
+            }
+            BuiltinOp::MutBufSetByte => {
+                let obj = self.load_obj(args[0]);
+                let idx = self.load_i64(args[1]);
+                let val = self.load_i64(args[2]);
+                if unchecked {
+                    let data = self.builder.ins().load(p, MachMemFlags::trusted(), obj, 40);
+                    let addr = self.builder.ins().iadd(data, idx);
+                    let b8 = self.builder.ins().ireduce(types::I8, val);
+                    self.builder
+                        .ins()
+                        .store(MachMemFlags::trusted(), b8, addr, 0);
+                } else {
+                    let len = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MachMemFlags::trusted(), obj, 24);
+                    let inb = self.builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                    let in_blk = self.builder.create_block();
+                    let cont_blk = self.builder.create_block();
+                    self.builder.ins().brif(inb, in_blk, &[], cont_blk, &[]);
+                    self.builder.switch_to_block(in_blk);
+                    self.builder.seal_block(in_blk);
+                    let data = self.builder.ins().load(p, MachMemFlags::trusted(), obj, 40);
+                    let addr = self.builder.ins().iadd(data, idx);
+                    let b8 = self.builder.ins().ireduce(types::I8, val);
+                    self.builder
+                        .ins()
+                        .store(MachMemFlags::trusted(), b8, addr, 0);
+                    self.builder.ins().jump(cont_blk, &[]);
+                    self.builder.switch_to_block(cont_blk);
+                    self.builder.seal_block(cont_blk);
+                }
+                self.assign_unit(dst);
+            }
             BuiltinOp::MutBufLen => {
                 let obj = self.load_obj(args[0]);
                 let len = self
@@ -2228,12 +2310,6 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 self.builder.ins().call(f, &[tp, a0, a1]);
                 self.assign_val_slot_owned(dst, tp);
             }
-            BuiltinOp::StrLen => {
-                let a0 = self.val_ptr_for_local(args[0], 0);
-                let f = self.get_extern("tky_cl_str_len_i64", &[p], Some(types::I64));
-                let c = self.builder.ins().call(f, &[a0]);
-                self.assign_int(dst, self.builder.inst_results(c)[0]);
-            }
             BuiltinOp::ListLen => {
                 let a0 = self.val_ptr_for_local(args[0], 0);
                 let f = self.get_extern("tky_cl_list_len", &[p], Some(types::I64));
@@ -2341,13 +2417,6 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 let f = self.get_extern("tky_cl_mut_array_from_list", &[p, p], None);
                 self.builder.ins().call(f, &[tmp, a0]);
                 self.assign_val_slot_owned(dst, tmp);
-            }
-            BuiltinOp::StrByteAt => {
-                let a0 = self.val_ptr_for_local(args[0], 0);
-                let idx = self.load_i64(args[1]);
-                let f = self.get_extern("tky_cl_str_byte_at", &[p, types::I64], Some(types::I64));
-                let c = self.builder.ins().call(f, &[a0, idx]);
-                self.assign_int(dst, self.builder.inst_results(c)[0]);
             }
             BuiltinOp::StrSlice => {
                 let a0 = self.val_ptr_for_local(args[0], 0);
