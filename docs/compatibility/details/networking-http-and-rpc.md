@@ -7,7 +7,7 @@
 URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.0 (in_progress), gRPC/RPC, GraphQL, WebSocket, and mail.
 
 - Category slug: `networking-http-and-rpc`
-- Source entries: 32 (14 implemented, 0 in_progress, 18 planned, 0 out_of_scope)
+- Source entries: 32 (15 implemented, 0 in_progress, 17 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -67,6 +67,25 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 #### Constraints and Differences
 
 - Cross-cutting auth/error guards belong in HttpMiddleware rather than scattered route handler statements.
+- Includes HTTP/2 frame DoS guard (std/http_server/http2_guard.tky) and LoopbackHttpServerLayer.
+
+### `std/http_tls` (`implemented`)
+
+- Unified sources: `moonbitstack/moonfetch`
+- Effect signature: ! [HttpError] with { HttpClient }
+- Layer / Scope / Stream contract: Selective-link native rustls/HTTP1/HTTP2 client and loopback bridge with SSRF/redirect/header security guards and zero curl subprocess dependency.
+- FSL spec: `specs/std_http_tls/http_client_security_guard.fsl`
+- Tests: `std/http_tls/http_tls_test.tky`, `examples/std_http_tls_proof/http_tls_integration_test.tky`, `specs/std_http_tls/http_client_security_guard.testplan.json`, `specs/std_http_tls/http2_frame_dos_guard.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                                                            | Kind         | Source Equivalents | Effect Contract     | Notes                                                      |
+| ------------------------------------------------------------------------ | ------------ | ------------------ | ------------------- | ---------------------------------------------------------- |
+| `NativeHttpsClientLayer / LoopbackHttpsBridge / validateRequestSecurity` | `capability` | moonfetch / rustls | with { HttpClient } | Selective-link libtky_tls_bridge.a via tky.pkg native_libs |
+
+#### Constraints and Differences
+
+- Replaces curl subprocess fallback in std/platform_native with in-process rustls/hyper transport.
 
 ### `std/rpc` (`implemented`)
 
@@ -137,7 +156,7 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 | `moonbitstack`     | `moonasgi`                         | `07d92485ad49` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Server/handler interface unified under std/http                                       |
 | `moonbitstack`     | `mooncat`                          | `37667bf3b717` | `std/http_server` | `implemented` | `specs/std_p2a_obs_service/std_http_router_middleware.fsl` | Native HTTP/ASGI server unified under std/http                                        |
 | `moonbitstack`     | `moondns`                          | `4a2ae36997eb` | `std/dns`         | `implemented` | `specs/std_p3b_dns_proto_mcp/dns_pointer_loop_guard.fsl`   | Sans-IO DNS wire codec (RFC 1035/EDNS0/mDNS/DoT/DoH)                                  |
-| `moonbitstack`     | `moonfetch`                        | `d7d196e1d5f3` | `std/http`        | `planned`     | -                                                          | Unified HTTP client Layer replacing direct fetch calls                                |
+| `moonbitstack`     | `moonfetch`                        | `d7d196e1d5f3` | `std/http_tls`    | `implemented` | `specs/std_http_tls/http_client_security_guard.fsl`        | Native rustls HTTPS/HTTP2 HttpClient Layer replacing curl subprocesses                |
 | `moonbitstack`     | `moongql`                          | `cfc9f2ed941d` | `std/graphql`     | `planned`     | -                                                          | Unified code-first GraphQL with effect/graphql                                        |
 | `moonbitstack`     | `moonhttp`                         | `870a7a51a810` | `std/http`        | `planned`     | -                                                          | Sans-IO HTTP/1-3, WebSocket, SSE, and multipart wire codecs                           |
 | `moonbitstack`     | `moonip`                           | `0aa86a207af1` | `std/ip`          | `implemented` | `specs/std_p1d_net_id_text/std_ip_cidr.fsl`                | Pure IPv4/IPv6, CIDR prefix, and address classification                               |

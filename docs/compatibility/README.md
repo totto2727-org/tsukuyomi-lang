@@ -10,10 +10,10 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | ---------------------- | ---------------------------------- | -------------- | ----- | ----------- | ----------- | ------- | ------------ |
 | `moonbitlang-core`     | MoonBit Core (moonbitlang/core)    | `a11aff7557b4` | 119   | 102         | 0           | 17      | 0            |
 | `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 16          | 0           | 3       | 0            |
-| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 72          | 0           | 32      | 34           |
+| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 73          | 0           | 31      | 34           |
 | `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 143         | 0           | 78      | 7            |
 | `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10    | 9           | 0           | 1       | 0            |
-| **TOTAL**              | All tracked ecosystems             | -              | 514   | 342         | 0           | 131     | 41           |
+| **TOTAL**              | All tracked ecosystems             | -              | 514   | 343         | 0           | 130     | 41           |
 
 ## Domain Category Index (Tier 2 Details)
 
@@ -27,7 +27,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | [Serialization, Schema, and Formats](details/serialization-schema-and-formats.md)                    | 44    | 35          | 0           | 9       | 0            |
 | [Text, Unicode, Regex, and i18n](details/text-unicode-regex-and-i18n.md)                             | 21    | 17          | 0           | 4       | 0            |
 | [Crypto, Auth, and Security](details/crypto-auth-and-security.md)                                    | 30    | 22          | 0           | 8       | 0            |
-| [Networking, HTTP, and RPC](details/networking-http-and-rpc.md)                                      | 32    | 14          | 0           | 18      | 0            |
+| [Networking, HTTP, and RPC](details/networking-http-and-rpc.md)                                      | 32    | 15          | 0           | 17      | 0            |
 | [Data, SQL, and Persistence](details/data-sql-and-persistence.md)                                    | 19    | 9           | 0           | 10      | 0            |
 | [Observability, Logging, Metrics, and Tracing](details/observability-logging-metrics-and-tracing.md) | 17    | 13          | 0           | 4       | 0            |
 | [Workflows, Distributed, and Consensus](details/workflows-distributed-and-consensus.md)              | 9     | 1           | 0           | 8       | 0            |
@@ -197,7 +197,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 ### moonbitstack Organization
 
 - Repository: `moonbitstack` (default branch HEAD per repo `73d537355d650c7ded1a39eef658c6c0de909959`)
-- Coverage: 138 entries (72 implemented, 0 in_progress, 32 planned, 34 out_of_scope)
+- Coverage: 138 entries (73 implemented, 0 in_progress, 31 planned, 34 out_of_scope)
 - Notes: All 138 repositories (137 named repos + .github org profile), each pinned with its own 40-char default-branch commit SHA in namespaces.csv. Representative SHA column shows moonjrpc.
 
 | Source Package           | SHA            | Category                                    | Tsukuyomi Target   | Status         | FSL Spec                                                                      | Effect / Design Notes                                                                 |
@@ -236,7 +236,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | `moonegui`               | `cc0751dd7b43` | `ui-graphics-and-media`                     | `std/ui`           | `implemented`  | `specs/std_domain/std_ui_signal_scope.fsl`                                    | Immediate/retained UI patterns unified into zero-VDOM std/ui                          |
 | `moonetui`               | `506a2ddede2f` | `ui-graphics-and-media`                     | `std/ui_tui`       | `implemented`  | `specs/std_domain/std_ui_signal_scope.fsl`                                    | Terminal UI renderer host using Taffy cell layout                                     |
 | `mooneval`               | `917413ee92bc` | `ai-agents-and-ml`                          | `std/ai_eval`      | `planned`      | -                                                                             | Offline/CI LLM & agent evaluation suite exporting to std/otel                         |
-| `moonfetch`              | `d7d196e1d5f3` | `networking-http-and-rpc`                   | `std/http`         | `planned`      | -                                                                             | Unified HTTP client Layer replacing direct fetch calls                                |
+| `moonfetch`              | `d7d196e1d5f3` | `networking-http-and-rpc`                   | `std/http_tls`     | `implemented`  | `specs/std_http_tls/http_client_security_guard.fsl`                           | Native rustls HTTPS/HTTP2 HttpClient Layer replacing curl subprocesses                |
 | `moonfly`                | `6049507224bf` | `out-of-scope-niche-domains`                | none               | `out_of_scope` | -                                                                             | Niche experimental                                                                    |
 | `moonfont`               | `d5ce6ddf1906` | `ui-graphics-and-media`                     | `std/font`         | `planned`      | -                                                                             | Font parsing and integer glyph rasterization for UI/media                             |
 | `moonfory`               | `1a8c91fb2745` | `serialization-schema-and-formats`          | `std/binary`       | `implemented`  | `specs/std_p1b/std_binary_bounds.fsl`                                         | Cross-language binary serialization codec                                             |

@@ -18,10 +18,10 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 | --- | --- | --- | --- | --- | --- | --- |
 | MoonBit Core (moonbitlang/core) | `a11aff7557b4` | 119 | 102 | 0 | 17 | 0 |
 | MoonBit Extended (moonbitlang/x) | `b690ab151440` | 19 | 16 | 0 | 3 | 0 |
-| moonbitstack Organization | `73d537355d65` | 138 | 72 | 0 | 32 | 34 |
+| moonbitstack Organization | `73d537355d65` | 138 | 73 | 0 | 31 | 34 |
 | Effect TS (Effect-TS/effect) | `e3aca1f1484e` | 228 | 143 | 0 | 78 | 7 |
 | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10 | 9 | 0 | 1 | 0 |
-| **合計** | - | 514 | 342 | 0 | 131 | 41 |
+| **合計** | - | 514 | 343 | 0 | 130 | 41 |
 
 ### ドメイン別カバレッジ {#domain-summary}
 
@@ -35,7 +35,7 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 | Serialization, Schema, and Formats | 44 | 35 | 0 | 9 | 0 |
 | Text, Unicode, Regex, and i18n | 21 | 17 | 0 | 4 | 0 |
 | Crypto, Auth, and Security | 30 | 22 | 0 | 8 | 0 |
-| Networking, HTTP, and RPC | 32 | 14 | 0 | 18 | 0 |
+| Networking, HTTP, and RPC | 32 | 15 | 0 | 17 | 0 |
 | Data, SQL, and Persistence | 19 | 9 | 0 | 10 | 0 |
 | Observability, Logging, Metrics, and Tracing | 17 | 13 | 0 | 4 | 0 |
 | Workflows, Distributed, and Consensus | 9 | 1 | 0 | 8 | 0 |

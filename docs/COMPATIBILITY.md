@@ -16,10 +16,10 @@ Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/c
 | ---------------------- | ---------------------------------- | -------------- | ----- | ----------- | ----------- | ------- | ------------ |
 | `moonbitlang-core`     | MoonBit Core (moonbitlang/core)    | `a11aff7557b4` | 119   | 102         | 0           | 17      | 0            |
 | `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 16          | 0           | 3       | 0            |
-| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 72          | 0           | 32      | 34           |
+| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 73          | 0           | 31      | 34           |
 | `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 143         | 0           | 78      | 7            |
 | `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10    | 9           | 0           | 1       | 0            |
-| **TOTAL**              | All tracked ecosystems             | -              | 514   | 342         | 0           | 131     | 41           |
+| **TOTAL**              | All tracked ecosystems             | -              | 514   | 343         | 0           | 130     | 41           |
 
 ## Browse Documentation
 
@@ -39,7 +39,7 @@ Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/c
 | [Serialization, Schema, and Formats](compatibility/details/serialization-schema-and-formats.md)                    | 44    | 35          | 0           | 9       | 0            |
 | [Text, Unicode, Regex, and i18n](compatibility/details/text-unicode-regex-and-i18n.md)                             | 21    | 17          | 0           | 4       | 0            |
 | [Crypto, Auth, and Security](compatibility/details/crypto-auth-and-security.md)                                    | 30    | 22          | 0           | 8       | 0            |
-| [Networking, HTTP, and RPC](compatibility/details/networking-http-and-rpc.md)                                      | 32    | 14          | 0           | 18      | 0            |
+| [Networking, HTTP, and RPC](compatibility/details/networking-http-and-rpc.md)                                      | 32    | 15          | 0           | 17      | 0            |
 | [Data, SQL, and Persistence](compatibility/details/data-sql-and-persistence.md)                                    | 19    | 9           | 0           | 10      | 0            |
 | [Observability, Logging, Metrics, and Tracing](compatibility/details/observability-logging-metrics-and-tracing.md) | 17    | 13          | 0           | 4       | 0            |
 | [Workflows, Distributed, and Consensus](compatibility/details/workflows-distributed-and-consensus.md)              | 9     | 1           | 0           | 8       | 0            |
