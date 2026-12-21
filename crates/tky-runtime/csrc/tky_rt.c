@@ -4899,7 +4899,7 @@ static TkyStatus tky_array_parallel_exec(
                     memcpy(&res->data[offset], cv->data, cv->len * sizeof(TkyVal));
                     offset += cv->len;
                     cv->len = 0;
-                    atomic_fetch_add_explicit(&g_cow_reuses, 1, memory_order_relaxed);
+                    TKY_RT_INC_COW_REUSE();
                 }
             } else {
                 for (size_t j = 0; j < cv->len; j++) {
