@@ -1,13 +1,21 @@
 {
   lib,
   stdenv,
+  fetchurl,
   rustPlatform,
   clang,
   makeWrapper,
   wasmtime,
   binaryen,
   wasm-tools,
-  seedWasm ? null,
+  seedWasm ? fetchurl {
+    name = "tky-0.2.0.wasm";
+    urls = [
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.2.0/tky.wasm"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/0fd1b64655042f3007321fae0af3994e7c225d35/public/v/0.2.0/tky.wasm"
+    ];
+    hash = "sha256-4LOaqvGAjqFofUxzXSnrZB2vBDg0SQjpCWdMr+O//YI=";
+  },
   seedC ? null,
   enableIbexBridge ? false,
   ibexSrc ? null,
@@ -181,6 +189,7 @@ stdenv.mkDerivation {
     export TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"
     export TKY_RT_LIB_PATH="${tkyWorkspaceBridges}/lib/libtky_rt.a"
     export TKY_CRANELIFT_EMIT_BIN="${tkyWorkspaceBridges}/bin/tky-cranelift-emit"
+    export TKY_WASM_OPT="${binaryen}/bin/wasm-opt"
     export TKY_REPO_ROOT="$PWD"
 
     stage_dir="$TMPDIR/tky-build"
@@ -219,16 +228,39 @@ stdenv.mkDerivation {
     }
 
     "$stage_dir/tky_stageA" emit-c "$PWD" "$stage_dir/stageA.c"
-    "$stage_dir/tky_stageA" build --no-cache "$PWD" -o "$stage_dir/bin/tky"
+    clang -std=c11 -O2 \
+      -I "$TKY_RT_INCLUDE_DIR" \
+      "$stage_dir/stageA.c" \
+      "$TKY_RT_LIB_PATH" \
+      ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
+      ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
+      ${lib.concatStringsSep " " linkExtraFlags} \
+      -o "$stage_dir/bin/tky"
     "$stage_dir/bin/tky" emit-c "$PWD" "$stage_dir/stageB.c"
     cmp -s "$stage_dir/stageA.c" "$stage_dir/stageB.c"
 
-    "$stage_dir/bin/tky" build --no-cache cmd/tkyx -o "$stage_dir/bin/tkyx"
-    "$stage_dir/bin/tky" build --no-cache tools/fsl_testgen_target_tky -o "$stage_dir/bin/fsl-testgen-target-tky"
-    if ! "$stage_dir/bin/tky" build --no-cache --target wasm-core cmd/tky_wasm; then
-      "$stage_dir/bin/tky" build --no-cache --target wasm-core "$PWD"
+    "$stage_dir/bin/tky" emit-c cmd/tkyx "$stage_dir/tkyx.c"
+    clang -std=c11 -O2 \
+      -I "$TKY_RT_INCLUDE_DIR" \
+      "$stage_dir/tkyx.c" \
+      "$TKY_RT_LIB_PATH" \
+      ${lib.concatStringsSep " " linkExtraFlags} \
+      -o "$stage_dir/bin/tkyx"
+
+    "$stage_dir/bin/tky" emit-c tools/fsl_testgen_target_tky "$stage_dir/fsl_testgen_target_tky.c"
+    clang -std=c11 -O2 \
+      -I "$TKY_RT_INCLUDE_DIR" \
+      "$stage_dir/fsl_testgen_target_tky.c" \
+      "$TKY_RT_LIB_PATH" \
+      ${lib.concatStringsSep " " linkExtraFlags} \
+      -o "$stage_dir/bin/fsl-testgen-target-tky"
+
+    if ! "$stage_dir/bin/tky" build --no-cache --target wasm-core --release cmd/tky_wasm; then
+      "$stage_dir/bin/tky" build --no-cache --target wasm-core --release "$PWD"
     fi
-    if [ -f _build/wasm/tky.wasm ]; then
+    if [ -f cmd/tky_wasm/_build/wasm/tky.wasm ]; then
+      cp -f cmd/tky_wasm/_build/wasm/tky.wasm "$stage_dir/wasm/tky.wasm"
+    elif [ -f _build/wasm/tky.wasm ]; then
       cp -f _build/wasm/tky.wasm "$stage_dir/wasm/tky.wasm"
     elif [ -f _build/wasm/tsukuyomi.wasm ]; then
       cp -f _build/wasm/tsukuyomi.wasm "$stage_dir/wasm/tky.wasm"
