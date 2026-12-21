@@ -140,18 +140,329 @@ fn resolveAbsPath p =
   else
     @str.trim out
 
-fn compileCSources : List String -> Int -> Int -> String -> String -> MutableArray String -> Unit ! [IoError] with { Proc }
-fn compileCSources cSrcs i n incDir cDir objVec =
+-- ---- Native Toolchain & Cross-Compilation Helpers ----
+
+pub(all) record ResolvedToolchain {
+  prog : String,
+  prefixArgs : List String,
+  isZig : Bool,
+  zigTarget : String,
+  arProg : String,
+  arPrefixArgs : List String
+}
+
+fn emptyToolchain : Unit -> ResolvedToolchain
+fn emptyToolchain () =
+  ResolvedToolchain {
+    prog = "",
+    prefixArgs = [],
+    isZig = false,
+    zigTarget = "",
+    arProg = "",
+    arPrefixArgs = []
+  }
+
+fn ccArgsWith : ResolvedToolchain -> List String -> List String
+fn ccArgsWith tc rest =
+  if @list.len tc.prefixArgs == 0 then rest
+  else
+    let out = @mutableArray.new ()
+    let _ = appendStrings tc.prefixArgs 0 (@list.len tc.prefixArgs) out
+    let _ = appendStrings rest 0 (@list.len rest) out
+    @mutableArray.toList out
+
+fn isExecutableFile : String -> Bool ! [IoError] with { Fs, Proc }
+fn isExecutableFile p =
+  if @str.len p == 0 || not (@fs.exists p) || @fs.isDir p then false
+  else
+    let (rc, _, _) = @proc.capture "/bin/test" ["-x", p]
+    rc == 0
+
+fn searchPathDirs : String -> List String -> Int -> Int -> Option String ! [IoError] with { Fs, Proc }
+fn searchPathDirs name dirs i n =
+  if i >= n then None
+  else
+    let d = @str.trim (@list.get dirs i)
+    if @str.len d == 0 then
+      searchPathDirs name dirs (i + 1) n
+    else
+      let base = if @str.len d > 1 && @str.endsWith d "/" then @str.slice d 0 (@str.len d - 1) else d
+      let cand = base ++ "/" ++ name
+      if isExecutableFile cand then Some cand
+      else searchPathDirs name dirs (i + 1) n
+
+fn findExecutableOnPath : String -> Option String ! [IoError] with { Fs, Env, Proc }
+fn findExecutableOnPath name =
+  let trimmed = @str.trim name
+  if @str.len trimmed == 0 then None
+  else if @str.contains trimmed "/" then
+    if isExecutableFile trimmed then Some trimmed else None
+  else
+    let pathEnv = @env.getOr "PATH" ""
+    if @str.len (@str.trim pathEnv) == 0 then None
+    else
+      let dirs = @str.split pathEnv ":"
+      searchPathDirs trimmed dirs 0 (@list.len dirs)
+
+fn isWsByteTc : Int -> Bool
+fn isWsByteTc b =
+  b == 32 || b == 9 || b == 10 || b == 13
+
+fn splitWsTokensLoop : String -> Int -> Int -> Int -> MutableArray String -> Unit
+fn splitWsTokensLoop s i n start out =
+  if i >= n then
+    if start >= 0 then
+      let _ = @mutableArray.push out (@str.slice s start n)
+      ()
+    else ()
+  else if isWsByteTc (@str.byteAt s i) then
+    let _ =
+      if start >= 0 then
+        @mutableArray.push out (@str.slice s start i)
+      else ()
+    splitWsTokensLoop s (i + 1) n (-1) out
+  else
+    let nextStart = if start < 0 then i else start
+    splitWsTokensLoop s (i + 1) n nextStart out
+
+fn splitWsTokens : String -> List String
+fn splitWsTokens raw =
+  let out = @mutableArray.new ()
+  let _ = splitWsTokensLoop raw 0 (@str.len raw) (-1) out
+  @mutableArray.toList out
+
+fn listDropFirst : List String -> List String
+fn listDropFirst xs =
+  let n = @list.len xs
+  if n <= 1 then []
+  else
+    let out = @mutableArray.new ()
+    let _ = appendStrings xs 1 n out
+    @mutableArray.toList out
+
+fn hasMuslLoader : Unit -> Bool with { Fs }
+fn hasMuslLoader () =
+  @fs.exists "/lib/ld-musl-x86_64.so.1" || @fs.exists "/lib/ld-musl-aarch64.so.1"
+
+pub fn detectHostTriple : Unit -> String ! [IoError] with { Fs, Proc }
+pub fn detectHostTriple () =
+  let (src, sout, _) = @proc.capture "/usr/bin/uname" ["-s"]
+  let (mrc, mout, _) = @proc.capture "/usr/bin/uname" ["-m"]
+  let os = if src == 0 then @str.trim sout else "Darwin"
+  let arch = if mrc == 0 then @str.trim mout else "arm64"
+  let musl = os == "Linux" && hasMuslLoader ()
+  @cache.hostTripleFromUname os arch musl
+
+pub fn shouldCodesignForTriple : String -> Bool
+pub fn shouldCodesignForTriple triple =
+  @cache.isDarwinTriple triple
+
+fn siblingArCandidate : String -> String
+fn siblingArCandidate ccProg =
+  if @str.endsWith ccProg "-clang" then
+    @str.slice ccProg 0 (@str.len ccProg - 6) ++ "-ar"
+  else if @str.endsWith ccProg "-gcc" then
+    @str.slice ccProg 0 (@str.len ccProg - 4) ++ "-ar"
+  else if @str.endsWith ccProg "-cc" then
+    @str.slice ccProg 0 (@str.len ccProg - 3) ++ "-ar"
+  else ""
+
+fn resolveArTool : String -> Bool -> (String, List String) ! [IoError] with { Fs, Env, Proc }
+fn resolveArTool ccProg isZig =
+  if isZig || pathBaseName ccProg == "zig" then
+    (ccProg, ["ar"])
+  else
+    let envAr = @str.trim (@env.getOr "AR" "")
+    if @str.len envAr > 0 then
+      match findExecutableOnPath envAr with
+        | Some p -> (p, [])
+        | None -> (envAr, [])
+    else
+      let sib = siblingArCandidate ccProg
+      if @str.len sib > 0 && isExecutableFile sib then
+        (sib, [])
+      else
+        match findExecutableOnPath "llvm-ar" with
+          | Some p -> (p, [])
+          | None ->
+            match findExecutableOnPath "ar" with
+              | Some p -> (p, [])
+              | None -> ("/usr/bin/ar", [])
+
+fn buildCustomCcToolchain : String -> ResolvedToolchain ! [IoError] with { Fs, Env, Proc }
+fn buildCustomCcToolchain rawCc =
+  let toks = splitWsTokens rawCc
+  if @list.len toks == 0 then
+    raise (IoError { message = "empty --cc / CC command" })
+  else
+    let rawProg = @list.get toks 0
+    let prefixArgs = listDropFirst toks
+    match findExecutableOnPath rawProg with
+      | None ->
+        raise (IoError { message = "specified C compiler not found or not executable: " ++ rawProg })
+      | Some resolvedProg ->
+        let isZig = pathBaseName resolvedProg == "zig"
+        let zigTarget =
+          if isZig then findArgAfterPrefix prefixArgs "-target" 0 (@list.len prefixArgs)
+          else ""
+        let (arProg, arPrefixArgs) = resolveArTool resolvedProg isZig
+        ResolvedToolchain {
+          prog = resolvedProg,
+          prefixArgs = prefixArgs,
+          isZig = isZig,
+          zigTarget = zigTarget,
+          arProg = arProg,
+          arPrefixArgs = arPrefixArgs
+        }
+
+fn findArgAfterPrefix : List String -> String -> Int -> Int -> String
+fn findArgAfterPrefix xs flag i n =
+  if i + 1 >= n then ""
+  else if @list.get xs i == flag then @list.get xs (i + 1)
+  else findArgAfterPrefix xs flag (i + 1) n
+
+pub fn resolveNativeToolchain : String -> String -> String -> ResolvedToolchain ! [IoError] with { Fs, Env, Proc }
+pub fn resolveNativeToolchain hostTriple normTriple ccFlag =
+  let rawCc =
+    if @str.len (@str.trim ccFlag) > 0 then @str.trim ccFlag
+    else @str.trim (@env.getOr "CC" "")
+  let isCross = normTriple != hostTriple
+  if not isCross then
+    if @str.len rawCc > 0 then
+      buildCustomCcToolchain rawCc
+    else
+      let clangPath =
+        match findExecutableOnPath "clang" with
+          | Some p -> p
+          | None ->
+            if isExecutableFile "/usr/bin/clang" then "/usr/bin/clang"
+            else raise (IoError { message = "no C compiler found (checked --cc, CC, clang on PATH, and /usr/bin/clang)" })
+      let (arProg, arPrefixArgs) = resolveArTool clangPath false
+      ResolvedToolchain {
+        prog = clangPath,
+        prefixArgs = [],
+        isZig = false,
+        zigTarget = "",
+        arProg = arProg,
+        arPrefixArgs = arPrefixArgs
+      }
+  else if @str.len rawCc > 0 then
+    buildCustomCcToolchain rawCc
+  else
+    match findExecutableOnPath "zig" with
+      | Some zigPath ->
+        match @cache.mapTripleToZigTarget normTriple with
+          | Some zt ->
+            ResolvedToolchain {
+              prog = zigPath,
+              prefixArgs = ["cc", "-target", zt],
+              isZig = true,
+              zigTarget = zt,
+              arProg = zigPath,
+              arPrefixArgs = ["ar"]
+            }
+          | None ->
+            raise (IoError { message = "unsupported target triple for zig cc: " ++ normTriple ++ " (クロスリンクには --cc / CC の指定、または zig の導入が必要です)" })
+      | None ->
+        raise (IoError { message = "クロスリンクには --cc / CC の指定、または zig の導入が必要です (target triple: " ++ normTriple ++ ")" })
+
+fn hasDynamicLinkOverride : List String -> Int -> Int -> Bool
+fn hasDynamicLinkOverride libs i n =
+  if i >= n then false
+  else
+    let fl = @str.trim (@list.get libs i)
+    if fl == "-shared" || fl == "-Bdynamic" || fl == "-Wl,-Bdynamic" || fl == "-dynamic" || fl == "-Wl,-dynamic" then
+      true
+    else
+      hasDynamicLinkOverride libs (i + 1) n
+
+fn appendTargetLinkFlags : String -> List String -> MutableArray String -> Unit
+fn appendTargetLinkFlags normTriple nativeLibs out =
+  let _ =
+    if @cache.isMuslTriple normTriple && not (hasDynamicLinkOverride nativeLibs 0 (@list.len nativeLibs)) then
+      @mutableArray.push out "-static"
+    else ()
+  if @cache.isLinuxTriple normTriple then
+    @mutableArray.push out "-Wl,-z,noexecstack"
+  else ()
+
+fn lastSlashIdx : String -> Int -> Int -> Int
+fn lastSlashIdx s i best =
+  if i >= @str.len s then best
+  else
+    let nextBest = if @str.byteAt s i == 47 then i else best
+    lastSlashIdx s (i + 1) nextBest
+
+fn dirNamePath : String -> String
+fn dirNamePath p =
+  let idx = lastSlashIdx p 0 (-1)
+  if idx < 0 then "."
+  else if idx == 0 then "/"
+  else @str.slice p 0 idx
+
+fn ensureCrossRuntimeArchive : String -> ResolvedToolchain -> String -> Bool -> String -> Bool -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs }
+fn ensureCrossRuntimeArchive incDir tc normTriple release rtLibPath noCache useRelocObj =
+  if (not noCache) && @fs.exists rtLibPath then ()
+  else
+    let parentDir = dirNamePath rtLibPath
+    let _ = @fs.mkdirAll parentDir
+    let tmpDir = @cache.uniqueTmpPath (rtLibPath ++ ".build")
+    let _ = @fs.mkdirAll tmpDir
+    let rtObj = tmpDir ++ "/tky_rt.o"
+    let ctxObj = tmpDir ++ "/tky_ctx_switch.o"
+    let tmpOut = tmpDir ++ (if useRelocObj then "/tky_rt.o" else "/libtky_rt.a")
+    let optFlag = if release then "-O3" else "-O2"
+    let isLinux = @cache.isLinuxTriple normTriple
+    let rtArgsVec = @mutableArray.fromList ["-std=c11", optFlag]
+    let _ = if isLinux then @mutableArray.push rtArgsVec "-D_GNU_SOURCE" else ()
+    let _ = appendStrings ["-I" ++ incDir, "-c", incDir ++ "/tky_rt.c", "-o", rtObj] 0 5 rtArgsVec
+    let (rc1, _, err1) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList rtArgsVec))
+    if rc1 != 0 then
+      let _ = removeDirQuiet tmpDir
+      raise (IoError { message = "cross runtime compile failed for tky_rt.c (" ++ normTriple ++ ", exit " ++ @int.toString rc1 ++ "): " ++ @str.trim err1 })
+    else
+      let (rc2, _, err2) = @proc.capture tc.prog (ccArgsWith tc [optFlag, "-c", incDir ++ "/tky_ctx_switch.S", "-o", ctxObj])
+      if rc2 != 0 then
+        let _ = removeDirQuiet tmpDir
+        raise (IoError { message = "cross runtime assemble failed for tky_ctx_switch.S (" ++ normTriple ++ ", exit " ++ @int.toString rc2 ++ "): " ++ @str.trim err2 })
+      else if useRelocObj then
+        let (rc3, _, err3) = @proc.capture tc.prog (ccArgsWith tc ["-r", "-nostdlib", rtObj, ctxObj, "-o", tmpOut])
+        if rc3 != 0 then
+          let _ = removeDirQuiet tmpDir
+          raise (IoError { message = "cross runtime relocatable link failed (" ++ normTriple ++ ", exit " ++ @int.toString rc3 ++ "): " ++ @str.trim err3 })
+        else if not (@cache.atomicRename tmpOut rtLibPath) then
+          let _ = removeDirQuiet tmpDir
+          raise (IoError { message = "atomic rename failed for cross runtime object -> " ++ rtLibPath })
+        else
+          removeDirQuiet tmpDir
+      else
+        let arArgs = @mutableArray.fromList tc.arPrefixArgs
+        let _ = appendStrings ["rcs", tmpOut, rtObj, ctxObj] 0 4 arArgs
+        let (rc3, _, err3) = @proc.capture tc.arProg (@mutableArray.toList arArgs)
+        if rc3 != 0 then
+          let _ = removeDirQuiet tmpDir
+          raise (IoError { message = "cross runtime archive failed (" ++ normTriple ++ ", exit " ++ @int.toString rc3 ++ "): " ++ @str.trim err3 })
+        else if not (@cache.atomicRename tmpOut rtLibPath) then
+          let _ = removeDirQuiet tmpDir
+          raise (IoError { message = "atomic rename failed for cross runtime archive -> " ++ rtLibPath })
+        else
+          removeDirQuiet tmpDir
+
+fn compileCSources : ResolvedToolchain -> String -> List String -> Int -> Int -> String -> String -> MutableArray String -> Unit ! [IoError] with { Proc }
+fn compileCSources tc normTriple cSrcs i n incDir cDir objVec =
   if i >= n then ()
   else
     let src = @list.get cSrcs i
     let obj = cDir ++ "/csrc_" ++ @int.toString i ++ ".o"
-    let rc = @proc.run "/usr/bin/clang" ["-std=c11", "-O2", "-c", "-I" ++ incDir, src, "-o", obj]
+    let baseArgs = @mutableArray.fromList ["-std=c11", "-O2"]
+    let _ = if @cache.isLinuxTriple normTriple then @mutableArray.push baseArgs "-D_GNU_SOURCE" else ()
+    let _ = appendStrings ["-c", "-I" ++ incDir, src, "-o", obj] 0 5 baseArgs
+    let (rc, _, err) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList baseArgs))
     if rc != 0 then
-      raise (IoError { message = "clang failed compiling C source " ++ src ++ " (exit " ++ @int.toString rc ++ ")" })
+      raise (IoError { message = "C compiler failed compiling C source " ++ src ++ " (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
     else
       let _ = @mutableArray.push objVec obj
-      compileCSources cSrcs (i + 1) n incDir cDir objVec
+      compileCSources tc normTriple cSrcs (i + 1) n incDir cDir objVec
 
 fn emitOnePkgUiPlans : List @ui_plan.TemplatePlan -> Int -> Int -> String -> Unit ! [IoError] with { Fs }
 fn emitOnePkgUiPlans plans i n uiDir =
@@ -549,9 +860,9 @@ fn appendGoRenameDefines exps i n out =
     appendGoRenameDefines exps (i + 1) n out
 
 fn buildUnifiedGoBridgeIfNeeded :
-  @typ.CheckedWorkspace -> @mir.MirProgram -> String -> String -> String -> String ->
+  ResolvedToolchain -> @typ.CheckedWorkspace -> @mir.MirProgram -> String -> String -> String -> String ->
   (Bool, String, List String, List String) ! [IoError] with { Fs, Env, Proc }
-fn buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir =
+fn buildUnifiedGoBridgeIfNeeded tc checked mirProg dir repoRoot buildDir incDir =
   let liveDecls = collectLiveGoDecls checked mirProg
   let probeCfg = @foreign_go.defaultGoArchiveBuildConfig (buildDir ++ "/go_bridge/out") "darwin"
   match @foreign_go.planUnifiedGoArchive probeCfg liveDecls with
@@ -628,9 +939,9 @@ fn buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir =
             let bridgeObj = cShimDir ++ "/tky_go_bridge.o"
             let shimObj = cShimDir ++ "/tky_go_unified.o"
             let adaptObj = cShimDir ++ "/tky_go_direct_adapters.o"
-            let (brc, _, berr) = @proc.capture "/usr/bin/clang" [
+            let (brc, _, berr) = @proc.capture tc.prog (ccArgsWith tc [
               "-std=c11", "-O2", "-I" ++ absBridgeInc, "-c", absBridgeC, "-o", bridgeObj
-            ]
+            ])
             if brc != 0 then
               raise (IoError { message = "clang failed compiling tky_go_bridge.c: " ++ @str.trim berr })
             else
@@ -638,15 +949,15 @@ fn buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir =
               let _ = appendStrings ["-std=c11", "-O2", "-I" ++ absBridgeInc, "-I" ++ cShimDir, "-I" ++ absGoOutDir] 0 5 shimArgs
               let _ = appendGoRenameDefines plan.exports 0 (@array.len plan.exports) shimArgs
               let _ = appendStrings ["-c", shimCPath, "-o", shimObj] 0 4 shimArgs
-              let (src, _, serr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList shimArgs)
+              let (src, _, serr) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList shimArgs))
               if src != 0 then
                 raise (IoError { message = "clang failed compiling tky_go_unified.c: " ++ @str.trim serr })
               else
-                let (arc, _, aerr) = @proc.capture "/usr/bin/clang" [
+                let (arc, _, aerr) = @proc.capture tc.prog (ccArgsWith tc [
                   "-std=c11", "-O2",
                   "-I" ++ absBridgeInc, "-I" ++ cShimDir, "-I" ++ absGoOutDir, "-I" ++ incDir,
                   "-c", adaptCPath, "-o", adaptObj
-                ]
+                ])
                 if arc != 0 then
                   raise (IoError { message = "clang failed compiling tky_go_direct_adapters.c: " ++ @str.trim aerr })
                 else
@@ -677,9 +988,9 @@ fn resolveKotlinToolchain () =
         (@str.trim (@list.get lines 0), @str.trim (@list.get lines 1), @str.trim (@list.get lines 2), @str.trim (@list.get lines 3))
 
 fn compileSwiftBridgeObjs :
-  @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String -> String -> String -> String -> Bool ->
+  ResolvedToolchain -> @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String -> String -> String -> String -> Bool ->
   (String, String, String) ! [IoError] with { Fs, Proc }
-fn compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKitHost =
+fn compileSwiftBridgeObjs tc mirProg checked repoRoot buildDir incDir rtLib stem enableAppKitHost =
   let swiftDir = buildDir ++ "/swift"
   let _ = @fs.mkdirAll swiftDir
   let declsVec = @mutableArray.new ()
@@ -708,19 +1019,19 @@ fn compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem en
   let bridgeObj = swiftDir ++ "/tky_swift_bridge.o"
   let glueObj = swiftDir ++ "/tky_swift_glue.o"
   let swiftObj = swiftDir ++ "/tky_swift_generated.o"
-  let (brc, _, berr) = @proc.capture "/usr/bin/clang" [
+  let (brc, _, berr) = @proc.capture tc.prog (ccArgsWith tc [
     "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
     "-I" ++ incDir, "-I" ++ repoRoot ++ "/bridges/swift/include",
     "-c", repoRoot ++ "/bridges/swift/csrc/tky_swift_bridge.c", "-o", bridgeObj
-  ]
+  ])
   if brc != 0 then
     raise (IoError { message = "clang failed compiling tky_swift_bridge.c: " ++ @str.trim berr })
   else
-    let (grc, _, gerr) = @proc.capture "/usr/bin/clang" [
+    let (grc, _, gerr) = @proc.capture tc.prog (ccArgsWith tc [
       "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
       "-I" ++ incDir, "-I" ++ repoRoot ++ "/bridges/swift/include",
       "-c", gluePath, "-o", glueObj
-    ]
+    ])
     if grc != 0 then
       raise (IoError { message = "clang failed compiling tky_swift_glue.c: " ++ @str.trim gerr })
     else
@@ -776,10 +1087,10 @@ fn linkWithSwift mainObj bridgeObj glueObj swiftObj extraObjs rtLib mirProg binP
     ()
 
 fn buildKotlinBridgeBundle :
-  @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String -> String -> String -> String ->
+  ResolvedToolchain -> @mir.MirProgram -> @typ.CheckedWorkspace -> String -> String -> String -> String -> String ->
   String -> List String -> String -> String -> Bool -> Bool ->
   (String, String, String) ! [IoError] with { Fs, Env, Proc }
-fn buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem mainInput extraObjs entryFn binPath isObjInput enableAndroidHost =
+fn buildKotlinBridgeBundle tc mirProg checked repoRoot buildDir incDir rtLib stem mainInput extraObjs entryFn binPath isObjInput enableAndroidHost =
   let rawSafeStem = @pkg.sanitizeIdent stem
   let safeStem = if @str.len rawSafeStem == 0 then "generated" else rawSafeStem
   let ktDir = buildDir ++ "/kotlin"
@@ -824,7 +1135,7 @@ fn buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem m
       appendStrings ["-framework", "Foundation"] 0 2 clangArgs
     else ()
   let _ = appendStrings [rtLib, "-lpthread", "-o", dylibPath] 0 4 clangArgs
-  let (crc, _, cerr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList clangArgs)
+  let (crc, _, cerr) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList clangArgs))
   if crc != 0 then
     raise (IoError { message = "clang failed building Kotlin JNI library: " ++ @str.trim cerr })
   else
@@ -923,15 +1234,16 @@ fn unlinkFirstOfTriples triples i n =
     let _ = @cache.unlinkFile tmpObj
     unlinkFirstOfTriples triples (i + 1) n
 
-fn linkClangAtomic : List String -> String -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs }
-fn linkClangAtomic baseArgs binPath label =
+fn linkCcAtomic : ResolvedToolchain -> List String -> String -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs }
+fn linkCcAtomic tc baseArgs binPath label =
+  let _ = @fs.mkdirAll (dirNamePath binPath)
   let tmpDir = @cache.uniqueTmpPath binPath
   let _ = @fs.mkdirAll tmpDir
   let tmpBin = tmpDir ++ "/" ++ pathBaseName binPath
   let clangArgs = @mutableArray.fromList baseArgs
   let _ = @mutableArray.push clangArgs "-o"
   let _ = @mutableArray.push clangArgs tmpBin
-  let (lrc, _, lerr) = @proc.capture "/usr/bin/clang" (@mutableArray.toList clangArgs)
+  let (lrc, _, lerr) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList clangArgs))
   if lrc != 0 then
     let _ = @cache.unlinkFile tmpBin
     let _ = @proc.run "/bin/rmdir" [tmpDir]
@@ -1151,8 +1463,9 @@ fn emitGoReverseIfRequested checked buildDir modName =
 
 fn buildNativeWithGraph :
   @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool -> Bool -> Bool ->
+  ResolvedToolchain -> String -> Bool -> String ->
   (String, List String, @cache.BuildTimings) ! [IoError] with { Fs, Env, Proc, Clock, @cache.CacheOs }
-fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enableAppKit enableAndroid release =
+fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enableAppKit enableAndroid release tc normTriple isCross rtLib =
   let tFe0 = @clock.nowMs ()
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let tFe1 = @clock.nowMs ()
@@ -1161,7 +1474,7 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
   let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked lmode
   let tMir1 = @clock.nowMs ()
   let cCode = @cgen.generateCWithMeta mirProg optMeta
-  let cDir = buildDir ++ "/c"
+  let cDir = if isCross then buildDir ++ "/c/" ++ normTriple else buildDir ++ "/c"
   let _ = @fs.mkdirAll cDir
   let _ = emitUiPlansIfAny checked buildDir
   let stem = moduleStem mirProg.moduleName
@@ -1169,13 +1482,14 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
   let _ = @fs.writeFile cPath cCode
   let tCg1 = @clock.nowMs ()
   let incDir = findRtIncDir dir
-  let rtLib = findRtLibPath dir
   let repoRoot = findBridgesRoot dir incDir
+  let isDarwin = @cache.isDarwinTriple normTriple
+  let isLinux = @cache.isLinuxTriple normTriple
   let usesIbex = @list.len mirProg.tsForeignDecls > 0
   let usesSwift = @list.len mirProg.swiftForeignDecls > 0
   let usesKotlin = @list.len mirProg.kotlinForeignDecls > 0
   let (usesGo, goArchive, goObjs, goFlags) =
-    buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir
+    buildUnifiedGoBridgeIfNeeded tc checked mirProg dir repoRoot buildDir incDir
   let ibexDir = if usesIbex then findIbexDir dir else ""
   let ibexInc = ibexDir ++ "/include"
   let ibexLib = ibexDir ++ "/target/release/libtky_ibex.a"
@@ -1186,33 +1500,37 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
       let hdrCode = @cgen.generateAbiHeader mirProg stem
       let _ = @fs.writeFile hdrPath hdrCode
       let libObj = cDir ++ "/" ++ stem ++ "_lib.o"
-      let libArgs = @mutableArray.new ()
+      let libArgs = @mutableArray.fromList ["-std=c11", "-O2"]
+      let _ = if isLinux then @mutableArray.push libArgs "-D_GNU_SOURCE" else ()
       let _ = appendStrings [
-        "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+        "-Wall", "-Wextra", "-Wno-unused-parameter",
         "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
         "-DTKY_BUILD_LIB", "-c", "-I" ++ incDir, "-I" ++ cDir
-      ] 0 12 libArgs
+      ] 0 10 libArgs
       let _ = if usesIbex then @mutableArray.push libArgs ("-I" ++ ibexInc) else ()
       let _ = appendStrings [cPath, "-o", libObj] 0 3 libArgs
-      let lrc = @proc.run "/usr/bin/clang" (@mutableArray.toList libArgs)
+      let (lrc, _, lerr) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList libArgs))
       if lrc != 0 then
-        raise (IoError { message = "clang failed compiling library object (exit " ++ @int.toString lrc ++ ")" })
+        raise (IoError { message = "C compiler failed compiling library object (exit " ++ @int.toString lrc ++ "): " ++ @str.trim lerr })
       else
         let objVec = @mutableArray.new ()
         let _ = @mutableArray.push objVec libObj
-        let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir objVec
+        let _ = compileCSources tc normTriple mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir objVec
         let _ = if usesGo then appendStrings goObjs 0 (@list.len goObjs) objVec else ()
-        let arArgs = @mutableArray.new ()
+        let arArgs = @mutableArray.fromList tc.arPrefixArgs
         let _ = appendStrings ["rcs", staticLib] 0 2 arArgs
         let _ = appendStrings (@mutableArray.toList objVec) 0 (@mutableArray.len objVec) arArgs
-        let arc = @proc.run "/usr/bin/ar" (@mutableArray.toList arArgs)
+        let (arc, _, aerr) = @proc.capture tc.arProg (@mutableArray.toList arArgs)
         if arc != 0 then
-          raise (IoError { message = "ar failed creating staticlib (exit " ++ @int.toString arc ++ ")" })
+          raise (IoError { message = "ar failed creating staticlib (exit " ++ @int.toString arc ++ "): " ++ @str.trim aerr })
         else ()
     else ()
   let _ = if emitGo then emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
   let goOutFiles = if emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
-  let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem
+  let binPath =
+    if @str.len outBinOverride > 0 then outBinOverride
+    else if isCross then buildDir ++ "/" ++ normTriple ++ "/" ++ stem
+    else buildDir ++ "/" ++ stem
   let (resBin, resOuts) =
     if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
       let mainObj = cDir ++ "/" ++ stem ++ ".o"
@@ -1224,20 +1542,20 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
       ] 0 9 objArgs
       let _ = if usesIbex then @mutableArray.push objArgs ("-I" ++ ibexInc) else ()
       let _ = appendStrings ["-c", cPath, "-o", mainObj] 0 4 objArgs
-      let orc = @proc.run "/usr/bin/clang" (@mutableArray.toList objArgs)
+      let (orc, _, oerr) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList objArgs))
       if orc != 0 then
-        raise (IoError { message = "clang failed compiling C11 object for Swift link (exit " ++ @int.toString orc ++ ")" })
+        raise (IoError { message = "C compiler failed compiling C11 object for Swift link (exit " ++ @int.toString orc ++ "): " ++ @str.trim oerr })
       else
         let cObjVec = @mutableArray.new ()
-        let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+        let _ = compileCSources tc normTriple mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
         let _ =
           if usesGo then
             let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
             let _ = @mutableArray.push cObjVec goArchive
             appendStrings goFlags 0 (@list.len goFlags) cObjVec
           else ()
-        let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
-        let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
+        let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs tc mirProg checked repoRoot buildDir incDir rtLib stem (enableAppKit && shouldCodesignForTriple normTriple)
+        let _ = linkWithSwift mainObj bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath (enableAppKit && shouldCodesignForTriple normTriple)
         let outVec = @mutableArray.fromList (if emitHeader then [binPath, hdrPath, staticLib] else [binPath])
         let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
         (binPath, @mutableArray.toList outVec)
@@ -1245,7 +1563,7 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
       let extraObjs = @mutableArray.new ()
       let _ =
         if usesSwift then
-          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
+          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs tc mirProg checked repoRoot buildDir incDir rtLib stem (enableAppKit && shouldCodesignForTriple normTriple)
           appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
         else ()
       let _ =
@@ -1255,7 +1573,7 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
           appendStrings goFlags 0 (@list.len goFlags) extraObjs
         else ()
       let (dylibPath, jarPath, _) =
-        buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false enableAndroid
+        buildKotlinBridgeBundle tc mirProg checked repoRoot buildDir incDir rtLib stem cPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath false enableAndroid
       let outVec = @mutableArray.fromList (if @str.len mirProg.entryFn > 0 then [binPath, dylibPath, jarPath] else [dylibPath, jarPath])
       let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
       (binPath, @mutableArray.toList outVec)
@@ -1267,9 +1585,10 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
           let _ =
             if release then
               let _ = @mutableArray.push clangArgs "-O3"
-              @mutableArray.push clangArgs "-mno-outline"
+              if isDarwin then @mutableArray.push clangArgs "-mno-outline" else ()
             else
               @mutableArray.push clangArgs "-O0"
+          let _ = if isLinux then @mutableArray.push clangArgs "-D_GNU_SOURCE" else ()
           let _ = appendStrings [
             "-Wall", "-Wextra", "-Wno-unused-parameter",
             "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
@@ -1285,10 +1604,11 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
             else ()
           let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
           let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+          let _ = appendTargetLinkFlags normTriple mirProg.nativeLibs clangArgs
           let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
           let _ = if usesGo then appendStrings goFlags 0 (@list.len goFlags) clangArgs else ()
           let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
-          linkClangAtomic (@mutableArray.toList clangArgs) binPath "clang failed"
+          linkCcAtomic tc (@mutableArray.toList clangArgs) binPath "C compiler link failed"
         else ()
       let baseOuts =
         if @str.len mirProg.entryFn > 0 then
@@ -1315,8 +1635,9 @@ fn buildNativeWithGraph graph dir buildDir outBinOverride emitHeader emitGo enab
 
 fn buildCraneliftWithGraph :
   @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> Bool -> Bool ->
+  ResolvedToolchain -> String -> Bool -> String ->
   (@clgen.CraneliftBuildOutput, List String, @cache.BuildTimings) ! [IoError] with { Fs, Env, Proc, Clock, @cache.CacheOs }
-fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit enableAndroid =
+fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit enableAndroid tc normTriple isCross rtLib =
   let tFe0 = @clock.nowMs ()
   let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
   let tFe1 = @clock.nowMs ()
@@ -1326,51 +1647,58 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit
   let tMir1 = @clock.nowMs ()
   let _ = emitUiPlansIfAny checked buildDir
   let incDir = findRtIncDir dir
-  let rtLib = findRtLibPath dir
   let repoRoot = findBridgesRoot dir incDir
   let stem = moduleStem mirProg.moduleName
+  let emitTriple = if isCross then normTriple else ""
+  let objOutPath =
+    if isCross then buildDir ++ "/cranelift/" ++ normTriple ++ "/" ++ stem ++ ".o"
+    else buildDir ++ "/cranelift/" ++ stem ++ ".o"
+  let defaultBinPath =
+    if isCross then buildDir ++ "/" ++ normTriple ++ "/" ++ stem
+    else buildDir ++ "/" ++ stem
+  let cDir = if isCross then buildDir ++ "/c/" ++ normTriple else buildDir ++ "/c"
+  let allowAppleHost = enableAppKit && shouldCodesignForTriple normTriple
   let usesIbex = @list.len mirProg.tsForeignDecls > 0
   let ibexDir = if usesIbex then findIbexDir dir else ""
   let ibexLib = if usesIbex then ibexDir ++ "/target/release/libtky_ibex.a" else ""
   let usesSwift = @list.len mirProg.swiftForeignDecls > 0
   let usesKotlin = @list.len mirProg.kotlinForeignDecls > 0
   let (usesGo, goArchive, goObjs, goFlags) =
-    buildUnifiedGoBridgeIfNeeded checked mirProg dir repoRoot buildDir incDir
+    buildUnifiedGoBridgeIfNeeded tc checked mirProg dir repoRoot buildDir incDir
   let _ = if emitGo then emitGoReverseIfRequested checked buildDir mirProg.moduleName else ()
   let goOutFiles = if emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
-  let useCompatCopy = @str.len outBinOverride == 0
+  let useCompatCopy = (not isCross) && @str.len outBinOverride == 0
   let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
   let tCg0 = @clock.nowMs ()
   let (resOut, resOuts, cgMs, linkMs) =
     if usesSwift && not usesKotlin && @str.len mirProg.entryFn > 0 then
-      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let objPath = @clgen.emitCraneliftObjectToPath mirProg optMeta dir objOutPath emitTriple
       let tLink0 = @clock.nowMs ()
-      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
-      let cDir = buildDir ++ "/c"
+      let binPath = if @str.len outBinOverride > 0 then outBinOverride else defaultBinPath
       let _ = @fs.mkdirAll cDir
       let cObjVec = @mutableArray.new ()
-      let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+      let _ = compileCSources tc normTriple mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
       let _ =
         if usesGo then
           let _ = appendStrings goObjs 0 (@list.len goObjs) cObjVec
           let _ = @mutableArray.push cObjVec goArchive
           appendStrings goFlags 0 (@list.len goFlags) cObjVec
         else ()
-      let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
-      let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath enableAppKit
+      let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs tc mirProg checked repoRoot buildDir incDir rtLib stem allowAppleHost
+      let _ = linkWithSwift objPath bridgeObj glueObj swiftObj (@mutableArray.toList cObjVec) rtLib mirProg binPath allowAppleHost
       let _ = if useCompatCopy then copyFileAtomicChecked binPath compatPath else ()
       let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
       let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
       let tLink1 = @clock.nowMs ()
       (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
     else if usesKotlin then
-      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let objPath = @clgen.emitCraneliftObjectToPath mirProg optMeta dir objOutPath emitTriple
       let tLink0 = @clock.nowMs ()
-      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+      let binPath = if @str.len outBinOverride > 0 then outBinOverride else defaultBinPath
       let extraObjs = @mutableArray.new ()
       let _ =
         if usesSwift then
-          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs mirProg checked repoRoot buildDir incDir rtLib stem enableAppKit
+          let (bridgeObj, glueObj, swiftObj) = compileSwiftBridgeObjs tc mirProg checked repoRoot buildDir incDir rtLib stem allowAppleHost
           appendStrings [bridgeObj, glueObj, swiftObj] 0 3 extraObjs
         else ()
       let _ =
@@ -1380,7 +1708,7 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit
           appendStrings goFlags 0 (@list.len goFlags) extraObjs
         else ()
       let (dylibPath, jarPath, _) =
-        buildKotlinBridgeBundle mirProg checked repoRoot buildDir incDir rtLib stem objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true enableAndroid
+        buildKotlinBridgeBundle tc mirProg checked repoRoot buildDir incDir rtLib stem objPath (@mutableArray.toList extraObjs) mirProg.entryFn binPath true enableAndroid
       let _ = if useCompatCopy && @str.len mirProg.entryFn > 0 then copyFileAtomicChecked binPath compatPath else ()
       let baseOuts =
         if useCompatCopy && @str.len mirProg.entryFn > 0 then [objPath, binPath, compatPath, dylibPath, jarPath]
@@ -1390,13 +1718,12 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit
       let tLink1 = @clock.nowMs ()
       (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
     else if usesGo && @str.len mirProg.entryFn > 0 then
-      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let objPath = @clgen.emitCraneliftObjectToPath mirProg optMeta dir objOutPath emitTriple
       let tLink0 = @clock.nowMs ()
-      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
-      let cDir = buildDir ++ "/c"
+      let binPath = if @str.len outBinOverride > 0 then outBinOverride else defaultBinPath
       let _ = @fs.mkdirAll cDir
       let cObjVec = @mutableArray.new ()
-      let _ = compileCSources mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+      let _ = compileCSources tc normTriple mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
       let clangArgs = @mutableArray.new ()
       let _ = @mutableArray.push clangArgs objPath
       let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
@@ -1404,34 +1731,38 @@ fn buildCraneliftWithGraph graph dir buildDir outBinOverride emitGo enableAppKit
       let _ = @mutableArray.push clangArgs goArchive
       let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
       let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+      let _ = appendTargetLinkFlags normTriple mirProg.nativeLibs clangArgs
       let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
       let _ = appendStrings goFlags 0 (@list.len goFlags) clangArgs
       let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
-      let _ = linkClangAtomic (@mutableArray.toList clangArgs) binPath "clang failed linking cranelift object with Go archive"
+      let _ = linkCcAtomic tc (@mutableArray.toList clangArgs) binPath "C compiler failed linking cranelift object with Go archive"
       let _ = if useCompatCopy then copyFileAtomicChecked binPath compatPath else ()
       let outVec = @mutableArray.fromList (if useCompatCopy then [objPath, binPath, compatPath] else [objPath, binPath])
       let _ = appendStrings goOutFiles 0 (@list.len goOutFiles) outVec
       let tLink1 = @clock.nowMs ()
       (@clgen.CraneliftBuildOutput { objectPath = objPath, binaryPath = binPath }, @mutableArray.toList outVec, tLink0 - tCg0, tLink1 - tLink0)
     else
-      let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
+      let objPath = @clgen.emitCraneliftObjectToPath mirProg optMeta dir objOutPath emitTriple
       let tLink0 = @clock.nowMs ()
-      let binPath = if useCompatCopy then buildDir ++ "/" ++ stem else outBinOverride
+      let binPath = if @str.len outBinOverride > 0 then outBinOverride else defaultBinPath
       let _ =
         if @str.len mirProg.entryFn > 0 then
-          let clangArgs = @mutableArray.new ()
-          let _ = @mutableArray.push clangArgs objPath
+          let cObjVec = @mutableArray.new ()
           let _ =
             if @list.len mirProg.cSources > 0 then
-              let _ = @mutableArray.push clangArgs ("-I" ++ incDir)
-              appendStrings mirProg.cSources 0 (@list.len mirProg.cSources) clangArgs
+              let _ = @fs.mkdirAll cDir
+              compileCSources tc normTriple mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
             else ()
+          let clangArgs = @mutableArray.new ()
+          let _ = @mutableArray.push clangArgs objPath
+          let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
           let _ = appendStrings mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
           let _ = if usesIbex && @str.len ibexLib > 0 then @mutableArray.push clangArgs ibexLib else ()
+          let _ = appendTargetLinkFlags normTriple mirProg.nativeLibs clangArgs
           let _ = @mutableArray.push clangArgs rtLib
           let _ = @mutableArray.push clangArgs "-lpthread"
           let _ = if usesIbex then appendStrings ["-lm", "-liconv"] 0 2 clangArgs else ()
-          let _ = linkClangAtomic (@mutableArray.toList clangArgs) binPath "clang link failed for cranelift object"
+          let _ = linkCcAtomic tc (@mutableArray.toList clangArgs) binPath "C compiler link failed for cranelift object"
           if useCompatCopy then
             copyFileAtomicChecked binPath compatPath
           else ()
@@ -1750,50 +2081,85 @@ fn writeCUnitSources units i n accumFastFns allArities triplesOut =
     let _ = @mutableArray.push triplesOut (cPath, tmpObj, u.objFile)
     writeCUnitSources units (i + 1) n accumFastFns allArities triplesOut
 
-fn compileCUnitTriples : List (String, String, String) -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs }
-fn compileCUnitTriples triples incDir listDir release =
-  let n = @list.len triples
-  if n == 0 then ()
-  else if n == 1 then
-    let (cPath, tmpObj, objPath) = @list.get triples 0
+fn compileCUnitSequential : ResolvedToolchain -> String -> List (String, String, String) -> Int -> Int -> String -> Bool -> Unit ! [IoError] with { Proc, @cache.CacheOs }
+fn compileCUnitSequential tc normTriple triples i n incDir release =
+  if i >= n then ()
+  else
+    let (cPath, tmpObj, objPath) = @list.get triples i
+    let isDarwin = @cache.isDarwinTriple normTriple
+    let isLinux = @cache.isLinuxTriple normTriple
     let args = @mutableArray.new ()
     let _ = @mutableArray.push args "-std=c11"
     let _ =
       if release then
         let _ = @mutableArray.push args "-O3"
-        @mutableArray.push args "-mno-outline"
+        if isDarwin then @mutableArray.push args "-mno-outline" else ()
       else
         @mutableArray.push args "-O0"
+    let _ = if isLinux then @mutableArray.push args "-D_GNU_SOURCE" else ()
     let _ = appendStrings [
       "-Wall", "-Wextra", "-Wno-unused-parameter",
       "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
       "-I" ++ incDir, "-x", "c", "-c", cPath, "-o", tmpObj
     ] 0 13 args
-    let rc = @proc.run "/usr/bin/clang" (@mutableArray.toList args)
+    let (rc, _, err) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList args))
     let _ = @cache.unlinkFile cPath
     if rc != 0 then
       let _ = @cache.unlinkFile tmpObj
-      raise (IoError { message = "clang failed compiling unit " ++ cPath ++ " (exit " ++ @int.toString rc ++ ")" })
+      let _ = unlinkFirstOfTriples triples (i + 1) n
+      raise (IoError { message = "C compiler failed compiling unit " ++ cPath ++ " (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
     else if not (@cache.atomicRename tmpObj objPath) then
       let _ = @cache.unlinkFile tmpObj
+      let _ = unlinkFirstOfTriples triples (i + 1) n
       raise (IoError { message = "atomic rename failed for unit object " ++ objPath })
+    else
+      compileCUnitSequential tc normTriple triples (i + 1) n incDir release
+
+fn compileCUnitTriples : ResolvedToolchain -> String -> List (String, String, String) -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs }
+fn compileCUnitTriples tc normTriple triples incDir listDir release =
+  let n = @list.len triples
+  let isDarwin = @cache.isDarwinTriple normTriple
+  let isLinux = @cache.isLinuxTriple normTriple
+  if n == 0 then ()
+  else if n == 1 then
+    compileCUnitSequential tc normTriple triples 0 n incDir release
+  else if tc.isZig then
+    let _ = @fs.mkdirAll listDir
+    let listFile = @cache.uniqueTmpPath (listDir ++ "/c_units.nul")
+    let buf = @mutableBuffer.new ()
+    let _ = writeNulTriples triples 0 n buf
+    let _ = @fs.writeBuffer listFile buf
+    let optFlag = if release then (if isDarwin then "-O3 -mno-outline" else "-O3") else "-O0"
+    let gnuFlag = if isLinux then " -D_GNU_SOURCE" else ""
+    let shellCmd =
+      "exec /usr/bin/xargs -0 -P 8 -n 3 /bin/sh -c '\"$0\" cc -target \"$1\" -std=c11 "
+        ++ optFlag ++ gnuFlag
+        ++ " -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$2\" -x c -c \"$3\" -o \"$4\" && /bin/mv -f \"$4\" \"$5\" || { rc=$?; /bin/rm -f \"$4\"; exit $rc; }' \"$2\" \"$3\" \"$4\" < \"$1\""
+    let rc = @proc.run "/bin/sh" ["-c", shellCmd, "_", listFile, tc.prog, tc.zigTarget, incDir]
+    let _ = @cache.unlinkFile listFile
+    let _ = unlinkFirstOfTriples triples 0 n
+    if rc != 0 then
+      raise (IoError { message = "parallel zig cc unit compilation failed (exit " ++ @int.toString rc ++ ")" })
     else ()
+  else if @list.len tc.prefixArgs > 0 then
+    compileCUnitSequential tc normTriple triples 0 n incDir release
   else
     let _ = @fs.mkdirAll listDir
     let listFile = @cache.uniqueTmpPath (listDir ++ "/c_units.nul")
     let buf = @mutableBuffer.new ()
     let _ = writeNulTriples triples 0 n buf
     let _ = @fs.writeBuffer listFile buf
+    let optFlag = if release then (if isDarwin then "-O3 -mno-outline" else "-O3") else "-O0"
+    let gnuFlag = if isLinux then " -D_GNU_SOURCE" else ""
     let shellCmd =
-      if release then
-        "exec /usr/bin/xargs -0 -P 8 -n 3 /bin/sh -c '/usr/bin/clang -std=c11 -O3 -mno-outline -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$0\" -x c -c \"$1\" -o \"$2\" && /bin/mv -f \"$2\" \"$3\" || { rc=$?; /bin/rm -f \"$2\"; exit $rc; }' \"$2\" < \"$1\""
-      else
-        "exec /usr/bin/xargs -0 -P 8 -n 3 /bin/sh -c '/usr/bin/clang -std=c11 -O0 -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$0\" -x c -c \"$1\" -o \"$2\" && /bin/mv -f \"$2\" \"$3\" || { rc=$?; /bin/rm -f \"$2\"; exit $rc; }' \"$2\" < \"$1\""
-    let rc = @proc.run "/bin/sh" ["-c", shellCmd, "_", listFile, incDir]
+      "exec /usr/bin/xargs -0 -P 8 -n 3 /bin/sh -c '\"$0\" -std=c11 "
+        ++ optFlag ++ gnuFlag
+        ++ " -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$1\" -x c -c \"$2\" -o \"$3\" && /bin/mv -f \"$3\" \"$4\" || { rc=$?; /bin/rm -f \"$3\"; exit $rc; }' \"$2\" \"$3\" < \"$1\""
+    let rc = @proc.run "/bin/sh" ["-c", shellCmd, "_", listFile, tc.prog, incDir]
     let _ = @cache.unlinkFile listFile
     let _ = unlinkFirstOfTriples triples 0 n
     if rc != 0 then
-      raise (IoError { message = "parallel clang unit compilation failed (exit " ++ @int.toString rc ++ ")" })
+      raise (IoError { message = "parallel C unit compilation failed (exit " ++ @int.toString rc ++ ")" })
     else ()
 
 fn writeNulTriples : List (String, String, String) -> Int -> Int -> MutableBuffer -> Unit
@@ -1811,9 +2177,9 @@ fn writeNulTriples triples i n buf =
 
 fn tryBuildNativeIncremental :
   @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String -> String -> String ->
-  Bool -> MutableMap String String ->
+  Bool -> ResolvedToolchain -> String -> Bool -> String -> MutableMap String String ->
   (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Fs, Env, Proc, Clock, @cache.CacheOs }
-fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride globalV1 release fileContents =
+fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride globalV1 release tc normTriple isCross rtLib fileContents =
   if not (hasMainPkgInfo graph.packages 0 (@list.len graph.packages)) || hasStdNativeDeps graph.packages 0 (@list.len graph.packages) then
     (false, "", "", [], @cache.emptyBuildTimings ())
   else
@@ -1846,13 +2212,18 @@ fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride g
     else
       let _ = emitUiPlansIfAny checked buildDir
       let incDir = findRtIncDir dir
-      let rtLib = findRtLibPath dir
       let stem = moduleStem checked.moduleName
       let isCranelift = effBackend == "cranelift"
-      let useCompatCopy = isCranelift && @str.len outBinOverride == 0
-      let binPath = if @str.len outBinOverride > 0 then outBinOverride else buildDir ++ "/" ++ stem
+      let emitTriple = if isCross then normTriple else ""
+      let useCompatCopy = isCranelift && (not isCross) && @str.len outBinOverride == 0
+      let binPath =
+        if @str.len outBinOverride > 0 then outBinOverride
+        else if isCross then buildDir ++ "/" ++ normTriple ++ "/" ++ stem
+        else buildDir ++ "/" ++ stem
       let compatPath = buildDir ++ "/" ++ stem ++ "_cranelift"
+      let cDir = if isCross then buildDir ++ "/c/" ++ normTriple else buildDir ++ "/c"
       let missedList = @mutableArray.toList missedUnits
+      let nLibList = @mutableArray.toList nLibs
       let (cgMs, linkMs) =
         if isCranelift then
           let tCg0 = @clock.nowMs ()
@@ -1861,7 +2232,7 @@ fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride g
           let clPairList = @mutableArray.toList clPairs
           let _ =
             (
-              @clgen.emitCraneliftObjectsMulti clPairList dir
+              @clgen.emitCraneliftObjectsMultiForTriple clPairList dir emitTriple
             ) |> catch
               | IoError { message } ->
                 let _ = unlinkFirstOfPairs clPairList 0 (@list.len clPairList)
@@ -1869,15 +2240,15 @@ fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride g
           let _ = unlinkFirstOfPairs clPairList 0 (@list.len clPairList)
           let tCg1 = @clock.nowMs ()
           let cObjVec = @mutableArray.new ()
-          let cDir = buildDir ++ "/c"
           let _ = if @mutableArray.len cSrcs > 0 then @fs.mkdirAll cDir else ()
-          let _ = compileCSources (@mutableArray.toList cSrcs) 0 (@mutableArray.len cSrcs) incDir cDir cObjVec
+          let _ = compileCSources tc normTriple (@mutableArray.toList cSrcs) 0 (@mutableArray.len cSrcs) incDir cDir cObjVec
           let clangArgs = @mutableArray.new ()
           let _ = appendStrings (@mutableArray.toList linkObjs) 0 (@mutableArray.len linkObjs) clangArgs
           let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
-          let _ = appendStrings (@mutableArray.toList nLibs) 0 (@mutableArray.len nLibs) clangArgs
+          let _ = appendStrings nLibList 0 (@list.len nLibList) clangArgs
+          let _ = appendTargetLinkFlags normTriple nLibList clangArgs
           let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
-          let _ = linkClangAtomic (@mutableArray.toList clangArgs) binPath "clang link failed for incremental cranelift objects"
+          let _ = linkCcAtomic tc (@mutableArray.toList clangArgs) binPath "C compiler link failed for incremental cranelift objects"
           let _ = if useCompatCopy then copyFileAtomicChecked binPath compatPath else ()
           let tLink1 = @clock.nowMs ()
           (tCg1 - tCg0, tLink1 - tCg1)
@@ -1886,17 +2257,17 @@ fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride g
           let cTriples = @mutableArray.new ()
           let _ = writeCUnitSources missedList 0 (@list.len missedList) accumFastFns allArities cTriples
           let tCg1 = @clock.nowMs ()
-          let cDir = buildDir ++ "/c"
-          let _ = compileCUnitTriples (@mutableArray.toList cTriples) incDir cDir release
+          let _ = compileCUnitTriples tc normTriple (@mutableArray.toList cTriples) incDir cDir release
           let cObjVec = @mutableArray.new ()
           let _ = if @mutableArray.len cSrcs > 0 then @fs.mkdirAll cDir else ()
-          let _ = compileCSources (@mutableArray.toList cSrcs) 0 (@mutableArray.len cSrcs) incDir cDir cObjVec
+          let _ = compileCSources tc normTriple (@mutableArray.toList cSrcs) 0 (@mutableArray.len cSrcs) incDir cDir cObjVec
           let clangArgs = @mutableArray.new ()
           let _ = appendStrings (@mutableArray.toList linkObjs) 0 (@mutableArray.len linkObjs) clangArgs
           let _ = appendStrings (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
-          let _ = appendStrings (@mutableArray.toList nLibs) 0 (@mutableArray.len nLibs) clangArgs
+          let _ = appendStrings nLibList 0 (@list.len nLibList) clangArgs
+          let _ = appendTargetLinkFlags normTriple nLibList clangArgs
           let _ = appendStrings [rtLib, "-lpthread"] 0 2 clangArgs
-          let _ = linkClangAtomic (@mutableArray.toList clangArgs) binPath "clang link failed for incremental C11 objects"
+          let _ = linkCcAtomic tc (@mutableArray.toList clangArgs) binPath "C compiler link failed for incremental C11 objects"
           let tLink1 = @clock.nowMs ()
           (tCg1 - tCg0, tLink1 - tCg1)
       let outs =
@@ -2169,7 +2540,6 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.asyncify bOpts.release
   let wStem = resolveWasmArtifactStem graph.moduleName
   let nStem = moduleStem graph.moduleName
-  let cacheTarget = if isWasm then effTarget else "native"
   let effBackend =
     if isWasm then
       if artOpts.wasmOpt then effTarget ++ "-release" else effTarget
@@ -2184,12 +2554,57 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let globalV1 = globalCacheRoot ++ "/v1"
   let memoDir = if bOpts.noCache || g.dryRun then "" else globalV1 ++ "/tool_sigs"
   let pkgMarkerDir = if bOpts.noCache || g.dryRun then "" else globalV1 ++ "/pkgs"
-  let rtLib = if isWasm then "" else findRtLibPath dir
-  let extraTool = if isWasm then "" else if effBackend == "cranelift" then findCraneliftEmitBin dir else "/usr/bin/clang"
-  let baseCompilerId = @cache.computeCompilerIdWithCacheOs dir "" rtLib extraTool cacheTarget memoDir
+  let rawTriple =
+    if @str.len (@str.trim bOpts.triple) > 0 then @str.trim bOpts.triple
+    else @str.trim (@env.getOr "TKY_TRIPLE" "")
+  let (tc, normTriple, isCross, rtLib, rtCacheKey, ccId) =
+    if isWasm then
+      (emptyToolchain (), "", false, "", "", "")
+    else
+      let hostTriple = detectHostTriple ()
+      let nt = if @str.len rawTriple == 0 then hostTriple else @cache.normalizeTriple rawTriple
+      let cross = nt != hostTriple
+      let resolvedTc = resolveNativeToolchain hostTriple nt bOpts.cc
+      let cidCc = @cache.computeCcIdWithCacheOs resolvedTc.prog resolvedTc.prefixArgs resolvedTc.isZig memoDir
+      let incDir = findRtIncDir dir
+      if cross then
+        let rtSrcHash = @cache.computeRuntimeSourceHashWithCacheOs incDir memoDir
+        let profile = if bOpts.release then "release" else "dev"
+        let rck = @cache.computeCrossRuntimeCacheKey rtSrcHash cidCc profile nt
+        let useRelocObj =
+          (not resolvedTc.isZig)
+            && @cache.isDarwinTriple hostTriple
+            && (not (@cache.isDarwinTriple nt))
+            && resolvedTc.arProg == "/usr/bin/ar"
+        let rtPrefix = if useRelocObj then "tky_rt_" else "libtky_rt_"
+        let rtExt = if useRelocObj then ".o" else ".a"
+        let crossRtLib =
+          if bOpts.noCache then
+            buildDir ++ "/rt/" ++ @pkg.sanitizeIdent nt ++ "/" ++ (if useRelocObj then "tky_rt.o" else "libtky_rt.a")
+          else
+            globalV1 ++ "/rt/" ++ rtPrefix ++ @pkg.sanitizeIdent nt ++ "_" ++ rck ++ rtExt
+        let _ =
+          if not g.dryRun then
+            ensureCrossRuntimeArchive incDir resolvedTc nt bOpts.release crossRtLib bOpts.noCache useRelocObj
+          else ()
+        (resolvedTc, nt, true, crossRtLib, rck, cidCc)
+      else
+        (resolvedTc, nt, false, findRtLibPath dir, "", cidCc)
+  let cacheTarget =
+    if isWasm then effTarget
+    else if isCross then "native-" ++ normTriple
+    else "native"
+  let extraTool =
+    if isWasm then ""
+    else if effBackend == "cranelift" then findCraneliftEmitBin dir
+    else tc.prog
+  let baseCompilerId = @cache.computeCompilerIdWithCacheOs dir "" (if isCross then "" else rtLib) extraTool cacheTarget memoDir
   let artSalt = @pkg.formatArtifactCacheSalt artOpts
-  let compilerId = @cache.combineCacheKeyWithArtifacts baseCompilerId artSalt
-  let enableAppKit = effTarget == "macos"
+  let artCompilerId = @cache.combineCacheKeyWithArtifacts baseCompilerId artSalt
+  let compilerId =
+    if isWasm then artCompilerId
+    else @cache.combineCacheKeyWithTriple artCompilerId normTriple (ccId ++ "|" ++ rtCacheKey)
+  let enableAppKit = effTarget == "macos" && shouldCodesignForTriple normTriple
   let enableAndroid = effTarget == "android"
   let wantJs = artOpts.emitJs || forceEmitJs
   let wantMeasure = bOpts.buildStats || g.outputJson
@@ -2208,12 +2623,19 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       let sec = if effTarget == "wasm-cm" then (if artOpts.emitWit then witPath else "") else (if wantJs then mjsPath else "")
       (wasmPath, exp, wasmPath, sec)
     else if effBackend == "cranelift" then
-      let objPath = buildDir ++ "/cranelift/" ++ nStem ++ ".o"
+      let objPath =
+        if isCross then buildDir ++ "/cranelift/" ++ normTriple ++ "/" ++ nStem ++ ".o"
+        else buildDir ++ "/cranelift/" ++ nStem ++ ".o"
       let goExp = if bOpts.emitGo then [buildDir ++ "/go/go.mod", buildDir ++ "/go/tkyclient.go"] else []
       if @str.len bOpts.outPath > 0 then
         let ev = @mutableArray.fromList [objPath, bOpts.outPath]
         let _ = appendStrings goExp 0 (@list.len goExp) ev
         (bOpts.outPath, @mutableArray.toList ev, objPath, bOpts.outPath)
+      else if isCross then
+        let binPath = buildDir ++ "/" ++ normTriple ++ "/" ++ nStem
+        let ev = @mutableArray.fromList [objPath, binPath]
+        let _ = appendStrings goExp 0 (@list.len goExp) ev
+        (binPath, @mutableArray.toList ev, objPath, binPath)
       else
         let binPath = buildDir ++ "/" ++ nStem
         let compatPath = buildDir ++ "/" ++ nStem ++ "_cranelift"
@@ -2221,8 +2643,11 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
         let _ = appendStrings goExp 0 (@list.len goExp) ev
         (binPath, @mutableArray.toList ev, objPath, binPath)
     else
-      let cDir = buildDir ++ "/c"
-      let binPath = if @str.len bOpts.outPath > 0 then bOpts.outPath else buildDir ++ "/" ++ nStem
+      let cDir = if isCross then buildDir ++ "/c/" ++ normTriple else buildDir ++ "/c"
+      let binPath =
+        if @str.len bOpts.outPath > 0 then bOpts.outPath
+        else if isCross then buildDir ++ "/" ++ normTriple ++ "/" ++ nStem
+        else buildDir ++ "/" ++ nStem
       let hdrPath = cDir ++ "/" ++ nStem ++ "_abi.h"
       let staticLib = cDir ++ "/lib" ++ nStem ++ ".a"
       let baseExp = if artOpts.emitHeader then [binPath, hdrPath, staticLib] else [binPath]
@@ -2231,7 +2656,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
       let _ = appendStrings goExp 0 (@list.len goExp) ev
       (binPath, @mutableArray.toList ev, binPath, "")
   if g.dryRun then
-    let plan = @cache.planBuildCacheWithGlobal dir pkgMarkerDir graph cacheTarget cacheBackend artOpts.emitHeader compilerId outKey expectedOutputs true fileContents
+    let plan = @cache.planBuildCacheWithGlobalAndTriple dir pkgMarkerDir graph cacheTarget normTriple cacheBackend artOpts.emitHeader compilerId outKey expectedOutputs true fileContents
     let totalMs = @clock.nowMs () - t0
     let stats = makeBuildStats plan globalV1 true false false totalMs wantMeasure
     let timings = @cache.BuildTimings {
@@ -2248,7 +2673,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     }
     (primaryDefault, secondaryDefault, stats, timings)
   else
-    let plan = @cache.planBuildCacheWithGlobal dir pkgMarkerDir graph cacheTarget cacheBackend artOpts.emitHeader compilerId outKey expectedOutputs bOpts.noCache fileContents
+    let plan = @cache.planBuildCacheWithGlobalAndTriple dir pkgMarkerDir graph cacheTarget normTriple cacheBackend artOpts.emitHeader compilerId outKey expectedOutputs bOpts.noCache fileContents
     let tCache1 = @clock.nowMs ()
     if plan.fullHit then
       let totalMs = @clock.nowMs () - t0
@@ -2305,7 +2730,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
           && (not enableAndroid)
       let (incOk, iPrim, iSec, iOutputs, ipt) =
         if canNativeInc then
-          tryBuildNativeIncremental graph plan dir buildDir effBackend bOpts.outPath globalV1 bOpts.release fileContents
+          tryBuildNativeIncremental graph plan dir buildDir effBackend bOpts.outPath globalV1 bOpts.release tc normTriple isCross rtLib fileContents
         else
           (false, "", "", [], @cache.emptyBuildTimings ())
       if incOk then
@@ -2327,7 +2752,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
         }
         (iPrim, iSec, stats, timings)
       else if effBackend == "cranelift" then
-        let (out, outputs, pt) = buildCraneliftWithGraph graph dir buildDir bOpts.outPath bOpts.emitGo enableAppKit enableAndroid
+        let (out, outputs, pt) = buildCraneliftWithGraph graph dir buildDir bOpts.outPath bOpts.emitGo enableAppKit enableAndroid tc normTriple isCross rtLib
         let _ =
           if not bOpts.noCache then
             let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs
@@ -2350,7 +2775,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
         }
         (out.objectPath, out.binaryPath, stats, timings)
       else
-        let (binPath, outputs, pt) = buildNativeWithGraph graph dir buildDir bOpts.outPath artOpts.emitHeader bOpts.emitGo enableAppKit enableAndroid bOpts.release
+        let (binPath, outputs, pt) = buildNativeWithGraph graph dir buildDir bOpts.outPath artOpts.emitHeader bOpts.emitGo enableAppKit enableAndroid bOpts.release tc normTriple isCross rtLib
         let _ =
           if not bOpts.noCache then
             let _ = @cache.commitBuildCache dir plan cacheTarget cacheBackend compilerId outputs
@@ -2382,6 +2807,7 @@ pub fn execBuild g bOpts =
       @io.println (@json.stringify (@json.JObj [
         ("dry_run", @json.JBool true),
         ("target", @json.JStr bOpts.target),
+        ("triple", @json.JStr bOpts.triple),
         ("primary", @json.JStr primaryOut),
         ("secondary", @json.JStr secondaryOut)
       ]))
@@ -2411,6 +2837,8 @@ pub fn execRun g rOpts =
     dir = rOpts.dir,
     target = rOpts.target,
     backend = rOpts.backend,
+    triple = "",
+    cc = "",
     outPath = "",
     emitHeader = None,
     emitJs = rOpts.emitJs,
@@ -2554,6 +2982,8 @@ pub fn execPackage g pOpts =
       dir = pOpts.dir,
       target = resolved.canonicalName,
       backend = pOpts.backend,
+      triple = "",
+      cc = "",
       outPath = "",
       emitHeader = None,
       emitJs = if resolved.canonicalName == "web" then Some true else None,

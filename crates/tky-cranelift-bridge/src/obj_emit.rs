@@ -32,12 +32,12 @@ impl NativeObjectEmitter {
         let arch = match triple.architecture {
             LexArch::Aarch64(_) => Architecture::Aarch64,
             LexArch::X86_64 => Architecture::X86_64,
-            other => return Err(format!("unsupported host architecture: {:?}", other)),
+            other => return Err(format!("unsupported target architecture: {:?}", other)),
         };
         let endian = match triple.endianness() {
             Ok(LexEndian::Little) => Endianness::Little,
             Ok(LexEndian::Big) => Endianness::Big,
-            Err(()) => return Err("could not determine host endianness".to_string()),
+            Err(()) => return Err("could not determine target endianness".to_string()),
         };
 
         let obj = Object::new(binary_format, arch, endian);
@@ -273,12 +273,14 @@ fn map_reloc(
         )),
 
         // ---- ELF x86_64 ----
-        (BinaryFormat::Elf, Architecture::X86_64, Reloc::X86CallPCRel4) => Ok((
-            RelocationFlags::Elf {
-                r_type: object::elf::R_X86_64_PLT32,
-            },
-            addend,
-        )),
+        (BinaryFormat::Elf, Architecture::X86_64, Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4) => {
+            Ok((
+                RelocationFlags::Elf {
+                    r_type: object::elf::R_X86_64_PLT32,
+                },
+                addend,
+            ))
+        }
         (BinaryFormat::Elf, Architecture::X86_64, Reloc::X86PCRel4) => Ok((
             RelocationFlags::Elf {
                 r_type: object::elf::R_X86_64_PC32,
