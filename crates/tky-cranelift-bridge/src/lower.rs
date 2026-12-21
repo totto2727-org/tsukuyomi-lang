@@ -363,6 +363,12 @@ impl<'a> ProgramCompiler<'a> {
         let out_ptr = bparams[2 + f.params.len()];
 
         {
+            let meta = FnMeta {
+                locals_count: f.locals_count,
+                simd_locals_count: f.simd_locals_count,
+                fn_sym: Some(f.symbol.clone()),
+                param_count: f.params.len(),
+            };
             let mut fl = FnLower::new(
                 self,
                 &mut builder,
@@ -370,7 +376,7 @@ impl<'a> ProgramCompiler<'a> {
                 env_val,
                 out_ptr,
                 FnKind::TopLevel { param_ptrs },
-                (f.locals_count, f.simd_locals_count),
+                meta,
             );
             fl.lower_body(&f.body, f.ret_local)?;
         }
@@ -421,6 +427,12 @@ impl<'a> ProgramCompiler<'a> {
         let out_ptr = bparams[5];
 
         {
+            let meta = FnMeta {
+                locals_count: c.locals_count,
+                simd_locals_count: c.simd_locals_count,
+                fn_sym: None,
+                param_count: 0,
+            };
             let mut fl = FnLower::new(
                 self,
                 &mut builder,
@@ -431,7 +443,7 @@ impl<'a> ProgramCompiler<'a> {
                     captures_ptr,
                     argv_ptr,
                 },
-                (c.locals_count, c.simd_locals_count),
+                meta,
             );
             fl.lower_body(&c.body, c.ret_local)?;
         }
@@ -471,6 +483,58 @@ enum FnKind {
     },
 }
 
+fn find_boxed_tail_idx(stmts: &[MirStmt], target: LocalId) -> Option<(usize, LocalId)> {
+    let mut cur_target = target;
+    let mut i = stmts.len();
+    while i > 0 {
+        i -= 1;
+        match &stmts[i] {
+            MirStmt::Release { .. } => {}
+            MirStmt::AssignCopy {
+                dst,
+                src: MirPlace::Local { index: src },
+            } if *dst == cur_target => {
+                cur_target = *src;
+            }
+            _ => return Some((i, cur_target)),
+        }
+    }
+    None
+}
+
+fn stmts_have_boxed_self_tail_call(stmts: &[MirStmt], target: LocalId, fn_sym: &str) -> bool {
+    let Some((idx, eff_target)) = find_boxed_tail_idx(stmts, target) else {
+        return false;
+    };
+    match &stmts[idx] {
+        MirStmt::CallDirect {
+            dst,
+            symbol,
+            env_var,
+            ..
+        } => *dst == eff_target && symbol == fn_sym && env_var.is_none(),
+        MirStmt::If {
+            dst,
+            then_body,
+            then_val,
+            else_body,
+            else_val,
+            ..
+        } => {
+            *dst == eff_target
+                && (stmts_have_boxed_self_tail_call(then_body, *then_val, fn_sym)
+                    || stmts_have_boxed_self_tail_call(else_body, *else_val, fn_sym))
+        }
+        MirStmt::Match { dst, arms, .. } => {
+            *dst == eff_target
+                && arms
+                    .iter()
+                    .any(|arm| stmts_have_boxed_self_tail_call(&arm.body, arm.result_val, fn_sym))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) struct FnLower<'a, 'b, 'c> {
     pub(crate) compiler: &'a mut ProgramCompiler<'b>,
     pub(crate) builder: &'a mut FunctionBuilder<'c>,
@@ -478,9 +542,17 @@ pub(crate) struct FnLower<'a, 'b, 'c> {
     env_val: Value,
     out_ptr: Value,
     kind: FnKind,
+    fn_sym: Option<String>,
+    param_count: usize,
     locals_count: usize,
     locals_slot: StackSlot,
     tmp_out_slot: StackSlot,
+    tail_loop_blk: Option<Block>,
+    tail_reset_blk: Option<Block>,
+    used_tail_loop: bool,
+    param_ptr_vars: Vec<Variable>,
+    cur_params_slot: Option<StackSlot>,
+    tail_args_slot: Option<StackSlot>,
     st_var: Variable,
     pub(crate) simd_vars: Vec<Variable>,
     cleanup_block: Block,
@@ -488,6 +560,13 @@ pub(crate) struct FnLower<'a, 'b, 'c> {
     env_map: BTreeMap<String, Value>,
     func_refs: BTreeMap<String, FuncRef>,
     pub(crate) terminated: bool,
+}
+
+struct FnMeta {
+    locals_count: usize,
+    simd_locals_count: usize,
+    fn_sym: Option<String>,
+    param_count: usize,
 }
 
 impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
@@ -498,9 +577,14 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         env_val: Value,
         out_ptr: Value,
         kind: FnKind,
-        counts: (usize, usize),
+        meta: FnMeta,
     ) -> Self {
-        let (locals_count, simd_locals_count) = counts;
+        let FnMeta {
+            locals_count,
+            simd_locals_count,
+            fn_sym,
+            param_count,
+        } = meta;
         let locals_bytes = (locals_count.max(1) as u32) * VAL_SIZE;
         let locals_slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
@@ -547,9 +631,17 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             env_val,
             out_ptr,
             kind,
+            fn_sym,
+            param_count,
             locals_count,
             locals_slot,
             tmp_out_slot,
+            tail_loop_blk: None,
+            tail_reset_blk: None,
+            used_tail_loop: false,
+            param_ptr_vars: Vec::new(),
+            cur_params_slot: None,
+            tail_args_slot: None,
             st_var,
             simd_vars,
             cleanup_block,
@@ -776,12 +868,306 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.ins().stack_addr(p, slot, 0)
     }
 
-    fn lower_body(&mut self, body: &[MirStmt], ret_local: LocalId) -> Result<(), String> {
-        for stmt in body {
+    fn emit_tail_jump(&mut self, args: &[LocalId]) {
+        let p = self.ptr_ty();
+        let tail_args_slot = self.tail_args_slot.expect("tail_args_slot");
+        let tail_reset_blk = self.tail_reset_blk.expect("tail_reset_blk");
+        for (i, &a) in args.iter().enumerate() {
+            let src_ptr = self.local_ptr(a);
+            let dst_ptr =
+                self.builder
+                    .ins()
+                    .stack_addr(p, tail_args_slot, (i as i32) * (VAL_SIZE as i32));
+            self.call_retain_into(dst_ptr, src_ptr);
+        }
+        self.used_tail_loop = true;
+        self.builder.ins().jump(tail_reset_blk, &[]);
+        self.terminated = true;
+    }
+
+    fn lower_stmts_tail(&mut self, stmts: &[MirStmt], target_local: LocalId) -> Result<(), String> {
+        let Some(ref fn_sym) = self.fn_sym.clone() else {
+            for s in stmts {
+                if self.terminated {
+                    break;
+                }
+                self.lower_stmt(s)?;
+            }
+            return Ok(());
+        };
+        let Some((tail_idx, eff_target)) = find_boxed_tail_idx(stmts, target_local) else {
+            for s in stmts {
+                if self.terminated {
+                    break;
+                }
+                self.lower_stmt(s)?;
+            }
+            return Ok(());
+        };
+        for s in &stmts[..tail_idx] {
+            if self.terminated {
+                return Ok(());
+            }
+            self.lower_stmt(s)?;
+        }
+        if self.terminated {
+            return Ok(());
+        }
+        let p = self.ptr_ty();
+        match &stmts[tail_idx] {
+            MirStmt::CallDirect {
+                dst,
+                symbol,
+                args,
+                env_var,
+            } if self.catch_stack.is_empty()
+                && env_var.is_none()
+                && *dst == eff_target
+                && symbol == fn_sym
+                && args.len() == self.param_count =>
+            {
+                self.emit_tail_jump(args);
+                return Ok(());
+            }
+            MirStmt::If {
+                cond,
+                then_body,
+                else_body,
+                dst,
+                then_val,
+                else_val,
+            } if self.catch_stack.is_empty() && *dst == eff_target => {
+                let cond_b = self.load_bool(*cond);
+                let then_block = self.builder.create_block();
+                let else_block = self.builder.create_block();
+                let merge_block = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(cond_b, then_block, &[], else_block, &[]);
+
+                self.builder.switch_to_block(then_block);
+                self.builder.seal_block(then_block);
+                self.terminated = false;
+                self.lower_stmts_tail(then_body, *then_val)?;
+                let then_term = self.terminated;
+                if !then_term {
+                    let d = self.local_ptr(*dst);
+                    let v = self.local_ptr(*then_val);
+                    self.call_retain_into(d, v);
+                    self.builder.ins().jump(merge_block, &[]);
+                }
+
+                self.builder.switch_to_block(else_block);
+                self.builder.seal_block(else_block);
+                self.terminated = false;
+                self.lower_stmts_tail(else_body, *else_val)?;
+                let else_term = self.terminated;
+                if !else_term {
+                    let d = self.local_ptr(*dst);
+                    let v = self.local_ptr(*else_val);
+                    self.call_retain_into(d, v);
+                    self.builder.ins().jump(merge_block, &[]);
+                }
+
+                if !(then_term && else_term) {
+                    self.builder.switch_to_block(merge_block);
+                }
+                self.builder.seal_block(merge_block);
+                self.terminated = then_term && else_term;
+            }
+            MirStmt::Match {
+                scrutinee,
+                arms,
+                dst,
+            } if self.catch_stack.is_empty() && *dst == eff_target => {
+                let done_block = self.builder.create_block();
+                let mut any_reaches_done = false;
+                let mut fallthrough_reachable = true;
+
+                for arm in arms {
+                    let arm_block = self.builder.create_block();
+                    let next_block = self.builder.create_block();
+                    match &arm.cond {
+                        MirPatCond::Always => {
+                            self.builder.ins().jump(arm_block, &[]);
+                            fallthrough_reachable = false;
+                        }
+                        MirPatCond::IntEq { value: v } => {
+                            let sv = self.load_i64(*scrutinee);
+                            let matched = self.builder.ins().icmp_imm_s(IntCC::Equal, sv, *v);
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
+                        }
+                        MirPatCond::BoolEq { value: b } => {
+                            let sb = self.load_bool(*scrutinee);
+                            let matched = self.builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                sb,
+                                if *b { 1 } else { 0 },
+                            );
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
+                        }
+                        MirPatCond::StrEq { value: s } => {
+                            let sp = self.local_ptr(*scrutinee);
+                            let lit_p = self.string_literal_ptr(s);
+                            let fref =
+                                self.get_extern_fref("tky_cl_str_eq_lit", &[p, p], Some(types::I8));
+                            let call = self.builder.ins().call(fref, &[sp, lit_p]);
+                            let eq = self.builder.inst_results(call)[0];
+                            let matched = self.builder.ins().icmp_imm_s(IntCC::NotEqual, eq, 0);
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
+                        }
+                        MirPatCond::TagEq { tag: t } => {
+                            let sp = self.local_ptr(*scrutinee);
+                            let fref =
+                                self.get_extern_fref("tky_cl_box_tag", &[p], Some(types::I32));
+                            let call = self.builder.ins().call(fref, &[sp]);
+                            let tag = self.builder.inst_results(call)[0];
+                            let matched =
+                                self.builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, tag, i64::from(*t));
+                            self.builder
+                                .ins()
+                                .brif(matched, arm_block, &[], next_block, &[]);
+                        }
+                    }
+
+                    self.builder.switch_to_block(arm_block);
+                    self.builder.seal_block(arm_block);
+                    self.terminated = false;
+
+                    let sp = self.local_ptr(*scrutinee);
+                    for bind in &arm.binds {
+                        let path = &bind.path;
+                        let bl = &bind.local;
+                        let blp = self.local_ptr(*bl);
+                        if path.is_empty() {
+                            self.call_retain_into(blp, sp);
+                        } else if path.len() == 1 {
+                            let iv = self.builder.ins().iconst(types::I32, i64::from(path[0]));
+                            let fref =
+                                self.get_extern_fref("tky_cl_box_get", &[p, p, types::I32], None);
+                            self.builder.ins().call(fref, &[blp, sp, iv]);
+                        } else {
+                            let cur_slot = self.builder.create_sized_stack_slot(
+                                StackSlotData::new(StackSlotKind::ExplicitSlot, VAL_SIZE, 3),
+                            );
+                            let cur_ptr = self.builder.ins().stack_addr(p, cur_slot, 0);
+                            self.zero_val_raw(cur_ptr);
+                            self.call_retain_into(cur_ptr, sp);
+                            let fref =
+                                self.get_extern_fref("tky_cl_box_get", &[p, p, types::I32], None);
+                            for &idx in path {
+                                let iv = self.builder.ins().iconst(types::I32, i64::from(idx));
+                                self.builder.ins().call(fref, &[cur_ptr, cur_ptr, iv]);
+                            }
+                            self.call_move_into(blp, cur_ptr);
+                        }
+                    }
+
+                    self.lower_stmts_tail(&arm.body, arm.result_val)?;
+                    if !self.terminated {
+                        let d = self.local_ptr(*dst);
+                        let rv = self.local_ptr(arm.result_val);
+                        self.call_retain_into(d, rv);
+                        self.builder.ins().jump(done_block, &[]);
+                        any_reaches_done = true;
+                    }
+
+                    self.builder.switch_to_block(next_block);
+                    self.builder.seal_block(next_block);
+                    if !fallthrough_reachable {
+                        break;
+                    }
+                }
+
+                if fallthrough_reachable {
+                    self.builder.ins().jump(done_block, &[]);
+                    any_reaches_done = true;
+                }
+
+                if any_reaches_done {
+                    self.builder.switch_to_block(done_block);
+                }
+                self.builder.seal_block(done_block);
+                self.terminated = !any_reaches_done;
+            }
+            stmt => {
+                self.lower_stmt(stmt)?;
+            }
+        }
+        for s in &stmts[tail_idx + 1..] {
             if self.terminated {
                 break;
             }
-            self.lower_stmt(stmt)?;
+            self.lower_stmt(s)?;
+        }
+        Ok(())
+    }
+
+    fn lower_body(&mut self, body: &[MirStmt], ret_local: LocalId) -> Result<(), String> {
+        let p = self.ptr_ty();
+        let has_tco = match (&self.kind, &self.fn_sym) {
+            (FnKind::TopLevel { .. }, Some(sym)) => {
+                stmts_have_boxed_self_tail_call(body, ret_local, sym)
+            }
+            _ => false,
+        };
+        if has_tco {
+            let zero64 = self.builder.ins().iconst(types::I64, 0);
+            let param_ptrs = match &self.kind {
+                FnKind::TopLevel { param_ptrs } => param_ptrs.clone(),
+                FnKind::Closure { .. } => Vec::new(),
+            };
+            let mut vars = Vec::with_capacity(self.param_count);
+            for &pp in &param_ptrs {
+                let v = self.builder.declare_var(p);
+                self.builder.def_var(v, pp);
+                vars.push(v);
+            }
+            let slot_bytes = (self.param_count.max(1) as u32) * VAL_SIZE;
+            let cur_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                slot_bytes,
+                3,
+            ));
+            let args_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                slot_bytes,
+                3,
+            ));
+            for i in 0..self.param_count {
+                let off = (i as i32) * (VAL_SIZE as i32);
+                self.builder.ins().stack_store(p, zero64, cur_slot, off);
+                self.builder.ins().stack_store(p, zero64, cur_slot, off + 8);
+                self.builder.ins().stack_store(p, zero64, args_slot, off);
+                self.builder
+                    .ins()
+                    .stack_store(p, zero64, args_slot, off + 8);
+            }
+            let loop_blk = self.builder.create_block();
+            let reset_blk = self.builder.create_block();
+            self.param_ptr_vars = vars;
+            self.cur_params_slot = Some(cur_slot);
+            self.tail_args_slot = Some(args_slot);
+            self.tail_loop_blk = Some(loop_blk);
+            self.tail_reset_blk = Some(reset_blk);
+            self.builder.ins().jump(loop_blk, &[]);
+            self.builder.switch_to_block(loop_blk);
+            self.lower_stmts_tail(body, ret_local)?;
+        } else {
+            for stmt in body {
+                if self.terminated {
+                    break;
+                }
+                self.lower_stmt(stmt)?;
+            }
         }
 
         if !self.terminated {
@@ -791,11 +1177,54 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             self.builder.ins().jump(self.cleanup_block, &[]);
         }
 
+        if has_tco {
+            let loop_blk = self.tail_loop_blk.expect("tail_loop_blk");
+            let reset_blk = self.tail_reset_blk.expect("tail_reset_blk");
+            let cur_slot = self.cur_params_slot.expect("cur_params_slot");
+            let args_slot = self.tail_args_slot.expect("tail_args_slot");
+            if self.used_tail_loop {
+                self.builder.switch_to_block(reset_blk);
+                self.builder.seal_block(reset_blk);
+                for i in 0..self.locals_count {
+                    let ptr = self.local_ptr(i);
+                    self.call_release(ptr);
+                    self.zero_val_raw(ptr);
+                }
+                for i in 0..self.param_count {
+                    let off = (i as i32) * (VAL_SIZE as i32);
+                    let cur_p = self.builder.ins().stack_addr(p, cur_slot, off);
+                    let arg_p = self.builder.ins().stack_addr(p, args_slot, off);
+                    self.call_move_into(cur_p, arg_p);
+                    self.builder.def_var(self.param_ptr_vars[i], cur_p);
+                }
+                let slow_fref = self.get_extern_fref("tky_safepoint_slow", &[p], Some(types::I32));
+                let cancel_blk = self.builder.create_block();
+                emit_inline_safepoint_fuel(self.builder, self.ctx_val, slow_fref, cancel_blk);
+                self.builder.ins().jump(loop_blk, &[]);
+                self.builder.switch_to_block(cancel_blk);
+                self.builder.seal_block(cancel_blk);
+                let st_c = self.builder.ins().iconst(types::I32, TKY_DONE_CANCELLED);
+                self.builder.def_var(self.st_var, st_c);
+                self.builder.ins().jump(self.cleanup_block, &[]);
+            } else {
+                self.builder.seal_block(reset_blk);
+            }
+            self.builder.seal_block(loop_blk);
+        }
+
         self.builder.switch_to_block(self.cleanup_block);
         self.builder.seal_block(self.cleanup_block);
         for i in 0..self.locals_count {
             let ptr = self.local_ptr(i);
             self.call_release(ptr);
+        }
+        if has_tco {
+            let cur_slot = self.cur_params_slot.expect("cur_params_slot");
+            for i in 0..self.param_count {
+                let off = (i as i32) * (VAL_SIZE as i32);
+                let cur_p = self.builder.ins().stack_addr(p, cur_slot, off);
+                self.call_release(cur_p);
+            }
         }
         let ret_st = self.builder.use_var(self.st_var);
         self.builder.ins().return_(&[ret_st]);
@@ -897,7 +1326,13 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let src_ptr = match src {
                     MirPlace::Local { index: id } => self.local_ptr(*id),
                     MirPlace::Param { index: idx } => match &self.kind {
-                        FnKind::TopLevel { param_ptrs } => param_ptrs[*idx],
+                        FnKind::TopLevel { param_ptrs } => {
+                            if !self.param_ptr_vars.is_empty() {
+                                self.builder.use_var(self.param_ptr_vars[*idx])
+                            } else {
+                                param_ptrs[*idx]
+                            }
+                        }
                         FnKind::Closure { argv_ptr, .. } => {
                             let off = (*idx as i64) * i64::from(VAL_SIZE);
                             self.builder.ins().iadd_imm_s(*argv_ptr, off)
@@ -1446,7 +1881,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     self.builder.ins().jump(merge_block, &[]);
                 }
 
-                self.builder.switch_to_block(merge_block);
+                if !(then_term && else_term) {
+                    self.builder.switch_to_block(merge_block);
+                }
                 self.builder.seal_block(merge_block);
                 self.terminated = then_term && else_term;
             }
@@ -1555,7 +1992,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     self.builder.ins().jump(self.cleanup_block, &[]);
                 }
 
-                self.builder.switch_to_block(done_block);
+                if any_reaches_done {
+                    self.builder.switch_to_block(done_block);
+                }
                 self.builder.seal_block(done_block);
                 self.terminated = !any_reaches_done;
             }
@@ -1681,7 +2120,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     any_reaches_done = true;
                 }
 
-                self.builder.switch_to_block(done_block);
+                if any_reaches_done {
+                    self.builder.switch_to_block(done_block);
+                }
                 self.builder.seal_block(done_block);
                 self.terminated = !any_reaches_done;
             }
@@ -2152,6 +2593,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let b = self.builder.inst_results(call)[0];
                 let ext = self.builder.ins().uextend(types::I64, b);
                 self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::IoWriteStdoutBytes => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_io_write_stdout_bytes", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
             }
             BuiltinOp::ClockSleepMs => {
                 let ms = self.load_i64(args[0]);
@@ -2749,6 +3196,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let fref = self.get_extern_fref("tky_cl_fs_lstat", &[p, p], None);
                 self.builder.ins().call(fref, &[d, a0]);
             }
+            BuiltinOp::FsStat => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_fs_stat", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
             BuiltinOp::FsListDirTypes => {
                 let a0 = self.local_ptr(args[0]);
                 let tmp = self.tmp_out_ptr();
@@ -2774,6 +3227,21 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let b = self.builder.inst_results(call)[0];
                 let ext = self.builder.ins().uextend(types::I64, b);
                 self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::FsAppendBytes => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let fref = self.get_extern_fref("tky_cl_fs_append_bytes", &[p, p], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[a0, a1]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::ProcSetExitCode => {
+                let code = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_proc_set_exit_code", &[types::I64], None);
+                self.builder.ins().call(fref, &[code]);
+                self.store_unit(dst);
             }
             BuiltinOp::RtCowReuses => {
                 let fref = self.get_extern_fref("tky_cl_cow_reuses", &[], Some(types::I64));
@@ -3292,6 +3760,19 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     Some(types::I64),
                 );
                 let call = self.builder.ins().call(fref, &[a0, idx]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::MutBufIndexOfByte => {
+                let a0 = self.local_ptr(args[0]);
+                let byte = self.load_i64(args[1]);
+                let from = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_index_of_byte",
+                    &[p, types::I64, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, byte, from]);
                 let n = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, n);
             }

@@ -52,10 +52,13 @@ pub(all) record Captures {
 type RNode =
   | REmpty
   | RLit Int
+  | RLitCi Int
   | RAny
   | RClass Bool (Array (Int, Int))
+  | RClassCi Bool (Array (Int, Int))
   | RStart
   | REnd
+  | RWordBoundary Bool
   | RSeq (Array RNode)
   | RAlt (Array RNode)
   | RRepeat RNode Int Int Bool
@@ -64,11 +67,14 @@ type RNode =
 type Inst =
   | IMatch
   | ILit Int
+  | ILitCi Int
   | IAny
   | IAnyByte
   | IClass Bool (Array (Int, Int))
+  | IClassCi Bool (Array (Int, Int))
   | IStart
   | IEnd
+  | IWordBoundary Bool
   | IJmp Int
   | ISplit Int Int
   | ISave Int
@@ -86,7 +92,8 @@ record PState {
   src : String,
   len : Int,
   pos : Ref,
-  nextGroup : Ref
+  nextGroup : Ref,
+  caseInsensitive : Ref
 }
 
 fn regErr : PState -> RegexErrorKind -> String -> @result.Result a RegexError
@@ -132,9 +139,39 @@ fn byteInRanges rs b i n =
     let (lo, hi) = @array.get rs i
     if b >= lo && b <= hi then true else byteInRanges rs b (i + 1) n
 
+fn toLowerAsciiByte : Int -> Int
+fn toLowerAsciiByte b =
+  if b >= 65 && b <= 90 then b + 32 else b
+
+fn toUpperAsciiByte : Int -> Int
+fn toUpperAsciiByte b =
+  if b >= 97 && b <= 122 then b - 32 else b
+
+fn isAsciiAlphaByte : Int -> Bool
+fn isAsciiAlphaByte b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn isWordByte : Int -> Bool
+fn isWordByte b =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+fn wordBoundaryAt : String -> Int -> Int -> Bool
+fn wordBoundaryAt s pos slen =
+  let prevW = if pos > 0 then isWordByte (@str.byteAt s (pos - 1)) else false
+  let curW = if pos < slen then isWordByte (@str.byteAt s pos) else false
+  prevW != curW
+
 fn classMatches : Bool -> Array (Int, Int) -> Int -> Bool
 fn classMatches negated rs b =
   let hit = byteInRanges rs b 0 (@array.len rs)
+  if negated then not hit else hit
+
+fn classMatchesCi : Bool -> Array (Int, Int) -> Int -> Bool
+fn classMatchesCi negated rs b =
+  let n = @array.len rs
+  let hit =
+    byteInRanges rs b 0 n ||
+    (isAsciiAlphaByte b && (byteInRanges rs (toLowerAsciiByte b) 0 n || byteInRanges rs (toUpperAsciiByte b) 0 n))
   if negated then not hit else hit
 
 -- ---- Parser Helpers ----
@@ -275,7 +312,12 @@ fn parseCharClass ps =
   let out = @mutableArray.new ()
   match parseClassLoop ps out true with
     | @result.Err e -> @result.Err e
-    | @result.Ok _ -> @result.Ok (RClass negated (@mutableArray.toArray out))
+    | @result.Ok _ ->
+      let ranges = @mutableArray.toArray out
+      if @ref.get ps.caseInsensitive == 1 then
+        @result.Ok (RClassCi negated ranges)
+      else
+        @result.Ok (RClass negated ranges)
 
 fn parseBraceQuant : PState -> @result.Result (Int, Int) RegexError
 fn parseBraceQuant ps =
@@ -312,6 +354,31 @@ fn parseBraceQuant ps =
         else
           regErr ps InvalidQuantifier "expected ',' or '}' in '{m,n}' quantifier"
 
+fn makeLitNode : PState -> Int -> RNode
+fn makeLitNode ps b =
+  if @ref.get ps.caseInsensitive == 1 && isAsciiAlphaByte b then
+    RLitCi (toLowerAsciiByte b)
+  else
+    RLit b
+
+fn parseInlineFlagsLoop : PState -> Int -> Bool -> @result.Result (Bool, Int) RegexError
+fn parseInlineFlagsLoop ps curCi negMode =
+  let b = peekByte ps
+  if b == 105 then
+    let _ = takeByte ps
+    parseInlineFlagsLoop ps (if negMode then 0 else 1) negMode
+  else if b == 45 && not negMode then
+    let _ = takeByte ps
+    parseInlineFlagsLoop ps curCi true
+  else if b == 41 then
+    let _ = takeByte ps
+    @result.Ok (true, curCi)
+  else if b == 58 then
+    let _ = takeByte ps
+    @result.Ok (false, curCi)
+  else
+    regErr ps UnsupportedGroupSyntax "unsupported group syntax (supported: '(?:...)', '(?i)', '(?-i)', '(?i:...)', '(?-i:...)')"
+
 fn parseAtom : PState -> @result.Result RNode RegexError
 fn parseAtom ps =
   let b = peekByte ps
@@ -319,11 +386,12 @@ fn parseAtom ps =
     let _ = takeByte ps
     if peekByte ps == 63 then
       let _ = takeByte ps
-      if peekByte ps != 58 then
-        regErr ps UnsupportedGroupSyntax "unsupported group syntax (only '(?:...)' is supported)"
-      else
+      if peekByte ps == 58 then
         let _ = takeByte ps
-        match parseAlt ps with
+        let savedCi = @ref.get ps.caseInsensitive
+        let res = parseAlt ps
+        let _ = @ref.set ps.caseInsensitive savedCi
+        match res with
           | @result.Err e -> @result.Err e
           | @result.Ok inner ->
             if peekByte ps != 41 then
@@ -331,9 +399,33 @@ fn parseAtom ps =
             else
               let _ = takeByte ps
               @result.Ok inner
+      else
+        let savedCi = @ref.get ps.caseInsensitive
+        match parseInlineFlagsLoop ps savedCi false with
+          | @result.Err e -> @result.Err e
+          | @result.Ok pair ->
+            let (isStandalone, nextCi) = pair
+            if isStandalone then
+              let _ = @ref.set ps.caseInsensitive nextCi
+              @result.Ok REmpty
+            else
+              let _ = @ref.set ps.caseInsensitive nextCi
+              let res = parseAlt ps
+              let _ = @ref.set ps.caseInsensitive savedCi
+              match res with
+                | @result.Err e -> @result.Err e
+                | @result.Ok inner ->
+                  if peekByte ps != 41 then
+                    regErr ps UnclosedGroup "unclosed inline flag group '(?i:...)'"
+                  else
+                    let _ = takeByte ps
+                    @result.Ok inner
     else
       let gid = @ref.inc ps.nextGroup
-      match parseAlt ps with
+      let savedCi = @ref.get ps.caseInsensitive
+      let res = parseAlt ps
+      let _ = @ref.set ps.caseInsensitive savedCi
+      match res with
         | @result.Err e -> @result.Err e
         | @result.Ok inner ->
           if peekByte ps != 41 then
@@ -358,6 +450,10 @@ fn parseAtom ps =
     let esc = takeByte ps
     if esc < 0 then
       regErr ps TrailingBackslash "trailing backslash in regex"
+    else if esc == 98 then
+      @result.Ok (RWordBoundary true)
+    else if esc == 66 then
+      @result.Ok (RWordBoundary false)
     else if esc == 100 then
       @result.Ok (RClass false (digitRanges false))
     else if esc == 68 then
@@ -371,12 +467,12 @@ fn parseAtom ps =
     else if esc == 83 then
       @result.Ok (RClass true (spaceRanges false))
     else
-      @result.Ok (RLit (parseEscapeByte esc))
+      @result.Ok (makeLitNode ps (parseEscapeByte esc))
   else if isQuantifierStart b then
     regErr ps MissingAtom "quantifier missing preceding atom"
   else
     let _ = takeByte ps
-    @result.Ok (RLit b)
+    @result.Ok (makeLitNode ps b)
 
 fn parseRepeat : PState -> @result.Result RNode RegexError
 fn parseRepeat ps =
@@ -531,17 +627,26 @@ fn compileNode node out =
     | RLit b ->
       let _ = emitInst out (ILit b)
       ()
+    | RLitCi b ->
+      let _ = emitInst out (ILitCi b)
+      ()
     | RAny ->
       let _ = emitInst out IAny
       ()
     | RClass neg rs ->
       let _ = emitInst out (IClass neg rs)
       ()
+    | RClassCi neg rs ->
+      let _ = emitInst out (IClassCi neg rs)
+      ()
     | RStart ->
       let _ = emitInst out IStart
       ()
     | REnd ->
       let _ = emitInst out IEnd
+      ()
+    | RWordBoundary want ->
+      let _ = emitInst out (IWordBoundary want)
       ()
     | RSeq items ->
       compileSeqLoop items 0 (@array.len items) out
@@ -578,13 +683,14 @@ fn compileNode node out =
         else
           compileOptionalCopies inner (maxV - minV) greedy out
 
-pub fn compile : String -> @result.Result Regex RegexError
-pub fn compile pat =
+fn compileWithCi : String -> Bool -> @result.Result Regex RegexError
+fn compileWithCi pat ci =
   let ps = PState {
     src = pat,
     len = @str.len pat,
     pos = @ref.new 0,
-    nextGroup = @ref.new 0
+    nextGroup = @ref.new 0,
+    caseInsensitive = @ref.new (if ci then 1 else 0)
   }
   match parseAlt ps with
     | @result.Err e -> @result.Err e
@@ -607,9 +713,23 @@ pub fn compile pat =
           numGroups = @ref.get ps.nextGroup
         }))
 
+pub fn compile : String -> @result.Result Regex RegexError
+pub fn compile pat =
+  compileWithCi pat false
+
+pub fn compileIgnoreCase : String -> @result.Result Regex RegexError
+pub fn compileIgnoreCase pat =
+  compileWithCi pat true
+
 pub fn compileOrRaise : String -> Regex ! [RegexError]
 pub fn compileOrRaise pat =
   match compile pat with
+    | @result.Ok r -> r
+    | @result.Err e -> raise e
+
+pub fn compileIgnoreCaseOrRaise : String -> Regex ! [RegexError]
+pub fn compileIgnoreCaseOrRaise pat =
+  match compileIgnoreCase pat with
     | @result.Ok r -> r
     | @result.Err e -> raise e
 
@@ -639,27 +759,31 @@ fn fillIntArray arr remaining fillVal =
     let _ = @mutableArray.push arr fillVal
     fillIntArray arr (remaining - 1) fillVal
 
-fn addNfaState : Array Inst -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Unit
-fn addNfaState insts pc pos slen list visited gen =
+fn addNfaState : Array Inst -> String -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Unit
+fn addNfaState insts s pc pos slen list visited gen =
   if @mutableArray.get visited pc == gen then
     ()
   else
     let _ = @mutableArray.set visited pc gen
     match @array.get insts pc with
       | IJmp target ->
-        addNfaState insts target pos slen list visited gen
+        addNfaState insts s target pos slen list visited gen
       | ISplit a b ->
-        let _ = addNfaState insts a pos slen list visited gen
-        addNfaState insts b pos slen list visited gen
+        let _ = addNfaState insts s a pos slen list visited gen
+        addNfaState insts s b pos slen list visited gen
       | ISave _ ->
-        addNfaState insts (pc + 1) pos slen list visited gen
+        addNfaState insts s (pc + 1) pos slen list visited gen
       | IStart ->
         if pos == 0 then
-          addNfaState insts (pc + 1) pos slen list visited gen
+          addNfaState insts s (pc + 1) pos slen list visited gen
         else ()
       | IEnd ->
         if pos == slen then
-          addNfaState insts (pc + 1) pos slen list visited gen
+          addNfaState insts s (pc + 1) pos slen list visited gen
+        else ()
+      | IWordBoundary want ->
+        if wordBoundaryAt s pos slen == want then
+          addNfaState insts s (pc + 1) pos slen list visited gen
         else ()
       | _ ->
         @mutableArray.push list pc
@@ -675,25 +799,37 @@ fn stepNfaStates insts s pos slen ch clist i cn nlist visited nextGen =
       | ILit b ->
         let _ =
           if pos < slen && ch == b then
-            addNfaState insts (pc + 1) (pos + 1) slen nlist visited nextGen
+            addNfaState insts s (pc + 1) (pos + 1) slen nlist visited nextGen
+          else ()
+        stepNfaStates insts s pos slen ch clist (i + 1) cn nlist visited nextGen
+      | ILitCi b ->
+        let _ =
+          if pos < slen && toLowerAsciiByte ch == b then
+            addNfaState insts s (pc + 1) (pos + 1) slen nlist visited nextGen
           else ()
         stepNfaStates insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | IAny ->
         let _ =
           if pos < slen && ch != 10 then
-            addNfaState insts (pc + 1) (pos + 1) slen nlist visited nextGen
+            addNfaState insts s (pc + 1) (pos + 1) slen nlist visited nextGen
           else ()
         stepNfaStates insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | IAnyByte ->
         let _ =
           if pos < slen then
-            addNfaState insts (pc + 1) (pos + 1) slen nlist visited nextGen
+            addNfaState insts s (pc + 1) (pos + 1) slen nlist visited nextGen
           else ()
         stepNfaStates insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | IClass neg rs ->
         let _ =
           if pos < slen && classMatches neg rs ch then
-            addNfaState insts (pc + 1) (pos + 1) slen nlist visited nextGen
+            addNfaState insts s (pc + 1) (pos + 1) slen nlist visited nextGen
+          else ()
+        stepNfaStates insts s pos slen ch clist (i + 1) cn nlist visited nextGen
+      | IClassCi neg rs ->
+        let _ =
+          if pos < slen && classMatchesCi neg rs ch then
+            addNfaState insts s (pc + 1) (pos + 1) slen nlist visited nextGen
           else ()
         stepNfaStates insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | _ ->
@@ -711,17 +847,25 @@ fn runNfaLoop insts s pos slen clist nlist visited gen =
   else
     runNfaLoop insts s (pos + 1) slen nlist clist visited nextGen
 
-pub fn isMatch : Regex -> String -> Bool
-pub fn isMatch re s =
+pub fn isMatchFrom : Regex -> String -> Int -> Bool
+pub fn isMatchFrom re s startPos =
   match re with
     | Regex c ->
-      let m = @array.len c.insts
       let slen = @str.len s
-      let clist = @mutableArray.withCapacity m
-      let nlist = @mutableArray.withCapacity m
-      let visited = makeIntArray m 0
-      let _ = addNfaState c.insts 0 0 slen clist visited 1
-      runNfaLoop c.insts s 0 slen clist nlist visited 1
+      let st = if startPos < 0 then 0 else startPos
+      if st > slen then
+        false
+      else
+        let m = @array.len c.insts
+        let clist = @mutableArray.withCapacity m
+        let nlist = @mutableArray.withCapacity m
+        let visited = makeIntArray m 0
+        let _ = addNfaState c.insts s 0 st slen clist visited 1
+        runNfaLoop c.insts s st slen clist nlist visited 1
+
+pub fn isMatch : Regex -> String -> Bool
+pub fn isMatch re s =
+  isMatchFrom re s 0
 
 -- ---- Full PikeVM with Submatch Captures (O(N * M)) ----
 
@@ -735,38 +879,42 @@ fn emptySlots numSlots =
   let m = makeIntArray numSlots (-1)
   @mutableArray.toArray m
 
-fn addPikeThread : Array Inst -> Int -> Array Int -> Int -> Int -> MutableArray Thread -> MutableArray Int -> Int -> Unit
-fn addPikeThread insts pc slots pos slen list visited gen =
+fn addPikeThread : Array Inst -> String -> Int -> Array Int -> Int -> Int -> MutableArray Thread -> MutableArray Int -> Int -> Unit
+fn addPikeThread insts s pc slots pos slen list visited gen =
   if @mutableArray.get visited pc == gen then
     ()
   else
     let _ = @mutableArray.set visited pc gen
     match @array.get insts pc with
       | IJmp target ->
-        addPikeThread insts target slots pos slen list visited gen
+        addPikeThread insts s target slots pos slen list visited gen
       | ISplit a b ->
-        let _ = addPikeThread insts a slots pos slen list visited gen
-        addPikeThread insts b slots pos slen list visited gen
+        let _ = addPikeThread insts s a slots pos slen list visited gen
+        addPikeThread insts s b slots pos slen list visited gen
       | ISave slotIdx ->
         let updated =
           if slotIdx >= 0 && slotIdx < @array.len slots then
             @array.set slots slotIdx pos
           else
             slots
-        addPikeThread insts (pc + 1) updated pos slen list visited gen
+        addPikeThread insts s (pc + 1) updated pos slen list visited gen
       | IStart ->
         if pos == 0 then
-          addPikeThread insts (pc + 1) slots pos slen list visited gen
+          addPikeThread insts s (pc + 1) slots pos slen list visited gen
         else ()
       | IEnd ->
         if pos == slen then
-          addPikeThread insts (pc + 1) slots pos slen list visited gen
+          addPikeThread insts s (pc + 1) slots pos slen list visited gen
+        else ()
+      | IWordBoundary want ->
+        if wordBoundaryAt s pos slen == want then
+          addPikeThread insts s (pc + 1) slots pos slen list visited gen
         else ()
       | _ ->
         @mutableArray.push list (Thread { pc = pc, slots = slots })
 
-fn stepPikeThreads : Array Inst -> Int -> Int -> Int -> MutableArray Thread -> Int -> Int -> MutableArray Thread -> MutableArray Int -> Int -> (Bool, Array Int)
-fn stepPikeThreads insts pos slen ch clist i cn nlist visited nextGen =
+fn stepPikeThreads : Array Inst -> String -> Int -> Int -> Int -> MutableArray Thread -> Int -> Int -> MutableArray Thread -> MutableArray Int -> Int -> (Bool, Array Int)
+fn stepPikeThreads insts s pos slen ch clist i cn nlist visited nextGen =
   if i >= cn then
     (false, @array.empty ())
   else
@@ -777,29 +925,41 @@ fn stepPikeThreads insts pos slen ch clist i cn nlist visited nextGen =
       | ILit b ->
         let _ =
           if pos < slen && ch == b then
-            addPikeThread insts (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
+            addPikeThread insts s (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
           else ()
-        stepPikeThreads insts pos slen ch clist (i + 1) cn nlist visited nextGen
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
+      | ILitCi b ->
+        let _ =
+          if pos < slen && toLowerAsciiByte ch == b then
+            addPikeThread insts s (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
+          else ()
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | IAny ->
         let _ =
           if pos < slen && ch != 10 then
-            addPikeThread insts (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
+            addPikeThread insts s (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
           else ()
-        stepPikeThreads insts pos slen ch clist (i + 1) cn nlist visited nextGen
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | IAnyByte ->
         let _ =
           if pos < slen then
-            addPikeThread insts (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
+            addPikeThread insts s (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
           else ()
-        stepPikeThreads insts pos slen ch clist (i + 1) cn nlist visited nextGen
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | IClass neg rs ->
         let _ =
           if pos < slen && classMatches neg rs ch then
-            addPikeThread insts (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
+            addPikeThread insts s (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
           else ()
-        stepPikeThreads insts pos slen ch clist (i + 1) cn nlist visited nextGen
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
+      | IClassCi neg rs ->
+        let _ =
+          if pos < slen && classMatchesCi neg rs ch then
+            addPikeThread insts s (th.pc + 1) th.slots (pos + 1) slen nlist visited nextGen
+          else ()
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
       | _ ->
-        stepPikeThreads insts pos slen ch clist (i + 1) cn nlist visited nextGen
+        stepPikeThreads insts s pos slen ch clist (i + 1) cn nlist visited nextGen
 
 fn runPikeLoop : Array Inst -> String -> Int -> Int -> MutableArray Thread -> MutableArray Thread -> MutableArray Int -> Int -> Bool -> Array Int -> (Bool, Array Int)
 fn runPikeLoop insts s pos slen clist nlist visited gen hasBest bestSlots =
@@ -807,7 +967,7 @@ fn runPikeLoop insts s pos slen clist nlist visited gen hasBest bestSlots =
   let nextGen = gen + 1
   let _ = @mutableArray.clear nlist
   let (matched, foundSlots) =
-    stepPikeThreads insts pos slen ch clist 0 (@mutableArray.len clist) nlist visited nextGen
+    stepPikeThreads insts s pos slen ch clist 0 (@mutableArray.len clist) nlist visited nextGen
   let nextHasBest = if matched then true else hasBest
   let nextBest = if matched then foundSlots else bestSlots
   if pos >= slen || @mutableArray.len nlist == 0 then
@@ -849,7 +1009,8 @@ fn buildGroupsLoop s slots g nGroups out =
 fn capturesFrom : CompiledRegex -> String -> Int -> @option.Option Captures
 fn capturesFrom c s startPos =
   let slen = @str.len s
-  if startPos > slen then
+  let st = if startPos < 0 then 0 else startPos
+  if st > slen then
     @option.None
   else
     let m = @array.len c.insts
@@ -857,24 +1018,33 @@ fn capturesFrom c s startPos =
     let clist = @mutableArray.withCapacity m
     let nlist = @mutableArray.withCapacity m
     let visited = makeIntArray m 0
-    let _ = addPikeThread c.insts 0 (emptySlots numSlots) startPos slen clist visited 1
+    let _ = addPikeThread c.insts s 0 (emptySlots numSlots) st slen clist visited 1
     let (ok, bestSlots) =
-      runPikeLoop c.insts s startPos slen clist nlist visited 1 false (@array.empty ())
+      runPikeLoop c.insts s st slen clist nlist visited 1 false (@array.empty ())
     if ok then
       @option.Some (buildCaptures s c.numGroups bestSlots)
     else
       @option.None
+
+pub fn capturesFromPos : Regex -> String -> Int -> @option.Option Captures
+pub fn capturesFromPos re s startPos =
+  match re with
+    | Regex c -> capturesFrom c s startPos
 
 pub fn captures : Regex -> String -> @option.Option Captures
 pub fn captures re s =
   match re with
     | Regex c -> capturesFrom c s 0
 
-pub fn find : Regex -> String -> @option.Option Match
-pub fn find re s =
-  match captures re s with
+pub fn findFrom : Regex -> String -> Int -> @option.Option Match
+pub fn findFrom re s startPos =
+  match capturesFromPos re s startPos with
     | @option.Some cap -> @option.Some cap.full
     | @option.None -> @option.None
+
+pub fn find : Regex -> String -> @option.Option Match
+pub fn find re s =
+  findFrom re s 0
 
 fn capturesAllLoop : CompiledRegex -> String -> Int -> Int -> Int -> MutableArray Captures -> Unit
 fn capturesAllLoop c s pos slen prevMatchEnd out =

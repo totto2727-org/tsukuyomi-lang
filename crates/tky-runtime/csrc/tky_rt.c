@@ -5,6 +5,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
@@ -643,43 +644,54 @@ TkyStatus tky_fs_write_buffer(TkyVal path, TkyVal buf, TkyOutcome* out) {
 
 static TkyVec* tky_arr_alloc(uint32_t kind, size_t cap);
 
-TkyVal tky_fs_lstat(TkyVal path) {
+static TkyVal tky_stat_to_array(const struct stat* st, int rc) {
     TkyVec* v = tky_arr_alloc(TKY_OBJ_ARRAY, 9);
     v->len = 9;
-    struct stat st;
-    if (lstat(tky_str_cstr(path), &st) != 0) {
+    if (rc != 0) {
         for (size_t i = 0; i < 9; i++) {
             v->data[i] = tky_int(0);
         }
         return tky_obj(&v->hdr);
     }
     int64_t kind = 4;
-    if (S_ISREG(st.st_mode)) kind = 1;
-    else if (S_ISDIR(st.st_mode)) kind = 2;
-    else if (S_ISLNK(st.st_mode)) kind = 3;
-    int64_t size_bytes = (int64_t)st.st_size;
+    if (S_ISREG(st->st_mode)) kind = 1;
+    else if (S_ISDIR(st->st_mode)) kind = 2;
+    else if (S_ISLNK(st->st_mode)) kind = 3;
+    int64_t size_bytes = (int64_t)st->st_size;
 #if defined(_WIN32)
     int64_t disk_bytes = size_bytes;
-    int64_t mtime_ms = (int64_t)st.st_mtime * 1000LL;
+    int64_t mtime_ms = (int64_t)st->st_mtime * 1000LL;
 #elif defined(__APPLE__)
-    int64_t disk_bytes = (int64_t)st.st_blocks * 512LL;
-    int64_t mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000LL +
-                       (int64_t)(st.st_mtimespec.tv_nsec / 1000000L);
+    int64_t disk_bytes = (int64_t)st->st_blocks * 512LL;
+    int64_t mtime_ms = (int64_t)st->st_mtimespec.tv_sec * 1000LL +
+                       (int64_t)(st->st_mtimespec.tv_nsec / 1000000L);
 #else
-    int64_t disk_bytes = (int64_t)st.st_blocks * 512LL;
-    int64_t mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL +
-                       (int64_t)(st.st_mtim.tv_nsec / 1000000L);
+    int64_t disk_bytes = (int64_t)st->st_blocks * 512LL;
+    int64_t mtime_ms = (int64_t)st->st_mtim.tv_sec * 1000LL +
+                       (int64_t)(st->st_mtim.tv_nsec / 1000000L);
 #endif
     v->data[0] = tky_int(1);
     v->data[1] = tky_int(kind);
     v->data[2] = tky_int(size_bytes);
     v->data[3] = tky_int(disk_bytes);
-    v->data[4] = tky_int((int64_t)st.st_dev);
-    v->data[5] = tky_int((int64_t)st.st_ino);
-    v->data[6] = tky_int((int64_t)st.st_nlink);
-    v->data[7] = tky_int((int64_t)st.st_mode);
+    v->data[4] = tky_int((int64_t)st->st_dev);
+    v->data[5] = tky_int((int64_t)st->st_ino);
+    v->data[6] = tky_int((int64_t)st->st_nlink);
+    v->data[7] = tky_int((int64_t)st->st_mode);
     v->data[8] = tky_int(mtime_ms);
     return tky_obj(&v->hdr);
+}
+
+TkyVal tky_fs_lstat(TkyVal path) {
+    struct stat st;
+    int rc = lstat(tky_str_cstr(path), &st);
+    return tky_stat_to_array(&st, rc);
+}
+
+TkyVal tky_fs_stat(TkyVal path) {
+    struct stat st;
+    int rc = stat(tky_str_cstr(path), &st);
+    return tky_stat_to_array(&st, rc);
 }
 
 TkyStatus tky_fs_list_dir_types(TkyVal path, TkyOutcome* out) {
@@ -786,6 +798,30 @@ bool tky_fs_write_bytes(TkyVal path, TkyVal buf) {
         }
     }
     if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
+bool tky_fs_append_bytes(TkyVal path, TkyVal buf) {
+    const char* p = tky_str_cstr(path);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return false;
+    bool ok = true;
+    if (buf.tag == TKY_TAG_OBJ && buf.obj && buf.obj->kind == TKY_OBJ_MUT_BUF) {
+        TkyBuf* b = (TkyBuf*)buf.obj;
+        size_t off = 0;
+        while (off < b->len) {
+            ssize_t w = write(fd, b->data + off, b->len - off);
+            if (w > 0) {
+                off += (size_t)w;
+            } else if (w < 0 && errno == EINTR) {
+                continue;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (close(fd) != 0) ok = false;
     return ok;
 }
 
@@ -3315,6 +3351,30 @@ TkyStatus tky_io_read_stdin_bytes(TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
+static _Atomic int g_tky_exit_code = 0;
+static _Atomic bool g_tky_main_ok = false;
+
+void tky_proc_set_exit_code(int64_t code) {
+    atomic_store_explicit(&g_tky_exit_code, (int)(code & 0xFF), memory_order_relaxed);
+}
+
+int tky_proc_get_exit_code(void) {
+    return atomic_load_explicit(&g_tky_exit_code, memory_order_relaxed);
+}
+
+bool tky_runtime_main_ok(void) {
+    return atomic_load_explicit(&g_tky_main_ok, memory_order_relaxed);
+}
+
+void tky_io_write_stdout_bytes(TkyVal buf) {
+    if (buf.tag == TKY_TAG_OBJ && buf.obj && buf.obj->kind == TKY_OBJ_MUT_BUF) {
+        TkyBuf* b = (TkyBuf*)buf.obj;
+        if (b->len > 0) {
+            (void)fwrite(b->data, 1, b->len, stdout);
+        }
+    }
+}
+
 bool tky_io_is_tty(int64_t fd) {
     if (fd < 0 || fd > (int64_t)INT_MAX) return false;
     return isatty((int)fd) != 0;
@@ -3322,8 +3382,23 @@ bool tky_io_is_tty(int64_t fd) {
 
 void tky_test_assert_eq(TkyVal a, TkyVal b) {
     if (!tky_val_eq(a, b)) {
-        fprintf(stderr, "TEST ASSERTION FAILED: values are not equal (tags %u vs %u, i64 %" PRId64 " vs %" PRId64 ")\n",
-                a.tag, b.tag, a.i64, b.i64);
+        if (a.tag == TKY_TAG_OBJ && b.tag == TKY_TAG_OBJ &&
+            a.obj && b.obj &&
+            a.obj->kind == TKY_OBJ_STRING && b.obj->kind == TKY_OBJ_STRING) {
+            const TkyString* sa = (const TkyString*)a.obj;
+            const TkyString* sb = (const TkyString*)b.obj;
+            fprintf(stderr, "TEST ASSERTION FAILED: expected \"%.*s\" != actual \"%.*s\"\n",
+                    (int)sa->len, sa->data, (int)sb->len, sb->data);
+        } else if (a.tag == TKY_TAG_INT && b.tag == TKY_TAG_INT) {
+            fprintf(stderr, "TEST ASSERTION FAILED: expected %" PRId64 " != actual %" PRId64 "\n",
+                    a.i64, b.i64);
+        } else if (a.tag == TKY_TAG_BOOL && b.tag == TKY_TAG_BOOL) {
+            fprintf(stderr, "TEST ASSERTION FAILED: expected %s != actual %s\n",
+                    a.b ? "true" : "false", b.b ? "true" : "false");
+        } else {
+            fprintf(stderr, "TEST ASSERTION FAILED: values are not equal (tags %u vs %u, i64 %" PRId64 " vs %" PRId64 ")\n",
+                    a.tag, b.tag, a.i64, b.i64);
+        }
         exit(1);
     }
 }
@@ -3352,6 +3427,8 @@ static int detect_worker_count(void) {
 }
 
 int tky_runtime_run(TkyMainFn entry) {
+    atomic_store_explicit(&g_tky_exit_code, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_tky_main_ok, false, memory_order_relaxed);
     pthread_once(&g_worker_key_once, init_worker_key);
     memset(&g_sched, 0, sizeof(g_sched));
     atomic_init(&g_sched.shutdown, false);
@@ -3385,7 +3462,9 @@ int tky_runtime_run(TkyMainFn entry) {
     }
     pthread_join(timer_tid, NULL);
 
-    int exit_code = (main_fiber->status == TKY_DONE_OK) ? 0 : 1;
+    bool main_ok = (main_fiber->status == TKY_DONE_OK);
+    atomic_store_explicit(&g_tky_main_ok, main_ok, memory_order_relaxed);
+    int exit_code = main_ok ? tky_proc_get_exit_code() : 1;
     tky_release(main_fiber->outcome.value);
     main_fiber->outcome.value = tky_unit();
     tky_fiber_unref(main_fiber); /* drop caller's ref */
@@ -3584,6 +3663,10 @@ TkyStatus tky_cl_io_read_stdin_bytes(TkyOutcome* out) {
     return tky_io_read_stdin_bytes(out);
 }
 
+void tky_cl_io_write_stdout_bytes(const TkyVal* buf) {
+    tky_io_write_stdout_bytes(*buf);
+}
+
 uint8_t tky_cl_io_is_tty(int64_t fd) {
     return tky_io_is_tty(fd) ? 1U : 0U;
 }
@@ -3770,6 +3853,10 @@ TkyStatus tky_cl_proc_run(const TkyVal* prog, const TkyVal* args_list, TkyOutcom
 
 TkyStatus tky_cl_proc_capture(const TkyVal* prog, const TkyVal* args_list, TkyOutcome* out) {
     return tky_proc_capture(*prog, *args_list, out);
+}
+
+void tky_cl_proc_set_exit_code(int64_t code) {
+    tky_proc_set_exit_code(code);
 }
 
 /* ============================================================================
@@ -4859,6 +4946,11 @@ TkyVal tky_mut_buf_slice(TkyVal buf, int64_t start, int64_t end) {
     return tky_str_new((const char*)(b->data + start), (size_t)(end - start));
 }
 
+int64_t tky_mut_buf_index_of_byte(TkyVal buf, int64_t byte_val, int64_t from) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return -1;
+    return tky_mut_buf_index_of_byte_obj_inline(buf.obj, byte_val, from);
+}
+
 void tky_mut_buf_clear(TkyVal buf) {
     if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
     ((TkyBuf*)buf.obj)->len = 0;
@@ -4886,6 +4978,10 @@ void tky_cl_fs_lstat(TkyVal* dst, const TkyVal* path) {
     tky_cl_store(dst, tky_fs_lstat(*path));
 }
 
+void tky_cl_fs_stat(TkyVal* dst, const TkyVal* path) {
+    tky_cl_store(dst, tky_fs_stat(*path));
+}
+
 TkyStatus tky_cl_fs_list_dir_types(const TkyVal* path, TkyOutcome* out) {
     return tky_fs_list_dir_types(*path, out);
 }
@@ -4896,6 +4992,10 @@ TkyStatus tky_cl_fs_read_bytes(const TkyVal* path, TkyOutcome* out) {
 
 uint8_t tky_cl_fs_write_bytes(const TkyVal* path, const TkyVal* buf) {
     return tky_fs_write_bytes(*path, *buf) ? 1U : 0U;
+}
+
+uint8_t tky_cl_fs_append_bytes(const TkyVal* path, const TkyVal* buf) {
+    return tky_fs_append_bytes(*path, *buf) ? 1U : 0U;
 }
 
 int64_t tky_cl_cow_reuses(void) {
@@ -4990,6 +5090,8 @@ void tky_cl_mut_buf_set_byte(const TkyVal* buf, int64_t idx, int64_t val) { tky_
 void tky_cl_mut_buf_push_byte(const TkyVal* buf, int64_t b) { tky_mut_buf_push_byte(*buf, b); }
 void tky_cl_mut_buf_push_str(const TkyVal* buf, const TkyVal* s) { tky_mut_buf_push_str(*buf, *s); }
 void tky_cl_mut_buf_slice(TkyVal* dst, const TkyVal* buf, int64_t start, int64_t end) { tky_cl_store(dst, tky_mut_buf_slice(*buf, start, end)); }
+int64_t tky_cl_mut_buf_index_of_byte(const TkyVal* buf, int64_t byte_val, int64_t from) { return tky_mut_buf_index_of_byte(*buf, byte_val, from); }
+int64_t tky_cl_mut_buf_index_of_byte_obj(const TkyObjHeader* obj, int64_t byte_val, int64_t from) { return tky_mut_buf_index_of_byte_obj_inline(obj, byte_val, from); }
 void tky_cl_mut_buf_clear(const TkyVal* buf) { tky_mut_buf_clear(*buf); }
 void tky_cl_mut_buf_to_string(TkyVal* dst, const TkyVal* buf) { tky_cl_store(dst, tky_mut_buf_to_string(*buf)); }
 void tky_cl_mut_buf_from_string(TkyVal* dst, const TkyVal* s) { tky_cl_store(dst, tky_mut_buf_from_string(*s)); }
@@ -5215,7 +5317,7 @@ int tky_cl_main(int argc, char** argv, TkyMainFn entry) {
     tky_set_args(argc, argv);
     int rc = tky_runtime_run(entry);
     int64_t leaks = tky_live_allocations();
-    if (rc == 0 && leaks != 0) {
+    if (tky_runtime_main_ok() && leaks != 0) {
         fprintf(stderr, "PERCEUS RC LEAK DETECTED: %" PRId64 " live allocations remaining\n", leaks);
         return 2;
     }

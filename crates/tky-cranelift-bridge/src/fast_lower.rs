@@ -2006,6 +2006,19 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     .load(types::I64, MachMemFlags::trusted(), obj, 24);
                 self.assign_int(dst, len);
             }
+            BuiltinOp::MutBufIndexOfByte => {
+                let obj = self.load_obj(args[0]);
+                let bval = self.load_i64(args[1]);
+                let from = self.load_i64(args[2]);
+                let f = self.get_extern(
+                    "tky_cl_mut_buf_index_of_byte_obj",
+                    &[p, types::I64, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(f, &[obj, bval, from]);
+                let res = self.builder.inst_results(call)[0];
+                self.assign_int(dst, res);
+            }
             BuiltinOp::MutBufByteAt => {
                 let obj = self.load_obj(args[0]);
                 let idx = self.load_i64(args[1]);

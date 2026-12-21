@@ -33,13 +33,19 @@ extern "C" {
     fn tky_mut_buf_byte_at(buf: TkyVal, idx: i64) -> i64;
     fn tky_mut_buf_push_byte(buf: TkyVal, b: i64);
     fn tky_mut_buf_set_byte(buf: TkyVal, idx: i64, val: i64);
+    fn tky_mut_buf_index_of_byte(buf: TkyVal, byte_val: i64, from: i64) -> i64;
     fn tky_mut_buf_is_aligned64(buf: TkyVal) -> bool;
     fn tky_array_len(arr: TkyVal) -> i64;
     fn tky_array_get(arr: TkyVal, idx: i64) -> TkyVal;
     fn tky_fs_lstat(path: TkyVal) -> TkyVal;
+    fn tky_fs_stat(path: TkyVal) -> TkyVal;
     fn tky_fs_list_dir_types(path: TkyVal, out: *mut TkyOutcome) -> i32;
     fn tky_fs_read_bytes(path: TkyVal, out: *mut TkyOutcome) -> i32;
     fn tky_fs_write_bytes(path: TkyVal, buf: TkyVal) -> bool;
+    fn tky_fs_append_bytes(path: TkyVal, buf: TkyVal) -> bool;
+    fn tky_proc_set_exit_code(code: i64);
+    fn tky_proc_get_exit_code() -> i32;
+    fn tky_io_write_stdout_bytes(buf: TkyVal);
     fn tky_io_is_tty(fd: i64) -> bool;
     fn tky_rt_release(v: TkyVal);
     fn tky_live_allocations() -> i64;
@@ -195,6 +201,37 @@ fn fs_lstat_list_dir_types_and_binary_roundtrip_zero_leak() {
         let st_link = tky_fs_lstat(lp);
         assert_eq!(tky_array_get(st_link, 0).payload, 1);
         assert_eq!(tky_array_get(st_link, 1).payload, 3);
+
+        let st_link_follow = tky_fs_stat(lp);
+        assert_eq!(tky_array_get(st_link_follow, 0).payload, 1);
+        assert_eq!(tky_array_get(st_link_follow, 1).payload, 1);
+        assert_eq!(
+            tky_array_get(st_link_follow, 2).payload,
+            raw_bytes.len() as u64
+        );
+
+        let abuf = tky_mut_buf_with_capacity(2);
+        tky_mut_buf_push_byte(abuf, 0x41);
+        tky_mut_buf_push_byte(abuf, 0x42);
+        assert!(tky_fs_append_bytes(fp, abuf));
+        assert_eq!(tky_fs_read_bytes(fp, &mut out), TKY_DONE_OK);
+        let rbuf2 = out.value;
+        assert_eq!(tky_mut_buf_len(rbuf2), (raw_bytes.len() + 2) as i64);
+        assert_eq!(tky_mut_buf_index_of_byte(rbuf2, 0x42, 0), 7);
+        assert_eq!(tky_mut_buf_index_of_byte(rbuf2, 0x42, 8), -1);
+        assert_eq!(tky_mut_buf_index_of_byte(rbuf2, 0x00, -5), 0);
+        tky_rt_release(rbuf2);
+        tky_rt_release(abuf);
+
+        let empty_out = tky_mut_buf_with_capacity(0);
+        tky_io_write_stdout_bytes(empty_out);
+        tky_rt_release(empty_out);
+
+        tky_proc_set_exit_code(42);
+        assert_eq!(tky_proc_get_exit_code(), 42);
+        tky_proc_set_exit_code(0);
+        assert_eq!(tky_proc_get_exit_code(), 0);
+        tky_rt_release(st_link_follow);
 
         let st_miss = tky_fs_lstat(mp);
         assert_eq!(tky_array_get(st_miss, 0).payload, 0);

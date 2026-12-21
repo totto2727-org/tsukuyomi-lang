@@ -21,12 +21,12 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 
 #### Key APIs
 
-| Tsukuyomi API                                                                            | Kind | Source Equivalents                             | Effect Contract | Notes                                     |
-| ---------------------------------------------------------------------------------------- | ---- | ---------------------------------------------- | --------------- | ----------------------------------------- |
-| `cliApp / command / withOpt / withGlobalOpt / withPos / withSubcommand`                  | `fn` | Admiral / effect/cli / mooncli                 | Pure builders   | Immutable fluent API                      |
-| `boolOpt / stringOpt / intOpt / floatOpt / choiceOpt / stringsOpt / intsOpt / schemaOpt` | `fn` | Single-source-of-truth options                 | Pure            | Derives JSON Schema and help              |
-| `dispatch / runWith / runApp`                                                            | `fn` | 4-stage resolver argv > env > config > default | ! [CliError]    | Structured Help/Version/Completion errors |
-| `renderHelp / renderVersion / renderSchema / generateCompletion`                         | `fn` | Admiral renderSchema + bash/zsh/fish           | Pure            | Zero ambient stdout                       |
+| Tsukuyomi API                                                                                                            | Kind | Source Equivalents                             | Effect Contract | Notes                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------ | ---- | ---------------------------------------------- | --------------- | ------------------------------------------------------------------------------------- |
+| `cliApp / command / withOpt / withGlobalOpt / withPos / withSubcommand`                                                  | `fn` | Admiral / effect/cli / mooncli                 | Pure builders   | Immutable fluent API                                                                  |
+| `boolOpt / stringOpt / intOpt / floatOpt / choiceOpt / stringsOpt / intsOpt / pairStringsOpt / schemaOpt / optInverseOf` | `fn` | Single-source-of-truth options                 | Pure            | Supports clustered short flags, last-flag-wins inverse pairs, and multi-arity options |
+| `dispatch / runWith / runApp`                                                                                            | `fn` | 4-stage resolver argv > env > config > default | ! [CliError]    | Structured Help/Version/Completion errors                                             |
+| `renderHelp / renderVersion / renderSchema / generateCompletion`                                                         | `fn` | Admiral renderSchema + bash/zsh/fish           | Pure            | Zero ambient stdout                                                                   |
 
 #### Constraints and Differences
 
@@ -167,6 +167,44 @@ Declarative CLI (Admiral/mooncli/effect-cli parity), typed ConfigProvider, unifi
 #### Constraints and Differences
 
 - Formalized by specs/std_cloudflare/hybrid_resource_resolution.fsl.
+
+### `std/term` (`implemented`)
+
+- Unified sources: `moonbitlang/core:async/tty`, `effect/Terminal`
+- Effect signature: with { Terminal }
+- Layer / Scope / Stream contract: LiveTerminalLayer (using @io.isTty and @io.writeStdoutBytes) and deterministic MockTerminalLayer swap cleanly via Effect.provide.
+- FSL spec: `specs/std_cli_foundation/std_term_color_policy.fsl`
+- Tests: `std/term/term_test.tky`, `std/term/term_wbtest.tky`, `examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky`, `specs/std_cli_foundation/std_term_color_policy.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                                                                                                       | Kind         | Source Equivalents                         | Effect Contract   | Notes                                                                              |
+| ------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------ | ----------------- | ---------------------------------------------------------------------------------- |
+| `capability Terminal (isStdoutTty / isStderrTty / resolveColorMode / writeStdout / writeStdoutBytes / writeStderr)` | `capability` | Effect Terminal                            | with { Terminal } | Honors ColorChoice, NO_COLOR, TERM=dumb, CLICOLOR_FORCE, and buffered stdout bytes |
+| `resolveColorPolicy / paint / highlightRanges / colorizePath / formatSizeBinary / formatSizeDecimal / renderBar`    | `fn`         | ANSI SGR and human-readable CLI formatters | Pure              | Used by tgrep, tfd, and tdu                                                        |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_cli_foundation/std_term_color_policy.fsl.
+
+### `std/fs_walk` (`implemented`)
+
+- Unified sources: `moonbitlang/core:async/fs`, `effect/FileSystem`
+- Effect signature: ! [FsWalkError] with { FsMetadata }
+- Layer / Scope / Stream contract: LiveFsMetadataLayer (POSIX lstat/stat/readdir d_type/appendBytes) and in-memory MockFsMetadataLayer swap cleanly via Effect.provide.
+- FSL spec: `specs/std_cli_foundation/std_fs_ignore_walk.fsl`
+- Tests: `std/fs_walk/fs_walk_test.tky`, `std/fs_walk/fs_walk_wbtest.tky`, `examples/std_cli_foundation_proof/pbt_oracle_wbtest.tky`, `specs/std_cli_foundation/std_fs_ignore_walk.testplan.json`
+
+#### Key APIs
+
+| Tsukuyomi API                                                                                                                                | Kind         | Source Equivalents                     | Effect Contract                     | Notes                                                                              |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | -------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------- |
+| `capability FsMetadata (lstat / stat / readDirEntries / readBytes / writeBytes / appendBytes / readStdinBytes)`                              | `capability` | ignore / walkdir / POSIX fs metadata   | ! [FsWalkError] with { FsMetadata } | Skips redundant lstat on directories via d_type; supports O_APPEND binary writes   |
+| `walkTree / walkFilesParallel / loadAncestorIgnoreStackWith / pushDirIgnoresFromRaw / isEntryIgnoredDirect / compileExcludeGlobs / InodeSet` | `fn`         | Parallel ignore-aware directory walker | ! [FsWalkError] with { FsMetadata } | O(N log N) merge sort, ancestor .gitignore preload, and symlink target cycle guard |
+
+#### Constraints and Differences
+
+- Formalized by specs/std_cli_foundation/std_fs_ignore_walk.fsl.
 
 ## Mapped Tier 1 Source Entries
 

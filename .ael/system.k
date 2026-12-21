@@ -1022,6 +1022,7 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("std/fs_walk/fs_walk.tky", "Effect-native FsMetadata capability, gitignore stack, InodeSet, and parallel directory walker"),
         impl.file("std/json/json.tky", "Backward-compatible JsonValue AST, RFC 8259 UTF-8 surrogate-pair decoder, and pretty printer"),
         impl.file("std/json/doc.tky", "Order- and float-lexeme-preserving JsonDoc, NDJSON, multi-doc, and stream adapter"),
+        impl.file("std/num/float64.tky", "Exact IEEE-754 binary64 parsing, safe i64 arithmetic, Dragon4 shortest round-trip formatting, and printf"),
     ]
     verified_by = [
         impl.file("specs/std_cli_foundation/std_bytes_simd_search.fsl", "FSL 5 SIMD byte search and 8192-byte NUL prefix cap proof"),
