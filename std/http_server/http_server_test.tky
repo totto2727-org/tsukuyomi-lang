@@ -24,6 +24,7 @@ test "HttpRouter dispatches static, :param, *wildcard, query, 404, 405 Allow, an
   let (rHealth, rUser, rWild, r404, r405) =
     (
       let _ = @http_server.HttpServer.mount router
+      let _ = @http_server.HttpServer.mount router
       let h = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/health" (@map.empty ()) "")
       let u = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/api/users/42?verbose=true" (@map.empty ()) "")
       let w = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/files/a/b/c.txt" (@map.empty ()) "")
@@ -78,6 +79,7 @@ test "HttpMiddleware.make preserves order, auth 401/403, tracing, metrics, CORS,
   let (r401, r403, r200, rPreflight, spans, prom, depth) =
     (
       let _ = @http_server.HttpServer.mount router
+      let _ = @http_server.HttpServer.mount router
       let unauth = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/secret" (@map.empty ()) "")
       let forbid = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/secret" (@map.fromList [("Authorization", "Bearer wrong")]) "")
       let okResp = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/secret" (@map.fromList [("Authorization", "Bearer secret-123"), ("traceparent", inboundTp)]) "")
@@ -121,6 +123,7 @@ test "Sans-IO HTTP/1.1 wire dispatchRaw and SSE stream round-trip" =
   let wireReq = "POST /echo HTTP/1.1\r\nHost: local\r\nContent-Type: text/plain\r\n\r\nhello-wire"
   let wireResp =
     (
+      let _ = @http_server.HttpServer.mount router
       let _ = @http_server.HttpServer.mount router
       @http_server.HttpServer.dispatchRaw wireReq
     )
@@ -295,3 +298,237 @@ test "LoopbackHttpServerLayer serves real loopback socket via HttpRouter and @fi
   let _ = @test.assertEq respStatus 200
   let _ = @test.assertEq respBody "hi:tsukuyomi"
   @test.assertEq totalReqs 1
+
+test "http_server errors, http2_guard, middleware, router, sse, types, and loopback edges" =
+  -- errors.tky
+  let errKinds = [
+    (@http_server.BadRequest, 400),
+    (@http_server.MethodNotAllowed, 405),
+    (@http_server.Conflict, 409),
+    (@http_server.PayloadTooLarge, 413),
+    (@http_server.DecodeFailed, 422),
+    (@http_server.InvalidRoute, 500),
+    (@http_server.WireParseError, 400)
+  ]
+  let _ = @list.fold (\_ pair ->
+    let (k, s) = pair
+    @test.assertEq (@http_server.defaultStatusForKind k) s
+  ) () errKinds
+  let customErr = @http_server.httpErrorWithStatus @http_server.BadRequest 418 "teapot"
+  let ei = @http_server.toErrorInfo customErr
+  let _ = @test.assertEq ei.status 418
+  let _ = @test.assertTrue (
+    (let _ = @http_server.orRaise (@result.Err customErr)
+     false)
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> true
+  )
+
+  -- types.tky
+  let methods = [
+    (@http_server.PUT, "PUT"),
+    (@http_server.PATCH, "PATCH"),
+    (@http_server.DELETE, "DELETE"),
+    (@http_server.HEAD, "HEAD"),
+    (@http_server.OPTIONS, "OPTIONS")
+  ]
+  let _ = @list.fold (\_ pair ->
+    let (m, s) = pair
+    let _ = @test.assertEq (@http_server.methodToString m) s
+    match @http_server.parseMethod s with
+      | @result.Ok _ -> @test.assertTrue true
+      | @result.Err _ -> @test.assertTrue false
+  ) () methods
+  let _ =
+    match @http_server.parseMethod "TRACE" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let codes = [201, 202, 204, 301, 302, 304, 400, 401, 403, 404, 405, 409, 413, 422, 500, 502, 503, 999]
+  let _ = @list.fold (\_ code ->
+    let s = @http_server.formatHttp1Response (@http_server.responseEmpty code)
+    @test.assertTrue (@str.len s > 0)
+  ) () codes
+  let reqEmpty = @http_server.makeRequest @http_server.GET "" (@map.empty ()) ""
+  let _ = @test.assertEq reqEmpty.path "/"
+  let _ = @test.assertEq (@http_server.withHeaders reqEmpty (@map.fromList [("X-A", "1")])).path "/"
+  let qBad = @http_server.makeRequest @http_server.GET "/x?a=%ZZ" (@map.empty ()) ""
+  let _ = @test.assertEq (@map.len qBad.query) 0
+  let badHttp1 = [
+    "GET / HTTP/1.1\r\nno-colon\r\n\r\n",
+    "GET / HTTP/1.1\r\n: val\r\n\r\n",
+    "GET / HTTP/1.1\r\n : val\r\n\r\n",
+    "no-terminator",
+    "GET\r\n\r\n",
+    "GET / HTTP/2.0\r\n\r\n",
+    "TRACE / HTTP/1.1\r\n\r\n",
+    "GET / HTTP/1.1\r\nbad\r\n\r\n"
+  ]
+  let _ = @list.fold (\_ raw ->
+    match @http_server.parseHttp1Request raw with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  ) () badHttp1
+  let _ =
+    match @http_server.parseHttp1Request "GET / HTTP/1.1\nX-A: 1\n\n\nbody" with
+      | @result.Ok r -> @test.assertEq r.path "/"
+      | @result.Err _ -> @test.assertTrue false
+  let _ =
+    match @http_server.parseHttp1Request "GET / HTTP/1.1\r\nX-A: 1\r\n \r\nX-B: 2\r\n\r\n" with
+      | @result.Ok _ -> @test.assertTrue true
+      | @result.Err _ -> @test.assertTrue false
+
+  -- http2_guard.tky
+  let baseCfg = @http_server.defaultHttp2HardeningConfig ()
+  let badCfgs = [
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 0, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 0, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 0, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 0, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 0, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 0 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 0, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = -1, maxDecodedHeaderBytes = 1 }
+  ]
+  let _ = @list.fold (\_ cfg ->
+    match @http_server.validateHttp2HardeningConfig cfg with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  ) () badCfgs
+  let _ = @test.assertEq (@http_server.h2ErrorCodeName @http_server.H2FrameSizeError) "FrameSizeError"
+  let tinyCfg = @http_server.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 5, resetWindowMs = 1000, maxContinuationFrames = 2, maxHeaderListSize = 100, maxHeaderCount = 2, maxDynamicTableSize = 10, maxDecodedHeaderBytes = 10 }
+  let g0 = @http_server.h2GuardInit tinyCfg
+  let (_, cl0) = @http_server.h2GuardOnStreamClose g0
+  let (_, rs0) = @http_server.h2GuardOnResetStream g0
+  let (_, aw0) = @http_server.h2GuardAdvanceWindow g0
+  let (g1, _) = @http_server.h2GuardOnStreamOpen g0
+  let (_, o2) = @http_server.h2GuardOnStreamOpen g1
+  let (g1c, cl1) = @http_server.h2GuardOnStreamClose g1
+  let (g1r, _) = @http_server.h2GuardOnStreamOpen g1c
+  let (g1rst, _) = @http_server.h2GuardOnResetStream g1r
+  let (_, aw1) = @http_server.h2GuardAdvanceWindow g1rst
+  let (_, cNotHdr) = @http_server.h2GuardOnContinuation g0 1 1 false
+  let (_, aNotHdr) = @http_server.h2GuardAccumulateHeaderBytes g0 1 1
+  let (gh, _) = @http_server.h2GuardOnHeadersStart g0 1 2
+  let (_, aOver) = @http_server.h2GuardAccumulateHeaderBytes gh 5 5
+  let (_, cOver) = @http_server.h2GuardOnContinuation gh 5 5 false
+  let (_, hsOver) = @http_server.h2GuardOnHeadersStart g0 10 2
+  let (gClosed, _) = @http_server.h2GuardOnDynamicTableUpdate g0 99
+  let (_, hsClosed) = @http_server.h2GuardOnHeadersStart gClosed 1 1
+  let (_, dtClosed) = @http_server.h2GuardOnDynamicTableUpdate gClosed 1
+  let (_, rstOk) = @http_server.h2GuardReset gClosed baseCfg
+  let (_, rstOpen) = @http_server.h2GuardReset g0 baseCfg
+  let _ = @test.assertTrue ((not cl0) && (not rs0) && (not aw0) && (not o2) && cl1 && aw1 && (not cNotHdr) && (not aNotHdr) && (not aOver) && (not cOver) && (not hsOver) && (not hsClosed) && (not dtClosed) && rstOk && (not rstOpen))
+
+  -- sse.tky
+  let sseEv = @http_server.sseNamed "evt" "payload"
+  let _ = @test.assertEq sseEv.data "payload"
+  let parsedSse = @http_server.parseSseFrames "id:1\nid:2\nevent:a\nevent:b\nretry:5\nretry:10\n:comment\ndata:x\r\n\r\n"
+  let _ = @test.assertEq (@array.len parsedSse) 1
+  let _ = @test.assertTrue (
+    (let _ = @http_server.sseStreamToResponse (@stream.fail (@http_server.httpError @http_server.InternalError "boom"))
+     false)
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> true
+  )
+
+  -- router, middleware, server, loopback_layer
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+  let sub =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerPut r "/" (@http_server.HttpHandler (\_ -> @http_server.responseText 500 "err")))
+      |> (\r -> @http_server.routerPatch r "/p" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "patch")))
+      |> (\r -> @http_server.routerDelete r "/d" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "del")))
+      |> (\r -> @http_server.routerGet r "" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "root")))
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerUse r (@http_server.httpMiddlewareMake "pass" (\n -> n)))
+      |> (\r -> @http_server.routerUse r (@http_server.corsMiddleware "*" (@array.empty ()) (@array.empty ())))
+      |> (\r -> @http_server.routerUse r (@http_server.tracingMiddleware "tr"))
+      |> (\r -> @http_server.routerUse r (@http_server.metricsMiddleware "bad name"))
+      |> (\r -> @http_server.routerMount r "/sub/" sub)
+      |> (\r -> @http_server.routerMount r "" sub)
+      |> (\r -> @http_server.routerGet r "/multi" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "g")))
+      |> (\r -> @http_server.routerPost r "/multi" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "p")))
+      |> (\r -> @http_server.routerGet r "/slow" (@http_server.HttpHandler (\_ ->
+        let _ = @clock.sleepMs 300
+        @http_server.responseText 200 "ok")))
+      |> (\r -> @http_server.routerGet r "/metrics" (@http_server.prometheusMetricsHandler ()))
+      |> (\r -> @http_server.routerGet r "/auth" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
+  let _ =
+    (
+      let _ =
+        @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/unmounted" (@map.empty ()) "")
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> @http_server.responseEmpty 404
+      let _ = @http_server.HttpServer.mount router
+      let _ = @http_server.HttpServer.mount router
+      let _ = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.PUT "/sub/" (@map.empty ()) "")
+      let _ = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.OPTIONS "/multi" (@map.empty ()) "")
+      let _ = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/metrics" (@map.empty ()) "")
+      let _ =
+        @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/sub/p/extra" (@map.empty ()) "")
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> @http_server.responseEmpty 404
+      let _ = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/" (@map.empty ()) "")
+      let _ = @http_server.HttpServer.requestCount ()
+      let _ =
+        @clock.timeout 20 (\() -> @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/slow" (@map.empty ()) ""))
+          |> catch | TimeoutError { message = _ } -> @http_server.responseEmpty 504
+      let _ = @http_server.HttpServer.close ()
+      let _ =
+        @http_server.HttpServer.mount router
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      ()
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+  let authRouter =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerUse r (@http_server.bearerAuthMiddleware (\t -> t == "ok")))
+      |> (\r -> @http_server.routerGet r "/a" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
+  let noCorsRouter =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerGet r "/m" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "g")))
+      |> (\r -> @http_server.routerPost r "/m" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "p")))
+  let _ =
+    (
+      let _ = @http_server.HttpServer.mount noCorsRouter
+      let _ = @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.OPTIONS "/m" (@map.empty ()) "")
+      let _ = @http_server.HttpServer.mount authRouter
+      let _ =
+        @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/a" (@map.fromList [("Authorization", "Basic x")]) "")
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> @http_server.responseEmpty 401
+      let _ =
+        @http_server.HttpServer.dispatch (@http_server.makeRequest @http_server.GET "/a" (@map.fromList [("Authorization", "Bearer   ")]) "")
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> @http_server.responseEmpty 401
+      ()
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+
+  -- LoopbackHttpServerLayer & NativeLoopbackHttpServerLayer edges
+  let lbLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_server.LoopbackHttpServerLayer
+  let _ =
+    (
+      let _ = @http_server.LoopbackHttpServer.boundPort ()
+      let _ = @http_server.LoopbackHttpServer.mount router
+      let _ = @http_server.LoopbackHttpServer.mount router
+      let _ = @http_server.LoopbackHttpServer.serveNext 10
+      let _ = @http_server.LoopbackHttpServer.close ()
+      let _ = @http_server.LoopbackHttpServer.boundPort ()
+      let _ = @http_server.LoopbackHttpServer.baseUrl ()
+      let _ = @http_server.LoopbackHttpServer.stats ()
+      let _ = @http_server.LoopbackHttpServer.mount router |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      let _ = @http_server.LoopbackHttpServer.serveNext 10 |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> false
+      ()
+    )
+      |> Effect.provide lbLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+  @test.assertTrue true

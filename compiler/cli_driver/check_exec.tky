@@ -479,11 +479,31 @@ fn runNativeTestBatchesLoop g dir buildDir effBackend incDir tc isDarwin rtLib b
     let (cgMs, linkMs) = runNativeTestBatch g dir buildDir effBackend incDir tc isDarwin rtLib stem mp om idx total
     runNativeTestBatchesLoop g dir buildDir effBackend incDir tc isDarwin rtLib batches (idx + 1) total (cgAcc + cgMs) (linkAcc + linkMs)
 
+fn cleanCovBatchFiles : String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs, Proc }
+fn cleanCovBatchFiles covDir entries i n =
+  if i >= n then ()
+  else
+    let name = @list.get entries i
+    let _ =
+      if @str.startsWith name "batch_" && @str.endsWith name ".json" then
+        let _ = @proc.run "/bin/rm" ["-f", covDir ++ "/" ++ name]
+        ()
+      else ()
+    cleanCovBatchFiles covDir entries (i + 1) n
+
+fn prepareCovDir : String -> Unit ! [IoError] with { Fs, Proc }
+fn prepareCovDir covDir =
+  let _ = @fs.mkdirAll covDir
+  let entries = @fs.listDir covDir
+  cleanCovBatchFiles covDir entries 0 (@list.len entries)
+
 fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner }
 fn runTestsCore g tOpts =
   let t0 = @clock.nowMs ()
   let dir = tOpts.dir
   let buildDir = resolveBuildDir g dir
+  let covDir = buildDir ++ "/coverage"
+  let _ = if tOpts.enableCoverage then prepareCovDir covDir else ()
   let graph0 = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverTest
   let syncRes = @prove.syncFslTestsInGraph graph0 dir true tOpts.noSync
   let syncChanged =
@@ -493,7 +513,25 @@ fn runTestsCore g tOpts =
         let _ = if not g.quiet then printFslTestSyncResults rs 0 (@list.len rs) else ()
         hasFslTestSyncChanges rs 0 (@list.len rs)
   let graph = if syncChanged then @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverTest else graph0
-  let testGraph = @prove.attachSynthesizedConstraintTests graph buildDir tOpts.pbtRuns
+  let testGraph = @prove.attachSynthesizedConstraintTestsForTarget graph buildDir tOpts.pbtRuns dir
+  let covBundleOpt =
+    if tOpts.enableCoverage then
+      Some (@coverage.instrumentWorkspaceAst testGraph dir "")
+    else
+      None
+  let covPlan =
+    match covBundleOpt with
+      | Some bundle ->
+        @mir.MirCoveragePlan {
+          enabled = true,
+          covDir = covDir,
+          numProbes = bundle.numProbes,
+          lineProbes = bundle.lineProbes,
+          branchTrueProbes = bundle.branchTrueProbes,
+          branchFalseProbes = bundle.branchFalseProbes,
+          matchArmProbes = bundle.matchArmProbes
+        }
+      | None -> @mir.emptyCoveragePlan ()
   let tDisc1 = @clock.nowMs ()
   let checked = @typ.checkWorkspaceWithMode testGraph @typ.ModeTest
   let tFe1 = @clock.nowMs ()
@@ -514,55 +552,66 @@ fn runTestsCore g tOpts =
         packagesCompiled = pkgCount
       }))
     else ()
-  if isWasmCompileTarget tOpts.target then
-    let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeTest
-    let tMir1 = @clock.nowMs ()
-    let _ = rejectForeignForWasm mirProg tOpts.target
-    let _ = rejectGoForeignForWasm checked mirProg tOpts.target
-    if @list.len checked.tests == 0 then
-      let _ = emitTestTimings (tMir1 - tFe1) 0 0
+  let _ =
+    if isWasmCompileTarget tOpts.target then
+      let (mirProg, optMeta) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeTest
+      let tMir1 = @clock.nowMs ()
+      let _ = rejectForeignForWasm mirProg tOpts.target
+      let _ = rejectGoForeignForWasm checked mirProg tOpts.target
+      if @list.len checked.tests == 0 then
+        let _ = emitTestTimings (tMir1 - tFe1) 0 0
+        if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
+      else
+        let tCg0 = @clock.nowMs ()
+        let wasmPath = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked buildDir
+        let tCg1 = @clock.nowMs ()
+        let _ = emitTestTimings (tMir1 - tFe1) (tCg1 - tCg0) 0
+        if tOpts.target == "wasm-core" then
+          let res =
+            @wasm_runner.runCoreModule (@wasm_runner.coreRunRequest wasmPath "" (@array.empty ()) 10000 false)
+              |> catch
+                | @wasm_runner.WasmRunnerError { kind, message } ->
+                  raise (IoError { message = @wasm_runner.formatRunnerError kind message })
+          let _ = if @str.len res.stdout > 0 then @io.print res.stdout else ()
+          if res.liveAllocations != 0 then
+            raise (IoError { message = "wasm-core tests leaked allocations: " ++ @int.toString res.liveAllocations })
+          else if res.exitCode != 0 then
+            raise (IoError { message = "wasm-core tests failed (exit " ++ @int.toString res.exitCode ++ ")" })
+          else ()
+        else
+          let wStem = moduleStem mirProg.moduleName
+          let mjsPath = buildDir ++ "/wasm/" ++ wStem ++ ".mjs"
+          let nodeBin = findNodeBinTest ()
+          let args = if nodeBin == "/usr/bin/env" then ["node", mjsPath] else [mjsPath]
+          let rc = @proc.run nodeBin args
+          if rc != 0 then
+            raise (IoError { message = "wasm tests failed (" ++ wasmPath ++ ", exit " ++ @int.toString rc ++ ")" })
+          else ()
+    else if @list.len checked.tests == 0 then
+      let _ = if tOpts.enableCoverage then @fs.writeFile (covDir ++ "/batch_0.json") "{\"schema_version\":1,\"records\":[]}\n" else ()
+      let _ = emitTestTimings 0 0 0
       if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
     else
-      let tCg0 = @clock.nowMs ()
-      let wasmPath = @wgen.emitWasmProjectWithWsAndMeta mirProg optMeta checked buildDir
-      let tCg1 = @clock.nowMs ()
-      let _ = emitTestTimings (tMir1 - tFe1) (tCg1 - tCg0) 0
-      if tOpts.target == "wasm-core" then
-        let res =
-          @wasm_runner.runCoreModule (@wasm_runner.coreRunRequest wasmPath "" (@array.empty ()) 10000 false)
-            |> catch
-              | @wasm_runner.WasmRunnerError { kind, message } ->
-                raise (IoError { message = @wasm_runner.formatRunnerError kind message })
-        let _ = if @str.len res.stdout > 0 then @io.print res.stdout else ()
-        if res.liveAllocations != 0 then
-          raise (IoError { message = "wasm-core tests leaked allocations: " ++ @int.toString res.liveAllocations })
-        else if res.exitCode != 0 then
-          raise (IoError { message = "wasm-core tests failed (exit " ++ @int.toString res.exitCode ++ ")" })
-        else ()
-      else
-        let wStem = moduleStem mirProg.moduleName
-        let mjsPath = buildDir ++ "/wasm/" ++ wStem ++ ".mjs"
-        let nodeBin = findNodeBinTest ()
-        let args = if nodeBin == "/usr/bin/env" then ["node", mjsPath] else [mjsPath]
-        let rc = @proc.run nodeBin args
-        if rc != 0 then
-          raise (IoError { message = "wasm tests failed (" ++ wasmPath ++ ", exit " ++ @int.toString rc ++ ")" })
-        else ()
-  else if @list.len checked.tests == 0 then
-    let _ = emitTestTimings 0 0 0
-    if not g.quiet then @io.println ("No tests found in " ++ dir) else ()
-  else
-    let batches = @mir.lowerWorkspaceTestBatches checked 350
-    let tMir1 = @clock.nowMs ()
-    let effBackend = resolveNativeBackend tOpts.backend false false
-    let incDir = findRtIncDir dir
-    let rtLib = findRtLibPath dir
-    let hostTriple = detectHostTriple ()
-    let tc = resolveNativeToolchain hostTriple hostTriple ""
-    let isDarwin = @cache.isDarwinTriple hostTriple
-    let (totalCgMs, totalLinkMs) =
-      runNativeTestBatchesLoop g dir buildDir effBackend incDir tc isDarwin rtLib batches 0 (@list.len batches) 0 0
-    emitTestTimings (tMir1 - tFe1) totalCgMs totalLinkMs
+      let batches = @mir.lowerWorkspaceTestBatchesWithCoverage checked 350 covPlan
+      let tMir1 = @clock.nowMs ()
+      let effBackend = resolveNativeBackend tOpts.backend false false
+      let incDir = findRtIncDir dir
+      let rtLib = findRtLibPath dir
+      let hostTriple = detectHostTriple ()
+      let tc = resolveNativeToolchain hostTriple hostTriple ""
+      let isDarwin = @cache.isDarwinTriple hostTriple
+      let (totalCgMs, totalLinkMs) =
+        runNativeTestBatchesLoop g dir buildDir effBackend incDir tc isDarwin rtLib batches 0 (@list.len batches) 0 0
+      emitTestTimings (tMir1 - tFe1) totalCgMs totalLinkMs
+  match covBundleOpt with
+    | None -> ()
+    | Some bundle ->
+      match @coverage.analyzeCoverageDir covDir bundle.files with
+        | Ok rep ->
+          let out = if g.outputJson then @coverage.renderJsonReport rep else @coverage.renderTextReport rep
+          @io.println out
+        | Err msg ->
+          @io.eprintln ("coverage warning: " ++ msg)
 
 fn discoverWorkspaceForTestGen : String -> @pkg.WorkspaceGraph ! [IoError] with { Fs, Env }
 fn discoverWorkspaceForTestGen dir =
@@ -625,16 +674,5 @@ pub fn execTest g tOpts =
     if rep.survived > 0 then
       raise (IoError { message = "mutation testing found " ++ @int.toString rep.survived ++ " surviving mutant(s)" })
     else ()
-  else if tOpts.enableCoverage then
-    let graph = @pkg.discoverWorkspace tOpts.dir
-    let instFiles = @coverage.instrumentWorkspace graph
-    let _ = runTestsCore g tOpts
-    let covDir = resolveBuildDir g tOpts.dir ++ "/coverage"
-    match @coverage.analyzeCoverageDir covDir instFiles with
-      | Ok rep ->
-        let out = if g.outputJson then @coverage.renderJsonReport rep else @coverage.renderTextReport rep
-        @io.println out
-      | Err msg ->
-        @io.eprintln ("coverage warning: " ++ msg)
   else
     runTestsCore g tOpts

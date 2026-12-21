@@ -161,3 +161,241 @@ test "fs_walk stat, appendBytes, ancestor .gitignore, sibling symlinks, and cycl
   let _ = @test.assertEq symStatKind Directory
   let _ = @test.assertEq appended "hi there"
   @test.assertTrue ancIgnored
+
+layer EdgeErrorWalkSeed : MockFsSeed = {
+  buildStore = \() ->
+    let store = newMockFsStore ()
+    let _ = mockAddDir store "root"
+    let _ = mockAddFile store "root/only.txt" "hello"
+    let _ = mockAddFile store "root/two.txt" "world"
+    let _ = mockAddDir store "root/empty"
+    let _ = mockAddDir store "root/sub"
+    let _ = mockAddDir store "root/sub/.git"
+    let _ = mockAddDir store "root/sub/.gitignore"
+    let _ = mockAddFile store "root/sub/a.txt" "a"
+    let _ = mockAddFile store "root/sub/.hidden" "h"
+    let _ = mockAddSymlink store "root/sym_file" "root/only.txt"
+    let _ = mockAddSymlink store "root/sym_dangling" "root/does_not_exist"
+    let _ = mockAddSymlink store "root/sym_dir" "root/sub"
+    let _ = mockAddSymlink store "root/loop_a" "root/loop_b"
+    let _ = mockAddSymlink store "root/loop_b" "root/loop_a"
+    let _ = mockAddSymlink store "root/sym_cycle" "root"
+    let _ = mockAddDir store "root/par"
+    let _ = mockAddDir store "root/par/d1"
+    let _ = mockAddFile store "root/par/d1/x.txt" "x"
+    let _ = mockAddFile store "root/par/d1/.hid" "h"
+    let _ = mockAddDir store "root/par/d1/.git"
+    let _ = mockAddFile store "root/par/d1/.gitignore" "*.skip\n"
+    let _ = mockAddFile store "root/par/d1/a.skip" "s"
+    let _ = mockAddSymlink store "root/par/sym_sub" "root/sub"
+    let _ = mockAddSymlink store "root/par/sym_f" "root/only.txt"
+    let _ = mockAddSymlink store "root/par/sym_miss" "root/nope"
+    let _ = mockAddSymlink store "root/par/sym_root" "root/par"
+    store
+}
+
+layer NoneKindErrorFsLayer : FsMetadata = {
+  lstat = \p ->
+    if p == "r" then
+      FileStat { exists = true, kind = Directory, sizeBytes = 0, diskBytes = 0, dev = 1, ino = 1, nlink = 2, mode = 16877, mtimeMs = 0 }
+    else if p == "r/d_none" || p == "r/sym_nd" || p == "r/sym_nf" || p == "r/sym_pd" || p == "r/sym_io" || p == "r/sym_inv" then
+      FileStat { exists = true, kind = Directory, sizeBytes = 0, diskBytes = 0, dev = 1, ino = 2, nlink = 2, mode = 16877, mtimeMs = 0 }
+    else
+      FileStat { exists = false, kind = OtherKind, sizeBytes = 0, diskBytes = 0, dev = 0, ino = 0, nlink = 0, mode = 0, mtimeMs = 0 },
+  stat = \p ->
+    if p == "r/sym_nd" || p == "r/sym_nf" || p == "r/sym_pd" || p == "r/sym_io" || p == "r/sym_inv" then
+      FileStat { exists = true, kind = Directory, sizeBytes = 0, diskBytes = 0, dev = 1, ino = 9, nlink = 2, mode = 16877, mtimeMs = 0 }
+    else if p == "r/sym_err" then
+      raise (FsWalkError { kind = IoFailure, path = p, message = "stat failed" })
+    else
+      FileStat { exists = true, kind = RegularFile, sizeBytes = 1, diskBytes = 1, dev = 1, ino = 3, nlink = 1, mode = 33188, mtimeMs = 0 },
+  readDirEntries = \p ->
+    if p == "r" then
+      @array.fromList [
+        RawDirEntry { name = "d_none", kindOpt = @option.None },
+        RawDirEntry { name = "sym_nd", kindOpt = @option.Some Symlink },
+        RawDirEntry { name = "sym_nf", kindOpt = @option.Some Symlink },
+        RawDirEntry { name = "sym_pd", kindOpt = @option.Some Symlink },
+        RawDirEntry { name = "sym_io", kindOpt = @option.Some Symlink },
+        RawDirEntry { name = "sym_err", kindOpt = @option.Some Symlink },
+        RawDirEntry { name = "sym_inv", kindOpt = @option.Some Symlink },
+        RawDirEntry { name = ".gitignore", kindOpt = @option.Some RegularFile }
+      ]
+    else if p == "r/sym_nd" then raise (FsWalkError { kind = NotADirectory, path = p, message = "nd" })
+    else if p == "r/sym_nf" then raise (FsWalkError { kind = NotFound, path = p, message = "nf" })
+    else if p == "r/sym_pd" then raise (FsWalkError { kind = PermissionDenied, path = p, message = "pd" })
+    else if p == "r/sym_io" then raise (FsWalkError { kind = IoFailure, path = p, message = "io" })
+    else if p == "r/sym_inv" then raise (FsWalkError { kind = InvalidPattern, path = p, message = "inv" })
+    else @array.empty (),
+  readBytes = \p ->
+    raise (FsWalkError { kind = IoFailure, path = p, message = "unreadable" }),
+  writeBytes = \_ _ -> (),
+  appendBytes = \_ _ -> (),
+  readStdinBytes = \() -> @mutableBuffer.new ()
+}
+
+fn errKindOf : FsWalkError -> FsWalkErrorKind
+fn errKindOf e =
+  (
+    let _ = raise e
+    IoFailure
+  )
+    |> catch | FsWalkError { kind, path = _, message = _ } -> kind
+
+fn dirEntryName : DirEntry -> String
+fn dirEntryName e = e.name
+
+test "fs_walk covers mock errors, ignore edge cases, parallel walk, walkFilesParallel, and LiveFsMetadataLayer errors" =
+  let fsLayer =
+    EdgeErrorWalkSeed
+      |> Layer.provideMerge MockFsStoreLayer
+      |> Layer.provideMerge MockFsMetadataLayer
+  let (e1, e2, e3, e4, e5, e6, e7, w1, w2, w3, w4, p1, p2, p3, p4, p5, p6, p7) =
+    (
+      let loopErr =
+        (
+          let _ = FsMetadata.stat "root/loop_a"
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == IoFailure
+      let rdMiss =
+        (
+          let _ = FsMetadata.readDirEntries "root/missing_dir"
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == NotFound
+      let rdNotDir =
+        (
+          let _ = FsMetadata.readDirEntries "root/only.txt"
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == NotADirectory
+      let rbMiss =
+        (
+          let _ = FsMetadata.readBytes "root/missing_file"
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == NotFound
+      let rbDir =
+        (
+          let _ = FsMetadata.readBytes "root/sub"
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == IoFailure
+      let appDir =
+        (
+          let _ = FsMetadata.appendBytes "root/sub" (@mutableBuffer.fromString "x")
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == IoFailure
+      let missRoot =
+        (
+          let _ = walkTree "root/nope" (defaultWalkOptions ())
+          false
+        ) |> catch | FsWalkError { kind, path = _, message = _ } -> kind == NotFound
+      let fileRoot = walkTree "root/only.txt" (defaultWalkOptions ()) |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let noGitOpts = WalkOptions { includeHidden = true, respectGitignore = false, followSymlinks = false, maxDepth = -1, threads = 1, sortOutput = false }
+      let (noGitSt, _) = loadAncestorIgnoreStackWith "root/sub/" (@array.fromList [".gitignore"]) noGitOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> (emptyIgnoreStack (), "")
+      let (atGitSt, _) = loadAncestorIgnoreStackWith "root/sub/" (@array.fromList [".gitignore"]) (defaultWalkOptions ()) |> catch | FsWalkError { kind = _, path = _, message = _ } -> (emptyIgnoreStack (), "")
+      let subEntries = walkTree "root/sub/" (defaultWalkOptions ()) |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let _ = walkTree "root" noGitOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      -- Parallel walk with followSymlinks=true, respectGitignore=true, includeHidden=false
+      let parFollowOpts = WalkOptions { includeHidden = false, respectGitignore = true, followSymlinks = true, maxDepth = -1, threads = 4, sortOutput = true }
+      let parEntries = walkTree "root/par" parFollowOpts |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let parNoGit = walkTree "root/par" (WalkOptions { includeHidden = true, respectGitignore = false, followSymlinks = false, maxDepth = -1, threads = 2, sortOutput = false }) |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      -- walkFilesParallel: empty, single, seq multi, parallel multi (threads < n and threads > n)
+      let fEmpty = walkFilesParallel "root/empty" (defaultWalkOptions ()) dirEntryName |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let fOne = walkFilesParallel "root/sub" (defaultWalkOptions ()) dirEntryName |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let fSeq = walkFilesParallel "root" (WalkOptions { includeHidden = false, respectGitignore = false, followSymlinks = false, maxDepth = 0, threads = 1, sortOutput = true }) dirEntryName |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let fPar2 = walkFilesParallel "root" (WalkOptions { includeHidden = false, respectGitignore = false, followSymlinks = false, maxDepth = -1, threads = 2, sortOutput = true }) dirEntryName |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      let fPar8 = walkFilesParallel "root/par" (WalkOptions { includeHidden = false, respectGitignore = false, followSymlinks = false, maxDepth = -1, threads = 8, sortOutput = true }) dirEntryName |> catch | FsWalkError { kind = _, path = _, message = _ } -> @array.empty ()
+      (
+        loopErr, rdMiss, rdNotDir, rbMiss, rbDir, appDir, missRoot,
+        @array.len fileRoot, @array.len noGitSt.frames, @array.len atGitSt.frames, @array.len subEntries,
+        @array.len parEntries, @array.len parNoGit, @array.len fEmpty, @array.len fOne, @array.len fSeq, @array.len fPar2, @array.len fPar8
+      )
+    )
+      |> Effect.provide fsLayer
+  let _ = @test.assertEq (if e1 then "e1" else "E1") "e1"
+  let _ = @test.assertEq (if e2 then "e2" else "E2") "e2"
+  let _ = @test.assertEq (if e3 then "e3" else "E3") "e3"
+  let _ = @test.assertEq (if e4 then "e4" else "E4") "e4"
+  let _ = @test.assertEq (if e5 then "e5" else "E5") "e5"
+  let _ = @test.assertEq (if e6 then "e6" else "E6") "e6"
+  let _ = @test.assertEq (if e7 then "e7" else "E7") "e7"
+  let _ = @test.assertEq w1 1
+  let _ = @test.assertEq w2 0
+  let _ = @test.assertEq w3 0
+  let _ = @test.assertEq w4 1
+  let _ = @test.assertEq p3 0
+  let _ = @test.assertEq p4 1
+  let _ = @test.assertEq (if p1 >= 2 then "p1" else "P1") "p1"
+  let _ = @test.assertEq (if p2 >= 2 then "p2" else "P2") "p2"
+  let _ = @test.assertEq (if p5 >= 2 then "p5" else "P5") "p5"
+  let _ = @test.assertEq (if p6 >= 2 then "p6" else "P6") "p6"
+  let _ = @test.assertEq (if p7 >= 1 then "p7" else "P7") "p7"
+  -- Helper edge cases: empty/dot paths, relPath == baseDir, entryKindFromCode/Byte via LiveFsMetadataLayer
+  let st = pushIgnoreFile (emptyIgnoreStack ()) "sub" "*.log\n" |> catch | FsWalkError { kind = _, path = _, message = _ } -> emptyIgnoreStack ()
+  let _ = @test.assertEq (isEntryIgnoredDirect st "" false) false
+  let _ = @test.assertEq (isEntryIgnoredDirect st "." false) false
+  let _ = @test.assertEq (isEntryIgnoredDirect st "sub" true) false
+  let _ = @test.assertEq (isPathIgnored st "" false) false
+  let _ = @test.assertEq (isPathIgnored st "." false) false
+  let _ = @test.assertEq (isPathIgnored st "sub" true) false
+  let _ = @test.assertEq (entryKindFromCode 3) Symlink
+  let _ = @test.assertEq (entryKindFromCode 99) OtherKind
+  let _ = @test.assertEq (entryKindFromByte 51) (@option.Some Symlink)
+  let _ = @test.assertEq (entryKindFromByte 52) (@option.Some OtherKind)
+  let _ = @test.assertEq (entryKindFromByte 90) @option.None
+  let _ = @test.assertEq (errKindOf (classifyIoError "p" "No such file or directory")) NotFound
+  let _ = @test.assertEq (errKindOf (classifyIoError "p" "Permission denied")) PermissionDenied
+  let _ = @test.assertEq (errKindOf (classifyIoError "p" "Not a directory")) NotADirectory
+  let _ = @test.assertEq (errKindOf (classifyIoError "p" "boom")) IoFailure
+  let _ = @test.assertEq (@array.len (parseRawDirEntries (@array.fromList ["x"]) 0 1 (@mutableArray.new ()))) 0
+  -- Custom layer with kindOpt=None, readBytes error inside .gitignore, and all handleFollowSymlinkErr arms
+  let customFollow = WalkOptions { includeHidden = false, respectGitignore = true, followSymlinks = true, maxDepth = -1, threads = 1, sortOutput = true }
+  let invPropagated =
+    (
+      let _ = walkTree "r" customFollow
+      false
+    )
+      |> Effect.provide NoneKindErrorFsLayer
+      |> catch | FsWalkError { kind, path = _, message = _ } -> kind == InvalidPattern
+  let _ = @test.assertEq invPropagated true
+  let parFollowNone =
+    (
+      let _ = walkTree "r" (WalkOptions { includeHidden = false, respectGitignore = true, followSymlinks = true, maxDepth = -1, threads = 4, sortOutput = true })
+      false
+    )
+      |> Effect.provide NoneKindErrorFsLayer
+      |> catch | FsWalkError { kind, path = _, message = _ } -> kind == InvalidPattern
+  let _ = @test.assertEq parFollowNone true
+  -- LiveFsMetadataLayer writeBytes/appendBytes/readStdinBytes error paths (without touching repo files)
+  let liveWriteFail =
+    (
+      let _ = FsMetadata.writeBytes "/tmp/nonexistent_tky_cov_b8_dir/a.bin" (@mutableBuffer.fromString "x")
+      false
+    )
+      |> Effect.provide LiveFsMetadataLayer
+      |> catch | FsWalkError { kind, path = _, message = _ } -> kind == IoFailure
+  let liveAppendFail =
+    (
+      let _ = FsMetadata.appendBytes "/tmp/nonexistent_tky_cov_b8_dir/a.bin" (@mutableBuffer.fromString "x")
+      false
+    )
+      |> Effect.provide LiveFsMetadataLayer
+      |> catch | FsWalkError { kind, path = _, message = _ } -> kind == IoFailure
+  let _ = @test.assertEq (if liveWriteFail then "lw" else "LW") "lw"
+  let _ = @test.assertEq (if liveAppendFail then "la" else "LA") "la"
+  -- Additional branch polish: statFromArray empty, mockAddDir dup, mockAddHardlink missing, absolute mock path, cmpStrLex equal/prefix
+  let _ = @test.assertEq (statFromArray (@array.empty ())).exists false
+  let _ = @test.assertEq (cmpStrLex "abc" "abc" 0 3 3) 0
+  let _ = @test.assertEq (cmpStrLex "abc" "ab" 0 3 2) 1
+  let _ = @test.assertEq (cmpStrLex "ab" "abc" 0 2 3) (-1)
+  let _ = @test.assertEq (joinPathSimple "/" "a") "/a"
+  let _ = @test.assertEq (joinPathSimple "." "a") "a"
+  let absStore = newMockFsStore ()
+  let _ = mockAddDir absStore "/abs"
+  let _ = mockAddDir absStore "/abs"
+  let _ = mockAddFile absStore "/abs/f.txt" "hi"
+  let _ = mockAddHardlink absStore "/abs/bad_hl" "/abs/nonexistent"
+  let _ = mockAddSymlink absStore "/abs/sym" "/abs/f.txt"
+  let _ = @test.assertEq (mockJoinChild "." "a") "a"
+  let _ = @test.assertEq (mockJoinChild "/" "a") "/a"
+  let _ = @test.assertEq (joinRemainingSegs "" ["a", "b"] 0 2) "a/b"
+  let _ = @test.assertEq (joinRemainingSegs "/" ["a"] 0 1) "/a"
+  @test.assertEq (joinRemainingSegs "/x" ["", "."] 0 2) "/x"

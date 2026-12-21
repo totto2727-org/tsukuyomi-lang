@@ -37,10 +37,84 @@ record LowerCtx {
   elideRequiresSyms : MutableMap String Int,
   hasMain : Bool,
   mainDirectImports : MutableMap String Int,
+  covPlan : MirCoveragePlan,
+  inRequiresGuard : Ref,
   nextClosureId : Ref,
   nextEnvId : Ref,
   nextCpsVar : Ref
 }
+
+fn covLineKeyMir : @syn.Span -> String
+fn covLineKeyMir sp = sp.file ++ ":" ++ @int.toString sp.line
+
+fn covBranchKeyMir : @syn.Span -> String
+fn covBranchKeyMir sp = sp.file ++ ":" ++ @int.toString sp.line ++ ":" ++ @int.toString sp.col
+
+fn covArmKeyMir : @syn.Span -> Int -> String
+fn covArmKeyMir sp idx =
+  sp.file ++ ":" ++ @int.toString sp.line ++ ":" ++ @int.toString sp.col ++ ":" ++ @int.toString idx
+
+fn emitCovProbeId : FnState -> Int -> Unit
+fn emitCovProbeId st pid =
+  let idL = allocLocal st
+  let _ = emit st (MConstInt idL pid)
+  let d = allocLocal st
+  emit st (MCallBuiltin d "cov.hit" [idL] "")
+
+fn emitLineCov : FnState -> @syn.Span -> Unit
+fn emitLineCov st sp =
+  if not st.ctx.covPlan.enabled || @ref.get st.ctx.inRequiresGuard > 0 || sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = covLineKeyMir sp
+    if @mutableMap.has st.ctx.covPlan.lineProbes key then
+      emitCovProbeId st (@mutableMap.getOr st.ctx.covPlan.lineProbes key (-1))
+    else ()
+
+fn emitBranchCov : FnState -> @syn.Span -> Bool -> Unit
+fn emitBranchCov st sp isTrue =
+  if not st.ctx.covPlan.enabled || @ref.get st.ctx.inRequiresGuard > 0 || sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = covBranchKeyMir sp
+    let tbl = if isTrue then st.ctx.covPlan.branchTrueProbes else st.ctx.covPlan.branchFalseProbes
+    if @mutableMap.has tbl key then
+      emitCovProbeId st (@mutableMap.getOr tbl key (-1))
+    else ()
+
+fn emitMatchArmCov : FnState -> @syn.Span -> Int -> Unit
+fn emitMatchArmCov st sp idx =
+  if not st.ctx.covPlan.enabled || @ref.get st.ctx.inRequiresGuard > 0 || sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = covArmKeyMir sp idx
+    if @mutableMap.has st.ctx.covPlan.matchArmProbes key then
+      emitCovProbeId st (@mutableMap.getOr st.ctx.covPlan.matchArmProbes key (-1))
+    else ()
+
+fn emitEntryCovInit : MutableArray MirStmt -> Ref -> MirCoveragePlan -> Unit
+fn emitEntryCovInit estmts nextL covPlan =
+  if not covPlan.enabled then ()
+  else
+    let nL = @ref.get nextL
+    let _ = @ref.set nextL (nL + 1)
+    let dL = @ref.get nextL
+    let _ = @ref.set nextL (dL + 1)
+    let _ = @mutableArray.push estmts (MConstInt nL covPlan.numProbes)
+    let _ = @mutableArray.push estmts (MCallBuiltin dL "cov.init" [nL] "")
+    let _ = @mutableArray.push estmts (MRelease dL)
+    ()
+
+fn emitEntryCovDump : MutableArray MirStmt -> Ref -> MirCoveragePlan -> Int -> Unit
+fn emitEntryCovDump estmts nextL covPlan batchIdx =
+  if not covPlan.enabled then ()
+  else
+    let pL = @ref.get nextL
+    let _ = @ref.set nextL (pL + 1)
+    let dL = @ref.get nextL
+    let _ = @ref.set nextL (dL + 1)
+    let _ = @mutableArray.push estmts (MConstStr pL (covPlan.covDir ++ "/batch_" ++ @int.toString batchIdx ++ ".json"))
+    let _ = @mutableArray.push estmts (MCallBuiltin dL "cov.dump" [pL] "")
+    let _ = @mutableArray.push estmts (MRelease pL)
+    let _ = @mutableArray.push estmts (MRelease dL)
+    ()
 
 record FnState {
   ctx : LowerCtx,
@@ -1430,7 +1504,9 @@ fn lowerLayerOp st ops i n target envVar =
     raise (IoError { message = "missing layer op: " ++ target })
   else
     let op = @list.get ops i
-    if op.name == target then lowerExpr st op.body envVar
+    if op.name == target then
+      let _ = emitLineCov st op.span
+      lowerExpr st op.body envVar
     else lowerLayerOp st ops (i + 1) n target envVar
 
 fn lowerLayerOps : FnState -> List String -> Int -> Int -> List @syn.LayerOpDef -> String -> MutableArray Int -> List Int ! [IoError]
@@ -1444,6 +1520,7 @@ fn lowerLayerOps st opNames i n ops envVar acc =
 
 fn lowerExpr : FnState -> @syn.Expr -> String -> Int ! [IoError]
 fn lowerExpr st expr envVar =
+  let _ = emitLineCov st (reqExprSpan expr)
   match expr with
     | @syn.EInt v _ ->
       let d = allocLocal st
@@ -1519,15 +1596,17 @@ fn lowerExpr st expr envVar =
       let d = allocLocal st
       let _ = emit st (MUnary d op v)
       d
-    | @syn.EBinary op lhs rhs _ ->
+    | @syn.EBinary op lhs rhs sp ->
       match op with
         | @syn.OpAnd ->
           let l = lowerExpr st lhs envVar
           let savedVars = clonePlaceMap st.vars
           let savedTys = cloneTypeMap st.varTys
           let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+          let _ = emitBranchCov thenSub sp true
           let tv = lowerExpr thenSub rhs envVar
           let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+          let _ = emitBranchCov elseSub sp false
           let ev = allocLocal elseSub
           let _ = emit elseSub (MConstBool ev false)
           let d = allocLocal st
@@ -1538,9 +1617,11 @@ fn lowerExpr st expr envVar =
           let savedVars = clonePlaceMap st.vars
           let savedTys = cloneTypeMap st.varTys
           let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+          let _ = emitBranchCov thenSub sp true
           let tv = allocLocal thenSub
           let _ = emit thenSub (MConstBool tv true)
           let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+          let _ = emitBranchCov elseSub sp false
           let ev = lowerExpr elseSub rhs envVar
           let d = allocLocal st
           let _ = emit st (MIf l (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
@@ -1551,13 +1632,15 @@ fn lowerExpr st expr envVar =
           let d = allocLocal st
           let _ = emit st (MBinary d op l r)
           d
-    | @syn.EIf cond thenE elseE _ ->
+    | @syn.EIf cond thenE elseE sp ->
       let c = lowerExpr st cond envVar
       let savedVars = clonePlaceMap st.vars
       let savedTys = cloneTypeMap st.varTys
       let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+      let _ = emitBranchCov thenSub sp true
       let tv = lowerExpr thenSub thenE envVar
       let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+      let _ = emitBranchCov elseSub sp false
       let ev = lowerExpr elseSub elseE envVar
       let d = allocLocal st
       let _ = emit st (MIf c (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
@@ -1574,8 +1657,8 @@ fn lowerExpr st expr envVar =
       let d = allocLocal st
       let _ = emit st (MConstUnit d)
       d
-    | @syn.ECatch inner arms _ -> lowerCatch st inner arms envVar
-    | @syn.EMatch scrut arms _ -> lowerMatch st scrut arms envVar
+    | @syn.ECatch inner arms sp -> lowerCatch st inner arms sp envVar
+    | @syn.EMatch scrut arms sp -> lowerMatch st scrut arms sp envVar
     | @syn.EProvide layExpr bodyExpr _ ->
       let layLocal = lowerExpr st layExpr envVar
       let bodyThunk = lowerLambda st ["_"] bodyExpr
@@ -2201,16 +2284,18 @@ fn lowerExprOneShot st handledCaps expr kLocal envVar =
           let savedVars = clonePlaceMap st.vars
           let savedTys = cloneTypeMap st.varTys
           let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+          let _ = emitBranchCov thenSub sp true
           let tv = lowerExprOneShot thenSub handledCaps thenE kLocal envVar
           let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
+          let _ = emitBranchCov elseSub sp false
           let ev = lowerExprOneShot elseSub handledCaps elseE kLocal envVar
           let d = allocLocal st
           let _ = emit st (MIf c (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
           d
-      | @syn.EMatch scrut arms _ ->
+      | @syn.EMatch scrut arms sp ->
         let scrutTy = inferExprType st scrut
         let sl = lowerExpr st scrut envVar
-        let mirArms = lowerMatchArmsOneShot st handledCaps scrutTy arms 0 (@list.len arms) kLocal envVar (@mutableArray.new ())
+        let mirArms = lowerMatchArmsOneShot st handledCaps scrutTy sp arms 0 (@list.len arms) kLocal envVar (@mutableArray.new ())
         let d = allocLocal st
         let _ = emit st (MMatch sl mirArms d)
         d
@@ -2280,8 +2365,8 @@ fn lowerExprOneShot st handledCaps expr kLocal envVar =
         let _ = emit st (MCallClosure d kLocal [v] envVar)
         d
 
-fn lowerMatchArmsOneShot : FnState -> MutableMap String Int -> MirType -> List @syn.MatchArm -> Int -> Int -> Int -> String -> MutableArray MirMatchArm -> List MirMatchArm ! [IoError]
-fn lowerMatchArmsOneShot st handledCaps scrutTy arms i n kLocal envVar acc =
+fn lowerMatchArmsOneShot : FnState -> MutableMap String Int -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> Int -> String -> MutableArray MirMatchArm -> List MirMatchArm ! [IoError]
+fn lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms i n kLocal envVar acc =
   if i >= n then
     @mutableArray.toList acc
   else
@@ -2291,6 +2376,7 @@ fn lowerMatchArmsOneShot st handledCaps scrutTy arms i n kLocal envVar acc =
     let binds = @mutableArray.new ()
     let cond = bindMatchArmPat st scrutTy arm.pat subVars subTys binds
     let armSub = subState st (@mutableArray.new ()) subVars subTys
+    let _ = emitMatchArmCov armSub matchSp i
     let rval = lowerExprOneShot armSub handledCaps arm.body kLocal envVar
     let _ = @mutableArray.push acc (MirMatchArm {
       cond = cond,
@@ -2298,7 +2384,7 @@ fn lowerMatchArmsOneShot st handledCaps scrutTy arms i n kLocal envVar acc =
       body = @mutableArray.toList armSub.stmts,
       resultVal = rval
     })
-    lowerMatchArmsOneShot st handledCaps scrutTy arms (i + 1) n kLocal envVar acc
+    lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms (i + 1) n kLocal envVar acc
 
 fn findHandleArmForOp : List @syn.HandleOpArm -> Int -> Int -> String -> String -> (Bool, @syn.HandleOpArm)
 fn findHandleArmForOp arms i n capName opName =
@@ -2436,12 +2522,12 @@ fn lowerHandle st body opArms hasRet retVar retBody envVar =
 
 -- ---- Catch & Match Lowering ----
 
-fn lowerCatch : FnState -> @syn.Expr -> List @syn.MatchArm -> String -> Int ! [IoError]
-fn lowerCatch st inner arms envVar =
+fn lowerCatch : FnState -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> String -> Int ! [IoError]
+fn lowerCatch st inner arms catchSp envVar =
   let trySub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
   let tryVal = lowerExpr trySub inner envVar
   let errLocal = allocLocal st
-  let mirArms = lowerCatchArms st arms 0 (@list.len arms) envVar (@mutableArray.new ())
+  let mirArms = lowerCatchArms st catchSp arms 0 (@list.len arms) envVar (@mutableArray.new ())
   let d = allocLocal st
   let _ = emit st (MCatch (@mutableArray.toList trySub.stmts) tryVal errLocal mirArms d)
   d
@@ -2463,8 +2549,8 @@ fn resolveCatchErrorInfo st q =
   else
     (0, dummyErr (), true)
 
-fn lowerCatchArms : FnState -> List @syn.MatchArm -> Int -> Int -> String -> MutableArray MirCatchArm -> List MirCatchArm ! [IoError]
-fn lowerCatchArms st arms i n envVar acc =
+fn lowerCatchArms : FnState -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> MutableArray MirCatchArm -> List MirCatchArm ! [IoError]
+fn lowerCatchArms st catchSp arms i n envVar acc =
   if i >= n then
     @mutableArray.toList acc
   else
@@ -2492,6 +2578,7 @@ fn lowerCatchArms st arms i n envVar acc =
           (true, tag, false, 0)
         | _ -> (false, 0, false, 0)
     let armSub = subState st (@mutableArray.new ()) subVars subTys
+    let _ = emitMatchArmCov armSub catchSp i
     let rval = lowerExpr armSub arm.body envVar
     let _ = @mutableArray.push acc (MirCatchArm {
       hasTag = hasTag,
@@ -2502,7 +2589,7 @@ fn lowerCatchArms st arms i n envVar acc =
       body = @mutableArray.toList armSub.stmts,
       resultVal = rval
     })
-    lowerCatchArms st arms (i + 1) n envVar acc
+    lowerCatchArms st catchSp arms (i + 1) n envVar acc
 
 fn bindCatchBuiltinFields : FnState -> List @syn.FieldPat -> Int -> Int -> MutableMap String MirPlace -> MutableArray MirFieldBind -> Unit
 fn bindCatchBuiltinFields st fps i n subVars out =
@@ -2846,8 +2933,8 @@ fn bindCtorForCascade st valLocal args i n tparams argMts ftys subVars subTys =
     let _ = bindPatForCascade st fl fty (@list.get args i) subVars subTys
     bindCtorForCascade st valLocal args (i + 1) n tparams argMts ftys subVars subTys
 
-fn lowerMatchCascade : FnState -> Int -> MirType -> List @syn.MatchArm -> Int -> Int -> String -> Int ! [IoError]
-fn lowerMatchCascade st sl scrutTy arms i n envVar =
+fn lowerMatchCascade : FnState -> Int -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> Int ! [IoError]
+fn lowerMatchCascade st sl scrutTy matchSp arms i n envVar =
   if i >= n then
     let u = allocLocal st
     let _ = emit st (MConstUnit u)
@@ -2859,6 +2946,7 @@ fn lowerMatchCascade st sl scrutTy arms i n envVar =
       let subTys = cloneTypeMap st.varTys
       let _ = bindPatForCascade st sl scrutTy arm.pat subVars subTys
       let armSub = subState st st.stmts subVars subTys
+      let _ = emitMatchArmCov armSub matchSp i
       lowerExpr armSub arm.body envVar
     else
       let condL = buildPatCond st [PatOblig { valLocal = sl, valTy = scrutTy, pat = arm.pat }]
@@ -2866,21 +2954,22 @@ fn lowerMatchCascade st sl scrutTy arms i n envVar =
       let armTys = cloneTypeMap st.varTys
       let armSub = subState st (@mutableArray.new ()) armVars armTys
       let _ = bindPatForCascade armSub sl scrutTy arm.pat armVars armTys
+      let _ = emitMatchArmCov armSub matchSp i
       let tv = lowerExpr armSub arm.body envVar
       let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
-      let ev = lowerMatchCascade elseSub sl scrutTy arms (i + 1) n envVar
+      let ev = lowerMatchCascade elseSub sl scrutTy matchSp arms (i + 1) n envVar
       let dst = allocLocal st
       let _ = emit st (MIf condL (@mutableArray.toList armSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
       dst
 
-fn lowerMatch : FnState -> @syn.Expr -> List @syn.MatchArm -> String -> Int ! [IoError]
-fn lowerMatch st scrut arms envVar =
+fn lowerMatch : FnState -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> String -> Int ! [IoError]
+fn lowerMatch st scrut arms matchSp envVar =
   let scrutTy = inferExprType st scrut
   let sl = lowerExpr st scrut envVar
   if matchNeedsCascade arms 0 (@list.len arms) then
-    lowerMatchCascade st sl scrutTy arms 0 (@list.len arms) envVar
+    lowerMatchCascade st sl scrutTy matchSp arms 0 (@list.len arms) envVar
   else
-    let mirArms = lowerMatchArms st scrutTy arms 0 (@list.len arms) envVar (@mutableArray.new ())
+    let mirArms = lowerMatchArms st scrutTy matchSp arms 0 (@list.len arms) envVar (@mutableArray.new ())
     let d = allocLocal st
     let _ = emit st (MMatch sl mirArms d)
     d
@@ -2995,8 +3084,8 @@ fn bindMatchArmPat st scrutTy pat subVars subTys binds =
       let _ = bindSubAnonRecFieldsPath st sorted fs 0 (@list.len sorted) [] subVars subTys binds
       CondAlways
 
-fn lowerMatchArms : FnState -> MirType -> List @syn.MatchArm -> Int -> Int -> String -> MutableArray MirMatchArm -> List MirMatchArm ! [IoError]
-fn lowerMatchArms st scrutTy arms i n envVar acc =
+fn lowerMatchArms : FnState -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> MutableArray MirMatchArm -> List MirMatchArm ! [IoError]
+fn lowerMatchArms st scrutTy matchSp arms i n envVar acc =
   if i >= n then
     @mutableArray.toList acc
   else
@@ -3006,6 +3095,7 @@ fn lowerMatchArms st scrutTy arms i n envVar acc =
     let binds = @mutableArray.new ()
     let cond = bindMatchArmPat st scrutTy arm.pat subVars subTys binds
     let armSub = subState st (@mutableArray.new ()) subVars subTys
+    let _ = emitMatchArmCov armSub matchSp i
     let rval = lowerExpr armSub arm.body envVar
     let _ = @mutableArray.push acc (MirMatchArm {
       cond = cond,
@@ -3013,7 +3103,7 @@ fn lowerMatchArms st scrutTy arms i n envVar acc =
       body = @mutableArray.toList armSub.stmts,
       resultVal = rval
     })
-    lowerMatchArms st scrutTy arms (i + 1) n envVar acc
+    lowerMatchArms st scrutTy matchSp arms (i + 1) n envVar acc
 
 fn bindSubRecFields : FnState -> List @syn.FieldPat -> Int -> Int -> @typ.RecordInfo -> MutableMap String MirPlace -> MutableMap String MirType -> MutableArray MirPatBind -> Unit
 fn bindSubRecFields st fps i n rec subVars subTys binds =
@@ -3184,6 +3274,7 @@ fn lowerPkgRefinements ctx pkg names i n out =
       varTys = @mutableMap.new ()
     }
     let _ = emit st MSafepoint
+    let _ = emitLineCov st refi.span
     let predL = lowerExpr st refi.predicate ""
     let okSub = subState st (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
     let okVal = allocLocal okSub
@@ -3391,7 +3482,9 @@ fn emitRequiresGuards st finfo reqs i n =
     let req = @list.get reqs i
     let sp0 = reqExprSpan req
     let sp = if sp0.line > 0 then sp0 else finfo.span
+    let _ = @ref.set st.ctx.inRequiresGuard 1
     let condL = lowerExpr st req ""
+    let _ = @ref.set st.ctx.inRequiresGuard 0
     let okSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
     let okL = allocLocal okSub
     let _ = emit okSub (MConstUnit okL)
@@ -3409,72 +3502,73 @@ fn emitRequiresGuards st finfo reqs i n =
 
 fn lowerOnePkgFn : LowerCtx -> @typ.CheckedPkg -> String -> MutableArray MirFn -> Unit ! [IoError]
 fn lowerOnePkgFn ctx pkg fname out =
-    let finfo = @mutableMap.getOr pkg.fns fname (dummyFn ())
-    let vars = @mutableMap.new ()
-    let varTys = @mutableMap.new ()
-    let _ = bindFnParams finfo.params finfo.paramTys 0 (@list.len finfo.params) vars varTys
-    let sym = fnSymbol pkg.pkgId fname
-    let exportablePkg =
-      if ctx.hasMain then
-        pkg.isMain || (not pkg.isStd && @mutableMap.has ctx.mainDirectImports pkg.path && @list.len pkg.foreignFnNames == 0)
-      else
-        not pkg.isStd
-    let _ =
-      if exportablePkg && not (isVisPrivate finfo.vis) && fname != "main" then
-        @mutableArray.push ctx.exports (MirExport {
-          pkgPath = pkg.path,
-          fnName = fname,
-          cSymbol = sym,
-          paramCount = @list.len finfo.params
-        })
-      else
-        ()
-    let hasReqGuard = @list.len finfo.reqExprs > 0 && not (@mutableMap.has ctx.elideRequiresSyms sym)
-    let entryProps =
-      if hasReqGuard then []
-      else @prove.collectFnEntryPropsInPkg ctx.ws pkg.pkgId finfo
-    let pRefiTags = paramRefiTagsLoop finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
-    let rRefiTag = refiTagOfTy finfo.retTy
-    let _ =
-      if @list.len entryProps > 0 || anyNonEmptyStr pRefiTags 0 (@list.len pRefiTags) || @str.len rRefiTag > 0 then
-        @mutableMap.set ctx.fnProofs sym (MirFnProofMeta {
-          entryProps = entryProps,
-          paramRefiTags = pRefiTags,
-          retRefiTag = rRefiTag
-        })
-      else ()
-    let _ =
-      if isPureEffects finfo.effects then
-        @mutableMap.set ctx.paramRetMeta sym (MirFnParamRetMeta {
-          paramTys = tyListToMirValTy finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ()),
-          retTy = tyToMirValTy finfo.retTy
-        })
-      else ()
-    let st = FnState {
-      ctx = ctx,
-      pkgId = pkg.pkgId,
-      imports = pkg.imports,
-      isClosure = false,
-      activeCapOpOrder = [],
-      nextLocal = @ref.new 0,
-      stmts = @mutableArray.new (),
-      vars = vars,
-      varTys = varTys
-    }
-    let _ = emit st MSafepoint
-    let _ =
-      if hasReqGuard then
-        emitRequiresGuards st finfo finfo.reqExprs 0 (@list.len finfo.reqExprs)
-      else ()
-    let pCount = @list.len finfo.params
-    let ret = lowerExpr st finfo.body ""
-    @mutableArray.push out (MirFn {
-      symbol = sym,
-      paramCount = pCount,
-      localsCount = @ref.get st.nextLocal,
-      body = @mutableArray.toList st.stmts,
-      retLocal = ret
-    })
+  let finfo = @mutableMap.getOr pkg.fns fname (dummyFn ())
+  let vars = @mutableMap.new ()
+  let varTys = @mutableMap.new ()
+  let _ = bindFnParams finfo.params finfo.paramTys 0 (@list.len finfo.params) vars varTys
+  let sym = fnSymbol pkg.pkgId fname
+  let exportablePkg =
+    if ctx.hasMain then
+      pkg.isMain || (not pkg.isStd && @mutableMap.has ctx.mainDirectImports pkg.path && @list.len pkg.foreignFnNames == 0)
+    else
+      not pkg.isStd
+  let _ =
+    if exportablePkg && not (isVisPrivate finfo.vis) && fname != "main" then
+      @mutableArray.push ctx.exports (MirExport {
+        pkgPath = pkg.path,
+        fnName = fname,
+        cSymbol = sym,
+        paramCount = @list.len finfo.params
+      })
+    else
+      ()
+  let hasReqGuard = @list.len finfo.reqExprs > 0 && not (@mutableMap.has ctx.elideRequiresSyms sym)
+  let entryProps =
+    if hasReqGuard then []
+    else @prove.collectFnEntryPropsInPkg ctx.ws pkg.pkgId finfo
+  let pRefiTags = paramRefiTagsLoop finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+  let rRefiTag = refiTagOfTy finfo.retTy
+  let _ =
+    if @list.len entryProps > 0 || anyNonEmptyStr pRefiTags 0 (@list.len pRefiTags) || @str.len rRefiTag > 0 then
+      @mutableMap.set ctx.fnProofs sym (MirFnProofMeta {
+        entryProps = entryProps,
+        paramRefiTags = pRefiTags,
+        retRefiTag = rRefiTag
+      })
+    else ()
+  let _ =
+    if isPureEffects finfo.effects then
+      @mutableMap.set ctx.paramRetMeta sym (MirFnParamRetMeta {
+        paramTys = tyListToMirValTy finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ()),
+        retTy = tyToMirValTy finfo.retTy
+      })
+    else ()
+  let st = FnState {
+    ctx = ctx,
+    pkgId = pkg.pkgId,
+    imports = pkg.imports,
+    isClosure = false,
+    activeCapOpOrder = [],
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = vars,
+    varTys = varTys
+  }
+  let _ = emit st MSafepoint
+  let _ = emitLineCov st finfo.span
+  let _ =
+    if hasReqGuard then
+      emitRequiresGuards st finfo finfo.reqExprs 0 (@list.len finfo.reqExprs)
+    else ()
+  let pCount = @list.len finfo.params
+  let ret = lowerExpr st finfo.body ""
+  @mutableArray.push out (MirFn {
+    symbol = sym,
+    paramCount = pCount,
+    localsCount = @ref.get st.nextLocal,
+    body = @mutableArray.toList st.stmts,
+    retLocal = ret
+  })
 
 fn appendResolvedPaths : String -> List String -> Int -> Int -> MutableArray String -> Unit
 fn appendResolvedPaths dir rels i n out =
@@ -3672,6 +3766,8 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
     elideRequiresSyms = @mutableMap.new (),
     hasMain = wsHasMain,
     mainDirectImports = mainDirectImports,
+    covPlan = emptyCoveragePlan (),
+    inRequiresGuard = @ref.new 0,
     nextClosureId = @ref.new 0,
     nextEnvId = @ref.new 0,
     nextCpsVar = @ref.new 0
@@ -3887,8 +3983,8 @@ fn lowerTestBatchesLoop :
   List MirFn -> List MirClosureFn -> List MirForeignDecl ->
   List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl ->
   List MirExport -> List MirRefiDecoderInfo -> List String -> List String ->
-  Int -> Int -> Int -> MutableArray (MirProgram, MirOptMeta) -> Unit ! [IoError]
-fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs start batchSize total out =
+  Int -> Int -> Int -> Int -> MutableArray (MirProgram, MirOptMeta) -> Unit ! [IoError]
+fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs start batchSize total batchIdx out =
   if start >= total then ()
   else
     let end = if start + batchSize < total then start + batchSize else total
@@ -3912,6 +4008,8 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       elideRequiresSyms = baseCtx.elideRequiresSyms,
       hasMain = baseCtx.hasMain,
       mainDirectImports = baseCtx.mainDirectImports,
+      covPlan = baseCtx.covPlan,
+      inRequiresGuard = @ref.new 0,
       nextClosureId = @ref.new (@ref.get baseCtx.nextClosureId),
       nextEnvId = @ref.new (@ref.get baseCtx.nextEnvId),
       nextCpsVar = @ref.new (@ref.get baseCtx.nextCpsVar)
@@ -3920,7 +4018,9 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
     let entrySym = "tky_entry_tests"
     let estmts = @mutableArray.new ()
     let nextL = @ref.new 0
+    let _ = emitEntryCovInit estmts nextL baseCtx.covPlan
     let _ = lowerTests batchCtx batchTests 0 (@list.len batchTests) batchFnsVec estmts nextL
+    let _ = emitEntryCovDump estmts nextL baseCtx.covPlan batchIdx
     let unitL = @ref.get nextL
     let _ = @ref.set nextL (unitL + 1)
     let _ = @mutableArray.push estmts (MConstUnit unitL)
@@ -3945,13 +4045,13 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       entryFn = entrySym
     }
     let _ = @mutableArray.push out (finalizeMirProgram ws batchCtx rawProg false)
-    lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs end batchSize total out
+    lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs end batchSize total (batchIdx + 1) out
 
-pub fn lowerWorkspaceTestBatches : @typ.CheckedWorkspace -> Int -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs }
-pub fn lowerWorkspaceTestBatches ws batchSize =
+pub fn lowerWorkspaceTestBatchesWithCoverage : @typ.CheckedWorkspace -> Int -> MirCoveragePlan -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceTestBatchesWithCoverage ws batchSize covPlan =
   let total = @list.len ws.tests
   if batchSize <= 0 || total <= batchSize then
-    [lowerWorkspaceWithModeAndMeta ws ModeTest]
+    [lowerWorkspaceWithModeAndMetaElidingCov ws ModeTest (@mutableMap.new ()) covPlan]
   else
     let mainImports = @mutableMap.new ()
     let _ = collectMainDirectImports ws.packages 0 (@list.len ws.packages) mainImports
@@ -3975,6 +4075,8 @@ pub fn lowerWorkspaceTestBatches ws batchSize =
       elideRequiresSyms = @mutableMap.new (),
       hasMain = hasMain,
       mainDirectImports = mainImports,
+      covPlan = covPlan,
+      inRequiresGuard = @ref.new 0,
       nextClosureId = @ref.new 0,
       nextEnvId = @ref.new 0,
       nextCpsVar = @ref.new 0
@@ -3984,11 +4086,15 @@ pub fn lowerWorkspaceTestBatches ws batchSize =
     let baseNLibsVec = @mutableArray.new ()
     let _ = lowerPackages baseCtx ws.packages 0 (@list.len ws.packages) baseFnsVec baseCSrcsVec baseNLibsVec ""
     let out = @mutableArray.new ()
-    let _ = lowerTestBatchesLoop ws baseCtx (@mutableArray.toList baseFnsVec) (@mutableArray.toList baseCtx.closures) (@mutableArray.toList baseCtx.foreignDecls) (@mutableArray.toList baseCtx.tsForeignDecls) (@mutableArray.toList baseCtx.swiftForeignDecls) (@mutableArray.toList baseCtx.kotlinForeignDecls) (@mutableArray.toList baseCtx.exports) (@mutableArray.toList baseCtx.refiDecoders) (@mutableArray.toList baseCSrcsVec) (@mutableArray.toList baseNLibsVec) 0 batchSize total out
+    let _ = lowerTestBatchesLoop ws baseCtx (@mutableArray.toList baseFnsVec) (@mutableArray.toList baseCtx.closures) (@mutableArray.toList baseCtx.foreignDecls) (@mutableArray.toList baseCtx.tsForeignDecls) (@mutableArray.toList baseCtx.swiftForeignDecls) (@mutableArray.toList baseCtx.kotlinForeignDecls) (@mutableArray.toList baseCtx.exports) (@mutableArray.toList baseCtx.refiDecoders) (@mutableArray.toList baseCSrcsVec) (@mutableArray.toList baseNLibsVec) 0 batchSize total 0 out
     @mutableArray.toList out
 
-pub fn lowerWorkspaceWithModeAndMetaEliding : @typ.CheckedWorkspace -> LowerMode -> MutableMap String Int -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
-pub fn lowerWorkspaceWithModeAndMetaEliding ws mode elideRequiresSyms =
+pub fn lowerWorkspaceTestBatches : @typ.CheckedWorkspace -> Int -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceTestBatches ws batchSize =
+  lowerWorkspaceTestBatchesWithCoverage ws batchSize (emptyCoveragePlan ())
+
+fn lowerWorkspaceWithModeAndMetaElidingCov : @typ.CheckedWorkspace -> LowerMode -> MutableMap String Int -> MirCoveragePlan -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+fn lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms covPlan =
   let mainImports = @mutableMap.new ()
   let _ = collectMainDirectImports ws.packages 0 (@list.len ws.packages) mainImports
   let hasMain = wsHasMainPkg ws.packages 0 (@list.len ws.packages)
@@ -4011,6 +4117,8 @@ pub fn lowerWorkspaceWithModeAndMetaEliding ws mode elideRequiresSyms =
     elideRequiresSyms = elideRequiresSyms,
     hasMain = hasMain,
     mainDirectImports = mainImports,
+    covPlan = covPlan,
+    inRequiresGuard = @ref.new 0,
     nextClosureId = @ref.new 0,
     nextEnvId = @ref.new 0,
     nextCpsVar = @ref.new 0
@@ -4026,7 +4134,9 @@ pub fn lowerWorkspaceWithModeAndMetaEliding ws mode elideRequiresSyms =
         let entrySym = "tky_entry_tests"
         let estmts = @mutableArray.new ()
         let nextL = @ref.new 0
+        let _ = emitEntryCovInit estmts nextL covPlan
         let _ = lowerTests ctx ws.tests 0 (@list.len ws.tests) allFnsVec estmts nextL
+        let _ = emitEntryCovDump estmts nextL covPlan 0
         let unitL = @ref.get nextL
         let _ = @ref.set nextL (unitL + 1)
         let _ = @mutableArray.push estmts (MConstUnit unitL)
@@ -4080,6 +4190,10 @@ pub fn lowerWorkspaceWithModeAndMetaEliding ws mode elideRequiresSyms =
     entryFn = entry
   }
   finalizeMirProgram ws ctx rawProg keepExports
+
+pub fn lowerWorkspaceWithModeAndMetaEliding : @typ.CheckedWorkspace -> LowerMode -> MutableMap String Int -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
+pub fn lowerWorkspaceWithModeAndMetaEliding ws mode elideRequiresSyms =
+  lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms (emptyCoveragePlan ())
 
 pub fn lowerWorkspaceWithModeAndMeta : @typ.CheckedWorkspace -> LowerMode -> (MirProgram, MirOptMeta) ! [IoError] with { Fs }
 pub fn lowerWorkspaceWithModeAndMeta ws mode =

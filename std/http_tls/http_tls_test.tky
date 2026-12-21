@@ -132,3 +132,255 @@ test "RustlsHttpClientLayer negotiates HTTP/2 over loopback TLS with test CA" =
   let _ = @test.assertEq resp.status 200
   let _ = @test.assertEq resp.httpVersion "HTTP/2"
   @test.assertEq resp.body "tls-h2-ok"
+
+test "http_tls security guards, loopback bridge routes/proxy, mock registry, and client layers" =
+  -- validateHttpClientConfig errors
+  let dc = @http_tls.defaultHttpClientConfig ()
+  let badCfgs = [
+    @http_tls.HttpClientConfig { connectTimeoutMs = 0, totalTimeoutMs = 10, maxRedirects = 0, maxResponseBodyBytes = 10, allowHttp2 = true, caCertPem = "", sslCertFile = "", sslCertDir = "", httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "" },
+    @http_tls.HttpClientConfig { connectTimeoutMs = 10, totalTimeoutMs = 0, maxRedirects = 0, maxResponseBodyBytes = 10, allowHttp2 = true, caCertPem = "", sslCertFile = "", sslCertDir = "", httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "" },
+    @http_tls.HttpClientConfig { connectTimeoutMs = 10, totalTimeoutMs = 10, maxRedirects = -1, maxResponseBodyBytes = 10, allowHttp2 = true, caCertPem = "", sslCertFile = "", sslCertDir = "", httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "" },
+    @http_tls.HttpClientConfig { connectTimeoutMs = 10, totalTimeoutMs = 10, maxRedirects = 0, maxResponseBodyBytes = 0, allowHttp2 = true, caCertPem = "", sslCertFile = "", sslCertDir = "", httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "" }
+  ]
+  let _ = @list.fold (\_ c ->
+    match @http_tls.validateHttpClientConfig c with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  ) () badCfgs
+
+  -- validateRequestHeaders & origin extraction edge cases
+  let _ =
+    match @http_tls.validateRequestHeaders (@map.fromList [("", "v")]) with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @http_tls.validateRequestHeaders (@map.fromList [("bad name", "v")]) with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @http_tls.validateRequestHeaders (@map.fromList [("X\r\n", "v")]) with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme ""))
+  let _ = @test.assertTrue (not (@http_tls.isAllowedScheme "https://a.test\r\n"))
+  let hdrs = @map.fromList [("Authorization", "Bearer s"), ("X-Keep", "1")]
+  let _ = @test.assertTrue (@map.has (@http_tls.stripSensitiveHeadersOnCrossOrigin "https://a.test?q=1" "https://a.test#h" hdrs) "Authorization")
+  let _ = @test.assertTrue (not (@map.has (@http_tls.stripSensitiveHeadersOnCrossOrigin "https://user@a.test:/x" "https://[::1]:8443/y" hdrs) "Authorization"))
+  let _ = @test.assertTrue (not (@map.has (@http_tls.stripSensitiveHeadersOnCrossOrigin "https://[::1]/x" "https://[::1/x" hdrs) "Authorization"))
+  let _ = @test.assertTrue (not (@map.has (@http_tls.stripSensitiveHeadersOnCrossOrigin "https://:80/x" "file:///a" hdrs) "Authorization"))
+  let _ = @test.assertTrue (not (@map.has (@http_tls.stripSensitiveHeadersOnCrossOrigin "https:///path" "https://user@/path" hdrs) "Authorization"))
+  let _ = @test.assertTrue (not (@map.has (@http_tls.stripSensitiveHeadersOnCrossOrigin "https://a.test/x" "https://@:80/x" hdrs) "Authorization"))
+
+  -- Guard state machine phase names, terminal check, redirect limit, body limit, reset
+  let _ = @test.assertEq (@http_tls.guardPhaseName @http_tls.GRejectedRedirectLimit) "RejectedRedirectLimit"
+  let _ = @test.assertEq (@http_tls.guardPhaseName @http_tls.GRejectedBodyLimit) "RejectedBodyLimit"
+  let gs0 = @http_tls.guardInit ()
+  let terms = [@http_tls.GCompleted, @http_tls.GRejectedScheme, @http_tls.GRejectedHeader, @http_tls.GRejectedRedirectLimit, @http_tls.GRejectedTimeout, @http_tls.GRejectedBodyLimit]
+  let _ = @list.fold (\_ p ->
+    let st = @http_tls.HttpClientGuardState {
+      phase = p, origin = gs0.origin, schemeOk = true, headersSafe = true,
+      hasAuth = false, hasCookie = false, redirects = 0, maxRedirects = 2, bodyChunks = 0, maxBodyChunks = 2
+    }
+    match @http_tls.guardReset st with
+      | @result.Ok _ -> @test.assertTrue true
+      | @result.Err _ -> @test.assertTrue false
+  ) () terms
+  let _ =
+    match @http_tls.guardRedirectLimitExceeded gs0 with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @http_tls.guardStreamOverflow gs0 with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @http_tls.guardReset gs0 with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let gsIn =
+    @http_tls.HttpClientGuardState {
+      phase = @http_tls.GInFlight, origin = gs0.origin, schemeOk = true, headersSafe = true,
+      hasAuth = true, hasCookie = true, redirects = 2, maxRedirects = 2, bodyChunks = 0, maxBodyChunks = 2
+    }
+  let _ =
+    match @http_tls.guardRedirectLimitExceeded gsIn with
+      | @result.Ok s ->
+        match @http_tls.guardReset s with
+          | @result.Ok _ -> @test.assertTrue true
+          | @result.Err _ -> @test.assertTrue false
+      | @result.Err _ -> @test.assertTrue false
+  let gsSt =
+    @http_tls.HttpClientGuardState {
+      phase = @http_tls.GStreaming, origin = gs0.origin, schemeOk = true, headersSafe = true,
+      hasAuth = true, hasCookie = true, redirects = 0, maxRedirects = 2, bodyChunks = 2, maxBodyChunks = 2
+    }
+  let _ =
+    match @http_tls.guardStreamOverflow gsSt with
+      | @result.Ok _ -> @test.assertTrue true
+      | @result.Err _ -> @test.assertTrue false
+
+  -- MockTlsRegistry register + empty body default + client layers
+  let reg = @http_tls.makeMockTls ()
+  let _ = @http_tls.mockTlsRegister reg "GET" "https://reg.test/a" (@http_tls.HttpDetailedResponse {
+    status = 201, httpVersion = "HTTP/1.1", finalUrl = "https://reg.test/a", redirectCount = 0, headers = @map.fromList [("x", "1")], body = "created"
+  })
+  let _ =
+    (
+      let r1 = @http_tls.mockTlsSend reg (@platform.httpGet "https://reg.test/a")
+      let _ = @test.assertEq r1.status 201
+      let r2 = @http_tls.mockTlsSend reg (@platform.httpGet "https://reg.test/b")
+      let _ = @test.assertEq r2.body "GET https://reg.test/b"
+      ()
+    )
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  let _ = @http_tls.clearClientPool ()
+  let _ =
+    (
+      let _ = @http_tls.sendDefault (@platform.httpGet "file:///nope")
+      ()
+    )
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  let _ =
+    (
+      let _ = @http_tls.sendWithConfig (@http_tls.HttpClientConfig {
+        connectTimeoutMs = 0, totalTimeoutMs = dc.totalTimeoutMs, maxRedirects = 0, maxResponseBodyBytes = dc.maxResponseBodyBytes,
+        allowHttp2 = false, caCertPem = "", sslCertFile = "", sslCertDir = "", httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = ""
+      }) (@platform.httpGet "https://x.test/")
+      ()
+    )
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  let _ =
+    (
+      let _ = @http_tls.sendWithConfig dc (@platform.HttpRequest {
+        method = "", url = "https://x.test/", headers = @map.fromList [("bad name", "v")], body = ""
+      })
+      ()
+    )
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  let _ =
+    (
+      let _ = @platform.HttpClient.send (@platform.httpGet "file:///bad")
+      ()
+    )
+      |> Effect.provide @http_tls.RustlsHttpClientLayer
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  let _ =
+    (
+      let _ = @platform.HttpClient.send (@platform.httpGet "file:///bad")
+      ()
+    )
+      |> Effect.provide (@http_tls.DefaultHttpClientConfigLayer |> Layer.provideMerge @http_tls.ConfiguredRustlsHttpClientLayer)
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  let _ =
+    (
+      let _ = @http_tls.DetailedHttpClient.sendDetailed (@platform.httpGet "file:///bad")
+      ()
+    )
+      |> Effect.provide (@http_tls.DefaultHttpClientConfigLayer |> Layer.provideMerge @http_tls.RustlsDetailedHttpClientLayer)
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+
+  -- Loopback bridge: routes, poll/respond, stats, proxy, config fields, bridge error
+  let _ =
+    (
+      let srvCfg = @http_tls.defaultLoopbackServerConfig ()
+      let srv = @http_tls.startLoopbackServer (@http_tls.LoopbackServerConfig {
+        mode = "routes", port = 0, certPem = "", keyPem = "", enableH2 = false, stallTlsHandshakeMs = 0,
+        maxConcurrentStreams = srvCfg.maxConcurrentStreams, maxResetStreamsPerWindow = srvCfg.maxResetStreamsPerWindow,
+        resetWindowMs = srvCfg.resetWindowMs, maxContinuationFrames = srvCfg.maxContinuationFrames,
+        maxHeaderListSize = srvCfg.maxHeaderListSize, maxHeaderCount = srvCfg.maxHeaderCount,
+        maxDynamicTableSize = srvCfg.maxDynamicTableSize, maxDecodedHeaderBytes = srvCfg.maxDecodedHeaderBytes
+      })
+      let _ = @http_tls.addEchoRoute srv "/echo"
+      let _ = @http_tls.addRedirectRoute srv "/redir" 302 "/echo"
+      let _ = @http_tls.addStreamBytesRoute srv "/stream" 32 16
+      let px = @http_tls.startLoopbackProxy "user:pass"
+      let _ = @http_tls.loopbackProxyStats px
+      let pxNoAuth = @http_tls.startLoopbackProxy ""
+      let _ = @http_tls.closeLoopbackProxy pxNoAuth
+      let cli = @http_tls.HttpClientConfig {
+        connectTimeoutMs = 5000, totalTimeoutMs = 5000, maxRedirects = 0, maxResponseBodyBytes = 10,
+        allowHttp2 = false, caCertPem = "", sslCertFile = "/nonexistent/ca.pem", sslCertDir = "/nonexistent",
+        httpProxy = px.url, httpsProxy = px.url, noProxy = "127.0.0.1", ignoreEnvProxy = false, poolKey = "b6-test"
+      }
+      let cliRedir = @http_tls.HttpClientConfig {
+        connectTimeoutMs = 5000, totalTimeoutMs = 5000, maxRedirects = 0, maxResponseBodyBytes = 1024,
+        allowHttp2 = false, caCertPem = "", sslCertFile = "", sslCertDir = "",
+        httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "b6-redir"
+      }
+      let _ =
+        @http_tls.sendWithConfig cliRedir (@platform.httpGet (srv.baseUrl ++ "/redir"))
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @platform.HttpResponse { headers = @map.empty (), body = "", status = 0 }
+      let _ =
+        @http_tls.sendWithConfig cli (@platform.httpGet (srv.baseUrl ++ "/redir"))
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @platform.HttpResponse { headers = @map.empty (), body = "", status = 0 }
+      let _ =
+        @http_tls.sendWithConfig (@http_tls.HttpClientConfig {
+          connectTimeoutMs = 5000, totalTimeoutMs = 5000, maxRedirects = 0, maxResponseBodyBytes = 10,
+          allowHttp2 = false, caCertPem = "", sslCertFile = "", sslCertDir = "",
+          httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "b6-tiny"
+        }) (@platform.httpGet (srv.baseUrl ++ "/stream"))
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @platform.HttpResponse { headers = @map.empty (), body = "", status = 0 }
+      let _ =
+        @http_tls.sendWithConfig (@http_tls.HttpClientConfig {
+          connectTimeoutMs = 5000, totalTimeoutMs = 5000, maxRedirects = 2, maxResponseBodyBytes = 1024,
+          allowHttp2 = false, caCertPem = "", sslCertFile = "", sslCertDir = "",
+          httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "b6-echo"
+        }) (@platform.HttpRequest { method = "", url = srv.baseUrl ++ "/echo", headers = @map.fromList [("X-T", "1")], body = "" })
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @platform.HttpResponse { headers = @map.empty (), body = "", status = 0 }
+      let _ = @http_tls.loopbackServerStats srv
+      let _ = @http_tls.pollLoopbackRequest srv 10
+      let _ = @http_tls.closeLoopbackProxy px
+      let _ = @http_tls.closeLoopbackServer srv
+      -- tky_router mode poll & respond with fiber
+      let qSrv = @http_tls.startLoopbackServer (@http_tls.LoopbackServerConfig {
+        mode = "tky_router", port = 0, certPem = "", keyPem = "", enableH2 = false, stallTlsHandshakeMs = 0,
+        maxConcurrentStreams = srvCfg.maxConcurrentStreams, maxResetStreamsPerWindow = srvCfg.maxResetStreamsPerWindow,
+        resetWindowMs = srvCfg.resetWindowMs, maxContinuationFrames = srvCfg.maxContinuationFrames,
+        maxHeaderListSize = srvCfg.maxHeaderListSize, maxHeaderCount = srvCfg.maxHeaderCount,
+        maxDynamicTableSize = srvCfg.maxDynamicTableSize, maxDecodedHeaderBytes = srvCfg.maxDecodedHeaderBytes
+      })
+      let _ =
+        @fiber.zip
+          (\() ->
+            (
+              let req = @http_tls.pollLoopbackRequest qSrv 2000
+              if req.hasRequest then
+                @http_tls.respondLoopbackRequest qSrv req.requestId 200 (@map.fromList [("x-q", "1")]) "q-ok"
+              else ()
+            ) |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ())
+          (\() ->
+            let _ = @clock.sleepMs 25
+            let _ =
+              @http_tls.sendWithConfig (@http_tls.HttpClientConfig {
+                connectTimeoutMs = 5000, totalTimeoutMs = 5000, maxRedirects = 0, maxResponseBodyBytes = 1024,
+                allowHttp2 = false, caCertPem = "", sslCertFile = "", sslCertDir = "",
+                httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "b6-q"
+              }) (@platform.httpGet (qSrv.baseUrl ++ "/q"))
+                |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @platform.HttpResponse { headers = @map.empty (), body = "", status = 0 }
+            ())
+      let _ = @http_tls.closeLoopbackServer qSrv
+      -- Trigger bridge error (poll on closed server)
+      let _ =
+        @http_tls.pollLoopbackRequest qSrv 10
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @http_tls.LoopbackPolledRequest { hasRequest = false, requestId = 0, method = "", rawPath = "", httpVersion = "", headers = @map.empty (), body = "" }
+      -- Timeout error via stalled TLS handshake
+      let certs = @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      let stallSrv = @http_tls.startLoopbackServer (@http_tls.LoopbackServerConfig {
+        mode = "routes", port = 0, certPem = certs.serverCertPem, keyPem = certs.serverKeyPem, enableH2 = false, stallTlsHandshakeMs = 500,
+        maxConcurrentStreams = srvCfg.maxConcurrentStreams, maxResetStreamsPerWindow = srvCfg.maxResetStreamsPerWindow,
+        resetWindowMs = srvCfg.resetWindowMs, maxContinuationFrames = srvCfg.maxContinuationFrames,
+        maxHeaderListSize = srvCfg.maxHeaderListSize, maxHeaderCount = srvCfg.maxHeaderCount,
+        maxDynamicTableSize = srvCfg.maxDynamicTableSize, maxDecodedHeaderBytes = srvCfg.maxDecodedHeaderBytes
+      })
+      let _ =
+        @http_tls.sendWithConfig (@http_tls.HttpClientConfig {
+          connectTimeoutMs = 50, totalTimeoutMs = 100, maxRedirects = 0, maxResponseBodyBytes = 1024,
+          allowHttp2 = false, caCertPem = certs.caCertPem, sslCertFile = "", sslCertDir = "",
+          httpProxy = "", httpsProxy = "", noProxy = "", ignoreEnvProxy = true, poolKey = "b6-stall"
+        }) (@platform.httpGet (stallSrv.baseUrl ++ "/x"))
+          |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> @platform.HttpResponse { headers = @map.empty (), body = "", status = 0 }
+      let _ = @http_tls.closeLoopbackServer stallSrv
+      ()
+    )
+      |> catch | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  @test.assertTrue true

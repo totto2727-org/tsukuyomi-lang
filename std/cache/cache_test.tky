@@ -255,3 +255,175 @@ test "WeightedCache Effect OrRaise loader memoizes hits and does not cache failu
       |> catch | @cache.CacheError { kind = _, key = _, message = _ } -> false
   @test.assertTrue ok
 
+test "cache handles clamped params, purge on load, eviction order, in-flight skip, and invalidation during load" =
+  let cClamp = @cache.make 0 (@duration.millis (-10)) (\k -> Ok k)
+  let _ =
+    match @cache.get cClamp "x" with
+      | Ok v -> @test.assertEq v "x"
+      | Err _ -> @test.assertTrue false
+
+  -- Trigger purgeExpired removing an expired entry when loading another key
+  let cExp = @cache.make 2 (@duration.millis 25) (\k -> Ok k)
+  let _ =
+    match @cache.get cExp "old" with
+      | Ok v -> @test.assertEq v "old"
+      | Err _ -> @test.assertTrue false
+  let _ = @clock.sleepMs 40
+  let _ =
+    match @cache.get cExp "fresh" with
+      | Ok v -> @test.assertEq v "fresh"
+      | Err _ -> @test.assertTrue false
+  let _ = @test.assertEq (@cache.size cExp) 1
+
+  -- 3 warm entries + touch + insert exercises both seq < bestSeq and seq >= bestSeq
+  let cLru = @cache.make 3 (@duration.millis 5000) (\k -> Ok k)
+  let _ = @cache.get cLru "k1"
+  let _ = @cache.get cLru "k2"
+  let _ = @cache.get cLru "k3"
+  let _ = @cache.get cLru "k1"
+  let _ = @cache.get cLru "k4"
+  let _ = @test.assertEq (@cache.size cLru) 3
+
+  -- In-flight entry skipped by findEvictKey returning None (cap = 1) + invalidate during load
+  let slowStarted = @deferred.make ()
+  let allowSlowDone = @deferred.make ()
+  let cRace =
+    @cache.make 1 (@duration.millis 5000) (\k ->
+      if k == "slow" then
+        let _ = @deferred.succeed slowStarted ()
+        let _ = @deferred.await allowSlowDone
+        Ok "slow-v"
+      else
+        Ok "fast-v")
+  let raceRes =
+    @fiber.all [
+      \() -> @cache.get cRace "slow",
+      \() ->
+        let _ = @deferred.await slowStarted
+        let rFast = @cache.get cRace "fast"
+        let _ = @cache.invalidate cRace "slow"
+        let _ = @deferred.succeed allowSlowDone ()
+        rFast
+    ]
+  let _ =
+    match @list.get raceRes 0 with
+      | Ok v -> @test.assertEq v "slow-v"
+      | Err _ -> @test.assertTrue false
+  match @list.get raceRes 1 with
+    | Ok v -> @test.assertEq v "fast-v"
+    | Err _ -> @test.assertTrue false
+
+test "WeightedCache covers error info, validation, expiry on get, replace, invalidate, and Clock helpers" =
+  let info =
+    @cache.toCacheErrorInfo (@cache.CacheError {
+      kind = @cache.InvalidCapacity,
+      key = "k0",
+      message = "bad cap"
+    })
+  let _ = @test.assertEq info.key "k0"
+  let _ = @test.assertEq info.message "bad cap"
+
+  let badCount =
+    match @cache.makeWeighted 0 4 (@duration.millis 10) (\s -> @str.len s) with
+      | Err _ -> true
+      | Ok _ -> false
+  let badWeight =
+    match @cache.makeWeighted 2 0 (@duration.millis 10) (\s -> @str.len s) with
+      | Err _ -> true
+      | Ok _ -> false
+  let badRaise =
+    (
+      let _ = @cache.makeWeightedOrRaise 0 4 (@duration.millis 10) (\s -> @str.len s)
+      false
+    )
+      |> catch | @cache.CacheError { kind = _, key = _, message = _ } -> true
+  let _ = @test.assertTrue badCount
+  let _ = @test.assertTrue badWeight
+  let _ = @test.assertTrue badRaise
+
+  let okNegTtl =
+    match @cache.makeWeighted 3 10 (@duration.millis (-5)) (\s -> @str.len s) with
+      | Ok c ->
+        let _ = @cache.weightedPutAt c "a" "x" 0
+        match @cache.weightedGetOptAt c "a" 1 with
+          | None -> true
+          | Some _ -> false
+      | Err _ -> false
+  let _ = @test.assertTrue okNegTtl
+
+  let okWeighted =
+    (
+      let c = @cache.makeWeightedOrRaise 3 20 (@duration.millis 5000) (\s ->
+        if s == "neg" then -1 else @str.len s)
+      -- Negative entry weight rejected by weightedPutAt and weightedPutOrRaise
+      let negPut =
+        match @cache.weightedPutAt c "bad" "neg" 0 with
+          | Err _ -> true
+          | Ok _ -> false
+      let _ = @test.assertTrue negPut
+      let negRaise =
+        (
+          let _ = @cache.weightedPutOrRaise c "bad" "neg"
+          false
+        )
+          |> catch | @cache.CacheError { kind = _, key = _, message = _ } -> true
+      let _ = @test.assertTrue negRaise
+
+      -- Replace existing key + exercise findWeightedVictim seq >= bestSeq
+      let _ = @cache.weightedPutAt c "a" "1" 0
+      let _ = @cache.weightedPutAt c "a" "22" 1
+      let _ = @cache.weightedPutAt c "b" "3" 2
+      let _ = @cache.weightedPutAt c "c" "4" 3
+      let _ = @cache.weightedGetOptAt c "a" 4
+      let _ = @cache.weightedPutAt c "d" "5" 5
+      let _ = @test.assertEq (@cache.weightedSize c) 3
+
+      -- weightedGetOrLoadAt: miss->Ok, hit, miss->Err
+      let g1 =
+        match @cache.weightedGetOrLoadAt c "l1" 6 (\k -> Ok (k ++ "!")) with
+          | Ok v -> v
+          | Err _ -> ""
+      let g2 =
+        match @cache.weightedGetOrLoadAt c "l1" 7 (\_ -> Err "nope") with
+          | Ok v -> v
+          | Err _ -> ""
+      let g3 =
+        match @cache.weightedGetOrLoadAt c "lerr" 8 (\_ -> Err "fail") with
+          | Err e -> e
+          | Ok _ -> ""
+      let _ = @test.assertEq g1 "l1!"
+      let _ = @test.assertEq g2 "l1!"
+      let _ = @test.assertEq g3 "fail"
+
+      -- weightedGetOrLoad (Clock): miss->Ok, hit, miss->Err
+      let cw1 =
+        match @cache.weightedGetOrLoad c "clk1" (\k -> Ok (k ++ ":ok")) with
+          | Ok v -> v
+          | Err _ -> ""
+      let cw2 =
+        match @cache.weightedGetOrLoad c "clk1" (\_ -> Err "nope") with
+          | Ok v -> v
+          | Err _ -> ""
+      let cw3 =
+        match @cache.weightedGetOrLoad c "clkerr" (\_ -> Err "boom") with
+          | Err e -> e
+          | Ok _ -> ""
+      let _ = @test.assertEq cw1 "clk1:ok"
+      let _ = @test.assertEq cw2 "clk1:ok"
+      let _ = @test.assertEq cw3 "boom"
+
+      -- weightedInvalidateAt (hit and miss), weightedInvalidate, weightedInvalidateAllAt, weightedInvalidateAll, weightedPurgeExpired
+      let _ = @cache.weightedInvalidateAt c "clk1" 10
+      let _ = @cache.weightedInvalidateAt c "missing" 10
+      let _ = @cache.weightedInvalidate c "l1"
+      let _ = @cache.weightedInvalidateAllAt c 11
+      let _ = @test.assertEq (@cache.weightedSize c) 0
+      let _ = @cache.weightedPutAt c "z" "zz" 12
+      let _ = @cache.weightedInvalidateAll c
+      let _ = @test.assertEq (@cache.weightedSize c) 0
+      let _ = @test.assertEq (@cache.weightedPurgeExpired c) 0
+      true
+    )
+      |> catch | @cache.CacheError { kind = _, key = _, message = _ } -> false
+  @test.assertTrue okWeighted
+

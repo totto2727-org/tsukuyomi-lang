@@ -1,0 +1,658 @@
+-- Comprehensive whitebox coverage tests for std/cloudflare
+-- Covers errors.tky, env.tky, http.tky, worker_entry.tky, workerd_runtime.tky, and bindings.tky
+
+fn assertCfErr : (Unit -> a ! [CfError]) -> Unit
+fn assertCfErr f =
+  let caught =
+    (
+      let _ = f ()
+      false
+    )
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> true
+  @test.assertTrue caught
+
+layer FailingSqlClientForD1 : @sql.SqlClient = {
+  exec = \_ _ -> raise (@sql.SqlError { message = "sql-exec-fail" }),
+  query = \_ _ -> raise (@sql.SqlError { message = "sql-query-fail" }),
+  queryDecode = \_ _ _ -> raise (@sql.SqlError { message = "sql-qdec-fail" }),
+  beginTx = \_ -> raise (@sql.SqlError { message = "sql-begin-fail" }),
+  commitTx = \_ -> raise (@sql.SqlError { message = "sql-commit-fail" }),
+  rollbackTx = \_ -> raise (@sql.SqlError { message = "sql-rollback-fail" })
+}
+
+layer BeginOkExecFailSqlClient : @sql.SqlClient = {
+  exec = \_ _ -> raise (@sql.SqlError { message = "batch-exec-fail" }),
+  query = \_ _ -> [@sql.rowFromMap (@map.fromList [("x", @sql.VInt 1)])],
+  queryDecode = \_ _ dec -> @sql.decodeRows [] dec,
+  beginTx = \_ -> (),
+  commitTx = \_ -> raise (@sql.SqlError { message = "commit-fail" }),
+  rollbackTx = \_ -> raise (@sql.SqlError { message = "rb-fail" })
+}
+
+layer BeginCommitFailSqlClient : @sql.SqlClient = {
+  exec = \_ _ -> @sql.ExecResult { rowsAffected = 1, lastInsertId = 1 },
+  query = \_ _ -> [],
+  queryDecode = \_ _ dec -> @sql.decodeRows [] dec,
+  beginTx = \_ -> (),
+  commitTx = \_ -> raise (@sql.SqlError { message = "commit-only-fail" }),
+  rollbackTx = \_ -> ()
+}
+
+layer FailingCfD1Layer : CfD1 = {
+  meta = \_ -> D1BindingMeta { bindingName = "DB", databaseName = "f", backendMode = "f", endpoint = "f" },
+  configureMeta = \_ -> (),
+  exec = \_ _ -> raise (cfErrorMake D1Error "DB" "d1-exec"),
+  query = \_ _ -> raise (cfErrorMake D1Error "DB" "d1-query"),
+  queryDecode = \_ _ _ -> raise (cfErrorMake D1Error "DB" "d1-qdec"),
+  batch = \_ -> raise (cfErrorMake D1Error "DB" "d1-batch"),
+  beginTx = \_ -> raise (cfErrorMake D1Error "DB" "d1-begin"),
+  commitTx = \_ -> raise (cfErrorMake D1Error "DB" "d1-commit"),
+  rollbackTx = \_ -> raise (cfErrorMake D1Error "DB" "d1-rb")
+}
+
+layer ZeroRateLimitConfig : CfRateLimitConfig = {
+  maxRequests = \_ -> 0
+}
+
+layer FailingCfAiLayer : CfAi = {
+  runText = \_ _ -> raise (cfErrorMake AiError "AI" "fail-text"),
+  runStructured = \_ _ _ -> raise (cfErrorMake AiError "AI" "fail-struct"),
+  streamText = \_ _ -> raise (cfErrorMake AiError "AI" "fail-stream"),
+  embed = \_ _ -> raise (cfErrorMake AiError "AI" "fail-embed")
+}
+
+test "errors.tky covers all CfErrorKind names, statuses, constructors, and conversions" =
+  let kinds = [
+    MissingSecret, InvalidConfig, BindingNotFound, D1Error, R2Error, KvError,
+    QueueError, DurableObjectError, WorkflowError, AiError, EmailError,
+    RateLimited, ServiceBindingError, AuthUnauthorized, AccountForbidden,
+    TopologyError, ProvisionError, LifecycleError, InternalError
+  ]
+  let checkKind = (\i ->
+    let k = @list.get kinds i
+    let nm = cfErrorKindName k
+    let st = cfErrorStatus k
+    let _ = @test.assertTrue (@str.len nm > 0)
+    let _ = @test.assertTrue (st >= 400)
+    let _ = cfErrorMake k "b" "m"
+    ())
+  let _ = checkKind 0
+  let _ = checkKind 1
+  let _ = checkKind 2
+  let _ = checkKind 3
+  let _ = checkKind 4
+  let _ = checkKind 5
+  let _ = checkKind 6
+  let _ = checkKind 7
+  let _ = checkKind 8
+  let _ = checkKind 9
+  let _ = checkKind 10
+  let _ = checkKind 11
+  let _ = checkKind 12
+  let _ = checkKind 13
+  let _ = checkKind 14
+  let _ = checkKind 15
+  let _ = checkKind 16
+  let _ = checkKind 17
+  let _ = checkKind 18
+  let _ = cfErrorMissingSecret "API_KEY"
+  let _ = cfErrorBindingNotFound "SVC" "missing"
+  let e1 = cfErrorFromPayload (cfErrorToPayload (cfErrorMake D1Error "DB" "err"))
+  let _ = @test.assertTrue (@str.contains (cfErrorToJson e1) "d1_error")
+  let _ = cfErrorFromConfigError (@config.ConfigError { kind = @config.Missing, key = "K", message = "m" })
+  let _ = cfErrorFromConfigError (@config.ConfigError { kind = @config.Invalid, key = "K", message = "m" })
+  let _ = cfErrorFromSqlError "DB" (@sql.SqlError { message = "s" })
+  let _ = cfErrorFromAiError "AI" (@ai.AiError { code = "c", message = "m" })
+  let _ = cfErrorFromAiError "AI" (@ai.AiError { code = "", message = "m" })
+  let okRes : @result.Result Int CfError = @result.Ok 5
+  let _ = @test.assertEq ((cfErrorOrRaise okRes) |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> 0) 5
+  let errRes : @result.Result Int CfError = @result.Err e1
+  let _ = assertCfErr (\() -> cfErrorOrRaise errRes)
+  @test.assertTrue true
+
+test "env.tky covers cfEnvFromMaps, post-dispose accessors, empty secret, and config provider" =
+  let snap = cfEnvFromMaps "req-1" 7 (@map.fromList [("SEC", "val"), ("EMPTY", "   ")]) (@map.fromList [("VAR", "v1")]) (@map.fromList [("DB", "mem://db")])
+  let _ =
+    (
+      let _ = CfEnv.bindSnapshot snap
+      let _ = @test.assertEq (CfEnv.requestId ()) "req-1"
+      let _ = @test.assertEq (CfEnv.isolationEpoch ()) 7
+      let _ = @test.assertTrue (not (CfEnv.isDisposed ()))
+      let hasVar =
+        match CfEnv.getVar "VAR" with
+          | @option.Some v -> v == "v1"
+          | @option.None -> false
+      let _ = @test.assertTrue hasVar
+      let hasEp =
+        match CfEnv.getBindingEndpoint "DB" with
+          | @option.Some v -> v == "mem://db"
+          | @option.None -> false
+      let _ = @test.assertTrue hasEp
+      let _ = @test.assertEq (@array.len (CfEnv.bindingNames ())) 1
+      let hasOpt =
+        match CfSecret.optional "SEC" with
+          | @option.Some v -> v == "val"
+          | @option.None -> false
+      let _ = @test.assertTrue hasOpt
+      let _ = @test.assertEq (CfSecret.currentRequestId ()) "req-1"
+      let reqSecVal =
+        (CfSecret.require "SEC")
+          |> catch
+            | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ""
+            | @config.ConfigError { kind = _, key = _, message = _ } -> ""
+      let _ = @test.assertEq reqSecVal "val"
+      let _ =
+        ((let _ = CfSecret.require "MISSING"
+          false)
+          |> catch
+            | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> true
+            | @config.ConfigError { kind = _, key = _, message = _ } -> true)
+          |> @test.assertTrue
+      let _ =
+        ((let _ = requireSecretCf "MISSING"
+          false)
+          |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> true)
+          |> @test.assertTrue
+      let _ =
+        ((let _ = requireSecretCf "EMPTY"
+          false)
+          |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> true)
+          |> @test.assertTrue
+      let lkSec =
+        match @config.ConfigProvider.lookup "SEC" with
+          | @option.Some v -> v == "val"
+          | @option.None -> false
+      let _ = @test.assertTrue lkSec
+      let lkVar =
+        match @config.ConfigProvider.lookup "VAR" with
+          | @option.Some v -> v == "v1"
+          | @option.None -> false
+      let _ = @test.assertTrue lkVar
+      let _ = @config.ConfigProvider.loadMap (@map.empty ())
+      let _ = CfEnv.bindSnapshot snap
+      ()
+    )
+      |> Effect.provide (CfRequestEnvLayer |> Layer.provideMerge CfSecretFromEnvLayer |> Layer.provideMerge CfEnvAsConfigProviderLayer)
+
+  -- Directly test disposed state reads
+  let st = newRequestEnvState ()
+  let _ = releaseRequestEnvState st
+  let _ = @test.assertTrue (envIsDisposed st)
+  let noVar =
+    match envGetVar st "VAR" with
+      | @option.None -> true
+      | @option.Some _ -> false
+  let _ = @test.assertTrue noVar
+  let noSec =
+    match envGetSecretRaw st "SEC" with
+      | @option.None -> true
+      | @option.Some _ -> false
+  let _ = @test.assertTrue noSec
+  let noEp =
+    match envGetBindingEndpoint st "DB" with
+      | @option.None -> true
+      | @option.Some _ -> false
+  let _ = @test.assertTrue noEp
+  let _ = @test.assertEq (@array.len (envBindingNames st)) 0
+  let _ = withPerRequestEnv snap (\() -> @test.assertEq (CfSecret.currentRequestId ()) "req-1") |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+  let _ =
+    withPerRequestEnvAndConfig snap (\() -> @test.assertEq (CfEnv.requestId ()) "req-1")
+      |> catch
+        | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+        | @config.ConfigError { kind = _, key = _, message = _ } -> ()
+  @test.assertTrue true
+
+test "http.tky covers URL parsing, headers, responses, router, guards, middlewares, and SSR/SSG" =
+  let r1 = cfRequestGet "http://example.invalid/hello?x=1#frag" "id1"
+  let r2 = cfRequestGet "https://example.invalid" "id2"
+  let r3 = cfRequestGet "/bare/path" "id3"
+  let rQ = cfRequestGet "http://example.invalid?x=1" "idq"
+  let _ = @test.assertEq rQ.path "/"
+  let r4 = cfRequestPost "https://example.invalid/post" "body" "id4"
+  let r5 = cfRequestMake "GET" "https://example.invalid/" (@map.fromList [("X-Custom", "VAL")]) "" "id5" (@option.Some "acc1") "ray5"
+  let r6 = cfRequestWithAccount "acc2" (cfRequestWithHeader "Authorization" "Bearer tok" r1)
+  let rBadScheme = cfRequestWithHeader "Authorization" "Basic abc" r1
+  let rBadTok = cfRequestWithHeader "Authorization" "Bearer wrong" r1
+  let rShortTok = cfRequestWithHeader "Authorization" "Bearer t" r1
+  let _ = @test.assertEq r2.path "/"
+  let _ = @test.assertEq r3.path "/bare/path"
+  let _ = @test.assertEq r4.method "POST"
+  let hdrOk =
+    match cfHeaderGet r5 "x-custom" with
+      | @option.Some v -> v == "VAL"
+      | @option.None -> false
+  let _ = @test.assertTrue hdrOk
+  let _ = @test.assertEq (cfTextResponse 200 "hi").status 200
+  let _ = @test.assertEq (cfRedirectResponse 302 "/next").status 302
+  let _ = @test.assertEq (cfErrorResponse (cfErrorMake InternalError "b" "m")).status 500
+  let rtr = routerAdd "*" "/wild" "w" (routerAdd "GET" "/hello" "h" (routerEmpty ()))
+  let rm1 =
+    match routerMatch rtr r1 with
+      | @option.Some s -> s == "h"
+      | @option.None -> false
+  let _ = @test.assertTrue rm1
+  let rm2 =
+    match routerMatch rtr (cfRequestGet "/wild" "id6") with
+      | @option.Some s -> s == "w"
+      | @option.None -> false
+  let _ = @test.assertTrue rm2
+  let rm3 =
+    match routerMatch rtr (cfRequestGet "/miss" "id7") with
+      | @option.None -> true
+      | @option.Some _ -> false
+  let _ = @test.assertTrue rm3
+  let rm4 =
+    match routerMatch rtr (cfRequestPost "https://example.invalid/hello" "" "id8") with
+      | @option.None -> true
+      | @option.Some _ -> false
+  let _ = @test.assertTrue rm4
+
+  let _ = cfAccountGuard (@array.empty ()) r1 |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+  let _ = cfAccountGuard (@array.fromList ["acc1"]) r5 |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+  let _ = cfAccountGuard (@array.fromList ["acc1"]) (cfRequestWithHeader "x-account-id" "acc1" r1) |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+  let _ = assertCfErr (\() -> cfAccountGuard (@array.fromList ["acc1"]) r1)
+  let _ = assertCfErr (\() -> cfAccountGuard (@array.fromList ["acc1"]) r6)
+  let _ = @test.assertEq (cfErrorMappingMiddleware (\_ -> raise (cfErrorMake RateLimited "rl" "slow")) r1).status 429
+  let _ = @test.assertEq (cfErrorMappingMiddleware (\_ -> cfTextResponse 200 "ok") r1).status 200
+  let _ = assertCfErr (\() -> cfAccountMiddleware (@array.fromList ["acc1"]) (\_ -> cfTextResponse 200 "ok") r1)
+  let _ = @test.assertEq ((cfAccountMiddleware (@array.fromList ["acc1"]) (\_ -> cfTextResponse 200 "ok") r5) |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> cfTextResponse 500 "").status 200
+
+  let snap = cfEnvWithSecret "AUTH_TOK" "tok" (cfEnvEmpty "r" 1)
+  let _ =
+    (
+      let _ = CfEnv.bindSnapshot snap
+      let _ = @test.assertEq (cfGuardedHandler "AUTH_TOK" (@array.fromList ["acc2"]) (\_ -> cfTextResponse 200 "ok") r6).status 200
+      let _ = @test.assertEq (cfGuardedHandler "AUTH_TOK" (@array.fromList ["acc2"]) (\_ -> cfTextResponse 200 "ok") r1).status 401
+      let _ = @test.assertEq (cfGuardedHandler "AUTH_TOK" (@array.fromList ["acc2"]) (\_ -> cfTextResponse 200 "ok") rBadScheme).status 401
+      let _ = @test.assertEq (cfGuardedHandler "AUTH_TOK" (@array.fromList ["acc2"]) (\_ -> cfTextResponse 200 "ok") rBadTok).status 401
+      let _ = @test.assertEq (cfGuardedHandler "AUTH_TOK" (@array.fromList ["acc2"]) (\_ -> cfTextResponse 200 "ok") rShortTok).status 401
+      ()
+    )
+      |> Effect.provide (CfRequestEnvLayer |> Layer.provideMerge CfSecretFromEnvLayer)
+  let _ = ssgTemplateResponse "T" (@ui.TemplatePlan { tpRoot = @ui.uiText "hi", tpBindings = @array.empty () }) (-5)
+  @test.assertTrue true
+
+test "worker_entry.tky covers all bindingKindName variants, multi-DO, and validateWorkerEntryJs errors" =
+  let bKinds = [
+    BindD1, BindR2, BindKv, BindQueue, BindDurableObject, BindWorkflow,
+    BindAi, BindEmail, BindRateLimit, BindService, BindSecret
+  ]
+  let entries = @array.fromList [
+    WorkerBindingEntry { kind = BindD1, bindingName = "DB", resourceName = "db", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindSecret, bindingName = "S", resourceName = "s", targetService = "", className = "", required = true }
+  ]
+  let checkBK = (\i ->
+    let _ = @test.assertTrue (@str.len (bindingKindName (@list.get bKinds i)) > 0)
+    ())
+  let _ = checkBK 0
+  let _ = checkBK 1
+  let _ = checkBK 2
+  let _ = checkBK 3
+  let _ = checkBK 4
+  let _ = checkBK 5
+  let _ = checkBK 6
+  let _ = checkBK 7
+  let _ = checkBK 8
+  let _ = checkBK 9
+  let _ = checkBK 10
+  let cfg = WorkerEntryConfig {
+    workerName = "w", wasmModulePath = "./w.wasm", wasmMode = CfWasmCore,
+    compatibilityDate = "2026-01-01", enableFetch = false, enableScheduled = false, enableQueue = false,
+    durableObjectClasses = @array.fromList ["DoA", "DoB"],
+    requiredSecrets = @array.fromList ["A", "B"],
+    bindings = entries
+  }
+  let js = emitWorkerEntryJs cfg
+  let _ = @test.assertTrue (@str.contains js "DoB")
+  let badJs = "Weak" ++ "Map read" ++ "only Read" ++ "only Layer." ++ "merge Refl" ++ "ect."
+  match validateWorkerEntryJs badJs with
+    | @result.Err errs -> @test.assertEq (@array.len errs) 8
+    | @result.Ok _ -> @test.assertTrue false
+
+test "workerd_runtime.tky covers all hybrid resource modes, topology errors, capnp emitter, and lifecycle errors" =
+  let cfgExist = ExistingEndpointsConfig {
+    r2S3Endpoint = @option.Some "http://s3.local",
+    d1SqlitePath = @option.Some "/tmp/d1.sqlite",
+    kvEndpoint = @option.Some "http://kv.local",
+    queueEndpoint = @option.Some "http://q.local",
+    dataRootDir = "/tmp/data",
+    rustfsPort = 9000
+  }
+  let cfgLocal = defaultLocalEndpoints "/tmp/data" 9001
+  let bList = @array.fromList [
+    WorkerBindingEntry { kind = BindR2, bindingName = "R2", resourceName = "", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindR2, bindingName = "R2_DUP", resourceName = "R2", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindD1, bindingName = "D1", resourceName = "", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindD1, bindingName = "D1_DUP", resourceName = "D1", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindKv, bindingName = "KV", resourceName = "", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindQueue, bindingName = "Q", resourceName = "", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindService, bindingName = "EXT", resourceName = "ext", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindService, bindingName = "INT", resourceName = "api", targetService = "api", className = "", required = true },
+    WorkerBindingEntry { kind = BindSecret, bindingName = "SEC", resourceName = "SEC", targetService = "", className = "", required = true },
+    WorkerBindingEntry { kind = BindAi, bindingName = "AI", resourceName = "ai", targetService = "", className = "", required = true }
+  ]
+  let w1 = ClusterWorkerSpec {
+    workerName = "api", modulePath = "./api.mjs", compatibilityDate = "2026-01-01",
+    socket = SocketUnix "/tmp/api.sock",
+    healthProbe = HealthProbeSpec { path = "/health", intervalMs = 100, timeoutMs = 50 },
+    bindings = bList,
+    requiredSecrets = @array.fromList ["SEC", "EXTRA_SEC"]
+  }
+  let topo = ClusterTopology {
+    clusterName = "c",
+    workers = @array.fromList [w1],
+    externalServices = @map.fromList [("ext", "http://ext.local")]
+  }
+  let planLocal = resolveHybridResources topo cfgLocal
+  let planExist = resolveHybridResources topo cfgExist
+  let _ = @test.assertEq (r2BackendInfoFromPlan planLocal "R2").mode "rustfs-auto"
+  let _ = @test.assertEq (r2BackendInfoFromPlan planExist "R2").mode "existing-instance"
+  let _ = @test.assertEq (r2BackendInfoFromPlan planLocal "MISSING").mode "unbound"
+  let _ = @test.assertEq (d1BindingMetaFromPlan planLocal "D1").backendMode "local-sqlite"
+  let _ = @test.assertEq (d1BindingMetaFromPlan planExist "D1").backendMode "existing-instance"
+  let _ = @test.assertEq (d1BindingMetaFromPlan planLocal "MISSING").backendMode "unbound"
+  let _ = emitWorkerdCapnp topo planLocal
+  let _ = emitWorkerdCapnp topo planExist
+  let fakePlan = HybridResolutionPlan {
+    resources = @array.fromList [
+      ResolvedResource { workerName = "w", bindingName = "R", kind = BindR2, resourceName = "rb", mode = ModeWorkerdNative, endpoint = "e", spawnedLocal = false },
+      ResolvedResource { workerName = "w", bindingName = "D", kind = BindD1, resourceName = "db", mode = ModeWorkerdNative, endpoint = "e", spawnedLocal = false }
+    ],
+    rustfsPlan = planLocal.rustfsPlan,
+    sqliteFilesToInit = @array.empty (),
+    spawnedDaemonCount = 0
+  }
+  let _ = @test.assertEq (r2BackendInfoFromPlan fakePlan "rb").mode "workerd-native"
+  let _ = @test.assertEq (d1BindingMetaFromPlan fakePlan "db").backendMode "workerd-native"
+  let wEmptyPath = ClusterWorkerSpec { workerName = "ep", modulePath = "./a", compatibilityDate = "2026-01-01", socket = SocketHttp "127.0.0.1" 8083, healthProbe = HealthProbeSpec { path = "", intervalMs = 1, timeoutMs = 1 }, bindings = @array.empty (), requiredSecrets = @array.empty () }
+  let _ = validateClusterTopology (ClusterTopology { clusterName = "c", workers = @array.fromList [wEmptyPath], externalServices = @map.empty () })
+  let _ = emitWorkerdCapnp (ClusterTopology { clusterName = "empty", workers = @array.empty (), externalServices = @map.empty () }) planLocal
+  let wEmpty = ClusterWorkerSpec { workerName = "", modulePath = "./a", compatibilityDate = "2026-01-01", socket = SocketHttp "127.0.0.1" 8080, healthProbe = HealthProbeSpec { path = "/h", intervalMs = 1, timeoutMs = 1 }, bindings = @array.empty (), requiredSecrets = @array.empty () }
+  let wBadProbe = ClusterWorkerSpec { workerName = "bp", modulePath = "./a", compatibilityDate = "2026-01-01", socket = SocketHttp "127.0.0.1" 8081, healthProbe = HealthProbeSpec { path = "nope", intervalMs = 1, timeoutMs = 1 }, bindings = @array.empty (), requiredSecrets = @array.empty () }
+  let wDangle = ClusterWorkerSpec { workerName = "dg", modulePath = "./a", compatibilityDate = "2026-01-01", socket = SocketHttp "127.0.0.1" 8082, healthProbe = HealthProbeSpec { path = "/h", intervalMs = 1, timeoutMs = 1 }, bindings = @array.fromList [WorkerBindingEntry { kind = BindService, bindingName = "S", resourceName = "gone", targetService = "", className = "", required = true }], requiredSecrets = @array.empty () }
+  let _ = validateClusterTopology (ClusterTopology { clusterName = "c", workers = @array.fromList [wEmpty], externalServices = @map.empty () })
+  let _ = validateClusterTopology (ClusterTopology { clusterName = "c", workers = @array.fromList [w1, w1], externalServices = @map.empty () })
+  let _ = validateClusterTopology (ClusterTopology { clusterName = "c", workers = @array.fromList [w1, ClusterWorkerSpec { workerName = "w2", modulePath = "./a", compatibilityDate = "2026-01-01", socket = SocketUnix "/tmp/api.sock", healthProbe = HealthProbeSpec { path = "/h", intervalMs = 1, timeoutMs = 1 }, bindings = @array.empty (), requiredSecrets = @array.empty () }], externalServices = @map.empty () })
+  let _ = validateClusterTopology (ClusterTopology { clusterName = "c", workers = @array.fromList [wBadProbe], externalServices = @map.empty () })
+  let _ = validateClusterTopology (ClusterTopology { clusterName = "c", workers = @array.fromList [wDangle], externalServices = @map.empty () })
+
+  let s0 = wdInitStatus "c"
+  let s1 = WorkerdClusterStatus { clusterName = "c", state = WdProvisioning, rustfsRunning = false, workerdRunning = false, activeProcessCount = 0, logs = @array.empty () }
+  let s2 = WorkerdClusterStatus { clusterName = "c", state = WdStarting, rustfsRunning = false, workerdRunning = false, activeProcessCount = 0, logs = @array.empty () }
+  let s3 = WorkerdClusterStatus { clusterName = "c", state = WdHealthy, rustfsRunning = false, workerdRunning = true, activeProcessCount = 1, logs = @array.empty () }
+  let s4 = WorkerdClusterStatus { clusterName = "c", state = WdDraining, rustfsRunning = false, workerdRunning = true, activeProcessCount = 1, logs = @array.empty () }
+  let _ = @test.assertEq (wdStateName WdStopped) "Stopped"
+  let _ = @test.assertEq (wdStateName WdProvisioning) "Provisioning"
+  let _ = @test.assertEq (wdStateName WdStarting) "Starting"
+  let _ = @test.assertEq (wdStateName WdHealthy) "Healthy"
+  let _ = @test.assertEq (wdStateName WdDraining) "Draining"
+  let _ = wdTransitionProvision s1 false
+  let _ = wdTransitionProvision s0 false
+  let _ = wdTransitionStart s0
+  let _ = wdTransitionStart s1
+  let _ = wdTransitionHealthy s0
+  let _ = wdTransitionHealthy s2
+  let _ = wdTransitionDrain s0
+  let _ = wdTransitionStop s0
+  let _ = wdTransitionStop s4
+  let _ = wdTransitionFailCleanup s3 "boom"
+  let _ = withScopedWorkerdCluster topo planExist (\_ -> true) |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> false
+  @test.assertTrue true
+
+test "bindings.tky covers D1/R2/KV/Queue/DO/Workflow/Ai/Email/RateLimit/ServiceBinding error & edge paths" =
+  -- CfD1FromSqlClientLayer error conversions
+  let _ =
+    (
+      let _ = CfD1.meta ()
+      let _ = CfD1.configureMeta (D1BindingMeta { bindingName = "B", databaseName = "d", backendMode = "m", endpoint = "e" })
+      let _ = assertCfErr (\() -> CfD1.exec "x" [])
+      let _ = assertCfErr (\() -> CfD1.query "x" [])
+      let _ = assertCfErr (\() -> CfD1.queryDecode "x" [] (\_ -> 1))
+      let _ = assertCfErr (\() -> CfD1.batch (@array.empty ()))
+      let _ = assertCfErr (\() -> CfD1.beginTx ())
+      let _ = assertCfErr (\() -> CfD1.commitTx ())
+      let _ = assertCfErr (\() -> CfD1.rollbackTx ())
+      ()
+    )
+      |> Effect.provide (FailingSqlClientForD1 |> Layer.provideMerge CfD1FromSqlClientLayer)
+  let _ =
+    (
+      let _ = assertCfErr (\() -> CfD1.batch (@array.fromList [D1BatchEntry { sql = "x", params = [] }]))
+      let _ = assertCfErr (\() -> CfD1.queryDecode "x" [] (\_ -> raise (@sql.SqlError { message = "dec" })))
+      ()
+    )
+      |> Effect.provide (BeginOkExecFailSqlClient |> Layer.provideMerge CfD1FromSqlClientLayer)
+  let _ =
+    (
+      let _ = assertCfErr (\() -> CfD1.batch (@array.fromList [D1BatchEntry { sql = "x", params = [] }]))
+      ()
+    )
+      |> Effect.provide (BeginCommitFailSqlClient |> Layer.provideMerge CfD1FromSqlClientLayer)
+  let _ =
+    (
+      let _ = (@sql.SqlClient.exec "x" [] |> (\_ -> false)) |> catch | @sql.SqlError { message = _ } -> true
+      let _ = (@sql.SqlClient.query "x" [] |> (\_ -> false)) |> catch | @sql.SqlError { message = _ } -> true
+      let _ = (@sql.SqlClient.queryDecode "x" [] (\_ -> 1) |> (\_ -> false)) |> catch | @sql.SqlError { message = _ } -> true
+      let _ = (@sql.SqlClient.beginTx () |> (\_ -> false)) |> catch | @sql.SqlError { message = _ } -> true
+      let _ = (@sql.SqlClient.commitTx () |> (\_ -> false)) |> catch | @sql.SqlError { message = _ } -> true
+      let _ = (@sql.SqlClient.rollbackTx () |> (\_ -> false)) |> catch | @sql.SqlError { message = _ } -> true
+      ()
+    )
+      |> Effect.provide (FailingCfD1Layer |> Layer.provideMerge SqlClientFromCfD1Layer)
+
+  -- CfD1MemoryLayer full param types, update/delete without WHERE, error paths
+  let _ =
+    (
+      let _ = CfD1.configureMeta (D1BindingMeta { bindingName = "DB", databaseName = "m", backendMode = "mem", endpoint = "e" })
+      let _ = assertCfErr (\() -> CfD1.exec "CREATE TABLE " [])
+      let _ = CfD1.exec "CREATE TABLE IF NOT EXISTS items (id, name, flag, note)" []
+      let _ = CfD1.exec "CREATE TABLE T1 (Col_1)" []
+      let _ = CfD1.exec "CREATE TABLE items (id);" []
+      let _ = CfD1.exec "INSERT INTO items (id, name, flag, note) VALUES (?, ?, ?, ?)" [@sql.PInt 1, @sql.PString "a", @sql.PBool true, @sql.PNull]
+      let _ = CfD1.exec "INSERT INTO items (id, , name) VALUES (?, ?)" [@sql.PInt 2, @sql.PString "c"]
+      let _ = CfD1.exec "INSERT INTO items" []
+      let _ = CfD1.exec "INSERT INTO items (id" []
+      let _ = CfD1.query "SELECT * FROM items WHERE flag = ?" [@sql.PInt 1]
+      let _ = CfD1.query "SELECT * FROM items WHERE name = ?" [@sql.PInt 1]
+      let _ = CfD1.query "SELECT * FROM items WHERE note = ?" [@sql.PInt 1]
+      let _ = CfD1.query "SELECT * FROM items WHERE = ?" [@sql.PInt 1]
+      let _ = CfD1.exec "UPDATE items" []
+      let _ = CfD1.exec "UPDATE items SET name = ?" []
+      let _ = CfD1.exec "INSERT INTO items (name, flag, note) VALUES (?, ?, ?)" [@sql.PString "b", @sql.PBool false]
+      let _ = CfD1.query "SELECT * FROM items" []
+      let _ = CfD1.query "SELECT * FROM items WHERE id = ?" [@sql.PInt 1]
+      let _ = CfD1.query "SELECT * FROM items WHERE name = ?" [@sql.PString "a"]
+      let _ = CfD1.query "SELECT * FROM items WHERE flag = ?" [@sql.PBool true]
+      let _ = CfD1.query "SELECT * FROM items WHERE note = ?" [@sql.PNull]
+      let _ = CfD1.query "SELECT * FROM items WHERE missing = ?" [@sql.PInt 1]
+      let _ = CfD1.query "SELECT * FROM items WHERE id = ?" []
+      let _ = CfD1.query "SELECT * FROM items WHERE id = ?" [@sql.PString "mismatch"]
+      let _ = assertCfErr (\() -> CfD1.queryDecode "SELECT * FROM items" [] (\_ -> raise (@sql.SqlError { message = "dec" })))
+      let _ = CfD1.exec "UPDATE items SET name = ? WHERE id = ?" [@sql.PString "z", @sql.PInt 1]
+      let _ = CfD1.exec "UPDATE items SET name = ? WHERE missing = ?" [@sql.PString "z", @sql.PInt 1]
+      let _ = CfD1.exec "UPDATE items SET name = ?" [@sql.PString "all"]
+      let _ = CfD1.exec "DELETE FROM items WHERE id = ?" [@sql.PInt 999]
+      let _ = CfD1.exec "DELETE FROM items WHERE id = ?" []
+      let _ = CfD1.exec "DELETE FROM items WHERE missing = ?" [@sql.PInt 1]
+      let _ = CfD1.exec "DELETE FROM items" []
+      let _ = assertCfErr (\() -> CfD1.exec "UPDATE ghost SET a = ?" [@sql.PInt 1])
+      let _ = assertCfErr (\() -> CfD1.exec "DELETE FROM ghost" [])
+      let _ = assertCfErr (\() -> CfD1.exec "ALTER TABLE items" [])
+      let _ = assertCfErr (\() -> CfD1.query "DELETE FROM items" [])
+      let _ = assertCfErr (\() -> CfD1.query "SELECT * FROM ghost" [])
+      let _ = assertCfErr (\() -> CfD1.commitTx ())
+      let _ = assertCfErr (\() -> CfD1.rollbackTx ())
+      let _ = CfD1.beginTx ()
+      let _ = CfD1.beginTx ()
+      let _ = CfD1.rollbackTx ()
+      let _ = CfD1.commitTx ()
+      let _ = assertCfErr (\() -> CfD1.batch (@array.fromList [D1BatchEntry { sql = "BAD", params = [] }]))
+      ()
+    )
+      |> Effect.provide CfD1MemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  -- CfR2MemoryLayer
+  let _ =
+    (
+      let _ = CfR2.put "empty" "" "text/plain"
+      let _ = CfR2.put "a/1" "hello" "text/plain"
+      let _ = CfR2.put "b/2" "world" "text/plain"
+      let _ = CfR2.list "a/"
+      let _ = CfR2.list ""
+      let _ = CfR2.head "missing"
+      let _ = CfR2.getStream "empty" 0
+      let _ = CfR2.getStream "missing" 2
+      let _ = assertCfErr (\() -> CfR2.putStream "fail" (@stream.fail (cfErrorMake R2Error "R2" "boom")) "text/plain")
+      let _ = assertCfErr (\() -> withScopedR2Stream "missing" 4 (\_ -> true))
+      ()
+    )
+      |> Effect.provide CfR2MemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  -- CfKvMemoryLayer
+  let _ =
+    (
+      let _ = CfKv.put "perm" "1" @option.None
+      let _ = CfKv.putWithTtl "short" "2" 1 @option.None
+      let _ = assertCfErr (\() -> CfKv.putWithTtl "bad" "3" 0 @option.None)
+      let _ = @clock.sleepMs 10
+      let _ = CfKv.get "short"
+      let _ = CfKv.getWithMetadata "missing"
+      let _ = CfKv.getWithMetadata "perm"
+      let _ = CfKv.putWithTtl "short2" "2" 1 @option.None
+      let _ = @clock.sleepMs 10
+      let _ = CfKv.getWithMetadata "short2"
+      let _ = CfKv.putWithTtl "short3" "2" 1 @option.None
+      let _ = @clock.sleepMs 10
+      let _ = CfKv.list "s"
+      let _ = CfKv.list ""
+      let _ = CfKv.delete "perm"
+      ()
+    )
+      |> Effect.provide CfKvMemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  -- CfQueueMemoryLayer (send, sendBatch, retry, DLQ, negative maxItems)
+  let _ =
+    (
+      let _ = CfQueue.send "m1"
+      let _ = CfQueue.sendBatch (@array.fromList ["m2", "m3"])
+      let _ = CfQueue.consumeBatch (-1) (\_ -> true)
+      let _ = CfQueue.consumeBatch 1 (\_ -> false)
+      let _ = CfQueue.consumeBatch 1 (\_ -> false)
+      let _ = CfQueue.consumeBatch 1 (\_ -> false)
+      let _ = CfQueue.consumeBatch 1 (\_ -> false)
+      let _ = CfQueue.consumeBatch 10 (\_ -> true)
+      let _ = CfQueue.deadLetterCount ()
+      ()
+    )
+      |> Effect.provide CfQueueMemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  -- CfDurableObjectMemoryLayer
+  let _ =
+    (
+      let _ = CfDurableObject.storagePut "k1" "v1"
+      let _ = CfDurableObject.storagePut "x2" "v2"
+      let _ = CfDurableObject.storageList "k"
+      let _ = CfDurableObject.storageList ""
+      let _ = CfDurableObject.storageDelete "k1"
+      let _ = assertCfErr (\() -> CfDurableObject.hibernateWebSocket "missing")
+      let _ = assertCfErr (\() -> CfDurableObject.wakeWebSocket "missing")
+      let _ = assertCfErr (\() -> CfDurableObject.sendWebSocket "missing" "hi")
+      let _ = CfDurableObject.closeWebSocket "missing"
+      let _ = withScopedDoWebSocket "s1" "t" (\_ -> true)
+      let _ = assertCfErr (\() -> CfDurableObject.hibernateWebSocket "s1")
+      let _ = assertCfErr (\() -> CfDurableObject.wakeWebSocket "s1")
+      let _ = assertCfErr (\() -> CfDurableObject.sendWebSocket "s1" "hi")
+      let _ = CfDurableObject.acceptWebSocket "s2" "t"
+      let _ = CfDurableObject.hibernateWebSocket "s2"
+      let _ = CfDurableObject.hibernatedWebSocketCount ()
+      let _ = CfDurableObject.activeWebSocketCount ()
+      let _ = CfDurableObject.getWebSocket "s2"
+      ()
+    )
+      |> Effect.provide CfDurableObjectMemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  -- CfWorkflowMemoryLayer
+  let _ =
+    (
+      let _ = CfWorkflow.createInstance "wf1" "w"
+      let _ = assertCfErr (\() -> CfWorkflow.createInstance "wf1" "w")
+      let _ = assertCfErr (\() -> CfWorkflow.stepDo "missing" "s" (\() -> "x"))
+      let _ = assertCfErr (\() -> CfWorkflow.stepSleep "missing" 1)
+      let _ = assertCfErr (\() -> CfWorkflow.stepSleep "wf1" (-1))
+      let _ = CfWorkflow.stepDo "wf1" "s1" (\() -> "ok")
+      let _ = CfWorkflow.stepDo "wf1" "s1" (\() -> "cached")
+      let _ = CfWorkflow.stepSleep "wf1" 10
+      let _ = CfWorkflow.failInstance "wf1" "boom"
+      let _ = CfWorkflow.stepExecutionCount "wf1"
+      ()
+    )
+      |> Effect.provide CfWorkflowMemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  -- CfAiMemoryLayer + CfAiAsLanguageModelLayer error paths
+  let _ =
+    (
+      let _ = CfAi.runText "m" []
+      let _ = CfAi.runStructured "m" [@ai.userMsg "plain text"] (\j -> @ai.decodeReqString j "reply")
+      let _ = assertCfErr (\() -> CfAi.runStructured "m" [@ai.userMsg "{bad"] (\j -> @ai.decodeReqString j "x"))
+      let _ = assertCfErr (\() -> CfAi.runStructured "m" [@ai.userMsg "{}"] (\j -> @ai.decodeReqString j "missing"))
+      let _ = CfAi.embed "m" "ab"
+      let _ =
+        match @stream.runCollect (mapStreamCfToAi (@stream.fromList ["hi"])) with
+          | @result.Ok _ -> ()
+          | @result.Err _ -> ()
+      let _ =
+        match @stream.runCollect (mapStreamCfToAi (@stream.fail (cfErrorMake AiError "AI" "sf"))) with
+          | @result.Err _ -> ()
+          | @result.Ok _ -> ()
+      ()
+    )
+      |> Effect.provide CfAiMemoryLayer
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+
+  let _ =
+    (
+      let _ = (@ai.LanguageModel.generateText [@ai.userMsg "x"]) |> catch | @ai.AiError { code = _, message = _ } -> ""
+      let _ = (@ai.LanguageModel.generateStructured [@ai.userMsg "x"] (\j -> @ai.decodeReqString j "x")) |> catch | @ai.AiError { code = _, message = _ } -> ""
+      let _ =
+        (let _ = @ai.LanguageModel.streamText [@ai.userMsg "x"]
+         true)
+          |> catch | @ai.AiError { code = _, message = _ } -> false
+      ()
+    )
+      |> Effect.provide (FailingCfAiLayer |> Layer.provideMerge CfAiAsLanguageModelLayer)
+
+  -- CfEmailMemoryLayer + CfRateLimitMemoryLayer + CfServiceBindingMemoryLayer
+  let _ =
+    (
+      let _ = assertCfErr (\() -> CfEmail.send (CfEmailMessage { fromAddr = "a@b", toAddr = "bad", subject = "s", body = "b" }))
+      let _ = assertCfErr (\() -> CfEmail.send (CfEmailMessage { fromAddr = "a@b", toAddr = "", subject = "s", body = "b" }))
+      ()
+    )
+      |> Effect.provide CfEmailMemoryLayer
+  let _ =
+    (
+      let _ = CfRateLimit.check "k"
+      let _ = CfRateLimit.check "k"
+      let _ = CfRateLimit.resetKey "k"
+      ()
+    )
+      |> Effect.provide (ZeroRateLimitConfig |> Layer.provideMerge CfRateLimitMemoryLayer)
+      |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> ()
+  let _ =
+    (
+      let req = cfRequestGet "https://example.invalid/" "r"
+      let _ = assertCfErr (\() -> CfServiceBinding.fetch "missing" req)
+      let _ = CfServiceBinding.registerHandler "oksvc" (\_ -> cfTextResponse 200 "ok")
+      let _ = (CfServiceBinding.fetch "oksvc" req) |> catch | CfError { kind = _, code = _, binding = _, message = _, status = _ } -> cfTextResponse 500 ""
+      let _ = assertCfErr (\() -> CfServiceBinding.passthrough "missing" req)
+      let _ = CfServiceBinding.registeredServices ()
+      ()
+    )
+      |> Effect.provide CfServiceBindingMemoryLayer
+  @test.assertTrue true

@@ -32,6 +32,7 @@ record PgoState {
   lenVars : MutableMap String String,
   mutLenVars : MutableMap String Int,
   invalidatedLenVars : MutableMap String Int,
+  lenEpoch : Ref,
   lenOfLocal : MutableMap String String,
   paramRefiTags : List String,
   props : List @prove.Prop
@@ -58,6 +59,7 @@ fn newPgoState () =
     lenVars = @mutableMap.new (),
     mutLenVars = @mutableMap.new (),
     invalidatedLenVars = @mutableMap.new (),
+    lenEpoch = @ref.new 0,
     lenOfLocal = @mutableMap.new (),
     paramRefiTags = [],
     props = []
@@ -173,6 +175,7 @@ fn cloneState st =
     lenVars = cloneStrMap st.lenVars,
     mutLenVars = cloneIntMapPgo st.mutLenVars,
     invalidatedLenVars = cloneIntMapPgo st.invalidatedLenVars,
+    lenEpoch = st.lenEpoch,
     lenOfLocal = cloneStrMap st.lenOfLocal,
     paramRefiTags = st.paramRefiTags,
     props = cloneProps st.props
@@ -191,17 +194,39 @@ fn clearLocalFacts st dst =
   let _ = @mutableMap.remove st.lenVars k
   @mutableMap.remove st.lenOfLocal k
 
+fn copyIntKeysIfAbsent : MutableMap String Int -> List String -> Int -> Int -> MutableMap String Int -> Unit
+fn copyIntKeysIfAbsent src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = if @mutableMap.has dst k then () else @mutableMap.set dst k (@mutableMap.getOr src k 1)
+    copyIntKeysIfAbsent src ks (i + 1) n dst
+
+fn mergeMutInvalidations : PgoState -> PgoState -> Unit
+fn mergeMutInvalidations parent child =
+  let mks = @mutableMap.keys child.mutLenVars
+  let _ = copyIntKeysIfAbsent child.mutLenVars mks 0 (@list.len mks) parent.mutLenVars
+  let iks = @mutableMap.keys child.invalidatedLenVars
+  copyIntKeysIfAbsent child.invalidatedLenVars iks 0 (@list.len iks) parent.invalidatedLenVars
+
 fn rootLenVar : PgoState -> Int -> String
 fn rootLenVar st localId =
   let k = @int.toString localId
-  if @mutableMap.has st.lenVars k then
-    @mutableMap.getOr st.lenVars k ""
+  let baseRoot =
+    if @mutableMap.has st.aliasRoot k then @mutableMap.getOr st.aliasRoot k ("l_" ++ k)
+    else "l_" ++ k
+  let baseLv = "__len_" ++ baseRoot
+  let curLv = if @mutableMap.has st.lenVars k then @mutableMap.getOr st.lenVars k "" else ""
+  if @str.len curLv > 0 && not (@mutableMap.has st.invalidatedLenVars curLv) then
+    curLv
+  else if @str.len curLv == 0 && not (@mutableMap.has st.invalidatedLenVars baseLv) then
+    let _ = @mutableMap.set st.lenVars k baseLv
+    baseLv
   else
-    let root =
-      if @mutableMap.has st.aliasRoot k then @mutableMap.getOr st.aliasRoot k ("l_" ++ k)
-      else "l_" ++ k
-    let lv = "__len_" ++ root
+    let ep = @ref.inc st.lenEpoch
+    let lv = baseLv ++ "_e" ++ @int.toString ep
     let _ = @mutableMap.set st.lenVars k lv
+    let _ = @mutableMap.set st.mutLenVars lv 1
     lv
 
 fn markMutLenVar : PgoState -> Int -> Unit
@@ -273,6 +298,7 @@ fn addProp st p =
     lenVars = st.lenVars,
     mutLenVars = st.mutLenVars,
     invalidatedLenVars = st.invalidatedLenVars,
+    lenEpoch = st.lenEpoch,
     lenOfLocal = st.lenOfLocal,
     paramRefiTags = st.paramRefiTags,
     props = appendPropCapped st.props p
@@ -308,6 +334,13 @@ fn checkBoundsProved st bufLocal idxLocal =
       let ge0 = @prove.proveGoalBounded st.props (@prove.PGe idxLin (@prove.linConst 0))
       if not ge0 then false
       else @prove.proveGoalBounded st.props (@prove.PLt idxLin lenLin)
+
+fn isMutContainerCtor : String -> Bool
+fn isMutContainerCtor name =
+  name == "mutableArray.new" || name == "mutableArray.withCapacity" ||
+  name == "mutableArray.fromArray" || name == "mutableArray.fromList" ||
+  name == "mutableBuffer.new" || name == "mutableBuffer.withCapacity" ||
+  name == "mutableBuffer.fromString"
 
 fn isMutContainerBuiltin : String -> Bool
 fn isMutContainerBuiltin name =
@@ -447,122 +480,150 @@ fn scanStmtsCallSites callerSym stmts lo hi st callMap =
 fn scanOneStmtCallSite : String -> MirStmt -> Int -> PgoState -> MutableMap String (MutableArray CallSiteArgs) -> PgoState
 fn scanOneStmtCallSite callerSym s i st callMap =
   match s with
-        | MAssignCopy dst src ->
-          let _ = clearLocalFacts st dst
-          let _ =
-            match src with
-              | PParam p ->
-                let pk = "p_" ++ @int.toString p
-                let dk = @int.toString dst
-                let _ = @mutableMap.set st.linEnv dk (@prove.linVar pk)
-                let _ = @mutableMap.set st.aliasRoot dk pk
-                let _ = @mutableMap.set st.lenVars dk ("__len_" ++ pk)
-                if p < @list.len st.paramRefiTags then
-                  let rtag = @list.get st.paramRefiTags p
-                  if @str.len rtag > 0 then @mutableMap.set st.refiTags dk rtag else ()
-                else ()
-              | PLocal sl ->
-                let sk = @int.toString sl
-                let dk = @int.toString dst
-                let root = if @mutableMap.has st.aliasRoot sk then @mutableMap.getOr st.aliasRoot sk ("l_" ++ sk) else "l_" ++ sk
-                let _ = @mutableMap.set st.aliasRoot dk root
-                let _ = if @mutableMap.has st.linEnv sk then @mutableMap.set st.linEnv dk (@mutableMap.getOr st.linEnv sk (@prove.linConst 0)) else ()
-                let _ = if @mutableMap.has st.constInts sk then @mutableMap.set st.constInts dk (@mutableMap.getOr st.constInts sk 0) else ()
-                let _ = if @mutableMap.has st.constBools sk then @mutableMap.set st.constBools dk (@mutableMap.getOr st.constBools sk false) else ()
-                let _ = if @mutableMap.has st.boolProps sk then @mutableMap.set st.boolProps dk (@mutableMap.getOr st.boolProps sk @prove.PTrue) else ()
-                let _ = if @mutableMap.has st.lenVars sk then @mutableMap.set st.lenVars dk (@mutableMap.getOr st.lenVars sk "") else ()
-                if @mutableMap.has st.lenOfLocal sk then @mutableMap.set st.lenOfLocal dk (@mutableMap.getOr st.lenOfLocal sk "") else ()
-              | _ -> ()
-          st
-        | MConstInt dst v ->
-          let _ = clearLocalFacts st dst
-          let dk = @int.toString dst
-          let _ = @mutableMap.set st.constInts dk v
-          let _ = if isSafePgoConst v then @mutableMap.set st.linEnv dk (@prove.linConst v) else ()
-          st
-        | MConstBool dst b ->
-          let _ = clearLocalFacts st dst
-          let dk = @int.toString dst
-          let _ = @mutableMap.set st.constBools dk b
-          let _ = @mutableMap.set st.boolProps dk (if b then @prove.PTrue else @prove.PFalse)
-          st
-        | MBinary dst op l r ->
-          let _ = clearLocalFacts st dst
-          updateStateForBinary st dst op l r
-        | MBinarySafe dst op l r ->
-          let _ = clearLocalFacts st dst
-          updateStateForBinary st dst op l r
-        | MUnary dst op x ->
-          let _ = clearLocalFacts st dst
-          updateStateForUnary st dst op x
-        | MCallBuiltin dst name args _ ->
-          let _ = clearLocalFacts st dst
-          let _ =
-            if isMutContainerBuiltin name && @list.len args >= 1 then
-              markMutLenVar st (@list.get args 0)
+    | MAssignCopy dst src ->
+      let _ = clearLocalFacts st dst
+      let _ =
+        match src with
+          | PParam p ->
+            let pk = "p_" ++ @int.toString p
+            let dk = @int.toString dst
+            let _ = @mutableMap.set st.linEnv dk (@prove.linVar pk)
+            let _ = @mutableMap.set st.aliasRoot dk pk
+            let _ = @mutableMap.set st.lenVars dk ("__len_" ++ pk)
+            if p < @list.len st.paramRefiTags then
+              let rtag = @list.get st.paramRefiTags p
+              if @str.len rtag > 0 then @mutableMap.set st.refiTags dk rtag else ()
             else ()
-          let _ =
-            if isLenBuiltin name && @list.len args == 1 then
-              let lv = rootLenVar st (@list.get args 0)
-              let _ = if isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
-              let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
-              @mutableMap.set st.lenOfLocal (@int.toString dst) lv
-            else if isMutResizeBuiltin name && @list.len args >= 1 then
-              let _ = invalidateMutLen st (@list.get args 0)
-              invalidateAllMutLenVars st
-            else if not (isSafeReadBuiltin name) then
-              let _ = invalidateIfMutList st args 0 (@list.len args)
-              invalidateAllMutLenVars st
-            else ()
-          st
-        | MCallDirect dst sym args _ ->
-          let _ = recordCallSite callMap sym callerSym args i st
+          | PLocal sl ->
+            let sk = @int.toString sl
+            let dk = @int.toString dst
+            let root = if @mutableMap.has st.aliasRoot sk then @mutableMap.getOr st.aliasRoot sk ("l_" ++ sk) else "l_" ++ sk
+            let _ = @mutableMap.set st.aliasRoot dk root
+            let _ = if @mutableMap.has st.linEnv sk then @mutableMap.set st.linEnv dk (@mutableMap.getOr st.linEnv sk (@prove.linConst 0)) else ()
+            let _ = if @mutableMap.has st.constInts sk then @mutableMap.set st.constInts dk (@mutableMap.getOr st.constInts sk 0) else ()
+            let _ = if @mutableMap.has st.constBools sk then @mutableMap.set st.constBools dk (@mutableMap.getOr st.constBools sk false) else ()
+            let _ = if @mutableMap.has st.boolProps sk then @mutableMap.set st.boolProps dk (@mutableMap.getOr st.boolProps sk @prove.PTrue) else ()
+            let _ = if @mutableMap.has st.lenVars sk then @mutableMap.set st.lenVars dk (@mutableMap.getOr st.lenVars sk "") else ()
+            if @mutableMap.has st.lenOfLocal sk then @mutableMap.set st.lenOfLocal dk (@mutableMap.getOr st.lenOfLocal sk "") else ()
+          | _ -> ()
+      st
+    | MConstInt dst v ->
+      let _ = clearLocalFacts st dst
+      let dk = @int.toString dst
+      let _ = @mutableMap.set st.constInts dk v
+      let _ = if isSafePgoConst v then @mutableMap.set st.linEnv dk (@prove.linConst v) else ()
+      st
+    | MConstBool dst b ->
+      let _ = clearLocalFacts st dst
+      let dk = @int.toString dst
+      let _ = @mutableMap.set st.constBools dk b
+      let _ = @mutableMap.set st.boolProps dk (if b then @prove.PTrue else @prove.PFalse)
+      st
+    | MBinary dst op l r ->
+      let _ = clearLocalFacts st dst
+      updateStateForBinary st dst op l r
+    | MBinarySafe dst op l r ->
+      let _ = clearLocalFacts st dst
+      updateStateForBinary st dst op l r
+    | MUnary dst op x ->
+      let _ = clearLocalFacts st dst
+      updateStateForUnary st dst op x
+    | MCallBuiltin dst name args _ ->
+      let _ = clearLocalFacts st dst
+      let _ =
+        if isMutContainerCtor name then
+          markMutLenVar st dst
+        else if isMutContainerBuiltin name && @list.len args >= 1 then
+          markMutLenVar st (@list.get args 0)
+        else ()
+      let _ =
+        if isLenBuiltin name && @list.len args == 1 then
+          let lv = rootLenVar st (@list.get args 0)
+          let _ = if isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
+          let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
+          @mutableMap.set st.lenOfLocal (@int.toString dst) lv
+        else if isMutResizeBuiltin name && @list.len args >= 1 then
+          let _ = invalidateMutLen st (@list.get args 0)
+          invalidateAllMutLenVars st
+        else if not (isSafeReadBuiltin name) then
           let _ = invalidateIfMutList st args 0 (@list.len args)
-          let _ = invalidateAllMutLenVars st
-          let _ = clearLocalFacts st dst
-          st
-        | MIf cond tb eb dst tv ev ->
-          let ck = @int.toString cond
-          let tSt = cloneState st
-          let eSt = cloneState st
-          let tSt2 = if @mutableMap.has st.boolProps ck then addProp tSt (@mutableMap.getOr st.boolProps ck @prove.PTrue) else tSt
-          let eSt2 = if @mutableMap.has st.boolProps ck then addProp eSt (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue)) else eSt
-          let endTb = scanStmtsCallSites callerSym tb 0 (@list.len tb) tSt2 callMap
-          let endEb = scanStmtsCallSites callerSym eb 0 (@list.len eb) eSt2 callMap
-          let _ = clearLocalFacts st dst
-          let _ = preserveShortCircuitBoolProp st cond dst endTb tb endEb eb tv ev
-          st
-        | MMatch _ arms dst ->
-          let _ = scanMatchArmsCallSites callerSym arms 0 (@list.len arms) st callMap
-          let _ = clearLocalFacts st dst
-          st
-        | MCatch tb _ _ arms dst ->
-          let _ = scanStmtsCallSites callerSym tb 0 (@list.len tb) (cloneState st) callMap
-          let _ = scanCatchArmsCallSites callerSym arms 0 (@list.len arms) st callMap
-          let _ = clearLocalFacts st dst
-          st
-        | MWithLayerEnv _ _ _ body ->
-          let _ = scanStmtsCallSites callerSym body 0 (@list.len body) (cloneState st) callMap
-          st
-        | MStripMinedLoop idxL _ _ _ _ body ->
-          let _ = scanStmtsCallSites callerSym body 0 (@list.len body) (cloneState st) callMap
-          let _ = invalidateAllMutLenVars st
-          let _ = clearLocalFacts st idxL
-          st
-        | MSimdExtractLane dst _ _ _ ->
-          let _ = clearLocalFacts st dst
-          st
-        | MSimdReduce dst _ _ _ _ ->
-          let _ = clearLocalFacts st dst
-          st
-        | _ -> st
+          invalidateAllMutLenVars st
+        else ()
+      st
+    | MCallDirect dst sym args _ ->
+      let _ = recordCallSite callMap sym callerSym args i st
+      let _ = invalidateIfMutList st args 0 (@list.len args)
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st dst
+      st
+    | MCallClosure dst _ args _ ->
+      let _ = invalidateIfMutList st args 0 (@list.len args)
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st dst
+      st
+    | MCallForeign dst _ _args _ ->
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st dst
+      st
+    | MCallForeignTs dst _ _args _ _ ->
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st dst
+      st
+    | MCallForeignSwift dst _ _args _ _ ->
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st dst
+      st
+    | MCallForeignKotlin dst _ _args _ _ ->
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st dst
+      st
+    | MIf cond tb eb dst tv ev ->
+      let ck = @int.toString cond
+      let tSt = cloneState st
+      let eSt = cloneState st
+      let tSt2 = if @mutableMap.has st.boolProps ck then addProp tSt (@mutableMap.getOr st.boolProps ck @prove.PTrue) else tSt
+      let eSt2 = if @mutableMap.has st.boolProps ck then addProp eSt (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue)) else eSt
+      let endTb = scanStmtsCallSites callerSym tb 0 (@list.len tb) tSt2 callMap
+      let endEb = scanStmtsCallSites callerSym eb 0 (@list.len eb) eSt2 callMap
+      let _ = mergeMutInvalidations st endTb
+      let _ = mergeMutInvalidations st endEb
+      let _ = clearLocalFacts st dst
+      let _ = preserveShortCircuitBoolProp st cond dst endTb tb endEb eb tv ev
+      st
+    | MMatch _ arms dst ->
+      let _ = scanMatchArmsCallSites callerSym arms 0 (@list.len arms) st callMap
+      let _ = clearLocalFacts st dst
+      st
+    | MCatch tb _ _ arms dst ->
+      let endTb = scanStmtsCallSites callerSym tb 0 (@list.len tb) (cloneState st) callMap
+      let _ = mergeMutInvalidations st endTb
+      let _ = scanCatchArmsCallSites callerSym arms 0 (@list.len arms) st callMap
+      let _ = clearLocalFacts st dst
+      st
+    | MWithLayerEnv _ _ _ body ->
+      let endBody = scanStmtsCallSites callerSym body 0 (@list.len body) (cloneState st) callMap
+      let _ = mergeMutInvalidations st endBody
+      st
+    | MStripMinedLoop idxL _ _ _ _ body ->
+      let _ = scanStmtsCallSites callerSym body 0 (@list.len body) (cloneState st) callMap
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st idxL
+      st
+    | MSimdExtractLane dst _ _ _ ->
+      let _ = clearLocalFacts st dst
+      st
+    | MSimdReduce dst _ _ _ _ ->
+      let _ = clearLocalFacts st dst
+      st
+    | _ -> st
 
 fn scanMatchArmsCallSites : String -> List MirMatchArm -> Int -> Int -> PgoState -> MutableMap String (MutableArray CallSiteArgs) -> Unit
 fn scanMatchArmsCallSites callerSym arms i n st callMap =
   if i >= n then ()
   else
     let b = (@list.get arms i).body
-    let _ = scanStmtsCallSites callerSym b 0 (@list.len b) (cloneState st) callMap
+    let endArm = scanStmtsCallSites callerSym b 0 (@list.len b) (cloneState st) callMap
+    let _ = mergeMutInvalidations st endArm
     scanMatchArmsCallSites callerSym arms (i + 1) n st callMap
 
 fn scanCatchArmsCallSites : String -> List MirCatchArm -> Int -> Int -> PgoState -> MutableMap String (MutableArray CallSiteArgs) -> Unit
@@ -570,7 +631,8 @@ fn scanCatchArmsCallSites callerSym arms i n st callMap =
   if i >= n then ()
   else
     let b = (@list.get arms i).body
-    let _ = scanStmtsCallSites callerSym b 0 (@list.len b) (cloneState st) callMap
+    let endArm = scanStmtsCallSites callerSym b 0 (@list.len b) (cloneState st) callMap
+    let _ = mergeMutInvalidations st endArm
     scanCatchArmsCallSites callerSym arms (i + 1) n st callMap
 
 fn recordCallSite : MutableMap String (MutableArray CallSiteArgs) -> String -> String -> List Int -> Int -> PgoState -> Unit
@@ -969,7 +1031,8 @@ fn rewriteMatchArms pctx arms i n st out =
   if i >= n then @mutableArray.toList out
   else
     let arm = @list.get arms i
-    let (b2, _) = rewriteStmts pctx arm.body (cloneState st)
+    let (b2, endArm) = rewriteStmts pctx arm.body (cloneState st)
+    let _ = mergeMutInvalidations st endArm
     let _ = @mutableArray.push out (MirMatchArm { cond = arm.cond, binds = arm.binds, body = b2, resultVal = arm.resultVal })
     rewriteMatchArms pctx arms (i + 1) n st out
 
@@ -978,7 +1041,8 @@ fn rewriteCatchArms pctx arms i n st out =
   if i >= n then @mutableArray.toList out
   else
     let arm = @list.get arms i
-    let (b2, _) = rewriteStmts pctx arm.body (cloneState st)
+    let (b2, endArm) = rewriteStmts pctx arm.body (cloneState st)
+    let _ = mergeMutInvalidations st endArm
     let _ = @mutableArray.push out (MirCatchArm {
       hasTag = arm.hasTag,
       errorTag = arm.errorTag,
@@ -1051,255 +1115,261 @@ fn rewriteStmtsLoop pctx stmts lo hi st out =
 fn rewriteOneStmt : PgoCtx -> MirStmt -> PgoState -> MutableArray MirStmt -> PgoState
 fn rewriteOneStmt pctx s st out =
   match s with
-        | MAssignCopy dst src ->
-          let _ = clearLocalFacts st dst
-          let _ =
-            match src with
-              | PParam p ->
-                let pk = "p_" ++ @int.toString p
-                let dk = @int.toString dst
-                let _ = @mutableMap.set st.linEnv dk (@prove.linVar pk)
-                let _ = @mutableMap.set st.aliasRoot dk pk
-                let _ = @mutableMap.set st.lenVars dk ("__len_" ++ pk)
-                if p < @list.len st.paramRefiTags then
-                  let rtag = @list.get st.paramRefiTags p
-                  if @str.len rtag > 0 then @mutableMap.set st.refiTags dk rtag else ()
-                else ()
-              | PLocal sl ->
-                let sk = @int.toString sl
-                let dk = @int.toString dst
-                let root = if @mutableMap.has st.aliasRoot sk then @mutableMap.getOr st.aliasRoot sk ("l_" ++ sk) else "l_" ++ sk
-                let _ = @mutableMap.set st.aliasRoot dk root
-                let _ = if @mutableMap.has st.linEnv sk then @mutableMap.set st.linEnv dk (@mutableMap.getOr st.linEnv sk (@prove.linConst 0)) else ()
-                let _ = if @mutableMap.has st.constInts sk then @mutableMap.set st.constInts dk (@mutableMap.getOr st.constInts sk 0) else ()
-                let _ = if @mutableMap.has st.constBools sk then @mutableMap.set st.constBools dk (@mutableMap.getOr st.constBools sk false) else ()
-                let _ = if @mutableMap.has st.boolProps sk then @mutableMap.set st.boolProps dk (@mutableMap.getOr st.boolProps sk @prove.PTrue) else ()
-                let _ = if @mutableMap.has st.knownTags sk then @mutableMap.set st.knownTags dk (@mutableMap.getOr st.knownTags sk 0) else ()
-                let _ = if @mutableMap.has st.refiTags sk then @mutableMap.set st.refiTags dk (@mutableMap.getOr st.refiTags sk "") else ()
-                let _ = if @mutableMap.has st.lenVars sk then @mutableMap.set st.lenVars dk (@mutableMap.getOr st.lenVars sk "") else ()
-                if @mutableMap.has st.lenOfLocal sk then @mutableMap.set st.lenOfLocal dk (@mutableMap.getOr st.lenOfLocal sk "") else ()
-              | _ -> ()
-          let _ = @mutableArray.push out s
-          st
-        | MConstInt dst v ->
-          let _ = clearLocalFacts st dst
-          let dk = @int.toString dst
-          let _ = @mutableMap.set st.constInts dk v
-          let _ = if isSafePgoConst v then @mutableMap.set st.linEnv dk (@prove.linConst v) else ()
-          let _ = @mutableArray.push out s
-          st
-        | MConstBool dst b ->
-          let _ = clearLocalFacts st dst
-          let dk = @int.toString dst
-          let _ = @mutableMap.set st.constBools dk b
-          let _ = @mutableMap.set st.boolProps dk (if b then @prove.PTrue else @prove.PFalse)
-          let _ = @mutableArray.push out s
-          st
-        | MUnary dst op x ->
-          let _ = clearLocalFacts st dst
-          let _ = @mutableArray.push out s
-          updateStateForUnary st dst op x
-        | MBinary dst op l r ->
-          let isDivMod =
-            match op with
-              | @syn.OpDiv -> true
-              | @syn.OpMod -> true
-              | _ -> false
-          let _ =
-            if isDivMod && checkNonZeroFast st r then
-              @mutableArray.push out (MBinarySafe dst op l r)
-            else
-              @mutableArray.push out s
-          let _ = clearLocalFacts st dst
-          updateStateForBinary st dst op l r
-        | MBinarySafe dst op l r ->
-          let _ = clearLocalFacts st dst
-          let _ = @mutableArray.push out s
-          updateStateForBinary st dst op l r
-        | MMakeBox dst _ tag _ ->
-          let _ = clearLocalFacts st dst
-          let _ = @mutableMap.set st.knownTags (@int.toString dst) tag
-          let _ = @mutableArray.push out s
-          st
-        | MBoxTag dst target ->
-          let _ = clearLocalFacts st dst
-          let tk = @int.toString target
-          let _ =
-            if @mutableMap.has st.knownTags tk then
-              let t = @mutableMap.getOr st.knownTags tk 0
-              let dk = @int.toString dst
-              let _ = @mutableMap.set st.constInts dk t
-              @mutableMap.set st.linEnv dk (@prove.linConst t)
-            else ()
-          let _ = @mutableArray.push out s
-          st
-        | MBoxGet dst _ _ ->
-          let _ = clearLocalFacts st dst
-          let _ = @mutableArray.push out s
-          st
-        | MCallBuiltin dst name args envVar ->
-          let _ = clearLocalFacts st dst
-          let _ =
-            if isMutContainerBuiltin name && @list.len args >= 1 then
-              markMutLenVar st (@list.get args 0)
-            else ()
-          let _ =
-            if isBoundsCheckedBuiltin name && @list.len args >= 2 && checkBoundsProved st (@list.get args 0) (@list.get args 1) then
-              @mutableArray.push out (MCallBuiltinUnchecked dst name args envVar)
-            else
-              @mutableArray.push out s
-          let _ =
-            if isLenBuiltin name && @list.len args == 1 then
-              let lv = rootLenVar st (@list.get args 0)
-              let _ = if isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
-              let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
-              let _ = @mutableMap.set st.lenOfLocal (@int.toString dst) lv
-              ()
-            else if isMutResizeBuiltin name && @list.len args >= 1 then
-              let _ = invalidateMutLen st (@list.get args 0)
-              invalidateAllMutLenVars st
-            else if not (isSafeReadBuiltin name) then
-              let _ = invalidateIfMutList st args 0 (@list.len args)
-              invalidateAllMutLenVars st
-            else ()
-          if isLenBuiltin name && @list.len args == 1 then
+    | MAssignCopy dst src ->
+      let _ = clearLocalFacts st dst
+      let _ =
+        match src with
+          | PParam p ->
+            let pk = "p_" ++ @int.toString p
             let dk = @int.toString dst
-            let lv = @mutableMap.getOr st.lenOfLocal dk ""
-            if @str.len lv > 0 then addProp st (@prove.PGe (@prove.linVar lv) (@prove.linConst 0))
-            else st
-          else st
-        | MCallBuiltinUnchecked dst _ _ _ ->
-          let _ = clearLocalFacts st dst
-          let _ = @mutableArray.push out s
-          st
-        | MCallDirect dst sym args _ ->
-          let _ = clearLocalFacts st dst
-          let elided = checkRefiDecoderElide pctx st dst sym args
-          let _ =
-            if elided then
-              @mutableArray.push out (MAssignCopy dst (PLocal (@list.get args 0)))
-            else
-              let _ = @mutableArray.push out s
-              let _ =
-                if @mutableMap.has pctx.fnProofs sym then
-                  let fmeta = @mutableMap.getOr pctx.fnProofs sym (emptyFnProofMeta ())
-                  if @str.len fmeta.retRefiTag > 0 then
-                    @mutableMap.set st.refiTags (@int.toString dst) fmeta.retRefiTag
-                  else ()
-                else ()
-              let _ = invalidateIfMutList st args 0 (@list.len args)
-              invalidateAllMutLenVars st
-          st
-        | MCallClosure dst _ args _ ->
-          let _ = clearLocalFacts st dst
+            let _ = @mutableMap.set st.linEnv dk (@prove.linVar pk)
+            let _ = @mutableMap.set st.aliasRoot dk pk
+            let _ = @mutableMap.set st.lenVars dk ("__len_" ++ pk)
+            if p < @list.len st.paramRefiTags then
+              let rtag = @list.get st.paramRefiTags p
+              if @str.len rtag > 0 then @mutableMap.set st.refiTags dk rtag else ()
+            else ()
+          | PLocal sl ->
+            let sk = @int.toString sl
+            let dk = @int.toString dst
+            let root = if @mutableMap.has st.aliasRoot sk then @mutableMap.getOr st.aliasRoot sk ("l_" ++ sk) else "l_" ++ sk
+            let _ = @mutableMap.set st.aliasRoot dk root
+            let _ = if @mutableMap.has st.linEnv sk then @mutableMap.set st.linEnv dk (@mutableMap.getOr st.linEnv sk (@prove.linConst 0)) else ()
+            let _ = if @mutableMap.has st.constInts sk then @mutableMap.set st.constInts dk (@mutableMap.getOr st.constInts sk 0) else ()
+            let _ = if @mutableMap.has st.constBools sk then @mutableMap.set st.constBools dk (@mutableMap.getOr st.constBools sk false) else ()
+            let _ = if @mutableMap.has st.boolProps sk then @mutableMap.set st.boolProps dk (@mutableMap.getOr st.boolProps sk @prove.PTrue) else ()
+            let _ = if @mutableMap.has st.knownTags sk then @mutableMap.set st.knownTags dk (@mutableMap.getOr st.knownTags sk 0) else ()
+            let _ = if @mutableMap.has st.refiTags sk then @mutableMap.set st.refiTags dk (@mutableMap.getOr st.refiTags sk "") else ()
+            let _ = if @mutableMap.has st.lenVars sk then @mutableMap.set st.lenVars dk (@mutableMap.getOr st.lenVars sk "") else ()
+            if @mutableMap.has st.lenOfLocal sk then @mutableMap.set st.lenOfLocal dk (@mutableMap.getOr st.lenOfLocal sk "") else ()
+          | _ -> ()
+      let _ = @mutableArray.push out s
+      st
+    | MConstInt dst v ->
+      let _ = clearLocalFacts st dst
+      let dk = @int.toString dst
+      let _ = @mutableMap.set st.constInts dk v
+      let _ = if isSafePgoConst v then @mutableMap.set st.linEnv dk (@prove.linConst v) else ()
+      let _ = @mutableArray.push out s
+      st
+    | MConstBool dst b ->
+      let _ = clearLocalFacts st dst
+      let dk = @int.toString dst
+      let _ = @mutableMap.set st.constBools dk b
+      let _ = @mutableMap.set st.boolProps dk (if b then @prove.PTrue else @prove.PFalse)
+      let _ = @mutableArray.push out s
+      st
+    | MUnary dst op x ->
+      let _ = clearLocalFacts st dst
+      let _ = @mutableArray.push out s
+      updateStateForUnary st dst op x
+    | MBinary dst op l r ->
+      let isDivMod =
+        match op with
+          | @syn.OpDiv -> true
+          | @syn.OpMod -> true
+          | _ -> false
+      let _ =
+        if isDivMod && checkNonZeroFast st r then
+          @mutableArray.push out (MBinarySafe dst op l r)
+        else
+          @mutableArray.push out s
+      let _ = clearLocalFacts st dst
+      updateStateForBinary st dst op l r
+    | MBinarySafe dst op l r ->
+      let _ = clearLocalFacts st dst
+      let _ = @mutableArray.push out s
+      updateStateForBinary st dst op l r
+    | MMakeBox dst _ tag _ ->
+      let _ = clearLocalFacts st dst
+      let _ = @mutableMap.set st.knownTags (@int.toString dst) tag
+      let _ = @mutableArray.push out s
+      st
+    | MBoxTag dst target ->
+      let _ = clearLocalFacts st dst
+      let tk = @int.toString target
+      let _ =
+        if @mutableMap.has st.knownTags tk then
+          let t = @mutableMap.getOr st.knownTags tk 0
+          let dk = @int.toString dst
+          let _ = @mutableMap.set st.constInts dk t
+          @mutableMap.set st.linEnv dk (@prove.linConst t)
+        else ()
+      let _ = @mutableArray.push out s
+      st
+    | MBoxGet dst _ _ ->
+      let _ = clearLocalFacts st dst
+      let _ = @mutableArray.push out s
+      st
+    | MCallBuiltin dst name args envVar ->
+      let _ = clearLocalFacts st dst
+      let _ =
+        if isMutContainerCtor name then
+          markMutLenVar st dst
+        else if isMutContainerBuiltin name && @list.len args >= 1 then
+          markMutLenVar st (@list.get args 0)
+        else ()
+      let _ =
+        if isBoundsCheckedBuiltin name && @list.len args >= 2 && checkBoundsProved st (@list.get args 0) (@list.get args 1) then
+          @mutableArray.push out (MCallBuiltinUnchecked dst name args envVar)
+        else
+          @mutableArray.push out s
+      let _ =
+        if isLenBuiltin name && @list.len args == 1 then
+          let lv = rootLenVar st (@list.get args 0)
+          let _ = if isMutLenBuiltin name then @mutableMap.set st.mutLenVars lv 1 else ()
+          let _ = @mutableMap.set st.linEnv (@int.toString dst) (@prove.linVar lv)
+          let _ = @mutableMap.set st.lenOfLocal (@int.toString dst) lv
+          ()
+        else if isMutResizeBuiltin name && @list.len args >= 1 then
+          let _ = invalidateMutLen st (@list.get args 0)
+          invalidateAllMutLenVars st
+        else if not (isSafeReadBuiltin name) then
           let _ = invalidateIfMutList st args 0 (@list.len args)
-          let _ = invalidateAllMutLenVars st
+          invalidateAllMutLenVars st
+        else ()
+      if isLenBuiltin name && @list.len args == 1 then
+        let dk = @int.toString dst
+        let lv = @mutableMap.getOr st.lenOfLocal dk ""
+        if @str.len lv > 0 then addProp st (@prove.PGe (@prove.linVar lv) (@prove.linConst 0))
+        else st
+      else st
+    | MCallBuiltinUnchecked dst _ _ _ ->
+      let _ = clearLocalFacts st dst
+      let _ = @mutableArray.push out s
+      st
+    | MCallDirect dst sym args _ ->
+      let _ = clearLocalFacts st dst
+      let elided = checkRefiDecoderElide pctx st dst sym args
+      let _ =
+        if elided then
+          @mutableArray.push out (MAssignCopy dst (PLocal (@list.get args 0)))
+        else
           let _ = @mutableArray.push out s
-          st
-        | MCallForeign dst _ _args _ ->
-          let _ = clearLocalFacts st dst
-          let _ = invalidateAllMutLenVars st
-          let _ = @mutableArray.push out s
-          st
-        | MCallForeignTs dst _ _args _ _ ->
-          let _ = clearLocalFacts st dst
-          let _ = invalidateAllMutLenVars st
-          let _ = @mutableArray.push out s
-          st
-        | MCallForeignSwift dst _ _args _ _ ->
-          let _ = clearLocalFacts st dst
-          let _ = invalidateAllMutLenVars st
-          let _ = @mutableArray.push out s
-          st
-        | MCallForeignKotlin dst _ _args _ _ ->
-          let _ = clearLocalFacts st dst
-          let _ = invalidateAllMutLenVars st
-          let _ = @mutableArray.push out s
-          st
-        | MIf cond tb eb dst tv ev ->
-          let ck = @int.toString cond
-          let provedTrue =
-            if @mutableMap.has st.constBools ck && @mutableMap.getOr st.constBools ck false then true
-            else if @mutableMap.has st.boolProps ck then
-              @prove.proveGoalBounded st.props (@mutableMap.getOr st.boolProps ck @prove.PFalse)
-            else false
-          let provedFalse =
-            if provedTrue then false
-            else if @mutableMap.has st.constBools ck && not (@mutableMap.getOr st.constBools ck true) then true
-            else if @mutableMap.has st.boolProps ck then
-              @prove.proveGoalBounded st.props (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue))
-            else false
-          if provedTrue then
-            let (tb2, endTb) = rewriteStmts pctx tb st
-            let _ = pushAllStmts tb2 0 (@list.len tb2) out
-            let _ = @mutableArray.push out (MAssignCopy dst (PLocal tv))
-            let _ = clearLocalFacts endTb dst
-            endTb
-          else if provedFalse then
-            let (eb2, endEb) = rewriteStmts pctx eb st
-            let _ = pushAllStmts eb2 0 (@list.len eb2) out
-            let _ = @mutableArray.push out (MAssignCopy dst (PLocal ev))
-            let _ = clearLocalFacts endEb dst
-            endEb
-          else
-            let tSt = cloneState st
-            let eSt = cloneState st
-            let tSt2 = if @mutableMap.has st.boolProps ck then addProp tSt (@mutableMap.getOr st.boolProps ck @prove.PTrue) else tSt
-            let eSt2 = if @mutableMap.has st.boolProps ck then addProp eSt (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue)) else eSt
-            let (tb2, endTb) = rewriteStmts pctx tb tSt2
-            let (eb2, endEb) = rewriteStmts pctx eb eSt2
-            let _ = @mutableArray.push out (MIf cond tb2 eb2 dst tv ev)
-            let _ = clearLocalFacts st dst
-            let _ = preserveShortCircuitBoolProp st cond dst endTb tb2 endEb eb2 tv ev
-            st
-        | MMatch scrut arms dst ->
-          let sk = @int.toString scrut
-          let hasInt = @mutableMap.has st.constInts sk
-          let ci = @mutableMap.getOr st.constInts sk 0
-          let hasBool = @mutableMap.has st.constBools sk
-          let cb = @mutableMap.getOr st.constBools sk false
-          let tag = if @mutableMap.has st.knownTags sk then @mutableMap.getOr st.knownTags sk (-1) else -1
-          let (matchedDef, chosen, surviving) = filterMatchArms arms 0 (@list.len arms) hasInt ci hasBool cb tag (@mutableArray.new ())
-          if matchedDef && @list.len surviving == 1 && allPathsSimple chosen.binds 0 (@list.len chosen.binds) then
-            let _ = emitPatBindsSimple chosen.binds 0 (@list.len chosen.binds) scrut out
-            let (b2, endArm) = rewriteStmts pctx chosen.body st
-            let _ = pushAllStmts b2 0 (@list.len b2) out
-            let _ = @mutableArray.push out (MAssignCopy dst (PLocal chosen.resultVal))
-            let _ = clearLocalFacts endArm dst
-            endArm
-          else
-            let armsToUse = if @list.len surviving > 0 then surviving else arms
-            let arms2 = rewriteMatchArms pctx armsToUse 0 (@list.len armsToUse) st (@mutableArray.new ())
-            let _ = @mutableArray.push out (MMatch scrut arms2 dst)
-            let _ = clearLocalFacts st dst
-            st
-        | MCatch tb tv errLocal arms dst ->
-          let (tb2, _) = rewriteStmts pctx tb (cloneState st)
-          let arms2 = rewriteCatchArms pctx arms 0 (@list.len arms) st (@mutableArray.new ())
-          let _ = @mutableArray.push out (MCatch tb2 tv errLocal arms2 dst)
-          let _ = clearLocalFacts st dst
-          st
-        | MWithLayerEnv ename penv layLoc body ->
-          let (b2, _) = rewriteStmts pctx body (cloneState st)
-          let _ = @mutableArray.push out (MWithLayerEnv ename penv layLoc b2)
-          st
-        | MStripMinedLoop idxL startL endL step chunk body ->
-          let (b2, _) = rewriteStmts pctx body (cloneState st)
-          let _ = @mutableArray.push out (MStripMinedLoop idxL startL endL step chunk b2)
-          let _ = invalidateAllMutLenVars st
-          let _ = clearLocalFacts st idxL
-          st
-        | MSimdExtractLane dst _ _ _ ->
-          let _ = @mutableArray.push out s
-          let _ = clearLocalFacts st dst
-          st
-        | MSimdReduce dst _ _ _ _ ->
-          let _ = @mutableArray.push out s
-          let _ = clearLocalFacts st dst
-          st
-        | _ ->
-          let _ = @mutableArray.push out s
-          st
+          let _ =
+            if @mutableMap.has pctx.fnProofs sym then
+              let fmeta = @mutableMap.getOr pctx.fnProofs sym (emptyFnProofMeta ())
+              if @str.len fmeta.retRefiTag > 0 then
+                @mutableMap.set st.refiTags (@int.toString dst) fmeta.retRefiTag
+              else ()
+            else ()
+          let _ = invalidateIfMutList st args 0 (@list.len args)
+          invalidateAllMutLenVars st
+      st
+    | MCallClosure dst _ args _ ->
+      let _ = clearLocalFacts st dst
+      let _ = invalidateIfMutList st args 0 (@list.len args)
+      let _ = invalidateAllMutLenVars st
+      let _ = @mutableArray.push out s
+      st
+    | MCallForeign dst _ _args _ ->
+      let _ = clearLocalFacts st dst
+      let _ = invalidateAllMutLenVars st
+      let _ = @mutableArray.push out s
+      st
+    | MCallForeignTs dst _ _args _ _ ->
+      let _ = clearLocalFacts st dst
+      let _ = invalidateAllMutLenVars st
+      let _ = @mutableArray.push out s
+      st
+    | MCallForeignSwift dst _ _args _ _ ->
+      let _ = clearLocalFacts st dst
+      let _ = invalidateAllMutLenVars st
+      let _ = @mutableArray.push out s
+      st
+    | MCallForeignKotlin dst _ _args _ _ ->
+      let _ = clearLocalFacts st dst
+      let _ = invalidateAllMutLenVars st
+      let _ = @mutableArray.push out s
+      st
+    | MIf cond tb eb dst tv ev ->
+      let ck = @int.toString cond
+      let provedTrue =
+        if @mutableMap.has st.constBools ck && @mutableMap.getOr st.constBools ck false then true
+        else if @mutableMap.has st.boolProps ck then
+          @prove.proveGoalBounded st.props (@mutableMap.getOr st.boolProps ck @prove.PFalse)
+        else false
+      let provedFalse =
+        if provedTrue then false
+        else if @mutableMap.has st.constBools ck && not (@mutableMap.getOr st.constBools ck true) then true
+        else if @mutableMap.has st.boolProps ck then
+          @prove.proveGoalBounded st.props (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue))
+        else false
+      if provedTrue then
+        let (tb2, endTb) = rewriteStmts pctx tb st
+        let _ = pushAllStmts tb2 0 (@list.len tb2) out
+        let _ = @mutableArray.push out (MAssignCopy dst (PLocal tv))
+        let _ = clearLocalFacts endTb dst
+        endTb
+      else if provedFalse then
+        let (eb2, endEb) = rewriteStmts pctx eb st
+        let _ = pushAllStmts eb2 0 (@list.len eb2) out
+        let _ = @mutableArray.push out (MAssignCopy dst (PLocal ev))
+        let _ = clearLocalFacts endEb dst
+        endEb
+      else
+        let tSt = cloneState st
+        let eSt = cloneState st
+        let tSt2 = if @mutableMap.has st.boolProps ck then addProp tSt (@mutableMap.getOr st.boolProps ck @prove.PTrue) else tSt
+        let eSt2 = if @mutableMap.has st.boolProps ck then addProp eSt (@prove.negateProp (@mutableMap.getOr st.boolProps ck @prove.PTrue)) else eSt
+        let (tb2, endTb) = rewriteStmts pctx tb tSt2
+        let (eb2, endEb) = rewriteStmts pctx eb eSt2
+        let _ = mergeMutInvalidations st endTb
+        let _ = mergeMutInvalidations st endEb
+        let _ = @mutableArray.push out (MIf cond tb2 eb2 dst tv ev)
+        let _ = clearLocalFacts st dst
+        let _ = preserveShortCircuitBoolProp st cond dst endTb tb2 endEb eb2 tv ev
+        st
+    | MMatch scrut arms dst ->
+      let sk = @int.toString scrut
+      let hasInt = @mutableMap.has st.constInts sk
+      let ci = @mutableMap.getOr st.constInts sk 0
+      let hasBool = @mutableMap.has st.constBools sk
+      let cb = @mutableMap.getOr st.constBools sk false
+      let tag = if @mutableMap.has st.knownTags sk then @mutableMap.getOr st.knownTags sk (-1) else -1
+      let (matchedDef, chosen, surviving) = filterMatchArms arms 0 (@list.len arms) hasInt ci hasBool cb tag (@mutableArray.new ())
+      if matchedDef && @list.len surviving == 1 && allPathsSimple chosen.binds 0 (@list.len chosen.binds) then
+        let _ = emitPatBindsSimple chosen.binds 0 (@list.len chosen.binds) scrut out
+        let (b2, endArm) = rewriteStmts pctx chosen.body st
+        let _ = pushAllStmts b2 0 (@list.len b2) out
+        let _ = @mutableArray.push out (MAssignCopy dst (PLocal chosen.resultVal))
+        let _ = clearLocalFacts endArm dst
+        endArm
+      else
+        let armsToUse = if @list.len surviving > 0 then surviving else arms
+        let arms2 = rewriteMatchArms pctx armsToUse 0 (@list.len armsToUse) st (@mutableArray.new ())
+        let _ = @mutableArray.push out (MMatch scrut arms2 dst)
+        let _ = clearLocalFacts st dst
+        st
+    | MCatch tb tv errLocal arms dst ->
+      let (tb2, endTb) = rewriteStmts pctx tb (cloneState st)
+      let _ = mergeMutInvalidations st endTb
+      let arms2 = rewriteCatchArms pctx arms 0 (@list.len arms) st (@mutableArray.new ())
+      let _ = @mutableArray.push out (MCatch tb2 tv errLocal arms2 dst)
+      let _ = clearLocalFacts st dst
+      st
+    | MWithLayerEnv ename penv layLoc body ->
+      let (b2, endBody) = rewriteStmts pctx body (cloneState st)
+      let _ = mergeMutInvalidations st endBody
+      let _ = @mutableArray.push out (MWithLayerEnv ename penv layLoc b2)
+      st
+    | MStripMinedLoop idxL startL endL step chunk body ->
+      let (b2, _) = rewriteStmts pctx body (cloneState st)
+      let _ = @mutableArray.push out (MStripMinedLoop idxL startL endL step chunk b2)
+      let _ = invalidateAllMutLenVars st
+      let _ = clearLocalFacts st idxL
+      st
+    | MSimdExtractLane dst _ _ _ ->
+      let _ = @mutableArray.push out s
+      let _ = clearLocalFacts st dst
+      st
+    | MSimdReduce dst _ _ _ _ ->
+      let _ = @mutableArray.push out s
+      let _ = clearLocalFacts st dst
+      st
+    | _ ->
+      let _ = @mutableArray.push out s
+      st
 
 fn seedFnEntryState : PgoCtx -> MirFn -> PgoState
 fn seedFnEntryState pctx f =
@@ -1317,6 +1387,7 @@ fn seedFnEntryState pctx f =
       lenVars = st0.lenVars,
       mutLenVars = st0.mutLenVars,
       invalidatedLenVars = st0.invalidatedLenVars,
+      lenEpoch = st0.lenEpoch,
       lenOfLocal = st0.lenOfLocal,
       paramRefiTags = meta.paramRefiTags,
       props = cloneProps meta.entryProps

@@ -1,0 +1,356 @@
+-- Whitebox tests covering remaining branches and edge cases in @csv
+
+fn makeObj : List (String, @json.JsonValue) -> @json.JsonValue
+fn makeObj pairs =
+  let m = @mutableMap.new ()
+  let _ = @list.fold (\_ kv ->
+    let (k, v) = kv
+    @mutableMap.set m k v
+  ) () pairs
+  @json.JObject (@mutableMap.toMap m)
+
+fn smallUserSchema : Unit -> @schema.Schema (String, Int, @option.Option Int)
+fn smallUserSchema () =
+  @schema.Schema {
+    decodeJson = \j ->
+      let m = @schema.expectObject j
+      let name = @schema.decodeFieldRequired "name" (@schema.string ()) m
+      let age = @schema.decodeFieldRequired "age" (@schema.int ()) m
+      let bonus =
+        if not (@map.has m "bonus") then
+          @option.None
+        else
+          match @map.getOr m "bonus" @json.JNull with
+            | @json.JNull -> @option.None
+            | raw ->
+              let dec = (@schema.int ()).decodeJson
+              @option.Some (dec raw)
+      (name, age, bonus),
+    encodeJson = \tup ->
+      let (name, age, bonus) = tup
+      let m = @mutableMap.new ()
+      let _ = @schema.encodeFieldRequired "name" (@schema.string ()) name m
+      let _ = @schema.encodeFieldRequired "age" (@schema.int ()) age m
+      let _ = @schema.encodeFieldOption "bonus" (@schema.int ()) bonus m
+      @schema.wrapJObject m,
+    jsonSchema = makeObj [
+      ("type", @json.JString "object"),
+      ("properties", makeObj [
+        ("name", makeObj [("type", @json.JString "string")]),
+        ("age", makeObj [("type", @json.JString "integer")]),
+        ("bonus", makeObj [
+          ("anyOf", @json.JArray (@array.fromList [
+            makeObj [("type", @json.JString "null")],
+            makeObj [("type", @json.JString "integer")]
+          ]))
+        ])
+      ]),
+      ("required", @json.JArray (@array.fromList [
+        @json.JString "name",
+        @json.JString "age"
+      ]))
+    ]
+  }
+
+fn rangeCheckedSchema : Unit -> @schema.Schema Int
+fn rangeCheckedSchema () =
+  @schema.Schema {
+    decodeJson = \j ->
+      let m = @schema.expectObject j
+      let v = @schema.decodeFieldRequired "n" (@schema.int ()) m
+      if v > 10 then
+        raise (@schema.DecodeError { path = "$.n", message = "must be <= 10" })
+      else
+        v,
+    encodeJson = \v ->
+      makeObj [("n", @json.JInt v)],
+    jsonSchema = makeObj [
+      ("type", @json.JString "object"),
+      ("properties", makeObj [
+        ("n", makeObj [("type", @json.JString "integer")])
+      ]),
+      ("required", @json.JArray (@array.fromList [@json.JString "n"]))
+    ]
+  }
+
+fn isErrKind : CsvErrorKind -> @result.Result a CsvError -> Bool
+fn isErrKind expected res =
+  match res with
+    | @result.Ok _ -> false
+    | @result.Err err ->
+      let info = toErrorInfo err
+      info.kind == expected
+
+fn collectErrKind : @stream.Stream a CsvError Unit -> @option.Option CsvErrorKind
+fn collectErrKind s =
+  match @stream.runCollect s with
+    | @result.Ok _ -> @option.None
+    | @result.Err err ->
+      let info = toErrorInfo err
+      @option.Some info.kind
+
+test "csv options, toErrorInfo, and OrRaise success paths" =
+  let info = toErrorInfo (CsvError { kind = InvalidDelimiter, line = 2, col = 3, message = "bad delim" })
+  let _ = @test.assertEq info.kind InvalidDelimiter
+  let _ = @test.assertEq info.line 2
+  let _ = @test.assertEq info.col 3
+  let _ = @test.assertEq info.message "bad delim"
+  let optsNoHdr = withHeader false (defaultOptions ())
+  let _ = @test.assertTrue (not optsNoHdr.hasHeader)
+  let optsLoose = withStrictColumnCount false (defaultOptions ())
+  let _ = @test.assertTrue (not optsLoose.strictColumnCount)
+  let _ = @test.assertTrue (isErrKind InvalidDelimiter (parseWith (withDelimiter (-1) (defaultOptions ())) "a"))
+  let _ = @test.assertTrue (isErrKind InvalidDelimiter (parseWith (withDelimiter 256 (defaultOptions ())) "a"))
+  let _ = @test.assertTrue (isErrKind InvalidDelimiter (parseWith (withDelimiter 10 (defaultOptions ())) "a"))
+  let _ = @test.assertTrue (isErrKind InvalidDelimiter (parseWith (withDelimiter 13 (defaultOptions ())) "a"))
+  let rows =
+    (parseWithOrRaise (defaultOptions ()) "a,b\n1,2\n")
+      |> catch | CsvError { kind = _, line = _, col = _, message = _ } -> @array.empty ()
+  let _ = @test.assertEq (@array.len rows) 2
+  let recs =
+    (parseRecordsWithOrRaise (defaultOptions ()) "a,b\n1,2\n")
+      |> catch | CsvError { kind = _, line = _, col = _, message = _ } -> @array.empty ()
+  let _ = @test.assertEq (@array.len recs) 1
+  let decs =
+    (decodeRowsWithOrRaise (defaultOptions ()) (smallUserSchema ()) "name,age,bonus\nAlice,30,5\n")
+      |> catch | CsvError { kind = _, line = _, col = _, message = _ } -> @array.empty ()
+  @test.assertEq (@array.len decs) 1
+
+test "csv CR line endings, EOF unquoted fields, trailing delimiter, and loose mode" =
+  -- Closing quote followed by bare CR then another row, and closing quote followed by CR at EOF
+  let _ =
+    match parse "\"a\"\r\"b\"\r" with
+      | @result.Ok rows ->
+        let _ = @test.assertEq (@array.len rows) 2
+        let _ = @test.assertEq (@array.get rows 0) (@array.fromList ["a"])
+        @test.assertEq (@array.get rows 1) (@array.fromList ["b"])
+      | @result.Err _ -> @test.assertTrue false
+  -- Embedded bare CR inside quotes, plus unterminated quoted field ending in CR at EOF
+  let _ =
+    match parse "\"a\rb\"" with
+      | @result.Ok rows ->
+        @test.assertEq (@array.get rows 0) (@array.fromList ["a\rb"])
+      | @result.Err _ -> @test.assertTrue false
+  let _ = @test.assertTrue (isErrKind UnterminatedQuote (parse "\"a\r"))
+  -- Unquoted field ending at EOF without newline, trailing delimiter at EOF, bare CR with/without next char
+  let _ =
+    match parse "a,b" with
+      | @result.Ok rows ->
+        @test.assertEq (@array.get rows 0) (@array.fromList ["a", "b"])
+      | @result.Err _ -> @test.assertTrue false
+  let _ =
+    match parse "a," with
+      | @result.Ok rows ->
+        @test.assertEq (@array.get rows 0) (@array.fromList ["a", ""])
+      | @result.Err _ -> @test.assertTrue false
+  let _ =
+    match parse "a,b\rc,d\r" with
+      | @result.Ok rows ->
+        let _ = @test.assertEq (@array.len rows) 2
+        @test.assertEq (@array.get rows 1) (@array.fromList ["c", "d"])
+      | @result.Err _ -> @test.assertTrue false
+  -- Loose column count allows variable row widths in parseWith
+  let loose = withStrictColumnCount false (defaultOptions ())
+  match parseWith loose "a,b\n1\n1,2,3\n" with
+    | @result.Ok rows ->
+      let _ = @test.assertEq (@array.len rows) 3
+      let _ = @test.assertEq (@array.len (@array.get rows 1)) 1
+      @test.assertEq (@array.len (@array.get rows 2)) 3
+    | @result.Err _ -> @test.assertTrue false
+
+test "csv parseRecordsWith errors and empty input" =
+  let noHdr = withHeader false (defaultOptions ())
+  let loose = withStrictColumnCount false (defaultOptions ())
+  let _ = @test.assertTrue (isErrKind HeaderRequired (parseRecordsWith noHdr "a,b\n1,2\n"))
+  let _ = @test.assertTrue (isErrKind UnterminatedQuote (parseRecordsWith (defaultOptions ()) "a,b\n\"open"))
+  let _ = @test.assertTrue (isErrKind ColumnCountMismatch (parseRecordsWith loose "a,b\n1\n"))
+  match parseRecords "" with
+    | @result.Ok recs -> @test.assertEq (@array.len recs) 0
+    | @result.Err _ -> @test.assertTrue false
+
+test "csv parseStrictInt signs, non-digits, and 64-bit bounds" =
+  let _ = @test.assertEq (parseStrictInt "") @option.None
+  let _ = @test.assertEq (parseStrictInt "+") @option.None
+  let _ = @test.assertEq (parseStrictInt "-") @option.None
+  let _ = @test.assertEq (parseStrictInt "+42") (@option.Some 42)
+  let _ = @test.assertEq (parseStrictInt "-42") (@option.Some (-42))
+  let _ = @test.assertEq (parseStrictInt "1/2") @option.None
+  let _ = @test.assertEq (parseStrictInt "9223372036854775807") (@option.Some 9223372036854775807)
+  let _ = @test.assertEq (parseStrictInt "9223372036854775808") @option.None
+  let _ = @test.assertEq (parseStrictInt "-9223372036854775808") (@option.Some (-9223372036854775807 - 1))
+  let _ = @test.assertEq (parseStrictInt "-9223372036854775809") @option.None
+  @test.assertEq (parseStrictInt "-99999999999999999999") @option.None
+
+test "csv rowToJson and schema coercion metadata helpers" =
+  let m = @mutableMap.new ()
+  let _ = @mutableMap.set m "k1" "v1"
+  let _ = @mutableMap.set m "k2" "v2"
+  let jObj = rowToJson (@mutableMap.toMap m)
+  let _ = @test.assertEq (@json.getField jObj "k1") (@option.Some (@json.JString "v1"))
+  let _ = @test.assertEq (@json.getField jObj "k2") (@option.Some (@json.JString "v2"))
+  let _ = @test.assertEq (rowToJson (@map.empty ())) (@json.JObject (@map.empty ()))
+  -- isNullTypeSchema
+  let _ = @test.assertTrue (not (isNullTypeSchema (makeObj [])))
+  let _ = @test.assertTrue (not (isNullTypeSchema (makeObj [("type", @json.JInt 1)])))
+  let _ = @test.assertTrue (isNullTypeSchema (makeObj [("type", @json.JString "null")]))
+  let _ = @test.assertTrue (not (isNullTypeSchema (makeObj [("type", @json.JString "string")])))
+  -- findAnyOfInfo
+  let (h0, n0) = findAnyOfInfo (@array.empty ()) 0 0 false @option.None
+  let _ = @test.assertTrue (not h0 && n0 == @option.None)
+  let multi = @array.fromList [
+    makeObj [("type", @json.JString "null")],
+    makeObj [("type", @json.JString "integer")],
+    makeObj [("type", @json.JString "string")]
+  ]
+  let (h1, n1) = findAnyOfInfo multi 0 (@array.len multi) false @option.None
+  let _ = @test.assertTrue h1
+  let _ = @test.assertTrue (n1 != @option.None)
+  -- coerceCellValue anyOf variants
+  let nullInt = makeObj [("anyOf", @json.JArray (@array.fromList [
+    makeObj [("type", @json.JString "null")],
+    makeObj [("type", @json.JString "integer")]
+  ]))]
+  let _ = @test.assertEq (coerceCellValue 1 "c" "" nullInt) (@result.Ok @json.JNull)
+  let _ = @test.assertEq (coerceCellValue 1 "c" "7" nullInt) (@result.Ok (@json.JInt 7))
+  let onlyInt = makeObj [("anyOf", @json.JArray (@array.fromList [
+    makeObj [("type", @json.JString "integer")]
+  ]))]
+  let _ = @test.assertTrue (isErrKind SchemaDecodeFailed (coerceCellValue 1 "c" "" onlyInt))
+  let onlyNull = makeObj [("anyOf", @json.JArray (@array.fromList [
+    makeObj [("type", @json.JString "null")]
+  ]))]
+  let _ = @test.assertEq (coerceCellValue 1 "c" "raw" onlyNull) (@result.Ok (@json.JString "raw"))
+  let badAnyOf = makeObj [("anyOf", @json.JString "invalid")]
+  let _ = @test.assertEq (coerceCellValue 1 "c" "raw" badAnyOf) (@result.Ok (@json.JString "raw"))
+  -- coerceCellByType non-string type and missing type
+  let _ = @test.assertEq (coerceCellByType 1 "c" "v" (makeObj [("type", @json.JInt 1)])) (@result.Ok (@json.JString "v"))
+  let _ = @test.assertEq (coerceCellByType 1 "c" "v" (makeObj [])) (@result.Ok (@json.JString "v"))
+  -- extractSchemaMeta and collectRequiredSetLoop edge shapes
+  let (pEmpty, rEmpty) = extractSchemaMeta (makeObj [])
+  let _ = @test.assertTrue (@list.len (@map.keys pEmpty) == 0 && @set.len rEmpty == 0)
+  let (pBad, rBad) = extractSchemaMeta (makeObj [("properties", @json.JInt 1), ("required", @json.JInt 2)])
+  let _ = @test.assertTrue (@list.len (@map.keys pBad) == 0 && @set.len rBad == 0)
+  let (_, rMixed) = extractSchemaMeta (makeObj [
+    ("properties", makeObj []),
+    ("required", @json.JArray (@array.fromList [@json.JInt 9, @json.JString "a"]))
+  ])
+  let _ = @test.assertTrue (@set.has rMixed "a" && @set.len rMixed == 1)
+  -- isNullableSchema
+  let _ = @test.assertTrue (isNullableSchema nullInt)
+  let _ = @test.assertTrue (not (isNullableSchema badAnyOf))
+  @test.assertTrue (not (isNullableSchema (makeObj [])))
+
+test "csv decodeRowsWith nullable anyOf, extra column, and error paths" =
+  let uSchema = smallUserSchema ()
+  let rSchema = rangeCheckedSchema ()
+  let noHdr = withHeader false (defaultOptions ())
+  let loose = withStrictColumnCount false (defaultOptions ())
+  let _ =
+    match decodeRows uSchema "name,age,bonus,extra\nAlice,30,,note\nBob,25,12,ok\n" with
+      | @result.Ok items ->
+        let _ = @test.assertEq (@array.len items) 2
+        let _ = @test.assertEq (@array.get items 0) ("Alice", 30, @option.None)
+        @test.assertEq (@array.get items 1) ("Bob", 25, @option.Some 12)
+      | @result.Err _ -> @test.assertTrue false
+  let _ = @test.assertTrue (isErrKind SchemaDecodeFailed (decodeRows rSchema "n\n100\n"))
+  let _ = @test.assertTrue (isErrKind ColumnCountMismatch (decodeRowsWith loose uSchema "name,age,bonus\nAlice\n"))
+  let _ = @test.assertTrue (isErrKind HeaderRequired (decodeRowsWith noHdr uSchema "name,age,bonus\nAlice,30,1\n"))
+  let _ = @test.assertTrue (isErrKind UnterminatedQuote (decodeRows uSchema "name,age,bonus\n\"open"))
+  let _ = @test.assertTrue (isErrKind DuplicateHeader (decodeRows uSchema "name,name\n1,2\n"))
+  match decodeRows uSchema "" with
+    | @result.Ok items -> @test.assertEq (@array.len items) 0
+    | @result.Err _ -> @test.assertTrue false
+
+test "csv streamRows chunk boundaries, CR splitting, and error propagation" =
+  let loose = withStrictColumnCount false (defaultOptions ())
+  -- Chunk-split trailing CR followed by LF, bare CR, unquoted LF, and partial line chunk (parsed == 0)
+  let s1 = @stream.fromArrayChunked 1 (@array.fromList ["a,", "b\r", "\n1,2\r", "3,4\n5,6"])
+  let _ =
+    match s1 |> streamRows |> @stream.runCollect with
+      | @result.Ok rows ->
+        let _ = @test.assertEq (@array.len rows) 4
+        let _ = @test.assertEq (@array.get rows 0) (@array.fromList ["a", "b"])
+        let _ = @test.assertEq (@array.get rows 1) (@array.fromList ["1", "2"])
+        let _ = @test.assertEq (@array.get rows 2) (@array.fromList ["3", "4"])
+        @test.assertEq (@array.get rows 3) (@array.fromList ["5", "6"])
+      | @result.Err _ -> @test.assertTrue false
+  -- Single-row carry with no newline (expectedCols < 0 at Done)
+  let sSingle = @stream.fromArrayChunked 1 (@array.fromList ["a,b"])
+  let _ =
+    match sSingle |> streamRows |> @stream.runCollect with
+      | @result.Ok rows -> @test.assertEq (@array.len rows) 1
+      | @result.Err _ -> @test.assertTrue false
+  -- Loose stream allows mismatch in complete row and in trailing carry
+  let sLoose = @stream.fromArrayChunked 1 (@array.fromList ["a,b\n1\n1,2,3"])
+  let _ =
+    match sLoose |> streamRowsWith loose |> @stream.runCollect with
+      | @result.Ok rows -> @test.assertEq (@array.len rows) 3
+      | @result.Err _ -> @test.assertTrue false
+  -- Parse error inside complete chunk line
+  let sBadLine = @stream.fromArrayChunked 1 (@array.fromList ["a,b\n\"x\"y\n"])
+  let _ = @test.assertEq (collectErrKind (streamRows sBadLine)) (@option.Some TrailingAfterQuote)
+  -- Strict column mismatch in complete chunk line
+  let sMismatchLine = @stream.fromArrayChunked 1 (@array.fromList ["a,b\n1,2,3\n"])
+  let _ = @test.assertEq (collectErrKind (streamRows sMismatchLine)) (@option.Some ColumnCountMismatch)
+  -- Parse error in trailing carry at Done
+  let sBadCarry = @stream.fromArrayChunked 1 (@array.fromList ["a,b\n\"open"])
+  let _ = @test.assertEq (collectErrKind (streamRows sBadCarry)) (@option.Some UnterminatedQuote)
+  -- Strict column mismatch in trailing carry at Done
+  let sMismatchCarry = @stream.fromArrayChunked 1 (@array.fromList ["a,b\n1"])
+  let _ = @test.assertEq (collectErrKind (streamRows sMismatchCarry)) (@option.Some ColumnCountMismatch)
+  -- Upstream Fail propagation and invalid delimiter
+  let boom = CsvError { kind = InvalidDelimiter, line = 1, col = 1, message = "upstream" }
+  let _ = @test.assertEq (collectErrKind (streamRows (@stream.fail boom))) (@option.Some InvalidDelimiter)
+  let badOpts = withDelimiter 34 (defaultOptions ())
+  @test.assertEq (collectErrKind (streamRowsWith badOpts (@stream.fromList ["a,b"]))) (@option.Some InvalidDelimiter)
+
+test "csv streamRecords and streamDecodeRows chunked, empty-step, and error paths" =
+  let loose = withStrictColumnCount false (defaultOptions ())
+  let noHdr = withHeader false (defaultOptions ())
+  let uSchema = smallUserSchema ()
+  let boom = CsvError { kind = InvalidDelimiter, line = 1, col = 1, message = "upstream" }
+  -- streamRecords: header-only first chunk, then row chunk
+  let sRecOk = @stream.fromArrayChunked 1 (@array.fromList ["a,b\n", "1,2\n"])
+  let _ =
+    match sRecOk |> streamRecords |> @stream.runCollect with
+      | @result.Ok recs ->
+        let _ = @test.assertEq (@array.len recs) 1
+        @test.assertEq (@map.getOr (@array.get recs 0) "b" "") "2"
+      | @result.Err _ -> @test.assertTrue false
+  -- streamRecords errors: hasHeader=false, upstream Fail, dup header, bad row in first chunk, bad row in second chunk
+  let _ = @test.assertEq (collectErrKind (streamRecordsWith noHdr (@stream.fromList ["a\n1\n"]))) (@option.Some HeaderRequired)
+  let _ = @test.assertEq (collectErrKind (streamRecords (@stream.fail boom))) (@option.Some InvalidDelimiter)
+  let _ = @test.assertEq (collectErrKind (streamRecords (@stream.fromArrayChunked 1 (@array.fromList ["a,a\n1,2\n"])))) (@option.Some DuplicateHeader)
+  let _ = @test.assertEq (collectErrKind (streamRecordsWith loose (@stream.fromArrayChunked 1 (@array.fromList ["a,b\n1\n"])))) (@option.Some ColumnCountMismatch)
+  let _ = @test.assertEq (collectErrKind (streamRecordsWith loose (@stream.fromArrayChunked 1 (@array.fromList ["a,b\n", "1\n"])))) (@option.Some ColumnCountMismatch)
+  -- Direct whitebox empty-chunk step skipping for streamRecordsStep
+  let recEmptyStep = streamRecordsStep @option.None (@stream.Emit (@array.empty ()) (\() -> @stream.Done))
+  let _ =
+    match recEmptyStep with
+      | @stream.Done -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  -- streamDecodeRows: header-only first chunk, then valid row chunk
+  let sDecOk = @stream.fromArrayChunked 1 (@array.fromList ["name,age,bonus\n", "Alice,30,5\n"])
+  let _ =
+    match sDecOk |> streamDecodeRows uSchema |> @stream.runCollect with
+      | @result.Ok items ->
+        let _ = @test.assertEq (@array.len items) 1
+        @test.assertEq (@array.get items 0) ("Alice", 30, @option.Some 5)
+      | @result.Err _ -> @test.assertTrue false
+  -- streamDecodeRows errors: hasHeader=false, upstream Fail, dup header, bad row in first chunk, bad row in second chunk
+  let _ = @test.assertEq (collectErrKind (streamDecodeRowsWith noHdr uSchema (@stream.fromList ["name,age\nA,1\n"]))) (@option.Some HeaderRequired)
+  let _ = @test.assertEq (collectErrKind (streamDecodeRows uSchema (@stream.fail boom))) (@option.Some InvalidDelimiter)
+  let _ = @test.assertEq (collectErrKind (streamDecodeRows uSchema (@stream.fromArrayChunked 1 (@array.fromList ["name,name\n1,2\n"])))) (@option.Some DuplicateHeader)
+  let _ = @test.assertEq (collectErrKind (streamDecodeRows uSchema (@stream.fromArrayChunked 1 (@array.fromList ["name,age,bonus\nAlice,bad,\n"])))) (@option.Some SchemaDecodeFailed)
+  let _ = @test.assertEq (collectErrKind (streamDecodeRows uSchema (@stream.fromArrayChunked 1 (@array.fromList ["name,age,bonus\n", "Alice,bad,\n"])))) (@option.Some SchemaDecodeFailed)
+  -- Direct whitebox empty-chunk step skipping for streamDecodeStep
+  let (props, reqSet) = extractSchemaMeta uSchema.jsonSchema
+  let decEmptyStep = streamDecodeStep uSchema props reqSet @option.None (@stream.Emit (@array.empty ()) (\() -> @stream.Done))
+  let _ =
+    match decEmptyStep with
+      | @stream.Done -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  -- streamStringify explicit check
+  match @stream.fromList [@array.fromList ["x", "y"]] |> streamStringify |> @stream.runCollect with
+    | @result.Ok lines -> @test.assertEq lines (@array.fromList ["x,y\r\n"])
+    | @result.Err _ -> @test.assertTrue false

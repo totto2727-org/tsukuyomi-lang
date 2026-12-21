@@ -443,6 +443,415 @@ pub fn instrumentWorkspace : @pkg.WorkspaceGraph -> Array InstrumentedFile ! [Io
 pub fn instrumentWorkspace graph =
   cmScanPkgsLoop graph.packages 0 (@list.len graph.packages) 0 (@mutableArray.new ())
 
+-- ---- AST-Driven Coverage Instrumentation (matches MIR lowerer probe keys) ----
+
+pub(all) record AstCoverageBundle {
+  files : Array InstrumentedFile,
+  numProbes : Int,
+  lineProbes : MutableMap String Int,
+  branchTrueProbes : MutableMap String Int,
+  branchFalseProbes : MutableMap String Int,
+  matchArmProbes : MutableMap String Int
+}
+
+record AstCovCtx {
+  nextId : Ref,
+  nextBranch : Ref,
+  lineProbes : MutableMap String Int,
+  branchTrueProbes : MutableMap String Int,
+  branchFalseProbes : MutableMap String Int,
+  matchArmProbes : MutableMap String Int,
+  pkgPath : String,
+  filePath : String,
+  seenLines : MutableMap String Int,
+  probes : MutableArray ProbePoint,
+  execLines : MutableArray Int,
+  branchCount : Ref
+}
+
+fn covLineKey : String -> Int -> String
+fn covLineKey file line = file ++ ":" ++ @int.toString line
+
+fn covBranchKey : String -> Int -> Int -> String
+fn covBranchKey file line col = file ++ ":" ++ @int.toString line ++ ":" ++ @int.toString col
+
+fn covArmKey : String -> Int -> Int -> Int -> String
+fn covArmKey file line col idx =
+  file ++ ":" ++ @int.toString line ++ ":" ++ @int.toString col ++ ":" ++ @int.toString idx
+
+fn allocCovId : Ref -> Int
+fn allocCovId r =
+  let id = @ref.get r
+  let _ = @ref.set r (id + 1)
+  id
+
+fn astAddLineProbe : AstCovCtx -> @syn.Span -> Unit
+fn astAddLineProbe ctx sp =
+  if sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = covLineKey sp.file sp.line
+    if @mutableMap.has ctx.seenLines key then ()
+    else
+      let id = allocCovId ctx.nextId
+      let _ = @mutableMap.set ctx.seenLines key 1
+      let _ = @mutableMap.set ctx.lineProbes key id
+      let _ = @mutableArray.push ctx.execLines sp.line
+      @mutableArray.push ctx.probes (ProbePoint {
+        id = id,
+        pkgPath = ctx.pkgPath,
+        file = ctx.filePath,
+        line = sp.line,
+        col = sp.col,
+        branchId = (-1),
+        armIndex = 0,
+        kind = ProbeLine
+      })
+
+fn astAddBranchPair : AstCovCtx -> @syn.Span -> Unit
+fn astAddBranchPair ctx sp =
+  if sp.line <= 0 || @str.len sp.file == 0 then ()
+  else
+    let key = covBranchKey sp.file sp.line sp.col
+    if @mutableMap.has ctx.branchTrueProbes key then ()
+    else
+      let bid = allocCovId ctx.nextBranch
+      let tid = allocCovId ctx.nextId
+      let fid = allocCovId ctx.nextId
+      let _ = @mutableMap.set ctx.branchTrueProbes key tid
+      let _ = @mutableMap.set ctx.branchFalseProbes key fid
+      let _ = @mutableArray.push ctx.probes (ProbePoint {
+        id = tid, pkgPath = ctx.pkgPath, file = ctx.filePath,
+        line = sp.line, col = sp.col, branchId = bid, armIndex = 0, kind = ProbeBranchTrue
+      })
+      let _ = @mutableArray.push ctx.probes (ProbePoint {
+        id = fid, pkgPath = ctx.pkgPath, file = ctx.filePath,
+        line = sp.line, col = sp.col, branchId = bid, armIndex = 1, kind = ProbeBranchFalse
+      })
+      let _ = @ref.set ctx.branchCount (@ref.get ctx.branchCount + 2)
+      ()
+
+fn astAddMatchArmProbe : AstCovCtx -> @syn.Span -> @syn.Span -> Int -> Int -> Unit
+fn astAddMatchArmProbe ctx matchSp armSp blockId armIdx =
+  if matchSp.line <= 0 || @str.len matchSp.file == 0 then ()
+  else
+    let key = covArmKey matchSp.file matchSp.line matchSp.col armIdx
+    if @mutableMap.has ctx.matchArmProbes key then ()
+    else
+      let id = allocCovId ctx.nextId
+      let pLine = if armSp.line > 0 then armSp.line else matchSp.line
+      let pCol = if armSp.col > 0 then armSp.col else matchSp.col
+      let _ = @mutableMap.set ctx.matchArmProbes key id
+      let _ =
+        if pLine > 0 then
+          let lk = covLineKey ctx.filePath pLine
+          if @mutableMap.has ctx.seenLines lk then ()
+          else
+            let _ = @mutableMap.set ctx.seenLines lk 1
+            @mutableArray.push ctx.execLines pLine
+        else ()
+      let _ = @mutableArray.push ctx.probes (ProbePoint {
+        id = id, pkgPath = ctx.pkgPath, file = ctx.filePath,
+        line = pLine, col = pCol, branchId = blockId, armIndex = armIdx, kind = ProbeMatchArm
+      })
+      let _ = @ref.set ctx.branchCount (@ref.get ctx.branchCount + 1)
+      ()
+
+fn astWalkExprList : AstCovCtx -> List @syn.Expr -> Int -> Int -> Unit
+fn astWalkExprList ctx xs i n =
+  if i >= n then ()
+  else
+    let _ = astWalkExpr ctx (@list.get xs i)
+    astWalkExprList ctx xs (i + 1) n
+
+fn astWalkFieldInits : AstCovCtx -> List @syn.FieldInit -> Int -> Int -> Unit
+fn astWalkFieldInits ctx fs i n =
+  if i >= n then ()
+  else
+    let _ = astWalkExpr ctx (@list.get fs i).value
+    astWalkFieldInits ctx fs (i + 1) n
+
+fn astWalkLayerOps : AstCovCtx -> List @syn.LayerOpDef -> Int -> Int -> Unit
+fn astWalkLayerOps ctx ops i n =
+  if i >= n then ()
+  else
+    let op = @list.get ops i
+    let _ = astAddLineProbe ctx op.span
+    let _ = astWalkExpr ctx op.body
+    astWalkLayerOps ctx ops (i + 1) n
+
+fn astWalkStmts : AstCovCtx -> List @syn.Stmt -> Int -> Int -> Unit
+fn astWalkStmts ctx stmts i n =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | @syn.StmtLet _ rhs -> astWalkExpr ctx rhs
+        | @syn.StmtExpr e -> astWalkExpr ctx e
+    astWalkStmts ctx stmts (i + 1) n
+
+fn astWalkMatchArms : AstCovCtx -> @syn.Span -> Int -> List @syn.MatchArm -> Int -> Int -> Unit
+fn astWalkMatchArms ctx matchSp blockId arms i n =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = astAddMatchArmProbe ctx matchSp arm.span blockId i
+    let _ = astWalkExpr ctx arm.body
+    astWalkMatchArms ctx matchSp blockId arms (i + 1) n
+
+fn astWalkHandleArms : AstCovCtx -> List @syn.HandleOpArm -> Int -> Int -> Unit
+fn astWalkHandleArms ctx arms i n =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let _ = astAddLineProbe ctx arm.span
+    let _ = astWalkExpr ctx arm.body
+    astWalkHandleArms ctx arms (i + 1) n
+
+fn astWalkExpr : AstCovCtx -> @syn.Expr -> Unit
+fn astWalkExpr ctx expr =
+  match expr with
+    | @syn.EInt _ sp -> astAddLineProbe ctx sp
+    | @syn.EBool _ sp -> astAddLineProbe ctx sp
+    | @syn.EStr _ sp -> astAddLineProbe ctx sp
+    | @syn.EUnit sp -> astAddLineProbe ctx sp
+    | @syn.ETodo _ sp -> astAddLineProbe ctx sp
+    | @syn.EVar q -> astAddLineProbe ctx q.span
+    | @syn.ECapOp _ _ sp -> astAddLineProbe ctx sp
+    | @syn.EOpTable ops sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkLayerOps ctx ops 0 (@list.len ops)
+    | @syn.ETuple xs sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExprList ctx xs 0 (@list.len xs)
+    | @syn.EList xs sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExprList ctx xs 0 (@list.len xs)
+    | @syn.ERecordLit _ fs sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkFieldInits ctx fs 0 (@list.len fs)
+    | @syn.EAnonRecord fs sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkFieldInits ctx fs 0 (@list.len fs)
+    | @syn.EAnn inner _ sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExpr ctx inner
+    | @syn.EField inner _ sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExpr ctx inner
+    | @syn.EApp callee args sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astWalkExpr ctx callee
+      astWalkExprList ctx args 0 (@list.len args)
+    | @syn.EUnary _ inner sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExpr ctx inner
+    | @syn.EBinary op lhs rhs sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ =
+        match op with
+          | @syn.OpAnd -> astAddBranchPair ctx sp
+          | @syn.OpOr -> astAddBranchPair ctx sp
+          | _ -> ()
+      let _ = astWalkExpr ctx lhs
+      astWalkExpr ctx rhs
+    | @syn.EIf cond thenE elseE sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astAddBranchPair ctx sp
+      let _ = astWalkExpr ctx cond
+      let _ = astWalkExpr ctx thenE
+      astWalkExpr ctx elseE
+    | @syn.EMatch scrut arms sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astWalkExpr ctx scrut
+      let bid = allocCovId ctx.nextBranch
+      astWalkMatchArms ctx sp bid arms 0 (@list.len arms)
+    | @syn.EBlock stmts sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkStmts ctx stmts 0 (@list.len stmts)
+    | @syn.ELam _ body sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExpr ctx body
+    | @syn.ERaise inner sp ->
+      let _ = astAddLineProbe ctx sp
+      astWalkExpr ctx inner
+    | @syn.ECatch inner arms sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astWalkExpr ctx inner
+      let bid = allocCovId ctx.nextBranch
+      astWalkMatchArms ctx sp bid arms 0 (@list.len arms)
+    | @syn.EProvide lay body sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astWalkExpr ctx lay
+      astWalkExpr ctx body
+    | @syn.EProvideMerge b o sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astWalkExpr ctx b
+      astWalkExpr ctx o
+    | @syn.EHandle body opArms hasRet _ retBody sp ->
+      let _ = astAddLineProbe ctx sp
+      let _ = astWalkExpr ctx body
+      let _ = astWalkHandleArms ctx opArms 0 (@list.len opArms)
+      if hasRet then astWalkExpr ctx retBody else ()
+
+fn astWalkDecls : AstCovCtx -> List @syn.Decl -> Int -> Int -> Unit
+fn astWalkDecls ctx decls i n =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get decls i with
+        | @syn.DeclFnDef _ _ _ body _ _ sp ->
+          let _ = astAddLineProbe ctx sp
+          astWalkExpr ctx body
+        | @syn.DeclTypeRefinement _ _ _ pred _ _ sp ->
+          let _ = astAddLineProbe ctx sp
+          astWalkExpr ctx pred
+        | @syn.DeclLayer _ _ _ _ _ kind _ ->
+          match kind with
+            | @syn.LayerPure ops -> astWalkLayerOps ctx ops 0 (@list.len ops)
+            | @syn.LayerEffect body -> astWalkExpr ctx body
+            | @syn.LayerScoped acq rel mk ->
+              let _ = astWalkExpr ctx acq
+              let _ = astWalkExpr ctx rel
+              astWalkExpr ctx mk
+        | _ -> ()
+    astWalkDecls ctx decls (i + 1) n
+
+fn sortIntArrInsert : MutableArray Int -> Int -> Int -> Unit
+fn sortIntArrInsert arr i n =
+  if i >= n then ()
+  else
+    let key = @mutableArray.get arr i
+    let _ = shiftIntArr arr (i - 1) key
+    sortIntArrInsert arr (i + 1) n
+
+fn shiftIntArr : MutableArray Int -> Int -> Int -> Unit
+fn shiftIntArr arr j key =
+  if j >= 0 && @mutableArray.get arr j > key then
+    let _ = @mutableArray.set arr (j + 1) (@mutableArray.get arr j)
+    shiftIntArr arr (j - 1) key
+  else
+    @mutableArray.set arr (j + 1) key
+
+fn stripTrailingSlashCov : String -> String
+fn stripTrailingSlashCov s =
+  let n = @str.len s
+  if n > 1 && @str.byteAt s (n - 1) == 47 then @str.slice s 0 (n - 1) else s
+
+fn matchesTargetStdPkgCov : @pkg.PackageInfo -> String -> Bool
+fn matchesTargetStdPkgCov p normTarget =
+  if @str.len normTarget == 0 then false
+  else
+    let normDir = stripTrailingSlashCov p.dir
+    normDir == normTarget
+      || p.path == normTarget
+      || @str.endsWith normTarget ("/" ++ p.path)
+
+fn shouldInstrumentPkgCov : @pkg.PackageInfo -> Bool -> String -> Bool -> String -> Bool
+fn shouldInstrumentPkgCov p ownsStd normTarget targetIsStd pkgFilter =
+  if targetIsStd then
+    p.isStd && matchesTargetStdPkgCov p normTarget
+  else if @str.len pkgFilter > 0 then
+    @str.startsWith p.path pkgFilter && (not p.isStd || ownsStd)
+  else if ownsStd then
+    true
+  else
+    not p.isStd
+
+fn astScanPkgFiles :
+  String -> List String -> Int -> Int ->
+  Ref -> Ref ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray InstrumentedFile -> Unit ! [IoError] with { Fs }
+fn astScanPkgFiles pkgPath files i n nextId nextBranch lp btp bfp mapP out =
+  if i >= n then ()
+  else
+    let fp = @list.get files i
+    let _ =
+      if @fs.exists fp then
+        let content = @fs.readFile fp
+        let rawLines = @str.split content "\n"
+        let cleanLines = cmCollectCleanLines rawLines 0 (@list.len rawLines) (@mutableArray.new ())
+        let ctx = AstCovCtx {
+          nextId = nextId,
+          nextBranch = nextBranch,
+          lineProbes = lp,
+          branchTrueProbes = btp,
+          branchFalseProbes = bfp,
+          matchArmProbes = mapP,
+          pkgPath = pkgPath,
+          filePath = fp,
+          seenLines = @mutableMap.new (),
+          probes = @mutableArray.new (),
+          execLines = @mutableArray.new (),
+          branchCount = @ref.new 0
+        }
+        let parsedOk =
+          (
+            let mf = @syn.parseSourceWithFile fp content
+            let _ = astWalkDecls ctx mf.decls 0 (@list.len mf.decls)
+            true
+          ) |> catch
+            | IoError { message = _ } -> false
+        if parsedOk then
+          let _ = sortIntArrInsert ctx.execLines 1 (@mutableArray.len ctx.execLines)
+          let pArr = @mutableArray.toArray ctx.probes
+          let lArr = @mutableArray.toArray ctx.execLines
+          let _ = @mutableArray.clear ctx.probes
+          let _ = @mutableArray.clear ctx.execLines
+          @mutableArray.push out (InstrumentedFile {
+            pkgPath = pkgPath,
+            file = fp,
+            sourceLines = cleanLines,
+            probes = pArr,
+            executableLines = lArr,
+            branchCount = @ref.get ctx.branchCount
+          })
+        else ()
+      else ()
+    astScanPkgFiles pkgPath files (i + 1) n nextId nextBranch lp btp bfp mapP out
+
+fn astScanPkgsLoop :
+  List @pkg.PackageInfo -> Int -> Int ->
+  Bool -> String -> Bool -> String ->
+  Ref -> Ref ->
+  MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
+  MutableArray InstrumentedFile -> Unit ! [IoError] with { Fs }
+fn astScanPkgsLoop pkgs i n ownsStd normTarget targetIsStd pkgFilter nextId nextBranch lp btp bfp mapP out =
+  if i >= n then ()
+  else
+    let p = @list.get pkgs i
+    let _ =
+      if shouldInstrumentPkgCov p ownsStd normTarget targetIsStd pkgFilter then
+        astScanPkgFiles p.path p.sourceFiles 0 (@list.len p.sourceFiles) nextId nextBranch lp btp bfp mapP out
+      else ()
+    astScanPkgsLoop pkgs (i + 1) n ownsStd normTarget targetIsStd pkgFilter nextId nextBranch lp btp bfp mapP out
+
+pub fn instrumentWorkspaceAst :
+  @pkg.WorkspaceGraph -> String -> String -> AstCoverageBundle ! [IoError] with { Fs }
+pub fn instrumentWorkspaceAst graph targetDir pkgFilter =
+  let ownsStd = @fs.exists (graph.rootDir ++ "/std/option/tky.pkg")
+  let normTarget = stripTrailingSlashCov (@str.trim targetDir)
+  let targetIsStd =
+    ownsStd && (@str.startsWith normTarget "std/" || @str.contains normTarget "/std/")
+  let nextId = @ref.new 0
+  let nextBranch = @ref.new 0
+  let lp = @mutableMap.new ()
+  let btp = @mutableMap.new ()
+  let bfp = @mutableMap.new ()
+  let mapP = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let _ = astScanPkgsLoop graph.packages 0 (@list.len graph.packages) ownsStd normTarget targetIsStd pkgFilter nextId nextBranch lp btp bfp mapP out
+  let files = @mutableArray.toArray out
+  let _ = @mutableArray.clear out
+  AstCoverageBundle {
+    files = files,
+    numProbes = @ref.get nextId,
+    lineProbes = lp,
+    branchTrueProbes = btp,
+    branchFalseProbes = bfp,
+    matchArmProbes = mapP
+  }
+
 -- ---- Probe Record JSON Serialization ----
 
 fn cmProbesToJsonList : Array ProbeRecord -> Int -> Int -> MutableArray @json.Json -> @json.Json

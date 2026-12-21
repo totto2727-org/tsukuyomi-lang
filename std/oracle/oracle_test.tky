@@ -176,3 +176,290 @@ test "FSL conformance helpers handle partial match, exact match, forbidden rejec
   match @oracle.runWithAdapter true @option.None "demo" (\_a -> @result.Ok ()) with
     | @oracle.ConfSkipped msg -> @test.assertTrue (@str.contains msg "adapter not wired")
     | _ -> @test.assertTrue false
+
+test "oracle model edge cases: defaults, token codecs, BFS failure/initial inv, replay errors, partial JSON, adapters" =
+  let dCfg = @oracle.defaultModelConfig ()
+  let _ = @test.assertEq dCfg.seed 2026
+  -- decodeOracleToken error paths and negative seed + empty csv
+  let isErr = \r ->
+    match r with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "bad"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "foo:v1:1:0:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1::0:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1:-:0:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1:abc:0:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1:~:0:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1:1::0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1:1:x:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeOracleToken "tky-oracle:v1:1:0:0,x"))
+  let _ =
+    match @oracle.decodeOracleToken "tky-oracle:v1:-5:0:" with
+      | @result.Ok info ->
+        let _ = @test.assertEq info.seed (-5)
+        @test.assertEq (@array.len info.keptIndices) 0
+      | @result.Err _ -> @test.assertTrue false
+  -- State machine with initial invariant failure, postcondition/invariant failure, precondition failure, ungenerable cmd
+  let mkSm = \initOk failInv failPre ->
+    @oracle.StateMachine {
+      initialModel = \() -> 0,
+      initialSut = \() -> if initOk then 0 else 1,
+      genCmd = \_m p -> (1, p),
+      precondition = \m c -> if failPre then m < 0 else c == 1,
+      stepModel = \m c -> (m + c, m + c),
+      runSut = \s c -> (if failInv && s >= 2 then s + c + 10 else s + c, s + c),
+      postcondition = \_m _c mr sr -> mr == sr,
+      invariant = \m s -> m == s,
+      formatCmd = \c -> "inc(" ++ @int.toString c ++ ")"
+    }
+  let tinyCfg = @oracle.ModelConfig { seed = 1, runs = 0, maxSteps = 0, maxShrinks = 10, bfsMaxDepth = -1, bfsMaxStates = 0 }
+  let _ =
+    match @oracle.runBfsModel tinyCfg (mkSm false false false) (\_m -> @array.fromList [1]) (\m -> @int.toString m) with
+      | @oracle.ModelFailed f -> @test.assertTrue (@str.contains f.reason "initial state")
+      | _ -> @test.assertTrue false
+  -- BFS catches mid-trace failure and shrinks (with skipped invalid command and multi-step truncation)
+  let bfsCfg = @oracle.ModelConfig { seed = 2, runs = 2, maxSteps = 5, maxShrinks = 20, bfsMaxDepth = 5, bfsMaxStates = 20 }
+  let _ =
+    match @oracle.runBfsModel bfsCfg (mkSm true true false) (\_m -> @array.fromList [99, 1]) (\m -> @int.toString m) with
+      | @oracle.ModelFailed f -> @test.assertEq f.mode "bfs"
+      | _ -> @test.assertTrue false
+  -- Random model with ungenerable command stops early cleanly
+  let _ =
+    match @oracle.runRandomModel (@oracle.ModelConfig { seed = 3, runs = 1, maxSteps = 3, maxShrinks = 5, bfsMaxDepth = 2, bfsMaxStates = 10 }) (mkSm true false true) with
+      | @oracle.ModelPassed _ _ -> ()
+      | _ -> @test.assertTrue false
+  -- Random model with invariant failure shrinks via chunk removal and single-step removal
+  -- cmd 0 = noop (removable), cmd 1 = inc, cmd 2 = trigger (fails only if state >= 1)
+  let shrinkSm =
+    @oracle.StateMachine {
+      initialModel = \() -> 0,
+      initialSut = \() -> 0,
+      genCmd = \m p ->
+        let (v, p1) = @pbt.nextRange 0 2 p
+        let _ = m
+        (v, p1),
+      precondition = \m c ->
+        if c == 2 then m >= 1 else true,
+      stepModel = \m c ->
+        if c == 0 then (m, 0) else (m + c, m + c),
+      runSut = \s c ->
+        if c == 0 then (s, 0)
+        else if c == 2 then (s + 99, s + c)
+        else (s + c, s + c),
+      postcondition = \_m _c mr sr -> mr == sr,
+      invariant = \m s -> m == s,
+      formatCmd = \c -> "c(" ++ @int.toString c ++ ")"
+    }
+  let _ =
+    match @oracle.runRandomModel (@oracle.ModelConfig { seed = 4, runs = 10, maxSteps = 8, maxShrinks = 40, bfsMaxDepth = 2, bfsMaxStates = 10 }) shrinkSm with
+      | @oracle.ModelFailed f -> @test.assertTrue (@str.contains f.reason "invariant")
+      | _ -> @test.assertTrue false
+  -- Trigger execTrace precondition violation via single-shot Ref toggle
+  let preFlag = @ref.new 0
+  let preSm =
+    @oracle.StateMachine {
+      initialModel = \() -> 0,
+      initialSut = \() -> 0,
+      genCmd = \_m p -> (1, p),
+      precondition = \_m _c ->
+        if @ref.get preFlag == 0 then (
+          let _ = @ref.set preFlag 1
+          true
+        ) else false,
+      stepModel = \m c -> (m + c, m + c),
+      runSut = \s c -> (s + c, s + c),
+      postcondition = \_m _c mr sr -> mr == sr,
+      invariant = \m s -> m == s,
+      formatCmd = \_c -> "flip"
+    }
+  let _ =
+    match @oracle.runRandomModel (@oracle.ModelConfig { seed = 1, runs = 1, maxSteps = 1, maxShrinks = 2, bfsMaxDepth = 1, bfsMaxStates = 2 }) preSm with
+      | @oracle.ModelFailed f -> @test.assertTrue (@str.contains f.reason "precondition")
+      | _ -> @test.assertTrue false
+  -- BFS hitting maxDepth limit without failing
+  let _ =
+    match @oracle.runBfsModel (@oracle.ModelConfig { seed = 1, runs = 1, maxSteps = 1, maxShrinks = 1, bfsMaxDepth = 1, bfsMaxStates = 10 }) (mkSm true false false) (\_m -> @array.fromList [1]) (\m -> @int.toString m) with
+      | @oracle.ModelPassed _ 1 -> ()
+      | _ -> @test.assertTrue false
+  -- Chunk shrink failure where deleting prefix keeps failure vs not keeping failure
+  let invSm = mkSm true true false
+  let _ =
+    match @oracle.runRandomModel (@oracle.ModelConfig { seed = 4, runs = 1, maxSteps = 5, maxShrinks = 20, bfsMaxDepth = 2, bfsMaxStates = 10 }) invSm with
+      | @oracle.ModelFailed f -> @test.assertTrue (@str.contains f.reason "invariant")
+      | _ -> @test.assertTrue false
+  -- Replay errors: bad token, out-of-bounds index, passing replay, failing replay on initial invariant
+  let isRepErr = \r ->
+    match r with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let isUnitErr = \r ->
+    match r with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let _ = @test.assertTrue (isRepErr (@oracle.replayModel "bad" invSm))
+  let _ = @test.assertTrue (isRepErr (@oracle.replayModel "tky-oracle:v1:1:0:99" (mkSm true false true)))
+  let _ =
+    match @oracle.replayModel "tky-oracle:v1:1:0:0" (mkSm true false false) with
+      | @result.Ok (@oracle.ModelPassed _ _) -> ()
+      | _ -> @test.assertTrue false
+  let _ =
+    match @oracle.replayModel "tky-oracle:v1:1:0:" (mkSm false false false) with
+      | @result.Ok (@oracle.ModelFailed _) -> ()
+      | _ -> @test.assertTrue false
+  -- assertPartialJson, assertPartialState, assertExactState, assertForbiddenRejection, runWithAdapter (Some ok/err)
+  let _ = @test.assertTrue (
+    match @oracle.assertPartialJson (@json.JObject (@map.fromList [("a", @json.JInt 1)])) (@json.JObject (@map.fromList [("a", @json.JInt 1)])) with
+      | @result.Ok _ -> true
+      | _ -> false
+  )
+  let _ = @test.assertTrue (isUnitErr (@oracle.assertPartialJson (@json.JInt 1) (@json.JObject (@map.fromList [("a", @json.JInt 1)]))))
+  let _ = @test.assertTrue (isUnitErr (@oracle.assertPartialJson (@json.JObject (@map.fromList [("b", @json.JInt 1)])) (@json.JObject (@map.fromList [("a", @json.JInt 1)]))))
+  let _ = @test.assertTrue (isUnitErr (@oracle.assertPartialJson (@json.JObject (@map.fromList [("a", @json.JInt 2)])) (@json.JObject (@map.fromList [("a", @json.JInt 1)]))))
+  let _ = @test.assertTrue (
+    match @oracle.assertExactState (@map.fromList [("a", @json.JInt 1)]) (@map.fromList [("a", @json.JInt 1)]) with
+      | @result.Ok _ -> true
+      | _ -> false
+  )
+  let _ = @test.assertTrue (
+    match @oracle.assertForbiddenRejection (@oracle.stepRejected "x") @option.None with
+      | @result.Ok _ -> true
+      | _ -> false
+  )
+  let _ = @test.assertTrue (isUnitErr (@oracle.assertForbiddenRejection (@oracle.StepOutcome { ok = false, rejectedBy = @option.None }) (@option.Some "r")))
+  let _ = @test.assertTrue (isUnitErr (@oracle.assertForbiddenRejection (@oracle.stepRejected "other") (@option.Some "r")))
+  let okAd = @oracle.ConformanceAdapter { reset = \() -> (), step = \_ _ -> @oracle.stepOk (), observe = \() -> @map.empty () }
+  let _ = @test.assertTrue (
+    match @oracle.runWithAdapter false (@option.Some okAd) "t" (\_a -> @result.Ok ()) with
+      | @oracle.ConfPassed -> true
+      | _ -> false
+  )
+  @test.assertTrue (
+    match @oracle.runWithAdapter false (@option.Some okAd) "t" (\_a -> @result.Err "boom") with
+      | @oracle.ConfFailed m -> m == "boom"
+      | _ -> false
+  )
+
+test "oracle schedule edge cases: clock ties/negatives, tokens, sleep/continue, DFS/PCT, shrinking" =
+  let dCfg = @oracle.defaultSimConfig ()
+  let _ = @test.assertEq dCfg.seed 777
+  -- VirtualClock: empty advance, negative delay/delta, tie-breaking by timerId, insert at end & middle
+  let c0 = @oracle.newVirtualClock 10
+  let (emptyAdv, _) = @oracle.clockAdvanceToNext c0
+  let _ = @test.assertEq emptyAdv @option.None
+  let (t1, c1) = @oracle.clockSleepMs c0 1 (-5)
+  let (t2, c2) = @oracle.clockSleepMs c1 2 0
+  let (t3, c3) = @oracle.clockSleepMs c2 3 20
+  let (t4, c4) = @oracle.clockSleepMs c3 4 10
+  let _ = @test.assertTrue (t1 < t2 && t2 < t3 && t3 < t4)
+  let (firedOpt, c5) = @oracle.clockAdvanceToNext c4
+  let _ =
+    match firedOpt with
+      | @option.Some e -> @test.assertEq e.timerId t1
+      | @option.None -> @test.assertTrue false
+  let (advPart, c6) = @oracle.clockAdvanceBy c5 10
+  let _ = @test.assertEq (@array.len advPart) 2
+  let _ = @test.assertEq (@oracle.clockNowMs c6) 20
+  let _ = @test.assertEq (@oracle.clockPendingCount c6) 1
+  let (advNeg, _) = @oracle.clockAdvanceBy c6 (-5)
+  let _ = @test.assertEq (@array.len advNeg) 0
+  -- decodeScheduleToken errors + negative seed + empty schedule
+  let isErr = \r ->
+    match r with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "bad"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "x:v1:1:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "tky-oracle-sched:v1::0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "tky-oracle-sched:v1:-:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "tky-oracle-sched:v1:abc:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "tky-oracle-sched:v1:~:0"))
+  let _ = @test.assertTrue (isErr (@oracle.decodeScheduleToken "tky-oracle-sched:v1:1:0,bad"))
+  let _ = @test.assertEq (if isErr (@oracle.decodeScheduleToken "tky-oracle-sched:v1:1:0,") then "err_comma" else "ok_comma") "err_comma"
+  let _ =
+    match @oracle.decodeScheduleToken "tky-oracle-sched:v1:-9:" with
+      | @result.Ok pair ->
+        let (sv, sc) = pair
+        let _ = @test.assertEq sv (-9)
+        @test.assertEq (@array.len sc) 0
+      | @result.Err _ -> @test.assertEq "tok" "err"
+  -- Tasks exercising continuePoint, sleepPoint (negative & positive), wakeSleepingTasks (ready vs still sleeping vs done)
+  let st0 = @oracle.makeTask 0 "sleeperA" (\pc s _clk ->
+    if pc == 0 then @oracle.continuePoint (s + 1)
+    else if pc == 1 then @oracle.sleepPoint (-1) (s + 1)
+    else if pc == 2 then @oracle.sleepPoint 5 (s + 1)
+    else if pc == 3 then @oracle.sleepPoint 100 (s + 1)
+    else @oracle.completeTask (s + 1)
+  )
+  let st1 = @oracle.makeTask 1 "sleeperB" (\pc s _clk ->
+    if pc == 0 then @oracle.sleepPoint 2 (s + 10)
+    else if pc == 1 then @oracle.yieldPoint (s + 10)
+    else if pc == 2 then @oracle.yieldPoint (s + 10)
+    else @oracle.completeTask (s + 10)
+  )
+  let cfgZero = @oracle.SimConfig { seed = 9, maxSchedules = 0, maxStepsPerRun = 0, maxShrinks = 10, pctDepth = -1 }
+  let _ =
+    match @oracle.exploreInterleavings cfgZero (\() -> 0) (@array.fromList [st0, st1]) (\_ -> false) with
+      | @oracle.SimFailed f -> @test.assertEq (@str.startsWith f.replayToken "tky-oracle-sched:v1:9:") true
+      | _ -> @test.assertEq "cfgZero" "failed"
+  -- Passing replay + DFS (stepIdx 0..5+) & PCT exploration + shrinkSchedule switch-reduction
+  let _ =
+    match @oracle.replaySchedule "tky-oracle-sched:v1:5:0,1" (\() -> 0) (@array.fromList [st0, st1]) (\_ -> true) with
+      | @result.Ok (@oracle.SimPassed 1) -> ()
+      | _ -> @test.assertEq "repPass" "ok"
+  let isSchedRepErr = \r ->
+    match r with
+      | @result.Err _ -> true
+      | @result.Ok _ -> false
+  let _ = @test.assertEq (isSchedRepErr (@oracle.replaySchedule "bad" (\() -> 0) (@array.fromList [st0]) (\_ -> true))) true
+  let cfgMulti = @oracle.SimConfig { seed = 11, maxSchedules = 12, maxStepsPerRun = 20, maxShrinks = 20, pctDepth = 3 }
+  let _ =
+    match @oracle.exploreInterleavings cfgMulti (\() -> 0) (@array.fromList [st0, st1]) (\_ -> true) with
+      | @oracle.SimPassed 12 -> ()
+      | _ -> @test.assertEq "multi" "pass"
+  -- Force switch-reducing swap in shrinkSchedule: fails whenever task 0 finishes >=2 steps AND task 1 finishes >=1 step
+  let sw0 = @oracle.makeTask 0 "a" (\pc s _clk ->
+    if pc == 0 then @oracle.yieldPoint (s + 1)
+    else if pc == 1 then @oracle.yieldPoint (s + 10)
+    else @oracle.completeTask (s + 100)
+  )
+  let sw1 = @oracle.makeTask 1 "b" (\pc s _clk ->
+    if pc == 0 then @oracle.yieldPoint (s + 1000)
+    else @oracle.completeTask (s + 10000)
+  )
+  let _ =
+    match @oracle.exploreInterleavings (@oracle.SimConfig { seed = 17, maxSchedules = 24, maxStepsPerRun = 10, maxShrinks = 20, pctDepth = 2 }) (\() -> 0) (@array.fromList [sw0, sw1]) (\s -> s < 1110) with
+      | @oracle.SimFailed f -> @test.assertEq (@array.len f.shrunkSchedule >= 1) true
+      | _ -> @test.assertEq "sw0" "fail"
+  -- Direct schedule with alternating tasks triggering pickFromReady fallback (desired task completed)
+  let _ =
+    match @oracle.replaySchedule "tky-oracle-sched:v1:1:0,0,0,0,0,0" (\() -> 0) (@array.fromList [sw0, sw1]) (\_ -> true) with
+      | @result.Ok (@oracle.SimPassed 1) -> ()
+      | _ -> @test.assertEq "repFallback" "ok"
+  -- Force switch-reducing adjacent swap inside shrinkSchedule via exploreInterleavings (DFS hits [0,1,0] -> swaps to [0,0,1])
+  let swA = @oracle.makeTask 0 "A" (\pc s _clk ->
+    if pc == 0 then @oracle.yieldPoint (s + 1)
+    else if pc == 1 then @oracle.yieldPoint (s + 10)
+    else @oracle.completeTask (s + 100)
+  )
+  let swB = @oracle.makeTask 1 "B" (\pc s _clk ->
+    if pc == 0 then @oracle.yieldPoint (s + 1000)
+    else @oracle.completeTask (s + 10000)
+  )
+  let _ =
+    match @oracle.exploreInterleavings (@oracle.SimConfig { seed = 17, maxSchedules = 24, maxStepsPerRun = 10, maxShrinks = 20, pctDepth = 2 }) (\() -> 0) (@array.fromList [swA, swB]) (\s -> s < 1011) with
+      | @oracle.SimFailed f ->
+        let _ = @test.assertEq (if @array.len f.shrunkSchedule >= 1 then "len_ok" else "len_bad") "len_ok"
+        @test.assertEq (if @str.startsWith f.replayToken "tky-oracle-sched:v1:17:" then "tok_ok" else f.replayToken) "tok_ok"
+      | _ -> @test.assertEq "swA" "fail"
+  -- Hit DFS stepIdx 3, 4, 5+, dfsBudget clamp (maxSchedules=130), and PCT maxSteps=1
+  let yTask = \id nm -> @oracle.makeTask id nm (\pc s _clk -> if pc < 6 then @oracle.yieldPoint (s + 1) else @oracle.completeTask s)
+  let _ =
+    match @oracle.exploreInterleavings (@oracle.SimConfig { seed = 3, maxSchedules = 130, maxStepsPerRun = 20, maxShrinks = 2, pctDepth = 2 }) (\() -> 0) (@array.fromList [yTask 0 "x", yTask 1 "y"]) (\_ -> true) with
+      | @oracle.SimPassed 130 -> ()
+      | _ -> @test.assertEq "y130" "pass"
+  let _ =
+    match @oracle.exploreInterleavings (@oracle.SimConfig { seed = 3, maxSchedules = 4, maxStepsPerRun = 1, maxShrinks = 2, pctDepth = 2 }) (\() -> 0) (@array.fromList [yTask 0 "x", yTask 1 "y"]) (\_ -> true) with
+      | @oracle.SimPassed 4 -> ()
+      | _ -> @test.assertEq "y4" "pass"
+  @test.assertTrue true

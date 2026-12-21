@@ -3708,6 +3708,80 @@ void tky_contract_panic(TkyVal msg) {
     tky_todo_panic(msg);
 }
 
+typedef _Atomic uint64_t TkyCovCounter;
+static _Atomic(TkyCovCounter*) g_tky_cov_counts = NULL;
+static _Atomic int64_t g_tky_cov_len = 0;
+
+static void tky_cov_mkdirs(const char* path) {
+    if (!path || path[0] == '\0') return;
+    size_t len = strlen(path);
+    char* tmp = (char*)malloc(len + 1U);
+    if (!tmp) return;
+    memcpy(tmp, path, len + 1U);
+    char* slash = strrchr(tmp, '/');
+    if (!slash || slash == tmp) {
+        free(tmp);
+        return;
+    }
+    *slash = '\0';
+    for (char* p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+    free(tmp);
+}
+
+void tky_cov_init(int64_t num_probes) {
+    TkyCovCounter* prev = atomic_exchange_explicit(&g_tky_cov_counts, NULL, memory_order_acq_rel);
+    atomic_store_explicit(&g_tky_cov_len, 0, memory_order_release);
+    free(prev);
+    if (num_probes <= 0) return;
+    TkyCovCounter* buf = (TkyCovCounter*)calloc((size_t)num_probes, sizeof(TkyCovCounter));
+    if (!buf) return;
+    atomic_store_explicit(&g_tky_cov_counts, buf, memory_order_release);
+    atomic_store_explicit(&g_tky_cov_len, num_probes, memory_order_release);
+}
+
+void tky_cov_hit(int64_t probe_id) {
+    int64_t len = atomic_load_explicit(&g_tky_cov_len, memory_order_acquire);
+    if (probe_id < 0 || probe_id >= len) return;
+    TkyCovCounter* buf = atomic_load_explicit(&g_tky_cov_counts, memory_order_acquire);
+    if (!buf) return;
+    atomic_fetch_add_explicit(&buf[probe_id], 1U, memory_order_relaxed);
+}
+
+void tky_cov_dump(TkyVal path) {
+    int64_t len = atomic_load_explicit(&g_tky_cov_len, memory_order_acquire);
+    TkyCovCounter* buf = atomic_exchange_explicit(&g_tky_cov_counts, NULL, memory_order_acq_rel);
+    atomic_store_explicit(&g_tky_cov_len, 0, memory_order_release);
+    const char* p = tky_str_cstr(path);
+    if (p && p[0] != '\0') {
+        tky_cov_mkdirs(p);
+        FILE* fp = fopen(p, "w");
+        if (fp) {
+            fputs("{\"schema_version\":1,\"records\":[", fp);
+            bool first = true;
+            if (buf && len > 0) {
+                for (int64_t i = 0; i < len; i++) {
+                    uint64_t hits = atomic_load_explicit(&buf[i], memory_order_relaxed);
+                    if (hits > 0U) {
+                        if (!first) fputc(',', fp);
+                        first = false;
+                        fprintf(fp, "{\"probe_id\":%" PRId64 ",\"file\":\"\",\"line\":0,\"hits\":%" PRIu64 "}", i, hits);
+                    }
+                }
+            }
+            fputs("]}\n", fp);
+            fclose(fp);
+        }
+    }
+    free(buf);
+}
+
 TkyStatus tky_io_read_line(TkyOutcome* out) {
     char* line = NULL;
     size_t cap = 0;
@@ -4087,6 +4161,18 @@ void tky_cl_todo_panic(const TkyVal* msg) {
 
 void tky_cl_contract_panic(const TkyVal* msg) {
     tky_contract_panic(*msg);
+}
+
+void tky_cl_cov_init(int64_t num_probes) {
+    tky_cov_init(num_probes);
+}
+
+void tky_cl_cov_hit(int64_t probe_id) {
+    tky_cov_hit(probe_id);
+}
+
+void tky_cl_cov_dump(const TkyVal* path) {
+    tky_cov_dump(*path);
 }
 
 TkyStatus tky_cl_io_read_line(TkyOutcome* out) {

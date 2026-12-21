@@ -307,3 +307,306 @@ test "LoadShedder and Deadline guard enforce limits and raise typed ResilienceEr
       |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> false
   @test.assertTrue ok
 
+test "resilience covers error info, CircuitBreaker/RateLimiter edges, bulkhead/load-shedder/deadline, and RetrySchedule" =
+  let eInfo =
+    @resilience.toResilienceErrorInfo (@resilience.ResilienceError {
+      kind = @resilience.LoadShed,
+      attempts = 2,
+      message = "shed"
+    })
+  let _ = @test.assertEq eInfo.attempts 2
+  let _ = @test.assertEq eInfo.message "shed"
+
+  -- CircuitBreaker recordFailure while already Open
+  let cbOk =
+    (
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      let _ = @resilience.CircuitBreaker.recordFailure ()
+      @resilience.CircuitBreaker.failures () >= 4
+    )
+      |> Effect.provide @resilience.DefaultCircuitBreakerLayer
+  let _ = @test.assertTrue cbOk
+
+  -- RateLimiter tryAcquire 0 and refill cap clamp
+  let rlOk =
+    (
+      let t0 = @resilience.RateLimiter.tryAcquire 0
+      let _ = @resilience.RateLimiter.tryAcquire 2
+      let _ = @clock.sleepMs 120
+      let avail = @resilience.RateLimiter.availableTokens ()
+      t0 && avail == 5
+    )
+      |> Effect.provide @resilience.DefaultRateLimiterLayer
+  let _ = @test.assertTrue rlOk
+
+  -- PermitSemaphore / Bulkhead / LoadShedder / Deadline edge paths
+  let badSem =
+    match @resilience.makePermitSemaphore 0 with
+      | Err _ -> true
+      | Ok _ -> false
+  let badSemRaise =
+    (
+      let _ = @resilience.makePermitSemaphoreOrRaise 0
+      false
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+  let _ = @test.assertTrue badSem
+  let _ = @test.assertTrue badSemRaise
+  let semOk =
+    (
+      let sem = @resilience.makePermitSemaphoreOrRaise 1
+      let _ = @test.assertTrue (not (@resilience.tryAcquirePermits sem 0))
+      let _ = @resilience.releasePermits sem 0
+      let _ = @resilience.releasePermits sem 5
+      let badCnt =
+        (
+          let _ = @resilience.withPermits sem 0 (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @test.assertTrue badCnt
+      let badWaitCnt =
+        (
+          let _ = @resilience.withPermitsWait sem 0 10 (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @test.assertTrue badWaitCnt
+
+      -- withPermitsWait immediate acquire
+      let w0 = @resilience.withPermitsWait sem 1 10 (\() -> 11)
+      let _ = @test.assertEq w0 11
+
+      -- withPermitsWait negative timeout expires immediately while saturated
+      let _ = @test.assertTrue (@resilience.tryAcquirePermits sem 1)
+      let wNeg =
+        (
+          let _ = @resilience.withPermitsWait sem 1 (-5) (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @test.assertTrue wNeg
+
+      -- withPermitsWait rem < 5 expires while saturated
+      let wShort =
+        (
+          let _ = @resilience.withPermitsWait sem 1 3 (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @test.assertTrue wShort
+      let _ = @resilience.releasePermits sem 1
+
+      -- withPermitsWait succeeds after another fiber releases
+      let held = @deferred.make ()
+      let wr =
+        @fiber.all [
+          \() ->
+            @resilience.withPermits sem 1 (\() ->
+              let _ = @deferred.succeed held ()
+              let _ = @clock.sleepMs 15
+              1),
+          \() ->
+            let _ = @deferred.await held
+            @resilience.withPermitsWait sem 1 100 (\() -> 2)
+        ]
+      let _ = @test.assertEq (@list.get wr 1) 2
+      true
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> false
+  let _ = @test.assertTrue semOk
+
+  -- DefaultBulkheadLayer + runWithBulkhead errors
+  let bhDef =
+    (
+      let badBh =
+        (
+          let _ = @resilience.runWithBulkhead 0 (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let satBh =
+        (
+          let _ = @resilience.runWithBulkhead 10 (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+      let _ = @resilience.Bulkhead.tryAcquire 1
+      let _ = @resilience.Bulkhead.release 1
+      let st = @resilience.Bulkhead.stats ()
+      badBh && satBh && st.maxPermits == 4
+    )
+      |> Effect.provide @resilience.DefaultBulkheadLayer
+  let _ = @test.assertTrue bhDef
+
+  -- LoadShedder errors, saturation, and layers
+  let badLs =
+    match @resilience.makeLoadShedder 0 with
+      | Err _ -> true
+      | Ok _ -> false
+  let badLsRaise =
+    (
+      let _ = @resilience.makeLoadShedderOrRaise 0
+      false
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+  let _ = @test.assertTrue badLs
+  let _ = @test.assertTrue badLsRaise
+  let lsSat =
+    (
+      let ls = @resilience.makeLoadShedderOrRaise 1
+      @resilience.runWithLoadShedder ls (\() ->
+        (
+          let _ = @resilience.runWithLoadShedder ls (\() -> 0)
+          false
+        )
+          |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true)
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> false
+  let _ = @test.assertTrue lsSat
+  let lsLayer1 = @resilience.DefaultLoadShedderConfig |> Layer.provideMerge @resilience.LoadShedderLayer
+  let lsL1Ok =
+    (
+      let _ = @resilience.LoadShedding.leave ()
+      let e = @resilience.LoadShedding.tryEnter ()
+      let _ = @resilience.LoadShedding.leave ()
+      let st = @resilience.LoadShedding.stats ()
+      e && st.maxInFlight == 8
+    )
+      |> Effect.provide lsLayer1
+  let lsL2Ok =
+    (
+      let e = @resilience.LoadShedding.tryEnter ()
+      let _ = @resilience.LoadShedding.leave ()
+      let st = @resilience.LoadShedding.stats ()
+      e && st.maxInFlight == 8
+    )
+      |> Effect.provide @resilience.DefaultLoadShedderLayer
+  let _ = @test.assertTrue lsL1Ok
+  let _ = @test.assertTrue lsL2Ok
+
+  -- Deadline helpers
+  let past = @resilience.deadlineFromEpochMs 0
+  let future = @resilience.deadlineFromEpochMs (@clock.nowMs () + 5000)
+  let _ = @test.assertEq (@resilience.remainingMs past) 0
+  let _ = @test.assertTrue (@resilience.remainingMs future > 0)
+  let _ = @test.assertTrue (@resilience.isDeadlineExpired past)
+  let _ = @test.assertTrue (not (@resilience.isDeadlineExpired future))
+  let chkPast =
+    (
+      let _ = @resilience.checkDeadline past
+      false
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+  let chkFuture =
+    (
+      let _ = @resilience.checkDeadline future
+      true
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> false
+  let wdPast =
+    (
+      let _ = @resilience.withDeadline past (\() -> 0)
+      false
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> true
+  let _ = @test.assertTrue chkPast
+  let _ = @test.assertTrue chkFuture
+  let _ = @test.assertTrue wdPast
+
+  -- RetrySchedule pure + Random + runners
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.spacedMs (-5)) 0 0).delayMs 0
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.spaced (@duration.millis 10)) 0 0).delayMs 10
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.exponentialMs 10 5) 0 0).delayMs 10
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.exponential (@duration.millis 5) (@duration.millis 20)) 1 0).delayMs 10
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.SchedExponential 10 5) 0 0).delayMs 10
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.SchedExponential 0 10) 0 0).delayMs 0
+  let _ = @test.assertTrue (@resilience.nextDelayPure (@resilience.upTo (@duration.millis 100) (@resilience.spacedMs 10)) 0 0).shouldContinue
+  let _ = @test.assertTrue (not (@resilience.nextDelayPure (@resilience.upToMs 100 (@resilience.recurs 0 (@resilience.spacedMs 10))) 0 0).shouldContinue)
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.jittered (-10) (@resilience.spacedMs 10)) 0 0).delayMs 10
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.jittered 150 (@resilience.spacedMs 10)) 0 0).delayMs 10
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.union (@resilience.spacedMs 50) (@resilience.spacedMs 20)) 0 0).delayMs 20
+  let _ = @test.assertEq (@resilience.nextDelayPure (@resilience.intersect (@resilience.spacedMs 50) (@resilience.spacedMs 20)) 0 0).delayMs 50
+
+  let _ =
+    @random.withSeeded 99 (\_ ->
+      let _ = @test.assertEq (@resilience.nextDelay (@resilience.SchedExponential 10 5) 0 0).delayMs 10
+      let _ = @test.assertEq (@resilience.nextDelay (@resilience.SchedExponential 0 10) 0 0).delayMs 0
+      let _ = @test.assertEq (@resilience.nextDelay (@resilience.exponentialMs 5 20) 1 0).delayMs 10
+      let _ = @test.assertTrue (not (@resilience.nextDelay (@resilience.recurs 0 (@resilience.spacedMs 5)) 0 0).shouldContinue)
+      let _ = @test.assertTrue (not (@resilience.nextDelay (@resilience.upToMs 10 (@resilience.spacedMs 5)) 0 10).shouldContinue)
+      let _ = @test.assertTrue (not (@resilience.nextDelay (@resilience.upToMs 100 (@resilience.recurs 0 (@resilience.spacedMs 5))) 0 0).shouldContinue)
+      let _ = @test.assertTrue (not (@resilience.nextDelay (@resilience.upToMs 10 (@resilience.spacedMs 20)) 0 0).shouldContinue)
+      let _ = @test.assertTrue (@resilience.nextDelay (@resilience.upToMs 100 (@resilience.spacedMs 20)) 0 0).shouldContinue
+      let _ = @test.assertTrue (not (@resilience.nextDelay (@resilience.jittered 20 (@resilience.recurs 0 (@resilience.spacedMs 10))) 0 0).shouldContinue)
+      let _ = @test.assertEq (@resilience.nextDelay (@resilience.jittered 0 (@resilience.spacedMs 10)) 0 0).delayMs 10
+      let _ = @test.assertEq (@resilience.nextDelay (@resilience.jittered 20 (@resilience.spacedMs 0)) 0 0).delayMs 0
+      let _ = @test.assertEq (@resilience.nextDelay (@resilience.jittered 1 (@resilience.spacedMs 10)) 0 0).delayMs 10
+      let u1 = @resilience.nextDelay (@resilience.union (@resilience.spacedMs 10) (@resilience.spacedMs 30)) 0 0
+      let u2 = @resilience.nextDelay (@resilience.union (@resilience.spacedMs 30) (@resilience.spacedMs 10)) 0 0
+      let u3 = @resilience.nextDelay (@resilience.union (@resilience.spacedMs 10) (@resilience.recurs 0 (@resilience.spacedMs 5))) 0 0
+      let u4 = @resilience.nextDelay (@resilience.union (@resilience.recurs 0 (@resilience.spacedMs 5)) (@resilience.spacedMs 15)) 0 0
+      let u5 = @resilience.nextDelay (@resilience.union (@resilience.recurs 0 (@resilience.spacedMs 5)) (@resilience.recurs 0 (@resilience.spacedMs 5))) 0 0
+      let _ = @test.assertEq u1.delayMs 10
+      let _ = @test.assertEq u2.delayMs 10
+      let _ = @test.assertEq u3.delayMs 10
+      let _ = @test.assertEq u4.delayMs 15
+      let _ = @test.assertTrue (not u5.shouldContinue)
+      let i1 = @resilience.nextDelay (@resilience.intersect (@resilience.spacedMs 10) (@resilience.spacedMs 30)) 0 0
+      let i2 = @resilience.nextDelay (@resilience.intersect (@resilience.spacedMs 30) (@resilience.spacedMs 10)) 0 0
+      let i3 = @resilience.nextDelay (@resilience.intersect (@resilience.spacedMs 10) (@resilience.recurs 0 (@resilience.spacedMs 5))) 0 0
+      let i4 = @resilience.nextDelay (@resilience.intersect (@resilience.recurs 0 (@resilience.spacedMs 5)) (@resilience.spacedMs 15)) 0 0
+      let _ = @test.assertEq i1.delayMs 30
+      let _ = @test.assertEq i2.delayMs 30
+      let _ = @test.assertTrue (not i3.shouldContinue)
+      let _ = @test.assertTrue (not i4.shouldContinue)
+      ())
+
+  -- retryWithCount, retryOrRaise, retryEffectOrRaise exhaustion and delayMs == 0 paths
+  let rExhaust =
+    @resilience.retryWithCount (@resilience.recurs 1 (@resilience.spacedMs 0)) (\_ -> Err "fail")
+      |> Effect.provide @random.SeededLayer
+  let _ =
+    match rExhaust with
+      | Err _ -> ()
+      | Ok _ -> @test.assertTrue false
+  let rRaiseExhaust =
+    (
+      @resilience.retryOrRaise (@resilience.recurs 0 (@resilience.spacedMs 0)) (\_ -> Err "fail")
+        |> Effect.provide @random.SeededLayer
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> -1
+  let _ = @test.assertEq rRaiseExhaust (-1)
+  let efOk =
+    (
+      @resilience.retryEffectOrRaise (@resilience.recurs 2 (@resilience.spacedMs 1)) (\att ->
+        if att == 0 then
+          raise (@resilience.ResilienceError { kind = @resilience.LoadShed, attempts = 1, message = "t" })
+        else
+          55)
+        |> Effect.provide @random.SeededLayer
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> -1
+  let _ = @test.assertEq efOk 55
+  let efZeroOk =
+    (
+      @resilience.retryEffectOrRaise (@resilience.recurs 1 (@resilience.spacedMs 0)) (\att ->
+        if att == 0 then
+          raise (@resilience.ResilienceError { kind = @resilience.LoadShed, attempts = 1, message = "t" })
+        else
+          66)
+        |> Effect.provide @random.SeededLayer
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> -1
+  let _ = @test.assertEq efZeroOk 66
+  let efExhaust =
+    (
+      @resilience.retryEffectOrRaise (@resilience.recurs 0 (@resilience.spacedMs 0)) (\_ ->
+        raise (@resilience.ResilienceError { kind = @resilience.LoadShed, attempts = 1, message = "done" }))
+        |> Effect.provide @random.SeededLayer
+    )
+      |> catch | @resilience.ResilienceError { kind = _, attempts = _, message = _ } -> -1
+  @test.assertEq efExhaust (-1)
+

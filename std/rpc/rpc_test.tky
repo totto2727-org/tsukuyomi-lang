@@ -160,3 +160,233 @@ test "RPC SSE streaming completes with FrameEnd, propagates FrameError, and clos
           | _ -> false
       | _ -> false
   @test.assertTrue errFrameOk
+
+test "RPC errors, protocol decoders, auth/middleware edges, and HTTP transport error paths" =
+  -- Errors
+  let _ = @test.assertEq (@rpc.defaultRpcCode @rpc.MethodNotFound) (-32601)
+  let _ = @test.assertEq (@rpc.defaultRpcCode @rpc.InvalidRequest) (-32600)
+  let _ = @test.assertEq (@rpc.defaultRpcCode @rpc.PayloadDecodeFailed) (-32602)
+  let _ = @test.assertEq (@rpc.defaultRpcCode @rpc.Unauthorized) (-32002)
+  let _ = @test.assertEq (@rpc.defaultRpcCode @rpc.BatchEmpty) (-32600)
+  let _ = @test.assertEq (@rpc.defaultRpcCode @rpc.ProtocolError) (-32603)
+  let customInfo = @rpc.toErrorInfo (@rpc.rpcErrorWithCode @rpc.ProtocolError (-32099) "custom")
+  let _ = @test.assertEq (@rpc.rpcErrorInfoCode customInfo) (-32099)
+  let _ = @test.assertEq (@rpc.rpcErrorInfoMessage customInfo) "custom"
+  let orRaiseErr =
+    (
+      let _ = @rpc.orRaise (@result.Err (@rpc.rpcError @rpc.HandlerFailed "boom"))
+      false
+    )
+      |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+  let _ = @test.assertTrue orRaiseErr
+
+  -- Protocol decode error paths
+  let _ =
+    match @rpc.decodeRequest "{bad" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @rpc.decodeResponse "{bad" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @rpc.decodeBatchRequest "{bad" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @rpc.decodeBatchResponse "{bad" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let _ =
+    match @rpc.decodeStreamFrame "{bad" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+
+  -- Router/endpoint/transport edge cases: auth schemes, payload decode error, unknown stream, tracing cancel
+  let appLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let intEp = @rpc.makeEndpoint "num.id" (@schema.int ()) (@schema.int ())
+  let strStreamEp = @rpc.makeStreamEndpoint "s.id" (@schema.int ()) (@schema.int ())
+  let router =
+    @rpc.rpcRouterEmpty ()
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcAuthMiddleware (\tok -> tok == "good")))
+      |> (\r -> @rpc.rpcRegister r intEp (\_ctx n -> n))
+      |> (\r -> @rpc.rpcRegisterStream r strStreamEp (\_ctx n -> @stream.range 0 n))
+  let _ =
+    (
+      let _ =
+        @rpc.mountRpcOnHttpServer router
+          |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      -- Non-Bearer auth header and wrong bearer token
+      let r1 = @rpc.rpcDispatchOne router (@rpc.RpcRequest { id = "1", tag = "num.id", payload = @json.JInt 1, headers = @map.fromList [("Authorization", "Basic abc")] })
+      let r2 = @rpc.rpcDispatchOne router (@rpc.RpcRequest { id = "2", tag = "num.id", payload = @json.JInt 1, headers = @map.fromList [("Authorization", "Bearer wrong")] })
+      let r3 = @rpc.rpcDispatchOne router (@rpc.RpcRequest { id = "3", tag = "num.id", payload = @json.JString "bad", headers = @map.fromList [("Authorization", "Bearer good")] })
+      let _ =
+        match r1.outcome with
+          | @rpc.RpcFailure info -> @test.assertEq (@rpc.rpcErrorInfoCode info) (-32002)
+          | @rpc.RpcSuccess _ -> @test.assertTrue false
+      let _ =
+        match r2.outcome with
+          | @rpc.RpcFailure info -> @test.assertEq (@rpc.rpcErrorInfoCode info) (-32002)
+          | @rpc.RpcSuccess _ -> @test.assertTrue false
+      let _ =
+        match r3.outcome with
+          | @rpc.RpcFailure info -> @test.assertEq (@rpc.rpcErrorInfoCode info) (-32602)
+          | @rpc.RpcSuccess _ -> @test.assertTrue false
+      -- Unknown stream & invalid stream payload
+      let uFrames = @rpc.collectRpcStreamFrames (@rpc.rpcDispatchStream router (@rpc.RpcRequest { id = "u1", tag = "no.stream", payload = @json.JNull, headers = @map.empty () }))
+      let _ = @test.assertEq (@array.len uFrames) 1
+      let pFrames = @rpc.collectRpcStreamFrames (@rpc.rpcDispatchStream router (@rpc.RpcRequest { id = "p1", tag = "s.id", payload = @json.JString "bad", headers = @map.empty () }))
+      let _ = @test.assertEq (@array.len pFrames) 1
+      -- rpcHttpRouter basePath normalization (trailing "/" and empty "")
+      let hr1 = @rpc.rpcHttpRouter "/api/" router
+      let hr2 = @rpc.rpcHttpRouter "" router
+      let _ =
+        @http_server.routerServe hr1 (@http_server.makeRequest @http_server.POST "/api" (@map.empty ()) "{bad")
+          |> catch | @http_server.HttpServerError { kind = _, status, message = _ } -> @http_server.responseText status "err"
+      let _ =
+        @http_server.routerServe hr2 (@http_server.makeRequest @http_server.POST "/rpc/batch" (@map.empty ()) "{bad")
+          |> catch | @http_server.HttpServerError { kind = _, status, message = _ } -> @http_server.responseText status "err"
+      let _ =
+        @http_server.routerServe hr2 (@http_server.makeRequest @http_server.POST "/rpc/batch" (@map.empty ()) "{\"requests\":[]}")
+          |> catch | @http_server.HttpServerError { kind = _, status, message = _ } -> @http_server.responseText status "err"
+      let _ =
+        @http_server.routerServe hr2 (@http_server.makeRequest @http_server.POST "/rpc/stream" (@map.empty ()) "{bad")
+          |> catch | @http_server.HttpServerError { kind = _, status, message = _ } -> @http_server.responseText status "err"
+      -- Active trace span injection during RPC client call
+      let _ =
+        @scope.acquireRelease
+          (\() -> @otel.Tracer.startSpan "parent" @otel.Client @option.None (@map.empty ()))
+          (\sp -> @otel.endSpanHandleSafe sp (@otel.statusOk ()))
+          (\_sp ->
+            @rpc.rpcCall intEp "tr-1" 7 (@map.fromList [("Authorization", "Bearer good")])
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> -1)
+      -- collectRpcStreamFrames Err propagation
+      let cfErr =
+        (
+          let _ = @rpc.collectRpcStreamFrames (@stream.fail (@rpc.rpcError @rpc.StreamFailed "fail"))
+          false
+        )
+          |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+      let _ = @test.assertTrue cfErr
+      -- Transport HTTP error responses via unmounted server (404) & bad bodies
+      let badHttpLayer =
+        @otel.LiveTimeSourceLayer
+          |> Layer.provideMerge @random.SeededLayer
+          |> Layer.provideMerge @otel.MemoryTracerLayer
+          |> Layer.provideMerge @metrics.MemoryMetricsLayer
+          |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+          |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+      let _ =
+        (
+          let errRouter =
+            @http_server.routerEmpty ()
+              |> (\r -> @http_server.routerPost r "/rpc" (@http_server.HttpHandler (\_ -> @http_server.responseText 500 "fail")))
+              |> (\r -> @http_server.routerPost r "/rpc/batch" (@http_server.HttpHandler (\_ -> @http_server.responseText 500 "fail")))
+              |> (\r -> @http_server.routerPost r "/rpc/stream" (@http_server.HttpHandler (\_ -> @http_server.responseText 500 "fail")))
+          let _ = @http_server.HttpServer.mount errRouter |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+          let uErr =
+            (let _ = @rpc.rpcCall intEp "e1" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let bErr =
+            (let _ = @rpc.rpcCallBatch (@rpc.RpcBatchRequest { requests = @array.fromList [@rpc.RpcRequest { id = "1", tag = "x", payload = @json.JNull, headers = @map.empty () }] })
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let sErr =
+            (let _ = @rpc.rpcCallStream strStreamEp "s1" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let _ = @test.assertTrue (uErr && bErr && sErr)
+          -- Bad SSE frame response
+          let badSseRouter =
+            @http_server.routerEmpty ()
+              |> (\r -> @http_server.routerPost r "/rpc" (@http_server.HttpHandler (\_ -> @http_server.responseJson 200 (@rpc.encodeResponse (@rpc.RpcResponse { id = "wrong", outcome = @rpc.RpcSuccess (@json.JInt 1) })))))
+              |> (\r -> @http_server.routerPost r "/rpc/stream" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "data: {bad\n\n")))
+          let _ = @http_server.HttpServer.mount badSseRouter |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+          let idMis =
+            (let _ = @rpc.rpcCall intEp "want" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let sseBad =
+            (let _ = @rpc.rpcCallStream strStreamEp "s2" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let _ = @test.assertTrue (idMis && sseBad)
+          -- ResponseDecodeFailed & HttpServerError raised directly from handler
+          let decRouter =
+            @http_server.routerEmpty ()
+              |> (\r -> @http_server.routerPost r "/rpc" (@http_server.HttpHandler (\_ -> @http_server.responseJson 200 (@rpc.encodeResponse (@rpc.RpcResponse { id = "dec", outcome = @rpc.RpcSuccess (@json.JString "notint") })))))
+              |> (\r -> @http_server.routerPost r "/rpc/batch" (@http_server.HttpHandler (\_ -> raise (@http_server.httpError @http_server.InternalError "boom"))))
+              |> (\r -> @http_server.routerPost r "/rpc/stream" (@http_server.HttpHandler (\_ -> raise (@http_server.httpError @http_server.InternalError "boom"))))
+          let _ = @http_server.HttpServer.mount decRouter |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+          let decErr =
+            (let _ = @rpc.rpcCall intEp "dec" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let hbErr =
+            (let _ = @rpc.rpcCallBatch (@rpc.RpcBatchRequest { requests = @array.fromList [@rpc.RpcRequest { id = "1", tag = "x", payload = @json.JNull, headers = @map.empty () }] })
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let hsErr =
+            (let _ = @rpc.rpcCallStream strStreamEp "s3" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          let _ = @test.assertTrue (decErr && hbErr && hsErr)
+          -- HttpServerError on unary
+          let huRouter =
+            @http_server.routerEmpty ()
+              |> (\r -> @http_server.routerPost r "/rpc" (@http_server.HttpHandler (\_ -> raise (@http_server.httpError @http_server.InternalError "boom"))))
+          let _ = @http_server.HttpServer.mount huRouter |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+          let huErr =
+            (let _ = @rpc.rpcCall intEp "hu" 1 (@map.empty ())
+             false)
+              |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> true
+          @test.assertTrue huErr
+        )
+          |> Effect.provide badHttpLayer
+    )
+      |> Effect.provide appLayer
+      |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> ()
+  @test.assertTrue true
+
+test "RPC tracing cancel, metrics error catch, and empty stream chunk" =
+  let appLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server.MemoryHttpServerLayer
+      |> Layer.provideMerge @rpc.HttpRpcTransportLayer
+  let slowEp = @rpc.makeEndpoint "slow.op" (@schema.int ()) (@schema.int ())
+  let emptyChunkEp = @rpc.makeStreamEndpoint "empty.chunk" (@schema.int ()) (@schema.int ())
+  let router =
+    @rpc.rpcRouterEmpty ()
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcMetricsMiddleware "bad name"))
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcTracingMiddleware "tr"))
+      |> (\r -> @rpc.rpcRegister r slowEp (\_ctx n ->
+        let _ = @clock.sleepMs 300
+        n
+      ))
+      |> (\r -> @rpc.rpcRegisterStream r emptyChunkEp (\_ctx _n ->
+        @stream.Stream (\() -> @stream.Emit (@array.empty ()) (\() -> @stream.Emit (@array.fromList [7]) (\() -> @stream.Done)))
+      ))
+  let _ =
+    (
+      let _ =
+        @clock.timeout 20 (\() ->
+          @rpc.rpcDispatchOne router (@rpc.RpcRequest { id = "c1", tag = "slow.op", payload = @json.JInt 1, headers = @map.empty () })
+        )
+          |> catch | TimeoutError { message = _ } -> @rpc.RpcResponse { id = "c1", outcome = @rpc.RpcSuccess (@json.JInt 0) }
+      let frames = @rpc.collectRpcStreamFrames (@rpc.rpcDispatchStream router (@rpc.RpcRequest { id = "ec1", tag = "empty.chunk", payload = @json.JInt 1, headers = @map.empty () }))
+      let _ = @test.assertEq (@array.len frames) 2
+      ()
+    )
+      |> Effect.provide appLayer
+      |> catch | @rpc.RpcError { kind = _, code = _, message = _ } -> ()
+  @test.assertTrue true

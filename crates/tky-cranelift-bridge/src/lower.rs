@@ -2597,6 +2597,24 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.ins().call(fref, &[a0]);
                 self.store_unit(dst);
             }
+            BuiltinOp::CovInit => {
+                let n = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_cov_init", &[types::I64], None);
+                self.builder.ins().call(fref, &[n]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::CovHit => {
+                let id = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_cov_hit", &[types::I64], None);
+                self.builder.ins().call(fref, &[id]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::CovDump => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_cov_dump", &[p], None);
+                self.builder.ins().call(fref, &[a0]);
+                self.store_unit(dst);
+            }
             BuiltinOp::IoReadLine => {
                 let tmp = self.tmp_out_ptr();
                 let fref = self.get_extern_fref("tky_cl_io_read_line", &[p], Some(types::I32));
