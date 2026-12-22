@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 E2E_DIR="$ROOT_DIR/examples/foreign_swift_kotlin_rt_check/kotlin_e2e"
 BUILD_DIR="$ROOT_DIR/examples/foreign_swift_kotlin_rt_check/build/kotlin_e2e"
-RT_LIB="$ROOT_DIR/target/release/libtky_rt.a"
+RT_LIB="${TKY_RT_LIB_PATH:-$ROOT_DIR/target/release/libtky_rt.a}"
 RT_INC="$ROOT_DIR/crates/tky-runtime/csrc"
 BRIDGE_INC="$ROOT_DIR/bridges/kotlin/csrc"
 BRIDGE_C="$ROOT_DIR/bridges/kotlin/csrc/tky_jni_bridge.c"
@@ -21,7 +21,11 @@ fi
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR/classes"
 
-"$NIX_BIN" shell nixpkgs#jdk nixpkgs#kotlin --command bash -euo pipefail -c '
+toolchain=(bash)
+if ! command -v kotlinc >/dev/null || ! command -v javac >/dev/null; then
+  toolchain=("$NIX_BIN" shell nixpkgs#jdk nixpkgs#kotlin --command bash)
+fi
+"${toolchain[@]}" -euo pipefail -c '
   ROOT_DIR="$1"
   BUILD_DIR="$2"
   RT_LIB="$3"
@@ -32,7 +36,7 @@ mkdir -p "$BUILD_DIR/classes"
   OPS_C="$8"
   MAIN_KT="$9"
 
-  JDK_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+  JDK_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
   KOTLIN_LIB="$(dirname "$(dirname "$(readlink -f "$(command -v kotlinc)")")")/lib"
   OS="$(uname -s)"
 

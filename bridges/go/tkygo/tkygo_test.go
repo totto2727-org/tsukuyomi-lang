@@ -2,7 +2,9 @@ package tkygo
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 )
 
@@ -99,5 +101,52 @@ func TestSlabRoundTripAndErrorClassification(t *testing.T) {
 
 	if got := ClassifyError(errors.New("plain")); got != "GO_ERROR" {
 		t.Fatalf("expected GO_ERROR default, got %q", got)
+	}
+}
+
+func TestOwnershipPlan(t *testing.T) {
+	data, err := os.ReadFile("../../ownership/plan.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan struct {
+		Cases []struct {
+			ID    string
+			Steps []struct{ Action string }
+		}
+	}
+	if err := json.Unmarshal(data, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Cases) != 2 {
+		t.Fatal("missing ownership cases")
+	}
+	for _, scenario := range plan.Cases {
+		t.Run(scenario.ID, func(t *testing.T) {
+			var result Result
+			defer FreeResult(&result)
+			for _, step := range scenario.Steps {
+				switch step.Action {
+				case "acquire":
+					result = OkString("owned")
+					if result.Status != StatusOK || result.DataPtr == nil {
+						t.Fatal("expected a live C buffer")
+					}
+				case "release", "repeat_release":
+					if (result.Status == StatusFreed) != (step.Action == "repeat_release") {
+						t.Fatal("unexpected state before", step.Action)
+					}
+					FreeResult(&result)
+					if result.Status != StatusFreed || result.DataPtr != nil || result.DataLen != 0 {
+						t.Fatal("result still owns its payload after", step.Action)
+					}
+				default:
+					t.Fatal("unknown ownership action", step.Action)
+				}
+			}
+			if result.Status != StatusFreed {
+				t.Fatal("incomplete ownership case")
+			}
+		})
 	}
 }

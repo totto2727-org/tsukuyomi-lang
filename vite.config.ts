@@ -78,7 +78,8 @@ const tkyTests = [
   ...tkyEnvPrefix,
   './_build/bin/tky test --no-sync .',
   './_build/bin/tky run examples/foreign_swift_kotlin_demo/swift_demo',
-  'if command -v kotlinc >/dev/null && [ -f "$JAVA_HOME/include/jni.h" ]; then ./_build/bin/tky run examples/foreign_swift_kotlin_demo/kotlin_demo; else echo "Skipping Kotlin demo (requires kotlinc and JAVA_HOME with JNI headers)"; fi',
+  './examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh',
+  'if command -v kotlinc >/dev/null && [ -f "$JAVA_HOME/include/jni.h" ]; then ./_build/bin/tky run examples/foreign_swift_kotlin_demo/kotlin_demo; ./examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh; else echo "Skipping Kotlin demo (requires kotlinc and JAVA_HOME with JNI headers)"; fi',
   'if [ -z "$TKY_GO_BIN" ]; then TKY_GO_BIN="$(command -v go || true)"; fi',
   `if [ -n "$TKY_GO_BIN" ]; then export TKY_GO_BIN; ${ensureTkyx}; ./_build/bin/tkyx examples/foreign_go_demo/verify_foreign_go.tkyx; else echo "Skipping Go demo (requires Go)"; fi`,
 ].join('; ')

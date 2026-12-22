@@ -550,3 +550,32 @@ Recorded `2026-12-20` during live bridge verification on macOS `arm64`:
 Live E2E runners:
 - Swift: `./examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh` -> asserts `SWIFT_E2E_LIVE_ALLOCATIONS=0`.
 - Kotlin: `./examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh` -> asserts `KOTLIN_E2E_LIVE_ALLOCATIONS=0`.
+
+## 7. Bridge regression tests
+
+`vp run test:tky` compares the compiler output with the three wrapper snapshots.
+It also runs the foreign language demos and the Swift and Kotlin runtime checks.
+The Kotlin checks require `kotlinc` and a JDK with JNI headers in `JAVA_HOME`.
+For Go, set `TKY_GO_BIN` or put Go on `PATH`.
+
+The UI host checks use the actions and expected states from
+`HostLifecycle.scenario_cover_stale_click`. Generate the Swift and Kotlin
+scenarios from the repository root with FSL 5.3.0 and fsl-testgen.
+
+```sh
+fslc testgen --depth 4 --target swift bridges/host_lifecycle.fsl -o _build/HostLifecycle.swift
+fslc testgen --depth 4 --target kotlin bridges/host_lifecycle.fsl -o _build/HostLifecycle.kt
+```
+
+Keep the four steps in each `testDetachedClick` in sync with the generated scenario.
+The existing E2E tests supply the host operations and check the native callbacks.
+
+Swift slabs, Go result buffers and Rust SQLite handles share a release plan.
+Regenerate it with [Xiryu](https://github.com/CAPHTECH/xiryu/tree/fb7f71fa14982c8dc59fbdb1cb0fba729987a659).
+Review the cases before replacing `bridges/ownership/plan.json`.
+
+```sh
+xiryu test plan generate --domain workflow --req bridges/ownership/requirements.txt \
+  bridges/ownership/resource.dsl bridges/ownership/observations.toml > _build/plan.json
+diff -u bridges/ownership/plan.json _build/plan.json
+```

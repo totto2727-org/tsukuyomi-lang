@@ -670,6 +670,38 @@ mod tests {
     }
 
     #[test]
+    fn ownership_plan_releases_each_connection_once() -> Result<(), String> {
+        let plan: JsonValue =
+            serde_json::from_str(include_str!("../../../bridges/ownership/plan.json"))
+                .map_err(|err| err.to_string())?;
+        let cases = plan["cases"].as_array().ok_or("missing ownership cases")?;
+        assert_eq!(cases.len(), 2);
+        for case in cases {
+            let mut handle = 0;
+            let mut connection = std::sync::Weak::new();
+            for step in case["steps"].as_array().ok_or("missing steps")? {
+                match step["action"].as_str().ok_or("missing action")? {
+                    "acquire" => {
+                        handle = unsafe {
+                            tky_sqlite_open_buf(c":memory:".as_ptr(), std::ptr::null_mut(), 0)
+                        };
+                        connection = Arc::downgrade(&get_connection(handle)?);
+                        assert!(connection.upgrade().is_some());
+                    }
+                    action @ ("release" | "repeat_release") => {
+                        let result = parse_tls_ptr(unsafe { tky_sqlite_close(handle) })?;
+                        assert_eq!(result["ok"], action == "release");
+                        assert!(connection.upgrade().is_none());
+                    }
+                    action => return Err(format!("unknown ownership action {action}")),
+                }
+            }
+            assert!(handle > 0 && get_connection(handle).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn owned_result_survives_close_and_stale_query_clears_output() -> Result<(), String> {
         unsafe {
             let handle = tky_sqlite_open_buf(c":memory:".as_ptr(), std::ptr::null_mut(), 0);

@@ -351,10 +351,78 @@ private func testAppKitHeadlessHost() async throws {
     print("SWIFT_E2E_APPKIT_HOST=OK events=3 weakRefsCleared=true")
 }
 
+private struct OwnershipPlan: Decodable {
+    struct Case: Decodable {
+        struct Step: Decodable { let action: String }
+        let id: String
+        let steps: [Step]
+    }
+    let cases: [Case]
+}
+
+private func testOwnershipPlan() throws {
+    let url = URL(fileURLWithPath: CommandLine.arguments[1])
+    let plan = try JSONDecoder().decode(OwnershipPlan.self, from: Data(contentsOf: url))
+    check(plan.cases.map(\.id) == ["release_once", "repeat_is_safe"], "missing ownership cases")
+    for scenario in plan.cases {
+        let baseline = tky_swift_live_allocations()
+        var slab: TkySwiftSlab?
+        for step in scenario.steps {
+            switch step.action {
+            case "acquire":
+                slab = try TkySwiftSlab(values: [.min, .max])
+                check(tky_swift_live_allocations() == baseline + 1, "slab allocation")
+            case "release", "repeat_release":
+                guard let slab else { fail("release without slab") }
+                check(slab.isReleased == (step.action == "repeat_release"), "unexpected slab state")
+                slab.release()
+                check(slab.isReleased && slab.dataAddress == 0, "stale slab data")
+                check(tky_swift_live_allocations() == baseline, "slab leak in \(scenario.id)")
+            default: fail("unknown ownership action")
+            }
+        }
+        check(slab?.isReleased == true, "incomplete ownership case")
+    }
+}
+
+@MainActor
+private func testDetachedClick() {
+    // fslc testgen --target swift, HostLifecycle.scenario_cover_stale_click
+    let steps: [(action: String, mounted: Bool, clicks: Int, detached: Bool)] = [
+        ("mount", true, 0, false),
+        ("click", true, 1, false),
+        ("teardown", false, 1, true),
+        ("stale_click", false, 1, true),
+    ]
+    let host = TkyAppKitHost()
+    var clicks = 0
+    host.eventHandler = { _ in clicks += 1 }
+    var button: TkyHostedNSView?
+    for step in steps {
+        switch step.action {
+        case "mount":
+            let frame = TkyLayoutFrame(nodeId: 5, x: 0, y: 0, width: 10, height: 10)
+            host.mount(tree: TkyViewNode(id: 5, kind: .button, frame: frame))
+            button = host.view(for: 5)
+        case "click": check(host.dispatchClick(nodeId: 5), "missing click")
+        case "teardown": host.teardown()
+        case "stale_click":
+            check(!host.dispatchClick(nodeId: 5), "stale dispatch")
+            button?.simulateClick()
+        default: fail("unknown host action")
+        }
+        check((host.view(for: 5) != nil) == step.mounted, step.action)
+        check(clicks == step.clicks, step.action)
+        check((button?.superview == nil && button?.onClick == nil) == step.detached, step.action)
+    }
+}
+
 @main
 struct SwiftE2E {
     static func main() async {
         do {
+            try testOwnershipPlan()
+            testDetachedClick()
             try testZeroCopySlabAndPerceusRC()
             try await testBidirectionalAsync()
             try await testAppKitHeadlessHost()

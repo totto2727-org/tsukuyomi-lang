@@ -237,6 +237,38 @@ private fun testBidirectionalSuspendAndCancel() {
     println("KOTLIN_E2E_OK: bidirectional_suspend_and_cancel")
 }
 
+private fun testDetachedClick() {
+    // fslc testgen --target kotlin, HostLifecycle.scenario_cover_stale_click
+    data class Step(val action: String, val mounted: Boolean, val clicks: Int, val detached: Boolean)
+    val steps = listOf(
+        Step("mount", true, 0, false),
+        Step("click", true, 1, false),
+        Step("teardown", false, 1, true),
+        Step("stale_click", false, 1, true),
+    )
+    var clicks = 0
+    val host = TkyAndroidViewHost(onEvent = { clicks += 1 })
+    lateinit var button: HeadlessAndroidViewNode
+    for (step in steps) {
+        when (step.action) {
+            "mount" -> {
+                val node = TkyViewNode(5L, TkyViewNodeKind.Button, TkyLayoutFrame(5L, 0, 0, 10, 10))
+                button = host.mount(node) as HeadlessAndroidViewNode
+            }
+            "click" -> checkTrue(host.dispatchClick(5L), "missing click")
+            "teardown" -> host.teardown()
+            "stale_click" -> {
+                checkTrue(!host.dispatchClick(5L), "stale dispatch")
+                checkTrue(!button.performClick(), "detached view delivered a click")
+            }
+            else -> error("unknown host action")
+        }
+        checkTrue((host.findViewById(5L) != null) == step.mounted, step.action)
+        checkTrue(clicks == step.clicks, step.action)
+        checkTrue(button.isDetached == step.detached, step.action)
+    }
+}
+
 private fun testAndroidViewHost() {
     val events = mutableListOf<TkyHostEvent>()
     val host = TkyAndroidViewHost(onEvent = { events.add(it) })
@@ -348,6 +380,7 @@ fun main() {
     TkyNative.loadLibrary("tky_kotlin_e2e")
     testZeroCopySlab()
     testBidirectionalSuspendAndCancel()
+    testDetachedClick()
     testAndroidViewHost()
     testLifecycleAndCleaner()
 

@@ -3,8 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/build"
-LIB_TKY_RT="${ROOT_DIR}/target/release/libtky_rt.a"
+BUILD_DIR="${SCRIPT_DIR}/build/swift_e2e"
+LIB_TKY_RT="${TKY_RT_LIB_PATH:-${ROOT_DIR}/target/release/libtky_rt.a}"
 RT_INCLUDE="${ROOT_DIR}/crates/tky-runtime/csrc"
 BRIDGE_INCLUDE="${ROOT_DIR}/bridges/swift/include"
 BRIDGE_C="${ROOT_DIR}/bridges/swift/csrc/tky_swift_bridge.c"
@@ -51,4 +51,4 @@ mkdir -p "${BUILD_DIR}"
     -lpthread \
     -o "${BUILD_DIR}/swift_e2e.out"
 
-"${BUILD_DIR}/swift_e2e.out"
+"${BUILD_DIR}/swift_e2e.out" "${ROOT_DIR}/bridges/ownership/plan.json"
