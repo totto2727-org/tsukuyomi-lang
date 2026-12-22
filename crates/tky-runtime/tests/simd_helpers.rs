@@ -1,5 +1,8 @@
 use std::ffi::c_void;
 
+// The runtime counts live allocations across every thread in this process.
+static ALLOCATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct TkyVal {
@@ -18,6 +21,9 @@ struct TkyOutcome {
 unsafe extern "C" {
     fn tky_live_allocations() -> i64;
     fn tky_rt_release(v: TkyVal);
+    fn tky_rt_retain(v: TkyVal) -> TkyVal;
+    fn tky_slab_len(slab: TkyVal) -> i64;
+    fn tky_slab_get(slab: TkyVal, index: i64) -> i64;
     fn tky_ptr_is_aligned(ptr: *const c_void, align: usize) -> bool;
     fn tky_ranges_overlap(
         ptr_a: *const c_void,
@@ -97,6 +103,7 @@ fn ptr_is_aligned_and_ranges_overlap_edge_cases() {
 
 #[test]
 fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
+    let _guard = ALLOCATION_LOCK.lock().expect("allocation lock");
     unsafe {
         let base_allocs = tky_live_allocations();
 
@@ -170,6 +177,7 @@ fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
 
 #[test]
 fn portable_simd_box_eq_hash_array_slab_zero_leaks() {
+    let _guard = ALLOCATION_LOCK.lock().expect("allocation lock");
     unsafe {
         let base_allocs = tky_live_allocations();
 
@@ -216,5 +224,32 @@ fn portable_simd_box_eq_hash_array_slab_zero_leaks() {
             base_allocs,
             "zero Perceus RC leaks expected"
         );
+    }
+}
+
+#[test]
+fn slab_copies_input_and_survives_until_last_release() {
+    let _guard = ALLOCATION_LOCK.lock().expect("allocation lock");
+    unsafe {
+        let before = tky_live_allocations();
+        let empty = tky_slab_from_i64_slice(std::ptr::null(), 0);
+        assert_eq!(tky_slab_len(empty), 0);
+        assert_eq!(tky_slab_get(empty, 0), 0);
+        tky_rt_release(empty);
+
+        let mut data = [i64::MIN, i64::MAX];
+        let slab = tky_slab_from_i64_slice(data.as_ptr(), data.len() as u64);
+        data.fill(0);
+        let alias = tky_rt_retain(slab);
+        tky_rt_release(slab);
+        assert_eq!(tky_live_allocations(), before + 1);
+        assert!(tky_slab_is_aligned64(alias));
+        assert_eq!(tky_slab_len(alias), 2);
+        assert_eq!(tky_slab_get(alias, -1), 0);
+        assert_eq!(tky_slab_get(alias, 0), i64::MIN);
+        assert_eq!(tky_slab_get(alias, 1), i64::MAX);
+        assert_eq!(tky_slab_get(alias, 2), 0);
+        tky_rt_release(alias);
+        assert_eq!(tky_live_allocations(), before);
     }
 }

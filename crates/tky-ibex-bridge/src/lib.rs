@@ -811,3 +811,64 @@ pub unsafe extern "C" fn tky_ibex_call(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+    use tky_runtime::tky_live_allocations;
+
+    #[test]
+    fn identity_retains_returned_slab_and_errors_release_their_messages() {
+        let words = [i64::MIN, 42, i64::MAX];
+        let before = unsafe { tky_live_allocations() };
+        let slab = unsafe { tky_slab_from_i64_slice(words.as_ptr(), words.len() as u64) };
+        let call = |source: &CStr, out: &mut TkyOutcome| unsafe {
+            tky_ibex_call(
+                null_mut(),
+                null(),
+                c"test.ts".as_ptr(),
+                source.as_ptr(),
+                c"identity".as_ptr(),
+                1,
+                &slab,
+                &TKY_IBEX_TY_SLAB_INT,
+                TKY_IBEX_TY_SLAB_INT,
+                0,
+                null(),
+                1234,
+                out,
+            )
+        };
+        let mut out = TkyOutcome { value: tky_unit() };
+        for source in [
+            c"export function other() {}",
+            c"export function identity(x: Uint8Array) { throw new Error('failed'); }",
+            c"export function identity(x: Uint8Array) { return 42; }",
+        ] {
+            assert_eq!(call(source, &mut out), TKY_DONE_ERR);
+            assert_eq!(out.value.tag, TKY_TAG_OBJ);
+            unsafe {
+                let obj = &*out.value.payload.obj;
+                assert_eq!((obj.kind, obj.tag), (TKY_OBJ_ERROR, 1234));
+                tky_release(out.value);
+                assert_eq!(tky_live_allocations(), before + 1);
+            }
+        }
+        assert_eq!(
+            call(
+                c"export function identity(x: Uint8Array) { return x; }",
+                &mut out
+            ),
+            TKY_DONE_OK
+        );
+        assert_eq!(out.value.tag, TKY_TAG_OBJ);
+        unsafe {
+            assert_eq!(out.value.payload.obj, slab.payload.obj);
+            tky_release(slab);
+            assert_eq!(tky_live_allocations(), before + 1);
+            tky_release(out.value);
+            assert_eq!(tky_live_allocations(), before);
+        }
+    }
+}

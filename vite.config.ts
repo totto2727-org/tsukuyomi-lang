@@ -57,12 +57,31 @@ const buildTkyCommand = (subcommand: string): string => {
   return `sh -e -c '${script}'`
 }
 
+const ensureTkyx =
+  'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx; fi'
+
 const buildTkyxCommand = (scriptInvocation: string): string => {
-  const ensureTkyx =
-    'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx; fi'
   const script = [...tkyEnvPrefix, ensureTkyx, `PATH="$PWD/_build/bin:$PATH" exec ${scriptInvocation}`].join(' && ')
   return `sh -e -c '${script}'`
 }
+
+const rustTests = [
+  'export PATH="$HOME/.cargo/bin:$PATH"',
+  'cargo test --workspace',
+  'for bridge in clipboard sqlite tls ui-layout wasmtime; do cargo test --manifest-path "crates/tky-$bridge-bridge/Cargo.toml" --lib; done',
+  // The live snapshot test needs a guest image and belongs to VM-enabled verification.
+  'cargo test --manifest-path crates/tky-unkernel-bridge/Cargo.toml --lib -- --skip live_vm_snapshot_save_load_exec_file_and_isolation',
+  'if [ -d /Users/totto2727/.orca/bots/ai/work/repos/ibex ]; then cargo test --manifest-path crates/tky-ibex-bridge/Cargo.toml --lib; fi',
+].join('; ')
+
+const tkyTests = [
+  ...tkyEnvPrefix,
+  './_build/bin/tky test --no-sync .',
+  './_build/bin/tky run examples/foreign_swift_kotlin_demo/swift_demo',
+  'if command -v kotlinc >/dev/null && [ -f "$JAVA_HOME/include/jni.h" ]; then ./_build/bin/tky run examples/foreign_swift_kotlin_demo/kotlin_demo; else echo "Skipping Kotlin demo (requires kotlinc and JAVA_HOME with JNI headers)"; fi',
+  'if [ -z "$TKY_GO_BIN" ]; then TKY_GO_BIN="$(command -v go || true)"; fi',
+  `if [ -n "$TKY_GO_BIN" ]; then export TKY_GO_BIN; ${ensureTkyx}; ./_build/bin/tkyx examples/foreign_go_demo/verify_foreign_go.tkyx; else echo "Skipping Go demo (requires Go)"; fi`,
+].join('; ')
 
 const docsApiScript = [
   ...tkyEnvPrefix,
@@ -204,12 +223,12 @@ export default defineConfig({
           env: ['CARGO', 'RUSTFLAGS', 'SDKROOT', 'MACOSX_DEPLOYMENT_TARGET'],
           input: [{ auto: true }, '!target/**', '!crates/*/target/**', '!_build/**', '!.vite/**'],
         },
-        command: 'sh -eu -c \'export PATH="$HOME/.cargo/bin:$PATH"; cargo test --workspace\'',
+        command: `sh -eu -c '${rustTests}'`,
         dependsOn: ['check:rust'],
       },
       'test:tky': {
         cache: false,
-        command: buildTkyCommand('test --no-sync'),
+        command: `sh -e -c '${tkyTests}'`,
         dependsOn: ['check:tky'],
       },
     },

@@ -184,7 +184,7 @@ pub fn emit_object_from_json(mir_json: &str, object_path: &Path) -> Result<usize
 /// Returns a pointer to `""` on success, or a thread-local NUL-terminated error message on failure.
 ///
 /// # Safety
-/// Both `mir_json` and `object_path` must be valid NUL-terminated UTF-8 C strings.
+/// Non-null pointers must refer to valid NUL-terminated C strings. Invalid UTF-8 is rejected.
 #[no_mangle]
 pub unsafe extern "C" fn tky_cranelift_emit_object_cstr(
     mir_json: *const c_char,
@@ -358,6 +358,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn c_abi_rejects_bad_inputs_without_replacing_existing_object() {
+        let path = std::env::temp_dir().join(format!("tky-invalid-{}.o", std::process::id()));
+        fs::write(&path, b"previous object").expect("write object");
+        let object = CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
+        let invalid = c"\xff";
+        for (json, output, reason) in [
+            (std::ptr::null(), object.as_ptr(), "null pointer"),
+            (c"{}".as_ptr(), std::ptr::null(), "null pointer"),
+            (
+                invalid.as_ptr(),
+                object.as_ptr(),
+                "invalid UTF-8 in mir_json",
+            ),
+            (
+                c"{}".as_ptr(),
+                invalid.as_ptr(),
+                "invalid UTF-8 in object_path",
+            ),
+            (
+                c"{".as_ptr(),
+                object.as_ptr(),
+                "invalid MirWireProgram JSON",
+            ),
+        ] {
+            let message = unsafe { CStr::from_ptr(tky_cranelift_emit_object_cstr(json, output)) };
+            assert!(message.to_str().expect("UTF-8 error").contains(reason));
+            assert_eq!(fs::read(&path).expect("read object"), b"previous object");
+        }
+        fs::remove_file(path).expect("remove object");
     }
 
     #[test]
@@ -1044,7 +1076,7 @@ mod tests {
         fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
         let obj_path = tmp_dir.join("fast_opt.o");
         let bin_path = tmp_dir.join("fast_opt_bin");
-        let rt_a = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/libtky_rt.a");
+        let rt_a = build_runtime_staticlib(&tmp_dir);
 
         let mir_json = r#"{
           "module_name": "fast_opt_test",

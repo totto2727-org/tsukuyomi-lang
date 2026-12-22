@@ -539,6 +539,36 @@ mod tests {
     }
 
     #[test]
+    fn loopback_handle_close_invalidates_stats_and_clears_failed_output() -> Result<(), String> {
+        unsafe {
+            let mut err = [0; 128];
+            let mut out = std::ptr::null_mut();
+            let config = b"{}";
+            let rc = tky_tls_server_start_buf(
+                config.as_ptr().cast(),
+                config.len(),
+                &mut out,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            let server = take_buf(rc, out)?;
+            let handle = server["handle"].as_i64().ok_or("missing handle")?;
+            assert_eq!(call_tls(tky_tls_server_stats(handle))?["ok"], true);
+            let rc = tky_tls_server_close_buf(handle, &mut out, err.as_mut_ptr(), err.len());
+            assert_eq!(take_buf(rc, out)?["ok"], true);
+            out = err.as_mut_ptr();
+            assert_eq!(
+                tky_tls_server_stats_buf(handle, &mut out, err.as_mut_ptr(), err.len()),
+                STATUS_ERR
+            );
+            assert!(out.is_null());
+            assert_ne!(err[0], 0);
+            assert_eq!(call_tls(tky_tls_server_close(handle))?["ok"], false);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn buf_abi_validates_null_and_truncates_err() -> Result<(), String> {
         let mut out: *mut c_char = std::ptr::null_mut();
         let mut small = [0 as c_char; 8];

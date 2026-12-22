@@ -799,6 +799,28 @@ mod tests {
     }
 
     #[test]
+    fn mutation_invalidates_png_and_destroy_rejects_stale_handles() {
+        let _guard = handle_test_guard();
+        unsafe {
+            let baseline = tky_ui_raster_active_handles();
+            let handle = tky_ui_raster_create(1, 1);
+            assert!(handle > 0);
+            assert_eq!(tky_ui_raster_active_handles(), baseline + 1);
+            let size = tky_ui_raster_encode_png(handle);
+            assert!(size > 0);
+            assert_eq!(tky_ui_raster_png_byte_at(handle, 0), 0x89);
+            assert_eq!(tky_ui_raster_png_byte_at(handle, size), ERR_INVALID);
+            assert_eq!(tky_ui_raster_clear(handle, pack(1, 2, 3, 255)), STATUS_OK);
+            assert_eq!(tky_ui_raster_png_byte_at(handle, 0), ERR_INVALID);
+            assert!(tky_ui_raster_encode_png(handle) > 0);
+            assert_eq!(tky_ui_raster_destroy(handle), STATUS_OK);
+            assert_eq!(tky_ui_raster_destroy(handle), ERR_INVALID);
+            assert_eq!(tky_ui_raster_encode_png(handle), ERR_INVALID);
+            assert_eq!(tky_ui_raster_active_handles(), baseline);
+        }
+    }
+
+    #[test]
     fn alpha_blended_rects_and_clear_checksum() {
         let _guard = handle_test_guard();
         let before = unsafe { tky_ui_raster_active_handles() };

@@ -670,6 +670,38 @@ mod tests {
     }
 
     #[test]
+    fn owned_result_survives_close_and_stale_query_clears_output() -> Result<(), String> {
+        unsafe {
+            let handle = tky_sqlite_open_buf(c":memory:".as_ptr(), std::ptr::null_mut(), 0);
+            assert!(handle > 0);
+            let connection = Arc::downgrade(&get_connection(handle)?);
+            let query = |out: &mut *mut c_char| {
+                tky_sqlite_query_buf(
+                    handle,
+                    c"SELECT 42".as_ptr(),
+                    c"[]".as_ptr(),
+                    out,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let mut owned = std::ptr::null_mut();
+            assert_eq!(query(&mut owned), STATUS_OK);
+            assert_eq!(
+                tky_sqlite_close_buf(handle, std::ptr::null_mut(), 0),
+                STATUS_OK
+            );
+            assert!(connection.upgrade().is_none());
+            let mut stale = owned;
+            assert_eq!(query(&mut stale), STATUS_ERR);
+            assert!(stale.is_null());
+            assert_eq!(take_out_json(owned)?["ok"], true);
+            tky_sqlite_free_string(std::ptr::null_mut());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn buf_api_crud_all_param_and_cell_types() -> Result<(), String> {
         let mut err_buf = [0 as c_char; 512];
         let mem = cstr(":memory:")?;

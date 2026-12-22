@@ -76,7 +76,7 @@ pub extern "C" fn tky_clipboard_get_text() -> *const c_char {
 }
 
 /// # Safety
-/// `text_ptr` must either be null or point to a valid NUL-terminated UTF-8 C string.
+/// `text_ptr` must either be null or point to a valid NUL-terminated C string. Invalid UTF-8 is rejected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_clipboard_set_text(text_ptr: *const c_char) -> *const c_char {
     if text_ptr.is_null() {
@@ -110,6 +110,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_utf8_and_null_replace_only_the_calling_threads_buffer() {
+        let result = unsafe { tky_clipboard_set_text(c"\xff".as_ptr()) };
+        LAST_JSON.with(|slot| assert_eq!(slot.borrow().as_ptr(), result));
+        std::thread::spawn(|| {
+            let ptr = unsafe { tky_clipboard_set_text(std::ptr::null()) };
+            let message = unsafe { CStr::from_ptr(ptr) }.to_str().expect("JSON");
+            assert!(message.contains("pointer is null"));
+        })
+        .join()
+        .expect("clipboard thread");
+        LAST_JSON.with(|slot| {
+            let buf = slot.borrow();
+            assert_eq!(buf.as_ptr(), result);
+            let parsed: serde_json::Value = serde_json::from_slice(buf.as_bytes()).expect("JSON");
+            assert_eq!(parsed["ok"], false);
+            assert!(
+                parsed["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("UTF-8"))
+            );
+        });
+        let next = unsafe { tky_clipboard_set_text(std::ptr::null()) };
+        LAST_JSON.with(|slot| {
+            let buf = slot.borrow();
+            assert_eq!(buf.as_ptr(), next);
+            assert!(buf.to_str().expect("JSON").contains("pointer is null"));
+        });
+    }
+
+    #[test]
     fn null_pointer_set_returns_error_json() {
         let ptr = unsafe { tky_clipboard_set_text(std::ptr::null()) };
         assert!(!ptr.is_null());
@@ -141,6 +171,10 @@ mod tests {
         assert!(!ptr.is_null());
         let s = unsafe { CStr::from_ptr(ptr) }.to_str().expect("utf8");
         let parsed: serde_json::Value = serde_json::from_str(s).expect("valid json");
-        assert!(parsed["ok"].is_boolean());
+        match parsed["ok"].as_bool() {
+            Some(true) => assert!(parsed["text"].is_string()),
+            Some(false) => assert!(parsed["message"].as_str().is_some_and(|s| !s.is_empty())),
+            None => panic!("clipboard response lacks a boolean status"),
+        }
     }
 }

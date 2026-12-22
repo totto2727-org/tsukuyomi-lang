@@ -1302,6 +1302,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_snapshot_load_does_not_publish_a_handle() {
+        let dir = make_temp_dir("invalid_snapshot");
+        let path = dir.join("invalid.ukram");
+        fs::write(&path, b"not a snapshot").expect("write invalid snapshot");
+        let request = CString::new(
+            serde_json::json!({
+                "snapshotPath": path,
+                "offline": true,
+            })
+            .to_string(),
+        )
+        .expect("request");
+        let response = read_result(unsafe { tky_unkernel_snapshot_load(request.as_ptr()) });
+        assert_eq!(response["ok"], false);
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("failed to load snapshot"))
+        );
+        assert!(response.get("snapshotId").is_none());
+        for id in [i64::MIN, 0] {
+            assert_eq!(tky_unkernel_snapshot_free(id), 0);
+            assert_eq!(tky_unkernel_vm_destroy(id), 0);
+            assert_eq!(read_result(tky_unkernel_vm_clone(id))["ok"], false);
+        }
+        fs::remove_dir_all(dir).expect("remove invalid snapshot");
+    }
+
+    #[test]
     fn live_vm_snapshot_save_load_exec_file_and_isolation() {
         let dir = make_temp_dir("live");
         let erofs_path = find_erofs();
@@ -1413,9 +1442,18 @@ mod tests {
             "vm2 unexpectedly saw vm1's file: {isolated_res}"
         );
 
+        let vm_ref = Arc::downgrade(&get_vm(vm1).expect("vm1 registered"));
+        let snapshot_ref = Arc::downgrade(&get_snapshot(snap1).expect("snap1 registered"));
         assert_eq!(tky_unkernel_vm_destroy(vm1), 0);
+        assert!(vm_ref.upgrade().is_none());
+        assert_eq!(
+            read_result(unsafe { tky_unkernel_vm_read_file(vm1, c_guest_path.as_ptr()) })["ok"],
+            false
+        );
         assert_eq!(tky_unkernel_vm_destroy(vm2), 0);
         assert_eq!(tky_unkernel_snapshot_free(snap1), 0);
+        assert!(snapshot_ref.upgrade().is_none());
+        assert_eq!(read_result(tky_unkernel_vm_clone(snap1))["ok"], false);
         assert_eq!(tky_unkernel_snapshot_free(snap2), 0);
         let _ = fs::remove_dir_all(&dir);
     }

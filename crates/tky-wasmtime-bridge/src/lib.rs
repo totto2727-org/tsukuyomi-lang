@@ -645,6 +645,24 @@ mod tests {
     }
 
     #[test]
+    fn c_abi_rejects_null_paths_and_malformed_arguments_before_loading() -> Result<(), BridgeError>
+    {
+        let null = std::ptr::null();
+        let path = c"unused.wasm".as_ptr();
+        let bad_args = c"{}".as_ptr();
+        unsafe {
+            let missing = parse_tls_ptr(tky_wasmtime_eval_check_plugin_cstr(null, null, 0))?;
+            assert_eq!(missing["error_kind"], "invalid_input");
+            let core = parse_tls_ptr(tky_wasmtime_run_core_cstr(path, null, bad_args, 0, 0))?;
+            assert_eq!(core["error_kind"], "invalid_input");
+            let component = parse_tls_ptr(tky_wasmtime_run_component_cstr(path, null, bad_args))?;
+            assert_eq!(component["error_kind"], "invalid_input");
+            tky_wasmtime_free_string(cstr("owned")?.into_raw());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn c_abi_tls_envelopes_roundtrip() -> Result<(), BridgeError> {
         let _ = tky_wasmtime_cache_clear();
         let plugin_wat = r#"
@@ -673,6 +691,13 @@ mod tests {
         let stats = parse_tls_ptr(unsafe { tky_wasmtime_cache_stats_cstr() })?;
         assert_eq!(stats["ok"], json!(true));
         assert!(stats["hits"].as_u64().unwrap_or(0) >= 1);
+        assert!(tky_wasmtime_cache_clear() >= 1);
+        let cold = parse_tls_ptr(unsafe {
+            tky_wasmtime_eval_check_plugin_cstr(path_c.as_ptr(), std::ptr::null(), 100_000)
+        })?;
+        assert_eq!(cold["ok"], true);
+        assert_eq!(cold["cache_hit"], false);
+        assert!(tky_wasmtime_cache_clear() >= 1);
 
         let core_wat = r#"(module (memory (export "memory") 1) (func (export "tky_main") (result i64) (i64.const 42)))"#;
         let core_path = temp_wasm_file("cabi_core", core_wat.as_bytes())?;
@@ -706,7 +731,6 @@ mod tests {
     #[test]
     fn core_runner_supports_phase3_host_builtins_and_readable_assert_fail()
     -> Result<(), BridgeError> {
-        let _ = tky_wasmtime_cache_clear();
         let wat = r#"
           (module
             (import "tky_host" "proc_set_exit_code" (func $set_exit (param i64)))
@@ -1054,7 +1078,6 @@ mod tests {
 
     #[test]
     fn core_runner_supports_sys_exit_cleanly_with_zero_leaks() -> Result<(), BridgeError> {
-        let _ = tky_wasmtime_cache_clear();
         let wat = r#"
           (module
             (import "tky_host" "sys_exit" (func $sys_exit (param i64) (result i32)))
