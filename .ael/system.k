@@ -626,6 +626,8 @@ impl.Bind(ref.component("tky_compiler_core")) {
     ]
     code = [
         impl.file("compiler/pkg/pkg.tky", "Module/package manifest parser and topological discovery"),
+        impl.file("compiler/diag/diag.tky", "Unified structured diagnostic data model and JSON codec"),
+        impl.file("compiler/diag/render.tky", "Rust/Elm-style snippet renderer and bounded Damerau-Levenshtein suggester"),
         impl.file("compiler/syntax/parser.tky", "Offside-rule parser"),
         impl.file("compiler/types/checker.tky", "Bidirectional Hindley-Milner and row-effect type checker"),
         impl.file("compiler/types/iface_codec.tky", "Per-package typed interface serializer and deserializer (.iface)"),
@@ -641,6 +643,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/cache/cache.tky", "Content-hashed incremental build cache and CacheOs/PureCacheOs"),
         impl.file("compiler/cache_native/cache_native.tky", "Native POSIX CacheOs layer (atomic rename, content digest, dir stats, prune)"),
         impl.file("compiler/check_lint/check_lint.tky", "Unified tky check lint pass"),
+        impl.file("compiler/check_lint/layer_lint.tky", "AST-based no-dynamic-layer-provide lint rule and reasoned suppression parser"),
         impl.file("compiler/fmt/fmt.tky", "Tsukuyomi formatter"),
         impl.file("compiler/ide/ide.tky", "Semantic IDE query engine"),
         impl.file("compiler/tkyi/tkyi.tky", "Package interface inspector (tky info)"),
@@ -665,6 +668,8 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("std/array/array_parallel_dispatch.fsl", "FSL 5 std/array data-parallel chunk dispatch and structured cancellation proof"),
         impl.file("std/schema/std_schema_nullability.fsl", "FSL 5 schema nullability proof"),
         impl.file("compiler/cache/cache_conformance_wbtest.tky", "Compiler cache, Perceus, and Wasm matrix conformance tests"),
+        impl.file("compiler/diag/diag_test.tky", "Unified diagnostic model, renderer, and edit-distance tests"),
+        impl.file("compiler/check_lint/check_lint_test.tky", "Unified tky check lint and no-dynamic-layer-provide tests"),
         impl.file("compiler/types/todo_wbtest.tky", "Polymorphic todo placeholder diagnostic and release-gate tests"),
         impl.file("compiler/types/comptime_depth_wbtest.tky", "Compile-time call depth guard whitebox tests"),
         impl.file("examples/advanced_demo/order_lifecycle.fsl", "Co-located FSL 5 OrderLifecycle spec auto-synced from .tky types via tky prove"),

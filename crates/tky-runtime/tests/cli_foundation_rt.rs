@@ -53,6 +53,7 @@ extern "C" {
     fn tky_sys_random_bytes(count: i64, out: *mut TkyOutcome) -> i32;
     fn tky_sys_umask() -> i64;
     fn tky_sys_uid() -> i64;
+    fn tky_sys_exit(code: i64) -> i32;
     fn tky_proc_set_exit_code(code: i64);
     fn tky_proc_get_exit_code() -> i32;
     fn tky_io_write_stdout_bytes(buf: TkyVal);
@@ -431,5 +432,16 @@ fn sys_csprng_posix_and_symlink_safe_remove_all_zero_leak() {
         tky_rt_release(prefix);
 
         assert_eq!(tky_live_allocations(), base);
+    }
+}
+
+#[test]
+fn sys_exit_sets_exit_code_and_returns_done_exit() {
+    let _guard = RT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        assert_eq!(tky_sys_exit(42), 3);
+        assert_eq!(tky_proc_get_exit_code(), 42);
+        assert_eq!(tky_sys_exit(0), 3);
+        assert_eq!(tky_proc_get_exit_code(), 0);
     }
 }

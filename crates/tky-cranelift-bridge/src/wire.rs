@@ -762,6 +762,7 @@ pub enum WireBuiltinOp {
     SysRandomBytes,
     SysUmask,
     SysUid,
+    SysExit,
     ProcRun,
     ProcCapture,
     ProcSetExitCode,

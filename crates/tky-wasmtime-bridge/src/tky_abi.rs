@@ -6,6 +6,7 @@ use crate::engine::BridgeError;
 pub const TKY_DONE_OK: i32 = 0;
 pub const TKY_DONE_ERR: i32 = 1;
 pub const TKY_DONE_CANCELLED: i32 = 2;
+pub const TKY_DONE_EXIT: i32 = 3;
 
 pub const TKY_TAG_UNIT: u32 = 0;
 pub const TKY_TAG_INT: u32 = 1;

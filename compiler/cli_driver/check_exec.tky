@@ -43,17 +43,6 @@ fn appendDiags ds i n out =
     let _ = @mutableArray.push out (@array.get ds i)
     appendDiags ds (i + 1) n out
 
-fn countWarnings : Array @check_lint.CheckDiag -> Int -> Int -> Int -> Int
-fn countWarnings ds i n acc =
-  if i >= n then acc
-  else
-    let d = @array.get ds i
-    let next =
-      match d.severity with
-        | @check_lint.DiagWarning -> acc + 1
-        | _ -> acc
-    countWarnings ds (i + 1) n next
-
 fn prepareAllPlugins : String -> Array @check_plugin.PluginDecl -> Int -> Int -> MutableArray @check_plugin.PreparedPlugin -> Result (Array @check_plugin.PreparedPlugin) String ! [IoError] with { Fs, Env, Clock }
 fn prepareAllPlugins workspaceRoot decls i n out =
   if i >= n then Ok (@mutableArray.toArray out)
@@ -159,12 +148,69 @@ fn checkFilesLoop files i n preps cOpts doFix allDiags fixedCount =
         let _ = appendDiags finalDiags 0 (@array.len finalDiags) allDiags
         checkFilesLoop files (i + 1) n preps cOpts doFix allDiags nextFixed
 
-fn diagsToJsonArray : Array @check_lint.CheckDiag -> Int -> Int -> MutableArray @json.Json -> @json.Json
-fn diagsToJsonArray ds i n out =
-  if i >= n then @json.JArr (@mutableArray.toList out)
+fn convertCheckDiagsToUnified : Array @check_lint.CheckDiag -> Int -> Int -> MutableArray @diag.Diagnostic -> Unit
+fn convertCheckDiagsToUnified ds i n out =
+  if i >= n then ()
   else
-    let _ = @mutableArray.push out (@check_lint.diagToJson (@array.get ds i))
-    diagsToJsonArray ds (i + 1) n out
+    let _ = @mutableArray.push out (@check_lint.checkDiagToDiagnostic (@array.get ds i))
+    convertCheckDiagsToUnified ds (i + 1) n out
+
+fn appendDiagList : List @diag.Diagnostic -> Int -> Int -> MutableArray @diag.Diagnostic -> Unit
+fn appendDiagList ds i n out =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@list.get ds i)
+    appendDiagList ds (i + 1) n out
+
+fn copySourcesMap : MutableMap String String -> MutableMap String String -> Unit
+fn copySourcesMap src dst =
+  let ks = @mutableMap.keys src
+  copySourcesKeys src ks 0 (@list.len ks) dst
+
+fn copySourcesKeys : MutableMap String String -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn copySourcesKeys src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = @mutableMap.set dst k (@mutableMap.getOr src k "")
+    copySourcesKeys src ks (i + 1) n dst
+
+fn loadSourcesForFiles : Array (String, Array (String, String)) -> Int -> Int -> MutableMap String String -> Unit ! [IoError] with { Fs }
+fn loadSourcesForFiles files i n out =
+  if i >= n then ()
+  else
+    let (file, _) = @array.get files i
+    let _ =
+      if not (@mutableMap.has out file) && @fs.exists file then
+        @mutableMap.set out file (@fs.readFile file)
+      else ()
+    loadSourcesForFiles files (i + 1) n out
+
+fn emitCheckResult : GlobalOpts -> String -> List @diag.Diagnostic -> MutableMap String String -> Int -> Unit ! [IoError] with { Io }
+fn emitCheckResult g dir rawDiags sources fixedCount =
+  let sorted = @diag.sortDiagnostics rawDiags
+  let hasErrs = @diag.hasErrorDiagnostics sorted
+  let warnCount = @diag.countWarningDiagnostics sorted
+  let failed = hasErrs || (g.denyWarn && warnCount > 0)
+  let _ =
+    if g.outputJson then
+      @io.println (@json.stringify (@json.JObj [
+        ("ok", @json.JBool (not failed)),
+        ("fixed", @json.JInt fixedCount),
+        ("warnings", @json.JInt warnCount),
+        ("diagnostics", @diag.diagnosticsToJson sorted)
+      ]))
+    else if @list.len sorted > 0 then
+      let rendered = @diag.renderDiagnostics sorted sources
+      let trimmed = if @str.endsWith rendered "\n" then @str.slice rendered 0 (@str.len rendered - 1) else rendered
+      let _ = @io.eprintln trimmed
+      if fixedCount > 0 then @io.println ("Fixed " ++ @int.toString fixedCount ++ " issue(s) in " ++ dir) else ()
+    else if not g.quiet then
+      @io.println ("OK: checked " ++ dir ++ (if fixedCount > 0 then " (fixed " ++ @int.toString fixedCount ++ ")" else ""))
+    else ()
+  if failed then
+    raise (IoError { message = "" })
+  else ()
 
 pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Clock, @wasm_runner.WasmRunner }
 pub fn execCheck g cOpts =
@@ -177,79 +223,71 @@ pub fn execCheck g cOpts =
     raise (IoError { message = @list.get linkErrs 0 })
   else
     let tFe0 = @clock.nowMs ()
-    let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+    let feRes = @typ.checkWorkspaceWithDiagnostics graph @typ.ModeNormal
     let tFe1 = @clock.nowMs ()
-    let (mirProg, _) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMain
-    let tMir1 = @clock.nowMs ()
-    let _ =
-      if cOpts.timings then
-        let total = tMir1 - t0
-        @io.eprintln (@cache.formatBuildTimingsHuman (@cache.BuildTimings {
-          discoverCacheMs = tDisc1 - t0,
-          frontendMs = tFe1 - tFe0,
-          mirOptMs = tMir1 - tFe1,
-          codegenEmitMs = 0,
-          wasmOptMs = 0,
-          linkMs = 0,
-          totalMs = total,
-          packagesTotal = @list.len graph.packages,
-          packagesCached = 0,
-          packagesCompiled = @list.len graph.packages
-        }))
-      else ()
-    let _ =
-      if isWasmCompileTarget cOpts.target then
-        let _ = rejectForeignForWasm mirProg cOpts.target
-        let _ = rejectGoForeignForWasm checked mirProg cOpts.target
-        if cOpts.target == "wasm-core" then
-          let allowAsync =
-            match cOpts.asyncify with
-              | Some b -> b
-              | None -> false
-          let guardRep = @wasm_cm.checkMirProgramForWasmCore mirProg allowAsync
-          if not guardRep.ok then
-            raise (IoError { message = @wasm_cm.formatSyncGuardReport guardRep })
-          else ()
-        else ()
-      else ()
-    let modPath = dir ++ "/tky.mod"
-    let pluginDecls =
-      if cOpts.noPlugins || not (@fs.exists modPath) then @array.empty ()
-      else @check_plugin.parseCheckPluginsWithBase dir (@fs.readFile modPath)
-    let preps =
-      match prepareAllPlugins dir pluginDecls 0 (@array.len pluginDecls) (@mutableArray.new ()) with
-        | Ok ps -> ps
-        | Err msg -> raise (IoError { message = "check plugin prepare failed: " ++ msg })
+    let allSources = @mutableMap.new ()
+    let _ = copySourcesMap feRes.sources allSources
+    let unifiedVec = @mutableArray.new ()
+    let _ = appendDiagList feRes.diags 0 (@list.len feRes.diags) unifiedVec
     let srcVec = @mutableArray.new ()
     let _ = collectNonStdSources graph.packages 0 (@list.len graph.packages) srcVec
     let files = @mutableArray.toArray srcVec
-    let doFix = cOpts.fix && not g.dryRun
-    let pkgDiags = @mutableArray.new ()
-    let _ = if not cOpts.noLint then checkPkgUnusedImportsLoop graph.packages 0 (@list.len graph.packages) pkgDiags else ()
-    match checkFilesLoop files 0 (@array.len files) preps cOpts doFix pkgDiags 0 with
-      | Err msg -> raise (IoError { message = msg })
-      | Ok pair ->
-        let (diags, fixedCount) = pair
-        let hasErrs = @check_lint.hasErrorDiags diags
-        let warnCount = countWarnings diags 0 (@array.len diags) 0
-        let failed = hasErrs || (g.denyWarn && warnCount > 0)
-        let _ =
-          if g.outputJson then
-            @io.println (@json.stringify (@json.JObj [
-              ("ok", @json.JBool (not failed)),
-              ("fixed", @json.JInt fixedCount),
-              ("warnings", @json.JInt warnCount),
-              ("diagnostics", diagsToJsonArray diags 0 (@array.len diags) (@mutableArray.new ()))
-            ]))
-          else if @array.len diags > 0 then
-            let _ = @io.eprintln (@check_lint.formatCheckReport diags)
-            if fixedCount > 0 then @io.println ("Fixed " ++ @int.toString fixedCount ++ " issue(s) in " ++ dir) else ()
-          else if not g.quiet then
-            @io.println ("OK: checked " ++ dir ++ (if fixedCount > 0 then " (fixed " ++ @int.toString fixedCount ++ ")" else ""))
-          else ()
-        if failed then
-          raise (IoError { message = "check failed with " ++ @int.toString (@array.len diags) ++ " diagnostic(s)" })
+    let _ = loadSourcesForFiles files 0 (@array.len files) allSources
+    if @diag.hasErrorDiagnostics feRes.diags then
+      emitCheckResult g dir (@mutableArray.toList unifiedVec) allSources 0
+    else
+      let checked = feRes.inc.ws
+      let (mirProg, _) = @mir.lowerWorkspaceWithModeAndMeta checked @mir.ModeMain
+      let tMir1 = @clock.nowMs ()
+      let _ =
+        if cOpts.timings then
+          let total = tMir1 - t0
+          @io.eprintln (@cache.formatBuildTimingsHuman (@cache.BuildTimings {
+            discoverCacheMs = tDisc1 - t0,
+            frontendMs = tFe1 - tFe0,
+            mirOptMs = tMir1 - tFe1,
+            codegenEmitMs = 0,
+            wasmOptMs = 0,
+            linkMs = 0,
+            totalMs = total,
+            packagesTotal = @list.len graph.packages,
+            packagesCached = 0,
+            packagesCompiled = @list.len graph.packages
+          }))
         else ()
+      let _ =
+        if isWasmCompileTarget cOpts.target then
+          let _ = rejectForeignForWasm mirProg cOpts.target
+          let _ = rejectGoForeignForWasm checked mirProg cOpts.target
+          if cOpts.target == "wasm-core" then
+            let allowAsync =
+              match cOpts.asyncify with
+                | Some b -> b
+                | None -> false
+            let guardRep = @wasm_cm.checkMirProgramForWasmCore mirProg allowAsync
+            if not guardRep.ok then
+              raise (IoError { message = @wasm_cm.formatSyncGuardReport guardRep })
+            else ()
+          else ()
+        else ()
+      let modPath = dir ++ "/tky.mod"
+      let pluginDecls =
+        if cOpts.noPlugins || not (@fs.exists modPath) then @array.empty ()
+        else @check_plugin.parseCheckPluginsWithBase dir (@fs.readFile modPath)
+      let preps =
+        match prepareAllPlugins dir pluginDecls 0 (@array.len pluginDecls) (@mutableArray.new ()) with
+          | Ok ps -> ps
+          | Err msg -> raise (IoError { message = "check plugin prepare failed: " ++ msg })
+      let doFix = cOpts.fix && not g.dryRun
+      let pkgDiags = @mutableArray.new ()
+      let _ = if not cOpts.noLint then checkPkgUnusedImportsLoop graph.packages 0 (@list.len graph.packages) pkgDiags else ()
+      match checkFilesLoop files 0 (@array.len files) preps cOpts doFix pkgDiags 0 with
+        | Err msg -> raise (IoError { message = msg })
+        | Ok pair ->
+          let (diags, fixedCount) = pair
+          let _ = loadSourcesForFiles files 0 (@array.len files) allSources
+          let _ = convertCheckDiagsToUnified diags 0 (@array.len diags) unifiedVec
+          emitCheckResult g dir (@mutableArray.toList unifiedVec) allSources fixedCount
 
 -- ---- Format Subcommand ----
 

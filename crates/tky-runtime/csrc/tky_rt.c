@@ -1330,6 +1330,11 @@ int64_t tky_sys_uid(void) {
     return (int64_t)getuid();
 }
 
+TkyStatus tky_sys_exit(int64_t code) {
+    tky_proc_set_exit_code(code);
+    return TKY_DONE_EXIT;
+}
+
 TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
     const char* prog_s = tky_str_cstr(prog);
     int64_t argc_extra = tky_list_len(args_list);
@@ -3966,7 +3971,7 @@ int tky_runtime_run(TkyMainFn entry) {
     }
     pthread_join(timer_tid, NULL);
 
-    bool main_ok = (main_fiber->status == TKY_DONE_OK);
+    bool main_ok = (main_fiber->status == TKY_DONE_OK || main_fiber->status == TKY_DONE_EXIT);
     atomic_store_explicit(&g_tky_main_ok, main_ok, memory_order_relaxed);
     int exit_code = main_ok ? tky_proc_get_exit_code() : 1;
     tky_release(main_fiber->outcome.value);
@@ -5944,6 +5949,10 @@ int64_t tky_cl_sys_umask(void) {
 
 int64_t tky_cl_sys_uid(void) {
     return tky_sys_uid();
+}
+
+int32_t tky_cl_sys_exit(int64_t code) {
+    return (int32_t)tky_sys_exit(code);
 }
 
 int64_t tky_cl_cow_reuses(void) {

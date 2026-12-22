@@ -1051,4 +1051,39 @@ mod tests {
         assert_eq!(live, 0);
         Ok(())
     }
+
+    #[test]
+    fn core_runner_supports_sys_exit_cleanly_with_zero_leaks() -> Result<(), BridgeError> {
+        let _ = tky_wasmtime_cache_clear();
+        let wat = r#"
+          (module
+            (import "tky_host" "sys_exit" (func $sys_exit (param i64) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "tky_live_allocations") (result i64) (i64.const 0))
+            (func (export "tky_wasm_fiber_ctx_new") (result i32) (i32.const 64))
+            (func (export "tky_wasm_fiber_ctx_free") (param i32))
+            (func (export "tky_wasm_env_new") (result i32) (i32.const 128))
+            (func (export "tky_wasm_env_free") (param i32))
+            (func (export "tky_wasm_alloc_raw") (param i32 i32) (result i32) (i32.const 256))
+            (func (export "tky_wasm_free_raw") (param i32))
+            (func (export "tky_wasm_release") (param i32 i64))
+            (func (export "tky_entry_main") (param i32 i32 i32) (result i32)
+              (call $sys_exit (i64.const 42)))
+          )
+        "#;
+        let path = temp_wasm_file("sys_exit", wat.as_bytes())?;
+        let resp = run_core_module(
+            path.to_str().unwrap_or(""),
+            "tky_entry_main",
+            Vec::new(),
+            10_000,
+            true,
+        )?;
+        assert!(resp.ok);
+        assert_eq!(resp.exit_code, 42);
+        assert_eq!(resp.live_allocations, 0);
+        assert_eq!(resp.stderr, "");
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
 }

@@ -12,8 +12,8 @@ use crate::engine::{
     BridgeError, DEFAULT_CORE_FUEL_LIMIT, DEFAULT_FUEL_YIELD_INTERVAL, build_tokio_runtime,
 };
 use crate::tky_abi::{
-    TKY_DONE_CANCELLED, TKY_DONE_ERR, TKY_DONE_OK, TKY_OBJ_LIST, TKY_OBJ_STRING, TKY_OBJ_TUPLE,
-    TKY_TAG_BOOL, TKY_TAG_INT, TKY_TAG_OBJ, TKY_TAG_UNIT, TkyExports, TkyVal,
+    TKY_DONE_CANCELLED, TKY_DONE_ERR, TKY_DONE_EXIT, TKY_DONE_OK, TKY_OBJ_LIST, TKY_OBJ_STRING,
+    TKY_OBJ_TUPLE, TKY_TAG_BOOL, TKY_TAG_INT, TKY_TAG_OBJ, TKY_TAG_UNIT, TkyExports, TkyVal,
     alloc_wasm_mut_buf_bytes, alloc_wasm_str_bytes, decode_str_list, decode_val_to_json,
     encode_i64_array, encode_str_array, encode_str_list, is_ctx_cancelled, live_allocations_async,
     make_io_error, make_timeout_error, read_i32_le, read_mutable_buffer_bytes, read_str_obj,
@@ -1793,6 +1793,17 @@ fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bri
         .map_err(|e| BridgeError::compile_error(e.to_string()))?;
 
     linker
+        .func_wrap(
+            "tky_host",
+            "sys_exit",
+            |mut caller: Caller<'_, CoreHostState>, code: i64| -> i32 {
+                caller.data_mut().exit_code = code as i32;
+                TKY_DONE_EXIT
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
         .func_wrap_async(
             "tky_host",
             "env_get_or",
@@ -2520,7 +2531,7 @@ pub async fn run_core_module_async_with_memory_limit(
             BridgeError::runtime_trap(format!("entry `{entry_name}` trapped: {e:#}"))
         })?;
         let (_, json_val) = decoded?;
-        let final_exit = if status == TKY_DONE_OK {
+        let final_exit = if status == TKY_DONE_OK || status == TKY_DONE_EXIT {
             store.data().exit_code
         } else {
             status

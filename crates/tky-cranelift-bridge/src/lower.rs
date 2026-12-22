@@ -3356,6 +3356,13 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let n = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, n);
             }
+            BuiltinOp::SysExit => {
+                let code = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_sys_exit", &[types::I64], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[code]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_unit_status(st);
+            }
             BuiltinOp::ProcSetExitCode => {
                 let code = self.load_i64(args[0]);
                 let fref = self.get_extern_fref("tky_cl_proc_set_exit_code", &[types::I64], None);

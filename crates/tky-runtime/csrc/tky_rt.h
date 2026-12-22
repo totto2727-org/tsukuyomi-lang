@@ -18,7 +18,8 @@ extern "C" {
 typedef enum {
     TKY_DONE_OK = 0,
     TKY_DONE_ERR = 1,
-    TKY_DONE_CANCELLED = 2
+    TKY_DONE_CANCELLED = 2,
+    TKY_DONE_EXIT = 3
 } TkyStatus;
 
 typedef enum {
@@ -507,6 +508,7 @@ TkyVal tky_env_entries(void);
 TkyStatus tky_sys_random_bytes(int64_t count, TkyOutcome* out);
 int64_t tky_sys_umask(void);
 int64_t tky_sys_uid(void);
+TkyStatus tky_sys_exit(int64_t code);
 TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out);
 TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out);
 void tky_proc_set_exit_code(int64_t code);
@@ -1048,6 +1050,7 @@ void tky_cl_env_entries(TkyVal* dst);
 TkyStatus tky_cl_sys_random_bytes(int64_t count, TkyOutcome* out);
 int64_t tky_cl_sys_umask(void);
 int64_t tky_cl_sys_uid(void);
+int32_t tky_cl_sys_exit(int64_t code);
 int64_t tky_cl_cow_reuses(void);
 void tky_cl_array_empty(TkyVal* dst);
 void tky_cl_array_from_list(TkyVal* dst, const TkyVal* list);
