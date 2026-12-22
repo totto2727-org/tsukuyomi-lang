@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn tky_rt_retain(v: TkyVal) -> TkyVal;
     fn tky_slab_len(slab: TkyVal) -> i64;
     fn tky_slab_get(slab: TkyVal, index: i64) -> i64;
+    fn tky_slab_get_or(slab: TkyVal, index: i64, fallback: i64) -> i64;
     fn tky_ptr_is_aligned(ptr: *const c_void, align: usize) -> bool;
     fn tky_ranges_overlap(
         ptr_a: *const c_void,
@@ -234,7 +235,7 @@ fn slab_copies_input_and_survives_until_last_release() {
         let before = tky_live_allocations();
         let empty = tky_slab_from_i64_slice(std::ptr::null(), 0);
         assert_eq!(tky_slab_len(empty), 0);
-        assert_eq!(tky_slab_get(empty, 0), 0);
+        assert_eq!(tky_slab_get_or(empty, 0, 42), 42);
         tky_rt_release(empty);
 
         let mut data = [i64::MIN, i64::MAX];
@@ -245,10 +246,10 @@ fn slab_copies_input_and_survives_until_last_release() {
         assert_eq!(tky_live_allocations(), before + 1);
         assert!(tky_slab_is_aligned64(alias));
         assert_eq!(tky_slab_len(alias), 2);
-        assert_eq!(tky_slab_get(alias, -1), 0);
+        assert_eq!(tky_slab_get_or(alias, -1, 42), 42);
         assert_eq!(tky_slab_get(alias, 0), i64::MIN);
         assert_eq!(tky_slab_get(alias, 1), i64::MAX);
-        assert_eq!(tky_slab_get(alias, 2), 0);
+        assert_eq!(tky_slab_get_or(alias, 2, 42), 42);
         tky_rt_release(alias);
         assert_eq!(tky_live_allocations(), before);
     }
