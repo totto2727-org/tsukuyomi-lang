@@ -213,6 +213,19 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
 
+    fn test_tool(env_var: &str, preferred: &str, fallback: &str) -> String {
+        if let Ok(v) = std::env::var(env_var) {
+            if !v.trim().is_empty() {
+                return v;
+            }
+        }
+        if Path::new(preferred).exists() {
+            preferred.to_string()
+        } else {
+            fallback.to_string()
+        }
+    }
+
     fn build_runtime_staticlib(tmp_dir: &Path) -> PathBuf {
         let csrc_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -224,7 +237,7 @@ mod tests {
         let ctx_o = tmp_dir.join("tky_ctx_switch.o");
         let rt_a = tmp_dir.join("libtky_rt.a");
 
-        let cc = Command::new("/usr/bin/clang")
+        let cc = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .args([
                 "-std=c11",
                 "-O2",
@@ -247,7 +260,7 @@ mod tests {
             String::from_utf8_lossy(&cc.stderr)
         );
 
-        let asm = Command::new("/usr/bin/clang")
+        let asm = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .args(["-c"])
             .arg(&ctx_s)
             .arg("-o")
@@ -260,7 +273,7 @@ mod tests {
             String::from_utf8_lossy(&asm.stderr)
         );
 
-        let ar = Command::new("/usr/bin/ar")
+        let ar = Command::new(test_tool("AR", "/usr/bin/ar", "ar"))
             .args(["rcs"])
             .arg(&rt_a)
             .arg(&rt_o)
@@ -326,7 +339,7 @@ mod tests {
         assert!(err_msg.is_empty(), "expected empty error, got: {}", err_msg);
         assert!(obj_path.is_file(), "object file must exist");
 
-        let link = Command::new("/usr/bin/clang")
+        let link = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .arg(&obj_path)
             .arg(&rt_a)
             .arg("-lpthread")
@@ -985,7 +998,7 @@ mod tests {
             );
         }
 
-        let link = Command::new("/usr/bin/clang")
+        let link = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .arg(&obj_path)
             .arg(&rt_a)
             .arg("-lpthread")
@@ -1086,7 +1099,7 @@ mod tests {
 
         let program: MirWireProgram = serde_json::from_str(mir_json).expect("parse json");
         emit_object_for_triple(&program, &Triple::host(), &obj_path).expect("emit fast obj");
-        let link = Command::new("/usr/bin/clang")
+        let link = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .arg(&obj_path)
             .arg(&rt_a)
             .arg("-lpthread")
@@ -1219,7 +1232,7 @@ mod tests {
         emit_object_from_json_with_isa(&isa, &triple, json_a, &obj_a).expect("emit pkg_a.o");
         emit_object_from_json_with_isa(&isa, &triple, json_b, &obj_b).expect("emit pkg_b.o");
 
-        let link = Command::new("/usr/bin/clang")
+        let link = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .arg(&obj_a)
             .arg(&obj_b)
             .arg(&rt_a)
@@ -1416,7 +1429,7 @@ mod tests {
             .expect("utf8 err");
         assert!(err_msg.is_empty(), "expected empty error, got: {}", err_msg);
 
-        let link = Command::new("/usr/bin/clang")
+        let link = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
             .arg(&obj_path)
             .arg(&rt_a)
             .arg("-lpthread")

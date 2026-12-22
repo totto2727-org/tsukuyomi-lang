@@ -40,8 +40,10 @@ pub(all) record AwkState {
   recStrBox : MutableArray String,
   fieldsValid : Ref,
   fieldsLazy : Ref,
-  fieldRanges : MutableArray @bytes.ByteRange,
-  fieldCached : MutableArray Bool,
+  fieldStarts : MutableArray Int,
+  fieldEnds : MutableArray Int,
+  fieldGen : Ref,
+  fieldCacheGen : MutableArray Int,
   fields : MutableArray AwkVal,
   nfRef : Ref,
   nrRef : Ref,
@@ -49,6 +51,7 @@ pub(all) record AwkState {
   rstartRef : Ref,
   rlengthRef : Ref,
   fsBox : MutableArray String,
+  fsByte : Ref,
   ofsBox : MutableArray String,
   orsBox : MutableArray String,
   rsBox : MutableArray String,
@@ -118,8 +121,10 @@ pub fn newAwkState prog stdoutBuf liveFlush =
     recStrBox = recStrBox,
     fieldsValid = @ref.new 1,
     fieldsLazy = @ref.new 0,
-    fieldRanges = @mutableArray.new (),
-    fieldCached = @mutableArray.new (),
+    fieldStarts = @mutableArray.new (),
+    fieldEnds = @mutableArray.new (),
+    fieldGen = @ref.new 1,
+    fieldCacheGen = @mutableArray.new (),
     fields = @mutableArray.new (),
     nfRef = @ref.new 0,
     nrRef = @ref.new 0,
@@ -127,6 +132,7 @@ pub fn newAwkState prog stdoutBuf liveFlush =
     rstartRef = @ref.new 0,
     rlengthRef = @ref.new (-1),
     fsBox = fsBox,
+    fsByte = @ref.new (-1),
     ofsBox = ofsBox,
     orsBox = orsBox,
     rsBox = rsBox,
@@ -280,15 +286,77 @@ fn isPureOrUninit v =
     | VUninit -> true
     | _ -> valIsNumeric v
 
+fn fsByteFromStr : String -> Int
+fn fsByteFromStr fs =
+  let n = @str.len fs
+  if n == 1 then
+    let b = @str.byteAt fs 0
+    if b == 32 then -1 else b
+  else -2
+
+fn valToIntTrunc : AwkVal -> Int
+fn valToIntTrunc v =
+  match v with
+    | VUninit -> 0
+    | VInt n -> n
+    | VIntStr _ n -> n
+    | VBufInt _ _ _ n -> n
+    | _ -> @binary.f64ToIntTrunc (valToF64 v)
+
+fn evalExprToInt : AwkState -> @ast.AwkExpr -> Int with { Io, @fs_walk.FsMetadata }
+fn evalExprToInt st expr =
+  match expr with
+    | @ast.ENum isInt iv fb ->
+      if isInt then iv else @binary.f64ToIntTrunc fb
+    | _ -> valToIntTrunc (evalExpr st expr)
+
+fn cmpIntVals : Int -> Int -> Int
+fn cmpIntVals x y =
+  if x < y then -1 else if x > y then 1 else 0
+
 fn cmpAwkVals : AwkState -> AwkVal -> AwkVal -> Int
 fn cmpAwkVals st a b =
   let aPure = isPureOrUninit a
   let bPure = isPureOrUninit b
   let bothNumeric = aPure && bPure && (not (isRawStr a)) && (not (isRawStr b))
   if bothNumeric then
-    match (valIsExactInt a, valIsExactInt b) with
-      | (@option.Some x, @option.Some y) ->
-        if x < y then -1 else if x > y then 1 else 0
+    match a with
+      | VUninit ->
+        match b with
+          | VUninit -> 0
+          | VInt y -> cmpIntVals 0 y
+          | VIntStr _ y -> cmpIntVals 0 y
+          | VBufInt _ _ _ y -> cmpIntVals 0 y
+          | _ ->
+            let c = @simd.f64Cmp 0 (valToF64 b)
+            if c == -2 then 0 else c
+      | VInt x ->
+        match b with
+          | VUninit -> cmpIntVals x 0
+          | VInt y -> cmpIntVals x y
+          | VIntStr _ y -> cmpIntVals x y
+          | VBufInt _ _ _ y -> cmpIntVals x y
+          | _ ->
+            let c = @simd.f64Cmp (@simd.f64FromInt x) (valToF64 b)
+            if c == -2 then 0 else c
+      | VIntStr _ x ->
+        match b with
+          | VUninit -> cmpIntVals x 0
+          | VInt y -> cmpIntVals x y
+          | VIntStr _ y -> cmpIntVals x y
+          | VBufInt _ _ _ y -> cmpIntVals x y
+          | _ ->
+            let c = @simd.f64Cmp (@simd.f64FromInt x) (valToF64 b)
+            if c == -2 then 0 else c
+      | VBufInt _ _ _ x ->
+        match b with
+          | VUninit -> cmpIntVals x 0
+          | VInt y -> cmpIntVals x y
+          | VIntStr _ y -> cmpIntVals x y
+          | VBufInt _ _ _ y -> cmpIntVals x y
+          | _ ->
+            let c = @simd.f64Cmp (@simd.f64FromInt x) (valToF64 b)
+            if c == -2 then 0 else c
       | _ ->
         let c = @simd.f64Cmp (valToF64 a) (valToF64 b)
         if c == -2 then 0 else c
@@ -314,15 +382,6 @@ fn getRegex st pat =
 
 -- ---- Record & Lazy Zero-Copy Field Management ----
 
-fn setRecordFromBuf : AwkState -> MutableBuffer -> Int -> Int -> Unit
-fn setRecordFromBuf st buf s e =
-  let _ = @mutableArray.set st.recBuf 0 buf
-  let _ = @ref.set st.recStart s
-  let _ = @ref.set st.recEnd e
-  let _ = @ref.set st.recFromBuf 1
-  let _ = @ref.set st.fieldsLazy 0
-  @ref.set st.fieldsValid 0
-
 fn setRecordFromStr : AwkState -> String -> Unit
 fn setRecordFromStr st s =
   let _ = @mutableArray.set st.recStrBox 0 s
@@ -343,13 +402,22 @@ fn getRecordStr st =
   else
     @mutableArray.get st.recStrBox 0
 
-fn initLazyFieldSlots : Int -> MutableArray AwkVal -> MutableArray Bool -> Unit
-fn initLazyFieldSlots count fields cached =
-  if count <= 0 then ()
+fn ensureFieldSlotsCap : Int -> MutableArray AwkVal -> MutableArray Int -> Unit
+fn ensureFieldSlotsCap nf fields cacheGen =
+  if @mutableArray.len fields >= nf && @mutableArray.len cacheGen >= nf then ()
   else
-    let _ = @mutableArray.push fields VUninit
-    let _ = @mutableArray.push cached false
-    initLazyFieldSlots (count - 1) fields cached
+    let _ = if @mutableArray.len fields < nf then @mutableArray.push fields VUninit else ()
+    let _ = if @mutableArray.len cacheGen < nf then @mutableArray.push cacheGen 0 else ()
+    ensureFieldSlotsCap nf fields cacheGen
+
+fn storeFieldRange : MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Unit
+fn storeFieldRange starts ends idx s e =
+  if idx < @mutableArray.len starts then
+    let _ = @mutableArray.set starts idx s
+    @mutableArray.set ends idx e
+  else
+    let _ = @mutableArray.push starts s
+    @mutableArray.push ends e
 
 fn isWsFieldByte : Int -> Bool
 fn isWsFieldByte b =
@@ -369,23 +437,24 @@ fn scanNonWsRecBuf buf i endPos =
   else
     i
 
-fn scanWsRangesInto : MutableBuffer -> Int -> Int -> MutableArray @bytes.ByteRange -> Unit
-fn scanWsRangesInto buf i endPos out =
+fn scanWsRangesInto : MutableBuffer -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Int
+fn scanWsRangesInto buf i endPos starts ends nf =
   let s0 = skipWsRecBuf buf i endPos
-  if s0 >= endPos then ()
+  if s0 >= endPos then nf
   else
     let e0 = scanNonWsRecBuf buf s0 endPos
-    let _ = @mutableArray.push out (@bytes.ByteRange { start = s0, end = e0 })
-    scanWsRangesInto buf e0 endPos out
+    let _ = storeFieldRange starts ends nf s0 e0
+    scanWsRangesInto buf e0 endPos starts ends (nf + 1)
 
-fn scanDelimRangesInto : MutableBuffer -> Int -> Int -> Int -> MutableArray @bytes.ByteRange -> Unit
-fn scanDelimRangesInto buf i endPos delim out =
+fn scanDelimRangesInto : MutableBuffer -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Int
+fn scanDelimRangesInto buf i endPos delim starts ends nf =
   let hit = @mutableBuffer.indexOfByte buf delim i
   if hit < 0 || hit >= endPos then
-    @mutableArray.push out (@bytes.ByteRange { start = i, end = endPos })
+    let _ = storeFieldRange starts ends nf i endPos
+    nf + 1
   else
-    let _ = @mutableArray.push out (@bytes.ByteRange { start = i, end = hit })
-    scanDelimRangesInto buf (hit + 1) endPos delim out
+    let _ = storeFieldRange starts ends nf i hit
+    scanDelimRangesInto buf (hit + 1) endPos delim starts ends (nf + 1)
 
 fn pushStrArrAsFields : Array String -> Int -> Int -> MutableArray AwkVal -> Unit
 fn pushStrArrAsFields parts i n out =
@@ -434,30 +503,31 @@ fn ensureFields : AwkState -> Unit
 fn ensureFields st =
   if @ref.get st.fieldsValid == 1 then ()
   else
-    let fs = @mutableArray.get st.fsBox 0
+    let fsB = @ref.get st.fsByte
     let _ =
-      if @ref.get st.recFromBuf == 1 && (fs == " " || @str.len fs == 1) then
+      if @ref.get st.recFromBuf == 1 && fsB >= -1 then
         let buf = @mutableArray.get st.recBuf 0
         let s = @ref.get st.recStart
         let e = @ref.get st.recEnd
-        let _ = @mutableArray.clear st.fieldRanges
-        let _ = @mutableArray.clear st.fieldCached
-        let _ = @mutableArray.clear st.fields
-        let _ =
+        let nf =
           if s < e then
-            if fs == " " then
-              scanWsRangesInto buf s e st.fieldRanges
+            if fsB == -1 then
+              scanWsRangesInto buf s e st.fieldStarts st.fieldEnds 0
             else
-              scanDelimRangesInto buf s e (@str.byteAt fs 0) st.fieldRanges
-          else ()
-        let nf = @mutableArray.len st.fieldRanges
-        let _ = initLazyFieldSlots nf st.fields st.fieldCached
+              scanDelimRangesInto buf s e fsB st.fieldStarts st.fieldEnds 0
+          else 0
+        let gen = @ref.get st.fieldGen + 1
+        let _ = @ref.set st.fieldGen gen
+        let _ = ensureFieldSlotsCap nf st.fields st.fieldCacheGen
         let _ = @ref.set st.nfRef nf
         @ref.set st.fieldsLazy 1
       else
+        let fs = @mutableArray.get st.fsBox 0
         let line = getRecordStr st
         let _ = splitIntoFields st line fs st.fields
-        let _ = @ref.set st.nfRef (@mutableArray.len st.fields)
+        let nf = @mutableArray.len st.fields
+        let _ = ensureFieldSlotsCap nf st.fields st.fieldCacheGen
+        let _ = @ref.set st.nfRef nf
         @ref.set st.fieldsLazy 0
     @ref.set st.fieldsValid 1
 
@@ -471,18 +541,20 @@ fn getField st idx =
     let _ = ensureFields st
     if idx <= @ref.get st.nfRef then
       let fIdx = idx - 1
-      if @ref.get st.fieldsLazy == 1 && not (@mutableArray.get st.fieldCached fIdx) then
+      let curGen = @ref.get st.fieldGen
+      if @ref.get st.fieldsLazy == 1 && @mutableArray.get st.fieldCacheGen fIdx != curGen then
         let buf = @mutableArray.get st.recBuf 0
-        let rng = @mutableArray.get st.fieldRanges fIdx
-        let (isInt, isPure, iv, fb) = @num.awkParseNumRange buf rng.start rng.end
+        let rs = @mutableArray.get st.fieldStarts fIdx
+        let re = @mutableArray.get st.fieldEnds fIdx
+        let (isInt, isPure, iv, fb) = @num.awkParseNumRange buf rs re
         let v =
           if isPure then
-            if isInt then VBufInt buf rng.start rng.end iv
-            else VBufFloat buf rng.start rng.end fb
+            if isInt then VBufInt buf rs re iv
+            else VBufFloat buf rs re fb
           else
-            VBufStr buf rng.start rng.end
+            VBufStr buf rs re
         let _ = @mutableArray.set st.fields fIdx v
-        let _ = @mutableArray.set st.fieldCached fIdx true
+        let _ = @mutableArray.set st.fieldCacheGen fIdx curGen
         v
       else
         @mutableArray.get st.fields fIdx
@@ -494,18 +566,33 @@ fn materializeLazyFields st i n =
   if i >= n then ()
   else
     let _ =
-      if not (@mutableArray.get st.fieldCached i) then
+      if @mutableArray.get st.fieldCacheGen i != @ref.get st.fieldGen then
         let _ = getField st (i + 1)
         ()
       else ()
     materializeLazyFields st (i + 1) n
 
+fn copyMutAwkVals : MutableArray AwkVal -> Int -> Int -> MutableArray AwkVal -> Unit
+fn copyMutAwkVals src i n dst =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    copyMutAwkVals src (i + 1) n dst
+
 fn ensureEagerFields : AwkState -> Unit
 fn ensureEagerFields st =
   let _ = ensureFields st
-  if @ref.get st.fieldsLazy == 1 then
-    let _ = materializeLazyFields st 0 (@ref.get st.nfRef)
-    @ref.set st.fieldsLazy 0
+  let nf = @ref.get st.nfRef
+  let _ =
+    if @ref.get st.fieldsLazy == 1 then
+      let _ = materializeLazyFields st 0 nf
+      @ref.set st.fieldsLazy 0
+    else ()
+  if @mutableArray.len st.fields > nf then
+    let tmp = @mutableArray.withCapacity nf
+    let _ = copyMutAwkVals st.fields 0 nf tmp
+    let _ = @mutableArray.clear st.fields
+    copyMutAwkVals tmp 0 nf st.fields
   else ()
 
 fn rebuildRecordFromFields : AwkState -> Unit
@@ -577,13 +664,14 @@ fn topFrameOpt st =
 
 fn getVarLookupLocalOrGlobal : AwkState -> String -> AwkVal
 fn getVarLookupLocalOrGlobal st name =
-  match topFrameOpt st with
-    | @option.Some fr ->
-      if @mutableMap.has fr.locals name then
-        @mutableMap.getOr fr.locals name VUninit
-      else
-        @mutableMap.getOr st.globals name VUninit
-    | @option.None ->
+  let nf = @mutableArray.len st.frames
+  if nf == 0 then
+    @mutableMap.getOr st.globals name VUninit
+  else
+    let fr = @mutableArray.get st.frames (nf - 1)
+    if @mutableMap.has fr.locals name then
+      @mutableMap.getOr fr.locals name VUninit
+    else
       @mutableMap.getOr st.globals name VUninit
 
 fn getVar : AwkState -> String -> AwkVal
@@ -611,10 +699,13 @@ fn getVar st name =
 
 pub fn setGlobalVar : AwkState -> String -> AwkVal -> Unit
 pub fn setGlobalVar st name val =
-  if name == "NR" then @ref.set st.nrRef (@binary.f64ToIntTrunc (valToF64 val))
-  else if name == "FNR" then @ref.set st.fnrRef (@binary.f64ToIntTrunc (valToF64 val))
-  else if name == "NF" then setNF st (@binary.f64ToIntTrunc (valToF64 val))
-  else if name == "FS" then @mutableArray.set st.fsBox 0 (valToString st val false)
+  if name == "NR" then @ref.set st.nrRef (valToIntTrunc val)
+  else if name == "FNR" then @ref.set st.fnrRef (valToIntTrunc val)
+  else if name == "NF" then setNF st (valToIntTrunc val)
+  else if name == "FS" then
+    let fs = valToString st val false
+    let _ = @mutableArray.set st.fsBox 0 fs
+    @ref.set st.fsByte (fsByteFromStr fs)
   else if name == "OFS" then @mutableArray.set st.ofsBox 0 (valToString st val false)
   else if name == "ORS" then @mutableArray.set st.orsBox 0 (valToString st val false)
   else if name == "RS" then @mutableArray.set st.rsBox 0 (valToString st val false)
@@ -622,8 +713,8 @@ pub fn setGlobalVar st name val =
   else if name == "OFMT" then @mutableArray.set st.ofmtBox 0 (valToString st val false)
   else if name == "CONVFMT" then @mutableArray.set st.convfmtBox 0 (valToString st val false)
   else if name == "FILENAME" then @mutableArray.set st.filenameBox 0 (valToString st val false)
-  else if name == "RSTART" then @ref.set st.rstartRef (@binary.f64ToIntTrunc (valToF64 val))
-  else if name == "RLENGTH" then @ref.set st.rlengthRef (@binary.f64ToIntTrunc (valToF64 val))
+  else if name == "RSTART" then @ref.set st.rstartRef (valToIntTrunc val)
+  else if name == "RLENGTH" then @ref.set st.rlengthRef (valToIntTrunc val)
   else @mutableMap.set st.globals name val
 
 fn isBuiltinVarName : String -> Bool
@@ -642,30 +733,30 @@ fn setVar st name val =
   if isBuiltinVarName name then
     setGlobalVar st name val
   else
-    match topFrameOpt st with
-      | @option.Some fr ->
-        if @mutableMap.has fr.locals name then
-          @mutableMap.set fr.locals name val
-        else
-          @mutableMap.set st.globals name val
-      | @option.None ->
+    let nf = @mutableArray.len st.frames
+    if nf == 0 then
+      @mutableMap.set st.globals name val
+    else
+      let fr = @mutableArray.get st.frames (nf - 1)
+      if @mutableMap.has fr.locals name then
+        @mutableMap.set fr.locals name val
+      else
         @mutableMap.set st.globals name val
 
 fn resolveArray : AwkState -> String -> MutableMap String AwkVal
 fn resolveArray st name =
-  let eff =
-    match topFrameOpt st with
-      | @option.Some fr ->
-        if @mutableMap.has fr.localArrays name then
-          @mutableMap.getOr fr.localArrays name (@mutableMap.new ())
-        else if @mutableMap.has fr.arrayAliases name then
-          let target = @mutableMap.getOr fr.arrayAliases name name
-          getOrCreateGlobalArr st target
-        else
-          getOrCreateGlobalArr st name
-      | @option.None ->
-        getOrCreateGlobalArr st name
-  eff
+  let nf = @mutableArray.len st.frames
+  if nf == 0 then
+    getOrCreateGlobalArr st name
+  else
+    let fr = @mutableArray.get st.frames (nf - 1)
+    if @mutableMap.has fr.localArrays name then
+      @mutableMap.getOr fr.localArrays name (@mutableMap.new ())
+    else if @mutableMap.has fr.arrayAliases name then
+      let target = @mutableMap.getOr fr.arrayAliases name name
+      getOrCreateGlobalArr st target
+    else
+      getOrCreateGlobalArr st name
 
 fn getOrCreateGlobalArr : AwkState -> String -> MutableMap String AwkVal
 fn getOrCreateGlobalArr st name =
@@ -771,30 +862,188 @@ fn flushAppendFilesLoop st ks i n =
 
 -- ---- Arithmetic & Expression Evaluation ----
 
+fn addExactInt : Int -> Int -> AwkVal
+fn addExactInt x y =
+  let maxI = 9223372036854775807
+  let minI = (-9223372036854775807) - 1
+  if (y > 0 && x > maxI - y) || (y < 0 && x < minI - y) then
+    VFloat (@simd.f64Add (@simd.f64FromInt x) (@simd.f64FromInt y))
+  else
+    VInt (x + y)
+
+fn subExactInt : Int -> Int -> AwkVal
+fn subExactInt x y =
+  let maxI = 9223372036854775807
+  let minI = (-9223372036854775807) - 1
+  if (y < 0 && x > maxI + y) || (y > 0 && x < minI + y) then
+    VFloat (@simd.f64Sub (@simd.f64FromInt x) (@simd.f64FromInt y))
+  else
+    VInt (x - y)
+
+fn mulExactInt : Int -> Int -> AwkVal
+fn mulExactInt x y =
+  let lim = 3037000499
+  if x >= (0 - lim) && x <= lim && y >= (0 - lim) && y <= lim then
+    VInt (x * y)
+  else
+    match @std_num.i64MulSafe x y with
+      | @option.Some p -> VInt p
+      | @option.None -> VFloat (@simd.f64Mul (@simd.f64FromInt x) (@simd.f64FromInt y))
+
+fn modExactInt : Int -> Int -> AwkVal
+fn modExactInt x y =
+  if x == ((-9223372036854775807) - 1) && y == -1 then VInt 0
+  else VInt (x % y)
+
+fn evalBinAdd : AwkVal -> AwkVal -> AwkVal
+fn evalBinAdd l r =
+  match l with
+    | VUninit ->
+      match r with
+        | VUninit -> VInt 0
+        | VInt y -> VInt y
+        | VIntStr _ y -> VInt y
+        | VBufInt _ _ _ y -> VInt y
+        | _ -> VFloat (@simd.f64Add 0 (valToF64 r))
+    | VInt x ->
+      match r with
+        | VUninit -> VInt x
+        | VInt y -> addExactInt x y
+        | VIntStr _ y -> addExactInt x y
+        | VBufInt _ _ _ y -> addExactInt x y
+        | _ -> VFloat (@simd.f64Add (@simd.f64FromInt x) (valToF64 r))
+    | VIntStr _ x ->
+      match r with
+        | VUninit -> VInt x
+        | VInt y -> addExactInt x y
+        | VIntStr _ y -> addExactInt x y
+        | VBufInt _ _ _ y -> addExactInt x y
+        | _ -> VFloat (@simd.f64Add (@simd.f64FromInt x) (valToF64 r))
+    | VBufInt _ _ _ x ->
+      match r with
+        | VUninit -> VInt x
+        | VInt y -> addExactInt x y
+        | VIntStr _ y -> addExactInt x y
+        | VBufInt _ _ _ y -> addExactInt x y
+        | _ -> VFloat (@simd.f64Add (@simd.f64FromInt x) (valToF64 r))
+    | _ -> VFloat (@simd.f64Add (valToF64 l) (valToF64 r))
+
+fn evalBinSub : AwkVal -> AwkVal -> AwkVal
+fn evalBinSub l r =
+  match l with
+    | VUninit ->
+      match r with
+        | VUninit -> VInt 0
+        | VInt y -> subExactInt 0 y
+        | VIntStr _ y -> subExactInt 0 y
+        | VBufInt _ _ _ y -> subExactInt 0 y
+        | _ -> VFloat (@simd.f64Sub 0 (valToF64 r))
+    | VInt x ->
+      match r with
+        | VUninit -> VInt x
+        | VInt y -> subExactInt x y
+        | VIntStr _ y -> subExactInt x y
+        | VBufInt _ _ _ y -> subExactInt x y
+        | _ -> VFloat (@simd.f64Sub (@simd.f64FromInt x) (valToF64 r))
+    | VIntStr _ x ->
+      match r with
+        | VUninit -> VInt x
+        | VInt y -> subExactInt x y
+        | VIntStr _ y -> subExactInt x y
+        | VBufInt _ _ _ y -> subExactInt x y
+        | _ -> VFloat (@simd.f64Sub (@simd.f64FromInt x) (valToF64 r))
+    | VBufInt _ _ _ x ->
+      match r with
+        | VUninit -> VInt x
+        | VInt y -> subExactInt x y
+        | VIntStr _ y -> subExactInt x y
+        | VBufInt _ _ _ y -> subExactInt x y
+        | _ -> VFloat (@simd.f64Sub (@simd.f64FromInt x) (valToF64 r))
+    | _ -> VFloat (@simd.f64Sub (valToF64 l) (valToF64 r))
+
+fn evalBinMul : AwkVal -> AwkVal -> AwkVal
+fn evalBinMul l r =
+  match l with
+    | VUninit ->
+      match r with
+        | VUninit -> VInt 0
+        | VInt _ -> VInt 0
+        | VIntStr _ _ -> VInt 0
+        | VBufInt _ _ _ _ -> VInt 0
+        | _ -> VFloat (@simd.f64Mul 0 (valToF64 r))
+    | VInt x ->
+      match r with
+        | VUninit -> VInt 0
+        | VInt y -> mulExactInt x y
+        | VIntStr _ y -> mulExactInt x y
+        | VBufInt _ _ _ y -> mulExactInt x y
+        | _ -> VFloat (@simd.f64Mul (@simd.f64FromInt x) (valToF64 r))
+    | VIntStr _ x ->
+      match r with
+        | VUninit -> VInt 0
+        | VInt y -> mulExactInt x y
+        | VIntStr _ y -> mulExactInt x y
+        | VBufInt _ _ _ y -> mulExactInt x y
+        | _ -> VFloat (@simd.f64Mul (@simd.f64FromInt x) (valToF64 r))
+    | VBufInt _ _ _ x ->
+      match r with
+        | VUninit -> VInt 0
+        | VInt y -> mulExactInt x y
+        | VIntStr _ y -> mulExactInt x y
+        | VBufInt _ _ _ y -> mulExactInt x y
+        | _ -> VFloat (@simd.f64Mul (@simd.f64FromInt x) (valToF64 r))
+    | _ -> VFloat (@simd.f64Mul (valToF64 l) (valToF64 r))
+
+fn evalBinMod : AwkState -> AwkVal -> AwkVal -> AwkVal
+fn evalBinMod st l r =
+  match r with
+    | VInt y ->
+      if y == 0 then
+        let _ = @mutableArray.push st.errBox "modulo by zero"
+        VFloat (@binary.f64NaN ())
+      else
+        match l with
+          | VUninit -> VInt 0
+          | VInt x -> modExactInt x y
+          | VIntStr _ x -> modExactInt x y
+          | VBufInt _ _ _ x -> modExactInt x y
+          | _ -> VFloat (@num.awkFmod (valToF64 l) (@simd.f64FromInt y))
+    | VIntStr _ y ->
+      if y == 0 then
+        let _ = @mutableArray.push st.errBox "modulo by zero"
+        VFloat (@binary.f64NaN ())
+      else
+        match l with
+          | VUninit -> VInt 0
+          | VInt x -> modExactInt x y
+          | VIntStr _ x -> modExactInt x y
+          | VBufInt _ _ _ x -> modExactInt x y
+          | _ -> VFloat (@num.awkFmod (valToF64 l) (@simd.f64FromInt y))
+    | VBufInt _ _ _ y ->
+      if y == 0 then
+        let _ = @mutableArray.push st.errBox "modulo by zero"
+        VFloat (@binary.f64NaN ())
+      else
+        match l with
+          | VUninit -> VInt 0
+          | VInt x -> modExactInt x y
+          | VIntStr _ x -> modExactInt x y
+          | VBufInt _ _ _ x -> modExactInt x y
+          | _ -> VFloat (@num.awkFmod (valToF64 l) (@simd.f64FromInt y))
+    | _ ->
+      let fb = valToF64 r
+      if @simd.f64IsZero fb then
+        let _ = @mutableArray.push st.errBox "modulo by zero"
+        VFloat (@binary.f64NaN ())
+      else
+        VFloat (@num.awkFmod (valToF64 l) fb)
+
 fn evalBin : AwkState -> @ast.AwkBinOp -> AwkVal -> AwkVal -> AwkVal
 fn evalBin st op l r =
   match op with
-    | @ast.BinAdd ->
-      match (valIsExactInt l, valIsExactInt r) with
-        | (@option.Some x, @option.Some y) ->
-          match @std_num.i64AddSafe x y with
-            | @option.Some s -> VInt s
-            | @option.None -> VFloat (@simd.f64Add (@simd.f64FromInt x) (@simd.f64FromInt y))
-        | _ -> VFloat (@simd.f64Add (valToF64 l) (valToF64 r))
-    | @ast.BinSub ->
-      match (valIsExactInt l, valIsExactInt r) with
-        | (@option.Some x, @option.Some y) ->
-          match @std_num.i64SubSafe x y with
-            | @option.Some s -> VInt s
-            | @option.None -> VFloat (@simd.f64Sub (@simd.f64FromInt x) (@simd.f64FromInt y))
-        | _ -> VFloat (@simd.f64Sub (valToF64 l) (valToF64 r))
-    | @ast.BinMul ->
-      match (valIsExactInt l, valIsExactInt r) with
-        | (@option.Some x, @option.Some y) ->
-          match @std_num.i64MulSafe x y with
-            | @option.Some p -> VInt p
-            | @option.None -> VFloat (@simd.f64Mul (@simd.f64FromInt x) (@simd.f64FromInt y))
-        | _ -> VFloat (@simd.f64Mul (valToF64 l) (valToF64 r))
+    | @ast.BinAdd -> evalBinAdd l r
+    | @ast.BinSub -> evalBinSub l r
+    | @ast.BinMul -> evalBinMul l r
     | @ast.BinDiv ->
       let fb = valToF64 r
       if @simd.f64IsZero fb then
@@ -802,17 +1051,7 @@ fn evalBin st op l r =
         VFloat (@binary.f64NaN ())
       else
         VFloat (@simd.f64Div (valToF64 l) fb)
-    | @ast.BinMod ->
-      let fb = valToF64 r
-      if @simd.f64IsZero fb then
-        let _ = @mutableArray.push st.errBox "modulo by zero"
-        VFloat (@binary.f64NaN ())
-      else
-        match (valIsExactInt l, valIsExactInt r) with
-          | (@option.Some x, @option.Some y) ->
-            if x == ((-9223372036854775807) - 1) && y == -1 then VInt 0
-            else VInt (x % y)
-          | _ -> VFloat (@num.awkFmod (valToF64 l) fb)
+    | @ast.BinMod -> evalBinMod st l r
     | @ast.BinPow ->
       VFloat (@num.awkPow (valToF64 l) (valToF64 r))
     | @ast.BinEq -> VInt (if cmpAwkVals st l r == 0 then 1 else 0)
@@ -837,7 +1076,7 @@ fn readLvalue : AwkState -> @ast.AwkExpr -> AwkVal with { Io, @fs_walk.FsMetadat
 fn readLvalue st expr =
   match expr with
     | @ast.EVar name -> getVar st name
-    | @ast.EField idxExpr -> getField st (@binary.f64ToIntTrunc (valToF64 (evalExpr st idxExpr)))
+    | @ast.EField idxExpr -> getField st (evalExprToInt st idxExpr)
     | @ast.EIndex arrName subs ->
       let m = resolveArray st arrName
       let k = evalSubscriptKey st subs
@@ -848,7 +1087,7 @@ fn writeLvalue : AwkState -> @ast.AwkExpr -> AwkVal -> Unit with { Io, @fs_walk.
 fn writeLvalue st expr val =
   match expr with
     | @ast.EVar name -> setVar st name val
-    | @ast.EField idxExpr -> setField st (@binary.f64ToIntTrunc (valToF64 (evalExpr st idxExpr))) val
+    | @ast.EField idxExpr -> setField st (evalExprToInt st idxExpr) val
     | @ast.EIndex arrName subs ->
       let m = resolveArray st arrName
       let k = evalSubscriptKey st subs
@@ -961,11 +1200,11 @@ fn evalSubstr st args =
   else
     let s = valToString st (evalExpr st (@array.get args 0)) false
     let slen = @str.len s
-    let rawStart = @binary.f64ToIntTrunc (valToF64 (evalExpr st (@array.get args 1)))
+    let rawStart = evalExprToInt st (@array.get args 1)
     let start0 = if rawStart < 1 then 0 else rawStart - 1
     if start0 >= slen then VStr ""
     else if n >= 3 then
-      let rawLen = @binary.f64ToIntTrunc (valToF64 (evalExpr st (@array.get args 2)))
+      let rawLen = evalExprToInt st (@array.get args 2)
       if rawLen <= 0 then VStr ""
       else
         let end0 = if start0 + rawLen > slen then slen else start0 + rawLen
@@ -1296,7 +1535,7 @@ fn evalCall st name args =
     VFloat (nextRand st)
   else if name == "srand" then
     let old = @ref.get st.rngState
-    let next = if n >= 1 then @binary.f64ToIntTrunc (valToF64 (evalExpr st (@array.get args 0))) else 123456789
+    let next = if n >= 1 then evalExprToInt st (@array.get args 0) else 123456789
     let _ = @ref.set st.rngState next
     VInt old
   else if name == "close" then
@@ -1344,19 +1583,54 @@ fn evalExpr st expr =
       if name == "length" then VInt (@str.len (getRecordStr st))
       else getVar st name
     | @ast.EField idxExpr ->
-      getField st (@binary.f64ToIntTrunc (valToF64 (evalExpr st idxExpr)))
+      getField st (evalExprToInt st idxExpr)
     | @ast.EIndex arrName subs ->
       let m = resolveArray st arrName
       let k = evalSubscriptKey st subs
       @mutableMap.getOr m k VUninit
     | @ast.EAssign op lhs rhs ->
       let rv = evalExpr st rhs
-      let res =
-        match op with
-          | @ast.AsgnEq -> rv
-          | _ -> applyAssignOp st op (readLvalue st lhs) rv
-      let _ = writeLvalue st lhs res
-      res
+      match lhs with
+        | @ast.EVar name ->
+          if isBuiltinVarName name then
+            let res =
+              match op with
+                | @ast.AsgnEq -> rv
+                | _ -> applyAssignOp st op (getVar st name) rv
+            let _ = setGlobalVar st name res
+            res
+          else
+            let nf = @mutableArray.len st.frames
+            if nf == 0 then
+              let res =
+                match op with
+                  | @ast.AsgnEq -> rv
+                  | _ -> applyAssignOp st op (@mutableMap.getOr st.globals name VUninit) rv
+              let _ = @mutableMap.set st.globals name res
+              res
+            else
+              let fr = @mutableArray.get st.frames (nf - 1)
+              if @mutableMap.has fr.locals name then
+                let res =
+                  match op with
+                    | @ast.AsgnEq -> rv
+                    | _ -> applyAssignOp st op (@mutableMap.getOr fr.locals name VUninit) rv
+                let _ = @mutableMap.set fr.locals name res
+                res
+              else
+                let res =
+                  match op with
+                    | @ast.AsgnEq -> rv
+                    | _ -> applyAssignOp st op (@mutableMap.getOr st.globals name VUninit) rv
+                let _ = @mutableMap.set st.globals name res
+                res
+        | _ ->
+          let res =
+            match op with
+              | @ast.AsgnEq -> rv
+              | _ -> applyAssignOp st op (readLvalue st lhs) rv
+          let _ = writeLvalue st lhs res
+          res
     | @ast.ETernary cond tE fE ->
       if valToBool (evalExpr st cond) then evalExpr st tE else evalExpr st fE
     | @ast.EOr l r ->
@@ -1529,7 +1803,7 @@ fn evalStmt st stmt =
       let code =
         match optE with
           | @option.None -> @ref.get st.exitCodeRef
-          | @option.Some e -> @binary.f64ToIntTrunc (valToF64 (evalExpr st e))
+          | @option.Some e -> evalExprToInt st e
       FlowExit code
     | @ast.SReturn optE ->
       let v =
@@ -1590,12 +1864,16 @@ fn evalStmtBlocks st blocks i n =
       | FlowExit code -> FlowExit code
       | _ -> evalStmtBlocks st blocks (i + 1) n
 
-fn runRecordBuf : AwkState -> Array @ast.AwkRule -> MutableBuffer -> Int -> Int -> Bool with { Io, @fs_walk.FsMetadata }
-fn runRecordBuf st rules buf s e =
-  let _ = @ref.inc st.nrRef
-  let _ = @ref.inc st.fnrRef
-  let _ = setRecordFromBuf st buf s e
-  match evalRulesLoop st rules 0 (@array.len rules) with
+fn runRecordBuf : AwkState -> Array @ast.AwkRule -> Int -> Int -> Int -> Bool with { Io, @fs_walk.FsMetadata }
+fn runRecordBuf st rules nRules s e =
+  let _ = @ref.set st.nrRef (@ref.get st.nrRef + 1)
+  let _ = @ref.set st.fnrRef (@ref.get st.fnrRef + 1)
+  let _ = @ref.set st.recStart s
+  let _ = @ref.set st.recEnd e
+  let _ = @ref.set st.recFromBuf 1
+  let _ = @ref.set st.fieldsLazy 0
+  let _ = @ref.set st.fieldsValid 0
+  match evalRulesLoop st rules 0 nRules with
     | FlowExit code ->
       let _ = @ref.set st.exitCodeRef code
       false
@@ -1656,14 +1934,14 @@ fn findBlankLine s pos n =
   else if @str.byteAt s pos == 10 && pos + 1 < n && @str.byteAt s (pos + 1) == 10 then pos + 1
   else findBlankLine s (pos + 1) n
 
-fn scanLinesLoop : AwkState -> Array @ast.AwkRule -> MutableBuffer -> Int -> Bool with { Io, @fs_walk.FsMetadata }
-fn scanLinesLoop st rules buf pos =
+fn scanLinesLoop : AwkState -> Array @ast.AwkRule -> Int -> MutableBuffer -> Int -> Bool with { Io, @fs_walk.FsMetadata }
+fn scanLinesLoop st rules nRules buf pos =
   match @bytes.nextLineRange buf pos with
     | @option.None -> true
     | @option.Some pair ->
       let (rng, nextPos) = pair
-      if runRecordBuf st rules buf rng.start rng.end then
-        scanLinesLoop st rules buf nextPos
+      if runRecordBuf st rules nRules rng.start rng.end then
+        scanLinesLoop st rules nRules buf nextPos
       else
         false
 
@@ -1671,7 +1949,8 @@ fn processInputBuf : AwkState -> Array @ast.AwkRule -> MutableBuffer -> Bool wit
 fn processInputBuf st rules buf =
   let rs = @mutableArray.get st.rsBox 0
   if rs == "\n" then
-    scanLinesLoop st rules buf 0
+    let _ = @mutableArray.set st.recBuf 0 buf
+    scanLinesLoop st rules (@array.len rules) buf 0
   else
     processCustomRs st rules (@mutableBuffer.toString buf) rs
 
@@ -1707,7 +1986,11 @@ pub fn runProgram :
   (Int, String) with { Io, @fs_walk.FsMetadata }
 pub fn runProgram prog fsInit varsInit inputs stdoutBuf liveFlush =
   let st = newAwkState prog stdoutBuf liveFlush
-  let _ = if @str.len fsInit > 0 then @mutableArray.set st.fsBox 0 fsInit else ()
+  let _ =
+    if @str.len fsInit > 0 then
+      let _ = @mutableArray.set st.fsBox 0 fsInit
+      @ref.set st.fsByte (fsByteFromStr fsInit)
+    else ()
   let _ = applyInitVars st varsInit 0 (@array.len varsInit)
   let beginFlow = evalStmtBlocks st prog.beginBlocks 0 (@array.len prog.beginBlocks)
   let exitEarly =

@@ -145,6 +145,7 @@ pub enum WireForeignTy {
     Unit,
     SlabInt,
     Val,
+    MutBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -745,6 +746,7 @@ pub enum WireBuiltinOp {
     FsLstat,
     FsStat,
     FsListDirTypes,
+    FsListDirLstat,
     FsReadBytes,
     FsWriteBytes,
     FsAppendBytes,
@@ -866,6 +868,8 @@ pub enum WireBuiltinOp {
     MutBufSetByte,
     MutBufPushByte,
     MutBufPushStr,
+    MutBufPushStrSlice,
+    MutBufPushInt,
     MutBufSlice,
     MutBufIndexOfByte,
     MutBufClear,

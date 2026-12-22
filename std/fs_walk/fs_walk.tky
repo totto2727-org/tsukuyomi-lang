@@ -131,10 +131,65 @@ fn parseRawDirEntries raw i n out =
       else ()
     parseRawDirEntries raw (i + 1) n out
 
+fn leU16 : MutableBuffer -> Int -> Int
+fn leU16 b off =
+  @mutableBuffer.byteAt b off + @mutableBuffer.byteAt b (off + 1) * 256
+
+fn leU32 : MutableBuffer -> Int -> Int
+fn leU32 b off =
+  @mutableBuffer.byteAt b off +
+  @mutableBuffer.byteAt b (off + 1) * 256 +
+  @mutableBuffer.byteAt b (off + 2) * 65536 +
+  @mutableBuffer.byteAt b (off + 3) * 16777216
+
+fn leI64 : MutableBuffer -> Int -> Int
+fn leI64 b off =
+  let lo = leU32 b off
+  let hi = leU32 b (off + 4)
+  if hi >= 2147483648 then (hi - 4294967296) * 4294967296 + lo
+  else hi * 4294967296 + lo
+
+fn decodeDirLstatLoop : MutableBuffer -> Int -> Int -> Int -> MutableArray (String, FileStat) -> Array (String, FileStat)
+fn decodeDirLstatLoop buf pos rem total out =
+  if rem <= 0 || pos + 2 > total then @mutableArray.toArray out
+  else
+    let nlen = leU16 buf pos
+    let np = pos + 2
+    let nend = np + nlen
+    if nend + 57 > total then @mutableArray.toArray out
+    else
+      let nm = if nlen == 0 then "" else @mutableBuffer.slice buf np nend
+      let kind = entryKindFromCode (@mutableBuffer.byteAt buf nend)
+      let sp = nend + 1
+      let st = FileStat {
+        exists = true,
+        kind = kind,
+        sizeBytes = leI64 buf sp,
+        diskBytes = leI64 buf (sp + 8),
+        dev = leI64 buf (sp + 16),
+        ino = leI64 buf (sp + 24),
+        nlink = leI64 buf (sp + 32),
+        mode = leI64 buf (sp + 40),
+        mtimeMs = leI64 buf (sp + 48)
+      }
+      let _ = @mutableArray.push out (nm, st)
+      decodeDirLstatLoop buf (sp + 56) (rem - 1) total out
+
+fn fallbackReadDirLstat : String -> Array RawDirEntry -> Int -> Int -> MutableArray (String, FileStat) -> Array (String, FileStat) with { Fs }
+fn fallbackReadDirLstat dirPath entries i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let nm = (@array.get entries i).name
+    let full = joinPathSimple dirPath nm
+    let st = statFromArray (@fs.lstat full)
+    let _ = if st.exists then @mutableArray.push out (nm, st) else ()
+    fallbackReadDirLstat dirPath entries (i + 1) n out
+
 pub capability FsMetadata {
   lstat : String -> FileStat ! [FsWalkError],
   stat : String -> FileStat ! [FsWalkError],
   readDirEntries : String -> Array RawDirEntry ! [FsWalkError],
+  readDirLstat : String -> Array (String, FileStat) ! [FsWalkError],
   readBytes : String -> MutableBuffer ! [FsWalkError],
   writeBytes : String -> MutableBuffer -> Unit ! [FsWalkError],
   appendBytes : String -> MutableBuffer -> Unit ! [FsWalkError],
@@ -148,6 +203,19 @@ pub layer LiveFsMetadataLayer : FsMetadata with { Fs, Io } = {
     (
       let raw = @fs.listDirTypes path
       parseRawDirEntries raw 0 (@array.len raw) (@mutableArray.new ())
+    )
+      |> catch | IoError { message } -> raise (classifyIoError path message),
+  readDirLstat = \path ->
+    (
+      let buf = @fs.listDirLstat path
+      let total = @mutableBuffer.len buf
+      if total >= 4 then
+        let count = leU32 buf 0
+        decodeDirLstatLoop buf 4 count total (@mutableArray.withCapacity count)
+      else
+        let raw = @fs.listDirTypes path
+        let entries = parseRawDirEntries raw 0 (@array.len raw) (@mutableArray.new ())
+        fallbackReadDirLstat path entries 0 (@array.len entries) (@mutableArray.withCapacity (@array.len entries))
     )
       |> catch | IoError { message } -> raise (classifyIoError path message),
   readBytes = \path ->
@@ -382,6 +450,19 @@ fn mockBuildEntries store parent children i n out =
     let _ = @mutableArray.push out (RawDirEntry { name = nm, kindOpt = kOpt })
     mockBuildEntries store parent children (i + 1) n out
 
+fn mockBuildEntriesLstat : MockFsStore -> String -> MutableArray String -> Int -> Int -> MutableArray (String, FileStat) -> Array (String, FileStat)
+fn mockBuildEntriesLstat store parent children i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let nm = @mutableArray.get children i
+    let full = normMockPath (mockJoinChild parent nm)
+    let _ =
+      if @mutableMap.has store.nodes full then
+        let st = (@mutableMap.getOr store.nodes full (mockEmptyNode ())).stat
+        @mutableArray.push out (nm, st)
+      else ()
+    mockBuildEntriesLstat store parent children (i + 1) n out
+
 fn copyBufBytes : MutableBuffer -> Int -> Int -> MutableBuffer -> Unit
 fn copyBufBytes src i n dst =
   if i >= n then ()
@@ -414,6 +495,18 @@ pub layer MockFsMetadataLayer : FsMetadata with { MockFsStoreCap } = {
       let node = @mutableMap.getOr store.nodes resolvedPath (mockEmptyNode ())
       match node.stat.kind with
         | Directory -> mockBuildEntries store resolvedPath node.children 0 (@mutableArray.len node.children) (@mutableArray.new ())
+        | _ -> raise (FsWalkError { kind = NotADirectory, path = rawPath, message = "not a directory" }),
+  readDirLstat = \rawPath ->
+    let store = MockFsStoreCap.store ()
+    let resolvedPath = mockResolvePath store rawPath (normMockPath rawPath) true 0
+    if not (@mutableMap.has store.nodes resolvedPath) then
+      raise (FsWalkError { kind = NotFound, path = rawPath, message = "directory not found" })
+    else
+      let node = @mutableMap.getOr store.nodes resolvedPath (mockEmptyNode ())
+      match node.stat.kind with
+        | Directory ->
+          let n = @mutableArray.len node.children
+          mockBuildEntriesLstat store resolvedPath node.children 0 n (@mutableArray.withCapacity n)
         | _ -> raise (FsWalkError { kind = NotADirectory, path = rawPath, message = "not a directory" }),
   readBytes = \rawPath ->
     let store = MockFsStoreCap.store ()

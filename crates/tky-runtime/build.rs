@@ -24,7 +24,17 @@ fn main() {
     let ctx_obj = out_dir.join("tky_ctx_switch.o");
     let lib_path = out_dir.join("libtky_rt.a");
 
-    let status = Command::new("/usr/bin/clang")
+    let cc = env::var("CC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if PathBuf::from("/usr/bin/clang").exists() {
+                "/usr/bin/clang".to_string()
+            } else {
+                "clang".to_string()
+            }
+        });
+    let status = Command::new(&cc)
         .args([
             "-std=c11",
             "-O2",
@@ -43,7 +53,7 @@ fn main() {
         .expect("failed to run clang on tky_rt.c");
     assert!(status.success(), "clang failed on tky_rt.c");
 
-    let status = Command::new("/usr/bin/clang")
+    let status = Command::new(&cc)
         .args(["-O2", "-c"])
         .arg(csrc_dir.join("tky_ctx_switch.S"))
         .arg("-o")

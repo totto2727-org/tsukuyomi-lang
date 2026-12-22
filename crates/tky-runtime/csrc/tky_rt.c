@@ -1,5 +1,11 @@
 #define _DARWIN_C_SOURCE 1
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#endif
 #define _POSIX_C_SOURCE 200809L
+#define TKY_RT_IMPL 1
 
 #include "tky_rt.h"
 
@@ -17,6 +23,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,47 +57,50 @@ static _Atomic int64_t g_cow_reuses = 0;
 
 #define TKY_POOL_CLASSES 7 /* 0 = heap, 1..6 = small object size classes */
 #define TKY_POOL_MAX_PER_CLASS 131072U
-
-static const size_t k_pool_class_sizes[TKY_POOL_CLASSES] = {
-    0, 48, 64, 80, 96, 128, 192
-};
+#define TKY_SLAB_CHUNK_BYTES 65536U
 
 typedef struct TkyFreeNode {
     struct TkyFreeNode* next;
+    uint8_t from_slab;
 } TkyFreeNode;
 
+typedef struct TkySlabChunk {
+    struct TkySlabChunk* next;
+    uint8_t _pad[8];
+} TkySlabChunk;
+
 typedef struct TkyTlsState {
+    void* freelists[TKY_POOL_CLASSES];
+    uint32_t freelist_counts[TKY_POOL_CLASSES];
 #if TKY_RT_STATS
     _Atomic int64_t live_delta;
 #endif
-    void* freelists[TKY_POOL_CLASSES];
-    uint32_t freelist_counts[TKY_POOL_CLASSES];
     struct TkyTlsState* prev;
     struct TkyTlsState* next;
     bool registered;
 } TkyTlsState;
 
+static const size_t k_pool_class_sizes[TKY_POOL_CLASSES] = {
+    0, 48, 64, 80, 96, 128, 192
+};
+
 static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
 static TkyTlsState* g_tls_head = NULL;
+static TkySlabChunk* g_slab_chunks = NULL;
 static pthread_key_t g_tls_key;
 static pthread_once_t g_tls_key_once = PTHREAD_ONCE_INIT;
-static _Thread_local TkyTlsState* tl_state = NULL;
-
-/*
- * Prevent LLVM -O3 from hoisting the TLS address of `tl_state` across
- * `fiber_yield_to_sched` when a Fiber migrates between OS worker threads.
- * Every read of `tl_state` MUST go through this `noinline` barrier helper.
- */
-static __attribute__((noinline)) TkyTlsState* tky_tls_load_raw(void) {
-    TkyTlsState* tls = tl_state;
-    __asm__ volatile("" : "+r"(tls) : : "memory");
-    return tls;
-}
+static _Thread_local TkyTlsState* tky_tl_state = NULL;
 
 static __attribute__((noinline)) void tky_tls_store_raw(TkyTlsState* tls) {
     __asm__ volatile("" : "+r"(tls) : : "memory");
-    tl_state = tls;
+    tky_tl_state = tls;
     __asm__ volatile("" : : : "memory");
+}
+
+static __attribute__((noinline)) TkyTlsState* tky_tls_load_raw(void) {
+    TkyTlsState* tls = tky_tl_state;
+    __asm__ volatile("" : "+r"(tls) : : "memory");
+    return tls;
 }
 
 static void tky_tls_drain_freelists(TkyTlsState* tls) {
@@ -98,7 +108,9 @@ static void tky_tls_drain_freelists(TkyTlsState* tls) {
         TkyFreeNode* node = (TkyFreeNode*)tls->freelists[c];
         while (node) {
             TkyFreeNode* next = node->next;
-            free(node);
+            if (!node->from_slab) {
+                free(node);
+            }
             node = next;
         }
         tls->freelists[c] = NULL;
@@ -164,7 +176,7 @@ static __attribute__((noinline)) TkyTlsState* tky_tls_init_slow(void) {
     return tls;
 }
 
-static __attribute__((noinline)) TkyTlsState* tky_tls_get(void) {
+static inline TkyTlsState* tky_tls_get(void) {
     TkyTlsState* tls = tky_tls_load_raw();
     if (__builtin_expect(tls != NULL, 1)) {
         return tls;
@@ -224,6 +236,32 @@ int64_t tky_cow_reuses(void) {
 #endif
 }
 
+static void* tky_slab_refill(TkyTlsState* tls, uint8_t pc) {
+    size_t stride = k_pool_class_sizes[pc];
+    size_t count = TKY_SLAB_CHUNK_BYTES / stride;
+    TkySlabChunk* chunk = (TkySlabChunk*)malloc(sizeof(TkySlabChunk) + TKY_SLAB_CHUNK_BYTES);
+    if (!chunk) {
+        fprintf(stderr, "tky_rt: out of memory allocating %u-byte slab chunk\n", (unsigned)TKY_SLAB_CHUNK_BYTES);
+        abort();
+    }
+    pthread_mutex_lock(&g_tls_mu);
+    chunk->next = g_slab_chunks;
+    g_slab_chunks = chunk;
+    pthread_mutex_unlock(&g_tls_mu);
+
+    uint8_t* start = (uint8_t*)(chunk + 1);
+    void* head = tls->freelists[pc];
+    for (size_t i = count - 1U; i >= 1U; i--) {
+        TkyFreeNode* node = (TkyFreeNode*)(start + i * stride);
+        node->next = (TkyFreeNode*)head;
+        node->from_slab = 1U;
+        head = node;
+    }
+    tls->freelists[pc] = head;
+    tls->freelist_counts[pc] += (uint32_t)(count - 1U);
+    return start;
+}
+
 static void* tky_alloc_obj_inner(size_t size, uint32_t kind, uint32_t tag, void (*drop_fn)(TkyObjHeader*), bool zero_body) {
     if (size > SIZE_MAX - sizeof(TkyObjMeta)) {
         fprintf(stderr, "tky_rt: object allocation size overflow\n");
@@ -233,19 +271,25 @@ static void* tky_alloc_obj_inner(size_t size, uint32_t kind, uint32_t tag, void 
     uint8_t pc = tky_size_to_pool_class(total);
     TkyTlsState* tls = tky_tls_get();
     void* base = NULL;
-    if (pc > 0 && tls->freelists[pc] != NULL) {
-        TkyFreeNode* node = (TkyFreeNode*)tls->freelists[pc];
-        tls->freelists[pc] = node->next;
-        tls->freelist_counts[pc] -= 1U;
-        base = node;
+    uint8_t from_slab = 0U;
+    if (__builtin_expect(pc > 0U, 1)) {
+        if (__builtin_expect(tls->freelists[pc] != NULL, 1)) {
+            TkyFreeNode* node = (TkyFreeNode*)tls->freelists[pc];
+            tls->freelists[pc] = node->next;
+            from_slab = node->from_slab;
+            tls->freelist_counts[pc] -= 1U;
+            base = node;
+        } else {
+            base = tky_slab_refill(tls, pc);
+            from_slab = 1U;
+        }
         if (zero_body && size > sizeof(TkyObjHeader)) {
             memset((uint8_t*)base + sizeof(TkyObjMeta) + sizeof(TkyObjHeader), 0, size - sizeof(TkyObjHeader));
         }
     } else {
-        size_t alloc_sz = (pc > 0) ? k_pool_class_sizes[pc] : total;
-        base = zero_body ? calloc(1, alloc_sz) : malloc(alloc_sz);
+        base = zero_body ? calloc(1, total) : malloc(total);
         if (!base) {
-            fprintf(stderr, "tky_rt: out of memory allocating %zu bytes\n", alloc_sz);
+            fprintf(stderr, "tky_rt: out of memory allocating %zu bytes\n", total);
             abort();
         }
     }
@@ -253,7 +297,7 @@ static void* tky_alloc_obj_inner(size_t size, uint32_t kind, uint32_t tag, void 
     meta->shared = 0U;
     meta->pool_class = pc;
     meta->base_offset = (uint16_t)sizeof(TkyObjMeta);
-    meta->_meta_pad = 0U;
+    meta->_meta_pad = from_slab;
     meta->_meta_pad2 = 0U;
 
     TkyObjHeader* obj = (TkyObjHeader*)((uint8_t*)base + sizeof(TkyObjMeta));
@@ -277,29 +321,67 @@ static void* tky_alloc_obj_uninit(size_t size, uint32_t kind, uint32_t tag, void
     return tky_alloc_obj_inner(size, kind, tag, drop_fn, false);
 }
 
+void tky_box_drop(TkyObjHeader* obj);
+
 void tky_obj_drop_slow(TkyObjHeader* obj) {
-    if (obj->drop_fn) {
-        obj->drop_fn(obj);
-    }
-    TkyObjMeta* meta = tky_obj_meta(obj);
-    uint8_t pc = meta->pool_class;
-    uint16_t base_off = meta->base_offset;
-    if (base_off == 0U) {
-        base_off = (uint16_t)sizeof(TkyObjMeta);
-    }
-    void* base = (uint8_t*)obj - base_off;
-    TkyTlsState* tls = tky_tls_get();
+    TkyTlsState* tls = NULL;
+    while (obj != NULL) {
+        TkyObjHeader* tail_next = NULL;
+        if (__builtin_expect(obj->drop_fn == tky_box_drop, 1)) {
+            TkyBox* b = (TkyBox*)obj;
+            uint32_t n = b->len;
+            for (uint32_t i = 0; i < n; i++) {
+                TkyVal fv = b->fields[i];
+                if (fv.tag == TKY_TAG_OBJ && fv.obj != NULL) {
+                    TkyObjHeader* child = fv.obj;
+                    uint8_t csh = tky_obj_meta(child)->shared;
+                    if (__builtin_expect(csh == TKY_SHARED_LOCAL, 1)) {
+                        uint64_t next_rc = child->rc_local - 1U;
+                        child->rc_local = next_rc;
+                        if (next_rc == 0U) {
+                            if (tail_next != NULL) {
+                                tky_obj_drop_slow(tail_next);
+                            }
+                            tail_next = child;
+                        }
+                    } else if (csh == TKY_SHARED_ATOMIC) {
+                        if (atomic_fetch_sub_explicit(&child->rc, 1U, memory_order_acq_rel) == 1U) {
+                            if (tail_next != NULL) {
+                                tky_obj_drop_slow(tail_next);
+                            }
+                            tail_next = child;
+                        }
+                    }
+                }
+            }
+        } else if (obj->drop_fn) {
+            obj->drop_fn(obj);
+        }
+        TkyObjMeta* meta = tky_obj_meta(obj);
+        uint8_t pc = meta->pool_class;
+        uint8_t from_slab = (uint8_t)(meta->_meta_pad & 1U);
+        uint16_t base_off = meta->base_offset;
+        if (base_off == 0U) {
+            base_off = (uint16_t)sizeof(TkyObjMeta);
+        }
+        void* base = (uint8_t*)obj - base_off;
+        if (tls == NULL) {
+            tls = tky_tls_get();
+        }
 #if TKY_RT_STATS
-    int64_t cur = atomic_load_explicit(&tls->live_delta, memory_order_relaxed);
-    atomic_store_explicit(&tls->live_delta, cur - 1, memory_order_relaxed);
+        int64_t cur = atomic_load_explicit(&tls->live_delta, memory_order_relaxed);
+        atomic_store_explicit(&tls->live_delta, cur - 1, memory_order_relaxed);
 #endif
-    if (pc > 0U && pc < TKY_POOL_CLASSES && tls->freelist_counts[pc] < TKY_POOL_MAX_PER_CLASS) {
-        TkyFreeNode* node = (TkyFreeNode*)base;
-        node->next = (TkyFreeNode*)tls->freelists[pc];
-        tls->freelists[pc] = node;
-        tls->freelist_counts[pc] += 1U;
-    } else {
-        free(base);
+        if (pc > 0U && pc < TKY_POOL_CLASSES && tls->freelist_counts[pc] < TKY_POOL_MAX_PER_CLASS) {
+            TkyFreeNode* node = (TkyFreeNode*)base;
+            node->next = (TkyFreeNode*)tls->freelists[pc];
+            node->from_slab = from_slab;
+            tls->freelists[pc] = node;
+            tls->freelist_counts[pc] += 1U;
+        } else if (!from_slab) {
+            free(base);
+        }
+        obj = tail_next;
     }
 }
 
@@ -481,6 +563,7 @@ TkyVal tky_str_trim(TkyVal s) {
     while (start < len && is_ascii_ws(data[start])) start++;
     size_t end = len;
     while (end > start && is_ascii_ws(data[end - 1])) end--;
+    if (start == 0 && end == len) return tky_retain(s);
     return tky_str_new(data + start, end - start);
 }
 
@@ -504,17 +587,33 @@ TkyVal tky_str_split(TkyVal s, TkyVal sep) {
     TkyVal* elems = (TkyVal*)calloc(cap, sizeof(TkyVal));
     size_t start = 0;
     size_t i = 0;
-    while (i + spl <= len) {
-        if (memcmp(data + i, sp, spl) == 0) {
+    if (spl == 1) {
+        int sep_ch = (unsigned char)sp[0];
+        while (i < len) {
+            const char* hit = (const char*)memchr(data + i, sep_ch, len - i);
+            if (!hit) break;
+            size_t pos = (size_t)(hit - data);
             if (count == cap) {
                 cap *= 2;
                 elems = (TkyVal*)realloc(elems, cap * sizeof(TkyVal));
             }
-            elems[count++] = tky_str_new(data + start, i - start);
-            i += spl;
+            elems[count++] = tky_str_new(data + start, pos - start);
+            i = pos + 1;
             start = i;
-        } else {
-            i++;
+        }
+    } else {
+        while (i + spl <= len) {
+            if (memcmp(data + i, sp, spl) == 0) {
+                if (count == cap) {
+                    cap *= 2;
+                    elems = (TkyVal*)realloc(elems, cap * sizeof(TkyVal));
+                }
+                elems[count++] = tky_str_new(data + start, i - start);
+                i += spl;
+                start = i;
+            } else {
+                i++;
+            }
         }
     }
     if (count == cap) {
@@ -896,6 +995,95 @@ TkyStatus tky_fs_list_dir_types(TkyVal path, TkyOutcome* out) {
     }
     closedir(d);
     out->value = tky_obj(&v->hdr);
+    return TKY_DONE_OK;
+}
+
+static void tky_buf_put_u16_le(TkyBuf* b, uint16_t v) {
+    tky_buf_reserve(b, 2);
+    b->data[b->len++] = (uint8_t)(v & 0xFFU);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void tky_buf_put_u32_le(TkyBuf* b, uint32_t v) {
+    tky_buf_reserve(b, 4);
+    b->data[b->len++] = (uint8_t)(v & 0xFFU);
+    b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFU);
+    b->data[b->len++] = (uint8_t)((v >> 16) & 0xFFU);
+    b->data[b->len++] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void tky_buf_put_i64_le(TkyBuf* b, int64_t sv) {
+    uint64_t v = (uint64_t)sv;
+    tky_buf_reserve(b, 8);
+    for (int i = 0; i < 8; i++) {
+        b->data[b->len++] = (uint8_t)((v >> (i * 8)) & 0xFFU);
+    }
+}
+
+TkyStatus tky_fs_list_dir_lstat(TkyVal path, TkyOutcome* out) {
+    const char* p = tky_str_cstr(path);
+    DIR* d = opendir(p);
+    if (!d) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "failed to open dir '%s': %s", p, strerror(errno));
+        return tky_make_io_error(msg, out);
+    }
+    int dfd = dirfd(d);
+    if (dfd < 0) {
+        closedir(d);
+        return tky_make_io_error("dirfd failed in listDirLstat", out);
+    }
+    TkyVal bval = tky_mut_buf_with_capacity(4096);
+    TkyBuf* b = (TkyBuf*)bval.obj;
+    tky_buf_put_u32_le(b, 0U);
+    uint32_t count = 0U;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t nlen = strlen(ent->d_name);
+        if (nlen > 65535U) continue;
+        struct stat st;
+        if (fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        uint8_t kind = 4U;
+        if (S_ISREG(st.st_mode)) kind = 1U;
+        else if (S_ISDIR(st.st_mode)) kind = 2U;
+        else if (S_ISLNK(st.st_mode)) kind = 3U;
+        int64_t size_bytes = (int64_t)st.st_size;
+#if defined(_WIN32)
+        int64_t disk_bytes = size_bytes;
+        int64_t mtime_ms = (int64_t)st.st_mtime * 1000LL;
+#elif defined(__APPLE__)
+        int64_t disk_bytes = (int64_t)st.st_blocks * 512LL;
+        int64_t mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000LL +
+                           (int64_t)(st.st_mtimespec.tv_nsec / 1000000L);
+#else
+        int64_t disk_bytes = (int64_t)st.st_blocks * 512LL;
+        int64_t mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL +
+                           (int64_t)(st.st_mtim.tv_nsec / 1000000L);
+#endif
+        tky_buf_put_u16_le(b, (uint16_t)nlen);
+        if (nlen > 0) {
+            tky_buf_reserve(b, nlen);
+            memcpy(b->data + b->len, ent->d_name, nlen);
+            b->len += nlen;
+        }
+        tky_buf_reserve(b, 1);
+        b->data[b->len++] = kind;
+        tky_buf_put_i64_le(b, size_bytes);
+        tky_buf_put_i64_le(b, disk_bytes);
+        tky_buf_put_i64_le(b, (int64_t)st.st_dev);
+        tky_buf_put_i64_le(b, (int64_t)st.st_ino);
+        tky_buf_put_i64_le(b, (int64_t)st.st_nlink);
+        tky_buf_put_i64_le(b, (int64_t)st.st_mode);
+        tky_buf_put_i64_le(b, mtime_ms);
+        count++;
+    }
+    closedir(d);
+    b->data[0] = (uint8_t)(count & 0xFFU);
+    b->data[1] = (uint8_t)((count >> 8) & 0xFFU);
+    b->data[2] = (uint8_t)((count >> 16) & 0xFFU);
+    b->data[3] = (uint8_t)((count >> 24) & 0xFFU);
+    out->value = bval;
     return TKY_DONE_OK;
 }
 
@@ -1502,7 +1690,7 @@ TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
 }
 
 /* Uniform Box for Record, ADT, Tuple, Error, List — struct defined in tky_rt.h */
-static void tky_box_drop(TkyObjHeader* obj) {
+void tky_box_drop(TkyObjHeader* obj) {
     TkyBox* b = (TkyBox*)obj;
     for (uint32_t i = 0; i < b->len; i++) {
         tky_release(b->fields[i]);
@@ -2181,14 +2369,44 @@ struct TkyFiber {
 #endif
 };
 
+#define TKY_WORKER_STACK_CACHE_CAP 8U
+#define TKY_GLOBAL_STACK_POOL_CAP 64U
+
 typedef struct {
     int id;
     TkyCpuCtx sched_ctx;
     TkyFiber* current;
+    void* stack_cache[TKY_WORKER_STACK_CACHE_CAP];
+    uint32_t stack_cache_len;
 #ifdef TKY_TSAN_ENABLED
     void* tsan_sched_fiber;
 #endif
 } TkyWorker;
+
+static pthread_once_t g_fiber_stack_cfg_once = PTHREAD_ONCE_INIT;
+static size_t g_fiber_page_size = 4096;
+static size_t g_fiber_default_stack_total = 0;
+static int g_fiber_stack_pool_enabled = 1;
+static pthread_mutex_t g_stack_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static void* g_stack_pool[TKY_GLOBAL_STACK_POOL_CAP];
+static uint32_t g_stack_pool_len = 0U;
+
+static void init_fiber_stack_cfg(void) {
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    if (page_size == 0) page_size = 4096;
+    size_t usable = 2ULL * 1024ULL * 1024ULL;
+    const char* kb_env = getenv("TKY_FIBER_STACK_KB");
+    if (kb_env && kb_env[0] != '\0') {
+        long kb = strtol(kb_env, NULL, 10);
+        if (kb >= 64 && kb <= 65536) usable = (size_t)kb * 1024ULL;
+    }
+    const char* pool_env = getenv("TKY_FIBER_STACK_POOL");
+    if (pool_env && strcmp(pool_env, "0") == 0) {
+        g_fiber_stack_pool_enabled = 0;
+    }
+    g_fiber_page_size = page_size;
+    g_fiber_default_stack_total = page_size + usable;
+}
 
 static pthread_key_t g_worker_key;
 static pthread_once_t g_worker_key_once = PTHREAD_ONCE_INIT;
@@ -2247,6 +2465,71 @@ static void tky_zip_group_unref(TkyZipGroup* g) {
     }
 }
 
+static void tky_fiber_stack_free(void* mem, size_t total_size) {
+    if (!mem) return;
+    if (g_fiber_stack_pool_enabled &&
+        total_size == g_fiber_default_stack_total &&
+        !atomic_load_explicit(&g_sched.shutdown, memory_order_acquire)) {
+        TkyWorker* cw = tky_current_worker();
+        if (cw && cw->stack_cache_len < TKY_WORKER_STACK_CACHE_CAP) {
+            cw->stack_cache[cw->stack_cache_len++] = mem;
+            return;
+        }
+        pthread_mutex_lock(&g_stack_pool_mu);
+        if (g_stack_pool_len < TKY_GLOBAL_STACK_POOL_CAP) {
+            g_stack_pool[g_stack_pool_len++] = mem;
+            pthread_mutex_unlock(&g_stack_pool_mu);
+            return;
+        }
+        pthread_mutex_unlock(&g_stack_pool_mu);
+    }
+    munmap(mem, total_size);
+}
+
+static void* tky_fiber_stack_alloc(size_t total_size, size_t page_size) {
+    if (g_fiber_stack_pool_enabled &&
+        total_size == g_fiber_default_stack_total) {
+        TkyWorker* cw = tky_current_worker();
+        if (cw && cw->stack_cache_len > 0U) {
+            return cw->stack_cache[--cw->stack_cache_len];
+        }
+        pthread_mutex_lock(&g_stack_pool_mu);
+        if (g_stack_pool_len > 0U) {
+            void* pooled = g_stack_pool[--g_stack_pool_len];
+            pthread_mutex_unlock(&g_stack_pool_mu);
+            return pooled;
+        }
+        pthread_mutex_unlock(&g_stack_pool_mu);
+    }
+    void* mem = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) {
+        fprintf(stderr, "tky_rt: mmap failed for fiber stack\n");
+        abort();
+    }
+    if (mprotect(mem, page_size, PROT_NONE) != 0) {
+        fprintf(stderr, "tky_rt: mprotect guard page failed\n");
+        abort();
+    }
+    return mem;
+}
+
+static void tky_worker_drain_stack_cache(TkyWorker* w) {
+    if (!w) return;
+    while (w->stack_cache_len > 0U) {
+        void* mem = w->stack_cache[--w->stack_cache_len];
+        munmap(mem, g_fiber_default_stack_total);
+    }
+}
+
+static void tky_global_drain_stack_pool(void) {
+    pthread_mutex_lock(&g_stack_pool_mu);
+    while (g_stack_pool_len > 0U) {
+        void* mem = g_stack_pool[--g_stack_pool_len];
+        munmap(mem, g_fiber_default_stack_total);
+    }
+    pthread_mutex_unlock(&g_stack_pool_mu);
+}
+
 static void tky_fiber_unref(TkyFiber* f) {
     if (!f) return;
     if (atomic_fetch_sub_explicit(&f->refs, 1, memory_order_acq_rel) == 1) {
@@ -2263,7 +2546,7 @@ static void tky_fiber_unref(TkyFiber* f) {
         }
 #endif
         if (f->stack_mmap) {
-            munmap(f->stack_mmap, f->stack_total_size);
+            tky_fiber_stack_free(f->stack_mmap, f->stack_total_size);
         }
         free(f);
     }
@@ -2418,34 +2701,20 @@ static void* timer_thread_main(void* arg) {
 }
 
 static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk, const TkyEnv* env) {
-    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
-    if (page_size == 0) page_size = 4096;
-    size_t usable_stack = is_main ? (64ULL * 1024ULL * 1024ULL) : (2ULL * 1024ULL * 1024ULL);
+    pthread_once(&g_fiber_stack_cfg_once, init_fiber_stack_cfg);
+    size_t page_size = g_fiber_page_size;
+    size_t total_size = g_fiber_default_stack_total;
     if (is_main) {
+        size_t usable_stack = 64ULL * 1024ULL * 1024ULL;
         const char* mb_env = getenv("TKY_MAIN_STACK_MB");
         if (mb_env && mb_env[0] != '\0') {
             long mb = strtol(mb_env, NULL, 10);
             if (mb >= 8 && mb <= 1024) usable_stack = (size_t)mb * 1024ULL * 1024ULL;
         }
-    } else {
-        const char* kb_env = getenv("TKY_FIBER_STACK_KB");
-        if (kb_env && kb_env[0] != '\0') {
-            long kb = strtol(kb_env, NULL, 10);
-            if (kb >= 256 && kb <= 65536) usable_stack = (size_t)kb * 1024ULL;
-        }
+        total_size = page_size + usable_stack;
     }
-    size_t total_size = page_size + usable_stack;
 
-    void* mem = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (mem == MAP_FAILED) {
-        fprintf(stderr, "tky_rt: mmap failed for fiber stack\n");
-        abort();
-    }
-    /* Bottom guard page */
-    if (mprotect(mem, page_size, PROT_NONE) != 0) {
-        fprintf(stderr, "tky_rt: mprotect guard page failed\n");
-        abort();
-    }
+    void* mem = tky_fiber_stack_alloc(total_size, page_size);
 
     TkyFiber* f = (TkyFiber*)calloc(1, sizeof(TkyFiber));
     if (!f) abort();
@@ -2665,6 +2934,7 @@ static void* worker_thread_main(void* arg) {
                 break;
         }
     }
+    tky_worker_drain_stack_cache(w);
     tky_tls_cleanup_current_thread();
     return NULL;
 }
@@ -3919,18 +4189,22 @@ void tky_test_assert_true(bool cond) {
  * ========================================================================== */
 
 static int detect_worker_count(void) {
-    const char* env_w = getenv("TKY_WORKERS");
+    const char* env_w = getenv("TKY_FIBER_WORKERS");
+    if (!env_w || env_w[0] == '\0') env_w = getenv("TKY_WORKERS");
     if (env_w && env_w[0] != '\0') {
         int n = atoi(env_w);
         if (n >= 1 && n <= 128) return n;
     }
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 2) return 2;
+    if (ncpu < 4) return 4;
     if (ncpu > 16) return 16;
     return (int)ncpu;
 }
 
 int tky_runtime_run(TkyMainFn entry) {
+#if defined(__unix__) || defined(__APPLE__)
+    signal(SIGPIPE, SIG_IGN);
+#endif
     atomic_store_explicit(&g_tky_exit_code, 0, memory_order_relaxed);
     atomic_store_explicit(&g_tky_main_ok, false, memory_order_relaxed);
     pthread_once(&g_worker_key_once, init_worker_key);
@@ -3972,6 +4246,7 @@ int tky_runtime_run(TkyMainFn entry) {
     tky_release(main_fiber->outcome.value);
     main_fiber->outcome.value = tky_unit();
     tky_fiber_unref(main_fiber); /* drop caller's ref */
+    tky_global_drain_stack_pool();
 
     free(workers);
     free(tids);
@@ -5852,6 +6127,47 @@ void tky_mut_buf_push_str(TkyVal buf, TkyVal s) {
     b->len += slen;
 }
 
+void tky_mut_buf_push_str_slice(TkyVal buf, TkyVal s, int64_t start, int64_t end) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    int64_t slen = (int64_t)tky_str_len(s);
+    if (start < 0) start = 0;
+    if (end > slen) end = slen;
+    if (start >= end) return;
+    size_t take = (size_t)(end - start);
+    tky_buf_reserve(b, take);
+    memcpy(b->data + b->len, tky_str_cstr(s) + start, take);
+    b->len += take;
+}
+
+void tky_mut_buf_push_int(TkyVal buf, int64_t n) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    char tmp[24];
+    size_t pos = sizeof(tmp);
+    bool neg = n < 0;
+    uint64_t mag = neg ? (0ULL - (uint64_t)n) : (uint64_t)n;
+    do {
+        tmp[--pos] = (char)('0' + (mag % 10ULL));
+        mag /= 10ULL;
+    } while (mag != 0ULL);
+    if (neg) tmp[--pos] = '-';
+    size_t dlen = sizeof(tmp) - pos;
+    tky_buf_reserve(b, dlen);
+    memcpy(b->data + b->len, tmp + pos, dlen);
+    b->len += dlen;
+}
+
+TkyVal tky_mut_buf_from_raw(const uint8_t* ptr, size_t len) {
+    TkyVal bval = tky_mut_buf_with_capacity((int64_t)len);
+    if (len > 0 && ptr != NULL) {
+        TkyBuf* b = (TkyBuf*)bval.obj;
+        memcpy(b->data, ptr, len);
+        b->len = len;
+    }
+    return bval;
+}
+
 TkyVal tky_mut_buf_slice(TkyVal buf, int64_t start, int64_t end) {
     if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return tky_str_new("", 0);
     TkyBuf* b = (TkyBuf*)buf.obj;
@@ -5900,6 +6216,22 @@ void tky_cl_fs_stat(TkyVal* dst, const TkyVal* path) {
 
 TkyStatus tky_cl_fs_list_dir_types(const TkyVal* path, TkyOutcome* out) {
     return tky_fs_list_dir_types(*path, out);
+}
+
+TkyStatus tky_cl_fs_list_dir_lstat(const TkyVal* path, TkyOutcome* out) {
+    return tky_fs_list_dir_lstat(*path, out);
+}
+
+void tky_cl_mut_buf_push_str_slice(const TkyVal* buf, const TkyVal* s, int64_t start, int64_t end) {
+    tky_mut_buf_push_str_slice(*buf, *s, start, end);
+}
+
+void tky_cl_mut_buf_push_int(const TkyVal* buf, int64_t n) {
+    tky_mut_buf_push_int(*buf, n);
+}
+
+void tky_cl_mut_buf_from_raw(TkyVal* dst, const uint8_t* ptr, size_t len) {
+    tky_cl_store(dst, tky_mut_buf_from_raw(ptr, len));
 }
 
 TkyStatus tky_cl_fs_read_bytes(const TkyVal* path, TkyOutcome* out) {

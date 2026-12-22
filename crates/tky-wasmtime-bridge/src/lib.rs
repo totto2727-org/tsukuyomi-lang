@@ -743,7 +743,7 @@ mod tests {
         let engine = build_engine()?;
         let cache = Mutex::new(ModuleCache::new());
 
-        for (label, pages) in [("128mib", 2048u32), ("4gib", 65536u32)] {
+        for (label, pages) in [("1gib", 16384u32), ("4gib", 65536u32)] {
             let wat = format!(
                 r#"
                 (module
@@ -844,7 +844,7 @@ mod tests {
         let engine = build_engine()?;
         let runtime = build_tokio_runtime()?;
 
-        for (label, pages) in [("128mib", 2048u32), ("4gib", 65536u32)] {
+        for (label, pages) in [("1gib", 16384u32), ("4gib", 65536u32)] {
             let wat = format!(
                 r#"
                 (module
@@ -901,7 +901,7 @@ mod tests {
 
         let initial_oom_wat = r#"
           (module
-            (memory (export "memory") 2049)
+            (memory (export "memory") 16385)
             (func (export "tky_main") (result i32) (i32.const 0))
           )
         "#;
@@ -916,7 +916,7 @@ mod tests {
                 10_000,
                 true,
             ))
-            .expect_err("initial memory > 128 MiB should fail instantiation");
+            .expect_err("initial memory > 1 GiB should fail instantiation");
         assert_eq!(initial_err.kind, ErrorKind::CompileError);
         Ok(())
     }

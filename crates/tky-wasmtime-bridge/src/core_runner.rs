@@ -50,10 +50,20 @@ struct SemaphoreState {
     available: i64,
 }
 
-/// Maximum linear memory a core Wasm module may allocate (128 MiB).
-const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Default maximum linear memory a core Wasm module may allocate (1 GiB).
+const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+const MIN_CORE_MAX_MEMORY_MIB: usize = 16;
+const MAX_CORE_MAX_MEMORY_MIB: usize = 4096;
 /// Maximum table elements a core Wasm module may allocate.
 const DEFAULT_CORE_MAX_TABLE_ELEMENTS: usize = 65_536;
+
+fn resolve_core_max_memory_bytes() -> usize {
+    std::env::var("TKY_WASMTIME_MAX_MEMORY_MIB")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|mib| mib.clamp(MIN_CORE_MAX_MEMORY_MIB, MAX_CORE_MAX_MEMORY_MIB) * 1024 * 1024)
+        .unwrap_or(DEFAULT_CORE_MAX_MEMORY_BYTES)
+}
 
 pub struct CoreHostState {
     rt: Option<TkyExports>,
@@ -75,7 +85,7 @@ pub struct CoreHostState {
 impl CoreHostState {
     pub fn new(args: Vec<String>, capture_stdio: bool) -> Self {
         let limits = StoreLimitsBuilder::new()
-            .memory_size(DEFAULT_CORE_MAX_MEMORY_BYTES)
+            .memory_size(resolve_core_max_memory_bytes())
             .table_elements(DEFAULT_CORE_MAX_TABLE_ELEMENTS)
             .instances(8)
             .memories(4)
