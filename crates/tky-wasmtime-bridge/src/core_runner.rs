@@ -50,8 +50,10 @@ struct SemaphoreState {
     available: i64,
 }
 
-/// Maximum linear memory a core Wasm module may allocate (128 MiB).
-const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum linear memory a core Wasm module may allocate by default (128 MiB).
+pub const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Upper bound accepted by `--max-memory-mib` for trusted self-hosting runs (4 GiB).
+pub const MAX_CORE_MEMORY_MIB: usize = 4096;
 /// Maximum table elements a core Wasm module may allocate.
 const DEFAULT_CORE_MAX_TABLE_ELEMENTS: usize = 65_536;
 
@@ -74,8 +76,16 @@ pub struct CoreHostState {
 
 impl CoreHostState {
     pub fn new(args: Vec<String>, capture_stdio: bool) -> Self {
+        Self::with_max_memory_bytes(args, capture_stdio, DEFAULT_CORE_MAX_MEMORY_BYTES)
+    }
+
+    pub fn with_max_memory_bytes(
+        args: Vec<String>,
+        capture_stdio: bool,
+        max_memory_bytes: usize,
+    ) -> Self {
         let limits = StoreLimitsBuilder::new()
-            .memory_size(DEFAULT_CORE_MAX_MEMORY_BYTES)
+            .memory_size(max_memory_bytes)
             .table_elements(DEFAULT_CORE_MAX_TABLE_ELEMENTS)
             .instances(8)
             .memories(4)
@@ -2396,6 +2406,27 @@ pub async fn run_core_module_async(
     fuel_yield_interval: u64,
     capture_stdio: bool,
 ) -> Result<CoreRunResponse, BridgeError> {
+    run_core_module_async_with_memory_limit(
+        engine,
+        module,
+        entry,
+        args,
+        fuel_yield_interval,
+        capture_stdio,
+        DEFAULT_CORE_MAX_MEMORY_BYTES,
+    )
+    .await
+}
+
+pub async fn run_core_module_async_with_memory_limit(
+    engine: &Engine,
+    module: &Module,
+    entry: &str,
+    args: Vec<String>,
+    fuel_yield_interval: u64,
+    capture_stdio: bool,
+    max_memory_bytes: usize,
+) -> Result<CoreRunResponse, BridgeError> {
     let started = Instant::now();
     let entry_name = resolve_entry_name(module, entry)?;
     let mut linker = Linker::new(engine);
@@ -2406,7 +2437,10 @@ pub async fn run_core_module_async(
     } else {
         fuel_yield_interval
     };
-    let mut store = Store::new(engine, CoreHostState::new(args, capture_stdio));
+    let mut store = Store::new(
+        engine,
+        CoreHostState::with_max_memory_bytes(args, capture_stdio, max_memory_bytes),
+    );
     store.limiter(|state| &mut state.limits);
     store
         .set_fuel(DEFAULT_CORE_FUEL_LIMIT)
@@ -2543,6 +2577,26 @@ pub fn run_core_module(
     fuel_yield_interval: i64,
     capture_stdio: bool,
 ) -> Result<CoreRunResponse, BridgeError> {
+    run_core_module_with_memory_limit(
+        engine,
+        wasm_path,
+        entry,
+        args,
+        fuel_yield_interval,
+        capture_stdio,
+        DEFAULT_CORE_MAX_MEMORY_BYTES,
+    )
+}
+
+pub fn run_core_module_with_memory_limit(
+    engine: &Engine,
+    wasm_path: &str,
+    entry: &str,
+    args: Vec<String>,
+    fuel_yield_interval: i64,
+    capture_stdio: bool,
+    max_memory_bytes: usize,
+) -> Result<CoreRunResponse, BridgeError> {
     if wasm_path.trim().is_empty() {
         return Err(BridgeError::invalid_input("wasm_path must not be empty"));
     }
@@ -2556,13 +2610,14 @@ pub fn run_core_module(
         DEFAULT_FUEL_YIELD_INTERVAL
     };
     let runtime = build_tokio_runtime()?;
-    runtime.block_on(run_core_module_async(
+    runtime.block_on(run_core_module_async_with_memory_limit(
         engine,
         &module,
         entry,
         args,
         yield_interval,
         capture_stdio,
+        max_memory_bytes,
     ))
 }
 
