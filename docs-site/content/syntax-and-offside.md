@@ -87,6 +87,36 @@ pub fn statusLabel st =
     | Cancelled reason -> "キャンセル: " ++ reason
 ```
 
+### パターンガード（`when`） {#match-when-guards}
+
+`match` と `|> catch` では、パターンの後に `when` と `Bool` 型の条件式を書けます。この条件式をガードと呼びます。パターンが一致したときだけ、そのパターンが束縛した変数を使ってガードを評価します。`false` なら次のアームを試します。
+
+`match` では、ガードのないアームだけですべての入力を網羅する必要があります。次の例では、1 万円未満の支払いを 2 つ目の `Paid yen` が受け持ちます。
+
+```tky
+pub fn statusTier : Status -> String
+pub fn statusTier st =
+  match st with
+    | Pending -> "待機中"
+    | Paid yen when yen >= 10000 -> "高額支払済: " ++ @int.toString yen
+    | Paid yen -> "支払済: " ++ @int.toString yen
+    | Cancelled reason -> "キャンセル: " ++ reason
+```
+
+`|> catch` では、処理するエラーをガードで絞り込めます。どのアームもエラーを処理しなければ、元のエラーをそのまま再送出します。次の例では、コードが 404 の場合だけエラーを `"not found"` に置き換えます。それ以外の `HttpError` は呼び出し元に伝わるため、関数の型に `! [HttpError]` が残ります。
+
+```tky
+pub error HttpError {
+  code : Int
+}
+
+pub fn recoverNotFound : (Unit -> String ! [HttpError]) -> String ! [HttpError]
+pub fn recoverNotFound action =
+  action ()
+    |> catch
+      | HttpError { code } when code == 404 -> "not found"
+```
+
 ## 閉じた匿名レコード {#anonymous-records}
 
 1 回きりの集計結果や API 応答は、事前に `record` 名を宣言せず閉じた匿名レコード `{ field : Type, ... }` で表現できます。フィールド順の違いは同じ型として扱われ、余計なフィールドの混入は型エラーになります。
@@ -176,8 +206,8 @@ pub fn computeDiscount price =
 ```text
 pub   all   type   record   deriving   error   capability   layer
 fn    test  let    if       then       else    match        with
-raise catch true   false    where      requires ensures     todo
-handle      foreign  comptime  and     or      not
+when  raise catch  true     false      where   requires     ensures
+todo  handle       foreign  comptime   and     or           not
 ```
 
 > [!TIP]

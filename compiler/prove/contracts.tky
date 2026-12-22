@@ -385,6 +385,41 @@ fn evalBlockToPropIn ws pkgId pnames ptys stmts i n env depth visited =
           exprToPropIn ws pkgId pnames ptys e env depth visited
         else (false, PTrue)
 
+fn matchArmsToPropIn :
+  @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> LinExpr -> List @syn.MatchArm ->
+  Int -> Int -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop)
+fn matchArmsToPropIn ws pkgId pnames ptys sl arms i n env depth visited =
+  if i >= n then (false, PTrue)
+  else
+    let arm = @list.get arms i
+    let armEnv = cloneLinMap env
+    let (okPat, patP, isTotal) =
+      match arm.pat with
+        | @syn.PatWild _ -> (true, PTrue, true)
+        | @syn.PatVar v _ ->
+          let _ = if v != "_" then @mutableMap.set armEnv v sl else ()
+          (true, PTrue, true)
+        | @syn.PatInt k _ -> (true, PEq sl (linConst k), false)
+        | _ -> (false, PTrue, false)
+    if not okPat then (false, PTrue)
+    else
+      let (okCond, condP, unconditional) =
+        if arm.hasGuard then
+          let (okG, gp) = exprToPropIn ws pkgId pnames ptys arm.guard armEnv depth visited
+          if not okG then (false, PTrue, false)
+          else (true, if isTotal then gp else PAnd patP gp, false)
+        else
+          (true, patP, isTotal)
+      if not okCond then (false, PTrue)
+      else
+        let (okB, bodyP) = exprToPropIn ws pkgId pnames ptys arm.body armEnv depth visited
+        if not okB then (false, PTrue)
+        else if unconditional then (true, bodyP)
+        else
+          let (okRest, restP) = matchArmsToPropIn ws pkgId pnames ptys sl arms (i + 1) n env depth visited
+          if not okRest then (false, PTrue)
+          else (true, POr (PAnd condP bodyP) (PAnd (PNot condP) restP))
+
 fn exprToPropIn : @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> @syn.Expr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop)
 fn exprToPropIn ws pkgId pnames ptys e env depth visited =
   match e with
@@ -429,6 +464,10 @@ fn exprToPropIn ws pkgId pnames ptys e env depth visited =
       else (false, PTrue)
     | @syn.EBlock stmts _ ->
       evalBlockToPropIn ws pkgId pnames ptys stmts 0 (@list.len stmts) (cloneLinMap env) depth visited
+    | @syn.EMatch scrut arms _ ->
+      let (okS, sl) = exprToLinWithWs ws pkgId pnames ptys scrut env
+      if not okS then (false, PTrue)
+      else matchArmsToPropIn ws pkgId pnames ptys sl arms 0 (@list.len arms) env depth visited
     | @syn.EApp callee args _ ->
       if depth >= 4 then (false, PTrue)
       else
@@ -809,7 +848,7 @@ fn checkExprAsReturn ctx e hyps env =
       checkExprAsReturn ctx eb eh env
     | @syn.EMatch scrut arms _ ->
       let _ = checkExprCalls ctx scrut hyps env
-      let (okS, sl) = exprToLin scrut env
+      let (okS, sl) = exprToLinWithWs ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys scrut env
       checkMatchAsReturn ctx arms 0 (@list.len arms) okS sl hyps env
     | @syn.ERaise inner _ ->
       checkExprCalls ctx inner hyps env
@@ -876,20 +915,92 @@ fn checkBlockAsReturn ctx stmts i n hyps env =
           let _ = checkExprCalls ctx e hyps env
           checkBlockAsReturn ctx stmts (i + 1) n hyps env
 
+fn isParamName : List String -> String -> Int -> Int -> Bool
+fn isParamName ps target i n =
+  if i >= n then false
+  else if @list.get ps i == target then true
+  else isParamName ps target (i + 1) n
+
+fn shadowPatVarsIfNeeded : ContractCtx -> @syn.Pattern -> MutableMap String LinExpr -> MutableMap String LinExpr -> Unit
+fn shadowPatVarsIfNeeded ctx pat outerEnv armEnv =
+  match pat with
+    | @syn.PatVar v _ ->
+      if v != "_" && (isParamName ctx.finfo.params v 0 (@list.len ctx.finfo.params) || @mutableMap.has outerEnv v) then
+        @mutableMap.set armEnv v (linVar (freshTmpVar ctx "pat"))
+      else ()
+    | @syn.PatTuple ps _ -> shadowPatVarListIfNeeded ctx ps 0 (@list.len ps) outerEnv armEnv
+    | @syn.PatCtor _ ps _ -> shadowPatVarListIfNeeded ctx ps 0 (@list.len ps) outerEnv armEnv
+    | @syn.PatRecord _ fps _ -> shadowFieldPatVarsIfNeeded ctx fps 0 (@list.len fps) outerEnv armEnv
+    | @syn.PatAnonRecord fps _ -> shadowFieldPatVarsIfNeeded ctx fps 0 (@list.len fps) outerEnv armEnv
+    | _ -> ()
+
+fn shadowPatVarListIfNeeded : ContractCtx -> List @syn.Pattern -> Int -> Int -> MutableMap String LinExpr -> MutableMap String LinExpr -> Unit
+fn shadowPatVarListIfNeeded ctx ps i n outerEnv armEnv =
+  if i >= n then ()
+  else
+    let _ = shadowPatVarsIfNeeded ctx (@list.get ps i) outerEnv armEnv
+    shadowPatVarListIfNeeded ctx ps (i + 1) n outerEnv armEnv
+
+fn shadowFieldPatVarsIfNeeded : ContractCtx -> List @syn.FieldPat -> Int -> Int -> MutableMap String LinExpr -> MutableMap String LinExpr -> Unit
+fn shadowFieldPatVarsIfNeeded ctx fps i n outerEnv armEnv =
+  if i >= n then ()
+  else
+    let fp = @list.get fps i
+    let _ =
+      if fp.hasSub then shadowPatVarsIfNeeded ctx fp.sub outerEnv armEnv
+      else if fp.name != "_" && (isParamName ctx.finfo.params fp.name 0 (@list.len ctx.finfo.params) || @mutableMap.has outerEnv fp.name) then
+        @mutableMap.set armEnv fp.name (linVar (freshTmpVar ctx "pat"))
+      else ()
+    shadowFieldPatVarsIfNeeded ctx fps (i + 1) n outerEnv armEnv
+
 fn checkMatchAsReturn : ContractCtx -> List @syn.MatchArm -> Int -> Int -> Bool -> LinExpr -> List Prop -> MutableMap String LinExpr -> Unit
 fn checkMatchAsReturn ctx arms i n okS sl hyps env =
   if i >= n then ()
   else
     let arm = @list.get arms i
-    let (armHyps, nextHyps) =
+    let armEnv = cloneLinMap env
+    let patHyps =
       match arm.pat with
+        | @syn.PatVar v _ ->
+          if v != "_" then
+            if okS then
+              let _ = @mutableMap.set armEnv v sl
+              if isParamName ctx.finfo.params v 0 (@list.len ctx.finfo.params) || @mutableMap.has env v then
+                hyps
+              else
+                appendProps hyps (PEq (linVar v) sl)
+            else
+              let _ = @mutableMap.set armEnv v (linVar (freshTmpVar ctx "pat"))
+              hyps
+          else hyps
         | @syn.PatInt k _ ->
-          if okS then
-            (appendProps hyps (PEq sl (linConst k)), appendProps hyps (PNeq sl (linConst k)))
-          else
-            (hyps, hyps)
-        | _ -> (hyps, hyps)
-    let _ = checkExprAsReturn ctx arm.body armHyps env
+          if okS then appendProps hyps (PEq sl (linConst k)) else hyps
+        | _ ->
+          let _ = shadowPatVarsIfNeeded ctx arm.pat env armEnv
+          hyps
+    let (armHyps, nextHyps) =
+      if arm.hasGuard then
+        let _ = checkExprCalls ctx arm.guard patHyps armEnv
+        let (okG, gp) = exprToPropWithParams ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys arm.guard armEnv
+        let ah = if okG then appendProps patHyps gp else patHyps
+        let nh =
+          if okG then
+            match arm.pat with
+              | @syn.PatWild _ -> appendProps hyps (PNot gp)
+              | @syn.PatVar _ _ -> appendProps hyps (PNot gp)
+              | @syn.PatInt k _ ->
+                if okS then appendProps hyps (POr (PNeq sl (linConst k)) (PNot gp)) else hyps
+              | _ -> hyps
+          else hyps
+        (ah, nh)
+      else
+        let nh =
+          match arm.pat with
+            | @syn.PatInt k _ ->
+              if okS then appendProps hyps (PNeq sl (linConst k)) else hyps
+            | _ -> hyps
+        (patHyps, nh)
+    let _ = checkExprAsReturn ctx arm.body armHyps armEnv
     checkMatchAsReturn ctx arms (i + 1) n okS sl nextHyps env
 
 fn checkCatchArmsAsReturn : ContractCtx -> List @syn.MatchArm -> Int -> Int -> List Prop -> MutableMap String LinExpr -> Unit
@@ -897,7 +1008,15 @@ fn checkCatchArmsAsReturn ctx arms i n hyps env =
   if i >= n then ()
   else
     let arm = @list.get arms i
-    let _ = checkExprAsReturn ctx arm.body hyps env
+    let armEnv = cloneLinMap env
+    let _ = shadowPatVarsIfNeeded ctx arm.pat env armEnv
+    let armHyps =
+      if arm.hasGuard then
+        let _ = checkExprCalls ctx arm.guard hyps armEnv
+        let (okG, gp) = exprToPropWithParams ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys arm.guard armEnv
+        if okG then appendProps hyps gp else hyps
+      else hyps
+    let _ = checkExprAsReturn ctx arm.body armHyps armEnv
     checkCatchArmsAsReturn ctx arms (i + 1) n hyps env
 
 fn checkCallParamRefis : ContractCtx -> @typ.FnInfo -> List String -> List @typ.Ty -> Int -> Int -> @syn.Span -> List Prop -> MutableMap String LinExpr -> Unit
@@ -1025,11 +1144,70 @@ fn checkBlockCalls ctx stmts i n hyps env =
         let _ = checkExprCalls ctx e hyps env
         checkBlockCalls ctx stmts (i + 1) n hyps env
 
+fn checkMatchCalls : ContractCtx -> List @syn.MatchArm -> Int -> Int -> Bool -> LinExpr -> List Prop -> MutableMap String LinExpr -> Unit
+fn checkMatchCalls ctx arms i n okS sl hyps env =
+  if i >= n then ()
+  else
+    let arm = @list.get arms i
+    let armEnv = cloneLinMap env
+    let patHyps =
+      match arm.pat with
+        | @syn.PatVar v _ ->
+          if v != "_" then
+            if okS then
+              let _ = @mutableMap.set armEnv v sl
+              if isParamName ctx.finfo.params v 0 (@list.len ctx.finfo.params) || @mutableMap.has env v then
+                hyps
+              else
+                appendProps hyps (PEq (linVar v) sl)
+            else
+              let _ = @mutableMap.set armEnv v (linVar (freshTmpVar ctx "pat"))
+              hyps
+          else hyps
+        | @syn.PatInt k _ ->
+          if okS then appendProps hyps (PEq sl (linConst k)) else hyps
+        | _ ->
+          let _ = shadowPatVarsIfNeeded ctx arm.pat env armEnv
+          hyps
+    let (armHyps, nextHyps) =
+      if arm.hasGuard then
+        let _ = checkExprCalls ctx arm.guard patHyps armEnv
+        let (okG, gp) = exprToPropWithParams ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys arm.guard armEnv
+        let ah = if okG then appendProps patHyps gp else patHyps
+        let nh =
+          if okG then
+            match arm.pat with
+              | @syn.PatWild _ -> appendProps hyps (PNot gp)
+              | @syn.PatVar _ _ -> appendProps hyps (PNot gp)
+              | @syn.PatInt k _ ->
+                if okS then appendProps hyps (POr (PNeq sl (linConst k)) (PNot gp)) else hyps
+              | _ -> hyps
+          else hyps
+        (ah, nh)
+      else
+        let nh =
+          match arm.pat with
+            | @syn.PatInt k _ ->
+              if okS then appendProps hyps (PNeq sl (linConst k)) else hyps
+            | _ -> hyps
+        (patHyps, nh)
+    let _ = checkExprCalls ctx arm.body armHyps armEnv
+    checkMatchCalls ctx arms (i + 1) n okS sl nextHyps env
+
 fn checkArmsCalls : ContractCtx -> List @syn.MatchArm -> Int -> Int -> List Prop -> MutableMap String LinExpr -> Unit
 fn checkArmsCalls ctx arms i n hyps env =
   if i >= n then ()
   else
-    let _ = checkExprCalls ctx (@list.get arms i).body hyps env
+    let arm = @list.get arms i
+    let armEnv = cloneLinMap env
+    let _ = shadowPatVarsIfNeeded ctx arm.pat env armEnv
+    let armHyps =
+      if arm.hasGuard then
+        let _ = checkExprCalls ctx arm.guard hyps armEnv
+        let (okG, gp) = exprToPropWithParams ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys arm.guard armEnv
+        if okG then appendProps hyps gp else hyps
+      else hyps
+    let _ = checkExprCalls ctx arm.body armHyps armEnv
     checkArmsCalls ctx arms (i + 1) n hyps env
 
 fn checkHandleArmsCalls : ContractCtx -> List @syn.HandleOpArm -> Int -> Int -> List Prop -> MutableMap String LinExpr -> Unit
@@ -1097,7 +1275,8 @@ fn checkExprCalls ctx e hyps env =
     | @syn.ELam _ body _ -> checkExprCalls ctx body hyps env
     | @syn.EMatch scrut arms _ ->
       let _ = checkExprCalls ctx scrut hyps env
-      checkArmsCalls ctx arms 0 (@list.len arms) hyps env
+      let (okS, sl) = exprToLinWithWs ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys scrut env
+      checkMatchCalls ctx arms 0 (@list.len arms) okS sl hyps env
     | @syn.ECatch inner arms _ ->
       let _ = checkExprCalls ctx inner hyps env
       checkArmsCalls ctx arms 0 (@list.len arms) hyps env
@@ -1367,6 +1546,7 @@ fn scanEscapedArms ws pkgId arms i n shadow escaped =
     let arm = @list.get arms i
     let armShadow = cloneShadowMap shadow
     let _ = bindShadowPat armShadow arm.pat
+    let _ = if arm.hasGuard then scanEscapedExpr ws pkgId arm.guard armShadow escaped else ()
     let _ = scanEscapedExpr ws pkgId arm.body armShadow escaped
     scanEscapedArms ws pkgId arms (i + 1) n shadow escaped
 

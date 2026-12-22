@@ -6,25 +6,369 @@ pub mod server;
 pub mod tls_roots;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char};
 
 use serde::Serialize;
 
-use crate::client::{HttpSendRequest, clear_client_pool, execute_http_send, shared_runtime};
+use crate::client::{
+    HttpSendRequest, clear_client_pool, execute_http_send, execute_http_send_raw, shared_runtime,
+};
 use crate::proxy::{ProxyStartRequest, close_loopback_proxy, proxy_stats, start_loopback_proxy};
 use crate::security::{BridgeError, ErrorKind};
 use crate::server::{
-    ServerRespondRequest, ServerRouteRequest, ServerStartRequest, add_server_route,
-    close_loopback_server, generate_loopback_ca_and_cert, poll_server_request,
-    respond_server_request, server_stats, start_loopback_server,
+    RawServerRespond, ServerRespondRequest, ServerRouteRequest, ServerStartRequest,
+    add_server_route, close_loopback_server, generate_loopback_ca_and_cert, poll_server_request,
+    poll_server_request_raw, respond_server_request, respond_server_request_raw, server_stats,
+    start_loopback_server,
 };
 
 const STATUS_OK: i32 = 0;
 const STATUS_ERR: i32 = -1;
 const MAX_INPUT_JSON_BYTES: usize = 32 * 1024 * 1024;
+const BIN_WIRE_VERSION: u8 = 1;
 
 thread_local! {
     static LAST_JSON: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_BIN: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
+}
+
+struct BinReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, BridgeError> {
+        let b = *self.bytes.get(self.pos).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "truncated binary frame (u8)")
+        })?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, BridgeError> {
+        let end = self.pos.checked_add(2).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "binary frame overflow (u16)")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "truncated binary frame (u16)")
+        })?;
+        self.pos = end;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, BridgeError> {
+        let end = self.pos.checked_add(4).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "binary frame overflow (u32)")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "truncated binary frame (u32)")
+        })?;
+        self.pos = end;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, BridgeError> {
+        let end = self.pos.checked_add(8).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "binary frame overflow (u64)")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "truncated binary frame (u64)")
+        })?;
+        self.pos = end;
+        Ok(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], BridgeError> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "binary frame overflow (bytes)")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            BridgeError::new(ErrorKind::InvalidInput, "truncated binary frame (bytes)")
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_str_u16(&mut self) -> Result<String, BridgeError> {
+        let len = self.read_u16()? as usize;
+        let raw = self.read_bytes(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|e| BridgeError::new(ErrorKind::InvalidInput, format!("invalid UTF-8: {e}")))
+    }
+
+    fn read_str_u32(&mut self) -> Result<String, BridgeError> {
+        let len = self.read_u32()? as usize;
+        let raw = self.read_bytes(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_owned)
+            .map_err(|e| BridgeError::new(ErrorKind::InvalidInput, format!("invalid UTF-8: {e}")))
+    }
+
+    fn read_opt_str_u32(&mut self) -> Result<Option<String>, BridgeError> {
+        let len = self.read_u32()? as usize;
+        if len == 0 {
+            return Ok(None);
+        }
+        let raw = self.read_bytes(len)?;
+        std::str::from_utf8(raw)
+            .map(|s| Some(s.to_owned()))
+            .map_err(|e| BridgeError::new(ErrorKind::InvalidInput, format!("invalid UTF-8: {e}")))
+    }
+}
+
+fn bin_put_str_u16(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&bytes[..len]);
+}
+
+fn bin_put_bytes_u32(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = bytes.len().min(u32::MAX as usize);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&bytes[..len]);
+}
+
+fn bin_write_err(out: &mut Vec<u8>, err: &BridgeError) {
+    out.clear();
+    out.push(0);
+    out.extend_from_slice(&err.status().to_le_bytes());
+    bin_put_str_u16(out, err.kind().as_code());
+    bin_put_bytes_u32(out, err.message().as_bytes());
+}
+
+fn bin_write_headers(out: &mut Vec<u8>, headers: &[(String, String)]) {
+    let count = headers.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for (k, v) in &headers[..count] {
+        bin_put_str_u16(out, k);
+        bin_put_bytes_u32(out, v.as_bytes());
+    }
+}
+
+fn decode_http_send_bin(bytes: &[u8]) -> Result<HttpSendRequest, BridgeError> {
+    let mut r = BinReader::new(bytes);
+    let ver = r.read_u8()?;
+    if ver != BIN_WIRE_VERSION {
+        return Err(BridgeError::new(
+            ErrorKind::InvalidInput,
+            format!("unsupported binary wire version {ver}"),
+        ));
+    }
+    let flags = r.read_u8()?;
+    let allow_http2 = (flags & 1) != 0;
+    let ignore_env_proxy = (flags & 2) != 0;
+    let connect_timeout_ms = r.read_u64()?;
+    let total_timeout_ms = r.read_u64()?;
+    let max_redirects = r.read_u32()?;
+    let max_response_body_bytes = r.read_u32()? as usize;
+    let method = r.read_str_u32()?;
+    let url = r.read_str_u32()?;
+    let body = r.read_str_u32()?;
+    let ca_cert_pem = r.read_opt_str_u32()?;
+    let ssl_cert_file = r.read_opt_str_u32()?;
+    let ssl_cert_dir = r.read_opt_str_u32()?;
+    let http_proxy = r.read_opt_str_u32()?;
+    let https_proxy = r.read_opt_str_u32()?;
+    let no_proxy = r.read_opt_str_u32()?;
+    let pool_key = r.read_opt_str_u32()?;
+    let hcount = r.read_u16()? as usize;
+    let mut headers = BTreeMap::new();
+    for _ in 0..hcount {
+        let k = r.read_str_u16()?;
+        let v = r.read_str_u32()?;
+        headers.insert(k, v);
+    }
+    Ok(HttpSendRequest {
+        method,
+        url,
+        headers,
+        body,
+        connect_timeout_ms,
+        total_timeout_ms,
+        max_redirects,
+        max_response_body_bytes,
+        allow_http2,
+        ca_cert_pem,
+        ssl_cert_file,
+        ssl_cert_dir,
+        http_proxy,
+        https_proxy,
+        no_proxy,
+        ignore_env_proxy,
+        pool_key,
+        h2_config: None,
+    })
+}
+
+fn decode_server_respond_bin(bytes: &[u8]) -> Result<RawServerRespond, BridgeError> {
+    let mut r = BinReader::new(bytes);
+    let ver = r.read_u8()?;
+    if ver != BIN_WIRE_VERSION {
+        return Err(BridgeError::new(
+            ErrorKind::InvalidInput,
+            format!("unsupported binary wire version {ver}"),
+        ));
+    }
+    let request_id = r.read_u64()?;
+    let status = r.read_u16()?;
+    let hcount = r.read_u16()? as usize;
+    let mut headers = Vec::with_capacity(hcount);
+    for _ in 0..hcount {
+        let k = r.read_str_u16()?;
+        let v = r.read_str_u32()?;
+        headers.push((k, v));
+    }
+    let blen = r.read_u32()? as usize;
+    let body = r.read_bytes(blen)?.to_vec();
+    Ok(RawServerRespond {
+        request_id,
+        status,
+        headers,
+        body,
+    })
+}
+
+unsafe fn store_tls_bin(out_ptr: *mut *const u8, out_len: *mut usize) -> i32 {
+    LAST_BIN.with(|slot| {
+        let buf = slot.borrow();
+        unsafe {
+            out_ptr.write(buf.as_ptr());
+            out_len.write(buf.len());
+        }
+    });
+    STATUS_OK
+}
+
+/// # Safety
+/// `in_ptr` must be readable for `in_len` bytes when `in_len > 0`. `out_ptr` and `out_len` must be
+/// valid writable pointers. The returned slice remains valid on the calling thread until the next
+/// `*_bin` call on the same thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_http_send_bin(
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return STATUS_ERR;
+    }
+    let res = if in_len > MAX_INPUT_JSON_BYTES {
+        Err(BridgeError::new(
+            ErrorKind::InvalidInput,
+            "binary request exceeds maximum length",
+        ))
+    } else if in_ptr.is_null() {
+        Err(BridgeError::new(ErrorKind::InvalidInput, "in_ptr is null"))
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(in_ptr, in_len) };
+        decode_http_send_bin(bytes).and_then(execute_http_send_raw)
+    };
+    LAST_BIN.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        match res {
+            Ok(resp) => {
+                buf.clear();
+                buf.push(1);
+                buf.extend_from_slice(&resp.status.to_le_bytes());
+                buf.extend_from_slice(&resp.redirect_count.to_le_bytes());
+                buf.push(resp.http_version_code);
+                bin_put_bytes_u32(&mut buf, resp.final_url.as_bytes());
+                bin_write_headers(&mut buf, &resp.headers);
+                bin_put_bytes_u32(&mut buf, &resp.body);
+            }
+            Err(err) => bin_write_err(&mut buf, &err),
+        }
+    });
+    unsafe { store_tls_bin(out_ptr, out_len) }
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid writable pointers. The returned slice remains valid on the
+/// calling thread until the next `*_bin` call on the same thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_server_poll_bin(
+    handle: i64,
+    timeout_ms: i64,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return STATUS_ERR;
+    }
+    let res = poll_server_request_raw(handle, timeout_ms);
+    LAST_BIN.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        match res {
+            Ok(polled) if !polled.has_request => {
+                buf.clear();
+                buf.push(1);
+                buf.push(0);
+            }
+            Ok(polled) => {
+                buf.clear();
+                buf.push(1);
+                buf.push(1);
+                buf.extend_from_slice(&polled.request_id.to_le_bytes());
+                buf.push(polled.http_version_code);
+                bin_put_str_u16(&mut buf, &polled.method);
+                bin_put_bytes_u32(&mut buf, polled.raw_path.as_bytes());
+                bin_write_headers(&mut buf, &polled.headers);
+                bin_put_bytes_u32(&mut buf, &polled.body);
+            }
+            Err(err) => bin_write_err(&mut buf, &err),
+        }
+    });
+    unsafe { store_tls_bin(out_ptr, out_len) }
+}
+
+/// # Safety
+/// `in_ptr` must be readable for `in_len` bytes when `in_len > 0`. `out_ptr` and `out_len` must be
+/// valid writable pointers. The returned slice remains valid on the calling thread until the next
+/// `*_bin` call on the same thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_tls_server_respond_bin(
+    handle: i64,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return STATUS_ERR;
+    }
+    let res = if in_len > MAX_INPUT_JSON_BYTES {
+        Err(BridgeError::new(
+            ErrorKind::InvalidInput,
+            "binary respond exceeds maximum length",
+        ))
+    } else if in_ptr.is_null() {
+        Err(BridgeError::new(ErrorKind::InvalidInput, "in_ptr is null"))
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(in_ptr, in_len) };
+        decode_server_respond_bin(bytes).and_then(|req| respond_server_request_raw(handle, req))
+    };
+    LAST_BIN.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        match res {
+            Ok(()) => {
+                buf.clear();
+                buf.push(1);
+            }
+            Err(err) => bin_write_err(&mut buf, &err),
+        }
+    });
+    unsafe { store_tls_bin(out_ptr, out_len) }
 }
 
 #[derive(Serialize)]
@@ -84,7 +428,7 @@ unsafe fn write_err_buf(err_buf: *mut c_char, err_buf_len: usize, message: &str)
         safe_len -= 1;
     }
     unsafe {
-        let dst = err_buf as *mut u8;
+        let dst = err_buf.cast::<u8>();
         for (i, &b) in bytes[..safe_len].iter().enumerate() {
             dst.add(i).write(if b == 0 { b' ' } else { b });
         }
@@ -132,7 +476,7 @@ unsafe fn buf_to_str<'a>(
             format!("{name} exceeds maximum length ({MAX_INPUT_JSON_BYTES})"),
         ));
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
     if bytes.contains(&0) {
         return Err(BridgeError::new(
             ErrorKind::InvalidInput,
@@ -1282,6 +1626,150 @@ mod tests {
             Ok::<(), String>(())
         })?;
         close_loopback_server(h2_srv.handle).map_err(|e| e.message().to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn binary_wire_ffi_roundtrip_and_concurrent_h2_sharding() -> Result<(), String> {
+        let certs =
+            generate_loopback_ca_and_cert("127.0.0.1").map_err(|e| e.message().to_string())?;
+        let rt = shared_runtime().map_err(|e| e.message().to_string())?;
+        let srv = start_loopback_server(
+            rt,
+            ServerStartRequest {
+                mode: "tky_router".to_string(),
+                port: 0,
+                cert_pem: Some(certs.server_cert_pem),
+                key_pem: Some(certs.server_key_pem),
+                enable_h2: true,
+                stall_tls_handshake_ms: 0,
+                h2_config: None,
+            },
+        )
+        .map_err(|e| e.message().to_string())?;
+
+        // Build binary HTTP request frame
+        let encode_req = |url: &str, ca: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.push(BIN_WIRE_VERSION);
+            b.push(3u8); // allow_http2 | ignore_env_proxy
+            b.extend_from_slice(&5000u64.to_le_bytes());
+            b.extend_from_slice(&5000u64.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes()); // max_redirects=0 fast path
+            b.extend_from_slice(&(1024u32 * 1024).to_le_bytes());
+            bin_put_bytes_u32(&mut b, b"GET");
+            bin_put_bytes_u32(&mut b, url.as_bytes());
+            bin_put_bytes_u32(&mut b, b"");
+            bin_put_bytes_u32(&mut b, ca.as_bytes()); // ca_cert_pem
+            bin_put_bytes_u32(&mut b, b""); // ssl_cert_file
+            bin_put_bytes_u32(&mut b, b""); // ssl_cert_dir
+            bin_put_bytes_u32(&mut b, b""); // http_proxy
+            bin_put_bytes_u32(&mut b, b""); // https_proxy
+            bin_put_bytes_u32(&mut b, b""); // no_proxy
+            bin_put_bytes_u32(&mut b, b"bin-test"); // pool_key
+            b.extend_from_slice(&1u16.to_le_bytes());
+            bin_put_str_u16(&mut b, "x-bin");
+            bin_put_bytes_u32(&mut b, b"ok");
+            b
+        };
+
+        let srv_handle = srv.handle;
+        let srv_thread = std::thread::spawn(move || -> Result<(), String> {
+            for _ in 0..8 {
+                let mut op: *const u8 = std::ptr::null();
+                let mut ol: usize = 0;
+                let rc = unsafe { tky_tls_server_poll_bin(srv_handle, 5000, &mut op, &mut ol) };
+                if rc != 0 {
+                    return Err("poll_bin returned error".to_string());
+                }
+                let slice = unsafe { std::slice::from_raw_parts(op, ol) };
+                if slice.len() < 2 || slice[0] != 1 || slice[1] != 1 {
+                    return Err("expected polled request".to_string());
+                }
+                let req_id = u64::from_le_bytes(
+                    slice[2..10]
+                        .try_into()
+                        .map_err(|_| "bad req_id slice".to_string())?,
+                );
+                let mut rb = Vec::new();
+                rb.push(BIN_WIRE_VERSION);
+                rb.extend_from_slice(&req_id.to_le_bytes());
+                rb.extend_from_slice(&200u16.to_le_bytes());
+                rb.extend_from_slice(&1u16.to_le_bytes());
+                bin_put_str_u16(&mut rb, "x-srv");
+                bin_put_bytes_u32(&mut rb, b"bin");
+                bin_put_bytes_u32(&mut rb, b"hello-bin");
+                let mut rop: *const u8 = std::ptr::null();
+                let mut rol: usize = 0;
+                let rrc = unsafe {
+                    tky_tls_server_respond_bin(
+                        srv_handle,
+                        rb.as_ptr(),
+                        rb.len(),
+                        &mut rop,
+                        &mut rol,
+                    )
+                };
+                if rrc != 0 {
+                    return Err("respond_bin returned error".to_string());
+                }
+                let rslice = unsafe { std::slice::from_raw_parts(rop, rol) };
+                if rslice != [1u8] {
+                    return Err(format!("unexpected respond_bin reply: {rslice:?}"));
+                }
+            }
+            Ok(())
+        });
+
+        let mut clients = Vec::new();
+        for i in 0..8 {
+            let req = encode_req(&format!("{}/b/{i}", srv.base_url), &certs.ca_cert_pem);
+            clients.push(std::thread::spawn(move || -> Result<(), String> {
+                let mut op: *const u8 = std::ptr::null();
+                let mut ol: usize = 0;
+                let rc =
+                    unsafe { tky_tls_http_send_bin(req.as_ptr(), req.len(), &mut op, &mut ol) };
+                if rc != 0 {
+                    return Err("send_bin returned error".to_string());
+                }
+                let slice = unsafe { std::slice::from_raw_parts(op, ol) };
+                let mut r = BinReader::new(slice);
+                let ok = r.read_u8().map_err(|e| e.message().to_string())?;
+                let status = r.read_u16().map_err(|e| e.message().to_string())?;
+                let _redir = r.read_u32().map_err(|e| e.message().to_string())?;
+                let ver = r.read_u8().map_err(|e| e.message().to_string())?;
+                let _furl = r.read_str_u32().map_err(|e| e.message().to_string())?;
+                let hcnt = r.read_u16().map_err(|e| e.message().to_string())?;
+                for _ in 0..hcnt {
+                    let _ = r.read_str_u16().map_err(|e| e.message().to_string())?;
+                    let _ = r.read_str_u32().map_err(|e| e.message().to_string())?;
+                }
+                let body = r.read_str_u32().map_err(|e| e.message().to_string())?;
+                if ok != 1 || status != 200 || ver != 2 || body != "hello-bin" {
+                    return Err(format!(
+                        "bad reply: ok={ok} status={status} ver={ver} body={body}"
+                    ));
+                }
+                Ok(())
+            }));
+        }
+        for c in clients {
+            c.join().map_err(|_| "client panic".to_string())??;
+        }
+        srv_thread
+            .join()
+            .map_err(|_| "server panic".to_string())??;
+
+        // Error frame test
+        let bad = encode_req("file:///etc/passwd", "");
+        let mut op: *const u8 = std::ptr::null();
+        let mut ol: usize = 0;
+        let rc = unsafe { tky_tls_http_send_bin(bad.as_ptr(), bad.len(), &mut op, &mut ol) };
+        assert_eq!(rc, 0);
+        let eslice = unsafe { std::slice::from_raw_parts(op, ol) };
+        assert_eq!(eslice[0], 0);
+
+        close_loopback_server(srv.handle).map_err(|e| e.message().to_string())?;
         Ok(())
     }
 }

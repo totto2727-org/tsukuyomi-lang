@@ -3,8 +3,8 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -221,29 +221,62 @@ enum RouteKind {
     StreamBytes,
 }
 
-struct PolledRequest {
-    request_id: u64,
-    method: String,
-    raw_path: String,
-    http_version: String,
-    headers: BTreeMap<String, String>,
-    body: String,
-    responder: oneshot::Sender<ServerRespondRequest>,
+const IN_FLIGHT_SHARDS: usize = 16;
+const H2_SERVER_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
+const H2_SERVER_INITIAL_CONN_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+#[cfg(unix)]
+fn ignore_sigpipe_once() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    let _ = INIT.get_or_init(|| {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            let _ = signal(13, 1);
+        }
+    });
 }
 
-struct PendingQueue {
-    items: VecDeque<PolledRequest>,
-    in_flight: HashMap<u64, oneshot::Sender<ServerRespondRequest>>,
-    next_req_id: u64,
-    closed: bool,
+#[derive(Debug, Clone)]
+pub struct RawServerRespond {
+    pub request_id: u64,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
+
+#[derive(Debug, Clone)]
+pub struct RawPolledRequest {
+    pub has_request: bool,
+    pub request_id: u64,
+    pub http_version_code: u8,
+    pub method: String,
+    pub raw_path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+struct PolledRequest {
+    request_id: u64,
+    http_version_code: u8,
+    method: String,
+    raw_path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+type InFlightShard = Mutex<HashMap<u64, oneshot::Sender<RawServerRespond>>>;
 
 struct SharedServerState {
     mode_tky_router: bool,
     h2_cfg: Http2HardeningConfig,
     routes: Mutex<HashMap<String, RouteSpec>>,
-    pending_mu: Mutex<PendingQueue>,
-    pending_cv: Condvar,
+    next_req_id: AtomicU64,
+    closed: AtomicBool,
+    incoming_mu: Mutex<VecDeque<PolledRequest>>,
+    incoming_cv: Condvar,
+    in_flight: [InFlightShard; IN_FLIGHT_SHARDS],
     accepted_connections: AtomicU64,
     total_requests: AtomicU64,
     h1_requests: AtomicU64,
@@ -251,6 +284,10 @@ struct SharedServerState {
     rejected_rapid_resets: AtomicU64,
     rejected_header_floods: AtomicU64,
     shutdown: Notify,
+}
+
+fn new_in_flight_shards() -> [InFlightShard; IN_FLIGHT_SHARDS] {
+    std::array::from_fn(|_| Mutex::new(HashMap::new()))
 }
 
 struct ServerInstance {
@@ -271,16 +308,16 @@ impl ServerRegistry {
     }
 }
 
-static SERVER_REGISTRY: OnceLock<Mutex<ServerRegistry>> = OnceLock::new();
+static SERVER_REGISTRY: OnceLock<RwLock<ServerRegistry>> = OnceLock::new();
 
-fn server_registry() -> &'static Mutex<ServerRegistry> {
-    SERVER_REGISTRY.get_or_init(|| Mutex::new(ServerRegistry::new()))
+fn server_registry() -> &'static RwLock<ServerRegistry> {
+    SERVER_REGISTRY.get_or_init(|| RwLock::new(ServerRegistry::new()))
 }
 
 fn get_server_state(handle: i64) -> Result<Arc<SharedServerState>, BridgeError> {
     let reg = server_registry()
-        .lock()
-        .map_err(|_| BridgeError::new(ErrorKind::ServerError, "server registry mutex poisoned"))?;
+        .read()
+        .map_err(|_| BridgeError::new(ErrorKind::ServerError, "server registry lock poisoned"))?;
     reg.servers
         .get(&handle)
         .map(|inst| Arc::clone(&inst.state))
@@ -306,17 +343,38 @@ fn build_header_map(src: &BTreeMap<String, String>) -> HeaderMap {
     out
 }
 
-fn headers_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+fn build_header_map_vec(src: &[(String, String)]) -> HeaderMap {
+    let mut out = HeaderMap::with_capacity(src.len());
+    for (k, v) in src {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            out.insert(name, val);
+        }
+    }
+    out
+}
+
+fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len());
     for (k, v) in headers {
         let key = k.as_str().to_ascii_lowercase();
         let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
-        out.entry(key)
-            .and_modify(|existing: &mut String| {
-                existing.push_str(", ");
-                existing.push_str(&val);
-            })
-            .or_insert(val);
+        if let Some((_, existing)) = out.iter_mut().find(|(ek, _)| ek == &key) {
+            existing.push_str(", ");
+            existing.push_str(&val);
+        } else {
+            out.push((key, val));
+        }
+    }
+    out
+}
+
+fn headers_vec_to_btree(src: Vec<(String, String)>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in src {
+        out.insert(k, v);
     }
     out
 }
@@ -334,12 +392,12 @@ async fn handle_server_request(
 ) -> Result<Response<BoxBody<Bytes, io::Error>>, Infallible> {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
     let version = req.version();
-    let http_version = if version == Version::HTTP_2 {
+    let (http_version, http_version_code) = if version == Version::HTTP_2 {
         state.h2_requests.fetch_add(1, Ordering::Relaxed);
-        "HTTP/2"
+        ("HTTP/2", 2u8)
     } else {
         state.h1_requests.fetch_add(1, Ordering::Relaxed);
-        "HTTP/1.1"
+        ("HTTP/1.1", 1u8)
     };
 
     if req.headers().len() > state.h2_cfg.max_header_count as usize
@@ -361,55 +419,77 @@ async fn handle_server_request(
         .unwrap_or("/")
         .to_string();
     let path_only = req.uri().path().to_string();
-    let req_headers = headers_to_btree(req.headers());
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => Bytes::new(),
+    let req_headers_vec = headers_to_vec(req.headers());
+    let body_vec = if hyper::body::Body::is_end_stream(req.body()) {
+        Vec::new()
+    } else {
+        match req.into_body().collect().await {
+            Ok(collected) => collected.to_bytes().to_vec(),
+            Err(_) => Vec::new(),
+        }
     };
-    let req_body = String::from_utf8_lossy(&body_bytes).into_owned();
 
     if state.mode_tky_router {
+        if state.closed.load(Ordering::Acquire) {
+            let resp = Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(empty_body(Bytes::from_static(b"server closing")))
+                .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())));
+            return Ok(resp);
+        }
+        let req_id = state.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let shard_idx = (req_id as usize) & (IN_FLIGHT_SHARDS - 1);
         let (tx, rx) = oneshot::channel();
-        {
-            if let Ok(mut q) = state.pending_mu.lock() {
-                if q.closed {
-                    let resp = Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .body(empty_body(Bytes::from_static(b"server closing")))
-                        .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())));
-                    return Ok(resp);
+        if let Ok(mut shard) = state.in_flight[shard_idx].lock() {
+            shard.insert(req_id, tx);
+        }
+        if let Ok(mut q) = state.incoming_mu.lock() {
+            if state.closed.load(Ordering::Acquire) {
+                drop(q);
+                if let Ok(mut shard) = state.in_flight[shard_idx].lock() {
+                    shard.remove(&req_id);
                 }
-                let req_id = q.next_req_id;
-                q.next_req_id = req_id.saturating_add(1);
-                q.items.push_back(PolledRequest {
-                    request_id: req_id,
-                    method,
-                    raw_path,
-                    http_version: http_version.to_string(),
-                    headers: req_headers,
-                    body: req_body,
-                    responder: tx,
-                });
-                state.pending_cv.notify_one();
+                let resp = Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(empty_body(Bytes::from_static(b"server closing")))
+                    .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())));
+                return Ok(resp);
             }
+            q.push_back(PolledRequest {
+                request_id: req_id,
+                http_version_code,
+                method,
+                raw_path,
+                headers: req_headers_vec,
+                body: body_vec,
+            });
+            state.incoming_cv.notify_one();
         }
         return match tokio::time::timeout(Duration::from_secs(30), rx).await {
             Ok(Ok(reply)) => {
                 let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::OK);
                 let mut builder = Response::builder().status(status);
                 if let Some(hm) = builder.headers_mut() {
-                    *hm = build_header_map(&reply.headers);
+                    *hm = build_header_map_vec(&reply.headers);
                 }
                 Ok(builder
-                    .body(empty_body(Bytes::from(reply.body.into_bytes())))
+                    .body(empty_body(Bytes::from(reply.body)))
                     .unwrap_or_else(|_| Response::new(empty_body(Bytes::new()))))
             }
-            _ => Ok(Response::builder()
-                .status(StatusCode::GATEWAY_TIMEOUT)
-                .body(empty_body(Bytes::from_static(b"router dispatch timeout")))
-                .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())))),
+            _ => {
+                if let Ok(mut shard) = state.in_flight[shard_idx].lock() {
+                    shard.remove(&req_id);
+                }
+                Ok(Response::builder()
+                    .status(StatusCode::GATEWAY_TIMEOUT)
+                    .body(empty_body(Bytes::from_static(b"router dispatch timeout")))
+                    .unwrap_or_else(|_| Response::new(empty_body(Bytes::new()))))
+            }
         };
     }
+
+    let req_headers = headers_vec_to_btree(req_headers_vec);
+    let req_body = String::from_utf8_lossy(&body_vec).into_owned();
 
     let route_opt = state
         .routes
@@ -550,6 +630,8 @@ pub fn start_loopback_server(
     rt: &tokio::runtime::Runtime,
     req: ServerStartRequest,
 ) -> Result<ServerStartResponse, BridgeError> {
+    #[cfg(unix)]
+    ignore_sigpipe_once();
     let h2_cfg = req.h2_config.clone().unwrap_or_default();
     h2_cfg.validate()?;
 
@@ -587,13 +669,11 @@ pub fn start_loopback_server(
         mode_tky_router,
         h2_cfg,
         routes: Mutex::new(HashMap::new()),
-        pending_mu: Mutex::new(PendingQueue {
-            items: VecDeque::new(),
-            in_flight: HashMap::new(),
-            next_req_id: 1,
-            closed: false,
-        }),
-        pending_cv: Condvar::new(),
+        next_req_id: AtomicU64::new(1),
+        closed: AtomicBool::new(false),
+        incoming_mu: Mutex::new(VecDeque::new()),
+        incoming_cv: Condvar::new(),
+        in_flight: new_in_flight_shards(),
         accepted_connections: AtomicU64::new(0),
         total_requests: AtomicU64::new(0),
         h1_requests: AtomicU64::new(0),
@@ -640,7 +720,14 @@ pub fn start_loopback_server(
                                     )
                                     .max_local_error_reset_streams(
                                         conn_state.h2_cfg.max_reset_streams_per_window as usize,
-                                    );
+                                    )
+                                    .initial_stream_window_size(Some(
+                                        H2_SERVER_INITIAL_STREAM_WINDOW_BYTES,
+                                    ))
+                                    .initial_connection_window_size(Some(
+                                        H2_SERVER_INITIAL_CONN_WINDOW_BYTES,
+                                    ))
+                                    .adaptive_window(true);
                                 let svc_state = Arc::clone(&conn_state);
                                 let res = h2_builder
                                     .serve_connection(
@@ -696,8 +783,8 @@ pub fn start_loopback_server(
     });
 
     let mut reg = server_registry()
-        .lock()
-        .map_err(|_| BridgeError::new(ErrorKind::ServerError, "server registry mutex poisoned"))?;
+        .write()
+        .map_err(|_| BridgeError::new(ErrorKind::ServerError, "server registry lock poisoned"))?;
     let id = reg.next_id;
     reg.next_id = id
         .checked_add(1)
@@ -748,46 +835,77 @@ pub fn add_server_route(handle: i64, req: ServerRouteRequest) -> Result<(), Brid
     Ok(())
 }
 
+pub fn poll_server_request_raw(
+    handle: i64,
+    timeout_ms: i64,
+) -> Result<RawPolledRequest, BridgeError> {
+    let state = get_server_state(handle)?;
+    let wait = Duration::from_millis(timeout_ms.max(0) as u64);
+    let polled = {
+        let mut q = state.incoming_mu.lock().map_err(|_| {
+            BridgeError::new(ErrorKind::ServerError, "incoming queue mutex poisoned")
+        })?;
+        if let Some(item) = q.pop_front() {
+            Some(item)
+        } else if wait.is_zero() || state.closed.load(Ordering::Acquire) {
+            None
+        } else {
+            let (mut next_q, _) = state
+                .incoming_cv
+                .wait_timeout_while(q, wait, |queue| {
+                    queue.is_empty() && !state.closed.load(Ordering::Acquire)
+                })
+                .map_err(|_| {
+                    BridgeError::new(ErrorKind::ServerError, "incoming queue condvar poisoned")
+                })?;
+            next_q.pop_front()
+        }
+    };
+    match polled {
+        Some(item) => Ok(RawPolledRequest {
+            has_request: true,
+            request_id: item.request_id,
+            http_version_code: item.http_version_code,
+            method: item.method,
+            raw_path: item.raw_path,
+            headers: item.headers,
+            body: item.body,
+        }),
+        None => Ok(RawPolledRequest {
+            has_request: false,
+            request_id: 0,
+            http_version_code: 1,
+            method: String::new(),
+            raw_path: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }),
+    }
+}
+
 pub fn poll_server_request(
     handle: i64,
     timeout_ms: i64,
 ) -> Result<ServerPollResponse, BridgeError> {
-    let state = get_server_state(handle)?;
-    let wait = Duration::from_millis(timeout_ms.max(0) as u64);
-    let mut q = state
-        .pending_mu
-        .lock()
-        .map_err(|_| BridgeError::new(ErrorKind::ServerError, "pending queue mutex poisoned"))?;
-    let polled = if let Some(item) = q.items.pop_front() {
-        Some(item)
-    } else if wait.is_zero() || q.closed {
-        None
+    let raw = poll_server_request_raw(handle, timeout_ms)?;
+    if raw.has_request {
+        let ver = if raw.http_version_code == 2 {
+            "HTTP/2"
+        } else {
+            "HTTP/1.1"
+        };
+        Ok(ServerPollResponse {
+            ok: true,
+            has_request: true,
+            request_id: raw.request_id,
+            method: raw.method,
+            raw_path: raw.raw_path,
+            http_version: ver.to_string(),
+            headers: headers_vec_to_btree(raw.headers),
+            body: String::from_utf8_lossy(&raw.body).into_owned(),
+        })
     } else {
-        let (next_q, _) = state
-            .pending_cv
-            .wait_timeout_while(q, wait, |queue| queue.items.is_empty() && !queue.closed)
-            .map_err(|_| {
-                BridgeError::new(ErrorKind::ServerError, "pending queue condvar poisoned")
-            })?;
-        q = next_q;
-        q.items.pop_front()
-    };
-    match polled {
-        Some(item) => {
-            let req_id = item.request_id;
-            q.in_flight.insert(req_id, item.responder);
-            Ok(ServerPollResponse {
-                ok: true,
-                has_request: true,
-                request_id: req_id,
-                method: item.method,
-                raw_path: item.raw_path,
-                http_version: item.http_version,
-                headers: item.headers,
-                body: item.body,
-            })
-        }
-        None => Ok(ServerPollResponse {
+        Ok(ServerPollResponse {
             ok: true,
             has_request: false,
             request_id: 0,
@@ -796,17 +914,18 @@ pub fn poll_server_request(
             http_version: String::new(),
             headers: BTreeMap::new(),
             body: String::new(),
-        }),
+        })
     }
 }
 
-pub fn respond_server_request(handle: i64, req: ServerRespondRequest) -> Result<(), BridgeError> {
+pub fn respond_server_request_raw(handle: i64, req: RawServerRespond) -> Result<(), BridgeError> {
     let state = get_server_state(handle)?;
+    let shard_idx = (req.request_id as usize) & (IN_FLIGHT_SHARDS - 1);
     let sender = {
-        let mut q = state.pending_mu.lock().map_err(|_| {
-            BridgeError::new(ErrorKind::ServerError, "pending queue mutex poisoned")
+        let mut shard = state.in_flight[shard_idx].lock().map_err(|_| {
+            BridgeError::new(ErrorKind::ServerError, "in_flight shard mutex poisoned")
         })?;
-        q.in_flight.remove(&req.request_id).ok_or_else(|| {
+        shard.remove(&req.request_id).ok_or_else(|| {
             BridgeError::new(
                 ErrorKind::InvalidInput,
                 format!("unknown pending request_id {}", req.request_id),
@@ -816,6 +935,18 @@ pub fn respond_server_request(handle: i64, req: ServerRespondRequest) -> Result<
     sender
         .send(req)
         .map_err(|_| BridgeError::new(ErrorKind::ServerError, "client disconnected before reply"))
+}
+
+pub fn respond_server_request(handle: i64, req: ServerRespondRequest) -> Result<(), BridgeError> {
+    respond_server_request_raw(
+        handle,
+        RawServerRespond {
+            request_id: req.request_id,
+            status: req.status,
+            headers: req.headers.into_iter().collect(),
+            body: req.body.into_bytes(),
+        },
+    )
 }
 
 pub fn server_stats(handle: i64) -> Result<ServerStatsResponse, BridgeError> {
@@ -833,18 +964,22 @@ pub fn server_stats(handle: i64) -> Result<ServerStatsResponse, BridgeError> {
 
 pub fn close_loopback_server(handle: i64) -> Result<(), BridgeError> {
     let removed = {
-        let mut reg = server_registry().lock().map_err(|_| {
-            BridgeError::new(ErrorKind::ServerError, "server registry mutex poisoned")
+        let mut reg = server_registry().write().map_err(|_| {
+            BridgeError::new(ErrorKind::ServerError, "server registry lock poisoned")
         })?;
         reg.servers.remove(&handle)
     };
     match removed {
         Some(inst) => {
-            if let Ok(mut q) = inst.state.pending_mu.lock() {
-                q.closed = true;
-                q.items.clear();
-                q.in_flight.clear();
-                inst.state.pending_cv.notify_all();
+            inst.state.closed.store(true, Ordering::Release);
+            if let Ok(mut q) = inst.state.incoming_mu.lock() {
+                q.clear();
+                inst.state.incoming_cv.notify_all();
+            }
+            for shard in &inst.state.in_flight {
+                if let Ok(mut map) = shard.lock() {
+                    map.clear();
+                }
             }
             inst.state.shutdown.notify_waiters();
             Ok(())

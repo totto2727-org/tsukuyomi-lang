@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -104,6 +105,16 @@ pub struct HttpSendResponse {
     pub redirect_count: u32,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawHttpSendResponse {
+    pub status: u16,
+    pub http_version_code: u8,
+    pub final_url: String,
+    pub redirect_count: u32,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 pub enum MaybeTlsStream {
@@ -271,13 +282,59 @@ impl Service<Uri> for TlsProxyConnector {
 
 type PooledClient = Client<TlsProxyConnector, Full<Bytes>>;
 
+const H2_CLIENT_SHARDS: usize = 8;
+const H2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
+const H2_INITIAL_CONN_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+struct ShardedClient {
+    shards: Vec<PooledClient>,
+    in_flight: AtomicUsize,
+    rr: AtomicUsize,
+}
+
+struct InFlightGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl ShardedClient {
+    fn acquire_shard(&self) -> (&PooledClient, InFlightGuard<'_>) {
+        let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let guard = InFlightGuard {
+            counter: &self.in_flight,
+        };
+        let shard = if active <= 1 || self.shards.len() <= 1 {
+            &self.shards[0]
+        } else {
+            let spread = active.min(self.shards.len());
+            let idx = self.rr.fetch_add(1, Ordering::Relaxed) % spread;
+            &self.shards[idx]
+        };
+        (shard, guard)
+    }
+}
+
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-static CLIENT_POOL: OnceLock<Mutex<HashMap<String, PooledClient>>> = OnceLock::new();
+static CLIENT_POOL: OnceLock<RwLock<HashMap<String, Arc<ShardedClient>>>> = OnceLock::new();
 
 pub fn shared_runtime() -> Result<&'static Runtime, BridgeError> {
     let res = RUNTIME.get_or_init(|| {
+        let workers = std::env::var("TKY_TLS_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 32))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 4))
+                    .unwrap_or(2)
+            });
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .map_err(|e| format!("failed initializing tokio runtime: {e}"))
@@ -286,16 +343,47 @@ pub fn shared_runtime() -> Result<&'static Runtime, BridgeError> {
         .map_err(|msg| BridgeError::new(ErrorKind::ConnectionFailed, msg.clone()))
 }
 
-fn client_pool() -> &'static Mutex<HashMap<String, PooledClient>> {
-    CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+fn configured_h2_client_shards() -> usize {
+    std::env::var("TKY_TLS_H2_SHARDS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(H2_CLIENT_SHARDS)
+}
+
+fn client_pool() -> &'static RwLock<HashMap<String, Arc<ShardedClient>>> {
+    CLIENT_POOL.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 pub fn clear_client_pool() -> Result<(), BridgeError> {
     let mut guard = client_pool()
-        .lock()
-        .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool mutex poisoned"))?;
+        .write()
+        .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned"))?;
     guard.clear();
     Ok(())
+}
+
+fn build_single_client(
+    connector: TlsProxyConnector,
+    h2_cfg: &Http2HardeningConfig,
+) -> PooledClient {
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .pool_timer(TokioTimer::new())
+        .timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(128)
+        .http1_max_headers(h2_cfg.max_header_count as usize)
+        .http2_max_header_list_size(h2_cfg.max_header_list_size)
+        .http2_header_table_size(h2_cfg.max_dynamic_table_size)
+        .http2_max_concurrent_streams(h2_cfg.max_concurrent_streams)
+        .http2_max_concurrent_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
+        .http2_max_local_error_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
+        .http2_max_pending_accept_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
+        .http2_initial_stream_window_size(Some(H2_INITIAL_STREAM_WINDOW_BYTES))
+        .http2_initial_connection_window_size(Some(H2_INITIAL_CONN_WINDOW_BYTES))
+        .http2_adaptive_window(true);
+    builder.build(connector)
 }
 
 fn get_or_build_client(
@@ -304,7 +392,7 @@ fn get_or_build_client(
     connect_timeout_ms: u64,
     h2_cfg: &Http2HardeningConfig,
     pool_key: Option<&str>,
-) -> Result<PooledClient, BridgeError> {
+) -> Result<Arc<ShardedClient>, BridgeError> {
     let key = format!(
         "{}|px={}|ct={}|h2={}|pk={}",
         tls_opts.fingerprint(),
@@ -313,10 +401,10 @@ fn get_or_build_client(
         h2_cfg.cache_key(),
         pool_key.unwrap_or("")
     );
-    if let Ok(guard) = client_pool().lock()
+    if let Ok(guard) = client_pool().read()
         && let Some(existing) = guard.get(&key)
     {
-        return Ok(existing.clone());
+        return Ok(Arc::clone(existing));
     }
     let tls_cfg = build_client_config(tls_opts)?;
     let connector = TlsProxyConnector {
@@ -324,26 +412,21 @@ fn get_or_build_client(
         proxy: proxy.cloned(),
         connect_timeout: Duration::from_millis(connect_timeout_ms.max(1)),
     };
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder
-        .pool_timer(TokioTimer::new())
-        .timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(16)
-        .http1_max_headers(h2_cfg.max_header_count as usize)
-        .http2_max_header_list_size(h2_cfg.max_header_list_size)
-        .http2_header_table_size(h2_cfg.max_dynamic_table_size)
-        .http2_max_concurrent_streams(h2_cfg.max_concurrent_streams)
-        .http2_max_concurrent_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
-        .http2_max_local_error_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
-        .http2_max_pending_accept_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
-        .http2_adaptive_window(true);
-    let client = builder.build(connector);
+    let shard_count = configured_h2_client_shards();
+    let mut shards = Vec::with_capacity(shard_count);
+    for _ in 0..shard_count {
+        shards.push(build_single_client(connector.clone(), h2_cfg));
+    }
+    let entry = Arc::new(ShardedClient {
+        shards,
+        in_flight: AtomicUsize::new(0),
+        rr: AtomicUsize::new(0),
+    });
     let mut guard = client_pool()
-        .lock()
-        .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool mutex poisoned"))?;
-    guard.insert(key, client.clone());
-    Ok(client)
+        .write()
+        .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned"))?;
+    let chosen = guard.entry(key).or_insert_with(|| Arc::clone(&entry));
+    Ok(Arc::clone(chosen))
 }
 
 fn classify_hyper_error(err: &hyper_util::client::legacy::Error) -> BridgeError {
@@ -378,27 +461,43 @@ fn classify_hyper_error(err: &hyper_util::client::legacy::Error) -> BridgeError 
     }
 }
 
-fn format_http_version(version: Version) -> &'static str {
+fn http_version_code(version: Version) -> u8 {
     if version == Version::HTTP_2 {
-        "HTTP/2"
+        2
     } else if version == Version::HTTP_3 {
-        "HTTP/3"
+        3
     } else {
-        "HTTP/1.1"
+        1
     }
 }
 
-fn copy_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+fn version_code_to_str(code: u8) -> &'static str {
+    match code {
+        2 => "HTTP/2",
+        3 => "HTTP/3",
+        _ => "HTTP/1.1",
+    }
+}
+
+fn copy_response_headers_vec(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len());
     for (name, val) in headers {
         let key = name.as_str().to_ascii_lowercase();
         let v = String::from_utf8_lossy(val.as_bytes()).into_owned();
-        out.entry(key)
-            .and_modify(|existing: &mut String| {
-                existing.push_str(", ");
-                existing.push_str(&v);
-            })
-            .or_insert(v);
+        if let Some((_, existing)) = out.iter_mut().find(|(k, _)| k == &key) {
+            existing.push_str(", ");
+            existing.push_str(&v);
+        } else {
+            out.push((key, v));
+        }
+    }
+    out
+}
+
+fn headers_vec_to_btree(src: Vec<(String, String)>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in src {
+        out.insert(k, v);
     }
     out
 }
@@ -429,7 +528,7 @@ struct SendParams {
     pool_key: Option<String>,
 }
 
-pub fn execute_http_send(req: HttpSendRequest) -> Result<HttpSendResponse, BridgeError> {
+pub fn execute_http_send_raw(req: HttpSendRequest) -> Result<RawHttpSendResponse, BridgeError> {
     if req.connect_timeout_ms == 0 || req.total_timeout_ms == 0 {
         return Err(BridgeError::new(
             ErrorKind::InvalidInput,
@@ -453,15 +552,15 @@ pub fn execute_http_send(req: HttpSendRequest) -> Result<HttpSendResponse, Bridg
         max_redirects: req.max_redirects,
         max_response_body_bytes: req.max_response_body_bytes,
         tls_opts: TlsClientOptions {
-            ca_cert_pem: req.ca_cert_pem.clone(),
-            ssl_cert_file: req.ssl_cert_file.clone(),
-            ssl_cert_dir: req.ssl_cert_dir.clone(),
+            ca_cert_pem: req.ca_cert_pem,
+            ssl_cert_file: req.ssl_cert_file,
+            ssl_cert_dir: req.ssl_cert_dir,
             allow_http2: req.allow_http2,
         },
         proxy_opts: ProxyOptions {
-            http_proxy: req.http_proxy.clone(),
-            https_proxy: req.https_proxy.clone(),
-            no_proxy: req.no_proxy.clone(),
+            http_proxy: req.http_proxy,
+            https_proxy: req.https_proxy,
+            no_proxy: req.no_proxy,
             ignore_env_proxy: req.ignore_env_proxy,
         },
         h2_cfg,
@@ -486,13 +585,26 @@ pub fn execute_http_send(req: HttpSendRequest) -> Result<HttpSendResponse, Bridg
     })
 }
 
+pub fn execute_http_send(req: HttpSendRequest) -> Result<HttpSendResponse, BridgeError> {
+    let raw = execute_http_send_raw(req)?;
+    Ok(HttpSendResponse {
+        ok: true,
+        status: raw.status,
+        http_version: version_code_to_str(raw.http_version_code).to_string(),
+        final_url: raw.final_url,
+        redirect_count: raw.redirect_count,
+        headers: headers_vec_to_btree(raw.headers),
+        body: String::from_utf8_lossy(&raw.body).into_owned(),
+    })
+}
+
 async fn send_with_redirects(
     mut current_url: ValidatedUrl,
     mut method: Method,
     mut headers: HeaderMap,
     mut body: String,
     params: SendParams,
-) -> Result<HttpSendResponse, BridgeError> {
+) -> Result<RawHttpSendResponse, BridgeError> {
     let SendParams {
         connect_timeout_ms,
         max_redirects,
@@ -507,19 +619,25 @@ async fn send_with_redirects(
     loop {
         let origin = current_url.origin()?;
         let proxy = resolve_proxy_for_origin(&proxy_opts, &origin)?;
-        let client = get_or_build_client(
+        let pool_entry = get_or_build_client(
             &tls_opts,
             proxy.as_ref(),
             connect_timeout_ms,
             &h2_cfg,
             pool_key.as_deref(),
         )?;
+        let (client, _in_flight_guard) = pool_entry.acquire_shard();
         let uri: Uri = current_url
             .as_str()
             .parse()
             .map_err(|e| BridgeError::new(ErrorKind::InvalidUrl, format!("invalid URI: {e}")))?;
 
-        let mut req_headers = headers.clone();
+        let no_redir_fast = max_redirects == 0;
+        let mut req_headers = if no_redir_fast {
+            std::mem::take(&mut headers)
+        } else {
+            headers.clone()
+        };
         ensure_host_header(&mut req_headers, &origin);
         if !current_url.is_https()
             && let Some(ref p) = proxy
@@ -535,26 +653,32 @@ async fn send_with_redirects(
             }
         }
 
-        let mut builder = Request::builder().method(method.clone()).uri(uri);
+        let req_body = if body.is_empty() {
+            Bytes::new()
+        } else if no_redir_fast {
+            Bytes::from(std::mem::take(&mut body).into_bytes())
+        } else {
+            Bytes::from(body.as_bytes().to_vec())
+        };
+        let req_method = method.clone();
+        let mut builder = Request::builder().method(req_method).uri(uri);
         if let Some(hmap) = builder.headers_mut() {
             *hmap = req_headers;
         }
-        let http_req = builder
-            .body(Full::new(Bytes::from(body.clone().into_bytes())))
-            .map_err(|e| {
-                BridgeError::new(
-                    ErrorKind::InvalidInput,
-                    format!("request build failed: {e}"),
-                )
-            })?;
+        let http_req = builder.body(Full::new(req_body)).map_err(|e| {
+            BridgeError::new(
+                ErrorKind::InvalidInput,
+                format!("request build failed: {e}"),
+            )
+        })?;
 
         let resp = client
             .request(http_req)
             .await
             .map_err(|e| classify_hyper_error(&e))?;
         let status = resp.status();
-        let http_version = format_http_version(resp.version()).to_string();
-        let resp_headers = copy_response_headers(resp.headers());
+        let http_version_code = http_version_code(resp.version());
+        let resp_headers = copy_response_headers_vec(resp.headers());
 
         if is_redirect_status(status)
             && let Some(loc_val) = resp.headers().get(http::header::LOCATION)
@@ -605,15 +729,13 @@ async fn send_with_redirects(
                 collected.extend_from_slice(&chunk);
             }
         }
-        let body_str = String::from_utf8_lossy(&collected).into_owned();
-        return Ok(HttpSendResponse {
-            ok: true,
+        return Ok(RawHttpSendResponse {
             status: status.as_u16(),
-            http_version,
+            http_version_code,
             final_url: current_url.as_str().to_string(),
             redirect_count,
             headers: resp_headers,
-            body: body_str,
+            body: collected,
         });
     }
 }

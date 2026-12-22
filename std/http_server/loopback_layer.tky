@@ -19,7 +19,7 @@ pub fn defaultLoopbackTransportConfig () =
     keyPem = "",
     enableH2 = true,
     h2 = defaultHttp2HardeningConfig ()
-}
+  }
 
 pub capability LoopbackServerConfigProvider {
   config : Unit -> LoopbackTransportConfig ! Never
@@ -43,20 +43,17 @@ record LoopbackRuntimeState {
   mu : Semaphore,
   runningRef : Ref,
   countRef : Ref,
-  handleBox : MutableArray @http_tls.LoopbackServerHandle,
-  routerBox : MutableArray HttpRouter
+  srvHandle : @http_tls.LoopbackServerHandle,
+  routerIdx : Ref,
+  routerSlots : MutableArray HttpRouter
 }
 
-fn emptyLoopbackStats : Unit -> @http_tls.LoopbackServerStats
-fn emptyLoopbackStats () =
-  @http_tls.LoopbackServerStats {
-    acceptedConnections = 0,
-    totalRequests = 0,
-    h1Requests = 0,
-    h2Requests = 0,
-    rejectedRapidResets = 0,
-    rejectedHeaderFloods = 0
-}
+fn fillRouterSlots : MutableArray HttpRouter -> Int -> Unit
+fn fillRouterSlots slots rem =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableArray.push slots (routerEmpty ())
+    fillRouterSlots slots (rem - 1)
 
 fn acquireLoopbackState : LoopbackTransportConfig -> LoopbackRuntimeState ! [HttpServerError]
 fn acquireLoopbackState cfg =
@@ -76,32 +73,30 @@ fn acquireLoopbackState cfg =
     maxHeaderCount = cfg.h2.maxHeaderCount,
     maxDynamicTableSize = cfg.h2.maxDynamicTableSize,
     maxDecodedHeaderBytes = cfg.h2.maxDecodedHeaderBytes
-}
+  }
   let srvHandle =
     @http_tls.startLoopbackServer bridgeCfg
       |> catch
         | @platform.HttpError { kind = _, status = _, message } ->
           raise (httpError InternalError ("failed starting loopback HTTP server: " ++ message))
-  let hBox = @mutableArray.new ()
-  let _ = @mutableArray.push hBox srvHandle
+  let slots = @mutableArray.withCapacity 64
+  let _ = fillRouterSlots slots 64
   LoopbackRuntimeState {
     mu = @semaphore.make 1,
     runningRef = @ref.new 1,
     countRef = @ref.new 0,
-    handleBox = hBox,
-    routerBox = @mutableArray.new ()
-}
+    srvHandle = srvHandle,
+    routerIdx = @ref.new (-1),
+    routerSlots = slots
+  }
 
 fn releaseLoopbackState : LoopbackRuntimeState -> Unit
 fn releaseLoopbackState st =
   @semaphore.withPermits st.mu 1 (\() ->
-    let _ = @ref.set st.runningRef 0
-    let _ =
-      if @mutableArray.len st.handleBox > 0 then
-        @http_tls.closeLoopbackServer (@mutableArray.get st.handleBox 0)
-      else ()
-    let _ = @mutableArray.clear st.handleBox
-    @mutableArray.clear st.routerBox
+    if @ref.get st.runningRef != 0 then
+      let _ = @ref.set st.runningRef 0
+      @http_tls.closeLoopbackServer st.srvHandle
+    else ()
   )
 
 fn loopbackMountImpl : LoopbackRuntimeState -> HttpRouter -> Unit ! [HttpServerError]
@@ -109,85 +104,66 @@ fn loopbackMountImpl st router =
   @semaphore.withPermits st.mu 1 (\() ->
     if @ref.get st.runningRef == 0 then
       raise (httpError ServerClosed "cannot mount router on closed loopback server")
-    else if @mutableArray.len st.routerBox == 0 then
-      @mutableArray.push st.routerBox router
     else
-      @mutableArray.set st.routerBox 0 router
+      let nextIdx = (@ref.get st.routerIdx + 1) % 64
+      let _ = @mutableArray.set st.routerSlots nextIdx router
+      @ref.set st.routerIdx nextIdx
   )
 
 fn loopbackPortImpl : LoopbackRuntimeState -> Int
 fn loopbackPortImpl st =
-  @semaphore.withPermits st.mu 1 (\() ->
-    if @mutableArray.len st.handleBox > 0 then
-      (@mutableArray.get st.handleBox 0).port
-    else 0
-  )
+  if @ref.get st.runningRef != 0 then st.srvHandle.port else 0
 
 fn loopbackBaseUrlImpl : LoopbackRuntimeState -> String
 fn loopbackBaseUrlImpl st =
-  @semaphore.withPermits st.mu 1 (\() ->
-    if @mutableArray.len st.handleBox > 0 then
-      (@mutableArray.get st.handleBox 0).baseUrl
-    else ""
-  )
+  if @ref.get st.runningRef != 0 then st.srvHandle.baseUrl else ""
+
+fn loopbackCurrentRouter : LoopbackRuntimeState -> HttpRouter
+fn loopbackCurrentRouter st =
+  let idx = @ref.get st.routerIdx
+  if idx >= 0 && idx < 64 then @mutableArray.get st.routerSlots idx
+  else routerEmpty ()
 
 fn loopbackServeNextImpl :
   LoopbackRuntimeState -> Int -> Bool ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn loopbackServeNextImpl st timeoutMs =
-  let (handleOpt, router) =
-    @semaphore.withPermits st.mu 1 (\() ->
-      if @ref.get st.runningRef == 0 || @mutableArray.len st.handleBox == 0 then
-        (@option.None, routerEmpty ())
-      else
-        let h = @mutableArray.get st.handleBox 0
-        let rt = if @mutableArray.len st.routerBox > 0 then @mutableArray.get st.routerBox 0 else routerEmpty ()
-        (@option.Some h, rt)
-    )
-  match handleOpt with
-    | @option.None -> raise (httpError ServerClosed "loopback HTTP server is closed")
-    | @option.Some srvHandle ->
-      let polled =
-        @http_tls.pollLoopbackRequest srvHandle timeoutMs
+  if @ref.get st.runningRef == 0 then
+    raise (httpError ServerClosed "loopback HTTP server is closed")
+  else
+    let srvHandle = st.srvHandle
+    let polled =
+      @http_tls.pollLoopbackRequest srvHandle timeoutMs
+        |> catch
+          | @platform.HttpError { kind = _, status = _, message } ->
+            raise (httpError InternalError ("loopback poll failed: " ++ message))
+    if not polled.hasRequest then
+      false
+    else
+      let router = loopbackCurrentRouter st
+      let req =
+        match parseMethod polled.method with
+          | @result.Ok m -> makeRequest m polled.rawPath polled.headers polled.body
+          | @result.Err _ -> makeRequest GET polled.rawPath polled.headers polled.body
+      let resp =
+        routerServe router req
+          |> catch
+            | HttpServerError { kind = _, status, message } ->
+              responseText status message
+      let replyHeaders = headerSet resp.headers "x-tky-http-version" polled.httpVersion
+      let _ =
+        @http_tls.respondLoopbackRequest srvHandle polled.requestId resp.status replyHeaders resp.body
           |> catch
             | @platform.HttpError { kind = _, status = _, message } ->
-              raise (httpError InternalError ("loopback poll failed: " ++ message))
-      if not polled.hasRequest then
-        false
-      else
-        let req =
-          match parseMethod polled.method with
-            | @result.Ok m -> makeRequest m polled.rawPath polled.headers polled.body
-            | @result.Err _ -> makeRequest GET polled.rawPath polled.headers polled.body
-        let resp =
-          routerServe router req
-            |> catch
-              | HttpServerError { kind = _, status, message } ->
-                responseText status message
-        let replyHeaders = headerSet resp.headers "x-tky-http-version" polled.httpVersion
-        let _ =
-          @http_tls.respondLoopbackRequest srvHandle polled.requestId resp.status replyHeaders resp.body
-            |> catch
-              | @platform.HttpError { kind = _, status = _, message } ->
-                raise (httpError InternalError ("loopback respond failed: " ++ message))
-        let _ = @semaphore.withPermits st.mu 1 (\() -> @ref.inc st.countRef)
-        true
+              raise (httpError InternalError ("loopback respond failed: " ++ message))
+      let _ = @ref.inc st.countRef
+      true
 
 fn loopbackStatsImpl : LoopbackRuntimeState -> @http_tls.LoopbackServerStats ! [HttpServerError]
 fn loopbackStatsImpl st =
-  let handleOpt =
-    @semaphore.withPermits st.mu 1 (\() ->
-      if @mutableArray.len st.handleBox > 0 then
-        @option.Some (@mutableArray.get st.handleBox 0)
-      else
-        @option.None
-    )
-  match handleOpt with
-    | @option.None -> emptyLoopbackStats ()
-    | @option.Some h ->
-      @http_tls.loopbackServerStats h
-        |> catch
-          | @platform.HttpError { kind = _, status = _, message } ->
-            raise (httpError InternalError ("loopback stats failed: " ++ message))
+  @http_tls.loopbackServerStats st.srvHandle
+    |> catch
+      | @platform.HttpError { kind = _, status = _, message } ->
+        raise (httpError InternalError ("loopback stats failed: " ++ message))
 
 pub scoped layer LoopbackHttpServerLayer : LoopbackHttpServer ! [HttpServerError] with { LoopbackServerConfigProvider, @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
   acquire = acquireLoopbackState (LoopbackServerConfigProvider.config ()),
@@ -197,7 +173,7 @@ pub scoped layer LoopbackHttpServerLayer : LoopbackHttpServer ! [HttpServerError
     boundPort = \_ -> loopbackPortImpl st,
     baseUrl = \_ -> loopbackBaseUrlImpl st,
     serveNext = \timeoutMs -> loopbackServeNextImpl st timeoutMs,
-    serveCount = \_ -> @semaphore.withPermits st.mu 1 (\() -> @ref.get st.countRef),
+    serveCount = \_ -> @ref.get st.countRef,
     stats = \_ -> loopbackStatsImpl st,
     close = \_ -> releaseLoopbackState st
   }
@@ -206,16 +182,11 @@ pub scoped layer LoopbackHttpServerLayer : LoopbackHttpServer ! [HttpServerError
 fn dispatchOnLoopbackState :
   LoopbackRuntimeState -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn dispatchOnLoopbackState st req =
-  let router =
-    @semaphore.withPermits st.mu 1 (\() ->
-      if @ref.get st.runningRef == 0 then
-        raise (httpError ServerClosed "loopback HTTP server is closed")
-      else
-        let rt = if @mutableArray.len st.routerBox > 0 then @mutableArray.get st.routerBox 0 else routerEmpty ()
-        let _ = @ref.inc st.countRef
-        rt
-    )
-  routerServe router req
+  if @ref.get st.runningRef == 0 then
+    raise (httpError ServerClosed "loopback HTTP server is closed")
+  else
+    let _ = @ref.inc st.countRef
+    routerServe (loopbackCurrentRouter st) req
 
 pub scoped layer NativeLoopbackHttpServerLayer : HttpServer ! [HttpServerError] with { LoopbackServerConfigProvider, @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
   acquire = acquireLoopbackState (LoopbackServerConfigProvider.config ()),
@@ -226,8 +197,8 @@ pub scoped layer NativeLoopbackHttpServerLayer : HttpServer ! [HttpServerError] 
     dispatchRaw = \rawWire ->
       let req = orRaise (parseHttp1Request rawWire)
       formatHttp1Response (dispatchOnLoopbackState st req),
-    isRunning = \_ -> @semaphore.withPermits st.mu 1 (\() -> @ref.get st.runningRef != 0),
-    requestCount = \_ -> @semaphore.withPermits st.mu 1 (\() -> @ref.get st.countRef),
+    isRunning = \_ -> @ref.get st.runningRef != 0,
+    requestCount = \_ -> @ref.get st.countRef,
     close = \_ -> releaseLoopbackState st
   }
 }

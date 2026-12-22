@@ -463,6 +463,7 @@ fn tyToForeign t =
     | @typ.TString -> FString
     | @typ.TUnit -> FUnit
     | @typ.TSlab _ -> FSlabInt
+    | @typ.TMutableBuffer -> FMutBuf
     | @typ.TRefined _ inner -> tyToForeign inner
     | _ -> FVal
 
@@ -1175,8 +1176,10 @@ fn stmtsUsesHandledCap st handledCaps ss i n =
 fn armsUsesHandledCap : FnState -> MutableMap String Int -> List @syn.MatchArm -> Int -> Int -> Bool
 fn armsUsesHandledCap st handledCaps arms i n =
   if i >= n then false
-  else if exprUsesHandledCap st handledCaps (@list.get arms i).body then true
-  else armsUsesHandledCap st handledCaps arms (i + 1) n
+  else
+    let arm = @list.get arms i
+    if (arm.hasGuard && exprUsesHandledCap st handledCaps arm.guard) || exprUsesHandledCap st handledCaps arm.body then true
+    else armsUsesHandledCap st handledCaps arms (i + 1) n
 
 -- ---- Free Variable Collection ----
 
@@ -1333,6 +1336,7 @@ fn collectFreeArms arms i n bound outer seen out =
     let arm = @list.get arms i
     let b2 = cloneIntMap bound
     let _ = addBoundPat arm.pat b2
+    let _ = if arm.hasGuard then collectFreeExpr arm.guard b2 outer seen out else ()
     let _ = collectFreeExpr arm.body b2 outer seen out
     collectFreeArms arms (i + 1) n bound outer seen out
 
@@ -2106,10 +2110,11 @@ fn lowerApp st callee args envVar =
                       let key = @int.toString pid ++ ":" ++ q.name
                       let declId = @mutableMap.getOr st.ctx.kotlinForeignIds key 0
                       emit st (MCallForeignKotlin d declId fargs retFty envVar)
-                    | @syn.AbiGo ->
-                      emit st (MCallForeign d (goCShimSymbol pkg.path ff.name) fargs retFty)
                     | _ ->
-                      emit st (MCallForeign d ff.symbol fargs retFty)
+                      let symbol = nativeForeignSymbol pkg.path ff
+                      -- Each incremental unit must declare imported native calls itself.
+                      let _ = if st.ctx.unitPid >= 0 && st.ctx.unitPid != pid then registerNativeForeign st.ctx symbol ff else ()
+                      emit st (MCallForeign d symbol fargs retFty)
                 d
               else
                 if pkg.path == "std/quote" && q.name == "quote" && @list.len args == 1 then
@@ -2395,6 +2400,13 @@ fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
   let seen = @mutableMap.new ()
   let freeVec = @mutableArray.new ()
   let _ = collectFreeStmts restStmts 0 (@list.len restStmts) bound st.vars seen freeVec
+  let (cSt, capLocals, argLocal, innerK) = beginRestClosure st freeVec outerK
+  let _ = bindLetPattern cSt pat argLocal MtUnknown
+  let ret = lowerStmtsOneShot cSt handledCaps restStmts 0 (@list.len restStmts) innerK ""
+  finishRestClosure st cSt capLocals ret
+
+fn beginRestClosure : FnState -> MutableArray String -> Int -> (FnState, MutableArray Int, Int, Int)
+fn beginRestClosure st freeVec outerK =
   let freeNames = @mutableArray.toList freeVec
   let capLocals = @mutableArray.new ()
   let clVars = @mutableMap.new ()
@@ -2402,7 +2414,6 @@ fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
   let _ = buildCaptures st freeNames 0 (@list.len freeNames) capLocals clVars clTys
   let kCapIdx = @mutableArray.len capLocals
   let _ = @mutableArray.push capLocals outerK
-  let csym = freshClosureSym st "tky_k_"
   let cSt = FnState {
     ctx = st.ctx,
     pkgId = st.pkgId,
@@ -2420,10 +2431,13 @@ fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
   let _ = emit cSt MSafepoint
   let argLocal = allocLocal cSt
   let _ = emit cSt (MAssignCopy argLocal (PParam 0))
-  let _ = bindLetPattern cSt pat argLocal MtUnknown
   let innerK = allocLocal cSt
   let _ = emit cSt (MAssignCopy innerK (PCapture kCapIdx))
-  let ret = lowerStmtsOneShot cSt handledCaps restStmts 0 (@list.len restStmts) innerK ""
+  (cSt, capLocals, argLocal, innerK)
+
+fn finishRestClosure : FnState -> FnState -> MutableArray Int -> Int -> Int
+fn finishRestClosure st cSt capLocals ret =
+  let csym = freshClosureSym st "tky_k_"
   let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
     symbol = csym,
     captureCount = @mutableArray.len capLocals,
@@ -2520,13 +2534,28 @@ fn lowerExprOneShot st handledCaps expr kLocal envVar =
           let d = allocLocal st
           let _ = emit st (MIf c (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
           d
+      | @syn.ECatch inner arms sp ->
+        lowerCatchOneShot st handledCaps inner arms sp kLocal envVar
       | @syn.EMatch scrut arms sp ->
-        let scrutTy = inferExprType st scrut
-        let sl = lowerExpr st scrut envVar
-        let mirArms = lowerMatchArmsOneShot st handledCaps scrutTy sp arms 0 (@list.len arms) kLocal envVar (@mutableArray.new ())
-        let d = allocLocal st
-        let _ = emit st (MMatch sl mirArms d)
-        d
+        if exprUsesHandledCap st handledCaps scrut then
+          let cid = @ref.inc st.ctx.nextCpsVar
+          let sname = "__k_scrut_" ++ @int.toString cid
+          let stmts = [
+            @syn.StmtLet (@syn.PatVar sname sp) scrut,
+            @syn.StmtExpr (@syn.EMatch (@syn.EVar (@syn.QName { alias = "", name = sname, span = sp })) arms sp)
+          ]
+          lowerStmtsOneShot st handledCaps stmts 0 2 kLocal envVar
+        else if matchNeedsCascade arms 0 (@list.len arms) then
+          let scrutTy = inferExprType st scrut
+          let sl = ensureBoxedSimd st (lowerExpr st scrut envVar)
+          lowerCascadeOneShot st handledCaps sl scrutTy sp arms 0 (@list.len arms) kLocal envVar false
+        else
+          let scrutTy = inferExprType st scrut
+          let sl = lowerExpr st scrut envVar
+          let mirArms = lowerMatchArmsOneShot st handledCaps scrutTy sp arms 0 (@list.len arms) kLocal envVar (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MMatch sl mirArms d)
+          d
       | @syn.EBinary op lhs rhs sp ->
         if exprUsesHandledCap st handledCaps lhs then
           let cid = @ref.inc st.ctx.nextCpsVar
@@ -2613,6 +2642,84 @@ fn lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms i n kLocal envVar a
       resultVal = rval
     })
     lowerMatchArmsOneShot st handledCaps scrutTy matchSp arms (i + 1) n kLocal envVar acc
+
+-- A handled guard can suspend. Capture the lexical environment before binding
+-- this pattern so that a false result cannot shadow names in subsequent arms.
+fn buildGuardRest : FnState -> MutableMap String Int -> Int -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> Int -> Bool -> Int ! [IoError]
+fn buildGuardRest st handledCaps sl scrutTy sp arms i n kLocal isCatch =
+  let freeVec = @mutableArray.new ()
+  let _ = collectFreeArms arms i n (@mutableMap.new ()) st.vars (@mutableMap.new ()) freeVec
+  let (cSt, caps, cond, innerK) = beginRestClosure st freeVec kLocal
+  let innerSl = allocLocal cSt
+  let _ = emit cSt (MAssignCopy innerSl (PCapture (@mutableArray.len caps)))
+  let _ = @mutableArray.push caps sl
+  let ret = lowerArmChoiceOneShot cSt handledCaps innerSl scrutTy sp arms i n innerK "" isCatch cond
+  finishRestClosure st cSt caps ret
+
+fn lowerArmChoiceOneShot : FnState -> MutableMap String Int -> Int -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> Int -> String -> Bool -> Int -> Int ! [IoError]
+fn lowerArmChoiceOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCatch cond =
+  let arm = @list.get arms i
+  let yes = armScope st sl scrutTy arm.pat isCatch (@mutableArray.new ())
+  let _ = emitMatchArmCov yes sp i
+  let tv = lowerExprOneShot yes handledCaps arm.body kLocal envVar
+  let no = subState st (@mutableArray.new ()) st.vars st.varTys
+  let ev = lowerCascadeOneShot no handledCaps sl scrutTy sp arms (i + 1) n kLocal envVar isCatch
+  let dst = allocLocal st
+  let _ = emit st (MIf cond (@mutableArray.toList yes.stmts) (@mutableArray.toList no.stmts) dst tv ev)
+  dst
+
+fn lowerCascadeOneShot : FnState -> MutableMap String Int -> Int -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> Int -> String -> Bool -> Int ! [IoError]
+fn lowerCascadeOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCatch =
+  if i >= n then
+    let _ = if isCatch then emit st (MRaise sl) else ()
+    let u = allocLocal st
+    let _ = emit st (MConstUnit u)
+    u
+  else
+    let arm = @list.get arms i
+    if not arm.hasGuard && (isAlwaysTruePat arm.pat || (not isCatch && i + 1 == n)) then
+      let sub = armScope st sl scrutTy arm.pat isCatch st.stmts
+      let _ = emitMatchArmCov sub sp i
+      lowerExprOneShot sub handledCaps arm.body kLocal envVar
+    else if arm.hasGuard && exprUsesHandledCap st handledCaps arm.guard then
+      let guardK = buildGuardRest st handledCaps sl scrutTy sp arms i n kLocal isCatch
+      let matched = armPatternCond st sl scrutTy arm.pat isCatch
+      let yes = armScope st sl scrutTy arm.pat isCatch (@mutableArray.new ())
+      let tv = lowerExprOneShot yes handledCaps arm.guard guardK envVar
+      let f = allocLocal st
+      let ev = allocLocal st
+      let dst = allocLocal st
+      let _ = emit st (MIf matched (@mutableArray.toList yes.stmts) [MConstBool f false, MCallClosure ev guardK [f] envVar] dst tv ev)
+      dst
+    else
+      let cond = armCondition st sl scrutTy arm isCatch envVar
+      lowerArmChoiceOneShot st handledCaps sl scrutTy sp arms i n kLocal envVar isCatch cond
+
+-- Leave the protected region before resuming the continuation. Errors from
+-- guards, handlers or the caller must not be caught by this same catch.
+fn lowerCatchOneShot : FnState -> MutableMap String Int -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> Int -> String -> Int ! [IoError]
+fn lowerCatchOneShot st handledCaps inner arms sp kLocal envVar =
+  let sub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
+  let value = ensureBoxedSimd sub (lowerExpr sub inner envVar)
+  let success = allocLocal st
+  let _ = emit sub (MMakeBox success 3 0 [value])
+  let raw = allocLocal st
+  let failure = allocLocal st
+  let handler = MirCatchArm {
+    hasTag = false, errorTag = 0, hasErrBind = true, errBind = raw,
+    fieldBinds = [], body = [MMakeBox failure 3 1 [raw]], resultVal = failure
+  }
+  let result = allocLocal st
+  let _ = emit st (MCatch (@mutableArray.toList sub.stmts) success (allocLocal st) [handler] result)
+  let payload = allocLocal st
+  let _ = emit st (MBoxGet payload result 0)
+  let failed = boxHasTag st result 1
+  let err = subState st (@mutableArray.new ()) st.vars st.varTys
+  let tv = lowerCascadeOneShot err handledCaps payload MtUnknown sp arms 0 (@list.len arms) kLocal envVar true
+  let ev = allocLocal st
+  let dst = allocLocal st
+  let _ = emit st (MIf failed (@mutableArray.toList err.stmts) [MCallClosure ev kLocal [payload] envVar] dst tv ev)
+  dst
 
 fn findHandleArmForOp : List @syn.HandleOpArm -> Int -> Int -> String -> String -> (Bool, @syn.HandleOpArm)
 fn findHandleArmForOp arms i n capName opName =
@@ -2755,6 +2862,139 @@ fn lowerHandle st body opArms hasRet retVar retBody envVar =
 
 -- ---- Catch & Match Lowering ----
 
+fn catchArmNeedsCascade : @syn.MatchArm -> Bool
+fn catchArmNeedsCascade arm =
+  if arm.hasGuard then true
+  else
+    match arm.pat with
+      | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+      | _ -> false
+
+fn catchNeedsCascade : List @syn.MatchArm -> Int -> Int -> Bool
+fn catchNeedsCascade arms i n =
+  if i >= n then false
+  else if catchArmNeedsCascade (@list.get arms i) then true
+  else catchNeedsCascade arms (i + 1) n
+
+fn extractCatchFieldObligs : FnState -> Int -> List @syn.FieldPat -> Int -> Int -> @typ.ErrorInfo -> Bool -> MutableArray PatOblig -> List PatOblig
+fn extractCatchFieldObligs st rawErr fps i n einfo isBuiltin out =
+  if i >= n then @mutableArray.toList out
+  else
+    let fp = @list.get fps i
+    let _ =
+      if fp.hasSub && patHasNestedCond fp.sub then
+        let fidx = if isBuiltin then 0 else @mutableMap.getOr einfo.fieldIndex fp.name 0
+        let fty = if not isBuiltin && fidx < @list.len einfo.fieldTys then tyToMirType (@list.get einfo.fieldTys fidx) else MtString
+        let fl = allocLocal st
+        let _ = emit st (MBoxGet fl rawErr fidx)
+        @mutableArray.push out (PatOblig { valLocal = fl, valTy = fty, pat = fp.sub })
+      else ()
+    extractCatchFieldObligs st rawErr fps (i + 1) n einfo isBuiltin out
+
+fn bindCatchRecordFields : FnState -> Int -> List @syn.FieldPat -> Int -> Int -> @typ.ErrorInfo -> Bool -> MutableMap String MirPlace -> MutableMap String MirType -> Unit
+fn bindCatchRecordFields st rawErr fps i n einfo isBuiltin subVars subTys =
+  if i >= n then ()
+  else
+    let fp = @list.get fps i
+    let fidx = if isBuiltin then 0 else @mutableMap.getOr einfo.fieldIndex fp.name 0
+    let fty = if not isBuiltin && fidx < @list.len einfo.fieldTys then tyToMirType (@list.get einfo.fieldTys fidx) else MtString
+    let fl = allocLocal st
+    let _ = emit st (MBoxGet fl rawErr fidx)
+    let _ =
+      if fp.hasSub then
+        bindPatForCascade st fl fty fp.sub subVars subTys
+      else
+        let _ = @mutableMap.set subVars fp.name (PLocal fl)
+        @mutableMap.set subTys fp.name fty
+    bindCatchRecordFields st rawErr fps (i + 1) n einfo isBuiltin subVars subTys
+
+fn boxHasTag : FnState -> Int -> Int -> Int
+fn boxHasTag st value tag =
+  let actual = allocLocal st
+  let _ = emit st (MBoxTag actual value)
+  let expected = allocLocal st
+  let _ = emit st (MConstInt expected tag)
+  let eq = allocLocal st
+  let _ = emit st (MBinary eq @syn.OpEq actual expected)
+  eq
+
+fn armScope : FnState -> Int -> MirType -> @syn.Pattern -> Bool -> MutableArray MirStmt -> FnState
+fn armScope st sl scrutTy pat isCatch stmts =
+  let sub = subState st stmts (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
+  let _ =
+    if isCatch then
+      match pat with
+        | @syn.PatRecord q fps _ ->
+          let (_, info, builtin) = resolveCatchErrorInfo st q
+          bindCatchRecordFields sub sl fps 0 (@list.len fps) info builtin sub.vars sub.varTys
+        | @syn.PatVar _ _ -> bindPatForCascade sub sl MtString pat sub.vars sub.varTys
+        | _ -> ()
+    else bindPatForCascade sub sl scrutTy pat sub.vars sub.varTys
+  sub
+
+fn falseOnMismatch : FnState -> Int -> FnState -> Int -> Int
+fn falseOnMismatch st cond yes tv =
+  let f = allocLocal st
+  let dst = allocLocal st
+  let _ = emit st (MIf cond (@mutableArray.toList yes.stmts) [MConstBool f false] dst tv f)
+  dst
+
+fn armPatternCond : FnState -> Int -> MirType -> @syn.Pattern -> Bool -> Int
+fn armPatternCond st sl scrutTy pat isCatch =
+  if not isCatch then buildPatCond st [PatOblig { valLocal = sl, valTy = scrutTy, pat = pat }]
+  else
+    match pat with
+      | @syn.PatRecord q fps _ ->
+        let (tag, info, builtin) = resolveCatchErrorInfo st q
+        let matched = boxHasTag st sl tag
+        if not (anyFieldPatHasNestedCond fps 0 (@list.len fps)) then matched
+        else
+          let sub = subState st (@mutableArray.new ()) st.vars st.varTys
+          let fields = extractCatchFieldObligs sub sl fps 0 (@list.len fps) info builtin (@mutableArray.new ())
+          falseOnMismatch st matched sub (buildPatCond sub fields)
+      | @syn.PatCtor q _ _ ->
+        let (tag, _, _) = resolveCatchErrorInfo st q
+        boxHasTag st sl tag
+      | _ -> buildPatCond st []
+
+fn armCondition : FnState -> Int -> MirType -> @syn.MatchArm -> Bool -> String -> Int ! [IoError]
+fn armCondition st sl scrutTy arm isCatch envVar =
+  if arm.hasGuard && isAlwaysTruePat arm.pat then
+    let sub = armScope st sl scrutTy arm.pat isCatch st.stmts
+    lowerExpr sub arm.guard envVar
+  else
+    let matched = armPatternCond st sl scrutTy arm.pat isCatch
+    if not arm.hasGuard then matched
+    else
+      let sub = armScope st sl scrutTy arm.pat isCatch (@mutableArray.new ())
+      falseOnMismatch st matched sub (lowerExpr sub arm.guard envVar)
+
+fn lowerCatchCascade : FnState -> Int -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> Bool -> @simd_opt.SimdTy -> Int ! [IoError]
+fn lowerCatchCascade st rawErr catchSp arms i n envVar isResSimd resSty =
+  if i >= n then
+    let _ = emit st (MRaise rawErr)
+    let u = allocLocal st
+    let _ = if isResSimd then emit st (MSimdZero u resSty) else emit st (MConstUnit u)
+    let _ = if isResSimd then recordSimdLocal st u resSty else ()
+    u
+  else
+    let arm = @list.get arms i
+    let unconditional = not arm.hasGuard && isAlwaysTruePat arm.pat
+    let stmts = if unconditional then st.stmts else @mutableArray.new ()
+    let body = armScope st rawErr MtUnknown arm.pat true stmts
+    let _ = emitMatchArmCov body catchSp i
+    let raw = lowerExpr body arm.body envVar
+    let tv = if isResSimd then ensureUnboxedSimd body raw resSty else ensureBoxedSimd body raw
+    if unconditional then tv
+    else
+      let cond = armCondition st rawErr MtUnknown arm true envVar
+      let next = subState st (@mutableArray.new ()) st.vars st.varTys
+      let ev = lowerCatchCascade next rawErr catchSp arms (i + 1) n envVar isResSimd resSty
+      let dst = allocLocal st
+      let _ = if isResSimd then recordSimdLocal st dst resSty else ()
+      let _ = emit st (MIf cond (@mutableArray.toList body.stmts) (@mutableArray.toList next.stmts) dst tv ev)
+      dst
+
 fn lowerCatch : FnState -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> String -> Int ! [IoError]
 fn lowerCatch st inner arms catchSp envVar =
   let (hasResTy, resTy) = resolveLowerExprTy st catchSp
@@ -2763,7 +3003,22 @@ fn lowerCatch st inner arms catchSp envVar =
   let tryValRaw = lowerExpr trySub inner envVar
   let tryVal = if isResSimd then ensureUnboxedSimd trySub tryValRaw resSty else ensureBoxedSimd trySub tryValRaw
   let errLocal = allocLocal st
-  let mirArms = lowerCatchArms st catchSp arms 0 (@list.len arms) envVar isResSimd resSty (@mutableArray.new ())
+  let mirArms =
+    if catchNeedsCascade arms 0 (@list.len arms) then
+      let rawErr = allocLocal st
+      let cascadeSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
+      let rval = lowerCatchCascade cascadeSub rawErr catchSp arms 0 (@list.len arms) envVar isResSimd resSty
+      [MirCatchArm {
+        hasTag = false,
+        errorTag = 0,
+        hasErrBind = true,
+        errBind = rawErr,
+        fieldBinds = [],
+        body = @mutableArray.toList cascadeSub.stmts,
+        resultVal = rval
+      }]
+    else
+      lowerCatchArms st catchSp arms 0 (@list.len arms) envVar isResSimd resSty (@mutableArray.new ())
   let d = allocLocal st
   let _ = if isResSimd then recordSimdLocal st d resSty else ()
   let _ = emit st (MCatch (@mutableArray.toList trySub.stmts) tryVal errLocal mirArms d)
@@ -2896,20 +3151,24 @@ fn anyFieldPatHasNestedCond fps i n =
     if fp.hasSub && patHasNestedCond fp.sub then true
     else anyFieldPatHasNestedCond fps (i + 1) n
 
-fn armNeedsCascade : @syn.Pattern -> Bool
-fn armNeedsCascade pat =
-  match pat with
-    | @syn.PatTuple ps _ -> anyPatHasNestedCond ps 0 (@list.len ps)
-    | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
-    | @syn.PatAnonRecord fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
-    | @syn.PatCtor _ args _ -> anyPatHasNestedCond args 0 (@list.len args)
-    | _ -> false
+fn armNeedsCascade : @syn.MatchArm -> Bool
+fn armNeedsCascade arm =
+  if arm.hasGuard then true
+  else
+    match arm.pat with
+      | @syn.PatTuple ps _ -> anyPatHasNestedCond ps 0 (@list.len ps)
+      | @syn.PatRecord _ fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+      | @syn.PatAnonRecord fps _ -> anyFieldPatHasNestedCond fps 0 (@list.len fps)
+      | @syn.PatCtor _ args _ -> anyPatHasNestedCond args 0 (@list.len args)
+      | _ -> false
 
 fn matchNeedsCascade : List @syn.MatchArm -> Int -> Int -> Bool
 fn matchNeedsCascade arms i n =
   if i >= n then false
-  else if armNeedsCascade (@list.get arms i).pat then true
-  else matchNeedsCascade arms (i + 1) n
+  else
+    let arm = @list.get arms i
+    if armNeedsCascade arm then true
+    else matchNeedsCascade arms (i + 1) n
 
 fn isAlwaysTruePat : @syn.Pattern -> Bool
 fn isAlwaysTruePat pat =
@@ -3179,19 +3438,13 @@ fn lowerMatchCascade st sl scrutTy matchSp arms i n envVar =
     u
   else
     let arm = @list.get arms i
-    if i + 1 == n || isAlwaysTruePat arm.pat then
-      let subVars = clonePlaceMap st.vars
-      let subTys = cloneTypeMap st.varTys
-      let _ = bindPatForCascade st sl scrutTy arm.pat subVars subTys
-      let armSub = subState st st.stmts subVars subTys
+    if (not arm.hasGuard) && (i + 1 == n || isAlwaysTruePat arm.pat) then
+      let armSub = armScope st sl scrutTy arm.pat false st.stmts
       let _ = emitMatchArmCov armSub matchSp i
       lowerExpr armSub arm.body envVar
     else
-      let condL = buildPatCond st [PatOblig { valLocal = sl, valTy = scrutTy, pat = arm.pat }]
-      let armVars = clonePlaceMap st.vars
-      let armTys = cloneTypeMap st.varTys
-      let armSub = subState st (@mutableArray.new ()) armVars armTys
-      let _ = bindPatForCascade armSub sl scrutTy arm.pat armVars armTys
+      let condL = armCondition st sl scrutTy arm false envVar
+      let armSub = armScope st sl scrutTy arm.pat false (@mutableArray.new ())
       let _ = emitMatchArmCov armSub matchSp i
       let tvRaw = lowerExpr armSub arm.body envVar
       let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
@@ -3408,6 +3661,23 @@ fn collectTsCaps ctx caps ks i n out =
           @mutableArray.push out (MirTsCapDesc { name = cinfo.name, kind = TsCapUser cinfo.capSlot ops })
     collectTsCaps ctx caps ks (i + 1) n out
 
+fn nativeForeignSymbol : String -> @typ.ForeignFnInfo -> String
+fn nativeForeignSymbol pkgPath ff =
+  match ff.abi with
+    | @syn.AbiGo -> goCShimSymbol pkgPath ff.name
+    | _ -> ff.symbol
+
+fn registerNativeForeign : LowerCtx -> String -> @typ.ForeignFnInfo -> Unit
+fn registerNativeForeign ctx symbol ff =
+  if @mutableMap.has ctx.seenForeigns symbol then ()
+  else
+    let _ = @mutableMap.set ctx.seenForeigns symbol 1
+    @mutableArray.push ctx.foreignDecls (MirForeignDecl {
+      cSymbol = symbol,
+      params = tyListToForeign ff.paramTys 0 (@list.len ff.paramTys) (@mutableArray.new ()),
+      ret = tyToForeign ff.retTy
+    })
+
 fn collectPkgForeigns : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> Unit ! [IoError] with { Fs }
 fn collectPkgForeigns ctx pkg names i n =
   if i >= n then
@@ -3478,29 +3748,10 @@ fn collectPkgForeigns ctx pkg names i n =
             allowedCaps = allowed,
             bridgeErrorTag = 900006
           })
-        | @syn.AbiGo ->
-          let shimSym = goCShimSymbol pkg.path ff.name
-          let _ = @mutableMap.set ctx.foreignSymPkg shimSym pkg.pkgId
-          if not (@mutableMap.has ctx.seenForeigns shimSym) then
-            let _ = @mutableMap.set ctx.seenForeigns shimSym 1
-            @mutableArray.push ctx.foreignDecls (MirForeignDecl {
-              cSymbol = shimSym,
-              params = tyListToForeign ff.paramTys 0 (@list.len ff.paramTys) (@mutableArray.new ()),
-              ret = tyToForeign ff.retTy
-            })
-          else
-            ()
         | _ ->
-          let _ = @mutableMap.set ctx.foreignSymPkg ff.symbol pkg.pkgId
-          if not (@mutableMap.has ctx.seenForeigns ff.symbol) then
-            let _ = @mutableMap.set ctx.seenForeigns ff.symbol 1
-            @mutableArray.push ctx.foreignDecls (MirForeignDecl {
-              cSymbol = ff.symbol,
-              params = tyListToForeign ff.paramTys 0 (@list.len ff.paramTys) (@mutableArray.new ()),
-              ret = tyToForeign ff.retTy
-            })
-          else
-            ()
+          let symbol = nativeForeignSymbol pkg.path ff
+          let _ = @mutableMap.set ctx.foreignSymPkg symbol pkg.pkgId
+          registerNativeForeign ctx symbol ff
     collectPkgForeigns ctx pkg names (i + 1) n
 
 fn lowerPkgRefinements : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]

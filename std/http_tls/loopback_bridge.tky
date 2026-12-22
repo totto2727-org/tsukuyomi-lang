@@ -5,7 +5,9 @@ foreign rust "tky_tls_generate_test_ca_cert" fn rtTlsGenCaCert : String -> Strin
 foreign rust "tky_tls_server_start" fn rtTlsServerStart : String -> String
 foreign rust "tky_tls_server_add_route" fn rtTlsServerAddRoute : Int -> String -> String
 foreign rust "tky_tls_server_poll_request" fn rtTlsServerPollRequest : Int -> Int -> String
+foreign rust "tky_tls_server_poll_bin" fn rtTlsServerPollBin : Int -> Int -> MutableBuffer
 foreign rust "tky_tls_server_respond" fn rtTlsServerRespond : Int -> String -> String
+foreign rust "tky_tls_server_respond_bin" fn rtTlsServerRespondBin : Int -> MutableBuffer -> MutableBuffer
 foreign rust "tky_tls_server_stats" fn rtTlsServerStats : Int -> String
 foreign rust "tky_tls_server_close" fn rtTlsServerClose : Int -> String
 foreign rust "tky_tls_proxy_start" fn rtTlsProxyStart : String -> String
@@ -119,7 +121,7 @@ pub fn generateLoopbackTestCaCert sanHost =
     caCertPem = jsonFieldStr val "ca_cert_pem",
     serverCertPem = jsonFieldStr val "server_cert_pem",
     serverKeyPem = jsonFieldStr val "server_key_pem"
-}
+  }
 
 fn encodeH2CfgJson : LoopbackServerConfig -> @json.JsonValue
 fn encodeH2CfgJson cfg =
@@ -196,30 +198,81 @@ pub fn addStreamBytesRoute srv path totalBytes chunkSize =
 
 pub fn pollLoopbackRequest : LoopbackServerHandle -> Int -> LoopbackPolledRequest ! [@platform.HttpError]
 pub fn pollLoopbackRequest srv timeoutMs =
-  let val = decodeBridgeOk (rtTlsServerPollRequest srv.serverHandle timeoutMs)
-  let hdrs =
-    match @json.getField val "headers" with
-      | @option.Some h -> jsonHeadersToMap h
-      | @option.None -> @map.empty ()
-  LoopbackPolledRequest {
-    hasRequest = jsonFieldBool val "has_request",
-    requestId = jsonFieldInt val "request_id",
-    method = jsonFieldStr val "method",
-    rawPath = jsonFieldStr val "raw_path",
-    httpVersion = jsonFieldStr val "http_version",
-    headers = hdrs,
-    body = jsonFieldStr val "body"
-}
+  let b = rtTlsServerPollBin srv.serverHandle timeoutMs
+  let total = @mutableBuffer.len b
+  if total < 2 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated loopback poll binary response" })
+  else if @mutableBuffer.byteAt b 0 == 0 then
+    binRaiseErr b total "loopback poll failed"
+  else if @mutableBuffer.byteAt b 1 == 0 then
+    LoopbackPolledRequest {
+      hasRequest = false,
+      requestId = 0,
+      method = "",
+      rawPath = "",
+      httpVersion = "",
+      headers = @map.empty (),
+      body = ""
+    }
+  else if total < 17 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated loopback polled request" })
+  else
+    let reqId = binReadU64 b 2
+    let ver = binVersionFromCode (@mutableBuffer.byteAt b 10)
+    let mlen = binReadU16 b 11
+    let mp = 13
+    let mend = mp + mlen
+    if mend + 4 > total then
+      raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated method in loopback poll" })
+    else
+      let method = @mutableBuffer.slice b mp mend
+      let plen = binReadU32 b mend
+      let pp = mend + 4
+      let pend = pp + plen
+      if pend + 2 > total then
+        raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated raw_path in loopback poll" })
+      else
+        let rawPath = if plen == 0 then "" else @mutableBuffer.slice b pp pend
+        let hcount = binReadU16 b pend
+        let (hdrs, hp) =
+          if hcount == 0 then (@map.empty (), pend + 2)
+          else binReadHeadersLoop b (pend + 2) hcount total (@mutableMap.new ())
+        if hp < 0 || hp + 4 > total then
+          raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated headers in loopback poll" })
+        else
+          let blen = binReadU32 b hp
+          let bp = hp + 4
+          let bend = bp + blen
+          if bend > total then
+            raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "truncated body in loopback poll" })
+          else
+            let body = if blen == 0 then "" else @mutableBuffer.slice b bp bend
+            LoopbackPolledRequest {
+              hasRequest = true,
+              requestId = reqId,
+              method = method,
+              rawPath = rawPath,
+              httpVersion = ver,
+              headers = hdrs,
+              body = body
+            }
 
 pub fn respondLoopbackRequest : LoopbackServerHandle -> Int -> Int -> Map String String -> String -> Unit ! [@platform.HttpError]
 pub fn respondLoopbackRequest srv requestId status headers body =
-  let m = @mutableMap.new ()
-  let _ = @mutableMap.set m "request_id" (@json.JInt requestId)
-  let _ = @mutableMap.set m "status" (@json.JInt status)
-  let _ = @mutableMap.set m "headers" (mapToJsonObj headers)
-  let _ = @mutableMap.set m "body" (@json.JString body)
-  let _ = decodeBridgeOk (rtTlsServerRespond srv.serverHandle (@json.stringify (@json.JObject (@mutableMap.toMap m))))
-  ()
+  let b = @mutableBuffer.withCapacity (64 + @str.len body)
+  let _ = @mutableBuffer.pushByte b 1
+  let _ = binPutU64 b requestId
+  let _ = binPutU16 b status
+  let _ = binWriteHeaders b headers
+  let _ = binPutBytesU32 b body
+  let rep = rtTlsServerRespondBin srv.serverHandle b
+  let total = @mutableBuffer.len rep
+  if total < 1 then
+    raise (@platform.HttpError { kind = @platform.BadResponse, status = 0, message = "empty loopback respond binary reply" })
+  else if @mutableBuffer.byteAt rep 0 == 0 then
+    binRaiseErr rep total "loopback respond failed"
+  else
+    ()
 
 pub fn loopbackServerStats : LoopbackServerHandle -> LoopbackServerStats ! [@platform.HttpError]
 pub fn loopbackServerStats srv =
@@ -231,7 +284,7 @@ pub fn loopbackServerStats srv =
     h2Requests = jsonFieldInt val "h2_requests",
     rejectedRapidResets = jsonFieldInt val "rejected_rapid_resets",
     rejectedHeaderFloods = jsonFieldInt val "rejected_header_floods"
-}
+  }
 
 pub fn closeLoopbackServer : LoopbackServerHandle -> Unit
 pub fn closeLoopbackServer srv =
@@ -247,7 +300,7 @@ pub fn startLoopbackProxy requiredAuth =
     proxyHandle = jsonFieldInt val "handle",
     port = jsonFieldInt val "port",
     url = jsonFieldStr val "url"
-}
+  }
 
 pub fn loopbackProxyStats : LoopbackProxyHandle -> LoopbackProxyStats ! [@platform.HttpError]
 pub fn loopbackProxyStats px =

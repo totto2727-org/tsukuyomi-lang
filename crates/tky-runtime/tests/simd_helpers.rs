@@ -103,7 +103,7 @@ fn ptr_is_aligned_and_ranges_overlap_edge_cases() {
 
 #[test]
 fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
-    let _guard = ALLOCATION_LOCK.lock().expect("allocation lock");
+    let _guard = ALLOCATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let base_allocs = tky_live_allocations();
 
@@ -177,7 +177,7 @@ fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
 
 #[test]
 fn portable_simd_box_eq_hash_array_slab_zero_leaks() {
-    let _guard = ALLOCATION_LOCK.lock().expect("allocation lock");
+    let _guard = ALLOCATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let base_allocs = tky_live_allocations();
 
@@ -229,7 +229,7 @@ fn portable_simd_box_eq_hash_array_slab_zero_leaks() {
 
 #[test]
 fn slab_copies_input_and_survives_until_last_release() {
-    let _guard = ALLOCATION_LOCK.lock().expect("allocation lock");
+    let _guard = ALLOCATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let before = tky_live_allocations();
         let empty = tky_slab_from_i64_slice(std::ptr::null(), 0);
