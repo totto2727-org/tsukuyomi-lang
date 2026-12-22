@@ -9,112 +9,113 @@ All 101 occurrences of `pureRow ()` are included. One seeds a capability row and
 Line | Binding | Classification and reason
 ---|---|---
 38 | capRow | Intermediate row only. The helper adds its capability before returning.
-148 | schedule.recurs | Constructs retry data without sleeping or invoking a callback.
-149 | schedule.spaced | Constructs retry data without sleeping or invoking a callback.
-150 | schedule.exponential | Constructs retry data without sleeping or invoking a callback.
-151 | schedule.maxRetries | Constructs retry data without sleeping or invoking a callback.
-178 | slab.fromList | Reads immutable inputs or constructs a value from their content and explicit arguments.
-179 | slab.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
-180 | slab.getOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
-181 | slab.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-182 | slab.unsafeGet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-185 | int.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
-188 | u64.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
-191 | f64.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
-192 | f64.toJsonString | Computes a scalar or text from the input bits in the fixed numeric environment.
-193 | f64.unsafeParse | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-194 | f64.sqrt | Computes a scalar or text from the input bits in the fixed numeric environment.
-195 | f64.floor | Computes a scalar or text from the input bits in the fixed numeric environment.
-196 | f64.ceil | Computes a scalar or text from the input bits in the fixed numeric environment.
-197 | f64.round | Computes a scalar or text from the input bits in the fixed numeric environment.
-198 | f64.trunc | Computes a scalar or text from the input bits in the fixed numeric environment.
-199 | f64.abs | Computes a scalar or text from the input bits in the fixed numeric environment.
-200 | f64.min | Computes a scalar or text from the input bits in the fixed numeric environment.
-201 | f64.max | Computes a scalar or text from the input bits in the fixed numeric environment.
-202 | f64.isNaN | Computes a scalar or text from the input bits in the fixed numeric environment.
-203 | f64.isInf | Computes a scalar or text from the input bits in the fixed numeric environment.
-204 | f64.isFinite | Computes a scalar or text from the input bits in the fixed numeric environment.
-205 | f64.toBits | Computes a scalar or text from the input bits in the fixed numeric environment.
-206 | f64.fromBits | Computes a scalar or text from the input bits in the fixed numeric environment.
-209 | f32.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
-210 | f32.toJsonString | Computes a scalar or text from the input bits in the fixed numeric environment.
-211 | f32.unsafeParse | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-212 | f32.sqrt | Computes a scalar or text from the input bits in the fixed numeric environment.
-213 | f32.floor | Computes a scalar or text from the input bits in the fixed numeric environment.
-214 | f32.ceil | Computes a scalar or text from the input bits in the fixed numeric environment.
-215 | f32.round | Computes a scalar or text from the input bits in the fixed numeric environment.
-216 | f32.trunc | Computes a scalar or text from the input bits in the fixed numeric environment.
-217 | f32.abs | Computes a scalar or text from the input bits in the fixed numeric environment.
-218 | f32.min | Computes a scalar or text from the input bits in the fixed numeric environment.
-219 | f32.max | Computes a scalar or text from the input bits in the fixed numeric environment.
-220 | f32.isNaN | Computes a scalar or text from the input bits in the fixed numeric environment.
-221 | f32.isInf | Computes a scalar or text from the input bits in the fixed numeric environment.
-222 | f32.isFinite | Computes a scalar or text from the input bits in the fixed numeric environment.
-223 | f32.toBits | Computes a scalar or text from the input bits in the fixed numeric environment.
-224 | f32.fromBits | Computes a scalar or text from the input bits in the fixed numeric environment.
-229 | numrt.cast | Computes a scalar or text from the input bits in the fixed numeric environment.
-232 | str.concat | Reads immutable inputs or constructs a value from their content and explicit arguments.
-233 | str.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
-234 | str.byteAtOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
-235 | str.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-236 | str.unsafeByteAt | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-237 | str.sliceAt | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-238 | str.sliceClamped | Reads immutable inputs or constructs a value from their content and explicit arguments.
-239 | str.unsafeSlice | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-240 | str.fromByte | Reads immutable inputs or constructs a value from their content and explicit arguments.
-241 | str.parseIntOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
-242 | str.unsafeParseInt | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-243 | str.contains | Reads immutable inputs or constructs a value from their content and explicit arguments.
-244 | str.startsWith | Reads immutable inputs or constructs a value from their content and explicit arguments.
-245 | str.endsWith | Reads immutable inputs or constructs a value from their content and explicit arguments.
-246 | str.trim | Reads immutable inputs or constructs a value from their content and explicit arguments.
-247 | str.split | Reads immutable inputs or constructs a value from their content and explicit arguments.
-252 | map.empty | Persistent collection operation. Traversal uses the stored entries and no external state.
-253 | map.len | Persistent collection operation. Traversal uses the stored entries and no external state.
-254 | map.has | Persistent collection operation. Traversal uses the stored entries and no external state.
-255 | map.getOr | Persistent collection operation. Traversal uses the stored entries and no external state.
-256 | map.set | Persistent collection operation. Traversal uses the stored entries and no external state.
-257 | map.remove | Persistent collection operation. Traversal uses the stored entries and no external state.
-258 | map.keys | Persistent collection operation. Traversal uses the stored entries and no external state.
-259 | map.values | Persistent collection operation. Traversal uses the stored entries and no external state.
-260 | map.entries | Persistent collection operation. Traversal uses the stored entries and no external state.
-261 | map.toList | Persistent collection operation. Traversal uses the stored entries and no external state.
-262 | map.fromList | Persistent collection operation. Traversal uses the stored entries and no external state.
-266 | array.empty | Reads immutable inputs or constructs a value from their content and explicit arguments.
-267 | array.fromList | Reads immutable inputs or constructs a value from their content and explicit arguments.
-268 | array.toList | Reads immutable inputs or constructs a value from their content and explicit arguments.
-269 | array.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
-270 | array.getOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
-271 | array.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-272 | array.unsafeGet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-273 | array.push | Reads immutable inputs or constructs a value from their content and explicit arguments.
-274 | array.setAt | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-275 | array.unsafeSet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-276 | array.sliceAt | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-277 | array.sliceClamped | Reads immutable inputs or constructs a value from their content and explicit arguments.
-278 | array.unsafeSlice | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
-279 | array.concat | Reads immutable inputs or constructs a value from their content and explicit arguments.
-280 | array.concatChunks | Reads immutable inputs or constructs a value from their content and explicit arguments.
-284 | set.empty | Persistent collection operation. Traversal uses the stored entries and no external state.
-285 | set.len | Persistent collection operation. Traversal uses the stored entries and no external state.
-286 | set.has | Persistent collection operation. Traversal uses the stored entries and no external state.
-287 | set.add | Persistent collection operation. Traversal uses the stored entries and no external state.
-288 | set.remove | Persistent collection operation. Traversal uses the stored entries and no external state.
-289 | set.union | Persistent collection operation. Traversal uses the stored entries and no external state.
-290 | set.diff | Persistent collection operation. Traversal uses the stored entries and no external state.
-291 | set.fromList | Persistent collection operation. Traversal uses the stored entries and no external state.
-292 | set.toList | Persistent collection operation. Traversal uses the stored entries and no external state.
-293 | set.toArray | Persistent collection operation. Traversal uses the stored entries and no external state.
-362 | list.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
-363 | list.getOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
-364 | list.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
-365 | list.unsafeGet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+149 | schedule.recurs | Constructs retry data without sleeping or invoking a callback.
+150 | schedule.spaced | Constructs retry data without sleeping or invoking a callback.
+151 | schedule.exponential | Constructs retry data without sleeping or invoking a callback.
+152 | schedule.maxRetries | Constructs retry data without sleeping or invoking a callback.
+179 | slab.fromList | Reads immutable inputs or constructs a value from their content and explicit arguments.
+180 | slab.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
+181 | slab.getOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
+182 | slab.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+183 | slab.unsafeGet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+186 | int.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
+189 | u64.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
+192 | f64.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
+193 | f64.toJsonString | Computes a scalar or text from the input bits in the fixed numeric environment.
+194 | f64.unsafeParse | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+195 | f64.sqrt | Computes a scalar or text from the input bits in the fixed numeric environment.
+196 | f64.floor | Computes a scalar or text from the input bits in the fixed numeric environment.
+197 | f64.ceil | Computes a scalar or text from the input bits in the fixed numeric environment.
+198 | f64.round | Computes a scalar or text from the input bits in the fixed numeric environment.
+199 | f64.trunc | Computes a scalar or text from the input bits in the fixed numeric environment.
+200 | f64.abs | Computes a scalar or text from the input bits in the fixed numeric environment.
+201 | f64.min | Computes a scalar or text from the input bits in the fixed numeric environment.
+202 | f64.max | Computes a scalar or text from the input bits in the fixed numeric environment.
+203 | f64.isNaN | Computes a scalar or text from the input bits in the fixed numeric environment.
+204 | f64.isInf | Computes a scalar or text from the input bits in the fixed numeric environment.
+205 | f64.isFinite | Computes a scalar or text from the input bits in the fixed numeric environment.
+206 | f64.toBits | Computes a scalar or text from the input bits in the fixed numeric environment.
+207 | f64.fromBits | Computes a scalar or text from the input bits in the fixed numeric environment.
+210 | f32.toString | Computes a scalar or text from the input bits in the fixed numeric environment.
+211 | f32.toJsonString | Computes a scalar or text from the input bits in the fixed numeric environment.
+212 | f32.unsafeParse | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+213 | f32.sqrt | Computes a scalar or text from the input bits in the fixed numeric environment.
+214 | f32.floor | Computes a scalar or text from the input bits in the fixed numeric environment.
+215 | f32.ceil | Computes a scalar or text from the input bits in the fixed numeric environment.
+216 | f32.round | Computes a scalar or text from the input bits in the fixed numeric environment.
+217 | f32.trunc | Computes a scalar or text from the input bits in the fixed numeric environment.
+218 | f32.abs | Computes a scalar or text from the input bits in the fixed numeric environment.
+219 | f32.min | Computes a scalar or text from the input bits in the fixed numeric environment.
+220 | f32.max | Computes a scalar or text from the input bits in the fixed numeric environment.
+221 | f32.isNaN | Computes a scalar or text from the input bits in the fixed numeric environment.
+222 | f32.isInf | Computes a scalar or text from the input bits in the fixed numeric environment.
+223 | f32.isFinite | Computes a scalar or text from the input bits in the fixed numeric environment.
+224 | f32.toBits | Computes a scalar or text from the input bits in the fixed numeric environment.
+225 | f32.fromBits | Computes a scalar or text from the input bits in the fixed numeric environment.
+230 | numrt.cast | Computes a scalar or text from the input bits in the fixed numeric environment.
+233 | str.concat | Reads immutable inputs or constructs a value from their content and explicit arguments.
+234 | str.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
+235 | str.byteAtOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
+236 | str.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+237 | str.unsafeByteAt | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+238 | str.sliceAt | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+239 | str.sliceClamped | Reads immutable inputs or constructs a value from their content and explicit arguments.
+240 | str.unsafeSlice | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+241 | str.fromByte | Reads immutable inputs or constructs a value from their content and explicit arguments.
+242 | str.parseIntOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
+243 | str.unsafeParseInt | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+244 | str.contains | Reads immutable inputs or constructs a value from their content and explicit arguments.
+245 | str.startsWith | Reads immutable inputs or constructs a value from their content and explicit arguments.
+246 | str.endsWith | Reads immutable inputs or constructs a value from their content and explicit arguments.
+247 | str.trim | Reads immutable inputs or constructs a value from their content and explicit arguments.
+248 | str.split | Reads immutable inputs or constructs a value from their content and explicit arguments.
+253 | map.empty | Persistent collection operation. Traversal uses the stored entries and no external state.
+254 | map.len | Persistent collection operation. Traversal uses the stored entries and no external state.
+255 | map.has | Persistent collection operation. Traversal uses the stored entries and no external state.
+256 | map.getOr | Persistent collection operation. Traversal uses the stored entries and no external state.
+257 | map.set | Persistent collection operation. Traversal uses the stored entries and no external state.
+258 | map.remove | Persistent collection operation. Traversal uses the stored entries and no external state.
+259 | map.keys | Persistent collection operation. Traversal uses the stored entries and no external state.
+260 | map.values | Persistent collection operation. Traversal uses the stored entries and no external state.
+261 | map.entries | Persistent collection operation. Traversal uses the stored entries and no external state.
+262 | map.toList | Persistent collection operation. Traversal uses the stored entries and no external state.
+263 | map.fromList | Persistent collection operation. Traversal uses the stored entries and no external state.
+267 | array.empty | Reads immutable inputs or constructs a value from their content and explicit arguments.
+268 | array.fromList | Reads immutable inputs or constructs a value from their content and explicit arguments.
+269 | array.toList | Reads immutable inputs or constructs a value from their content and explicit arguments.
+270 | array.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
+271 | array.getOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
+272 | array.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+273 | array.unsafeGet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+274 | array.push | Reads immutable inputs or constructs a value from their content and explicit arguments.
+275 | array.setAt | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+276 | array.unsafeSet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+277 | array.sliceAt | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+278 | array.sliceClamped | Reads immutable inputs or constructs a value from their content and explicit arguments.
+279 | array.unsafeSlice | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
+280 | array.concat | Reads immutable inputs or constructs a value from their content and explicit arguments.
+281 | array.concatChunks | Reads immutable inputs or constructs a value from their content and explicit arguments.
+285 | set.empty | Persistent collection operation. Traversal uses the stored entries and no external state.
+286 | set.len | Persistent collection operation. Traversal uses the stored entries and no external state.
+287 | set.has | Persistent collection operation. Traversal uses the stored entries and no external state.
+288 | set.add | Persistent collection operation. Traversal uses the stored entries and no external state.
+289 | set.remove | Persistent collection operation. Traversal uses the stored entries and no external state.
+290 | set.union | Persistent collection operation. Traversal uses the stored entries and no external state.
+291 | set.diff | Persistent collection operation. Traversal uses the stored entries and no external state.
+292 | set.fromList | Persistent collection operation. Traversal uses the stored entries and no external state.
+293 | set.toList | Persistent collection operation. Traversal uses the stored entries and no external state.
+294 | set.toArray | Persistent collection operation. Traversal uses the stored entries and no external state.
+363 | list.len | Reads immutable inputs or constructs a value from their content and explicit arguments.
+364 | list.getOr | Reads immutable inputs or constructs a value from their content and explicit arguments.
+365 | list.at | Reads or reconstructs immutable data under a bounds precondition. No observable mutation.
+366 | list.unsafeGet | Deterministic on valid input. Invalid input may trap. Use the checked alternative.
 
 ## Effectful builtins
 
 Old line | Operation | Previous row | Required capability and linear flag
 ---|---|---|---
 114 | sys.randomBytes | IoError only | "Random" false
+new | sys.platformRandomBytes | New host-only entry point | "PlatformRandom" false
 115 | sys.umask | empty | "Proc" false
 116 | sys.uid | empty | "Proc" false
 117 | sys.exit | empty | "Proc" false
@@ -196,7 +197,13 @@ Function | Capability boundary
 `stream.mapPar` | `Async, Clock, Mut` on the worker and enclosing call
 `stream.groupedWithinPull` | Constructs a `PullStream`. Its stored callback and subsequent `PullEmit` continuations require `Clock, Mut` when consumed.
 
-The deterministic `std/random.SeededLayer` allocates fresh state from seed 42 each time. Its first three draws are 1506743799, 1977330697 and 1139605638. This is separate from the operating system entropy primitive `@sys.randomBytes`, which requires built-in `Random` and can raise `IoError`.
+### Random byte providers
+
+`@sys.randomBytes` requires built-in `Random` and can raise `IoError`. Its operation is dispatched through the active standard `std/random.Random` provider. The compiler locates that capability by package provenance, regardless of import alias. A missing provider selects the host operation. Both native backends and Wasm query the current capability environment before reading an operation. The environment probe uses reserved operation index 2147483647.
+
+`@random.SeededLayer` acquires fresh state with seed 42. Its first three integer draws are 1506743799, 1977330697 and 1139605638. Each requested byte consumes the low eight bits of a draw. The first eight bytes are `[247, 9, 134, 211, 190, 8, 99, 44]`. A zero-length request or rejected count leaves the stream unchanged. Reacquiring the layer or reseeding resets the sequence. This layer is for deterministic tests.
+
+`@random.LiveLayer` obtains bytes directly from `@sys.platformRandomBytes`, preserving host errors. That primitive requires `PlatformRandom`. Providing a seeded layer cannot discharge this permission. The direct OS and mixed OS providers in `std/crypto` likewise use this host-only primitive. The independent `EntropySource` capability initializes `CryptoRandomLayer`. Both crypto PRNG layers and the credential adapter draw byte requests from their respective stream states.
 
 ## Compiler and std migration
 
@@ -208,7 +215,7 @@ Both `@option.expectSome` and `@oracle.expectSome` were checked in ordinary prog
 
 Foreign functions require explicit capabilities even when errors are declared. The six ABI names are `c`, `rust`, `ts`, `go`, `swift` and `kotlin`. The web and Wasm modes are targets. A focused typecheck tried each ABI under `web`, `wasm-core`, `wasm-jspi` and `wasm-cm`. All 24 declarations lacking a capability were rejected.
 
-This inventory compares the baseline with integration snapshot `d6c6745`. It lists capability names in explicit rows and counts `@mut.withLocalMut` or `Effect.withLocalMut` occurrences on added source lines, including changed lines and nested callbacks. It excludes comments and string literals. A changed row can retain existing capabilities. Empty cells indicate files that gained only local scopes in this scan.
+This inventory compares the baseline with integration snapshot `b3f0ba4`. It lists capability names in explicit rows and counts `@mut.withLocalMut` or `Effect.withLocalMut` occurrences on added source lines, including changed lines and nested callbacks. It excludes comments and string literals. A changed row can retain existing capabilities. Empty cells indicate files that gained only local scopes in this scan.
 
 The scan found 300 standard library files with 796 local scopes and 170 compiler files with 405 local scopes. Of these, 286 standard library files and 168 compiler files contain added or changed capability rows. The inventory records the migration separately from the checks above.
 
@@ -440,7 +447,7 @@ std/cred/jwk.tky | Mut | 1
 std/cred/jwt.tky | Mut | 3
 std/cred/x509.tky | Mut | 5
 std/crypto/crypto_test.tky | Async, Mut, Random | 0
-std/crypto/csprng.tky | @random.Random, Async, Mut, Random | 2
+std/crypto/csprng.tky | @random.Random, Async, Mut, PlatformRandom | 2
 std/crypto/ed25519.tky | Mut | 7
 std/crypto/mac.tky | Mut | 4
 std/crypto/p1b_conformance_test.tky | Mut | 1
@@ -584,7 +591,7 @@ std/pubsub/pubsub.tky | Async, Mut | 0
 std/quote/quote.tky | Mut | 12
 std/quote/quote_conformance_test.tky | Async, Io, Mut, Test | 0
 std/quote/quote_coverage_wbtest.tky | Mut | 0
-std/random/random.tky | Async, Clock, Mut, Random | 0
+std/random/random.tky | Async, Clock, Mut, PlatformRandom, Random | 0
 std/random/random_wbtest.tky |  | 1
 std/random/sampling.tky | Async, EntropySource, Mut, Random | 2
 std/regex/regex.tky | Mut | 8
