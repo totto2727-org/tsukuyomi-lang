@@ -1,0 +1,296 @@
+-- Static file serving, strict path-traversal containment, SSG candidate resolution, and FileSystem integration
+
+pub(all) record StaticFilesConfig {
+  rootDir : String,
+  urlPrefix : String,
+  indexFile : String,
+  htmlExtensionFallback : Bool,
+  cacheControl : @option.Option String
+}
+
+pub fn defaultStaticFilesConfig : String -> StaticFilesConfig
+pub fn defaultStaticFilesConfig rootDir =
+  StaticFilesConfig {
+    rootDir = rootDir,
+    urlPrefix = "",
+    indexFile = "index.html",
+    htmlExtensionFallback = true,
+    cacheControl = @option.None
+  }
+
+-- ---- Internal Path & Lookup Helpers ----
+
+fn sfHasUnsafePathByteLoop : String -> Int -> Int -> Bool
+fn sfHasUnsafePathByteLoop s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAt s i
+    if b == 0 || b == 10 || b == 13 || b == 92 then true
+    else sfHasUnsafePathByteLoop s (i + 1) n
+
+fn sfHasUnsafePathByte : String -> Bool
+fn sfHasUnsafePathByte s =
+  sfHasUnsafePathByteLoop s 0 (@str.len s)
+
+fn sfIsAsciiAlpha : Int -> Bool
+fn sfIsAsciiAlpha b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn sfHasWindowsDrivePrefix : String -> Bool
+fn sfHasWindowsDrivePrefix s =
+  let n = @str.len s
+  if n >= 2 && sfIsAsciiAlpha (@str.byteAt s 0) && @str.byteAt s 1 == 58 then
+    true
+  else if n >= 3 && @str.byteAt s 0 == 47 && sfIsAsciiAlpha (@str.byteAt s 1) && @str.byteAt s 2 == 58 then
+    true
+  else
+    false
+
+fn sfStripTrailingSlashes : String -> String
+fn sfStripTrailingSlashes s =
+  let n = @str.len s
+  if n > 0 && @str.byteAt s (n - 1) == 47 then
+    sfStripTrailingSlashes (@str.slice s 0 (n - 1))
+  else
+    s
+
+fn sfStripLeadingSlashes : String -> String
+fn sfStripLeadingSlashes s =
+  let n = @str.len s
+  if n > 0 && @str.byteAt s 0 == 47 then
+    sfStripLeadingSlashes (@str.slice s 1 n)
+  else
+    s
+
+fn sfStripUrlPrefix : String -> String -> String
+fn sfStripUrlPrefix rawPrefix requestPath =
+  let prefix = sfStripTrailingSlashes rawPrefix
+  if @str.len prefix == 0 then
+    requestPath
+  else if @str.startsWith requestPath prefix then
+    let plen = @str.len prefix
+    let rlen = @str.len requestPath
+    if rlen == plen then ""
+    else if @str.byteAt requestPath plen == 47 then @str.slice requestPath plen rlen
+    else requestPath
+  else
+    requestPath
+
+fn sfCollectCleanSegments : List String -> Int -> Int -> MutableArray String -> @result.Result String HttpServerError
+fn sfCollectCleanSegments parts i n out =
+  if i >= n then
+    @result.Ok (sfJoinSegments (@mutableArray.toArray out) 0 (@mutableArray.len out) (@mutableBuffer.new ()))
+  else
+    let seg = @list.get parts i
+    if seg == ".." then
+      @result.Err (httpError BadRequest "path traversal segment '..' is not allowed")
+    else
+      let _ =
+        if @str.len seg > 0 && seg != "." then
+          @mutableArray.push out seg
+        else ()
+      sfCollectCleanSegments parts (i + 1) n out
+
+fn sfJoinSegments : Array String -> Int -> Int -> MutableBuffer -> String
+fn sfJoinSegments segs i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushByte buf 47 else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get segs i)
+    sfJoinSegments segs (i + 1) n buf
+
+fn sfFindLastByte : String -> Int -> Int -> Int
+fn sfFindLastByte s target i =
+  if i < 0 then -1
+  else if @str.byteAt s i == target then i
+  else sfFindLastByte s target (i - 1)
+
+fn sfContainsByteLoop : String -> Int -> Int -> Int -> Bool
+fn sfContainsByteLoop s target i n =
+  if i >= n then false
+  else if @str.byteAt s i == target then true
+  else sfContainsByteLoop s target (i + 1) n
+
+fn sfLastSegment : String -> String
+fn sfLastSegment path =
+  let n = @str.len path
+  let slash = sfFindLastByte path 47 (n - 1)
+  if slash < 0 then path
+  else @str.slice path (slash + 1) n
+
+fn sfIsAllowedMethod : HttpMethod -> Bool
+fn sfIsAllowedMethod method =
+  match method with
+    | GET -> true
+    | HEAD -> true
+    | _ -> false
+
+fn sfTryRawCandidates : Array String -> Int -> Int -> (String -> @option.Option String) -> @option.Option (String, String)
+fn sfTryRawCandidates cands i n readCandFn =
+  if i >= n then @option.None
+  else
+    let cand = @array.get cands i
+    match readCandFn cand with
+      | @option.Some body -> @option.Some (cand, body)
+      | @option.None -> sfTryRawCandidates cands (i + 1) n readCandFn
+
+fn sfServeWithCandReader : StaticFilesConfig -> HttpRequest -> (String -> @option.Option String) -> HttpResponse ! [HttpServerError]
+fn sfServeWithCandReader cfg req readCandFn =
+  if not (sfIsAllowedMethod req.method) then
+    responseWithHeader (responseText 405 "method not allowed") "allow" "GET, HEAD"
+  else
+    let rel = orRaise (resolveStaticRelativePath cfg.urlPrefix req.path)
+    let cands = staticFileCandidates cfg rel
+    match sfTryRawCandidates cands 0 (@array.len cands) readCandFn with
+      | @option.Some pair ->
+        let (cand, body) = pair
+        buildStaticResponse req.method cand body cfg.cacheControl
+      | @option.None ->
+        responseText 404 "not found"
+
+fn sfLookupInMap : StaticFilesConfig -> Map String String -> String -> @option.Option String
+fn sfLookupInMap cfg files cand =
+  let joined = joinStaticRoot cfg.rootDir cand
+  match @map.getOpt files joined with
+    | @option.Some body -> @option.Some body
+    | @option.None ->
+      match @map.getOpt files cand with
+        | @option.Some body -> @option.Some body
+        | @option.None -> @map.getOpt files ("/" ++ cand)
+
+fn sfReadFileFs : String -> String ! [HttpServerError] with { @platform.FileSystem }
+fn sfReadFileFs fullPath =
+  @platform.FileSystem.readFile fullPath
+    |> catch
+      | @platform.PlatformError { kind, message } ->
+        match kind with
+          | @platform.NotFound ->
+            raise (httpError NotFound (if @str.len message > 0 then message else "static file not found"))
+          | _ ->
+            raise (httpError InternalError (if @str.len message > 0 then message else "failed to read static file"))
+
+fn sfTryCandidatesFs : StaticFilesConfig -> Array String -> Int -> Int -> @option.Option (String, String) ! [HttpServerError] with { @platform.FileSystem }
+fn sfTryCandidatesFs cfg cands i n =
+  if i >= n then @option.None
+  else
+    let cand = @array.get cands i
+    let fullPath = joinStaticRoot cfg.rootDir cand
+    if @platform.FileSystem.exists fullPath && not (@platform.FileSystem.isDir fullPath) then
+      let body = sfReadFileFs fullPath
+      @option.Some (cand, body)
+    else
+      sfTryCandidatesFs cfg cands (i + 1) n
+
+-- ---- Public Path Containment, SSG Resolution & Response Builders ----
+
+pub fn resolveStaticRelativePath : String -> String -> @result.Result String HttpServerError
+pub fn resolveStaticRelativePath urlPrefix requestPath =
+  if sfHasUnsafePathByte requestPath then
+    @result.Err (httpError BadRequest "static path contains forbidden NUL, CR, LF, or backslash")
+  else
+    let afterPrefix = sfStripUrlPrefix urlPrefix requestPath
+    match @url.percentDecode afterPrefix with
+      | @result.Err _ ->
+        @result.Err (httpError BadRequest "static path contains invalid percent-encoding")
+      | @result.Ok decoded ->
+        if sfHasUnsafePathByte decoded then
+          @result.Err (httpError BadRequest "decoded static path contains forbidden NUL, CR, LF, or backslash")
+        else if sfHasWindowsDrivePrefix decoded then
+          @result.Err (httpError BadRequest "static path must not contain a drive prefix")
+        else if @str.startsWith decoded "//" then
+          @result.Err (httpError BadRequest "static path must not start with '//'")
+        else
+          let parts = @str.split decoded "/"
+          sfCollectCleanSegments parts 0 (@list.len parts) (@mutableArray.new ())
+
+pub fn staticFileCandidates : StaticFilesConfig -> String -> Array String
+pub fn staticFileCandidates cfg rel =
+  let endsSlash = @str.endsWith rel "/"
+  let clean = sfStripLeadingSlashes (sfStripTrailingSlashes rel)
+  if @str.len clean == 0 then
+    @array.fromList [cfg.indexFile]
+  else
+    let lastSeg = sfLastSegment clean
+    let hasDot = sfContainsByteLoop lastSeg 46 0 (@str.len lastSeg)
+    if endsSlash || not hasDot then
+      if cfg.htmlExtensionFallback then
+        @array.fromList [clean, clean ++ ".html", clean ++ "/" ++ cfg.indexFile]
+      else
+        @array.fromList [clean, clean ++ "/" ++ cfg.indexFile]
+    else
+      @array.fromList [clean]
+
+pub fn joinStaticRoot : String -> String -> String
+pub fn joinStaticRoot rootDir relPath =
+  let cleanRel = sfStripLeadingSlashes relPath
+  if @str.len rootDir == 0 then
+    cleanRel
+  else
+    let cleanRoot = sfStripTrailingSlashes rootDir
+    if @str.len cleanRoot == 0 then
+      "/" ++ cleanRel
+    else if @str.len cleanRel == 0 then
+      cleanRoot
+    else
+      cleanRoot ++ "/" ++ cleanRel
+
+pub fn staticContentType : String -> String
+pub fn staticContentType path =
+  match @mime.guessTypeByExtension path with
+    | @option.Some ct -> ct
+    | @option.None -> "application/octet-stream"
+
+pub fn buildStaticResponse : HttpMethod -> String -> String -> @option.Option String -> HttpResponse
+pub fn buildStaticResponse method path body cacheControl =
+  let contentType = staticContentType path
+  let lenStr = @int.toString (@str.len body)
+  let baseHdrs = @map.fromList [
+    ("content-type", contentType),
+    ("content-length", lenStr)
+  ]
+  let hdrs =
+    match cacheControl with
+      | @option.Some cc ->
+        if @str.len cc > 0 && not (hasCrLfOrNull cc) then
+          @map.set baseHdrs "cache-control" cc
+        else baseHdrs
+      | @option.None -> baseHdrs
+  let isHead =
+    match method with
+      | HEAD -> true
+      | _ -> false
+  HttpResponse {
+    status = 200,
+    headers = hdrs,
+    body = if isHead then "" else body
+  }
+
+-- ---- Public Handlers & FileSystem Integration ----
+
+pub fn serveStaticFile : StaticFilesConfig -> HttpRequest -> (String -> @option.Option String) -> HttpResponse ! [HttpServerError]
+pub fn serveStaticFile cfg req readFn =
+  sfServeWithCandReader cfg req (\cand -> readFn (joinStaticRoot cfg.rootDir cand))
+
+pub fn staticFilesHandler : StaticFilesConfig -> (String -> @option.Option String) -> HttpHandler
+pub fn staticFilesHandler cfg readFn =
+  HttpHandler (\req -> serveStaticFile cfg req readFn)
+
+pub fn staticFilesFromMapHandler : StaticFilesConfig -> Map String String -> HttpHandler
+pub fn staticFilesFromMapHandler cfg files =
+  HttpHandler (\req ->
+    sfServeWithCandReader cfg req (\cand -> sfLookupInMap cfg files cand)
+  )
+
+pub fn serveStaticFileWithFs : StaticFilesConfig -> HttpRequest -> HttpResponse ! [HttpServerError] with { @platform.FileSystem }
+pub fn serveStaticFileWithFs cfg req =
+  if not (sfIsAllowedMethod req.method) then
+    responseWithHeader (responseText 405 "method not allowed") "allow" "GET, HEAD"
+  else
+    let rel = orRaise (resolveStaticRelativePath cfg.urlPrefix req.path)
+    let cands = staticFileCandidates cfg rel
+    match sfTryCandidatesFs cfg cands 0 (@array.len cands) with
+      | @option.Some pair ->
+        let (cand, body) = pair
+        buildStaticResponse req.method cand body cfg.cacheControl
+      | @option.None ->
+        responseText 404 "not found"

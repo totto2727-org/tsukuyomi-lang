@@ -1,0 +1,1238 @@
+-- Pure portable RFC 7515 / RFC 7519 JWT signing & verification (HS256, RS256, EdDSA),
+-- RFC 8017 RSASSA-PKCS1-v1_5 SHA-256 over pure-.tky base-2^24 Montgomery arithmetic,
+-- and RFC 7517 JWK / JWKS parsing and key lookup for @http_server.
+
+pub(all) type JwtAlg =
+  | HS256
+  | RS256
+  | EdDSA
+  deriving (Schema)
+
+pub(all) record RsaPublicKey {
+  n : Array Int,
+  e : Array Int
+}
+
+pub(all) record RsaPrivateKey {
+  n : Array Int,
+  e : Array Int,
+  d : Array Int
+}
+
+pub(all) type JwtKey =
+  | JwtHmacKey (Array Int)
+  | JwtRsaPublic RsaPublicKey
+  | JwtRsaPrivate RsaPrivateKey
+  | JwtEd25519Public (Array Int)
+  | JwtEd25519Private @crypto.Ed25519Keypair
+
+pub(all) record JwtHeader {
+  alg : JwtAlg,
+  typ : String,
+  kid : @option.Option String
+}
+
+pub(all) record JwtClaims {
+  iss : @option.Option String,
+  sub : @option.Option String,
+  aud : Array String,
+  exp : @option.Option Int,
+  nbf : @option.Option Int,
+  iat : @option.Option Int,
+  jti : @option.Option String,
+  extra : Map String @json.JsonValue
+}
+
+pub(all) record JwtToken {
+  header : JwtHeader,
+  claims : JwtClaims,
+  signingInput : String,
+  signature : Array Int
+}
+
+pub(all) record JwtVerifyOptions {
+  expectedAlg : @option.Option JwtAlg,
+  expectedIssuer : @option.Option String,
+  expectedAudience : @option.Option String,
+  leewaySecs : Int,
+  requireExp : Bool,
+  nowEpochSecs : Int
+}
+
+pub(all) record JwkEntry {
+  kty : String,
+  kid : @option.Option String,
+  alg : @option.Option JwtAlg,
+  useField : @option.Option String,
+  crv : @option.Option String,
+  x : @option.Option String,
+  d : @option.Option String,
+  k : @option.Option String,
+  n : @option.Option String,
+  e : @option.Option String
+}
+
+pub(all) record JwkKeySet {
+  keys : Array JwkEntry
+}
+
+-- ---- Helper Constructors & Algorithm Utilities ----
+
+pub fn jwtEmptyClaims : Unit -> JwtClaims
+pub fn jwtEmptyClaims () =
+  JwtClaims {
+    iss = @option.None,
+    sub = @option.None,
+    aud = @array.empty (),
+    exp = @option.None,
+    nbf = @option.None,
+    iat = @option.None,
+    jti = @option.None,
+    extra = @map.empty ()
+  }
+
+pub fn jwtDefaultVerifyOptions : Int -> JwtVerifyOptions
+pub fn jwtDefaultVerifyOptions nowEpochSecs =
+  JwtVerifyOptions {
+    expectedAlg = @option.None,
+    expectedIssuer = @option.None,
+    expectedAudience = @option.None,
+    leewaySecs = 0,
+    requireExp = false,
+    nowEpochSecs = nowEpochSecs
+  }
+
+pub fn jwtAlgToString : JwtAlg -> String
+pub fn jwtAlgToString alg =
+  match alg with
+    | HS256 -> "HS256"
+    | RS256 -> "RS256"
+    | EdDSA -> "EdDSA"
+
+fn jwtAlgEquals : JwtAlg -> JwtAlg -> Bool
+fn jwtAlgEquals a b =
+  jwtAlgToString a == jwtAlgToString b
+
+pub fn jwtParseAlg : String -> @result.Result JwtAlg HttpServerError
+pub fn jwtParseAlg raw =
+  if asciiLower raw == "none" then
+    @result.Err (httpError Unauthorized "JWT algorithm 'none' is forbidden")
+  else
+    match raw with
+      | "HS256" -> @result.Ok HS256
+      | "RS256" -> @result.Ok RS256
+      | "EdDSA" -> @result.Ok EdDSA
+      | _ -> @result.Err (httpError Unauthorized ("unsupported JWT algorithm: " ++ raw))
+
+fn jwtCopyStrArrToJson : Array String -> Int -> Int -> MutableArray @json.JsonValue -> Unit
+fn jwtCopyStrArrToJson src i n dst =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableArray.push dst (@json.JString (@array.get src i))
+    jwtCopyStrArrToJson src (i + 1) n dst
+
+fn jwtEncodeAudJson : Array String -> @option.Option @json.JsonValue
+fn jwtEncodeAudJson aud =
+  let n = @array.len aud
+  if n == 0 then
+    @option.None
+  else if n == 1 then
+    @option.Some (@json.JString (@array.get aud 0))
+  else
+    let out = @mutableArray.withCapacity n
+    let _ = jwtCopyStrArrToJson aud 0 n out
+    @option.Some (@json.JArray (@mutableArray.toArray out))
+
+pub fn jwtClaimsToJson : JwtClaims -> @json.JsonValue
+pub fn jwtClaimsToJson claims =
+  let m0 = claims.extra
+  let m1 =
+    match claims.iss with
+      | @option.Some v -> @map.set m0 "iss" (@json.JString v)
+      | @option.None -> m0
+  let m2 =
+    match claims.sub with
+      | @option.Some v -> @map.set m1 "sub" (@json.JString v)
+      | @option.None -> m1
+  let m3 =
+    match jwtEncodeAudJson claims.aud with
+      | @option.Some jv -> @map.set m2 "aud" jv
+      | @option.None -> m2
+  let m4 =
+    match claims.exp with
+      | @option.Some v -> @map.set m3 "exp" (@json.JInt v)
+      | @option.None -> m3
+  let m5 =
+    match claims.nbf with
+      | @option.Some v -> @map.set m4 "nbf" (@json.JInt v)
+      | @option.None -> m4
+  let m6 =
+    match claims.iat with
+      | @option.Some v -> @map.set m5 "iat" (@json.JInt v)
+      | @option.None -> m5
+  let m7 =
+    match claims.jti with
+      | @option.Some v -> @map.set m6 "jti" (@json.JString v)
+      | @option.None -> m6
+  @json.JObject m7
+
+-- ---- Pure .tky BigUint (little-endian base-2^24) & RFC 8017 RS256 ----
+
+fn rsaBase : Unit -> Int
+fn rsaBase () = 16777216
+
+fn rsaPosMod24 : Int -> Int
+fn rsaPosMod24 x =
+  let r = x % rsaBase ()
+  if r < 0 then r + rsaBase () else r
+
+fn rsaPushZeros : MutableArray Int -> Int -> Unit
+fn rsaPushZeros out count =
+  if count <= 0 then
+    ()
+  else
+    let _ = @mutableArray.push out 0
+    rsaPushZeros out (count - 1)
+
+fn rsaValidBytesLoop : Array Int -> Int -> Int -> Bool
+fn rsaValidBytesLoop bs i n =
+  if i >= n then
+    true
+  else
+    let b = @array.get bs i
+    if b < 0 || b > 255 then false
+    else rsaValidBytesLoop bs (i + 1) n
+
+fn rsaValidBytes : Array Int -> Bool
+fn rsaValidBytes bs =
+  rsaValidBytesLoop bs 0 (@array.len bs)
+
+fn rsaFirstNonZero : Array Int -> Int -> Int -> Int
+fn rsaFirstNonZero bs i n =
+  if i >= n then n
+  else if @array.get bs i != 0 then i
+  else rsaFirstNonZero bs (i + 1) n
+
+fn rsaStripLeadingZeros : Array Int -> Array Int
+fn rsaStripLeadingZeros bs =
+  let n = @array.len bs
+  let start = rsaFirstNonZero bs 0 n
+  if start == 0 then bs
+  else if start >= n then @array.empty ()
+  else @array.slice bs start n
+
+fn rsaTrimLen : Array Int -> Int -> Int
+fn rsaTrimLen limbs n =
+  if n <= 0 then 0
+  else if @array.get limbs (n - 1) != 0 then n
+  else rsaTrimLen limbs (n - 1)
+
+fn rsaTrim : Array Int -> Array Int
+fn rsaTrim limbs =
+  let n = @array.len limbs
+  let tLen = rsaTrimLen limbs n
+  if tLen == n then limbs
+  else if tLen == 0 then @array.empty ()
+  else @array.slice limbs 0 tLen
+
+fn rsaFromBeLoop : Array Int -> Int -> MutableArray Int -> Unit
+fn rsaFromBeLoop bs pos out =
+  if pos <= 0 then
+    ()
+  else
+    let b0 = if pos - 1 >= 0 then @array.get bs (pos - 1) else 0
+    let b1 = if pos - 2 >= 0 then @array.get bs (pos - 2) else 0
+    let b2 = if pos - 3 >= 0 then @array.get bs (pos - 3) else 0
+    let limb = b0 + b1 * 256 + b2 * 65536
+    let _ = @mutableArray.push out limb
+    rsaFromBeLoop bs (pos - 3) out
+
+fn rsaFromBeBytes : Array Int -> Array Int
+fn rsaFromBeBytes bs =
+  let n = @array.len bs
+  let out = @mutableArray.withCapacity ((n + 2) / 3)
+  let _ = rsaFromBeLoop bs n out
+  rsaTrim (@mutableArray.toArray out)
+
+fn rsaToBeLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit
+fn rsaToBeLoop limbs nLimbs byteIdx out =
+  if byteIdx < 0 then
+    ()
+  else
+    let limbIdx = byteIdx / 3
+    let shift = byteIdx % 3
+    let limb = if limbIdx < nLimbs then @array.get limbs limbIdx else 0
+    let b =
+      if shift == 0 then limb % 256
+      else if shift == 1 then (limb / 256) % 256
+      else (limb / 65536) % 256
+    let _ = @mutableArray.push out b
+    rsaToBeLoop limbs nLimbs (byteIdx - 1) out
+
+fn rsaToBeBytes : Array Int -> Int -> Array Int
+fn rsaToBeBytes limbs k =
+  let out = @mutableArray.withCapacity k
+  let _ = rsaToBeLoop limbs (@array.len limbs) (k - 1) out
+  @mutableArray.toArray out
+
+fn rsaCmpLoop : Array Int -> Array Int -> Int -> Int
+fn rsaCmpLoop a b i =
+  if i < 0 then
+    0
+  else
+    let ai = @array.get a i
+    let bi = @array.get b i
+    if ai < bi then -1
+    else if ai > bi then 1
+    else rsaCmpLoop a b (i - 1)
+
+fn rsaCmp : Array Int -> Array Int -> Int
+fn rsaCmp a b =
+  let ta = rsaTrim a
+  let tb = rsaTrim b
+  let la = @array.len ta
+  let lb = @array.len tb
+  if la < lb then -1
+  else if la > lb then 1
+  else rsaCmpLoop ta tb (la - 1)
+
+fn rsaSubLoop : Array Int -> Int -> Array Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit
+fn rsaSubLoop a la b lb i maxLen borrow out =
+  if i >= maxLen then
+    ()
+  else
+    let ai = if i < la then @array.get a i else 0
+    let bi = if i < lb then @array.get b i else 0
+    let diff = ai - bi - borrow
+    let (limb, nextBorrow) =
+      if diff < 0 then (diff + rsaBase (), 1)
+      else (diff, 0)
+    let _ = @mutableArray.push out limb
+    rsaSubLoop a la b lb (i + 1) maxLen nextBorrow out
+
+-- Requires a >= b.
+fn rsaSub : Array Int -> Array Int -> Array Int
+fn rsaSub a b =
+  let la = @array.len a
+  let lb = @array.len b
+  let out = @mutableArray.withCapacity la
+  let _ = rsaSubLoop a la b lb 0 la 0 out
+  rsaTrim (@mutableArray.toArray out)
+
+fn rsaIsOdd : Array Int -> Bool
+fn rsaIsOdd a =
+  if @array.len a == 0 then false
+  else (@array.get a 0 % 2) == 1
+
+fn rsaHighestBit : Int -> Int -> Int
+fn rsaHighestBit val bit =
+  if bit <= 0 then 0
+  else if (val / @binary.pow2 bit) % 2 == 1 then bit
+  else rsaHighestBit val (bit - 1)
+
+-- Computes (-n0^{-1}) mod 2^24 using Newton's method for odd n0.
+fn rsaMontInvLoop : Int -> Int -> Int -> Int
+fn rsaMontInvLoop n0 x iter =
+  if iter <= 0 then
+    x
+  else
+    let t = rsaPosMod24 (n0 * x)
+    let f = rsaPosMod24 (2 - t)
+    let nextX = rsaPosMod24 (x * f)
+    rsaMontInvLoop n0 nextX (iter - 1)
+
+fn rsaMontN0Inv : Int -> Int
+fn rsaMontN0Inv n0 =
+  let inv = rsaMontInvLoop n0 1 5
+  rsaPosMod24 (0 - inv)
+
+fn rsaMutGeLoop : MutableArray Int -> Array Int -> Int -> Bool
+fn rsaMutGeLoop r n i =
+  if i < 0 then
+    true
+  else
+    let ri = @mutableArray.get r i
+    let ni = @array.get n i
+    if ri > ni then true
+    else if ri < ni then false
+    else rsaMutGeLoop r n (i - 1)
+
+fn rsaMutDoubleLoop : MutableArray Int -> Int -> Int -> Int -> Unit
+fn rsaMutDoubleLoop r j k carry =
+  if j > k then
+    ()
+  else
+    let v = @mutableArray.get r j * 2 + carry
+    let _ = @mutableArray.set r j (v % rsaBase ())
+    rsaMutDoubleLoop r (j + 1) k (v / rsaBase ())
+
+fn rsaMutSubLoop : MutableArray Int -> Array Int -> Int -> Int -> Int -> Unit
+fn rsaMutSubLoop r n j k borrow =
+  if j >= k then
+    let _ = @mutableArray.set r k (@mutableArray.get r k - borrow)
+    ()
+  else
+    let diff = @mutableArray.get r j - @array.get n j - borrow
+    let (limb, nextBorrow) =
+      if diff < 0 then (diff + rsaBase (), 1)
+      else (diff, 0)
+    let _ = @mutableArray.set r j limb
+    rsaMutSubLoop r n (j + 1) k nextBorrow
+
+fn rsaDoubleModTimes : MutableArray Int -> Array Int -> Int -> Int -> Unit
+fn rsaDoubleModTimes r n k steps =
+  if steps <= 0 then
+    ()
+  else
+    let _ = rsaMutDoubleLoop r 0 k 0
+    let ge =
+      if @mutableArray.get r k > 0 then true
+      else rsaMutGeLoop r n (k - 1)
+    let _ = if ge then rsaMutSubLoop r n 0 k 0 else ()
+    rsaDoubleModTimes r n k (steps - 1)
+
+-- Computes R^2 mod n where R = (2^24)^len(n). Starts at 2^floor(log2(n)) < n.
+fn rsaComputeR2 : Array Int -> Array Int
+fn rsaComputeR2 n =
+  let k = @array.len n
+  let topBit = rsaHighestBit (@array.get n (k - 1)) 23
+  let expStart = 24 * (k - 1) + topBit
+  let r = @mutableArray.withCapacity (k + 1)
+  let _ = rsaPushZeros r (k + 1)
+  let _ = @mutableArray.set r (k - 1) (@binary.pow2 topBit)
+  let _ = rsaDoubleModTimes r n k (48 * k - expStart)
+  rsaTrim (@mutableArray.toArray r)
+
+fn rsaMontStep1 : MutableArray Int -> Int -> Array Int -> Int -> Int -> Int -> Int -> Unit
+fn rsaMontStep1 t ai b lb j k carry =
+  if j >= k then
+    let s1 = @mutableArray.get t k + carry
+    let _ = @mutableArray.set t k (s1 % rsaBase ())
+    let _ = @mutableArray.set t (k + 1) (s1 / rsaBase ())
+    ()
+  else
+    let bj = if j < lb then @array.get b j else 0
+    let cur = @mutableArray.get t j + ai * bj + carry
+    let _ = @mutableArray.set t j (cur % rsaBase ())
+    rsaMontStep1 t ai b lb (j + 1) k (cur / rsaBase ())
+
+fn rsaMontStep2 : MutableArray Int -> Int -> Array Int -> Int -> Int -> Int -> Unit
+fn rsaMontStep2 t m n j k carry =
+  if j >= k then
+    let s2 = @mutableArray.get t k + carry
+    let _ = @mutableArray.set t (k - 1) (s2 % rsaBase ())
+    let _ = @mutableArray.set t k (@mutableArray.get t (k + 1) + (s2 / rsaBase ()))
+    let _ = @mutableArray.set t (k + 1) 0
+    ()
+  else
+    let cur = @mutableArray.get t j + m * @array.get n j + carry
+    let _ = @mutableArray.set t (j - 1) (cur % rsaBase ())
+    rsaMontStep2 t m n (j + 1) k (cur / rsaBase ())
+
+fn rsaMontOuter : MutableArray Int -> Array Int -> Int -> Array Int -> Int -> Array Int -> Int -> Int -> Int -> Unit
+fn rsaMontOuter t a la b lb n k n0Inv i =
+  if i >= k then
+    ()
+  else
+    let ai = if i < la then @array.get a i else 0
+    let _ = rsaMontStep1 t ai b lb 0 k 0
+    let m = rsaPosMod24 (@mutableArray.get t 0 * n0Inv)
+    let c2 = (@mutableArray.get t 0 + m * @array.get n 0) / rsaBase ()
+    let _ = rsaMontStep2 t m n 1 k c2
+    rsaMontOuter t a la b lb n k n0Inv (i + 1)
+
+fn rsaCopyMutPrefix : MutableArray Int -> Int -> Int -> MutableArray Int -> Unit
+fn rsaCopyMutPrefix src i count dst =
+  if i >= count then
+    ()
+  else
+    let _ = @mutableArray.push dst (@mutableArray.get src i)
+    rsaCopyMutPrefix src (i + 1) count dst
+
+-- CIOS Montgomery multiplication: computes a * b * R^{-1} mod n for 0 <= a, b < n.
+fn rsaMontMul : Array Int -> Array Int -> Array Int -> Int -> Array Int
+fn rsaMontMul a b n n0Inv =
+  let k = @array.len n
+  let t = @mutableArray.withCapacity (k + 2)
+  let _ = rsaPushZeros t (k + 2)
+  let _ = rsaMontOuter t a (@array.len a) b (@array.len b) n k n0Inv 0
+  let out = @mutableArray.withCapacity (k + 1)
+  let _ = rsaCopyMutPrefix t 0 (k + 1) out
+  let raw = rsaTrim (@mutableArray.toArray out)
+  if rsaCmp raw n >= 0 then rsaSub raw n else raw
+
+fn rsaModPowLoop : Array Int -> Array Int -> Array Int -> Array Int -> Int -> Int -> Int -> Array Int
+fn rsaModPowLoop acc expLimbs baseMont n n0Inv limbIdx bitIdx =
+  if limbIdx < 0 then
+    acc
+  else
+    let sq = rsaMontMul acc acc n n0Inv
+    let bitVal = (@array.get expLimbs limbIdx / @binary.pow2 bitIdx) % 2
+    let nextAcc = if bitVal == 1 then rsaMontMul sq baseMont n n0Inv else sq
+    let nextLimb = if bitIdx > 0 then limbIdx else limbIdx - 1
+    let nextBit = if bitIdx > 0 then bitIdx - 1 else 23
+    rsaModPowLoop nextAcc expLimbs baseMont n n0Inv nextLimb nextBit
+
+fn rsaModPow : Array Int -> Array Int -> Array Int -> @result.Result (Array Int) HttpServerError
+fn rsaModPow base exp n =
+  let nTrim = rsaTrim n
+  let one = @array.fromList [1]
+  if @array.len nTrim == 0 || not (rsaIsOdd nTrim) || rsaCmp nTrim one <= 0 then
+    @result.Err (httpError BadRequest "RSA modulus must be an odd integer greater than 1")
+  else if rsaCmp base nTrim >= 0 then
+    @result.Err (httpError BadRequest "RSA base integer must be strictly less than modulus")
+  else
+    let expTrim = rsaTrim exp
+    if @array.len expTrim == 0 then
+      @result.Ok one
+    else
+      let n0Inv = rsaMontN0Inv (@array.get nTrim 0)
+      let r2 = rsaComputeR2 nTrim
+      let baseMont = rsaMontMul base r2 nTrim n0Inv
+      let topLimb = @array.len expTrim - 1
+      let topBit = rsaHighestBit (@array.get expTrim topLimb) 23
+      let startLimb = if topBit > 0 then topLimb else topLimb - 1
+      let startBit = if topBit > 0 then topBit - 1 else 23
+      let accMont = rsaModPowLoop baseMont expTrim baseMont nTrim n0Inv startLimb startBit
+      @result.Ok (rsaMontMul accMont one nTrim n0Inv)
+
+fn rsaPushBytes : MutableArray Int -> Array Int -> Int -> Int -> Unit
+fn rsaPushBytes out src i n =
+  if i >= n then
+    ()
+  else
+    let _ = @mutableArray.push out (@array.get src i)
+    rsaPushBytes out src (i + 1) n
+
+fn rsaPushRepeatByte : MutableArray Int -> Int -> Int -> Unit
+fn rsaPushRepeatByte out byteVal count =
+  if count <= 0 then
+    ()
+  else
+    let _ = @mutableArray.push out byteVal
+    rsaPushRepeatByte out byteVal (count - 1)
+
+-- RFC 8017 Section 9.2 EMSA-PKCS1-v1_5 encoding for SHA-256 (requires k >= 62).
+fn rsaEmsaPkcs1v15Sha256 : Array Int -> Int -> Array Int
+fn rsaEmsaPkcs1v15Sha256 msgBytes k =
+  let prefix = @array.fromList [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+  let digest = @crypto.sha256 msgBytes
+  let tLen = @array.len prefix + @array.len digest
+  let psLen = k - tLen - 3
+  let out = @mutableArray.withCapacity k
+  let _ = @mutableArray.push out 0
+  let _ = @mutableArray.push out 1
+  let _ = rsaPushRepeatByte out 255 psLen
+  let _ = @mutableArray.push out 0
+  let _ = rsaPushBytes out prefix 0 (@array.len prefix)
+  let _ = rsaPushBytes out digest 0 (@array.len digest)
+  @mutableArray.toArray out
+
+pub fn rsaSha256Sign : RsaPrivateKey -> Array Int -> @result.Result (Array Int) HttpServerError
+pub fn rsaSha256Sign sk msgBytes =
+  if not (rsaValidBytes sk.n) || not (rsaValidBytes sk.e) || not (rsaValidBytes sk.d) then
+    @result.Err (httpError BadRequest "RSA private key bytes must be in 0..255")
+  else
+    let nNorm = rsaStripLeadingZeros sk.n
+    let k = @array.len nNorm
+    if k < 62 then
+      @result.Err (httpError BadRequest "RSA modulus must be at least 62 bytes for PKCS#1 v1.5 SHA-256")
+    else
+      let nLimbs = rsaFromBeBytes nNorm
+      let dLimbs = rsaFromBeBytes sk.d
+      if not (rsaIsOdd nLimbs) then
+        @result.Err (httpError BadRequest "RSA modulus must be odd")
+      else if @array.len dLimbs == 0 || rsaCmp dLimbs nLimbs >= 0 then
+        @result.Err (httpError BadRequest "RSA private exponent must be in 1..n-1")
+      else
+        let em = rsaEmsaPkcs1v15Sha256 msgBytes k
+        let mLimbs = rsaFromBeBytes em
+        match rsaModPow mLimbs dLimbs nLimbs with
+          | @result.Err err -> @result.Err err
+          | @result.Ok sLimbs -> @result.Ok (rsaToBeBytes sLimbs k)
+
+pub fn rsaSha256Verify : RsaPublicKey -> Array Int -> Array Int -> Bool
+pub fn rsaSha256Verify pk msgBytes sigBytes =
+  if not (rsaValidBytes pk.n) || not (rsaValidBytes pk.e) || not (rsaValidBytes sigBytes) then
+    false
+  else
+    let nNorm = rsaStripLeadingZeros pk.n
+    let k = @array.len nNorm
+    if k < 62 || @array.len sigBytes != k then
+      false
+    else
+      let nLimbs = rsaFromBeBytes nNorm
+      let eLimbs = rsaFromBeBytes pk.e
+      let sLimbs = rsaFromBeBytes sigBytes
+      let three = @array.fromList [3]
+      if not (rsaIsOdd nLimbs) || not (rsaIsOdd eLimbs) || rsaCmp eLimbs three < 0 then
+        false
+      else if rsaCmp sLimbs nLimbs >= 0 then
+        false
+      else
+        match rsaModPow sLimbs eLimbs nLimbs with
+          | @result.Err _ -> false
+          | @result.Ok mLimbs ->
+            let computedEm = rsaToBeBytes mLimbs k
+            let expectedEm = rsaEmsaPkcs1v15Sha256 msgBytes k
+            @crypto.timingSafeEqual computedEm expectedEm
+
+-- ---- Core JWT Signing, Decoding, and Verification ----
+
+fn jwtEncodeHeaderJson : JwtAlg -> @option.Option String -> String
+fn jwtEncodeHeaderJson alg kidOpt =
+  let m0 : Map String @json.JsonValue = @map.empty ()
+  let m1 = @map.set m0 "alg" (@json.JString (jwtAlgToString alg))
+  let m2 = @map.set m1 "typ" (@json.JString "JWT")
+  let m3 =
+    match kidOpt with
+      | @option.Some kid -> @map.set m2 "kid" (@json.JString kid)
+      | @option.None -> m2
+  @json.stringify (@json.JObject m3)
+
+fn jwtComputeSignature : JwtAlg -> JwtKey -> Array Int -> @result.Result (Array Int) HttpServerError
+fn jwtComputeSignature alg key signingBytes =
+  match alg with
+    | HS256 ->
+      match key with
+        | JwtHmacKey secret ->
+          if @array.len secret == 0 then
+            @result.Err (httpError BadRequest "HS256 secret key must not be empty")
+          else
+            @result.Ok (@crypto.hmacSha256 secret signingBytes)
+        | _ -> @result.Err (httpError BadRequest "key type does not match HS256")
+    | RS256 ->
+      match key with
+        | JwtRsaPrivate sk -> rsaSha256Sign sk signingBytes
+        | _ -> @result.Err (httpError BadRequest "RS256 signing requires JwtRsaPrivate")
+    | EdDSA ->
+      match key with
+        | JwtEd25519Private kp ->
+          if @array.len kp.seed != 32 || @array.len kp.publicKey != 32 then
+            @result.Err (httpError BadRequest "Ed25519 keypair must have 32-byte seed and public key")
+          else
+            @result.Ok (@crypto.ed25519SignWithKeypair kp signingBytes)
+        | _ -> @result.Err (httpError BadRequest "EdDSA signing requires JwtEd25519Private")
+
+pub fn jwtSign : JwtAlg -> JwtKey -> JwtClaims -> @option.Option String -> @result.Result String HttpServerError
+pub fn jwtSign alg key claims kidOpt =
+  let headerB64 = @encoding.base64UrlEncodeRaw (jwtEncodeHeaderJson alg kidOpt)
+  let payloadB64 = @encoding.base64UrlEncodeRaw (@json.stringify (jwtClaimsToJson claims))
+  let signingInput = headerB64 ++ "." ++ payloadB64
+  let signingBytes = @binary.bytesFromString signingInput
+  match jwtComputeSignature alg key signingBytes with
+    | @result.Err err -> @result.Err err
+    | @result.Ok sigBytes ->
+      let sigB64 = @encoding.base64UrlEncodeRawBytes sigBytes
+      @result.Ok (signingInput ++ "." ++ sigB64)
+
+fn jwtDecodeB64UrlStr : String -> String -> @result.Result String HttpServerError
+fn jwtDecodeB64UrlStr label raw =
+  match @encoding.base64UrlDecodeRaw raw with
+    | @result.Ok s -> @result.Ok s
+    | @result.Err _ -> @result.Err (httpError Unauthorized ("invalid base64url in JWT " ++ label))
+
+fn jwtDecodeB64UrlBytes : String -> String -> @result.Result (Array Int) HttpServerError
+fn jwtDecodeB64UrlBytes label raw =
+  match @encoding.base64UrlDecodeRawBytes raw with
+    | @result.Ok bs -> @result.Ok bs
+    | @result.Err _ -> @result.Err (httpError Unauthorized ("invalid base64url bytes in JWT " ++ label))
+
+fn jwtParseHeaderObject : @json.JsonValue -> @result.Result JwtHeader HttpServerError
+fn jwtParseHeaderObject jv =
+  match jv with
+    | @json.JObject _ ->
+      match @json.getField jv "alg" with
+        | @option.None -> @result.Err (httpError Unauthorized "JWT header missing 'alg'")
+        | @option.Some algJv ->
+          match algJv with
+            | @json.JString algStr ->
+              match jwtParseAlg algStr with
+                | @result.Err err -> @result.Err err
+                | @result.Ok alg ->
+                  let typRes =
+                    match @json.getField jv "typ" with
+                      | @option.None -> @result.Ok "JWT"
+                      | @option.Some tJv ->
+                        match tJv with
+                          | @json.JString t -> @result.Ok t
+                          | _ -> @result.Err (httpError Unauthorized "JWT header 'typ' must be a string")
+                  let kidRes =
+                    match @json.getField jv "kid" with
+                      | @option.None -> @result.Ok @option.None
+                      | @option.Some kJv ->
+                        match kJv with
+                          | @json.JString k -> @result.Ok (@option.Some k)
+                          | _ -> @result.Err (httpError Unauthorized "JWT header 'kid' must be a string")
+                  match typRes with
+                    | @result.Err err -> @result.Err err
+                    | @result.Ok typ ->
+                      match kidRes with
+                        | @result.Err err -> @result.Err err
+                        | @result.Ok kid ->
+                          @result.Ok (JwtHeader { alg = alg, typ = typ, kid = kid })
+            | _ -> @result.Err (httpError Unauthorized "JWT header 'alg' must be a string")
+    | _ -> @result.Err (httpError Unauthorized "JWT header must be a JSON object")
+
+fn jwtGetOptStringClaim : @json.JsonValue -> String -> @result.Result (@option.Option String) HttpServerError
+fn jwtGetOptStringClaim jv key =
+  match @json.getField jv key with
+    | @option.None -> @result.Ok @option.None
+    | @option.Some field ->
+      match field with
+        | @json.JString s -> @result.Ok (@option.Some s)
+        | _ -> @result.Err (httpError Unauthorized ("JWT claim '" ++ key ++ "' must be a string"))
+
+fn jwtGetOptIntClaim : @json.JsonValue -> String -> @result.Result (@option.Option Int) HttpServerError
+fn jwtGetOptIntClaim jv key =
+  match @json.getField jv key with
+    | @option.None -> @result.Ok @option.None
+    | @option.Some field ->
+      match field with
+        | @json.JInt n -> @result.Ok (@option.Some n)
+        | _ -> @result.Err (httpError Unauthorized ("JWT claim '" ++ key ++ "' must be an integer"))
+
+fn jwtCollectAudStrings : Array @json.JsonValue -> Int -> Int -> MutableArray String -> @result.Result (Array String) HttpServerError
+fn jwtCollectAudStrings arr i n out =
+  if i >= n then
+    @result.Ok (@mutableArray.toArray out)
+  else
+    match @array.get arr i with
+      | @json.JString s ->
+        let _ = @mutableArray.push out s
+        jwtCollectAudStrings arr (i + 1) n out
+      | _ -> @result.Err (httpError Unauthorized "JWT claim 'aud' array elements must be strings")
+
+fn jwtGetAudClaim : @json.JsonValue -> @result.Result (Array String) HttpServerError
+fn jwtGetAudClaim jv =
+  match @json.getField jv "aud" with
+    | @option.None -> @result.Ok (@array.empty ())
+    | @option.Some field ->
+      match field with
+        | @json.JString s -> @result.Ok (@array.fromList [s])
+        | @json.JArray arr ->
+          jwtCollectAudStrings arr 0 (@array.len arr) (@mutableArray.withCapacity (@array.len arr))
+        | _ -> @result.Err (httpError Unauthorized "JWT claim 'aud' must be a string or string array")
+
+fn jwtIsRegisteredClaim : String -> Bool
+fn jwtIsRegisteredClaim k =
+  k == "iss" || k == "sub" || k == "aud" || k == "exp" || k == "nbf" || k == "iat" || k == "jti"
+
+fn jwtCollectExtraClaims : Map String @json.JsonValue -> List String -> Int -> Int -> MutableMap String @json.JsonValue -> Map String @json.JsonValue
+fn jwtCollectExtraClaims fields ks i n dst =
+  if i >= n then
+    @mutableMap.toMap dst
+  else
+    let k = @list.get ks i
+    let _ =
+      if not (jwtIsRegisteredClaim k) then
+        @mutableMap.set dst k (@map.getOr fields k @json.JNull)
+      else
+        ()
+    jwtCollectExtraClaims fields ks (i + 1) n dst
+
+fn jwtParseClaimsObject : @json.JsonValue -> @result.Result JwtClaims HttpServerError
+fn jwtParseClaimsObject jv =
+  match jv with
+    | @json.JObject fields ->
+      match jwtGetOptStringClaim jv "iss" with
+        | @result.Err e -> @result.Err e
+        | @result.Ok iss ->
+          match jwtGetOptStringClaim jv "sub" with
+            | @result.Err e -> @result.Err e
+            | @result.Ok sub ->
+              match jwtGetAudClaim jv with
+                | @result.Err e -> @result.Err e
+                | @result.Ok aud ->
+                  match jwtGetOptIntClaim jv "exp" with
+                    | @result.Err e -> @result.Err e
+                    | @result.Ok exp ->
+                      match jwtGetOptIntClaim jv "nbf" with
+                        | @result.Err e -> @result.Err e
+                        | @result.Ok nbf ->
+                          match jwtGetOptIntClaim jv "iat" with
+                            | @result.Err e -> @result.Err e
+                            | @result.Ok iat ->
+                              match jwtGetOptStringClaim jv "jti" with
+                                | @result.Err e -> @result.Err e
+                                | @result.Ok jti ->
+                                  let ks = @map.keys fields
+                                  let extra = jwtCollectExtraClaims fields ks 0 (@list.len ks) (@mutableMap.new ())
+                                  @result.Ok (JwtClaims {
+                                    iss = iss,
+                                    sub = sub,
+                                    aud = aud,
+                                    exp = exp,
+                                    nbf = nbf,
+                                    iat = iat,
+                                    jti = jti,
+                                    extra = extra
+                                  })
+    | _ -> @result.Err (httpError Unauthorized "JWT payload must be a JSON object")
+
+fn jwtSplitSegments : String -> @result.Result (String, String, String) HttpServerError
+fn jwtSplitSegments token =
+  let parts = @str.split token "."
+  if @list.len parts != 3 then
+    @result.Err (httpError Unauthorized "JWT must contain exactly 3 dot-separated segments")
+  else
+    let h = @list.get parts 0
+    let p = @list.get parts 1
+    let s = @list.get parts 2
+    if @str.len h == 0 || @str.len p == 0 || @str.len s == 0 then
+      @result.Err (httpError Unauthorized "JWT segments must be non-empty")
+    else
+      @result.Ok (h, p, s)
+
+pub fn jwtDecode : String -> @result.Result JwtToken HttpServerError
+pub fn jwtDecode token =
+  match jwtSplitSegments token with
+    | @result.Err e -> @result.Err e
+    | @result.Ok segs ->
+      let (hB64, pB64, sB64) = segs
+      match jwtDecodeB64UrlStr "header" hB64 with
+        | @result.Err e -> @result.Err e
+        | @result.Ok hJsonStr ->
+          match @json.parse hJsonStr with
+            | @result.Err msg -> @result.Err (httpError Unauthorized ("invalid JWT header JSON: " ++ msg))
+            | @result.Ok hJv ->
+              match jwtParseHeaderObject hJv with
+                | @result.Err e -> @result.Err e
+                | @result.Ok header ->
+                  match jwtDecodeB64UrlStr "payload" pB64 with
+                    | @result.Err e -> @result.Err e
+                    | @result.Ok pJsonStr ->
+                      match @json.parse pJsonStr with
+                        | @result.Err msg -> @result.Err (httpError Unauthorized ("invalid JWT payload JSON: " ++ msg))
+                        | @result.Ok pJv ->
+                          match jwtParseClaimsObject pJv with
+                            | @result.Err e -> @result.Err e
+                            | @result.Ok claims ->
+                              match jwtDecodeB64UrlBytes "signature" sB64 with
+                                | @result.Err e -> @result.Err e
+                                | @result.Ok sigBytes ->
+                                  @result.Ok (JwtToken {
+                                    header = header,
+                                    claims = claims,
+                                    signingInput = hB64 ++ "." ++ pB64,
+                                    signature = sigBytes
+                                  })
+
+fn jwtVerifySignatureBytes : JwtAlg -> JwtKey -> Array Int -> Array Int -> @result.Result Unit HttpServerError
+fn jwtVerifySignatureBytes alg key signingBytes sigBytes =
+  match alg with
+    | HS256 ->
+      match key with
+        | JwtHmacKey secret ->
+          if @array.len secret == 0 then
+            @result.Err (httpError Unauthorized "HS256 secret key must not be empty")
+          else
+            let expected = @crypto.hmacSha256 secret signingBytes
+            if @crypto.timingSafeEqual expected sigBytes then
+              @result.Ok ()
+            else
+              @result.Err (httpError Unauthorized "HS256 signature verification failed")
+        | _ -> @result.Err (httpError Unauthorized "key type does not match HS256")
+    | RS256 ->
+      let pkOpt =
+        match key with
+          | JwtRsaPublic pk -> @option.Some pk
+          | JwtRsaPrivate sk -> @option.Some (RsaPublicKey { n = sk.n, e = sk.e })
+          | _ -> @option.None
+      match pkOpt with
+        | @option.None -> @result.Err (httpError Unauthorized "RS256 verification requires an RSA key")
+        | @option.Some pk ->
+          if rsaSha256Verify pk signingBytes sigBytes then
+            @result.Ok ()
+          else
+            @result.Err (httpError Unauthorized "RS256 signature verification failed")
+    | EdDSA ->
+      let pkOpt =
+        match key with
+          | JwtEd25519Public pk -> @option.Some pk
+          | JwtEd25519Private kp -> @option.Some kp.publicKey
+          | _ -> @option.None
+      match pkOpt with
+        | @option.None -> @result.Err (httpError Unauthorized "EdDSA verification requires an Ed25519 key")
+        | @option.Some pk ->
+          if @array.len pk != 32 then
+            @result.Err (httpError Unauthorized "Ed25519 public key must be 32 bytes")
+          else if @crypto.ed25519Verify pk signingBytes sigBytes then
+            @result.Ok ()
+          else
+            @result.Err (httpError Unauthorized "EdDSA signature verification failed")
+
+fn jwtAudContains : Array String -> String -> Int -> Int -> Bool
+fn jwtAudContains auds target i n =
+  if i >= n then
+    false
+  else if @array.get auds i == target then
+    true
+  else
+    jwtAudContains auds target (i + 1) n
+
+fn jwtValidateClaims : JwtClaims -> JwtVerifyOptions -> @result.Result Unit HttpServerError
+fn jwtValidateClaims claims opts =
+  let leeway = if opts.leewaySecs < 0 then 0 else opts.leewaySecs
+  let nowSecs = opts.nowEpochSecs
+  let expRes =
+    match claims.exp with
+      | @option.None ->
+        if opts.requireExp then
+          @result.Err (httpError Unauthorized "JWT missing required 'exp' claim")
+        else
+          @result.Ok ()
+      | @option.Some expVal ->
+        if nowSecs >= expVal + leeway then
+          @result.Err (httpError Unauthorized "JWT has expired")
+        else
+          @result.Ok ()
+  match expRes with
+    | @result.Err e -> @result.Err e
+    | @result.Ok _ ->
+      let nbfRes =
+        match claims.nbf with
+          | @option.None -> @result.Ok ()
+          | @option.Some nbfVal ->
+            if nowSecs + leeway < nbfVal then
+              @result.Err (httpError Unauthorized "JWT is not yet valid ('nbf')")
+            else
+              @result.Ok ()
+      match nbfRes with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          let issRes =
+            match opts.expectedIssuer with
+              | @option.None -> @result.Ok ()
+              | @option.Some expIss ->
+                match claims.iss with
+                  | @option.Some actualIss ->
+                    if actualIss == expIss then @result.Ok ()
+                    else @result.Err (httpError Forbidden ("expected issuer '" ++ expIss ++ "', got '" ++ actualIss ++ "'"))
+                  | @option.None ->
+                    @result.Err (httpError Forbidden ("JWT missing expected issuer '" ++ expIss ++ "'"))
+          match issRes with
+            | @result.Err e -> @result.Err e
+            | @result.Ok _ ->
+              match opts.expectedAudience with
+                | @option.None -> @result.Ok ()
+                | @option.Some expAud ->
+                  if jwtAudContains claims.aud expAud 0 (@array.len claims.aud) then
+                    @result.Ok ()
+                  else
+                    @result.Err (httpError Forbidden ("JWT missing expected audience '" ++ expAud ++ "'"))
+
+pub fn jwtVerify : String -> JwtKey -> JwtVerifyOptions -> @result.Result JwtToken HttpServerError
+pub fn jwtVerify token key opts =
+  match jwtDecode token with
+    | @result.Err e -> @result.Err e
+    | @result.Ok decoded ->
+      let algRes =
+        match opts.expectedAlg with
+          | @option.None -> @result.Ok ()
+          | @option.Some expAlg ->
+            if jwtAlgEquals decoded.header.alg expAlg then
+              @result.Ok ()
+            else
+              @result.Err (httpError Unauthorized ("expected algorithm " ++ jwtAlgToString expAlg ++ ", got " ++ jwtAlgToString decoded.header.alg))
+      match algRes with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          let signingBytes = @binary.bytesFromString decoded.signingInput
+          match jwtVerifySignatureBytes decoded.header.alg key signingBytes decoded.signature with
+            | @result.Err e -> @result.Err e
+            | @result.Ok _ ->
+              match jwtValidateClaims decoded.claims opts with
+                | @result.Err e -> @result.Err e
+                | @result.Ok _ -> @result.Ok decoded
+
+-- ---- RFC 7517 JWK / JWKS Parsing, Key Lookup, and Verification ----
+
+fn jwtOptStrField : @json.JsonValue -> String -> @result.Result (@option.Option String) HttpServerError
+fn jwtOptStrField jv key =
+  match @json.getField jv key with
+    | @option.None -> @result.Ok @option.None
+    | @option.Some field ->
+      match field with
+        | @json.JString s -> @result.Ok (@option.Some s)
+        | _ -> @result.Err (httpError BadRequest ("JWK field '" ++ key ++ "' must be a string"))
+
+fn jwtOptAlgField : @json.JsonValue -> @result.Result (@option.Option JwtAlg) HttpServerError
+fn jwtOptAlgField jv =
+  match jwtOptStrField jv "alg" with
+    | @result.Err e -> @result.Err e
+    | @result.Ok opt ->
+      match opt with
+        | @option.None -> @result.Ok @option.None
+        | @option.Some raw ->
+          match jwtParseAlg raw with
+            | @result.Err _ -> @result.Err (httpError BadRequest ("unsupported JWK algorithm: " ++ raw))
+            | @result.Ok alg -> @result.Ok (@option.Some alg)
+
+pub fn parseJwkJson : @json.JsonValue -> @result.Result JwkEntry HttpServerError
+pub fn parseJwkJson jv =
+  match jv with
+    | @json.JObject _ ->
+      match jwtOptStrField jv "kty" with
+        | @result.Err e -> @result.Err e
+        | @result.Ok ktyOpt ->
+          match ktyOpt with
+            | @option.None -> @result.Err (httpError BadRequest "JWK missing required 'kty' field")
+            | @option.Some ktyStr ->
+              match jwtOptStrField jv "kid" with
+                | @result.Err e -> @result.Err e
+                | @result.Ok kid ->
+                  match jwtOptAlgField jv with
+                    | @result.Err e -> @result.Err e
+                    | @result.Ok alg ->
+                      match jwtOptStrField jv "use" with
+                        | @result.Err e -> @result.Err e
+                        | @result.Ok useVal ->
+                          if ktyStr == "oct" then
+                            match jwtOptStrField jv "k" with
+                              | @result.Err e -> @result.Err e
+                              | @result.Ok kOpt ->
+                                match kOpt with
+                                  | @option.None -> @result.Err (httpError BadRequest "oct JWK missing required 'k' field")
+                                  | @option.Some kVal ->
+                                    @result.Ok (JwkEntry {
+                                      kty = "oct",
+                                      kid = kid,
+                                      alg = alg,
+                                      useField = useVal,
+                                      crv = @option.None,
+                                      x = @option.None,
+                                      d = @option.None,
+                                      k = @option.Some kVal,
+                                      n = @option.None,
+                                      e = @option.None
+                                    })
+                          else if ktyStr == "OKP" then
+                            match jwtOptStrField jv "crv" with
+                              | @result.Err e -> @result.Err e
+                              | @result.Ok crvOpt ->
+                                match crvOpt with
+                                  | @option.None -> @result.Err (httpError BadRequest "OKP JWK missing required 'crv' field")
+                                  | @option.Some crvVal ->
+                                    if crvVal != "Ed25519" then
+                                      @result.Err (httpError BadRequest ("unsupported OKP curve: " ++ crvVal))
+                                    else
+                                      match jwtOptStrField jv "x" with
+                                        | @result.Err e -> @result.Err e
+                                        | @result.Ok xOpt ->
+                                          match xOpt with
+                                            | @option.None -> @result.Err (httpError BadRequest "OKP JWK missing required 'x' field")
+                                            | @option.Some xVal ->
+                                              match jwtOptStrField jv "d" with
+                                                | @result.Err e -> @result.Err e
+                                                | @result.Ok dOpt ->
+                                                  @result.Ok (JwkEntry {
+                                                    kty = "OKP",
+                                                    kid = kid,
+                                                    alg = alg,
+                                                    useField = useVal,
+                                                    crv = @option.Some crvVal,
+                                                    x = @option.Some xVal,
+                                                    d = dOpt,
+                                                    k = @option.None,
+                                                    n = @option.None,
+                                                    e = @option.None
+                                                  })
+                          else if ktyStr == "RSA" then
+                            match jwtOptStrField jv "n" with
+                              | @result.Err e -> @result.Err e
+                              | @result.Ok nOpt ->
+                                match nOpt with
+                                  | @option.None -> @result.Err (httpError BadRequest "RSA JWK missing required 'n' field")
+                                  | @option.Some nVal ->
+                                    match jwtOptStrField jv "e" with
+                                      | @result.Err e -> @result.Err e
+                                      | @result.Ok eOpt ->
+                                        match eOpt with
+                                          | @option.None -> @result.Err (httpError BadRequest "RSA JWK missing required 'e' field")
+                                          | @option.Some eVal ->
+                                            match jwtOptStrField jv "d" with
+                                              | @result.Err e -> @result.Err e
+                                              | @result.Ok dOpt ->
+                                                @result.Ok (JwkEntry {
+                                                  kty = "RSA",
+                                                  kid = kid,
+                                                  alg = alg,
+                                                  useField = useVal,
+                                                  crv = @option.None,
+                                                  x = @option.None,
+                                                  d = dOpt,
+                                                  k = @option.None,
+                                                  n = @option.Some nVal,
+                                                  e = @option.Some eVal
+                                                })
+                          else
+                            @result.Err (httpError BadRequest ("unsupported JWK kty: " ++ ktyStr))
+    | _ -> @result.Err (httpError BadRequest "JWK must be a JSON object")
+
+fn jwtParseJwksLoop : Array @json.JsonValue -> Int -> Int -> MutableArray JwkEntry -> @result.Result JwkKeySet HttpServerError
+fn jwtParseJwksLoop arr i n out =
+  if i >= n then
+    @result.Ok (JwkKeySet { keys = @mutableArray.toArray out })
+  else
+    match parseJwkJson (@array.get arr i) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok entry ->
+        let _ = @mutableArray.push out entry
+        jwtParseJwksLoop arr (i + 1) n out
+
+pub fn parseJwksJson : String -> @result.Result JwkKeySet HttpServerError
+pub fn parseJwksJson raw =
+  match @json.parse raw with
+    | @result.Err msg -> @result.Err (httpError BadRequest ("invalid JWKS JSON: " ++ msg))
+    | @result.Ok jv ->
+      match @json.getField jv "keys" with
+        | @option.None -> @result.Err (httpError BadRequest "JWKS missing 'keys' array")
+        | @option.Some keysJv ->
+          match keysJv with
+            | @json.JArray arr ->
+              jwtParseJwksLoop arr 0 (@array.len arr) (@mutableArray.withCapacity (@array.len arr))
+            | _ -> @result.Err (httpError BadRequest "JWKS 'keys' must be an array")
+
+pub fn jwkEntryToVerifyKey : JwkEntry -> JwtAlg -> @result.Result JwtKey HttpServerError
+pub fn jwkEntryToVerifyKey entry alg =
+  let useOk =
+    match entry.useField with
+      | @option.None -> true
+      | @option.Some u -> u == "sig"
+  if not useOk then
+    @result.Err (httpError BadRequest "JWK 'use' is not 'sig'")
+  else
+    let algOk =
+      match entry.alg with
+        | @option.None -> true
+        | @option.Some entryAlg -> jwtAlgEquals entryAlg alg
+    if not algOk then
+      @result.Err (httpError BadRequest "JWK 'alg' does not match requested algorithm")
+    else if entry.kty == "oct" then
+      match alg with
+        | HS256 ->
+          match entry.k with
+            | @option.None -> @result.Err (httpError BadRequest "oct JWK missing 'k'")
+            | @option.Some kB64 ->
+              match @encoding.base64UrlDecodeRawBytes kB64 with
+                | @result.Err _ -> @result.Err (httpError BadRequest "invalid base64url in JWK 'k'")
+                | @result.Ok rawKey ->
+                  if @array.len rawKey == 0 then
+                    @result.Err (httpError BadRequest "oct JWK 'k' must not be empty")
+                  else
+                    @result.Ok (JwtHmacKey rawKey)
+        | _ -> @result.Err (httpError BadRequest "oct JWK can only be used for HS256")
+    else if entry.kty == "OKP" then
+      match alg with
+        | EdDSA ->
+          let isEd =
+            match entry.crv with
+              | @option.Some crvVal -> crvVal == "Ed25519"
+              | @option.None -> false
+          if not isEd then
+            @result.Err (httpError BadRequest "OKP JWK curve must be Ed25519")
+          else
+            match entry.x with
+              | @option.None -> @result.Err (httpError BadRequest "OKP JWK missing 'x'")
+              | @option.Some xB64 ->
+                match @encoding.base64UrlDecodeRawBytes xB64 with
+                  | @result.Err _ -> @result.Err (httpError BadRequest "invalid base64url in JWK 'x'")
+                  | @result.Ok pk ->
+                    if @array.len pk != 32 then
+                      @result.Err (httpError BadRequest "Ed25519 JWK 'x' must decode to 32 bytes")
+                    else
+                      @result.Ok (JwtEd25519Public pk)
+        | _ -> @result.Err (httpError BadRequest "OKP JWK can only be used for EdDSA")
+    else if entry.kty == "RSA" then
+      match alg with
+        | RS256 ->
+          match entry.n with
+            | @option.None -> @result.Err (httpError BadRequest "RSA JWK missing 'n'")
+            | @option.Some nB64 ->
+              match entry.e with
+                | @option.None -> @result.Err (httpError BadRequest "RSA JWK missing 'e'")
+                | @option.Some eB64 ->
+                  match @encoding.base64UrlDecodeRawBytes nB64 with
+                    | @result.Err _ -> @result.Err (httpError BadRequest "invalid base64url in JWK 'n'")
+                    | @result.Ok nBytes ->
+                      match @encoding.base64UrlDecodeRawBytes eB64 with
+                        | @result.Err _ -> @result.Err (httpError BadRequest "invalid base64url in JWK 'e'")
+                        | @result.Ok eBytes ->
+                          if @array.len nBytes == 0 || @array.len eBytes == 0 then
+                            @result.Err (httpError BadRequest "RSA JWK 'n' and 'e' must be non-empty")
+                          else
+                            @result.Ok (JwtRsaPublic (RsaPublicKey { n = nBytes, e = eBytes }))
+        | _ -> @result.Err (httpError BadRequest "RSA JWK can only be used for RS256")
+    else
+      @result.Err (httpError BadRequest ("unsupported JWK kty: " ++ entry.kty))
+
+fn jwtJwkCompatible : JwkEntry -> JwtAlg -> Bool
+fn jwtJwkCompatible entry alg =
+  let useOk =
+    match entry.useField with
+      | @option.None -> true
+      | @option.Some u -> u == "sig"
+  let algOk =
+    match entry.alg with
+      | @option.None -> true
+      | @option.Some entryAlg -> jwtAlgEquals entryAlg alg
+  let ktyOk =
+    match alg with
+      | HS256 -> entry.kty == "oct"
+      | RS256 -> entry.kty == "RSA"
+      | EdDSA ->
+        if entry.kty != "OKP" then
+          false
+        else
+          match entry.crv with
+            | @option.Some c -> c == "Ed25519"
+            | @option.None -> false
+  useOk && algOk && ktyOk
+
+fn jwtJwksLookupLoop : Array JwkEntry -> @option.Option String -> JwtAlg -> Int -> Int -> @option.Option JwkEntry
+fn jwtJwksLookupLoop keys kidOpt alg i n =
+  if i >= n then
+    @option.None
+  else
+    let entry = @array.get keys i
+    let kidOk =
+      match kidOpt with
+        | @option.None -> true
+        | @option.Some targetKid ->
+          match entry.kid with
+            | @option.Some entryKid -> entryKid == targetKid
+            | @option.None -> false
+    if kidOk && jwtJwkCompatible entry alg then
+      @option.Some entry
+    else
+      jwtJwksLookupLoop keys kidOpt alg (i + 1) n
+
+pub fn jwksLookup : JwkKeySet -> @option.Option String -> JwtAlg -> @option.Option JwkEntry
+pub fn jwksLookup jwks kidOpt alg =
+  jwtJwksLookupLoop jwks.keys kidOpt alg 0 (@array.len jwks.keys)
+
+pub fn jwtVerifyWithJwks : String -> JwkKeySet -> JwtVerifyOptions -> @result.Result JwtToken HttpServerError
+pub fn jwtVerifyWithJwks token jwks opts =
+  match jwtDecode token with
+    | @result.Err e -> @result.Err e
+    | @result.Ok decoded ->
+      let algRes =
+        match opts.expectedAlg with
+          | @option.None -> @result.Ok ()
+          | @option.Some expAlg ->
+            if jwtAlgEquals decoded.header.alg expAlg then
+              @result.Ok ()
+            else
+              @result.Err (httpError Unauthorized ("expected algorithm " ++ jwtAlgToString expAlg ++ ", got " ++ jwtAlgToString decoded.header.alg))
+      match algRes with
+        | @result.Err e -> @result.Err e
+        | @result.Ok _ ->
+          match jwksLookup jwks decoded.header.kid decoded.header.alg with
+            | @option.None -> @result.Err (httpError Unauthorized "no matching JWK found for JWT")
+            | @option.Some entry ->
+              match jwkEntryToVerifyKey entry decoded.header.alg with
+                | @result.Err _ -> @result.Err (httpError Unauthorized "matching JWK cannot be used to verify JWT")
+                | @result.Ok key ->
+                  jwtVerify token key opts

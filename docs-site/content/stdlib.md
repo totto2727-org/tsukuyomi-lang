@@ -60,7 +60,7 @@ let _ = (label, @array.len entries)
 
 ## HTTP クライアントとサーバー（`std/http_tls` / `std/http_server`） {#http}
 
-`@http_tls` は TLS + HTTP/2 対応のクライアント、`@http_server` はミドルウェア合成と `Scope` 管理付きルーターです。
+`@http_tls` は TLS + HTTP/2 対応のクライアント、`@http_server` はミドルウェア合成（認証・CSRF・セキュリティヘッダー・IP 制限・Trusted Hosts・HTTPS リダイレクト・Body 制限・CORS・圧縮・ETag・Cache-Control・レスポンスキャッシュ・構造化ログ・Request ID・Server-Timing・タイムアウト・Trailing Slash・Method Override・Pretty JSON）、Cookie / 署名付き Cookie、JWT/JWKS（`HS256` / `RS256` / `EdDSA`）、Accept ネゴシエーション、SSE/チャンクストリーミング、RFC 6455 WebSocket、リバースプロキシ、静的ファイル配信、`std/schema` バリデーション + OpenAPI 3.1.0、`ConnInfo` / `TestClient`、`Scope` 管理を備えたルーターです。
 
 ```tky
 -- HTTP クライアント
@@ -74,11 +74,17 @@ let resp =
   @http_tls.sendDefault req
     |> Effect.provide @http_tls.RustlsHttpClientLayer
 
--- HTTP ルーター（テスト時は MemoryHttpServerLayer でインメモリ検証）
+-- HTTP ルーター（セキュリティ / パフォーマンス / 運用ミドルウェア + 決定論的 TestClient）
 let router =
   @http_server.routerEmpty ()
+    |> (\r -> @http_server.routerUse r (@http_server.requestIdMiddleware ()))
+    |> (\r -> @http_server.routerUse r (@http_server.secureHeadersMiddleware (@http_server.defaultSecureHeadersConfig ())))
+    |> (\r -> @http_server.routerUse r (@http_server.etagMiddleware (@http_server.defaultEtagConfig ())))
+    |> (\r -> @http_server.routerUse r (@http_server.compressMiddleware (@http_server.defaultCompressConfig ())))
     |> (\r -> @http_server.routerGet r "/health" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
-let _ = (resp, router)
+let client = @http_server.testClientNew router
+let checkResp = @http_server.testGet client "/health"
+let _ = (resp, checkResp)
 ```
 
 ## JSON・`JsonDoc`・NDJSON（`std/json`） {#json}

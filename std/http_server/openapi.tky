@@ -1,0 +1,374 @@
+-- Structured @schema request validation diagnostics and OpenAPI 3.1.0 document generator
+
+pub(all) record ValidationIssue {
+  location : String,
+  path : String,
+  message : String
+} deriving (Schema)
+
+pub(all) record ValidationErrorBody {
+  error : String,
+  status : Int,
+  issues : Array ValidationIssue
+} deriving (Schema)
+
+pub(all) record OpenApiInfo {
+  title : String,
+  version : String,
+  description : @option.Option String
+}
+
+pub(all) record OpenApiParamSpec {
+  name : String,
+  location : String,
+  required : Bool,
+  description : @option.Option String,
+  jsonSchema : @json.JsonValue
+}
+
+pub(all) record OpenApiResponseSpec {
+  status : Int,
+  description : String,
+  contentType : String,
+  jsonSchema : @option.Option @json.JsonValue
+}
+
+pub(all) record OpenApiRouteSpec {
+  method : HttpMethod,
+  path : String,
+  operationId : @option.Option String,
+  summary : @option.Option String,
+  tags : Array String,
+  params : Array OpenApiParamSpec,
+  requestBodySchema : @option.Option @json.JsonValue,
+  requestBodyRequired : Bool,
+  responses : Array OpenApiResponseSpec
+}
+
+-- ---- Internal Validation Helpers ----
+
+fn oaFindByte : String -> Int -> Int -> Int -> Int
+fn oaFindByte s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else oaFindByte s target (i + 1) n
+
+fn oaStringMapToJsonLoop : Map String String -> List String -> Int -> Int -> MutableMap String @json.JsonValue -> @json.JsonValue
+fn oaStringMapToJsonLoop src ks i n dst =
+  if i >= n then
+    @json.JObject (@mutableMap.toMap dst)
+  else
+    let k = @list.get ks i
+    let v = @map.getOr src k ""
+    let _ = @mutableMap.set dst k (@json.JString v)
+    oaStringMapToJsonLoop src ks (i + 1) n dst
+
+fn oaStringMapToJson : Map String String -> @json.JsonValue
+fn oaStringMapToJson m =
+  let ks = @map.keys m
+  let dst : MutableMap String @json.JsonValue = @mutableMap.new ()
+  oaStringMapToJsonLoop m ks 0 (@list.len ks) dst
+
+fn oaParseCookiesLoop : List String -> Int -> Int -> MutableMap String String -> Map String String
+fn oaParseCookiesLoop parts i n out =
+  if i >= n then
+    @mutableMap.toMap out
+  else
+    let part = @str.trim (@list.get parts i)
+    let _ =
+      if @str.len part > 0 then
+        let eqPos = oaFindByte part 61 0 (@str.len part)
+        if eqPos > 0 then
+          let name = @str.trim (@str.slice part 0 eqPos)
+          let val = @str.trim (@str.slice part (eqPos + 1) (@str.len part))
+          if @str.len name > 0 && not (@mutableMap.has out name) then
+            @mutableMap.set out name val
+          else ()
+        else ()
+      else ()
+    oaParseCookiesLoop parts (i + 1) n out
+
+fn oaParseCookies : HttpRequest -> Map String String
+fn oaParseCookies req =
+  match headerGet req.headers "cookie" with
+    | @option.None -> @map.empty ()
+    | @option.Some raw ->
+      if @str.len raw == 0 then
+        @map.empty ()
+      else
+        let parts = @str.split raw ";"
+        let out : MutableMap String String = @mutableMap.new ()
+        oaParseCookiesLoop parts 0 (@list.len parts) out
+
+fn oaMakeValidationErr : String -> Int -> String -> String -> ValidationErrorBody
+fn oaMakeValidationErr location status path message =
+  let issue = ValidationIssue {
+    location = location,
+    path = path,
+    message = message
+  }
+  ValidationErrorBody {
+    error = "validation_failed",
+    status = status,
+    issues = @array.fromList [issue]
+  }
+
+fn oaDecodeJsonWithLocation : String -> Int -> @schema.Schema a -> @json.JsonValue -> @result.Result a ValidationErrorBody
+fn oaDecodeJsonWithLocation location status sch jsonVal =
+  (
+    let dec = sch.decodeJson
+    @result.Ok (dec jsonVal)
+  )
+    |> catch
+      | @schema.DecodeError { path, message } ->
+        @result.Err (oaMakeValidationErr location status path message)
+
+-- ---- Structured Request Validators ----
+
+pub fn validatePathParams : @schema.Schema a -> HttpRequest -> @result.Result a ValidationErrorBody
+pub fn validatePathParams sch req =
+  oaDecodeJsonWithLocation "path" 400 sch (oaStringMapToJson req.pathParams)
+
+pub fn validateQueryParams : @schema.Schema a -> HttpRequest -> @result.Result a ValidationErrorBody
+pub fn validateQueryParams sch req =
+  oaDecodeJsonWithLocation "query" 400 sch (oaStringMapToJson req.query)
+
+pub fn validateHeaders : @schema.Schema a -> HttpRequest -> @result.Result a ValidationErrorBody
+pub fn validateHeaders sch req =
+  oaDecodeJsonWithLocation "header" 400 sch (oaStringMapToJson (normalizeHeaders req.headers))
+
+pub fn validateCookies : @schema.Schema a -> HttpRequest -> @result.Result a ValidationErrorBody
+pub fn validateCookies sch req =
+  oaDecodeJsonWithLocation "cookie" 400 sch (oaStringMapToJson (oaParseCookies req))
+
+pub fn validateJsonBody : @schema.Schema a -> HttpRequest -> @result.Result a ValidationErrorBody
+pub fn validateJsonBody sch req =
+  (@result.Ok (@schema.decodeString sch req.body))
+    |> catch
+      | @schema.DecodeError { path, message } ->
+        @result.Err (oaMakeValidationErr "body" 422 path message)
+
+pub fn validationErrorResponse : ValidationErrorBody -> HttpResponse
+pub fn validationErrorResponse body =
+  responseSchemaJson body.status ValidationErrorBody.schema body
+
+fn oaValidatedJsonHandle : @schema.Schema a -> (HttpRequest -> a -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn oaValidatedJsonHandle sch handler req =
+  match validateJsonBody sch req with
+    | @result.Err errBody -> validationErrorResponse errBody
+    | @result.Ok decoded -> handler req decoded
+
+pub fn validatedRoute : @schema.Schema a -> (HttpRequest -> a -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) -> HttpHandler
+pub fn validatedRoute sch handler =
+  HttpHandler (\req -> oaValidatedJsonHandle sch handler req)
+
+fn oaValidatedQueryHandle : @schema.Schema a -> (HttpRequest -> a -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn oaValidatedQueryHandle sch handler req =
+  match validateQueryParams sch req with
+    | @result.Err errBody -> validationErrorResponse errBody
+    | @result.Ok decoded -> handler req decoded
+
+pub fn validatedQueryRoute : @schema.Schema a -> (HttpRequest -> a -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) -> HttpHandler
+pub fn validatedQueryRoute sch handler =
+  HttpHandler (\req -> oaValidatedQueryHandle sch handler req)
+
+-- ---- OpenAPI 3.1.0 Generator Helpers ----
+
+fn oaRoutePathSegmentsLoop : List String -> Int -> Int -> MutableBuffer -> String
+fn oaRoutePathSegmentsLoop segs i n buf =
+  if i >= n then
+    @mutableBuffer.toString buf
+  else
+    let seg = @list.get segs i
+    let _ = @mutableBuffer.pushByte buf 47
+    let _ =
+      if (@str.startsWith seg ":" || @str.startsWith seg "*") && @str.len seg > 1 then
+        let _ = @mutableBuffer.pushByte buf 123
+        let _ = @mutableBuffer.pushStr buf (@str.slice seg 1 (@str.len seg))
+        @mutableBuffer.pushByte buf 125
+      else
+        @mutableBuffer.pushStr buf seg
+    oaRoutePathSegmentsLoop segs (i + 1) n buf
+
+pub fn routePathToOpenApi : String -> String
+pub fn routePathToOpenApi path =
+  if @str.len path == 0 || path == "/" then
+    "/"
+  else
+    let work = if @str.startsWith path "/" then @str.slice path 1 (@str.len path) else path
+    let segs = @str.split work "/"
+    oaRoutePathSegmentsLoop segs 0 (@list.len segs) (@mutableBuffer.new ())
+
+pub fn schemaToJsonSchema : @schema.Schema a -> @json.JsonValue
+pub fn schemaToJsonSchema sch =
+  sch.jsonSchema
+
+fn oaStringsToJsonArrayLoop : Array String -> Int -> Int -> MutableArray @json.JsonValue -> @json.JsonValue
+fn oaStringsToJsonArrayLoop items i n out =
+  if i >= n then
+    @json.JArray (@mutableArray.toArray out)
+  else
+    let _ = @mutableArray.push out (@json.JString (@array.get items i))
+    oaStringsToJsonArrayLoop items (i + 1) n out
+
+fn oaStringsToJsonArray : Array String -> @json.JsonValue
+fn oaStringsToJsonArray items =
+  let out : MutableArray @json.JsonValue = @mutableArray.new ()
+  oaStringsToJsonArrayLoop items 0 (@array.len items) out
+
+fn oaBuildParamJson : OpenApiParamSpec -> @json.JsonValue
+fn oaBuildParamJson spec =
+  let obj : MutableMap String @json.JsonValue = @mutableMap.new ()
+  let _ = @mutableMap.set obj "name" (@json.JString spec.name)
+  let _ = @mutableMap.set obj "in" (@json.JString spec.location)
+  let _ = @mutableMap.set obj "required" (@json.JBool spec.required)
+  let _ =
+    match spec.description with
+      | @option.None -> ()
+      | @option.Some desc -> @mutableMap.set obj "description" (@json.JString desc)
+  let _ = @mutableMap.set obj "schema" spec.jsonSchema
+  @json.JObject (@mutableMap.toMap obj)
+
+fn oaParamsToJsonArrayLoop : Array OpenApiParamSpec -> Int -> Int -> MutableArray @json.JsonValue -> @json.JsonValue
+fn oaParamsToJsonArrayLoop params i n out =
+  if i >= n then
+    @json.JArray (@mutableArray.toArray out)
+  else
+    let _ = @mutableArray.push out (oaBuildParamJson (@array.get params i))
+    oaParamsToJsonArrayLoop params (i + 1) n out
+
+fn oaParamsToJsonArray : Array OpenApiParamSpec -> @json.JsonValue
+fn oaParamsToJsonArray params =
+  let out : MutableArray @json.JsonValue = @mutableArray.new ()
+  oaParamsToJsonArrayLoop params 0 (@array.len params) out
+
+fn oaBuildResponseJson : OpenApiResponseSpec -> @json.JsonValue
+fn oaBuildResponseJson spec =
+  let obj : MutableMap String @json.JsonValue = @mutableMap.new ()
+  let _ = @mutableMap.set obj "description" (@json.JString spec.description)
+  let _ =
+    match spec.jsonSchema with
+      | @option.None -> ()
+      | @option.Some sch ->
+        let ct = if @str.len spec.contentType == 0 then "application/json" else spec.contentType
+        let mediaObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+        let _ = @mutableMap.set mediaObj "schema" sch
+        let contentObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+        let _ = @mutableMap.set contentObj ct (@json.JObject (@mutableMap.toMap mediaObj))
+        @mutableMap.set obj "content" (@json.JObject (@mutableMap.toMap contentObj))
+  @json.JObject (@mutableMap.toMap obj)
+
+fn oaBuildResponsesObjectLoop : Array OpenApiResponseSpec -> Int -> Int -> MutableMap String @json.JsonValue -> @json.JsonValue
+fn oaBuildResponsesObjectLoop responses i n out =
+  if i >= n then
+    @json.JObject (@mutableMap.toMap out)
+  else
+    let spec = @array.get responses i
+    let _ = @mutableMap.set out (@int.toString spec.status) (oaBuildResponseJson spec)
+    oaBuildResponsesObjectLoop responses (i + 1) n out
+
+fn oaBuildResponsesObject : Array OpenApiResponseSpec -> @json.JsonValue
+fn oaBuildResponsesObject responses =
+  let out : MutableMap String @json.JsonValue = @mutableMap.new ()
+  if @array.len responses == 0 then
+    let okObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+    let _ = @mutableMap.set okObj "description" (@json.JString "OK")
+    let _ = @mutableMap.set out "200" (@json.JObject (@mutableMap.toMap okObj))
+    @json.JObject (@mutableMap.toMap out)
+  else
+    oaBuildResponsesObjectLoop responses 0 (@array.len responses) out
+
+fn oaBuildOperationJson : OpenApiRouteSpec -> @json.JsonValue
+fn oaBuildOperationJson rt =
+  let op : MutableMap String @json.JsonValue = @mutableMap.new ()
+  let _ =
+    match rt.operationId with
+      | @option.None -> ()
+      | @option.Some opId -> @mutableMap.set op "operationId" (@json.JString opId)
+  let _ =
+    match rt.summary with
+      | @option.None -> ()
+      | @option.Some sum -> @mutableMap.set op "summary" (@json.JString sum)
+  let _ =
+    if @array.len rt.tags > 0 then
+      @mutableMap.set op "tags" (oaStringsToJsonArray rt.tags)
+    else ()
+  let _ =
+    if @array.len rt.params > 0 then
+      @mutableMap.set op "parameters" (oaParamsToJsonArray rt.params)
+    else ()
+  let _ =
+    match rt.requestBodySchema with
+      | @option.None -> ()
+      | @option.Some bodySchema ->
+        let mediaObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+        let _ = @mutableMap.set mediaObj "schema" bodySchema
+        let contentObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+        let _ = @mutableMap.set contentObj "application/json" (@json.JObject (@mutableMap.toMap mediaObj))
+        let reqBodyObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+        let _ = @mutableMap.set reqBodyObj "required" (@json.JBool rt.requestBodyRequired)
+        let _ = @mutableMap.set reqBodyObj "content" (@json.JObject (@mutableMap.toMap contentObj))
+        @mutableMap.set op "requestBody" (@json.JObject (@mutableMap.toMap reqBodyObj))
+  let _ = @mutableMap.set op "responses" (oaBuildResponsesObject rt.responses)
+  @json.JObject (@mutableMap.toMap op)
+
+fn oaCollectPathsLoop : Array OpenApiRouteSpec -> Int -> Int -> MutableArray String -> MutableMap String (Map String @json.JsonValue) -> Unit
+fn oaCollectPathsLoop routes i n pathOrder pathItems =
+  if i >= n then ()
+  else
+    let rt = @array.get routes i
+    let openApiPath = routePathToOpenApi rt.path
+    let methodKey = asciiLower (methodToString rt.method)
+    let opJson = oaBuildOperationJson rt
+    let existingItem =
+      match @mutableMap.getOpt pathItems openApiPath with
+        | @option.Some m -> m
+        | @option.None ->
+          let _ = @mutableArray.push pathOrder openApiPath
+          @map.empty ()
+    let _ = @mutableMap.set pathItems openApiPath (@map.set existingItem methodKey opJson)
+    oaCollectPathsLoop routes (i + 1) n pathOrder pathItems
+
+fn oaBuildPathsObjectLoop : MutableArray String -> MutableMap String (Map String @json.JsonValue) -> Int -> Int -> MutableMap String @json.JsonValue -> @json.JsonValue
+fn oaBuildPathsObjectLoop pathOrder pathItems i n out =
+  if i >= n then
+    @json.JObject (@mutableMap.toMap out)
+  else
+    let pathKey = @mutableArray.get pathOrder i
+    let methodsMap = @mutableMap.getOr pathItems pathKey (@map.empty ())
+    let _ = @mutableMap.set out pathKey (@json.JObject methodsMap)
+    oaBuildPathsObjectLoop pathOrder pathItems (i + 1) n out
+
+fn oaBuildPathsObject : Array OpenApiRouteSpec -> @json.JsonValue
+fn oaBuildPathsObject routes =
+  let pathOrder : MutableArray String = @mutableArray.new ()
+  let pathItems : MutableMap String (Map String @json.JsonValue) = @mutableMap.new ()
+  let _ = oaCollectPathsLoop routes 0 (@array.len routes) pathOrder pathItems
+  let out : MutableMap String @json.JsonValue = @mutableMap.new ()
+  oaBuildPathsObjectLoop pathOrder pathItems 0 (@mutableArray.len pathOrder) out
+
+-- ---- Public OpenAPI 3.1.0 API ----
+
+pub fn generateOpenApiDoc : OpenApiInfo -> Array OpenApiRouteSpec -> @json.JsonValue
+pub fn generateOpenApiDoc info routes =
+  let infoObj : MutableMap String @json.JsonValue = @mutableMap.new ()
+  let _ = @mutableMap.set infoObj "title" (@json.JString info.title)
+  let _ = @mutableMap.set infoObj "version" (@json.JString info.version)
+  let _ =
+    match info.description with
+      | @option.None -> ()
+      | @option.Some desc -> @mutableMap.set infoObj "description" (@json.JString desc)
+  let doc : MutableMap String @json.JsonValue = @mutableMap.new ()
+  let _ = @mutableMap.set doc "openapi" (@json.JString "3.1.0")
+  let _ = @mutableMap.set doc "info" (@json.JObject (@mutableMap.toMap infoObj))
+  let _ = @mutableMap.set doc "paths" (oaBuildPathsObject routes)
+  @json.JObject (@mutableMap.toMap doc)
+
+pub fn generateOpenApiJson : OpenApiInfo -> Array OpenApiRouteSpec -> String
+pub fn generateOpenApiJson info routes =
+  @json.stringify (generateOpenApiDoc info routes)
+
+pub fn openApiRouteHandler : OpenApiInfo -> Array OpenApiRouteSpec -> HttpHandler
+pub fn openApiRouteHandler info routes =
+  let docJson = generateOpenApiJson info routes
+  HttpHandler (\_req -> responseJson 200 docJson)
