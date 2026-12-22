@@ -15,6 +15,20 @@ The numbered census and its source locations describe the baseline above. This s
 - The numeric core uses zero extension of missing magnitude limbs, bounds checks on sort cursors and an explicit positive divisor precondition. The partial operator entry points are `unsafeBigIntDiv`, `unsafeBigIntMod` and `unsafeDecimalDiv`. Use the corresponding result-returning APIs when input validation can fail. The numeric core dependency check proved all 35 obligations in the focused run.
 - The integrated proof pass exposed additional obligations at existing callers. The migration uses direct bounds guards on recursive traversal, explicit byte end markers in scanners, clamped slicing for tolerant substring operations and typed errors for invalid decodes. This focused evidence does not cover every workspace caller or external host boundary.
 
+### Standard library boundaries
+
+- `@simd.slabByteAt` returns `Result Int SimdError`. `@simd.copySlabBytes` validates the entire byte range before the first append and reports `SimdBoundsError` on failure. It checks length against the remaining space to avoid adding a huge count to an offset. A zero-byte copy at the end is valid. Short SIMD input lists retain the requested lane width with zero padding. A focused run of 16 tests passed on each of C11, Cranelift and Wasm core, including the last byte, negative indices and very large lengths.
+- `@pbt.oneOf` and `@pbt.frequency` require a nonempty list. The first generator supplies the fallback for a nonempty list without positive weights. Schema generation checks the generated list before calling `oneOf`.
+- `@parser.intLiteral` maps an out-of-range numeric string to a parser failure. The quote evaluator reports a typed evaluation error on signed division overflow. Tuple decoding uses `DecodeError` with the field path for an absent element. UI test matchers declare `Test` in addition to `UiTestDriver`.
+- On the integrated workspace, `prove --no-sync` passed 5,105 contract obligations and 30 FSL checks. Test-only bodies have separate obligations during `test`. Fixture reads that require a value use `@option.expectSome` or its `@oracle` re-export with `Test`. Conformance replay loops reject an invalid step index with a failed result.
+
+### Behavioral questions outside the effect and trap fixes
+
+The following two cases are reproducible without an undeclared capability or an implicit trap. Their current behavior is preserved.
+
+- `std/pbt/pbt_test.tky` passes an always-false predicate to `filterGen`. After 128 failed draws the generator returns an unfiltered value. A guaranteed filter would need a failure result or an explicit fallback, including for the schema generator that uses it.
+- The shutdown test in `std/pool/pool_test.tky` holds one permit, queues a second borrower, shuts down the pool and then releases the holder. The queued borrower can still create a resource. Its cleanup destroys that resource instead of caching it. The callbacks and wrapper already declare their capabilities. Rejecting such acquisition would require a lifecycle error or another result type.
+
 ---
 
 ## 1. Executive Summary & Critical Cross-Backend Divergences

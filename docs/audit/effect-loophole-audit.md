@@ -200,7 +200,11 @@ The deterministic `std/random.SeededLayer` allocates fresh state from seed 42 ea
 
 ## Compiler and std migration
 
-Function unification could erase nested callback effects. Compare function rows including errors and capabilities. Preserve initializer effects even for discarded let bindings. Check requires, ensures and comptime arguments in pure contexts. Require explicit capabilities on C, Rust, TS, Go, Kotlin and Swift imports even when errors are declared. Test assertions and failure require Test. Reject direct and transitive outer mutable captures and mutable returns through local scopes. Async operations need Async in addition to callback requirements.
+Function unification could erase nested callback effects. The checker compares the error and capability rows on callback types. It preserves initializer effects even for discarded bindings and checks top-level values, `requires`, `ensures`, `where` predicates and `comptime` arguments for purity. The test runner supplies `Test` for assertions and failure. The fixture helper `@oracle.expectSome` also requires `Test` because a missing value fails its test.
+
+`@mut.withLocalMut` discharges local mutation only after checking for captured outer mutable state and for escaping mutable values, including nested types. Shared mutable state requires an explicit capability. Async operations need `Async` in addition to callback requirements.
+
+Foreign functions require explicit capabilities even when errors are declared. The six ABI names are `c`, `rust`, `ts`, `go`, `swift` and `kotlin`. The web and Wasm modes are targets. A focused typecheck tried each ABI under `web`, `wasm-core`, `wasm-jspi` and `wasm-cm`. All 24 declarations lacking a capability were rejected.
 
 The baseline diff below inventories declarations and local scopes by file. Previous rows omitted a capability or exposed a different row. Private scratch state can use local mutation only if no mutable result escapes. Shared state requires an explicit row. Counts include nested scopes. This snapshot does not certify outstanding diagnostics.
 
