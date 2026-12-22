@@ -27,6 +27,22 @@ To regenerate only the API reference:
 vp run docs:api
 ```
 
+## Browser test
+
+After `vp run docs:build`, run these commands from the repository root with the same compiler environment.
+The test uses a separate output directory so the fixture stays out of the deployment.
+
+```sh
+./_build/bin/tky build --target wasm-core --emit-js docs-site/search/mirror
+mkdir -p _build/browser/islands
+cp docs-site/search/browser.html docs-site/search/browser.mjs _build/browser/
+cp std/ui_web/boot.mjs docs-site/search/_build/wasm/search.mjs docs-site/search/_build/wasm/search.wasm _build/browser/islands/
+cp docs-site/search/mirror/_build/wasm/mirror.mjs docs-site/search/mirror/_build/wasm/mirror.wasm _build/browser/islands/
+python3 -m http.server 8080 --bind 127.0.0.1 --directory _build/browser
+```
+
+Open <http://127.0.0.1:8080/browser.html>. The fixture shows `PASS` after the shared and separate Wasm instances release all allocations.
+
 ## API
 
 See the [island bridge](../std/ui_web/islands.md) for the browser hooks and context format.
