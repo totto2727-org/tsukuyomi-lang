@@ -326,7 +326,12 @@ for (const source of [
 assert.equal(minModNs.loadModuleSync(minBytes).fn.doubleVal(21n), 42n)
 // Exercise a host without Node globals or a package resolver. The docs-site
 // browser test covers the same path against a real HTTP application/wasm response.
-runCmd(process.execPath, ['--input-type=module', '--eval', `
+runCmd(
+  process.execPath,
+  [
+    '--input-type=module',
+    '--eval',
+    `
   import assert from 'node:assert/strict'
   import { readFileSync } from 'node:fs'
   const source = readFileSync(process.argv[1], 'base64')
@@ -341,7 +346,12 @@ runCmd(process.execPath, ['--input-type=module', '--eval', `
   assert.throws(() => mod.effects.doubleVal(3n), /loadEffects/)
   assert.equal(api.loadModuleSync(bytes).fn.doubleVal(21n), 42n)
   assert.equal(mod.liveAllocations(), 0n)
-`, minMjsPath, minWasmPath], 'standalone wasm-core ESM')
+`,
+    minMjsPath,
+    minWasmPath,
+  ],
+  'standalone wasm-core ESM',
+)
 const minMod = minModNs.loadModuleSync()
 assert.equal(minMod.runMainSync(), 42n)
 assert.equal(await minMod.runMain(), 42n)
