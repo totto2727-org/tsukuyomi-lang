@@ -29,6 +29,10 @@ Expected result:
 0 errors
 ```
 
+Install [FSL 5.5.0](https://gitlab.com/fsl-lang/fsl/-/releases/v5.5.0) on `PATH` or set `TKY_FSLC` to the executable path. An explicit `TKY_FSLC` takes precedence. If the compiler is missing, proofs for FSL models and oracle generation fail with `TKY-FSL-002`. A test cache hit needs no compiler.
+
+To validate the external target, install [fsl-testgen 0.2.1](https://github.com/ymm-oss/fsl-testgen/releases/tag/v0.2.1) and run `fsl-testgen plugin-check fsl-testgen-target-tky`.
+
 Verify refinement types (`where`), contracts (`requires` / `ensures`), and existing co-located FSL 5 specifications (`*.fsl`). Creating a brand-new `*.fsl` is explicit opt-in via `tky fsl init <dir>` (`--init-fsl` alias). By default `tky prove` (and `tky fsl sync`) updates only packages that already have `*.fsl`, preserving handwritten `action`/`invariant`/`reachable`, then runs `fslc check`/`verify`; `--no-sync` (alias `--check-sync`) is read-only for CI (`TKY-FSL-001` on drift). `tky check` and `tky build` never rewrite `*.fsl` or test files.
 
 ```bash
