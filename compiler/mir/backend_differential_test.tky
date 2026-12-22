@@ -1,0 +1,308 @@
+-- 3-Backend x Opt-Level Differential Testing Suite:
+-- Matrix: {--backend c, --backend cranelift, --target wasm-core (tky-wasmtime-run)} x {dev, --release}
+-- Verifies identical stdout, exit status, trap parity, and zero Perceus RC leaks across all 6 cells.
+
+fn bdFindBin : String -> String -> String with { Fs }
+fn bdFindBin rel fallback =
+  if @fs.exists rel then rel else fallback
+
+fn bdMkDir : String -> String ! [IoError] with { Fs }
+fn bdMkDir tag = @fs.mkdtemp ("/tmp/tky-bd-" ++ tag ++ "-XXXXXX")
+
+fn bdRmDir : String -> Unit with { Fs }
+fn bdRmDir dir =
+  (
+    @fs.removeAll dir
+  ) |> catch | IoError { message = _ } -> ()
+
+fn bdRunCell : String -> String -> String -> Bool -> (Bool, Int, String, String) with { Fs, Proc }
+fn bdRunCell dir tag backend isRelease =
+  let tkyBin = bdFindBin "./_build/bin/tky" "../../_build/bin/tky"
+  let wtBin = bdFindBin "./crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run" "../../crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run"
+  let outPath = dir ++ "/out_" ++ tag ++ "_" ++ backend ++ (if isRelease then "_rel" else "_dev") ++ (if backend == "wasm-core" then ".wasm" else "")
+  let buildArgs = @mutableArray.new ()
+  let _ = @mutableArray.push buildArgs "build"
+  let _ = @mutableArray.push buildArgs "--no-cache"
+  let _ =
+    if isRelease then
+      @mutableArray.push buildArgs "--release"
+    else ()
+  let _ =
+    if backend == "wasm-core" then
+      let _ = @mutableArray.push buildArgs "--target"
+      @mutableArray.push buildArgs "wasm-core"
+    else
+      let _ = @mutableArray.push buildArgs "--backend"
+      @mutableArray.push buildArgs backend
+  let _ = @mutableArray.push buildArgs dir
+  let _ = @mutableArray.push buildArgs "-o"
+  let _ = @mutableArray.push buildArgs outPath
+  let (brc, bout, berr) =
+    (
+      @proc.capture tkyBin (@mutableArray.toList buildArgs)
+    ) |> catch | IoError { message } -> (-1, "", message)
+  if brc != 0 then
+    (false, brc, bout, "BUILD FAIL [" ++ tag ++ "/" ++ backend ++ "/" ++ (if isRelease then "rel" else "dev") ++ "]: " ++ berr)
+  else
+    let (rrc, rout, rerr) =
+      (
+        if backend == "wasm-core" then
+          @proc.capture wtBin ["--print-stats", outPath]
+        else
+          @proc.capture outPath []
+      ) |> catch | IoError { message } -> (-1, "", message)
+    (true, rrc, rout, rerr)
+
+fn bdAssertMatrixParity : String -> String -> String -> Unit with { Fs, Proc }
+fn bdAssertMatrixParity tag mainSrc expectedOut =
+  let diag =
+    (
+      let dir = bdMkDir tag
+      let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"bd_" ++ tag ++ "\"\nversion \"0.1.0\"\n")
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") mainSrc
+      let cells = [
+        ("c", false),
+        ("c", true),
+        ("cranelift", false),
+        ("cranelift", true),
+        ("wasm-core", false),
+        ("wasm-core", true)
+      ]
+      let errMsg = bdCheckCellsLoop dir tag cells 0 (@list.len cells) expectedOut ""
+      let _ = bdRmDir dir
+      errMsg
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+fn bdCheckCellsLoop : String -> String -> List (String, Bool) -> Int -> Int -> String -> String -> String with { Fs, Proc }
+fn bdCheckCellsLoop dir tag cells i n expectedOut refOut =
+  if i >= n then ""
+  else
+    let (backend, isRel) = @list.get cells i
+    let label = tag ++ "/" ++ backend ++ "/" ++ (if isRel then "rel" else "dev")
+    let (built, rc, outS, errS) = bdRunCell dir tag backend isRel
+    if not built then errS
+    else if rc != 0 then label ++ " exit=" ++ @int.toString rc ++ " err=" ++ errS
+    else if @str.contains errS "PERCEUS RC LEAK" then label ++ " LEAK: " ++ errS
+    else if backend == "wasm-core" && not (@str.contains errS "live_allocations=0") then
+      label ++ " wasm stats missing live_allocations=0: " ++ errS
+    else if @str.len expectedOut > 0 && outS != expectedOut then
+      label ++ " stdout mismatch got=[" ++ outS ++ "] expected=[" ++ expectedOut ++ "]"
+    else if @str.len refOut > 0 && outS != refOut then
+      label ++ " divergence got=[" ++ outS ++ "] ref=[" ++ refOut ++ "]"
+    else
+      let nextRef = if @str.len refOut == 0 then outS else refOut
+      bdCheckCellsLoop dir tag cells (i + 1) n expectedOut nextRef
+
+fn bdAssertMatrixTrap : String -> String -> Unit with { Fs, Proc }
+fn bdAssertMatrixTrap tag mainSrc =
+  let diag =
+    (
+      let dir = bdMkDir tag
+      let _ = @fs.writeFile (dir ++ "/tky.mod") ("module \"bd_" ++ tag ++ "\"\nversion \"0.1.0\"\n")
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") mainSrc
+      let cells = [
+        ("c", false),
+        ("c", true),
+        ("cranelift", false),
+        ("cranelift", true),
+        ("wasm-core", false),
+        ("wasm-core", true)
+      ]
+      let errMsg = bdTrapCellsLoop dir tag cells 0 (@list.len cells)
+      let _ = bdRmDir dir
+      errMsg
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+fn bdTrapCellsLoop : String -> String -> List (String, Bool) -> Int -> Int -> String with { Fs, Proc }
+fn bdTrapCellsLoop dir tag cells i n =
+  if i >= n then ""
+  else
+    let (backend, isRel) = @list.get cells i
+    let label = tag ++ "/" ++ backend ++ "/" ++ (if isRel then "rel" else "dev")
+    let (built, rc, outS, errS) = bdRunCell dir tag backend isRel
+    if not built then errS
+    else if rc == 0 then label ++ " unexpectedly exited 0 out=[" ++ outS ++ "] err=[" ++ errS ++ "]"
+    else bdTrapCellsLoop dir tag cells (i + 1) n
+
+-- Deterministic LCG for @pbt randomized program generation
+fn bdNextRand : Int -> Int
+fn bdNextRand s =
+  let next = (s * 1103515245 + 12345) % 2147483647
+  if next < 0 then 0 - next else next
+
+fn bdGenExpr : Int -> Int -> (Int, String)
+fn bdGenExpr s depth =
+  if depth <= 0 then
+    let s1 = bdNextRand s
+    let v = (s1 % 23) - 11
+    let lit = if v < 0 then "(" ++ @int.toString v ++ ")" else @int.toString v
+    (s1, lit)
+  else
+    let s1 = bdNextRand s
+    let kind = s1 % 6
+    if kind == 0 then
+      let (s2, a) = bdGenExpr s1 (depth - 1)
+      let (s3, b) = bdGenExpr s2 (depth - 1)
+      (s3, "(" ++ a ++ " + " ++ b ++ ")")
+    else if kind == 1 then
+      let (s2, a) = bdGenExpr s1 (depth - 1)
+      let (s3, b) = bdGenExpr s2 (depth - 1)
+      (s3, "(" ++ a ++ " - " ++ b ++ ")")
+    else if kind == 2 then
+      let (s2, a) = bdGenExpr s1 (depth - 1)
+      let (s3, b) = bdGenExpr s2 (depth - 1)
+      (s3, "(" ++ a ++ " * " ++ b ++ ")")
+    else if kind == 3 then
+      let (s2, a) = bdGenExpr s1 (depth - 1)
+      let s3 = bdNextRand s2
+      let d = (s3 % 5) + 1
+      (s3, "(safeDiv " ++ a ++ " " ++ @int.toString d ++ ")")
+    else if kind == 4 then
+      let (s2, a) = bdGenExpr s1 (depth - 1)
+      let (s3, b) = bdGenExpr s2 (depth - 1)
+      let (s4, c) = bdGenExpr s3 (depth - 1)
+      (s4, "(if " ++ a ++ " > 0 then " ++ b ++ " else " ++ c ++ ")")
+    else
+      let (s2, a) = bdGenExpr s1 (depth - 1)
+      let (s3, b) = bdGenExpr s2 (depth - 1)
+      (s3, "((\\_v -> _v + " ++ b ++ ") " ++ a ++ ")")
+
+fn bdGenCases : Int -> Int -> Int -> MutableBuffer -> Unit
+fn bdGenCases seed i n b =
+  if i >= n then ()
+  else
+    let (s1, expr) = bdGenExpr seed 3
+    let s2 = bdNextRand s1
+    let useCatch = (i % 4) == 0
+    let body =
+      if useCatch then
+        "(((\\_t -> if _t > 10 then raise (Boom { n = _t }) else _t) (" ++ expr ++ ")) |> catch | Boom { n = k } -> k - 7)"
+      else
+        expr
+    let _ = @mutableBuffer.pushStr b ("  let _ = @io.println (@int.toString (" ++ body ++ "))\n")
+    bdGenCases s2 (i + 1) n b
+
+test "3-backend x opt-level differential: COW arrays, loop mutations, effects/scope, RC branches, partial app, and INT64 edges" =
+  let src =
+    "error Boom { code : Int }\n"
+      ++ "capability Counter { bump : Int -> Int }\n"
+      ++ "layer AddThree : Counter = {\n"
+      ++ "  bump = \\n -> n + 3\n"
+      ++ "}\n"
+      ++ "fn helperMut : MutableArray Int -> Int -> Unit\n"
+      ++ "fn helperMut xs v =\n"
+      ++ "  let _ = @mutableArray.push xs v\n"
+      ++ "  ()\n"
+      ++ "fn sumMutLoop : MutableArray Int -> Int -> Int -> Int\n"
+      ++ "fn sumMutLoop xs i acc =\n"
+      ++ "  if i >= @mutableArray.len xs then acc\n"
+      ++ "  else sumMutLoop xs (i + 1) (acc + @mutableArray.get xs i)\n"
+      ++ "fn makeAdder : Int -> Int -> Int\n"
+      ++ "fn makeAdder base x = base + x\n"
+      ++ "fn branchRc : Bool -> String -> String -> String\n"
+      ++ "fn branchRc flag a b =\n"
+      ++ "  let s = if flag then a ++ \"!\" else b ++ \"?\"\n"
+      ++ "  match flag with\n"
+      ++ "    | true -> s ++ \"T\"\n"
+      ++ "    | false -> s ++ \"F\"\n"
+      ++ "fn logAnd : MutableArray Int -> Int -> Int -> Int\n"
+      ++ "fn logAnd log tag ret =\n"
+      ++ "  let _ = @mutableArray.push log tag\n"
+      ++ "  ret\n"
+      ++ "fn scopeRun : MutableArray Int -> Bool -> Int ! [Boom]\n"
+      ++ "fn scopeRun log shouldFail =\n"
+      ++ "  @scope.acquireRelease\n"
+      ++ "    (\\() -> logAnd log 10 1)\n"
+      ++ "    (\\_ ->\n"
+      ++ "      let _ = @mutableArray.push log 1\n"
+      ++ "      ())\n"
+      ++ "    (\\_ ->\n"
+      ++ "      @scope.acquireRelease\n"
+      ++ "        (\\() -> logAnd log 20 2)\n"
+      ++ "        (\\_ ->\n"
+      ++ "          let _ = @mutableArray.push log 2\n"
+      ++ "          ())\n"
+      ++ "        (\\_ -> if shouldFail then raise (Boom { code = 77 }) else 42))\n"
+      ++ "fn idI64 : Int -> Int\n"
+      ++ "fn idI64 x = x\n"
+      ++ "fn runAdv : Unit -> Unit with { Io }\n"
+      ++ "fn runAdv () =\n"
+      ++ "  -- 1. Aliased Array COW\n"
+      ++ "  let a1 = @array.fromList [1, 2, 3]\n"
+      ++ "  let a2 = a1\n"
+      ++ "  let a3 = @array.set a1 1 99\n"
+      ++ "  let _ = @io.println (@int.toString (@array.get a2 1) ++ \":\" ++ @int.toString (@array.get a3 1))\n"
+      ++ "  -- 2. Aliased MutableArray mutation, helper push, clear, loop\n"
+      ++ "  let ma = @mutableArray.fromList [10, 20]\n"
+      ++ "  let mb = ma\n"
+      ++ "  let _ = helperMut mb 30\n"
+      ++ "  let s1 = sumMutLoop ma 0 0\n"
+      ++ "  let _ = @mutableArray.clear mb\n"
+      ++ "  let _ = helperMut ma 5\n"
+      ++ "  let s2 = sumMutLoop mb 0 0\n"
+      ++ "  let _ = @io.println (@int.toString s1 ++ \":\" ++ @int.toString s2)\n"
+      ++ "  -- 3. Nested raise/catch/Effect.provide + Scope LIFO finalizers\n"
+      ++ "  let log = @mutableArray.new ()\n"
+      ++ "  let rOk = (scopeRun log false |> catch | Boom { code = c } -> c)\n"
+      ++ "  let rErr = (scopeRun log true |> catch | Boom { code = c } -> c)\n"
+      ++ "  let cVal = (Counter.bump 40) |> Effect.provide AddThree\n"
+      ++ "  let _ = @io.println (@int.toString rOk ++ \":\" ++ @int.toString rErr ++ \":\" ++ @int.toString cVal ++ \":\" ++ @int.toString (@mutableArray.len log) ++ \":\" ++ @int.toString (@mutableArray.get log 2) ++ \":\" ++ @int.toString (@mutableArray.get log 3) ++ \":\" ++ @int.toString (@mutableArray.get log 6) ++ \":\" ++ @int.toString (@mutableArray.get log 7))\n"
+      ++ "  -- 4. Multi-branch Perceus RC dup/drop & partial application\n"
+      ++ "  let add10 = makeAdder 10\n"
+      ++ "  let _ = @io.println (branchRc true \"hi\" \"bye\" ++ \":\" ++ branchRc false \"hi\" \"bye\" ++ \":\" ++ @int.toString (add10 5))\n"
+      ++ "  -- 5. INT64 edge values\n"
+      ++ "  let iMin = idI64 ((-9223372036854775807) - 1)\n"
+      ++ "  let iMax = idI64 9223372036854775807\n"
+      ++ "  let negMin = 0 - iMin\n"
+      ++ "  let wAdd = iMax + 1\n"
+      ++ "  let wSub = iMin - 1\n"
+      ++ "  let wMul = iMin * (-1)\n"
+      ++ "  let modMin = iMin % (-1)\n"
+      ++ "  let divMin1 = iMin / 1\n"
+      ++ "  let divMin2 = iMin / 2\n"
+      ++ "  let divMaxN1 = iMax / (-1)\n"
+      ++ "  let _ = @io.println (@int.toString negMin ++ \":\" ++ @int.toString wAdd ++ \":\" ++ @int.toString wSub ++ \":\" ++ @int.toString wMul ++ \":\" ++ @int.toString modMin ++ \":\" ++ @int.toString divMin1 ++ \":\" ++ @int.toString divMin2 ++ \":\" ++ @int.toString divMaxN1)\n"
+      ++ "  ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = runAdv ()\n"
+      ++ "  let _ = @io.println (@int.toString (@rt.liveAllocations ()))\n"
+      ++ "  ()\n"
+  let expected =
+    "2:99\n"
+      ++ "60:5\n"
+      ++ "42:77:43:8:2:1:2:1\n"
+      ++ "hi!T:bye?F:15\n"
+      ++ "-9223372036854775808:-9223372036854775808:9223372036854775807:-9223372036854775808:0:-9223372036854775808:-4611686018427387904:-9223372036854775807\n"
+      ++ "0\n"
+  bdAssertMatrixParity "adv" src expected
+
+test "3-backend x opt-level differential: seeded @pbt randomized programs match across all 6 cells" =
+  let b = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr b "error Boom { n : Int }\n"
+  let _ = @mutableBuffer.pushStr b "fn safeDiv : Int -> Int -> Int\n"
+  let _ = @mutableBuffer.pushStr b "fn safeDiv a d = if d == 0 then 0 else a / d\n"
+  let _ = @mutableBuffer.pushStr b "pub fn main () =\n"
+  let _ = bdGenCases 20261222 0 16 b
+  let _ = @mutableBuffer.pushStr b "  ()\n"
+  bdAssertMatrixParity "pbt" (@mutableBuffer.toString b) ""
+
+test "3-backend x opt-level differential: INT64_MIN / -1 and x / 0 trap non-zero across all 6 cells" =
+  let srcMinDiv =
+    "fn doDiv : Int -> Int -> Int\n"
+      ++ "fn doDiv a b = a / b\n"
+      ++ "pub fn main () =\n"
+      ++ "  let iMin = (-9223372036854775807) - 1\n"
+      ++ "  let _ = @io.println (@int.toString (doDiv iMin (-1)))\n"
+      ++ "  ()\n"
+  let srcZeroDiv =
+    "fn doDiv : Int -> Int -> Int\n"
+      ++ "fn doDiv a b = a / b\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = @io.println (@int.toString (doDiv 42 0))\n"
+      ++ "  ()\n"
+  let _ = bdAssertMatrixTrap "trap_min" srcMinDiv
+  bdAssertMatrixTrap "trap_zero" srcZeroDiv

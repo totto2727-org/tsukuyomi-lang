@@ -1,0 +1,153 @@
+-- Whitebox soundness & negative ("must-reject") tests for compiler/types.
+-- Covers unification/occurs check, value restriction, effect rows/layers/handle,
+-- @fiber_local boundaries, where refinements, todo release gate, Maranget nested
+-- pattern-match exhaustiveness, closed anonymous records, comptime/@quote, and helpers.
+
+fn tsMkDir : String -> String ! [IoError] with { Fs }
+fn tsMkDir tag = @fs.mkdtemp ("/tmp/tky-ts-" ++ tag ++ "-XXXXXX")
+
+fn tsRmDir : String -> Unit with { Fs }
+fn tsRmDir dir =
+  (
+    @fs.removeAll dir
+  ) |> catch | IoError { message = _ } -> ()
+
+fn tsCheckSrc : String -> String -> String -> Result CheckedWorkspace String with { Fs, Env }
+fn tsCheckSrc tag pkgExtra mainSrc =
+  (
+    let dir = tsMkDir tag
+    let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"tstest\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (dir ++ "/tky.pkg") ("is_main true\n" ++ pkgExtra)
+    let _ = @fs.writeFile (dir ++ "/main.tky") mainSrc
+    let res =
+      (
+        let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+        Ok (checkWorkspaceWithMode g ModeNormal)
+      ) |> catch | IoError { message } -> Err message
+    let _ = tsRmDir dir
+    res
+  ) |> catch | IoError { message } -> Err message
+
+fn tsAssertOk : String -> String -> String -> Unit with { Fs, Env }
+fn tsAssertOk tag pkgExtra mainSrc =
+  match tsCheckSrc tag pkgExtra mainSrc with
+    | Ok _ -> @test.assertTrue true
+    | Err msg -> @test.assertEq (tag ++ " unexpectedly failed: " ++ msg) ""
+
+fn tsAssertErr : String -> String -> String -> String -> Unit with { Fs, Env }
+fn tsAssertErr tag pkgExtra mainSrc needle =
+  match tsCheckSrc tag pkgExtra mainSrc with
+    | Ok _ -> @test.assertEq ("expected error containing `" ++ needle ++ "` for " ++ tag) ""
+    | Err msg ->
+      if @str.contains msg needle then @test.assertTrue true
+      else @test.assertEq (tag ++ " got wrong error: " ++ msg) needle
+
+test "unification occurs check rejects cyclic types directly and in source" =
+  let u1 = newUnifier ()
+  let v1 = freshVar u1
+  let directList =
+    (
+      let _ = unifyTy u1 v1 (TList v1)
+      false
+    ) |> catch | IoError { message } -> @str.contains message "occurs check"
+  let _ = @test.assertTrue directList
+
+  let u2 = newUnifier ()
+  let v2 = freshVar u2
+  let directFn =
+    (
+      let _ = unifyTy u2 v2 (TFn [v2] TInt (pureRow ()))
+      false
+    ) |> catch | IoError { message } -> @str.contains message "occurs check"
+  let _ = @test.assertTrue directFn
+
+  let _ = tsAssertErr "self-app" "" "pub fn bad x = x x\npub fn main () = ()\n" "occurs check"
+  let _ = tsAssertErr "list-cycle" "" "pub fn bad x = [x] == x\npub fn main () = ()\n" "occurs check"
+  let _ = tsAssertOk "hm-pos" "" "pub fn id : a -> a\npub fn id x = x\npub fn main () =\n  let _a : Int = id 1\n  let _b : String = id \"hi\"\n  let _p = (1, true, Some 3)\n  let _r : Result Int String = Ok 7\n  ()\n"
+  let _ = tsAssertErr "mismatch-int-str" "" "pub fn main () =\n  let _x : Int = \"nope\"\n  ()\n" "type mismatch"
+  let _ = tsAssertErr "tuple-arity" "" "pub fn main () =\n  let _x : (Int, Int) = (1, 2, 3)\n  ()\n" "tuple arity mismatch"
+  let _ = tsAssertErr "call-non-fn" "" "pub fn main () =\n  let _ = (42) 1\n  ()\n" "cannot call non-function"
+  tsAssertErr "fn-arity" "" "fn f : Int -> Int\nfn f x = x + 1\npub fn main () =\n  let _ = f 1 2\n  ()\n" "expected 1 arguments"
+
+test "value restriction prevents unsound polymorphism on mutable Ref, MutableArray, and MutableMap" =
+  let _ = tsAssertErr "ref-none" "" "pub fn main () =\n  let _r = @ref.new None\n  ()\n" "type mismatch"
+  let _ = tsAssertErr "mut-arr-mix" "" "pub fn main () =\n  let r = @mutableArray.new ()\n  let _ = @mutableArray.push r (Some 1)\n  let _ = @mutableArray.push r (Some \"str\")\n  ()\n" "type mismatch"
+  let _ = tsAssertErr "mut-arr-read-mix" "" "pub fn main () =\n  let r = @mutableArray.new ()\n  let _ = @mutableArray.push r (Some 1)\n  let _s : Option String = @mutableArray.get r 0\n  ()\n" "type mismatch"
+  let _ = tsAssertErr "mut-map-mix" "" "pub fn main () =\n  let m = @mutableMap.new ()\n  let _ = @mutableMap.set m \"a\" (Some 1)\n  let _ = @mutableMap.set m \"b\" (Some \"str\")\n  ()\n" "type mismatch"
+  tsAssertErr "mut-arr-fn-mix" "" "fn mk () = @mutableArray.new ()\npub fn main () =\n  let r = mk ()\n  let _ = @mutableArray.push r (Some 1)\n  let _ = @mutableArray.push r (Some \"str\")\n  ()\n" "type mismatch"
+
+test "effect rows enforce propagation, catch/provide/provideMerge/scoped/handle elimination, and layer error subset" =
+  let _ = tsAssertOk "eff-chain" "" "capability Store { get : Unit -> Int }\nerror NotFound { key : String }\nlayer MemStore : Store = {\n  get = \\() -> 42\n}\nscoped layer ScopedStore : Store = {\n  acquire = 1,\n  release = \\_ -> (),\n  make = \\h -> { get = \\() -> h }\n}\ncapability Clock2 { now : Unit -> Int }\nlayer FixedClock : Clock2 = {\n  now = \\() -> 100\n}\nfn fallible : Bool -> Int ! [NotFound] with { Store }\nfn fallible flag = if flag then Store.get () else raise (NotFound { key = \"k\" })\npub fn main () =\n  let _a : Int = (fallible true |> catch | NotFound { key = _ } -> 0) |> Effect.provide MemStore\n  let _b : Int = (fallible false |> catch | NotFound { key = _ } -> 1) |> Effect.provide ScopedStore\n  let _c : Int = (Store.get () + Clock2.now ()) |> Effect.provide (MemStore |> Layer.provideMerge FixedClock)\n  let _d : Int = handle (Store.get ()) with | Store.get _ k -> k 7\n  ()\n"
+  let _ = tsAssertErr "eff-miss-err" "" "error Boom { code : Int }\npub fn f : Unit -> Int ! Never\npub fn f () = raise (Boom { code = 1 })\npub fn main () = ()\n" "unhandled error"
+  let _ = tsAssertErr "eff-miss-cap" "" "capability Ask { get : Unit -> Int }\npub fn f : Unit -> Int ! Never\npub fn f () = Ask.get ()\npub fn main () = ()\n" "missing capability"
+  let _ = tsAssertErr "eff-lay-miss-op" "" "capability Two { a : Unit -> Int, b : Unit -> Int }\nlayer Bad : Two = {\n  a = \\() -> 1\n}\npub fn main () = ()\n" "missing operation"
+  let _ = tsAssertErr "eff-lay-bad-ret" "" "capability One { a : Unit -> Int }\nlayer Bad : One = {\n  a = \\() -> \"oops\"\n}\npub fn main () = ()\n" "type mismatch"
+  let _ = tsAssertErr "eff-lay-undecl-err" "" "error Hidden { msg : String }\ncapability One { a : Unit -> Int }\nlayer Bad : One = {\n  a = \\() -> raise (Hidden { msg = \"x\" })\n}\npub fn main () = ()\n" "unhandled error"
+  tsAssertErr "eff-main-err" "" "error TopErr { code : Int }\npub fn main () = raise (TopErr { code = 1 })\n" "cannot have unhandled error"
+
+test "fiber_local rejects nested closure-in-closure and @fiber.race boundaries" =
+  let _ = tsAssertErr "clos-in-clos" "" "pub fn main () =\n  let buf = @mutableBuffer.new ()\n  let inner = \\() -> @mutableBuffer.len buf\n  let outer = \\() -> inner ()\n  let f = @fiber.fork outer\n  let _ = @fiber.join f\n  ()\n" "TKY-TYPE-007"
+  let _ = tsAssertErr "fork-race" "" "pub fn main () =\n  let a = @mutableArray.new ()\n  let _ = @fiber.race (\\() -> @mutableArray.len a) (\\() -> 0)\n  ()\n" "TKY-TYPE-007"
+  tsAssertErr "refi-impure" "" "pub type Bad = Int where (@io.println \"x\" == () && self > 0)\npub fn main () = ()\n" "must be pure"
+
+test "Maranget pattern-match exhaustiveness checks nested ADTs, tuples, anon records, and infinite domains" =
+  let _ = tsAssertOk "exh-pos" "" "pub fn f : Option (Option Bool) -> Result (Option Int) String -> (Bool, Bool) -> { flag : Bool } -> Int\npub fn f oo r p rec =\n  let a =\n    match oo with\n      | Some (Some true) -> 1\n      | Some (Some false) -> 2\n      | Some None -> 3\n      | None -> 4\n  let b =\n    match r with\n      | Ok (Some n) -> n\n      | Ok None -> 0\n      | Err _ -> -1\n  let c =\n    match p with\n      | (true, true) -> 1\n      | (true, false) -> 2\n      | (false, _) -> 3\n  let d =\n    match rec with\n      | { flag = true } -> 1\n      | { flag = false } -> 0\n  a + b + c + d\npub fn main () = ()\n"
+  let _ = tsAssertErr "exh-opt-bool" "" "pub fn f : Option Bool -> Int\npub fn f x =\n  match x with\n    | Some true -> 1\n    | None -> 0\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-nested-opt" "" "pub fn f : Option (Option Int) -> Int\npub fn f x =\n  match x with\n    | Some (Some _) -> 1\n    | None -> 0\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-result-opt" "" "pub fn f : Result (Option Int) String -> Int\npub fn f x =\n  match x with\n    | Ok (Some _) -> 1\n    | Err _ -> 0\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-tuple-bool" "" "pub fn f : (Bool, Bool) -> Int\npub fn f x =\n  match x with\n    | (true, true) -> 1\n    | (true, false) -> 2\n    | (false, true) -> 3\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-anon-bool" "" "pub fn f : { flag : Bool } -> Int\npub fn f x =\n  match x with\n    | { flag = true } -> 1\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-int" "" "pub fn f : Int -> Int\npub fn f x =\n  match x with\n    | 0 -> 0\n    | 1 -> 1\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-str" "" "pub fn f : String -> Int\npub fn f x =\n  match x with\n    | \"a\" -> 1\npub fn main () = ()\n" "non-exhaustive match"
+  let _ = tsAssertErr "exh-recursive-adt" "" "pub(all) type MyList a =\n  | Nil\n  | Cons a (MyList a)\npub fn f : MyList (Option Bool) -> Int\npub fn f xs =\n  match xs with\n    | Nil -> 0\n    | Cons (Some true) _ -> 1\npub fn main () = ()\n" "non-exhaustive match"
+  tsAssertErr "exh-list" "" "pub fn f : List Int -> Int\npub fn f x =\n  let _a =\n    match x with\n      | _ -> 0\n  match x with\n    | 1 -> 1\npub fn main () = ()\n" "type mismatch"
+
+test "closed anonymous records enforce field-order invariance and reject missing, extra, dup, or mismatched fields" =
+  let _ = tsAssertOk "anon-order" "" "pub fn take : { a : Int, b : String } -> Int\npub fn take r = r.a\npub fn main () =\n  let r1 = { b = \"hi\", a = 7 }\n  let _ = take r1\n  ()\n"
+  let _ = tsAssertErr "anon-missing" "" "pub fn take : { a : Int, b : String } -> Int\npub fn take r = r.a\npub fn main () =\n  let _ = take { a = 1 }\n  ()\n" "field count mismatch"
+  let _ = tsAssertErr "anon-extra" "" "pub fn take : { a : Int } -> Int\npub fn take r = r.a\npub fn main () =\n  let _ = take { a = 1, b = 2 }\n  ()\n" "field count mismatch"
+  let _ = tsAssertErr "anon-dup" "" "pub fn main () =\n  let _r = { a = 1, a = 2 }\n  ()\n" "duplicate field"
+  tsAssertErr "anon-type" "" "pub fn take : { a : Int, b : String } -> Int\npub fn take r = r.a\npub fn main () =\n  let _ = take { a = 1, b = 2 }\n  ()\n" "type mismatch"
+
+test "comptime Expr t rejects mismatched quote type, impure quote, and impure comptime fn; todo fails --release" =
+  let _ = tsAssertErr "quote-mismatch" "import {\n  \"std/quote\" as @quote\n}\n" "pub fn main () =\n  let _q : @quote.Expr Int = \"not-int\"\n  ()\n" "type mismatch"
+  let _ = tsAssertErr "quote-impure" "import {\n  \"std/quote\" as @quote\n}\n" "pub fn main () =\n  let _q : @quote.Expr Unit = @io.println \"nope\"\n  ()\n" "impure"
+  let _ = tsAssertErr "ct-impure" "" "pub fn bad : comptime Int -> Int\npub fn bad n =\n  let _ = @io.println \"x\"\n  n\npub fn main () = ()\n" "missing capability"
+  let _ = @test.assertTrue (@str.len (ctSha256Hex "abc") == 64)
+
+  -- todo dev warning (TKY-TODO-001, exit 0) vs release gate (TKY-TODO-001, exit != 0)
+  let todoOk =
+    (
+      let dir = tsMkDir "todo-rel"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"todorel\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") "pub fn main () =\n  let _x : Int = todo \"finish me\"\n  ()\n"
+      let (rcDev, outDev, errDev) = @proc.capture "./_build/bin/tky" ["check", dir]
+      let (rc, outS, errS) = @proc.capture "./_build/bin/tky" ["build", "--release", "--no-cache", dir, "-o", dir ++ "/out"]
+      let _ = tsRmDir dir
+      let combinedDev = outDev ++ "\n" ++ errDev
+      let combined = outS ++ "\n" ++ errS
+      rcDev == 0 && @str.contains combinedDev "TKY-TODO-001"
+        && rc != 0 && @str.contains combined "TKY-TODO-001"
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue todoOk
+
+test "ty.tky helpers format types and combine effect rows cleanly" =
+  let _ = @test.assertEq (tyToStr TInt) "Int"
+  let _ = @test.assertEq (tyToStr TBool) "Bool"
+  let _ = @test.assertEq (tyToStr TString) "String"
+  let _ = @test.assertEq (tyToStr TUnit) "Unit"
+  let _ = @test.assertEq (tyToStr TNever) "Never"
+  let _ = @test.assertEq (tyToStr TRef) "Ref"
+  let _ = @test.assertEq (tyToStr TMutableBuffer) "MutableBuffer"
+  let _ = @test.assertEq (tyToStr (TList TInt)) "List Int"
+  let _ = @test.assertEq (tyToStr (TArray TBool)) "Array Bool"
+  let _ = @test.assertEq (tyToStr (TMap TString TInt)) "Map String Int"
+  let _ = @test.assertEq (tyToStr (TMutableArray TInt)) "MutableArray Int"
+  let _ = @test.assertEq (tyToStr (TMutableMap TString TInt)) "MutableMap String Int"
+  let _ = @test.assertEq (tyToStr (TAnonRecord [("b", TBool), ("a", TInt)])) "{ b : Bool, a : Int }"
+  let r1 = rowWithErr (pureRow ()) (DefId { pkg = 0, name = "E1" })
+  let r2 = rowWithCap (pureRow ()) (CapBuiltin "Io")
+  let ru = unionRow r1 r2
+  let _ = @test.assertEq (@list.len (@mutableMap.keys ru.errors)) 1
+  @test.assertEq (@list.len (@mutableMap.keys ru.caps)) 1

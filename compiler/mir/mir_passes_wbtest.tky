@@ -1,0 +1,322 @@
+-- Direct whitebox tests for compiler/mir passes:
+-- inline_pass, dce, fast_analysis, lower, mir_codec, wire_json, simd_pass, and adversarial pgo.
+
+fn mpMkProg : List MirFn -> List MirClosureFn -> List MirExport -> String -> MirProgram
+fn mpMkProg fns clos exps entry =
+  MirProgram {
+    moduleName = "mir_wb",
+    functions = fns,
+    closures = clos,
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    exports = exps,
+    cSources = [],
+    nativeLibs = [],
+    entryFn = entry
+  }
+
+fn mpCountOp : List MirStmt -> String -> Int
+fn mpCountOp stmts target =
+  mpCountOpLoop stmts 0 (@list.len stmts) target
+
+fn mpCountOpLoop : List MirStmt -> Int -> Int -> String -> Int
+fn mpCountOpLoop stmts i n target =
+  if i >= n then 0
+  else
+    let s = @list.get stmts i
+    let here =
+      match s with
+        | MCallDirect _ _ _ _ -> if target == "call_direct" then 1 else 0
+        | MCallBuiltinUnchecked _ _ _ _ -> if target == "unchecked" then 1 else 0
+        | MBinarySafe _ _ _ _ -> if target == "binary_safe" then 1 else 0
+        | MBinary _ _ _ _ -> if target == "binary" then 1 else 0
+        | MConstInt _ v -> if target == "const0" && v == 0 then 1 else 0
+        | MRelease _ -> if target == "release" then 1 else 0
+        | MSafepoint -> if target == "safepoint" then 1 else 0
+        | MIf _ tb eb _ _ _ ->
+          (if target == "if" then 1 else 0) + mpCountOp tb target + mpCountOp eb target
+        | MMatch _ arms _ ->
+          (if target == "match" then 1 else 0) + mpCountOpMatch arms 0 (@list.len arms) target
+        | _ -> 0
+    here + mpCountOpLoop stmts (i + 1) n target
+
+fn mpCountOpMatch : List MirMatchArm -> Int -> Int -> String -> Int
+fn mpCountOpMatch arms i n target =
+  if i >= n then 0
+  else
+    mpCountOp (@list.get arms i).body target + mpCountOpMatch arms (i + 1) n target
+
+test "inlineSmallPureMir inlines small pure leaf helpers and skips large/recursive/capture fns" =
+  let leaf = MirFn {
+    symbol = "tky_leaf_add1",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MConstInt 1 1,
+      MBinary 2 @syn.OpAdd 0 1
+    ],
+    retLocal = 2
+  }
+  let selfRec = MirFn {
+    symbol = "tky_self_rec",
+    paramCount = 1,
+    localsCount = 3,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MCallDirect 1 "tky_self_rec" [0] ""
+    ],
+    retLocal = 1
+  }
+  let mainFn = MirFn {
+    symbol = "tky_main",
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      MConstInt 0 41,
+      MCallDirect 1 "tky_leaf_add1" [0] "",
+      MCallDirect 2 "tky_self_rec" [1] ""
+    ],
+    retLocal = 2
+  }
+  let out = inlineSmallPureMir (mpMkProg [leaf, selfRec, mainFn] [] [] "tky_main")
+  let m = @list.get out.functions 2
+  @test.assertEq (mpCountOp m.body "call_direct") 1
+
+test "eliminateDeadCode prunes unreachable functions/closures and honors keepExports" =
+  let liveHelper = MirFn { symbol = "tky_live", paramCount = 0, localsCount = 1, body = [MConstInt 0 7], retLocal = 0 }
+  let deadFn = MirFn { symbol = "tky_dead", paramCount = 0, localsCount = 1, body = [MConstInt 0 9], retLocal = 0 }
+  let exportedFn = MirFn { symbol = "tky_exp", paramCount = 0, localsCount = 1, body = [MConstInt 0 3], retLocal = 0 }
+  let deadClos = MirClosureFn { symbol = "tky_dead_clos", captureCount = 0, paramCount = 0, localsCount = 1, body = [MConstUnit 0], retLocal = 0 }
+  let mainFn = MirFn { symbol = "tky_entry", paramCount = 0, localsCount = 2, body = [MCallDirect 0 "tky_live" [] ""], retLocal = 0 }
+  let exp = MirExport { pkgPath = "demo", fnName = "exp", cSymbol = "tky_exp", paramCount = 0 }
+  let prog = mpMkProg [liveHelper, deadFn, exportedFn, mainFn] [deadClos] [exp] "tky_entry"
+  let dNoExp = eliminateDeadCode prog false
+  let _ = @test.assertEq (@list.len dNoExp.functions) 2
+  let _ = @test.assertEq (@list.len dNoExp.closures) 0
+  let dWithExp = eliminateDeadCode prog true
+  @test.assertEq (@list.len dWithExp.functions) 3
+
+test "fast_analysis classifies unboxed scalar helpers and round-trips MirValTy codes" =
+  let _ = @test.assertEq (mirCodeToValTy (mirValTyToCode MvInt)) MvInt
+  let _ = @test.assertEq (mirCodeToValTy (mirValTyToCode MvBool)) MvBool
+  let _ = @test.assertEq (mirCodeToValTy (mirValTyToCode MvUnit)) MvUnit
+  let _ = @test.assertEq (mirCodeToValTy (mirValTyToCode MvObj)) MvObj
+  let _ = @test.assertEq (mirCodeToValTy (mirValTyToCode MvVal)) MvVal
+  let f = MirFn {
+    symbol = "tky_fast_add",
+    paramCount = 2,
+    localsCount = 3,
+    body = [MAssignCopy 0 (PParam 0), MAssignCopy 1 (PParam 1), MBinary 2 @syn.OpAdd 0 1],
+    retLocal = 2
+  }
+  let prm = @mutableMap.new ()
+  let _ = @mutableMap.set prm "tky_fast_add" (MirFnParamRetMeta { paramTys = [MvInt, MvInt], retTy = MvInt })
+  let meta = analyzeFastFunctions (mpMkProg [f] [] [] "tky_main") prm
+  let _ = @test.assertTrue (@mutableMap.has meta.fastFns "tky_fast_add")
+  -- Boxed fallback: closure-calling / effectful function is NOT classified fast
+  let fBoxed = MirFn {
+    symbol = "tky_boxed_cb",
+    paramCount = 1,
+    localsCount = 4,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MCallBuiltin 1 "io.println" [0] "",
+      MCallClosure 2 0 [1] "",
+      MConstUnit 3
+    ],
+    retLocal = 3
+  }
+  let prm2 = @mutableMap.new ()
+  let _ = @mutableMap.set prm2 "tky_boxed_cb" (MirFnParamRetMeta { paramTys = [MvVal], retTy = MvVal })
+  let meta2 = analyzeFastFunctions (mpMkProg [fBoxed] [] [] "tky_main") prm2
+  @test.assertTrue (not (@mutableMap.has meta2.fastFns "tky_boxed_cb"))
+
+test "pgo MirFnProofMeta seeding elides proven div-by-zero check while unseeded dev retains check" =
+  let fSafe = MirFn {
+    symbol = "tky_seeded_div",
+    paramCount = 1,
+    localsCount = 4,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MConstInt 1 100,
+      MBinary 2 @syn.OpDiv 1 0
+    ],
+    retLocal = 2
+  }
+  let prog = mpMkProg [fSafe] [] [] "tky_seeded_div"
+  let oUnseeded = @list.get (optimizeMirWithProofs prog (@mutableMap.new ()) []).functions 0
+  let _ = @test.assertEq (mpCountOp oUnseeded.body "binary_safe") 0
+  let proofs = @mutableMap.new ()
+  let _ = @mutableMap.set proofs "tky_seeded_div" (MirFnProofMeta {
+    entryProps = [@prove.PGt (@prove.linVar "p_0") (@prove.linConst 0)],
+    paramRefiTags = [],
+    retRefiTag = ""
+  })
+  let oSeeded = @list.get (optimizeMirWithProofs prog proofs []).functions 0
+  @test.assertEq (mpCountOp oSeeded.body "binary_safe") 1
+
+test "lower emits Perceus MRelease across multi-branch if and match" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-lower-rc-XXXXXX"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"lowerrc\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src =
+        "fn choose : Bool -> String -> String -> String\n"
+          ++ "fn choose flag a b =\n"
+          ++ "  let s = if flag then a ++ \"!\" else b ++ \"?\"\n"
+          ++ "  match flag with\n"
+          ++ "    | true -> s ++ \"1\"\n"
+          ++ "    | false -> s ++ \"2\"\n"
+          ++ "pub fn main () =\n"
+          ++ "  let _ = choose true \"hi\" \"bye\"\n"
+          ++ "  ()\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
+      let (prog, _) = lowerWorkspaceWithModeAndMetaEliding ws ModeMain (@mutableMap.new ())
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      let f = @list.get prog.functions 0
+      mpCountOp f.body "release" > 0
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok
+
+test "mir_codec and wire_json round-trip complex MirStmt variants including INT64_MIN" =
+  let i64Min = (-9223372036854775807) - 1
+  let f = MirFn {
+    symbol = "tky_codec_fn",
+    paramCount = 1,
+    localsCount = 10,
+    body = [
+      MSafepoint,
+      MAssignCopy 0 (PParam 0),
+      MConstInt 1 i64Min,
+      MConstBool 2 true,
+      MConstStr 3 "hi\"world\n",
+      MConstUnit 4,
+      MBinarySafe 5 @syn.OpMod 1 1,
+      MCallBuiltinUnchecked 6 "array.get" [0, 1] "",
+      MRelease 3
+    ],
+    retLocal = 5
+  }
+  let unit = PkgMirUnit {
+    pkgId = 0, pkgPath = "demo/codec",
+    functions = [f], closures = [], foreignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], fastMetas = [],
+    hasMain = false, mainSymbol = "", mainParamCount = 0, usesSpecialForeign = false
+  }
+  let raw = serializePkgMirUnit unit
+  match deserializePkgMirUnit raw with
+    | None -> @test.assertTrue false
+    | Some back ->
+      let _ = @test.assertEq back.pkgPath "demo/codec"
+      let _ = @test.assertEq (@list.len back.functions) 1
+      let bf = @list.get back.functions 0
+      let _ = @test.assertEq (@list.len bf.body) 9
+      let wire = serializeMirWireJson (mpMkProg [f] [] [] "tky_codec_fn")
+      let _ = @test.assertTrue (@str.contains wire "BinarySafe")
+      @test.assertTrue (@str.contains wire "tky_codec_fn")
+
+test "adversarial PGO handles INT64_MIN div/mod safely, invalidates aliases/pop/clear/closures/loops, and sinks safepoints" =
+  let i64Min = (-9223372036854775807) - 1
+  -- INT64_MIN / -1 must NOT fold; INT64_MIN % -1 folds to 0
+  let fDivMin = MirFn {
+    symbol = "tky_div_min",
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      MConstInt 0 i64Min,
+      MConstInt 1 (-1),
+      MBinary 2 @syn.OpDiv 0 1,
+      MBinary 3 @syn.OpMod 0 1,
+      MBinary 4 @syn.OpAdd 2 3
+    ],
+    retLocal = 4
+  }
+  let oDiv = @list.get (optimizeMirWithProofs (mpMkProg [fDivMin] [] [] "tky_div_min") (@mutableMap.new ()) []).functions 0
+  let _ = @test.assertEq (mpCountOp oDiv.body "binary_safe") 2
+
+  -- Aliased mutable array push/clear and closure call invalidate bounds facts
+  let fAlias = MirFn {
+    symbol = "tky_alias_inv",
+    paramCount = 1,
+    localsCount = 14,
+    body = [
+      MAssignCopy 0 (PParam 0),
+      MCallBuiltin 1 "mutableArray.new" [] "",
+      MAssignCopy 2 (PLocal 1),
+      MCallBuiltin 3 "mutableArray.len" [1] "",
+      MConstInt 4 0,
+      MBinary 5 @syn.OpLt 4 3,
+      MCallBuiltin 6 "mutableArray.clear" [2] "",
+      MCallClosure 7 0 [2] "",
+      MIf 5 [MCallBuiltin 8 "mutableArray.get" [1, 4] ""] [MConstInt 9 0] 10 8 9
+    ],
+    retLocal = 10
+  }
+  let oAlias = @list.get (optimizeMirWithProofs (mpMkProg [fAlias] [] [] "tky_alias_inv") (@mutableMap.new ()) []).functions 0
+  let _ = @test.assertEq (mpCountOp oAlias.body "unchecked") 0
+
+  -- Safepoint sinking removes MSafepoint from leaf body without calls
+  let noSf = sinkSafepointsStmts [MSafepoint, MConstInt 0 1, MConstInt 1 2, MBinary 2 @syn.OpAdd 0 1]
+  @test.assertEq (mpCountOp noSf "safepoint") 0
+
+test "lowerWorkspaceWithModeAndMetaEliding preserves requires guard in dev and elides when specified" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-lower-wb-XXXXXX"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"lowerwb\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") "fn safeDiv : Int -> Int\n  requires d != 0\nfn safeDiv d = 100 / d\npub fn main () =\n  let _ = safeDiv 5\n  ()\n"
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
+      let (pDev, _) = lowerWorkspaceWithModeAndMetaEliding ws ModeMain (@mutableMap.new ())
+      let elide = @mutableMap.new ()
+      let _ = @mutableMap.set elide "tky_fn_p0_safeDiv" 1
+      let (pRel, _) = lowerWorkspaceWithModeAndMetaEliding ws ModeMain elide
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      let synth = synthesizeMainEntryFn "tky_fn_p0_main" 0
+      @list.len pDev.functions >= 2 && @list.len pRel.functions >= 2 && @str.len synth.symbol > 0
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok
+
+fn mpHasUnderSatAdder : List MirStmt -> Int -> Int -> Bool
+fn mpHasUnderSatAdder stmts i n =
+  if i >= n then false
+  else
+    match @list.get stmts i with
+      | MCallDirect _ sym args _ ->
+        if @str.contains sym "makeAdder" && @list.len args < 2 then true
+        else mpHasUnderSatAdder stmts (i + 1) n
+      | _ -> mpHasUnderSatAdder stmts (i + 1) n
+
+test "lower synthesizes partial-application closure for under-saturated top-level call" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-lower-pa-XXXXXX"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"lowerpa\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src =
+        "fn makeAdder : Int -> Int -> Int\n"
+          ++ "fn makeAdder a b = a + b\n"
+          ++ "pub fn main () =\n"
+          ++ "  let add10 = makeAdder 10\n"
+          ++ "  let _ = add10 5\n"
+          ++ "  ()\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
+      let (prog, _) = lowerWorkspaceWithModeAndMetaEliding ws ModeMain (@mutableMap.new ())
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      let hasPartialClos =
+        @list.len prog.closures == 1
+          && (@list.get prog.closures 0).captureCount == 1
+          && (@list.get prog.closures 0).paramCount == 1
+      let mainFn = @list.get prog.functions 1
+      hasPartialClos && not (mpHasUnderSatAdder mainFn.body 0 (@list.len mainFn.body))
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok

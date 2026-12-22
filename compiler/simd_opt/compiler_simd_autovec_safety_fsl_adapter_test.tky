@@ -1,0 +1,113 @@
+-- Concrete @simd_opt adapter implementing @oracle.ConformanceAdapter for CompilerSimdAutovecSafety.
+-- Drives real @simd_opt.stripMineLoop, @simd_opt.autoVectorize, and @simd_opt.evalZipAddPlan.
+
+record SimdAdapterState {
+  shape : String,
+  planState : String,
+  tailCovered : Bool
+}
+
+fn simdInitState : Unit -> SimdAdapterState
+fn simdInitState () =
+  SimdAdapterState { shape = "LoopUnstripped", planState = "SimdUnchecked", tailCovered = false }
+
+fn simdObserve : SimdAdapterState -> Map String @json.JsonValue
+fn simdObserve st =
+  @map.fromList [
+    ("shape", @json.JString st.shape),
+    ("plan_state", @json.JString st.planState),
+    ("tail_covered", @json.JBool st.tailCovered)
+  ]
+
+fn simdRunAutovec : String -> Bool
+fn simdRunAutovec shape =
+  let bIn1 = @simd_opt.LoopBufRef { bufId = 0, kind = @simd_opt.BufSlab, aliasGroup = 1, isAligned64 = true, byteOffset = 0 }
+  let bIn2 = @simd_opt.LoopBufRef { bufId = 1, kind = @simd_opt.BufSlab, aliasGroup = 1, isAligned64 = true, byteOffset = 0 }
+  let bOutDisjoint = @simd_opt.LoopBufRef { bufId = 2, kind = @simd_opt.BufMutBuf, aliasGroup = 2, isAligned64 = true, byteOffset = 0 }
+  let bOutAlias = @simd_opt.LoopBufRef { bufId = 2, kind = @simd_opt.BufMutBuf, aliasGroup = 0, isAligned64 = true, byteOffset = 0 }
+  let baseLoop = @simd_opt.CountedLoop {
+    loopId = 1,
+    elemTy = @simd_opt.VI32x4,
+    startIdx = 0,
+    endIdx = 7,
+    step = if shape == "LoopDep" then 2 else 1,
+    hasInnerSafepoint = shape == "LoopUnstripped",
+    hasSideEffects = shape == "LoopSideEffect" || shape == "LoopTrapRisk",
+    op = @simd_opt.SLZipBinary @simd_opt.SBinAdd,
+    inputs = [bIn1, bIn2],
+    hasOutput = true,
+    output = if shape == "LoopDisjoint" then bOutDisjoint else bOutAlias
+  }
+  let sm =
+    if shape == "LoopUnstripped" then
+      @simd_opt.StripMinedLoopIR { innerLoop = baseLoop, chunkElems = 1024, outerSafepoint = false, innerSafepointFree = false }
+    else
+      @simd_opt.stripMineLoop baseLoop 1024
+  match @simd_opt.autoVectorize sm with
+    | @simd_opt.VecOk plan ->
+      let xs = @array.fromList [1, 2, 3, 4, 5, 6, 7]
+      let ys = @array.fromList [10, 20, 30, 40, 50, 60, 70]
+      let got = @simd_opt.evalZipAddPlan plan xs ys
+      let tailOk = @array.len got == 7 && @array.get got 6 == 77
+      if shape == "LoopDisjoint" then
+        tailOk && not plan.hasScalarFallback && plan.hasScalarTail
+      else if shape == "LoopUnknownAlias" then
+        tailOk && plan.hasScalarFallback && plan.hasScalarTail
+      else false
+    | @simd_opt.VecSkip _ ->
+      shape == "LoopUnstripped" || shape == "LoopDep" || shape == "LoopSideEffect" || shape == "LoopTrapRisk"
+
+fn simdStep : SimdAdapterState -> String -> (SimdAdapterState, @oracle.StepOutcome)
+fn simdStep st action =
+  match action with
+    | "strip_mine_disjoint" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopUnstripped" then
+        (SimdAdapterState { shape = "LoopDisjoint", planState = "SimdUnchecked", tailCovered = false }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "strip_mine_unknown_alias" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopUnstripped" then
+        (SimdAdapterState { shape = "LoopUnknownAlias", planState = "SimdUnchecked", tailCovered = false }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "set_loop_dep" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopUnstripped" then
+        (SimdAdapterState { shape = "LoopDep", planState = "SimdUnchecked", tailCovered = false }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "set_side_effect" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopUnstripped" then
+        (SimdAdapterState { shape = "LoopSideEffect", planState = "SimdUnchecked", tailCovered = false }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "set_trap_risk" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopUnstripped" then
+        (SimdAdapterState { shape = "LoopTrapRisk", planState = "SimdUnchecked", tailCovered = false }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "vectorize_disjoint" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopDisjoint" && simdRunAutovec st.shape then
+        (SimdAdapterState { shape = st.shape, planState = "SimdVecDisjoint", tailCovered = true }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "vectorize_with_overlap_guard" ->
+      if st.planState == "SimdUnchecked" && st.shape == "LoopUnknownAlias" && simdRunAutovec st.shape then
+        (SimdAdapterState { shape = st.shape, planState = "SimdVecOverlapFallback", tailCovered = true }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reject_to_scalar" ->
+      let bad = st.shape == "LoopUnstripped" || st.shape == "LoopDep" || st.shape == "LoopSideEffect" || st.shape == "LoopTrapRisk"
+      if st.planState == "SimdUnchecked" && bad && simdRunAutovec st.shape then
+        (SimdAdapterState { shape = st.shape, planState = "SimdRejectedScalar", tailCovered = true }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reset" ->
+      if st.planState != "SimdUnchecked" then
+        (simdInitState (), @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | _ -> (st, @oracle.stepRejected "unknown_action")
+
+pub fn fsl_compiler_simd_autovec_safety_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter
+pub fn fsl_compiler_simd_autovec_safety_makeAdapter () =
+  let box : MutableArray SimdAdapterState = @mutableArray.new ()
+  let _ = @mutableArray.push box (simdInitState ())
+  @option.Some (@oracle.ConformanceAdapter {
+    reset = \() -> @mutableArray.set box 0 (simdInitState ()),
+    step = \action _params ->
+      let (nextSt, outcome) = simdStep (@mutableArray.get box 0) action
+      let _ = @mutableArray.set box 0 nextSt
+      outcome,
+    observe = \() -> simdObserve (@mutableArray.get box 0)
+  })

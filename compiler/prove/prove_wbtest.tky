@@ -1,0 +1,158 @@
+-- Direct whitebox tests for compiler/prove:
+-- solver 3-state BoundedSolve/floorDiv/ceilDiv/INT64 extremes,
+-- contracts depth-4 cutoff/export retention/proveWorkspace, and synth_constraints cache.
+
+test "solver floorDiv, ceilDiv, and linear helpers handle negative and boundary inputs" =
+  let _ = @test.assertEq (floorDiv 7 3) 2
+  let _ = @test.assertEq (floorDiv (-7) 3) (-3)
+  let _ = @test.assertEq (ceilDiv 7 3) 3
+  let _ = @test.assertEq (ceilDiv (-7) 3) (-2)
+  let x = linVar "x"
+  let y = linVar "y"
+  let e = linSub (linAdd (linScale 3 x) y) (linConst 5)
+  let _ = @test.assertEq (linCoeff e "x") 3
+  let _ = @test.assertEq (linCoeff e "y") 1
+  let _ = @test.assertEq (linEval e [("x", 2), ("y", 4)]) 5
+  let np = negateProp (PAnd (PGe x (linConst 0)) (PLt x (linConst 10)))
+  let _ =
+    match np with
+      | POr _ _ -> @test.assertTrue true
+      | _ -> @test.assertTrue false
+  @test.assertTrue true
+
+test "solveRecBounded returns BUnsat, BSat with valid witness, and BUnknown on overflow/limits" =
+  let x = linVar "x"
+  let unsatCs = [leConstraint x (linConst 2), geConstraint x (linConst 5)]
+  let isBUnsat =
+    match solveRecBounded unsatCs ["x"] 0 16 with
+      | BUnsat -> true
+      | _ -> false
+  let _ = @test.assertTrue isBUnsat
+
+  let satCs = [geConstraint x (linConst 3), leConstraint x (linConst 7)]
+  let satOk =
+    match solveRecBounded satCs ["x"] 0 16 with
+      | BSat env ->
+        let v = witnessValue env "x"
+        v >= 3 && v <= 7
+      | _ -> false
+  let _ = @test.assertTrue satOk
+
+  -- Too many constraints -> BUnknown (never false BUnsat)
+  let manyCs = [
+    geConstraint x (linConst 0),
+    leConstraint x (linConst 10),
+    geConstraint x (linConst 1),
+    leConstraint x (linConst 9)
+  ]
+  let isBUnknown =
+    match solveRecBounded manyCs ["x"] 0 2 with
+      | BUnknown -> true
+      | _ -> false
+  let _ = @test.assertTrue isBUnknown
+
+  -- Branch budget overflow in proveImplicationBounded -> fails closed (Sat [])
+  let disjs = POr (POr (PEq x (linConst 1)) (PEq x (linConst 2))) (POr (PEq x (linConst 3)) (PEq x (linConst 4)))
+  let brRes = proveImplicationBounded [disjs] PFalse 32 2
+  let brUnproven =
+    match brRes with
+      | Unsat -> false
+      | Sat _ -> true
+  @test.assertTrue brUnproven
+
+test "contracts depth-4 pure-Bool helper inlines cleanly while depth-5 fails closed" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-prv-d4-XXXXXX"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"prvd4\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src4 =
+        "fn p4 : Int -> Bool\nfn p4 x = x > 0\n"
+          ++ "fn p3 : Int -> Bool\nfn p3 x = p4 x\n"
+          ++ "fn p2 : Int -> Bool\nfn p2 x = p3 x\n"
+          ++ "fn p1 : Int -> Bool\nfn p1 x = p2 x\n"
+          ++ "fn target : Int -> Int\n  requires p1 x\nfn target x = 100 / x\n"
+          ++ "pub fn main () =\n  let _ = target 5\n  ()\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src4
+      let g4 = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws4 = @typ.checkWorkspaceWithMode g4 @typ.ModeNormal
+      let a4 = analyzeReleaseContracts ws4 true true (@mutableMap.new ())
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      a4.ok && @mutableMap.has a4.elideRequiresSyms "tky_fn_p0_target"
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok
+
+test "proveGoalBounded and lookupRefinementPredicate handle valid and missing refinements" =
+  let x = linVar "x"
+  let _ = @test.assertTrue (proveGoalBounded [PGt x (linConst 0)] (PGe x (linConst 1)))
+  let _ = @test.assertTrue (not (proveGoalBounded [PGe x (linConst 0)] (PGt x (linConst 0))))
+  let emptyWs = @typ.CheckedWorkspace {
+    moduleName = "empty", packages = [], tests = [],
+    errorTags = @mutableMap.new (), capSlots = @mutableMap.new ()
+  }
+  let (found, _) = lookupRefinementPredicate emptyWs (@typ.DefId { pkg = 0, name = "Nope" }) x
+  @test.assertTrue (not found)
+
+test "solver solveRecBounded returns BUnknown on INT64 extreme constants" =
+  let x = linVar "x"
+  let i64Min = (-9223372036854775807) - 1
+  let bigCs = [geConstraint x (linConst i64Min), leConstraint x (linConst 9223372036854775807)]
+  let isUnknown =
+    match solveRecBounded bigCs ["x"] 0 16 with
+      | BUnknown -> true
+      | _ -> false
+  @test.assertTrue isUnknown
+
+test "contracts fail closed on depth-5, recursive cycle, impure helper, and retain exported pub requires" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-prv-fc-XXXXXX"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"prvfc\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src =
+        "fn p5 : Int -> Bool\nfn p5 x = x > 0\n"
+          ++ "fn p4 : Int -> Bool\nfn p4 x = p5 x\n"
+          ++ "fn p3 : Int -> Bool\nfn p3 x = p4 x\n"
+          ++ "fn p2 : Int -> Bool\nfn p2 x = p3 x\n"
+          ++ "fn p1 : Int -> Bool\nfn p1 x = p2 x\n"
+          ++ "fn cyc : Int -> Bool\nfn cyc x = if x > 0 then cyc (x - 1) else true\n"
+          ++ "fn imp : Int -> Bool with { Io }\nfn imp x =\n  let _ = @io.println \"side\"\n  x > 0\n"
+          ++ "fn d5Target : Int -> Int\n  requires p1 x\nfn d5Target x = 100 / x\n"
+          ++ "fn cycTarget : Int -> Int\n  requires cyc x\nfn cycTarget x = 100 / x\n"
+          ++ "fn impTarget : Int -> Int\n  requires imp x\nfn impTarget x = 100 / x\n"
+          ++ "pub fn pubTarget : Int -> Int\n  requires x > 0\npub fn pubTarget x = 100 / x\n"
+          ++ "pub fn main () =\n  let _ = d5Target 5 + cycTarget 5 + impTarget 5 + pubTarget 5\n  ()\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
+      let a = analyzeReleaseContracts ws true true (@mutableMap.new ())
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      (not a.ok)
+        && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_d5Target")
+        && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_cycTarget")
+        && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_impTarget")
+        && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_pubTarget")
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok
+
+test "synth_constraints attaches synthesized wbtest and hits cache on repeat run" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-synth-wb-XXXXXX"
+      let buildDir = dir ++ "/_build"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"synthwb\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src =
+        "pub type Pos = Int where self > 0\n"
+          ++ "pub fn doublePos : Int -> Int\n  requires n > 0\n  ensures result > n\npub fn doublePos n = n + n\n"
+          ++ "pub fn main () = ()\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let g0 = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+      let g1 = attachSynthesizedConstraintTests g0 buildDir 8
+      let g2 = attachSynthesizedConstraintTests g0 buildDir 8
+      let p1 = @list.get g1.packages 0
+      let p2 = @list.get g2.packages 0
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      @list.len p1.wbtestFiles == 1 && @list.len p2.wbtestFiles == 1 && @list.get p1.wbtestFiles 0 == @list.get p2.wbtestFiles 0
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok

@@ -1,0 +1,163 @@
+-- Concrete @types adapter implementing @oracle.ConformanceAdapter for CompilerEffectRowSoundness.
+-- Drives real @types.unifyTy (occurs check) and @types.checkWorkspaceWithMode on every terminal verdict.
+
+record EffAdapterState {
+  scenario : String,
+  handled : Bool,
+  phase : String
+}
+
+fn effInitState : Unit -> EffAdapterState
+fn effInitState () =
+  EffAdapterState { scenario = "ScenPure", handled = false, phase = "EffChecking" }
+
+fn effObserve : EffAdapterState -> Map String @json.JsonValue
+fn effObserve st =
+  @map.fromList [
+    ("scenario", @json.JString st.scenario),
+    ("handled", @json.JBool st.handled),
+    ("phase", @json.JString st.phase)
+  ]
+
+fn effCheckTempSrc : String -> String -> Result Unit String with { Fs, Env }
+fn effCheckTempSrc tag src =
+  let res =
+    (
+      let dir = @fs.mkdtemp ("/tmp/tky-eff-conf-" ++ tag ++ "-XXXXXX")
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"effconf\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let outcome =
+        (
+          let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+          let _ = @types.checkWorkspaceWithMode g @types.ModeNormal
+          Ok ()
+        ) |> catch | IoError { message } -> Err message
+      let _ =
+        (
+          @fs.removeAll dir
+        ) |> catch | IoError { message = _ } -> ()
+      outcome
+    ) |> catch | IoError { message } -> Err message
+  res
+
+fn effRunRealCheck : String -> Bool -> Bool with { Fs, Env }
+fn effRunRealCheck scen handled =
+  if scen == "ScenPure" then
+    match effCheckTempSrc "pure" "pub fn f : Int -> Int ! Never\npub fn f x = x + 1\npub fn main () = ()\n" with
+      | Ok () -> true
+      | Err _ -> false
+  else if scen == "ScenErr" && handled then
+    match effCheckTempSrc "err-ok" "error Boom { msg : String }\npub fn f : Unit -> Int ! Never\npub fn f () =\n  (raise (Boom { msg = \"x\" })) |> catch | Boom { msg = _ } -> 0\npub fn main () = ()\n" with
+      | Ok () -> true
+      | Err _ -> false
+  else if scen == "ScenErr" && not handled then
+    match effCheckTempSrc "err-bad" "error Boom { msg : String }\npub fn f : Unit -> Int ! Never\npub fn f () = raise (Boom { msg = \"x\" })\npub fn main () = ()\n" with
+      | Ok () -> false
+      | Err msg -> @str.contains msg "unhandled error"
+  else if scen == "ScenCap" && handled then
+    match effCheckTempSrc "cap-ok" "capability Store { get : Unit -> Int }\nlayer MemStore : Store = {\n  get = \\() -> 7\n}\npub fn f : Unit -> Int ! Never\npub fn f () = Store.get () |> Effect.provide MemStore\npub fn main () = ()\n" with
+      | Ok () -> true
+      | Err _ -> false
+  else if scen == "ScenCap" && not handled then
+    match effCheckTempSrc "cap-bad" "capability Store { get : Unit -> Int }\npub fn f : Unit -> Int ! Never\npub fn f () = Store.get ()\npub fn main () = ()\n" with
+      | Ok () -> false
+      | Err msg -> @str.contains msg "missing capability"
+  else if scen == "ScenScopedCap" && handled then
+    match effCheckTempSrc "scop-ok" "capability Db { ping : Unit -> Int }\nscoped layer ScopedDb : Db = {\n  acquire = 1,\n  release = \\_ -> (),\n  make = \\h -> { ping = \\() -> h }\n}\npub fn f : Unit -> Int ! Never\npub fn f () = Db.ping () |> Effect.provide ScopedDb\npub fn main () = ()\n" with
+      | Ok () -> true
+      | Err _ -> false
+  else if scen == "ScenScopedCap" && not handled then
+    match effCheckTempSrc "scop-bad" "capability Db { ping : Unit -> Int }\npub fn f : Unit -> Int ! Never\npub fn f () = Db.ping ()\npub fn main () = ()\n" with
+      | Ok () -> false
+      | Err msg -> @str.contains msg "missing capability"
+  else if scen == "ScenLayerMismatch" then
+    match effCheckTempSrc "lay-bad" "error SecretErr { code : Int }\ncapability Api { call : Unit -> Int }\nlayer BadApi : Api = {\n  call = \\() -> raise (SecretErr { code = 1 })\n}\npub fn main () = ()\n" with
+      | Ok () -> false
+      | Err msg -> @str.contains msg "unhandled error"
+  else if scen == "ScenOccursCycle" then
+    let u = @types.newUnifier ()
+    let v = @types.freshVar u
+    (
+      let _ = @types.unifyTy u v (@types.TList v)
+      false
+    ) |> catch | IoError { message } -> @str.contains message "occurs check"
+  else
+    false
+
+fn effStep : EffAdapterState -> String -> (EffAdapterState, @oracle.StepOutcome) with { Fs, Env }
+fn effStep st action =
+  match action with
+    | "raise_err" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenPure" then
+        (EffAdapterState { scenario = "ScenErr", handled = false, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "catch_err" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenErr" && not st.handled then
+        (EffAdapterState { scenario = "ScenErr", handled = true, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "use_cap" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenPure" then
+        (EffAdapterState { scenario = "ScenCap", handled = false, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "provide_layer" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenCap" && not st.handled then
+        (EffAdapterState { scenario = "ScenCap", handled = true, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "use_scoped_cap" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenPure" then
+        (EffAdapterState { scenario = "ScenScopedCap", handled = false, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "provide_scoped_layer" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenScopedCap" && not st.handled then
+        (EffAdapterState { scenario = "ScenScopedCap", handled = true, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "corrupt_layer_output" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenPure" then
+        (EffAdapterState { scenario = "ScenLayerMismatch", handled = false, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "introduce_occurs_cycle" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenPure" then
+        (EffAdapterState { scenario = "ScenOccursCycle", handled = false, phase = "EffChecking" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "verify_accept" ->
+      let canAccept =
+        st.phase == "EffChecking"
+          && (st.scenario == "ScenPure" || ((st.scenario == "ScenErr" || st.scenario == "ScenCap" || st.scenario == "ScenScopedCap") && st.handled))
+      if canAccept && effRunRealCheck st.scenario st.handled then
+        (EffAdapterState { scenario = st.scenario, handled = st.handled, phase = "EffAccepted" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reject_occurs_cycle" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenOccursCycle" && effRunRealCheck st.scenario st.handled then
+        (EffAdapterState { scenario = st.scenario, handled = st.handled, phase = "EffRejOccursCycle" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reject_layer_mismatch" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenLayerMismatch" && effRunRealCheck st.scenario st.handled then
+        (EffAdapterState { scenario = st.scenario, handled = st.handled, phase = "EffRejLayerMismatch" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reject_unhandled_err" ->
+      if st.phase == "EffChecking" && st.scenario == "ScenErr" && not st.handled && effRunRealCheck st.scenario st.handled then
+        (EffAdapterState { scenario = st.scenario, handled = st.handled, phase = "EffRejUnhandledErr" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reject_unhandled_cap" ->
+      if st.phase == "EffChecking" && (st.scenario == "ScenCap" || st.scenario == "ScenScopedCap") && not st.handled && effRunRealCheck st.scenario st.handled then
+        (EffAdapterState { scenario = st.scenario, handled = st.handled, phase = "EffRejUnhandledCap" }, @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | "reset" ->
+      if st.phase != "EffChecking" then
+        (effInitState (), @oracle.stepOk ())
+      else (st, @oracle.stepRejected "requires_failed")
+    | _ -> (st, @oracle.stepRejected "unknown_action")
+
+pub fn fsl_compiler_effect_row_soundness_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter
+pub fn fsl_compiler_effect_row_soundness_makeAdapter () =
+  let box : MutableArray EffAdapterState = @mutableArray.new ()
+  let _ = @mutableArray.push box (effInitState ())
+  @option.Some (@oracle.ConformanceAdapter {
+    reset = \() -> @mutableArray.set box 0 (effInitState ()),
+    step = \action _params ->
+      let (nextSt, outcome) = effStep (@mutableArray.get box 0) action
+      let _ = @mutableArray.set box 0 nextSt
+      outcome,
+    observe = \() -> effObserve (@mutableArray.get box 0)
+  })

@@ -1,0 +1,306 @@
+-- Whitebox tests for compiler/codegen_wasm:
+-- wasm_enc LEB128/sections/return_call, wasm_dce transitive pruning & table retention,
+-- js_wrapper sync vs async JSPI & cleanup, and real tail-call/gNeedSafepoint Wasmtime run.
+
+fn cwBufBytes : MutableBuffer -> List Int
+fn cwBufBytes b =
+  cwBufBytesLoop b 0 (@mutableBuffer.len b) (@mutableArray.new ())
+
+fn cwBufBytesLoop : MutableBuffer -> Int -> Int -> MutableArray Int -> List Int
+fn cwBufBytesLoop b i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@mutableBuffer.byteAt b i)
+    cwBufBytesLoop b (i + 1) n out
+
+fn cwBufHasByte : MutableBuffer -> Int -> Int -> Int -> Bool
+fn cwBufHasByte b target i n =
+  if i >= n then false
+  else if @mutableBuffer.byteAt b i == target then true
+  else cwBufHasByte b target (i + 1) n
+
+test "wasm_enc encodes ULEB128, SLEB128 extremes, return_call, and module magic header" =
+  let b1 = @mutableBuffer.new ()
+  let _ = writeUleb b1 0
+  let _ = @test.assertEq (cwBufBytes b1) [0]
+  let b2 = @mutableBuffer.new ()
+  let _ = writeUleb b2 624485
+  let _ = @test.assertEq (cwBufBytes b2) [229, 142, 38]
+
+  let s1 = @mutableBuffer.new ()
+  let _ = writeSleb s1 63
+  let _ = @test.assertEq (cwBufBytes s1) [63]
+  let s2 = @mutableBuffer.new ()
+  let _ = writeSleb s2 64
+  let _ = @test.assertEq (cwBufBytes s2) [192, 0]
+  let s3 = @mutableBuffer.new ()
+  let _ = writeSleb s3 (-1)
+  let _ = @test.assertEq (cwBufBytes s3) [127]
+  let s4 = @mutableBuffer.new ()
+  let _ = writeSleb s4 (-64)
+  let _ = @test.assertEq (cwBufBytes s4) [64]
+  let s5 = @mutableBuffer.new ()
+  let _ = writeSleb s5 (-65)
+  let _ = @test.assertEq (cwBufBytes s5) [191, 127]
+  let sMin = @mutableBuffer.new ()
+  let _ = writeSleb sMin ((-9223372036854775807) - 1)
+  let _ = @test.assertEq (@mutableBuffer.len sMin) 10
+  let sMax = @mutableBuffer.new ()
+  let _ = writeSleb sMax 9223372036854775807
+  let _ = @test.assertEq (@mutableBuffer.len sMax) 10
+
+  let fb = newFuncBuf 0
+  let _ = returnCall fb 2
+  let _ = returnCallIndirect fb 1 0
+  let _ = @test.assertEq (@mutableBuffer.byteAt fb.code 0) 18
+  let _ = @test.assertEq (@mutableBuffer.byteAt fb.code 2) 19
+
+  let m = newMod 1
+  let f = declareFunc m [] [vtI32 ()]
+  let body = newFuncBuf 0
+  let _ = i32Const body 7
+  let _ = defineFunc m f body
+  let _ = addExport m "seven" 0 f
+  let wasm = encodeModule m
+  let _ = @test.assertEq (@mutableBuffer.byteAt wasm 0) 0
+  let _ = @test.assertEq (@mutableBuffer.byteAt wasm 1) 97
+  let _ = @test.assertEq (@mutableBuffer.byteAt wasm 2) 115
+  @test.assertEq (@mutableBuffer.byteAt wasm 3) 109
+
+test "wasm_dce prunes dead functions, globals, and imports while retaining table targets on call_indirect" =
+  let m = newMod 1
+  let _deadImp = addImportFunc m "env" "unused" [] []
+  let liveGlob = addGlobalI32 m false 11
+  let _deadGlob = addGlobalI32 m false 99
+  let helperB = declareFunc m [] [vtI32 ()]
+  let helperA = declareFunc m [] [vtI32 ()]
+  let _deadFn = declareFunc m [] [vtI32 ()]
+  let rootFn = declareFunc m [] [vtI32 ()]
+
+  let fbB = newFuncBuf 0
+  let _ = globalGet fbB liveGlob
+  let _ = defineFunc m helperB fbB
+
+  let fbA = newFuncBuf 0
+  let _ = callFn fbA helperB
+  let _ = defineFunc m helperA fbA
+
+  let fbD = newFuncBuf 0
+  let _ = i32Const fbD 123
+  let _ = defineFunc m _deadFn fbD
+
+  let fbR = newFuncBuf 0
+  let _ = callFn fbR helperA
+  let _ = defineFunc m rootFn fbR
+
+  let _ = addExport m "root" 0 rootFn
+  let compact = dceWasmModule m
+  let _ = @test.assertEq (@mutableArray.len compact.imports) 0
+  let _ = @test.assertEq (@mutableArray.len compact.globals) 1
+  let _ = @test.assertEq (@mutableArray.len compact.funcTypes) 3
+
+  -- Second module with call_indirect keeps tableFuncs intact
+  let m2 = newMod 1
+  let cb = declareFunc m2 [] [vtI32 ()]
+  let fbCb = newFuncBuf 0
+  let _ = i32Const fbCb 42
+  let _ = defineFunc m2 cb fbCb
+  let _ = addTableFunc m2 cb
+  let tidx = internType m2 [] [vtI32 ()]
+  let caller = declareFunc m2 [] [vtI32 ()]
+  let fbCall = newFuncBuf 0
+  let _ = i32Const fbCall 0
+  let _ = callIndirect fbCall tidx
+  let _ = defineFunc m2 caller fbCall
+  let _ = addExport m2 "run" 0 caller
+  let compact2 = dceWasmModule m2
+  let _ = @test.assertEq (@mutableArray.len compact2.tableFuncs) 1
+  @test.assertEq (@mutableArray.len compact2.funcTypes) 2
+
+test "generateJsAndDts emits Effect.sync direct exports, JSPI Suspending wrappers, and finally RC cleanup" =
+  let sp = @syn.Span { file = "demo.tky", line = 1, col = 1 }
+  let fnsMap = @mutableMap.new ()
+  let _ = @mutableMap.set fnsMap "syncAdd" (@typ.FnInfo {
+    name = "syncAdd",
+    vis = @syn.VisPub,
+    params = ["a", "b"],
+    paramTys = [@typ.TInt, @typ.TInt],
+    retTy = @typ.TInt,
+    effects = @typ.pureRow (),
+    hasExplicitSig = true,
+    reqExprs = [],
+    ensExprs = [],
+    body = @syn.EInt 0 sp,
+    span = sp
+  })
+  let ioRow = @typ.rowWithCap (@typ.pureRow ()) (@typ.CapBuiltin "Io")
+  let _ = @mutableMap.set fnsMap "asyncPrint" (@typ.FnInfo {
+    name = "asyncPrint",
+    vis = @syn.VisPub,
+    params = ["msg"],
+    paramTys = [@typ.TString],
+    retTy = @typ.TUnit,
+    effects = ioRow,
+    hasExplicitSig = true,
+    reqExprs = [],
+    ensExprs = [],
+    body = @syn.EUnit sp,
+    span = sp
+  })
+  let pkg = @typ.CheckedPkg {
+    pkgId = 0, path = "demo", dir = ".", isMain = true, isStd = false,
+    cSources = [], nativeLibs = [], imports = @mutableMap.new (),
+    adts = @mutableMap.new (), ctors = @mutableMap.new (),
+    refinements = @mutableMap.new (), records = @mutableMap.new (),
+    errors = @mutableMap.new (), caps = @mutableMap.new (),
+    layers = @mutableMap.new (), foreignFns = @mutableMap.new (),
+    fns = fnsMap, fnNames = ["syncAdd", "asyncPrint"],
+    layerNames = [], refinementNames = [], foreignFnNames = [],
+    errorNames = [], capNames = [], uiViews = @mutableMap.new (),
+    uiViewNames = [], uiPlans = [], fiberSpawnParams = @mutableMap.new ()
+  }
+  let ws = @typ.CheckedWorkspace {
+    moduleName = "demo", packages = [pkg], tests = [],
+    errorTags = @mutableMap.new (), capSlots = @mutableMap.new ()
+  }
+  let fSync = @mir.MirFn {
+    symbol = "tky_fn_p0_syncAdd",
+    paramCount = 2, localsCount = 3,
+    body = [@mir.MAssignCopy 0 (@mir.PParam 0), @mir.MAssignCopy 1 (@mir.PParam 1), @mir.MBinary 2 @syn.OpAdd 0 1],
+    retLocal = 2
+  }
+  let fAsync = @mir.MirFn {
+    symbol = "tky_fn_p0_asyncPrint",
+    paramCount = 1, localsCount = 2,
+    body = [@mir.MAssignCopy 0 (@mir.PParam 0), @mir.MCallBuiltin 1 "io.println" [0] ""],
+    retLocal = 1
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "demo",
+    functions = [fSync, fAsync],
+    closures = [], foreignDecls = [], tsForeignDecls = [],
+    swiftForeignDecls = [], kotlinForeignDecls = [],
+    exports = [
+      @mir.MirExport { pkgPath = "demo", fnName = "syncAdd", cSymbol = "tky_fn_p0_syncAdd", paramCount = 2 },
+      @mir.MirExport { pkgPath = "demo", fnName = "asyncPrint", cSymbol = "tky_fn_p0_asyncPrint", paramCount = 1 }
+    ],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let (mjs, dts) = generateJsAndDts prog ws "demo.wasm"
+  let _ = @test.assertTrue (@str.contains mjs "invokeSyncEffect")
+  let _ = @test.assertTrue (@str.contains mjs "Effect.sync(")
+  let _ = @test.assertTrue (@str.contains mjs "WebAssembly.Suspending")
+  let _ = @test.assertTrue (@str.contains mjs "finally {")
+  let _ = @test.assertTrue (@str.contains mjs "tky_wasm_release")
+  let _ = @test.assertTrue (@str.contains mjs "tky_wasm_free_raw")
+  let _ = @test.assertTrue (@str.contains mjs "tky_wasm_fiber_ctx_free")
+  let _ = @test.assertTrue (@str.contains dts "syncAdd")
+  @test.assertTrue (@str.contains dts "asyncPrint")
+
+test "encodeWasmModuleBuffer emits return_call and gNeedSafepoint unswitched fast loop and runs leak-free in Wasmtime" =
+  let fSum = @mir.MirFn {
+    symbol = "tky_fn_p0_sumTail",
+    paramCount = 2,
+    localsCount = 9,
+    body = [
+      @mir.MSafepoint,
+      @mir.MAssignCopy 0 (@mir.PParam 0),
+      @mir.MAssignCopy 1 (@mir.PParam 1),
+      @mir.MConstInt 2 0,
+      @mir.MBinary 3 @syn.OpLe 0 2,
+      @mir.MIf 3
+        [@mir.MAssignCopy 4 (@mir.PLocal 1)]
+        [
+          @mir.MConstInt 5 1,
+          @mir.MBinary 6 @syn.OpSub 0 5,
+          @mir.MBinary 7 @syn.OpAdd 1 0,
+          @mir.MCallDirect 4 "tky_fn_p0_sumTail" [6, 7] ""
+        ]
+        8 4 4
+    ],
+    retLocal = 8
+  }
+  let fMain = @mir.MirFn {
+    symbol = "tky_entry_main",
+    paramCount = 0,
+    localsCount = 5,
+    body = [
+      @mir.MConstInt 0 100,
+      @mir.MConstInt 1 0,
+      @mir.MCallDirect 2 "tky_fn_p0_sumTail" [0, 1] "",
+      @mir.MCallBuiltin 3 "int.toString" [2] "",
+      @mir.MCallBuiltin 4 "io.println" [3] "",
+      @mir.MRelease 3
+    ],
+    retLocal = 4
+  }
+  let fastMap = @mutableMap.new ()
+  let _ = @mutableMap.set fastMap "tky_fn_p0_sumTail" (@mir.MirFnFastMeta {
+    symbol = "tky_fn_p0_sumTail",
+    paramTys = [@mir.MvInt, @mir.MvInt],
+    retTy = @mir.MvInt,
+    localTys = [@mir.MvInt, @mir.MvInt, @mir.MvInt, @mir.MvBool, @mir.MvInt, @mir.MvInt, @mir.MvInt, @mir.MvInt, @mir.MvInt],
+    invariantObjParams = [false, false],
+    borrowedParam = [-1, -1, -1, -1, -1, -1, -1, -1, -1]
+  })
+  let prog = @mir.MirProgram {
+    moduleName = "wasm_tail_wb",
+    functions = [fSum, fMain],
+    closures = [], foreignDecls = [], tsForeignDecls = [],
+    swiftForeignDecls = [], kotlinForeignDecls = [],
+    exports = [], cSources = [], nativeLibs = [], entryFn = "tky_entry_main"
+  }
+  let meta = @mir.MirOptMeta { fastFns = fastMap }
+  let diag =
+    (
+      let wasmBuf = encodeWasmModuleBuffer prog meta true
+      -- Byte 0x12 (18) = return_call; emitted for tail-recursive sumTail
+      let hasReturnCall = cwBufHasByte wasmBuf 18 0 (@mutableBuffer.len wasmBuf)
+      let dir = @fs.mkdtemp "/tmp/tky-wasm-wb-XXXXXX"
+      let wasmPath = dir ++ "/tail.wasm"
+      let _ = @fs.writeBuffer wasmPath wasmBuf
+      let runner = "crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run"
+      let (rc, stdoutS, stderrS) = @proc.capture runner ["--print-stats", wasmPath]
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      if not hasReturnCall then "missing return_call"
+      else if rc != 0 then "rc=" ++ @int.toString rc ++ " err=" ++ stderrS
+      else if stdoutS != "5050\n" then "out=" ++ stdoutS
+      else if not (@str.contains stderrS "live_allocations=0") then "stats=" ++ stderrS
+      else ""
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+fn cwHasGlobalGet : MutableBuffer -> Int -> Int -> Int -> Bool
+fn cwHasGlobalGet b gIdx i n =
+  if i + 1 >= n then false
+  else if @mutableBuffer.byteAt b i == 35 && @mutableBuffer.byteAt b (i + 1) == gIdx then true
+  else cwHasGlobalGet b gIdx (i + 1) n
+
+test "emitFastWasmWrapper unswitches on global.get gNeedSafepoint when pure variant exists" =
+  let m = newMod 1
+  let f = @mir.MirFn {
+    symbol = "tky_fn_p0_fastAdd",
+    paramCount = 2, localsCount = 3,
+    body = [@mir.MAssignCopy 0 (@mir.PParam 0), @mir.MAssignCopy 1 (@mir.PParam 1), @mir.MBinary 2 @syn.OpAdd 0 1],
+    retLocal = 2
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "fast_wrap_wb",
+    functions = [f], closures = [], foreignDecls = [], tsForeignDecls = [],
+    swiftForeignDecls = [], kotlinForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let feat = detectStdlibFeatures prog
+  let rt = declareRt m 1600 feat false
+  let fm = @mir.MirFnFastMeta {
+    symbol = "tky_fn_p0_fastAdd",
+    paramTys = [@mir.MvInt, @mir.MvInt],
+    retTy = @mir.MvInt,
+    localTys = [@mir.MvInt, @mir.MvInt, @mir.MvInt],
+    invariantObjParams = [false, false],
+    borrowedParam = [-1, -1, -1]
+  }
+  let wrap = emitFastWasmWrapper rt 10 11 f fm
+  let _ = @test.assertTrue (cwHasGlobalGet wrap.code rt.gNeedSafepoint 0 (@mutableBuffer.len wrap.code))
+  let wrapNoPure = emitFastWasmWrapper rt 10 (-1) f fm
+  @test.assertTrue (not (cwHasGlobalGet wrapNoPure.code rt.gNeedSafepoint 0 (@mutableBuffer.len wrapNoPure.code)))

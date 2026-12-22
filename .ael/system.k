@@ -553,6 +553,11 @@ impl.Bind(ref.component("tky_cranelift_backend")) {
     ]
     verified_by = [
         impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW reuse proof"),
+        impl.file("compiler/mir/compiler_pgo_fact_invalidation.fsl", "FSL 5 path-sensitive PGO fact invalidation and fail-closed proof"),
+        impl.file("compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and depth-4 contract inlining proof"),
+        impl.file("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
+        impl.file("compiler/mir/backend_differential_test.tky", "3-backend x opt-level differential, PBT, and trap parity suite"),
+        impl.file("compiler/codegen_cranelift/codegen_cranelift_wbtest.tky", "Cranelift triple forwarding, closure, error-tag, and coverage whitebox tests"),
         impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
         impl.file("std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
     ]
@@ -561,6 +566,11 @@ impl.Bind(ref.component("tky_cranelift_backend")) {
 impl.Bind(ref.invariant("cranelift_pgo_fail_closed")) {
     verified_by = [
         impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "Fail-closed Perceus and COW preservation model"),
+        impl.file("compiler/mir/compiler_pgo_fact_invalidation.fsl", "FSL 5 path-sensitive PGO fact invalidation and fail-closed proof"),
+        impl.file("compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and depth-4 contract inlining proof"),
+        impl.file("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
+        impl.file("compiler/mir/backend_differential_test.tky", "3-backend x opt-level differential, PBT, and trap parity suite"),
+        impl.file("compiler/codegen_cranelift/codegen_cranelift_wbtest.tky", "Cranelift triple forwarding, closure, error-tag, and coverage whitebox tests"),
         impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime parity checks"),
         impl.file("std/simd/simd_test.tky", "SIMD unit tests"),
     ]
@@ -602,6 +612,11 @@ impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
         impl.glob("compiler/cache/compiler_build_cache.fsl", "Formal FSL 5 incremental build cache spec"),
         impl.glob("compiler/mir/compiler_perceus_mir_cow.fsl", "Formal FSL 5 MIR Perceus RC/COW spec"),
+        impl.glob("compiler/types/compiler_effect_row_soundness.fsl", "Formal FSL 5 effect row soundness and occurs-check spec"),
+        impl.glob("compiler/types/compiler_fiber_local_and_refinement.fsl", "Formal FSL 5 @fiber_local boundary and refinement purity spec"),
+        impl.glob("compiler/mir/compiler_pgo_fact_invalidation.fsl", "Formal FSL 5 path-sensitive PGO fact invalidation spec"),
+        impl.glob("compiler/prove/compiler_lia_solver_contracts.fsl", "Formal FSL 5 3-state LIA solver and contract inlining spec"),
+        impl.glob("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "Formal FSL 5 SIMD autovectorization and strip-mining safety spec"),
         impl.glob("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "Formal FSL 5 Wasm three-target matrix spec"),
         impl.glob("std/array/array_parallel_dispatch.fsl", "Formal FSL 5 std/array data-parallel dispatch spec"),
         impl.glob("std/array/std_collections_cow.fsl", "Formal FSL 5 immutable collection COW spec"),
@@ -661,6 +676,24 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("std/cli/cli_test.tky", "@cli unit tests"),
         impl.file("std/array/array_test.tky", "@array data-parallel unit and differential tests"),
         impl.file("std/array/array_differential_test.tky", "std/array data-parallel conformance and differential proof suite"),
+        impl.file("compiler/types/compiler_effect_row_soundness.fsl", "FSL 5 effect row soundness and occurs-check proof"),
+        impl.file("compiler/types/compiler_effect_row_soundness_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerEffectRowSoundness"),
+        impl.file("compiler/types/compiler_fiber_local_and_refinement.fsl", "FSL 5 @fiber_local boundary and refinement purity proof"),
+        impl.file("compiler/types/compiler_fiber_local_and_refinement_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerFiberLocalAndRefinement"),
+        impl.file("compiler/mir/compiler_pgo_fact_invalidation.fsl", "FSL 5 PGO fact invalidation and fail-closed proof"),
+        impl.file("compiler/mir/compiler_pgo_fact_invalidation_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerPgoFactInvalidation"),
+        impl.file("compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and contract inlining proof"),
+        impl.file("compiler/prove/compiler_lia_solver_contracts_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerLiaSolverContracts"),
+        impl.file("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
+        impl.file("compiler/simd_opt/compiler_simd_autovec_safety_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerSimdAutovecSafety"),
+        impl.file("compiler/mir/backend_differential_test.tky", "3-backend x opt-level differential, PBT, and trap parity suite"),
+        impl.file("compiler/types/types_soundness_wbtest.tky", "Type checker soundness, Maranget exhaustiveness, value restriction, and effect row whitebox tests"),
+        impl.file("compiler/mir/mir_passes_wbtest.tky", "MIR inline, DCE, fast_analysis, lower, codec, and adversarial PGO whitebox tests"),
+        impl.file("compiler/prove/prove_wbtest.tky", "LIA solver, contracts fail-closed, and synth_constraints whitebox tests"),
+        impl.file("compiler/simd_opt/simd_opt_wbtest.tky", "SIMD autovec, tail parity, C11, Wasm 0xFD, and wire_emit whitebox tests"),
+        impl.file("compiler/codegen_c/codegen_c_wbtest.tky", "C11 escaping, INT64_MIN UB-free math, RC, coverage, and TKY_RT_STATS whitebox tests"),
+        impl.file("compiler/codegen_cranelift/codegen_cranelift_wbtest.tky", "Cranelift triple forwarding, closure, error-tag, and coverage whitebox tests"),
+        impl.file("compiler/codegen_wasm/codegen_wasm_wbtest.tky", "Wasm LEB128, DCE, JS wrapper, return_call, and gNeedSafepoint whitebox tests"),
     ]
 }
 

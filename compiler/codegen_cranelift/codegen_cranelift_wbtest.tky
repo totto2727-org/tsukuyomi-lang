@@ -1,0 +1,168 @@
+-- Whitebox tests for compiler/codegen_cranelift:
+-- helpers, --triple forwarding (Mach-O & ELF magic checks), closure env layout,
+-- Effect error-tag propagation, coverage probes, and zero Perceus RC leaks.
+
+fn clNormHex : String -> String
+fn clNormHex raw =
+  let parts = @str.split (@str.trim raw) " "
+  clNormHexLoop parts 0 (@list.len parts) (@mutableBuffer.new ())
+
+fn clNormHexLoop : List String -> Int -> Int -> MutableBuffer -> String
+fn clNormHexLoop parts i n out =
+  if i >= n then @mutableBuffer.toString out
+  else
+    let t = @str.trim (@list.get parts i)
+    let _ =
+      if @str.len t > 0 then
+        let _ = if @mutableBuffer.len out > 0 then @mutableBuffer.pushByte out 32 else ()
+        @mutableBuffer.pushStr out t
+      else ()
+    clNormHexLoop parts (i + 1) n out
+
+fn clHexHeader : String -> String ! [IoError] with { Proc }
+fn clHexHeader path =
+  let (rc, out, _) = @proc.capture "/usr/bin/od" ["-An", "-tx1", "-N20", path]
+  if rc != 0 then ""
+  else clNormHex out
+
+test "codegen_cranelift helpers sanitize stems, derive paths, and detect clipboard bridge" =
+  let _ = @test.assertEq (moduleStem "acme/my-app") "my_app"
+  let _ = @test.assertEq (mirJsonPathForObj "out/app.o") "out/app.mir.json"
+  let _ = @test.assertEq (mirJsonPathForObj "out/app") "out/app.mir.json"
+  let _ = @test.assertEq (parentDirPath "/a/b/c.o") "/a/b"
+  let _ = @test.assertEq (parentDirPath "c.o") "."
+  let _ = @test.assertEq (parentDirPath "/c.o") "/"
+  let _ = @test.assertTrue (hasClipboardBridgeCl ["libfoo.a", "libtky_clipboard_bridge.a"] 0 2)
+  @test.assertTrue (not (hasClipboardBridgeCl ["libfoo.a"] 0 1))
+
+test "emitCraneliftObjectToPath forwards --triple for Darwin Mach-O, Linux ARM64 ELF, and Linux x86_64 ELF" =
+  let f = @mir.MirFn {
+    symbol = "tky_cl_triple_main",
+    paramCount = 0,
+    localsCount = 3,
+    body = [
+      @mir.MConstInt 0 42
+    ],
+    retLocal = 0
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "cl_triple",
+    functions = [f],
+    closures = [],
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = ""
+  }
+  let diag =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-cl-triple-XXXXXX"
+      let darwinObj = dir ++ "/darwin.o"
+      let armLinuxObj = dir ++ "/arm_linux.o"
+      let x64LinuxObj = dir ++ "/x64_linux.o"
+      let _ = emitCraneliftObjectToPath prog (@mir.emptyOptMeta ()) dir darwinObj "aarch64-apple-darwin"
+      let _ = emitCraneliftObjectToPath prog (@mir.emptyOptMeta ()) dir armLinuxObj "aarch64-unknown-linux-musl"
+      let _ = emitCraneliftObjectToPath prog (@mir.emptyOptMeta ()) dir x64LinuxObj "x86_64-unknown-linux-gnu"
+      let hDarwin = clHexHeader darwinObj
+      let hArm = clHexHeader armLinuxObj
+      let hX64 = clHexHeader x64LinuxObj
+      let _ = emitCraneliftObjectsMultiForTriple [] dir ""
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      let okDarwin = @str.startsWith hDarwin "cf fa ed fe"
+      let okArm = @str.startsWith hArm "7f 45 4c 46" && @str.contains hArm "b7 00"
+      let okX64 = @str.startsWith hX64 "7f 45 4c 46" && @str.contains hX64 "3e 00"
+      if not okDarwin then "darwin=" ++ hDarwin
+      else if not okArm then "arm=" ++ hArm
+      else if not okX64 then "x64=" ++ hX64
+      else ""
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
+
+test "buildCranelift links and runs closures, catch/raise error tags, and coverage probes with zero leaks" =
+  let clFn = @mir.MirClosureFn {
+    symbol = "tky_cl_add_cap",
+    captureCount = 1,
+    paramCount = 1,
+    localsCount = 2,
+    body = [
+      @mir.MAssignCopy 0 (@mir.PCapture 0),
+      @mir.MAssignCopy 1 (@mir.PParam 0)
+    ],
+    retLocal = 0
+  }
+  let fMain = @mir.MirFn {
+    symbol = "tky_cl_wb_main",
+    paramCount = 0,
+    localsCount = 16,
+    body = [
+      @mir.MConstInt 0 2,
+      @mir.MCallBuiltin 1 "cov.init" [0] "",
+      @mir.MConstInt 2 0,
+      @mir.MCallBuiltin 3 "cov.hit" [2] "",
+      -- Closure env capture
+      @mir.MConstInt 4 30,
+      @mir.MMakeClosure 5 "tky_cl_add_cap" [4],
+      @mir.MConstInt 6 12,
+      @mir.MCallClosure 7 5 [6] "",
+      -- Raise + Catch error tag propagation
+      @mir.MConstInt 8 9,
+      @mir.MMakeBox 9 2 7 [8],
+      @mir.MCatch
+        [@mir.MRaise 9]
+        9
+        10
+        [
+          @mir.MirCatchArm {
+            hasTag = true,
+            errorTag = 7,
+            hasErrBind = false,
+            errBind = 0,
+            fieldBinds = [@mir.MirFieldBind { fieldIdx = 0, local = 11 }],
+            body = [],
+            resultVal = 11
+          }
+        ]
+        12,
+      @mir.MCallBuiltin 13 "int.toString" [7] "",
+      @mir.MCallBuiltin 14 "io.println" [13] "",
+      @mir.MRelease 13,
+      @mir.MCallBuiltin 13 "int.toString" [12] "",
+      @mir.MCallBuiltin 14 "io.println" [13] "",
+      @mir.MRelease 13,
+      @mir.MRelease 9,
+      @mir.MRelease 5,
+      @mir.MConstUnit 0
+    ],
+    retLocal = 0
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "cl_wb_exec",
+    functions = [fMain],
+    closures = [clFn],
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    exports = [],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = "tky_cl_wb_main"
+  }
+  let diag =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-cl-exec-XXXXXX"
+      let inc = @env.getOr "TKY_RT_INCLUDE_DIR" "crates/tky-runtime/csrc"
+      let rt = @env.getOr "TKY_RT_LIB_PATH" "target/release/libtky_rt.a"
+      let out = buildCranelift prog dir (dir ++ "/app") inc rt
+      let (rc, stdoutS, stderrS) = @proc.capture out.binaryPath []
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      if rc != 0 then "rc=" ++ @int.toString rc ++ " err=" ++ stderrS
+      else if stdoutS != "30\n9\n" then "out=" ++ stdoutS
+      else if @str.contains stderrS "PERCEUS RC LEAK" then "leak=" ++ stderrS
+      else ""
+    ) |> catch | IoError { message } -> "io=" ++ message
+  @test.assertEq diag ""
