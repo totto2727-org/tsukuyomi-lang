@@ -3815,6 +3815,18 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let n = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, n);
             }
+            BuiltinOp::SysJobs => {
+                let fref = self.get_extern_fref("tky_sys_jobs", &[], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[]);
+                let n = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::ProcSetJobs => {
+                let jobs = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_proc_set_jobs", &[types::I64], None);
+                self.builder.ins().call(fref, &[jobs]);
+                self.store_unit(dst);
+            }
             BuiltinOp::SysUid => {
                 let fref = self.get_extern_fref("tky_cl_sys_uid", &[], Some(types::I64));
                 let call = self.builder.ins().call(fref, &[]);

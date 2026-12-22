@@ -286,7 +286,10 @@ fn stageFiles src dst files i =
         let raw = @fs.readFile (src ++ "/" ++ file)
         let code = stageSourceLoop raw 0 0 (@mutableBuffer.withCapacity (@str.len raw))
         let shimmed =
-          if file == "driver.tky" then replaceAllStr code "@sys.exit 1" "@test.assertTrue false"
+          if file == "check_exec.tky" then
+            let checks = replaceAllStr code "@array.parallelMapChunked (@parallelism.chunk n) " "@array.map "
+            replaceAllStr checks "@array.parallelMapChunked (@parallelism.chunk count) " "@array.map "
+          else if file == "driver.tky" then replaceAllStr code "@sys.exit 1" "@test.assertTrue false"
           else if file == "codegen_wasm.tky" then replaceAllStr code "@fs.readBytes path" "@mutableBuffer.fromString (@fs.readFile path)"
           else code
         let _ = @fs.writeFile (dst ++ "/" ++ file) shimmed
@@ -320,6 +323,41 @@ fn cleanupStageAAndRaise stageAStd stageARoot msg =
   let _ = @proc.run "/bin/rm" ["-rf", stageAStd]
   let _ = @proc.run "/bin/rm" ["-rf", stageARoot]
   raise (IoError { message = msg })
+
+fn verifyBootstrapWasm : String -> String -> String -> Unit ! [IoError] with { Fs, Proc }
+fn verifyBootstrapWasm runner wasm dir =
+  let outC = dir ++ "/out.c"
+  let (_, err) = runChecked "/bin/sh" [
+    "-c", "cd \"$1\" && TKY_STD_DIR=\"$2\" exec \"$3\" --print-stats \"$4\" -- emit-c \"$1\" \"$5\"",
+    "_", dir, dir ++ "/empty_std", runner, wasm, outC
+  ] "tky-wasmtime-run verify"
+  if not (@str.contains err "live_allocations=0") then
+    raise (IoError { message = "tky.wasm verification leaked allocations:\n" ++ err })
+  else if not (@fs.exists outC) || @str.len (@fs.readFile outC) == 0 then
+    raise (IoError { message = "tky.wasm did not emit C11" })
+  else ()
+
+-- Cranelift's AArch64 linker can exceed its PC-relative branch range
+-- for the full self-host. Keep allocation tracking on and change only
+-- the module layout. Never retry a failed guest assertion or leak check.
+fn verifyBootstrapLayout : String -> String -> String -> Unit ! [IoError] with { Io, Fs, Env, Proc }
+fn verifyBootstrapLayout runner wasm dir =
+  verifyBootstrapWasm runner wasm dir
+    |> catch
+      | IoError { message } ->
+        if @str.contains message "pc_rel <= self.max_pos_range()" && @str.contains message "aarch64/inst/" then
+          let _ = @io.println "==> Retrying AArch64 branch-range failure with Binaryen function layout"
+          let opt = @env.getOr "TKY_WASM_OPT" "wasm-opt"
+          let compact = dir ++ "/compact.wasm"
+          let _ = runChecked opt [
+            "--enable-simd", "--enable-multivalue", "--enable-tail-call", "--enable-bulk-memory",
+            "--enable-sign-ext", "--enable-mutable-globals", "--remove-unused-module-elements",
+            "--duplicate-function-elimination", "--reorder-functions", wasm, "-o", compact
+          ] "compact bootstrap module (set TKY_WASM_OPT to the wasm-opt executable)"
+          let _ = verifyBootstrapWasm runner compact dir
+          let _ = runChecked "/bin/mv" ["-f", compact, wasm] "install verified bootstrap module"
+          ()
+        else raise (IoError { message = message })
 
 fn bootstrapMain : Unit -> Unit ! [IoError] with { Io, Fs, Env, Proc, Mut }
 fn bootstrapMain () =
@@ -482,6 +520,12 @@ fn bootstrapMain () =
       let _ = runChecked "tar" ["-xf", snapshot ++ "/std.tar", "-C", snapshot] "extract pre-Effect std"
       let stdEntries = @fs.listDir (snapshot ++ "/std")
       let _ = populateStageAStd (snapshot ++ "/std") stageAStd stdEntries 0 (@list.len stdEntries)
+      -- The pinned std predates the scheduler API. Only Stage A needs
+      -- this adapter. Stage B and C use the checked scheduler operations.
+      let sched = stageAStd ++ "/parallelism"
+      let _ = @fs.mkdirAll sched
+      let _ = @fs.writeFile (sched ++ "/tky.pkg") (@fs.readFile (repoRoot ++ "/std/parallelism/tky.pkg"))
+      let _ = @fs.writeFile (sched ++ "/parallelism.tky") (@fs.readFile (repoRoot ++ "/scripts/bootstrap-stage-parallelism.tky.in"))
       let rootEntries = @fs.listDir repoRoot
       let _ = populateStageARootDir repoRoot stageARoot rootEntries 0 (@list.len rootEntries)
       let compat = stageARoot ++ "/compiler/stage"
@@ -544,16 +588,9 @@ fn bootstrapMain () =
       let _ = @fs.writeFile (verifyDir ++ "/tky.mod") "module \"verify\"\nversion \"0.1.0\"\n"
       let _ = @fs.writeFile (verifyDir ++ "/tky.pkg") "is_main true\n"
       let _ = @fs.writeFile (verifyDir ++ "/main.tky") "pub fn main () = @io.println \"OK\"\n"
-      let outC = verifyDir ++ "/out.c"
-      let (_, wtErr) = runChecked "/bin/sh" [
-        "-c", "cd \"$1\" && TKY_STD_DIR=\"$2\" exec \"$3\" --print-stats \"$4\" -- emit-c \"$1\" \"$5\"",
-        "_", verifyDir, emptyStd, wasmtimeRun, tkyWasm, outC
-      ] "tky-wasmtime-run verify"
+      let _ = verifyBootstrapLayout wasmtimeRun tkyWasm verifyDir
       let _ = @proc.run "/bin/rm" ["-rf", verifyDir]
-      if not (@str.contains wtErr "live_allocations=0") then
-        raise (IoError { message = "tky.wasm verification leaked allocations:\n" ++ wtErr })
-      else
-        @io.println "==> Bootstrap complete! Verified _build/wasm/tky.wasm with live_allocations=0"
+      @io.println "==> Bootstrap complete! Verified _build/wasm/tky.wasm with live_allocations=0"
     else
       @io.println "==> Bootstrap complete! (_build/wasm/tky.wasm emitted)"
 

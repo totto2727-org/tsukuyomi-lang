@@ -247,7 +247,102 @@ fn processFilesLoop ctx flt files i n opts results outBuf emittedCount lastTruth
           | @result.Ok _ ->
             processFilesLoop ctx flt files (i + 1) n opts results outBuf emittedCount lastTruthy liveFlush
 
-pub fn runTjq : Array String -> MutableBuffer -> Bool -> TjqResult with { Io, @fs_walk.FsMetadata, Mut }
+-- Each worker owns its regex cache, output and status. Only immutable values
+-- cross the fiber boundary. Commit a failing part's prefix before its error.
+record QueryPart {
+  output : String,
+  count : Int,
+  truth : Int,
+  status : @result.Result Unit String
+}
+
+type QueryInput =
+  | FileRange Int Int
+  | Lines String
+
+fn queryPart : TjqOptions -> @ast.Filter -> QueryInput -> QueryPart with { Io, @fs_walk.FsMetadata, Mut }
+fn queryPart opts flt input =
+  let ctx = @eval.newEvalCtx opts.vars
+  let results = @mutableArray.new ()
+  let out = @mutableBuffer.new ()
+  let count = @ref.new 0
+  let truth = @ref.new 0
+  let status =
+    match input with
+      | FileRange lo hi -> processFilesLoop ctx flt opts.files lo hi opts results out count truth false
+      | Lines lines ->
+        let buf = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushStr buf lines
+        processNdjsonLoop ctx flt buf 0 opts results out count truth false
+  QueryPart { output = @mutableBuffer.toString out, count = @ref.get count, truth = @ref.get truth, status = status }
+
+fn mergeQueries : List QueryPart -> Int -> Int -> MutableBuffer -> Ref -> Ref -> Bool -> @result.Result Unit String with { Io, Mut }
+fn mergeQueries parts i n out count truth live =
+  if i < 0 || i >= n || i >= @list.len parts then @result.Ok ()
+  else
+    let part = @list.at parts i
+    let _ = @mutableBuffer.pushStr out part.output
+    let _ = if live then flushOutBuf out false else ()
+    let _ = @ref.set count (@ref.get count + part.count)
+    let _ = if part.count > 0 then @ref.set truth part.truth else ()
+    match part.status with
+      | @result.Err e -> @result.Err e
+      | @result.Ok _ -> mergeQueries parts (i + 1) n out count truth live
+
+fn lineBoundary : MutableBuffer -> Int -> Int -> Int with { Mut }
+fn lineBoundary buf pos n =
+  if pos >= n then n
+  else if @mutableBuffer.byteAtOr buf (pos - 1) (-1) == 10 then pos
+  else lineBoundary buf (pos + 1) n
+
+fn queryJobs :
+  TjqOptions -> @ast.Filter -> @option.Option MutableBuffer -> Int -> Int -> Int ->
+  MutableArray (Unit -> QueryPart with { Io, @fs_walk.FsMetadata, Mut }) ->
+  List (Unit -> QueryPart with { Io, @fs_walk.FsMetadata, Mut }) with { Mut }
+fn queryJobs opts flt source lo n size jobs =
+  if lo >= n then @mutableArray.toList jobs
+  else
+    let endPos = if lo + size < n then lo + size else n
+    let (hi, input) =
+      match source with
+        | @option.None -> (endPos, FileRange lo endPos)
+        | @option.Some buf ->
+          let endLine = lineBoundary buf endPos n
+          (endLine, Lines (@mutableBuffer.sliceClamped buf lo endLine))
+    let _ = @mutableArray.push jobs (\() -> queryPart opts flt input)
+    queryJobs opts flt source hi n size jobs
+
+fn hasStdin : Array String -> Int -> Bool
+fn hasStdin files i =
+  if i < 0 || i >= @array.len files then false
+  else if @array.at files i == "-" then true
+  else hasStdin files (i + 1)
+
+fn processInputs : @eval.EvalCtx -> @ast.Filter -> Array String -> TjqOptions -> MutableArray @json.JsonDoc -> MutableBuffer -> Ref -> Ref -> Bool -> @result.Result Unit String with { Io, @fs_walk.FsMetadata, Mut, Async }
+fn processInputs ctx flt files opts results out count truth live =
+  let n = @array.len files
+  let workers = @parallelism.jobs ()
+  if workers > 1 && n >= 4 && not (hasStdin files 0) then
+    let jobs = queryJobs opts flt @option.None 0 n ((n - 1) / workers + 1) (@mutableArray.new ())
+    let parts = @fiber.all jobs
+    mergeQueries parts 0 (@list.len parts) out count truth live
+  else if workers > 1 && opts.ndjson && n == 1 then
+    match readInputBuf (@array.at files 0) with
+      | @result.Err e -> @result.Err e
+      | @result.Ok buf ->
+        let bytes = @mutableBuffer.len buf
+        if bytes < 262144 then processNdjsonLoop ctx flt buf 0 opts results out count truth live
+        else
+          let width = (bytes - 1) / workers + 1
+          let size = if width < 65536 then 65536 else width
+          let jobs = queryJobs opts flt (@option.Some buf) 0 bytes size (@mutableArray.new ())
+          if @list.len jobs <= 1 then processNdjsonLoop ctx flt buf 0 opts results out count truth live
+          else
+            let parts = @fiber.all jobs
+            mergeQueries parts 0 (@list.len parts) out count truth live
+  else processFilesLoop ctx flt files 0 n opts results out count truth live
+
+pub fn runTjq : Array String -> MutableBuffer -> Bool -> TjqResult with { Io, @fs_walk.FsMetadata, Mut, Async }
 pub fn runTjq rawArgv outBuf liveFlush =
   match parseTjqArgs rawArgv with
     | @result.Err pair ->
@@ -278,7 +373,7 @@ pub fn runTjq rawArgv outBuf liveFlush =
                 | @result.Ok _ ->
                   evalDocInto ctx flt (@json.JdArray (@mutableArray.toArray acc)) opts results outBuf emittedCount lastTruthy liveFlush
             else
-              processFilesLoop ctx flt inputs 0 (@array.len inputs) opts results outBuf emittedCount lastTruthy liveFlush
+              processInputs ctx flt inputs opts results outBuf emittedCount lastTruthy liveFlush
           let _ = if liveFlush then flushOutBuf outBuf true else ()
           match runRes with
             | @result.Err e -> TjqResult { exitCode = 5, stderrMsg = "tjq: " ++ e }

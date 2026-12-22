@@ -37,6 +37,8 @@ Or run explicitly via `tkyx`:
 tkyx ./scripts/bootstrap.tkyx
 ```
 
+On AArch64, Cranelift may exceed its branch range when linking the self-hosted Wasm module. For this specific linker failure the script retries with Binaryen's function layout passes. Make `wasm-opt` available on `PATH` or set `TKY_WASM_OPT` to its executable path. The retry keeps allocation tracking enabled and installs the compact module only after it emits C11 with zero live allocations.
+
 `scripts/bootstrap.tkyx` executes six self-verifying steps:
 
 1. Builds `crates/tky-runtime` (`target/release/libtky_rt.a`), `crates/tky-cranelift-bridge` (`target/release/tky-cranelift-emit`), and optional `crates/tky-ibex-bridge` (`libtky_ibex.a` if absent) on `HEAD`.

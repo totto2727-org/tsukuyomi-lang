@@ -1979,6 +1979,20 @@ TkyStatus tky_sys_exit(int64_t code) {
     return TKY_DONE_EXIT;
 }
 
+/* A sibling command inheriting a capture pipe's writer would delay EOF
+ * until the sibling exits. Serialize only descriptor setup and spawn, never
+ * I/O or waitpid. This also covers platforms without pipe2(O_CLOEXEC). */
+static pthread_mutex_t proc_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int capture_pipe(int fds[2]) {
+    if (pipe(fds) != 0) return -1;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0) return 0;
+    close(fds[0]);
+    close(fds[1]);
+    return -1;
+}
+
 TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
     const char* prog_s = tky_str_cstr(prog);
     int64_t argc_extra = tky_list_len(args_list);
@@ -1995,7 +2009,9 @@ TkyStatus tky_proc_run(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
     argv[argc_extra + 1] = NULL;
 
     pid_t pid = 0;
+    pthread_mutex_lock(&proc_spawn_mu);
     int rc = posix_spawnp(&pid, prog_s, NULL, NULL, argv, environ);
+    pthread_mutex_unlock(&proc_spawn_mu);
     for (int64_t i = 0; i < argc_extra; i++) tky_release(retained[i]);
     free(retained);
     free(argv);
@@ -2046,15 +2062,19 @@ TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
 
     int stdout_pipe[2] = { -1, -1 };
     int stderr_pipe[2] = { -1, -1 };
-    if (pipe(stdout_pipe) != 0) {
+    pthread_mutex_lock(&proc_spawn_mu);
+    if (capture_pipe(stdout_pipe) != 0) {
+        pthread_mutex_unlock(&proc_spawn_mu);
         return tky_make_io_error("failed to create stdout pipe", out);
     }
-    if (pipe(stderr_pipe) != 0) {
+    if (capture_pipe(stderr_pipe) != 0) {
+        pthread_mutex_unlock(&proc_spawn_mu);
         close(stdout_pipe[0]);
         close(stdout_pipe[1]);
         return tky_make_io_error("failed to create stderr pipe", out);
     }
 
+    pthread_mutex_unlock(&proc_spawn_mu);
     if ((uint64_t)argc_extra > SIZE_MAX - 2U) tky_oom_abort("tky_proc_capture");
     size_t total = (size_t)argc_extra + 2U;
     char** argv = (char**)tky_xcalloc(total, sizeof(char*), "tky_proc_capture");
@@ -2076,7 +2096,9 @@ TkyStatus tky_proc_capture(TkyVal prog, TkyVal args_list, TkyOutcome* out) {
     posix_spawn_file_actions_addclose(&actions, stderr_pipe[1]);
 
     pid_t pid = 0;
+    pthread_mutex_lock(&proc_spawn_mu);
     int rc = posix_spawnp(&pid, prog_s, &actions, NULL, argv, environ);
+    pthread_mutex_unlock(&proc_spawn_mu);
     posix_spawn_file_actions_destroy(&actions);
     for (int64_t i = 0; i < argc_extra; i++) tky_release(retained[i]);
     free(retained);
@@ -2893,6 +2915,8 @@ struct TkyFiber {
     size_t stack_total_size;
 
     /* Execution payload */
+    int jobs;
+    size_t child_stack_total;
     bool is_main;
     TkyMainFn main_fn;
     TkyStatus (*native_fn)(TkyFiberCtx* ctx, const TkyEnv* env, void* arg, TkyOutcome* out);
@@ -3270,7 +3294,11 @@ static void* timer_thread_main(void* arg) {
 static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk, const TkyEnv* env) {
     pthread_once(&g_fiber_stack_cfg_once, init_fiber_stack_cfg);
     size_t page_size = g_fiber_page_size;
+    TkyWorker* parent = is_main ? NULL : tky_current_worker();
     size_t total_size = g_fiber_default_stack_total;
+    if (parent && parent->current && parent->current->child_stack_total > total_size) {
+        total_size = parent->current->child_stack_total;
+    }
     if (is_main) {
         size_t usable_stack = 64ULL * 1024ULL * 1024ULL;
         const char* mb_env = getenv("TKY_MAIN_STACK_MB");
@@ -3287,6 +3315,8 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
 
     f->stack_mmap = mem;
     f->stack_total_size = total_size;
+    f->child_stack_total = parent && parent->current ? parent->current->child_stack_total : 0;
+    f->jobs = parent && parent->current ? parent->current->jobs : g_sched.num_workers;
     f->is_main = is_main;
     f->main_fn = main_fn;
     tky_promote_shared_val(thunk);
@@ -4784,6 +4814,29 @@ static int detect_worker_count(void) {
     return (int)ncpu;
 }
 
+int64_t tky_rt_worker_count(void) {
+    return g_sched.num_workers > 0 ? g_sched.num_workers : 1;
+}
+
+int64_t tky_sys_jobs(void) {
+    TkyWorker* worker = tky_current_worker();
+    return worker && worker->current ? worker->current->jobs : tky_rt_worker_count();
+}
+
+/* A dispatch only changes its own budget. New children inherit it, including
+ * when a fiber resumes on another worker. */
+void tky_proc_set_jobs(int64_t requested) {
+    TkyWorker* worker = tky_current_worker();
+    int64_t limit = tky_rt_worker_count();
+    if (worker && worker->current) {
+        /* Compiler tasks recurse through the same trees as the caller.
+         * Reserve its stack size for these jobs, without changing the default
+         * stack pool used by ordinary fibers. mmap commits pages on demand. */
+        worker->current->child_stack_total = worker->current->stack_total_size;
+        worker->current->jobs = requested > 0 && requested < limit ? (int)requested : (int)limit;
+    }
+}
+
 int tky_runtime_run(TkyMainFn entry) {
 #if defined(__unix__) || defined(__APPLE__)
     signal(SIGPIPE, SIG_IGN);
@@ -6038,7 +6091,7 @@ static TkyStatus tky_array_parallel_exec(
         return TKY_DONE_OK;
     }
 
-    int nw = g_sched.num_workers;
+    int nw = (int)tky_sys_jobs();
     bool use_seq = (ctx == NULL || ctx->fiber == NULL || nw <= 1);
     size_t chunk_sz = (size_t)n;
     size_t num_chunks = 1;
@@ -6061,8 +6114,7 @@ static TkyStatus tky_array_parallel_exec(
             if ((size_t)n <= chunk_sz) {
                 use_seq = true;
             } else {
-                size_t max_fibers = (size_t)nw * 4;
-                if (max_fibers < 4) max_fibers = 4;
+                size_t max_fibers = (size_t)nw;
                 if (max_fibers > 64) max_fibers = 64;
                 num_chunks = ((size_t)n + chunk_sz - 1) / chunk_sz;
                 if (num_chunks > max_fibers) {

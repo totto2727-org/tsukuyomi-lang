@@ -466,21 +466,45 @@ fn ensureCrossRuntimeArchive incDir tc normTriple release rtLibPath noCache useR
         else
           removeDirQuiet tmpDir
 
+record CCompileInput {
+  tc : ResolvedToolchain,
+  linux : Bool,
+  incDir : String,
+  src : String,
+  obj : String
+}
+
+fn compileCSource : CCompileInput -> String ! [IoError] with { Proc, Mut }
+fn compileCSource input =
+  let baseArgs = @mutableArray.fromList ["-std=c11", "-O2"]
+  let _ = if input.linux then @mutableArray.push baseArgs "-D_GNU_SOURCE" else ()
+  let _ = appendStrings ["-c", "-I" ++ input.incDir, input.src, "-o", input.obj] 0 5 baseArgs
+  let (rc, _, err) = @proc.capture input.tc.prog (ccArgsWith input.tc (@mutableArray.toList baseArgs))
+  if rc != 0 then
+    raise (IoError { message = "C compiler failed compiling C source " ++ input.src ++ " (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
+  else input.obj
+
+fn prepareCSources : ResolvedToolchain -> String -> List String -> Int -> Int -> String -> String -> MutableArray CCompileInput -> Unit with { Mut }
+fn prepareCSources tc normTriple cSrcs i n incDir cDir out =
+  if i < 0 || i >= n || i >= @list.len cSrcs then ()
+  else
+    let _ = @mutableArray.push out (CCompileInput {
+      tc = tc, linux = @cache.isLinuxTriple normTriple, incDir = incDir,
+      src = @list.at cSrcs i, obj = cDir ++ "/csrc_" ++ @int.toString i ++ ".o"
+    })
+    prepareCSources tc normTriple cSrcs (i + 1) n incDir cDir out
+
 fn compileCSources : ResolvedToolchain -> String -> List String -> Int -> Int -> String -> String -> MutableArray String -> Unit ! [IoError] with { Proc, Mut }
 fn compileCSources tc normTriple cSrcs i n incDir cDir objVec =
   if i < 0 || i >= n || i >= @list.len cSrcs then ()
   else
-    let src = @list.at cSrcs i
-    let obj = cDir ++ "/csrc_" ++ @int.toString i ++ ".o"
-    let baseArgs = @mutableArray.fromList ["-std=c11", "-O2"]
-    let _ = if @cache.isLinuxTriple normTriple then @mutableArray.push baseArgs "-D_GNU_SOURCE" else ()
-    let _ = appendStrings ["-c", "-I" ++ incDir, src, "-o", obj] 0 5 baseArgs
-    let (rc, _, err) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList baseArgs))
-    if rc != 0 then
-      raise (IoError { message = "C compiler failed compiling C source " ++ src ++ " (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
-    else
-      let _ = @mutableArray.push objVec obj
-      compileCSources tc normTriple cSrcs (i + 1) n incDir cDir objVec
+    let pending = @mutableArray.new ()
+    let _ = prepareCSources tc normTriple cSrcs i n incDir cDir pending
+    let inputs = @mutableArray.toArray pending
+    let objs =
+      if n - i == 1 then @array.map compileCSource inputs
+      else @parallelism.mapProcesses compileCSource inputs
+    appendStrings (@array.toList objs) 0 (n - i) objVec
 
 fn emitOnePkgUiPlans : List @ui_plan.TemplatePlan -> Int -> Int -> String -> Unit ! [IoError] with { Fs }
 fn emitOnePkgUiPlans plans i n uiDir =
@@ -2294,26 +2318,76 @@ fn lowerNativeUnitsLoop ws checkRes pkgs i n wsHasMain mainDirectImports entryBy
         let _ = @mutableArray.push linkObjs objFile
         lowerNativeUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap objMap ifaceMap accumFastFns allArities linkObjs missedUnits seenCSrcs seenNLibs cSrcs nLibs nextMainObj
 
+-- Pair each unit with the immutable metadata shared by this batch.
+fn queueNativeInputs : List a -> Int -> Int -> b -> MutableArray (a, b) -> Unit with { Mut }
+fn queueNativeInputs units i n metadata out =
+  if i < 0 || i >= n || i >= @list.len units then ()
+  else
+    let _ = @mutableArray.push out (@list.at units i, metadata)
+    queueNativeInputs units (i + 1) n metadata out
+
 fn writeCraneliftUnitJsons :
   String -> List MissedNativeUnit -> Int -> Int ->
   MutableMap String @mir.MirFnFastMeta -> MutableArray (String, String) -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
 fn writeCraneliftUnitJsons moduleName units i n accumFastFns pairsOut =
+  let count = n - i
+  let generated =
+    if count < 4 then @array.empty ()
+    else
+      let fast = @mutableMap.toMap accumFastFns
+      let inputs = @mutableArray.new ()
+      let _ = queueNativeInputs units i n (moduleName, fast) inputs
+      let frozen = @array.fromList (@mutableArray.toList inputs)
+      @parallelism.map (\input ->
+        @mut.withLocalMut (\() ->
+          let (unit, metadata) = input
+          let u : MissedNativeUnit = unit
+          let (moduleName, fast) = metadata
+          @mir.serializeMirUnitWireJson moduleName u.fns u.closures u.foreignDecls u.entrySym (@mutableMap.fromMap fast))) frozen
+  writeCraneliftUnitJsonsOrdered moduleName units i n accumFastFns pairsOut generated i
+
+fn writeCraneliftUnitJsonsOrdered :
+  String -> List MissedNativeUnit -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableArray (String, String) -> Array String -> Int -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeCraneliftUnitJsonsOrdered moduleName units i n accumFastFns pairsOut generated start =
   if i < 0 || i >= n || i >= @list.len units then ()
   else
     let u = @list.at units i
     let objDir = u.pkgCacheBase ++ "/objs"
     let _ = @fs.mkdirAll objDir
     let jsonPath = @cache.uniqueTmpPath (objDir ++ "/" ++ u.safePath ++ "_" ++ u.unitTag ++ ".mir.json")
-    let json = @mir.serializeMirUnitWireJson moduleName u.fns u.closures u.foreignDecls u.entrySym accumFastFns
+    let json = if i - start >= 0 && i - start < @array.len generated then @array.at generated (i - start) else @mir.serializeMirUnitWireJson moduleName u.fns u.closures u.foreignDecls u.entrySym accumFastFns
     let _ = @fs.writeFile jsonPath json
     let _ = @mutableArray.push pairsOut (jsonPath, u.objFile)
-    writeCraneliftUnitJsons moduleName units (i + 1) n accumFastFns pairsOut
+    writeCraneliftUnitJsonsOrdered moduleName units (i + 1) n accumFastFns pairsOut generated start
 
 fn writeCUnitSources :
   List MissedNativeUnit -> Int -> Int ->
   MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
   MutableArray (String, String, String) -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
 fn writeCUnitSources units i n accumFastFns allArities triplesOut =
+  let count = n - i
+  let generated =
+    if count < 4 then @array.empty ()
+    else
+      let fast = @mutableMap.toMap accumFastFns
+      let arities = @mutableMap.toMap allArities
+      let inputs = @mutableArray.new ()
+      let _ = queueNativeInputs units i n (fast, arities) inputs
+      let frozen = @array.fromList (@mutableArray.toList inputs)
+      @parallelism.map (\input ->
+        @mut.withLocalMut (\() ->
+          let (unit, metadata) = input
+          let u : MissedNativeUnit = unit
+          let (fast, arities) = metadata
+          @cgen.generatePkgUnitC u.fns u.closures u.foreignDecls u.entrySym (@mutableMap.fromMap fast) (@mutableMap.fromMap arities))) frozen
+  writeCUnitSourcesOrdered units i n accumFastFns allArities triplesOut generated i
+
+fn writeCUnitSourcesOrdered :
+  List MissedNativeUnit -> Int -> Int ->
+  MutableMap String @mir.MirFnFastMeta -> MutableMap String Int ->
+  MutableArray (String, String, String) -> Array String -> Int -> Unit ! [IoError] with { Fs, @cache.CacheOs, Mut }
+fn writeCUnitSourcesOrdered units i n accumFastFns allArities triplesOut generated start =
   if i < 0 || i >= n || i >= @list.len units then ()
   else
     let u = @list.at units i
@@ -2321,10 +2395,10 @@ fn writeCUnitSources units i n accumFastFns allArities triplesOut =
     let _ = @fs.mkdirAll objDir
     let cPath = @cache.uniqueTmpPath (objDir ++ "/" ++ u.safePath ++ "_" ++ u.unitTag ++ ".c")
     let tmpObj = @cache.uniqueTmpPath u.objFile
-    let cCode = @cgen.generatePkgUnitC u.fns u.closures u.foreignDecls u.entrySym accumFastFns allArities
+    let cCode = if i - start >= 0 && i - start < @array.len generated then @array.at generated (i - start) else @cgen.generatePkgUnitC u.fns u.closures u.foreignDecls u.entrySym accumFastFns allArities
     let _ = @fs.writeFile cPath cCode
     let _ = @mutableArray.push triplesOut (cPath, tmpObj, u.objFile)
-    writeCUnitSources units (i + 1) n accumFastFns allArities triplesOut
+    writeCUnitSourcesOrdered units (i + 1) n accumFastFns allArities triplesOut generated start
 
 fn compileCUnitSequential : ResolvedToolchain -> String -> List (String, String, String) -> Int -> Int -> String -> Bool -> Unit ! [IoError] with { Proc, @cache.CacheOs, Mut }
 fn compileCUnitSequential tc normTriple triples i n incDir release =
@@ -2362,13 +2436,13 @@ fn compileCUnitSequential tc normTriple triples i n incDir release =
     else
       compileCUnitSequential tc normTriple triples (i + 1) n incDir release
 
-fn compileCUnitTriples : ResolvedToolchain -> String -> List (String, String, String) -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+fn compileCUnitTriples : ResolvedToolchain -> String -> List (String, String, String) -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
 fn compileCUnitTriples tc normTriple triples incDir listDir release =
   let n = @list.len triples
   let isDarwin = @cache.isDarwinTriple normTriple
   let isLinux = @cache.isLinuxTriple normTriple
   if n == 0 then ()
-  else if n == 1 then
+  else if n == 1 || @parallelism.jobs () == 1 then
     compileCUnitSequential tc normTriple triples 0 n incDir release
   else if tc.isZig then
     let _ = @fs.mkdirAll listDir
@@ -2379,7 +2453,7 @@ fn compileCUnitTriples tc normTriple triples incDir listDir release =
     let optFlag = if release then (if isDarwin then "-O3 -mno-outline -DTKY_RT_STATS=0" else "-O3 -DTKY_RT_STATS=0") else "-O0 -DTKY_RT_STATS=1"
     let gnuFlag = if isLinux then " -D_GNU_SOURCE" else ""
     let shellCmd =
-      "exec /usr/bin/xargs -0 -P 8 -n 3 /bin/sh -c '\"$0\" cc -target \"$1\" -std=c11 "
+      "exec /usr/bin/xargs -0 -P " ++ @int.toString (@parallelism.jobs ()) ++ " -n 3 /bin/sh -c '\"$0\" cc -target \"$1\" -std=c11 "
         ++ optFlag ++ gnuFlag
         ++ " -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$2\" -x c -c \"$3\" -o \"$4\" && /bin/mv -f \"$4\" \"$5\" || { rc=$?; /bin/rm -f \"$4\"; exit $rc; }' \"$2\" \"$3\" \"$4\" < \"$1\""
     let rc = @proc.run "/bin/sh" ["-c", shellCmd, "_", listFile, tc.prog, tc.zigTarget, incDir]
@@ -2399,7 +2473,7 @@ fn compileCUnitTriples tc normTriple triples incDir listDir release =
     let optFlag = if release then (if isDarwin then "-O3 -mno-outline -DTKY_RT_STATS=0" else "-O3 -DTKY_RT_STATS=0") else "-O0 -DTKY_RT_STATS=1"
     let gnuFlag = if isLinux then " -D_GNU_SOURCE" else ""
     let shellCmd =
-      "exec /usr/bin/xargs -0 -P 8 -n 3 /bin/sh -c '\"$0\" -std=c11 "
+      "exec /usr/bin/xargs -0 -P " ++ @int.toString (@parallelism.jobs ()) ++ " -n 3 /bin/sh -c '\"$0\" -std=c11 "
         ++ optFlag ++ gnuFlag
         ++ " -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$1\" -x c -c \"$2\" -o \"$3\" && /bin/mv -f \"$3\" \"$4\" || { rc=$?; /bin/rm -f \"$3\"; exit $rc; }' \"$2\" \"$3\" < \"$1\""
     let rc = @proc.run "/bin/sh" ["-c", shellCmd, "_", listFile, tc.prog, incDir]
@@ -2425,7 +2499,7 @@ fn writeNulTriples triples i n buf =
 fn tryBuildNativeIncremental :
   @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String -> String -> String ->
   Bool -> Bool -> ResolvedToolchain -> String -> Bool -> String -> MutableMap String String ->
-  (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut }
+  (Bool, String, String, List String, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 fn tryBuildNativeIncremental graph plan dir buildDir effBackend outBinOverride globalV1 release quiet tc normTriple isCross rtLib fileContents =
   if not (hasMainPkgInfo graph.packages 0 (@list.len graph.packages)) || not (canLinkStdUnits graph.packages 0 (@list.len graph.packages) isCross) then
     (false, "", "", [], @cache.emptyBuildTimings ())
@@ -2856,7 +2930,7 @@ fn validateManifestTargetIfPresent dir targetName =
 
 pub fn runBuildWithCache :
   GlobalOpts -> BuildOpts -> Bool ->
-  (String, String, @cache.BuildStats, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut }
+  (String, String, @cache.BuildStats, @cache.BuildTimings) ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn runBuildWithCache g bOpts forceEmitJs =
   let t0 = @clock.nowMs ()
   let dir = bOpts.dir
@@ -3129,7 +3203,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
         }
         (binPath, "", stats, timings)
 
-pub fn execBuild : GlobalOpts -> BuildOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut }
+pub fn execBuild : GlobalOpts -> BuildOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execBuild g bOpts =
   let (primaryOut, secondaryOut, stats, timings) = runBuildWithCache g bOpts false
   let _ = if bOpts.timings && not g.dryRun then @io.eprintln (@cache.formatBuildTimingsHuman timings) else ()
@@ -3156,7 +3230,7 @@ pub fn execBuild g bOpts =
   ) else
     @io.println ("Built native: " ++ primaryOut)
 
-pub fn execRun : GlobalOpts -> RunOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut }
+pub fn execRun : GlobalOpts -> RunOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
 pub fn execRun g rOpts =
   let isWasm = isWasmCompileTarget rOpts.target
   let wantAsyncify =
@@ -3289,7 +3363,7 @@ fn chmodExecArtifacts bundleRoot arts i n =
       else ()
     chmodExecArtifacts bundleRoot arts (i + 1) n
 
-pub fn execPackage : GlobalOpts -> PackageOpts -> String ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut }
+pub fn execPackage : GlobalOpts -> PackageOpts -> String ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execPackage g pOpts =
   let appTargetName = if pOpts.target == "native" then "headless" else if isWasmCompileTarget pOpts.target then "web" else pOpts.target
   let resolved =
@@ -3368,7 +3442,7 @@ fn sleepIntervalMs effMs =
   let _ = @proc.run "/bin/sleep" [formatSleepSeconds effMs]
   ()
 
-fn devWatchLoop : GlobalOpts -> DevOpts -> @app_cli.DirSnapshot -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut }
+fn devWatchLoop : GlobalOpts -> DevOpts -> @app_cli.DirSnapshot -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 fn devWatchLoop g dOpts prevSnap =
   let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
   let _ = sleepIntervalMs effMs
@@ -3392,7 +3466,7 @@ fn devWatchLoop g dOpts prevSnap =
     else ()
   devWatchLoop g dOpts currSnap
 
-pub fn execDev : GlobalOpts -> DevOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut }
+pub fn execDev : GlobalOpts -> DevOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execDev g dOpts =
   let snap0 = @app_cli.captureSnapshot dOpts.dir
   let pOpts = PackageOpts { dir = dOpts.dir, target = dOpts.target, backend = dOpts.backend, outRoot = "", noCache = false }

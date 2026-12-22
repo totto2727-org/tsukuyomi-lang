@@ -188,6 +188,28 @@ fn checkFilesLoop files i n preps cOpts doFix allDiags fixedCount =
         let _ = appendDiags finalDiags 0 (@array.len finalDiags) allDiags
         checkFilesLoop files (i + 1) n preps cOpts doFix allDiags nextFixed
 
+fn mergeChecks : Array (Result (Array @check_lint.CheckDiag, Int) String) -> Int -> MutableArray @check_lint.CheckDiag -> Int -> Result (Array @check_lint.CheckDiag, Int) String with { Mut }
+fn mergeChecks parts i out fixed =
+  if i < 0 || i >= @array.len parts then Ok (@mutableArray.toArray out, fixed)
+  else
+    match @array.at parts i with
+      | Err msg -> Err msg
+      | Ok pair ->
+        let (ds, count) = pair
+        let _ = appendDiags ds 0 (@array.len ds) out
+        mergeChecks parts (i + 1) out (fixed + count)
+
+fn checkFiles :
+  Array (String, Array (String, String)) -> Array @check_plugin.PreparedPlugin -> CheckOpts -> Bool ->
+  MutableArray @check_lint.CheckDiag -> Result (Array @check_lint.CheckDiag, Int) String ! [IoError] with { Fs, @wasm_runner.WasmRunner, Async, Mut }
+fn checkFiles files preps opts fix out =
+  let n = @array.len files
+  if fix || n < 8 || @parallelism.jobs () == 1 then checkFilesLoop files 0 n preps opts fix out 0
+  else
+    let check = \i -> checkFilesLoop files i (i + 1) preps opts false (@mutableArray.new ()) 0
+    let parts = @array.parallelMapChunked (@parallelism.chunk n) check (@parallelism.indices n)
+    mergeChecks parts 0 out 0
+
 fn convertCheckDiagsToUnified : Array @check_lint.CheckDiag -> Int -> Int -> MutableArray @diag.Diagnostic -> Unit with { Mut }
 fn convertCheckDiagsToUnified ds i n out =
   if i < 0 || i >= n || i >= @array.len ds then ()
@@ -252,7 +274,7 @@ fn emitCheckResult g dir rawDiags sources fixedCount =
     raise (IoError { message = "" })
   else ()
 
-pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Clock, @wasm_runner.WasmRunner, Mut }
+pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Clock, @wasm_runner.WasmRunner, Mut, Async }
 pub fn execCheck g cOpts =
   let t0 = @clock.nowMs ()
   let dir = cOpts.dir
@@ -323,7 +345,7 @@ pub fn execCheck g cOpts =
       let pkgDiags = @mutableArray.new ()
       let _ = if not cOpts.noLint then checkPkgUnusedImportsLoop graph.packages 0 (@list.len graph.packages) pkgDiags else ()
       let _ = if not cOpts.noLint then checkPkgFloatLintLoop graph.packages checked.packages 0 (@list.len checked.packages) pkgDiags else ()
-      match checkFilesLoop files 0 (@array.len files) preps cOpts doFix pkgDiags 0 with
+      match checkFiles files preps cOpts doFix pkgDiags with
         | Err msg -> raise (IoError { message = msg })
         | Ok pair ->
           let (diags, fixedCount) = pair
@@ -423,19 +445,6 @@ fn hasClipboardBridgeTest libs i n =
   else if @str.contains (@list.at libs i) "libtky_clipboard_bridge" then true
   else hasClipboardBridgeTest libs (i + 1) n
 
-fn compileCSourcesTest : ResolvedToolchain -> List String -> Int -> Int -> String -> String -> MutableArray String -> Unit ! [IoError] with { Proc, Mut }
-fn compileCSourcesTest tc cSrcs i n incDir cDir objVec =
-  if i < 0 || i >= n || i >= @list.len cSrcs then ()
-  else
-    let src = @list.at cSrcs i
-    let obj = cDir ++ "/csrc_" ++ @int.toString i ++ ".o"
-    let rc = @proc.run tc.prog (ccArgsWith tc ["-std=c11", "-O2", "-c", "-I" ++ incDir, src, "-o", obj])
-    if rc != 0 then
-      raise (IoError { message = "C compiler failed compiling C source " ++ src ++ " (exit " ++ @int.toString rc ++ ")" })
-    else
-      let _ = @mutableArray.push objVec obj
-      compileCSourcesTest tc cSrcs (i + 1) n incDir cDir objVec
-
 fn collectRelSourcesLoop : List String -> Int -> Int -> String -> MutableArray String -> Unit with { Mut }
 fn collectRelSourcesLoop files i n rootDir out =
   if i < 0 || i >= n || i >= @list.len files then ()
@@ -471,27 +480,44 @@ fn hasFslTestSyncChanges rs i n =
     if r.oracleStatus == "created" || r.oracleStatus == "updated" || r.adapterCreated then true
     else hasFslTestSyncChanges rs (i + 1) n
 
+record BatchOutput {
+  cgMs : Int,
+  linkMs : Int,
+  rc : Int,
+  stdout : String,
+  stderr : String
+}
+
+fn linkAndRunBatch :
+  ResolvedToolchain -> List String -> String -> Int -> Int -> Bool -> String ->
+  BatchOutput ! [IoError] with { Proc, Clock, Mut }
+fn linkAndRunBatch tc args bin cg start capture label =
+  let argv = ccArgsWith tc args
+  let (linkRc, linkOut, linkErr) = if capture then @proc.capture tc.prog argv else (@proc.run tc.prog argv, "", "")
+  let link = @clock.nowMs () - start
+  if linkRc != 0 then
+    raise (IoError { message = label ++ " (exit " ++ @int.toString linkRc ++ ") " ++ linkOut ++ linkErr })
+  else
+    let (rc, stdout, stderr) = if capture then @proc.capture bin [] else (@proc.run bin [], "", "")
+    BatchOutput { cgMs = cg, linkMs = link, rc = rc, stdout = linkOut ++ stdout, stderr = linkErr ++ stderr }
+
 fn runNativeTestBatch :
-  GlobalOpts -> String -> String -> String -> String -> ResolvedToolchain -> String -> Bool ->
-  String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Int -> Int ->
-  (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut }
-fn runNativeTestBatch g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mirProg optMeta idx totalBatches =
-  let _ =
-    if totalBatches > 1 && not g.quiet then
-      @io.println ("Running test batch " ++ @int.toString (idx + 1) ++ "/" ++ @int.toString totalBatches)
-    else ()
+  String -> String -> String -> String -> ResolvedToolchain -> String -> Bool ->
+  String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Bool ->
+  BatchOutput ! [IoError] with { Fs, Env, Proc, Clock, Mut }
+fn runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mirProg optMeta capture =
   let binPath = buildDir ++ "/" ++ stem
   let usesIbex = @list.len mirProg.tsForeignDecls > 0
   let ibexDir = if usesIbex then findIbexDir dir else ""
   let ibexLib = ibexDir ++ "/target/release/libtky_ibex.a"
-  let cDir = buildDir ++ "/c"
+  let cDir = buildDir ++ "/c/" ++ stem
   let _ = @fs.mkdirAll cDir
   if effBackend == "cranelift" then
     let tCg0 = @clock.nowMs ()
     let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
     let tCg1 = @clock.nowMs ()
     let cObjVec = @mutableArray.new ()
-    let _ = compileCSourcesTest tc mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
+    let _ = compileCSources tc hostTriple mirProg.cSources 0 (@list.len mirProg.cSources) incDir cDir cObjVec
     let clangArgs = @mutableArray.new ()
     let _ = @mutableArray.push clangArgs objPath
     let _ = appendStrList (@mutableArray.toList cObjVec) 0 (@mutableArray.len cObjVec) clangArgs
@@ -505,14 +531,7 @@ fn runNativeTestBatch g dir buildDir effBackend incDir tc hostTriple isDarwin rt
     let _ = appendPostRtLinkFlags hostTriple clangArgs
     let _ = if usesIbex then appendStrList ["-lm", "-liconv"] 0 2 clangArgs else ()
     let _ = appendStrList ["-o", binPath] 0 2 clangArgs
-    let rc = @proc.run tc.prog (ccArgsWith tc (@mutableArray.toList clangArgs))
-    let tLink1 = @clock.nowMs ()
-    if rc != 0 then
-      raise (IoError { message = "C compiler failed linking cranelift test runner (exit " ++ @int.toString rc ++ ")" })
-    else
-      let trc = @proc.run binPath []
-      if trc != 0 then raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
-      else (tCg1 - tCg0, tLink1 - tCg1)
+    linkAndRunBatch tc (@mutableArray.toList clangArgs) binPath (tCg1 - tCg0) tCg1 capture "C compiler failed linking cranelift test runner"
   else
     let tCg0 = @clock.nowMs ()
     let cCode = @cgen.generateCWithMeta mirProg optMeta
@@ -540,26 +559,91 @@ fn runNativeTestBatch g dir buildDir effBackend incDir tc hostTriple isDarwin rt
     let _ = appendPostRtLinkFlags hostTriple clangArgs
     let _ = if usesIbex then appendStrList ["-lm", "-liconv"] 0 2 clangArgs else ()
     let _ = appendStrList ["-o", binPath] 0 2 clangArgs
-    let rc = @proc.run tc.prog (ccArgsWith tc (@mutableArray.toList clangArgs))
-    let tLink1 = @clock.nowMs ()
-    if rc != 0 then
-      raise (IoError { message = "C compiler failed compiling test runner (exit " ++ @int.toString rc ++ ")" })
-    else
-      let trc = @proc.run binPath []
-      if trc != 0 then raise (IoError { message = "tests failed with exit code " ++ @int.toString trc })
-      else (tCg1 - tCg0, tLink1 - tCg1)
+    linkAndRunBatch tc (@mutableArray.toList clangArgs) binPath (tCg1 - tCg0) tCg1 capture "C compiler failed compiling test runner"
+
+fn publishBatch : Bool -> Int -> Int -> BatchOutput -> Unit ! [IoError] with { Io }
+fn publishBatch quiet idx total batch =
+  let _ =
+    if total > 1 && not quiet then
+      @io.println ("Running test batch " ++ @int.toString (idx + 1) ++ "/" ++ @int.toString total)
+    else ()
+  let _ = if @str.len batch.stdout > 0 then @io.print batch.stdout else ()
+  let _ =
+    if @str.endsWith batch.stderr "\n" then @io.eprintln (@str.sliceClamped batch.stderr 0 (@str.len batch.stderr - 1))
+    else if @str.len batch.stderr > 0 then @io.eprintln batch.stderr
+    else ()
+  if batch.rc != 0 then raise (IoError { message = "tests failed with exit code " ++ @int.toString batch.rc })
+  else ()
+
+fn publishBatches : Bool -> Array (Result BatchOutput String) -> Int -> Int -> Int -> (Int, Int) ! [IoError] with { Io }
+fn publishBatches quiet outputs i cg link =
+  if i < 0 || i >= @array.len outputs then (cg, link)
+  else
+    let batch =
+      match @array.at outputs i with
+        | Ok result -> result
+        | Err msg -> raise (IoError { message = msg })
+    let _ = publishBatch quiet i (@array.len outputs) batch
+    publishBatches quiet outputs (i + 1) (cg + batch.cgMs) (link + batch.linkMs)
+
+-- Parallel runners may already have written results after the first failed
+-- batch. Keep exactly the coverage a serial run could have published.
+fn trimBatchCoverage : String -> Array (Result BatchOutput String) -> Int -> Bool -> Unit ! [IoError] with { Fs, Proc }
+fn trimBatchCoverage dir outputs i stopped =
+  if i < 0 || i >= @array.len outputs then ()
+  else if stopped then
+    let path = dir ++ "/batch_" ++ @int.toString i ++ ".json"
+    let _ =
+      if @fs.exists path then
+        let rc = @proc.run "/bin/rm" ["-f", path]
+        if rc != 0 then raise (IoError { message = "failed to remove unpublished coverage " ++ path })
+        else ()
+      else ()
+    trimBatchCoverage dir outputs (i + 1) true
+  else
+    let failed =
+      match @array.at outputs i with
+        | Ok result -> result.rc != 0
+        | Err _ -> true
+    trimBatchCoverage dir outputs (i + 1) failed
+
+fn snapshotBatches : List (@mir.MirProgram, @mir.MirOptMeta) -> Int -> MutableArray (@mir.MirProgram, Map String @mir.MirFnFastMeta) -> Unit with { Mut }
+fn snapshotBatches batches i out =
+  if i < 0 || i >= @list.len batches then ()
+  else
+    let (mp, om) = @list.at batches i
+    let _ = @mutableArray.push out (mp, @mutableMap.toMap om.fastFns)
+    snapshotBatches batches (i + 1) out
 
 fn runNativeTestBatchesLoop :
   GlobalOpts -> String -> String -> String -> String -> ResolvedToolchain -> String -> Bool -> String ->
-  List (@mir.MirProgram, @mir.MirOptMeta) -> Int -> Int -> Int -> Int ->
-  (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut }
-fn runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches idx total cgAcc linkAcc =
+  List (@mir.MirProgram, @mir.MirOptMeta) -> Bool -> Int -> Int -> Int -> Int ->
+  (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async }
+fn runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches coverage idx total cgAcc linkAcc =
   if idx < 0 || idx >= total || idx >= @list.len batches then (cgAcc, linkAcc)
-  else
+  else if total == 1 || @parallelism.jobs () == 1 then
     let (mp, om) = @list.at batches idx
     let stem = if total == 1 then "tky_test_runner" else "tky_test_runner_" ++ @int.toString idx
-    let (cgMs, linkMs) = runNativeTestBatch g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mp om idx total
-    runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches (idx + 1) total (cgAcc + cgMs) (linkAcc + linkMs)
+    let batch = runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mp om (total > 1)
+    let _ = publishBatch g.quiet idx total batch
+    runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches coverage (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs)
+  else
+    let pending = @mutableArray.new ()
+    let _ = snapshotBatches batches 0 pending
+    let inputs = @mutableArray.toArray pending
+    let count = @array.len inputs
+    let run = \i ->
+      let _ = @parallelism.configure 1
+      if i < 0 || i >= @array.len inputs then Err "invalid native test batch index"
+      else
+        let (mp, fast) = @array.at inputs i
+        let om = @mir.MirOptMeta { fastFns = @mutableMap.fromMap fast }
+        let stem = "tky_test_runner_" ++ @int.toString i
+        (Ok (runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mp om true))
+          |> catch | IoError { message } -> Err message
+    let outputs = @array.parallelMapChunked (@parallelism.chunk count) run (@parallelism.indices count)
+    let _ = if coverage then trimBatchCoverage (buildDir ++ "/coverage") outputs 0 false else ()
+    publishBatches g.quiet outputs 0 0 0
 
 fn cleanCovBatchFiles : String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs, Proc }
 fn cleanCovBatchFiles covDir entries i n =
@@ -579,7 +663,7 @@ fn prepareCovDir covDir =
   let entries = @fs.listDir covDir
   cleanCovBatchFiles covDir entries 0 (@list.len entries)
 
-fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, Mut }
+fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, Mut, Async }
 fn runTestsCore g tOpts =
   let t0 = @clock.nowMs ()
   let dir = tOpts.dir
@@ -684,7 +768,7 @@ fn runTestsCore g tOpts =
       let tc = resolveNativeToolchain hostTriple hostTriple ""
       let isDarwin = @cache.isDarwinTriple hostTriple
       let (totalCgMs, totalLinkMs) =
-        runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches 0 (@list.len batches) 0 0
+        runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches tOpts.enableCoverage 0 (@list.len batches) 0 0
       emitTestTimings (tMir1 - tFe1) totalCgMs totalLinkMs
   match covBundleOpt with
     | None -> ()
@@ -706,7 +790,7 @@ fn discoverWorkspaceForTestGen dir =
   else
     @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
 
-pub fn execTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, Mut }
+pub fn execTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, Mut, Async }
 pub fn execTest g tOpts =
   if g.dryRun then
     let genFlag = if tOpts.gen then "--gen " else ""

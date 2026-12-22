@@ -62,14 +62,14 @@ pub(all) record WalkOptions {
   sortOutput : Bool
 } deriving (Schema)
 
-pub fn defaultWalkOptions : Unit -> WalkOptions
+pub fn defaultWalkOptions : Unit -> WalkOptions with { Async }
 pub fn defaultWalkOptions () =
   WalkOptions {
     includeHidden = false,
     respectGitignore = true,
     followSymlinks = false,
     maxDepth = -1,
-    threads = 1,
+    threads = @parallelism.jobs (),
     sortOutput = true
   }
 
@@ -1029,6 +1029,18 @@ record WalkSubtreeItem {
   ancestors : Set String
 }
 
+fn walkSubtrees : Array WalkSubtreeItem -> Int -> Int -> IgnoreStack -> WalkOptions -> MutableArray DirEntry -> Unit ! [FsWalkError] with { FsMetadata, Mut }
+fn walkSubtrees roots i n rootStack opts localOut =
+  if i < 0 || i >= n || i >= @array.len roots then ()
+  else
+    let item = @array.at roots i
+    let entry = item.entry
+    let _ =
+      match entry.kind with
+        | Symlink -> walkSymlinkDir entry.fullPath entry.relPath item.ignoreRel (entry.depth + 1) rootStack opts item.ancestors localOut
+        | _ -> walkDirRec entry.fullPath entry.relPath item.ignoreRel (entry.depth + 1) rootStack opts item.ancestors localOut
+    walkSubtrees roots (i + 1) n rootStack opts localOut
+
 fn buildSubtreeThunks :
   Array WalkSubtreeItem -> Int -> Int -> IgnoreStack -> WalkOptions ->
   MutableArray (Unit -> Array DirEntry ! [FsWalkError] with { FsMetadata }) ->
@@ -1036,17 +1048,14 @@ fn buildSubtreeThunks :
 fn buildSubtreeThunks roots i n rootStack opts out =
   if i < 0 || i >= n || i >= @array.len roots then @mutableArray.toList out
   else
-    let item = @array.at roots i
-    let entry = item.entry
+    let size = @parallelism.chunkFor n opts.threads
+    let hi = if i + size < n then i + size else n
     let _ = @mutableArray.push out (\() ->
       @mut.withLocalMut (\() ->
         let localOut = @mutableArray.new ()
-        let _ =
-          match entry.kind with
-            | Symlink -> walkSymlinkDir entry.fullPath entry.relPath item.ignoreRel (entry.depth + 1) rootStack opts item.ancestors localOut
-            | _ -> walkDirRec entry.fullPath entry.relPath item.ignoreRel (entry.depth + 1) rootStack opts item.ancestors localOut
+        let _ = walkSubtrees roots i hi rootStack opts localOut
         @mutableArray.toArray localOut))
-    buildSubtreeThunks roots (i + 1) n rootStack opts out
+    buildSubtreeThunks roots hi n rootStack opts out
 
 fn pushArrEntries : Array DirEntry -> Int -> Int -> MutableArray DirEntry -> Unit with { Mut }
 fn pushArrEntries src i n dst =
@@ -1108,9 +1117,14 @@ pub fn walkTree rootPath opts =
               else baseStack
             let subDirs = @mutableArray.new ()
             let _ = collectTopEntries rootPath baseIgnoreRel rootStack opts initAnc out subDirs rawEntries 0 (@array.len rawEntries)
-            let thunks = buildSubtreeThunks (@mutableArray.toArray subDirs) 0 (@mutableArray.len subDirs) rootStack opts (@mutableArray.new ())
-            let results = @fiber.all thunks
-            let _ = flattenEntryResults results 0 (@list.len results) out
+            let roots = @mutableArray.toArray subDirs
+            let n = @array.len roots
+            let _ =
+              if n < 4 then walkSubtrees roots 0 n rootStack opts out
+              else
+                let thunks = buildSubtreeThunks roots 0 n rootStack opts (@mutableArray.new ())
+                let results = @fiber.all thunks
+                flattenEntryResults results 0 (@list.len results) out
             if opts.sortOutput then sortDirEntries out else @mutableArray.toArray out)
         | _ ->
           @array.fromList [DirEntry {
@@ -1201,11 +1215,10 @@ pub fn walkFilesParallel rootPath opts f =
     let n = @array.len files
     if n == 0 then
       @array.empty ()
-    else if opts.threads <= 1 || n == 1 then
+    else if opts.threads <= 1 || n < 8 then
       mapFilesChunk files 0 n f
     else
-      let k = if opts.threads < n then opts.threads else n
-      let chunkSize = if k <= 0 then n else 1 + (n - 1) / k
+      let chunkSize = @parallelism.chunkFor n opts.threads
       let thunks = buildMapThunks files 0 n chunkSize f (@mutableArray.new ())
       let parts = @fiber.all thunks
       let out = @mutableArray.withCapacity n

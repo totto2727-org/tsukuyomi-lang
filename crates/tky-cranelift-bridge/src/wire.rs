@@ -1131,6 +1131,8 @@ pub enum WireBuiltinOp {
     EnvEntries,
     SysRandomBytes,
     SysUmask,
+    SysJobs,
+    ProcSetJobs,
     SysUid,
     SysExit,
     ProcRun,
