@@ -5879,22 +5879,22 @@ static TkyMap* tky_ht_alloc(uint32_t kind) {
     return m;
 }
 
+/* Match lowerCapacity in compiler/mir/lower_totality.tky, including direct
+   ABI clients. A reservation hint never changes the collection contents. */
+static size_t tky_capacity_hint(int64_t cap) {
+    return cap > 0 && cap <= 16777216 ? (size_t)cap : 0;
+}
+
 static TkyMap* tky_ht_alloc_cap(uint32_t kind, int64_t cap) {
     TkyMap* m = tky_ht_alloc(kind);
-    if (cap <= 0) {
-        return m;
-    }
-    uint64_t req = (uint64_t)cap;
+    uint64_t req = tky_capacity_hint(cap);
+    if (!req) return m;
     size_t max_slots = SIZE_MAX / sizeof(TkyMapSlot);
-    if (req > (uint64_t)(max_slots / 2U)) {
-        tky_oom_abort("tky_ht_alloc_cap");
-    }
+    if (req > (uint64_t)(max_slots / 2U)) return m;
     size_t target = (size_t)req * 2U;
     size_t ncap = 8U;
     while (ncap < target) {
-        if (ncap > max_slots / 2U) {
-            tky_oom_abort("tky_ht_alloc_cap");
-        }
+        if (ncap > max_slots / 2U) return m;
         ncap *= 2U;
     }
     m->slots = (TkyMapSlot*)tky_xcalloc(ncap, sizeof(TkyMapSlot), "tky_ht_alloc_cap");
@@ -6313,8 +6313,7 @@ TkyVal tky_mut_array_new(void) {
 }
 
 TkyVal tky_mut_array_with_capacity(int64_t cap) {
-    if (cap < 0) tky_bounds_trap("capacity", cap, 0);
-    size_t c = (size_t)cap;
+    size_t c = tky_capacity_hint(cap);
     return tky_obj(&tky_arr_alloc(TKY_OBJ_MUT_ARRAY, c)->hdr);
 }
 
@@ -6481,7 +6480,6 @@ TkyVal tky_mut_map_new(void) {
 }
 
 TkyVal tky_mut_map_with_capacity(int64_t cap) {
-    if (cap < 0) tky_bounds_trap("capacity", cap, 0);
     return tky_obj(&tky_ht_alloc_cap(TKY_OBJ_MUT_MAP, cap)->hdr);
 }
 
@@ -6569,7 +6567,6 @@ TkyVal tky_mut_set_new(void) {
 }
 
 TkyVal tky_mut_set_with_capacity(int64_t cap) {
-    if (cap < 0) tky_bounds_trap("capacity", cap, 0);
     return tky_obj(&tky_ht_alloc_cap(TKY_OBJ_MUT_SET, cap)->hdr);
 }
 
@@ -6637,10 +6634,9 @@ TkyVal tky_mut_buf_new(void) {
 }
 
 TkyVal tky_mut_buf_with_capacity(int64_t cap) {
-    if (cap < 0) tky_bounds_trap("capacity", cap, 0);
     TkyBuf* b = (TkyBuf*)tky_alloc_obj(sizeof(TkyBuf), TKY_OBJ_MUT_BUF, 0, tky_buf_drop);
     b->len = 0;
-    b->cap = (size_t)cap;
+    b->cap = tky_capacity_hint(cap);
     b->data = b->cap > 0 ? (uint8_t*)tky_alloc_aligned64(b->cap) : NULL;
     return tky_obj(&b->hdr);
 }
