@@ -11,8 +11,9 @@ Cold bootstrapping walks the Git history chain from the frozen Rust Stage 0 anch
 2. **`558b8b520f87bbbb11145e7ad5ac245514b079bb`** (`stage2Sha` / `stage2-selfhost-cutover`): First 100% self-hosted `.tky` compiler (legacy `Vec`/`Buf`/1-arg `Map`).
 3. **`03dc2d470e061dacec483566bf6817883e9854aa`** (`bridgeSha`): Collection bridge adding immutable-by-default `Array`/`Map k v`/`Set` with Perceus `rc == 1` COW in-place reuse and `MutableArray`/`MutableMap`/`MutableSet`/`MutableBuffer`.
 4. **`3723b1dd7c2017ddf3561557fb22d612dbce7a3e`** (`schemaBridgeSha`): Schema and build cache bridge adding generic records, `deriving (Schema)`, content-hashed incremental caching (`_build/cache/`), and `std/{json,nullable,nullish}` without generic `record Schema a`.
-5. **`eeeb2c95b11d61b77fcb6b608b115eae3b3c08a0`** (`langBridgeSha`): Language-core integration bridge adding `TKY_MAX_CAPS=256`, closed anonymous records, expected-type pure `@quote.Expr` auto-quoting with `comptime` folding, `std/ui` static `view`, unified `compiler/cli_driver`, `cmd/tky_wasm`, and `AbiGo`/SIMD/LSP hooks so `HEAD` and the `cmd/tky` cutover can bootstrap cleanly from `schemaBridgeSha`.
-6. **`HEAD`**: Compiles Stage A -> Stage B (`_build/bin/tky`) with byte-for-byte SHA-256 fixed-point verification (`stageA.c == stageB.c`) and emits `_build/wasm/tky.wasm`.
+5. **`bcfe5f175f362f5000178117b1cc6cfe88606432`** (`preLangStdSha`) provides the performance bridge.
+6. **`94c184df60bf824f82647dc600ef088b4c150519`** (`langBridgeSha`) builds Stage A with the pre-Effect standard library at `c23ad8b5361ac92a7897ab1c2fb918cb4bc4fb87`.
+7. **`HEAD`** supplies the compiler and standard library used for the two fixed-point builds.
 
 Seven native runtime and bridge crates exist under `crates/` on `HEAD`:
 
@@ -40,9 +41,9 @@ tkyx ./scripts/bootstrap.tkyx
 
 1. Builds `crates/tky-runtime` (`target/release/libtky_rt.a`), `crates/tky-cranelift-bridge` (`target/release/tky-cranelift-emit`), and optional `crates/tky-ibex-bridge` (`libtky_ibex.a` if absent) on `HEAD`.
 2. Materializes `stage0Sha` (`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`) in a temporary detached `git worktree` and builds Stage 0 `tky`.
-3. Materializes `stage2Sha`, `bridgeSha`, and `schemaBridgeSha` in temporary detached worktrees, builds `_build/bootstrap/tky_stage1_cutover`, `_build/bootstrap/tky_stage2_bridge`, and `_build/bootstrap/tky_stage3_schema_bridge`, and cleans up all temporary worktrees.
-4. Clears `_build/cache` and compiles `HEAD` with `_build/bootstrap/tky_stage3_schema_bridge` (`--no-cache`) -> Stage A (`_build/bootstrap/tky_stageA`).
-5. Emits `_build/bootstrap/stageA.c` with Stage A, builds Stage B (`_build/bin/tky`, `--no-cache`), emits `_build/bootstrap/stageB.c`, and asserts byte-for-byte SHA-256 equality (`stageA.c == stageB.c`).
+3. Builds the cutover, collection, schema, performance and language bridges in temporary detached Git worktrees and cleans up the worktrees.
+4. Compiles Stage A using `_build/bootstrap/tky_stage5_lang_bridge`. The bootstrap script translates capability rows and collection operations in temporary copies of the compiler sources. It preserves literal strings and comments and adds the helpers in `scripts/bootstrap-stage-a.tky.in` only to this temporary tree.
+5. Stage A builds Stage B from the checkout. Stage B repeats the same release build to produce Stage C. The script compares both generated C files (`stageB.c` and `stageC.c`) and both executables (`stageB/tky` and `stageC/tky`) byte for byte, prints their SHA-256 hashes and installs Stage C into `_build/bin/tky`.
 6. Compiles the compiler to `_build/wasm/tky.wasm` (`--no-cache --target wasm-core`) and verifies it via `tky-wasmtime-run` with `live_allocations=0`.
 
 ## `tky.wasm` Wasmtime Seed Execution

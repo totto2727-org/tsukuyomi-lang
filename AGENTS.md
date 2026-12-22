@@ -35,7 +35,7 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 - `vp run test:e2e:vm`: Isolated-VM defensive QA (`./scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
 - `vp run test:e2e:qa`: Extended host defensive QA (`./scripts/e2e_host_qa.tkyx`), separate from fast `vp run ci`.
 - `vp run --no-cache check:ael` / `check:compat`: Verifies AEL lock freshness (run `ael lock` after `.ael/system.k` changes) and generated compatibility docs.
-- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: Cold bootstrap (`stageA.c == stageB.c`, `_build/wasm/tky.wasm`) and full multi-gate verification suite.
+- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: Cold bootstrap (`stageB.c == stageC.c`, `_build/wasm/tky.wasm`) and full multi-gate verification suite.
 
 ## Core invariants
 
