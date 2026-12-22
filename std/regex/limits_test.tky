@@ -152,4 +152,210 @@ test "cloned search plans preserve literal, anchored and scanning entry points" 
         @test.assertTrue (not (@regex.isMatch copy "baa"))
   match @regex.compile "[a-z]+" with
     | Err _ -> @test.assertTrue false
-    | Ok re -> @test.assertEq (@oracle.expectSome (@regex.find (@regex.cloneRegex re) "月ab")).text "ab"
+    | Ok re ->
+      let copy = @regex.cloneRegex re
+      let _ = @test.assertEq (@oracle.expectSome (@regex.find copy "月ab")).text "ab"
+      @test.assertEq (@regex.findAll copy "月ab cd") (@regex.findAll re "月ab cd")
+
+fn pushUtf8ScalarTest : MutableBuffer -> Int -> Unit with { Mut }
+fn pushUtf8ScalarTest buf cp =
+  if cp <= 127 then
+    let _ = @mutableBuffer.pushByte buf cp
+    ()
+  else if cp <= 2047 then
+    let _ = @mutableBuffer.pushByte buf (192 + cp / 64)
+    let _ = @mutableBuffer.pushByte buf (128 + cp % 64)
+    ()
+  else
+    let _ = @mutableBuffer.pushByte buf (224 + cp / 4096)
+    let _ = @mutableBuffer.pushByte buf (128 + ((cp / 64) % 64))
+    let _ = @mutableBuffer.pushByte buf (128 + (cp % 64))
+    ()
+
+fn pushClassCharsTest : MutableBuffer -> Int -> Int -> Unit with { Mut }
+fn pushClassCharsTest buf count i =
+  if i < 0 || i >= count then ()
+  else
+    let _ = pushUtf8ScalarTest buf (256 + i * 2)
+    pushClassCharsTest buf count (i + 1)
+
+fn classPatternTest : Int -> Bool -> String
+fn classPatternTest count negated =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (count * 3 + 3)
+    let _ = @mutableBuffer.pushByte buf 91
+    let _ = if negated then @mutableBuffer.pushByte buf 94 else ()
+    let _ = pushClassCharsTest buf count 0
+    let _ = @mutableBuffer.pushByte buf 93
+    @mutableBuffer.toString buf)
+
+fn scalarStringTest : Int -> String
+fn scalarStringTest cp =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = pushUtf8ScalarTest buf cp
+    @mutableBuffer.toString buf)
+
+fn repeatStrTest : String -> Int -> String
+fn repeatStrTest text count =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (count * @str.len text)
+    let _ = repeatStrLoopTest buf text count
+    @mutableBuffer.toString buf)
+
+fn repeatStrLoopTest : MutableBuffer -> String -> Int -> Unit with { Mut }
+fn repeatStrLoopTest buf text rem =
+  if rem <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushStr buf text
+    repeatStrLoopTest buf text (rem - 1)
+
+test "compile class normalization and merged range cap" =
+  let _ =
+    match @regex.compile "[a-cd-fa-c]" with
+      | Err _ -> @test.assertTrue false
+      | Ok re ->
+        let _ = @test.assertTrue (@regex.isMatch re "b")
+        let _ = @test.assertTrue (@regex.isMatch re "e")
+        let _ = @test.assertTrue (not (@regex.isMatch re "g"))
+        @test.assertTrue (not (@regex.isMatch re "z"))
+  let _ =
+    match @regex.compile "[^a-c]" with
+      | Err _ -> @test.assertTrue false
+      | Ok re ->
+        let _ = @test.assertTrue (@regex.isMatch re "z")
+        @test.assertTrue (not (@regex.isMatch re "b"))
+  let allowed = classPatternTest 4096 false
+  let over = classPatternTest 4097 false
+  let overNeg = classPatternTest 4097 true
+  let _ =
+    match @regex.compile allowed with
+      | Err _ -> @test.assertTrue false
+      | Ok re ->
+        let _ = @test.assertTrue (@regex.isMatch re (scalarStringTest 256))
+        let _ = @test.assertTrue (@regex.isMatch re (scalarStringTest (256 + 4095 * 2)))
+        @test.assertTrue (not (@regex.isMatch re (scalarStringTest 257)))
+  let _ =
+    match @regex.compile over with
+      | Ok _ -> @test.assertTrue false
+      | Err err ->
+        let info = @regex.toErrorInfo err
+        let _ = @test.assertEq info.kind @regex.ClassRangeLimitExceeded
+        let _ = @test.assertEq info.offset 0
+        let encoded = @schema.encodeString @regex.RegexErrorInfo.schema info
+        let decoded =
+          (Some (@schema.decodeString @regex.RegexErrorInfo.schema encoded))
+            |> catch
+              | @schema.DecodeError { path = _, message = _ } -> None
+        @test.assertEq decoded (Some info)
+  match @regex.compile overNeg with
+    | Ok _ -> @test.assertTrue false
+    | Err err ->
+      let info = @regex.toErrorInfo err
+      let _ = @test.assertEq info.kind @regex.ClassRangeLimitExceeded
+      @test.assertEq info.offset 0
+
+test "compile budget clamps values and accounts for class ranges" =
+  let _ = expectBudget "x" (limits (-1) 9 114 0) @regex.InstructionLimitExceeded
+  let _ = expectBudget "x" (limits 7 (-1) 114 0) @regex.CompileWorkLimitExceeded
+  let _ = expectBudget "x" (limits 7 9 (-1) 0) @regex.MemoryLimitExceeded
+  let _ = expectBudget "(x)" (limits 12 32 512 (-1)) @regex.DepthLimitExceeded
+  let _ =
+    match @regex.compileWithLimits "x" (limits 4097 65537 1048577 65) with
+      | Ok _ -> @test.assertTrue true
+      | Err _ -> @test.assertTrue false
+
+  let _ =
+    match @regex.compileWithLimits "[a]" (limits 7 11 170 0) with
+      | Ok _ -> @test.assertTrue true
+      | Err _ -> @test.assertTrue false
+
+  let _ = expectBudget "[a]" (limits 7 11 169 0) @regex.MemoryLimitExceeded
+  let _ =
+    match @regex.compileWithLimits "[ac]" (limits 7 12 210 0) with
+      | Ok _ -> @test.assertTrue true
+      | Err _ -> @test.assertTrue false
+
+  let _ = expectBudget "[ac]" (limits 7 12 209 0) @regex.MemoryLimitExceeded
+  let _ = expectBudget "(a{1000}){1000}" (@regex.defaultCompileLimits ()) @regex.InstructionLimitExceeded
+  let _ = expectBudget (repeatStrTest "a" 65537) (@regex.defaultCompileLimits ()) @regex.CompileWorkLimitExceeded
+  let _ = expectBudget (repeatStrTest "a" 65536) (@regex.defaultCompileLimits ()) @regex.InstructionLimitExceeded
+  expectBudget (repeatStrTest "a|" 3000 ++ "b") (@regex.defaultCompileLimits ()) @regex.InstructionLimitExceeded
+
+test "compile depth and quantifier boundaries" =
+  let nested64 = repeatStrTest "(" 64 ++ "a" ++ repeatStrTest ")" 64
+  let nested65 = repeatStrTest "(" 65 ++ "a" ++ repeatStrTest ")" 65
+  let _ =
+    match @regex.compile nested64 with
+      | Ok re -> @test.assertTrue (@regex.isMatch re (repeatStrTest "a" 1))
+      | Err _ -> @test.assertTrue false
+
+  let _ = expectBudget nested65 (@regex.defaultCompileLimits ()) @regex.DepthLimitExceeded
+  let _ =
+    match @regex.compile "a{0}" with
+      | Ok re ->
+        let _ = @test.assertTrue (@regex.isMatch re "")
+        @test.assertTrue (@regex.isMatch re "b")
+      | Err _ -> @test.assertTrue false
+
+  let _ =
+    match @regex.compile "^a{1000}$" with
+      | Ok re ->
+        let _ = @test.assertTrue (@regex.isMatch re (repeatStrTest "a" 1000))
+        let _ = @test.assertTrue (not (@regex.isMatch re (repeatStrTest "a" 999)))
+        @test.assertTrue (not (@regex.isMatch re (repeatStrTest "a" 1001)))
+      | Err _ -> @test.assertTrue false
+
+  expectBudget "a{1001}" (@regex.defaultCompileLimits ()) @regex.QuantifierLimitExceeded
+
+test "checked stream match budget skips duplicate empties and reports excess start" =
+  let line : @stream.Stream String String Unit = @stream.fromList ["bb"]
+  match @regex.compile "a*" with
+    | Err _ -> @test.assertTrue false
+    | Ok re ->
+      let exact = @regex.StreamLimits { maxRecordBytes = 8, maxMatches = 3, maxOutputBytes = 8 }
+      let over = @regex.StreamLimits { maxRecordBytes = 8, maxMatches = 2, maxOutputBytes = 8 }
+      let zero = @regex.StreamLimits { maxRecordBytes = 8, maxMatches = 0, maxOutputBytes = 8 }
+      let _ =
+        match line |> @regex.streamCapturesWithLimits re exact |> @stream.runCollect with
+          | Ok caps -> @test.assertEq (@array.len caps) 3
+          | Err _ -> @test.assertTrue false
+
+      let _ =
+        match line |> @regex.streamCapturesWithLimits re over |> @stream.runCollect with
+          | Err (@regex.RegexFailure err) ->
+            let _ = @test.assertEq (@regex.toErrorInfo err).kind @regex.StreamLimitExceeded
+            @test.assertEq (@regex.toErrorInfo err).offset 2
+          | _ -> @test.assertTrue false
+
+      match line |> @regex.streamCapturesWithLimits re zero |> @stream.runCollect with
+        | Err (@regex.RegexFailure err) -> @test.assertEq (@regex.toErrorInfo err).offset 0
+        | _ -> @test.assertTrue false
+
+test "checked stream match budget accepts a duplicate trailing empty match at the limit" =
+  let line : @stream.Stream String String Unit = @stream.fromList ["bb"]
+  let budget = @regex.StreamLimits { maxRecordBytes = 8, maxMatches = 1, maxOutputBytes = 8 }
+  match @regex.compile "b*" with
+    | Err _ -> @test.assertTrue false
+    | Ok re ->
+      match line |> @regex.streamCapturesWithLimits re budget |> @stream.runCollect with
+        | Ok caps ->
+          let _ = @test.assertEq (@array.len caps) 1
+          @test.assertEq (@oracle.expectSome (@array.get caps 0)).full.text "bb"
+        | Err _ -> @test.assertTrue false
+
+test "bounded replacement counts empty matches at exact and overflow limits" =
+  match @regex.compile "" with
+    | Err _ -> @test.assertTrue false
+    | Ok re ->
+      let _ =
+        match @regex.replaceAllWithLimit re "ab" "x" 5 with
+          | Ok text -> @test.assertEq text "xaxbx"
+          | Err _ -> @test.assertTrue false
+
+      match @regex.replaceAllWithLimit re "ab" "x" 4 with
+        | Ok _ -> @test.assertTrue false
+        | Err err ->
+          let info = @regex.toErrorInfo err
+          let _ = @test.assertEq info.kind @regex.OutputLimitExceeded
+          @test.assertEq info.offset 4

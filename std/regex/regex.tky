@@ -14,6 +14,7 @@ pub(all) type RegexErrorKind =
   | InstructionLimitExceeded
   | CompileWorkLimitExceeded
   | MemoryLimitExceeded
+  | ClassRangeLimitExceeded
   | DepthLimitExceeded
   | OutputLimitExceeded
   | StreamLimitExceeded
@@ -88,6 +89,7 @@ record CompiledRegex {
   patternStr : String,
   literal : Bool,
   startPc : Int,
+  entryPc : Int,
   insts : Array Inst,
   numGroups : Int
 }
@@ -140,13 +142,64 @@ fn pushAllRanges rs i n out =
     let _ = @mutableArray.push out (@array.at rs i)
     pushAllRanges rs (i + 1) n out
 
+fn maxClassRanges : Unit -> Int
+fn maxClassRanges () = 4096
+
+-- Ranges are sorted and merged before compilation, so membership is O(log R)
+-- even for adversarial classes with many disjoint intervals.
 fn scalarInRanges : Array (Int, Int) -> Int -> Int -> Int -> Bool
-fn scalarInRanges rs b i n =
-  if i < 0 || i >= n || i >= @array.len rs then
+fn scalarInRanges rs b lo hi =
+  if lo < 0 || lo > hi then
     false
+  else if hi >= @array.len rs then
+    scalarInRanges rs b lo (@array.len rs - 1)
   else
-    let (lo, hi) = @array.at rs i
-    if b >= lo && b <= hi then true else scalarInRanges rs b (i + 1) n
+    let mid = lo + (hi - lo) / 2
+    if mid < 0 || mid >= @array.len rs then
+      false
+    else
+      let (rlo, rhi) = @array.at rs mid
+      if b < rlo then scalarInRanges rs b lo (mid - 1)
+      else if b > rhi then scalarInRanges rs b (mid + 1) hi
+      else true
+
+fn rangeCmp : (Int, Int) -> (Int, Int) -> Int
+fn rangeCmp a b =
+  let (alo, ahi) = a
+  let (blo, bhi) = b
+  if alo < blo then -1
+  else if alo > blo then 1
+  else if ahi < bhi then -1
+  else if ahi > bhi then 1
+  else 0
+
+fn mergeRangesLoop : Array (Int, Int) -> Int -> Int -> Int -> Int -> MutableArray (Int, Int) -> Unit with { Mut }
+fn mergeRangesLoop sorted i n curLo curHi out =
+  if i < 0 || i >= n || i >= @array.len sorted then
+    let _ = @mutableArray.push out (curLo, curHi)
+    ()
+  else
+    let (lo, hi) = @array.at sorted i
+    if lo <= curHi + 1 then
+      let nextHi = if hi > curHi then hi else curHi
+      mergeRangesLoop sorted (i + 1) n curLo nextHi out
+    else
+      let _ = @mutableArray.push out (curLo, curHi)
+      mergeRangesLoop sorted (i + 1) n lo hi out
+
+fn normalizeRanges : Array (Int, Int) -> Array (Int, Int) with { Mut }
+fn normalizeRanges raw =
+  if @array.len raw <= 1 then
+    raw
+  else
+    let sorted = @array.sortBy rangeCmp raw
+    if @array.len sorted <= 0 then
+      @array.empty ()
+    else
+      let out = @mutableArray.withCapacity (@array.len sorted)
+      let (curLo, curHi) = @array.at sorted 0
+      let _ = mergeRangesLoop sorted 1 (@array.len sorted) curLo curHi out
+      @mutableArray.toArray out
 
 fn toLowerAsciiByte : Int -> Int
 fn toLowerAsciiByte b =
@@ -172,15 +225,15 @@ fn wordBoundaryAt s pos slen =
 
 fn classMatches : Bool -> Array (Int, Int) -> Int -> Bool
 fn classMatches negated rs b =
-  let hit = scalarInRanges rs b 0 (@array.len rs)
+  let hit = scalarInRanges rs b 0 (@array.len rs - 1)
   if negated then not hit else hit
 
 fn classMatchesCi : Bool -> Array (Int, Int) -> Int -> Bool
 fn classMatchesCi negated rs b =
   let n = @array.len rs
   let hit =
-    scalarInRanges rs b 0 n ||
-    (isAsciiAlphaByte b && (scalarInRanges rs (toLowerAsciiByte b) 0 n || scalarInRanges rs (toUpperAsciiByte b) 0 n))
+    scalarInRanges rs b 0 (n - 1) ||
+    (isAsciiAlphaByte b && (scalarInRanges rs (toLowerAsciiByte b) 0 (n - 1) || scalarInRanges rs (toUpperAsciiByte b) 0 (n - 1)))
   if negated then not hit else hit
 
 -- ---- Parser Helpers ----
@@ -330,6 +383,7 @@ fn parseClassAfterLo ps out lo =
 
 fn parseCharClass : PState -> @result.Result RNode RegexError with { Mut }
 fn parseCharClass ps =
+  let classStart = @ref.get ps.pos - 1
   let negated =
     if peekScalar ps == 94 then
       let _ = takeScalar ps
@@ -340,11 +394,15 @@ fn parseCharClass ps =
   match parseClassLoop ps out true with
     | @result.Err e -> @result.Err e
     | @result.Ok _ ->
-      let ranges = @mutableArray.toArray out
-      if @ref.get ps.caseInsensitive == 1 then
-        @result.Ok (RClassCi negated ranges)
+      let ranges = normalizeRanges (@mutableArray.toArray out)
+      if @array.len ranges > maxClassRanges () then
+        let _ = @ref.set ps.pos classStart
+        regErr ps ClassRangeLimitExceeded "character class exceeds maximum 4096 merged ranges"
       else
-        @result.Ok (RClass negated ranges)
+        if @ref.get ps.caseInsensitive == 1 then
+          @result.Ok (RClassCi negated ranges)
+        else
+          @result.Ok (RClass negated ranges)
 
 fn parseBraceQuant : PState -> @result.Result (Int, Int) RegexError with { Mut }
 fn parseBraceQuant ps =
@@ -772,14 +830,44 @@ pub fn compileIgnoreCaseWithLimits : String -> CompileLimits -> @result.Result R
 pub fn compileIgnoreCaseWithLimits pat limits =
   compileWithCi pat true limits
 
--- Only a source with no syntax can use its original bytes as the needle.
+-- A valid UTF-8 source with no syntax has byte-equal scalar semantics.
 fn plainLiteral : String -> Int -> Bool
 fn plainLiteral pat i =
   if i >= @str.len pat then true
   else
     let b = @str.byteAtOr pat i (-1)
-    if b == 40 || b == 41 || b == 91 || b == 92 || b == 46 || b == 94 || b == 36 || b == 124 || isQuantifierStart b then false
+    if b < 0 then false
+    else if b == 40 || b == 41 || b == 91 || b == 92 || b == 46 || b == 94 || b == 36 || b == 124 || isQuantifierStart b then false
     else plainLiteral pat (i + 1)
+
+fn hasHighByte : String -> Int -> Bool
+fn hasHighByte pat i =
+  if i >= @str.len pat then false
+  else
+    let b = @str.byteAtOr pat i (-1)
+    if b < 0 || b >= 128 then true else hasHighByte pat (i + 1)
+
+fn clampRangeCells : Int -> Int
+fn clampRangeCells n =
+  if n < 0 then 0 else if n > 1048577 then 1048577 else n
+
+fn countClassRangesNodes : Array RNode -> Int -> Int -> Int
+fn countClassRangesNodes nodes i acc =
+  if i < 0 || i >= @array.len nodes || acc > 1048576 then
+    acc
+  else
+    countClassRangesNodes nodes (i + 1) (clampRangeCells (acc + countClassRangesNode (@array.at nodes i)))
+
+fn countClassRangesNode : RNode -> Int
+fn countClassRangesNode node =
+  match node with
+    | RClass _ rs -> @array.len rs
+    | RClassCi _ rs -> @array.len rs
+    | RSeq items -> countClassRangesNodes items 0 0
+    | RAlt branches -> countClassRangesNodes branches 0 0
+    | RGroup _ inner -> countClassRangesNode inner
+    | RRepeat inner _ _ _ -> countClassRangesNode inner
+    | _ -> 0
 
 fn compileWithCi : String -> Bool -> CompileLimits -> @result.Result Regex RegexError
 fn compileWithCi pat ci limits =
@@ -807,13 +895,14 @@ fn compileWithCi pat ci limits =
           let (body, visits) = planNode ast
           let size = body + 6
           let slots = (@ref.get ps.nextGroup + 1) * 2
+          let rangeCells = clampRangeCells (countClassRangesNode ast * 24)
           if @ref.get ps.pos != ps.len then
             regErr ps UnexpectedCloseParen "unexpected closing parenthesis ')' in regex"
           else if size > clampLimit limits.maxInstructions defaults.maxInstructions then
             regErr ps InstructionLimitExceeded "instruction limit exceeded"
           else if ps.len + visits + size > work then
             regErr ps CompileWorkLimitExceeded "compile work limit exceeded"
-          else if size * (8 + 3 * slots) > cells - ps.len * 16 then
+          else if size * (8 + 3 * slots) + rangeCells > cells - ps.len * 16 then
             regErr ps MemoryLimitExceeded "VM storage limit exceeded"
           else
             let out = @mutableArray.withCapacity size
@@ -830,8 +919,9 @@ fn compileWithCi pat ci limits =
                 | @option.Some IStart -> 3
                 | _ -> 0
             @result.Ok (Regex (CompiledRegex {
-              literal = not ci && plainLiteral pat 0,
+              literal = not ci && plainLiteral pat 0 && (not (hasHighByte pat 0) || @unicode.isValidUtf8 pat),
               startPc = startPc,
+              entryPc = 3,
               patternStr = pat,
               insts = @mutableArray.toArray out,
               numGroups = @ref.get ps.nextGroup
@@ -918,6 +1008,7 @@ pub fn cloneRegex re =
           patternStr = cloneStrRegex c.patternStr,
           literal = c.literal,
           startPc = c.startPc,
+          entryPc = c.entryPc,
           insts = cloneInstsLoop c.insts 0 n (@mutableArray.withCapacity n),
           numGroups = c.numGroups
         }))
@@ -1236,52 +1327,422 @@ pub fn find : Regex -> String -> @option.Option Match
 pub fn find re s =
   findFrom re s 0
 
-fn capturesAllLoop : CompiledRegex -> String -> Int -> Int -> Int -> MutableArray Captures -> Int -> Int with { Mut }
-fn capturesAllLoop c s pos slen prevMatchEnd out limit =
-  if pos > slen then
-    -1
+-- ---- Single-pass all-match scan ----
+--
+-- A fresh unanchored search for every match can rescan a long suffix when a
+-- higher-priority branch fails after a shorter match. The scan below visits
+-- each scalar boundary once with O(M) active threads. It records the best end
+-- per start offset, prunes lower-priority branches of a start after a match,
+-- and releases visited slots owned by starts that are skipped once a leftmost
+-- tentative match spans them. Committed matches advance the search window; a
+-- skipped start can no longer block later starts. Capture slots are recovered
+-- only for selected spans, bounded by the match end.
+
+record AllThread {
+  pc : Int,
+  start : Int
+}
+
+record MatchRanges {
+  ranges : Array (Int, Int),
+  excess : Int
+}
+
+record RangeState {
+  scanPos : Ref,
+  prevEnd : Ref,
+  probe : Ref,
+  headStart : Ref,
+  headEnd : Ref,
+  excess : Ref
+}
+
+record AllCtx {
+  insts : Array Inst,
+  entryPc : Int,
+  s : String,
+  slen : Int,
+  ends : MutableArray Int,
+  live : MutableArray Int,
+  out : MutableArray (Int, Int),
+  state : RangeState,
+  limit : Int
+}
+
+fn ctxDropped : AllCtx -> Int -> Bool with { Mut }
+fn ctxDropped ctx start =
+  let scanPos = @ref.get ctx.state.scanPos
+  let hs = @ref.get ctx.state.headStart
+  let he = @ref.get ctx.state.headEnd
+  start < scanPos || (hs >= 0 && start > hs && start < he)
+
+fn incLive : AllCtx -> Int -> Unit with { Mut }
+fn incLive ctx start =
+  if start >= 0 && start < @mutableArray.len ctx.live then
+    let _ = @mutableArray.setAt ctx.live start (@mutableArray.at ctx.live start + 1)
+    ()
+  else ()
+
+fn decLive : AllCtx -> Int -> Unit with { Mut }
+fn decLive ctx start =
+  if start >= 0 && start < @mutableArray.len ctx.live then
+    let cur = @mutableArray.at ctx.live start
+    let _ = @mutableArray.setAt ctx.live start (if cur > 0 then cur - 1 else 0)
+    ()
+  else ()
+
+fn addAllThread : AllCtx -> MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int -> MutableArray AllThread -> Bool with { Mut }
+fn addAllThread ctx visited owner gen pc start pos list =
+  if ctxDropped ctx start then
+    false
+  else if pc < 0 || pc >= @array.len ctx.insts then
+    false
+  else if pc >= @mutableArray.len visited then
+    false
+  else if pc >= @mutableArray.len owner then
+    false
   else
-    match capturesFrom c s pos with
-      | @option.None -> -1
-      | @option.Some cap ->
-        let ms = cap.full.start
-        let me = cap.full.end
-        if ms == me && me == prevMatchEnd then
-          if pos >= slen then
-            -1
-          else
-            capturesAllLoop c s (afterScalar s pos) slen prevMatchEnd out limit
-        else if limit >= 0 && @mutableArray.len out >= limit then ms
+    let seen = @mutableArray.at visited pc
+    let ownerDropped =
+      if seen == gen then
+        let ow = @mutableArray.at owner pc
+        ow >= 0 && ctxDropped ctx ow
+      else
+        true
+    if seen == gen && not ownerDropped then
+      false
+    else
+      let _ =
+        if pc >= 0 && pc < @mutableArray.len visited then
+          @mutableArray.setAt visited pc gen
         else
-          let _ = @mutableArray.push out cap
-          let nextPos = if me > ms then me else afterScalar s me
-          capturesAllLoop c s nextPos slen me out limit
+          ()
+      let _ =
+        if pc >= 0 && pc < @mutableArray.len owner then
+          @mutableArray.setAt owner pc start
+        else
+          ()
+      match @array.at ctx.insts pc with
+        | IJmp target ->
+          addAllThread ctx visited owner gen target start pos list
+        | ISplit a b ->
+          let first = addAllThread ctx visited owner gen a start pos list
+          if first then
+            true
+          else
+            addAllThread ctx visited owner gen b start pos list
+        | ISave _ ->
+          addAllThread ctx visited owner gen (pc + 1) start pos list
+        | IStart ->
+          if pos == 0 then
+            addAllThread ctx visited owner gen (pc + 1) start pos list
+          else
+            false
+        | IEnd ->
+          if pos == ctx.slen then
+            addAllThread ctx visited owner gen (pc + 1) start pos list
+          else
+            false
+        | IWordBoundary want ->
+          if wordBoundaryAt ctx.s pos ctx.slen == want then
+            addAllThread ctx visited owner gen (pc + 1) start pos list
+          else
+            false
+        | IMatch ->
+          let _ = @mutableArray.push list (AllThread { pc = pc, start = start })
+          incLive ctx start
+          true
+        | _ ->
+          let _ = @mutableArray.push list (AllThread { pc = pc, start = start })
+          incLive ctx start
+          false
+
+fn setEnd : AllCtx -> Int -> Int -> Unit with { Mut }
+fn setEnd ctx start pos =
+  if start >= 0 && start < @mutableArray.len ctx.ends then
+    let _ = @mutableArray.setAt ctx.ends start pos
+    ()
+  else ()
+
+fn stepAllThreads : AllCtx -> MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int -> Int -> MutableArray AllThread -> Int -> Int -> MutableArray AllThread -> Int -> Unit with { Mut }
+fn stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist i cn nlist blocked =
+  if i < 0 || i >= cn || i >= @mutableArray.len clist then
+    ()
+  else
+    let th = @mutableArray.at clist i
+    let st = th.start
+    let pc = th.pc
+    let _ = decLive ctx st
+    if blocked >= 0 && st == blocked then
+      stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist blocked
+    else
+      let resetBlocked = if blocked >= 0 then -1 else blocked
+      if ctxDropped ctx st then
+        stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist resetBlocked
+      else if pc < 0 || pc >= @array.len ctx.insts then
+        stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist resetBlocked
+      else
+        match @array.at ctx.insts pc with
+          | IMatch ->
+            let _ = setEnd ctx st pos
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist st
+          | ILit b ->
+            let matchedNext =
+              if pos < slen && ch == b then
+                addAllThread ctx nextV nextO nextGen (pc + 1) st nextPos nlist
+              else false
+            let nextBlocked = if matchedNext then st else resetBlocked
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist nextBlocked
+          | ILitCi b ->
+            let matchedNext =
+              if pos < slen && toLowerAsciiByte ch == b then
+                addAllThread ctx nextV nextO nextGen (pc + 1) st nextPos nlist
+              else false
+            let nextBlocked = if matchedNext then st else resetBlocked
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist nextBlocked
+          | IAny ->
+            let matchedNext =
+              if pos < slen && ch != 10 then
+                addAllThread ctx nextV nextO nextGen (pc + 1) st nextPos nlist
+              else false
+            let nextBlocked = if matchedNext then st else resetBlocked
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist nextBlocked
+          | IClass neg rs ->
+            let matchedNext =
+              if pos < slen && classMatches neg rs ch then
+                addAllThread ctx nextV nextO nextGen (pc + 1) st nextPos nlist
+              else false
+            let nextBlocked = if matchedNext then st else resetBlocked
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist nextBlocked
+          | IClassCi neg rs ->
+            let matchedNext =
+              if pos < slen && classMatchesCi neg rs ch then
+                addAllThread ctx nextV nextO nextGen (pc + 1) st nextPos nlist
+              else false
+            let nextBlocked = if matchedNext then st else resetBlocked
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist nextBlocked
+          | _ ->
+            stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist (i + 1) cn nlist resetBlocked
+
+fn resetHead : AllCtx -> Unit with { Mut }
+fn resetHead ctx =
+  let _ = @ref.set ctx.state.headStart (-1)
+  let _ = @ref.set ctx.state.headEnd (-1)
+  ()
+
+fn drainLoop : AllCtx -> Int -> Unit with { Mut }
+fn drainLoop ctx limitPos =
+  let scanPos = @ref.get ctx.state.scanPos
+  let probe = @ref.get ctx.state.probe
+  if @ref.get ctx.state.excess >= 0 then
+    ()
+  else if probe > limitPos || probe > ctx.slen || probe < 0 then
+    ()
+  else if probe >= @mutableArray.len ctx.live || probe >= @mutableArray.len ctx.ends then
+    ()
+  else
+    let p = probe
+    let lv = @mutableArray.at ctx.live p
+    let e = @mutableArray.at ctx.ends p
+    if lv == 0 && e < 0 then
+      let _ = resetHead ctx
+      let _ = @ref.set ctx.state.probe (p + 1)
+      drainLoop ctx limitPos
+    else if lv == 0 then
+      let ms = p
+      let me = e
+      let prev = @ref.get ctx.state.prevEnd
+      if ms == me && me == prev then
+        if scanPos >= ctx.slen then
+          let _ = resetHead ctx
+          let _ = @ref.set ctx.state.probe (ctx.slen + 1)
+          ()
+        else
+          let nextScan = alignStart ctx.s (afterScalar ctx.s scanPos)
+          let _ = resetHead ctx
+          let _ = @ref.set ctx.state.scanPos nextScan
+          let _ = @ref.set ctx.state.probe nextScan
+          drainLoop ctx limitPos
+      else if ctx.limit >= 0 && @mutableArray.len ctx.out >= ctx.limit then
+        let _ = @ref.set ctx.state.excess ms
+        ()
+      else
+        let _ = @mutableArray.push ctx.out (ms, me)
+        let _ = @ref.set ctx.state.prevEnd me
+        let nextPos = alignStart ctx.s (if me > ms then me else afterScalar ctx.s me)
+        let _ = resetHead ctx
+        let _ = @ref.set ctx.state.scanPos nextPos
+        let _ = @ref.set ctx.state.probe nextPos
+        drainLoop ctx limitPos
+    else
+      if e >= 0 then
+        let _ = @ref.set ctx.state.headStart p
+        let _ = @ref.set ctx.state.headEnd e
+        ()
+      else
+        let _ = resetHead ctx
+        ()
+        ()
+
+fn runAllLoop : AllCtx -> MutableArray Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Int -> MutableArray AllThread -> MutableArray AllThread -> Int -> Unit with { Mut }
+fn runAllLoop ctx curV curO nextV nextO gen clist nlist pos =
+  if @ref.get ctx.state.excess >= 0 || pos > ctx.slen then
+    ()
+  else
+    let slen = ctx.slen
+    let (ch, nextPos) = if pos < slen then readScalar ctx.s pos else (-1, pos + 1)
+    let nextGen = gen + 1
+    let _ = @mutableArray.clear nlist
+    let _ = stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist (-1)
+    let preLimit = if pos <= 0 then -1 else pos - 1
+    let _ = drainLoop ctx preLimit
+    if @ref.get ctx.state.excess >= 0 then
+      ()
+    else (
+      let _ = @mutableArray.clear clist
+      let spawnStart = pos
+      let spawned =
+        if ctxDropped ctx spawnStart || spawnStart < @ref.get ctx.state.scanPos then
+          false
+        else
+          addAllThread ctx curV curO gen ctx.entryPc spawnStart spawnStart clist
+      let _ = spawned
+      let _ =
+        stepAllThreads ctx nextV nextO nextGen pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist (-1)
+      let _ = drainLoop ctx pos
+      if @ref.get ctx.state.excess >= 0 then
+        ()
+      else if pos < slen then
+        runAllLoop ctx nextV nextO curV curO nextGen nlist clist nextPos
+      else ()
+    )
+
+fn scanAllRanges : CompiledRegex -> String -> Int -> MatchRanges
+fn scanAllRanges c s limit =
+  @mut.withLocalMut (\() ->
+    let slen = @str.len s
+    let m = @array.len c.insts
+    let clist = @mutableArray.withCapacity m
+    let nlist = @mutableArray.withCapacity m
+    let visitedA = makeIntArray m 0
+    let ownerA = makeIntArray m (-1)
+    let visitedB = makeIntArray m 0
+    let ownerB = makeIntArray m (-1)
+    let ends = makeIntArray (slen + 1) (-1)
+    let live = makeIntArray (slen + 2) 0
+    let out = @mutableArray.new ()
+    let firstStart = alignStart s 0
+    let state = RangeState {
+      scanPos = @ref.new firstStart,
+      prevEnd = @ref.new (-1),
+      probe = @ref.new firstStart,
+      headStart = @ref.new (-1),
+      headEnd = @ref.new (-1),
+      excess = @ref.new (-1)
+    }
+    let ctx = AllCtx {
+      insts = c.insts,
+      entryPc = c.entryPc,
+      s = s,
+      slen = slen,
+      ends = ends,
+      live = live,
+      out = out,
+      state = state,
+      limit = limit
+    }
+    let _ = runAllLoop ctx visitedA ownerA visitedB ownerB 1 clist nlist 0
+    MatchRanges { ranges = @mutableArray.toArray out, excess = @ref.get state.excess })
+
+fn findFirstPikeMatch : Array Inst -> MutableArray Thread -> Int -> Int -> @option.Option (Array Int) with { Mut }
+fn findFirstPikeMatch insts clist i cn =
+  if i < 0 || i >= cn || i >= @mutableArray.len clist then
+    @option.None
+  else
+    let th = @mutableArray.at clist i
+    if th.pc < 0 || th.pc >= @array.len insts then
+      findFirstPikeMatch insts clist (i + 1) cn
+    else
+      match @array.at insts th.pc with
+        | IMatch -> @option.Some th.slots
+        | _ -> findFirstPikeMatch insts clist (i + 1) cn
+
+fn pikeFixedEndLoop : Array Inst -> String -> Int -> Int -> Int -> MutableArray Thread -> MutableArray Thread -> MutableArray Int -> Int -> @option.Option (Array Int) with { Mut }
+fn pikeFixedEndLoop insts s pos me slen clist nlist visited gen =
+  if pos >= me then
+    findFirstPikeMatch insts clist 0 (@mutableArray.len clist)
+  else
+    let (ch, nextPos) = readScalar s pos
+    if nextPos > me then
+      @option.None
+    else
+      let nextGen = gen + 1
+      let _ = @mutableArray.clear nlist
+      let _ =
+        stepPikeThreads insts s pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist visited nextGen
+      if @mutableArray.len nlist == 0 then
+        @option.None
+      else
+        pikeFixedEndLoop insts s nextPos me slen nlist clist visited nextGen
+
+fn capturesAtKnownEnd : CompiledRegex -> String -> Int -> Int -> @option.Option Captures
+fn capturesAtKnownEnd c s startPos endPos =
+  let slen = @str.len s
+  if startPos < 0 || endPos < startPos || endPos > slen then
+    @option.None
+  else
+    @mut.withLocalMut (\() ->
+      let m = @array.len c.insts
+      let numSlots = (c.numGroups + 1) * 2
+      let clist = @mutableArray.withCapacity m
+      let nlist = @mutableArray.withCapacity m
+      let visited = makeIntArray m 0
+      let _ = addPikeThread c.insts s c.entryPc (emptySlots numSlots) startPos slen clist visited 1
+      match pikeFixedEndLoop c.insts s startPos endPos slen clist nlist visited 1 with
+        | @option.Some slots -> @option.Some (buildCaptures s c.numGroups slots)
+        | @option.None -> @option.None)
+
+fn extractCapturesLoop : CompiledRegex -> String -> Array (Int, Int) -> Int -> Int -> MutableArray Captures -> Unit with { Mut }
+fn extractCapturesLoop c s ranges i n out =
+  if i < 0 || i >= n || i >= @array.len ranges then
+    ()
+  else
+    let (ms, me) = @array.at ranges i
+    let _ =
+      match capturesAtKnownEnd c s ms me with
+        | @option.Some cap -> @mutableArray.push out cap
+        | @option.None -> ()
+    extractCapturesLoop c s ranges (i + 1) n out
 
 pub fn capturesAll : Regex -> String -> Array Captures
 pub fn capturesAll re s =
   match re with
     | Regex c ->
+      let scanned = scanAllRanges c s (-1)
       @mut.withLocalMut (\() ->
-        let out = @mutableArray.new ()
-        let _ = capturesAllLoop c s 0 (@str.len s) (-1) out (-1)
+        let out = @mutableArray.withCapacity (@array.len scanned.ranges)
+        let _ = extractCapturesLoop c s scanned.ranges 0 (@array.len scanned.ranges) out
         @mutableArray.toArray out)
+
+fn buildMatchLoop : String -> Array (Int, Int) -> Int -> Int -> MutableArray Match -> Unit with { Mut }
+fn buildMatchLoop s ranges i n out =
+  if i < 0 || i >= n || i >= @array.len ranges then
+    ()
+  else
+    let (ms, me) = @array.at ranges i
+    let m = Match { start = ms, end = me, text = @str.sliceClamped s ms me }
+    let _ = @mutableArray.push out m
+    buildMatchLoop s ranges (i + 1) n out
 
 pub fn findAll : Regex -> String -> Array Match
 pub fn findAll re s =
-  let caps = capturesAll re s
-  let n = @array.len caps
-  @mut.withLocalMut (\() ->
-    let out = @mutableArray.withCapacity n
-    let _ = extractFullMatches caps 0 n out
-    @mutableArray.toArray out)
-
-fn extractFullMatches : Array Captures -> Int -> Int -> MutableArray Match -> Unit with { Mut }
-fn extractFullMatches caps i n out =
-  if i < 0 || i >= n || i >= @array.len caps then
-    ()
-  else
-    let _ = @mutableArray.push out (@array.at caps i).full
-    extractFullMatches caps (i + 1) n out
+  match re with
+    | Regex c ->
+      let scanned = scanAllRanges c s (-1)
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity (@array.len scanned.ranges)
+        let _ = buildMatchLoop s scanned.ranges 0 (@array.len scanned.ranges) out
+        @mutableArray.toArray out)
 
 -- ---- Replace & Split ----
 
@@ -1331,32 +1792,57 @@ fn finishOutput : String -> Int -> MutableBuffer -> Int -> @option.Option RegexE
 fn finishOutput s cursor buf limit =
   if appendSpan s cursor (@str.len s) buf limit then @option.None else outputError buf
 
-fn replaceLoop : Regex -> String -> String -> Bool -> Int -> Int -> Int -> Int -> MutableBuffer -> @option.Option RegexError with { Mut }
-fn replaceLoop re s repl all pos cursor limit remaining buf =
-  match capturesFromPos re s pos with
-    | @option.None -> finishOutput s cursor buf limit
+fn replaceFirstLoop : Regex -> String -> String -> Int -> MutableBuffer -> @option.Option RegexError with { Mut }
+fn replaceFirstLoop re s repl limit buf =
+  match capturesFromPos re s 0 with
+    | @option.None -> finishOutput s 0 buf limit
     | @option.Some cap ->
       let start = cap.full.start
       let end = cap.full.end
-      if start == end && pos > 0 && end == cursor then
-        replaceLoop re s repl all (afterScalar s end) cursor limit remaining buf
-      else if remaining == 0 then
-        @option.Some (streamError start "stream match limit exceeded")
-      else if not (appendSpan s cursor start buf limit) then outputError buf
+      if not (appendSpan s 0 start buf limit) then outputError buf
       else if not (expandTemplateLoop repl 0 cap buf limit) then outputError buf
-      else if all then
-        let next = if end > start then end else afterScalar s end
-        let left = if remaining < 0 then remaining else remaining - 1
-        replaceLoop re s repl all next end limit left buf
       else finishOutput s end buf limit
+
+fn replaceRangesLoop : CompiledRegex -> String -> String -> Array (Int, Int) -> Int -> Int -> Int -> Int -> Int -> MutableBuffer -> @option.Option RegexError with { Mut }
+fn replaceRangesLoop c s repl ranges i n cursor limit excess buf =
+  if i < 0 || i >= n || i >= @array.len ranges then
+    if excess >= 0 then
+      @option.Some (streamError excess "stream match limit exceeded")
+    else
+      finishOutput s cursor buf limit
+  else
+    let (ms, me) = @array.at ranges i
+    if not (appendSpan s cursor ms buf limit) then outputError buf
+    else
+      match capturesAtKnownEnd c s ms me with
+        | @option.None -> outputError buf
+        | @option.Some cap ->
+          if not (expandTemplateLoop repl 0 cap buf limit) then outputError buf
+          else replaceRangesLoop c s repl ranges (i + 1) n me limit excess buf
+
+fn replaceAllChecked : Regex -> String -> String -> Int -> Int -> @result.Result String RegexError
+fn replaceAllChecked re s repl limit remaining =
+  match re with
+    | Regex c ->
+      let scanLimit = if remaining < 0 then -1 else remaining
+      let scanned = scanAllRanges c s scanLimit
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let n = @array.len scanned.ranges
+        match replaceRangesLoop c s repl scanned.ranges 0 n 0 limit scanned.excess buf with
+          | @option.None -> @result.Ok (@mutableBuffer.toString buf)
+          | @option.Some err -> @result.Err err)
 
 fn replaceChecked : Regex -> String -> String -> Bool -> Int -> Int -> @result.Result String RegexError
 fn replaceChecked re s repl all limit remaining =
-  @mut.withLocalMut (\() ->
-    let buf = @mutableBuffer.new ()
-    match replaceLoop re s repl all 0 0 limit remaining buf with
-      | @option.None -> @result.Ok (@mutableBuffer.toString buf)
-      | @option.Some err -> @result.Err err)
+  if all then
+    replaceAllChecked re s repl limit remaining
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      match replaceFirstLoop re s repl limit buf with
+        | @option.None -> @result.Ok (@mutableBuffer.toString buf)
+        | @option.Some err -> @result.Err err)
 
 fn nonnegative : Int -> Int
 fn nonnegative n = if n < 0 then 0 else n
@@ -1373,32 +1859,38 @@ pub fn replace : Regex -> String -> String -> String
 pub fn replace re s repl =
   @mut.withLocalMut (\() ->
     let buf = @mutableBuffer.new ()
-    let _ = replaceLoop re s repl false 0 0 (-1) (-1) buf
+    let _ = replaceFirstLoop re s repl (-1) buf
     @mutableBuffer.toString buf)
 
 pub fn replaceAll : Regex -> String -> String -> String
 pub fn replaceAll re s repl =
-  @mut.withLocalMut (\() ->
-    let buf = @mutableBuffer.new ()
-    let _ = replaceLoop re s repl true 0 0 (-1) (-1) buf
-    @mutableBuffer.toString buf)
+  match re with
+    | Regex c ->
+      let scanned = scanAllRanges c s (-1)
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.new ()
+        let n = @array.len scanned.ranges
+        let _ = replaceRangesLoop c s repl scanned.ranges 0 n 0 (-1) (-1) buf
+        @mutableBuffer.toString buf)
 
-fn splitLoop : String -> Array Match -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
-fn splitLoop s ms i n cursor out =
-  if i < 0 || i >= n || i >= @array.len ms then
+fn splitRangesLoop : String -> Array (Int, Int) -> Int -> Int -> Int -> MutableArray String -> Unit with { Mut }
+fn splitRangesLoop s ranges i n cursor out =
+  if i < 0 || i >= n || i >= @array.len ranges then
     @mutableArray.push out (@str.sliceClamped s cursor (@str.len s))
   else
-    let m = @array.at ms i
-    let _ = @mutableArray.push out (@str.sliceClamped s cursor m.start)
-    splitLoop s ms (i + 1) n m.end out
+    let (ms, me) = @array.at ranges i
+    let _ = @mutableArray.push out (@str.sliceClamped s cursor ms)
+    splitRangesLoop s ranges (i + 1) n me out
 
 pub fn split : Regex -> String -> Array String
 pub fn split re s =
-  let ms = findAll re s
-  @mut.withLocalMut (\() ->
-    let out = @mutableArray.new ()
-    let _ = splitLoop s ms 0 (@array.len ms) 0 out
-    @mutableArray.toArray out)
+  match re with
+    | Regex c ->
+      let scanned = scanAllRanges c s (-1)
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.new ()
+        let _ = splitRangesLoop s scanned.ranges 0 (@array.len scanned.ranges) 0 out
+        @mutableArray.toArray out)
 
 -- ---- @stream.Stream Pipe Adapters ----
 
@@ -1453,11 +1945,14 @@ fn recordCaptures : Regex -> String -> StreamLimits -> @result.Result (Array Cap
 fn recordCaptures re line limits =
   match re with
     | Regex c ->
-      @mut.withLocalMut (\() ->
-        let out = @mutableArray.new ()
-        let excess = capturesAllLoop c line 0 (@str.len line) (-1) out (nonnegative limits.maxMatches)
-        if excess >= 0 then @result.Err (streamError excess "stream match limit exceeded")
-        else @result.Ok (@mutableArray.toArray out))
+      let scanned = scanAllRanges c line (nonnegative limits.maxMatches)
+      if scanned.excess >= 0 then
+        @result.Err (streamError scanned.excess "stream match limit exceeded")
+      else
+        @mut.withLocalMut (\() ->
+          let out = @mutableArray.withCapacity (@array.len scanned.ranges)
+          let _ = extractCapturesLoop c line scanned.ranges 0 (@array.len scanned.ranges) out
+          @result.Ok (@mutableArray.toArray out))
 
 pub fn streamCapturesWithLimits : Regex -> StreamLimits -> @stream.Stream String e r -> @stream.Stream Captures (StreamError e) r
 pub fn streamCapturesWithLimits re limits source =
