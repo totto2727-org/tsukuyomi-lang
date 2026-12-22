@@ -775,6 +775,7 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.glob("std/resilience/std_resilience.fsl", "Formal FSL 5 Resilience permit conservation spec"),
         impl.glob("std/sql/std_sql_tx.fsl", "Formal FSL 5 SQL nested SAVEPOINT atomicity spec"),
         impl.glob("std/stream/std_stream_backpressure.fsl", "Formal FSL 5 Stream backpressure spec"),
+        impl.glob("std/ui_web/boot.mjs", "Browser entry point for UI island hydration"),
         impl.glob("std/ui/std_ui_markdown.fsl", "Formal FSL 5 @ui Markdown URL sanitization and HTML escaping spec"),
         impl.glob("std/ui/std_ui_signal_scope.fsl", "Formal FSL 5 UI Signal Scope spec"),
     ]
