@@ -1,0 +1,36 @@
+# HTML documents
+
+Use `document` to describe a page and `renderDocument` to serialize it into one output buffer. The same API works inside an HTTP handler and inside a static exporter. The caller supplies the body and same-origin asset URLs.
+
+```tky
+fn guidePage : @ui.TemplatePlan -> String
+fn guidePage plan =
+  let head = @array.fromList [
+    @ui_web.DocumentCsp (@ui_web.documentCsp true),
+    @ui_web.DocumentDescription "Getting started",
+    @ui_web.DocumentPreload @ui_web.PreloadFont "/assets/guide.woff2",
+    @ui_web.DocumentStylesheet "/assets/guide.css",
+    @ui_web.DocumentScript @ui_web.ScriptModule "/islands/boot.mjs"
+  ]
+  @ui_web.renderDocument (@ui_web.document "en" "Guide" "/theme.js" "/theme.css" head (@ui_web.TemplateBody plan))
+```
+
+The serializer escapes attributes and metadata, emits policies before resources, and loads the theme script synchronously before CSS. Use `TemplateBody` with external styles, `StyledTemplateBody` when inline styles are permitted, or `NodeBody` for a UI node. Reserve `TrustedBody` and `TrustedHtml` for HTML that the caller has already escaped.
+
+## Theme and delivery
+
+Serve `documentThemeScript ()` and `documentThemeCssFor lightTokens darkTokens` at the two theme URLs. The convenience function `documentThemeCss ()` uses the default UI token sets. The script reads `tky-theme` before the body is parsed. A saved light or dark preference wins over the system setting. Missing, invalid or inaccessible storage leaves the choice to the system. The token stylesheet supplies the background and opts into same-origin view transitions.
+
+Use `documentCsp true` for Wasm clients and `documentCsp false` for script-only clients. Pass `true` to `documentCacheControl` only for fingerprinted assets. To opt into prerendering, serve `documentPrerenderRules ()` as `application/speculationrules+json` and reference its URL from the `Speculation-Rules` response header.
+
+## Page addresses
+
+Pass one `UrlFormat` to the link generator and the writer. For a logical slug such as `guide/install`, `pageUrl` returns a site-relative link, `pagePath` returns the output file, and `pagePrefix` returns the relative path back to the site root. Logical slugs omit the extension, query and fragment. Append fragments after generating the URL.
+
+| Format | Link | Output file | Prefix |
+| --- | --- | --- | --- |
+| `CleanUrl` | `guide/install` | `guide/install.html` | `../` |
+| `HtmlUrl` | `guide/install.html` | `guide/install.html` | `../` |
+| `SlashUrl` | `guide/install/` | `guide/install/index.html` | `../../` |
+
+The slug `index` always maps to `index.html`. A host can enumerate routes and use these functions without a filesystem dependency. See the [docgen route group](../../compiler/docgen/routes.md) for a mounted reference and [Web islands](islands.md) for client activation.

@@ -305,8 +305,47 @@ assert.ok(!minMjsText.includes('ERROR_META'), 'minimal pure wrapper must omit ER
 assert.ok(!minMjsText.includes('CAP_META'), 'minimal pure wrapper must omit CAP_META')
 assert.ok(!minMjsText.includes('spawnSync'), 'minimal pure wrapper must omit spawnSync')
 
+assert.doesNotMatch(minMjsText, /from ["']node:/)
+assert.doesNotMatch(minMjsText, /from ["']effect["']/)
 const minModNs = await import(pathToFileURL(minMjsPath).href)
+const minWasmPath = path.join(buildDir, 'wasm/minimal_pure_app.wasm')
+const minBytes = fs.readFileSync(minWasmPath)
+const minBase64 = minBytes.toString('base64')
+for (const source of [
+  minBytes,
+  minWasmPath,
+  pathToFileURL(minWasmPath),
+  pathToFileURL(minWasmPath).href,
+  new URL('data:application/wasm;base64,' + minBase64),
+  'data:application/octet-stream;base64,' + minBase64,
+]) {
+  const loaded = await minModNs.loadModule(source)
+  assert.equal(loaded.fn.doubleVal(21n), 42n)
+  assert.equal(loaded.liveAllocations(), 0n)
+}
+assert.equal(minModNs.loadModuleSync(minBytes).fn.doubleVal(21n), 42n)
+// Exercise a host without Node globals or a package resolver. The docs-site
+// browser test covers the same path against a real HTTP application/wasm response.
+runCmd(process.execPath, ['--input-type=module', '--eval', `
+  import assert from 'node:assert/strict'
+  import { readFileSync } from 'node:fs'
+  const source = readFileSync(process.argv[1], 'base64')
+  const bytes = readFileSync(process.argv[2])
+  globalThis.process = undefined
+  const api = await import('data:text/javascript;base64,' + source)
+  const mod = await api.loadModule('data:application/wasm;base64,' + bytes.toString('base64'))
+  assert.equal(mod.fn.doubleVal(18n), 36n)
+  assert.equal(mod.runMainSync(), 42n)
+  assert.equal(await mod.runMain(), 42n)
+  assert.throws(() => api.loadModuleSync(), /Pass Wasm bytes/)
+  assert.throws(() => mod.effects.doubleVal(3n), /loadEffects/)
+  assert.equal(api.loadModuleSync(bytes).fn.doubleVal(21n), 42n)
+  assert.equal(mod.liveAllocations(), 0n)
+`, minMjsPath, minWasmPath], 'standalone wasm-core ESM')
 const minMod = minModNs.loadModuleSync()
+assert.equal(minMod.runMainSync(), 42n)
+assert.equal(await minMod.runMain(), 42n)
+assert.equal(minMod.fn.main(), 42n)
 assert.equal(Effect.runSync(minMod.effects.doubleVal(21n)), 42n)
 assert.equal(await Effect.runPromise(minMod.effects.doubleVal(15n)), 30n)
 assert.equal(minMod.liveAllocations(), 0n)

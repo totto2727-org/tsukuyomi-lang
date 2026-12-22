@@ -1,81 +1,6 @@
 (function () {
   "use strict";
 
-  var THEME_KEY = "tky-theme";
-  var colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
-  var colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
-  var themeToggleBtn = document.getElementById("theme-toggle");
-
-  function getStoredTheme() {
-    try {
-      var val = localStorage.getItem(THEME_KEY);
-      return val === "dark" || val === "light" ? val : null;
-    } catch (_err) {
-      return null;
-    }
-  }
-
-  function setStoredTheme(value) {
-    try {
-      if (value === null) {
-        localStorage.removeItem(THEME_KEY);
-      } else {
-        localStorage.setItem(THEME_KEY, value);
-      }
-    } catch (_err) {
-      // Storage may be blocked; apply theme to the live DOM regardless.
-    }
-  }
-
-  function systemScheme() {
-    return colorSchemeQuery.matches ? "dark" : "light";
-  }
-
-  function applyTheme(stored) {
-    var root = document.documentElement;
-    if (stored === "dark" || stored === "light") {
-      root.setAttribute("data-theme", stored);
-      if (colorSchemeMeta) {
-        colorSchemeMeta.content = stored;
-      }
-    } else {
-      root.removeAttribute("data-theme");
-      if (colorSchemeMeta) {
-        colorSchemeMeta.content = "light dark";
-      }
-    }
-    var effective = stored || systemScheme();
-    if (themeToggleBtn) {
-      var label = effective === "dark" ? "ライトテーマに切り替え" : "ダークテーマに切り替え";
-      themeToggleBtn.setAttribute("aria-label", label);
-      themeToggleBtn.setAttribute("aria-pressed", effective === "dark" ? "true" : "false");
-    }
-  }
-
-  applyTheme(getStoredTheme());
-
-  if (themeToggleBtn) {
-    themeToggleBtn.addEventListener("click", function () {
-      var current = getStoredTheme() || systemScheme();
-      var target = current === "dark" ? "light" : "dark";
-      var nextStored = target === systemScheme() ? null : target;
-      setStoredTheme(nextStored);
-      applyTheme(nextStored);
-    });
-  }
-
-  if (typeof colorSchemeQuery.addEventListener === "function") {
-    colorSchemeQuery.addEventListener("change", function () {
-      applyTheme(getStoredTheme());
-    });
-  }
-
-  window.addEventListener("storage", function (ev) {
-    if (ev.key === THEME_KEY || ev.key === null) {
-      applyTheme(getStoredTheme());
-    }
-  });
-
   // ---- Mobile navigation drawer (<dialog> + scroll-snap) ----
   var drawer = document.getElementById("mobile-drawer");
   var drawerOpenBtn = document.getElementById("drawer-open");
@@ -167,6 +92,7 @@
   var searchCloseBtn = document.getElementById("search-close");
   var searchInput = document.getElementById("search-input");
   var searchResults = document.getElementById("search-results");
+  var siteRoot = searchDialog ? searchDialog.dataset.siteRoot || "" : "";
   var searchData = null;
   var searchLoading = null;
 
@@ -177,7 +103,7 @@
     if (searchLoading !== null) {
       return searchLoading;
     }
-    searchLoading = fetch("search-index.json")
+    searchLoading = fetch(siteRoot + "search-index.json")
       .then(function (res) {
         if (!res.ok) {
           throw new Error("search index load failed");
@@ -202,6 +128,14 @@
     container.replaceChildren(msg);
   }
 
+  var wasmScore = null;
+  if (searchDialog) {
+    searchDialog.addEventListener("tky:ready", function (event) {
+      wasmScore = event.detail.module.fn.searchScore;
+      if (searchData && searchInput) renderSearchMatches(searchInput.value);
+    });
+  }
+
   function renderSearchMatches(query) {
     if (!searchResults) return;
     var trimmed = query.trim().toLowerCase();
@@ -217,7 +151,7 @@
       var haystack = [item.title, item.section, item.description, headings, item.body]
         .join(" ")
         .toLowerCase();
-      if (haystack.indexOf(trimmed) !== -1) {
+      if (wasmScore ? wasmScore(trimmed, haystack, "", "", "") > 0n : haystack.indexOf(trimmed) !== -1) {
         matches.push(item);
       }
     }
@@ -230,7 +164,7 @@
       var entry = matches[j];
       var link = document.createElement("a");
       link.className = "search-result-item";
-      link.setAttribute("href", String(entry.url || ""));
+      link.setAttribute("href", siteRoot + String(entry.url || ""));
 
       var meta = document.createElement("div");
       meta.className = "search-result-meta";

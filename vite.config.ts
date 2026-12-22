@@ -84,16 +84,19 @@ const tkyTests = [
   `if [ -n "$TKY_GO_BIN" ]; then export TKY_GO_BIN; ${ensureTkyx}; ./_build/bin/tkyx examples/foreign_go_demo/verify_foreign_go.tkyx; else echo "Skipping Go demo (requires Go)"; fi`,
 ].join('; ')
 
-const docsApiScript = [
-  ...tkyEnvPrefix,
-  'TKY_STD_DIR=std exec ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
-].join(' && ')
+const docsApiCommand = (integrated: boolean): string =>
+  `TKY_STD_DIR=std ${integrated ? '' : 'exec '}./_build/bin/tky doc --html ${integrated ? '--search-island ' : ''}--url-format "\${TKY_DOC_URL_FORMAT:-clean}" --include-std --package std/ --mount-prefix "\${TKY_DOC_PREFIX:-/api}" --out "docs-site/_site\${TKY_DOC_PREFIX:-/api}" .`
+
+const docsApiScript = [...tkyEnvPrefix, docsApiCommand(false)].join(' && ')
 
 const docsBuildScript = [
   ...tkyEnvPrefix,
   'rm -rf docs-site/_site',
   './_build/bin/tky run --backend cranelift docs-site',
-  'TKY_STD_DIR=std ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
+  docsApiCommand(true),
+  './_build/bin/tky build --target wasm-core --emit-js docs-site/search',
+  'node docs-site/build_islands.mjs',
+  'node docs-site/search/verify.mjs',
   'exec node docs-site/verify_docs_site.mjs',
 ].join(' && ')
 
