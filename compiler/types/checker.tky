@@ -127,7 +127,10 @@ pub(all) record FnInfo {
   reqExprs : List @syn.Expr,
   ensExprs : List @syn.Expr,
   body : @syn.Expr,
-  span : @syn.Span
+  span : @syn.Span,
+  traitBounds : List @syn.TraitBound,
+  polyLitObls : List PolyLitObl,
+  isMonoTemplate : Bool
 }
 
 pub(all) record CheckedTest {
@@ -166,7 +169,14 @@ pub(all) record CheckedPkg {
   uiViews : MutableMap String UiViewInfo,
   uiViewNames : List String,
   uiPlans : List @ui_plan.TemplatePlan,
-  fiberSpawnParams : MutableMap String (List Int)
+  fiberSpawnParams : MutableMap String (List Int),
+  traits : MutableMap String TraitInfo,
+  impls : MutableMap String ImplInfo,
+  traitNames : List String,
+  implNames : List String,
+  exprTys : MutableMap String Ty,
+  callInsts : MutableMap String CallInstInfo,
+  opImpls : MutableMap String String
 }
 
 pub(all) record CheckedWorkspace {
@@ -187,7 +197,11 @@ record CheckerCtx {
   localCaptures : MutableMap String (List LocalCaptureEntry),
   diags : MutableArray @diag.Diagnostic,
   sources : MutableMap String String,
-  hasSynErrFile : MutableMap String Bool
+  hasSynErrFile : MutableMap String Bool,
+  litObls : MutableArray LitObligation,
+  traitObls : MutableArray TraitObligation,
+  traitBoundsStack : MutableArray (List @syn.TraitBound),
+  curTraitBoundsIdx : Ref
 }
 
 fn spanToDiagSpan : @syn.Span -> @diag.DiagSpan
@@ -235,7 +249,8 @@ fn unifyAt ctx u expected found sp =
     | UnifyOk -> ()
     | UnifyFail e ->
       let lbl = @diag.primaryLabel (spanToDiagSpan sp) ("expected `" ++ tyToStr e.expected ++ "`, found `" ++ tyToStr e.found ++ "`")
-      recordTypeErrFull ctx "TKY-TYPE-001" sp e.message [lbl] [] []
+      let numHelps = numericMismatchHelps e.expected e.found
+      recordTypeErrFull ctx "TKY-TYPE-001" sp e.message [lbl] [] numHelps
 
 fn unifyAtWithOrigin : CheckerCtx -> Unifier -> Ty -> Ty -> @syn.Span -> @syn.Span -> String -> String -> List String -> Unit
 fn unifyAtWithOrigin ctx u expected found sp originSp primaryMsg originMsg helps =
@@ -249,7 +264,8 @@ fn unifyAtWithOrigin ctx u expected found sp originSp primaryMsg originMsg helps
           [@diag.secondaryLabel (spanToDiagSpan originSp) originMsg, pLbl]
         else
           [pLbl]
-      recordTypeErrFull ctx "TKY-TYPE-001" sp e.message lbls [] helps
+      let allHelps = mergeHelps helps (numericMismatchHelps e.expected e.found)
+      recordTypeErrFull ctx "TKY-TYPE-001" sp e.message lbls [] allHelps
 
 fn pushStrsFromList : List String -> Int -> Int -> MutableArray String -> Unit
 fn pushStrsFromList xs i n out =
@@ -535,7 +551,7 @@ fn dummyUiView () =
   }
 
 fn dummyFn : Unit -> FnInfo
-fn dummyFn () = FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = TUnit, effects = pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan () }
+fn dummyFn () = FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = TUnit, effects = pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan (), traitBounds = [], polyLitObls = [], isMonoTemplate = false }
 
 fn makeBuiltinErrorInfo : String -> ErrorInfo
 fn makeBuiltinErrorInfo name =
@@ -889,7 +905,19 @@ fn resolveTypeExpr ctx curPkg imports te =
     | @syn.TyVar name _ -> TParam name
     | @syn.TyNamed q ->
       if @str.len q.alias == 0 then
-        if q.name == "Int" then TInt
+        let (isNum, numTy) = resolveBuiltinNumScalar q.name
+        if isNum && q.name != "BigInt" && q.name != "BigDecimal" then
+          if curPkg >= 0 && curPkg < @mutableArray.len ctx.pkgs && (@mutableMap.has (@mutableArray.get ctx.pkgs curPkg).records q.name || @mutableMap.has (@mutableArray.get ctx.pkgs curPkg).adts q.name) then
+            resolveNamedType ctx curPkg imports q
+          else numTy
+        else if q.name == "BigInt" then
+          let p = if curPkg >= 0 && curPkg < @mutableArray.len ctx.pkgs then @mutableArray.get ctx.pkgs curPkg else @mutableArray.get ctx.pkgs 0
+          if @mutableMap.has p.records "BigInt" && not (isStdNumPkgPath p.path) then resolveNamedType ctx curPkg imports q
+          else TBigInt
+        else if q.name == "BigDecimal" then
+          let p = if curPkg >= 0 && curPkg < @mutableArray.len ctx.pkgs then @mutableArray.get ctx.pkgs curPkg else @mutableArray.get ctx.pkgs 0
+          if @mutableMap.has p.records "BigDecimal" && not (isStdNumPkgPath p.path) then resolveNamedType ctx curPkg imports q
+          else TBigDecimal
         else if q.name == "Bool" then TBool
         else if q.name == "String" then TString
         else if q.name == "Unit" then TUnit
@@ -900,13 +928,35 @@ fn resolveTypeExpr ctx curPkg imports te =
         else if q.name == "Semaphore" then TSemaphore
         else resolveNamedType ctx curPkg imports q
       else
-        resolveNamedType ctx curPkg imports q
+        let rpid = resolvePkgIdOpt curPkg imports q.alias
+        if rpid >= 0 && rpid < @mutableArray.len ctx.pkgs && isStdNumPkgPath (@mutableArray.get ctx.pkgs rpid).path then
+          if q.name == "BigInt" then TBigInt
+          else if q.name == "BigDecimal" then TBigDecimal
+          else resolveNamedType ctx curPkg imports q
+        else
+          resolveNamedType ctx curPkg imports q
     | @syn.TyApp q args ->
       let resolvedArgs = resolveTypeExprList ctx curPkg imports args 0 (@list.len args) (@mutableArray.new ())
       let nargs = @list.len resolvedArgs
       if @str.len q.alias == 0 && nargs == 1 then
         let inner = @list.get resolvedArgs 0
-        if q.name == "List" then TList inner
+        if q.name == "Int" then
+          match inner with
+            | TParam _ -> TIntPoly inner
+            | _ ->
+              if isIntConcreteTy inner then inner
+              else
+                let _ = recordTypeErrHelps ctx "TKY-TYPE-001" q.span ("numeric family mismatch: `Int " ++ tyToStr inner ++ "` is invalid; `" ++ tyToStr inner ++ "` is not in the integer family") ["`Int a` accepts `{I8, I16, I32, I64, U8, U16, U32, U64, BigInt}`; use `Frac a` for `{F32, F64, BigDecimal}`"]
+                TPoison
+        else if q.name == "Frac" || q.name == "Float" then
+          match inner with
+            | TParam _ -> TFracPoly inner
+            | _ ->
+              if isFracConcreteTy inner then inner
+              else
+                let _ = recordTypeErrHelps ctx "TKY-TYPE-001" q.span ("numeric family mismatch: `" ++ q.name ++ " " ++ tyToStr inner ++ "` is invalid; `" ++ tyToStr inner ++ "` is not in the fractional/decimal family") ["`Frac a` accepts `{F32, F64, BigDecimal}`; use `Int a` for integer types"]
+                TPoison
+        else if q.name == "List" then TList inner
         else if q.name == "Array" then TArray inner
         else if q.name == "Set" then TSet inner
         else if q.name == "MutableArray" then TMutableArray inner
@@ -1260,7 +1310,10 @@ fn bindPattern ctx u curPkg imports pat expectedTy locals =
     | @syn.PatWild _ -> ()
     | @syn.PatVar name _ ->
       if name != "_" then @mutableMap.set locals name expectedTy else ()
-    | @syn.PatInt _ sp -> unifyAt ctx u expectedTy TInt sp
+    | @syn.PatInt _ sp ->
+      let fv = freshFamVar u FamilyInt
+      let _ = unifyAt ctx u expectedTy fv sp
+      ()
     | @syn.PatBool _ sp -> unifyAt ctx u expectedTy TBool sp
     | @syn.PatStr _ sp -> unifyAt ctx u expectedTy TString sp
     | @syn.PatUnit sp -> unifyAt ctx u expectedTy TUnit sp
@@ -1375,8 +1428,9 @@ fn bindRecordFieldPats ctx u curPkg imports fps i n fieldIndex fieldTys fieldNam
 
 -- ---- Expression Type Checking ----
 
-fn checkBinIntOp : CheckerCtx -> Unifier -> @syn.BinOp -> Ty -> @syn.Span -> Ty -> @syn.Span -> @syn.Span -> EffectRow -> (Ty, EffectRow)
-fn checkBinIntOp ctx u op lt lsp rt rsp opSp eff =
+fn checkBinIntOp : CheckerCtx -> Unifier -> Int -> @syn.BinOp -> Ty -> @syn.Span -> Ty -> @syn.Span -> @syn.Span -> EffectRow -> (Ty, EffectRow)
+fn checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff =
+  let (hasTr, traitName, opName, isArithDef) = opToTraitName op
   if isPoisonTy u lt || isPoisonTy u rt then
     let res =
       match op with
@@ -1401,24 +1455,68 @@ fn checkBinIntOp ctx u op lt lsp rt rsp opSp eff =
       match rrt with
         | TString -> true
         | _ -> false
-    let lHelps = if isAdd && lIsStr then ["'+' is integer/float addition; use '++' for String concatenation"] else []
-    let rHelps = if isAdd && rIsStr then ["'+' is integer/float addition; use '++' for String concatenation"] else []
-    let opLblMsg = if isAdd then "operator '+' expects Int operands" else "arithmetic operator expects Int operands"
-    let _ = unifyAtWithOrigin ctx u TInt lt lsp opSp "" opLblMsg lHelps
-    let _ = unifyAtWithOrigin ctx u TInt rt rsp opSp "" opLblMsg rHelps
+    let lHelps = if isAdd && lIsStr then ["'+' is numeric addition; use '++' for String concatenation"] else []
+    let rHelps = if isAdd && rIsStr then ["'+' is numeric addition; use '++' for String concatenation"] else []
+    let _ =
+      if isAdd && lIsStr then
+        unifyAtWithOrigin ctx u lt rt rsp lsp "" "left operand has String type" lHelps
+      else if isAdd && rIsStr then
+        unifyAtWithOrigin ctx u lt rt rsp lsp "" "right operand has String type" rHelps
+      else
+        unifyAtWithOrigin ctx u lt rt rsp lsp "" "left operand has this type" []
+    let opTy = resolveTy u lt
+    let _ = if hasTr then pushTraitObl ctx opTy traitName opName isArithDef opSp else ()
+    let _ =
+      let (hasImpl, sym) = findImplMethodSym ctx traitName opTy opName
+      if hasImpl then recordPkgOpImpl ctx curPkg opSp sym else ()
     let res =
       match op with
         | @syn.OpLt -> TBool
         | @syn.OpLe -> TBool
         | @syn.OpGt -> TBool
         | @syn.OpGe -> TBool
-        | _ -> TInt
+        | _ -> opTy
     (res, eff)
 
 fn checkExpr : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> (Ty, EffectRow)
 fn checkExpr ctx u curPkg imports locals expr =
+  let (t, eff) = checkExprInner ctx u curPkg imports locals expr
+  let _ = recordPkgExprTy ctx u curPkg (exprSpanOf expr) t
+  (t, eff)
+
+fn checkExprInner : CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty -> @syn.Expr -> (Ty, EffectRow)
+fn checkExprInner ctx u curPkg imports locals expr =
   match expr with
-    | @syn.EInt _ _ -> (TInt, pureRow ())
+    | @syn.EInt n sp ->
+      let fv = freshFamVar u FamilyInt
+      let vid = (
+        match fv with
+          | TVarFam id _ -> id
+          | _ -> -1
+      )
+      let _ = pushLitObl ctx vid false false (@int.toString n) (@int.toString n) sp
+      let _ = recordPkgExprTy ctx u curPkg sp fv
+      (fv, pureRow ())
+    | @syn.EIntBig dec sp ->
+      let fv = freshFamVar u FamilyInt
+      let vid = (
+        match fv with
+          | TVarFam id _ -> id
+          | _ -> -1
+      )
+      let _ = pushLitObl ctx vid false false dec dec sp
+      let _ = recordPkgExprTy ctx u curPkg sp fv
+      (fv, pureRow ())
+    | @syn.EFloat raw sp ->
+      let fv = freshFamVar u FamilyFrac
+      let vid = (
+        match fv with
+          | TVarFam id _ -> id
+          | _ -> -1
+      )
+      let _ = pushLitObl ctx vid true false raw raw sp
+      let _ = recordPkgExprTy ctx u curPkg sp fv
+      (fv, pureRow ())
     | @syn.EBool _ _ -> (TBool, pureRow ())
     | @syn.EStr _ _ -> (TString, pureRow ())
     | @syn.EUnit _ -> (TUnit, pureRow ())
@@ -1441,6 +1539,7 @@ fn checkExpr ctx u curPkg imports locals expr =
       (TAnonRecord (sortAnonTyFields pairs), eff)
     | @syn.EAnn inner te sp ->
       let expectedTy = resolveTypeExpr ctx curPkg imports te
+      let _ = checkTypeKeyTraitsInTy ctx u expectedTy sp
       let (isQ, innerQ) = unwrapQuoteExprTy ctx u expectedTy
       if isQ then
         let (qt, qeff) = checkPureAutoQuoteExpr ctx u curPkg imports locals inner innerQ sp
@@ -1448,18 +1547,41 @@ fn checkExpr ctx u curPkg imports locals expr =
       else
         let (t, eff) = checkExpr ctx u curPkg imports locals inner
         let _ = unifyAt ctx u expectedTy t (exprSpanOf inner)
-        (resolveTy u expectedTy, eff)
+        let rt = resolveTy u expectedTy
+        let _ = recordPkgExprTy ctx u curPkg sp rt
+        (rt, eff)
     | @syn.EField target field sp -> checkFieldAccess ctx u curPkg imports locals target field sp
     | @syn.EApp callee args sp -> checkApp ctx u curPkg imports locals callee args sp
     | @syn.EUnary op inner sp ->
-      let (t, eff) = checkExpr ctx u curPkg imports locals inner
-      if isPoisonTy u t then (TPoison, eff)
-      else
-        match op with
-          | @syn.OpNeg ->
-            let _ = unifyAt ctx u TInt t (exprSpanOf inner)
-            (TInt, eff)
-          | @syn.OpNot ->
+      match op with
+        | @syn.OpNeg ->
+          let (isNegLit, isFloatLit, rawDec, rawSrc, _) = foldNegLiteral expr
+          if isNegLit then
+            let fam = if isFloatLit then FamilyFrac else FamilyInt
+            let fv = freshFamVar u fam
+            let vid = (
+              match fv with
+                | TVarFam id _ -> id
+                | _ -> -1
+            )
+            let _ = pushLitObl ctx vid isFloatLit true rawDec rawSrc sp
+            let _ = recordPkgExprTy ctx u curPkg sp fv
+            (fv, pureRow ())
+          else
+            let (t, eff) = checkExpr ctx u curPkg imports locals inner
+            if isPoisonTy u t then (TPoison, eff)
+            else
+              let rt = resolveTy u t
+              let _ = pushTraitObl ctx rt "Neg" "neg" true sp
+              let _ = recordPkgExprTy ctx u curPkg sp rt
+              let _ =
+                let (hasImpl, sym) = findImplMethodSym ctx "Neg" rt "neg"
+                if hasImpl then recordPkgOpImpl ctx curPkg sp sym else ()
+              (rt, eff)
+        | @syn.OpNot ->
+          let (t, eff) = checkExpr ctx u curPkg imports locals inner
+          if isPoisonTy u t then (TPoison, eff)
+          else
             let _ = unifyAt ctx u TBool t (exprSpanOf inner)
             let _ = sp
             (TBool, eff)
@@ -1470,15 +1592,15 @@ fn checkExpr ctx u curPkg imports locals expr =
       let lsp = exprSpanOf lhs
       let rsp = exprSpanOf rhs
       match op with
-        | @syn.OpAdd -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpSub -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpMul -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpDiv -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpMod -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpLt -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpLe -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpGt -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
-        | @syn.OpGe -> checkBinIntOp ctx u op lt lsp rt rsp opSp eff
+        | @syn.OpAdd -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpSub -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpMul -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpDiv -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpMod -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpLt -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpLe -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpGt -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
+        | @syn.OpGe -> checkBinIntOp ctx u curPkg op lt lsp rt rsp opSp eff
         | @syn.OpConcat ->
           if isPoisonTy u lt || isPoisonTy u rt then (TPoison, eff)
           else
@@ -1511,11 +1633,19 @@ fn checkExpr ctx u curPkg imports locals expr =
           if isPoisonTy u lt || isPoisonTy u rt then (TBool, eff)
           else
             let _ = unifyAtWithOrigin ctx u lt rt rsp lsp "" "left operand has this type" []
+            let eqTy = resolveTy u lt
+            let _ =
+              let (hasImpl, sym) = findImplMethodSym ctx "PartialEq" eqTy "eq"
+              if hasImpl then recordPkgOpImpl ctx curPkg opSp sym else ()
             (TBool, eff)
         | @syn.OpNeq ->
           if isPoisonTy u lt || isPoisonTy u rt then (TBool, eff)
           else
             let _ = unifyAtWithOrigin ctx u lt rt rsp lsp "" "left operand has this type" []
+            let eqTy = resolveTy u lt
+            let _ =
+              let (hasImpl, sym) = findImplMethodSym ctx "PartialEq" eqTy "neq"
+              if hasImpl then recordPkgOpImpl ctx curPkg opSp sym else ()
             (TBool, eff)
     | @syn.EIf cond thenE elseE sp ->
       let (ct, ceff) = checkExpr ctx u curPkg imports locals cond
@@ -1621,7 +1751,47 @@ fn checkVar ctx u curPkg imports locals q =
   else
     if @str.len q.alias > 0 && isBuiltinAliasName q.alias then
       let (ok, bty) = lookupMonoBuiltin u q.alias q.name
-      if ok then (bty, pureRow ())
+      if ok then
+        let _ =
+          if q.alias == "map" || q.alias == "set" || q.alias == "mutableMap" || q.alias == "mutableSet" then
+            match bty with
+              | TFn _ ret _ ->
+                match ret with
+                  | TMap k _ ->
+                    let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                    pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                  | TMutableMap k _ ->
+                    let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                    pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                  | TSet k ->
+                    let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                    pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                  | TMutableSet k ->
+                    let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                    pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                  | _ ->
+                    match bty with
+                      | TFn ps _ _ ->
+                        if @list.len ps > 0 then
+                          match @list.get ps 0 with
+                            | TMap k _ ->
+                              let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                              pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                            | TMutableMap k _ ->
+                              let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                              pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                            | TSet k ->
+                              let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                              pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                            | TMutableSet k ->
+                              let _ = pushTraitObl ctx k "Eq" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                              pushTraitObl ctx k "Hash" ("@" ++ q.alias ++ "." ++ q.name) false q.span
+                            | _ -> ()
+                        else ()
+                      | _ -> ()
+              | _ -> ()
+          else ()
+        (bty, pureRow ())
       else
         let _ = recordTypeErr ctx "TKY-TYPE-008" q.span ("unknown built-in `@" ++ q.alias ++ "." ++ q.name ++ "`")
         (TPoison, pureRow ())
@@ -1633,8 +1803,22 @@ fn checkVar ctx u curPkg imports locals q =
         if @mutableMap.has p.fns q.name then
           let finfo = @mutableMap.getOr p.fns q.name (dummyFn ())
           let _ = checkNotPrivate ctx finfo.vis isSame "function" q.name q.span
-          let rawFn = TFn finfo.paramTys finfo.retTy finfo.effects
-          (instantiateParams u rawFn (@mutableMap.new ()), pureRow ())
+          let pmap = @mutableMap.new ()
+          if @list.len finfo.params == 0 && @list.len finfo.paramTys == 0 then
+            let instRet = instantiateParams u finfo.retTy pmap
+            let _ = recordPkgExprTy ctx u curPkg q.span instRet
+            (instRet, finfo.effects)
+          else
+            let rawFn = TFn finfo.paramTys finfo.retTy finfo.effects
+            let instFn = instantiateParams u rawFn pmap
+            let _ =
+              if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 || @list.len finfo.polyLitObls > 0 then
+                let _ = pushCallTraitObls ctx finfo.traitBounds pmap q.span
+                let _ = recordPkgCallInst ctx curPkg q.span pid q.name (pmapToList pmap)
+                ()
+              else ()
+            let _ = recordPkgExprTy ctx u curPkg q.span instFn
+            (instFn, pureRow ())
         else
           if @mutableMap.has p.foreignFns q.name then
             let ff = @mutableMap.getOr p.foreignFns q.name (dummyForeign ())
@@ -1718,7 +1902,17 @@ fn checkCapOp ctx u curPkg imports cap op sp =
   else
     let p = @mutableArray.get ctx.pkgs pid
     let isSame = pid == curPkg
-    if op == "decode" && @mutableMap.has p.refinements cap.name then
+    if op == "sort" && @str.len cap.alias == 0 && (cap.name == "Array" || cap.name == "List") then
+      let elem = freshVar u
+      let _ = pushTraitObl ctx elem "Ord" (cap.name ++ ".sort") false sp
+      let collTy = if cap.name == "Array" then TArray elem else TList elem
+      (TFn [collTy] collTy (pureRow ()), pureRow ())
+    else if op == "sortBy" && @str.len cap.alias == 0 && (cap.name == "Array" || cap.name == "List") then
+      let elem = freshVar u
+      let cmpTy = TFn [elem, elem] TInt (pureRow ())
+      let collTy = if cap.name == "Array" then TArray elem else TList elem
+      (TFn [cmpTy, collTy] collTy (pureRow ()), pureRow ())
+    else if op == "decode" && @mutableMap.has p.refinements cap.name then
       let rf = @mutableMap.getOr p.refinements cap.name (dummyRefi ())
       let _ = checkNotPrivate ctx rf.vis isSame "refinement type" cap.name sp
       let eff = rowWithErr (pureRow ()) (builtinErrDef "RefinementError")
@@ -1779,7 +1973,13 @@ fn checkRecordOrErrorLit ctx u curPkg imports locals q fields sp =
       let rinfo = @mutableMap.getOr p.records q.name (dummyRec ())
       let _ = checkPubAll ctx rinfo.vis isSame "record" rinfo.name sp
       let tpLen = @list.len rinfo.typeParams
-      if tpLen > 0 then
+      if isStdNumPkgPath p.path && q.name == "BigInt" then
+        let eff = checkLitFields ctx u curPkg imports locals fields 0 (@list.len fields) rinfo.fieldIndex rinfo.fieldTys rinfo.fieldNames sp (pureRow ())
+        (TBigInt, eff)
+      else if isStdNumPkgPath p.path && q.name == "BigDecimal" then
+        let eff = checkLitFields ctx u curPkg imports locals fields 0 (@list.len fields) rinfo.fieldIndex rinfo.fieldTys rinfo.fieldNames sp (pureRow ())
+        (TBigDecimal, eff)
+      else if tpLen > 0 then
         let pmap = @mutableMap.new ()
         let targs = bindTypeParamVars u rinfo.typeParams 0 tpLen pmap (@mutableArray.new ())
         let instFields = instTyList u rinfo.fieldTys 0 (@list.len rinfo.fieldTys) pmap (@mutableArray.new ())
@@ -1900,6 +2100,8 @@ fn exprSpanOf : @syn.Expr -> @syn.Span
 fn exprSpanOf e =
   match e with
     | @syn.EInt _ sp -> sp
+    | @syn.EIntBig _ sp -> sp
+    | @syn.EFloat _ sp -> sp
     | @syn.EBool _ sp -> sp
     | @syn.EStr _ sp -> sp
     | @syn.EUnit sp -> sp
@@ -2019,6 +2221,39 @@ fn checkFieldAccess ctx u curPkg imports locals target field sp =
   let rt = unwrapComptime (resolveTy u t)
   match rt with
     | TPoison -> (TPoison, eff)
+    | TTuple elems ->
+      if isDecDigitsStr field then
+        let idx = @str.parseInt field
+        if idx >= 0 && idx < @list.len elems then
+          (resolveTy u (@list.get elems idx), eff)
+        else
+          let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("tuple index `." ++ field ++ "` out of bounds for tuple of arity " ++ @int.toString (@list.len elems))
+          (TPoison, eff)
+      else
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("cannot access named field `" ++ field ++ "` on tuple; use numeric index `.0`, `.1`, ...")
+        (TPoison, eff)
+    | TBigInt ->
+      let (ok, _, rinfo) = findStdNumRecordInfo ctx curPkg "BigInt"
+      if ok then
+        let fidx = @mutableMap.getOr rinfo.fieldIndex field (-1)
+        if fidx >= 0 then (@list.get rinfo.fieldTys fidx, eff)
+        else
+          let _ = recordTypeErrHelps ctx "TKY-TYPE-008" sp ("record `BigInt` has no field `" ++ field ++ "`") (@diag.didYouMeanHelps "" field rinfo.fieldNames)
+          (TPoison, eff)
+      else
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("cannot access field `" ++ field ++ "` on `BigInt`")
+        (TPoison, eff)
+    | TBigDecimal ->
+      let (ok, _, rinfo) = findStdNumRecordInfo ctx curPkg "BigDecimal"
+      if ok then
+        let fidx = @mutableMap.getOr rinfo.fieldIndex field (-1)
+        if fidx >= 0 then (@list.get rinfo.fieldTys fidx, eff)
+        else
+          let _ = recordTypeErrHelps ctx "TKY-TYPE-008" sp ("record `BigDecimal` has no field `" ++ field ++ "`") (@diag.didYouMeanHelps "" field rinfo.fieldNames)
+          (TPoison, eff)
+      else
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("cannot access field `" ++ field ++ "` on `BigDecimal`")
+        (TPoison, eff)
     | TNamed d ->
       let p = @mutableArray.get ctx.pkgs d.pkg
       if @mutableMap.has p.records d.name then
@@ -2386,6 +2621,8 @@ fn checkPolyBuiltinApp ctx u curPkg imports locals alias name args sp =
         let v = freshVar u
         let _ = unifyAt ctx u (TMutableMap k v) (@list.get argTys 0) (aSp 0)
         let _ = unifyAt ctx u k (@list.get argTys 1) (aSp 1)
+        let _ = pushTraitObl ctx k "Eq" "@mutableMap.getOpt" false sp
+        let _ = pushTraitObl ctx k "Hash" "@mutableMap.getOpt" false sp
         (makeOptionTy ctx imports (resolveTy u v), argEff)
     | "map.getOpt" ->
       if nargs != 2 then
@@ -2396,7 +2633,51 @@ fn checkPolyBuiltinApp ctx u curPkg imports locals alias name args sp =
         let v = freshVar u
         let _ = unifyAt ctx u (TMap k v) (@list.get argTys 0) (aSp 0)
         let _ = unifyAt ctx u k (@list.get argTys 1) (aSp 1)
+        let _ = pushTraitObl ctx k "Eq" "@map.getOpt" false sp
+        let _ = pushTraitObl ctx k "Hash" "@map.getOpt" false sp
         (makeOptionTy ctx imports (resolveTy u v), argEff)
+    | "array.sort" ->
+      if nargs != 1 then
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp "@array.sort expects 1 argument"
+        (TPoison, argEff)
+      else
+        let a = freshVar u
+        let _ = unifyAt ctx u (TArray a) (@list.get argTys 0) (aSp 0)
+        let _ = pushTraitObl ctx a "Ord" "Array.sort" false sp
+        (TArray (resolveTy u a), argEff)
+    | "array.sortBy" ->
+      if nargs != 2 then
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp "@array.sortBy expects 2 arguments"
+        (TPoison, argEff)
+      else
+        let (okF, pf, rf, ef) = expectFnTy ctx u (@list.get argTys 0) (aSp 0)
+        let a = freshVar u
+        let _ = unifyAt ctx u (TArray a) (@list.get argTys 1) (aSp 1)
+        let _ = if okF && @list.len pf == 2 then unifyAt ctx u a (@list.get pf 0) (aSp 0) else ()
+        let _ = if okF && @list.len pf == 2 then unifyAt ctx u a (@list.get pf 1) (aSp 0) else ()
+        let _ = if okF then unifyAt ctx u TInt rf (aSp 0) else ()
+        (TArray (resolveTy u a), unionRow argEff ef)
+    | "list.sort" ->
+      if nargs != 1 then
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp "@list.sort expects 1 argument"
+        (TPoison, argEff)
+      else
+        let a = freshVar u
+        let _ = unifyAt ctx u (TList a) (@list.get argTys 0) (aSp 0)
+        let _ = pushTraitObl ctx a "Ord" "List.sort" false sp
+        (TList (resolveTy u a), argEff)
+    | "list.sortBy" ->
+      if nargs != 2 then
+        let _ = recordTypeErr ctx "TKY-TYPE-001" sp "@list.sortBy expects 2 arguments"
+        (TPoison, argEff)
+      else
+        let (okF, pf, rf, ef) = expectFnTy ctx u (@list.get argTys 0) (aSp 0)
+        let a = freshVar u
+        let _ = unifyAt ctx u (TList a) (@list.get argTys 1) (aSp 1)
+        let _ = if okF && @list.len pf == 2 then unifyAt ctx u a (@list.get pf 0) (aSp 0) else ()
+        let _ = if okF && @list.len pf == 2 then unifyAt ctx u a (@list.get pf 1) (aSp 0) else ()
+        let _ = if okF then unifyAt ctx u TInt rf (aSp 0) else ()
+        (TList (resolveTy u a), unionRow argEff ef)
     | _ ->
       let _ = recordTypeErr ctx "TKY-TYPE-001" sp ("wrong argument count for `@" ++ alias ++ "." ++ name ++ "`")
       (TPoison, argEff)
@@ -3362,6 +3643,7 @@ fn resolveVariantsPass1b ctx pkgId imports adtId vis tps vs i n out ctors ctorTo
 record SigHolder {
   vis : @syn.Vis,
   ty : Ty,
+  traitBounds : List @syn.TraitBound,
   reqExprs : List @syn.Expr,
   ensExprs : List @syn.Expr
 }
@@ -3454,10 +3736,63 @@ fn pass1bResolveOne ctx pkgId imports d adts ctors ctorToAdt refis records error
         effects = eff,
         span = sp
       })
-    | @syn.DeclFnSig vis name tyExpr reqs ens _ ->
+    | @syn.DeclFnSig vis name tyExpr bounds reqs ens sp ->
       let rt = resolveTypeExpr ctx pkgId imports tyExpr
-      @mutableMap.set sigs name (SigHolder { vis = vis, ty = rt, reqExprs = reqs, ensExprs = ens })
+      let _ = collectFamParamsTy rt (@mutableMap.new ()) ctx sp
+      @mutableMap.set sigs name (SigHolder { vis = vis, ty = rt, traitBounds = bounds, reqExprs = reqs, ensExprs = ens })
+    | @syn.DeclTrait vis name tps ops sp ->
+      let (onames, otys, oidx) = resolveFields ctx pkgId imports ops 0 (@list.len ops) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableMap.new ())
+      let p = @mutableArray.get ctx.pkgs pkgId
+      @mutableMap.set p.traits name (TraitInfo {
+        id = DefId { pkg = pkgId, name = name },
+        vis = vis,
+        typeParams = tps,
+        opNames = onames,
+        opTys = otys,
+        opIndex = oidx,
+        span = sp
+      })
+    | @syn.DeclImpl vis traitQ targetTe bounds ops sp ->
+      let targetTy = resolveTypeExpr ctx pkgId imports targetTe
+      let traitName = traitQ.name
+      let traitPid = resolvePkgIdOpt pkgId imports traitQ.alias
+      let tyKey = tyMangleKey targetTy
+      let mNames = @mutableArray.new ()
+      let mBodies = @mutableArray.new ()
+      let mTys = @mutableArray.new ()
+      let mSyms = @mutableArray.new ()
+      let _ = collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops 0 (@list.len ops) mNames mBodies mTys mSyms
+      let p = @mutableArray.get ctx.pkgs pkgId
+      let ikey = implKeyFor traitName targetTy
+      @mutableMap.set p.impls ikey (ImplInfo {
+        id = DefId { pkg = pkgId, name = ikey },
+        vis = vis,
+        traitName = traitName,
+        traitPkg = traitPid,
+        targetTy = targetTy,
+        bounds = bounds,
+        methodNames = @mutableArray.toList mNames,
+        methodBodies = @mutableArray.toList mBodies,
+        methodTys = @mutableArray.toList mTys,
+        methodSyms = @mutableArray.toList mSyms,
+        span = sp
+      })
     | _ -> ()
+
+fn collectImplMethodsPass1b :
+  CheckerCtx -> Int -> String -> Ty -> String -> List @syn.LayerOpDef -> Int -> Int ->
+  MutableArray String -> MutableArray @syn.Expr -> MutableArray Ty -> MutableArray String -> Unit
+fn collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops i n mNames mBodies mTys mSyms =
+  if i >= n then ()
+  else
+    let op = @list.get ops i
+    let (ok, mty) = resolveTraitMethodTy ctx pkgId traitName targetTy op.name
+    let sym = "tky_impl_p" ++ @int.toString pkgId ++ "_" ++ @pkg.sanitizeIdent traitName ++ "_" ++ @pkg.sanitizeIdent tyKey ++ "_" ++ @pkg.sanitizeIdent op.name
+    let _ = @mutableArray.push mNames op.name
+    let _ = @mutableArray.push mBodies op.body
+    let _ = @mutableArray.push mTys (if ok then mty else TPoison)
+    let _ = @mutableArray.push mSyms sym
+    collectImplMethodsPass1b ctx pkgId traitName targetTy tyKey ops (i + 1) n mNames mBodies mTys mSyms
 
 fn pass1bResolve :
   CheckerCtx -> Int -> MutableMap String Int -> List @syn.Decl -> Int -> Int ->
@@ -3504,10 +3839,11 @@ fn pass1bRegisterFns ctx u decls i n sigs fns =
         | @syn.DeclFnDef vis name params body reqs ens sp ->
           let nParams = @list.len params
           if @mutableMap.has sigs name then
-            let dummySig = SigHolder { vis = vis, ty = TUnit, reqExprs = [], ensExprs = [] }
+            let dummySig = SigHolder { vis = vis, ty = TUnit, traitBounds = [], reqExprs = [], ensExprs = [] }
             let sh = @mutableMap.getOr sigs name dummySig
             let mergedReqs = concatExprs sh.reqExprs reqs
             let mergedEns = concatExprs sh.ensExprs ens
+            let isMono = tyHasNumPoly sh.ty || @list.len sh.traitBounds > 0
             let (rawPTys, rawRTy, eff) =
               match sh.ty with
                 | TFn ps r e ->
@@ -3530,7 +3866,10 @@ fn pass1bRegisterFns ctx u decls i n sigs fns =
                 reqExprs = mergedReqs,
                 ensExprs = mergedEns,
                 body = body,
-                span = sp
+                span = sp,
+                traitBounds = sh.traitBounds,
+                polyLitObls = [],
+                isMonoTemplate = isMono
               })
             else
               @mutableMap.set fns name (FnInfo {
@@ -3544,7 +3883,10 @@ fn pass1bRegisterFns ctx u decls i n sigs fns =
                 reqExprs = mergedReqs,
                 ensExprs = mergedEns,
                 body = body,
-                span = sp
+                span = sp,
+                traitBounds = sh.traitBounds,
+                polyLitObls = [],
+                isMonoTemplate = isMono
               })
           else
             let pTys = makeFreshTyList u nParams 0 (@mutableArray.new ())
@@ -3560,7 +3902,10 @@ fn pass1bRegisterFns ctx u decls i n sigs fns =
               reqExprs = reqs,
               ensExprs = ens,
               body = body,
-              span = sp
+              span = sp,
+              traitBounds = [],
+              polyLitObls = [],
+              isMonoTemplate = false
             })
         | _ -> ()
     pass1bRegisterFns ctx u decls (i + 1) n sigs fns
@@ -3660,6 +4005,19 @@ fn isDerivableTy : CheckerCtx -> Int -> Ty -> @syn.Span -> String -> Unit
 fn isDerivableTy ctx pkgId ty sp owner =
   match ty with
     | TInt -> ()
+    | TI8 -> ()
+    | TI16 -> ()
+    | TI32 -> ()
+    | TU8 -> ()
+    | TU16 -> ()
+    | TU32 -> ()
+    | TU64 -> ()
+    | TF32 -> ()
+    | TF64 -> ()
+    | TBigInt -> ()
+    | TBigDecimal -> ()
+    | TBigInt -> ()
+    | TBigDecimal -> ()
     | TBool -> ()
     | TString -> ()
     | TUnit -> ()
@@ -3832,6 +4190,17 @@ fn validateForeignTy : CheckerCtx -> Unifier -> Ty -> @syn.Span -> String -> Uni
 fn validateForeignTy ctx u ty sp label =
   match resolveTy u ty with
     | TInt -> ()
+    | TI8 -> ()
+    | TI16 -> ()
+    | TI32 -> ()
+    | TU8 -> ()
+    | TU16 -> ()
+    | TU32 -> ()
+    | TU64 -> ()
+    | TF32 -> ()
+    | TF64 -> ()
+    | TBigInt -> ()
+    | TBigDecimal -> ()
     | TBool -> ()
     | TString -> ()
     | TUnit -> ()
@@ -3870,6 +4239,9 @@ fn validateForeignTy ctx u ty sp label =
     | TMutableSet _ -> recordTypeErr ctx "TKY-TYPE-001" sp ("MutableSet values are not permitted across `foreign " ++ label ++ "` boundary")
     | TMutableBuffer -> recordTypeErr ctx "TKY-TYPE-001" sp ("MutableBuffer values are not permitted across `foreign " ++ label ++ "` boundary")
     | TNever -> recordTypeErr ctx "TKY-TYPE-001" sp ("Never values are not permitted across `foreign " ++ label ++ "` boundary")
+    | TIntPoly _ -> recordTypeErr ctx "TKY-TYPE-001" sp ("polymorphic integer types are not permitted across `foreign " ++ label ++ "` boundary")
+    | TFracPoly _ -> recordTypeErr ctx "TKY-TYPE-001" sp ("polymorphic fractional types are not permitted across `foreign " ++ label ++ "` boundary")
+    | TVarFam _ _ -> ()
 
 fn validateForeignTyList : CheckerCtx -> Unifier -> List Ty -> Int -> Int -> @syn.Span -> String -> Unit
 fn validateForeignTyList ctx u ts i n sp label =
@@ -4145,7 +4517,9 @@ fn checkFnsPass2 ctx u pkgId isMain imports fns ks lo hi =
 fn checkOneFnPass2 : CheckerCtx -> Unifier -> Int -> Bool -> MutableMap String Int -> MutableMap String FnInfo -> String -> Unit
 fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
   let _ = @mutableMap.clear ctx.localCaptures
+  let _ = clearPerFnObls ctx
   let finfo = @mutableMap.getOr fns fname (dummyFn ())
+  let _ = pushCurBounds ctx finfo.traitBounds
   let locs = @mutableMap.new ()
   let _ = bindNamedParams finfo.params finfo.paramTys 0 (@list.len finfo.params) locs
   let (bt, bodyEff) = checkExpr ctx u pkgId imports locs finfo.body
@@ -4155,6 +4529,7 @@ fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
     else ()
   let _ = checkRequiresExprs ctx u pkgId imports locs finfo.reqExprs 0 (@list.len finfo.reqExprs)
   let _ = checkEnsuresExprs ctx u pkgId imports locs (resolveTy u finfo.retTy) finfo.ensExprs 0 (@list.len finfo.ensExprs)
+  let polyLits = finalizeNumericObligations ctx u finfo.traitBounds
   let updatedEff =
     if finfo.hasExplicitSig then
       let eks = @mutableMap.keys bodyEff.errors
@@ -4203,7 +4578,10 @@ fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
     reqExprs = finfo.reqExprs,
     ensExprs = finfo.ensExprs,
     body = finfo.body,
-    span = finfo.span
+    span = finfo.span,
+    traitBounds = finfo.traitBounds,
+    polyLitObls = polyLits,
+    isMonoTemplate = finfo.isMonoTemplate
   })
 
 fn resolveTyList : Unifier -> List Ty -> Int -> Int -> MutableArray Ty -> List Ty
@@ -4224,7 +4602,9 @@ fn checkWbTestsPass2 ctx u pkgId imports decls i n =
       match d with
         | @syn.DeclTest tname body sp ->
           let _ = @mutableMap.clear ctx.localCaptures
+          let _ = clearPerFnObls ctx
           let (_, teff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) body
+          let _ = finalizeNumericObligations ctx u []
           let eks = @mutableMap.keys teff.errors
           if @list.len eks > 0 then
             let ed = @mutableMap.getOr teff.errors (@list.get eks 0) (dummyDef ())
@@ -4253,7 +4633,9 @@ fn checkBbTestDecls ctx u bbPkgId bbImports decls i n =
       match d with
         | @syn.DeclTest tname body sp ->
           let _ = @mutableMap.clear ctx.localCaptures
+          let _ = clearPerFnObls ctx
           let (_, teff) = checkExpr ctx u bbPkgId bbImports (@mutableMap.new ()) body
+          let _ = finalizeNumericObligations ctx u []
           let eks = @mutableMap.keys teff.errors
           if @list.len eks > 0 then
             let ed = @mutableMap.getOr teff.errors (@list.get eks 0) (dummyDef ())
@@ -4289,6 +4671,11 @@ fn checkBbTestPackage ctx p bbImports decls =
   let sigs = @mutableMap.new ()
   let fns = @mutableMap.new ()
   let fiberSpawnParams = @mutableMap.new ()
+  let traits = @mutableMap.new ()
+  let impls = @mutableMap.new ()
+  let exprTys = @mutableMap.new ()
+  let callInsts = @mutableMap.new ()
+  let opImpls = @mutableMap.new ()
   let bbPath = p.path ++ "__bbtest"
   let _ = pass1aStubs ctx bbPkgId decls 0 (@list.len decls) adts refis records errors caps
   let _ = @mutableArray.push ctx.pkgs (CheckedPkg {
@@ -4318,7 +4705,14 @@ fn checkBbTestPackage ctx p bbImports decls =
     uiViews = uiViews,
     uiViewNames = [],
     uiPlans = [],
-    fiberSpawnParams = fiberSpawnParams
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = [],
+    implNames = [],
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
   })
   let u = newUnifier ()
   let _ = pass1bResolve ctx bbPkgId bbImports decls 0 (@list.len decls) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
@@ -4333,6 +4727,8 @@ fn checkBbTestPackage ctx p bbImports decls =
   let _ = checkLayersPass2 ctx u bbPkgId bbImports layers lKeys 0 (@list.len lKeys)
   let _ = computePkgFiberSpawnFixedPoint ctx bbPkgId bbImports fns fKeys fiberSpawnParams 0
   let _ = checkFnsPass2 ctx u bbPkgId false bbImports fns fKeys 0 (@list.len fKeys)
+  let _ = checkImplsPass2 ctx u bbPkgId bbImports impls (@mutableMap.keys impls) 0 (@list.len (@mutableMap.keys impls))
+  let _ = checkPkgKeyTraitsPass2 ctx u fns records adts
   let _ = @mutableArray.set ctx.pkgs bbPkgId (CheckedPkg {
     pkgId = bbPkgId,
     path = bbPath,
@@ -4360,9 +4756,18 @@ fn checkBbTestPackage ctx p bbImports decls =
     uiViews = uiViews,
     uiViewNames = [],
     uiPlans = [],
-    fiberSpawnParams = fiberSpawnParams
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = @mutableMap.keys traits,
+    implNames = @mutableMap.keys impls,
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
   })
-  checkBbTestDecls ctx u bbPkgId bbImports decls 0 (@list.len decls)
+  let _ = checkBbTestDecls ctx u bbPkgId bbImports decls 0 (@list.len decls)
+  let _ = resolvePkgExprTysAndInsts u (@mutableArray.get ctx.pkgs bbPkgId)
+  checkCallInstPolyLits ctx u (@mutableArray.get ctx.pkgs bbPkgId)
 
 fn checkBbTestsForAll : CheckerCtx -> List @pkg.PackageInfo -> Int -> Int -> Unit ! [IoError] with { Fs }
 fn checkBbTestsForAll ctx allPkgs i n =
@@ -4459,6 +4864,11 @@ fn checkSinglePackageFresh ctx _graph p mode _n imports fileContents =
   let sigs = @mutableMap.new ()
   let fns = @mutableMap.new ()
   let fiberSpawnParams = @mutableMap.new ()
+  let traits = @mutableMap.new ()
+  let impls = @mutableMap.new ()
+  let exprTys = @mutableMap.new ()
+  let callInsts = @mutableMap.new ()
+  let opImpls = @mutableMap.new ()
   let _ = pass1aStubs ctx p.pkgId decls 0 (@list.len decls) adts refis records errors caps
   let _ = @mutableArray.push ctx.pkgs (CheckedPkg {
     pkgId = p.pkgId,
@@ -4487,7 +4897,14 @@ fn checkSinglePackageFresh ctx _graph p mode _n imports fileContents =
     uiViews = uiViews,
     uiViewNames = [],
     uiPlans = [],
-    fiberSpawnParams = fiberSpawnParams
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = [],
+    implNames = [],
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
   })
   let u = newUnifier ()
   let _ = pass1bResolve ctx p.pkgId imports decls 0 (@list.len decls) adts ctors ctorToAdt refis records errors caps layers foreignFns sigs
@@ -4502,10 +4919,12 @@ fn checkSinglePackageFresh ctx _graph p mode _n imports fileContents =
   let _ = checkLayersPass2 ctx u p.pkgId imports layers lKeys 0 (@list.len lKeys)
   let _ = computePkgFiberSpawnFixedPoint ctx p.pkgId imports fns fKeys fiberSpawnParams 0
   let _ = checkFnsPass2 ctx u p.pkgId p.isMain imports fns fKeys 0 (@list.len fKeys)
+  let _ = checkImplsPass2 ctx u p.pkgId imports impls (@mutableMap.keys impls) 0 (@list.len (@mutableMap.keys impls))
+  let _ = checkPkgKeyTraitsPass2 ctx u fns records adts
   let _ = registerUiViewsPass2 ctx u p.pkgId imports p.isStd fns fKeys 0 (@list.len fKeys) uiViews uiPlansVec
   let _ = if isTestMode mode then checkWbTestsPass2 ctx u p.pkgId imports decls 0 (@list.len decls) else ()
   let _ = checkPkgUnused ctx.diags ctx.hasSynErrFile p decls ctorToAdt fns
-  @mutableArray.set ctx.pkgs p.pkgId (CheckedPkg {
+  let cp = CheckedPkg {
     pkgId = p.pkgId,
     path = p.path,
     dir = p.dir,
@@ -4532,8 +4951,18 @@ fn checkSinglePackageFresh ctx _graph p mode _n imports fileContents =
     uiViews = uiViews,
     uiViewNames = @mutableMap.keys uiViews,
     uiPlans = @mutableArray.toList uiPlansVec,
-    fiberSpawnParams = fiberSpawnParams
-  })
+    fiberSpawnParams = fiberSpawnParams,
+    traits = traits,
+    impls = impls,
+    traitNames = @mutableMap.keys traits,
+    implNames = @mutableMap.keys impls,
+    exprTys = exprTys,
+    callInsts = callInsts,
+    opImpls = opImpls
+  }
+  let _ = resolvePkgExprTysAndInsts u cp
+  let _ = checkCallInstPolyLits ctx u cp
+  @mutableArray.set ctx.pkgs p.pkgId cp
 
 fn checkPackagesIncrementalLoop :
   CheckerCtx -> @pkg.WorkspaceGraph -> CheckMode -> Int -> Int ->
@@ -4608,7 +5037,11 @@ fn newCheckerCtx () =
     localCaptures = @mutableMap.new (),
     diags = @mutableArray.new (),
     sources = @mutableMap.new (),
-    hasSynErrFile = @mutableMap.new ()
+    hasSynErrFile = @mutableMap.new (),
+    litObls = @mutableArray.new (),
+    traitObls = @mutableArray.new (),
+    traitBoundsStack = @mutableArray.new (),
+    curTraitBoundsIdx = @ref.new 0
   }
 
 pub fn checkWorkspaceIncrementalWithDiagnostics :

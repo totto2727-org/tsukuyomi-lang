@@ -1,0 +1,579 @@
+-- Numeric literal lowering, fixed-width/arbitrary-precision operator lowering,
+-- monomorphization worklist, trait impl dispatch, tuple projection, and sort lowering.
+
+record MonoWorkItem {
+  symbol : String,
+  defPkg : Int,
+  fnName : String,
+  typeArgs : List (String, @typ.Ty)
+}
+
+fn typToMirNumTy : @typ.Ty -> (Bool, MirNumTy)
+fn typToMirNumTy t =
+  match t with
+    | @typ.TI8 -> (true, MnI8)
+    | @typ.TI16 -> (true, MnI16)
+    | @typ.TI32 -> (true, MnI32)
+    | @typ.TInt -> (true, MnI64)
+    | @typ.TU8 -> (true, MnU8)
+    | @typ.TU16 -> (true, MnU16)
+    | @typ.TU32 -> (true, MnU32)
+    | @typ.TU64 -> (true, MnU64)
+    | @typ.TF32 -> (true, MnF32)
+    | @typ.TF64 -> (true, MnF64)
+    | _ -> (false, MnI64)
+
+fn substTypeEnv : MutableMap String @typ.Ty -> @typ.Ty -> @typ.Ty
+fn substTypeEnv env t =
+  if @list.len (@mutableMap.keys env) == 0 then t
+  else substTypeEnvRec env t
+
+fn substTypeEnvRec : MutableMap String @typ.Ty -> @typ.Ty -> @typ.Ty
+fn substTypeEnvRec env t =
+  match t with
+    | @typ.TParam name ->
+      if @mutableMap.has env name then @mutableMap.getOr env name t else t
+    | @typ.TIntPoly inner ->
+      match inner with
+        | @typ.TParam name ->
+          if @mutableMap.has env name then @mutableMap.getOr env name t else t
+        | _ -> substTypeEnvRec env inner
+    | @typ.TFracPoly inner ->
+      match inner with
+        | @typ.TParam name ->
+          if @mutableMap.has env name then @mutableMap.getOr env name t else t
+        | _ -> substTypeEnvRec env inner
+    | @typ.TTuple xs -> @typ.TTuple (substTypeEnvList env xs 0 (@list.len xs) (@mutableArray.new ()))
+    | @typ.TList inner -> @typ.TList (substTypeEnvRec env inner)
+    | @typ.TArray inner -> @typ.TArray (substTypeEnvRec env inner)
+    | @typ.TMap k v -> @typ.TMap (substTypeEnvRec env k) (substTypeEnvRec env v)
+    | @typ.TSet inner -> @typ.TSet (substTypeEnvRec env inner)
+    | @typ.TMutableArray inner -> @typ.TMutableArray (substTypeEnvRec env inner)
+    | @typ.TMutableMap k v -> @typ.TMutableMap (substTypeEnvRec env k) (substTypeEnvRec env v)
+    | @typ.TMutableSet inner -> @typ.TMutableSet (substTypeEnvRec env inner)
+    | @typ.TApplied d args -> @typ.TApplied d (substTypeEnvList env args 0 (@list.len args) (@mutableArray.new ()))
+    | @typ.TFn ps r eff -> @typ.TFn (substTypeEnvList env ps 0 (@list.len ps) (@mutableArray.new ())) (substTypeEnvRec env r) eff
+    | _ -> t
+
+fn substTypeEnvList : MutableMap String @typ.Ty -> List @typ.Ty -> Int -> Int -> MutableArray @typ.Ty -> List @typ.Ty
+fn substTypeEnvList env xs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (substTypeEnvRec env (@list.get xs i))
+    substTypeEnvList env xs (i + 1) n out
+
+fn resolveLowerExprTy : FnState -> @syn.Span -> (Bool, @typ.Ty)
+fn resolveLowerExprTy st sp =
+  if st.pkgId < 0 || st.pkgId >= @list.len st.ctx.ws.packages || sp.line <= 0 then
+    (false, @typ.TUnit)
+  else
+    let pkg = @list.get st.ctx.ws.packages st.pkgId
+    let key = @typ.exprLocKey sp
+    if @mutableMap.has pkg.exprTys key then
+      (true, substTypeEnv st.typeEnv (@mutableMap.getOr pkg.exprTys key @typ.TUnit))
+    else
+      (false, @typ.TUnit)
+
+fn resolveLowerOpImpl : FnState -> @syn.Span -> String -> @typ.Ty -> String -> (Bool, String)
+fn resolveLowerOpImpl st sp traitName opTy opName =
+  let hasDirect =
+    if @list.len (@mutableMap.keys st.typeEnv) == 0 && st.pkgId >= 0 && st.pkgId < @list.len st.ctx.ws.packages && sp.line > 0 then
+      let pkg = @list.get st.ctx.ws.packages st.pkgId
+      let key = @typ.exprLocKey sp
+      if @mutableMap.has pkg.opImpls key then (true, @mutableMap.getOr pkg.opImpls key "")
+      else (false, "")
+    else (false, "")
+  let (okD, symD) = hasDirect
+  if okD then (true, symD)
+  else findImplMethodSymWs st.ctx.ws traitName opTy opName
+
+fn findImplMethodSymWs : @typ.CheckedWorkspace -> String -> @typ.Ty -> String -> (Bool, String)
+fn findImplMethodSymWs ws traitName targetTy mname =
+  let key = @typ.implKeyFor traitName targetTy
+  findImplMethodWsLoop ws.packages key mname 0 (@list.len ws.packages)
+
+fn findImplMethodWsLoop : List @typ.CheckedPkg -> String -> String -> Int -> Int -> (Bool, String)
+fn findImplMethodWsLoop pkgs key mname i n =
+  if i >= n then (false, "")
+  else
+    let p = @list.get pkgs i
+    if @mutableMap.has p.impls key then
+      let imp = @mutableMap.getOr p.impls key (@typ.dummyImpl ())
+      findMethodSymLoop imp.methodNames imp.methodSyms mname 0 (@list.len imp.methodNames)
+    else
+      findImplMethodWsLoop pkgs key mname (i + 1) n
+
+fn findMethodSymLoop : List String -> List String -> String -> Int -> Int -> (Bool, String)
+fn findMethodSymLoop names syms target i n =
+  if i >= n then (false, "")
+  else if @list.get names i == target then (true, @list.get syms i)
+  else findMethodSymLoop names syms target (i + 1) n
+
+fn monoArgsKey : List (String, @typ.Ty) -> Int -> Int -> MutableBuffer -> String
+fn monoArgsKey xs i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf "__" else ()
+    let (nm, t) = @list.get xs i
+    let _ = @mutableBuffer.pushStr buf (nm ++ "_" ++ @typ.tyMangleKey t)
+    monoArgsKey xs (i + 1) n buf
+
+fn monoFnSymbol : Int -> Int -> String -> List (String, @typ.Ty) -> String
+fn monoFnSymbol unitPid defPkg fnName typeArgs =
+  let key = monoArgsKey typeArgs 0 (@list.len typeArgs) (@mutableBuffer.new ())
+  if unitPid >= 0 then
+    "tky_mono_u" ++ @int.toString unitPid ++ "_p" ++ @int.toString defPkg ++ "_" ++ @pkg.sanitizeIdent fnName ++ "__" ++ key
+  else
+    "tky_fn_p" ++ @int.toString defPkg ++ "_" ++ @pkg.sanitizeIdent fnName ++ "__mono_" ++ key
+
+fn enqueueMonoCall : LowerCtx -> Int -> String -> List (String, @typ.Ty) -> String
+fn enqueueMonoCall ctx defPkg fnName typeArgs =
+  let sym = monoFnSymbol ctx.unitPid defPkg fnName typeArgs
+  let _ =
+    if not (@mutableMap.has ctx.seenMono sym) then
+      let _ = @mutableMap.set ctx.seenMono sym 1
+      @mutableArray.push ctx.monoQueue (MonoWorkItem {
+        symbol = sym,
+        defPkg = defPkg,
+        fnName = fnName,
+        typeArgs = typeArgs
+      })
+    else ()
+  sym
+
+fn substCallInstArgs : MutableMap String @typ.Ty -> List (String, @typ.Ty) -> Int -> Int -> MutableArray (String, @typ.Ty) -> List (String, @typ.Ty)
+fn substCallInstArgs env xs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let (nm, t) = @list.get xs i
+    let _ = @mutableArray.push out (nm, substTypeEnv env t)
+    substCallInstArgs env xs (i + 1) n out
+
+fn numCoreSym : @typ.CheckedWorkspace -> String -> String ! [IoError]
+fn numCoreSym ws name =
+  let pid = findStdPkgId ws "std/num_core"
+  if pid < 0 then raise (IoError { message = "std/num_core package is required for " ++ name })
+  else fnSymbol pid name
+
+fn lowerIntLitWithTy : FnState -> Bool -> String -> @typ.Ty -> String -> Int ! [IoError]
+fn lowerIntLitWithTy st isNeg rawDec targetTy envVar =
+  match targetTy with
+    | @typ.TInt ->
+      let v = @typ.decLitToBits64 isNeg rawDec
+      let d = allocLocal st
+      let _ = emit st (MConstInt d v)
+      d
+    | @typ.TBigInt ->
+      let fitsI64 = @typ.intLitInBounds isNeg rawDec @typ.TInt
+      if fitsI64 then
+        let argL = allocLocal st
+        let _ = emit st (MConstInt argL (@typ.decLitToBits64 isNeg rawDec))
+        let d = allocLocal st
+        let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntFromInt") [argL] envVar)
+        d
+      else
+        let argL = allocLocal st
+        let _ = emit st (MConstStr argL (@typ.decLitToBigIntCanonical isNeg rawDec))
+        let d = allocLocal st
+        let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntParseLit") [argL] envVar)
+        d
+    | _ ->
+      let (isNum, nt) = typToMirNumTy targetTy
+      if isNum then
+        let bits = @typ.decLitToBits64 isNeg rawDec
+        let d = allocLocal st
+        let _ = emit st (MConstNum d nt bits)
+        d
+      else
+        let v = @typ.decLitToBits64 isNeg rawDec
+        let d = allocLocal st
+        let _ = emit st (MConstInt d v)
+        d
+
+fn lowerFloatLitWithTy : FnState -> Bool -> String -> String -> @typ.Ty -> String -> Int ! [IoError]
+fn lowerFloatLitWithTy st isNeg rawDec rawSrc targetTy envVar =
+  match targetTy with
+    | @typ.TBigDecimal ->
+      let argL = allocLocal st
+      let _ = emit st (MConstStr argL rawSrc)
+      let d = allocLocal st
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalParseLit") [argL] envVar)
+      d
+    | @typ.TF32 ->
+      let (ok, bits) = @typ.parseF32BitsExact isNeg rawDec
+      if not ok then raise (IoError { message = "F32 literal overflow: " ++ rawSrc })
+      else
+        let d = allocLocal st
+        let _ = emit st (MConstNum d MnF32 bits)
+        d
+    | _ ->
+      let (ok, bits) = @typ.parseF64BitsExact isNeg rawDec
+      if not ok then raise (IoError { message = "F64 literal overflow: " ++ rawSrc })
+      else
+        let d = allocLocal st
+        let _ = emit st (MConstNum d MnF64 bits)
+        d
+
+fn lowerBigIntBinOp : FnState -> @syn.BinOp -> Int -> Int -> String -> Int ! [IoError]
+fn lowerBigIntBinOp st op l r envVar =
+  let d = allocLocal st
+  match op with
+    | @syn.OpAdd ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntAdd") [l, r] envVar)
+      d
+    | @syn.OpSub ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntSub") [l, r] envVar)
+      d
+    | @syn.OpMul ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntMul") [l, r] envVar)
+      d
+    | @syn.OpDiv ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntDivTrap") [l, r] envVar)
+      d
+    | @syn.OpMod ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntModTrap") [l, r] envVar)
+      d
+    | _ ->
+      let cmpL = allocLocal st
+      let _ = emit st (MCallDirect cmpL (numCoreSym st.ctx.ws "bigIntCompare") [l, r] envVar)
+      let zL = allocLocal st
+      let _ = emit st (MConstInt zL 0)
+      let _ = emit st (MBinary d op cmpL zL)
+      d
+
+fn lowerBigDecimalBinOp : FnState -> @syn.BinOp -> Int -> Int -> String -> Int ! [IoError]
+fn lowerBigDecimalBinOp st op l r envVar =
+  let d = allocLocal st
+  match op with
+    | @syn.OpAdd ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalAdd") [l, r] envVar)
+      d
+    | @syn.OpSub ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalSub") [l, r] envVar)
+      d
+    | @syn.OpMul ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalMul") [l, r] envVar)
+      d
+    | @syn.OpDiv ->
+      let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalDivTrap") [l, r] envVar)
+      d
+    | _ ->
+      let cmpL = allocLocal st
+      let _ = emit st (MCallDirect cmpL (numCoreSym st.ctx.ws "decimalCompare") [l, r] envVar)
+      let zL = allocLocal st
+      let _ = emit st (MConstInt zL 0)
+      let _ = emit st (MBinary d op cmpL zL)
+      d
+
+fn lowerNumericUnary : FnState -> @syn.UnOp -> @syn.Expr -> @syn.Span -> String -> Int ! [IoError]
+fn lowerNumericUnary st op inner sp envVar =
+  match op with
+    | @syn.OpNeg ->
+      let (isNegLit, isFloatLit, rawDec, rawSrc, _) = @typ.foldNegLiteral (@syn.EUnary op inner sp)
+      if isNegLit then
+        let (hasT, ty) = resolveLowerExprTy st sp
+        if isFloatLit then
+          lowerFloatLitWithTy st true rawDec rawSrc (if hasT then ty else @typ.TF64) envVar
+        else
+          lowerIntLitWithTy st true rawDec (if hasT then ty else @typ.TInt) envVar
+      else
+        let v = lowerExpr st inner envVar
+        let (hasT, ty) = resolveLowerExprTy st sp
+        if hasT then
+          let (hasImpl, implSym) = resolveLowerOpImpl st sp "Neg" ty "neg"
+          if hasImpl then
+            let d = allocLocal st
+            let _ = emit st (MCallDirect d implSym [v] envVar)
+            d
+          else
+            match ty with
+              | @typ.TBigInt ->
+                let d = allocLocal st
+                let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "bigIntNeg") [v] envVar)
+                d
+              | @typ.TBigDecimal ->
+                let d = allocLocal st
+                let _ = emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalNeg") [v] envVar)
+                d
+              | @typ.TInt ->
+                let d = allocLocal st
+                let _ = emit st (MUnary d op v)
+                d
+              | _ ->
+                let (isNum, nt) = typToMirNumTy ty
+                if isNum then
+                  let d = allocLocal st
+                  let _ = emit st (MNumUnary d nt op v)
+                  d
+                else
+                  let d = allocLocal st
+                  let _ = emit st (MUnary d op v)
+                  d
+        else
+          let d = allocLocal st
+          let _ = emit st (MUnary d op v)
+          d
+    | _ ->
+      let v = lowerExpr st inner envVar
+      let d = allocLocal st
+      let _ = emit st (MUnary d op v)
+      d
+
+fn lowerNumericBinary : FnState -> @syn.BinOp -> @syn.Expr -> @syn.Expr -> @syn.Span -> String -> Int ! [IoError]
+fn lowerNumericBinary st op lhs rhs sp envVar =
+  let l = lowerExpr st lhs envVar
+  let r = lowerExpr st rhs envVar
+  let (hasTr, traitName, opName, _) = @typ.opToTraitName op
+  let (hasL, lhsTy) = resolveLowerExprTy st (reqExprSpan lhs)
+  let (hasT, opTy) =
+    if hasL then (true, lhsTy)
+    else resolveLowerExprTy st (reqExprSpan rhs)
+  if hasT && hasTr then
+    let (hasImpl, implSym) = resolveLowerOpImpl st sp traitName opTy opName
+    if hasImpl then
+      let d = allocLocal st
+      let _ = emit st (MCallDirect d implSym [l, r] envVar)
+      d
+    else
+      match opTy with
+        | @typ.TBigInt -> lowerBigIntBinOp st op l r envVar
+        | @typ.TBigDecimal -> lowerBigDecimalBinOp st op l r envVar
+        | @typ.TInt ->
+          let d = allocLocal st
+          let _ = emit st (MBinary d op l r)
+          d
+        | _ ->
+          let (isNum, nt) = typToMirNumTy opTy
+          if isNum then
+            let d = allocLocal st
+            let _ = emit st (MNumBinary d nt op l r)
+            d
+          else
+            let d = allocLocal st
+            let _ = emit st (MBinary d op l r)
+            d
+  else
+    let d = allocLocal st
+    let _ = emit st (MBinary d op l r)
+    d
+
+fn synthesizeOrdCmpClosure : FnState -> @typ.Ty -> String -> Int ! [IoError]
+fn synthesizeOrdCmpClosure st elemTy envVar =
+  let _ = envVar
+  let (hasOrd, ordSym) = findImplMethodSymWs st.ctx.ws "Ord" elemTy "cmp"
+  if hasOrd then
+    makeFnWrapperClosure st ordSym 2
+  else
+    let csym = freshClosureSym st "tky_ord_cmp_"
+    let cSt = FnState {
+      ctx = st.ctx,
+      pkgId = st.pkgId,
+      imports = st.imports,
+      isClosure = true,
+      activeCapOpOrder = [],
+      nextLocal = @ref.new 0,
+      stmts = @mutableArray.new (),
+      vars = @mutableMap.new (),
+      varTys = @mutableMap.new (),
+      typeEnv = @mutableMap.new ()
+    }
+    let _ = emit cSt MSafepoint
+    let aL = allocLocal cSt
+    let _ = emit cSt (MAssignCopy aL (PParam 0))
+    let bL = allocLocal cSt
+    let _ = emit cSt (MAssignCopy bL (PParam 1))
+    match elemTy with
+      | @typ.TBigInt ->
+        let r = allocLocal cSt
+        let _ = emit cSt (MCallDirect r (numCoreSym st.ctx.ws "bigIntCompare") [aL, bL] "")
+        let _ = @mutableArray.push st.ctx.closures (MirClosureFn { symbol = csym, captureCount = 0, paramCount = 2, localsCount = @ref.get cSt.nextLocal, body = @mutableArray.toList cSt.stmts, retLocal = r })
+        let d = allocLocal st
+        let _ = emit st (MMakeClosure d csym [])
+        d
+      | @typ.TBigDecimal ->
+        let r = allocLocal cSt
+        let _ = emit cSt (MCallDirect r (numCoreSym st.ctx.ws "decimalCompare") [aL, bL] "")
+        let _ = @mutableArray.push st.ctx.closures (MirClosureFn { symbol = csym, captureCount = 0, paramCount = 2, localsCount = @ref.get cSt.nextLocal, body = @mutableArray.toList cSt.stmts, retLocal = r })
+        let d = allocLocal st
+        let _ = emit st (MMakeClosure d csym [])
+        d
+      | _ ->
+        let (isNum, nt) = typToMirNumTy elemTy
+        let isNonI64 = (
+          match nt with
+            | MnI64 -> false
+            | _ -> true
+        )
+        let ltL = allocLocal cSt
+        let gtL = allocLocal cSt
+        let _ =
+          if isNum && isNonI64 then
+            let _ = emit cSt (MNumBinary ltL nt @syn.OpLt aL bL)
+            emit cSt (MNumBinary gtL nt @syn.OpGt aL bL)
+          else
+            let _ = emit cSt (MBinary ltL @syn.OpLt aL bL)
+            emit cSt (MBinary gtL @syn.OpGt aL bL)
+        let negOneL = allocLocal cSt
+        let _ = emit cSt (MConstInt negOneL (-1))
+        let oneL = allocLocal cSt
+        let _ = emit cSt (MConstInt oneL 1)
+        let zeroL = allocLocal cSt
+        let _ = emit cSt (MConstInt zeroL 0)
+        let elseRes = allocLocal cSt
+        let eqZeroSub = [MConstInt zeroL 0]
+        let gtSub = [MConstInt oneL 1]
+        let _ = emit cSt (MIf gtL gtSub eqZeroSub elseRes oneL zeroL)
+        let outL = allocLocal cSt
+        let _ = emit cSt (MIf ltL [MConstInt negOneL (-1)] [] outL negOneL elseRes)
+        let _ = @mutableArray.push st.ctx.closures (MirClosureFn { symbol = csym, captureCount = 0, paramCount = 2, localsCount = @ref.get cSt.nextLocal, body = @mutableArray.toList cSt.stmts, retLocal = outL })
+        let d = allocLocal st
+        let _ = emit st (MMakeClosure d csym [])
+        d
+
+fn lowerSortCall : FnState -> Bool -> Bool -> List @syn.Expr -> @syn.Span -> String -> Int ! [IoError]
+fn lowerSortCall st isArray isSortBy args sp envVar =
+  let fnName = if isArray then "sortArrayBy" else "sortListBy"
+  let targetSym = numCoreSym st.ctx.ws fnName
+  if isSortBy then
+    let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+    let d = allocLocal st
+    let _ = emit st (MCallDirect d targetSym argLocals envVar)
+    d
+  else
+    let collL = lowerExpr st (@list.get args 0) envVar
+    let (hasT, collTy) = resolveLowerExprTy st (reqExprSpan (@list.get args 0))
+    let elemTy =
+      if hasT then
+        match collTy with
+          | @typ.TArray inner -> inner
+          | @typ.TList inner -> inner
+          | _ -> @typ.TInt
+      else
+        let (hasR, retTy) = resolveLowerExprTy st sp
+        if hasR then
+          match retTy with
+            | @typ.TArray inner -> inner
+            | @typ.TList inner -> inner
+            | _ -> @typ.TInt
+        else @typ.TInt
+    let cmpCl = synthesizeOrdCmpClosure st elemTy envVar
+    let d = allocLocal st
+    let _ = emit st (MCallDirect d targetSym [cmpCl, collL] envVar)
+    d
+
+fn lowerPkgImpls : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerPkgImpls ctx pkg names i n out =
+  if i >= n then ()
+  else
+    let imp = @mutableMap.getOr pkg.impls (@list.get names i) (@typ.dummyImpl ())
+    let _ = lowerImplMethods ctx pkg imp 0 (@list.len imp.methodNames) out
+    lowerPkgImpls ctx pkg names (i + 1) n out
+
+fn lowerImplMethods : LowerCtx -> @typ.CheckedPkg -> @typ.ImplInfo -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerImplMethods ctx pkg imp i n out =
+  if i >= n then ()
+  else
+    let sym = @list.get imp.methodSyms i
+    let body = @list.get imp.methodBodies i
+    let _ =
+      match body with
+        | @syn.ELam ps lamBody _ ->
+          let vars = @mutableMap.new ()
+          let varTys = @mutableMap.new ()
+          let _ = bindFnParams ps [] 0 (@list.len ps) vars varTys
+          let st = FnState {
+            ctx = ctx,
+            pkgId = pkg.pkgId,
+            imports = pkg.imports,
+            isClosure = false,
+            activeCapOpOrder = [],
+            nextLocal = @ref.new 0,
+            stmts = @mutableArray.new (),
+            vars = vars,
+            varTys = varTys,
+            typeEnv = @mutableMap.new ()
+          }
+          let _ = emit st MSafepoint
+          let ret = lowerExpr st lamBody ""
+          @mutableArray.push out (MirFn {
+            symbol = sym,
+            paramCount = @list.len ps,
+            localsCount = @ref.get st.nextLocal,
+            body = @mutableArray.toList st.stmts,
+            retLocal = ret
+          })
+        | _ ->
+          let st = FnState {
+            ctx = ctx,
+            pkgId = pkg.pkgId,
+            imports = pkg.imports,
+            isClosure = false,
+            activeCapOpOrder = [],
+            nextLocal = @ref.new 0,
+            stmts = @mutableArray.new (),
+            vars = @mutableMap.new (),
+            varTys = @mutableMap.new (),
+            typeEnv = @mutableMap.new ()
+          }
+          let _ = emit st MSafepoint
+          let ret = lowerExpr st body ""
+          @mutableArray.push out (MirFn {
+            symbol = sym,
+            paramCount = 0,
+            localsCount = @ref.get st.nextLocal,
+            body = @mutableArray.toList st.stmts,
+            retLocal = ret
+          })
+    lowerImplMethods ctx pkg imp (i + 1) n out
+
+fn drainMonoQueue : LowerCtx -> MutableArray MirFn -> Unit ! [IoError]
+fn drainMonoQueue ctx out =
+  drainMonoLoop ctx 0 out
+
+fn drainMonoLoop : LowerCtx -> Int -> MutableArray MirFn -> Unit ! [IoError]
+fn drainMonoLoop ctx idx out =
+  if idx >= @mutableArray.len ctx.monoQueue then ()
+  else
+    let item = @mutableArray.get ctx.monoQueue idx
+    let _ = lowerOneMonoFn ctx item out
+    drainMonoLoop ctx (idx + 1) out
+
+fn lowerOneMonoFn : LowerCtx -> MonoWorkItem -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerOneMonoFn ctx item out =
+  let pkg = @list.get ctx.ws.packages item.defPkg
+  let finfo = @mutableMap.getOr pkg.fns item.fnName (dummyFn ())
+  let typeEnv = @mutableMap.new ()
+  let _ = fillTypeEnv item.typeArgs 0 (@list.len item.typeArgs) typeEnv
+  let subParamTys = substTypeEnvList typeEnv finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+  let vars = @mutableMap.new ()
+  let varTys = @mutableMap.new ()
+  let _ = bindFnParams finfo.params subParamTys 0 (@list.len finfo.params) vars varTys
+  let st = FnState {
+    ctx = ctx,
+    pkgId = pkg.pkgId,
+    imports = pkg.imports,
+    isClosure = false,
+    activeCapOpOrder = [],
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = vars,
+    varTys = varTys,
+    typeEnv = typeEnv
+  }
+  let _ = emit st MSafepoint
+  let ret = lowerExpr st finfo.body ""
+  @mutableArray.push out (MirFn {
+    symbol = item.symbol,
+    paramCount = @list.len finfo.params,
+    localsCount = @ref.get st.nextLocal,
+    body = @mutableArray.toList st.stmts,
+    retLocal = ret
+  })
+
+fn fillTypeEnv : List (String, @typ.Ty) -> Int -> Int -> MutableMap String @typ.Ty -> Unit
+fn fillTypeEnv xs i n out =
+  if i >= n then ()
+  else
+    let (nm, t) = @list.get xs i
+    let _ = @mutableMap.set out nm t
+    fillTypeEnv xs (i + 1) n out

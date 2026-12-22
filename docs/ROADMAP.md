@@ -169,6 +169,20 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 - **Trade-offs / Risks:** Process-isolated multi-seed execution multiplies CI/CPU cost and adds flakiness/classification noise for equivalent mutants.
 - **Re-evaluation Trigger:** Systematic mutation-testing audits where triaging surviving mutants and rare seed-dependent failures manually becomes a recurring bottleneck.
 
+## 15. Quaternions, Matrices (`Mat2`/`Mat3`/`Mat4`/General) & Tensors
+
+- **Summary:** Add `Quaternion`, fixed-size matrices (`Mat2`, `Mat3`, `Mat4`), general dense/strided `Matrix`, and multi-dimensional `Tensor` types as future `std/math` or external library extensions built on the two-family polymorphic numeric system, portable SIMD, and `requires` dimension-refinement contracts.
+- **Why Deferred:** Scalar numeric polymorphism (`Int a` / `Frac a`), fixed-width unboxed lowering across all three backends, and the 3-tier numerical safety model establish the prerequisite foundation without enlarging the core standard library before vector/SIMD stabilization completes.
+- **Trade-offs / Risks:** Layout conventions (row-major vs column-major), slicing/aliasing under Perceus RC, and compile-time shape checking add API surface and optimization complexity.
+- **Re-evaluation Trigger:** Concrete graphics, physics, robotics, or scientific workloads built in Tsukuyomi requiring linear algebra primitives beyond scalar and small vector helpers.
+
+## 16. Polymorphic & Fast `F64` Complex Numbers (`Complex a` / `ComplexF64`)
+
+- **Summary:** Alongside the existing arbitrary-precision `BigDecimal`-backed `Complex`, add a high-throughput `F64` / polymorphic `Complex a` representation for FFT and signal processing, covering overflow-safe `hypot`, Smith scaled complex division, C99 Annex G-compliant branch cuts, and elementary functions (`exp`, `log`, `sqrt`).
+- **Why Deferred:** Preserving exact base-10 `Complex` semantics in `std/num` keeps current conformance clean while deferring binary IEEE 754 branch-cut edge-case tables and scaled division tuning until dedicated DSP/numeric demand arises.
+- **Trade-offs / Risks:** Binary complex division, overflow/underflow scaling, and signed-zero branch cuts around `±Infinity` and `NaN` require careful cross-backend differential verification on C11, Cranelift, and Wasm.
+- **Re-evaluation Trigger:** FFT, audio/DSP, control-theory, or numerical-simulation packages where `BigDecimal`-backed complex arithmetic becomes a performance bottleneck.
+
 ## Related Documentation
 
 - [Architecture Decision Index (`docs/DECISIONS.md`)](DECISIONS.md)

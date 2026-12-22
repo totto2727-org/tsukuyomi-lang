@@ -41,7 +41,10 @@ record LowerCtx {
   inRequiresGuard : Ref,
   nextClosureId : Ref,
   nextEnvId : Ref,
-  nextCpsVar : Ref
+  nextCpsVar : Ref,
+  monoQueue : MutableArray MonoWorkItem,
+  seenMono : MutableMap String Int,
+  unitPid : Int
 }
 
 fn covLineKeyMir : @syn.Span -> String
@@ -125,7 +128,8 @@ record FnState {
   nextLocal : Ref,
   stmts : MutableArray MirStmt,
   vars : MutableMap String MirPlace,
-  varTys : MutableMap String MirType
+  varTys : MutableMap String MirType,
+  typeEnv : MutableMap String @typ.Ty
 }
 
 fn dummySpan : Unit -> @syn.Span
@@ -156,7 +160,7 @@ fn dummyForeign : Unit -> @typ.ForeignFnInfo
 fn dummyForeign () = @typ.ForeignFnInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, abi = @syn.AbiC, isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), span = dummySpan () }
 
 fn dummyFn : Unit -> @typ.FnInfo
-fn dummyFn () = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan () }
+fn dummyFn () = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan (), traitBounds = [], polyLitObls = [], isMonoTemplate = false }
 
 fn clonePlaceMap : MutableMap String MirPlace -> MutableMap String MirPlace
 fn clonePlaceMap m =
@@ -462,6 +466,15 @@ fn tyToMirValTy : @typ.Ty -> MirValTy
 fn tyToMirValTy t =
   match t with
     | @typ.TInt -> MvInt
+    | @typ.TI8 -> MvI8
+    | @typ.TI16 -> MvI16
+    | @typ.TI32 -> MvI32
+    | @typ.TU8 -> MvU8
+    | @typ.TU16 -> MvU16
+    | @typ.TU32 -> MvU32
+    | @typ.TU64 -> MvU64
+    | @typ.TF32 -> MvF32
+    | @typ.TF64 -> MvF64
     | @typ.TBool -> MvBool
     | @typ.TUnit -> MvUnit
     | @typ.TString -> MvObj
@@ -1328,7 +1341,8 @@ fn subState st stmts vars varTys =
     nextLocal = st.nextLocal,
     stmts = stmts,
     vars = vars,
-    varTys = varTys
+    varTys = varTys,
+    typeEnv = st.typeEnv
   }
 
 fn lowerExprList : FnState -> List @syn.Expr -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError]
@@ -1559,10 +1573,19 @@ fn lowerExpr : FnState -> @syn.Expr -> String -> Int ! [IoError]
 fn lowerExpr st expr envVar =
   let _ = emitLineCov st (reqExprSpan expr)
   match expr with
-    | @syn.EInt v _ ->
-      let d = allocLocal st
-      let _ = emit st (MConstInt d v)
-      d
+    | @syn.EInt v sp ->
+      let (hasT, ty) = resolveLowerExprTy st sp
+      if hasT then lowerIntLitWithTy st false (@int.toString v) ty envVar
+      else
+        let d = allocLocal st
+        let _ = emit st (MConstInt d v)
+        d
+    | @syn.EIntBig dec sp ->
+      let (hasT, ty) = resolveLowerExprTy st sp
+      lowerIntLitWithTy st false dec (if hasT then ty else @typ.TBigInt) envVar
+    | @syn.EFloat raw sp ->
+      let (hasT, ty) = resolveLowerExprTy st sp
+      lowerFloatLitWithTy st false raw raw (if hasT then ty else @typ.TF64) envVar
     | @syn.EBool b _ ->
       let d = allocLocal st
       let _ = emit st (MConstBool d b)
@@ -1628,11 +1651,8 @@ fn lowerExpr st expr envVar =
         lowerExpr st inner envVar
     | @syn.EField target fname _ -> lowerFieldAccess st target fname envVar
     | @syn.EApp callee args _ -> lowerApp st callee args envVar
-    | @syn.EUnary op inner _ ->
-      let v = lowerExpr st inner envVar
-      let d = allocLocal st
-      let _ = emit st (MUnary d op v)
-      d
+    | @syn.EUnary op inner sp ->
+      lowerNumericUnary st op inner sp envVar
     | @syn.EBinary op lhs rhs sp ->
       match op with
         | @syn.OpAnd ->
@@ -1664,11 +1684,7 @@ fn lowerExpr st expr envVar =
           let _ = emit st (MIf l (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
           d
         | _ ->
-          let l = lowerExpr st lhs envVar
-          let r = lowerExpr st rhs envVar
-          let d = allocLocal st
-          let _ = emit st (MBinary d op l r)
-          d
+          lowerNumericBinary st op lhs rhs sp envVar
     | @syn.EIf cond thenE elseE sp ->
       let c = lowerExpr st cond envVar
       let savedVars = clonePlaceMap st.vars
@@ -1765,7 +1781,12 @@ fn lowerVar st q envVar =
           else
             if @mutableMap.has pkg.fns q.name then
               let finfo = @mutableMap.getOr pkg.fns q.name (dummyFn ())
-              makeFnWrapperClosure st (fnSymbol pid q.name) (@list.len finfo.params)
+              if @list.len finfo.params == 0 && @list.len finfo.paramTys == 0 then
+                let d = allocLocal st
+                let _ = emit st (MCallDirect d (fnSymbol pid q.name) [] envVar)
+                d
+              else
+                makeFnWrapperClosure st (fnSymbol pid q.name) (@list.len finfo.params)
             else
               lowerVarPreludeCtor st q
     else
@@ -1899,19 +1920,37 @@ fn lookupFieldIndex ctx rpid rname fname =
 
 fn lowerFieldAccess : FnState -> @syn.Expr -> String -> String -> Int ! [IoError]
 fn lowerFieldAccess st target fname envVar =
-  let ty = inferExprType st target
-  let tl = lowerExpr st target envVar
-  let idx =
-    match ty with
-      | MtNamed rpid rname -> lookupFieldIndex st.ctx rpid rname fname
-      | MtApplied rpid rname _ -> lookupFieldIndex st.ctx rpid rname fname
-      | MtAnonRecord fields ->
-        let (fidx, _) = findMirAnonField fields fname 0 (@list.len fields)
-        if fidx >= 0 then fidx else findFieldIndexFallbackForState st fname
-      | _ -> findFieldIndexFallbackForState st fname
-  let d = allocLocal st
-  let _ = emit st (MBoxGet d tl idx)
-  d
+  if @typ.isDecDigitsStr fname then
+    let tl = lowerExpr st target envVar
+    let d = allocLocal st
+    let _ = emit st (MBoxGet d tl (@str.parseInt fname))
+    d
+  else
+    let (hasExact, exactTy) = resolveLowerExprTy st (reqExprSpan target)
+    let exactIdx =
+      if hasExact then
+        match exactTy with
+          | @typ.TBigInt ->
+            if fname == "negative" then 0 else if fname == "limbs" then 1 else -1
+          | @typ.TBigDecimal ->
+            if fname == "value" then 0 else if fname == "scale" then 1 else -1
+          | _ -> -1
+      else -1
+    let tl = lowerExpr st target envVar
+    let idx =
+      if exactIdx >= 0 then exactIdx
+      else
+        let ty = inferExprType st target
+        match ty with
+          | MtNamed rpid rname -> lookupFieldIndex st.ctx rpid rname fname
+          | MtApplied rpid rname _ -> lookupFieldIndex st.ctx rpid rname fname
+          | MtAnonRecord fields ->
+            let (fidx, _) = findMirAnonField fields fname 0 (@list.len fields)
+            if fidx >= 0 then fidx else findFieldIndexFallbackForState st fname
+          | _ -> findFieldIndexFallbackForState st fname
+    let d = allocLocal st
+    let _ = emit st (MBoxGet d tl idx)
+    d
 
 fn zipForeignArgs : List Int -> List @typ.Ty -> Int -> Int -> MutableArray MirForeignArg -> List MirForeignArg
 fn zipForeignArgs locals tys i n out =
@@ -1925,29 +1964,49 @@ fn zipForeignArgs locals tys i n out =
 fn lowerApp : FnState -> @syn.Expr -> List @syn.Expr -> String -> Int ! [IoError]
 fn lowerApp st callee args envVar =
   match callee with
-    | @syn.ECapOp cap op _ ->
-      let pid = resolvePkg st cap.alias
-      let pkg = @list.get st.ctx.ws.packages pid
-      if op == "decode" && @mutableMap.has pkg.refinements cap.name then
-        let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
-        let d = allocLocal st
-        let _ = emit st (MCallDirect d (decodeSymbol pid cap.name) argLocals envVar)
-        d
+    | @syn.ECapOp cap op sp ->
+      if @str.len cap.alias == 0 && (cap.name == "Array" || cap.name == "List") && (op == "sort" || op == "sortBy") then
+        lowerSortCall st (cap.name == "Array") (op == "sortBy") args sp envVar
       else
-        let cl = lowerExpr st callee envVar
-        let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
-        let d = allocLocal st
-        let _ = emit st (MCallClosure d cl argLocals envVar)
-        d
+        let pid = resolvePkg st cap.alias
+        let pkg = @list.get st.ctx.ws.packages pid
+        if op == "decode" && @mutableMap.has pkg.refinements cap.name then
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallDirect d (decodeSymbol pid cap.name) argLocals envVar)
+          d
+        else
+          let cl = lowerExpr st callee envVar
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallClosure d cl argLocals envVar)
+          d
     | @syn.EVar q ->
       if @str.len q.alias > 0 && isBuiltinAlias q.alias then
-        let bName =
-          if q.alias == "map" then "imap." ++ q.name
-          else q.alias ++ "." ++ q.name
-        let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
-        let d = allocLocal st
-        let _ = emit st (MCallBuiltin d bName argLocals envVar)
-        d
+        if (q.alias == "array" || q.alias == "list") && (q.name == "sort" || q.name == "sortBy") then
+          lowerSortCall st (q.alias == "array") (q.name == "sortBy") args q.span envVar
+        else if q.alias == "numrt" && q.name == "cast" && @list.len args == 1 then
+          let arg0 = @list.get args 0
+          let srcL = lowerExpr st arg0 envVar
+          let (hasSrc, srcTyp) = resolveLowerExprTy st (reqExprSpan arg0)
+          let (hasDst, rawDstTyp) = resolveLowerExprTy st q.span
+          let dstTyp =
+            match rawDstTyp with
+              | @typ.TFn _ r _ -> r
+              | _ -> rawDstTyp
+          let (_, srcNt) = if hasSrc then typToMirNumTy srcTyp else (false, MnI64)
+          let (_, dstNt) = if hasDst then typToMirNumTy dstTyp else (false, MnI64)
+          let d = allocLocal st
+          let _ = emit st (MNumCast d srcNt dstNt srcL)
+          d
+        else
+          let bName =
+            if q.alias == "map" then "imap." ++ q.name
+            else q.alias ++ "." ++ q.name
+          let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let d = allocLocal st
+          let _ = emit st (MCallBuiltin d bName argLocals envVar)
+          d
       else
         if @str.len q.alias == 0 && @mutableMap.has st.vars q.name then
           let cl = lowerVar st q envVar
@@ -2002,7 +2061,19 @@ fn lowerApp st callee args envVar =
                   let finfo = @mutableMap.getOr pkg.fns q.name (dummyFn ())
                   let np = @list.len finfo.paramTys
                   let fnArity = @list.len finfo.params
-                  let targetSym = fnSymbol pid q.name
+                  let targetSym =
+                    if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 then
+                      let callPkg = if st.pkgId >= 0 && st.pkgId < @list.len st.ctx.ws.packages then @list.get st.ctx.ws.packages st.pkgId else pkg
+                      let cKey = @typ.exprLocKey q.span
+                      let dummyCi = @typ.CallInstInfo { key = "", calleePkg = -1, calleeName = "", typeArgs = [], span = dummySpan () }
+                      if @mutableMap.has callPkg.callInsts cKey then
+                        let ci = @mutableMap.getOr callPkg.callInsts cKey dummyCi
+                        let subArgs = substCallInstArgs st.typeEnv ci.typeArgs 0 (@list.len ci.typeArgs) (@mutableArray.new ())
+                        enqueueMonoCall st.ctx pid q.name subArgs
+                      else
+                        fnSymbol pid q.name
+                    else
+                      fnSymbol pid q.name
                   if fnHasComptimeParam finfo.paramTys 0 np then
                     let (folded, foldedL) = tryLowerComptimeCall st pid q.name finfo args
                     if folded then foldedL
@@ -2079,7 +2150,8 @@ fn lowerLambda st params body =
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = clVars,
-    varTys = clTys
+    varTys = clTys,
+    typeEnv = st.typeEnv
   }
   let _ = emit cSt MSafepoint
   let ret = lowerExpr cSt body ""
@@ -2171,7 +2243,8 @@ fn buildOneShotGuardClosure st kLocal =
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = @mutableMap.new (),
-    varTys = @mutableMap.new ()
+    varTys = @mutableMap.new (),
+    typeEnv = st.typeEnv
   }
   let _ = emit cSt MSafepoint
   let argL = allocLocal cSt
@@ -2242,7 +2315,8 @@ fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = clVars,
-    varTys = clTys
+    varTys = clTys,
+    typeEnv = st.typeEnv
   }
   let _ = emit cSt MSafepoint
   let argLocal = allocLocal cSt
@@ -2476,7 +2550,8 @@ fn lowerHandleOpClosure st arm =
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = clVars,
-    varTys = clTys
+    varTys = clTys,
+    typeEnv = st.typeEnv
   }
   let _ = emit cSt MSafepoint
   let ret = lowerExpr cSt arm.body ""
@@ -3325,7 +3400,8 @@ fn lowerPkgRefinements ctx pkg names i n out =
       nextLocal = @ref.new 0,
       stmts = @mutableArray.new (),
       vars = vars,
-      varTys = @mutableMap.new ()
+      varTys = @mutableMap.new (),
+      typeEnv = @mutableMap.new ()
     }
     let _ = emit st MSafepoint
     let _ = emitLineCov st refi.span
@@ -3377,7 +3453,8 @@ fn lowerPkgLayers ctx pkg names i n out =
       nextLocal = @ref.new 0,
       stmts = @mutableArray.new (),
       vars = @mutableMap.new (),
-      varTys = @mutableMap.new ()
+      varTys = @mutableMap.new (),
+      typeEnv = @mutableMap.new ()
     }
     let lay =
       match linfo.kind with
@@ -3454,6 +3531,8 @@ fn reqExprSpan : @syn.Expr -> @syn.Span
 fn reqExprSpan e =
   match e with
     | @syn.EInt _ sp -> sp
+    | @syn.EIntBig _ sp -> sp
+    | @syn.EFloat _ sp -> sp
     | @syn.EBool _ sp -> sp
     | @syn.EStr _ sp -> sp
     | @syn.EUnit sp -> sp
@@ -3514,6 +3593,8 @@ fn formatReqCondition : @syn.Expr -> String
 fn formatReqCondition e =
   match e with
     | @syn.EInt n _ -> @int.toString n
+    | @syn.EIntBig dec _ -> dec
+    | @syn.EFloat raw _ -> raw
     | @syn.EBool b _ -> if b then "true" else "false"
     | @syn.EStr s _ -> "\"" ++ s ++ "\""
     | @syn.EUnit _ -> "()"
@@ -3558,6 +3639,11 @@ fn emitRequiresGuards st finfo reqs i n =
 fn lowerOnePkgFn : LowerCtx -> @typ.CheckedPkg -> String -> MutableArray MirFn -> Unit ! [IoError]
 fn lowerOnePkgFn ctx pkg fname out =
   let finfo = @mutableMap.getOr pkg.fns fname (dummyFn ())
+  if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 then ()
+  else lowerOnePkgFnConcrete ctx pkg fname finfo out
+
+fn lowerOnePkgFnConcrete : LowerCtx -> @typ.CheckedPkg -> String -> @typ.FnInfo -> MutableArray MirFn -> Unit ! [IoError]
+fn lowerOnePkgFnConcrete ctx pkg fname finfo out =
   let vars = @mutableMap.new ()
   let varTys = @mutableMap.new ()
   let _ = bindFnParams finfo.params finfo.paramTys 0 (@list.len finfo.params) vars varTys
@@ -3607,7 +3693,8 @@ fn lowerOnePkgFn ctx pkg fname out =
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = vars,
-    varTys = varTys
+    varTys = varTys,
+    typeEnv = @mutableMap.new ()
   }
   let _ = emit st MSafepoint
   let _ = emitLineCov st finfo.span
@@ -3650,6 +3737,7 @@ fn lowerPackages ctx pkgs i n fns cSrcs nLibs entry =
     let _ = lowerPkgRefinements ctx pkg pkg.refinementNames 0 (@list.len pkg.refinementNames) fns
     let _ = lowerPkgSchemas ctx pkg fns
     let _ = lowerPkgLayers ctx pkg pkg.layerNames 0 (@list.len pkg.layerNames) fns
+    let _ = lowerPkgImpls ctx pkg pkg.implNames 0 (@list.len pkg.implNames) fns
     let _ = lowerPkgFns ctx pkg pkg.fnNames 0 (@list.len pkg.fnNames) fns
     let nextEntry =
       if pkg.isMain && @mutableMap.has pkg.fns "main" then fnSymbol pkg.pkgId "main"
@@ -3672,7 +3760,8 @@ fn lowerTests ctx tests i n fns entryStmts nextL =
       nextLocal = @ref.new 0,
       stmts = @mutableArray.new (),
       vars = @mutableMap.new (),
-      varTys = @mutableMap.new ()
+      varTys = @mutableMap.new (),
+      typeEnv = @mutableMap.new ()
     }
     let _ = emit st MSafepoint
     let ret = lowerExpr st t.body ""
@@ -3825,7 +3914,10 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
     inRequiresGuard = @ref.new 0,
     nextClosureId = @ref.new 0,
     nextEnvId = @ref.new 0,
-    nextCpsVar = @ref.new 0
+    nextCpsVar = @ref.new 0,
+    monoQueue = @mutableArray.new (),
+    seenMono = @mutableMap.new (),
+    unitPid = pkg.pkgId
   }
   let allFnsVec = @mutableArray.new ()
   let cSrcs = @mutableArray.new ()
@@ -3839,7 +3931,9 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
   let _ = lowerPkgRefinements ctx pkg pkg.refinementNames 0 (@list.len pkg.refinementNames) allFnsVec
   let _ = lowerPkgSchemas ctx pkg allFnsVec
   let _ = lowerPkgLayers ctx pkg pkg.layerNames 0 (@list.len pkg.layerNames) allFnsVec
+  let _ = lowerPkgImpls ctx pkg pkg.implNames 0 (@list.len pkg.implNames) allFnsVec
   let _ = lowerPkgFns ctx pkg pkg.fnNames 0 (@list.len pkg.fnNames) allFnsVec
+  let _ = drainMonoQueue ctx allFnsVec
   let hasMain = pkg.isMain && @mutableMap.has pkg.fns "main"
   let mainSym = if hasMain then fnSymbol pkg.pkgId "main" else ""
   let mainPc = if hasMain then findFnParamCount allFnsVec 0 (@mutableArray.len allFnsVec) mainSym else 0
@@ -4067,7 +4161,10 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       inRequiresGuard = @ref.new 0,
       nextClosureId = @ref.new (@ref.get baseCtx.nextClosureId),
       nextEnvId = @ref.new (@ref.get baseCtx.nextEnvId),
-      nextCpsVar = @ref.new (@ref.get baseCtx.nextCpsVar)
+      nextCpsVar = @ref.new (@ref.get baseCtx.nextCpsVar),
+      monoQueue = @mutableArray.fromList (@mutableArray.toList baseCtx.monoQueue),
+      seenMono = cloneIntMap baseCtx.seenMono,
+      unitPid = -1
     }
     let batchFnsVec = @mutableArray.fromList baseFns
     let entrySym = "tky_entry_tests"
@@ -4076,6 +4173,7 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
     let _ = emitEntryCovInit estmts nextL baseCtx.covPlan
     let _ = lowerTests batchCtx batchTests 0 (@list.len batchTests) batchFnsVec estmts nextL
     let _ = emitEntryCovDump estmts nextL baseCtx.covPlan batchIdx
+    let _ = drainMonoQueue batchCtx batchFnsVec
     let unitL = @ref.get nextL
     let _ = @ref.set nextL (unitL + 1)
     let _ = @mutableArray.push estmts (MConstUnit unitL)
@@ -4134,7 +4232,10 @@ pub fn lowerWorkspaceTestBatchesWithCoverage ws batchSize covPlan =
       inRequiresGuard = @ref.new 0,
       nextClosureId = @ref.new 0,
       nextEnvId = @ref.new 0,
-      nextCpsVar = @ref.new 0
+      nextCpsVar = @ref.new 0,
+      monoQueue = @mutableArray.new (),
+      seenMono = @mutableMap.new (),
+      unitPid = -1
     }
     let baseFnsVec = @mutableArray.new ()
     let baseCSrcsVec = @mutableArray.new ()
@@ -4176,12 +4277,16 @@ fn lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms covPlan =
     inRequiresGuard = @ref.new 0,
     nextClosureId = @ref.new 0,
     nextEnvId = @ref.new 0,
-    nextCpsVar = @ref.new 0
+    nextCpsVar = @ref.new 0,
+    monoQueue = @mutableArray.new (),
+    seenMono = @mutableMap.new (),
+    unitPid = -1
   }
   let allFnsVec = @mutableArray.new ()
   let cSrcs = @mutableArray.new ()
   let nLibs = @mutableArray.new ()
   let rawMain = lowerPackages ctx ws.packages 0 (@list.len ws.packages) allFnsVec cSrcs nLibs ""
+  let _ = drainMonoQueue ctx allFnsVec
   let entry =
     match mode with
       | ModeLibrary -> ""
@@ -4202,6 +4307,7 @@ fn lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms covPlan =
           body = @mutableArray.toList estmts,
           retLocal = unitL
         })
+        let _ = drainMonoQueue ctx allFnsVec
         entrySym
       | _ ->
         if @str.len rawMain == 0 then
@@ -4349,6 +4455,17 @@ fn collectSimpleStmtUsesDef s =
           | _ -> ()
       (@mutableArray.toList out, dst)
     | MConstInt dst _ -> ([], dst)
+    | MConstNum dst _ _ -> ([], dst)
+    | MNumUnary dst _ _ x ->
+      let _ = pushUniqueUse out seen x
+      (@mutableArray.toList out, dst)
+    | MNumBinary dst _ _ l r ->
+      let _ = pushUniqueUse out seen l
+      let _ = pushUniqueUse out seen r
+      (@mutableArray.toList out, dst)
+    | MNumCast dst _ _ x ->
+      let _ = pushUniqueUse out seen x
+      (@mutableArray.toList out, dst)
     | MConstBool dst _ -> ([], dst)
     | MConstStr dst _ -> ([], dst)
     | MConstUnit dst -> ([], dst)

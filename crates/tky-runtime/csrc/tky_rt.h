@@ -26,7 +26,10 @@ typedef enum {
     TKY_TAG_UNIT = 0,
     TKY_TAG_INT  = 1,
     TKY_TAG_BOOL = 2,
-    TKY_TAG_OBJ  = 3
+    TKY_TAG_OBJ  = 3,
+    TKY_TAG_F64  = 4,
+    TKY_TAG_F32  = 5,
+    TKY_TAG_UINT = 6
 } TkyTag;
 
 typedef enum {
@@ -96,10 +99,15 @@ typedef struct {
     uint32_t _pad;
     union {
         int64_t i64;
+        uint64_t u64;
+        double f64;
+        float f32;
         bool b;
         TkyObjHeader* obj;
     };
 } TkyVal;
+
+_Static_assert(sizeof(TkyVal) == 16, "TkyVal must remain 16 bytes");
 
 /* Uniform Box, Vec (Array / MutableArray), and Buf (MutableBuffer) layouts exposed for inline fast paths */
 typedef struct {
@@ -194,6 +202,55 @@ static inline TkyVal tky_int(int64_t x) {
     v._pad = 0;
     v.i64 = x;
     return v;
+}
+
+static inline TkyVal tky_uint(uint64_t x) {
+    TkyVal v;
+    v.tag = TKY_TAG_UINT;
+    v._pad = 0;
+    v.u64 = x;
+    return v;
+}
+
+static inline TkyVal tky_f64(double x) {
+    TkyVal v;
+    v.tag = TKY_TAG_F64;
+    v._pad = 0;
+    v.f64 = x;
+    return v;
+}
+
+static inline TkyVal tky_f32(float x) {
+    TkyVal v;
+    v.tag = TKY_TAG_F32;
+    v._pad = 0;
+    v.u64 = 0;
+    v.f32 = x;
+    return v;
+}
+
+static inline double tky_f64_from_bits(uint64_t bits) {
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+static inline uint64_t tky_f64_to_bits(double d) {
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return bits;
+}
+
+static inline float tky_f32_from_bits(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static inline uint32_t tky_f32_to_bits(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
 }
 
 static inline TkyVal tky_bool(bool b) {
@@ -359,6 +416,168 @@ static inline int64_t tky_mod_i64_nonzero(int64_t a, int64_t b) {
     }
     return a % b;
 }
+
+static inline int32_t tky_div_i32_checked(int32_t a, int32_t b) {
+    if (__builtin_expect(b == 0 || (a == INT32_MIN && b == -1), 0)) {
+        tky_div_zero_trap();
+    }
+    return a / b;
+}
+
+static inline int32_t tky_mod_i32_checked(int32_t a, int32_t b) {
+    if (__builtin_expect(b == 0, 0)) {
+        tky_div_zero_trap();
+    }
+    if (__builtin_expect(a == INT32_MIN && b == -1, 0)) {
+        return 0;
+    }
+    return a % b;
+}
+
+static inline int16_t tky_div_i16_checked(int16_t a, int16_t b) {
+    if (__builtin_expect(b == 0 || (a == INT16_MIN && b == -1), 0)) {
+        tky_div_zero_trap();
+    }
+    return (int16_t)((int32_t)a / (int32_t)b);
+}
+
+static inline int16_t tky_mod_i16_checked(int16_t a, int16_t b) {
+    if (__builtin_expect(b == 0, 0)) {
+        tky_div_zero_trap();
+    }
+    if (__builtin_expect(a == INT16_MIN && b == -1, 0)) {
+        return 0;
+    }
+    return (int16_t)((int32_t)a % (int32_t)b);
+}
+
+static inline int8_t tky_div_i8_checked(int8_t a, int8_t b) {
+    if (__builtin_expect(b == 0 || (a == INT8_MIN && b == -1), 0)) {
+        tky_div_zero_trap();
+    }
+    return (int8_t)((int32_t)a / (int32_t)b);
+}
+
+static inline int8_t tky_mod_i8_checked(int8_t a, int8_t b) {
+    if (__builtin_expect(b == 0, 0)) {
+        tky_div_zero_trap();
+    }
+    if (__builtin_expect(a == INT8_MIN && b == -1, 0)) {
+        return 0;
+    }
+    return (int8_t)((int32_t)a % (int32_t)b);
+}
+
+static inline uint64_t tky_div_u64_checked(uint64_t a, uint64_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return a / b;
+}
+
+static inline uint64_t tky_mod_u64_checked(uint64_t a, uint64_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return a % b;
+}
+
+static inline uint32_t tky_div_u32_checked(uint32_t a, uint32_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return a / b;
+}
+
+static inline uint32_t tky_mod_u32_checked(uint32_t a, uint32_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return a % b;
+}
+
+static inline uint16_t tky_div_u16_checked(uint16_t a, uint16_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return (uint16_t)((uint32_t)a / (uint32_t)b);
+}
+
+static inline uint16_t tky_mod_u16_checked(uint16_t a, uint16_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return (uint16_t)((uint32_t)a % (uint32_t)b);
+}
+
+static inline uint8_t tky_div_u8_checked(uint8_t a, uint8_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return (uint8_t)((uint32_t)a / (uint32_t)b);
+}
+
+static inline uint8_t tky_mod_u8_checked(uint8_t a, uint8_t b) {
+    if (__builtin_expect(b == 0U, 0)) {
+        tky_div_zero_trap();
+    }
+    return (uint8_t)((uint32_t)a % (uint32_t)b);
+}
+
+/* ---- Saturating Float <-> Int Conversions & IEEE 754 Math Helpers ---- */
+
+int64_t tky_f64_to_i64_sat(double x);
+uint64_t tky_f64_to_u64_sat(double x);
+int32_t tky_f64_to_i32_sat(double x);
+uint32_t tky_f64_to_u32_sat(double x);
+int64_t tky_f32_to_i64_sat(float x);
+uint64_t tky_f32_to_u64_sat(float x);
+int32_t tky_f32_to_i32_sat(float x);
+uint32_t tky_f32_to_u32_sat(float x);
+double tky_f64_floor(double x);
+double tky_f64_ceil(double x);
+double tky_f64_round(double x);
+double tky_f64_trunc(double x);
+double tky_f64_abs(double x);
+double tky_f64_sqrt(double x);
+double tky_f64_min(double a, double b);
+double tky_f64_max(double a, double b);
+bool tky_f64_is_nan(double x);
+bool tky_f64_is_inf(double x);
+bool tky_f64_is_finite(double x);
+float tky_f32_floor(float x);
+float tky_f32_ceil(float x);
+float tky_f32_round(float x);
+float tky_f32_trunc(float x);
+float tky_f32_abs(float x);
+float tky_f32_sqrt(float x);
+float tky_f32_min(float a, float b);
+float tky_f32_max(float a, float b);
+bool tky_f32_is_nan(float x);
+bool tky_f32_is_inf(float x);
+bool tky_f32_is_finite(float x);
+TkyVal tky_u64_to_string(uint64_t x);
+TkyVal tky_f64_to_string(double x);
+TkyVal tky_f64_to_json_string(double x);
+double tky_f64_parse(TkyVal s);
+TkyVal tky_f32_to_string(float x);
+TkyVal tky_f32_to_json_string(float x);
+float tky_f32_parse(TkyVal s);
+void tky_cl_u64_to_string(TkyVal* dst, uint64_t x);
+void tky_cl_f64_to_string(TkyVal* dst, double x);
+void tky_cl_f64_to_json_string(TkyVal* dst, double x);
+double tky_cl_f64_parse(const TkyVal* s);
+void tky_cl_f32_to_string(TkyVal* dst, float x);
+void tky_cl_f32_to_json_string(TkyVal* dst, float x);
+float tky_cl_f32_parse(const TkyVal* s);
+int64_t tky_cl_f64_to_i64_sat(double x);
+uint64_t tky_cl_f64_to_u64_sat(double x);
+int32_t tky_cl_f64_to_i32_sat(double x);
+uint32_t tky_cl_f64_to_u32_sat(double x);
+int64_t tky_cl_f32_to_i64_sat(float x);
+uint64_t tky_cl_f32_to_u64_sat(float x);
+int32_t tky_cl_f32_to_i32_sat(float x);
+uint32_t tky_cl_f32_to_u32_sat(float x);
 
 /* ---- Heap Object Constructors & Accessors ---- */
 

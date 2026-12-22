@@ -15,6 +15,7 @@
 #include <sys/random.h>
 #endif
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
@@ -1600,6 +1601,9 @@ bool tky_val_eq(TkyVal a, TkyVal b) {
     switch (a.tag) {
         case TKY_TAG_UNIT: return true;
         case TKY_TAG_INT:  return a.i64 == b.i64;
+        case TKY_TAG_UINT: return a.u64 == b.u64;
+        case TKY_TAG_F64:  return a.f64 == b.f64;
+        case TKY_TAG_F32:  return a.f32 == b.f32;
         case TKY_TAG_BOOL: return a.b == b.b;
         case TKY_TAG_OBJ: {
             if (a.obj == b.obj) return true;
@@ -3901,6 +3905,15 @@ void tky_test_assert_eq(TkyVal a, TkyVal b) {
         } else if (a.tag == TKY_TAG_INT && b.tag == TKY_TAG_INT) {
             fprintf(stderr, "TEST ASSERTION FAILED: expected %" PRId64 " != actual %" PRId64 "\n",
                     a.i64, b.i64);
+        } else if (a.tag == TKY_TAG_UINT && b.tag == TKY_TAG_UINT) {
+            fprintf(stderr, "TEST ASSERTION FAILED: expected %" PRIu64 " != actual %" PRIu64 "\n",
+                    a.u64, b.u64);
+        } else if (a.tag == TKY_TAG_F64 && b.tag == TKY_TAG_F64) {
+            fprintf(stderr, "TEST ASSERTION FAILED: expected %.17g != actual %.17g\n",
+                    a.f64, b.f64);
+        } else if (a.tag == TKY_TAG_F32 && b.tag == TKY_TAG_F32) {
+            fprintf(stderr, "TEST ASSERTION FAILED: expected %.9g != actual %.9g\n",
+                    (double)a.f32, (double)b.f32);
         } else if (a.tag == TKY_TAG_BOOL && b.tag == TKY_TAG_BOOL) {
             fprintf(stderr, "TEST ASSERTION FAILED: expected %s != actual %s\n",
                     a.b ? "true" : "false", b.b ? "true" : "false");
@@ -4405,8 +4418,25 @@ static uint32_t tky_val_hash(TkyVal v) {
     switch (v.tag) {
         case TKY_TAG_UNIT:
             return 0x9e3779b9U;
-        case TKY_TAG_INT: {
-            uint64_t x = (uint64_t)v.i64;
+        case TKY_TAG_INT:
+        case TKY_TAG_UINT: {
+            uint64_t x = v.u64;
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            x = x ^ (x >> 31);
+            return (uint32_t)(x ^ (x >> 32));
+        }
+        case TKY_TAG_F64: {
+            double d = (v.f64 == 0.0) ? 0.0 : v.f64;
+            uint64_t x = tky_f64_to_bits(d);
+            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+            x = x ^ (x >> 31);
+            return (uint32_t)(x ^ (x >> 32));
+        }
+        case TKY_TAG_F32: {
+            float f = (v.f32 == 0.0f) ? 0.0f : v.f32;
+            uint64_t x = (uint64_t)tky_f32_to_bits(f);
             x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
             x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
             x = x ^ (x >> 31);
@@ -4456,6 +4486,12 @@ static int tky_val_cmp_impl(TkyVal a, TkyVal b) {
             return 0;
         case TKY_TAG_INT:
             return a.i64 < b.i64 ? -1 : (a.i64 > b.i64 ? 1 : 0);
+        case TKY_TAG_UINT:
+            return a.u64 < b.u64 ? -1 : (a.u64 > b.u64 ? 1 : 0);
+        case TKY_TAG_F64:
+            return a.f64 < b.f64 ? -1 : (a.f64 > b.f64 ? 1 : 0);
+        case TKY_TAG_F32:
+            return a.f32 < b.f32 ? -1 : (a.f32 > b.f32 ? 1 : 0);
         case TKY_TAG_BOOL:
             return (int)a.b - (int)b.b;
         case TKY_TAG_OBJ: {
@@ -6788,6 +6824,190 @@ int64_t tky_rt_maybe_auto_prune(const char* root, int64_t max_bytes, int64_t tmp
     (void)tky_rt_prune_cache(root, max_bytes, 0, tmp_min_age_secs);
     return 1;
 }
+
+/* ---- Numeric Conversions, IEEE 754 Math & Formatting Helpers ---- */
+
+int64_t tky_f64_to_i64_sat(double x) {
+    if (isnan(x)) return 0;
+    if (x >= 9223372036854775808.0) return INT64_MAX;
+    if (x <= -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)x;
+}
+
+uint64_t tky_f64_to_u64_sat(double x) {
+    if (isnan(x) || x <= 0.0) return 0U;
+    if (x >= 18446744073709551616.0) return UINT64_MAX;
+    return (uint64_t)x;
+}
+
+int32_t tky_f64_to_i32_sat(double x) {
+    if (isnan(x)) return 0;
+    if (x >= 2147483647.0) return INT32_MAX;
+    if (x <= -2147483648.0) return INT32_MIN;
+    return (int32_t)x;
+}
+
+uint32_t tky_f64_to_u32_sat(double x) {
+    if (isnan(x) || x <= 0.0) return 0U;
+    if (x >= 4294967295.0) return UINT32_MAX;
+    return (uint32_t)x;
+}
+
+int64_t tky_f32_to_i64_sat(float x) {
+    return tky_f64_to_i64_sat((double)x);
+}
+
+uint64_t tky_f32_to_u64_sat(float x) {
+    return tky_f64_to_u64_sat((double)x);
+}
+
+int32_t tky_f32_to_i32_sat(float x) {
+    return tky_f64_to_i32_sat((double)x);
+}
+
+uint32_t tky_f32_to_u32_sat(float x) {
+    return tky_f64_to_u32_sat((double)x);
+}
+
+double tky_f64_floor(double x) { return floor(x); }
+double tky_f64_ceil(double x) { return ceil(x); }
+double tky_f64_round(double x) { return round(x); }
+double tky_f64_trunc(double x) { return trunc(x); }
+double tky_f64_abs(double x) { return fabs(x); }
+double tky_f64_sqrt(double x) { return sqrt(x); }
+double tky_f64_min(double a, double b) {
+    if (isnan(a) || isnan(b)) return NAN;
+    if (a == 0.0 && b == 0.0) {
+        return ((tky_f64_to_bits(a) | tky_f64_to_bits(b)) >> 63) ? -0.0 : 0.0;
+    }
+    return a < b ? a : b;
+}
+double tky_f64_max(double a, double b) {
+    if (isnan(a) || isnan(b)) return NAN;
+    if (a == 0.0 && b == 0.0) {
+        return ((tky_f64_to_bits(a) & tky_f64_to_bits(b)) >> 63) ? -0.0 : 0.0;
+    }
+    return a > b ? a : b;
+}
+bool tky_f64_is_nan(double x) { return isnan(x) != 0; }
+bool tky_f64_is_inf(double x) { return isinf(x) != 0; }
+bool tky_f64_is_finite(double x) { return isfinite(x) != 0; }
+
+float tky_f32_floor(float x) { return floorf(x); }
+float tky_f32_ceil(float x) { return ceilf(x); }
+float tky_f32_round(float x) { return roundf(x); }
+float tky_f32_trunc(float x) { return truncf(x); }
+float tky_f32_abs(float x) { return fabsf(x); }
+float tky_f32_sqrt(float x) { return sqrtf(x); }
+float tky_f32_min(float a, float b) {
+    if (isnan(a) || isnan(b)) return (float)NAN;
+    if (a == 0.0f && b == 0.0f) {
+        return ((tky_f32_to_bits(a) | tky_f32_to_bits(b)) >> 31) ? -0.0f : 0.0f;
+    }
+    return a < b ? a : b;
+}
+float tky_f32_max(float a, float b) {
+    if (isnan(a) || isnan(b)) return (float)NAN;
+    if (a == 0.0f && b == 0.0f) {
+        return ((tky_f32_to_bits(a) & tky_f32_to_bits(b)) >> 31) ? -0.0f : 0.0f;
+    }
+    return a > b ? a : b;
+}
+bool tky_f32_is_nan(float x) { return isnan(x) != 0; }
+bool tky_f32_is_inf(float x) { return isinf(x) != 0; }
+bool tky_f32_is_finite(float x) { return isfinite(x) != 0; }
+
+TkyVal tky_u64_to_string(uint64_t x) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64, x);
+    return tky_str_new(buf, n > 0 ? (size_t)n : 0U);
+}
+
+TkyVal tky_f64_to_string(double x) {
+    if (isnan(x)) return tky_str_from_cstr("NaN");
+    if (isinf(x)) return tky_str_from_cstr(x < 0.0 ? "-Infinity" : "Infinity");
+    if (x == 0.0) {
+        return tky_str_from_cstr((tky_f64_to_bits(x) >> 63) ? "-0.0" : "0.0");
+    }
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.17g", x);
+    return tky_str_new(buf, n > 0 ? (size_t)n : 0U);
+}
+
+TkyVal tky_f64_to_json_string(double x) {
+    if (isnan(x) || isinf(x)) return tky_str_from_cstr("null");
+    if (x == 0.0) return tky_str_from_cstr("0");
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.17g", x);
+    return tky_str_new(buf, n > 0 ? (size_t)n : 0U);
+}
+
+double tky_f64_parse(TkyVal s) {
+    const char* c = tky_str_cstr(s);
+    if (!c) return NAN;
+    char* end = NULL;
+    double v = strtod(c, &end);
+    if (end == c || *end != '\0') return NAN;
+    return v;
+}
+
+TkyVal tky_f32_to_string(float x) {
+    if (isnan(x)) return tky_str_from_cstr("NaN");
+    if (isinf(x)) return tky_str_from_cstr(x < 0.0f ? "-Infinity" : "Infinity");
+    if (x == 0.0f) {
+        return tky_str_from_cstr((tky_f32_to_bits(x) >> 31) ? "-0.0" : "0.0");
+    }
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.9g", (double)x);
+    return tky_str_new(buf, n > 0 ? (size_t)n : 0U);
+}
+
+TkyVal tky_f32_to_json_string(float x) {
+    if (isnan(x) || isinf(x)) return tky_str_from_cstr("null");
+    if (x == 0.0f) return tky_str_from_cstr("0");
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.9g", (double)x);
+    return tky_str_new(buf, n > 0 ? (size_t)n : 0U);
+}
+
+float tky_f32_parse(TkyVal s) {
+    const char* c = tky_str_cstr(s);
+    if (!c) return (float)NAN;
+    char* end = NULL;
+    float v = strtof(c, &end);
+    if (end == c || *end != '\0') return (float)NAN;
+    return v;
+}
+
+void tky_cl_u64_to_string(TkyVal* dst, uint64_t x) {
+    tky_cl_store(dst, tky_u64_to_string(x));
+}
+void tky_cl_f64_to_string(TkyVal* dst, double x) {
+    tky_cl_store(dst, tky_f64_to_string(x));
+}
+void tky_cl_f64_to_json_string(TkyVal* dst, double x) {
+    tky_cl_store(dst, tky_f64_to_json_string(x));
+}
+double tky_cl_f64_parse(const TkyVal* s) {
+    return tky_f64_parse(*s);
+}
+void tky_cl_f32_to_string(TkyVal* dst, float x) {
+    tky_cl_store(dst, tky_f32_to_string(x));
+}
+void tky_cl_f32_to_json_string(TkyVal* dst, float x) {
+    tky_cl_store(dst, tky_f32_to_json_string(x));
+}
+float tky_cl_f32_parse(const TkyVal* s) {
+    return tky_f32_parse(*s);
+}
+int64_t tky_cl_f64_to_i64_sat(double x) { return tky_f64_to_i64_sat(x); }
+uint64_t tky_cl_f64_to_u64_sat(double x) { return tky_f64_to_u64_sat(x); }
+int32_t tky_cl_f64_to_i32_sat(double x) { return tky_f64_to_i32_sat(x); }
+uint32_t tky_cl_f64_to_u32_sat(double x) { return tky_f64_to_u32_sat(x); }
+int64_t tky_cl_f32_to_i64_sat(float x) { return tky_f32_to_i64_sat(x); }
+uint64_t tky_cl_f32_to_u64_sat(float x) { return tky_f32_to_u64_sat(x); }
+int32_t tky_cl_f32_to_i32_sat(float x) { return tky_f32_to_i32_sat(x); }
+uint32_t tky_cl_f32_to_u32_sat(float x) { return tky_f32_to_u32_sat(x); }
 
 int tky_cl_main(int argc, char** argv, TkyMainFn entry) {
     tky_set_args(argc, argv);

@@ -24,14 +24,24 @@ pub(crate) fn val_ty_cranelift(vt: ValTy, ptr_ty: Type) -> Type {
         ValTy::Unit => types::I32,
         ValTy::Obj => ptr_ty,
         ValTy::Val => ptr_ty,
+        ValTy::I8 | ValTy::U8 => types::I8,
+        ValTy::I16 | ValTy::U16 => types::I16,
+        ValTy::I32 | ValTy::U32 => types::I32,
+        ValTy::U64 => types::I64,
+        ValTy::F32 => types::F32,
+        ValTy::F64 => types::F64,
     }
 }
 
 pub(crate) fn val_ret_cranelift(vt: ValTy, ptr_ty: Type) -> Option<Type> {
     match vt {
         ValTy::Unit => None,
-        ValTy::Int => Some(types::I64),
-        ValTy::Bool => Some(types::I8),
+        ValTy::Int | ValTy::U64 => Some(types::I64),
+        ValTy::Bool | ValTy::I8 | ValTy::U8 => Some(types::I8),
+        ValTy::I16 | ValTy::U16 => Some(types::I16),
+        ValTy::I32 | ValTy::U32 => Some(types::I32),
+        ValTy::F32 => Some(types::F32),
+        ValTy::F64 => Some(types::F64),
         ValTy::Obj => Some(ptr_ty),
         ValTy::Val => Some(ptr_ty),
     }
@@ -377,7 +387,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     local_vars.push(Some(v));
                     val_slots.push(None);
                 }
-                ValTy::Val => {
+                _ => {
                     let slot = builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         VAL_SIZE,
@@ -533,6 +543,10 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 }
             }
             ValTy::Unit => self.builder.ins().iconst(types::I64, 0),
+            _ => {
+                let s = self.val_slots[id].unwrap();
+                self.builder.ins().stack_load(p, types::I64, s, 8)
+            }
         }
     }
 
@@ -633,7 +647,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                     .store(MachMemFlags::trusted(), zero32, dst, 4);
                 self.builder.ins().store(MachMemFlags::trusted(), o, dst, 8);
             }
-            ValTy::Val => {
+            _ => {
                 let p = self.ptr_ty();
                 let sp = self
                     .builder
@@ -801,7 +815,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 self.zero_slot(src_ptr);
                 self.assign_obj_owned(dst, obj);
             }
-            ValTy::Val => {
+            _ => {
                 let dst_ptr = self
                     .builder
                     .ins()
@@ -829,20 +843,12 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 self.emit_retain_obj(obj);
                 self.assign_obj_owned(dst, obj);
             }
-            ValTy::Val => {
+            _ => {
                 let sp = self
                     .builder
                     .ins()
                     .stack_addr(p, self.val_slots[src].unwrap(), 0);
                 match self.local_tys[dst] {
-                    ValTy::Val => {
-                        let dp = self
-                            .builder
-                            .ins()
-                            .stack_addr(p, self.val_slots[dst].unwrap(), 0);
-                        let f = self.get_extern("tky_cl_retain_into", &[p, p], None);
-                        self.builder.ins().call(f, &[dp, sp]);
-                    }
                     ValTy::Obj => {
                         let obj = self.builder.ins().load(p, MachMemFlags::trusted(), sp, 8);
                         self.emit_retain_obj(obj);
@@ -864,6 +870,14 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                         self.assign_bool(dst, bv);
                     }
                     ValTy::Unit => self.assign_unit(dst),
+                    _ => {
+                        let dp = self
+                            .builder
+                            .ins()
+                            .stack_addr(p, self.val_slots[dst].unwrap(), 0);
+                        let f = self.get_extern("tky_cl_retain_into", &[p, p], None);
+                        self.builder.ins().call(f, &[dp, sp]);
+                    }
                 }
             }
         }
@@ -979,7 +993,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 ValTy::Bool => self.load_bool(aid),
                 ValTy::Unit => self.builder.ins().iconst(types::I32, 0),
                 ValTy::Obj => self.load_obj(aid),
-                ValTy::Val => self.val_ptr_for_local(aid, 0),
+                _ => self.val_ptr_for_local(aid, 0),
             };
             call_vals.push(v);
         }
@@ -1011,7 +1025,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 let res = self.builder.inst_results(call)[0];
                 self.assign_obj_owned(dst, res);
             }
-            ValTy::Val => {
+            _ => {
                 let res = self.builder.inst_results(call)[0];
                 self.assign_val_slot_owned(dst, res);
             }
@@ -1086,7 +1100,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                                     }
                                     o
                                 }
-                                ValTy::Val => self.val_ptr_for_local(aid, 0),
+                                _ => self.val_ptr_for_local(aid, 0),
                             };
                             new_vals.push((i, v));
                         }
@@ -1146,7 +1160,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                             ValTy::Bool => self.load_bool(aid),
                             ValTy::Unit => self.builder.ins().iconst(types::I32, 0),
                             ValTy::Obj => self.load_obj(aid),
-                            ValTy::Val => self.val_ptr_for_local(aid, 0),
+                            _ => self.val_ptr_for_local(aid, 0),
                         };
                         call_vals.push(v);
                     }
@@ -1475,7 +1489,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                             self.emit_retain_obj(pv);
                             self.assign_obj_owned(*dst, pv);
                         }
-                        ValTy::Val => {
+                        _ => {
                             let f = self.get_extern("tky_cl_retain_into", &[p, p], None);
                             let dp =
                                 self.builder
@@ -1514,6 +1528,12 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 self.assign_val_slot_owned(*dst, tmp);
             }
             MirStmt::ConstUnit { dst } => self.assign_unit(*dst),
+            MirStmt::ConstNum { .. }
+            | MirStmt::NumUnary { .. }
+            | MirStmt::NumBinary { .. }
+            | MirStmt::NumCast { .. } => {
+                return Err("numeric stmt unsupported in fast function".to_string());
+            }
             MirStmt::Unary { dst, unop, operand } => match unop {
                 UnOp::Neg => {
                     let v = self.load_i64(*operand);
@@ -1655,6 +1675,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                         self.builder.ins().call(f, &[dp, sp]);
                     }
                     ValTy::Unit => self.assign_unit(*dst),
+                    _ => self.assign_unit(*dst),
                 }
                 self.builder.ins().jump(done_blk, &[]);
 
@@ -2173,6 +2194,7 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                         self.builder.ins().call(f, &[dp, slot]);
                     }
                     ValTy::Unit => self.assign_unit(dst),
+                    _ => self.assign_unit(dst),
                 }
                 if let Some(cont_blk) = cont_opt {
                     self.builder.ins().jump(cont_blk, &[]);
@@ -2809,7 +2831,7 @@ pub(crate) fn compile_fast_fn_and_wrapper(
                 }
                 ValTy::Unit => builder.ins().iconst(types::I32, 0),
                 ValTy::Obj => builder.ins().load(p, MachMemFlags::trusted(), ap, 8),
-                ValTy::Val => ap,
+                _ => ap,
             };
             call_args.push(v);
         }
@@ -2880,7 +2902,7 @@ pub(crate) fn compile_fast_fn_and_wrapper(
                     .ins()
                     .store(MachMemFlags::trusted(), obj, out_ptr, 8);
             }
-            ValTy::Val => {
+            _ => {
                 let sp = builder.inst_results(call)[0];
                 let lo = builder
                     .ins()

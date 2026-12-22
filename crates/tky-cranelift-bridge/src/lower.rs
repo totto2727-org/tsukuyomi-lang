@@ -6,12 +6,12 @@ use crate::obj_emit::NativeObjectEmitter;
 use crate::wire::{
     LocalId, MirWireClosureFn as MirClosureFn, MirWireFn as MirFn, MirWireProgram as MirProgram,
     MirWireTsCapKind, MirWireTsForeignDecl, WireBinOp as BinOp, WireBoxKind as BoxKind,
-    WireBuiltinOp as BuiltinOp, WireForeignArg, WireForeignTy as ForeignTy,
+    WireBuiltinOp as BuiltinOp, WireForeignArg, WireForeignTy as ForeignTy, WireNumTy as NumTy,
     WirePatCond as MirPatCond, WirePlace as MirPlace, WireStmt as MirStmt, WireUnOp as UnOp,
     WireValTy as ValTy,
 };
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types, AbiParam, Block, ExtFuncData, ExternalName, FuncRef, GlobalValueData, InstBuilder,
     MachMemFlags, Signature, StackSlot, StackSlotData, StackSlotKind, Type, UserExternalName,
@@ -33,6 +33,9 @@ pub(crate) const TKY_TAG_UNIT: i64 = 0;
 pub(crate) const TKY_TAG_INT: i64 = 1;
 pub(crate) const TKY_TAG_BOOL: i64 = 2;
 pub(crate) const TKY_TAG_OBJ: i64 = 3;
+pub(crate) const TKY_TAG_F64: i64 = 4;
+pub(crate) const TKY_TAG_F32: i64 = 5;
+pub(crate) const TKY_TAG_UINT: i64 = 6;
 
 pub(crate) const TKY_DONE_OK: i64 = 0;
 const TKY_DONE_ERR: i64 = 1;
@@ -46,6 +49,10 @@ pub(crate) struct FastFnSig {
     pub(crate) local_tys: Vec<ValTy>,
     pub(crate) invariant_obj_params: Vec<bool>,
     pub(crate) borrowed_param: Vec<i32>,
+}
+
+fn is_fast_sig_ty(t: ValTy) -> bool {
+    matches!(t, ValTy::Int | ValTy::Bool | ValTy::Unit | ValTy::Obj)
 }
 
 fn foreign_ty_code(ft: ForeignTy) -> u32 {
@@ -215,7 +222,7 @@ impl<'a> ProgramCompiler<'a> {
         self.fast_fns.clear();
         self.defined_syms.clear();
         for ef in &program.extern_fast_sigs {
-            if ef.ret_ty != ValTy::Val && ef.param_tys.iter().all(|t| *t != ValTy::Val) {
+            if is_fast_sig_ty(ef.ret_ty) && ef.param_tys.iter().all(|t| is_fast_sig_ty(*t)) {
                 let fast_sym = format!("{}_fast", ef.symbol);
                 self.register_extern_fn(&ef.symbol);
                 self.register_extern_fn(&fast_sym);
@@ -242,8 +249,8 @@ impl<'a> ProgramCompiler<'a> {
             if f.is_fast
                 && f.param_tys.len() == f.params.len()
                 && f.local_tys.len() == f.locals_count
-                && f.ret_ty != ValTy::Val
-                && f.param_tys.iter().all(|t| *t != ValTy::Val)
+                && is_fast_sig_ty(f.ret_ty)
+                && f.param_tys.iter().all(|t| is_fast_sig_ty(*t))
             {
                 let fast_sym = format!("{}_fast", f.symbol);
                 self.defined_syms.insert(fast_sym.clone());
@@ -1403,6 +1410,70 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             MirStmt::ConstUnit { dst } => {
                 self.store_unit(*dst);
             }
+            MirStmt::ConstNum { dst, num_ty, bits } => {
+                let (tag, payload) = match num_ty {
+                    NumTy::I8 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as i8) as i64);
+                        (TKY_TAG_INT, v)
+                    }
+                    NumTy::I16 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as i16) as i64);
+                        (TKY_TAG_INT, v)
+                    }
+                    NumTy::I32 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as i32) as i64);
+                        (TKY_TAG_INT, v)
+                    }
+                    NumTy::I64 => {
+                        let v = self.builder.ins().iconst(types::I64, *bits);
+                        (TKY_TAG_INT, v)
+                    }
+                    NumTy::U8 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as u8) as i64);
+                        (TKY_TAG_UINT, v)
+                    }
+                    NumTy::U16 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as u16) as i64);
+                        (TKY_TAG_UINT, v)
+                    }
+                    NumTy::U32 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as u32) as i64);
+                        (TKY_TAG_UINT, v)
+                    }
+                    NumTy::U64 => {
+                        let v = self.builder.ins().iconst(types::I64, *bits);
+                        (TKY_TAG_UINT, v)
+                    }
+                    NumTy::F32 => {
+                        let v = self.builder.ins().iconst(types::I64, (*bits as u32) as i64);
+                        (TKY_TAG_F32, v)
+                    }
+                    NumTy::F64 => {
+                        let v = self.builder.ins().iconst(types::I64, *bits);
+                        (TKY_TAG_F64, v)
+                    }
+                };
+                self.store_primitive(*dst, tag, payload);
+            }
+            MirStmt::NumUnary {
+                dst,
+                num_ty,
+                unop,
+                operand,
+            } => self.lower_num_unary(*dst, *num_ty, *unop, *operand),
+            MirStmt::NumBinary {
+                dst,
+                num_ty,
+                binop,
+                lhs,
+                rhs,
+            } => self.lower_num_binary(*dst, *num_ty, *binop, *lhs, *rhs),
+            MirStmt::NumCast {
+                dst,
+                src_ty,
+                dst_ty,
+                operand,
+            } => self.lower_num_cast(*dst, *src_ty, *dst_ty, *operand),
             MirStmt::Unary {
                 dst,
                 unop: op,
@@ -1621,6 +1692,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                                 ValTy::Unit => self.builder.ins().iconst(types::I32, 0),
                                 ValTy::Obj => self.load_i64(a),
                                 ValTy::Val => self.local_ptr(a),
+                                _ => self.local_ptr(a),
                             };
                             call_args.push(v);
                         }
@@ -1662,6 +1734,11 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                                 self.store_primitive(*dst, TKY_TAG_OBJ, obj);
                             }
                             ValTy::Val => {
+                                let sp = self.builder.inst_results(call)[0];
+                                let dp = self.local_ptr(*dst);
+                                self.call_move_into(dp, sp);
+                            }
+                            _ => {
                                 let sp = self.builder.inst_results(call)[0];
                                 let dp = self.local_ptr(*dst);
                                 self.call_move_into(dp, sp);
@@ -4146,6 +4223,782 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let b = self.builder.inst_results(call)[0];
                 let ext = self.builder.ins().uextend(types::I64, b);
                 self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::U64ToString => {
+                let d = self.local_ptr(dst);
+                let x = self.load_i64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_u64_to_string", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, x]);
+            }
+            BuiltinOp::F64ToString => {
+                let d = self.local_ptr(dst);
+                let x = self.load_f64(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f64_to_string", &[p, types::F64], None);
+                self.builder.ins().call(fref, &[d, x]);
+            }
+            BuiltinOp::F64ToJsonString => {
+                let d = self.local_ptr(dst);
+                let x = self.load_f64(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_cl_f64_to_json_string", &[p, types::F64], None);
+                self.builder.ins().call(fref, &[d, x]);
+            }
+            BuiltinOp::F64Parse => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f64_parse", &[p], Some(types::F64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let v = self.builder.inst_results(call)[0];
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), v);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Sqrt => {
+                let x = self.load_f64(args[0]);
+                let r = self.builder.ins().sqrt(x);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Floor => {
+                let x = self.load_f64(args[0]);
+                let r = self.builder.ins().floor(x);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Ceil => {
+                let x = self.load_f64(args[0]);
+                let r = self.builder.ins().ceil(x);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Round => {
+                let x = self.load_f64(args[0]);
+                let fref = self.get_extern_fref("tky_f64_round", &[types::F64], Some(types::F64));
+                let call = self.builder.ins().call(fref, &[x]);
+                let r = self.builder.inst_results(call)[0];
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Trunc => {
+                let x = self.load_f64(args[0]);
+                let r = self.builder.ins().trunc(x);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Abs => {
+                let x = self.load_f64(args[0]);
+                let r = self.builder.ins().fabs(x);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Min => {
+                let a = self.load_f64(args[0]);
+                let b = self.load_f64(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_f64_min",
+                    &[types::F64, types::F64],
+                    Some(types::F64),
+                );
+                let call = self.builder.ins().call(fref, &[a, b]);
+                let r = self.builder.inst_results(call)[0];
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64Max => {
+                let a = self.load_f64(args[0]);
+                let b = self.load_f64(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_f64_max",
+                    &[types::F64, types::F64],
+                    Some(types::F64),
+                );
+                let call = self.builder.ins().call(fref, &[a, b]);
+                let r = self.builder.inst_results(call)[0];
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F64IsNaN => {
+                let x = self.load_f64(args[0]);
+                let b = self.builder.ins().fcmp(FloatCC::NotEqual, x, x);
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::F64IsInf => {
+                let x = self.load_f64(args[0]);
+                let fref = self.get_extern_fref("tky_f64_is_inf", &[types::F64], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[x]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::F64IsFinite => {
+                let x = self.load_f64(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_f64_is_finite", &[types::F64], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[x]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::F64ToBits => {
+                let bits = self.load_i64(args[0]);
+                self.store_primitive(dst, TKY_TAG_INT, bits);
+            }
+            BuiltinOp::F64FromBits => {
+                let bits = self.load_i64(args[0]);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F32ToString => {
+                let d = self.local_ptr(dst);
+                let x = self.load_f32(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f32_to_string", &[p, types::F32], None);
+                self.builder.ins().call(fref, &[d, x]);
+            }
+            BuiltinOp::F32ToJsonString => {
+                let d = self.local_ptr(dst);
+                let x = self.load_f32(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_cl_f32_to_json_string", &[p, types::F32], None);
+                self.builder.ins().call(fref, &[d, x]);
+            }
+            BuiltinOp::F32Parse => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f32_parse", &[p], Some(types::F32));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let v = self.builder.inst_results(call)[0];
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), v);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Sqrt => {
+                let x = self.load_f32(args[0]);
+                let r = self.builder.ins().sqrt(x);
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Floor => {
+                let x = self.load_f32(args[0]);
+                let r = self.builder.ins().floor(x);
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Ceil => {
+                let x = self.load_f32(args[0]);
+                let r = self.builder.ins().ceil(x);
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Round => {
+                let x = self.load_f32(args[0]);
+                let fref = self.get_extern_fref("tky_f32_round", &[types::F32], Some(types::F32));
+                let call = self.builder.ins().call(fref, &[x]);
+                let r = self.builder.inst_results(call)[0];
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Trunc => {
+                let x = self.load_f32(args[0]);
+                let r = self.builder.ins().trunc(x);
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Abs => {
+                let x = self.load_f32(args[0]);
+                let r = self.builder.ins().fabs(x);
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Min => {
+                let a = self.load_f32(args[0]);
+                let b = self.load_f32(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_f32_min",
+                    &[types::F32, types::F32],
+                    Some(types::F32),
+                );
+                let call = self.builder.ins().call(fref, &[a, b]);
+                let r = self.builder.inst_results(call)[0];
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32Max => {
+                let a = self.load_f32(args[0]);
+                let b = self.load_f32(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_f32_max",
+                    &[types::F32, types::F32],
+                    Some(types::F32),
+                );
+                let call = self.builder.ins().call(fref, &[a, b]);
+                let r = self.builder.inst_results(call)[0];
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::F32IsNaN => {
+                let x = self.load_f32(args[0]);
+                let b = self.builder.ins().fcmp(FloatCC::NotEqual, x, x);
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::F32IsInf => {
+                let x = self.load_f32(args[0]);
+                let fref = self.get_extern_fref("tky_f32_is_inf", &[types::F32], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[x]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::F32IsFinite => {
+                let x = self.load_f32(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_f32_is_finite", &[types::F32], Some(types::I8));
+                let call = self.builder.ins().call(fref, &[x]);
+                let b = self.builder.inst_results(call)[0];
+                let ext = self.builder.ins().uextend(types::I64, b);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            BuiltinOp::F32ToBits => {
+                let bits64 = self.load_i64(args[0]);
+                let mask = self.builder.ins().iconst(types::I64, 0xFFFF_FFFF);
+                let bits = self.builder.ins().band(bits64, mask);
+                self.store_primitive(dst, TKY_TAG_INT, bits);
+            }
+            BuiltinOp::F32FromBits => {
+                let bits64 = self.load_i64(args[0]);
+                let mask = self.builder.ins().iconst(types::I64, 0xFFFF_FFFF);
+                let bits = self.builder.ins().band(bits64, mask);
+                self.store_primitive(dst, TKY_TAG_F32, bits);
+            }
+        }
+    }
+
+    fn load_f64(&mut self, local: LocalId) -> Value {
+        let bits = self.load_i64(local);
+        self.builder
+            .ins()
+            .bitcast(types::F64, MachMemFlags::new(), bits)
+    }
+
+    fn load_f32(&mut self, local: LocalId) -> Value {
+        let bits64 = self.load_i64(local);
+        let bits32 = self.builder.ins().ireduce(types::I32, bits64);
+        self.builder
+            .ins()
+            .bitcast(types::F32, MachMemFlags::new(), bits32)
+    }
+
+    fn load_int_width(&mut self, local: LocalId, nt: NumTy) -> Value {
+        let raw = self.load_i64(local);
+        match nt {
+            NumTy::I8 | NumTy::U8 => self.builder.ins().ireduce(types::I8, raw),
+            NumTy::I16 | NumTy::U16 => self.builder.ins().ireduce(types::I16, raw),
+            NumTy::I32 | NumTy::U32 => self.builder.ins().ireduce(types::I32, raw),
+            NumTy::I64 | NumTy::U64 => raw,
+            NumTy::F32 | NumTy::F64 => raw,
+        }
+    }
+
+    fn store_num_int(&mut self, dst: LocalId, nt: NumTy, val: Value) {
+        let (tag, payload) = match nt {
+            NumTy::I8 | NumTy::I16 | NumTy::I32 => {
+                (TKY_TAG_INT, self.builder.ins().sextend(types::I64, val))
+            }
+            NumTy::I64 => (TKY_TAG_INT, val),
+            NumTy::U8 | NumTy::U16 | NumTy::U32 => {
+                (TKY_TAG_UINT, self.builder.ins().uextend(types::I64, val))
+            }
+            NumTy::U64 => (TKY_TAG_UINT, val),
+            NumTy::F32 | NumTy::F64 => (TKY_TAG_INT, val),
+        };
+        self.store_primitive(dst, tag, payload);
+    }
+
+    fn lower_num_unary(&mut self, dst: LocalId, nt: NumTy, unop: UnOp, operand: LocalId) {
+        match (nt, unop) {
+            (NumTy::F64, UnOp::Neg) => {
+                let x = self.load_f64(operand);
+                let r = self.builder.ins().fneg(x);
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), r);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            (NumTy::F32, UnOp::Neg) => {
+                let x = self.load_f32(operand);
+                let r = self.builder.ins().fneg(x);
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), r);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            (_, UnOp::Neg) => {
+                let x = self.load_int_width(operand, nt);
+                let r = self.builder.ins().ineg(x);
+                self.store_num_int(dst, nt, r);
+            }
+            (_, UnOp::Not) => {
+                let b = self.load_bool(operand);
+                let one = self.builder.ins().iconst(types::I8, 1);
+                let nb = self.builder.ins().bxor(b, one);
+                let ext = self.builder.ins().uextend(types::I64, nb);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+        }
+    }
+
+    fn emit_num_div_trap(&mut self) {
+        let trap_fref = self.get_extern_fref("tky_div_zero_trap", &[], None);
+        self.builder.ins().call(trap_fref, &[]);
+        self.builder
+            .ins()
+            .trap(cranelift_codegen::ir::TrapCode::user(1).unwrap());
+    }
+
+    fn lower_num_binary(
+        &mut self,
+        dst: LocalId,
+        nt: NumTy,
+        binop: BinOp,
+        lhs: LocalId,
+        rhs: LocalId,
+    ) {
+        match nt {
+            NumTy::F64 => {
+                let a = self.load_f64(lhs);
+                let b = self.load_f64(rhs);
+                match binop {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        let r = match binop {
+                            BinOp::Add => self.builder.ins().fadd(a, b),
+                            BinOp::Sub => self.builder.ins().fsub(a, b),
+                            BinOp::Mul => self.builder.ins().fmul(a, b),
+                            _ => self.builder.ins().fdiv(a, b),
+                        };
+                        let bits = self
+                            .builder
+                            .ins()
+                            .bitcast(types::I64, MachMemFlags::new(), r);
+                        self.store_primitive(dst, TKY_TAG_F64, bits);
+                    }
+                    BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let cc = match binop {
+                            BinOp::Eq => FloatCC::Equal,
+                            BinOp::Neq => FloatCC::NotEqual,
+                            BinOp::Lt => FloatCC::LessThan,
+                            BinOp::Le => FloatCC::LessThanOrEqual,
+                            BinOp::Gt => FloatCC::GreaterThan,
+                            _ => FloatCC::GreaterThanOrEqual,
+                        };
+                        let c = self.builder.ins().fcmp(cc, a, b);
+                        let ext = self.builder.ins().uextend(types::I64, c);
+                        self.store_primitive(dst, TKY_TAG_BOOL, ext);
+                    }
+                    _ => {}
+                }
+            }
+            NumTy::F32 => {
+                let a = self.load_f32(lhs);
+                let b = self.load_f32(rhs);
+                match binop {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        let r = match binop {
+                            BinOp::Add => self.builder.ins().fadd(a, b),
+                            BinOp::Sub => self.builder.ins().fsub(a, b),
+                            BinOp::Mul => self.builder.ins().fmul(a, b),
+                            _ => self.builder.ins().fdiv(a, b),
+                        };
+                        let bits32 = self
+                            .builder
+                            .ins()
+                            .bitcast(types::I32, MachMemFlags::new(), r);
+                        let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                        self.store_primitive(dst, TKY_TAG_F32, bits64);
+                    }
+                    BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let cc = match binop {
+                            BinOp::Eq => FloatCC::Equal,
+                            BinOp::Neq => FloatCC::NotEqual,
+                            BinOp::Lt => FloatCC::LessThan,
+                            BinOp::Le => FloatCC::LessThanOrEqual,
+                            BinOp::Gt => FloatCC::GreaterThan,
+                            _ => FloatCC::GreaterThanOrEqual,
+                        };
+                        let c = self.builder.ins().fcmp(cc, a, b);
+                        let ext = self.builder.ins().uextend(types::I64, c);
+                        self.store_primitive(dst, TKY_TAG_BOOL, ext);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                let is_signed = matches!(nt, NumTy::I8 | NumTy::I16 | NumTy::I32 | NumTy::I64);
+                let a = self.load_int_width(lhs, nt);
+                let b = self.load_int_width(rhs, nt);
+                match binop {
+                    BinOp::Add => {
+                        let r = self.builder.ins().iadd(a, b);
+                        self.store_num_int(dst, nt, r);
+                    }
+                    BinOp::Sub => {
+                        let r = self.builder.ins().isub(a, b);
+                        self.store_num_int(dst, nt, r);
+                    }
+                    BinOp::Mul => {
+                        let r = self.builder.ins().imul(a, b);
+                        self.store_num_int(dst, nt, r);
+                    }
+                    BinOp::Div | BinOp::Mod => {
+                        let is_div = binop == BinOp::Div;
+                        let (wty, aw, bw, min_val) = match nt {
+                            NumTy::I8 => (
+                                types::I32,
+                                self.builder.ins().sextend(types::I32, a),
+                                self.builder.ins().sextend(types::I32, b),
+                                i64::from(i8::MIN),
+                            ),
+                            NumTy::I16 => (
+                                types::I32,
+                                self.builder.ins().sextend(types::I32, a),
+                                self.builder.ins().sextend(types::I32, b),
+                                i64::from(i16::MIN),
+                            ),
+                            NumTy::I32 => (types::I32, a, b, i64::from(i32::MIN)),
+                            NumTy::I64 => (types::I64, a, b, i64::MIN),
+                            NumTy::U8 => (
+                                types::I32,
+                                self.builder.ins().uextend(types::I32, a),
+                                self.builder.ins().uextend(types::I32, b),
+                                0,
+                            ),
+                            NumTy::U16 => (
+                                types::I32,
+                                self.builder.ins().uextend(types::I32, a),
+                                self.builder.ins().uextend(types::I32, b),
+                                0,
+                            ),
+                            NumTy::U32 => (types::I32, a, b, 0),
+                            _ => (types::I64, a, b, 0),
+                        };
+                        let is_zero = self.builder.ins().icmp_imm_s(IntCC::Equal, bw, 0);
+                        let trap_blk = self.builder.create_block();
+                        let ok_blk = self.builder.create_block();
+                        self.builder.ins().brif(is_zero, trap_blk, &[], ok_blk, &[]);
+                        self.builder.switch_to_block(trap_blk);
+                        self.builder.seal_block(trap_blk);
+                        self.emit_num_div_trap();
+                        self.builder.switch_to_block(ok_blk);
+                        self.builder.seal_block(ok_blk);
+                        let wide_res = if is_signed {
+                            let is_min = self.builder.ins().icmp_imm_s(IntCC::Equal, aw, min_val);
+                            let is_neg1 = self.builder.ins().icmp_imm_s(IntCC::Equal, bw, -1);
+                            let is_ovf = self.builder.ins().band(is_min, is_neg1);
+                            let ovf_blk = self.builder.create_block();
+                            let cmp_blk = self.builder.create_block();
+                            let done_blk = self.builder.create_block();
+                            self.builder.append_block_param(done_blk, wty);
+                            self.builder.ins().brif(is_ovf, ovf_blk, &[], cmp_blk, &[]);
+                            self.builder.switch_to_block(ovf_blk);
+                            self.builder.seal_block(ovf_blk);
+                            if is_div {
+                                self.emit_num_div_trap();
+                            } else {
+                                let z = self.builder.ins().iconst(wty, 0);
+                                self.builder.ins().jump(done_blk, &[z.into()]);
+                            }
+                            self.builder.switch_to_block(cmp_blk);
+                            self.builder.seal_block(cmp_blk);
+                            let q = if is_div {
+                                self.builder.ins().sdiv(aw, bw)
+                            } else {
+                                self.builder.ins().srem(aw, bw)
+                            };
+                            self.builder.ins().jump(done_blk, &[q.into()]);
+                            self.builder.switch_to_block(done_blk);
+                            self.builder.seal_block(done_blk);
+                            self.builder.block_params(done_blk)[0]
+                        } else if is_div {
+                            self.builder.ins().udiv(aw, bw)
+                        } else {
+                            self.builder.ins().urem(aw, bw)
+                        };
+                        let narrowed = match nt {
+                            NumTy::I8 | NumTy::U8 => {
+                                self.builder.ins().ireduce(types::I8, wide_res)
+                            }
+                            NumTy::I16 | NumTy::U16 => {
+                                self.builder.ins().ireduce(types::I16, wide_res)
+                            }
+                            _ => wide_res,
+                        };
+                        self.store_num_int(dst, nt, narrowed);
+                    }
+                    BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let cc = match (binop, is_signed) {
+                            (BinOp::Eq, _) => IntCC::Equal,
+                            (BinOp::Neq, _) => IntCC::NotEqual,
+                            (BinOp::Lt, true) => IntCC::SignedLessThan,
+                            (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
+                            (BinOp::Gt, true) => IntCC::SignedGreaterThan,
+                            (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
+                            (BinOp::Lt, false) => IntCC::UnsignedLessThan,
+                            (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+                            (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
+                            _ => IntCC::UnsignedGreaterThanOrEqual,
+                        };
+                        let c = self.builder.ins().icmp(cc, a, b);
+                        let ext = self.builder.ins().uextend(types::I64, c);
+                        self.store_primitive(dst, TKY_TAG_BOOL, ext);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn lower_num_cast(&mut self, dst: LocalId, src_ty: NumTy, dst_ty: NumTy, operand: LocalId) {
+        if src_ty == dst_ty {
+            let dp = self.local_ptr(dst);
+            let sp = self.local_ptr(operand);
+            self.call_retain_into(dp, sp);
+            return;
+        }
+        let is_src_float = matches!(src_ty, NumTy::F32 | NumTy::F64);
+        let is_dst_float = matches!(dst_ty, NumTy::F32 | NumTy::F64);
+        let is_src_signed = matches!(src_ty, NumTy::I8 | NumTy::I16 | NumTy::I32 | NumTy::I64);
+        match (is_src_float, is_dst_float) {
+            (true, true) => {
+                if src_ty == NumTy::F32 {
+                    let x = self.load_f32(operand);
+                    let r = self.builder.ins().fpromote(types::F64, x);
+                    let bits = self
+                        .builder
+                        .ins()
+                        .bitcast(types::I64, MachMemFlags::new(), r);
+                    self.store_primitive(dst, TKY_TAG_F64, bits);
+                } else {
+                    let x = self.load_f64(operand);
+                    let r = self.builder.ins().fdemote(types::F32, x);
+                    let bits32 = self
+                        .builder
+                        .ins()
+                        .bitcast(types::I32, MachMemFlags::new(), r);
+                    let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                    self.store_primitive(dst, TKY_TAG_F32, bits64);
+                }
+            }
+            (false, true) => {
+                let raw = self.load_i64(operand);
+                let val_for_cvt =
+                    if matches!(src_ty, NumTy::I8 | NumTy::I16 | NumTy::U8 | NumTy::U16) {
+                        let it = if matches!(src_ty, NumTy::I8 | NumTy::U8) {
+                            types::I8
+                        } else {
+                            types::I16
+                        };
+                        let red = self.builder.ins().ireduce(it, raw);
+                        if is_src_signed {
+                            self.builder.ins().sextend(types::I64, red)
+                        } else {
+                            self.builder.ins().uextend(types::I64, red)
+                        }
+                    } else if matches!(src_ty, NumTy::I32) {
+                        let red = self.builder.ins().ireduce(types::I32, raw);
+                        self.builder.ins().sextend(types::I64, red)
+                    } else if matches!(src_ty, NumTy::U32) {
+                        let red = self.builder.ins().ireduce(types::I32, raw);
+                        self.builder.ins().uextend(types::I64, red)
+                    } else {
+                        raw
+                    };
+                if dst_ty == NumTy::F64 {
+                    let r = if is_src_signed {
+                        self.builder.ins().fcvt_from_sint(types::F64, val_for_cvt)
+                    } else {
+                        self.builder.ins().fcvt_from_uint(types::F64, val_for_cvt)
+                    };
+                    let bits = self
+                        .builder
+                        .ins()
+                        .bitcast(types::I64, MachMemFlags::new(), r);
+                    self.store_primitive(dst, TKY_TAG_F64, bits);
+                } else {
+                    let r = if is_src_signed {
+                        self.builder.ins().fcvt_from_sint(types::F32, val_for_cvt)
+                    } else {
+                        self.builder.ins().fcvt_from_uint(types::F32, val_for_cvt)
+                    };
+                    let bits32 = self
+                        .builder
+                        .ins()
+                        .bitcast(types::I32, MachMemFlags::new(), r);
+                    let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                    self.store_primitive(dst, TKY_TAG_F32, bits64);
+                }
+            }
+            (true, false) => {
+                let (fn_name, arg_ty, arg_val) = if src_ty == NumTy::F64 {
+                    let x = self.load_f64(operand);
+                    let name = match dst_ty {
+                        NumTy::I64 => "tky_cl_f64_to_i64_sat",
+                        NumTy::U64 => "tky_cl_f64_to_u64_sat",
+                        NumTy::I8 | NumTy::I16 | NumTy::I32 => "tky_cl_f64_to_i32_sat",
+                        _ => "tky_cl_f64_to_u32_sat",
+                    };
+                    (name, types::F64, x)
+                } else {
+                    let x = self.load_f32(operand);
+                    let name = match dst_ty {
+                        NumTy::I64 => "tky_cl_f32_to_i64_sat",
+                        NumTy::U64 => "tky_cl_f32_to_u64_sat",
+                        NumTy::I8 | NumTy::I16 | NumTy::I32 => "tky_cl_f32_to_i32_sat",
+                        _ => "tky_cl_f32_to_u32_sat",
+                    };
+                    (name, types::F32, x)
+                };
+                let ret_ty = if matches!(dst_ty, NumTy::I64 | NumTy::U64) {
+                    types::I64
+                } else {
+                    types::I32
+                };
+                let fref = self.get_extern_fref(fn_name, &[arg_ty], Some(ret_ty));
+                let call = self.builder.ins().call(fref, &[arg_val]);
+                let raw = self.builder.inst_results(call)[0];
+                let clamped = match dst_ty {
+                    NumTy::I8 => {
+                        let lo = self.builder.ins().iconst(types::I32, -128);
+                        let hi = self.builder.ins().iconst(types::I32, 127);
+                        let is_lo = self.builder.ins().icmp(IntCC::SignedLessThan, raw, lo);
+                        let t1 = self.builder.ins().select(is_lo, lo, raw);
+                        let is_hi = self.builder.ins().icmp(IntCC::SignedGreaterThan, t1, hi);
+                        let t2 = self.builder.ins().select(is_hi, hi, t1);
+                        self.builder.ins().ireduce(types::I8, t2)
+                    }
+                    NumTy::I16 => {
+                        let lo = self.builder.ins().iconst(types::I32, -32768);
+                        let hi = self.builder.ins().iconst(types::I32, 32767);
+                        let is_lo = self.builder.ins().icmp(IntCC::SignedLessThan, raw, lo);
+                        let t1 = self.builder.ins().select(is_lo, lo, raw);
+                        let is_hi = self.builder.ins().icmp(IntCC::SignedGreaterThan, t1, hi);
+                        let t2 = self.builder.ins().select(is_hi, hi, t1);
+                        self.builder.ins().ireduce(types::I16, t2)
+                    }
+                    NumTy::U8 => {
+                        let hi = self.builder.ins().iconst(types::I32, 255);
+                        let is_hi = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, raw, hi);
+                        let t2 = self.builder.ins().select(is_hi, hi, raw);
+                        self.builder.ins().ireduce(types::I8, t2)
+                    }
+                    NumTy::U16 => {
+                        let hi = self.builder.ins().iconst(types::I32, 65535);
+                        let is_hi = self.builder.ins().icmp(IntCC::UnsignedGreaterThan, raw, hi);
+                        let t2 = self.builder.ins().select(is_hi, hi, raw);
+                        self.builder.ins().ireduce(types::I16, t2)
+                    }
+                    _ => raw,
+                };
+                self.store_num_int(dst, dst_ty, clamped);
+            }
+            (false, false) => {
+                let raw = self.load_i64(operand);
+                let src_bits = match src_ty {
+                    NumTy::I8 | NumTy::U8 => 8,
+                    NumTy::I16 | NumTy::U16 => 16,
+                    NumTy::I32 | NumTy::U32 => 32,
+                    _ => 64,
+                };
+                let dst_bits = match dst_ty {
+                    NumTy::I8 | NumTy::U8 => 8,
+                    NumTy::I16 | NumTy::U16 => 16,
+                    NumTy::I32 | NumTy::U32 => 32,
+                    _ => 64,
+                };
+                let narrowed_src = match src_bits {
+                    8 => self.builder.ins().ireduce(types::I8, raw),
+                    16 => self.builder.ins().ireduce(types::I16, raw),
+                    32 => self.builder.ins().ireduce(types::I32, raw),
+                    _ => raw,
+                };
+                let ext64 = if is_src_signed {
+                    if src_bits == 64 {
+                        narrowed_src
+                    } else {
+                        self.builder.ins().sextend(types::I64, narrowed_src)
+                    }
+                } else if src_bits == 64 {
+                    narrowed_src
+                } else {
+                    self.builder.ins().uextend(types::I64, narrowed_src)
+                };
+                let dst_val = match dst_bits {
+                    8 => self.builder.ins().ireduce(types::I8, ext64),
+                    16 => self.builder.ins().ireduce(types::I16, ext64),
+                    32 => self.builder.ins().ireduce(types::I32, ext64),
+                    _ => ext64,
+                };
+                self.store_num_int(dst, dst_ty, dst_val);
             }
         }
     }
