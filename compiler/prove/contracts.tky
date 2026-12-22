@@ -149,25 +149,16 @@ fn isContractLenAlias : String -> Bool
 fn isContractLenAlias a =
   a == "slab" || a == "array" || a == "mutableArray" || a == "mutableBuffer" || a == "str" || a == "list"
 
+-- Calls can resize a collection through another binding. A shared epoch
+-- invalidates all mutable length facts, including facts on other aliases.
 fn resolveTrackedLenVar : @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
 fn resolveTrackedLenVar arg env =
-  match arg with
-    | @syn.EAnn inner _ _ -> resolveTrackedLenVar inner env
-    | @syn.EVar vq ->
-      if @str.len vq.alias == 0 then
-        if @mutableMap.has env vq.name then
-          let resolved = @mutableMap.getOr env vq.name (linVar vq.name)
-          if @list.len resolved.terms == 1 && resolved.constant == 0 then
-            let (vname, coeff) = @list.at resolved.terms 0
-            if coeff == 1 then (true, linVar ("__len_" ++ vname))
-            else (false, linConst 0)
-          else
-            (false, linConst 0)
-        else
-          (true, linVar ("__len_" ++ vq.name))
-      else
-        (false, linConst 0)
-    | _ -> (false, linConst 0)
+  let (ok, path) = immutablePath arg env
+  if not ok then (false, linConst 0)
+  else
+    let epoch = @mutableMap.getOr env "#mutEpoch" (linConst 0)
+    let suffix = if epoch.constant == 0 then "" else "#" ++ @int.toString epoch.constant
+    (true, linVar ("#len_" ++ path ++ suffix))
 
 -- Track immutable field paths through local aliases. A length is associated
 -- with the resolved binding, never just a field name or the spelling of an
@@ -202,12 +193,16 @@ fn immutableLength arg env =
             immutableLength (@list.at args 0) env
           else if q.alias == "array" && q.name == "toList" && @list.len args == 1 then
             immutableLength (@list.at args 0) env
+          else if q.alias == "array" && q.name == "setAt" && @list.len args == 3 then
+            -- A successful immutable replacement preserves the receiver's
+            -- length. Its own index obligation is checked independently.
+            immutableLength (@list.at args 0) env
           else if q.alias == "array" && q.name == "empty" then (true, linConst 0)
           else (false, linConst 0)
         | _ -> (false, linConst 0)
     | _ ->
       let (ok, path) = immutablePath arg env
-      if ok then (true, linVar ("__len_" ++ path)) else (false, linConst 0)
+      if ok then (true, linVar ("#len_" ++ path)) else (false, linConst 0)
 
 fn resolveContainerLenLin : String -> @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr) with { Mut }
 fn resolveContainerLenLin alias arg env =
@@ -220,11 +215,11 @@ fn letLengthFacts : String -> @syn.Expr -> MutableMap String LinExpr -> List Pro
 fn letLengthFacts key value env hyps =
   match value with
     | @syn.EAnn inner _ _ -> letLengthFacts key inner env hyps
-    | @syn.EStr s _ -> appendProps hyps (PEq (linVar ("__len_" ++ key)) (linConst (@str.len s)))
-    | @syn.EList elems _ -> appendProps hyps (PEq (linVar ("__len_" ++ key)) (linConst (@list.len elems)))
+    | @syn.EStr s _ -> appendProps hyps (PEq (linVar ("#len_" ++ key)) (linConst (@str.len s)))
+    | @syn.EList elems _ -> appendProps hyps (PEq (linVar ("#len_" ++ key)) (linConst (@list.len elems)))
     | @syn.EApp _ _ _ ->
       let (ok, len) = immutableLength value env
-      if ok then appendProps hyps (PEq (linVar ("__len_" ++ key)) len)
+      if ok then appendProps hyps (PEq (linVar ("#len_" ++ key)) len)
       else hyps
     | _ -> hyps
 
@@ -330,18 +325,17 @@ fn exprToLinIn ws pkgId e env depth visited =
             else
               (false, linConst 0)
           | @syn.OpDiv ->
-            let i64Min = (-9223372036854775807) - 1
-            if @list.len l.terms == 0 && @list.len r.terms == 0 && r.constant != 0 && not (l.constant == i64Min && r.constant == -1) then
-              (true, linConst (l.constant / r.constant))
-            else
-              (false, linConst 0)
+            if @list.len l.terms == 0 && @list.len r.terms == 0 then
+              match @int.checkedDiv l.constant r.constant with
+                | @option.Some v -> (true, linConst v)
+                | @option.None -> (false, linConst 0)
+            else (false, linConst 0)
           | @syn.OpMod ->
-            let i64Min = (-9223372036854775807) - 1
-            if @list.len l.terms == 0 && @list.len r.terms == 0 && r.constant != 0 then
-              if l.constant == i64Min && r.constant == -1 then (false, linConst 0)
-              else (true, linConst (l.constant % r.constant))
-            else
-              (false, linConst 0)
+            if @list.len l.terms == 0 && @list.len r.terms == 0 then
+              match @int.checkedMod l.constant r.constant with
+                | @option.Some v -> (true, linConst v)
+                | @option.None -> (false, linConst 0)
+            else (false, linConst 0)
           | _ -> (false, linConst 0)
     | @syn.EBlock stmts _ ->
       evalBlockToLinIn ws pkgId stmts 0 (@list.len stmts) (cloneLinMap env) depth visited
@@ -415,7 +409,7 @@ fn isBoolContractTy ty =
 
 fn bindPredArgs : @typ.CheckedWorkspace -> Int -> List String -> List @syn.Expr -> Int -> Int -> MutableMap String LinExpr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> Bool with { Mut }
 fn bindPredArgs ws pkgId pnames args i n callerEnv calleeEnv depth visited =
-  if i >= n then true
+  if i < 0 || i >= n || i >= @list.len args || i >= @list.len pnames then true
   else
     let (okL, lin) = exprToLinIn ws pkgId (@list.at args i) callerEnv depth visited
     if not okL then false
@@ -679,12 +673,13 @@ record ContractCtx {
 fn freshTmpVar : ContractCtx -> String -> String with { Mut }
 fn freshTmpVar ctx prefix =
   let id = @ref.inc ctx.nextTmp
-  "_" ++ prefix ++ "_" ++ @int.toString id
+  "#" ++ prefix ++ "_" ++ @int.toString id
 
 fn resolvePkgId : ContractCtx -> @syn.QName -> Int with { Mut }
 fn resolvePkgId ctx q =
   if @str.len q.alias == 0 then
     ctx.pkgId
+  else if ctx.pkgId < 0 || ctx.pkgId >= @list.len ctx.ws.packages then -1
   else
     let curPkg = @list.at ctx.ws.packages ctx.pkgId
     @mutableMap.getOr curPkg.imports q.alias (-1)
@@ -704,7 +699,7 @@ fn lookupRefiProp ws defId target =
 
 fn addParamHyps : ContractCtx -> List String -> List @typ.Ty -> Int -> Int -> List Prop -> List Prop with { Mut }
 fn addParamHyps ctx pnames ptys i n hyps =
-  if i >= n then hyps
+  if i < 0 || i >= n || i >= @list.len pnames || i >= @list.len ptys then hyps
   else
     let pname = @list.at pnames i
     let pty = @list.at ptys i
@@ -723,10 +718,6 @@ fn addReqHyps ws pkgId reqs i n env hyps =
     let (ok, f) = exprToProp ws pkgId (@list.at reqs i) env
     let nextHyps = if ok then appendProps hyps f else hyps
     addReqHyps ws pkgId reqs (i + 1) n env nextHyps
-
-fn isPow2HelperName : String -> Bool
-fn isPow2HelperName nm =
-  nm == "pow2" || nm == "pow2Small" || nm == "zPow2" || nm == "pow2Int" || nm == "npBase"
 
 fn assumeCallPost : ContractCtx -> @syn.Expr -> LinExpr -> MutableMap String LinExpr -> List Prop -> List Prop with { Mut }
 fn assumeCallPost ctx e target env hyps =
@@ -765,26 +756,7 @@ fn assumeCallPost ctx e target env hyps =
                     | _ -> hyps
                 let subEnv = @mutableMap.new ()
                 let _ = bindCallArgs ctx.ws ctx.pkgId calleeFn.params args 0 (@list.len calleeFn.params) (@list.len args) env subEnv
-                let h2 = assumeEnsuresLoop ctx.ws pid calleeFn.ensExprs 0 (@list.len calleeFn.ensExprs) subEnv target h1
-                if isPureContractFn calleeFn && isIntContractTy calleeFn.retTy && isPow2HelperName q.name then
-                  appendProps h2 (PGe target (linConst 1))
-                else if isPureContractFn calleeFn && q.name == "maxInt" && @list.len args == 2 && (q.alias == "core" || q.alias == "math" || pkg.path == "std/core" || pkg.path == "std/math") then
-                  let a0 = @list.at args 0
-                  let a1 = @list.at args 1
-                  let (ok0, l0Raw) = exprToLinWs ctx.ws ctx.pkgId a0 env
-                  let (h3, l0) =
-                    if ok0 then (h2, l0Raw)
-                    else
-                      let tv0 = linVar (freshTmpVar ctx "maxa")
-                      (assumeCallPost ctx a0 tv0 env h2, tv0)
-                  let (ok1, l1Raw) = exprToLinWs ctx.ws ctx.pkgId a1 env
-                  let (h4, l1) =
-                    if ok1 then (h3, l1Raw)
-                    else
-                      let tv1 = linVar (freshTmpVar ctx "maxb")
-                      (assumeCallPost ctx a1 tv1 env h3, tv1)
-                  appendProps (appendProps h4 (PGe target l0)) (PGe target l1)
-                else h2
+                assumeEnsuresLoop ctx.ws pid calleeFn.ensExprs 0 (@list.len calleeFn.ensExprs) subEnv target h1
               else hyps
             else hyps
         | _ -> hyps
@@ -792,7 +764,7 @@ fn assumeCallPost ctx e target env hyps =
 
 fn bindCallArgs : @typ.CheckedWorkspace -> Int -> List String -> List @syn.Expr -> Int -> Int -> Int -> MutableMap String LinExpr -> MutableMap String LinExpr -> Unit with { Mut }
 fn bindCallArgs ws pkgId pnames args i np na env subEnv =
-  if i >= np || i >= na then ()
+  if i < 0 || i >= np || i >= na || i >= @list.len pnames || i >= @list.len args then ()
   else
     let (ok, l) = exprToLinWs ws pkgId (@list.at args i) env
     let _ = if ok then @mutableMap.set subEnv (@list.at pnames i) l else ()
@@ -838,7 +810,7 @@ fn collectLenTermsLoop terms i n seen out =
   else
     let (vname, _) = @list.at terms i
     let _ =
-      if @str.startsWith vname "__len_" && not (@mutableMap.has seen vname) then
+      if @str.startsWith vname "#len_" && not (@mutableMap.has seen vname) then
         let _ = @mutableMap.set seen vname 1
         @mutableArray.push out vname
       else ()
@@ -928,6 +900,25 @@ fn guardProves hyps goal =
     | POr a b -> guardProves hyps a || guardProves hyps b
     | _ -> hasExactFact hyps (@list.len hyps - 1) goal
 
+-- An unrelated large literal (e.g. a float bit mask) must not prevent
+-- the bounded solver from using a separate guard. Removing hypotheses
+-- weakens the premise, so success is still sound. A model for the weaker
+-- premise is not necessarily a counterexample to the original one.
+fn safeTotalityPremises : List Prop -> Int -> MutableArray Prop -> List Prop with { Mut }
+fn safeTotalityPremises hyps i out =
+  if i < 0 || i >= @list.len hyps then @mutableArray.toList out
+  else
+    let h = @list.at hyps i
+    let _ = if isSafeProp h then @mutableArray.push out h else ()
+    safeTotalityPremises hyps (i + 1) out
+
+fn boundedTotality : List Prop -> Prop -> SolveResult
+fn boundedTotality hyps goal =
+  let kept = @mut.withLocalMut (\() -> safeTotalityPremises hyps 0 (@mutableArray.new ()))
+  match proveImplicationBounded kept goal 48 64 with
+    | Unsat -> Unsat
+    | Sat model -> if @list.len kept == @list.len hyps then Sat model else Sat []
+
 -- Unbounded DNF expansion in the build gate is exponential in the number
 -- of independent branches. An exhausted budget is an unproved obligation.
 fn solveTotality : List Prop -> Prop -> SolveResult
@@ -937,10 +928,10 @@ fn solveTotality hyps goal =
     let fullHyps = augmentWithLenNonNeg hyps goal
     match goal with
       | POr a _ ->
-        match proveImplicationBounded fullHyps a 48 64 with
+        match boundedTotality fullHyps a with
           | Unsat -> Unsat
-          | Sat _ -> proveImplicationBounded fullHyps goal 48 64
-      | _ -> proveImplicationBounded fullHyps goal 48 64
+          | Sat _ -> boundedTotality fullHyps goal
+      | _ -> boundedTotality fullHyps goal
 
 fn recordObligationFull :
   ContractCtx -> String -> String -> String -> @syn.Span -> @syn.Span -> String ->
@@ -1080,30 +1071,33 @@ fn bindStmtLetIntoEnv ctx pat val env hyps =
 
 fn bindTupleLetLoop : ContractCtx -> List @syn.Pattern -> List @syn.Expr -> Int -> Int -> MutableMap String LinExpr -> List Prop -> List Prop with { Mut }
 fn bindTupleLetLoop ctx ps vs i n env hyps =
-  if i >= n then hyps
+  if i < 0 || i >= n || i >= @list.len ps || i >= @list.len vs then hyps
   else
     let nextHyps = bindStmtLetIntoEnv ctx (@list.at ps i) (@list.at vs i) env hyps
     bindTupleLetLoop ctx ps vs (i + 1) n env nextHyps
 
-fn invalidateMutResizeStmt : ContractCtx -> @syn.Expr -> MutableMap String LinExpr -> Unit with { Mut }
-fn invalidateMutResizeStmt ctx e env =
-  match e with
-    | @syn.EApp callee args _ ->
-      match callee with
-        | @syn.EVar q ->
-          let isResize =
-            (q.alias == "mutableArray" && (q.name == "push" || q.name == "pop" || q.name == "clear"))
-              || (q.alias == "mutableBuffer" && (q.name == "pushByte" || q.name == "pushStr" || q.name == "clear"))
-          if isResize && @list.len args >= 1 then
-            match @list.at args 0 with
-              | @syn.EVar vq ->
-                if @str.len vq.alias == 0 then
-                  @mutableMap.set env vq.name (linVar (freshTmpVar ctx ("mut_" ++ vq.name)))
-                else ()
-              | _ -> ()
-          else ()
-        | _ -> ()
-    | _ -> ()
+fn invalidateMutableLengths : ContractCtx -> MutableMap String LinExpr -> Unit with { Mut }
+fn invalidateMutableLengths ctx env =
+  @mutableMap.set env "#mutEpoch" (linConst (@ref.inc ctx.nextTmp))
+
+fn mayResizeAtCall : ContractCtx -> @syn.Expr -> MutableMap String LinExpr -> Bool with { Mut }
+fn mayResizeAtCall ctx callee env =
+  match callee with
+    | @syn.EVar q ->
+      if q.alias == "mutableArray" then q.name == "push" || q.name == "pop" || q.name == "clear"
+      else if q.alias == "mutableBuffer" then q.name == "pushByte" || q.name == "pushStr" || q.name == "clear"
+      else if q.alias == "array" || q.alias == "list" then
+        q.name == "map" || q.name == "filter" || q.name == "mapWithIndex" || q.name == "fold" || q.name == "tabulate" || q.name == "sortBy"
+      else if @typ.isBuiltinAliasName q.alias then q.alias == "scope" || q.alias == "semaphore"
+      else if q.alias == "" && (@mutableMap.has env q.name || strListHasContract ctx.finfo.params 0 (@list.len ctx.finfo.params) q.name) then true
+      else
+        let pid = resolvePkgId ctx q
+        if pid < 0 || pid >= @list.len ctx.ws.packages then true
+        else
+          let pkg = @list.at ctx.ws.packages pid
+          if not (@mutableMap.has pkg.fns q.name) then true
+          else not (isPureContractFn (@mutableMap.getOr pkg.fns q.name (dummyFn ())))
+    | _ -> true
 
 fn matchArmBranchHyps : @syn.Pattern -> Bool -> LinExpr -> Bool -> Prop -> List Prop -> (List Prop, List Prop)
 fn matchArmBranchHyps pat okSL sl okSP spProp hyps =
@@ -1122,19 +1116,27 @@ fn matchArmBranchHyps pat okSL sl okSP spProp hyps =
         (hyps, hyps)
     | _ -> (hyps, hyps)
 
--- A true conjunction or a false disjunction entails its last operand,
--- even when an earlier predicate (e.g. a syntax classifier) is opaque.
--- Use the suffix only: an opaque RHS could have invalidated earlier lengths.
+-- A true conjunction or a false disjunction entails both operands. If
+-- either is opaque, retain earlier immutable facts but isolate earlier
+-- mutable lengths from any effects of evaluating the second operand.
 fn branchFacts : ContractCtx -> @syn.Expr -> Bool -> List Prop -> MutableMap String LinExpr -> List Prop with { Mut }
 fn branchFacts ctx cond truth hyps env =
   let (ok, prop) = exprToProp ctx.ws ctx.pkgId cond env
   if ok then appendProps hyps (if truth then prop else PNot prop)
   else
     match cond with
-      | @syn.EBinary @syn.OpAnd _ rhs _ ->
-        if truth then branchFacts ctx rhs true hyps env else hyps
-      | @syn.EBinary @syn.OpOr _ rhs _ ->
-        if truth then hyps else branchFacts ctx rhs false hyps env
+      | @syn.EBinary @syn.OpAnd lhs rhs _ ->
+        if not truth then hyps
+        else
+          let earlier = cloneLinMap env
+          let _ = invalidateMutableLengths ctx earlier
+          branchFacts ctx rhs true (branchFacts ctx lhs true hyps earlier) env
+      | @syn.EBinary @syn.OpOr lhs rhs _ ->
+        if truth then hyps
+        else
+          let earlier = cloneLinMap env
+          let _ = invalidateMutableLengths ctx earlier
+          branchFacts ctx rhs false (branchFacts ctx lhs false hyps earlier) env
       | @syn.EUnary @syn.OpNot inner _ -> branchFacts ctx inner (not truth) hyps env
       | @syn.EAnn inner _ _ -> branchFacts ctx inner truth hyps env
       | _ -> hyps
@@ -1148,7 +1150,7 @@ fn checkExprAsReturn ctx e hyps env =
       let _ = checkExprCalls ctx cond hyps env
       let th = branchFacts ctx cond true hyps env
       let eh = branchFacts ctx cond false hyps env
-      let _ = checkExprAsReturn ctx tb th env
+      let _ = checkExprAsReturn ctx tb th (cloneLinMap env)
       checkExprAsReturn ctx eb eh env
     | @syn.EMatch scrut arms _ ->
       let _ = checkExprCalls ctx scrut hyps env
@@ -1205,7 +1207,7 @@ fn checkBlockAsReturn ctx stmts i n hyps env =
     match @list.at stmts i with
       | @syn.StmtLet pat val ->
         let _ = checkExprCalls ctx val hyps env
-        let _ = invalidateMutResizeStmt ctx val env
+
         let nextHyps = bindStmtLetIntoEnv ctx pat val env hyps
         checkBlockAsReturn ctx stmts (i + 1) n nextHyps env
       | @syn.StmtExpr e ->
@@ -1213,7 +1215,7 @@ fn checkBlockAsReturn ctx stmts i n hyps env =
           checkExprAsReturn ctx e hyps env
         else
           let _ = checkExprCalls ctx e hyps env
-          let _ = invalidateMutResizeStmt ctx e env
+
           checkBlockAsReturn ctx stmts (i + 1) n hyps env
 
 fn checkMatchAsReturn : ContractCtx -> List @syn.MatchArm -> Int -> Int -> Bool -> LinExpr -> Bool -> Prop -> List Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -1239,7 +1241,7 @@ fn checkCatchArmsAsReturn ctx arms i n hyps env =
 
 fn checkCallParamRefis : ContractCtx -> @typ.FnInfo -> List String -> List @typ.Ty -> Int -> Int -> @syn.Span -> List Prop -> MutableMap String LinExpr -> Unit with { Mut }
 fn checkCallParamRefis ctx calleeFn pnames ptys i n sp callHyps subEnv =
-  if i >= n then ()
+  if i < 0 || i >= n || i >= @list.len pnames || i >= @list.len ptys then ()
   else
     let pname = @list.at pnames i
     let pty = @list.at ptys i
@@ -1310,7 +1312,7 @@ fn checkCallReqs ctx calleePkgId calleeFn reqs i n argCount sp callHyps subEnv =
 
 fn prepareCallArgs : ContractCtx -> List String -> List @syn.Expr -> Int -> Int -> Int -> MutableMap String LinExpr -> List Prop -> MutableMap String LinExpr -> List Prop with { Mut }
 fn prepareCallArgs ctx pnames args i np na env callHyps subEnv =
-  if i >= np || i >= na then callHyps
+  if i < 0 || i >= np || i >= na || i >= @list.len pnames || i >= @list.len args then callHyps
   else
     let arg = @list.at args i
     let pname = @list.at pnames i
@@ -1330,7 +1332,9 @@ fn checkExprListCalls : ContractCtx -> List @syn.Expr -> Int -> Int -> List Prop
 fn checkExprListCalls ctx es i n hyps env =
   if i < 0 || i >= n || i >= @list.len es then ()
   else
-    let _ = checkExprCalls ctx (@list.at es i) hyps env
+    let arg = @list.at es i
+    let _ = checkExprCalls ctx arg hyps env
+
     checkExprListCalls ctx es (i + 1) n hyps env
 
 fn checkFieldInitsCalls : ContractCtx -> List @syn.FieldInit -> Int -> Int -> List Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -1347,12 +1351,12 @@ fn checkBlockCalls ctx stmts i n hyps env =
     match @list.at stmts i with
       | @syn.StmtLet pat val ->
         let _ = checkExprCalls ctx val hyps env
-        let _ = invalidateMutResizeStmt ctx val env
+
         let nextHyps = bindStmtLetIntoEnv ctx pat val env hyps
         checkBlockCalls ctx stmts (i + 1) n nextHyps env
       | @syn.StmtExpr e ->
         let _ = checkExprCalls ctx e hyps env
-        let _ = invalidateMutResizeStmt ctx e env
+
         checkBlockCalls ctx stmts (i + 1) n hyps env
 
 fn checkMatchArmsCalls : ContractCtx -> List @syn.MatchArm -> Int -> Int -> Bool -> LinExpr -> Bool -> Prop -> List Prop -> MutableMap String LinExpr -> Unit with { Mut }
@@ -1443,7 +1447,7 @@ fn evalArgToLinOrTmp ctx prefix arg env hyps =
 fn checkTotalityBuiltinCall : ContractCtx -> String -> String -> List @syn.Expr -> @syn.Span -> List Prop -> MutableMap String LinExpr -> Bool with { Mut }
 fn checkTotalityBuiltinCall ctx alias name args sp hyps env =
   let nargs = @list.len args
-  if isTotalityIndexAtBuiltin alias name nargs || isTotalitySetAtBuiltin alias name nargs then
+  if (isTotalityIndexAtBuiltin alias name nargs || isTotalitySetAtBuiltin alias name nargs) && nargs >= 2 then
     let xsExpr = @list.at args 0
     let idxExpr = @list.at args 1
     let fullCallee = "@" ++ alias ++ "." ++ name
@@ -1458,7 +1462,7 @@ fn checkTotalityBuiltinCall ctx alias name args sp hyps env =
         let goal = PAnd (PGe idxLin (linConst 0)) (PLt idxLin lenLin)
         recordObligationFull ctx "TKY-PROVE-001" fullCallee kind sp (exprSpan idxExpr) cExpr callHyps goal ctx.finfo.params env
     true
-  else if isTotalitySliceAtBuiltin alias name nargs then
+  else if isTotalitySliceAtBuiltin alias name nargs && nargs >= 3 then
     let xsExpr = @list.at args 0
     let startExpr = @list.at args 1
     let endExpr = @list.at args 2
@@ -1615,6 +1619,7 @@ fn checkExprCalls ctx e hyps env =
     | @syn.EApp callee args sp ->
       let _ = checkExprCalls ctx callee hyps env
       let _ = checkExprListCalls ctx args 0 (@list.len args) hyps env
+      let _ = if mayResizeAtCall ctx callee env then invalidateMutableLengths ctx env else ()
       match callee with
         | @syn.EVar q ->
           if @str.len q.alias > 0 && @typ.isBuiltinAliasName q.alias then
@@ -1635,13 +1640,23 @@ fn checkExprCalls ctx e hyps env =
               else ()
             else ()
         | _ -> ()
-    | @syn.EBlock stmts _ -> checkBlockCalls ctx stmts 0 (@list.len stmts) hyps (cloneLinMap env)
+    | @syn.EBlock stmts _ ->
+      let nested = cloneLinMap env
+      let _ = checkBlockCalls ctx stmts 0 (@list.len stmts) hyps nested
+      let _ = @mutableMap.set env "#mutEpoch" (@mutableMap.getOr nested "#mutEpoch" (linConst 0))
+      ()
     | @syn.EIf cond tb eb _ ->
       let _ = checkExprCalls ctx cond hyps env
       let th = branchFacts ctx cond true hyps env
       let eh = branchFacts ctx cond false hyps env
-      let _ = checkExprCalls ctx tb th env
-      checkExprCalls ctx eb eh env
+      -- Effects on one edge cannot invalidate a fact on the other edge.
+      -- At the join, either edge may have resized an aliased collection.
+      let thenEnv = cloneLinMap env
+      let _ = checkExprCalls ctx tb th thenEnv
+      let _ = checkExprCalls ctx eb eh env
+      let tEpoch = @mutableMap.getOr thenEnv "#mutEpoch" (linConst 0)
+      let eEpoch = @mutableMap.getOr env "#mutEpoch" (linConst 0)
+      if tEpoch.constant != eEpoch.constant then invalidateMutableLengths ctx env else ()
     | @syn.EUnary _ inner _ -> checkExprCalls ctx inner hyps env
     | @syn.ERaise inner _ -> checkExprCalls ctx inner hyps env
     | @syn.EBinary op lhs rhs sp ->
@@ -1671,16 +1686,19 @@ fn checkExprCalls ctx e hyps env =
     | @syn.EField target _ _ -> checkExprCalls ctx target hyps env
     | @syn.ELam ps body _ ->
       let lamEnv = cloneLinMap env
+      let _ = invalidateMutableLengths ctx lamEnv
       let _ = shadowParamNames ctx ps 0 (@list.len ps) lamEnv
       checkExprCalls ctx body hyps lamEnv
     | @syn.EMatch scrut arms _ ->
       let _ = checkExprCalls ctx scrut hyps env
       let (okSL, sl) = exprToLinWs ctx.ws ctx.pkgId scrut env
       let (okSP, spProp) = exprToProp ctx.ws ctx.pkgId scrut env
-      checkMatchArmsCalls ctx arms 0 (@list.len arms) okSL sl okSP spProp hyps env
+      let _ = checkMatchArmsCalls ctx arms 0 (@list.len arms) okSL sl okSP spProp hyps env
+      invalidateMutableLengths ctx env
     | @syn.ECatch inner arms _ ->
       let _ = checkExprCalls ctx inner hyps env
-      checkArmsCalls ctx arms 0 (@list.len arms) hyps env
+      let _ = checkArmsCalls ctx arms 0 (@list.len arms) hyps env
+      invalidateMutableLengths ctx env
     | @syn.EProvide lExpr body _ ->
       let _ = checkExprCalls ctx lExpr hyps env
       checkExprCalls ctx body hyps env
@@ -1720,7 +1738,7 @@ fn verifyPkgFns ws pkg fnNames i n totalityOnly out =
 
 fn verifyImplMethodsLoop : @typ.CheckedWorkspace -> @typ.CheckedPkg -> @typ.ImplInfo -> Int -> Int -> Bool -> MutableArray ContractProofResult -> Unit with { Mut }
 fn verifyImplMethodsLoop ws pkg imp i n totalityOnly out =
-  if i >= n then ()
+  if i < 0 || i >= n || i >= @list.len imp.methodNames || i >= @list.len imp.methodBodies then ()
   else
     let mname = @list.at imp.methodNames i
     let mbody = @list.at imp.methodBodies i
