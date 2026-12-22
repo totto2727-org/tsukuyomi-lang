@@ -125,18 +125,18 @@ Perceus rc==1 COW immutable collections (Array, Map, Set, List) as defaults, exp
 ### `std/bytes` (`implemented`)
 
 - Unified sources: `moonbitlang/core:byte`, `moonbitlang/core:bytes`, `effect/Bytes`
-- Effect signature: Pure (SIMD U8x16 byte/slice search and zero-alloc line/field scanners)
+- Effect signature: Pure (portable SIMD byte/slice search and zero-alloc line/field scanners)
 - Layer / Scope / Stream contract: Works directly on MutableBuffer and String; includes @stream.Stream chunk-to-lines adapter.
 - FSL spec: `std/bytes/std_bytes_simd_search.fsl`
 - Tests: `std/bytes/bytes_test.tky`, `std/cli/cli_foundation_pbt_test.tky`, `std/bytes/std_bytes_simd_search.testplan.json`
 
 #### Key APIs
 
-| Tsukuyomi API                                                                    | Kind | Source Equivalents                            | Effect Contract | Notes                                                                                 |
-| -------------------------------------------------------------------------------- | ---- | --------------------------------------------- | --------------- | ------------------------------------------------------------------------------------- |
-| `indexOfByte / indexOfByteFrom / indexOfByteSimd / lastIndexOfByte / countByte`  | `fn` | memchr / Effect Bytes                         | Pure            | Routes buffer scans through inline @mutableBuffer.indexOfByte with U8x16 SIMD helpers |
-| `indexOfSlice / indexOfSliceFrom / indexOfSliceIgnoreAsciiCase / isBinaryBuffer` | `fn` | memmem / rg binary NUL detection              | Pure            | 16-byte SIMD first/last & dual-case prefilters with 8192-byte NUL prefix cap          |
-| `nextLineRange / forEachLineRange / splitFieldsRanges`                           | `fn` | Zero-allocation line and field range scanners | Pure            | Stack-safe tail-recursive scanners stripping CRLF cleanly                             |
+| Tsukuyomi API                                                                    | Kind | Source Equivalents                            | Effect Contract | Notes                                                                                          |
+| -------------------------------------------------------------------------------- | ---- | --------------------------------------------- | --------------- | ---------------------------------------------------------------------------------------------- |
+| `indexOfByte / indexOfByteFrom / indexOfByteSimd / lastIndexOfByte / countByte`  | `fn` | memchr / Effect Bytes                         | Pure            | Routes buffer scans through inline @mutableBuffer.indexOfByte with portable Simd U8 16 helpers |
+| `indexOfSlice / indexOfSliceFrom / indexOfSliceIgnoreAsciiCase / isBinaryBuffer` | `fn` | memmem / rg binary NUL detection              | Pure            | 16-byte SIMD first/last & dual-case prefilters with 8192-byte NUL prefix cap                   |
+| `nextLineRange / forEachLineRange / splitFieldsRanges`                           | `fn` | Zero-allocation line and field range scanners | Pure            | Stack-safe tail-recursive scanners stripping CRLF cleanly                                      |
 
 #### Constraints and Differences
 
@@ -148,7 +148,7 @@ Perceus rc==1 COW immutable collections (Array, Map, Set, List) as defaults, exp
 | ------------------ | ------------------------- | -------------- | --------------------- | ------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `moonbitlang-core` | `array`                   | `a11aff7557b4` | `std/array`           | `implemented` | `std/array/array_parallel_dispatch.fsl`    | Immutable Array with Perceus rc==1 COW reuse plus data-parallel parallelFill/parallelMap/parallelMapWithIndex (chunked & @fiber_local guarded) |
 | `moonbitlang-core` | `buffer`                  | `a11aff7557b4` | `runtime/collections` | `implemented` | `std/array/std_collections_cow.fsl`        | Builtin MutableBuffer for explicit linear/builder allocation                                                                                   |
-| `moonbitlang-core` | `bytes`                   | `a11aff7557b4` | `std/bytes`           | `implemented` | `std/bytes/std_bytes_simd_search.fsl`      | Portable U8x16 SIMD byte/slice scanning with zero-alloc line/field range scanners                                                              |
+| `moonbitlang-core` | `bytes`                   | `a11aff7557b4` | `std/bytes`           | `implemented` | `std/bytes/std_bytes_simd_search.fsl`      | Portable Simd U8 16 byte/slice scanning with zero-alloc line/field range scanners                                                              |
 | `moonbitlang-core` | `deque`                   | `a11aff7557b4` | `std/deque`           | `implemented` | `std/deque/deque_fifo_lifo_invariants.fsl` | Double-ended persistent/COW queue under std/collections                                                                                        |
 | `moonbitlang-core` | `hashmap`                 | `a11aff7557b4` | `runtime/collections` | `implemented` | `std/array/std_collections_cow.fsl`        | Builtin MutableMap / Map with Perceus COW                                                                                                      |
 | `moonbitlang-core` | `hashset`                 | `a11aff7557b4` | `runtime/collections` | `implemented` | `std/array/std_collections_cow.fsl`        | Builtin MutableSet / Set with Perceus COW                                                                                                      |

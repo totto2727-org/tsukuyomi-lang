@@ -44,6 +44,8 @@ record LowerCtx {
   nextCpsVar : Ref,
   monoQueue : MutableArray MonoWorkItem,
   seenMono : MutableMap String Int,
+  implMonoQueue : MutableArray ImplMonoWorkItem,
+  seenImplMono : MutableMap String Int,
   unitPid : Int
 }
 
@@ -129,7 +131,9 @@ record FnState {
   stmts : MutableArray MirStmt,
   vars : MutableMap String MirPlace,
   varTys : MutableMap String MirType,
-  typeEnv : MutableMap String @typ.Ty
+  typeEnv : MutableMap String @typ.Ty,
+  simdLocals : MutableMap String @simd_opt.SimdTy,
+  paramSimdTys : List (Bool, @simd_opt.SimdTy)
 }
 
 fn dummySpan : Unit -> @syn.Span
@@ -463,45 +467,49 @@ fn tyToForeign t =
     | @typ.TRefined _ inner -> tyToForeign inner
     | _ -> FVal
 
-fn tyToMirValTy : @typ.Ty -> MirValTy
-fn tyToMirValTy t =
-  match t with
-    | @typ.TInt -> MvInt
-    | @typ.TI8 -> MvI8
-    | @typ.TI16 -> MvI16
-    | @typ.TI32 -> MvI32
-    | @typ.TU8 -> MvU8
-    | @typ.TU16 -> MvU16
-    | @typ.TU32 -> MvU32
-    | @typ.TU64 -> MvU64
-    | @typ.TF32 -> MvF32
-    | @typ.TF64 -> MvF64
-    | @typ.TBool -> MvBool
-    | @typ.TUnit -> MvUnit
-    | @typ.TString -> MvObj
-    | @typ.TMutableBuffer -> MvObj
-    | @typ.TTuple _ -> MvObj
-    | @typ.TAnonRecord _ -> MvObj
-    | @typ.TComptime inner -> tyToMirValTy inner
-    | @typ.TList _ -> MvObj
-    | @typ.TArray _ -> MvObj
-    | @typ.TMap _ _ -> MvObj
-    | @typ.TSet _ -> MvObj
-    | @typ.TMutableArray _ -> MvObj
-    | @typ.TMutableMap _ _ -> MvObj
-    | @typ.TMutableSet _ -> MvObj
-    | @typ.TSlab _ -> MvObj
-    | @typ.TNamed _ -> MvObj
-    | @typ.TApplied _ _ -> MvObj
-    | @typ.TRefined _ inner -> tyToMirValTy inner
-    | _ -> MvVal
+fn tyToMirValTy : @typ.CheckedWorkspace -> @typ.Ty -> MirValTy
+fn tyToMirValTy ws t =
+  let (isS, sty) = tyToMirSimdTy ws t
+  if isS then
+    if @simd_opt.simdChunkCount sty <= 4 then MvSimd sty else MvObj
+  else
+    match t with
+      | @typ.TInt -> MvInt
+      | @typ.TI8 -> MvI8
+      | @typ.TI16 -> MvI16
+      | @typ.TI32 -> MvI32
+      | @typ.TU8 -> MvU8
+      | @typ.TU16 -> MvU16
+      | @typ.TU32 -> MvU32
+      | @typ.TU64 -> MvU64
+      | @typ.TF32 -> MvF32
+      | @typ.TF64 -> MvF64
+      | @typ.TBool -> MvBool
+      | @typ.TUnit -> MvUnit
+      | @typ.TString -> MvObj
+      | @typ.TMutableBuffer -> MvObj
+      | @typ.TTuple _ -> MvObj
+      | @typ.TAnonRecord _ -> MvObj
+      | @typ.TComptime inner -> tyToMirValTy ws inner
+      | @typ.TList _ -> MvObj
+      | @typ.TArray _ -> MvObj
+      | @typ.TMap _ _ -> MvObj
+      | @typ.TSet _ -> MvObj
+      | @typ.TMutableArray _ -> MvObj
+      | @typ.TMutableMap _ _ -> MvObj
+      | @typ.TMutableSet _ -> MvObj
+      | @typ.TSlab _ -> MvObj
+      | @typ.TNamed _ -> MvObj
+      | @typ.TApplied _ _ -> MvObj
+      | @typ.TRefined _ inner -> tyToMirValTy ws inner
+      | _ -> MvVal
 
-fn tyListToMirValTy : List @typ.Ty -> Int -> Int -> MutableArray MirValTy -> List MirValTy
-fn tyListToMirValTy xs i n out =
+fn tyListToMirValTy : @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> MutableArray MirValTy -> List MirValTy
+fn tyListToMirValTy ws xs i n out =
   if i >= n then @mutableArray.toList out
   else
-    let _ = @mutableArray.push out (tyToMirValTy (@list.get xs i))
-    tyListToMirValTy xs (i + 1) n out
+    let _ = @mutableArray.push out (tyToMirValTy ws (@list.get xs i))
+    tyListToMirValTy ws xs (i + 1) n out
 
 fn refiTagOfTy : @typ.Ty -> String
 fn refiTagOfTy t =
@@ -1343,7 +1351,9 @@ fn subState st stmts vars varTys =
     stmts = stmts,
     vars = vars,
     varTys = varTys,
-    typeEnv = st.typeEnv
+    typeEnv = st.typeEnv,
+    simdLocals = st.simdLocals,
+    paramSimdTys = st.paramSimdTys
   }
 
 fn lowerExprList : FnState -> List @syn.Expr -> Int -> Int -> String -> MutableArray Int -> List Int ! [IoError]
@@ -1399,9 +1409,16 @@ fn bindLetFieldPats st fps i n valLocal rec =
     ()
   else
     let fp = @list.get fps i
-    let fidx = @mutableMap.getOr rec.fieldIndex fp.name 0
+    let (isSimd, sty) = lookupSimdLocal st valLocal
+    let lane = vecFieldLaneIdx fp.name
     let fl = allocLocal st
-    let _ = emit st (MBoxGet fl valLocal fidx)
+    let _ =
+      if isSimd && lane >= 0 && lane < sty.lanes then
+        emit st (MSimdExtractLane fl sty valLocal lane)
+      else
+        let fidx = @mutableMap.getOr rec.fieldIndex fp.name 0
+        emit st (MBoxGet fl valLocal fidx)
+    let fidx = @mutableMap.getOr rec.fieldIndex fp.name 0
     let fty =
       if fidx < @list.len rec.fieldTys then tyToMirType (@list.get rec.fieldTys fidx)
       else MtUnknown
@@ -1496,7 +1513,8 @@ fn makeFnWrapperClosure st sym arity =
     paramCount = arity,
     localsCount = @ref.get nextL,
     body = @mutableArray.toList cstmts,
-    retLocal = dst
+    retLocal = dst,
+    simdLocalTys = []
   })
   let out = allocLocal st
   let _ = emit st (MMakeClosure out csym [])
@@ -1544,10 +1562,12 @@ fn makePartialFnClosure st sym capArgLocals fullArity =
     paramCount = remArity,
     localsCount = @ref.get nextL,
     body = @mutableArray.toList cstmts,
-    retLocal = dst
+    retLocal = dst,
+    simdLocalTys = []
   })
   let out = allocLocal st
-  let _ = emit st (MMakeClosure out csym capArgLocals)
+  let boxedCaps = ensureBoxedSimdList st capArgLocals 0 (@list.len capArgLocals) (@mutableArray.new ())
+  let _ = emit st (MMakeClosure out csym boxedCaps)
   out
 
 fn lowerLayerOp : FnState -> List @syn.LayerOpDef -> Int -> Int -> String -> String -> Int ! [IoError]
@@ -1625,15 +1645,17 @@ fn lowerExpr st expr envVar =
       d
     | @syn.ETuple elems _ ->
       let ls = lowerExprList st elems 0 (@list.len elems) envVar (@mutableArray.new ())
+      let bls = ensureBoxedSimdList st ls 0 (@list.len ls) (@mutableArray.new ())
       let d = allocLocal st
-      let _ = emit st (MMakeBox d 4 0 ls)
+      let _ = emit st (MMakeBox d 4 0 bls)
       d
     | @syn.EList elems _ ->
       let ls = lowerExprList st elems 0 (@list.len elems) envVar (@mutableArray.new ())
+      let bls = ensureBoxedSimdList st ls 0 (@list.len ls) (@mutableArray.new ())
       let d = allocLocal st
-      let _ = emit st (MMakeList d ls)
+      let _ = emit st (MMakeList d bls)
       d
-    | @syn.ERecordLit q fields _ -> lowerRecordOrErrorLit st q fields envVar
+    | @syn.ERecordLit q fields sp -> lowerRecordOrErrorLit st q fields sp envVar
     | @syn.EAnonRecord fields _ ->
       let fls =
         if anonFieldsMatchOrder fields st.activeCapOpOrder then
@@ -1641,8 +1663,9 @@ fn lowerExpr st expr envVar =
         else
           let sorted = sortAnonFieldInits fields
           lowerFieldInitValues st sorted 0 (@list.len sorted) envVar (@mutableArray.new ())
+      let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
       let d = allocLocal st
-      let _ = emit st (MMakeBox d 2 0 fls)
+      let _ = emit st (MMakeBox d 2 0 bfls)
       d
     | @syn.EAnn inner tyExpr _ ->
       if isQuoteExprTypeExpr st tyExpr then
@@ -1692,11 +1715,24 @@ fn lowerExpr st expr envVar =
       let savedTys = cloneTypeMap st.varTys
       let thenSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
       let _ = emitBranchCov thenSub sp true
-      let tv = lowerExpr thenSub thenE envVar
+      let tvRaw = lowerExpr thenSub thenE envVar
       let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap savedVars) (cloneTypeMap savedTys)
       let _ = emitBranchCov elseSub sp false
-      let ev = lowerExpr elseSub elseE envVar
+      let evRaw = lowerExpr elseSub elseE envVar
       let d = allocLocal st
+      let (hasResTy, resTy) = resolveLowerExprTy st sp
+      let (isResSimd, resSty) = if hasResTy then tyToMirSimdTy st.ctx.ws resTy else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+      let (tvS, tvSty) = lookupSimdLocal st tvRaw
+      let (evS, _) = lookupSimdLocal st evRaw
+      let (tv, ev) =
+        if isResSimd then
+          let _ = recordSimdLocal st d resSty
+          (ensureUnboxedSimd thenSub tvRaw resSty, ensureUnboxedSimd elseSub evRaw resSty)
+        else if tvS && evS then
+          let _ = recordSimdLocal st d tvSty
+          (tvRaw, evRaw)
+        else
+          (ensureBoxedSimd thenSub tvRaw, ensureBoxedSimd elseSub evRaw)
       let _ = emit st (MIf c (@mutableArray.toList thenSub.stmts) (@mutableArray.toList elseSub.stmts) d tv ev)
       d
     | @syn.EBlock stmts _ ->
@@ -1757,6 +1793,17 @@ fn lowerVar st q envVar =
   if @str.len q.alias == 0 && @mutableMap.has st.vars q.name then
     let place = @mutableMap.getOr st.vars q.name (PLocal 0)
     let d = allocLocal st
+    let _ =
+      match place with
+        | PParam idx ->
+          if idx >= 0 && idx < @list.len st.paramSimdTys then
+            let (isS, sty) = @list.get st.paramSimdTys idx
+            if isS then recordSimdLocal st d sty else ()
+          else ()
+        | PLocal sl ->
+          let (isS, sty) = lookupSimdLocal st sl
+          if isS then recordSimdLocal st d sty else ()
+        | _ -> ()
     let _ = emit st (MAssignCopy d place)
     d
   else
@@ -1803,42 +1850,47 @@ fn lowerVarPreludeCtor st q =
   else
     raise (IoError { message = "undefined identifier in MIR lower: " ++ q.name })
 
-fn lowerRecordOrErrorLit : FnState -> @syn.QName -> List @syn.FieldInit -> String -> Int ! [IoError]
-fn lowerRecordOrErrorLit st q fields envVar =
-  let pid = resolvePkg st q.alias
-  if pid >= 0 then
-    let pkg = @list.get st.ctx.ws.packages pid
-    if @mutableMap.has pkg.records q.name then
-      let rec = @mutableMap.getOr pkg.records q.name (dummyRec ())
-      let fls = lowerOrderedFields st rec.fieldNames 0 (@list.len rec.fieldNames) fields envVar (@mutableArray.new ())
-      let d = allocLocal st
-      let _ = emit st (MMakeBox d 2 0 fls)
-      d
-    else
-      if @mutableMap.has pkg.errors q.name then
-        let err = @mutableMap.getOr pkg.errors q.name (dummyErr ())
-        let fls = lowerOrderedFields st err.fieldNames 0 (@list.len err.fieldNames) fields envVar (@mutableArray.new ())
+fn lowerRecordOrErrorLit : FnState -> @syn.QName -> List @syn.FieldInit -> @syn.Span -> String -> Int ! [IoError]
+fn lowerRecordOrErrorLit st q fields sp envVar =
+  let (isSimdRec, simdRecL) = tryLowerSimdRecordLit st q fields sp envVar
+  if isSimdRec then simdRecL
+  else
+    let pid = resolvePkg st q.alias
+    if pid >= 0 then
+      let pkg = @list.get st.ctx.ws.packages pid
+      if @mutableMap.has pkg.records q.name then
+        let rec = @mutableMap.getOr pkg.records q.name (dummyRec ())
+        let fls = lowerOrderedFields st rec.fieldNames 0 (@list.len rec.fieldNames) fields envVar (@mutableArray.new ())
+        let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
         let d = allocLocal st
-        let _ = emit st (MMakeBox d 8 err.tag fls)
+        let _ = emit st (MMakeBox d 2 0 bfls)
         d
       else
-        if @str.len q.alias == 0 && @typ.builtinErrTag q.name > 0 then
-          let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
-          let ml = lowerExpr st msgExpr envVar
+        if @mutableMap.has pkg.errors q.name then
+          let err = @mutableMap.getOr pkg.errors q.name (dummyErr ())
+          let fls = lowerOrderedFields st err.fieldNames 0 (@list.len err.fieldNames) fields envVar (@mutableArray.new ())
+          let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
           let d = allocLocal st
-          let _ = emit st (MMakeBox d 8 (@typ.builtinErrTag q.name) [ml])
+          let _ = emit st (MMakeBox d 8 err.tag bfls)
           d
         else
-          raise (IoError { message = "unknown record/error: " ++ q.name })
-  else
-    if @str.len q.alias == 0 && @typ.builtinErrTag q.name > 0 then
-      let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
-      let ml = lowerExpr st msgExpr envVar
-      let d = allocLocal st
-      let _ = emit st (MMakeBox d 8 (@typ.builtinErrTag q.name) [ml])
-      d
+          if @str.len q.alias == 0 && @typ.builtinErrTag q.name > 0 then
+            let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
+            let ml = lowerExpr st msgExpr envVar
+            let d = allocLocal st
+            let _ = emit st (MMakeBox d 8 (@typ.builtinErrTag q.name) [ml])
+            d
+          else
+            raise (IoError { message = "unknown record/error: " ++ q.name })
     else
-      raise (IoError { message = "unknown record/error: " ++ q.name })
+      if @str.len q.alias == 0 && @typ.builtinErrTag q.name > 0 then
+        let msgExpr = findFieldInit fields 0 (@list.len fields) "message"
+        let ml = lowerExpr st msgExpr envVar
+        let d = allocLocal st
+        let _ = emit st (MMakeBox d 8 (@typ.builtinErrTag q.name) [ml])
+        d
+      else
+        raise (IoError { message = "unknown record/error: " ++ q.name })
 
 fn findFieldIndexFallback : List @typ.CheckedPkg -> Int -> Int -> String -> Int
 fn findFieldIndexFallback pkgs i n fname =
@@ -1921,7 +1973,9 @@ fn lookupFieldIndex ctx rpid rname fname =
 
 fn lowerFieldAccess : FnState -> @syn.Expr -> String -> String -> Int ! [IoError]
 fn lowerFieldAccess st target fname envVar =
-  if @typ.isDecDigitsStr fname then
+  let (isSimdField, simdFieldL) = tryLowerSimdFieldAccess st target fname envVar
+  if isSimdField then simdFieldL
+  else if @typ.isDecDigitsStr fname then
     let tl = lowerExpr st target envVar
     let d = allocLocal st
     let _ = emit st (MBoxGet d tl (@str.parseInt fname))
@@ -1986,9 +2040,13 @@ fn lowerApp st callee args envVar =
       if @str.len q.alias > 0 && isBuiltinAlias q.alias then
         if (q.alias == "array" || q.alias == "list") && (q.name == "sort" || q.name == "sortBy") then
           lowerSortCall st (q.alias == "array") (q.name == "sortBy") args q.span envVar
+        else if q.alias == "simdrt" then
+          lowerSimdBuiltinCall st q.name args q.span envVar
+        else if q.alias == "numrt" && (q.name == "sqrt" || q.name == "isFinite") && @list.len args == 1 then
+          lowerNumRtUnary st q.name args q.span envVar
         else if q.alias == "numrt" && q.name == "cast" && @list.len args == 1 then
           let arg0 = @list.get args 0
-          let srcL = lowerExpr st arg0 envVar
+          let srcL = ensureBoxedSimd st (lowerExpr st arg0 envVar)
           let (hasSrc, srcTyp) = resolveLowerExprTy st (reqExprSpan arg0)
           let (hasDst, rawDstTyp) = resolveLowerExprTy st q.span
           let dstTyp =
@@ -2005,15 +2063,17 @@ fn lowerApp st callee args envVar =
             if q.alias == "map" then "imap." ++ q.name
             else q.alias ++ "." ++ q.name
           let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let bargLocals = ensureBoxedSimdList st argLocals 0 (@list.len argLocals) (@mutableArray.new ())
           let d = allocLocal st
-          let _ = emit st (MCallBuiltin d bName argLocals envVar)
+          let _ = emit st (MCallBuiltin d bName bargLocals envVar)
           d
       else
         if @str.len q.alias == 0 && @mutableMap.has st.vars q.name then
           let cl = lowerVar st q envVar
           let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+          let bargLocals = ensureBoxedSimdList st argLocals 0 (@list.len argLocals) (@mutableArray.new ())
           let d = allocLocal st
-          let _ = emit st (MCallClosure d cl argLocals envVar)
+          let _ = emit st (MCallClosure d cl bargLocals envVar)
           d
         else
           let pid = resolvePkg st q.alias
@@ -2022,8 +2082,9 @@ fn lowerApp st callee args envVar =
             if @mutableMap.has pkg.ctors q.name then
               let cinfo = @mutableMap.getOr pkg.ctors q.name (dummyCtor ())
               let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
+              let bargLocals = ensureBoxedSimdList st argLocals 0 (@list.len argLocals) (@mutableArray.new ())
               let d = allocLocal st
-              let _ = emit st (MMakeBox d 3 cinfo.tag argLocals)
+              let _ = emit st (MMakeBox d 3 cinfo.tag bargLocals)
               d
             else
               if @mutableMap.has pkg.foreignFns q.name then
@@ -2062,7 +2123,7 @@ fn lowerApp st callee args envVar =
                   let finfo = @mutableMap.getOr pkg.fns q.name (dummyFn ())
                   let np = @list.len finfo.paramTys
                   let fnArity = @list.len finfo.params
-                  let targetSym =
+                  let (targetSym, subParamTys, subRetTy) =
                     if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 then
                       let callPkg = if st.pkgId >= 0 && st.pkgId < @list.len st.ctx.ws.packages then @list.get st.ctx.ws.packages st.pkgId else pkg
                       let cKey = @typ.exprLocKey q.span
@@ -2070,11 +2131,15 @@ fn lowerApp st callee args envVar =
                       if @mutableMap.has callPkg.callInsts cKey then
                         let ci = @mutableMap.getOr callPkg.callInsts cKey dummyCi
                         let subArgs = substCallInstArgs st.typeEnv ci.typeArgs 0 (@list.len ci.typeArgs) (@mutableArray.new ())
-                        enqueueMonoCall st.ctx pid q.name subArgs
+                        let cEnv = @mutableMap.new ()
+                        let _ = fillTypeEnv subArgs 0 (@list.len subArgs) cEnv
+                        let spt = substTypeEnvList cEnv finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+                        let srt = substTypeEnv cEnv finfo.retTy
+                        (enqueueMonoCall st.ctx pid q.name subArgs, spt, srt)
                       else
-                        fnSymbol pid q.name
+                        (fnSymbol pid q.name, finfo.paramTys, finfo.retTy)
                     else
-                      fnSymbol pid q.name
+                      (fnSymbol pid q.name, finfo.paramTys, finfo.retTy)
                   if fnHasComptimeParam finfo.paramTys 0 np then
                     let (folded, foldedL) = tryLowerComptimeCall st pid q.name finfo args
                     if folded then foldedL
@@ -2083,24 +2148,33 @@ fn lowerApp st callee args envVar =
                       if @list.len argLocals < fnArity then
                         makePartialFnClosure st targetSym argLocals fnArity
                       else
+                        let pargs = prepareDirectSimdArgs st argLocals subParamTys 0 (@list.len argLocals) (@mutableArray.new ())
                         let d = allocLocal st
-                        let _ = emit st (MCallDirect d targetSym argLocals envVar)
+                        let (isRetS, retSty) = tyToMirSimdTy st.ctx.ws subRetTy
+                        let _ = if isRetS then recordSimdLocal st d retSty else ()
+                        let _ = emit st (MCallDirect d targetSym pargs envVar)
                         d
                   else if fnHasQuoteExprParam st.ctx finfo.paramTys 0 np then
                     let argLocals = lowerQuotedCallArgs st finfo.paramTys args 0 (@list.len args) envVar (@mutableArray.new ())
                     if @list.len argLocals < fnArity then
                       makePartialFnClosure st targetSym argLocals fnArity
                     else
+                      let pargs = prepareDirectSimdArgs st argLocals subParamTys 0 (@list.len argLocals) (@mutableArray.new ())
                       let d = allocLocal st
-                      let _ = emit st (MCallDirect d targetSym argLocals envVar)
+                      let (isRetS, retSty) = tyToMirSimdTy st.ctx.ws subRetTy
+                      let _ = if isRetS then recordSimdLocal st d retSty else ()
+                      let _ = emit st (MCallDirect d targetSym pargs envVar)
                       d
                   else
                     let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
                     if @list.len argLocals < fnArity then
                       makePartialFnClosure st targetSym argLocals fnArity
                     else
+                      let pargs = prepareDirectSimdArgs st argLocals subParamTys 0 (@list.len argLocals) (@mutableArray.new ())
                       let d = allocLocal st
-                      let _ = emit st (MCallDirect d targetSym argLocals envVar)
+                      let (isRetS, retSty) = tyToMirSimdTy st.ctx.ws subRetTy
+                      let _ = if isRetS then recordSimdLocal st d retSty else ()
+                      let _ = emit st (MCallDirect d targetSym pargs envVar)
                       d
                 else
                   lowerAppPreludeOrClosure st callee q args envVar
@@ -2152,17 +2226,20 @@ fn lowerLambda st params body =
     stmts = @mutableArray.new (),
     vars = clVars,
     varTys = clTys,
-    typeEnv = st.typeEnv
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
   }
   let _ = emit cSt MSafepoint
-  let ret = lowerExpr cSt body ""
+  let ret = ensureBoxedSimd cSt (lowerExpr cSt body "")
   let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
     symbol = csym,
     captureCount = @list.len freeNames,
     paramCount = @list.len params,
     localsCount = @ref.get cSt.nextLocal,
     body = @mutableArray.toList cSt.stmts,
-    retLocal = ret
+    retLocal = ret,
+    simdLocalTys = collectSimdLocalTys cSt
   })
   let d = allocLocal st
   let _ = emit st (MMakeClosure d csym (@mutableArray.toList capLocals))
@@ -2175,8 +2252,25 @@ fn buildCaptures st names i n capLocals clVars clTys =
   else
     let name = @list.get names i
     let place = @mutableMap.getOr st.vars name (PLocal 0)
-    let l = allocLocal st
-    let _ = emit st (MAssignCopy l place)
+    let lRaw = allocLocal st
+    let _ = emit st (MAssignCopy lRaw place)
+    let l =
+      match place with
+        | PLocal sl ->
+          let (isS, sty) = lookupSimdLocal st sl
+          if isS then
+            let _ = recordSimdLocal st lRaw sty
+            ensureBoxedSimd st lRaw
+          else lRaw
+        | PParam idx ->
+          if idx >= 0 && idx < @list.len st.paramSimdTys then
+            let (isS, sty) = @list.get st.paramSimdTys idx
+            if isS then
+              let _ = recordSimdLocal st lRaw sty
+              ensureBoxedSimd st lRaw
+            else lRaw
+          else lRaw
+        | _ -> lRaw
     let _ = @mutableArray.push capLocals l
     let _ = @mutableMap.set clVars name (PCapture i)
     let _ = @mutableMap.set clTys name (@mutableMap.getOr st.varTys name MtUnknown)
@@ -2245,7 +2339,9 @@ fn buildOneShotGuardClosure st kLocal =
     stmts = @mutableArray.new (),
     vars = @mutableMap.new (),
     varTys = @mutableMap.new (),
-    typeEnv = st.typeEnv
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
   }
   let _ = emit cSt MSafepoint
   let argL = allocLocal cSt
@@ -2286,7 +2382,8 @@ fn buildOneShotGuardClosure st kLocal =
     paramCount = 1,
     localsCount = @ref.get cSt.nextLocal,
     body = @mutableArray.toList cSt.stmts,
-    retLocal = resL
+    retLocal = resL,
+    simdLocalTys = collectSimdLocalTys cSt
   })
   let d = allocLocal st
   let _ = emit st (MMakeClosure d csym [consumedRef, kLocal])
@@ -2317,7 +2414,9 @@ fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
     stmts = @mutableArray.new (),
     vars = clVars,
     varTys = clTys,
-    typeEnv = st.typeEnv
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
   }
   let _ = emit cSt MSafepoint
   let argLocal = allocLocal cSt
@@ -2332,7 +2431,8 @@ fn buildOneShotRestClosure st handledCaps pat restStmts outerK =
     paramCount = 1,
     localsCount = @ref.get cSt.nextLocal,
     body = @mutableArray.toList cSt.stmts,
-    retLocal = ret
+    retLocal = ret,
+    simdLocalTys = collectSimdLocalTys cSt
   })
   let d = allocLocal st
   let _ = emit st (MMakeClosure d csym (@mutableArray.toList capLocals))
@@ -2552,17 +2652,20 @@ fn lowerHandleOpClosure st arm =
     stmts = @mutableArray.new (),
     vars = clVars,
     varTys = clTys,
-    typeEnv = st.typeEnv
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
   }
   let _ = emit cSt MSafepoint
-  let ret = lowerExpr cSt arm.body ""
+  let ret = ensureBoxedSimd cSt (lowerExpr cSt arm.body "")
   let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
     symbol = csym,
     captureCount = @list.len freeNames,
     paramCount = @list.len allParams,
     localsCount = @ref.get cSt.nextLocal,
     body = @mutableArray.toList cSt.stmts,
-    retLocal = ret
+    retLocal = ret,
+    simdLocalTys = collectSimdLocalTys cSt
   })
   let d = allocLocal st
   let _ = emit st (MMakeClosure d csym (@mutableArray.toList capLocals))
@@ -2632,7 +2735,8 @@ fn buildHandleRetClosure st hasRet retVar retBody =
       paramCount = 1,
       localsCount = 1,
       body = cstmts,
-      retLocal = 0
+      retLocal = 0,
+      simdLocalTys = []
     })
     let d = allocLocal st
     let _ = emit st (MMakeClosure d csym [])
@@ -2654,11 +2758,15 @@ fn lowerHandle st body opArms hasRet retVar retBody envVar =
 
 fn lowerCatch : FnState -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> String -> Int ! [IoError]
 fn lowerCatch st inner arms catchSp envVar =
+  let (hasResTy, resTy) = resolveLowerExprTy st catchSp
+  let (isResSimd, resSty) = if hasResTy then tyToMirSimdTy st.ctx.ws resTy else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
   let trySub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
-  let tryVal = lowerExpr trySub inner envVar
+  let tryValRaw = lowerExpr trySub inner envVar
+  let tryVal = if isResSimd then ensureUnboxedSimd trySub tryValRaw resSty else ensureBoxedSimd trySub tryValRaw
   let errLocal = allocLocal st
-  let mirArms = lowerCatchArms st catchSp arms 0 (@list.len arms) envVar (@mutableArray.new ())
+  let mirArms = lowerCatchArms st catchSp arms 0 (@list.len arms) envVar isResSimd resSty (@mutableArray.new ())
   let d = allocLocal st
+  let _ = if isResSimd then recordSimdLocal st d resSty else ()
   let _ = emit st (MCatch (@mutableArray.toList trySub.stmts) tryVal errLocal mirArms d)
   d
 
@@ -2679,8 +2787,8 @@ fn resolveCatchErrorInfo st q =
   else
     (0, dummyErr (), true)
 
-fn lowerCatchArms : FnState -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> MutableArray MirCatchArm -> List MirCatchArm ! [IoError]
-fn lowerCatchArms st catchSp arms i n envVar acc =
+fn lowerCatchArms : FnState -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> Bool -> @simd_opt.SimdTy -> MutableArray MirCatchArm -> List MirCatchArm ! [IoError]
+fn lowerCatchArms st catchSp arms i n envVar isResSimd resSty acc =
   if i >= n then
     @mutableArray.toList acc
   else
@@ -2709,7 +2817,8 @@ fn lowerCatchArms st catchSp arms i n envVar acc =
         | _ -> (false, 0, false, 0)
     let armSub = subState st (@mutableArray.new ()) subVars subTys
     let _ = emitMatchArmCov armSub catchSp i
-    let rval = lowerExpr armSub arm.body envVar
+    let rvalRaw = lowerExpr armSub arm.body envVar
+    let rval = if isResSimd then ensureUnboxedSimd armSub rvalRaw resSty else ensureBoxedSimd armSub rvalRaw
     let _ = @mutableArray.push acc (MirCatchArm {
       hasTag = hasTag,
       errorTag = etag,
@@ -2719,7 +2828,7 @@ fn lowerCatchArms st catchSp arms i n envVar acc =
       body = @mutableArray.toList armSub.stmts,
       resultVal = rval
     })
-    lowerCatchArms st catchSp arms (i + 1) n envVar acc
+    lowerCatchArms st catchSp arms (i + 1) n envVar isResSimd resSty acc
 
 fn bindCatchBuiltinFields : FnState -> List @syn.FieldPat -> Int -> Int -> MutableMap String MirPlace -> MutableArray MirFieldBind -> Unit
 fn bindCatchBuiltinFields st fps i n subVars out =
@@ -3085,22 +3194,33 @@ fn lowerMatchCascade st sl scrutTy matchSp arms i n envVar =
       let armSub = subState st (@mutableArray.new ()) armVars armTys
       let _ = bindPatForCascade armSub sl scrutTy arm.pat armVars armTys
       let _ = emitMatchArmCov armSub matchSp i
-      let tv = lowerExpr armSub arm.body envVar
+      let tvRaw = lowerExpr armSub arm.body envVar
       let elseSub = subState st (@mutableArray.new ()) (clonePlaceMap st.vars) (cloneTypeMap st.varTys)
-      let ev = lowerMatchCascade elseSub sl scrutTy matchSp arms (i + 1) n envVar
+      let evRaw = lowerMatchCascade elseSub sl scrutTy matchSp arms (i + 1) n envVar
       let dst = allocLocal st
+      let (tvS, tvSty) = lookupSimdLocal st tvRaw
+      let (evS, _) = lookupSimdLocal st evRaw
+      let (tv, ev) =
+        if tvS && evS then
+          let _ = recordSimdLocal st dst tvSty
+          (tvRaw, evRaw)
+        else
+          (ensureBoxedSimd armSub tvRaw, ensureBoxedSimd elseSub evRaw)
       let _ = emit st (MIf condL (@mutableArray.toList armSub.stmts) (@mutableArray.toList elseSub.stmts) dst tv ev)
       dst
 
 fn lowerMatch : FnState -> @syn.Expr -> List @syn.MatchArm -> @syn.Span -> String -> Int ! [IoError]
 fn lowerMatch st scrut arms matchSp envVar =
   let scrutTy = inferExprType st scrut
-  let sl = lowerExpr st scrut envVar
+  let sl = ensureBoxedSimd st (lowerExpr st scrut envVar)
   if matchNeedsCascade arms 0 (@list.len arms) then
     lowerMatchCascade st sl scrutTy matchSp arms 0 (@list.len arms) envVar
   else
-    let mirArms = lowerMatchArms st scrutTy matchSp arms 0 (@list.len arms) envVar (@mutableArray.new ())
+    let (hasResTy, resTy) = resolveLowerExprTy st matchSp
+    let (isResSimd, resSty) = if hasResTy then tyToMirSimdTy st.ctx.ws resTy else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    let mirArms = lowerMatchArms st scrutTy matchSp arms 0 (@list.len arms) envVar isResSimd resSty (@mutableArray.new ())
     let d = allocLocal st
+    let _ = if isResSimd then recordSimdLocal st d resSty else ()
     let _ = emit st (MMatch sl mirArms d)
     d
 
@@ -3214,8 +3334,8 @@ fn bindMatchArmPat st scrutTy pat subVars subTys binds =
       let _ = bindSubAnonRecFieldsPath st sorted fs 0 (@list.len sorted) [] subVars subTys binds
       CondAlways
 
-fn lowerMatchArms : FnState -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> MutableArray MirMatchArm -> List MirMatchArm ! [IoError]
-fn lowerMatchArms st scrutTy matchSp arms i n envVar acc =
+fn lowerMatchArms : FnState -> MirType -> @syn.Span -> List @syn.MatchArm -> Int -> Int -> String -> Bool -> @simd_opt.SimdTy -> MutableArray MirMatchArm -> List MirMatchArm ! [IoError]
+fn lowerMatchArms st scrutTy matchSp arms i n envVar isResSimd resSty acc =
   if i >= n then
     @mutableArray.toList acc
   else
@@ -3226,14 +3346,15 @@ fn lowerMatchArms st scrutTy matchSp arms i n envVar acc =
     let cond = bindMatchArmPat st scrutTy arm.pat subVars subTys binds
     let armSub = subState st (@mutableArray.new ()) subVars subTys
     let _ = emitMatchArmCov armSub matchSp i
-    let rval = lowerExpr armSub arm.body envVar
+    let rvalRaw = lowerExpr armSub arm.body envVar
+    let rval = if isResSimd then ensureUnboxedSimd armSub rvalRaw resSty else ensureBoxedSimd armSub rvalRaw
     let _ = @mutableArray.push acc (MirMatchArm {
       cond = cond,
       binds = @mutableArray.toList binds,
       body = @mutableArray.toList armSub.stmts,
       resultVal = rval
     })
-    lowerMatchArms st scrutTy matchSp arms (i + 1) n envVar acc
+    lowerMatchArms st scrutTy matchSp arms (i + 1) n envVar isResSimd resSty acc
 
 fn bindSubRecFields : FnState -> List @syn.FieldPat -> Int -> Int -> @typ.RecordInfo -> MutableMap String MirPlace -> MutableMap String MirType -> MutableArray MirPatBind -> Unit
 fn bindSubRecFields st fps i n rec subVars subTys binds =
@@ -3402,7 +3523,9 @@ fn lowerPkgRefinements ctx pkg names i n out =
       stmts = @mutableArray.new (),
       vars = vars,
       varTys = @mutableMap.new (),
-      typeEnv = @mutableMap.new ()
+      typeEnv = @mutableMap.new (),
+      simdLocals = @mutableMap.new (),
+      paramSimdTys = []
     }
     let _ = emit st MSafepoint
     let _ = emitLineCov st refi.span
@@ -3434,7 +3557,8 @@ fn lowerPkgRefinements ctx pkg names i n out =
       paramCount = 1,
       localsCount = @ref.get st.nextLocal,
       body = @mutableArray.toList st.stmts,
-      retLocal = dst
+      retLocal = dst,
+      simdLocalTys = collectSimdLocalTys st
     })
     lowerPkgRefinements ctx pkg names (i + 1) n out
 
@@ -3455,7 +3579,9 @@ fn lowerPkgLayers ctx pkg names i n out =
       stmts = @mutableArray.new (),
       vars = @mutableMap.new (),
       varTys = @mutableMap.new (),
-      typeEnv = @mutableMap.new ()
+      typeEnv = @mutableMap.new (),
+      simdLocals = @mutableMap.new (),
+      paramSimdTys = []
     }
     let lay =
       match linfo.kind with
@@ -3483,7 +3609,8 @@ fn lowerPkgLayers ctx pkg names i n out =
       paramCount = 0,
       localsCount = @ref.get st.nextLocal,
       body = @mutableArray.toList st.stmts,
-      retLocal = lay
+      retLocal = lay,
+      simdLocalTys = collectSimdLocalTys st
     })
     lowerPkgLayers ctx pkg names (i + 1) n out
 
@@ -3681,10 +3808,12 @@ fn lowerOnePkgFnConcrete ctx pkg fname finfo out =
   let _ =
     if isPureEffects finfo.effects then
       @mutableMap.set ctx.paramRetMeta sym (MirFnParamRetMeta {
-        paramTys = tyListToMirValTy finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ()),
-        retTy = tyToMirValTy finfo.retTy
+        paramTys = tyListToMirValTy ctx.ws finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ()),
+        retTy = tyToMirValTy ctx.ws finfo.retTy
       })
     else ()
+  let paramSimds = buildParamSimdTys ctx.ws finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+  let (isRetSimd, retSty) = tyToMirSimdTy ctx.ws finfo.retTy
   let st = FnState {
     ctx = ctx,
     pkgId = pkg.pkgId,
@@ -3695,7 +3824,9 @@ fn lowerOnePkgFnConcrete ctx pkg fname finfo out =
     stmts = @mutableArray.new (),
     vars = vars,
     varTys = varTys,
-    typeEnv = @mutableMap.new ()
+    typeEnv = @mutableMap.new (),
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = paramSimds
   }
   let _ = emit st MSafepoint
   let _ = emitLineCov st finfo.span
@@ -3704,13 +3835,15 @@ fn lowerOnePkgFnConcrete ctx pkg fname finfo out =
       emitRequiresGuards st finfo finfo.reqExprs 0 (@list.len finfo.reqExprs)
     else ()
   let pCount = @list.len finfo.params
-  let ret = lowerExpr st finfo.body ""
+  let rawRet = lowerExpr st finfo.body ""
+  let ret = if isRetSimd then ensureUnboxedSimd st rawRet retSty else ensureBoxedSimd st rawRet
   @mutableArray.push out (MirFn {
     symbol = sym,
     paramCount = pCount,
     localsCount = @ref.get st.nextLocal,
     body = @mutableArray.toList st.stmts,
-    retLocal = ret
+    retLocal = ret,
+    simdLocalTys = collectSimdLocalTys st
   })
 
 fn appendResolvedPaths : String -> List String -> Int -> Int -> MutableArray String -> Unit
@@ -3762,16 +3895,19 @@ fn lowerTests ctx tests i n fns entryStmts nextL =
       stmts = @mutableArray.new (),
       vars = @mutableMap.new (),
       varTys = @mutableMap.new (),
-      typeEnv = @mutableMap.new ()
+      typeEnv = @mutableMap.new (),
+      simdLocals = @mutableMap.new (),
+      paramSimdTys = []
     }
     let _ = emit st MSafepoint
-    let ret = lowerExpr st t.body ""
+    let ret = ensureBoxedSimd st (lowerExpr st t.body "")
     let _ = @mutableArray.push fns (MirFn {
       symbol = tsym,
       paramCount = 0,
       localsCount = @ref.get st.nextLocal,
       body = @mutableArray.toList st.stmts,
-      retLocal = ret
+      retLocal = ret,
+      simdLocalTys = collectSimdLocalTys st
     })
     let rL = @ref.get nextL
     let _ = @ref.set nextL (rL + 1)
@@ -3885,7 +4021,8 @@ pub fn synthesizeMainEntryFn rawMain mainArgCount =
     paramCount = 0,
     localsCount = retL + 1,
     body = @mutableArray.toList estmts,
-    retLocal = retL
+    retLocal = retL,
+    simdLocalTys = []
   }
 
 pub fn lowerSinglePackage :
@@ -3918,6 +4055,8 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
     nextCpsVar = @ref.new 0,
     monoQueue = @mutableArray.new (),
     seenMono = @mutableMap.new (),
+    implMonoQueue = @mutableArray.new (),
+    seenImplMono = @mutableMap.new (),
     unitPid = pkg.pkgId
   }
   let allFnsVec = @mutableArray.new ()
@@ -4165,6 +4304,8 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       nextCpsVar = @ref.new (@ref.get baseCtx.nextCpsVar),
       monoQueue = @mutableArray.fromList (@mutableArray.toList baseCtx.monoQueue),
       seenMono = cloneIntMap baseCtx.seenMono,
+      implMonoQueue = @mutableArray.fromList (@mutableArray.toList baseCtx.implMonoQueue),
+      seenImplMono = cloneIntMap baseCtx.seenImplMono,
       unitPid = -1
     }
     let batchFnsVec = @mutableArray.fromList baseFns
@@ -4183,7 +4324,8 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       paramCount = 0,
       localsCount = @ref.get nextL,
       body = @mutableArray.toList estmts,
-      retLocal = unitL
+      retLocal = unitL,
+      simdLocalTys = []
     })
     let rawProg = MirProgram {
       moduleName = ws.moduleName,
@@ -4236,6 +4378,8 @@ pub fn lowerWorkspaceTestBatchesWithCoverage ws batchSize covPlan =
       nextCpsVar = @ref.new 0,
       monoQueue = @mutableArray.new (),
       seenMono = @mutableMap.new (),
+      implMonoQueue = @mutableArray.new (),
+      seenImplMono = @mutableMap.new (),
       unitPid = -1
     }
     let baseFnsVec = @mutableArray.new ()
@@ -4281,6 +4425,8 @@ fn lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms covPlan =
     nextCpsVar = @ref.new 0,
     monoQueue = @mutableArray.new (),
     seenMono = @mutableMap.new (),
+    implMonoQueue = @mutableArray.new (),
+    seenImplMono = @mutableMap.new (),
     unitPid = -1
   }
   let allFnsVec = @mutableArray.new ()
@@ -4306,7 +4452,8 @@ fn lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms covPlan =
           paramCount = 0,
           localsCount = @ref.get nextL,
           body = @mutableArray.toList estmts,
-          retLocal = unitL
+          retLocal = unitL,
+          simdLocalTys = []
         })
         let _ = drainMonoQueue ctx allFnsVec
         entrySym
@@ -4330,7 +4477,8 @@ fn lowerWorkspaceWithModeAndMetaElidingCov ws mode elideRequiresSyms covPlan =
             paramCount = 0,
             localsCount = retL + 1,
             body = @mutableArray.toList estmts,
-            retLocal = retL
+            retLocal = retL,
+            simdLocalTys = []
           })
           entrySym
   let keepExports =
@@ -4540,6 +4688,29 @@ fn collectSimpleStmtUsesDef s =
     | MSimdSplat _ _ scalar ->
       let _ = pushUniqueUse out seen scalar
       (@mutableArray.toList out, -1)
+    | MSimdZero _ _ -> ([], -1)
+    | MSimdFromLanes _ _ lanes ->
+      let _ = pushUniqueUsesList out seen lanes 0 (@list.len lanes)
+      (@mutableArray.toList out, -1)
+    | MSimdFromArray _ _ arr ->
+      let _ = pushUniqueUse out seen arr
+      (@mutableArray.toList out, -1)
+    | MSimdFromList _ _ lst ->
+      let _ = pushUniqueUse out seen lst
+      (@mutableArray.toList out, -1)
+    | MSimdToArray dst _ _ ->
+      ([], dst)
+    | MSimdUnary _ _ _ _ -> ([], -1)
+    | MSimdBinary _ _ _ _ _ -> ([], -1)
+    | MSimdFma _ _ _ _ _ -> ([], -1)
+    | MSimdShift _ _ _ _ sh ->
+      let _ = pushUniqueUse out seen sh
+      (@mutableArray.toList out, -1)
+    | MSimdBitselect _ _ _ _ _ -> ([], -1)
+    | MSimdCmp _ _ _ _ _ -> ([], -1)
+    | MSimdTest dst _ _ _ ->
+      ([], dst)
+    | MSimdShuffle _ _ _ _ _ -> ([], -1)
     | MSimdLoad _ _ _ buf off _ ->
       let _ = pushUniqueUse out seen buf
       let _ = pushUniqueUse out seen off
@@ -4548,11 +4719,39 @@ fn collectSimpleStmtUsesDef s =
       let _ = pushUniqueUse out seen buf
       let _ = pushUniqueUse out seen off
       (@mutableArray.toList out, -1)
+    | MSimdStoreSlab dst _ slab off _ _ ->
+      let _ = pushUniqueUse out seen slab
+      let _ = pushUniqueUse out seen off
+      (@mutableArray.toList out, dst)
     | MSimdExtractLane dst _ _ _ ->
       ([], dst)
+    | MSimdExtractLaneDyn dst _ _ lane ->
+      let _ = pushUniqueUse out seen lane
+      (@mutableArray.toList out, dst)
+    | MSimdInsertLane _ _ _ _ val ->
+      let _ = pushUniqueUse out seen val
+      (@mutableArray.toList out, -1)
+    | MSimdInsertLaneDyn _ _ _ lane val ->
+      let _ = pushUniqueUse out seen lane
+      let _ = pushUniqueUse out seen val
+      (@mutableArray.toList out, -1)
     | MSimdReduce dst _ _ _ _ ->
       ([], dst)
+    | MSimdConvert _ _ _ _ _ _ -> ([], -1)
+    | MSimdBox dst _ _ ->
+      ([], dst)
+    | MSimdUnbox _ _ src ->
+      let _ = pushUniqueUse out seen src
+      (@mutableArray.toList out, -1)
     | _ -> ([], -1)
+
+fn buildSimdLocalSet : List (Int, @simd_opt.SimdTy) -> Int -> Int -> MutableMap String Int -> MutableMap String Int
+fn buildSimdLocalSet slt i n out =
+  if i >= n then out
+  else
+    let (lid, _) = @list.get slt i
+    let _ = @mutableMap.set out (@int.toString lid) 1
+    buildSimdLocalSet slt (i + 1) n out
 
 fn emitDeadReleasesRev : MutableArray MirStmt -> List Int -> Int -> Int -> MutableMap String Int -> Int -> Unit
 fn emitDeadReleasesRev revOut uses i n liveAfter defId =
@@ -4564,6 +4763,70 @@ fn emitDeadReleasesRev revOut uses i n liveAfter defId =
         @mutableArray.push revOut (MRelease u)
       else ()
     emitDeadReleasesRev revOut uses (i + 1) n liveAfter defId
+
+fn filterNonSimdReleases : List MirStmt -> Int -> Int -> MutableMap String Int -> MutableArray MirStmt -> List MirStmt
+fn filterNonSimdReleases stmts i n simdSet out =
+  if i >= n then @mutableArray.toList out
+  else
+    let s = @list.get stmts i
+    let nextS =
+      match s with
+        | MRelease id ->
+          if liveHas simdSet id then false else true
+        | MIf c tb eb d tv ev ->
+          let tb2 = filterNonSimdReleases tb 0 (@list.len tb) simdSet (@mutableArray.new ())
+          let eb2 = filterNonSimdReleases eb 0 (@list.len eb) simdSet (@mutableArray.new ())
+          let _ = @mutableArray.push out (MIf c tb2 eb2 d tv ev)
+          false
+        | MMatch scr arms d ->
+          let arms2 = filterNonSimdMatchArms arms 0 (@list.len arms) simdSet (@mutableArray.new ())
+          let _ = @mutableArray.push out (MMatch scr arms2 d)
+          false
+        | MCatch tb tv el arms d ->
+          let tb2 = filterNonSimdReleases tb 0 (@list.len tb) simdSet (@mutableArray.new ())
+          let arms2 = filterNonSimdCatchArms arms 0 (@list.len arms) simdSet (@mutableArray.new ())
+          let _ = @mutableArray.push out (MCatch tb2 tv el arms2 d)
+          false
+        | MWithLayerEnv en pe ll body ->
+          let b2 = filterNonSimdReleases body 0 (@list.len body) simdSet (@mutableArray.new ())
+          let _ = @mutableArray.push out (MWithLayerEnv en pe ll b2)
+          false
+        | MStripMinedLoop idxL stL endL step ch body ->
+          let b2 = filterNonSimdReleases body 0 (@list.len body) simdSet (@mutableArray.new ())
+          let _ = @mutableArray.push out (MStripMinedLoop idxL stL endL step ch b2)
+          false
+        | _ -> true
+    let _ = if nextS then @mutableArray.push out s else ()
+    filterNonSimdReleases stmts (i + 1) n simdSet out
+
+fn filterNonSimdMatchArms : List MirMatchArm -> Int -> Int -> MutableMap String Int -> MutableArray MirMatchArm -> List MirMatchArm
+fn filterNonSimdMatchArms arms i n simdSet out =
+  if i >= n then @mutableArray.toList out
+  else
+    let a = @list.get arms i
+    let _ = @mutableArray.push out (MirMatchArm {
+      cond = a.cond,
+      binds = a.binds,
+      body = filterNonSimdReleases a.body 0 (@list.len a.body) simdSet (@mutableArray.new ()),
+      resultVal = a.resultVal
+    })
+    filterNonSimdMatchArms arms (i + 1) n simdSet out
+
+fn filterNonSimdCatchArms : List MirCatchArm -> Int -> Int -> MutableMap String Int -> MutableArray MirCatchArm -> List MirCatchArm
+fn filterNonSimdCatchArms arms i n simdSet out =
+  if i >= n then @mutableArray.toList out
+  else
+    let a = @list.get arms i
+    let _ = @mutableArray.push out (MirCatchArm {
+      hasTag = a.hasTag,
+      errorTag = a.errorTag,
+      hasErrBind = a.hasErrBind,
+      errBind = a.errBind,
+      fieldBinds = a.fieldBinds,
+      body = filterNonSimdReleases a.body 0 (@list.len a.body) simdSet (@mutableArray.new ()),
+      resultVal = a.resultVal
+    })
+    filterNonSimdCatchArms arms (i + 1) n simdSet out
 
 fn reverseStmtVec : MutableArray MirStmt -> Int -> MutableArray MirStmt -> List MirStmt
 fn reverseStmtVec src i out =
@@ -4691,13 +4954,19 @@ fn perceusFnsRange fns lo hi out =
     let f = @array.get fns lo
     let initLive = @mutableMap.new ()
     let _ = liveAdd initLive f.retLocal
-    let (body2, _) = perceusStmts f.body initLive
+    let (bodyRaw, _) = perceusStmts f.body initLive
+    let body2 =
+      if @list.len f.simdLocalTys > 0 then
+        let simdSet = buildSimdLocalSet f.simdLocalTys 0 (@list.len f.simdLocalTys) (@mutableMap.new ())
+        filterNonSimdReleases bodyRaw 0 (@list.len bodyRaw) simdSet (@mutableArray.new ())
+      else bodyRaw
     @mutableArray.push out (MirFn {
       symbol = f.symbol,
       paramCount = f.paramCount,
       localsCount = f.localsCount,
       body = body2,
-      retLocal = f.retLocal
+      retLocal = f.retLocal,
+      simdLocalTys = f.simdLocalTys
     })
   else
     let mid = lo + (hi - lo) / 2
@@ -4711,14 +4980,20 @@ fn perceusClosuresRange cs lo hi out =
     let c = @array.get cs lo
     let initLive = @mutableMap.new ()
     let _ = liveAdd initLive c.retLocal
-    let (body2, _) = perceusStmts c.body initLive
+    let (bodyRaw, _) = perceusStmts c.body initLive
+    let body2 =
+      if @list.len c.simdLocalTys > 0 then
+        let simdSet = buildSimdLocalSet c.simdLocalTys 0 (@list.len c.simdLocalTys) (@mutableMap.new ())
+        filterNonSimdReleases bodyRaw 0 (@list.len bodyRaw) simdSet (@mutableArray.new ())
+      else bodyRaw
     @mutableArray.push out (MirClosureFn {
       symbol = c.symbol,
       captureCount = c.captureCount,
       paramCount = c.paramCount,
       localsCount = c.localsCount,
       body = body2,
-      retLocal = c.retLocal
+      retLocal = c.retLocal,
+      simdLocalTys = c.simdLocalTys
     })
   else
     let mid = lo + (hi - lo) / 2

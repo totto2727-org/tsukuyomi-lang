@@ -1461,4 +1461,177 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    fn portable_simd_legalize_program_json() -> String {
+        // Tests Simd F32 2 (sub-128), Simd F32 4 (native 128), Simd F32 8 (K=2), Simd I32 16 (K=4)
+        // including multi-value I8X16 fast function params and returns.
+        r#"{
+          "module_name": "portable_simd_legalize",
+          "entry_fn": "tky_psimd_main",
+          "functions": [
+            {
+              "symbol": "tky_add_f32x2",
+              "params": ["a", "b"],
+              "locals_count": 3,
+              "simd_local_tys": [
+                {"local": 0, "ty": "F32x2"},
+                {"local": 1, "ty": "F32x2"},
+                {"local": 2, "ty": "F32x2"}
+              ],
+              "is_fast": true,
+              "param_tys": ["Simd:F32x2", "Simd:F32x2"],
+              "ret_ty": "Simd:F32x2",
+              "local_tys": ["Simd:F32x2", "Simd:F32x2", "Simd:F32x2"],
+              "ret_local": 2,
+              "body": [
+                {"op": "AssignCopy", "dst": 0, "src": {"kind": "Param", "index": 0}},
+                {"op": "AssignCopy", "dst": 1, "src": {"kind": "Param", "index": 1}},
+                {"op": "SimdBinary", "dst": 2, "ty": "F32x2", "binop": "Add", "lhs": 0, "rhs": 1}
+              ]
+            },
+            {
+              "symbol": "tky_add_f32x8",
+              "params": ["a", "b"],
+              "locals_count": 3,
+              "simd_local_tys": [
+                {"local": 0, "ty": "F32x8"},
+                {"local": 1, "ty": "F32x8"},
+                {"local": 2, "ty": "F32x8"}
+              ],
+              "is_fast": true,
+              "param_tys": ["Simd:F32x8", "Simd:F32x8"],
+              "ret_ty": "Simd:F32x8",
+              "local_tys": ["Simd:F32x8", "Simd:F32x8", "Simd:F32x8"],
+              "ret_local": 2,
+              "body": [
+                {"op": "AssignCopy", "dst": 0, "src": {"kind": "Param", "index": 0}},
+                {"op": "AssignCopy", "dst": 1, "src": {"kind": "Param", "index": 1}},
+                {"op": "SimdBinary", "dst": 2, "ty": "F32x8", "binop": "Add", "lhs": 0, "rhs": 1}
+              ]
+            },
+            {
+              "symbol": "tky_add_i32x16",
+              "params": ["a", "b"],
+              "locals_count": 3,
+              "simd_local_tys": [
+                {"local": 0, "ty": "I32x16"},
+                {"local": 1, "ty": "I32x16"},
+                {"local": 2, "ty": "I32x16"}
+              ],
+              "is_fast": true,
+              "param_tys": ["Simd:I32x16", "Simd:I32x16"],
+              "ret_ty": "Simd:I32x16",
+              "local_tys": ["Simd:I32x16", "Simd:I32x16", "Simd:I32x16"],
+              "ret_local": 2,
+              "body": [
+                {"op": "AssignCopy", "dst": 0, "src": {"kind": "Param", "index": 0}},
+                {"op": "AssignCopy", "dst": 1, "src": {"kind": "Param", "index": 1}},
+                {"op": "SimdBinary", "dst": 2, "ty": "I32x16", "binop": "Add", "lhs": 0, "rhs": 1}
+              ]
+            },
+            {
+              "symbol": "tky_psimd_main",
+              "params": [],
+              "locals_count": 20,
+              "simd_local_tys": [
+                {"local": 2, "ty": "F32x2"},
+                {"local": 3, "ty": "F32x2"},
+                {"local": 4, "ty": "F32x2"},
+                {"local": 5, "ty": "F32x8"},
+                {"local": 6, "ty": "F32x8"},
+                {"local": 7, "ty": "F32x8"},
+                {"local": 8, "ty": "I32x16"},
+                {"local": 9, "ty": "I32x16"},
+                {"local": 10, "ty": "I32x16"},
+                {"local": 11, "ty": "F32x4"}
+              ],
+              "ret_local": 19,
+              "body": [
+                {"op": "ConstNum", "dst": 0, "num_ty": "F32", "bits": 1065353216},
+                {"op": "ConstNum", "dst": 1, "num_ty": "F32", "bits": 1073741824},
+                {"op": "SimdSplat", "dst": 2, "ty": "F32x2", "scalar": 0},
+                {"op": "SimdSplat", "dst": 3, "ty": "F32x2", "scalar": 1},
+                {"op": "CallDirect", "dst": 4, "symbol": "tky_add_f32x2", "args": [2, 3]},
+                {"op": "SimdReduce", "dst": 12, "ty": "F32x2", "reduceop": "ReduceAdd", "lhs": 4},
+                {"op": "ConstNum", "dst": 13, "num_ty": "F32", "bits": 1086324736},
+                {"op": "NumBinary", "dst": 14, "num_ty": "F32", "binop": "Eq", "lhs": 12, "rhs": 13},
+                {"op": "CallBuiltin", "dst": 15, "builtin": "TestAssertTrue", "args": [14]},
+
+                {"op": "SimdSplat", "dst": 11, "ty": "F32x4", "scalar": 1},
+                {"op": "SimdReduce", "dst": 12, "ty": "F32x4", "reduceop": "ReduceAdd", "lhs": 11},
+                {"op": "ConstNum", "dst": 13, "num_ty": "F32", "bits": 1090519040},
+                {"op": "NumBinary", "dst": 14, "num_ty": "F32", "binop": "Eq", "lhs": 12, "rhs": 13},
+                {"op": "CallBuiltin", "dst": 15, "builtin": "TestAssertTrue", "args": [14]},
+
+                {"op": "SimdSplat", "dst": 5, "ty": "F32x8", "scalar": 0},
+                {"op": "SimdSplat", "dst": 6, "ty": "F32x8", "scalar": 1},
+                {"op": "CallDirect", "dst": 7, "symbol": "tky_add_f32x8", "args": [5, 6]},
+                {"op": "SimdReduce", "dst": 12, "ty": "F32x8", "reduceop": "ReduceAdd", "lhs": 7},
+                {"op": "ConstNum", "dst": 13, "num_ty": "F32", "bits": 1103101952},
+                {"op": "NumBinary", "dst": 14, "num_ty": "F32", "binop": "Eq", "lhs": 12, "rhs": 13},
+                {"op": "CallBuiltin", "dst": 15, "builtin": "TestAssertTrue", "args": [14]},
+
+                {"op": "ConstNum", "dst": 16, "num_ty": "I32", "bits": 3},
+                {"op": "ConstNum", "dst": 17, "num_ty": "I32", "bits": 4},
+                {"op": "SimdSplat", "dst": 8, "ty": "I32x16", "scalar": 16},
+                {"op": "SimdSplat", "dst": 9, "ty": "I32x16", "scalar": 17},
+                {"op": "CallDirect", "dst": 10, "symbol": "tky_add_i32x16", "args": [8, 9]},
+                {"op": "SimdReduce", "dst": 12, "ty": "I32x16", "reduceop": "ReduceAdd", "lhs": 10},
+                {"op": "ConstInt", "dst": 18, "value": 112},
+                {"op": "CallBuiltin", "dst": 15, "builtin": "TestAssertEq", "args": [12, 18]},
+
+                {"op": "ConstString", "dst": 18, "value": "PSIMD_OK"},
+                {"op": "CallBuiltin", "dst": 15, "builtin": "IoPrint", "args": [18]},
+                {"op": "ConstUnit", "dst": 19}
+              ]
+            }
+          ]
+        }"#.to_string()
+    }
+
+    #[test]
+    fn portable_simd_multi_value_legalize_aarch64_and_x86_64() {
+        let tmp_dir = std::env::temp_dir().join(format!("tky_cl_psimd_leg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+
+        let json = portable_simd_legalize_program_json();
+        let program: MirWireProgram =
+            serde_json::from_str(&json).expect("parse portable simd json");
+
+        for tstr in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+            let triple: Triple = tstr.parse().expect("parse triple");
+            let obj = tmp_dir.join(format!("psimd_{}.o", tstr));
+            let n = emit_object_for_triple(&program, &triple, &obj)
+                .unwrap_or_else(|e| panic!("{} failed: {}", tstr, e));
+            assert!(n > 0);
+        }
+
+        let rt_a = build_runtime_staticlib(&tmp_dir);
+        let host_obj = tmp_dir.join("psimd_host.o");
+        let host_bin = tmp_dir.join("psimd_host");
+        emit_object(&program, &host_obj).expect("emit host portable simd obj");
+        let link = Command::new(test_tool("CC", "/usr/bin/clang", "clang"))
+            .arg(&host_obj)
+            .arg(&rt_a)
+            .arg("-lpthread")
+            .arg("-lm")
+            .arg("-o")
+            .arg(&host_bin)
+            .output()
+            .expect("link portable simd bin");
+        assert!(
+            link.status.success(),
+            "link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&host_bin).output().expect("run portable simd");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "stderr={}", stderr);
+        assert_eq!(stdout, "PSIMD_OK");
+        assert!(!stderr.contains("PERCEUS RC LEAK"), "stderr={}", stderr);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

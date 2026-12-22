@@ -3,7 +3,9 @@
 //! Zero dependencies on any `tky-*` crate. Designed to be emitted by the pure-`.tky`
 //! self-hosted compiler and lowered directly to native Mach-O/ELF `.o` files via Cranelift.
 
-use serde::Deserialize;
+use cranelift_codegen::ir::{types, Type};
+use serde::{de, Deserialize, Deserializer};
+use std::fmt;
 
 pub type LocalId = usize;
 pub type SimdLocalId = usize;
@@ -12,49 +14,233 @@ fn default_chunk_elems() -> i64 {
     2048
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum WireSimdTy {
-    I8x16,
-    U8x16,
-    I16x8,
-    U16x8,
-    I32x4,
-    U32x4,
-    I64x2,
-    U64x2,
-    F32x4,
-    F64x2,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireSimdElem {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
 }
 
-impl WireSimdTy {
-    pub fn lanes(self) -> u8 {
+impl WireSimdElem {
+    pub fn elem_bytes(self) -> u16 {
         match self {
-            WireSimdTy::I8x16 | WireSimdTy::U8x16 => 16,
-            WireSimdTy::I16x8 | WireSimdTy::U16x8 => 8,
-            WireSimdTy::I32x4 | WireSimdTy::U32x4 | WireSimdTy::F32x4 => 4,
-            WireSimdTy::I64x2 | WireSimdTy::U64x2 | WireSimdTy::F64x2 => 2,
+            WireSimdElem::I8 | WireSimdElem::U8 => 1,
+            WireSimdElem::I16 | WireSimdElem::U16 => 2,
+            WireSimdElem::I32 | WireSimdElem::U32 | WireSimdElem::F32 => 4,
+            WireSimdElem::I64 | WireSimdElem::U64 | WireSimdElem::F64 => 8,
         }
     }
 
-    pub fn lane_bytes(self) -> i64 {
+    pub fn elem_code(self) -> u8 {
         match self {
-            WireSimdTy::I8x16 | WireSimdTy::U8x16 => 1,
-            WireSimdTy::I16x8 | WireSimdTy::U16x8 => 2,
-            WireSimdTy::I32x4 | WireSimdTy::U32x4 | WireSimdTy::F32x4 => 4,
-            WireSimdTy::I64x2 | WireSimdTy::U64x2 | WireSimdTy::F64x2 => 8,
+            WireSimdElem::I8 => 0,
+            WireSimdElem::U8 => 1,
+            WireSimdElem::I16 => 2,
+            WireSimdElem::U16 => 3,
+            WireSimdElem::I32 => 4,
+            WireSimdElem::U32 => 5,
+            WireSimdElem::I64 => 6,
+            WireSimdElem::U64 => 7,
+            WireSimdElem::F32 => 8,
+            WireSimdElem::F64 => 9,
         }
     }
 
     pub fn is_signed(self) -> bool {
         matches!(
             self,
-            WireSimdTy::I8x16 | WireSimdTy::I16x8 | WireSimdTy::I32x4 | WireSimdTy::I64x2
+            WireSimdElem::I8 | WireSimdElem::I16 | WireSimdElem::I32 | WireSimdElem::I64
         )
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, WireSimdTy::F32x4 | WireSimdTy::F64x2)
+        matches!(self, WireSimdElem::F32 | WireSimdElem::F64)
     }
+
+    pub fn mask_elem(self) -> WireSimdElem {
+        match self {
+            WireSimdElem::F32 => WireSimdElem::I32,
+            WireSimdElem::F64 => WireSimdElem::I64,
+            other => other,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "I8" => Some(WireSimdElem::I8),
+            "U8" => Some(WireSimdElem::U8),
+            "I16" => Some(WireSimdElem::I16),
+            "U16" => Some(WireSimdElem::U16),
+            "I32" => Some(WireSimdElem::I32),
+            "U32" => Some(WireSimdElem::U32),
+            "I64" => Some(WireSimdElem::I64),
+            "U64" => Some(WireSimdElem::U64),
+            "F32" => Some(WireSimdElem::F32),
+            "F64" => Some(WireSimdElem::F64),
+            _ => None,
+        }
+    }
+
+    pub fn cl_chunk_ty(self) -> Type {
+        match self {
+            WireSimdElem::I8 | WireSimdElem::U8 => types::I8X16,
+            WireSimdElem::I16 | WireSimdElem::U16 => types::I16X8,
+            WireSimdElem::I32 | WireSimdElem::U32 => types::I32X4,
+            WireSimdElem::I64 | WireSimdElem::U64 => types::I64X2,
+            WireSimdElem::F32 => types::F32X4,
+            WireSimdElem::F64 => types::F64X2,
+        }
+    }
+
+    pub fn cl_int_chunk_ty(self) -> Type {
+        match self {
+            WireSimdElem::I8 | WireSimdElem::U8 => types::I8X16,
+            WireSimdElem::I16 | WireSimdElem::U16 => types::I16X8,
+            WireSimdElem::I32 | WireSimdElem::U32 | WireSimdElem::F32 => types::I32X4,
+            WireSimdElem::I64 | WireSimdElem::U64 | WireSimdElem::F64 => types::I64X2,
+        }
+    }
+
+    pub fn cl_scalar_ty(self) -> Type {
+        match self {
+            WireSimdElem::I8 | WireSimdElem::U8 => types::I8,
+            WireSimdElem::I16 | WireSimdElem::U16 => types::I16,
+            WireSimdElem::I32 | WireSimdElem::U32 => types::I32,
+            WireSimdElem::I64 | WireSimdElem::U64 => types::I64,
+            WireSimdElem::F32 => types::F32,
+            WireSimdElem::F64 => types::F64,
+        }
+    }
+
+    pub fn native128_lanes(self) -> u16 {
+        16 / self.elem_bytes()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WireSimdTy {
+    pub elem: WireSimdElem,
+    pub lanes: u16,
+}
+
+impl WireSimdTy {
+    pub fn new(elem: WireSimdElem, lanes: u16) -> Self {
+        Self { elem, lanes }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        let (e_str, l_str) = s
+            .split_once('x')
+            .ok_or_else(|| format!("invalid Simd type `{}`", s))?;
+        let elem = WireSimdElem::parse(e_str)
+            .ok_or_else(|| format!("unknown Simd element `{}`", e_str))?;
+        let lanes: u16 = l_str
+            .parse()
+            .map_err(|_| format!("invalid Simd lane count `{}` in `{}`", l_str, s))?;
+        if lanes == 0 || !lanes.is_power_of_two() || lanes > 64 {
+            return Err(format!("invalid Simd lane count {} in `{}`", lanes, s));
+        }
+        Ok(Self { elem, lanes })
+    }
+
+    pub fn elem_bytes(self) -> u16 {
+        self.elem.elem_bytes()
+    }
+
+    pub fn lane_bytes(self) -> i64 {
+        i64::from(self.elem.elem_bytes())
+    }
+
+    pub fn total_bytes(self) -> u16 {
+        self.elem.elem_bytes() * self.lanes
+    }
+
+    pub fn chunk_count(self) -> usize {
+        let tb = usize::from(self.total_bytes());
+        if tb <= 16 {
+            1
+        } else {
+            tb.div_ceil(16)
+        }
+    }
+
+    pub fn chunk_lanes(self) -> u16 {
+        let nat = self.elem.native128_lanes();
+        if self.lanes <= nat {
+            self.lanes
+        } else {
+            nat
+        }
+    }
+
+    pub fn is_sub128(self) -> bool {
+        self.total_bytes() < 16
+    }
+
+    pub fn is_signed(self) -> bool {
+        self.elem.is_signed()
+    }
+
+    pub fn is_float(self) -> bool {
+        self.elem.is_float()
+    }
+
+    pub fn elem_code(self) -> u8 {
+        self.elem.elem_code()
+    }
+
+    pub fn mask_ty(self) -> WireSimdTy {
+        WireSimdTy {
+            elem: self.elem.mask_elem(),
+            lanes: self.lanes,
+        }
+    }
+
+    pub fn chunk_ty(self) -> WireSimdTy {
+        WireSimdTy {
+            elem: self.elem,
+            lanes: self.elem.native128_lanes(),
+        }
+    }
+
+    pub fn cl_chunk_ty(self) -> Type {
+        self.elem.cl_chunk_ty()
+    }
+}
+
+impl<'de> Deserialize<'de> for WireSimdTy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SimdTyVisitor;
+        impl<'de> de::Visitor<'de> for SimdTyVisitor {
+            type Value = WireSimdTy;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a portable SIMD type string like I8x16, F32x8, or I32x16")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                WireSimdTy::parse_str(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(SimdTyVisitor)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WireSimdLocalTy {
+    pub local: LocalId,
+    pub ty: WireSimdTy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -114,11 +300,18 @@ pub enum WireSimdTestOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum WireSimdReduceOp {
     ReduceAdd,
+    ReduceAddI64,
     Dot,
+    DotI64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum WireSimdConvertOp {
+    Cast,
+    WidenLo,
+    WidenHi,
+    NarrowPair,
+    // Legacy names kept for existing unit tests:
     I32x4ToF32x4,
     U32x4ToF32x4,
     F32x4ToI32x4Sat,
@@ -164,7 +357,7 @@ pub struct MirWireExport {
     pub param_count: usize,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum WireValTy {
     #[default]
     Val,
@@ -181,6 +374,49 @@ pub enum WireValTy {
     U64,
     F32,
     F64,
+    Simd(WireSimdTy),
+}
+
+impl<'de> Deserialize<'de> for WireValTy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ValTyVisitor;
+        impl<'de> de::Visitor<'de> for ValTyVisitor {
+            type Value = WireValTy;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a WireValTy string such as Val, Int, F32, or Simd:F32x4")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if let Some(rest) = v.strip_prefix("Simd:") {
+                    let sty = WireSimdTy::parse_str(rest).map_err(E::custom)?;
+                    return Ok(WireValTy::Simd(sty));
+                }
+                match v {
+                    "Val" => Ok(WireValTy::Val),
+                    "Int" => Ok(WireValTy::Int),
+                    "Bool" => Ok(WireValTy::Bool),
+                    "Unit" => Ok(WireValTy::Unit),
+                    "Obj" => Ok(WireValTy::Obj),
+                    "I8" => Ok(WireValTy::I8),
+                    "I16" => Ok(WireValTy::I16),
+                    "I32" => Ok(WireValTy::I32),
+                    "U8" => Ok(WireValTy::U8),
+                    "U16" => Ok(WireValTy::U16),
+                    "U32" => Ok(WireValTy::U32),
+                    "U64" => Ok(WireValTy::U64),
+                    "F32" => Ok(WireValTy::F32),
+                    "F64" => Ok(WireValTy::F64),
+                    other => Err(E::custom(format!("unknown WireValTy `{}`", other))),
+                }
+            }
+        }
+        deserializer.deserialize_str(ValTyVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -275,6 +511,8 @@ pub struct MirWireFn {
     #[serde(default)]
     pub simd_locals_count: usize,
     #[serde(default)]
+    pub simd_local_tys: Vec<WireSimdLocalTy>,
+    #[serde(default)]
     pub body: Vec<WireStmt>,
     pub ret_local: LocalId,
     #[serde(default)]
@@ -299,6 +537,8 @@ pub struct MirWireClosureFn {
     pub locals_count: usize,
     #[serde(default)]
     pub simd_locals_count: usize,
+    #[serde(default)]
+    pub simd_local_tys: Vec<WireSimdLocalTy>,
     #[serde(default)]
     pub body: Vec<WireStmt>,
     pub ret_local: LocalId,
@@ -607,6 +847,31 @@ pub enum WireStmt {
         ty: WireSimdTy,
         scalar: LocalId,
     },
+    SimdZero {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+    },
+    SimdFromLanes {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        #[serde(default)]
+        lanes: Vec<LocalId>,
+    },
+    SimdFromArray {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        arr: LocalId,
+    },
+    SimdFromList {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        list: LocalId,
+    },
+    SimdToArray {
+        dst: LocalId,
+        ty: WireSimdTy,
+        vec: SimdLocalId,
+    },
     SimdConst {
         dst: SimdLocalId,
         ty: WireSimdTy,
@@ -618,12 +883,26 @@ pub enum WireStmt {
         vec: SimdLocalId,
         lane: u8,
     },
+    SimdExtractLaneDyn {
+        dst: LocalId,
+        ty: WireSimdTy,
+        vec: SimdLocalId,
+        lane: LocalId,
+    },
     SimdInsertLane {
         dst: SimdLocalId,
         ty: WireSimdTy,
         vec: SimdLocalId,
-        scalar: LocalId,
+        #[serde(alias = "scalar")]
+        val: LocalId,
         lane: u8,
+    },
+    SimdInsertLaneDyn {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        vec: SimdLocalId,
+        lane: LocalId,
+        val: LocalId,
     },
     SimdLoad {
         dst: SimdLocalId,
@@ -638,6 +917,15 @@ pub enum WireStmt {
         ty: WireSimdTy,
         buf_kind: WireSimdBufKind,
         buf: LocalId,
+        byte_offset: LocalId,
+        src: SimdLocalId,
+        #[serde(default)]
+        aligned: bool,
+    },
+    SimdStoreSlab {
+        dst: LocalId,
+        ty: WireSimdTy,
+        slab: LocalId,
         byte_offset: LocalId,
         src: SimdLocalId,
         #[serde(default)]
@@ -670,6 +958,13 @@ pub enum WireStmt {
         lhs: SimdLocalId,
         rhs: SimdLocalId,
     },
+    SimdFma {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        a: SimdLocalId,
+        b: SimdLocalId,
+        c: SimdLocalId,
+    },
     SimdShift {
         dst: SimdLocalId,
         ty: WireSimdTy,
@@ -687,7 +982,8 @@ pub enum WireStmt {
     SimdCmp {
         dst: SimdLocalId,
         ty: WireSimdTy,
-        cond: WireSimdCmpOp,
+        #[serde(alias = "cond")]
+        cmpop: WireSimdCmpOp,
         lhs: SimdLocalId,
         rhs: SimdLocalId,
     },
@@ -695,7 +991,15 @@ pub enum WireStmt {
         dst: LocalId,
         ty: WireSimdTy,
         testop: WireSimdTestOp,
-        src: SimdLocalId,
+        #[serde(alias = "src")]
+        vec: SimdLocalId,
+    },
+    SimdShuffle {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        a: SimdLocalId,
+        b: SimdLocalId,
+        idx: SimdLocalId,
     },
     SimdReduce {
         dst: LocalId,
@@ -707,8 +1011,25 @@ pub enum WireStmt {
     },
     SimdConvert {
         dst: SimdLocalId,
+        #[serde(default)]
+        src_ty: Option<WireSimdTy>,
+        #[serde(default)]
+        dst_ty: Option<WireSimdTy>,
         cvtop: WireSimdConvertOp,
+        #[serde(alias = "src")]
+        lhs: SimdLocalId,
+        #[serde(default)]
+        rhs: Option<SimdLocalId>,
+    },
+    SimdBox {
+        dst: LocalId,
+        ty: WireSimdTy,
         src: SimdLocalId,
+    },
+    SimdUnbox {
+        dst: SimdLocalId,
+        ty: WireSimdTy,
+        src: LocalId,
     },
     SimdCheckOverlap {
         dst: LocalId,
@@ -823,6 +1144,7 @@ pub enum WireBuiltinOp {
     TestAssertTrue,
     RtLiveAllocations,
     RtCowReuses,
+    RtHash,
     RtTodoPanic,
     RtContractPanic,
     CovInit,

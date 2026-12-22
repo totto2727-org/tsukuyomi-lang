@@ -1,0 +1,1149 @@
+-- Portable fixed-lane SIMD C11 code generator (`Simd T N` and target-width auto-splitting).
+-- Native widths (<= 16B, AVX2 32B, AVX-512 64B) use `ext_vector_type(N)` directly.
+-- Wider widths on 128-bit targets split into `struct { chunk c[K]; }` (register HVA on ARM64).
+
+fn simdElemCScalar : @simd_opt.SimdElemTy -> String
+fn simdElemCScalar elem = @simd_opt.cElemTypeName elem
+
+fn simdElemCShort : @simd_opt.SimdElemTy -> String
+fn simdElemCShort elem = @simd_opt.cElemShortName elem
+
+fn simdCTypeName : @simd_opt.SimdTy -> String
+fn simdCTypeName ty = @simd_opt.cVecTypedefName ty
+
+fn simdCScalarName : @simd_opt.SimdTy -> String
+fn simdCScalarName ty = @simd_opt.cScalarTypeName ty
+
+fn simdCElemBits : @simd_opt.SimdElemTy -> Int
+fn simdCElemBits elem = @simd_opt.simdElemBytes elem * 8
+
+fn simdCWrapValExpr : @simd_opt.SimdElemTy -> String -> String
+fn simdCWrapValExpr elem expr =
+  match elem with
+    | @simd_opt.SeF32 -> "tky_f32(" ++ expr ++ ")"
+    | @simd_opt.SeF64 -> "tky_f64(" ++ expr ++ ")"
+    | @simd_opt.SeU8 -> "tky_uint((uint64_t)" ++ expr ++ ")"
+    | @simd_opt.SeU16 -> "tky_uint((uint64_t)" ++ expr ++ ")"
+    | @simd_opt.SeU32 -> "tky_uint((uint64_t)" ++ expr ++ ")"
+    | @simd_opt.SeU64 -> "tky_uint(" ++ expr ++ ")"
+    | _ -> "tky_int((int64_t)" ++ expr ++ ")"
+
+fn simdCUnwrapValExpr : @simd_opt.SimdElemTy -> String -> String
+fn simdCUnwrapValExpr elem valExpr =
+  match elem with
+    | @simd_opt.SeF32 -> "(" ++ valExpr ++ ").f32"
+    | @simd_opt.SeF64 -> "(" ++ valExpr ++ ").f64"
+    | @simd_opt.SeU8 -> "(uint8_t)((" ++ valExpr ++ ").tag == TKY_TAG_UINT ? (" ++ valExpr ++ ").u64 : (uint64_t)(" ++ valExpr ++ ").i64)"
+    | @simd_opt.SeU16 -> "(uint16_t)((" ++ valExpr ++ ").tag == TKY_TAG_UINT ? (" ++ valExpr ++ ").u64 : (uint64_t)(" ++ valExpr ++ ").i64)"
+    | @simd_opt.SeU32 -> "(uint32_t)((" ++ valExpr ++ ").tag == TKY_TAG_UINT ? (" ++ valExpr ++ ").u64 : (uint64_t)(" ++ valExpr ++ ").i64)"
+    | @simd_opt.SeU64 -> "((" ++ valExpr ++ ").tag == TKY_TAG_UINT ? (" ++ valExpr ++ ").u64 : (uint64_t)(" ++ valExpr ++ ").i64)"
+    | @simd_opt.SeI8 -> "(int8_t)(" ++ valExpr ++ ").i64"
+    | @simd_opt.SeI16 -> "(int16_t)(" ++ valExpr ++ ").i64"
+    | @simd_opt.SeI32 -> "(int32_t)(" ++ valExpr ++ ").i64"
+    | @simd_opt.SeI64 -> "(" ++ valExpr ++ ").i64"
+
+fn simdCUnwrapFastExpr : @simd_opt.SimdElemTy -> String -> @mir.MirValTy -> String
+fn simdCUnwrapFastExpr elem expr srcTy =
+  let scalar = simdElemCScalar elem
+  match srcTy with
+    | @mir.MvVal -> simdCUnwrapValExpr elem expr
+    | _ -> "(" ++ scalar ++ ")(" ++ expr ++ ")"
+
+fn simdCMirValTy : @simd_opt.SimdElemTy -> @mir.MirValTy
+fn simdCMirValTy elem =
+  match elem with
+    | @simd_opt.SeI8 -> @mir.MvI8
+    | @simd_opt.SeU8 -> @mir.MvU8
+    | @simd_opt.SeI16 -> @mir.MvI16
+    | @simd_opt.SeU16 -> @mir.MvU16
+    | @simd_opt.SeI32 -> @mir.MvI32
+    | @simd_opt.SeU32 -> @mir.MvU32
+    | @simd_opt.SeI64 -> @mir.MvInt
+    | @simd_opt.SeU64 -> @mir.MvU64
+    | @simd_opt.SeF32 -> @mir.MvF32
+    | @simd_opt.SeF64 -> @mir.MvF64
+
+fn mirNumToMirValTyC : @mir.MirNumTy -> @mir.MirValTy
+fn mirNumToMirValTyC nt =
+  match nt with
+    | @mir.MnI8 -> @mir.MvI8
+    | @mir.MnI16 -> @mir.MvI16
+    | @mir.MnI32 -> @mir.MvI32
+    | @mir.MnI64 -> @mir.MvInt
+    | @mir.MnU8 -> @mir.MvU8
+    | @mir.MnU16 -> @mir.MvU16
+    | @mir.MnU32 -> @mir.MvU32
+    | @mir.MnU64 -> @mir.MvU64
+    | @mir.MnF32 -> @mir.MvF32
+    | @mir.MnF64 -> @mir.MvF64
+
+fn simdCTyKey : @simd_opt.SimdTy -> String
+fn simdCTyKey ty = @simd_opt.simdTyWireName ty
+
+fn recordSimdTyUse : MutableMap String @simd_opt.SimdTy -> @simd_opt.SimdTy -> Unit
+fn recordSimdTyUse seen ty =
+  let _ = @mutableMap.set seen (simdCTyKey ty) ty
+  let mty = @simd_opt.simdMaskTy ty
+  let _ = @mutableMap.set seen (simdCTyKey mty) mty
+  let natLanes = @simd_opt.simdNative128Lanes ty.elem
+  if @simd_opt.simdTotalBytes ty > 16 then
+    let cty = @simd_opt.mkSimdTy ty.elem natLanes
+    let _ = @mutableMap.set seen (simdCTyKey cty) cty
+    let cmty = @simd_opt.simdMaskTy cty
+    @mutableMap.set seen (simdCTyKey cmty) cmty
+  else ()
+
+fn collectSimdTysStmts : List @mir.MirStmt -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> MutableMap String Int -> Unit
+fn collectSimdTysStmts stmts i n seen sat =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get stmts i with
+        | @mir.MSimdSplat _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MSimdZero _ ty -> recordSimdTyUse seen ty
+        | @mir.MSimdFromLanes _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MSimdFromArray _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MSimdFromList _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MSimdToArray _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MSimdUnary _ ty _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdBinary _ ty bop _ _ ->
+          let _ = recordSimdTyUse seen ty
+          match bop with
+            | @simd_opt.SBinAddSat ->
+              if @simd_opt.simdIsSigned ty then @mutableMap.set sat "add_s" 1 else @mutableMap.set sat "add_u" 1
+            | @simd_opt.SBinSubSat ->
+              if @simd_opt.simdIsSigned ty then @mutableMap.set sat "sub_s" 1 else @mutableMap.set sat "sub_u" 1
+            | _ -> ()
+        | @mir.MSimdFma _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdShift _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdBitselect _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdCmp _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdTest _ ty _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdShuffle _ ty _ _ _ ->
+          let _ = recordSimdTyUse seen ty
+          recordSimdTyUse seen (@simd_opt.mkSimdTy @simd_opt.SeU8 ty.lanes)
+        | @mir.MSimdLoad _ ty _ _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdStore ty _ _ _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdStoreSlab _ ty _ _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdExtractLane _ ty _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdExtractLaneDyn _ ty _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdInsertLane _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdInsertLaneDyn _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdReduce _ ty _ _ _ -> recordSimdTyUse seen ty
+        | @mir.MSimdConvert _ sTy dTy _ _ _ ->
+          let _ = recordSimdTyUse seen sTy
+          recordSimdTyUse seen dTy
+        | @mir.MSimdBox _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MSimdUnbox _ ty _ -> recordSimdTyUse seen ty
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectSimdTysStmts tb 0 (@list.len tb) seen sat
+          collectSimdTysStmts eb 0 (@list.len eb) seen sat
+        | @mir.MMatch _ arms _ -> collectSimdTysMatch arms 0 (@list.len arms) seen sat
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectSimdTysStmts tb 0 (@list.len tb) seen sat
+          collectSimdTysCatch arms 0 (@list.len arms) seen sat
+        | @mir.MWithLayerEnv _ _ _ body -> collectSimdTysStmts body 0 (@list.len body) seen sat
+        | @mir.MStripMinedLoop _ _ _ _ _ body -> collectSimdTysStmts body 0 (@list.len body) seen sat
+        | _ -> ()
+    collectSimdTysStmts stmts (i + 1) n seen sat
+
+fn collectSimdTysMatch : List @mir.MirMatchArm -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> MutableMap String Int -> Unit
+fn collectSimdTysMatch arms i n seen sat =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = collectSimdTysStmts b 0 (@list.len b) seen sat
+    collectSimdTysMatch arms (i + 1) n seen sat
+
+fn collectSimdTysCatch : List @mir.MirCatchArm -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> MutableMap String Int -> Unit
+fn collectSimdTysCatch arms i n seen sat =
+  if i >= n then ()
+  else
+    let b = (@list.get arms i).body
+    let _ = collectSimdTysStmts b 0 (@list.len b) seen sat
+    collectSimdTysCatch arms (i + 1) n seen sat
+
+fn collectSimdTysLocalList : List (Int, @simd_opt.SimdTy) -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> Unit
+fn collectSimdTysLocalList xs i n seen =
+  if i >= n then ()
+  else
+    let (_, ty) = @list.get xs i
+    let _ = recordSimdTyUse seen ty
+    collectSimdTysLocalList xs (i + 1) n seen
+
+fn collectSimdTysFns : List @mir.MirFn -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> MutableMap String Int -> Unit
+fn collectSimdTysFns fns i n seen sat =
+  if i >= n then ()
+  else
+    let f = @list.get fns i
+    let _ = collectSimdTysLocalList f.simdLocalTys 0 (@list.len f.simdLocalTys) seen
+    let _ = collectSimdTysStmts f.body 0 (@list.len f.body) seen sat
+    collectSimdTysFns fns (i + 1) n seen sat
+
+fn collectSimdTysClosures : List @mir.MirClosureFn -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> MutableMap String Int -> Unit
+fn collectSimdTysClosures cs i n seen sat =
+  if i >= n then ()
+  else
+    let c = @list.get cs i
+    let _ = collectSimdTysLocalList c.simdLocalTys 0 (@list.len c.simdLocalTys) seen
+    let _ = collectSimdTysStmts c.body 0 (@list.len c.body) seen sat
+    collectSimdTysClosures cs (i + 1) n seen sat
+
+fn isDefaultPrelude128 : @simd_opt.SimdTy -> Bool
+fn isDefaultPrelude128 ty =
+  @simd_opt.simdTotalBytes ty == 16
+
+fn emitOneSimdTypedef : MutableBuffer -> @simd_opt.SimdTy -> Unit
+fn emitOneSimdTypedef b ty =
+  let name = simdCTypeName ty
+  let scalar = simdCScalarName ty
+  let tb = @simd_opt.simdTotalBytes ty
+  let lanes = ty.lanes
+  let natLanes = @simd_opt.simdNative128Lanes ty.elem
+  let chunks = @simd_opt.simdChunkCount ty
+  let chunkName = "tky_" ++ simdElemCShort ty.elem ++ "x" ++ @int.toString natLanes
+  if isDefaultPrelude128 ty then ()
+  else if tb < 16 then
+    wl b ("typedef " ++ scalar ++ " " ++ name ++ " __attribute__((ext_vector_type(" ++ @int.toString lanes ++ ")));")
+  else if tb == 32 then
+    let _ = wl b "#if defined(__AVX2__)"
+    let _ = wl b ("typedef " ++ scalar ++ " " ++ name ++ " __attribute__((ext_vector_type(" ++ @int.toString lanes ++ ")));")
+    let _ = wl b "#else"
+    let _ = wl b ("typedef struct { " ++ chunkName ++ " c[2]; } " ++ name ++ ";")
+    wl b "#endif"
+  else if tb == 64 then
+    let _ = wl b "#if defined(__AVX512F__)"
+    let _ = wl b ("typedef " ++ scalar ++ " " ++ name ++ " __attribute__((ext_vector_type(" ++ @int.toString lanes ++ ")));")
+    let _ = wl b "#else"
+    let _ = wl b ("typedef struct { " ++ chunkName ++ " c[4]; } " ++ name ++ ";")
+    wl b "#endif"
+  else
+    wl b ("typedef struct { " ++ chunkName ++ " c[" ++ @int.toString chunks ++ "]; } " ++ name ++ ";")
+
+fn emitSimdTypedefsLoop : MutableBuffer -> MutableMap String @simd_opt.SimdTy -> List String -> Int -> Int -> Unit
+fn emitSimdTypedefsLoop b seen ks i n =
+  if i >= n then ()
+  else
+    let ty = @mutableMap.getOr seen (@list.get ks i) (@simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    let _ = if @simd_opt.simdTotalBytes ty <= 16 then emitOneSimdTypedef b ty else ()
+    emitSimdTypedefsLoop b seen ks (i + 1) n
+
+fn emitWideSimdTypedefsLoop : MutableBuffer -> MutableMap String @simd_opt.SimdTy -> List String -> Int -> Int -> Unit
+fn emitWideSimdTypedefsLoop b seen ks i n =
+  if i >= n then ()
+  else
+    let ty = @mutableMap.getOr seen (@list.get ks i) (@simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    let _ = if @simd_opt.simdTotalBytes ty > 16 then emitOneSimdTypedef b ty else ()
+    emitWideSimdTypedefsLoop b seen ks (i + 1) n
+
+fn emitSimdHeaderForUnit : MutableBuffer -> List @mir.MirFn -> List @mir.MirClosureFn -> Unit
+fn emitSimdHeaderForUnit out fns closures =
+  let seen = @mutableMap.new ()
+  let sat = @mutableMap.new ()
+  let _ = collectSimdTysFns fns 0 (@list.len fns) seen sat
+  let _ = collectSimdTysClosures closures 0 (@list.len closures) seen sat
+  let ks = @mutableMap.keys seen
+  if @list.len ks == 0 then ()
+  else
+    let _ = wl out "#include <math.h>"
+    let _ = wl out (@simd_opt.emitC11VectorTypes ())
+    let _ = emitSimdTypedefsLoop out seen ks 0 (@list.len ks)
+    let _ = emitWideSimdTypedefsLoop out seen ks 0 (@list.len ks)
+    let _ =
+      if @mutableMap.has sat "add_s" then
+        let _ = wl out "static inline int64_t tky_simd_add_sat_s(int64_t a, int64_t b, int64_t mn, int64_t mx) {"
+        let _ = wl out "  __int128 s = (__int128)a + (__int128)b;"
+        let _ = wl out "  return s < mn ? mn : (s > mx ? mx : (int64_t)s);"
+        wl out "}"
+      else ()
+    let _ =
+      if @mutableMap.has sat "add_u" then
+        let _ = wl out "static inline uint64_t tky_simd_add_sat_u(uint64_t a, uint64_t b, uint64_t mx) {"
+        let _ = wl out "  unsigned __int128 s = (unsigned __int128)a + (unsigned __int128)b;"
+        let _ = wl out "  return s > mx ? mx : (uint64_t)s;"
+        wl out "}"
+      else ()
+    let _ =
+      if @mutableMap.has sat "sub_s" then
+        let _ = wl out "static inline int64_t tky_simd_sub_sat_s(int64_t a, int64_t b, int64_t mn, int64_t mx) {"
+        let _ = wl out "  __int128 s = (__int128)a - (__int128)b;"
+        let _ = wl out "  return s < mn ? mn : (s > mx ? mx : (int64_t)s);"
+        wl out "}"
+      else ()
+    let _ =
+      if @mutableMap.has sat "sub_u" then
+        let _ = wl out "static inline uint64_t tky_simd_sub_sat_u(uint64_t a, uint64_t b) {"
+        let _ = wl out "  return a > b ? (a - b) : 0ULL;"
+        wl out "}"
+      else ()
+    wl out ""
+
+fn buildSimdLocalMapC : List (Int, @simd_opt.SimdTy) -> Int -> Int -> MutableMap String @simd_opt.SimdTy -> MutableMap String @simd_opt.SimdTy
+fn buildSimdLocalMapC slt i n out =
+  if i >= n then out
+  else
+    let (lid, ty) = @list.get slt i
+    let _ = @mutableMap.set out (@int.toString lid) ty
+    buildSimdLocalMapC slt (i + 1) n out
+
+fn emitSimdLocalDeclsC : MutableBuffer -> List (Int, @simd_opt.SimdTy) -> Int -> Int -> Unit
+fn emitSimdLocalDeclsC out slt i n =
+  if i >= n then ()
+  else
+    let (lid, ty) = @list.get slt i
+    let _ = wl out ("    " ++ simdCTypeName ty ++ " sv_" ++ @int.toString lid ++ " = {0}; (void)sv_" ++ @int.toString lid ++ ";")
+    emitSimdLocalDeclsC out slt (i + 1) n
+
+fn simdMinLitC : @simd_opt.SimdElemTy -> String
+fn simdMinLitC elem =
+  match elem with
+    | @simd_opt.SeI8 -> "-128LL"
+    | @simd_opt.SeI16 -> "-32768LL"
+    | @simd_opt.SeI32 -> "-2147483648LL"
+    | @simd_opt.SeI64 -> "(-9223372036854775807LL - 1LL)"
+    | _ -> "0LL"
+
+fn simdMaxLitC : @simd_opt.SimdElemTy -> String
+fn simdMaxLitC elem =
+  match elem with
+    | @simd_opt.SeI8 -> "127LL"
+    | @simd_opt.SeI16 -> "32767LL"
+    | @simd_opt.SeI32 -> "2147483647LL"
+    | @simd_opt.SeI64 -> "9223372036854775807LL"
+    | @simd_opt.SeU8 -> "255ULL"
+    | @simd_opt.SeU16 -> "65535ULL"
+    | @simd_opt.SeU32 -> "4294967295ULL"
+    | _ -> "18446744073709551615ULL"
+
+fn simdCIsVectorGuardOpen : @simd_opt.SimdTy -> String
+fn simdCIsVectorGuardOpen ty =
+  let tb = @simd_opt.simdTotalBytes ty
+  if tb <= 16 then ""
+  else if tb == 32 then "#if defined(__AVX2__)\n"
+  else if tb == 64 then "#if defined(__AVX512F__)\n"
+  else "#if 0\n"
+
+fn emitChunkBinLoop : MutableBuffer -> String -> String -> String -> String -> String -> Int -> Int -> Unit
+fn emitChunkBinLoop out ind dstVar aVar bVar opSym k n =
+  if k >= n then ()
+  else
+    let ks = @int.toString k
+    let _ = wl out (ind ++ dstVar ++ ".c[" ++ ks ++ "] = " ++ aVar ++ ".c[" ++ ks ++ "] " ++ opSym ++ " " ++ bVar ++ ".c[" ++ ks ++ "];")
+    emitChunkBinLoop out ind dstVar aVar bVar opSym (k + 1) n
+
+fn emitChunkUnLoop : MutableBuffer -> String -> String -> String -> String -> Int -> Int -> Unit
+fn emitChunkUnLoop out ind dstVar aVar prefix k n =
+  if k >= n then ()
+  else
+    let ks = @int.toString k
+    let _ = wl out (ind ++ dstVar ++ ".c[" ++ ks ++ "] = " ++ prefix ++ aVar ++ ".c[" ++ ks ++ "];")
+    emitChunkUnLoop out ind dstVar aVar prefix (k + 1) n
+
+fn simdCChunkExprOp : MutableBuffer -> String -> String -> String -> String -> @simd_opt.SimdTy -> String -> Unit
+fn simdCChunkExprOp out ind dstVar aVar bVar ty opSym =
+  let tb = @simd_opt.simdTotalBytes ty
+  if tb <= 16 then
+    wl out (ind ++ dstVar ++ " = " ++ aVar ++ " " ++ opSym ++ " " ++ bVar ++ ";")
+  else
+    let chunks = @simd_opt.simdChunkCount ty
+    let _ = w out (simdCIsVectorGuardOpen ty)
+    let _ = wl out (ind ++ dstVar ++ " = " ++ aVar ++ " " ++ opSym ++ " " ++ bVar ++ ";")
+    let _ = wl out "#else"
+    let _ = emitChunkBinLoop out ind dstVar aVar bVar opSym 0 chunks
+    wl out "#endif"
+
+fn simdCBufPtrC : @simd_opt.SimdBufKind -> String -> String
+fn simdCBufPtrC bk bufExpr =
+  match bk with
+    | @simd_opt.BufSlab -> "tky_slab_bytes_ptr(" ++ bufExpr ++ ")"
+    | @simd_opt.BufMutBuf -> "tky_mut_buf_bytes_ptr(" ++ bufExpr ++ ")"
+
+fn simdCBufLenC : @simd_opt.SimdBufKind -> String -> String
+fn simdCBufLenC bk bufExpr =
+  match bk with
+    | @simd_opt.BufSlab -> "tky_slab_byte_len(" ++ bufExpr ++ ")"
+    | @simd_opt.BufMutBuf -> "tky_mut_buf_len(" ++ bufExpr ++ ")"
+
+fn simdCSvName : Bool -> List Int -> Int -> String
+fn simdCSvName isFast fastBp x =
+  if isFast then
+    let bp = if x >= 0 && x < @list.len fastBp then @list.get fastBp x else (-1)
+    if bp >= 0 then "arg_" ++ @int.toString bp else "l_" ++ @int.toString x
+  else "sv_" ++ @int.toString x
+
+fn simdCScalarArgC : Bool -> List @mir.MirValTy -> List Int -> Int -> @simd_opt.SimdElemTy -> String
+fn simdCScalarArgC isFast fastLtys fastBp x elem =
+  if isFast then
+    let vn = simdCSvName true fastBp x
+    simdCUnwrapFastExpr elem vn (localTyAt fastLtys x)
+  else
+    simdCUnwrapValExpr elem ("v[" ++ @int.toString x ++ "]")
+
+fn simdCIntArgC : Bool -> List @mir.MirValTy -> List Int -> Int -> String
+fn simdCIntArgC isFast fastLtys fastBp x =
+  if isFast then
+    let vn = simdCSvName true fastBp x
+    convertExprC vn (localTyAt fastLtys x) @mir.MvInt
+  else
+    "v[" ++ @int.toString x ++ "].i64"
+
+fn simdCObjArgC : Bool -> List @mir.MirValTy -> List Int -> Int -> String
+fn simdCObjArgC isFast fastLtys fastBp x =
+  if isFast then
+    let vn = simdCSvName true fastBp x
+    convertExprC vn (localTyAt fastLtys x) @mir.MvVal
+  else
+    "v[" ++ @int.toString x ++ "]"
+
+fn simdCSetScalar : MutableBuffer -> String -> Bool -> List @mir.MirValTy -> List Int -> Int -> @simd_opt.SimdElemTy -> String -> Unit
+fn simdCSetScalar out ind isFast fastLtys fastBp dst elem valExpr =
+  if isFast then
+    let vn = simdCSvName true fastBp dst
+    wl out (ind ++ vn ++ " = " ++ convertExprC valExpr (simdCMirValTy elem) (localTyAt fastLtys dst) ++ ";")
+  else
+    let ds = "v[" ++ @int.toString dst ++ "]"
+    wl out (ind ++ "{ TkyVal _nv = " ++ simdCWrapValExpr elem valExpr ++ "; tky_release(" ++ ds ++ "); " ++ ds ++ " = _nv; }")
+
+fn simdCSetInt : MutableBuffer -> String -> Bool -> List @mir.MirValTy -> List Int -> Int -> String -> Unit
+fn simdCSetInt out ind isFast fastLtys fastBp dst valExpr =
+  if isFast then
+    let vn = simdCSvName true fastBp dst
+    wl out (ind ++ vn ++ " = " ++ convertExprC ("(int64_t)(" ++ valExpr ++ ")") @mir.MvInt (localTyAt fastLtys dst) ++ ";")
+  else
+    let ds = "v[" ++ @int.toString dst ++ "]"
+    wl out (ind ++ "{ TkyVal _nv = tky_int((int64_t)(" ++ valExpr ++ ")); tky_release(" ++ ds ++ "); " ++ ds ++ " = _nv; }")
+
+fn simdCSetBool : MutableBuffer -> String -> Bool -> List @mir.MirValTy -> List Int -> Int -> String -> Unit
+fn simdCSetBool out ind isFast fastLtys fastBp dst valExpr =
+  if isFast then
+    let vn = simdCSvName true fastBp dst
+    wl out (ind ++ vn ++ " = " ++ convertExprC valExpr @mir.MvBool (localTyAt fastLtys dst) ++ ";")
+  else
+    let ds = "v[" ++ @int.toString dst ++ "]"
+    wl out (ind ++ "{ TkyVal _nv = tky_bool(" ++ valExpr ++ "); tky_release(" ++ ds ++ "); " ++ ds ++ " = _nv; }")
+
+fn simdCSetVal : MutableBuffer -> String -> Bool -> List @mir.MirValTy -> List Int -> Int -> String -> Unit
+fn simdCSetVal out ind isFast fastLtys fastBp dst valExpr =
+  if isFast then
+    let vn = simdCSvName true fastBp dst
+    let dty = localTyAt fastLtys dst
+    match dty with
+      | @mir.MvObj -> wl out (ind ++ "{ TkyObjHeader* _nv = (" ++ valExpr ++ ").obj; tky_release_obj(" ++ vn ++ "); " ++ vn ++ " = _nv; }")
+      | _ -> wl out (ind ++ "{ TkyVal _nv = " ++ valExpr ++ "; tky_release(" ++ vn ++ "); " ++ vn ++ " = _nv; }")
+  else
+    let ds = "v[" ++ @int.toString dst ++ "]"
+    wl out (ind ++ "{ TkyVal _nv = " ++ valExpr ++ "; tky_release(" ++ ds ++ "); " ++ ds ++ " = _nv; }")
+
+fn emitFromLanesAssigns : MutableBuffer -> String -> String -> @simd_opt.SimdElemTy -> List Int -> Int -> Int -> Bool -> List @mir.MirValTy -> List Int -> Unit
+fn emitFromLanesAssigns out ind arrVar elem locals i n isFast fastLtys fastBp =
+  if i >= n then ()
+  else
+    let lid = @list.get locals i
+    let expr = simdCScalarArgC isFast fastLtys fastBp lid elem
+    let _ = wl out (ind ++ arrVar ++ "[" ++ @int.toString i ++ "] = " ++ expr ++ ";")
+    emitFromLanesAssigns out ind arrVar elem locals (i + 1) n isFast fastLtys fastBp
+
+fn emitSimdStmtCImpl : MutableBuffer -> Ref -> Bool -> List @mir.MirValTy -> List Int -> @mir.MirStmt -> String -> Unit
+fn emitSimdStmtCImpl out nextLabel isFast fastLtys fastBp stmt ind =
+  let id = @int.toString (@ref.get nextLabel)
+  let _ = @ref.set nextLabel (@ref.get nextLabel + 1)
+  match stmt with
+    | @mir.MSimdZero dst ty ->
+      wl out (ind ++ simdCSvName isFast fastBp dst ++ " = (" ++ simdCTypeName ty ++ "){0};")
+    | @mir.MSimdSplat dst ty scalar ->
+      let tb = @simd_opt.simdTotalBytes ty
+      if tb <= 16 then
+        wl out (ind ++ simdCSvName isFast fastBp dst ++ " = (" ++ simdCTypeName ty ++ ")(" ++ simdCScalarArgC isFast fastLtys fastBp scalar ty.elem ++ ");")
+      else
+        let sty = simdCScalarName ty
+        let lanes = @int.toString ty.lanes
+        let tbs = @int.toString tb
+        let _ = wl out (ind ++ "{ " ++ sty ++ " _ss_" ++ id ++ " = " ++ simdCScalarArgC isFast fastLtys fastBp scalar ty.elem ++ "; " ++ sty ++ " _sa_" ++ id ++ "[" ++ lanes ++ "];")
+        let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _sa_" ++ id ++ "[_k] = _ss_" ++ id ++ ";")
+        wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _sa_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdFromLanes dst ty laneLocals ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tb = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _fl_" ++ id ++ "[" ++ lanes ++ "] = {0};")
+      let _ = emitFromLanesAssigns out (ind ++ "  ") ("_fl_" ++ id) ty.elem laneLocals 0 (@list.len laneLocals) isFast fastLtys fastBp
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _fl_" ++ id ++ ", " ++ tb ++ "); }")
+    | @mir.MSimdFromArray dst ty arr ->
+      let tb = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ uint8_t _fa_" ++ id ++ "[" ++ tb ++ "];")
+      let _ = wl out (ind ++ "  tky_simd_from_array(" ++ simdCObjArgC isFast fastLtys fastBp arr ++ ", " ++ @int.toString (@simd_opt.simdElemCode ty.elem) ++ ", " ++ @int.toString ty.lanes ++ ", _fa_" ++ id ++ ");")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _fa_" ++ id ++ ", " ++ tb ++ "); }")
+    | @mir.MSimdFromList dst ty lst ->
+      let tb = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ uint8_t _fls_" ++ id ++ "[" ++ tb ++ "];")
+      let _ = wl out (ind ++ "  tky_simd_from_list(" ++ simdCObjArgC isFast fastLtys fastBp lst ++ ", " ++ @int.toString (@simd_opt.simdElemCode ty.elem) ++ ", " ++ @int.toString ty.lanes ++ ", _fls_" ++ id ++ ");")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _fls_" ++ id ++ ", " ++ tb ++ "); }")
+    | @mir.MSimdToArray dst ty vec ->
+      simdCSetVal out ind isFast fastLtys fastBp dst ("tky_simd_to_array(&" ++ simdCSvName isFast fastBp vec ++ ", " ++ @int.toString (@simd_opt.simdElemCode ty.elem) ++ ", " ++ @int.toString ty.lanes ++ ")")
+    | @mir.MSimdUnary dst ty unop src ->
+      let dn = simdCSvName isFast fastBp dst
+      let sn = simdCSvName isFast fastBp src
+      match unop with
+        | @simd_opt.SUnNeg ->
+          if @simd_opt.simdTotalBytes ty <= 16 then
+            wl out (ind ++ dn ++ " = -" ++ sn ++ ";")
+          else
+            let _ = w out (simdCIsVectorGuardOpen ty)
+            let _ = wl out (ind ++ dn ++ " = -" ++ sn ++ ";")
+            let _ = wl out "#else"
+            let _ = emitChunkUnLoop out ind dn sn "-" 0 (@simd_opt.simdChunkCount ty)
+            wl out "#endif"
+        | @simd_opt.SUnNot ->
+          let tb = @simd_opt.simdTotalBytes ty
+          if tb <= 16 && not (@simd_opt.simdIsFloat ty) then
+            wl out (ind ++ dn ++ " = ~" ++ sn ++ ";")
+          else
+            let tbs = @int.toString tb
+            let _ = wl out (ind ++ "{ uint8_t _ub_" ++ id ++ "[" ++ tbs ++ "]; memcpy(_ub_" ++ id ++ ", &" ++ sn ++ ", " ++ tbs ++ ");")
+            let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ tbs ++ "; _k++) _ub_" ++ id ++ "[_k] = (uint8_t)(~_ub_" ++ id ++ "[_k]);")
+            wl out (ind ++ "  memcpy(&" ++ dn ++ ", _ub_" ++ id ++ ", " ++ tbs ++ "); }")
+        | @simd_opt.SUnSqrt ->
+          let sty = simdCScalarName ty
+          let lanes = @int.toString ty.lanes
+          let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+          let fnName =
+            match ty.elem with
+              | @simd_opt.SeF32 -> "sqrtf"
+              | _ -> "sqrt"
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _sa_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_sa_" ++ id ++ ", &" ++ sn ++ ", " ++ tbs ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _sa_" ++ id ++ "[_k] = " ++ fnName ++ "(_sa_" ++ id ++ "[_k]);")
+          wl out (ind ++ "  memcpy(&" ++ dn ++ ", _sa_" ++ id ++ ", " ++ tbs ++ "); }")
+        | @simd_opt.SUnAbs ->
+          let sty = simdCScalarName ty
+          let lanes = @int.toString ty.lanes
+          let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+          let body =
+            match ty.elem with
+              | @simd_opt.SeF32 -> "_ua_" ++ id ++ "[_k] = fabsf(_ua_" ++ id ++ "[_k]);"
+              | @simd_opt.SeF64 -> "_ua_" ++ id ++ "[_k] = fabs(_ua_" ++ id ++ "[_k]);"
+              | _ ->
+                if @simd_opt.simdIsSigned ty then
+                  "_ua_" ++ id ++ "[_k] = _ua_" ++ id ++ "[_k] < 0 ? (" ++ sty ++ ")(0 - _ua_" ++ id ++ "[_k]) : _ua_" ++ id ++ "[_k];"
+                else ""
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ua_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ua_" ++ id ++ ", &" ++ sn ++ ", " ++ tbs ++ ");")
+          let _ = if @str.len body > 0 then wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { " ++ body ++ " }") else ()
+          wl out (ind ++ "  memcpy(&" ++ dn ++ ", _ua_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdBinary dst ty binop lhs rhs ->
+      let dn = simdCSvName isFast fastBp dst
+      let ln = simdCSvName isFast fastBp lhs
+      let rn = simdCSvName isFast fastBp rhs
+      match binop with
+        | @simd_opt.SBinAdd -> simdCChunkExprOp out ind dn ln rn ty "+"
+        | @simd_opt.SBinSub -> simdCChunkExprOp out ind dn ln rn ty "-"
+        | @simd_opt.SBinMul -> simdCChunkExprOp out ind dn ln rn ty "*"
+        | @simd_opt.SBinAnd -> simdCChunkExprOp out ind dn ln rn ty "&"
+        | @simd_opt.SBinOr -> simdCChunkExprOp out ind dn ln rn ty "|"
+        | @simd_opt.SBinXor -> simdCChunkExprOp out ind dn ln rn ty "^"
+        | @simd_opt.SBinDiv ->
+          if @simd_opt.simdIsFloat ty then
+            simdCChunkExprOp out ind dn ln rn ty "/"
+          else
+            let sty = simdCScalarName ty
+            let lanes = @int.toString ty.lanes
+            let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+            let isS = @simd_opt.simdIsSigned ty
+            let _ = wl out (ind ++ "{ " ++ sty ++ " _da_" ++ id ++ "[" ++ lanes ++ "], _db_" ++ id ++ "[" ++ lanes ++ "], _dr_" ++ id ++ "[" ++ lanes ++ "];")
+            let _ = wl out (ind ++ "  memcpy(_da_" ++ id ++ ", &" ++ ln ++ ", " ++ tbs ++ "); memcpy(_db_" ++ id ++ ", &" ++ rn ++ ", " ++ tbs ++ ");")
+            let divLine =
+              if isS then
+                "if (_db_" ++ id ++ "[_k] == 0) _dr_" ++ id ++ "[_k] = 0; else if (_da_" ++ id ++ "[_k] == (" ++ sty ++ ")(" ++ simdMinLitC ty.elem ++ ") && _db_" ++ id ++ "[_k] == -1) _dr_" ++ id ++ "[_k] = _da_" ++ id ++ "[_k]; else _dr_" ++ id ++ "[_k] = (" ++ sty ++ ")(_da_" ++ id ++ "[_k] / _db_" ++ id ++ "[_k]);"
+              else
+                "if (_db_" ++ id ++ "[_k] == 0) _dr_" ++ id ++ "[_k] = 0; else _dr_" ++ id ++ "[_k] = (" ++ sty ++ ")(_da_" ++ id ++ "[_k] / _db_" ++ id ++ "[_k]);"
+            let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { " ++ divLine ++ " }")
+            wl out (ind ++ "  memcpy(&" ++ dn ++ ", _dr_" ++ id ++ ", " ++ tbs ++ "); }")
+        | _ ->
+          let sty = simdCScalarName ty
+          let lanes = @int.toString ty.lanes
+          let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ba_" ++ id ++ "[" ++ lanes ++ "], _bb_" ++ id ++ "[" ++ lanes ++ "], _br_" ++ id ++ "[" ++ lanes ++ "];")
+          let _ = wl out (ind ++ "  memcpy(_ba_" ++ id ++ ", &" ++ ln ++ ", " ++ tbs ++ "); memcpy(_bb_" ++ id ++ ", &" ++ rn ++ ", " ++ tbs ++ ");")
+          let line =
+            match binop with
+              | @simd_opt.SBinAddSat ->
+                if @simd_opt.simdIsSigned ty then
+                  "_br_" ++ id ++ "[_k] = (" ++ sty ++ ")tky_simd_add_sat_s((int64_t)_ba_" ++ id ++ "[_k], (int64_t)_bb_" ++ id ++ "[_k], " ++ simdMinLitC ty.elem ++ ", " ++ simdMaxLitC ty.elem ++ ");"
+                else
+                  "_br_" ++ id ++ "[_k] = (" ++ sty ++ ")tky_simd_add_sat_u((uint64_t)_ba_" ++ id ++ "[_k], (uint64_t)_bb_" ++ id ++ "[_k], " ++ simdMaxLitC ty.elem ++ ");"
+              | @simd_opt.SBinSubSat ->
+                if @simd_opt.simdIsSigned ty then
+                  "_br_" ++ id ++ "[_k] = (" ++ sty ++ ")tky_simd_sub_sat_s((int64_t)_ba_" ++ id ++ "[_k], (int64_t)_bb_" ++ id ++ "[_k], " ++ simdMinLitC ty.elem ++ ", " ++ simdMaxLitC ty.elem ++ ");"
+                else
+                  "_br_" ++ id ++ "[_k] = (" ++ sty ++ ")tky_simd_sub_sat_u((uint64_t)_ba_" ++ id ++ "[_k], (uint64_t)_bb_" ++ id ++ "[_k]);"
+              | @simd_opt.SBinMin ->
+                match ty.elem with
+                  | @simd_opt.SeF32 -> "_br_" ++ id ++ "[_k] = fminf(_ba_" ++ id ++ "[_k], _bb_" ++ id ++ "[_k]);"
+                  | @simd_opt.SeF64 -> "_br_" ++ id ++ "[_k] = fmin(_ba_" ++ id ++ "[_k], _bb_" ++ id ++ "[_k]);"
+                  | _ -> "_br_" ++ id ++ "[_k] = _ba_" ++ id ++ "[_k] < _bb_" ++ id ++ "[_k] ? _ba_" ++ id ++ "[_k] : _bb_" ++ id ++ "[_k];"
+              | @simd_opt.SBinMax ->
+                match ty.elem with
+                  | @simd_opt.SeF32 -> "_br_" ++ id ++ "[_k] = fmaxf(_ba_" ++ id ++ "[_k], _bb_" ++ id ++ "[_k]);"
+                  | @simd_opt.SeF64 -> "_br_" ++ id ++ "[_k] = fmax(_ba_" ++ id ++ "[_k], _bb_" ++ id ++ "[_k]);"
+                  | _ -> "_br_" ++ id ++ "[_k] = _ba_" ++ id ++ "[_k] > _bb_" ++ id ++ "[_k] ? _ba_" ++ id ++ "[_k] : _bb_" ++ id ++ "[_k];"
+              | @simd_opt.SBinSwizzle ->
+                "uint8_t _si = (uint8_t)_bb_" ++ id ++ "[_k]; _br_" ++ id ++ "[_k] = _si < " ++ lanes ++ "U ? _ba_" ++ id ++ "[_si] : 0;"
+              | _ -> "_br_" ++ id ++ "[_k] = _ba_" ++ id ++ "[_k];"
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { " ++ line ++ " }")
+          wl out (ind ++ "  memcpy(&" ++ dn ++ ", _br_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdFma dst ty a b c ->
+      let lanes = @int.toString ty.lanes
+      let sty = simdCScalarName ty
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let fnName =
+        match ty.elem with
+          | @simd_opt.SeF32 -> "__builtin_fmaf"
+          | _ -> "__builtin_fma"
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _ma_" ++ id ++ "[" ++ lanes ++ "], _mb_" ++ id ++ "[" ++ lanes ++ "], _mc_" ++ id ++ "[" ++ lanes ++ "], _mr_" ++ id ++ "[" ++ lanes ++ "];")
+      let _ = wl out (ind ++ "  memcpy(_ma_" ++ id ++ ", &" ++ simdCSvName isFast fastBp a ++ ", " ++ tbs ++ "); memcpy(_mb_" ++ id ++ ", &" ++ simdCSvName isFast fastBp b ++ ", " ++ tbs ++ "); memcpy(_mc_" ++ id ++ ", &" ++ simdCSvName isFast fastBp c ++ ", " ++ tbs ++ ");")
+      let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _mr_" ++ id ++ "[_k] = " ++ fnName ++ "(_ma_" ++ id ++ "[_k], _mb_" ++ id ++ "[_k], _mc_" ++ id ++ "[_k]);")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _mr_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdShift dst ty sop vec sh ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let mask = @int.toString (simdCElemBits ty.elem - 1)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _va_" ++ id ++ "[" ++ lanes ++ "]; uint64_t _sh_" ++ id ++ " = ((uint64_t)" ++ simdCIntArgC isFast fastLtys fastBp sh ++ ") & " ++ mask ++ "ULL;")
+      let _ = wl out (ind ++ "  memcpy(_va_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+      let opLine =
+        match sop with
+          | @simd_opt.SShl -> "_va_" ++ id ++ "[_k] = (" ++ sty ++ ")((uint64_t)_va_" ++ id ++ "[_k] << _sh_" ++ id ++ ");"
+          | @simd_opt.SSshr -> "_va_" ++ id ++ "[_k] = (" ++ sty ++ ")(_va_" ++ id ++ "[_k] >> _sh_" ++ id ++ ");"
+          | @simd_opt.SUshr ->
+            match ty.elem with
+              | @simd_opt.SeI8 -> "_va_" ++ id ++ "[_k] = (int8_t)((uint8_t)_va_" ++ id ++ "[_k] >> _sh_" ++ id ++ ");"
+              | @simd_opt.SeI16 -> "_va_" ++ id ++ "[_k] = (int16_t)((uint16_t)_va_" ++ id ++ "[_k] >> _sh_" ++ id ++ ");"
+              | @simd_opt.SeI32 -> "_va_" ++ id ++ "[_k] = (int32_t)((uint32_t)_va_" ++ id ++ "[_k] >> _sh_" ++ id ++ ");"
+              | _ -> "_va_" ++ id ++ "[_k] = (" ++ sty ++ ")((uint64_t)_va_" ++ id ++ "[_k] >> _sh_" ++ id ++ ");"
+      let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { " ++ opLine ++ " }")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _va_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdBitselect dst ty mask tv fv ->
+      let tb = @simd_opt.simdTotalBytes ty
+      let tbs = @int.toString tb
+      if tb == 16 then
+        let _ = wl out (ind ++ "{ tky_u8x16 _bm_" ++ id ++ ", _bt_" ++ id ++ ", _bf_" ++ id ++ ", _br_" ++ id ++ ";")
+        let _ = wl out (ind ++ "  memcpy(&_bm_" ++ id ++ ", &" ++ simdCSvName isFast fastBp mask ++ ", 16); memcpy(&_bt_" ++ id ++ ", &" ++ simdCSvName isFast fastBp tv ++ ", 16); memcpy(&_bf_" ++ id ++ ", &" ++ simdCSvName isFast fastBp fv ++ ", 16);")
+        let _ = wl out (ind ++ "  _br_" ++ id ++ " = (_bm_" ++ id ++ " & _bt_" ++ id ++ ") | ((~_bm_" ++ id ++ ") & _bf_" ++ id ++ ");")
+        wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", &_br_" ++ id ++ ", 16); }")
+      else
+        let _ = wl out (ind ++ "{ uint8_t _bm_" ++ id ++ "[" ++ tbs ++ "], _bt_" ++ id ++ "[" ++ tbs ++ "], _bf_" ++ id ++ "[" ++ tbs ++ "], _br_" ++ id ++ "[" ++ tbs ++ "];")
+        let _ = wl out (ind ++ "  memcpy(_bm_" ++ id ++ ", &" ++ simdCSvName isFast fastBp mask ++ ", " ++ tbs ++ "); memcpy(_bt_" ++ id ++ ", &" ++ simdCSvName isFast fastBp tv ++ ", " ++ tbs ++ "); memcpy(_bf_" ++ id ++ ", &" ++ simdCSvName isFast fastBp fv ++ ", " ++ tbs ++ ");")
+        let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ tbs ++ "; _k++) _br_" ++ id ++ "[_k] = (uint8_t)((_bm_" ++ id ++ "[_k] & _bt_" ++ id ++ "[_k]) | ((uint8_t)(~_bm_" ++ id ++ "[_k]) & _bf_" ++ id ++ "[_k]));")
+        wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _br_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdCmp dst ty cop lhs rhs ->
+      let tb = @simd_opt.simdTotalBytes ty
+      let tbs = @int.toString tb
+      let cmpSym =
+        match cop with
+          | @simd_opt.SCmpEq -> "=="
+          | @simd_opt.SCmpNe -> "!="
+          | @simd_opt.SCmpLt -> "<"
+          | @simd_opt.SCmpLe -> "<="
+          | @simd_opt.SCmpGt -> ">"
+          | @simd_opt.SCmpGe -> ">="
+      if tb <= 16 then
+        let _ = wl out (ind ++ "{ __typeof__(" ++ simdCSvName isFast fastBp lhs ++ " " ++ cmpSym ++ " " ++ simdCSvName isFast fastBp rhs ++ ") _cr_" ++ id ++ " = (" ++ simdCSvName isFast fastBp lhs ++ " " ++ cmpSym ++ " " ++ simdCSvName isFast fastBp rhs ++ ");")
+        wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", &_cr_" ++ id ++ ", " ++ tbs ++ "); }")
+      else
+        let sty = simdCScalarName ty
+        let mTy = @simd_opt.simdMaskTy ty
+        let mSty = simdCScalarName mTy
+        let lanes = @int.toString ty.lanes
+        let _ = wl out (ind ++ "{ " ++ sty ++ " _ca_" ++ id ++ "[" ++ lanes ++ "], _cb_" ++ id ++ "[" ++ lanes ++ "]; " ++ mSty ++ " _cr_" ++ id ++ "[" ++ lanes ++ "];")
+        let _ = wl out (ind ++ "  memcpy(_ca_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ tbs ++ "); memcpy(_cb_" ++ id ++ ", &" ++ simdCSvName isFast fastBp rhs ++ ", " ++ tbs ++ ");")
+        let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _cr_" ++ id ++ "[_k] = (_ca_" ++ id ++ "[_k] " ++ cmpSym ++ " _cb_" ++ id ++ "[_k]) ? (" ++ mSty ++ ")(-1) : (" ++ mSty ++ ")0;")
+        wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _cr_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdTest dst ty top vec ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let ebits = @int.toString (simdCElemBits ty.elem - 1)
+      match top with
+        | @simd_opt.STestBitmask ->
+          let uTy = "uint" ++ @int.toString (simdCElemBits ty.elem) ++ "_t"
+          let _ = wl out (ind ++ "{ " ++ uTy ++ " _ta_" ++ id ++ "[" ++ lanes ++ "]; uint64_t _tm_" ++ id ++ " = 0ULL; memcpy(_ta_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { if ((_ta_" ++ id ++ "[_k] >> " ++ ebits ++ ") != 0) _tm_" ++ id ++ " |= (1ULL << _k); }")
+          let _ = simdCSetInt out (ind ++ "  ") isFast fastLtys fastBp dst ("_tm_" ++ id)
+          wl out (ind ++ "}")
+        | @simd_opt.STestAnyTrue ->
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ta_" ++ id ++ "[" ++ lanes ++ "]; bool _tb_" ++ id ++ " = false; memcpy(_ta_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { if (_ta_" ++ id ++ "[_k] != 0) { _tb_" ++ id ++ " = true; break; } }")
+          let _ = simdCSetBool out (ind ++ "  ") isFast fastLtys fastBp dst ("_tb_" ++ id)
+          wl out (ind ++ "}")
+        | @simd_opt.STestAllTrue ->
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ta_" ++ id ++ "[" ++ lanes ++ "]; bool _tb_" ++ id ++ " = true; memcpy(_ta_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { if (_ta_" ++ id ++ "[_k] == 0) { _tb_" ++ id ++ " = false; break; } }")
+          let _ = simdCSetBool out (ind ++ "  ") isFast fastLtys fastBp dst ("_tb_" ++ id)
+          wl out (ind ++ "}")
+    | @mir.MSimdShuffle dst ty a b idxVec ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let twoLanes = @int.toString (ty.lanes * 2)
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _sa_" ++ id ++ "[" ++ lanes ++ "], _sb_" ++ id ++ "[" ++ lanes ++ "], _sr_" ++ id ++ "[" ++ lanes ++ "]; uint8_t _si_" ++ id ++ "[" ++ lanes ++ "];")
+      let _ = wl out (ind ++ "  memcpy(_sa_" ++ id ++ ", &" ++ simdCSvName isFast fastBp a ++ ", " ++ tbs ++ "); memcpy(_sb_" ++ id ++ ", &" ++ simdCSvName isFast fastBp b ++ ", " ++ tbs ++ "); memcpy(_si_" ++ id ++ ", &" ++ simdCSvName isFast fastBp idxVec ++ ", " ++ lanes ++ ");")
+      let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) { uint8_t _ix = _si_" ++ id ++ "[_k]; _sr_" ++ id ++ "[_k] = _ix < " ++ lanes ++ "U ? _sa_" ++ id ++ "[_ix] : (_ix < " ++ twoLanes ++ "U ? _sb_" ++ id ++ "[_ix - " ++ lanes ++ "U] : 0); }")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _sr_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdLoad dst ty bk buf off aligned ->
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let al = if aligned then "true" else "false"
+      let be = simdCObjArgC isFast fastLtys fastBp buf
+      let _ = wl out (ind ++ "{ int64_t _lo_" ++ id ++ " = " ++ simdCIntArgC isFast fastLtys fastBp off ++ "; uint8_t* _lp_" ++ id ++ " = " ++ simdCBufPtrC bk be ++ "; int64_t _ll_" ++ id ++ " = " ++ simdCBufLenC bk be ++ ";")
+      let _ = wl out (ind ++ "  tky_simd_check_bounds(_lo_" ++ id ++ ", " ++ tbs ++ ", _ll_" ++ id ++ ", " ++ al ++ ");")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _lp_" ++ id ++ " + _lo_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdStore ty bk buf off src aligned ->
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let al = if aligned then "true" else "false"
+      let be = simdCObjArgC isFast fastLtys fastBp buf
+      let _ = wl out (ind ++ "{ int64_t _so_" ++ id ++ " = " ++ simdCIntArgC isFast fastLtys fastBp off ++ "; uint8_t* _sp_" ++ id ++ " = " ++ simdCBufPtrC bk be ++ "; int64_t _sl_" ++ id ++ " = " ++ simdCBufLenC bk be ++ ";")
+      let _ = wl out (ind ++ "  tky_simd_check_bounds(_so_" ++ id ++ ", " ++ tbs ++ ", _sl_" ++ id ++ ", " ++ al ++ ");")
+      wl out (ind ++ "  memcpy(_sp_" ++ id ++ " + _so_" ++ id ++ ", &" ++ simdCSvName isFast fastBp src ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdStoreSlab dst ty slab off src aligned ->
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let al = if aligned then "true" else "false"
+      simdCSetVal out ind isFast fastLtys fastBp dst ("tky_simd_store_slab(" ++ simdCObjArgC isFast fastLtys fastBp slab ++ ", " ++ simdCIntArgC isFast fastLtys fastBp off ++ ", &" ++ simdCSvName isFast fastBp src ++ ", " ++ tbs ++ ", " ++ al ++ ")")
+    | @mir.MSimdExtractLane dst ty vec lane ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _ea_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ea_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+      let _ = simdCSetScalar out (ind ++ "  ") isFast fastLtys fastBp dst ty.elem ("_ea_" ++ id ++ "[" ++ @int.toString lane ++ "]")
+      wl out (ind ++ "}")
+    | @mir.MSimdExtractLaneDyn dst ty vec lane ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _ea_" ++ id ++ "[" ++ lanes ++ "]; int64_t _el_" ++ id ++ " = " ++ simdCIntArgC isFast fastLtys fastBp lane ++ "; memcpy(_ea_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+      let _ = wl out (ind ++ "  tky_simd_check_bounds(_el_" ++ id ++ ", 1, " ++ lanes ++ ", false);")
+      let _ = simdCSetScalar out (ind ++ "  ") isFast fastLtys fastBp dst ty.elem ("_ea_" ++ id ++ "[_el_" ++ id ++ "]")
+      wl out (ind ++ "}")
+    | @mir.MSimdInsertLane dst ty vec lane val ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _ia_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ia_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+      let _ = wl out (ind ++ "  _ia_" ++ id ++ "[" ++ @int.toString lane ++ "] = " ++ simdCScalarArgC isFast fastLtys fastBp val ty.elem ++ ";")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _ia_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdInsertLaneDyn dst ty vec lane val ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      let _ = wl out (ind ++ "{ " ++ sty ++ " _ia_" ++ id ++ "[" ++ lanes ++ "]; int64_t _il_" ++ id ++ " = " ++ simdCIntArgC isFast fastLtys fastBp lane ++ "; memcpy(_ia_" ++ id ++ ", &" ++ simdCSvName isFast fastBp vec ++ ", " ++ tbs ++ ");")
+      let _ = wl out (ind ++ "  tky_simd_check_bounds(_il_" ++ id ++ ", 1, " ++ lanes ++ ", false);")
+      let _ = wl out (ind ++ "  _ia_" ++ id ++ "[_il_" ++ id ++ "] = " ++ simdCScalarArgC isFast fastLtys fastBp val ty.elem ++ ";")
+      wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _ia_" ++ id ++ ", " ++ tbs ++ "); }")
+    | @mir.MSimdReduce dst ty redOp lhs rhs ->
+      let sty = simdCScalarName ty
+      let lanes = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      match redOp with
+        | @simd_opt.SRedAdd ->
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ra_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ra_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ tbs ++ "); " ++ sty ++ " _rs_" ++ id ++ " = (" ++ sty ++ ")0;")
+          let _ =
+            if @simd_opt.simdIsFloat ty then
+              wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _rs_" ++ id ++ " += _ra_" ++ id ++ "[_k];")
+            else
+              wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _rs_" ++ id ++ " = (" ++ sty ++ ")((uint64_t)_rs_" ++ id ++ " + (uint64_t)_ra_" ++ id ++ "[_k]);")
+          let _ = simdCSetScalar out (ind ++ "  ") isFast fastLtys fastBp dst ty.elem ("_rs_" ++ id)
+          wl out (ind ++ "}")
+        | @simd_opt.SRedAddI64 ->
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ra_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ra_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ tbs ++ "); int64_t _rs_" ++ id ++ " = 0;")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _rs_" ++ id ++ " += (int64_t)_ra_" ++ id ++ "[_k];")
+          let _ = simdCSetInt out (ind ++ "  ") isFast fastLtys fastBp dst ("_rs_" ++ id)
+          wl out (ind ++ "}")
+        | @simd_opt.SRedDot ->
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ra_" ++ id ++ "[" ++ lanes ++ "], _rb_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ra_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ tbs ++ "); memcpy(_rb_" ++ id ++ ", &" ++ simdCSvName isFast fastBp rhs ++ ", " ++ tbs ++ "); " ++ sty ++ " _rs_" ++ id ++ " = (" ++ sty ++ ")0;")
+          let _ =
+            if @simd_opt.simdIsFloat ty then
+              wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _rs_" ++ id ++ " += _ra_" ++ id ++ "[_k] * _rb_" ++ id ++ "[_k];")
+            else
+              wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _rs_" ++ id ++ " = (" ++ sty ++ ")((uint64_t)_rs_" ++ id ++ " + (uint64_t)_ra_" ++ id ++ "[_k] * (uint64_t)_rb_" ++ id ++ "[_k]);")
+          let _ = simdCSetScalar out (ind ++ "  ") isFast fastLtys fastBp dst ty.elem ("_rs_" ++ id)
+          wl out (ind ++ "}")
+        | @simd_opt.SRedDotI64 ->
+          let _ = wl out (ind ++ "{ " ++ sty ++ " _ra_" ++ id ++ "[" ++ lanes ++ "], _rb_" ++ id ++ "[" ++ lanes ++ "]; memcpy(_ra_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ tbs ++ "); memcpy(_rb_" ++ id ++ ", &" ++ simdCSvName isFast fastBp rhs ++ ", " ++ tbs ++ "); int64_t _rs_" ++ id ++ " = 0;")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ lanes ++ "; _k++) _rs_" ++ id ++ " += (int64_t)_ra_" ++ id ++ "[_k] * (int64_t)_rb_" ++ id ++ "[_k];")
+          let _ = simdCSetInt out (ind ++ "  ") isFast fastLtys fastBp dst ("_rs_" ++ id)
+          wl out (ind ++ "}")
+    | @mir.MSimdConvert dst sTy dTy cop lhs rhs ->
+      let sSty = simdCScalarName sTy
+      let dSty = simdCScalarName dTy
+      let sLanes = @int.toString sTy.lanes
+      let dLanes = @int.toString dTy.lanes
+      let sTb = @int.toString (@simd_opt.simdTotalBytes sTy)
+      let dTb = @int.toString (@simd_opt.simdTotalBytes dTy)
+      match cop with
+        | @simd_opt.SCvtCast ->
+          let _ = wl out (ind ++ "{ " ++ sSty ++ " _ca_" ++ id ++ "[" ++ sLanes ++ "]; " ++ dSty ++ " _cr_" ++ id ++ "[" ++ dLanes ++ "] = {0}; memcpy(_ca_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ sTb ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ dLanes ++ "; _k++) _cr_" ++ id ++ "[_k] = (" ++ dSty ++ ")_ca_" ++ id ++ "[_k];")
+          wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _cr_" ++ id ++ ", " ++ dTb ++ "); }")
+        | @simd_opt.SCvtWidenLo ->
+          let _ = wl out (ind ++ "{ " ++ sSty ++ " _ca_" ++ id ++ "[" ++ sLanes ++ "]; " ++ dSty ++ " _cr_" ++ id ++ "[" ++ dLanes ++ "] = {0}; memcpy(_ca_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ sTb ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ dLanes ++ "; _k++) _cr_" ++ id ++ "[_k] = (" ++ dSty ++ ")_ca_" ++ id ++ "[_k];")
+          wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _cr_" ++ id ++ ", " ++ dTb ++ "); }")
+        | @simd_opt.SCvtWidenHi ->
+          let _ = wl out (ind ++ "{ " ++ sSty ++ " _ca_" ++ id ++ "[" ++ sLanes ++ "]; " ++ dSty ++ " _cr_" ++ id ++ "[" ++ dLanes ++ "] = {0}; memcpy(_ca_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ sTb ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ dLanes ++ "; _k++) _cr_" ++ id ++ "[_k] = (" ++ dSty ++ ")_ca_" ++ id ++ "[_k + " ++ dLanes ++ "];")
+          wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _cr_" ++ id ++ ", " ++ dTb ++ "); }")
+        | @simd_opt.SCvtNarrowPair ->
+          let _ = wl out (ind ++ "{ " ++ sSty ++ " _ca_" ++ id ++ "[" ++ sLanes ++ "], _cb_" ++ id ++ "[" ++ sLanes ++ "]; " ++ dSty ++ " _cr_" ++ id ++ "[" ++ dLanes ++ "] = {0};")
+          let _ = wl out (ind ++ "  memcpy(_ca_" ++ id ++ ", &" ++ simdCSvName isFast fastBp lhs ++ ", " ++ sTb ++ "); memcpy(_cb_" ++ id ++ ", &" ++ simdCSvName isFast fastBp rhs ++ ", " ++ sTb ++ ");")
+          let _ = wl out (ind ++ "  for (size_t _k = 0; _k < " ++ sLanes ++ "; _k++) { _cr_" ++ id ++ "[_k] = (" ++ dSty ++ ")_ca_" ++ id ++ "[_k]; _cr_" ++ id ++ "[_k + " ++ sLanes ++ "] = (" ++ dSty ++ ")_cb_" ++ id ++ "[_k]; }")
+          wl out (ind ++ "  memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", _cr_" ++ id ++ ", " ++ dTb ++ "); }")
+    | @mir.MSimdBox dst ty src ->
+      let ec = @int.toString (@simd_opt.simdElemCode ty.elem)
+      let ls = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      simdCSetVal out ind isFast fastLtys fastBp dst ("tky_simd_box(" ++ ec ++ ", " ++ ls ++ ", &" ++ simdCSvName isFast fastBp src ++ ", " ++ tbs ++ ")")
+    | @mir.MSimdUnbox dst ty src ->
+      let ec = @int.toString (@simd_opt.simdElemCode ty.elem)
+      let ls = @int.toString ty.lanes
+      let tbs = @int.toString (@simd_opt.simdTotalBytes ty)
+      wl out (ind ++ "memcpy(&" ++ simdCSvName isFast fastBp dst ++ ", tky_simd_unbox_ptr(" ++ simdCObjArgC isFast fastLtys fastBp src ++ ", " ++ ec ++ ", " ++ ls ++ ", " ++ tbs ++ "), " ++ tbs ++ ");")
+    | _ -> ()
+
+fn emitSimdSlowStmtC : CEmitter -> String -> @mir.MirStmt -> Bool
+fn emitSimdSlowStmtC e ind stmt =
+  match stmt with
+    | @mir.MSimdSplat _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdZero _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdFromLanes _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdFromArray _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdFromList _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdToArray _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdUnary _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdBinary _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdFma _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdShift _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdBitselect _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdCmp _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdTest _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdShuffle _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdLoad _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdStore _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdStoreSlab _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdExtractLane _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdExtractLaneDyn _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdInsertLane _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdInsertLaneDyn _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdReduce _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdConvert _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdBox _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | @mir.MSimdUnbox _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel false [] [] stmt ind
+      true
+    | _ -> false
+
+fn emitFastNumOrSimdC : FastCEmitter -> String -> @mir.MirStmt -> Bool
+fn emitFastNumOrSimdC e ind stmt =
+  match stmt with
+    | @mir.MConstNum dst nt bits ->
+      let lit = formatCInt64Lit bits
+      let _ =
+        match nt with
+          | @mir.MnI8 -> emitFastAssign e ind dst ("(int8_t)(uint64_t)" ++ lit) @mir.MvI8
+          | @mir.MnI16 -> emitFastAssign e ind dst ("(int16_t)(uint64_t)" ++ lit) @mir.MvI16
+          | @mir.MnI32 -> emitFastAssign e ind dst ("(int32_t)(uint64_t)" ++ lit) @mir.MvI32
+          | @mir.MnI64 -> emitFastAssign e ind dst lit @mir.MvInt
+          | @mir.MnU8 -> emitFastAssign e ind dst ("(uint8_t)(uint64_t)" ++ lit) @mir.MvU8
+          | @mir.MnU16 -> emitFastAssign e ind dst ("(uint16_t)(uint64_t)" ++ lit) @mir.MvU16
+          | @mir.MnU32 -> emitFastAssign e ind dst ("(uint32_t)(uint64_t)" ++ lit) @mir.MvU32
+          | @mir.MnU64 -> emitFastAssign e ind dst ("(uint64_t)" ++ lit) @mir.MvU64
+          | @mir.MnF32 -> emitFastAssign e ind dst ("tky_f32_from_bits((uint32_t)(uint64_t)" ++ lit ++ ")") @mir.MvF32
+          | @mir.MnF64 -> emitFastAssign e ind dst ("tky_f64_from_bits((uint64_t)" ++ lit ++ ")") @mir.MvF64
+      true
+    | @mir.MNumUnary dst nt op operand ->
+      let ot = fastLocalTy e operand
+      let on = fastVarName e operand
+      let rTy = mirNumToMirValTyC nt
+      let _ =
+        match op with
+          | @syn.OpNot -> emitFastAssign e ind dst ("(!" ++ convertExprC on ot @mir.MvBool ++ ")") @mir.MvBool
+          | @syn.OpNeg ->
+            let a = convertExprC on ot rTy
+            match nt with
+              | @mir.MnF32 -> emitFastAssign e ind dst ("(-(" ++ a ++ "))") @mir.MvF32
+              | @mir.MnF64 -> emitFastAssign e ind dst ("(-(" ++ a ++ "))") @mir.MvF64
+              | _ -> emitFastAssign e ind dst ("((" ++ valTyC rTy ++ ")(0ULL - (uint64_t)(" ++ a ++ ")))") rTy
+      true
+    | @mir.MNumBinary dst nt op lhs rhs ->
+      let rTy = mirNumToMirValTyC nt
+      let a = fastArgAs e [lhs] 0 rTy
+      let b = fastArgAs e [rhs] 0 rTy
+      let _ =
+        if isCmpBinOpC op then
+          emitFastAssign e ind dst ("(" ++ a ++ " " ++ numBinSymC op ++ " " ++ b ++ ")") @mir.MvBool
+        else
+          match nt with
+            | @mir.MnF32 -> emitFastAssign e ind dst ("(" ++ a ++ " " ++ numBinSymC op ++ " " ++ b ++ ")") @mir.MvF32
+            | @mir.MnF64 -> emitFastAssign e ind dst ("(" ++ a ++ " " ++ numBinSymC op ++ " " ++ b ++ ")") @mir.MvF64
+            | _ ->
+              match op with
+                | @syn.OpDiv -> emitFastAssign e ind dst ("tky_div_" ++ numCSuffix nt ++ "_checked(" ++ a ++ ", " ++ b ++ ")") rTy
+                | @syn.OpMod -> emitFastAssign e ind dst ("tky_mod_" ++ numCSuffix nt ++ "_checked(" ++ a ++ ", " ++ b ++ ")") rTy
+                | _ -> emitFastAssign e ind dst ("((" ++ valTyC rTy ++ ")((uint64_t)" ++ a ++ " " ++ numBinSymC op ++ " (uint64_t)" ++ b ++ "))") rTy
+      true
+    | @mir.MNumCast dst srcNt dstNt operand ->
+      let sTy = mirNumToMirValTyC srcNt
+      let dTy = mirNumToMirValTyC dstNt
+      let a = fastArgAs e [operand] 0 sTy
+      let srcF = isFloatMirNumTy srcNt
+      let dstF = isFloatMirNumTy dstNt
+      let expr =
+        if srcF && not dstF then
+          let fPfx = (
+            match srcNt with
+              | @mir.MnF64 -> "tky_f64"
+              | _ -> "tky_f32"
+          )
+          match dstNt with
+            | @mir.MnI64 -> fPfx ++ "_to_i64_sat(" ++ a ++ ")"
+            | @mir.MnU64 -> fPfx ++ "_to_u64_sat(" ++ a ++ ")"
+            | @mir.MnI32 -> fPfx ++ "_to_i32_sat(" ++ a ++ ")"
+            | @mir.MnU32 -> fPfx ++ "_to_u32_sat(" ++ a ++ ")"
+            | @mir.MnI8 ->
+              "((int8_t)({ int32_t _c = " ++ fPfx ++ "_to_i32_sat(" ++ a ++ "); _c < -128 ? -128 : (_c > 127 ? 127 : _c); }))"
+            | @mir.MnI16 ->
+              "((int16_t)({ int32_t _c = " ++ fPfx ++ "_to_i32_sat(" ++ a ++ "); _c < -32768 ? -32768 : (_c > 32767 ? 32767 : _c); }))"
+            | @mir.MnU8 ->
+              "((uint8_t)({ uint32_t _c = " ++ fPfx ++ "_to_u32_sat(" ++ a ++ "); _c > 255U ? 255U : _c; }))"
+            | _ ->
+              "((uint16_t)({ uint32_t _c = " ++ fPfx ++ "_to_u32_sat(" ++ a ++ "); _c > 65535U ? 65535U : _c; }))"
+        else
+          "((" ++ valTyC dTy ++ ")(" ++ a ++ "))"
+      let _ = emitFastAssign e ind dst expr dTy
+      true
+    | @mir.MSimdSplat _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdZero _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdFromLanes _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdFromArray _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdFromList _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdToArray _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdUnary _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdBinary _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdFma _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdShift _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdBitselect _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdCmp _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdTest _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdShuffle _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdLoad _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdStore _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdStoreSlab _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdExtractLane _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdExtractLaneDyn _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdInsertLane _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdInsertLaneDyn _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdReduce _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdConvert _ _ _ _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdBox _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | @mir.MSimdUnbox _ _ _ ->
+      let _ = emitSimdStmtCImpl e.out e.nextLabel true e.fm.localTys e.fm.borrowedParam stmt ind
+      true
+    | _ -> false
+
+fn emitFastBuiltinNumC : FastCEmitter -> String -> Int -> String -> List Int -> Bool
+fn emitFastBuiltinNumC e ind dst name args =
+  match name with
+    | "rt.hash" ->
+      let _ = emitFastAssign e ind dst ("tky_val_hash_i64(" ++ fastArgAs e args 0 @mir.MvVal ++ ")") @mir.MvInt
+      true
+    | "u64.toString" ->
+      let _ = emitFastAssign e ind dst ("tky_u64_to_string(" ++ fastArgAs e args 0 @mir.MvU64 ++ ")") @mir.MvVal
+      true
+    | "f64.toString" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_to_string(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvVal
+      true
+    | "f64.toJsonString" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_to_json_string(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvVal
+      true
+    | "f64.parse" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_parse(" ++ fastArgAs e args 0 @mir.MvVal ++ ")") @mir.MvF64
+      true
+    | "f64.sqrt" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_sqrt(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.floor" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_floor(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.ceil" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_ceil(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.round" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_round(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.trunc" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_trunc(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.abs" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_abs(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.min" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_min(" ++ fastArgAs e args 0 @mir.MvF64 ++ ", " ++ fastArgAs e args 1 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.max" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_max(" ++ fastArgAs e args 0 @mir.MvF64 ++ ", " ++ fastArgAs e args 1 @mir.MvF64 ++ ")") @mir.MvF64
+      true
+    | "f64.isNaN" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_is_nan(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvBool
+      true
+    | "f64.isInf" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_is_inf(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvBool
+      true
+    | "f64.isFinite" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_is_finite(" ++ fastArgAs e args 0 @mir.MvF64 ++ ")") @mir.MvBool
+      true
+    | "f64.toBits" ->
+      let _ = emitFastAssign e ind dst ("((int64_t)tky_f64_to_bits(" ++ fastArgAs e args 0 @mir.MvF64 ++ "))") @mir.MvInt
+      true
+    | "f64.fromBits" ->
+      let _ = emitFastAssign e ind dst ("tky_f64_from_bits((uint64_t)" ++ fastArgAs e args 0 @mir.MvInt ++ ")") @mir.MvF64
+      true
+    | "f32.toString" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_to_string(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvVal
+      true
+    | "f32.toJsonString" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_to_json_string(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvVal
+      true
+    | "f32.parse" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_parse(" ++ fastArgAs e args 0 @mir.MvVal ++ ")") @mir.MvF32
+      true
+    | "f32.sqrt" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_sqrt(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.floor" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_floor(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.ceil" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_ceil(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.round" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_round(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.trunc" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_trunc(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.abs" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_abs(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.min" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_min(" ++ fastArgAs e args 0 @mir.MvF32 ++ ", " ++ fastArgAs e args 1 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.max" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_max(" ++ fastArgAs e args 0 @mir.MvF32 ++ ", " ++ fastArgAs e args 1 @mir.MvF32 ++ ")") @mir.MvF32
+      true
+    | "f32.isNaN" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_is_nan(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvBool
+      true
+    | "f32.isInf" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_is_inf(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvBool
+      true
+    | "f32.isFinite" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_is_finite(" ++ fastArgAs e args 0 @mir.MvF32 ++ ")") @mir.MvBool
+      true
+    | "f32.toBits" ->
+      let _ = emitFastAssign e ind dst ("((int64_t)(uint64_t)tky_f32_to_bits(" ++ fastArgAs e args 0 @mir.MvF32 ++ "))") @mir.MvInt
+      true
+    | "f32.fromBits" ->
+      let _ = emitFastAssign e ind dst ("tky_f32_from_bits((uint32_t)(uint64_t)" ++ fastArgAs e args 0 @mir.MvInt ++ ")") @mir.MvF32
+      true
+    | _ -> false

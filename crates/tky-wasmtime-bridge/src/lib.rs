@@ -1092,11 +1092,17 @@ mod tests {
     fn parse_env_max_memory_bytes_preserves_defaults_and_bounds() {
         let mib = 1024 * 1024;
         assert_eq!(
-            core_runner::parse_env_max_memory_bytes(None, core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES),
+            core_runner::parse_env_max_memory_bytes(
+                None,
+                core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES
+            ),
             128 * mib
         );
         assert_eq!(
-            core_runner::parse_env_max_memory_bytes(None, core_runner::WASM_COMPILER_MAX_MEMORY_BYTES),
+            core_runner::parse_env_max_memory_bytes(
+                None,
+                core_runner::WASM_COMPILER_MAX_MEMORY_BYTES
+            ),
             1024 * mib
         );
         assert_eq!(

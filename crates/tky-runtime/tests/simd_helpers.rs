@@ -1,4 +1,7 @@
 use std::ffi::c_void;
+use std::sync::Mutex;
+
+static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -45,6 +48,19 @@ unsafe extern "C" {
         buf_bytes: i64,
     ) -> i32;
     fn tky_box_tag(v: TkyVal) -> u32;
+    fn tky_val_eq(a: TkyVal, b: TkyVal) -> bool;
+    fn tky_val_hash_i64(v: TkyVal) -> i64;
+    fn tky_simd_box(elem: u8, lanes: u16, data: *const c_void, byte_len: u16) -> TkyVal;
+    fn tky_simd_unbox_ptr(v: TkyVal, elem: u8, lanes: u16, byte_len: u16) -> *const u8;
+    fn tky_simd_to_array(in_bytes: *const c_void, elem: u8, lanes: u16) -> TkyVal;
+    fn tky_simd_from_array(arr: TkyVal, elem: u8, lanes: u16, out_bytes: *mut c_void);
+    fn tky_simd_store_slab(
+        slab: TkyVal,
+        byte_off: i64,
+        in_bytes: *const c_void,
+        byte_len: u16,
+        aligned: bool,
+    ) -> TkyVal;
 }
 
 unsafe fn release(v: TkyVal) {
@@ -84,6 +100,7 @@ fn ptr_is_aligned_and_ranges_overlap_edge_cases() {
 
 #[test]
 fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
+    let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let base_allocs = tky_live_allocations();
 
@@ -146,6 +163,58 @@ fn slab_and_mut_buf_64byte_alignment_and_zero_leaks() {
         assert_eq!(st, 1, "expected TKY_DONE_ERR");
         assert_eq!(tky_box_tag(out.value), 900007);
         release(out.value);
+
+        assert_eq!(
+            tky_live_allocations(),
+            base_allocs,
+            "zero Perceus RC leaks expected"
+        );
+    }
+}
+
+#[test]
+fn portable_simd_box_eq_hash_array_slab_zero_leaks() {
+    let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let base_allocs = tky_live_allocations();
+
+        // F32x2 (64-bit), F32x8 (256-bit), I32x16 (512-bit)
+        let f32_2: [f32; 2] = [1.5, -0.0];
+        let f32_2_pos0: [f32; 2] = [1.5, 0.0];
+        let f32_2_nan: [f32; 2] = [1.5, f32::NAN];
+        let b1 = tky_simd_box(8, 2, f32_2.as_ptr() as *const c_void, 8);
+        let b2 = tky_simd_box(8, 2, f32_2_pos0.as_ptr() as *const c_void, 8);
+        let bnan = tky_simd_box(8, 2, f32_2_nan.as_ptr() as *const c_void, 8);
+        assert!(tky_val_eq(b1, b2));
+        assert_eq!(tky_val_hash_i64(b1), tky_val_hash_i64(b2));
+        assert!(!tky_val_eq(bnan, bnan));
+        let ptr1 = tky_simd_unbox_ptr(b1, 8, 2, 8);
+        assert_eq!(
+            std::slice::from_raw_parts(ptr1, 8),
+            std::slice::from_raw_parts(f32_2.as_ptr() as *const u8, 8)
+        );
+        release(b1);
+        release(b2);
+        release(bnan);
+
+        let f32_8: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let b8 = tky_simd_box(8, 8, f32_8.as_ptr() as *const c_void, 32);
+        let arr8 = tky_simd_to_array(f32_8.as_ptr() as *const c_void, 8, 8);
+        let mut round8 = [0f32; 8];
+        tky_simd_from_array(arr8, 8, 8, round8.as_mut_ptr() as *mut c_void);
+        assert_eq!(round8, f32_8);
+        release(arr8);
+        release(b8);
+
+        let i32_16: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let slab = tky_slab_alloc_bytes(64);
+        let slab2 = tky_simd_store_slab(slab, 0, i32_16.as_ptr() as *const c_void, 64, true);
+        let ptr_s = tky_slab_bytes_ptr(slab2);
+        let mut got16 = [0i32; 16];
+        std::ptr::copy_nonoverlapping(ptr_s, got16.as_mut_ptr() as *mut u8, 64);
+        assert_eq!(got16, i32_16);
+        release(slab);
+        release(slab2);
 
         assert_eq!(
             tky_live_allocations(),

@@ -1794,7 +1794,7 @@ bool tky_val_eq(TkyVal a, TkyVal b) {
         case TKY_TAG_F32:  return a.f32 == b.f32;
         case TKY_TAG_BOOL: return a.b == b.b;
         case TKY_TAG_OBJ: {
-            if (a.obj == b.obj) return true;
+            if (a.obj == b.obj && (!a.obj || a.obj->kind != TKY_OBJ_SIMD)) return true;
             if (!a.obj || !b.obj) return false;
             if (a.obj->kind != b.obj->kind || a.obj->tag != b.obj->tag) return false;
             if (a.obj->kind == TKY_OBJ_STRING) {
@@ -1821,6 +1821,38 @@ bool tky_val_eq(TkyVal a, TkyVal b) {
                     if (!tky_val_eq(va->data[i], vb->data[i])) return false;
                 }
                 return true;
+            }
+            if (a.obj->kind == TKY_OBJ_SIMD) {
+                const uint8_t* pa = (const uint8_t*)a.obj + 24;
+                const uint8_t* pb = (const uint8_t*)b.obj + 24;
+                uint8_t ea = pa[0], eb = pb[0];
+                uint16_t la = 0, lb = 0, ba_len = 0, bb_len = 0;
+                memcpy(&la, pa + 2, 2);
+                memcpy(&lb, pb + 2, 2);
+                memcpy(&ba_len, pa + 4, 2);
+                memcpy(&bb_len, pb + 4, 2);
+                if (ea != eb || la != lb || ba_len != bb_len) return false;
+                const uint8_t* da = (const uint8_t*)a.obj + 32;
+                const uint8_t* db = (const uint8_t*)b.obj + 32;
+                if (ea == TKY_SIMD_F32) {
+                    for (uint16_t i = 0; i < la; i++) {
+                        float fa = 0.0f, fb = 0.0f;
+                        memcpy(&fa, da + (size_t)i * 4U, 4);
+                        memcpy(&fb, db + (size_t)i * 4U, 4);
+                        if (!(fa == fb)) return false;
+                    }
+                    return true;
+                }
+                if (ea == TKY_SIMD_F64) {
+                    for (uint16_t i = 0; i < la; i++) {
+                        double fa = 0.0, fb = 0.0;
+                        memcpy(&fa, da + (size_t)i * 8U, 8);
+                        memcpy(&fb, db + (size_t)i * 8U, 8);
+                        if (!(fa == fb)) return false;
+                    }
+                    return true;
+                }
+                return memcmp(da, db, ba_len) == 0;
             }
             if (a.obj->kind == TKY_OBJ_IMAP) {
                 TkyMap* ma = (TkyMap*)a.obj;
@@ -4746,6 +4778,41 @@ static uint32_t tky_val_hash(TkyVal v) {
                 }
                 return h;
             }
+            if (v.obj->kind == TKY_OBJ_SIMD) {
+                const uint8_t* p = (const uint8_t*)v.obj + 24;
+                uint8_t elem = p[0];
+                uint16_t lanes = 0, byte_len = 0;
+                memcpy(&lanes, p + 2, 2);
+                memcpy(&byte_len, p + 4, 2);
+                const uint8_t* data = (const uint8_t*)v.obj + 32;
+                uint32_t h = 2166136261U ^ TKY_OBJ_SIMD;
+                h = (h * 16777619U) ^ elem;
+                h = (h * 16777619U) ^ lanes;
+                if (elem == TKY_SIMD_F32) {
+                    for (uint16_t i = 0; i < lanes; i++) {
+                        float f = 0.0f;
+                        memcpy(&f, data + (size_t)i * 4U, 4);
+                        if (f == 0.0f) f = 0.0f;
+                        uint32_t bits = tky_f32_to_bits(f);
+                        h = (h * 16777619U) ^ bits;
+                    }
+                    return h;
+                }
+                if (elem == TKY_SIMD_F64) {
+                    for (uint16_t i = 0; i < lanes; i++) {
+                        double d = 0.0;
+                        memcpy(&d, data + (size_t)i * 8U, 8);
+                        if (d == 0.0) d = 0.0;
+                        uint64_t bits = tky_f64_to_bits(d);
+                        h = (h * 16777619U) ^ (uint32_t)(bits ^ (bits >> 32));
+                    }
+                    return h;
+                }
+                for (uint16_t i = 0; i < byte_len; i++) {
+                    h = (h * 16777619U) ^ data[i];
+                }
+                return h;
+            }
             uintptr_t p = (uintptr_t)v.obj;
             return (uint32_t)(p ^ (p >> 16));
         }
@@ -6576,6 +6643,287 @@ uint8_t tky_cl_mut_buf_is_aligned64(const TkyVal* buf) {
 
 TkyStatus tky_cl_simd_bounds_error(TkyOutcome* out, int64_t byte_offset, int64_t access_bytes, int64_t buf_bytes) {
     return tky_simd_bounds_error(out, byte_offset, access_bytes, buf_bytes);
+}
+
+static uint16_t tky_simd_elem_size(uint8_t elem) {
+    switch (elem) {
+        case TKY_SIMD_I8:
+        case TKY_SIMD_U8: return 1U;
+        case TKY_SIMD_I16:
+        case TKY_SIMD_U16: return 2U;
+        case TKY_SIMD_I32:
+        case TKY_SIMD_U32:
+        case TKY_SIMD_F32: return 4U;
+        default: return 8U;
+    }
+}
+
+TkyVal tky_simd_box(uint8_t elem, uint16_t lanes, const void* data, uint16_t byte_len) {
+    size_t total = 64U + 32U + (size_t)byte_len;
+    void* raw = NULL;
+    if (posix_memalign(&raw, 64, total) != 0 || !raw) {
+        fprintf(stderr, "tky_rt: failed to allocate SIMD object\n");
+        abort();
+    }
+    memset(raw, 0, total);
+    TkyObjMeta* meta = (TkyObjMeta*)((uint8_t*)raw + 64U - sizeof(TkyObjMeta));
+    meta->shared = 0U;
+    meta->pool_class = 0U;
+    meta->base_offset = 64U;
+    TkyObjHeader* hdr = (TkyObjHeader*)((uint8_t*)raw + 64U);
+    hdr->rc_local = 1U;
+    hdr->kind = TKY_OBJ_SIMD;
+    hdr->tag = ((uint32_t)elem << 16) | (uint32_t)lanes;
+    hdr->drop_fn = NULL;
+    uint8_t* meta_bytes = (uint8_t*)hdr + 24U;
+    meta_bytes[0] = elem;
+    memcpy(meta_bytes + 2U, &lanes, 2);
+    memcpy(meta_bytes + 4U, &byte_len, 2);
+    if (data != NULL && byte_len > 0U) {
+        memcpy((uint8_t*)hdr + 32U, data, byte_len);
+    }
+    tky_tls_add_live(1);
+    return tky_obj(hdr);
+}
+
+const uint8_t* tky_simd_unbox_ptr(TkyVal v, uint8_t elem, uint16_t lanes, uint16_t byte_len) {
+    if (v.tag != TKY_TAG_OBJ || !v.obj || v.obj->kind != TKY_OBJ_SIMD) {
+        fprintf(stderr, "tky_rt: expected boxed Simd object (tag=%u)\n", v.tag);
+        abort();
+    }
+    const uint8_t* meta_bytes = (const uint8_t*)v.obj + 24U;
+    uint16_t got_lanes = 0, got_len = 0;
+    memcpy(&got_lanes, meta_bytes + 2U, 2);
+    memcpy(&got_len, meta_bytes + 4U, 2);
+    if (meta_bytes[0] != elem || got_lanes != lanes || got_len != byte_len) {
+        fprintf(stderr, "tky_rt: Simd shape mismatch (expected %u/%u/%u, got %u/%u/%u)\n",
+                elem, lanes, byte_len, meta_bytes[0], got_lanes, got_len);
+        abort();
+    }
+    return (const uint8_t*)v.obj + 32U;
+}
+
+static void tky_simd_write_lane_from_val(uint8_t* out_bytes, uint8_t elem, uint16_t lane, TkyVal v) {
+    switch (elem) {
+        case TKY_SIMD_I8: {
+            int8_t x = (int8_t)v.i64;
+            memcpy(out_bytes + (size_t)lane, &x, 1);
+            break;
+        }
+        case TKY_SIMD_U8: {
+            uint8_t x = (uint8_t)(v.tag == TKY_TAG_UINT ? v.u64 : (uint64_t)v.i64);
+            memcpy(out_bytes + (size_t)lane, &x, 1);
+            break;
+        }
+        case TKY_SIMD_I16: {
+            int16_t x = (int16_t)v.i64;
+            memcpy(out_bytes + (size_t)lane * 2U, &x, 2);
+            break;
+        }
+        case TKY_SIMD_U16: {
+            uint16_t x = (uint16_t)(v.tag == TKY_TAG_UINT ? v.u64 : (uint64_t)v.i64);
+            memcpy(out_bytes + (size_t)lane * 2U, &x, 2);
+            break;
+        }
+        case TKY_SIMD_I32: {
+            int32_t x = (int32_t)v.i64;
+            memcpy(out_bytes + (size_t)lane * 4U, &x, 4);
+            break;
+        }
+        case TKY_SIMD_U32: {
+            uint32_t x = (uint32_t)(v.tag == TKY_TAG_UINT ? v.u64 : (uint64_t)v.i64);
+            memcpy(out_bytes + (size_t)lane * 4U, &x, 4);
+            break;
+        }
+        case TKY_SIMD_I64: {
+            int64_t x = v.i64;
+            memcpy(out_bytes + (size_t)lane * 8U, &x, 8);
+            break;
+        }
+        case TKY_SIMD_U64: {
+            uint64_t x = (v.tag == TKY_TAG_UINT ? v.u64 : (uint64_t)v.i64);
+            memcpy(out_bytes + (size_t)lane * 8U, &x, 8);
+            break;
+        }
+        case TKY_SIMD_F32: {
+            float x = (v.tag == TKY_TAG_F32) ? v.f32 : (v.tag == TKY_TAG_F64 ? (float)v.f64 : (float)v.i64);
+            memcpy(out_bytes + (size_t)lane * 4U, &x, 4);
+            break;
+        }
+        default: {
+            double x = (v.tag == TKY_TAG_F64) ? v.f64 : (v.tag == TKY_TAG_F32 ? (double)v.f32 : (double)v.i64);
+            memcpy(out_bytes + (size_t)lane * 8U, &x, 8);
+            break;
+        }
+    }
+}
+
+static TkyVal tky_simd_read_lane_to_val(const uint8_t* in_bytes, uint8_t elem, uint16_t lane) {
+    switch (elem) {
+        case TKY_SIMD_I8: {
+            int8_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane, 1);
+            return tky_int((int64_t)x);
+        }
+        case TKY_SIMD_U8: {
+            uint8_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane, 1);
+            return tky_uint((uint64_t)x);
+        }
+        case TKY_SIMD_I16: {
+            int16_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane * 2U, 2);
+            return tky_int((int64_t)x);
+        }
+        case TKY_SIMD_U16: {
+            uint16_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane * 2U, 2);
+            return tky_uint((uint64_t)x);
+        }
+        case TKY_SIMD_I32: {
+            int32_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane * 4U, 4);
+            return tky_int((int64_t)x);
+        }
+        case TKY_SIMD_U32: {
+            uint32_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane * 4U, 4);
+            return tky_uint((uint64_t)x);
+        }
+        case TKY_SIMD_I64: {
+            int64_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane * 8U, 8);
+            return tky_int(x);
+        }
+        case TKY_SIMD_U64: {
+            uint64_t x = 0;
+            memcpy(&x, in_bytes + (size_t)lane * 8U, 8);
+            return tky_uint(x);
+        }
+        case TKY_SIMD_F32: {
+            float x = 0.0f;
+            memcpy(&x, in_bytes + (size_t)lane * 4U, 4);
+            return tky_f32(x);
+        }
+        default: {
+            double x = 0.0;
+            memcpy(&x, in_bytes + (size_t)lane * 8U, 8);
+            return tky_f64(x);
+        }
+    }
+}
+
+void tky_simd_from_array(TkyVal arr, uint8_t elem, uint16_t lanes, void* out_bytes) {
+    size_t byte_len = (size_t)tky_simd_elem_size(elem) * (size_t)lanes;
+    memset(out_bytes, 0, byte_len);
+    if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_ARRAY) {
+        fprintf(stderr, "tky_rt: simd.fromArray expects Array\n");
+        abort();
+    }
+    TkyVec* v = (TkyVec*)arr.obj;
+    if (v->len < (size_t)lanes) {
+        fprintf(stderr, "tky_rt: simd.fromArray expected at least %u elements, got %zu\n", lanes, v->len);
+        abort();
+    }
+    for (uint16_t i = 0; i < lanes; i++) {
+        tky_simd_write_lane_from_val((uint8_t*)out_bytes, elem, i, v->data[i]);
+    }
+}
+
+void tky_simd_from_list(TkyVal list, uint8_t elem, uint16_t lanes, void* out_bytes) {
+    size_t byte_len = (size_t)tky_simd_elem_size(elem) * (size_t)lanes;
+    memset(out_bytes, 0, byte_len);
+    uint32_t n = tky_box_len(list);
+    if (n < (uint32_t)lanes) {
+        fprintf(stderr, "tky_rt: simd.fromList expected at least %u elements, got %u\n", lanes, n);
+        abort();
+    }
+    for (uint16_t i = 0; i < lanes; i++) {
+        TkyVal ev = tky_box_get(list, i);
+        tky_simd_write_lane_from_val((uint8_t*)out_bytes, elem, i, ev);
+        tky_release(ev);
+    }
+}
+
+TkyVal tky_simd_to_array(const void* in_bytes, uint8_t elem, uint16_t lanes) {
+    TkyVec* v = (TkyVec*)tky_alloc_obj(sizeof(TkyVec), TKY_OBJ_ARRAY, 0, tky_vec_drop);
+    v->len = (size_t)lanes;
+    v->cap = (size_t)lanes;
+    v->data = (lanes > 0U) ? (TkyVal*)malloc(sizeof(TkyVal) * (size_t)lanes) : NULL;
+    for (uint16_t i = 0; i < lanes; i++) {
+        v->data[i] = tky_simd_read_lane_to_val((const uint8_t*)in_bytes, elem, i);
+    }
+    return tky_obj(&v->hdr);
+}
+
+void tky_simd_check_bounds(int64_t byte_off, int64_t width, int64_t total_bytes, bool aligned) {
+    int64_t align_req = width <= 64 ? width : 64;
+    if (byte_off < 0 || width < 0 || byte_off > total_bytes - width) {
+        fprintf(stderr, "tky_rt: simd access out of bounds (off=%" PRId64 ", width=%" PRId64 ", len=%" PRId64 ")\n",
+                byte_off, width, total_bytes);
+        abort();
+    }
+    if (aligned && align_req > 0 && (byte_off % align_req) != 0) {
+        fprintf(stderr, "tky_rt: simd aligned access requires %" PRId64 "-byte alignment, got %" PRId64 "\n",
+                align_req, byte_off);
+        abort();
+    }
+}
+
+TkyVal tky_simd_store_slab(TkyVal slab, int64_t byte_off, const void* in_bytes, uint16_t byte_len, bool aligned) {
+    if (slab.tag != TKY_TAG_OBJ || !slab.obj || slab.obj->kind != TKY_OBJ_SLAB) {
+        fprintf(stderr, "tky_rt: simd.storeSlab expects Slab\n");
+        abort();
+    }
+    TkySlab* src = (TkySlab*)slab.obj;
+    size_t total_bytes = src->len * src->elem_size;
+    tky_simd_check_bounds(byte_off, (int64_t)byte_len, (int64_t)total_bytes, aligned);
+    if (tky_is_unique(slab)) {
+        memcpy((uint8_t*)src->data + (size_t)byte_off, in_bytes, byte_len);
+        return tky_retain(slab);
+    }
+    TkySlab* dst = tky_slab_alloc_raw(src->len, src->elem_size, total_bytes);
+    if (total_bytes > 0U) {
+        memcpy(dst->data, src->data, total_bytes);
+    }
+    memcpy((uint8_t*)dst->data + (size_t)byte_off, in_bytes, byte_len);
+    return tky_obj(&dst->hdr);
+}
+
+int64_t tky_val_hash_i64(TkyVal v) {
+    return (int64_t)(uint64_t)tky_val_hash(v);
+}
+
+void tky_cl_simd_box(TkyVal* dst, uint32_t elem, uint32_t lanes, const uint8_t* data, uint32_t byte_len) {
+    tky_cl_store(dst, tky_simd_box((uint8_t)elem, (uint16_t)lanes, data, (uint16_t)byte_len));
+}
+
+const uint8_t* tky_cl_simd_unbox_ptr(const TkyVal* v, uint32_t elem, uint32_t lanes, uint32_t byte_len) {
+    return tky_simd_unbox_ptr(*v, (uint8_t)elem, (uint16_t)lanes, (uint16_t)byte_len);
+}
+
+void tky_cl_simd_from_array(const TkyVal* arr, uint32_t elem, uint32_t lanes, uint8_t* out_bytes) {
+    tky_simd_from_array(*arr, (uint8_t)elem, (uint16_t)lanes, out_bytes);
+}
+
+void tky_cl_simd_from_list(const TkyVal* list, uint32_t elem, uint32_t lanes, uint8_t* out_bytes) {
+    tky_simd_from_list(*list, (uint8_t)elem, (uint16_t)lanes, out_bytes);
+}
+
+void tky_cl_simd_to_array(TkyVal* dst, const uint8_t* in_bytes, uint32_t elem, uint32_t lanes) {
+    tky_cl_store(dst, tky_simd_to_array(in_bytes, (uint8_t)elem, (uint16_t)lanes));
+}
+
+void tky_cl_simd_store_slab(TkyVal* dst, const TkyVal* slab, int64_t byte_off, const uint8_t* in_bytes, uint32_t byte_len, uint8_t aligned) {
+    tky_cl_store(dst, tky_simd_store_slab(*slab, byte_off, in_bytes, (uint16_t)byte_len, aligned != 0U));
+}
+
+void tky_cl_simd_check_bounds(int64_t byte_off, int64_t width, int64_t total_bytes, uint8_t aligned) {
+    tky_simd_check_bounds(byte_off, width, total_bytes, aligned != 0U);
+}
+
+int64_t tky_cl_val_hash(const TkyVal* v) {
+    return tky_val_hash_i64(*v);
 }
 
 void tky_promote_shared_val(TkyVal v) {

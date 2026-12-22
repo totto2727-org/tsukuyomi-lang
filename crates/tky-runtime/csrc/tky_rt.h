@@ -54,8 +54,22 @@ typedef enum {
     TKY_OBJ_MUT_ARRAY = 22,
     TKY_OBJ_MUT_MAP   = 23,
     TKY_OBJ_MUT_SET   = 24,
-    TKY_OBJ_MUT_BUF   = 25
+    TKY_OBJ_MUT_BUF   = 25,
+    TKY_OBJ_SIMD      = 26
 } TkyObjKind;
+
+typedef enum {
+    TKY_SIMD_I8  = 0,
+    TKY_SIMD_U8  = 1,
+    TKY_SIMD_I16 = 2,
+    TKY_SIMD_U16 = 3,
+    TKY_SIMD_I32 = 4,
+    TKY_SIMD_U32 = 5,
+    TKY_SIMD_I64 = 6,
+    TKY_SIMD_U64 = 7,
+    TKY_SIMD_F32 = 8,
+    TKY_SIMD_F64 = 9
+} TkySimdElem;
 
 #define TKY_BUILTIN_IO_ERROR_TAG 900002U
 #define TKY_BUILTIN_TIMEOUT_ERROR_TAG 900004U
@@ -1452,6 +1466,23 @@ void tky_cl_semaphore_make(TkyVal* dst, int64_t permits);
 TkyStatus tky_cl_semaphore_with_permits(TkyFiberCtx* ctx, const TkyEnv* env, const TkyVal* sem, int64_t permits, const TkyVal* thunk, TkyOutcome* out);
 void tky_cl_test_assert_eq(const TkyVal* a, const TkyVal* b);
 void tky_cl_test_assert_true(uint8_t cond);
+TkyVal tky_simd_box(uint8_t elem, uint16_t lanes, const void* data, uint16_t byte_len);
+const uint8_t* tky_simd_unbox_ptr(TkyVal v, uint8_t elem, uint16_t lanes, uint16_t byte_len);
+void tky_simd_from_array(TkyVal arr, uint8_t elem, uint16_t lanes, void* out_bytes);
+void tky_simd_from_list(TkyVal list, uint8_t elem, uint16_t lanes, void* out_bytes);
+TkyVal tky_simd_to_array(const void* in_bytes, uint8_t elem, uint16_t lanes);
+TkyVal tky_simd_store_slab(TkyVal slab, int64_t byte_off, const void* in_bytes, uint16_t byte_len, bool aligned);
+void tky_simd_check_bounds(int64_t byte_off, int64_t width, int64_t total_bytes, bool aligned);
+int64_t tky_val_hash_i64(TkyVal v);
+void tky_cl_simd_box(TkyVal* dst, uint32_t elem, uint32_t lanes, const uint8_t* data, uint32_t byte_len);
+const uint8_t* tky_cl_simd_unbox_ptr(const TkyVal* v, uint32_t elem, uint32_t lanes, uint32_t byte_len);
+void tky_cl_simd_from_array(const TkyVal* arr, uint32_t elem, uint32_t lanes, uint8_t* out_bytes);
+void tky_cl_simd_from_list(const TkyVal* list, uint32_t elem, uint32_t lanes, uint8_t* out_bytes);
+void tky_cl_simd_to_array(TkyVal* dst, const uint8_t* in_bytes, uint32_t elem, uint32_t lanes);
+void tky_cl_simd_store_slab(TkyVal* dst, const TkyVal* slab, int64_t byte_off, const uint8_t* in_bytes, uint32_t byte_len, uint8_t aligned);
+void tky_cl_simd_check_bounds(int64_t byte_off, int64_t width, int64_t total_bytes, uint8_t aligned);
+int64_t tky_cl_val_hash(const TkyVal* v);
+
 int tky_cl_main(int argc, char** argv, TkyMainFn entry);
 
 /* ---- Atomic Cache, Content-Digest & Prune Primitives (Pure POSIX) ---- */
