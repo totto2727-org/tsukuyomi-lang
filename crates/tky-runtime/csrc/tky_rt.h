@@ -834,6 +834,8 @@ TkyVal tky_layer_scoped(uint32_t cap_slot, TkyVal acquire_fn, TkyVal release_fn,
 TkyVal tky_layer_merge(TkyVal base, TkyVal other);
 void tky_env_apply_layer(TkyEnv* dst, const TkyEnv* src, TkyVal layer);
 TkyStatus tky_layer_provide(TkyFiberCtx* ctx, const TkyEnv* env, TkyVal layer, TkyVal body_thunk, TkyOutcome* out);
+/* MIR uses this reserved index to test whether an optional layer is present. */
+#define TKY_CAP_OP_IS_PROVIDED INT32_MAX
 TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx);
 
 /* Slab (IBSL v1: 64-byte aligned header + 8-byte aligned payload) */

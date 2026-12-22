@@ -2507,6 +2507,9 @@ TkyVal tky_env_get_cap_op(const TkyEnv* env, uint32_t cap_slot, uint32_t op_idx)
         fprintf(stderr, "tky_rt: invalid capability slot %u\n", cap_slot);
         abort();
     }
+    if (op_idx == TKY_CAP_OP_IS_PROVIDED) {
+        return tky_bool(env->caps[cap_slot].tag != TKY_TAG_UNIT);
+    }
     return tky_box_get(env->caps[cap_slot], op_idx);
 }
 
