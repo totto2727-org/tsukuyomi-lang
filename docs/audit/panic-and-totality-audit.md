@@ -590,7 +590,10 @@ switching, so concurrency host imports execute sequentially rather than concurre
 
 ### 7.4 `compiler/mir/mir_codec.tky` Duplicate Statement Tag `40`
 
-In `compiler/mir/mir_codec.tky`, tag **`40`** is assigned to **two distinct `MirStmt` constructors**:
+**Resolved in `tky-mir-v4`.** The encoder and decoder use `40` for `MStripMinedLoop`, `44` for `MSimdFromList`
+and `59` for `MConstNum`. The round-trip test in `compiler/mir/mir_passes_wbtest.tky` covers all three in one unit.
+
+The audited revision assigned tag **`40`** to **two distinct `MirStmt` constructors**.
 
 1. **Serializer (`mwStmt`)**:
    - `compiler/mir/mir_codec.tky:337-341` — `| MConstNum dst nt bits -> mwInt b 40 ...` (3 fields: `dst`, `nt`, `bits`).
@@ -601,8 +604,8 @@ In `compiler/mir/mir_codec.tky`, tag **`40`** is assigned to **two distinct `Mir
      `| 40 -> MStripMinedLoop ...` at **`compiler/mir/mir_codec.tky:1167-1173`**!
    - Any cached `.mir` unit containing `MStripMinedLoop` (emitted by strip-mining in `compiler/simd_opt/strip_mine.tky`)
      deserializes tag `40` as `MConstNum`, misaligning the remainder of the `MirReader` token stream and either failing
-     deserialization or silently decoding subsequent integers as bogus MIR instructions! `MStripMinedLoop` must be moved
-     to distinct tag `44` and the format version bumped (`"tky-mir-v3"`).
+     deserialization or silently decoding subsequent integers as bogus MIR instructions. The proposed v3 fix used tag `44`,
+     which is reserved for `MSimdFromList` in v4.
 
 ### 7.5 `lowerOneMonoFn` Missing `emitRequiresGuards` (`compiler/mir/lower_numeric.tky:541-571`)
 
