@@ -27,6 +27,27 @@ To regenerate only the API reference:
 vp run docs:api
 ```
 
+## URL format and API mount
+
+The build reads `TKY_DOC_URL_FORMAT` and `TKY_DOC_PREFIX` once for both generators.
+The defaults are `clean` and `/api`. The API mount must be a non-root path without a trailing slash.
+
+| Format | Guide link | Output path |
+| --- | --- | --- |
+| `clean` | `/stdlib` | `stdlib.html` |
+| `html` | `/stdlib.html` | `stdlib.html` |
+| `slash` | `/stdlib/` | `stdlib/index.html` |
+
+For example, build directory links and mount the API at `/reference/v1` with this command.
+
+```sh
+TKY_DOC_URL_FORMAT=slash TKY_DOC_PREFIX=/reference/v1 vp run --no-cache docs:build
+```
+
+The verifier checks the generated files, navigation, Markdown links, search results and API backlinks.
+The [docgen route group](../compiler/docgen/routes.md) also serves individual documents and assets in memory.
+Hosts can supply `@ui_web.UrlFormat` to `pageUrl`, `pagePath` and `pagePrefix` independently of the build command.
+
 ## Browser test
 
 After `vp run docs:build`, run these commands from the repository root with the same compiler environment.

@@ -92,6 +92,7 @@
   var searchCloseBtn = document.getElementById("search-close");
   var searchInput = document.getElementById("search-input");
   var searchResults = document.getElementById("search-results");
+  var siteRoot = searchDialog ? searchDialog.dataset.siteRoot || "" : "";
   var searchData = null;
   var searchLoading = null;
 
@@ -102,7 +103,7 @@
     if (searchLoading !== null) {
       return searchLoading;
     }
-    searchLoading = fetch("search-index.json")
+    searchLoading = fetch(siteRoot + "search-index.json")
       .then(function (res) {
         if (!res.ok) {
           throw new Error("search index load failed");
@@ -163,7 +164,7 @@
       var entry = matches[j];
       var link = document.createElement("a");
       link.className = "search-result-item";
-      link.setAttribute("href", String(entry.url || ""));
+      link.setAttribute("href", siteRoot + String(entry.url || ""));
 
       var meta = document.createElement("div");
       meta.className = "search-result-meta";
