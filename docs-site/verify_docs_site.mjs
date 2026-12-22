@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -127,15 +128,58 @@ for (const slug of expectedSlugs) {
   }
 }
 
-const cssPath = path.join(siteDir, "assets", "docs.css");
-const jsPath = path.join(siteDir, "assets", "docs.js");
-const indexPath = path.join(siteDir, "search-index.json");
-for (const asset of [cssPath, jsPath, indexPath]) {
-  check(fs.existsSync(asset), `Missing asset: ${asset}`);
-  if (fs.existsSync(asset)) {
-    check(fs.statSync(asset).size > 200, `Asset too small: ${asset}`);
-  }
+function resolveCleanLink(base, href) {
+  check(!href.endsWith(".html"), `Link triggers an HTML redirect: ${href}`);
+  const rel = href.endsWith("/") ? href + "index.html" : path.extname(href) ? href : href + ".html";
+  return path.resolve(base, rel);
 }
+
+function checkAssets(base, name) {
+  const assets = {};
+  const dir = path.join(base, "assets");
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  for (const stem of ["theme", name]) {
+    for (const ext of ["css", "js"]) {
+      const pattern = new RegExp(`^${stem}\\.[a-f0-9]{16}\\.${ext}$`);
+      const matches = files.filter((file) => pattern.test(file));
+      check(matches.length === 1, `${dir}: expected one hashed ${stem}.${ext}`);
+      if (matches.length !== 1) continue;
+      const file = matches[0];
+      const contents = fs.readFileSync(path.join(dir, file), "utf8");
+      const hash = createHash("sha256").update(contents).digest("hex").slice(0, 16);
+      check(file === `${stem}.${hash}.${ext}`, `${file}: stale content hash`);
+      check(contents.length > 200, `${file}: asset too small`);
+      assets[`${stem}.${ext}`] = { url: "assets/" + file, contents };
+    }
+  }
+  return assets;
+}
+
+function checkHead(page, html, assets) {
+  const meta = html.indexOf('<meta name="color-scheme" content="light dark">');
+  const init = html.indexOf(`<script src="${assets["theme.js"]?.url}"></script>`);
+  const css = html.indexOf('<link rel="stylesheet"');
+  check(meta >= 0 && meta < init && init < css && css < html.indexOf("</head>"),
+    `${page}: expected color scheme, synchronous theme script, then CSS in head`);
+  for (const { url } of Object.values(assets)) {
+    const attr = url.endsWith(".js") ? "src" : "href";
+    check(html.includes(`${attr}="${url}"`), `${page}: missing ${url}`);
+  }
+  check(html.includes("theme-icon-light") && html.includes("theme-icon-dark"), `${page}: missing theme labels`);
+}
+
+const guideAssets = checkAssets(siteDir, "docs");
+const headersPath = path.join(siteDir, "_headers");
+const headers = fs.existsSync(headersPath) ? fs.readFileSync(headersPath, "utf8") : "";
+for (const route of ["/assets/*", "/api/assets/*"]) {
+  check(headers.includes(`${route}\n  Cache-Control: public, max-age=31536000, immutable`),
+    `_headers: missing immutable cache for ${route}`);
+}
+check(headers.includes('Speculation-Rules: "/prerender.json"') &&
+  headers.includes("Content-Type: application/speculationrules+json") &&
+  fs.existsSync(path.join(siteDir, "prerender.json")), "Missing prerender configuration");
+const indexPath = path.join(siteDir, "search-index.json");
+check(fs.existsSync(indexPath) && fs.statSync(indexPath).size > 200, "Missing or empty search-index.json");
 
 // 2. Collect all main HTML pages, their IDs, and verify links, layout elements, and forbidden strings
 const pageIds = new Map();
@@ -152,15 +196,14 @@ let totalInternalLinks = 0;
 let deferredApiLinks = 0;
 for (const [pageName, html] of pageHtml.entries()) {
   check(html.startsWith("<!DOCTYPE html>"), `${pageName}: missing DOCTYPE`);
-  check(html.includes('<meta name="color-scheme" content="light dark">'), `${pageName}: missing color-scheme meta`);
-  check(html.includes('localStorage.getItem("tky-theme")'), `${pageName}: missing pre-paint theme init script`);
+  checkHead(pageName, html, guideAssets);
   check(html.includes('id="theme-toggle"'), `${pageName}: missing theme toggle button`);
   check(html.includes('class="docs-sidebar"'), `${pageName}: missing left sidebar`);
   check(html.includes('id="mobile-drawer"'), `${pageName}: missing mobile drawer`);
   check(html.includes('class="docs-toc"') && html.includes("このページ内"), `${pageName}: missing right TOC`);
   check(html.includes('class="docs-prev-next"'), `${pageName}: missing Prev/Next navigation`);
   check(html.includes('aria-current="page"'), `${pageName}: missing active page highlight`);
-  check(html.includes('href="api/index.html"'), `${pageName}: missing link to api/index.html`);
+  check(html.includes('href="api/"'), `${pageName}: missing link to api/`);
   check(!html.includes(' style="display:block"'), `${pageName}: unexpected bare inline display:block style`);
   check(!html.includes(legacyWasmName), `${pageName}: forbidden legacy name found`);
   checkForbiddenText(`_site/${pageName}`, html, {
@@ -191,10 +234,11 @@ for (const [pageName, html] of pageHtml.entries()) {
       deferredApiLinks += 1;
       continue;
     }
-    const targetPath = path.join(siteDir, rawPath);
+    const targetPath = resolveCleanLink(siteDir, rawPath);
+    const targetPage = path.relative(siteDir, targetPath);
     check(fs.existsSync(targetPath), `${pageName}: broken internal link ${rawHref}`);
-    if (anchor && pageIds.has(rawPath)) {
-      const ids = pageIds.get(rawPath);
+    if (anchor && pageIds.has(targetPage)) {
+      const ids = pageIds.get(targetPage);
       check(ids.has(anchor), `${pageName}: broken anchor #${anchor} in ${rawPath}`);
     }
   }
@@ -204,22 +248,14 @@ for (const [pageName, html] of pageHtml.entries()) {
 let apiHtmlCount = 0;
 let apiSvgCount = 0;
 if (hasApiDir) {
+  const apiAssets = checkAssets(apiDir, "doc");
+  for (const file of ["theme.js", "theme.css"]) {
+    check(apiAssets[file]?.url === guideAssets[file]?.url, "Guide and API disagree on " + file);
+  }
   const apiIndexPath = path.join(apiDir, "index.html");
   const apiSearchPath = path.join(apiDir, "search-index.json");
   check(fs.existsSync(apiIndexPath) && fs.statSync(apiIndexPath).size > 200, "api/index.html missing or too small");
   check(fs.existsSync(apiSearchPath) && fs.statSync(apiSearchPath).size > 2, "api/search-index.json missing or empty");
-  if (fs.existsSync(apiSearchPath)) {
-    try {
-      const apiIdx = JSON.parse(fs.readFileSync(apiSearchPath, "utf8"));
-      const nonEmpty = Array.isArray(apiIdx)
-        ? apiIdx.length > 0
-        : apiIdx !== null && typeof apiIdx === "object" && Object.keys(apiIdx).length > 0;
-      check(nonEmpty, "api/search-index.json must be non-empty JSON");
-    } catch (err) {
-      check(false, `api/search-index.json parse failed: ${String(err)}`);
-    }
-  }
-
   const apiFiles = collectHtmlFiles(apiDir);
   apiHtmlCount = apiFiles.length;
   const apiIdMap = new Map();
@@ -230,11 +266,27 @@ if (hasApiDir) {
     apiIdMap.set(fullPath, collectIds(html));
   }
 
+  if (fs.existsSync(apiSearchPath)) {
+    try {
+      const apiIdx = JSON.parse(fs.readFileSync(apiSearchPath, "utf8"));
+      const entries = Array.isArray(apiIdx) ? apiIdx : apiIdx.entries;
+      check(Array.isArray(entries) && entries.length > 0, "API search index has no entries");
+      for (const item of entries) {
+        const [url, anchor] = item.url.split("#");
+        const ids = apiIdMap.get(resolveCleanLink(apiDir, url));
+        check(ids && (!anchor || ids.has(anchor)), "Broken API search URL " + item.url);
+      }
+    } catch (err) {
+      check(false, `api/search-index.json validation failed: ${String(err)}`);
+    }
+  }
+
   const extScriptRe = /<script\b[^>]*\bsrc="https?:\/\//i;
   const extLinkRe = /<link\b[^>]*\bhref="https?:\/\//i;
 
   for (const [fullPath, html] of apiHtmlMap.entries()) {
     const rel = path.relative(siteDir, fullPath);
+    checkHead(rel, html, apiAssets);
     check(html.includes("doc-sidebar"), `${rel}: missing doc-sidebar landmark`);
     check(html.includes("doc-main"), `${rel}: missing doc-main landmark`);
     check(html.includes("doc-toc"), `${rel}: missing doc-toc landmark`);
@@ -268,7 +320,7 @@ if (hasApiDir) {
       }
       const [rawPath, anchor] = rawHref.split("#");
       if (!rawPath) continue;
-      const targetPath = path.resolve(path.dirname(fullPath), rawPath);
+      const targetPath = resolveCleanLink(path.dirname(fullPath), rawPath);
       check(fs.existsSync(targetPath), `${rel}: broken internal link ${rawHref}`);
       if (anchor && apiIdMap.has(targetPath)) {
         const ids = apiIdMap.get(targetPath);
@@ -280,12 +332,14 @@ if (hasApiDir) {
 }
 
 // 4. CSS light/dark mode tokens & responsive breakpoints
-if (fs.existsSync(cssPath)) {
-  const css = fs.readFileSync(cssPath, "utf8");
+if (guideAssets["theme.css"] && guideAssets["docs.css"]) {
+  const css = guideAssets["theme.css"].contents + guideAssets["docs.css"].contents;
   for (const token of [
     "prefers-color-scheme: dark",
     '[data-theme="dark"]',
     '[data-theme="light"]',
+    "@view-transition",
+    "scrollbar-gutter: stable",
     "--bg:",
     "--surface:",
     "--fg:",
@@ -307,6 +361,9 @@ if (fs.existsSync(indexPath)) {
     const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
     check(Array.isArray(parsed), "search-index.json must be a JSON array");
     const foundSlugs = new Set(parsed.map((item) => item.slug));
+    for (const item of parsed) {
+      check(item.url === (item.slug === "index" ? "./" : item.slug), "Wrong guide search URL " + item.url);
+    }
     for (const slug of expectedSlugs) {
       check(foundSlugs.has(slug), `search-index.json missing slug: ${slug}`);
     }
@@ -340,7 +397,8 @@ for (const entry of fs.readdirSync(scriptDir)) {
 }
 
 const clientJsSrc = fs.readFileSync(path.join(assetsDir, "docs.js"), "utf8");
-check(clientJsSrc.includes("localStorage.setItem"), "assets/docs.js missing theme persistence");
+const themeJs = guideAssets["theme.js"]?.contents || "";
+check(themeJs.includes("localStorage.setItem") && themeJs.includes("tky-theme"), "Missing shared theme persistence");
 check(!immutRegex.test(clientJsSrc), "assets/docs.js contains forbidden immutable-keyword pattern");
 check(!layerMergeRegex.test(clientJsSrc), "assets/docs.js contains forbidden layer merge pattern");
 check(!htmlSinkRegex.test(clientJsSrc), "assets/docs.js contains forbidden unsafe HTML sink");

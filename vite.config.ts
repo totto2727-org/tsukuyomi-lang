@@ -74,6 +74,9 @@ const docsBuildScript = [
   'rm -rf docs-site/_site',
   './_build/bin/tky run --backend cranelift docs-site',
   'TKY_STD_DIR=std ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
+  './_build/bin/tky build --target wasm-core --emit-js docs-site/search',
+  'node docs-site/build_islands.mjs',
+  'node docs-site/search/verify.mjs',
   'exec node docs-site/verify_docs_site.mjs',
 ].join(' && ')
 

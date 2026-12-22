@@ -2,7 +2,7 @@
 
 Static documentation site built with pure Tsukuyomi (`docs-site/*.tky`) and `tky doc --html`.
 
-## Build & Verify
+## Usage
 
 From the repository root (with prebuilt `_build/bin/tky` and native runtime artifacts available):
 
@@ -10,13 +10,26 @@ From the repository root (with prebuilt `_build/bin/tky` and native runtime arti
 vp run docs:build
 ```
 
-This command cleans `docs-site/_site`, renders the guide pages (`13` pages + `assets/docs.css`, `assets/docs.js`, `search-index.json`), generates the 3-column `std/` API reference (`docs-site/_site/api/`, using relative `TKY_STD_DIR=std` so no local filesystem paths leak into output), and runs `node docs-site/verify_docs_site.mjs`.
+The build replaces `docs-site/_site`. It generates 13 guides and the standard library API reference under `api/`.
+It also compiles the [search island](search/main.tky), checks its Node bindings and gzip size, and verifies the generated links.
+
+Serve the output at the site root with clean HTML routes. For example, `/getting-started` resolves to `getting-started.html`.
+Keep `_headers` with the site. Only the content-addressed files under `assets/` and `api/assets/` receive immutable cache headers.
+The guide uses `{theme,docs}.<hash>.{css,js}`. The API uses `{theme,doc}.<hash>.{css,js}`.
+
+The browser loads `/islands/boot.mjs` on each page. Focus the search input to load `search.mjs` and `search.wasm`.
+Both search forms use the same ranking function. The JavaScript fallback also works while Wasm loads.
+Serve Wasm with the `application/wasm` MIME type. The CSP permits Wasm compilation with `'wasm-unsafe-eval'`.
 
 To regenerate only the API reference:
 
 ```sh
 vp run docs:api
 ```
+
+## API
+
+See the [island bridge](../std/ui_web/islands.md) for the browser hooks and context format.
 
 ## Deploy
 
