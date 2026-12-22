@@ -203,7 +203,7 @@ Function | Capability boundary
 
 `@random.SeededLayer` acquires fresh state with seed 42. Its first three integer draws are 1506743799, 1977330697 and 1139605638. Each requested byte consumes the low eight bits of a draw. The first eight bytes are `[247, 9, 134, 211, 190, 8, 99, 44]`. A zero-length request or rejected count leaves the stream unchanged. Reacquiring the layer or reseeding resets the sequence. This layer is for deterministic tests.
 
-`@random.LiveLayer` obtains bytes directly from `@sys.platformRandomBytes`, preserving host errors. That primitive requires `PlatformRandom`. Providing a seeded layer cannot discharge this permission. The direct OS and mixed OS providers in `std/crypto` likewise use this host-only primitive. The independent `EntropySource` capability initializes `CryptoRandomLayer`. Both crypto PRNG layers and the credential adapter draw byte requests from their respective stream states.
+`@random.LiveLayer` obtains bytes directly from `@sys.platformRandomBytes`, preserving host errors. That primitive requires `PlatformRandom` and is reserved for the standard `std/random` and `std/crypto` packages. Providing a seeded layer cannot discharge this permission. Applications that require OS entropy use `@crypto.osRandomBytes`. The direct OS and mixed OS providers in `std/crypto` likewise use this host-only primitive. The independent `EntropySource` capability initializes `CryptoRandomLayer`. Both crypto PRNG layers and the credential adapter draw byte requests from their respective stream states.
 
 ## Compiler and std migration
 
