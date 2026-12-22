@@ -182,11 +182,8 @@ function buildAndRunDriver() {
     fs.writeFileSync(path.join(stageDir, 'tky.pkg'), pkgSrc)
     fs.copyFileSync(path.join(demoDir, 'driver_main.tky'), path.join(stageDir, 'main.tky'))
 
-    const compDir = path.join(stageDir, 'compiler')
-    fs.mkdirSync(compDir)
-    for (const sub of ['pkg', 'syntax', 'json', 'types', 'mir', 'codegen_wasm', 'wasm_cm']) {
-      fs.symlinkSync(path.join(repoRoot, 'compiler', sub), path.join(compDir, sub))
-    }
+    // Resolve the same transitive compiler imports as a normal workspace build.
+    fs.symlinkSync(path.join(repoRoot, 'compiler'), path.join(stageDir, 'compiler'), 'dir')
 
     const driverOut = path.join(stageDir, 'driver_bin')
     const env = {
