@@ -21,6 +21,8 @@ The serializer escapes attributes and metadata, emits policies before resources,
 
 Serve `documentThemeScript ()` and `documentThemeCssFor lightTokens darkTokens` at the two theme URLs. The convenience function `documentThemeCss ()` uses the default UI token sets. The script reads `tky-theme` before the body is parsed. A saved light or dark preference wins over the system setting. Missing, invalid or inaccessible storage leaves the choice to the system. The token stylesheet supplies the background and opts into same-origin view transitions.
 
+The stylesheet assigns the `tky-document` transition type to same-origin navigation. Browsers that support transition types keep the outgoing snapshot until the incoming document is ready, then show the new snapshot without a crossfade or geometry animation. This prevents a gap where only the page background is visible. In-page `document.startViewTransition()` calls keep their own animations unless they opt into `tky-document`. The reduced-motion rule still applies to all transitions.
+
 Use `documentCsp true` for Wasm clients and `documentCsp false` for script-only clients. Pass `true` to `documentCacheControl` only for fingerprinted assets. To opt into prerendering, serve `documentPrerenderRules ()` as `application/speculationrules+json` and reference its URL from the `Speculation-Rules` response header.
 
 ## Page addresses
