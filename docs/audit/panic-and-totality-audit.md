@@ -5,6 +5,16 @@ allocation, compiler totality gap, and silent out-of-bounds (OOB) / sentinel / c
 native runtime, all three code generation backends (`C11`, `Cranelift`, `Wasm`), `crates/tky-wasmtime-bridge` and
 optional Rust FFI bridges, self-hosted `compiler/`, and `std/` (audited at baseline commit `e9b4422`).
 
+## Integration verification
+
+The numbered census and its source locations describe the baseline above. This section records the changes verified after the effect and totality branches were combined. Counts in the baseline matrix are historical. They do not imply that every item in the remediation plan has passed verification.
+
+- The checked array, list, slab, mutable array and byte-buffer entry points and integer parsing return an option. Checked updates distinguish a failed write from a successful one. The partial entry points are separate from accesses with a proved bound. The native runtime exports the corresponding Cranelift wrappers, including `tky_cl_array_get_or` and `tky_cl_mut_array_get_or`. Link the updated runtime archive together with the compiler. An older archive lacks these symbols.
+- `withCapacity` takes a reservation hint for an empty mutable array, map, set or buffer. The compiler evaluates the expression once. MIR and the native ABI treat negative values and values above 16,777,216 as zero. A valid hint still requires available memory. The native hash table checks the rounded slot count before allocating. The cap on hints does not limit later growth.
+- The checked integer operations guard zero and signed minimum divided or reduced modulo negative one before executing the target instruction. Invalid shift counts return `None`. The wrapping shift operations reduce the count by the operand width. The regression cases in `std/array/totality_test.tky` exercise Int, I8/I16/I32/I64 and U8/U16/U32/U64, including success cases. The isolated 11-test fixture passed on C11, Cranelift and Wasm core. A native ABI probe covering negative and maximum capacity hints, subsequent writes, releases and integer widths ended with `LIVE=0`.
+- The numeric core uses zero extension of missing magnitude limbs, bounds checks on sort cursors and an explicit positive divisor precondition. The partial operator entry points are `unsafeBigIntDiv`, `unsafeBigIntMod` and `unsafeDecimalDiv`. Use the corresponding result-returning APIs when input validation can fail. The numeric core dependency check proved all 35 obligations in the focused run.
+- The integrated proof pass exposed additional obligations at existing callers. The migration uses direct bounds guards on recursive traversal, explicit byte end markers in scanners, clamped slicing for tolerant substring operations and typed errors for invalid decodes. This focused evidence does not cover every workspace caller or external host boundary.
+
 ---
 
 ## 1. Executive Summary & Critical Cross-Backend Divergences
