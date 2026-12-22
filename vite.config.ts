@@ -66,7 +66,15 @@ const buildTkyxCommand = (scriptInvocation: string): string => {
 
 const docsApiScript = [
   ...tkyEnvPrefix,
-  'exec ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
+  'TKY_STD_DIR=std exec ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
+].join(' && ')
+
+const docsBuildScript = [
+  ...tkyEnvPrefix,
+  'rm -rf docs-site/_site',
+  './_build/bin/tky run --backend cranelift docs-site',
+  'TKY_STD_DIR=std ./_build/bin/tky doc --html --include-std --package std/ --out docs-site/_site/api .',
+  'exec node docs-site/verify_docs_site.mjs',
 ].join(' && ')
 
 const aelCheckScript = [
@@ -166,6 +174,15 @@ export default defineConfig({
       'docs:api': {
         cache: false,
         command: `sh -e -c '${docsApiScript}'`,
+      },
+      'docs:build': {
+        cache: false,
+        command: `sh -e -c '${docsBuildScript}'`,
+      },
+      'docs:deploy': {
+        cache: false,
+        command: 'WRANGLER_HIDE_BANNER=true npx --yes wrangler deploy --config docs-site/wrangler.jsonc',
+        dependsOn: ['docs:build'],
       },
       fix: {
         command: 'vp check --fix',
