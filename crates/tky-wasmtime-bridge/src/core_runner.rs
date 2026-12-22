@@ -52,10 +52,26 @@ struct SemaphoreState {
 
 /// Maximum linear memory a core Wasm module may allocate by default (128 MiB).
 pub const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+/// Default maximum linear memory for the self-hosted Wasm compiler runner (1 GiB).
+pub const WASM_COMPILER_MAX_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+/// Lower bound accepted by `TKY_WASMTIME_MAX_MEMORY_MIB` / `--max-memory-mib` (1 MiB).
+pub const MIN_CORE_MEMORY_MIB: usize = 1;
 /// Upper bound accepted by `--max-memory-mib` for trusted self-hosting runs (4 GiB).
 pub const MAX_CORE_MEMORY_MIB: usize = 4096;
 /// Maximum table elements a core Wasm module may allocate.
 const DEFAULT_CORE_MAX_TABLE_ELEMENTS: usize = 65_536;
+
+pub fn parse_env_max_memory_bytes(raw: Option<&str>, default_bytes: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|mib| *mib >= MIN_CORE_MEMORY_MIB)
+        .map(|mib| mib.min(MAX_CORE_MEMORY_MIB) * 1024 * 1024)
+        .unwrap_or(default_bytes)
+}
+
+pub fn resolve_core_max_memory_bytes(default_bytes: usize) -> usize {
+    let raw = std::env::var("TKY_WASMTIME_MAX_MEMORY_MIB").ok();
+    parse_env_max_memory_bytes(raw.as_deref(), default_bytes)
+}
 
 pub struct CoreHostState {
     rt: Option<TkyExports>,
@@ -76,7 +92,11 @@ pub struct CoreHostState {
 
 impl CoreHostState {
     pub fn new(args: Vec<String>, capture_stdio: bool) -> Self {
-        Self::with_max_memory_bytes(args, capture_stdio, DEFAULT_CORE_MAX_MEMORY_BYTES)
+        Self::with_max_memory_bytes(
+            args,
+            capture_stdio,
+            resolve_core_max_memory_bytes(DEFAULT_CORE_MAX_MEMORY_BYTES),
+        )
     }
 
     pub fn with_max_memory_bytes(
@@ -2424,7 +2444,7 @@ pub async fn run_core_module_async(
         args,
         fuel_yield_interval,
         capture_stdio,
-        DEFAULT_CORE_MAX_MEMORY_BYTES,
+        resolve_core_max_memory_bytes(DEFAULT_CORE_MAX_MEMORY_BYTES),
     )
     .await
 }
@@ -2595,7 +2615,7 @@ pub fn run_core_module(
         args,
         fuel_yield_interval,
         capture_stdio,
-        DEFAULT_CORE_MAX_MEMORY_BYTES,
+        resolve_core_max_memory_bytes(DEFAULT_CORE_MAX_MEMORY_BYTES),
     )
 }
 

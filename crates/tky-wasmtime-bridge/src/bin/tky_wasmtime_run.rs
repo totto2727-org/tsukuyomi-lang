@@ -1,6 +1,8 @@
 use std::process::ExitCode;
 
-use tky_wasmtime_bridge::core_runner::{DEFAULT_CORE_MAX_MEMORY_BYTES, MAX_CORE_MEMORY_MIB};
+use tky_wasmtime_bridge::core_runner::{
+    DEFAULT_CORE_MAX_MEMORY_BYTES, MAX_CORE_MEMORY_MIB, resolve_core_max_memory_bytes,
+};
 use tky_wasmtime_bridge::{eval_check_plugin, run_component, run_core_module_with_memory_limit};
 
 enum Mode {
@@ -138,9 +140,10 @@ fn main() -> ExitCode {
 
     match cli.mode {
         Mode::Core => {
-            let max_memory_bytes = cli
-                .max_memory_mib
-                .map_or(DEFAULT_CORE_MAX_MEMORY_BYTES, |mib| mib * 1024 * 1024);
+            let max_memory_bytes = cli.max_memory_mib.map_or_else(
+                || resolve_core_max_memory_bytes(DEFAULT_CORE_MAX_MEMORY_BYTES),
+                |mib| mib * 1024 * 1024,
+            );
             match run_core_module_with_memory_limit(
                 &cli.wasm_path,
                 &cli.entry,

@@ -107,7 +107,9 @@ fn main() {
             return;
         }
         let tasks: Vec<(&Path, &Path)> = positionals
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| (Path::new(&c[0]), Path::new(&c[1])))
             .collect();
         let errors: Vec<String> = thread::scope(|s| {

@@ -29,6 +29,16 @@ Index of durable architecture decision records (ADRs) under `docs/adr/`. All rec
   3. **`BigDecimal`:** Provides exact base-10 arbitrary-precision arithmetic with no `NaN` or `Infinity`, implementing full `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and `Hash`.
 - **Non-Dependency Product-Name Generalization Policy (ADR 5):** All non-dependency design-reference product names are generalized to neutral technical terminology across filenames, public APIs, token prefixes, source comments, CLI help, ADRs, and documentation. Direct dependencies (`unkernel`, `fsl`/`fslc`, `cloudflare`/`workerd`, `rustls`, `cranelift`, `wasmtime`, `sqlite`, `postgres`) remain explicit where required; exact upstream attributions, versions, and 40-character Git commit SHAs live centrally in `docs/REFERENCES.md` (and structured parity metadata in `docs/compatibility/data/namespaces.csv`).
 
+### Zero-Cost Effect Abstraction (Effect Optimization Boundary Principle)
+
+Tsukuyomi treats Effect typing as a static contract rather than a mandatory runtime dispatch tax. Compiler optimization legality is determined by concrete lowered instructions rather than surface Effect annotations:
+
+- **True optimization barrier:** Surface Effect syntax (`! [E]` error rows and `with { C }` capability clauses) is **not** an optimization barrier. The only true optimization barriers are concrete side-effecting leaf instructions reached after lowering and inlining: `foreign` calls, future direct `syscall` or Wasm host imports, shared mutable memory/synchronization operations, and explicit cryptographic optimization barriers (`volatile`, `zeroize`, `blackBox`).
+- **Two Effect-abstraction elimination targets:**
+  1. **Capability-free fallible functions (`caps == 0 && ! [E]`, `errors > 0`):** Lower internally to a zero-allocation `Result`-style unboxed multi-value calling convention (2-register value plus error tag/payload return) without passing an Effect capability environment, while keeping dead-code elimination (DCE) and SIMD autovectorization fail-closed whenever `MRaise` may occur (see [`docs/ROADMAP.md` §17](ROADMAP.md#17-zero-allocation-result-style-fast-calling-convention-for-capability-free-fallible-functions)).
+  2. **`--release` whole-program static `Layer` devirtualization & inlining:** Resolve statically determined single-implementation `Layer` bindings in `--release` builds to direct calls, inline small capability operation bodies, and rely on existing post-inline MIR side-effect analyses to classify residual effects automatically—without user-written "no-opt" marks on Capabilities (see [`docs/ROADMAP.md` §18](ROADMAP.md#18-static-layer-devirtualization--inlining--post-inline-automatic-side-effect-analysis)).
+- **Two remaining dynamic boundaries:** Dynamic capability dispatch remains only across (1) runtime-branching `Layer` selection and (2) separate incremental `dev` compilation.
+
 ## Operational Test Separation (ADR 5)
 
 Tsukuyomi maintains a permanent boundary between routine tests and isolated-VM QA suites:

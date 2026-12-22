@@ -111,7 +111,7 @@ pub fn run_core_module(
         args,
         fuel_yield_interval,
         capture_stdio,
-        core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES,
+        core_runner::resolve_core_max_memory_bytes(core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES),
     )
 }
 
@@ -209,12 +209,13 @@ pub unsafe extern "C" fn tky_wasmtime_run_core_cstr(
         } else {
             parse_string_args_json(unsafe { cstr_to_str(args_json, "args_json") }?)?
         };
-        run_core_module(
+        run_core_module_with_memory_limit(
             path,
             entry_name,
             args,
             fuel_yield_interval,
             capture_stdio != 0,
+            core_runner::resolve_core_max_memory_bytes(core_runner::WASM_COMPILER_MAX_MEMORY_BYTES),
         )
     })();
     match result {
@@ -1085,5 +1086,38 @@ mod tests {
         assert_eq!(resp.stderr, "");
         let _ = std::fs::remove_file(path);
         Ok(())
+    }
+
+    #[test]
+    fn parse_env_max_memory_bytes_preserves_defaults_and_bounds() {
+        let mib = 1024 * 1024;
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(None, core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES),
+            128 * mib
+        );
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(None, core_runner::WASM_COMPILER_MAX_MEMORY_BYTES),
+            1024 * mib
+        );
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(Some("0"), 128 * mib),
+            128 * mib
+        );
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(Some("not-a-number"), 1024 * mib),
+            1024 * mib
+        );
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(Some(" 512 "), 128 * mib),
+            512 * mib
+        );
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(Some("1"), 128 * mib),
+            mib
+        );
+        assert_eq!(
+            core_runner::parse_env_max_memory_bytes(Some("9999"), 128 * mib),
+            core_runner::MAX_CORE_MEMORY_MIB * mib
+        );
     }
 }

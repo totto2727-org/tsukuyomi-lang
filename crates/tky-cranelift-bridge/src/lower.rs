@@ -63,6 +63,7 @@ fn foreign_ty_code(ft: ForeignTy) -> u32 {
         ForeignTy::Unit => 3,
         ForeignTy::SlabInt => 4,
         ForeignTy::Val => 5,
+        ForeignTy::MutBuf => 6,
     }
 }
 
@@ -3344,6 +3345,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let st = self.builder.inst_results(call)[0];
                 self.emit_check_status(st, Some(dst));
             }
+            BuiltinOp::FsListDirLstat => {
+                let a0 = self.local_ptr(args[0]);
+                let tmp = self.tmp_out_ptr();
+                let fref =
+                    self.get_extern_fref("tky_cl_fs_list_dir_lstat", &[p, p], Some(types::I32));
+                let call = self.builder.ins().call(fref, &[a0, tmp]);
+                let st = self.builder.inst_results(call)[0];
+                self.emit_check_status(st, Some(dst));
+            }
             BuiltinOp::FsReadBytes => {
                 let a0 = self.local_ptr(args[0]);
                 let tmp = self.tmp_out_ptr();
@@ -4148,6 +4158,26 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let a1 = self.local_ptr(args[1]);
                 let fref = self.get_extern_fref("tky_cl_mut_buf_push_str", &[p, p], None);
                 self.builder.ins().call(fref, &[a0, a1]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufPushStrSlice => {
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let s = self.load_i64(args[2]);
+                let e = self.load_i64(args[3]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_push_str_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[a0, a1, s, e]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufPushInt => {
+                let a0 = self.local_ptr(args[0]);
+                let v = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_mut_buf_push_int", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[a0, v]);
                 self.store_unit(dst);
             }
             BuiltinOp::MutBufSlice => {
@@ -5038,6 +5068,20 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     let obj_ptr = self.load_i64(alocal);
                     call_vals.push(obj_ptr);
                 }
+                ForeignTy::MutBuf => {
+                    sig_tys.push(p);
+                    sig_tys.push(p);
+                    let lp = self.local_ptr(alocal);
+                    let fptr = self.get_extern_fref("tky_cl_mut_buf_bytes_ptr", &[p], Some(p));
+                    let cp = self.builder.ins().call(fptr, &[lp]);
+                    let bptr = self.builder.inst_results(cp)[0];
+                    let flen =
+                        self.get_extern_fref("tky_cl_mut_buf_byte_len", &[p], Some(types::I64));
+                    let cl = self.builder.ins().call(flen, &[lp]);
+                    let blen = self.builder.inst_results(cl)[0];
+                    call_vals.push(bptr);
+                    call_vals.push(blen);
+                }
                 ForeignTy::Val => {
                     return Err(format!(
                         "foreign function `{}` uses by-value TkyVal parameter not supported by pointer ABI",
@@ -5047,11 +5091,43 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             }
         }
 
+        let is_mut_buf_ret = matches!(ret, ForeignTy::MutBuf);
+        let mut out_ptr_addr = None;
+        let mut out_len_addr = None;
+        if is_mut_buf_ret {
+            let sp = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let sl = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                8,
+                3,
+            ));
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            let p_addr = self.builder.ins().stack_addr(p, sp, 0);
+            let l_addr = self.builder.ins().stack_addr(p, sl, 0);
+            self.builder
+                .ins()
+                .store(MachMemFlags::trusted(), zero, p_addr, 0);
+            self.builder
+                .ins()
+                .store(MachMemFlags::trusted(), zero, l_addr, 0);
+            sig_tys.push(p);
+            sig_tys.push(p);
+            call_vals.push(p_addr);
+            call_vals.push(l_addr);
+            out_ptr_addr = Some(p_addr);
+            out_len_addr = Some(l_addr);
+        }
+
         let ret_ty = match ret {
             ForeignTy::Int => Some(types::I64),
             ForeignTy::Bool => Some(types::I8),
             ForeignTy::String => Some(p),
             ForeignTy::Unit => None,
+            ForeignTy::MutBuf => Some(types::I32),
             ForeignTy::SlabInt | ForeignTy::Val => {
                 return Err(format!(
                     "foreign function `{}` uses by-value TkyVal return not supported by pointer ABI",
@@ -5077,6 +5153,22 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let d = self.local_ptr(dst);
                 let fref = self.get_extern_fref("tky_cl_str_from_cstr", &[p, p], None);
                 self.builder.ins().call(fref, &[d, cstr]);
+            }
+            ForeignTy::MutBuf => {
+                let p_addr = out_ptr_addr.unwrap();
+                let l_addr = out_len_addr.unwrap();
+                let op = self
+                    .builder
+                    .ins()
+                    .load(p, MachMemFlags::trusted(), p_addr, 0);
+                let ol = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MachMemFlags::trusted(), l_addr, 0);
+                let d = self.local_ptr(dst);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_buf_from_raw", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, op, ol]);
             }
             ForeignTy::Unit => {
                 self.store_unit(dst);

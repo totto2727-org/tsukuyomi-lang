@@ -2405,6 +2405,26 @@ impl<'a, 'b, 'c> FastFnLower<'a, 'b, 'c> {
                 self.builder.ins().call(f, &[a0, a1]);
                 self.assign_unit(dst);
             }
+            BuiltinOp::MutBufPushStrSlice => {
+                let a0 = self.val_ptr_for_local(args[0], 0);
+                let a1 = self.val_ptr_for_local(args[1], 16);
+                let s = self.load_i64(args[2]);
+                let e = self.load_i64(args[3]);
+                let f = self.get_extern(
+                    "tky_cl_mut_buf_push_str_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(f, &[a0, a1, s, e]);
+                self.assign_unit(dst);
+            }
+            BuiltinOp::MutBufPushInt => {
+                let a0 = self.val_ptr_for_local(args[0], 0);
+                let v = self.load_i64(args[1]);
+                let f = self.get_extern("tky_cl_mut_buf_push_int", &[p, types::I64], None);
+                self.builder.ins().call(f, &[a0, v]);
+                self.assign_unit(dst);
+            }
             BuiltinOp::SlabFromList => {
                 let a0 = self.val_ptr_for_local(args[0], 0);
                 let tmp = self.zeroed_out_ptr();
