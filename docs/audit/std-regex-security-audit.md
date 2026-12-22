@@ -52,25 +52,25 @@ Input length `n` counts repeated pattern units; `invalid_mixed` repeats
 `a` + raw `0x80` + `あ` per unit. `captures` is one PikeVM search with capture extraction; the
 others are `isMatch`. All entries are `baseline/fixed`.
 
-| Scenario | Pattern / input | n=1000 | n=2000 | n=4000 | n=8000 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| dollar | `(a+)+$` on `a^n!` | 13/14 | 27/27 | 54/55 | 108/108 |
-| alt_same | `(a|a)*b` on `a^n` | 18/19 | 38/37 | 75/74 | 149/148 |
-| star_only | `(a*)*` on `a^n` | 0/0 | 0/0 | 0/0 | 0/0 |
-| star_b | `(a*)*b` on `a^n` | 16/17 | 33/33 | 65/66 | 132/132 |
-| plus_star_b | `(a+)*b` on `a^n` | 15/15 | 31/31 | 63/63 | 126/126 |
-| nested_b | `(a+)+b` on `a^n` | 15/15 | 30/30 | 60/60 | 119/119 |
-| nested_captures | `captures` of `(a+)+b` on `a^n` (no match) | 17/17 | 35/34 | 70/70 | 140/139 |
-| alt_aa_b | `(a|aa)+b` on `a^n` | 20/20 | 40/40 | 80/80 | 160/159 |
-| long_alt | `a|` repeated 200 + `b` on `z^n` (no match) | 576/574 | 1154/1154 | 2302/2298 | 4613/4600 |
-| nested_quant | `(a{0,20}){0,20}b` on `a^n` | 1487/1477 | 2978/2973 | 5983/5992 | 11972/11840 |
-| prefix | `foo(a+)+b` on `foo` + `a^n` | 17/17 | 33/33 | 65/66 | 131/131 |
-| anchor | `^(a+)+b` on `a^n` | 10/10 | 20/19 | 39/39 | 79/79 |
-| ci_nested | `compileIgnoreCase "(a+)+b"` on `A^n` | 14/16 | 30/30 | 60/60 | 119/121 |
-| utf8 | `(あ+)+b` on `あ^n` | 18/17 | 35/34 | 69/69 | 137/137 |
-| invalid_mixed | `(a+)+b` on `(a + 0x80 + あ)^n` | 38/37 | 75/75 | 152/150 | 298/299 |
-| literal_ascii | `zz` on `x^n` + `zz` | 0/0 | 0/0 | 0/0 | 0/0 |
-| literal_utf8 | `東京` on `x^n` + `東京` | 0/0 | 0/0 | 0/0 | 0/0 |
+| Scenario        | Pattern / input                            |                               n=1000 |    n=2000 |    n=4000 |      n=8000 |
+| --------------- | ------------------------------------------ | -----------------------------------: | --------: | --------: | ----------: |
+| dollar          | `(a+)+$` on `a^n!`                         |                                13/14 |     27/27 |     54/55 |     108/108 |
+| alt_same        | `(a                                        |                         a)*b`on`a^n` |     18/19 |     38/37 |       75/74 | 149/148   |
+| star_only       | `(a*)*` on `a^n`                           |                                  0/0 |       0/0 |       0/0 |         0/0 |
+| star_b          | `(a*)*b` on `a^n`                          |                                16/17 |     33/33 |     65/66 |     132/132 |
+| plus_star_b     | `(a+)*b` on `a^n`                          |                                15/15 |     31/31 |     63/63 |     126/126 |
+| nested_b        | `(a+)+b` on `a^n`                          |                                15/15 |     30/30 |     60/60 |     119/119 |
+| nested_captures | `captures` of `(a+)+b` on `a^n` (no match) |                                17/17 |     35/34 |     70/70 |     140/139 |
+| alt_aa_b        | `(a                                        |                        aa)+b`on`a^n` |     20/20 |     40/40 |       80/80 | 160/159   |
+| long_alt        | `a                                         | `repeated 200 +`b`on`z^n` (no match) |   576/574 | 1154/1154 |   2302/2298 | 4613/4600 |
+| nested_quant    | `(a{0,20}){0,20}b` on `a^n`                |                            1487/1477 | 2978/2973 | 5983/5992 | 11972/11840 |
+| prefix          | `foo(a+)+b` on `foo` + `a^n`               |                                17/17 |     33/33 |     65/66 |     131/131 |
+| anchor          | `^(a+)+b` on `a^n`                         |                                10/10 |     20/19 |     39/39 |       79/79 |
+| ci_nested       | `compileIgnoreCase "(a+)+b"` on `A^n`      |                                14/16 |     30/30 |     60/60 |     119/121 |
+| utf8            | `(あ+)+b` on `あ^n`                        |                                18/17 |     35/34 |     69/69 |     137/137 |
+| invalid_mixed   | `(a+)+b` on `(a + 0x80 + あ)^n`            |                                38/37 |     75/75 |   152/150 |     298/299 |
+| literal_ascii   | `zz` on `x^n` + `zz`                       |                                  0/0 |       0/0 |       0/0 |         0/0 |
+| literal_utf8    | `東京` on `x^n` + `東京`                   |                                  0/0 |       0/0 |       0/0 |         0/0 |
 
 Every doubling of `n` approximately doubles the work, including the pathological nested
 quantifier and long alternation. The larger constants for `nested_quant` (about 827 VM
@@ -83,10 +83,10 @@ in O(N*M), not backtracking. `star_only` returns immediately on its first succes
 character checks membership). `class_negdup` uses `[^` + 2000 copies of `a` + `]` on `b^n`
 (`findAll`, `n` matches).
 
-| Operation / scenario | n=500 | n=1000 | n=2000 | n=4000 |
-| --- | ---: | ---: | ---: | ---: |
-| `isMatch` class_dup | —/— | 73/8 | 146/17 | 295/34 |
-| `findAll` class_negdup | 44/12 | 86/23 | 173/45 | 345/92 |
+| Operation / scenario   | n=500 | n=1000 | n=2000 | n=4000 |
+| ---------------------- | ----: | -----: | -----: | -----: |
+| `isMatch` class_dup    |   —/— |   73/8 | 146/17 | 295/34 |
+| `findAll` class_negdup | 44/12 |  86/23 | 173/45 | 345/92 |
 
 Sorting, merging duplicate/adjacent ranges, and binary-search membership change the duplicate
 class constant by about 9x while keeping the same O(N) scaling. The test suite also verifies that
@@ -99,12 +99,12 @@ Pattern `a*b|a` on `a^n` matches one `a` at each position. Baseline repeated a f
 every match; the fixed implementation records all non-overlapping ranges in one forward scan.
 `capturesAll` additionally extracts captures for the selected spans with fixed-end PikeVM runs.
 
-| Operation | n=250 base/fixed | n=500 base/fixed | n=1000 base/fixed | n=2000 fixed | n=4000 fixed | n=8000 fixed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `findAll` | 286/10 | 1100/20 | 4386/41 | 81 | 161 | 323 |
-| `replaceAll` | 283/17 | 1102/33 | 4382/66 | 133 | 268 | 533 |
-| `split` | 280/10 | 1105/20 | 4398/40 | 80 | 161 | 322 |
-| `capturesAll` | 283/16 | 1101/34 | 4370/65 | 131 | 281 | 545 |
+| Operation     | n=250 base/fixed | n=500 base/fixed | n=1000 base/fixed | n=2000 fixed | n=4000 fixed | n=8000 fixed |
+| ------------- | ---------------: | ---------------: | ----------------: | -----------: | -----------: | -----------: |
+| `findAll`     |           286/10 |          1100/20 |           4386/41 |           81 |          161 |          323 |
+| `replaceAll`  |           283/17 |          1102/33 |           4382/66 |          133 |          268 |          533 |
+| `split`       |           280/10 |          1105/20 |           4398/40 |           80 |          161 |          322 |
+| `capturesAll` |           283/16 |          1101/34 |           4370/65 |          131 |          281 |          545 |
 
 Earlier baseline measurements on the same baseline binary at n=2000 took 17,363 ms for
 `findAll`, and `replaceAll`, `split`, and `capturesAll` each exceeded a 30 s timeout. The fixed
@@ -119,27 +119,27 @@ spans, anchors, duplicate-empty skip, UTF-8 scalar advance, aligned invalid-byte
 Observed with committed blackbox tests (`std/regex/limits_test.tky`, `std/regex/regex_test.tky`) and
 the stress probe used to time the largest source inputs.
 
-| Case | Result |
-| --- | --- |
-| `(a{1000}){1000}` | `InstructionLimitExceeded` at plan end; no overflow or emission |
-| `a` repeated 65,536 bytes | `InstructionLimitExceeded` at offset 65536 (281 ms) |
-| `a` repeated 65,537 bytes | `CompileWorkLimitExceeded` at offset 0 (pre-parse source check) |
-| `a|` repeated 3000 + `b` | `InstructionLimitExceeded` at offset 6001 (19 ms) |
-| 64 nested groups / 65 nested groups | 64 compiles and matches; 65 returns `DepthLimitExceeded` |
-| 10,000 unclosed `(` | `DepthLimitExceeded` at offset 64, no deep recursion |
-| `[a]` budget cells 170 / 169 | 170 compiles; 169 returns `MemoryLimitExceeded` |
-| `[ac]` budget cells 210 / 209 | 210 compiles; 209 returns `MemoryLimitExceeded` |
-| 4096 / 4097 merged class ranges | 4096 compiles; 4097 returns `ClassRangeLimitExceeded` at offset 0 |
-| `[^` with 4097 merged ranges | `ClassRangeLimitExceeded` at offset 0 |
-| `CompileLimits` field `-1` | Each field clamps to zero and fails with its corresponding limit kind |
-| Values above default ceilings | Clamped to defaults; boundary compile succeeds |
-| `a{0}` / `^a{1000}$` / `a{1001}` | Zero matches empty; 1000 matches exactly 1000 but not 999/1001; 1001 returns `QuantifierLimitExceeded` |
-| Stream `maxMatches` 3 / 2 / 0 on `a*` over `"bb"` | 3 captures succeeds; 2 fails with `StreamLimitExceeded` offset 2; 0 fails at offset 0 |
-| Stream `maxMatches=1` on `b*` over `"bb"` | Succeeds with one match; duplicate trailing empty is skipped before the limit check |
-| `replaceAllWithLimit` empty matches on `"ab"`, max bytes 5 / 4 | 5 returns `"xaxbx"`; 4 fails with `OutputLimitExceeded` offset 4 |
-| Invalid UTF-8 literal pattern (`0x80`) vs raw `0x80`, `"Ā"`, and `"�"` | No byte-substring false match; scalar replacement semantics preserved |
-| 200,000 raw continuation bytes, `findAll "a"` | Completes without stack overflow (`len=0`, 1,619 ms) |
-| 20,000 ASCII `a`, `findAll "a"` | Completes linearly (`len=20000`, 494 ms) |
+| Case                                                                   | Result                                                                                                 |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `(a{1000}){1000}`                                                      | `InstructionLimitExceeded` at plan end; no overflow or emission                                        |
+| `a` repeated 65,536 bytes                                              | `InstructionLimitExceeded` at offset 65536 (281 ms)                                                    |
+| `a` repeated 65,537 bytes                                              | `CompileWorkLimitExceeded` at offset 0 (pre-parse source check)                                        |
+| `a                                                                     | `repeated 3000 +`b`                                                                                    | `InstructionLimitExceeded` at offset 6001 (19 ms) |
+| 64 nested groups / 65 nested groups                                    | 64 compiles and matches; 65 returns `DepthLimitExceeded`                                               |
+| 10,000 unclosed `(`                                                    | `DepthLimitExceeded` at offset 64, no deep recursion                                                   |
+| `[a]` budget cells 170 / 169                                           | 170 compiles; 169 returns `MemoryLimitExceeded`                                                        |
+| `[ac]` budget cells 210 / 209                                          | 210 compiles; 209 returns `MemoryLimitExceeded`                                                        |
+| 4096 / 4097 merged class ranges                                        | 4096 compiles; 4097 returns `ClassRangeLimitExceeded` at offset 0                                      |
+| `[^` with 4097 merged ranges                                           | `ClassRangeLimitExceeded` at offset 0                                                                  |
+| `CompileLimits` field `-1`                                             | Each field clamps to zero and fails with its corresponding limit kind                                  |
+| Values above default ceilings                                          | Clamped to defaults; boundary compile succeeds                                                         |
+| `a{0}` / `^a{1000}$` / `a{1001}`                                       | Zero matches empty; 1000 matches exactly 1000 but not 999/1001; 1001 returns `QuantifierLimitExceeded` |
+| Stream `maxMatches` 3 / 2 / 0 on `a*` over `"bb"`                      | 3 captures succeeds; 2 fails with `StreamLimitExceeded` offset 2; 0 fails at offset 0                  |
+| Stream `maxMatches=1` on `b*` over `"bb"`                              | Succeeds with one match; duplicate trailing empty is skipped before the limit check                    |
+| `replaceAllWithLimit` empty matches on `"ab"`, max bytes 5 / 4         | 5 returns `"xaxbx"`; 4 fails with `OutputLimitExceeded` offset 4                                       |
+| Invalid UTF-8 literal pattern (`0x80`) vs raw `0x80`, `"Ā"`, and `"�"` | No byte-substring false match; scalar replacement semantics preserved                                  |
+| 200,000 raw continuation bytes, `findAll "a"`                          | Completes without stack overflow (`len=0`, 1,619 ms)                                                   |
+| 20,000 ASCII `a`, `findAll "a"`                                        | Completes linearly (`len=20000`, 494 ms)                                                               |
 
 The compile budget sources checked include `RegexErrorKind` schema derivation and all repository
 callers of `@regex`. No caller outside `std/regex` matches `RegexErrorKind` exhaustively: they
@@ -223,19 +223,19 @@ Commands were run in this worktree with the prebuilt C11 compiler and repository
 library. Timing numbers in Section 3 come from the same C11 backend; Cranelift was checked for
 functional parity, not timed.
 
-| Command | Result |
-| --- | --- |
-| `tky check std/regex` | `OK: checked std/regex` |
-| `tky prove --no-sync std/regex` | `OK: proved 5128 contract obligation(s) and 3 fsl check(s) in std/regex` |
-| `fslc check std/regex/std_regex_linear_nfa.fsl` | `result: ok`, no warnings |
-| `fslc verify std/regex/std_regex_linear_nfa.fsl` | `result: verified`; 12 invariants, 3 transitions, 3 reachables |
-| `tky test --backend c std/regex` | 24 tests passed (all blackbox tests) |
-| `tky test --backend cranelift std/regex` | 24 tests passed (all blackbox tests) |
-| `tky test --backend c std/csv` | 18 tests passed, including `conformance replay std_regex_linear_nfa testplan against @regex` |
-| `tky test --backend c std/cli` | 18 tests passed |
-| `tky check std/cli`, `tky check std/csv` | `OK: checked std/cli`, `OK: checked std/csv` |
-| Differential reference harness | 4,953 cases, 0 mismatches (all spans, captures, replace, split) |
-| `fslc testplan std/regex/std_regex_linear_nfa.fsl --depth 4` | regenerated 305-case `std_regex_linear_nfa.testplan.json` |
+| Command                                                      | Result                                                                                       |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `tky check std/regex`                                        | `OK: checked std/regex`                                                                      |
+| `tky prove --no-sync std/regex`                              | `OK: proved 5128 contract obligation(s) and 3 fsl check(s) in std/regex`                     |
+| `fslc check std/regex/std_regex_linear_nfa.fsl`              | `result: ok`, no warnings                                                                    |
+| `fslc verify std/regex/std_regex_linear_nfa.fsl`             | `result: verified`; 12 invariants, 3 transitions, 3 reachables                               |
+| `tky test --backend c std/regex`                             | 24 tests passed (all blackbox tests)                                                         |
+| `tky test --backend cranelift std/regex`                     | 24 tests passed (all blackbox tests)                                                         |
+| `tky test --backend c std/csv`                               | 18 tests passed, including `conformance replay std_regex_linear_nfa testplan against @regex` |
+| `tky test --backend c std/cli`                               | 18 tests passed                                                                              |
+| `tky check std/cli`, `tky check std/csv`                     | `OK: checked std/cli`, `OK: checked std/csv`                                                 |
+| Differential reference harness                               | 4,953 cases, 0 mismatches (all spans, captures, replace, split)                              |
+| `fslc testplan std/regex/std_regex_linear_nfa.fsl --depth 4` | regenerated 305-case `std_regex_linear_nfa.testplan.json`                                    |
 
 Repository tool packages `tools/{tawk,tfd,tgrep,tjq}` were also checked for regex error handling.
 Their current baseline fails `tky check` with pre-existing `TKY-EFF-002` missing `Mut` errors in
