@@ -1,0 +1,395 @@
+-- HTTP performance middlewares: compression, ETag/conditional requests (RFC 9110 §13.1.2),
+-- Cache-Control header formatting/injection, and optional @cache-backed response caching.
+
+-- ---- Shared Helpers ----
+
+fn perfIsMethodHead : HttpMethod -> Bool
+fn perfIsMethodHead method =
+  match method with
+    | HEAD -> true
+    | _ -> false
+
+fn perfIsMethodGet : HttpMethod -> Bool
+fn perfIsMethodGet method =
+  match method with
+    | GET -> true
+    | _ -> false
+
+fn perfIsMethodGetOrHead : HttpMethod -> Bool
+fn perfIsMethodGetOrHead method =
+  match method with
+    | GET -> true
+    | HEAD -> true
+    | _ -> false
+
+fn perfClampNonNeg : Int -> Int
+fn perfClampNonNeg n =
+  if n < 0 then 0 else n
+
+fn perfJoinCommaLoop : Array String -> Int -> Int -> MutableBuffer -> String
+fn perfJoinCommaLoop items i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf ", " else ()
+    let _ = @mutableBuffer.pushStr buf (@array.get items i)
+    perfJoinCommaLoop items (i + 1) n buf
+
+-- ---- 1. Compression Middleware ----
+
+pub(all) record CompressConfig {
+  minBytes : Int,
+  encodings : Array String
+}
+
+pub fn defaultCompressConfig : Unit -> CompressConfig
+pub fn defaultCompressConfig () =
+  CompressConfig {
+    minBytes = 1024,
+    encodings = @array.fromList ["zstd", "gzip", "deflate"]
+  }
+
+fn perfHasContentEncoding : Map String String -> Bool
+fn perfHasContentEncoding headers =
+  match headerGet headers "content-encoding" with
+    | @option.None -> false
+    | @option.Some val -> @str.len (@str.trim val) > 0
+
+fn perfCompressBody : String -> String -> @option.Option (Array Int)
+fn perfCompressBody encNorm body =
+  match encNorm with
+    | "gzip" -> @option.Some (@compress.gzipCompressString body)
+    | "deflate" -> @option.Some (@compress.deflateCompress (@binary.bytesFromString body))
+    | "zstd" -> @option.Some (@compress.zstdCompressString body)
+    | _ -> @option.None
+
+fn perfCompressHandle : CompressConfig -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn perfCompressHandle cfg next req =
+  let resp = runHandler next req
+  let skipIneligible =
+    perfIsMethodHead req.method
+      || resp.status == 204
+      || resp.status == 304
+      || resp.status < 200
+      || perfHasContentEncoding resp.headers
+      || @str.len resp.body < cfg.minBytes
+  if skipIneligible then
+    resp
+  else
+    let respWithVary = responseWithVary resp "Accept-Encoding"
+    match headerGet req.headers "accept-encoding" with
+      | @option.None -> respWithVary
+      | @option.Some acceptEnc ->
+        match negotiateEncoding acceptEnc cfg.encodings with
+          | @option.None -> respWithVary
+          | @option.Some chosen ->
+            let encNorm = asciiLower (@str.trim chosen)
+            match perfCompressBody encNorm resp.body with
+              | @option.None -> respWithVary
+              | @option.Some compressed ->
+                let bodyStr = @binary.bytesToString compressed
+                let r1 = responseWithHeader respWithVary "content-encoding" encNorm
+                let r2 = responseWithHeader r1 "content-length" (@int.toString (@str.len bodyStr))
+                HttpResponse { status = r2.status, headers = r2.headers, body = bodyStr }
+
+pub fn compressMiddleware : CompressConfig -> HttpMiddleware
+pub fn compressMiddleware cfg =
+  middlewareMake "compress" (\next ->
+    HttpHandler (\req -> perfCompressHandle cfg next req)
+  )
+
+-- ---- 2. ETag & Conditional Request Middleware (RFC 9110 §13.1.2) ----
+
+pub(all) record EtagConfig {
+  weak : Bool
+}
+
+pub fn defaultEtagConfig : Unit -> EtagConfig
+pub fn defaultEtagConfig () =
+  EtagConfig { weak = false }
+
+pub fn computeEtag : String -> Bool -> String
+pub fn computeEtag body weak =
+  let digest = @crypto.sha256StringHex body
+  let shortHex = @str.slice digest 0 32
+  if weak then
+    "W/\"" ++ shortHex ++ "\""
+  else
+    "\"" ++ shortHex ++ "\""
+
+fn perfHasInvalidInnerEtagByte : String -> Int -> Int -> Bool
+fn perfHasInvalidInnerEtagByte s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAt s i
+    if b == 34 || b == 0 || b == 10 || b == 13 then true
+    else perfHasInvalidInnerEtagByte s (i + 1) n
+
+fn perfParseEntityTag : String -> @option.Option String
+fn perfParseEntityTag raw =
+  let trimmed = @str.trim raw
+  let n = @str.len trimmed
+  let quoted =
+    if n >= 2 && @str.byteAt trimmed 0 == 87 && @str.byteAt trimmed 1 == 47 then
+      @str.slice trimmed 2 n
+    else
+      trimmed
+  let qLen = @str.len quoted
+  if qLen < 2 then
+    @option.None
+  else if @str.byteAt quoted 0 != 34 || @str.byteAt quoted (qLen - 1) != 34 then
+    @option.None
+  else if perfHasInvalidInnerEtagByte quoted 1 (qLen - 1) then
+    @option.None
+  else
+    @option.Some (@str.slice quoted 1 (qLen - 1))
+
+fn perfSplitEtagListLoop : String -> Int -> Int -> Int -> Bool -> MutableArray String -> List String
+fn perfSplitEtagListLoop s i n start inQuotes out =
+  if i >= n then
+    let _ = @mutableArray.push out (@str.slice s start n)
+    @mutableArray.toList out
+  else
+    let b = @str.byteAt s i
+    if b == 34 then
+      perfSplitEtagListLoop s (i + 1) n start (not inQuotes) out
+    else if not inQuotes && b == 44 then
+      let _ = @mutableArray.push out (@str.slice s start i)
+      perfSplitEtagListLoop s (i + 1) n (i + 1) false out
+    else
+      perfSplitEtagListLoop s (i + 1) n start inQuotes out
+
+fn perfSplitEtagList : String -> List String
+fn perfSplitEtagList s =
+  let n = @str.len s
+  if n == 0 then @mutableArray.toList (@mutableArray.new ())
+  else perfSplitEtagListLoop s 0 n 0 false (@mutableArray.new ())
+
+fn perfAnyTagMatchesLoop : List String -> Int -> Int -> String -> Bool
+fn perfAnyTagMatchesLoop candidates i n targetOpaque =
+  if i >= n then false
+  else
+    let cand = @list.get candidates i
+    match perfParseEntityTag cand with
+      | @option.Some candOpaque ->
+        if candOpaque == targetOpaque then true
+        else perfAnyTagMatchesLoop candidates (i + 1) n targetOpaque
+      | @option.None ->
+        perfAnyTagMatchesLoop candidates (i + 1) n targetOpaque
+
+pub fn ifNoneMatchMatches : String -> String -> Bool
+pub fn ifNoneMatchMatches header etag =
+  let trimmedHdr = @str.trim header
+  let trimmedTag = @str.trim etag
+  if @str.len trimmedHdr == 0 || @str.len trimmedTag == 0 then
+    false
+  else if trimmedHdr == "*" then
+    true
+  else
+    match perfParseEntityTag trimmedTag with
+      | @option.None -> false
+      | @option.Some targetOpaque ->
+        let candidates = perfSplitEtagList trimmedHdr
+        perfAnyTagMatchesLoop candidates 0 (@list.len candidates) targetOpaque
+
+fn perfCopyHeaderIfPresent : Map String String -> Map String String -> String -> Map String String
+fn perfCopyHeaderIfPresent src dst name =
+  match headerGet src name with
+    | @option.None -> dst
+    | @option.Some val -> headerSet dst name val
+
+fn perfBuildNotModified : Map String String -> HttpResponse
+fn perfBuildNotModified srcHeaders =
+  let h0 = @map.empty ()
+  let h1 = perfCopyHeaderIfPresent srcHeaders h0 "etag"
+  let h2 = perfCopyHeaderIfPresent srcHeaders h1 "cache-control"
+  let h3 = perfCopyHeaderIfPresent srcHeaders h2 "content-location"
+  let h4 = perfCopyHeaderIfPresent srcHeaders h3 "date"
+  let h5 = perfCopyHeaderIfPresent srcHeaders h4 "expires"
+  let h6 = perfCopyHeaderIfPresent srcHeaders h5 "vary"
+  HttpResponse { status = 304, headers = h6, body = "" }
+
+fn perfEtagHandle : EtagConfig -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn perfEtagHandle cfg next req =
+  let resp = runHandler next req
+  if not (perfIsMethodGetOrHead req.method) || resp.status != 200 then
+    resp
+  else
+    let (etagVal, respWithEtag) =
+      match headerGet resp.headers "etag" with
+        | @option.Some existing ->
+          if @str.len (@str.trim existing) > 0 then
+            (existing, resp)
+          else
+            let computed = computeEtag resp.body cfg.weak
+            (computed, responseWithHeader resp "etag" computed)
+        | @option.None ->
+          let computed = computeEtag resp.body cfg.weak
+          (computed, responseWithHeader resp "etag" computed)
+    match headerGet req.headers "if-none-match" with
+      | @option.None -> respWithEtag
+      | @option.Some inm ->
+        if ifNoneMatchMatches inm etagVal then
+          perfBuildNotModified respWithEtag.headers
+        else
+          respWithEtag
+
+pub fn etagMiddleware : EtagConfig -> HttpMiddleware
+pub fn etagMiddleware cfg =
+  middlewareMake "etag" (\next ->
+    HttpHandler (\req -> perfEtagHandle cfg next req)
+  )
+
+-- ---- 3. Cache-Control Middleware ----
+
+pub(all) record CacheControlConfig {
+  isPublic : Bool,
+  isPrivate : Bool,
+  noStore : Bool,
+  noCache : Bool,
+  mustRevalidate : Bool,
+  immutable : Bool,
+  maxAgeSeconds : @option.Option Int,
+  sMaxAgeSeconds : @option.Option Int,
+  staleWhileRevalidateSeconds : @option.Option Int,
+  vary : Array String
+}
+
+pub fn defaultCacheControlConfig : Unit -> CacheControlConfig
+pub fn defaultCacheControlConfig () =
+  CacheControlConfig {
+    isPublic = false,
+    isPrivate = false,
+    noStore = false,
+    noCache = false,
+    mustRevalidate = false,
+    immutable = false,
+    maxAgeSeconds = @option.None,
+    sMaxAgeSeconds = @option.None,
+    staleWhileRevalidateSeconds = @option.None,
+    vary = @array.empty ()
+  }
+
+pub fn formatCacheControl : CacheControlConfig -> String
+pub fn formatCacheControl cfg =
+  let parts = @mutableArray.new ()
+  let _ = if cfg.isPublic then @mutableArray.push parts "public" else ()
+  let _ = if cfg.isPrivate then @mutableArray.push parts "private" else ()
+  let _ = if cfg.noStore then @mutableArray.push parts "no-store" else ()
+  let _ = if cfg.noCache then @mutableArray.push parts "no-cache" else ()
+  let _ =
+    match cfg.maxAgeSeconds with
+      | @option.Some n -> @mutableArray.push parts ("max-age=" ++ @int.toString (perfClampNonNeg n))
+      | @option.None -> ()
+  let _ =
+    match cfg.sMaxAgeSeconds with
+      | @option.Some n -> @mutableArray.push parts ("s-maxage=" ++ @int.toString (perfClampNonNeg n))
+      | @option.None -> ()
+  let _ = if cfg.mustRevalidate then @mutableArray.push parts "must-revalidate" else ()
+  let _ = if cfg.immutable then @mutableArray.push parts "immutable" else ()
+  let _ =
+    match cfg.staleWhileRevalidateSeconds with
+      | @option.Some n -> @mutableArray.push parts ("stale-while-revalidate=" ++ @int.toString (perfClampNonNeg n))
+      | @option.None -> ()
+  let arr = @mutableArray.toArray parts
+  perfJoinCommaLoop arr 0 (@array.len arr) (@mutableBuffer.new ())
+
+fn perfApplyVaryList : HttpResponse -> Array String -> Int -> Int -> HttpResponse
+fn perfApplyVaryList resp vary i n =
+  if i >= n then resp
+  else
+    let nextResp = responseWithVary resp (@array.get vary i)
+    perfApplyVaryList nextResp vary (i + 1) n
+
+fn perfCacheControlHandle : String -> Array String -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn perfCacheControlHandle headerVal vary next req =
+  let resp = runHandler next req
+  let r1 =
+    if @str.len headerVal > 0 then
+      responseWithHeader resp "cache-control" headerVal
+    else
+      resp
+  perfApplyVaryList r1 vary 0 (@array.len vary)
+
+pub fn cacheControlMiddleware : CacheControlConfig -> HttpMiddleware
+pub fn cacheControlMiddleware cfg =
+  let headerVal = formatCacheControl cfg
+  let vary = cfg.vary
+  middlewareMake "cache-control" (\next ->
+    HttpHandler (\req -> perfCacheControlHandle headerVal vary next req)
+  )
+
+-- ---- 4. Optional Response-Cache Middleware (backed by @cache.WeightedCache) ----
+
+pub(all) record ResponseCacheConfig {
+  maxEntries : Int,
+  maxBytes : Int,
+  ttlMs : Int
+}
+
+pub fn defaultResponseCacheConfig : Unit -> ResponseCacheConfig
+pub fn defaultResponseCacheConfig () =
+  ResponseCacheConfig {
+    maxEntries = 128,
+    maxBytes = 1048576,
+    ttlMs = 60000
+  }
+
+fn perfCacheControlDisallowsStoreLoop : List String -> Int -> Int -> Bool
+fn perfCacheControlDisallowsStoreLoop directives i n =
+  if i >= n then false
+  else
+    let tok = asciiLower (@str.trim (@list.get directives i))
+    if tok == "no-store" || tok == "private" || @str.startsWith tok "private=" then
+      true
+    else
+      perfCacheControlDisallowsStoreLoop directives (i + 1) n
+
+fn perfIsResponseCacheable : HttpResponse -> Bool
+fn perfIsResponseCacheable resp =
+  if resp.status != 200 then
+    false
+  else
+    match headerGet resp.headers "cache-control" with
+      | @option.None -> true
+      | @option.Some cc ->
+        let directives = @str.split cc ","
+        not (perfCacheControlDisallowsStoreLoop directives 0 (@list.len directives))
+
+fn perfResponseCacheHandle : @option.Option (@cache.WeightedCache String HttpResponse) -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn perfResponseCacheHandle cacheOpt next req =
+  if not (perfIsMethodGet req.method) then
+    runHandler next req
+  else
+    match cacheOpt with
+      | @option.None ->
+        runHandler next req
+      | @option.Some cache ->
+        let key = req.rawPath
+        let nowMs = @otel.TimeSource.nowMs ()
+        match @cache.weightedGetOptAt cache key nowMs with
+          | @option.Some cached ->
+            responseWithHeader cached "x-cache" "HIT"
+          | @option.None ->
+            let resp = runHandler next req
+            let _ =
+              if perfIsResponseCacheable resp then
+                let _ = @cache.weightedPutAt cache key resp nowMs
+                ()
+              else ()
+            responseWithHeader resp "x-cache" "MISS"
+
+fn perfWeighResponse : HttpResponse -> Int
+fn perfWeighResponse resp = @str.len resp.body
+
+pub fn responseCacheMiddleware : ResponseCacheConfig -> HttpMiddleware
+pub fn responseCacheMiddleware cfg =
+  let maxEntries = if cfg.maxEntries < 1 then 1 else cfg.maxEntries
+  let maxBytes = if cfg.maxBytes < 1 then 1 else cfg.maxBytes
+  let ttlMs = perfClampNonNeg cfg.ttlMs
+  let cacheOpt : @option.Option (@cache.WeightedCache String HttpResponse) =
+    match @cache.makeWeighted maxEntries maxBytes (@duration.millis ttlMs) perfWeighResponse with
+      | @result.Ok c -> @option.Some c
+      | @result.Err _ -> @option.None
+  middlewareMake "response-cache" (\next ->
+    HttpHandler (\req -> perfResponseCacheHandle cacheOpt next req)
+  )

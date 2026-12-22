@@ -1,0 +1,217 @@
+-- Unified byte, text, and SSE streaming over @stream.Stream with RFC 9112 chunked transfer coding
+
+pub(all) record StreamingResponse {
+  status : Int,
+  headers : Map String String,
+  chunks : @stream.Stream (Array Int) HttpServerError Unit
+}
+
+pub fn streamBytes :
+  Int -> Map String String -> @stream.Stream (Array Int) HttpServerError Unit -> StreamingResponse
+pub fn streamBytes status headers chunks =
+  StreamingResponse {
+    status = status,
+    headers = normalizeHeaders headers,
+    chunks = chunks
+  }
+
+pub fn streamText :
+  Int -> Map String String -> @stream.Stream String HttpServerError Unit -> StreamingResponse
+pub fn streamText status headers chunks =
+  let norm = normalizeHeaders headers
+  let finalHdrs =
+    match headerGet norm "content-type" with
+      | @option.Some _ -> norm
+      | @option.None -> headerSet norm "content-type" "text/plain; charset=utf-8"
+  StreamingResponse {
+    status = status,
+    headers = finalHdrs,
+    chunks = @stream.map (\s -> @binary.bytesFromString s) chunks
+  }
+
+pub fn streamSse :
+  Map String String -> @stream.Stream SseEvent HttpServerError Unit -> StreamingResponse
+pub fn streamSse headers events =
+  let h0 = headerSet headers "content-type" "text/event-stream; charset=utf-8"
+  let h1 = headerSet h0 "cache-control" "no-cache"
+  let h2 = headerSet h1 "connection" "keep-alive"
+  StreamingResponse {
+    status = 200,
+    headers = h2,
+    chunks = @stream.map (\s -> @binary.bytesFromString s) (sseStreamEncode events)
+  }
+
+-- ---- RFC 9112 Chunked Transfer Coding ----
+
+fn stHexDigitByte : Int -> Int
+fn stHexDigitByte d =
+  if d < 10 then 48 + d else 87 + d
+
+fn stPushHexRec : MutableBuffer -> Int -> Unit
+fn stPushHexRec buf n =
+  let _ = if n >= 16 then stPushHexRec buf (n / 16) else ()
+  @mutableBuffer.pushByte buf (stHexDigitByte (n % 16))
+
+fn stPushHexLower : MutableBuffer -> Int -> Unit
+fn stPushHexLower buf n =
+  if n <= 0 then @mutableBuffer.pushByte buf 48
+  else stPushHexRec buf n
+
+fn stPushBytesToBuf : MutableBuffer -> Array Int -> Int -> Int -> Unit
+fn stPushBytesToBuf buf bs i n =
+  if i >= n then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (@binary.normU8 (@array.get bs i))
+    stPushBytesToBuf buf bs (i + 1) n
+
+fn stEncodeChunksLoop : MutableBuffer -> Array (Array Int) -> Int -> Int -> Unit
+fn stEncodeChunksLoop buf chunks i n =
+  if i >= n then ()
+  else
+    let chunk = @array.get chunks i
+    let clen = @array.len chunk
+    let _ =
+      if clen > 0 then
+        let _ = stPushHexLower buf clen
+        let _ = @mutableBuffer.pushStr buf "\r\n"
+        let _ = stPushBytesToBuf buf chunk 0 clen
+        @mutableBuffer.pushStr buf "\r\n"
+      else
+        ()
+    stEncodeChunksLoop buf chunks (i + 1) n
+
+pub fn encodeChunkedBody : Array (Array Int) -> String
+pub fn encodeChunkedBody chunks =
+  let buf = @mutableBuffer.new ()
+  let _ = stEncodeChunksLoop buf chunks 0 (@array.len chunks)
+  let _ = @mutableBuffer.pushStr buf "0\r\n\r\n"
+  @mutableBuffer.toString buf
+
+fn stFindByte : String -> Int -> Int -> Int -> Int
+fn stFindByte s target i endIdx =
+  if i >= endIdx then -1
+  else if @str.byteAt s i == target then i
+  else stFindByte s target (i + 1) endIdx
+
+fn stFindCrlf : String -> Int -> Int -> Int
+fn stFindCrlf s i n =
+  if i + 1 >= n then -1
+  else if @str.byteAt s i == 13 && @str.byteAt s (i + 1) == 10 then i
+  else stFindCrlf s (i + 1) n
+
+fn stTrimTrailingBws : String -> Int -> Int -> Int
+fn stTrimTrailingBws s startIdx endIdx =
+  if endIdx <= startIdx then endIdx
+  else
+    let b = @str.byteAt s (endIdx - 1)
+    if b == 32 || b == 9 then stTrimTrailingBws s startIdx (endIdx - 1)
+    else endIdx
+
+fn stHexVal : Int -> Int
+fn stHexVal c =
+  if c >= 48 && c <= 57 then c - 48
+  else if c >= 97 && c <= 102 then c - 87
+  else if c >= 65 && c <= 70 then c - 55
+  else -1
+
+fn stParseHexLoop : String -> Int -> Int -> Int -> @result.Result Int HttpServerError
+fn stParseHexLoop s i endIdx acc =
+  if i >= endIdx then @result.Ok acc
+  else
+    let d = stHexVal (@str.byteAt s i)
+    if d < 0 then
+      @result.Err (httpError WireParseError "invalid hex digit in chunk size")
+    else if acc > 288230376151711743 then
+      @result.Err (httpError WireParseError "chunk size overflow")
+    else
+      stParseHexLoop s (i + 1) endIdx (acc * 16 + d)
+
+fn stCopyStrBytesToMutArr : String -> Int -> Int -> MutableArray Int -> Unit
+fn stCopyStrBytesToMutArr s i endIdx out =
+  if i >= endIdx then ()
+  else
+    let _ = @mutableArray.push out (@str.byteAt s i)
+    stCopyStrBytesToMutArr s (i + 1) endIdx out
+
+fn stDecodeChunkedLoop : String -> Int -> Int -> MutableArray Int -> @result.Result (Array Int) HttpServerError
+fn stDecodeChunkedLoop raw pos n out =
+  let lineEnd = stFindCrlf raw pos n
+  if lineEnd < 0 then
+    @result.Err (httpError WireParseError "missing CRLF after chunk size")
+  else
+    let semiPos = stFindByte raw 59 pos lineEnd
+    let sizeEnd =
+      if semiPos >= 0 then stTrimTrailingBws raw pos semiPos
+      else lineEnd
+    if sizeEnd <= pos then
+      @result.Err (httpError WireParseError "empty chunk size")
+    else
+      match stParseHexLoop raw pos sizeEnd 0 with
+        | @result.Err err -> @result.Err err
+        | @result.Ok chunkSize ->
+          let dataStart = lineEnd + 2
+          if chunkSize == 0 then
+            if dataStart + 2 > n then
+              @result.Err (httpError WireParseError "missing terminating CRLF after final chunk")
+            else if @str.byteAt raw dataStart != 13 || @str.byteAt raw (dataStart + 1) != 10 then
+              @result.Err (httpError WireParseError "missing terminating CRLF after final chunk")
+            else if dataStart + 2 != n then
+              @result.Err (httpError WireParseError "unexpected trailing bytes after chunked body")
+            else
+              @result.Ok (@mutableArray.toArray out)
+          else
+            if chunkSize > n - dataStart then
+              @result.Err (httpError WireParseError "truncated chunk payload")
+            else if n - dataStart - chunkSize < 2 then
+              @result.Err (httpError WireParseError "truncated chunk terminator")
+            else
+              let chunkEnd = dataStart + chunkSize
+              if @str.byteAt raw chunkEnd != 13 || @str.byteAt raw (chunkEnd + 1) != 10 then
+                @result.Err (httpError WireParseError "missing CRLF after chunk payload")
+              else
+                let _ = stCopyStrBytesToMutArr raw dataStart chunkEnd out
+                stDecodeChunkedLoop raw (chunkEnd + 2) n out
+
+pub fn decodeChunkedBody : String -> @result.Result (Array Int) HttpServerError
+pub fn decodeChunkedBody raw =
+  stDecodeChunkedLoop raw 0 (@str.len raw) (@mutableArray.new ())
+
+-- ---- Materialization Helpers ----
+
+fn stPushIntArray : MutableArray Int -> Array Int -> Int -> Int -> Unit
+fn stPushIntArray out src i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@array.get src i)
+    stPushIntArray out src (i + 1) n
+
+fn stFlattenChunks : Array (Array Int) -> Int -> Int -> MutableArray Int -> Array Int
+fn stFlattenChunks chunks i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let c = @array.get chunks i
+    let _ = stPushIntArray out c 0 (@array.len c)
+    stFlattenChunks chunks (i + 1) n out
+
+pub fn streamingToResponse : StreamingResponse -> HttpResponse ! [HttpServerError]
+pub fn streamingToResponse resp =
+  match @stream.runCollect resp.chunks with
+    | @result.Err err -> raise err
+    | @result.Ok chunks ->
+      let flat = stFlattenChunks chunks 0 (@array.len chunks) (@mutableArray.new ())
+      HttpResponse {
+        status = resp.status,
+        headers = resp.headers,
+        body = @binary.bytesToString flat
+      }
+
+pub fn streamingToChunkedResponse : StreamingResponse -> HttpResponse ! [HttpServerError]
+pub fn streamingToChunkedResponse resp =
+  match @stream.runCollect resp.chunks with
+    | @result.Err err -> raise err
+    | @result.Ok chunks ->
+      HttpResponse {
+        status = resp.status,
+        headers = headerSet resp.headers "transfer-encoding" "chunked",
+        body = encodeChunkedBody chunks
+      }
