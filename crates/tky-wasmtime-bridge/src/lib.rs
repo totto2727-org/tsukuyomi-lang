@@ -105,14 +105,33 @@ pub fn run_core_module(
     fuel_yield_interval: i64,
     capture_stdio: bool,
 ) -> Result<CoreRunResponse, BridgeError> {
+    run_core_module_with_memory_limit(
+        wasm_path,
+        entry,
+        args,
+        fuel_yield_interval,
+        capture_stdio,
+        core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES,
+    )
+}
+
+pub fn run_core_module_with_memory_limit(
+    wasm_path: &str,
+    entry: &str,
+    args: Vec<String>,
+    fuel_yield_interval: i64,
+    capture_stdio: bool,
+    max_memory_bytes: usize,
+) -> Result<CoreRunResponse, BridgeError> {
     let engine = global_engine()?;
-    core_runner::run_core_module(
+    core_runner::run_core_module_with_memory_limit(
         engine,
         wasm_path,
         entry,
         args,
         fuel_yield_interval,
         capture_stdio,
+        max_memory_bytes,
     )
 }
 
@@ -918,6 +937,47 @@ mod tests {
             ))
             .expect_err("initial memory > 128 MiB should fail instantiation");
         assert_eq!(initial_err.kind, ErrorKind::CompileError);
+        Ok(())
+    }
+
+    #[test]
+    fn core_runner_respects_explicit_memory_limit_override() -> Result<(), BridgeError> {
+        let engine = build_engine()?;
+        let runtime = build_tokio_runtime()?;
+        let limit_bytes = 256 * 1024 * 1024;
+
+        for (label, pages, expected) in [
+            ("256mib-allowed", 2048u32, "1"),
+            ("256mib-denied", 4096u32, "-1"),
+        ] {
+            let wat = format!(
+                r#"
+                (module
+                  (memory (export "memory") 1)
+                  (func (export "tky_live_allocations") (result i64) (i64.const 0))
+                  (func (export "tky_main") (result i32)
+                    (memory.grow (i32.const {pages})))
+                )
+                "#
+            );
+            let module = Module::new(&engine, wat.as_bytes())
+                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+            let resp = runtime.block_on(core_runner::run_core_module_async_with_memory_limit(
+                &engine,
+                &module,
+                "tky_main",
+                Vec::new(),
+                10_000,
+                true,
+                limit_bytes,
+            ))?;
+            assert!(resp.ok, "{label}: expected ok response");
+            assert_eq!(
+                resp.result_json, expected,
+                "{label}: unexpected grow result"
+            );
+            assert_eq!(resp.live_allocations, 0, "{label}: expected zero leaks");
+        }
         Ok(())
     }
 

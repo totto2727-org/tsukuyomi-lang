@@ -4,17 +4,19 @@
   fetchurl,
   rustPlatform,
   clang,
+  cmake,
+  pkg-config,
   makeWrapper,
   wasmtime,
   binaryen,
   wasm-tools,
   seedWasm ? fetchurl {
-    name = "tky-0.2.0.wasm";
+    name = "tky-0.3.0.wasm";
     urls = [
-      "https://tsukuyomi-wasm.totto2727.dev/v/0.2.0/tky.wasm"
-      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/0fd1b64655042f3007321fae0af3994e7c225d35/public/v/0.2.0/tky.wasm"
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0/tky.wasm"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/c264ebf3f9e01f7ebe3fa436c17a6e560af95017/public/v/0.3.0/tky.wasm"
     ];
-    hash = "sha256-4LOaqvGAjqFofUxzXSnrZB2vBDg0SQjpCWdMr+O//YI=";
+    hash = "sha256-wKLE7PdxMyciUqlORRBnaON3c9tI3zOX7VINDs5vjp8=";
   },
   seedC ? null,
   enableIbexBridge ? false,
@@ -41,7 +43,7 @@ let
 
   tkyWorkspaceBridges = rustPlatform.buildRustPackage {
     pname = "tky-workspace-bridges";
-    version = "0.2.0";
+    version = "0.3.0";
     src = cleanRoot;
     cargoLock = {
       lockFile = ./Cargo.lock;
@@ -116,6 +118,68 @@ let
     '';
   };
 
+  tkyTlsBridge = rustPlatform.buildRustPackage {
+    pname = "tky-tls-bridge";
+    version = "0.1.0";
+    src = lib.cleanSource ./crates/tky-tls-bridge;
+    cargoLock = {
+      lockFile = ./crates/tky-tls-bridge/Cargo.lock;
+    };
+    nativeBuildInputs = [
+      cmake
+      clang
+      pkg-config
+    ];
+    dontUseCmakeConfigure = true;
+    # Nixpkgs 26.05 sets AWS_LC_SYS_USE_SYSTEM=1 via setup hook; build aws-lc statically from source.
+    preBuild = ''
+      unset AWS_LC_SYS_USE_SYSTEM
+    '';
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      tls_archive="$(find target -path '*/release/libtky_tls_bridge.a' | head -n 1)"
+      test -n "$tls_archive"
+      cp -f "$tls_archive" "$out/lib/libtky_tls_bridge.a"
+      cp -f include/tky_tls_bridge.h "$out/include/"
+    '';
+  };
+
+  tkyClipboardBridge = rustPlatform.buildRustPackage {
+    pname = "tky-clipboard-bridge";
+    version = "0.1.0";
+    src = lib.cleanSource ./crates/tky-clipboard-bridge;
+    cargoLock = {
+      lockFile = ./crates/tky-clipboard-bridge/Cargo.lock;
+    };
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      cb_archive="$(find target -path '*/release/libtky_clipboard_bridge.a' | head -n 1)"
+      test -n "$cb_archive"
+      cp -f "$cb_archive" "$out/lib/libtky_clipboard_bridge.a"
+      cp -f include/tky_clipboard_bridge.h "$out/include/"
+    '';
+  };
+
+  tkyUnkernelBridge = rustPlatform.buildRustPackage {
+    pname = "tky-unkernel-bridge";
+    version = "0.1.0";
+    src = lib.cleanSource ./crates/tky-unkernel-bridge;
+    cargoLock = {
+      lockFile = ./crates/tky-unkernel-bridge/Cargo.lock;
+    };
+    nativeBuildInputs = [ clang ];
+    doCheck = false;
+    postInstall = ''
+      mkdir -p "$out/lib" "$out/include"
+      uk_archive="$(find target -path '*/release/libtky_unkernel_bridge.a' | head -n 1)"
+      test -n "$uk_archive"
+      cp -f "$uk_archive" "$out/lib/libtky_unkernel_bridge.a"
+      cp -f include/tky_unkernel_bridge.h "$out/include/"
+    '';
+  };
+
   optionalIbexAttrs = lib.optionalAttrs (enableIbexBridge && ibexSrc != null) {
     ibexBridge = rustPlatform.buildRustPackage {
       pname = "tky-ibex-bridge";
@@ -150,7 +214,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "tsukuyomi";
-  version = "0.2.0";
+  version = "0.3.0";
   src = cleanRoot;
 
   nativeBuildInputs = [
@@ -171,6 +235,9 @@ stdenv.mkDerivation {
     mkdir -p crates/tky-sqlite-bridge/target/release
     mkdir -p crates/tky-ui-layout-bridge/target/release
     mkdir -p crates/tky-wasmtime-bridge/target/release
+    mkdir -p crates/tky-tls-bridge/target/release
+    mkdir -p crates/tky-clipboard-bridge/target/release
+    mkdir -p crates/tky-unkernel-bridge/target/release
 
     ln -sfn ${tkyWorkspaceBridges}/lib/libtky_rt.a target/release/libtky_rt.a
     ln -sfn ${tkyWorkspaceBridges}/bin/tky-cranelift-emit target/release/tky-cranelift-emit
@@ -179,6 +246,9 @@ stdenv.mkDerivation {
     ln -sfn ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a crates/tky-ui-layout-bridge/target/release/libtky_ui_layout_bridge.a
     ln -sfn ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a crates/tky-wasmtime-bridge/target/release/libtky_wasmtime_bridge.a
     ln -sfn ${tkyWasmtimeBridge}/bin/tky-wasmtime-run crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run
+    ln -sfn ${tkyTlsBridge}/lib/libtky_tls_bridge.a crates/tky-tls-bridge/target/release/libtky_tls_bridge.a
+    ln -sfn ${tkyClipboardBridge}/lib/libtky_clipboard_bridge.a crates/tky-clipboard-bridge/target/release/libtky_clipboard_bridge.a
+    ln -sfn ${tkyUnkernelBridge}/lib/libtky_unkernel_bridge.a crates/tky-unkernel-bridge/target/release/libtky_unkernel_bridge.a
 
     ${lib.optionalString (enableIbexBridge && ibexSrc != null) ''
       mkdir -p crates/tky-ibex-bridge/target/release
@@ -198,7 +268,7 @@ stdenv.mkDerivation {
     ${
       if seedWasm != null then
         ''
-          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats ${seedWasm} -- emit-c "$PWD" "$stage_dir/seed.c"
+          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats --max-memory-mib 1024 ${seedWasm} -- emit-c "$PWD" "$stage_dir/seed.c"
           clang -std=c11 -O2 \
             -I "$TKY_RT_INCLUDE_DIR" \
             "$stage_dir/seed.c" \
@@ -255,16 +325,10 @@ stdenv.mkDerivation {
       ${lib.concatStringsSep " " linkExtraFlags} \
       -o "$stage_dir/bin/fsl-testgen-target-tky"
 
-    if ! "$stage_dir/bin/tky" build --no-cache --target wasm-core --release cmd/tky_wasm; then
-      "$stage_dir/bin/tky" build --no-cache --target wasm-core --release "$PWD"
+    if ! "$stage_dir/bin/tky" build --no-cache --target wasm-core --release cmd/tky_wasm -o "$stage_dir/wasm/tky.wasm"; then
+      "$stage_dir/bin/tky" build --no-cache --target wasm-core --release "$PWD" -o "$stage_dir/wasm/tky.wasm"
     fi
-    if [ -f cmd/tky_wasm/_build/wasm/tky.wasm ]; then
-      cp -f cmd/tky_wasm/_build/wasm/tky.wasm "$stage_dir/wasm/tky.wasm"
-    elif [ -f _build/wasm/tky.wasm ]; then
-      cp -f _build/wasm/tky.wasm "$stage_dir/wasm/tky.wasm"
-    elif [ -f _build/wasm/tsukuyomi.wasm ]; then
-      cp -f _build/wasm/tsukuyomi.wasm "$stage_dir/wasm/tky.wasm"
-    fi
+    test -f "$stage_dir/wasm/tky.wasm"
 
     runHook postBuild
   '';
@@ -304,6 +368,18 @@ stdenv.mkDerivation {
     install -m 0755 ${tkyWasmtimeBridge}/bin/tky-wasmtime-run "$share/crates/tky-wasmtime-bridge/bin/tky-wasmtime-run"
     install -m 0644 ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a "$share/crates/tky-wasmtime-bridge/target/release/libtky_wasmtime_bridge.a"
 
+    mkdir -p "$share/crates/tky-tls-bridge/include" "$share/crates/tky-tls-bridge/target/release"
+    install -m 0644 ${tkyTlsBridge}/include/tky_tls_bridge.h "$share/crates/tky-tls-bridge/include/"
+    install -m 0644 ${tkyTlsBridge}/lib/libtky_tls_bridge.a "$share/crates/tky-tls-bridge/target/release/libtky_tls_bridge.a"
+
+    mkdir -p "$share/crates/tky-clipboard-bridge/include" "$share/crates/tky-clipboard-bridge/target/release"
+    install -m 0644 ${tkyClipboardBridge}/include/tky_clipboard_bridge.h "$share/crates/tky-clipboard-bridge/include/"
+    install -m 0644 ${tkyClipboardBridge}/lib/libtky_clipboard_bridge.a "$share/crates/tky-clipboard-bridge/target/release/libtky_clipboard_bridge.a"
+
+    mkdir -p "$share/crates/tky-unkernel-bridge/include" "$share/crates/tky-unkernel-bridge/target/release"
+    install -m 0644 ${tkyUnkernelBridge}/include/tky_unkernel_bridge.h "$share/crates/tky-unkernel-bridge/include/"
+    install -m 0644 ${tkyUnkernelBridge}/lib/libtky_unkernel_bridge.a "$share/crates/tky-unkernel-bridge/target/release/libtky_unkernel_bridge.a"
+
     install -m 0755 "$stage_dir/bin/tky" "$out/libexec/tsukuyomi/tky"
     install -m 0755 "$stage_dir/bin/tkyx" "$out/libexec/tsukuyomi/tkyx"
     install -m 0755 "$stage_dir/bin/fsl-testgen-target-tky" "$out/bin/fsl-testgen-target-tky"
@@ -335,6 +411,9 @@ stdenv.mkDerivation {
       sqlite = tkySqliteBridge;
       uiLayout = tkyUiLayoutBridge;
       wasmtime = tkyWasmtimeBridge;
+      tls = tkyTlsBridge;
+      clipboard = tkyClipboardBridge;
+      unkernel = tkyUnkernelBridge;
     } // optionalIbexAttrs;
   };
 

@@ -1,0 +1,372 @@
+-- Connection info extraction with trusted-proxy CIDR checks and deterministic TestClient with cookie jar
+
+-- ---- Connection Info & Trusted-Proxy Client IP Extraction ----
+
+pub(all) record ConnInfo {
+  peerIp : String,
+  clientIp : String,
+  scheme : String,
+  host : @option.Option String,
+  trustedProxy : Bool
+}
+
+fn tcFindByte : String -> Int -> Int -> Int -> Int
+fn tcFindByte s target i n =
+  if i >= n then -1
+  else if @str.byteAt s i == target then i
+  else tcFindByte s target (i + 1) n
+
+fn tcParseTrustedCidrsLoop : Array String -> Int -> Int -> MutableArray @ip.Cidr -> Array @ip.Cidr
+fn tcParseTrustedCidrsLoop raws i n out =
+  if i >= n then @mutableArray.toArray out
+  else
+    let trimmed = @str.trim (@array.get raws i)
+    let _ =
+      if @str.len trimmed == 0 then ()
+      else
+        (
+          let c = @ip.parseCidr trimmed
+          @mutableArray.push out c
+        )
+          |> catch
+            | @ip.IpError { kind = _, message = _ } -> ()
+    tcParseTrustedCidrsLoop raws (i + 1) n out
+
+pub fn parseTrustedCidrs : Array String -> Array @ip.Cidr
+pub fn parseTrustedCidrs raws =
+  tcParseTrustedCidrsLoop raws 0 (@array.len raws) (@mutableArray.new ())
+
+fn tcIpAddrInCidrsLoop : @ip.IpAddr -> Array @ip.Cidr -> Int -> Int -> Bool
+fn tcIpAddrInCidrsLoop addr cidrs i n =
+  if i >= n then false
+  else if @ip.contains (@array.get cidrs i) addr then true
+  else tcIpAddrInCidrsLoop addr cidrs (i + 1) n
+
+pub fn isIpInCidrs : String -> Array @ip.Cidr -> Bool
+pub fn isIpInCidrs ipStr cidrs =
+  let trimmed = @str.trim ipStr
+  match @ip.parseResult trimmed with
+    | @result.Err _ -> false
+    | @result.Ok addr -> tcIpAddrInCidrsLoop addr cidrs 0 (@array.len cidrs)
+
+fn tcWalkXffRightToLeft : List String -> Int -> Array @ip.Cidr -> Int -> @option.Option String
+fn tcWalkXffRightToLeft parts i trustedCidrs cidrCount =
+  if i < 0 then
+    @option.None
+  else
+    let entry = @str.trim (@list.get parts i)
+    if @str.len entry == 0 then
+      tcWalkXffRightToLeft parts (i - 1) trustedCidrs cidrCount
+    else
+      match @ip.parseResult entry with
+        | @result.Err _ ->
+          tcWalkXffRightToLeft parts (i - 1) trustedCidrs cidrCount
+        | @result.Ok addr ->
+          if tcIpAddrInCidrsLoop addr trustedCidrs 0 cidrCount then
+            tcWalkXffRightToLeft parts (i - 1) trustedCidrs cidrCount
+          else
+            @option.Some entry
+
+pub fn extractClientIp : String -> Map String String -> Array @ip.Cidr -> (String, Bool)
+pub fn extractClientIp peerIp headers trustedCidrs =
+  if not (isIpInCidrs peerIp trustedCidrs) then
+    (peerIp, false)
+  else
+    let cidrCount = @array.len trustedCidrs
+    let fromXff =
+      match headerGet headers "x-forwarded-for" with
+        | @option.None -> @option.None
+        | @option.Some rawXff ->
+          let parts = @str.split rawXff ","
+          tcWalkXffRightToLeft parts (@list.len parts - 1) trustedCidrs cidrCount
+    match fromXff with
+      | @option.Some ip -> (ip, true)
+      | @option.None ->
+        match headerGet headers "x-real-ip" with
+          | @option.None -> (peerIp, true)
+          | @option.Some rawReal ->
+            let realTrimmed = @str.trim rawReal
+            match @ip.parseResult realTrimmed with
+              | @result.Ok _ -> (realTrimmed, true)
+              | @result.Err _ -> (peerIp, true)
+
+pub fn extractConnInfo : HttpRequest -> String -> Array @ip.Cidr -> String -> ConnInfo
+pub fn extractConnInfo req peerIp trustedCidrs defaultScheme =
+  let (clientIp, trusted) = extractClientIp peerIp req.headers trustedCidrs
+  let scheme =
+    if trusted then
+      match headerGet req.headers "x-forwarded-proto" with
+        | @option.None -> defaultScheme
+        | @option.Some rawProto ->
+          let parts = @str.split rawProto ","
+          if @list.len parts == 0 then defaultScheme
+          else
+            let first = asciiLower (@str.trim (@list.get parts 0))
+            if first == "http" || first == "https" then first
+            else defaultScheme
+    else
+      defaultScheme
+  ConnInfo {
+    peerIp = peerIp,
+    clientIp = clientIp,
+    scheme = scheme,
+    host = headerGet req.headers "host",
+    trustedProxy = trusted
+  }
+
+-- ---- TestClient Cookie Jar Helpers ----
+
+fn tcAllDigits : String -> Int -> Int -> Bool
+fn tcAllDigits s i n =
+  if i >= n then true
+  else
+    let b = @str.byteAt s i
+    if b >= 48 && b <= 57 then tcAllDigits s (i + 1) n
+    else false
+
+fn tcAllZeros : String -> Int -> Int -> Bool
+fn tcAllZeros s i n =
+  if i >= n then true
+  else if @str.byteAt s i == 48 then tcAllZeros s (i + 1) n
+  else false
+
+fn tcIsZeroOrNegInt : String -> Bool
+fn tcIsZeroOrNegInt s =
+  let n = @str.len s
+  if n == 0 then false
+  else if @str.byteAt s 0 == 45 then
+    n > 1 && tcAllDigits s 1 n
+  else
+    tcAllZeros s 0 n
+
+fn tcScanSetCookieAttrs : List String -> Int -> Int -> Bool -> Bool -> Bool -> (Bool, Bool, Bool)
+fn tcScanSetCookieAttrs parts i n sawMaxAge maxAgeDelete hasExpires1970 =
+  if i >= n then
+    (sawMaxAge, maxAgeDelete, hasExpires1970)
+  else
+    let attr = @str.trim (@list.get parts i)
+    let eqPos = tcFindByte attr 61 0 (@str.len attr)
+    if eqPos <= 0 then
+      tcScanSetCookieAttrs parts (i + 1) n sawMaxAge maxAgeDelete hasExpires1970
+    else
+      let attrKey = asciiLower (@str.trim (@str.slice attr 0 eqPos))
+      let attrVal = @str.trim (@str.slice attr (eqPos + 1) (@str.len attr))
+      if attrKey == "max-age" then
+        tcScanSetCookieAttrs parts (i + 1) n true (tcIsZeroOrNegInt attrVal) hasExpires1970
+      else if attrKey == "expires" then
+        let exp1970 = hasExpires1970 || @str.contains attrVal "1970"
+        tcScanSetCookieAttrs parts (i + 1) n sawMaxAge maxAgeDelete exp1970
+      else
+        tcScanSetCookieAttrs parts (i + 1) n sawMaxAge maxAgeDelete hasExpires1970
+
+fn tcApplySingleSetCookie : MutableMap String String -> String -> Unit
+fn tcApplySingleSetCookie jar rawLine =
+  let line = @str.trim rawLine
+  if @str.len line == 0 then ()
+  else
+    let parts = @str.split line ";"
+    if @list.len parts == 0 then ()
+    else
+      let nameVal = @str.trim (@list.get parts 0)
+      let eqPos = tcFindByte nameVal 61 0 (@str.len nameVal)
+      if eqPos <= 0 then ()
+      else
+        let name = @str.trim (@str.slice nameVal 0 eqPos)
+        let value = @str.trim (@str.slice nameVal (eqPos + 1) (@str.len nameVal))
+        if @str.len name == 0 then ()
+        else
+          let (sawMaxAge, maxAgeDelete, hasExpires1970) =
+            tcScanSetCookieAttrs parts 1 (@list.len parts) false false false
+          let shouldDelete =
+            if sawMaxAge then maxAgeDelete
+            else (@str.len value == 0 && hasExpires1970)
+          if shouldDelete then
+            @mutableMap.remove jar name
+          else
+            @mutableMap.set jar name value
+
+fn tcApplySetCookiesLoop : MutableMap String String -> List String -> Int -> Int -> Unit
+fn tcApplySetCookiesLoop jar lines i n =
+  if i >= n then ()
+  else
+    let _ = tcApplySingleSetCookie jar (@list.get lines i)
+    tcApplySetCookiesLoop jar lines (i + 1) n
+
+fn tcApplySetCookies : MutableMap String String -> String -> Unit
+fn tcApplySetCookies jar rawHeader =
+  let lines = @str.split rawHeader "\n"
+  tcApplySetCookiesLoop jar lines 0 (@list.len lines)
+
+fn tcUpdateCookieJar : MutableMap String String -> HttpResponse -> Unit
+fn tcUpdateCookieJar jar resp =
+  match headerGet resp.headers "set-cookie" with
+    | @option.None -> ()
+    | @option.Some rawSetCookie -> tcApplySetCookies jar rawSetCookie
+
+fn tcCopyHeadersLoop : Map String String -> List String -> Int -> Int -> MutableMap String String -> Unit
+fn tcCopyHeadersLoop src ks i n dst =
+  if i >= n then ()
+  else
+    let k = @list.get ks i
+    let _ = @mutableMap.set dst (asciiLower k) (@map.getOr src k "")
+    tcCopyHeadersLoop src ks (i + 1) n dst
+
+fn tcFormatCookieHeaderLoop : Map String String -> List String -> Int -> Int -> MutableBuffer -> String
+fn tcFormatCookieHeaderLoop cookies ks i n buf =
+  if i >= n then @mutableBuffer.toString buf
+  else
+    let k = @list.get ks i
+    let v = @map.getOr cookies k ""
+    let _ = if i > 0 then @mutableBuffer.pushStr buf "; " else ()
+    let _ = @mutableBuffer.pushStr buf k
+    let _ = @mutableBuffer.pushByte buf 61
+    let _ = @mutableBuffer.pushStr buf v
+    tcFormatCookieHeaderLoop cookies ks (i + 1) n buf
+
+fn tcFormatCookieHeader : MutableMap String String -> String
+fn tcFormatCookieHeader jar =
+  let snap = @mutableMap.toMap jar
+  let ks = @map.keys snap
+  tcFormatCookieHeaderLoop snap ks 0 (@list.len ks) (@mutableBuffer.new ())
+
+fn tcPrepareRequestHeaders : TestClient -> Map String String -> Map String String
+fn tcPrepareRequestHeaders client headers =
+  let merged = @mutableMap.new ()
+  let defKeys = @map.keys client.config.defaultHeaders
+  let _ = tcCopyHeadersLoop client.config.defaultHeaders defKeys 0 (@list.len defKeys) merged
+  let reqKeys = @map.keys headers
+  let _ = tcCopyHeadersLoop headers reqKeys 0 (@list.len reqKeys) merged
+  let mergedMap = @mutableMap.toMap merged
+  if client.config.persistCookies && @mutableMap.len client.cookieJar > 0 then
+    match @map.getOpt mergedMap "cookie" with
+      | @option.Some _ -> mergedMap
+      | @option.None -> @map.set mergedMap "cookie" (tcFormatCookieHeader client.cookieJar)
+  else
+    mergedMap
+
+-- ---- TestClient ----
+
+pub(all) record TestClientConfig {
+  persistCookies : Bool,
+  defaultHeaders : Map String String
+}
+
+pub fn defaultTestClientConfig : Unit -> TestClientConfig
+pub fn defaultTestClientConfig () =
+  TestClientConfig {
+    persistCookies = true,
+    defaultHeaders = @map.empty ()
+  }
+
+pub(all) record TestClient {
+  router : HttpRouter,
+  config : TestClientConfig,
+  cookieJar : MutableMap String String
+}
+
+pub(all) record TestTraceResult {
+  response : HttpResponse,
+  exportedSpans : Array @otel.Span,
+  activeSpanDepth : Int,
+  prometheusMetrics : String
+}
+
+pub fn testClientWithConfig : HttpRouter -> TestClientConfig -> TestClient
+pub fn testClientWithConfig router config =
+  TestClient {
+    router = router,
+    config = config,
+    cookieJar = @mutableMap.new ()
+  }
+
+pub fn testClientNew : HttpRouter -> TestClient
+pub fn testClientNew router =
+  testClientWithConfig router (defaultTestClientConfig ())
+
+pub fn testClientCookies : TestClient -> Map String String
+pub fn testClientCookies client =
+  @mutableMap.toMap client.cookieJar
+
+pub fn testClientClearCookies : TestClient -> Unit
+pub fn testClientClearCookies client =
+  @mutableMap.clear client.cookieJar
+
+pub fn testRequest : TestClient -> HttpMethod -> String -> Map String String -> String -> HttpResponse
+pub fn testRequest client method rawPath headers body =
+  let reqHeaders = tcPrepareRequestHeaders client headers
+  let req = makeRequest method rawPath reqHeaders body
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let resp =
+    (
+      routerServe client.router req
+        |> catch
+          | HttpServerError { kind = _, status, message } ->
+            responseText status message
+    )
+      |> Effect.provide baseLayer
+  let _ =
+    if client.config.persistCookies then
+      tcUpdateCookieJar client.cookieJar resp
+    else ()
+  resp
+
+pub fn testRequestWithTrace : TestClient -> HttpMethod -> String -> Map String String -> String -> TestTraceResult
+pub fn testRequestWithTrace client method rawPath headers body =
+  let reqHeaders = tcPrepareRequestHeaders client headers
+  let req = makeRequest method rawPath reqHeaders body
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let res =
+    (
+      let resp =
+        routerServe client.router req
+          |> catch
+            | HttpServerError { kind = _, status, message } ->
+              responseText status message
+      let spans = @otel.Tracer.exportedSpans ()
+      let depth = @otel.Tracer.activeDepth ()
+      let prom = @metrics.Metrics.renderPrometheus ()
+      TestTraceResult {
+        response = resp,
+        exportedSpans = spans,
+        activeSpanDepth = depth,
+        prometheusMetrics = prom
+      }
+    )
+      |> Effect.provide baseLayer
+  let _ =
+    if client.config.persistCookies then
+      tcUpdateCookieJar client.cookieJar res.response
+    else ()
+  res
+
+pub fn testGet : TestClient -> String -> HttpResponse
+pub fn testGet client rawPath =
+  testRequest client GET rawPath (@map.empty ()) ""
+
+pub fn testPost : TestClient -> String -> String -> HttpResponse
+pub fn testPost client rawPath body =
+  testRequest client POST rawPath (@map.empty ()) body
+
+pub fn testPostJson : TestClient -> String -> String -> HttpResponse
+pub fn testPostJson client rawPath jsonBody =
+  testRequest client POST rawPath (@map.fromList [("content-type", "application/json")]) jsonBody
+
+pub fn testPut : TestClient -> String -> String -> HttpResponse
+pub fn testPut client rawPath body =
+  testRequest client PUT rawPath (@map.empty ()) body
+
+pub fn testPatch : TestClient -> String -> String -> HttpResponse
+pub fn testPatch client rawPath body =
+  testRequest client PATCH rawPath (@map.empty ()) body
+
+pub fn testDelete : TestClient -> String -> HttpResponse
+pub fn testDelete client rawPath =
+  testRequest client DELETE rawPath (@map.empty ()) ""

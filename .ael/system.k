@@ -1026,6 +1026,9 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.glob("std/cache/weighted_cache_lru_ttl.fsl", "Formal FSL 5 weighted cache LRU/TTL spec"),
         impl.glob("std/http_tls/http_client_security_guard.fsl", "Formal FSL 5 HTTP/TLS client security guard spec"),
         impl.glob("std/http_server/http2_frame_dos_guard.fsl", "Formal FSL 5 HTTP/2 DoS guard spec"),
+        impl.glob("std/http_server/std_http_websocket.fsl", "Formal FSL 5 RFC 6455 WebSocket lifecycle spec"),
+        impl.glob("std/http_server/std_http_conditional_cache.fsl", "Formal FSL 5 HTTP conditional cache and compression spec"),
+        impl.glob("std/http_server/std_http_security_pipeline.fsl", "Formal FSL 5 HTTP security gate pipeline spec"),
     ]
     verified_by = [
         impl.file("std/http_server/std_http_router_middleware.fsl", "FSL 5 HTTP router middleware proof"),
@@ -1045,6 +1048,12 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("std/resilience/p2c_compat_test.tky", "P2-C integration tests"),
         impl.file("std/resilience/p2c_pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
         impl.file("std/http_server/http_server_test.tky", "@http_server unit tests"),
+        impl.file("std/http_server/http_security_test.tky", "@http_server security and JWT/JWKS tests"),
+        impl.file("std/http_server/http_perf_ops_test.tky", "@http_server performance and ops middleware tests"),
+        impl.file("std/http_server/http_helpers_test.tky", "@http_server HTTP helper module tests"),
+        impl.file("std/http_server/std_http_websocket.fsl", "FSL 5 WebSocket lifecycle proof"),
+        impl.file("std/http_server/std_http_conditional_cache.fsl", "FSL 5 HTTP conditional cache proof"),
+        impl.file("std/http_server/std_http_security_pipeline.fsl", "FSL 5 HTTP security gate pipeline proof"),
         impl.file("std/metrics/metrics_test.tky", "@metrics unit tests"),
         impl.file("std/otel/otel_test.tky", "@otel unit tests"),
         impl.file("std/rpc/rpc_test.tky", "@rpc unit tests"),
