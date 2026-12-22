@@ -202,6 +202,8 @@ The deterministic `std/random.SeededLayer` allocates fresh state from seed 42 ea
 
 Function unification could erase nested callback effects. The checker compares the error and capability rows on callback types. It preserves initializer effects even for discarded bindings and checks top-level values, `requires`, `ensures`, `where` predicates and `comptime` arguments for purity. The test runner supplies `Test` for assertions and failure. The fixture helper `@oracle.expectSome` also requires `Test` because a missing value fails its test.
 
+Both `@option.expectSome` and `@oracle.expectSome` were checked in ordinary program packages. For each helper, checks rejected an inferred main row, an explicit `Test` row on main, a pure function, a call through a helper declaring `Test`, a layer for the built-in capability and a user-defined capability of the same name. All 12 examples reported `TKY-EFF-002`. A layer for the built-in also reported `TKY-EFF-003`. The control programs using `@option.getOrElse` passed.
+
 `@mut.withLocalMut` discharges local mutation only after checking for captured outer mutable state and for escaping mutable values, including nested types. Shared mutable state requires an explicit capability. Async operations need `Async` in addition to callback requirements.
 
 Foreign functions require explicit capabilities even when errors are declared. The six ABI names are `c`, `rust`, `ts`, `go`, `swift` and `kotlin`. The web and Wasm modes are targets. A focused typecheck tried each ABI under `web`, `wasm-core`, `wasm-jspi` and `wasm-cm`. All 24 declarations lacking a capability were rejected.
