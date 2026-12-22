@@ -2,7 +2,7 @@
 
 Static documentation site built with pure Tsukuyomi (`docs-site/*.tky`) and `tky doc --html`.
 
-## Build & Verify
+## Usage
 
 From the repository root (with prebuilt `_build/bin/tky` and native runtime artifacts available):
 
@@ -10,13 +10,63 @@ From the repository root (with prebuilt `_build/bin/tky` and native runtime arti
 vp run docs:build
 ```
 
-This command cleans `docs-site/_site`, renders the guide pages (`13` pages + `assets/docs.css`, `assets/docs.js`, `search-index.json`), generates the 3-column `std/` API reference (`docs-site/_site/api/`, using relative `TKY_STD_DIR=std` so no local filesystem paths leak into output), and runs `node docs-site/verify_docs_site.mjs`.
+The build replaces `docs-site/_site`. It generates 13 guides and the standard library API reference under `api/`.
+It also compiles the [search island](search/main.tky), checks its Node bindings and gzip size, and verifies the generated links.
+
+Serve the output at the site root with clean HTML routes. For example, `/getting-started` resolves to `getting-started.html`.
+Keep `_headers` with the site. Only the content-addressed files under `assets/` and `api/assets/` receive immutable cache headers.
+The guide uses `{theme,docs}.<hash>.{css,js}`. The API uses `{theme,doc}.<hash>.{css,js}`.
+
+The browser loads `/islands/boot.mjs` on each page. Focus the search input to load `search.mjs` and `search.wasm`.
+Both search forms use the same ranking function. The JavaScript fallback also works while Wasm loads.
+Serve Wasm with the `application/wasm` MIME type. The CSP permits Wasm compilation with `'wasm-unsafe-eval'`.
 
 To regenerate only the API reference:
 
 ```sh
 vp run docs:api
 ```
+
+## URL format and API mount
+
+The build reads `TKY_DOC_URL_FORMAT` and `TKY_DOC_PREFIX` once for both generators.
+The defaults are `clean` and `/api`. The API mount must be a non-root path without a trailing slash.
+
+| Format | Guide link | Output path |
+| --- | --- | --- |
+| `clean` | `/stdlib` | `stdlib.html` |
+| `html` | `/stdlib.html` | `stdlib.html` |
+| `slash` | `/stdlib/` | `stdlib/index.html` |
+
+For example, build directory links and mount the API at `/reference/v1` with this command.
+
+```sh
+TKY_DOC_URL_FORMAT=slash TKY_DOC_PREFIX=/reference/v1 vp run --no-cache docs:build
+```
+
+The verifier checks the generated files, navigation, Markdown links, search results and API backlinks.
+The [docgen route group](../compiler/docgen/routes.md) also serves individual documents and assets in memory.
+Hosts can supply `@ui_web.UrlFormat` to `pageUrl`, `pagePath` and `pagePrefix` independently of the build command.
+
+## Browser test
+
+After `vp run docs:build`, run these commands from the repository root with the same compiler environment.
+The test uses a separate output directory so the fixture stays out of the deployment.
+
+```sh
+./_build/bin/tky build --target wasm-core --emit-js docs-site/search/mirror
+mkdir -p _build/browser/islands
+cp docs-site/search/browser.html docs-site/search/browser.mjs _build/browser/
+cp std/ui_web/boot.mjs docs-site/search/_build/wasm/search.mjs docs-site/search/_build/wasm/search.wasm _build/browser/islands/
+cp docs-site/search/mirror/_build/wasm/mirror.mjs docs-site/search/mirror/_build/wasm/mirror.wasm _build/browser/islands/
+python3 -m http.server 8080 --bind 127.0.0.1 --directory _build/browser
+```
+
+Open <http://127.0.0.1:8080/browser.html>. The fixture shows `PASS` after the shared and separate Wasm instances release all allocations.
+
+## API
+
+See the [island bridge](../std/ui_web/islands.md) for the browser hooks and context format.
 
 ## Deploy
 
