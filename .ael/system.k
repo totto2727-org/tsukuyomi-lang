@@ -515,6 +515,7 @@ impl.Bind(ref.invariant("perceus_rc_safety_and_zero_leak")) {
 
 impl.Bind(ref.component("tky_optional_bridges")) {
     owns = [
+        impl.glob("bridges/host_lifecycle.fsl", "Swift and Kotlin host lifecycle specification"),
         impl.glob("bridges/swift/**", "Swift 6.3 zero-copy IBSL v1 bridge"),
         impl.glob("bridges/kotlin/**", "Kotlin/JNI DirectByteBuffer bridge and pthread trampoline"),
         impl.glob("crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
