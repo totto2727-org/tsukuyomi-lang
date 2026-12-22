@@ -5,6 +5,11 @@ chunked data-parallel primitives guarded against `@fiber_local` capture.
 
 ## Key APIs
 
+- `get`, `set` and `slice` return `Option`. An invalid index or half-open range yields `None`.
+  Use `getOr` for an explicit default or `at` when the index is proved in bounds.
+  The discouraged `unsafeGet`, `unsafeSet` and `unsafeSlice` alternatives trap on invalid inputs.
+- `@mutableArray.withCapacity` creates an empty array. A negative reservation hint or a hint above 16,777,216 acts as zero,
+  as it does for mutable maps, sets and buffers.
 - `tabulate`, `map`, `mapWithIndex`, `concatChunks`.
 - `parallelFill`, `parallelMap`, `parallelMapWithIndex` and explicit
   `*Chunked` variants with sequential fallback below threshold and structured

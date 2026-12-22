@@ -2627,7 +2627,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     .load(types::I64, MachMemFlags::trusted(), obj, 32);
                 self.store_primitive(dst, TKY_TAG_INT, len);
             }
-            BuiltinOp::SlabGet => {
+            BuiltinOp::SlabGet | BuiltinOp::SlabUnsafeGet => {
                 let obj = self.load_i64(args[0]);
                 let idx = self.load_i64(args[1]);
                 if !unchecked {
@@ -2657,7 +2657,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     .load(types::I64, MachMemFlags::trusted(), obj, 24);
                 self.store_primitive(dst, TKY_TAG_INT, len);
             }
-            BuiltinOp::MutBufByteAt => {
+            BuiltinOp::MutBufByteAt | BuiltinOp::MutBufUnsafeByteAt => {
                 let obj = self.load_i64(args[0]);
                 let idx = self.load_i64(args[1]);
                 if !unchecked {
@@ -2679,7 +2679,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let b64 = self.builder.ins().uextend(types::I64, b8);
                 self.store_primitive(dst, TKY_TAG_INT, b64);
             }
-            BuiltinOp::StrByteAt => {
+            BuiltinOp::StrByteAt | BuiltinOp::StrUnsafeByteAt => {
                 let obj = self.load_i64(args[0]);
                 let idx = self.load_i64(args[1]);
                 if !unchecked {
@@ -2700,7 +2700,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let b64 = self.builder.ins().uextend(types::I64, b8);
                 self.store_primitive(dst, TKY_TAG_INT, b64);
             }
-            BuiltinOp::MutBufSetByte => {
+            BuiltinOp::MutBufSetByte | BuiltinOp::MutBufUnsafeSetByte => {
                 let obj = self.load_i64(args[0]);
                 let idx = self.load_i64(args[1]);
                 let val = self.load_i64(args[2]);
@@ -2730,7 +2730,10 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                     .load(types::I64, MachMemFlags::trusted(), obj, 24);
                 self.store_primitive(dst, TKY_TAG_INT, len);
             }
-            BuiltinOp::ArrayGet | BuiltinOp::MutArrayGet => {
+            BuiltinOp::ArrayGet
+            | BuiltinOp::ArrayUnsafeGet
+            | BuiltinOp::MutArrayGet
+            | BuiltinOp::MutArrayUnsafeGet => {
                 let obj = self.load_i64(args[0]);
                 let idx = self.load_i64(args[1]);
                 if !unchecked {
@@ -2738,7 +2741,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         .builder
                         .ins()
                         .load(types::I64, MachMemFlags::trusted(), obj, 24);
-                    let ks = if matches!(builtin, BuiltinOp::ArrayGet) {
+                    let ks = if matches!(builtin, BuiltinOp::ArrayGet | BuiltinOp::ArrayUnsafeGet) {
                         "Array"
                     } else {
                         "MutableArray"
@@ -2754,7 +2757,27 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let dp = self.local_ptr(dst);
                 self.call_retain_into(dp, slot);
             }
-            BuiltinOp::MutArraySet => {
+            BuiltinOp::ListUnsafeGet => {
+                let obj = self.load_i64(args[0]);
+                let idx = self.load_i64(args[1]);
+                if !unchecked {
+                    let len32 =
+                        self.builder
+                            .ins()
+                            .load(types::I32, MachMemFlags::trusted(), obj, 24);
+                    let len = self.builder.ins().uextend(types::I64, len32);
+                    let kp = self.string_literal_ptr("List");
+                    let trap =
+                        self.get_extern_fref("tky_bounds_trap", &[p, types::I64, types::I64], None);
+                    emit_bounds_check(self.builder, trap, kp, idx, len);
+                }
+                let off = self.builder.ins().imul_imm_s(idx, 16);
+                let base = self.builder.ins().iadd_imm_s(obj, 32);
+                let slot = self.builder.ins().iadd(base, off);
+                let dp = self.local_ptr(dst);
+                self.call_retain_into(dp, slot);
+            }
+            BuiltinOp::MutArraySet | BuiltinOp::MutArrayUnsafeSet => {
                 let obj = self.load_i64(args[0]);
                 let idx = self.load_i64(args[1]);
                 if !unchecked {
@@ -4921,6 +4944,454 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let bits = self.builder.ins().band(bits64, mask);
                 self.store_primitive(dst, TKY_TAG_F32, bits);
             }
+            BuiltinOp::ArrayGetOr => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_array_get_or", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::ArrayUnsafeGet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref =
+                    self.get_extern_fref("tky_cl_array_unsafe_get", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::ArraySetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_array_set_opt", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::ArrayUnsafeSet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_array_unsafe_set", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::ArraySliceOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_slice_opt",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::ArraySliceClamped => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_slice_clamped",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::ArrayUnsafeSlice => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_array_unsafe_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::ListGetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_list_get_opt", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::ListGetOr => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref = self.get_extern_fref("tky_cl_list_get_or", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::ListUnsafeGet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref =
+                    self.get_extern_fref("tky_cl_list_unsafe_get", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::SlabGetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref("tky_cl_slab_get_opt", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::SlabGetOr => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let def = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_slab_get_or",
+                    &[p, types::I64, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, idx, def]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::SlabUnsafeGet => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_slab_unsafe_get",
+                    &[p, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, idx]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::MutArrayGetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_array_get_opt", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::MutArrayGetOr => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_array_get_or", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::MutArrayUnsafeGet => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_array_unsafe_get", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::MutArraySetOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_array_set_opt", &[p, p, types::I64, p], None);
+                self.builder.ins().call(fref, &[d, a0, idx, a2]);
+            }
+            BuiltinOp::MutArrayUnsafeSet => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let a2 = self.local_ptr(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_array_unsafe_set", &[p, types::I64, p], None);
+                self.builder.ins().call(fref, &[a0, idx, a2]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutMapWithCapacity => {
+                let d = self.local_ptr(dst);
+                let cap = self.load_i64(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_map_with_capacity", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, cap]);
+            }
+            BuiltinOp::MutSetWithCapacity => {
+                let d = self.local_ptr(dst);
+                let cap = self.load_i64(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_set_with_capacity", &[p, types::I64], None);
+                self.builder.ins().call(fref, &[d, cap]);
+            }
+            BuiltinOp::MutBufByteAtOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref =
+                    self.get_extern_fref("tky_cl_mut_buf_byte_at_opt", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::MutBufByteAtOr => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let def = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_byte_at_or",
+                    &[p, types::I64, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, idx, def]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::MutBufUnsafeByteAt => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_unsafe_byte_at",
+                    &[p, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, idx]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::MutBufSetByteOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let val = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_set_byte_opt",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, idx, val]);
+            }
+            BuiltinOp::MutBufUnsafeSetByte => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let val = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_unsafe_set_byte",
+                    &[p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[a0, idx, val]);
+                self.store_unit(dst);
+            }
+            BuiltinOp::MutBufSliceOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_slice_opt",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::MutBufSliceClamped => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_slice_clamped",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::MutBufUnsafeSlice => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let s = self.load_i64(args[1]);
+                let e = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_mut_buf_unsafe_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, s, e]);
+            }
+            BuiltinOp::StrByteAtOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref =
+                    self.get_extern_fref("tky_cl_str_byte_at_opt", &[p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, idx]);
+            }
+            BuiltinOp::StrByteAtOr => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let def = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_str_byte_at_or",
+                    &[p, types::I64, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, idx, def]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::StrUnsafeByteAt => {
+                let a0 = self.local_ptr(args[0]);
+                let idx = self.load_i64(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_str_unsafe_byte_at",
+                    &[p, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, idx]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::StrSliceOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let start = self.load_i64(args[1]);
+                let end = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_str_slice_opt",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, start, end]);
+            }
+            BuiltinOp::StrSliceClamped => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let start = self.load_i64(args[1]);
+                let end = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_str_slice_clamped",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, start, end]);
+            }
+            BuiltinOp::StrUnsafeSlice => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let start = self.load_i64(args[1]);
+                let end = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_str_unsafe_slice",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, start, end]);
+            }
+            BuiltinOp::StrParseIntOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_str_parse_int_opt", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::StrParseIntOr => {
+                let a0 = self.local_ptr(args[0]);
+                let def = self.load_i64(args[1]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_str_parse_int_or",
+                    &[p, types::I64],
+                    Some(types::I64),
+                );
+                let call = self.builder.ins().call(fref, &[a0, def]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::StrUnsafeParseInt => {
+                let a0 = self.local_ptr(args[0]);
+                let fref =
+                    self.get_extern_fref("tky_cl_str_unsafe_parse_int", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let val = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, val);
+            }
+            BuiltinOp::F64ParseOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f64_parse_opt", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::F64UnsafeParse => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f64_unsafe_parse", &[p], Some(types::F64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let v = self.builder.inst_results(call)[0];
+                let bits = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), v);
+                self.store_primitive(dst, TKY_TAG_F64, bits);
+            }
+            BuiltinOp::F32ParseOpt => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f32_parse_opt", &[p, p], None);
+                self.builder.ins().call(fref, &[d, a0]);
+            }
+            BuiltinOp::F32UnsafeParse => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_f32_unsafe_parse", &[p], Some(types::F32));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let v = self.builder.inst_results(call)[0];
+                let bits32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), v);
+                let bits64 = self.builder.ins().uextend(types::I64, bits32);
+                self.store_primitive(dst, TKY_TAG_F32, bits64);
+            }
+            BuiltinOp::IntWrappingShl => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let shift = self.load_i64(args[1]);
+                let mode = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_int_wrapping_shl",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, shift, mode]);
+            }
+            BuiltinOp::IntWrappingShr => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let shift = self.load_i64(args[1]);
+                let mode = self.load_i64(args[2]);
+                let fref = self.get_extern_fref(
+                    "tky_cl_int_wrapping_shr",
+                    &[p, p, types::I64, types::I64],
+                    None,
+                );
+                self.builder.ins().call(fref, &[d, a0, shift, mode]);
+            }
+            BuiltinOp::IntUnsafeDiv => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let mode = self.load_i64(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_int_unsafe_div", &[p, p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, a1, mode]);
+            }
+            BuiltinOp::IntUnsafeMod => {
+                let d = self.local_ptr(dst);
+                let a0 = self.local_ptr(args[0]);
+                let a1 = self.local_ptr(args[1]);
+                let mode = self.load_i64(args[2]);
+                let fref =
+                    self.get_extern_fref("tky_cl_int_unsafe_mod", &[p, p, p, types::I64], None);
+                self.builder.ins().call(fref, &[d, a0, a1, mode]);
+            }
         }
     }
 
@@ -5154,12 +5625,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                             self.builder.ins().brif(is_ovf, ovf_blk, &[], cmp_blk, &[]);
                             self.builder.switch_to_block(ovf_blk);
                             self.builder.seal_block(ovf_blk);
-                            if is_div {
-                                self.emit_num_div_trap();
+                            let ovf_v = if is_div {
+                                self.builder.ins().iconst(wty, min_val)
                             } else {
-                                let z = self.builder.ins().iconst(wty, 0);
-                                self.builder.ins().jump(done_blk, &[z.into()]);
-                            }
+                                self.builder.ins().iconst(wty, 0)
+                            };
+                            self.builder.ins().jump(done_blk, &[ovf_v.into()]);
                             self.builder.switch_to_block(cmp_blk);
                             self.builder.seal_block(cmp_blk);
                             let q = if is_div {

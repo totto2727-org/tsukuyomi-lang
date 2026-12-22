@@ -39,6 +39,9 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 
 ## Core invariants
 
+- Keep pure signatures deterministic. Declare capabilities and errors on foreign operations and callbacks. Use persistent collections or `@mut.withLocalMut` only for scratch state whose captures and results contain no mutable or fiber-local state. Require `Mut` for externally observable mutation.
+- Expose partial operations through `Option`, `Result`, a typed error, or a proved precondition. Use `getOr` for an explicit default and `at` only with proven bounds. Keep trapping escape hatches under discouraged `unsafe*` names. The `no-unsafe-api` lint requires a local audit reason for any suppression.
+- Treat `withCapacity` as a reservation hint for mutable arrays, maps, sets and buffers. Negative hints and hints above 16,777,216 mean zero, and every new collection starts empty.
 - Link optional native bridges selectively only when imported; keep them out of `libtky_rt.a` and pure `tky.wasm`.
 - Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native, Cranelift, Wasmtime, and foreign bridges.
 - Keep `todo` release-gated: `TKY-TODO-001` warns in dev/check, traps at runtime in dev, and hard-fails `tky build --release` (native and Wasm).

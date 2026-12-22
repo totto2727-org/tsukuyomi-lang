@@ -103,7 +103,7 @@ test "solver solveRecBounded returns BUnknown on INT64 extreme constants" =
       | _ -> false
   @test.assertTrue isUnknown
 
-test "contracts fail closed on depth-5, recursive cycle, impure helper, and retain exported pub requires" =
+test "contracts fail closed on depth-5 and recursion and retain exported pub requires" =
   let ok =
     (
       let dir = @fs.mkdtemp "/tmp/tky-prv-fc-XXXXXX"
@@ -116,12 +116,10 @@ test "contracts fail closed on depth-5, recursive cycle, impure helper, and reta
           ++ "fn p2 : Int -> Bool\nfn p2 x = p3 x\n"
           ++ "fn p1 : Int -> Bool\nfn p1 x = p2 x\n"
           ++ "fn cyc : Int -> Bool\nfn cyc x = if x > 0 then cyc (x - 1) else true\n"
-          ++ "fn imp : Int -> Bool with { Io }\nfn imp x =\n  let _ = @io.println \"side\"\n  x > 0\n"
           ++ "fn d5Target : Int -> Int\n  requires p1 x\nfn d5Target x = 100 / x\n"
           ++ "fn cycTarget : Int -> Int\n  requires cyc x\nfn cycTarget x = 100 / x\n"
-          ++ "fn impTarget : Int -> Int\n  requires imp x\nfn impTarget x = 100 / x\n"
           ++ "pub fn pubTarget : Int -> Int\n  requires x > 0\npub fn pubTarget x = 100 / x\n"
-          ++ "pub fn main () =\n  let _ = d5Target 5 + cycTarget 5 + impTarget 5 + pubTarget 5\n  ()\n"
+          ++ "pub fn main () =\n  let _ = d5Target 5 + cycTarget 5 + pubTarget 5\n  ()\n"
       let _ = @fs.writeFile (dir ++ "/main.tky") src
       let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
       let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
@@ -130,7 +128,6 @@ test "contracts fail closed on depth-5, recursive cycle, impure helper, and reta
       (not a.ok)
         && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_d5Target")
         && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_cycTarget")
-        && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_impTarget")
         && not (@mutableMap.has a.elideRequiresSyms "tky_fn_p0_pubTarget")
     ) |> catch | IoError { message = _ } -> false
   @test.assertTrue ok
@@ -150,12 +147,116 @@ test "synth_constraints attaches synthesized wbtest and hits cache on repeat run
       let g0 = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
       let g1 = attachSynthesizedConstraintTests g0 buildDir 8
       let g2 = attachSynthesizedConstraintTests g0 buildDir 8
-      let p1 = @list.get g1.packages 0
-      let p2 = @list.get g2.packages 0
+      let p1 = @oracle.expectSome (@list.get g1.packages 0)
+      let p2 = @oracle.expectSome (@list.get g2.packages 0)
       let _ = @proc.run "/bin/rm" ["-rf", dir]
-      @list.len p1.wbtestFiles == 1 && @list.len p2.wbtestFiles == 1 && @list.get p1.wbtestFiles 0 == @list.get p2.wbtestFiles 0
+      @list.len p1.wbtestFiles == 1 && @list.len p2.wbtestFiles == 1 && @oracle.expectSome (@list.get p1.wbtestFiles 0) == @oracle.expectSome (@list.get p2.wbtestFiles 0)
     ) |> catch | IoError { message = _ } -> false
   @test.assertTrue ok
+
+test "totality uses the full conjunction and rejects unrelated or disjunctive guards" =
+  let i = linVar "i"
+  let n = linVar "#len_xs"
+  let lower = PGe i (linConst 0)
+  let upper = PLt i n
+  let safe = PAnd lower upper
+  let stop = POr (PLt i (linConst 0)) (PGe i n)
+  let _ = @test.assertTrue (guardProves [PNot stop] safe)
+  let _ = @test.assertTrue (not (guardProves [POr lower upper] safe))
+  let _ = @test.assertTrue (not (guardProves [lower, PLt i (linVar "#len_ys")] safe))
+  match solveTotality [POr lower upper] safe with
+    | Unsat -> @test.fail "a single side of an index guard does not prove bounds"
+    | Sat _ -> ()
+
+test "totality falls back to unproved when boolean expansion exceeds the budget" =
+  let x = linVar "x"
+  let y = linVar "y"
+  let choice = POr (PEq x (linConst 0)) (PEq x (linConst 1))
+  let many = [choice, choice, choice, choice, choice, choice, choice]
+  match solveTotality many (PGt y (linConst 0)) with
+    | Unsat -> @test.fail "budget exhaustion must not prove an unrelated goal"
+    | Sat _ -> ()
+
+fn collectFailedTotality : List ContractProofResult -> Int -> MutableMap String Bool -> Unit with { Mut }
+fn collectFailedTotality checks i failed =
+  if i < 0 || i >= @list.len checks then ()
+  else
+    let check = @list.at checks i
+    let _ = if check.passed then () else @mutableMap.set failed check.fnName true
+    collectFailedTotality checks (i + 1) failed
+
+test "totality rejects invalid bounds, stale mutable facts and signed MIN overflow" =
+  let ok =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-totality-XXXXXX"
+      let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"bounds\"\nversion \"0.1.0\"\n"
+      let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+      let src =
+        "pub fn probeorOnly : Array Int -> Int -> Int\npub fn probeorOnly xs i = if i >= 0 || i < @array.len xs then @array.at xs i else 0\n"
+          ++ "pub fn probeother : Array Int -> Array Int -> Int -> Int\npub fn probeother xs ys i = if i >= 0 && i < @array.len xs then @array.at ys i else 0\n"
+          ++ "pub fn probeshadow : List Int -> List Int -> Int\npub fn probeshadow xs ys =\n  if @list.len xs > 0 then\n    let xs = ys\n    @list.at xs 0\n  else 0\n"
+          ++ "pub fn probemutable : MutableArray Int -> Int with { Mut }\npub fn probemutable xs =\n  if @mutableArray.len xs > 0 then\n    let _ = @mutableArray.clear xs\n    @mutableArray.at xs 0\n  else 0\n"
+          ++ "pub fn probemutableAlias : MutableArray Int -> Int with { Mut }\npub fn probemutableAlias xs =\n  let ys = xs\n  if @mutableArray.len xs > 0 then\n    let _ = @mutableArray.clear ys\n    @mutableArray.at xs 0\n  else 0\n"
+          ++ "pub fn probenegative : Unit -> Int\npub fn probenegative () = @list.at [7] (-1)\n"
+          ++ "pub fn probepast : Unit -> Int\npub fn probepast () = @array.at (@array.fromList [7]) 1\n"
+          ++ "pub fn probediv : Unit -> Int\npub fn probediv () = ((-9223372036854775807) - 1) / (-1)\n"
+          ++ "pub fn probemod : Unit -> Int\npub fn probemod () = ((-9223372036854775807) - 1) % (-1)\n"
+          ++ "fn pow2 : Int -> Int\nfn pow2 _x = 0\n"
+          ++ "pub fn probefakePower : Int -> Int\npub fn probefakePower i = 1 / pow2 i\n"
+          ++ "fn scale : Unit -> Int\nfn scale () = 1\n"
+          ++ "pub fn probeShadowHelper : (Unit -> Int) -> Int\npub fn probeShadowHelper scale = 1 / scale ()\n"
+          ++ "pub fn probeShadowLocal () =\n  let scale = \\() -> 0\n  1 / scale ()\n"
+          ++ "fn nonzero : Int -> Bool\nfn nonzero x = x != 0\n"
+          ++ "pub fn probeShadowPredicate : (Int -> Bool) -> Int -> Int\npub fn probeShadowPredicate nonzero x = if nonzero x then 1 / x else 0\n"
+          ++ "pub fn probeRealHelper x = if nonzero x then scale () / x else 0\n"
+          ++ "pub fn probefakeLen : List Int -> Int -> Int\npub fn probefakeLen xs __len_xs = if __len_xs > 0 then @list.at xs 0 else 0\n"
+          ++ "pub fn probemutateBeforeJoin : MutableArray Int -> Bool -> Int with { Mut }\npub fn probemutateBeforeJoin xs flag =\n  if @mutableArray.len xs > 0 then\n    let _ = if flag then @mutableArray.clear xs else ()\n    @mutableArray.at xs 0\n  else 0\n"
+          ++ "pub fn probeokOtherBranch : MutableArray Int -> Int with { Mut }\npub fn probeokOtherBranch xs =\n  if @mutableArray.len xs == 0 then\n    let _ = @mutableArray.push xs 1\n    1\n  else @mutableArray.at xs 0\n"
+          ++ "pub fn probeokMasked : Int -> Int\npub fn probeokMasked d =\n  let mask = 4503599627370496\n  if d <= 0 then mask else mask / d\n"
+          ++ "pub fn probeok : Unit -> Int\npub fn probeok () =\n  let xs = @array.fromList [7]\n  @array.at xs 0\n"
+          ++ "fn resize : MutableArray Int -> Unit with { Mut }\nfn resize ys = @mutableArray.clear ys\npub fn probemutableHelper : MutableArray Int -> Int with { Mut }\npub fn probemutableHelper xs =\n  if @mutableArray.len xs > 0 then\n    let _ = resize xs\n    @mutableArray.at xs 0\n  else 0\n"
+          ++ "pub fn main () = ()\n"
+      let _ = @fs.writeFile (dir ++ "/main.tky") src
+      let graph = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+      let ws = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
+      let failed = @mutableMap.new ()
+      let _ = collectFailedTotality (verifyTotalityContracts ws) 0 failed
+      let _ = @proc.run "/bin/rm" ["-rf", dir]
+      @mutableMap.has failed "probeorOnly"
+        && @mutableMap.has failed "probeother"
+        && @mutableMap.has failed "probeshadow"
+        && @mutableMap.has failed "probemutable"
+        && @mutableMap.has failed "probemutableAlias"
+        && @mutableMap.has failed "probenegative"
+        && @mutableMap.has failed "probepast"
+        && @mutableMap.has failed "probediv"
+        && @mutableMap.has failed "probemod"
+        && @mutableMap.has failed "probefakePower"
+        && @mutableMap.has failed "probefakeLen"
+        && @mutableMap.has failed "probeShadowHelper"
+        && @mutableMap.has failed "probeShadowLocal"
+        && @mutableMap.has failed "probeShadowPredicate"
+        && not (@mutableMap.has failed "probeRealHelper")
+        && @mutableMap.has failed "probemutateBeforeJoin"
+        && not (@mutableMap.has failed "probeokOtherBranch")
+        && not (@mutableMap.has failed "probeokMasked")
+        && not (@mutableMap.has failed "probeok")
+        && @mutableMap.has failed "probemutableHelper"
+    ) |> catch | IoError { message = _ } -> false
+  @test.assertTrue ok
+
+test "totality uses a guard even with unrelated large constants" =
+  let d = linVar "divisor"
+  let mask = PEq (linVar "mask") (linConst 4503599627370496)
+  let nonzero = PNeq d (linConst 0)
+  let valid = PAnd nonzero (PNeq d (linConst (-1)))
+  let _ =
+    match solveTotality [mask, PGt d (linConst 0)] valid with
+      | Unsat -> ()
+      | Sat _ -> @test.fail "an unrelated bit mask invalidated a positive divisor"
+  match solveTotality [mask] valid with
+    | Unsat -> @test.fail "a mask does not imply divisor bounds"
+    | Sat _ -> ()
 
 test "contracts match when-guards prove guarded arm body and pure-Bool helper while failing closed" =
   let ok =

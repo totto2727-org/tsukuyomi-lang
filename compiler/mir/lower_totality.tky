@@ -1,0 +1,120 @@
+-- Primitive names distinguish checked Option results from scalar results.
+-- Entry points check .at obligations before lowering. Only PGO may convert
+-- the generated bounds-checked access to MCallBuiltinUnchecked.
+fn mirBuiltinName : String -> String -> String
+fn mirBuiltinName alias member =
+  let op =
+    if alias == "sys" && member == "platformRandomBytes" then "randomBytes"
+    else if member == "at" && (alias == "str" || alias == "mutableBuffer") then "unsafeByteAt"
+    else if member == "at" && (alias == "array" || alias == "list" || alias == "mutableArray" || alias == "slab") then "unsafeGet"
+    else if member == "setAt" && (alias == "array" || alias == "mutableArray") then "unsafeSet"
+    else if member == "setByteAt" && alias == "mutableBuffer" then "unsafeSetByte"
+    else if member == "sliceAt" && (alias == "array" || alias == "str" || alias == "mutableBuffer") then "unsafeSlice"
+    else member
+  (if alias == "map" then "imap" else alias) ++ "." ++ op
+
+fn integerMode : MirNumTy -> Int
+fn integerMode nt =
+  match nt with
+    | MnI8 -> -8
+    | MnI16 -> -16
+    | MnI32 -> -32
+    | MnU8 -> 8
+    | MnU16 -> 16
+    | MnU32 -> 32
+    | MnU64 -> 64
+    | _ -> -64
+
+fn intLocal : FnState -> Int -> Int with { Mut }
+fn intLocal st value =
+  let d = allocLocal st
+  let _ = emit st (MConstInt d value)
+  d
+
+fn binaryLocal : FnState -> @syn.BinOp -> Int -> Int -> Int with { Mut }
+fn binaryLocal st op x y =
+  let d = allocLocal st
+  let _ = emit st (MBinary d op x y)
+  d
+
+-- A capacity hint never changes a collection's contents. Ignore negative
+-- and oversized hints rather than overflowing a wasm32 allocation size.
+-- 2^24 elements leaves room for hash-table growth and slot metadata.
+fn lowerCapacity : FnState -> String -> Int -> String -> Int with { Mut }
+fn lowerCapacity st builtin requested envVar =
+  let zero = intLocal st 0
+  let below = binaryLocal st @syn.OpLt requested zero
+  let above = binaryLocal st @syn.OpGt requested (intLocal st 16777216)
+  let invalid = binaryLocal st @syn.OpOr below above
+  let cap = allocLocal st
+  let _ = emit st (MIf invalid [] [] cap zero requested)
+  let d = allocLocal st
+  let _ = emit st (MCallBuiltin d builtin [cap] envVar)
+  d
+
+fn isModeBuiltin : String -> Bool
+fn isModeBuiltin name =
+  name == "checkedDiv" || name == "checkedMod" || name == "checkedShl" || name == "checkedShr" ||
+  name == "unsafeDiv" || name == "unsafeMod" || name == "wrappingShl" || name == "wrappingShr"
+
+-- Equality must use the operand's width and signedness. A boxed U64 zero
+-- and an Int zero have different representation tags on some backends.
+fn integerEquals : FnState -> MirNumTy -> Int -> Int -> Int with { Mut }
+fn integerEquals st nt x constant =
+  let k = allocLocal st
+  let _ = emit st (MConstNum k nt constant)
+  let eq = allocLocal st
+  let _ = emit st (MNumBinary eq nt @syn.OpEq x k)
+  eq
+
+fn invalidIntegerOperands : FnState -> Bool -> MirNumTy -> Int -> Int -> Int -> Int with { Mut }
+fn invalidIntegerOperands st shift nt mode x y =
+  if shift then
+    let zero = intLocal st 0
+    let width = if mode < 0 then 0 - mode else mode
+    let lo = binaryLocal st @syn.OpLt y zero
+    let hi = binaryLocal st @syn.OpGe y (intLocal st width)
+    binaryLocal st @syn.OpOr lo hi
+  else
+    let zeroDivisor = integerEquals st nt y 0
+    if mode > 0 then zeroDivisor
+    else
+      let minValue =
+        if mode == -8 then -128
+        else if mode == -16 then -32768
+        else if mode == -32 then -2147483648
+        else (-9223372036854775807) - 1
+      let minDividend = integerEquals st nt x minValue
+      let minusOne = integerEquals st nt y (-1)
+      let overflow = binaryLocal st @syn.OpAnd minDividend minusOne
+      binaryLocal st @syn.OpOr zeroDivisor overflow
+
+-- Evaluate each operand once. Keep the partial operation in the valid
+-- branch, including for MIN % -1 where targets disagree about trapping.
+fn lowerModeBuiltin : FnState -> String -> @syn.Expr -> @syn.Expr -> String -> Int ! [IoError] with { Mut }
+fn lowerModeBuiltin st name lhs rhs envVar =
+  let x = lowerExpr st lhs envVar
+  let y = lowerExpr st rhs envVar
+  let (_, ty) = resolveLowerExprTy st (reqExprSpan lhs)
+  let (_, nt) = typToMirNumTy ty
+  let mode = integerMode nt
+  let modeLocal = intLocal st mode
+  let d = allocLocal st
+  let callArgs = [x, y, modeLocal]
+  let _ =
+    if @str.startsWith name "checked" then
+      let shift = name == "checkedShl" || name == "checkedShr"
+      let bad = invalidIntegerOperands st shift nt mode x y
+      let op =
+        if name == "checkedDiv" then "int.unsafeDiv"
+        else if name == "checkedMod" then "int.unsafeMod"
+        else if name == "checkedShl" then "int.wrappingShl"
+        else "int.wrappingShr"
+      let none = allocLocal st
+      let value = allocLocal st
+      let some = allocLocal st
+      let valid = [MCallBuiltin value op callArgs envVar, MMakeBox some 3 1 [value]]
+      emit st (MIf bad [MMakeBox none 3 0 []] valid d none some)
+    else
+      emit st (MCallBuiltin d ("int." ++ name) callArgs envVar)
+  d
