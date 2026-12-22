@@ -1,0 +1,771 @@
+-- Portable fixed-lane SIMD lowering (`Simd T N` and zero-cost SIMD-backed `Vec2`/`Vec3`/`Vec4`).
+-- Keeps values unboxed in `sv` locals; emits `MSimdBox` / `MSimdUnbox` strictly at TkyVal boundaries.
+
+fn typToSimdElem : @typ.Ty -> (Bool, @simd_opt.SimdElemTy)
+fn typToSimdElem t =
+  match t with
+    | @typ.TI8 -> (true, @simd_opt.SeI8)
+    | @typ.TU8 -> (true, @simd_opt.SeU8)
+    | @typ.TI16 -> (true, @simd_opt.SeI16)
+    | @typ.TU16 -> (true, @simd_opt.SeU16)
+    | @typ.TI32 -> (true, @simd_opt.SeI32)
+    | @typ.TU32 -> (true, @simd_opt.SeU32)
+    | @typ.TInt -> (true, @simd_opt.SeI64)
+    | @typ.TU64 -> (true, @simd_opt.SeU64)
+    | @typ.TF32 -> (true, @simd_opt.SeF32)
+    | @typ.TF64 -> (true, @simd_opt.SeF64)
+    | _ -> (false, @simd_opt.SeI64)
+
+fn simdElemToMirValTy : @simd_opt.SimdElemTy -> MirValTy
+fn simdElemToMirValTy elem =
+  match elem with
+    | @simd_opt.SeI8 -> MvI8
+    | @simd_opt.SeU8 -> MvU8
+    | @simd_opt.SeI16 -> MvI16
+    | @simd_opt.SeU16 -> MvU16
+    | @simd_opt.SeI32 -> MvI32
+    | @simd_opt.SeU32 -> MvU32
+    | @simd_opt.SeI64 -> MvInt
+    | @simd_opt.SeU64 -> MvU64
+    | @simd_opt.SeF32 -> MvF32
+    | @simd_opt.SeF64 -> MvF64
+
+fn mirNumToMirValTy : MirNumTy -> MirValTy
+fn mirNumToMirValTy nt =
+  match nt with
+    | MnI8 -> MvI8
+    | MnI16 -> MvI16
+    | MnI32 -> MvI32
+    | MnI64 -> MvInt
+    | MnU8 -> MvU8
+    | MnU16 -> MvU16
+    | MnU32 -> MvU32
+    | MnU64 -> MvU64
+    | MnF32 -> MvF32
+    | MnF64 -> MvF64
+
+fn simdElemToMirNumTy : @simd_opt.SimdElemTy -> MirNumTy
+fn simdElemToMirNumTy elem =
+  match elem with
+    | @simd_opt.SeI8 -> MnI8
+    | @simd_opt.SeU8 -> MnU8
+    | @simd_opt.SeI16 -> MnI16
+    | @simd_opt.SeU16 -> MnU16
+    | @simd_opt.SeI32 -> MnI32
+    | @simd_opt.SeU32 -> MnU32
+    | @simd_opt.SeI64 -> MnI64
+    | @simd_opt.SeU64 -> MnU64
+    | @simd_opt.SeF32 -> MnF32
+    | @simd_opt.SeF64 -> MnF64
+
+fn isStdMathVecPkg : @typ.CheckedWorkspace -> Int -> String -> (Bool, Int)
+fn isStdMathVecPkg ws pkgId name =
+  if pkgId < 0 || pkgId >= @list.len ws.packages then (false, 0)
+  else
+    let p = @list.get ws.packages pkgId
+    if p.path == "std/math" then
+      if name == "Vec2" then (true, 2)
+      else if name == "Vec3" then (true, 3)
+      else if name == "Vec4" then (true, 4)
+      else (false, 0)
+    else (false, 0)
+
+pub fn tyToMirSimdTy : @typ.CheckedWorkspace -> @typ.Ty -> (Bool, @simd_opt.SimdTy)
+pub fn tyToMirSimdTy ws t =
+  match t with
+    | @typ.TSimd elemTy laneTy ->
+      match laneTy with
+        | @typ.TConstNat n ->
+          let (okE, elem) = typToSimdElem elemTy
+          if okE && @typ.isValidSimdLanes n then
+            (true, @simd_opt.mkSimdTy elem n)
+          else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+        | _ -> (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    | @typ.TApplied d args ->
+      let (isVec, arity) = isStdMathVecPkg ws d.pkg d.name
+      if isVec && @list.len args == 1 then
+        let (okE, elem) = typToSimdElem (@list.get args 0)
+        if okE then
+          let lanes = if arity == 3 then 4 else arity
+          (true, @simd_opt.mkSimdTy elem lanes)
+        else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+      else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    | @typ.TComptime inner -> tyToMirSimdTy ws inner
+    | _ -> (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+
+fn isVec3SimdTy : @typ.CheckedWorkspace -> @typ.Ty -> Bool
+fn isVec3SimdTy ws t =
+  match t with
+    | @typ.TApplied d args ->
+      let (isVec, arity) = isStdMathVecPkg ws d.pkg d.name
+      isVec && arity == 3 && @list.len args == 1
+    | _ -> false
+
+fn recordSimdLocal : FnState -> Int -> @simd_opt.SimdTy -> Unit
+fn recordSimdLocal st localId ty =
+  @mutableMap.set st.simdLocals (@int.toString localId) ty
+
+fn lookupSimdLocal : FnState -> Int -> (Bool, @simd_opt.SimdTy)
+fn lookupSimdLocal st localId =
+  let k = @int.toString localId
+  if @mutableMap.has st.simdLocals k then
+    (true, @mutableMap.getOr st.simdLocals k (@simd_opt.mkSimdTy @simd_opt.SeI64 2))
+  else
+    (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+
+fn collectSimdLocalTys : FnState -> List (Int, @simd_opt.SimdTy)
+fn collectSimdLocalTys st =
+  let ks = @mutableMap.keys st.simdLocals
+  collectSimdLocalTysLoop st.simdLocals ks 0 (@list.len ks) (@mutableArray.new ())
+
+fn collectSimdLocalTysLoop : MutableMap String @simd_opt.SimdTy -> List String -> Int -> Int -> MutableArray (Int, @simd_opt.SimdTy) -> List (Int, @simd_opt.SimdTy)
+fn collectSimdLocalTysLoop m ks i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let k = @list.get ks i
+    let ty = @mutableMap.getOr m k (@simd_opt.mkSimdTy @simd_opt.SeI64 2)
+    let _ = @mutableArray.push out (@str.parseInt k, ty)
+    collectSimdLocalTysLoop m ks (i + 1) n out
+
+fn ensureBoxedSimd : FnState -> Int -> Int
+fn ensureBoxedSimd st localId =
+  let (isS, ty) = lookupSimdLocal st localId
+  if isS then
+    let b = allocLocal st
+    let _ = emit st (MSimdBox b ty localId)
+    b
+  else localId
+
+fn ensureBoxedSimdList : FnState -> List Int -> Int -> Int -> MutableArray Int -> List Int
+fn ensureBoxedSimdList st xs i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (ensureBoxedSimd st (@list.get xs i))
+    ensureBoxedSimdList st xs (i + 1) n out
+
+fn ensureUnboxedSimd : FnState -> Int -> @simd_opt.SimdTy -> Int
+fn ensureUnboxedSimd st localId ty =
+  let (isS, _) = lookupSimdLocal st localId
+  if isS then localId
+  else
+    let u = allocLocal st
+    let _ = emit st (MSimdUnbox u ty localId)
+    let _ = recordSimdLocal st u ty
+    u
+
+fn prepareDirectSimdArgs : FnState -> List Int -> List @typ.Ty -> Int -> Int -> MutableArray Int -> List Int
+fn prepareDirectSimdArgs st argLocals paramTys i n out =
+  if i >= n then @mutableArray.toList out
+  else
+    let aid = @list.get argLocals i
+    let fixed =
+      if i < @list.len paramTys then
+        let (isS, sty) = tyToMirSimdTy st.ctx.ws (@list.get paramTys i)
+        if isS then ensureUnboxedSimd st aid sty
+        else ensureBoxedSimd st aid
+      else ensureBoxedSimd st aid
+    let _ = @mutableArray.push out fixed
+    prepareDirectSimdArgs st argLocals paramTys (i + 1) n out
+
+fn allocSimdDst : FnState -> @simd_opt.SimdTy -> Int
+fn allocSimdDst st ty =
+  let d = allocLocal st
+  let _ = recordSimdLocal st d ty
+  d
+
+fn emitZeroElemScalar : FnState -> @simd_opt.SimdElemTy -> Int
+fn emitZeroElemScalar st elem =
+  let d = allocLocal st
+  let _ =
+    match elem with
+      | @simd_opt.SeI64 -> emit st (MConstInt d 0)
+      | _ -> emit st (MConstNum d (simdElemToMirNumTy elem) 0)
+  d
+
+fn tryConstIntExpr : @syn.Expr -> (Bool, Int)
+fn tryConstIntExpr e =
+  match e with
+    | @syn.EInt n _ -> (true, n)
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg ->
+          match inner with
+            | @syn.EInt n _ -> (true, 0 - n)
+            | _ -> (false, 0)
+        | _ -> (false, 0)
+    | @syn.EAnn inner _ _ -> tryConstIntExpr inner
+    | _ -> (false, 0)
+
+fn simdTyFromCallRet : FnState -> @syn.Span -> (Bool, @simd_opt.SimdTy)
+fn simdTyFromCallRet st sp =
+  let (hasT, rawT) = resolveLowerExprTy st sp
+  if not hasT then (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+  else
+    let t =
+      match rawT with
+        | @typ.TFn _ r _ -> r
+        | _ -> rawT
+    tyToMirSimdTy st.ctx.ws t
+
+fn simdTyFromArgExpr : FnState -> @syn.Expr -> (Bool, @simd_opt.SimdTy)
+fn simdTyFromArgExpr st arg =
+  let (hasT, t) = resolveLowerExprTy st (reqExprSpan arg)
+  if hasT then tyToMirSimdTy st.ctx.ws t
+  else (false, @simd_opt.mkSimdTy @simd_opt.SeI64 2)
+
+fn lowerSimdBuiltinCall : FnState -> String -> List @syn.Expr -> @syn.Span -> String -> Int ! [IoError]
+fn lowerSimdBuiltinCall st name args sp envVar =
+  match name with
+    | "splat" ->
+      let (okR, ty) = simdTyFromCallRet st sp
+      let sL = lowerExpr st (@list.get args 0) envVar
+      let d = allocSimdDst st ty
+      let _ = okR
+      let _ = emit st (MSimdSplat d ty sL)
+      d
+    | "zero" ->
+      let (_, ty) = simdTyFromCallRet st sp
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdZero d ty)
+      d
+    | "lanes" ->
+      let arg0 = @list.get args 0
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let _ = lowerExpr st arg0 envVar
+      let d = allocLocal st
+      let _ = emit st (MConstInt d ty.lanes)
+      d
+    | "byteWidth" ->
+      let arg0 = @list.get args 0
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let _ = lowerExpr st arg0 envVar
+      let d = allocLocal st
+      let _ = emit st (MConstInt d (@simd_opt.simdTotalBytes ty))
+      d
+    | "suggestLanes" ->
+      let arg0 = @list.get args 0
+      let (hasE, eTy) = resolveLowerExprTy st (reqExprSpan arg0)
+      let (_, elem) = if hasE then typToSimdElem eTy else (false, @simd_opt.SeI64)
+      let _ = lowerExpr st arg0 envVar
+      let d = allocLocal st
+      let _ = emit st (MConstInt d (@simd_opt.simdNative128Lanes elem))
+      d
+    | "fromArray" ->
+      let (_, ty) = simdTyFromCallRet st sp
+      let arrL = ensureBoxedSimd st (lowerExpr st (@list.get args 0) envVar)
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdFromArray d ty arrL)
+      d
+    | "fromList" ->
+      let (_, ty) = simdTyFromCallRet st sp
+      let lstL = ensureBoxedSimd st (lowerExpr st (@list.get args 0) envVar)
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdFromList d ty lstL)
+      d
+    | "toArray" ->
+      let arg0 = @list.get args 0
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let vL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+      let d = allocLocal st
+      let _ = emit st (MSimdToArray d ty vL)
+      d
+    | "fromLanes2" ->
+      let (_, ty) = simdTyFromCallRet st sp
+      let l0 = lowerExpr st (@list.get args 0) envVar
+      let l1 = lowerExpr st (@list.get args 1) envVar
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdFromLanes d ty [l0, l1])
+      d
+    | "fromLanes4" ->
+      let (_, ty) = simdTyFromCallRet st sp
+      let l0 = lowerExpr st (@list.get args 0) envVar
+      let l1 = lowerExpr st (@list.get args 1) envVar
+      let l2 = lowerExpr st (@list.get args 2) envVar
+      let l3 = lowerExpr st (@list.get args 3) envVar
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdFromLanes d ty [l0, l1, l2, l3])
+      d
+    | "extractLane" ->
+      let arg0 = @list.get args 0
+      let arg1 = @list.get args 1
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let vL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+      let (isConst, laneIdx) = tryConstIntExpr arg1
+      let d = allocLocal st
+      let _ =
+        if isConst && laneIdx >= 0 && laneIdx < ty.lanes then
+          emit st (MSimdExtractLane d ty vL laneIdx)
+        else
+          let laneL = lowerExpr st arg1 envVar
+          emit st (MSimdExtractLaneDyn d ty vL laneL)
+      d
+    | "replaceLane" ->
+      let arg0 = @list.get args 0
+      let arg1 = @list.get args 1
+      let arg2 = @list.get args 2
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let vL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+      let (isConst, laneIdx) = tryConstIntExpr arg1
+      let valL = lowerExpr st arg2 envVar
+      let d = allocSimdDst st ty
+      let _ =
+        if isConst && laneIdx >= 0 && laneIdx < ty.lanes then
+          emit st (MSimdInsertLane d ty vL laneIdx valL)
+        else
+          let laneL = lowerExpr st arg1 envVar
+          emit st (MSimdInsertLaneDyn d ty vL laneL valL)
+      d
+    | "loadSlab" -> lowerSimdLoadOp st sp args envVar @simd_opt.BufSlab false
+    | "loadSlabAligned" -> lowerSimdLoadOp st sp args envVar @simd_opt.BufSlab true
+    | "loadMutBuf" -> lowerSimdLoadOp st sp args envVar @simd_opt.BufMutBuf false
+    | "loadMutBufAligned" -> lowerSimdLoadOp st sp args envVar @simd_opt.BufMutBuf true
+    | "storeSlab" ->
+      let arg0 = @list.get args 0
+      let arg1 = @list.get args 1
+      let arg2 = @list.get args 2
+      let (_, ty) = simdTyFromArgExpr st arg2
+      let slabL = ensureBoxedSimd st (lowerExpr st arg0 envVar)
+      let offL = lowerExpr st arg1 envVar
+      let vL = ensureUnboxedSimd st (lowerExpr st arg2 envVar) ty
+      let d = allocLocal st
+      let _ = emit st (MSimdStoreSlab d ty slabL offL vL false)
+      d
+    | "storeMutBuf" -> lowerSimdStoreMutBufOp st args envVar false
+    | "storeMutBufAligned" -> lowerSimdStoreMutBufOp st args envVar true
+    | "add" -> lowerSimdBinOp st args envVar @simd_opt.SBinAdd
+    | "sub" -> lowerSimdBinOp st args envVar @simd_opt.SBinSub
+    | "mul" -> lowerSimdBinOp st args envVar @simd_opt.SBinMul
+    | "div" -> lowerSimdBinOp st args envVar @simd_opt.SBinDiv
+    | "addSat" -> lowerSimdBinOp st args envVar @simd_opt.SBinAddSat
+    | "subSat" -> lowerSimdBinOp st args envVar @simd_opt.SBinSubSat
+    | "min" -> lowerSimdBinOp st args envVar @simd_opt.SBinMin
+    | "max" -> lowerSimdBinOp st args envVar @simd_opt.SBinMax
+    | "bitAnd" -> lowerSimdBinOp st args envVar @simd_opt.SBinAnd
+    | "bitOr" -> lowerSimdBinOp st args envVar @simd_opt.SBinOr
+    | "bitXor" -> lowerSimdBinOp st args envVar @simd_opt.SBinXor
+    | "swizzle" -> lowerSimdBinOp st args envVar @simd_opt.SBinSwizzle
+    | "fma" ->
+      let arg0 = @list.get args 0
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let aL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+      let bL = ensureUnboxedSimd st (lowerExpr st (@list.get args 1) envVar) ty
+      let cL = ensureUnboxedSimd st (lowerExpr st (@list.get args 2) envVar) ty
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdFma d ty aL bL cL)
+      d
+    | "neg" -> lowerSimdUnOp st args envVar @simd_opt.SUnNeg
+    | "abs" -> lowerSimdUnOp st args envVar @simd_opt.SUnAbs
+    | "sqrt" -> lowerSimdUnOp st args envVar @simd_opt.SUnSqrt
+    | "bitNot" -> lowerSimdUnOp st args envVar @simd_opt.SUnNot
+    | "bitselect" ->
+      let arg0 = @list.get args 0
+      let arg1 = @list.get args 1
+      let arg2 = @list.get args 2
+      let (_, mTy) = simdTyFromArgExpr st arg0
+      let (_, vTy) = simdTyFromArgExpr st arg1
+      let mL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) mTy
+      let tL = ensureUnboxedSimd st (lowerExpr st arg1 envVar) vTy
+      let fL = ensureUnboxedSimd st (lowerExpr st arg2 envVar) vTy
+      let d = allocSimdDst st vTy
+      let _ = emit st (MSimdBitselect d vTy mL tL fL)
+      d
+    | "shl" -> lowerSimdShiftOp st args envVar @simd_opt.SShl
+    | "shr" ->
+      let arg0 = @list.get args 0
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let op = if @simd_opt.simdIsSigned ty then @simd_opt.SSshr else @simd_opt.SUshr
+      lowerSimdShiftOp st args envVar op
+    | "eq" -> lowerSimdCmpOp st args envVar @simd_opt.SCmpEq
+    | "ne" -> lowerSimdCmpOp st args envVar @simd_opt.SCmpNe
+    | "lt" -> lowerSimdCmpOp st args envVar @simd_opt.SCmpLt
+    | "le" -> lowerSimdCmpOp st args envVar @simd_opt.SCmpLe
+    | "gt" -> lowerSimdCmpOp st args envVar @simd_opt.SCmpGt
+    | "ge" -> lowerSimdCmpOp st args envVar @simd_opt.SCmpGe
+    | "bitmask" -> lowerSimdTestOp st args envVar @simd_opt.STestBitmask
+    | "anyTrue" -> lowerSimdTestOp st args envVar @simd_opt.STestAnyTrue
+    | "allTrue" -> lowerSimdTestOp st args envVar @simd_opt.STestAllTrue
+    | "shuffle" ->
+      let arg0 = @list.get args 0
+      let (_, ty) = simdTyFromArgExpr st arg0
+      let (_, idxTy) = simdTyFromArgExpr st (@list.get args 2)
+      let aL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+      let bL = ensureUnboxedSimd st (lowerExpr st (@list.get args 1) envVar) ty
+      let iL = ensureUnboxedSimd st (lowerExpr st (@list.get args 2) envVar) idxTy
+      let d = allocSimdDst st ty
+      let _ = emit st (MSimdShuffle d ty aL bL iL)
+      d
+    | "reduceAdd" -> lowerSimdReduceOp st args envVar @simd_opt.SRedAdd false
+    | "reduceAddI64" -> lowerSimdReduceOp st args envVar @simd_opt.SRedAddI64 false
+    | "dot" -> lowerSimdReduceOp st args envVar @simd_opt.SRedDot true
+    | "dotI64" -> lowerSimdReduceOp st args envVar @simd_opt.SRedDotI64 true
+    | "cast" -> lowerSimdConvertOp st sp args envVar @simd_opt.SCvtCast false
+    | "widenLow" -> lowerSimdConvertOp st sp args envVar @simd_opt.SCvtWidenLo false
+    | "widenHigh" -> lowerSimdConvertOp st sp args envVar @simd_opt.SCvtWidenHi false
+    | "narrowPair" -> lowerSimdConvertOp st sp args envVar @simd_opt.SCvtNarrowPair true
+    | _ -> raise (IoError { message = "unsupported @simdrt intrinsic: " ++ name })
+
+fn lowerSimdLoadOp : FnState -> @syn.Span -> List @syn.Expr -> String -> @simd_opt.SimdBufKind -> Bool -> Int ! [IoError]
+fn lowerSimdLoadOp st sp args envVar bk aligned =
+  let (_, ty) = simdTyFromCallRet st sp
+  let bufL = ensureBoxedSimd st (lowerExpr st (@list.get args 0) envVar)
+  let offL = lowerExpr st (@list.get args 1) envVar
+  let d = allocSimdDst st ty
+  let _ = emit st (MSimdLoad d ty bk bufL offL aligned)
+  d
+
+fn lowerSimdStoreMutBufOp : FnState -> List @syn.Expr -> String -> Bool -> Int ! [IoError]
+fn lowerSimdStoreMutBufOp st args envVar aligned =
+  let arg2 = @list.get args 2
+  let (_, ty) = simdTyFromArgExpr st arg2
+  let bufL = ensureBoxedSimd st (lowerExpr st (@list.get args 0) envVar)
+  let offL = lowerExpr st (@list.get args 1) envVar
+  let vL = ensureUnboxedSimd st (lowerExpr st arg2 envVar) ty
+  let _ = emit st (MSimdStore ty @simd_opt.BufMutBuf bufL offL vL aligned)
+  let d = allocLocal st
+  let _ = emit st (MConstUnit d)
+  d
+
+fn lowerSimdUnOp : FnState -> List @syn.Expr -> String -> @simd_opt.SimdUnaryOp -> Int ! [IoError]
+fn lowerSimdUnOp st args envVar op =
+  let arg0 = @list.get args 0
+  let (_, ty) = simdTyFromArgExpr st arg0
+  let vL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+  let d = allocSimdDst st ty
+  let _ = emit st (MSimdUnary d ty op vL)
+  d
+
+fn lowerSimdBinOp : FnState -> List @syn.Expr -> String -> @simd_opt.SimdBinaryOp -> Int ! [IoError]
+fn lowerSimdBinOp st args envVar op =
+  let arg0 = @list.get args 0
+  let (_, ty) = simdTyFromArgExpr st arg0
+  let (_, rty) = simdTyFromArgExpr st (@list.get args 1)
+  let lL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+  let rL = ensureUnboxedSimd st (lowerExpr st (@list.get args 1) envVar) rty
+  let d = allocSimdDst st ty
+  let _ = emit st (MSimdBinary d ty op lL rL)
+  d
+
+fn lowerSimdShiftOp : FnState -> List @syn.Expr -> String -> @simd_opt.SimdShiftOp -> Int ! [IoError]
+fn lowerSimdShiftOp st args envVar op =
+  let arg0 = @list.get args 0
+  let (_, ty) = simdTyFromArgExpr st arg0
+  let vL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+  let shL = lowerExpr st (@list.get args 1) envVar
+  let d = allocSimdDst st ty
+  let _ = emit st (MSimdShift d ty op vL shL)
+  d
+
+fn lowerSimdCmpOp : FnState -> List @syn.Expr -> String -> @simd_opt.SimdCmpOp -> Int ! [IoError]
+fn lowerSimdCmpOp st args envVar op =
+  let arg0 = @list.get args 0
+  let (_, ty) = simdTyFromArgExpr st arg0
+  let maskTy = @simd_opt.simdMaskTy ty
+  let lL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+  let rL = ensureUnboxedSimd st (lowerExpr st (@list.get args 1) envVar) ty
+  let d = allocSimdDst st maskTy
+  let _ = emit st (MSimdCmp d ty op lL rL)
+  d
+
+fn lowerSimdTestOp : FnState -> List @syn.Expr -> String -> @simd_opt.SimdTestOp -> Int ! [IoError]
+fn lowerSimdTestOp st args envVar op =
+  let arg0 = @list.get args 0
+  let (_, ty) = simdTyFromArgExpr st arg0
+  let vL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+  let d = allocLocal st
+  let _ = emit st (MSimdTest d ty op vL)
+  d
+
+fn lowerSimdReduceOp : FnState -> List @syn.Expr -> String -> @simd_opt.SimdReduceOp -> Bool -> Int ! [IoError]
+fn lowerSimdReduceOp st args envVar op isPair =
+  let arg0 = @list.get args 0
+  let (_, ty) = simdTyFromArgExpr st arg0
+  let lL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) ty
+  let rL = if isPair then ensureUnboxedSimd st (lowerExpr st (@list.get args 1) envVar) ty else (-1)
+  let d = allocLocal st
+  let _ = emit st (MSimdReduce d ty op lL rL)
+  d
+
+fn lowerSimdConvertOp : FnState -> @syn.Span -> List @syn.Expr -> String -> @simd_opt.SimdConvertOp -> Bool -> Int ! [IoError]
+fn lowerSimdConvertOp st sp args envVar op isPair =
+  let arg0 = @list.get args 0
+  let (_, srcTy) = simdTyFromArgExpr st arg0
+  let (_, dstTy) = simdTyFromCallRet st sp
+  let lL = ensureUnboxedSimd st (lowerExpr st arg0 envVar) srcTy
+  let rL = if isPair then ensureUnboxedSimd st (lowerExpr st (@list.get args 1) envVar) srcTy else (-1)
+  let d = allocSimdDst st dstTy
+  let _ = emit st (MSimdConvert d srcTy dstTy op lL rL)
+  d
+
+fn vecFieldLaneIdx : String -> Int
+fn vecFieldLaneIdx name =
+  if name == "x" then 0
+  else if name == "y" then 1
+  else if name == "z" then 2
+  else if name == "w" then 3
+  else (-1)
+
+fn tryLowerSimdRecordLit : FnState -> @syn.QName -> List @syn.FieldInit -> @syn.Span -> String -> (Bool, Int) ! [IoError]
+fn tryLowerSimdRecordLit st q fields sp envVar =
+  let (hasT, ty) = resolveLowerExprTy st sp
+  if not hasT then (false, 0)
+  else
+    let (isS, sty) = tyToMirSimdTy st.ctx.ws ty
+    if not isS then (false, 0)
+    else
+      let isV3 = isVec3SimdTy st.ctx.ws ty
+      let xL = lowerExpr st (findFieldInit fields 0 (@list.len fields) "x") envVar
+      let yL = lowerExpr st (findFieldInit fields 0 (@list.len fields) "y") envVar
+      let laneLocals =
+        if isV3 then
+          let zL = lowerExpr st (findFieldInit fields 0 (@list.len fields) "z") envVar
+          let wL = emitZeroElemScalar st sty.elem
+          [xL, yL, zL, wL]
+        else if sty.lanes == 4 then
+          let zL = lowerExpr st (findFieldInit fields 0 (@list.len fields) "z") envVar
+          let wL = lowerExpr st (findFieldInit fields 0 (@list.len fields) "w") envVar
+          [xL, yL, zL, wL]
+        else [xL, yL]
+      let _ = q
+      let d = allocSimdDst st sty
+      let _ = emit st (MSimdFromLanes d sty laneLocals)
+      (true, d)
+
+fn tryLowerSimdFieldAccess : FnState -> @syn.Expr -> String -> String -> (Bool, Int) ! [IoError]
+fn tryLowerSimdFieldAccess st target fname envVar =
+  let (hasT, ty) = resolveLowerExprTy st (reqExprSpan target)
+  if not hasT then (false, 0)
+  else
+    let (isS, sty) = tyToMirSimdTy st.ctx.ws ty
+    let lane = vecFieldLaneIdx fname
+    if not isS || lane < 0 || lane >= sty.lanes then (false, 0)
+    else
+      let tl = ensureUnboxedSimd st (lowerExpr st target envVar) sty
+      let d = allocLocal st
+      let _ = emit st (MSimdExtractLane d sty tl lane)
+      (true, d)
+
+fn tryLowerSimdUnary : FnState -> @syn.UnOp -> Int -> @typ.Ty -> (Bool, Int)
+fn tryLowerSimdUnary st op vL opTy =
+  let (isS, sty) = tyToMirSimdTy st.ctx.ws opTy
+  if not isS then (false, 0)
+  else
+    match op with
+      | @syn.OpNeg ->
+        let vu = ensureUnboxedSimd st vL sty
+        let negD = allocSimdDst st sty
+        let _ = emit st (MSimdUnary negD sty @simd_opt.SUnNeg vu)
+        if isVec3SimdTy st.ctx.ws opTy then
+          let zS = emitZeroElemScalar st sty.elem
+          let outD = allocSimdDst st sty
+          let _ = emit st (MSimdInsertLane outD sty negD 3 zS)
+          (true, outD)
+        else (true, negD)
+      | _ -> (false, 0)
+
+fn tryLowerSimdBinary : FnState -> @syn.BinOp -> Int -> Int -> @typ.Ty -> (Bool, Int)
+fn tryLowerSimdBinary st op lL rL opTy =
+  let (isS, sty) = tyToMirSimdTy st.ctx.ws opTy
+  if not isS then (false, 0)
+  else
+    let lu = ensureUnboxedSimd st lL sty
+    let ru = ensureUnboxedSimd st rL sty
+    match op with
+      | @syn.OpAdd ->
+        let d = allocSimdDst st sty
+        let _ = emit st (MSimdBinary d sty @simd_opt.SBinAdd lu ru)
+        (true, d)
+      | @syn.OpSub ->
+        let d = allocSimdDst st sty
+        let _ = emit st (MSimdBinary d sty @simd_opt.SBinSub lu ru)
+        (true, d)
+      | @syn.OpMul ->
+        let d = allocSimdDst st sty
+        let _ = emit st (MSimdBinary d sty @simd_opt.SBinMul lu ru)
+        (true, d)
+      | @syn.OpDiv ->
+        let d = allocSimdDst st sty
+        let _ = emit st (MSimdBinary d sty @simd_opt.SBinDiv lu ru)
+        (true, d)
+      | @syn.OpEq ->
+        let cmpD = allocSimdDst st (@simd_opt.simdMaskTy sty)
+        let _ = emit st (MSimdCmp cmpD sty @simd_opt.SCmpEq lu ru)
+        let d = allocLocal st
+        let _ = emit st (MSimdTest d (@simd_opt.simdMaskTy sty) @simd_opt.STestAllTrue cmpD)
+        (true, d)
+      | @syn.OpNeq ->
+        let cmpD = allocSimdDst st (@simd_opt.simdMaskTy sty)
+        let _ = emit st (MSimdCmp cmpD sty @simd_opt.SCmpEq lu ru)
+        let eqD = allocLocal st
+        let _ = emit st (MSimdTest eqD (@simd_opt.simdMaskTy sty) @simd_opt.STestAllTrue cmpD)
+        let d = allocLocal st
+        let _ = emit st (MUnary d @syn.OpNot eqD)
+        (true, d)
+      | _ -> (false, 0)
+
+fn stdMathVecFnInfo : String -> (Bool, Int, String)
+fn stdMathVecFnInfo fnName =
+  match fnName with
+    | "vec2Add" -> (true, 2, "add")
+    | "vec2Sub" -> (true, 2, "sub")
+    | "vec2Mul" -> (true, 2, "mul")
+    | "vec2Scale" -> (true, 2, "scale")
+    | "vec2Neg" -> (true, 2, "neg")
+    | "vec2Dot" -> (true, 2, "dot")
+    | "vec2Splat" -> (true, 2, "splat")
+    | "vec3Add" -> (true, 3, "add")
+    | "vec3Sub" -> (true, 3, "sub")
+    | "vec3Mul" -> (true, 3, "mul")
+    | "vec3Scale" -> (true, 3, "scale")
+    | "vec3Neg" -> (true, 3, "neg")
+    | "vec3Dot" -> (true, 3, "dot")
+    | "vec3Splat" -> (true, 3, "splat")
+    | "vec4Add" -> (true, 4, "add")
+    | "vec4Sub" -> (true, 4, "sub")
+    | "vec4Mul" -> (true, 4, "mul")
+    | "vec4Scale" -> (true, 4, "scale")
+    | "vec4Neg" -> (true, 4, "neg")
+    | "vec4Dot" -> (true, 4, "dot")
+    | "vec4Splat" -> (true, 4, "splat")
+    | _ -> (false, 0, "")
+
+fn tryLowerStdMathVecFn : LowerCtx -> MonoWorkItem -> @typ.CheckedPkg -> @typ.FnInfo -> MutableArray MirFn -> Bool ! [IoError]
+fn tryLowerStdMathVecFn ctx item pkg finfo out =
+  if pkg.path != "std/math" then false
+  else
+    let (isVecFn, arity, opKind) = stdMathVecFnInfo item.fnName
+    if not isVecFn then false
+    else
+      let typeEnv = @mutableMap.new ()
+      let _ = fillTypeEnv item.typeArgs 0 (@list.len item.typeArgs) typeEnv
+      let elemTy =
+        if @mutableMap.has typeEnv "a" then @mutableMap.getOr typeEnv "a" @typ.TUnit
+        else if @list.len item.typeArgs == 1 then
+          let (_, t0) = @list.get item.typeArgs 0
+          t0
+        else @typ.TUnit
+      let (okE, elem) = typToSimdElem elemTy
+      if not okE then false
+      else
+        let lanes = if arity == 3 then 4 else arity
+        let sty = @simd_opt.mkSimdTy elem lanes
+        let isV3 = arity == 3
+        let st = FnState {
+          ctx = ctx,
+          pkgId = pkg.pkgId,
+          imports = pkg.imports,
+          isClosure = false,
+          activeCapOpOrder = [],
+          nextLocal = @ref.new 0,
+          stmts = @mutableArray.new (),
+          vars = @mutableMap.new (),
+          varTys = @mutableMap.new (),
+          typeEnv = typeEnv,
+          simdLocals = @mutableMap.new (),
+          paramSimdTys = []
+        }
+        let subParamTys = substTypeEnvList typeEnv finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
+        let subRetTy = substTypeEnv typeEnv finfo.retTy
+        let _ =
+          if isPureEffects finfo.effects then
+            @mutableMap.set ctx.paramRetMeta item.symbol (MirFnParamRetMeta {
+              paramTys = tyListToMirValTy ctx.ws subParamTys 0 (@list.len subParamTys) (@mutableArray.new ()),
+              retTy = tyToMirValTy ctx.ws subRetTy
+            })
+          else ()
+        let _ = emit st MSafepoint
+        let retL =
+          if opKind == "add" || opKind == "sub" || opKind == "mul" then
+            let aL = allocSimdDst st sty
+            let _ = emit st (MAssignCopy aL (PParam 0))
+            let bL = allocSimdDst st sty
+            let _ = emit st (MAssignCopy bL (PParam 1))
+            let bop =
+              if opKind == "add" then @simd_opt.SBinAdd
+              else if opKind == "sub" then @simd_opt.SBinSub
+              else @simd_opt.SBinMul
+            let d = allocSimdDst st sty
+            let _ = emit st (MSimdBinary d sty bop aL bL)
+            d
+          else if opKind == "scale" then
+            let vL = allocSimdDst st sty
+            let _ = emit st (MAssignCopy vL (PParam 0))
+            let sL = allocLocal st
+            let _ = emit st (MAssignCopy sL (PParam 1))
+            let sv = allocSimdDst st sty
+            let _ = emit st (MSimdSplat sv sty sL)
+            let pL = allocSimdDst st sty
+            let _ = emit st (MSimdBinary pL sty @simd_opt.SBinMul vL sv)
+            if isV3 then
+              let zS = emitZeroElemScalar st elem
+              let outD = allocSimdDst st sty
+              let _ = emit st (MSimdInsertLane outD sty pL 3 zS)
+              outD
+            else pL
+          else if opKind == "neg" then
+            let vL = allocSimdDst st sty
+            let _ = emit st (MAssignCopy vL (PParam 0))
+            let nL = allocSimdDst st sty
+            let _ = emit st (MSimdUnary nL sty @simd_opt.SUnNeg vL)
+            if isV3 then
+              let zS = emitZeroElemScalar st elem
+              let outD = allocSimdDst st sty
+              let _ = emit st (MSimdInsertLane outD sty nL 3 zS)
+              outD
+            else nL
+          else if opKind == "splat" then
+            let sL = allocLocal st
+            let _ = emit st (MAssignCopy sL (PParam 0))
+            let spL = allocSimdDst st sty
+            let _ = emit st (MSimdSplat spL sty sL)
+            if isV3 then
+              let zS = emitZeroElemScalar st elem
+              let outD = allocSimdDst st sty
+              let _ = emit st (MSimdInsertLane outD sty spL 3 zS)
+              outD
+            else spL
+          else
+            let aL = allocSimdDst st sty
+            let _ = emit st (MAssignCopy aL (PParam 0))
+            let bL = allocSimdDst st sty
+            let _ = emit st (MAssignCopy bL (PParam 1))
+            let d = allocLocal st
+            let _ = emit st (MSimdReduce d sty @simd_opt.SRedDot aL bL)
+            d
+        let _ = @mutableArray.push out (MirFn {
+          symbol = item.symbol,
+          paramCount = @list.len finfo.params,
+          localsCount = @ref.get st.nextLocal,
+          body = @mutableArray.toList st.stmts,
+          retLocal = retL,
+          simdLocalTys = collectSimdLocalTys st
+        })
+        true
+
+fn lowerNumRtUnary : FnState -> String -> List @syn.Expr -> @syn.Span -> String -> Int ! [IoError]
+fn lowerNumRtUnary st name args sp envVar =
+  let arg0 = @list.get args 0
+  let argL = ensureBoxedSimd st (lowerExpr st arg0 envVar)
+  let (hasA, argTy) = resolveLowerExprTy st (reqExprSpan arg0)
+  let _ = sp
+  let d = allocLocal st
+  let _ =
+    if hasA then
+      match argTy with
+        | @typ.TF32 ->
+          let bName = if name == "sqrt" then "f32.sqrt" else "f32.isFinite"
+          emit st (MCallBuiltin d bName [argL] envVar)
+        | @typ.TF64 ->
+          let bName = if name == "sqrt" then "f64.sqrt" else "f64.isFinite"
+          emit st (MCallBuiltin d bName [argL] envVar)
+        | @typ.TBigDecimal ->
+          if name == "sqrt" then
+            emit st (MCallDirect d (numCoreSym st.ctx.ws "decimalSqrt") [argL] envVar)
+          else
+            emit st (MConstBool d true)
+        | _ ->
+          let bName = if name == "sqrt" then "f64.sqrt" else "f64.isFinite"
+          emit st (MCallBuiltin d bName [argL] envVar)
+    else
+      let bName = if name == "sqrt" then "f64.sqrt" else "f64.isFinite"
+      emit st (MCallBuiltin d bName [argL] envVar)
+  d

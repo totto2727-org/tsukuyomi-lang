@@ -144,6 +144,119 @@ pub fn propSubst p varName repl =
     | POr a b -> POr (propSubst a varName repl) (propSubst b varName repl)
     | PNot inner -> PNot (propSubst inner varName repl)
 
+fn simdLanesFromTy : @typ.Ty -> (Bool, Int)
+fn simdLanesFromTy t =
+  match t with
+    | @typ.TSimd _ laneTy ->
+      match laneTy with
+        | @typ.TConstNat n -> (true, n)
+        | _ -> (false, 0)
+    | @typ.TComptime inner -> simdLanesFromTy inner
+    | _ -> (false, 0)
+
+fn lookupParamTyByName : List String -> List @typ.Ty -> String -> Int -> Int -> (Bool, @typ.Ty)
+fn lookupParamTyByName names tys target i n =
+  if i >= n || i >= @list.len tys then (false, @typ.TUnit)
+  else if @list.get names i == target then (true, @list.get tys i)
+  else lookupParamTyByName names tys target (i + 1) n
+
+fn simdLanesOfExpr : ContractCtx -> @syn.Expr -> (Bool, Int)
+fn simdLanesOfExpr ctx e =
+  match e with
+    | @syn.EVar vq ->
+      let (okP, pty) =
+        if @str.len vq.alias == 0 then
+          lookupParamTyByName ctx.finfo.params ctx.finfo.paramTys vq.name 0 (@list.len ctx.finfo.params)
+        else (false, @typ.TUnit)
+      let (okPl, pn) = if okP then simdLanesFromTy pty else (false, 0)
+      if okPl then (true, pn)
+      else simdLanesFromExprTyMap ctx.ws ctx.pkgId e
+    | _ -> simdLanesFromExprTyMap ctx.ws ctx.pkgId e
+
+fn simdLanesFromExprTyMap : @typ.CheckedWorkspace -> Int -> @syn.Expr -> (Bool, Int)
+fn simdLanesFromExprTyMap ws pkgId e =
+  if pkgId < 0 || pkgId >= @list.len ws.packages then (false, 0)
+  else
+    let pkg = @list.get ws.packages pkgId
+    let key = @typ.exprLocKey (exprSpan e)
+    if @mutableMap.has pkg.exprTys key then
+      simdLanesFromTy (@mutableMap.getOr pkg.exprTys key @typ.TUnit)
+    else (false, 0)
+
+fn isStdSimdPkg : @typ.CheckedPkg -> Bool
+fn isStdSimdPkg pkg =
+  pkg.isStd && (pkg.path == "std/simd" || @str.endsWith pkg.path "/std/simd")
+
+fn checkSimdLaneBoundsCall : ContractCtx -> @syn.QName -> Bool -> List @syn.Expr -> @syn.Span -> List Prop -> MutableMap String LinExpr -> Bool
+fn checkSimdLaneBoundsCall ctx q isSimdCallee args sp hyps env =
+  let isCheck =
+    (isSimdCallee && (q.name == "extractLaneAt" || q.name == "replaceLaneAt"))
+      || (q.alias == "simd" && (q.name == "extractLaneAt" || q.name == "replaceLaneAt"))
+      || (q.alias == "simdrt" && (q.name == "extractLane" || q.name == "replaceLane"))
+  if not isCheck || @list.len args < 2 then false
+  else
+    let vecExpr = @list.get args 0
+    let idxExpr = @list.get args 1
+    let (okLanes, nLanes) = simdLanesOfExpr ctx vecExpr
+    if not okLanes then false
+    else
+      let (okIdx, idxLin) = exprToLinWithWs ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys idxExpr env
+      let (okHyps, goal, idxVal) =
+        if okIdx then
+          (true, PAnd (PGe idxLin (linConst 0)) (PLt idxLin (linConst nLanes)), idxLin)
+        else
+          let tmp = linVar (freshTmpVar ctx "lane")
+          (false, PAnd (PGe tmp (linConst 0)) (PLt tmp (linConst nLanes)), tmp)
+      let _ = okHyps
+      let sub = cloneLinMap env
+      let _ = @mutableMap.set sub "lane" idxVal
+      let exprText = "0 <= lane && lane < " ++ @int.toString nLanes
+      let _ = recordObligationFull ctx "TKY-PROVE-001" ("@" ++ q.alias ++ "." ++ q.name) "SIMD lane bounds" sp sp exprText hyps goal ["lane"] sub
+      true
+
+fn exprToLinWithWs : @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr)
+fn exprToLinWithWs ws pkgId pnames ptys e env =
+  match e with
+    | @syn.EApp callee args _ ->
+      match callee with
+        | @syn.EVar q ->
+          if (q.alias == "simd" || q.alias == "simdrt") && q.name == "lanes" && @list.len args == 1 then
+            let arg = @list.get args 0
+            let (okP, pty) =
+              match arg with
+                | @syn.EVar vq ->
+                  if @str.len vq.alias == 0 then lookupParamTyByName pnames ptys vq.name 0 (@list.len pnames)
+                  else (false, @typ.TUnit)
+                | _ -> (false, @typ.TUnit)
+            let (ok1, n1) = if okP then simdLanesFromTy pty else (false, 0)
+            if ok1 then (true, linConst n1)
+            else
+              let (ok2, n2) = simdLanesFromExprTyMap ws pkgId arg
+              if ok2 then (true, linConst n2)
+              else exprToLin e env
+          else exprToLin e env
+        | _ -> exprToLin e env
+    | @syn.EUnary op inner _ ->
+      match op with
+        | @syn.OpNeg ->
+          let (ok, l) = exprToLinWithWs ws pkgId pnames ptys inner env
+          if ok then (true, linScale (-1) l) else (false, linConst 0)
+        | _ -> (false, linConst 0)
+    | @syn.EBinary op lhs rhs _ ->
+      let (okL, l) = exprToLinWithWs ws pkgId pnames ptys lhs env
+      let (okR, r) = exprToLinWithWs ws pkgId pnames ptys rhs env
+      if not okL || not okR then (false, linConst 0)
+      else
+        match op with
+          | @syn.OpAdd -> (true, linAdd l r)
+          | @syn.OpSub -> (true, linSub l r)
+          | @syn.OpMul ->
+            if @list.len l.terms == 0 then (true, linScale l.constant r)
+            else if @list.len r.terms == 0 then (true, linScale r.constant l)
+            else (false, linConst 0)
+          | _ -> (false, linConst 0)
+    | _ -> exprToLin e env
+
 fn exprToLin : @syn.Expr -> MutableMap String LinExpr -> (Bool, LinExpr)
 fn exprToLin e env =
   match e with
@@ -250,8 +363,8 @@ fn bindPredArgs pnames args i n callerEnv calleeEnv =
       let _ = @mutableMap.set calleeEnv (@list.get pnames i) lin
       bindPredArgs pnames args (i + 1) n callerEnv calleeEnv
 
-fn evalBlockToPropIn : @typ.CheckedWorkspace -> Int -> List @syn.Stmt -> Int -> Int -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop)
-fn evalBlockToPropIn ws pkgId stmts i n env depth visited =
+fn evalBlockToPropIn : @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> List @syn.Stmt -> Int -> Int -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop)
+fn evalBlockToPropIn ws pkgId pnames ptys stmts i n env depth visited =
   if i >= n then (false, PTrue)
   else
     let isLast = i + 1 == n
@@ -261,41 +374,41 @@ fn evalBlockToPropIn ws pkgId stmts i n env depth visited =
         else
           match pat with
             | @syn.PatVar vname _ ->
-              let (okL, lin) = exprToLin val env
+              let (okL, lin) = exprToLinWithWs ws pkgId pnames ptys val env
               if not okL then (false, PTrue)
               else
                 let _ = @mutableMap.set env vname lin
-                evalBlockToPropIn ws pkgId stmts (i + 1) n env depth visited
+                evalBlockToPropIn ws pkgId pnames ptys stmts (i + 1) n env depth visited
             | _ -> (false, PTrue)
       | @syn.StmtExpr e ->
         if isLast then
-          exprToPropIn ws pkgId e env depth visited
+          exprToPropIn ws pkgId pnames ptys e env depth visited
         else (false, PTrue)
 
-fn exprToPropIn : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop)
-fn exprToPropIn ws pkgId e env depth visited =
+fn exprToPropIn : @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> @syn.Expr -> MutableMap String LinExpr -> Int -> MutableMap String Int -> (Bool, Prop)
+fn exprToPropIn ws pkgId pnames ptys e env depth visited =
   match e with
     | @syn.EBool b _ -> (true, if b then PTrue else PFalse)
-    | @syn.EAnn inner _ _ -> exprToPropIn ws pkgId inner env depth visited
+    | @syn.EAnn inner _ _ -> exprToPropIn ws pkgId pnames ptys inner env depth visited
     | @syn.EUnary op inner _ ->
       match op with
         | @syn.OpNot ->
-          let (ok, p) = exprToPropIn ws pkgId inner env depth visited
+          let (ok, p) = exprToPropIn ws pkgId pnames ptys inner env depth visited
           if ok then (true, PNot p) else (false, PTrue)
         | _ -> (false, PTrue)
     | @syn.EBinary op lhs rhs _ ->
       match op with
         | @syn.OpAnd ->
-          let (okL, l) = exprToPropIn ws pkgId lhs env depth visited
-          let (okR, r) = exprToPropIn ws pkgId rhs env depth visited
+          let (okL, l) = exprToPropIn ws pkgId pnames ptys lhs env depth visited
+          let (okR, r) = exprToPropIn ws pkgId pnames ptys rhs env depth visited
           if okL && okR then (true, PAnd l r) else (false, PTrue)
         | @syn.OpOr ->
-          let (okL, l) = exprToPropIn ws pkgId lhs env depth visited
-          let (okR, r) = exprToPropIn ws pkgId rhs env depth visited
+          let (okL, l) = exprToPropIn ws pkgId pnames ptys lhs env depth visited
+          let (okR, r) = exprToPropIn ws pkgId pnames ptys rhs env depth visited
           if okL && okR then (true, POr l r) else (false, PTrue)
         | _ ->
-          let (okL, l) = exprToLin lhs env
-          let (okR, r) = exprToLin rhs env
+          let (okL, l) = exprToLinWithWs ws pkgId pnames ptys lhs env
+          let (okR, r) = exprToLinWithWs ws pkgId pnames ptys rhs env
           if not okL || not okR then
             (false, PTrue)
           else
@@ -308,14 +421,14 @@ fn exprToPropIn ws pkgId e env depth visited =
               | @syn.OpNeq -> (true, PNeq l r)
               | _ -> (false, PTrue)
     | @syn.EIf cond tb eb _ ->
-      let (okC, cp) = exprToPropIn ws pkgId cond env depth visited
-      let (okT, tp) = exprToPropIn ws pkgId tb env depth visited
-      let (okE, ep) = exprToPropIn ws pkgId eb env depth visited
+      let (okC, cp) = exprToPropIn ws pkgId pnames ptys cond env depth visited
+      let (okT, tp) = exprToPropIn ws pkgId pnames ptys tb env depth visited
+      let (okE, ep) = exprToPropIn ws pkgId pnames ptys eb env depth visited
       if okC && okT && okE then
         (true, POr (PAnd cp tp) (PAnd (PNot cp) ep))
       else (false, PTrue)
     | @syn.EBlock stmts _ ->
-      evalBlockToPropIn ws pkgId stmts 0 (@list.len stmts) (cloneLinMap env) depth visited
+      evalBlockToPropIn ws pkgId pnames ptys stmts 0 (@list.len stmts) (cloneLinMap env) depth visited
     | @syn.EApp callee args _ ->
       if depth >= 4 then (false, PTrue)
       else
@@ -340,13 +453,17 @@ fn exprToPropIn ws pkgId e env depth visited =
                     else
                       let nextVisited = cloneVisitMap visited
                       let _ = @mutableMap.set nextVisited visitKey 1
-                      exprToPropIn ws pid calleeFn.body calleeEnv (depth + 1) nextVisited
+                      exprToPropIn ws pid calleeFn.params calleeFn.paramTys calleeFn.body calleeEnv (depth + 1) nextVisited
           | _ -> (false, PTrue)
     | _ -> (false, PTrue)
 
+fn exprToPropWithParams : @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> @syn.Expr -> MutableMap String LinExpr -> (Bool, Prop)
+fn exprToPropWithParams ws pkgId pnames ptys e env =
+  exprToPropIn ws pkgId pnames ptys e env 0 (@mutableMap.new ())
+
 fn exprToProp : @typ.CheckedWorkspace -> Int -> @syn.Expr -> MutableMap String LinExpr -> (Bool, Prop)
 fn exprToProp ws pkgId e env =
-  exprToPropIn ws pkgId e env 0 (@mutableMap.new ())
+  exprToPropIn ws pkgId [] [] e env 0 (@mutableMap.new ())
 
 fn opToStr : @syn.BinOp -> String
 fn opToStr op =
@@ -538,13 +655,13 @@ fn addParamHyps ctx pnames ptys i n hyps =
         | _ -> hyps
     addParamHyps ctx pnames ptys (i + 1) n nextHyps
 
-fn addReqHyps : @typ.CheckedWorkspace -> Int -> List @syn.Expr -> Int -> Int -> MutableMap String LinExpr -> List Prop -> List Prop
-fn addReqHyps ws pkgId reqs i n env hyps =
+fn addReqHyps : @typ.CheckedWorkspace -> Int -> List String -> List @typ.Ty -> List @syn.Expr -> Int -> Int -> MutableMap String LinExpr -> List Prop -> List Prop
+fn addReqHyps ws pkgId pnames ptys reqs i n env hyps =
   if i >= n then hyps
   else
-    let (ok, f) = exprToProp ws pkgId (@list.get reqs i) env
+    let (ok, f) = exprToPropWithParams ws pkgId pnames ptys (@list.get reqs i) env
     let nextHyps = if ok then appendProps hyps f else hyps
-    addReqHyps ws pkgId reqs (i + 1) n env nextHyps
+    addReqHyps ws pkgId pnames ptys reqs (i + 1) n env nextHyps
 
 fn assumeCallPost : ContractCtx -> @syn.Expr -> LinExpr -> MutableMap String LinExpr -> List Prop -> List Prop
 fn assumeCallPost ctx e target env hyps =
@@ -860,7 +977,7 @@ fn prepareCallArgs ctx pnames args i np na env callHyps subEnv =
   else
     let arg = @list.get args i
     let pname = @list.get pnames i
-    let (okL, lin) = exprToLin arg env
+    let (okL, lin) = exprToLinWithWs ctx.ws ctx.pkgId ctx.finfo.params ctx.finfo.paramTys arg env
     let nextHyps =
       if okL then
         let _ = @mutableMap.set subEnv pname lin
@@ -938,14 +1055,23 @@ fn checkExprCalls ctx e hyps env =
       match callee with
         | @syn.EVar q ->
           let pid = resolvePkgId ctx q
-          if pid >= 0 && pid < @list.len ctx.ws.packages then
+          let hasPkg = pid >= 0 && pid < @list.len ctx.ws.packages
+          let isSimdCallee = if hasPkg then isStdSimdPkg (@list.get ctx.ws.packages pid) else false
+          let checkedSimdBounds = checkSimdLaneBoundsCall ctx q isSimdCallee args sp hyps env
+          if hasPkg then
             let pkg = @list.get ctx.ws.packages pid
             if @mutableMap.has pkg.fns q.name then
               let calleeFn = @mutableMap.getOr pkg.fns q.name (dummyFn ())
               let subEnv = @mutableMap.new ()
               let callHyps = prepareCallArgs ctx calleeFn.params args 0 (@list.len calleeFn.params) (@list.len args) env hyps subEnv
               let _ = checkCallParamRefis ctx calleeFn calleeFn.params calleeFn.paramTys 0 (@list.len calleeFn.params) sp callHyps subEnv
-              checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@list.len calleeFn.reqExprs) (@list.len args) sp callHyps subEnv
+              let skipSimdReq =
+                checkedSimdBounds
+                  && isSimdCallee
+                  && (q.name == "extractLaneAt" || q.name == "replaceLaneAt")
+                  && @list.len args >= @list.len calleeFn.params
+              if skipSimdReq then ()
+              else checkCallReqs ctx pid calleeFn calleeFn.reqExprs 0 (@list.len calleeFn.reqExprs) (@list.len args) sp callHyps subEnv
             else ()
           else ()
         | _ -> ()
@@ -1003,7 +1129,7 @@ fn verifyPkgFns ws pkg fnNames i n out =
     }
     let env = @mutableMap.new ()
     let h1 = addParamHyps ctx finfo.params finfo.paramTys 0 (@list.len finfo.params) []
-    let h2 = addReqHyps ws pkg.pkgId finfo.reqExprs 0 (@list.len finfo.reqExprs) env h1
+    let h2 = addReqHyps ws pkg.pkgId finfo.params finfo.paramTys finfo.reqExprs 0 (@list.len finfo.reqExprs) env h1
     let _ = checkExprAsReturn ctx finfo.body h2 env
     verifyPkgFns ws pkg fnNames (i + 1) n out
 
@@ -1111,7 +1237,7 @@ pub fn collectFnEntryPropsInPkg ws pkgId finfo =
   let h1 = collectNormParamHyps ws finfo.paramTys 0 (@list.len finfo.paramTys) []
   let env = @mutableMap.new ()
   let _ = buildNormParamEnv finfo.params 0 (@list.len finfo.params) env
-  addReqHyps ws pkgId finfo.reqExprs 0 (@list.len finfo.reqExprs) env h1
+  addReqHyps ws pkgId finfo.params finfo.paramTys finfo.reqExprs 0 (@list.len finfo.reqExprs) env h1
 
 pub fn collectFnEntryProps : @typ.CheckedWorkspace -> @typ.FnInfo -> List Prop
 pub fn collectFnEntryProps ws finfo =

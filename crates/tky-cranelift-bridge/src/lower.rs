@@ -1,14 +1,17 @@
 use crate::fast_lower::{
     compile_fast_fn_and_wrapper, emit_bounds_check, emit_check_fuel_cancel, emit_checked_div_mod,
-    emit_inline_safepoint_fuel, val_ret_cranelift, val_ty_cranelift,
+    emit_inline_safepoint_fuel, fast_fn_sig_types, fast_ret_uses_sret,
 };
 use crate::obj_emit::NativeObjectEmitter;
+use crate::simd_lower::{
+    alloc_temp_simd_slot, load_chunks_from_mem, spill_chunks_to_slot, zero_i8x16,
+};
 use crate::wire::{
     LocalId, MirWireClosureFn as MirClosureFn, MirWireFn as MirFn, MirWireProgram as MirProgram,
     MirWireTsCapKind, MirWireTsForeignDecl, WireBinOp as BinOp, WireBoxKind as BoxKind,
     WireBuiltinOp as BuiltinOp, WireForeignArg, WireForeignTy as ForeignTy, WireNumTy as NumTy,
-    WirePatCond as MirPatCond, WirePlace as MirPlace, WireStmt as MirStmt, WireUnOp as UnOp,
-    WireValTy as ValTy,
+    WirePatCond as MirPatCond, WirePlace as MirPlace, WireSimdLocalTy, WireSimdTy,
+    WireStmt as MirStmt, WireUnOp as UnOp, WireValTy as ValTy,
 };
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -52,7 +55,11 @@ pub(crate) struct FastFnSig {
 }
 
 fn is_fast_sig_ty(t: ValTy) -> bool {
-    matches!(t, ValTy::Int | ValTy::Bool | ValTy::Unit | ValTy::Obj)
+    match t {
+        ValTy::Val => false,
+        ValTy::Simd(sty) => sty.chunk_count() <= 4,
+        _ => true,
+    }
 }
 
 fn foreign_ty_code(ft: ForeignTy) -> u32 {
@@ -131,15 +138,15 @@ impl<'a> ProgramCompiler<'a> {
         })
     }
 
-    pub(crate) fn import_internal_func(
+    pub(crate) fn import_internal_func_multi(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         name: &str,
         params: &[Type],
-        ret: Option<Type>,
+        rets: &[Type],
     ) -> FuncRef {
         let (ns, idx) = self.register_internal_fn(name);
-        let sig = self.make_sig(params, ret);
+        let sig = self.make_sig_multi(params, rets);
         let sig_ref = builder.import_signature(sig);
         let user_ref = builder
             .func
@@ -304,6 +311,17 @@ impl<'a> ProgramCompiler<'a> {
         sig
     }
 
+    pub(crate) fn make_sig_multi(&self, params: &[Type], rets: &[Type]) -> Signature {
+        let mut sig = Signature::new(self.call_conv);
+        for &t in params {
+            sig.params.push(AbiParam::new(t));
+        }
+        for &r in rets {
+            sig.returns.push(AbiParam::new(r));
+        }
+        sig
+    }
+
     fn compile_main_entry(
         &mut self,
         entry_fn: &str,
@@ -398,6 +416,7 @@ impl<'a> ProgramCompiler<'a> {
             let meta = FnMeta {
                 locals_count: f.locals_count,
                 simd_locals_count: f.simd_locals_count,
+                simd_local_tys: f.simd_local_tys.clone(),
                 fn_sym: Some(f.symbol.clone()),
                 param_count: f.params.len(),
             };
@@ -462,6 +481,7 @@ impl<'a> ProgramCompiler<'a> {
             let meta = FnMeta {
                 locals_count: c.locals_count,
                 simd_locals_count: c.simd_locals_count,
+                simd_local_tys: c.simd_local_tys.clone(),
                 fn_sym: None,
                 param_count: 0,
             };
@@ -586,7 +606,9 @@ pub(crate) struct FnLower<'a, 'b, 'c> {
     cur_params_slot: Option<StackSlot>,
     tail_args_slot: Option<StackSlot>,
     st_var: Variable,
-    pub(crate) simd_vars: Vec<Variable>,
+    pub(crate) simd_locals: BTreeMap<LocalId, (WireSimdTy, Vec<Variable>)>,
+    pub(crate) legacy_simd_vars: Vec<Variable>,
+    pub(crate) legacy_simd_mode: bool,
     cleanup_block: Block,
     catch_stack: Vec<(Block, LocalId)>,
     env_map: BTreeMap<String, Value>,
@@ -597,6 +619,7 @@ pub(crate) struct FnLower<'a, 'b, 'c> {
 struct FnMeta {
     locals_count: usize,
     simd_locals_count: usize,
+    simd_local_tys: Vec<WireSimdLocalTy>,
     fn_sym: Option<String>,
     param_count: usize,
 }
@@ -614,6 +637,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         let FnMeta {
             locals_count,
             simd_locals_count,
+            simd_local_tys,
             fn_sym,
             param_count,
         } = meta;
@@ -643,14 +667,28 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         builder.ins().stack_store(p, zero64, tmp_out_slot, 0);
         builder.ins().stack_store(p, zero64, tmp_out_slot, 8);
 
-        let mut simd_vars = Vec::with_capacity(simd_locals_count);
-        if simd_locals_count > 0 {
-            let zero8 = builder.ins().iconst(types::I8, 0);
-            let zero_vec = builder.ins().splat(types::I8X16, zero8);
-            for _ in 0..simd_locals_count {
-                let sv = builder.declare_var(types::I8X16);
-                builder.def_var(sv, zero_vec);
-                simd_vars.push(sv);
+        let mut simd_locals = BTreeMap::new();
+        let mut legacy_simd_vars = Vec::new();
+        let legacy_simd_mode = simd_local_tys.is_empty() && simd_locals_count > 0;
+        if !simd_local_tys.is_empty() || legacy_simd_mode {
+            let zero_vec = zero_i8x16(builder);
+            for entry in &simd_local_tys {
+                let k = entry.ty.chunk_count();
+                let mut vars = Vec::with_capacity(k);
+                for _ in 0..k {
+                    let sv = builder.declare_var(types::I8X16);
+                    builder.def_var(sv, zero_vec);
+                    vars.push(sv);
+                }
+                simd_locals.insert(entry.local, (entry.ty, vars));
+            }
+            if legacy_simd_mode {
+                legacy_simd_vars.reserve(simd_locals_count);
+                for _ in 0..simd_locals_count {
+                    let sv = builder.declare_var(types::I8X16);
+                    builder.def_var(sv, zero_vec);
+                    legacy_simd_vars.push(sv);
+                }
             }
         }
 
@@ -675,13 +713,19 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             cur_params_slot: None,
             tail_args_slot: None,
             st_var,
-            simd_vars,
+            simd_locals,
+            legacy_simd_vars,
+            legacy_simd_mode,
             cleanup_block,
             catch_stack: Vec::new(),
             env_map: BTreeMap::new(),
             func_refs: BTreeMap::new(),
             terminated: false,
         }
+    }
+
+    pub(crate) fn is_aarch64(&self) -> bool {
+        matches!(self.compiler.arch, target_lexicon::Architecture::Aarch64(_))
     }
 
     pub(crate) fn ptr_ty(&self) -> Type {
@@ -730,6 +774,273 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         });
         self.func_refs.insert(name.to_string(), fref);
         fref
+    }
+
+    fn get_internal_fref_multi(&mut self, name: &str, params: &[Type], rets: &[Type]) -> FuncRef {
+        if let Some(&fref) = self.func_refs.get(name) {
+            return fref;
+        }
+        let (ns, idx) = self.compiler.register_internal_fn(name);
+        let sig = self.compiler.make_sig_multi(params, rets);
+        let sig_ref = self.builder.import_signature(sig);
+        let user_ref = self
+            .builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(ns, idx));
+        let colocated = self.compiler.defined_syms.contains(name);
+        let fref = self.builder.import_function(ExtFuncData {
+            name: ExternalName::User(user_ref),
+            signature: sig_ref,
+            colocated,
+            patchable: false,
+        });
+        self.func_refs.insert(name.to_string(), fref);
+        fref
+    }
+
+    fn box_simd_into_ptr(&mut self, dst_ptr: Value, ty: WireSimdTy, chunks: &[Value]) {
+        let p = self.ptr_ty();
+        let slot_addr = spill_chunks_to_slot(self.builder, p, ty, chunks);
+        let ec = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(ty.elem_code()));
+        let lc = self.builder.ins().iconst(types::I32, i64::from(ty.lanes));
+        let tb = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(ty.total_bytes()));
+        let fref = self.get_extern_fref(
+            "tky_cl_simd_box",
+            &[p, types::I32, types::I32, p, types::I32],
+            None,
+        );
+        self.builder
+            .ins()
+            .call(fref, &[dst_ptr, ec, lc, slot_addr, tb]);
+    }
+
+    fn unbox_ptr_into_simd(
+        &mut self,
+        dst: LocalId,
+        ty: WireSimdTy,
+        src_ptr: Value,
+    ) -> Result<(), String> {
+        let p = self.ptr_ty();
+        let ec = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(ty.elem_code()));
+        let lc = self.builder.ins().iconst(types::I32, i64::from(ty.lanes));
+        let tb = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(ty.total_bytes()));
+        let fref = self.get_extern_fref(
+            "tky_cl_simd_unbox_ptr",
+            &[p, types::I32, types::I32, types::I32],
+            Some(p),
+        );
+        let call = self.builder.ins().call(fref, &[src_ptr, ec, lc, tb]);
+        let data_p = self.builder.inst_results(call)[0];
+        let chunks = load_chunks_from_mem(self.builder, ty, data_p, false);
+        self.def_simd_chunks(dst, &chunks)
+    }
+
+    fn copy_local_option_a(&mut self, dst: LocalId, src: LocalId) -> Result<(), String> {
+        let dst_simd = self.simd_locals.get(&dst).map(|(t, _)| *t);
+        let src_simd = self.simd_locals.get(&src).map(|(t, _)| *t);
+        match (dst_simd, src_simd) {
+            (Some(_), Some(_)) => {
+                let chunks = self.use_simd_chunks(src)?;
+                self.def_simd_chunks(dst, &chunks)
+            }
+            (Some(dty), None) => {
+                let sp = self.local_ptr(src);
+                self.unbox_ptr_into_simd(dst, dty, sp)
+            }
+            (None, Some(sty)) => {
+                let chunks = self.use_simd_chunks(src)?;
+                let dp = self.local_ptr(dst);
+                self.box_simd_into_ptr(dp, sty, &chunks);
+                Ok(())
+            }
+            (None, None) => {
+                let d = self.local_ptr(dst);
+                let v = self.local_ptr(src);
+                self.call_retain_into(d, v);
+                Ok(())
+            }
+        }
+    }
+
+    fn load_fast_arg(&mut self, local: LocalId, pt: ValTy) -> Result<Vec<Value>, String> {
+        let p = self.ptr_ty();
+        match pt {
+            ValTy::Int | ValTy::U64 => Ok(vec![self.load_i64(local)]),
+            ValTy::Bool => Ok(vec![self.load_bool(local)]),
+            ValTy::Unit => Ok(vec![self.builder.ins().iconst(types::I32, 0)]),
+            ValTy::Obj => Ok(vec![self.load_i64(local)]),
+            ValTy::I8 | ValTy::U8 => {
+                let r = self.load_i64(local);
+                Ok(vec![self.builder.ins().ireduce(types::I8, r)])
+            }
+            ValTy::I16 | ValTy::U16 => {
+                let r = self.load_i64(local);
+                Ok(vec![self.builder.ins().ireduce(types::I16, r)])
+            }
+            ValTy::I32 | ValTy::U32 => {
+                let r = self.load_i64(local);
+                Ok(vec![self.builder.ins().ireduce(types::I32, r)])
+            }
+            ValTy::F32 => Ok(vec![self.load_f32(local)]),
+            ValTy::F64 => Ok(vec![self.load_f64(local)]),
+            ValTy::Simd(sty) => {
+                if self.simd_locals.contains_key(&local) {
+                    self.use_simd_chunks(local)
+                } else {
+                    let sp = self.local_ptr(local);
+                    let ec = self
+                        .builder
+                        .ins()
+                        .iconst(types::I32, i64::from(sty.elem_code()));
+                    let lc = self.builder.ins().iconst(types::I32, i64::from(sty.lanes));
+                    let tb = self
+                        .builder
+                        .ins()
+                        .iconst(types::I32, i64::from(sty.total_bytes()));
+                    let fref = self.get_extern_fref(
+                        "tky_cl_simd_unbox_ptr",
+                        &[p, types::I32, types::I32, types::I32],
+                        Some(p),
+                    );
+                    let call = self.builder.ins().call(fref, &[sp, ec, lc, tb]);
+                    let data_p = self.builder.inst_results(call)[0];
+                    Ok(load_chunks_from_mem(self.builder, sty, data_p, false))
+                }
+            }
+            ValTy::Val => Ok(vec![self.local_ptr(local)]),
+        }
+    }
+
+    fn store_fast_ret(
+        &mut self,
+        dst: LocalId,
+        ret_ty: ValTy,
+        results: &[Value],
+    ) -> Result<(), String> {
+        match ret_ty {
+            ValTy::Int => self.store_primitive(dst, TKY_TAG_INT, results[0]),
+            ValTy::U64 => self.store_primitive(dst, TKY_TAG_UINT, results[0]),
+            ValTy::I8 | ValTy::I16 | ValTy::I32 => {
+                let ext = self.builder.ins().sextend(types::I64, results[0]);
+                self.store_primitive(dst, TKY_TAG_INT, ext);
+            }
+            ValTy::U8 | ValTy::U16 | ValTy::U32 => {
+                let ext = self.builder.ins().uextend(types::I64, results[0]);
+                self.store_primitive(dst, TKY_TAG_UINT, ext);
+            }
+            ValTy::F32 => {
+                let b32 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I32, MachMemFlags::new(), results[0]);
+                let b64 = self.builder.ins().uextend(types::I64, b32);
+                self.store_primitive(dst, TKY_TAG_F32, b64);
+            }
+            ValTy::F64 => {
+                let b64 = self
+                    .builder
+                    .ins()
+                    .bitcast(types::I64, MachMemFlags::new(), results[0]);
+                self.store_primitive(dst, TKY_TAG_F64, b64);
+            }
+            ValTy::Bool => {
+                let ext = self.builder.ins().uextend(types::I64, results[0]);
+                self.store_primitive(dst, TKY_TAG_BOOL, ext);
+            }
+            ValTy::Unit => self.store_unit(dst),
+            ValTy::Obj => self.store_primitive(dst, TKY_TAG_OBJ, results[0]),
+            ValTy::Simd(sty) => {
+                if self.simd_locals.contains_key(&dst) {
+                    self.def_simd_chunks(dst, results)?;
+                } else {
+                    let dp = self.local_ptr(dst);
+                    self.box_simd_into_ptr(dp, sty, results);
+                }
+            }
+            ValTy::Val => {
+                let dp = self.local_ptr(dst);
+                self.call_move_into(dp, results[0]);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_check_status_simd(
+        &mut self,
+        st: Value,
+        dst: LocalId,
+        dty: WireSimdTy,
+    ) -> Result<(), String> {
+        self.builder.def_var(self.st_var, st);
+        let tmp_ptr = self.tmp_out_ptr();
+
+        if let Some(&(catch_block, err_local)) = self.catch_stack.last() {
+            let is_err = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, TKY_DONE_ERR);
+            let on_err = self.builder.create_block();
+            let not_err = self.builder.create_block();
+            self.builder.ins().brif(is_err, on_err, &[], not_err, &[]);
+
+            self.builder.switch_to_block(on_err);
+            self.builder.seal_block(on_err);
+            let err_ptr = self.local_ptr(err_local);
+            self.call_move_into(err_ptr, tmp_ptr);
+            let ok = self.builder.ins().iconst(types::I32, TKY_DONE_OK);
+            self.builder.def_var(self.st_var, ok);
+            self.builder.ins().jump(catch_block, &[]);
+
+            self.builder.switch_to_block(not_err);
+            self.builder.seal_block(not_err);
+            let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_OK);
+            let ok_block = self.builder.create_block();
+            let cancel_block = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_ok, ok_block, &[], cancel_block, &[]);
+
+            self.builder.switch_to_block(cancel_block);
+            self.builder.seal_block(cancel_block);
+            self.call_release(tmp_ptr);
+            self.builder.ins().jump(self.cleanup_block, &[]);
+
+            self.builder.switch_to_block(ok_block);
+            self.builder.seal_block(ok_block);
+        } else {
+            let is_ok = self.builder.ins().icmp_imm_s(IntCC::Equal, st, TKY_DONE_OK);
+            let ok_block = self.builder.create_block();
+            let fail_block = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_ok, ok_block, &[], fail_block, &[]);
+
+            self.builder.switch_to_block(fail_block);
+            self.builder.seal_block(fail_block);
+            self.copy_val_raw(self.out_ptr, tmp_ptr);
+            self.zero_val_raw(tmp_ptr);
+            self.builder.ins().jump(self.cleanup_block, &[]);
+
+            self.builder.switch_to_block(ok_block);
+            self.builder.seal_block(ok_block);
+        }
+
+        self.unbox_ptr_into_simd(dst, dty, tmp_ptr)?;
+        self.call_release(tmp_ptr);
+        self.zero_val_raw(tmp_ptr);
+        Ok(())
     }
 
     fn get_internal_fref(&mut self, name: &str, params: &[Type], ret: Option<Type>) -> FuncRef {
@@ -901,21 +1212,27 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.ins().stack_addr(p, slot, 0)
     }
 
-    fn emit_tail_jump(&mut self, args: &[LocalId]) {
+    fn emit_tail_jump(&mut self, args: &[LocalId]) -> Result<(), String> {
         let p = self.ptr_ty();
         let tail_args_slot = self.tail_args_slot.expect("tail_args_slot");
         let tail_reset_blk = self.tail_reset_blk.expect("tail_reset_blk");
         for (i, &a) in args.iter().enumerate() {
-            let src_ptr = self.local_ptr(a);
             let dst_ptr =
                 self.builder
                     .ins()
                     .stack_addr(p, tail_args_slot, (i as i32) * (VAL_SIZE as i32));
-            self.call_retain_into(dst_ptr, src_ptr);
+            if let Some(sty) = self.simd_locals.get(&a).map(|(t, _)| *t) {
+                let chunks = self.use_simd_chunks(a)?;
+                self.box_simd_into_ptr(dst_ptr, sty, &chunks);
+            } else {
+                let src_ptr = self.local_ptr(a);
+                self.call_retain_into(dst_ptr, src_ptr);
+            }
         }
         self.used_tail_loop = true;
         self.builder.ins().jump(tail_reset_blk, &[]);
         self.terminated = true;
+        Ok(())
     }
 
     fn lower_stmts_tail(&mut self, stmts: &[MirStmt], target_local: LocalId) -> Result<(), String> {
@@ -959,7 +1276,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 && symbol == fn_sym
                 && args.len() == self.param_count =>
             {
-                self.emit_tail_jump(args);
+                self.emit_tail_jump(args)?;
                 return Ok(());
             }
             MirStmt::If {
@@ -1106,9 +1423,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
 
                     self.lower_stmts_tail(&arm.body, arm.result_val)?;
                     if !self.terminated {
-                        let d = self.local_ptr(*dst);
-                        let rv = self.local_ptr(arm.result_val);
-                        self.call_retain_into(d, rv);
+                        self.copy_local_option_a(*dst, arm.result_val)?;
                         self.builder.ins().jump(done_block, &[]);
                         any_reaches_done = true;
                     }
@@ -1204,9 +1519,15 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         }
 
         if !self.terminated {
-            let ret_ptr = self.local_ptr(ret_local);
-            self.copy_val_raw(self.out_ptr, ret_ptr);
-            self.zero_val_raw(ret_ptr);
+            if let Some(sty) = self.simd_locals.get(&ret_local).map(|(t, _)| *t) {
+                let chunks = self.use_simd_chunks(ret_local)?;
+                self.zero_val_raw(self.out_ptr);
+                self.box_simd_into_ptr(self.out_ptr, sty, &chunks);
+            } else {
+                let ret_ptr = self.local_ptr(ret_local);
+                self.copy_val_raw(self.out_ptr, ret_ptr);
+                self.zero_val_raw(ret_ptr);
+            }
             self.builder.ins().jump(self.cleanup_block, &[]);
         }
 
@@ -1219,6 +1540,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.switch_to_block(reset_blk);
                 self.builder.seal_block(reset_blk);
                 for i in 0..self.locals_count {
+                    if self.simd_locals.contains_key(&i) {
+                        continue;
+                    }
                     let ptr = self.local_ptr(i);
                     self.call_release(ptr);
                     self.zero_val_raw(ptr);
@@ -1248,6 +1572,9 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
         self.builder.switch_to_block(self.cleanup_block);
         self.builder.seal_block(self.cleanup_block);
         for i in 0..self.locals_count {
+            if self.simd_locals.contains_key(&i) {
+                continue;
+            }
             let ptr = self.local_ptr(i);
             self.call_release(ptr);
         }
@@ -1356,38 +1683,50 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.builder.seal_block(ok_blk);
             }
             MirStmt::AssignCopy { dst, src } => {
-                let src_ptr = match src {
-                    MirPlace::Local { index: id } => self.local_ptr(*id),
-                    MirPlace::Param { index: idx } => match &self.kind {
-                        FnKind::TopLevel { param_ptrs } => {
-                            if !self.param_ptr_vars.is_empty() {
-                                self.builder.use_var(self.param_ptr_vars[*idx])
-                            } else {
-                                param_ptrs[*idx]
+                if let MirPlace::Local { index: id } = src {
+                    self.copy_local_option_a(*dst, *id)?;
+                } else {
+                    let src_ptr = match src {
+                        MirPlace::Param { index: idx } => match &self.kind {
+                            FnKind::TopLevel { param_ptrs } => {
+                                if !self.param_ptr_vars.is_empty() {
+                                    self.builder.use_var(self.param_ptr_vars[*idx])
+                                } else {
+                                    param_ptrs[*idx]
+                                }
                             }
-                        }
-                        FnKind::Closure { argv_ptr, .. } => {
-                            let off = (*idx as i64) * i64::from(VAL_SIZE);
-                            self.builder.ins().iadd_imm_s(*argv_ptr, off)
-                        }
-                    },
-                    MirPlace::Capture { index: idx } => match &self.kind {
-                        FnKind::Closure { captures_ptr, .. } => {
-                            let off = (*idx as i64) * i64::from(VAL_SIZE);
-                            self.builder.ins().iadd_imm_s(*captures_ptr, off)
-                        }
-                        FnKind::TopLevel { .. } => {
-                            return Err("WirePlace::Capture used in top-level function".to_string());
-                        }
-                    },
-                };
-                let dst_ptr = self.local_ptr(*dst);
-                self.call_retain_into(dst_ptr, src_ptr);
+                            FnKind::Closure { argv_ptr, .. } => {
+                                let off = (*idx as i64) * i64::from(VAL_SIZE);
+                                self.builder.ins().iadd_imm_s(*argv_ptr, off)
+                            }
+                        },
+                        MirPlace::Capture { index: idx } => match &self.kind {
+                            FnKind::Closure { captures_ptr, .. } => {
+                                let off = (*idx as i64) * i64::from(VAL_SIZE);
+                                self.builder.ins().iadd_imm_s(*captures_ptr, off)
+                            }
+                            FnKind::TopLevel { .. } => {
+                                return Err(
+                                    "WirePlace::Capture used in top-level function".to_string()
+                                );
+                            }
+                        },
+                        MirPlace::Local { .. } => unreachable!(),
+                    };
+                    if let Some(dty) = self.simd_locals.get(dst).map(|(t, _)| *t) {
+                        self.unbox_ptr_into_simd(*dst, dty, src_ptr)?;
+                    } else {
+                        let dst_ptr = self.local_ptr(*dst);
+                        self.call_retain_into(dst_ptr, src_ptr);
+                    }
+                }
             }
             MirStmt::Release { local: id } => {
-                let ptr = self.local_ptr(*id);
-                self.call_release(ptr);
-                self.zero_val_raw(ptr);
+                if !self.simd_locals.contains_key(id) {
+                    let ptr = self.local_ptr(*id);
+                    self.call_release(ptr);
+                    self.zero_val_raw(ptr);
+                }
             }
             MirStmt::ConstInt { dst, value } => {
                 let v = self.builder.ins().iconst(types::I64, *value);
@@ -1631,11 +1970,20 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 }
             }
             MirStmt::BoxGet { dst, target, index } => {
-                let dst_ptr = self.local_ptr(*dst);
                 let tgt_ptr = self.local_ptr(*target);
                 let idx_v = self.builder.ins().iconst(types::I32, i64::from(*index));
                 let fref = self.get_extern_fref("tky_cl_box_get", &[p, p, types::I32], None);
-                self.builder.ins().call(fref, &[dst_ptr, tgt_ptr, idx_v]);
+                if let Some(dty) = self.simd_locals.get(dst).map(|(t, _)| *t) {
+                    let tmp_p = self.tmp_out_ptr();
+                    self.zero_val_raw(tmp_p);
+                    self.builder.ins().call(fref, &[tmp_p, tgt_ptr, idx_v]);
+                    self.unbox_ptr_into_simd(*dst, dty, tmp_p)?;
+                    self.call_release(tmp_p);
+                    self.zero_val_raw(tmp_p);
+                } else {
+                    let dst_ptr = self.local_ptr(*dst);
+                    self.builder.ins().call(fref, &[dst_ptr, tgt_ptr, idx_v]);
+                }
             }
             MirStmt::BoxTag { dst, target } => {
                 let tgt_ptr = self.local_ptr(*target);
@@ -1679,28 +2027,31 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
             } => {
                 if env_var.is_none() {
                     if let Some(sig) = self.compiler.fast_sig(symbol).cloned() {
-                        let mut sig_tys = Vec::with_capacity(args.len() + 1);
-                        sig_tys.push(p);
-                        let mut call_args = Vec::with_capacity(args.len() + 1);
+                        let (sig_tys, ret_ctys) = fast_fn_sig_types(&sig, p);
+                        let sret_info = if fast_ret_uses_sret(sig.ret_ty) {
+                            match sig.ret_ty {
+                                ValTy::Simd(sty) => {
+                                    Some((sty, alloc_temp_simd_slot(self.builder, p, sty)))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let mut call_args = Vec::with_capacity(args.len() + 2);
                         call_args.push(self.ctx_val);
+                        if let Some((_, sret_addr)) = sret_info {
+                            call_args.push(sret_addr);
+                        }
                         for (i, &a) in args.iter().enumerate() {
                             let pt = sig.param_tys[i];
-                            sig_tys.push(val_ty_cranelift(pt, p));
-                            let v = match pt {
-                                ValTy::Int => self.load_i64(a),
-                                ValTy::Bool => self.load_bool(a),
-                                ValTy::Unit => self.builder.ins().iconst(types::I32, 0),
-                                ValTy::Obj => self.load_i64(a),
-                                ValTy::Val => self.local_ptr(a),
-                                _ => self.local_ptr(a),
-                            };
-                            call_args.push(v);
+                            call_args.extend(self.load_fast_arg(a, pt)?);
                         }
-                        let ret_cty = val_ret_cranelift(sig.ret_ty, p);
-                        let fref = self.get_internal_fref(&sig.fast_sym, &sig_tys, ret_cty);
+                        let fref = self.get_internal_fref_multi(&sig.fast_sym, &sig_tys, &ret_ctys);
                         let call = self.builder.ins().call(fref, &call_args);
+                        let results = self.builder.inst_results(call).to_vec();
                         let rel_opt = if sig.ret_ty == ValTy::Obj {
-                            let obj = self.builder.inst_results(call)[0];
+                            let obj = results[0];
                             let d = self.get_extern_fref("tky_obj_drop_slow", &[p], None);
                             let r = self.get_extern_fref("tky_rt_release_obj_shared", &[p], None);
                             Some((obj, d, r))
@@ -1718,32 +2069,12 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         self.builder.ins().jump(self.cleanup_block, &[]);
                         self.builder.switch_to_block(ok_blk);
                         self.builder.seal_block(ok_blk);
-                        match sig.ret_ty {
-                            ValTy::Int => {
-                                let v = self.builder.inst_results(call)[0];
-                                self.store_primitive(*dst, TKY_TAG_INT, v);
-                            }
-                            ValTy::Bool => {
-                                let b = self.builder.inst_results(call)[0];
-                                let ext = self.builder.ins().uextend(types::I64, b);
-                                self.store_primitive(*dst, TKY_TAG_BOOL, ext);
-                            }
-                            ValTy::Unit => self.store_unit(*dst),
-                            ValTy::Obj => {
-                                let obj = self.builder.inst_results(call)[0];
-                                self.store_primitive(*dst, TKY_TAG_OBJ, obj);
-                            }
-                            ValTy::Val => {
-                                let sp = self.builder.inst_results(call)[0];
-                                let dp = self.local_ptr(*dst);
-                                self.call_move_into(dp, sp);
-                            }
-                            _ => {
-                                let sp = self.builder.inst_results(call)[0];
-                                let dp = self.local_ptr(*dst);
-                                self.call_move_into(dp, sp);
-                            }
-                        }
+                        let final_results = if let Some((sty, sret_addr)) = sret_info {
+                            load_chunks_from_mem(self.builder, sty, sret_addr, true)
+                        } else {
+                            results
+                        };
+                        self.store_fast_ret(*dst, sig.ret_ty, &final_results)?;
                         return Ok(());
                     }
                 }
@@ -1759,13 +2090,35 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let mut call_args = Vec::with_capacity(args.len() + 3);
                 call_args.push(self.ctx_val);
                 call_args.push(env_p);
+                let mut temp_boxed_args = Vec::new();
                 for &a in args {
-                    call_args.push(self.local_ptr(a));
+                    if let Some(sty) = self.simd_locals.get(&a).map(|(t, _)| *t) {
+                        let tmp_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            VAL_SIZE,
+                            3,
+                        ));
+                        let tmp_ptr = self.builder.ins().stack_addr(p, tmp_slot, 0);
+                        self.zero_val_raw(tmp_ptr);
+                        let chunks = self.use_simd_chunks(a)?;
+                        self.box_simd_into_ptr(tmp_ptr, sty, &chunks);
+                        call_args.push(tmp_ptr);
+                        temp_boxed_args.push(tmp_ptr);
+                    } else {
+                        call_args.push(self.local_ptr(a));
+                    }
                 }
                 call_args.push(self.tmp_out_ptr());
                 let call = self.builder.ins().call(fref, &call_args);
                 let st = self.builder.inst_results(call)[0];
-                self.emit_check_status(st, Some(*dst));
+                for tmp_p in temp_boxed_args {
+                    self.call_release(tmp_p);
+                }
+                if let Some(dty) = self.simd_locals.get(dst).map(|(t, _)| *t) {
+                    self.emit_check_status_simd(st, *dst, dty)?;
+                } else {
+                    self.emit_check_status(st, Some(*dst));
+                }
             }
             MirStmt::CallClosure {
                 dst,
@@ -1961,9 +2314,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 }
                 let then_term = self.terminated;
                 if !then_term {
-                    let d = self.local_ptr(*dst);
-                    let v = self.local_ptr(*then_val);
-                    self.call_retain_into(d, v);
+                    self.copy_local_option_a(*dst, *then_val)?;
                     self.builder.ins().jump(merge_block, &[]);
                 }
 
@@ -1978,9 +2329,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 }
                 let else_term = self.terminated;
                 if !else_term {
-                    let d = self.local_ptr(*dst);
-                    let v = self.local_ptr(*else_val);
-                    self.call_retain_into(d, v);
+                    self.copy_local_option_a(*dst, *else_val)?;
                     self.builder.ins().jump(merge_block, &[]);
                 }
 
@@ -2012,9 +2361,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.catch_stack.pop();
 
                 if !self.terminated {
-                    let d = self.local_ptr(*dst);
-                    let v = self.local_ptr(*try_val);
-                    self.call_retain_into(d, v);
+                    self.copy_local_option_a(*dst, *try_val)?;
                     self.builder.ins().jump(done_block, &[]);
                     any_reaches_done = true;
                 }
@@ -2070,9 +2417,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         self.lower_stmt(s)?;
                     }
                     if !self.terminated {
-                        let d = self.local_ptr(*dst);
-                        let rv = self.local_ptr(arm.result_val);
-                        self.call_retain_into(d, rv);
+                        self.copy_local_option_a(*dst, arm.result_val)?;
                         self.builder.ins().jump(done_block, &[]);
                         any_reaches_done = true;
                     }
@@ -2204,9 +2549,7 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                         self.lower_stmt(s)?;
                     }
                     if !self.terminated {
-                        let d = self.local_ptr(*dst);
-                        let rv = self.local_ptr(arm.result_val);
-                        self.call_retain_into(d, rv);
+                        self.copy_local_option_a(*dst, arm.result_val)?;
                         self.builder.ins().jump(done_block, &[]);
                         any_reaches_done = true;
                     }
@@ -2230,21 +2573,33 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 self.terminated = !any_reaches_done;
             }
             MirStmt::SimdSplat { .. }
+            | MirStmt::SimdZero { .. }
+            | MirStmt::SimdFromLanes { .. }
+            | MirStmt::SimdFromArray { .. }
+            | MirStmt::SimdFromList { .. }
+            | MirStmt::SimdToArray { .. }
             | MirStmt::SimdConst { .. }
             | MirStmt::SimdExtractLane { .. }
+            | MirStmt::SimdExtractLaneDyn { .. }
             | MirStmt::SimdInsertLane { .. }
+            | MirStmt::SimdInsertLaneDyn { .. }
             | MirStmt::SimdLoad { .. }
             | MirStmt::SimdStore { .. }
+            | MirStmt::SimdStoreSlab { .. }
             | MirStmt::SimdScalarLoad { .. }
             | MirStmt::SimdScalarStore { .. }
             | MirStmt::SimdUnary { .. }
             | MirStmt::SimdBinary { .. }
+            | MirStmt::SimdFma { .. }
             | MirStmt::SimdShift { .. }
             | MirStmt::SimdBitselect { .. }
             | MirStmt::SimdCmp { .. }
             | MirStmt::SimdTest { .. }
+            | MirStmt::SimdShuffle { .. }
             | MirStmt::SimdReduce { .. }
             | MirStmt::SimdConvert { .. }
+            | MirStmt::SimdBox { .. }
+            | MirStmt::SimdUnbox { .. }
             | MirStmt::SimdCheckOverlap { .. }
             | MirStmt::StripMinedLoop { .. } => {
                 self.lower_simd_stmt(stmt)?;
@@ -3451,6 +3806,13 @@ impl<'a, 'b, 'c> FnLower<'a, 'b, 'c> {
                 let call = self.builder.ins().call(fref, &[]);
                 let n = self.builder.inst_results(call)[0];
                 self.store_primitive(dst, TKY_TAG_INT, n);
+            }
+            BuiltinOp::RtHash => {
+                let a0 = self.local_ptr(args[0]);
+                let fref = self.get_extern_fref("tky_cl_val_hash", &[p], Some(types::I64));
+                let call = self.builder.ins().call(fref, &[a0]);
+                let h = self.builder.inst_results(call)[0];
+                self.store_primitive(dst, TKY_TAG_INT, h);
             }
             BuiltinOp::ArrayEmpty => {
                 let d = self.local_ptr(dst);

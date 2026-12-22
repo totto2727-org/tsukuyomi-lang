@@ -15,6 +15,7 @@ fn clearPerFnObls : CheckerCtx -> Unit
 fn clearPerFnObls ctx =
   let _ = @mutableArray.clear ctx.litObls
   let _ = @mutableArray.clear ctx.traitObls
+  let _ = @mutableArray.clear ctx.simdObls
   @ref.set ctx.curTraitBoundsIdx 0
 
 fn recordPkgExprTy : CheckerCtx -> Unifier -> Int -> @syn.Span -> Ty -> Unit
@@ -83,6 +84,7 @@ fn tyHasNumPoly t =
   match t with
     | TIntPoly _ -> true
     | TFracPoly _ -> true
+    | TSimd elem lane -> tyHasNumPoly elem || tyHasNumPoly lane
     | TTuple xs -> tyListHasNumPoly xs 0 (@list.len xs)
     | TAnonRecord fs -> anonHasNumPoly fs 0 (@list.len fs)
     | TComptime inner -> tyHasNumPoly inner
@@ -139,6 +141,7 @@ fn collectFamParamsTy t seen ctx sp =
         | _ -> ()
     | TTuple xs -> collectFamParamsList xs 0 (@list.len xs) seen ctx sp
     | TAnonRecord fs -> collectFamParamsAnon fs 0 (@list.len fs) seen ctx sp
+    | TSimd elem _ -> collectFamParamsTy elem seen ctx sp
     | TComptime inner -> collectFamParamsTy inner seen ctx sp
     | TList inner -> collectFamParamsTy inner seen ctx sp
     | TArray inner -> collectFamParamsTy inner seen ctx sp
@@ -177,6 +180,73 @@ fn collectFamParamsAnon fs i n seen ctx sp =
     let _ = collectFamParamsTy t seen ctx sp
     collectFamParamsAnon fs (i + 1) n seen ctx sp
 
+pub fn matchImplTargetTy : Ty -> Ty -> MutableMap String Ty -> Bool
+pub fn matchImplTargetTy pat actual pmap =
+  match pat with
+    | TParam s ->
+      if @mutableMap.has pmap s then
+        tyMangleKey (@mutableMap.getOr pmap s TUnit) == tyMangleKey actual
+      else
+        let _ = @mutableMap.set pmap s actual
+        true
+    | TApplied pd pargs ->
+      match actual with
+        | TApplied ad aargs ->
+          if pd.pkg == ad.pkg && pd.name == ad.name && @list.len pargs == @list.len aargs then
+            matchImplTargetList pargs aargs 0 (@list.len pargs) pmap
+          else false
+        | _ -> false
+    | TNamed pd ->
+      match actual with
+        | TNamed ad -> pd.pkg == ad.pkg && pd.name == ad.name
+        | _ -> false
+    | TSimd pe pl ->
+      match actual with
+        | TSimd ae al ->
+          matchImplTargetTy pe ae pmap && matchImplTargetTy pl al pmap
+        | _ -> false
+    | TConstNat pn ->
+      match actual with
+        | TConstNat an -> pn == an
+        | _ -> false
+    | TTuple ps ->
+      match actual with
+        | TTuple as2 ->
+          if @list.len ps == @list.len as2 then matchImplTargetList ps as2 0 (@list.len ps) pmap
+          else false
+        | _ -> false
+    | _ -> tyMangleKey pat == tyMangleKey actual
+
+fn matchImplTargetList : List Ty -> List Ty -> Int -> Int -> MutableMap String Ty -> Bool
+fn matchImplTargetList ps as2 i n pmap =
+  if i >= n then true
+  else if matchImplTargetTy (@list.get ps i) (@list.get as2 i) pmap then
+    matchImplTargetList ps as2 (i + 1) n pmap
+  else false
+
+fn implBoundsSatisfied : CheckerCtx -> Unifier -> MutableMap String Int -> ImplInfo -> MutableMap String Ty -> Bool
+fn implBoundsSatisfied ctx u visited imp pmap =
+  implBoundsSatisfiedLoop ctx u visited imp.bounds pmap 0 (@list.len imp.bounds)
+
+fn implBoundsSatisfiedLoop : CheckerCtx -> Unifier -> MutableMap String Int -> List @syn.TraitBound -> MutableMap String Ty -> Int -> Int -> Bool
+fn implBoundsSatisfiedLoop ctx u visited bounds pmap i n =
+  if i >= n then true
+  else
+    let tb = @list.get bounds i
+    if @mutableMap.has pmap tb.param then
+      let argTy = @mutableMap.getOr pmap tb.param TUnit
+      if implTraitsListSatisfied ctx u visited argTy tb.traits 0 (@list.len tb.traits) then
+        implBoundsSatisfiedLoop ctx u visited bounds pmap (i + 1) n
+      else false
+    else false
+
+fn implTraitsListSatisfied : CheckerCtx -> Unifier -> MutableMap String Int -> Ty -> List @syn.QName -> Int -> Int -> Bool
+fn implTraitsListSatisfied ctx u visited argTy qs i n =
+  if i >= n then true
+  else if tyHasTraitImpl ctx u visited argTy (@list.get qs i).name then
+    implTraitsListSatisfied ctx u visited argTy qs (i + 1) n
+  else false
+
 fn findImplForTy : CheckerCtx -> String -> Ty -> (Bool, ImplInfo)
 fn findImplForTy ctx traitName targetTy =
   let exactKey = implKeyFor traitName targetTy
@@ -184,7 +254,21 @@ fn findImplForTy ctx traitName targetTy =
   if okExact then (true, impExact)
   else
     match targetTy with
-      | TApplied d _ -> findGenericImplLoop ctx traitName d 0 (@mutableArray.len ctx.pkgs)
+      | TApplied d _ -> findGenericImplLoop ctx traitName d targetTy 0 (@mutableArray.len ctx.pkgs)
+      | _ -> (false, dummyImpl ())
+
+fn findImplForTyChecked : CheckerCtx -> Unifier -> MutableMap String Int -> String -> Ty -> (Bool, ImplInfo)
+fn findImplForTyChecked ctx u visited traitName targetTy =
+  let exactKey = implKeyFor traitName targetTy
+  let (okExact, impExact) = findImplByKeyLoop ctx exactKey 0 (@mutableArray.len ctx.pkgs)
+  if okExact then
+    let pmap = @mutableMap.new ()
+    if matchImplTargetTy impExact.targetTy targetTy pmap && implBoundsSatisfied ctx u visited impExact pmap then
+      (true, impExact)
+    else (false, dummyImpl ())
+  else
+    match targetTy with
+      | TApplied d _ -> findGenericImplCheckedLoop ctx u visited traitName d targetTy 0 (@mutableArray.len ctx.pkgs)
       | _ -> (false, dummyImpl ())
 
 fn resolveTraitMethodTy : CheckerCtx -> Int -> String -> Ty -> String -> (Bool, Ty)
@@ -233,34 +317,64 @@ fn findImplByKeyLoop ctx key i n =
     if @mutableMap.has p.impls key then (true, @mutableMap.getOr p.impls key (dummyImpl ()))
     else findImplByKeyLoop ctx key (i + 1) n
 
-fn findGenericImplLoop : CheckerCtx -> String -> DefId -> Int -> Int -> (Bool, ImplInfo)
-fn findGenericImplLoop ctx traitName targetDef i n =
+fn findGenericImplLoop : CheckerCtx -> String -> DefId -> Ty -> Int -> Int -> (Bool, ImplInfo)
+fn findGenericImplLoop ctx traitName targetDef targetTy i n =
   if i >= n then (false, dummyImpl ())
   else
     let p = @mutableArray.get ctx.pkgs i
-    let (ok, imp) = findGenericImplInPkg p.impls p.implNames traitName targetDef 0 (@list.len p.implNames)
+    let (ok, imp) = findGenericImplInPkg p.impls p.implNames traitName targetDef targetTy 0 (@list.len p.implNames)
     if ok then (true, imp)
-    else findGenericImplLoop ctx traitName targetDef (i + 1) n
+    else findGenericImplLoop ctx traitName targetDef targetTy (i + 1) n
 
-fn findGenericImplInPkg : MutableMap String ImplInfo -> List String -> String -> DefId -> Int -> Int -> (Bool, ImplInfo)
-fn findGenericImplInPkg impls ks traitName targetDef i n =
+fn findGenericImplInPkg : MutableMap String ImplInfo -> List String -> String -> DefId -> Ty -> Int -> Int -> (Bool, ImplInfo)
+fn findGenericImplInPkg impls ks traitName targetDef targetTy i n =
   if i >= n then (false, dummyImpl ())
   else
     let imp = @mutableMap.getOr impls (@list.get ks i) (dummyImpl ())
     let matches =
       if imp.traitName == traitName then
         match imp.targetTy with
-          | TApplied d _ -> d.pkg == targetDef.pkg && d.name == targetDef.name
+          | TApplied d _ ->
+            if d.pkg == targetDef.pkg && d.name == targetDef.name then
+              matchImplTargetTy imp.targetTy targetTy (@mutableMap.new ())
+            else false
           | _ -> false
       else false
     if matches then (true, imp)
-    else findGenericImplInPkg impls ks traitName targetDef (i + 1) n
+    else findGenericImplInPkg impls ks traitName targetDef targetTy (i + 1) n
 
-fn findImplMethodSym : CheckerCtx -> String -> Ty -> String -> (Bool, String)
-fn findImplMethodSym ctx traitName targetTy methodName =
-  let (ok, imp) = findImplForTy ctx traitName targetTy
-  if not ok then (false, "")
-  else findImplMethodInList imp.methodNames imp.methodSyms methodName 0 (@list.len imp.methodNames)
+fn findGenericImplCheckedLoop : CheckerCtx -> Unifier -> MutableMap String Int -> String -> DefId -> Ty -> Int -> Int -> (Bool, ImplInfo)
+fn findGenericImplCheckedLoop ctx u visited traitName targetDef targetTy i n =
+  if i >= n then (false, dummyImpl ())
+  else
+    let p = @mutableArray.get ctx.pkgs i
+    let (ok, imp) = findGenericImplCheckedInPkg ctx u visited p.impls p.implNames traitName targetDef targetTy 0 (@list.len p.implNames)
+    if ok then (true, imp)
+    else findGenericImplCheckedLoop ctx u visited traitName targetDef targetTy (i + 1) n
+
+fn findGenericImplCheckedInPkg : CheckerCtx -> Unifier -> MutableMap String Int -> MutableMap String ImplInfo -> List String -> String -> DefId -> Ty -> Int -> Int -> (Bool, ImplInfo)
+fn findGenericImplCheckedInPkg ctx u visited impls ks traitName targetDef targetTy i n =
+  if i >= n then (false, dummyImpl ())
+  else
+    let imp = @mutableMap.getOr impls (@list.get ks i) (dummyImpl ())
+    let matches =
+      if imp.traitName == traitName then
+        match imp.targetTy with
+          | TApplied d _ ->
+            if d.pkg == targetDef.pkg && d.name == targetDef.name then
+              let pmap = @mutableMap.new ()
+              if matchImplTargetTy imp.targetTy targetTy pmap then
+                let vkey = "impl:" ++ traitName ++ ":" ++ tyMangleKey targetTy
+                if @mutableMap.has visited vkey then false
+                else
+                  let _ = @mutableMap.set visited vkey 1
+                  implBoundsSatisfied ctx u visited imp pmap
+              else false
+            else false
+          | _ -> false
+      else false
+    if matches then (true, imp)
+    else findGenericImplCheckedInPkg ctx u visited impls ks traitName targetDef targetTy (i + 1) n
 
 fn findImplMethodInList : List String -> List String -> String -> Int -> Int -> (Bool, String)
 fn findImplMethodInList names syms target i n =
@@ -302,11 +416,17 @@ fn tyHasTraitImpl ctx u visited rawTy traitName =
       else if isFloatUnsafeTrait traitName then true
       else false
     | _ ->
-      let (hasImpl, _) = findImplForTy ctx traitName t
+      let (hasImpl, _) = findImplForTyChecked ctx u visited traitName t
       if hasImpl then true
       else
         match t with
           | TRefined _ inner -> tyHasTraitImpl ctx u visited inner traitName
+          | TSimd elem _ ->
+            if isFloatUnsafeTrait traitName then
+              if traitName == "Ord" then false
+              else isSimdScalarTy elem && not (isBinaryFloatTy elem)
+            else
+              tySatisfiesBuiltinTrait t traitName
           | _ ->
             if isFloatUnsafeTrait traitName then
               tySatisfiesTotalTrait ctx u visited t traitName
@@ -332,6 +452,9 @@ fn tySatisfiesTotalTrait ctx u visited t traitName =
     | TU64 -> true
     | TIntPoly _ -> true
     | TVarFam _ FamilyInt -> true
+    | TSimd elem _ ->
+      if traitName == "Ord" then false
+      else isSimdScalarTy elem && not (isBinaryFloatTy elem)
     | TTuple xs -> tyListSatisfiesTotal ctx u visited xs 0 (@list.len xs) traitName
     | TAnonRecord fs -> anonSatisfiesTotal ctx u visited fs 0 (@list.len fs) traitName
     | TList inner -> tyHasTraitImpl ctx u visited inner traitName
@@ -408,9 +531,12 @@ fn missingTraitHelps t traitName =
   if traitName == "Ord" then
     ["raw floating-point types do not implement total 'Ord' due to NaN; use '@float.sortTotalOrder' / 'Array.sortBy @float.totalOrderCmp' or wrap in 'TotalOrderFloat'"]
   else if traitName == "Eq" || traitName == "Hash" then
-    ["raw floating-point types (F32, F64) do not implement 'Eq' or 'Hash' due to NaN and signed zero; wrap in 'TotalOrderFloat' or 'FiniteFloat' (std/float), or use 'BigDecimal' or integer keys"]
-  else if traitName == "Neg" && isUnsignedIntTy t then
-    ["unsigned integer types do not implement 'Neg'; convert to a signed integer or fractional type first"]
+    ["raw floating-point types (F32, F64) and vectors containing them do not implement 'Eq' or 'Hash' due to NaN and signed zero; wrap in 'TotalOrderFloat' or 'FiniteFloat' (std/float), or use 'BigDecimal' or integer keys"]
+  else if traitName == "Neg" then
+    if isUnsignedIntTy t then
+      ["unsigned integer types do not implement 'Neg'; convert to a signed integer or fractional type first"]
+    else
+      ["implement `Neg` or ensure element type supports unary `-` (unsigned integer types do not)"]
   else
     []
 
@@ -547,6 +673,7 @@ fn finalizeNumericObligations ctx u bounds =
   let _ = defaultLitOblVars ctx u 0 (@mutableArray.len ctx.litObls)
   let polyOut = @mutableArray.new ()
   let _ = checkLitObls ctx u 0 (@mutableArray.len ctx.litObls) polyOut
+  let _ = checkSimdObls ctx u 0 (@mutableArray.len ctx.simdObls)
   let _ = checkTraitObls ctx u 0 (@mutableArray.len ctx.traitObls)
   @mutableArray.toList polyOut
 
@@ -628,6 +755,7 @@ fn checkTypeKeyTraitsInTy ctx u rawTy sp =
     | TQueue inner -> checkTypeKeyTraitsInTy ctx u inner sp
     | TFiber inner _ -> checkTypeKeyTraitsInTy ctx u inner sp
     | TApplied _ args -> checkTypeKeyTraitsList ctx u args sp 0 (@list.len args)
+    | TSimd elem _ -> checkTypeKeyTraitsInTy ctx u elem sp
     | TRefined _ inner -> checkTypeKeyTraitsInTy ctx u inner sp
     | TFn ps ret _ ->
       let _ = checkTypeKeyTraitsList ctx u ps sp 0 (@list.len ps)
