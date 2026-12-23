@@ -31,10 +31,10 @@ echo "E2E 1 stdout: $E2E1_OUT"
 test "$E2E1_OUT" = "WASM_SELFHOST=42"
 echo "[E2E 1 OK]"
 
-echo "=== E2E 2: Async Fiber sleep & fuel auto-yield without JSPI/Asyncify ==="
+echo "=== E2E 2: Async Fiber sleep & fuel auto-yield on wasm-core ==="
 mkdir -p "$TMP_DIR/async_sleep"
 cp "$DEMO_DIR/async_sleep_fixture/tky.mod" "$DEMO_DIR/async_sleep_fixture/tky.pkg" "$DEMO_DIR/async_sleep_fixture/main.tky" "$TMP_DIR/async_sleep/"
-TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm --no-cache "$TMP_DIR/async_sleep"
+TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm-core --asyncify --no-cache "$TMP_DIR/async_sleep"
 ASYNC_WASM="$TMP_DIR/async_sleep/_build/wasm/async_sleep_fixture.wasm"
 E2E2_OUT=$("$WT_BIN" --fuel-yield 10000 --print-stats "$ASYNC_WASM" 2>"$TMP_DIR/e2e2.stats")
 echo "E2E 2 stdout: $E2E2_OUT"
@@ -47,8 +47,8 @@ echo "=== E2E 3: Build pure & evil check plugin .wasm artifacts ==="
 mkdir -p "$TMP_DIR/pure_plugin" "$TMP_DIR/evil_plugin"
 cp "$DEMO_DIR/pure_check_plugin/tky.mod" "$DEMO_DIR/pure_check_plugin/tky.pkg" "$DEMO_DIR/pure_check_plugin/main.tky" "$TMP_DIR/pure_plugin/"
 cp "$DEMO_DIR/evil_fs_plugin/tky.mod" "$DEMO_DIR/evil_fs_plugin/tky.pkg" "$DEMO_DIR/evil_fs_plugin/main.tky" "$TMP_DIR/evil_plugin/"
-TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm --no-cache "$TMP_DIR/pure_plugin"
-TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm --no-cache "$TMP_DIR/evil_plugin"
+TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm-core --no-cache "$TMP_DIR/pure_plugin"
+TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm-core --no-cache "$TMP_DIR/evil_plugin"
 PURE_WASM="$TMP_DIR/pure_plugin/_build/wasm/pure_check_plugin.wasm"
 EVIL_WASM="$TMP_DIR/evil_plugin/_build/wasm/evil_fs_plugin.wasm"
 
@@ -105,7 +105,7 @@ echo "host_only stdout: $HOST_ONLY_OUT"
 test "$HOST_ONLY_OUT" = "HOST_ONLY=host_unavailable"
 LEAK_HOST=$(nm "$TMP_DIR/host_only_bin" | grep -c "tky_wasmtime_" || true)
 test "$LEAK_HOST" -eq 0
-TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm --no-cache -o "$TMP_DIR/host_only.wasm" "$DEMO_DIR/minimal_host_only_app"
+TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm-core --no-cache -o "$TMP_DIR/host_only.wasm" "$DEMO_DIR/minimal_host_only_app"
 echo "host_only wasm built cleanly with zero native FFI"
 
 TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_LIB" \
