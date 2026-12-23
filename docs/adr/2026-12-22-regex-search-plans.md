@@ -22,7 +22,7 @@ Estimate expanded instructions, work and storage before emission. Return a typed
 
 Compile a 256-entry first-byte set and up to 16 alternative prefixes of at most 32 scalars each. A nullable or unknown branch disables prefix skipping. An unconditional sequence member can also supply a required internal literal. Check for its absence once per search. Checking every remaining suffix could take quadratic time.
 
-Scan exact literals directly when byte equality preserves scalar equality. A literal U+FFFD can also match a malformed byte, so it needs the general path. All plans report half-open byte offsets. The scalar decoder consumes one byte on each error.
+Scan exact literals directly when byte equality preserves scalar equality. A literal U+FFFD can also match a malformed byte, so it needs the general path. All plans report half-open byte offsets. The scalar decoder consumes one byte on each error. For example, `�a` matches the last two bytes of `C0 80 61`. Preserve the original bytes in the result. A nonnegative start skips leading continuation bytes before decoding. Thus an initial `80` in `80 61` is skipped at offset zero, while the same byte encountered during a scan matches U+FFFD.
 
 ### Select the search engine
 
@@ -38,7 +38,9 @@ The forward closure visits split arms in priority order and stops at the first m
 
 For iteration, commit only disjoint windows. If a tentative match needs speculative continuation past a scalar boundary, transfer the uncommitted window and suffix to the lockstep scanner once. Preserve the previous end and output count. This prevents repeated suffix scans for patterns such as `a.*z|a`. Skip duplicate empty matches and advance one scalar after an empty match.
 
-A scalar first search needs only two whole-match offsets. Recover subgroup slots with an anchored PikeVM inside each selected span. Assertions still refer to the original input. A plain replacement that fits the output budget can skip capture recovery.
+A scalar first search needs only two whole-match offsets. Recover subgroup slots with an anchored PikeVM inside each selected span. Assertions still refer to the original input. During replay, ignore every accepting thread before the selected end and continue with lower-priority threads. At the selected end, take the first accepting thread in priority order. An open search still stops at the first accepting thread at each position.
+
+This distinction matters when the scanner suppresses a duplicate empty match. For `(?:ab)+a|\s??|b` on `abab`, the second span is `[3, 4)`. The empty branch at offset 3 must not hide the final `b` during replay. All replacement paths use both spans, including checked and streaming replacements. A plain replacement that fits the output budget can skip capture recovery.
 
 <!-- prettier-ignore-start -->
 
