@@ -51,7 +51,7 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 - Compose Effect Layers sequentially with `.pipe(Layer.provideMerge(...))`; avoid lint suppressions and shell heredocs.
 - Co-locate docs, tests, and `*.fsl` specs at minimal scope (`inline` -> sibling `*_test.tky`/`*_wbtest.tky`/`*.fsl` -> small submodule -> package + `README.md` -> feature/group -> repo root only when repo-wide).
 - Keep direct dependencies explicit and upstream SHAs in `docs/REFERENCES.md`; generalize all non-dependency design-reference product names to neutral technical terms.
-- Keep `.ael/ael.lock` free of volatile CLI driver paths in `verifier_files`, and keep `CLAUDE.md -> AGENTS.md` as a relative symlink.
+- Keep `.ael/ael.lock` free of volatile CLI driver paths in `verifier_files`.
 
 ## Task-specific documentation
 

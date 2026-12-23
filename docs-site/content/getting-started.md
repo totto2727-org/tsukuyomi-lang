@@ -82,6 +82,16 @@ module "hello_tky"
 version "0.1.0"
 ```
 
+1 つのモジュールに複数の `is_main true` パッケージを置けます。たとえば、`cmd/server` と `cmd/client` がある場合、`tky run cmd/client` はクライアントとその依存先だけをビルドして実行します。
+
+`tky build .`、`tky run .`、`tky emit-c . out.c` で使うパッケージは、`tky.mod` にモジュールルートからの相対パスで指定します。
+
+```tky
+default_main "cmd/server"
+```
+
+候補が複数あり、`default_main` が未指定の場合、コマンドは候補を列挙して終了します。`tky check .` と `tky test .` は既定の指定にかかわらず、モジュール全体を対象にします。
+
 ### `tky.pkg`
 
 ```tky

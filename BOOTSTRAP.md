@@ -44,8 +44,8 @@ On AArch64, Cranelift may exceed its branch range when linking the self-hosted W
 1. Builds `crates/tky-runtime` (`target/release/libtky_rt.a`), `crates/tky-cranelift-bridge` (`target/release/tky-cranelift-emit`), and optional `crates/tky-ibex-bridge` (`libtky_ibex.a` if absent) on `HEAD`.
 2. Materializes `stage0Sha` (`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`) in a temporary detached `git worktree` and builds Stage 0 `tky`.
 3. Builds the cutover, collection, schema, performance and language bridges in temporary detached Git worktrees and cleans up the worktrees.
-4. Compiles Stage A using `_build/bootstrap/tky_stage5_lang_bridge`. The bootstrap script translates capability rows and collection operations in temporary copies of the compiler sources. It preserves literal strings and comments and adds the helpers in `scripts/bootstrap-stage-a.tky.in` only to this temporary tree.
-5. Stage A builds Stage B from the checkout. Stage B repeats the same release build to produce Stage C. The script compares both generated C files (`stageB.c` and `stageC.c`) and both executables (`stageB/tky` and `stageC/tky`) byte for byte, prints their SHA-256 hashes and installs Stage C into `_build/bin/tky`.
+4. Compiles Stage A using `_build/bootstrap/tky_stage5_lang_bridge`. Stage 5 scans the entire module, so the script stages only the `cmd/tky` entry point. The bootstrap script translates capability rows and collection operations in temporary copies of the compiler sources. It preserves literal strings and comments and adds the helpers in `scripts/bootstrap-stage-a.tky.in` only to this temporary tree.
+5. Stage A builds Stage B from `cmd/tky` in the checkout. Stage B repeats the same release build to produce Stage C. The script compares both generated C files (`stageB.c` and `stageC.c`) and both executables (`stageB/tky` and `stageC/tky`) byte for byte, prints their SHA-256 hashes and installs Stage C into `_build/bin/tky`.
 6. Compiles the compiler to `_build/wasm/tky.wasm` (`--no-cache --target wasm-core`) and verifies it via `tky-wasmtime-run` with `live_allocations=0`.
 
 ## `tky.wasm` Wasmtime Seed Execution

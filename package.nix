@@ -268,7 +268,7 @@ stdenv.mkDerivation {
     ${
       if seedWasm != null then
         ''
-          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats --max-memory-mib 1024 ${seedWasm} -- emit-c "$PWD" "$stage_dir/seed.c"
+          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats --max-memory-mib 1024 ${seedWasm} -- emit-c "$PWD/cmd/tky" "$stage_dir/seed.c"
           clang -std=c11 -O2 \
             -I "$TKY_RT_INCLUDE_DIR" \
             "$stage_dir/seed.c" \
@@ -297,7 +297,7 @@ stdenv.mkDerivation {
         ''
     }
 
-    "$stage_dir/tky_stageA" emit-c "$PWD" "$stage_dir/stageA.c"
+    "$stage_dir/tky_stageA" emit-c "$PWD/cmd/tky" "$stage_dir/stageA.c"
     clang -std=c11 -O2 \
       -I "$TKY_RT_INCLUDE_DIR" \
       "$stage_dir/stageA.c" \
@@ -306,7 +306,7 @@ stdenv.mkDerivation {
       ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
       ${lib.concatStringsSep " " linkExtraFlags} \
       -o "$stage_dir/bin/tky"
-    "$stage_dir/bin/tky" emit-c "$PWD" "$stage_dir/stageB.c"
+    "$stage_dir/bin/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageB.c"
     cmp -s "$stage_dir/stageA.c" "$stage_dir/stageB.c"
 
     "$stage_dir/bin/tky" emit-c cmd/tkyx "$stage_dir/tkyx.c"

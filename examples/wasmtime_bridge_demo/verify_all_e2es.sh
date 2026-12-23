@@ -67,25 +67,8 @@ grep -q "fs_read_file" "$TMP_DIR/e2e3_evil.err"
 echo "[E2E 3 CLI OK]"
 
 echo "=== E2E 4: wasm-cm Component Model execution with live_allocations=0 ==="
-mkdir -p "$TMP_DIR/cm_gen/compiler"
-printf '%s\n' 'module "tsukuyomi"' 'version "0.2.0"' > "$TMP_DIR/cm_gen/tky.mod"
-printf '%s\n' 'is_main true' 'import {' '  "tsukuyomi/compiler/wasm_cm" as @wasm_cm' '}' > "$TMP_DIR/cm_gen/tky.pkg"
-printf '%s\n' \
-  'pub fn main : Unit -> Unit ! Never with { Env, Fs, Io }' \
-  'pub fn main () =' \
-  '  let args = @env.args ()' \
-  '  if @list.len args >= 1 then' \
-  '    let outPath = @list.get args 0' \
-  '    let buf = @wasm_cm.buildShowcaseComponent ()' \
-  '    let _ = (@fs.writeBuffer outPath buf) |> catch | IoError { message } -> @io.eprintln message' \
-  '    @io.println "CM_EMITTED"' \
-  '  else ()' \
-  > "$TMP_DIR/cm_gen/main.tky"
-for sub in pkg syntax json ui_plan types mir codegen_wasm wasm_cm; do
-  ln -s "$REPO_ROOT/compiler/$sub" "$TMP_DIR/cm_gen/compiler/$sub"
-done
 TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_LIB" \
-  "$TKY_BIN" build --no-cache -o "$TMP_DIR/cm_gen_bin" "$TMP_DIR/cm_gen"
+  "$TKY_BIN" build --no-cache -o "$TMP_DIR/cm_gen_bin" "$DEMO_DIR/cm_gen"
 SHOWCASE_CM="$TMP_DIR/showcase.component.wasm"
 "$TMP_DIR/cm_gen_bin" "$SHOWCASE_CM"
 
@@ -115,23 +98,18 @@ TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_L
   "$TKY_BIN" build --no-cache -o "$TMP_DIR/demo_bin" "$DEMO_DIR"
 "$TMP_DIR/demo_bin" "$PURE_WASM" "$EVIL_WASM" "$ASYNC_WASM" "$SHOWCASE_CM"
 
-mkdir -p "$TMP_DIR/host_only/compiler"
-cp "$DEMO_DIR/minimal_host_only_app/tky.mod" "$DEMO_DIR/minimal_host_only_app/tky.pkg" "$DEMO_DIR/minimal_host_only_app/main.tky" "$TMP_DIR/host_only/"
-ln -s "$REPO_ROOT/compiler/wasm_runner" "$TMP_DIR/host_only/compiler/wasm_runner"
-ln -s "$REPO_ROOT/compiler/wasm_runner_host" "$TMP_DIR/host_only/compiler/wasm_runner_host"
 TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_LIB" \
-  "$TKY_BIN" build --no-cache -o "$TMP_DIR/host_only_bin" "$TMP_DIR/host_only"
+  "$TKY_BIN" build --no-cache -o "$TMP_DIR/host_only_bin" "$DEMO_DIR/minimal_host_only_app"
 HOST_ONLY_OUT=$("$TMP_DIR/host_only_bin")
 echo "host_only stdout: $HOST_ONLY_OUT"
 test "$HOST_ONLY_OUT" = "HOST_ONLY=host_unavailable"
 LEAK_HOST=$(nm "$TMP_DIR/host_only_bin" | grep -c "tky_wasmtime_" || true)
 test "$LEAK_HOST" -eq 0
-TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm --no-cache "$TMP_DIR/host_only"
+TKY_STD_DIR="$REPO_ROOT/std" "$TKY_BIN" build --target wasm --no-cache -o "$TMP_DIR/host_only.wasm" "$DEMO_DIR/minimal_host_only_app"
 echo "host_only wasm built cleanly with zero native FFI"
 
-cp -R "$REPO_ROOT/examples/parallel_demo" "$TMP_DIR/parallel_demo"
 TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_LIB" \
-  "$TKY_BIN" build --no-cache -o "$TMP_DIR/parallel_demo_bin" "$TMP_DIR/parallel_demo"
+  "$TKY_BIN" build --no-cache -o "$TMP_DIR/parallel_demo_bin" "$REPO_ROOT/examples/parallel_demo"
 LEAK_PARALLEL=$(nm "$TMP_DIR/parallel_demo_bin" | grep -c "tky_wasmtime_" || true)
 test "$LEAK_PARALLEL" -eq 0
 echo "tky_wasmtime_ symbol counts: host_only=$LEAK_HOST parallel_demo=$LEAK_PARALLEL"
