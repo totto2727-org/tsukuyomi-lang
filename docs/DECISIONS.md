@@ -58,6 +58,15 @@ Tsukuyomi maintains a permanent boundary between routine tests and isolated-VM Q
 - **Normal tests (VM-free):** `tky test`, `vp run test`, and `vp run ci` run without a hypervisor and include in-process security tests (`std/*_security_test.tky`).
 - **Isolated-VM defensive QA E2E:** `scripts/e2e_vm_qa.tkyx` / `vp run test:e2e:vm` runs separately against an isolated VM and exits safely with skip guidance when invoked on a host without VM capability.
 
+## Security Audit & Differential Review Policy
+
+Security review of Tsukuyomi follows `cloudflare/security-audit-skill` pinned at commit `ff8913ca900023b4b50b7d0db54fb9c321d7d29f` (`docs/REFERENCES.md`). Every system in the repository is in scope with no exceptions:
+
+- **Full baseline and continuous differential review.** The baseline is a Unit Review (`unit-review/plan-units.cjs`) over the repository. Each subsequent change is reviewed with a Diff Review (`diff-review/build-packet.cjs --baseline <baseline.json>`) plus an Incremental Unit Audit (`unit-review/plan-units.cjs --baseline <baseline.json> --stale-only`) so unchanged units stay current and changed units are re-reviewed.
+- **Tsukuyomi extensions apply to every audit.** The local extension patch classifies `.tky`, `.tkyx`, `.fsl`, `.tla`, `.k`, `.dsl`, `tky.mod`, `tky.pkg`, and `.in` files as reviewed code or configuration, and keeps formal specifications under `specs/` as reviewed code. Tracked symbolic links remain at zero (`git ls-files -s | awk '$1 == "120000"'` prints nothing) so the planner does not stop for link approval.
+- **Role separation.** Vulnerability assessment, audit execution, and audit-context preparation use DeepSeek (`jcode` / `deepseek-v4.1-flash`) in read-only mode with the `browser` tool disabled. Fixes for confirmed vulnerabilities are implemented exclusively by Astra (`codex`).
+- **Public repository boundary.** Tsukuyomi is a public repository. Unfixed `baseline.json` files, raw audit packets, raw reports, and other audit artifacts stay outside the repository under `automation-state/tsukuyomi-security-audit/`. Only a post-fix summary is recorded in `docs/audit/`.
+
 ## Related Documentation
 
 - [Deferred Engineering Roadmap (`docs/ROADMAP.md`)](ROADMAP.md)

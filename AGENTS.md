@@ -50,8 +50,10 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 - Keep normal tests VM-free and isolated-VM QA strictly inside `test:e2e:vm`.
 - Compose Effect Layers sequentially with `.pipe(Layer.provideMerge(...))`; avoid lint suppressions and shell heredocs.
 - Co-locate docs, tests, and `*.fsl` specs at minimal scope (`inline` -> sibling `*_test.tky`/`*_wbtest.tky`/`*.fsl` -> small submodule -> package + `README.md` -> feature/group -> repo root only when repo-wide).
+- Security audit and differential review policy: [THREAT-MODEL.md](THREAT-MODEL.md), [docs/DECISIONS.md](docs/DECISIONS.md#security-audit--differential-review-policy).
 - Keep direct dependencies explicit and upstream SHAs in `docs/REFERENCES.md`; generalize all non-dependency design-reference product names to neutral technical terms.
 - Keep `.ael/ael.lock` free of volatile CLI driver paths in `verifier_files`.
+- Keep the threat model and security audit policy current: [THREAT-MODEL.md](THREAT-MODEL.md), [docs/DECISIONS.md](docs/DECISIONS.md#security-audit--differential-review-policy).
 
 ## Task-specific documentation
 

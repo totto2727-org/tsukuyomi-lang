@@ -102,6 +102,15 @@ Recorded on `2026-12-20`.
 | `moonbitstack/moonorm`                              | https://github.com/moonbitstack/moonorm                              | `HEAD` (2026-12-21)                                               | `2d2fa80aeb2157a890b6c52c0c0d1e5f677ffb3f`                                                                                        | `std/sql` query builder & schema mapping reference                                                                                                                               |
 | `ariga/atlas`                                       | https://github.com/ariga/atlas                                       | `master` (2026-12-21, https://atlasgo.io)                         | `ac90f89ccf78be195cc9b9116ff0d6c61b2b3bd5`                                                                                        | `compiler/db_cli` declarative `schema inspect/diff/apply` and versioned `migrate diff/lint/apply/status` with chained checksum integrity                                         |
 | `acadia-engineering/examples`                       | https://github.com/acadia-engineering/examples                       | `main` (2026-12-21, https://acadia.engineering/documentation)     | `6b7263cfd99c5d3771405bb74d5985936546698d`                                                                                        | `std/sql` typed relational table constraints, N+1-free functional query combinators over quoted expressions, and table-level row-level security policies                         |
+| `cloudflare/security-audit-skill`                   | https://github.com/cloudflare/security-audit-skill                   | pinned audit baseline (`2026-12-23`)                              | `ff8913ca900023b4b50b7d0db54fb9c321d7d29f`                                                                                        | Repository security audit policy (`docs/DECISIONS.md` Security Audit & Differential Review Policy), pinned tooling under `automation-state/tsukuyomi-security-audit/skill-pinned`        |
+
+## Local Security Audit Extension
+
+Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automation-state/tsukuyomi-security-audit/`.
+
+- `diff-review/build-packet.cjs`: adds `SPEC_FORMAL` so `tky.mod`, `tky.pkg`, `.tky`, `.tkyx`, `.fsl`, `.tla`, `.k`, `.dsl`, and `.in` under a `specs/` directory remain reviewed code or configuration instead of being demoted as test data.
+- `unit-review/plan-units.cjs`: adds `.tky`, `.tkyx`, `.fsl`, `.tla`, `.k`, `.dsl` to reviewed code, and `tky.mod`, `tky.pkg`, `.in` (including prefixed forms such as `app.tky.mod` and `config.in`) to reviewed configuration.
+- `tsukuyomi-extensions.test.cjs`: regression tests for the extension classifications and for unit planning of `specs/` and `src/` Tsukuyomi files.
 
 ## Local Toolchains Observed at Reference Time
 
