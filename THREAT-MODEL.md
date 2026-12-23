@@ -3,9 +3,11 @@
 <!-- threat-model-format: 1 -->
 
 ## System
+
 Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler, type and effect checker, contract prover, FSL integration, native and Wasm backends, standard library, runtime crates, and foreign ABI bridges. It runs as the `tky`, `tkyx`, `tky_wasm`, `tky-cranelift-emit`, and Wasm runner CLIs, and as embedded Wasm/native libraries under an application host. Operators are local developers, CI jobs (including pull-request jobs), and application integrators who choose layers, capabilities, roots, and sandbox limits. Examples, demos, tests, fixtures, docs, docs-site, editors, and repository tooling support development and do not ship as the production runtime.
 
 ## Principals
+
 - P1 Remote network peer: controls HTTP/1.1 and HTTP/2 requests, WebSocket frames, TLS handshake data, DNS packets, JWT/JWK inputs, MCP/LSP/JSON-RPC messages, and AI API responses. Trusted for: nothing.
 - P2 Untrusted source author: controls `.tky`, `.tkyx`, `.fsl`, `.tla`, `.k`, `.dsl`, `tky.mod`, `tky.pkg`, templates, test plans, Markdown, and examples processed by the compiler. Trusted for: nothing beyond being parsed and built.
 - P3 Local host environment or sandbox guest: controls files, environment variables, CLI arguments, plugins, shared libraries, child processes, and guest code inside a sandbox. Trusted for: local operator rights, never for network-derived data or host escape.
@@ -13,6 +15,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - P5 Operator: builds, proves, and releases the toolchain and chooses flags such as `--release`, `--target`, and cache locations. Trusted for: toolchain and trust configuration.
 
 ## Assets
+
 - A1 Host process integrity: no memory corruption, undefined behavior, or arbitrary code execution from source, network, guest, or foreign-ABI input.
 - A2 Proof and verdict integrity: `where`, `requires`, `ensures`, totality checks, FSL models, and release gates cannot be silently bypassed.
 - A3 Secrets and key material: CA roots, TLS keys, JWT keys, environment secrets, API tokens, and Cloudflare bindings remain inaccessible to untrusted input.
@@ -22,6 +25,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - A7 Local user data and host resources: files, sockets, processes, clipboard, and native libraries are reached only through declared capabilities and configured sandbox policy.
 
 ## Wanted
+
 - W1 Memory-safety defects in the compiler, runtime, Wasm/Cranelift/C11 backends, or bridges reachable from source or network input. Where: S1, S2, S3, S4, S5, S7. Why: memory safety is the central language guarantee.
 - W2 Effect or capability escapes: pure code performing I/O, process, mutation, scheduling, or randomness, or an undeclared capability reaching a foreign boundary. Where: S1, S2, S3, S5, S6, S8. Why: capabilities are the isolation model.
 - W3 Fiber-local isolation violations or unsound `TKY-TYPE-007` acceptance across fiber or parallel boundaries. Where: S1, S3, S7. Why: shared mutable state must not cross fibers without synchronization.
@@ -33,6 +37,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - W9 Build and supply-chain integrity defects: `tkyx` frontmatter dependency/link injection, cache poisoning or non-atomic cache writes, unpinned CI actions or tool revisions, or an editor/docs generator executing unintended commands. Where: S1, S2, S10, S11, S12. Why: build-time execution crosses into developer and CI hosts.
 
 ## Not wanted
+
 - N1 Missing hardening headers, TLS termination, or authentication on the loopback-only test servers (`127.0.0.1`).
   Reason: test helpers bind loopback only and are not an internet-facing deployment. Source: `crates/tky-tls-bridge/src/server.rs` `start_loopback_server`, `std/http_tls/loopback_bridge.tky`.
 - N2 Findings in generated oracle tests, test fixtures, or example demos that do not change a shipped compiler, runtime, bridge, or stdlib path.
@@ -41,6 +46,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
   Reason: P4 and P5 are trusted for explicit configuration; a documented operator opt-in is accepted risk unless it violates a default path. Source: `crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`, `std/http_tls/security.tky` `validateHttpClientConfig`.
 
 ## Validation
+
 - V1 A finding names the principal, one listed surface, the exact file and symbol, and the input, request, or configuration that reaches the defect.
 - V2 Memory-safety findings show the input bytes, lengths, or indices that reach the unchecked access and the bound or ownership check expected on that path.
 - V3 Effect or fiber-safety findings show the declaration and the call chain that performs the effect or crosses the fiber boundary without the required capability.
@@ -51,7 +57,9 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - V8 Reproduce with the repository's VM-free harness where possible (`vp run ci`, `tky test`, co-located `*_test.tky` or `*.fsl`); reserve `vp run test:e2e:vm` for isolated-VM QA.
 
 ## Surfaces
+
 ### S1 Compiler frontend, CLI, checker, and developer tools
+
 - paths: `cmd/**`, `compiler/app_cli/**`, `compiler/bench/**`, `compiler/check_lint/**`, `compiler/coverage/**`, `compiler/diag/**`, `compiler/docgen/**`, `compiler/explain/**`, `compiler/fmt/**`, `compiler/ide/**`, `compiler/json/**`, `compiler/lsp/**`, `compiler/mutate/**`, `compiler/pkg/**`, `compiler/syntax/**`, `compiler/tailwind/**`, `compiler/tkyi/**`, `compiler/tkyx/**`, `compiler/types/**`, `compiler/ui_plan/**`, `compiler/work_tools/**`
 - reached by: P2, P3, P4
 - input: source and manifest text, `.tkyx` scripts, CLI arguments, environment, LSP/editor requests, and workspace layouts.
@@ -63,6 +71,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: process spawn, file reads/writes, stdio/LSP JSON, generated C/Wasm/HTML, dependency resolution, and linked libraries.
 
 ### S2 Build driver, proof engine, MIR optimizer, and build cache
+
 - paths: `compiler/cli_driver/**`, `compiler/prove/**`, `compiler/mir/**`, `compiler/simd_opt/**`, `compiler/cache/**`, `compiler/cache_native/**`, `compiler/fsl_target/**`, `specs/**`
 - reached by: P2, P4
 - input: checked workspaces, contracts, refinement predicates, `.fsl`/`.tla` models, build flags, and cache files or manifests.
@@ -73,6 +82,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: generated source and objects, Wasm output, cache writes and renames, `fslc` and `wasm-opt` execution, and synced `*.fsl` files.
 
 ### S3 Native code generation and runtime
+
 - paths: `compiler/codegen_c/**`, `compiler/codegen_cranelift/**`, `crates/tky-runtime/**`, `crates/tky-cranelift-bridge/**`
 - reached by: P1, P3, P5
 - input: lowered MIR with proof metadata, program arguments, foreign call data, runtime counters, and bytes passed to compiled programs.
@@ -84,6 +94,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: raw pointer and SIMD memory operations, heap allocation, `mmap`/`mprotect`, pthreads/fiber context switches, `abort`/`exit`, and syscalls emitted by generated code.
 
 ### S4 WebAssembly code generation, plugins, and isolated runners
+
 - paths: `compiler/codegen_wasm/**`, `compiler/wasm_cm/**`, `compiler/wasm_release/**`, `compiler/wasm_runner/**`, `compiler/wasm_runner_host/**`, `compiler/wasm_runner_native/**`, `compiler/check_plugin/**`, `crates/tky-wasmtime-bridge/**`, `std/wasm/**`
 - reached by: P1, P2, P5
 - input: Wasm module bytes, JSPI and wasm-cm host frames, plugin source and imports, emitted JS/WIT, and runner arguments.
@@ -94,6 +105,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: Wasmtime instance execution, host imports and JS callbacks, `wasm-opt` subprocess, and emitted JS wrapper code.
 
 ### S5 Foreign ABI bridges, database FFI, and UI/native libraries
+
 - paths: `bridges/**`, `compiler/foreign_emit/**`, `compiler/foreign_go/**`, `compiler/db_cli/**`, `crates/tky-sqlite-bridge/**`, `crates/tky-clipboard-bridge/**`, `crates/tky-ui-layout-bridge/**`, `crates/tky-ibex-bridge/**`, `std/go_bridge/**`, `std/sql/**`, `std/sql_sqlite/**`, `std/clipboard/**`
 - reached by: P1, P3, P5
 - input: foreign call arguments, IBSL slab buffers, C structs and strings, SQL text and bound parameters, wrapper snapshots, and database migration files.
@@ -104,6 +116,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: C ABI, JNI, Swift/Kotlin/Go bridge calls, SQLite calls, clipboard access, layout engine calls, dynamic native libraries, and database files.
 
 ### S6 Network, TLS, identity, and web server stack
+
 - paths: `crates/tky-tls-bridge/**`, `std/http_tls/**`, `std/http_server/**`, `std/cred/**`, `std/crypto/**`, `std/random/**`, `std/dns/**`, `std/ip/**`, `std/resilience/**`, `std/mcp/**`, `std/lsp/**`, `std/jsonrpc/**`, `std/rpc/**`, `std/cloudflare/**`, `std/ai/**`, `std/ai_openai/**`, `compiler/cf_deploy/**`
 - reached by: P1, P3, P4, P5
 - input: HTTP requests and responses, WebSocket frames, TLS handshakes and certificates, DNS packets, JWTs/JWKs, headers, URLs, RPC/MCP/LSP messages, Cloudflare env/bindings, and AI JSON.
@@ -116,6 +129,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: TCP and TLS sockets, HTTP client/server IO, DNS queries, OS/platform root loading, JWT verification, keychain and secret reads, Cloudflare bindings, and loopback proxy/server sockets.
 
 ### S7 Standard library parsers, codecs, data structures, and utilities
+
 - paths: `std/array/**`, `std/archive/**`, `std/binary/**`, `std/bytes/**`, `std/cache/**`, `std/cli/**`, `std/compress/**`, `std/config/**`, `std/core/**`, `std/csv/**`, `std/datetime/**`, `std/deque/**`, `std/duration/**`, `std/encoding/**`, `std/expect/**`, `std/float/**`, `std/glob/**`, `std/graph/**`, `std/heap/**`, `std/i18n/**`, `std/json/**`, `std/log/**`, `std/markdown/**`, `std/math/**`, `std/metrics/**`, `std/mime/**`, `std/mut/**`, `std/nullable/**`, `std/nullish/**`, `std/num/**`, `std/num_core/**`, `std/option/**`, `std/oracle/**`, `std/otel/**`, `std/parallelism/**`, `std/parser/**`, `std/pbt/**`, `std/pool/**`, `std/proto/**`, `std/pubsub/**`, `std/quote/**`, `std/regex/**`, `std/result/**`, `std/schema/**`, `std/semver/**`, `std/simd/**`, `std/stream/**`, `std/term/**`, `std/toml/**`, `std/unicode/**`, `std/url/**`, `std/uuid/**`, `std/varint/**`, `std/xml/**`, `std/yaml/**`
 - reached by: P1, P2, P5
 - input: encoded bytes, source text, patterns, schemas, numeric strings, compressed streams, structured documents, and incremental stream records.
@@ -126,6 +140,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: allocations, UTF-8 and byte slicing, recursive descent, decompression output, stream adapters, and generated text.
 
 ### S8 Sandbox, platform, filesystem, and process capabilities
+
 - paths: `std/sandbox/**`, `std/sandbox_vm/**`, `std/sandbox_local/**`, `std/sandbox_guest_driver/**`, `std/platform/**`, `std/platform_native/**`, `std/platform_wasm/**`, `std/posix/**`, `std/fs_walk/**`, `crates/tky-unkernel-bridge/**`
 - reached by: P1, P3, P4, P5
 - input: guest commands, argv, env, stdin, terminal input, snapshot paths, filesystem paths, and platform syscall requests.
@@ -136,6 +151,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: process spawn, VM boot and snapshot, filesystem read/write, symlink resolution, PTY/socket IO, and host syscalls.
 
 ### S9 UI, rendering, and editor host integration
+
 - paths: `std/ui/**`, `std/ui_base/**`, `std/ui_desktop/**`, `std/ui_media/**`, `std/ui_mobile/**`, `std/ui_test/**`, `std/ui_tui/**`, `std/ui_web/**`, `std/vscode/**`
 - reached by: P1, P2, P3
 - input: Markdown and HTML text, URLs, image and font data, UI events, editor documents, and command payloads.
@@ -145,6 +161,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: HTML and DOM output, asset URL loading, child process spawn, editor workspace/file access, and LSP transport.
 
 ### S10 Build tooling, CI, packaging, and repository configuration
+
 - paths: `.github/**`, `.ael/**`, `.agents/**`, `scripts/**`, `tools/**`, `*.nix`, `*.json`, `*.toml`, `*.yaml`, `*.ts`, `*.lock`, `tky.mod`, `.gitignore`, `**/.gitignore`
 - reached by: P2, P3, P4, P5
 - input: pull-request patches, workflow definitions, lockfiles, build manifests, `.tkyx` scripts, repository tools, and toolchain configuration.
@@ -154,6 +171,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: shell command execution, CI runner environment, toolchain downloads, cache writes, and generated compatibility files.
 
 ### S11 Documentation, policy, and static docs site
+
 - paths: `docs/**`, `docs-site/**`, `*.md`, `.security-audit/**`
 - reached by: P2, P4
 - input: Markdown, FSL SVGs, package README and API documentation, search metadata, threat-model and audit-context text.
@@ -163,6 +181,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: static HTML/SVG output, search Wasm/JS assets, headers and redirects files, and published site content.
 
 ### S12 Runnable examples and demos
+
 - paths: `examples/**`
 - reached by: P2, P3, P4
 - input: example sources, manifests, demo data, foreign bridge samples, and target-specific project layouts.
@@ -171,6 +190,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - sinks: the same runtime, network, and foreign-bridge sinks as shipped code when an example is built and run locally.
 
 ## Global invariants
+
 - G1 Every capability-bearing operation is declared in the function effect row; missing capabilities fail with `TKY-EFF-002`, and built-in capabilities cannot be redefined as layers. Enforced: `compiler/types/checker.tky` `checkCapSubsetAt`.
 - G2 `@fiber_local` state cannot cross a fiber or parallel boundary; violations fail with `TKY-TYPE-007`. Enforced: `compiler/types/fiber_safety.tky` `checkFiberSpawnArg`.
 - G3 `--release` fails closed on unproven `requires`/`ensures`/`where` (`TKY-PROVE-001`), on `todo` (`TKY-TODO-001`), and PGO elides checks only for proved facts. Enforced: `compiler/cli_driver/build_exec.tky` `enforceReleaseContractsGate`, `compiler/prove/contracts.tky` `verifyContracts`, `compiler/mir/pgo.tky` `optimizeMirWithProofs`.
