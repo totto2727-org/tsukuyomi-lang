@@ -12,8 +12,8 @@ chunked data-parallel primitives guarded against `@fiber_local` capture.
   as it does for mutable maps, sets and buffers.
 - `tabulate`, `map`, `mapWithIndex`, `concatChunks`.
 - `parallelFill`, `parallelMap`, `parallelMapWithIndex` and explicit
-  `*Chunked` variants with sequential fallback below threshold and structured
-  error cancellation.
+  `*Chunked` variants require `Async`, even when the input is small enough for
+  sequential execution. An error cancels sibling tasks.
 
 ## Co-located Proofs & Tests
 
