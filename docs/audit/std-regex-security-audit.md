@@ -247,3 +247,144 @@ found, so no tool source was changed.
 baseline `.ael/ael.lock` is already stale. To keep this audit's commit within the requested
 `std/regex`/tests/FSL/docs scope, `.ael/ael.lock` was restored to HEAD; the integration owner
 should run the normal AEL lock refresh with the rest of the workspace when merging.
+
+## 8. Phase 2 Re-Audit (`9ef823b`)
+
+### 8.1 Scope and resolution of F-1/F-2
+
+Re-audited commit `9ef823b103997cba3e6cbd0f18a3900c0e4c8309` on `feat/regex-phase2-dfa`
+against the previous audited commit `9f9f51383ace2d227a6195ceb826e3d507824fc1` (baseline
+`a51dbfc`). The new commit changes fixed-end Pike replay (`pikeFixedEndLoop` and the
+`stopAtMatch` flag in `stepPikeThreads`), the corresponding call in `std/regex/search.tky`,
+the regex README/ADR, and adds `std/regex/selected_spans_test.tky`. Compile budgets, class
+normalization, prefilter, dense DFA, and lazy tables are unchanged from the already audited
+base and were re-verified on this SHA. No compiler rebuild was used; all checks use the
+existing `_build/bin/tky`.
+
+**F-1 (capture recovery at a previous empty match) is fixed.** `pikeFixedEndLoop` now replays
+with `stopAtMatch=false` until the selected end (`me`), then chooses the first accepting
+thread at `me` (`std/regex/regex.tky:1129-1182`, `1578-1605`). This prevents an empty branch
+at the previous match end from hiding a lower-priority path that reaches the selected end.
+The two new regression tests cover:
+
+- `(?:ab)+a|\s??|b` on `abab`: `findAll` and `capturesAll` full spans are `(0,3)`, `(3,4)`;
+  `replaceAll` with `z`, `$0`, and `[$0]` gives `zz`, `abab`, and `[aba][b]`; the limited
+  replacement returns `OutputLimitExceeded` at offset 3; a standalone `findFrom` at offset 3
+  still prefers the empty match.
+- `(?:ab)+a|\s??|(b)|(b)` keeps the first capturing path among paths reaching the selected end
+  (`groups` = `[Some "b", None]` on the second span), including replacement templates `$1`/`$2`.
+
+The previous fuzz representative pattern
+`(🌙*((é)??([a-z]+\w*?[一-龥])(^?(?:a|b)\d??a)(?i:a)?){0,1}\B*((?:(?:a|b)\s[a-c]?|[a-z][a-c]?b?\d|^+\W?(?i)[a-z]+)+|$$+?月*)+?|^??|[^a])`
+also shows the correction: on `a月` and `éa月b`, `9ef823b` returns all selected spans
+(`(0,1),(1,4)` and `(0,3),(3,6),(6,7)`) in `findAll`/`capturesAll` and replacements, whereas
+`9f9f513` retained only the first span in capture-dependent outputs.
+
+**F-2 (malformed-byte replacement scalar) is resolved and documented.** The README now
+states that each malformed byte consumes one byte as `U+FFFD` during a scan and that a literal
+`U+FFFD` followed by `a` matches `C2 61` at offset 0, `C0 80 61` at offset 1, and
+`F0 9F 8C 99 80 61` at offset 4; a nonnegative search start skips leading UTF-8 continuation
+bytes, while a negative start begins at byte zero (`std/regex/README.md:38-42`). The ADR
+records the corresponding fixed-end replacement-span rule
+(`docs/adr/2026-12-22-regex-search-plans.md:43`). The new regression test
+`a literal replacement scalar consumes one malformed byte before a` checks those offsets,
+the rejection of valid `Āa`, initial continuation-byte alignment, negative-start behavior,
+and the stream-filter result on malformed input.
+
+### 8.2 Verification across the six required areas
+
+1. **Compile-time resource bounds and DoS probes.** A 32-pattern compile probe on `9ef823b`
+   observed no panic or non-termination. The largest successful timing was the 1,805-byte
+   `clsstar800` class pattern at 1,294 ms; other successful probes included `a1000` (294 ms),
+   `a{600}` (276 ms), `a{650}` (279 ms), `a{1000}` (280 ms), and `alt2x600` (290 ms).
+   `a` repeated 65,536 times returned `InstructionLimitExceeded` at offset 65,536 in 49 ms;
+   `a` repeated 65,537 times returned `CompileWorkLimitExceeded` at offset 0 in under 1 ms.
+   `nested-expand`, `alt-1000`, `alt-3000`, and `alt-empty` returned instruction-limit errors
+   in 0-11 ms. `depth64` compiled in 11 ms and `depth65` returned `DepthLimitExceeded` at
+   offset 64 under 1 ms. A disjoint 4,096-range class compiled in 15 ms, while 4,097 ranges
+   returned `ClassRangeLimitExceeded` at offset 0 in 13 ms. No limit overflow or unbounded
+   work was observed.
+2. **Prefilter, malformed UTF-8, and class boundaries.** The existing prefilter tests for
+   alternative prefixes, internal required literals, nullable branches, folded classes, and
+   malformed-byte versus valid-continuation distinctions pass on C11, Cranelift, and
+   wasm-core. The 4,096/4,097 range boundary and 64/65 depth boundary are covered above and
+   by the passing blackbox/whitebox suites. Differential checks on 6,763 malformed and
+   Unicode cases found no undocumented mismatch against the documented semantics.
+3. **Dense DFA forward/reverse capture selection.** The all-match scanner and selected-span
+   extraction were re-exercised with the new fixed-end regression tests and the 6,763-case
+   differential harness. `findAll`, `capturesAll`, `captures`, `find`, `replaceAll`,
+   checked replacements, and stream equivalents agree on selected spans and priorities
+   across 6,715 compilable cases; the two new tests enforce the previously failing empty
+   branch and capture-priority cases.
+4. **Lazy cache and 64-row boundary.** The lazy-table tests
+   `bounded lazy rows handle hits and retire on a second overflow` and
+   `one cache clear preserves the live subset through a successful match` pass in all three
+   backends; no state-mutation or cache-retention issue was observed. The compile/run probes
+   include bounded cache limits and the changed commit does not alter lazy-table code.
+5. **Pathological-input linear scaling.** The full matrix of 6 patterns, 13 APIs, and 5
+   input lengths was run on C11 (390 combinations; low-load rerun below). Times in
+   milliseconds:
+
+| Pattern / operation | n=1,000 | n=4,000 | n=8,000 | n=16,000 | n=64,000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `astarb` `findAll` | 15 | 59 | 119 | 231 | 938 |
+| `astarb` `capturesAll` | 12 | 49 | 97 | 196 | 792 |
+| `a600` `findAll` | 418 | 1,876 | 3,832 | 7,675 | 30,961 |
+| `a600` `replaceAll` | 207 | 922 | 1,909 | 3,833 | 15,112 |
+| `a600` `capturesAll` | 206 | 928 | 1,897 | 3,860 | 15,316 |
+| `dotstar` `findAll` | 17 | 65 | 130 | 261 | 1,022 |
+| `dotlazy` `findAll` | 17 | 65 | 130 | 254 | 1,017 |
+| multialt `findAll` | 375 | 1,546 | 3,086 | 6,157 | 24,734 |
+| multialt `capturesAll` | 219 | 882 | 1,766 | 3,536 | 14,123 |
+| multialt `replaceAll` | 186 | 774 | 1,540 | 3,077 | 12,433 |
+
+   Labels are `astarb` = `a*b|a`, `a600` = `a{600}`, `dotstar` = `a.*z|a`,
+   `dotlazy` = `a.*?z|a`, and `multialt` = the 20-way `a{1}z|...|a{20}z|a` alternation.
+   Across all non-trivial matrix rows, doubling or quadrupling the input scales with the
+   expected linear factor (the largest adjusted ratio was 1.13 at the shortest startup
+   measurement). `(a+)+b` on `a` input contains a required `b` and rejects in one pass
+   (0-1 ms at every size, not a pathological match). No superlinear suffix rescan appeared
+   and the fixed-end replay remains linear in input length. As in Section 7, these are
+   single-run C11-host measurements under shared machine conditions, not portable wall-clock
+   guarantees.
+6. **Backend parity, Wasm allocation safety, and API shareability.** The parity harness
+   produced 390 non-DONE rows on C11 (`parity_c.bin`, exit 0), Cranelift (`parity_cr.bin`,
+   exit 0), and wasm-core (21 release packages, exit 0): all three sets have identical keys
+   and zero `v` differences. The combined wasm output contains exactly 390 rows and 21
+   `DONE` markers; `tky run --target wasm-core --release` enforces
+   `liveAllocations=0` at `compiler/cli_driver/build_exec.tky:3272-3273`, and all 21 packages
+   passed. The C11 performance matrix agrees with the parity values (zero `v` differences).
+   The `tky check std/regex` result is `OK: checked std/regex`; all 41 regex tests pass on C11,
+   Cranelift, and wasm-core (41 PASS / 0 FAIL each). Sharing one immutable `Regex` value
+   across two `@fiber.fork` closures that call `isMatch`, `findAll`, `captures`, and
+   `replaceAll` passes `tky check`, confirming the public immutable API respects
+   `TKY-TYPE-007` fiber-boundary shareability; no mutable capture state escapes a public
+   signature.
+
+### 8.3 Differential and property results
+
+The public-API differential corpus contains 6,763 cases (6,715 compilable, 48 expected
+compile errors) covering directed and random captures, empty matches, anchors, UTF-8 and
+malformed bytes, `U+FFFD` literals, replacement limits, stream limits, and the previous fuzz
+representative. Comparing `9ef823b` with `9f9f513`, 21 cases differ and every differing field
+is capture-related: `capsAll` 21, `replaceAllTmpl` 21, `replaceAllLimitTmpl` 21,
+`streamCaptures` 21, `streamMatchesLimits` 12, `streamReplaceAllLimitsTmpl` 12, `replaceAll0`
+21, and `replaceAllLimit0` 21; all non-capture fields are identical. This matches the F-1
+selected-end fix.
+
+Against baseline `a51dbfc`, 51 cases differ. The 74 non-capture field differences (`isMatch`
+22, `isMatchFrom` 30, `streamFilter` 22) occur only in patterns containing a literal
+`U+FFFD` and match the F-2 documented replacement-scalar behavior. Remaining baseline
+differences are capture fields explained by F-1/F-2 (including `capturesAll`, template
+replacements, and stream replacement limits); no unexpected field difference was found.
+Across all 6,715 compilable cases, structural invariants had zero violations:
+`replaceAll "$0"` and limited `$0` reconstruct the input, static `z` replacements cover the
+selected spans, `capturesAll` full spans equal `findAll`, `captures` full spans equal `find`,
+stream APIs mirror the array APIs, and `streamFilter` agrees with `isMatch`/`isMatchFrom`.
+
+### 8.4 Disposition
+
+On `9ef823b103997cba3e6cbd0f18a3900c0e4c8309`, all six required verification areas pass.
+The F-1 fixed-end capture defect and F-2 malformed-byte documentation/regression gap are
+resolved. No new defects, panics, allocation leaks, backend divergences, or undocumented
+differentials remain. Residual vulnerabilities or unresolved differences: 0.
