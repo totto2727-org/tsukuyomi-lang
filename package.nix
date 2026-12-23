@@ -268,7 +268,7 @@ stdenv.mkDerivation {
     ${
       if seedWasm != null then
         ''
-          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats --max-memory-mib 1024 ${seedWasm} -- emit-c "$PWD/cmd/tky" "$stage_dir/seed.c"
+          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats ${seedWasm} -- emit-c "$PWD/cmd/tky" "$stage_dir/seed.c"
           clang -std=c11 -O2 \
             -I "$TKY_RT_INCLUDE_DIR" \
             "$stage_dir/seed.c" \

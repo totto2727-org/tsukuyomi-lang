@@ -30,6 +30,7 @@ pub struct CoreRunResponse {
     pub live_allocations: i64,
     pub elapsed_us: u64,
     pub fuel_consumed: u64,
+    pub peak_memory_bytes: usize,
 }
 
 struct ForkEntry {
@@ -52,12 +53,18 @@ struct SemaphoreState {
 
 /// Maximum linear memory a core Wasm module may allocate by default (128 MiB).
 pub const DEFAULT_CORE_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
-/// Default maximum linear memory for the self-hosted Wasm compiler runner (1 GiB).
+/// Preserve the existing native C ABI limit independently of the trusted CLI.
 pub const WASM_COMPILER_MAX_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
 /// Lower bound accepted by `TKY_WASMTIME_MAX_MEMORY_MIB` / `--max-memory-mib` (1 MiB).
 pub const MIN_CORE_MEMORY_MIB: usize = 1;
 /// Upper bound accepted by `--max-memory-mib` for trusted self-hosting runs (4 GiB).
-pub const MAX_CORE_MEMORY_MIB: usize = 4096;
+pub const MAX_CORE_MEMORY_MIB: usize = if usize::BITS >= 64 {
+    4096
+} else {
+    usize::MAX >> 20
+};
+/// The trusted CLI can use the full Wasm32 address space on a 64-bit host.
+pub const TRUSTED_CLI_MAX_MEMORY_BYTES: usize = MAX_CORE_MEMORY_MIB << 20;
 /// Maximum table elements a core Wasm module may allocate.
 const DEFAULT_CORE_MAX_TABLE_ELEMENTS: usize = 65_536;
 
@@ -2548,7 +2555,10 @@ pub async fn run_core_module_async_with_memory_limit(
         let _ = ctx_free.call_async(&mut store, fiber_ctx).await;
 
         let status = call_res.map_err(|e| {
-            BridgeError::runtime_trap(format!("entry `{entry_name}` trapped: {e:#}"))
+            BridgeError::runtime_trap(format!(
+                "entry `{entry_name}` trapped (peak_memory_bytes={}): {e:#}",
+                rt.memory.data_size(&store)
+            ))
         })?;
         let (_, json_val) = decoded?;
         let final_exit = if status == TKY_DONE_OK || status == TKY_DONE_EXIT {
@@ -2597,6 +2607,8 @@ pub async fn run_core_module_async_with_memory_limit(
         live_allocations,
         elapsed_us,
         fuel_consumed,
+        // Wasm linear memory can grow but cannot shrink during this instance.
+        peak_memory_bytes: rt.memory.data_size(&store),
     })
 }
 

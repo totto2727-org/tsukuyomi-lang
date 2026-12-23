@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use tky_wasmtime_bridge::core_runner::{
-    DEFAULT_CORE_MAX_MEMORY_BYTES, MAX_CORE_MEMORY_MIB, resolve_core_max_memory_bytes,
+    MAX_CORE_MEMORY_MIB, TRUSTED_CLI_MAX_MEMORY_BYTES, parse_env_max_memory_bytes,
 };
 use tky_wasmtime_bridge::{eval_check_plugin, run_component, run_core_module_with_memory_limit};
 
@@ -26,7 +26,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  tky-wasmtime-run [--entry <fn>] [--fuel-yield <n>] [--max-memory-mib <1..={MAX_CORE_MEMORY_MIB}>] [--print-stats] <file.wasm> [-- args...]\n  tky-wasmtime-run --component <file.wasm> [--invoke <expr>] [--print-stats] [-- args...]\n  tky-wasmtime-run --eval-plugin <file.wasm> --input <json> [--fuel-limit <n>] [--print-stats]"
+        "Usage:\n  tky-wasmtime-run [--entry <fn>] [--fuel-yield <n>] [--max-memory-mib <1..={MAX_CORE_MEMORY_MIB}>] [--print-stats] <file.wasm> [-- args...]\n  tky-wasmtime-run --component <file.wasm> [--invoke <expr>] [--print-stats] [-- args...]\n  tky-wasmtime-run --eval-plugin <file.wasm> --input <json> [--fuel-limit <n>] [--print-stats]\nTrusted core runs default to {MAX_CORE_MEMORY_MIB} MiB. --max-memory-mib overrides TKY_WASMTIME_MAX_MEMORY_MIB.\n  Invalid or zero environment values use the default, larger values are capped. Plugin limits are independent."
     );
 }
 
@@ -123,6 +123,13 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     })
 }
 
+fn core_memory_limit(max_memory_mib: Option<usize>, env: Option<&str>) -> usize {
+    max_memory_mib.map_or_else(
+        || parse_env_max_memory_bytes(env, TRUSTED_CLI_MAX_MEMORY_BYTES),
+        |mib| mib * 1024 * 1024,
+    )
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_args(&raw_args) {
@@ -140,10 +147,8 @@ fn main() -> ExitCode {
 
     match cli.mode {
         Mode::Core => {
-            let max_memory_bytes = cli.max_memory_mib.map_or_else(
-                || resolve_core_max_memory_bytes(DEFAULT_CORE_MAX_MEMORY_BYTES),
-                |mib| mib * 1024 * 1024,
-            );
+            let env = std::env::var("TKY_WASMTIME_MAX_MEMORY_MIB").ok();
+            let max_memory_bytes = core_memory_limit(cli.max_memory_mib, env.as_deref());
             match run_core_module_with_memory_limit(
                 &cli.wasm_path,
                 &cli.entry,
@@ -155,11 +160,13 @@ fn main() -> ExitCode {
                 Ok(resp) => {
                     if cli.print_stats {
                         eprintln!(
-                            "[tky-wasmtime-run] mode=core exit_code={} elapsed_us={} live_allocations={} fuel_consumed={}",
+                            "[tky-wasmtime-run] mode=core exit_code={} elapsed_us={} live_allocations={} fuel_consumed={} peak_memory_bytes={} peak_memory_mib={:.4}",
                             resp.exit_code,
                             resp.elapsed_us,
                             resp.live_allocations,
-                            resp.fuel_consumed
+                            resp.fuel_consumed,
+                            resp.peak_memory_bytes,
+                            resp.peak_memory_bytes as f64 / 1_048_576.0
                         );
                     }
                     if resp.live_allocations != 0 {
@@ -214,5 +221,67 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn trusted_core_default_allows_all_wasm32_pages() -> Result<(), Box<dyn std::error::Error>> {
+        use tky_wasmtime_bridge::{core_runner, engine};
+
+        let engine = engine::build_engine()?;
+        let runtime = engine::build_tokio_runtime()?;
+        let module = wasmtime::Module::new(
+            &engine,
+            r#"
+            (module
+              (memory (export "memory") 1)
+              (func (export "tky_live_allocations") (result i64) (i64.const 0))
+              (func (export "tky_main") (result i32)
+                (memory.grow (i32.const 65535))))
+        "#,
+        )?;
+        for (flag, env, expected_pages) in [
+            (None, None, 65536),
+            (None, Some("1024"), 1),
+            (Some(4096), Some("1024"), 65536),
+            (Some(128), Some("4096"), 1),
+        ] {
+            let response =
+                runtime.block_on(core_runner::run_core_module_async_with_memory_limit(
+                    &engine,
+                    &module,
+                    "tky_main",
+                    Vec::new(),
+                    10_000,
+                    true,
+                    core_memory_limit(flag, env),
+                ))?;
+            assert_eq!(response.peak_memory_bytes, expected_pages * 65536);
+            assert_eq!(
+                response.result_json,
+                if expected_pages == 1 { "-1" } else { "1" }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn core_memory_flag_accepts_only_representable_wasm32_limits() {
+        assert!(parse_max_memory_mib("0").is_err());
+        assert_eq!(parse_max_memory_mib("1"), Ok(1));
+        assert_eq!(
+            parse_max_memory_mib(&MAX_CORE_MEMORY_MIB.to_string()),
+            Ok(MAX_CORE_MEMORY_MIB)
+        );
+        assert!(parse_max_memory_mib(&(MAX_CORE_MEMORY_MIB + 1).to_string()).is_err());
+        assert_eq!(
+            MAX_CORE_MEMORY_MIB.checked_mul(1024 * 1024),
+            Some(TRUSTED_CLI_MAX_MEMORY_BYTES)
+        );
     }
 }
