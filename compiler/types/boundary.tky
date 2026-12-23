@@ -1,0 +1,166 @@
+-- Inspect inbound values before lowering erases nominal types. The visited
+-- set is local to one root, keyed by full definition and serialized arguments.
+record Inbound {
+  packages : List CheckedPkg,
+  seen : MutableMap String Int,
+  failure : MutableArray String
+}
+
+fn inboundList : Inbound -> String -> Int -> List Ty -> Unit with { Mut }
+fn inboundList b path depth xs =
+  @list.fold (\_ t -> inbound b path depth t) () xs
+
+fn inboundFields : Inbound -> String -> Int -> List String -> List Ty -> Int -> Unit with { Mut }
+fn inboundFields b path depth names ts i =
+  if i < 0 || i >= @list.len ts then ()
+  else if i >= @list.len names then @mutableArray.push b.failure (path ++ " → missing field")
+  else
+    let _ = inbound b (path ++ "." ++ @list.at names i) depth (@list.at ts i)
+    inboundFields b path depth names ts (i + 1)
+
+fn inboundVariants : Inbound -> String -> Int -> MutableMap String Ty -> List VariantInfo -> Int -> Unit with { Mut }
+fn inboundVariants b path depth sm variants i =
+  if i < 0 || i >= @list.len variants then ()
+  else
+    let v = @list.at variants i
+    let fields = substTyList sm v.fieldTys 0 (@list.len v.fieldTys) (@mutableArray.new ())
+    let _ = inboundList b (path ++ "." ++ v.name) depth fields
+    inboundVariants b path depth sm variants (i + 1)
+
+fn inboundNamed : Inbound -> String -> Int -> DefId -> List Ty -> Unit with { Mut }
+fn inboundNamed b path depth d args =
+  let buf = @mutableBuffer.new ()
+  let _ = iwTyListLen buf args
+  let key = defKey d ++ ":" ++ @mutableBuffer.toString buf
+  let here = path ++ " → " ++ d.name
+  if @mutableMap.has b.seen key then ()
+  else
+    let _ = @mutableMap.set b.seen key 1
+    let _ =
+      if d.pkg == -1 && (d.name == "Option" || d.name == "Result") then ()
+      else if d.pkg < 0 || d.pkg >= @list.len b.packages then @mutableArray.push b.failure (here ++ " (unknown package)")
+      else
+        let p = @list.at b.packages d.pkg
+        let sm = @mutableMap.new ()
+        if p.pkgId != d.pkg then @mutableArray.push b.failure (here ++ " (unknown package)")
+        else if @map.has p.records d.name then
+          let r = @map.getOr p.records d.name (dummyRec ())
+          let _ = buildParamSubstMap r.typeParams args 0 (@list.len r.typeParams) sm
+          inboundFields b here depth r.fieldNames (substTyList sm r.fieldTys 0 (@list.len r.fieldTys) (@mutableArray.new ())) 0
+        else if @map.has p.adts d.name then
+          let a = @map.getOr p.adts d.name (dummyAdt ())
+          let _ = buildParamSubstMap a.typeParams args 0 (@list.len a.typeParams) sm
+          inboundVariants b here depth sm a.variants 0
+        else if @map.has p.errors d.name then
+          let e = @map.getOr p.errors d.name (dummyErr ())
+          inboundFields b here depth e.fieldNames e.fieldTys 0
+        else if @map.has p.caps d.name then
+          let c = @map.getOr p.caps d.name (dummyCap ())
+          inboundFields b here depth c.opNames c.opTys 0
+        else @mutableArray.push b.failure (here ++ " (unknown type)")
+    inboundList b here depth args
+
+fn inboundEffects : Inbound -> String -> Int -> Map String DefId -> Map String CapId -> Unit with { Mut }
+fn inboundEffects b path depth errors caps =
+  let _ = @list.fold (\_ k ->
+    let d = @map.getOr errors k (dummyDef ())
+    if d.pkg == -1 then () else inbound b path depth (TError d)
+  ) () (@map.keys errors)
+  @list.fold (\_ k ->
+    match @map.getOr caps k (CapBuiltin "") with
+      | CapBuiltin _ -> ()
+      | CapUser d -> inbound b path depth (TNamed d)
+  ) () (@map.keys caps)
+
+fn inbound : Inbound -> String -> Int -> Ty -> Unit with { Mut }
+fn inbound b path depth t =
+  let n = depth + 1
+  if @mutableArray.getOr b.failure 0 "" != "" then ()
+  else if depth >= 64 then @mutableArray.push b.failure (path ++ " → expansion limit")
+  else
+    match t with
+      | TRefined d _ -> @mutableArray.push b.failure (path ++ " → " ++ d.name ++ " (decode at the boundary)")
+      | TNamed d -> inboundNamed b path n d []
+      | TApplied d args -> inboundNamed b path n d args
+      | TError d -> if d.pkg == -1 then () else inboundNamed b path n d []
+      | TTuple xs -> inboundList b (path ++ " → Tuple") n xs
+      | TAnonRecord xs -> @list.fold (\_ pair ->
+        let (name, ty) = pair
+        inbound b (path ++ "." ++ name) n ty
+      ) () xs
+      | TOpTable ops -> @list.fold (\_ k -> inbound b (path ++ "." ++ k) n (@map.getOr ops k TPoison)) () (@map.keys ops)
+      | TLayer provided errors caps ->
+        let _ = inboundEffects b path n errors caps
+        inboundEffects b path n (@map.empty ()) provided
+      | TFiber x eff ->
+        let _ = inbound b (path ++ " → Fiber") n x
+        inboundEffects b path n eff.errors eff.caps
+      | TFn ps ret eff ->
+        let _ = inboundList b (path ++ " → function parameter") n ps
+        let _ = inbound b (path ++ " → function result") n ret
+        inboundEffects b path n eff.errors eff.caps
+      | TComptime x -> inbound b (path ++ " → Comptime") n x
+      | TList x -> inbound b (path ++ " → List") n x
+      | TArray x -> inbound b (path ++ " → Array") n x
+      | TSet x -> inbound b (path ++ " → Set") n x
+      | TMutableArray x -> inbound b (path ++ " → MutableArray") n x
+      | TMutableSet x -> inbound b (path ++ " → MutableSet") n x
+      | TSlab x -> inbound b (path ++ " → Slab") n x
+      | TDeferred x -> inbound b (path ++ " → Deferred") n x
+      | TQueue x -> inbound b (path ++ " → Queue") n x
+      | TSimd x y -> inboundList b (path ++ " → Simd") n [x, y]
+      | TMap x y -> inboundList b (path ++ " → Map") n [x, y]
+      | TMutableMap x y -> inboundList b (path ++ " → MutableMap") n [x, y]
+      | TInt -> ()
+      | TI8 -> ()
+      | TI16 -> ()
+      | TI32 -> ()
+      | TU8 -> ()
+      | TU16 -> ()
+      | TU32 -> ()
+      | TU64 -> ()
+      | TF32 -> ()
+      | TF64 -> ()
+      | TBigInt -> ()
+      | TBigDecimal -> ()
+      | TConstNat _ -> ()
+      | TBool -> ()
+      | TString -> ()
+      | TUnit -> ()
+      | TNever -> ()
+      | TRef -> ()
+      | TMutableBuffer -> ()
+      | TSchedule -> ()
+      | TSemaphore -> ()
+      | _ -> @mutableArray.push b.failure (path ++ " → unresolved " ++ tyToStr t)
+
+fn inboundFailure : CheckedWorkspace -> String -> List Ty -> String with { Mut }
+fn inboundFailure ws path ts =
+  let b = Inbound { packages = ws.packages, seen = @mutableMap.new (), failure = @mutableArray.new () }
+  let _ = inboundList b path 0 ts
+  @mutableArray.getOr b.failure 0 ""
+
+fn checkForeignInputs : CheckerCtx -> CheckedWorkspace -> Unit with { Mut }
+fn checkForeignInputs ctx ws =
+  @list.fold (\_ item ->
+    let p : CheckedPkg = item
+    @list.fold (\_ name ->
+      let ff = @map.getOr p.foreignFns name (dummyForeign ())
+      let msg = inboundFailure ws ("foreign " ++ foreignAbiLabel ff.abi ++ " " ++ name ++ " return") [ff.retTy]
+      if msg == "" then () else recordTypeErr ctx "TKY-TYPE-001" ff.span msg
+    ) () p.foreignFnNames
+  ) () ws.packages
+
+pub fn exportInputFailure : CheckedWorkspace -> String -> Bool -> MutableMap String Int -> String with { Mut }
+pub fn exportInputFailure ws abi hasMain imports =
+  @list.fold (\failure item ->
+    let p : CheckedPkg = item
+    let selected = p.isMain || (not p.isStd && (not hasMain || (abi != "go" && @mutableMap.has imports p.path && @list.len p.foreignFnNames == 0)))
+    if not selected || failure != "" then failure
+    else
+      @list.fold (\prev name ->
+        let f = @map.getOr p.fns name (dummyFn ())
+        if prev != "" || name == "main" || isVisPrivate f.vis then prev
+        else inboundFailure ws (abi ++ " " ++ p.path ++ "." ++ name ++ " parameter") f.paramTys
+      ) "" p.fnNames
+  ) "" ws.packages
