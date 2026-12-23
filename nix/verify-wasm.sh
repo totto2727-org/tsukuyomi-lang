@@ -58,3 +58,5 @@ for flag in -D_GNU_SOURCE -fPIC -Wl,-z,noexecstack -ldl; do
   grep -Fxq -- "$flag" "$work/linux.args"
   if grep -Fxq -- "$flag" "$work/darwin.args"; then exit 1; fi
 done
+test "$(grep -Fxc -- -fuse-ld=mold "$work/linux.args")" = 1
+if grep -Fq -- -fuse-ld= "$work/darwin.args"; then exit 1; fi

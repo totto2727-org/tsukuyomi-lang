@@ -84,7 +84,7 @@
               pkgs.go
               pkgs.nodejs
               pkgs.pnpm
-            ];
+            ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.mold;
           };
       });
     };

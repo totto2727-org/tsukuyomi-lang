@@ -4,6 +4,7 @@
   fetchurl,
   callPackage,
   clang,
+  mold,
   libiconv,
   makeWrapper,
   wasmtime,
@@ -41,8 +42,14 @@ let
   };
 
   bridgeBundle = callPackage ./nix/bridges.nix { };
+  useMold =
+    stdenv.buildPlatform.isLinux
+    && stdenv.hostPlatform.isLinux
+    && stdenv.buildPlatform.config == stdenv.hostPlatform.config;
+  moldTools = lib.optional useMold mold;
   linkExtraFlags =
-    lib.optionals stdenv.hostPlatform.isLinux [
+    lib.optional useMold "-fuse-ld=mold"
+    ++ lib.optionals stdenv.hostPlatform.isLinux [
       "-ldl"
       "-lpthread"
       "-lm"
@@ -69,7 +76,7 @@ let
     version = "0.3.0";
     src = cleanRoot;
 
-    nativeBuildInputs = [ clang ];
+    nativeBuildInputs = [ clang ] ++ moldTools;
 
     dontConfigure = true;
 
@@ -156,7 +163,7 @@ stdenv.mkDerivation {
     wasmtime
     binaryen
     wasm-tools
-  ];
+  ] ++ moldTools;
 
   dontConfigure = true;
 
@@ -211,7 +218,7 @@ stdenv.mkDerivation {
     for tool in tky tkyx; do
       makeWrapper "$out/libexec/tsukuyomi/$tool" "$out/bin/$tool" \
         --set-default TKY_BIN "$out/bin/tky" \
-        --prefix PATH : "${binaryen}/bin" \
+        --prefix PATH : "${lib.makeBinPath ([ binaryen ] ++ moldTools)}" \
         --set-default TKY_STD_DIR "$share/std" \
         --set-default TKY_IBEX_BRIDGE_DIR "${bridgeBundle}" \
         --set-default TKY_RT_INCLUDE_DIR "${bridgeBundle}/include" \

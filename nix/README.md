@@ -1,5 +1,7 @@
 # Native artifacts and binding generation
 
+For native Linux builds the Nix sandbox, development shell and installed wrappers supply mold. Outside Nix, put `ld.mold` on `PATH` or set `CC="clang -fuse-ld=lld"`. A missing linker fails the build. Check the linked executable with `readelf -p .comment out` and look for the mold version. Darwin retains the system linker.
+
 Run these commands at the repository root.
 
 ```sh

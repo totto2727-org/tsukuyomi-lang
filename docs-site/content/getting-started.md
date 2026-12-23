@@ -187,5 +187,7 @@ tky build --target wasm-cm --emit-wit .
 
 開発ビルドとテストは `-O0 -DTKY_RT_STATS=1` で実行し、依存パッケージのオブジェクトを再利用します。テスト固有のコードは通常のビルドから分離します。リリース時はパッケージごとにコンパイルし、ThinLTO でリンクします。`tky build --release --single-c .` は `--no-cache` と同じく、単一の C ファイルを LTO なしでコンパイルします。
 
+Linux でホスト向けにビルド・テストするときは、最終リンクに mold を使います。Nix 以外では `ld.mold` を PATH に追加するか、`CC="clang -fuse-ld=lld"` などでリンカーを指定してください。macOS では Apple の既定リンカーを使います。
+
 > [!TIP]
 > 全 CLI サブコマンド（`ide`、`bench`、`info`、`explain`、`coverage`、`doc`、`work`、`db`、`cf`、`tkyx`）は [`.tkyx` スクリプトと CLI リファレンス](tkyx-scripts.md) にまとめています。

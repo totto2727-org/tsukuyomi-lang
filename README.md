@@ -163,6 +163,8 @@ Native builds accept `--backend c` and `--backend c11`. Development builds and t
 
 By default, `tky build --release` compiles separate package objects and links them with ThinLTO (`-O3 -flto=thin -DTKY_RT_STATS=0`). Use `tky build --release --single-c .` to compile one C file at `-O3` without LTO. Currently `--single-c` aliases `--no-cache`.
 
+Linux host builds and tests use mold for the final link. Install `ld.mold` on `PATH` outside Nix or select another linker with `CC="clang -fuse-ld=lld"`. macOS keeps the Apple linker. See [native toolchain requirements](nix/README.md).
+
 ### `tkyx`
 
 Single-file script and tool runner using `#!/usr/bin/env tkyx` and `---` frontmatter (`import`, `deps`, `link`, `native_libs`).
