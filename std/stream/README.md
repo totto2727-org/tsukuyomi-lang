@@ -1,8 +1,13 @@
 # `std/stream` (`@stream`)
 
-Pull-based lazy chunked `Stream` with explicit typed error channels, bounded
-backpressure concurrency, and `Scope`-backed resource cleanup on completion,
-failure, or downstream cancellation.
+Pure streams pull one chunk at a time. `merge` alternates between input
+chunks until either input ends, then forwards the remaining stream.
+
+`fromPull`, `mapPar` and `groupedWithin` return an effectful `PullStream`.
+Use `takePull` to limit demand and `runCollectPull` to collect finite results.
+Each `mapPar` pull runs a single ordered window of up to 256 jobs, bounded
+by the requested concurrency and the remaining input chunk. A partial
+final window may perform work beyond the last item requested by `takePull`.
 
 ## Co-located Proofs & Tests
 

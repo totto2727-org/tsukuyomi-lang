@@ -221,11 +221,29 @@ fn isRebuildSwapDrop norm rebuiltTables =
         stripUpperTableToken rest
     @mutableMap.has rebuiltTables clean
 
+fn lintTokens : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn lintTokens s i quote buf =
+  if i >= @str.len s then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    if quote != 0 then
+      if b != quote then lintTokens s (i + 1) quote buf
+      else if @str.byteAtOr s (i + 1) (-1) == quote then lintTokens s (i + 2) quote buf
+      else lintTokens s (i + 1) 0 buf
+    else if b == 39 || b == 34 || b == 96 || b == 91 then
+      let _ = @mutableBuffer.pushStr buf " ? "
+      lintTokens s (i + 1) (if b == 91 then 93 else b) buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      lintTokens s (i + 1) 0 buf
+
 fn lintStatement : @sql.SqlDialect -> String -> String -> MutableMap String Int -> MutableArray LintDiagnostic -> Unit with { Mut }
 fn lintStatement dialect version rawStmt rebuiltTables out =
-  let norm = upperText (collapseSpaces rawStmt)
+  let tokens = @mutableBuffer.new ()
+  let _ = lintTokens rawStmt 0 0 tokens
+  let norm = upperText (collapseSpaces (@mutableBuffer.toString tokens))
   let _ =
-    if @str.startsWith norm "DROP TABLE" && not (isRebuildSwapDrop norm rebuiltTables) then
+    if @str.startsWith norm "DROP TABLE" && not (isRebuildSwapDrop (upperText (collapseSpaces rawStmt)) rebuiltTables) then
       @mutableArray.push out (LintDiagnostic {
         code = DestructiveDropTable,
         severity = SevError,
@@ -440,13 +458,37 @@ fn ensureTrackingTable () =
   let _ = @sql.SqlClient.exec ddl []
   ()
 
-fn loadAppliedVersions : Unit -> List String ! [@sql.SqlError] with { @sql.SqlClient }
-fn loadAppliedVersions () =
+fn verifyApplied : Map String String -> String -> String -> Unit ! [@sql.SqlError]
+fn verifyApplied expected version checksum =
+  match @map.getOpt expected version with
+    | Some value ->
+      if value == checksum then () else raise (@sql.SqlError { message = "applied migration checksum mismatch: " ++ version })
+    | None -> raise (@sql.SqlError { message = "missing applied migration: " ++ version })
+
+fn migrationChecksums : List MigrationFile -> Int -> Map String String -> Map String String ! [@sql.SqlError]
+fn migrationChecksums migrations i acc =
+  if i < 0 || i >= @list.len migrations then acc
+  else
+    let m : MigrationFile = @list.at migrations i
+    if @map.has acc m.version then
+      raise (@sql.SqlError { message = "duplicate migration version: " ++ m.version })
+    else migrationChecksums migrations (i + 1) (@map.set acc m.version m.checksumHex)
+
+fn verifiedVersions : List (String, String) -> Map String String -> Int -> Array String -> List String ! [@sql.SqlError]
+fn verifiedVersions rows expected i acc =
+  if i < 0 || i >= @list.len rows then @array.toList acc
+  else
+    let (version, checksum) = @list.at rows i
+    let _ = verifyApplied expected version checksum
+    verifiedVersions rows expected (i + 1) (@array.push acc version)
+
+fn loadAppliedVersions : List MigrationFile -> List String ! [@sql.SqlError] with { @sql.SqlClient }
+fn loadAppliedVersions migrations =
+  let expected = migrationChecksums migrations 0 (@map.empty ())
   let _ = ensureTrackingTable ()
-  @sql.SqlClient.queryDecode
-    "SELECT version FROM \"_tky_schema_migrations\" ORDER BY version ASC"
-    []
-    (\r -> @sql.rowGetString r "version")
+  let query = "SELECT version, checksum FROM \"_tky_schema_migrations\" ORDER BY version ASC"
+  let rows = @sql.SqlClient.queryDecode query [] (\r -> (@sql.rowGetString r "version", @sql.rowGetString r "checksum"))
+  verifiedVersions rows expected 0 (@array.empty ())
 
 fn listContainsStr : List String -> String -> Bool
 fn listContainsStr xs target =
@@ -460,7 +502,7 @@ fn listContainsStrLoop xs target i n =
 
 pub fn migrationStatus : List MigrationFile -> String -> MigrationStatusReport ! [@sql.SqlError] with { @sql.SqlClient }
 pub fn migrationStatus migrations sumFileText =
-  let applied = loadAppliedVersions ()
+  let applied = loadAppliedVersions migrations
   let pending =
     @mut.withLocalMut (\() ->
       let pendingMut = @mutableArray.new ()
@@ -536,7 +578,7 @@ pub fn applyMigrations dialect migrations sumFileText allowDestructive baselineS
       else "destructive migration blocked by lint (set allowDestructive=true to override)"
     raise (@sql.SqlError { message = reason })
   else
-    let applied = loadAppliedVersions ()
+    let applied = loadAppliedVersions migrations
     match baselineSchemaOpt with
       | Some expectedSchema ->
         if @list.len applied == 0 && @list.len migrations > 0 then

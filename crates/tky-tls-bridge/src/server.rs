@@ -22,7 +22,7 @@ use rcgen::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
 
 use crate::h2_guard::Http2HardeningConfig;
@@ -222,6 +222,11 @@ enum RouteKind {
 }
 
 const IN_FLIGHT_SHARDS: usize = 16;
+const MAX_CONNECTIONS: usize = 128;
+const MAX_ACTIVE_REQUESTS: usize = 64;
+const MAX_QUEUED_REQUESTS: usize = 32;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_SERVER_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
 const H2_SERVER_INITIAL_CONN_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 
@@ -274,6 +279,7 @@ struct SharedServerState {
     routes: Mutex<HashMap<String, RouteSpec>>,
     next_req_id: AtomicU64,
     closed: AtomicBool,
+    request_slots: Semaphore,
     incoming_mu: Mutex<VecDeque<PolledRequest>>,
     incoming_cv: Condvar,
     in_flight: [InFlightShard; IN_FLIGHT_SHARDS],
@@ -386,8 +392,50 @@ fn total_header_bytes(headers: &HeaderMap) -> usize {
         .sum()
 }
 
+// Remove pending work even when Hyper drops the future on a disconnect.
+struct PendingRequest<'a> {
+    state: &'a SharedServerState,
+    id: u64,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        let shard = &self.state.in_flight[(self.id as usize) & (IN_FLIGHT_SHARDS - 1)];
+        if let Ok(mut pending) = shard.lock() {
+            pending.remove(&self.id);
+        }
+        if let Ok(mut queue) = self.state.incoming_mu.lock() {
+            queue.retain(|request| request.request_id != self.id);
+        }
+    }
+}
+
+fn rejected(status: StatusCode) -> Response<BoxBody<Bytes, io::Error>> {
+    let mut response = Response::new(empty_body(Bytes::new()));
+    *response.status_mut() = status;
+    response
+}
+
+async fn read_request_body(mut body: Incoming) -> Result<Vec<u8>, StatusCode> {
+    if hyper::body::Body::size_hint(&body).lower() > MAX_BODY_BYTES as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Some(chunk) = frame.data_ref() {
+            if chunk.len() > MAX_BODY_BYTES - bytes.len() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            bytes.extend_from_slice(chunk);
+        }
+    }
+    Ok(bytes)
+}
+
 async fn handle_server_request(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
+    peer: IpAddr,
     state: Arc<SharedServerState>,
 ) -> Result<Response<BoxBody<Bytes, io::Error>>, Infallible> {
     state.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -411,6 +459,9 @@ async fn handle_server_request(
         return Ok(resp);
     }
 
+    let Ok(_slot) = state.request_slots.try_acquire() else {
+        return Ok(rejected(StatusCode::SERVICE_UNAVAILABLE));
+    };
     let method = req.method().as_str().to_string();
     let raw_path = req
         .uri()
@@ -419,42 +470,33 @@ async fn handle_server_request(
         .unwrap_or("/")
         .to_string();
     let path_only = req.uri().path().to_string();
-    let req_headers_vec = headers_to_vec(req.headers());
-    let body_vec = if hyper::body::Body::is_end_stream(req.body()) {
-        Vec::new()
-    } else {
-        match req.into_body().collect().await {
-            Ok(collected) => collected.to_bytes().to_vec(),
-            Err(_) => Vec::new(),
-        }
+    req.headers_mut().remove("x-peer-ip");
+    let mut req_headers_vec = headers_to_vec(req.headers());
+    req_headers_vec.push(("x-peer-ip".into(), peer.to_string()));
+    let body_vec = match read_request_body(req.into_body()).await {
+        Ok(body) => body,
+        Err(status) => return Ok(rejected(status)),
     };
 
     if state.mode_tky_router {
-        if state.closed.load(Ordering::Acquire) {
-            let resp = Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(empty_body(Bytes::from_static(b"server closing")))
-                .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())));
-            return Ok(resp);
-        }
         let req_id = state.next_req_id.fetch_add(1, Ordering::Relaxed);
         let shard_idx = (req_id as usize) & (IN_FLIGHT_SHARDS - 1);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut shard) = state.in_flight[shard_idx].lock() {
-            shard.insert(req_id, tx);
-        }
-        if let Ok(mut q) = state.incoming_mu.lock() {
-            if state.closed.load(Ordering::Acquire) {
-                drop(q);
-                if let Ok(mut shard) = state.in_flight[shard_idx].lock() {
-                    shard.remove(&req_id);
-                }
-                let resp = Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(empty_body(Bytes::from_static(b"server closing")))
-                    .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())));
-                return Ok(resp);
+        let _pending = PendingRequest {
+            state: &state,
+            id: req_id,
+        };
+        {
+            let Ok(mut q) = state.incoming_mu.lock() else {
+                return Ok(rejected(StatusCode::SERVICE_UNAVAILABLE));
+            };
+            if state.closed.load(Ordering::Acquire) || q.len() >= MAX_QUEUED_REQUESTS {
+                return Ok(rejected(StatusCode::SERVICE_UNAVAILABLE));
             }
+            let Ok(mut shard) = state.in_flight[shard_idx].lock() else {
+                return Ok(rejected(StatusCode::SERVICE_UNAVAILABLE));
+            };
+            shard.insert(req_id, tx);
             q.push_back(PolledRequest {
                 request_id: req_id,
                 http_version_code,
@@ -476,15 +518,10 @@ async fn handle_server_request(
                     .body(empty_body(Bytes::from(reply.body)))
                     .unwrap_or_else(|_| Response::new(empty_body(Bytes::new()))))
             }
-            _ => {
-                if let Ok(mut shard) = state.in_flight[shard_idx].lock() {
-                    shard.remove(&req_id);
-                }
-                Ok(Response::builder()
-                    .status(StatusCode::GATEWAY_TIMEOUT)
-                    .body(empty_body(Bytes::from_static(b"router dispatch timeout")))
-                    .unwrap_or_else(|_| Response::new(empty_body(Bytes::new()))))
-            }
+            _ => Ok(Response::builder()
+                .status(StatusCode::GATEWAY_TIMEOUT)
+                .body(empty_body(Bytes::from_static(b"router dispatch timeout")))
+                .unwrap_or_else(|_| Response::new(empty_body(Bytes::new())))),
         };
     }
 
@@ -671,6 +708,7 @@ pub fn start_loopback_server(
         routes: Mutex::new(HashMap::new()),
         next_req_id: AtomicU64::new(1),
         closed: AtomicBool::new(false),
+        request_slots: Semaphore::new(MAX_ACTIVE_REQUESTS),
         incoming_mu: Mutex::new(VecDeque::new()),
         incoming_cv: Condvar::new(),
         in_flight: new_in_flight_shards(),
@@ -685,24 +723,32 @@ pub fn start_loopback_server(
 
     let accept_state = Arc::clone(&state);
     let stall_ms = req.stall_tls_handshake_ms;
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     rt.spawn(async move {
         loop {
             tokio::select! {
                 () = accept_state.shutdown.notified() => break,
                 accepted = listener.accept() => {
-                    let Ok((tcp, _peer)) = accepted else {
+                    let Ok((tcp, peer)) = accepted else {
                         break;
+                    };
+                    let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                        continue;
                     };
                     let _ = tcp.set_nodelay(true);
                     accept_state.accepted_connections.fetch_add(1, Ordering::Relaxed);
                     let conn_state = Arc::clone(&accept_state);
                     let acceptor = tls_acceptor.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Some(acc) = acceptor {
-                            if stall_ms > 0 {
-                                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
-                            }
-                            let Ok(tls_stream) = acc.accept(tcp).await else {
+                            let handshake = async {
+                                if stall_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                                }
+                                acc.accept(tcp).await
+                            };
+                            let Ok(Ok(tls_stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
                                 return;
                             };
                             let negotiated_h2 =
@@ -733,7 +779,7 @@ pub fn start_loopback_server(
                                     .serve_connection(
                                         io,
                                         service_fn(move |r| {
-                                            handle_server_request(r, Arc::clone(&svc_state))
+                                            handle_server_request(r, peer.ip(), Arc::clone(&svc_state))
                                         }),
                                     )
                                     .await;
@@ -755,7 +801,7 @@ pub fn start_loopback_server(
                                     .serve_connection(
                                         io,
                                         service_fn(move |r| {
-                                            handle_server_request(r, Arc::clone(&svc_state))
+                                            handle_server_request(r, peer.ip(), Arc::clone(&svc_state))
                                         }),
                                     )
                                     .await;
@@ -771,7 +817,7 @@ pub fn start_loopback_server(
                                 .serve_connection(
                                     io,
                                     service_fn(move |r| {
-                                        handle_server_request(r, Arc::clone(&svc_state))
+                                        handle_server_request(r, peer.ip(), Arc::clone(&svc_state))
                                     }),
                                 )
                                 .await;
@@ -988,5 +1034,118 @@ pub fn close_loopback_server(handle: i64) -> Result<(), BridgeError> {
             ErrorKind::InvalidInput,
             "unknown server handle",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    fn router() -> ServerStartResponse {
+        start_loopback_server(
+            crate::client::shared_runtime().unwrap(),
+            serde_json::from_str(r#"{"mode":"tky_router"}"#).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn router_always_receives_only_the_socket_peer() {
+        let srv = router();
+        for headers in ["", "x-Peer-IP: 192.0.2.1\r\nx-peer-ip: 192.0.2.2\r\n"] {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+            write!(
+                stream,
+                "GET / HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\n\r\n"
+            )
+            .unwrap();
+            let request = poll_server_request_raw(srv.handle, 5000).unwrap();
+            let peers: Vec<_> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "x-peer-ip")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(peers, ["127.0.0.1"]);
+            respond_server_request_raw(
+                srv.handle,
+                RawServerRespond {
+                    request_id: request.request_id,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"));
+        }
+        close_loopback_server(srv.handle).unwrap();
+    }
+
+    fn post(srv: &ServerStartResponse, headers: &str, data: &[u8]) -> String {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}\r\n"
+        )
+        .unwrap();
+        stream.write_all(data).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn router_rejects_oversized_fixed_and_chunked_bodies_before_dispatch() {
+        let srv = router();
+        let length = MAX_BODY_BYTES + 1;
+        let response = post(&srv, &format!("Content-Length: {length}\r\n"), &[]);
+        assert!(response.starts_with("HTTP/1.1 413"));
+        let mut chunk = format!("{length:x}\r\n").into_bytes();
+        chunk.resize(chunk.len() + length, b'x');
+        chunk.extend_from_slice(b"\r\n0\r\n\r\n");
+        let response = post(&srv, "Transfer-Encoding: chunked\r\n", &chunk);
+        assert!(response.starts_with("HTTP/1.1 413"));
+        assert!(!poll_server_request_raw(srv.handle, 0).unwrap().has_request);
+        close_loopback_server(srv.handle).unwrap();
+    }
+
+    #[test]
+    fn router_refuses_overload_without_leaving_pending_replies() {
+        let srv = router();
+        let state = get_server_state(srv.handle).unwrap();
+        let slots = state
+            .request_slots
+            .try_acquire_many(MAX_ACTIVE_REQUESTS as u32)
+            .unwrap();
+        assert!(post(&srv, "", &[]).starts_with("HTTP/1.1 503"));
+        drop(slots);
+        state
+            .incoming_mu
+            .lock()
+            .unwrap()
+            .resize_with(MAX_QUEUED_REQUESTS, || PolledRequest {
+                request_id: 0,
+                http_version_code: 1,
+                method: "GET".into(),
+                raw_path: "/".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            });
+        assert!(post(&srv, "", &[]).starts_with("HTTP/1.1 503"));
+        assert_eq!(state.incoming_mu.lock().unwrap().len(), MAX_QUEUED_REQUESTS);
+        assert!(
+            state
+                .in_flight
+                .iter()
+                .all(|shard| shard.lock().unwrap().is_empty())
+        );
+        close_loopback_server(srv.handle).unwrap();
     }
 }

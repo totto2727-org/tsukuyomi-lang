@@ -11,15 +11,10 @@ pub(all) type Stream a e r =
 pub(all) type PullStreamStep a e =
   | PullDone
   | PullFail e
-  | PullEmit (Array a) (Unit -> PullStreamStep a e with { Clock, Mut })
+  | PullEmit (Array a) (Unit -> PullStreamStep a e with { Async, Clock, Mut })
 
 pub(all) type PullStream a e =
-  | PullStream (Unit -> PullStreamStep a e with { Clock, Mut })
-
-type MergeItem a e =
-  | MVal a
-  | MEnd
-  | MErr e
+  | PullStream (Unit -> PullStreamStep a e with { Async, Clock, Mut })
 
 pub fn empty : Unit -> Stream a e r
 pub fn empty () =
@@ -76,40 +71,9 @@ pub fn fromChunks chunks =
   let n = @list.len chunks
   Stream (\() -> fromChunksLoop chunks 0 n)
 
-fn fromPullFillChunk :
-  (Unit -> Option a with { Mut }) -> Int -> MutableArray a ->
-  (Array a, Bool) with { Mut }
-fn fromPullFillChunk pull rem buf =
-  if rem <= 0 then
-    (@mutableArray.toArray buf, false)
-  else
-    match pull () with
-      | None -> (@mutableArray.toArray buf, true)
-      | Some v ->
-        let _ = @mutableArray.push buf v
-        fromPullFillChunk pull (rem - 1) buf
-
-fn fromPullDrainChunks :
-  (Unit -> Option a with { Mut }) -> MutableArray (Array a) ->
-  List (Array a) with { Mut }
-fn fromPullDrainChunks pull chunks =
-  let (chunk, reachedEnd) = fromPullFillChunk pull 64 (@mutableArray.withCapacity 64)
-  let _ =
-    if @array.len chunk > 0 then
-      @mutableArray.push chunks chunk
-    else ()
-  if reachedEnd then
-    @mutableArray.toList chunks
-  else
-    fromPullDrainChunks pull chunks
-
-pub fn fromPull : (Unit -> Option a with { Mut }) -> Stream a e r with { Mut }
+pub fn fromPull : (Unit -> Option a with { Mut }) -> PullStream a e
 pub fn fromPull pull =
-  let chunks = fromPullDrainChunks pull (@mutableArray.new ())
-  if @list.len chunks == 0 then
-    empty ()
-  else
-    fromChunks chunks
+  fromPullStream (\() -> pull ())
 
 fn unfoldLoop : s -> (s -> Option (a, s)) -> StreamStep a e
 fn unfoldLoop state step =
@@ -284,230 +248,68 @@ pub fn runCollect s =
     | Stream pull ->
       @mut.withLocalMut (\() -> runCollectStep (@mutableArray.new ()) (pull ()))
 
-fn mapParSendSentinels : Queue (Option (Int, a)) -> Int -> Unit with { Async }
-fn mapParSendSentinels workQ count =
-  if count <= 0 then
-    ()
+fn mapWindow :
+  (a -> b with { Async, Clock, Mut }) -> Array a -> Int -> Int ->
+  MutableArray (Unit -> b with { Async, Clock, Mut }) ->
+  List (Unit -> b with { Async, Clock, Mut }) with { Mut }
+fn mapWindow f chunk i endIdx jobs =
+  if i < 0 || i >= endIdx || i >= @array.len chunk then
+    @mutableArray.toList jobs
   else
-    let _ = @queue.offer workQ None
-    mapParSendSentinels workQ (count - 1)
+    let item = @array.at chunk i
+    let _ = @mutableArray.push jobs (\() -> f item)
+    mapWindow f chunk (i + 1) endIdx jobs
 
-fn mapParEnqueueChunk : Queue (Option (Int, a)) -> Ref -> Array a -> Int -> Int -> Unit with { Async, Mut }
-fn mapParEnqueueChunk workQ idxRef chunk i n =
-  if i < 0 || i >= n || i >= @array.len chunk then
-    ()
+fn mapParPull :
+  Int -> (a -> b with { Async, Clock, Mut }) -> Array a -> Int ->
+  (Unit -> StreamStep a e) -> PullStreamStep b e with { Async, Clock, Mut }
+fn mapParPull width f chunk i next =
+  if i >= @array.len chunk then
+    match next () with
+      | Done -> PullDone
+      | Fail err -> PullFail err
+      | Emit items more -> mapParPull width f items 0 more
   else
-    let idx = @ref.get idxRef
-    let _ = @ref.set idxRef (idx + 1)
-    let _ = @queue.offer workQ (Some (idx, @array.at chunk i))
-    mapParEnqueueChunk workQ idxRef chunk (i + 1) n
+    let remaining = @array.len chunk - i
+    let count = if remaining < width then remaining else width
+    let endIdx = i + count
+    let jobs = mapWindow f chunk i endIdx (@mutableArray.withCapacity count)
+    let values = @array.fromList (@fiber.all jobs)
+    PullEmit values (\() -> mapParPull width f chunk endIdx next)
 
-fn mapParProducer : StreamStep a e -> Queue (Option (Int, a)) -> Ref -> Int -> Option e with { Async, Mut }
-fn mapParProducer step workQ idxRef conc =
-  match step with
-    | Done ->
-      let _ = mapParSendSentinels workQ conc
-      None
-    | Fail e ->
-      let _ = mapParSendSentinels workQ conc
-      Some e
-    | Emit chunk next ->
-      let _ = mapParEnqueueChunk workQ idxRef chunk 0 (@array.len chunk)
-      mapParProducer (next ()) workQ idxRef conc
-
-fn mapParWorker :
-  Queue (Option (Int, a)) -> Queue (Int, b) -> Semaphore ->
-  (a -> b with { Async, Clock, Mut }) -> Unit with { Async, Clock, Mut }
-fn mapParWorker workQ doneQ sem f =
-  match @queue.take workQ with
-    | None -> ()
-    | Some pair ->
-      let (idx, item) = pair
-      let y = @semaphore.withPermits sem 1 (\() -> f item)
-      let _ = @queue.offer doneQ (idx, y)
-      mapParWorker workQ doneQ sem f
-
-fn mapParBuildWorkers :
-  Int -> Queue (Option (Int, a)) -> Queue (Int, b) -> Semaphore ->
-  (a -> b with { Async, Clock, Mut }) ->
-  MutableArray (Unit -> Unit with { Async, Clock, Mut }) ->
-  List (Unit -> Unit with { Async, Clock, Mut }) with { Mut }
-fn mapParBuildWorkers count workQ doneQ sem f acc =
-  if count <= 0 then
-    @mutableArray.toList acc
-  else
-    let _ = @mutableArray.push acc (\() -> mapParWorker workQ doneQ sem f)
-    mapParBuildWorkers (count - 1) workQ doneQ sem f acc
-
-fn mapParDrainDone : Queue (Int, b) -> Int -> MutableMap Int b -> Unit with { Async, Mut }
-fn mapParDrainDone doneQ remaining results =
-  if remaining <= 0 then
-    ()
-  else
-    let (idx, val) = @queue.take doneQ
-    let _ = @mutableMap.set results idx val
-    mapParDrainDone doneQ (remaining - 1) results
-
-fn mapParCollectOrdered : Int -> Int -> MutableMap Int b -> MutableArray b -> Array b with { Mut }
-fn mapParCollectOrdered i total results out =
-  if i >= total then
-    @mutableArray.toArray out
-  else
-    match @mutableMap.getOpt results i with
-      | Some v ->
-        let _ = @mutableArray.push out v
-        mapParCollectOrdered (i + 1) total results out
-      | None ->
-        mapParCollectOrdered (i + 1) total results out
-
+-- Only one ordered window of jobs can be in flight per downstream pull.
 pub fn mapPar :
-  Int -> (a -> b with { Async, Clock, Mut }) -> Stream a e r ->
-  Stream b e r with { Async, Clock, Mut }
+  Int -> (a -> b with { Async, Clock, Mut }) -> Stream a e r -> PullStream b e
 pub fn mapPar maxConc f s =
+  let width = if maxConc <= 1 then 1 else if maxConc > 256 then 256 else maxConc
   match s with
-    | Stream pull -> mapParStart maxConc f (pull ()) (@mutableArray.new ())
+    | Stream pull -> PullStream (\() -> mapParPull width f (@array.empty ()) 0 pull)
 
-fn mapParStart : Int -> (a -> b with { Async, Clock, Mut }) -> StreamStep a e -> MutableArray b -> Stream b e r with { Async, Clock, Mut }
-fn mapParStart conc f first prefix =
-  match first with
-    | Done -> fromArray (@mutableArray.toArray prefix)
-    | Fail err -> fail err
-    | Emit chunk next ->
-      if conc <= 1 || @array.len chunk < 2 then
-        let values = @array.map f chunk
-        let _ = pushChunk prefix values 0 (@array.len values)
-        mapParStart conc f (next ()) prefix
-      else
-        let sem = @semaphore.make conc
-        let workQ = @queue.bounded (conc * 2)
-        let doneQ = @queue.unbounded ()
-        let idxRef = @ref.new 0
-        let workers = mapParBuildWorkers conc workQ doneQ sem f (@mutableArray.withCapacity conc)
-        let (errOpt, _) =
-          @fiber.zip
-            (\() -> mapParProducer first workQ idxRef conc)
-            (\() -> @fiber.all workers)
-        let results = @mutableMap.new ()
-        let _ = mapParDrainDone doneQ (@queue.size doneQ) results
-        match errOpt with
-          | Some e -> fail e
-          | None ->
-            let total = @ref.get idxRef
-            fromArray (mapParCollectOrdered 0 total results prefix)
+fn mergeNext : (Unit -> StreamStep a e) -> (Unit -> StreamStep a e) -> StreamStep a e
+fn mergeNext pull other =
+  match pull () with
+    | Done -> other ()
+    | Fail err -> Fail err
+    | Emit chunk next -> Emit chunk (\() -> mergeNext other next)
 
-fn mergeOfferChunk : Queue (MergeItem a e) -> Array a -> Int -> Int -> Unit with { Async }
-fn mergeOfferChunk q chunk i n =
-  if i < 0 || i >= n || i >= @array.len chunk then
-    ()
-  else
-    let _ = @queue.offer q (MVal (@array.at chunk i))
-    mergeOfferChunk q chunk (i + 1) n
-
-fn mergeProduce : StreamStep a e -> Queue (MergeItem a e) -> Unit with { Async }
-fn mergeProduce step q =
-  match step with
-    | Done -> @queue.offer q MEnd
-    | Fail e -> @queue.offer q (MErr e)
-    | Emit chunk next ->
-      let _ = mergeOfferChunk q chunk 0 (@array.len chunk)
-      mergeProduce (next ()) q
-
-fn mergeConsume :
-  Queue (MergeItem a e) -> Int -> MutableArray a -> Option e ->
-  (Array a, Option e) with { Async, Mut }
-fn mergeConsume q doneCount out firstErr =
-  if doneCount >= 2 then
-    (@mutableArray.toArray out, firstErr)
-  else
-    match @queue.take q with
-      | MVal v ->
-        let _ = @mutableArray.push out v
-        mergeConsume q doneCount out firstErr
-      | MEnd ->
-        mergeConsume q (doneCount + 1) out firstErr
-      | MErr e ->
-        let nextErr =
-          match firstErr with
-            | Some _ -> firstErr
-            | None -> Some e
-        mergeConsume q (doneCount + 1) out nextErr
-
-pub fn merge : Stream a e r -> Stream a e r -> Stream a e r with { Async, Mut }
+pub fn merge : Stream a e r -> Stream a e r -> Stream a e r
 pub fn merge left right =
-  let q = @queue.bounded 16
-  let (_, (items, errOpt)) =
-    @fiber.zip
-      (\() ->
-        let _ =
-          @fiber.zip
-            (\() ->
-              match left with
-                | Stream lp -> mergeProduce (lp ()) q)
-            (\() ->
-              match right with
-                | Stream rp -> mergeProduce (rp ()) q)
-        ())
-      (\() -> mergeConsume q 0 (@mutableArray.new ()) None)
-  match errOpt with
-    | Some e -> fail e
-    | None ->
-      if @array.len items == 0 then
-        empty ()
-      else
-        fromArray items
+  match left with
+    | Stream lp ->
+      match right with
+        | Stream rp -> Stream (\() -> mergeNext lp rp)
 
-fn groupedDrainLoop :
-  Int -> Int -> MutableArray (Array a) -> MutableArray a -> Int ->
-  Array a -> Int -> Int -> (Unit -> StreamStep a e) ->
-  Result (Array (Array a)) e with { Clock, Mut }
-fn groupedDrainLoop limit winMs batches buf batchStart chunk idx chunkLen nextPull =
-  if idx < 0 || idx >= chunkLen || idx >= @array.len chunk then
-    match nextPull () with
-      | Done ->
-        let _ =
-          if @mutableArray.len buf > 0 then
-            @mutableArray.push batches (@mutableArray.toArray buf)
-          else ()
-        Ok (@mutableArray.toArray batches)
-      | Fail e -> Err e
-      | Emit nextChunk newNext ->
-        groupedDrainLoop limit winMs batches buf batchStart nextChunk 0 (@array.len nextChunk) newNext
-  else
-    let item = @array.at chunk idx
-    let now = @clock.nowMs ()
-    let curLen = @mutableArray.len buf
-    if curLen > 0 && (now - batchStart) >= winMs then
-      let _ = @mutableArray.push batches (@mutableArray.toArray buf)
-      let fresh = @mutableArray.withCapacity limit
-      groupedDrainLoop limit winMs batches fresh (@clock.nowMs ()) chunk idx chunkLen nextPull
-    else
-      let startTime = if curLen == 0 then now else batchStart
-      let _ = @mutableArray.push buf item
-      if @mutableArray.len buf >= limit then
-        let _ = @mutableArray.push batches (@mutableArray.toArray buf)
-        let fresh = @mutableArray.withCapacity limit
-        groupedDrainLoop limit winMs batches fresh (@clock.nowMs ()) chunk (idx + 1) chunkLen nextPull
-      else
-        groupedDrainLoop limit winMs batches buf startTime chunk (idx + 1) chunkLen nextPull
+fn asPullStep : StreamStep a e -> PullStreamStep a e
+fn asPullStep step =
+  match step with
+    | Done -> PullDone
+    | Fail err -> PullFail err
+    | Emit chunk next -> PullEmit chunk (\() -> asPullStep (next ()))
 
-pub fn groupedWithin : Int -> Int -> Stream a e r -> Stream (Array a) e r with { Clock }
+pub fn groupedWithin : Int -> Int -> Stream a e r -> PullStream (Array a) e
 pub fn groupedWithin maxCount windowMs s =
-  let limit = if maxCount < 1 then 1 else maxCount
-  let winMs = if windowMs < 0 then 0 else windowMs
   match s with
-    | Stream pull ->
-      let res =
-        @mut.withLocalMut (\() ->
-          let batches = @mutableArray.new ()
-          let buf = @mutableArray.withCapacity limit
-          groupedDrainLoop limit winMs batches buf (@clock.nowMs ()) (@array.empty ()) 0 0 pull)
-      match res with
-        | Err e -> fail e
-        | Ok batches ->
-          if @array.len batches == 0 then
-            empty ()
-          else
-            fromArray batches
+    | Stream pull -> groupedWithinPull maxCount windowMs (PullStream (\() -> asPullStep (pull ())))
 
 fn emptyPull : Unit -> PullStream a e
 fn emptyPull () =
@@ -515,7 +317,7 @@ fn emptyPull () =
 
 fn fromPullStreamLoop :
   (Unit -> Option a with { Clock, Mut }) ->
-  PullStreamStep a e with { Clock, Mut }
+  PullStreamStep a e with { Async, Clock, Mut }
 fn fromPullStreamLoop pull =
   match pull () with
     | None -> PullDone
@@ -525,7 +327,7 @@ pub fn fromPullStream : (Unit -> Option a with { Clock, Mut }) -> PullStream a e
 pub fn fromPullStream pull =
   PullStream (\() -> fromPullStreamLoop pull)
 
-fn takePullStep : Int -> PullStreamStep a e -> PullStreamStep a e with { Clock, Mut }
+fn takePullStep : Int -> PullStreamStep a e -> PullStreamStep a e with { Async, Clock, Mut }
 fn takePullStep remaining step =
   if remaining <= 0 then
     PullDone
@@ -556,8 +358,8 @@ pub fn takePull n s =
 
 fn groupedPullLoop :
   Int -> Int -> MutableArray a -> Int -> Array a -> Int -> Int ->
-  (Unit -> PullStreamStep a e with { Clock, Mut }) ->
-  PullStreamStep (Array a) e with { Clock, Mut }
+  (Unit -> PullStreamStep a e with { Async, Clock, Mut }) ->
+  PullStreamStep (Array a) e with { Async, Clock, Mut }
 fn groupedPullLoop limit winMs buf batchStart chunk idx chunkLen nextPull =
   if idx < 0 || idx >= chunkLen || idx >= @array.len chunk then
     match nextPull () with
@@ -576,7 +378,7 @@ fn groupedPullLoop limit winMs buf batchStart chunk idx chunkLen nextPull =
     if curLen > 0 && (now - batchStart) >= winMs then
       let batch = @mutableArray.toArray buf
       PullEmit (@array.fromList [batch]) (\() ->
-        let fresh = @mutableArray.withCapacity limit
+        let fresh = @mutableArray.new ()
         groupedPullLoop limit winMs fresh (@clock.nowMs ()) chunk idx chunkLen nextPull)
     else
       let startTime = if curLen == 0 then now else batchStart
@@ -584,7 +386,7 @@ fn groupedPullLoop limit winMs buf batchStart chunk idx chunkLen nextPull =
       if @mutableArray.len buf >= limit then
         let batch = @mutableArray.toArray buf
         PullEmit (@array.fromList [batch]) (\() ->
-          let fresh = @mutableArray.withCapacity limit
+          let fresh = @mutableArray.new ()
           groupedPullLoop limit winMs fresh (@clock.nowMs ()) chunk (idx + 1) chunkLen nextPull)
       else
         groupedPullLoop limit winMs buf startTime chunk (idx + 1) chunkLen nextPull
@@ -596,12 +398,12 @@ pub fn groupedWithinPull maxCount windowMs s =
   match s with
     | PullStream pull ->
       PullStream (\() ->
-        let buf = @mutableArray.withCapacity limit
+        let buf = @mutableArray.new ()
         groupedPullLoop limit winMs buf (@clock.nowMs ()) (@array.empty ()) 0 0 pull)
 
 fn runCollectPullStep :
   MutableArray a -> PullStreamStep a e ->
-  Result (Array a) e with { Clock, Mut }
+  Result (Array a) e with { Async, Clock, Mut }
 fn runCollectPullStep out step =
   match step with
     | PullDone -> Ok (@mutableArray.toArray out)
@@ -610,7 +412,7 @@ fn runCollectPullStep out step =
       let _ = pushChunk out chunk 0 (@array.len chunk)
       runCollectPullStep out (next ())
 
-pub fn runCollectPull : PullStream a e -> Result (Array a) e with { Clock, Mut }
+pub fn runCollectPull : PullStream a e -> Result (Array a) e with { Async, Clock, Mut }
 pub fn runCollectPull s =
   match s with
     | PullStream pull -> runCollectPullStep (@mutableArray.new ()) (pull ())

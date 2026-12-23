@@ -456,12 +456,12 @@ fn parseExprValue p =
       else raise (@sql.SqlError { message = "unsupported SQL value expression `" ++ name ++ "`" })
     | _ -> raise (@sql.SqlError { message = "expected SQL value expression" })
 
-fn parseDefaultValue : SqlParser -> @sql.SqlValue ! [@sql.SqlError] with { Mut }
-fn parseDefaultValue p =
+fn parseDefaultValue : Int -> SqlParser -> @sql.SqlValue ! [@sql.SqlError] with { Mut }
+fn parseDefaultValue depth p =
   match peekTok p with
     | TokLParen ->
       let _ = advanceTok p
-      let v = parseDefaultValue p
+      let v = if depth >= 64 then raise (@sql.SqlError { message = "DEFAULT nesting limit exceeded" }) else parseDefaultValue (depth + 1) p
       let _ = expectRParen p
       v
     | TokIdent name ->
@@ -595,15 +595,32 @@ fn checkColsUniqueAgainst cols vals existing i n =
         ()
     checkColsUniqueAgainst cols vals existing (i + 1) n
 
-fn validateUniqueRowsLoop : List MemCol -> Array MemRow -> Int -> Int -> Unit ! [@sql.SqlError]
-fn validateUniqueRowsLoop cols rows i n =
-  if i < 0 || i >= n || i >= @array.len rows then
-    ()
+fn validateUniqueColumn : MemCol -> Array MemRow -> Int -> MutableSet String -> Unit ! [@sql.SqlError] with { Mut }
+fn validateUniqueColumn col rows i seen =
+  if i < 0 || i >= @array.len rows then ()
   else
-    let r = @array.at rows i
-    let tail = @array.sliceClamped rows (i + 1) n
-    let _ = checkColsUniqueAgainst cols r.values tail 0 (@list.len cols)
-    validateUniqueRowsLoop cols rows (i + 1) n
+    let row = @array.at rows i
+    let key =
+      match @map.getOr row.values col.key @sql.VNull with
+        | @sql.VNull -> ""
+        | @sql.VString s -> "s" ++ s
+        | @sql.VInt v -> "i" ++ @int.toString v
+        | @sql.VBool v -> "i" ++ @int.toString (boolToInt v)
+    if key != "" && @mutableSet.has seen key then
+      raise (@sql.SqlError { message = "UNIQUE constraint failed: " ++ col.name })
+    else
+      let _ = if key != "" then @mutableSet.add seen key else ()
+      validateUniqueColumn col rows (i + 1) seen
+
+fn validateUniqueRowsLoop : List MemCol -> Array MemRow -> Int -> Unit ! [@sql.SqlError] with { Mut }
+fn validateUniqueRowsLoop cols rows i =
+  if i < 0 || i >= @list.len cols then ()
+  else
+    let col = @list.at cols i
+    let _ =
+      if col.isUnique || col.isPrimaryKey then validateUniqueColumn col rows 0 (@mutableSet.new ())
+      else ()
+    validateUniqueRowsLoop cols rows (i + 1)
 
 -- ---- CREATE TABLE / DROP TABLE ----
 
@@ -686,7 +703,7 @@ fn parseColConstraintsLoop p name colType isPk isAuto notNull isUnique hasDef de
       else if kw == "unique" then
         parseColConstraintsLoop p name colType isPk isAuto notNull true hasDef defVal
       else if kw == "default" then
-        let dv = parseDefaultValue p
+        let dv = parseDefaultValue 0 p
         parseColConstraintsLoop p name colType isPk isAuto notNull isUnique true dv
       else if kw == "collate" then
         let _ = expectIdent p
@@ -1064,28 +1081,10 @@ fn sortKeyCmp a b =
     let (ok, ord) = compareSqlValues a b
     if ok then ord else 0
 
-fn shiftInsertRow : MutableArray MemRow -> Int -> MemRow -> String -> Bool -> Unit with { Mut }
-fn shiftInsertRow arr j keyRow colKey desc =
-  if j < 0 || j >= @mutableArray.len arr then ()
-  else if j == 0 then
-    @mutableArray.setAt arr j keyRow
-  else
-    let prev = @mutableArray.at arr (j - 1)
-    let rawCmp = sortKeyCmp (@map.getOr prev.values colKey @sql.VNull) (@map.getOr keyRow.values colKey @sql.VNull)
-    let outOfOrder = if desc then rawCmp < 0 else rawCmp > 0
-    if outOfOrder then
-      let _ = @mutableArray.setAt arr j prev
-      shiftInsertRow arr (j - 1) keyRow colKey desc
-    else
-      @mutableArray.setAt arr j keyRow
-
-fn sortRowsLoop : MutableArray MemRow -> Int -> Int -> String -> Bool -> Unit with { Mut }
-fn sortRowsLoop arr i n colKey desc =
-  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
-  else
-    let keyRow = @mutableArray.at arr i
-    let _ = shiftInsertRow arr i keyRow colKey desc
-    sortRowsLoop arr (i + 1) n colKey desc
+fn compareOrderedRows : String -> Bool -> MemRow -> MemRow -> Int
+fn compareOrderedRows key desc a b =
+  let cmp = sortKeyCmp (@map.getOr a.values key @sql.VNull) (@map.getOr b.values key @sql.VNull)
+  if desc then 0 - cmp else cmp
 
 fn addAllColsToMap : List MemCol -> Map String @sql.SqlValue -> Int -> Int -> Map String @sql.SqlValue -> Map String @sql.SqlValue
 fn addAllColsToMap cols vals i n acc =
@@ -1177,8 +1176,10 @@ fn execSelect db p =
       | Some name ->
         [@sql.rowFromMap (@map.set (@map.empty ()) name (@sql.VInt (@mutableArray.len filtered)))]
       | None ->
-        let _ = if hasOrder then sortRowsLoop filtered 1 (@mutableArray.len filtered) orderKey orderDesc else ()
-        let listRows = @mutableArray.toList filtered
+        let listRows =
+          if hasOrder then
+            @list.sortBy (\a b -> compareOrderedRows orderKey orderDesc a b) (@mutableArray.toList filtered)
+          else @mutableArray.toList filtered
         projectRowsLoop tbl items listRows 0 (@list.len listRows) (@mutableArray.new ())
   if hasLimit && limitVal >= 0 then
     let cap = if limitVal < @list.len projected then limitVal else @list.len projected
@@ -1253,7 +1254,7 @@ fn execUpdate db p =
   let _ = ensureDone p
   let (nextRows, changed, newNextId) =
     updateRowsLoop tbl assigns conds 0 (@array.len tbl.rows) (@array.empty ()) 0 tbl.nextRowId
-  let _ = validateUniqueRowsLoop tbl.cols nextRows 0 (@array.len nextRows)
+  let _ = validateUniqueRowsLoop tbl.cols nextRows 0
   let updated = MemTable {
     name = tbl.name,
     key = tbl.key,

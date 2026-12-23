@@ -234,6 +234,7 @@ record CheckerCtx {
   traitScope : MutableArray Int,
   localCaptures : MutableMap String (List LocalCaptureEntry),
   localMutCaptures : MutableMap String (List LocalCaptureEntry),
+  localSpawn : MutableMap String (List Int),
   localIsDirectLam : MutableMap String Bool,
   diags : MutableArray @diag.Diagnostic,
   sources : MutableMap String String,
@@ -242,6 +243,8 @@ record CheckerCtx {
   traitObls : MutableArray TraitObligation,
   fixedWidthObls : MutableArray (Ty, String, @syn.Span),
 
+  genericChecks : MutableMap String (List ConversionCheck),
+  conversions : MutableArray ConversionCheck,
   simdObls : MutableArray SimdObligation,
   traitBoundsStack : MutableArray (List @syn.TraitBound),
   curTraitBoundsIdx : Ref
@@ -754,7 +757,7 @@ fn appendSynDiags ds i n out =
     let _ = @mutableArray.push out (@list.at ds i)
     appendSynDiags ds (i + 1) n out
 
-fn parseFilesIntoCached : CheckerCtx -> List String -> Int -> Int -> MutableArray @syn.Decl -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn parseFilesIntoCached : CheckerCtx -> List String -> Int -> Int -> MutableArray @syn.Decl -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
 fn parseFilesIntoCached ctx files i n out fileContents =
   if i == 0 && n >= 8 && n == @list.len files then
     let inputs = @mutableArray.new ()
@@ -776,7 +779,7 @@ fn parseFilesIntoCached ctx files i n out fileContents =
     let _ = publishParsedFile ctx path src (@syn.parseSourceRecoverWithFile path src) out
     parseFilesIntoCached ctx files (i + 1) n out fileContents
 
-fn parseFilesInto : CheckerCtx -> List String -> Int -> Int -> MutableArray @syn.Decl -> Unit ! [IoError] with { Fs, Mut }
+fn parseFilesInto : CheckerCtx -> List String -> Int -> Int -> MutableArray @syn.Decl -> Unit ! [IoError] with { Fs, Mut, Async }
 fn parseFilesInto ctx files i n out =
   parseFilesIntoCached ctx files i n out (@mutableMap.new ())
 
@@ -1389,6 +1392,12 @@ fn checkTestCaps ctx ks capMap i n sp testName =
           else ()
     checkTestCaps ctx ks capMap (i + 1) n sp testName
 
+fn isNeverBranch : Ty -> Bool
+fn isNeverBranch t =
+  match t with
+    | TNever -> true
+    | _ -> false
+
 fn unifyJoinTyAt : CheckerCtx -> Unifier -> Ty -> Ty -> @syn.Span -> Ty with { Mut }
 fn unifyJoinTyAt ctx u expected found sp =
   let re = resolveTy u expected
@@ -1404,7 +1413,8 @@ fn unifyJoinTyAt ctx u expected found sp =
           | TFiber _ _ -> true
           | _ -> false
       | _ -> false
-  if isEffPair then
+  if isNeverBranch rf then re
+  else if isEffPair then
     let (jOk, joined) = unifyJoinBranchTys u re rf
     if jOk then
       let _ =
@@ -1882,7 +1892,9 @@ fn checkExprInner ctx u curPkg imports locals expr =
                 | TFiber _ _ -> true
                 | _ -> false
             | _ -> false
-        if isEffPair then
+        if isNeverBranch re then (rf, allEff)
+        else if isNeverBranch rf then (re, allEff)
+        else if isEffPair then
           let (jOk, joined) = unifyJoinBranchTys u re rf
           if jOk then (joined, allEff)
           else
@@ -1936,6 +1948,7 @@ fn checkStmts ctx u curPkg imports locals stmts lo hi accEff =
         | @syn.StmtLet pat val ->
           let (vt, veff) = checkExpr ctx u curPkg imports locals val
           let rvt = resolveTy u vt
+          let _ = bindLocalSpawn ctx curPkg imports (checkedPackage ctx curPkg).fiberSpawnParams ctx.localSpawn pat val
           let _ = recordLocalClosureCaptures ctx u locals pat val rvt
           let diagsBefore = @mutableArray.len ctx.diags
           let _ = bindPattern ctx u curPkg imports pat rvt locals
@@ -2101,6 +2114,12 @@ fn checkVar ctx u curPkg imports locals q =
       let (ok, bty) = lookupMonoBuiltin u q.alias q.name
       if ok then
         let _ =
+          if q.alias == "numrt" && q.name == "cast" then
+            match bty with
+              | TFn ps ret _ -> deferConversion ctx "cast" (@list.getOr ps 0 TPoison) ret q.span
+              | _ -> ()
+          else ()
+        let _ =
           if q.alias == "map" || q.alias == "set" || q.alias == "mutableMap" || q.alias == "mutableSet" then
             match bty with
               | TFn _ ret _ ->
@@ -2159,6 +2178,7 @@ fn checkVar ctx u curPkg imports locals q =
           else
             let rawFn = TFn finfo.paramTys finfo.retTy finfo.effects
             let instFn = instantiateParams u rawFn pmap
+            let _ = if tyHasTypeParam rawFn then deferConversion ctx "signature" instFn TUnit q.span else ()
             let _ =
               if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 || @list.len finfo.polyLitObls > 0 then
                 let _ = pushCallTraitObls ctx finfo.traitBounds pmap q.span
@@ -5121,6 +5141,21 @@ fn hasBadGoImportByte s i n =
     if c <= 32 || c == 34 || c == 39 || c == 92 || c == 42 || c == 96 then true
     else hasBadGoImportByte s (i + 1) n
 
+fn foreignIdent : String -> Bool
+fn foreignIdent s =
+  let c = @str.byteAtOr s 0 (-1)
+  let head = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+  head && allGoIdentChars s 1 (@str.len s)
+
+fn foreignQualified : List String -> Int -> Bool
+fn foreignQualified parts i =
+  if i < 0 || i >= @list.len parts then i > 0
+  else foreignIdent (@list.at parts i) && foreignQualified parts (i + 1)
+
+fn foreignSourcePath : String -> Bool
+fn foreignSourcePath s =
+  @str.len s > 0 && not (@str.startsWith s "/") && not (@str.contains s "..") && not (@str.contains s ":") && not (hasBadGoImportByte s 0 (@str.len s))
+
 fn isValidGoExportedSym : String -> Bool
 fn isValidGoExportedSym s =
   let n = @str.len s
@@ -5170,6 +5205,15 @@ fn validateForeignAbiPass2 ctx u foreignFns ks i n =
   else
     let ff = @mutableMap.getOr foreignFns (@list.at ks i) (dummyForeign ())
     let label = foreignAbiLabel ff.abi
+    let validSymbol =
+      match ff.abi with
+        | @syn.AbiKotlin -> foreignQualified (@str.split ff.symbol ".") 0
+        | _ -> foreignIdent ff.symbol
+    let _ = if validSymbol then () else recordTypeErr ctx "TKY-TYPE-001" ff.span "invalid foreign symbol"
+    let _ =
+      if (isSwiftOrKotlinAbi ff.abi || label == "ts") && not (foreignSourcePath ff.modulePath) then
+        recordTypeErr ctx "TKY-TYPE-001" ff.span "invalid foreign source path"
+      else ()
     let _ = validateForeignRequiresCap ctx ff label
     let _ =
       if isSwiftOrKotlinAbi ff.abi then
@@ -5405,6 +5449,7 @@ fn checkOneFnPass2 : CheckerCtx -> Unifier -> Int -> Bool -> MutableMap String I
 fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
   let _ = @mutableMap.clear ctx.localCaptures
   let _ = @mutableMap.clear ctx.localMutCaptures
+  let _ = @mutableMap.clear ctx.localSpawn
   let _ = @mutableMap.clear ctx.localIsDirectLam
   let _ = clearPerFnObls ctx
   let finfo = @mutableMap.getOr fns fname (dummyFn ())
@@ -5465,6 +5510,10 @@ fn checkOneFnPass2 ctx u pkgId isMain imports fns fname =
       ()
   let resolvedParams = resolveTyList u finfo.paramTys 0 (@list.len finfo.paramTys) (@mutableArray.new ())
   let resolvedRet = resolveTy u finfo.retTy
+  let _ =
+    if @mutableArray.len ctx.conversions > 0 then
+      @mutableMap.set ctx.genericChecks (defKey (DefId { pkg = pkgId, name = fname })) (@mutableArray.toList ctx.conversions)
+    else ()
   let hadSimdObls = @mutableArray.len ctx.simdObls > 0
   let isMonoFinal = finfo.isMonoTemplate || (hadSimdObls && tyHasTypeParam (TFn resolvedParams resolvedRet updatedEff))
   @mutableMap.set fns fname (FnInfo {
@@ -5503,6 +5552,7 @@ fn checkWbTestsPass2 ctx u pkgId imports decls i n =
         | @syn.DeclTest tname body sp ->
           let _ = @mutableMap.clear ctx.localCaptures
           let _ = @mutableMap.clear ctx.localMutCaptures
+          let _ = @mutableMap.clear ctx.localSpawn
           let _ = @mutableMap.clear ctx.localIsDirectLam
           let _ = clearPerFnObls ctx
           let (_, teff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) body
@@ -5538,6 +5588,7 @@ fn checkBbTestDecls ctx u bbPkgId bbImports decls i n =
         | @syn.DeclTest tname body sp ->
           let _ = @mutableMap.clear ctx.localCaptures
           let _ = @mutableMap.clear ctx.localMutCaptures
+          let _ = @mutableMap.clear ctx.localSpawn
           let _ = @mutableMap.clear ctx.localIsDirectLam
           let _ = clearPerFnObls ctx
           let (_, teff) = checkExpr ctx u bbPkgId bbImports (@mutableMap.new ()) body
@@ -5637,7 +5688,7 @@ fn checkBbTestPackage ctx p bbImports decls =
   let _ = checkDerivedSchemasPass2 ctx bbPkgId records refis adts
   let lKeys = @mutableMap.keys layers
   let _ = checkLayersPass2 ctx u bbPkgId bbImports layers lKeys 0 (@list.len lKeys)
-  let _ = computePkgFiberSpawnFixedPoint ctx bbPkgId bbImports fns fKeys fiberSpawnParams 0
+  let _ = computePkgFiberSpawnFixedPoint ctx bbPkgId bbImports fns fKeys fiberSpawnParams
   let _ = checkFnsPass2 ctx u bbPkgId false bbImports fns fKeys 0 (@list.len fKeys)
   let _ = checkImplsPass2 ctx u bbPkgId bbImports impls (@mutableMap.keys impls) 0 (@list.len (@mutableMap.keys impls))
   let _ = checkPkgKeyTraitsPass2 ctx u fns records adts
@@ -5683,7 +5734,7 @@ fn checkBbTestPackage ctx p bbImports decls =
   let _ = drainFixedWidthObls ctx u
   checkCallInstPolyLits ctx u (checkedPackage ctx bbPkgId)
 
-fn checkBbTestsForAll : CheckerCtx -> List @pkg.PackageInfo -> Int -> Int -> MutableArray CheckedPkg -> Unit ! [IoError] with { Fs, Mut }
+fn checkBbTestsForAll : CheckerCtx -> List @pkg.PackageInfo -> Int -> Int -> MutableArray CheckedPkg -> Unit ! [IoError] with { Fs, Mut, Async }
 fn checkBbTestsForAll ctx allPkgs i n ordered =
   if i < 0 || i >= n || i >= @list.len allPkgs then
     ()
@@ -5832,7 +5883,7 @@ fn checkSinglePackageFresh ctx p mode imports prep ids =
   let _ = checkDerivedSchemasPass2 ctx p.pkgId records refis adts
   let lKeys = @mutableMap.keys layers
   let _ = checkLayersPass2 ctx u p.pkgId imports layers lKeys 0 (@list.len lKeys)
-  let _ = computePkgFiberSpawnFixedPoint ctx p.pkgId imports fns fKeys fiberSpawnParams 0
+  let _ = computePkgFiberSpawnFixedPoint ctx p.pkgId imports fns fKeys fiberSpawnParams
   let _ = checkFnsPass2 ctx u p.pkgId p.isMain imports fns fKeys 0 (@list.len fKeys)
   let _ = checkImplsPass2 ctx u p.pkgId imports impls (@mutableMap.keys impls) 0 (@list.len (@mutableMap.keys impls))
   let _ = checkPkgKeyTraitsPass2 ctx u fns records adts
@@ -5897,6 +5948,7 @@ fn newCheckerCtx () =
     traitScope = @mutableArray.new (),
     localCaptures = @mutableMap.new (),
     localMutCaptures = @mutableMap.new (),
+    localSpawn = @mutableMap.new (),
     localIsDirectLam = @mutableMap.new (),
     diags = @mutableArray.new (),
     sources = @mutableMap.new (),
@@ -5905,6 +5957,8 @@ fn newCheckerCtx () =
     traitObls = @mutableArray.new (),
     fixedWidthObls = @mutableArray.new (),
 
+    genericChecks = @mutableMap.new (),
+    conversions = @mutableArray.new (),
     simdObls = @mutableArray.new (),
     traitBoundsStack = @mutableArray.new (),
     curTraitBoundsIdx = @ref.new 0
@@ -5912,7 +5966,7 @@ fn newCheckerCtx () =
 
 pub fn checkWorkspaceIncrementalWithDiagnostics :
   @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool ->
-  WorkspaceCheckWithDiags ! [IoError] with { Fs, Mut }
+  WorkspaceCheckWithDiags ! [IoError] with { Fs, Mut, Async }
 pub fn checkWorkspaceIncrementalWithDiagnostics graph mode fileContents ifacePaths noCache =
   let ctx = newCheckerCtx ()
   let plan = planInference graph mode fileContents ifacePaths noCache
@@ -5950,13 +6004,13 @@ pub fn checkWorkspaceIncrementalWithDiagnostics graph mode fileContents ifacePat
   let sorted = @diag.sortDiagnostics (@mutableArray.toList ctx.diags)
   WorkspaceCheckWithDiags { inc = inc, diags = sorted, sources = ctx.sources }
 
-pub fn checkWorkspaceWithDiagnostics : @pkg.WorkspaceGraph -> CheckMode -> WorkspaceCheckWithDiags ! [IoError] with { Fs, Mut }
+pub fn checkWorkspaceWithDiagnostics : @pkg.WorkspaceGraph -> CheckMode -> WorkspaceCheckWithDiags ! [IoError] with { Fs, Mut, Async }
 pub fn checkWorkspaceWithDiagnostics graph mode =
   checkWorkspaceIncrementalWithDiagnostics graph mode (@mutableMap.new ()) (@mutableMap.new ()) true
 
 pub fn checkWorkspaceIncremental :
   @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool ->
-  IncrementalCheckResult ! [IoError] with { Fs, Mut }
+  IncrementalCheckResult ! [IoError] with { Fs, Mut, Async }
 pub fn checkWorkspaceIncremental graph mode fileContents ifacePaths noCache =
   let res = checkWorkspaceIncrementalWithDiagnostics graph mode fileContents ifacePaths noCache
   if @diag.hasErrorDiagnostics res.diags then
@@ -5964,12 +6018,12 @@ pub fn checkWorkspaceIncremental graph mode fileContents ifacePaths noCache =
   else
     res.inc
 
-pub fn checkWorkspaceWithMode : @pkg.WorkspaceGraph -> CheckMode -> CheckedWorkspace ! [IoError] with { Fs, Mut }
+pub fn checkWorkspaceWithMode : @pkg.WorkspaceGraph -> CheckMode -> CheckedWorkspace ! [IoError] with { Fs, Mut, Async }
 pub fn checkWorkspaceWithMode graph mode =
   let res = checkWorkspaceIncremental graph mode (@mutableMap.new ()) (@mutableMap.new ()) true
   res.ws
 
-pub fn checkWorkspace : @pkg.WorkspaceGraph -> CheckedWorkspace ! [IoError] with { Fs, Mut }
+pub fn checkWorkspace : @pkg.WorkspaceGraph -> CheckedWorkspace ! [IoError] with { Fs, Mut, Async }
 pub fn checkWorkspace graph = checkWorkspaceWithMode graph ModeNormal
 
 -- ---- Unimplemented `todo` Expression Collector ----

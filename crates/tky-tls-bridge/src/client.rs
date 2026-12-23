@@ -30,7 +30,7 @@ use crate::security::{
     is_redirect_status, parse_http_method, strip_sensitive_headers_on_cross_origin,
     validate_header_map,
 };
-use crate::tls_roots::{TlsClientOptions, build_client_config};
+use crate::tls_roots::{TlsClientOptions, build_root_store, client_config_with_roots};
 
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 30_000;
@@ -287,6 +287,7 @@ const H2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
 const H2_INITIAL_CONN_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 
 struct ShardedClient {
+    anchors: Vec<rustls::pki_types::TrustAnchor<'static>>,
     shards: Vec<PooledClient>,
     in_flight: AtomicUsize,
     rr: AtomicUsize,
@@ -320,7 +321,47 @@ impl ShardedClient {
 }
 
 static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-static CLIENT_POOL: OnceLock<RwLock<HashMap<String, Arc<ShardedClient>>>> = OnceLock::new();
+
+#[derive(Hash, PartialEq, Eq)]
+struct ClientKey {
+    tls: TlsClientOptions,
+    proxy: Option<String>,
+    connect_timeout_ms: u64,
+    h2: String,
+    pool_key: Option<String>,
+}
+
+#[derive(Default)]
+struct ClientPool {
+    generation: u64,
+    clients: HashMap<ClientKey, Arc<ShardedClient>>,
+}
+
+impl ClientPool {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.clients.clear();
+    }
+
+    fn publish(
+        &mut self,
+        generation: u64,
+        key: ClientKey,
+        client: Arc<ShardedClient>,
+    ) -> Arc<ShardedClient> {
+        if self.generation == generation {
+            if let Some(existing) = self.clients.get(&key)
+                && existing.anchors == client.anchors
+            {
+                return Arc::clone(existing);
+            }
+            self.clients.insert(key, Arc::clone(&client));
+        }
+        client
+    }
+}
+
+static CLIENT_POOL: OnceLock<RwLock<ClientPool>> = OnceLock::new();
 
 pub fn shared_runtime() -> Result<&'static Runtime, BridgeError> {
     let res = RUNTIME.get_or_init(|| {
@@ -351,8 +392,8 @@ fn configured_h2_client_shards() -> usize {
         .unwrap_or(H2_CLIENT_SHARDS)
 }
 
-fn client_pool() -> &'static RwLock<HashMap<String, Arc<ShardedClient>>> {
-    CLIENT_POOL.get_or_init(|| RwLock::new(HashMap::new()))
+fn client_pool() -> &'static RwLock<ClientPool> {
+    CLIENT_POOL.get_or_init(RwLock::default)
 }
 
 pub fn clear_client_pool() -> Result<(), BridgeError> {
@@ -393,20 +434,28 @@ fn get_or_build_client(
     h2_cfg: &Http2HardeningConfig,
     pool_key: Option<&str>,
 ) -> Result<Arc<ShardedClient>, BridgeError> {
-    let key = format!(
-        "{}|px={}|ct={}|h2={}|pk={}",
-        tls_opts.fingerprint(),
-        proxy.map(ResolvedProxy::cache_key).unwrap_or(""),
+    let key = ClientKey {
+        tls: tls_opts.clone(),
+        proxy: proxy.map(|proxy| proxy.cache_key().to_owned()),
         connect_timeout_ms,
-        h2_cfg.cache_key(),
-        pool_key.unwrap_or("")
-    );
-    if let Ok(guard) = client_pool().read()
-        && let Some(existing) = guard.get(&key)
+        h2: h2_cfg.cache_key(),
+        pool_key: pool_key.map(str::to_owned),
+    };
+    let (generation, cached) = {
+        let guard = client_pool().read().map_err(|_| {
+            BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned")
+        })?;
+        (guard.generation, guard.clients.get(&key).cloned())
+    };
+    // Resolve mutable files and platform anchors outside the lock. Compare
+    // exactly the same snapshot that will be installed in the connector.
+    let roots = build_root_store(tls_opts)?;
+    if let Some(existing) = cached
+        && existing.anchors == roots.roots
     {
-        return Ok(Arc::clone(existing));
+        return Ok(existing);
     }
-    let tls_cfg = build_client_config(tls_opts)?;
+    let tls_cfg = client_config_with_roots(tls_opts, roots.clone())?;
     let connector = TlsProxyConnector {
         tls_connector: TlsConnector::from(tls_cfg),
         proxy: proxy.cloned(),
@@ -418,6 +467,7 @@ fn get_or_build_client(
         shards.push(build_single_client(connector.clone(), h2_cfg));
     }
     let entry = Arc::new(ShardedClient {
+        anchors: roots.roots,
         shards,
         in_flight: AtomicUsize::new(0),
         rr: AtomicUsize::new(0),
@@ -425,8 +475,7 @@ fn get_or_build_client(
     let mut guard = client_pool()
         .write()
         .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned"))?;
-    let chosen = guard.entry(key).or_insert_with(|| Arc::clone(&entry));
-    Ok(Arc::clone(chosen))
+    Ok(guard.publish(generation, key, entry))
 }
 
 fn classify_hyper_error(err: &hyper_util::client::legacy::Error) -> BridgeError {
@@ -737,5 +786,65 @@ async fn send_with_redirects(
             headers: resp_headers,
             body: collected,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::generate_loopback_ca_and_cert;
+
+    #[test]
+    fn pool_rechecks_the_trust_store_on_each_lookup() {
+        let dir = std::env::temp_dir().join(format!(
+            "tky-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("ca.pem");
+        let first = generate_loopback_ca_and_cert("localhost").unwrap();
+        let second = generate_loopback_ca_and_cert("localhost").unwrap();
+        let options = TlsClientOptions {
+            ssl_cert_file: Some(file.to_str().unwrap().to_owned()),
+            ssl_cert_dir: Some(dir.to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        let get =
+            || get_or_build_client(&options, None, 1000, &Http2HardeningConfig::default(), None);
+        std::fs::write(&file, first.ca_cert_pem).unwrap();
+        let original = get().unwrap();
+        assert!(Arc::ptr_eq(&original, &get().unwrap()));
+        std::fs::write(&file, second.ca_cert_pem).unwrap();
+        let rotated = get().unwrap();
+        assert_ne!(original.anchors, rotated.anchors);
+        std::fs::remove_file(file).unwrap();
+        assert!(get().is_err());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn pool_clear_discards_late_publication() {
+        let mut pool = ClientPool::default();
+        let generation = pool.generation;
+        let key = ClientKey {
+            tls: TlsClientOptions::default(),
+            proxy: None,
+            connect_timeout_ms: 1000,
+            h2: Http2HardeningConfig::default().cache_key(),
+            pool_key: None,
+        };
+        let client = Arc::new(ShardedClient {
+            anchors: Vec::new(),
+            shards: Vec::new(),
+            in_flight: AtomicUsize::new(0),
+            rr: AtomicUsize::new(0),
+        });
+        pool.clear();
+        pool.publish(generation, key, client);
+        assert!(pool.clients.is_empty());
     }
 }

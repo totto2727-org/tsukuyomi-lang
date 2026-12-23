@@ -265,7 +265,7 @@ fn js_val_to_tky(
     vm: &Vm,
     val: Value,
     ty: u32,
-    input_slabs: &[(usize, TkyVal)],
+    input_slabs: &[(Vec<u8>, TkyVal)],
 ) -> Result<TkyVal, String> {
     match ty {
         TKY_IBEX_TY_INT => Ok(tky_int(js_val_to_i64(vm, val)?)),
@@ -284,7 +284,7 @@ fn js_val_to_tky(
 fn js_val_to_tky_slab(
     vm: &Vm,
     val: Value,
-    input_slabs: &[(usize, TkyVal)],
+    input_slabs: &[(Vec<u8>, TkyVal)],
 ) -> Result<TkyVal, String> {
     if let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) {
         let raw = vm.heap.ptr_to_raw(ptr);
@@ -304,14 +304,6 @@ fn js_val_to_tky_slab(
                 }
                 .ok_or_else(|| "returned TypedArray has no backing buffer".to_string())?;
 
-                // Zero-copy round-trip if TS returned the exact input IBSL v1 Slab buffer
-                let base_addr = slice.as_ptr() as usize;
-                for &(in_addr, in_val) in input_slabs {
-                    if in_addr == base_addr && byte_len >= 64 {
-                        return Ok(unsafe { tky_retain(in_val) });
-                    }
-                }
-
                 let ta_kind = ta.header.aux();
 
                 // Full IBSL v1 buffer returned as Uint8Array (64-byte header + i64 payload)
@@ -324,6 +316,26 @@ fn js_val_to_tky_slab(
                         return Err("IBSL v1 payload length is not a multiple of 8".to_string());
                     }
                     let count = payload.len() / 8;
+                    if slice[28..32] != 1u32.to_le_bytes()
+                        || slice[32..40] != (count as u64).to_le_bytes()
+                        || slice[40..48] != 8u64.to_le_bytes()
+                    {
+                        return Err("invalid returned IBSL v1 header".to_string());
+                    }
+                    for (snapshot, original) in input_slabs {
+                        if snapshot.as_ptr() == slice.as_ptr() && snapshot.len() == slice.len() {
+                            // The caller keeps the immutable source alive through conversion.
+                            let source = unsafe {
+                                std::slice::from_raw_parts(
+                                    original.payload.obj.cast::<u8>().add(64),
+                                    payload.len(),
+                                )
+                            };
+                            if source == payload {
+                                return Ok(unsafe { tky_retain(*original) });
+                            }
+                        }
+                    }
                     let mut elems = Vec::with_capacity(count);
                     for chunk in payload.chunks_exact(8) {
                         elems.push(i64::from_le_bytes([
@@ -360,7 +372,15 @@ fn js_val_to_tky_slab(
             }
             Some(CellKind::Array) => {
                 let len = array_len(vm, ptr) as usize;
-                let mut elems = Vec::with_capacity(len);
+                // A sparse array's logical length can far exceed its storage.
+                const MAX_ARRAY_ELEMENTS: usize = 1 << 20;
+                if len > MAX_ARRAY_ELEMENTS {
+                    return Err("Slab Int array exceeds the element limit".to_string());
+                }
+                let mut elems = Vec::new();
+                elems
+                    .try_reserve_exact(len)
+                    .map_err(|_| "cannot allocate Slab Int array".to_string())?;
                 for i in 0..len {
                     let item = array_get(vm, ptr, i);
                     elems.push(js_val_to_i64(vm, item)?);
@@ -662,8 +682,8 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
         })?;
     let saved_fn = vm.push_root(func_val);
 
-    // 6. Marshal arguments with TRUE ZERO-COPY IBSL v1 Slab Int handoff + DetachedBufferScope
-    let mut input_slabs: Vec<(usize, TkyVal)> = Vec::new();
+    // Keep snapshots alive until the scope detaches the views and tokens drop.
+    let mut input_slabs: Vec<(Vec<u8>, TkyVal)> = Vec::new();
     let mut native_tokens = Vec::new();
     let result = {
         let mut scope = DetachedBufferScope::new(&mut vm);
@@ -682,17 +702,30 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
                 if &slab.magic != b"IBSL" || slab.version != 1 || slab.elem_size != 8 {
                     return Err("invalid IBSL v1 Slab header".to_string());
                 }
-                let total_bytes = 64usize
-                    .checked_add((slab.len as usize).saturating_mul(8))
+                let total_bytes = usize::try_from(slab.len)
+                    .ok()
+                    .and_then(|n| n.checked_mul(8))
+                    .and_then(|n| n.checked_add(64))
                     .ok_or_else(|| "Slab byte length overflow".to_string())?;
-                let raw_ptr = obj as *mut u8;
-                input_slabs.push((raw_ptr as usize, arg_val));
+                // Only serialize IBSL fields. Never expose runtime metadata or padding.
+                let mut snapshot = Vec::new();
+                snapshot
+                    .try_reserve_exact(total_bytes)
+                    .map_err(|_| "cannot allocate Slab snapshot".to_string())?;
+                snapshot.resize(64, 0);
+                snapshot[24..28].copy_from_slice(b"IBSL");
+                snapshot[28..32].copy_from_slice(&slab.version.to_le_bytes());
+                snapshot[32..40].copy_from_slice(&slab.len.to_le_bytes());
+                snapshot[40..48].copy_from_slice(&slab.elem_size.to_le_bytes());
+                snapshot.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(obj.cast::<u8>().add(64), total_bytes - 64)
+                });
+                let raw_ptr = snapshot.as_mut_ptr();
+                input_slabs.push((snapshot, arg_val));
 
                 let (ab_ptr, token) =
                     unsafe { alloc_native_array_buffer(scope.vm(), raw_ptr, total_bytes) }
-                        .map_err(|_| {
-                            "Ibex VM OOM creating zero-copy native ArrayBuffer".to_string()
-                        })?;
+                        .map_err(|_| "Ibex VM OOM creating native ArrayBuffer".to_string())?;
                 native_tokens.push(token);
                 let ab_val = Value::from_object(ab_ptr);
                 scope.track_array_buffer(ab_val);
@@ -732,7 +765,7 @@ fn run_ibex_call(req: &IbexCallRequest<'_>) -> Result<TkyVal, String> {
             scope.vm().pop_roots(first_root);
         }
         converted
-        // `scope` drops here -> deterministically detaches all zero-copy native ArrayBuffers!
+        // `scope` drops here -> deterministically detaches all native ArrayBuffers!
     };
     drop(native_tokens);
     vm.pop_roots(saved_ns);
@@ -819,6 +852,25 @@ mod tests {
     use tky_runtime::tky_live_allocations;
 
     #[test]
+    fn sparse_array_is_rejected_before_element_conversion() {
+        let result = run_ibex_call(&IbexCallRequest {
+            ctx: null_mut(),
+            env: null(),
+            filename: "test.ts",
+            ts_source: "export function sparse() { const a = [1]; a.length = 1048577; return a; }",
+            export_name: "sparse",
+            args: &[],
+            arg_tys: &[],
+            ret_ty: TKY_IBEX_TY_SLAB_INT,
+            caps: &[],
+        });
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Slab Int array exceeds the element limit")
+        );
+    }
+
+    #[test]
     fn identity_retains_returned_slab_and_errors_release_their_messages() {
         let words = [i64::MIN, 42, i64::MAX];
         let before = unsafe { tky_live_allocations() };
@@ -842,6 +894,7 @@ mod tests {
         };
         let mut out = TkyOutcome { value: tky_unit() };
         for source in [
+            c"export function identity(x: Uint8Array) { x[32] = 0; return x; }",
             c"export function other() {}",
             c"export function identity(x: Uint8Array) { throw new Error('failed'); }",
             c"export function identity(x: Uint8Array) { return 42; }",
@@ -854,6 +907,13 @@ mod tests {
                 tky_release(out.value);
                 assert_eq!(tky_live_allocations(), before + 1);
             }
+        }
+        assert_eq!(call(c"export function identity(x: Uint8Array) { if (x[0] !== 0 || x[8] !== 0) throw new Error('metadata'); x[0] = 5; x[72] = 7; return x; }", &mut out), TKY_DONE_OK);
+        unsafe {
+            assert_ne!(out.value.payload.obj, slab.payload.obj);
+            assert_eq!(*out.value.payload.obj.cast::<i64>().add(9), 7);
+            assert_eq!(*slab.payload.obj.cast::<i64>().add(9), 42);
+            tky_release(out.value);
         }
         assert_eq!(
             call(

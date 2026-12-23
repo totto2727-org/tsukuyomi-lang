@@ -41,7 +41,7 @@ typedef struct {
 
 /**
  * Execute an exported TypeScript function inside an embedded, capability-sandboxed
- * expo/ibex VM realm with zero-copy IBSL v1 Slab Int transfer.
+ * expo/ibex VM realm with isolated IBSL v1 Slab Int snapshots.
  *
  * Returns TKY_DONE_OK with the converted result in `out->value`, or TKY_DONE_ERR
  * with a Perceus-tracked TsEvalError (tag = `ts_eval_error_tag`) in `out->value`.

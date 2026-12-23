@@ -2,6 +2,7 @@
 // Injects VS Code APIs as Effect Layers composed via .pipe(Layer.provideMerge(...))
 // and binds every VS Code Disposable to an Effect Scope for deterministic LIFO disposal.
 
+import { trustedSetting, serverLaunch } from './launch_policy.mjs'
 import { Effect, Exit, Layer, Scope } from 'effect'
 
 export function createExtensionScope() {
@@ -229,10 +230,10 @@ export function createVscodeWorkspaceLayer(VscodeWorkspace, vscodeApi, extScope,
       }
       if (section === 'tsukuyomi') {
         const out = {}
-        const tkyPath = cfg.get('tkyPath')
-        const tkyxPath = cfg.get('tkyxPath')
+        const tkyPath = trustedSetting(cfg, 'tkyPath')
+        const tkyxPath = trustedSetting(cfg, 'tkyxPath')
         const buildTarget = cfg.get('buildTarget')
-        const stdDir = cfg.get('stdDir')
+        const stdDir = trustedSetting(cfg, 'stdDir')
         const autoStartRaw = cfg.get('lsp.autoStart') ?? cfg.get('autoStartLsp')
         const traceRaw = cfg.get('trace.server') ?? cfg.get('traceServer')
         if (typeof tkyPath === 'string') out.tkyPath = tkyPath
@@ -251,7 +252,9 @@ export function createVscodeWorkspaceLayer(VscodeWorkspace, vscodeApi, extScope,
     },
     getConfigValue: (section, key) => {
       const cfg = vscodeApi.workspace?.getConfiguration?.(section)
-      const raw = cfg?.get?.(key)
+      const raw = section === 'tsukuyomi' && ['tkyPath', 'tkyxPath', 'stdDir'].includes(key)
+        ? trustedSetting(cfg, key)
+        : cfg?.get?.(key)
       return raw === undefined || raw === null ? '' : String(raw)
     },
     findFiles: async (include, exclude) => {
@@ -347,6 +350,7 @@ export function createVscodeLanguageClientLayer(
   extScope,
   envSource = process.env,
   onState = null,
+  vscodeApi = null,
 ) {
   const { LanguageClient, TransportKind } = languageClientModule
   const clients = new Map()
@@ -355,13 +359,14 @@ export function createVscodeLanguageClientLayer(
     startClient: async (specJson) => {
       try {
         const spec = JSON.parse(specJson)
+        const launch = serverLaunch(spec, vscodeApi?.workspace?.getConfiguration?.('tsukuyomi'), envSource)
         const serverOptions = {
-          command: spec.command,
+          command: launch.command,
           args: spec.args ?? [],
           transport: TransportKind?.stdio ?? 0,
           options: {
             cwd: spec.cwd || undefined,
-            env: { ...envSource, ...(spec.envHints ?? {}) },
+            env: launch.env,
           },
         }
         const clientOptions = {
@@ -510,7 +515,7 @@ export function composeVscodeHostLayer(services, deps) {
     .pipe(Layer.provideMerge(createVscodeCommandsLayer(VscodeCommands, vscodeApi, extScope, commandHandlers)))
     .pipe(
       Layer.provideMerge(
-        createVscodeLanguageClientLayer(VscodeLanguageClient, languageClientModule, extScope, envSource, onLspState),
+        createVscodeLanguageClientLayer(VscodeLanguageClient, languageClientModule, extScope, envSource, onLspState, vscodeApi),
       ),
     )
     .pipe(Layer.provideMerge(createVscodeEnvLayer(VscodeEnv, vscodeApi, envSource, fsApi)))
@@ -527,6 +532,7 @@ export function createMockVscodeHostEnv(options = {}) {
       workspaceFolders: (options.folders ?? []).map((fsPath) => ({ uri: { fsPath } })),
       getConfiguration: () => ({
         get: (key) => options.config?.[key],
+        inspect: (key) => ({ globalValue: options.config?.[key], workspaceValue: options.workspaceConfig?.[key] }),
         getAll: () => options.configObject ?? options.config ?? {},
       }),
       findFiles: async () => (options.files ?? []).map((fsPath) => ({ fsPath })),

@@ -16,6 +16,10 @@ import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
 
+// Host functions use distinct types even though JNI transports both handles as jlong.
+class TkyValueHandle internal constructor(internal val rawHandle: Long)
+class TkyBufferHandle internal constructor(internal val rawHandle: Long)
+
 object TkyErrorTags {
     const val REFINEMENT_ERROR: Int = 900001
     const val IO_ERROR: Int = 900002

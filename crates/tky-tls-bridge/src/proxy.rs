@@ -7,7 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use http::Uri;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use url::Url;
@@ -243,6 +243,16 @@ pub async fn establish_http_connect_tunnel(
     })?;
 
     let mut reader = BufReader::new(stream);
+    read_connect_response(&mut reader).await?;
+    Ok(reader.into_inner())
+}
+
+const CONNECT_RESPONSE_LIMIT: u64 = 16 * 1024;
+
+async fn read_connect_response(
+    reader: impl tokio::io::AsyncBufRead + Unpin,
+) -> Result<(), BridgeError> {
+    let mut reader = reader.take(CONNECT_RESPONSE_LIMIT);
     let mut status_line = String::new();
     let read_n = reader.read_line(&mut status_line).await.map_err(|e| {
         BridgeError::new(
@@ -250,10 +260,10 @@ pub async fn establish_http_connect_tunnel(
             format!("failed reading proxy CONNECT response: {e}"),
         )
     })?;
-    if read_n == 0 {
+    if read_n == 0 || !status_line.ends_with('\n') {
         return Err(BridgeError::new(
             ErrorKind::ProxyError,
-            "proxy closed connection during CONNECT",
+            "incomplete or oversized proxy CONNECT status",
         ));
     }
     let code = status_line
@@ -267,7 +277,6 @@ pub async fn establish_http_connect_tunnel(
             format!("proxy CONNECT failed with status {code}"),
         ));
     }
-    let mut header_bytes = 0usize;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await.map_err(|e| {
@@ -276,18 +285,16 @@ pub async fn establish_http_connect_tunnel(
                 format!("failed reading proxy CONNECT headers: {e}"),
             )
         })?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        header_bytes = header_bytes.saturating_add(n);
-        if header_bytes > 16_384 {
+        if n == 0 || !line.ends_with('\n') {
             return Err(BridgeError::new(
                 ErrorKind::ProxyError,
-                "proxy CONNECT response headers exceeded 16 KiB",
+                "incomplete or oversized proxy CONNECT headers",
             ));
         }
+        if line == "\r\n" || line == "\n" {
+            return Ok(());
+        }
     }
-    Ok(reader.into_inner())
 }
 
 // ---- Loopback Forward Proxy for Deterministic Tests ----
@@ -541,4 +548,27 @@ async fn handle_proxy_conn(
     let mut client = reader.into_inner();
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_limit_includes_status_and_final_blank_line() {
+        let start = "HTTP/1.1 200 OK\r\na: ";
+        let padding = "a".repeat(CONNECT_RESPONSE_LIMIT as usize - start.len() - 4);
+        let exact = format!("{start}{padding}\r\n\r\n");
+        read_connect_response(exact.as_bytes()).await.unwrap();
+        for invalid in [
+            format!("{start}{padding}a\r\n\r\n"),
+            format!("HTTP/1.1 200 {padding}{padding}\r\n\r\n"),
+            format!("{start}{padding}{padding}"),
+            format!("{start}value\r\n"),
+        ] {
+            let mut bytes = invalid.as_bytes();
+            assert!(read_connect_response(&mut bytes).await.is_err());
+            assert!(invalid.len() - bytes.len() <= CONNECT_RESPONSE_LIMIT as usize);
+        }
+    }
 }

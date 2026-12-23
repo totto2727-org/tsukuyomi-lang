@@ -9,8 +9,7 @@ use crate::engine::{
 };
 use crate::tky_abi::{
     TKY_DONE_OK, TKY_TAG_OBJ, TKY_TAG_UNIT, TkyExports, TkyVal, alloc_wasm_str_bytes,
-    decode_val_to_json, live_allocations_async, read_wasm_bytes, read_wasm_str, write_val,
-    write_wasm_bytes,
+    decode_val_to_json, live_allocations_async, read_wasm_bytes, write_val, write_wasm_bytes,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -28,8 +27,6 @@ const DEFAULT_PLUGIN_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_PLUGIN_MAX_TABLE_ELEMENTS: usize = 65_536;
 
 struct PluginHostState {
-    rt: Option<TkyExports>,
-    logs: Vec<String>,
     limits: StoreLimits,
 }
 
@@ -42,11 +39,7 @@ impl PluginHostState {
             .memories(4)
             .tables(8)
             .build();
-        Self {
-            rt: None,
-            logs: Vec::new(),
-            limits,
-        }
+        Self { limits }
     }
 }
 
@@ -105,32 +98,9 @@ pub fn validate_plugin_imports(module: &Module) -> Result<(), BridgeError> {
 }
 
 fn add_sandbox_imports(linker: &mut Linker<PluginHostState>) -> Result<(), BridgeError> {
+    // Check plugins have no output stream. Do not copy or retain guest messages.
     linker
-        .func_wrap(
-            "tky_host",
-            "io_println",
-            |mut caller: Caller<'_, PluginHostState>,
-             ptr: i32,
-             len: i32|
-             -> Result<(), wasmtime::Error> {
-                let mem = caller
-                    .data()
-                    .rt
-                    .as_ref()
-                    .map(|rt| rt.memory)
-                    .or_else(|| caller.get_export("memory").and_then(|e| e.into_memory()))
-                    .ok_or_else(|| wasmtime::Error::msg("missing `memory` export"))?;
-                let msg = read_wasm_str(
-                    wasmtime::AsContext::as_context(&caller),
-                    mem,
-                    ptr as u32,
-                    len as u32,
-                )
-                .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-                caller.data_mut().logs.push(msg);
-                Ok(())
-            },
-        )
+        .func_wrap("tky_host", "io_println", |_ptr: i32, _len: i32| {})
         .map_err(|e| BridgeError::compile_error(e.to_string()))?;
 
     linker
@@ -329,7 +299,6 @@ async fn run_plugin_instance(
         let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut store);
         TkyExports::from_instance(&mut ctx, &instance)?
     };
-    store.data_mut().rt = Some(rt.clone());
 
     let diagnostics_json = if let Ok(tky_entry) =
         instance.get_typed_func::<(i32, i32, i32, i64, i32), i32>(&mut store, &entry_name)
@@ -530,4 +499,27 @@ pub fn eval_check_plugin(
     let bytes = std::fs::read(wasm_path)
         .map_err(|e| BridgeError::io_failure(format!("failed to read `{wasm_path}`: {e}")))?;
     eval_check_plugin_bytes(engine, cache, &bytes, input_json, fuel_limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn println_discards_output_without_reading_guest_memory() -> Result<(), BridgeError> {
+        let engine = crate::engine::build_engine()?;
+        let module = br#"(module
+            (import "tky_host" "io_println" (func $print (param i32 i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 64) "[]")
+            (func (export "tky_plugin_alloc") (param i32 i32) (result i32) i32.const 256)
+            (func (export "tky_plugin_check") (param i32 i32) (result i64)
+                (call $print (i32.const -1) (i32.const 1))
+                (call $print (i32.const 64) (i32.const 2))
+                (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 2))))"#;
+        let response =
+            eval_check_plugin_bytes(&engine, &Default::default(), module, "{}", 100_000)?;
+        assert_eq!(response.diagnostics_json, "[]");
+        Ok(())
+    }
 }

@@ -234,6 +234,9 @@ struct TkySwiftAwaiter {
     TkyVal deferred;
     TkySwiftCancelToken* cancel_token;
 
+    // The waiter and the one-shot continuation can finish in either order.
+    _Atomic unsigned refs;
+    _Atomic bool callback_pending;
     _Atomic bool completed;
 
     pthread_mutex_t mu;
@@ -278,16 +281,27 @@ static void tky_swift_awaiter_finish(
     }
 }
 
+static void tky_swift_awaiter_release(TkySwiftAwaiter* awaiter);
+
+static void tky_swift_awaiter_callback_done(TkySwiftAwaiter* awaiter) {
+    if (awaiter != NULL && atomic_exchange(&awaiter->callback_pending, false)) {
+        tky_swift_awaiter_release(awaiter);
+    }
+}
+
 static void tky_swift_awaiter_on_ok(void* user_data, TkyVal value) {
     tky_swift_awaiter_finish((TkySwiftAwaiter*)user_data, TKY_DONE_OK, 0U, value);
+    tky_swift_awaiter_callback_done(user_data);
 }
 
 static void tky_swift_awaiter_on_err(void* user_data, uint32_t error_tag, TkyVal error_val) {
     tky_swift_awaiter_finish((TkySwiftAwaiter*)user_data, TKY_DONE_ERR, error_tag, error_val);
+    tky_swift_awaiter_callback_done(user_data);
 }
 
 static void tky_swift_awaiter_on_cancel(void* user_data) {
     tky_swift_awaiter_finish((TkySwiftAwaiter*)user_data, TKY_DONE_CANCELLED, 0U, tky_unit());
+    tky_swift_awaiter_callback_done(user_data);
 }
 
 TkySwiftAwaiter* tky_swift_awaiter_new(TkyFiberCtx* ctx) {
@@ -312,6 +326,8 @@ TkySwiftAwaiter* tky_swift_awaiter_new(TkyFiberCtx* ctx) {
         return NULL;
     }
 
+    atomic_init(&awaiter->refs, 1);
+    atomic_init(&awaiter->callback_pending, false);
     atomic_init(&awaiter->completed, false);
     awaiter->fiber_ctx = ctx;
     awaiter->use_deferred = (ctx != NULL && ctx->fiber != NULL);
@@ -326,6 +342,9 @@ TkySwiftAwaiter* tky_swift_awaiter_new(TkyFiberCtx* ctx) {
 
 TkySwiftContinuation tky_swift_awaiter_continuation(TkySwiftAwaiter* awaiter) {
     TkySwiftContinuation cont;
+    if (awaiter != NULL && !atomic_exchange(&awaiter->callback_pending, true)) {
+        atomic_fetch_add_explicit(&awaiter->refs, 1, memory_order_relaxed);
+    }
     cont.user_data = awaiter;
     cont.on_ok = tky_swift_awaiter_on_ok;
     cont.on_err = tky_swift_awaiter_on_err;
@@ -394,6 +413,13 @@ void tky_swift_awaiter_free(TkySwiftAwaiter* awaiter) {
         return;
     }
     tky_swift_cancel_token_detach_fiber(awaiter->cancel_token, true);
+    tky_swift_awaiter_release(awaiter);
+}
+
+static void tky_swift_awaiter_release(TkySwiftAwaiter* awaiter) {
+    if (awaiter == NULL || atomic_fetch_sub_explicit(&awaiter->refs, 1, memory_order_acq_rel) != 1) {
+        return;
+    }
 
     pthread_mutex_lock(&awaiter->mu);
     TkyVal unconsumed = awaiter->result_val;

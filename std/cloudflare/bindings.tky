@@ -952,23 +952,21 @@ record MemQueueState {
   seq : Ref
 }
 
-fn qDrainLoop : MemQueueState -> Array QueueMessage -> Int -> Int -> (QueueMessage -> Bool ! [CfError]) -> MutableArray QueueMessage -> Int -> Int -> Int -> QueueBatchOutcome ! [CfError] with { Mut }
-fn qDrainLoop st items i n handler keep retAck retRetry retDlq =
+fn qDrainLoop : MutableArray QueueMessage -> Array QueueMessage -> Int -> Int -> (QueueMessage -> Bool ! [CfError]) -> MutableArray QueueMessage -> Int -> Int -> Int -> QueueBatchOutcome ! [CfError] with { Mut }
+fn qDrainLoop dead items i n handler keep retAck retRetry retDlq =
   if i < 0 || i >= n || i >= @array.len items then
-    let _ = @mutableArray.clear st.pending
-    let _ = qCopyBack st.pending keep 0 (@mutableArray.len keep)
     QueueBatchOutcome { acked = retAck, retried = retRetry, deadLettered = retDlq }
   else
     let msg = @array.at items i
     let acked = handler msg
     if acked then
-      qDrainLoop st items (i + 1) n handler keep (retAck + 1) retRetry retDlq
+      qDrainLoop dead items (i + 1) n handler keep (retAck + 1) retRetry retDlq
     else if msg.attempts >= 3 then
-      let _ = @mutableArray.push st.dlq (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
-      qDrainLoop st items (i + 1) n handler keep retAck retRetry (retDlq + 1)
+      let _ = @mutableArray.push dead (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
+      qDrainLoop dead items (i + 1) n handler keep retAck retRetry (retDlq + 1)
     else
       let _ = @mutableArray.push keep (QueueMessage { id = msg.id, body = msg.body, attempts = msg.attempts + 1, enqueuedAtMs = msg.enqueuedAtMs })
-      qDrainLoop st items (i + 1) n handler keep retAck (retRetry + 1) retDlq
+      qDrainLoop dead items (i + 1) n handler keep retAck (retRetry + 1) retDlq
 
 fn qCopyBack : MutableArray QueueMessage -> MutableArray QueueMessage -> Int -> Int -> Unit with { Mut }
 fn qCopyBack dst src i n =
@@ -1039,9 +1037,19 @@ fn memQueueConsumeBatch st maxItems handler =
     )
   let (batch, rest) = batchAndRest
   let keep = @mutableArray.new ()
-  let outcome = qDrainLoop st batch 0 (@array.len batch) handler keep 0 0 0
+  let dead = @mutableArray.new ()
+  let outcome =
+    qDrainLoop dead batch 0 (@array.len batch) handler keep 0 0 0
+      |> catch
+        | CfError { kind, code, binding, message, status } ->
+          let _ = @semaphore.withPermits st.mu 1 (\() ->
+            let _ = qPushArray st.pending batch 0 (@array.len batch)
+            qPushArray st.pending rest 0 (@array.len rest))
+          raise (CfError { kind = kind, code = code, binding = binding, message = message, status = status })
   let _ =
     @semaphore.withPermits st.mu 1 (\() ->
+      let _ = qCopyBack st.pending keep 0 (@mutableArray.len keep)
+      let _ = qCopyBack st.dlq dead 0 (@mutableArray.len dead)
       qPushArray st.pending rest 0 (@array.len rest)
     )
   outcome
@@ -1317,17 +1325,19 @@ pub capability CfWorkflow {
 record MemWorkflowState {
   mu : Semaphore,
   statuses : MutableMap String WorkflowStatus,
+  stepLocks : MutableMap String Semaphore,
   stepMemo : MutableMap String String,
   stepCounts : MutableMap String Int
 }
 
 fn wfStepKey : String -> String -> String
-fn wfStepKey instanceId stepName = instanceId ++ "::" ++ stepName
+fn wfStepKey instanceId stepName = @int.toString (@str.len instanceId) ++ ":" ++ instanceId ++ stepName
 
 fn releaseMemWorkflowState : MemWorkflowState -> Unit with { Async, Mut }
 fn releaseMemWorkflowState st =
   @semaphore.withPermits st.mu 1 (\() ->
     let _ = @mutableMap.clear st.statuses
+    let _ = @mutableMap.clear st.stepLocks
     let _ = @mutableMap.clear st.stepMemo
     @mutableMap.clear st.stepCounts
   )
@@ -1344,25 +1354,35 @@ fn memWfCreate st instanceId _workflowName =
 fn memWfStepDo : MemWorkflowState -> String -> String -> (Unit -> String ! [CfError] with { Async, Mut }) -> String ! [CfError] with { Async, Mut }
 fn memWfStepDo st instanceId stepName thunk =
   let sk = wfStepKey instanceId stepName
-  let cachedOpt = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.stepMemo sk)
-  match cachedOpt with
-    | @option.Some cached -> cached
-    | @option.None ->
-      let _ =
-        @semaphore.withPermits st.mu 1 (\() ->
-          if not (@mutableMap.has st.statuses instanceId) then
-            raise (cfErrorMake WorkflowError instanceId "workflow instance not found")
-          else
-            @mutableMap.set st.statuses instanceId WfRunning
-        )
-      let out = thunk ()
-      let _ =
-        @semaphore.withPermits st.mu 1 (\() ->
-          let prev = @mutableMap.getOr st.stepCounts instanceId 0
-          let _ = @mutableMap.set st.stepCounts instanceId (prev + 1)
-          @mutableMap.set st.stepMemo sk out
-        )
-      out
+  let lock =
+    @semaphore.withPermits st.mu 1 (\() ->
+      match @mutableMap.getOpt st.stepLocks sk with
+        | @option.Some existing -> existing
+        | @option.None ->
+          let fresh = @semaphore.make 1
+          let _ = @mutableMap.set st.stepLocks sk fresh
+          fresh)
+  @semaphore.withPermits lock 1 (\() ->
+    let cachedOpt = @semaphore.withPermits st.mu 1 (\() -> @mutableMap.getOpt st.stepMemo sk)
+    match cachedOpt with
+      | @option.Some cached -> cached
+      | @option.None ->
+        let _ =
+          @semaphore.withPermits st.mu 1 (\() ->
+            if not (@mutableMap.has st.statuses instanceId) then
+              raise (cfErrorMake WorkflowError instanceId "workflow instance not found")
+            else
+              @mutableMap.set st.statuses instanceId WfRunning
+          )
+        let out = thunk ()
+        let _ =
+          @semaphore.withPermits st.mu 1 (\() ->
+            let prev = @mutableMap.getOr st.stepCounts instanceId 0
+            let _ = @mutableMap.set st.stepCounts instanceId (prev + 1)
+            @mutableMap.set st.stepMemo sk out
+          )
+        out
+  )
 
 fn memWfStepSleep : MemWorkflowState -> String -> Int -> Unit ! [CfError] with { Async, Mut }
 fn memWfStepSleep st instanceId durationMs =
@@ -1399,6 +1419,7 @@ pub scoped layer CfWorkflowMemoryLayer : CfWorkflow with { Async, Mut } = {
   acquire = MemWorkflowState {
     mu = @semaphore.make 1,
     statuses = @mutableMap.new (),
+    stepLocks = @mutableMap.new (),
     stepMemo = @mutableMap.new (),
     stepCounts = @mutableMap.new ()
   },

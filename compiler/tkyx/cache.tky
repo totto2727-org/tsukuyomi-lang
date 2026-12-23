@@ -375,7 +375,7 @@ pub fn resolveCacheRootFrom envCacheDir envHome =
     if @str.len h > 0 then
       tcStripTrailingSlash h ++ "/.cache/tsukuyomi/tkyx"
     else
-      "/tmp/tsukuyomi-tkyx-cache"
+      ""
 
 pub fn resolveCacheRoot : Unit -> String with { Env }
 pub fn resolveCacheRoot () =
@@ -383,8 +383,17 @@ pub fn resolveCacheRoot () =
 
 pub fn computeCompilerTag : String -> String -> String ! [IoError] with { Fs, Env, Proc }
 pub fn computeCompilerTag tkyBin target =
-  let cid = @cache.computeCompilerId "." tkyBin "" "" target
-  sha256Hex ("tkyx-compiler-v1|" ++ tkyBin ++ "|" ++ cid ++ "|" ++ target)
+  let rt = @env.getOr "TKY_RT_LIB_PATH" "target/release/libtky_rt.a"
+  let emitter = @env.getOr "TKY_CRANELIFT_EMIT_BIN" "_build/bin/tky-cranelift-emit"
+  let cc = @env.getOr "CC" "cc"
+  let (rc, version, _) = @proc.capture cc ["--version"]
+  let triple = @env.getOr "TKY_TRIPLE" ""
+  let config = if @fs.exists "tky.cli.json" then @fs.readFile "tky.cli.json" else ""
+  let cid =
+    @cache.computeCompilerId "." tkyBin rt emitter target
+      ++ "|" ++ cc ++ "|" ++ @int.toString rc ++ "|" ++ version
+      ++ "|" ++ triple ++ "|" ++ config
+  sha256Hex ("tkyx-compiler-v2|" ++ tkyBin ++ "|" ++ cid ++ "|" ++ target)
 
 fn tcPushTagged : MutableBuffer -> String -> String -> Unit with { Mut }
 fn tcPushTagged buf tag val =
@@ -481,7 +490,7 @@ fn tcIsRelevantFile : String -> Bool
 fn tcIsRelevantFile name =
   @str.endsWith name ".tky" || name == "tky.pkg" || name == "tky.mod"
 
-fn tcCollectRelFiles : String -> String -> List String -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn tcCollectRelFiles : String -> String -> List String -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut, Proc }
 fn tcCollectRelFiles baseDir relPrefix entries i n out =
   if i < 0 || i >= n || i >= @list.len entries then ()
   else
@@ -492,7 +501,9 @@ fn tcCollectRelFiles baseDir relPrefix entries i n out =
       else
         let rel = if @str.len relPrefix == 0 then name else relPrefix ++ "/" ++ name
         let full = baseDir ++ "/" ++ rel
-        if @fs.isDir full then
+        if @list.len (@str.split rel "/") > 64 then raise (IoError { message = "dependency nesting limit exceeded" })
+        else if tcSkipLink full then ()
+        else if @fs.isDir full then
           let subEntries = @fs.listDir full
           tcCollectRelFiles baseDir rel subEntries 0 (@list.len subEntries) out
         else if tcIsRelevantFile name then
@@ -508,10 +519,12 @@ fn tcHashRelFiles baseDir rels i n buf =
     let rel = @mutableArray.at rels i
     let full = baseDir ++ "/" ++ rel
     let _ = tcPushTagged buf "file" rel
-    let _ = tcPushTagged buf "content" (@fs.readFile full)
+    let content = @fs.readFile full
+    let _ = if @str.endsWith rel "tky.pkg" && fmHasNativeInputs content then raise (IoError { message = "native inputs are unsupported in cached packages" }) else ()
+    let _ = tcPushTagged buf "content" content
     tcHashRelFiles baseDir rels (i + 1) n buf
 
-pub fn fingerprintDirFiles : String -> String ! [IoError] with { Fs }
+pub fn fingerprintDirFiles : String -> String ! [IoError] with { Fs, Proc }
 pub fn fingerprintDirFiles dir =
   @mut.withLocalMut (\() ->
     let root = tcStripTrailingSlash dir
@@ -526,9 +539,14 @@ pub fn fingerprintDirFiles dir =
 
 -- ---- Cache Stamp Read/Write ----
 
-pub fn checkCacheHit : CachePaths -> Bool -> CacheLookupResult ! [IoError] with { Fs }
+pub fn checkCacheHit : CachePaths -> Bool -> CacheLookupResult ! [IoError] with { Fs, Proc }
 pub fn checkCacheHit paths noCache =
-  if noCache then
+  if tcSkipLink paths.entryDir || tcSkipLink paths.readyFile || tcSkipLink (paths.entryDir ++ "/_build")
+    || tcSkipLink paths.modFile || tcSkipLink paths.pkgFile || tcSkipLink paths.mainFile
+    || tcSkipLink paths.defaultArtifactPath
+    || (paths.wasmFilePath != "" && (tcSkipLink (paths.entryDir ++ "/_build/wasm") || tcSkipLink paths.wasmFilePath)) then
+    raise (IoError { message = "symbolic link in cache" })
+  else if noCache then
     CacheMiss "no-cache flag requested"
   else if not (@fs.exists paths.readyFile) then
     CacheMiss "ready.ok stamp missing"
@@ -545,6 +563,8 @@ pub fn checkCacheHit paths noCache =
         let wasmPath = @json.objGetStr j "wasm_path" ""
         if sha != paths.sha256 then
           CacheMiss "ready.ok sha256 mismatch"
+        else if artifactPath != paths.defaultArtifactPath || wasmPath != paths.wasmFilePath then
+          CacheMiss "unexpected cached artifact path"
         else if @str.len artifactPath == 0 || not (@fs.exists artifactPath) then
           CacheMiss "cached artifact missing"
         else if @str.len wasmPath > 0 && not (@fs.exists wasmPath) then
@@ -559,7 +579,7 @@ pub fn checkCacheHit paths noCache =
             wasmPath = wasmPath
           })
 
-pub fn writeCacheStamp : CachePaths -> CacheStamp -> Unit ! [IoError] with { Fs }
+pub fn writeCacheStamp : CachePaths -> CacheStamp -> Unit ! [IoError] with { Fs, Proc }
 pub fn writeCacheStamp paths stamp =
   let _ = @fs.mkdirAll paths.entryDir
   let obj = @json.JObj [
@@ -570,7 +590,18 @@ pub fn writeCacheStamp paths stamp =
     ("artifact_path", @json.JStr stamp.artifactPath),
     ("wasm_path", @json.JStr stamp.wasmPath)
   ]
-  @fs.writeFile paths.readyFile (@json.stringify obj)
+  let (rc, tmpOut, _) = @proc.capture "/usr/bin/mktemp" [paths.readyFile ++ ".XXXXXXXX"]
+  if rc != 0 then raise (IoError { message = "cannot create cache stamp" })
+  else
+    let tmp = @str.trim tmpOut
+    let _ = @fs.writeFile tmp (@json.stringify obj)
+    let (mvRc, _, _) = @proc.capture "/bin/mv" ["-f", tmp, paths.readyFile]
+    if mvRc != 0 then raise (IoError { message = "cannot publish cache stamp" }) else ()
+
+fn tcSkipLink : String -> Bool ! [IoError] with { Proc }
+fn tcSkipLink path =
+  let (rc, _, _) = @proc.capture "/bin/test" ["-L", path]
+  rc != 1
 
 -- ---- Materialization Helpers ----
 
@@ -599,7 +630,7 @@ fn tcFindByte s target i n =
 
 fn tcCopyEntries :
   String -> String -> Bool -> Map String String -> String ->
-  List String -> Int -> Int -> Bool -> Bool ! [IoError] with { Fs }
+  List String -> Int -> Int -> Bool -> Bool ! [IoError] with { Fs, Proc }
 fn tcCopyEntries srcDir dstDir stripMod depRemap modSelfPrefix entries i n sawTky =
   if i < 0 || i >= n || i >= @list.len entries then
     sawTky
@@ -611,7 +642,9 @@ fn tcCopyEntries srcDir dstDir stripMod depRemap modSelfPrefix entries i n sawTk
       else
         let srcFull = srcDir ++ "/" ++ name
         let dstFull = dstDir ++ "/" ++ name
-        if @fs.isDir srcFull then
+        if @list.len (@str.split srcFull "/") > 128 then raise (IoError { message = "dependency nesting limit exceeded" })
+        else if tcSkipLink srcFull then sawTky
+        else if @fs.isDir srcFull then
           let _ = materializeDirRecursive srcFull dstFull stripMod depRemap modSelfPrefix
           sawTky
         else if name == "tky.mod" then
@@ -623,6 +656,7 @@ fn tcCopyEntries srcDir dstDir stripMod depRemap modSelfPrefix entries i n sawTk
           sawTky
         else if name == "tky.pkg" then
           let rawPkg = @fs.readFile srcFull
+          let _ = if fmHasNativeInputs rawPkg then raise (IoError { message = "cannot materialize native inputs" }) else ()
           let rewritten = rewritePkgManifestForDeps rawPkg modSelfPrefix depRemap
           let _ = @fs.writeFile dstFull rewritten
           sawTky
@@ -635,7 +669,7 @@ fn tcCopyEntries srcDir dstDir stripMod depRemap modSelfPrefix entries i n sawTk
           sawTky
     tcCopyEntries srcDir dstDir stripMod depRemap modSelfPrefix entries (i + 1) n nextSaw
 
-pub fn materializeDirRecursive : String -> String -> Bool -> Map String String -> String -> Unit ! [IoError] with { Fs }
+pub fn materializeDirRecursive : String -> String -> Bool -> Map String String -> String -> Unit ! [IoError] with { Fs, Proc }
 pub fn materializeDirRecursive srcDir dstDir stripMod depRemap modSelfPrefix =
   let _ = @fs.mkdirAll dstDir
   let modPath = srcDir ++ "/tky.mod"

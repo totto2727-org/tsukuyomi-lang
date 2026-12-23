@@ -737,6 +737,15 @@ fn collectClosureCapsExpr ctx u locals e bound insideLam out =
     | @syn.EProvideMerge base other _ ->
       let _ = collectClosureCapsExpr ctx u locals base bound insideLam out
       collectClosureCapsExpr ctx u locals other bound insideLam out
+    | @syn.EOpTable ops _ -> collectClosureCapsLayerOps ctx u locals ops 0 (@list.len ops) bound insideLam out
+    | @syn.EHandle body opArms hasRet retVar retBody _ ->
+      let _ = collectClosureCapsExpr ctx u locals body bound insideLam out
+      let _ = collectClosureCapsHandleArms ctx u locals opArms 0 (@list.len opArms) bound insideLam out
+      if hasRet then
+        let rb = cloneIntMap bound
+        let _ = if retVar != "_" then @mutableMap.set rb retVar 1 else ()
+        collectClosureCapsExpr ctx u locals retBody rb insideLam out
+      else ()
     | _ -> ()
 
 fn appendCapEntries : List LocalCaptureEntry -> Int -> Int -> MutableArray LocalCaptureEntry -> Unit with { Mut }
@@ -950,7 +959,17 @@ fn recordLocalClosureCaptures ctx u locals pat valExpr valTy =
             @mutableMap.set ctx.localMutCaptures name (@mutableArray.toList mutCaps)
           else ()
         else ()
-    | _ -> ()
+    | _ ->
+      let names = @mutableMap.new ()
+      let _ = addPatBound pat names
+      recordPatternCaptures ctx u locals (@mutableMap.keys names) 0 valExpr valTy
+
+fn recordPatternCaptures : CheckerCtx -> Unifier -> MutableMap String Ty -> List String -> Int -> @syn.Expr -> Ty -> Unit with { Mut }
+fn recordPatternCaptures ctx u locals names i value t =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let _ = recordLocalClosureCaptures ctx u locals (@syn.PatVar (@list.at names i) (exprSpanOf value)) value t
+    recordPatternCaptures ctx u locals names (i + 1) value t
 
 -- ---- `withLocalMut` escape checker (zero outer mutable captures, zero escaping mutable return) ----
 
@@ -1241,7 +1260,7 @@ fn scanExprFiberParamFlow :
 fn scanExprFiberParamFlow ctx curPkg imports curPkgFsp e paramDeps out =
   match e with
     | @syn.EApp callee args _ ->
-      let spawnIdxs = lookupCalleeFiberSpawnParams ctx curPkg imports curPkgFsp callee
+      let spawnIdxs = localSpawnIndices ctx curPkg imports curPkgFsp paramDeps callee
       let _ =
         if @list.len spawnIdxs > 0 then
           markSpawnArgsLoop args spawnIdxs 0 (@list.len spawnIdxs) paramDeps out
@@ -1338,6 +1357,7 @@ fn scanStmtsFiberParamFlow ctx curPkg imports curPkgFsp stmts i n paramDeps out 
           let _ = scanExprFiberParamFlow ctx curPkg imports curPkgFsp val paramDeps out
           let valDeps = @mutableArray.new ()
           let _ = exprDependsOnParams val paramDeps (@mutableMap.new ()) valDeps
+          let _ = bindLocalSpawn ctx curPkg imports curPkgFsp paramDeps pat val
           bindPatParamDeps pat (@mutableArray.toList valDeps) paramDeps
         | @syn.StmtExpr e ->
           scanExprFiberParamFlow ctx curPkg imports curPkgFsp e paramDeps out
@@ -1400,29 +1420,47 @@ fn computePkgFiberSpawnPass ctx curPkg imports fns fKeys i n fsp changed =
 
 fn computePkgFiberSpawnFixedPoint :
   CheckerCtx -> Int -> MutableMap String Int -> MutableMap String FnInfo -> List String ->
-  MutableMap String (List Int) -> Int -> Unit with { Mut }
-fn computePkgFiberSpawnFixedPoint ctx curPkg imports fns fKeys fsp iter =
-  if iter >= 8 then ()
-  else
-    let changed = computePkgFiberSpawnPass ctx curPkg imports fns fKeys 0 (@list.len fKeys) fsp false
-    if changed then computePkgFiberSpawnFixedPoint ctx curPkg imports fns fKeys fsp (iter + 1)
-    else ()
+  MutableMap String (List Int) -> Unit with { Mut }
+fn computePkgFiberSpawnFixedPoint ctx curPkg imports fns fKeys fsp =
+  let changed = computePkgFiberSpawnPass ctx curPkg imports fns fKeys 0 (@list.len fKeys) fsp false
+  if changed then computePkgFiberSpawnFixedPoint ctx curPkg imports fns fKeys fsp
+  else ()
 
 fn checkCallFiberSpawnArgs :
   CheckerCtx -> Unifier -> Int -> MutableMap String Int -> MutableMap String Ty ->
   @syn.Expr -> List @syn.Expr -> List Ty -> @syn.Span -> Unit with { Mut }
 fn checkCallFiberSpawnArgs ctx u curPkg imports locals callee args argTys sp =
-  match callee with
+  let fsp = (checkedPackage ctx curPkg).fiberSpawnParams
+  let idxs = localSpawnIndices ctx curPkg imports fsp ctx.localSpawn callee
+  let label =
+    match unwrapExprAnnOnly callee with
+      | @syn.EVar q -> if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+      | _ -> "local function"
+  checkSpawnArgIndices ctx u locals args argTys idxs 0 (@list.len idxs) sp label
+
+fn localSpawnIndices : CheckerCtx -> Int -> MutableMap String Int -> MutableMap String (List Int) -> MutableMap String (List Int) -> @syn.Expr -> List Int with { Mut }
+fn localSpawnIndices ctx pid imports fsp deps expr =
+  let e = unwrapExprAnnOnly expr
+  match e with
     | @syn.EVar q ->
-      let pid = resolvePkgIdOpt curPkg imports q.alias
-      if pid >= 0 && pid < @mutableArray.len ctx.pkgs then
-        let targetPkg = checkedPackage ctx pid
-        let spawnIdxs = @mutableMap.getOr targetPkg.fiberSpawnParams q.name []
-        if @list.len spawnIdxs > 0 then
-          let bName = if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
-          checkSpawnArgIndices ctx u locals args argTys spawnIdxs 0 (@list.len spawnIdxs) sp bName
-        else ()
-      else ()
+      if q.alias == "" && @mutableMap.has deps ("#spawn:" ++ q.name) then @mutableMap.getOr deps ("#spawn:" ++ q.name) []
+      else lookupCalleeFiberSpawnParams ctx pid imports fsp e
+    | @syn.ELam params body _ ->
+      let inner = @mutableMap.new ()
+      let _ = copySpawnAliases deps (@mutableMap.keys deps) 0 inner
+      let _ = initFnParamDeps params 0 (@list.len params) inner
+      let found = @mutableArray.new ()
+      let _ = scanExprFiberParamFlow ctx pid imports fsp body inner found
+      @mutableArray.toList found
+    | _ -> []
+
+fn bindLocalSpawn : CheckerCtx -> Int -> MutableMap String Int -> MutableMap String (List Int) -> MutableMap String (List Int) -> @syn.Pattern -> @syn.Expr -> Unit with { Mut }
+fn bindLocalSpawn ctx pid imports fsp deps pat value =
+  match pat with
+    | @syn.PatVar name _ ->
+      let indices = localSpawnIndices ctx pid imports fsp deps value
+      if @list.len indices > 0 then @mutableMap.set deps ("#spawn:" ++ name) indices
+      else @mutableMap.remove deps ("#spawn:" ++ name)
     | _ -> ()
 
 fn checkSpawnArgIndices :
@@ -1437,3 +1475,31 @@ fn checkSpawnArgIndices ctx u locals args argTys idxs i n sp boundaryName =
         checkFiberSpawnArg ctx u locals (@list.at args idx) (@list.at argTys idx) sp boundaryName
       else ()
     checkSpawnArgIndices ctx u locals args argTys idxs (i + 1) n sp boundaryName
+
+fn collectClosureCapsLayerOps :
+  CheckerCtx -> Unifier -> MutableMap String Ty -> List @syn.LayerOpDef -> Int -> Int -> MutableMap String Int -> Bool -> MutableArray LocalCaptureEntry -> Unit with { Mut }
+fn collectClosureCapsLayerOps ctx u locals ops i n bound insideLam out =
+  if i < 0 || i >= n || i >= @list.len ops then ()
+  else
+    let _ = collectClosureCapsExpr ctx u locals (@list.at ops i).body bound insideLam out
+    collectClosureCapsLayerOps ctx u locals ops (i + 1) n bound insideLam out
+
+fn collectClosureCapsHandleArms :
+  CheckerCtx -> Unifier -> MutableMap String Ty -> List @syn.HandleOpArm -> Int -> Int -> MutableMap String Int -> Bool -> MutableArray LocalCaptureEntry -> Unit with { Mut }
+fn collectClosureCapsHandleArms ctx u locals arms i n bound insideLam out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let arm = @list.at arms i
+    let ab = cloneIntMap bound
+    let _ = addStrListBound arm.params 0 (@list.len arm.params) ab
+    let _ = if arm.kParam != "_" then @mutableMap.set ab arm.kParam 1 else ()
+    let _ = collectClosureCapsExpr ctx u locals arm.body ab insideLam out
+    collectClosureCapsHandleArms ctx u locals arms (i + 1) n bound insideLam out
+
+fn copySpawnAliases : MutableMap String (List Int) -> List String -> Int -> MutableMap String (List Int) -> Unit with { Mut }
+fn copySpawnAliases deps keys i out =
+  if i < 0 || i >= @list.len keys then ()
+  else
+    let key = @list.at keys i
+    let _ = if @str.startsWith key "#spawn:" then @mutableMap.set out key (@mutableMap.getOr deps key []) else ()
+    copySpawnAliases deps keys (i + 1) out

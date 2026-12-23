@@ -204,6 +204,17 @@ test "Ed25519 keygen 0600, overwrite refusal, certify, verify, tamper, revoke, a
         | TrustStoreErr msg -> @test.assertEq msg ""
     )
 
+    let rootRev = revoke (RevokeRequest {
+      rootSecretPath = rootKg.secretPath, previousListPath = "", sequence = 1, issuedAtUnix = 1700000400,
+      keyIds = @array.fromList [rootKg.keyId], packageHashes = @array.empty (), outListPath = base ++ "/rev_root.json"
+    })
+    let _ = (
+      match applyRevocationList store0 rootRev.listJson with
+        | TrustStoreOk stRoot ->
+          let rejected = verifySignedPackage stRoot signed.packageJson "com.example.demo" 1700000500
+          @test.assertEq rejected.ok false
+        | TrustStoreErr msg -> @test.assertEq msg ""
+    )
     let revPkg = revoke (RevokeRequest {
       rootSecretPath = rootKg.secretPath, previousListPath = "", sequence = 1, issuedAtUnix = 1700000400,
       keyIds = @array.empty (), packageHashes = @array.fromList [signed.packageSha256], outListPath = base ++ "/rev_pkg.json"
@@ -212,7 +223,8 @@ test "Ed25519 keygen 0600, overwrite refusal, certify, verify, tamper, revoke, a
     let _ = (
       match applyRevocationList store0 revPkg.listJson with
         | TrustStoreOk stPkg ->
-          let rejPkg = verifySignedPackage stPkg signed.packageJson "com.example.demo" 1700000500
+          let reformatted = "{  " ++ @str.sliceClamped signed.packageJson 1 (@str.len signed.packageJson)
+          let rejPkg = verifySignedPackage stPkg reformatted "com.example.demo" 1700000500
           @test.assertEq rejPkg.ok false
         | TrustStoreErr msg -> @test.assertEq msg ""
     )
@@ -291,8 +303,9 @@ test "Apple min-OS checks, reserved keys, localized strings, CMS profile parser,
           let (okLoc, locMap, _eLoc) = buildLocalizedInfoPlistStrings em "macos"
           let _ = @test.assertTrue okLoc
           let _ = @test.assertTrue (@str.contains (@map.getOr locMap "ja.lproj/InfoPlist.strings" "") "サインアプリ")
-          let simPlan = planIosSimulatorApp em (base ++ "/ios_sim") "IOSBIN" (@map.fromList [("a.txt", "1")])
+          let simPlan = planIosSimulatorApp em (base ++ "/ios_sim") "IOSBIN" (@map.fromList [("a.txt", "1"), ("../outside.txt", "blocked")])
           let _ = writeBundle simPlan
+          let _ = @test.assertEq (@fs.exists (base ++ "/ios_sim/outside.txt")) false
           let _ = @test.assertTrue (@fs.exists (simPlan.bundleRoot ++ "/Info.plist"))
           let ipaPath = base ++ "/SignApp.ipa"
           let ipaRes = packageIosIpa simPlan.bundleRoot ipaPath
@@ -345,8 +358,38 @@ test "Apple min-OS checks, reserved keys, localized strings, CMS profile parser,
         ++ "<key>com.apple.developer.team-identifier</key><string>ABCDE12345</string>"
         ++ "</dict></dict></plist>"
     let cmsBytes = tWrapCmsSignedData samplePlist
+    let profileDir = @fs.mkdtemp "/tmp/app-profile-XXXXXX"
+    let profilePath = profileDir ++ "/unsigned.mobileprovision"
+    let _ = @fs.writeFile profilePath samplePlist
+    let (hasVerifier, verifier, _) = findEd25519OpenSsl ()
+    let cert = profileDir ++ "/trusted.pem"
+    let key = profileDir ++ "/signer.key"
+    let signed = profileDir ++ "/signed.mobileprovision"
     let _ = (
-      match parseProvisioningProfileBytes "wild.mobileprovision" cmsBytes with
+      match loadProvisioningProfile profilePath verifier cert with
+        | ProfileErr _ -> ()
+        | ProfileOk _ -> @test.assertTrue false
+    )
+    let _ = if not hasVerifier || not (@fs.exists "/usr/bin/plutil") then () else (
+      let (keyRc, _, _) = @proc.capture verifier ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Local Test", "-days", "1", "-keyout", key, "-out", cert]
+      let _ = @test.assertEq keyRc 0
+      let _ = @fs.writeFile signed cmsBytes
+      let _ = (
+        match loadProvisioningProfile signed verifier cert with
+          | ProfileErr _ -> ()
+          | ProfileOk _ -> @test.assertTrue false
+      )
+      let (signRc, _, _) = @proc.capture verifier ["cms", "-sign", "-binary", "-nodetach", "-in", profilePath, "-outform", "DER", "-out", signed, "-signer", cert, "-inkey", key]
+      let _ = @test.assertEq signRc 0
+      let other = profileDir ++ "/other.pem"
+      let (otherRc, _, _) = @proc.capture verifier ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Other Test", "-days", "1", "-keyout", profileDir ++ "/other.key", "-out", other]
+      let _ = @test.assertEq otherRc 0
+      let _ = (
+        match loadProvisioningProfile signed verifier other with
+          | ProfileErr _ -> ()
+          | ProfileOk _ -> @test.assertTrue false
+      )
+      match loadProvisioningProfile signed verifier cert with
         | ProfileOk prof ->
           let _ = @test.assertEq prof.appId "ABCDE12345.com.example.*"
           let _ = @test.assertEq prof.teamId "ABCDE12345"
@@ -363,6 +406,7 @@ test "Apple min-OS checks, reserved keys, localized strings, CMS profile parser,
             | ProfileErr msg -> @test.assertEq msg ""
         | ProfileErr msg -> @test.assertEq msg ""
     )
+    let _ = @proc.run "/bin/rm" ["-rf", profileDir]
     let _ = @proc.run "/bin/rm" ["-rf", base]
     @test.assertTrue true
   ) |> catch
@@ -425,11 +469,15 @@ test "Linux .deb, .tar.gz, Flatpak YAML/JSON, and AppStream metainfo generation"
           let _ = @test.assertTrue (@str.contains fpYaml "runtime: org.gnome.Platform")
           let fpJson = buildFlatpakManifestJson em "https://example.com/app.tar.gz" "abc123" "aarch64" true
           let _ = @test.assertTrue (@str.contains fpJson "\"org.gnome.Platform\"")
-          let tgzPath = writeLinuxTarGz em (base ++ "/app.tar.gz") "LINBIN" (@map.fromList [("logo.svg", "<svg/>")]) "2026-12-20" 1700000000
+          let checkedAssets = @map.fromList [("logo.svg", "<svg/>"), ("../outside.txt", "blocked")]
+          let dirPlan = planLinuxDirBundle em base "LINBIN" checkedAssets "2026-12-20"
+          let _ = @test.assertEq (@array.len dirPlan.artifacts) 4
+          let tgzPath = writeLinuxTarGz em (base ++ "/app.tar.gz") "LINBIN" checkedAssets "2026-12-20" 1700000000
           let (trc, tout, _terr) = @proc.capture "/usr/bin/tar" ["-tzf", tgzPath]
           let _ = @test.assertEq trc 0
+          let _ = @test.assertEq (@str.contains tout "outside.txt") false
           let _ = @test.assertTrue (@str.contains tout "com.example.linuxapp.metainfo.xml")
-          let debPath = writeLinuxDeb em "arm64" (base ++ "/linuxapp.deb") "LINBIN" (@map.fromList [("logo.svg", "<svg/>")]) "2026-12-20" 1700000000
+          let debPath = writeLinuxDeb em "arm64" (base ++ "/linuxapp.deb") "LINBIN" checkedAssets "2026-12-20" 1700000000
           let (arc, aout, _aerr) = @proc.capture "/usr/bin/ar" ["-t", debPath]
           let _ = @test.assertEq arc 0
           let _ = @test.assertTrue (@str.contains aout "debian-binary")
@@ -444,6 +492,7 @@ test "Linux .deb, .tar.gz, Flatpak YAML/JSON, and AppStream metainfo generation"
           let _ = @test.assertTrue (@str.contains cout "md5sums")
           let (drc, dout, _derr) = @proc.capture "/usr/bin/tar" ["-tzf", exDir ++ "/data.tar.gz"]
           let _ = @test.assertEq drc 0
+          let _ = @test.assertEq (@str.contains dout "outside.txt") false
           @test.assertTrue (@str.contains dout "usr/share/metainfo/com.example.linuxapp.metainfo.xml")
         | ExtendedManifestErr msg -> @test.assertEq msg ""
     )
@@ -568,3 +617,35 @@ test "icon-set planners and native Lanczos3 premultiplied-alpha resize preserve 
     @test.assertTrue true
   ) |> catch
     | IoError { message } -> @test.assertEq ("unexpected IoError: " ++ message) ""
+
+test "bundle paths, identifiers and single-line metadata stay confined" =
+  let _ = @test.assertTrue (safeAssetPath "images/icon.png")
+  let _ = @test.assertEq (safeAssetPath "images/../icon.png") false
+  let _ = @test.assertEq (safeAssetPath "/icon.png") false
+  let _ = @test.assertEq (safeAssetPath "a\\b") false
+  let _ = @test.assertEq (safeBundleId "../fr") false
+  let _ = @test.assertEq (lxBundleId "com.app; echo") "invalid.bundle"
+  let _ = @test.assertEq (lxField "one\r\ntwo") "one  two"
+  let _ = (
+    match parseAppJson "{\"name\":\"Demo\",\"assets\":[\"../out\"]}" with
+      | ManifestErr _ -> ()
+      | ManifestOk _ -> @test.assertTrue false
+  )
+  match parseModAppBlock "[app]\nname = \"Demo\"\nentry = \"/main.tky\"\n" with
+    | ManifestErr _ -> ()
+    | ManifestOk _ -> @test.assertTrue false
+
+test "watcher skips cycles and Android assets stay in the staging root" =
+  (
+    let dir = @fs.mkdtemp "/tmp/app-paths-XXXXXX"
+    let _ = @fs.writeFile (dir ++ "/main.tky") "main"
+    let _ = @proc.run "/bin/ln" ["-s", dir, dir ++ "/loop"]
+    let snap = captureSnapshot dir
+    let _ = @test.assertEq (@list.len (@map.keys snap.entries)) 1
+    let keys = ["../outside.txt", "ok.txt"]
+    let assets = @map.fromList [("../outside.txt", "no"), ("ok.txt", "yes")]
+    let _ = adWriteAssetsLoop (dir ++ "/assets") keys 0 2 assets
+    let _ = @test.assertEq (@fs.exists (dir ++ "/outside.txt")) false
+    @test.assertEq (@fs.readFile (dir ++ "/assets/ok.txt")) "yes"
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""

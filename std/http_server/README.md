@@ -77,18 +77,22 @@ let opts = @http_server.CookieOptions {
   partitioned = false
 }
 let resp =
-  @http_server.setSignedCookie (@http_server.responseText 200 "ok") "sid" "abc123" "secret-key" opts
-let sidOpt = @http_server.getSignedCookie req "sid" (@array.fromList ["secret-key", "old-key"])
+  @http_server.setSignedCookie (@http_server.responseText 200 "ok") "sid" "abc123" "secret-key" opts nowEpochSecs expiresEpochSecs
+let sidOpt = @http_server.getSignedCookie req "sid" (@array.fromList ["secret-key", "old-key"]) nowEpochSecs validFromEpochSecs
 ```
+
+Store the earliest valid issue time on the server and advance it past revoked cookies when deleting them. Signed cookie timestamps are Unix seconds.
 
 ### JWT / JWKS (`HS256`, `RS256`, `EdDSA`)
 
 ```tky
 let key = @http_server.JwtHmacKey (@binary.bytesFromString "super-secret")
-let opts = @http_server.jwtDefaultVerifyOptions 1700000000
+let opts = @http_server.jwtDefaultVerifyOptions 0 @http_server.HS256 "https://issuer.example" "api"
 let secured =
   @http_server.routerUse (@http_server.routerEmpty ()) (@http_server.jwtMiddleware key opts)
 ```
+
+Set peer IP and TLS state with `withTransport` using the accepted connection. JWT middleware reads `TimeSource` on every request.
 
 ### WebSocket Upgrade & Sans-IO Framing (RFC 6455)
 
@@ -153,3 +157,7 @@ let (clientIp, isTrusted) =
 - `std_http_conditional_cache.fsl` / `.testplan.json` -> `std_http_conditional_cache_fsl_{oracle,adapter}_test.tky`
 - `std_http_security_pipeline.fsl` / `.testplan.json` -> `std_http_security_pipeline_fsl_{oracle,adapter}_test.tky`
 - `http_server_test.tky`, `http_security_test.tky`, `http_perf_ops_test.tky`, `http_helpers_test.tky`: Unit, helper, and middleware tests.
+
+### Request deadlines
+
+The timeout middleware propagates an advisory deadline and returns 504 for exhausted budgets. It cannot interrupt a running handler. Check the deadline before side effects and wrap dispatch in `@clock.timeout` at the transport boundary for cancellation.

@@ -188,15 +188,47 @@ static TkyVal tky_jni_string_to_val(JNIEnv* env, jstring jstr) {
     if (env == NULL || jstr == NULL) {
         return tky_str_new("", 0);
     }
-    jsize utf_len = (*env)->GetStringUTFLength(env, jstr);
-    const char* utf = (*env)->GetStringUTFChars(env, jstr, NULL);
-    if (utf == NULL) {
+    // Java's explicit UTF-8 codec preserves embedded NUL and supplementary characters.
+    if ((*env)->PushLocalFrame(env, 4) < 0) {
         (*env)->ExceptionClear(env);
         return tky_str_new("", 0);
     }
-    TkyVal val = tky_str_new(utf, (size_t)utf_len);
-    (*env)->ReleaseStringUTFChars(env, jstr, utf);
+    jclass cls = (*env)->GetObjectClass(env, jstr);
+    jmethodID encode = cls ? (*env)->GetMethodID(env, cls, "getBytes", "(Ljava/lang/String;)[B") : NULL;
+    jstring charset = encode ? (*env)->NewStringUTF(env, "UTF-8") : NULL;
+    jbyteArray bytes = charset ? (*env)->CallObjectMethod(env, jstr, encode, charset) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        bytes = NULL;
+    }
+    jsize len = bytes ? (*env)->GetArrayLength(env, bytes) : 0;
+    jbyte* data = len ? (*env)->GetByteArrayElements(env, bytes, NULL) : NULL;
+    TkyVal val = data ? tky_str_new((const char*)data, (size_t)len) : tky_str_new("", 0);
+    if (data) {
+        (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
+    } else if (len) {
+        (*env)->ExceptionClear(env);
+    }
+    (*env)->PopLocalFrame(env, NULL);
     return val;
+}
+
+static jstring tky_jni_utf8_string(JNIEnv* env, const char* data, size_t len) {
+    if (len > INT_MAX) {
+        tky_jni_throw(env, "java/lang/IllegalArgumentException", "string exceeds JNI array limit");
+        return NULL;
+    }
+    if ((*env)->PushLocalFrame(env, 4) < 0) return NULL;
+    jclass cls = (*env)->FindClass(env, "java/lang/String");
+    jmethodID init = cls ? (*env)->GetMethodID(env, cls, "<init>", "([BLjava/lang/String;)V") : NULL;
+    jstring charset = init ? (*env)->NewStringUTF(env, "UTF-8") : NULL;
+    jbyteArray bytes = charset ? (*env)->NewByteArray(env, (jsize)len) : NULL;
+    if (bytes && len) {
+        (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)len, (const jbyte*)data);
+    }
+    jstring result = bytes && !(*env)->ExceptionCheck(env)
+        ? (*env)->NewObject(env, cls, init, bytes, charset) : NULL;
+    return (*env)->PopLocalFrame(env, result);
 }
 
 static TkyVal tky_jni_wrap_error_val(uint32_t error_tag, TkyVal error_val) {
@@ -391,18 +423,17 @@ static void tky_jni_awaiter_release_cont_ref_once(TkyJniAwaiter* awaiter) {
 }
 
 static void tky_jni_awaiter_signal(TkyJniAwaiter* awaiter, TkyStatus status, uint32_t error_tag, TkyVal value) {
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(
-            &awaiter->completed, &expected, true, memory_order_acq_rel, memory_order_acquire)) {
+    pthread_mutex_lock(&awaiter->mu);
+    if (atomic_load_explicit(&awaiter->completed, memory_order_relaxed)) {
+        pthread_mutex_unlock(&awaiter->mu);
         tky_release(value);
         return;
     }
-
-    pthread_mutex_lock(&awaiter->mu);
     awaiter->status = status;
     awaiter->error_tag = error_tag;
     awaiter->result_val = value;
     awaiter->result_consumed = false;
+    atomic_store_explicit(&awaiter->completed, true, memory_order_release);
     bool use_fiber = awaiter->use_fiber;
     TkyVal deferred = use_fiber ? tky_retain(awaiter->deferred) : tky_unit();
     if (!use_fiber) {
@@ -617,7 +648,7 @@ static void tky_jni_cb_on_ok(void* user_data, TkyVal value) {
         case TKY_TAG_OBJ:
             if (value.obj != NULL && value.obj->kind == TKY_OBJ_STRING) {
                 const char* cstr = tky_str_cstr(value);
-                jstring jstr = (*env)->NewStringUTF(env, cstr != NULL ? cstr : "");
+                jstring jstr = tky_jni_utf8_string(env, cstr, tky_str_len(value));
                 if (jstr != NULL) {
                     (*env)->CallVoidMethod(env, box->callback_global, g_cb_on_ok_string, jstr);
                     (*env)->DeleteLocalRef(env, jstr);
@@ -697,12 +728,14 @@ static void tky_jni_cb_on_err(void* user_data, uint32_t error_tag, TkyVal error_
     }
 
     const char* msg_cstr = "";
+    size_t msg_len = 0;
     TkyVal extracted = tky_unit();
     if (error_val.tag == TKY_TAG_OBJ && error_val.obj != NULL) {
         if (error_val.obj->kind == TKY_OBJ_STRING) {
             const char* s = tky_str_cstr(error_val);
             if (s != NULL) {
                 msg_cstr = s;
+                msg_len = tky_str_len(error_val);
             }
         } else if (error_val.obj->kind == TKY_OBJ_ERROR && tky_box_len(error_val) > 0) {
             extracted = tky_box_get(error_val, 0);
@@ -711,12 +744,13 @@ static void tky_jni_cb_on_err(void* user_data, uint32_t error_tag, TkyVal error_
                 const char* s = tky_str_cstr(extracted);
                 if (s != NULL) {
                     msg_cstr = s;
+                    msg_len = tky_str_len(extracted);
                 }
             }
         }
     }
 
-    jstring jmsg = (*env)->NewStringUTF(env, msg_cstr);
+    jstring jmsg = tky_jni_utf8_string(env, msg_cstr, msg_len);
     if (jmsg != NULL) {
         (*env)->CallVoidMethod(env, box->callback_global, g_cb_on_error, (jint)error_tag, jmsg);
         (*env)->DeleteLocalRef(env, jmsg);

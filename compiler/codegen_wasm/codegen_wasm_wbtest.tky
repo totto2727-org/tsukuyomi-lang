@@ -19,6 +19,20 @@ fn cwBufHasByte b target i n =
   else if emittedByte b i == target then true
   else cwBufHasByte b target (i + 1) n
 
+fn cwHasMemoryLimits : MutableBuffer -> Int -> Int -> Bool with { Mut }
+fn cwHasMemoryLimits wasm i expected =
+  if i >= @mutableBuffer.len wasm then false
+  else
+    let pos = @ref.new (i + 1)
+    let size = dceReadUleb wasm pos
+    if emittedByte wasm i == 5 then
+      let count = dceReadUleb wasm pos
+      let flags = dceReadUleb wasm pos
+      let initial = dceReadUleb wasm pos
+      let maximum = dceReadUleb wasm pos
+      count == 1 && flags == 1 && initial == 1 && maximum == expected
+    else cwHasMemoryLimits wasm (@ref.get pos + size) expected
+
 test "wasm_enc encodes ULEB128, SLEB128 extremes, return_call, and module magic header" =
   let b1 = @mutableBuffer.new ()
   let _ = writeUleb b1 0
@@ -62,6 +76,9 @@ test "wasm_enc encodes ULEB128, SLEB128 extremes, return_call, and module magic 
   let _ = defineFunc m f body
   let _ = addExport m "seven" 0 f
   let wasm = encodeModule m
+  let _ = @test.assertTrue (cwHasMemoryLimits wasm 8 4096)
+  let _ = @test.assertTrue (cwHasMemoryLimits (encodeModuleWithLimit m (wasmMaxPages "demo.mjs")) 8 4096)
+  let _ = @test.assertTrue (cwHasMemoryLimits (encodeModuleWithLimit m (wasmMaxPages "")) 8 65536)
   let _ = @test.assertEq (emittedByte wasm 0) 0
   let _ = @test.assertEq (emittedByte wasm 1) 97
   let _ = @test.assertEq (emittedByte wasm 2) 115
@@ -187,7 +204,12 @@ test "generateJsAndDts emits Effect.sync direct exports, JSPI Suspending wrapper
   }
   let prog = @mir.MirProgram {
     moduleName = "demo",
-    functions = [fSync, fAsync],
+    functions = [fSync, fAsync, @mir.MirFn {
+      symbol = "tky_fn_p0_wire",
+      paramCount = 0, localsCount = 1,
+      body = [@mir.MConstStr 0 "__TKY_WASM_HTTP_FETCH_V1__:"],
+      retLocal = 0, simdLocalTys = []
+    }],
     closures = [], foreignDecls = [], tsForeignDecls = [],
     swiftForeignDecls = [], kotlinForeignDecls = [],
     exports = [
@@ -197,6 +219,10 @@ test "generateJsAndDts emits Effect.sync direct exports, JSPI Suspending wrapper
     cSources = [], nativeLibs = [], entryFn = ""
   }
   let (mjs, dts) = generateJsAndDts prog ws "demo.wasm"
+  let _ = @test.assertTrue (not (detectStdlibFeatures prog).hasHttpFetch)
+  let _ = @test.assertTrue (not (@str.contains mjs "performWasmHttpFetch"))
+  let _ = @test.assertTrue (not (@str.contains mjs "http_fetch:"))
+  let _ = @test.assertTrue (@str.contains mjs "rt.memory.buffer.byteLength > 256 * 1024 * 1024")
   let _ = @test.assertTrue (@str.contains mjs "invokeSyncEffect")
   let _ = @test.assertTrue (@str.contains mjs "Effect.sync(")
   let _ = @test.assertTrue (@str.contains mjs "WebAssembly.Suspending")
@@ -219,7 +245,13 @@ test "encodeWasmModuleBuffer emits return_call and gNeedSafepoint unswitched fas
       @mir.MConstInt 2 0,
       @mir.MBinary 3 @syn.OpLe 0 2,
       @mir.MIf 3
-        [@mir.MAssignCopy 4 (@mir.PLocal 1)]
+        [
+          @mir.MConstInt 5 ((-9223372036854775807) - 1),
+          @mir.MConstInt 6 (-1),
+          @mir.MNumBinary 7 @mir.MnI64 @syn.OpDiv 5 6,
+          @mir.MBinary 4 @syn.OpSub 7 5,
+          @mir.MBinary 4 @syn.OpAdd 1 4
+        ]
         [
           @mir.MConstInt 5 1,
           @mir.MBinary 6 @syn.OpSub 0 5,
@@ -314,3 +346,57 @@ test "emitFastWasmWrapper unswitches on global.get gNeedSafepoint when pure vari
   let _ = @test.assertTrue (cwHasGlobalGet wrap.code rt.gNeedSafepoint 0 (@mutableBuffer.len wrap.code))
   let wrapNoPure = emitFastWasmWrapper rt 10 (-1) f fm
   @test.assertTrue (not (cwHasGlobalGet wrapNoPure.code rt.gNeedSafepoint 0 (@mutableBuffer.len wrapNoPure.code)))
+
+test "DCE stops at truncated immediates and blocks" =
+  let buf = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte buf 128
+  let pos = @ref.new 0
+  let _ = dceReadUleb buf pos
+  let _ = @test.assertTrue (@ref.get pos > @mutableBuffer.len buf)
+  let _ = @ref.set pos 0
+  let _ = dceSkipLeb buf pos
+  let _ = @test.assertTrue (@ref.get pos > @mutableBuffer.len buf)
+  let body = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushByte body 0
+  let _ = @mutableBuffer.pushByte body 2
+  let state = @ref.new 0
+  let _ = dceScanBody body (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ()) state
+  @test.assertEq (@ref.get state) (-1)
+
+test "host reads enforce byte limits before buffering" =
+  let b = @mutableBuffer.new ()
+  let _ = emitHttpFetchHelperJs b
+  let _ = emitStdioHostImportsJs b
+  let js = @mutableBuffer.toString b
+  let _ = @test.assertTrue (@str.contains js "received > 16 * 1024 * 1024")
+  let _ = @test.assertTrue (@str.contains js "await reader.cancel()")
+  let _ = @test.assertTrue (not (@str.contains js "await resp.text()"))
+  @test.assertTrue (@str.contains js "target > 16 * 1024 * 1024")
+
+test "fiber reservations compare widened offsets before trapping" =
+  let fb = newFuncBuf 2
+  let _ = guardFiberFrame fb 1 64
+  @test.assertEq (cwBufBytes fb.code) [32, 1, 32, 0, 40, 2, 20, 107, 173, 66, 192, 0, 124, 32, 0, 40, 2, 24, 173, 86, 4, 64, 0, 11]
+
+test "runtime checks capability slots and compares unsigned keys" =
+  let m = newMod 1
+  let f = @mir.MirFn {
+    symbol = "tky_fn_p0_empty",
+    paramCount = 0, localsCount = 1,
+    body = [@mir.MCallBuiltin 0 "mutableMap.new" [] ""],
+    retLocal = 0, simdLocalTys = []
+  }
+  let prog = @mir.MirProgram {
+    moduleName = "collections",
+    functions = [f], closures = [], foreignDecls = [], tsForeignDecls = [],
+    swiftForeignDecls = [], kotlinForeignDecls = [], exports = [],
+    cSources = [], nativeLibs = [], entryFn = ""
+  }
+  let rt = declareRt m 1600 (detectStdlibFeatures prog) false
+  let _ = emitEnvGetCapOp m rt
+  let capBody = getRawFuncBody m rt.envGetCapOp
+  let _ = @test.assertEq (cwBufBytesLoop capBody 3 14 (@mutableArray.new ())) [32, 1, 65, 128, 2, 79, 4, 64, 0, 11, 32]
+  let _ = emitValCmp m rt
+  let cmpBody = getRawFuncBody m rt.valCmp
+  let _ = @test.assertTrue (cwBufHasByte cmpBody 84 0 (@mutableBuffer.len cmpBody))
+  @test.assertTrue (cwBufHasByte cmpBody 86 0 (@mutableBuffer.len cmpBody))

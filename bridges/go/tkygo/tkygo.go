@@ -269,19 +269,24 @@ func FromResultSlab(elems []int64, err error) Result {
 }
 
 // CopyFromCBytes copies n bytes from C memory into a freshly allocated Go slice.
-func CopyFromCBytes(ptr unsafe.Pointer, n uintptr) []byte {
-	if ptr == nil || n == 0 {
-		return []byte{}
+// A size outside the C.int range is rejected before accessing ptr.
+func CopyFromCBytes(ptr unsafe.Pointer, n uintptr) ([]byte, error) {
+	if n > math.MaxInt32 {
+		return nil, errors.New("buffer exceeds GoBytes limit")
 	}
-	return C.GoBytes(ptr, C.int(n))
+	if n == 0 {
+		return []byte{}, nil
+	}
+	if ptr == nil {
+		return nil, errors.New("missing nonempty buffer")
+	}
+	return C.GoBytes(ptr, C.int(n)), nil
 }
 
 // CopyFromCString copies n UTF-8 bytes from C memory into a Go string.
-func CopyFromCString(ptr unsafe.Pointer, n uintptr) string {
-	if ptr == nil || n == 0 {
-		return ""
-	}
-	return string(C.GoBytes(ptr, C.int(n)))
+func CopyFromCString(ptr unsafe.Pointer, n uintptr) (string, error) {
+	data, err := CopyFromCBytes(ptr, n)
+	return string(data), err
 }
 
 // CopyFromCSlab validates an IBSL v1 buffer in C memory and copies its int64

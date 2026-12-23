@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -120,8 +120,10 @@ pub struct CacheStats {
     pub misses: u64,
 }
 
+const MAX_CACHED_MODULES: usize = 32;
+
 pub struct ModuleCache {
-    modules: HashMap<[u8; 32], Module>,
+    modules: VecDeque<([u8; 32], Module)>,
     hits: u64,
     misses: u64,
 }
@@ -129,7 +131,7 @@ pub struct ModuleCache {
 impl ModuleCache {
     pub fn new() -> Self {
         Self {
-            modules: HashMap::new(),
+            modules: VecDeque::new(),
             hits: 0,
             misses: 0,
         }
@@ -141,15 +143,21 @@ impl ModuleCache {
         bytes: &[u8],
     ) -> Result<(Module, [u8; 32], bool), BridgeError> {
         let key = compute_sha256(bytes);
-        if let Some(module) = self.modules.get(&key) {
+        if let Some(index) = self.modules.iter().position(|(digest, _)| digest == &key)
+            && let Some((_, module)) = self.modules.remove(index)
+        {
+            self.modules.push_back((key, module.clone()));
             self.hits = self.hits.saturating_add(1);
-            return Ok((module.clone(), key, true));
+            return Ok((module, key, true));
         }
         let module = Module::new(engine, bytes).map_err(|e| {
             BridgeError::compile_error(format!("failed to compile wasm module: {e}"))
         })?;
         self.misses = self.misses.saturating_add(1);
-        self.modules.insert(key, module.clone());
+        if self.modules.len() == MAX_CACHED_MODULES {
+            self.modules.pop_front();
+        }
+        self.modules.push_back((key, module.clone()));
         Ok((module, key, false))
     }
 
@@ -185,4 +193,26 @@ pub fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, BridgeError> {
                 format!("tokio runtime init failed: {e}"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_evicts_least_recently_used_module() -> Result<(), BridgeError> {
+        let engine = build_engine()?;
+        let mut cache = ModuleCache::new();
+        let source = |i| format!("(module $m{i})");
+        for i in 0..MAX_CACHED_MODULES {
+            assert!(!cache.get_or_compile(&engine, source(i).as_bytes())?.2);
+        }
+        assert!(cache.get_or_compile(&engine, source(0).as_bytes())?.2);
+        cache.get_or_compile(&engine, source(MAX_CACHED_MODULES).as_bytes())?;
+        assert!(cache.get_or_compile(&engine, source(0).as_bytes())?.2);
+        assert!(!cache.get_or_compile(&engine, source(1).as_bytes())?.2);
+        assert_eq!(cache.stats().entries, MAX_CACHED_MODULES);
+        assert_eq!(cache.clear(), MAX_CACHED_MODULES);
+        Ok(())
+    }
 }

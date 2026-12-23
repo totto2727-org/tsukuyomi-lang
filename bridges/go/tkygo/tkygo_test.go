@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"unsafe"
 )
 
 type testCodedErr struct {
@@ -54,8 +55,8 @@ func TestStringBytesAndEmptyGuards(t *testing.T) {
 	FreeResult(&emptyStr)
 
 	utf8 := FromResultString("こんにちは Tsukuyomi", nil)
-	got := CopyFromCString(utf8.DataPtr, utf8.DataLen)
-	if got != "こんにちは Tsukuyomi" {
+	got, err := CopyFromCString(utf8.DataPtr, utf8.DataLen)
+	if err != nil || got != "こんにちは Tsukuyomi" {
 		t.Fatalf("utf8 mismatch: %q", got)
 	}
 	FreeResult(&utf8)
@@ -69,8 +70,8 @@ func TestStringBytesAndEmptyGuards(t *testing.T) {
 
 	payload := []byte{0x00, 0x01, 0x7f, 0x80, 0xff}
 	res := FromResultBytes(payload, nil)
-	gotBytes := CopyFromCBytes(res.DataPtr, res.DataLen)
-	if !bytes.Equal(gotBytes, payload) {
+	gotBytes, err := CopyFromCBytes(res.DataPtr, res.DataLen)
+	if err != nil || !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("bytes mismatch: got %v want %v", gotBytes, payload)
 	}
 	FreeResult(&res)
@@ -148,5 +149,35 @@ func TestOwnershipPlan(t *testing.T) {
 				t.Fatal("incomplete ownership case")
 			}
 		})
+	}
+}
+
+func TestCopyFromCLength(t *testing.T) {
+	data := []byte("a\x00b")
+	ptr := unsafe.Pointer(&data[0])
+	if str, err := CopyFromCString(nil, 0); err != nil || str != "" {
+		t.Fatal("empty string rejected")
+	}
+	if buf, err := CopyFromCBytes(nil, 0); err != nil || buf == nil || len(buf) != 0 {
+		t.Fatal("empty bytes rejected")
+	}
+	if _, err := CopyFromCString(nil, 1); err == nil {
+		t.Fatal("missing buffer accepted")
+	}
+	str, strErr := CopyFromCString(ptr, 3)
+	buf, bufErr := CopyFromCBytes(ptr, 3)
+	if strErr != nil || bufErr != nil || str != string(data) || !bytes.Equal(buf, data) {
+		t.Fatal("embedded NUL lost")
+	}
+	for _, size := range []uint64{1 << 31, 1<<32 + 3} {
+		n := uintptr(size)
+		if uint64(n) != size {
+			continue
+		}
+		_, bufErr := CopyFromCBytes(ptr, n)
+		_, strErr := CopyFromCString(ptr, n)
+		if bufErr == nil || strErr == nil {
+			t.Fatal("oversized input accepted")
+		}
 	}
 }

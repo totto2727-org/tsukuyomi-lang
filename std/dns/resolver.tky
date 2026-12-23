@@ -232,32 +232,54 @@ fn cacheStore h key recs =
         lastSeq = seq
       }))
 
-fn cachedExchange : DnsCacheHandle -> DnsMessage -> DnsMessage ! [DnsError] with { DnsUpstream, Clock, Async, Mut }
-fn cachedExchange h req =
-  if @array.len req.questions == 0 then
-    DnsUpstream.query req
+fn matchesResponse : DnsMessage -> DnsMessage -> Bool
+fn matchesResponse req resp =
+  if not resp.header.isResponse || req.header.id != resp.header.id || opcodeToCode req.header.opcode != opcodeToCode resp.header.opcode || @array.len req.questions != 1 || @array.len resp.questions != 1 || resp.header.qdCount != 1 then false
   else
     let q = @array.at req.questions 0
-    let key = cacheKey q.name q.qtype
+    let r = @array.at resp.questions 0
+    normalizeDomainName q.name == normalizeDomainName r.name && recordTypeToCode q.qtype == recordTypeToCode r.qtype && recordClassToCode q.qclass == recordClassToCode r.qclass
+
+fn cachedExchange : DnsCacheHandle -> DnsMessage -> DnsMessage ! [DnsError] with { DnsUpstream, Clock, Async, Mut }
+fn cachedExchange h req =
+  if @array.len req.questions != 1 || req.header.isResponse then
+    dnsFail InvalidHeader 0 "expected a single DNS question"
+  else
+    let q = @array.at req.questions 0
+    let key = cacheKey q.name q.qtype ++ "|" ++ @int.toString (recordClassToCode q.qclass) ++ "|" ++ @int.toString (opcodeToCode req.header.opcode)
     match cacheLookup h key with
       | @option.Some cached ->
         makeResponse req RcodeNoError cached
       | @option.None ->
         let resp = DnsUpstream.query req
         let rh = resp.header
+        let _ = if matchesResponse req resp then () else dnsFail InvalidHeader 0 "mismatched DNS response"
         let _ =
           match rh.rcode with
             | RcodeNoError ->
-              if @array.len resp.answers > 0 then
+              if not rh.truncated && @array.len resp.answers > 0 then
                 cacheStore h key resp.answers
               else
                 ()
             | _ -> ()
         resp
 
-fn cachedResolve : DnsCacheHandle -> String -> RecordType -> Array ResourceRecord ! [DnsError] with { DnsUpstream, Clock, Async, Mut }
+fn transactionId : Array Int -> Int ! [DnsError]
+fn transactionId bytes =
+  if @array.len bytes != 2 then dnsFail ResolutionFailed 0 "missing transaction entropy"
+  else
+    match (@array.get bytes 0, @array.get bytes 1) with
+      | (@option.Some high, @option.Some low) -> high * 256 + low
+      | _ -> dnsFail ResolutionFailed 0 "missing transaction entropy"
+
+fn cachedResolve : DnsCacheHandle -> String -> RecordType -> Array ResourceRecord ! [DnsError] with { DnsUpstream, Clock, Async, Mut, PlatformRandom }
 fn cachedResolve h name qtype =
-  let req = makeQuery 1 name qtype
+  let bytes =
+    @crypto.osRandomBytes 2
+      |> catch
+        | @crypto.CryptoError { kind = _, message } -> dnsFail ResolutionFailed 0 message
+  let id = transactionId bytes
+  let req = makeQuery id name qtype
   let resp = cachedExchange h req
   let rh = resp.header
   match rh.rcode with
@@ -282,7 +304,7 @@ fn releaseCacheHandle : DnsCacheHandle -> Unit with { Async, Mut }
 fn releaseCacheHandle h =
   @semaphore.withPermits h.mu 1 (\() -> @mutableMap.clear h.entries)
 
-pub scoped layer CachedDnsResolverLayer : DnsResolver with { DnsUpstream, DnsCacheConfig, Clock, Async, Mut } = {
+pub scoped layer CachedDnsResolverLayer : DnsResolver with { DnsUpstream, DnsCacheConfig, Clock, Async, Mut, PlatformRandom } = {
   acquire = newCacheHandle
     (DnsCacheConfig.maxEntries ())
     (DnsCacheConfig.minTtlSec ())

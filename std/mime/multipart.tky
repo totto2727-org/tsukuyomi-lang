@@ -119,9 +119,34 @@ fn matchBoundaryTail s afterPos n =
   else
     (0, afterPos)
 
+fn retainMultipart : MultipartParser -> Int -> MultipartParser
+fn retainMultipart st pos =
+  MultipartParser {
+    boundary = st.boundary,
+    policy = st.policy,
+    phase = st.phase,
+    buffer = @str.sliceClamped st.buffer pos (@str.len st.buffer),
+    offset = st.offset + pos,
+    partsSeen = st.partsSeen,
+    emittedParts = st.emittedParts,
+    partBytes = st.partBytes,
+    curHeaders = st.curHeaders
+  }
+
+fn findBodyMarker : String -> String -> Int -> Int -> (Int, Int)
+fn findBodyMarker buf marker pos n =
+  let idx = findMpSubstr buf marker pos n
+  if idx < 0 then (-1, 0)
+  else
+    let size = @str.len marker
+    let (kind, _) = matchBoundaryTail buf (idx + size) n
+    if kind == 0 then findBodyMarker buf marker (idx + 1) n
+    else if idx > pos && @str.byteAtOr buf (idx - 1) (-1) == 13 then (idx - 1, size + 1)
+    else (idx, size)
+
 fn stepMultipart :
-  MultipartParser -> Bool -> MutableArray MultipartEvent -> MultipartParser ! [MimeError] with { Mut }
-fn stepMultipart st isEof out =
+  Int -> MultipartParser -> Bool -> MutableArray MultipartEvent -> MultipartParser ! [MimeError] with { Mut }
+fn stepMultipart pos st isEof out =
   let dashB = "--" ++ st.boundary
   let dashLen = @str.len dashB
   let buf = st.buffer
@@ -130,8 +155,13 @@ fn stepMultipart st isEof out =
     | MpClosed -> st
     | MpDone -> st
     | MpPreamble ->
-      let idx = findMpSubstr buf dashB 0 bn
-      if idx < 0 then
+      -- Include a partial opening delimiter when a preamble spans feeds.
+      let remaining = 65536 - st.offset
+      let stop = if remaining + dashLen < bn then remaining + dashLen else bn
+      let idx = findMpSubstr buf dashB pos stop
+      if idx < 0 && bn >= remaining + dashLen then
+        mimeErr MalformedMultipart st.offset "multipart preamble exceeds 65536 bytes"
+      else if idx < 0 then
         if isEof then
           if st.policy.strictClosing then
             mimeErr MissingBoundaryEnd st.offset "missing opening multipart boundary"
@@ -167,18 +197,18 @@ fn stepMultipart st isEof out =
             boundary = st.boundary,
             policy = st.policy,
             phase = MpPreamble,
-            buffer = @str.sliceClamped buf (idx + 1) bn,
-            offset = st.offset + idx + 1,
+            buffer = buf,
+            offset = st.offset,
             partsSeen = st.partsSeen,
             emittedParts = st.emittedParts,
             partBytes = 0,
             curHeaders = @array.empty ()
           }
-          stepMultipart nextSt isEof out
+          stepMultipart (idx + 1) nextSt isEof out
         else
           let (kind, nextPos) = matchBoundaryTail buf (idx + dashLen) bn
           if kind == (-1) && not isEof then
-            st
+            retainMultipart st idx
           else if kind == 2 then
             let _ = @mutableArray.push out EvComplete
             MultipartParser {
@@ -200,72 +230,68 @@ fn stepMultipart st isEof out =
                 boundary = st.boundary,
                 policy = st.policy,
                 phase = MpHeaders,
-                buffer = @str.sliceClamped buf nextPos bn,
-                offset = st.offset + nextPos,
+                buffer = buf,
+                offset = st.offset,
                 partsSeen = st.partsSeen + 1,
                 emittedParts = st.emittedParts,
                 partBytes = 0,
                 curHeaders = @array.empty ()
               }
-              stepMultipart nextSt isEof out
+              stepMultipart nextPos nextSt isEof out
           else
             mimeErr MalformedMultipart (st.offset + idx) "malformed opening boundary terminator"
     | MpHeaders ->
-      let (lineEnd, nextPos) = findLineEnd buf 0 bn
-      if lineEnd < 0 then
+      let (lineEnd, nextPos) = findLineEnd buf pos bn
+      if lineEnd - pos > 8192 || (lineEnd < 0 && bn - pos > 8193) || (lineEnd > pos && @array.len st.curHeaders >= 128) then
+        mimeErr MalformedMultipart st.offset "multipart header limit exceeded"
+      else if lineEnd < 0 then
         if isEof then
           mimeErr MalformedMultipart st.offset "unexpected EOF while reading part headers"
-        else st
-      else if lineEnd == 0 then
+        else retainMultipart st pos
+      else if lineEnd == pos then
         let _ = @mutableArray.push out (EvPartHeaders st.curHeaders)
         let nextSt = MultipartParser {
           boundary = st.boundary,
           policy = st.policy,
           phase = MpBody,
-          buffer = @str.sliceClamped buf nextPos bn,
-          offset = st.offset + nextPos,
+          buffer = buf,
+          offset = st.offset,
           partsSeen = st.partsSeen,
           emittedParts = st.emittedParts,
           partBytes = 0,
           curHeaders = @array.empty ()
         }
-        stepMultipart nextSt isEof out
+        stepMultipart nextPos nextSt isEof out
       else
-        let line = @str.sliceClamped buf 0 lineEnd
-        let hdr = parseHeaderLine line st.offset
+        let line = @str.sliceClamped buf pos lineEnd
+        let hdr = parseHeaderLine line (st.offset + pos)
         let nextHdrs = @array.push st.curHeaders hdr
         let nextSt = MultipartParser {
           boundary = st.boundary,
           policy = st.policy,
           phase = MpHeaders,
-          buffer = @str.sliceClamped buf nextPos bn,
-          offset = st.offset + nextPos,
+          buffer = buf,
+          offset = st.offset,
           partsSeen = st.partsSeen,
           emittedParts = st.emittedParts,
           partBytes = 0,
           curHeaders = nextHdrs
         }
-        stepMultipart nextSt isEof out
+        stepMultipart nextPos nextSt isEof out
     | MpBody ->
-      let crMarker = "\r\n" ++ dashB
       let lfMarker = "\n" ++ dashB
-      let idxCr = findMpSubstr buf crMarker 0 bn
-      let idxLf = findMpSubstr buf lfMarker 0 bn
       let (hitIdx, markerLen) =
-        if idxCr >= 0 && (idxLf < 0 || idxCr <= idxLf) then
-          (idxCr, @str.len crMarker)
-        else if idxLf >= 0 then
-          (idxLf, @str.len lfMarker)
-        else if @str.startsWith buf dashB then
-          (0, dashLen)
-        else
-          (-1, 0)
+        if st.partBytes == 0 && @str.sliceClamped buf pos (pos + dashLen) == dashB then
+          let (initialKind, _) = matchBoundaryTail buf (pos + dashLen) bn
+          if initialKind == 0 then findBodyMarker buf lfMarker pos bn
+          else (pos, dashLen)
+        else findBodyMarker buf lfMarker pos bn
       if hitIdx >= 0 then
         let (kind, nextPos) = matchBoundaryTail buf (hitIdx + markerLen) bn
         if kind == (-1) && not isEof then
-          st
+          retainMultipart st pos
         else if kind == 1 || kind == 2 then
-          let bodyChunk = @str.sliceClamped buf 0 hitIdx
+          let bodyChunk = @str.sliceClamped buf pos hitIdx
           let nextPartBytes = st.partBytes + @str.len bodyChunk
           if nextPartBytes > st.policy.maxPartBytes then
             mimeErr PartSizeExceeded (st.offset + hitIdx) "multipart part exceeds maxPartBytes"
@@ -295,43 +321,25 @@ fn stepMultipart st isEof out =
                 boundary = st.boundary,
                 policy = st.policy,
                 phase = MpHeaders,
-                buffer = @str.sliceClamped buf nextPos bn,
-                offset = st.offset + nextPos,
+                buffer = buf,
+                offset = st.offset,
                 partsSeen = st.partsSeen + 1,
                 emittedParts = st.emittedParts + 1,
                 partBytes = 0,
                 curHeaders = @array.empty ()
               }
-              stepMultipart nextSt isEof out
+              stepMultipart nextPos nextSt isEof out
         else
-          -- False positive match inside body: emit through hitIdx + 1 and keep scanning.
-          let safe = @str.sliceClamped buf 0 (hitIdx + 1)
-          let nextPartBytes = st.partBytes + @str.len safe
-          if nextPartBytes > st.policy.maxPartBytes then
-            mimeErr PartSizeExceeded (st.offset + hitIdx) "multipart part exceeds maxPartBytes"
-          else
-            let _ = @mutableArray.push out (EvPartChunk safe)
-            let nextSt = MultipartParser {
-              boundary = st.boundary,
-              policy = st.policy,
-              phase = MpBody,
-              buffer = @str.sliceClamped buf (hitIdx + 1) bn,
-              offset = st.offset + hitIdx + 1,
-              partsSeen = st.partsSeen,
-              emittedParts = st.emittedParts,
-              partBytes = nextPartBytes,
-              curHeaders = @array.empty ()
-            }
-            stepMultipart nextSt isEof out
+          mimeErr MalformedMultipart (st.offset + hitIdx) "incomplete boundary"
       else if isEof then
         if st.policy.strictClosing then
           mimeErr MissingBoundaryEnd st.offset "missing closing multipart boundary"
         else
-          let nextPartBytes = st.partBytes + bn
+          let nextPartBytes = st.partBytes + (bn - pos)
           if nextPartBytes > st.policy.maxPartBytes then
             mimeErr PartSizeExceeded st.offset "multipart part exceeds maxPartBytes"
           else
-            let _ = if bn > 0 then @mutableArray.push out (EvPartChunk buf) else ()
+            let _ = if bn > pos then @mutableArray.push out (EvPartChunk (@str.sliceClamped buf pos bn)) else ()
             let _ = @mutableArray.push out EvPartEnd
             let _ = @mutableArray.push out EvComplete
             MultipartParser {
@@ -348,10 +356,10 @@ fn stepMultipart st isEof out =
       else
         -- Keep enough trailing bytes so a boundary split across chunks is never missed.
         let guardLen = dashLen + 6
-        if bn > guardLen then
-          let emitLen = bn - guardLen
-          let safe = @str.sliceAt buf 0 emitLen
-          let nextPartBytes = st.partBytes + emitLen
+        let emitLen = bn - guardLen
+        if pos >= 0 && emitLen > pos && emitLen >= 0 && emitLen <= bn then
+          let safe = @str.sliceClamped buf pos emitLen
+          let nextPartBytes = st.partBytes + (emitLen - pos)
           if nextPartBytes > st.policy.maxPartBytes then
             mimeErr PartSizeExceeded st.offset "multipart part exceeds maxPartBytes"
           else
@@ -368,7 +376,7 @@ fn stepMultipart st isEof out =
               curHeaders = @array.empty ()
             }
         else
-          st
+          retainMultipart st pos
 
 pub fn multipartFeed : MultipartParser -> String -> (MultipartParser, Array MultipartEvent) ! [MimeError]
 pub fn multipartFeed st chunk =
@@ -393,7 +401,7 @@ pub fn multipartFeed st chunk =
       }
       @mut.withLocalMut (\() ->
         let out = @mutableArray.new ()
-        let nextSt = stepMultipart combined false out
+        let nextSt = stepMultipart 0 combined false out
         (nextSt, @mutableArray.toArray out))
 
 pub fn multipartFinish : MultipartParser -> (MultipartParser, Array MultipartEvent) ! [MimeError]
@@ -416,7 +424,7 @@ pub fn multipartFinish st =
     | _ ->
       @mut.withLocalMut (\() ->
         let out = @mutableArray.new ()
-        let finished = stepMultipart st true out
+        let finished = stepMultipart 0 st true out
         let closed = MultipartParser {
           boundary = finished.boundary,
           policy = finished.policy,

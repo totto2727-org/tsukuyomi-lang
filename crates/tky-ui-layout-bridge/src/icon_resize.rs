@@ -39,6 +39,11 @@ const CL_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
+// Bound each image, including the horizontal pass for mixed aspect ratios.
+fn within_pixel_budget(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) <= 4 * 1024 * 1024
+}
+
 fn valid_dim_u32(v: u32) -> bool {
     (MIN_DIM..=MAX_DIM).contains(&v)
 }
@@ -118,6 +123,9 @@ pub fn resize_rgba_premultiplied(
         || !valid_dim_u32(src_h)
         || !valid_dim_u32(dst_w)
         || !valid_dim_u32(dst_h)
+        || !within_pixel_budget(src_w, src_h)
+        || !within_pixel_budget(dst_w, src_h)
+        || !within_pixel_budget(dst_w, dst_h)
     {
         return None;
     }
@@ -130,24 +138,24 @@ pub fn resize_rgba_premultiplied(
         return None;
     }
 
-    let mut premul = Vec::with_capacity(sw.checked_mul(sh)?);
-    for chunk in src_rgba.chunks_exact(4) {
-        let a = f32::from(chunk[3]) / 255.0;
-        let r = (f32::from(chunk[0]) / 255.0) * a;
-        let g = (f32::from(chunk[1]) / 255.0) * a;
-        let b = (f32::from(chunk[2]) / 255.0) * a;
-        premul.push([r, g, b, a]);
-    }
-
+    let mut premul = Vec::with_capacity(sw);
     let h_taps = precompute_taps(sw, dw);
     let mut horiz = vec![[0.0f32; 4]; dw.checked_mul(sh)?];
-    for y in 0..sh {
-        let src_row = &premul[y * sw..(y + 1) * sw];
+    for (y, row) in src_rgba.chunks_exact(sw * 4).enumerate() {
+        premul.clear();
+        for chunk in row.chunks_exact(4) {
+            let a = f32::from(chunk[3]) / 255.0;
+            let r = (f32::from(chunk[0]) / 255.0) * a;
+            let g = (f32::from(chunk[1]) / 255.0) * a;
+            let b = (f32::from(chunk[2]) / 255.0) * a;
+            premul.push([r, g, b, a]);
+        }
+
         let dst_row = &mut horiz[y * dw..(y + 1) * dw];
         for (dst_px, tap) in dst_row.iter_mut().zip(h_taps.iter()) {
             let mut acc = [0.0f32; 4];
             for (offset, &w) in tap.weights.iter().enumerate() {
-                let s = src_row[tap.start + offset];
+                let s = premul[tap.start + offset];
                 acc[0] += s[0] * w;
                 acc[1] += s[1] * w;
                 acc[2] += s[2] * w;
@@ -665,6 +673,7 @@ pub fn decode_png_rgba8(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 let interlace = data[12];
                 if !valid_dim_u32(width)
                     || !valid_dim_u32(height)
+                    || !within_pixel_budget(width, height)
                     || bit_depth != 8
                     || compression != 0
                     || filter != 0
@@ -735,6 +744,9 @@ pub unsafe extern "C" fn tky_ui_icon_resize_rgba(
     ) else {
         return ERR_INVALID;
     };
+    if !within_pixel_budget(sw, sh) || !within_pixel_budget(dw, sh) || !within_pixel_budget(dw, dh) {
+        return ERR_INVALID;
+    }
     let Some(raw) = read_i64_slab(rgba_slab) else {
         return ERR_INVALID;
     };
@@ -780,6 +792,9 @@ pub unsafe extern "C" fn tky_ui_icon_resize_png(
     let (Some(dw), Some(dh)) = (valid_dim_i64(dst_w), valid_dim_i64(dst_h)) else {
         return ERR_INVALID;
     };
+    if !within_pixel_budget(dw, dh) {
+        return ERR_INVALID;
+    }
     let (Some(src), Some(dst)) = (read_c_str(src_path), read_c_str(dst_path)) else {
         return ERR_INVALID;
     };
@@ -816,6 +831,14 @@ mod tests {
     };
     use crate::test_support::{handle_test_guard, TestSlab};
     use std::ffi::CString;
+
+    #[test]
+    fn bounds_source_output_and_horizontal_pass() {
+        assert!(within_pixel_budget(2048, 2048));
+        assert!(!within_pixel_budget(8192, 8192));
+        assert!(resize_rgba_premultiplied(1, 1, &[0; 4], 8192, 8192).is_none());
+        assert!(resize_rgba_premultiplied(1, 8192, &[0; 32768], 8192, 1).is_none());
+    }
 
     fn white_disc_rgba(size: u32, radius: f32) -> Vec<u8> {
         let mut rgba = vec![0u8; (size * size * 4) as usize];

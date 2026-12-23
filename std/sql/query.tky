@@ -785,28 +785,29 @@ fn opToRlsAction op =
     | QDelete -> RlsDelete
 
 fn collectTablePolicies :
-  List SecurityPolicy ->
-  List TableScopeEntry ->
-  RlsAction ->
-  MutableArray SecurityPolicy ->
-  Unit with { Mut }
-fn collectTablePolicies policies scopes action out =
-  collectTablePoliciesScopes policies scopes action 0 (@list.len scopes) out
-
-fn collectTablePoliciesScopes :
-  List SecurityPolicy ->
-  List TableScopeEntry ->
-  RlsAction ->
-  Int -> Int ->
-  MutableArray SecurityPolicy ->
-  Unit with { Mut }
-fn collectTablePoliciesScopes policies scopes action i n out =
-  if i < 0 || i >= n || i >= @list.len scopes then ()
+  List SecurityPolicy -> List TableScopeEntry -> RlsAction -> Int ->
+  MutableArray (SecurityPolicy, TableScopeEntry) -> Unit ! [SqlError] with { Mut }
+fn collectTablePolicies policies scopes action i out =
+  if i < 0 || i >= @list.len scopes then ()
   else
-    let entry : TableScopeEntry = @list.at scopes i
-    let matched = findTablePolicies policies entry.tableDef.name action
-    let _ = appendPoliciesLoop matched 0 (@list.len matched) out
-    collectTablePoliciesScopes policies scopes action (i + 1) n out
+    let entry = @list.at scopes i
+    let before = @mutableArray.len out
+    let protected = collectScopePolicies policies entry action 0 out
+    if protected && before == @mutableArray.len out then
+      raise (SqlError { message = "no applicable policy for " ++ entry.tableDef.name })
+    else collectTablePolicies policies scopes action (i + 1) out
+
+fn collectScopePolicies :
+  List SecurityPolicy -> TableScopeEntry -> RlsAction -> Int ->
+  MutableArray (SecurityPolicy, TableScopeEntry) -> Bool with { Mut }
+fn collectScopePolicies policies entry action i out =
+  if i < 0 || i >= @list.len policies then false
+  else
+    let p = @list.at policies i
+    let applies = p.table == entry.tableDef.name
+    let _ = if applies && rlsActionMatches p.action action then @mutableArray.push out (p, entry) else ()
+    let more = collectScopePolicies policies entry action (i + 1) out
+    applies || more
 
 fn appendPoliciesLoop : List SecurityPolicy -> Int -> Int -> MutableArray SecurityPolicy -> Unit with { Mut }
 fn appendPoliciesLoop xs i n out =
@@ -937,7 +938,7 @@ fn compileWheres ctx wheres i n qualifyCols out =
 
 fn compilePoliciesWhere :
   CompileCtx ->
-  List SecurityPolicy ->
+  List (SecurityPolicy, TableScopeEntry) ->
   Int -> Int ->
   Bool ->
   Int ->
@@ -948,9 +949,10 @@ fn compilePoliciesWhere :
 fn compilePoliciesWhere ctx policies i n qualifyCols curOff clausesOut slotTypesOut namesOut =
   if i < 0 || i >= n || i >= @list.len policies then curOff
   else
-    let p : SecurityPolicy = @list.at policies i
+    let (p, entry) = @list.at policies i
+    let scoped = CompileCtx { dialect = ctx.dialect, schema = ctx.schema, scopes = [entry], nextParamNum = ctx.nextParamNum, bindOrder = ctx.bindOrder }
     let _ = validateExprOrRaise p.predicate
-    let (pSql, _, _) = compileNodeSql ctx p.predicate.root curOff qualifyCols
+    let (pSql, _, _) = compileNodeSql scoped p.predicate.root curOff qualifyCols
     let _ = @mutableArray.push clausesOut pSql
     let _ = @mutableArray.push namesOut p.name
     let pLen = @array.len p.predicate.slotTypes
@@ -1062,7 +1064,7 @@ pub fn compileQuerySkeleton dialect schema extraPolicies sk =
     let allPoliciesMut = @mutableArray.fromList schema.policies
     let _ = appendPoliciesLoop extraPolicies 0 (@list.len extraPolicies) allPoliciesMut
     let matchedPoliciesMut = @mutableArray.new ()
-    let _ = collectTablePolicies (@mutableArray.toList allPoliciesMut) scopes (opToRlsAction sk.op) matchedPoliciesMut
+    let _ = collectTablePolicies (@mutableArray.toList allPoliciesMut) scopes (opToRlsAction sk.op) 0 matchedPoliciesMut
     let matchedPolicies = @mutableArray.toList matchedPoliciesMut
     let querySlotCount = @array.len sk.querySlotTypes
     let expectedTypesMut = @mutableArray.fromArray sk.querySlotTypes
@@ -1408,21 +1410,25 @@ fn tokenizeRawSql s i n out =
   if i >= n then ()
   else
     let b = @str.byteAtOr s i (-1)
-    if b == 59 then
+    if b == 45 || b == 47 || b == 96 || b == 91 || b == 0 then
+      raise (SqlError { message = "unsupported raw SQL syntax" })
+    else if b == 59 then
       raise (SqlError { message = "rawQueryValidated rejects multi-statement `;` token" })
     else if b == 39 then
       let next = skipSingleQuoted s (i + 1) n
+      let _ = @mutableArray.push out "'"
       tokenizeRawSql s next n out
     else if b == 34 then
       let endIdx = findClosingByte s 34 (i + 1) n
-      let _ = @mutableArray.push out (@str.sliceClamped s (i + 1) endIdx)
+      let _ = if endIdx >= n then raise (SqlError { message = "unterminated quoted identifier" }) else ()
+      let _ = @mutableArray.push out (@str.sliceClamped s i (endIdx + 1))
       tokenizeRawSql s (endIdx + 1) n out
     else if isIdentChar b then
       let endIdx = scanIdentEnd s i n
       let _ = @mutableArray.push out (@str.sliceClamped s i endIdx)
       tokenizeRawSql s endIdx n out
-    else if b == 46 then
-      let _ = @mutableArray.push out "."
+    else if b == 46 || b == 44 || b == 40 || b == 41 then
+      let _ = @mutableArray.push out (@str.sliceClamped s i (i + 1))
       tokenizeRawSql s (i + 1) n out
     else
       tokenizeRawSql s (i + 1) n out
@@ -1455,15 +1461,19 @@ fn checkTableToken schema raw =
     | Some _ -> ()
     | None -> raise (SqlError { message = "rawQueryValidated rejected unknown table `" ++ name ++ "`" })
 
-fn checkRawTokensLoop : DbSchema -> Array String -> Int -> Int -> Unit ! [SqlError]
-fn checkRawTokensLoop schema toks i n =
+fn checkRawTokensLoop : DbSchema -> Array String -> Int -> Int -> Bool -> Unit ! [SqlError]
+fn checkRawTokensLoop schema toks i n inFrom =
   if i < 0 || i >= n || i >= @array.len toks then ()
   else
     let t = @array.at toks i
     let tl = toLowerAscii t
+    let tableNext = tl == "from" || tl == "join" || tl == "into" || tl == "update"
     let _ =
-      if (tl == "from" || tl == "join" || tl == "into" || tl == "update") && i + 1 < n && i + 1 < @array.len toks then
-        checkTableToken schema (@array.at toks (i + 1))
+      if inFrom && t == "," then
+        raise (SqlError { message = "use explicit JOIN in validated SQL" })
+      else if tableNext then
+        if i + 1 >= n || i + 1 >= @array.len toks then raise (SqlError { message = "missing table name" })
+        else checkTableToken schema (@array.at toks (i + 1))
       else if t == "." && i > 0 && i - 1 < @array.len toks && i + 1 < n && i + 1 < @array.len toks then
         let tblName = stripQuotes (@array.at toks (i - 1))
         let colName = stripQuotes (@array.at toks (i + 1))
@@ -1475,7 +1485,7 @@ fn checkRawTokensLoop schema toks i n =
           | None ->
             raise (SqlError { message = "rawQueryValidated rejected unknown table qualifier `" ++ tblName ++ "`" })
       else ()
-    checkRawTokensLoop schema toks (i + 1) n
+    checkRawTokensLoop schema toks (i + 1) n (inFrom || tl == "from")
 
 pub fn validateRawSqlIdentifiers : DbSchema -> String -> Unit ! [SqlError]
 pub fn validateRawSqlIdentifiers schema sql =
@@ -1484,7 +1494,10 @@ pub fn validateRawSqlIdentifiers schema sql =
       let toksMut = @mutableArray.new ()
       let _ = tokenizeRawSql sql 0 (@str.len sql) toksMut
       @mutableArray.toArray toksMut)
-  checkRawTokensLoop schema toks 0 (@array.len toks)
+  let op = toLowerAscii (@array.getOr toks 0 "")
+  if op == "select" || op == "update" || op == "insert" || op == "delete" then
+    checkRawTokensLoop schema toks 0 (@array.len toks) false
+  else raise (SqlError { message = "unsupported raw SQL statement" })
 
 pub fn rawQueryValidated : DbSchema -> String -> List SqlParam -> (SqlRow -> a ! [SqlError]) -> List a ! [SqlError] with { SqlClient }
 pub fn rawQueryValidated schema sql params dec =

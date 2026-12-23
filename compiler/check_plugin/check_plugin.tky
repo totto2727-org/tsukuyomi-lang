@@ -154,7 +154,7 @@ fn extractAllQuoted s i n baseDir lineNo out =
       if @str.len raw > 0 then
         @mutableArray.push out (PluginDecl {
           rawPath = raw,
-          resolvedPath = resolvePluginPath baseDir raw,
+          resolvedPath = if @str.len raw > 4096 then "" else resolvePluginPath baseDir raw,
           kind = classifyPluginKind raw,
           line = lineNo
         })
@@ -372,44 +372,65 @@ fn shouldSkipPluginDir name =
     || name == "target"
     || name == "node_modules"
 
-fn collectPluginFilesLoop : String -> String -> List String -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
-fn collectPluginFilesLoop rootDir relDir entries i n out =
+fn readPluginFile : String -> Int -> String ! [IoError] with { Fs }
+fn readPluginFile path limit =
+  let stat = @fs.lstat path
+  let size = @array.getOr stat 2 (-1)
+  if @array.getOr stat 1 0 != 1 || size < 0 || size > limit then
+    raise (IoError { message = "expected a bounded regular plugin file: " ++ path })
+  else
+    let content = @fs.readFile path
+    if @str.len content != size then
+      raise (IoError { message = "plugin file changed while reading: " ++ path })
+    else content
+
+fn collectPluginFilesLoop : String -> String -> List String -> Int -> Int -> Int -> MutableArray String -> Unit ! [IoError] with { Fs, Mut }
+fn collectPluginFilesLoop rootDir relDir entries i n depth out =
   if i < 0 || i >= n || i >= @list.len entries then ()
   else
     let name = @list.at entries i
     let rel = if @str.len relDir == 0 then name else relDir ++ "/" ++ name
     let full = rootDir ++ "/" ++ rel
+    let kind = @array.getOr (@fs.lstat full) 1 0
     let _ =
-      if @fs.isDir full then
+      if kind == 2 then
         if shouldSkipPluginDir name then ()
+        else if depth >= 32 then raise (IoError { message = "plugin directory nesting limit exceeded" })
         else
           let sub = @fs.listDir full
-          collectPluginFilesLoop rootDir rel sub 0 (@list.len sub) out
+          collectPluginFilesLoop rootDir rel sub 0 (@list.len sub) (depth + 1) out
+      else if kind != 1 then
+        raise (IoError { message = "unexpected plugin directory entry: " ++ rel })
       else if name == "tky.mod" || name == "tky.pkg" || @str.endsWith name ".tky" then
-        @mutableArray.push out rel
+        if @mutableArray.len out >= 4096 then raise (IoError { message = "plugin file count limit exceeded" })
+        else @mutableArray.push out rel
       else
         ()
-    collectPluginFilesLoop rootDir relDir entries (i + 1) n out
+    collectPluginFilesLoop rootDir relDir entries (i + 1) n depth out
 
 fn appendTaggedFiles : String -> MutableArray String -> Int -> Int -> MutableBuffer -> Unit ! [IoError] with { Fs, Mut }
 fn appendTaggedFiles pluginDir files i n buf =
   if i < 0 || i >= n || i >= @mutableArray.len files then ()
   else
     let rel = @mutableArray.at files i
-    let content = @fs.readFile (pluginDir ++ "/" ++ rel)
+    let content = readPluginFile (pluginDir ++ "/" ++ rel) 8388608
+    let _ =
+      if @mutableBuffer.len buf + @str.len content > 33554432 then
+        raise (IoError { message = "plugin source size limit exceeded" })
+      else ()
     let _ = @mutableBuffer.pushStr buf ("file:" ++ @int.toString (@str.len rel) ++ ":" ++ rel ++ "\n")
     let _ = @mutableBuffer.pushStr buf ("body:" ++ @int.toString (@str.len content) ++ ":" ++ content ++ "\n")
     appendTaggedFiles pluginDir files (i + 1) n buf
 
 pub fn computePluginContentSha256 : String -> String -> Result String String ! [IoError] with { Fs }
 pub fn computePluginContentSha256 pluginDir compilerVersion =
-  if not (@fs.exists pluginDir) || not (@fs.isDir pluginDir) then
+  if @array.getOr (@fs.lstat pluginDir) 1 0 != 2 then
     Err ("plugin directory does not exist: " ++ pluginDir)
   else
     @mut.withLocalMut (\() ->
       let files = @mutableArray.new ()
       let topEntries = @fs.listDir pluginDir
-      let _ = collectPluginFilesLoop pluginDir "" topEntries 0 (@list.len topEntries) files
+      let _ = collectPluginFilesLoop pluginDir "" topEntries 0 (@list.len topEntries) 0 files
       let _ = sortStrLoop files 1 (@mutableArray.len files)
       let buf = @mutableBuffer.new ()
       let _ = @mutableBuffer.pushStr buf ("tky-check-plugin-v1|compiler=" ++ compilerVersion ++ "|tag=" ++ @cache.hashString compilerVersion ++ "\n")
@@ -449,7 +470,7 @@ fn readCachedEntrySymbol metaPath expectedSha =
   if not (@fs.exists metaPath) then
     ""
   else
-    match @json.parse (@fs.readFile metaPath) with
+    match @json.parse (readPluginFile metaPath 1048576) with
       | @json.JOk j ->
         if @json.objGetStr j "content_sha256" "" == expectedSha then
           @json.objGetStr j "export_symbol" ""
@@ -457,7 +478,7 @@ fn readCachedEntrySymbol metaPath expectedSha =
           ""
       | @json.JErr _ -> ""
 
-fn compilePluginToWasm : String -> String -> String -> String -> Result (String, String, Int) String ! [IoError] with { Fs, Env }
+fn compilePluginToWasm : String -> String -> String -> String -> Result (String, String, Int) String ! [IoError] with { Fs, Env, Async }
 fn compilePluginToWasm pluginDir stageDir outWasmPath compilerVersion =
   let _ = compilerVersion
   @mut.withLocalMut (\() ->
@@ -471,7 +492,7 @@ fn compilePluginToWasm pluginDir stageDir outWasmPath compilerVersion =
       else
         let _ = @fs.mkdirAll stageDir
         let stagedWasm = @wgen.emitWasmProjectWithWs mirProg checked stageDir
-        let wasmBytes = @fs.readFile stagedWasm
+        let wasmBytes = readPluginFile stagedWasm 33554432
         let binCheck = validateWasmSandbox wasmBytes
         if not binCheck.ok then
           Err ("plugin sandbox rejected wasm binary: " ++ joinStrings binCheck.violations "; ")
@@ -481,14 +502,27 @@ fn compilePluginToWasm pluginDir stageDir outWasmPath compilerVersion =
     ) |> catch
       | IoError { message } -> Err ("plugin compile failed: " ++ message))
 
-pub fn preparePlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Clock }
+pub fn preparePlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Clock, Async }
 pub fn preparePlugin workspaceRoot decl compilerVersion =
+  let raw = decl.rawPath
+  let rel = if @str.startsWith raw "./" then @str.sliceClamped raw 2 (@str.len raw) else raw
+  let directory =
+    match decl.kind with
+      | PluginPrebuiltWasm -> false
+      | PluginTkyDir -> true
+  if not (@pkg.hasRegularEntry workspaceRoot rel directory) || decl.resolvedPath != resolvePluginPath workspaceRoot rel then
+    Err "expected a regular plugin file or directory inside the workspace"
+  else
+    prepareLocalPlugin workspaceRoot decl compilerVersion
+
+fn prepareLocalPlugin : String -> PluginDecl -> String -> Result PreparedPlugin String ! [IoError] with { Fs, Env, Clock, Async }
+fn prepareLocalPlugin workspaceRoot decl compilerVersion =
   match decl.kind with
     | PluginPrebuiltWasm ->
       if not (@fs.exists decl.resolvedPath) then
         Err ("prebuilt plugin wasm not found: " ++ decl.resolvedPath)
       else
-        let wasmBytes = @fs.readFile decl.resolvedPath
+        let wasmBytes = readPluginFile decl.resolvedPath 33554432
         let check = validateWasmSandbox wasmBytes
         if not check.ok then
           Err ("prebuilt plugin sandbox rejected: " ++ joinStrings check.violations "; ")
@@ -514,7 +548,7 @@ pub fn preparePlugin workspaceRoot decl compilerVersion =
           let metaPath = cacheDir ++ "/" ++ digest ++ ".meta.json"
           let cachedSym = readCachedEntrySymbol metaPath digest
           if @str.len cachedSym > 0 && @fs.exists wasmPath then
-            let wasmBytes = @fs.readFile wasmPath
+            let wasmBytes = readPluginFile wasmPath 33554432
             let check = validateWasmSandbox wasmBytes
             if not check.ok then
               Err ("cached plugin sandbox rejected: " ++ joinStrings check.violations "; ")
@@ -568,7 +602,17 @@ pub fn generateSandboxRunnerMjs () =
       @mutableBuffer.pushByte b 10
     let _ = wl "// Sandboxed pure-sync zero-I/O wasm-core check plugin runner (zero JSPI)"
     let _ = wl "import { readFileSync } from \"node:fs\";"
-    let _ = wl "const [wasmPath, entrySymbol, inputJsonPath] = process.argv.slice(2);"
+    let _ = wl "import { spawnSync } from \"node:child_process\";"
+    let _ = wl "if (process.argv[2] !== '--run-plugin') {"
+    let _ = wl "  const child = spawnSync(process.execPath, ["
+    let _ = wl "    '--max-old-space-size=128', '--wasm-max-mem-pages=4096', '--wasm-max-table-size=65536',"
+    let _ = wl "    process.argv[1], '--run-plugin', ...process.argv.slice(2)"
+    let _ = wl "  ], { timeout: 10000, killSignal: 'SIGKILL', maxBuffer: 8388608 });"
+    let _ = wl "  if (child.error) throw child.error;"
+    let _ = wl "  if (child.status !== 0) throw new Error(child.stderr.toString() || 'plugin terminated');"
+    let _ = wl "  process.stdout.write(child.stdout);"
+    let _ = wl "} else {"
+    let _ = wl "const [wasmPath, entrySymbol, inputJsonPath] = process.argv.slice(3);"
     let _ = wl "const wasmBytes = readFileSync(wasmPath);"
     let _ = wl "const inputJson = readFileSync(inputJsonPath, \"utf8\");"
     let _ = wl "const wasmMod = new WebAssembly.Module(wasmBytes);"
@@ -626,6 +670,7 @@ pub fn generateSandboxRunnerMjs () =
     let _ = wl "  const kind = view.getUint32(ptr + 8, true);"
     let _ = wl "  if (kind !== TKY_OBJ_STRING) return \"\";"
     let _ = wl "  const len = view.getUint32(ptr + 16, true);"
+    let _ = wl "  if (len > 4194304) throw new Error('plugin output limit exceeded');"
     let _ = wl "  return utf8Dec.decode(new Uint8Array(mem.buffer, ptr + 20, len));"
     let _ = wl "}"
     let _ = wl "const fn = rtExports[entrySymbol];"
@@ -654,6 +699,7 @@ pub fn generateSandboxRunnerMjs () =
     let _ = wl "if (status !== TKY_DONE_OK) throw new Error(`plugin trapped with status ${status}`);"
     let _ = wl "const live = rtExports.tky_live_allocations();"
     let _ = wl "process.stdout.write(JSON.stringify({ live_allocations: Number(live), output: outText }));"
+    let _ = wl "}"
     @mutableBuffer.toString b)
 
 fn findNodeBin : Unit -> String with { Fs, Env }
@@ -711,7 +757,7 @@ pub fn executePreparedPlugin workspaceRoot prep snap =
 
 fn runDeclsLoop :
   String -> Array PluginDecl -> Int -> Int -> PluginInputSnapshot -> String ->
-  MutableArray PluginRunResult -> Result (Array PluginRunResult) String ! [IoError] with { Fs, Env, Proc, Clock, Mut }
+  MutableArray PluginRunResult -> Result (Array PluginRunResult) String ! [IoError] with { Fs, Env, Proc, Clock, Mut, Async }
 fn runDeclsLoop workspaceRoot decls i n snap compilerVersion out =
   if i < 0 || i >= n || i >= @array.len decls then
     Ok (@mutableArray.toArray out)
@@ -725,13 +771,13 @@ fn runDeclsLoop workspaceRoot decls i n snap compilerVersion out =
             let _ = @mutableArray.push out res
             runDeclsLoop workspaceRoot decls (i + 1) n snap compilerVersion out
 
-pub fn runWorkspacePlugins : String -> String -> String -> Array String -> String -> Result (Array PluginRunResult) String ! [IoError] with { Fs, Env, Proc, Clock, Mut }
+pub fn runWorkspacePlugins : String -> String -> String -> Array String -> String -> Result (Array PluginRunResult) String ! [IoError] with { Fs, Env, Proc, Clock, Mut, Async }
 pub fn runWorkspacePlugins workspaceRoot file src imports compilerVersion =
   let modPath = workspaceRoot ++ "/tky.mod"
   if not (@fs.exists modPath) then
     Ok (@array.empty ())
   else
-    let decls = parseCheckPluginsWithBase workspaceRoot (@fs.readFile modPath)
+    let decls = parseCheckPluginsWithBase workspaceRoot (readPluginFile modPath 1048576)
     if @array.len decls == 0 then
       Ok (@array.empty ())
     else

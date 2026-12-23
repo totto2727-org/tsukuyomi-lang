@@ -1,29 +1,12 @@
 -- HTTP transport bridge (unary, batch, SSE streaming), RpcTransport capability, and Scope-bound client helpers
 
-fn mergeMissingHeaders : Map String String -> Map String String -> Map String String
-fn mergeMissingHeaders base extra =
-  let ks = @map.keys extra
-  mergeMissingHeadersLoop base extra ks 0 (@list.len ks)
-
-fn mergeMissingHeadersLoop : Map String String -> Map String String -> List String -> Int -> Int -> Map String String
-fn mergeMissingHeadersLoop dst src ks i n =
-  if i < 0 || i >= n || i >= @list.len ks then dst
-  else
-    let k = @list.at ks i
-    let lk = @http_server.asciiLower k
-    let nextDst =
-      match @http_server.headerGet dst lk with
-        | @option.Some _ -> dst
-        | @option.None -> @map.set dst lk (@map.getOr src k "")
-    mergeMissingHeadersLoop nextDst src ks (i + 1) n
-
 fn attachRequestHeaders : RpcRequest -> Map String String -> RpcRequest
 fn attachRequestHeaders req httpHeaders =
   RpcRequest {
     id = req.id,
     tag = req.tag,
     payload = req.payload,
-    headers = mergeMissingHeaders req.headers httpHeaders
+    headers = httpHeaders
   }
 
 fn rpcErrorToHttp : RpcError -> @http_server.HttpServerError
@@ -55,6 +38,9 @@ fn handleHttpRpcBatch rpcRouter httpReq =
     match decodeBatchRequest httpReq.body with
       | @result.Ok decoded -> decoded
       | @result.Err err -> raise (rpcErrorToHttp err)
+  let _ =
+    if @array.len batchReq.requests > 100 then raise (@http_server.httpError @http_server.BadRequest "RPC batch exceeds 100 requests")
+    else ()
   let enrichedReqs = @array.map (\item -> attachRequestHeaders item httpReq.headers) batchReq.requests
   let batchResp =
     rpcDispatchBatch rpcRouter (RpcBatchRequest { requests = enrichedReqs })
@@ -63,7 +49,7 @@ fn handleHttpRpcBatch rpcRouter httpReq =
           raise (rpcErrorToHttp (RpcError { kind = kind, code = code, message = message }))
   @http_server.responseJson 200 (encodeBatchResponse batchResp)
 
-fn handleHttpRpcStream : RpcRouter -> @http_server.HttpRequest -> @http_server.HttpResponse ! [@http_server.HttpServerError]
+fn handleHttpRpcStream : RpcRouter -> @http_server.HttpRequest -> @http_server.HttpResponse ! [@http_server.HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn handleHttpRpcStream rpcRouter httpReq =
   let rpcReq =
     match decodeRequest httpReq.body with
@@ -85,6 +71,7 @@ pub fn rpcHttpRouter basePath rpcRouter =
     else
       basePath
   @http_server.routerEmpty ()
+    |> (\r -> @http_server.routerUse r (@http_server.bodyLimitMiddleware 1048576))
     |> (\r -> @http_server.routerPost r normBase (@http_server.HttpHandler (\httpReq -> handleHttpRpcUnary rpcRouter httpReq)))
     |> (\r -> @http_server.routerPost r (normBase ++ "/batch") (@http_server.HttpHandler (\httpReq -> handleHttpRpcBatch rpcRouter httpReq)))
     |> (\r -> @http_server.routerPost r (normBase ++ "/stream") (@http_server.HttpHandler (\httpReq -> handleHttpRpcStream rpcRouter httpReq)))
@@ -172,12 +159,31 @@ fn sendUnaryImpl rpcReq =
   else
     orRaise (decodeResponse hBody)
 
+fn sharedBatchHeaders : Array RpcRequest -> Int -> Map String String -> Map String String
+fn sharedBatchHeaders requests i headers =
+  if i < 0 || i >= @array.len requests then headers
+  else
+    let item = @array.at requests i
+    let common = retainCommonHeaders headers item.headers (@map.keys headers) 0 (@map.empty ())
+    sharedBatchHeaders requests (i + 1) common
+
+fn retainCommonHeaders : Map String String -> Map String String -> List String -> Int -> Map String String -> Map String String
+fn retainCommonHeaders base other keys i acc =
+  if i < 0 || i >= @list.len keys then acc
+  else
+    let key = @list.at keys i
+    let value = @map.getOr base key ""
+    let next = if @map.has other key && @map.getOr other key "" == value then @map.set acc key value else acc
+    retainCommonHeaders base other keys (i + 1) next
+
 fn sendBatchImpl : RpcBatchRequest -> RpcBatchResponse ! [RpcError] with { @http_server.HttpServer, @otel.Tracer }
 fn sendBatchImpl batchReq =
   if @array.len batchReq.requests == 0 then
     raise (rpcError BatchEmpty "RPC batch request must not be empty")
   else
-    let hdrs0 = @map.fromList [("content-type", "application/json; charset=utf-8")]
+    let first = @array.at batchReq.requests 0
+    let common = sharedBatchHeaders batchReq.requests 1 first.headers
+    let hdrs0 = @map.set common "content-type" "application/json; charset=utf-8"
     let hdrs = injectActiveTraceHeaders hdrs0
     let httpReq = @http_server.makeRequest @http_server.POST "/rpc/batch" hdrs (encodeBatchRequest batchReq)
     let httpResp =
@@ -215,7 +221,9 @@ fn sendStreamImpl st rpcReq =
       | @result.Err err ->
         let _ = @semaphore.withPermits st.mu 1 (\() -> @mutableSet.remove st.openStreams rpcReq.id)
         raise err
-      | @result.Ok frames -> @stream.fromArray frames
+      | @result.Ok frames ->
+        let _ = @semaphore.withPermits st.mu 1 (\() -> @mutableSet.remove st.openStreams rpcReq.id)
+        @stream.fromArray frames
 
 fn activeStreamsImpl : TransportState -> Int with { Async, Mut }
 fn activeStreamsImpl st =

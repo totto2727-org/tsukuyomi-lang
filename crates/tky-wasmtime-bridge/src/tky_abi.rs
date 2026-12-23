@@ -598,6 +598,83 @@ pub async fn encode_str_list<T: Send + 'static>(
     Ok(list_ptr as u32)
 }
 
+// Charge every occurrence, including aliases, before reserving or copying.
+// Field slots bound JSON structure and scalar output separately from text.
+const MAX_DECODE_FIELDS: u32 = 65_536;
+const MAX_DECODE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+struct DecodeBudget {
+    fields_left: u32,
+    bytes_left: usize,
+    path: Vec<u32>,
+}
+
+fn offset(ptr: u32, bytes: u32) -> Result<u32, BridgeError> {
+    ptr.checked_add(bytes)
+        .ok_or_else(|| BridgeError::runtime_trap("guest object offset overflow"))
+}
+
+impl DecodeBudget {
+    fn new() -> Self {
+        Self {
+            fields_left: MAX_DECODE_FIELDS,
+            bytes_left: MAX_DECODE_TEXT_BYTES,
+            path: Vec::new(),
+        }
+    }
+
+    fn fields<T: 'static>(
+        &mut self,
+        store: impl AsContext<Data = T>,
+        memory: Memory,
+        ptr: u32,
+    ) -> Result<u32, BridgeError> {
+        let len = read_u32_le(store.as_context(), memory, offset(ptr, 16)?)?;
+        self.fields_left = self
+            .fields_left
+            .checked_sub(len)
+            .ok_or_else(|| BridgeError::runtime_trap("guest field limit exceeded"))?;
+        let end = offset(ptr, 24 + len * 16)?;
+        if end as usize > memory.data_size(store) {
+            return Err(BridgeError::runtime_trap(
+                "guest fields outside linear memory",
+            ));
+        }
+        Ok(len)
+    }
+
+    fn text<T: 'static>(
+        &mut self,
+        store: impl AsContext<Data = T>,
+        memory: Memory,
+        ptr: u32,
+        buffer: bool,
+    ) -> Result<String, BridgeError> {
+        let len = read_u32_le(store.as_context(), memory, offset(ptr, 16)?)? as usize;
+        let start = if buffer {
+            let data = read_u32_le(store.as_context(), memory, offset(ptr, 24)?)?;
+            if data == 0 {
+                return Ok(String::new());
+            }
+            data
+        } else {
+            offset(ptr, 20)?
+        };
+        let bytes = memory
+            .data(store.as_context())
+            .get(start as usize..)
+            .and_then(|tail| tail.get(..len))
+            .ok_or_else(|| BridgeError::runtime_trap("guest text outside linear memory"))?;
+        let limit = || BridgeError::runtime_trap("guest text limit exceeded");
+        if len > self.bytes_left {
+            return Err(limit());
+        }
+        let text = String::from_utf8_lossy(bytes);
+        self.bytes_left = self.bytes_left.checked_sub(text.len()).ok_or_else(limit)?;
+        Ok(text.into_owned())
+    }
+}
+
 pub fn decode_str_list<T: 'static>(
     store: impl AsContext<Data = T>,
     memory: Memory,
@@ -606,21 +683,20 @@ pub fn decode_str_list<T: 'static>(
     if list_ptr == 0 {
         return Ok(Vec::new());
     }
-    let len = read_u32_le(store.as_context(), memory, list_ptr.wrapping_add(16))?;
+    let mut budget = DecodeBudget::new();
+    let len = budget.fields(store.as_context(), memory, list_ptr)?;
     let mut out = Vec::with_capacity(len as usize);
     for idx in 0..len {
-        let elem = read_val(
-            store.as_context(),
-            memory,
-            list_ptr.wrapping_add(24 + idx * 16),
-        )?;
+        let elem = read_val(store.as_context(), memory, list_ptr + 24 + idx * 16)?;
         if elem.tag == TKY_TAG_OBJ && elem.val != 0 {
             let p = elem.val as u32;
-            let kind = read_u32_le(store.as_context(), memory, p.wrapping_add(8))?;
+            let kind = read_u32_le(store.as_context(), memory, offset(p, 8)?)?;
             if kind == TKY_OBJ_STRING {
-                out.push(read_str_obj(store.as_context(), memory, p)?);
+                out.push(budget.text(store.as_context(), memory, p, false)?);
             } else {
-                out.push(decode_val_to_json(store.as_context(), memory, elem, 0)?.to_string());
+                out.push(
+                    decode_json(store.as_context(), memory, elem, 0, &mut budget)?.to_string(),
+                );
             }
         } else if elem.tag == TKY_TAG_INT {
             out.push(elem.val.to_string());
@@ -637,6 +713,16 @@ pub fn decode_val_to_json<T: 'static>(
     v: TkyVal,
     depth: u32,
 ) -> Result<JsonValue, BridgeError> {
+    decode_json(store, memory, v, depth, &mut DecodeBudget::new())
+}
+
+fn decode_json<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    v: TkyVal,
+    depth: u32,
+    budget: &mut DecodeBudget,
+) -> Result<JsonValue, BridgeError> {
     if depth > 64 {
         return Ok(json!({"_truncated": true}));
     }
@@ -649,72 +735,42 @@ pub fn decode_val_to_json<T: 'static>(
             if ptr == 0 {
                 return Ok(JsonValue::Null);
             }
-            let kind = read_u32_le(store.as_context(), memory, ptr.wrapping_add(8))?;
-            let obj_tag = read_u32_le(store.as_context(), memory, ptr.wrapping_add(12))?;
+            let kind = read_u32_le(store.as_context(), memory, offset(ptr, 8)?)?;
+            let obj_tag = read_u32_le(store.as_context(), memory, offset(ptr, 12)?)?;
             match kind {
-                TKY_OBJ_STRING => Ok(JsonValue::String(read_str_obj(
+                TKY_OBJ_STRING | TKY_OBJ_MUTABLE_BUFFER => Ok(JsonValue::String(budget.text(
                     store.as_context(),
                     memory,
                     ptr,
+                    kind == TKY_OBJ_MUTABLE_BUFFER,
                 )?)),
-                TKY_OBJ_LIST | TKY_OBJ_TUPLE => {
-                    let len = read_u32_le(store.as_context(), memory, ptr.wrapping_add(16))?;
-                    let mut arr = Vec::with_capacity(len as usize);
-                    for i in 0..len {
-                        let field =
-                            read_val(store.as_context(), memory, ptr.wrapping_add(24 + i * 16))?;
-                        arr.push(decode_val_to_json(
-                            store.as_context(),
-                            memory,
-                            field,
-                            depth + 1,
-                        )?);
+                TKY_OBJ_LIST | TKY_OBJ_TUPLE | TKY_OBJ_ERROR | TKY_OBJ_RECORD | TKY_OBJ_ADT => {
+                    if budget.path.contains(&ptr) {
+                        return Err(BridgeError::runtime_trap("cyclic guest value"));
                     }
-                    Ok(JsonValue::Array(arr))
-                }
-                TKY_OBJ_ERROR => {
-                    let len = read_u32_le(store.as_context(), memory, ptr.wrapping_add(16))?;
+                    budget.path.push(ptr);
+                    let len = budget.fields(store.as_context(), memory, ptr)?;
                     let mut fields = Vec::with_capacity(len as usize);
                     for i in 0..len {
-                        let field =
-                            read_val(store.as_context(), memory, ptr.wrapping_add(24 + i * 16))?;
-                        fields.push(decode_val_to_json(
+                        let field = read_val(store.as_context(), memory, ptr + 24 + i * 16)?;
+                        fields.push(decode_json(
                             store.as_context(),
                             memory,
                             field,
                             depth + 1,
+                            budget,
                         )?);
                     }
-                    Ok(json!({
-                        "_kind": "Error",
-                        "_tag": obj_tag,
-                        "fields": fields,
-                    }))
-                }
-                TKY_OBJ_RECORD | TKY_OBJ_ADT => {
-                    let len = read_u32_le(store.as_context(), memory, ptr.wrapping_add(16))?;
-                    let mut fields = Vec::with_capacity(len as usize);
-                    for i in 0..len {
-                        let field =
-                            read_val(store.as_context(), memory, ptr.wrapping_add(24 + i * 16))?;
-                        fields.push(decode_val_to_json(
-                            store.as_context(),
-                            memory,
-                            field,
-                            depth + 1,
-                        )?);
-                    }
-                    Ok(json!({
-                        "_kind": if kind == TKY_OBJ_ADT { "Adt" } else { "Record" },
-                        "_tag": obj_tag,
-                        "fields": fields,
-                    }))
-                }
-                TKY_OBJ_MUTABLE_BUFFER => {
-                    let bytes = read_mutable_buffer_bytes(store.as_context(), memory, ptr)?;
-                    Ok(JsonValue::String(
-                        String::from_utf8_lossy(&bytes).into_owned(),
-                    ))
+                    budget.path.pop();
+                    let name = match kind {
+                        TKY_OBJ_ERROR => "Error",
+                        TKY_OBJ_ADT => "Adt",
+                        TKY_OBJ_RECORD => "Record",
+                        _ => return Ok(JsonValue::Array(fields)),
+                    };
+                    let mut object = json!({"_kind": name, "_tag": obj_tag});
+                    object["fields"] = JsonValue::Array(fields);
+                    Ok(object)
                 }
                 _ => Ok(json!({
                     "_ptr": ptr,
@@ -816,5 +872,83 @@ pub async fn live_allocations_async<T: Send + 'static>(
             .await
             .map_err(|e| BridgeError::runtime_trap(format!("tky_live_allocations trapped: {e}"))),
         None => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use wasmtime::{Engine, MemoryType, Store};
+
+    fn memory() -> (Store<()>, Memory) {
+        let mut store = Store::new(&Engine::default(), ());
+        let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+        (store, memory)
+    }
+
+    fn object(ptr: u32) -> TkyVal {
+        TkyVal {
+            tag: TKY_TAG_OBJ,
+            val: i64::from(ptr),
+        }
+    }
+
+    #[test]
+    fn validates_field_counts_and_extents_before_allocation() -> Result<(), BridgeError> {
+        let (mut store, mem) = memory();
+        mem.grow(&mut store, 16).unwrap();
+        for len in [MAX_DECODE_FIELDS + 1, u32::MAX] {
+            write_u32_le(&mut store.as_context_mut(), mem, 48, len)?;
+            assert!(decode_str_list(&store, mem, 32).is_err());
+            for kind in [
+                TKY_OBJ_LIST,
+                TKY_OBJ_TUPLE,
+                TKY_OBJ_RECORD,
+                TKY_OBJ_ADT,
+                TKY_OBJ_ERROR,
+            ] {
+                write_u32_le(&mut store.as_context_mut(), mem, 40, kind)?;
+                assert!(decode_val_to_json(&store, mem, object(32), 0).is_err());
+            }
+        }
+        let tail = mem.data_size(&store) as u32 - 24;
+        write_u32_le(&mut store.as_context_mut(), mem, tail + 8, TKY_OBJ_LIST)?;
+        write_u32_le(&mut store.as_context_mut(), mem, tail + 16, 1)?;
+        assert!(decode_str_list(&store, mem, tail).is_err());
+        assert!(decode_val_to_json(&store, mem, object(tail), 0).is_err());
+        write_u32_le(&mut store.as_context_mut(), mem, tail + 16, 0)?;
+        assert!(decode_str_list(&store, mem, tail)?.is_empty());
+        assert!(decode_str_list(&store, mem, u32::MAX).is_err());
+        assert!(decode_val_to_json(&store, mem, object(u32::MAX), 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_values_consume_one_budget_and_cycles_trap() -> Result<(), BridgeError> {
+        let (mut store, mem) = memory();
+        let mut ctx = store.as_context_mut();
+        write_u32_le(&mut ctx, mem, 40, TKY_OBJ_LIST)?;
+        write_u32_le(&mut ctx, mem, 48, 2)?;
+        write_val(&mut ctx, mem, 56, object(128))?;
+        write_val(&mut ctx, mem, 72, object(128))?;
+        write_u32_le(&mut ctx, mem, 136, TKY_OBJ_STRING)?;
+        write_u32_le(&mut ctx, mem, 144, 2)?;
+        write_wasm_bytes(&mut ctx, mem, 148, b"ok")?;
+        assert_eq!(decode_str_list(&ctx, mem, 32)?, ["ok", "ok"]);
+        assert_eq!(
+            decode_val_to_json(&ctx, mem, object(32), 0)?,
+            json!(["ok", "ok"])
+        );
+        let mut budget = DecodeBudget::new();
+        budget.bytes_left = 3;
+        assert!(decode_json(&ctx, mem, object(32), 0, &mut budget).is_err());
+        write_u32_le(&mut ctx, mem, 136, TKY_OBJ_TUPLE)?;
+        budget = DecodeBudget::new();
+        budget.fields_left = 5;
+        assert!(decode_json(&ctx, mem, object(32), 0, &mut budget).is_err());
+        write_val(&mut ctx, mem, 56, object(32))?;
+        assert!(decode_val_to_json(&ctx, mem, object(32), 0).is_err());
+        assert!(decode_str_list(&ctx, mem, 32).is_err());
+        Ok(())
     }
 }

@@ -2,12 +2,13 @@
 
 type CacheEntry v e =
   | EntryReady v Int Int
-  | EntryInFlight (Deferred (Result v e))
+  | EntryInFlight Int (Deferred (Option (Result v e)))
 
 type LookupAction v e =
+  | ActBypass
   | ActHit v
-  | ActWait (Deferred (Result v e))
-  | ActLoad (Deferred (Result v e))
+  | ActWait (Deferred (Option (Result v e)))
+  | ActLoad Int (Deferred (Option (Result v e)))
 
 pub type Cache k v e =
   | Cache Int Int Semaphore (MutableMap k (CacheEntry v e)) Ref (k -> Result v e with { Async, Clock, Mut })
@@ -24,7 +25,7 @@ fn purgeExpired entries ks i n now =
           match entry with
             | EntryReady _ exp _ ->
               if now >= exp then @mutableMap.remove entries k else ()
-            | EntryInFlight _ -> ()
+            | EntryInFlight _ _ -> ()
         | None -> ()
     purgeExpired entries ks (i + 1) n now
 
@@ -49,7 +50,7 @@ fn findEvictKey entries skipKey ks i n bestKey bestSeq =
                     findEvictKey entries skipKey ks (i + 1) n (Some k) seq
                   else
                     findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
-            | EntryInFlight _ ->
+            | EntryInFlight _ _ ->
               findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
         | None ->
           findEvictKey entries skipKey ks (i + 1) n bestKey bestSeq
@@ -91,33 +92,54 @@ pub fn get cache key =
                     ActHit val
                   else
                     let d = @deferred.make ()
-                    let _ = @mutableMap.set entries key (EntryInFlight d)
-                    ActLoad d
-                | EntryInFlight d ->
-                  ActWait d
+                    let id = @ref.inc seqRef
+                    let _ = @mutableMap.set entries key (EntryInFlight id d)
+                    ActLoad id d
+                | EntryInFlight _ d -> ActWait d
             | None ->
-              let d = @deferred.make ()
-              let _ = @mutableMap.set entries key (EntryInFlight d)
-              ActLoad d)
+              let _ = evictToFit entries key cap
+              if @mutableMap.len entries >= cap then ActBypass
+              else
+                let d = @deferred.make ()
+                let id = @ref.inc seqRef
+                let _ = @mutableMap.set entries key (EntryInFlight id d)
+                ActLoad id d)
       match action with
         | ActHit val -> Ok val
-        | ActWait d -> @deferred.await d
-        | ActLoad d ->
-          let res = loader key
-          let _ =
-            @semaphore.withPermits mu 1 (\() ->
-              match res with
-                | Ok val ->
-                  let now2 = @clock.nowMs ()
-                  let allKeys = @mutableMap.keys entries
-                  let _ = purgeExpired entries allKeys 0 (@list.len allKeys) now2
-                  let _ = evictToFit entries key cap
-                  let seq = @ref.inc seqRef
-                  @mutableMap.set entries key (EntryReady val (now2 + ttlMs) seq)
-                | Err _ ->
-                  @mutableMap.remove entries key)
-          let _ = @deferred.succeed d res
-          res
+        | ActBypass -> loader key
+        | ActWait d ->
+          match @deferred.await d with
+            | Some res -> res
+            | None -> get cache key
+        | ActLoad id d ->
+          let finish = \result ->
+            let _ = @semaphore.withPermits mu 1 (\() ->
+              match @mutableMap.getOpt entries key with
+                | Some (EntryInFlight current _) ->
+                  if current != id then ()
+                  else
+                    match result with
+                      | None -> @mutableMap.remove entries key
+                      | Some res ->
+                        match res with
+                          | Ok val ->
+                            let now2 = @clock.nowMs ()
+                            let allKeys = @mutableMap.keys entries
+                            let _ = purgeExpired entries allKeys 0 (@list.len allKeys) now2
+                            let _ = evictToFit entries key cap
+                            let seq = @ref.inc seqRef
+                            @mutableMap.set entries key (EntryReady val (now2 + ttlMs) seq)
+                          | Err _ ->
+                            @mutableMap.remove entries key
+                | _ -> ())
+            let _ = @deferred.succeed d result
+            ()
+          @scope.onInterrupt
+            (\() ->
+              let res = loader key
+              let _ = finish (Some res)
+              res)
+            (\() -> finish None)
 
 pub fn invalidate : Cache k v e -> k -> Unit with { Async, Mut }
 pub fn invalidate cache key =

@@ -9,7 +9,7 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 use crate::security::{BridgeError, ErrorKind};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct TlsClientOptions {
     pub ca_cert_pem: Option<String>,
     pub ssl_cert_file: Option<String>,
@@ -26,35 +26,6 @@ impl Default for TlsClientOptions {
             allow_http2: true,
         }
     }
-}
-
-impl TlsClientOptions {
-    pub fn fingerprint(&self) -> String {
-        let ca = self.ca_cert_pem.as_deref().unwrap_or("");
-        let cf = self.ssl_cert_file.as_deref().unwrap_or("");
-        let cd = self.ssl_cert_dir.as_deref().unwrap_or("");
-        let env_cf = std::env::var("SSL_CERT_FILE").unwrap_or_default();
-        let env_cd = std::env::var("SSL_CERT_DIR").unwrap_or_default();
-        format!(
-            "h2={}|ca_len={}|cf={}|cd={}|ecf={}|ecd={}|ca_hash={}",
-            u8::from(self.allow_http2),
-            ca.len(),
-            cf,
-            cd,
-            env_cf,
-            env_cd,
-            fnv1a_64(ca.as_bytes())
-        )
-    }
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 fn parse_pem_certs_bytes(
@@ -236,7 +207,7 @@ fn non_empty_opt(raw: &Option<String>) -> Option<&str> {
     raw.as_deref().filter(|s| !s.is_empty())
 }
 
-fn build_root_store(opts: &TlsClientOptions) -> Result<RootCertStore, BridgeError> {
+pub(crate) fn build_root_store(opts: &TlsClientOptions) -> Result<RootCertStore, BridgeError> {
     let mut store = RootCertStore::empty();
 
     if let Some(pem) = non_empty_opt(&opts.ca_cert_pem) {
@@ -308,7 +279,13 @@ fn build_root_store(opts: &TlsClientOptions) -> Result<RootCertStore, BridgeErro
 }
 
 pub fn build_client_config(opts: &TlsClientOptions) -> Result<Arc<ClientConfig>, BridgeError> {
-    let roots = build_root_store(opts)?;
+    client_config_with_roots(opts, build_root_store(opts)?)
+}
+
+pub(crate) fn client_config_with_roots(
+    opts: &TlsClientOptions,
+    roots: RootCertStore,
+) -> Result<Arc<ClientConfig>, BridgeError> {
     let provider = Arc::new(default_provider());
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])

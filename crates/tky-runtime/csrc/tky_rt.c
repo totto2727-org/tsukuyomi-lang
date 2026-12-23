@@ -1051,8 +1051,9 @@ TkyVal tky_str_split(TkyVal s, TkyVal sep) {
         while (i + spl <= len) {
             if (memcmp(data + i, sp, spl) == 0) {
                 if (count == cap) {
-                    cap *= 2;
-                    elems = (TkyVal*)realloc(elems, cap * sizeof(TkyVal));
+                    if (cap > SIZE_MAX / 2U) tky_oom_abort("tky_str_split");
+                    cap *= 2U;
+                    elems = (TkyVal*)tky_xrealloc_array(elems, cap, sizeof(TkyVal), "tky_str_split");
                 }
                 elems[count++] = tky_str_new(data + start, i - start);
                 i += spl;
@@ -1709,6 +1710,10 @@ TkyStatus tky_fs_mkdir_all(TkyVal path, TkyOutcome* out) {
     return TKY_DONE_OK;
 }
 
+static bool tky_fs_is_root(const struct stat* dir, const struct stat* root) {
+    return dir->st_dev == root->st_dev && dir->st_ino == root->st_ino;
+}
+
 static int tky_fs_remove_all_impl(const char* path, char* err_buf, size_t err_cap) {
     struct stat st;
     if (lstat(path, &st) != 0) {
@@ -1727,6 +1732,17 @@ static int tky_fs_remove_all_impl(const char* path, char* err_buf, size_t err_ca
     if (!d) {
         if (errno == ENOENT) return 0;
         snprintf(err_buf, err_cap, "opendir '%s' failed: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat root;
+    if (fstat(dirfd(d), &st) != 0 || stat("/", &root) != 0) {
+        snprintf(err_buf, err_cap, "cannot verify directory '%s': %s", path, strerror(errno));
+        closedir(d);
+        return -1;
+    }
+    if (tky_fs_is_root(&st, &root)) {
+        snprintf(err_buf, err_cap, "refusing to remove root directory: '%s'", path);
+        closedir(d);
         return -1;
     }
     size_t plen = strlen(path);
@@ -2769,14 +2785,15 @@ static TkySlab* tky_slab_alloc_raw(uint64_t len, uint64_t elem_size, size_t payl
     }
     memset(raw, 0, total);
     TkyObjMeta* meta = (TkyObjMeta*)((uint8_t*)raw + 64U - sizeof(TkyObjMeta));
-    meta->shared = 0U;
+    /* Generated foreign calls can hand off a slab before bridge validation. */
+    meta->shared = TKY_SHARED_ATOMIC;
     meta->pool_class = 0U;
     meta->base_offset = 64U;
     meta->_meta_pad = 0U;
     meta->_meta_pad2 = 0U;
 
     TkySlab* slab = (TkySlab*)((uint8_t*)raw + 64U);
-    slab->hdr.rc_local = 1U;
+    atomic_init(&slab->hdr.rc, 1U);
     slab->hdr.kind = TKY_OBJ_SLAB;
     slab->hdr.tag = 0;
     slab->hdr.drop_fn = NULL;
@@ -3360,7 +3377,7 @@ static TkyFiber* tky_fiber_create(bool is_main, TkyMainFn main_fn, TkyVal thunk,
     /* x86_64 SysV ABI: stack must be 16-byte aligned before `call`, so trampoline jumps directly */
     f->cpu.regs[2] = (uint64_t)(uintptr_t)f;                /* r12 = TkyFiber* */
     f->cpu.regs[1] = 0;                                     /* rbp = 0 */
-    f->cpu.regs[6] = (uint64_t)(stack_top - 8);             /* rsp */
+    f->cpu.regs[6] = (uint64_t)stack_top;                   /* rsp */
     f->cpu.regs[7] = (uint64_t)(uintptr_t)tky_fiber_trampoline; /* rip */
 #endif
 
@@ -7137,6 +7154,7 @@ TkyVal tky_mut_buf_from_raw(const uint8_t* ptr, size_t len) {
     TkyVal bval = tky_mut_buf_with_capacity((int64_t)len);
     if (len > 0 && ptr != NULL) {
         TkyBuf* b = (TkyBuf*)bval.obj;
+        tky_buf_reserve(b, len);
         memcpy(b->data, ptr, len);
         b->len = len;
     }

@@ -101,15 +101,6 @@ fn secHostAllowed : Array String -> String -> Bool
 fn secHostAllowed patterns hostname =
   secHostAllowedLoop patterns hostname 0 (@array.len patterns)
 
-fn secResolvePeerIp : Map String String -> String -> String
-fn secResolvePeerIp headers peerIpHeader =
-  let hdrName =
-    let trimmed = @str.trim peerIpHeader
-    if @str.len trimmed == 0 then "x-peer-ip" else trimmed
-  match headerGet headers hdrName with
-    | @option.Some v -> @str.trim v
-    | @option.None -> ""
-
 -- ---- 1. Basic Auth (RFC 7617) ----
 
 fn secSanitizeRealmLoop : String -> Int -> Int -> MutableBuffer -> String with { Mut }
@@ -206,19 +197,23 @@ fn secExtractBearerToken headers =
         else
           @option.Some token
 
+fn secBoundJwtOptions : JwtVerifyOptions -> Bool
+fn secBoundJwtOptions opts =
+  match (opts.expectedAlg, opts.expectedIssuer, opts.expectedAudience) with
+    | (@option.Some _, @option.Some issuer, @option.Some audience) ->
+      opts.requireExp && @str.len issuer > 0 && @str.len audience > 0
+    | _ -> false
+
 fn secResolveJwtOptions : JwtVerifyOptions -> JwtVerifyOptions ! Never with { @otel.TimeSource }
 fn secResolveJwtOptions opts =
-  if opts.nowEpochSecs == 0 then
-    JwtVerifyOptions {
-      expectedAlg = opts.expectedAlg,
-      expectedIssuer = opts.expectedIssuer,
-      expectedAudience = opts.expectedAudience,
-      leewaySecs = opts.leewaySecs,
-      requireExp = opts.requireExp,
-      nowEpochSecs = @otel.TimeSource.nowMs () / 1000
-    }
-  else
-    opts
+  JwtVerifyOptions {
+    expectedAlg = opts.expectedAlg,
+    expectedIssuer = opts.expectedIssuer,
+    expectedAudience = opts.expectedAudience,
+    leewaySecs = opts.leewaySecs,
+    requireExp = opts.requireExp,
+    nowEpochSecs = @otel.TimeSource.nowMs () / 1000
+  }
 
 fn secJwtErrorResponse : HttpServerError -> HttpResponse
 fn secJwtErrorResponse err =
@@ -250,7 +245,7 @@ fn secAttachJwtHeaders req tok =
 
 fn secJwtHandle : JwtKey -> JwtVerifyOptions -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn secJwtHandle key opts next req =
-  match secExtractBearerToken req.headers with
+  match (if secBoundJwtOptions opts then secExtractBearerToken req.headers else @option.None) with
     | @option.None ->
       responseWithHeader (responseText 401 "missing or malformed bearer token") "www-authenticate" "Bearer"
     | @option.Some token ->
@@ -267,7 +262,7 @@ pub fn jwtMiddleware key opts =
 
 fn secJwkHandle : JwkKeySet -> JwtVerifyOptions -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn secJwkHandle jwks opts next req =
-  match secExtractBearerToken req.headers with
+  match (if secBoundJwtOptions opts then secExtractBearerToken req.headers else @option.None) with
     | @option.None ->
       responseWithHeader (responseText 401 "missing or malformed bearer token") "www-authenticate" "Bearer"
     | @option.Some token ->
@@ -310,8 +305,8 @@ fn secOriginInTrustedList trustedOrigins rawOrigin =
   else
     secOriginListContains trustedOrigins low 0 (@array.len trustedOrigins)
 
-fn secOriginMatchesSameHost : String -> String -> Bool
-fn secOriginMatchesSameHost rawHost rawOrigin =
+fn secOriginMatchesSameHost : Bool -> String -> String -> Bool
+fn secOriginMatchesSameHost secure rawHost rawOrigin =
   let trimmedHost = @str.trim rawHost
   let trimmedOrigin = @str.trim rawOrigin
   let originLow = asciiLower trimmedOrigin
@@ -321,7 +316,7 @@ fn secOriginMatchesSameHost rawHost rawOrigin =
     false
   else
     let hostLow = asciiLower trimmedHost
-    originLow == "https://" ++ hostLow || originLow == "http://" ++ hostLow
+    originLow == (if secure then "https://" else "http://") ++ hostLow
 
 fn secCsrfHandle : Array String -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn secCsrfHandle trustedOrigins next req =
@@ -352,7 +347,7 @@ fn secCsrfHandle trustedOrigins next req =
           -- Non-browser API requests without Origin or cross-site Sec-Fetch-Site are allowed.
           runHandler next req
         | @option.Some rawOrigin ->
-          if secOriginInTrustedList trustedOrigins rawOrigin || secOriginMatchesSameHost hostRaw rawOrigin then
+          if secOriginInTrustedList trustedOrigins rawOrigin || secOriginMatchesSameHost req.secure hostRaw rawOrigin then
             runHandler next req
           else
             responseText 403 "untrusted request origin"
@@ -425,8 +420,7 @@ pub fn secureHeadersMiddleware cfg =
 pub(all) record IpRestrictionConfig {
   allowList : Array String,
   denyList : Array String,
-  trustedProxies : Array String,
-  peerIpHeader : String
+  trustedProxies : Array String
 }
 
 pub fn defaultIpRestrictionConfig : Unit -> IpRestrictionConfig
@@ -434,8 +428,7 @@ pub fn defaultIpRestrictionConfig () =
   IpRestrictionConfig {
     allowList = @array.empty (),
     denyList = @array.empty (),
-    trustedProxies = @array.empty (),
-    peerIpHeader = "x-peer-ip"
+    trustedProxies = @array.empty ()
   }
 
 fn secParseRuleCidrsLoop : Array String -> Int -> Int -> MutableArray @ip.Cidr -> Array @ip.Cidr with { Mut }
@@ -463,9 +456,9 @@ fn secParseRuleCidrs raws =
   @mut.withLocalMut (\() ->
     secParseRuleCidrsLoop raws 0 (@array.len raws) (@mutableArray.new ()))
 
-fn secIpRestrictionHandle : Bool -> Array @ip.Cidr -> Array @ip.Cidr -> Array @ip.Cidr -> String -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
-fn secIpRestrictionHandle hasAllowRules allowCidrs denyCidrs trustedCidrs peerIpHeader next req =
-  let peerIp = secResolvePeerIp req.headers peerIpHeader
+fn secIpRestrictionHandle : Bool -> Array @ip.Cidr -> Array @ip.Cidr -> Array @ip.Cidr -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn secIpRestrictionHandle hasAllowRules allowCidrs denyCidrs trustedCidrs next req =
+  let peerIp = req.peerIp
   let (clientIp, _) = extractClientIp peerIp req.headers trustedCidrs
   let clientTrimmed = @str.trim clientIp
   let parseRes =
@@ -477,7 +470,7 @@ fn secIpRestrictionHandle hasAllowRules allowCidrs denyCidrs trustedCidrs peerIp
         | @result.Err _ -> @option.None
   match parseRes with
     | @option.None ->
-      if hasAllowRules then
+      if hasAllowRules || @array.len denyCidrs > 0 then
         responseText 403 "forbidden"
       else
         runHandler next req
@@ -497,10 +490,9 @@ pub fn ipRestrictionMiddleware cfg =
   let allowCidrs = secParseRuleCidrs cfg.allowList
   let denyCidrs = secParseRuleCidrs cfg.denyList
   let trustedCidrs = parseTrustedCidrs cfg.trustedProxies
-  let peerHeader = cfg.peerIpHeader
   middlewareMake "ip-restriction" (\next ->
     HttpHandler (\req ->
-      secIpRestrictionHandle hasAllowRules allowCidrs denyCidrs trustedCidrs peerHeader next req
+      secIpRestrictionHandle hasAllowRules allowCidrs denyCidrs trustedCidrs next req
     )
   )
 
@@ -529,7 +521,6 @@ pub fn trustedHostsMiddleware allowedHosts =
 pub(all) record HttpsRedirectConfig {
   permanent : Bool,
   trustedProxies : Array String,
-  peerIpHeader : String,
   allowedHosts : Array String
 }
 
@@ -538,15 +529,8 @@ pub fn defaultHttpsRedirectConfig () =
   HttpsRedirectConfig {
     permanent = true,
     trustedProxies = @array.empty (),
-    peerIpHeader = "x-peer-ip",
     allowedHosts = @array.empty ()
   }
-
-fn secRequestSchemeHeader : Map String String -> String
-fn secRequestSchemeHeader headers =
-  match headerGet headers "x-request-scheme" with
-    | @option.Some s -> asciiLower (@str.trim s)
-    | @option.None -> ""
 
 fn secSafeRedirectPath : String -> String
 fn secSafeRedirectPath rawPath =
@@ -562,7 +546,7 @@ fn secSafeRedirectPath rawPath =
 
 fn secHttpsRedirectHandle : HttpsRedirectConfig -> Array @ip.Cidr -> HttpHandler -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 fn secHttpsRedirectHandle cfg trustedCidrs next req =
-  let peerIp = secResolvePeerIp req.headers cfg.peerIpHeader
+  let peerIp = req.peerIp
   let isTrusted = isIpInCidrs peerIp trustedCidrs
   let scheme =
     if isTrusted then
@@ -572,12 +556,12 @@ fn secHttpsRedirectHandle cfg trustedCidrs next req =
           if @list.len parts > 0 then
             asciiLower (@str.trim (@list.at parts 0))
           else
-            secRequestSchemeHeader req.headers
+            if req.secure then "https" else "http"
         | @option.None ->
-          secRequestSchemeHeader req.headers
+          if req.secure then "https" else "http"
     else
-      secRequestSchemeHeader req.headers
-  if scheme != "http" then
+      if req.secure then "https" else "http"
+  if scheme == "https" then
     runHandler next req
   else
     match headerGet req.headers "host" with

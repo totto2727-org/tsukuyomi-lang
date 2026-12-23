@@ -21,6 +21,7 @@ pub layer DefaultCircuitBreakerConfig : CircuitBreakerConfig = {
 record CbHandle {
   mu : Semaphore,
   stateRef : Ref,
+  generation : Ref,
   failuresRef : Ref,
   openedAtRef : Ref,
   threshold : Int,
@@ -30,8 +31,8 @@ record CbHandle {
 pub capability CircuitBreaker {
   state : Unit -> CircuitState ! Never,
   failures : Unit -> Int ! Never,
-  beforeCall : Unit -> Unit ! [CircuitOpenError],
-  recordSuccess : Unit -> Unit ! Never,
+  beforeCall : Unit -> Int ! [CircuitOpenError],
+  recordSuccess : Int -> Unit ! Never,
   recordFailure : Unit -> Unit ! Never
 }
 
@@ -63,41 +64,43 @@ fn cbGetFailures : CbHandle -> Int with { Async, Mut }
 fn cbGetFailures h =
   @semaphore.withPermits h.mu 1 (\() -> @ref.get h.failuresRef)
 
-fn cbBeforeCall : CbHandle -> Unit ! [CircuitOpenError] with { Async, Clock, Mut }
+fn cbBeforeCall : CbHandle -> Int ! [CircuitOpenError] with { Async, Clock, Mut }
 fn cbBeforeCall h =
-  let isOpen =
-    @semaphore.withPermits h.mu 1 (\() ->
-      let _ = cbRefreshLocked h
-      @ref.get h.stateRef == 1)
-  if isOpen then
-    raise (CircuitOpenError { message = "circuit breaker is open" })
-  else
-    ()
-
-fn cbRecordSuccess : CbHandle -> Unit with { Async, Mut }
-fn cbRecordSuccess h =
   @semaphore.withPermits h.mu 1 (\() ->
-    let _ = @ref.set h.stateRef 0
-    let _ = @ref.set h.failuresRef 0
-    @ref.set h.openedAtRef 0)
+    let _ = cbRefreshLocked h
+    let st = @ref.get h.stateRef
+    if st == 1 || st == 3 then
+      raise (CircuitOpenError { message = "circuit breaker is open" })
+    else
+      let _ = if st == 2 then @ref.set h.stateRef 3 else ()
+      @ref.get h.generation)
+
+fn cbRecordSuccess : CbHandle -> Int -> Unit with { Async, Mut }
+fn cbRecordSuccess h ticket =
+  @semaphore.withPermits h.mu 1 (\() ->
+    let st = @ref.get h.stateRef
+    if ticket != @ref.get h.generation || st == 1 || st == 2 then ()
+    else
+      let _ = @ref.set h.stateRef 0
+      let _ = @ref.set h.failuresRef 0
+      @ref.set h.openedAtRef 0)
 
 fn cbRecordFailure : CbHandle -> Unit with { Async, Clock, Mut }
 fn cbRecordFailure h =
   @semaphore.withPermits h.mu 1 (\() ->
     let st = @ref.get h.stateRef
     let nextFails = @ref.get h.failuresRef + 1
-    if st == 2 then
+    if st == 2 || st == 3 then
+      let _ = @ref.inc h.generation
       let clamped = if nextFails < h.threshold then h.threshold else nextFails
       let _ = @ref.set h.stateRef 1
       let _ = @ref.set h.failuresRef clamped
       @ref.set h.openedAtRef (@clock.nowMs ())
-    else if st == 1 then
-      let clamped = if nextFails < h.threshold then h.threshold else nextFails
-      let _ = @ref.set h.failuresRef clamped
-      @ref.set h.openedAtRef (@clock.nowMs ())
+    else if st == 1 then ()
     else
       let _ = @ref.set h.failuresRef nextFails
       if nextFails >= h.threshold then
+        let _ = @ref.inc h.generation
         let _ = @ref.set h.stateRef 1
         @ref.set h.openedAtRef (@clock.nowMs ())
       else
@@ -108,6 +111,7 @@ fn cbNewHandle threshold resetMs =
   CbHandle {
     mu = @semaphore.make 1,
     stateRef = @ref.new 0,
+    generation = @ref.new 0,
     failuresRef = @ref.new 0,
     openedAtRef = @ref.new 0,
     threshold = if threshold < 1 then 1 else threshold,
@@ -121,7 +125,7 @@ pub scoped layer CircuitBreakerLayer : CircuitBreaker with { CircuitBreakerConfi
     state = \_ -> cbGetState h,
     failures = \_ -> cbGetFailures h,
     beforeCall = \_ -> cbBeforeCall h,
-    recordSuccess = \_ -> cbRecordSuccess h,
+    recordSuccess = \ticket -> cbRecordSuccess h ticket,
     recordFailure = \_ -> cbRecordFailure h
   }
 }
@@ -133,7 +137,7 @@ pub scoped layer DefaultCircuitBreakerLayer : CircuitBreaker with { Async, Clock
     state = \_ -> cbGetState h,
     failures = \_ -> cbGetFailures h,
     beforeCall = \_ -> cbBeforeCall h,
-    recordSuccess = \_ -> cbRecordSuccess h,
+    recordSuccess = \ticket -> cbRecordSuccess h ticket,
     recordFailure = \_ -> cbRecordFailure h
   }
 }
@@ -141,10 +145,10 @@ pub scoped layer DefaultCircuitBreakerLayer : CircuitBreaker with { Async, Clock
 pub fn runWithCircuitBreaker :
   (Unit -> Result a e with { Async, Mut }) -> Result a e ! [CircuitOpenError] with { CircuitBreaker, Async, Mut }
 pub fn runWithCircuitBreaker thunk =
-  let _ = CircuitBreaker.beforeCall ()
+  let ticket = CircuitBreaker.beforeCall ()
   match @scope.onInterrupt thunk (\() -> CircuitBreaker.recordFailure ()) with
     | Ok v ->
-      let _ = CircuitBreaker.recordSuccess ()
+      let _ = CircuitBreaker.recordSuccess ticket
       Ok v
     | Err e ->
       let _ = CircuitBreaker.recordFailure ()
@@ -174,7 +178,7 @@ record RlHandle {
 pub capability RateLimiter {
   tryAcquire : Int -> Bool ! Never,
   acquire : Int -> Unit ! [RateLimitError],
-  acquireWait : Int -> Unit ! Never,
+  acquireWait : Int -> Unit ! [RateLimitError],
   availableTokens : Unit -> Int ! Never
 }
 
@@ -230,9 +234,10 @@ fn rlAcquire h n =
   else
     raise (RateLimitError { message = "rate limit exceeded" })
 
-fn rlAcquireWait : RlHandle -> Int -> Unit with { Async, Clock, Mut }
+fn rlAcquireWait : RlHandle -> Int -> Unit ! [RateLimitError] with { Async, Clock, Mut }
 fn rlAcquireWait h n =
-  if rlTryAcquire h n then
+  if n > h.capacity then raise (RateLimitError { message = "request exceeds capacity" })
+  else if rlTryAcquire h n then
     ()
   else
     let sleepMs = if h.refillIntervalMs < 10 then h.refillIntervalMs else 10

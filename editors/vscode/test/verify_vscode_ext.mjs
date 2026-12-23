@@ -98,6 +98,10 @@ assert.ok(pkgJson.contributes.configuration?.properties, 'contributes.configurat
 const grammarEntry = pkgJson.contributes.grammars.find((g) => g.language === 'tsukuyomi')
 assert.equal(grammarEntry?.scopeName, 'source.tsukuyomi')
 
+assert.equal(pkgJson.capabilities.untrustedWorkspaces.supported, false)
+for (const key of ['tkyPath', 'tkyxPath', 'stdDir']) {
+  assert.equal(pkgJson.contributes.configuration.properties['tsukuyomi.' + key].scope, 'machine')
+}
 const langConfig = readJson(path.join(extDir, 'language-configuration.json'))
 assert.equal(langConfig.comments?.lineComment, '--')
 assert.equal(langConfig.folding?.offSide, true)

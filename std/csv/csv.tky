@@ -600,8 +600,18 @@ fn writeQuotedField s i n buf =
         @mutableBuffer.pushByte buf b
     writeQuotedField s (i + 1) n buf
 
+fn formulaPrefix : String -> Int -> Bool
+fn formulaPrefix s i =
+  if i >= @str.len s then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 61 || b == 43 || b == 45 || b == 64 || b == 9 || b == 13 then true
+    else if b <= 32 || b == 127 then formulaPrefix s (i + 1)
+    else false
+
 fn writeEscapedField : Int -> String -> MutableBuffer -> Unit with { Mut }
-fn writeEscapedField delim field buf =
+fn writeEscapedField delim raw buf =
+  let field = if formulaPrefix raw 0 then "'" ++ raw else raw
   let n = @str.len field
   if needsQuote delim field 0 n then
     let _ = @mutableBuffer.pushByte buf 34
@@ -680,37 +690,13 @@ pub fn stringifyRecords headers recs =
 
 -- ---- Chunk-Boundary-Safe @stream.Stream Pipe Adapters ----
 
-fn joinStrChunks : Array String -> Int -> Int -> String -> String
-fn joinStrChunks chunks i n prefix =
+fn joinStrChunks : Array String -> Int -> Int -> MutableBuffer -> String with { Mut }
+fn joinStrChunks chunks i n buf =
   if i < 0 || i >= n || i >= @array.len chunks then
-    prefix
+    @mutableBuffer.toString buf
   else
-    joinStrChunks chunks (i + 1) n (prefix ++ @array.at chunks i)
-
--- Scans a buffer for complete rows ending at unquoted LF or CRLF (holding a trailing CR for next chunk).
-fn splitCompleteCsvRows : String -> Int -> Int -> Int -> Bool -> MutableArray String -> (Int, Bool) with { Mut }
-fn splitCompleteCsvRows s i n startIdx inQuote out =
-  if i >= n then
-    (startIdx, inQuote)
-  else
-    let b = @str.byteAtOr s i (-1)
-    if b == 34 then
-      splitCompleteCsvRows s (i + 1) n startIdx (not inQuote) out
-    else if not inQuote && b == 10 then
-      let _ = @mutableArray.push out (@str.sliceClamped s startIdx (i + 1))
-      splitCompleteCsvRows s (i + 1) n (i + 1) false out
-    else if not inQuote && b == 13 then
-      if i + 1 >= n then
-        -- Hold trailing CR until next chunk to preserve CRLF across chunk boundaries.
-        (startIdx, false)
-      else if @str.byteAtOr s (i + 1) (-1) == 10 then
-        let _ = @mutableArray.push out (@str.sliceClamped s startIdx (i + 2))
-        splitCompleteCsvRows s (i + 2) n (i + 2) false out
-      else
-        let _ = @mutableArray.push out (@str.sliceClamped s startIdx (i + 1))
-        splitCompleteCsvRows s (i + 1) n (i + 1) false out
-    else
-      splitCompleteCsvRows s (i + 1) n startIdx inQuote out
+    let _ = @mutableBuffer.pushStr buf (@array.at chunks i)
+    joinStrChunks chunks (i + 1) n buf
 
 fn parseChunkRows : CsvOptions -> Array String -> Int -> Int -> Int -> Int -> MutableArray (Int, Array String) -> @result.Result (Int, Int) CsvError with { Mut }
 fn parseChunkRows opts rawLines i n lineNo expectedCols out =
@@ -731,48 +717,65 @@ fn parseChunkRows opts rawLines i n lineNo expectedCols out =
           let _ = @mutableArray.push out (lineNo, row)
           parseChunkRows opts rawLines (i + 1) n nextLn nextExpected out
 
-fn streamRowsWithLinesStep : CsvOptions -> String -> Int -> Int -> @stream.StreamStep String CsvError -> @stream.StreamStep (Int, Array String) CsvError
-fn streamRowsWithLinesStep opts carry lineNo expectedCols step =
+-- Keep partial rows mutable only during one pull. A trailing CR is held
+-- separately so a following LF still belongs to the same row.
+fn scanCsvBytes : String -> Int -> Bool -> Bool -> MutableBuffer -> MutableArray String -> (Bool, Bool) with { Mut }
+fn scanCsvBytes s i quoted cr buf out =
+  if i >= @str.len s || @mutableBuffer.len buf > 65536 then (quoted, cr)
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if cr && b != 10 then
+        let _ = @mutableArray.push out (@mutableBuffer.toString buf)
+        @mutableBuffer.clear buf
+      else ()
+    let _ = @mutableBuffer.pushByte buf b
+    if not quoted && b == 10 then
+      let _ = @mutableArray.push out (@mutableBuffer.toString buf)
+      let _ = @mutableBuffer.clear buf
+      scanCsvBytes s (i + 1) false false buf out
+    else
+      scanCsvBytes s (i + 1) (if b == 34 then not quoted else quoted) (not quoted && b == 13) buf out
+
+fn drainCsvRows : Bool -> Bool -> MutableBuffer -> MutableArray String -> Int -> @stream.StreamStep String CsvError -> (Array String, (Bool, String), @stream.StreamStep String CsvError) with { Mut }
+fn drainCsvRows quoted cr buf out lineNo step =
   match step with
+    | @stream.Fail e -> (@array.empty (), (false, ""), @stream.Fail e)
     | @stream.Done ->
-      if @str.len carry == 0 then
-        @stream.Done
-      else
-        let rowRes =
-          @mut.withLocalMut (\() ->
-            let fields = @mutableArray.new ()
-            parseRowLoop carry 0 (@str.len carry) opts.delimiter lineNo 1 fields)
-        match rowRes with
-          | @result.Err e -> @stream.Fail e
-          | @result.Ok rTup ->
-            let (_, _, _, row) = rTup
-            let cols = @array.len row
-            if opts.strictColumnCount && expectedCols >= 0 && cols != expectedCols then
-              @stream.Fail (CsvError { kind = ColumnCountMismatch, line = lineNo, col = 1, message = "CSV column count mismatch: expected " ++ @int.toString expectedCols ++ ", got " ++ @int.toString cols })
-            else
-              @stream.Emit (@array.fromList [(lineNo, row)]) (\() -> @stream.Done)
-    | @stream.Fail e -> @stream.Fail e
+      let _ = if @mutableBuffer.len buf > 0 then @mutableArray.push out (@mutableBuffer.toString buf) else ()
+      (@mutableArray.toArray out, (false, ""), @stream.Done)
     | @stream.Emit chunk next ->
-      let combined = joinStrChunks chunk 0 (@array.len chunk) carry
-      let chunkRes =
-        @mut.withLocalMut (\() ->
-          let rawLines = @mutableArray.new ()
-          let (tailStart, _) = splitCompleteCsvRows combined 0 (@str.len combined) 0 false rawLines
-          let tail = @str.sliceClamped combined tailStart (@str.len combined)
-          let parsed = @mutableArray.new ()
-          match parseChunkRows opts (@mutableArray.toArray rawLines) 0 (@mutableArray.len rawLines) lineNo expectedCols parsed with
-            | @result.Err e -> @result.Err e
-            | @result.Ok stPair ->
-              let (nextLn, nextExpected) = stPair
-              @result.Ok (tail, nextLn, nextExpected, @mutableArray.toArray parsed))
-      match chunkRes with
-        | @result.Err e -> @stream.Fail e
-        | @result.Ok quad ->
-          let (tail, nextLn, nextExpected, rows) = quad
-          if @array.len rows == 0 then
-            streamRowsWithLinesStep opts tail nextLn nextExpected (next ())
-          else
-            @stream.Emit rows (\() -> streamRowsWithLinesStep opts tail nextLn nextExpected (next ()))
+      let s = joinStrChunks chunk 0 (@array.len chunk) (@mutableBuffer.new ())
+      let (inQuote, pendingCr) = scanCsvBytes s 0 quoted cr buf out
+      if @mutableBuffer.len buf > 65536 then
+        let err = CsvError { kind = UnterminatedQuote, line = lineNo + @mutableArray.len out, col = 1, message = "CSV row exceeds 65536 bytes" }
+        (@array.empty (), (false, ""), @stream.Fail err)
+      else if @mutableArray.len out == 0 then drainCsvRows inQuote pendingCr buf out lineNo (next ())
+      else (@mutableArray.toArray out, (inQuote, @mutableBuffer.toString buf), step)
+
+fn streamRowsWithLinesStep : CsvOptions -> Bool -> String -> Int -> Int -> @stream.StreamStep String CsvError -> @stream.StreamStep (Int, Array String) CsvError
+fn streamRowsWithLinesStep opts quoted carry lineNo expectedCols step =
+  let len = @str.len carry
+  let cr = not quoted && len > 0 && @str.byteAtOr carry (len - 1) (-1) == 13
+  let (raw, state, last) = @mut.withLocalMut (\() -> drainCsvRows quoted cr (@mutableBuffer.fromString carry) (@mutableArray.new ()) lineNo step)
+  let (inQuote, tail) = state
+  let parsed =
+    @mut.withLocalMut (\() ->
+      let rows = @mutableArray.new ()
+      let result = parseChunkRows opts raw 0 (@array.len raw) lineNo expectedCols rows
+      (result, @mutableArray.toArray rows))
+  let (outcome, rows) = parsed
+  match outcome with
+    | @result.Err e -> @stream.Fail e
+    | @result.Ok pair ->
+      let (nextLn, nextExpected) = pair
+      match last with
+        | @stream.Fail e -> @stream.Fail e
+        | @stream.Done ->
+          if @array.len rows == 0 then @stream.Done
+          else @stream.Emit rows (\() -> @stream.Done)
+        | @stream.Emit _ next ->
+          @stream.Emit rows (\() -> streamRowsWithLinesStep opts inQuote tail nextLn nextExpected (next ()))
 
 fn streamRowsWithLines : CsvOptions -> @stream.Stream String CsvError r -> @stream.Stream (Int, Array String) CsvError r
 fn streamRowsWithLines opts s =
@@ -781,7 +784,7 @@ fn streamRowsWithLines opts s =
     | @result.Ok _ ->
       match s with
         | @stream.Stream pull ->
-          @stream.Stream (\() -> streamRowsWithLinesStep opts "" 1 (-1) (pull ()))
+          @stream.Stream (\() -> streamRowsWithLinesStep opts false "" 1 (-1) (pull ()))
 
 pub fn streamRowsWith : CsvOptions -> @stream.Stream String CsvError r -> @stream.Stream (Array String) CsvError r
 pub fn streamRowsWith opts s =

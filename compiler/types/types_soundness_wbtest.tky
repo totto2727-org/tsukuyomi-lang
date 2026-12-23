@@ -12,7 +12,7 @@ fn tsRmDir dir =
     @fs.removeAll dir
   ) |> catch | IoError { message = _ } -> ()
 
-fn tsCheckSrc : String -> String -> String -> Result CheckedWorkspace String with { Fs, Env, Mut }
+fn tsCheckSrc : String -> String -> String -> Result CheckedWorkspace String with { Fs, Env, Mut, Async }
 fn tsCheckSrc tag pkgExtra mainSrc =
   (
     let dir = tsMkDir tag
@@ -28,13 +28,13 @@ fn tsCheckSrc tag pkgExtra mainSrc =
     res
   ) |> catch | IoError { message } -> Err message
 
-fn tsAssertOk : String -> String -> String -> Unit with { Fs, Env, Mut, Test }
+fn tsAssertOk : String -> String -> String -> Unit with { Fs, Env, Mut, Test, Async }
 fn tsAssertOk tag pkgExtra mainSrc =
   match tsCheckSrc tag pkgExtra mainSrc with
     | Ok _ -> @test.assertTrue true
     | Err msg -> @test.assertEq (tag ++ " unexpectedly failed: " ++ msg) ""
 
-fn tsAssertErr : String -> String -> String -> String -> Unit with { Fs, Env, Mut, Test }
+fn tsAssertErr : String -> String -> String -> String -> Unit with { Fs, Env, Mut, Test, Async }
 fn tsAssertErr tag pkgExtra mainSrc needle =
   match tsCheckSrc tag pkgExtra mainSrc with
     | Ok _ -> @test.assertEq ("expected error containing `" ++ needle ++ "` for " ++ tag) ""
@@ -248,3 +248,69 @@ test "match and catch when guards enforce typing, exhaustiveness, effects, unuse
   let _ = @test.assertTrue standaloneWhenRejected
   -- Positive: zero unused-variable warnings when pattern binding is referenced ONLY in when guard
   tsAssertOk "when-guard-only" "" "pub fn f : Option Int -> Int\npub fn f x =\n  match x with\n    | Some n when n > 0 -> 1\n    | _ -> 0\npub fn main () = ()\n"
+
+test "numeric cast checks both resolved types" =
+  let _ = tsAssertOk "cast-record" "" "error Bad { n : Int }\nrecord Codec a { decode : Int -> a ! [Bad], encode : a -> Int }\nfn codec : Unit -> Codec I8\nfn codec () = Codec { decode = \\n -> if n < 0 then raise (Bad { n = n }) else @numrt.cast n, encode = \\v -> @numrt.cast v }\npub fn main () =\n  let _ = codec ()\n  ()\n"
+  let _ = tsAssertOk "cast-width" "" "fn convert : I32 -> U8\nfn convert x = @numrt.cast x\npub fn main () =\n  let _ = convert 1\n  ()\n"
+  let _ = tsAssertErr "cast-source" "" "pub fn convert : String -> U8\npub fn convert x = @numrt.cast x\npub fn main () = ()\n" "fixed-width numeric"
+  tsAssertErr "cast-target" "" "pub fn convert : Int -> String\npub fn convert x = @numrt.cast x\npub fn main () = ()\n" "fixed-width numeric"
+
+test "foreign symbols and source paths follow their ABI" =
+  let _ = @test.assertTrue (foreignIdent "_valid1")
+  let _ = @test.assertTrue (not (foreignIdent "1invalid"))
+  let _ = @test.assertTrue (foreignQualified ["demo", "service", "call"] 0)
+  let _ = @test.assertTrue (not (foreignQualified ["demo", "", "call"] 0))
+  let _ = @test.assertTrue (foreignSourcePath "./src/Host.kt")
+  @test.assertTrue (not (foreignSourcePath "../Host.kt"))
+
+test "SIMD constraints follow resolved destination types and generic calls" =
+  let _ = tsAssertErr "wide-result" "" "pub fn convert : Simd U8 16 -> Simd U32 8\npub fn convert x = @simdrt.widenLow x\npub fn main () = ()\n" "destination element width"
+  let _ = tsAssertErr "narrow-result" "" "pub fn convert : Simd U16 8 -> Simd U8 8\npub fn convert x = @simdrt.narrowPair x x\npub fn main () = ()\n" "destination lane count"
+  tsAssertErr "generic-sqrt" "" "fn root : Simd a n -> Simd a n\nfn root x = @simdrt.sqrt x\npub fn useRoot : Simd I32 4 -> Simd I32 4\npub fn useRoot x = root x\npub fn main () = ()\n" "floating-point scalar"
+
+test "spawn summaries follow local function bindings" =
+  let helper = "fn forkWith : a -> (a -> b) -> Fiber b with { Async }\nfn forkWith x f = @fiber.fork (\\() -> f x)\npub fn main () =\n  let buf = @mutableBuffer.new ()\n"
+  let call = "  let f = start buf (\\b -> @mutableBuffer.len b)\n  let _ = @fiber.join f\n  ()\n"
+  let _ = tsAssertErr "spawn-alias" "" (helper ++ "  let start = forkWith\n" ++ call) "TKY-TYPE-007"
+  tsAssertErr "spawn-lambda" "" (helper ++ "  let start = \\x f -> forkWith x f\n" ++ call) "TKY-TYPE-007"
+
+test "structural keys preserve nested type boundaries" =
+  let _ = @test.assertTrue (tyMangleKey (TMap TString TInt) != tyMangleKey (TSet TString))
+  let _ = @test.assertTrue (tyMangleKey (TFn [TInt] TString (pureRow ())) != tyMangleKey (TFn [TString] TInt (pureRow ())))
+  let _ = @test.assertTrue (tyMangleKey (TParam "a") != tyMangleKey (TParam "b"))
+  @test.assertTrue (tyMangleKey (TTuple [TTuple [TInt], TString]) != tyMangleKey (TTuple [TTuple [TInt, TString]]))
+
+test "comptime sorting and allocation accounting" =
+  let fields = ctSortAnonNamed [("z", CtUnit), ("a", CtUnit)]
+  let (first, _) = @list.getOr fields 0 ("", CtUnit)
+  let _ = @test.assertEq first "a"
+  let ctx = CtEvalCtx { pkgs = [], remaining = @ref.new 3, fuel = @ref.new 20, depth = @ref.new 0 }
+  let _ = @test.assertTrue (ctReserve ctx 2)
+  match ctConcat ctx "a" "b" with
+    | CtErr msg -> @test.assertTrue (@str.contains msg "allocation limit")
+    | _ -> @test.assertTrue false
+
+test "closure captures survive handlers and destructuring" =
+  let _ = tsAssertErr "spawn-tuple" "" "pub fn main () =\n  let buf = @mutableBuffer.new ()\n  let (read, _) = ((\\() -> @mutableBuffer.len buf), 1)\n  let f = @fiber.fork read\n  let _ = @fiber.join f\n  ()\n" "TKY-TYPE-007"
+  tsAssertErr "spawn-handle" "" "capability Store { get : Unit -> Int }\npub fn main () =\n  let buf = @mutableBuffer.new ()\n  let read = \\() -> handle (Store.get () + @mutableBuffer.len buf) with | Store.get _ k -> k 7\n  let f = @fiber.fork read\n  let _ = @fiber.join f\n  ()\n" "TKY-TYPE-007"
+
+test "generic key constraints apply after type inference" =
+  tsAssertErr "generic-key" "" "fn emptyFor : a -> Map a Int\nfn emptyFor _x = @map.empty ()\npub fn main () =\n  let _ = emptyFor 1.5\n  ()\n" "Map/Set key"
+
+test "type map traversal preserves entries on both sides of a chunk boundary" =
+  let keys = @mutableArray.new ()
+  let m = @mutableMap.new ()
+  let _ = populateTypeKeys keys m 0 1025
+  let pairs = pmapToListLoop m (@mutableArray.toList keys) 0 1025 (@mutableArray.new ())
+  @test.assertEq (@list.len pairs) 1025
+
+fn populateTypeKeys : MutableArray String -> MutableMap String Ty -> Int -> Int -> Unit with { Mut }
+fn populateTypeKeys keys m lo hi =
+  if hi - lo > 1 then
+    let mid = lo + (hi - lo) / 2
+    let _ = populateTypeKeys keys m lo mid
+    populateTypeKeys keys m mid hi
+  else
+    let key = @int.toString lo
+    let _ = @mutableArray.push keys key
+    @mutableMap.set m key TInt

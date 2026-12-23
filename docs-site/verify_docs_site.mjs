@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { siteTarget } from "./site_target.mjs";
+
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const siteDir = path.join(scriptDir, "_site");
 const apiPrefix = process.env.TKY_DOC_PREFIX || "/api";
@@ -144,7 +146,7 @@ function resolveLink(base, href) {
     if (format === "slash") check(href.endsWith("/"), `Expected a directory link: ${href}`);
   }
   const rel = href.endsWith("/") ? href + "index.html" : path.extname(href) ? href : href + ".html";
-  return path.resolve(base, rel);
+  return siteTarget(siteDir, base, rel);
 }
 
 function checkAssets(base, name) {
@@ -182,7 +184,7 @@ function checkHead(page, html, assets, root) {
     check(html.includes(`${attr}="${assetUrl(url)}"`), `${page}: missing ${url}`);
   }
   const base = path.dirname(path.join(siteDir, page));
-  const assetPath = url => url.startsWith("/") ? path.resolve(siteDir, url.slice(1)) : path.resolve(base, url);
+  const assetPath = url => siteTarget(siteDir, base, url);
   const module = html.match(/data-tky-module="([^"]+)"/)?.[1];
   const boot = html.match(/<script[^>]*src="([^"]*islands\/boot\.mjs)"/)?.[1];
   check(module && assetPath(module) === path.join(siteDir, "islands/search.mjs"), page + ": missing search module");
