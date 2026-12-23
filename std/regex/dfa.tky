@@ -1,0 +1,996 @@
+-- Compile-time bounded UTF-8 byte automaton, byte equivalence classes, and a
+-- fully immutable dense DFA used by boolean matching entry points.
+--
+-- The byte automaton is built from the ordered scalar NFA. Scalar predicates
+-- become UTF-8 byte-range paths. Byte values that every byte predicate treats
+-- alike share one class. The dense DFA is precomputed once at compile time
+-- within fixed state and transition-table caps; unsupported patterns or budget
+-- overflow leave the DFA absent so callers fall back to the linear scalar NFA.
+--
+-- Runtime search touches only immutable arrays and the input string: no heap
+-- allocation, no locks, no mutation, and no per-character UTF-8 decoding.
+
+record DfaProgram {
+  classOf : Array Int,
+  numClasses : Int,
+  transitions : Array Int,
+  acceptEnd : Array Int,
+  boundary : Array Int,
+  startState : Int,
+  startStateBol : Int,
+  bolAcceptEnd : Int
+}
+
+fn dfaMaxByteInsts : Unit -> Int
+fn dfaMaxByteInsts () = 4096
+
+fn dfaMaxStates : Unit -> Int
+fn dfaMaxStates () = 512
+
+fn dfaMaxCells : Unit -> Int
+fn dfaMaxCells () = 32768
+
+fn dfaMaxWork : Unit -> Int
+fn dfaMaxWork () = 2000000
+
+fn dfaBucketCount : Unit -> Int
+fn dfaBucketCount () = 2048
+
+fn dfaPathCap : Unit -> Int
+fn dfaPathCap () = 2048
+
+-- Byte instruction kinds:
+--   0 = match, 1 = byte range, 2 = split, 3 = jump, 4 = start, 5 = end
+-- For kind 1: aa = target, ab = mid-scalar flag, ac = lo byte, ad = hi byte.
+-- For kind 2: aa = first target, ab = second target.
+-- For kind 3: aa = target.
+
+fn mset : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn mset arr idx val =
+  if idx >= 0 && idx < @mutableArray.len arr then
+    let _ = @mutableArray.setAt arr idx val
+    ()
+  else ()
+
+fn dfaIntCmp : Int -> Int -> Int
+fn dfaIntCmp a b =
+  if a < b then -1 else if a > b then 1 else 0
+
+fn dfaShiftPow : Int -> Int
+fn dfaShiftPow bits =
+  if bits <= 0 then 1
+  else if bits == 6 then 64
+  else if bits == 12 then 4096
+  else 262144
+
+fn dfaAppendRange : Array (Int, Int) -> (Int, Int) -> Array (Int, Int)
+fn dfaAppendRange prefix one =
+  @array.concat prefix (@array.fromList [one])
+
+fn dfaAppendFullCont : Array (Int, Int) -> Int -> Array (Int, Int)
+fn dfaAppendFullCont prefix count =
+  if count <= 0 then prefix
+  else dfaAppendFullCont (dfaAppendRange prefix (128, 191)) (count - 1)
+
+fn dfaEmitContPaths : MutableArray (Array (Int, Int)) -> Array (Int, Int) -> Int -> Int -> Int -> Unit with { Mut }
+fn dfaEmitContPaths paths prefix uLo uHi remaining =
+  if uLo > uHi then ()
+  else if remaining <= 0 then
+    let _ = @mutableArray.push paths prefix
+    ()
+  else if remaining == 1 then
+    let _ = @mutableArray.push paths (dfaAppendRange prefix (128 + uLo, 128 + uHi))
+    ()
+  else
+    let block = dfaShiftPow (6 * (remaining - 1))
+    if block <= 0 then ()
+    else
+      let tA = uLo / block
+      let tB = uHi / block
+      if tA == tB then
+        let nextPrefix = dfaAppendRange prefix (128 + tA, 128 + tA)
+        dfaEmitContPaths paths nextPrefix (uLo % block) (uHi % block) (remaining - 1)
+      else (
+        let _ =
+          dfaEmitContPaths paths (dfaAppendRange prefix (128 + tA, 128 + tA)) (uLo % block) (block - 1) (remaining - 1)
+        let _ =
+          if tA + 1 <= tB - 1 then
+            let midPrefix = dfaAppendRange prefix (128 + tA + 1, 128 + tB - 1)
+            let midFull = dfaAppendFullCont midPrefix (remaining - 1)
+            let _ = @mutableArray.push paths midFull
+            ()
+          else ()
+        dfaEmitContPaths paths (dfaAppendRange prefix (128 + tB, 128 + tB)) 0 (uHi % block) (remaining - 1)
+      )
+
+fn dfaEmitLenBand : MutableArray (Array (Int, Int)) -> Int -> Int -> Int -> Unit with { Mut }
+fn dfaEmitLenBand paths lo hi len =
+  if lo > hi then ()
+  else if len == 1 then
+    let _ = @mutableArray.push paths (@array.fromList [(lo, hi)])
+    ()
+  else
+    let lowBits = 6 * (len - 1)
+    let block = dfaShiftPow lowBits
+    if block <= 0 then ()
+    else
+      let base = if len == 2 then 192 else if len == 3 then 224 else 240
+      let tA = lo / block
+      let tB = hi / block
+      let uLo = lo % block
+      let uHi = hi % block
+      if tA == tB then
+        dfaEmitContPaths paths (@array.fromList [(base + tA, base + tA)]) uLo uHi (len - 1)
+      else (
+        let _ =
+          dfaEmitContPaths paths (@array.fromList [(base + tA, base + tA)]) uLo (block - 1) (len - 1)
+        let _ =
+          if tA + 1 <= tB - 1 then
+            let first = @array.fromList [(base + tA + 1, base + tB - 1)]
+            let _ = @mutableArray.push paths (dfaAppendFullCont first (len - 1))
+            ()
+          else ()
+        dfaEmitContPaths paths (@array.fromList [(base + tB, base + tB)]) 0 uHi (len - 1)
+      )
+
+fn dfaEmitScalarBand : MutableArray (Array (Int, Int)) -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn dfaEmitScalarBand paths lo hi bandLo bandHi len =
+  let a = if lo > bandLo then lo else bandLo
+  let b = if hi < bandHi then hi else bandHi
+  if a <= b then dfaEmitLenBand paths a b len else ()
+
+fn dfaAppendScalarRangePaths : MutableArray (Array (Int, Int)) -> Int -> Int -> Unit with { Mut }
+fn dfaAppendScalarRangePaths paths lo hi =
+  let a = if lo < 0 then 0 else lo
+  let b = if hi > 1114111 then 1114111 else hi
+  if a > b then ()
+  else (
+    let _ = dfaEmitScalarBand paths a b 0 127 1
+    let _ = dfaEmitScalarBand paths a b 128 2047 2
+    let _ = dfaEmitScalarBand paths a b 2048 55295 3
+    let _ = dfaEmitScalarBand paths a b 57344 65535 3
+    dfaEmitScalarBand paths a b 65536 1114111 4
+  )
+
+fn dfaAppendRangesClippedLoop : Array (Int, Int) -> Int -> Int -> Int -> Int -> MutableArray (Array (Int, Int)) -> Unit with { Mut }
+fn dfaAppendRangesClippedLoop ranges i n loBound hiBound paths =
+  if i < 0 || i >= n || i >= @array.len ranges then ()
+  else if @mutableArray.len paths > dfaPathCap () then ()
+  else
+    let (rlo, rhi) = @array.at ranges i
+    let a = if rlo < loBound then loBound else rlo
+    let b = if rhi > hiBound then hiBound else rhi
+    let _ = if a <= b then dfaAppendScalarRangePaths paths a b else ()
+    dfaAppendRangesClippedLoop ranges (i + 1) n loBound hiBound paths
+
+fn dfaAppendRangesClipped : Array (Int, Int) -> Int -> Int -> MutableArray (Array (Int, Int)) -> Unit with { Mut }
+fn dfaAppendRangesClipped ranges loBound hiBound paths =
+  dfaAppendRangesClippedLoop ranges 0 (@array.len ranges) loBound hiBound paths
+
+fn dfaAppendComplementLoop : Array (Int, Int) -> Int -> Int -> Int -> Int -> MutableArray (Array (Int, Int)) -> Unit with { Mut }
+fn dfaAppendComplementLoop ranges i n cursor maxVal paths =
+  if cursor > maxVal || @mutableArray.len paths > dfaPathCap () then ()
+  else if i < 0 || i >= n || i >= @array.len ranges then
+    dfaAppendScalarRangePaths paths cursor maxVal
+  else
+    let (rlo, rhi) = @array.at ranges i
+    let h = if rhi > maxVal then maxVal else rhi
+    if h < cursor then dfaAppendComplementLoop ranges (i + 1) n cursor maxVal paths
+    else
+      let l = if rlo < cursor then cursor else rlo
+      let _ = if l > cursor then dfaAppendScalarRangePaths paths cursor (l - 1) else ()
+      let next = if h >= maxVal then maxVal + 1 else h + 1
+      dfaAppendComplementLoop ranges (i + 1) n next maxVal paths
+
+fn dfaMarkAsciiCi : Bool -> Array (Int, Int) -> MutableArray Int -> Int -> Unit with { Mut }
+fn dfaMarkAsciiCi neg ranges marks b =
+  if b >= 128 then ()
+  else (
+    let _ = if classMatchesCi neg ranges b then mset marks b 1 else ()
+    dfaMarkAsciiCi neg ranges marks (b + 1)
+  )
+
+fn dfaRunEnd : MutableArray Int -> Int -> Int -> Int with { Mut }
+fn dfaRunEnd marks i n =
+  if i >= n then i
+  else if @mutableArray.getOr marks i 0 == 1 then dfaRunEnd marks (i + 1) n else i
+
+fn dfaAppendAsciiRuns : MutableArray Int -> Int -> MutableArray (Array (Int, Int)) -> Unit with { Mut }
+fn dfaAppendAsciiRuns marks i paths =
+  if i >= 128 || @mutableArray.len paths > dfaPathCap () then ()
+  else if @mutableArray.getOr marks i 0 == 0 then dfaAppendAsciiRuns marks (i + 1) paths
+  else
+    let end0 = dfaRunEnd marks i 128
+    let _ = dfaAppendScalarRangePaths paths i (end0 - 1)
+    dfaAppendAsciiRuns marks end0 paths
+
+fn dfaScalarPathsForInst : Inst -> MutableArray (Array (Int, Int)) with { Mut }
+fn dfaScalarPathsForInst inst =
+  let paths : MutableArray (Array (Int, Int)) = @mutableArray.new ()
+  match inst with
+    | ILit cp ->
+      dfaAppendScalarRangePaths paths cp cp
+    | ILitCi b ->
+      let _ = dfaAppendScalarRangePaths paths b b
+      if b >= 97 && b <= 122 then dfaAppendScalarRangePaths paths (b - 32) (b - 32) else ()
+    | IAny ->
+      let _ = dfaAppendScalarRangePaths paths 0 9
+      dfaAppendScalarRangePaths paths 11 1114111
+    | IScan ->
+      dfaAppendScalarRangePaths paths 0 1114111
+    | IClass neg ranges ->
+      if neg then dfaAppendComplementLoop ranges 0 (@array.len ranges) 0 1114111 paths
+      else dfaAppendRangesClipped ranges 0 1114111 paths
+    | IClassCi neg ranges ->
+      let marks = makeIntArray 128 0
+      let _ = dfaMarkAsciiCi neg ranges marks 0
+      let _ = dfaAppendAsciiRuns marks 0 paths
+      if neg then dfaAppendComplementLoop ranges 0 (@array.len ranges) 128 1114111 paths
+      else dfaAppendRangesClipped ranges 128 1114111 paths
+    | _ -> ()
+  paths
+
+fn dfaHasWordBoundary : Array Inst -> Int -> Bool
+fn dfaHasWordBoundary insts i =
+  if i < 0 || i >= @array.len insts then false
+  else
+    match @array.get insts i with
+      | @option.None -> false
+      | @option.Some inst ->
+        match inst with
+          | IWordBoundary _ -> true
+          | _ -> dfaHasWordBoundary insts (i + 1)
+
+record ByteBuild {
+  bk : MutableArray Int,
+  ba : MutableArray Int,
+  bb : MutableArray Int,
+  bc : MutableArray Int,
+  bd : MutableArray Int,
+  entry : MutableArray Int,
+  fail : Ref
+}
+
+fn bbPush : ByteBuild -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn bbPush bb k a b c d =
+  let _ = @mutableArray.push bb.bk k
+  let _ = @mutableArray.push bb.ba a
+  let _ = @mutableArray.push bb.bb b
+  let _ = @mutableArray.push bb.bc c
+  let _ = @mutableArray.push bb.bd d
+  ()
+
+fn bbLen : ByteBuild -> Int with { Mut }
+fn bbLen bb = @mutableArray.len bb.bk
+
+fn bbPushSingle : ByteBuild -> Int -> Int -> Int with { Mut }
+fn bbPushSingle bb k a =
+  if bbLen bb + 1 > dfaMaxByteInsts () then
+    let _ = @ref.set bb.fail 1
+    -1
+  else (
+    let base = bbLen bb
+    let _ = bbPush bb k a 0 0 0
+    base
+  )
+
+fn dfaSumPathLens : MutableArray (Array (Int, Int)) -> Int -> Int -> Int -> Int with { Mut }
+fn dfaSumPathLens paths i n acc =
+  if i < 0 || i >= n then acc
+  else
+    let path = @mutableArray.getOr paths i (@array.empty ())
+    dfaSumPathLens paths (i + 1) n (acc + @array.len path)
+
+fn dfaEmitOnePath : ByteBuild -> Array (Int, Int) -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn dfaEmitOnePath bb path plen j cursor nextPc =
+  if j < 0 || j >= plen || j >= @array.len path then cursor
+  else
+    let (lo, hi) = @array.at path j
+    let target = if j + 1 >= plen then nextPc else cursor + 1
+    let mid = if j == 0 then 0 else 1
+    let _ = bbPush bb 1 target mid lo hi
+    dfaEmitOnePath bb path plen (j + 1) (cursor + 1) nextPc
+
+fn dfaEmitByteChains : ByteBuild -> MutableArray (Array (Int, Int)) -> Int -> Int -> Int -> Int -> MutableArray Int -> Int with { Mut }
+fn dfaEmitByteChains bb paths i count cursor nextPc starts =
+  if i >= count then cursor
+  else (
+    let _ = if i >= 0 && i < @mutableArray.len starts then mset starts i cursor else ()
+    let path = @mutableArray.getOr paths i (@array.empty ())
+    let plen = @array.len path
+    let nextCursor = dfaEmitOnePath bb path plen 0 cursor nextPc
+    dfaEmitByteChains bb paths (i + 1) count nextCursor nextPc starts
+  )
+
+fn dfaEmitSplits : ByteBuild -> MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
+fn dfaEmitSplits bb starts count splitBase k =
+  if k >= count - 1 then ()
+  else
+    let a = @mutableArray.getOr starts k (-1)
+    let b =
+      if k == count - 2 then @mutableArray.getOr starts (count - 1) (-1)
+      else splitBase + k + 1
+    let _ = bbPush bb 2 a b 0 0
+    dfaEmitSplits bb starts count splitBase (k + 1)
+
+fn dfaEmitScalarPaths : ByteBuild -> MutableArray (Array (Int, Int)) -> Int -> Int with { Mut }
+fn dfaEmitScalarPaths bb paths nextPc =
+  let count = @mutableArray.len paths
+  if @ref.get bb.fail == 1 then -1
+  else if count <= 0 then
+    let _ = bbPushSingle bb 3 (-1)
+    bbLen bb - 1
+  else if count > dfaPathCap () then
+    let _ = @ref.set bb.fail 1
+    -1
+  else
+    let sumL = dfaSumPathLens paths 0 count 0
+    let total = sumL + count - 1
+    let base = bbLen bb
+    if base + total > dfaMaxByteInsts () then
+      let _ = @ref.set bb.fail 1
+      -1
+    else (
+      let starts = makeIntArray count 0
+      let splitBase = dfaEmitByteChains bb paths 0 count base nextPc starts
+      if count > 1 then
+        let _ =
+          let _ = dfaEmitSplits bb starts count splitBase 0
+          ()
+        splitBase
+      else @mutableArray.getOr starts 0 base
+    )
+
+fn dfaBuildBnfLoop : ByteBuild -> Array Inst -> Int -> Unit with { Mut }
+fn dfaBuildBnfLoop bb insts i =
+  if i < 0 || @ref.get bb.fail == 1 then ()
+  else
+    let m = @array.len insts
+    let nextEntry = if i + 1 < m then @mutableArray.getOr bb.entry (i + 1) (-1) else -1
+    match @array.get insts i with
+      | @option.None -> ()
+      | @option.Some inst ->
+        let startLen = bbLen bb
+        let entryPc =
+          match inst with
+            | IMatch ->
+              let _ = bbPushSingle bb 0 0
+              startLen
+            | IStart ->
+              let _ = bbPushSingle bb 4 nextEntry
+              startLen
+            | IEnd ->
+              let _ = bbPushSingle bb 5 nextEntry
+              startLen
+            | IJmp target ->
+              let _ = bbPushSingle bb 3 (-(target + 2))
+              startLen
+            | ISplit a b ->
+              if bbLen bb + 1 > dfaMaxByteInsts () then (
+                let _ = @ref.set bb.fail 1
+                -1
+              ) else (
+                let _ = bbPush bb 2 (-(a + 2)) (-(b + 2)) 0 0
+                startLen
+              )
+            | ISave _ ->
+              if nextEntry >= 0 then nextEntry else startLen
+            | IWordBoundary _ ->
+              let _ = @ref.set bb.fail 1
+              -1
+            | _ ->
+              let paths = dfaScalarPathsForInst inst
+              if @mutableArray.len paths > dfaPathCap () then (
+                let _ = @ref.set bb.fail 1
+                -1
+              ) else
+                dfaEmitScalarPaths bb paths nextEntry
+        let _ =
+          if i >= 0 && i < @mutableArray.len bb.entry then
+            mset bb.entry i entryPc
+          else ()
+        dfaBuildBnfLoop bb insts (i - 1)
+
+fn dfaPatchTarget : ByteBuild -> Int -> Int with { Mut }
+fn dfaPatchTarget bb value =
+  if value <= -2 then
+    let scalarPc = -value - 2
+    @mutableArray.getOr bb.entry scalarPc (-1)
+  else value
+
+fn dfaPatchBnfLoop : ByteBuild -> Int -> Unit with { Mut }
+fn dfaPatchBnfLoop bb pc =
+  if pc < 0 || pc >= bbLen bb then ()
+  else (
+    let k = @mutableArray.getOr bb.bk pc (-1)
+    if k == 3 then
+      let v = @mutableArray.getOr bb.ba pc (-1)
+      let _ =
+        if v <= -2 then
+          mset bb.ba pc (dfaPatchTarget bb v)
+        else ()
+      ()
+    else if k == 2 then (
+      let va = @mutableArray.getOr bb.ba pc (-1)
+      let vb = @mutableArray.getOr bb.bb pc (-1)
+      let _ = if va <= -2 then mset bb.ba pc (dfaPatchTarget bb va) else ()
+      let _ = if vb <= -2 then mset bb.bb pc (dfaPatchTarget bb vb) else ()
+      ()
+    ) else ()
+    dfaPatchBnfLoop bb (pc + 1)
+  )
+
+record ByteNfa {
+  size : Int,
+  kinds : Array Int,
+  aa : Array Int,
+  ab : Array Int,
+  ac : Array Int,
+  ad : Array Int,
+  classOf : Array Int,
+  numClasses : Int,
+  reps : Array Int,
+  startEntry : Int
+}
+
+record ByteClasses {
+  cls : Array Int,
+  num : Int,
+  reps : Array Int
+}
+
+fn dfaSetBreak : MutableArray Int -> Int -> Unit with { Mut }
+fn dfaSetBreak breaks idx =
+  if idx >= 0 && idx < @mutableArray.len breaks then
+    let _ = mset breaks idx 1
+    ()
+  else ()
+
+fn dfaCollectBreaksLoop : Array Int -> Array Int -> Array Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn dfaCollectBreaksLoop kinds ac ad pc breaks =
+  if pc < 0 || pc >= @array.len kinds then ()
+  else (
+    let _ =
+      if @array.getOr kinds pc (-1) == 1 then (
+        let lo = @array.getOr ac pc 0
+        let hi = @array.getOr ad pc 0
+        let _ = dfaSetBreak breaks lo
+        dfaSetBreak breaks (hi + 1)
+      ) else ()
+    dfaCollectBreaksLoop kinds ac ad (pc + 1) breaks
+  )
+
+fn dfaBuildSegmentsLoop : MutableArray Int -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int with { Mut }
+fn dfaBuildSegmentsLoop breaks b curSeg count segOf segStart =
+  if b >= 256 then count
+  else
+    let starts = @mutableArray.getOr breaks b 0 == 1
+    let seg = if starts then count else curSeg
+    let nextCount = if starts then count + 1 else count
+    let _ = if starts && seg >= 0 && seg < @mutableArray.len segStart then mset segStart seg b else ()
+    let _ = mset segOf b seg
+    dfaBuildSegmentsLoop breaks (b + 1) seg nextCount segOf segStart
+
+fn dfaResetMarks : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn dfaResetMarks hasIn hasOut c num =
+  if c >= num then ()
+  else (
+    let _ = mset hasIn c 0
+    let _ = mset hasOut c 0
+    dfaResetMarks hasIn hasOut (c + 1) num
+  )
+
+fn dfaMarkSegments : MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn dfaMarkSegments segClass segStart segCount seg lo hi hasIn hasOut =
+  if seg >= segCount then ()
+  else (
+    let rep = @mutableArray.getOr segStart seg 0
+    let c = @mutableArray.getOr segClass seg 0
+    let _ =
+      if rep >= lo && rep <= hi then mset hasIn c 1
+      else mset hasOut c 1
+    dfaMarkSegments segClass segStart segCount (seg + 1) lo hi hasIn hasOut
+  )
+
+fn dfaAssignSplits : MutableArray Int -> MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int with { Mut }
+fn dfaAssignSplits hasIn hasOut splitId c oldNum next =
+  if c >= oldNum then next
+  else if @mutableArray.getOr hasIn c 0 == 1 && @mutableArray.getOr hasOut c 0 == 1 then (
+    let _ = mset splitId c next
+    dfaAssignSplits hasIn hasOut splitId (c + 1) oldNum (next + 1)
+  ) else (
+    let _ = mset splitId c (-1)
+    dfaAssignSplits hasIn hasOut splitId (c + 1) oldNum next
+  )
+
+fn dfaApplySplits : MutableArray Int -> MutableArray Int -> MutableArray Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn dfaApplySplits segClass segStart splitId segCount seg lo hi =
+  if seg >= segCount then ()
+  else (
+    let rep = @mutableArray.getOr segStart seg 0
+    let _ =
+      if rep >= lo && rep <= hi then
+        let c = @mutableArray.getOr segClass seg 0
+        let sid = @mutableArray.getOr splitId c (-1)
+        if sid >= 0 then mset segClass seg sid else ()
+      else ()
+    dfaApplySplits segClass segStart splitId segCount (seg + 1) lo hi
+  )
+
+fn dfaComputeByteClasses : Array Int -> Array Int -> Array Int -> ByteClasses with { Mut }
+fn dfaComputeByteClasses kinds ac ad =
+  let breaks = makeIntArray 257 0
+  let _ = dfaSetBreak breaks 0
+  let _ = dfaSetBreak breaks 256
+  let _ = dfaCollectBreaksLoop kinds ac ad 0 breaks
+  let segOf = makeIntArray 256 0
+  let segStart = makeIntArray 256 0
+  let segCount = dfaBuildSegmentsLoop breaks 0 (-1) 0 segOf segStart
+  let segClass = makeIntArray segCount 0
+  let hasIn = makeIntArray segCount 0
+  let hasOut = makeIntArray segCount 0
+  let splitId = makeIntArray segCount (-1)
+  let numRef = @ref.new 1
+  let _ = dfaRefineAll kinds ac ad segClass segStart segCount hasIn hasOut splitId numRef 0
+  let num = @ref.get numRef
+  let cls = makeIntArray 256 0
+  let _ = dfaMapBytesToClasses segOf segClass 0 cls
+  let reps = makeIntArray num (-1)
+  let _ = dfaFillReps cls reps 0 num
+  ByteClasses { cls = @mutableArray.toArray cls, num = num, reps = @mutableArray.toArray reps }
+
+fn dfaRefineAll : Array Int -> Array Int -> Array Int -> MutableArray Int -> MutableArray Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Ref -> Int -> Unit with { Mut }
+fn dfaRefineAll kinds ac ad segClass segStart segCount hasIn hasOut splitId numRef pc =
+  if pc < 0 || pc >= @array.len kinds then ()
+  else
+    let _ =
+      if @array.getOr kinds pc (-1) == 1 then (
+        let lo = @array.getOr ac pc 0
+        let hi = @array.getOr ad pc 0
+        let oldNum = @ref.get numRef
+        let _ = dfaResetMarks hasIn hasOut 0 oldNum
+        let _ = dfaMarkSegments segClass segStart segCount 0 lo hi hasIn hasOut
+        let newNum = dfaAssignSplits hasIn hasOut splitId 0 oldNum oldNum
+        let _ = @ref.set numRef newNum
+        dfaApplySplits segClass segStart splitId segCount 0 lo hi
+      ) else ()
+    dfaRefineAll kinds ac ad segClass segStart segCount hasIn hasOut splitId numRef (pc + 1)
+
+fn dfaMapBytesToClasses : MutableArray Int -> MutableArray Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn dfaMapBytesToClasses segOf segClass b cls =
+  if b >= 256 then ()
+  else (
+    let seg = @mutableArray.getOr segOf b 0
+    let c = @mutableArray.getOr segClass seg 0
+    let _ = mset cls b c
+    dfaMapBytesToClasses segOf segClass (b + 1) cls
+  )
+
+fn dfaFillReps : MutableArray Int -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn dfaFillReps cls reps b num =
+  if b >= 256 then ()
+  else (
+    let c = @mutableArray.getOr cls b 0
+    let _ =
+      if c >= 0 && c < num && @mutableArray.getOr reps c (-1) < 0 then
+        mset reps c b
+      else ()
+    dfaFillReps cls reps (b + 1) num
+  )
+
+-- ---- Dense DFA determinization ----
+
+record DfaBuild {
+  nfa : ByteNfa,
+  items : MutableArray (Array Int),
+  trans : MutableArray Int,
+  accEnd : MutableArray Int,
+  bounds : MutableArray Int,
+  bucketHead : MutableArray Int,
+  bucketNext : MutableArray Int,
+  vis : MutableArray Int,
+  gen : Ref,
+  stack : MutableArray Int,
+  seeds : MutableArray Int,
+  itemBuf : MutableArray Int,
+  work : Ref,
+  failed : Ref
+}
+
+fn dfaPushItem : DfaBuild -> Int -> Int -> Int with { Mut }
+fn dfaPushItem db pc count =
+  if count >= 0 && count < @mutableArray.len db.itemBuf then (
+    let _ = mset db.itemBuf count pc
+    count + 1
+  ) else count
+
+fn dfaClosurePush : DfaBuild -> Int -> Int -> Int -> Int with { Mut }
+fn dfaClosurePush db pc sp gen =
+  if pc < 0 || pc >= db.nfa.size then sp
+  else if @mutableArray.getOr db.vis pc (-1) == gen then sp
+  else if sp < 0 || sp >= @mutableArray.len db.stack then sp
+  else (
+    let _ = mset db.vis pc gen
+    let _ = mset db.stack sp pc
+    sp + 1
+  )
+
+fn dfaClosureSeedLoop : DfaBuild -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn dfaClosureSeedLoop db i count sp gen =
+  if i >= count then sp
+  else
+    let pc = @mutableArray.getOr db.seeds i (-1)
+    dfaClosureSeedLoop db (i + 1) count (dfaClosurePush db pc sp gen) gen
+
+fn dfaClosureStep : DfaBuild -> Int -> Int -> Bool -> Bool -> Int -> Int with { Mut }
+fn dfaClosureStep db sp gen atStart atEnd count =
+  if @ref.get db.failed == 1 then -2
+  else if sp <= 0 then count
+  else
+    let w = @ref.get db.work + 1
+    let _ = @ref.set db.work w
+    if w > dfaMaxWork () then (
+      let _ = @ref.set db.failed 1
+      -2
+    ) else
+      let sp1 = sp - 1
+      let pc = @mutableArray.getOr db.stack sp1 (-1)
+      if pc < 0 || pc >= db.nfa.size then dfaClosureStep db sp1 gen atStart atEnd count
+      else
+        let k = @array.getOr db.nfa.kinds pc (-1)
+        if k == 0 then -1
+        else if k == 2 then
+          let a = @array.getOr db.nfa.aa pc (-1)
+          let b = @array.getOr db.nfa.ab pc (-1)
+          let sp2 = dfaClosurePush db a sp1 gen
+          let sp3 = dfaClosurePush db b sp2 gen
+          dfaClosureStep db sp3 gen atStart atEnd count
+        else if k == 3 then
+          let a = @array.getOr db.nfa.aa pc (-1)
+          dfaClosureStep db (dfaClosurePush db a sp1 gen) gen atStart atEnd count
+        else if k == 4 then
+          if atStart then dfaClosureStep db (dfaClosurePush db (@array.getOr db.nfa.aa pc (-1)) sp1 gen) gen atStart atEnd count
+          else dfaClosureStep db sp1 gen atStart atEnd count
+        else if k == 5 then
+          if atEnd then dfaClosureStep db (dfaClosurePush db (@array.getOr db.nfa.aa pc (-1)) sp1 gen) gen atStart atEnd count
+          else dfaClosureStep db sp1 gen atStart atEnd (dfaPushItem db pc count)
+        else if k == 1 then
+          dfaClosureStep db sp1 gen atStart atEnd (dfaPushItem db pc count)
+        else dfaClosureStep db sp1 gen atStart atEnd count
+
+fn dfaClosureRun : DfaBuild -> Int -> Bool -> Bool -> Int with { Mut }
+fn dfaClosureRun db seedCount atStart atEnd =
+  if @ref.get db.failed == 1 then -2
+  else
+    let gen = @ref.get db.gen + 1
+    let _ = @ref.set db.gen gen
+    let sp = dfaClosureSeedLoop db 0 seedCount 0 gen
+    dfaClosureStep db sp gen atStart atEnd 0
+
+fn dfaCopyItems : DfaBuild -> Int -> Array Int with { Mut }
+fn dfaCopyItems db count =
+  let out = @mutableArray.withCapacity count
+  let _ = dfaCopyItemsLoop db count 0 out
+  @mutableArray.toArray out
+
+fn dfaCopyItemsLoop : DfaBuild -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn dfaCopyItemsLoop db count i out =
+  if i >= count then ()
+  else (
+    let pc = @mutableArray.getOr db.itemBuf i (-1)
+    let _ = @mutableArray.push out pc
+    dfaCopyItemsLoop db count (i + 1) out
+  )
+
+fn dfaHashItems : Array Int -> Int -> Int -> Int -> Int
+fn dfaHashItems items i n h =
+  if i >= n then h
+  else
+    let pc = @array.getOr items i 0
+    dfaHashItems items (i + 1) n ((h * 131 + pc + 1) % 65521)
+
+fn dfaItemsEqual : Array Int -> Array Int -> Int -> Int -> Bool
+fn dfaItemsEqual a b i n =
+  if i >= n then true
+  else if @array.getOr a i (-1) != @array.getOr b i (-2) then false
+  else dfaItemsEqual a b (i + 1) n
+
+fn dfaFindInBucket : DfaBuild -> Array Int -> Int -> Int -> Int with { Mut }
+fn dfaFindInBucket db items n cur =
+  if cur < 0 then -1
+  else
+    let existing = @mutableArray.getOr db.items cur (@array.empty ())
+    if @array.len existing == n && dfaItemsEqual existing items 0 n then cur
+    else dfaFindInBucket db items n (@mutableArray.getOr db.bucketNext cur (-1))
+
+fn dfaComputeBoundary : DfaBuild -> Array Int -> Int -> Int -> Int
+fn dfaComputeBoundary db items i n =
+  if i >= n then 1
+  else
+    let pc = @array.getOr items i 0
+    if @array.getOr db.nfa.kinds pc (-1) == 1 && @array.getOr db.nfa.ab pc 0 == 1 then 0
+    else dfaComputeBoundary db items (i + 1) n
+
+fn dfaLoadSeedsFromItems : DfaBuild -> Array Int -> Int -> Unit with { Mut }
+fn dfaLoadSeedsFromItems db items n =
+  dfaLoadSeedsLoop db items n 0
+
+fn dfaLoadSeedsLoop : DfaBuild -> Array Int -> Int -> Int -> Unit with { Mut }
+fn dfaLoadSeedsLoop db items n i =
+  if i >= n then ()
+  else (
+    let pc = @array.getOr items i (-1)
+    let _ =
+      if i >= 0 && i < @mutableArray.len db.seeds then mset db.seeds i pc else ()
+    dfaLoadSeedsLoop db items n (i + 1)
+  )
+
+fn dfaEndAcceptForItems : DfaBuild -> Array Int -> Bool -> Int with { Mut }
+fn dfaEndAcceptForItems db items atStart =
+  let n = @array.len items
+  let _ = dfaLoadSeedsFromItems db items n
+  let res = dfaClosureRun db n atStart true
+  if res == -1 then 1 else 0
+
+fn dfaInternState : DfaBuild -> Array Int -> Int with { Mut }
+fn dfaInternState db items =
+  if @ref.get db.failed == 1 then -1
+  else
+    let n = @array.len items
+    if n <= 0 then -1
+    else
+      let hash = dfaHashItems items 0 n 0
+      let bucketCount = dfaBucketCount ()
+      let bucket = if bucketCount > 0 then hash % bucketCount else 0
+      let found = dfaFindInBucket db items n (@mutableArray.getOr db.bucketHead bucket (-1))
+      if found >= 0 then found
+      else
+        let id = @mutableArray.len db.items
+        let c = db.nfa.numClasses
+        if id >= dfaMaxStates () || (id + 1) * c > dfaMaxCells () then (
+          let _ = @ref.set db.failed 1
+          -1
+        ) else
+          let boundary = dfaComputeBoundary db items 0 n
+          let acc = dfaEndAcceptForItems db items false
+          let _ =
+            if @ref.get db.failed == 1 then -1
+            else (
+              let _ = @mutableArray.push db.items items
+              let _ = @mutableArray.push db.accEnd acc
+              let _ = @mutableArray.push db.bounds boundary
+              let head = @mutableArray.getOr db.bucketHead bucket (-1)
+              let _ = @mutableArray.push db.bucketNext head
+              let _ = mset db.bucketHead bucket id
+              id
+            )
+          if @ref.get db.failed == 1 then -1 else id
+
+fn dfaMakeStateFromSeeds : DfaBuild -> Int -> Bool -> Int with { Mut }
+fn dfaMakeStateFromSeeds db seedCount atStart =
+  let res = dfaClosureRun db seedCount atStart false
+  if res == -1 then 0
+  else if res < 0 then -1
+  else if res == 0 then -1
+  else
+    let raw = dfaCopyItems db res
+    let sorted = @array.sortBy dfaIntCmp raw
+    dfaInternState db sorted
+
+fn dfaCollectSeeds : DfaBuild -> Array Int -> Int -> Int -> Int -> Int -> Int with { Mut }
+fn dfaCollectSeeds db items i n rep count =
+  if i >= n then count
+  else
+    let pc = @array.getOr items i (-1)
+    if @array.getOr db.nfa.kinds pc (-1) == 1
+      && @array.getOr db.nfa.ac pc 0 <= rep
+      && rep <= @array.getOr db.nfa.ad pc 0
+      && count >= 0
+      && count < @mutableArray.len db.seeds then
+      let target = @array.getOr db.nfa.aa pc (-1)
+      if target >= 0 then (
+        let _ = mset db.seeds count target
+        dfaCollectSeeds db items (i + 1) n rep (count + 1)
+      ) else dfaCollectSeeds db items (i + 1) n rep count
+    else dfaCollectSeeds db items (i + 1) n rep count
+
+fn dfaPushFilled : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn dfaPushFilled arr count fill =
+  if count <= 0 then ()
+  else (
+    let _ = @mutableArray.push arr fill
+    dfaPushFilled arr (count - 1) fill
+  )
+
+fn dfaProcessClasses : DfaBuild -> Int -> Int -> Int -> Unit with { Mut }
+fn dfaProcessClasses db cur c numClasses =
+  if c >= numClasses || @ref.get db.failed == 1 then ()
+  else (
+    let rep = @array.getOr db.nfa.reps c (-1)
+    let items = @mutableArray.getOr db.items cur (@array.empty ())
+    let itemCount = @array.len items
+    let w = @ref.get db.work + itemCount + 1
+    let _ = @ref.set db.work w
+    let _ =
+      if w > dfaMaxWork () then (
+        let _ = @ref.set db.failed 1
+        ()
+      ) else ()
+    if @ref.get db.failed == 1 then ()
+    else (
+      let sc = dfaCollectSeeds db items 0 itemCount rep 0
+      let ns = if sc <= 0 then -1 else dfaMakeStateFromSeeds db sc false
+      let _ =
+        if @ref.get db.failed == 0 && cur >= 0 && cur * numClasses + c < @mutableArray.len db.trans then
+          mset db.trans (cur * numClasses + c) ns
+        else ()
+      dfaProcessClasses db cur (c + 1) numClasses
+    )
+  )
+
+fn dfaProcessStates : DfaBuild -> Int -> Unit with { Mut }
+fn dfaProcessStates db cur =
+  if @ref.get db.failed == 1 then ()
+  else if cur >= @mutableArray.len db.items then ()
+  else (
+    let c = db.nfa.numClasses
+    let _ =
+      if @mutableArray.len db.trans + c > dfaMaxCells () then (
+        let _ = @ref.set db.failed 1
+        ()
+      ) else dfaPushFilled db.trans c (-1)
+    if @ref.get db.failed == 1 then ()
+    else (
+      let _ = dfaProcessClasses db cur 0 c
+      if @ref.get db.failed == 0 then dfaProcessStates db (cur + 1) else ()
+    )
+  )
+
+fn dfaBuildProgram : ByteNfa -> @option.Option DfaProgram with { Mut }
+fn dfaBuildProgram bnf =
+  let c = bnf.numClasses
+  let items : MutableArray (Array Int) = @mutableArray.new ()
+  let _ = @mutableArray.push items (@array.empty ())
+  let trans = @mutableArray.new ()
+  let _ = dfaPushFilled trans c (-1)
+  let accEnd = @mutableArray.new ()
+  let _ = @mutableArray.push accEnd 1
+  let bounds = @mutableArray.new ()
+  let _ = @mutableArray.push bounds 1
+  let bucketHead = makeIntArray (dfaBucketCount ()) (-1)
+  let bucketNext = @mutableArray.new ()
+  let _ = @mutableArray.push bucketNext (-1)
+  let vis = makeIntArray bnf.size 0
+  let stack = makeIntArray bnf.size 0
+  let seeds = makeIntArray (bnf.size + 1) (-1)
+  let itemBuf = makeIntArray (bnf.size + 1) (-1)
+  let db = DfaBuild {
+    nfa = bnf,
+    items = items,
+    trans = trans,
+    accEnd = accEnd,
+    bounds = bounds,
+    bucketHead = bucketHead,
+    bucketNext = bucketNext,
+    vis = vis,
+    gen = @ref.new 0,
+    stack = stack,
+    seeds = seeds,
+    itemBuf = itemBuf,
+    work = @ref.new 0,
+    failed = @ref.new 0
+  }
+  let _ = if bnf.size <= 0 then @ref.set db.failed 1 else ()
+  let _ =
+    if @ref.get db.failed == 1 then ()
+    else (
+      let _ = mset db.seeds 0 bnf.startEntry
+      ()
+    )
+  let startState =
+    if @ref.get db.failed == 1 then -1 else dfaMakeStateFromSeeds db 1 false
+  let startStateBol =
+    if @ref.get db.failed == 1 then -1 else (
+      let _ = mset db.seeds 0 bnf.startEntry
+      dfaMakeStateFromSeeds db 1 true
+    )
+  let _ = if @ref.get db.failed == 0 then dfaProcessStates db 1 else ()
+  if @ref.get db.failed == 1 then @option.None
+  else
+    let bolAcc =
+      if startStateBol < 0 then 0
+      else if startStateBol == 0 then 1
+      else
+        let sItems = @mutableArray.getOr db.items startStateBol (@array.empty ())
+        dfaEndAcceptForItems db sItems true
+    if @ref.get db.failed == 1 then @option.None
+    else
+      @option.Some (DfaProgram {
+        classOf = db.nfa.classOf,
+        numClasses = bnf.numClasses,
+        transitions = @mutableArray.toArray db.trans,
+        acceptEnd = @mutableArray.toArray db.accEnd,
+        boundary = @mutableArray.toArray db.bounds,
+        startState = startState,
+        startStateBol = startStateBol,
+        bolAcceptEnd = bolAcc
+      })
+
+-- ---- DFA construction entry point ----
+
+fn dfaBuildWith : Array Inst -> Int -> @option.Option DfaProgram with { Mut }
+fn dfaBuildWith insts startPc =
+  if dfaHasWordBoundary insts 0 then @option.None
+  else
+    let m = @array.len insts
+    if m <= 0 || startPc < 0 || startPc >= m then @option.None
+    else (
+      let entry = makeIntArray m (-1)
+      let bb = ByteBuild {
+        bk = @mutableArray.new (),
+        ba = @mutableArray.new (),
+        bb = @mutableArray.new (),
+        bc = @mutableArray.new (),
+        bd = @mutableArray.new (),
+        entry = entry,
+        fail = @ref.new 0
+      }
+      let _ = dfaBuildBnfLoop bb insts (m - 1)
+      let _ = if @ref.get bb.fail == 0 then dfaPatchBnfLoop bb 0 else ()
+      if @ref.get bb.fail == 1 then @option.None
+      else
+        let size = @mutableArray.len bb.bk
+        let startEntry = @mutableArray.getOr bb.entry startPc (-1)
+        if size <= 0 || size > dfaMaxByteInsts () || startEntry < 0 then @option.None
+        else
+          let kinds = @mutableArray.toArray bb.bk
+          let aa = @mutableArray.toArray bb.ba
+          let ab = @mutableArray.toArray bb.bb
+          let ac = @mutableArray.toArray bb.bc
+          let ad = @mutableArray.toArray bb.bd
+          let classes = dfaComputeByteClasses kinds ac ad
+          let bnf = ByteNfa {
+            size = size,
+            kinds = kinds,
+            aa = aa,
+            ab = ab,
+            ac = ac,
+            ad = ad,
+            classOf = classes.cls,
+            numClasses = classes.num,
+            reps = classes.reps,
+            startEntry = startEntry
+          }
+          dfaBuildProgram bnf
+    )
+
+-- ---- Runtime search (no allocation) ----
+
+fn dfaScan : DfaProgram -> String -> Int -> Int -> Int -> Int
+fn dfaScan d s pos slen state =
+  if state == 0 then 1
+  else if state < 0 then 0
+  else if pos >= slen then
+    if @array.getOr d.boundary state 0 == 0 then -1
+    else
+      let ok =
+        if pos == 0 then d.bolAcceptEnd else @array.getOr d.acceptEnd state 0
+      if ok == 1 then 1 else 0
+  else
+    let b = @str.byteAtOr s pos (-1)
+    let c = @array.getOr d.classOf b 0
+    let ns = @array.getOr d.transitions (state * d.numClasses + c) (-1)
+    if ns < 0 then
+      if @array.getOr d.boundary state 0 == 0 || b >= 128 then -1 else 0
+    else dfaScan d s (pos + 1) slen ns
+
+-- Returns 1 for a match, 0 for no match, and -1 when the input bytes need the
+-- scalar NFA fallback (invalid or truncated UTF-8).
+fn dfaIsMatch : DfaProgram -> String -> Int -> Int -> Int
+fn dfaIsMatch d s startPos slen =
+  if startPos > slen then 0
+  else
+    let state = if startPos == 0 then d.startStateBol else d.startState
+    if state < 0 then 0
+    else if state == 0 then 1
+    else dfaScan d s startPos slen state
