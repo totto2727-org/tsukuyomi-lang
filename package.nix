@@ -11,12 +11,12 @@
   binaryen,
   wasm-tools,
   seedWasm ? fetchurl {
-    name = "tky-0.3.0.wasm";
+    name = "tky-0.3.0-seed.c67cf0f75a8d.wasm";
     urls = [
-      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0/tky.wasm"
-      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/c264ebf3f9e01f7ebe3fa436c17a6e560af95017/public/v/0.3.0/tky.wasm"
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-seed.c67cf0f75a8d/tky.wasm"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/v/0.3.0-seed.c67cf0f75a8d/tky.wasm"
     ];
-    hash = "sha256-wKLE7PdxMyciUqlORRBnaON3c9tI3zOX7VINDs5vjp8=";
+    hash = "sha256-k4CPzNwM48ySYZQfwSBTq4e3aVzq8eC4lRfhHGkyxzs=";
   },
   seedC ? null,
   enableIbexBridge ? false,
@@ -268,7 +268,12 @@ stdenv.mkDerivation {
     ${
       if seedWasm != null then
         ''
-          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats ${seedWasm} -- emit-c "$PWD/cmd/tky" "$stage_dir/seed.c"
+          ${tkyWasmtimeBridge}/bin/tky-wasmtime-run --print-stats --max-memory-mib 4096 ${seedWasm} -- emit-c "$PWD/cmd/tky" "$stage_dir/seed.c" 2>"$stage_dir/seed.log" || {
+            cat "$stage_dir/seed.log" >&2
+            exit 1
+          }
+          test -s "$stage_dir/seed.c"
+          grep -E 'mode=core exit_code=0 .*live_allocations=0( |$)' "$stage_dir/seed.log"
           clang -std=c11 -O2 \
             -I "$TKY_RT_INCLUDE_DIR" \
             "$stage_dir/seed.c" \
@@ -294,23 +299,25 @@ stdenv.mkDerivation {
       else
         ''
           echo "error: Tsukuyomi pure sandbox builds require seedWasm (prebuilt tky.wasm) or seedC (C11 bootstrap stage file)." >&2
-          echo "hint: pass --arg seedWasm ./_build/wasm/tky.wasm or --arg seedC ./_build/bootstrap/stageA.c" >&2
+          echo "hint: supply a verified seedWasm or explicitly select seedC with seedWasm = null" >&2
           exit 1
         ''
     }
 
-    "$stage_dir/tky_stageA" emit-c "$PWD/cmd/tky" "$stage_dir/stageA.c"
-    clang -std=c11 -O2 \
-      -I "$TKY_RT_INCLUDE_DIR" \
-      "$stage_dir/stageA.c" \
-      cmd/tky/preview.c \
-      "$TKY_RT_LIB_PATH" \
-      ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
-      ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
-      ${lib.concatStringsSep " " linkExtraFlags} \
-      -o "$stage_dir/bin/tky"
-    "$stage_dir/bin/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageB.c"
-    cmp -s "$stage_dir/stageA.c" "$stage_dir/stageB.c"
+    mkdir -p "$stage_dir/stageB" "$stage_dir/stageC"
+    "$stage_dir/tky_stageA" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageB/tky"
+    "$stage_dir/stageB/tky" build --no-cache --backend c --release "$PWD/cmd/tky" -o "$stage_dir/stageC/tky"
+    "$stage_dir/stageB/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageB.c"
+    "$stage_dir/stageC/tky" emit-c "$PWD/cmd/tky" "$stage_dir/stageC.c"
+    for suffix in .c /tky; do
+      b="$stage_dir/stageB$suffix"
+      c="$stage_dir/stageC$suffix"
+      test -s "$b"
+      test "$(sha256sum < "$b")" = "$(sha256sum < "$c")"
+      cmp "$b" "$c"
+    done
+    install -m 0755 "$stage_dir/stageC/tky" "$stage_dir/bin/tky.tmp"
+    mv "$stage_dir/bin/tky.tmp" "$stage_dir/bin/tky"
 
     "$stage_dir/bin/tky" emit-c cmd/tkyx "$stage_dir/tkyx.c"
     clang -std=c11 -O2 \
@@ -328,10 +335,24 @@ stdenv.mkDerivation {
       ${lib.concatStringsSep " " linkExtraFlags} \
       -o "$stage_dir/bin/fsl-testgen-target-tky"
 
-    if ! "$stage_dir/bin/tky" build --no-cache --target wasm-core --release cmd/tky_wasm -o "$stage_dir/wasm/tky.wasm"; then
-      "$stage_dir/bin/tky" build --no-cache --target wasm-core --release "$PWD" -o "$stage_dir/wasm/tky.wasm"
-    fi
-    test -f "$stage_dir/wasm/tky.wasm"
+    "$stage_dir/bin/tky" build --no-cache --target wasm-core --release "$PWD/cmd/tky_wasm" -o "$stage_dir/wasm/tky.wasm"
+    test -s "$stage_dir/wasm/tky.wasm"
+
+    ${lib.optionalString stdenv.hostPlatform.isAarch64 ''
+      # Cranelift can exceed the AArch64 branch range after release inlining.
+      module="$stage_dir/wasm/tky.wasm"
+      runner="${tkyWasmtimeBridge}/bin/tky-wasmtime-run"
+      if ! "$runner" "$module" -- --version 2>"$stage_dir/wasm.log"; then
+        cat "$stage_dir/wasm.log" >&2
+        grep -Fq 'aarch64/inst/' "$stage_dir/wasm.log" || exit 1
+        grep -Fq 'pc_rel <= self.max_pos_range()' "$stage_dir/wasm.log" || exit 1
+        "$TKY_WASM_OPT" --enable-simd --enable-multivalue --enable-tail-call \
+          --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \
+          --reorder-functions-by-name "$module" -o "$module.tmp"
+        "$runner" "$module.tmp" -- --version
+        mv "$module.tmp" "$module"
+      fi
+    ''}
 
     runHook postBuild
   '';

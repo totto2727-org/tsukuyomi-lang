@@ -137,7 +137,7 @@ nix profile install github:totto2727-org/tsukuyomi-lang
 
   outputs = { self, tsukuyomi, ... }: {
     # Add tsukuyomi.overlays.default to nixpkgs overlays or use tsukuyomi.packages.<system>.default.
-    # For pure sandbox builds, override package.nix with seedWasm (prebuilt tky.wasm) or seedC.
+    # Nix fetches the SHA-256-pinned Wasm seed before the sandbox build.
   };
 }
 ```
@@ -192,7 +192,7 @@ For standard library and ecosystem coverage, see [docs/COMPATIBILITY.md](docs/CO
 
 ## Development
 
-For repository layout, contributor workflows, `vp run ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For cold bootstrapping from Git history and `tky.wasm` Wasmtime seed execution, see [BOOTSTRAP.md](BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+For repository layout, contributor workflows, `vp run ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For Wasm seed verification, the Stage B/C fixed point, and seed promotion, see [BOOTSTRAP.md](BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 

@@ -138,9 +138,14 @@ Local patch (no upstream repository): `tsukuyomi-extensions.patch` under `automa
 | `pnpm`        | `12.30.1`                                                                                                               |
 | `cargo`       | `1.97.1` (`c980f4866`, 2026-06-30)                                                                                      |
 
-## Internal Tsukuyomi Bootstrap Anchors
+## Wasm bootstrap seed
 
-| Tag                       | Exact Commit SHA                           | Role                                                                      |
-| ------------------------- | ------------------------------------------ | ------------------------------------------------------------------------- |
-| `stage0-rust-bootstrap`   | `7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3` | Frozen final Rust Stage 0 compiler before Stage 2 cutover                 |
-| `stage2-selfhost-cutover` | `558b8b520f87bbbb11145e7ad5ac245514b079bb` | First 100% self-hosted `.tky` compiler on `main` (Stage 0 crates removed) |
+- Compiler source H in [tsukuyomi-lang](https://github.com/totto2727-org/tsukuyomi-lang/commit/c67cf0f75a8d680731f608ce5720a7ac21a860cd) is `c67cf0f75a8d680731f608ce5720a7ac21a860cd`.
+- Seed version V is [0.3.0-seed.c67cf0f75a8d](https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-seed.c67cf0f75a8d/tky.wasm). The language version remains `0.3.0`.
+- Distribution commit D in [tsukuyomi-wasm](https://github.com/totto2727-org/tsukuyomi-wasm/commit/b7d6bc967bb91246967304e251c6c19e89a51e0c) is `b7d6bc967bb91246967304e251c6c19e89a51e0c`.
+- The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/v/0.3.0-seed.c67cf0f75a8d/tky.wasm) and the versioned URL serve the same 25,126,290-byte `wasm-core` module.
+- SHA-256 is `93808fccdc0ce3cc9261941fc12053ab87b7695ceaf1e0b89517e11c6932c73b`.
+- Nix SRI is `sha256-k4CPzNwM48ySYZQfwSBTq4e3aVzq8eC4lRfhHGkyxzs=`.
+- The [distribution manifest](https://github.com/totto2727-org/tsukuyomi-wasm/blob/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/manifest.json) records the optimizer for this seed as `binaryen-133 -Oz --always-inline-max-function-size=0 --flexible-inline-max-function-size=0 --one-caller-inline-max-function-size=0 --enable-simd --enable-tail-call --enable-bulk-memory --enable-sign-ext --enable-mutable-globals && binaryen-133 --enable-simd --enable-tail-call --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --reorder-functions-by-name`.
+
+Follow the [seed promotion procedure](../BOOTSTRAP.md#promote-a-seed) for each new version.

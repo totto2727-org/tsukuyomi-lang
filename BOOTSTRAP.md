@@ -1,26 +1,31 @@
 # Bootstrapping Tsukuyomi (`tky`) from Cold Source
 
 Tsukuyomi is a **100% self-hosted compiler** written in `.tky` (`compiler/*` + `cmd/*`).
-All 10 Stage 0 Rust compiler crates (`tky-pkg`, `tky-syntax`, `tky-types`, `tky-prove`, `tky-mir`, `tky-codegen-c`, `tky-codegen-cranelift`, `tky-codegen-wasm`, `tky-lsp`, `tky-cli`) have been removed from `HEAD`.
 
-## Cold Git Bootstrap Chain
+## Seed input
 
-Cold bootstrapping walks the Git history chain from the frozen Rust Stage 0 anchor through the self-hosting cutover and language bridge commits to `HEAD`:
+Use [seed 0.3.0-seed.c67cf0f75a8d](https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-seed.c67cf0f75a8d/tky.wasm).
+The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/v/0.3.0-seed.c67cf0f75a8d/tky.wasm) serves the same 25,126,290 bytes.
+The SHA-256 is `93808fccdc0ce3cc9261941fc12053ab87b7695ceaf1e0b89517e11c6932c73b`.
+See [seed provenance](docs/REFERENCES.md#wasm-bootstrap-seed) for both commits, the Nix SRI, and the Binaryen 133 optimization passes.
 
-1. **`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`** (`stage0Sha` / `stage0-rust-bootstrap`): Frozen Rust Stage 0 bootstrap compiler.
-2. **`558b8b520f87bbbb11145e7ad5ac245514b079bb`** (`stage2Sha` / `stage2-selfhost-cutover`): First 100% self-hosted `.tky` compiler (legacy `Vec`/`Buf`/1-arg `Map`).
-3. **`03dc2d470e061dacec483566bf6817883e9854aa`** (`bridgeSha`): Collection bridge adding immutable-by-default `Array`/`Map k v`/`Set` with Perceus `rc == 1` COW in-place reuse and `MutableArray`/`MutableMap`/`MutableSet`/`MutableBuffer`.
-4. **`3723b1dd7c2017ddf3561557fb22d612dbce7a3e`** (`schemaBridgeSha`): Schema and build cache bridge adding generic records, `deriving (Schema)`, content-hashed incremental caching (`_build/cache/`), and `std/{json,nullable,nullish}` without generic `record Schema a`.
-5. **`bcfe5f175f362f5000178117b1cc6cfe88606432`** (`preLangStdSha`) provides the performance bridge.
-6. **`94c184df60bf824f82647dc600ef088b4c150519`** (`langBridgeSha`) builds Stage A with the pre-Effect standard library at `c23ad8b5361ac92a7897ab1c2fb918cb4bc4fb87`.
-7. **`HEAD`** supplies the compiler and standard library used for the two fixed-point builds.
+The local script caches the input at `_build/bootstrap/seed/<V>/tky.wasm`, where V is the seed version.
+On a cache miss, fetch the versioned URL. Use the D-pinned mirror only if retrieval fails.
+Check the SHA-256 before every use, including cache hits. Stop on empty input or a digest mismatch.
+Reserve `_build/wasm/tky.wasm` for output.
 
-Seven native runtime and bridge crates exist under `crates/` on `HEAD`:
+Nix uses a fixed-output `fetchurl` with the same digest in SRI format.
+The sandbox needs no Git history or network access. A failed Wasm build must never trigger a C seed fallback.
+
+## Native dependencies
+
+The checkout supplies the native runtime and bridges.
 
 - `crates/tky-runtime`: C11 + `aarch64`/`x86_64` assembly M:N stackful fiber runtime (`libtky_rt.a`).
 - `crates/tky-cranelift-bridge`: Standalone Cranelift MIR-JSON to `.o` emitter (`tky-cranelift-emit` + `libtky_cranelift_bridge.a`).
 - `crates/tky-wasmtime-bridge`: Wasmtime 51 Core/Component host runner (`tky-wasmtime-run` + `libtky_wasmtime_bridge.a`) for `tky.wasm` and check-plugin sandboxing.
 - `crates/tky-sqlite-bridge`: Selective `rusqlite` 0.41 C-ABI bridge (`libtky_sqlite_bridge.a`).
+- `crates/tky-tls-bridge`: TLS bridge for `std/http_tls` tests (`libtky_tls_bridge.a`).
 - `crates/tky-ui-layout-bridge`: Selective Taffy 0.15.1 layout, RGBA raster, and PNG C-ABI bridge (`libtky_ui_layout_bridge.a`).
 - `crates/tky-unkernel-bridge`: Selective `unkernel-rs` 0.12.0 Sandbox VM C-ABI bridge (`libtky_unkernel_bridge.a`).
 - `crates/tky-ibex-bridge`: Optional `expo/ibex` staticlib (`libtky_ibex.a`) for Node-free `foreign ts` native sideloading.
@@ -31,32 +36,50 @@ The standalone Cargo manifest and local CI use the [pinned Ibex source](docs/REF
 
 ```sh
 git init _build/ibex
-git -C _build/ibex fetch --depth=1 https://github.com/expo/ibex.git df84f720a958faaaaff78c425be40b92bf6266e7
+with-auth-proxy git -C _build/ibex fetch --depth=1 https://github.com/expo/ibex.git df84f720a958faaaaff78c425be40b92bf6266e7
 git -C _build/ibex checkout --detach FETCH_HEAD
 ```
 
-## One-Line Cold Bootstrap
+## First local build
+
+From the repository root, prepare the Ibex checkout above. If you need `tkyx`, obtain it from the Nix package first.
 
 ```sh
+with-auth-proxy nix build .#tsukuyomi -L
+export PATH="$PWD/result/bin:$PATH"
+```
+
+Use the local Cargo executable and run the bootstrap script.
+
+```sh
+export CARGO="$(command -v cargo)"
 ./scripts/bootstrap.tkyx
 ```
 
-Or run explicitly via `tkyx`:
+For `vp run ci`, set `TKY_NODE` to the Node.js executable if the default path is unavailable.
+Use [Binaryen 129](docs/REFERENCES.md) for the release tests. If multiple versions are installed, set `TKY_WASM_OPT` to its `wasm-opt` executable.
+
+## Stage A and the two-stage fixed point
+
+1. Build the runtime and required bridges from the checkout. Run the verified seed with `tky-wasmtime-run --print-stats --max-memory-mib 4096` and the checkout's `std/`. The 4 GiB limit applies only to trusted compiler runs.
+2. Use `emit-c` on `cmd/tky` to produce `seed.c`. Require exit code zero, nonempty C, and `live_allocations=0`. Link the C with Clang and the native dependencies to produce Stage A.
+3. Stage A builds Stage B from `cmd/tky`. Stage B repeats the build to produce Stage C. Both use `build --no-cache --backend c --release`.
+4. Run `emit-c` with Stage B and Stage C on the same `cmd/tky` source. Compare their C11 files and executables with SHA-256 and `cmp`.
+5. Install Stage C only if both comparisons succeed. The local script atomically installs it at `_build/bin/tky`.
 
 ```sh
-tkyx ./scripts/bootstrap.tkyx
+cmp _build/bootstrap/stageB.c _build/bootstrap/stageC.c
+cmp _build/bootstrap/stageB/tky _build/bootstrap/stageC/tky
 ```
+
+Stage C builds `cmd/tky_wasm` with `--no-cache --target wasm-core`. Verify the output with the Wasmtime runner and require zero live allocations.
+For byte comparisons, keep the absolute checkout path and build flags identical. Contract diagnostics in the module can contain absolute source paths.
+Nix uses `--release`, so its Wasm bytes can differ from the local output.
 
 On AArch64, Cranelift may exceed its branch range when linking the self-hosted Wasm module. For this specific linker failure the script retries with Binaryen's unused-element removal, duplicate and similar function merging, and function reordering passes. Make `wasm-opt` available on `PATH` or set `TKY_WASM_OPT` to its executable path. The retry keeps allocation tracking enabled and installs the compact module only after it emits C11 with zero live allocations.
 
-`scripts/bootstrap.tkyx` executes six self-verifying steps:
-
-1. Builds `crates/tky-runtime` (`target/release/libtky_rt.a`), `crates/tky-cranelift-bridge` (`target/release/tky-cranelift-emit`), and optional `crates/tky-ibex-bridge` (`libtky_ibex.a` if absent) on `HEAD`.
-2. Materializes `stage0Sha` (`7e8522f9dcee45c4beb13265a7ed5d3b20a11cd3`) in a temporary detached `git worktree` and builds Stage 0 `tky`.
-3. Builds the cutover, collection, schema, performance and language bridges in temporary detached Git worktrees and cleans up the worktrees.
-4. Compiles Stage A using `_build/bootstrap/tky_stage5_lang_bridge`. Stage 5 scans the entire module, so the script stages only the `cmd/tky` entry point. The bootstrap script translates capability rows and collection operations in temporary copies of the compiler sources. It preserves literal strings and comments and adds the helpers in `scripts/bootstrap-stage-a.tky.in` only to this temporary tree. The pinned standard library excludes the HTTP stack. Stage A therefore uses `scripts/bootstrap-stage-docgen.tky.in` to reject documentation exports. Stages B and C build the full router and exporter from the checkout.
-5. Stage A builds Stage B from `cmd/tky` in the checkout. Stage B repeats the same release build to produce Stage C. The script compares both generated C files (`stageB.c` and `stageC.c`) and both executables (`stageB/tky` and `stageC/tky`) byte for byte, prints their SHA-256 hashes and installs Stage C into `_build/bin/tky`.
-6. Compiles the compiler to `_build/wasm/tky.wasm` (`--no-cache --target wasm-core`) and verifies it via `tky-wasmtime-run` with `live_allocations=0`.
+The AArch64 Nix build runs `--version` with the release module. Only the same branch-range error triggers `wasm-opt --reorder-functions-by-name`.
+The runner must load the reordered module and report its version before installation.
 
 ## `tky.wasm` Wasmtime Seed Execution
 
@@ -76,9 +99,45 @@ The standalone E2E check runs this workflow against a temporary multi-package pr
 ./scripts/test_wasm_selfhost.tkyx
 ```
 
-## Pure Sandbox Nix Seed Builds (`package.nix`)
+## Strict two-commit bridge
 
-Inside `package.nix`, network access and Git history traversal are unavailable during builds. Pass one of two explicit seed inputs:
+Use exactly two source commits for additions, breaking changes, and removals in syntax, types, builtins, capabilities, `std/` APIs, and the `tky_rt` C ABI.
+Every commit must independently pass the two-stage self-host build and both fixed-point comparisons.
+The final source must contain no compatibility code for the old form.
 
-- **`seedWasm`**: A prebuilt `tky.wasm` executed inside the derivation by `tky-wasmtime-run --print-stats` to emit `seed.c`, which `clang` compiles into Stage A before running the `stageA.c == stageB.c` fixed-point check.
-- **`seedC`**: A prebuilt C11 bootstrap stage file compiled directly into Stage A as a fallback when no `tky.wasm` seed is supplied.
+A single breaking commit can fail in either direction.
+The current seed cannot build the first compiler if the source already uses an unknown form.
+If the new compiler drops the old form while its own source still uses it, the next build fails.
+
+### Commit 1 — Support both forms and promote the bridge seed
+
+1. Keep the compiler and `std/` sources in the old form so the current seed can build them.
+2. Add temporary support for both forms in the affected parser, type checker, code generator, standard library, and runtime.
+3. Test both forms. Bootstrap this commit with the current seed. Require byte-identical Stage B/C C11 files and executables.
+4. Generate `tky.wasm` and [promote the bridge seed](#promote-a-seed) before starting commit 2.
+
+### Commit 2 — Migrate all uses, remove the bridge, and promote the final seed
+
+1. Rewrite the compiler and `std/` sources to use the new form.
+2. In this same commit, delete the old syntax, API entries, runtime functions, and all temporary compatibility paths. Never defer removal.
+3. Build the new source with the bridge seed from commit 1. The resulting compiler accepts only the new form and rebuilds the same source.
+4. Require byte-identical Stage B/C C11 files and executables again. Check that no obsolete callers, declarations, aliases, exports, or fallback branches remain.
+5. Confirm that tests for the new form pass and that the old form is rejected or unavailable. Generate `tky.wasm` and [promote the final seed](#promote-a-seed).
+
+### Examples
+
+- **Syntax.** In commit 1, parse both spellings and lower them to the same representation. Keep the old spelling in compiler and library sources. After bridge promotion, change every use and delete the old parser branch in commit 2. Verify that the parser rejects the old spelling.
+- **`std/` API.** In commit 1, expose both function names and keep callers on the old name. After bridge promotion, migrate all calls and remove the old export and wrapper in commit 2. Check that the old name no longer resolves.
+- **`tky_rt` C ABI.** In commit 1, provide both C entry points and support both call conventions in code generation. Keep existing calls valid. After bridge promotion, switch all generated and handwritten calls in commit 2. Delete the old declaration, implementation, and adapter. Check the emitted C and runtime archive for obsolete symbols.
+
+In each example, promote the final seed only after commit 2 passes the fixed-point and removal checks.
+
+## Promote a seed
+
+Apply this procedure after each of the two commits. A seed promotion alone leaves the language version unchanged.
+
+1. Record the full source commit H for this promotion.
+2. Build the candidate from H. Run the sample check above and regenerate the full compiler with the candidate. Verify the fixed point, successful C emission, and zero live allocations.
+3. Publish the verified bytes under a new immutable V. Record the distribution commit D. Verify both the versioned URL and the D-pinned mirror against the published manifest entry `versions[V].wasm.sri`.
+4. If either check fails, stop. Publish corrections under a new V. Never overwrite a published seed or pin `latest`.
+5. Update the local and Nix pins and [provenance](docs/REFERENCES.md#wasm-bootstrap-seed) together. Check that both digests identify the same bytes. Repeat the cold builds and self-host checks before merging the promotion.

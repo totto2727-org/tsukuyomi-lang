@@ -35,10 +35,12 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 - `vp run test:e2e:vm`: Isolated-VM defensive QA (`./scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
 - `vp run test:e2e:qa`: Extended host defensive QA (`./scripts/e2e_host_qa.tkyx`), separate from fast `vp run ci`.
 - `vp run --no-cache check:ael` / `check:compat`: Verifies AEL lock freshness (run `ael lock` after `.ael/system.k` changes) and generated compatibility docs.
-- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: Cold bootstrap (`stageB.c == stageC.c`, `_build/wasm/tky.wasm`) and full multi-gate verification suite.
+- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: [Verified Wasm seed bootstrap](BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and full multi-gate verification suite.
 
 ## Core invariants
 
+- Use the [strict two-commit bridge](BOOTSTRAP.md#strict-two-commit-bridge) for syntax, types, builtins, capabilities, `std/` APIs, and the `tky_rt` C ABI. Commit 1 keeps old sources and supports both forms. Commit 2 migrates sources and immediately removes all old support.
+  Every commit must independently pass two-stage self-hosting and the fixed-point checks. Promote the seed after each commit. Leave no compatibility code.
 - Keep pure signatures deterministic. Declare capabilities and errors on foreign operations and callbacks. Use persistent collections or `@mut.withLocalMut` only for scratch state whose captures and results contain no mutable or fiber-local state. Require `Mut` for externally observable mutation.
 - Expose partial operations through `Option`, `Result`, a typed error, or a proved precondition. Use `getOr` for an explicit default and `at` only with proven bounds. Keep trapping escape hatches under discouraged `unsafe*` names. The `no-unsafe-api` lint requires a local audit reason for any suppression.
 - Treat `withCapacity` as a reservation hint for mutable arrays, maps, sets and buffers. Negative hints and hints above 16,777,216 mean zero, and every new collection starts empty.
@@ -50,10 +52,9 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 - Keep normal tests VM-free and isolated-VM QA strictly inside `test:e2e:vm`.
 - Compose Effect Layers sequentially with `.pipe(Layer.provideMerge(...))`; avoid lint suppressions and shell heredocs.
 - Co-locate docs, tests, and `*.fsl` specs at minimal scope (`inline` -> sibling `*_test.tky`/`*_wbtest.tky`/`*.fsl` -> small submodule -> package + `README.md` -> feature/group -> repo root only when repo-wide).
-- Security audit and differential review policy: [THREAT-MODEL.md](THREAT-MODEL.md), [docs/DECISIONS.md](docs/DECISIONS.md#security-audit--differential-review-policy).
 - Keep direct dependencies explicit and upstream SHAs in `docs/REFERENCES.md`; generalize all non-dependency design-reference product names to neutral technical terms.
 - Keep `.ael/ael.lock` free of volatile CLI driver paths in `verifier_files`.
-- Keep the threat model and security audit policy current: [THREAT-MODEL.md](THREAT-MODEL.md), [docs/DECISIONS.md](docs/DECISIONS.md#security-audit--differential-review-policy).
+- Keep the threat model, security audit policy, and differential review policy current: [THREAT-MODEL.md](THREAT-MODEL.md), [docs/DECISIONS.md](docs/DECISIONS.md#security-audit--differential-review-policy).
 
 ## Task-specific documentation
 
