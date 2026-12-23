@@ -1,0 +1,247 @@
+-- Package IDs are topological. Reserve dense runtime slots in that order,
+-- independently of worker scheduling and of the order in which layers finish.
+record PackageIds {
+  errors : Int,
+  caps : Int
+}
+
+record InferenceJob {
+  info : @pkg.PackageInfo,
+  imports : Map String Int,
+  prep : PackagePreparation,
+  ids : PackageIds
+}
+
+record InferenceResult {
+  pkg : CheckedPkg,
+  tests : List CheckedTest,
+  diags : List @diag.Diagnostic,
+  files : List (String, String)
+}
+
+record InferencePlan {
+  levels : MutableArray (MutableArray InferenceJob),
+  depths : MutableMap Int Int,
+  packages : MutableMap Int CheckedPkg,
+  results : MutableMap Int InferenceResult,
+  ordered : MutableArray CheckedPkg,
+  cached : MutableMap String Bool,
+  layoutKeys : MutableMap String String,
+  fastSigs : MutableMap String (List PkgFastSigSummary),
+  arities : MutableMap String (List (String, Int))
+}
+
+fn registerIds : CheckerCtx -> CheckedPkg -> Unit with { Mut }
+fn registerIds ctx p =
+  let _ = registerLoadedErrTags p.errors p.errorNames 0 (@list.len p.errorNames) ctx.errorTags
+  registerLoadedCapSlots p.caps p.capNames 0 (@list.len p.capNames) ctx.capSlots
+
+-- Numeric traits follow explicit imports in source order. Auto-imported
+-- standard names remain available for ordinary qualified lookup.
+fn setTraitScope : CheckerCtx -> Int -> List @pkg.ImportSpec -> MutableMap String Int -> Unit with { Mut }
+fn setTraitScope ctx id specs imports =
+  let _ = @mutableArray.clear ctx.traitScope
+  let _ = @mutableArray.push ctx.traitScope id
+  addTraitImports ctx specs 0 imports
+
+fn addTraitImports : CheckerCtx -> List @pkg.ImportSpec -> Int -> MutableMap String Int -> Unit with { Mut }
+fn addTraitImports ctx specs i imports =
+  if i < 0 || i >= @list.len specs then ()
+  else
+    let pid = @mutableMap.getOr imports (@list.at specs i).alias (-1)
+    let _ = if pid >= 0 && pid < @mutableArray.len ctx.pkgs then @mutableArray.push ctx.traitScope pid else ()
+    addTraitImports ctx specs (i + 1) imports
+
+fn packageInput : @pkg.PackageInfo -> CheckMode -> MutableMap String String -> PackageInput ! [IoError] with { Fs, Mut }
+fn packageInput p mode contents =
+  let files = @mutableArray.new ()
+  let _ = snapshotFiles p.sourceFiles 0 contents files
+  let _ = if isTestMode mode then snapshotFiles p.wbtestFiles 0 contents files else ()
+  PackageInput { id = p.pkgId, files = @mutableArray.toList files }
+
+fn packageImports : @pkg.WorkspaceGraph -> @pkg.PackageInfo -> Map String Int ! [IoError] with { Mut }
+fn packageImports graph p =
+  let imports = @mutableMap.new ()
+  let _ = buildImportMap p.imports 0 (@list.len p.imports) graph.byPath imports
+  let _ = if p.isStd then () else autoImportStd graph.packages 0 (@list.len graph.packages) imports
+  @mutableMap.toMap imports
+
+fn collectInputs :
+  @pkg.WorkspaceGraph -> CheckMode -> Int -> MutableMap String String -> MutableMap String String ->
+  Bool -> MutableArray PackageInput -> MutableMap Int PkgIfaceRecord -> MutableArray (Map String Int) -> Unit ! [IoError] with { Fs, Mut }
+fn collectInputs graph mode i contents paths bypass inputs hits allImports =
+  if i < 0 || i >= @list.len graph.packages then ()
+  else
+    let p = @list.at graph.packages i
+    let imports = packageImports graph p
+    let _ = @mutableArray.push allImports imports
+    let path = @mutableMap.getOr paths p.path ""
+    let candidate =
+      if bypass || @str.len path == 0 || not (@fs.exists path) then None
+      else deserializePkgIface (@fs.readFile path) p imports
+    let _ =
+      match candidate with
+        | Some hit -> @mutableMap.set hits i hit
+        | None -> @mutableArray.push inputs (packageInput p mode contents)
+    collectInputs graph mode (i + 1) contents paths bypass inputs hits allImports
+
+fn dependencyDepth : List Int -> Int -> MutableMap Int Int -> Int -> Int with { Mut }
+fn dependencyDepth deps i depths level =
+  if i < 0 || i >= @list.len deps then level
+  else
+    let next = @mutableMap.getOr depths (@list.at deps i) (-1) + 1
+    dependencyDepth deps (i + 1) depths (if next > level then next else level)
+
+fn reserveIds : List @syn.Decl -> Int -> PackageIds -> PackageIds
+fn reserveIds decls i ids =
+  if i < 0 || i >= @list.len decls then ids
+  else
+    let next =
+      match @list.at decls i with
+        | @syn.DeclError _ _ _ _ -> PackageIds { errors = ids.errors + 1, caps = ids.caps }
+        | @syn.DeclCap _ _ _ _ -> PackageIds { errors = ids.errors, caps = ids.caps + 1 }
+        | _ -> ids
+    reserveIds decls (i + 1) next
+
+fn queueJob : InferencePlan -> Int -> InferenceJob -> Unit with { Mut }
+fn queueJob plan depth job =
+  if depth >= @mutableArray.len plan.levels then
+    let _ = @mutableArray.push plan.levels (@mutableArray.new ())
+    queueJob plan depth job
+  else if depth >= 0 then @mutableArray.push (@mutableArray.at plan.levels depth) job
+  else ()
+
+fn planPackages :
+  InferencePlan -> @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String ->
+  MutableArray (Map String Int) -> MutableMap Int PkgIfaceRecord -> Array PackagePreparation ->
+  Int -> Int -> PackageIds -> String -> Unit ! [IoError] with { Fs, Mut }
+fn planPackages plan graph mode contents allImports hits preps i j ids layout =
+  if i < 0 || i >= @list.len graph.packages || i >= @mutableArray.len allImports then ()
+  else
+    let p = @list.at graph.packages i
+    let imports = @mutableArray.at allImports i
+    let depth = dependencyDepth (@map.values imports) 0 plan.depths 0
+    let _ = @mutableMap.set plan.depths i depth
+    let _ = @mutableMap.set plan.layoutKeys p.path layout
+    let hit =
+      match @mutableMap.getOpt hits i with
+        | Some rec -> if rec.layout == layout then Some rec else None
+        | None -> None
+    let (next, advance) =
+      match hit with
+        | Some rec ->
+          let _ = @mutableMap.set plan.packages i rec.pkg
+          let _ = @mutableMap.set plan.cached p.path true
+          let _ = @mutableMap.set plan.fastSigs p.path rec.fastSigs
+          let _ = @mutableMap.set plan.arities p.path rec.fnArities
+          (PackageIds { errors = ids.errors + @map.len rec.pkg.errors, caps = ids.caps + @map.len rec.pkg.caps }, 0)
+        | _ ->
+          let ready = j >= 0 && j < @array.len preps && (@array.at preps j).id == i
+          let prep =
+            if ready && j >= 0 && j < @array.len preps then @array.at preps j
+            else preparePackage (packageInput p mode contents)
+          let _ = @mutableMap.set plan.cached p.path false
+          let _ = queueJob plan depth (InferenceJob { info = p, imports = imports, prep = prep, ids = ids })
+          (reserveIds prep.decls 0 ids, if ready then 1 else 0)
+    -- A linked unit can refer to IDs in earlier packages. Reject it when
+    -- the allocation layout changes, even if its own source hash is stable.
+    let key =
+      if ids.errors == next.errors && ids.caps == next.caps then layout
+      else layout ++ "/" ++ @int.toString i ++ ":" ++ @int.toString next.errors ++ ":" ++ @int.toString next.caps
+    planPackages plan graph mode contents allImports hits preps (i + 1) (j + advance) next key
+
+fn planInference : @pkg.WorkspaceGraph -> CheckMode -> MutableMap String String -> MutableMap String String -> Bool -> InferencePlan ! [IoError] with { Fs, Mut }
+fn planInference graph mode contents paths noCache =
+  let plan = InferencePlan {
+    levels = @mutableArray.new (), depths = @mutableMap.new (), packages = @mutableMap.new (),
+    results = @mutableMap.new (), ordered = @mutableArray.new (), cached = @mutableMap.new (), layoutKeys = @mutableMap.new (),
+    fastSigs = @mutableMap.new (), arities = @mutableMap.new ()
+  }
+  let inputs = @mutableArray.new ()
+  let hits = @mutableMap.new ()
+  let allImports = @mutableArray.new ()
+  let _ = collectInputs graph mode 0 contents paths (noCache || isTestMode mode) inputs hits allImports
+  let frozen = @mutableArray.toArray inputs
+  let preps = @parallelism.map (\input -> preparePackage input) frozen
+  let _ = planPackages plan graph mode contents allImports hits preps 0 0 (PackageIds { errors = 0, caps = 0 }) ""
+  let _ = @list.fold (\_ level ->
+    let jobs = @mutableArray.toArray level
+    let published = @mutableMap.toMap plan.packages
+    let results = inferLevel published mode jobs
+    storeResults plan results 0) () (@mutableArray.toList plan.levels)
+  plan
+
+-- Keep the package index stable for DefId. Materialize only reachable
+-- interfaces. Expression maps and unifiers belong to their defining job.
+fn installDependencies : CheckerCtx -> Map Int CheckedPkg -> List Int -> Int -> Unit with { Mut }
+fn installDependencies ctx published ids i =
+  if i < 0 || i >= @list.len ids then ()
+  else
+    let id = @list.at ids i
+    let _ =
+      if id < 0 || id >= @mutableArray.len ctx.pkgs then ()
+      else if (@mutableArray.at ctx.pkgs id).pkgId == id then ()
+      else
+        match @map.getOpt published id with
+          | None -> recordTypeErr ctx "TKY-TYPE-008" (dummySpan ()) ("missing dependency " ++ @int.toString id)
+          | Some pkg ->
+            let _ = storeCheckedPackage ctx id (dependencyState pkg)
+            installDependencies ctx published (@map.values pkg.imports) 0
+    installDependencies ctx published ids (i + 1)
+
+fn reservePackages : CheckerCtx -> Int -> PackageState -> Unit with { Mut }
+fn reservePackages ctx count empty =
+  if @mutableArray.len ctx.pkgs >= count then ()
+  else
+    let _ = @mutableArray.push ctx.pkgs empty
+    reservePackages ctx count empty
+
+fn inferPackage : Map Int CheckedPkg -> CheckMode -> InferenceJob -> InferenceResult
+fn inferPackage published mode job =
+  @mut.withLocalMut (\() ->
+    let ctx = newCheckerCtx ()
+    let _ = reservePackages ctx job.info.pkgId (emptyPackage ())
+    let _ = installDependencies ctx published (@map.values job.imports) 0
+    let _ = checkSinglePackageFresh ctx job.info mode (@mutableMap.fromMap job.imports) job.prep job.ids
+    InferenceResult {
+      pkg = snapshotPackage (checkedPackage ctx job.info.pkgId),
+      tests = @mutableArray.toList ctx.tests, diags = @mutableArray.toList ctx.diags, files = job.prep.files
+    })
+
+fn storeResults : InferencePlan -> Array InferenceResult -> Int -> Unit with { Mut }
+fn storeResults plan results i =
+  if i < 0 || i >= @array.len results then ()
+  else
+    let r = @array.at results i
+    let _ = @mutableMap.set plan.packages r.pkg.pkgId r.pkg
+    let _ = @mutableMap.set plan.results r.pkg.pkgId r
+    storeResults plan results (i + 1)
+
+fn inferLevel : Map Int CheckedPkg -> CheckMode -> Array InferenceJob -> Array InferenceResult
+fn inferLevel published mode jobs =
+  @parallelism.map (\job -> inferPackage published mode job) jobs
+
+fn publishTests : CheckerCtx -> List CheckedTest -> Int -> Unit with { Mut }
+fn publishTests ctx tests i =
+  if i < 0 || i >= @list.len tests then ()
+  else
+    let _ = @mutableArray.push ctx.tests (@list.at tests i)
+    publishTests ctx tests (i + 1)
+
+fn publishResults : CheckerCtx -> InferencePlan -> Int -> Int -> Unit ! [IoError] with { Mut }
+fn publishResults ctx plan i n =
+  if i < 0 || i >= n then ()
+  else
+    match @mutableMap.getOpt plan.packages i with
+      | None -> raise (IoError { message = "missing inference result for package " ++ @int.toString i })
+      | Some pkg ->
+        let _ = @mutableArray.push plan.ordered pkg
+        let _ = registerIds ctx pkg
+        let _ =
+          match @mutableMap.getOpt plan.results i with
+            | Some r ->
+              let _ = publishSources r.files 0 ctx.sources
+              let _ = appendSynDiags r.diags 0 (@list.len r.diags) ctx.diags
+              publishTests ctx r.tests 0
+            | None -> ()
+        publishResults ctx plan (i + 1) n

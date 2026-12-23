@@ -71,7 +71,7 @@ const rustTests = [
   'for bridge in clipboard sqlite tls ui-layout wasmtime; do cargo test --manifest-path "crates/tky-$bridge-bridge/Cargo.toml" --lib; done',
   // The live snapshot test needs a guest image and belongs to VM-enabled verification.
   'cargo test --manifest-path crates/tky-unkernel-bridge/Cargo.toml --lib -- --skip live_vm_snapshot_save_load_exec_file_and_isolation',
-  'if [ -d /Users/totto2727/.orca/bots/ai/work/repos/ibex ]; then cargo test --manifest-path crates/tky-ibex-bridge/Cargo.toml --lib; fi',
+  'if [ -d _build/ibex ]; then cargo test --manifest-path crates/tky-ibex-bridge/Cargo.toml --lib; fi',
 ].join('; ')
 
 const tkyTests = [
@@ -181,7 +181,7 @@ export default defineConfig({
           input: [{ auto: true }, '!target/**', '!crates/*/target/**', '!_build/**', '!.vite/**'],
         },
         command:
-          'sh -eu -c \'export PATH="$HOME/.cargo/bin:$PATH"; cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings -D unused -D dead_code && if [ -d /Users/totto2727/.orca/bots/ai/work/repos/ibex ]; then cargo clippy --manifest-path crates/tky-ibex-bridge/Cargo.toml --all-targets -- -D warnings -D unused -D dead_code; fi\'',
+          'sh -eu -c \'export PATH="$HOME/.cargo/bin:$PATH"; cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings -D unused -D dead_code && if [ -d _build/ibex ]; then cargo clippy --manifest-path crates/tky-ibex-bridge/Cargo.toml --all-targets -- -D warnings -D unused -D dead_code; fi\'',
       },
       'check:tky': {
         cache: {

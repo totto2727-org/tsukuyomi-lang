@@ -1,36 +1,37 @@
-# Item 362 — Incremental package checking
+# Item 363　依存グラフに沿った型推論
 
-## Scheduling and ownership
+[推論計画](../../compiler/types/package_inference.tky)は準備と推論をそれぞれ並列化する。4 ジョブで 48 パッケージを 2 回検査した中央値は 1,621 → 728 ms だった。依存が直列につながる層ではパッケージ間の並列化は効かない。
 
-- `compiler/types/checker.tky` — `checkPackagesIncrementalLoop` consumes one ordered batch at a time. `checkSinglePackageFresh` publishes sources, parse diagnostics and syntax-error flags at the original package index. A missing batch takes the existing serial parse path.
-- `compiler/types/package_wave.tky` — `freshWaveEnd` and `independentImports` select a contiguous antichain in graph order. Every explicit dependency must precede the batch. Standard packages are barriers because of implicit imports. A possible interface hit is also a barrier, including an invalid or missing interface at a supplied path. Test mode and cache bypass ignore interface paths as before.
-- `compiler/types/tky.pkg` imports `std/parallelism`. `prepareWave` batches 4 to 32 eligible packages. The runtime uses the inherited worker budget and falls back to serial execution at one job. The cap bounds retained ASTs independently of the worker count.
-- `snapshotWave` and `snapshotFiles` perform filesystem reads and source cache updates on the caller. `preparePackage` parses source and white-box files in order, indexes constructors and collects declaration references in private maps. The Item 350 port uses `@mut.withLocalMut` for scratch maps. The result retains the original immutable source pairs so that publication never substitutes a missing file with an empty string. Only immutable input and output records cross the array parallel map boundary. Timings below predate the port to 7e22ef6.
-- `compiler/types/unused.tky` — `checkPkgUnusedPrepared` restores membership sets from immutable key lists. The serial path uses the original constructor map and reference walk. Syntax-error suppression and unused diagnostics stay ordered.
+## 推論と公開の順序
 
-## Serial constraints
+1. 親が入力ファイルと import を確定し、[インターフェース](../../compiler/types/iface_codec.tky)を読み込む。テストモードでは再利用しない。未キャッシュのパッケージは [preparePackage](../../compiler/types/package_wave.tky) で構文解析、コンストラクター索引の作成、参照の収集を並列に行う。
+2. `planPackages` はトポロジカル順に import 先の最大の深さから層を決める。エラーと capability の宣言数を累積し、`pass1aStubs` に各パッケージの先頭位置を渡す。キャッシュ命中時は保存した定義数を使う。実行順によって番号は変わらない。
+3. 層ごとに公開済みの [CheckedPkg](../../compiler/types/package_snapshot.tky) を不変の Map に固定する。`inferLevel` が `@parallelism.map` で型推論を実行する。各ジョブは到達可能な依存先の定義だけを取り込み、単一化、Effect 行、式の型、制約、診断をジョブ内で処理する。1 件または J = 1 では直列になる。
+4. 同じ層の結果がそろった時点で次の層に公開する。`publishResults` が最終結果、テスト、ソース、診断をパッケージ ID 順に集約する。ブラックボックステストはその後に検査する。
 
-`pass1aStubs` still allocates error tags and capability slots in declaration order. Interface deserialization validates the original input counters and restores the cached outputs, fast signatures and arities. The checker publishes checked packages and diagnostics in graph order. Import independence alone cannot justify independent inference because `checker_numeric.tky` searches all earlier packages for trait implementations. `CheckedPkg`, effect rows, the unifier and checker context also contain fiber-local state. This change parallelizes preparation and reference analysis only. Black-box tests still run after package publication.
+[演算子の解決](../../compiler/types/checker_numeric.tky)は自パッケージ、明示 import の宣言順に実装を探す。自動 import した標準名は通常の修飾名として参照できる。推論時の探索順を `traitPackages` に保存し、[MIR 生成](../../compiler/mir/lower_numeric.tky)でも使う。
 
-## Verification
+`tky-iface-v8` は先行するエラータグと capability スロットの割り当てを記録する。割り当てがずれた場合は入力を再準備し、そのパッケージを推論し直す。旧形式と末尾に余分なデータを含むファイルは受理しない。[回帰テスト](../../compiler/types/package_wave_wbtest.tky)で層の深さ、採番、再利用と無効化、明示 import の有無による診断を確認する。
 
-`compiler/types/package_wave_wbtest.tky` covers the import and interface barriers and mixed empty/nonempty tag prefixes. The package check with plugins disabled, formatting check and FSL sync passed. Full `tky test --no-sync compiler/types` stopped on pre-existing TKY-FSL-003 for compiler_effect_row_soundness (recorded f868bfe2455e, computed 9ff9e451aef5). Generated oracles were left untouched.
+## 計測
 
-## Measurements
+macOS arm64 上で `7191606` と変更後のソースに同じコンパイラ、C バックエンド、ランタイムを使用した。ワーカー数は 4。各パッケージに `pub fn f0 x = x + 0` から `pub fn f79 x = x + 79` までの 80 宣言を用意し、互いに依存しない 1 層を検査した。ソースはメモリ上に置いた。通常モードの `checkWorkspaceIncrementalWithDiagnostics` でキャッシュを無効化し、準備、採番、型推論、結果の集約を含めた。全試行で診断がなく、推論件数がパッケージ数と一致した。
 
-A native C backend harness called `checkWorkspaceIncrementalWithDiagnostics` in normal mode with cache bypass, source strings already in memory and four runtime workers (`TKY_FIBER_WORKERS=4`). Each independent package contained 80 public functions of the form `pub fn f0 x = x + 0` through `f79`. The harness failed on diagnostics. It timed only repeated checks with the millisecond clock. Separate executables used the baseline types package in `_build/base` and the edited package with otherwise identical dependencies. Three runs per build alternated before/after, after/before, before/after.
+プロセスごとに 1 回予熱し、条件の実行順を入れ替えて 7 回測定した。表は経過時間の中央値で、単位は ms。ほかのビルドも同時に動いているため小差の有意性は確認していない。
 
-| Workload               | Before (ms)      | After (ms)       | Median before → after |
-| ---------------------- | ---------------- | ---------------- | --------------------- |
-| 1 package × 20 checks  | 417, 350, 274    | 461, 314, 298    | 350 → 314             |
-| 16 packages × 5 checks | 2527, 2336, 2197 | 1165, 1155, 1157 | 2336 → 1157           |
+| パッケージ数 × 検査回数 | 変更前 J = 4 | 変更後 J = 1 | 変更後 J = 4 | 前後の速度比 |
+| ----------------------- | -----------: | -----------: | -----------: | -----------: |
+| 1 × 20                  |          348 |          343 |          344 |      1.01 倍 |
+| 16 × 5                  |        1,088 |        1,404 |          518 |      2.10 倍 |
+| 48 × 2                  |        1,621 |        1,944 |          728 |      2.23 倍 |
 
-The small case stayed serial and varied with host load. The wide case took about half the baseline time on this synthetic workload. These measurements exclude discovery, linking and filesystem latency.
+変更後の J = 1 と J = 4 の速度比は 16 パッケージで 2.71 倍、48 パッケージで 2.67 倍だった。中規模以上の入力では変更後の直列実行に時間がかかった。キャッシュ命中時の速度比は未計測。
 
-## File batches outside package waves
+## 4 層での追加計測
 
-In `compiler/types/checker.tky`, `parseFilesIntoCached` dispatches full lists of at least eight files when the resolved job budget exceeds one. Partial ranges and smaller lists remain serial. The caller reuses cached sources, reads misses in file order and freezes the pairs into an array. In `compiler/types/package_wave.tky`, `parseOneSnapshot` runs through a chunked parallel map with the shared auto budget and ceiling(files / jobs) chunk size. `publishParsedFiles` and `publishParsedFile` append diagnostics and declarations by original index. Package waves bypass this path, avoiding nested dispatch. Source, white-box and black-box lists retain their separate boundaries.
+パッケージを同じ幅の 4 層に分け、2 層目以降では直前の層の同じ位置にあるパッケージを明示 import した。各パッケージに上記の 80 宣言を置き、依存先がある場合に `pub fn call x = @up.f0 x` を加えた。ほかの計測条件は同じ。48 パッケージ、変更前の 7 試行は 1,577〜3,154 ms に分布しており、同時実行中のビルドの影響がある。
 
-The same four-worker harness with one package, 16 files of 40 distinct functions each and five checks took 614, 582, 582 ms before and 512, 459, 536 ms after (median 582 → 512 ms). The one-file case above remains below the threshold. The file benchmark ran on the final code and emitted no diagnostics.
-
-An isolated native C test run including the new wave test, existing fiber safety tests and dependencies passed 39 tests before the file batching addition. The final package passed check, formatting, FSL sync and the file benchmark. See the [integration results](parallelization-report.md) for the subsequent generated suite run after synchronizing the oracle headers.
+| パッケージ数 × 検査回数 | 変更前 J = 4 | 変更後 J = 1 | 変更後 J = 4 | 前後の速度比 |
+| ----------------------- | -----------: | -----------: | -----------: | -----------: |
+| 16 × 5                  |        1,420 |        1,691 |          729 |      1.95 倍 |
+| 48 × 2                  |        2,203 |        2,148 |          705 |      3.12 倍 |

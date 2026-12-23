@@ -12,8 +12,7 @@ pub capability McpServer {
 }
 
 pub capability McpTransport {
-  send : String -> Unit ! [McpError],
-  recv : Unit -> String ! [McpError],
+  exchange : String -> @option.Option String ! [McpError],
   close : Unit -> Unit ! Never,
   isClosed : Unit -> Bool ! Never
 }
@@ -21,6 +20,7 @@ pub capability McpTransport {
 -- ---- Scoped In-Memory MCP Server Layer ----
 
 record ServerHandle {
+  router : McpRouter,
   mu : Semaphore,
   stateCell : MutableArray McpSessionState
 }
@@ -28,37 +28,47 @@ record ServerHandle {
 fn newServerHandle : McpRouter -> ServerHandle with { Async, Mut }
 fn newServerHandle router =
   let cell = @mutableArray.withCapacity 1
-  let _ = @mutableArray.push cell (sessionNew router)
+  let _ = @mutableArray.push cell (sessionNew ())
   ServerHandle {
+    router = router,
     mu = @semaphore.make 1,
     stateCell = cell
   }
 
+-- Once ready, only close can change the session. Admission and close are
+-- serialized. An admitted request finishes against its immutable snapshot.
+type Admission =
+  | Dispatch McpSessionState
+  | Handled (@option.Option String)
+
 fn serverHandleRaw : ServerHandle -> String -> @option.Option String ! [McpError] with { Async, Mut }
 fn serverHandleRaw h raw =
-  @semaphore.withPermits h.mu 1 (\() ->
-    match @mutableArray.get h.stateCell 0 with
-      | @option.None -> mcpFail TransportClosed "MCP server is closed"
-      | @option.Some cur ->
-        let (nextSt, outOpt) = handleRawJson cur raw
-        let _ = @mutableArray.set h.stateCell 0 nextSt
-        outOpt)
+  let admission =
+    @semaphore.withPermits h.mu 1 (\() ->
+      match @mutableArray.get h.stateCell 0 with
+        | @option.None -> mcpFail TransportClosed "MCP server is closed"
+        | @option.Some cur ->
+          if isPhaseReady cur.phase then Dispatch cur
+          else
+            let (next, response) = handleRawJson h.router cur raw
+            let _ = @mutableArray.set h.stateCell 0 next
+            Handled response)
+  match admission with
+    | Handled result -> result
+    | Dispatch snapshot ->
+      let (_, result) = handleRawJson h.router snapshot raw
+      result
 
 fn serverGetPhase : ServerHandle -> SessionPhase with { Async, Mut }
 fn serverGetPhase h =
   @semaphore.withPermits h.mu 1 (\() ->
-    if @mutableArray.len h.stateCell <= 0 then PhaseClosed
-    else
-      let cur = @mutableArray.at h.stateCell 0
-      cur.phase)
+    match @mutableArray.get h.stateCell 0 with
+      | @option.Some cur -> cur.phase
+      | @option.None -> PhaseClosed)
 
 fn serverCloseHandle : ServerHandle -> Unit with { Async, Mut }
 fn serverCloseHandle h =
-  @semaphore.withPermits h.mu 1 (\() ->
-    if @mutableArray.len h.stateCell <= 0 then ()
-    else
-      let cur = @mutableArray.at h.stateCell 0
-      @mutableArray.setAt h.stateCell 0 (sessionClose cur))
+  @semaphore.withPermits h.mu 1 (\() -> @mutableArray.clear h.stateCell)
 
 pub scoped layer InMemoryMcpServerLayer : McpServer with { McpRouterConfig, Async, Mut } = {
   acquire = newServerHandle (McpRouterConfig.router ()),
@@ -70,140 +80,76 @@ pub scoped layer InMemoryMcpServerLayer : McpServer with { McpRouterConfig, Asyn
   }
 }
 
--- ---- Scoped In-Memory Loopback Client <-> Server Transport Layer ----
+-- ---- In-Memory Loopback Client <-> Server Transport Layer ----
 
-record LoopbackHandle {
-  mu : Semaphore,
-  inbox : MutableArray String,
-  headRef : Ref,
-  closedRef : Ref
-}
-
-fn newLoopbackHandle : Unit -> LoopbackHandle with { Async, Mut }
-fn newLoopbackHandle () =
-  LoopbackHandle {
-    mu = @semaphore.make 1,
-    inbox = @mutableArray.new (),
-    headRef = @ref.new 0,
-    closedRef = @ref.new 0
-  }
-
-fn loopbackSend : LoopbackHandle -> String -> Unit ! [McpError] with { McpServer, Async, Mut }
-fn loopbackSend h raw =
-  let closed = @semaphore.withPermits h.mu 1 (\() -> @ref.get h.closedRef != 0)
-  if closed then
-    mcpFail TransportClosed "MCP loopback transport is closed"
-  else
-    match McpServer.handleRaw raw with
-      | @option.Some respStr ->
-        @semaphore.withPermits h.mu 1 (\() -> @mutableArray.push h.inbox respStr)
-      | @option.None -> ()
-
-fn loopbackRecv : LoopbackHandle -> String ! [McpError] with { Async, Mut }
-fn loopbackRecv h =
-  let opt =
-    @semaphore.withPermits h.mu 1 (\() ->
-      if @ref.get h.closedRef != 0 then
-        @option.None
-      else
-        let idx = @ref.get h.headRef
-        if idx < 0 || idx >= @mutableArray.len h.inbox then
-          @option.None
-        else
-          let msg = @mutableArray.at h.inbox idx
-          let _ = @ref.set h.headRef (idx + 1)
-          @option.Some msg)
-  match opt with
-    | @option.Some s -> s
-    | @option.None ->
-      let closed = @semaphore.withPermits h.mu 1 (\() -> @ref.get h.closedRef != 0)
-      if closed then
-        mcpFail TransportClosed "MCP loopback transport is closed"
-      else
-        mcpFail TransportFailed "MCP loopback inbox is empty"
-
-fn loopbackClose : LoopbackHandle -> Unit with { McpServer, Async, Mut }
-fn loopbackClose h =
-  let _ =
-    @semaphore.withPermits h.mu 1 (\() ->
-      let _ = @ref.set h.closedRef 1
-      let _ = @ref.set h.headRef 0
-      @mutableArray.clear h.inbox)
-  McpServer.closeSession ()
-
-fn loopbackIsClosed : LoopbackHandle -> Bool with { Async, Mut }
-fn loopbackIsClosed h =
-  @semaphore.withPermits h.mu 1 (\() -> @ref.get h.closedRef != 0)
-
-pub scoped layer LoopbackTransportLayer : McpTransport with { McpServer, Async, Mut } = {
-  acquire = newLoopbackHandle (),
-  release = \h -> loopbackClose h,
-  make = \h -> {
-    send = \raw -> loopbackSend h raw,
-    recv = \_ -> loopbackRecv h,
-    close = \_ -> loopbackClose h,
-    isClosed = \_ -> loopbackIsClosed h
-  }
+-- Each request receives its own response directly, with no shared FIFO.
+pub layer LoopbackTransportLayer : McpTransport with { McpServer } = {
+  exchange = \raw -> McpServer.handleRaw raw,
+  close = \_ -> McpServer.closeSession (),
+  isClosed = \_ -> isPhaseClosed (McpServer.phase ())
 }
 
 -- ---- Scope-Bound MCP Client Session ----
 
-pub(all) record McpClientSession {
+pub record McpClientSession {
   initResult : InitializeResult,
   nextIdRef : Ref,
   closedRef : Ref
 }
 
-fn nextReqId : McpClientSession -> RequestId with { Mut }
-fn nextReqId session =
-  IdInt (@ref.inc session.nextIdRef)
+pub fn clientInitialization : McpClientSession -> InitializeResult
+pub fn clientInitialization session = session.initResult
 
 fn sendRequest : McpClientSession -> String -> @option.Option @json.JsonValue -> @json.JsonValue ! [McpError] with { McpTransport, Mut }
 fn sendRequest session method paramsOpt =
-  if @ref.get session.closedRef != 0 || McpTransport.isClosed () then
+  if @ref.get session.closedRef != 0 then
     mcpFail TransportClosed "MCP client session is closed"
   else
-    let rid = nextReqId session
-    let reqMsg = RpcRequest (JsonRpcRequest { id = rid, method = method, params = paramsOpt })
-    let _ = McpTransport.send (stringifyRpcMessage reqMsg)
-    let rawResp = McpTransport.recv ()
-    let decoded = parseRpcMessage rawResp
-    match decoded with
-      | RpcResponse resp ->
-        match resp.rpcError with
-          | @option.Some eObj ->
-            mcpFailCode (rpcCodeToErrorKind eObj.code) eObj.code eObj.message
-          | @option.None ->
-            match resp.result with
-              | @option.Some rv -> rv
-              | @option.None -> @json.JObject (@map.empty ())
-      | _ -> mcpFail InvalidRequest "expected JSON-RPC response from MCP server"
+    exchangeRequest (IdInt (@ref.inc session.nextIdRef)) method paramsOpt
+
+fn exchangeRequest : RequestId -> String -> @option.Option @json.JsonValue -> @json.JsonValue ! [McpError] with { McpTransport }
+fn exchangeRequest rid method paramsOpt =
+  let _ = if McpTransport.isClosed () then mcpFail TransportClosed "MCP transport is closed" else ()
+  let reqMsg = RpcRequest (JsonRpcRequest { id = rid, method = method, params = paramsOpt })
+  let rawResp =
+    match McpTransport.exchange (stringifyRpcMessage reqMsg) with
+      | @option.Some raw -> raw
+      | @option.None -> mcpFail TransportFailed "missing MCP response"
+  let decoded = parseRpcMessage rawResp
+  match decoded with
+    | RpcResponse resp ->
+      let _ =
+        match resp.id with
+          | @option.Some id ->
+            if id == rid then () else mcpFail InvalidRequest "MCP response id mismatch"
+          | @option.None -> mcpFail InvalidRequest "missing MCP response id"
+      match resp.rpcError with
+        | @option.Some eObj ->
+          mcpFailCode (rpcCodeToErrorKind eObj.code) eObj.code eObj.message
+        | @option.None ->
+          match resp.result with
+            | @option.Some rv -> rv
+            | @option.None -> @json.JObject (@map.empty ())
+    | _ -> mcpFail InvalidRequest "expected JSON-RPC response from MCP server"
 
 fn openClientSession : ImplementationInfo -> McpClientSession ! [McpError] with { McpTransport, Mut }
 fn openClientSession clientInfo =
   let idRef = @ref.new 0
-  let closedRef = @ref.new 0
-  let tempSession = McpClientSession {
-    initResult = InitializeResult {
-      protocolVersion = protocolVersion (),
-      capabilities = ServerCapabilities { tools = false, resources = false, prompts = false },
-      serverInfo = ImplementationInfo { name = "", version = "" }
-    },
-    nextIdRef = idRef,
-    closedRef = closedRef
-  }
   let initParams = InitializeParams {
     protocolVersion = protocolVersion (),
     clientInfo = clientInfo
   }
-  let initJson = sendRequest tempSession "initialize" (@option.Some (encodeWithSchema InitializeParams.schema initParams))
+  let initJson = exchangeRequest (IdInt (@ref.inc idRef)) "initialize" (@option.Some (encodeWithSchema InitializeParams.schema initParams))
   let initRes = decodeWithSchema InitializeResult.schema initJson InternalError "initialize result"
   let notif = RpcNotification (JsonRpcNotification { method = "notifications/initialized", params = @option.None })
-  let _ = McpTransport.send (stringifyRpcMessage notif)
+  let _ =
+    match McpTransport.exchange (stringifyRpcMessage notif) with
+      | @option.None -> ()
+      | @option.Some _ -> mcpFail InvalidRequest "unexpected MCP notification response"
   McpClientSession {
     initResult = initRes,
     nextIdRef = idRef,
-    closedRef = closedRef
+    closedRef = @ref.new 0
   }
 
 fn releaseClientSession : McpClientSession -> Unit with { McpTransport, Mut }
@@ -212,7 +158,8 @@ fn releaseClientSession session =
   McpTransport.close ()
 
 pub fn withMcpSession :
-  ImplementationInfo -> (McpClientSession -> a ! [McpError] with { McpTransport, Mut }) -> a ! [McpError] with { McpTransport, Mut }
+  ImplementationInfo -> (McpClientSession -> a ! [McpError] with { McpTransport, Async, Mut }) ->
+  a ! [McpError] with { McpTransport, Async, Mut }
 pub fn withMcpSession clientInfo use =
   @scope.acquireRelease
     (\() -> openClientSession clientInfo)

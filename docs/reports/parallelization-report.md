@@ -1,4 +1,24 @@
-# Item 362　並列処理の適用箇所と検証結果
+# Item 363　HTTP、文書配信、型推論、MCP の並列化
+
+macOS arm64、4 ワーカー、4 ジョブで測定した。表は経過時間の中央値で、単位は ms。HTTP は `a51dbfc`、ほかは `7191606` を比較元とした。各リンクに試行数、直列時の結果、測定範囲を記載した。
+
+| 対象                                         |                小規模の前 → 後 |                                     中〜大規模の前 → 後 |
+| -------------------------------------------- | -----------------------------: | ------------------------------------------------------: |
+| [連続 HTTP 受付](parallelization-http.md)    |                   単発 87 → 83 |                               HTTP/2 の 31 件 270 → 120 |
+| [ネイティブ文書配信](parallelization-doc.md) |       4 KiB 1 件 0.607 → 0.486 |                              4 KiB 64 件 17.339 → 5.064 |
+| [DAG の型推論](parallelization-types.md)     | 1 パッケージ × 20 回 348 → 344 | 16 パッケージ × 5 回 1,088 → 518、48 × 2 回 1,621 → 728 |
+| [MCP ツール](parallelization-mcp.md)         |        単発 5,000 回 122 → 120 |                                  2 件ずつ 8 回 149 → 80 |
+| [MCP プロンプト一覧](parallelization-mcp.md) |     1 件 × 20,000 回 179 → 179 |   256 件 × 128 回 270 → 130、2,048 件 × 16 回 289 → 137 |
+
+文書配信の表は配信部を直接呼ぶ試験。HTTP 16 件の連続 GET は 81 → 82 ms、メモリ層 2,000 件は 5 → 5 ms だった。小さな時間差には測定のばらつきが含まれる。広い依存層を 1 ジョブで検査する場合は変更前より遅かった。
+
+## 取り除いた互換処理
+
+- HTTP の手動受付 API と重複するレイヤーを廃止した。文書配信から Python プロセス、`ServeCommandSpec`、`buildServeCommandSpec`、ブラウザー起動を削除した。`compiler/`、`std/`、`cmd/` に `python3` の参照はない。
+- 暗黙の trait 探索、グローバルな逐次採番、旧インターフェース形式を廃止した。MCP はルーターとセッションを分離し、共有受信箱と `send` / `recv` を `exchange` に置き換えた。
+- Cranelift の `_cranelift` 複製とその出力予測、tkyx の旧 Wasm ターゲットへの再試行と release 指定を外す再試行を削除した。
+
+## Item 362 の計測と共通の実行方針
 
 対象は `feat/parallelize-compiler-std-cli`。`7e22ef6` に移植した。以下の前後計測は移植前の `c23ad8b` と Item 362 変更版の比較。4 ワーカーで、701 テストの実行は 1,169 → 726 ms、8 ファイルの FSL と 64 契約の検証は 293 → 129 ms になった。小規模入力では起動コストを超える改善は確認できない。大規模でも tgrep は 1.7% 遅かった。
 
@@ -18,7 +38,7 @@
 | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------: | -------------------------------------: |
 | `compiler/pkg/pkg.tky` prefetchSources、cacheSources                                                       | 読み込み待ち 8 ファイル未満は直列。読み込み後、元の順でキャッシュに反映                                                                    |             check 13.68 → 13.51 |                  check 842.63 → 592.86 |
 | `compiler/types/checker.tky` parseFilesIntoCached、`package_wave.tky` parseOneSnapshot                     | 8 ファイル未満と部分区間は直列。診断と宣言を添字順に復元                                                                                   |          1 パッケージ 350 → 314 |                  16 ファイル 582 → 512 |
-| 同 checkPackagesIncrementalLoop、prepareWave、preparePackage、`unused.tky` checkPkgUnusedPrepared          | 依存のない連続 4 パッケージ未満は直列。最大 32 件をまとめ、構文解析、コンストラクター索引、参照収集を並列化                                |          1 パッケージ 350 → 314 |            16 パッケージ 2,336 → 1,157 |
+| `compiler/types/package_inference.tky` planInference、inferLevel、inferPackage（Item 363）                 | 依存層ごとに型推論を並列化。1 件は直列。出力は ID 順                                                                                       |  1 パッケージ × 20 回 348 → 344 |       16 パッケージ × 5 回 1,088 → 518 |
 | `compiler/cli_driver/check_exec.tky` checkFiles、checkFilesLoop、mergeChecks                               | 8 ファイル未満と修正モードは直列。個別の診断を結合して sortDiagnostics                                                                     |                   13.68 → 13.51 |                        842.63 → 592.86 |
 | 同 runNativeTestBatchesLoop、runNativeTestBatch、linkAndRunBatch、publishBatches、trimBatchCoverage        | 1 バッチは直列。MIR メタデータを不変化し、作業先を分離。標準出力、標準エラー、カバレッジをバッチ順に回収                                   |            1 件 120.42 → 122.53 |               701 件 1,169.47 → 726.00 |
 | `compiler/prove/fsl.tky` checkWorkspaceFslDriftForDir、checkFslFile                                        | 2 ファイル未満または fslc なしで直列。各ファイル内は check、verify の順。ドリフト判定は親で実施                                            |   1 FSL と 1 契約 40.50 → 42.16 |       8 FSL と 64 契約 293.05 → 128.83 |
@@ -31,15 +51,15 @@
 
 ### 型検査と順序の制約
 
-[型検査の詳細](parallelization-types.md)に依存関係、境界条件と各試行を記載した。DAG の層内で準備と参照解析を並列化した。型推論全体の並列化と、検査済みインターフェースをすべて不変値に移す作業は残る。`checker_numeric.tky` が前方の全パッケージから trait 実装を探すため、明示 import だけを使った並列推論では意味が変わる。CheckedPkg、単一化と Effect 行の可変状態、pass1aStubs の nextErrTag と nextCapSlot、キャッシュの入出力カウンターと公開順を直列で維持した。標準パッケージとインターフェース再利用候補は並列区間を区切る。Wasm の累積キャッシュキー、関数インデックス確定、最終モジュールの組み立ても直列。[コード生成の詳細](parallelization-codegen.md)に 3 方式の比較を記載した。
+[型検査の詳細](parallelization-types.md)に明示 import、層ごとの不変スナップショット、採番とキャッシュ無効化の規則を記載した。Wasm の累積キャッシュキー、関数インデックス確定、最終モジュールの組み立ては直列。[コード生成の詳細](parallelization-codegen.md)に 3 方式の比較を記載した。
 
 ## 標準ライブラリと試作 CLI
 
 [HTTP・プロトコルの表](parallelization-http.md)と[ファイル探索・CLI の表](parallelization-cli.md)も本報告の一部。ファイル、全対象関数、既定値、直列条件、計測条件と未計測箇所を記載した。
 
 - `std/http_server` の LoopbackHttpServerLayer は接続や HTTP/2 ストリームを受け付け次第、要求を Fiber へ渡す。同時ハンドラーはセマフォ上限 J で制限し、完了待ちのバッチ区間を持たない。旧 serveNext、serveReady、serveCount、drainReady、NativeLoopbackHttpServerLayer を削除し、メモリ層とループバック層は RouterSlot を共有する。同一 HTTP/2 接続で遅い 1 件と 3 クライアント × 10 ラウンドを重ねると 270 → 120 ms（31 要求成功）、単発ループバックは 87 → 83 ms、メモリ層 2,000 件は 5 → 5 ms。詳細は [HTTP の表](parallelization-http.md)。
-- `compiler/docgen/serve.tky` の dsPreviewServer は既存の平文 HTTP/1 と静的ファイル機能を維持し、Python の有界プールで配信する。J = 1 は直列。64 要求は 22.05 → 21.81 ms。Tsukuyomi のネイティブ HTTP Fiber への置換は残る。
-- RPC は 8 件から最大 2、PubSub は 64 購読者から J、JSON-RPC と LSP のエンコードは 256 件から J、Stream.mapPar は先頭チャンク 2 件から指定並列度。JSON-RPC の大規模変換は 82 → 57 ms。MCP は状態付きアダプターの TKY-TYPE-007 を避けるため直列、Array は既存の 256 件と明示分割を維持した。通知順や字句順、細粒の純粋関数は変更していない。
+- [ネイティブ文書配信](parallelization-doc.md)は `cmd/tky` の J 個の Fiber で HTTP/1 リスナーを共有する。`compiler/docgen` が静的ファイルのパスを検査し、GET と HEAD に応答する。
+- RPC は 8 件から最大 2、PubSub は 64 購読者から J、JSON-RPC と LSP のエンコードは 256 件から J、Stream.mapPar は先頭チャンク 2 件から指定並列度。JSON-RPC の大規模変換は 82 → 57 ms。[MCP](parallelization-mcp.md) は初期化と終了を同期し、独立の要求と 256 件以上の記述子を並列処理する。Array は既存の 256 件と明示分割を維持した。通知順や字句順、細粒の純粋関数は変更していない。
 - fs_walk、tfd、tdu は 4 ディレクトリ、ファイル変換と tgrep は 8 ファイルから自動並列。大規模の中央値は探索 423 → 94、tfd 122 → 113、tdu 11 → 9、tgrep 505 → 513 ms。tjq は 4 ファイルまたは 256 KiB の NDJSON から入力順に分割・集約し、80 → 30、377 → 87 ms。slurp と複数入力の標準入力は直列。tawk は NR、変数と BEGIN/END を共有し、fsl_testgen_target_tky は 1 要求を 1 出力先へ変換するため直列。
 
 ## 計測条件

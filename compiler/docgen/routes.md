@@ -38,3 +38,18 @@ The mount prefix sets the public URL. The output directory sets the destination 
 
 For `clean`, configure the host to serve extensionless requests from the corresponding HTML files.
 For integrated guide builds, add `--search-island` to enable the guide link and Wasm search. The host must supply `/islands/boot.mjs`, `/islands/search.mjs`, and `/islands/search.wasm`.
+
+## Preview a generated site
+
+```sh
+tky -j 4 doc --serve --bind 127.0.0.1 --port 3000 --out _build/doc .
+```
+
+The native compiler prints the URL after it binds the listener. Press Ctrl+C to stop the server.
+The default address is `127.0.0.1:3000`. A non-loopback address can expose the output directory to other hosts.
+Use a dedicated output directory that contains only public files.
+
+The server handles GET and HEAD requests on separate HTTP/1 connections.
+Each worker accepts one connection at a time. The job limit controls the number of concurrent requests.
+For a dry run, add `--dry-run` to validate the URL without opening a socket.
+The Wasm compiler can generate sites and run this dry run. Live preview requires native sockets.

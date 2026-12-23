@@ -25,6 +25,16 @@ Seven native runtime and bridge crates exist under `crates/` on `HEAD`:
 - `crates/tky-unkernel-bridge`: Selective `unkernel-rs` 0.12.0 Sandbox VM C-ABI bridge (`libtky_unkernel_bridge.a`).
 - `crates/tky-ibex-bridge`: Optional `expo/ibex` staticlib (`libtky_ibex.a`) for Node-free `foreign ts` native sideloading.
 
+## Ibex source for the optional bridge
+
+The standalone Cargo manifest and local CI use the [pinned Ibex source](docs/REFERENCES.md) under `_build/ibex`. Prepare this checkout before the first cold bootstrap. Nix uses its `ibexSrc` input.
+
+```sh
+git init _build/ibex
+git -C _build/ibex fetch --depth=1 https://github.com/expo/ibex.git df84f720a958faaaaff78c425be40b92bf6266e7
+git -C _build/ibex checkout --detach FETCH_HEAD
+```
+
 ## One-Line Cold Bootstrap
 
 ```sh

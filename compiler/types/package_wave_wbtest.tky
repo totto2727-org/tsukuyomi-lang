@@ -6,7 +6,7 @@ fn waveFixturePkg id path imports =
     cSources = [], nativeLibs = []
   }
 
-test "fresh wave stops at an import or interface and preserves tag prefixes" =
+test "DAG inference reserves dense IDs before independent packages run" =
   (
     let byPath = @mutableMap.new ()
     let _ = @mutableMap.set byPath "a" 0
@@ -18,20 +18,74 @@ test "fresh wave stops at an import or interface and preserves tag prefixes" =
     ]
     let graph = @pkg.WorkspaceGraph { moduleName = "wave", rootDir = "", packages = packages, byPath = byPath }
     let paths = @mutableMap.new ()
-    let _ = @test.assertEq (freshWaveEnd graph 0 0 5 paths false) 4
-    let _ = @mutableMap.set paths "c" "cached.iface"
-    let _ = @test.assertEq (freshWaveEnd graph 0 0 5 paths false) 2
     let contents = @mutableMap.new ()
-    let src = "pub error Failure { message : String }\npub capability Reader { read : Unit -> Int }\n"
+    let src = "pub error Failure { message : String }\npub capability Reader { read : Unit -> Int }\npub fn value () = 42\n"
     let _ = @mutableMap.set contents "a" src
     let _ = @mutableMap.set contents "b" ""
     let _ = @mutableMap.set contents "c" src
     let _ = @mutableMap.set contents "d" src
-    let _ = @mutableMap.set contents "e" ""
+    let _ = @mutableMap.set contents "e" "pub fn forward () = @a.value ()\n"
     let result = checkWorkspaceIncrementalWithDiagnostics graph ModeNormal contents paths true
-    let _ = @test.assertEq (@mutableMap.getOr result.inc.pkgInErrTag "c" (-1)) 1
-    let _ = @test.assertEq (@mutableMap.getOr result.inc.pkgInCapSlot "d" (-1)) 2
-    let _ = @test.assertEq (@mutableMap.getOr result.inc.pkgOutErrTag "d" (-1)) 3
-    @test.assertEq (@mutableMap.getOr result.inc.pkgOutCapSlot "d" (-1)) 3
+    let _ = @test.assertTrue (not (@diag.hasErrorDiagnostics result.diags))
+    let _ = @test.assertEq (@mutableMap.getOr result.inc.ws.errorTags "2:Failure" (-1)) 2
+    let _ = @test.assertEq (@mutableMap.getOr result.inc.ws.capSlots "3:Reader" (-1)) 3
+    let plan = planInference graph ModeNormal contents paths true
+    let _ = @test.assertEq (@mutableMap.getOr plan.depths 3 (-1)) 0
+    @test.assertEq (@mutableMap.getOr plan.depths 4 (-1)) 1
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "cached interfaces require the same allocation layout and exact wire format" =
+  (
+    let byPath = @mutableMap.new ()
+    let packages = [waveFixturePkg 0 "a" [], waveFixturePkg 1 "b" []]
+    let graph = @pkg.WorkspaceGraph { moduleName = "wave", rootDir = "", packages = packages, byPath = byPath }
+    let paths = @mutableMap.new ()
+    let contents = @mutableMap.new ()
+    let _ = @mutableMap.set contents "a" ""
+    let _ = @mutableMap.set contents "b" "pub error Failure { message : String }\n"
+    let first = checkWorkspaceIncremental graph ModeNormal contents paths true
+    let b = if @list.len first.ws.packages > 1 then @list.at first.ws.packages 1 else @test.fail "missing b"
+    let raw = serializePkgIface b (@mutableMap.getOr first.layoutKeys "b" "") [] []
+    let dir = @fs.mkdtemp "/tmp/tky-layout-XXXXXX"
+    let file = dir ++ "/b.iface"
+    let _ = @mutableMap.set paths "b" file
+    let _ = @fs.writeFile file raw
+    let hit = checkWorkspaceIncremental graph ModeNormal contents paths false
+    let _ = @test.assertEq hit.packagesCached 1
+    let _ = @test.assertEq (@mutableMap.getOr hit.ws.errorTags "1:Failure" (-1)) 1
+    let _ = @mutableMap.set contents "a" "pub error Before { message : String }\n"
+    let changed = checkWorkspaceIncremental graph ModeNormal contents paths false
+    let _ = @test.assertEq changed.packagesCached 0
+    let _ = @test.assertEq (@mutableMap.getOr changed.ws.errorTags "1:Failure" (-1)) 2
+    let _ = @mutableMap.set contents "a" ""
+    let _ = @fs.writeFile file (raw ++ "trailing")
+    let invalid = checkWorkspaceIncremental graph ModeNormal contents paths false
+    let _ = @fs.removeAll dir
+    @test.assertEq invalid.packagesCached 0
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
+
+test "trait lookup ignores an earlier package unless explicitly imported" =
+  (
+    let byPath = @mutableMap.new ()
+    let _ = @mutableMap.set byPath "base" 0
+    let _ = @mutableMap.set byPath "ops" 1
+    let base = @pkg.ImportSpec { path = "base", alias = "base" }
+    let ops = @pkg.ImportSpec { path = "ops", alias = "ops" }
+    let a = waveFixturePkg 0 "base" []
+    let b = waveFixturePkg 1 "ops" [base]
+    let contents = @mutableMap.new ()
+    let _ = @mutableMap.set contents "base" "pub(all) record Box { value : Int }\n"
+    let _ = @mutableMap.set contents "ops" "impl Add for @base.Box { add = \\x y -> @base.Box { value = x.value + y.value } }\npub fn enabled () = true\n"
+    let use = "pub fn sum : @base.Box -> @base.Box -> @base.Box\npub fn sum x y = x + y\n"
+    let _ = @mutableMap.set contents "consumer" use
+    let hidden = @pkg.WorkspaceGraph { moduleName = "wave", rootDir = "", packages = [a, b, waveFixturePkg 2 "consumer" [base]], byPath = byPath }
+    let rejected = checkWorkspaceIncrementalWithDiagnostics hidden ModeNormal contents (@mutableMap.new ()) true
+    let _ = @test.assertTrue (@str.contains (@diag.renderDiagnostics rejected.diags rejected.sources) "Add")
+    let _ = @mutableMap.set contents "consumer" (use ++ "pub fn enabled () = @ops.enabled ()\n")
+    let visible = @pkg.WorkspaceGraph { moduleName = "wave", rootDir = "", packages = [a, b, waveFixturePkg 2 "consumer" [base, ops]], byPath = byPath }
+    let accepted = checkWorkspaceIncremental visible ModeNormal contents (@mutableMap.new ()) true
+    @test.assertEq accepted.packagesCompiled 3
   ) |> catch
     | IoError { message } -> @test.assertEq message ""

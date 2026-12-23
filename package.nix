@@ -190,7 +190,7 @@ let
       };
       postPatch = ''
         substituteInPlace Cargo.toml \
-          --replace-fail '/Users/totto2727/.orca/bots/ai/work/repos/ibex' '${ibexSrc}'
+          --replace-fail '../../_build/ibex' '${ibexSrc}'
       '';
       doCheck = false;
       postInstall = ''
@@ -272,6 +272,7 @@ stdenv.mkDerivation {
           clang -std=c11 -O2 \
             -I "$TKY_RT_INCLUDE_DIR" \
             "$stage_dir/seed.c" \
+            cmd/tky/preview.c \
             "$TKY_RT_LIB_PATH" \
             ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
             ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
@@ -283,6 +284,7 @@ stdenv.mkDerivation {
           clang -std=c11 -O2 \
             -I "$TKY_RT_INCLUDE_DIR" \
             ${seedC} \
+            cmd/tky/preview.c \
             "$TKY_RT_LIB_PATH" \
             ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
             ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
@@ -301,6 +303,7 @@ stdenv.mkDerivation {
     clang -std=c11 -O2 \
       -I "$TKY_RT_INCLUDE_DIR" \
       "$stage_dir/stageA.c" \
+      cmd/tky/preview.c \
       "$TKY_RT_LIB_PATH" \
       ${tkyUiLayoutBridge}/lib/libtky_ui_layout_bridge.a \
       ${tkyWasmtimeBridge}/lib/libtky_wasmtime_bridge.a \
