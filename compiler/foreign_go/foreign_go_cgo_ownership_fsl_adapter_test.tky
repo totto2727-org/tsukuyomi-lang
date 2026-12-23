@@ -1,0 +1,122 @@
+-- Exercise the archive planner and Go boundary without running a Go toolchain.
+record GoOwnership {
+  decls : List @foreign_go.GoForeignDecl,
+  envelope : @option.Option @go_bridge.GoResultEnvelope,
+  outcome : String
+}
+
+fn ownershipDecl : String -> String -> @foreign_go.GoForeignDecl
+fn ownershipDecl pkg symbol =
+  @foreign_go.GoForeignDecl {
+    pkgPath = "demo/" ++ pkg, tkyPkg = "demo_" ++ pkg, tkyFnName = "go" ++ symbol,
+    goPkgImport = "example.com/demo/" ++ pkg, goPkgAlias = pkg, goSymbol = symbol,
+    params = [@foreign_go.GoString], retTy = @foreign_go.GoString,
+    returnsError = true, isEffectfulIo = false, capRow = []
+  }
+
+fn ownershipIdle : List @foreign_go.GoForeignDecl -> GoOwnership
+fn ownershipIdle decls =
+  GoOwnership { decls = decls, envelope = @option.None, outcome = "None" }
+
+fn ownershipPlan : List @foreign_go.GoForeignDecl -> (Int, Int)
+fn ownershipPlan decls =
+  let cfg = @foreign_go.defaultGoArchiveBuildConfig "_build/go" "darwin"
+  match @foreign_go.planUnifiedGoArchive cfg decls with
+    | @result.Err _ -> (-1, -1)
+    | @result.Ok plan ->
+      match plan with
+        | @foreign_go.NoGoLinkRequired -> (0, 0)
+        | @foreign_go.UnifiedGoArchive archive -> (@array.len archive.imports, archive.archiveCount)
+
+fn ownershipObserve : GoOwnership -> Map String @json.JsonValue
+fn ownershipObserve state =
+  let (packages, archives) = ownershipPlan state.decls
+  let (phase, mapped, live, released) =
+    match state.envelope with
+      | @option.None -> ("Idle", "NoErr", 0, 0)
+      | @option.Some env ->
+        let failed = env.status == @go_bridge.goStatusErr ()
+        let mappedErr = if failed then "MappedGoError" else "NoErr"
+        if env.released then ("Freed", mappedErr, 0, 1)
+        else if failed then ("PendingErr", mappedErr, 1, 0)
+        else ("PendingOk", mappedErr, 1, 0)
+  @map.fromList [
+    ("decl_count", @json.JInt (@list.len state.decls)),
+    ("pkg_count", @json.JInt packages),
+    ("archive_count", @json.JInt archives),
+    ("call_phase", @json.JString phase),
+    ("c_heap_live", @json.JInt live),
+    ("free_count", @json.JInt released),
+    ("buffer_origin", @json.JString (if live == 1 then "CHeapCopy" else "NoBuf")),
+    ("err_mapped", @json.JString mapped),
+    ("outcome", @json.JString state.outcome)
+  ]
+
+fn ownershipAdvance : MutableArray GoOwnership -> GoOwnership -> @oracle.StepOutcome with { Mut }
+fn ownershipAdvance cell next =
+  let _ = @oracle.writeCell cell next
+  @oracle.stepOk ()
+
+fn ownershipInvoke : MutableArray GoOwnership -> GoOwnership -> String -> @oracle.StepOutcome with { Mut }
+fn ownershipInvoke cell state action =
+  let decls = state.decls
+  let count = @list.len decls
+  if action == "add_first_pkg_decl" && count == 0 then
+    ownershipAdvance cell (ownershipIdle [ownershipDecl "text" "Greet"])
+  else if action == "add_second_pkg_decl" && count == 1 then
+    ownershipAdvance cell (ownershipIdle [ownershipDecl "text" "Greet", ownershipDecl "format" "Display"])
+  else if action == "reset_empty_plan" && count > 0 then ownershipAdvance cell (ownershipIdle [])
+  else if action == "reject_raw_go_ptr" then
+    match @foreign_go.parseGoAbiType "*unsafe.Pointer" with
+      | @result.Ok _ -> @oracle.stepRejected "accepted_pointer"
+      | @result.Err err ->
+        if @foreign_go.foreignGoErrorKindName (@foreign_go.foreignGoErrorKind err) != "ForbiddenRawPointerType" then
+          @oracle.stepRejected "unexpected_error"
+        else ownershipAdvance cell (GoOwnership { decls = decls, envelope = @option.None, outcome = "RejectedGoPtr" })
+  else if count > 0 && (action == "invoke_ok" || action == "invoke_go_error") then
+    let env =
+      if action == "invoke_ok" then @go_bridge.okStringEnvelope "hello-go"
+      else @go_bridge.errEnvelope "BAD_INPUT" "invalid input"
+    ownershipAdvance cell (GoOwnership { decls = decls, envelope = @option.Some env, outcome = "None" })
+  else @oracle.stepRejected "requires_failed"
+
+fn ownershipRelease : MutableArray GoOwnership -> GoOwnership -> @go_bridge.GoResultEnvelope -> String -> @oracle.StepOutcome with { Mut }
+fn ownershipRelease cell state env action =
+  let failed = env.status == @go_bridge.goStatusErr ()
+  if env.released then
+    if action == "complete_call" then ownershipAdvance cell (ownershipIdle state.decls)
+    else if action == "idempotent_second_free" then
+      let again = @go_bridge.markReleased env
+      if again != env then @oracle.stepRejected "non_idempotent_release"
+      else ownershipAdvance cell (GoOwnership { decls = state.decls, envelope = @option.Some again, outcome = "SafeNoopFree" })
+    else @oracle.stepRejected "requires_failed"
+  else if action != (if failed then "release_err" else "release_ok") then @oracle.stepRejected "requires_failed"
+  else
+    let releases = @mutableArray.new ()
+    let outcome =
+      (
+        let value =
+          @go_bridge.withGoBoundary
+            (\() -> env)
+            (\raw -> @mutableArray.push releases (@go_bridge.markReleased raw))
+            @go_bridge.decodeGoString
+        if value == "hello-go" then "Ok" else "UnexpectedValue"
+      ) |> catch | @go_bridge.GoError { code, message = _ } -> if code == "BAD_INPUT" then "GoErrorRaised" else "UnexpectedError"
+    if @mutableArray.len releases != 1 then @oracle.stepRejected "invalid_release_count"
+    else
+      let released = @mutableArray.getOr releases 0 env
+      ownershipAdvance cell (GoOwnership { decls = state.decls, envelope = @option.Some released, outcome = outcome })
+
+pub fn fsl_foreign_go_cgo_ownership_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter with { Mut }
+pub fn fsl_foreign_go_cgo_ownership_makeAdapter () =
+  let cell = @mutableArray.fromList [ownershipIdle []]
+  let read = \() -> @mutableArray.getOr cell 0 (ownershipIdle [])
+  @option.Some (@oracle.ConformanceAdapter {
+    reset = \_ -> @oracle.writeCell cell (ownershipIdle []),
+    observe = \_ -> ownershipObserve (read ()),
+    step = \action _params ->
+      let state : GoOwnership = read ()
+      match state.envelope with
+        | @option.None -> ownershipInvoke cell state action
+        | @option.Some env -> ownershipRelease cell state env action
+  })

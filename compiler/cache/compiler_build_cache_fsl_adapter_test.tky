@@ -1,0 +1,113 @@
+-- The oracle adapter runs without Fs. Keep the output and metadata slots in
+-- memory, and use the compiler's actual source hash and link-option cache key.
+record CacheInputs {
+  source : Int,
+  salt : Int
+}
+
+record CacheSnapshot {
+  current : CacheInputs,
+  disabled : Bool,
+  committed : @option.Option CacheInputs,
+  outputs : Bool,
+  outcome : String
+}
+
+fn cacheInitialInputs : Unit -> CacheInputs
+fn cacheInitialInputs () = CacheInputs { source = 0, salt = 0 }
+
+fn cacheSnapshot : CacheInputs -> Bool -> @option.Option CacheInputs -> Bool -> String -> CacheSnapshot
+fn cacheSnapshot current disabled committed outputs outcome =
+  CacheSnapshot { current = current, disabled = disabled, committed = committed, outputs = outputs, outcome = outcome }
+
+fn cacheInitial : Unit -> CacheSnapshot
+fn cacheInitial () = cacheSnapshot (cacheInitialInputs ()) false @option.None false "Idle"
+
+fn cacheInputKey : CacheInputs -> String
+fn cacheInputKey inputs =
+  let base = @cache.hashString ("pub fn main () = " ++ @int.toString inputs.source)
+  let salt = @pkg.formatArtifactCacheSalt (@pkg.ResolvedArtifactOpts {
+    target = "wasm-core", emitHeader = false, emitJs = inputs.salt == 1,
+    emitWit = false, asyncify = false, wasmOpt = false
+  })
+  @cache.combineCacheKeyWithArtifacts base salt
+
+fn cacheVerdict : CacheSnapshot -> String
+fn cacheVerdict state =
+  if state.disabled then "BypassedNoCache"
+  else
+    match state.committed with
+      | @option.Some saved ->
+        if state.outputs && cacheInputKey saved == cacheInputKey state.current then "CacheHit"
+        else "Rebuilt"
+      | @option.None -> "Rebuilt"
+
+fn cacheBuild : CacheSnapshot -> String -> @option.Option CacheSnapshot
+fn cacheBuild state expected =
+  let actual = cacheVerdict state
+  if actual != expected then @option.None
+  else
+    let metadata = if actual == "CacheHit" then state.committed else @option.Some state.current
+    @option.Some (cacheSnapshot state.current state.disabled metadata true actual)
+
+fn cacheTransition : CacheSnapshot -> String -> @option.Option CacheSnapshot
+fn cacheTransition state action =
+  let inputs = state.current
+  match action with
+    | "edit_source" ->
+      let edited = CacheInputs { source = 1 - inputs.source, salt = inputs.salt }
+      @option.Some (cacheSnapshot edited state.disabled state.committed state.outputs "Idle")
+    | "change_link_salt" ->
+      let changed = CacheInputs { source = inputs.source, salt = 1 - inputs.salt }
+      @option.Some (cacheSnapshot changed state.disabled state.committed state.outputs "Idle")
+    | "toggle_no_cache" ->
+      @option.Some (cacheSnapshot inputs (not state.disabled) state.committed state.outputs "Idle")
+    | "delete_outputs" ->
+      if state.outputs then @option.Some (cacheSnapshot inputs state.disabled state.committed false "Idle")
+      else @option.None
+    | "build_cache_hit" -> cacheBuild state "CacheHit"
+    | "build_cache_miss_rebuild" -> cacheBuild state "Rebuilt"
+    | "build_no_cache_bypass" -> cacheBuild state "BypassedNoCache"
+    | "purge_cache" ->
+      if @option.isSome state.committed || state.outputs then
+        @option.Some (cacheSnapshot inputs state.disabled @option.None false "Idle")
+      else @option.None
+    | _ -> @option.None
+
+fn cacheObserve : CacheSnapshot -> Map String @json.JsonValue
+fn cacheObserve state =
+  let saved = @option.getOrElse (cacheInitialInputs ()) state.committed
+  @map.fromList [
+    ("src_ver", @json.JInt state.current.source),
+    ("link_salt", @json.JInt state.current.salt),
+    ("no_cache", @json.JBool state.disabled),
+    ("cache_populated", @json.JBool (@option.isSome state.committed)),
+    ("cached_src_ver", @json.JInt saved.source),
+    ("cached_link_salt", @json.JInt saved.salt),
+    ("outputs_present", @json.JBool state.outputs),
+    ("last_outcome", @json.JString state.outcome)
+  ]
+
+pub fn fsl_compiler_build_cache_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter with { Mut }
+pub fn fsl_compiler_build_cache_makeAdapter () =
+  let box = @mutableArray.new ()
+  let initial = cacheInitial ()
+  let _ = @mutableArray.push box initial
+  @option.Some (@oracle.ConformanceAdapter {
+    reset = \() -> @oracle.writeCell box initial,
+    step = \action _params ->
+      match cacheTransition (@mutableArray.getOr box 0 initial) action with
+        | @option.None -> @oracle.stepRejected "requires_failed"
+        | @option.Some next ->
+          let _ = @oracle.writeCell box next
+          @oracle.stepOk (),
+    observe = \() -> cacheObserve (@mutableArray.getOr box 0 initial)
+  })
+
+test "purge discards real artifact keys while preserving the current build inputs" =
+  let edited = @oracle.expectSome (cacheTransition (cacheInitial ()) "edit_source")
+  let built = @oracle.expectSome (cacheTransition edited "build_cache_miss_rebuild")
+  let _ = @test.assertEq (cacheVerdict built) "CacheHit"
+  let purged = @oracle.expectSome (cacheTransition built "purge_cache")
+  let _ = @test.assertEq (cacheObserve purged) (cacheObserve edited)
+  @test.assertEq (cacheVerdict purged) "Rebuilt"

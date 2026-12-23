@@ -1,0 +1,93 @@
+-- A generated oracle step can use Async and Mut. Run each native SQLite
+-- operation while the adapter factory also has Ffi. Each probe starts from
+-- the same single pending migration as the native conformance suite.
+fn migrationProbe : String -> @option.Option (Map String @json.JsonValue) with { Async, Ffi, Mut }
+fn migrationProbe action =
+  let native = makeDbMigrateAdapter ()
+  let step = native.step
+  let observe = native.observe
+  if (step "lint_pass" (@map.empty ())).ok && (step action (@map.empty ())).ok then
+    @option.Some (observe ())
+  else @option.None
+
+record MigrationInput {
+  chainValid : Bool,
+  destructive : Bool,
+  allowed : Bool
+}
+
+type MigrationRun =
+  | Staged MigrationInput
+  | Linted MigrationInput
+  | Completed (Map String @json.JsonValue)
+
+fn migrationStart : Unit -> MigrationRun
+fn migrationStart () =
+  Staged (MigrationInput { chainValid = true, destructive = false, allowed = false })
+
+fn migrationObserveInput : MigrationInput -> String -> Map String @json.JsonValue
+fn migrationObserveInput input phase =
+  migObs (MigAdapterState {
+    mPhase = phase, mChainValid = input.chainValid, mDestructive = input.destructive,
+    mAllowDestructive = input.allowed, mAppliedCount = 0, mPendingCount = 1, mBaselineAdopted = false
+  })
+
+fn migrationObserve : MigrationRun -> Map String @json.JsonValue
+fn migrationObserve state =
+  match state with
+    | Staged input -> migrationObserveInput input "Ready"
+    | Linted input -> migrationObserveInput input "LintedOk"
+    | Completed result -> result
+
+fn migrationAdvance : MutableArray MigrationRun -> MigrationRun -> @oracle.StepOutcome with { Mut }
+fn migrationAdvance cell next =
+  let _ = @oracle.writeCell cell next
+  @oracle.stepOk ()
+
+fn migrationStage : MutableArray MigrationRun -> MigrationInput -> String -> @oracle.StepOutcome with { Mut }
+fn migrationStage cell input action =
+  if action == "tamper_chain" && input.chainValid then
+    migrationAdvance cell (Staged (MigrationInput { chainValid = false, destructive = input.destructive, allowed = input.allowed }))
+  else if action == "mark_destructive" && not input.destructive then
+    migrationAdvance cell (Staged (MigrationInput { chainValid = input.chainValid, destructive = true, allowed = input.allowed }))
+  else if action == "enable_allow_destructive" && not input.allowed then
+    migrationAdvance cell (Staged (MigrationInput { chainValid = input.chainValid, destructive = input.destructive, allowed = true }))
+  else if action == "lint_pass" || action == "lint_block" then
+    let (migration, sum, _) = buildAdapterMigration input.destructive (not input.chainValid)
+    let report = @db_cli.lintMigrations @sql.Sqlite [migration] sum input.allowed
+    if report.hasTampering == input.chainValid || report.hasDestructive != input.destructive then
+      @oracle.stepRejected "invalid_diagnostics"
+    else if report.ok && action == "lint_pass" then migrationAdvance cell (Linted input)
+    else if not report.ok && action == "lint_block" then
+      migrationAdvance cell (Completed (migrationObserveInput input "Blocked"))
+    else @oracle.stepRejected "requires_failed"
+  else @oracle.stepRejected "requires_failed"
+
+pub fn fsl_db_migrate_checksum_lint_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter with { Async, Ffi, Mut }
+pub fn fsl_db_migrate_checksum_lint_makeAdapter () =
+  let probes = @map.fromList [
+    ("apply_tx_commit", migrationProbe "apply_tx_commit"),
+    ("apply_tx_rollback", migrationProbe "apply_tx_rollback"),
+    ("baseline_adopt", migrationProbe "baseline_adopt")
+  ]
+  let cell = @mutableArray.fromList [migrationStart ()]
+  let read = \() -> @mutableArray.getOr cell 0 (migrationStart ())
+  @option.Some (@oracle.ConformanceAdapter {
+    reset = \_ -> @oracle.writeCell cell (migrationStart ()),
+    observe = \_ -> migrationObserve (read ()),
+    step = \action _params ->
+      match read () with
+        | Staged input -> migrationStage cell input action
+        | Linted input ->
+          if not (@map.has probes action) then @oracle.stepRejected "requires_failed"
+          else
+            match @map.getOr probes action @option.None with
+              | @option.None -> @oracle.stepRejected "native_migration_failed"
+              | @option.Some result ->
+                let staged = @map.set result "destructive" (@json.JBool input.destructive)
+                let after = @map.set staged "allow_destructive" (@json.JBool input.allowed)
+                migrationAdvance cell (Completed after)
+        | Completed _ ->
+          if action == "reset" then migrationAdvance cell (migrationStart ())
+          else @oracle.stepRejected "requires_failed"
+  })
