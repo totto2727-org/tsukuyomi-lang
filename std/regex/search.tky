@@ -1,0 +1,164 @@
+-- Reverse the language, including the bytes of each UTF-8 path (in
+-- dfaEmitOnePath). Capture tags have no effect on language membership.
+fn reverseNodes : Array RNode -> Int -> MutableArray RNode -> Array RNode with { Mut }
+fn reverseNodes xs i out =
+  if i < 0 || i >= @array.len xs then @mutableArray.toArray out
+  else
+    let _ = @mutableArray.push out (reverseNode (@array.at xs i))
+    reverseNodes xs (i - 1) out
+
+fn reverseNode : RNode -> RNode with { Mut }
+fn reverseNode node =
+  match node with
+    | RStart -> REnd
+    | REnd -> RStart
+    | RGroup _ inner -> reverseNode inner
+    | RRepeat inner lo hi greedy -> RRepeat (reverseNode inner) lo hi greedy
+    | RSeq xs -> RSeq (reverseNodes xs (@array.len xs - 1) (@mutableArray.new ()))
+    | RAlt xs -> RAlt (reverseNodes xs (@array.len xs - 1) (@mutableArray.new ()))
+    | _ -> node
+
+fn reverseProgram : RNode -> @option.Option DfaProgram with { Mut }
+fn reverseProgram ast =
+  let out = @mutableArray.new ()
+  let _ = compileNode (reverseNode ast) out
+  let _ = emitInst out IMatch
+  match byteProgram (@mutableArray.toArray out) 0 true with
+    | @option.Some nfa -> dfaBuildProgram nfa true
+    | @option.None -> @option.None
+
+fn dfaStart : DfaProgram -> Bool -> Int
+fn dfaStart d bol = if bol then d.startStateBol else d.startState
+
+fn dfaNext : DfaProgram -> Int -> Int -> Int
+fn dfaNext d state b =
+  let cls = @array.getOr d.classOf b 0
+  @array.getOr d.transitions (state * d.numClasses + cls) (-1)
+
+-- An accepting forward state retains only threads that outrank the
+-- tentative match. Failure commits it. For iteration, switch to the
+-- lockstep scanner on speculative read-ahead beyond the selected end.
+-- -1 means no match and -2 requests the scalar plan.
+fn forwardEnd : DfaProgram -> String -> Int -> Int -> Int -> Int -> Bool -> Int
+fn forwardEnd d s pos slen state best all =
+  if state < 0 then best
+  else
+    let end = if @array.getOr d.accepting state 0 == 1 then pos else best
+    if state == 0 then pos
+    else if all && end >= 0 && end < pos && @array.getOr d.boundary state 0 == 1 && pos < slen then -2
+    else if pos == slen then
+      if @array.getOr d.boundary state 0 == 0 then -2
+      else if (if pos == 0 then d.bolAcceptEnd else @array.getOr d.acceptEnd state 0) == 1 then pos
+      else if all && end >= 0 && end < pos then -2
+      else end
+    else
+      let b = @str.byteAtOr s pos (-1)
+      let next = dfaNext d state b
+      if next >= 0 then forwardEnd d s (pos + 1) slen next end all
+      else if b >= 128 || @array.getOr d.boundary state 0 == 0 then -2
+      else if all && end >= 0 && end < pos then -2
+      else end
+
+-- The leftmost start is the longest anchored reverse match ending at
+-- the chosen forward end. Only absolute position zero satisfies ^.
+fn reverseStart : DfaProgram -> String -> Int -> Int -> Int -> Int -> Int
+fn reverseStart d s pos floor state best =
+  if state < 0 then best
+  else
+    let start = if @array.getOr d.accepting state 0 == 1 then pos else best
+    if pos == 0 && (if @str.len s == 0 then d.bolAcceptEnd else @array.getOr d.acceptEnd state 0) == 1 then 0
+    else if pos <= floor || state == 0 then start
+    else reverseStart d s (pos - 1) floor (dfaNext d state (@str.byteAtOr s (pos - 1) (-1))) start
+
+fn spanMatch : String -> Int -> Int -> Match
+fn spanMatch s ms me =
+  Match { start = ms, end = me, text = @str.sliceClamped s ms me }
+
+fn runPikeLoop : Array Inst -> String -> Int -> Int -> MutableArray Thread -> MutableArray Thread -> MutableArray Int -> Int -> Bool -> Array Int -> (Bool, Array Int) with { Mut }
+fn runPikeLoop insts s pos slen clist nlist visited gen hasBest bestSlots =
+  let packed = scalarPacked s pos
+  let ch = packed / 8
+  let nextPos = pos + packed % 8
+  let nextGen = gen + 1
+  let _ = @mutableArray.clear nlist
+  let (matched, foundSlots) =
+    stepPikeThreads insts s pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist visited nextGen
+  let nextHasBest = if matched then true else hasBest
+  let nextBest = if matched then foundSlots else bestSlots
+  if pos >= slen || @mutableArray.len nlist == 0 then
+    (nextHasBest, nextBest)
+  else
+    runPikeLoop insts s nextPos slen nlist clist visited nextGen nextHasBest nextBest
+
+-- Unsupported plans carry only the two whole-match offsets. Group
+-- instructions outside that pair are ignored until span recovery.
+fn scalarFind : CompiledRegex -> String -> Int -> @option.Option Match
+fn scalarFind c s st =
+  @mut.withLocalMut (\() ->
+    let m = @array.len c.insts
+    let slen = @str.len s
+    let clist = @mutableArray.withCapacity m
+    let nlist = @mutableArray.withCapacity m
+    let visited = makeIntArray m 0
+    let _ = addPikeThread c.insts s c.startPc (emptySlots 2) st slen clist visited 1
+    let (ok, slots) = runPikeLoop c.insts s st slen clist nlist visited 1 false (@array.empty ())
+    if ok then @option.Some (spanMatch s (@array.getOr slots 0 0) (@array.getOr slots 1 0))
+    else @option.None)
+
+fn firstSpan : CompiledRegex -> String -> Int -> @option.Option Match
+fn firstSpan c s pos =
+  let slen = @str.len s
+  let st = filterStart c.filter s (alignStart s pos) slen
+  if st > slen then @option.None
+  else
+    match c.dfa with
+      | @option.None -> scalarFind c s st
+      | @option.Some d ->
+        let me = forwardEnd d s st slen (dfaStart d (st == 0)) (-1) false
+        if me == -1 then @option.None
+        else if me < 0 then scalarFind c s st
+        else
+          match c.backward with
+            | @option.None -> scalarFind c s st
+            | @option.Some rev ->
+              let ms = reverseStart rev s me st (dfaStart rev (me == slen)) (-1)
+              if ms < 0 then scalarFind c s st else @option.Some (spanMatch s ms me)
+
+-- On the first speculative extension or malformed path, hand only the
+-- uncommitted window and suffix to the scalar scanner. No committed
+-- match is reconsidered. Successful reverse windows are disjoint.
+fn denseRanges : CompiledRegex -> DfaProgram -> DfaProgram -> String -> Int -> Int -> Int -> Int -> MutableArray (Int, Int) -> Int with { Mut }
+fn denseRanges c d rev s slen st prev limit out =
+  if st > slen then -1
+  else
+    let me = forwardEnd d s st slen (dfaStart d (st == 0)) (-1) true
+    if me == -2 then finishScalarScan c s limit st prev out
+    else if me < 0 then me
+    else
+      let ms = reverseStart rev s me st (dfaStart rev (me == slen)) (-1)
+      if ms < 0 then finishScalarScan c s limit st prev out
+      else
+        let duplicate = ms == me && me == prev
+        if not duplicate && limit >= 0 && @mutableArray.len out >= limit then ms
+        else
+          let _ = if duplicate then () else @mutableArray.push out (ms, me)
+          let after = if me > ms then me else afterScalar s me
+          let next = nextCandidate c.filter s (alignStart s after) slen
+          denseRanges c d rev s slen next me limit out
+
+fn scanAllRanges : CompiledRegex -> String -> Int -> MatchRanges
+fn scanAllRanges c s limit =
+  let slen = @str.len s
+  let st = filterStart c.filter s (alignStart s 0) slen
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.new ()
+    let excess =
+      if st > slen then -1
+      else
+        match c.dfa with
+          | @option.None -> finishScalarScan c s limit st (-1) out
+          | @option.Some d ->
+            match c.backward with
+              | @option.None -> finishScalarScan c s limit st (-1) out
+              | @option.Some rev -> denseRanges c d rev s slen st (-1) limit out
+    MatchRanges { ranges = @mutableArray.toArray out, excess = excess })

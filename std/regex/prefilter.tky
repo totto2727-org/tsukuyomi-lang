@@ -1,0 +1,194 @@
+-- An empty bitmap disables start filtering. Every retained prefix is bounded
+-- to 32 scalars and at most 16 alternatives are checked at each position.
+record SearchFilter {
+  bitmap : Array Int,
+  prefixes : Array (Array Int),
+  required : Array Int
+}
+
+fn filterLead : Int -> Int
+fn filterLead cp =
+  if cp < 128 then cp
+  else if cp < 2048 then 192 + cp / 64
+  else if cp < 65536 then 224 + cp / 4096
+  else 240 + cp / 262144
+
+fn filterRunEnd : Array RNode -> Int -> Int
+fn filterRunEnd xs i =
+  match @array.getOr xs i REmpty with
+    | RLit _ -> filterRunEnd xs (i + 1)
+    | _ -> i
+
+fn filterCopyRun : Array RNode -> Int -> MutableArray Int -> Unit with { Mut }
+fn filterCopyRun xs i out =
+  if @mutableArray.len out >= 32 then ()
+  else
+    match @array.getOr xs i REmpty with
+      | RLit cp ->
+        let _ = @mutableArray.push out cp
+        filterCopyRun xs (i + 1) out
+      | _ -> ()
+
+fn filterRun : Array RNode -> Int -> Array Int with { Mut }
+fn filterRun xs i =
+  let out = @mutableArray.new ()
+  let _ = filterCopyRun xs i out
+  @mutableArray.toArray out
+
+-- Only direct sequence members are unconditional. Never take a literal
+-- from just one alternative or from inside an optional repetition.
+fn filterInner : Array RNode -> Int -> Int -> Int -> Array Int with { Mut }
+fn filterInner xs i best size =
+  if i >= @array.len xs then filterRun xs best
+  else
+    let end = filterRunEnd xs i
+    if end - i > size then filterInner xs (end + 1) i (end - i)
+    else filterInner xs (end + 1) best size
+
+fn filterHeadIndex : Array RNode -> Int -> Int
+fn filterHeadIndex xs i =
+  if i >= @array.len xs then i
+  else
+    match @array.getOr xs i REmpty with
+      | REmpty -> filterHeadIndex xs (i + 1)
+      | RStart -> filterHeadIndex xs (i + 1)
+      | REnd -> filterHeadIndex xs (i + 1)
+      | RWordBoundary _ -> filterHeadIndex xs (i + 1)
+      | _ -> i
+
+fn filterMark : RNode -> MutableArray Int -> Int -> Unit with { Mut }
+fn filterMark node marks b =
+  if b >= 256 then ()
+  else
+    let hit =
+      match node with
+        | RClass neg rs -> b >= 128 || classMatches neg rs b
+        | RClassCi neg rs -> b >= 128 || classMatchesCi neg rs b
+        | RLitCi cp -> toLowerAsciiByte b == cp
+        | RLit cp -> b == filterLead cp || (cp == 65533 && b >= 128)
+        | _ -> true
+    let _ = if hit then mset marks b 1 else ()
+    filterMark node marks (b + 1)
+
+fn filterAdd : Array Int -> MutableArray Int -> MutableArray (Array Int) -> Bool with { Mut }
+fn filterAdd run marks runs =
+  let cp = @array.getOr run 0 (-1)
+  let _ = if cp == 65533 then filterMark (RLit cp) marks 128 else mset marks (filterLead cp) 1
+  let _ = @mutableArray.push runs run
+  true
+
+fn filterBranches : Array RNode -> Int -> MutableArray Int -> MutableArray (Array Int) -> Bool with { Mut }
+fn filterBranches xs i marks runs =
+  if i >= @array.len xs then true
+  else if filterCollect (@array.getOr xs i REmpty) marks runs then filterBranches xs (i + 1) marks runs
+  else false
+
+fn filterCollect : RNode -> MutableArray Int -> MutableArray (Array Int) -> Bool with { Mut }
+fn filterCollect node marks runs =
+  if @mutableArray.len runs >= 16 then false
+  else
+    match node with
+      | RGroup _ child -> filterCollect child marks runs
+      | RRepeat child lo _ _ -> if lo > 0 then filterCollect child marks runs else false
+      | RAlt xs -> filterBranches xs 0 marks runs
+      | RSeq xs ->
+        let i = filterHeadIndex xs 0
+        let first = @array.getOr xs i REmpty
+        match first with
+          | RLit _ -> filterAdd (filterRun xs i) marks runs
+          | _ -> filterCollect first marks runs
+      | RLit cp -> filterAdd (@array.fromList [cp]) marks runs
+      | REmpty -> false
+      | RAny -> false
+      | RStart -> false
+      | REnd -> false
+      | RWordBoundary _ -> false
+      | _ ->
+        let _ = filterMark node marks 0
+        let _ = @mutableArray.push runs (@array.empty ())
+        true
+
+fn filterRequired : RNode -> Array Int with { Mut }
+fn filterRequired node =
+  match node with
+    | RGroup _ child -> filterRequired child
+    | RSeq xs ->
+      let i = filterHeadIndex xs 0
+      filterInner xs (filterRunEnd xs i + 1) (@array.len xs) 0
+    | _ -> @array.empty ()
+
+-- Keep the lead-byte bitmap expanded. One direct load in the skip loop
+-- avoids a division and a variable-width shift on every rejected byte.
+fn buildFilter : RNode -> SearchFilter with { Mut }
+fn buildFilter node =
+  let marks = makeIntArray 256 0
+  let runs = @mutableArray.new ()
+  let inner = filterRequired node
+  if filterCollect node marks runs then
+    SearchFilter { bitmap = @mutableArray.toArray marks, prefixes = @mutableArray.toArray runs, required = inner }
+  else
+    SearchFilter { bitmap = @array.empty (), prefixes = @array.empty (), required = inner }
+
+fn filterMatches : Array Int -> String -> Int -> Int -> Int -> Bool
+fn filterMatches run s pos end i =
+  if i >= @array.len run then true
+  else if pos >= end then false
+  else
+    let packed = scalarPacked s pos
+    let cp = packed / 8
+    let next = pos + packed % 8
+    if cp == @array.getOr run i (-1) then filterMatches run s next end (i + 1) else false
+
+fn filterAny : Array (Array Int) -> String -> Int -> Int -> Int -> Bool
+fn filterAny runs s pos end i =
+  if i < 0 || i >= @array.len runs then false
+  else if filterMatches (@array.at runs i) s pos end 0 then true
+  else filterAny runs s pos end (i + 1)
+
+-- Advance from a scalar boundary using the same malformed-byte semantics
+-- as the NFA. A stray continuation byte can itself match U+FFFD.
+fn filterAdvance : String -> Int -> Int -> Int
+fn filterAdvance s pos b =
+  if b < 194 || b > 244 then pos + 1 else afterScalar s pos
+
+-- At most three bytes before st can begin a scalar spanning st.
+fn filterBoundary : String -> Int -> Int -> Int
+fn filterBoundary s st i =
+  if i < 0 || i + 3 < st then st
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 128 && b < 192 then filterBoundary s st (i - 1)
+    else
+      let next = filterAdvance s i b
+      if next > st then next else st
+
+fn nextCandidate : SearchFilter -> String -> Int -> Int -> Int
+fn nextCandidate f s st slen =
+  let b = @str.byteAtOr s st (-1)
+  if st < 0 then filterScan f s 0 slen
+  else if b >= 128 && b < 192 then filterScan f s (filterBoundary s st (st - 1)) slen
+  else filterScan f s st slen
+
+fn filterScan : SearchFilter -> String -> Int -> Int -> Int
+fn filterScan f s st slen =
+  if st > slen then slen + 1
+  else if @array.len f.bitmap == 0 then st
+  else if st == slen then slen + 1
+  else
+    let b = @str.byteAtOr s st (-1)
+    if @array.getOr f.bitmap b 0 == 1 && filterAny f.prefixes s st slen 0 then st
+    else filterScan f s (filterAdvance s st b) slen
+
+fn filterContains : Array Int -> String -> Int -> Int -> Bool
+fn filterContains run s pos end =
+  if pos >= end then false
+  else
+    let b = @str.byteAtOr s pos (-1)
+    let cp = @array.getOr run 0 (-1)
+    if (cp == 65533 || b == filterLead cp) && filterMatches run s pos end 0 then true
+    else filterContains run s (filterAdvance s pos b) end
+
+fn filterStart : SearchFilter -> String -> Int -> Int -> Int
+fn filterStart f s st slen =
+  let pos = nextCandidate f s st slen
+  if @array.len f.required == 0 || filterContains f.required s pos slen then pos else slen + 1

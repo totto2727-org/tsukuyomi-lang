@@ -1,0 +1,256 @@
+-- Original scalar search, retained as an independent differential oracle.
+fn readScalar : String -> Int -> (Int, Int)
+fn readScalar s pos =
+  let b = @str.byteAtOr s pos (-1)
+  if b < 128 then (b, pos + 1)
+  else
+    @unicode.decodeAt s pos
+      |> catch
+        | @unicode.UnicodeError { kind = _, message = _ } -> (65533, pos + 1)
+
+fn addNfaState : Array Inst -> String -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Unit with { Mut }
+fn addNfaState insts s pc pos slen list visited gen =
+  if pc < 0 || pc >= @array.len insts || pc >= @mutableArray.len visited then ()
+  else if @mutableArray.at visited pc == gen then
+    ()
+  else
+    let _ = @mutableArray.setAt visited pc gen
+    match @array.at insts pc with
+      | IJmp target ->
+        addNfaState insts s target pos slen list visited gen
+      | ISplit a b ->
+        let _ = addNfaState insts s a pos slen list visited gen
+        addNfaState insts s b pos slen list visited gen
+      | ISave _ ->
+        addNfaState insts s (pc + 1) pos slen list visited gen
+      | IStart ->
+        if pos == 0 then
+          addNfaState insts s (pc + 1) pos slen list visited gen
+        else ()
+      | IEnd ->
+        if pos == slen then
+          addNfaState insts s (pc + 1) pos slen list visited gen
+        else ()
+      | IWordBoundary want ->
+        if wordBoundaryAt s pos slen == want then
+          addNfaState insts s (pc + 1) pos slen list visited gen
+        else ()
+      | _ ->
+        @mutableArray.push list pc
+
+fn stepNfaStates : Array Inst -> String -> Int -> Int -> Int -> Int -> MutableArray Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> Int -> Bool with { Mut }
+fn stepNfaStates insts s pos slen ch nextPos clist i cn nlist visited nextGen =
+  if i < 0 || i >= cn || i >= @mutableArray.len clist then
+    false
+  else
+    let pc = @mutableArray.at clist i
+    if pc < 0 || pc >= @array.len insts then false
+    else
+      match @array.at insts pc with
+        | IMatch -> true
+        | ILit b ->
+          let _ =
+            if pos < slen && ch == b then
+              addNfaState insts s (pc + 1) nextPos slen nlist visited nextGen
+            else ()
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+        | ILitCi b ->
+          let _ =
+            if pos < slen && toLowerAsciiByte ch == b then
+              addNfaState insts s (pc + 1) nextPos slen nlist visited nextGen
+            else ()
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+        | IAny ->
+          let _ =
+            if pos < slen && ch != 10 then
+              addNfaState insts s (pc + 1) nextPos slen nlist visited nextGen
+            else ()
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+        | IScan ->
+          let _ =
+            if pos < slen then
+              addNfaState insts s (pc + 1) nextPos slen nlist visited nextGen
+            else ()
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+        | IClass neg rs ->
+          let _ =
+            if pos < slen && classMatches neg rs ch then
+              addNfaState insts s (pc + 1) nextPos slen nlist visited nextGen
+            else ()
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+        | IClassCi neg rs ->
+          let _ =
+            if pos < slen && classMatchesCi neg rs ch then
+              addNfaState insts s (pc + 1) nextPos slen nlist visited nextGen
+            else ()
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+        | _ ->
+          stepNfaStates insts s pos slen ch nextPos clist (i + 1) cn nlist visited nextGen
+
+fn runNfaLoop : Array Inst -> String -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Int -> Bool with { Mut }
+fn runNfaLoop insts s pos slen clist nlist visited gen =
+  let (ch, nextPos) = readScalar s pos
+  let nextGen = gen + 1
+  let _ = @mutableArray.clear nlist
+  if stepNfaStates insts s pos slen ch nextPos clist 0 (@mutableArray.len clist) nlist visited nextGen then
+    true
+  else if pos >= slen || @mutableArray.len nlist == 0 then
+    false
+  else
+    runNfaLoop insts s nextPos slen nlist clist visited nextGen
+
+fn scalarIsMatchAt : CompiledRegex -> String -> Int -> Int -> Bool
+fn scalarIsMatchAt c s st slen =
+  @mut.withLocalMut (\() ->
+    let m = @array.len c.insts
+    let clist = @mutableArray.withCapacity m
+    let nlist = @mutableArray.withCapacity m
+    let visited = makeIntArray m 0
+    let _ = addNfaState c.insts s c.startPc st slen clist visited 1
+    runNfaLoop c.insts s st slen clist nlist visited 1)
+
+fn oracleCapturesFrom : CompiledRegex -> String -> Int -> @option.Option Captures
+fn oracleCapturesFrom c s startPos =
+  let slen = @str.len s
+  let st = alignStart s startPos
+  if st > slen then
+    @option.None
+  else
+    @mut.withLocalMut (\() ->
+      let m = @array.len c.insts
+      let numSlots = (c.numGroups + 1) * 2
+      let clist = @mutableArray.withCapacity m
+      let nlist = @mutableArray.withCapacity m
+      let visited = makeIntArray m 0
+      let _ = addPikeThread c.insts s c.startPc (emptySlots numSlots) st slen clist visited 1
+      let (ok, bestSlots) =
+        runPikeLoop c.insts s st slen clist nlist visited 1 false (@array.empty ())
+      if ok then
+        @option.Some (buildCaptures s c.numGroups bestSlots)
+      else
+        @option.None)
+
+-- Force the original lockstep all-match path without a prefix filter.
+fn scalarPlan : CompiledRegex -> Regex
+fn scalarPlan c =
+  Regex (CompiledRegex {
+    patternStr = c.patternStr, literal = false, startPc = c.startPc, entryPc = c.entryPc,
+    insts = c.insts, numGroups = c.numGroups, fast = c.fast,
+    filter = SearchFilter { bitmap = @array.empty (), prefixes = @array.empty (), required = @array.empty () },
+    dfa = @option.None, backward = @option.None, lazyNfa = @option.None
+  })
+
+fn checkSearch : Regex -> CompiledRegex -> Regex -> String -> Unit with { Test }
+fn checkSearch re c old s =
+  let st = alignStart s 0
+  let expected = oracleCapturesFrom c s 0
+  let first =
+    match expected with
+      | @option.Some cap -> @option.Some cap.full
+      | @option.None -> @option.None
+  let boolean = scalarIsMatchAt c s st (@str.len s)
+  let _ = @test.assertEq (isMatch re s) boolean
+  let _ = @test.assertEq (fastIsMatch c s st (@str.len s)) boolean
+  let _ = @test.assertEq (capturesFromPos re s 1) (oracleCapturesFrom c s 1)
+  let _ = @test.assertEq (find re s) first
+  let _ = @test.assertEq (captures re s) expected
+  let _ = @test.assertEq (findAll re s) (findAll old s)
+  let _ = @test.assertEq (capturesAll re s) (capturesAll old s)
+  let _ = @test.assertEq (replaceAll re s "[$1/$2]") (replaceAll old s "[$1/$2]")
+  @test.assertEq (split re s) (split old s)
+
+fn checkInputs : Regex -> CompiledRegex -> Regex -> Array String -> Int -> Unit with { Test }
+fn checkInputs re c old inputs i =
+  if i < 0 || i >= @array.len inputs then ()
+  else
+    let _ = checkSearch re c old (@array.at inputs i)
+    checkInputs re c old inputs (i + 1)
+
+fn checkPatterns : Array String -> Array String -> Int -> Unit with { Test }
+fn checkPatterns pats inputs i =
+  if i < 0 || i >= @array.len pats then ()
+  else
+    let _ =
+      match compile (@array.at pats i) with
+        | @result.Err _ -> @test.assertTrue false
+        | @result.Ok re ->
+          match re with
+            | Regex c -> checkInputs re c (scalarPlan c) inputs 0
+    checkPatterns pats inputs (i + 1)
+
+test "ordered search agrees with scalar NFA and PikeVM on 63 patterns by 49 inputs" =
+  let bad = @str.fromByte 128
+  let inputs = @array.fromList [
+    "", "a", "b", "ab", "aa", "aaa", "aaaa", "aab",
+    "abab", "bba", "aba", "aaab", "aaaz", "bbba", "a\nb", "\n",
+    "xyz", "abc", "aaaaxyz", "word", "sword", " word ", "AB", "aB",
+    "Z", "0123", "GET /", "aPOST /", "PUT", "🌙", "é", "é月",
+    "月月🌙", "東京月", "あa月", "éé", "aé", "月a🌙b", "�", "a�",
+    "x�abc", bad, bad ++ "a", "a" ++ bad, "a" ++ bad ++ "b", @str.fromByte 226, @str.fromByte 240 ++ bad, "a" ++ @str.fromByte 255 ++ "a",
+    "é" ++ bad ++ "月"
+  ]
+  let pats = @array.fromList [
+    "", "a", "ab", "a|ab", "ab|a", "aa|a", "a|aa", "(a|aa)+",
+    "(aa|a)+", "(a*)(a*)", "(a*?)(a+)", "(a?)*", "(?:)*", "(a|)*b", "a.*z|a", "a.*?b",
+    "a.+|a", "a*", "a*?", "a+?", "^", "$", "^$", "$^",
+    "a$", "^a|b", "(^a|a$)", "^.*$", "(a$|a)", "a{0,2}", "a{1,3}?", "(a)?(b)?",
+    "(ab)+", "[a-c]+", "[^ab]*", "\\d+", "(\\w+)", "\\bword\\b", "\\B", "(?i)ab",
+    "(?i)[a-z]+", "a(?i:b)", "GET|POST|PUT", "(GET|POST) /", "[a-z]+xyz", ".*abc", ".", ".+",
+    "月", "月+", "[一-龥]+", "(é|月)*", "(月+)(🌙?)", "[^é]+", "^é[一-龥]+$", "🌙.*",
+    "(�+)", "�a", "a|�", "\\s+", "[\\W]", "a{600}", "(a|b){1,4}b"
+  ]
+  checkPatterns pats inputs 0
+
+fn repeatA : Int -> String
+fn repeatA n =
+  if n <= 1 then "a"
+  else
+    let half = repeatA (n / 2)
+    half ++ half ++ (if n % 2 == 1 then "a" else "")
+
+test "bounded lazy rows handle hits and retire on a second overflow" =
+  match compile "^a{600}$" with
+    | @result.Err _ -> @test.assertTrue false
+    | @result.Ok re ->
+      match re with
+        | Regex c ->
+          match c.lazyNfa with
+            | @option.None -> @test.assertTrue false
+            | @option.Some nfa ->
+              let s = repeatA 600
+              let _ = @test.assertEq (lazyIsMatch nfa "ab" 0 2) 0
+              let _ = @test.assertEq (lazyIsMatch nfa s 0 600) (-1)
+              let _ = checkSearch re c (scalarPlan c) s
+              checkSearch re c (scalarPlan c) (s ++ "b")
+
+test "one cache clear preserves the live subset through a successful match" =
+  match compile "^a{150}$|^b{600}$" with
+    | @result.Err _ -> @test.assertTrue false
+    | @result.Ok re ->
+      match re with
+        | Regex c ->
+          match c.lazyNfa with
+            | @option.None -> @test.assertTrue false
+            | @option.Some nfa ->
+              let s = repeatA 150
+              let _ = @test.assertEq (lazyIsMatch nfa s 0 150) 1
+              checkSearch re c (scalarPlan c) s
+
+test "forward priority and reverse UTF-8 boundaries survive a scalar handoff" =
+  match compile "月+|a.*z|a" with
+    | @result.Err _ -> @test.assertTrue false
+    | @result.Ok re ->
+      match re with
+        | Regex c ->
+          match c.dfa with
+            | @option.None -> @test.assertTrue false
+            | @option.Some d ->
+              let s = "月月aaaa"
+              let _ = @test.assertEq (forwardEnd d s 0 10 d.startStateBol (-1) true) 6
+              let _ = @test.assertEq (forwardEnd d s 6 10 d.startState (-1) true) (-2)
+              let _ =
+                match c.backward with
+                  | @option.None -> @test.assertTrue false
+                  | @option.Some rev -> @test.assertEq (reverseStart rev s 6 0 rev.startState (-1)) 0
+              let _ = checkSearch re c (scalarPlan c) s
+              @test.assertEq (scanAllRanges c s 2).excess 7

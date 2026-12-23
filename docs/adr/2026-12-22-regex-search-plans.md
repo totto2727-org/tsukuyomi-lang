@@ -12,20 +12,40 @@ scope: general
 
 ## Context
 
-Callers compile patterns at runtime. They need byte offsets, ordered alternatives and greedy or lazy captures. The same implementation must run without native dependencies. Each search must use linear time for a fixed expression. A result that includes all matches can require repeated searches.
+Callers compile patterns at runtime. They need byte offsets, ordered alternatives and greedy or lazy captures. The same implementation must run without native dependencies. Each search must use linear time for a fixed expression. A high-priority branch can scan an entire suffix before a shorter alternative wins. Repeating that search after each match would cost quadratic time.
 
 ## Decision
 
-Estimate expanded instructions, work and storage before emission. Keep the ordered Thompson machine for general patterns. Decode scalars at the cursor and retain byte offsets. Use a direct scan for exact literal programs. Skip the unanchored search loop when the first instruction requires the start of input.
+Estimate expanded instructions, work and storage before emission. Return a typed `RegexError` for invalid patterns and exceeded caller limits. Each optimization has a separate fixed ceiling. Exceeding one selects a less expensive plan.
 
-For Boolean matching, compile the same ordered program into a dense byte DFA once at compile time within fixed byte-automaton, state and transition-table budgets. Expand scalar ranges and classes into UTF-8 byte paths and merge bytes whose transitions are identical into at most 256 equivalence classes. The runtime keeps only the compiled immutable tables and the input, with one table lookup per byte and no heap allocation or lock. Fall back to the scalar NFA when a pattern uses word boundaries, when the program exceeds a DFA budget, or when input bytes need scalar handling such as invalid UTF-8. Captures and all-match scans keep using the ordered Thompson machine.
+### Eliminate impossible starts
+
+Compile a 256-entry first-byte set and up to 16 alternative prefixes of at most 32 scalars each. A nullable or unknown branch disables prefix skipping. An unconditional sequence member can also supply a required internal literal. Check for its absence once per search. Checking every remaining suffix could take quadratic time.
+
+Scan exact literals directly when byte equality preserves scalar equality. A literal U+FFFD can also match a malformed byte, so it needs the general path. All plans report half-open byte offsets. The scalar decoder consumes one byte on each error.
+
+### Select the search engine
+
+Expand scalar predicates into UTF-8 byte paths. Bytes with identical transitions share a class. Build immutable flat tables for at most 256 classes. A dense scan needs no locks or heap allocation.
+
+For Boolean searches, retain the byte program if dense determinization exceeds its budget. Build missing rows in a search-local cache. On the first overflow, copy only the current subset to a fresh cache. On the second, abandon the cache and run the scalar NFA once. Word assertions, an oversized byte program and malformed paths also use the scalar engine.
+
+Use a 64-bit frontier for up to 64 scalar instructions. Larger programs reuse two queues and stamp visited instructions with the byte position. Flat triples encode the opcode and operands. Four words per class cover values 0 through 255. Other values use the merged ranges. Mutable state stays inside `withLocalMut`.
+
+### Select spans before captures
+
+The forward closure visits split arms in priority order and stops at the first match. Keep higher-priority threads alive until they fail or improve the tentative end. For that end, the longest anchored reverse match gives the earliest start. Reverse the sequence, each UTF-8 path and the two absolute anchors. Stop at the candidate floor.
+
+For iteration, commit only disjoint windows. If a tentative match needs speculative continuation past a scalar boundary, transfer the uncommitted window and suffix to the lockstep scanner once. Preserve the previous end and output count. This prevents repeated suffix scans for patterns such as `a.*z|a`. Skip duplicate empty matches and advance one scalar after an empty match.
+
+A scalar first search needs only two whole-match offsets. Recover subgroup slots with an anchored PikeVM inside each selected span. Assertions still refer to the original input. A plain replacement that fits the output budget can skip capture recovery.
 
 <!-- prettier-ignore-start -->
 
 | Option | Summary | Result | Rationale |
 | --- | --- | --- | --- |
-| [Go regexp execution](https://go.dev/src/regexp/exec.go) | Search for a required literal prefix before general execution. | Adapt | Exact literals can bypass thread queues. Only skip positions with a proof from the compiled program. |
-| [Rust regex](https://docs.rs/regex/latest/regex/#iterating-over-matches) and [regex-automata PikeVM](https://docs.rs/regex-automata/latest/regex_automata/nfa/thompson/pikevm/struct.PikeVM.html) | Separate overall search from subgroup capture. A lazy DFA can locate a match before capture recovery. | Adapt | Keep separate Boolean and capture paths. Build a bounded immutable DFA at compile time for Boolean search and leave captures and all-match scans to the ordered VM. A runtime lazy cache would add a mutable memory policy and its own bounds. |
+| [Go regexp execution](https://go.dev/src/regexp/exec.go) | Search for a required literal prefix before general execution. | Adapt | Use mandatory literals and a conservative first-byte set to reject impossible starts. |
+| [Rust regex](https://docs.rs/regex/latest/regex/#iterating-over-matches) and [regex-automata PikeVM](https://docs.rs/regex-automata/latest/regex_automata/nfa/thompson/pikevm/struct.PikeVM.html) | Separate overall search from subgroup capture. A lazy DFA can locate a match before capture recovery. | Adapt | Use ordered forward and anchored reverse tables for spans. Bound lazy rows per Boolean search and retire a cache that fills twice. |
 | [RE2 design](https://github.com/google/re2#readme) | Bound memory and preserve linear search with parallel alternatives. | Adopt principles | Charge the compiled program and capture slots together. Keep the portable VM and its ordered alternatives. |
 | [MoonBit regular expressions](https://docs.moonbitlang.com/en/stable/language/fundamentals.html#regular-expressions) | First-match regex values and a separate longest-prefix lexer mode. | Keep first match | A lexer mode would change branch priority and restrict lazy quantifiers. |
 
@@ -33,9 +53,9 @@ For Boolean matching, compile the same ordered program into a dense byte DFA onc
 
 ## Consequences
 
-- **Added:** The compiler selects a plan once and builds a bounded immutable DFA for Boolean matching when supported. Budget failures fall back to the linear NFA. Checked output and stream APIs report budget failures.
-- **Existing impact:** Byte spans remain compatible. Dot and classes consume complete UTF-8 scalars. Boolean matching reads input bytes through classes and a flat transition table without per-scalar decoding, while captures keep scalar decoding.
-- **Future constraints:** Every fast path must preserve the first match and scalar boundaries. DFA transitions must stay equivalent to the scalar predicates. Compare each plan on identical, precompiled workloads.
-- **Costs and limitations:** A literal scan may compare the pattern at each candidate. Boolean DFA construction adds bounded compile time and table memory proportional to states times byte classes, capped at 512 states, 32768 transition cells and a 4096-instruction byte automaton. Patterns with word boundaries and invalid UTF-8 input use the scalar fallback. The search bound stays linear in input length for a fixed pattern. A single-search bound does not cover repeated searches with unbounded result counts. Storage cells model logical capacity rather than allocator bytes.
+- **Added:** Each direction permits 4,096 byte instructions, 512 states, 32,768 transition cells and 2,000,000 work units. Lazy caches retire at 128 states or an 8,192-cell row budget per generation.
+- **Existing impact:** Match order, scalar boundaries, checked output limits and stream error offsets stay the same. Compiled programs share only immutable tables.
+- **Future constraints:** Compare optimized results with the scalar engines on malformed input, empty spans, overlapping alternatives and cache retirement. Regenerate the conformance plan with `fslc testplan std/regex/std_regex_linear_nfa.fsl --depth 4`.
+- **Costs and limitations:** Two tables add compile time and storage. For fixed patterns, search time is linear in input plus output size. The fallback all-match scanner uses O(N + M) auxiliary cells for N input bytes and M instructions. The FSL model checks bounded phase transitions and work accounting. Differential tests check expression semantics.
 
 _This ADR was generated from the [write-adr skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-adr/SKILL.md) and [ADR template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-adr/assets/template.md.jinja)._

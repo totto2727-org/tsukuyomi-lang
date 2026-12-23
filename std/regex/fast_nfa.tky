@@ -1,0 +1,192 @@
+-- The low three bits are the byte width. EOF has zero width.
+fn scalarPacked : String -> Int -> Int
+fn scalarPacked s pos =
+  let b = @str.byteAtOr s pos (-1)
+  if b < 0 then -8
+  else if b < 128 then b * 8 + 1
+  else if b < 194 || b > 244 then 65533 * 8 + 1
+  else
+    let y = @str.byteAtOr s (pos + 1) (-1)
+    if y < 128 || y > 191 then 65533 * 8 + 1
+    else if b < 224 then ((b - 192) * 64 + y - 128) * 8 + 2
+    else
+      let z = @str.byteAtOr s (pos + 2) (-1)
+      if z < 128 || z > 191 then 65533 * 8 + 1
+      else if b < 240 then
+        let cp = (b - 224) * 4096 + (y - 128) * 64 + z - 128
+        if cp < 2048 || (cp >= 55296 && cp <= 57343) then 65533 * 8 + 1
+        else cp * 8 + 3
+      else
+        let w = @str.byteAtOr s (pos + 3) (-1)
+        let cp = (b - 240) * 262144 + (y - 128) * 4096 + (z - 128) * 64 + w - 128
+        if w < 128 || w > 191 || cp < 65536 || cp > 1114111 then 65533 * 8 + 1
+        else cp * 8 + 4
+
+-- Flat triples: opcode, operand, second split target. Class operands
+-- index four consecutive words. Non-byte scalars use the original ranges.
+record FastProgram {
+  code : Array Int,
+  masks : Array Int
+}
+
+fn fastBit : Int -> Int
+fn fastBit i = @int.wrappingShl 1 i
+
+fn fastHas : Int -> Int -> Bool
+fn fastHas word i = @int.wrappingShl word (63 - i) < 0
+
+-- Insert only absent bits. Addition and subtraction are then exact,
+-- including the sign bit, without allocating pairs of 32-bit limbs.
+fn fastEnqueue : Int -> Int -> Int -> Int
+fn fastEnqueue pending seen pc =
+  if fastHas seen pc || fastHas pending pc then pending else pending + fastBit pc
+
+fn fastClass : Inst -> Int -> Bool
+fn fastClass inst cp =
+  match inst with
+    | IClass neg rs -> classMatches neg rs cp
+    | IClassCi neg rs -> classMatchesCi neg rs cp
+    | _ -> false
+
+fn fastMask : Inst -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn fastMask inst cp word out =
+  if cp >= 256 then ()
+  else
+    let bit = cp % 64
+    let w = if fastClass inst cp then word + fastBit bit else word
+    let _ = if bit == 63 then @mutableArray.push out w else ()
+    fastMask inst (cp + 1) (if bit == 63 then 0 else w) out
+
+fn fastEmit : MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
+fn fastEmit code op a b =
+  let _ = @mutableArray.push code op
+  let _ = @mutableArray.push code a
+  @mutableArray.push code b
+
+fn fastBuildLoop : Array Inst -> Int -> MutableArray Int -> MutableArray Int -> Unit with { Mut }
+fn fastBuildLoop insts i code masks =
+  if i < 0 || i >= @array.len insts then ()
+  else
+    let inst = @array.at insts i
+    let _ =
+      match inst with
+        | IMatch -> fastEmit code 0 0 0
+        | IJmp a -> fastEmit code 1 a 0
+        | ISave _ -> fastEmit code 1 (i + 1) 0
+        | ISplit a b -> fastEmit code 2 a b
+        | IStart -> fastEmit code 3 (i + 1) 0
+        | IEnd -> fastEmit code 4 (i + 1) 0
+        | IWordBoundary want -> fastEmit code (if want then 5 else 6) (i + 1) 0
+        | ILit cp -> fastEmit code 7 cp 0
+        | ILitCi cp -> fastEmit code 8 cp 0
+        | IAny -> fastEmit code 9 0 0
+        | IScan -> fastEmit code 10 0 0
+        | _ ->
+          let _ = fastEmit code 11 (@mutableArray.len masks) 0
+          fastMask inst 0 0 masks
+    fastBuildLoop insts (i + 1) code masks
+
+fn buildFast : Array Inst -> FastProgram with { Mut }
+fn buildFast insts =
+  let code = @mutableArray.withCapacity (@array.len insts * 3)
+  let masks = @mutableArray.withCapacity 0
+  let _ = fastBuildLoop insts 0 code masks
+  FastProgram { code = @mutableArray.toArray code, masks = @mutableArray.toArray masks }
+
+fn fastConsumes : CompiledRegex -> Int -> Int -> Int -> Int -> Bool
+fn fastConsumes c pc op a cp =
+  if cp < 0 then false
+  else if op == 7 then cp == a
+  else if op == 8 then toLowerAsciiByte cp == a
+  else if op == 9 then cp != 10
+  else if op == 10 then true
+  else if cp < 256 then
+    fastHas (@array.getOr c.fast.masks (a + cp / 64) 0) (cp % 64)
+  else fastClass (@array.getOr c.insts pc IMatch) cp
+
+fn fastAssert : Int -> String -> Int -> Int -> Bool
+fn fastAssert op s pos slen =
+  if op <= 2 then true
+  else if op == 3 then pos == 0
+  else if op == 4 then pos == slen
+  else wordBoundaryAt s pos slen == (op == 5)
+
+-- Each position is its own generation. A queue contains both seeds and
+-- epsilon successors so even deeply nested nullable loops use constant stack.
+fn fastQueue : CompiledRegex -> String -> Int -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Int -> Bool with { Mut }
+fn fastQueue c s pos slen cp seen q dest i =
+  if i < 0 || i >= @mutableArray.len q then false
+  else
+    let pc = @mutableArray.at q i
+    if pc < 0 || pc >= @mutableArray.len seen then
+      fastQueue c s pos slen cp seen q dest (i + 1)
+    else if @mutableArray.at seen pc == pos then
+      fastQueue c s pos slen cp seen q dest (i + 1)
+    else
+      let _ = mset seen pc pos
+      let op = @array.getOr c.fast.code (3 * pc) 0
+      let a = @array.getOr c.fast.code (3 * pc + 1) 0
+      if op == 0 then true
+      else
+        let _ =
+          if op >= 7 then
+            if fastConsumes c pc op a cp then @mutableArray.push dest (pc + 1) else ()
+          else if fastAssert op s pos slen then
+            let _ = @mutableArray.push q a
+            if op == 2 then @mutableArray.push q (@array.getOr c.fast.code (3 * pc + 2) 0) else ()
+          else ()
+        fastQueue c s pos slen cp seen q dest (i + 1)
+
+fn fastLarge : CompiledRegex -> String -> Int -> Int -> MutableArray Int -> MutableArray Int -> MutableArray Int -> Bool with { Mut }
+fn fastLarge c s pos slen seen q dest =
+  let packed = scalarPacked s pos
+  let _ = @mutableArray.clear dest
+  if fastQueue c s pos slen (packed / 8) seen q dest 0 then true
+  else if packed < 0 || @mutableArray.len dest == 0 then false
+  else fastLarge c s (pos + packed % 8) slen seen dest q
+
+fn fastFirst : Int -> Int -> Int -> Int
+fn fastFirst word base width =
+  if width <= 1 then base
+  else
+    let half = width / 2
+    if @int.wrappingShl word (64 - half) != 0 then fastFirst word base half
+    else fastFirst (@int.wrappingShr word half) (base + half) half
+
+-- One bit per PC. Remove visited epsilon states before revisiting the
+-- frontier and shift all matching consuming instructions in one operation.
+fn fastSmall : CompiledRegex -> String -> Int -> Int -> Int -> Int -> Int -> Int -> Bool
+fn fastSmall c s pos slen packed pending seen hits =
+  if pending == 0 then
+    if hits == 0 || packed < 0 then false
+    else
+      let after = pos + packed % 8
+      fastSmall c s after slen (scalarPacked s after) (@int.wrappingShl hits 1) 0 0
+  else
+    let pc = fastFirst pending 0 64
+    let bit = fastBit pc
+    let done = seen + bit
+    let rest = pending - bit
+    let op = @array.getOr c.fast.code (3 * pc) 0
+    let a = @array.getOr c.fast.code (3 * pc + 1) 0
+    if op == 0 then true
+    else if op >= 7 then
+      let matched = if fastConsumes c pc op a (packed / 8) then hits + bit else hits
+      fastSmall c s pos slen packed rest done matched
+    else
+      let next = if fastAssert op s pos slen then fastEnqueue rest done a else rest
+      let both =
+        if op == 2 then fastEnqueue next done (@array.getOr c.fast.code (3 * pc + 2) 0)
+        else next
+      fastSmall c s pos slen packed both done hits
+
+fn fastIsMatch : CompiledRegex -> String -> Int -> Int -> Bool
+fn fastIsMatch c s st slen =
+  let n = @array.len c.insts
+  if st < 0 || st > slen then false
+  else if n <= 64 then fastSmall c s st slen (scalarPacked s st) (fastBit c.startPc) 0 0
+  else
+    @mut.withLocalMut (\() ->
+      let q = @mutableArray.withCapacity n
+      let _ = @mutableArray.push q c.startPc
+      fastLarge c s st slen (makeIntArray n (-1)) q (@mutableArray.withCapacity n))

@@ -1,5 +1,5 @@
 -- Compile-time bounded UTF-8 byte automaton, byte equivalence classes, and a
--- fully immutable dense DFA used by boolean matching entry points.
+-- pair of immutable dense DFAs for boolean and span searches.
 --
 -- The byte automaton is built from the ordered scalar NFA. Scalar predicates
 -- become UTF-8 byte-range paths. Byte values that every byte predicate treats
@@ -14,6 +14,7 @@ record DfaProgram {
   classOf : Array Int,
   numClasses : Int,
   transitions : Array Int,
+  accepting : Array Int,
   acceptEnd : Array Int,
   boundary : Array Int,
   startState : Int,
@@ -51,10 +52,6 @@ fn mset arr idx val =
     let _ = @mutableArray.setAt arr idx val
     ()
   else ()
-
-fn dfaIntCmp : Int -> Int -> Int
-fn dfaIntCmp a b =
-  if a < b then -1 else if a > b then 1 else 0
 
 fn dfaShiftPow : Int -> Int
 fn dfaShiftPow bits =
@@ -242,6 +239,7 @@ fn dfaHasWordBoundary insts i =
           | _ -> dfaHasWordBoundary insts (i + 1)
 
 record ByteBuild {
+  reverse : Bool,
   bk : MutableArray Int,
   ba : MutableArray Int,
   bb : MutableArray Int,
@@ -285,7 +283,8 @@ fn dfaEmitOnePath : ByteBuild -> Array (Int, Int) -> Int -> Int -> Int -> Int ->
 fn dfaEmitOnePath bb path plen j cursor nextPc =
   if j < 0 || j >= plen || j >= @array.len path then cursor
   else
-    let (lo, hi) = @array.at path j
+    let idx = if bb.reverse then plen - 1 - j else j
+    let (lo, hi) = @array.getOr path idx (1, 0)
     let target = if j + 1 >= plen then nextPc else cursor + 1
     let mid = if j == 0 then 0 else 1
     let _ = bbPush bb 1 target mid lo hi
@@ -581,6 +580,8 @@ fn dfaFillReps cls reps b num =
 -- ---- Dense DFA determinization ----
 
 record DfaBuild {
+  longest : Bool,
+  accepting : MutableArray Int,
   nfa : ByteNfa,
   items : MutableArray (Array Int),
   trans : MutableArray Int,
@@ -610,7 +611,6 @@ fn dfaClosurePush db pc sp gen =
   else if @mutableArray.getOr db.vis pc (-1) == gen then sp
   else if sp < 0 || sp >= @mutableArray.len db.stack then sp
   else (
-    let _ = mset db.vis pc gen
     let _ = mset db.stack sp pc
     sp + 1
   )
@@ -619,7 +619,7 @@ fn dfaClosureSeedLoop : DfaBuild -> Int -> Int -> Int -> Int -> Int with { Mut }
 fn dfaClosureSeedLoop db i count sp gen =
   if i >= count then sp
   else
-    let pc = @mutableArray.getOr db.seeds i (-1)
+    let pc = @mutableArray.getOr db.seeds (count - 1 - i) (-1)
     dfaClosureSeedLoop db (i + 1) count (dfaClosurePush db pc sp gen) gen
 
 fn dfaClosureStep : DfaBuild -> Int -> Int -> Bool -> Bool -> Int -> Int with { Mut }
@@ -635,15 +635,21 @@ fn dfaClosureStep db sp gen atStart atEnd count =
     ) else
       let sp1 = sp - 1
       let pc = @mutableArray.getOr db.stack sp1 (-1)
-      if pc < 0 || pc >= db.nfa.size then dfaClosureStep db sp1 gen atStart atEnd count
+      if pc < 0 || pc >= db.nfa.size || @mutableArray.getOr db.vis pc (-1) == gen then dfaClosureStep db sp1 gen atStart atEnd count
       else
+        -- Mark on pop. A pending lower-priority seed must not suppress a
+        -- higher-priority path through the same instruction.
+        let _ = mset db.vis pc gen
         let k = @array.getOr db.nfa.kinds pc (-1)
-        if k == 0 then -1
+        if k == 0 then
+          if atEnd then -1
+          else if db.longest then dfaClosureStep db sp1 gen atStart atEnd (dfaPushItem db pc count)
+          else dfaPushItem db pc count
         else if k == 2 then
           let a = @array.getOr db.nfa.aa pc (-1)
           let b = @array.getOr db.nfa.ab pc (-1)
-          let sp2 = dfaClosurePush db a sp1 gen
-          let sp3 = dfaClosurePush db b sp2 gen
+          let sp2 = dfaClosurePush db b sp1 gen
+          let sp3 = dfaClosurePush db a sp2 gen
           dfaClosureStep db sp3 gen atStart atEnd count
         else if k == 3 then
           let a = @array.getOr db.nfa.aa pc (-1)
@@ -732,6 +738,12 @@ fn dfaEndAcceptForItems db items atStart =
   let res = dfaClosureRun db n atStart true
   if res == -1 then 1 else 0
 
+fn dfaHasMatch : ByteNfa -> Array Int -> Int -> Int
+fn dfaHasMatch nfa items i =
+  if i < 0 then 0
+  else if @array.getOr nfa.kinds (@array.getOr items i (-1)) (-1) == 0 then 1
+  else dfaHasMatch nfa items (i - 1)
+
 fn dfaInternState : DfaBuild -> Array Int -> Int with { Mut }
 fn dfaInternState db items =
   if @ref.get db.failed == 1 then -1
@@ -757,6 +769,7 @@ fn dfaInternState db items =
             if @ref.get db.failed == 1 then -1
             else (
               let _ = @mutableArray.push db.items items
+              let _ = @mutableArray.push db.accepting (dfaHasMatch db.nfa items (n - 1))
               let _ = @mutableArray.push db.accEnd acc
               let _ = @mutableArray.push db.bounds boundary
               let head = @mutableArray.getOr db.bucketHead bucket (-1)
@@ -774,8 +787,8 @@ fn dfaMakeStateFromSeeds db seedCount atStart =
   else if res == 0 then -1
   else
     let raw = dfaCopyItems db res
-    let sorted = @array.sortBy dfaIntCmp raw
-    dfaInternState db sorted
+    if res == 1 && dfaHasMatch db.nfa raw 0 == 1 then 0
+    else dfaInternState db raw
 
 fn dfaCollectSeeds : DfaBuild -> Array Int -> Int -> Int -> Int -> Int -> Int with { Mut }
 fn dfaCollectSeeds db items i n rep count =
@@ -846,8 +859,8 @@ fn dfaProcessStates db cur =
     )
   )
 
-fn dfaBuildProgram : ByteNfa -> @option.Option DfaProgram with { Mut }
-fn dfaBuildProgram bnf =
+fn dfaScratch : ByteNfa -> Bool -> DfaBuild with { Mut }
+fn dfaScratch bnf longest =
   let c = bnf.numClasses
   let items : MutableArray (Array Int) = @mutableArray.new ()
   let _ = @mutableArray.push items (@array.empty ())
@@ -861,10 +874,13 @@ fn dfaBuildProgram bnf =
   let bucketNext = @mutableArray.new ()
   let _ = @mutableArray.push bucketNext (-1)
   let vis = makeIntArray bnf.size 0
-  let stack = makeIntArray bnf.size 0
+  -- At most M pending seeds plus two pushes per visited split.
+  let stack = makeIntArray (3 * bnf.size) 0
   let seeds = makeIntArray (bnf.size + 1) (-1)
   let itemBuf = makeIntArray (bnf.size + 1) (-1)
-  let db = DfaBuild {
+  DfaBuild {
+    longest = longest,
+    accepting = makeIntArray 1 1,
     nfa = bnf,
     items = items,
     trans = trans,
@@ -880,6 +896,10 @@ fn dfaBuildProgram bnf =
     work = @ref.new 0,
     failed = @ref.new 0
   }
+
+fn dfaBuildProgram : ByteNfa -> Bool -> @option.Option DfaProgram with { Mut }
+fn dfaBuildProgram bnf longest =
+  let db = dfaScratch bnf longest
   let _ = if bnf.size <= 0 then @ref.set db.failed 1 else ()
   let _ =
     if @ref.get db.failed == 1 then ()
@@ -909,6 +929,7 @@ fn dfaBuildProgram bnf =
         classOf = db.nfa.classOf,
         numClasses = bnf.numClasses,
         transitions = @mutableArray.toArray db.trans,
+        accepting = @mutableArray.toArray db.accepting,
         acceptEnd = @mutableArray.toArray db.accEnd,
         boundary = @mutableArray.toArray db.bounds,
         startState = startState,
@@ -918,8 +939,8 @@ fn dfaBuildProgram bnf =
 
 -- ---- DFA construction entry point ----
 
-fn dfaBuildWith : Array Inst -> Int -> @option.Option DfaProgram with { Mut }
-fn dfaBuildWith insts startPc =
+fn byteProgram : Array Inst -> Int -> Bool -> @option.Option ByteNfa with { Mut }
+fn byteProgram insts startPc reverse =
   if dfaHasWordBoundary insts 0 then @option.None
   else
     let m = @array.len insts
@@ -927,6 +948,7 @@ fn dfaBuildWith insts startPc =
     else (
       let entry = makeIntArray m (-1)
       let bb = ByteBuild {
+        reverse = reverse,
         bk = @mutableArray.new (),
         ba = @mutableArray.new (),
         bb = @mutableArray.new (),
@@ -961,14 +983,14 @@ fn dfaBuildWith insts startPc =
             reps = classes.reps,
             startEntry = startEntry
           }
-          dfaBuildProgram bnf
+          @option.Some bnf
     )
 
 -- ---- Runtime search (no allocation) ----
 
 fn dfaScan : DfaProgram -> String -> Int -> Int -> Int -> Int
 fn dfaScan d s pos slen state =
-  if state == 0 then 1
+  if state == 0 || @array.getOr d.accepting state 0 == 1 then 1
   else if state < 0 then 0
   else if pos >= slen then
     if @array.getOr d.boundary state 0 == 0 then -1
