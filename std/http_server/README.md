@@ -9,19 +9,21 @@ CONTINUATION flood, and HPACK dynamic table bounds).
 
 ## Concurrent dispatch
 
-Call `@http_server.dispatchBatch requests` inside an `HttpServer` layer for
+Call `@http_server.dispatchBatch requests` inside an in-memory `HttpServer` layer for
 independent requests. The returned array follows input order. Handlers can
 overlap and must synchronize shared side effects. An empty array or one
 request does not start child Fibers. Each request obtains its own router
 snapshot, so a concurrent mount can affect part of a batch.
 
 Call `@http_server.serveLoopback router` to mount a router and serve until
-another Fiber closes the listener. For an application-managed accept loop,
-`LoopbackHttpServer.serveReady timeoutMs` waits for the first request, then
-drains up to the current job limit without waiting. It returns the number
-of replies sent. Two or more ready requests share a router snapshot and
-run in separate Fibers, including streams on one HTTP/2 connection.
-Use `serveNext timeoutMs` for the single-request Boolean interface.
+another Fiber closes the listener with `LoopbackHttpServer.close ()`. Each
+connection or HTTP/2 stream is polled and dispatched immediately in its own
+Fiber; a semaphore bounded by the current job limit `J` runs at most `J`
+handlers at once, so a request that arrives while earlier handlers are still
+running starts as soon as a permit is free instead of waiting for a batch
+barrier. `LoopbackHttpServer.serve ()` runs the same loop for an already
+mounted router, and `LoopbackHttpServer.requestCount ()` reports the number
+of requests accepted by the loop.
 
 ## Quick Examples
 

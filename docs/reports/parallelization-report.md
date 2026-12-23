@@ -37,7 +37,7 @@
 
 [HTTP・プロトコルの表](parallelization-http.md)と[ファイル探索・CLI の表](parallelization-cli.md)も本報告の一部。ファイル、全対象関数、既定値、直列条件、計測条件と未計測箇所を記載した。
 
-- `std/http_server` の serveLoopback は起動後、先頭の要求を待って最大 J 件の接続やストリームを処理する。1 件は直列で、処理中に届く要求は次の受付まで待つ。serveNext は 1 件。メモリ層は dispatchBatch で 2 件以上を自動分割する。ルーター読み取りは最大 64、更新のみ排他。256 件のメモリ処理は 2 → 1 ms。
+- `std/http_server` の LoopbackHttpServerLayer は接続や HTTP/2 ストリームを受け付け次第、要求を Fiber へ渡す。同時ハンドラーはセマフォ上限 J で制限し、完了待ちのバッチ区間を持たない。旧 serveNext、serveReady、serveCount、drainReady、NativeLoopbackHttpServerLayer を削除し、メモリ層とループバック層は RouterSlot を共有する。同一 HTTP/2 接続で遅い 1 件と 3 クライアント × 10 ラウンドを重ねると 270 → 120 ms（31 要求成功）、単発ループバックは 87 → 83 ms、メモリ層 2,000 件は 5 → 5 ms。詳細は [HTTP の表](parallelization-http.md)。
 - `compiler/docgen/serve.tky` の dsPreviewServer は既存の平文 HTTP/1 と静的ファイル機能を維持し、Python の有界プールで配信する。J = 1 は直列。64 要求は 22.05 → 21.81 ms。Tsukuyomi のネイティブ HTTP Fiber への置換は残る。
 - RPC は 8 件から最大 2、PubSub は 64 購読者から J、JSON-RPC と LSP のエンコードは 256 件から J、Stream.mapPar は先頭チャンク 2 件から指定並列度。JSON-RPC の大規模変換は 82 → 57 ms。MCP は状態付きアダプターの TKY-TYPE-007 を避けるため直列、Array は既存の 256 件と明示分割を維持した。通知順や字句順、細粒の純粋関数は変更していない。
 - fs_walk、tfd、tdu は 4 ディレクトリ、ファイル変換と tgrep は 8 ファイルから自動並列。大規模の中央値は探索 423 → 94、tfd 122 → 113、tdu 11 → 9、tgrep 505 → 513 ms。tjq は 4 ファイルまたは 256 KiB の NDJSON から入力順に分割・集約し、80 → 30、377 → 87 ms。slurp と複数入力の標準入力は直列。tawk は NR、変数と BEGIN/END を共有し、fsl_testgen_target_tky は 1 要求を 1 出力先へ変換するため直列。

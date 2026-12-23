@@ -10,8 +10,8 @@ Item 350 への移植で、ルーターのマウントと参照はスロット�
 | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `std/http_server/server.tky` の `dispatchServerImpl`、`dispatchRawServerImpl`、`mountServerImpl`、`releaseServerState` | スナップショットの同時読み取りは最大 64。mount と close だけが全許可を取得する。状態と件数は Ref から直接読む                                    | ルーター参照を保持してから許可を返し、ハンドラーを呼ぶ。更新時の配列変更と読み取りの競合を防ぐ                                                                                                                                             |
 | 同ファイルの `dispatchBatch`、`dispatchRange`、`dispatchSerial`                                                        | 0、1 件は Fiber なし。2 件以上は二分し、J 以内で zip。予算を使い切った区間は直列                                                                 | 左右の結果を入力順に結合。メモリ層に接続待ち行列はなく、単発 dispatch の呼び出しを自動で集約しない。バッチ内の副作用の実行順や並行 mount をまたぐ単一スナップショットは保証しない                                                          |
-| `std/http_server/loopback_layer.tky` の `loopbackCurrentRouter`、`loopbackMountImpl`、`releaseLoopbackState`           | 読者 64、更新は排他。循環する 64 スロットを 1 スロットに変更                                                                                     | スロット再利用時の競合を防止。Fiber には保持したルーター、リクエスト、ハンドル、件数 Ref を渡す                                                                                                                                            |
-| 同ファイルの `loopbackServeReady`、`loopbackPoll`、`loopbackReply`、`loopbackServeNextImpl`                            | serveReady は最初の 1 件だけ指定時間待つ。drainReady が追加の待ち時間なしで最大 J 件を集め、2 件以上なら @fiber.all で実行。0、1 件では直列      | ネイティブキューが多重化した接続、HTTP/2 ストリームを requestId で対応付ける。応答完了順は独立。serveNext は従来どおり 1 件だけ。serveLoopback はルーターをマウントして close まで受け付ける。バッチ処理中に着信した要求は次の受付まで待つ |
+| `std/http_server/server.tky` の `RouterSlot` と `std/http_server/loopback_layer.tky` の `loopbackMountImpl`、`releaseLoopbackState` | ルーター読み取りは 1 許可、mount と close は全 64 許可を取得。`RouterSlot` はメモリ層とループバック層で共有                                    | スロット再利用時の競合を防止。Fiber には保持したルーター、リクエスト、ハンドル、件数 Ref を渡す                                                                                                                                            |
+| 同ファイルの `acquireLoopbackState`、`loopbackServeLoop`、`loopbackPoll`、`loopbackReply`、`serveLoopback`             | 要求ごとに `@fiber.fork`。同時ハンドラーはセマフォ上限 J（`@parallelism.jobs`、最小 1）。ポーリングの待ち時間は 50 ms                     | ネイティブキューが多重化した接続、HTTP/2 ストリームを requestId で対応付ける。受け付け次第 Fiber へ渡し、完了待ちのバッチ区間を持たない。serve は close まで継続する。旧 serveNext、serveReady、serveCount、drainReady は削除した |
 | `compiler/docgen/serve.tky` の `dsPreviewServer`                                                                       | J = 1 は HTTPServer、その他は最大 J スレッドを再利用。listen backlog 64、並列時のソケットタイムアウト 30 秒                                      | 既存の Python 配信経路を維持。HTTP/1 の静的ファイル配信で、Tsukuyomi のルーターや HTTP/2 には接続しない。BoundedSemaphore で同時に投入済みのタスクを J 以下に制限する                                                                      |
 | `std/rpc/endpoint.tky` の `rpcDispatchBatch`、`dispatchBatchLoop`                                                      | 8 件未満は直列。以降は最大 2 Fiber                                                                                                               | 区間内は直列。応答と ID の並びを維持。ハンドラーの副作用の順序には依存できない                                                                                                                                                             |
 | `std/mcp/router.tky` の `encodeToolsList`、`encodeResourcesList`、`encodePromptsList`                                  | 直列                                                                                                                                             | 256 件以上での記述子の並列化を試行した。不変の記述子に変換しても、呼び出し元の状態付き `stepMcpState` で TKY-TYPE-007 が検出される。既存アダプターの互換性と検査を維持するため変更を取り下げた                                             |
@@ -38,113 +38,19 @@ Item 350 への移植で、ルーターのマウントと参照はスロット�
 
 隔離先で TLS ブリッジを cargo build --locked --release してリンクし、HTTP 54、RPC 4、MCP 6、LSP 3、JSON-RPC 5、PubSub 3、Stream 7、Array 7 の計 89 件が成功した。HTTP/2 ネゴシエーションと 2 クライアントの応答は個別のテストであり、この段階では同じ接続上のハンドラーの重なりは未検証だった。git diff --check も成功。
 
-## 同じ HTTP/2 接続での並行処理
+## 同じ HTTP/2 接続での並行処理（Item 363）
 
-統合時に以下の独立したテストを 5 回実行した。ウォームアップの後に同じ接続へ 2 要求を送る。先に入ったハンドラーはキューで待ち、後から入ったハンドラーが解除する。5 回とも接続 1、HTTP/2 要求 3、serveReady の処理件数 2 で、両方が 200 と本文 ok を返した。200 ms の待機はテスト内で要求をキューに揃えるため。実装は二つ目の要求を待たない。ハンドラーの重なりを強制するので、テストには外側から 12 秒のタイムアウトを設定した。
+Item 363 でバッチ待ちの API を削除し、`std/http_server/http_server_test.tky` の `LoopbackHttpServerLayer dispatches a second HTTP/2 stream while the first handler still runs` が常設の回帰テストになった。同じ HTTP/2 接続で `/gate` と `/release` を送り、先のハンドラーは `@queue.take` で待つ。後のハンドラーが `@queue.offer` で解除すると、両方が 200 と本文を返す。接続数 1、HTTP/2 要求 2、requestCount 2 を検査する。旧 `serveNext` / `serveReady` の独立検証コードと `NativeLoopbackHttpServerLayer` は API 削除に伴い撤去した。
 
-リポジトリ直下の `_build/h2-verify/` に次の 3 ファイルを置く。環境変数はリポジトリの標準ライブラリ、ランタイム、Cranelift ブリッジを指すように設定する。
+## Item 363 の前後計測
 
-### tky.mod
+macOS arm64、論理 CPU 10、メモリ 32 GiB。変更前は `origin/main` の `std/http_server`、変更後は作業ツリーの実装で、同じコンパイラ、ランタイム、J = 4、3 回の中央値を使用した。全試行で応答件数と内容が一致した。
 
-```tky
-module "streamtest"
-```
+| 対象 | 変更前 | 変更後 |
+| --- | ---: | ---: |
+| TLS ループバック層の起動と単発 GET 1 件 | 87 ms | 83 ms |
+| 同 16 件連続 GET | 81 ms | 82 ms |
+| MemoryHttpServerLayer の dispatch 2,000 件 | 5 ms | 5 ms |
+| 同一 HTTP/2 接続で遅い 1 件と 3 クライアント × 10 ラウンドを重ねる（31 要求） | 270 ms | 120 ms |
 
-### tky.pkg
-
-```tky
-is_main true
-import {
-  "std/http_server" as @http_server
-  "std/http_tls" as @http_tls
-  "std/platform" as @platform
-  "std/otel" as @otel
-  "std/metrics" as @metrics
-  "std/random" as @random
-}
-```
-
-### main.tky
-
-```tky
-capability Identity {
-  certs : Unit -> @http_tls.LoopbackTlsCerts ! Never
-}
-
-scoped layer TestIdentity : Identity ! [@platform.HttpError] = {
-  acquire = @http_tls.generateLoopbackTestCaCert "127.0.0.1",
-  release = \_ -> (),
-  make = \cert -> { certs = \_ -> cert }
-}
-
-layer H2Config : @http_server.LoopbackServerConfigProvider with { Identity } = {
-  config = \_ ->
-    let keys = Identity.certs ()
-    @http_server.LoopbackTransportConfig {
-      port = 0, enableH2 = true, certPem = keys.serverCertPem,
-      keyPem = keys.serverKeyPem, h2 = @http_server.defaultHttp2HardeningConfig ()
-    }
-}
-
-pub fn main () =
-  let layers =
-    @otel.LiveTimeSourceLayer
-      |> Layer.provideMerge @random.SeededLayer
-      |> Layer.provideMerge @otel.MemoryTracerLayer
-      |> Layer.provideMerge @metrics.MemoryMetricsLayer
-      |> Layer.provideMerge TestIdentity
-      |> Layer.provideMerge H2Config
-      |> Layer.provideMerge @http_server.LoopbackHttpServerLayer
-  (
-    let n = @ref.new 0
-    let ready = @queue.bounded 1
-    let router = @http_server.routerGet (@http_server.routerEmpty ()) "/ping" (@http_server.HttpHandler (\_ ->
-        let i = @ref.inc n
-        let _ = if i == 2 then @queue.take ready else if i == 3 then @queue.offer ready () else ()
-        @http_server.responseText 200 "ok"))
-    let _ = @http_server.LoopbackHttpServer.mount router
-    let base = @http_server.LoopbackHttpServer.baseUrl ()
-    let cert = Identity.certs ()
-    let cfg = @http_tls.HttpClientConfig {
-      connectTimeoutMs = 5000, totalTimeoutMs = 5000, maxRedirects = 5,
-      maxResponseBodyBytes = 1048576, allowHttp2 = true, caCertPem = cert.caCertPem,
-      sslCertFile = "", sslCertDir = "", httpProxy = "", httpsProxy = "",
-      noProxy = "", ignoreEnvProxy = true, poolKey = "single-h2-connection"
-    }
-    let get = \() -> @http_tls.sendDetailedWithConfig cfg (@platform.httpGet (base ++ "/ping"))
-    let (servedWarm, warm) = @fiber.zip (\() -> @http_server.LoopbackHttpServer.serveNext 5000) (\() -> get ())
-    let _ = @test.assertTrue servedWarm
-    let _ = @io.println ("warm=" ++ warm.httpVersion)
-    let _ = @test.assertEq warm.httpVersion "HTTP/2"
-    let fetch = \() ->
-      let r = get ()
-      let _ = @test.assertEq r.httpVersion "HTTP/2"
-      let _ = @test.assertEq r.status 200
-      @test.assertEq r.body "ok"
-    let (served, _) =
-      @fiber.zip
-        (\() ->
-          let _ = @clock.sleepMs 200
-          @http_server.LoopbackHttpServer.serveReady 5000)
-        (\() -> @fiber.zip (\() -> fetch ()) (\() -> fetch ()))
-    let stats = @http_server.LoopbackHttpServer.stats ()
-    let _ = @io.println ("served=" ++ @int.toString served ++ " accepted=" ++ @int.toString stats.acceptedConnections ++ " h2=" ++ @int.toString stats.h2Requests)
-    let _ = @test.assertEq stats.acceptedConnections 1
-    let _ = @test.assertEq stats.h2Requests 3
-    let _ = @test.assertEq served 2
-    @io.println "OK: 1 connection, 3 HTTP/2 requests, 2 overlapping handlers"
-  ) |> Effect.provide layers
-    |> catch
-      | @http_server.HttpServerError { kind = _, status = _, message } -> @io.println message
-      | @platform.HttpError { kind = _, status = _, message } -> @io.println message
-```
-
-### 実行コマンド
-
-```sh
-_build/bin/tky build --no-cache --backend cranelift _build/h2-verify -o _build/h2-verify/h2
-TKY_TLS_H2_SHARDS=1 TKY_FIBER_WORKERS=6 python3 -c 'import subprocess
-for _ in range(5):
-    run = subprocess.run(["_build/h2-verify/h2"], capture_output=True, text=True, check=True, timeout=12)
-    assert "OK: 1 connection" in run.stdout'
-```
+HTTP/2 の計測は遅い 1 要求を 20,000,000 回の整数計算、各クライアントの 1 要求を 2,000,000 回に設定した。変更前は遅い要求を含むバッチの完了まで次の受付が閉じたため、変更後は遅いハンドラーと後続の 30 要求が同じ接続上で重なった。

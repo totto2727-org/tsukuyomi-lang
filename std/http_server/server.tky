@@ -1,4 +1,4 @@
--- HttpServer capability, MemoryHttpServerLayer, and Scope-bound server lifecycle
+-- HttpServer capability, shared RouterSlot state, and the in-memory server Layer
 
 pub capability HttpServer {
   mount : HttpRouter -> Unit ! [HttpServerError],
@@ -9,55 +9,93 @@ pub capability HttpServer {
   close : Unit -> Unit ! Never
 }
 
-record ServerState {
-  -- Readers borrow one permit only while retaining a router snapshot.
+-- Shared router slot for the in-memory and receiving servers. Readers borrow
+-- one permit while retaining an immutable router snapshot; mount and close
+-- borrow all permits.
+record RouterSlot {
   mu : Semaphore,
   runningRef : Ref,
   countRef : Ref,
   routerBox : MutableArray HttpRouter
 }
 
-fn requireRunningLocked : ServerState -> HttpRouter ! [HttpServerError] with { Mut }
-fn requireRunningLocked st =
-  if @ref.get st.runningRef == 0 then
+fn routerSlotNew : Unit -> RouterSlot with { Async, Mut }
+fn routerSlotNew () =
+  RouterSlot {
+    mu = @semaphore.make 64,
+    runningRef = @ref.new 1,
+    countRef = @ref.new 0,
+    routerBox = @mutableArray.new ()
+  }
+
+fn routerSlotIsRunning : RouterSlot -> Bool with { Mut }
+fn routerSlotIsRunning slot =
+  @ref.get slot.runningRef != 0
+
+fn routerSlotCount : RouterSlot -> Int with { Mut }
+fn routerSlotCount slot =
+  @ref.get slot.countRef
+
+fn requireRouterLocked : RouterSlot -> HttpRouter ! [HttpServerError] with { Mut }
+fn requireRouterLocked slot =
+  if @ref.get slot.runningRef == 0 then
     raise (httpError ServerClosed "http server is closed")
-  else if @mutableArray.len st.routerBox == 0 then
+  else if @mutableArray.len slot.routerBox == 0 then
     routerEmpty ()
   else
-    @mutableArray.at st.routerBox 0
+    @mutableArray.at slot.routerBox 0
 
-fn releaseServerState : ServerState -> Unit with { Async, Mut }
-fn releaseServerState st =
-  @semaphore.withPermits st.mu 64 (\() ->
-    let _ = @ref.set st.runningRef 0
-    @mutableArray.clear st.routerBox
-  )
-
-fn mountServerImpl : ServerState -> HttpRouter -> Unit ! [HttpServerError] with { Async, Mut }
-fn mountServerImpl st router =
-  @semaphore.withPermits st.mu 64 (\() ->
-    if @ref.get st.runningRef == 0 then
-      raise (httpError ServerClosed "cannot mount router on closed http server")
-    else if @mutableArray.len st.routerBox > 0 then
-      @mutableArray.setAt st.routerBox 0 router
+fn routerSlotMount : RouterSlot -> HttpRouter -> String -> Unit ! [HttpServerError] with { Async, Mut }
+fn routerSlotMount slot router closedMessage =
+  @semaphore.withPermits slot.mu 64 (\() ->
+    if @ref.get slot.runningRef == 0 then
+      raise (httpError ServerClosed closedMessage)
+    else if @mutableArray.len slot.routerBox > 0 then
+      @mutableArray.setAt slot.routerBox 0 router
     else
-      @mutableArray.push st.routerBox router
-  )
+      @mutableArray.push slot.routerBox router)
 
-fn dispatchServerImpl : ServerState -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
-fn dispatchServerImpl st req =
-  let router =
-    @semaphore.withPermits st.mu 1 (\() ->
-      let rt = requireRunningLocked st
-      let _ = @ref.inc st.countRef
-      rt
-    )
+fn routerSlotSnapshotOpt : RouterSlot -> @option.Option HttpRouter with { Async, Mut }
+fn routerSlotSnapshotOpt slot =
+  @semaphore.withPermits slot.mu 1 (\() ->
+    if @ref.get slot.runningRef == 0 then @option.None
+    else if @mutableArray.len slot.routerBox == 0 then @option.Some (routerEmpty ())
+    else @option.Some (@mutableArray.at slot.routerBox 0))
+
+fn routerSlotSnapshotCounted : RouterSlot -> HttpRouter ! [HttpServerError] with { Async, Mut }
+fn routerSlotSnapshotCounted slot =
+  @semaphore.withPermits slot.mu 1 (\() ->
+    let rt = requireRouterLocked slot
+    let _ = @ref.inc slot.countRef
+    rt)
+
+fn routerSlotClose : RouterSlot -> Bool with { Async, Mut }
+fn routerSlotClose slot =
+  @semaphore.withPermits slot.mu 64 (\() ->
+    if @ref.get slot.runningRef == 0 then false
+    else
+      let _ = @ref.set slot.runningRef 0
+      let _ = @mutableArray.clear slot.routerBox
+      true)
+
+fn routerSlotRelease : RouterSlot -> Unit with { Async, Mut }
+fn routerSlotRelease slot =
+  let _ = routerSlotClose slot
+  ()
+
+fn mountServerImpl : RouterSlot -> HttpRouter -> Unit ! [HttpServerError] with { Async, Mut }
+fn mountServerImpl slot router =
+  routerSlotMount slot router "cannot mount router on closed http server"
+
+fn dispatchServerImpl : RouterSlot -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchServerImpl slot req =
+  let router = routerSlotSnapshotCounted slot
   routerServe router req
 
-fn dispatchRawServerImpl : ServerState -> String -> String ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
-fn dispatchRawServerImpl st rawWire =
+fn dispatchRawServerImpl : RouterSlot -> String -> String ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn dispatchRawServerImpl slot rawWire =
   let req = orRaise (parseHttp1Request rawWire)
-  formatHttp1Response (dispatchServerImpl st req)
+  formatHttp1Response (dispatchServerImpl slot req)
 
 -- Join in input order. A singleton never creates a Fiber.
 pub fn dispatchBatch : Array HttpRequest -> Array HttpResponse ! [HttpServerError] with { HttpServer, Mut, Async }
@@ -86,20 +124,15 @@ fn dispatchSerial requests i hi out =
     dispatchSerial requests (i + 1) hi out
 
 pub scoped layer MemoryHttpServerLayer : HttpServer with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
-  acquire = ServerState {
-    mu = @semaphore.make 64,
-    runningRef = @ref.new 1,
-    countRef = @ref.new 0,
-    routerBox = @mutableArray.new ()
-  },
-  release = \st -> releaseServerState st,
-  make = \st -> {
-    mount = \router -> mountServerImpl st router,
-    dispatch = \req -> dispatchServerImpl st req,
-    dispatchRaw = \rawWire -> dispatchRawServerImpl st rawWire,
-    isRunning = \_ -> @ref.get st.runningRef != 0,
-    requestCount = \_ -> @ref.get st.countRef,
-    close = \_ -> releaseServerState st
+  acquire = routerSlotNew (),
+  release = \slot -> routerSlotRelease slot,
+  make = \slot -> {
+    mount = \router -> mountServerImpl slot router,
+    dispatch = \req -> dispatchServerImpl slot req,
+    dispatchRaw = \rawWire -> dispatchRawServerImpl slot rawWire,
+    isRunning = \_ -> routerSlotIsRunning slot,
+    requestCount = \_ -> routerSlotCount slot,
+    close = \_ -> routerSlotRelease slot
   }
 }
 

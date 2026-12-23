@@ -33,19 +33,16 @@ pub capability LoopbackHttpServer {
   mount : HttpRouter -> Unit ! [HttpServerError],
   boundPort : Unit -> Int ! Never,
   baseUrl : Unit -> String ! Never,
-  serveNext : Int -> Bool ! [HttpServerError],
-  serveReady : Int -> Int ! [HttpServerError],
-  serveCount : Unit -> Int ! Never,
+  serve : Unit -> Unit ! [HttpServerError],
+  requestCount : Unit -> Int ! Never,
   stats : Unit -> @http_tls.LoopbackServerStats ! [HttpServerError],
   close : Unit -> Unit ! Never
 }
 
 record LoopbackRuntimeState {
-  mu : Semaphore,
-  runningRef : Ref,
-  countRef : Ref,
+  slot : RouterSlot,
   srvHandle : @http_tls.LoopbackServerHandle,
-  routerSlots : MutableArray HttpRouter
+  permits : Semaphore
 }
 
 fn acquireLoopbackState : LoopbackTransportConfig -> LoopbackRuntimeState ! [HttpServerError] with { Async, Mut, Ffi }
@@ -72,131 +69,36 @@ fn acquireLoopbackState cfg =
       |> catch
         | @platform.HttpError { kind = _, status = _, message } ->
           raise (httpError InternalError ("failed starting loopback HTTP server: " ++ message))
-  let slots = @mutableArray.withCapacity 1
-  let _ = @mutableArray.push slots (routerEmpty ())
+  let jobs = @parallelism.jobs ()
+  let limit = if jobs < 1 then 1 else jobs
   LoopbackRuntimeState {
-    mu = @semaphore.make 64,
-    runningRef = @ref.new 1,
-    countRef = @ref.new 0,
+    slot = routerSlotNew (),
     srvHandle = srvHandle,
-    routerSlots = slots
+    permits = @semaphore.make limit
   }
 
 fn releaseLoopbackState : LoopbackRuntimeState -> Unit with { Async, Mut, Ffi }
 fn releaseLoopbackState st =
-  @semaphore.withPermits st.mu 64 (\() ->
-    if @ref.get st.runningRef != 0 then
-      let _ = @ref.set st.runningRef 0
-      @http_tls.closeLoopbackServer st.srvHandle
-    else ()
-  )
+  if routerSlotClose st.slot then
+    @http_tls.closeLoopbackServer st.srvHandle
+  else
+    ()
 
 fn loopbackMountImpl : LoopbackRuntimeState -> HttpRouter -> Unit ! [HttpServerError] with { Async, Mut }
 fn loopbackMountImpl st router =
-  @semaphore.withPermits st.mu 64 (\() ->
-    if @ref.get st.runningRef == 0 then
-      raise (httpError ServerClosed "cannot mount router on closed loopback server")
-    else if @mutableArray.len st.routerSlots == 0 then
-      raise (httpError InternalError "missing loopback router slot")
-    else @mutableArray.setAt st.routerSlots 0 router
-  )
+  routerSlotMount st.slot router "cannot mount router on closed loopback server"
 
-fn loopbackPortImpl : LoopbackRuntimeState -> Int with { Async, Mut }
+fn loopbackPortImpl : LoopbackRuntimeState -> Int with { Mut }
 fn loopbackPortImpl st =
-  if @ref.get st.runningRef != 0 then st.srvHandle.port else 0
+  if routerSlotIsRunning st.slot then st.srvHandle.port else 0
 
-fn loopbackBaseUrlImpl : LoopbackRuntimeState -> String with { Async, Mut }
+fn loopbackBaseUrlImpl : LoopbackRuntimeState -> String with { Mut }
 fn loopbackBaseUrlImpl st =
-  if @ref.get st.runningRef != 0 then st.srvHandle.baseUrl else ""
+  if routerSlotIsRunning st.slot then st.srvHandle.baseUrl else ""
 
-fn loopbackCurrentRouter : LoopbackRuntimeState -> HttpRouter ! [HttpServerError] with { Mut, Async }
-fn loopbackCurrentRouter st =
-  @semaphore.withPermits st.mu 1 (\() ->
-    if @mutableArray.len st.routerSlots > 0 then @mutableArray.at st.routerSlots 0
-    else raise (httpError InternalError "missing loopback router slot"))
-
-fn loopbackPoll : LoopbackRuntimeState -> Int -> @http_tls.LoopbackPolledRequest ! [HttpServerError] with { Ffi, Mut }
-fn loopbackPoll st timeoutMs =
-  if @ref.get st.runningRef == 0 then
-    raise (httpError ServerClosed "loopback HTTP server is closed")
-  else
-    @http_tls.pollLoopbackRequest st.srvHandle timeoutMs
-      |> catch
-        | @platform.HttpError { kind = _, status = _, message } ->
-          raise (httpError InternalError ("loopback poll failed: " ++ message))
-
-fn loopbackReply : @http_tls.LoopbackServerHandle -> Ref -> HttpRouter -> @http_tls.LoopbackPolledRequest -> Unit ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource, Async, Ffi, Mut }
-fn loopbackReply srvHandle countRef router polled =
-  let req =
-    match parseMethod polled.method with
-      | @result.Ok m -> makeRequest m polled.rawPath polled.headers polled.body
-      | @result.Err _ -> makeRequest GET polled.rawPath polled.headers polled.body
-  let resp =
-    routerServe router req
-      |> catch
-        | HttpServerError { kind = _, status, message } ->
-          responseText status message
-  let replyHeaders = headerSet resp.headers "x-tky-http-version" polled.httpVersion
-  let _ =
-    @http_tls.respondLoopbackRequest srvHandle polled.requestId resp.status replyHeaders resp.body
-      |> catch
-        | @platform.HttpError { kind = _, status = _, message } ->
-          raise (httpError InternalError ("loopback respond failed: " ++ message))
-  let _ = @ref.inc countRef
-  ()
-
-fn loopbackServeNextImpl : LoopbackRuntimeState -> Int -> Bool ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource, Mut, Async, Ffi }
-fn loopbackServeNextImpl st timeoutMs =
-  let first = loopbackPoll st timeoutMs
-  if not first.hasRequest then false
-  else
-    let _ = loopbackReply st.srvHandle st.countRef (loopbackCurrentRouter st) first
-    true
-
--- The native queue multiplexes connections and HTTP/2 stream IDs. Only
--- the first poll waits. Do not delay one client to fill a dispatch batch.
-fn drainReady : LoopbackRuntimeState -> Int -> MutableArray @http_tls.LoopbackPolledRequest -> Unit ! [HttpServerError] with { Mut, Ffi }
-fn drainReady st remaining pending =
-  if remaining <= 0 then ()
-  else
-    let req = loopbackPoll st 0
-    if not req.hasRequest then ()
-    else
-      let _ = @mutableArray.push pending req
-      drainReady st (remaining - 1) pending
-
-fn loopbackServeReady : LoopbackRuntimeState -> Int -> Int ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource, Mut, Async, Ffi }
-fn loopbackServeReady st timeoutMs =
-  let first = loopbackPoll st timeoutMs
-  if not first.hasRequest then 0
-  else
-    let router = loopbackCurrentRouter st
-    let srv = st.srvHandle
-    let count = st.countRef
-    let pending = @mutableArray.new ()
-    let _ = @mutableArray.push pending first
-    let _ = drainReady st (@parallelism.jobs () - 1) pending
-    let requests = @mutableArray.toList pending
-    if @list.len requests == 1 then
-      let _ = loopbackReply srv count router first
-      1
-    else
-      let _ = @fiber.all (@list.map (\req -> \() -> loopbackReply srv count router req) requests)
-      @list.len requests
-
--- Run until another fiber closes the scoped listener. Short waits let the
--- server observe cancellation even while no clients are connected.
-pub fn serveLoopback : HttpRouter -> Unit ! [HttpServerError] with { LoopbackHttpServer }
-pub fn serveLoopback router =
-  let _ = LoopbackHttpServer.mount router
-  serveLoopbackUntilClosed ()
-
-fn serveLoopbackUntilClosed : Unit -> Unit ! [HttpServerError] with { LoopbackHttpServer }
-fn serveLoopbackUntilClosed () =
-  if LoopbackHttpServer.boundPort () == 0 then ()
-  else
-    let _ = LoopbackHttpServer.serveReady 50
-    serveLoopbackUntilClosed ()
+fn loopbackCountImpl : LoopbackRuntimeState -> Int with { Mut }
+fn loopbackCountImpl st =
+  routerSlotCount st.slot
 
 fn loopbackStatsImpl : LoopbackRuntimeState -> @http_tls.LoopbackServerStats ! [HttpServerError] with { Async, Mut, Ffi }
 fn loopbackStatsImpl st =
@@ -205,6 +107,74 @@ fn loopbackStatsImpl st =
       | @platform.HttpError { kind = _, status = _, message } ->
         raise (httpError InternalError ("loopback stats failed: " ++ message))
 
+-- Poll the native queue for one request. A closed server returns None so the
+-- serving loop observes shutdown without raising a spurious protocol error.
+fn loopbackPoll : LoopbackRuntimeState -> Int -> @option.Option @http_tls.LoopbackPolledRequest ! [HttpServerError] with { Ffi, Mut }
+fn loopbackPoll st timeoutMs =
+  if not (routerSlotIsRunning st.slot) then
+    @option.None
+  else
+    (
+      let polled = @http_tls.pollLoopbackRequest st.srvHandle timeoutMs
+      @option.Some polled
+    ) |> catch
+      | @platform.HttpError { kind = _, status = _, message } ->
+        if routerSlotIsRunning st.slot then
+          raise (httpError InternalError ("loopback poll failed: " ++ message))
+        else
+          @option.None
+
+fn loopbackRequestOf : @http_tls.LoopbackPolledRequest -> HttpRequest
+fn loopbackRequestOf polled =
+  match parseMethod polled.method with
+    | @result.Ok m -> makeRequest m polled.rawPath polled.headers polled.body
+    | @result.Err _ -> makeRequest GET polled.rawPath polled.headers polled.body
+
+fn loopbackReply : @http_tls.LoopbackServerHandle -> Ref -> HttpRouter -> @http_tls.LoopbackPolledRequest -> Unit with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn loopbackReply srvHandle countRef router polled =
+  let req = loopbackRequestOf polled
+  let resp =
+    routerServe router req
+      |> catch
+        | HttpServerError { kind = _, status, message } ->
+          responseText status message
+  let replyHeaders = headerSet resp.headers "x-tky-http-version" polled.httpVersion
+  let _ = @ref.inc countRef
+  let _ =
+    @http_tls.respondLoopbackRequest srvHandle polled.requestId resp.status replyHeaders resp.body
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } -> ()
+  ()
+
+-- Dispatch each request as soon as it is polled. Handler Fibers acquire one of
+-- the J permits, so up to J requests run concurrently and a late request no
+-- longer waits for an earlier batch to finish.
+fn loopbackServeLoop : LoopbackRuntimeState -> Unit ! [HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn loopbackServeLoop st =
+  match loopbackPoll st 50 with
+    | @option.None -> ()
+    | @option.Some polled ->
+      if not polled.hasRequest then loopbackServeLoop st
+      else
+        match routerSlotSnapshotOpt st.slot with
+          | @option.None -> ()
+          | @option.Some router ->
+            let srvHandle = st.srvHandle
+            let countRef = st.slot.countRef
+            let permits = st.permits
+            let _ =
+              @fiber.fork (\() ->
+                @semaphore.withPermits permits 1 (\() ->
+                  loopbackReply srvHandle countRef router polled))
+            loopbackServeLoop st
+
+-- Run until another fiber closes the scoped listener. Short waits let the
+-- server observe cancellation even while no clients are connected.
+pub fn serveLoopback : HttpRouter -> Unit ! [HttpServerError] with { LoopbackHttpServer }
+pub fn serveLoopback router =
+  let _ = LoopbackHttpServer.mount router
+  LoopbackHttpServer.serve ()
+
 pub scoped layer LoopbackHttpServerLayer : LoopbackHttpServer ! [HttpServerError] with { Async, Mut, Ffi, LoopbackServerConfigProvider, @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
   acquire = acquireLoopbackState (LoopbackServerConfigProvider.config ()),
   release = \st -> releaseLoopbackState st,
@@ -212,34 +182,9 @@ pub scoped layer LoopbackHttpServerLayer : LoopbackHttpServer ! [HttpServerError
     mount = \router -> loopbackMountImpl st router,
     boundPort = \_ -> loopbackPortImpl st,
     baseUrl = \_ -> loopbackBaseUrlImpl st,
-    serveNext = \timeoutMs -> loopbackServeNextImpl st timeoutMs,
-    serveReady = \timeoutMs -> loopbackServeReady st timeoutMs,
-    serveCount = \_ -> @ref.get st.countRef,
+    serve = \_ -> loopbackServeLoop st,
+    requestCount = \_ -> loopbackCountImpl st,
     stats = \_ -> loopbackStatsImpl st,
-    close = \_ -> releaseLoopbackState st
-  }
-}
-
-fn dispatchOnLoopbackState :
-  LoopbackRuntimeState -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
-fn dispatchOnLoopbackState st req =
-  if @ref.get st.runningRef == 0 then
-    raise (httpError ServerClosed "loopback HTTP server is closed")
-  else
-    let _ = @ref.inc st.countRef
-    routerServe (loopbackCurrentRouter st) req
-
-pub scoped layer NativeLoopbackHttpServerLayer : HttpServer ! [HttpServerError] with { Async, Mut, Ffi, LoopbackServerConfigProvider, @otel.Tracer, @metrics.Metrics, @otel.TimeSource } = {
-  acquire = acquireLoopbackState (LoopbackServerConfigProvider.config ()),
-  release = \st -> releaseLoopbackState st,
-  make = \st -> {
-    mount = \router -> loopbackMountImpl st router,
-    dispatch = \req -> dispatchOnLoopbackState st req,
-    dispatchRaw = \rawWire ->
-      let req = orRaise (parseHttp1Request rawWire)
-      formatHttp1Response (dispatchOnLoopbackState st req),
-    isRunning = \_ -> @ref.get st.runningRef != 0,
-    requestCount = \_ -> @ref.get st.countRef,
     close = \_ -> releaseLoopbackState st
   }
 }
