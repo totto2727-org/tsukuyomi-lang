@@ -1007,14 +1007,14 @@ fn runWasmReleaseOpt wasmPath =
       | @wasm_release.WasmReleaseInputError { message } ->
         raise (IoError { message = message })
 
-fn unlinkFirstOfTriples : List (String, String, String) -> Int -> Int -> Unit with { @cache.CacheOs }
-fn unlinkFirstOfTriples triples i n =
-  if i < 0 || i >= n || i >= @list.len triples then ()
+fn cleanUnitTriples : List (String, String, String) -> Int -> String -> String with { @cache.CacheOs }
+fn cleanUnitTriples triples i errors =
+  if i < 0 || i >= @list.len triples then errors
   else
-    let (cPath, tmpObj, _) = @list.at triples i
-    let _ = @cache.unlinkFile cPath
-    let _ = @cache.unlinkFile tmpObj
-    unlinkFirstOfTriples triples (i + 1) n
+    let (src, tmp, _) = @list.at triples i
+    let srcError = cleanUnitFile src
+    let tmpError = cleanUnitFile tmp
+    cleanUnitTriples triples (i + 1) (errors ++ srcError ++ tmpError)
 
 fn linkCcAtomic : ResolvedToolchain -> List String -> String -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
 fn linkCcAtomic tc baseArgs binPath label =
@@ -1056,10 +1056,11 @@ fn replaceAllStr hay needle repl =
     let _ = joinListLoop parts 0 (@list.len parts) repl buf
     @mutableBuffer.toString buf
 
-fn removeDirQuiet : String -> Unit ! [IoError] with { Proc }
+fn removeDirQuiet : String -> Unit with { Fs }
 fn removeDirQuiet dir =
-  let _ = @proc.run "rm" ["-rf", dir]
-  ()
+  @fs.removeAll dir
+    |> catch
+      | IoError { message = _ } -> ()
 
 fn readBytesAsBuffer : String -> MutableBuffer ! [IoError] with { Fs, Mut }
 fn readBytesAsBuffer path =
@@ -1815,6 +1816,9 @@ fn writeCUnitSources units i n accumFastFns allArities salt objects triplesOut =
           let (fast, arities) = metadata
           @cgen.generatePkgUnitCWithBridges u.fns u.closures u.foreignDecls u.entrySym (@mutableMap.fromMap fast) (@mutableMap.fromMap arities) u.ts u.swift u.kotlin)) frozen
   writeCUnitSourcesOrdered units i n accumFastFns allArities salt objects triplesOut generated i
+    |> catch
+      | IoError { message } ->
+        raise (IoError { message = cleanUnitTriples (@mutableArray.toList triplesOut) 0 message })
 
 fn writeCUnitSourcesOrdered :
   List MissedNativeUnit -> Int -> Int ->
@@ -1835,15 +1839,30 @@ fn writeCUnitSourcesOrdered units i n accumFastFns allArities salt objects tripl
     let _ =
       if @fs.exists obj then ()
       else
-        let _ = @fs.writeFile cPath cCode
-        @mutableArray.push triplesOut (cPath, @cache.uniqueTmpPath obj, obj)
+        let tmp = @cache.uniqueTmpPath obj
+        let _ = if @str.len tmp >= 4095 || @str.len cPath >= 4095 || tmp == obj || hasUnitNul obj 0 || hasUnitNul cPath 0 then raise (IoError { message = "invalid C unit temporary path" }) else ()
+        let _ = @mutableArray.push triplesOut (cPath, tmp, obj)
+        @fs.writeFile cPath cCode
     writeCUnitSourcesOrdered units (i + 1) n accumFastFns allArities salt objects triplesOut generated start
 
-fn compileCUnitSequential : String -> ResolvedToolchain -> String -> List (String, String, String) -> Int -> Int -> String -> Bool -> Unit ! [IoError] with { Proc, @cache.CacheOs, Mut }
-fn compileCUnitSequential ibexInc tc normTriple triples i n incDir release =
-  if i < 0 || i >= n || i >= @list.len triples then ()
+fn hasUnitNul : String -> Int -> Bool
+fn hasUnitNul s i =
+  if i >= @str.len s then false
+  else if @str.byteAtOr s i (-1) == 0 then true
+  else hasUnitNul s (i + 1)
+
+fn validateUnitArgs : List String -> Int -> Unit ! [IoError]
+fn validateUnitArgs args i =
+  if i < 0 || i >= @list.len args then ()
+  else if hasUnitNul (@list.at args i) 0 then raise (IoError { message = "NUL in C compiler argument" })
+  else validateUnitArgs args (i + 1)
+
+fn prepareUnitArgs : String -> ResolvedToolchain -> String -> List (String, String, String) -> Int -> String -> Bool -> MutableMap String Int -> MutableArray (List String) -> Unit ! [IoError] with { Mut }
+fn prepareUnitArgs ibexInc tc normTriple triples i incDir release seen out =
+  if i < 0 || i >= @list.len triples then ()
   else
     let (cPath, tmpObj, objPath) = @list.at triples i
+    let _ = if @mutableMap.has seen objPath then raise (IoError { message = "duplicate C unit object: " ++ objPath }) else @mutableMap.set seen objPath 1
     let isDarwin = @cache.isDarwinTriple normTriple
     let isLinux = @cache.isLinuxTriple normTriple
     let args = @mutableArray.new ()
@@ -1858,83 +1877,72 @@ fn compileCUnitSequential ibexInc tc normTriple triples i n incDir release =
         let _ = @mutableArray.push args "-O0"
         @mutableArray.push args "-DTKY_RT_STATS=1"
     let _ = if isLinux then appendStrings ["-D_GNU_SOURCE", "-fPIC"] 0 2 args else ()
-    let _ = appendStrings [
+    let tailArgs = [
       "-Wall", "-Wextra", "-Wno-unused-parameter",
       "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
       "-I" ++ incDir, "-x", "c", "-c", cPath, "-o", tmpObj
-    ] 0 13 args
-    let (rc, _, err) = @proc.capture tc.prog (ccArgsWith tc (@mutableArray.toList args))
-    let _ = @cache.unlinkFile cPath
-    if rc != 0 then
-      let _ = @cache.unlinkFile tmpObj
-      let _ = unlinkFirstOfTriples triples (i + 1) n
-      raise (IoError { message = "C compiler failed compiling unit " ++ cPath ++ " (exit " ++ @int.toString rc ++ "): " ++ @str.trim err })
-    else if not (@cache.atomicRename tmpObj objPath) then
-      let _ = @cache.unlinkFile tmpObj
-      let _ = unlinkFirstOfTriples triples (i + 1) n
-      raise (IoError { message = "atomic rename failed for unit object " ++ objPath })
-    else
-      compileCUnitSequential ibexInc tc normTriple triples (i + 1) n incDir release
+    ]
+    let _ = appendStrings tailArgs 0 (@list.len tailArgs) args
+    let argv = ccArgsWith tc (@mutableArray.toList args)
+    let _ = validateUnitArgs argv 0
+    let _ = @mutableArray.push out argv
+    prepareUnitArgs ibexInc tc normTriple triples (i + 1) incDir release seen out
 
-fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut, Async }
-fn compileCUnitTriples ibexInc tc normTriple triples incDir listDir release =
+-- A spawn error belongs to one unit. Returning it keeps sibling results available.
+fn captureUnit : String -> List String -> (Bool, String, String) ! [IoError] with { Proc, Mut }
+fn captureUnit prog argv =
+  (
+    let (rc, stdout, stderr) = @proc.capture prog argv
+    if rc == 0 then (true, "", stderr)
+    else (false, "exit " ++ @int.toString rc, if stderr == "" then stdout else stderr)
+  )
+    |> catch
+      | IoError { message } -> (false, "IoError", message)
+
+fn cleanUnitFile : String -> String with { @cache.CacheOs }
+fn cleanUnitFile file =
+  if @cache.unlinkFile file then "" else "\nfailed to remove " ++ file
+
+fn finishUnits : List (String, String, String) -> Array (List String) -> Array (Bool, String, String) -> Int -> String -> String -> Bool -> String -> Unit ! [IoError] with { @cache.CacheOs, Io, Proc, Mut }
+fn finishUnits triples jobs results i prog target quiet errors =
+  let sequential = @array.len results == 0
+  if i < 0 || i >= @list.len triples || i >= @array.len jobs then
+    if errors == "" then () else raise (IoError { message = errors })
+  else if sequential && errors != "" then
+    raise (IoError { message = cleanUnitTriples triples i errors })
+  else
+    let (src, tmp, obj) = @list.at triples i
+    let (ok, reason, detail) =
+      if i >= 0 && i < @array.len results then @array.at results i
+      else captureUnit prog (@array.at jobs i)
+    let published = if ok then @cache.atomicRename tmp obj else false
+    let _ = if not quiet && ok && detail != "" then @io.eprintln detail else ()
+    let failure =
+      if published then ""
+      else
+        let stage = if ok then "atomic rename failed" else reason
+        "\nC compiler failed compiling unit " ++ @int.toString i ++ " " ++ src ++ " -> " ++ obj ++ " (" ++ target ++ ", " ++ prog ++ ", " ++ stage ++ "): " ++ @str.trim detail
+    let tmpError = if published then "" else cleanUnitFile tmp
+    let srcError = cleanUnitFile src
+    finishUnits triples jobs results (i + 1) prog target quiet (errors ++ failure ++ tmpError ++ srcError)
+
+fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Unit ! [IoError] with { Io, Proc, @cache.CacheOs, Mut, Async }
+fn compileCUnitTriples ibexInc tc normTriple triples incDir release quiet =
   let n = @list.len triples
-  let isDarwin = @cache.isDarwinTriple normTriple
-  let isLinux = @cache.isLinuxTriple normTriple
-  if n == 0 then ()
-  else if @str.len ibexInc > 0 || n == 1 || @parallelism.jobs () == 1 then
-    compileCUnitSequential ibexInc tc normTriple triples 0 n incDir release
-  else if tc.isZig then
-    let _ = @fs.mkdirAll listDir
-    let listFile = @cache.uniqueTmpPath (listDir ++ "/c_units.nul")
-    let buf = @mutableBuffer.new ()
-    let _ = writeNulTriples triples 0 n buf
-    let _ = @fs.writeBuffer listFile buf
-    let optFlag = if release then (if isDarwin then "-O3 -flto=thin -mno-outline -DTKY_RT_STATS=0" else "-O3 -flto=thin -DTKY_RT_STATS=0") else "-O0 -DTKY_RT_STATS=1"
-    let gnuFlag = if isLinux then " -D_GNU_SOURCE -fPIC" else ""
-    let shellCmd =
-      "exec xargs -0 -P " ++ @int.toString (@parallelism.jobs ()) ++ " -n 3 sh -c '\"$0\" cc -target \"$1\" -std=c11 "
-        ++ optFlag ++ gnuFlag
-        ++ " -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$2\" -x c -c \"$3\" -o \"$4\" && mv -f \"$4\" \"$5\" || { rc=$?; rm -f \"$4\"; exit $rc; }' \"$2\" \"$3\" \"$4\" < \"$1\""
-    let rc = @proc.run "sh" ["-c", shellCmd, "_", listFile, tc.prog, tc.zigTarget, incDir]
-    let _ = @cache.unlinkFile listFile
-    let _ = unlinkFirstOfTriples triples 0 n
-    if rc != 0 then
-      raise (IoError { message = "parallel zig cc unit compilation failed (exit " ++ @int.toString rc ++ ")" })
-    else ()
-  else if @list.len tc.prefixArgs > 0 then
-    compileCUnitSequential ibexInc tc normTriple triples 0 n incDir release
-  else
-    let _ = @fs.mkdirAll listDir
-    let listFile = @cache.uniqueTmpPath (listDir ++ "/c_units.nul")
-    let buf = @mutableBuffer.new ()
-    let _ = writeNulTriples triples 0 n buf
-    let _ = @fs.writeBuffer listFile buf
-    let optFlag = if release then (if isDarwin then "-O3 -flto=thin -mno-outline -DTKY_RT_STATS=0" else "-O3 -flto=thin -DTKY_RT_STATS=0") else "-O0 -DTKY_RT_STATS=1"
-    let gnuFlag = if isLinux then " -D_GNU_SOURCE -fPIC" else ""
-    let shellCmd =
-      "exec xargs -0 -P " ++ @int.toString (@parallelism.jobs ()) ++ " -n 3 sh -c '\"$0\" -std=c11 "
-        ++ optFlag ++ gnuFlag
-        ++ " -Wall -Wextra -Wno-unused-parameter -Werror=unused-variable -Werror=unused-label -Werror=unused-function -I\"$1\" -x c -c \"$2\" -o \"$3\" && mv -f \"$3\" \"$4\" || { rc=$?; rm -f \"$3\"; exit $rc; }' \"$2\" \"$3\" < \"$1\""
-    let rc = @proc.run "sh" ["-c", shellCmd, "_", listFile, tc.prog, incDir]
-    let _ = @cache.unlinkFile listFile
-    let _ = unlinkFirstOfTriples triples 0 n
-    if rc != 0 then
-      raise (IoError { message = "parallel C unit compilation failed (exit " ++ @int.toString rc ++ ")" })
-    else ()
-
-fn writeNulTriples : List (String, String, String) -> Int -> Int -> MutableBuffer -> Unit with { Mut }
-fn writeNulTriples triples i n buf =
-  if i < 0 || i >= n || i >= @list.len triples then ()
-  else
-    let (a, b, c) = @list.at triples i
-    let _ = @mutableBuffer.pushStr buf a
-    let _ = @mutableBuffer.pushByte buf 0
-    let _ = @mutableBuffer.pushStr buf b
-    let _ = @mutableBuffer.pushByte buf 0
-    let _ = @mutableBuffer.pushStr buf c
-    let _ = @mutableBuffer.pushByte buf 0
-    writeNulTriples triples (i + 1) n buf
+  let prog = tc.prog
+  let (jobs, results) =
+    (
+      let args = @mutableArray.new ()
+      let _ = validateUnitArgs [prog] 0
+      let _ = prepareUnitArgs ibexInc tc normTriple triples 0 incDir release (@mutableMap.new ()) args
+      let frozen = @array.fromList (@mutableArray.toList args)
+      if n <= 1 || @str.len ibexInc > 0 || @parallelism.jobs () == 1 || (not tc.isZig && @list.len tc.prefixArgs > 0) then
+        (frozen, @array.empty ())
+      else (frozen, @parallelism.mapProcesses (\argv -> captureUnit prog argv) frozen)
+    )
+      |> catch
+        | IoError { message } -> raise (IoError { message = cleanUnitTriples triples 0 message })
+  finishUnits triples jobs results 0 prog normTriple quiet ""
 
 fn tryBuildNativeIncremental : NativeInputs -> Bool ->
   @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String -> String ->
@@ -1989,7 +1997,6 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
           if @str.len outBinOverride > 0 then outBinOverride
           else if isCross then buildDir ++ "/" ++ normTriple ++ "/" ++ stem
           else buildDir ++ "/" ++ stem
-        let cDir = if isCross then buildDir ++ "/c/" ++ normTriple else buildDir ++ "/c"
         let missedList = @mutableArray.toList missedUnits
         let tCg0 = @clock.nowMs ()
         let linkLibs = nativeLinkLibraries inputs graph checked raw normTriple enableAppKit
@@ -1997,7 +2004,7 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
           let salt = if release then "" else devObjectSalt tc normTriple incDir ibexInc
           let cTriples = @mutableArray.new ()
           let _ = writeCUnitSources missedList 0 (@list.len missedList) accumFastFns allArities salt linkObjs cTriples
-          compileCUnitTriples ibexInc tc normTriple (@mutableArray.toList cTriples) incDir cDir release
+          compileCUnitTriples ibexInc tc normTriple (@mutableArray.toList cTriples) incDir release quiet
         let tCg1 = @clock.nowMs ()
         let outs = [binPath]
         let _ =
@@ -2097,7 +2104,6 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
   let wStem = resolveWasmArtifactStem mirProg.moduleName
   let rawStem = moduleStem mirProg.moduleName
   let wasmDir = buildDir ++ "/wasm"
-  let stageDir = buildDir ++ "/wasm_stage"
   let _ = @fs.mkdirAll wasmDir
   let finalWasm = if @str.len outOverride > 0 then outOverride else wasmDir ++ "/" ++ wStem ++ ".wasm"
   let wasmFilename = wStem ++ ".wasm"
@@ -2111,6 +2117,7 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
       raise (IoError { message = @wasm_cm.formatSyncGuardReport guardReport })
     else if artOpts.asyncify then
       let tCg0 = @clock.nowMs ()
+      let stageDir = @fs.mkdtemp (buildDir ++ "/wasm_stage_XXXXXX")
       let _ = @fs.mkdirAll (stageDir ++ "/wasm")
       let stagedWasm = stageDir ++ "/wasm/" ++ wasmFilename
       let _ =
@@ -2155,6 +2162,7 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
       (finalWasm, mjsPath, outputs, tCg1 - tCg0, tOpt1 - tOpt0)
   else if artOpts.target == "wasm-cm" then
     let tCg0 = @clock.nowMs ()
+    let stageDir = @fs.mkdtemp (buildDir ++ "/wasm_stage_XXXXXX")
     let _ = @fs.mkdirAll (stageDir ++ "/wasm")
     let stagedWasm = stageDir ++ "/wasm/" ++ wasmFilename
     let _ =
@@ -2723,20 +2731,28 @@ fn readManifestAssets dir assets i n acc =
       else acc
     readManifestAssets dir assets (i + 1) n next
 
-fn chmodExecArtifacts : String -> Array @app_cli.BundleArtifact -> Int -> Int -> Unit ! [IoError] with { Proc }
-fn chmodExecArtifacts bundleRoot arts i n =
+fn chmodExecArtifacts : Int -> String -> Array @app_cli.BundleArtifact -> Int -> Int -> Unit ! [IoError] with { Fs }
+fn chmodExecArtifacts mask bundleRoot arts i n =
   if i < 0 || i >= n || i >= @array.len arts then ()
   else
     let art = @array.at arts i
     let _ =
       if art.isExecutable then
-        let _ = @proc.run "/bin/chmod" ["+x", bundleRoot ++ "/" ++ art.relPath]
-        ()
+        let file = bundleRoot ++ "/" ++ art.relPath
+        let meta = @fs.stat file
+        if @array.len meta < 8 || @array.at meta 0 == 0 then raise (IoError { message = "cannot stat " ++ file })
+        else
+          let mode = @array.at meta 7
+          let owner = if mode / 64 % 2 == 0 && mask / 64 % 2 == 0 then 64 else 0
+          let group = if mode / 8 % 2 == 0 && mask / 8 % 2 == 0 then 8 else 0
+          let other = if mode % 2 == 0 && mask % 2 == 0 then 1 else 0
+          @fs.chmod file (mode + owner + group + other)
       else ()
-    chmodExecArtifacts bundleRoot arts (i + 1) n
+    chmodExecArtifacts mask bundleRoot arts (i + 1) n
 
 pub fn execPackage : GlobalOpts -> PackageOpts -> String ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execPackage g pOpts =
+  let mask = @sys.umask ()
   let appTargetName = if pOpts.target == "native" then "headless" else if isWasmCompileTarget pOpts.target then "web" else pOpts.target
   let resolved =
     match @app_cli.parseTarget appTargetName with
@@ -2794,32 +2810,14 @@ pub fn execPackage g pOpts =
     }
     let plan = @app_cli.planBundle req
     let written = @app_cli.writeBundle plan
-    let _ = chmodExecArtifacts plan.bundleRoot plan.artifacts 0 (@array.len plan.artifacts)
+    let _ = chmodExecArtifacts mask plan.bundleRoot plan.artifacts 0 (@array.len plan.artifacts)
     let _ = if not g.quiet then @io.println ("Packaged " ++ resolved.canonicalName ++ ": " ++ plan.bundleRoot ++ " (" ++ @int.toString (@array.len written) ++ " files)") else ()
     plan.bundleRoot
-
-fn pad3Ms : Int -> String
-fn pad3Ms ms =
-  if ms < 10 then "00" ++ @int.toString ms
-  else if ms < 100 then "0" ++ @int.toString ms
-  else @int.toString ms
-
-fn formatSleepSeconds : Int -> String
-fn formatSleepSeconds rawMs =
-  let eff = if rawMs <= 0 then 1 else rawMs
-  let secs = eff / 1000
-  let rem = eff - (secs * 1000)
-  @int.toString secs ++ "." ++ pad3Ms rem
-
-fn sleepIntervalMs : Int -> Unit ! [IoError] with { Proc }
-fn sleepIntervalMs effMs =
-  let _ = @proc.run "/bin/sleep" [formatSleepSeconds effMs]
-  ()
 
 fn devWatchLoop : GlobalOpts -> DevOpts -> @app_cli.DirSnapshot -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 fn devWatchLoop g dOpts prevSnap =
   let effMs = if dOpts.intervalMs > 0 then dOpts.intervalMs else 250
-  let _ = sleepIntervalMs effMs
+  let _ = @clock.sleepMs effMs
   let currSnap = @app_cli.captureSnapshot dOpts.dir
   let diff = @app_cli.diffSnapshots prevSnap currSnap
   let _ =
