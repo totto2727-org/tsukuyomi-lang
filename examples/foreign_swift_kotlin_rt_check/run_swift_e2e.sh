@@ -4,10 +4,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build/swift_e2e"
-LIB_TKY_RT="${TKY_RT_LIB_PATH:-${ROOT_DIR}/target/release/libtky_rt.a}"
+LIB_TKY_RT="${TKY_RT_LIB_PATH:-${ROOT_DIR}/_build/bridges/lib/libtky_rt.a}"
 RT_INCLUDE="${ROOT_DIR}/crates/tky-runtime/csrc"
 BRIDGE_INCLUDE="${ROOT_DIR}/bridges/swift/include"
-BRIDGE_C="${ROOT_DIR}/bridges/swift/csrc/tky_swift_bridge.c"
+BRIDGE_OBJ="${TKY_NATIVE_LIB_DIR:-$ROOT_DIR/_build/bridges/lib}/tky_swift_bridge.o"
 BRIDGE_SWIFT="${ROOT_DIR}/bridges/swift/src/TkySwiftBridge.swift"
 APPKIT_SWIFT="${ROOT_DIR}/bridges/swift/src/TkyAppKitHost.swift"
 HARNESS_H="${SCRIPT_DIR}/swift_e2e/tky_swift_e2e_harness.h"
@@ -25,12 +25,6 @@ mkdir -p "${BUILD_DIR}"
 /usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror \
     -I"${RT_INCLUDE}" \
     -I"${BRIDGE_INCLUDE}" \
-    -c "${BRIDGE_C}" \
-    -o "${BUILD_DIR}/tky_swift_bridge.o"
-
-/usr/bin/clang -std=c11 -O2 -Wall -Wextra -Werror \
-    -I"${RT_INCLUDE}" \
-    -I"${BRIDGE_INCLUDE}" \
     -I"${SCRIPT_DIR}/swift_e2e" \
     -c "${HARNESS_C}" \
     -o "${BUILD_DIR}/tky_swift_e2e_harness.o"
@@ -43,7 +37,7 @@ mkdir -p "${BUILD_DIR}"
     "${BRIDGE_SWIFT}" \
     "${APPKIT_SWIFT}" \
     "${E2E_SWIFT}" \
-    "${BUILD_DIR}/tky_swift_bridge.o" \
+    "${BRIDGE_OBJ}" \
     "${BUILD_DIR}/tky_swift_e2e_harness.o" \
     "${LIB_TKY_RT}" \
     -framework AppKit \

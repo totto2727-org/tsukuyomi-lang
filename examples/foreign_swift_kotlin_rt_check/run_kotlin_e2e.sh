@@ -4,10 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 E2E_DIR="$ROOT_DIR/examples/foreign_swift_kotlin_rt_check/kotlin_e2e"
 BUILD_DIR="$ROOT_DIR/examples/foreign_swift_kotlin_rt_check/build/kotlin_e2e"
-RT_LIB="${TKY_RT_LIB_PATH:-$ROOT_DIR/target/release/libtky_rt.a}"
+RT_LIB="${TKY_RT_LIB_PATH:-$ROOT_DIR/_build/bridges/lib/libtky_rt.a}"
 RT_INC="$ROOT_DIR/crates/tky-runtime/csrc"
 BRIDGE_INC="$ROOT_DIR/bridges/kotlin/csrc"
-BRIDGE_C="$ROOT_DIR/bridges/kotlin/csrc/tky_jni_bridge.c"
+BRIDGE_OBJ="${TKY_NATIVE_LIB_DIR:-$ROOT_DIR/_build/bridges/lib}/tky_jni_bridge.o"
 BRIDGE_KT_DIR="$ROOT_DIR/bridges/kotlin/src"
 OPS_C="$E2E_DIR/tky_kotlin_e2e_ops.c"
 MAIN_KT="$E2E_DIR/KotlinE2EMain.kt"
@@ -31,7 +31,7 @@ fi
   RT_LIB="$3"
   RT_INC="$4"
   BRIDGE_INC="$5"
-  BRIDGE_C="$6"
+  BRIDGE_OBJ="$6"
   BRIDGE_KT_DIR="$7"
   OPS_C="$8"
   MAIN_KT="$9"
@@ -61,7 +61,7 @@ fi
     -I"$JNI_OS_INC" \
     "${SHARED_FLAGS[@]}" \
     -o "$OUT_LIB" \
-    "$BRIDGE_C" \
+    "$BRIDGE_OBJ" \
     "$OPS_C" \
     "$RT_LIB" \
     -lpthread
@@ -84,7 +84,7 @@ fi
   "$RT_LIB" \
   "$RT_INC" \
   "$BRIDGE_INC" \
-  "$BRIDGE_C" \
+  "$BRIDGE_OBJ" \
   "$BRIDGE_KT_DIR" \
   "$OPS_C" \
   "$MAIN_KT"

@@ -9,50 +9,27 @@ The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wa
 The SHA-256 is `93808fccdc0ce3cc9261941fc12053ab87b7695ceaf1e0b89517e11c6932c73b`.
 See [seed provenance](docs/REFERENCES.md#wasm-bootstrap-seed) for both commits, the Nix SRI, and the Binaryen 133 optimization passes.
 
-The local script caches the input at `_build/bootstrap/seed/<V>/tky.wasm`, where V is the seed version.
-On a cache miss, fetch the versioned URL. Use the D-pinned mirror only if retrieval fails.
-Check the SHA-256 before every use, including cache hits. Stop on empty input or a digest mismatch.
-Reserve `_build/wasm/tky.wasm` for output.
+The local launcher delegates seed retrieval and verification to Nix. Reserve `_build/wasm/tky.wasm` for output.
 
 Nix uses a fixed-output `fetchurl` with the same digest in SRI format.
 The sandbox needs no Git history or network access. A failed Wasm build must never trigger a C seed fallback.
 
 ## Native dependencies
 
-The checkout supplies the native runtime and bridges.
-
-- `crates/tky-runtime`: C11 + `aarch64`/`x86_64` assembly M:N stackful fiber runtime (`libtky_rt.a`).
-- `crates/tky-cranelift-bridge`: Standalone Cranelift MIR-JSON to `.o` emitter (`tky-cranelift-emit` + `libtky_cranelift_bridge.a`).
-- `crates/tky-wasmtime-bridge`: Wasmtime 51 Core/Component host runner (`tky-wasmtime-run` + `libtky_wasmtime_bridge.a`) for `tky.wasm` and check-plugin sandboxing.
-- `crates/tky-sqlite-bridge`: Selective `rusqlite` 0.41 C-ABI bridge (`libtky_sqlite_bridge.a`).
-- `crates/tky-tls-bridge`: TLS bridge for `std/http_tls` tests (`libtky_tls_bridge.a`).
-- `crates/tky-ui-layout-bridge`: Selective Taffy 0.15.1 layout, RGBA raster, and PNG C-ABI bridge (`libtky_ui_layout_bridge.a`).
-- `crates/tky-unkernel-bridge`: Selective `unkernel-rs` 0.12.0 Sandbox VM C-ABI bridge (`libtky_unkernel_bridge.a`).
-- `crates/tky-ibex-bridge`: Optional `expo/ibex` staticlib (`libtky_ibex.a`) for Node-free `foreign ts` native sideloading.
-
-## Ibex source for the optional bridge
-
-The standalone Cargo manifest and local CI use the [pinned Ibex source](docs/REFERENCES.md) under `_build/ibex`. Prepare this checkout before the first cold bootstrap. Nix uses its `ibexSrc` input.
-
-```sh
-git init _build/ibex
-with-auth-proxy git -C _build/ibex fetch --depth=1 https://github.com/expo/ibex.git df84f720a958faaaaff78c425be40b92bf6266e7
-git -C _build/ibex checkout --detach FETCH_HEAD
-```
+[The Nix bridge bundle](nix/README.md) supplies the runtime, native archives, host objects, headers, Cranelift emitter and Wasmtime runner. Each input is a separate derivation. Nix fetches the [pinned Ibex source](docs/REFERENCES.md) for the TypeScript bridge. Local Cargo tests can also use a checkout of that revision under `_build/ibex`.
 
 ## First local build
 
-From the repository root, prepare the Ibex checkout above. If you need `tkyx`, obtain it from the Nix package first.
+From the repository root, obtain the verified compiler and `tkyx` from Nix.
 
 ```sh
 with-auth-proxy nix build .#tsukuyomi -L
 export PATH="$PWD/result/bin:$PATH"
 ```
 
-Use the local Cargo executable and run the bootstrap script.
+Run the launcher to create `_build/bridges` and `_build/toolchain` and install the CLI wrappers and Wasm module. Keep both output links while using this installation.
 
 ```sh
-export CARGO="$(command -v cargo)"
 ./scripts/bootstrap.tkyx
 ```
 
@@ -65,21 +42,12 @@ Use [Binaryen 129](docs/REFERENCES.md) for the release tests. If multiple versio
 2. Use `emit-c` on `cmd/tky` to produce `seed.c`. Require exit code zero, nonempty C, and `live_allocations=0`. Link the C with Clang and the native dependencies to produce Stage A.
 3. Stage A builds Stage B from `cmd/tky`. Stage B repeats the build to produce Stage C. Both use `build --no-cache --backend c --release`.
 4. Run `emit-c` with Stage B and Stage C on the same `cmd/tky` source. Compare their C11 files and executables with SHA-256 and `cmp`.
-5. Install Stage C only if both comparisons succeed. The local script atomically installs it at `_build/bin/tky`.
+5. Install Stage C only if both comparisons succeed. Nix prints both SHA-256 pairs in the build log. The local launcher atomically installs the wrapper at `_build/bin/tky`.
 
-```sh
-cmp _build/bootstrap/stageB.c _build/bootstrap/stageC.c
-cmp _build/bootstrap/stageB/tky _build/bootstrap/stageC/tky
-```
-
-Stage C builds `cmd/tky_wasm` with `--no-cache --target wasm-core`. Verify the output with the Wasmtime runner and require zero live allocations.
-For byte comparisons, keep the absolute checkout path and build flags identical. Contract diagnostics in the module can contain absolute source paths.
-Nix uses `--release`, so its Wasm bytes can differ from the local output.
-
-On AArch64, Cranelift may exceed its branch range when linking the self-hosted Wasm module. For this specific linker failure the script retries with Binaryen's unused-element removal, duplicate and similar function merging, and function reordering passes. Make `wasm-opt` available on `PATH` or set `TKY_WASM_OPT` to its executable path. The retry keeps allocation tracking enabled and installs the compact module only after it emits C11 with zero live allocations.
+Stage C builds `cmd/tky_wasm` with `--no-cache --target wasm-core --release`. For byte comparisons, keep the absolute checkout path and build flags identical. Contract diagnostics in the module can contain absolute source paths.
 
 The AArch64 Nix build runs `--version` with the release module. Only the same branch-range error triggers `wasm-opt --reorder-functions-by-name`.
-The runner must load the reordered module and report its version before installation.
+The runner must load the reordered module and report its version before installation. [The final check](nix/verify-wasm.sh) also requires successful C emission and zero live allocations. It can merge duplicate and similar functions only for that same AArch64 branch-range failure.
 
 ## `tky.wasm` Wasmtime Seed Execution
 
@@ -89,7 +57,7 @@ Verify `_build/wasm/tky.wasm` directly via `tky-wasmtime-run`:
 
 ```sh
 TKY_STD_DIR=/tmp/empty_std \
-  ./crates/tky-wasmtime-bridge/target/release/tky-wasmtime-run \
+  ./_build/bridges/bin/tky-wasmtime-run \
   --print-stats ./_build/wasm/tky.wasm -- emit-c /path/to/workspace /tmp/out.c
 ```
 

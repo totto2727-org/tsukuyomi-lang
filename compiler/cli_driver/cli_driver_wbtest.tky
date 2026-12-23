@@ -575,106 +575,129 @@ fn runTkyWithCustomEnv tkyBin cacheDir customPath customCc args =
   let _ = appendStrings args 0 (@list.len args) cmdArgs
   @proc.capture "/bin/sh" (@mutableArray.toList cmdArgs)
 
-test "cross-compile toolchain paths: host without zig, missing cross error, mock --cc ELF & cache reuse" =
-  let ok =
-    (
-      let tkyBin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-      let (mkRc, mkOut, _) = @proc.capture "/usr/bin/mktemp" ["-d", "/tmp/tky-xtriple-test-XXXXXXXXXX"]
-      let _ = @test.assertEq mkRc 0
-      let base = @str.trim mkOut
-      let cacheDir = base ++ "/shared_cache"
-      let wtAlpha = base ++ "/wt_alpha"
-      let wtBeta = base ++ "/wt_beta"
-      let _ = writeMultiPkgFixture wtAlpha
+fn writeRejectingCc : String -> String ! [IoError] with { Fs, Proc }
+fn writeRejectingCc base =
+  let cc = base ++ "/mock_cc.sh"
+  let _ = @fs.writeFile cc "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nexit 73\n"
+  let rc = @proc.run "/bin/chmod" ["+x", cc]
+  if rc != 0 then raise (IoError { message = "cannot make mock compiler executable" })
+  else cc
 
-      -- 1. Host build succeeds with empty CC and PATH=/usr/bin:/bin (no zig)
-      let (hRc, _, hErr) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" ["build", "--backend", "cranelift", wtAlpha]
-      let _ = @test.assertEq hRc 0
-      let _ = if hRc != 0 then @io.eprintln hErr else ()
-      let (hRunRc, hRunOut, _) = @proc.capture (wtAlpha ++ "/_build/xwt_demo") []
-      let _ = @test.assertEq hRunRc 0
-      let _ = @test.assertEq (@str.trim hRunOut) "42"
+test "host Cranelift builds work and cross-OS native builds fail before invoking CC" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp "/tmp/tky-xtriple-XXXXXX"
+    let cacheDir = base ++ "/cache"
+    let ws = base ++ "/project"
+    let _ = writeMultiPkgFixture ws
+    let (hostRc, _, hostErr) = runTkyWithCustomEnv bin cacheDir "/usr/bin:/bin" "" ["build", "--backend", "cranelift", ws]
+    let _ = if hostRc != 0 then raise (IoError { message = hostErr }) else ()
+    let (runRc, stdout, _) = @proc.capture (ws ++ "/_build/xwt_demo") []
+    let _ = @test.assertEq runRc 0
+    let _ = @test.assertEq (@str.trim stdout) "42"
+    let target = if @cache.isDarwinTriple (detectHostTriple ()) then "x86_64-unknown-linux-musl" else "aarch64-apple-darwin"
+    let mock = writeRejectingCc base
+    let (rc, out, err) = runTkyWithCustomEnv bin cacheDir "/usr/bin:/bin" mock [
+      "build", "--backend", "cranelift", "--triple", target, "--cc", mock, ws
+    ]
+    let _ = @test.assertTrue (rc != 0)
+    let _ = @test.assertTrue (@str.contains (out ++ err) target)
+    let _ = @test.assertTrue (@str.contains (out ++ err) "unsupported cross-OS native build")
+    let _ = @test.assertEq (@fs.exists (mock ++ ".log")) false
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
 
-      -- 2. Cross build without CC and without zig fails with actionable message
-      let (fRc, fOut, fErr) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" ["build", "--triple", "x86_64-unknown-linux-musl", wtAlpha]
-      let _ = @test.assertTrue (fRc != 0)
-      let combinedErr = fOut ++ "\n" ++ fErr
-      let _ = @test.assertTrue (@str.contains combinedErr "クロスリンクには --cc / CC の指定、または zig の導入が必要です")
-      let _ = @test.assertTrue (@str.contains combinedErr "x86_64-unknown-linux-musl")
+fn makeNativeFixtureFile : String -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Proc }
+fn makeNativeFixtureFile ws name value archive =
+  let source = ws ++ "/" ++ name ++ ".c"
+  let obj = ws ++ "/" ++ name ++ ".o"
+  let _ = @fs.writeFile source ("long " ++ name ++ "(long x) { return x + " ++ value ++ "; }\n")
+  let (rc, _, err) = @proc.capture "/usr/bin/cc" ["-c", source, "-o", obj]
+  if rc != 0 then raise (IoError { message = "fixture cc failed: " ++ err })
+  else if archive then
+    let (arRc, _, arErr) = @proc.capture "/usr/bin/ar" ["rcs", ws ++ "/libfixture.a", obj]
+    if arRc != 0 then raise (IoError { message = "fixture ar failed: " ++ arErr }) else ()
+  else ()
 
-      -- 3. Deterministic mock --cc records argv and emits dummy .o/.a/bin while Cranelift emits real ELF .o
-      let mockCc = base ++ "/mock_cc.sh"
-      let mockLog = base ++ "/mock_cc.log"
-      let mockScript =
-        "#!/bin/sh\n"
-          ++ "printf '%s\\n' \"$*\" >> \"" ++ mockLog ++ "\"\n"
-          ++ "out=\"\"\n"
-          ++ "while [ $# -gt 0 ]; do\n"
-          ++ "  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\n"
-          ++ "done\n"
-          ++ "if [ -n \"$out\" ]; then printf 'MOCK' > \"$out\"; fi\n"
-          ++ "exit 0\n"
-      let _ = @fs.writeFile mockCc mockScript
-      let _ = @proc.run "/bin/chmod" ["+x", mockCc]
+fn expectNativeFixture : String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut, Test }
+fn expectNativeFixture bin cacheDir ws expected hit =
+  let (rc, out, err) = runTkyWithCacheDir bin cacheDir ["build", "--backend", "cranelift", "--build-stats", "--json", ws]
+  let _ = if rc != 0 then raise (IoError { message = "native fixture build failed: " ++ out ++ err }) else ()
+  let _ = @test.assertTrue (@str.contains out (if hit then "\"link_skipped\":true" else "\"link_skipped\":false"))
+  let (runRc, result, _) = @proc.capture (ws ++ "/_build/native_fixture") []
+  let _ = @test.assertEq runRc 0
+  @test.assertEq (@str.trim result) expected
 
-      -- 3a. Cross build x86_64-unknown-linux-musl in wt_alpha
-      let (xRcA, xOutA, xErrA) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" [
-        "build", "--backend", "cranelift", "--triple", "x86_64-unknown-linux-musl", "--cc", mockCc,
-        "--build-stats", "--json", wtAlpha
-      ]
-      let _ = @test.assertEq xRcA 0
-      let _ = if xRcA != 0 then @io.eprintln xErrA else ()
-      let _ = @test.assertTrue (@str.contains xOutA "\"packages_cached\":0")
-      let logText = @fs.readFile mockLog
-      let _ = @test.assertTrue (@str.contains logText "-static")
-      let _ = @test.assertTrue (@str.contains logText "-Wl,-z,noexecstack")
-      let _ = @test.assertTrue (@str.contains logText "-lpthread")
-      let _ = @test.assertTrue (@str.contains logText (cacheDir ++ "/v1/rt/tky_rt_x86_64_unknown_linux_musl_"))
-      let (rtX64Rc, rtX64Out, _) = @proc.capture "/usr/bin/find" [cacheDir ++ "/v1/rt", "-name", "tky_rt_x86_64_unknown_linux_musl_*.o"]
-      let _ = @test.assertEq rtX64Rc 0
-      let _ = @test.assertTrue (@str.len (@str.trim rtX64Out) > 0)
-      let (objX64Rc, objX64Out, _) = @proc.capture "/usr/bin/find" [cacheDir ++ "/v1/objs", "-name", "*.o"]
-      let _ = @test.assertEq objX64Rc 0
-      let _ = @test.assertTrue (@str.len (@str.trim objX64Out) > 0)
-      let (fileX64Rc, fileX64Out, _) = @proc.capture "/bin/sh" ["-c", "file \"$1\"/*.o \"$1\"/*/*.o 2>/dev/null || true", "_", cacheDir ++ "/v1/objs"]
-      let _ = @test.assertEq fileX64Rc 0
-      let _ = @test.assertTrue (@str.contains fileX64Out "ELF 64-bit LSB relocatable, x86-64")
+fn expectMissingNativeFixture : String -> String -> String -> String -> Unit ! [IoError] with { Fs, Proc, Mut, Test }
+fn expectMissingNativeFixture bin cacheDir ws name =
+  let _ = @fs.removeAll (ws ++ "/" ++ name)
+  let (rc, out, err) = runTkyWithCacheDir bin cacheDir ["build", "--backend", "cranelift", "--build-stats", "--json", ws]
+  let _ = @test.assertTrue (rc != 0)
+  let _ = @test.assertTrue (@str.contains (out ++ err) name)
+  @test.assertEq (@str.contains out "\"link_skipped\":true") false
 
-      -- 3b. Cross build aarch64-unknown-linux-musl in wt_alpha (coexists with host & x86_64)
-      let (aRcA, aOutA, aErrA) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" [
-        "build", "--backend", "cranelift", "--triple", "aarch64-unknown-linux-musl", "--cc", mockCc,
-        "--build-stats", "--json", wtAlpha
-      ]
-      let _ = @test.assertEq aRcA 0
-      let _ = if aRcA != 0 then @io.eprintln aErrA else ()
-      let _ = @test.assertTrue (@str.contains aOutA "\"packages_cached\":0")
-      let (rtArmRc, rtArmOut, _) = @proc.capture "/usr/bin/find" [cacheDir ++ "/v1/rt", "-name", "tky_rt_aarch64_unknown_linux_musl_*.o"]
-      let _ = @test.assertEq rtArmRc 0
-      let _ = @test.assertTrue (@str.len (@str.trim rtArmOut) > 0)
-      let (_, fileArmOut, _) = @proc.capture "/bin/sh" ["-c", "file \"$1\"/*.o 2>/dev/null || true", "_", cacheDir ++ "/v1/objs"]
-      let _ = @test.assertTrue (@str.contains fileArmOut "ELF 64-bit LSB relocatable, ARM aarch64")
-      let _ = @test.assertTrue (@str.contains fileArmOut "ELF 64-bit LSB relocatable, x86-64")
-      let _ = @test.assertTrue (@str.contains fileArmOut "Mach-O 64-bit object arm64")
+test "native_libs relinks same-path .a and .o replacements and rejects missing inputs after a full hit" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp "/tmp/tky-native-files-XXXXXX"
+    let cacheDir = base ++ "/cache"
+    let ws = base ++ "/project"
+    let _ = @fs.mkdirAll ws
+    let _ = @fs.writeFile (ws ++ "/tky.mod") "module \"native_fixture\"\nversion \"0.1.0\"\n"
+    let _ = @fs.writeFile (ws ++ "/tky.pkg") "is_main true\nnative_libs [\"libfixture.a\", \"fixture_object.o\"]\n"
+    let program =
+      "pub foreign c \"fixture_archive\" fn archived : Int -> Int with { Ffi }\n"
+        ++ "pub foreign c \"fixture_object\" fn direct : Int -> Int with { Ffi }\n"
+        ++ "pub fn main () = @io.println (@int.toString (direct (archived 40)))\n"
+    let _ = @fs.writeFile (ws ++ "/main.tky") program
+    let _ = makeNativeFixtureFile ws "fixture_archive" "1" true
+    let _ = makeNativeFixtureFile ws "fixture_object" "1" false
+    let _ = expectNativeFixture bin cacheDir ws "42" false
+    let _ = expectNativeFixture bin cacheDir ws "42" true
+    let _ = makeNativeFixtureFile ws "fixture_archive" "2" true
+    let _ = expectNativeFixture bin cacheDir ws "43" false
+    let _ = expectNativeFixture bin cacheDir ws "43" true
+    let _ = makeNativeFixtureFile ws "fixture_object" "3" false
+    let _ = expectNativeFixture bin cacheDir ws "45" false
+    let _ = expectNativeFixture bin cacheDir ws "45" true
+    let _ = expectMissingNativeFixture bin cacheDir ws "fixture_object.o"
+    let _ = makeNativeFixtureFile ws "fixture_object" "4" false
+    let _ = expectNativeFixture bin cacheDir ws "46" false
+    let _ = expectNativeFixture bin cacheDir ws "46" true
+    let _ = expectMissingNativeFixture bin cacheDir ws "libfixture.a"
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
 
-      -- 3c. Cross-worktree reuse for x86_64-unknown-linux-musl in wt_beta -> 0 packages compiled
-      let _ = @fs.mkdirAll wtBeta
-      let (cpRc, _, _) = @proc.capture "/bin/cp" ["-R", wtAlpha ++ "/tky.mod", wtAlpha ++ "/mid", wtAlpha ++ "/app", wtBeta ++ "/"]
-      let _ = @test.assertEq cpRc 0
-      let (xRcB, xOutB, xErrB) = runTkyWithCustomEnv tkyBin cacheDir "/usr/bin:/bin" "" [
-        "build", "--backend", "cranelift", "--triple", "x86_64-unknown-linux-musl", "--cc", mockCc,
-        "--build-stats", "--json", wtBeta
-      ]
-      let _ = @test.assertEq xRcB 0
-      let _ = if xRcB != 0 then @io.eprintln xErrB else ()
-      let _ = @test.assertTrue (@str.contains xOutB "\"packagesCompiled\":0")
-      let (tmpRc, tmpOut, _) = @proc.capture "/usr/bin/find" [cacheDir, "-name", "*.tmp.*"]
-      let _ = @test.assertEq tmpRc 0
-      let _ = @test.assertEq (@str.trim tmpOut) ""
+test "retired c_sources cannot start a compiler" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp "/tmp/tky-no-c-sources-XXXXXX"
+    let ws = base ++ "/project"
+    let _ = writeMultiPkgFixture ws
+    let _ = @fs.writeFile (ws ++ "/mid/tky.pkg") "is_main false\nc_sources [\"unused.c\"]\n"
+    let _ = @fs.writeFile (ws ++ "/mid/unused.c") "#error unexpected C compilation\n"
+    let mock = writeRejectingCc base
+    let (rc, out, err) = runTkyWithCustomEnv bin (base ++ "/cache") "/usr/bin:/bin" mock ["build", "--backend", "cranelift", "--cc", mock, ws]
+    let _ = @test.assertTrue (rc != 0)
+    let _ = @test.assertTrue (@str.contains (out ++ err) "c_sources")
+    let _ = @test.assertEq (@fs.exists (mock ++ ".log")) false
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.assertEq message ""
 
-      let _ = @proc.run "/bin/rm" ["-rf", base]
-      true
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
+test "build --emit-bindings selects the standalone bindings command" =
+  let parsed = parseDriverArgs (DriverEnv {
+    argv = @array.fromList ["build", "--emit-bindings", "generated", "project"],
+    env = @map.empty (),
+    config = @map.empty ()
+  })
+  let valid =
+    match parsed with
+      | ParseOk _ cmd ->
+        match cmd with
+          | CmdEmitBindings dir output target -> dir == "project" && output == "generated" && target == "native"
+          | _ -> false
+      | _ -> false
+  @test.assertTrue valid

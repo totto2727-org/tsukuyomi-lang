@@ -45,11 +45,13 @@ const lintIgnorePatterns = [
 ]
 
 const tkyEnvPrefix = [
+  'if [ -z "$TKY_NATIVE_LIB_DIR" ]; then TKY_NATIVE_LIB_DIR="$PWD/_build/bridges/lib"; fi',
   'if [ -z "$TKY_RT_INCLUDE_DIR" ]; then TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"; fi',
-  'if [ -z "$TKY_RT_LIB_PATH" ]; then TKY_RT_LIB_PATH="$PWD/target/release/libtky_rt.a"; fi',
+  'if [ -z "$TKY_RT_LIB_PATH" ]; then TKY_RT_LIB_PATH="$TKY_NATIVE_LIB_DIR/libtky_rt.a"; fi',
   'if [ -z "$TKY_STD_DIR" ]; then TKY_STD_DIR="$PWD/std"; fi',
-  'if [ -z "$TKY_CRANELIFT_EMIT_BIN" ]; then TKY_CRANELIFT_EMIT_BIN="$PWD/target/release/tky-cranelift-emit"; fi',
-  'export TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR TKY_CRANELIFT_EMIT_BIN',
+  'if [ -z "$TKY_CRANELIFT_EMIT_BIN" ]; then TKY_CRANELIFT_EMIT_BIN="$PWD/_build/bridges/bin/tky-cranelift-emit"; fi',
+  'if [ -z "$TKY_WASMTIME_RUN_BIN" ]; then TKY_WASMTIME_RUN_BIN="$PWD/_build/bridges/bin/tky-wasmtime-run"; fi',
+  'export TKY_WASMTIME_RUN_BIN TKY_NATIVE_LIB_DIR TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR TKY_CRANELIFT_EMIT_BIN',
 ]
 
 const buildTkyCommand = (subcommand: string): string => {
@@ -77,11 +79,12 @@ const rustTests = [
 const tkyTests = [
   ...tkyEnvPrefix,
   './_build/bin/tky test --no-sync .',
-  './_build/bin/tky run examples/foreign_swift_kotlin_demo/swift_demo',
-  './examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh',
-  'if command -v kotlinc >/dev/null && [ -f "$JAVA_HOME/include/jni.h" ]; then ./_build/bin/tky run examples/foreign_swift_kotlin_demo/kotlin_demo; ./examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh; else echo "Skipping Kotlin demo (requires kotlinc and JAVA_HOME with JNI headers)"; fi',
+  './_build/bin/tky run examples/advanced_demo',
+  './_build/bin/tky run examples/ibex_sideload_demo',
+  'if [ "$(uname -s)" = Darwin ]; then bash nix/test-demo.sh swift; ./examples/foreign_swift_kotlin_rt_check/run_swift_e2e.sh; fi',
+  'if command -v kotlinc >/dev/null && [ -f "$JAVA_HOME/include/jni.h" ]; then bash nix/test-demo.sh kotlin; ./examples/foreign_swift_kotlin_rt_check/run_kotlin_e2e.sh; else echo "Skipping Kotlin demo (requires kotlinc and JAVA_HOME with JNI headers)"; fi',
   'if [ -z "$TKY_GO_BIN" ]; then TKY_GO_BIN="$(command -v go || true)"; fi',
-  `if [ -n "$TKY_GO_BIN" ]; then export TKY_GO_BIN; ${ensureTkyx}; ./_build/bin/tkyx examples/foreign_go_demo/verify_foreign_go.tkyx; else echo "Skipping Go demo (requires Go)"; fi`,
+  `if [ -n "$TKY_GO_BIN" ]; then export TKY_GO_BIN; bash nix/test-demo.sh go; ${ensureTkyx}; ./_build/bin/tkyx examples/foreign_go_demo/verify_foreign_go.tkyx; else echo "Skipping Go demo (requires Go)"; fi`,
 ].join('; ')
 
 const docsApiScript = [
@@ -139,7 +142,7 @@ export default defineConfig({
       },
       'check:compat': {
         cache: {
-          env: ['TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
           input: [
             'docs/COMPATIBILITY.md',
             'docs/compatibility/**',
@@ -160,7 +163,7 @@ export default defineConfig({
       },
       'check:prove': {
         cache: {
-          env: ['TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
           input: [
             'tky.mod',
             'cmd/**',
@@ -185,7 +188,7 @@ export default defineConfig({
       },
       'check:tky': {
         cache: {
-          env: ['TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
           input: [
             'tky.mod',
             'cmd/**',

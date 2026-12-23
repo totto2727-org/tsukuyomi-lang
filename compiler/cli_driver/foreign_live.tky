@@ -1,0 +1,143 @@
+-- A manifest groups native inputs that may call each other. Select the group
+-- when a reachable foreign declaration is owned by that package, even if the
+-- actual call is emitted by an importing package.
+fn ownsLiveNativeSymbol : String -> List @typ.ForeignFnInfo -> Int -> MutableMap String Int -> Bool with { Mut }
+fn ownsLiveNativeSymbol owner decls i symbols =
+  if i < 0 || i >= @list.len decls then false
+  else
+    let d = @list.at decls i
+    let live =
+      match d.abi with
+        | @syn.AbiC -> @mutableMap.has symbols d.symbol
+        | @syn.AbiRust -> @mutableMap.has symbols d.symbol
+        | @syn.AbiGo -> @mutableMap.has symbols (@mir.goCShimSymbol owner d.name)
+        | @syn.AbiSwift -> @mutableMap.has symbols ("swift:" ++ d.symbol)
+        | @syn.AbiKotlin -> @mutableMap.has symbols ("kotlin:" ++ d.symbol)
+        | _ -> false
+    live || ownsLiveNativeSymbol owner decls (i + 1) symbols
+
+fn indexNativeOwners : List @typ.CheckedPkg -> Int -> MutableMap String Int -> MutableMap String Bool -> Unit with { Mut }
+fn indexNativeOwners pkgs i symbols owners =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    -- A main manifest may supply archives for imported declarations only
+    -- even when there is no local foreign declaration to own them.
+    let decls = @map.values p.foreignFns
+    let _ =
+      if (p.isMain && @list.len decls == 0) || ownsLiveNativeSymbol p.path decls 0 symbols then @mutableMap.set owners p.path true
+      else ()
+    indexNativeOwners pkgs (i + 1) symbols owners
+
+-- Use a lexical key to deduplicate shared libraries across sibling packages.
+-- Keep the first resolved path for the compiler and linker.
+fn nativePathSegments : List String -> Int -> MutableArray String -> Unit with { Mut }
+fn nativePathSegments parts i stack =
+  if i < 0 || i >= @list.len parts then ()
+  else
+    let part = @list.at parts i
+    let n = @mutableArray.len stack
+    let _ =
+      if part == "" || part == "." then ()
+      else if part == ".." && n > 0 && @mutableArray.at stack (n - 1) != ".." then
+        let _ = @mutableArray.pop stack
+        ()
+      else @mutableArray.push stack part
+    nativePathSegments parts (i + 1) stack
+
+fn addLiveInputPaths : String -> List String -> Int -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
+fn addLiveInputPaths dir paths i seen out =
+  if i < 0 || i >= @list.len paths then ()
+  else
+    let path = @list.at paths i
+    let full = if @str.startsWith path "/" then path else dir ++ "/" ++ path
+    let stack = @mutableArray.new ()
+    let _ = nativePathSegments (@str.split full "/") 0 stack
+    let buf = @mutableBuffer.new ()
+    let _ = if @str.startsWith full "/" then @mutableBuffer.pushStr buf "/" else ()
+    let _ = joinListLoop (@mutableArray.toList stack) 0 (@mutableArray.len stack) "/" buf
+    let key = @mutableBuffer.toString buf
+    let _ =
+      if @mutableMap.has seen key then ()
+      else
+        let _ = @mutableMap.set seen key true
+        @mutableArray.push out full
+    addLiveInputPaths dir paths (i + 1) seen out
+
+fn collectLiveLibraries : List @pkg.PackageInfo -> Int -> MutableMap String Bool -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
+fn collectLiveLibraries pkgs i owners seen libs =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ = if @mutableMap.has owners p.path then addLiveInputPaths p.dir p.nativeLibs 0 seen libs else ()
+    collectLiveLibraries pkgs (i + 1) owners seen libs
+
+fn indexLiveHostSymbols : @mir.MirProgram -> Int -> MutableMap String Int -> Unit with { Mut }
+fn indexLiveHostSymbols prog i symbols =
+  let j = i - @list.len prog.swiftForeignDecls
+  if i < 0 || j >= @list.len prog.kotlinForeignDecls then ()
+  else
+    let _ =
+      if i < @list.len prog.swiftForeignDecls then @mutableMap.set symbols ("swift:" ++ (@list.at prog.swiftForeignDecls i).exportName) 1
+      else if j >= 0 && j < @list.len prog.kotlinForeignDecls then @mutableMap.set symbols ("kotlin:" ++ (@list.at prog.kotlinForeignDecls j).exportName) 1
+      else ()
+    indexLiveHostSymbols prog (i + 1) symbols
+
+fn validateLiveLibraries : List String -> Int -> Unit ! [IoError] with { Fs }
+fn validateLiveLibraries libs i =
+  if i < 0 || i >= @list.len libs then ()
+  else
+    let _ = checkNativeArtifact "native_libs (set TKY_NATIVE_LIB_DIR)" (@list.at libs i)
+    validateLiveLibraries libs (i + 1)
+
+fn nativeLinkLibraries : NativeInputs -> @pkg.WorkspaceGraph -> @typ.CheckedWorkspace -> @mir.MirProgram -> String -> Bool -> List String ! [IoError] with { Fs, Env, Mut }
+fn nativeLinkLibraries inputs graph checked prog triple appKit =
+  let symbols = @mutableMap.new ()
+  let _ = indexLiveForeignSyms prog.foreignDecls 0 (@list.len prog.foreignDecls) symbols
+  let _ = indexLiveHostSymbols prog 0 symbols
+  let owners = @mutableMap.new ()
+  let _ = indexNativeOwners checked.packages 0 symbols owners
+  let libs = @mutableArray.new ()
+  let _ = collectLiveLibraries graph.packages 0 owners (@mutableMap.new ()) libs
+  let _ = validateLiveLibraries (@mutableArray.toList libs) 0
+  let _ = appendStrings inputs.extras 0 (@list.len inputs.extras) libs
+  let swift = @list.len prog.swiftForeignDecls > 0
+  let kotlin = @list.len prog.kotlinForeignDecls > 0
+  let go = @list.len (collectLiveGoDecls checked prog) > 0
+  let _ =
+    if (swift || kotlin || go) && @mutableArray.len libs == 0 then
+      raise (IoError { message = "missing foreign glue: run tky build --emit-bindings DIR, compile the bindings externally and set TKY_NATIVE_LIBS" })
+    else ()
+  let darwin = @cache.isDarwinTriple triple
+  let _ =
+    if @list.len prog.tsForeignDecls > 0 then
+      let _ = @mutableArray.push libs (requiredIbexLib ())
+      let _ = @mutableArray.push libs "-lm"
+      if darwin then @mutableArray.push libs "-liconv" else ()
+    else ()
+  let _ =
+    if go then
+      let flags = @foreign_go.platformLinkFlags (if darwin then "darwin" else "linux")
+      appendStrings (@array.toList flags) 0 (@array.len flags) libs
+    else ()
+  let _ =
+    if swift then
+      let swiftDir = @env.getOr "TKY_SWIFT_LIB_DIR" ""
+      let _ = if swiftDir != "" then @mutableArray.push libs ("-L" ++ swiftDir) else ()
+      let _ = if darwin then appendStrings ["-Wl,-rpath,/usr/lib/swift", "-framework", "Foundation"] 0 3 libs else ()
+      if appKit then appendStrings ["-framework", "AppKit"] 0 2 libs else ()
+    else ()
+  let _ =
+    if kotlin then
+      if darwin then @mutableArray.push libs "-dynamiclib"
+      else @mutableArray.push libs "-shared"
+    else ()
+  @mutableArray.toList libs
+
+fn linkNativeObjects : ResolvedToolchain -> String -> MutableArray String -> List String -> String -> String -> Unit ! [IoError] with { Fs, Proc, @cache.CacheOs, Mut }
+fn linkNativeObjects tc triple args libs rtLib bin =
+  let _ = appendStrings libs 0 (@list.len libs) args
+  let _ = appendTargetLinkFlags triple libs args
+  let _ = appendStrings [rtLib, "-lpthread"] 0 2 args
+  let _ = appendPostRtLinkFlags triple args
+  linkCcAtomic tc (@mutableArray.toList args) bin "native link failed (check prebuilt foreign glue in TKY_NATIVE_LIBS and native_libs)"

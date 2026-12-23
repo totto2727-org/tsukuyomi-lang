@@ -1,0 +1,133 @@
+-- Object and archive inputs are supplied by the host build. Their ordered
+-- content signatures invalidate linking independently from per-package MIR.
+record NativeInputs {
+  extras : List String,
+  layout : String,
+  ts : String,
+  linkSalt : String
+}
+
+fn checkNativeArtifact : String -> String -> Unit ! [IoError] with { Fs }
+fn checkNativeArtifact label path =
+  if not (@str.endsWith path ".o" || @str.endsWith path ".a") then
+    raise (IoError { message = label ++ " requires prebuilt .o or .a files: " ++ path })
+  else if not (@fs.exists path) || @fs.isDir path then
+    raise (IoError { message = "missing " ++ label ++ " artifact: " ++ path })
+  else ()
+
+fn checkNativeExtras : List String -> Int -> Unit ! [IoError] with { Fs }
+fn checkNativeExtras paths i =
+  if i < 0 || i >= @list.len paths then ()
+  else
+    let path = @list.at paths i
+    if not (@str.startsWith path "/") then
+      raise (IoError { message = "TKY_NATIVE_LIBS expects colon-separated absolute .o/.a paths: " ++ path })
+    else
+      let _ = checkNativeArtifact "TKY_NATIVE_LIBS" path
+      checkNativeExtras paths (i + 1)
+
+fn requiredNativeExtras : Unit -> List String ! [IoError] with { Fs, Env }
+fn requiredNativeExtras () =
+  let raw = @env.getOr "TKY_NATIVE_LIBS" ""
+  let paths = if raw == "" then [] else @str.split raw ":"
+  let _ = checkNativeExtras paths 0
+  paths
+
+fn requiredIbexLib : Unit -> String ! [IoError] with { Fs, Env }
+fn requiredIbexLib () =
+  let dir = @env.getOr "TKY_NATIVE_LIB_DIR" ""
+  if not (@str.startsWith dir "/") then
+    raise (IoError { message = "foreign ts requires TKY_NATIVE_LIB_DIR containing libtky_ibex.a" })
+  else
+    let path = dir ++ "/libtky_ibex.a"
+    let _ = checkNativeArtifact "foreign ts (TKY_NATIVE_LIB_DIR)" path
+    path
+
+fn nativeExtraSignatures : List String -> Int -> MutableBuffer -> Unit ! [IoError] with { Mut, @cache.CacheOs }
+fn nativeExtraSignatures paths i buf =
+  if i < 0 || i >= @list.len paths then ()
+  else
+    let path = @list.at paths i
+    let sig = @cache.fileContentSig path ""
+    if sig == "" then raise (IoError { message = "cannot hash TKY_NATIVE_LIBS input " ++ path })
+    else
+      let _ = @mutableBuffer.pushStr buf ("|" ++ sig)
+      nativeExtraSignatures paths (i + 1) buf
+
+fn scanBridgeTokens : List @syn.Token -> Int -> String -> String -> MutableMap String String -> Unit with { Mut, @cache.CacheOs }
+fn scanBridgeTokens tokens i dir state inputs =
+  if i < 0 || i >= @list.len tokens then ()
+  else
+    let next =
+      match (@list.at tokens i).kind with
+        | @syn.TKwForeign -> "abi"
+        | @syn.TLower name ->
+          if state == "decl-name" then
+            let _ = @mutableMap.set inputs "layout" (@mutableMap.getOr inputs "layout" "" ++ "|" ++ name)
+            ""
+          else if state == "abi" then name
+          else if name == "async" || name == "sync" then state
+          else ""
+        | @syn.TKwFn -> if state == "decl" then "decl-name" else ""
+        | @syn.TStr path ->
+          let _ =
+            if state == "ts" then
+              let full = if @str.startsWith path "/" then path else dir ++ "/" ++ path
+              let sig = @cache.fileContentSig full ""
+              @mutableMap.set inputs state (@mutableMap.getOr inputs state "" ++ "|" ++ path ++ "|" ++ sig)
+            else ()
+          if state == "ts" || state == "swift" || state == "kotlin" then
+            let _ = @mutableMap.set inputs "layout" (@mutableMap.getOr inputs "layout" "" ++ "|" ++ state)
+            "decl"
+          else if state == "decl" then "decl"
+          else ""
+        | _ -> ""
+    scanBridgeTokens tokens (i + 1) dir next inputs
+
+fn scanBridgeFiles : List String -> Int -> String -> MutableMap String String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
+fn scanBridgeFiles files i dir contents inputs =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let file = @list.at files i
+    let src =
+      if @mutableMap.has contents file then @mutableMap.getOr contents file ""
+      else
+        let raw = @fs.readFile file
+        let _ = @mutableMap.set contents file raw
+        raw
+    let _ =
+      if @str.contains src "foreign" && (@str.contains src "ts" || @str.contains src "swift" || @str.contains src "kotlin" || @str.contains src "go") then
+        let (tokens, _) = @syn.lexSourceRecoverWithFile file src
+        scanBridgeTokens tokens 0 dir "" inputs
+      else ()
+    scanBridgeFiles files (i + 1) dir contents inputs
+
+fn scanBridgePkgs : List @pkg.PackageInfo -> Int -> MutableMap String String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, @cache.CacheOs }
+fn scanBridgePkgs pkgs i contents inputs =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ = if @list.len p.cSources > 0 then raise (IoError { message = "c_sources is unsupported in " ++ p.path ++ ", supply prebuilt native_libs instead" }) else ()
+    let _ = scanBridgeFiles p.sourceFiles 0 p.dir contents inputs
+    scanBridgePkgs pkgs (i + 1) contents inputs
+
+fn nativeInputs : Bool -> String -> String -> @pkg.WorkspaceGraph -> MutableMap String String -> NativeInputs ! [IoError] with { Fs, Env, Mut, @cache.CacheOs }
+fn nativeInputs isWasm dir target graph contents =
+  if isWasm then NativeInputs { extras = [], layout = "", ts = "", linkSalt = "" }
+  else
+    let extras = requiredNativeExtras ()
+    let buf = @mutableBuffer.new ()
+    let _ = nativeExtraSignatures extras 0 buf
+    let inputs = @mutableMap.new ()
+    let _ = scanBridgePkgs graph.packages 0 contents inputs
+    let ts = @mutableMap.getOr inputs "ts" ""
+    let ibexDir = @env.getOr "TKY_NATIVE_LIB_DIR" ""
+    let ibex =
+      if ts == "" || ibexDir == "" then ""
+      else @cache.fileContentSig (ibexDir ++ "/libtky_ibex.a") ""
+    let tsHeader = if ts == "" then "" else @cache.fileContentSig (findIbexDir dir ++ "/include/tky_ibex_bridge.h") ""
+    let linkSalt = target ++ "|" ++ @mutableBuffer.toString buf ++ "|" ++ ibex ++ "|" ++ @env.getOr "TKY_SWIFT_LIB_DIR" ""
+    NativeInputs {
+      extras = extras, layout = @mutableMap.getOr inputs "layout" "",
+      ts = ts ++ tsHeader, linkSalt = @cache.hashString linkSalt
+    }

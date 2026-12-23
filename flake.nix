@@ -30,10 +30,19 @@
         tsukuyomi = final.callPackage ./package.nix { };
       };
 
-      packages = forAllSystems (pkgs: {
-        tsukuyomi = pkgs.tsukuyomi;
-        default = pkgs.tsukuyomi;
-      });
+      packages = forAllSystems (
+        pkgs:
+        {
+          bridges = pkgs.tsukuyomi.bridgeBundle;
+          tsukuyomi = pkgs.tsukuyomi;
+          default = pkgs.tsukuyomi;
+        }
+        // (import ./nix/examples.nix {
+          inherit pkgs;
+          tky = pkgs.tsukuyomi;
+          bridges = pkgs.tsukuyomi.passthru.bridgeBundle;
+        })
+      );
 
       apps = forAllSystems (pkgs: rec {
         tky = {
@@ -50,19 +59,34 @@
       });
 
       devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = [
-            pkgs.clang
-            pkgs.rustc
-            pkgs.cargo
-            pkgs.wasmtime
-            pkgs.binaryen
-            pkgs.wasm-tools
-            pkgs.go
-            pkgs.nodejs
-            pkgs.pnpm
-          ];
-        };
+        default =
+          let
+            bridges = pkgs.tsukuyomi.bridgeBundle;
+          in
+          pkgs.mkShell {
+            TKY_IBEX_BRIDGE_DIR = "${bridges}";
+            TKY_NATIVE_LIB_DIR = "${bridges}/lib";
+            TKY_RT_INCLUDE_DIR = "${bridges}/include";
+            TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
+            TKY_CRANELIFT_EMIT_BIN = "${bridges}/bin/tky-cranelift-emit";
+            TKY_WASMTIME_RUN_BIN = "${bridges}/bin/tky-wasmtime-run";
+            shellHook = ''
+              export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD"
+            '';
+            packages = [
+              bridges
+              pkgs.clang
+              pkgs.libiconv
+              pkgs.rustc
+              pkgs.cargo
+              pkgs.wasmtime
+              pkgs.binaryen
+              pkgs.wasm-tools
+              pkgs.go
+              pkgs.nodejs
+              pkgs.pnpm
+            ];
+          };
       });
     };
 }

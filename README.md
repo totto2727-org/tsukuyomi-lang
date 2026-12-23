@@ -142,6 +142,10 @@ nix profile install github:totto2727-org/tsukuyomi-lang
 }
 ```
 
+### Native bridge builds
+
+Run `nix build .#bridges --out-link _build/bridges` to prepare the host runtime, bridge archives, objects, headers and helper binaries. The flake dev shell and installed compiler set the corresponding paths. See [the native build instructions](nix/README.md) for the binding and linking steps.
+
 ## API
 
 ### `tky`
@@ -157,7 +161,7 @@ tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/core_sync_app
 
 ### `tkyx`
 
-Single-file script and tool runner using `#!/usr/bin/env tkyx` and `---` frontmatter (`import`, `deps`, `link`, `c_sources`, `native_libs`).
+Single-file script and tool runner using `#!/usr/bin/env tkyx` and `---` frontmatter (`import`, `deps`, `link`, `native_libs`).
 
 ```bash
 tkyx --help

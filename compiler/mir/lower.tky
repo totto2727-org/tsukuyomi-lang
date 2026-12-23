@@ -3819,7 +3819,8 @@ fn collectPkgForeigns ctx pkg names i n =
             if @str.startsWith ff.modulePath "/" then ff.modulePath
             else if @str.startsWith ff.modulePath "./" then pkg.dir ++ "/" ++ @str.sliceClamped ff.modulePath 2 (@str.len ff.modulePath)
             else pkg.dir ++ "/" ++ ff.modulePath
-          let tsSrc = @fs.readFile fullPath
+          -- Materialize TypeScript only after reachability is known.
+          let tsSrc = fullPath
           let declId = @mutableArray.len ctx.tsForeignDecls
           let capKeys = @map.keys ff.effects.caps
           let allowed = collectTsCaps ctx ff.effects.caps capKeys 0 (@list.len capKeys) (@mutableArray.new ())
@@ -4402,11 +4403,9 @@ pub fn synthesizeMainEntryFn rawMain mainArgCount =
     simdLocalTys = []
   }
 
-pub fn lowerSinglePackage :
-  @typ.CheckedWorkspace -> @typ.CheckedPkg -> Bool -> MutableMap String Int -> MutableMap String MirFnFastMeta ->
-  PkgMirUnit ! [IoError] with { Fs, Mut }
-pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
-  let ctx = LowerCtx {
+fn newUnitCtx : @typ.CheckedWorkspace -> Int -> Bool -> MutableMap String Int -> LowerCtx with { Mut }
+fn newUnitCtx ws pid wsHasMain mainDirectImports =
+  LowerCtx {
     ws = ws,
     closures = @mutableArray.new (),
     foreignDecls = @mutableArray.new (),
@@ -4434,8 +4433,52 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
     seenMono = @mutableMap.new (),
     implMonoQueue = @mutableArray.new (),
     seenImplMono = @mutableMap.new (),
-    unitPid = pkg.pkgId
+    unitPid = pid
   }
+
+pub(all) record NativeBridges {
+  program : MirProgram,
+  tsIds : MutableMap String Int,
+  swiftIds : MutableMap String Int,
+  kotlinIds : MutableMap String Int
+}
+
+fn collectBridgePackages : LowerCtx -> List @typ.CheckedPkg -> Int -> Unit ! [IoError] with { Fs, Mut }
+fn collectBridgePackages ctx pkgs i =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let names = p.foreignFnNames
+    let _ = collectPkgForeigns ctx p names 0 (@list.len names)
+    collectBridgePackages ctx pkgs (i + 1)
+
+pub fn collectNativeBridgeProgram : @typ.CheckedWorkspace -> NativeBridges ! [IoError] with { Fs, Mut }
+pub fn collectNativeBridgeProgram ws =
+  let ctx = newUnitCtx ws (-1) true (@mutableMap.new ())
+  let _ = collectBridgePackages ctx ws.packages 0
+  NativeBridges {
+    tsIds = ctx.tsForeignIds, swiftIds = ctx.swiftForeignIds, kotlinIds = ctx.kotlinForeignIds,
+    program = MirProgram {
+      moduleName = ws.moduleName, functions = [], closures = [], exports = [],
+      foreignDecls = @mutableArray.toList ctx.foreignDecls,
+      tsForeignDecls = @mutableArray.toList ctx.tsForeignDecls,
+      swiftForeignDecls = @mutableArray.toList ctx.swiftForeignDecls,
+      kotlinForeignDecls = @mutableArray.toList ctx.kotlinForeignDecls,
+      cSources = [], nativeLibs = [], entryFn = "tky_entry_main"
+    }
+  }
+
+pub fn lowerSinglePackage :
+  @typ.CheckedWorkspace -> @typ.CheckedPkg -> Bool -> MutableMap String Int -> MutableMap String MirFnFastMeta ->
+  PkgMirUnit ! [IoError] with { Fs, Mut }
+pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
+  lowerPackageWithBridges ws pkg wsHasMain mainDirectImports accumFastFns None
+
+pub fn lowerPackageWithBridges :
+  @typ.CheckedWorkspace -> @typ.CheckedPkg -> Bool -> MutableMap String Int -> MutableMap String MirFnFastMeta ->
+  Option NativeBridges -> PkgMirUnit ! [IoError] with { Fs, Mut }
+pub fn lowerPackageWithBridges ws pkg wsHasMain mainDirectImports accumFastFns bridges =
+  let ctx = newUnitCtx ws pkg.pkgId wsHasMain mainDirectImports
   let allFnsVec = @mutableArray.new ()
   let cSrcs = @mutableArray.new ()
   let nLibs = @mutableArray.new ()
@@ -4444,7 +4487,14 @@ pub fn lowerSinglePackage ws pkg wsHasMain mainDirectImports accumFastFns =
       let _ = pushAllStrs pkg.cSources 0 (@list.len pkg.cSources) cSrcs
       pushAllStrs pkg.nativeLibs 0 (@list.len pkg.nativeLibs) nLibs
     else ()
-  let _ = collectPkgForeigns ctx pkg pkg.foreignFnNames 0 (@list.len pkg.foreignFnNames)
+  let _ =
+    match bridges with
+      | None -> collectPkgForeigns ctx pkg pkg.foreignFnNames 0 (@list.len pkg.foreignFnNames)
+      | Some bs ->
+        let _ = copyIntKeys bs.tsIds (@mutableMap.keys bs.tsIds) 0 (@list.len (@mutableMap.keys bs.tsIds)) ctx.tsForeignIds
+        let _ = copyIntKeys bs.swiftIds (@mutableMap.keys bs.swiftIds) 0 (@list.len (@mutableMap.keys bs.swiftIds)) ctx.swiftForeignIds
+        let _ = copyIntKeys bs.kotlinIds (@mutableMap.keys bs.kotlinIds) 0 (@list.len (@mutableMap.keys bs.kotlinIds)) ctx.kotlinForeignIds
+        collectUnitNativeForeigns ctx pkg pkg.foreignFnNames 0
   let _ = lowerPkgRefinements ctx pkg pkg.refinementNames 0 (@list.len pkg.refinementNames) allFnsVec
   let _ = lowerPkgSchemas ctx pkg allFnsVec
   let _ = lowerPkgLayers ctx pkg pkg.layerNames 0 (@list.len pkg.layerNames) allFnsVec
@@ -4607,7 +4657,7 @@ pub fn assembleMirProgram ws units mode =
   let dceProg = eliminateDeadCode rawProg keepExports
   (dceProg, MirOptMeta { fastFns = fastFns })
 
-fn finalizeMirProgram : @typ.CheckedWorkspace -> LowerCtx -> MirProgram -> Bool -> (MirProgram, MirOptMeta) with { Mut }
+fn finalizeMirProgram : @typ.CheckedWorkspace -> LowerCtx -> MirProgram -> Bool -> (MirProgram, MirOptMeta) ! [IoError] with { Fs, Mut }
 fn finalizeMirProgram ws ctx rawProg keepExports =
   let dceProg1 = eliminateDeadCode rawProg keepExports
   let inlinedProg = inlineSmallPureMir dceProg1
@@ -4626,7 +4676,7 @@ fn finalizeMirProgram ws ctx rawProg keepExports =
     functions = dceProg.functions,
     closures = dceProg.closures,
     foreignDecls = dceProg.foreignDecls,
-    tsForeignDecls = dceProg.tsForeignDecls,
+    tsForeignDecls = readLiveTs dceProg.tsForeignDecls 0 (@mutableArray.new ()),
     swiftForeignDecls = dceProg.swiftForeignDecls,
     kotlinForeignDecls = dceProg.kotlinForeignDecls,
     exports = dceProg.exports,
@@ -4649,7 +4699,7 @@ fn lowerTestBatchesLoop :
   List MirFn -> List MirClosureFn -> List MirForeignDecl ->
   List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl ->
   List MirExport -> List MirRefiDecoderInfo -> List String -> List String ->
-  Int -> Int -> Int -> Int -> MutableArray (MirProgram, MirOptMeta) -> Unit ! [IoError] with { Mut }
+  Int -> Int -> Int -> Int -> MutableArray (MirProgram, MirOptMeta) -> Unit ! [IoError] with { Fs, Mut }
 fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs start batchSize total batchIdx out =
   if start >= total then ()
   else
@@ -5423,3 +5473,16 @@ fn insertPerceusReleases prog =
 
 pub fn lowerWorkspace : @typ.CheckedWorkspace -> MirProgram ! [IoError] with { Fs, Mut }
 pub fn lowerWorkspace ws = lowerWorkspaceWithMode ws ModeMain
+
+fn collectUnitNativeForeigns : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Unit with { Mut }
+fn collectUnitNativeForeigns ctx pkg names i =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let ff = @map.getOr pkg.foreignFns (@list.at names i) (dummyForeign ())
+    let _ =
+      match ff.abi with
+        | @syn.AbiSwift -> ()
+        | @syn.AbiKotlin -> ()
+        | @syn.AbiTs -> ()
+        | _ -> registerNativeForeign ctx (nativeForeignSymbol pkg.path ff) ff
+    collectUnitNativeForeigns ctx pkg names (i + 1)

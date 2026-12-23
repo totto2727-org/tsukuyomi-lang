@@ -416,8 +416,16 @@ fn appendContentSigs buf paths i n memoDir =
 pub fn computeCompilerIdWithCacheOs : String -> String -> String -> String -> String -> String -> String ! [IoError] with { Fs, Env, CacheOs }
 pub fn computeCompilerIdWithCacheOs dir tkyBinHint rtLib extraToolPath target memoDir =
   let envId = @env.getOr "TKY_COMPILER_ID" ""
+  -- The caller resolves TKY_RT_LIB_PATH. Hash the linked bytes without
+  -- metadata memoization, including when the compiler ID is overridden.
+  let runtime =
+    if rtLib == "" then ""
+    else
+      let sig = fileContentSig rtLib ""
+      if sig == "" then raise (IoError { message = "cannot hash runtime library " ++ rtLib })
+      else sig
   if @str.len envId > 0 then
-    hashString envId
+    hashString (hashString envId ++ "|" ++ runtime)
   else
     let envTky = @env.getOr "TKY_BIN" ""
     let selfExe = selfExePath ()
@@ -431,12 +439,13 @@ pub fn computeCompilerIdWithCacheOs dir tkyBinHint rtLib extraToolPath target me
     ] 0 6
     @mut.withLocalMut (\() ->
       let pathVec = @mutableArray.new ()
-      let _ = collectExistingPaths [compilerBin, rtLib, extraToolPath] 0 3 pathVec
+      let _ = collectExistingPaths [compilerBin, extraToolPath] 0 2 pathVec
       let paths = @mutableArray.toList pathVec
       let buf = @mutableBuffer.new ()
       let _ = @mutableBuffer.pushStr buf "tky-cache-v2|"
       let _ = @mutableBuffer.pushStr buf target
       let _ = @mutableBuffer.pushByte buf 124
+      let _ = pushTagged buf "runtime" runtime
       let _ = appendContentSigs buf paths 0 (@list.len paths) memoDir
       hashString (@mutableBuffer.toString buf))
 
@@ -584,28 +593,45 @@ fn hashSourceFilesCached buf files i n fileContents =
         pushTagged buf "src_missing" rel
     hashSourceFilesCached buf files (i + 1) n fileContents
 
-fn hashCSources : MutableBuffer -> String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs, Mut }
-fn hashCSources buf pkgDir cSrcs i n =
-  if i < 0 || i >= n || i >= @list.len cSrcs then
-    ()
+fn collectNativeLibSigs : MutableMap String String -> String -> List String -> Int -> Unit ! [IoError] with { Fs, Mut, CacheOs }
+fn collectNativeLibSigs sigs dir libs i =
+  if i < 0 || i >= @list.len libs then ()
   else
-    let cs = @list.at cSrcs i
-    let full = if @str.startsWith cs "/" then cs else pkgDir ++ "/" ++ cs
-    let _ = pushTagged buf "csrc_path" cs
+    let lib = @list.at libs i
+    let path = if @str.startsWith lib "/" then lib else dir ++ "/" ++ lib
     let _ =
-      if @fs.exists full then
-        pushTagged buf "csrc" (@fs.readFile full)
-      else
-        pushTagged buf "csrc_missing" cs
-    hashCSources buf pkgDir cSrcs (i + 1) n
+      if not (@mutableMap.has sigs path) && @fs.exists path then
+        -- Re-read bytes even if the native file retained its size and mtime.
+        let sig = fileContentSig path ""
+        if sig == "" then raise (IoError { message = "cannot hash native library " ++ path })
+        else @mutableMap.set sigs path sig
+      else ()
+    collectNativeLibSigs sigs dir libs (i + 1)
 
-fn hashNativeLibs : MutableBuffer -> List String -> Int -> Int -> Unit with { Mut }
-fn hashNativeLibs buf libs i n =
+fn collectPackageNativeLibs : MutableMap String String -> List @pkg.PackageInfo -> Int -> Unit ! [IoError] with { Fs, Mut, CacheOs }
+fn collectPackageNativeLibs sigs packages i =
+  if i < 0 || i >= @list.len packages then ()
+  else
+    let p = @list.at packages i
+    let _ = collectNativeLibSigs sigs p.dir p.nativeLibs 0
+    collectPackageNativeLibs sigs packages (i + 1)
+
+fn hashNativeLibs : MutableBuffer -> MutableMap String String -> String -> List String -> Int -> Int -> Unit ! [IoError] with { Fs, Mut }
+fn hashNativeLibs buf sigs pkgDir libs i n =
   if i < 0 || i >= n || i >= @list.len libs then
     ()
   else
-    let _ = pushTagged buf "nlib" (@list.at libs i)
-    hashNativeLibs buf libs (i + 1) n
+    let lib = @list.at libs i
+    let _ = pushTagged buf "nlib" lib
+    let path = if @str.startsWith lib "/" then lib else pkgDir ++ "/" ++ lib
+    let _ =
+      if @mutableMap.has sigs path then pushTagged buf "native_file" (@mutableMap.getOr sigs path "")
+      else if @fs.exists path then
+        let sig = pureFileContentSig path ""
+        if sig == "" then raise (IoError { message = "cannot hash native library " ++ path })
+        else pushTagged buf "native_file" sig
+      else pushTagged buf "native_file_missing" lib
+    hashNativeLibs buf sigs pkgDir libs (i + 1) n
 
 fn hashImportHashes : MutableBuffer -> List @pkg.ImportSpec -> MutableMap String String -> Int -> Int -> Unit with { Mut }
 fn hashImportHashes buf imps pkgHashes i n =
@@ -626,18 +652,19 @@ fn hashStdHashes buf stds i n =
     hashStdHashes buf stds (i + 1) n
 
 fn planPackages :
+  MutableMap String String ->
   String -> String -> String -> String -> String -> String -> Bool -> Bool ->
   List @pkg.PackageInfo -> Int -> Int ->
   MutableMap String String -> MutableArray String -> MutableArray PkgCacheEntry -> MutableMap String String ->
   (Int, Int) ! [IoError] with { Fs, Mut }
-fn planPackages dir pkgMarkerDir compilerId target triple backend emitHeader noCache pkgs i n pkgHashes stdHashes entriesOut fileContents =
+fn planPackages sigs dir pkgMarkerDir compilerId target triple backend emitHeader noCache pkgs i n pkgHashes stdHashes entriesOut fileContents =
   if i < 0 || i >= n || i >= @list.len pkgs then
     (0, 0)
   else
     let p = @list.at pkgs i
     let normTriple = normalizeTriple triple
     let buf = @mutableBuffer.new ()
-    let _ = pushTagged buf "v" "tky-pkg-v2"
+    let _ = pushTagged buf "v" "tky-pkg-v3"
     let _ = pushTagged buf "cid" compilerId
     let _ = pushTagged buf "target" target
     let _ = pushTagged buf "triple" normTriple
@@ -671,8 +698,7 @@ fn planPackages dir pkgMarkerDir compilerId target triple backend emitHeader noC
     let _ = sortRelPairsLoop relPairsVec 1 (@mutableArray.len relPairsVec)
     let sortedRelPairs = @mutableArray.toList relPairsVec
     let _ = hashSourceFilesCached buf sortedRelPairs 0 (@list.len sortedRelPairs) fileContents
-    let _ = hashCSources buf p.dir p.cSources 0 (@list.len p.cSources)
-    let _ = hashNativeLibs buf p.nativeLibs 0 (@list.len p.nativeLibs)
+    let _ = hashNativeLibs buf sigs p.dir p.nativeLibs 0 (@list.len p.nativeLibs)
     let sortedImps = sortImports p.imports
     let _ = hashImportHashes buf sortedImps pkgHashes 0 (@list.len sortedImps)
     let _ =
@@ -693,7 +719,7 @@ fn planPackages dir pkgMarkerDir compilerId target triple backend emitHeader noC
       hit = hit
     })
     let (restCached, restRebuilt) =
-      planPackages dir pkgMarkerDir compilerId target triple backend emitHeader noCache pkgs (i + 1) n pkgHashes stdHashes entriesOut fileContents
+      planPackages sigs dir pkgMarkerDir compilerId target triple backend emitHeader noCache pkgs (i + 1) n pkgHashes stdHashes entriesOut fileContents
     if hit then (restCached + 1, restRebuilt) else (restCached, restRebuilt + 1)
 
 fn hashEntryPairs : MutableBuffer -> List PkgCacheEntry -> Int -> Int -> Unit with { Mut }
@@ -752,8 +778,8 @@ fn checkArtifactOutputsExist artifactFile expectedOutputs =
     else
       false
 
-fn planBuildCacheCore : String -> String -> List @pkg.PackageInfo -> String -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs, Mut }
-fn planBuildCacheCore dir pkgMarkerDir pkgs target triple backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
+fn planBuildCacheCore : MutableMap String String -> String -> String -> String -> List @pkg.PackageInfo -> String -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs, Mut }
+fn planBuildCacheCore sigs linkSalt dir pkgMarkerDir pkgs target triple backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
   let cacheDir = dir ++ "/_build/cache"
   let effMarkerDir = if @str.len pkgMarkerDir > 0 then pkgMarkerDir else cacheDir
   let normTriple = normalizeTriple triple
@@ -762,7 +788,7 @@ fn planBuildCacheCore dir pkgMarkerDir pkgs target triple backend emitHeader com
   let entriesOut = @mutableArray.new ()
   let total = @list.len pkgs
   let (cachedCount, rebuiltCount) =
-    planPackages dir effMarkerDir compilerId target normTriple backend emitHeader noCache pkgs 0 total pkgHashes stdHashes entriesOut fileContents
+    planPackages sigs dir effMarkerDir compilerId target normTriple backend emitHeader noCache pkgs 0 total pkgHashes stdHashes entriesOut fileContents
   let entries = @mutableArray.toList entriesOut
   let artBuf = @mutableBuffer.new ()
   let _ = pushTagged artBuf "v" "tky-art-v1"
@@ -772,10 +798,11 @@ fn planBuildCacheCore dir pkgMarkerDir pkgs target triple backend emitHeader com
   let _ = pushTagged artBuf "backend" backend
   let _ = pushTagged artBuf "hdr" (if emitHeader then "1" else "0")
   let _ = pushTagged artBuf "out" outKey
+  let _ = pushTagged artBuf "link" linkSalt
   let _ = hashEntryPairs artBuf entries 0 (@list.len entries)
   let artifactHash = hashString (@mutableBuffer.toString artBuf)
   let artifactFile = cacheDir ++ "/art_" ++ target ++ "_" ++ backend ++ "_" ++ artifactHash ++ ".json"
-  let lastFile = cacheDir ++ "/last_" ++ target ++ "_" ++ backend ++ "_" ++ hashString outKey ++ ".json"
+  let lastFile = cacheDir ++ "/last_" ++ hashString outKey ++ ".json"
   let lastMatches = (not noCache) && checkLastFileMatches lastFile artifactHash
   let allOutputsExist = lastMatches && checkArtifactOutputsExist artifactFile expectedOutputs
   let fullHit = (not noCache) && rebuiltCount == 0 && allOutputsExist
@@ -792,9 +819,15 @@ fn planBuildCacheCore dir pkgMarkerDir pkgs target triple backend emitHeader com
     entries = entries
   }
 
+pub fn planBuildCacheWithLinkInputs : String -> String -> @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> String -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs, Mut, CacheOs }
+pub fn planBuildCacheWithLinkInputs dir pkgMarkerDir graph target triple backend emitHeader compilerId outKey linkSalt expectedOutputs noCache fileContents =
+  let sigs = @mutableMap.new ()
+  let _ = collectPackageNativeLibs sigs graph.packages 0
+  planBuildCacheCore sigs linkSalt dir pkgMarkerDir graph.packages target triple backend emitHeader compilerId outKey expectedOutputs noCache fileContents
+
 pub fn planBuildCacheWithGlobalAndTriple : String -> String -> @pkg.WorkspaceGraph -> String -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs, Mut }
 pub fn planBuildCacheWithGlobalAndTriple dir pkgMarkerDir graph target triple backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
-  planBuildCacheCore dir pkgMarkerDir graph.packages target triple backend emitHeader compilerId outKey expectedOutputs noCache fileContents
+  planBuildCacheCore (@mutableMap.new ()) "" dir pkgMarkerDir graph.packages target triple backend emitHeader compilerId outKey expectedOutputs noCache fileContents
 
 pub fn planBuildCacheWithGlobal : String -> String -> @pkg.WorkspaceGraph -> String -> String -> Bool -> String -> String -> List String -> Bool -> MutableMap String String -> CachePlan ! [IoError] with { Fs, Mut }
 pub fn planBuildCacheWithGlobal dir pkgMarkerDir graph target backend emitHeader compilerId outKey expectedOutputs noCache fileContents =
@@ -808,7 +841,7 @@ pub fn planBuildCache : String -> @pkg.WorkspaceGraph -> String -> String -> Boo
 pub fn planBuildCache dir graph target backend emitHeader compilerId outKey expectedOutputs noCache =
   let pkgs = graph.packages
   @mut.withLocalMut (\() ->
-    planBuildCacheCore dir (dir ++ "/_build/cache") pkgs target "" backend emitHeader compilerId outKey expectedOutputs noCache (@mutableMap.new ()))
+    planBuildCacheCore (@mutableMap.new ()) "" dir (dir ++ "/_build/cache") pkgs target "" backend emitHeader compilerId outKey expectedOutputs noCache (@mutableMap.new ()))
 
 fn writeMissedEntries : List PkgCacheEntry -> Int -> Int -> String -> String -> String -> Unit ! [IoError] with { Fs }
 fn writeMissedEntries entries i n target backend compilerId =
@@ -837,6 +870,11 @@ fn stringsToJsonArr xs i n out =
   else
     let _ = @mutableArray.push out (@cjson.JStr (@list.at xs i))
     stringsToJsonArr xs (i + 1) n out
+
+-- Planning also serves dry runs. Only actual writers invalidate the output.
+pub fn invalidateBuildOutput : CachePlan -> Unit ! [IoError] with { Fs }
+pub fn invalidateBuildOutput plan =
+  if @fs.exists plan.lastFile then @fs.writeFile plan.lastFile "{}" else ()
 
 pub fn commitBuildCache : String -> CachePlan -> String -> String -> String -> List String -> Unit ! [IoError] with { Fs }
 pub fn commitBuildCache dir plan target backend compilerId outputs =
@@ -1028,16 +1066,6 @@ pub fn mapTripleToZigTarget raw =
       Some (@list.getOr parts 0 "" ++ "-macos")
     else
       None
-
-pub fn computeRuntimeSourceHashWithCacheOs : String -> String -> String with { CacheOs }
-pub fn computeRuntimeSourceHashWithCacheOs incDir memoDir =
-  @mut.withLocalMut (\() ->
-    let buf = @mutableBuffer.new ()
-    let _ = pushTagged buf "v" "tky-rt-src-v1"
-    let _ = pushTagged buf "h" (fileContentSig (incDir ++ "/tky_rt.h") memoDir)
-    let _ = pushTagged buf "c" (fileContentSig (incDir ++ "/tky_rt.c") memoDir)
-    let _ = pushTagged buf "s" (fileContentSig (incDir ++ "/tky_ctx_switch.S") memoDir)
-    hashString (@mutableBuffer.toString buf))
 
 fn pushTaggedList : MutableBuffer -> String -> List String -> Int -> Int -> Unit with { Mut }
 fn pushTaggedList buf tag xs i n =
