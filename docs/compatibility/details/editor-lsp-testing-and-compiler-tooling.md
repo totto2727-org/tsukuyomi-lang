@@ -143,7 +143,7 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 
 #### Constraints and Differences
 
-- cmd/tkyx builds via ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx.
+- cmd/tkyx builds via ./_build/bin/tky build --backend c cmd/tkyx -o _build/bin/tkyx.
 
 ### `std/pbt` (`implemented`)
 
@@ -210,7 +210,7 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 | `moonbitlang-core`     | `test`                                 | `a11aff7557b4` | `std/expect`            | `implemented` | -                                                  | Builtin @test plus Effect-typed @expect matchers                                                         |
 | `moonbitstack`         | `moonast`                              | `a542ce95c3fb` | `compiler/syntax`       | `implemented` | -                                                  | AST and annotation-driven codegen live inside compiler/syntax                                            |
 | `moonbitstack`         | `moonctl`                              | `40786d26670e` | `compiler/app_cli`      | `implemented` | -                                                  | Scaffolding/packaging workflow unified into compiler/app_cli                                             |
-| `moonbitstack`         | `moonir`                               | `057885cff118` | `compiler/mir`          | `implemented` | `compiler/mir/compiler_perceus_mir_cow.fsl`        | Tsukuyomi SSA/Perceus MIR with Cranelift/C11/Wasm backends                                               |
+| `moonbitstack`         | `moonir`                               | `057885cff118` | `compiler/mir`          | `implemented` | `compiler/mir/compiler_perceus_mir_cow.fsl`        | Tsukuyomi SSA/Perceus MIR with C11/Wasm backends                                                         |
 | `moonbitstack`         | `moonsmt`                              | `bee9055e7b25` | `compiler/prove`        | `implemented` | -                                                  | Solver ideas inform pure-.tky compiler/prove LIA/SMT roadmap                                             |
 | `moonbitstack`         | `moontest`                             | `147abf0c7abf` | `std/pbt`               | `implemented` | -                                                  | Fixture DI, shrinking, and 4D differential testing reference                                             |
 | `moonbitstack`         | `moonvite`                             | `7b353790f388` | `compiler/app_cli`      | `implemented` | -                                                  | Dev server/hot-reload loop unified into tky dev                                                          |

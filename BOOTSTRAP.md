@@ -16,7 +16,7 @@ The sandbox needs no Git history or network access. A failed Wasm build must nev
 
 ## Native dependencies
 
-[The Nix bridge bundle](nix/README.md) supplies the runtime, native archives, host objects, headers, Cranelift emitter and Wasmtime runner. Each input is a separate derivation. Nix fetches the [pinned Ibex source](docs/REFERENCES.md) for the TypeScript bridge. Local Cargo tests can also use a checkout of that revision under `_build/ibex`.
+[The Nix bridge bundle](nix/README.md) supplies the runtime, native archives, host objects, headers and Wasmtime runner. Each input is a separate derivation. Nix fetches the [pinned Ibex source](docs/REFERENCES.md) for the TypeScript bridge. Local Cargo tests can also use a checkout of that revision under `_build/ibex`.
 
 ## First local build
 
@@ -66,6 +66,14 @@ The standalone E2E check runs this workflow against a temporary multi-package pr
 ```sh
 ./scripts/test_wasm_selfhost.tkyx
 ```
+
+## Exporting compiler arguments
+
+With a compiler supporting argument export, run `tky emit-c cmd/tky seed.c --triple aarch64-unknown-linux-gnu --emit-cc-args cc.args`. Without `--triple`, the driver uses `TKY_TRIPLE`, then the host.
+
+The bootstrap module imports `tky_host` and runs under `tky-wasmtime-run`. Plain `wasmtime run --dir` cannot supply these imports. Give the guest access to the workspace, bridge bundle and output directory. Pass an explicit triple or set `TKY_TRIPLE` to avoid invoking `uname` in the guest.
+
+Each line of `cc.args` is one literal Clang argument. Preserve spaces and argument order when reading it into an array. The list includes the C source, runtime headers, resolved native libraries, runtime archive and platform flags. Supply the optimization level and `-o` yourself. Avoid shell evaluation and response-file expansion. Older seeds can still use plain `emit-c` with the existing explicit link command.
 
 ## Strict two-commit bridge
 

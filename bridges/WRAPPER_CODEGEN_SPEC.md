@@ -530,7 +530,7 @@ Event callbacks flow back to Tsukuyomi through `TkyHostEvent`:
 Zero WebView / WebKit dependencies are permitted in either native host.
 
 Planned CLI `--target` wiring (post-P1 merge):
-- `--target native` (default): C11/Cranelift; links `bridges/swift/` iff `swiftForeignDecls.len > 0`, links `bridges/kotlin/` iff `kotlinForeignDecls.len > 0`.
+- `--target native` (default): C11; links `bridges/swift/` iff `swiftForeignDecls.len > 0`, links `bridges/kotlin/` iff `kotlinForeignDecls.len > 0`.
 - `--target macos-app`: emits `TkyAppKitHost` wiring + `.app` bundle layout with Swift 6 `@MainActor` entry launching `tky_runtime_run` off-main.
 - `--target android`: emits `libtky_<stem>.so` JNI artifact + `dev.tsukuyomi.bridge` JAR/Kotlin sources with `TkyAndroidViewHost` hooks.
 

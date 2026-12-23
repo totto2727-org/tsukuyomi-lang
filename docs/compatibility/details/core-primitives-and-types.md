@@ -128,7 +128,7 @@ Core scalar types, pure Option/Result/Nullable/Nullish ADTs, function combinator
 
 #### Constraints and Differences
 
-- Lowers to unboxed native vectors in C11 (ext_vector_type), Cranelift (128-bit IR with auto-splitting and sret for K > 2), and Wasm (0xFD v128 with multivalue chunks). compiler/simd_opt emits C11/Cranelift/Wasm vector kernels with deterministic scalar tail fallback.
+- Lowers to unboxed native vectors in C11 (ext_vector_type) and Wasm (0xFD v128 with multivalue chunks). compiler/simd_opt emits C11/Wasm vector kernels with deterministic scalar tail fallback.
 
 ### `std/num` (`implemented`)
 

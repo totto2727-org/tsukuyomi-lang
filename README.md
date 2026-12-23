@@ -100,9 +100,9 @@ PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run wi
 ## Key features
 
 - **Effect, Layer, and Scope model**: Row-polymorphic typed errors and capabilities (`A ! E with R`), `capability`, one-shot and tail-resumptive `handle`, `effect layer`, `scoped layer`, `Layer.provideMerge` pipelines, and uninterruptible LIFO `@scope.acquireRelease` finalizers on an M:N stackful fiber runtime.
-- **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, direct Cranelift lowering, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization. Unproven, aliased, or budget-exceeded sites keep full runtime checks.
+- **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization. Unproven, aliased, or budget-exceeded sites keep full runtime checks.
 - **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for typed `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
-- **Cranelift dev default, C11 release, and Wasm 3-target split**: Uses Cranelift by default for fast development builds, C11 for `--release` native builds, and a zero-LLVM WebAssembly encoder split into three explicit targets (`wasm-core` with optional temporary `--asyncify`, `wasm-jspi`, and `wasm-cm`; no `--target wasm` alias). Supports `--emit-js`, `--emit-wit`, `wasm-opt -O3`, and single-file `tky.wasm` execution via Wasmtime.
+- **Native C11 and three Wasm targets**: Uses C11 for both development and release builds, and a zero-LLVM WebAssembly encoder split into three explicit targets (`wasm-core` with optional temporary `--asyncify`, `wasm-jspi`, and `wasm-cm`; no `--target wasm` alias). Supports `--emit-js`, `--emit-wit`, `wasm-opt -O3`, and single-file `tky.wasm` execution via Wasmtime.
 - **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded capability-sandboxed TypeScript runtime), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
 - **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky cf` with local multi-cluster `workerd`, declarative `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
 
@@ -153,11 +153,15 @@ Run `nix build .#bridges --out-link _build/bridges` to prepare the host runtime,
 Core compiler, verifier, formatter, and build CLI. Run `tky build`, `tky run`, `tky check [--fix]`, `tky fmt`, `tky test`, `tky prove`, `tky lsp`, `tky emit-c`, `tky package`, `tky dev`, `tky go-archive --emit-go`, or `tky --schema` for the JSON CLI schema.
 
 ```bash
-tky build --backend cranelift .
+tky build --backend c .
 tky build --release .
 tky build --target wasm-core --asyncify --emit-js examples/wasm_cm_demo/asyncify_demo_app
 tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/core_sync_app
 ```
+
+Native builds accept `--backend c` and `--backend c11`. Development builds and tests use `-O0 -DTKY_RT_STATS=1` without LTO. Test batches reuse cached dependency objects and isolate test-specific code, including white-box tests.
+
+By default, `tky build --release` compiles separate package objects and links them with ThinLTO (`-O3 -flto=thin -DTKY_RT_STATS=0`). Use `tky build --release --single-c .` to compile one C file at `-O3` without LTO. Currently `--single-c` aliases `--no-cache`.
 
 ### `tkyx`
 

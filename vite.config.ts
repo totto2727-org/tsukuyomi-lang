@@ -49,9 +49,8 @@ const tkyEnvPrefix = [
   'if [ -z "$TKY_RT_INCLUDE_DIR" ]; then TKY_RT_INCLUDE_DIR="$PWD/crates/tky-runtime/csrc"; fi',
   'if [ -z "$TKY_RT_LIB_PATH" ]; then TKY_RT_LIB_PATH="$TKY_NATIVE_LIB_DIR/libtky_rt.a"; fi',
   'if [ -z "$TKY_STD_DIR" ]; then TKY_STD_DIR="$PWD/std"; fi',
-  'if [ -z "$TKY_CRANELIFT_EMIT_BIN" ]; then TKY_CRANELIFT_EMIT_BIN="$PWD/_build/bridges/bin/tky-cranelift-emit"; fi',
   'if [ -z "$TKY_WASMTIME_RUN_BIN" ]; then TKY_WASMTIME_RUN_BIN="$PWD/_build/bridges/bin/tky-wasmtime-run"; fi',
-  'export TKY_WASMTIME_RUN_BIN TKY_NATIVE_LIB_DIR TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR TKY_CRANELIFT_EMIT_BIN',
+  'export TKY_WASMTIME_RUN_BIN TKY_NATIVE_LIB_DIR TKY_RT_INCLUDE_DIR TKY_RT_LIB_PATH TKY_STD_DIR',
 ]
 
 const buildTkyCommand = (subcommand: string): string => {
@@ -60,7 +59,7 @@ const buildTkyCommand = (subcommand: string): string => {
 }
 
 const ensureTkyx =
-  'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend cranelift cmd/tkyx -o _build/bin/tkyx; fi'
+  'if [ ! -x "$PWD/_build/bin/tkyx" ]; then ./_build/bin/tky build --backend c cmd/tkyx -o _build/bin/tkyx; fi'
 
 const buildTkyxCommand = (scriptInvocation: string): string => {
   const script = [...tkyEnvPrefix, ensureTkyx, `PATH="$PWD/_build/bin:$PATH" exec ${scriptInvocation}`].join(' && ')
@@ -96,7 +95,7 @@ const docsBuildScript = [
   ...tkyEnvPrefix,
   'rm -rf docs-site/_site',
   './_build/bin/tky build --target wasm-core --emit-js docs-site/search',
-  'TKY_STD_DIR=std ./_build/bin/tky run --backend cranelift docs-site',
+  'TKY_STD_DIR=std ./_build/bin/tky run --backend c docs-site',
   'node docs-site/search/verify.mjs',
   'exec node docs-site/verify_docs_site.mjs',
 ].join(' && ')
@@ -142,7 +141,7 @@ export default defineConfig({
       },
       'check:compat': {
         cache: {
-          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR'],
           input: [
             'docs/COMPATIBILITY.md',
             'docs/compatibility/**',
@@ -163,7 +162,7 @@ export default defineConfig({
       },
       'check:prove': {
         cache: {
-          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR'],
           input: [
             'tky.mod',
             'cmd/**',
@@ -188,7 +187,7 @@ export default defineConfig({
       },
       'check:tky': {
         cache: {
-          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
+          env: ['TKY_NATIVE_LIB_DIR', 'TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR'],
           input: [
             'tky.mod',
             'cmd/**',

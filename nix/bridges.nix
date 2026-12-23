@@ -20,37 +20,28 @@ let
     name: archive:
     let
       runtime = name == "tky-runtime";
-      workspace = runtime || name == "tky-cranelift-bridge";
-      sibling = if runtime then "tky-cranelift-bridge" else "tky-runtime";
       embedded = name == "tky-ibex-bridge";
       tls = name == "tky-tls-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
-      binary =
-        if name == "tky-cranelift-bridge" then
-          "tky-cranelift-emit"
-        else if name == "tky-wasmtime-bridge" then
-          "tky-wasmtime-run"
-        else
-          null;
-      prefix = lib.optionalString workspace "crates/${name}/";
+      binary = if name == "tky-wasmtime-bridge" then "tky-wasmtime-run" else null;
+      prefix = lib.optionalString runtime "crates/${name}/";
     in
     rustPlatform.buildRustPackage {
       pname = name;
       version = "0.3.0";
       src =
-        if workspace then
+        if runtime then
           lib.fileset.toSource {
             root = ../.;
             fileset = lib.fileset.unions [
               ../Cargo.toml
               ../Cargo.lock
               (lib.fileset.fromSource (lib.cleanSource dir))
-              (crate sibling + "/Cargo.toml")
             ];
           }
         else
           lib.cleanSource dir;
-      cargoLock.lockFile = if workspace then ../Cargo.lock else dir + "/Cargo.lock";
+      cargoLock.lockFile = if runtime then ../Cargo.lock else dir + "/Cargo.lock";
       nativeBuildInputs = [
         clang
       ]
@@ -63,22 +54,16 @@ let
       preBuild =
         lib.optionalString tls "unset AWS_LC_SYS_USE_SYSTEM"
         + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
-      postPatch =
-        lib.optionalString workspace ''
-          # Cargo reads every workspace manifest even with -p.
-          mkdir -p crates/${sibling}/src
-          touch crates/${sibling}/src/lib.rs
-        ''
-        + lib.optionalString embedded ''
-          cp -R ${lib.cleanSource ../crates/tky-runtime} ./runtime
-          chmod -R u+w runtime
-          substituteInPlace runtime/Cargo.toml \
-            --replace-fail 'version.workspace = true' 'version = "0.3.0"' \
-            --replace-fail 'edition.workspace = true' 'edition = "2021"'
-          substituteInPlace Cargo.toml \
-            --replace-fail '../../_build/ibex' '${ibex}' \
-            --replace-fail '../tky-runtime' './runtime'
-        '';
+      postPatch = lib.optionalString embedded ''
+        cp -R ${lib.cleanSource ../crates/tky-runtime} ./runtime
+        chmod -R u+w runtime
+        substituteInPlace runtime/Cargo.toml \
+          --replace-fail 'version.workspace = true' 'version = "0.3.0"' \
+          --replace-fail 'edition.workspace = true' 'edition = "2021"'
+        substituteInPlace Cargo.toml \
+          --replace-fail '../../_build/ibex' '${ibex}' \
+          --replace-fail '../tky-runtime' './runtime'
+      '';
       cargoBuildFlags = [
         "-p"
         name
@@ -126,7 +111,6 @@ let
     };
   parts = {
     runtime = rust "tky-runtime" "libtky_rt.a";
-    cranelift = rust "tky-cranelift-bridge" "libtky_cranelift_bridge.a";
     sqlite = rust "tky-sqlite-bridge" "libtky_sqlite_bridge.a";
     uiLayout = rust "tky-ui-layout-bridge" "libtky_ui_layout_bridge.a";
     wasmtime = rust "tky-wasmtime-bridge" "libtky_wasmtime_bridge.a";

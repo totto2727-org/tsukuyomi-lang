@@ -526,7 +526,6 @@ try {
     TKY_RT_INCLUDE_DIR: path.join(repoRoot, 'crates/tky-runtime/csrc'),
     TKY_RT_LIB_PATH: path.join(repoRoot, 'target/release/libtky_rt.a'),
     TKY_STD_DIR: path.join(repoRoot, 'std'),
-    TKY_CRANELIFT_EMIT_BIN: path.join(repoRoot, 'target/release/tky-cranelift-emit'),
   }
 
   runCommand(tkyBin, ['build', '--target', 'wasm', demoDir], 'build wasm_tail_opt_demo', buildEnv)

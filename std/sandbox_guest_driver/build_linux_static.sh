@@ -18,7 +18,6 @@ fi
 export TKY_STD_DIR="$REPO_ROOT/std"
 export TKY_RT_INCLUDE_DIR="$REPO_ROOT/crates/tky-runtime/csrc"
 export TKY_RT_LIB_PATH="$REPO_ROOT/target/release/libtky_rt.a"
-export TKY_CRANELIFT_EMIT_BIN="$REPO_ROOT/target/release/tky-cranelift-emit"
 
 if [ -n "${CC:-}" ] || command -v zig >/dev/null 2>&1; then
   "$REPO_ROOT/_build/bin/tky" "${TKY_ARGS[@]}"

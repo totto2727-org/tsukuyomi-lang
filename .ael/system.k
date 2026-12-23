@@ -41,11 +41,11 @@ ael.Invariant("perceus_rc_safety_and_zero_leak") {
 
 # ---- Subsystem Invariants ----
 
-ael.Invariant("cranelift_pgo_fail_closed") {
-    title = "Cranelift and proof-guided MIR optimization fail closed"
+ael.Invariant("mir_pgo_fail_closed") {
+    title = "Proof-guided MIR optimization fails closed"
     statement = "Bounds-check elision, zero-divisor elision, and SIMD lowering occur only for statically proved facts; unproven, aliased, or budget-exceeded sites keep full runtime checks."
     category = "safety"
-    scope = [ref.component("tky_cranelift_backend")]
+    scope = [ref.component("tky_compiler_core")]
 }
 
 ael.Invariant("wasmtime_sandbox_and_zero_leak") {
@@ -188,13 +188,6 @@ ael.Interface("tky_optional_bridge_abi") {
     preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
 }
 
-ael.Interface("tky_cranelift_abi") {
-    title = "Cranelift MIR-JSON Object Emitter ABI"
-    statement = "Standalone MIR-JSON to native object file CLI and C-ABI exposed by tky-cranelift-bridge."
-    mechanism = "api"
-    preserves = [ref.invariant("cranelift_pgo_fail_closed")]
-}
-
 ael.Interface("tky_wasmtime_abi") {
     title = "Wasmtime Host Runner and Plugin Sandbox ABI"
     statement = "Core and Component Model Wasmtime 51 execution C-ABI and tky-wasmtime-run CLI for self-hosted tky.wasm and sandboxed check plugins."
@@ -243,13 +236,6 @@ ael.Component("tky_optional_bridges") {
     preserves = [ref.invariant("perceus_rc_safety_and_zero_leak")]
 }
 
-ael.Component("tky_cranelift_backend") {
-    title = "Cranelift Default Native Codegen Backend"
-    statement = "Lowers Tsukuyomi MIR-JSON directly to native object files with worker/wrapper fast paths, inline safepoint fuel, SIMD lowering, and fail-closed proof-guided optimization."
-    implements = [ref.interface("tky_cranelift_abi")]
-    preserves = [ref.invariant("cranelift_pgo_fail_closed")]
-}
-
 ael.Component("tky_wasmtime_host") {
     title = "Wasmtime Host Runner & Sandbox"
     statement = "Runs Core Wasm modules (including tky.wasm), Component Model artifacts, and sandboxed check plugins via Wasmtime 51 and Tokio async fiber interleaving."
@@ -262,6 +248,7 @@ ael.Component("tky_compiler_core") {
     statement = "Implements package discovery, offside parsing, type/effect/comptime checking, MIR lowering, formal proving, C11/Wasm codegen, incremental cache, LSP, IDE/explain, tkyx, and fsl-testgen target."
     implements = [ref.interface("tky_compiler_cli_surface")]
     preserves = [
+        ref.invariant("mir_pgo_fail_closed"),
         ref.invariant("compiler_build_cache_soundness"),
         ref.invariant("perceus_mir_cow_balance"),
         ref.invariant("wasm_three_target_exclusivity"),
@@ -537,41 +524,13 @@ impl.Bind(ref.component("tky_optional_bridges")) {
     ]
 }
 
-# ---- Bindings: Cranelift Backend ----
-
-impl.Bind(ref.component("tky_cranelift_backend")) {
-    owns = [
-        impl.glob("crates/tky-cranelift-bridge/**", "Standalone Cranelift MIR-JSON to native object emitter"),
-    ]
-    code = [
-        impl.file("crates/tky-cranelift-bridge/include/tky_cranelift_bridge.h", "Cranelift C-ABI header"),
-        impl.file("crates/tky-cranelift-bridge/src/lib.rs", "Cranelift object emission library"),
-        impl.file("crates/tky-cranelift-bridge/src/bin/tky-cranelift-emit.rs", "tky-cranelift-emit CLI binary"),
-        impl.file("compiler/codegen_cranelift/codegen_cranelift.tky", "Self-hosted Cranelift backend driver"),
-        impl.file("compiler/mir/fast_analysis.tky", "Worker/wrapper unboxed fast-path analysis"),
-        impl.file("compiler/mir/pgo.tky", "Fail-closed proof-guided MIR optimizer"),
-        impl.file("compiler/simd_opt/autovec.tky", "Portable 128-bit SIMD auto-vectorizer"),
-    ]
-    verified_by = [
-        impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW reuse proof"),
-        impl.file("compiler/mir/compiler_pgo_fact_invalidation.fsl", "FSL 5 path-sensitive PGO fact invalidation and fail-closed proof"),
-        impl.file("compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and depth-4 contract inlining proof"),
-        impl.file("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
-        impl.file("compiler/mir/backend_differential_test.tky", "3-backend x opt-level differential, PBT, and trap parity suite"),
-        impl.file("compiler/codegen_cranelift/codegen_cranelift_wbtest.tky", "Cranelift triple forwarding, closure, error-tag, and coverage whitebox tests"),
-        impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
-        impl.file("std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
-    ]
-}
-
-impl.Bind(ref.invariant("cranelift_pgo_fail_closed")) {
+impl.Bind(ref.invariant("mir_pgo_fail_closed")) {
     verified_by = [
         impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "Fail-closed Perceus and COW preservation model"),
         impl.file("compiler/mir/compiler_pgo_fact_invalidation.fsl", "FSL 5 path-sensitive PGO fact invalidation and fail-closed proof"),
         impl.file("compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and depth-4 contract inlining proof"),
         impl.file("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
-        impl.file("compiler/mir/backend_differential_test.tky", "3-backend x opt-level differential, PBT, and trap parity suite"),
-        impl.file("compiler/codegen_cranelift/codegen_cranelift_wbtest.tky", "Cranelift triple forwarding, closure, error-tag, and coverage whitebox tests"),
+        impl.file("compiler/mir/backend_differential_test.tky", "C11 and Wasm dev/release differential, PBT, and trap parity suite"),
         impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime parity checks"),
         impl.file("std/simd/simd_test.tky", "SIMD unit tests"),
     ]
@@ -635,6 +594,9 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/types/iface_codec.tky", "Per-package typed interface serializer and deserializer (.iface)"),
         impl.file("compiler/types/comptime.tky", "Compile-time folding and @quote/@ui static plan evaluator"),
         impl.file("compiler/mir/lower.tky", "MIR lowering, Perceus RC insertion, PGO, and SIMD pipeline"),
+        impl.file("compiler/mir/fast_analysis.tky", "Worker/wrapper unboxed fast-path analysis"),
+        impl.file("compiler/mir/pgo.tky", "Fail-closed proof-guided MIR optimizer"),
+        impl.file("compiler/simd_opt/autovec.tky", "Portable 128-bit SIMD auto-vectorizer"),
         impl.file("compiler/mir/mir_codec.tky", "Per-package lowered MIR unit serializer and deserializer (.mir)"),
         impl.file("compiler/prove/solver.tky", "Fourier-Motzkin linear arithmetic solver for tky prove"),
         impl.file("compiler/prove/testgen.tky", "Automated @oracle and constraint test generator for tky test --gen"),
@@ -701,13 +663,14 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("compiler/prove/compiler_lia_solver_contracts_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerLiaSolverContracts"),
         impl.file("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
         impl.file("compiler/simd_opt/compiler_simd_autovec_safety_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerSimdAutovecSafety"),
-        impl.file("compiler/mir/backend_differential_test.tky", "3-backend x opt-level differential, PBT, and trap parity suite"),
+        impl.file("compiler/mir/backend_differential_test.tky", "C11 and Wasm dev/release differential, PBT, and trap parity suite"),
+        impl.file("crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
+        impl.file("std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
         impl.file("compiler/types/types_soundness_wbtest.tky", "Type checker soundness, Maranget exhaustiveness, value restriction, and effect row whitebox tests"),
         impl.file("compiler/mir/mir_passes_wbtest.tky", "MIR inline, DCE, fast_analysis, lower, codec, and adversarial PGO whitebox tests"),
         impl.file("compiler/prove/prove_wbtest.tky", "LIA solver, contracts fail-closed, and synth_constraints whitebox tests"),
-        impl.file("compiler/simd_opt/simd_opt_wbtest.tky", "SIMD autovec, tail parity, C11, Wasm 0xFD, and wire_emit whitebox tests"),
+        impl.file("compiler/simd_opt/simd_opt_wbtest.tky", "SIMD autovec, tail parity, C11, and Wasm 0xFD whitebox tests"),
         impl.file("compiler/codegen_c/codegen_c_wbtest.tky", "C11 escaping, INT64_MIN UB-free math, RC, coverage, and TKY_RT_STATS whitebox tests"),
-        impl.file("compiler/codegen_cranelift/codegen_cranelift_wbtest.tky", "Cranelift triple forwarding, closure, error-tag, and coverage whitebox tests"),
         impl.file("compiler/codegen_wasm/codegen_wasm_wbtest.tky", "Wasm LEB128, DCE, JS wrapper, return_call, and gNeedSafepoint whitebox tests"),
     ]
 }

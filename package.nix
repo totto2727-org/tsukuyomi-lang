@@ -58,7 +58,6 @@ let
     export TKY_IBEX_BRIDGE_DIR="${bridgeBundle}"
     export TKY_RT_INCLUDE_DIR="${bridgeBundle}/include"
     export TKY_RT_LIB_PATH="$TKY_NATIVE_LIB_DIR/libtky_rt.a"
-    export TKY_CRANELIFT_EMIT_BIN="${bridgeBundle}/bin/tky-cranelift-emit"
     export TKY_WASMTIME_RUN_BIN="${bridgeBundle}/bin/tky-wasmtime-run"
     export TKY_WASM_OPT="${binaryen}/bin/wasm-opt"
     export TKY_REPO_ROOT="$PWD"
@@ -172,7 +171,7 @@ stdenv.mkDerivation {
     test -s "$stage_dir/wasm/tky.wasm"
 
     ${lib.optionalString stdenv.hostPlatform.isAarch64 ''
-      # Cranelift can exceed the AArch64 branch range after release inlining.
+      # Wasmtime’s Cranelift backend can exceed the AArch64 branch range after release inlining.
       module="$stage_dir/wasm/tky.wasm"
       runner="$TKY_WASMTIME_RUN_BIN"
       if ! "$runner" "$module" -- --version 2>"$stage_dir/wasm.log"; then
@@ -207,7 +206,6 @@ stdenv.mkDerivation {
     install -m 0755 "$stage_dir/bin/tky" "$out/libexec/tsukuyomi/tky"
     install -m 0755 "$stage_dir/bin/tkyx" "$out/libexec/tsukuyomi/tkyx"
     install -m 0755 "$stage_dir/bin/fsl-testgen-target-tky" "$out/bin/fsl-testgen-target-tky"
-    install -m 0755 ${bridgeBundle}/bin/tky-cranelift-emit "$out/bin/tky-cranelift-emit"
     install -m 0755 ${bridgeBundle}/bin/tky-wasmtime-run "$out/bin/tky-wasmtime-run"
 
     for tool in tky tkyx; do
@@ -218,7 +216,6 @@ stdenv.mkDerivation {
         --set-default TKY_IBEX_BRIDGE_DIR "${bridgeBundle}" \
         --set-default TKY_RT_INCLUDE_DIR "${bridgeBundle}/include" \
         --set-default TKY_RT_LIB_PATH "${bridgeBundle}/lib/libtky_rt.a" \
-        --set-default TKY_CRANELIFT_EMIT_BIN "${bridgeBundle}/bin/tky-cranelift-emit" \
         --set-default TKY_WASMTIME_RUN_BIN "${bridgeBundle}/bin/tky-wasmtime-run" \
         --set-default TKY_NATIVE_LIB_DIR "${bridgeBundle}/lib" \
         ${lib.optionalString stdenv.hostPlatform.isDarwin ''--suffix NIX_LDFLAGS " " "-L${lib.getLib libiconv}/lib"''} \

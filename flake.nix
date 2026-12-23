@@ -68,7 +68,6 @@
             TKY_NATIVE_LIB_DIR = "${bridges}/lib";
             TKY_RT_INCLUDE_DIR = "${bridges}/include";
             TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
-            TKY_CRANELIFT_EMIT_BIN = "${bridges}/bin/tky-cranelift-emit";
             TKY_WASMTIME_RUN_BIN = "${bridges}/bin/tky-wasmtime-run";
             shellHook = ''
               export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD"

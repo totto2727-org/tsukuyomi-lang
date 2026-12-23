@@ -51,6 +51,8 @@ All sandbox package references below use neutral post-rename naming (`std/sandbo
 - **Re-evaluation Trigger:** 64-80-package DAG `--timings` measurements showing frontend checking, downstream invalidation cascades, or worker oversubscription exceeding link and `wasm-opt` overhead.
 - **Stage 1 Status (`Partially Implemented (Stage 1)`):** Stage 1 (`ba194e5ea896c3dfc681d0504291d9712e7adc65`) landed per-package native incremental caching (including `std/` native dependencies) and per-package `.wbody` Wasm incremental build caching (`skipDce` for dev JSPI, bulk `dceCopyBytes`; see [Implemented (Stage 1 — Item 343)](#implemented-stage-1--item-343)). `.tkyi` Early Cutoff, frontend DAG pipelining, fast `discover_cache`, and monolithic `wasm-opt -O3` release link reduction remain deferred.
 
+The following measurements predate [ADR 7](adr/2026-12-24-native-c11.md). Keep the original series separate from new C11 development and ThinLTO release runs.
+
 ### Baseline: 12-Package DAG Metrics (Round 1)
 
 Measured in `tsukuyomi-benchmarks` against `tsukuyomi-lang@20f69a2` (Apple M1 Pro, 10 cores, `darwin arm64 27.2.0`, 5 timed iterations, 1 warmup, 12-package diamond DAG `p00_base`..`p11_app`):
@@ -90,7 +92,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 - **Bottleneck diagnosis:** On native 1-leaf incremental builds (`225.76–236.3 ms`), per-package `.o` caching already skips 64/65 packages, making `discover_cache` (`119–122 ms`, ~53%) the dominant fixed floor while `frontend` is only `39–40 ms` and `codegen_emit` is `0 ms`. On C11 `--release` cold (`5,261.2 ms`), parallel `clang -O3` + link takes `2,591 ms` (49.4%). On Wasm JSPI incremental builds (`1,977.12 ms` dev / `4,135.92 ms` release), whole-module `codegen_emit` (`1,609–1,620 ms`) and Binaryen `wasm_opt` (`2,148 ms`) re-run across all 65 packages.
 - **Early Cutoff & pipelining priority:** Highest-ROI **Item 327** targets are (1) fast `discover_cache` (eliminating the ~120 ms fixed floor on 65-package native incremental builds and cache hits) and (2) incremental Wasm emission (avoiding whole-module `codegen_emit` and full-module `wasm-opt` on 1-leaf edits). `.tkyi` Early Cutoff and frontend pipelining rank behind those two because `frontend` is already `39–40 ms` on 1-leaf edits.
-- **Thread arbitration decision:** Keep current parallelism defaults for native Cranelift and C11 builds; revisit adaptive worker throttling only if cold RSS (`728.83 MiB` on Cranelift dev) or oversubscription exceeds workstation budgets after incremental Wasm and `discover_cache` speedups land.
+- **Thread arbitration decision:** The original study retained the parallelism defaults for native Cranelift and C11 builds; revisit adaptive worker throttling only if cold RSS (`728.83 MiB` on Cranelift dev) or oversubscription exceeds workstation budgets after incremental Wasm and `discover_cache` speedups land.
 
 ## 4. HTTP/2 Multi-Core Scaling and Fiber Stack Pooling
 
@@ -104,7 +106,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 - **Summary:** Lower delimited one-shot effect continuations into explicit stackless MIR state-machine frames, enabling 1M+ ultra-low-memory Fibers and a unified async model on `wasm-core` without `--asyncify`.
 - **Why Deferred:** Stackful `mmap` Fibers on native targets and native V8 JSPI on `wasm-jspi` provide robust execution today without rewriting the MIR lowering pass and all three codegen backends.
-- **Trade-offs / Risks:** Full continuation-frame transformation impacts Perceus RC drop insertion across suspend points, debugger/stack-trace clarity, and Cranelift/C11/Wasm backend parity.
+- **Trade-offs / Risks:** Full continuation-frame transformation impacts Perceus RC drop insertion across suspend points, debugger/stack-trace clarity, and C11/Wasm backend parity.
 - **Re-evaluation Trigger:** Real workloads requiring hundreds of thousands of concurrent suspended Fibers, or a requirement to run async effects on `wasm-core` after WasmFX maturity evaluation.
 
 ## 6. Optimization Round 3 Candidates
@@ -112,7 +114,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 - **Summary:** Bundle five targeted compiler and runtime optimizations for post-baseline throughput:
   1. Unboxed specialization for small records, `Array Int`, and `Option Int`.
   2. Escape analysis enabling stack allocation, scalar replacement, and zero RC traffic for non-escaping values.
-  3. Incremental link-time reduction (Cranelift JIT execution for `tky run`/`tky test`, or direct `ld`/`lld` invocation).
+  3. Measure incremental link time with cached C11 package objects. The native Cranelift JIT proposal is closed.
   4. Always-non-atomic RC and loop-cached `data`/`len` pointers for provably `@fiber_local` types.
   5. Lightweight uniqueness annotation (`@unique`) to guarantee in-place updates without dynamic `rc == 1` branches.
 - **Why Deferred:** Baseline native C11 `--release` is already `2.58x-6.71x` faster than plain TypeScript and `3.17x-24.34x` faster than `effect@4.1.5` (`tsukuyomi-benchmarks`), while remaining within `1.05x-1.25x` of Rust on `w1`..`w4`. Adding speculative optimizations before profiling real large applications adds soundness risk.
@@ -157,7 +159,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 ## 12. Test-Plan Redundant-Case Minimization (`plan reduce`)
 
 - **Summary:** Combine `testplan.json` with per-case `compiler/coverage` hit records to minimize redundant conformance cases without losing line/branch coverage or fault detection.
-- **Why Deferred:** Sharded native test batching and fast Cranelift dev builds already execute the full conformance suite reliably, so case-reduction tooling is not yet a primary bottleneck.
+- **Why Deferred:** Sharded native test batching reduces the number of test executables, so case-reduction tooling is not yet a primary bottleneck.
 - **Trade-offs / Risks:** Coverage-equivalent minimization can inadvertently discard cases that distinguish distinct edge states or mutation faults unless paired with mutation survival checks.
 - **Re-evaluation Trigger:** Conformance suite sizes or CI runtimes growing enough that redundant `testplan.json` walks dominate test wall time.
 
@@ -186,14 +188,14 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 - **Summary:** Alongside the existing arbitrary-precision `BigDecimal`-backed `Complex`, add a high-throughput `F64` / polymorphic `Complex a` representation for FFT and signal processing, covering overflow-safe `hypot`, Smith scaled complex division, C99 Annex G-compliant branch cuts, and elementary functions (`exp`, `log`, `sqrt`).
 - **Why Deferred:** Preserving exact base-10 `Complex` semantics in `std/num` keeps current conformance clean while deferring binary IEEE 754 branch-cut edge-case tables and scaled division tuning until dedicated DSP/numeric demand arises.
-- **Trade-offs / Risks:** Binary complex division, overflow/underflow scaling, and signed-zero branch cuts around `±Infinity` and `NaN` require careful cross-backend differential verification on C11, Cranelift, and Wasm.
+- **Trade-offs / Risks:** Binary complex division, overflow/underflow scaling, and signed-zero branch cuts around `±Infinity` and `NaN` require careful cross-backend differential verification on C11 and Wasm.
 - **Re-evaluation Trigger:** FFT, audio/DSP, control-theory, or numerical-simulation packages where `BigDecimal`-backed complex arithmetic becomes a performance bottleneck.
 
 ## 17. Zero-Allocation `Result`-Style Fast Calling Convention for Capability-Free Fallible Functions
 
 - **Summary:** Lift the `compiler/mir/lower.tky` (`isPureEffects`) restriction (currently `errors == 0 && caps == 0`) so capability-free fallible functions (`A -> B ! [E]`, i.e., `caps == 0 && errors > 0`) lower internally to a zero-allocation, unboxed multi-value calling convention (2-register value plus error tag/payload, `Result`-equivalent) without passing an Effect capability environment (`MirFnParamRetMeta`), while keeping dead-code elimination (DCE) and SIMD autovectorization fail-closed whenever `MRaise` may occur. Implements Target 1 of the [Zero-Cost Effect Abstraction (Effect Optimization Boundary Principle)](DECISIONS.md#zero-cost-effect-abstraction-effect-optimization-boundary-principle).
-- **Why Deferred:** Keeping initial fast-call lowering strictly limited to total pure functions (`errors == 0 && caps == 0`) stabilized MIR lowering and cross-backend ABI parity across C11, Cranelift, and Wasm before extending multi-value error returns.
-- **Trade-offs / Risks:** Multi-value error-return ABIs must preserve exact Perceus RC ownership transfers on both normal and `MRaise` paths across C11, Cranelift, and Wasm (`wasm-core` / `wasm-jspi` / `wasm-cm`), and must never allow DCE or SIMD autovectorization to hoist, drop, or reorder a reachable `MRaise`.
+- **Why Deferred:** Keeping initial fast-call lowering strictly limited to total pure functions (`errors == 0 && caps == 0`) stabilized MIR lowering and cross-backend ABI parity across C11 and Wasm before extending multi-value error returns.
+- **Trade-offs / Risks:** Multi-value error-return ABIs must preserve exact Perceus RC ownership transfers on both normal and `MRaise` paths across C11 and Wasm (`wasm-core` / `wasm-jspi` / `wasm-cm`), and must never allow DCE or SIMD autovectorization to hoist, drop, or reorder a reachable `MRaise`.
 - **Re-evaluation Trigger:** Profiling showing error-only Effect call overhead in hot parsing, numeric, or validation loops (`std/json`, `std/math`, `std/binary`, CLI tools) where capability-free `! [E]` functions dominate frame setup or heap-boxing traffic.
 
 ## 18. Static `Layer` Devirtualization & Inlining + Post-Inline Automatic Side-Effect Analysis

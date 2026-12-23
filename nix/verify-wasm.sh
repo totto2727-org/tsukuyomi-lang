@@ -33,3 +33,28 @@ test -s "$work/out.c"
 if [[ -f "$work/merged.wasm" ]]; then
   mv "$work/merged.wasm" "$module"
 fi
+
+# The guest must be able to describe a link without running the host compiler
+# or probing the host OS. Exercise both target sources and a path with spaces.
+check_args() {
+  local args="$work/$1.args" source="$work/$1 output.c"
+  shift
+  "$TKY_WASMTIME_RUN_BIN" --print-stats "$module" -- emit-c "$@" \
+    --emit-cc-args "$args" "$project" "$source" 2>"$work/stats" || {
+    cat "$work/stats" >&2
+    exit 1
+  }
+  grep -E 'mode=core exit_code=0 .*live_allocations=0( |$)' "$work/stats"
+  test -s "$source"
+  for arg in -std=c11 -I "$TKY_RT_INCLUDE_DIR" "$source" "$TKY_RT_LIB_PATH"; do
+    grep -Fxq -- "$arg" "$args"
+  done
+  if grep -Eq '^(-O|-o$|@)' "$args"; then exit 1; fi
+}
+export TKY_TRIPLE=aarch64-unknown-linux-gnu
+check_args darwin --triple aarch64-apple-darwin
+check_args linux
+for flag in -D_GNU_SOURCE -fPIC -Wl,-z,noexecstack -ldl; do
+  grep -Fxq -- "$flag" "$work/linux.args"
+  if grep -Fxq -- "$flag" "$work/darwin.args"; then exit 1; fi
+done

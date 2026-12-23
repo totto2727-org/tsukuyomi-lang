@@ -3,8 +3,8 @@
 ## Repository structure
 
 - `cmd/`: CLI entrypoints (`cmd/tky`, `cmd/tkyx`, `cmd/tky_wasm`).
-- `compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_cranelift`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
-- `crates/`: Native runtime and selective Rust/C bridges (`tky-runtime`, `tky-cranelift-bridge`, `tky-wasmtime-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
+- `compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
+- `crates/`: Native runtime and selective Rust/C bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
 - `bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
 - `std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `std/sandbox_guest_driver/guest_sys.c`, `std/vscode/host_bridge.mjs`).
 - `specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
@@ -23,7 +23,7 @@ See [`.agents/skills/tsukuyomi-dev/SKILL.md`](.agents/skills/tsukuyomi-dev/SKILL
 
 ## Standard commands
 
-Run all commands from the repository root (`vp install --frozen-lockfile` first in a fresh worktree; set `TKY_STD_DIR`, `TKY_RT_INCLUDE_DIR`, `TKY_RT_LIB_PATH`, `TKY_CRANELIFT_EMIT_BIN` when calling `_build/bin/tky` directly; wrap networked Nix calls with `with-auth-proxy`).
+Run all commands from the repository root (`vp install --frozen-lockfile` first in a fresh worktree; set `TKY_STD_DIR`, `TKY_RT_INCLUDE_DIR`, `TKY_RT_LIB_PATH` when calling `_build/bin/tky` directly; wrap networked Nix calls with `with-auth-proxy`).
 
 - `vp run ci`: Fast, VM-free static checks and tests (`check` + `test`).
 - `vp run check:prove`: Read-only CI proof & `*.fsl` drift check via `_build/bin/tky prove --no-sync` (never rewrites files).
@@ -45,7 +45,7 @@ Run all commands from the repository root (`vp install --frozen-lockfile` first 
 - Expose partial operations through `Option`, `Result`, a typed error, or a proved precondition. Use `getOr` for an explicit default and `at` only with proven bounds. Keep trapping escape hatches under discouraged `unsafe*` names. The `no-unsafe-api` lint requires a local audit reason for any suppression.
 - Treat `withCapacity` as a reservation hint for mutable arrays, maps, sets and buffers. Negative hints and hints above 16,777,216 mean zero, and every new collection starts empty.
 - Link optional native bridges selectively only when imported; keep them out of `libtky_rt.a` and pure `tky.wasm`.
-- Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native, Cranelift, Wasmtime, and foreign bridges.
+- Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native C11, Wasmtime, and foreign bridges.
 - Keep `todo` release-gated: `TKY-TODO-001` warns in dev/check, traps at runtime in dev, and hard-fails `tky build --release` (native and Wasm).
 - Do not reintroduce `flow` syntax (`*_flow.tky`); model state machines in co-located `*.fsl` auto-synced by `tky prove` (`--no-sync` / `--check-sync` in CI).
 - Keep proof-guided MIR optimization (`compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-core [--asyncify]` / `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.

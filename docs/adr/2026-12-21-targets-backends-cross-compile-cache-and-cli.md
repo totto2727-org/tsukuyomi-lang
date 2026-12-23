@@ -5,6 +5,8 @@ scope: general
 
 # ADR: Wasm Three-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI
 
+> [ADR 7](2026-12-24-native-c11.md) supersedes the native backend and profile decisions below.
+
 - **Filed at:** 2026-12-21
 - **Decision owner:** totto2727
 - **Origin:** Tsukuyomi architecture design & dogfooding waves

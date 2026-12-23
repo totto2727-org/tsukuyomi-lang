@@ -9,7 +9,6 @@ let
     TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
     TKY_IBEX_BRIDGE_DIR = bridges;
     TKY_REPO_ROOT = "${tky}/share/tsukuyomi";
-    TKY_CRANELIFT_EMIT_BIN = "${bridges}/bin/tky-cranelift-emit";
   };
   # Keep each generated adapter in its own store path. The final derivation
   # needs only the adapter objects and tky, even when the adapter uses Go.

@@ -4,7 +4,7 @@
 
 ## System
 
-Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler, type and effect checker, contract prover, FSL integration, native and Wasm backends, standard library, runtime crates, and foreign ABI bridges. It runs as the `tky`, `tkyx`, `tky_wasm`, `tky-cranelift-emit`, and Wasm runner CLIs, and as embedded Wasm/native libraries under an application host. Operators are local developers, CI jobs (including pull-request jobs), and application integrators who choose layers, capabilities, roots, and sandbox limits. Examples, demos, tests, fixtures, docs, docs-site, editors, and repository tooling support development and do not ship as the production runtime.
+Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler, type and effect checker, contract prover, FSL integration, native and Wasm backends, standard library, runtime crates, and foreign ABI bridges. It runs as the `tky`, `tkyx`, `tky_wasm`, and Wasm runner CLIs, and as embedded Wasm/native libraries under an application host. Operators are local developers, CI jobs (including pull-request jobs), and application integrators who choose layers, capabilities, roots, and sandbox limits. Examples, demos, tests, fixtures, docs, docs-site, editors, and repository tooling support development and do not ship as the production runtime.
 
 ## Principals
 
@@ -21,12 +21,12 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - A3 Secrets and key material: CA roots, TLS keys, JWT keys, environment secrets, API tokens, and Cloudflare bindings remain inaccessible to untrusted input.
 - A4 Request and tenant isolation: HTTP requests, Cloudflare per-request environments, loopback servers, MCP/LSP sessions, and multi-cluster workerd instances do not leak state across boundaries.
 - A5 Availability: compiler, runtime, servers, parsers, and sandboxes resist CPU, memory, stack, and descriptor exhaustion.
-- A6 Artifact and ABI integrity: emitted C/Cranelift/Wasm/JS, cache contents, and IBSL v1 slab layouts match the documented ABI and ownership rules.
+- A6 Artifact and ABI integrity: emitted C/Wasm/JS, cache contents, and IBSL v1 slab layouts match the documented ABI and ownership rules.
 - A7 Local user data and host resources: files, sockets, processes, clipboard, and native libraries are reached only through declared capabilities and configured sandbox policy.
 
 ## Wanted
 
-- W1 Memory-safety defects in the compiler, runtime, Wasm/Cranelift/C11 backends, or bridges reachable from source or network input. Where: S1, S2, S3, S4, S5, S7. Why: memory safety is the central language guarantee.
+- W1 Memory-safety defects in the compiler, runtime, Wasm/C11 backends, or bridges reachable from source or network input. Where: S1, S2, S3, S4, S5, S7. Why: memory safety is the central language guarantee.
 - W2 Effect or capability escapes: pure code performing I/O, process, mutation, scheduling, or randomness, or an undeclared capability reaching a foreign boundary. Where: S1, S2, S3, S5, S6, S8. Why: capabilities are the isolation model.
 - W3 Fiber-local isolation violations or unsound `TKY-TYPE-007` acceptance across fiber or parallel boundaries. Where: S1, S3, S7. Why: shared mutable state must not cross fibers without synchronization.
 - W4 Proof, contract, or optimization unsoundness: unproven release contracts accepted, unsound PGO check elimination, or release builds accepting `todo`. Where: S1, S2, S3, S4. Why: `--release` relies on fail-closed proof gates.
@@ -83,14 +83,14 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 
 ### S3 Native code generation and runtime
 
-- paths: `compiler/codegen_c/**`, `compiler/codegen_cranelift/**`, `crates/tky-runtime/**`, `crates/tky-cranelift-bridge/**`
+- paths: `compiler/codegen_c/**`, `crates/tky-runtime/**`
 - reached by: P1, P3, P5
 - input: lowered MIR with proof metadata, program arguments, foreign call data, runtime counters, and bytes passed to compiled programs.
 - invariants:
   - I1 Immutable `Array`, `Map`, and `Set` values reuse storage only when Perceus RC is exactly one. Enforced: `crates/tky-runtime/csrc/tky_rt.c` `tky_array_push`, `tky_imap_set`, `tky_set_add`.
   - I2 Out-of-bounds, overflow, zero-divisor, and SIMD byte-range failures trap instead of writing unsafe memory. Enforced: `crates/tky-runtime/csrc/tky_rt.c` `tky_bounds_trap`, `crates/tky-runtime/csrc/tky_rt.h` `tky_simd_check_bounds`.
   - I3 Fiber stacks have a `PROT_NONE` guard page and a fuel budget. Enforced: `crates/tky-runtime/csrc/tky_rt.c` `tky_fiber_stack_alloc`.
-  - I4 C11, Cranelift, and Wasm backends agree on trap, COW, and SIMD semantics. Enforced: `compiler/mir/backend_differential_test.tky`, `crates/tky-runtime/tests/collections_cow.rs`.
+  - I4 C11 and Wasm backends agree on trap, COW, and SIMD semantics. Enforced: `compiler/mir/backend_differential_test.tky`, `crates/tky-runtime/tests/collections_cow.rs`.
 - sinks: raw pointer and SIMD memory operations, heap allocation, `mmap`/`mprotect`, pthreads/fiber context switches, `abort`/`exit`, and syscalls emitted by generated code.
 
 ### S4 WebAssembly code generation, plugins, and isolated runners

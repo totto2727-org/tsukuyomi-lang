@@ -524,11 +524,137 @@ fn linkAndRunBatch tc args bin cg start capture label =
     let (rc, stdout, stderr) = if capture then @proc.capture bin [] else (@proc.run bin [], "", "")
     BatchOutput { cgMs = cg, linkMs = link, rc = rc, stdout = linkOut ++ stdout, stderr = linkErr ++ stderr }
 
+fn collectTestClosuresStmts :
+  List @mir.MirStmt -> Int -> Int -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn collectTestClosuresStmts stmts i n closures out =
+  if i < 0 || i >= n || i >= @list.len stmts then ()
+  else
+    let _ =
+      match @list.at stmts i with
+        | @mir.MMakeClosure _ sym _ ->
+          match @mutableMap.getOr closures sym None with
+            | Some c ->
+              if @mutableMap.has out.seen sym then ()
+              else
+                let _ = @mutableMap.set out.seen sym 1
+                let _ = collectTestClosuresStmts c.body 0 (@list.len c.body) closures out
+                @mutableArray.push out.cs c
+            | None -> ()
+        | @mir.MIf _ tb eb _ _ _ ->
+          let _ = collectTestClosuresStmts tb 0 (@list.len tb) closures out
+          collectTestClosuresStmts eb 0 (@list.len eb) closures out
+        | @mir.MCatch tb _ _ arms _ ->
+          let _ = collectTestClosuresStmts tb 0 (@list.len tb) closures out
+          collectTestClosuresCatch arms 0 (@list.len arms) closures out
+        | @mir.MMatch _ arms _ ->
+          collectTestClosuresMatch arms 0 (@list.len arms) closures out
+        | @mir.MWithLayerEnv _ _ _ body ->
+          collectTestClosuresStmts body 0 (@list.len body) closures out
+        | @mir.MStripMinedLoop _ _ _ _ _ body ->
+          collectTestClosuresStmts body 0 (@list.len body) closures out
+        | _ -> ()
+    collectTestClosuresStmts stmts (i + 1) n closures out
+
+fn collectTestClosuresCatch :
+  List @mir.MirCatchArm -> Int -> Int -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn collectTestClosuresCatch arms i n closures out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectTestClosuresStmts b 0 (@list.len b) closures out
+    collectTestClosuresCatch arms (i + 1) n closures out
+
+fn collectTestClosuresMatch :
+  List @mir.MirMatchArm -> Int -> Int -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn collectTestClosuresMatch arms i n closures out =
+  if i < 0 || i >= n || i >= @list.len arms then ()
+  else
+    let b = (@list.at arms i).body
+    let _ = collectTestClosuresStmts b 0 (@list.len b) closures out
+    collectTestClosuresMatch arms (i + 1) n closures out
+
+fn indexTestClosures : List @mir.MirClosureFn -> Int -> MutableMap String (Option @mir.MirClosureFn) -> Unit with { Mut }
+fn indexTestClosures cs i out =
+  if i < 0 || i >= @list.len cs then ()
+  else
+    let c = @list.at cs i
+    let _ = @mutableMap.set out c.symbol (Some c)
+    indexTestClosures cs (i + 1) out
+
+-- Keep local closures beside the function that constructs them, including
+-- generic specializations whose defining package differs from the caller.
+record TestGroup {
+  fs : MutableArray @mir.MirFn,
+  cs : MutableArray @mir.MirClosureFn,
+  seen : MutableMap String Int
+}
+
+fn emptyTestGroup : Unit -> TestGroup with { Mut }
+fn emptyTestGroup () =
+  TestGroup { fs = @mutableArray.new (), cs = @mutableArray.new (), seen = @mutableMap.new () }
+
+fn indexTestPackages : List @pkg.PackageInfo -> Int -> MutableMap String TestGroup -> Unit with { Mut }
+fn indexTestPackages pkgs i groups =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let _ = @mutableMap.set groups ("p" ++ @int.toString (@list.at pkgs i).pkgId) (emptyTestGroup ())
+    indexTestPackages pkgs (i + 1) groups
+
+fn groupTestFunctions : List @mir.MirFn -> Int -> MutableMap String TestGroup -> MutableMap String (Option @mir.MirClosureFn) -> TestGroup -> Unit with { Mut }
+fn groupTestFunctions fs i groups closures harness =
+  if i < 0 || i >= @list.len fs then ()
+  else
+    let f = @list.at fs i
+    let sym = f.symbol
+    let tag =
+      if @str.startsWith sym "tky_fn_p" || @str.startsWith sym "tky_layer_p" || @str.startsWith sym "tky_decode_p" || @str.startsWith sym "tky_schema_p" then
+        let parts = @str.split sym "_"
+        if @list.len parts > 2 then @list.at parts 2 else ""
+      else ""
+    -- The checker gives black-box helpers synthetic package IDs outside the
+    -- workspace graph. Keep those definitions with the batch entry point.
+    let group = @mutableMap.getOr groups tag harness
+    let _ = @mutableArray.push group.fs f
+    let _ = @mutableMap.set group.seen sym 1
+    let _ = collectTestClosuresStmts f.body 0 (@list.len f.body) closures group
+    groupTestFunctions fs (i + 1) groups closures harness
+
+fn planTestUnits : List @pkg.PackageInfo -> Int -> @mir.MirProgram -> String -> String -> Bool ->
+  MutableMap String TestGroup -> MutableArray MissedNativeUnit -> Unit with { Mut }
+fn planTestUnits pkgs i mp root stdRoot coverage groups units =
+  if i < 0 || i > @list.len pkgs then ()
+  else
+    let (pid, path, base, isolated) =
+      if i < @list.len pkgs then
+        let p = @list.at pkgs i
+        (p.pkgId, p.path, (if p.isStd then stdRoot else root), @list.len p.wbtestFiles > 0 || @list.len p.bbtestFiles > 0)
+      else (-1, "harness", root, true)
+    let tag = if pid < 0 then "" else "p" ++ @int.toString pid
+    let group = @mutableMap.getOr groups tag (emptyTestGroup ())
+    let seen = group.seen
+    let unit = @mir.PkgMirUnit {
+      pkgId = pid, pkgPath = path, functions = @mutableArray.toList group.fs, closures = @mutableArray.toList group.cs,
+      foreignDecls = mp.foreignDecls, exports = [], cSources = [], nativeLibs = [],
+      fastMetas = [], hasMain = false, mainSymbol = "", mainParamCount = 0, usesSpecialForeign = false
+    }
+    let live = @mir.liveNativeUnit unit seen mp
+    let _ =
+      if @list.len live.functions == 0 then ()
+      else
+        let prefix = if coverage then "cov_" else if isolated then "test_" else ""
+        @mutableArray.push units (MissedNativeUnit {
+          pkgPath = path, unitTag = "test", pkgCacheBase = base, safePath = prefix ++ @pkg.sanitizeIdent path, objFile = "",
+          fns = live.functions, closures = live.closures, foreignDecls = live.foreignDecls,
+          ts = live.tsForeignDecls, swift = live.swiftForeignDecls, kotlin = live.kotlinForeignDecls,
+          entrySym = if @mutableMap.has seen mp.entryFn then mp.entryFn else ""
+        })
+    planTestUnits pkgs (i + 1) mp root stdRoot coverage groups units
+
 fn runNativeTestBatch :
-  String -> String -> String -> String -> ResolvedToolchain -> String -> Bool ->
-  String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Bool ->
-  BatchOutput ! [IoError] with { Fs, Env, Proc, Clock, Mut, Async }
-fn runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mirProg optMeta capture =
+  String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> Bool ->
+  String -> String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Bool ->
+  BatchOutput ! [IoError] with { Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }
+fn runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib commonSalt stem mirProg optMeta capture =
   let binPath = buildDir ++ "/" ++ stem
   let usesIbex = @list.len mirProg.tsForeignDecls > 0
   let ibexDir = if usesIbex then findIbexDir dir else ""
@@ -540,52 +666,38 @@ fn runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLi
     else ()
   let cDir = buildDir ++ "/c/" ++ stem
   let _ = @fs.mkdirAll cDir
-  if effBackend == "cranelift" then
-    let tCg0 = @clock.nowMs ()
-    let objPath = @clgen.emitCraneliftObjectWithStemAndMeta mirProg optMeta dir stem
-    let tCg1 = @clock.nowMs ()
-    let clangArgs = @mutableArray.new ()
-    let _ = @mutableArray.push clangArgs objPath
-    let _ = appendStrList extras 0 (@list.len extras) clangArgs
-    let _ = appendStrList mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
-    let _ =
-      if hasClipboardBridgeTest mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) && @fs.isDir "/System/Library/Frameworks/AppKit.framework" then
-        appendStrList ["-framework", "AppKit", "-framework", "Foundation"] 0 4 clangArgs
-      else ()
-    let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
-    let _ = appendStrList [rtLib, "-lpthread"] 0 2 clangArgs
-    let _ = appendPostRtLinkFlags hostTriple clangArgs
-    let _ = if usesIbex then appendStrList ["-lm", "-liconv"] 0 2 clangArgs else ()
-    let _ = appendStrList ["-o", binPath] 0 2 clangArgs
-    linkAndRunBatch tc (@mutableArray.toList clangArgs) binPath (tCg1 - tCg0) tCg1 capture "C compiler failed linking cranelift test runner"
-  else
-    let tCg0 = @clock.nowMs ()
-    let cCode = @cgen.generateCWithMeta mirProg optMeta
-    let cPath = cDir ++ "/" ++ stem ++ ".c"
-    let _ = @fs.writeFile cPath cCode
-    let tCg1 = @clock.nowMs ()
-    let clangArgs = @mutableArray.new ()
-    let _ = appendStrList ["-std=c11", "-O3"] 0 2 clangArgs
-    let _ = if isDarwin then @mutableArray.push clangArgs "-mno-outline" else ()
-    let _ = appendStrList [
-      "-Wall", "-Wextra", "-Wno-unused-parameter",
-      "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-      "-I" ++ incDir
-    ] 0 7 clangArgs
-    let _ = if usesIbex then @mutableArray.push clangArgs ("-I" ++ ibexDir ++ "/include") else ()
-    let _ = @mutableArray.push clangArgs cPath
-    let _ = appendStrList extras 0 (@list.len extras) clangArgs
-    let _ = appendStrList mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
-    let _ =
-      if hasClipboardBridgeTest mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) && @fs.isDir "/System/Library/Frameworks/AppKit.framework" then
-        appendStrList ["-framework", "AppKit", "-framework", "Foundation"] 0 4 clangArgs
-      else ()
-    let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
-    let _ = appendStrList [rtLib, "-lpthread"] 0 2 clangArgs
-    let _ = appendPostRtLinkFlags hostTriple clangArgs
-    let _ = if usesIbex then appendStrList ["-lm", "-liconv"] 0 2 clangArgs else ()
-    let _ = appendStrList ["-o", binPath] 0 2 clangArgs
-    linkAndRunBatch tc (@mutableArray.toList clangArgs) binPath (tCg1 - tCg0) tCg1 capture "C compiler failed compiling test runner"
+  let tCg0 = @clock.nowMs ()
+  let root = @cache.resolveGlobalCacheRoot dir ++ "/v1"
+  let units = @mutableArray.new ()
+  let closures = @mutableMap.new ()
+  let _ = indexTestClosures mirProg.closures 0 closures
+  let groups = @mutableMap.new ()
+  let harness = emptyTestGroup ()
+  let _ = @mutableMap.set groups "" harness
+  let _ = indexTestPackages pkgs 0 groups
+  let _ = groupTestFunctions mirProg.functions 0 groups closures harness
+  let _ = planTestUnits pkgs 0 mirProg root (resolveStdCacheDir root) coverage groups units
+  let arities = @mutableMap.new ()
+  let _ = collectUnitArities mirProg.functions 0 (@list.len mirProg.functions) arities (@mutableArray.new ())
+  let clangArgs = @mutableArray.new ()
+  let triples = @mutableArray.new ()
+  let ibexInc = if usesIbex then ibexDir ++ "/include" else ""
+  let salt = if usesIbex then devObjectSalt tc hostTriple incDir ibexInc else commonSalt
+  let _ = writeCUnitSources (@mutableArray.toList units) 0 (@mutableArray.len units) optMeta.fastFns arities salt clangArgs triples
+  let _ = compileCUnitTriples ibexInc tc hostTriple (@mutableArray.toList triples) incDir cDir false
+  let tCg1 = @clock.nowMs ()
+  let _ = appendStrList extras 0 (@list.len extras) clangArgs
+  let _ = appendStrList mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+  let _ =
+    if hasClipboardBridgeTest mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) && @fs.isDir "/System/Library/Frameworks/AppKit.framework" then
+      appendStrList ["-framework", "AppKit", "-framework", "Foundation"] 0 4 clangArgs
+    else ()
+  let _ = if usesIbex then @mutableArray.push clangArgs ibexLib else ()
+  let _ = appendStrList [rtLib, "-lpthread"] 0 2 clangArgs
+  let _ = appendPostRtLinkFlags hostTriple clangArgs
+  let _ = if usesIbex then appendStrList ["-lm", "-liconv"] 0 2 clangArgs else ()
+  let _ = appendStrList ["-o", binPath] 0 2 clangArgs
+  linkAndRunBatch tc (@mutableArray.toList clangArgs) binPath (tCg1 - tCg0) tCg1 capture "C compiler failed compiling test runner"
 
 fn publishBatch : Bool -> Int -> Int -> BatchOutput -> Unit ! [IoError] with { Io }
 fn publishBatch quiet idx total batch =
@@ -641,33 +753,46 @@ fn snapshotBatches batches i out =
     let _ = @mutableArray.push out (mp, @mutableMap.toMap om.fastFns)
     snapshotBatches batches (i + 1) out
 
+fn transposeBatch : Int -> Int -> Int -> Int
+fn transposeBatch slot columns rows =
+  if columns <= 0 then -1 else slot / columns + (slot % columns) * rows
+
 fn runNativeTestBatchesLoop :
-  GlobalOpts -> String -> String -> String -> String -> ResolvedToolchain -> String -> Bool -> String ->
+  GlobalOpts -> String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> String -> String ->
   List (@mir.MirProgram, @mir.MirOptMeta) -> Bool -> Int -> Int -> Int -> Int ->
-  (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async }
-fn runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches coverage idx total cgAcc linkAcc =
+  (Int, Int) ! [IoError] with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }
+fn runNativeTestBatchesLoop g dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches coverage idx total cgAcc linkAcc =
   if idx < 0 || idx >= total || idx >= @list.len batches then (cgAcc, linkAcc)
   else if total == 1 || @parallelism.jobs () == 1 then
     let (mp, om) = @list.at batches idx
     let stem = if total == 1 then "tky_test_runner" else "tky_test_runner_" ++ @int.toString idx
-    let batch = runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mp om (total > 1)
+    let batch = runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib commonSalt stem mp om (total > 1)
     let _ = publishBatch g.quiet idx total batch
-    runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches coverage (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs)
+    runNativeTestBatchesLoop g dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches coverage (idx + 1) total (cgAcc + batch.cgMs) (linkAcc + batch.linkMs)
   else
     let pending = @mutableArray.new ()
     let _ = snapshotBatches batches 0 pending
     let inputs = @mutableArray.toArray pending
     let count = @array.len inputs
-    let run = \i ->
+    -- The runtime assigns contiguous chunks to workers. Stripe adjacent
+    -- batches across workers so a large suite does not occupy just one.
+    let chunk = @parallelism.chunk count
+    let lanes = if chunk <= 0 then 0 else (count - 1) / chunk + 1
+    let run = \slot ->
+      let i = transposeBatch slot chunk lanes
       let _ = @parallelism.configure 1
       if i < 0 || i >= @array.len inputs then Err "invalid native test batch index"
       else
         let (mp, fast) = @array.at inputs i
         let om = @mir.MirOptMeta { fastFns = @mutableMap.fromMap fast }
         let stem = "tky_test_runner_" ++ @int.toString i
-        (Ok (runNativeTestBatch dir buildDir effBackend incDir tc hostTriple isDarwin rtLib stem mp om true))
+        (Ok (runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib commonSalt stem mp om true))
           |> catch | IoError { message } -> Err message
-    let outputs = @array.parallelMapChunked (@parallelism.chunk count) run (@parallelism.indices count)
+    -- Drop padding in the last round and restore discovery order before
+    -- selecting the first failure or publishing coverage.
+    let striped = @array.parallelMapChunked chunk run (@parallelism.indices (lanes * chunk))
+    let outputs = @array.map (\i ->
+      @array.getOr striped (transposeBatch i lanes chunk) (Err "missing test batch")) (@parallelism.indices count)
     let _ = if coverage then trimBatchCoverage (buildDir ++ "/coverage") outputs 0 false else ()
     publishBatches g.quiet outputs 0 0 0
 
@@ -689,7 +814,7 @@ fn prepareCovDir covDir =
   let entries = @fs.listDir covDir
   cleanCovBatchFiles covDir entries 0 (@list.len entries)
 
-fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, Mut, Async }
+fn runTestsCore : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
 fn runTestsCore g tOpts =
   let t0 = @clock.nowMs ()
   let dir = tOpts.dir
@@ -787,14 +912,14 @@ fn runTestsCore g tOpts =
     else
       let batches = @mir.lowerWorkspaceTestBatchesWithCoverage checked 350 covPlan
       let tMir1 = @clock.nowMs ()
-      let effBackend = resolveNativeBackend tOpts.backend false false
+      let pkgs = testGraph.packages
       let incDir = findRtIncDir dir
       let rtLib = findRtLibPath dir
       let hostTriple = detectHostTriple ()
       let tc = resolveNativeToolchain hostTriple hostTriple ""
-      let isDarwin = @cache.isDarwinTriple hostTriple
+      let commonSalt = devObjectSalt tc hostTriple incDir ""
       let (totalCgMs, totalLinkMs) =
-        runNativeTestBatchesLoop g dir buildDir effBackend incDir tc hostTriple isDarwin rtLib batches tOpts.enableCoverage 0 (@list.len batches) 0 0
+        runNativeTestBatchesLoop g dir buildDir pkgs incDir tc hostTriple rtLib commonSalt batches tOpts.enableCoverage 0 (@list.len batches) 0 0
       emitTestTimings (tMir1 - tFe1) totalCgMs totalLinkMs
   match covBundleOpt with
     | None -> ()
@@ -816,7 +941,7 @@ fn discoverWorkspaceForTestGen dir =
   else
     @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
 
-pub fn execTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, Mut, Async }
+pub fn execTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
 pub fn execTest g tOpts =
   if g.dryRun then
     let genFlag = if tOpts.gen then "--gen " else ""
