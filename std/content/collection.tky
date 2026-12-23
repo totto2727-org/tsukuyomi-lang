@@ -1,0 +1,146 @@
+pub(all) record Source {
+  root : String,
+  include : Array String,
+  exclude : Array String
+}
+
+pub fn source : String -> Source
+pub fn source root =
+  Source { root = root, include = @array.fromList ["**/*.md"], exclude = @array.empty () }
+
+pub(all) record Entry fm {
+  slug : String,
+  frontmatter : fm,
+  headings : Array @ui.MarkdownTocEntry
+}
+
+pub(all) record Page fm {
+  entry : Entry fm,
+  blocks : Array @ui.MarkdownBlock
+}
+
+pub record Collection fm {
+  entries : Array (Entry fm),
+  pages : Map String (Page fm)
+}
+
+pub fn list : Collection fm -> (Entry fm -> Bool) -> Array (Entry fm)
+pub fn list collection predicate = @array.filter predicate collection.entries
+
+pub fn get : Collection fm -> String -> @option.Option (Page fm)
+pub fn get collection slug = @map.get collection.pages slug
+
+fn diagnostic : String -> Int -> String -> IoError
+fn diagnostic file line message =
+  IoError { message = file ++ ":" ++ @int.toString line ++ ": " ++ message }
+
+fn lineEnd : String -> Int -> Int
+fn lineEnd raw start =
+  if start < 0 || start >= @str.len raw || @str.at raw start == 10 then start
+  else lineEnd raw (start + 1)
+
+fn splitHeader : String -> String -> Int -> Int -> (String, String) ! [IoError]
+fn splitHeader file raw start pos =
+  if pos >= @str.len raw then raise (diagnostic file 1 "unclosed front matter")
+  else
+    let endPos = lineEnd raw pos
+    if @str.trim (@str.sliceClamped raw pos endPos) == "---" then
+      (@str.sliceClamped raw start pos, @str.sliceClamped raw (endPos + 1) (@str.len raw))
+    else splitHeader file raw start (endPos + 1)
+
+-- Schema paths identify the offending field, while YAML syntax errors carry their own line.
+fn fieldLine : String -> String -> Int -> Int -> Int
+fn fieldLine header path pos line =
+  if pos >= @str.len header then 2
+  else
+    let endPos = lineEnd header pos
+    let fields = @str.split (@str.sliceClamped header pos endPos) ":"
+    let key = @str.trim (@list.getOr fields 0 "")
+    let field = "$." ++ key
+    if path == field || @str.startsWith path (field ++ ".") || @str.startsWith path (field ++ "[") then line
+    else fieldLine header path (endPos + 1) (line + 1)
+
+fn readHeader : @schema.Schema fm -> String -> String -> fm ! [IoError]
+fn readHeader schema file header =
+  let value =
+    (
+      let docs = @yaml.parseAllWith (@yaml.strictOptions ()) header
+      if @array.len docs == 1 then @yaml.toJson (@array.at docs 0)
+      else raise (diagnostic file 2 "expected one YAML document")
+    )
+      |> catch
+        | @yaml.YamlError { kind = _, line, col = _, message } -> raise (diagnostic file (line + 1) message)
+  schema.decodeJson value
+    |> catch
+      | @schema.DecodeError { path, message } ->
+        raise (diagnostic file (fieldLine header path 0 2) (path ++ ": " ++ message))
+
+fn parseFile : @schema.Schema fm -> String -> String -> String -> Page fm ! [IoError]
+fn parseFile schema file relative raw =
+  let endPos = lineEnd raw 0
+  if @str.trim (@str.sliceClamped raw 0 endPos) != "---" then raise (diagnostic file 1 "missing front matter")
+  else
+    let (header, body) = splitHeader file raw (endPos + 1) (endPos + 1)
+    let meta = readHeader schema file header
+    let slug =
+      if @str.endsWith relative ".md" then @str.sliceClamped relative 0 (@str.len relative - 3)
+      else relative
+    let (blocks, headings, _) = @ui.parseMarkdownWithToc (normalizeLinks body)
+    Page {
+      entry = Entry { slug = slug, frontmatter = meta, headings = headings },
+      blocks = blocks
+    }
+
+pub fn parse : @schema.Schema fm -> String -> String -> Page fm ! [IoError]
+pub fn parse schema relative raw = parseFile schema relative relative raw
+
+record Reader fm {
+  root : String,
+  schema : @schema.Schema fm,
+  includes : @glob.IncludeGlobFilter,
+  excludes : @glob.GitignoreRules
+}
+
+fn readDirectory :
+  Reader fm -> String -> Array String -> Int ->
+  MutableArray (Entry fm) -> MutableMap String (Page fm) -> Unit ! [IoError] with { Fs, Mut }
+fn readDirectory reader prefix names i entries pages =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let relative = prefix ++ @array.at names i
+    let file = reader.root ++ "/" ++ relative
+    -- lstat distinguishes directories and regular files without following symlinks.
+    let kind = @array.getOr (@fs.lstat file) 1 0
+    let _ =
+      if @glob.isIgnored reader.excludes relative (kind == 2) then ()
+      else if kind == 2 then
+        let children = @array.sort (@array.fromList (@fs.listDir file))
+        readDirectory reader (relative ++ "/") children 0 entries pages
+      else if kind == 1 && @glob.includeGlobAllows reader.includes relative false then
+        let page = parseFile reader.schema file relative (@fs.readFile file)
+        let slug = page.entry.slug
+        if slug == "" || @mutableMap.has pages slug then raise (diagnostic file 1 ("invalid or duplicate slug " ++ slug))
+        else
+          let _ = @mutableArray.push entries page.entry
+          @mutableMap.set pages slug page
+      else ()
+    readDirectory reader prefix names (i + 1) entries pages
+
+fn patterns : String -> Array String -> @glob.IncludeGlobFilter ! [IoError]
+fn patterns root globs =
+  @glob.compileIncludeGlobs globs
+    |> catch
+      | @glob.GlobError { kind = _, message } -> raise (IoError { message = root ++ ": " ++ message })
+
+pub fn load : @schema.Schema fm -> Source -> Collection fm ! [IoError] with { Fs, Mut }
+pub fn load schema location =
+  let reader = Reader {
+    root = location.root, schema = schema,
+    includes = patterns location.root location.include,
+    excludes = (patterns location.root location.exclude).rules
+  }
+  let entries = @mutableArray.new ()
+  let pages = @mutableMap.new ()
+  let names = @array.sort (@array.fromList (@fs.listDir reader.root))
+  let _ = readDirectory reader "" names 0 entries pages
+  Collection { entries = @mutableArray.toArray entries, pages = @mutableMap.toMap pages }

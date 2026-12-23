@@ -7,7 +7,6 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const siteDir = path.join(scriptDir, "_site");
 const apiPrefix = process.env.TKY_DOC_PREFIX || "/api";
 const apiDir = path.join(siteDir, apiPrefix.slice(1));
-const withIslands = fs.existsSync(path.join(siteDir, "islands/boot.mjs"));
 const contentDir = path.join(scriptDir, "content");
 const assetsDir = path.join(scriptDir, "assets");
 
@@ -123,7 +122,10 @@ if (!["clean", "html", "slash"].includes(format)) throw new Error("Invalid URL f
 const pageFile = slug => format === "slash" && slug !== "index" ? slug + "/index.html" : slug + ".html";
 const pageUrl = slug => format === "html" ? slug + ".html" : slug === "index" ? "./" : slug + (format === "slash" ? "/" : "");
 const hasApiDir = fs.existsSync(apiDir) && fs.statSync(apiDir).isDirectory();
-if (withIslands) check(hasApiDir, "Missing API reference under " + apiPrefix);
+check(hasApiDir, "Missing API reference under " + apiPrefix);
+for (const file of ["boot.mjs", "search.mjs", "search.wasm"]) {
+  check(fs.existsSync(path.join(siteDir, "islands", file)), "Missing island asset " + file);
+}
 
 // 1. Required output files exist and are non-empty
 for (const slug of expectedSlugs) {
@@ -170,24 +172,23 @@ function checkHead(page, html, assets, root) {
   const prefix = path.relative(path.dirname(path.join(siteDir, page)), root);
   const assetUrl = url => prefix ? prefix + "/" + url : url;
   const meta = html.indexOf('<meta name="color-scheme" content="light dark">');
+  const preload = html.indexOf(`<link rel="preload" as="style" href="${assetUrl(assets["theme.css"]?.url)}">`);
   const init = html.indexOf(`<script src="${assetUrl(assets["theme.js"]?.url)}"></script>`);
   const css = html.indexOf('<link rel="stylesheet"');
-  check(meta >= 0 && meta < init && init < css && css < html.indexOf("</head>"),
-    `${page}: expected color scheme, synchronous theme script, then CSS in head`);
+  check(meta >= 0 && meta < preload && preload < init && init < css && css < html.indexOf("</head>"),
+    `${page}: expected color scheme, theme preload, synchronous script, then CSS in head`);
   for (const { url } of Object.values(assets)) {
     const attr = url.endsWith(".js") ? "src" : "href";
     check(html.includes(`${attr}="${assetUrl(url)}"`), `${page}: missing ${url}`);
   }
-  if (withIslands) {
-    const base = path.dirname(path.join(siteDir, page));
-    const assetPath = url => url.startsWith("/") ? path.resolve(siteDir, url.slice(1)) : path.resolve(base, url);
-    const module = html.match(/data-tky-module="([^"]+)"/)?.[1];
-    const boot = html.match(/<script[^>]*src="([^"]*islands\/boot\.mjs)"/)?.[1];
-    check(module && assetPath(module) === path.join(siteDir, "islands/search.mjs"), page + ": missing search module");
-    check(boot && assetPath(boot) === path.join(siteDir, "islands/boot.mjs"), page + ": missing boot module");
-    check(html.includes('data-tky-slot="query"') && html.includes('data-tky-node="1"') &&
-      html.includes('data-tky-when="interaction"'), page + ": missing search bindings");
-  }
+  const base = path.dirname(path.join(siteDir, page));
+  const assetPath = url => url.startsWith("/") ? path.resolve(siteDir, url.slice(1)) : path.resolve(base, url);
+  const module = html.match(/data-tky-module="([^"]+)"/)?.[1];
+  const boot = html.match(/<script[^>]*src="([^"]*islands\/boot\.mjs)"/)?.[1];
+  check(module && assetPath(module) === path.join(siteDir, "islands/search.mjs"), page + ": missing search module");
+  check(boot && assetPath(boot) === path.join(siteDir, "islands/boot.mjs"), page + ": missing boot module");
+  check(html.includes('data-tky-slot="query"') && html.includes('data-tky-node="1"') &&
+    html.includes('data-tky-when="interaction"'), page + ": missing search bindings");
   check(html.includes("theme-icon-light") && html.includes("theme-icon-dark"), `${page}: missing theme labels`);
 }
 
@@ -198,6 +199,7 @@ for (const route of ["/assets/*", apiPrefix + "/assets/*"]) {
   check(headers.includes(`${route}\n  Cache-Control: public, max-age=31536000, immutable`),
     `_headers: missing immutable cache for ${route}`);
 }
+check(headers.includes("Content-Security-Policy: ") && headers.includes("'wasm-unsafe-eval'"), "Missing CSP for island scripts");
 check(headers.includes('Speculation-Rules: "/prerender.json"') &&
   headers.includes("Content-Type: application/speculationrules+json") &&
   fs.existsSync(path.join(siteDir, "prerender.json")), "Missing prerender configuration");
@@ -216,10 +218,10 @@ for (const slug of expectedSlugs) {
 }
 
 let totalInternalLinks = 0;
-let deferredApiLinks = 0;
 for (const [pageName, html] of pageHtml.entries()) {
   check(html.startsWith("<!DOCTYPE html>"), `${pageName}: missing DOCTYPE`);
   checkHead(pageName, html, guideAssets, siteDir);
+  check(html.includes("&#39;wasm-unsafe-eval&#39;"), pageName + ": missing Wasm CSP");
   check(html.includes('id="theme-toggle"'), `${pageName}: missing theme toggle button`);
   check(html.includes('class="docs-sidebar"'), `${pageName}: missing left sidebar`);
   check(html.includes('id="mobile-drawer"'), `${pageName}: missing mobile drawer`);
@@ -254,11 +256,6 @@ for (const [pageName, html] of pageHtml.entries()) {
       continue;
     }
     const [rawPath, anchor] = rawHref.split("#");
-    const isApiTarget = path.resolve(base, rawPath).startsWith(apiDir);
-    if (isApiTarget && !hasApiDir) {
-      deferredApiLinks += 1;
-      continue;
-    }
     const targetPath = resolveLink(base, rawPath);
     const targetPage = path.relative(siteDir, targetPath);
     check(fs.existsSync(targetPath), `${pageName}: broken internal link ${rawHref}`);
@@ -269,7 +266,7 @@ for (const [pageName, html] of pageHtml.entries()) {
   }
 }
 
-// 3. Verify optional generated api/ docs site when present
+// 3. Verify the API subrouter
 let apiHtmlCount = 0;
 let apiSvgCount = 0;
 if (hasApiDir) {
@@ -296,6 +293,10 @@ if (hasApiDir) {
       const apiIdx = JSON.parse(fs.readFileSync(apiSearchPath, "utf8"));
       const entries = Array.isArray(apiIdx) ? apiIdx : apiIdx.entries;
       check(Array.isArray(entries) && entries.length > 0, "API search index has no entries");
+      check(entries.some(item => item.pkg_path === "std/content" && item.name === "markdownRouter"),
+        "Missing Markdown subrouter in API search");
+      check(entries.some(item => item.pkg_path === "std/http_server" && item.name === "exportStatic"),
+        "Missing static exporter in API search");
       for (const item of entries) {
         const [url, anchor] = item.url.split("#");
         const ids = apiIdMap.get(resolveLink(apiDir, url));
@@ -312,12 +313,10 @@ if (hasApiDir) {
   for (const [fullPath, html] of apiHtmlMap.entries()) {
     const rel = path.relative(siteDir, fullPath);
     checkHead(rel, html, apiAssets, apiDir);
-    if (withIslands) {
-      const guide = html.match(/<a class="doc-guide" href="([^"]+)"/)?.[1];
-      check(guide && resolveLink(path.dirname(fullPath), guide) === path.join(siteDir, "index.html"),
-        rel + ": incorrect guide backlink");
-      check(html.includes("&#39;wasm-unsafe-eval&#39;"), rel + ": missing Wasm CSP");
-    }
+    const guide = html.match(/<a class="doc-guide" href="([^"]+)"/)?.[1];
+    check(guide && resolveLink(path.dirname(fullPath), guide) === path.join(siteDir, "index.html"),
+      rel + ": incorrect guide backlink");
+    check(html.includes("&#39;wasm-unsafe-eval&#39;"), rel + ": missing Wasm CSP");
     check(html.includes("doc-sidebar"), `${rel}: missing doc-sidebar landmark`);
     check(html.includes("doc-main"), `${rel}: missing doc-main landmark`);
     check(html.includes("doc-toc"), `${rel}: missing doc-toc landmark`);
@@ -392,7 +391,12 @@ if (fs.existsSync(indexPath)) {
     const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8"));
     check(Array.isArray(parsed), "search-index.json must be a JSON array");
     const foundSlugs = new Set(parsed.map((item) => item.slug));
+    check(parsed.length === expectedSlugs.length, "Unexpected guide search entry count");
+    check(parsed.every((item, i) => item.slug === expectedSlugs[i]), "Guide search and navigation order differ");
     for (const item of parsed) {
+      check(item.title && item.description && item.section && Array.isArray(item.headings),
+        "Incomplete guide search metadata for " + item.slug);
+      check(!Object.hasOwn(item, "body"), "Unexpected guide body in search index for " + item.slug);
       check(item.url === pageUrl(item.slug), "Wrong guide search URL " + item.url);
     }
     for (const slug of expectedSlugs) {
@@ -449,9 +453,7 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
-const apiSummary = hasApiDir
-  ? `api/ verified (${apiHtmlCount} HTML pages, ${apiSvgCount} pages with inline SVG)`
-  : `api/ not built yet (${deferredApiLinks} api/* link(s) deferred)`;
+const apiSummary = `API verified (${apiHtmlCount} HTML pages, ${apiSvgCount} pages with inline SVG)`;
 
 console.log(
   `PASS: ${expectedSlugs.length} HTML pages, ${totalInternalLinks} internal links/anchors verified, ${apiSummary}, CSS/JS/search-index/forbidden/hygiene checks green.`

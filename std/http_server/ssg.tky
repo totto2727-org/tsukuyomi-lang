@@ -1,0 +1,158 @@
+-- Keep route registration, request dispatch and materialization separate.
+-- Validation of the complete manifest precedes the first filesystem write.
+record StaticRequest {
+  request : HttpRequest,
+  indexPage : Bool
+}
+
+pub fn hashedAssetPath : String -> String -> String -> String
+pub fn hashedAssetPath name extension body =
+  let digest = @str.sliceClamped (@crypto.sha256StringHex body) 0 16
+  "assets/" ++ name ++ "." ++ digest ++ "." ++ extension
+
+pub fn routerAsset : HttpRouter -> String -> String -> String -> HttpRouter
+pub fn routerAsset router path mime body =
+  routerGet router path (HttpHandler (\_ ->
+    HttpResponse { status = 200, headers = @map.fromList [("content-type", mime)], body = body }))
+
+fn staticFingerprint : String -> String -> Bool
+fn staticFingerprint path body =
+  let file = sfLastSegment path
+  if @str.len file < 20 then false
+  else
+    let digest = @str.sliceClamped (@crypto.sha256StringHex body) 0 16
+    @str.contains file ("." ++ digest ++ ".")
+
+fn siteResponse : Bool -> String -> HttpRequest -> HttpResponse -> HttpResponse
+fn siteResponse islands speculation req response =
+  let cache = @ui_web.documentCacheControl (staticFingerprint req.path response.body)
+  let cached =
+    match headerGet response.headers "cache-control" with
+      | @option.Some _ -> response
+      | @option.None -> responseWithHeader response "cache-control" cache
+  let csp = responseWithHeader cached "content-security-policy" (@ui_web.documentCsp islands)
+  let result = responseWithHeader csp "x-content-type-options" "nosniff"
+  if speculation == "" then result
+  else responseWithHeader result "speculation-rules" ("\"" ++ speculation ++ "\"")
+
+pub fn siteMiddleware : Bool -> String -> HttpMiddleware
+pub fn siteMiddleware islands speculation =
+  middlewareMake "site" (\next -> HttpHandler (\req ->
+    siteResponse islands speculation req (runHandler next req)))
+
+fn expandSegments : Array String -> Map String String -> Int -> String -> String ! [IoError]
+fn expandSegments segments params i path =
+  if i < 0 || i >= @array.len segments then
+    if path == "" then "/" else path
+  else
+    let segment = @array.at segments i
+    let value =
+      if @str.startsWith segment ":" || @str.startsWith segment "*" then
+        let name = @str.sliceClamped segment 1 (@str.len segment)
+        let arg = @map.getOr params name ""
+        if arg == "" || (@str.startsWith segment ":" && @str.contains arg "/") then
+          raise (IoError { message = "Invalid static parameter " ++ segment ++ " under " ++ path })
+        else arg
+      else segment
+    expandSegments segments params (i + 1) (path ++ "/" ++ value)
+
+fn addStaticParams : HttpRoute -> Int -> MutableArray StaticRequest -> Unit ! [IoError] with { Mut }
+fn addStaticParams route i out =
+  if i < 0 || i >= @array.len route.staticParams then ()
+  else
+    let params = @array.at route.staticParams i
+    let path = expandSegments (splitPathSegments route.pattern) params 0 ""
+    if not (@ui_web.validMountPrefix path) then
+      raise (IoError { message = "Invalid static path " ++ path })
+    else
+      let url = if path != "/" && @str.endsWith route.pattern "/" then path ++ "/" else path
+      let req = makeRequest GET url (@map.empty ()) ""
+      let _ = @mutableArray.push out (StaticRequest { request = req, indexPage = route.indexPage })
+      addStaticParams route (i + 1) out
+
+fn collectStaticRequests : Array HttpRoute -> Int -> MutableArray StaticRequest -> Array StaticRequest ! [IoError] with { Mut }
+fn collectStaticRequests routes i out =
+  if i < 0 || i >= @array.len routes then @mutableArray.toArray out
+  else
+    let route = @array.at routes i
+    let _ = if methodsEq route.method GET then addStaticParams route 0 out else ()
+    collectStaticRequests routes (i + 1) out
+
+fn staticRequestOf : StaticRequest -> HttpRequest
+fn staticRequestOf entry = entry.request
+
+fn dispatchStatic : HttpRouter -> Array StaticRequest -> Array HttpResponse ! [IoError] with { Async, Mut }
+fn dispatchStatic router entries =
+  let layerStack =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge MemoryHttpServerLayer
+  let requests = @array.map staticRequestOf entries
+  (
+    let _ = HttpServer.mount router
+    let count = @array.len requests
+    let workers = if count < 8 then 1 else @parallelism.jobs ()
+    dispatchRange requests 0 count workers
+  )
+    |> Effect.provide layerStack
+    |> catch
+      | HttpServerError { kind = _, status, message } ->
+        raise (IoError { message = "Static request failed (" ++ @int.toString status ++ "): " ++ message })
+
+fn staticHeader : HttpResponse -> String -> String
+fn staticHeader response name =
+  match headerGet response.headers name with
+    | @option.None -> ""
+    | @option.Some value -> value
+
+fn staticPath : @ui_web.UrlFormat -> StaticRequest -> HttpResponse -> String
+fn staticPath format entry response =
+  let url = entry.request.path
+  let relative = @str.sliceClamped (sfStripTrailingSlashes url) 1 (@str.len url)
+  if relative == "" then "index.html"
+  else if entry.indexPage then @ui_web.pagePath format (relative ++ "/index")
+  else if @str.endsWith relative ".html" then relative
+  else if @str.startsWith (staticHeader response "content-type") "text/html" then @ui_web.pagePath format relative
+  else relative
+
+fn staticManifest : @ui_web.UrlFormat -> Array StaticRequest -> Array HttpResponse -> Int -> MutableSet String -> MutableArray String -> Array String ! [IoError] with { Mut }
+fn staticManifest format entries responses i seen files =
+  if i < 0 || i >= @array.len entries || i >= @array.len responses then @mutableArray.toArray files
+  else
+    let entry = @array.at entries i
+    let response = @array.at responses i
+    let path = staticPath format entry response
+    if response.status != 200 then
+      raise (IoError { message = entry.request.path ++ " returned HTTP " ++ @int.toString response.status })
+    else if path == "_headers" || @mutableSet.has seen path then
+      raise (IoError { message = "Duplicate static output " ++ path })
+    else
+      let _ = @mutableSet.add seen path
+      let _ = @mutableArray.push files path
+      staticManifest format entries responses (i + 1) seen files
+
+fn staticWrite : String -> Array String -> Array HttpResponse -> Int -> Unit ! [IoError] with { Fs }
+fn staticWrite dir files responses i =
+  if i < 0 || i >= @array.len responses || i >= @array.len files then ()
+  else
+    let path = dir ++ "/" ++ @array.at files i
+    let parent = @str.sliceClamped path 0 (sfFindLastByte path 47 (@str.len path - 1))
+    let _ = @fs.mkdirAll parent
+    let _ = @fs.writeFile path (@array.at responses i).body
+    staticWrite dir files responses (i + 1)
+
+pub fn exportStatic : HttpRouter -> @ui_web.UrlFormat -> String -> Bool -> Array String ! [IoError] with { Fs, Mut, Async }
+pub fn exportStatic router format dir dryRun =
+  let entries = collectStaticRequests router.routes 0 (@mutableArray.new ())
+  let responses = dispatchStatic router entries
+  let files = staticManifest format entries responses 0 (@mutableSet.new ()) (@mutableArray.new ())
+  let headers = staticHeaders entries responses
+  let _ =
+    if dryRun then ()
+    else
+      let _ = @fs.mkdirAll dir
+      let _ = staticWrite dir files responses 0
+      @fs.writeFile (dir ++ "/_headers") headers
+  @array.push files "_headers"

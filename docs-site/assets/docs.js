@@ -148,7 +148,7 @@
     for (var i = 0; i < items.length; i += 1) {
       var item = items[i];
       var headings = Array.isArray(item.headings) ? item.headings.join(" ") : "";
-      var haystack = [item.title, item.section, item.description, headings, item.body]
+      var haystack = [item.title, item.section, item.description, headings]
         .join(" ")
         .toLowerCase();
       if (wasmScore ? wasmScore(trimmed, haystack, "", "", "") > 0n : haystack.indexOf(trimmed) !== -1) {
@@ -176,7 +176,7 @@
 
       var desc = document.createElement("div");
       desc.className = "search-result-desc";
-      desc.textContent = String(entry.excerpt || entry.description || "");
+      desc.textContent = String(entry.description || "");
 
       link.appendChild(meta);
       link.appendChild(title);

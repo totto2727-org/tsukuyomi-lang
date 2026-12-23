@@ -7,6 +7,25 @@ files, `std/schema` request validation with OpenAPI 3.1.0 generation,
 `ConnInfo`/`TestClient`, and HTTP/2 DoS hardening guards (Rapid Reset,
 CONTINUATION flood, and HPACK dynamic table bounds).
 
+## Static export
+
+Use the same router for live requests and static files. Register a literal GET
+with `routerGet`. Use `routerStaticGet` for each dynamic pattern and supply an
+array of parameter maps. Each map specifies one request. A plain dynamic GET
+remains available for live requests only.
+
+```tky
+let params = @array.fromList [@map.fromList [("slug", "install")]]
+let router = @http_server.routerStaticGet (@http_server.routerEmpty ()) "/guide/:slug" params handler
+let site = @http_server.routerUse router (@http_server.siteMiddleware true "/prerender.json")
+let files = @http_server.exportStatic site @ui_web.CleanUrl "_site" false
+```
+
+Return `text/html` for pages. Use `@ui_web.pageUrl` to build public links
+and register assets with `routerAsset`. The last argument of `exportStatic`
+selects a dry run. The exporter rejects duplicate outputs and non-200 responses.
+It preserves registration order when requests run in parallel.
+
 ## Concurrent dispatch
 
 Call `@http_server.dispatchBatch requests` inside an in-memory `HttpServer` layer for
@@ -15,7 +34,7 @@ overlap and must synchronize shared side effects. An empty array or one
 request does not start child Fibers. Each request obtains its own router
 snapshot, so a concurrent mount can affect part of a batch.
 
-Call `@http_server.serveLoopback router` to mount a router and serve until
+Call `@http_server_tls.serveLoopback router` to mount a router and serve until
 another Fiber closes the listener with `LoopbackHttpServer.close ()`. Each
 connection or HTTP/2 stream is polled and dispatched immediately in its own
 Fiber; a semaphore bounded by the current job limit `J` runs at most `J`
@@ -105,7 +124,7 @@ let staticHandler =
     (@http_server.defaultStaticFilesConfig "/public")
     (@map.fromList [("/public/index.html", "<h1>Ready</h1>")])
 let proxy =
-  @http_server.proxyHandlerWithTls
+  @http_server_tls.proxyHandlerWithTls
     (@http_server.defaultProxyConfig "https://backend.internal")
     (@http_tls.defaultHttpClientConfig ())
 ```
@@ -122,7 +141,7 @@ let (clientIp, isTrusted) =
 
 ## Module Layout
 
-- `types.tky`, `errors.tky`, `router.tky`, `server.tky`, `loopback_layer.tky`, `http2_guard.tky`: Core HTTP types, refinement bounds, HTTP/1.1 codec, typed router, `HttpServer` / `LoopbackHttpServer` layers, and HTTP/2 DoS guards.
+- `types.tky`, `errors.tky`, `router.tky`, `server.tky`, `http2_guard.tky`: Core HTTP types, refinement bounds, HTTP/1.1 codec, typed router, `HttpServer` layers, and HTTP/2 DoS guards.
 - `middleware.tky`, `middleware_security.tky`, `middleware_perf.tky`, `middleware_ops.tky`: Cross-cutting middlewares (error mapping, bearer/basic/JWT/JWKS auth, CSRF, secure headers, IP restriction, trusted hosts, HTTPS redirect, body limit, CORS, compression, ETag, Cache-Control, weighted response cache, structured access logs, request ID, Server-Timing, timeout, trailing slash, method override, pretty JSON, conditional combinators).
 - `cookie.tky`, `jwt.tky`, `accepts.tky`, `streaming.tky`, `sse.tky`, `proxy.tky`, `static_files.tky`, `websocket.tky`, `openapi.tky`, `testing.tky`: HTTP helper modules.
 
@@ -133,4 +152,4 @@ let (clientIp, isTrusted) =
 - `std_http_websocket.fsl` / `.testplan.json` -> `std_http_websocket_fsl_{oracle,adapter}_test.tky`
 - `std_http_conditional_cache.fsl` / `.testplan.json` -> `std_http_conditional_cache_fsl_{oracle,adapter}_test.tky`
 - `std_http_security_pipeline.fsl` / `.testplan.json` -> `std_http_security_pipeline_fsl_{oracle,adapter}_test.tky`
-- `http_server_test.tky`, `http_security_test.tky`, `http_perf_ops_test.tky`, `http_helpers_test.tky`, `http_tls_integration_test.tky`: Unit, helper, middleware, and loopback TLS/H2 integration tests.
+- `http_server_test.tky`, `http_security_test.tky`, `http_perf_ops_test.tky`, `http_helpers_test.tky`: Unit, helper, and middleware tests.

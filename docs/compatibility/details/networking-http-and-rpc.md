@@ -56,7 +56,7 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Effect signature: ! [HttpServerError] with { @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
 - Layer / Scope / Stream contract: Sans-IO HTTP/1.1, HTTP/2 DoS guards, SSE/chunked streaming, RFC 6455 WebSocket framing, composable HttpMiddleware guards, reverse proxy, static files, Schema validation with OpenAPI 3.1.0, and deterministic TestClient.
 - FSL spec: `std/http_server/std_http_router_middleware.fsl`
-- Tests: `std/http_server/http_server_test.tky`, `std/http_server/http_security_test.tky`, `std/http_server/http_perf_ops_test.tky`, `std/http_server/http_helpers_test.tky`, `std/http_server/std_http_router_middleware.testplan.json`, `std/http_server/std_http_websocket.testplan.json`, `std/http_server/std_http_conditional_cache.testplan.json`, `std/http_server/std_http_security_pipeline.testplan.json`
+- Tests: `std/http_server/http_server_test.tky`, `std/http_server/ssg_test.tky`, `std/http_server_tls/transport_test.tky`, `std/http_server/http_security_test.tky`, `std/http_server/http_perf_ops_test.tky`, `std/http_server/http_helpers_test.tky`, `std/http_server/std_http_router_middleware.testplan.json`, `std/http_server/std_http_websocket.testplan.json`, `std/http_server/std_http_conditional_cache.testplan.json`, `std/http_server/std_http_security_pipeline.testplan.json`
 
 #### Key APIs
 
@@ -70,7 +70,7 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 #### Constraints and Differences
 
 - Cross-cutting auth/error guards belong in HttpMiddleware rather than scattered route handler statements.
-- Includes HTTP/2 frame DoS guard (std/http_server/http2_guard.tky) and LoopbackHttpServerLayer.
+- Includes the HTTP/2 frame DoS guard and static export from HttpRouter. Import std/http_server_tls for LoopbackHttpServerLayer.
 - Adds co-located FSL 5 specs for WebSocket lifecycle, conditional cache/compression Vary invariants, and ordered security gate pipeline.
 
 ### `std/http_tls` (`implemented`)
@@ -79,7 +79,7 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Effect signature: ! [HttpError] with { HttpClient }
 - Layer / Scope / Stream contract: Selective-link native rustls/HTTP1/HTTP2 client and loopback bridge with SSRF/redirect/header security guards and zero curl subprocess dependency.
 - FSL spec: `std/http_tls/http_client_security_guard.fsl`
-- Tests: `std/http_tls/http_tls_test.tky`, `std/http_server/http_tls_integration_test.tky`, `std/http_tls/http_client_security_guard.testplan.json`, `std/http_server/http2_frame_dos_guard.testplan.json`
+- Tests: `std/http_tls/http_tls_test.tky`, `std/http_server_tls/http_tls_integration_test.tky`, `std/http_tls/http_client_security_guard.testplan.json`, `std/http_server/http2_frame_dos_guard.testplan.json`
 
 #### Key APIs
 

@@ -84,18 +84,16 @@ const tkyTests = [
   `if [ -n "$TKY_GO_BIN" ]; then export TKY_GO_BIN; ${ensureTkyx}; ./_build/bin/tkyx examples/foreign_go_demo/verify_foreign_go.tkyx; else echo "Skipping Go demo (requires Go)"; fi`,
 ].join('; ')
 
-const docsApiCommand = (integrated: boolean): string =>
-  `TKY_STD_DIR=std ${integrated ? '' : 'exec '}./_build/bin/tky doc --html ${integrated ? '--search-island ' : ''}--url-format "\${TKY_DOC_URL_FORMAT:-clean}" --include-std --package std/ --mount-prefix "\${TKY_DOC_PREFIX:-/api}" --out "docs-site/_site\${TKY_DOC_PREFIX:-/api}" .`
-
-const docsApiScript = [...tkyEnvPrefix, docsApiCommand(false)].join(' && ')
+const docsApiScript = [
+  ...tkyEnvPrefix,
+  `TKY_STD_DIR=std exec ./_build/bin/tky doc --html --url-format "\${TKY_DOC_URL_FORMAT:-clean}" --include-std --package std/ --mount-prefix "\${TKY_DOC_PREFIX:-/api}" --out "docs-site/_site\${TKY_DOC_PREFIX:-/api}" .`,
+].join(' && ')
 
 const docsBuildScript = [
   ...tkyEnvPrefix,
   'rm -rf docs-site/_site',
-  './_build/bin/tky run --backend cranelift docs-site',
-  docsApiCommand(true),
   './_build/bin/tky build --target wasm-core --emit-js docs-site/search',
-  'node docs-site/build_islands.mjs',
+  'TKY_STD_DIR=std ./_build/bin/tky run --backend cranelift docs-site',
   'node docs-site/search/verify.mjs',
   'exec node docs-site/verify_docs_site.mjs',
 ].join(' && ')
@@ -167,6 +165,8 @@ export default defineConfig({
             'tky.mod',
             'cmd/**',
             'compiler/**',
+            'docs-site/*.tky',
+            'docs-site/tky.pkg',
             'std/**',
             'specs/**',
             'examples/advanced_demo/**',
@@ -186,7 +186,15 @@ export default defineConfig({
       'check:tky': {
         cache: {
           env: ['TKY_RT_INCLUDE_DIR', 'TKY_RT_LIB_PATH', 'TKY_STD_DIR', 'TKY_CRANELIFT_EMIT_BIN'],
-          input: ['tky.mod', 'cmd/**', 'compiler/**', 'std/**', '_build/bin/tky'],
+          input: [
+            'tky.mod',
+            'cmd/**',
+            'compiler/**',
+            'docs-site/*.tky',
+            'docs-site/tky.pkg',
+            'std/**',
+            '_build/bin/tky',
+          ],
         },
         command: buildTkyCommand('check'),
       },

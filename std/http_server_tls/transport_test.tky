@@ -1,0 +1,280 @@
+capability HuTlsIdentity {
+  certs : Unit -> @http_tls.LoopbackTlsCerts ! Never
+}
+
+scoped layer HuTlsIdentityLayer : HuTlsIdentity with { Ffi } = {
+  acquire = (
+    @http_tls.generateLoopbackTestCaCert "127.0.0.1"
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message = _ } ->
+          @http_tls.LoopbackTlsCerts { caCertPem = "", serverCertPem = "", serverKeyPem = "" }
+  ),
+  release = \_ -> (),
+  make = \cert -> { certs = \_ -> cert }
+}
+
+layer HuH2TransportConfig : @http_server_tls.LoopbackServerConfigProvider with { HuTlsIdentity } = {
+  config = \_ ->
+    let cert = HuTlsIdentity.certs ()
+    @http_server_tls.LoopbackTransportConfig {
+      port = 0,
+      certPem = cert.serverCertPem,
+      keyPem = cert.serverKeyPem,
+      enableH2 = true,
+      h2 = @http_server.defaultHttp2HardeningConfig ()
+    }
+}
+
+test "LoopbackHttpServerLayer serves real loopback socket via HttpRouter and @fiber.zip" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server_tls.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_server_tls.LoopbackHttpServerLayer
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerGet r "/live/:name" (@http_server.HttpHandler (\req ->
+        let nm = @map.getOr (@http_server.requestPathParams req) "name" ""
+        @http_server.responseText 200 ("hi:" ++ nm)
+      )))
+  let (respStatus, respBody, totalReqs, countedReqs) =
+    (
+      let url = @http_server_tls.LoopbackHttpServer.baseUrl () ++ "/live/tsukuyomi"
+      let (_, rpPair) =
+        @fiber.zip
+          (\() -> @http_server_tls.serveLoopback router)
+          (\() ->
+            let r =
+              (@http_tls.sendDefault (@platform.httpGet url))
+                |> catch
+                  | @platform.HttpError { kind = _, status = s, message = m } ->
+                    @platform.HttpResponse { headers = @map.empty (), body = m, status = s }
+            let @platform.HttpResponse { headers = _, body = rb, status = rs } = r
+            let st =
+              (@http_server_tls.LoopbackHttpServer.stats ())
+                |> catch
+                  | @http_server.HttpServerError { kind = _, status = _, message = _ } ->
+                    @http_tls.LoopbackServerStats {
+                      acceptedConnections = 0,
+                      totalRequests = 0,
+                      h1Requests = 0,
+                      h2Requests = 0,
+                      rejectedRapidResets = 0,
+                      rejectedHeaderFloods = 0
+                    }
+            let counted = @http_server_tls.LoopbackHttpServer.requestCount ()
+            let _ = @http_server_tls.LoopbackHttpServer.close ()
+            (rs, rb, st.totalRequests, counted))
+      let (rs, rb, total, counted) = rpPair
+      (rs, rb, total, counted)
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = m } -> (s, m, 0, 0)
+  let _ = @test.assertEq respStatus 200
+  let _ = @test.assertEq respBody "hi:tsukuyomi"
+  let _ = @test.assertEq totalReqs 1
+  @test.assertEq countedReqs 1
+
+test "LoopbackHttpServerLayer edges" =
+  let router = @http_server.routerEmpty ()
+  let lbLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server_tls.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_server_tls.LoopbackHttpServerLayer
+  let _ =
+    (
+      let _ = @http_server_tls.LoopbackHttpServer.boundPort ()
+      let _ = @http_server_tls.LoopbackHttpServer.mount router
+      let _ = @http_server_tls.LoopbackHttpServer.mount router
+      let _ = @test.assertEq (@http_server_tls.LoopbackHttpServer.requestCount ()) 0
+      let _ = @http_server_tls.LoopbackHttpServer.close ()
+      let _ = @http_server_tls.LoopbackHttpServer.close ()
+      let _ = @test.assertEq (@http_server_tls.LoopbackHttpServer.boundPort ()) 0
+      let _ = @test.assertEq (@http_server_tls.LoopbackHttpServer.baseUrl ()) ""
+      let _ = @http_server_tls.LoopbackHttpServer.stats ()
+      let _ = @http_server_tls.LoopbackHttpServer.mount router |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      let _ = @http_server_tls.LoopbackHttpServer.serve () |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+      ()
+    )
+      |> Effect.provide lbLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ()
+  @test.assertTrue true
+
+test "LoopbackHttpServerLayer dispatches a second HTTP/2 stream while the first handler still runs" =
+  let baseLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge HuTlsIdentityLayer
+      |> Layer.provideMerge HuH2TransportConfig
+      |> Layer.provideMerge @http_server_tls.LoopbackHttpServerLayer
+  let gate = @queue.bounded 1
+  let router =
+    @http_server.routerEmpty ()
+      |> (\r -> @http_server.routerGet r "/gate" (@http_server.HttpHandler (\_ ->
+        let _ = @queue.take gate
+        @http_server.responseText 200 "first")))
+      |> (\r -> @http_server.routerGet r "/release" (@http_server.HttpHandler (\_ ->
+        let _ = @queue.offer gate ()
+        @http_server.responseText 200 "second")))
+  let (gateStatus, gateBody, releaseStatus, releaseBody, h2Reqs, acceptedConns) =
+    (
+      let base = @http_server_tls.LoopbackHttpServer.baseUrl ()
+      let certs = HuTlsIdentity.certs ()
+      let cfg = @http_tls.HttpClientConfig {
+        connectTimeoutMs = 5000,
+        totalTimeoutMs = 5000,
+        maxRedirects = 0,
+        maxResponseBodyBytes = 1048576,
+        allowHttp2 = true,
+        caCertPem = certs.caCertPem,
+        sslCertFile = "",
+        sslCertDir = "",
+        httpProxy = "",
+        httpsProxy = "",
+        noProxy = "",
+        ignoreEnvProxy = true,
+        poolKey = "hu-continuous-overlap"
+      }
+      let send = \path ->
+        @http_tls.sendDetailedWithConfig cfg (@platform.httpGet (base ++ path))
+          |> catch
+            | @platform.HttpError { kind = _, status = s, message = m } ->
+              @http_tls.HttpDetailedResponse {
+                status = s,
+                httpVersion = "ERR",
+                finalUrl = "",
+                redirectCount = 0,
+                headers = @map.empty (),
+                body = m
+              }
+      let (_, cRes) =
+        @fiber.zip
+          (\() ->
+            (@http_server_tls.serveLoopback router)
+              |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ())
+          (\() ->
+            let (a, b) =
+              @clock.timeout 8000 (\() ->
+                @fiber.zip
+                  (\() ->
+                    let r = send "/gate"
+                    (r.status, r.body))
+                  (\() ->
+                    let _ = @clock.sleepMs 150
+                    let r = send "/release"
+                    (r.status, r.body)))
+                |> catch
+                  | TimeoutError { message = _ } -> ((-1, "timeout"), (-1, "timeout"))
+            let st =
+              (@http_server_tls.LoopbackHttpServer.stats ())
+                |> catch
+                  | @http_server.HttpServerError { kind = _, status = _, message = _ } ->
+                    @http_tls.LoopbackServerStats {
+                      acceptedConnections = 0,
+                      totalRequests = 0,
+                      h1Requests = 0,
+                      h2Requests = 0,
+                      rejectedRapidResets = 0,
+                      rejectedHeaderFloods = 0
+                    }
+            let _ = @http_server_tls.LoopbackHttpServer.close ()
+            let (gateSt, gateBd) = a
+            let (relSt, relBd) = b
+            (gateSt, gateBd, relSt, relBd, st.h2Requests, st.acceptedConnections))
+      cRes
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = m } -> (s, m, s, m, 0, 0)
+  let _ = @test.assertEq gateStatus 200
+  let _ = @test.assertEq gateBody "first"
+  let _ = @test.assertEq releaseStatus 200
+  let _ = @test.assertEq releaseBody "second"
+  let _ = @test.assertEq h2Reqs 2
+  @test.assertEq acceptedConns 1
+
+test "TLS proxy forwards requests and maps transport errors" =
+  let baseCfg = @http_server.defaultProxyConfig "https://upstream.example///"
+  let reqV6 = @http_server.makeRequest @http_server.GET "/x" (@map.empty ()) ""
+  -- proxyForwardWithTls & proxyHandlerWithTls: invalid config error path (zero network)
+  let baseTls = @http_tls.defaultHttpClientConfig ()
+  let badTlsCfg = @http_tls.HttpClientConfig {
+    connectTimeoutMs = 0,
+    totalTimeoutMs = baseTls.totalTimeoutMs,
+    maxRedirects = baseTls.maxRedirects,
+    maxResponseBodyBytes = baseTls.maxResponseBodyBytes,
+    allowHttp2 = baseTls.allowHttp2,
+    caCertPem = baseTls.caCertPem,
+    sslCertFile = baseTls.sslCertFile,
+    sslCertDir = baseTls.sslCertDir,
+    httpProxy = baseTls.httpProxy,
+    httpsProxy = baseTls.httpsProxy,
+    noProxy = baseTls.noProxy,
+    ignoreEnvProxy = true,
+    poolKey = "thelp-bad"
+  }
+  let tlsBadUrlStatus =
+    (@http_server_tls.proxyForwardWithTls (@http_server.defaultProxyConfig "") badTlsCfg reqV6 |> (\_ -> 0))
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = _ } -> s
+  let tlsBadCfgStatus =
+    (@http_server_tls.proxyForwardWithTls baseCfg badTlsCfg reqV6 |> (\_ -> 0))
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = _ } -> s
+  let _ = @test.assertEq tlsBadUrlStatus 400
+  let _ = @test.assertEq tlsBadCfgStatus 502
+  let tlsHandlerFn = @http_server_tls.proxyHandlerWithTls baseCfg badTlsCfg
+  let tlsErrStatus =
+    (tlsHandlerFn reqV6 |> (\_ -> 0))
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = _ } -> s
+  let _ = @test.assertEq tlsErrStatus 502
+
+  -- proxyForwardWithTls real loopback forward via LoopbackHttpServerLayer
+  let lbLayer =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_server_tls.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_server_tls.LoopbackHttpServerLayer
+  let okTlsCfg = @http_tls.HttpClientConfig {
+    connectTimeoutMs = 5000,
+    totalTimeoutMs = 5000,
+    maxRedirects = 0,
+    maxResponseBodyBytes = 1048576,
+    allowHttp2 = false,
+    caCertPem = "",
+    sslCertFile = "",
+    sslCertDir = "",
+    httpProxy = "",
+    httpsProxy = "",
+    noProxy = "",
+    ignoreEnvProxy = true,
+    poolKey = "thelp-loopback"
+  }
+  let upRouter = @http_server.routerGet (@http_server.routerEmpty ()) "/echo" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "loopback-ok"))
+  let (lbStatus, lbBody) =
+    (
+      let lbUrl = @http_server_tls.LoopbackHttpServer.baseUrl ()
+      let lbProxyCfg = @http_server.defaultProxyConfig lbUrl
+      let (_, pair) =
+        @fiber.zip
+          (\() ->
+            (@http_server_tls.serveLoopback upRouter)
+              |> catch | @http_server.HttpServerError { kind = _, status = _, message = _ } -> ())
+          (\() ->
+            let r =
+              @http_server_tls.proxyForwardWithTls lbProxyCfg okTlsCfg (@http_server.makeRequest @http_server.GET "/echo" (@map.empty ()) "")
+                |> catch | @http_server.HttpServerError { kind = _, status = s, message = m } -> @http_server.responseText s m
+            let _ = @http_server_tls.LoopbackHttpServer.close ()
+            (@http_server.responseStatus r, @http_server.responseBody r))
+      pair
+    )
+      |> Effect.provide lbLayer
+      |> catch | @http_server.HttpServerError { kind = _, status = s, message = m } -> (s, m)
+  let _ = @test.assertEq lbStatus 200
+  @test.assertEq lbBody "loopback-ok"
