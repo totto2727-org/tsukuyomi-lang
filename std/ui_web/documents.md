@@ -17,6 +17,15 @@ fn guidePage plan =
 
 The serializer escapes attributes and metadata, emits policies before resources, and loads the theme script synchronously before CSS. Use `TemplateBody` with external styles, `StyledTemplateBody` when inline styles are permitted, or `NodeBody` for a UI node. Reserve `TrustedBody` and `TrustedHtml` for HTML that the caller has already escaped.
 
+## SPA, SSR and SSG
+
+All three modes use `std/ui_web` for the HTML document, theme assets, CSP and cache policy. The host chooses the body and the delivery method.
+
+- **SPA**. `tky package --target web` uses [the app bundler](../../compiler/app_cli/web_bundler.tky) to write one HTML page and a web manifest. The external scripts load the Wasm application into `#tky-app`. The default policy permits Wasm compilation. The theme script runs before the theme and application stylesheets. The default application stylesheet uses `--bg` and `--fg`.
+- **SSR and SSG**. [Cloudflare handlers](../cloudflare/http.tky) render a page for a request or return a static response. [Docgen](../../compiler/docgen/routes.md) exports one page per route and can activate islands on those pages. A future static exporter could use `std/http_server` route definitions with the same document API.
+
+Deploy the SPA bundle with its `_headers` file. On other hosts, apply the same rules to the response headers. Revalidate the entry page and manifest on each request. Cache the fingerprinted scripts, stylesheets, Wasm files, icons and other assets for one year.
+
 ## Theme and delivery
 
 Serve `documentThemeScript ()` and `documentThemeCssFor lightTokens darkTokens` at the two theme URLs. The convenience function `documentThemeCss ()` uses the default UI token sets. The script reads `tky-theme` before the body is parsed. A saved light or dark preference wins over the system setting. Missing, invalid or inaccessible storage leaves the choice to the system. The token stylesheet supplies the background and opts into same-origin view transitions.
