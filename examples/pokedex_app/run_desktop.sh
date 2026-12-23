@@ -42,8 +42,8 @@ fi
 rm -rf "${WS_DIR}" "${BUILD_DIR}" "${APP_DIR}"
 mkdir -p "${WS_DIR}" "${BUILD_DIR}" "${APP_DIR}/Contents/MacOS"
 
-ln -s "${SCRIPT_DIR}/domain" "${WS_DIR}/domain"
-ln -s "${SCRIPT_DIR}/ui" "${WS_DIR}/ui"
+cp -R "${SCRIPT_DIR}/domain" "${WS_DIR}/domain"
+cp -R "${SCRIPT_DIR}/ui" "${WS_DIR}/ui"
 cp "${SCRIPT_DIR}/desktop/tky.mod" "${WS_DIR}/tky.mod"
 cp "${SCRIPT_DIR}/desktop/tky.pkg" "${WS_DIR}/tky.pkg"
 cp "${SCRIPT_DIR}/desktop/main.tky" "${WS_DIR}/main.tky"
@@ -64,6 +64,16 @@ C_BUILD="${WS_DIR}/_build/c"
   -I"${SCRIPT_DIR}/desktop" \
   -c "${SCRIPT_DIR}/desktop/pokedex_desktop_bridge.c" \
   -o "${BUILD_DIR}/pokedex_desktop_bridge.o"
+
+if [[ "$RUN_MODE" == "smoke" ]]; then
+  /usr/bin/clang -std=c11 -Wall -Wextra -Werror \
+    -I"$RT_INC" -I"$SWIFT_BRIDGE_INC" \
+    "$SCRIPT_DIR/desktop/session_test.c" \
+    "$BUILD_DIR/pokedex_desktop_bridge.o" \
+    "$C_BUILD/libpokedex_app.a" "$LIB_LAYOUT" "$LIB_TKY_RT" \
+    -lpthread -o "$BUILD_DIR/session_test"
+  "$BUILD_DIR/session_test"
+fi
 
 MACOS_MIN="${MACOSX_DEPLOYMENT_TARGET:-$(xcrun --show-sdk-version)}"
 ARCH="$(uname -m)"

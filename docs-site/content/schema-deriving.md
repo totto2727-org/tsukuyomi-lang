@@ -32,16 +32,16 @@ pub(all) type Review =
 
 ```tky
 let decoded =
-  @schema.decodeString PositiveInt.schema "42"
+  (Some (@schema.decodeString PositiveInt.schema "42"))
     |> catch
       | @schema.DecodeError { path, message } ->
         let _ = @io.eprintln (path ++ ": " ++ message)
-        0
+        None
 ```
 
 ## `where` 精化型と `<Type>.decode` {#decode}
 
-数値や文字列の制約は `where` に書き、外部入力を受け取る境界で `<Type>.decode` を呼びます。
+精化型の値は、定数でも直接代入できません。検証済みの値は基底型として読み出せます。数値や文字列の制約は `where` に書き、外部入力を受け取る境界で `<Type>.decode` を呼びます。
 
 ```tky
 pub type Amount = Int where self > 0 and self <= 1000000 deriving (Schema)

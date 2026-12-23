@@ -8,7 +8,7 @@ pub error PokedexError {
 
 fn findLastNewline : String -> Int -> Int
 fn findLastNewline s idx =
-  if idx < 0 then -1
+  if idx < 0 || idx >= @str.len s then -1
   else if @str.at s idx == 10 then idx
   else findLastNewline s (idx - 1)
 
@@ -16,7 +16,7 @@ fn parseCurlOutput : String -> (Int, String)
 fn parseCurlOutput raw =
   let n = @str.len raw
   let nl = findLastNewline raw (n - 1)
-  if nl < 0 then
+  if nl < 0 || nl >= n then
     (0, raw)
   else
     let statusStr = @str.trim (@str.sliceAt raw (nl + 1) n)
@@ -60,13 +60,13 @@ pub layer LiveCurlHttpClient : @platform.HttpClient with { Proc } = {
 -- ---- Cached PokéAPI Repository ----
 
 pub record PokedexRepo {
-  prListCache : @cache.Cache String PokemonListPage String,
-  prDetailCache : @cache.Cache String PokemonDetailPayload String,
-  prSpeciesCache : @cache.Cache String PokemonSpeciesPayload String,
+  prListCache : @cache.Cache String (Ref, Deferred (Result PokemonListPage String)) String,
+  prDetailCache : @cache.Cache String (Ref, Deferred (Result CachedDetail String)) String,
+  prSpeciesCache : @cache.Cache String (Ref, Deferred (Result CachedSpecies String)) String,
   prHttpCalls : Ref
 }
 
-fn fetchJsonRaw : Ref -> String -> Result String String ! Never with { @platform.HttpClient }
+fn fetchJsonRaw : Ref -> String -> Result String String ! Never with { @platform.HttpClient, Mut }
 fn fetchJsonRaw callCounter url =
   let _ = @ref.inc callCounter
   let respRes =
@@ -83,23 +83,23 @@ fn fetchJsonRaw callCounter url =
       else
         Err ("HTTP " ++ @int.toString status ++ " for " ++ url)
 
-fn fetchAndDecode : Ref -> @schema.Schema a -> String -> Result a String ! Never with { @platform.HttpClient }
+fn fetchAndDecode : Ref -> @schema.Schema a -> String -> Result a String ! Never with { @platform.HttpClient, Mut }
 fn fetchAndDecode callCounter sch url =
   match fetchJsonRaw callCounter url with
     | Err msg -> Err msg
     | Ok body ->
-      (Ok (decodePokeApiPayload sch body))
+      (Ok (decodePayload sch body))
         |> catch
           | @schema.DecodeError { path, message } ->
             Err ("decode " ++ path ++ ": " ++ message)
 
-pub fn makePokedexRepo : Int -> PokedexRepo ! Never with { @platform.HttpClient }
+pub fn makePokedexRepo : Int -> PokedexRepo ! Never with { @platform.HttpClient, Async, Mut }
 pub fn makePokedexRepo ttlMs =
   let calls = @ref.new 0
   let ttl = @duration.millis ttlMs
-  let listCache = @cache.make 16 ttl (\url -> fetchAndDecode calls PokemonListPage.schema url)
-  let detailCache = @cache.make 64 ttl (\url -> fetchAndDecode calls PokemonDetailPayload.schema url)
-  let speciesCache = @cache.make 64 ttl (\url -> fetchAndDecode calls PokemonSpeciesPayload.schema url)
+  let listCache = @cache.make 16 ttl (\_ -> Ok (@ref.new 0, @deferred.make ()))
+  let detailCache = @cache.make 64 ttl (\_ -> Ok (@ref.new 0, @deferred.make ()))
+  let speciesCache = @cache.make 64 ttl (\_ -> Ok (@ref.new 0, @deferred.make ()))
   PokedexRepo {
     prListCache = listCache,
     prDetailCache = detailCache,
@@ -107,44 +107,70 @@ pub fn makePokedexRepo ttlMs =
     prHttpCalls = calls
   }
 
-pub fn repoHttpCallCount : PokedexRepo -> Int
+pub fn repoHttpCallCount : PokedexRepo -> Int with { Mut }
 pub fn repoHttpCallCount repo = @ref.get repo.prHttpCalls
 
-pub fn repoCacheEntryCount : PokedexRepo -> Int
+pub fn repoCacheEntryCount : PokedexRepo -> Int with { Async, Mut }
 pub fn repoCacheEntryCount repo =
   @cache.size repo.prListCache + @cache.size repo.prDetailCache + @cache.size repo.prSpeciesCache
 
-pub fn closePokedexRepo : PokedexRepo -> Unit
+pub fn closePokedexRepo : PokedexRepo -> Unit with { Async, Mut }
 pub fn closePokedexRepo repo =
   let _ = @cache.invalidateAll repo.prListCache
   let _ = @cache.invalidateAll repo.prDetailCache
   @cache.invalidateAll repo.prSpeciesCache
 
-pub fn fetchPokemonList : PokedexRepo -> Int -> Int -> PokemonListPage ! [PokedexError] with { Clock }
+-- The cache loader creates a per-key cell. Run the HTTP operation in the
+-- caller's capability scope, sharing successful responses until expiry.
+fn loadCached : @cache.Cache String (Ref, Deferred (Result a String)) String -> String -> (Unit -> Result a String with { Mut, @platform.HttpClient }) -> Result a String with { Async, Clock, Mut, @platform.HttpClient }
+fn loadCached cache url load =
+  match @cache.get cache url with
+    | Err msg -> Err msg
+    | Ok (claims, pending) ->
+      if @ref.inc claims == 1 then
+        let result = load ()
+        let _ = @deferred.succeed pending result
+        let _ =
+          match result with
+            | Err _ -> @cache.invalidate cache url
+            | Ok _ -> ()
+        result
+      else
+        @deferred.await pending
+
+pub fn fetchPokemonList : PokedexRepo -> Int -> Int -> PokemonListPage ! [PokedexError] with { Clock, Async, @platform.HttpClient, Mut }
 pub fn fetchPokemonList repo limit offset =
   let url = "https://pokeapi.co/api/v2/pokemon?limit=" ++ @int.toString limit ++ "&offset=" ++ @int.toString offset
-  match @cache.get repo.prListCache url with
+  match loadCached repo.prListCache url (\() -> fetchAndDecode repo.prHttpCalls PokemonListPage.schema url) with
     | Ok page -> page
     | Err msg -> raise (PokedexError { message = msg })
 
-pub fn fetchPokemonEntry : PokedexRepo -> String -> PokemonEntry ! [PokedexError] with { Clock }
+pub fn fetchPokemonEntry : PokedexRepo -> String -> PokemonEntry ! [PokedexError] with { Clock, @platform.HttpClient, Mut, Async }
 pub fn fetchPokemonEntry repo idOrName =
   let detailUrl = "https://pokeapi.co/api/v2/pokemon/" ++ idOrName
   let speciesUrl = "https://pokeapi.co/api/v2/pokemon-species/" ++ idOrName
   let (dRes, sRes) =
     @fiber.zip
-      (\() -> @cache.get repo.prDetailCache detailUrl)
-      (\() -> @cache.get repo.prSpeciesCache speciesUrl)
+      (\() -> loadCached repo.prDetailCache detailUrl (\() ->
+        match fetchAndDecode repo.prHttpCalls PokemonDetailPayload.schema detailUrl with
+          | Err msg -> Err msg
+          | Ok payload -> Ok (cacheDetail payload)))
+      (\() -> loadCached repo.prSpeciesCache speciesUrl (\() ->
+        match fetchAndDecode repo.prHttpCalls PokemonSpeciesPayload.schema speciesUrl with
+          | Err msg -> Err msg
+          | Ok payload -> Ok (cacheSpecies payload)))
   match dRes with
     | Err msg -> raise (PokedexError { message = msg })
     | Ok detail ->
       match sRes with
         | Err msg -> raise (PokedexError { message = msg })
-        | Ok species -> buildPokemonEntry detail species
+        | Ok species ->
+          buildPokemonEntry detail species
+            |> catch | RefinementError { message } -> raise (PokedexError { message = message })
 
-fn buildListItemsLoop : Array NamedResource -> Int -> Int -> MutableArray PokemonListItem -> MutableSet Int -> Unit
+fn buildListItemsLoop : Array NamedResource -> Int -> Int -> MutableArray PokemonListItem -> MutableSet Int -> Unit with { Mut }
 fn buildListItemsLoop results i n out seen =
-  if i >= n then ()
+  if i < 0 || i >= @array.len results || i >= n then ()
   else
     let NamedResource { name = rName, url = rUrl } = @array.at results i
     let id = extractIdFromUrl rUrl
@@ -155,7 +181,7 @@ fn buildListItemsLoop results i n out seen =
       else ()
     buildListItemsLoop results (i + 1) n out seen
 
-fn ensureFeaturedItem : MutableArray PokemonListItem -> MutableSet Int -> PokemonEntry -> Unit
+fn ensureFeaturedItem : MutableArray PokemonListItem -> MutableSet Int -> PokemonEntry -> Unit with { Mut }
 fn ensureFeaturedItem out seen entry =
   if @mutableSet.has seen entry.id then ()
   else
@@ -166,9 +192,9 @@ fn ensureFeaturedItem out seen entry =
       url = "https://pokeapi.co/api/v2/pokemon/" ++ @int.toString entry.id ++ "/"
     })
 
-fn collectFetchedEntries : List (Result PokemonEntry String) -> Int -> Int -> MutableMap Int PokemonEntry -> MutableArray PokemonListItem -> MutableSet Int -> Unit
+fn collectFetchedEntries : List (Result PokemonEntry String) -> Int -> Int -> MutableMap Int PokemonEntry -> MutableArray PokemonListItem -> MutableSet Int -> Unit with { Mut }
 fn collectFetchedEntries xs i n entriesMap itemsBuf seen =
-  if i >= n then ()
+  if i < 0 || i >= @list.len xs || i >= n then ()
   else
     let _ =
       match @list.at xs i with
@@ -179,13 +205,13 @@ fn collectFetchedEntries xs i n entriesMap itemsBuf seen =
         | Err _ -> ()
     collectFetchedEntries xs (i + 1) n entriesMap itemsBuf seen
 
-fn fetchEntrySafe : PokedexRepo -> String -> Result PokemonEntry String ! Never with { Clock }
+fn fetchEntrySafe : PokedexRepo -> String -> Result PokemonEntry String ! Never with { Clock, Async, @platform.HttpClient, Mut }
 fn fetchEntrySafe repo key =
   (Ok (fetchPokemonEntry repo key))
     |> catch
       | PokedexError { message } -> Err message
 
-pub fn loadInitialCatalog : PokedexRepo -> Bool -> (Int, Array PokemonListItem, Map Int PokemonEntry) ! [PokedexError] with { Clock }
+pub fn loadInitialCatalog : PokedexRepo -> Bool -> (Int, Array PokemonListItem, Map Int PokemonEntry) ! [PokedexError] with { Clock, Mut, Async, @platform.HttpClient }
 pub fn loadInitialCatalog repo isOffline =
   let page = fetchPokemonList repo 20 0
   let PokemonListPage { count = totalCount, next = _, previous = _, results = pageResults } = page

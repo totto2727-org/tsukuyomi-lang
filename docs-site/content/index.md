@@ -29,10 +29,11 @@ pub layer LiveAuditLog : AuditLog with { Io } = {
     @io.println ("remaining=" ++ @int.toString remaining)
 }
 
-pub fn debitBalance : Int -> Amount -> Int
+fn debitBalance : Int -> Amount -> Int
+  requires amount > 0 and amount <= 1000000
   requires balance >= amount
   ensures \next -> next >= 0 and next < balance
-pub fn debitBalance balance amount =
+fn debitBalance balance amount =
   balance - amount
 
 -- 実装前は多相・純粋な todo プレースホルダで型検査を通せる

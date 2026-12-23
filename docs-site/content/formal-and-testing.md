@@ -105,10 +105,11 @@ let _ =
 ```tky
 pub type Amount = Int where self > 0 and self <= 1000000
 
-pub fn debitBalance : Int -> Amount -> Int
+fn debitBalance : Int -> Amount -> Int
+  requires amount > 0 and amount <= 1000000
   requires balance >= amount
   ensures \next -> next >= 0 and next < balance
-pub fn debitBalance balance amount =
+fn debitBalance balance amount =
   balance - amount
 
 pub(all) type OrderStatus = Pending | Paid | Cancelled
