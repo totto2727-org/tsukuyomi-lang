@@ -325,18 +325,18 @@ and the stream-filter result on malformed input.
    input lengths was run on C11 (390 combinations; low-load rerun below). Times in
    milliseconds:
 
-| Pattern / operation | n=1,000 | n=4,000 | n=8,000 | n=16,000 | n=64,000 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `astarb` `findAll` | 15 | 59 | 119 | 231 | 938 |
-| `astarb` `capturesAll` | 12 | 49 | 97 | 196 | 792 |
-| `a600` `findAll` | 418 | 1,876 | 3,832 | 7,675 | 30,961 |
-| `a600` `replaceAll` | 207 | 922 | 1,909 | 3,833 | 15,112 |
-| `a600` `capturesAll` | 206 | 928 | 1,897 | 3,860 | 15,316 |
-| `dotstar` `findAll` | 17 | 65 | 130 | 261 | 1,022 |
-| `dotlazy` `findAll` | 17 | 65 | 130 | 254 | 1,017 |
-| multialt `findAll` | 375 | 1,546 | 3,086 | 6,157 | 24,734 |
-| multialt `capturesAll` | 219 | 882 | 1,766 | 3,536 | 14,123 |
-| multialt `replaceAll` | 186 | 774 | 1,540 | 3,077 | 12,433 |
+   | Pattern / operation    | n=1,000 | n=4,000 | n=8,000 | n=16,000 | n=64,000 |
+   | ---------------------- | ------: | ------: | ------: | -------: | -------: |
+   | `astarb` `findAll`     |      15 |      59 |     119 |      231 |      938 |
+   | `astarb` `capturesAll` |      12 |      49 |      97 |      196 |      792 |
+   | `a600` `findAll`       |     418 |   1,876 |   3,832 |    7,675 |   30,961 |
+   | `a600` `replaceAll`    |     207 |     922 |   1,909 |    3,833 |   15,112 |
+   | `a600` `capturesAll`   |     206 |     928 |   1,897 |    3,860 |   15,316 |
+   | `dotstar` `findAll`    |      17 |      65 |     130 |      261 |    1,022 |
+   | `dotlazy` `findAll`    |      17 |      65 |     130 |      254 |    1,017 |
+   | multialt `findAll`     |     375 |   1,546 |   3,086 |    6,157 |   24,734 |
+   | multialt `capturesAll` |     219 |     882 |   1,766 |    3,536 |   14,123 |
+   | multialt `replaceAll`  |     186 |     774 |   1,540 |    3,077 |   12,433 |
 
    Labels are `astarb` = `a*b|a`, `a600` = `a{600}`, `dotstar` = `a.*z|a`,
    `dotlazy` = `a.*?z|a`, and `multialt` = the 20-way `a{1}z|...|a{20}z|a` alternation.
@@ -347,6 +347,7 @@ and the stream-filter result on malformed input.
    and the fixed-end replay remains linear in input length. As in Section 7, these are
    single-run C11-host measurements under shared machine conditions, not portable wall-clock
    guarantees.
+
 6. **Backend parity, Wasm allocation safety, and API shareability.** The parity harness
    produced 390 non-DONE rows on C11 (`parity_c.bin`, exit 0), Cranelift (`parity_cr.bin`,
    exit 0), and wasm-core (21 release packages, exit 0): all three sets have identical keys
