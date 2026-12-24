@@ -182,18 +182,21 @@ function buildAndRunDriver() {
     fs.writeFileSync(path.join(stageDir, 'tky.pkg'), pkgSrc)
     fs.copyFileSync(path.join(demoDir, 'driver_main.tky'), path.join(stageDir, 'main.tky'))
 
-    // Resolve the same transitive compiler imports as a normal workspace build.
-    fs.symlinkSync(path.join(repoRoot, 'compiler'), path.join(stageDir, 'compiler'), 'dir')
+    // Workspace discovery uses lstat and does not descend into symlinked packages.
+    fs.cpSync(path.join(repoRoot, 'compiler'), path.join(stageDir, 'compiler'), {
+      recursive: true,
+      filter: (src) => path.basename(src) !== '_build',
+    })
 
     const driverOut = path.join(stageDir, 'driver_bin')
     const env = {
       TKY_STD_DIR: path.join(repoRoot, 'std'),
-      TKY_RT_INCLUDE_DIR: path.join(repoRoot, 'crates/tky-runtime/csrc'),
-      TKY_RT_LIB_PATH: path.join(repoRoot, 'target/release/libtky_rt.a'),
+      TKY_RT_INCLUDE_DIR: process.env.TKY_RT_INCLUDE_DIR || path.join(repoRoot, 'crates/tky-runtime/csrc'),
+      TKY_RT_LIB_PATH: process.env.TKY_RT_LIB_PATH || path.join(repoRoot, 'target/release/libtky_rt.a'),
     }
     runCmd(tkyBin, ['build', '--no-cache', '-o', driverOut, stageDir], 'build driver', env)
     const runRes = runCmd(driverOut, [demoDir], 'run driver', env)
-    assert.ok(runRes.stdout.includes('[DRIVER OK]'), `Unexpected driver output: ${runRes.stdout}`)
+    assert.ok(runRes.stdout.includes('[DRIVER OK]'), `Unexpected driver output: ${runRes.stdout}\n${runRes.stderr}`)
   } finally {
     fs.rmSync(stageDir, { recursive: true, force: true })
   }
