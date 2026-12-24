@@ -9,7 +9,7 @@ Use this workflow when designing, verifying, testing, or documenting Tsukuyomi (
 
 ## Compiler development and integration
 
-While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer the dedicated `nixos-server`. Do not use the shared `nixos` host or change either operating system.
+While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer a dedicated environment. Use shared environments only with explicit permission. Do not change the host operating system.
 
 If a stage fails, preserve the original SHA and isolate the fix on a separate hotfix branch. Rebase only your own unpublished downstream branches onto the fix. Never rewrite shared or published history. Retest affected code and consumers. Reuse successful results only for identical inputs. Repeat the full measurement only after you rebuild the complete stack.
 
