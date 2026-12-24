@@ -1,6 +1,6 @@
 // Live E2E verification for Tsukuyomi's 3 Wasm targets (`wasm-core`, `wasm-jspi`, `wasm-cm`),
 // `--emit-js` / `--emit-wit` matrix, and opt-in `--target wasm-core --asyncify` on Node v26,
-// using real effect@4.1.5, Binaryen 129, wasm-tools 1.249.0, and wasmtime 45.0.2.
+// using real effect@4.1.5, Binaryen 129, wasm-tools and wasmtime from PATH.
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -14,8 +14,8 @@ import { Cause, Context, Effect, Exit, Layer } from 'effect'
 const demoDir = path.dirname(new URL(import.meta.url).pathname)
 const repoRoot = path.resolve(demoDir, '../..')
 const tkyBin = path.join(repoRoot, '_build/bin/tky')
-const wasmToolsBin = '/nix/store/pwzbbhaswx6sidl6xqfzhpazz9ar597i-wasm-tools-1.249.0/bin/wasm-tools'
-const wasmtimeBin = '/nix/store/zi4y4pjdk1v4zm36qpxidvknk9k7gmf3-wasmtime-45.0.2/bin/wasmtime'
+const wasmToolsBin = 'wasm-tools'
+const wasmtimeBin = 'wasmtime'
 
 function runCmd(cmd, args, label, extraEnv = {}, cwd = repoRoot) {
   const res = spawnSync(cmd, args, {
