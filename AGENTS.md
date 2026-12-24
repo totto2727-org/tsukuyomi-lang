@@ -13,13 +13,7 @@
 
 ## Development workflow
 
-See [`.agents/skills/tsukuyomi-dev/SKILL.md`](.agents/skills/tsukuyomi-dev/SKILL.md) for detailed commands and conventions. Pure functions without state machines follow `1 -> 4 -> 5`.
-
-- 1. Write `.tky` types, signatures, `where`/`requires`/`ensures`, and `todo` / `todo "reason"` placeholders.
-- 2. Run `tky prove` (or `tky fsl sync`) to auto-sync `TKY-SYNC` blocks only in packages with an existing `*.fsl` (opt-in new skeleton: `tky fsl init <dir>` / `--init-fsl`; read-only CI: `--no-sync` / `--check-sync`, `TKY-FSL-001`).
-- 3. Author `action`/`invariant`/`reachable` outside `TKY-SYNC` blocks and run `fslc check`/`verify` (also executed by `tky prove`).
-- 4. Run `tky fsl test sync` for stateful `*.fsl` packages (`*_fsl_oracle_test.tky` overwritten on hash change, `*_fsl_adapter_test.tky` write-once `todo`). Pure `where`/`requires`/`ensures` tests synthesize automatically inside `_build/cache/synth_constraints/` during `tky test` (`--pbt-runs 32`).
-- 5. Implement bodies and adapter bridges (removing every `todo`), run `tky check --fix`, `tky prove`, `tky test`, and reach 100% coverage.
+Follow the [compiler development and integration procedure](.agents/skills/tsukuyomi-dev/SKILL.md#compiler-development-and-integration) and the [five-step workflow](.agents/skills/tsukuyomi-dev/SKILL.md#5-step-development-workflow). For pure functions without state machines, use steps 1, 4 and 5.
 
 ## Standard commands
 

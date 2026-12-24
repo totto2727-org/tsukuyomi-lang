@@ -7,6 +7,35 @@ description: Guide Tsukuyomi (.tky) spec-first development using todo placeholde
 
 Use this workflow when designing, verifying, testing, or documenting Tsukuyomi (`.tky`) packages.
 
+## Compiler development and integration
+
+1. Fetch `origin/main`. Record the base SHA, owner, files, prerequisite commits and acceptance tests for each task. Assign one integrator. Give each task a separate branch and linked worktree at its agreed base. Keep outputs and writable caches private. Budget CPU, memory and disk across all jobs on each host. Reduce `TKY_JOBS` or serialize large builds under pressure.
+2. Make each commit buildable and limit it to one purpose. Include a regression test for each fix. Separate moves and necessary path updates from behavior changes. Check links and command paths before and after a move.
+3. Run the local build below and test the changed packages and their direct consumers. For OS-specific code, linking, bridges or Nix changes, run the affected checks on macOS and Linux. Hand off the base and ordered commit SHAs, dependencies, commands, host, results and outstanding checks.
+4. In a clean integration worktree, apply reviewed commits to current `origin/main` in dependency order. Resolve conflicts against the intended interfaces. Check reverse dependencies, including indirect callers and generated bindings. Run the full regression suite once on the combined macOS tree. Use the CI command in [AGENTS.md](../../../AGENTS.md) and the toolchain verification script `./scripts/test.tkyx`. Before a formal release, run the full suite on both macOS and Linux.
+5. On failure, repeat the failing command on the base and successive commits. Fix the first failing change and repeat affected checks and integration tests. Fetch again and inspect `git log origin/main..HEAD` and `git diff --check origin/main HEAD`. If main advanced, integrate again and retest. Publish only approved commits with `git push origin HEAD:main`. Verify the SHA with `git ls-remote origin refs/heads/main`. Never force a push.
+
+### Local builds
+
+Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix from the repository root. Run the following commands from the directory containing `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md).
+
+Share an immutable native CLI as a starting compiler only when its host architecture, OS, runtime ABI and accepted source language match. Record its source SHA. Rebuild after changes to the compiler, CLI, standard library, runtime or build inputs. Refresh native dependencies first if they changed. Test with the new executable. Keep caching enabled across edits.
+
+```sh
+mkdir -p _build/dev
+tky build --backend c cmd/tky -o _build/dev/tky
+_build/dev/tky check compiler/types
+_build/dev/tky test --no-sync compiler/types
+```
+
+Replace `compiler/types` with each affected package. For an independent run, start with empty `TKY_CACHE_DIR` and `TKYX_CACHE_DIR` directories.
+
+### Fixed points and seeds
+
+Follow the strict bridge and promotion instructions in `BOOTSTRAP.md` beside `cmd/`. For each bridge commit, build B with A and C with B using identical paths and release flags with caching disabled. Compare both executables and their emitted C byte for byte. Use the verified Stage C for tests with fresh caches and for Wasm generation.
+
+First support both forms while retaining old sources. Verify and publish the immutable bridge seed, check both download digests, update pins and provenance together, then repeat cold and self-host checks. Only then migrate all uses and remove old support. Build with the bridge seed, test rejection of the old form and repeat verification and promotion for the final seed.
+
 ## 5-step development workflow
 
 For pure functions without state machines, use the shortcut **`1 -> 4 -> 5`**.
