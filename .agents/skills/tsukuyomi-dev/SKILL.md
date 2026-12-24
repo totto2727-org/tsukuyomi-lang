@@ -9,6 +9,12 @@ Use this workflow when designing, verifying, testing, or documenting Tsukuyomi (
 
 ## Compiler development and integration
 
+While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer the dedicated `nixos-server`. Do not use the shared `nixos` host or change either operating system.
+
+If a stage fails, preserve the original SHA and isolate the fix on a separate hotfix branch. Rebase only your own unpublished downstream branches onto the fix. Never rewrite shared or published history. Retest affected code and consumers. Reuse successful results only for identical inputs. Repeat the full measurement only after you rebuild the complete stack.
+
+Before publication or replacement, verify the candidate and destination against their recorded SHAs and back up both versions separately. Publish only after the required checks pass.
+
 1. Fetch `origin/main`. Record the base SHA, owner, files, prerequisite commits and acceptance tests for each task. Assign one integrator. Give each task a separate branch and linked worktree at its agreed base. Keep outputs and writable caches private. Budget CPU, memory and disk across all jobs on each host. Reduce `TKY_JOBS` or serialize large builds under pressure.
 2. Make each commit buildable and limit it to one purpose. Include a regression test for each fix. Separate moves and necessary path updates from behavior changes. Check links and command paths before and after a move.
 3. Run the local build below and test the changed packages and their direct consumers. For OS-specific code, linking, bridges or Nix changes, run the affected checks on macOS and Linux. Hand off the base and ordered commit SHAs, dependencies, commands, host, results and outstanding checks.
