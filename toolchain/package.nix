@@ -72,17 +72,6 @@ let
     ]
     ++ moldTools
   );
-  linkExtraFlags =
-    lib.optional useMold "-fuse-ld=mold"
-    ++ lib.optionals stdenv.hostPlatform.isLinux [
-      "-ldl"
-      "-lpthread"
-      "-lm"
-    ]
-    ++ lib.optionals stdenv.hostPlatform.isDarwin [
-      "-lpthread"
-      "-lm"
-    ];
   buildEnv = ''
     export HOME="$TMPDIR" TKY_CACHE_DIR="$TMPDIR/tky-cache" CC="${clang}/bin/clang"
     export TKY_STD_DIR="$PWD/std"
@@ -141,21 +130,8 @@ let
       install -m 0755 "$stage_dir/stageC/tky" "$stage_dir/bin/tky.tmp"
       mv "$stage_dir/bin/tky.tmp" "$stage_dir/bin/tky"
 
-      "$stage_dir/bin/tky" emit-c cmd/tkyx "$stage_dir/tkyx.c"
-      clang -std=c11 -O2 \
-        -I "$TKY_RT_INCLUDE_DIR" \
-        "$stage_dir/tkyx.c" \
-        "$TKY_RT_LIB_PATH" \
-        ${lib.concatStringsSep " " linkExtraFlags} \
-        -o "$stage_dir/bin/tkyx"
-
-      "$stage_dir/bin/tky" emit-c cmd/fsl_testgen_target_tky "$stage_dir/fsl_testgen_target_tky.c"
-      clang -std=c11 -O2 \
-        -I "$TKY_RT_INCLUDE_DIR" \
-        "$stage_dir/fsl_testgen_target_tky.c" \
-        "$TKY_RT_LIB_PATH" \
-        ${lib.concatStringsSep " " linkExtraFlags} \
-        -o "$stage_dir/bin/fsl-testgen-target-tky"
+      "$stage_dir/bin/tky" build --no-cache --backend c --release "$PWD/cmd/tkyx" -o "$stage_dir/bin/tkyx"
+      "$stage_dir/bin/tky" build --no-cache --backend c --release "$PWD/cmd/fsl_testgen_target_tky" -o "$stage_dir/bin/fsl-testgen-target-tky"
 
       runHook postBuild
     '';
