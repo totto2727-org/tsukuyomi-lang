@@ -16,6 +16,8 @@
   wasm-tools,
   commandBinaryen ? binaryen,
   effectJs ? (callPackage ../nix/javascript.nix { }).effect,
+  nodejs,
+  zip,
   python3,
   seedWasm ? fetchurl {
     name = "tky-command.wasm";
@@ -64,6 +66,8 @@ let
   moldTools = lib.optional useMold mold;
   toolPath = lib.makeBinPath (
     [
+      nodejs
+      zip
       binaryen
       wasmtime
       fsl
@@ -180,6 +184,7 @@ stdenv.mkDerivation {
     mkdir -p "$out/bin" "$out/libexec/tsukuyomi" "$share/std" "$share/bridges" "$share/wasm"
 
     install -Dm0644 ${./scripts/rolldown.config.mjs} "$share/scripts/rolldown.config.mjs"
+    install -Dm0644 compiler/app_cli/webext_bundler.mjs "$share/compiler/app_cli/webext_bundler.mjs"
     cp -r std/. "$share/std/"
     cp -r bridges/. "$share/bridges/"
     if [ -f "$stage_dir/wasm/tky.wasm" ]; then

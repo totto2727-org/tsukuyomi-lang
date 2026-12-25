@@ -1,5 +1,6 @@
 """Check a packaged example, including every byte in its distribution ZIP."""
 import json
+import re
 from html.parser import HTMLParser
 from pathlib import Path
 import struct
@@ -78,6 +79,7 @@ for entry in ("background", "popup", "content", "sidepanel", "options"):
 files = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
 for name in files:
     if name.endswith((".mjs", ".js")):
+        assert not re.search(r"""(?:\bfrom|\bimport\s*\(?)\s*["']effect(?:/|["'])""", asset(name).read_text()), name
         subprocess.run(["node", "--check", asset(name)], check=True)
 with ZipFile(str(root) + ".zip") as archive:
     assert sorted(archive.namelist()) == sorted(files)

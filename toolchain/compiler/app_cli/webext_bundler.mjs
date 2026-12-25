@@ -1,6 +1,7 @@
 // Build-time module run with node --input-type=module --eval. No project code
 // is evaluated. The CLI supplies a fresh, private output directory.
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
@@ -64,13 +65,29 @@ write('manifest.json', JSON.stringify(manifest, null, 2) + '\n')
 // Service workers cannot use dynamic import or top-level await. Replace only
 // the JSPI generator's Node-aware preamble and direct invocation epilogue.
 const bindings = 'Context, Data, Effect, Option, Result'
-const effect = process.env.TKY_EFFECT_ENTRY
-const localEsbuild = path.resolve(project, "node_modules/.bin/esbuild")
-const esbuild = process.env.TKY_ESBUILD || (fs.existsSync(localEsbuild) ? localEsbuild : "esbuild")
+const root = process.env.TKY_REPO_ROOT || (process.env.TKY_STD_DIR && path.dirname(path.resolve(process.env.TKY_STD_DIR)))
+if (!root) throw Error('Set TKY_REPO_ROOT to the compiler toolchain directory')
+const config = path.resolve(root, 'scripts/rolldown.config.mjs')
+const cli = process.env.TKY_ROLLDOWN || 'rolldown'
+const effect = process.env.TKY_EFFECT_ENTRY ||
+  createRequire(path.resolve(project, 'package.json')).resolve('effect')
 function bundle(source, file, format) {
-  const args = ['--bundle', '--platform=browser', '--target=esnext', '--minify', '--format=' + format]
-  if (effect) args.push('--alias:effect=' + path.dirname(path.resolve(effect)))
-  write(file, execFileSync(esbuild, args, { input: source, cwd: project, maxBuffer: 32 << 20 }))
+  // A private entry file replaces stdin. Both paths stay on the destination
+  // filesystem so the completed bundle can be published with one rename.
+  const tmp = fs.mkdtempSync(path.resolve(output, '.rolldown-'))
+  try {
+    const input = path.join(tmp, 'entry.mjs')
+    const result = path.join(tmp, file)
+    fs.writeFileSync(input, source, { flag: 'wx' })
+    execFileSync(cli, [
+      '--config=' + config, '--input=' + input, '--file=' + result,
+      '--platform=browser', '--format=' + format, '--minify', '--no-codeSplitting',
+    ], { env: { ...process.env, TKY_EFFECT_ENTRY: effect } })
+    if (!fs.lstatSync(result).isFile()) throw Error('Invalid Rolldown output')
+    fs.renameSync(result, dest(file))
+  } finally {
+    fs.rmSync(tmp, { recursive: true })
+  }
 }
 bundle('export { ' + bindings + ' } from "effect"', 'effect.mjs', 'esm')
 for (const entry of ['background', 'content', 'popup', 'sidepanel', 'options']) {

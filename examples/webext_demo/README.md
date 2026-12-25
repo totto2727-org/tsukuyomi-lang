@@ -8,7 +8,7 @@ Use a fresh output path for each build. For example, run
 `python3 verify.py _build/demo` to check the unpacked files and ZIP together.
 The example injects its content script only on https://example.com/*.
 
-Packaging requires Node.js and the Info-ZIP `zip` command on PATH. For a
+The CLI uses the pinned Rolldown 1.3.2 wrapper via `TKY_ROLLDOWN` or resolves `rolldown` on PATH. For a trusted local installation, set `TKY_ROLLDOWN="$PWD/node_modules/.bin/rolldown"`. Packaging requires Node.js and the Info-ZIP `zip` command on PATH. For a
 browser smoke test, set `CHROME_BIN` to a Chrome for Testing executable and
 run `node smoke.mjs _build/demo` after `npm install`. The test launches
 headless Chrome in a temporary profile with a mock keychain. It checks
