@@ -507,6 +507,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("toolchain/bridges/kotlin/**", "Kotlin/JNI DirectByteBuffer bridge and pthread trampoline"),
         impl.glob("toolchain/crates/tky-sqlite-bridge/**", "Selective rusqlite 0.41 C-ABI bridge"),
         impl.glob("toolchain/crates/tky-tls-bridge/**", "Selective rustls + HTTP/2 + loopback transport C-ABI bridge"),
+        impl.glob("toolchain/crates/tky-crypto-bridge/**", "Native AWS-LC cryptography bridge and its E2E tests"),
         impl.glob("toolchain/crates/tky-clipboard-bridge/**", "Selective arboard cross-platform clipboard C-ABI bridge"),
         impl.glob("toolchain/crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Sandbox C-ABI bridge"),
         impl.glob("toolchain/crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
