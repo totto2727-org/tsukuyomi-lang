@@ -12,8 +12,8 @@ inside a callback stalls every task. The loop overlaps timers only and does
 not resume arbitrary fiber stacks or parallelize CPU work.
 
 The loop sleeps until the earliest deadline. JSPI suspends via a Promise
-in [the JS wrapper](../../compiler/codegen_wasm/js_wrapper.tky). WASI
-Command blocks on one monotonic clock pollable in [the adapter](../../scripts/wasm_cm/command_adapter.c).
+in the JS wrapper (`compiler/codegen_wasm/js_wrapper.tky`). WASI
+Command blocks on one monotonic clock pollable in the adapter (`scripts/wasm_cm/command_adapter.c`).
 The adapter rejects fiber imports, so the callback phase carries the
 continuation explicitly on both hosts.
 
