@@ -21,14 +21,8 @@ let
     let
       runtime = name == "tky-runtime";
       embedded = name == "tky-ibex-bridge";
-<<<<<<< ours
       wasmtimeBridge = name == "tky-wasmtime-bridge";
-      awsLc = name == "tky-unkernel-bridge" || name == "tky-tls-bridge" || name == "tky-crypto-bridge";
-||||||| base
-      awsLc = name == "tky-unkernel-bridge" || name == "tky-tls-bridge" || name == "tky-crypto-bridge" || name == "tky-wasmtime-bridge";
-=======
-      awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge" || name == "tky-wasmtime-bridge";
->>>>>>> theirs
+      awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
       prefix = lib.optionalString runtime "crates/${name}/";
     in
