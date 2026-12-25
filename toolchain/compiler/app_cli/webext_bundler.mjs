@@ -110,3 +110,14 @@ for (const entry of ['background', 'content', 'popup', 'sidepanel', 'options']) 
   // dependencies so only their wasm bytes need to be web-accessible.
   if (entry === 'content') bundle('import ' + JSON.stringify(path.resolve(dest('content.boot.mjs'))), 'content.js', 'iife')
 }
+
+// Stream the private staging directory to avoid cloning a growing byte array
+// for every Wasm byte. Never update or follow an existing destination.
+const zip = fs.openSync(output + '.zip', 'wx')
+try {
+  execFileSync('zip', ['-q', '-X', '-D', '-r', '-', '.'], {
+    cwd: output, stdio: ['ignore', zip, 'pipe'], env: {...process.env, ZIPOPT: '', ZIP: ''},
+  })
+} finally {
+  fs.closeSync(zip)
+}

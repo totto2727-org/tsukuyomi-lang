@@ -7,3 +7,10 @@ Use a fresh output path for each build. For example, run
 `tky package --target chrome-ext -o _build/demo`, then
 `python3 verify.py _build/demo` to check the unpacked files and ZIP together.
 The example injects its content script only on https://example.com/*.
+
+Packaging requires Node.js and the Info-ZIP `zip` command on PATH. For a
+browser smoke test, set `CHROME_BIN` to a Chrome for Testing executable and
+run `node smoke.mjs _build/demo` after `npm install`. The test launches
+headless Chrome in a temporary profile with a mock keychain. It checks
+the worker and content script logs and the text rendered by each UI entry.
+The example.com navigation is fulfilled locally.
