@@ -32,7 +32,7 @@ tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/minimal_pure_app
 
 `wasm-jspi --emit-js` の生成物では `Effect.runPromise(loadModule())` でインスタンスを取得します。workerd などが提供するコンパイル済みの `WebAssembly.Module` は `loadModule(module)` に渡せます。バイト列を渡す同期版 `loadModuleSync(bytes)` は `Result` を返します。`mod.fn` の同期関数は値、型付き失敗は `Result`、オプション値は `Option` を返します。中断やユーザー定義 capability を伴う関数、`invoke` と `runMain` は Effect を返します。
 
-ブラウザ配布には `tky package --target web` を使います。`web` は JSPI の配布設定で、esbuild が Effect 4.1.5 をモジュールに同梱します。Workers でも JSPI を提供するホストが必要です。検査プラグイン用の Core Wasm はコンパイラが内部で生成します。
+ブラウザ配布には `tky package --target web` を使います。`web` は JSPI の配布設定で、Rolldown が Effect 4.1.5 をモジュールに同梱します。Workers でも JSPI を提供するホストが必要です。検査プラグイン用の Core Wasm はコンパイラが内部で生成します。
 
 ## `--emit-js`・`--emit-wit`・`--release` {#emit-flags}
 
@@ -122,7 +122,7 @@ tky cf rollback --worker edge-api --previous-version v1 .
 
 通常の Tsukuyomi 関数を公開する場合は、`tky build --target web --emit-js` で作った JS と Wasm を workerd のモジュールに登録します。Worker の `fetch` で Wasm モジュールを `loadModule` に渡し、生成された関数を呼び出します。
 
-両方の実行例は `node examples/wasm_cm_demo/verify_workerd.mjs` で確認できます。JSPI と互換日付 `2026-12-01` に対応する workerd、wasm-tools、esbuild が必要です。
+両方の実行例は `node examples/wasm_cm_demo/verify_workerd.mjs` で確認できます。JSPI と互換日付 `2026-12-01` に対応する workerd、wasm-tools、Rolldown が必要です。
 
 > [!TIP]
 > すべての Workers ハンドラでは `env` をグローバル変数に保持せず、リクエストごとに分離注入して完了時に解放します。

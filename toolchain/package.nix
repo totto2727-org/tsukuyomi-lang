@@ -9,7 +9,7 @@
   makeWrapper,
   wasmtime,
   binaryen,
-  esbuild,
+  rolldownCli ? (callPackage ../nix/javascript.nix { }).rolldownCli,
   fsl ? callPackage ../nix/packages/fsl.nix { },
   fsl-testgen ? callPackage ../nix/packages/fsl-testgen.nix { },
   ael ? callPackage ../nix/packages/ael.nix { },
@@ -179,6 +179,7 @@ stdenv.mkDerivation {
     share="$out/share/tsukuyomi"
     mkdir -p "$out/bin" "$out/libexec/tsukuyomi" "$share/std" "$share/bridges" "$share/wasm"
 
+    install -Dm0644 ${./scripts/rolldown.config.mjs} "$share/scripts/rolldown.config.mjs"
     cp -r std/. "$share/std/"
     cp -r bridges/. "$share/bridges/"
     if [ -f "$stage_dir/wasm/tky.wasm" ]; then
@@ -192,7 +193,7 @@ stdenv.mkDerivation {
     for tool in tky tkyx; do
       makeWrapper "$out/libexec/tsukuyomi/$tool" "$out/bin/$tool" \
         --set-default TKY_BIN "$out/bin/tky" \
-        --set-default TKY_ESBUILD "${esbuild}/bin/esbuild" \
+        --set-default TKY_ROLLDOWN "${rolldownCli}/bin/rolldown" \
         --set-default TKY_WASMTIME "${wasmtime}/bin/wasmtime" \
         --set-default TKY_EFFECT_ENTRY "${effectJs}/node_modules/effect/dist/index.js" \
         --set-default TKY_WASM_OPT "${binaryen}/bin/wasm-opt" \

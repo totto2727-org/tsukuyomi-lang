@@ -4,6 +4,7 @@
   fetchurl,
   runCommand,
   nodejs,
+  rolldown,
   makeWrapper,
 }:
 let
@@ -45,6 +46,15 @@ let
       '';
 in
 {
+  # nixpkgs installs the native module and CLI script without a bin link.
+  rolldownCli = runCommand "rolldown-cli-${rolldown.version}" {
+    nativeBuildInputs = [ makeWrapper ];
+    meta.mainProgram = "rolldown";
+  } ''
+    makeWrapper ${nodejs}/bin/node "$out/bin/rolldown" \
+      --add-flags "${rolldown}/lib/node_modules/rolldown/bin/cli.mjs"
+    "$out/bin/rolldown" --version
+  '';
   effect = runCommand "effect-4.1.5" { } (
     unpack "@noble/hashes" "2.0.1"
       "sha512-XlOlEbQcE9fmuXxrVTXCTlG2nlRXa9Rj3rr5Ue/+tX+nmkgbX720YHh0VR3hBF9xDvwnb8D2shVGOwNx+ulArw=="

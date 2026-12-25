@@ -56,6 +56,7 @@
       packages = forAllSystems (
         pkgs:
         {
+          rolldown = (jsFor pkgs).rolldownCli;
           seed = pkgs.tsukuyomi.seedWasm;
           bridges = pkgs.tsukuyomi.bridgeBundle;
           inherit (pkgs)

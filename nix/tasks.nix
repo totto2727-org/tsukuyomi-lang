@@ -14,7 +14,7 @@ let
   native = common // {
     TKY_HOST_TRIPLE = pkgs.stdenv.hostPlatform.config;
     TKY_FSLC = "${pkgs.fsl}/bin/fslc";
-    TKY_ESBUILD = "${pkgs.esbuild}/bin/esbuild";
+    TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
     TKY_WASM_OPT = "${pkgs.wasm-opt}/bin/wasm-opt";
     TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
     TKY_IBEX_BRIDGE_DIR = "${bridges}";

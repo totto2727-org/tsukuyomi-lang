@@ -1,6 +1,6 @@
 # Web islands
 
-Import `std/ui_web` and compile the main package with `tky build --target web --emit-js`. The web profile uses esbuild to bundle Effect 4.1.5 and requires a JSPI-capable browser.
+Import `std/ui_web` and compile the main package with `tky build --target web --emit-js`. The web profile uses Rolldown to bundle Effect 4.1.5 and requires a JSPI-capable browser.
 Serve its generated module and Wasm file together. Copy [boot.mjs](boot.mjs) to your static assets.
 Use a same-origin module URL. Serve the script with a CSP that permits `'self'` and `'wasm-unsafe-eval'` in `script-src`.
 
@@ -41,3 +41,5 @@ Use one module URL per application by default. All its roots share one Wasm inst
 For an independent chunk, compile a second main package and set its module URL on the heavy island.
 Each chunk starts from the page snapshot. Active chunks exchange JSON through `tky:message` events.
 The bus has no history. Use the initial context for data that must also reach late subscribers.
+
+The Nix wrapper sets `TKY_ROLLDOWN` to the standalone CLI and `TKY_EFFECT_ENTRY` to Effect's `dist/index.js`. The config under `$TKY_REPO_ROOT/scripts` resolves Effect subpaths from the same distribution. Web packages need no local `package.json` or `node_modules`.
