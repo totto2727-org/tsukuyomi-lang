@@ -1470,9 +1470,12 @@ static void tky_buf_put_u32_le(TkyBuf* b, uint32_t v) {
 static void tky_buf_put_i64_le(TkyBuf* b, int64_t sv) {
     uint64_t v = (uint64_t)sv;
     tky_buf_reserve(b, 8);
+    const size_t len = b->len;
+    uint8_t* dst = b->data + len;
     for (int i = 0; i < 8; i++) {
-        b->data[b->len++] = (uint8_t)((v >> (i * 8)) & 0xFFU);
+        dst[i] = (uint8_t)(v >> (i * 8));
     }
+    b->len = len + 8;
 }
 
 TkyStatus tky_fs_list_dir_lstat(TkyVal path, TkyOutcome* out) {
@@ -1571,7 +1574,7 @@ TkyStatus tky_fs_read_bytes(TkyVal path, TkyOutcome* out) {
             if (ferror(f)) {
                 int err = errno;
                 fclose(f);
-                tky_release(buf);
+                tky_local_release_obj(&b->hdr);
                 char msg[512];
                 snprintf(msg, sizeof(msg), "failed to read file '%s': %s", p, strerror(err));
                 return tky_make_io_error(msg, out);
@@ -6297,24 +6300,14 @@ void tky_mut_array_set(TkyVal arr, int64_t idx, TkyVal val) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
     TkyVec* v = (TkyVec*)arr.obj;
     if (idx < 0 || (size_t)idx >= v->len) return;
-    if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
-        tky_promote_shared_val(val);
-    }
-    TkyVal nv = tky_retain(val);
-    tky_release(v->data[(size_t)idx]);
-    v->data[(size_t)idx] = nv;
+    tky_mut_array_set_obj_unchecked(arr.obj, idx, val);
 }
 
 TkyVal tky_mut_array_set_opt(TkyVal arr, int64_t idx, TkyVal val) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_option_none();
     TkyVec* v = (TkyVec*)arr.obj;
     if (idx < 0 || (uint64_t)idx >= (uint64_t)v->len) return tky_option_none();
-    if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
-        tky_promote_shared_val(val);
-    }
-    TkyVal nv = tky_retain(val);
-    tky_release(v->data[(size_t)idx]);
-    v->data[(size_t)idx] = nv;
+    tky_mut_array_set_obj_unchecked(arr.obj, idx, val);
     return tky_option_some(tky_unit());
 }
 
@@ -6330,7 +6323,7 @@ void tky_mut_array_unsafe_set(TkyVal arr, int64_t idx, TkyVal val) {
 }
 
 void tky_mut_array_push_slow(TkyVec* v, TkyVal val) {
-    if (__builtin_expect(tky_obj_meta(&v->hdr)->shared != 0U, 0)) {
+    if (val.tag == TKY_TAG_OBJ && __builtin_expect(tky_obj_meta(&v->hdr)->shared != TKY_SHARED_LOCAL, 0)) {
         tky_promote_shared_val(val);
     }
     if (v->len == v->cap) {
@@ -6352,7 +6345,7 @@ void tky_mut_array_push_slow(TkyVec* v, TkyVal val) {
 
 void tky_mut_array_push(TkyVal arr, TkyVal val) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return;
-    tky_mut_array_push_slow((TkyVec*)arr.obj, val);
+    tky_mut_array_push_obj_inline(arr.obj, val);
 }
 
 TkyVal tky_mut_array_pop(TkyVal arr) {
@@ -6376,10 +6369,14 @@ void tky_mut_array_clear(TkyVal arr) {
 
 TkyVal tky_mut_array_to_array(TkyVal arr) {
     if (arr.tag != TKY_TAG_OBJ || !arr.obj || arr.obj->kind != TKY_OBJ_MUT_ARRAY) return tky_array_empty();
-    if (tky_is_unique_obj(arr.obj)) {
+    /* A shared array can come back through from_array. Keep its atomic RC. */
+    const bool local = tky_obj_meta(arr.obj)->shared == TKY_SHARED_LOCAL;
+    if (local ? arr.obj->rc_local == 1U : tky_is_unique_obj(arr.obj)) {
+        if (local) tky_local_retain_obj(arr.obj);
+        else tky_retain_obj(arr.obj);
         arr.obj->kind = TKY_OBJ_ARRAY;
         TKY_RT_INC_COW_REUSE();
-        return tky_retain(arr);
+        return arr;
     }
     TkyVec* v = (TkyVec*)arr.obj;
     return tky_obj(&tky_arr_clone(v, TKY_OBJ_ARRAY, v->len)->hdr);
@@ -6406,8 +6403,9 @@ TkyVal tky_mut_array_from_list(TkyVal list) {
     uint32_t n = tky_box_len(list);
     TkyVec* v = tky_arr_alloc(TKY_OBJ_MUT_ARRAY, n);
     v->len = n;
+    TkyVal* const data = v->data;
     for (uint32_t i = 0; i < n; i++) {
-        v->data[i] = tky_box_get(list, i);
+        data[i] = tky_box_get(list, i);
     }
     return tky_obj(&v->hdr);
 }
@@ -6631,7 +6629,7 @@ void tky_mut_buf_push_byte_slow(TkyBuf* b, int64_t byte) {
 
 void tky_mut_buf_push_byte(TkyVal buf, int64_t byte) {
     if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
-    tky_mut_buf_push_byte_slow((TkyBuf*)buf.obj, byte);
+    tky_mut_buf_push_byte_obj_inline(buf.obj, byte);
 }
 
 void tky_mut_buf_push_str(TkyVal buf, TkyVal s) {

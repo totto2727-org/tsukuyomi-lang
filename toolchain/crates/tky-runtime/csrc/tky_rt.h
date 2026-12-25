@@ -297,11 +297,24 @@ static inline TkyObjMeta* tky_obj_meta(const TkyObjHeader* obj) {
     return ((TkyObjMeta*)(uintptr_t)obj) - 1;
 }
 
+/* Only for non-null objects known to be local. Never carry this proof
+ * across publication, freeze, or an arbitrary callback. */
+static inline TkyObjHeader* tky_local_retain_obj(TkyObjHeader* obj) {
+    obj->rc_local += 1U;
+    return obj;
+}
+
+static inline void tky_local_release_obj(TkyObjHeader* obj) {
+    if (__builtin_expect(--obj->rc_local == 0U, 0)) {
+        tky_obj_drop_slow(obj);
+    }
+}
+
 static inline TkyObjHeader* tky_retain_obj(TkyObjHeader* obj) {
     if (obj != NULL) {
         uint8_t sh = tky_obj_meta(obj)->shared;
         if (__builtin_expect(sh == TKY_SHARED_LOCAL, 1)) {
-            obj->rc_local += 1U;
+            return tky_local_retain_obj(obj);
         } else if (__builtin_expect(sh == TKY_SHARED_ATOMIC, 1)) {
             atomic_fetch_add_explicit(&obj->rc, 1U, memory_order_relaxed);
         }
@@ -313,11 +326,7 @@ static inline void tky_release_obj(TkyObjHeader* obj) {
     if (obj != NULL) {
         uint8_t sh = tky_obj_meta(obj)->shared;
         if (__builtin_expect(sh == TKY_SHARED_LOCAL, 1)) {
-            uint64_t next = obj->rc_local - 1U;
-            obj->rc_local = next;
-            if (__builtin_expect(next == 0U, 0)) {
-                tky_obj_drop_slow(obj);
-            }
+            tky_local_release_obj(obj);
         } else if (__builtin_expect(sh == TKY_SHARED_ATOMIC, 1)) {
             if (atomic_fetch_sub_explicit(&obj->rc, 1U, memory_order_acq_rel) == 1U) {
                 tky_obj_drop_slow(obj);
@@ -1141,8 +1150,10 @@ static inline void tky_mut_buf_unsafe_set_byte_inline(TkyVal buf, int64_t idx, i
 
 static inline void tky_mut_buf_push_byte_obj_inline(TkyObjHeader* obj, int64_t val) {
     TkyBuf* b = (TkyBuf*)obj;
-    if (__builtin_expect(b->len < b->cap, 1)) {
-        b->data[b->len++] = (uint8_t)(val & 0xFF);
+    const size_t len = b->len;
+    if (__builtin_expect(len < b->cap, 1)) {
+        b->data[len] = (uint8_t)(val & 0xFF);
+        b->len = len + 1;
     } else {
         tky_mut_buf_push_byte_slow(b, val);
     }
@@ -1320,7 +1331,7 @@ static inline int64_t tky_mut_array_get_i64_obj_inline(const TkyObjHeader* obj, 
 
 static inline void tky_mut_array_set_obj_unchecked(TkyObjHeader* obj, int64_t idx, TkyVal val) {
     TkyVec* v = (TkyVec*)obj;
-    if (__builtin_expect(tky_obj_meta(obj)->shared != 0U, 0)) {
+    if (val.tag == TKY_TAG_OBJ && __builtin_expect(tky_obj_meta(obj)->shared != TKY_SHARED_LOCAL, 0)) {
         tky_promote_shared_val(val);
     }
     TkyVal nv = tky_retain(val);
@@ -1355,8 +1366,11 @@ static inline void tky_mut_array_set_i64_obj_inline(TkyObjHeader* obj, int64_t i
 
 static inline void tky_mut_array_push_obj_inline(TkyObjHeader* obj, TkyVal val) {
     TkyVec* v = (TkyVec*)obj;
-    if (__builtin_expect(v->len < v->cap && tky_obj_meta(obj)->shared == 0U, 1)) {
-        v->data[v->len++] = tky_retain(val);
+    const size_t len = v->len;
+    if (__builtin_expect(len < v->cap &&
+                         (val.tag != TKY_TAG_OBJ || tky_obj_meta(obj)->shared == TKY_SHARED_LOCAL), 1)) {
+        v->data[len] = tky_retain(val);
+        v->len = len + 1;
     } else {
         tky_mut_array_push_slow(v, val);
     }
