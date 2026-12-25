@@ -1,0 +1,149 @@
+-- Binary-safe guest single-file read/write via std/archive (UStar tar) and vmExec.
+-- Migrated from `crates/tky-unkernel-bridge` to remove `tar` and guest file logic from Rust.
+
+fn regularFileMode : Unit -> Int
+fn regularFileMode () = 420
+
+fn maxOctalFileMode : Unit -> Int
+fn maxOctalFileMode () = 2097151
+
+fn maxUstarFileBytes : Unit -> Int
+fn maxUstarFileBytes () = 8589934591
+
+fn findLastSlashIdx : String -> Int -> Int
+fn findLastSlashIdx s i =
+  if i < 0 then -1
+  else if @str.byteAtOr s i (-1) == 47 then i
+  else findLastSlashIdx s (i - 1)
+
+fn allSlashes : String -> Int -> Int -> Bool
+fn allSlashes s i n =
+  if i >= n then true
+  else if @str.byteAtOr s i (-1) == 47 then allSlashes s (i + 1) n
+  else false
+
+fn validateSingleFileName : String -> String ! [@sandbox.SandboxError]
+fn validateSingleFileName name =
+  let n = @str.len name
+  if n == 0 || name == "." || name == ".." then
+    raise (@sandbox.SandboxError { code = "invalid_path", message = "expected a file path" })
+  else if n > 100 then
+    raise (@sandbox.SandboxError { code = "invalid_path", message = "file name exceeds UStar 100-byte limit: " ++ name })
+  else if @str.contains name "/" || @str.contains name "\\" || hasNulByte name then
+    raise (@sandbox.SandboxError { code = "invalid_path", message = "invalid file name: " ++ name })
+  else
+    match @archive.validateArchivePath name with
+      | Ok safeName -> safeName
+      | Err err ->
+        raise (@sandbox.SandboxError { code = "invalid_path", message = @archive.archiveErrorMessage err })
+
+fn splitGuestFilePath : String -> (String, String) ! [@sandbox.SandboxError]
+fn splitGuestFilePath path =
+  let n = @str.len path
+  if n == 0 || hasNulByte path || @str.endsWith path "/" then
+    raise (@sandbox.SandboxError { code = "invalid_path", message = "expected a file path" })
+  else
+    let slashIdx = findLastSlashIdx path (n - 1)
+    if slashIdx < 0 then
+      (".", validateSingleFileName path)
+    else if slashIdx >= n then
+      raise (@sandbox.SandboxError { code = "invalid_path", message = "expected a file path" })
+    else
+      let rawName = @str.sliceAt path (slashIdx + 1) n
+      let name = validateSingleFileName rawName
+      let directory =
+        if slashIdx == 0 then "/"
+        else
+          let prefix = @str.sliceAt path 0 slashIdx
+          if allSlashes prefix 0 (@str.len prefix) then "/" else prefix
+      (directory, name)
+
+fn resolveFileMode : Int -> Int ! [@sandbox.SandboxError]
+fn resolveFileMode mode =
+  if mode <= 0 then
+    regularFileMode ()
+  else if mode > maxOctalFileMode () then
+    raise (@sandbox.SandboxError { code = "invalid_file_mode", message = "file mode out of range: " ++ @int.toString mode })
+  else
+    mode
+
+fn buildSingleFileTar : String -> String -> Int -> String ! [@sandbox.SandboxError]
+fn buildSingleFileTar name content mode =
+  let safeName = validateSingleFileName name
+  let fileMode = resolveFileMode mode
+  if @str.len content > maxUstarFileBytes () then
+    raise (@sandbox.SandboxError { code = "file_too_large", message = "file exceeds UStar 8 GiB limit" })
+  else
+    let entry = @archive.PackedTarEntry {
+      path = safeName,
+      content = content,
+      mode = fileMode,
+      isDir = false,
+      linkTarget = ""
+    }
+    @archive.buildTar (@array.fromList [entry]) 0
+
+fn extractSingleRegularFile : String -> String ! [@sandbox.SandboxError]
+fn extractSingleRegularFile archiveBytes =
+  if @str.len archiveBytes < 512 then
+    raise (@sandbox.SandboxError { code = "vm_read_failed", message = "truncated tar archive" })
+  else
+    match @archive.tarRead (@binary.bytesFromString archiveBytes) with
+      | Err err ->
+        raise (@sandbox.SandboxError { code = "vm_read_failed", message = @archive.archiveErrorMessage err })
+      | Ok entries ->
+        if @array.len entries != 1 then
+          raise (@sandbox.SandboxError { code = "vm_read_failed", message = "expected one regular file" })
+        else
+          let entry = @array.at entries 0
+          match entry.kind with
+            | @archive.RegularFile -> @binary.bytesToString entry.data
+            | @archive.Directory ->
+              raise (@sandbox.SandboxError { code = "vm_read_failed", message = "expected one regular file" })
+
+fn buildGuestTarReadCommand : String -> String -> @sandbox.Command
+fn buildGuestTarReadCommand directory name =
+  @sandbox.command ["tar", "-c", "--format=ustar", "--no-recursion", "-f", "-", "-C", directory, "--", name]
+
+fn buildGuestTarWriteCommand : String -> String -> @sandbox.Command
+fn buildGuestTarWriteCommand directory archive =
+  @sandbox.command ["tar", "-x", "-p", "--no-same-owner", "-f", "-", "-C", directory]
+    |> @sandbox.withStdin archive
+
+pub fn vmWriteFileBytes : Int -> String -> String -> Int -> Unit ! [@sandbox.SandboxError] with { Ffi }
+pub fn vmWriteFileBytes vmId path content mode =
+  let (directory, name) = splitGuestFilePath path
+  let archive = buildSingleFileTar name content mode
+  let res = vmExec vmId (buildGuestTarWriteCommand directory archive)
+  if res.exitCode != 0 then
+    raise (@sandbox.SandboxError {
+      code = "vm_write_failed",
+      message = "guest file write failed (exit " ++ @int.toString res.exitCode ++ "): " ++ res.stderr
+    })
+  else
+    ()
+
+pub fn vmWriteHostFile : Int -> String -> String -> Int -> Unit ! [@sandbox.SandboxError] with { Ffi, Fs }
+pub fn vmWriteHostFile vmId guestPath hostPath mode =
+  let validHost = validateNonEmptyPath "host path" hostPath
+  let content =
+    @fs.readFile validHost
+      |> catch
+        | IoError { message } ->
+          raise (@sandbox.SandboxError {
+            code = "vm_write_failed",
+            message = "failed to read host file " ++ validHost ++ ": " ++ message
+          })
+  vmWriteFileBytes vmId guestPath content mode
+
+pub fn vmReadFileBytes : Int -> String -> String ! [@sandbox.SandboxError] with { Ffi }
+pub fn vmReadFileBytes vmId path =
+  let (directory, name) = splitGuestFilePath path
+  let res = vmExec vmId (buildGuestTarReadCommand directory name)
+  if res.exitCode != 0 then
+    raise (@sandbox.SandboxError {
+      code = "vm_read_failed",
+      message = "guest file read failed (exit " ++ @int.toString res.exitCode ++ "): " ++ res.stderr
+    })
+  else
+    extractSingleRegularFile res.stdout

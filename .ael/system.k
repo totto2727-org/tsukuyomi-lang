@@ -521,7 +521,7 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("toolchain/crates/tky-clipboard-bridge/src/lib.rs", "arboard cross-platform clipboard C-ABI bridge unit tests"),
         impl.file("toolchain/std/clipboard/clipboard_e2e_test.tky", "@clipboard selective-link tests"),
         impl.file("toolchain/std/clipboard/clipboard_wbtest.tky", "std/ external-binary regression guardrail tests"),
-        impl.file("toolchain/crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs VM snapshot/clone/exec/tar/isolation integration tests"),
+        impl.file("toolchain/crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs thin C-ABI snapshot/clone/exec/isolation tests"),
         impl.file("toolchain/crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
     ]
 }

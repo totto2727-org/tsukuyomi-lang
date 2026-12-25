@@ -1,0 +1,537 @@
+-- Host cache orchestration, hashing, atomic staging, and lockdir protocol for @sandbox_vm.
+-- Migrated from `crates/tky-unkernel-bridge` to keep the Rust bridge as thin unkernel-rs glue.
+
+foreign c "tky_rt_tmp_path" fn rtTmpPath : String -> String with { Ffi }
+foreign c "tky_rt_atomic_rename" fn rtAtomicRename : String -> String -> Int with { Ffi, Fs }
+foreign c "tky_rt_unlink_file" fn rtUnlinkFile : String -> Int with { Ffi, Fs }
+foreign c "tky_rt_copy_atomic" fn rtCopyAtomic : String -> String -> Int with { Ffi, Fs }
+foreign c "tky_rt_file_content_sig" fn rtFileContentSig : String -> String -> String with { Ffi, Fs }
+
+fn cacheSchemaVersion : Unit -> String
+fn cacheSchemaVersion () = "caseyard-unkernel-v1"
+
+fn cacheLockMaxRetries : Unit -> Int
+fn cacheLockMaxRetries () = 300
+
+-- ---- Pure Validation, Hashing & Path Helpers ----
+
+fn hasNulByteLoop : String -> Int -> Int -> Bool
+fn hasNulByteLoop s i n =
+  if i >= n then false
+  else if @str.byteAtOr s i (-1) == 0 then true
+  else hasNulByteLoop s (i + 1) n
+
+fn hasNulByte : String -> Bool
+fn hasNulByte s =
+  hasNulByteLoop s 0 (@str.len s)
+
+fn validateNonEmptyPath : String -> String -> String ! [@sandbox.SandboxError]
+fn validateNonEmptyPath label path =
+  if @str.len path == 0 then
+    raise (@sandbox.SandboxError { code = "invalid_path", message = label ++ " must not be empty" })
+  else if hasNulByte path then
+    raise (@sandbox.SandboxError { code = "invalid_path", message = label ++ " must not contain NUL byte" })
+  else
+    path
+
+fn isCacheKeyByte : Int -> Bool
+fn isCacheKeyByte b =
+  (b >= 48 && b <= 57) ||
+    (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    b == 45 ||
+    b == 95
+
+fn validateCacheKeyLoop : String -> Int -> Int -> Bool
+fn validateCacheKeyLoop key i n =
+  if i >= n then true
+  else if isCacheKeyByte (@str.byteAtOr key i (-1)) then validateCacheKeyLoop key (i + 1) n
+  else false
+
+fn validateCacheKey : String -> String ! [@sandbox.SandboxError]
+fn validateCacheKey key =
+  let n = @str.len key
+  if n == 0 || not (validateCacheKeyLoop key 0 n) then
+    raise (@sandbox.SandboxError { code = "invalid_cache_key", message = "invalid cache key: " ++ key })
+  else
+    key
+
+fn isLowerHexByte : Int -> Bool
+fn isLowerHexByte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+fn isAllLowerHex : String -> Int -> Int -> Bool
+fn isAllLowerHex s i n =
+  if i >= n then true
+  else if isLowerHexByte (@str.byteAtOr s i (-1)) then isAllLowerHex s (i + 1) n
+  else false
+
+fn isAsciiDigit : Int -> Bool
+fn isAsciiDigit b = b >= 48 && b <= 57
+
+fn isAllDigits : String -> Int -> Int -> Bool
+fn isAllDigits s i n =
+  if i >= n then true
+  else if isAsciiDigit (@str.byteAtOr s i (-1)) then isAllDigits s (i + 1) n
+  else false
+
+fn validatePositiveU32 : String -> Int -> Int ! [@sandbox.SandboxError]
+fn validatePositiveU32 label value =
+  if value <= 0 || value > 4294967295 then
+    raise (@sandbox.SandboxError {
+      code = "invalid_config",
+      message = label ++ " must be in range 1..4294967295"
+    })
+  else
+    value
+
+fn pushStrBytes : MutableArray Int -> String -> Int -> Int -> Unit with { Mut }
+fn pushStrBytes out s i n =
+  if i >= n then ()
+  else
+    let _ = @mutableArray.push out (@str.byteAtOr s i (-1))
+    pushStrBytes out s (i + 1) n
+
+fn pushStr : MutableArray Int -> String -> Unit with { Mut }
+fn pushStr out s =
+  pushStrBytes out s 0 (@str.len s)
+
+fn pushU32LeBytes : MutableArray Int -> Int -> Unit with { Mut }
+fn pushU32LeBytes out v =
+  let _ = @mutableArray.push out (v % 256)
+  let _ = @mutableArray.push out ((v / 256) % 256)
+  let _ = @mutableArray.push out ((v / 65536) % 256)
+  @mutableArray.push out ((v / 16777216) % 256)
+
+pub fn sha256Str : String -> String
+pub fn sha256Str input =
+  @crypto.sha256StringHex input
+
+pub fn hashFlakeRef : String -> String -> String -> String -> String
+pub fn hashFlakeRef arch os flakeRef attr =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableArray.new ()
+    let _ = pushStr buf (cacheSchemaVersion ())
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf "flake-ref"
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf arch
+    let _ = pushStr buf "-"
+    let _ = pushStr buf os
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf flakeRef
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf attr
+    @crypto.sha256Hex (@mutableArray.toArray buf))
+
+pub fn hashSnapshotKey : String -> String -> String -> String -> Int -> Int -> String -> String -> String
+pub fn hashSnapshotKey arch os erofsHash unkernelVersion memoryMib cpus defaultUser defaultHome =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableArray.new ()
+    let _ = pushStr buf (cacheSchemaVersion ())
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf "snapshot"
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf erofsHash
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf unkernelVersion
+    let _ = @mutableArray.push buf 0
+    let _ = pushU32LeBytes buf memoryMib
+    let _ = pushU32LeBytes buf cpus
+    let _ = pushStr buf defaultUser
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf defaultHome
+    let _ = @mutableArray.push buf 0
+    let _ = pushStr buf arch
+    let _ = pushStr buf "-"
+    let _ = pushStr buf os
+    @crypto.sha256Hex (@mutableArray.toArray buf))
+
+fn resolveCacheDirFromValues :
+  Option String -> String -> String -> String -> String -> String ! [@sandbox.SandboxError]
+fn resolveCacheDirFromValues optCacheDir envCacheDir xdgCacheHome home tmpDir =
+  let raw =
+    match optCacheDir with
+      | Some d ->
+        if @str.len d > 0 then d
+        else raise (@sandbox.SandboxError { code = "invalid_path", message = "cacheDir must not be empty" })
+      | None ->
+        if @str.len envCacheDir > 0 then envCacheDir
+        else if @str.len xdgCacheHome > 0 then @platform.pathJoin xdgCacheHome "caseyard-unkernel"
+        else if @str.len home > 0 then @platform.pathJoinAll (@array.fromList [home, ".cache", "caseyard-unkernel"])
+        else if @str.len tmpDir > 0 then @platform.pathJoin tmpDir "caseyard-unkernel"
+        else "/tmp/caseyard-unkernel"
+  let checked = validateNonEmptyPath "cacheDir" raw
+  @platform.pathNormalize checked
+
+fn resolveCacheDir : Option String -> String ! [@sandbox.SandboxError] with { Env }
+fn resolveCacheDir optCacheDir =
+  resolveCacheDirFromValues
+    optCacheDir
+    (@env.getOr "CASEYARD_UNKERNEL_CACHE_DIR" "")
+    (@env.getOr "XDG_CACHE_HOME" "")
+    (@env.getOr "HOME" "")
+    (@env.getOr "TMPDIR" "")
+
+fn erofsCachePath : String -> String -> String ! [@sandbox.SandboxError]
+fn erofsCachePath cacheDir hash =
+  let valid = validateCacheKey hash
+  @platform.pathJoinAll (@array.fromList [cacheDir, "images", valid, "nixos.erofs"])
+
+fn snapshotCachePath : String -> String -> String ! [@sandbox.SandboxError]
+fn snapshotCachePath cacheDir hash =
+  let valid = validateCacheKey hash
+  @platform.pathJoinAll (@array.fromList [cacheDir, "snapshots", valid, "warm.ukram"])
+
+fn cacheLockPath : String -> String -> String ! [@sandbox.SandboxError]
+fn cacheLockPath cacheDir key =
+  let valid = validateCacheKey key
+  @platform.pathJoinAll (@array.fromList [cacheDir, "locks", valid ++ ".lock.d"])
+
+fn findByteIndex : String -> Int -> Int -> Int -> Int
+fn findByteIndex s target i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i (-1) == target then i
+  else findByteIndex s target (i + 1) n
+
+fn parseFileContentSigDigest : String -> String -> String ! [@sandbox.SandboxError]
+fn parseFileContentSigDigest path sig =
+  let n = @str.len sig
+  let colon = findByteIndex sig 58 0 n
+  if n == 0 || colon <= 0 || colon >= n then
+    raise (@sandbox.SandboxError { code = "sha256_failed", message = "failed to hash file: " ++ path })
+  else
+    let sizePart = @str.sliceAt sig 0 colon
+    let hexPart = @str.sliceAt sig (colon + 1) n
+    if not (isAllDigits sizePart 0 (@str.len sizePart)) ||
+      @str.len hexPart != 64 ||
+      not (isAllLowerHex hexPart 0 64) then
+      raise (@sandbox.SandboxError { code = "sha256_failed", message = "invalid digest format for file: " ++ path })
+    else
+      hexPart
+
+fn firstNonEmptyTrimmedLine : List String -> Int -> Int -> String
+fn firstNonEmptyTrimmedLine lines i n =
+  if i >= n || i < 0 || i >= @list.len lines then ""
+  else
+    let trimmed = @str.trim (@list.at lines i)
+    if @str.len trimmed > 0 then trimmed
+    else firstNonEmptyTrimmedLine lines (i + 1) n
+
+fn parseNixBuildOutPath : String -> String ! [@sandbox.SandboxError]
+fn parseNixBuildOutPath stdout =
+  let lines = @str.split stdout "\n"
+  let out = firstNonEmptyTrimmedLine lines 0 (@list.len lines)
+  if @str.len out == 0 then
+    raise (@sandbox.SandboxError { code = "nix_build_failed", message = "nix build returned no output path" })
+  else
+    validateNonEmptyPath "nix build output path" out
+
+fn buildNixBuildArgs : String -> Bool -> List String
+fn buildNixBuildArgs installable offline =
+  if offline then
+    ["build", "--no-link", "--no-update-lock-file", "--print-out-paths", "--offline", "--", installable]
+  else
+    ["build", "--no-link", "--no-update-lock-file", "--print-out-paths", "--", installable]
+
+fn decodeRuntimeInfoResponse : String -> (String, String, String) ! [@sandbox.SandboxError]
+fn decodeRuntimeInfoResponse raw =
+  let root = parseBridgeResponse raw "runtime_info_failed"
+  let version = @sandbox.jsonGetStr root "unkernelVersion"
+  let arch = @sandbox.jsonGetStr root "arch"
+  let os = @sandbox.jsonGetStr root "os"
+  if @str.len version == 0 || @str.len arch == 0 || @str.len os == 0 then
+    raise (@sandbox.SandboxError { code = "runtime_info_failed", message = "incomplete runtime info response" })
+  else
+    (version, arch, os)
+
+-- ---- Effectful Host Cache Operations ----
+
+fn isRegularFile : String -> Bool with { Fs }
+fn isRegularFile path =
+  @array.getOr (@fs.stat path) 1 0 == 1
+
+pub fn sha256File : String -> String ! [@sandbox.SandboxError] with { Ffi, Fs }
+pub fn sha256File path =
+  let validPath = validateNonEmptyPath "path" path
+  let sig = rtFileContentSig validPath ""
+  parseFileContentSigDigest validPath sig
+
+fn ensureParentDir : String -> String -> Unit ! [@sandbox.SandboxError] with { Fs }
+fn ensureParentDir errCode path =
+  let parent = @platform.pathDirname path
+  @fs.mkdirAll parent
+    |> catch
+      | IoError { message } ->
+        raise (@sandbox.SandboxError { code = errCode, message = "failed to create " ++ parent ++ ": " ++ message })
+
+fn removePathQuietly : String -> Unit with { Fs }
+fn removePathQuietly path =
+  (@fs.removeAll path)
+    |> catch
+      | IoError { message = _ } -> ()
+
+fn writeLockSentinel : String -> Unit ! [@sandbox.SandboxError] with { Fs }
+fn writeLockSentinel stageDir =
+  @fs.writeFile (stageDir ++ "/owner") "locked\n"
+    |> catch
+      | IoError { message } ->
+        let _ = removePathQuietly stageDir
+        raise (@sandbox.SandboxError { code = "cache_lock_failed", message = "failed to write lock sentinel: " ++ message })
+
+fn tryAcquireCacheLock : String -> String -> Bool ! [@sandbox.SandboxError] with { Ffi, Fs }
+fn tryAcquireCacheLock cacheDir key =
+  let lockPath = cacheLockPath cacheDir key
+  let locksDir = @platform.pathDirname lockPath
+  let _ =
+    @fs.mkdirAll locksDir
+      |> catch
+        | IoError { message } ->
+          raise (@sandbox.SandboxError { code = "cache_lock_failed", message = "failed to create lock dir " ++ locksDir ++ ": " ++ message })
+  let existingKind = @array.getOr (@fs.lstat lockPath) 1 0
+  if existingKind != 0 && existingKind != 2 then
+    raise (@sandbox.SandboxError { code = "cache_lock_failed", message = "lock path is not a directory: " ++ lockPath })
+  else if existingKind == 2 then
+    false
+  else
+    let stageDir =
+      @fs.mkdtemp (locksDir ++ "/.lock-stage-XXXXXX")
+        |> catch
+          | IoError { message } ->
+            raise (@sandbox.SandboxError { code = "cache_lock_failed", message = "failed to create lock staging dir: " ++ message })
+    let _ = writeLockSentinel stageDir
+    if rtAtomicRename stageDir lockPath == 0 then
+      true
+    else
+      let _ = removePathQuietly stageDir
+      if @fs.isDir lockPath then
+        false
+      else
+        raise (@sandbox.SandboxError { code = "cache_lock_failed", message = "failed to acquire lock: " ++ lockPath })
+
+fn releaseCacheLock : String -> Unit with { Ffi, Fs }
+fn releaseCacheLock lockPath =
+  let dead = rtTmpPath lockPath
+  if @str.len dead > 0 && rtAtomicRename lockPath dead == 0 then
+    removePathQuietly dead
+  else
+    removePathQuietly lockPath
+
+fn acquireCacheLockLoop : String -> String -> Int -> String ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }
+fn acquireCacheLockLoop cacheDir key remaining =
+  if tryAcquireCacheLock cacheDir key then
+    cacheLockPath cacheDir key
+  else if remaining <= 0 then
+    raise (@sandbox.SandboxError { code = "cache_lock_failed", message = "timed out acquiring cache lock: " ++ key })
+  else
+    let _ =
+      (@proc.run "sleep" ["1"])
+        |> catch
+          | IoError { message = _ } -> 0
+    acquireCacheLockLoop cacheDir key (remaining - 1)
+
+fn withCacheLock :
+  String ->
+  String ->
+  (Unit -> a ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }) ->
+  a ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }
+fn withCacheLock cacheDir key body =
+  @scope.acquireRelease
+    (\_ -> acquireCacheLockLoop cacheDir key (cacheLockMaxRetries ()))
+    (\lockPath -> releaseCacheLock lockPath)
+    (\_ -> body ())
+
+pub fn atomicCopyFile : String -> String -> Unit ! [@sandbox.SandboxError] with { Ffi, Fs }
+pub fn atomicCopyFile src dst =
+  let validSrc = validateNonEmptyPath "source path" src
+  let validDst = validateNonEmptyPath "destination path" dst
+  if not (isRegularFile validSrc) then
+    raise (@sandbox.SandboxError { code = "cache_copy_failed", message = "source is not a regular file: " ++ validSrc })
+  else
+    let _ = ensureParentDir "cache_copy_failed" validDst
+    if rtCopyAtomic validSrc validDst != 0 then
+      raise (@sandbox.SandboxError { code = "cache_copy_failed", message = "failed to atomically copy " ++ validSrc ++ " to " ++ validDst })
+    else
+      ()
+
+fn atomicSaveSnapshot : Int -> String -> Unit ! [@sandbox.SandboxError] with { Ffi, Fs }
+fn atomicSaveSnapshot snapId dst =
+  let validDst = validateNonEmptyPath "snapshot path" dst
+  let _ = ensureParentDir "snapshot_save_failed" validDst
+  let tmp = rtTmpPath validDst
+  if @str.len tmp == 0 then
+    raise (@sandbox.SandboxError { code = "snapshot_save_failed", message = "failed to allocate temporary snapshot path for " ++ validDst })
+  else
+    let _ =
+      (
+        let raw = ffiSnapshotSave snapId tmp
+        let _ = parseBridgeResponse raw "snapshot_save_failed"
+        if rtAtomicRename tmp validDst != 0 then
+          let _ = rtUnlinkFile tmp
+          raise (@sandbox.SandboxError { code = "snapshot_save_failed", message = "failed to rename " ++ tmp ++ " to " ++ validDst })
+        else
+          ()
+      ) |> catch
+        | @sandbox.SandboxError { code, message } ->
+          let _ = rtUnlinkFile tmp
+          raise (@sandbox.SandboxError { code = code, message = message })
+    ()
+
+fn buildInstallableErofs : String -> String -> Bool -> Unit ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }
+fn buildInstallableErofs installable targetPath offline =
+  let (code, stdout, stderr) =
+    @proc.capture "nix" (buildNixBuildArgs installable offline)
+      |> catch
+        | IoError { message } ->
+          raise (@sandbox.SandboxError { code = "nix_build_failed", message = "failed to invoke nix build: " ++ message })
+  if code != 0 then
+    raise (@sandbox.SandboxError {
+      code = "nix_build_failed",
+      message = "nix build " ++ installable ++ " exited with " ++ @int.toString code ++ ": " ++ @str.trim stderr
+    })
+  else
+    let outDir = parseNixBuildOutPath stdout
+    let builtErofs = if isRegularFile outDir then outDir else outDir ++ "/nixos.erofs"
+    if not (isRegularFile builtErofs) then
+      raise (@sandbox.SandboxError { code = "nix_build_failed", message = "expected EROFS image at " ++ builtErofs })
+    else
+      atomicCopyFile builtErofs targetPath
+
+fn resolveEffectiveUser : SandboxVmOptions -> String
+fn resolveEffectiveUser opts =
+  if @str.len opts.ukDefaultUser > 0 then opts.ukDefaultUser else "user"
+
+fn resolveEffectiveHome : SandboxVmOptions -> String
+fn resolveEffectiveHome opts =
+  if @str.len opts.ukDefaultHome > 0 then opts.ukDefaultHome else "/home/user"
+
+fn prepareErofs : String -> String -> String -> SandboxVmOptions -> (String, String, Bool) ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }
+fn prepareErofs cacheDir arch os opts =
+  match opts.ukDistroFile with
+    | Some rawPath ->
+      let path = validateNonEmptyPath "distroFile" rawPath
+      let hash = sha256File path
+      (hash, path, true)
+    | None ->
+      let flakeRef = if @str.len opts.ukFlakeRef > 0 then opts.ukFlakeRef else defaultFlakeRef ()
+      let flakeAttr = if @str.len opts.ukFlakeAttr > 0 then opts.ukFlakeAttr else defaultFlakeAttr ()
+      let hash = hashFlakeRef arch os flakeRef flakeAttr
+      let cachedPath = erofsCachePath cacheDir hash
+      if isRegularFile cachedPath then
+        (hash, cachedPath, true)
+      else
+        let hit =
+          withCacheLock cacheDir ("erofs-" ++ hash) (\_ ->
+            if isRegularFile cachedPath then
+              true
+            else
+              let _ = buildInstallableErofs (flakeRef ++ "#" ++ flakeAttr) cachedPath opts.ukOffline
+              false)
+        (hash, cachedPath, hit)
+
+fn tryLoadCachedSnapshot : String -> String -> SandboxVmOptions -> Option PreparedSnapshotInfo with { Ffi, Fs }
+fn tryLoadCachedSnapshot snapPath erofsPath opts =
+  (
+    let raw = ffiSnapshotLoad (encodeLoadRequestJson snapPath (withDistroOverride opts erofsPath))
+    let root = parseBridgeResponse raw "snapshot_load_failed"
+    let snapId = @sandbox.jsonGetInt root "snapshotId"
+    let savedBytes = @sandbox.jsonGetInt root "savedBytes"
+    Some (PreparedSnapshotInfo {
+      snapId = snapId,
+      snapErofsHash = "",
+      snapHash = "",
+      snapErofsPath = erofsPath,
+      snapUkramPath = snapPath,
+      snapErofsHit = false,
+      snapUkramHit = true,
+      snapSavedBytes = savedBytes
+    })
+  ) |> catch
+    | @sandbox.SandboxError { code = _, message = _ } -> None
+
+fn withDistroOverride : SandboxVmOptions -> String -> SandboxVmOptions
+fn withDistroOverride opts erofsPath =
+  SandboxVmOptions {
+    ukDistroFile = Some erofsPath,
+    ukFlakeRef = opts.ukFlakeRef,
+    ukFlakeAttr = opts.ukFlakeAttr,
+    ukCacheDir = opts.ukCacheDir,
+    ukMemoryMib = opts.ukMemoryMib,
+    ukCpus = opts.ukCpus,
+    ukDefaultUser = opts.ukDefaultUser,
+    ukDefaultHome = opts.ukDefaultHome,
+    ukOffline = opts.ukOffline
+  }
+
+fn createAndSaveWarmSnapshot : String -> String -> SandboxVmOptions -> (Int, Int) ! [@sandbox.SandboxError] with { Ffi, Fs }
+fn createAndSaveWarmSnapshot erofsPath snapPath opts =
+  let raw = ffiSnapshotCreate (encodeSnapshotCreateRequestJson erofsPath opts)
+  let root = parseBridgeResponse raw "prepare_snapshot_failed"
+  let snapId = @sandbox.jsonGetInt root "snapshotId"
+  let savedBytes = @sandbox.jsonGetInt root "savedBytes"
+  let _ =
+    atomicSaveSnapshot snapId snapPath
+      |> catch
+        | @sandbox.SandboxError { code, message } ->
+          let _ = freeSnapshot snapId
+          raise (@sandbox.SandboxError { code = code, message = message })
+  (snapId, savedBytes)
+
+fn loadOrCreateSnapshot :
+  String -> String -> String -> String -> SandboxVmOptions -> (Int, Int, Bool) ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }
+fn loadOrCreateSnapshot cacheDir erofsPath snapHash snapPath opts =
+  if isRegularFile snapPath then
+    match tryLoadCachedSnapshot snapPath erofsPath opts with
+      | Some info -> (info.snapId, info.snapSavedBytes, true)
+      | None -> rebuildSnapshotUnderLock cacheDir erofsPath snapHash snapPath opts
+  else
+    rebuildSnapshotUnderLock cacheDir erofsPath snapHash snapPath opts
+
+fn rebuildSnapshotUnderLock :
+  String -> String -> String -> String -> SandboxVmOptions -> (Int, Int, Bool) ! [@sandbox.SandboxError] with { Ffi, Fs, Proc }
+fn rebuildSnapshotUnderLock cacheDir erofsPath snapHash snapPath opts =
+  withCacheLock cacheDir ("snap-" ++ snapHash) (\_ ->
+    if isRegularFile snapPath then
+      match tryLoadCachedSnapshot snapPath erofsPath opts with
+        | Some info -> (info.snapId, info.snapSavedBytes, true)
+        | None ->
+          let _ = rtUnlinkFile snapPath
+          let (snapId, savedBytes) = createAndSaveWarmSnapshot erofsPath snapPath opts
+          (snapId, savedBytes, false)
+    else
+      let (snapId, savedBytes) = createAndSaveWarmSnapshot erofsPath snapPath opts
+      (snapId, savedBytes, false))
+
+pub fn prepareSnapshot : SandboxVmOptions -> PreparedSnapshotInfo ! [@sandbox.SandboxError] with { Ffi, Fs, Proc, Env }
+pub fn prepareSnapshot opts =
+  let mem = validatePositiveU32 "memoryMib" opts.ukMemoryMib
+  let cpus = validatePositiveU32 "cpus" opts.ukCpus
+  let (unkernelVer, arch, os) = decodeRuntimeInfoResponse (ffiRuntimeInfo ())
+  let cacheDir = resolveCacheDir opts.ukCacheDir
+  let defaultUser = resolveEffectiveUser opts
+  let defaultHome = resolveEffectiveHome opts
+  let normalizedOpts = SandboxVmOptions {
+    ukDistroFile = opts.ukDistroFile,
+    ukFlakeRef = opts.ukFlakeRef,
+    ukFlakeAttr = opts.ukFlakeAttr,
+    ukCacheDir = Some cacheDir,
+    ukMemoryMib = mem,
+    ukCpus = cpus,
+    ukDefaultUser = defaultUser,
+    ukDefaultHome = defaultHome,
+    ukOffline = opts.ukOffline
+  }
+  let (erofsHash, erofsPath, erofsHit) = prepareErofs cacheDir arch os normalizedOpts
+  let snapHash = hashSnapshotKey arch os erofsHash unkernelVer mem cpus defaultUser defaultHome
+  let snapPath = snapshotCachePath cacheDir snapHash
+  let (snapId, savedBytes, snapHit) = loadOrCreateSnapshot cacheDir erofsPath snapHash snapPath normalizedOpts
+  PreparedSnapshotInfo {
+    snapId = snapId,
+    snapErofsHash = erofsHash,
+    snapHash = snapHash,
+    snapErofsPath = erofsPath,
+    snapUkramPath = snapPath,
+    snapErofsHit = erofsHit,
+    snapUkramHit = snapHit,
+    snapSavedBytes = savedBytes
+  }
