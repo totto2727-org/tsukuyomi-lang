@@ -69,6 +69,7 @@
             TKY_RT_INCLUDE_DIR = "${bridges}/include";
             TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
             TKY_WASMTIME_RUN_BIN = "${bridges}/bin/tky-wasmtime-run";
+            TKY_OPENSSL = "${pkgs.lib.getBin pkgs.openssl}/bin/openssl";
             shellHook = ''
               export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD"
             '';
@@ -81,6 +82,9 @@
               pkgs.wasmtime
               pkgs.binaryen
               pkgs.wasm-tools
+              pkgs.coreutils
+              pkgs.gzip
+              pkgs.zstd.bin
               pkgs.go
               pkgs.nodejs
               pkgs.pnpm

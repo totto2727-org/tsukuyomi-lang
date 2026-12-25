@@ -2084,6 +2084,35 @@ fn lowerWasmUnitsLoop ws checkRes pkgs i n wsHasMain mainDirectImports entryByPa
           let _ = @mutableArray.push unitsOut unit
           lowerWasmUnitsLoop ws checkRes pkgs (i + 1) n wsHasMain mainDirectImports entryByPath baseMap mirMap accumFastFns unitsOut
 
+-- Keep native branch distances small on AArch64 and keep the adapter
+-- independent of Binaryen. Only the program Core passes through wasm-opt.
+fn optimizeCommandCore : String -> String -> Unit ! [IoError] with { Fs, Env, Proc, Mut }
+fn optimizeCommandCore input output =
+  match @wasm_release.resolveWasmOpt () with
+    | @wasm_release.WasmOptNotFound msg _ -> raise (IoError { message = msg })
+    | @wasm_release.WasmOptFound binary _ ->
+      let (rc, _, err) = @proc.capture binary [
+        "-Oz", "--always-inline-max-function-size=0", "--flexible-inline-max-function-size=0",
+        "--one-caller-inline-max-function-size=0", "--enable-simd", "--enable-tail-call", "--enable-bulk-memory", "--enable-sign-ext", "--enable-mutable-globals",
+        input, "-o", output
+      ]
+      if rc != 0 then raise (IoError { message = "wasm-opt failed: " ++ err })
+      else
+        let (rc2, _, err2) = @proc.capture binary [
+          "--enable-simd", "--enable-tail-call", "--enable-bulk-memory", "--enable-sign-ext", "--enable-mutable-globals",
+          "--reorder-functions-by-name", output, "-o", output
+        ]
+        if rc2 != 0 then raise (IoError { message = "wasm-opt reorder failed: " ++ err2 })
+        else ()
+
+fn commandCachePackage : List @typ.CheckedPkg -> Int -> Int
+fn commandCachePackage packages i =
+  if i < 0 || i >= @list.len packages then -1
+  else
+    let p = @list.at packages i
+    if p.path == "tsukuyomi/compiler/cache" then p.pkgId
+    else commandCachePackage packages (i + 1)
+
 fn emitWasmFromProgram :
   GlobalOpts -> @typ.CheckedWorkspace -> @mir.MirProgram -> @mir.MirOptMeta ->
   String -> @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool ->
@@ -2165,21 +2194,41 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
     let stageDir = @fs.mkdtemp (buildDir ++ "/wasm_stage_XXXXXX")
     let _ = @fs.mkdirAll (stageDir ++ "/wasm")
     let stagedWasm = stageDir ++ "/wasm/" ++ wasmFilename
-    let _ =
-      if useWbody then @wgen.emitWasmDirectIncrementalWithWsAndMeta mirProg optMeta checked stagedWasm wasmFilename false "" "" rtStats pkgMetas symToPkg false
-      else @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked stagedWasm wasmFilename false "" "" rtStats
+    let command = @str.len mirProg.entryFn > 0
+    let prelude =
+      if command then
+        let (pre, program) = @wgen.encodeCommandCores mirProg optMeta rtStats (commandCachePackage checked.packages 0)
+        let _ = @fs.writeBuffer stagedWasm program
+        pre
+      else
+        let _ =
+          if useWbody then @wgen.emitWasmDirectIncrementalWithWsAndMeta mirProg optMeta checked stagedWasm wasmFilename false "" "" rtStats pkgMetas symToPkg false
+          else @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked stagedWasm wasmFilename false "" "" rtStats
+        @mutableBuffer.new ()
     let tCg1 = @clock.nowMs ()
     let tOpt0 = @clock.nowMs ()
-    let _ = if artOpts.wasmOpt then runWasmReleaseOpt stagedWasm else ()
+    let corePath =
+      if command && artOpts.wasmOpt then
+        let optimized = stagedWasm ++ ".opt.wasm"
+        let _ = optimizeCommandCore stagedWasm optimized
+        optimized
+      else
+        let _ = if artOpts.wasmOpt then runWasmReleaseOpt stagedWasm else ()
+        stagedWasm
     let tOpt1 = @clock.nowMs ()
-    let coreBuf = readBytesAsBuffer stagedWasm
-    let enc = @wasm_cm.newComponentEncoder ()
-    let _ = @wasm_cm.addCoreModule enc coreBuf
-    let compBuf = @wasm_cm.finishComponent enc
+    let coreBuf = readBytesAsBuffer corePath
+    let compBuf =
+      if command then @wasm_cm.encodeWasiCommand prelude (@wasm_cm.commandAdapterBytes ()) coreBuf
+      else
+        let enc = @wasm_cm.newComponentEncoder ()
+        let _ = @wasm_cm.addCoreModule enc coreBuf
+        @wasm_cm.finishComponent enc
     let _ = @fs.writeBuffer finalWasm compBuf
     let outputs =
       if artOpts.emitWit then (
-        let witSrc = @wasm_cm.emitWitFromWorkspace checked wStem "0.1.0"
+        let witSrc =
+          if command then "package tsukuyomi:guest;\nworld command { include wasi:cli/command@0.2.0; }\n"
+          else @wasm_cm.emitWitFromWorkspace checked wStem "0.1.0"
         let _ = @fs.writeFile witPath witSrc
         [finalWasm, witPath]
       ) else [finalWasm]
