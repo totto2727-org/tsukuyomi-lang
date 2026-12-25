@@ -23,7 +23,7 @@ record CEmitter {
 
 fn dummyFastMetaC : Unit -> @mir.MirFnFastMeta
 fn dummyFastMetaC () =
-  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
+  @mir.MirFnFastMeta { fallible = false, symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
 
 fn valTyC : @mir.MirValTy -> String
 fn valTyC vt =
@@ -814,28 +814,32 @@ fn emitCallDirectStmt e ind dst sym args envVar =
     let fm = @mutableMap.getOr e.fastFns sym (dummyFastMetaC ())
     let argStr = formatFastCallArgsFromVals e.simdMap args fm.paramTys 0 (@list.len args) (@mutableBuffer.new ())
     let callExpr = sym ++ "_fast(ctx" ++ argStr ++ ")"
-    match fm.retTy with
-      | @mir.MvUnit ->
-        let _ = wl e.out (ind ++ callExpr ++ ";")
-        let _ = wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { st = TKY_DONE_CANCELLED; goto cleanup; }")
-        emitSetLocal e ind dst "tky_unit()"
-      | _ ->
-        let id = @int.toString (freshId e)
-        let _ = wl e.out (ind ++ valTyC fm.retTy ++ " _fr_" ++ id ++ " = " ++ callExpr ++ ";")
-        let _ =
-          match fm.retTy with
-            | @mir.MvObj ->
-              wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_fr_" ++ id ++ "); st = TKY_DONE_CANCELLED; goto cleanup; }")
-            | @mir.MvVal ->
-              wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_fr_" ++ id ++ "); st = TKY_DONE_CANCELLED; goto cleanup; }")
-            | _ ->
-              wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { st = TKY_DONE_CANCELLED; goto cleanup; }")
-        let dk = @int.toString dst
-        if @mutableMap.has e.simdMap dk then
-          let dstSty = @mutableMap.getOr e.simdMap dk (@simd_opt.mkSimdTy @simd_opt.SeI64 2)
-          wl e.out (ind ++ "sv_" ++ dk ++ " = " ++ convertExprC ("_fr_" ++ id) fm.retTy (@mir.MvSimd dstSty) ++ ";")
-        else
-          emitSetLocal e ind dst (convertExprC ("_fr_" ++ id) fm.retTy @mir.MvVal)
+    if fm.fallible then
+      let _ = wl e.out (ind ++ "st = tky_fast_unpack(" ++ callExpr ++ ", &tmp_out);")
+      emitCheckStatus e ind dst
+    else
+      match fm.retTy with
+        | @mir.MvUnit ->
+          let _ = wl e.out (ind ++ callExpr ++ ";")
+          let _ = wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { st = TKY_DONE_CANCELLED; goto cleanup; }")
+          emitSetLocal e ind dst "tky_unit()"
+        | _ ->
+          let id = @int.toString (freshId e)
+          let _ = wl e.out (ind ++ valTyC fm.retTy ++ " _fr_" ++ id ++ " = " ++ callExpr ++ ";")
+          let _ =
+            match fm.retTy with
+              | @mir.MvObj ->
+                wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_fr_" ++ id ++ "); st = TKY_DONE_CANCELLED; goto cleanup; }")
+              | @mir.MvVal ->
+                wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_fr_" ++ id ++ "); st = TKY_DONE_CANCELLED; goto cleanup; }")
+              | _ ->
+                wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { st = TKY_DONE_CANCELLED; goto cleanup; }")
+          let dk = @int.toString dst
+          if @mutableMap.has e.simdMap dk then
+            let dstSty = @mutableMap.getOr e.simdMap dk (@simd_opt.mkSimdTy @simd_opt.SeI64 2)
+            wl e.out (ind ++ "sv_" ++ dk ++ " = " ++ convertExprC ("_fr_" ++ id) fm.retTy (@mir.MvSimd dstSty) ++ ";")
+          else
+            emitSetLocal e ind dst (convertExprC ("_fr_" ++ id) fm.retTy @mir.MvVal)
   else
     let ep = envPtrExpr envVar
     let na = @list.len args
@@ -1699,9 +1703,32 @@ fn buildVariantObjParams ptys inv useSelfLoop i n out =
     let _ = @mutableArray.push out (useSelfLoop && isObj && not (boolAtFalse inv i))
     buildVariantObjParams ptys inv useSelfLoop (i + 1) n out
 
+-- A result owns exactly one payload. Copy the union representation without
+-- type punning and restore the canonical runtime value on unpack.
+fn emitFastResultC : MutableBuffer -> Unit with { Mut }
+fn emitFastResultC out =
+  let _ = wl out "typedef struct TkyFastResult { uint32_t tag, status; uint64_t payload; } TkyFastResult;"
+  let _ = wl out "static inline __attribute__((unused)) TkyFastResult tky_fast_pack(TkyStatus status, TkyVal value) {"
+  let _ = wl out "    TkyFastResult r = { value.tag, (uint32_t)status, 0 };"
+  let _ = wl out "    memcpy(&r.payload, &value.u64, sizeof r.payload); return r;"
+  let _ = wl out "}"
+  let _ = wl out "static inline __attribute__((unused)) TkyVal tky_fast_value(TkyFastResult r) {"
+  let _ = wl out "    TkyVal value = tky_unit(); value.tag = r.tag;"
+  let _ = wl out "    memcpy(&value.u64, &r.payload, sizeof r.payload); return value;"
+  let _ = wl out "}"
+  let _ = wl out "static inline __attribute__((unused)) TkyStatus tky_fast_unpack(TkyFastResult r, TkyOutcome* out) {"
+  let _ = wl out "    out->value = tky_fast_value(r); return (TkyStatus)r.status;"
+  wl out "}"
+
+
+fn fastReturnTypeC : @mir.MirFnFastMeta -> String
+fn fastReturnTypeC fm =
+  if fm.fallible then "TkyFastResult" else valRetTyC fm.retTy
+
 fn fastCancelReturnStmt : FastCEmitter -> String
 fn fastCancelReturnStmt e =
-  if e.needsCleanup then "goto cleanup;"
+  if e.fm.fallible then "_ret.status = TKY_DONE_CANCELLED; goto cleanup;"
+  else if e.needsCleanup then "goto cleanup;"
   else
     match e.fm.retTy with
       | @mir.MvUnit -> "return;"
@@ -2134,25 +2161,31 @@ fn emitFastCallDirect e ind dst sym args skipCancel =
   let callee = @mutableMap.getOr e.fastFns sym (dummyFastMetaC ())
   let argStr = formatFastTypedArgs e args callee.paramTys 0 (@list.len args) (@mutableBuffer.new ())
   let callExpr = sym ++ "_fast(ctx" ++ argStr ++ ")"
-  match callee.retTy with
-    | @mir.MvUnit ->
-      let _ = wl e.out (ind ++ callExpr ++ ";")
-      let _ =
-        if not skipCancel then
-          wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { " ++ fastCancelReturnStmt e ++ " }")
-        else ()
-      emitFastAssign e ind dst "0" @mir.MvUnit
-    | _ ->
-      let id = @int.toString (freshFastId e)
-      let _ = wl e.out (ind ++ valTyC callee.retTy ++ " _fr_" ++ id ++ " = " ++ callExpr ++ ";")
-      let _ =
-        if not skipCancel then
-          match callee.retTy with
-            | @mir.MvObj -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_fr_" ++ id ++ "); " ++ fastCancelReturnStmt e ++ " }")
-            | @mir.MvVal -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_fr_" ++ id ++ "); " ++ fastCancelReturnStmt e ++ " }")
-            | _ -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { " ++ fastCancelReturnStmt e ++ " }")
-        else ()
-      emitFastAssign e ind dst ("_fr_" ++ id) callee.retTy
+  if callee.fallible then
+    let result = "_result_" ++ @int.toString (freshFastId e)
+    let _ = wl e.out (ind ++ "TkyFastResult " ++ result ++ " = " ++ callExpr ++ ";")
+    let _ = wl e.out (ind ++ "if (" ++ result ++ ".status != TKY_DONE_OK) { _ret = " ++ result ++ "; goto cleanup; }")
+    emitFastAssign e ind dst ("tky_fast_value(" ++ result ++ ")") @mir.MvVal
+  else
+    match callee.retTy with
+      | @mir.MvUnit ->
+        let _ = wl e.out (ind ++ callExpr ++ ";")
+        let _ =
+          if not skipCancel then
+            wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { " ++ fastCancelReturnStmt e ++ " }")
+          else ()
+        emitFastAssign e ind dst "0" @mir.MvUnit
+      | _ ->
+        let id = @int.toString (freshFastId e)
+        let _ = wl e.out (ind ++ valTyC callee.retTy ++ " _fr_" ++ id ++ " = " ++ callExpr ++ ";")
+        let _ =
+          if not skipCancel then
+            match callee.retTy with
+              | @mir.MvObj -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_fr_" ++ id ++ "); " ++ fastCancelReturnStmt e ++ " }")
+              | @mir.MvVal -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_fr_" ++ id ++ "); " ++ fastCancelReturnStmt e ++ " }")
+              | _ -> wl e.out (ind ++ "if (__builtin_expect(ctx->fuel < 0, 0)) { " ++ fastCancelReturnStmt e ++ " }")
+          else ()
+        emitFastAssign e ind dst ("_fr_" ++ id) callee.retTy
 
 fn armsHaveSelfTailCallC : String -> List @mir.MirMatchArm -> Int -> Int -> Bool
 fn armsHaveSelfTailCallC fnSym arms i n =
@@ -2391,9 +2424,28 @@ fn emitFastStmts e stmts lo hi ind =
     let _ = emitFastStmts e stmts lo mid ind
     emitFastStmts e stmts mid hi ind
 
+-- Move owned locals out before cleanup. Borrowed parameters need a new
+-- reference because the caller retains ownership of the original.
+fn emitFastResultMove : FastCEmitter -> MutableBuffer -> String -> Int -> String -> Unit with { Mut }
+fn emitFastResultMove e out ind id status =
+  let ty = fastLocalTy e id
+  let name = fastVarName e id
+  let borrowed = fastIsBorrowed e id
+  let value = if borrowed then emitFastRetainExpr name ty else name
+  let _ = wl out (ind ++ "_ret = tky_fast_pack(" ++ status ++ ", " ++ convertExprC value ty @mir.MvVal ++ ");")
+  if borrowed then ()
+  else
+    match ty with
+      | @mir.MvObj -> wl out (ind ++ name ++ " = NULL;")
+      | @mir.MvVal -> wl out (ind ++ name ++ " = tky_unit();")
+      | _ -> ()
+
 fn emitFastStmt : FastCEmitter -> @mir.MirStmt -> String -> Unit with { Mut }
 fn emitFastStmt e stmt ind =
   match stmt with
+    | @mir.MRaise err ->
+      let _ = emitFastResultMove e e.out ind err "TKY_DONE_ERR"
+      wl e.out (ind ++ "goto cleanup;")
     | @mir.MSafepoint ->
       let _ = wl e.out (ind ++ "if (__builtin_expect(--ctx->fuel <= 0, 0)) {")
       let _ = wl e.out (ind ++ "    if (tky_safepoint_slow(ctx) != TKY_DONE_OK) { " ++ fastCancelReturnStmt e ++ " }")
@@ -2552,7 +2604,7 @@ fn emitFastFwdDeclsWithScope b fastFns fns lo hi isExtern =
     if @mutableMap.has fastFns f.symbol then
       let fm = @mutableMap.getOr fastFns f.symbol (dummyFastMetaC ())
       let qual = if isExtern then "" else "static "
-      let _ = w b (qual ++ valRetTyC fm.retTy ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* ctx")
+      let _ = w b (qual ++ fastReturnTypeC fm ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* ctx")
       let _ = emitFastFnParams b fm.paramTys 0 (@list.len fm.paramTys)
       wl b ");"
     else ()
@@ -2575,20 +2627,23 @@ fn emitFastWrapper out f fm =
   let _ = emitWrapperUnboxedArgs argsBuf fm.paramTys 0 (@list.len fm.paramTys)
   let callExpr = f.symbol ++ "_fast(ctx" ++ @mutableBuffer.toString argsBuf ++ ")"
   let _ =
-    match fm.retTy with
-      | @mir.MvUnit ->
-        let _ = wl out ("    " ++ callExpr ++ ";")
-        let _ = wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
-        wl out "    out->value = tky_unit();"
-      | _ ->
-        let _ = wl out ("    " ++ valTyC fm.retTy ++ " _r = " ++ callExpr ++ ";")
-        let _ =
-          match fm.retTy with
-            | @mir.MvObj -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_r); return TKY_DONE_CANCELLED; }"
-            | @mir.MvVal -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_r); return TKY_DONE_CANCELLED; }"
-            | _ -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
-        wl out ("    out->value = " ++ convertExprC "_r" fm.retTy @mir.MvVal ++ ";")
-  let _ = wl out "    return TKY_DONE_OK;"
+    if fm.fallible then
+      wl out ("    TkyStatus status = tky_fast_unpack(" ++ callExpr ++ ", out);")
+    else
+      match fm.retTy with
+        | @mir.MvUnit ->
+          let _ = wl out ("    " ++ callExpr ++ ";")
+          let _ = wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
+          wl out "    out->value = tky_unit();"
+        | _ ->
+          let _ = wl out ("    " ++ valTyC fm.retTy ++ " _r = " ++ callExpr ++ ";")
+          let _ =
+            match fm.retTy with
+              | @mir.MvObj -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release_obj(_r); return TKY_DONE_CANCELLED; }"
+              | @mir.MvVal -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { tky_release(_r); return TKY_DONE_CANCELLED; }"
+              | _ -> wl out "    if (__builtin_expect(ctx->fuel < 0, 0)) { return TKY_DONE_CANCELLED; }"
+          wl out ("    out->value = " ++ convertExprC "_r" fm.retTy @mir.MvVal ++ ";")
+  let _ = if fm.fallible then wl out "    return status;" else wl out "    return TKY_DONE_OK;"
   wl out "}\n"
 
 fn emitWrapperUnboxedArgs : MutableBuffer -> List @mir.MirValTy -> Int -> Int -> Unit with { Mut }
@@ -2604,7 +2659,7 @@ fn emitOneFastFn out nextLabel fastFns f fm isExtern =
   let useSelfLoop = hasSelfTailCallC f.symbol f.body f.retLocal
   let varObjParams = buildVariantObjParams fm.paramTys fm.invariantObjParams useSelfLoop 0 (@list.len fm.paramTys) (@mutableArray.new ())
   let hasVarObj = anyTrueBool varObjParams 0 (@list.len varObjParams)
-  let needsCleanup = hasOwnedObj || hasVarObj
+  let needsCleanup = fm.fallible || hasOwnedObj || hasVarObj
   let bodyBuf = @mutableBuffer.new ()
   let usedTailLoop = @ref.new 0
   let em = FastCEmitter {
@@ -2622,14 +2677,15 @@ fn emitOneFastFn out nextLabel fastFns f fm isExtern =
   let hasCleanupJump = @str.contains bodyStr "goto cleanup;"
   let hasTailResetJump = @str.contains bodyStr "goto tky_tail_reset;"
   let qual = if isExtern then "" else "static "
-  let _ = w out (qual ++ valRetTyC fm.retTy ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* ctx")
+  let _ = w out (qual ++ fastReturnTypeC fm ++ " " ++ f.symbol ++ "_fast(TkyFiberCtx* ctx")
   let _ = emitFastFnParams out fm.paramTys 0 (@list.len fm.paramTys)
   let _ = wl out ") {"
   let _ = emitFastParamVoids out 0 (@list.len fm.paramTys)
   let _ = emitFastLocalDecls out fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
   let _ = if hasTailResetJump then emitFastTailArgDecls out fm.paramTys fm.invariantObjParams 0 (@list.len fm.paramTys) else ()
   let _ =
-    if needsCleanup then
+    if fm.fallible then wl out "    TkyFastResult _ret = tky_fast_pack(TKY_DONE_OK, tky_unit());"
+    else if needsCleanup then
       match fm.retTy with
         | @mir.MvUnit -> ()
         | _ -> wl out ("    " ++ valTyC fm.retTy ++ " _ret = " ++ valInitC fm.retTy ++ ";")
@@ -2645,16 +2701,19 @@ fn emitOneFastFn out nextLabel fastFns f fm isExtern =
       let _ =
         if not allRet then
           let _ =
-            match fm.retTy with
-              | @mir.MvUnit -> ()
-              | _ ->
-                let _ = wl out ("    _ret = " ++ convertExprC retName retLocalTy fm.retTy ++ ";")
-                if fastIsBorrowed em f.retLocal then ()
-                else
-                  match retLocalTy with
-                    | @mir.MvObj -> wl out ("    " ++ retName ++ " = NULL;")
-                    | @mir.MvVal -> wl out ("    " ++ retName ++ " = tky_unit();")
-                    | _ -> ()
+            if fm.fallible then
+              emitFastResultMove em out "    " f.retLocal "TKY_DONE_OK"
+            else
+              match fm.retTy with
+                | @mir.MvUnit -> ()
+                | _ ->
+                  let _ = wl out ("    _ret = " ++ convertExprC retName retLocalTy fm.retTy ++ ";")
+                  if fastIsBorrowed em f.retLocal then ()
+                  else
+                    match retLocalTy with
+                      | @mir.MvObj -> wl out ("    " ++ retName ++ " = NULL;")
+                      | @mir.MvVal -> wl out ("    " ++ retName ++ " = tky_unit();")
+                      | _ -> ()
           if hasTailResetJump then wl out "    goto cleanup;" else ()
         else ()
       let _ =
@@ -2674,9 +2733,11 @@ fn emitOneFastFn out nextLabel fastFns f fm isExtern =
         let _ = if emitCleanupLabel then wl out "cleanup:" else ()
         let _ = emitFastLocalReleases out fm.localTys fm.borrowedParam 0 (@list.len fm.localTys)
         let _ = emitFastVariantParamReleases out varObjParams 0 (@list.len varObjParams)
-        match fm.retTy with
-          | @mir.MvUnit -> wl out "    return;"
-          | _ -> wl out "    return _ret;"
+        if fm.fallible then wl out "    return _ret;"
+        else
+          match fm.retTy with
+            | @mir.MvUnit -> wl out "    return;"
+            | _ -> wl out "    return _ret;"
       else ()
     else if not allRet then
       match fm.retTy with
@@ -2971,6 +3032,7 @@ pub fn generateCWithMeta prog meta =
   let _ = wl out "#include <stdlib.h>"
   let _ = wl out "#include <string.h>"
   let _ = wl out "#include <inttypes.h>\n"
+  let _ = emitFastResultC out
   let _ = emitSimdHeaderForUnit out prog.functions prog.closures
   let _ = emitForeignFwdDecls out prog.foreignDecls 0 (@list.len prog.foreignDecls)
   let _ = emitTsForeignTables out prog.tsForeignDecls 0 (@list.len prog.tsForeignDecls)
@@ -3072,7 +3134,7 @@ fn emitExtCallDeclsC b syms i n allFastFns allArities =
     let _ =
       if @mutableMap.has allFastFns sym then
         let fm = @mutableMap.getOr allFastFns sym (dummyFastMetaC ())
-        let _ = w b ("extern " ++ valRetTyC fm.retTy ++ " " ++ sym ++ "_fast(TkyFiberCtx* ctx")
+        let _ = w b ("extern " ++ fastReturnTypeC fm ++ " " ++ sym ++ "_fast(TkyFiberCtx* ctx")
         let _ = emitFastFnParams b fm.paramTys 0 (@list.len fm.paramTys)
         let _ = wl b ");"
         let pc = @list.len fm.paramTys
@@ -3102,6 +3164,7 @@ pub fn generatePkgUnitCWithBridges fns closures foreignDecls entryFn allFastFns 
   let _ = wl out "#include <stdlib.h>"
   let _ = wl out "#include <string.h>"
   let _ = wl out "#include <inttypes.h>\n"
+  let _ = emitFastResultC out
   let _ = if @list.len tds > 0 then wl out "#include \"tky_ibex_bridge.h\"" else ()
   let _ = emitTsForeignTables out tds 0 (@list.len tds)
   let _ = emitSimdHeaderForUnit out fns closures

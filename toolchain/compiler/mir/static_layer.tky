@@ -1,0 +1,192 @@
+-- Release-only, before Perceus. Specialize a lexical provide at its use
+-- site. Never assign a global implementation to a capability slot.
+record StaticLayerSite {
+  functions : MutableMap String MirFn,
+  closures : MutableMap String MirClosureFn,
+  ops : MutableMap String String,
+  slot : Int,
+  nextLocal : Ref,
+  out : MutableArray MirStmt
+}
+
+fn staticClosure : StaticLayerSite -> String -> MirClosureFn with { Mut }
+fn staticClosure site sym =
+  @mutableMap.getOr site.closures sym (MirClosureFn {
+    symbol = "", captureCount = 0, paramCount = 0, localsCount = 0,
+    body = [], retLocal = 0, simdLocalTys = []
+  })
+
+-- The factory must do nothing except construct closed operations and
+-- package them in the returned single layer. Preserve table field order.
+fn staticFactory : StaticLayerSite -> List MirStmt -> Int -> List Int -> Bool with { Mut }
+fn staticFactory site body i fields =
+  if i < 0 then false
+  else if i >= @list.len fields then true
+  else if i >= @list.len body then false
+  else
+    match @list.at body i with
+      | MMakeClosure dst sym captures ->
+        if dst != @list.at fields i || @list.len captures != 0 then false
+        else
+          let _ = @mutableMap.set site.ops (@int.toString i) sym
+          staticFactory site body (i + 1) fields
+      | _ -> false
+
+fn staticUsesOp : MutableMap String String -> List Int -> Int -> Bool with { Mut }
+fn staticUsesOp ops xs i =
+  if i < 0 || i >= @list.len xs then false
+  else if @mutableMap.has ops (@int.toString (@list.at xs i)) then true
+  else staticUsesOp ops xs (i + 1)
+
+-- Resolve to a direct callee and immediately apply the scalar inliner.
+-- An escaping lookup or an operation requiring the dynamic environment
+-- invalidates the entire speculative expansion.
+fn staticExpand : StaticLayerSite -> MirFn -> List Int -> Int -> Int -> Bool with { Mut }
+fn staticExpand site f args dst depth =
+  let base = @ref.get site.nextLocal
+  if depth > 3 || f.symbol == "" || f.paramCount != @list.len args || @list.len f.simdLocalTys != 0 || @list.len f.body > 16 || @mutableArray.len site.out > 48 || f.localsCount > 64 then false
+  else
+    let _ = @ref.set site.nextLocal (base + f.localsCount)
+    let ops = @mutableMap.new ()
+    if staticBody site f.body 0 base args ops depth && not (@mutableMap.has ops (@int.toString f.retLocal)) then
+      let _ = @mutableArray.push site.out (MAssignCopy dst (PLocal (base + f.retLocal)))
+      true
+    else false
+
+fn staticAsFn : MirClosureFn -> MirFn
+fn staticAsFn c =
+  MirFn {
+    symbol = c.symbol, paramCount = c.paramCount, localsCount = c.localsCount,
+    body = c.body, retLocal = c.retLocal, simdLocalTys = c.simdLocalTys
+  }
+
+fn staticForeignArgs : List MirForeignArg -> Int -> Int -> MutableArray MirForeignArg -> List MirForeignArg with { Mut }
+fn staticForeignArgs xs i base out =
+  if i < 0 || i >= @list.len xs then @mutableArray.toList out
+  else
+    let arg = @list.at xs i
+    let _ = @mutableArray.push out (MirForeignArg { local = base + arg.local, ty = arg.ty })
+    staticForeignArgs xs (i + 1) base out
+
+fn staticBody : StaticLayerSite -> List MirStmt -> Int -> Int -> List Int -> MutableMap String String -> Int -> Bool with { Mut }
+fn staticBody site body i base args ops depth =
+  if i < 0 then false
+  else if i >= @list.len body then true
+  else if @mutableArray.len site.out >= 64 then false
+  else
+    let stmt = @list.at body i
+    let ok =
+      match stmt with
+        | MCapGetOp dst slot op env ->
+          let sym = @mutableMap.getOr site.ops (@int.toString op) ""
+          if slot != site.slot || env != "" || sym == "" then false
+          else
+            let _ = @mutableMap.set ops (@int.toString dst) sym
+            true
+        | MCallClosure dst cl xs env ->
+          let c = staticClosure site (@mutableMap.getOr ops (@int.toString cl) "")
+          if env != "" || c.captureCount != 0 || staticUsesOp ops xs 0 then false
+          else
+            let actual = remapIntList xs base 0 (@list.len xs) (@mutableArray.new ())
+            staticExpand site (staticAsFn c) actual (base + dst) (depth + 1)
+        | MCallDirect dst sym xs env ->
+          if env != "" || staticUsesOp ops xs 0 then false
+          else
+            let callee = @mutableMap.getOr site.functions sym (inlineDummyFn ())
+            let actual = remapIntList xs base 0 (@list.len xs) (@mutableArray.new ())
+            staticExpand site callee actual (base + dst) (depth + 1)
+        -- Native foreign calls have no environment operand. Keep each
+        -- call in order, including when its result is unused.
+        | MCallForeign dst sym xs ty ->
+          let (uses, _) = collectSimpleStmtUsesDef stmt
+          if staticUsesOp ops uses 0 then false
+          else
+            let actual = staticForeignArgs xs 0 base (@mutableArray.new ())
+            let _ = @mutableArray.push site.out (MCallForeign (base + dst) sym actual ty)
+            true
+        | MIf _ _ _ _ _ _ -> false
+        | MMatch _ _ _ -> false
+        | _ ->
+          let (uses, _) = collectSimpleStmtUsesDef stmt
+          if inlineCountCostStmt stmt 0 > 16 || staticUsesOp ops uses 0 then false
+          else
+            let _ = remapInlineStmt stmt base args site.out
+            true
+    if ok then staticBody site body (i + 1) base args ops depth else false
+
+-- At a tail provide neither temporary can escape into later statements.
+fn staticProvide : MutableMap String MirFn -> MutableMap String MirClosureFn -> MirFn -> MirFn with { Mut }
+fn staticProvide functions closures f =
+  let n = @list.len f.body
+  if n < 3 then f
+  else
+    match @list.at f.body (n - 1) with
+      | MCallBuiltin dst "layer.provide" xs "" ->
+        if dst != f.retLocal || @list.len xs != 2 then f
+        else
+          match @list.at f.body (n - 2) with
+            | MMakeClosure thunk sym captures ->
+              if thunk != @list.at xs 1 || @list.len captures != 0 then f
+              else
+                match @list.at f.body (n - 3) with
+                  | MCallDirect layerId factory args "" ->
+                    let maker = @mutableMap.getOr functions factory (inlineDummyFn ())
+                    let m = @list.len maker.body
+                    if layerId != @list.at xs 0 || @list.len args != 0 || m < 3 then f
+                    else
+                      match @list.at maker.body (m - 1) with
+                        | MMakeLayerSingle result slot table ->
+                          match @list.at maker.body (m - 2) with
+                            | MMakeBox box 2 0 fields ->
+                              if result != maker.retLocal || table != box || @list.len fields != m - 2 then f
+                              else
+                                let site = StaticLayerSite {
+                                  functions = functions, closures = closures,
+                                  slot = slot, ops = @mutableMap.new (),
+                                  nextLocal = @ref.new (f.localsCount + 1), out = @mutableArray.new ()
+                                }
+                                let c = staticClosure site sym
+                                if c.captureCount != 0 || not (staticFactory site maker.body 0 fields) then f
+                                else if staticExpand site (staticAsFn c) [f.localsCount] dst 0 then
+                                  let out = @mutableArray.new ()
+                                  let _ = pushAllStmts f.body 0 (n - 3) out
+                                  let _ = @mutableArray.push out (MConstUnit f.localsCount)
+                                  let _ = pushAllStmts (@mutableArray.toList site.out) 0 (@mutableArray.len site.out) out
+                                  MirFn {
+                                    symbol = f.symbol, paramCount = f.paramCount,
+                                    localsCount = @ref.get site.nextLocal, body = @mutableArray.toList out,
+                                    retLocal = dst, simdLocalTys = f.simdLocalTys
+                                  }
+                                else f
+                            | _ -> f
+                        | _ -> f
+                  | _ -> f
+            | _ -> f
+      | _ -> f
+
+fn staticFunctions : MutableMap String MirFn -> MutableMap String MirClosureFn -> List MirFn -> Int -> Int -> MutableArray MirFn -> Unit with { Mut }
+fn staticFunctions functions closures fs lo hi out =
+  if lo < 0 || lo >= hi || lo >= @list.len fs then ()
+  else if hi - lo == 1 then
+    @mutableArray.push out (staticProvide functions closures (@list.at fs lo))
+  else
+    let mid = lo + (hi - lo) / 2
+    let _ = staticFunctions functions closures fs lo mid out
+    staticFunctions functions closures fs mid hi out
+
+pub fn devirtualizeStaticLayers : MirProgram -> MirProgram
+pub fn devirtualizeStaticLayers prog =
+  @mut.withLocalMut (\() ->
+    let functions = @mutableMap.new ()
+    let closures = @mutableMap.new ()
+    let out = @mutableArray.new ()
+    let _ = indexFns prog.functions 0 (@list.len prog.functions) functions
+    let _ = indexClosures prog.closures 0 (@list.len prog.closures) closures
+    let _ = staticFunctions functions closures prog.functions 0 (@list.len prog.functions) out
+    MirProgram {
+      moduleName = prog.moduleName, functions = @mutableArray.toList out,
+      closures = prog.closures, foreignDecls = prog.foreignDecls,
+      tsForeignDecls = prog.tsForeignDecls, swiftForeignDecls = prog.swiftForeignDecls,
+      kotlinForeignDecls = prog.kotlinForeignDecls, exports = prog.exports,
+      cSources = prog.cSources, nativeLibs = prog.nativeLibs, entryFn = prog.entryFn
+    })

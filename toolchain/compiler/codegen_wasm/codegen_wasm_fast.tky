@@ -45,6 +45,46 @@ fn fastRetWasmTys vt =
     | @mir.MvSimd ty -> fastValWasmTys (@mir.MvSimd ty)
     | _ -> [fastValWasmTy vt]
 
+-- Fallible workers append an owned error to the normal result. A negative
+-- tag means success, leaving all runtime tags (including Unit) available.
+fn fastWorkerResults : @mir.MirFnFastMeta -> List Int with { Mut }
+fn fastWorkerResults fm =
+  let normal = fastRetWasmTys fm.retTy
+  if not fm.fallible then normal
+  else
+    let out = @mutableArray.fromList normal
+    let _ = @mutableArray.push out (vtI32 ())
+    let _ = @mutableArray.push out (vtI64 ())
+    @mutableArray.toList out
+
+-- Leave the normal result on the operand stack. An error exits the
+-- enclosing block or function, discarding that unused result.
+fn wfBeginError : FuncBuf -> Int -> Int -> Unit with { Mut }
+fn wfBeginError fb tag payload =
+  let _ = localSet fb payload
+  let _ = localSet fb tag
+  let _ = localGet fb tag
+  let _ = i32Const fb (-1)
+  let _ = op fb 71
+  ifEmpty fb
+
+fn wfStoreError : FuncBuf -> Int -> Int -> Int -> Unit with { Mut }
+fn wfStoreError fb outPtr tag payload =
+  let _ = localGet fb outPtr
+  let _ = localGet fb tag
+  let _ = i32Store fb 2 0
+  let _ = localGet fb outPtr
+  let _ = localGet fb payload
+  i64Store fb 3 8
+
+fn wfWrapperError : FuncBuf -> Int -> Int -> Int -> Unit with { Mut }
+fn wfWrapperError fb outPtr tag payload =
+  let _ = wfBeginError fb tag payload
+  let _ = wfStoreError fb outPtr tag payload
+  let _ = i32Const fb 1
+  let _ = retOp fb
+  endOp fb
+
 fn fastIsSimd : @mir.MirValTy -> Bool
 fn fastIsSimd vt =
   match vt with
@@ -132,7 +172,7 @@ fn fastLocalTyAt tys i =
 
 fn fastDummyMeta : Unit -> @mir.MirFnFastMeta
 fn fastDummyMeta () =
-  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
+  @mir.MirFnFastMeta { symbol = "", paramTys = [], retTy = @mir.MvVal, localTys = [], invariantObjParams = [], fallible = false, borrowedParam = [] }
 
 fn fastIsValTag : @mir.MirValTy -> Int
 fn fastIsValTag vt =
@@ -248,6 +288,7 @@ fn scanNeedsFrameStmts stmts ltys lo hi =
   if lo >= hi then false
   else if hi - lo == 1 then
     match mirListItem stmts lo with
+      | @mir.MRaise err -> fastIsSimd (fastLocalTyAt ltys err)
       | @mir.MMakeBox _ _ _ fs -> @list.len fs > 0
       | @mir.MMakeList _ es -> @list.len es > 0
       | @mir.MBinary _ _ l r -> fastIsSimd (fastLocalTyAt ltys l) || fastIsSimd (fastLocalTyAt ltys r)
@@ -321,6 +362,8 @@ record WasmFastEmit {
   tmpI32b : Int,
   tmpI64 : Int,
   tmpI64b : Int,
+  errTag : Int,
+  errPayload : Int,
   retTmp : Int,
   vLoc : MutableArray Int,
   cleanupDepth : Int,
@@ -2972,6 +3015,17 @@ fn wfEmitStmts e stmts lo hi =
 fn wfEmitStmt : WasmFastEmit -> @mir.MirStmt -> Unit with { Mut }
 fn wfEmitStmt e stmt =
   match stmt with
+    | @mir.MRaise err ->
+      -- Take a reference before cleanup releases owned locals or loop parameters.
+      let temps = @mutableArray.new ()
+      let _ = wfPushAsTagValTrack e err temps
+      let _ = localSet e.fb e.errPayload
+      let _ = localSet e.fb e.errTag
+      let _ = localGet e.fb e.errTag
+      let _ = localGet e.fb e.errPayload
+      let _ = callFn e.fb e.rt.retain
+      let _ = wfReleaseTemps e temps 0 (@mutableArray.len temps)
+      brTo e.fb e.cleanupDepth
     | @mir.MSafepoint ->
       if e.noSafepoint then ()
       else emitFastFuelSafepoint e.fb e.rt 0 e.tmpI32 e.cleanupDepth
@@ -3598,7 +3652,7 @@ fn wfCanTailCall e sym args =
   if not (@mutableMap.has e.fastFns sym) || e.hasFrame then false
   else
     let callee = @mutableMap.getOr e.fastFns sym (fastDummyMeta ())
-    if not (fastValTyEq e.fm.retTy callee.retTy) || fastIsObjOrVal e.fm.retTy then false
+    if e.fm.fallible != callee.fallible || not (fastValTyEq e.fm.retTy callee.retTy) || fastIsObjOrVal e.fm.retTy then false
     else
       not e.needsCleanup && wfAllScalarArgs e args 0 (@list.len args)
 
@@ -3720,6 +3774,12 @@ fn wfEmitCallDirect e dst sym args skipCancel =
     let _ = localGet e.fb 0
     let _ = wfPushCallArgs e args callee.paramTys 0 (@list.len args)
     let _ = callFn e.fb fidx
+    let _ =
+      if callee.fallible then
+        let _ = wfBeginError e.fb e.errTag e.errPayload
+        let _ = brTo e.fb e.cleanupDepth
+        endOp e.fb
+      else ()
     match callee.retTy with
       | @mir.MvSimd rsty ->
         let rk = @simd_opt.simdChunkCount rsty
@@ -4200,6 +4260,13 @@ fn emitFastWasmFnMode rt si fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx noS
       ()
     else ()
   let _ = if hasVarObj then wfRetainVariantParams fb rt varObjParams paramLocs 0 (@list.len varObjParams) else ()
+  let errTag = if fm.fallible then addLocal fb i32 else (-1)
+  let errPayload = if fm.fallible then addLocal fb i64 else (-1)
+  let _ =
+    if fm.fallible then
+      let _ = i32Const fb (-1)
+      localSet fb errTag
+    else ()
   let cleanupDepth = blockEmpty fb
   let tailLoopDepth = if useSelfLoop then loopEmpty fb else (-1)
   let tailBackedgeDepth = if useSelfLoop && needsCleanup then blockEmpty fb else (-1)
@@ -4211,6 +4278,7 @@ fn emitFastWasmFnMode rt si fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx noS
     invariantObjParams = fm.invariantObjParams, variantObjParams = varObjParams,
     tailArgLocs = tailArgLocs, framePtr = framePtr, simdScratch = simdScratch,
     tmpI32 = tmpI32, tmpI32b = tmpI32b, tmpI64 = tmpI64, tmpI64b = tmpI64b,
+    errTag = errTag, errPayload = errPayload,
     retTmp = retTmp, vLoc = vLoc, cleanupDepth = cleanupDepth,
     fnSym = f.symbol, tailLoopDepth = tailLoopDepth, tailBackedgeDepth = tailBackedgeDepth,
     constInts = @mutableMap.new ()
@@ -4286,6 +4354,11 @@ fn emitFastWasmFnMode rt si fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx noS
       | @mir.MvUnit -> ()
       | @mir.MvSimd rsty -> pushSimdChunks fb retTmp 0 (@simd_opt.simdChunkCount rsty)
       | _ -> localGet fb retTmp
+  let _ =
+    if fm.fallible then
+      let _ = localGet fb errTag
+      localGet fb errPayload
+    else ()
   fb
 
 fn wfCountParamSlots : List @mir.MirValTy -> Int -> Int -> Int -> Int with { Mut }
@@ -4349,6 +4422,7 @@ pub fn emitFastWasmWrapper rt fastIdx pureIdx f fm =
           let _ = localGet fb 0
           let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
           let _ = callFn fb fastIdx
+          let _ = if fm.fallible then wfWrapperError fb outParam tmpI32 tmpI64 else ()
           popSimdChunksRev fb retBase (rk - 1)
       let _ = localGet fb 0
       let _ = i32Load fb 2 4
@@ -4407,7 +4481,8 @@ pub fn emitFastWasmWrapper rt fastIdx pureIdx f fm =
         else
           let _ = localGet fb 0
           let _ = pushWrapperUnboxedArgs fb rt fm.paramTys tmpI32 0 (@list.len fm.paramTys)
-          callFn fb fastIdx
+          let _ = callFn fb fastIdx
+          if fm.fallible then wfWrapperError fb outParam tmpI32 tmpI64 else ()
       let _ =
         match fm.retTy with
           | @mir.MvUnit ->

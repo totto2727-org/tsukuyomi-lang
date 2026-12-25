@@ -5,16 +5,17 @@
 -- C11 / Wasm `<sym>_fast` emission.
 
 pub(all) record MirFnParamRetMeta {
+  fallible : Bool,
   paramTys : List MirValTy,
   retTy : MirValTy
 }
 
 fn dummyParamRetMeta : Unit -> MirFnParamRetMeta
-fn dummyParamRetMeta () = MirFnParamRetMeta { paramTys = [], retTy = MvVal }
+fn dummyParamRetMeta () = MirFnParamRetMeta { fallible = false, paramTys = [], retTy = MvVal }
 
 fn dummyFastFnMeta : Unit -> MirFnFastMeta
 fn dummyFastFnMeta () =
-  MirFnFastMeta { symbol = "", paramTys = [], retTy = MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
+  MirFnFastMeta { fallible = false, symbol = "", paramTys = [], retTy = MvVal, localTys = [], invariantObjParams = [], borrowedParam = [] }
 
 fn isUnboxableSigTy : MirValTy -> Bool
 fn isUnboxableSigTy t =
@@ -251,8 +252,8 @@ fn builtinRetTy name =
     | "f64.fromBits" -> MvF64
     | _ -> MvVal
 
-fn stmtsCanBeFast : List MirStmt -> Int -> Int -> MutableMap String MirFnFastMeta -> Bool with { Mut }
-fn stmtsCanBeFast stmts i n fastSet =
+fn stmtsCanBeFast : List MirStmt -> Int -> Int -> MutableMap String MirFnFastMeta -> Bool -> Int -> Bool with { Mut }
+fn stmtsCanBeFast stmts i n fastSet fallible localsCount =
   if i < 0 || i >= n || i >= @list.len stmts then true
   else
     let ok =
@@ -300,24 +301,27 @@ fn stmtsCanBeFast stmts i n fastSet =
         | MSimdConvert _ sTy dTy _ _ _ -> @simd_opt.simdChunkCount sTy <= 4 && @simd_opt.simdChunkCount dTy <= 4
         | MSimdBox _ ty _ -> @simd_opt.simdChunkCount ty <= 4
         | MSimdUnbox _ ty _ -> @simd_opt.simdChunkCount ty <= 4
-        | MCallDirect _ sym _ envVar -> @str.len envVar == 0 && @mutableMap.has fastSet sym
+        | MRaise err -> fallible && err >= 0 && err < localsCount
+        | MCallDirect _ sym _ envVar ->
+          @str.len envVar == 0 && @mutableMap.has fastSet sym &&
+          (fallible || not (@mutableMap.getOr fastSet sym (dummyFastFnMeta ())).fallible)
         | MCallBuiltin _ name _ envVar -> @str.len envVar == 0 && isPureBuiltin name
         | MCallBuiltinUnchecked _ name _ envVar -> @str.len envVar == 0 && isPureBuiltin name
         | MIf _ tb eb _ _ _ ->
-          stmtsCanBeFast tb 0 (@list.len tb) fastSet && stmtsCanBeFast eb 0 (@list.len eb) fastSet
+          stmtsCanBeFast tb 0 (@list.len tb) fastSet fallible localsCount && stmtsCanBeFast eb 0 (@list.len eb) fastSet fallible localsCount
         | MMatch _ arms _ ->
-          matchArmsCanBeFast arms 0 (@list.len arms) fastSet
+          matchArmsCanBeFast arms 0 (@list.len arms) fastSet fallible localsCount
         | _ -> false
-    if ok then stmtsCanBeFast stmts (i + 1) n fastSet
+    if ok then stmtsCanBeFast stmts (i + 1) n fastSet fallible localsCount
     else false
 
-fn matchArmsCanBeFast : List MirMatchArm -> Int -> Int -> MutableMap String MirFnFastMeta -> Bool with { Mut }
-fn matchArmsCanBeFast arms i n fastSet =
+fn matchArmsCanBeFast : List MirMatchArm -> Int -> Int -> MutableMap String MirFnFastMeta -> Bool -> Int -> Bool with { Mut }
+fn matchArmsCanBeFast arms i n fastSet fallible localsCount =
   if i < 0 || i >= n || i >= @list.len arms then true
   else
     let b = (@list.at arms i).body
-    if stmtsCanBeFast b 0 (@list.len b) fastSet then
-      matchArmsCanBeFast arms (i + 1) n fastSet
+    if stmtsCanBeFast b 0 (@list.len b) fastSet fallible localsCount then
+      matchArmsCanBeFast arms (i + 1) n fastSet fallible localsCount
     else false
 
 fn isExcludedFastSym : String -> String -> Bool
@@ -332,8 +336,13 @@ fn seedInitialCandidates fns i n entryFn paramRetMeta fastSet =
     let _ =
       if not (isExcludedFastSym entryFn f.symbol) && @mutableMap.has paramRetMeta f.symbol then
         let pr = @mutableMap.getOr paramRetMeta f.symbol (dummyParamRetMeta ())
-        if @list.len pr.paramTys == f.paramCount && isUnboxableSigTy pr.retTy && allUnboxableSigTys pr.paramTys 0 f.paramCount then
+        let validReturn =
+          match pr.retTy with
+            | MvSimd _ -> not pr.fallible
+            | _ -> true
+        if validReturn && @list.len pr.paramTys == f.paramCount && isUnboxableSigTy pr.retTy && allUnboxableSigTys pr.paramTys 0 f.paramCount then
           @mutableMap.set fastSet f.symbol (MirFnFastMeta {
+            fallible = pr.fallible,
             symbol = f.symbol,
             paramTys = pr.paramTys,
             retTy = pr.retTy,
@@ -352,7 +361,7 @@ fn prunePass fns i n fastSet anyChanged =
     let f = @list.at fns i
     let changed =
       if @mutableMap.has fastSet f.symbol then
-        if not (stmtsCanBeFast f.body 0 (@list.len f.body) fastSet) then
+        if not (stmtsCanBeFast f.body 0 (@list.len f.body) fastSet (@mutableMap.getOr fastSet f.symbol (dummyFastFnMeta ())).fallible f.localsCount) then
           let _ = @mutableMap.remove fastSet f.symbol
           true
         else false
@@ -1010,8 +1019,9 @@ fn populateLocalTys fns i n fastSet =
       if @mutableMap.has fastSet f.symbol then
         let fm = @mutableMap.getOr fastSet f.symbol (dummyFastFnMeta ())
         let ltys = inferFnLocals f fm fastSet
-        let (invParams, borrowed) = analyzeBorrowedAndInvariant f fm.paramTys ltys
+        let (invParams, borrowed) = if fm.fallible then ([], []) else analyzeBorrowedAndInvariant f fm.paramTys ltys
         @mutableMap.set fastSet f.symbol (MirFnFastMeta {
+          fallible = fm.fallible,
           symbol = fm.symbol,
           paramTys = fm.paramTys,
           retTy = fm.retTy,
@@ -1035,7 +1045,7 @@ fn prunePkgPass fns i n fastSet pkgSet =
     let f = @list.at fns i
     let changed =
       if @mutableMap.has pkgSet f.symbol && @mutableMap.has fastSet f.symbol then
-        if not (stmtsCanBeFast f.body 0 (@list.len f.body) fastSet) then
+        if not (stmtsCanBeFast f.body 0 (@list.len f.body) fastSet (@mutableMap.getOr fastSet f.symbol (dummyFastFnMeta ())).fallible f.localsCount) then
           let _ = @mutableMap.remove fastSet f.symbol
           true
         else false
