@@ -572,6 +572,7 @@ impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
 impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
         impl.glob("toolchain/compiler/ide/hints.tky", "Scoped inferred type and effect hints"),
+        impl.glob("toolchain/compiler/app_cli/webext_bundler.mjs", "Manifest V3 extension packaging and scoped browser services"),
         impl.glob("toolchain/cmd/tky/preview.c", "Native socket boundary for the documentation preview server"),
         impl.glob("toolchain/compiler/cache/compiler_build_cache.fsl", "Formal FSL 5 incremental build cache spec"),
         impl.glob("toolchain/compiler/mir/compiler_perceus_mir_cow.fsl", "Formal FSL 5 MIR Perceus RC/COW spec"),
@@ -778,6 +779,7 @@ impl.Bind(ref.invariant("foreign_go_cgo_ownership")) {
 
 impl.Bind(ref.component("std_domain_runtime")) {
     owns = [
+        impl.glob("toolchain/std/webext/**", "Manifest V3 extension packaging and scoped browser services"),
         impl.glob("toolchain/std/sandbox_vm/**", "Formal FSL 5 domain specs for Sandbox, Resilience, SQL tx, Stream, and UI Signal"),
         impl.glob("toolchain/std/sandbox_guest_driver/**", "Sandbox Linux guest syscall C driver"),
         impl.glob("toolchain/std/resilience/std_resilience.fsl", "Formal FSL 5 Resilience permit conservation spec"),

@@ -1,0 +1,112 @@
+// Build-time module run with node --input-type=module --eval. No project code
+// is evaluated. The CLI supplies a fresh, private output directory.
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+
+const [, project, output] = process.argv
+const dest = name => path.join(output, name)
+const write = (name, data) => fs.writeFileSync(dest(name), data, { flag: 'wx' })
+const sizes = [16, 32, 48, 128]
+const icons = Object.fromEntries(sizes.map(n => [n, 'icons/icon-' + n + '.png']))
+const matches = ['https://example.com/*']
+const manifest = {
+  manifest_version: 3,
+  name: 'Tsukuyomi Web Extension',
+  version: '1.0.0',
+  minimum_chrome_version: '137',
+  content_security_policy: {
+    extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';",
+  },
+  background: { service_worker: 'background.boot.mjs', type: 'module' },
+  action: { default_popup: 'popup.html', default_icon: icons },
+  side_panel: { default_path: 'sidepanel.html' },
+  options_ui: { page: 'options.html', open_in_tab: true },
+  content_scripts: [{ matches, js: ['content.js'] }],
+  web_accessible_resources: [{ matches, resources: ['content.wasm'] }],
+  icons,
+  permissions: ['storage', 'sidePanel'],
+  optional_permissions: ['tabs', 'scripting', 'alarms', 'contextMenus'],
+  host_permissions: matches,
+}
+
+function copyAssets(dir, prefix = '') {
+  if (!fs.lstatSync(dir).isDirectory()) throw Error('Invalid assets directory: ' + dir)
+  for (const name of fs.readdirSync(dir).sort()) {
+    if (/[/\\:\x00-\x1f\x7f]/.test(name) || name === '.' || name === '..') throw Error('Invalid asset path')
+    const source = path.join(dir, name)
+    const rel = prefix + name
+    const info = fs.lstatSync(source)
+    if (info.isDirectory()) {
+      copyAssets(source, rel + '/')
+      continue
+    }
+    if (!info.isFile()) throw Error('Expected regular asset: ' + rel)
+    const locale = /^_locales\/[A-Za-z0-9_]+\/messages\.json$/.test(rel)
+    if (locale) JSON.parse(fs.readFileSync(source, 'utf8'))
+    else if (!/\.(png|jpg|jpeg|gif|webp|avif|svg|ico|css|woff2?|ttf|otf)$/i.test(rel)) {
+      throw Error('Unsupported static asset: ' + rel)
+    }
+    const target = locale ? rel : 'assets/' + rel
+    fs.mkdirSync(path.dirname(dest(target)), { recursive: true })
+    write(target, fs.readFileSync(source))
+  }
+}
+const assets = path.join(project, 'assets')
+if (fs.lstatSync(assets, { throwIfNoEntry: false })) copyAssets(assets)
+if (fs.existsSync(dest('_locales'))) {
+  const messages = JSON.parse(fs.readFileSync(dest('_locales/en/messages.json'), 'utf8'))
+  manifest.default_locale = 'en'
+  if (messages.extensionName?.message) manifest.name = '__MSG_extensionName__'
+}
+write('manifest.json', JSON.stringify(manifest, null, 2) + '\n')
+
+// Service workers cannot use dynamic import or top-level await. Replace only
+// the JSPI generator's Node-aware preamble and direct invocation epilogue.
+const bindings = 'Context, Data, Effect, Option, Result'
+const effect = process.env.TKY_EFFECT_ENTRY
+const localEsbuild = path.resolve(project, "node_modules/.bin/esbuild")
+const esbuild = process.env.TKY_ESBUILD || (fs.existsSync(localEsbuild) ? localEsbuild : "esbuild")
+function bundle(source, file, format) {
+  const args = ['--bundle', '--platform=browser', '--target=esnext', '--minify', '--format=' + format]
+  if (effect) args.push('--alias:effect=' + path.dirname(path.resolve(effect)))
+  write(file, execFileSync(esbuild, args, { input: source, cwd: project, maxBuffer: 32 << 20 }))
+}
+bundle('export { ' + bindings + ' } from "effect"', 'effect.mjs', 'esm')
+for (const entry of ['background', 'content', 'popup', 'sidepanel', 'options']) {
+  const file = entry + '.mjs'
+  const source = fs.readFileSync(dest(file), 'utf8')
+  const start = source.indexOf('export { Effect };')
+  const end = source.lastIndexOf('\nif (isDirectRun) {')
+  if (start < 0 || end <= start || !source.includes('runMain()')) throw Error('Expected JSPI main wrapper: ' + file)
+  let body = source.slice(start, end)
+  if (entry === "content") {
+    body = body.replaceAll("import.meta.url", "chrome.runtime.getURL(\"content.mjs\")")
+  }
+  if (entry !== 'content' && entry !== 'background') {
+    body = body.replace('console.log(s);',
+      'document.getElementById("app").textContent = new DOMParser().parseFromString(s, "text/html").body.textContent;')
+  }
+  const wrapper = 'import { ' + bindings + ' } from "./effect.mjs";\nconst isNode = false;\n' + body
+  fs.writeFileSync(dest(file), wrapper)
+  const boot = [
+    'import { Effect, loadModule } from "./' + file + '";',
+    'import { createWebExtHost } from "./host_bridge.mjs";',
+    'const host = createWebExtHost(chrome, Effect);',
+    'globalThis.addEventListener("pagehide", () => host.close(), { once: true });',
+    'async function start() {',
+    '  const wasm = await Effect.runPromise(loadModule(chrome.runtime.getURL("' + entry + '.wasm")));',
+    '  let main = wasm.runMain();',
+    '  for (const [name, tag] of Object.entries(wasm.capabilities ?? {})) {',
+    '    if (Object.hasOwn(host.services, name)) main = Effect.provideService(main, tag, host.services[name]);',
+    '  }',
+    '  await Effect.runPromise(main);',
+    '}',
+    'start().catch(error => { host.close(); console.error(error); });',
+    '',
+  ].join('\n')
+  write(entry + '.boot.mjs', boot)
+  // Classic isolated-world scripts cannot statically import ESM. Inline
+  // dependencies so only their wasm bytes need to be web-accessible.
+  if (entry === 'content') bundle('import ' + JSON.stringify(path.resolve(dest('content.boot.mjs'))), 'content.js', 'iife')
+}
