@@ -1,0 +1,202 @@
+-- Pipes are lowered to applications at the operator span by the parser.
+record Hint {
+  line : Int,
+  col : Int,
+  text : String
+}
+
+record HintScope {
+  pkg : @typ.CheckedPkg,
+  packages : List @typ.CheckedPkg,
+  lines : List String,
+  first : Int,
+  last : Int,
+  out : MutableArray Hint
+}
+
+fn hintRange : String -> (Int, Int) ! [IoError]
+fn hintRange raw =
+  if raw == "" then (1, 2147483647)
+  else
+    let parts = @str.split raw "-"
+    let bad = IoError { message = "invalid --lines: expected positive start-end with start <= end" }
+    if @list.len parts != 2 then raise bad
+    else
+      match (parsePositiveInt (@list.at parts 0), parsePositiveInt (@list.at parts 1)) with
+        | (Ok a, Ok b) -> if a <= b then (a, b) else raise bad
+        | _ -> raise bad
+
+fn addHint : HintScope -> @syn.Span -> String -> Unit with { Mut }
+fn addHint ctx sp text =
+  if sp.line < ctx.first || sp.line > ctx.last || text == "" then ()
+  else @mutableArray.push ctx.out (Hint { line = sp.line, col = sp.col, text = text })
+
+fn hintType : HintScope -> @syn.Span -> Bool -> Unit with { Mut }
+fn hintType ctx sp force =
+  let key = @typ.exprLocKey sp
+  match @map.getOpt ctx.pkg.exprTys key with
+    | None -> ()
+    | Some ty ->
+      let complex =
+        match ty with
+          | @typ.TAnonRecord _ -> true
+          | @typ.TApplied _ args -> @list.len args > 0
+          | _ -> false
+      if force || complex || @map.has ctx.pkg.callInsts key then addHint ctx sp (formatTyPretty ty)
+      else ()
+
+-- Ordinary polymorphic functions can be instantiated without a specialization
+-- entry. In that case inspect the original signature, including imported ones.
+fn genericCall : HintScope -> @syn.Expr -> Bool
+fn genericCall ctx callee =
+  match callee with
+    | @syn.EVar q ->
+      let pid = if q.alias == "" then ctx.pkg.pkgId else @map.getOr ctx.pkg.imports q.alias (-1)
+      if @map.has ctx.pkg.callInsts (@typ.exprLocKey q.span) then true
+      else if pid < 0 || pid >= @list.len ctx.packages then false
+      else
+        let owner = @list.at ctx.packages pid
+        match @map.getOpt owner.fns q.name with
+          | Some f -> @typ.tyHasTypeParam (@typ.TFn f.paramTys f.retTy f.effects)
+          | None -> false
+    | _ -> false
+
+fn walkHints : HintScope -> @syn.Expr -> Unit with { Mut }
+fn walkHints ctx e =
+  match e with
+    | @syn.EApp callee args sp ->
+      let line = @list.getOr ctx.lines (sp.line - 1) ""
+      let pipe = @str.byteAtOr line (sp.col - 1) 0 == 124 && @str.byteAtOr line sp.col 0 == 62
+      let _ = hintType ctx sp (pipe || genericCall ctx callee)
+      let _ = walkHints ctx callee
+      hintExprs ctx args 0
+    | @syn.EAnonRecord fields sp ->
+      let _ = hintType ctx sp true
+      hintFields ctx fields 0
+    | @syn.ERecordLit _ fields _ -> hintFields ctx fields 0
+    | @syn.EBlock stmts _ -> hintStmts ctx stmts 0
+    | @syn.ETuple xs _ -> hintExprs ctx xs 0
+    | @syn.EList xs _ -> hintExprs ctx xs 0
+    | @syn.EIf a b c _ -> hintExprs ctx [a, b, c] 0
+    | @syn.EBinary _ a b _ -> hintExprs ctx [a, b] 0
+    | @syn.EProvide a b _ -> hintExprs ctx [a, b] 0
+    | @syn.EProvideMerge a b _ -> hintExprs ctx [a, b] 0
+    | @syn.EUnary _ a _ -> walkHints ctx a
+    | @syn.ELam _ a _ -> walkHints ctx a
+    | @syn.EField a _ _ -> walkHints ctx a
+    | @syn.ERaise a _ -> walkHints ctx a
+    | @syn.EMatch a arms _ ->
+      let _ = walkHints ctx a
+      hintArms ctx arms 0
+    | @syn.ECatch a arms _ ->
+      let _ = walkHints ctx a
+      hintArms ctx arms 0
+    | @syn.EHandle a ops _ _ body _ ->
+      let _ = hintExprs ctx [a, body] 0
+      hintHandlers ctx ops 0
+    | @syn.EOpTable ops _ -> hintOps ctx ops 0
+    | _ -> ()
+
+fn hintExprs : HintScope -> List @syn.Expr -> Int -> Unit with { Mut }
+fn hintExprs ctx xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let x = @list.at xs i
+    let _ = walkHints ctx x
+    hintExprs ctx xs (i + 1)
+
+fn hintFields : HintScope -> List @syn.FieldInit -> Int -> Unit with { Mut }
+fn hintFields ctx xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let x = @list.at xs i
+    let _ = walkHints ctx x.value
+    hintFields ctx xs (i + 1)
+
+fn hintOps : HintScope -> List @syn.LayerOpDef -> Int -> Unit with { Mut }
+fn hintOps ctx xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let x = @list.at xs i
+    let _ = walkHints ctx x.body
+    hintOps ctx xs (i + 1)
+
+fn hintHandlers : HintScope -> List @syn.HandleOpArm -> Int -> Unit with { Mut }
+fn hintHandlers ctx xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let x = @list.at xs i
+    let _ = walkHints ctx x.body
+    hintHandlers ctx xs (i + 1)
+
+fn hintArms : HintScope -> List @syn.MatchArm -> Int -> Unit with { Mut }
+fn hintArms ctx xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let x = @list.at xs i
+    let _ = hintExprs ctx [x.guard, x.body] 0
+    hintArms ctx xs (i + 1)
+
+fn hintStmts : HintScope -> List @syn.Stmt -> Int -> Unit with { Mut }
+fn hintStmts ctx xs i =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let x = @list.at xs i
+    let _ =
+      match x with
+        | @syn.StmtExpr e -> walkHints ctx e
+        | @syn.StmtLet _ rhs -> walkHints ctx rhs
+    hintStmts ctx xs (i + 1)
+
+fn hintFunctions : HintScope -> String -> String -> List String -> Int -> Bool with { Mut }
+fn hintFunctions ctx file target names i =
+  if i < 0 || i >= @list.len names then false
+  else
+    let name = @list.at names i
+    match @map.getOpt ctx.pkg.fns name with
+      | None -> hintFunctions ctx file target names (i + 1)
+      | Some fi ->
+        if normalizePath fi.span.file != file || (target != "" && target != name) then
+          hintFunctions ctx file target names (i + 1)
+        else
+          let _ = if fi.hasExplicitSig then () else addHint ctx fi.span (@str.trim (@typ.effectRowToStr fi.effects))
+          let _ = walkHints ctx fi.body
+          let _ = hintFunctions ctx file target names (i + 1)
+          true
+
+fn compareHints : Hint -> Hint -> Int
+fn compareHints a b =
+  if a.line == b.line then a.col - b.col else a.line - b.line
+
+fn renderHints : List Hint -> Int -> Bool -> MutableBuffer -> Unit with { Mut }
+fn renderHints xs i json buf =
+  if i < 0 || i >= @list.len xs then ()
+  else
+    let h = @list.at xs i
+    let _ = if i == 0 then () else @mutableBuffer.pushStr buf (if json then "," else "\n")
+    let _ = @mutableBuffer.pushStr buf (
+      if json then @json.stringify (@json.JObj [("line", @json.JInt h.line), ("col", @json.JInt h.col), ("hint", @json.JStr h.text)])
+      else @int.toString h.line ++ ":" ++ @int.toString h.col ++ " " ++ h.text)
+    renderHints xs (i + 1) json buf
+
+pub fn hints : String -> String -> String -> String -> Bool -> String ! [IoError] with { Fs, Env, Async }
+pub fn hints root path target range json =
+  let (first, last) = hintRange range
+  @mut.withLocalMut (\() ->
+    let idx = loadWorkspaceIndex root
+    let file =
+      match findFileKeyInIndex idx path with
+        | Some key -> key
+        | None -> raise (IoError { message = "unknown hints file: " ++ path })
+    let pid = @map.getOr idx.fileToPkg file (-1)
+    if pid < 0 || pid >= @list.len idx.checked.packages then raise (IoError { message = "unindexed file: " ++ path })
+    else
+      let pkg = @list.at idx.checked.packages pid
+      let ctx = HintScope { pkg = pkg, packages = idx.checked.packages, lines = @map.getOr idx.fileLines file [], first = first, last = last, out = @mutableArray.new () }
+      let found = hintFunctions ctx file target (@map.keys pkg.fns) 0
+      if not found && target != "" then raise (IoError { message = "unknown --fn " ++ target ++ " in " ++ path })
+      else
+        let buf = @mutableBuffer.new ()
+        let _ = renderHints (@list.sortBy compareHints (@mutableArray.toList ctx.out)) 0 json buf
+        let text = @mutableBuffer.toString buf
+        if json then "[" ++ text ++ "]" else text)

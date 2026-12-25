@@ -571,6 +571,7 @@ impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
 
 impl.Bind(ref.component("tky_compiler_core")) {
     owns = [
+        impl.glob("toolchain/compiler/ide/hints.tky", "Scoped inferred type and effect hints"),
         impl.glob("toolchain/cmd/tky/preview.c", "Native socket boundary for the documentation preview server"),
         impl.glob("toolchain/compiler/cache/compiler_build_cache.fsl", "Formal FSL 5 incremental build cache spec"),
         impl.glob("toolchain/compiler/mir/compiler_perceus_mir_cow.fsl", "Formal FSL 5 MIR Perceus RC/COW spec"),
