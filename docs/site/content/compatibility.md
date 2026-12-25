@@ -20,8 +20,8 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 | MoonBit Extended (moonbitlang/x) | `b690ab151440` | 19 | 16 | 0 | 3 | 0 |
 | moonbitstack Organization | `73d537355d65` | 138 | 73 | 0 | 31 | 34 |
 | Effect TS (Effect-TS/effect) | `e3aca1f1484e` | 228 | 143 | 0 | 78 | 7 |
-| Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10 | 9 | 0 | 1 | 0 |
-| **合計** | - | 514 | 343 | 0 | 130 | 41 |
+| Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 11 | 10 | 0 | 1 | 0 |
+| **合計** | - | 515 | 344 | 0 | 130 | 41 |
 
 ### ドメイン別カバレッジ {#domain-summary}
 
@@ -41,7 +41,7 @@ Tsukuyomi は既存の優れたエコシステムの設計原則を取り入れ�
 | Workflows, Distributed, and Consensus | 9 | 1 | 0 | 8 | 0 |
 | AI, Agents, and Evaluation | 24 | 8 | 0 | 16 | 0 |
 | UI, Graphics, and Media | 20 | 14 | 0 | 6 | 0 |
-| Editor, LSP, Testing, and Compiler Tooling | 28 | 26 | 0 | 2 | 0 |
+| Editor, LSP, Testing, and Compiler Tooling | 29 | 27 | 0 | 2 | 0 |
 | Out-of-Scope Niche Domains | 41 | 0 | 0 | 0 | 41 |
 
 ## Effect TS（`effect@4.1.5`）との対応 {#effect-ts}

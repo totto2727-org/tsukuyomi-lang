@@ -12,8 +12,8 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 16          | 0           | 3       | 0            |
 | `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 73          | 0           | 31      | 34           |
 | `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 143         | 0           | 78      | 7            |
-| `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10    | 9           | 0           | 1       | 0            |
-| **TOTAL**              | All tracked ecosystems             | -              | 514   | 343         | 0           | 130     | 41           |
+| `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 11    | 10          | 0           | 1       | 0            |
+| **TOTAL**              | All tracked ecosystems             | -              | 515   | 344         | 0           | 130     | 41           |
 
 ## Domain Category Index (Tier 2 Details)
 
@@ -33,7 +33,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | [Workflows, Distributed, and Consensus](details/workflows-distributed-and-consensus.md)              | 9     | 1           | 0           | 8       | 0            |
 | [AI, Agents, and Evaluation](details/ai-agents-and-ml.md)                                            | 24    | 8           | 0           | 16      | 0            |
 | [UI, Graphics, and Media](details/ui-graphics-and-media.md)                                          | 20    | 14          | 0           | 6       | 0            |
-| [Editor, LSP, Testing, and Compiler Tooling](details/editor-lsp-testing-and-compiler-tooling.md)     | 28    | 26          | 0           | 2       | 0            |
+| [Editor, LSP, Testing, and Compiler Tooling](details/editor-lsp-testing-and-compiler-tooling.md)     | 29    | 27          | 0           | 2       | 0            |
 | [Out-of-Scope Niche Domains](details/out-of-scope-niche-domains.md)                                  | 41    | 0           | 0           | 0       | 41           |
 
 ## Full Tier 1 Namespace and Repository Matrix
@@ -581,13 +581,14 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 ### Platform, Editors, and Cloud Specs
 
 - Repository: `multiple` (pinned per entry `8c3cad4a1460f9d874e698b595f8875dc3ebd80c`)
-- Coverage: 10 entries (9 implemented, 0 in_progress, 1 planned, 0 out_of_scope)
+- Coverage: 11 entries (10 implemented, 0 in_progress, 1 planned, 0 out_of_scope)
 - Notes: External platform, UI, CLI, testing, LSP/VS Code, WebExtensions, and Cloudflare Workers specifications.
 
 | Source Package                         | SHA            | Category                                  | Tsukuyomi Target | Status        | FSL Spec                                           | Effect / Design Notes                                                                                                                                                                 |
 | -------------------------------------- | -------------- | ----------------------------------------- | ---------------- | ------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `microsoft/vscode-languageserver-node` | `8c3cad4a1460` | `editor-lsp-testing-and-compiler-tooling` | `std/lsp`        | `implemented` | `std/lsp/std_lsp_lifecycle.fsl`                    | Pure Sans-IO LSP 3.17 protocol types, capabilities, and server state machine atop std/jsonrpc                                                                                         |
 | `vscode-extension-api`                 | `8c3cad4a1460` | `editor-lsp-testing-and-compiler-tooling` | `std/vscode`     | `implemented` | `std/vscode/std_vscode_scope_disposal.fsl`         | Effect capabilities VscodeWindow/Workspace/Commands/LanguageClient/Env + Scope<->Disposable + mock Layer                                                                              |
+| `chrome-extension-mv3`                 | -              | `editor-lsp-testing-and-compiler-tooling` | `std/webext`     | `implemented` | `std/webext/std_webext_scope_disposal.fsl`         | Ten Chrome capabilities with scoped listeners and ports plus JSPI packaging for five entry points. Browser conformance pending.                                                       |
 | `webextensions-mv3`                    | `spec-mv3`     | `editor-lsp-testing-and-compiler-tooling` | `std/webext`     | `planned`     | -                                                  | Low-priority Chrome MV3 / WebExtensions typed capability bindings (storage, tabs, runtime, messaging)                                                                                 |
 | `voidzero-dev/void`                    | `d00bcf4d6ac0` | `config-cli-and-platform`                 | `std/cloudflare` | `implemented` | `std/cloudflare/per_request_env_isolation.fsl`     | CfD1/CfR2/CfKv/CfQueue/CfDurableObject/CfWorkflow/CfAi/CfEmail/CfRateLimit/CfServiceBinding/CfSecret with per-request env injection, static resource-graph extraction, and tky cf CLI |
 | `longbridge/nsh`                       | `554163758e30` | `ui-graphics-and-media`                   | `std/ui`         | `implemented` | `std/ui/std_ui_signal_scope.fsl`                   | Fine-grained Signal/Computed/Effect/Scope, zero-VDOM TemplatePlan, Tailwind dual-compiler, multi-target hosts                                                                         |

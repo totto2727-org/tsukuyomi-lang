@@ -18,8 +18,8 @@ Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/c
 | `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 16          | 0           | 3       | 0            |
 | `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 73          | 0           | 31      | 34           |
 | `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 143         | 0           | 78      | 7            |
-| `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 10    | 9           | 0           | 1       | 0            |
-| **TOTAL**              | All tracked ecosystems             | -              | 514   | 343         | 0           | 130     | 41           |
+| `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 11    | 10          | 0           | 1       | 0            |
+| **TOTAL**              | All tracked ecosystems             | -              | 515   | 344         | 0           | 130     | 41           |
 
 ## Browse Documentation
 
@@ -45,7 +45,7 @@ Examples: `Schedule`/`Retry`/`Resilience` -> `std/resilience`, `Cache` -> `std/c
 | [Workflows, Distributed, and Consensus](compatibility/details/workflows-distributed-and-consensus.md)              | 9     | 1           | 0           | 8       | 0            |
 | [AI, Agents, and Evaluation](compatibility/details/ai-agents-and-ml.md)                                            | 24    | 8           | 0           | 16      | 0            |
 | [UI, Graphics, and Media](compatibility/details/ui-graphics-and-media.md)                                          | 20    | 14          | 0           | 6       | 0            |
-| [Editor, LSP, Testing, and Compiler Tooling](compatibility/details/editor-lsp-testing-and-compiler-tooling.md)     | 28    | 26          | 0           | 2       | 0            |
+| [Editor, LSP, Testing, and Compiler Tooling](compatibility/details/editor-lsp-testing-and-compiler-tooling.md)     | 29    | 27          | 0           | 2       | 0            |
 | [Out-of-Scope Niche Domains](compatibility/details/out-of-scope-niche-domains.md)                                  | 41    | 0           | 0           | 0       | 41           |
 
 ## Regeneration and Freshness Check
