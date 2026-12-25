@@ -139,7 +139,7 @@ impl ValidatedUrl {
         if raw.is_empty() {
             return Err(BridgeError::new(ErrorKind::InvalidUrl, "empty URL"));
         }
-        if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        if has_unsafe_header_byte(raw) {
             return Err(BridgeError::new(
                 ErrorKind::InvalidUrl,
                 "URL contains forbidden control byte",
@@ -152,12 +152,6 @@ impl ValidatedUrl {
 
     pub fn from_url(url: Url) -> Result<Self, BridgeError> {
         let _ = Origin::from_url(&url)?;
-        if url.host_str().is_none() {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidUrl,
-                "URL is missing host",
-            ));
-        }
         Ok(Self(url))
     }
 
@@ -178,7 +172,7 @@ impl ValidatedUrl {
     }
 
     pub fn resolve_redirect(&self, location: &str) -> Result<Self, BridgeError> {
-        if location.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        if has_unsafe_header_byte(location) {
             return Err(BridgeError::new(
                 ErrorKind::HeaderInjection,
                 "redirect Location contains forbidden control byte",
@@ -286,29 +280,18 @@ pub fn apply_redirect_method_and_body(
     body: String,
     headers: &mut HeaderMap,
 ) -> (Method, String) {
-    match status.as_u16() {
-        303 => {
-            if method != Method::GET && method != Method::HEAD {
-                headers.remove(http::header::CONTENT_LENGTH);
-                headers.remove(http::header::CONTENT_TYPE);
-                headers.remove(http::header::TRANSFER_ENCODING);
-                (Method::GET, String::new())
-            } else {
-                (method, body)
-            }
-        }
-        301 | 302 => {
-            if method == Method::POST {
-                headers.remove(http::header::CONTENT_LENGTH);
-                headers.remove(http::header::CONTENT_TYPE);
-                headers.remove(http::header::TRANSFER_ENCODING);
-                (Method::GET, String::new())
-            } else {
-                (method, body)
-            }
-        }
-        _ => (method, body),
+    let rewrite = match status.as_u16() {
+        303 => method != Method::GET && method != Method::HEAD,
+        301 | 302 => method == Method::POST,
+        _ => false,
+    };
+    if !rewrite {
+        return (method, body);
     }
+    headers.remove(http::header::CONTENT_LENGTH);
+    headers.remove(http::header::CONTENT_TYPE);
+    headers.remove(http::header::TRANSFER_ENCODING);
+    (Method::GET, String::new())
 }
 
 pub fn is_redirect_status(status: StatusCode) -> bool {
@@ -331,6 +314,62 @@ pub fn parse_http_method(raw: &str) -> Result<Method, BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_rewrites_only_drop_entity_headers_when_switching_to_get() {
+        for (status, method, rewrite) in [
+            (StatusCode::MOVED_PERMANENTLY, Method::POST, true),
+            (StatusCode::FOUND, Method::POST, true),
+            (StatusCode::FOUND, Method::PUT, false),
+            (StatusCode::SEE_OTHER, Method::PUT, true),
+            (StatusCode::SEE_OTHER, Method::HEAD, false),
+            (StatusCode::SEE_OTHER, Method::GET, false),
+            (StatusCode::TEMPORARY_REDIRECT, Method::POST, false),
+            (StatusCode::PERMANENT_REDIRECT, Method::POST, false),
+        ] {
+            assert!(is_redirect_status(status));
+            let mut headers = HeaderMap::new();
+            let entity = ["content-type", "content-length", "transfer-encoding"];
+            for name in entity {
+                headers.insert(name, HeaderValue::from_static("1"));
+            }
+            headers.insert("x-keep", HeaderValue::from_static("yes"));
+            let (next, body) =
+                apply_redirect_method_and_body(status, method.clone(), "x".into(), &mut headers);
+            assert_eq!(next, if rewrite { Method::GET } else { method });
+            assert_eq!(body, if rewrite { "" } else { "x" });
+            for name in entity {
+                assert_eq!(headers.contains_key(name), !rewrite);
+            }
+            assert_eq!(headers["x-keep"], "yes");
+        }
+        assert!(!is_redirect_status(StatusCode::NOT_MODIFIED));
+    }
+
+    #[test]
+    fn redirect_locations_and_methods_are_checked_before_dispatch() -> Result<(), BridgeError> {
+        let base = ValidatedUrl::parse("https://[::1]/a/b")?;
+        assert_eq!(base.resolve_redirect(" ../c ")?.as_str(), "https://[::1]/c");
+        for (location, kind) in [
+            ("  ", ErrorKind::BadResponse),
+            ("a\rb", ErrorKind::HeaderInjection),
+            ("file:///tmp/a", ErrorKind::InvalidUrl),
+            ("http://[", ErrorKind::InvalidUrl),
+        ] {
+            assert_eq!(
+                base.resolve_redirect(location).err().map(|e| e.kind()),
+                Some(kind)
+            );
+        }
+        assert_eq!(parse_http_method("  ")?, Method::GET);
+        for method in ["G ET", "P\nOST", "G\0ET"] {
+            assert_eq!(
+                parse_http_method(method).err().map(|e| e.kind()),
+                Some(ErrorKind::InvalidInput)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_non_http_schemes() -> Result<(), String> {

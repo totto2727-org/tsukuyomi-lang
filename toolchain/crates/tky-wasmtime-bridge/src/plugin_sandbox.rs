@@ -523,4 +523,41 @@ mod tests {
         assert_eq!(response.diagnostics_json, "[]");
         Ok(())
     }
+    #[test]
+    fn compiled_plugin_export_and_allocator_fallbacks() -> Result<(), BridgeError> {
+        let _compilation = crate::tests::concurrent_compilation();
+        let engine = crate::engine::build_engine()?;
+        let cache = Default::default();
+        let eval = |module: &str| {
+            eval_check_plugin_bytes(&engine, &cache, module.as_bytes(), "[]", 100_000)
+        };
+        for (exports, message) in [
+            ("", "does not export"),
+            (
+                r#"(func (export "tky_fn_p1_tky_plugin_check")) (func (export "tky_fn_p2_tky_plugin_check"))"#,
+                "multiple",
+            ),
+            (
+                r#"(func (export "tky_plugin_check"))"#,
+                "unsupported signature",
+            ),
+            (
+                r#"(func (export "tky_plugin_check") (param i32 i32) (result i64) i64.const 0)"#,
+                "must export",
+            ),
+        ] {
+            let module = format!(r#"(module (memory (export "memory") 1) {exports})"#);
+            let error = eval(&module).err().expect("invalid plugin");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        let module = r#"(module
+            (memory (export "memory") 1)
+            (func (export "tky_wasm_alloc_raw") (param i32 i32) (result i32) i32.const 256)
+            (func (export "tky_wasm_free_raw") (param i32))
+            (func (export "tky_fn_p1_tky_plugin_check") (param i32 i32) (result i64)
+                (i32.store16 (i32.const 64) (i32.load16_u (local.get 0)))
+                (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 2))))"#;
+        assert_eq!(eval(module)?.diagnostics_json, "[]");
+        Ok(())
+    }
 }

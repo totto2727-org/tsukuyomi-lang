@@ -1,6 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tky_go_bridge.h"
+#if __has_include("tky_ibsl.h")
+#include "tky_ibsl.h"
+#else
+#include "../../../crates/tky-runtime/csrc/tky_ibsl.h"
+#endif
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -20,15 +25,6 @@ static void write_u32_le(uint8_t *dst, uint32_t v) {
     memcpy(dst, raw, sizeof(raw));
 }
 
-static uint32_t read_u32_le(const uint8_t *src) {
-    uint32_t v = 0;
-    v = (uint32_t)src[0]
-      + (uint32_t)src[1] * 256U
-      + (uint32_t)src[2] * 65536U
-      + (uint32_t)src[3] * 16777216U;
-    return v;
-}
-
 static void write_u64_le(uint8_t *dst, uint64_t v) {
     uint8_t raw[8];
     for (size_t i = 0; i < 8; i++) {
@@ -36,18 +32,6 @@ static void write_u64_le(uint8_t *dst, uint64_t v) {
         v = v / 256ULL;
     }
     memcpy(dst, raw, sizeof(raw));
-}
-
-static uint64_t read_u64_le(const uint8_t *src) {
-    uint64_t v = 0;
-    uint64_t mul = 1;
-    for (size_t i = 0; i < 8; i++) {
-        v += (uint64_t)src[i] * mul;
-        if (i < 7) {
-            mul *= 256ULL;
-        }
-    }
-    return v;
 }
 
 static uint8_t *alloc_utf8_nul_copy(const uint8_t *src, size_t len) {
@@ -154,31 +138,14 @@ bool tky_go_slab_inspect(const uint8_t *buf, size_t byte_len, TkyGoSlabView *out
         return false;
     }
     memset(out_view, 0, sizeof(*out_view));
-    if (buf == NULL || byte_len < TKY_GO_SLAB_HEADER_BYTES) {
-        return false;
-    }
-    if (memcmp(buf + 24U, "IBSL", 4U) != 0) {
-        return false;
-    }
-    uint32_t version = read_u32_le(buf + 28U);
-    uint64_t count = read_u64_le(buf + 32U);
-    uint64_t elem_size = read_u64_le(buf + 40U);
-    if (version != TKY_GO_SLAB_VERSION || elem_size != TKY_GO_SLAB_ELEM_SIZE) {
-        return false;
-    }
-    if (count > (UINT64_MAX - TKY_GO_SLAB_HEADER_BYTES) / TKY_GO_SLAB_ELEM_SIZE) {
-        return false;
-    }
-    uint64_t expected_bytes = (uint64_t)TKY_GO_SLAB_HEADER_BYTES + count * elem_size;
-    if ((uint64_t)byte_len < expected_bytes) {
-        return false;
-    }
+    uint64_t count;
+    if (!tky_ibsl_bytes(buf, byte_len, &count) || (uintptr_t)buf % _Alignof(int64_t)) return false;
     out_view->valid = true;
     out_view->data_ptr = (const int64_t *)(const void *)(buf + TKY_GO_SLAB_HEADER_BYTES);
     out_view->len = count;
-    out_view->byte_len = expected_bytes;
-    out_view->version = version;
-    out_view->elem_size = elem_size;
+    out_view->byte_len = byte_len;
+    out_view->version = 1;
+    out_view->elem_size = 8;
     return true;
 }
 

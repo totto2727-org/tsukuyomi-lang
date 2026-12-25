@@ -220,11 +220,7 @@ struct ActiveCallGuard {
 
 impl ActiveCallGuard {
     fn enter(current: &ActiveCallCtx) -> Self {
-        let prev = ACTIVE_CALL.with(|cell| {
-            let old = cell.get();
-            cell.set(current as *const ActiveCallCtx);
-            old
-        });
+        let prev = ACTIVE_CALL.with(|cell| cell.replace(current));
         Self { prev }
     }
 }
@@ -279,6 +275,13 @@ fn js_val_to_tky(
         TKY_IBEX_TY_SLAB_INT => js_val_to_tky_slab(vm, val, input_slabs),
         _ => Ok(tky_unit()),
     }
+}
+
+// Both IBSL and BigInt64Array expose little-endian, potentially unaligned words.
+fn copy_slab_words(words: &[[u8; 8]]) -> TkyVal {
+    let values: Vec<_> = words.iter().copied().map(i64::from_le_bytes).collect();
+    // The runtime copies the slice before returning.
+    unsafe { tky_slab_from_i64_slice(values.as_ptr(), values.len() as u64) }
 }
 
 fn js_val_to_tky_slab(
@@ -336,13 +339,7 @@ fn js_val_to_tky_slab(
                             }
                         }
                     }
-                    let mut elems = Vec::with_capacity(count);
-                    for &chunk in payload.as_chunks::<8>().0 {
-                        elems.push(i64::from_le_bytes(chunk));
-                    }
-                    return Ok(unsafe {
-                        tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64)
-                    });
+                    return Ok(copy_slab_words(payload.as_chunks::<8>().0));
                 }
 
                 // BigInt64Array payload
@@ -350,14 +347,7 @@ fn js_val_to_tky_slab(
                     if !slice.len().is_multiple_of(8) {
                         return Err("BigInt64Array byte length is not a multiple of 8".to_string());
                     }
-                    let count = slice.len() / 8;
-                    let mut elems = Vec::with_capacity(count);
-                    for &chunk in slice.as_chunks::<8>().0 {
-                        elems.push(i64::from_le_bytes(chunk));
-                    }
-                    return Ok(unsafe {
-                        tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64)
-                    });
+                    return Ok(copy_slab_words(slice.as_chunks::<8>().0));
                 }
 
                 return Err(format!(
@@ -846,6 +836,136 @@ mod tests {
     use tky_runtime::tky_live_allocations;
 
     #[test]
+    fn nested_calls_restore_the_outer_capabilities_on_error() {
+        let outer = ActiveCallCtx {
+            ctx: null_mut(),
+            env: null(),
+            ops: vec![],
+        };
+        assert!(ACTIVE_CALL.with(Cell::get).is_null());
+        {
+            let _guard = ActiveCallGuard::enter(&outer);
+            let result = run_ibex_call(&IbexCallRequest {
+                ctx: null_mut(),
+                env: null(),
+                filename: "nested.ts",
+                ts_source: "export function fail() { throw 'nested'; }",
+                export_name: "fail",
+                args: &[],
+                arg_tys: &[],
+                ret_ty: TKY_IBEX_TY_UNIT,
+                caps: &[],
+            });
+            assert!(result.is_err_and(|msg| msg.contains("nested")));
+            assert!(std::ptr::eq(ACTIVE_CALL.with(Cell::get), &outer));
+        }
+        assert!(ACTIVE_CALL.with(Cell::get).is_null());
+    }
+
+    #[test]
+    fn scalar_arguments_and_conversion_failures() {
+        let call = |ts_source: &str, ret_ty| {
+            run_ibex_call(&IbexCallRequest {
+                ctx: null_mut(),
+                env: null(),
+                filename: "scalar.ts",
+                ts_source,
+                export_name: "convert",
+                args: &[tky_int(-42), tky_bool(true), tky_unit()],
+                arg_tys: &[TKY_IBEX_TY_INT, TKY_IBEX_TY_BOOL, TKY_IBEX_TY_UNIT],
+                ret_ty,
+                caps: &[],
+            })
+        };
+        let result = call(
+            "export function convert(n, b, u) { return b && u === undefined ? n : 0; }",
+            TKY_IBEX_TY_INT,
+        )
+        .expect("integer");
+        assert_eq!(result.tag, TKY_TAG_INT);
+        assert_eq!(unsafe { result.payload.i64_val }, -42);
+        let result = call(
+            "export function convert(n, b) { return b && n < 0; }",
+            TKY_IBEX_TY_BOOL,
+        )
+        .expect("boolean");
+        assert_eq!(result.tag, TKY_TAG_BOOL);
+        assert!(unsafe { result.payload.bool_val });
+        for (source, ty, error) in [
+            (
+                "export function convert() { return 1 / 0; }",
+                TKY_IBEX_TY_INT,
+                "expected finite",
+            ),
+            (
+                "export function convert() { return 9223372036854775808n; }",
+                TKY_IBEX_TY_INT,
+                "out of i64 range",
+            ),
+            (
+                "export function convert() { return false; }",
+                TKY_IBEX_TY_STRING,
+                "expected string",
+            ),
+            (
+                "export function convert() { return [1, false]; }",
+                TKY_IBEX_TY_SLAB_INT,
+                "expected integer",
+            ),
+            (
+                "export function convert( {",
+                TKY_IBEX_TY_UNIT,
+                "compile error",
+            ),
+        ] {
+            let message = call(source, ty).err().expect("conversion must fail");
+            assert!(message.contains(error), "{message}");
+        }
+    }
+
+    #[test]
+    fn binds_clock_io_and_typed_capability_methods_for_one_call() {
+        let op = TkyIbexCapOpDesc {
+            name: c"read".as_ptr(),
+            op_idx: 0,
+            param_count: 1,
+            param_tys: &TKY_IBEX_TY_INT,
+            ret_ty: TKY_IBEX_TY_BOOL,
+        };
+        let builtin = |name: &CStr, kind| TkyIbexCapDesc {
+            name: name.as_ptr(),
+            kind,
+            cap_slot: 0,
+            op_count: 0,
+            ops: null(),
+        };
+        let caps = [
+            builtin(c"Clock", TKY_IBEX_CAP_CLOCK),
+            builtin(c"Io", TKY_IBEX_CAP_IO),
+            TkyIbexCapDesc {
+                name: c"Data".as_ptr(),
+                kind: TKY_IBEX_CAP_USER,
+                cap_slot: 0,
+                op_count: 1,
+                ops: &op,
+            },
+        ];
+        let mut out = TkyOutcome { value: tky_unit() };
+        let status = unsafe {
+            tky_ibex_call(
+                null_mut(), null(), c"clock.ts".as_ptr(),
+                c"export function check() { return Clock.nowMs() >= 0 && typeof Io.println === 'function' && typeof Data.read === 'function'; }".as_ptr(),
+                c"check".as_ptr(), 0, null(), null(), TKY_IBEX_TY_BOOL,
+                caps.len() as u32, caps.as_ptr(), 1234, &mut out,
+            )
+        };
+        assert_eq!(status, TKY_DONE_OK);
+        assert_eq!(out.value.tag, TKY_TAG_BOOL);
+        assert!(unsafe { out.value.payload.bool_val });
+        assert!(ACTIVE_CALL.with(Cell::get).is_null());
+    }
+
+    #[test]
     fn sparse_array_is_rejected_before_element_conversion() {
         let result = run_ibex_call(&IbexCallRequest {
             ctx: null_mut(),
@@ -889,6 +1009,10 @@ mod tests {
         let mut out = TkyOutcome { value: tky_unit() };
         for source in [
             c"export function identity(x: Uint8Array) { x[32] = 0; return x; }",
+            c"export function identity(x: Uint8Array) { x[28] = 2; return x; }",
+            c"export function identity(x: Uint8Array) { x[40] = 4; return x; }",
+            c"export function identity(x: Uint8Array) { return x.subarray(0, 65); }",
+            c"export function identity(x: Uint8Array) { return x.subarray(0, 63); }",
             c"export function other() {}",
             c"export function identity(x: Uint8Array) { throw new Error('failed'); }",
             c"export function identity(x: Uint8Array) { return 42; }",
@@ -898,6 +1022,23 @@ mod tests {
             unsafe {
                 let obj = &*out.value.payload.obj;
                 assert_eq!((obj.kind, obj.tag), (TKY_OBJ_ERROR, 1234));
+                tky_release(out.value);
+                assert_eq!(tky_live_allocations(), before + 1);
+            }
+        }
+        for source in [
+            c"export function identity() { return [-7, 0, 42]; }",
+            c"export function identity() { return new BigInt64Array([-7n, 0n, 42n]); }",
+        ] {
+            assert_eq!(call(source, &mut out), TKY_DONE_OK);
+            assert_eq!(out.value.tag, TKY_TAG_OBJ);
+            unsafe {
+                let returned = &*out.value.payload.obj.cast::<TkySlab>();
+                assert_eq!(returned.len, 3);
+                assert_eq!(
+                    std::slice::from_raw_parts(out.value.payload.obj.cast::<i64>().add(8), 3),
+                    &[-7, 0, 42]
+                );
                 tky_release(out.value);
                 assert_eq!(tky_live_allocations(), before + 1);
             }

@@ -278,6 +278,14 @@ pub(crate) fn build_root_store(opts: &TlsClientOptions) -> Result<RootCertStore,
     Ok(store)
 }
 
+fn alpn_protocols(enable_h2: bool) -> Vec<Vec<u8>> {
+    if enable_h2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    }
+}
+
 pub fn build_client_config(opts: &TlsClientOptions) -> Result<Arc<ClientConfig>, BridgeError> {
     client_config_with_roots(opts, build_root_store(opts)?)
 }
@@ -297,11 +305,7 @@ pub(crate) fn client_config_with_roots(
         })?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = if opts.allow_http2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
-    };
+    cfg.alpn_protocols = alpn_protocols(opts.allow_http2);
     Ok(Arc::new(cfg))
 }
 
@@ -348,10 +352,55 @@ pub fn build_server_config(
                 format!("invalid server TLS certificate/key pair: {e}"),
             )
         })?;
-    cfg.alpn_protocols = if enable_h2 {
-        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-    } else {
-        vec![b"http/1.1".to_vec()]
-    };
+    cfg.alpn_protocols = alpn_protocols(enable_h2);
     Ok(Arc::new(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_ca_overrides_paths_and_alpn_matches_on_both_ends() -> Result<(), BridgeError> {
+        let cert = crate::server::generate_loopback_ca_and_cert("localhost")?;
+        let mut opts = TlsClientOptions {
+            ca_cert_pem: Some(cert.ca_cert_pem),
+            ssl_cert_file: Some("unused-file".into()),
+            ssl_cert_dir: Some("unused-dir".into()),
+            allow_http2: true,
+        };
+        assert_eq!(build_root_store(&opts)?.len(), 1);
+        for h2 in [true, false] {
+            opts.allow_http2 = h2;
+            let client = build_client_config(&opts)?;
+            let server = build_server_config(&cert.server_cert_pem, &cert.server_key_pem, h2)?;
+            assert_eq!(client.alpn_protocols, server.alpn_protocols);
+            assert_eq!(client.alpn_protocols.len(), if h2 { 2 } else { 1 });
+            assert_eq!(
+                client.alpn_protocols[0].as_slice(),
+                if h2 { &b"h2"[..] } else { &b"http/1.1"[..] }
+            );
+        }
+        assert!(build_server_config(&cert.server_cert_pem, "", false).is_err());
+        assert!(build_server_config("", &cert.server_key_pem, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_explicit_ca_never_falls_back_to_system_roots() {
+        for pem in [
+            "not a certificate",
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----",
+        ] {
+            let opts = TlsClientOptions {
+                ca_cert_pem: Some(pem.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_root_store(&opts).err().map(|e| e.kind()),
+                Some(ErrorKind::TlsError)
+            );
+        }
+    }
 }

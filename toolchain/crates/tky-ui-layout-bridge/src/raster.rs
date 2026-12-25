@@ -728,6 +728,45 @@ pub unsafe extern "C" fn tky_ui_raster_encode_png(handle: i64) -> i64 {
         .unwrap_or(ERR_INVALID)
 }
 
+thread_local! {
+    static LAST_PNG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Encode directly into a thread-owned result, independent of the canvas lifetime.
+///
+/// # Safety
+/// Both outputs must be writable and disjoint. Copy the bytes before the next
+/// call on this thread or thread exit, as the MutableBuffer ABI does.
+#[no_mangle]
+pub unsafe extern "C" fn tky_ui_raster_png_bin(
+    handle: i64,
+    out: *mut *const u8,
+    len: *mut usize,
+) -> i32 {
+    if out.is_null() || len.is_null() {
+        return -1;
+    }
+    unsafe {
+        out.write(std::ptr::null());
+        len.write(0);
+    }
+    let png = HandleId::try_from_raw(handle).and_then(|id| {
+        RASTER_TABLES.with(id, |canvas| {
+            let frame = RgbaFrame::try_new(canvas.dims.width, canvas.dims.height, &canvas.pixels)?;
+            encode_rgba8(&frame)
+        })?
+    });
+    let Some(bytes) = png else { return -1 };
+    LAST_PNG.with_borrow_mut(|slot| {
+        *slot = bytes;
+        unsafe {
+            out.write(slot.as_ptr());
+            len.write(slot.len());
+        }
+    });
+    0
+}
+
 /// Return byte `index` (`0..=255`) from the cached PNG buffer, or `-1` if absent or out of bounds.
 ///
 /// # Safety
@@ -796,6 +835,26 @@ mod tests {
 
     fn pack(r: u8, g: u8, b: u8, a: u8) -> i64 {
         ((i64::from(r)) << 24) | ((i64::from(g)) << 16) | ((i64::from(b)) << 8) | i64::from(a)
+    }
+
+    #[test]
+    fn bulk_png_survives_destroy_and_clears_stale_outputs() {
+        let _guard = handle_test_guard();
+        unsafe {
+            let h = tky_ui_raster_create(1, 1);
+            let mut ptr = std::ptr::null();
+            let mut len = 0;
+            assert_eq!(tky_ui_raster_png_bin(h, &mut ptr, &mut len), 0);
+            assert_eq!(tky_ui_raster_encode_png(h), len as i64);
+            let expected: Vec<_> = (0..len)
+                .map(|i| tky_ui_raster_png_byte_at(h, i as i64) as u8)
+                .collect();
+            assert_eq!(tky_ui_raster_destroy(h), STATUS_OK);
+            assert_eq!(std::slice::from_raw_parts(ptr, len), expected);
+            assert_eq!(tky_ui_raster_png_bin(h, &mut ptr, &mut len), -1);
+            assert!(ptr.is_null());
+            assert_eq!(len, 0);
+        }
     }
 
     #[test]
@@ -970,5 +1029,48 @@ mod tests {
             assert_eq!(tky_ui_raster_destroy(h), -1);
             assert_eq!(tky_ui_raster_active_handles(), before);
         }
+    }
+
+    #[test]
+    fn invalid_handles_and_incomplete_inputs_leave_canvas_intact() {
+        let _guard = handle_test_guard();
+        unsafe {
+            let handle = tky_ui_raster_create(2, 2);
+            assert!(handle > 0);
+            let before = tky_ui_raster_checksum(handle);
+            let slab = TestSlab::new_i64(&[0, 0, 2, 2, 0, 0, 0, 0]);
+            let ptr = slab.as_ptr();
+            let null = std::ptr::null();
+            for value in [
+                tky_ui_raster_destroy(0),
+                tky_ui_raster_clear(0, 0),
+                tky_ui_raster_clear(i64::MAX, 0),
+                tky_ui_raster_clear(handle, -1),
+                tky_ui_raster_fill_rect(0, ptr),
+                tky_ui_raster_fill_rect(handle, null),
+                tky_ui_raster_draw_text_box(0, ptr, c"x".as_ptr()),
+                tky_ui_raster_draw_text_box(handle, null, c"x".as_ptr()),
+                tky_ui_raster_draw_text_box(handle, ptr, std::ptr::null()),
+                tky_ui_raster_draw_text_box(i64::MAX, ptr, c"x".as_ptr()),
+                tky_ui_raster_blit_rgba_slab(0, ptr),
+                tky_ui_raster_blit_rgba_slab(handle, null),
+                tky_ui_raster_get_pixel(0, 0, 0),
+                tky_ui_raster_checksum(0),
+                tky_ui_raster_encode_png(0),
+                tky_ui_raster_png_byte_at(0, 0),
+                tky_ui_raster_png_byte_at(handle, -1),
+                tky_ui_raster_write_png(0, c"".as_ptr()),
+                tky_ui_raster_write_png(handle, c"".as_ptr()),
+            ] {
+                assert_eq!(value, ERR_INVALID);
+            }
+            assert_eq!(
+                tky_ui_raster_png_bin(handle, std::ptr::null_mut(), std::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(tky_ui_raster_checksum(handle), before);
+            assert_eq!(tky_ui_raster_destroy(handle), STATUS_OK);
+        }
+        assert_eq!(glyph_5x7(255), UNKNOWN_GLYPH);
     }
 }

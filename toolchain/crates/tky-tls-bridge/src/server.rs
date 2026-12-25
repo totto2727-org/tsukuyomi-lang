@@ -336,7 +336,7 @@ fn empty_body(bytes: Bytes) -> BoxBody<Bytes, io::Error> {
         .boxed()
 }
 
-fn build_header_map(src: &BTreeMap<String, String>) -> HeaderMap {
+fn build_header_map<'a>(src: impl Iterator<Item = (&'a String, &'a String)>) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (k, v) in src {
         if let (Ok(name), Ok(val)) = (
@@ -345,42 +345,6 @@ fn build_header_map(src: &BTreeMap<String, String>) -> HeaderMap {
         ) {
             out.insert(name, val);
         }
-    }
-    out
-}
-
-fn build_header_map_vec(src: &[(String, String)]) -> HeaderMap {
-    let mut out = HeaderMap::with_capacity(src.len());
-    for (k, v) in src {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            out.insert(name, val);
-        }
-    }
-    out
-}
-
-fn headers_to_vec(headers: &HeaderMap) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len());
-    for (k, v) in headers {
-        let key = k.as_str().to_ascii_lowercase();
-        let val = String::from_utf8_lossy(v.as_bytes()).into_owned();
-        if let Some((_, existing)) = out.iter_mut().find(|(ek, _)| ek == &key) {
-            existing.push_str(", ");
-            existing.push_str(&val);
-        } else {
-            out.push((key, val));
-        }
-    }
-    out
-}
-
-fn headers_vec_to_btree(src: Vec<(String, String)>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in src {
-        out.insert(k, v);
     }
     out
 }
@@ -471,7 +435,7 @@ async fn handle_server_request(
         .to_string();
     let path_only = req.uri().path().to_string();
     req.headers_mut().remove("x-peer-ip");
-    let mut req_headers_vec = headers_to_vec(req.headers());
+    let mut req_headers_vec = crate::headers_to_vec(req.headers());
     req_headers_vec.push(("x-peer-ip".into(), peer.to_string()));
     let body_vec = match read_request_body(req.into_body()).await {
         Ok(body) => body,
@@ -512,7 +476,7 @@ async fn handle_server_request(
                 let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::OK);
                 let mut builder = Response::builder().status(status);
                 if let Some(hm) = builder.headers_mut() {
-                    *hm = build_header_map_vec(&reply.headers);
+                    *hm = build_header_map(reply.headers.iter().map(|(k, v)| (k, v)));
                 }
                 Ok(builder
                     .body(empty_body(Bytes::from(reply.body)))
@@ -525,7 +489,7 @@ async fn handle_server_request(
         };
     }
 
-    let req_headers = headers_vec_to_btree(req_headers_vec);
+    let req_headers = BTreeMap::from_iter(req_headers_vec);
     let req_body = String::from_utf8_lossy(&body_vec).into_owned();
 
     let route_opt = state
@@ -550,7 +514,7 @@ async fn handle_server_request(
             let status = StatusCode::from_u16(route.status).unwrap_or(StatusCode::OK);
             let mut builder = Response::builder().status(status);
             if let Some(hm) = builder.headers_mut() {
-                *hm = build_header_map(&route.headers);
+                *hm = build_header_map(route.headers.iter());
                 if let Ok(hv) = HeaderValue::from_str(http_version) {
                     hm.insert(HeaderName::from_static("x-server-http-version"), hv);
                 }
@@ -571,7 +535,7 @@ async fn handle_server_request(
             .to_string();
             let mut builder = Response::builder().status(status);
             if let Some(hm) = builder.headers_mut() {
-                *hm = build_header_map(&route.headers);
+                *hm = build_header_map(route.headers.iter());
                 hm.insert(
                     http::header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
@@ -585,7 +549,7 @@ async fn handle_server_request(
             let status = StatusCode::from_u16(route.status).unwrap_or(StatusCode::FOUND);
             let mut builder = Response::builder().status(status);
             if let Some(hm) = builder.headers_mut() {
-                *hm = build_header_map(&route.headers);
+                *hm = build_header_map(route.headers.iter());
                 if let Some(loc) = route.location
                     && let Ok(hv) = HeaderValue::from_str(&loc)
                 {
@@ -616,7 +580,7 @@ async fn handle_server_request(
             let status = StatusCode::from_u16(route.status).unwrap_or(StatusCode::OK);
             let mut builder = Response::builder().status(status);
             if let Some(hm) = builder.headers_mut() {
-                *hm = build_header_map(&route.headers);
+                *hm = build_header_map(route.headers.iter());
                 hm.insert(
                     http::header::CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
@@ -947,7 +911,7 @@ pub fn poll_server_request(
             method: raw.method,
             raw_path: raw.raw_path,
             http_version: ver.to_string(),
-            headers: headers_vec_to_btree(raw.headers),
+            headers: raw.headers.into_iter().collect(),
             body: String::from_utf8_lossy(&raw.body).into_owned(),
         })
     } else {

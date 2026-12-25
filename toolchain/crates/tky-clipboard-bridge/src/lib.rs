@@ -32,12 +32,8 @@ fn serialize_json<T: Serialize>(value: &T) -> String {
 }
 
 fn store_json(json: String) -> *const c_char {
-    let sanitized = if json.as_bytes().contains(&0) {
-        json.replace('\0', "\\u0000")
-    } else {
-        json
-    };
-    let cstr = CString::new(sanitized).unwrap_or_default();
+    // serde_json escapes embedded NULs in text and error messages.
+    let cstr = CString::new(json).unwrap_or_default();
     LAST_JSON.with(|slot| {
         let mut buf = slot.borrow_mut();
         *buf = cstr;
@@ -45,24 +41,25 @@ fn store_json(json: String) -> *const c_char {
     })
 }
 
-fn get_text_impl() -> Result<String, String> {
-    let mut cb = Clipboard::new().map_err(|e| format!("failed to open clipboard: {e}"))?;
-    match cb.get_text() {
+fn open_clipboard() -> Result<Clipboard, String> {
+    Clipboard::new().map_err(|e| format!("failed to open clipboard: {e}"))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_clipboard_get_text() -> *const c_char {
+    read_response(open_clipboard().and_then(|mut cb| read_text(cb.get_text())))
+}
+
+fn read_text(result: Result<String, arboard::Error>) -> Result<String, String> {
+    match result {
         Ok(text) => Ok(text),
         Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
         Err(e) => Err(format!("failed to read clipboard text: {e}")),
     }
 }
 
-fn set_text_impl(text: &str) -> Result<(), String> {
-    let mut cb = Clipboard::new().map_err(|e| format!("failed to open clipboard: {e}"))?;
-    cb.set_text(text.to_owned())
-        .map_err(|e| format!("failed to write clipboard text: {e}"))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tky_clipboard_get_text() -> *const c_char {
-    let json = match get_text_impl() {
+fn read_response(result: Result<String, String>) -> *const c_char {
+    let json = match result {
         Ok(text) => serialize_json(&TextResponse {
             ok: true,
             text: &text,
@@ -79,6 +76,19 @@ pub extern "C" fn tky_clipboard_get_text() -> *const c_char {
 /// `text_ptr` must either be null or point to a valid NUL-terminated C string. Invalid UTF-8 is rejected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_clipboard_set_text(text_ptr: *const c_char) -> *const c_char {
+    unsafe {
+        write_response(text_ptr, |text| {
+            open_clipboard()?
+                .set_text(text)
+                .map_err(|e| format!("failed to write clipboard text: {e}"))
+        })
+    }
+}
+
+unsafe fn write_response(
+    text_ptr: *const c_char,
+    write: fn(&str) -> Result<(), String>,
+) -> *const c_char {
     if text_ptr.is_null() {
         return store_json(serialize_json(&ErrResponse {
             ok: false,
@@ -95,7 +105,7 @@ pub unsafe extern "C" fn tky_clipboard_set_text(text_ptr: *const c_char) -> *con
             }));
         }
     };
-    let json = match set_text_impl(text) {
+    let json = match write(text) {
         Ok(()) => serialize_json(&OkResponse { ok: true }),
         Err(msg) => serialize_json(&ErrResponse {
             ok: false,
@@ -163,6 +173,39 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&s).expect("valid json");
         assert_eq!(parsed["ok"], serde_json::Value::Bool(true));
         assert_eq!(parsed["text"], "line1\n\"quoted\"\t\\slash");
+    }
+
+    #[test]
+    fn clipboard_responses_without_touching_system_contents() {
+        let parse = |p| {
+            serde_json::from_slice::<serde_json::Value>(unsafe { CStr::from_ptr(p) }.to_bytes())
+                .expect("JSON")
+        };
+        let success = read_response(read_text(Ok("a\0b".into())));
+        assert_eq!(parse(success)["text"], "a\0b");
+        let empty = read_response(read_text(Err(arboard::Error::ContentNotAvailable)));
+        assert_eq!(parse(empty), serde_json::json!({"ok":true,"text":""}));
+        let failed = read_response(read_text(Err(arboard::Error::ClipboardOccupied)));
+        assert!(
+            parse(failed)["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("failed to read")
+        );
+        let denied = read_response(Err("denied".into()));
+        assert_eq!(parse(denied)["message"], "denied");
+        let ptr = c"テスト".as_ptr();
+        let ok = unsafe {
+            write_response(ptr, |text| {
+                assert_eq!(text, "テスト");
+                Ok(())
+            })
+        };
+        assert_eq!(parse(ok), serde_json::json!({"ok":true}));
+        let failed = unsafe { write_response(ptr, |_| Err("busy".into())) };
+        assert_eq!(parse(failed)["message"], "busy");
+        let invalid = std::collections::BTreeMap::from([((1, 2), 0)]);
+        assert!(serialize_json(&invalid).contains("serialization failed"));
     }
 
     #[cfg(feature = "e2e")]

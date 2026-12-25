@@ -8,14 +8,13 @@
 //! by this bridge; callers must never free them and each call on the same thread overwrites
 //! the previous result.
 
+use aws_lc_rs::digest;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::raw::c_char;
@@ -234,24 +233,25 @@ struct VmReadFileResponse {
     bytes_base64: String,
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
+// Use the shared provider's streaming API for files and multipart cache keys.
+fn digest_hex(value: digest::Digest) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in value.as_ref() {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 15)] as char);
     }
     out
 }
 
 fn sha256_str_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex_encode(&hasher.finalize())
+    digest_hex(digest::digest(&digest::SHA256, input.as_bytes()))
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
     let mut file =
         File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = digest::Context::new(&digest::SHA256);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let read = file
@@ -262,7 +262,7 @@ fn hash_file(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hex_encode(&hasher.finalize()))
+    Ok(digest_hex(hasher.finish()))
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -285,7 +285,7 @@ fn default_cache_dir() -> PathBuf {
 }
 
 fn hash_flake_ref(flake_ref: &str, attr: &str) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = digest::Context::new(&digest::SHA256);
     hasher.update(CACHE_SCHEMA_VERSION.as_bytes());
     hasher.update(b"\0flake-ref\0");
     hasher.update(std::env::consts::ARCH.as_bytes());
@@ -295,7 +295,7 @@ fn hash_flake_ref(flake_ref: &str, attr: &str) -> String {
     hasher.update(flake_ref.as_bytes());
     hasher.update(b"\0");
     hasher.update(attr.as_bytes());
-    hex_encode(&hasher.finalize())
+    digest_hex(hasher.finish())
 }
 
 fn hash_snapshot_key(
@@ -306,15 +306,15 @@ fn hash_snapshot_key(
     default_user: &str,
     default_home: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = digest::Context::new(&digest::SHA256);
     hasher.update(CACHE_SCHEMA_VERSION.as_bytes());
     hasher.update(b"\0snapshot\0");
     hasher.update(erofs_hash.as_bytes());
     hasher.update(b"\0");
     hasher.update(unkernel_version.as_bytes());
     hasher.update(b"\0");
-    hasher.update(memory_mib.to_le_bytes());
-    hasher.update(cpus.to_le_bytes());
+    hasher.update(&memory_mib.to_le_bytes());
+    hasher.update(&cpus.to_le_bytes());
     hasher.update(default_user.as_bytes());
     hasher.update(b"\0");
     hasher.update(default_home.as_bytes());
@@ -322,7 +322,7 @@ fn hash_snapshot_key(
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update(b"-");
     hasher.update(std::env::consts::OS.as_bytes());
-    hex_encode(&hasher.finalize())
+    digest_hex(hasher.finish())
 }
 
 struct LockGuard(File);
@@ -670,11 +670,15 @@ fn snapshot_load_impl(req: SnapshotLoadRequest) -> Result<SnapshotLoadResponse, 
     })
 }
 
-fn build_exec_options(entry: &VmEntry, req: VmExecRequest) -> Result<ExecOptions, String> {
-    let target_user = req.user.as_deref().unwrap_or(entry.default_user.as_str());
+fn build_exec_options(
+    default_user: &str,
+    default_home: &str,
+    req: VmExecRequest,
+) -> Result<ExecOptions, String> {
+    let target_user = req.user.as_deref().unwrap_or(default_user);
     let mut env = BTreeMap::new();
-    if target_user == entry.default_user {
-        env.insert("HOME".to_string(), entry.default_home.clone());
+    if target_user == default_user {
+        env.insert("HOME".to_string(), default_home.to_owned());
     }
     if let Some(map) = req.env {
         env.extend(map);
@@ -697,14 +701,14 @@ fn build_exec_options(entry: &VmEntry, req: VmExecRequest) -> Result<ExecOptions
         None => None,
     };
 
-    let program = req.args.first().cloned().unwrap_or_default();
-    let args = req.args.get(1..).map(ToOwned::to_owned).unwrap_or_default();
+    let mut args = req.args.into_iter();
+    let program = args.next().unwrap_or_default();
 
     Ok(ExecOptions {
         program,
-        args,
-        cwd: Some(req.cwd.unwrap_or_else(|| entry.default_home.clone())),
-        user: Some(req.user.unwrap_or_else(|| entry.default_user.clone())),
+        args: args.collect(),
+        cwd: Some(req.cwd.unwrap_or_else(|| default_home.to_owned())),
+        user: Some(req.user.unwrap_or_else(|| default_user.to_owned())),
         env,
         stdin,
         timeout_ms: Some(req.timeout_ms.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)),
@@ -714,7 +718,7 @@ fn build_exec_options(entry: &VmEntry, req: VmExecRequest) -> Result<ExecOptions
 
 fn vm_exec_impl(vm_id: i64, req: VmExecRequest) -> Result<VmExecResponse, String> {
     let entry = get_vm(vm_id)?;
-    let opts = build_exec_options(&entry, req)?;
+    let opts = build_exec_options(&entry.default_user, &entry.default_home, req)?;
     let result = entry
         .vm
         .exec(&opts)
@@ -800,81 +804,78 @@ fn vm_write_file_bytes(vm_id: i64, path: &str, bytes: &[u8], mode: i64) -> Resul
     let file_mode = resolve_file_mode(mode)?;
     let archive = build_single_file_tar(&name, bytes, file_mode)?;
 
-    let mut env = BTreeMap::new();
-    env.insert("HOME".to_string(), entry.default_home.clone());
-    let opts = ExecOptions {
-        program: "tar".to_string(),
-        args: vec![
-            "-x".to_string(),
-            "-p".to_string(),
-            "--no-same-owner".to_string(),
-            "-f".to_string(),
-            "-".to_string(),
-            "-C".to_string(),
-            directory,
-        ],
-        cwd: Some(entry.default_home.clone()),
-        user: Some(entry.default_user.clone()),
-        env,
-        stdin: Some(archive),
-        timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
-        max_buffer_bytes: Some(MAX_EXEC_BUFFER_BYTES),
-    };
-
-    let result = entry
-        .vm
-        .exec(&opts)
-        .map_err(|err| format!("guest file write exec failed: {err:#}"))?;
-    if result.exit_code != Some(0) {
-        return Err(format!(
-            "guest file write failed (exit {:?}, signal {:?}): {}",
-            result.exit_code,
-            result.signal,
-            result.stderr_lossy()
-        ));
-    }
-    Ok(())
+    run_guest_tar(&entry, directory, TarOperation::Write(archive)).map(|_| ())
 }
 
 fn vm_read_file_bytes(vm_id: i64, path: &str) -> Result<Vec<u8>, String> {
     let entry = get_vm(vm_id)?;
     let (directory, name) = split_file_path(path)?;
+    let archive = run_guest_tar(&entry, directory, TarOperation::Read(name))?;
+    extract_single_regular_file(&archive)
+}
 
-    let mut env = BTreeMap::new();
-    env.insert("HOME".to_string(), entry.default_home.clone());
+enum TarOperation {
+    Read(String),
+    Write(Vec<u8>),
+}
+
+fn run_guest_tar(
+    entry: &VmEntry,
+    directory: String,
+    operation: TarOperation,
+) -> Result<Vec<u8>, String> {
+    let (action, args, stdin) = match operation {
+        TarOperation::Read(name) => (
+            "read",
+            vec![
+                "-c".into(),
+                "--no-recursion".into(),
+                "-f".into(),
+                "-".into(),
+                "-C".into(),
+                directory,
+                "--".into(),
+                name,
+            ],
+            None,
+        ),
+        TarOperation::Write(archive) => (
+            "write",
+            vec![
+                "-x".into(),
+                "-p".into(),
+                "--no-same-owner".into(),
+                "-f".into(),
+                "-".into(),
+                "-C".into(),
+                directory,
+            ],
+            Some(archive),
+        ),
+    };
     let opts = ExecOptions {
         program: "tar".to_string(),
-        args: vec![
-            "-c".to_string(),
-            "--no-recursion".to_string(),
-            "-f".to_string(),
-            "-".to_string(),
-            "-C".to_string(),
-            directory,
-            "--".to_string(),
-            name,
-        ],
+        args,
         cwd: Some(entry.default_home.clone()),
         user: Some(entry.default_user.clone()),
-        env,
-        stdin: None,
+        env: BTreeMap::from([("HOME".to_string(), entry.default_home.clone())]),
+        stdin,
         timeout_ms: Some(DEFAULT_EXEC_TIMEOUT_MS),
         max_buffer_bytes: Some(MAX_EXEC_BUFFER_BYTES),
     };
-
     let result = entry
         .vm
         .exec(&opts)
-        .map_err(|err| format!("guest file read exec failed: {err:#}"))?;
+        .map_err(|err| format!("guest file {action} exec failed: {err:#}"))?;
     if result.exit_code != Some(0) {
         return Err(format!(
-            "guest file read failed (exit {:?}, signal {:?}): {}",
+            "guest file {action} failed (exit {:?}, signal {:?}): {}",
             result.exit_code,
             result.signal,
             result.stderr_lossy()
         ));
     }
-    extract_single_regular_file(&result.stdout)
+    Ok(result.stdout)
 }
 
 /// # Safety
@@ -1219,6 +1220,80 @@ mod tests {
     }
 
     #[test]
+    fn exec_options_resolve_defaults_overrides_and_binary_input() {
+        let options = |json: &str| {
+            build_exec_options(
+                "alice",
+                "/home/alice",
+                serde_json::from_str(json).expect("request"),
+            )
+        };
+        let defaults = options(r#"{"args":["echo","one two"]}"#).expect("defaults");
+        assert_eq!(defaults.program, "echo");
+        assert_eq!(defaults.args, ["one two"]);
+        assert_eq!(defaults.env["HOME"], "/home/alice");
+        assert_eq!(defaults.cwd.as_deref(), Some("/home/alice"));
+        assert_eq!(defaults.user.as_deref(), Some("alice"));
+        assert_eq!(defaults.timeout_ms, Some(DEFAULT_EXEC_TIMEOUT_MS));
+        assert!(defaults.stdin.is_none());
+
+        let custom = options(
+            r#"{"args":["cat"],"user":"bob","cwd":"/tmp","timeoutMs":0,
+            "env":{"A":"old"},"envEntries":["A=first","A=a=b","EMPTY="],"stdinBase64":"AP8="}"#,
+        )
+        .expect("custom");
+        assert!(!custom.env.contains_key("HOME"));
+        assert_eq!(custom.env["A"], "a=b");
+        assert_eq!(custom.env["EMPTY"], "");
+        assert_eq!(custom.stdin, Some(vec![0, 255]));
+        assert_eq!(custom.timeout_ms, Some(0));
+        assert_eq!(custom.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(custom.user.as_deref(), Some("bob"));
+        assert_eq!(
+            options(r#"{"args":[],"envEntries":["bad"]}"#)
+                .err()
+                .as_deref(),
+            Some("environment entry must use NAME=value")
+        );
+        assert!(
+            options(r#"{"args":[],"stdinBase64":"!"}"#)
+                .is_err_and(|e| e.starts_with("invalid stdinBase64"))
+        );
+    }
+
+    #[test]
+    fn file_boundaries_reject_missing_names_overflow_and_truncated_archives() {
+        for path in ["", ".", "..", "/", "dir/", "dir/.."] {
+            assert!(split_file_path(path).is_err());
+        }
+        assert_eq!(split_file_path("-x"), Ok((".".into(), "-x".into())));
+        assert_eq!(split_file_path("/a"), Ok(("/".into(), "a".into())));
+        for mode in [i64::MIN, 0] {
+            assert_eq!(resolve_file_mode(mode), Ok(REGULAR_FILE_MODE));
+        }
+        assert_eq!(resolve_file_mode(i64::from(u32::MAX)), Ok(u32::MAX));
+        assert!(resolve_file_mode(i64::from(u32::MAX) + 1).is_err());
+        let tar = build_single_file_tar("file", b"abc", 0o600).expect("archive");
+        assert!(extract_single_regular_file(&tar[..511]).is_err());
+        assert!(extract_single_regular_file(&tar[..513]).is_err());
+    }
+
+    #[test]
+    fn failed_cache_copy_preserves_previous_file_and_cleans_staging() {
+        let dir = make_temp_dir("copy");
+        let src = dir.join("source");
+        let dst = dir.join("cache/data");
+        fs::write(&src, b"first").expect("source");
+        atomic_copy_file(&src, &dst).expect("publish");
+        assert!(atomic_copy_file(&dir.join("missing"), &dst).is_err());
+        assert_eq!(fs::read(&dst).expect("previous"), b"first");
+        assert!(atomic_copy_file(&src, &dir.join("cache")).is_err());
+        assert_eq!(fs::read_dir(&dir).expect("entries").count(), 2);
+        assert_eq!(fs::read_dir(dir.join("cache")).expect("cache").count(), 1);
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn cache_keys_are_deterministic_and_sensitive_to_inputs() {
         let a = hash_flake_ref(DEFAULT_FLAKE_REF, DEFAULT_FLAKE_ATTR);
         let b = hash_flake_ref(DEFAULT_FLAKE_REF, DEFAULT_FLAKE_ATTR);
@@ -1300,6 +1375,103 @@ mod tests {
         assert_eq!(tky_unkernel_snapshot_free(999_999), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_inputs_and_stale_handles_do_not_require_a_live_vm() {
+        let null = std::ptr::null();
+        let path = c"/guest".as_ptr();
+        unsafe {
+            for invalid in [null, c"invalid".as_ptr()] {
+                assert_eq!(
+                    read_result(tky_unkernel_prepare_snapshot(invalid))["ok"],
+                    false
+                );
+                assert_eq!(
+                    read_result(tky_unkernel_snapshot_load(invalid))["ok"],
+                    false
+                );
+                assert_eq!(read_result(tky_unkernel_vm_exec(-1, invalid))["ok"], false);
+            }
+            for input in [null, path] {
+                assert_eq!(
+                    read_result(tky_unkernel_snapshot_save(-1, input))["ok"],
+                    false
+                );
+                assert_eq!(
+                    read_result(tky_unkernel_vm_read_file(-1, input))["ok"],
+                    false
+                );
+                assert_eq!(
+                    read_result(tky_unkernel_vm_write_file(-1, input, null, 0))["ok"],
+                    false
+                );
+                assert_eq!(
+                    read_result(tky_unkernel_vm_write_host_file(-1, input, null, 0))["ok"],
+                    false
+                );
+            }
+            assert_eq!(
+                read_result(tky_unkernel_vm_write_file(-1, path, c"!".as_ptr(), 0))["ok"],
+                false
+            );
+            assert_eq!(read_result(tky_unkernel_vm_clone(-1))["ok"], false);
+        }
+        assert_eq!(tky_unkernel_snapshot_free(-1), 0);
+        assert_eq!(tky_unkernel_vm_destroy(-1), 0);
+    }
+
+    #[test]
+    fn snapshot_cache_locks_release_and_missing_files_fail_before_boot() {
+        let dir = make_temp_dir("lock");
+        let guard = acquire_lock(&dir, "entry").expect("cache lock");
+        let file = File::open(dir.join("locks/entry.lock")).expect("second descriptor");
+        assert!(file.try_lock().is_err());
+        drop(guard);
+        file.try_lock().expect("released");
+        file.unlock().expect("unlock");
+        assert!(acquire_lock(&dir.join("locks/entry.lock"), "child").is_err());
+        let missing = dir.join("missing.erofs");
+        let json = serde_json::json!({"distroFile":missing,"cacheDir":dir}).to_string();
+        let request = CString::new(json).expect("request");
+        let path = CString::new(missing.to_string_lossy().as_bytes()).expect("path");
+        unsafe {
+            assert_eq!(
+                read_result(tky_unkernel_prepare_snapshot(request.as_ptr()))["ok"],
+                false
+            );
+            assert_eq!(
+                read_result(tky_unkernel_sha256_file(path.as_ptr()))["ok"],
+                false
+            );
+            assert_eq!(
+                read_result(tky_unkernel_sha256_file(std::ptr::null()))["ok"],
+                false
+            );
+            assert_eq!(
+                read_result(tky_unkernel_vm_exec(-1, c"{\"args\":[]}".as_ptr()))["ok"],
+                false
+            );
+            assert_eq!(
+                read_result(tky_unkernel_vm_write_file(
+                    -1,
+                    c"/f".as_ptr(),
+                    c"YQ==".as_ptr(),
+                    0
+                ))["ok"],
+                false
+            );
+            assert_eq!(
+                read_result(tky_unkernel_vm_write_host_file(
+                    -1,
+                    path.as_ptr(),
+                    path.as_ptr(),
+                    0
+                ))["ok"],
+                false
+            );
+        }
+        fs::remove_dir_all(dir).expect("clean cache");
     }
 
     #[test]

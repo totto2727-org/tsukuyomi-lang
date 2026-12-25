@@ -89,10 +89,10 @@ fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
     parts
 }
 
-fn parse_invoke_expr(expr: &str) -> Result<(String, Vec<String>), BridgeError> {
+fn parse_invoke_expr(expr: &str) -> Result<(&str, Vec<&str>), BridgeError> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
-        return Ok((String::new(), Vec::new()));
+        return Ok(("", Vec::new()));
     }
     if let Some(open_idx) = trimmed.find('(') {
         if !trimmed.ends_with(')') {
@@ -107,17 +107,9 @@ fn parse_invoke_expr(expr: &str) -> Result<(String, Vec<String>), BridgeError> {
                 "missing function name in invoke expression: `{expr}`"
             )));
         }
-        let args = if inner.is_empty() {
-            Vec::new()
-        } else {
-            split_top_level(inner, ',')
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect()
-        };
-        Ok((name.to_string(), args))
+        Ok((name, split_top_level(inner, ',')))
     } else {
-        Ok((trimmed.to_string(), Vec::new()))
+        Ok((trimmed, Vec::new()))
     }
 }
 
@@ -185,11 +177,13 @@ fn parse_wave_value(raw: &str, ty: &Type) -> Result<Val, BridgeError> {
         Type::String => Ok(Val::String(parse_wave_string(s)?)),
         Type::Char => {
             let text = parse_wave_string(s)?;
-            let ch = text
-                .chars()
-                .next()
-                .ok_or_else(|| BridgeError::invalid_input("expected non-empty char"))?;
-            Ok(Val::Char(ch))
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Ok(Val::Char(ch)),
+                _ => Err(BridgeError::invalid_input(
+                    "expected exactly one Unicode scalar",
+                )),
+            }
         }
         Type::Record(rec_ty) => {
             if !s.starts_with('{') || !s.ends_with('}') {
@@ -198,11 +192,7 @@ fn parse_wave_value(raw: &str, ty: &Type) -> Result<Val, BridgeError> {
                 )));
             }
             let inner = s[1..s.len() - 1].trim();
-            let entries = if inner.is_empty() {
-                Vec::new()
-            } else {
-                split_top_level(inner, ',')
-            };
+            let entries = split_top_level(inner, ',');
             let mut field_vals = Vec::with_capacity(entries.len());
             for entry in entries {
                 let (k, v_raw) = entry.split_once(':').ok_or_else(|| {
@@ -330,6 +320,23 @@ fn parse_wave_value(raw: &str, ty: &Type) -> Result<Val, BridgeError> {
     }
 }
 
+fn wave_sequence(values: &[Val]) -> String {
+    values
+        .iter()
+        .map(format_wave_val)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_results(values: &[Val]) -> (String, String) {
+    let json = match values {
+        [] => JsonValue::Null,
+        [single] => val_to_json(single),
+        many => JsonValue::Array(many.iter().map(val_to_json).collect()),
+    };
+    (wave_sequence(values), json.to_string())
+}
+
 fn format_wave_val(val: &Val) -> String {
     match val {
         Val::Bool(b) => b.to_string(),
@@ -346,8 +353,7 @@ fn format_wave_val(val: &Val) -> String {
         Val::Char(c) => serde_json::to_string(&c.to_string()).unwrap_or_default(),
         Val::String(s) => serde_json::to_string(s).unwrap_or_default(),
         Val::List(items) | Val::FixedLengthList(items) => {
-            let parts: Vec<String> = items.iter().map(format_wave_val).collect();
-            format!("[{}]", parts.join(", "))
+            format!("[{}]", wave_sequence(items))
         }
         Val::Map(entries) => {
             let parts: Vec<String> = entries
@@ -357,8 +363,7 @@ fn format_wave_val(val: &Val) -> String {
             format!("{{{}}}", parts.join(", "))
         }
         Val::Tuple(items) => {
-            let parts: Vec<String> = items.iter().map(format_wave_val).collect();
-            format!("({})", parts.join(", "))
+            format!("({})", wave_sequence(items))
         }
         Val::Record(fields) => {
             let parts: Vec<String> = fields
@@ -466,6 +471,16 @@ pub async fn run_component_bytes_async(
     invoke: &str,
     extra_args: Vec<String>,
 ) -> Result<ComponentRunResponse, BridgeError> {
+    run_invocation(engine, bytes, invoke, extra_args, None).await
+}
+
+pub(crate) async fn run_invocation(
+    engine: &Engine,
+    bytes: &[u8],
+    invoke: &str,
+    extra_args: Vec<String>,
+    fields: Option<Vec<String>>,
+) -> Result<ComponentRunResponse, BridgeError> {
     let started = Instant::now();
     let component = Component::new(engine, bytes)
         .map_err(|e| BridgeError::compile_error(format!("failed to compile component: {e}")))?;
@@ -488,13 +503,16 @@ pub async fn run_component_bytes_async(
         .map_err(|e| BridgeError::compile_error(format!("component instantiation failed: {e}")))?;
 
     let (output, result_json) = if !invoke.trim().is_empty() {
-        let (fn_name, parsed_args) = parse_invoke_expr(invoke)?;
+        let (fn_name, parsed_args) = match &fields {
+            Some(values) => (invoke, values.iter().map(String::as_str).collect()),
+            None => parse_invoke_expr(invoke)?,
+        };
         let arg_strs = if parsed_args.is_empty() && !extra_args.is_empty() {
-            extra_args
+            extra_args.iter().map(String::as_str).collect()
         } else {
             parsed_args
         };
-        let func = instance.get_func(&mut store, &fn_name).ok_or_else(|| {
+        let func = instance.get_func(&mut store, fn_name).ok_or_else(|| {
             BridgeError::invalid_input(format!("component export `{fn_name}` not found"))
         })?;
         let func_ty = func.ty(&store);
@@ -517,19 +535,7 @@ pub async fn run_component_bytes_async(
             .map_err(|e| {
                 BridgeError::runtime_trap(format!("component call `{fn_name}` trapped: {e}"))
             })?;
-        match results.as_slice() {
-            [] => (String::new(), "null".to_string()),
-            [single] => (format_wave_val(single), val_to_json(single).to_string()),
-            many => {
-                let text = many
-                    .iter()
-                    .map(format_wave_val)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let arr = JsonValue::Array(many.iter().map(val_to_json).collect());
-                (text, arr.to_string())
-            }
-        }
+        render_results(&results)
     } else if let Ok(cmd) =
         wasmtime_wasi::p2::bindings::Command::instantiate_async(&mut store, &component, &linker)
             .await
@@ -552,17 +558,7 @@ pub async fn run_component_bytes_async(
         func.call_async(&mut store, &[], &mut results)
             .await
             .map_err(|e| BridgeError::runtime_trap(format!("component entry trapped: {e}")))?;
-        match results.as_slice() {
-            [] => (String::new(), "null".to_string()),
-            [single] => (format_wave_val(single), val_to_json(single).to_string()),
-            many => (
-                many.iter()
-                    .map(format_wave_val)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                JsonValue::Array(many.iter().map(val_to_json).collect()).to_string(),
-            ),
-        }
+        render_results(&results)
     } else {
         return Err(BridgeError::invalid_input(
             "component has no `wasi:cli/run`, `run`, or `main` export; pass --invoke <fn>",
@@ -591,11 +587,117 @@ pub fn run_component(
     invoke: &str,
     args: Vec<String>,
 ) -> Result<ComponentRunResponse, BridgeError> {
+    run_component_fields(engine, wasm_path, invoke, args, None)
+}
+
+pub(crate) fn run_component_fields(
+    engine: &Engine,
+    wasm_path: &str,
+    invoke: &str,
+    args: Vec<String>,
+    fields: Option<Vec<String>>,
+) -> Result<ComponentRunResponse, BridgeError> {
     if wasm_path.trim().is_empty() {
         return Err(BridgeError::invalid_input("wasm_path must not be empty"));
     }
     let bytes = std::fs::read(wasm_path)
         .map_err(|e| BridgeError::io_failure(format!("failed to read `{wasm_path}`: {e}")))?;
     let runtime = build_tokio_runtime()?;
-    runtime.block_on(run_component_bytes_async(engine, &bytes, invoke, args))
+    runtime.block_on(run_invocation(engine, &bytes, invoke, args, fields))
+}
+
+#[cfg(test)]
+mod invoke_tests {
+    use super::*;
+
+    #[test]
+    fn borrows_top_level_wave_arguments() {
+        let expr = r#" run( [1, 2], some("a,b"), {x: 1, y: 2} ) "#;
+        let (name, args) = parse_invoke_expr(expr).unwrap();
+        assert_eq!(name, "run");
+        assert_eq!(args, ["[1, 2]", r#"some("a,b")"#, "{x: 1, y: 2}"]);
+        assert!(parse_invoke_expr("run()").unwrap().1.is_empty());
+        assert!(parse_invoke_expr("run(").is_err());
+    }
+    #[test]
+    fn scalar_boundaries_preserve_wave_and_json() -> Result<(), BridgeError> {
+        for (ty, valid, invalid) in [
+            (Type::S8, "-128", "-129"),
+            (Type::U8, "255", "256"),
+            (Type::S16, "-32768", "-32769"),
+            (Type::U16, "65535", "-1"),
+            (Type::S32, "-2147483648", "2147483648"),
+            (Type::U32, "4294967295", "4294967296"),
+            (Type::S64, "-9223372036854775808", "9223372036854775808"),
+            (Type::U64, "18446744073709551615", "18446744073709551616"),
+            (Type::Float32, "-1.25", "1.2.3"),
+            (Type::Float64, "0.125", "1e"),
+            (Type::Bool, "true", "1"),
+            (Type::Bool, "false", "False"),
+            (Type::Char, r#""月""#, "xy"),
+            (Type::String, r#""a\n\"b""#, r#""unterminated"#),
+        ] {
+            let value = parse_wave_value(valid, &ty)?;
+            assert_eq!(
+                render_results(&[value]),
+                (valid.to_owned(), valid.to_owned())
+            );
+            assert!(parse_wave_value(invalid, &ty).is_err(), "{invalid}");
+        }
+        assert!(parse_wave_value(r#""""#, &Type::Char).is_err());
+        assert!(parse_invoke_expr("(1)").is_err());
+        assert_eq!(parse_invoke_expr("  ")?, ("", Vec::<&str>::new()));
+        assert_eq!(parse_invoke_expr(" main ")?, ("main", Vec::<&str>::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_values_retain_tags_and_order_in_wave() {
+        let record = Val::Record(vec![
+            ("color".into(), Val::Enum("blue".into())),
+            (
+                "flags".into(),
+                Val::Flags(vec!["read".into(), "write".into()]),
+            ),
+            (
+                "items".into(),
+                Val::List(vec![
+                    Val::Option(None),
+                    Val::Option(Some(Box::new(Val::Variant("idle".into(), None)))),
+                ]),
+            ),
+            ("pair".into(), Val::Tuple(vec![Val::Bool(true), Val::U8(2)])),
+        ]);
+        assert_eq!(
+            format_wave_val(&record),
+            "{color: blue, flags: {read, write}, items: [none, some(idle)], pair: (true, 2)}"
+        );
+        assert_eq!(
+            val_to_json(&record),
+            json!({
+                "color":"blue", "flags":["read","write"], "items":[null,{"case":"idle"}], "pair":[true,2]
+            })
+        );
+        let map = Val::Map(vec![(Val::U32(7), Val::FixedLengthList(vec![Val::S8(-1)]))]);
+        let variant = Val::Variant("data".into(), Some(Box::new(map)));
+        assert_eq!(format_wave_val(&variant), "data({7: [-1]})");
+        assert_eq!(
+            val_to_json(&variant),
+            json!({"case":"data","value":{"7":[-1]}})
+        );
+    }
+
+    #[test]
+    fn result_arity_and_payloads_are_distinct() {
+        assert_eq!(render_results(&[]), (String::new(), "null".to_owned()));
+        let values = [
+            Val::Result(Ok(None)),
+            Val::Result(Ok(Some(Box::new(Val::U8(1))))),
+            Val::Result(Err(None)),
+            Val::Result(Err(Some(Box::new(Val::String("bad".into()))))),
+        ];
+        let (wave, json) = render_results(&values);
+        assert_eq!(wave, r#"ok, ok(1), err, err("bad")"#);
+        assert_eq!(json, r#"[{"ok":null},{"ok":1},{"err":null},{"err":"bad"}]"#);
+    }
 }

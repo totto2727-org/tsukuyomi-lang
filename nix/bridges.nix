@@ -21,7 +21,7 @@ let
     let
       runtime = name == "tky-runtime";
       embedded = name == "tky-ibex-bridge";
-      awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge" || name == "tky-wasmtime-bridge";
+      awsLc = name == "tky-unkernel-bridge" || name == "tky-tls-bridge" || name == "tky-crypto-bridge" || name == "tky-wasmtime-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
       prefix = lib.optionalString runtime "crates/${name}/";
     in
@@ -96,6 +96,8 @@ let
         mkdir -p include
         ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
         cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
+        cp ${../toolchain/crates/tky-runtime/csrc/tky_ibsl.h} include/tky_ibsl.h
+        cp ${../toolchain/crates/tky-runtime/csrc/tky_foreign.h} include/tky_foreign.h
         $CC -std=c11 -O2 -fPIC -Iinclude \
           ${lib.optionalString jni "-I${jdk_headless}/include -I${jdk_headless}/include/${if stdenv.hostPlatform.isDarwin then "darwin" else "linux"}"} \
           -c ${source} -o ${name}.o

@@ -744,7 +744,8 @@ pub unsafe extern "C" fn tky_ui_icon_resize_rgba(
     ) else {
         return ERR_INVALID;
     };
-    if !within_pixel_budget(sw, sh) || !within_pixel_budget(dw, sh) || !within_pixel_budget(dw, dh) {
+    if !within_pixel_budget(sw, sh) || !within_pixel_budget(dw, sh) || !within_pixel_budget(dw, dh)
+    {
         return ERR_INVALID;
     }
     let Some(raw) = read_i64_slab(rgba_slab) else {
@@ -1051,5 +1052,78 @@ mod tests {
             panic!("fixed Huffman inflate failed");
         };
         assert_eq!(decoded.as_slice(), b"Hello");
+    }
+
+    #[test]
+    fn dynamic_huffman_obeys_output_limit_and_adler() {
+        // zlib.compress(b"abcdef" * 2048), dynamic Huffman with overlapping copies.
+        let mut stream = [
+            120, 156, 237, 196, 55, 1, 0, 0, 8, 0, 160, 172, 206, 254, 17, 172, 225, 1, 7, 145,
+            213, 179, 97, 219, 182, 109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 219, 182,
+            109, 219, 182, 31, 127, 54, 77, 169, 15,
+        ];
+        let expected = b"abcdef".repeat(2048);
+        assert_eq!(
+            zlib_inflate(&stream, expected.len()).as_deref(),
+            Some(expected.as_slice())
+        );
+        assert!(zlib_inflate(&stream, expected.len() - 1).is_none());
+        let last = stream.len() - 1;
+        stream[last] ^= 1;
+        assert!(zlib_inflate(&stream, expected.len()).is_none());
+        for length in 0..stream.len() {
+            assert!(zlib_inflate(&stream[..length], expected.len()).is_none());
+        }
+    }
+
+    #[test]
+    fn grayscale_rgb_palette_and_filter_boundaries() {
+        for (kind, bytes, pixel) in [
+            (0, &[7][..], [7, 7, 7, 255]),
+            (2, &[7, 8, 9][..], [7, 8, 9, 255]),
+            (3, &[0][..], [7, 8, 9, 42]),
+            (4, &[7, 42][..], [7, 7, 7, 42]),
+            (6, &[7, 8, 9, 42][..], [7, 8, 9, 42]),
+        ] {
+            assert_eq!(
+                expand_to_rgba8(bytes, 1, 1, kind, &[7, 8, 9], &[42]).as_deref(),
+                Some(&pixel[..])
+            );
+            assert!(expand_to_rgba8(bytes, 2, 1, kind, &[], &[]).is_none());
+        }
+        assert!(expand_to_rgba8(&[1], 1, 1, 3, &[7, 8, 9], &[]).is_none());
+        assert!(expand_to_rgba8(&[0], 1, 1, 1, &[], &[]).is_none());
+        assert_eq!(
+            unfilter_scanlines(&[2, 2, 4, 3, 5, 6], 2, 2, 1),
+            Some(vec![2, 4, 6, 11])
+        );
+        assert!(unfilter_scanlines(&[5, 0], 1, 1, 1).is_none());
+        assert!(decode_png_rgba8(&[]).is_none());
+        let frame = RgbaFrame::try_new(1, 1, &[1, 2, 3, 4]).expect("pixel");
+        let mut png = encode_rgba8(&frame).expect("PNG");
+        for length in 0..png.len() {
+            assert!(decode_png_rgba8(&png[..length]).is_none());
+        }
+        png[16] ^= 1;
+        assert!(decode_png_rgba8(&png).is_none());
+    }
+
+    #[test]
+    fn resize_rejects_invalid_buffers_and_paths() {
+        let invalid = TestSlab::new_i64(&[-1]);
+        unsafe {
+            let null = std::ptr::null();
+            for result in [
+                tky_ui_icon_resize_rgba(0, 1, invalid.as_ptr(), 1, 1),
+                tky_ui_icon_resize_rgba(1, 1, std::ptr::null(), 1, 1),
+                tky_ui_icon_resize_rgba(2, 1, invalid.as_ptr(), 1, 1),
+                tky_ui_icon_resize_rgba(1, 1, invalid.as_ptr(), 1, 1),
+                tky_ui_icon_resize_png(null, 0, 1, null),
+                tky_ui_icon_resize_png(null, 1, 1, null),
+                tky_ui_icon_resize_png(c"".as_ptr(), 1, 1, c"".as_ptr()),
+            ] {
+                assert_eq!(result, ERR_INVALID);
+            }
+        }
     }
 }

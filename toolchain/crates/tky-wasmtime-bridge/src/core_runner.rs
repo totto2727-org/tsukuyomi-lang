@@ -2845,3 +2845,56 @@ fn read_os_uid() -> i64 {
         0
     }
 }
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn selects_only_unambiguous_function_exports() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = crate::engine::build_engine()?;
+        let module = Module::new(
+            &engine,
+            r#"(module (memory (export "memory") 1)
+            (func (export "main")) (func (export "tky_entry_tests")))"#,
+        )?;
+        assert_eq!(resolve_entry_name(&module, "")?, "tky_entry_tests");
+        assert_eq!(resolve_entry_name(&module, "main")?, "main");
+        assert!(resolve_entry_name(&module, "memory").is_err());
+        let unique = Module::new(&engine, r#"(module (func (export "tky_fn_p1_main")))"#)?;
+        assert_eq!(resolve_entry_name(&unique, "")?, "tky_fn_p1_main");
+        let ambiguous = Module::new(
+            &engine,
+            r#"(module (func (export "tky_fn_p1_main")) (func (export "tky_fn_p2_main")))"#,
+        )?;
+        assert!(resolve_entry_name(&ambiguous, "").is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_metadata_and_recursive_removal_preserve_link_targets() -> io::Result<()> {
+        use std::fs;
+        let prefix = std::env::temp_dir().join("tky-core-XXXXXX");
+        let root = std::path::PathBuf::from(mkdtemp_path(&prefix.to_string_lossy())?);
+        let dir = root.join("nested");
+        let target = root.join("payload");
+        let link = dir.join("link");
+        fs::create_dir(&dir)?;
+        fs::write(&target, b"abc")?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        assert_eq!(metadata_to_i64_array(fs::metadata(&dir))[1], 2);
+        assert_eq!(metadata_to_i64_array(fs::symlink_metadata(&link))[1], 3);
+        let path = target.to_string_lossy();
+        assert!(chmod_path(&path, -1).is_err());
+        chmod_path(&path, 0o600)?;
+        let meta = metadata_to_i64_array(fs::metadata(&target));
+        assert_eq!(&meta[..3], &[1, 1, 3]);
+        assert_eq!(meta[7] & 0o777, 0o600);
+        remove_all_no_follow(&dir)?;
+        assert_eq!(fs::read(&target)?, b"abc");
+        assert_eq!(metadata_to_i64_array(fs::metadata(&link)), [0; 9]);
+        remove_all_no_follow(&dir)?;
+        remove_all_no_follow(&root)
+    }
+}

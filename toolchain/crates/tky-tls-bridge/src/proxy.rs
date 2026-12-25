@@ -36,21 +36,11 @@ impl ResolvedProxy {
         let parsed = Url::parse(trimmed).map_err(|e| {
             BridgeError::new(ErrorKind::ProxyError, format!("invalid proxy URL: {e}"))
         })?;
-        let scheme = parsed.scheme().to_ascii_lowercase();
-        if scheme != "http" && scheme != "https" {
-            return Err(BridgeError::new(
-                ErrorKind::ProxyError,
-                format!("unsupported proxy scheme: {scheme}"),
-            ));
-        }
-        let host = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| BridgeError::new(ErrorKind::ProxyError, "proxy URL missing host"))?
-            .to_string();
-        let port = parsed
-            .port()
-            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let origin = Origin::from_url(&parsed)
+            .map_err(|err| BridgeError::new(ErrorKind::ProxyError, err.message()))?;
+        let scheme = origin.scheme();
+        let host = origin.host().to_owned();
+        let port = origin.port();
         let auth_header = if !parsed.username().is_empty() || parsed.password().is_some() {
             let user = parsed.username();
             let pass = parsed.password().unwrap_or("");
@@ -112,7 +102,7 @@ fn strip_ipv6_brackets(host: &str) -> &str {
 }
 
 pub fn matches_no_proxy(no_proxy: &str, origin: &Origin) -> bool {
-    let target_host = strip_ipv6_brackets(origin.host()).to_ascii_lowercase();
+    let target_host = strip_ipv6_brackets(origin.host());
     let target_port = origin.port();
     for raw_entry in no_proxy.split(',') {
         let entry = raw_entry.trim().to_ascii_lowercase();
@@ -143,7 +133,10 @@ pub fn matches_no_proxy(no_proxy: &str, origin: &Origin) -> bool {
             && target_ip == pat_ip
         {
             return true;
-        } else if target_host.ends_with(&format!(".{clean_pat}")) {
+        } else if target_host
+            .strip_suffix(clean_pat)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+        {
             return true;
         }
     }
@@ -553,6 +546,16 @@ async fn handle_proxy_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_and_bypass_share_normalized_origins() {
+        let proxy = ResolvedProxy::from_url("https://EXAMPLE.org").unwrap();
+        assert_eq!((proxy.host(), proxy.port()), ("example.org", 443));
+        assert!(ResolvedProxy::from_url("file:///local").is_err());
+        let origin = Origin::from_url(&Url::parse("http://a.EXAMPLE.org").unwrap()).unwrap();
+        assert!(matches_no_proxy("EXAMPLE.org:80", &origin));
+        assert!(!matches_no_proxy("example.org:443, ample.org", &origin));
+    }
 
     #[tokio::test]
     async fn connect_limit_includes_status_and_final_blank_line() {

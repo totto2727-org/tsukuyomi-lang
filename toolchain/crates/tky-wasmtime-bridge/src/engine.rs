@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use wasmtime::{Config, Engine, Module};
 
 pub const DEFAULT_FUEL_YIELD_INTERVAL: u64 = 10_000;
@@ -94,12 +93,9 @@ pub fn build_engine() -> Result<Engine, BridgeError> {
 }
 
 pub fn compute_sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    tky_crypto_bridge::dispatch(1, bytes, &[], &[], 0)
+        .try_into()
+        .expect("SHA-256 provider must return 32 bytes")
 }
 
 pub fn sha256_hex(digest: &[u8; 32]) -> String {

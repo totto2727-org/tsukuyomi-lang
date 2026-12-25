@@ -14,7 +14,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio_rustls::TlsConnector;
@@ -32,68 +32,27 @@ use crate::security::{
 };
 use crate::tls_roots::{TlsClientOptions, build_root_store, client_config_with_roots};
 
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
-pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 30_000;
-pub const DEFAULT_MAX_REDIRECTS: u32 = 10;
-pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+// The binary request carries explicit policy values from std/http_tls.
+#[derive(Debug, Clone)]
 pub struct HttpSendRequest {
     pub method: String,
     pub url: String,
-    #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    #[serde(default)]
     pub body: String,
-    #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
-    #[serde(default = "default_total_timeout_ms")]
     pub total_timeout_ms: u64,
-    #[serde(default = "default_max_redirects")]
     pub max_redirects: u32,
-    #[serde(default = "default_max_response_body_bytes")]
     pub max_response_body_bytes: usize,
-    #[serde(default = "default_true")]
     pub allow_http2: bool,
-    #[serde(default)]
     pub ca_cert_pem: Option<String>,
-    #[serde(default)]
     pub ssl_cert_file: Option<String>,
-    #[serde(default)]
     pub ssl_cert_dir: Option<String>,
-    #[serde(default)]
     pub http_proxy: Option<String>,
-    #[serde(default)]
     pub https_proxy: Option<String>,
-    #[serde(default)]
     pub no_proxy: Option<String>,
-    #[serde(default)]
     pub ignore_env_proxy: bool,
-    #[serde(default)]
     pub pool_key: Option<String>,
-    #[serde(default)]
     pub h2_config: Option<Http2HardeningConfig>,
-}
-
-fn default_connect_timeout_ms() -> u64 {
-    DEFAULT_CONNECT_TIMEOUT_MS
-}
-
-fn default_total_timeout_ms() -> u64 {
-    DEFAULT_TOTAL_TIMEOUT_MS
-}
-
-fn default_max_redirects() -> u32 {
-    DEFAULT_MAX_REDIRECTS
-}
-
-fn default_max_response_body_bytes() -> usize {
-    DEFAULT_MAX_RESPONSE_BODY_BYTES
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -528,29 +487,6 @@ fn version_code_to_str(code: u8) -> &'static str {
     }
 }
 
-fn copy_response_headers_vec(headers: &HeaderMap) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::with_capacity(headers.len());
-    for (name, val) in headers {
-        let key = name.as_str().to_ascii_lowercase();
-        let v = String::from_utf8_lossy(val.as_bytes()).into_owned();
-        if let Some((_, existing)) = out.iter_mut().find(|(k, _)| k == &key) {
-            existing.push_str(", ");
-            existing.push_str(&v);
-        } else {
-            out.push((key, v));
-        }
-    }
-    out
-}
-
-fn headers_vec_to_btree(src: Vec<(String, String)>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in src {
-        out.insert(k, v);
-    }
-    out
-}
-
 fn ensure_host_header(headers: &mut HeaderMap, origin: &Origin) {
     if headers.contains_key(http::header::HOST) {
         return;
@@ -642,7 +578,7 @@ pub fn execute_http_send(req: HttpSendRequest) -> Result<HttpSendResponse, Bridg
         http_version: version_code_to_str(raw.http_version_code).to_string(),
         final_url: raw.final_url,
         redirect_count: raw.redirect_count,
-        headers: headers_vec_to_btree(raw.headers),
+        headers: raw.headers.into_iter().collect(),
         body: String::from_utf8_lossy(&raw.body).into_owned(),
     })
 }
@@ -727,7 +663,7 @@ async fn send_with_redirects(
             .map_err(|e| classify_hyper_error(&e))?;
         let status = resp.status();
         let http_version_code = http_version_code(resp.version());
-        let resp_headers = copy_response_headers_vec(resp.headers());
+        let resp_headers = crate::headers_to_vec(resp.headers());
 
         if is_redirect_status(status)
             && let Some(loc_val) = resp.headers().get(http::header::LOCATION)

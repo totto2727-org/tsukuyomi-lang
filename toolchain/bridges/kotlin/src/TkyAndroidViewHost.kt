@@ -165,10 +165,15 @@ object HeadlessAndroidViewFactory : TkyPlatformViewFactory {
     }
 }
 
+// The renderer only depends on the platform interface. The compatibility
+// constructor below keeps existing JVM callers on the headless factory.
 class TkyAndroidViewHost(
-    private val factory: TkyPlatformViewFactory = HeadlessAndroidViewFactory,
+    private val factory: TkyPlatformViewFactory,
     var onEvent: ((TkyHostEvent) -> Unit)? = null,
 ) {
+    constructor(onEvent: ((TkyHostEvent) -> Unit)? = null) :
+        this(HeadlessAndroidViewFactory, onEvent)
+
     private val viewsById: MutableMap<Long, TkyPlatformView> = LinkedHashMap()
 
     var rootView: TkyPlatformView? = null
@@ -186,13 +191,13 @@ class TkyAndroidViewHost(
         view.text = node.text
         view.layout(node.frame.left, node.frame.top, node.frame.right, node.frame.bottom)
         view.setOnClickListener { id ->
-            onEvent?.invoke(TkyHostEvent.Click(id))
+            if (viewsById[id] === view) onEvent?.invoke(TkyHostEvent.Click(id))
         }
         view.setOnTextChangedListener { id, newText ->
-            onEvent?.invoke(TkyHostEvent.TextChanged(id, newText))
+            if (viewsById[id] === view) onEvent?.invoke(TkyHostEvent.TextChanged(id, newText))
         }
         view.setOnKeyDownListener { id, keyCode, keyLabel ->
-            onEvent?.invoke(TkyHostEvent.KeyDown(id, keyCode, keyLabel))
+            if (viewsById[id] === view) onEvent?.invoke(TkyHostEvent.KeyDown(id, keyCode, keyLabel))
         }
         viewsById[node.id] = view
         for (childNode in node.children) {
@@ -261,12 +266,12 @@ class TkyAndroidViewHost(
 
     fun teardown() {
         val allViews = viewsById.values.toList().asReversed()
+        viewsById.clear()
+        rootView = null
         for (view in allViews) {
             view.removeAllChildren()
             view.detach()
         }
-        viewsById.clear()
-        rootView = null
     }
 
     companion object {

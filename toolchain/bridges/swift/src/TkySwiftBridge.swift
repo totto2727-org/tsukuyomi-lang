@@ -141,36 +141,6 @@ public final class TkySwiftSlab: @unchecked Sendable {
                 message: "invalid IBSL v1 slab"
             )
         }
-        guard info.raw_addr % 64 == 0 else {
-            throw TkyTypedError(
-                tag: TkyTypedError.swiftBridgeErrorTag,
-                message: "IBSL v1 slab header is not 64-byte aligned (addr=\(info.raw_addr))"
-            )
-        }
-        guard info.data_addr == info.raw_addr &+ 64 else {
-            throw TkyTypedError(
-                tag: TkyTypedError.swiftBridgeErrorTag,
-                message: "IBSL v1 slab payload offset mismatch (raw=\(info.raw_addr), data=\(info.data_addr))"
-            )
-        }
-        guard info.version == 1 && info.elem_size == 8 else {
-            throw TkyTypedError(
-                tag: TkyTypedError.swiftBridgeErrorTag,
-                message: "unsupported IBSL version/elem_size (\(info.version)/\(info.elem_size))"
-            )
-        }
-        guard info.len <= UInt64(Int.max) else {
-            throw TkyTypedError(
-                tag: TkyTypedError.swiftBridgeErrorTag,
-                message: "IBSL v1 slab length exceeds Int.max"
-            )
-        }
-        guard info.raw_base != nil && info.data_ptr != nil else {
-            throw TkyTypedError(
-                tag: TkyTypedError.swiftBridgeErrorTag,
-                message: "IBSL v1 slab returned null base or payload pointer"
-            )
-        }
         return info
     }
 

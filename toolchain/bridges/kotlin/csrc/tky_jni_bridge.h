@@ -14,7 +14,7 @@ extern "C" {
 
 /* ---- Cancellation Token ---- */
 
-typedef struct TkyJniCancelToken TkyJniCancelToken;
+typedef struct TkyForeignCancelToken TkyJniCancelToken;
 
 TkyJniCancelToken* tky_jni_cancel_token_new(void);
 TkyJniCancelToken* tky_jni_cancel_token_from_fiber(TkyFiberCtx* ctx);
@@ -46,7 +46,7 @@ void tky_jni_cont_handle_free(TkyJniContHandle* handle);
 
 /* ---- Fiber / Thread Awaiter (C calling Kotlin suspend) ---- */
 
-typedef struct TkyJniAwaiter TkyJniAwaiter;
+typedef struct TkyForeignAwaiter TkyJniAwaiter;
 
 TkyJniAwaiter* tky_jni_awaiter_new(TkyFiberCtx* ctx);
 TkyJniContinuation tky_jni_awaiter_continuation(TkyJniAwaiter* awaiter);

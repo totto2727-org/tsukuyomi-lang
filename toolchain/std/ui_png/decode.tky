@@ -1,0 +1,115 @@
+-- Decode non-interlaced eight-bit images. Keep decompression bounded by IHDR.
+pub(all) record Image {
+  width : Int,
+  height : Int,
+  rgba : MutableBuffer
+}
+
+fn be32 : MutableBuffer -> Int -> Int with { Mut }
+fn be32 b i =
+  @mutableBuffer.byteAtOr b i 0 * 16777216 + @mutableBuffer.byteAtOr b (i + 1) 0 * 65536 + @mutableBuffer.byteAtOr b (i + 2) 0 * 256 + @mutableBuffer.byteAtOr b (i + 3) 0
+
+fn absolute : Int -> Int
+fn absolute x = if x < 0 then 0 - x else x
+
+fn predictor : Int -> Int -> Int -> Int -> Int
+fn predictor mode a b c =
+  if mode == 0 then 0
+  else if mode == 1 then a
+  else if mode == 2 then b
+  else if mode == 3 then (a + b) / 2
+  else
+    let pa = absolute (b - c)
+    let pb = absolute (a - c)
+    let pc = absolute (a + b - 2 * c)
+    if pa <= pb && pa <= pc then a else if pb <= pc then b else c
+
+fn row : Array Int -> MutableBuffer -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn row raw out mode stride channels start x =
+  if x >= stride then ()
+  else
+    let i = @mutableBuffer.len out
+    let a = if x < channels then 0 else @mutableBuffer.byteAtOr out (i - channels) 0
+    let b = if i < stride then 0 else @mutableBuffer.byteAtOr out (i - stride) 0
+    let c = if i < stride || x < channels then 0 else @mutableBuffer.byteAtOr out (i - stride - channels) 0
+    let _ = @mutableBuffer.pushByte out ((@array.getOr raw (start + x) 0 + predictor mode a b c) % 256)
+    row raw out mode stride channels start (x + 1)
+
+fn rows : Array Int -> MutableBuffer -> Int -> Int -> Int -> Bool with { Mut }
+fn rows raw out stride channels i =
+  if i >= @array.len raw then true
+  else
+    let mode = @array.getOr raw i 255
+    if mode > 4 then false
+    else
+      let _ = row raw out mode stride channels (i + 1) 0
+      rows raw out stride channels (i + stride + 1)
+
+fn expand : MutableBuffer -> MutableBuffer -> MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> Bool with { Mut }
+fn expand src dst palette alpha color channels i =
+  if i >= @mutableBuffer.len src then true
+  else
+    let v = @mutableBuffer.byteAtOr src i 0
+    if color == 3 && v * 3 + 2 >= @mutableBuffer.len palette then false
+    else
+      let r = if color == 3 then @mutableBuffer.byteAtOr palette (v * 3) 0 else v
+      let g = if color == 3 then @mutableBuffer.byteAtOr palette (v * 3 + 1) 0 else if color == 2 then @mutableBuffer.byteAtOr src (i + 1) 0 else v
+      let b = if color == 3 then @mutableBuffer.byteAtOr palette (v * 3 + 2) 0 else if color == 2 then @mutableBuffer.byteAtOr src (i + 2) 0 else v
+      let a = if color == 3 then @mutableBuffer.byteAtOr alpha v 255 else if color == 4 then @mutableBuffer.byteAtOr src (i + 1) 0 else 255
+      let _ = @mutableBuffer.pushByte dst r
+      let _ = @mutableBuffer.pushByte dst g
+      let _ = @mutableBuffer.pushByte dst b
+      let _ = @mutableBuffer.pushByte dst a
+      expand src dst palette alpha color channels (i + channels)
+
+fn inflate : MutableBuffer -> MutableBuffer -> MutableBuffer -> Int -> Int -> Int -> @option.Option Image with { Mut }
+fn inflate data palette alpha width height color =
+  let channels = if color == 6 then 4 else if color == 2 then 3 else if color == 4 then 2 else if color == 0 || color == 3 then 1 else 0
+  let cmf = @mutableBuffer.byteAtOr data 0 0
+  let flg = @mutableBuffer.byteAtOr data 1 0
+  let stride = width * channels
+  let n = height * (stride + 1)
+  if channels == 0 || cmf % 16 != 8 || cmf > 127 || (cmf * 256 + flg) % 31 != 0 || (flg / 32) % 2 != 0 then None
+  else
+    match @compress.deflateDecompressWithPosAndLimit (@binary.bytesFromBuffer data) 2 n with
+      | Err _ -> None
+      | Ok pair ->
+        let (raw, pos) = pair
+        if @array.len raw != n || pos + 4 != @mutableBuffer.len data || @binary.adler32 raw != be32 data pos then None
+        else
+          let pixels = @mutableBuffer.withCapacity (height * stride)
+          if not (rows raw pixels stride channels 0) then None
+          else if color == 6 then Some (Image { width = width, height = height, rgba = pixels })
+          else
+            let out = @mutableBuffer.withCapacity (width * height * 4)
+            if expand pixels out palette alpha color channels 0 then Some (Image { width = width, height = height, rgba = out }) else None
+
+fn chunks : MutableBuffer -> MutableBuffer -> MutableBuffer -> MutableBuffer -> Int -> @option.Option Image with { Mut }
+fn chunks src data palette alpha i =
+  let end = i + 8 + be32 src i
+  let tag = be32 src (i + 4)
+  if end + 4 > @mutableBuffer.len src then None
+  else
+    let part = @mutableBuffer.withCapacity (end - i - 4)
+    let _ = copyRange src part (i + 4) end
+    if @binary.crc32Buffer part != be32 src end then None
+    else if tag == 1229472850 then
+      if i != 8 || end != 29 then None
+      else chunks src data palette alpha (end + 4)
+    else if tag == 1229278788 then
+      if end != i + 8 || @mutableBuffer.len palette % 3 != 0 then None
+      else inflate data palette alpha (be32 src 16) (be32 src 20) (@mutableBuffer.byteAtOr src 25 255)
+    else
+      let _ = if tag == 1229209940 then copyRange src data (i + 8) end else ()
+      let _ = if tag == 1347179589 then copyRange src palette (i + 8) end else ()
+      let _ = if tag == 1951551059 then copyRange src alpha (i + 8) end else ()
+      chunks src data palette alpha (end + 4)
+
+pub fn decode : MutableBuffer -> @option.Option Image with { Mut }
+pub fn decode src =
+  let width = be32 src 16
+  let height = be32 src 20
+  if @mutableBuffer.len src < 45 || be32 src 0 != 2303741511 || be32 src 4 != 218765834 || be32 src 12 != 1229472850 then None
+  else if width < 1 || width > 8192 || height < 1 || height > 8192 || width * height > 4194304 then None
+  else if @mutableBuffer.byteAtOr src 24 0 != 8 || be32 src 25 % 16777216 != 0 then None
+  else chunks src (@mutableBuffer.new ()) (@mutableBuffer.new ()) (@mutableBuffer.new ()) 8

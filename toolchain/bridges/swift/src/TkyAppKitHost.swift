@@ -175,19 +175,13 @@ public final class TkyAppKitHost {
                 message: "layout frame slab length must be a multiple of 5 (got \(buf.count))"
             )
         }
-        var frames: [TkyLayoutFrame] = []
-        frames.reserveCapacity(buf.count / 5)
-        var i = 0
-        while i < buf.count {
+        for i in stride(from: 0, to: buf.count, by: 5) {
             let nodeId = UInt64(bitPattern: buf[i])
-            let x = Double(buf[i + 1])
-            let y = Double(buf[i + 2])
-            let width = Double(buf[i + 3])
-            let height = Double(buf[i + 4])
-            frames.append(TkyLayoutFrame(nodeId: nodeId, x: x, y: y, width: width, height: height))
-            i += 5
+            viewsById[nodeId]?.frame = NSRect(
+                x: Double(buf[i + 1]), y: Double(buf[i + 2]),
+                width: Double(buf[i + 3]), height: Double(buf[i + 4])
+            )
         }
-        updateFrames(frames)
     }
 
     public func view(for nodeId: UInt64) -> TkyHostedNSView? {

@@ -356,8 +356,8 @@ pub fn read_str_obj<T: 'static>(
     memory: Memory,
     obj_ptr: u32,
 ) -> Result<String, BridgeError> {
-    let len = read_u32_le(store.as_context(), memory, obj_ptr.wrapping_add(16))?;
-    read_wasm_str(store.as_context(), memory, obj_ptr.wrapping_add(20), len)
+    let len = read_u32_le(store.as_context(), memory, offset(obj_ptr, 16)?)?;
+    read_wasm_str(store.as_context(), memory, offset(obj_ptr, 20)?, len)
 }
 
 pub fn read_mutable_buffer_bytes<T: 'static>(
@@ -368,8 +368,8 @@ pub fn read_mutable_buffer_bytes<T: 'static>(
     if buf_ptr == 0 {
         return Ok(Vec::new());
     }
-    let len = read_u32_le(store.as_context(), memory, buf_ptr.wrapping_add(16))?;
-    let data_ptr = read_u32_le(store.as_context(), memory, buf_ptr.wrapping_add(24))?;
+    let len = read_u32_le(store.as_context(), memory, offset(buf_ptr, 16)?)?;
+    let data_ptr = read_u32_le(store.as_context(), memory, offset(buf_ptr, 24)?)?;
     if len == 0 || data_ptr == 0 {
         return Ok(Vec::new());
     }
@@ -382,7 +382,7 @@ pub fn read_val<T: 'static>(
     ptr: u32,
 ) -> Result<TkyVal, BridgeError> {
     let tag = read_u32_le(store.as_context(), memory, ptr)?;
-    let val = read_i64_le(store.as_context(), memory, ptr.wrapping_add(8))?;
+    let val = read_i64_le(store.as_context(), memory, offset(ptr, 8)?)?;
     Ok(TkyVal { tag, val })
 }
 
@@ -393,8 +393,8 @@ pub fn write_val<T: 'static>(
     v: TkyVal,
 ) -> Result<(), BridgeError> {
     write_u32_le(store, memory, ptr, v.tag)?;
-    write_u32_le(store, memory, ptr.wrapping_add(4), 0)?;
-    write_i64_le(store, memory, ptr.wrapping_add(8), v.val)?;
+    write_u32_le(store, memory, offset(ptr, 4)?, 0)?;
+    write_i64_le(store, memory, offset(ptr, 8)?, v.val)?;
     Ok(())
 }
 
@@ -409,7 +409,7 @@ pub fn is_ctx_cancelled<T: 'static>(
     let flag = read_i32_le(
         store.as_context(),
         memory,
-        ctx_ptr.wrapping_add(TKY_CTX_CANCELLED_OFFSET as u32),
+        offset(ctx_ptr, TKY_CTX_CANCELLED_OFFSET as u32)?,
     )?;
     Ok(flag != 0)
 }
@@ -458,10 +458,10 @@ pub async fn alloc_wasm_mut_buf_bytes<T: Send + 'static>(
         .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_mut_buf_new trapped: {e}")))?
         as u32;
     if !bytes.is_empty() {
-        let data_ptr = read_u32_le(store.as_context(), rt.memory, buf_ptr.wrapping_add(24))?;
+        let data_ptr = read_u32_le(store.as_context(), rt.memory, offset(buf_ptr, 24)?)?;
         write_wasm_bytes(store, rt.memory, data_ptr, bytes)?;
     }
-    write_u32_le(store, rt.memory, buf_ptr.wrapping_add(16), len_i32 as u32)?;
+    write_u32_le(store, rt.memory, offset(buf_ptr, 16)?, len_i32 as u32)?;
     Ok(buf_ptr)
 }
 
@@ -505,7 +505,7 @@ pub async fn encode_i64_array<T: Send + 'static>(
         .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_arr_alloc trapped: {e}")))?
         as u32;
     if !items.is_empty() {
-        let data_ptr = read_u32_le(store.as_context(), rt.memory, arr_ptr.wrapping_add(24))?;
+        let data_ptr = read_u32_le(store.as_context(), rt.memory, offset(arr_ptr, 24)?)?;
         for (idx, &item) in items.iter().enumerate() {
             write_val(
                 store,
@@ -518,7 +518,7 @@ pub async fn encode_i64_array<T: Send + 'static>(
             )?;
         }
     }
-    write_u32_le(store, rt.memory, arr_ptr.wrapping_add(16), len_i32 as u32)?;
+    write_u32_le(store, rt.memory, offset(arr_ptr, 16)?, len_i32 as u32)?;
     Ok(arr_ptr)
 }
 
@@ -540,7 +540,7 @@ pub async fn encode_str_array<T: Send + 'static>(
         .map_err(|e| BridgeError::runtime_trap(format!("tky_wasm_arr_alloc trapped: {e}")))?
         as u32;
     if !encoded.is_empty() {
-        let data_ptr = read_u32_le(store.as_context(), rt.memory, arr_ptr.wrapping_add(24))?;
+        let data_ptr = read_u32_le(store.as_context(), rt.memory, offset(arr_ptr, 24)?)?;
         for (idx, str_ptr) in encoded.into_iter().enumerate() {
             write_val(
                 store,
@@ -553,7 +553,7 @@ pub async fn encode_str_array<T: Send + 'static>(
             )?;
         }
     }
-    write_u32_le(store, rt.memory, arr_ptr.wrapping_add(16), len_i32 as u32)?;
+    write_u32_le(store, rt.memory, offset(arr_ptr, 16)?, len_i32 as u32)?;
     Ok(arr_ptr)
 }
 
@@ -975,6 +975,141 @@ mod decode_tests {
         write_val(&mut ctx, mem, 56, object(32))?;
         assert!(decode_val_to_json(&ctx, mem, object(32), 0).is_err());
         assert!(decode_str_list(&ctx, mem, 32).is_err());
+        Ok(())
+    }
+    #[test]
+    fn guest_memory_boundaries_and_object_offsets() -> Result<(), BridgeError> {
+        let (mut store, mem) = memory();
+        let end = mem.data_size(&store) as u32;
+        let mut ctx = store.as_context_mut();
+        write_i64_le(&mut ctx, mem, end - 8, i64::MIN)?;
+        assert_eq!(read_i64_le(&ctx, mem, end - 8)?, i64::MIN);
+        assert!(write_i64_le(&mut ctx, mem, end - 7, 0).is_err());
+        assert!(read_i64_le(&ctx, mem, end - 7).is_err());
+        assert!(write_u32_le(&mut ctx, mem, end - 3, 0).is_err());
+        assert!(read_u32_le(&ctx, mem, end - 3).is_err());
+        assert!(write_wasm_bytes(&mut ctx, mem, end - 1, &[1, 2]).is_err());
+        assert!(read_wasm_bytes(&ctx, mem, end - 1, 2).is_err());
+        write_wasm_bytes(&mut ctx, mem, end, &[])?;
+        assert!(read_wasm_bytes(&ctx, mem, end, 0)?.is_empty());
+        assert!(read_str_obj(&ctx, mem, u32::MAX).is_err());
+        assert!(read_mutable_buffer_bytes(&ctx, mem, u32::MAX).is_err());
+        assert!(!is_ctx_cancelled(&ctx, mem, 0)?);
+        write_u32_le(
+            &mut ctx,
+            mem,
+            32 + TKY_CTX_CANCELLED_OFFSET as u32,
+            u32::MAX,
+        )?;
+        assert!(is_ctx_cancelled(&ctx, mem, 32)?);
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_tagged_fields_and_preserves_depth_limit() -> Result<(), BridgeError> {
+        let (mut store, mem) = memory();
+        let mut ctx = store.as_context_mut();
+        write_u32_le(&mut ctx, mem, 44, 7)?;
+        write_u32_le(&mut ctx, mem, 48, 2)?;
+        write_val(
+            &mut ctx,
+            mem,
+            56,
+            TkyVal {
+                tag: TKY_TAG_INT,
+                val: -42,
+            },
+        )?;
+        write_val(
+            &mut ctx,
+            mem,
+            72,
+            TkyVal {
+                tag: TKY_TAG_BOOL,
+                val: 1,
+            },
+        )?;
+        for (kind, name) in [
+            (TKY_OBJ_RECORD, "Record"),
+            (TKY_OBJ_ERROR, "Error"),
+            (TKY_OBJ_ADT, "Adt"),
+        ] {
+            write_u32_le(&mut ctx, mem, 40, kind)?;
+            assert_eq!(
+                decode_val_to_json(&ctx, mem, object(32), 0)?,
+                json!({"_kind":name, "_tag":7, "fields":[-42,true]})
+            );
+        }
+        write_u32_le(&mut ctx, mem, 40, TKY_OBJ_TUPLE)?;
+        assert_eq!(
+            decode_val_to_json(&ctx, mem, object(32), 63)?,
+            json!([-42, true])
+        );
+        assert_eq!(
+            decode_val_to_json(&ctx, mem, object(32), 64)?,
+            json!([{"_truncated":true},{"_truncated":true}])
+        );
+        assert_eq!(
+            decode_val_to_json(&ctx, mem, object(0), 0)?,
+            JsonValue::Null
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_strings_and_indirect_buffers_respect_byte_lengths() -> Result<(), BridgeError> {
+        let (mut store, mem) = memory();
+        let mut ctx = store.as_context_mut();
+        write_u32_le(&mut ctx, mem, 48, 3)?;
+        write_wasm_bytes(&mut ctx, mem, 52, "月!".as_bytes())?;
+        assert_eq!(read_str_obj(&ctx, mem, 32)?, "月");
+        assert!(read_mutable_buffer_bytes(&ctx, mem, 0)?.is_empty());
+        assert!(read_mutable_buffer_bytes(&ctx, mem, 32)?.is_empty());
+        write_u32_le(&mut ctx, mem, 56, 52)?;
+        assert_eq!(read_mutable_buffer_bytes(&ctx, mem, 32)?, "月".as_bytes());
+        write_u32_le(&mut ctx, mem, 40, TKY_OBJ_MUTABLE_BUFFER)?;
+        assert_eq!(decode_val_to_json(&ctx, mem, object(32), 0)?, json!("月"));
+        write_u32_le(&mut ctx, mem, 56, u32::MAX)?;
+        assert!(read_mutable_buffer_bytes(&ctx, mem, 32).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn byte_arrays_require_integer_elements_and_valid_extents() -> Result<(), BridgeError> {
+        let (mut store, mem) = memory();
+        let mut ctx = store.as_context_mut();
+        assert!(crypto_bytes(&ctx, mem, 32).is_err());
+        write_u32_le(&mut ctx, mem, 40, TKY_OBJ_ARRAY)?;
+        assert!(crypto_bytes(&ctx, mem, 32)?.is_empty());
+        write_u32_le(&mut ctx, mem, 48, 2)?;
+        write_u32_le(&mut ctx, mem, 56, 80)?;
+        write_val(
+            &mut ctx,
+            mem,
+            80,
+            TkyVal {
+                tag: TKY_TAG_INT,
+                val: 0,
+            },
+        )?;
+        write_val(
+            &mut ctx,
+            mem,
+            96,
+            TkyVal {
+                tag: TKY_TAG_INT,
+                val: 255,
+            },
+        )?;
+        assert_eq!(crypto_bytes(&ctx, mem, 32)?, [0, 255]);
+        for (tag, val) in [(TKY_TAG_INT, -1), (TKY_TAG_INT, 256), (TKY_TAG_BOOL, 1)] {
+            write_val(&mut ctx, mem, 96, TkyVal { tag, val })?;
+            assert!(crypto_bytes(&ctx, mem, 32).is_err());
+        }
+        for len in [4096, u32::MAX] {
+            write_u32_le(&mut ctx, mem, 48, len)?;
+            assert!(crypto_bytes(&ctx, mem, 32).is_err());
+        }
         Ok(())
     }
 }

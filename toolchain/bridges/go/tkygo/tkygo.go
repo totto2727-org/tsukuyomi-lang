@@ -8,6 +8,21 @@ package tkygo
 #include <stdint.h>
 #include <string.h>
 #include "tky_go_bridge.h"
+#if __has_include("../../../crates/tky-runtime/csrc/tky_ibsl.h")
+#include "../../../crates/tky-runtime/csrc/tky_ibsl.h"
+
+static inline int64_t slabCount(const uint8_t *ptr, size_t size) {
+    uint64_t count;
+    return tky_ibsl_bytes(ptr, size, &count) ? (int64_t)count : -1;
+}
+#else
+// Installed compiler distributions contain the Go bridge object, but
+// omit runtime sources. Resolve this symbol at the final C archive link.
+static inline int64_t slabCount(const uint8_t *ptr, size_t size) {
+    TkyGoSlabView view;
+    return tky_go_slab_inspect(ptr, size, &view) ? (int64_t)view.len : -1;
+}
+#endif
 */
 import "C"
 
@@ -296,21 +311,12 @@ func CopyFromCSlab(ptr unsafe.Pointer, n uintptr) ([]int64, error) {
 		return nil, errors.New("invalid IBSL slab: buffer too short")
 	}
 	if n > uintptr(math.MaxInt32) {
-		return nil, errors.New("invalid IBSL slab: buffer exceeds GoBytes limit")
+		return nil, errors.New("invalid IBSL slab: buffer exceeds bridge size limit")
 	}
-	raw := C.GoBytes(ptr, C.int(n))
-	if string(raw[24:28]) != "IBSL" {
-		return nil, errors.New("invalid IBSL slab: bad magic")
-	}
-	ver := binary.LittleEndian.Uint32(raw[28:32])
-	count := binary.LittleEndian.Uint64(raw[32:40])
-	elemSize := binary.LittleEndian.Uint64(raw[40:48])
-	if ver != SlabVersion || elemSize != SlabElemSize {
-		return nil, errors.New("invalid IBSL slab: unsupported version or element size")
-	}
-	maxCount := uint64(len(raw)-SlabHeaderBytes) / SlabElemSize
-	if count > maxCount {
-		return nil, errors.New("invalid IBSL slab: truncated payload")
+	raw := unsafe.Slice((*byte)(ptr), n)
+	count := C.slabCount((*C.uint8_t)(ptr), C.size_t(n))
+	if count < 0 {
+		return nil, errors.New("invalid IBSL slab: header or payload length mismatch")
 	}
 	out := make([]int64, int(count))
 	for i := 0; i < int(count); i++ {

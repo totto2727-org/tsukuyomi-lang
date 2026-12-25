@@ -242,12 +242,31 @@ pub unsafe extern "C" fn tky_wasmtime_run_component_cstr(
         } else {
             unsafe { cstr_to_str(invoke, "invoke") }?
         };
-        let args = if args_json.is_null() {
-            Vec::new()
+        let raw = if args_json.is_null() {
+            "[]"
         } else {
-            parse_string_args_json(unsafe { cstr_to_str(args_json, "args_json") }?)?
+            unsafe { cstr_to_str(args_json, "args_json") }?
         };
-        run_component(path, invoke_expr, args)
+        if raw.trim_start().starts_with('{') {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ComponentArgs {
+                wasi: Vec<String>,
+                wave: Vec<String>,
+            }
+            let args: ComponentArgs = serde_json::from_str(raw).map_err(|e| {
+                BridgeError::invalid_input(format!("invalid component arguments: {e}"))
+            })?;
+            component_runner::run_component_fields(
+                global_engine()?,
+                path,
+                invoke_expr,
+                args.wasi,
+                Some(args.wave),
+            )
+        } else {
+            run_component(path, invoke_expr, parse_string_args_json(raw)?)
+        }
     })();
     match result {
         Ok(resp) => store_tls_json(serialize_json(&resp)),
@@ -638,6 +657,16 @@ mod tests {
         ))?;
         assert_eq!(r_add.output, "42");
         assert_eq!(r_add.live_allocations, 0);
+
+        let fields = runtime.block_on(component_runner::run_invocation(
+            &engine,
+            comp_wat.as_bytes(),
+            "add-ints",
+            vec!["guest argv".into()],
+            Some(vec!["19".into(), "23".into()]),
+        ))?;
+        assert_eq!(fields.output, r_add.output);
+        assert_eq!(fields.result_json, r_add.result_json);
 
         let r_greet = runtime.block_on(component_runner::run_component_bytes_async(
             &engine,

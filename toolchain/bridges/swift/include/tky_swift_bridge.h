@@ -53,8 +53,8 @@ bool tky_swift_slab_inspect(TkyVal slab_val, TkySwiftSlabInfo* out_info);
 /* ---- Bidirectional Continuation & Cancellation C-ABI ---- */
 
 /* Opaque types hide C11 atomics and pthread primitives from Swift's Clang importer. */
-typedef struct TkySwiftCancelToken TkySwiftCancelToken;
-typedef struct TkySwiftAwaiter TkySwiftAwaiter;
+typedef struct TkyForeignCancelToken TkySwiftCancelToken;
+typedef struct TkyForeignAwaiter TkySwiftAwaiter;
 
 TkySwiftCancelToken* tky_swift_cancel_token_new(void);
 TkySwiftCancelToken* tky_swift_cancel_token_from_fiber(TkyFiberCtx* ctx);

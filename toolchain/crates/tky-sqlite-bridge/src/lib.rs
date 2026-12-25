@@ -375,6 +375,41 @@ pub unsafe extern "C" fn tky_sqlite_close_buf(
     unsafe { finish_unit_buf(close_inner(handle), err_buf, err_buf_len) }
 }
 
+// Both return conventions decode the same borrowed inputs. Only the output lifetime differs.
+unsafe fn statement<T: Serialize>(
+    sql: *const c_char,
+    params_json: *const c_char,
+    run: impl FnOnce(&str, &str) -> Result<T, String>,
+) -> Result<String, String> {
+    let sql = unsafe { cstr_to_str(sql, "sql") }?;
+    let params = unsafe { cstr_to_str(params_json, "params_json") }?;
+    run(sql, params).map(|response| serialize_json(&response))
+}
+
+unsafe fn statement_buf(
+    out_json: *mut *mut c_char,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+    run: impl FnOnce() -> Result<String, String>,
+) -> i32 {
+    if out_json.is_null() {
+        unsafe { write_err_buf(err_buf, err_buf_len, "out_json pointer is null") };
+        return STATUS_ERR;
+    }
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    match run() {
+        Ok(resp) => {
+            let ptr = json_to_cstring(resp).into_raw();
+            unsafe { out_json.write(ptr) };
+            STATUS_OK
+        }
+        Err(msg) => {
+            unsafe { write_err_buf(err_buf, err_buf_len, &msg) };
+            STATUS_ERR
+        }
+    }
+}
+
 /// Execute a non-query SQL statement with typed JSON parameters (explicit out-buffer API).
 ///
 /// On success, writes a heap-allocated JSON string (`{"ok":true,"rows_affected":...,"last_insert_id":...}`)
@@ -393,26 +428,12 @@ pub unsafe extern "C" fn tky_sqlite_exec_buf(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
-    if out_json.is_null() {
-        unsafe { write_err_buf(err_buf, err_buf_len, "out_json pointer is null") };
-        return STATUS_ERR;
-    }
-    unsafe { out_json.write(std::ptr::null_mut()) };
-    let result = (|| {
-        let sql_str = unsafe { cstr_to_str(sql, "sql") }?;
-        let params_str = unsafe { cstr_to_str(params_json, "params_json") }?;
-        exec_inner(handle, sql_str, params_str)
-    })();
-    match result {
-        Ok(resp) => {
-            let ptr = json_to_cstring(serialize_json(&resp)).into_raw();
-            unsafe { out_json.write(ptr) };
-            STATUS_OK
-        }
-        Err(msg) => {
-            unsafe { write_err_buf(err_buf, err_buf_len, &msg) };
-            STATUS_ERR
-        }
+    unsafe {
+        statement_buf(out_json, err_buf, err_buf_len, || {
+            statement(sql, params_json, |sql, params| {
+                exec_inner(handle, sql, params)
+            })
+        })
     }
 }
 
@@ -434,26 +455,12 @@ pub unsafe extern "C" fn tky_sqlite_query_buf(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> i32 {
-    if out_json.is_null() {
-        unsafe { write_err_buf(err_buf, err_buf_len, "out_json pointer is null") };
-        return STATUS_ERR;
-    }
-    unsafe { out_json.write(std::ptr::null_mut()) };
-    let result = (|| {
-        let sql_str = unsafe { cstr_to_str(sql, "sql") }?;
-        let params_str = unsafe { cstr_to_str(params_json, "params_json") }?;
-        query_inner(handle, sql_str, params_str)
-    })();
-    match result {
-        Ok(resp) => {
-            let ptr = json_to_cstring(serialize_json(&resp)).into_raw();
-            unsafe { out_json.write(ptr) };
-            STATUS_OK
-        }
-        Err(msg) => {
-            unsafe { write_err_buf(err_buf, err_buf_len, &msg) };
-            STATUS_ERR
-        }
+    unsafe {
+        statement_buf(out_json, err_buf, err_buf_len, || {
+            statement(sql, params_json, |sql, params| {
+                query_inner(handle, sql, params)
+            })
+        })
     }
 }
 
@@ -555,15 +562,12 @@ pub unsafe extern "C" fn tky_sqlite_exec(
     sql: *const c_char,
     params_json: *const c_char,
 ) -> *const c_char {
-    let result = (|| {
-        let sql_str = unsafe { cstr_to_str(sql, "sql") }?;
-        let params_str = unsafe { cstr_to_str(params_json, "params_json") }?;
-        exec_inner(handle, sql_str, params_str)
-    })();
-    match result {
-        Ok(resp) => store_tls_json(serialize_json(&resp)),
-        Err(msg) => store_tls_json(error_json(&msg)),
-    }
+    let result = unsafe {
+        statement(sql, params_json, |sql, params| {
+            exec_inner(handle, sql, params)
+        })
+    };
+    store_tls_json(result.unwrap_or_else(|msg| error_json(&msg)))
 }
 
 /// Execute a query SQL statement with typed JSON parameters (TLS-envelope API).
@@ -578,15 +582,12 @@ pub unsafe extern "C" fn tky_sqlite_query(
     sql: *const c_char,
     params_json: *const c_char,
 ) -> *const c_char {
-    let result = (|| {
-        let sql_str = unsafe { cstr_to_str(sql, "sql") }?;
-        let params_str = unsafe { cstr_to_str(params_json, "params_json") }?;
-        query_inner(handle, sql_str, params_str)
-    })();
-    match result {
-        Ok(resp) => store_tls_json(serialize_json(&resp)),
-        Err(msg) => store_tls_json(error_json(&msg)),
-    }
+    let result = unsafe {
+        statement(sql, params_json, |sql, params| {
+            query_inner(handle, sql, params)
+        })
+    };
+    store_tls_json(result.unwrap_or_else(|msg| error_json(&msg)))
 }
 
 /// Execute `BEGIN IMMEDIATE` on the given connection handle (TLS-envelope API).
@@ -641,6 +642,20 @@ mod tests {
         cstr.to_str()
             .map(ToOwned::to_owned)
             .map_err(|e| format!("non-UTF8 buffer: {e}"))
+    }
+
+    #[test]
+    fn null_response_is_distinct_from_invalid_json() {
+        assert_eq!(
+            parse_tls_ptr(std::ptr::null()).err().as_deref(),
+            Some("TLS pointer was null")
+        );
+        assert_eq!(
+            take_out_json(std::ptr::null_mut()).err().as_deref(),
+            Some("out_json pointer was null")
+        );
+        assert!(parse_tls_ptr(c"invalid".as_ptr()).is_err());
+        assert!(take_out_json(c"invalid".to_owned().into_raw()).is_err());
     }
 
     fn parse_tls_ptr(ptr: *const c_char) -> Result<JsonValue, String> {
@@ -1126,6 +1141,16 @@ mod tests {
             json!({"ok": true})
         );
         Ok(())
+    }
+
+    #[test]
+    fn error_buffers_preserve_utf8_boundaries_and_escape_nuls() {
+        let mut buf = [1; 4];
+        unsafe { write_err_buf(buf.as_mut_ptr(), buf.len(), "x日") };
+        assert_eq!(read_cstr_buf(&buf).unwrap(), "x");
+        unsafe { write_err_buf(buf.as_mut_ptr(), buf.len(), "x\0y") };
+        assert_eq!(read_cstr_buf(&buf).unwrap(), "x y");
+        assert_eq!(json_to_cstring("x\0y".into()).to_bytes(), br"x\u0000y");
     }
 
     #[test]

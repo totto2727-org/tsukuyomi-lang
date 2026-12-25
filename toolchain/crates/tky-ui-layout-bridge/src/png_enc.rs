@@ -275,4 +275,12 @@ mod tests {
         assert!(RgbaFrame::try_new(0, 4, &[]).is_none());
         assert!(RgbaFrame::try_new(2, 2, &[0u8; 15]).is_none());
     }
+
+    #[test]
+    fn empty_stored_stream_has_final_block_and_adler_one() {
+        assert_eq!(
+            super::encode_zlib_stored(&[]),
+            [120, 1, 1, 0, 0, 255, 255, 0, 0, 0, 1]
+        );
+    }
 }

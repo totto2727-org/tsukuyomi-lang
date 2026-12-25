@@ -5,15 +5,10 @@
 #include "tky_jni_bridge.h"
 
 #include <limits.h>
-#include <pthread.h>
+#include "tky_foreign.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define TKY_IBSL_HEADER_BYTES 64U
-#define TKY_IBSL_ALIGN_BYTES 64U
-#define TKY_IBSL_VERSION_V1 1U
-#define TKY_IBSL_MAX_LEN ((uint64_t)((INT64_MAX - (int64_t)TKY_IBSL_HEADER_BYTES) / (int64_t)sizeof(int64_t)))
 
 /* ---- Global JavaVM and Cached Callback Method IDs ---- */
 
@@ -155,33 +150,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
 /* ---- IBSL v1 Slab Validation ---- */
 
 TkySlab* tky_jni_validate_slab_handle(jlong handle) {
-    if (handle == 0) {
-        return NULL;
-    }
-    uintptr_t addr = (uintptr_t)(uint64_t)handle;
-    if ((addr % TKY_IBSL_ALIGN_BYTES) != 0) {
-        return NULL;
-    }
-    TkySlab* slab = (TkySlab*)addr;
-    if (slab->hdr.kind != TKY_OBJ_SLAB) {
-        return NULL;
-    }
-    if (memcmp(slab->magic, "IBSL", 4) != 0) {
-        return NULL;
-    }
-    if (slab->version != TKY_IBSL_VERSION_V1) {
-        return NULL;
-    }
-    if (slab->elem_size != sizeof(int64_t)) {
-        return NULL;
-    }
-    if (slab->len > TKY_IBSL_MAX_LEN) {
-        return NULL;
-    }
-    if ((((uintptr_t)slab->data) % TKY_IBSL_ALIGN_BYTES) != 0) {
-        return NULL;
-    }
-    return slab;
+    return tky_foreign_slab((void*)(uintptr_t)handle);
 }
 
 static TkyVal tky_jni_string_to_val(JNIEnv* env, jstring jstr) {
@@ -240,81 +209,8 @@ static TkyVal tky_jni_wrap_error_val(uint32_t error_tag, TkyVal error_val) {
     return err_box;
 }
 
-/* ---- Cancellation Token ---- */
-
-struct TkyJniCancelToken {
-    _Atomic uint64_t rc;
-    _Atomic bool cancelled;
-    pthread_mutex_t fiber_mu;
-    TkyFiberCtx* fiber_ctx;
-};
-
-TkyJniCancelToken* tky_jni_cancel_token_new(void) {
-    return tky_jni_cancel_token_from_fiber(NULL);
-}
-
-TkyJniCancelToken* tky_jni_cancel_token_from_fiber(TkyFiberCtx* ctx) {
-    TkyJniCancelToken* tok = (TkyJniCancelToken*)malloc(sizeof(TkyJniCancelToken));
-    if (tok == NULL) {
-        return NULL;
-    }
-    atomic_init(&tok->rc, 1);
-    atomic_init(&tok->cancelled, false);
-    pthread_mutex_init(&tok->fiber_mu, NULL);
-    tok->fiber_ctx = ctx;
-    return tok;
-}
-
-void tky_jni_cancel_token_retain(TkyJniCancelToken* token) {
-    if (token != NULL) {
-        atomic_fetch_add_explicit(&token->rc, 1, memory_order_relaxed);
-    }
-}
-
-void tky_jni_cancel_token_free(TkyJniCancelToken* token) {
-    if (token == NULL) {
-        return;
-    }
-    if (atomic_fetch_sub_explicit(&token->rc, 1, memory_order_acq_rel) == 1) {
-        pthread_mutex_destroy(&token->fiber_mu);
-        free(token);
-    }
-}
-
-void tky_jni_cancel_token_cancel(TkyJniCancelToken* token) {
-    if (token != NULL) {
-        atomic_store_explicit(&token->cancelled, true, memory_order_release);
-    }
-}
-
-void tky_jni_cancel_token_detach_fiber(TkyJniCancelToken* token) {
-    if (token == NULL) {
-        return;
-    }
-    pthread_mutex_lock(&token->fiber_mu);
-    token->fiber_ctx = NULL;
-    pthread_mutex_unlock(&token->fiber_mu);
-}
-
-bool tky_jni_cancel_token_is_cancelled(const TkyJniCancelToken* token) {
-    if (token == NULL) {
-        return false;
-    }
-    if (atomic_load_explicit(&token->cancelled, memory_order_acquire)) {
-        return true;
-    }
-    TkyJniCancelToken* mut_tok = (TkyJniCancelToken*)token;
-    bool fiber_cancelled = false;
-    pthread_mutex_lock(&mut_tok->fiber_mu);
-    TkyFiberCtx* ctx = mut_tok->fiber_ctx;
-    if (ctx != NULL) {
-        if (atomic_load_explicit(&ctx->cancel_mask_depth, memory_order_acquire) == 0 &&
-            atomic_load_explicit(&ctx->cancelled, memory_order_acquire) != 0) {
-            fiber_cancelled = true;
-        }
-    }
-    pthread_mutex_unlock(&mut_tok->fiber_mu);
-    return fiber_cancelled;
+static void tky_jni_awaiter_on_err(void* data, uint32_t tag, TkyVal value) {
+    tky_foreign_awaiter_on_err(data, tag, tky_jni_wrap_error_val(tag, value));
 }
 
 /* ---- Boxed Continuation Handle ---- */
@@ -361,224 +257,62 @@ static TkyJniContHandle* tky_jni_claim_cont_handle(jlong cont_handle) {
     return h;
 }
 
-/* ---- TkyJniAwaiter (Fiber Deferred or pthread condvar) ---- */
-
-struct TkyJniAwaiter {
-    _Atomic uint64_t rc;
-    _Atomic bool completed;
-    _Atomic bool cont_ref_added;
-    _Atomic bool cont_ref_released;
-    bool use_fiber;
-    TkyFiberCtx* fiber_ctx;
-    TkyVal deferred;
-    pthread_mutex_t mu;
-    pthread_cond_t cv;
-    TkyStatus status;
-    uint32_t error_tag;
-    TkyVal result_val;
-    bool result_consumed;
-    TkyJniCancelToken* cancel_token;
-};
-
-static void tky_jni_awaiter_retain(TkyJniAwaiter* awaiter) {
-    if (awaiter != NULL) {
-        atomic_fetch_add_explicit(&awaiter->rc, 1, memory_order_relaxed);
-    }
+void tky_jni_cancel_token_retain(TkyJniCancelToken* token) {
+    if (token) atomic_fetch_add(&token->refs, 1);
 }
 
-static void tky_jni_awaiter_release(TkyJniAwaiter* awaiter) {
-    if (awaiter == NULL) {
-        return;
-    }
-    if (atomic_fetch_sub_explicit(&awaiter->rc, 1, memory_order_acq_rel) == 1) {
-        tky_release(awaiter->deferred);
-        awaiter->deferred = tky_unit();
-        if (!awaiter->result_consumed) {
-            tky_release(awaiter->result_val);
-            awaiter->result_val = tky_unit();
-            awaiter->result_consumed = true;
-        }
-        if (awaiter->cancel_token != NULL) {
-            tky_jni_cancel_token_free(awaiter->cancel_token);
-            awaiter->cancel_token = NULL;
-        }
-        pthread_cond_destroy(&awaiter->cv);
-        pthread_mutex_destroy(&awaiter->mu);
-        free(awaiter);
-    }
+void tky_jni_cancel_token_detach_fiber(TkyJniCancelToken* token) {
+    tky_foreign_cancel_token_detach_fiber(token, false);
 }
 
-static void tky_jni_awaiter_release_cont_ref_once(TkyJniAwaiter* awaiter) {
-    if (awaiter == NULL) {
-        return;
-    }
-    if (!atomic_load_explicit(&awaiter->cont_ref_added, memory_order_acquire)) {
-        return;
-    }
-    bool expected = false;
-    if (atomic_compare_exchange_strong_explicit(
-            &awaiter->cont_ref_released, &expected, true, memory_order_acq_rel, memory_order_acquire)) {
-        tky_jni_awaiter_release(awaiter);
-    }
+TkyJniCancelToken* tky_jni_cancel_token_new(void) {
+    return tky_foreign_cancel_token_new();
 }
 
-static void tky_jni_awaiter_signal(TkyJniAwaiter* awaiter, TkyStatus status, uint32_t error_tag, TkyVal value) {
-    pthread_mutex_lock(&awaiter->mu);
-    if (atomic_load_explicit(&awaiter->completed, memory_order_relaxed)) {
-        pthread_mutex_unlock(&awaiter->mu);
-        tky_release(value);
-        return;
-    }
-    awaiter->status = status;
-    awaiter->error_tag = error_tag;
-    awaiter->result_val = value;
-    awaiter->result_consumed = false;
-    atomic_store_explicit(&awaiter->completed, true, memory_order_release);
-    bool use_fiber = awaiter->use_fiber;
-    TkyVal deferred = use_fiber ? tky_retain(awaiter->deferred) : tky_unit();
-    if (!use_fiber) {
-        pthread_cond_broadcast(&awaiter->cv);
-    }
-    pthread_mutex_unlock(&awaiter->mu);
-
-    if (use_fiber) {
-        (void)tky_deferred_succeed(deferred, tky_unit());
-        tky_release(deferred);
-    }
+TkyJniCancelToken* tky_jni_cancel_token_from_fiber(TkyFiberCtx* ctx) {
+    return tky_foreign_cancel_token_from_fiber(ctx);
 }
 
-static void tky_jni_awaiter_on_ok(void* user_data, TkyVal value) {
-    TkyJniAwaiter* awaiter = (TkyJniAwaiter*)user_data;
-    if (awaiter == NULL) {
-        tky_release(value);
-        return;
-    }
-    tky_jni_awaiter_signal(awaiter, TKY_DONE_OK, 0, value);
-    tky_jni_awaiter_release_cont_ref_once(awaiter);
+void tky_jni_cancel_token_cancel(TkyJniCancelToken* token) {
+    tky_foreign_cancel_token_cancel(token);
 }
 
-static void tky_jni_awaiter_on_err(void* user_data, uint32_t error_tag, TkyVal error_val) {
-    TkyJniAwaiter* awaiter = (TkyJniAwaiter*)user_data;
-    if (awaiter == NULL) {
-        tky_release(error_val);
-        return;
-    }
-    TkyVal wrapped = tky_jni_wrap_error_val(error_tag, error_val);
-    tky_jni_awaiter_signal(awaiter, TKY_DONE_ERR, error_tag, wrapped);
-    tky_jni_awaiter_release_cont_ref_once(awaiter);
+bool tky_jni_cancel_token_is_cancelled(const TkyJniCancelToken* token) {
+    return tky_foreign_cancel_token_is_cancelled(token);
 }
 
-static void tky_jni_awaiter_on_cancel(void* user_data) {
-    TkyJniAwaiter* awaiter = (TkyJniAwaiter*)user_data;
-    if (awaiter == NULL) {
-        return;
-    }
-    if (awaiter->cancel_token != NULL) {
-        tky_jni_cancel_token_cancel(awaiter->cancel_token);
-    }
-    tky_jni_awaiter_signal(awaiter, TKY_DONE_CANCELLED, 0, tky_unit());
-    tky_jni_awaiter_release_cont_ref_once(awaiter);
+void tky_jni_cancel_token_free(TkyJniCancelToken* token) {
+    tky_foreign_cancel_token_free(token);
 }
 
 TkyJniAwaiter* tky_jni_awaiter_new(TkyFiberCtx* ctx) {
-    TkyJniAwaiter* awaiter = (TkyJniAwaiter*)calloc(1, sizeof(TkyJniAwaiter));
-    if (awaiter == NULL) {
-        return NULL;
-    }
-    atomic_init(&awaiter->rc, 1);
-    atomic_init(&awaiter->completed, false);
-    atomic_init(&awaiter->cont_ref_added, false);
-    atomic_init(&awaiter->cont_ref_released, false);
-    awaiter->fiber_ctx = ctx;
-    awaiter->use_fiber = (ctx != NULL && ctx->fiber != NULL);
-    awaiter->deferred = awaiter->use_fiber ? tky_deferred_make() : tky_unit();
-    pthread_mutex_init(&awaiter->mu, NULL);
-    pthread_cond_init(&awaiter->cv, NULL);
-    awaiter->status = TKY_DONE_OK;
-    awaiter->error_tag = 0;
-    awaiter->result_val = tky_unit();
-    awaiter->result_consumed = true;
-    awaiter->cancel_token = tky_jni_cancel_token_from_fiber(ctx);
-    return awaiter;
-}
-
-TkyJniContinuation tky_jni_awaiter_continuation(TkyJniAwaiter* awaiter) {
-    TkyJniContinuation cont;
-    memset(&cont, 0, sizeof(cont));
-    if (awaiter == NULL) {
-        return cont;
-    }
-    bool expected = false;
-    if (atomic_compare_exchange_strong_explicit(
-            &awaiter->cont_ref_added, &expected, true, memory_order_acq_rel, memory_order_acquire)) {
-        tky_jni_awaiter_retain(awaiter);
-    }
-    cont.user_data = awaiter;
-    cont.on_ok = tky_jni_awaiter_on_ok;
-    cont.on_err = tky_jni_awaiter_on_err;
-    cont.on_cancel = tky_jni_awaiter_on_cancel;
-    cont.cancel_token = awaiter->cancel_token;
-    return cont;
-}
-
-void tky_jni_awaiter_cancel(TkyJniAwaiter* awaiter) {
-    if (awaiter == NULL) {
-        return;
-    }
-    if (awaiter->cancel_token != NULL) {
-        tky_jni_cancel_token_cancel(awaiter->cancel_token);
-    }
-    tky_jni_awaiter_signal(awaiter, TKY_DONE_CANCELLED, 0, tky_unit());
+    return tky_foreign_awaiter_new(ctx);
 }
 
 TkyStatus tky_jni_awaiter_wait(TkyJniAwaiter* awaiter, TkyOutcome* out) {
-    if (awaiter == NULL) {
-        if (out != NULL) {
-            out->value = tky_unit();
-        }
-        return TKY_DONE_ERR;
-    }
+    return tky_foreign_awaiter_wait(awaiter, out);
+}
 
-    if (awaiter->use_fiber) {
-        TkyOutcome wake_out;
-        wake_out.value = tky_unit();
-        TkyStatus wait_status = tky_deferred_await(awaiter->fiber_ctx, awaiter->deferred, &wake_out);
-        tky_release(wake_out.value);
-        if (wait_status == TKY_DONE_CANCELLED &&
-            !atomic_load_explicit(&awaiter->completed, memory_order_acquire)) {
-            tky_jni_awaiter_cancel(awaiter);
-        }
-    } else {
-        pthread_mutex_lock(&awaiter->mu);
-        while (!atomic_load_explicit(&awaiter->completed, memory_order_acquire)) {
-            pthread_cond_wait(&awaiter->cv, &awaiter->mu);
-        }
-        pthread_mutex_unlock(&awaiter->mu);
-    }
-
-    tky_jni_cancel_token_detach_fiber(awaiter->cancel_token);
-
-    pthread_mutex_lock(&awaiter->mu);
-    TkyStatus st = awaiter->status;
-    if (out != NULL) {
-        if (!awaiter->result_consumed) {
-            out->value = awaiter->result_val;
-            awaiter->result_val = tky_unit();
-            awaiter->result_consumed = true;
-        } else {
-            out->value = tky_unit();
-        }
-    }
-    pthread_mutex_unlock(&awaiter->mu);
-    return st;
+void tky_jni_awaiter_cancel(TkyJniAwaiter* awaiter) {
+    tky_foreign_awaiter_cancel(awaiter);
 }
 
 void tky_jni_awaiter_free(TkyJniAwaiter* awaiter) {
-    if (awaiter == NULL) {
-        return;
+    tky_foreign_awaiter_free(awaiter);
+}
+
+TkyJniContinuation tky_jni_awaiter_continuation(TkyJniAwaiter* awaiter) {
+    TkyJniContinuation cont = {0};
+    if (!awaiter) return cont;
+    if (awaiter != NULL && !atomic_exchange(&awaiter->callback_pending, true)) {
+        atomic_fetch_add_explicit(&awaiter->refs, 1, memory_order_relaxed);
     }
-    tky_jni_cancel_token_detach_fiber(awaiter->cancel_token);
-    tky_jni_awaiter_release(awaiter);
+    cont.user_data = awaiter;
+    cont.on_ok = tky_foreign_awaiter_on_ok;
+    cont.on_err = tky_jni_awaiter_on_err;
+    cont.on_cancel = tky_foreign_awaiter_on_cancel;
+    cont.cancel_token = (awaiter != NULL) ? awaiter->cancel_token : NULL;
+    return cont;
 }
 
 /* ---- C -> Kotlin Callback Adapter ---- */

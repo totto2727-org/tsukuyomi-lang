@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
 	"unsafe"
 )
@@ -179,5 +180,64 @@ func TestCopyFromCLength(t *testing.T) {
 		if bufErr == nil || strErr == nil {
 			t.Fatal("oversized input accepted")
 		}
+	}
+}
+
+func TestIBSLBounds(t *testing.T) {
+	r := OkSlab([]int64{1, -1})
+	defer FreeResult(&r)
+	for _, n := range []uintptr{0, 63, 64, r.DataLen - 1, 1 << 31} {
+		if _, err := CopyFromCSlab(r.DataPtr, n); err == nil {
+			t.Fatalf("accepted size %d", n)
+		}
+	}
+	raw := unsafe.Slice((*byte)(r.DataPtr), r.DataLen)
+	for _, offset := range []int{24, 28, 32, 39, 40} {
+		raw[offset] ^= 0xff
+		if _, err := CopyFromCSlab(r.DataPtr, r.DataLen); err == nil {
+			t.Fatalf("accepted invalid field at %d", offset)
+		}
+		raw[offset] ^= 0xff
+	}
+	raw[32] = 1
+	if _, err := CopyFromCSlab(r.DataPtr, r.DataLen); err == nil {
+		t.Fatal("accepted trailing bytes")
+	}
+}
+
+func BenchmarkCopySlab(b *testing.B) {
+	for _, n := range []int{1, 256, 8192} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			r := OkSlab(make([]int64, n))
+			defer FreeResult(&r)
+			b.ReportAllocs()
+			b.SetBytes(int64(8 * n))
+			for b.Loop() {
+				v, err := CopyFromCSlab(r.DataPtr, r.DataLen)
+				if err != nil || len(v) != n {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestResultErrorEnvelopes(t *testing.T) {
+	err := errors.New("expected")
+	for _, r := range []Result{
+		ErrCode("", "expected"), FromResultUnit(err), FromResultFloat64(0, err),
+		FromResultBool(false, err), FromResultString("", err),
+		FromResultBytes(nil, err), FromResultSlab(nil, err),
+	} {
+		if r.Status != StatusErr || r.ErrCode == nil || r.ErrMsg == nil {
+			t.Fatal("missing error fields")
+		}
+		FreeResult(&r)
+	}
+	unit := FromResultUnit(nil)
+	var dst Result
+	unit.IntoC(unsafe.Pointer(&dst))
+	if dst.Status != StatusOK || dst.PayloadKind != KindUnit {
+		t.Fatal("unit ABI mismatch")
 	}
 }

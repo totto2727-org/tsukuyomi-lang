@@ -1,16 +1,22 @@
 //! Standalone C-ABI staticlib bridge exposing Taffy layout, RGBA8 rasterization,
 //! and pure-Rust PNG encoding for Tsukuyomi UI foundations.
 
+#[cfg(feature = "image")]
 pub mod icon_resize;
 pub mod layout;
+#[cfg(feature = "image")]
 mod png_enc;
+#[cfg(feature = "image")]
 pub mod raster;
 
-use core::ffi::{c_char, c_void, CStr};
+use core::ffi::c_void;
+#[cfg(feature = "image")]
+use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicI64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(feature = "image")]
 pub use icon_resize::{tky_ui_icon_resize_png, tky_ui_icon_resize_rgba};
 pub use layout::{
     tky_ui_layout_active_handles, tky_ui_layout_add_node, tky_ui_layout_compute,
@@ -18,11 +24,12 @@ pub use layout::{
     tky_ui_layout_get_rel_y, tky_ui_layout_get_width, tky_ui_layout_get_x, tky_ui_layout_get_y,
     tky_ui_layout_set_children,
 };
+#[cfg(feature = "image")]
 pub use raster::{
     tky_ui_raster_active_handles, tky_ui_raster_blit_rgba_slab, tky_ui_raster_checksum,
     tky_ui_raster_clear, tky_ui_raster_create, tky_ui_raster_destroy, tky_ui_raster_draw_text_box,
     tky_ui_raster_encode_png, tky_ui_raster_fill_rect, tky_ui_raster_get_pixel,
-    tky_ui_raster_png_byte_at, tky_ui_raster_write_png,
+    tky_ui_raster_png_bin, tky_ui_raster_png_byte_at, tky_ui_raster_write_png,
 };
 
 const IBSL_MAGIC: [u8; 4] = *b"IBSL";
@@ -178,6 +185,7 @@ pub(crate) unsafe fn read_i64_slab<'a>(ptr: *const TkyUiSlabHeader) -> Option<&'
 /// # Safety
 /// If `ptr` is non-null, it must point to a valid NUL-terminated C string remaining
 /// alive for lifetime `'a`.
+#[cfg(feature = "image")]
 pub(crate) unsafe fn read_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
@@ -286,5 +294,22 @@ pub(crate) mod test_support {
             assert!(read_i64_slab(bad_version.as_ptr()).is_none());
             assert!(read_i64_slab(bad_elem_size.as_ptr()).is_none());
         }
+    }
+
+    #[test]
+    fn reject_impossible_lengths_and_exhausted_handle_ids() {
+        let slab = TestSlab::new_i64(&[]);
+        unsafe {
+            assert!(read_i64_slab(slab.ptr.add(1).cast()).is_none());
+            (*slab.ptr.cast::<TkyUiSlabHeader>()).len = isize::MAX as u64 / 8 + 1;
+            assert!(read_i64_slab(slab.as_ptr()).is_none());
+        }
+        let table = HandleTable::new();
+        table.next_id.store(i64::MAX - 1, Ordering::Relaxed);
+        let id = table.insert(7).expect("last available ID");
+        assert!(table.insert(8).is_none());
+        assert_eq!(table.with(id, |x| *x), Some(7));
+        assert!(table.remove(id));
+        assert!(!table.remove(id));
     }
 }

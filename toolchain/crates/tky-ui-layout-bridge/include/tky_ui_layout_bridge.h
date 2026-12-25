@@ -2,6 +2,7 @@
 #define TKY_UI_LAYOUT_BRIDGE_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -106,6 +107,8 @@ int64_t tky_ui_raster_draw_text_box(int64_t handle, const TkyUiSlabHeader* box_s
 int64_t tky_ui_raster_blit_rgba_slab(int64_t handle, const TkyUiSlabHeader* rgba_slab);
 int64_t tky_ui_raster_get_pixel(int64_t handle, int64_t x, int64_t y);
 int64_t tky_ui_raster_checksum(int64_t handle);
+/* Copy before the next png_bin call on this thread or thread exit. */
+int32_t tky_ui_raster_png_bin(int64_t handle, const uint8_t **out, size_t *len);
 int64_t tky_ui_raster_encode_png(int64_t handle);
 int64_t tky_ui_raster_png_byte_at(int64_t handle, int64_t index);
 int64_t tky_ui_raster_write_png(int64_t handle, const char* path);
