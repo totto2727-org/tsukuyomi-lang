@@ -8,7 +8,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 
 ## Principals
 
-- P1 Remote network peer: controls HTTP/1.1 and HTTP/2 requests, WebSocket frames, TLS handshake data, DNS packets, JWT/JWK inputs, MCP/LSP/JSON-RPC messages, and AI API responses. Trusted for: nothing.
+- P1 Remote network peer: controls HTTP/1.1 and HTTP/2 requests, WebSocket frames, TLS handshake data, JWT/JWK inputs, MCP/LSP/JSON-RPC messages, and AI API responses. Trusted for: nothing.
 - P2 Untrusted source author: controls `.tky`, `.tkyx`, `.fsl`, `.tla`, `.k`, `.dsl`, `tky.mod`, `tky.pkg`, templates, test plans, Markdown, and examples processed by the compiler. Trusted for: nothing beyond being parsed and built.
 - P3 Local host environment or sandbox guest: controls files, environment variables, CLI arguments, plugins, shared libraries, child processes, and guest code inside a sandbox. Trusted for: local operator rights, never for network-derived data or host escape.
 - P4 Application or integrator host: embeds the runtime, standard library, Wasm output, or bridges and chooses layers, capabilities, CA roots, secrets, foreign libraries, and sandbox options. Trusted for: configuration and secrets, but must not receive more authority than the configured policy grants.
@@ -117,16 +117,16 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 
 ### S6 Network, TLS, identity, and web server stack
 
-- paths: `toolchain/crates/tky-tls-bridge/**`, `toolchain/std/http_tls/**`, `toolchain/std/http_server/**`, `toolchain/std/cred/**`, `toolchain/std/crypto/**`, `toolchain/std/random/**`, `toolchain/std/dns/**`, `toolchain/std/ip/**`, `toolchain/std/resilience/**`, `toolchain/std/mcp/**`, `toolchain/std/lsp/**`, `toolchain/std/jsonrpc/**`, `toolchain/std/rpc/**`, `toolchain/std/cloudflare/**`, `toolchain/std/ai/**`, `toolchain/std/ai_openai/**`, `toolchain/compiler/cf_deploy/**`
+- paths: `toolchain/crates/tky-tls-bridge/**`, `toolchain/std/http_tls/**`, `toolchain/std/http_server/**`, `toolchain/std/cred/**`, `toolchain/std/crypto/**`, `toolchain/std/random/**`, `toolchain/std/ip/**`, `toolchain/std/resilience/**`, `toolchain/std/mcp/**`, `toolchain/std/lsp/**`, `toolchain/std/jsonrpc/**`, `toolchain/std/rpc/**`, `toolchain/std/cloudflare/**`, `toolchain/std/ai/**`, `toolchain/std/ai_openai/**`, `toolchain/compiler/cf_deploy/**`
 - reached by: P1, P3, P4, P5
-- input: HTTP requests and responses, WebSocket frames, TLS handshakes and certificates, DNS packets, JWTs/JWKs, headers, URLs, RPC/MCP/LSP messages, Cloudflare env/bindings, and AI JSON.
+- input: HTTP requests and responses, WebSocket frames, TLS handshakes and certificates, JWTs/JWKs, headers, URLs, RPC/MCP/LSP messages, Cloudflare env/bindings, and AI JSON.
 - invariants:
   - I1 HTTPS requests allow only valid schemes, reject CR/LF/NUL headers, strip sensitive headers on cross-origin redirects, and bound redirects and response bodies. Enforced: `toolchain/crates/tky-tls-bridge/src/security.rs` `ValidatedUrl::parse`, `strip_sensitive_headers_on_cross_origin`, `validate_header_map`, `toolchain/std/http_tls/security.tky` `validateHttpClientConfig`.
   - I2 TLS roots come only from explicit CA PEM, configured cert files/dirs, platform anchors, or bundled roots, and an empty root set is an error. Enforced: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`.
   - I3 JWT verification checks the algorithm-key match, signature, and clock claims through an explicit clock capability. Enforced: `toolchain/std/cred/jwt.tky` `verifyJwtWithClock`, `toolchain/std/http_server/jwt.tky` `jwtVerify`.
   - I4 HTTP/2 hardening bounds streams, resets, continuations, header size/count, dynamic table, and decoded bytes; body limits reject oversized payloads with 413. Enforced: `toolchain/std/http_server/http2_guard.tky` `defaultHttp2HardeningConfig`, `toolchain/std/http_server/middleware_security.tky` `bodyLimitMiddleware`.
   - I5 Per-request Cloudflare environments are scoped and secrets require the secret capability. Enforced: `toolchain/std/cloudflare/env.tky` `withPerRequestEnv`.
-- sinks: TCP and TLS sockets, HTTP client/server IO, DNS queries, OS/platform root loading, JWT verification, keychain and secret reads, Cloudflare bindings, and loopback proxy/server sockets.
+- sinks: TCP and TLS sockets, HTTP client/server IO, OS/platform root loading, JWT verification, keychain and secret reads, Cloudflare bindings, and loopback proxy/server sockets.
 
 ### S7 Standard library parsers, codecs, data structures, and utilities
 

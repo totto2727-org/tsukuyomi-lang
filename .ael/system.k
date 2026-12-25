@@ -153,9 +153,9 @@ ael.Invariant("std_http_tls_security_and_h2_dos_guards") {
     scope = [ref.component("std_p2_services")]
 }
 
-ael.Invariant("std_p3_archive_dns_proto_mcp_safety") {
-    title = "P3-A/P3-B archive traversal guard, DNS pointer loops, Protobuf, and MCP lifecycle"
-    statement = "TAR/ZIP reject path traversal and verify checksums, Deque/Heap preserve ordering, DNS bounds compression jumps, Protobuf round-trips wire fields losslessly, and MCP gates session capabilities via Scope."
+ael.Invariant("std_p3_archive_proto_mcp_safety") {
+    title = "P3-A/P3-B archive traversal guard, Protobuf, and MCP lifecycle"
+    statement = "TAR/ZIP reject path traversal and verify checksums, Deque/Heap preserve ordering, Protobuf round-trips wire fields losslessly, and MCP gates session capabilities via Scope."
     category = "security"
     scope = [ref.component("std_p3_protocols_and_archives")]
 }
@@ -307,9 +307,9 @@ ael.Component("std_p2_services") {
 }
 
 ael.Component("std_p3_protocols_and_archives") {
-    title = "P3 Standard Library Archives & Protocols (Deque, Heap, DNS, Proto, MCP)"
-    statement = "Covers formal specifications and conformance proofs for TAR/ZIP archives, Deque/Heap collections, DNS compression guards, Protobuf v3 codecs, and MCP sessions."
-    preserves = [ref.invariant("std_p3_archive_dns_proto_mcp_safety")]
+    title = "P3 Standard Library Archives & Protocols (Deque, Heap, Proto, MCP)"
+    statement = "Covers formal specifications and conformance proofs for TAR/ZIP archives, Deque/Heap collections, Protobuf v3 codecs, and MCP sessions."
+    preserves = [ref.invariant("std_p3_archive_proto_mcp_safety")]
 }
 
 ael.Component("std_cli_foundation") {
@@ -1247,7 +1247,6 @@ impl.Bind(ref.component("std_p3_protocols_and_archives")) {
         impl.glob("toolchain/std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "Formal FSL 5 archive traversal guard spec"),
         impl.glob("toolchain/std/deque/deque_fifo_lifo_invariants.fsl", "Formal FSL 5 Deque FIFO/LIFO spec"),
         impl.glob("toolchain/std/heap/heap_priority_order.fsl", "Formal FSL 5 Heap priority order spec"),
-        impl.glob("toolchain/std/dns/dns_pointer_loop_guard.fsl", "Formal FSL 5 DNS pointer loop guard spec"),
         impl.glob("toolchain/std/mcp/mcp_session_capability_lifecycle.fsl", "Formal FSL 5 MCP session capability spec"),
         impl.glob("toolchain/std/proto/proto_wire_roundtrip.fsl", "Formal FSL 5 Protobuf wire round-trip spec"),
     ]
@@ -1255,7 +1254,6 @@ impl.Bind(ref.component("std_p3_protocols_and_archives")) {
         impl.file("toolchain/std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
         impl.file("toolchain/std/deque/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
         impl.file("toolchain/std/heap/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
-        impl.file("toolchain/std/dns/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
         impl.file("toolchain/std/mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
         impl.file("toolchain/std/proto/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
         impl.file("toolchain/std/archive/p3a_pbt_oracle_test.tky", "P3-A PBT/oracle tests"),
@@ -1263,25 +1261,21 @@ impl.Bind(ref.component("std_p3_protocols_and_archives")) {
         impl.file("toolchain/std/heap/p3a_pbt_oracle_test.tky", "heap conformance tests"),
         impl.file("toolchain/std/math/p3a_pbt_oracle_test.tky", "math conformance tests"),
         impl.file("toolchain/std/mcp/p3b_pbt_oracle_test.tky", "mcp contract tests"),
-        impl.file("toolchain/std/integration/dns_proto_session_test.tky", "integration contract tests"),
-        impl.file("toolchain/std/dns/label_refinement_test.tky", "dns contract tests"),
+        impl.file("toolchain/std/integration/proto_mcp_session_test.tky", "integration contract tests"),
         impl.file("toolchain/std/proto/field_refinement_test.tky", "proto contract tests"),
-        impl.file("toolchain/std/dns/p3b_pbt_oracle_test.tky", "dns conformance tests"),
         impl.file("toolchain/std/oracle/p3b_pbt_oracle_test.tky", "oracle conformance tests"),
         impl.file("toolchain/std/proto/p3b_pbt_oracle_test.tky", "proto conformance tests"),
         impl.file("toolchain/std/heap/heap_test.tky", "@heap unit tests"),
-        impl.file("toolchain/std/dns/dns_test.tky", "@dns unit tests"),
         impl.file("toolchain/std/mcp/mcp_test.tky", "@mcp unit tests"),
         impl.file("toolchain/std/proto/proto_test.tky", "@proto unit tests"),
     ]
 }
 
-impl.Bind(ref.invariant("std_p3_archive_dns_proto_mcp_safety")) {
+impl.Bind(ref.invariant("std_p3_archive_proto_mcp_safety")) {
     verified_by = [
         impl.file("toolchain/std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl", "FSL 5 archive traversal guard proof"),
         impl.file("toolchain/std/deque/deque_fifo_lifo_invariants.fsl", "FSL 5 Deque FIFO/LIFO proof"),
         impl.file("toolchain/std/heap/heap_priority_order.fsl", "FSL 5 Heap priority order proof"),
-        impl.file("toolchain/std/dns/dns_pointer_loop_guard.fsl", "FSL 5 DNS pointer loop guard proof"),
         impl.file("toolchain/std/mcp/mcp_session_capability_lifecycle.fsl", "FSL 5 MCP session capability lifecycle proof"),
         impl.file("toolchain/std/proto/proto_wire_roundtrip.fsl", "FSL 5 Protobuf wire round-trip proof"),
         impl.file("toolchain/std/archive/p3a_pbt_oracle_test.tky", "P3-A PBT/oracle tests"),
@@ -1289,10 +1283,8 @@ impl.Bind(ref.invariant("std_p3_archive_dns_proto_mcp_safety")) {
         impl.file("toolchain/std/heap/p3a_pbt_oracle_test.tky", "heap conformance tests"),
         impl.file("toolchain/std/math/p3a_pbt_oracle_test.tky", "math conformance tests"),
         impl.file("toolchain/std/mcp/p3b_pbt_oracle_test.tky", "mcp contract tests"),
-        impl.file("toolchain/std/integration/dns_proto_session_test.tky", "integration contract tests"),
-        impl.file("toolchain/std/dns/label_refinement_test.tky", "dns contract tests"),
+        impl.file("toolchain/std/integration/proto_mcp_session_test.tky", "integration contract tests"),
         impl.file("toolchain/std/proto/field_refinement_test.tky", "proto contract tests"),
-        impl.file("toolchain/std/dns/p3b_pbt_oracle_test.tky", "dns conformance tests"),
         impl.file("toolchain/std/oracle/p3b_pbt_oracle_test.tky", "oracle conformance tests"),
         impl.file("toolchain/std/proto/p3b_pbt_oracle_test.tky", "proto conformance tests"),
     ]

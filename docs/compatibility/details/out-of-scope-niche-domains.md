@@ -7,7 +7,7 @@
 Repositories and packages intentionally excluded from Tsukuyomi core stdlib because they target specialized niches (3D/game engines, physics, skeletal animation, motion control, BitTorrent/libp2p, RL, GNN, CV, DSP, WebNN, JS framework adapters, or org/template/monorepo tooling).
 
 - Category slug: `out-of-scope-niche-domains`
-- Source entries: 41 (0 implemented, 0 in_progress, 0 planned, 41 out_of_scope)
+- Source entries: 42 (0 implemented, 0 in_progress, 0 planned, 42 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -24,6 +24,7 @@ No active Tsukuyomi package design entries for this category.
 | `moonbitstack` | `moonbt`                     | `0a6a8d7794ed` | none             | `out_of_scope` | -        | BitTorrent stack       |
 | `moonbitstack` | `mooncv`                     | `45dbba6abd76` | none             | `out_of_scope` | -        | Computer vision        |
 | `moonbitstack` | `moondl`                     | `1f66194b1595` | none             | `out_of_scope` | -        | Deep learning          |
+| `moonbitstack` | `moondns`                    | `4a2ae36997eb` | none             | `out_of_scope` | -        | DNS wire codec         |
 | `moonbitstack` | `moondsp`                    | `14174b744eb9` | none             | `out_of_scope` | -        | Signal processing      |
 | `moonbitstack` | `moonecs`                    | `e7003422d375` | none             | `out_of_scope` | -        | Game ECS               |
 | `moonbitstack` | `moonfly`                    | `6049507224bf` | none             | `out_of_scope` | -        | Niche experimental     |

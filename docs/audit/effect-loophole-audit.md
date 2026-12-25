@@ -217,7 +217,7 @@ Foreign functions require explicit capabilities even when errors are declared. T
 
 This inventory compares the baseline with integration snapshot `b3f0ba4`. It lists capability names in explicit rows and counts `@mut.withLocalMut` or `Effect.withLocalMut` occurrences on added source lines, including changed lines and nested callbacks. It excludes comments and string literals. A changed row can retain existing capabilities. Empty cells indicate files that gained only local scopes in this scan.
 
-The scan found 300 standard library files with 796 local scopes and 170 compiler files with 405 local scopes. Of these, 286 standard library files and 168 compiler files contain added or changed capability rows. The inventory records the migration separately from the checks above.
+The scan found 300 standard library files with 796 local scopes and 170 compiler files with 405 local scopes. Of these, 286 standard library files and 168 compiler files contain added or changed capability rows. The inventory records the migration separately from the checks above. Five entries for the removed DNS standard package were pruned from the table below after the `b3f0ba4` snapshot.
 
 | File                                                                    | Capabilities in added or changed rows                                                               | Local scopes |
 | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------ |
@@ -464,11 +464,6 @@ The scan found 300 standard library files with 796 local scopes and 170 compiler
 | std/deque/deque_conformance_test.tky                                    | Async, Io, Mut, Test                                                                                | 0            |
 | std/deque/deque_wbtest.tky                                              | Mut                                                                                                 | 0            |
 | std/deque/mutable_deque.tky                                             | Mut                                                                                                 | 0            |
-| std/dns/dns_conformance_test.tky                                        | Async, Io, Mut, Test                                                                                | 3            |
-| std/dns/dns_wbtest.tky                                                  | Mut, Test                                                                                           | 0            |
-| std/dns/resolver.tky                                                    | Async, Clock, DnsCacheConfig, DnsUpstream, Mut                                                      | 5            |
-| std/dns/types.tky                                                       | Mut                                                                                                 | 5            |
-| std/dns/wire.tky                                                        | Mut                                                                                                 | 8            |
 | std/encoding/encoding.tky                                               | Mut                                                                                                 | 13           |
 | std/expect/expect.tky                                                   | Mut                                                                                                 | 1            |
 | std/expect/expect_test.tky                                              | Test                                                                                                | 0            |

@@ -4,10 +4,10 @@
 
 [Back to Compatibility Matrix](../README.md) | [Top-Level Entry](../../COMPATIBILITY.md)
 
-URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.0 (in_progress), gRPC/RPC, GraphQL, WebSocket, and mail.
+URL/URI, IP/CIDR, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.0 (in_progress), gRPC/RPC, GraphQL, WebSocket, and mail.
 
 - Category slug: `networking-http-and-rpc`
-- Source entries: 32 (15 implemented, 0 in_progress, 17 planned, 0 out_of_scope)
+- Source entries: 31 (14 implemented, 0 in_progress, 17 planned, 0 out_of_scope)
 
 ## Unified Tsukuyomi Package Designs
 
@@ -127,24 +127,6 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 
 - Planned P2 networking foundation.
 
-### `std/dns` (`implemented`)
-
-- Unified sources: `moonbitstack:moondns`
-- Effect signature: ! [DnsError] with { DnsResolver, Clock }
-- Layer / Scope / Stream contract: DNS wire codec with pointer-compression loop guard and TTL cache.
-- FSL spec: `std/dns/dns_pointer_loop_guard.fsl`
-- Tests: `std/dns/dns_test.tky`, `std/dns/dns_wbtest.tky`, `std/dns/dns_pointer_loop_guard.testplan.json`
-
-#### Key APIs
-
-| Tsukuyomi API                                                                   | Kind | Source Equivalents   | Effect Contract                          | Notes                                                             |
-| ------------------------------------------------------------------------------- | ---- | -------------------- | ---------------------------------------- | ----------------------------------------------------------------- |
-| `encodeQuery / decodeMessage / StaticDnsResolverLayer / CachedDnsResolverLayer` | `fn` | moonbitstack:moondns | ! [DnsError] with { DnsResolver, Clock } | DNS wire codec with pointer-compression loop guard and TTL cache. |
-
-#### Constraints and Differences
-
-- Formalized by std/dns/dns_pointer_loop_guard.fsl.
-
 ## Mapped Tier 1 Source Entries
 
 | Ecosystem          | Source Package                     | SHA            | Tsukuyomi Target  | Status        | FSL Spec                                         | Effect / Design Notes                                                                 |
@@ -159,7 +141,6 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 | `moonbitstack`     | `moonapi`                          | `533c3926584e` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Typed HTTP API router unified with effect/http-api                                    |
 | `moonbitstack`     | `moonasgi`                         | `07d92485ad49` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Server/handler interface unified under std/http                                       |
 | `moonbitstack`     | `mooncat`                          | `37667bf3b717` | `std/http_server` | `implemented` | `std/http_server/std_http_router_middleware.fsl` | Native HTTP/ASGI server unified under std/http                                        |
-| `moonbitstack`     | `moondns`                          | `4a2ae36997eb` | `std/dns`         | `implemented` | `std/dns/dns_pointer_loop_guard.fsl`             | Sans-IO DNS wire codec (RFC 1035/EDNS0/mDNS/DoT/DoH)                                  |
 | `moonbitstack`     | `moonfetch`                        | `d7d196e1d5f3` | `std/http_tls`    | `implemented` | `std/http_tls/http_client_security_guard.fsl`    | Native rustls HTTPS/HTTP2 HttpClient Layer replacing curl subprocesses                |
 | `moonbitstack`     | `moongql`                          | `cfc9f2ed941d` | `std/graphql`     | `planned`     | -                                                | Unified code-first GraphQL with effect/graphql                                        |
 | `moonbitstack`     | `moonhttp`                         | `870a7a51a810` | `std/http`        | `planned`     | -                                                | Sans-IO HTTP/1-3, WebSocket, SSE, and multipart wire codecs                           |
