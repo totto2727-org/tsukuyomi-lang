@@ -536,3 +536,383 @@ test "fallible workers preserve reachable raises and exclude total callers" =
   let _ = @mutableMap.set prm caller.symbol sig
   let propagated = analyzeFastFunctions candidate prm
   @test.assertTrue (@mutableMap.has propagated.fastFns caller.symbol)
+
+fn findBoxGetIdx : List MirStmt -> Int -> Int -> Int
+fn findBoxGetIdx stmts target i =
+  if i < 0 || i >= @list.len stmts then -1
+  else
+    match @list.at stmts i with
+      | MBoxGet dst _ idx ->
+        if dst == target then idx else findBoxGetIdx stmts target (i + 1)
+      | _ -> findBoxGetIdx stmts target (i + 1)
+
+fn findMakeBoxFields : List MirStmt -> Int -> Int -> List Int
+fn findMakeBoxFields stmts target i =
+  if i < 0 || i >= @list.len stmts then []
+  else
+    match @list.at stmts i with
+      | MMakeBox dst 2 0 fs ->
+        if dst == target then fs else findMakeBoxFields stmts target (i + 1)
+      | _ -> findMakeBoxFields stmts target (i + 1)
+
+fn mapFieldsToBoxIdx : List MirStmt -> List Int -> Int -> MutableArray Int -> List Int with { Mut }
+fn mapFieldsToBoxIdx stmts fs i out =
+  if i < 0 || i >= @list.len fs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (findBoxGetIdx stmts (@list.at fs i) 0)
+    mapFieldsToBoxIdx stmts fs (i + 1) out
+
+fn findClosureBySym : List MirClosureFn -> String -> Int -> Option MirClosureFn
+fn findClosureBySym clos sym i =
+  if i < 0 || i >= @list.len clos then None
+  else
+    let c = @list.at clos i
+    if c.symbol == sym then Some c else findClosureBySym clos sym (i + 1)
+
+fn findClosureSymForLocal : List MirStmt -> Int -> Int -> String
+fn findClosureSymForLocal stmts target i =
+  if i < 0 || i >= @list.len stmts then ""
+  else
+    match @list.at stmts i with
+      | MMakeClosure dst sym _ ->
+        if dst == target then sym else findClosureSymForLocal stmts target (i + 1)
+      | _ -> findClosureSymForLocal stmts target (i + 1)
+
+fn findLayerMakeSym : List MirFn -> String -> Int -> String
+fn findLayerMakeSym fns layerName i =
+  if i < 0 || i >= @list.len fns then ""
+  else
+    let f = @list.at fns i
+    if @str.contains f.symbol layerName then
+      let mkLocal = findLayerMakeLocal f.body 0
+      if mkLocal >= 0 then findClosureSymForLocal f.body mkLocal 0 else ""
+    else findLayerMakeSym fns layerName (i + 1)
+
+fn findLayerMakeLocal : List MirStmt -> Int -> Int
+fn findLayerMakeLocal stmts i =
+  if i < 0 || i >= @list.len stmts then -1
+  else
+    match @list.at stmts i with
+      | MMakeLayerScoped _ _ _ _ mk -> mk
+      | MMakeLayerEffect _ _ bf -> bf
+      | _ -> findLayerMakeLocal stmts (i + 1)
+
+fn checkLayerRemap : MirProgram -> String -> List Int -> String with { Mut }
+fn checkLayerRemap prog layerName expected =
+  let sym = findLayerMakeSym prog.functions layerName 0
+  match findClosureBySym prog.closures sym 0 with
+    | None -> layerName ++ ": missing closure [" ++ sym ++ "]"
+    | Some c ->
+      let fs = findMakeBoxFields c.body c.retLocal 0
+      let idxs = mapFieldsToBoxIdx c.body fs 0 (@mutableArray.new ())
+      if @list.len idxs == @list.len expected && idxs == expected then ""
+      else
+        layerName ++ ": got idxs=" ++ @int.toString (@list.len idxs) ++ " ("
+          ++ @int.toString (@list.getOr idxs 0 (-9)) ++ ","
+          ++ @int.toString (@list.getOr idxs 1 (-9)) ++ ","
+          ++ @int.toString (@list.getOr idxs 2 (-9)) ++ ","
+          ++ @int.toString (@list.getOr idxs 3 (-9)) ++ ") retLocal="
+          ++ @int.toString c.retLocal ++ " bodyLen=" ++ @int.toString (@list.len c.body)
+
+fn findSingleLayerVtLocal : List MirStmt -> Int -> Int
+fn findSingleLayerVtLocal stmts i =
+  if i < 0 || i >= @list.len stmts then -1
+  else
+    match @list.at stmts i with
+      | MMakeLayerSingle _ _ vt -> vt
+      | _ -> findSingleLayerVtLocal stmts (i + 1)
+
+fn findPureLayerBoxLen : List MirFn -> String -> Int -> Int
+fn findPureLayerBoxLen fns layerName i =
+  if i < 0 || i >= @list.len fns then -1
+  else
+    let f = @list.at fns i
+    if @str.contains f.symbol layerName then
+      let vt = findSingleLayerVtLocal f.body 0
+      if vt >= 0 then @list.len (findMakeBoxFields f.body vt 0) else -1
+    else findPureLayerBoxLen fns layerName (i + 1)
+
+test "LayerScoped and LayerEffect normalize canonical records to declaration order" =
+  let src =
+    "capability ResourceTracker {\n"
+      ++ "  acquire : Unit -> Unit ! Never,\n"
+      ++ "  release : Unit -> Unit ! Never,\n"
+      ++ "  getAcquired : Unit -> Int ! Never,\n"
+      ++ "  getReleased : Unit -> Int ! Never\n"
+      ++ "}\n"
+      ++ "record TrackerState { acquired : Ref, released : Ref }\n"
+      ++ "fn incUnit : Ref -> Unit with { Mut }\n"
+      ++ "fn incUnit r =\n"
+      ++ "  let _ = @ref.inc r\n"
+      ++ "  ()\n"
+      ++ "fn makeOps : TrackerState -> { acquire : Unit -> Unit ! Never with { Mut }, release : Unit -> Unit ! Never with { Mut }, getAcquired : Unit -> Int ! Never with { Mut }, getReleased : Unit -> Int ! Never with { Mut } }\n"
+      ++ "fn makeOps st = {\n"
+      ++ "  acquire = \\() -> incUnit st.acquired,\n"
+      ++ "  release = \\() -> incUnit st.released,\n"
+      ++ "  getAcquired = \\() -> @ref.get st.acquired,\n"
+      ++ "  getReleased = \\() -> @ref.get st.released\n"
+      ++ "}\n"
+      ++ "scoped layer ScopedLit : ResourceTracker with { Mut } = {\n"
+      ++ "  acquire = TrackerState { acquired = @ref.new 0, released = @ref.new 0 },\n"
+      ++ "  release = \\_ -> (),\n"
+      ++ "  make = \\st -> {\n"
+      ++ "    acquire = \\() -> incUnit st.acquired,\n"
+      ++ "    release = \\() -> incUnit st.released,\n"
+      ++ "    getAcquired = \\() -> @ref.get st.acquired,\n"
+      ++ "    getReleased = \\() -> @ref.get st.released\n"
+      ++ "  }\n"
+      ++ "}\n"
+      ++ "scoped layer ScopedHelper : ResourceTracker with { Mut } = {\n"
+      ++ "  acquire = TrackerState { acquired = @ref.new 0, released = @ref.new 0 },\n"
+      ++ "  release = \\_ -> (),\n"
+      ++ "  make = \\st -> makeOps st\n"
+      ++ "}\n"
+      ++ "scoped layer ScopedFnRef : ResourceTracker with { Mut } = {\n"
+      ++ "  acquire = TrackerState { acquired = @ref.new 0, released = @ref.new 0 },\n"
+      ++ "  release = \\_ -> (),\n"
+      ++ "  make = makeOps\n"
+      ++ "}\n"
+      ++ "scoped layer ScopedVar : ResourceTracker with { Mut } = {\n"
+      ++ "  acquire = TrackerState { acquired = @ref.new 0, released = @ref.new 0 },\n"
+      ++ "  release = \\_ -> (),\n"
+      ++ "  make = \\st ->\n"
+      ++ "    let ops = makeOps st\n"
+      ++ "    let _ = ops.release ()\n"
+      ++ "    ops\n"
+      ++ "}\n"
+      ++ "scoped layer ScopedExtra : ResourceTracker with { Mut } = {\n"
+      ++ "  acquire = TrackerState { acquired = @ref.new 0, released = @ref.new 0 },\n"
+      ++ "  release = \\_ -> (),\n"
+      ++ "  make = \\st -> {\n"
+      ++ "    acquire = \\() -> incUnit st.acquired,\n"
+      ++ "    release = \\() -> incUnit st.released,\n"
+      ++ "    getAcquired = \\() -> @ref.get st.acquired,\n"
+      ++ "    getReleased = \\() -> @ref.get st.released,\n"
+      ++ "    extra = \\() -> 99\n"
+      ++ "  }\n"
+      ++ "}\n"
+      ++ "scoped layer ScopedIf : ResourceTracker with { Mut } = {\n"
+      ++ "  acquire = TrackerState { acquired = @ref.new 0, released = @ref.new 0 },\n"
+      ++ "  release = \\_ -> (),\n"
+      ++ "  make = \\st -> if true then makeOps st else makeOps st\n"
+      ++ "}\n"
+      ++ "effect layer EffectHelper : ResourceTracker with { Mut } =\n"
+      ++ "  makeOps (TrackerState { acquired = @ref.new 0, released = @ref.new 0 })\n"
+      ++ "layer PureTracker : ResourceTracker = {\n"
+      ++ "  acquire = \\() -> (),\n"
+      ++ "  release = \\() -> (),\n"
+      ++ "  getAcquired = \\() -> 11,\n"
+      ++ "  getReleased = \\() -> 22\n"
+      ++ "}\n"
+      ++ "fn runAll : Unit -> Int with { ResourceTracker }\n"
+      ++ "fn runAll () =\n"
+      ++ "  let _ = ResourceTracker.acquire ()\n"
+      ++ "  let _ = ResourceTracker.release ()\n"
+      ++ "  ResourceTracker.getAcquired () * 100 + ResourceTracker.getReleased ()\n"
+      ++ "pub fn main () =\n"
+      ++ "  let _ = runAll () |> Effect.provide ScopedLit\n"
+      ++ "  let _ = runAll () |> Effect.provide ScopedHelper\n"
+      ++ "  let _ = runAll () |> Effect.provide ScopedFnRef\n"
+      ++ "  let _ = runAll () |> Effect.provide ScopedVar\n"
+      ++ "  let _ = runAll () |> Effect.provide ScopedExtra\n"
+      ++ "  let _ = runAll () |> Effect.provide ScopedIf\n"
+      ++ "  let _ = runAll () |> Effect.provide EffectHelper\n"
+      ++ "  let _ = runAll () |> Effect.provide PureTracker\n"
+      ++ "  ()\n"
+  let (devDiag, relDiag) =
+    (
+      let dir = @fs.mkdtemp "/tmp/tky-layer-slot-XXXXXX"
+      let res =
+        (
+          let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"layerslotwb\"\nversion \"0.1.0\"\n"
+          let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main true\n"
+          let _ = @fs.writeFile (dir ++ "/main.tky") src
+          let g = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverBuild
+          let ws = @typ.checkWorkspaceWithMode g @typ.ModeNormal
+          let (devProg, _) = lowerWorkspaceForBuild ws ModeMain (@mutableMap.new ()) false
+          let (relProg, _) = lowerWorkspaceForBuild ws ModeMain (@mutableMap.new ()) true
+          let dDiag =
+            checkLayerRemap devProg "ScopedLit" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap devProg "ScopedHelper" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap devProg "ScopedFnRef" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap devProg "ScopedVar" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap devProg "ScopedExtra" [0, 4, 2, 3]
+              ++ "|" ++ checkLayerRemap devProg "ScopedIf" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap devProg "EffectHelper" [0, 3, 1, 2]
+              ++ "|" ++ (if findPureLayerBoxLen devProg.functions "PureTracker" 0 == 4 then "" else "PureTracker")
+          let rDiag =
+            checkLayerRemap relProg "ScopedLit" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap relProg "ScopedHelper" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap relProg "ScopedFnRef" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap relProg "ScopedVar" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap relProg "ScopedExtra" [0, 4, 2, 3]
+              ++ "|" ++ checkLayerRemap relProg "ScopedIf" [0, 3, 1, 2]
+              ++ "|" ++ checkLayerRemap relProg "EffectHelper" [0, 3, 1, 2]
+              ++ "|" ++ (if findPureLayerBoxLen relProg.functions "PureTracker" 0 == 4 then "" else "PureTracker")
+          (dDiag, rDiag)
+        ) |> Effect.ensuring (\() -> @fs.removeAll dir |> catch | IoError { message = _ } -> ())
+      res
+    ) |> catch | IoError { message } -> ("io:" ++ message, "io:" ++ message)
+  let _ = @test.assertEq devDiag "|||||||"
+  @test.assertEq relDiag "|||||||"
+
+capability WbReleaseLog {
+  count : Unit -> Int ! Never,
+  bump : Unit -> Unit ! Never
+}
+
+capability WbResourceTracker {
+  acquire : Unit -> Unit ! Never,
+  release : Unit -> Unit ! Never,
+  getAcquired : Unit -> Int ! Never,
+  getReleased : Unit -> Int ! Never
+}
+
+record WbTrackerState {
+  acquired : Ref,
+  released : Ref
+}
+
+fn wbMakeTrackerOps : WbTrackerState -> { acquire : Unit -> Unit ! Never with { Mut }, release : Unit -> Unit ! Never with { Mut }, getAcquired : Unit -> Int ! Never with { Mut }, getReleased : Unit -> Int ! Never with { Mut } } with { Mut }
+fn wbMakeTrackerOps st = {
+  acquire = \() ->
+    let _ = @ref.inc st.acquired
+    (),
+  release = \() ->
+    let _ = @ref.inc st.released
+    (),
+  getAcquired = \() -> @ref.get st.acquired,
+  getReleased = \() -> @ref.get st.released
+}
+
+scoped layer WbReleaseLogLayer : WbReleaseLog with { Mut } = {
+  acquire = @ref.new 0,
+  release = \_ -> (),
+  make = \r -> {
+    count = \() -> @ref.get r,
+    bump = \() ->
+      let _ = @ref.inc r
+      ()
+  }
+}
+
+scoped layer WbScopedLit : WbResourceTracker with { Mut, WbReleaseLog } = {
+  acquire = WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 },
+  release = \_ -> WbReleaseLog.bump (),
+  make = \st -> {
+    acquire = \() ->
+      let _ = @ref.inc st.acquired
+      (),
+    release = \() ->
+      let _ = @ref.inc st.released
+      (),
+    getAcquired = \() -> @ref.get st.acquired,
+    getReleased = \() -> @ref.get st.released
+  }
+}
+
+scoped layer WbScopedHelper : WbResourceTracker with { Mut, WbReleaseLog } = {
+  acquire = WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 },
+  release = \_ -> WbReleaseLog.bump (),
+  make = \st -> wbMakeTrackerOps st
+}
+
+scoped layer WbScopedFnRef : WbResourceTracker with { Mut, WbReleaseLog } = {
+  acquire = WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 },
+  release = \_ -> WbReleaseLog.bump (),
+  make = wbMakeTrackerOps
+}
+
+scoped layer WbScopedVar : WbResourceTracker with { Mut, WbReleaseLog } = {
+  acquire = WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 },
+  release = \_ -> WbReleaseLog.bump (),
+  make = \st ->
+    let ops = wbMakeTrackerOps st
+    let _ = ops.release ()
+    ops
+}
+
+scoped layer WbScopedExtra : WbResourceTracker with { Mut, WbReleaseLog } = {
+  acquire = WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 },
+  release = \_ -> WbReleaseLog.bump (),
+  make = \st -> {
+    acquire = \() ->
+      let _ = @ref.inc st.acquired
+      (),
+    release = \() ->
+      let _ = @ref.inc st.released
+      (),
+    getAcquired = \() -> @ref.get st.acquired,
+    getReleased = \() -> @ref.get st.released,
+    extra = \() -> 99
+  }
+}
+
+scoped layer WbScopedIf : WbResourceTracker with { Mut, WbReleaseLog } = {
+  acquire = WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 },
+  release = \_ -> WbReleaseLog.bump (),
+  make = \st -> if true then wbMakeTrackerOps st else wbMakeTrackerOps st
+}
+
+effect layer WbEffectHelper : WbResourceTracker with { Mut } =
+  wbMakeTrackerOps (WbTrackerState { acquired = @ref.new 0, released = @ref.new 0 })
+
+layer WbPureTracker : WbResourceTracker = {
+  acquire = \() -> (),
+  release = \() -> (),
+  getAcquired = \() -> 11,
+  getReleased = \() -> 22
+}
+
+fn wbBuildFiberTasks : Int -> MutableArray (Unit -> Int ! Never with { WbResourceTracker }) -> List (Unit -> Int ! Never with { WbResourceTracker }) with { Mut }
+fn wbBuildFiberTasks n acc =
+  if n <= 0 then @mutableArray.toList acc
+  else
+    let _ = @mutableArray.push acc (\() ->
+      @scope.acquireRelease
+        (\() ->
+          let _ = WbResourceTracker.acquire ()
+          n)
+        (\_ -> WbResourceTracker.release ())
+        (\v -> v))
+    wbBuildFiberTasks (n - 1) acc
+
+fn wbRun64Par : Unit -> (Int, Int) with { Async, Mut, WbResourceTracker }
+fn wbRun64Par () =
+  let tasks = wbBuildFiberTasks 64 (@mutableArray.new ())
+  let _ = @fiber.all tasks
+  (WbResourceTracker.getAcquired (), WbResourceTracker.getReleased ())
+
+test "non-alphabetical LayerScoped, LayerEffect, and LayerPure dispatch all slots across 64 fibers" =
+  let _ =
+    @test.assertEq
+      ((let (a, r) = wbRun64Par () |> Effect.provide WbScopedLit
+        (a, r, WbReleaseLog.count ())) |> Effect.provide WbReleaseLogLayer)
+      (64, 64, 1)
+  let _ =
+    @test.assertEq
+      ((let (a, r) = wbRun64Par () |> Effect.provide WbScopedHelper
+        (a, r, WbReleaseLog.count ())) |> Effect.provide WbReleaseLogLayer)
+      (64, 64, 1)
+  let _ =
+    @test.assertEq
+      ((let (a, r) = wbRun64Par () |> Effect.provide WbScopedFnRef
+        (a, r, WbReleaseLog.count ())) |> Effect.provide WbReleaseLogLayer)
+      (64, 64, 1)
+  let _ =
+    @test.assertEq
+      ((let (a, r) = wbRun64Par () |> Effect.provide WbScopedVar
+        (a, r, WbReleaseLog.count ())) |> Effect.provide WbReleaseLogLayer)
+      (64, 65, 1)
+  let _ =
+    @test.assertEq
+      ((let (a, r) = wbRun64Par () |> Effect.provide WbScopedExtra
+        (a, r, WbReleaseLog.count ())) |> Effect.provide WbReleaseLogLayer)
+      (64, 64, 1)
+  let _ =
+    @test.assertEq
+      ((let (a, r) = wbRun64Par () |> Effect.provide WbScopedIf
+        (a, r, WbReleaseLog.count ())) |> Effect.provide WbReleaseLogLayer)
+      (64, 64, 1)
+  let _ = @test.assertEq (wbRun64Par () |> Effect.provide WbEffectHelper) (64, 64)
+  @test.assertEq (wbRun64Par () |> Effect.provide WbPureTracker) (11, 22)

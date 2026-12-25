@@ -126,7 +126,6 @@ record FnState {
   pkgId : Int,
   imports : Map String Int,
   isClosure : Bool,
-  activeCapOpOrder : List String,
   nextLocal : Ref,
   stmts : MutableArray MirStmt,
   vars : MutableMap String MirPlace,
@@ -383,51 +382,183 @@ fn insertFieldPat arr j item =
     else
       @mutableArray.setAt arr j item
 
-fn hasFieldInitName : List @syn.FieldInit -> String -> Int -> Int -> Bool
-fn hasFieldInitName fs target i n =
-  if i < 0 || i >= n || i >= @list.len fs then false
-  else if (@list.at fs i).name == target then true
-  else hasFieldInitName fs target (i + 1) n
+fn sortAnonNames : List String -> List String with { Mut }
+fn sortAnonNames xs =
+  let n = @list.len xs
+  if n <= 1 then xs
+  else
+    let arr = @mutableArray.withCapacity n
+    let _ = copyStrs xs 0 n arr
+    let _ = sortAnonNamesLoop arr 1 n
+    @mutableArray.toList arr
 
-fn allOrderNamesPresent : List String -> List @syn.FieldInit -> Int -> Int -> Bool
-fn allOrderNamesPresent order fs i n =
-  if i < 0 || i >= n || i >= @list.len order then true
-  else if hasFieldInitName fs (@list.at order i) 0 (@list.len fs) then
-    allOrderNamesPresent order fs (i + 1) n
-  else false
+fn sortAnonNamesLoop : MutableArray String -> Int -> Int -> Unit with { Mut }
+fn sortAnonNamesLoop arr i n =
+  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
+  else
+    let item = @mutableArray.at arr i
+    let _ = insertAnonName arr i item
+    sortAnonNamesLoop arr (i + 1) n
 
-fn anonFieldsMatchOrder : List @syn.FieldInit -> List String -> Bool
-fn anonFieldsMatchOrder fs order =
-  let n = @list.len order
-  n > 0 && @list.len fs == n && allOrderNamesPresent order fs 0 n
+fn insertAnonName : MutableArray String -> Int -> String -> Unit with { Mut }
+fn insertAnonName arr j item =
+  if j < 0 || j >= @mutableArray.len arr then ()
+  else if j == 0 then @mutableArray.setAt arr 0 item
+  else
+    let prev = @mutableArray.at arr (j - 1)
+    if @typ.cmpAnonFieldName prev item > 0 then
+      let _ = @mutableArray.setAt arr j prev
+      insertAnonName arr (j - 1) item
+    else
+      @mutableArray.setAt arr j item
 
--- Match the same result positions as checkLayerExprWithCap. An anonymous
--- argument inside an operation still has the canonical field order, even
--- when its keys happen to be identical to the capability's operations.
-fn isOpTableResult : @syn.Expr -> @syn.Span -> Bool
-fn isOpTableResult expr target =
+fn typAnonFieldNames : List (String, @typ.Ty) -> Int -> Int -> MutableArray String -> List String with { Mut }
+fn typAnonFieldNames fs i n out =
+  if i < 0 || i >= n || i >= @list.len fs then @mutableArray.toList out
+  else
+    let (k, _) = @list.at fs i
+    let _ = @mutableArray.push out k
+    typAnonFieldNames fs (i + 1) n out
+
+fn mirAnonFieldNames : List (String, MirType) -> Int -> Int -> MutableArray String -> List String with { Mut }
+fn mirAnonFieldNames fs i n out =
+  if i < 0 || i >= n || i >= @list.len fs then @mutableArray.toList out
+  else
+    let (k, _) = @list.at fs i
+    let _ = @mutableArray.push out k
+    mirAnonFieldNames fs (i + 1) n out
+
+fn extractFieldInitNames : List @syn.FieldInit -> Int -> Int -> MutableArray String -> List String with { Mut }
+fn extractFieldInitNames fs i n out =
+  if i < 0 || i >= n || i >= @list.len fs then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at fs i).name
+    extractFieldInitNames fs (i + 1) n out
+
+fn strListEqLoop : List String -> List String -> Int -> Int -> Bool
+fn strListEqLoop a b i n =
+  if i < 0 || i >= n || i >= @list.len a || i >= @list.len b then true
+  else if @list.at a i != @list.at b i then false
+  else strListEqLoop a b (i + 1) n
+
+fn strListEq : List String -> List String -> Bool
+fn strListEq a b =
+  let n = @list.len a
+  n == @list.len b && strListEqLoop a b 0 n
+
+fn findStrIndex : List String -> String -> Int -> Int -> Int
+fn findStrIndex xs target i n =
+  if i < 0 || i >= n || i >= @list.len xs then -1
+  else if @list.at xs i == target then i
+  else findStrIndex xs target (i + 1) n
+
+fn fieldOrderFromTyp : @typ.Ty -> (Bool, List String) with { Mut }
+fn fieldOrderFromTyp ty =
+  match @typ.unwrapComptime ty with
+    | @typ.TAnonRecord fs -> (true, sortAnonNames (typAnonFieldNames fs 0 (@list.len fs) (@mutableArray.new ())))
+    | @typ.TOpTable m -> (true, sortAnonNames (@map.keys m))
+    | _ -> (false, [])
+
+fn unwrapLayerResultExpr : @syn.Expr -> @syn.Expr
+fn unwrapLayerResultExpr expr =
   match expr with
-    | @syn.EAnonRecord _ sp -> sp.line == target.line && sp.col == target.col && sp.file == target.file
+    | @syn.EAnn inner _ _ -> unwrapLayerResultExpr inner
     | @syn.EBlock stmts _ ->
       let last = @list.len stmts - 1
-      if last < 0 || last >= @list.len stmts then false
+      if last < 0 || last >= @list.len stmts then expr
       else
         match @list.at stmts last with
-          | @syn.StmtExpr e -> isOpTableResult e target
-          | _ -> false
-    | _ -> false
+          | @syn.StmtExpr e -> unwrapLayerResultExpr e
+          | _ -> expr
+    | _ -> expr
 
-fn isLayerOpTable : FnState -> @syn.Span -> Bool ! [IoError] with { Mut }
-fn isLayerOpTable st sp =
-  let pkg = requireLowerPkg st.ctx st.pkgId
-  @list.fold (\found name ->
-    if found then true
+fn resolveLayerRetFieldOrder : FnState -> @syn.Expr -> List String -> List String with { Mut }
+fn resolveLayerRetFieldOrder st expr capOpOrder =
+  let (okTop, topOrder) =
+    let (hasT, ty) = resolveLowerExprTy st (reqExprSpan expr)
+    if hasT then fieldOrderFromTyp ty else (false, [])
+  if okTop then topOrder
+  else
+    let tail = unwrapLayerResultExpr expr
+    let (okTail, tailOrder) =
+      let (hasT, ty) = resolveLowerExprTy st (reqExprSpan tail)
+      if hasT then fieldOrderFromTyp ty else (false, [])
+    if okTail then tailOrder
     else
-      match (@map.getOr pkg.layers name (dummyLayer ())).kind with
-        | @syn.LayerEffect body -> isOpTableResult body sp
-        | @syn.LayerScoped _ _ (@syn.ELam _ body _) -> isOpTableResult body sp
-        | _ -> false
-  ) false pkg.layerNames
+      match tail with
+        | @syn.EAnonRecord fields _ ->
+          sortAnonNames (extractFieldInitNames fields 0 (@list.len fields) (@mutableArray.new ()))
+        | @syn.EOpTable ops _ ->
+          sortAnonNames (extractOpNames ops 0 (@list.len ops) (@mutableArray.new ()))
+        | _ ->
+          match inferExprType st expr with
+            | MtAnonRecord fs ->
+              sortAnonNames (mirAnonFieldNames fs 0 (@list.len fs) (@mutableArray.new ()))
+            | _ -> sortAnonNames capOpOrder
+
+fn resolveLayerMakeFnRetFieldOrder : FnState -> @syn.Expr -> List String -> List String with { Mut }
+fn resolveLayerMakeFnRetFieldOrder st mk capOpOrder =
+  let (okTop, topOrder) =
+    let (hasT, ty) = resolveLowerExprTy st (reqExprSpan mk)
+    if hasT then
+      match @typ.unwrapComptime ty with
+        | @typ.TFn _ retTy _ -> fieldOrderFromTyp retTy
+        | _ -> (false, [])
+    else (false, [])
+  if okTop then topOrder
+  else
+    let tail = unwrapLayerResultExpr mk
+    let (okTail, tailOrder) =
+      let (hasT, ty) = resolveLowerExprTy st (reqExprSpan tail)
+      if hasT then
+        match @typ.unwrapComptime ty with
+          | @typ.TFn _ retTy _ -> fieldOrderFromTyp retTy
+          | _ -> (false, [])
+      else (false, [])
+    if okTail then tailOrder
+    else
+      let (okVar, varOrder) =
+        match tail with
+          | @syn.EVar q ->
+            let pid = resolvePkg st q.alias
+            if pid >= 0 && pid < @list.len st.ctx.ws.packages then
+              let pkg = @list.at st.ctx.ws.packages pid
+              if @map.has pkg.fns q.name then
+                fieldOrderFromTyp (@map.getOr pkg.fns q.name (dummyFn ())).retTy
+              else (false, [])
+            else (false, [])
+          | _ -> (false, [])
+      if okVar then varOrder
+      else
+        match inferExprType st mk with
+          | MtFn (MtAnonRecord fs) ->
+            sortAnonNames (mirAnonFieldNames fs 0 (@list.len fs) (@mutableArray.new ()))
+          | _ -> sortAnonNames capOpOrder
+
+fn emitCapVtableFields : FnState -> Int -> List String -> List String -> Int -> Int -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn emitCapVtableFields st recLocal srcOrder capOpOrder i n out =
+  if i < 0 || i >= n || i >= @list.len capOpOrder then @mutableArray.toList out
+  else
+    let opName = @list.at capOpOrder i
+    let srcIdx = findStrIndex srcOrder opName 0 (@list.len srcOrder)
+    if srcIdx < 0 then
+      raise (IoError { message = "missing capability op in layer record: " ++ opName })
+    else
+      let slotL = allocLocal st
+      let _ = emit st (MBoxGet slotL recLocal srcIdx)
+      let _ = @mutableArray.push out slotL
+      emitCapVtableFields st recLocal srcOrder capOpOrder (i + 1) n out
+
+-- Reorder a canonical lexicographically ordered record box into the
+-- capability declaration's slot order.
+fn emitCapVtableFromAnonRecord : FnState -> Int -> List String -> List String -> Int ! [IoError] with { Mut }
+fn emitCapVtableFromAnonRecord st recLocal srcOrder capOpOrder =
+  if strListEq srcOrder capOpOrder then recLocal
+  else
+    let opLocals = emitCapVtableFields st recLocal srcOrder capOpOrder 0 (@list.len capOpOrder) (@mutableArray.new ())
+    let vt = allocLocal st
+    let _ = emit st (MMakeBox vt 2 0 opLocals)
+    vt
 
 fn lookupParamMir : List String -> List MirType -> Int -> Int -> String -> MirType
 fn lookupParamMir ps args i n target =
@@ -1400,7 +1531,6 @@ fn subState st stmts vars varTys =
     pkgId = st.pkgId,
     imports = st.imports,
     isClosure = st.isClosure,
-    activeCapOpOrder = st.activeCapOpOrder,
     nextLocal = st.nextLocal,
     stmts = stmts,
     vars = vars,
@@ -1688,9 +1818,7 @@ fn lowerExpr st expr envVar =
         let _ = emit st (MCapGetOp d cap.capSlot opIdx envVar)
         d
     | @syn.EOpTable ops _ ->
-      let order =
-        if @list.len st.activeCapOpOrder > 0 then st.activeCapOpOrder
-        else extractOpNames ops 0 (@list.len ops) (@mutableArray.new ())
+      let order = sortAnonNames (extractOpNames ops 0 (@list.len ops) (@mutableArray.new ()))
       let opLocals = lowerLayerOps st order 0 (@list.len order) ops envVar (@mutableArray.new ())
       let d = allocLocal st
       let _ = emit st (MMakeBox d 2 0 opLocals)
@@ -1708,13 +1836,9 @@ fn lowerExpr st expr envVar =
       let _ = emit st (MMakeList d bls)
       d
     | @syn.ERecordLit q fields sp -> lowerRecordOrErrorLit st q fields sp envVar
-    | @syn.EAnonRecord fields sp ->
-      let fls =
-        if anonFieldsMatchOrder fields st.activeCapOpOrder && isLayerOpTable st sp then
-          lowerOrderedFields st st.activeCapOpOrder 0 (@list.len st.activeCapOpOrder) fields envVar (@mutableArray.new ())
-        else
-          let sorted = sortAnonFieldInits fields
-          lowerFieldInitValues st sorted 0 (@list.len sorted) envVar (@mutableArray.new ())
+    | @syn.EAnonRecord fields _ ->
+      let sorted = sortAnonFieldInits fields
+      let fls = lowerFieldInitValues st sorted 0 (@list.len sorted) envVar (@mutableArray.new ())
       let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
       let d = allocLocal st
       let _ = emit st (MMakeBox d 2 0 bfls)
@@ -2372,7 +2496,6 @@ fn lowerLambda st params body =
     pkgId = st.pkgId,
     imports = st.imports,
     isClosure = true,
-    activeCapOpOrder = st.activeCapOpOrder,
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = clVars,
@@ -2485,7 +2608,6 @@ fn buildOneShotGuardClosure st kLocal =
     pkgId = st.pkgId,
     imports = st.imports,
     isClosure = true,
-    activeCapOpOrder = st.activeCapOpOrder,
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = @mutableMap.new (),
@@ -2566,7 +2688,6 @@ fn beginRestClosure st freeVec outerK =
     pkgId = st.pkgId,
     imports = st.imports,
     isClosure = true,
-    activeCapOpOrder = st.activeCapOpOrder,
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = clVars,
@@ -2902,7 +3023,6 @@ fn lowerHandleOpClosure st arm =
     pkgId = st.pkgId,
     imports = st.imports,
     isClosure = true,
-    activeCapOpOrder = st.activeCapOpOrder,
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = clVars,
@@ -3988,6 +4108,104 @@ fn lowerPkgRefinements ctx pkg names i n out =
     })
     lowerPkgRefinements ctx pkg names (i + 1) n out
 
+fn lowerLayerVtableLambda : FnState -> List String -> @syn.Expr -> List String -> Int ! [IoError] with { Mut }
+fn lowerLayerVtableLambda st params body capOpOrder =
+  let bound = @mutableMap.new ()
+  let _ = addBoundNames params 0 (@list.len params) bound
+  let seen = @mutableMap.new ()
+  let freeVec = @mutableArray.new ()
+  let _ = collectFreeExpr body bound st.vars seen freeVec
+  let freeNames = @mutableArray.toList freeVec
+  let capLocals = @mutableArray.new ()
+  let clVars = @mutableMap.new ()
+  let clTys = @mutableMap.new ()
+  let _ = buildCaptures st freeNames 0 (@list.len freeNames) capLocals clVars clTys
+  let _ = bindLamParams params 0 (@list.len params) clVars
+  let csym = freshClosureSym st "tky_lam_"
+  let cSt = FnState {
+    ctx = st.ctx,
+    pkgId = st.pkgId,
+    imports = st.imports,
+    isClosure = true,
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = clVars,
+    varTys = clTys,
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
+  }
+  let _ = emit cSt MSafepoint
+  let rawRet = ensureBoxedSimd cSt (lowerExpr cSt body "")
+  let srcOrder = resolveLayerRetFieldOrder cSt body capOpOrder
+  let ret = emitCapVtableFromAnonRecord cSt rawRet srcOrder capOpOrder
+  let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = @list.len freeNames,
+    paramCount = @list.len params,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @mutableArray.toList cSt.stmts,
+    retLocal = ret,
+    simdLocalTys = collectSimdLocalTys cSt
+  })
+  let d = allocLocal st
+  let _ = emit st (MMakeClosure d csym (@mutableArray.toList capLocals))
+  d
+
+fn wrapScopedMakeClosure : FnState -> Int -> List String -> List String -> Int ! [IoError] with { Mut }
+fn wrapScopedMakeClosure st rawMkFn srcOrder capOpOrder =
+  let csym = freshClosureSym st "tky_lam_"
+  let cSt = FnState {
+    ctx = st.ctx,
+    pkgId = st.pkgId,
+    imports = st.imports,
+    isClosure = true,
+    nextLocal = @ref.new 0,
+    stmts = @mutableArray.new (),
+    vars = @mutableMap.new (),
+    varTys = @mutableMap.new (),
+    typeEnv = st.typeEnv,
+    simdLocals = @mutableMap.new (),
+    paramSimdTys = []
+  }
+  let _ = emit cSt MSafepoint
+  let mkCl = allocLocal cSt
+  let _ = emit cSt (MAssignCopy mkCl (PCapture 0))
+  let resArg = allocLocal cSt
+  let _ = emit cSt (MAssignCopy resArg (PParam 0))
+  let rawRec = allocLocal cSt
+  let _ = emit cSt (MCallClosure rawRec mkCl [resArg] "")
+  let vt = emitCapVtableFromAnonRecord cSt rawRec srcOrder capOpOrder
+  let _ = @mutableArray.push st.ctx.closures (MirClosureFn {
+    symbol = csym,
+    captureCount = 1,
+    paramCount = 1,
+    localsCount = @ref.get cSt.nextLocal,
+    body = @mutableArray.toList cSt.stmts,
+    retLocal = vt,
+    simdLocalTys = collectSimdLocalTys cSt
+  })
+  let d = allocLocal st
+  let _ = emit st (MMakeClosure d csym [rawMkFn])
+  d
+
+fn lowerScopedMake : FnState -> @syn.Expr -> List String -> Int ! [IoError] with { Mut }
+fn lowerScopedMake st mk capOpOrder =
+  match unwrapMirAnn mk with
+    | @syn.ELam params body _ ->
+      if @list.len params == 1 then
+        lowerLayerVtableLambda st params body capOpOrder
+      else
+        let rawMkFn = lowerExpr st mk ""
+        let srcOrder = resolveLayerMakeFnRetFieldOrder st mk capOpOrder
+        if strListEq srcOrder capOpOrder then rawMkFn
+        else wrapScopedMakeClosure st rawMkFn srcOrder capOpOrder
+    | _ ->
+      let rawMkFn = lowerExpr st mk ""
+      let srcOrder = resolveLayerMakeFnRetFieldOrder st mk capOpOrder
+      if strListEq srcOrder capOpOrder then rawMkFn
+      else wrapScopedMakeClosure st rawMkFn srcOrder capOpOrder
+
 fn lowerPkgLayers : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
 fn lowerPkgLayers ctx pkg names i n out =
   if i < 0 || i >= n || i >= @list.len names then
@@ -4000,7 +4218,6 @@ fn lowerPkgLayers ctx pkg names i n out =
       pkgId = pkg.pkgId,
       imports = pkg.imports,
       isClosure = false,
-      activeCapOpOrder = linfo.opNames,
       nextLocal = @ref.new 0,
       stmts = @mutableArray.new (),
       vars = @mutableMap.new (),
@@ -4019,14 +4236,14 @@ fn lowerPkgLayers ctx pkg names i n out =
           let _ = emit st (MMakeLayerSingle d linfo.capSlot vt)
           d
         | @syn.LayerEffect body ->
-          let buildFn = lowerLambda st ["_"] body
+          let buildFn = lowerLayerVtableLambda st ["_"] body linfo.opNames
           let d = allocLocal st
           let _ = emit st (MMakeLayerEffect d linfo.capSlot buildFn)
           d
         | @syn.LayerScoped acq rel mk ->
           let acqFn = lowerLambda st ["_"] acq
           let relFn = lowerExpr st rel ""
-          let mkFn = lowerExpr st mk ""
+          let mkFn = lowerScopedMake st mk linfo.opNames
           let d = allocLocal st
           let _ = emit st (MMakeLayerScoped d linfo.capSlot acqFn relFn mkFn)
           d
@@ -4244,7 +4461,6 @@ fn lowerOnePkgFnConcrete ctx pkg fname finfo out =
     pkgId = pkg.pkgId,
     imports = pkg.imports,
     isClosure = false,
-    activeCapOpOrder = [],
     nextLocal = @ref.new 0,
     stmts = @mutableArray.new (),
     vars = vars,
@@ -4316,7 +4532,6 @@ fn lowerTests ctx tests i n fns entryStmts nextL =
       pkgId = t.pkgId,
       imports = t.imports,
       isClosure = false,
-      activeCapOpOrder = [],
       nextLocal = @ref.new 0,
       stmts = @mutableArray.new (),
       vars = @mutableMap.new (),
