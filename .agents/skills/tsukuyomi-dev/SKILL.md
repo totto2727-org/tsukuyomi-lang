@@ -9,6 +9,8 @@ Use this workflow when designing, verifying, testing, or documenting Tsukuyomi (
 
 ## Compiler development and integration
 
+For large batches, develop in parallel on task branches using the existing CLI, cached builds and focused tests. Continue with dependent work as soon as those checks pass. In the background, the integrator merges reviewed groups into `main` in dependency order and queues each resulting commit SHA. Bootstrap and run full verification on one pinned SHA at a time in isolated worktrees. Record results by SHA. Avoid per-task regeneration and keep development moving while the queue runs.
+
 While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer a dedicated environment. Use shared environments only with explicit permission. Do not change the host operating system.
 
 If a stage fails, preserve the original SHA and isolate the fix on a separate hotfix branch. Rebase only your own unpublished downstream branches onto the fix. Never rewrite shared or published history. Retest affected code and consumers. Reuse successful results only for identical inputs. Repeat the full measurement only after you rebuild the complete stack.
