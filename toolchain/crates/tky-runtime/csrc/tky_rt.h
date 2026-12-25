@@ -794,6 +794,8 @@ void tky_mut_buf_unsafe_set_byte(TkyVal buf, int64_t idx, int64_t val);
 void tky_mut_buf_push_byte(TkyVal buf, int64_t b);
 void tky_mut_buf_push_str(TkyVal buf, TkyVal s);
 void tky_mut_buf_push_str_slice(TkyVal buf, TkyVal s, int64_t start, int64_t end);
+void tky_mut_buf_push_buf_slice(TkyVal buf, TkyVal src, int64_t start, int64_t len);
+void tky_mut_buf_push_u32_be(TkyVal buf, int64_t value);
 void tky_mut_buf_push_int(TkyVal buf, int64_t n);
 TkyVal tky_mut_buf_from_raw(const uint8_t* ptr, size_t len);
 TkyVal tky_mut_buf_slice(TkyVal buf, int64_t start, int64_t end);

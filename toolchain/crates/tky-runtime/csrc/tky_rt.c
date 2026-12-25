@@ -6669,6 +6669,31 @@ void tky_mut_buf_push_str_slice(TkyVal buf, TkyVal s, int64_t start, int64_t end
     b->len += take;
 }
 
+void tky_mut_buf_push_buf_slice(TkyVal buf, TkyVal src, int64_t start, int64_t len) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    if (src.tag != TKY_TAG_OBJ || !src.obj || src.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    TkyBuf* from = (TkyBuf*)src.obj;
+    if (start < 0 || (uint64_t)start >= from->len || len <= 0) return;
+    size_t n = from->len - (size_t)start;
+    if ((uint64_t)len < n) n = (size_t)len;
+    tky_buf_reserve(b, n);
+    // Read the pointer after reserve because src may be buf itself.
+    memcpy(b->data + b->len, from->data + start, n);
+    b->len += n;
+}
+
+void tky_mut_buf_push_u32_be(TkyVal buf, int64_t value) {
+    if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
+    TkyBuf* b = (TkyBuf*)buf.obj;
+    uint32_t word = (uint32_t)value;
+    tky_buf_reserve(b, 4);
+    b->data[b->len++] = (uint8_t)(word >> 24);
+    b->data[b->len++] = (uint8_t)(word >> 16);
+    b->data[b->len++] = (uint8_t)(word >> 8);
+    b->data[b->len++] = (uint8_t)word;
+}
+
 void tky_mut_buf_push_int(TkyVal buf, int64_t n) {
     if (buf.tag != TKY_TAG_OBJ || !buf.obj || buf.obj->kind != TKY_OBJ_MUT_BUF) return;
     TkyBuf* b = (TkyBuf*)buf.obj;
