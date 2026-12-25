@@ -22,10 +22,10 @@
   seedWasm ? fetchurl {
     name = "tky-command.wasm";
     urls = [
-      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-cm.3766ae96f9e4/tky.wasm"
-      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/a897191a051368238ce5021a247286000e4fa4f5/public/v/0.3.0-cm.3766ae96f9e4/tky.wasm"
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-cm.d13d2e58c529/tky.wasm"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b563262d211d285b46663b7d795521dc6328fb39/public/v/0.3.0-cm.d13d2e58c529/tky.wasm"
     ];
-    hash = "sha256-kNK4qQJojhbguXp2slt505r10vXU9nF/ulORtY825go=";
+    hash = "sha256-aWqeBYoDTcp5DUQf9Fy2sx0jBidjMih9R5x0wqzVo5M=";
   },
 }:
 let
