@@ -13,7 +13,7 @@ function schedule(root) {
       const module = await import(url.href);
       const client = await (root.dataset.tkyMode === "mount" ? module.mount : module.hydrate)(root, context);
       listeners.abort();
-      for (const args of queue) client.dispatch(...args);
+      for (const args of queue) await client.dispatch(...args);
       root.dispatchEvent(new CustomEvent("tky:ready", { detail: client }));
     })().catch(error => {
       listeners.abort();

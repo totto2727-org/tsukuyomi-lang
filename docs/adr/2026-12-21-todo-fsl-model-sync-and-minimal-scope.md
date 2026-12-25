@@ -75,7 +75,7 @@ Tsukuyomi adopts a single specification-driven workflow built on five coupled ch
 ## Related records
 
 - [Selective-Link rustls/HTTP2 Bridge, Syscall-First Standard Library, Neutral Naming, User-First Docs, and VM E2E Separation](2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md)
-- [Wasm Three-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
+- [Wasm Two-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
 - [Architecture Decision Index](../DECISIONS.md)
 - [Deferred Engineering Roadmap](../ROADMAP.md)
 - [Runtime Formal Verification Report](../../specs/VERIFICATION_REPORT.md)

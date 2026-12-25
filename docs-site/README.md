@@ -6,10 +6,10 @@ The same router mounts the [API reference](../compiler/docgen/routes.tky) and se
 
 ## Usage
 
-From the repository root (with prebuilt `_build/bin/tky` and native runtime artifacts available):
+Run the following command from the repository root. The flake supplies the compiler, runtime, Node.js and Effect.
 
 ```sh
-vp run docs:build
+nix run .#docs-build
 ```
 
 The build replaces `docs-site/_site`. It generates 13 guides and places the standard library API reference under `api/`.
@@ -30,7 +30,7 @@ Serve Wasm with the `application/wasm` MIME type. The CSP permits Wasm compilati
 To regenerate only the API reference:
 
 ```sh
-vp run docs:api
+nix run .#docs-api
 ```
 
 ## URL format and API mount
@@ -47,7 +47,7 @@ The defaults are `clean` and `/api`. The API mount must be a non-root path witho
 For example, build directory links and mount the API at `/reference/v1` with this command.
 
 ```sh
-TKY_DOC_URL_FORMAT=slash TKY_DOC_PREFIX=/reference/v1 vp run --no-cache docs:build
+TKY_DOC_URL_FORMAT=slash TKY_DOC_PREFIX=/reference/v1 nix run .#docs-build
 ```
 
 The verifier checks the generated files, navigation, Markdown links, search results and API backlinks.
@@ -60,11 +60,11 @@ Hosts can supply `@ui_web.UrlFormat` to `pageUrl`, `pagePath` and `pagePrefix` i
 
 ## Browser test
 
-After `vp run docs:build`, run these commands from the repository root with the same compiler environment.
+After `nix run .#docs-build`, enter `nix develop` and run these commands from the repository root.
 The test uses a separate output directory so the fixture stays out of the deployment.
 
 ```sh
-./_build/bin/tky build --target wasm-core --emit-js docs-site/search/mirror
+tky build --target web --emit-js docs-site/search/mirror
 mkdir -p _build/browser/islands
 cp docs-site/search/browser.html docs-site/search/browser.mjs _build/browser/
 cp std/ui_web/boot.mjs docs-site/search/_build/wasm/search.mjs docs-site/search/_build/wasm/search.wasm _build/browser/islands/
@@ -87,10 +87,10 @@ Configured for Cloudflare Workers Static Assets in `docs-site/wrangler.jsonc`:
 - Fallback `workers.dev` URL: `https://tsukuyomi-docs.totto2727.workers.dev`
 - Static assets directory: `./_site` (`not_found_handling: "404-page"`)
 
-Deploy with Wrangler OAuth authentication:
+The deploy app uses the verified `docs-build` store output and the pinned Wrangler CLI. Authenticate with Wrangler before publishing. To validate without publishing, run `nix run .#docs-deploy -- --dry-run`.
 
 ```sh
-vp run docs:deploy
+nix run .#docs-deploy
 ```
 
 Generated build and deploy directories (`_site/`, `_build/`, `dist/`, `.wrangler/`) are ignored by Git and must not be committed.

@@ -16,7 +16,7 @@ const tkyBin = join(repoRoot, "_build/bin/tky");
 const isOffline = process.argv.includes("--offline");
 const mode = isOffline ? "offline" : "live";
 
-execFileSync(tkyBin, ["build", "--target", "wasm", "examples/pokedex_app"], {
+execFileSync(tkyBin, ["build", "--target", "wasm-jspi", "--emit-js", "examples/pokedex_app"], {
   cwd: repoRoot,
   stdio: "inherit",
 });
@@ -28,7 +28,7 @@ const cssSourcePath = join(scriptDir, "web/styles.css");
 const hydrateSourcePath = join(scriptDir, "web/hydrate.mjs");
 
 const { loadModule, WebFetch } = await import(wrapperPath);
-const mod = await loadModule();
+const mod = await Effect.runPromise(loadModule());
 assert.equal(mod.liveAllocations(), 0n, "initial Wasm liveAllocations must be 0n");
 
 let hostFetchCalls = 0;
@@ -52,7 +52,7 @@ const webFetchLayer = Layer.succeed(WebFetch, {
 });
 
 const rawJson = await Effect.runPromise(
-  mod.effects.web_runPokedexWeb(mode).pipe(Effect.provide(webFetchLayer))
+  mod.fn.web_runPokedexWeb(mode).pipe(Effect.provide(webFetchLayer))
 );
 
 const result = JSON.parse(rawJson);

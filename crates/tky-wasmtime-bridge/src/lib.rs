@@ -184,7 +184,7 @@ pub unsafe extern "C" fn tky_wasmtime_eval_check_plugin_cstr(
     }
 }
 
-/// Run a Core Wasm module on the async Wasmtime runtime (with fuel auto-yield and zero JSPI/Asyncify).
+/// Run a Core Wasm module on the async Wasmtime runtime (with fuel auto-yield and no JSPI).
 ///
 /// # Safety
 /// `wasm_path`, `entry`, and `args_json` must be null or valid NUL-terminated UTF-8 strings. The

@@ -7,46 +7,34 @@ project=$2
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 
-emit() {
-  "$TKY_WASMTIME_RUN_BIN" --print-stats "$1" -- emit-c "$project" "$work/out.c" 2>"$work/stats"
-}
+wasm-tools validate "$module"
+wasm-tools component wit "$module" > "$work/world.wit"
+grep -Fq 'export wasi:cli/run@0.2.0' "$work/world.wit"
+wasm-tools print "$module" | awk '/\(import "tky_host"/ { bad=1 } /canon resource.drop/ { drops++ } END { exit (bad || !drops) }'
 
-if ! emit "$module"; then
-  if ! grep -Fq 'aarch64/inst/' "$work/stats" || ! grep -Fq 'pc_rel <= self.max_pos_range()' "$work/stats"; then
-    cat "$work/stats" >&2
-    exit 1
-  fi
-  echo 'Retrying the AArch64 branch-range failure with merged Wasm functions' >&2
-  "$TKY_WASM_OPT" --enable-simd --enable-multivalue --enable-tail-call --enable-bulk-memory \
-    --enable-sign-ext --enable-mutable-globals --duplicate-function-elimination \
-    --merge-similar-functions "$module" -o "$work/merged.wasm"
-  rm -f "$work/out.c"
-  if ! emit "$work/merged.wasm"; then
-    cat "$work/stats" >&2
-    exit 1
-  fi
-fi
-cat "$work/stats" >&2
-grep -Fq 'exit_code=0 ' "$work/stats"
-grep -Fq 'live_allocations=0 ' "$work/stats"
+mkdir -p "$work/bridge/lib" "$work/bridge/include"
+cp -L "$TKY_RT_LIB_PATH" "$work/bridge/lib/libtky_rt.a"
+cp -L "$TKY_RT_INCLUDE_DIR"/* "$work/bridge/include/"
+emit() {
+  wasmtime run -W component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432 \
+    --dir "$work/bridge::/bridge" --dir "$project::/project" --dir "$work::/out" --dir "$TKY_STD_DIR::/std" \
+    --env TKY_STD_DIR=/std --env "TKY_TRIPLE=$TKY_TRIPLE" \
+    --env TKY_RT_INCLUDE_DIR=/bridge/include --env TKY_RT_LIB_PATH=/bridge/lib/libtky_rt.a \
+    "$module" emit-c "$@"
+}
+export TKY_TRIPLE=aarch64-unknown-linux-gnu
+emit /project /out/out.c
 test -s "$work/out.c"
-if [[ -f "$work/merged.wasm" ]]; then
-  mv "$work/merged.wasm" "$module"
-fi
 
 # The guest must be able to describe a link without running the host compiler
 # or probing the host OS. Exercise both target sources and a path with spaces.
 check_args() {
   local args="$work/$1.args" source="$work/$1 output.c"
   shift
-  "$TKY_WASMTIME_RUN_BIN" --print-stats "$module" -- emit-c "$@" \
-    --emit-cc-args "$args" "$project" "$source" 2>"$work/stats" || {
-    cat "$work/stats" >&2
-    exit 1
-  }
-  grep -E 'mode=core exit_code=0 .*live_allocations=0( |$)' "$work/stats"
+  emit "$@" --emit-cc-args "/out/${args##*/}" /project "/out/${source##*/}"
+  cmp "$work/out.c" "$source"
   test -s "$source"
-  for arg in -std=c11 -I "$TKY_RT_INCLUDE_DIR" "$source" "$TKY_RT_LIB_PATH"; do
+  for arg in -std=c11 -I /bridge/include "/out/${source##*/}" /bridge/lib/libtky_rt.a; do
     grep -Fxq -- "$arg" "$args"
   done
   if grep -Eq '^(-O|-o$|@)' "$args"; then exit 1; fi

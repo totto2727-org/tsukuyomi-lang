@@ -2,18 +2,135 @@
 // Tests all required behaviors on Node v26 WebAssembly.promising / WebAssembly.Suspending.
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
-import { Cause, Context, Duration, Effect, Exit, Fiber, Layer } from 'effect'
+import { Cause, Context, Duration, Effect, Exit, Fiber, Layer, Option, Result } from 'effect'
 
-import { loadModule, AuditLog, RiskRejectedError } from './_build/wasm/wasm_jspi_demo.mjs'
+import { loadModule, loadModuleSync, LoadError, AuditLog, RiskRejectedError } from './_build/wasm/wasm_jspi_demo.mjs'
 
-const mod = await loadModule()
+const wasmUrl = new URL('./_build/wasm/wasm_jspi_demo.wasm', import.meta.url)
+const bytes = readFileSync(wasmUrl)
+const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+const load = loadModule()
+assert.ok(Effect.isEffect(load))
+const mod = await Effect.runPromise(load)
+assert.notEqual(await Effect.runPromise(load), mod)
+for (const source of [
+  wasmUrl,
+  await WebAssembly.compile(bytes),
+  fileURLToPath(wasmUrl),
+  buffer,
+  bytes,
+  'data:application/wasm;base64,' + bytes.toString('base64'),
+]) {
+  const instance = await Effect.runPromise(loadModule(source))
+  assert.equal(instance.invoke('compute_heavyFib', 7n), 13n)
+  assert.equal(instance.liveAllocations(), 0n)
+}
+for (const source of [bytes, buffer]) {
+  const instance = Result.getOrThrow(loadModuleSync(source))
+  assert.deepEqual(instance.invoke('nonNegative', 3n), Result.succeed(3n))
+  assert.deepEqual(await Effect.runPromise(instance.invoke('delayedScore', 9n)), Option.some(9n))
+  assert.equal(instance.liveAllocations(), 0n)
+}
+
+function assertLoadFailure(result, stage) {
+  assert.ok(Result.isFailure(result))
+  assert.ok(result.failure instanceof LoadError)
+  assert.equal(result.failure._tag, 'LoadError')
+  assert.equal(result.failure.stage, stage)
+  assert.ok(result.failure.cause instanceof Error)
+}
+
+const empty = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])
+// A valid module with one required function import x.y, absent from the host.
+const missingImport = new Uint8Array([...empty, 1, 4, 1, 96, 0, 0, 2, 7, 1, 1, 120, 1, 121, 0, 0])
+for (const [source, stage] of [
+  [new URL('./missing.wasm', wasmUrl), 'read'],
+  [bytes.subarray(0, 3), 'compile'],
+  [missingImport, 'link'],
+  [empty, 'host'],
+]) {
+  assertLoadFailure(await Effect.runPromise(Effect.result(loadModule(source))), stage)
+  assertLoadFailure(loadModuleSync(source), stage)
+}
+const promising = WebAssembly.promising
+try {
+  WebAssembly.promising = undefined
+  assertLoadFailure(await Effect.runPromise(Effect.result(load)), 'jspi')
+  assertLoadFailure(loadModuleSync(bytes), 'jspi')
+} finally {
+  WebAssembly.promising = promising
+}
+
+assert.equal(mod.invoke('compute_heavyFib', 10n), 55n)
+assert.deepEqual(mod.invoke('scoreResult', -1n), Result.fail('negative'))
+assert.throws(() => mod.invoke('toString'), TypeError)
+assert.throws(() => mod.invoke('tky_entry_main'), TypeError)
+assert.equal('invokeEffect' in mod, false)
+const main = mod.runMain()
+assert.ok(Effect.isEffect(main))
+assert.equal(await Effect.runPromise(main), undefined)
+assert.equal(mod.exitCode(), 0)
 assert.equal(mod.liveAllocations(), 0n, 'initial liveAllocations must be 0n')
+
+// A declared error is an outer Result. An explicit Result stays a value in both APIs.
+const dts = readFileSync(new URL('./_build/wasm/wasm_jspi_demo.d.ts', import.meta.url), 'utf8')
+const direct = dts.slice(dts.indexOf('  fn: {'), dts.indexOf('  effects: {'))
+assert.doesNotMatch(dts, /Promise<|invokeEffect\(|\[key: string\]/)
+assert.equal(dts, readFileSync(new URL('./_build/wasm/wasm_jspi_demo.d.mts', import.meta.url), 'utf8'))
+assert.ok(direct.includes('compute_heavyFib(n: bigint): bigint;'))
+assert.ok(direct.includes('nonNegative(n: bigint): Result.Result<bigint, RiskRejectedError>;'))
+assert.ok(direct.includes('checkedScore(n: bigint): Result.Result<Result.Result<bigint, string>, RiskRejectedError>;'))
+assert.ok(direct.includes('delayedScore(n: bigint): Effect.Effect<Option.Option<bigint>, never, never>;'))
+assert.ok(
+  direct.includes('compute_auditedRiskCheck(score: bigint): Effect.Effect<bigint, RiskRejectedError, AuditLog>;'),
+)
+assert.equal(mod.fn.compute_heavyFib(10n), 55n)
+assert.deepEqual(mod.fn.findScore(-1n), Option.none())
+assert.deepEqual(mod.fn.findScore(0n), Option.some(0n))
+assert.deepEqual(mod.fn.scoreResult(-1n), Result.fail('negative'))
+assert.deepEqual(mod.fn.scoreResult(2n), Result.succeed(2n))
+assert.deepEqual(mod.fn.nonNegative(2n), Result.succeed(2n))
+const negative = mod.fn.nonNegative(-1n)
+assert.ok(Result.isFailure(negative))
+assert.ok(negative.failure instanceof RiskRejectedError)
+assert.equal(negative.failure.reason, 'negative')
+assert.ok(Result.isFailure(mod.fn.checkedScore(-1n)))
+assert.deepEqual(mod.fn.checkedScore(0n), Result.succeed(Result.fail('negative')))
+assert.deepEqual(Effect.runSync(mod.effects.checkedScore(0n)), Result.fail('negative'))
+assert.ok(Result.isFailure(Effect.runSync(Effect.result(mod.effects.checkedScore(-1n)))))
+for (const value of [Result.succeed(Option.some(42n)), Result.succeed(Option.none()), Result.fail('invalid')]) {
+  assert.deepEqual(mod.fn.echoNested(value), value)
+}
+const delayed = mod.fn.delayedScore(9n)
+assert.ok(Effect.isEffect(delayed))
+assert.deepEqual(await Effect.runPromise(delayed), Option.some(9n))
+const recorded = []
+const audited = mod.invoke('compute_auditedRiskCheck', 5n)
+assert.ok(Effect.isEffect(audited))
+assert.deepEqual(recorded, [])
+const logger = Layer.succeed(AuditLog, {
+  record: (message) =>
+    Effect.sync(() => {
+      // A synchronous export must stay synchronous inside an active JSPI call.
+      assert.equal(mod.fn.compute_heavyFib(18n), 2584n)
+      recorded.push(message)
+    }),
+})
+assert.equal(await Effect.runPromise(audited.pipe(Effect.provide(logger))), 5n)
+assert.deepEqual(recorded, ['score=5'])
+const missingOp = await Effect.runPromiseExit(audited.pipe(Effect.provide(Layer.succeed(AuditLog, {}))))
+assert.ok(Exit.isFailure(missingOp))
+assert.match(String(Cause.squash(missingOp.cause)), /Missing op "record"/)
+assert.throws(() => mod.invoke('compute_heavyFib', ['owned before failure', Symbol()]), /Unsupported JS value/)
+assert.equal(mod.liveAllocations(), 0n)
 
 // (a) 4x60ms concurrent @clock.sleepMs via @fiber.zip completes in < 160ms (through Effect.gen + Effect.runPromise)
 const sleepElapsed = await Effect.runPromise(
   Effect.gen(function* () {
-    return yield* mod.effects.demoConcurrentSleep()
+    return yield* mod.fn.demoConcurrentSleep()
   }),
 )
 assert.ok(sleepElapsed < 160n, `Expected 4x60ms concurrent sleep < 160ms, got ${sleepElapsed}ms`)
@@ -44,12 +161,12 @@ const { sum1, sum2, doubleArr } = await Effect.runPromise(
       assert.equal(rawHdr.getBigUint64(32, true), 5n, 'raw header len must be 5n')
       assert.equal(rawHdr.getBigUint64(40, true), 8n, 'raw header elem_size must be 8n')
 
-      const s1 = yield* mod.effects.compute_sumSlab(slab)
+      const s1 = mod.fn.compute_sumSlab(slab)
       assert.equal(s1, 1500n, 'Wasm must read JS-allocated SlabView zero-copy (100+200+300+400+500 = 1500)')
 
       // Mutate directly in wasm.memory.buffer via BigInt64Array (zero copy) and verify Wasm sees it!
       slab.data[0] = 1000n
-      const s2 = yield* mod.effects.compute_sumSlab(slab)
+      const s2 = mod.fn.compute_sumSlab(slab)
       assert.equal(s2, 2400n, 'Wasm must immediately observe in-place BigInt64Array mutation')
 
       // Also verify Wasm-returned Slab managed by Effect.Scope

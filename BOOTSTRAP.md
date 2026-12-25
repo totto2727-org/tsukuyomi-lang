@@ -4,76 +4,77 @@ Tsukuyomi is a **100% self-hosted compiler** written in `.tky` (`compiler/*` + `
 
 ## Seed input
 
-Use [seed 0.3.0-seed.c67cf0f75a8d](https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-seed.c67cf0f75a8d/tky.wasm).
+The previous public Core seed remains available as [seed 0.3.0-seed.c67cf0f75a8d](https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-seed.c67cf0f75a8d/tky.wasm).
 The [pinned mirror](https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/b7d6bc967bb91246967304e251c6c19e89a51e0c/public/v/0.3.0-seed.c67cf0f75a8d/tky.wasm) serves the same 25,126,290 bytes.
 The SHA-256 is `93808fccdc0ce3cc9261941fc12053ab87b7695ceaf1e0b89517e11c6932c73b`.
 See [seed provenance](docs/REFERENCES.md#wasm-bootstrap-seed) for both commits, the Nix SRI, and the Binaryen 133 optimization passes.
 
-The local launcher delegates seed retrieval and verification to Nix. Reserve `_build/wasm/tky.wasm` for output.
+The pending WASI Command version is `0.3.0-cm.1` (25,592,768 bytes).
+The source integration branch has no download URL for this Command.
+Use an existing compatible CLI for source checks.
+After the history rebuild, regenerate each stage from the official seed and verify each fixed point before publication.
+Do not substitute earlier artifacts for these checks.
 
-Nix uses a fixed-output `fetchurl` with the same digest in SRI format.
-The sandbox needs no Git history or network access. A failed Wasm build must never trigger a C seed fallback.
+For local distribution verification, supply the verified file from the repository root.
+
+```sh
+export TKY_COMMAND_SEED="$PWD/_build/wasm/candidate.wasm"
+nix build --impure --expr '
+  let flake = builtins.getFlake (toString ./.);
+  in flake.packages.${builtins.currentSystem}.tsukuyomi.override {
+    seedWasm = builtins.path {
+      path = builtins.getEnv "TKY_COMMAND_SEED";
+      name = "tky-command.wasm";
+    };
+  }'
+```
+
+The local file must match SHA-256 `84bf8c0e990103d4709c3a2d9100dcdbd421d74ca5386734b56f9f562547e995`.
+There is no fallback to the previous seed or generated C.
 
 ## Native dependencies
 
-[The Nix bridge bundle](nix/README.md) supplies the runtime, native archives, host objects, headers and Wasmtime runner. Each input is a separate derivation. Nix fetches the [pinned Ibex source](docs/REFERENCES.md) for the TypeScript bridge. Local Cargo tests can also use a checkout of that revision under `_build/ibex`.
+[The Nix bridge bundle](nix/README.md) supplies the runtime, native archives, host objects, and headers. Each input is a separate derivation. Nix fetches the [pinned Ibex source](docs/REFERENCES.md) for the TypeScript bridge. Local Cargo tests can also use a checkout of that revision under `_build/ibex`.
 
 ## First local build
 
-From the repository root, obtain the verified compiler and `tkyx` from Nix.
+For everyday work, enter the dependency shell and build the current sources directly.
 
 ```sh
-with-auth-proxy nix build .#tsukuyomi -L
-export PATH="$PWD/result/bin:$PATH"
+with-auth-proxy nix develop
+bash scripts/dev.sh dev
+tky check .
 ```
 
-Run the launcher to create `_build/bridges` and `_build/toolchain` and install the CLI wrappers and Wasm module. Keep both output links while using this installation.
+Set `TKY_BOOTSTRAP_CLI` to a compatible native executable or reuse `_build/bin/tky`. Without a native CLI, set `TKY_COMMAND_SEED` to the verified Command above until it is published. The workspace launcher checks the digest and obtains Stage A locally. It builds the three workspace tools with the compiler cache enabled. See [development tasks](nix/README.md) for the lookup order and independent runs.
 
-```sh
-./scripts/bootstrap.tkyx
-```
+## Distribution verification
 
-For `vp run ci`, set `TKY_NODE` to the Node.js executable if the default path is unavailable.
-Use [Binaryen 129](docs/REFERENCES.md) for the release tests. If multiple versions are installed, set `TKY_WASM_OPT` to its `wasm-opt` executable.
+Use `with-auth-proxy nix build .#tsukuyomi -L` to verify the actual distribution after publishing the pinned seed. The explicit `tkyx scripts/bootstrap.tkyx` installer creates `_build/bridges` and `_build/toolchain` and installs the verified wrappers and Wasm module. Keep both links while using this installation. Normal checks use `bash scripts/dev.sh ci` and never call the installer.
 
 ## Stage A and the two-stage fixed point
 
-1. Build the runtime and required bridges from the checkout. Run the verified seed with `tky-wasmtime-run --print-stats --max-memory-mib 4096` and the checkout's `std/`. The 4 GiB limit applies only to trusted compiler runs.
-2. Use `emit-c` on `cmd/tky` to produce `seed.c`. Require exit code zero, nonempty C, and `live_allocations=0`. Link the C with Clang and the native dependencies to produce Stage A.
-3. Stage A builds Stage B from `cmd/tky`. Stage B repeats the build to produce Stage C. Both use `build --no-cache --backend c --release`.
-4. Run `emit-c` with Stage B and Stage C on the same `cmd/tky` source. Compare their C11 files and executables with SHA-256 and `cmp`.
-5. Install Stage C only if both comparisons succeed. Nix prints both SHA-256 pairs in the build log. The local launcher atomically installs the wrapper at `_build/bin/tky`.
+1. Build the runtime and bridges. `nix/bootstrap-command.sh` checks the seed digest and runs the Command with upstream Wasmtime. It mounts sources, materialized bridge files and output separately.
+2. The guest emits C and one literal Clang argument per line. Translate guest paths into host paths and pass the arguments as an array to link Stage A.
+3. Stage A builds B and B builds C. Compare both the generated C11 and the executables byte for byte. Stage C builds the next statistics-enabled Command.
 
-Stage C builds `cmd/tky_wasm` with `--no-cache --target wasm-core --release`. For byte comparisons, keep the absolute checkout path and build flags identical. Contract diagnostics in the module can contain absolute source paths.
+## Reproduce the candidate
 
-The AArch64 Nix build runs `--version` with the release module. Only the same branch-range error triggers `wasm-opt --reorder-functions-by-name`.
-The runner must load the reordered module and report its version before installation. [The final check](nix/verify-wasm.sh) also requires successful C emission and zero live allocations. It can merge duplicate and similar functions only for that same AArch64 branch-range failure.
-
-## `tky.wasm` Wasmtime Seed Execution
-
-The self-hosted Wasm compiler artifact is standardized as `tky.wasm` (`_build/wasm/tky.wasm` locally, `$out/share/tsukuyomi/wasm/tky.wasm` in Nix outputs).
-
-Verify `_build/wasm/tky.wasm` directly via `tky-wasmtime-run`:
+Use compiler and sources from `d5837ecddda147cb75beb0deff1f0f2a28889e78`, the matching native bridges and Binaryen 133. Keep the checkout path stable because contract diagnostics can contain source paths. Set `TOOLS` to the checkout containing these verification scripts and `TKY_BIN` to the matching native compiler. Run in the source checkout. Omit `--release` to keep guest RC counters enabled.
 
 ```sh
-TKY_STD_DIR=/tmp/empty_std \
-  ./_build/bridges/bin/tky-wasmtime-run \
-  --print-stats ./_build/wasm/tky.wasm -- emit-c /path/to/workspace /tmp/out.c
+mkdir -p _build/wasm
+export TKY_STD_DIR="$PWD/std"
+"$TKY_BIN" build --no-cache --target wasm-cm cmd/tky_wasm -o _build/wasm/raw.wasm
+python3 "$TOOLS/scripts/wasm_cm/optimize.py" _build/wasm/raw.wasm _build/wasm/candidate.wasm "$BINARYEN_133/bin/wasm-opt"
+sha256sum _build/wasm/candidate.wasm
+bash "$TOOLS/scripts/test_wasm_command_leak.sh" _build/wasm/candidate.wasm
+bash "$TOOLS/nix/verify-wasm.sh" _build/wasm/candidate.wasm "$PWD/examples/wasm_cm_demo/core_sync_app"
 ```
 
-The standalone E2E check runs this workflow against a temporary multi-package project and verifies `exit_code=0`, `live_allocations=0`, and zero `PERCEUS RC LEAK` warnings:
-
-```sh
-./scripts/test_wasm_selfhost.tkyx
-```
-
-## Exporting compiler arguments
-
-With a compiler supporting argument export, run `tky emit-c cmd/tky seed.c --triple aarch64-unknown-linux-gnu --emit-cc-args cc.args`. Without `--triple`, the driver uses `TKY_TRIPLE`, then the host.
-
-The bootstrap module imports `tky_host` and runs under `tky-wasmtime-run`. Plain `wasmtime run --dir` cannot supply these imports. Give the guest access to the workspace, bridge bundle and output directory. Pass an explicit triple or set `TKY_TRIPLE` to avoid invoking `uname` in the guest.
-
-Each line of `cc.args` is one literal Clang argument. Preserve spaces and argument order when reading it into an array. The list includes the C source, runtime headers, resolved native libraries, runtime archive and platform flags. Supply the optimization level and `-o` yourself. Avoid shell evaluation and response-file expansion. Older seeds can still use plain `emit-c` with the existing explicit link command.
+Set `TKY_RT_INCLUDE_DIR` and `TKY_RT_LIB_PATH` to the runtime headers and archive before verification.
+Only the program Core passes through Binaryen. The prelude and adapter stay intact.
+The control must exit successfully and the injected leak must fail with `PERCEUS RC LEAK live_allocations=1`.
 
 ## Strict two-commit bridge
 

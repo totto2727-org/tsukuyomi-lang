@@ -638,7 +638,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | `effect-ts`    | `packages/atom/react`        | `53597b351b66` | React-specific JavaScript atom bindings are superseded by native Signal std/ui.           |
 | `effect-ts`    | `packages/atom/solid`        | `53597b351b66` | SolidJS-specific JavaScript atom bindings are superseded by native Signal std/ui.         |
 | `effect-ts`    | `packages/atom/vue`          | `53597b351b66` | Vue-specific JavaScript atom bindings are superseded by native Signal std/ui.             |
-| `effect-ts`    | `packages/tools/dprint`      | `53597b351b66` | Effect monorepo dprint plugin; Tsukuyomi uses compiler/fmt and vp fmt.                    |
+| `effect-ts`    | `packages/tools/dprint`      | `53597b351b66` | Effect monorepo dprint plugin; Tsukuyomi uses compiler/fmt and oxfmt.                     |
 | `effect-ts`    | `packages/tools/jsdocs`      | `53597b351b66` | TypeScript JSDoc maintenance script specific to the Effect-TS monorepo.                   |
 | `effect-ts`    | `packages/tools/npm-promote` | `53597b351b66` | Effect-TS npm publishing automation; not applicable to Tsukuyomi stdlib.                  |
 | `effect-ts`    | `packages/tools/oxc`         | `53597b351b66` | Effect-specific TypeScript Oxc plugin; Tsukuyomi uses compiler/check_lint.                |

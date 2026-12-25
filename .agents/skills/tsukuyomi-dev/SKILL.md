@@ -18,7 +18,7 @@ Before publication or replacement, verify the candidate and destination against 
 1. Fetch `origin/main`. Record the base SHA, owner, files, prerequisite commits and acceptance tests for each task. Assign one integrator. Give each task a separate branch and linked worktree at its agreed base. Keep outputs and writable caches private. Budget CPU, memory and disk across all jobs on each host. Reduce `TKY_JOBS` or serialize large builds under pressure.
 2. Make each commit buildable and limit it to one purpose. Include a regression test for each fix. Separate moves and necessary path updates from behavior changes. Check links and command paths before and after a move.
 3. Run the local build below and test the changed packages and their direct consumers. For OS-specific code, linking, bridges or Nix changes, run the affected checks on macOS and Linux. Hand off the base and ordered commit SHAs, dependencies, commands, host, results and outstanding checks.
-4. In a clean integration worktree, apply reviewed commits to current `origin/main` in dependency order. Resolve conflicts against the intended interfaces. Check reverse dependencies, including indirect callers and generated bindings. Run the full regression suite once on the combined macOS tree. Use the CI command in [AGENTS.md](../../../AGENTS.md) and the toolchain verification script `./scripts/test.tkyx`. Before a formal release, run the full suite on both macOS and Linux.
+4. In a clean integration worktree, apply reviewed commits to current `origin/main` in dependency order. Resolve conflicts against the intended interfaces. Check reverse dependencies, including indirect callers and generated bindings. Run the full regression suite once on the combined macOS tree. Use the combined `ci workspace-test` command in [AGENTS.md](../../../AGENTS.md). Before a formal release, run the full suite on both macOS and Linux.
 5. On failure, repeat the failing command on the base and successive commits. Fix the first failing change and repeat affected checks and integration tests. Fetch again and inspect `git log origin/main..HEAD` and `git diff --check origin/main HEAD`. If main advanced, integrate again and retest. Publish only approved commits with `git push origin HEAD:main`. Verify the SHA with `git ls-remote origin refs/heads/main`. Never force a push.
 
 ### Local builds
@@ -28,13 +28,14 @@ Use Nix only for development dependencies. The only development exception for a 
 Share an immutable native CLI as a starting compiler only when its host architecture, OS, runtime ABI and accepted source language match. Record its source SHA. Rebuild after changes to the compiler, CLI, standard library, runtime or build inputs. Refresh native dependencies first if they changed. Test with the new executable. Keep caching enabled across edits.
 
 ```sh
-mkdir -p _build/dev
-tky build --backend c cmd/tky -o _build/dev/tky
-_build/dev/tky check compiler/types
-_build/dev/tky test --no-sync compiler/types
+bash scripts/dev.sh packages compiler/json compiler/diag
 ```
 
-Replace `compiler/types` with each affected package. For an independent run, start with empty `TKY_CACHE_DIR` and `TKYX_CACHE_DIR` directories.
+Pass repository-relative directories that contain `tky.pkg`. This task runs a cached `tky build --backend c cmd/tky`, then uses `_build/bin/tky` for `check` and `test --timings --no-sync` on each distinct package. It stops at the first failure. It replaces only `_build/bin/tky` so tests that start the CLI use the current compiler. Run `bash scripts/dev.sh dev` when you need updated workspace tools.
+
+To identify direct consumers of `compiler/json`, run `git grep -l '"tsukuyomi/compiler/json"' -- '*/tky.pkg'`. Repeat the search for each consumer to find indirect callers. Include generated bindings and host-specific tests separately. Pass the selected directories explicitly.
+
+Use `python3 scripts/verify.py --mode affected --base origin/main` to preview host gates for tracked changes. Use `--mode integration` for the combined tree and `--mode release` for both full suites. The planner prints a matrix without executing it. A missing or empty diff selects both full suites. Run the selected gates together with `bash scripts/dev.sh verify` followed by the target names for that host. Keep distribution and seed checks separate from local builds.
 
 ### Fixed points and seeds
 

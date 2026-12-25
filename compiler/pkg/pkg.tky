@@ -278,21 +278,23 @@ pub fn hasRegularEntry root rel directory =
     let parts = @str.split rel "/"
     @list.len parts <= 128 && validPathParts parts 0 && checkPathParts root parts 0 (if directory then 2 else 1)
 
-fn collectFiles : String -> List String -> Int -> Int -> MutableArray String -> MutableArray String -> MutableArray String -> (List String, List String, List String) with { Fs, Mut }
+fn collectFiles : String -> List String -> Int -> Int -> MutableMap String Unit -> MutableMap String Unit -> MutableMap String Unit -> (List String, List String, List String) with { Fs, Mut }
 fn collectFiles dir entries i n srcOut wbOut bbOut =
   if i < 0 || i >= n || i >= @list.len entries then
-    (@mutableArray.toList srcOut, @mutableArray.toList wbOut, @mutableArray.toList bbOut)
+    -- Directory streams need not be ordered (notably on WASI). Use sorted
+    -- string keys, as in topoAll, before assigning declaration and closure IDs.
+    (@mutableMap.keys srcOut, @mutableMap.keys wbOut, @mutableMap.keys bbOut)
   else
     let name = @list.at entries i
     let full = dir ++ "/" ++ name
     let _ =
       if not (@str.endsWith name ".tky") || entryKind full != 1 then ()
       else if @str.endsWith name "_wbtest.tky" then
-        @mutableArray.push wbOut full
+        @mutableMap.set wbOut full ()
       else if @str.endsWith name "_test.tky" then
-        @mutableArray.push bbOut full
+        @mutableMap.set bbOut full ()
       else
-        @mutableArray.push srcOut full
+        @mutableMap.set srcOut full ()
     collectFiles dir entries (i + 1) n srcOut wbOut bbOut
 
 fn checkDupAliases : String -> List ImportSpec -> Int -> Int -> MutableMap String Int -> Unit ! [IoError] with { Mut }
@@ -319,7 +321,7 @@ fn scanDir modName relPath dir isStd out =
       let (isMain, imports, cSources, nativeLibs) =
         parsePkgLines lines 0 (@list.len lines) false 0 0 (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
       let (srcFiles, wbFiles, bbFiles) =
-        collectFiles dir entries 0 n (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
+        collectFiles dir entries 0 n (@mutableMap.new ()) (@mutableMap.new ()) (@mutableMap.new ())
       let pkgPath =
         if isStd then
           "std/" ++ relPath
@@ -724,16 +726,57 @@ fn prefetchSources files n cache =
       let sources = @parallelism.mapFiles (\path -> @fs.readFile path) paths
       cacheSources paths sources 0 cache
 
+fn collectSources : List String -> Int -> Int -> MutableMap String String -> Map String Int -> Map String Int -> MutableArray (Map String Int, Map String Int, String) -> Int ! [IoError] with { Fs, Mut }
+fn collectSources files i bytes cache aliases available out =
+  if i < 0 || i >= @list.len files then bytes
+  else
+    let src = readCachedFile (@list.at files i) cache
+    let _ = @mutableArray.push out (aliases, available, src)
+    collectSources files (i + 1) (bytes + @str.len src) cache aliases available out
+
+fn sourceRefs : Map String Int -> Map String Int -> String -> Array String
+fn sourceRefs aliases available src =
+  @mut.withLocalMut (\() ->
+    let refs = @mutableArray.new ()
+    let _ = scanSrcRefsDriver src 0 (@str.len src) (@mutableMap.fromMap aliases) (@mutableMap.fromMap available) (@mutableMap.new ()) refs
+    @mutableArray.toArray refs)
+
+-- Replay first occurrences in file order, regardless of worker completion order.
+fn publishRefs : Array (Array String) -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
+fn publishRefs batches i j seen queue =
+  if i < 0 || i >= @array.len batches then ()
+  else
+    let refs = @array.at batches i
+    if j < 0 || j >= @array.len refs then publishRefs batches (i + 1) 0 seen queue
+    else
+      let _ = enqueueStdPath (@array.at refs j) seen queue
+      publishRefs batches i (j + 1) seen queue
+
 fn scanFileListStdRefs :
   List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut, Async }
 fn scanFileListStdRefs files i n localAliases availStd seenStd queue fileContents =
+  let _ = if i == 0 then prefetchSources files n fileContents else ()
+  if i == 0 && n >= 8 && n == @list.len files && @parallelism.jobs () > 1 then
+    let sources = @mutableArray.new ()
+    let bytes = collectSources files 0 0 fileContents (@mutableMap.toMap localAliases) (@mutableMap.toMap availStd) sources
+    if bytes >= 65536 then
+      let inputs = @mutableArray.toArray sources
+      let batches = @parallelism.map (\input ->
+        let (local, avail, src) = input
+        sourceRefs local avail src) inputs
+      publishRefs batches 0 0 seenStd queue
+    else scanRefsSerial files i n localAliases availStd seenStd queue fileContents
+  else scanRefsSerial files i n localAliases availStd seenStd queue fileContents
+
+fn scanRefsSerial :
+  List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray String -> MutableMap String String -> Unit ! [IoError] with { Fs, Mut }
+fn scanRefsSerial files i n localAliases availStd seenStd queue fileContents =
   if i < 0 || i >= n || i >= @list.len files then ()
   else
-    let _ = if i == 0 then prefetchSources files n fileContents else ()
     let fp = @list.at files i
     let src = readCachedFile fp fileContents
     let _ = scanSrcRefsDriver src 0 (@str.len src) localAliases availStd seenStd queue
-    scanFileListStdRefs files (i + 1) n localAliases availStd seenStd queue fileContents
+    scanRefsSerial files (i + 1) n localAliases availStd seenStd queue fileContents
 
 fn enqueuePkgExplicitStd : List ImportSpec -> Int -> Int -> MutableMap String Int -> MutableArray String -> Unit with { Mut }
 fn enqueuePkgExplicitStd imps i n seenStd queue =
@@ -933,7 +976,7 @@ fn bfsStdPkgs stdDir stdQueue idx availStd seenStd rawMap fileContents =
           let (isMain, imports, cSources, nativeLibs) =
             parsePkgLines lines 0 (@list.len lines) false 0 0 (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
           let (srcFiles, _wbFiles, _bbFiles) =
-            collectFiles pDir entries 0 (@list.len entries) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
+            collectFiles pDir entries 0 (@list.len entries) (@mutableMap.new ()) (@mutableMap.new ()) (@mutableMap.new ())
           let _ = checkDupAliases stdPath imports 0 (@list.len imports) (@mutableMap.new ())
           let pInfo = PackageInfo {
             pkgId = 0, path = stdPath, dir = pDir, isMain = isMain, isStd = true,
@@ -992,7 +1035,7 @@ pub fn discoverWorkspaceWithModeAndCache dir mode fileContents =
         let (isMain, imports, cSources, nativeLibs) =
           parsePkgLines lines 0 (@list.len lines) false 0 0 (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
         let (srcFiles, wbFiles, bbFiles) =
-          collectFiles pDir entries 0 (@list.len entries) (@mutableArray.new ()) (@mutableArray.new ()) (@mutableArray.new ())
+          collectFiles pDir entries 0 (@list.len entries) (@mutableMap.new ()) (@mutableMap.new ()) (@mutableMap.new ())
         let _ = checkDupAliases stdPath imports 0 (@list.len imports) (@mutableMap.new ())
         let pInfo = PackageInfo {
           pkgId = 0, path = stdPath, dir = pDir, isMain = isMain, isStd = true,

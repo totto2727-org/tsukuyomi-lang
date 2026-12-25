@@ -116,6 +116,11 @@ function errMsg(err) {
   return err?.message ?? String(err)
 }
 
+// Defer VS Code's Thenable APIs until the guest invokes the service.
+function hostEffect(operation) {
+  return (...args) => Effect.promise(() => operation(...args))
+}
+
 export function createVscodeWindowLayer(VscodeWindow, vscodeApi, extScope) {
   return Layer.succeed(VscodeWindow, {
     showInformationMessage: (msg) => {
@@ -127,20 +132,20 @@ export function createVscodeWindowLayer(VscodeWindow, vscodeApi, extScope) {
     showErrorMessage: (msg) => {
       vscodeApi.window?.showErrorMessage?.(msg)
     },
-    showQuickPick: async (items, placeHolder) => {
+    showQuickPick: hostEffect(async (items, placeHolder) => {
       if (typeof vscodeApi.window?.showQuickPick !== 'function') {
         return 'cancelled'
       }
       const picked = await vscodeApi.window.showQuickPick(items, { placeHolder })
       return picked === undefined || picked === null ? 'cancelled' : `ok:${String(picked)}`
-    },
-    showInputBox: async (prompt, placeHolder) => {
+    }),
+    showInputBox: hostEffect(async (prompt, placeHolder) => {
       if (typeof vscodeApi.window?.showInputBox !== 'function') {
         return 'cancelled'
       }
       const value = await vscodeApi.window.showInputBox({ prompt, placeHolder })
       return value === undefined || value === null ? 'cancelled' : `ok:${String(value)}`
-    },
+    }),
     createOutputChannel: (name) => {
       try {
         const ch =
@@ -203,7 +208,7 @@ export function createVscodeWindowLayer(VscodeWindow, vscodeApi, extScope) {
         return `err:${errMsg(err)}`
       }
     },
-    postWebviewMessage: async (rawId, msgJson) => {
+    postWebviewMessage: hostEffect(async (rawId, msgJson) => {
       const entry = extScope.handles.get(Number(rawId))
       if (!entry?.disposable?.panel) {
         return 'err:webview panel not found'
@@ -214,7 +219,7 @@ export function createVscodeWindowLayer(VscodeWindow, vscodeApi, extScope) {
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
+    }),
     disposeWebviewPanel: (rawId) => extScope.disposeHandle(rawId),
     getActiveFilePath: () => vscodeApi.window?.activeTextEditor?.document?.uri?.fsPath ?? '',
   })
@@ -257,13 +262,13 @@ export function createVscodeWorkspaceLayer(VscodeWorkspace, vscodeApi, extScope,
         : cfg?.get?.(key)
       return raw === undefined || raw === null ? '' : String(raw)
     },
-    findFiles: async (include, exclude) => {
+    findFiles: hostEffect(async (include, exclude) => {
       if (typeof vscodeApi.workspace?.findFiles !== 'function') {
         return []
       }
       const uris = await vscodeApi.workspace.findFiles(include, exclude || undefined)
       return uris.map((u) => u.fsPath ?? String(u))
-    },
+    }),
     pathExists: (filePath) => {
       if (!fsApi) {
         return false
@@ -284,7 +289,7 @@ export function createVscodeWorkspaceLayer(VscodeWorkspace, vscodeApi, extScope,
         return ''
       }
     },
-    applyWorkspaceEditJson: async (editJson) => {
+    applyWorkspaceEditJson: hostEffect(async (editJson) => {
       if (typeof vscodeApi.workspace?.applyEdit !== 'function') {
         return 'err:workspace.applyEdit unavailable'
       }
@@ -295,7 +300,7 @@ export function createVscodeWorkspaceLayer(VscodeWorkspace, vscodeApi, extScope,
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
+    }),
     createFileWatcher: (globPattern) => {
       try {
         const watcher =
@@ -328,7 +333,7 @@ export function createVscodeCommandsLayer(VscodeCommands, vscodeApi, extScope, c
       }
     },
     disposeCommand: (rawId) => extScope.disposeHandle(rawId),
-    executeCommand: async (cmdId, argsJson) => {
+    executeCommand: hostEffect(async (cmdId, argsJson) => {
       if (typeof vscodeApi.commands?.executeCommand !== 'function') {
         return `err:command execution unavailable for ${cmdId}`
       }
@@ -340,7 +345,7 @@ export function createVscodeCommandsLayer(VscodeCommands, vscodeApi, extScope, c
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
+    }),
   })
 }
 
@@ -356,7 +361,7 @@ export function createVscodeLanguageClientLayer(
   const clients = new Map()
 
   return Layer.succeed(VscodeLanguageClient, {
-    startClient: async (specJson) => {
+    startClient: hostEffect(async (specJson) => {
       try {
         const spec = JSON.parse(specJson)
         const launch = serverLaunch(spec, vscodeApi?.workspace?.getConfiguration?.('tsukuyomi'), envSource)
@@ -400,7 +405,7 @@ export function createVscodeLanguageClientLayer(
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
+    }),
     stopClient: (rawId) => {
       const id = Number(rawId)
       if (id <= 0) {
@@ -432,7 +437,7 @@ export function createVscodeLanguageClientLayer(
       }
       return Boolean(clients.get(id)?.running)
     },
-    sendRequest: async (rawId, method, paramsJson) => {
+    sendRequest: hostEffect(async (rawId, method, paramsJson) => {
       const entry = clients.get(Number(rawId))
       if (!entry?.running) {
         return 'err:language client not running'
@@ -445,8 +450,8 @@ export function createVscodeLanguageClientLayer(
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
-    sendNotification: async (rawId, method, paramsJson) => {
+    }),
+    sendNotification: hostEffect(async (rawId, method, paramsJson) => {
       const entry = clients.get(Number(rawId))
       if (!entry?.running) {
         return 'err:language client not running'
@@ -460,7 +465,7 @@ export function createVscodeLanguageClientLayer(
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
+    }),
   })
 }
 
@@ -474,18 +479,18 @@ export function createVscodeEnvLayer(VscodeEnv, vscodeApi, envSource = process.e
       }
       return toolName
     },
-    clipboardReadText: async () => {
+    clipboardReadText: hostEffect(async () => {
       if (typeof vscodeApi.env?.clipboard?.readText !== 'function') {
         return ''
       }
       return String(await vscodeApi.env.clipboard.readText())
-    },
-    clipboardWriteText: async (txt) => {
+    }),
+    clipboardWriteText: hostEffect(async (txt) => {
       if (typeof vscodeApi.env?.clipboard?.writeText === 'function') {
         await vscodeApi.env.clipboard.writeText(txt)
       }
-    },
-    openExternalUri: async (uri) => {
+    }),
+    openExternalUri: hostEffect(async (uri) => {
       if (typeof vscodeApi.env?.openExternal !== 'function') {
         return 'ok'
       }
@@ -495,7 +500,7 @@ export function createVscodeEnvLayer(VscodeEnv, vscodeApi, envSource = process.e
       } catch (err) {
         return `err:${errMsg(err)}`
       }
-    },
+    }),
   })
 }
 

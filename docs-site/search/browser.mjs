@@ -22,17 +22,20 @@ async function test() {
   input.value = "日本語";
   input.dispatchEvent(new Event("input", { bubbles: true }));
   const b = await clients[1];
+  await c.idle();
   check(a.state === b.state && a.module.memory === b.module.memory, "Shared runtime was duplicated");
   check(guide.firstElementChild === input && mirror.firstElementChild === message, "SSR node replaced");
   check(input.value === "日本語" && app.firstElementChild.value === "日本語", "First event was lost");
   check(message.textContent === "日本語", "Split message delivery failed");
   document.dispatchEvent(new CustomEvent("tky:message", { detail: { json: '{"query":42}' } }));
+  await Promise.all([a.idle(), c.idle()]);
   check(message.textContent === "日本語", "Invalid message passed schema validation");
-  b.dispose();
-  a.dispatch("query", "input", "next");
+  await b.dispose();
+  await a.dispatch("query", "input", "next");
+  await c.idle();
   check(message.textContent === "next" && input.value === "日本語", "Unsubscribe failed");
-  a.dispose();
-  c.dispose();
+  await a.dispose();
+  await c.dispose();
   check(a.module.liveAllocations() === 0n && c.module.liveAllocations() === 0n, "Live Wasm allocations");
   result.textContent = "PASS";
 }

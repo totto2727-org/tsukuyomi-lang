@@ -54,7 +54,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - V5 Resource-exhaustion findings show one untrusted input and measured or provable superlinear work, unbounded allocation, or a crossed default limit; local operator-chosen limits do not count.
 - V6 Bridge and sandbox findings show the ABI bytes, IBSL v1 offsets, capability declaration, or import/fuel/memory limit that is violated, with the exact host or guest symbol.
 - V7 Network and web findings include the request path, headers, authentication configuration, and verification flag; a default-path defect with a reproducer outranks a non-default configuration.
-- V8 Reproduce with the repository's VM-free harness where possible (`vp run ci`, `tky test`, co-located `*_test.tky` or `*.fsl`); reserve `vp run test:e2e:vm` for isolated-VM QA.
+- V8 Reproduce with the repository's VM-free harness where possible (`nix run .#ci`, `tky test`, co-located `*_test.tky` or `*.fsl`); reserve `nix run .#test-e2e-vm` for isolated-VM QA.
 
 ## Surfaces
 
@@ -167,7 +167,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - input: pull-request patches, workflow definitions, lockfiles, build manifests, `.tkyx` scripts, repository tools, and toolchain configuration.
 - invariants:
   - I1 CI workflows declare read-only contents permission and pin action/tool revisions. Enforced: `.github/workflows/ci.yml` `permissions`, `.github/workflows/actions.lock`.
-  - I2 AEL freshness and compatibility docs are checked by the repository task graph. Enforced: `vite.config.ts` `aelCheckScript`, `check:ael`.
+  - I2 AEL freshness and compatibility docs are checked by the repository task graph. Enforced: [Nix checks](nix/tasks.nix) `check-ael` and `check-compat`.
 - sinks: shell command execution, CI runner environment, toolchain downloads, cache writes, and generated compatibility files.
 
 ### S11 Documentation, policy, and static docs site

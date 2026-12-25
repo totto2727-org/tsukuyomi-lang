@@ -98,7 +98,7 @@ let portSchema =
 
 ## TypeScript `.d.ts` の自動出力 {#dts}
 
-`--target wasm-core` または `--target wasm-jspi` に `--emit-js` を付けると、4 値表現を保った `.mjs` / `.d.ts` が生成されます。
+`--target wasm-jspi` に `--emit-js` を付けると、4 値表現を保った `.mjs` / `.d.ts` が生成されます。
 
 ```text
 Option String                  -> tag?: string

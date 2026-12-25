@@ -171,8 +171,7 @@ tky build --backend c .
 # リリース最適化（C11 -O3、ThinLTO）
 tky build --backend c --release .
 
-# WebAssembly（同期 / 非同期 JSPI / Component Model）
-tky build --target wasm-core .
+# WebAssembly（同期・非同期 JSPI / Component Model）
 tky build --target wasm-jspi --emit-js .
 tky build --target wasm-cm --emit-wit .
 ```
@@ -181,9 +180,8 @@ tky build --target wasm-cm --emit-wit .
 | --- | --- | --- |
 | `--backend c` | ネイティブ実行ファイル | 日常の開発・テスト |
 | `--backend c --release` | 最適化済みネイティブバイナリ | 本番配布・`--emit-header` |
-| `--target wasm-core` | 同期 Wasm モジュール | 最小 Wasm 環境 |
-| `--target wasm-jspi` | 非同期対応 Wasm + `.mjs` / `.d.ts` | ブラウザ / Node / Workers |
-| `--target wasm-cm` | Component Model + `.wit` | 多言語ホスト連携 |
+| `--target wasm-jspi` | 同期・非同期対応 Wasm + `.mjs` / `.d.ts` | ブラウザ / Node / Workers |
+| `--target wasm-cm` | Component Model + `.wit` | Wasmtime / 多言語ホスト連携 |
 
 開発ビルドとテストは `-O0 -DTKY_RT_STATS=1` で実行し、依存パッケージのオブジェクトを再利用します。テスト固有のコードは通常のビルドから分離します。リリース時はパッケージごとにコンパイルし、ThinLTO でリンクします。`tky build --release --single-c .` は `--no-cache` と同じく、単一の C ファイルを LTO なしでコンパイルします。
 

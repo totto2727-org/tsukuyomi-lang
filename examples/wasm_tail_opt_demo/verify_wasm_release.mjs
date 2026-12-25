@@ -1,6 +1,6 @@
 // End-to-end verification of Perceus RC-safe Wasm tail calls (0x12 / 0x13),
 // Binaryen 129 `wasm-opt -O3` release optimization, V8 JSPI + real effect@4.1.5 parity,
-// and self-hosted tky.wasm optimization & multi-package compilation on Node v26.
+// and multi-package compilation with the installed WASI Command on Wasmtime.
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -13,13 +13,13 @@ import { Cause, Context, Duration, Effect, Exit, Fiber, Layer } from 'effect'
 
 const demoDir = path.dirname(new URL(import.meta.url).pathname)
 const repoRoot = path.resolve(demoDir, '../..')
-const tkyBin = path.join(repoRoot, '_build/bin/tky')
+const tkyBin = process.env.TKY_BIN ?? path.join(repoRoot, '_build/bin/tky')
 const jspiDemoDir = path.join(repoRoot, 'examples/wasm_jspi_demo')
-const pinnedNixWasmOpt = '/nix/store/47xzp5d808pxywpsr90dd7vmwb8lz2x0-binaryen-129/bin/wasm-opt'
 
 const wasmOptFlags = [
   '-O3',
   '--enable-simd',
+  '--enable-multivalue',
   '--enable-tail-call',
   '--enable-bulk-memory',
   '--enable-sign-ext',
@@ -43,10 +43,7 @@ function resolveWasmOpt() {
       return { binary: cand, source: 'PATH' }
     }
   }
-  if (fs.existsSync(pinnedNixWasmOpt)) {
-    return { binary: pinnedNixWasmOpt, source: 'nix-fallback' }
-  }
-  throw new Error('wasm-opt not found (checked TKY_WASM_OPT, PATH, and pinned Binaryen 129 Nix path)')
+  throw new Error('wasm-opt not found (checked TKY_WASM_OPT and PATH)')
 }
 
 function runCommand(cmd, args, label, extraEnv = {}) {
@@ -104,7 +101,7 @@ function countOpcodesInBody(bytes, start, end) {
     readUleb(bytes, pos) // count
     pos.i += 1 // valtype
   }
-  let callCount = 0
+  const callTargets = []
   let callIndirectCount = 0
   let returnCallCount = 0
   let returnCallIndirectCount = 0
@@ -130,8 +127,7 @@ function countOpcodesInBody(bytes, start, end) {
       const targetCount = readUleb(bytes, pos)
       for (let t = 0; t <= targetCount; t++) readUleb(bytes, pos)
     } else if (op === 0x10) {
-      readUleb(bytes, pos)
-      callCount += 1
+      callTargets.push(readUleb(bytes, pos))
     } else if (op === 0x11) {
       readUleb(bytes, pos)
       readUleb(bytes, pos)
@@ -184,7 +180,7 @@ function countOpcodesInBody(bytes, start, end) {
       }
     }
   }
-  return { callCount, callIndirectCount, returnCallCount, returnCallIndirectCount }
+  return { callCount: callTargets.length, callTargets, callIndirectCount, returnCallCount, returnCallIndirectCount }
 }
 
 function scanWasmOpcodes(bytes) {
@@ -260,7 +256,9 @@ function scanWasmOpcodes(bytes) {
     for (const [name, fidx] of exportToFuncIdx.entries()) {
       if (name.endsWith(suffix)) {
         const bodyIdx = fidx - importedFuncCount
-        return { name, fidx, stats: funcStats[bodyIdx] }
+        const stats = funcStats[bodyIdx]
+        const callees = stats.callTargets.map((target) => funcStats[target - importedFuncCount])
+        return { name, fidx, stats, callees }
       }
     }
     throw new Error(`Export ending with '${suffix}' not found`)
@@ -289,22 +287,22 @@ function optimizeWithWasmOpt(wasmOpt, inPath, outPath, label) {
 }
 
 async function runTailDemoChecks(tailModExports, bytes, label) {
-  const mod = await tailModExports.loadModule(bytes)
+  const mod = await Effect.runPromise(tailModExports.loadModule(bytes))
   assert.equal(mod.liveAllocations(), 0n, `${label}: initial liveAllocations must be 0n`)
 
-  const sum = await Effect.runPromise(mod.effects.sumTail(1_000_000n, 0n))
+  const sum = mod.fn.sumTail(1_000_000n, 0n)
   assert.equal(sum, 500_000_500_000n, `${label}: sumTail(1_000_000, 0) mismatch`)
 
-  const even = await Effect.runPromise(mod.effects.isEvenTail(1_000_000n))
+  const even = mod.fn.isEvenTail(1_000_000n)
   assert.equal(even, true, `${label}: isEvenTail(1_000_000) must be true`)
 
-  const odd = await Effect.runPromise(mod.effects.isOddTail(999_999n))
+  const odd = mod.fn.isOddTail(999_999n)
   assert.equal(odd, true, `${label}: isOddTail(999_999) must be true`)
 
   const indirect = await Effect.runPromise(mod.effects.demoIndirectTail())
   assert.equal(indirect, 4242n, `${label}: demoIndirectTail() must be 4242n`)
 
-  const rcVal = await Effect.runPromise(mod.effects.callerWithRcAlloc(42n))
+  const rcVal = mod.fn.callerWithRcAlloc(42n)
   assert.equal(rcVal, 59n, `${label}: callerWithRcAlloc(42) must be 59n`)
 
   const AuxTag = Context.Service('AuxTraceTag')
@@ -336,16 +334,16 @@ async function runTailDemoChecks(tailModExports, bytes, label) {
     `${label}: @scope.acquireRelease trace order mismatch`,
   )
 
-  const catchErrVal = await Effect.runPromise(mod.effects.callerWithCatch(-7n))
+  const catchErrVal = mod.fn.callerWithCatch(-7n)
   assert.equal(catchErrVal, 24n, `${label}: callerWithCatch(-7) must be 24n`)
-  const catchOkVal = await Effect.runPromise(mod.effects.callerWithCatch(21n))
+  const catchOkVal = mod.fn.callerWithCatch(21n)
   assert.equal(catchOkVal, 42n, `${label}: callerWithCatch(21) must be 42n`)
 
   assert.equal(mod.liveAllocations(), 0n, `${label}: final liveAllocations must be 0n`)
 }
 
 async function runJspiParityChecks(jspiExports, optBytes) {
-  const mod = await jspiExports.loadModule(optBytes)
+  const mod = await Effect.runPromise(jspiExports.loadModule(optBytes))
   assert.equal(mod.liveAllocations(), 0n, 'jspi-opt: initial liveAllocations must be 0n')
 
   const sleepElapsed = await Effect.runPromise(mod.effects.demoConcurrentSleep())
@@ -362,9 +360,9 @@ async function runJspiParityChecks(jspiExports, optBytes) {
         assert.equal(slab.magic, 'IBSL')
         assert.equal(slab.version, 1)
         assert.equal(slab.data.buffer, mod.memory.buffer)
-        const s1 = yield* mod.effects.compute_sumSlab(slab)
+        const s1 = mod.fn.compute_sumSlab(slab)
         slab.data[0] = 1000n
-        const s2 = yield* mod.effects.compute_sumSlab(slab)
+        const s2 = mod.fn.compute_sumSlab(slab)
         const wasmSlab = yield* mod.SlabView.scoped(mod.effects.compute_makeDoubleSlab(7n))
         return { sum1: s1, sum2: s2, doubleArr: wasmSlab.toArray() }
       }),
@@ -464,7 +462,7 @@ async function runJspiParityChecks(jspiExports, optBytes) {
   return { sleepElapsed, interleavedTicks, sum1, sum2, cancelTky, cancelJs, timeoutElapsed, fiberInterruptElapsed }
 }
 
-async function runSelfhostOptCheck(compilerMjsPath, optCompilerBytes, tmpDir) {
+function runSelfhostCheck(compilerWasmPath, tmpDir, buildEnv) {
   const projDir = path.join(tmpDir, 'selfhost_opt_proj')
   fs.mkdirSync(path.join(projDir, 'math'), { recursive: true })
   fs.mkdirSync(path.join(projDir, 'app'), { recursive: true })
@@ -484,35 +482,52 @@ async function runSelfhostOptCheck(compilerMjsPath, optCompilerBytes, tmpDir) {
   )
 
   const outC = path.join(tmpDir, 'selfhost_opt.c')
-  const prevArgv = process.argv
-  const compilerMod = await import(pathToFileURL(compilerMjsPath).href)
-  const inst = await compilerMod.loadModule(optCompilerBytes)
-  try {
-    process.argv = [process.execPath, compilerMjsPath, 'emit-c', projDir, outC]
-    await inst.runMain()
-  } finally {
-    process.argv = prevArgv
-  }
-  assert.equal(inst.liveAllocations(), 0n, `tky.wasm (opt) leaked allocations: ${inst.liveAllocations()}`)
-  assert.ok(fs.existsSync(outC), 'tky.wasm (opt) did not emit C file')
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+  const triple =
+    process.env.TKY_TRIPLE ?? `${arch}-${process.platform === 'darwin' ? 'apple-darwin' : 'unknown-linux-gnu'}`
+  runCommand(
+    process.env.TKY_WASMTIME ?? 'wasmtime',
+    [
+      'run',
+      '-W',
+      'component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432',
+      '--dir',
+      `${projDir}::/project`,
+      '--dir',
+      `${tmpDir}::/out`,
+      '--dir',
+      `${buildEnv.TKY_STD_DIR}::/std`,
+      '--env',
+      'TKY_STD_DIR=/std',
+      '--env',
+      `TKY_TRIPLE=${triple}`,
+      compilerWasmPath,
+      'emit-c',
+      '/project',
+      '/out/selfhost_opt.c',
+    ],
+    'WASI Command emit-c',
+  )
+  assert.ok(fs.statSync(outC).size > 0, 'tky.wasm did not emit C source')
 
   const binPath = path.join(tmpDir, 'wasm_selfhost_opt_demo')
   runCommand(
-    '/usr/bin/clang',
+    process.env.CC ?? 'clang',
     [
       '-std=c11',
       '-O2',
       '-I',
-      path.join(repoRoot, 'crates/tky-runtime/csrc'),
+      buildEnv.TKY_RT_INCLUDE_DIR,
       outC,
-      path.join(repoRoot, 'target/release/libtky_rt.a'),
+      buildEnv.TKY_RT_LIB_PATH,
       '-lpthread',
+      ...(process.platform === 'linux' ? ['-ldl', '-lm'] : []),
       '-o',
       binPath,
     ],
-    'clang selfhost opt output',
+    'compile WASI Command output',
   )
-  const runRes = runCommand(binPath, [], 'run selfhost opt compiled binary')
+  const runRes = runCommand(binPath, [], 'run multi-package binary')
   assert.ok(runRes.stdout.includes('WASM_SELFHOST_OPT=42'), `unexpected selfhost opt output: ${runRes.stdout}`)
 }
 
@@ -523,13 +538,13 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tky-wasm-tail-opt-'))
 
 try {
   const buildEnv = {
-    TKY_RT_INCLUDE_DIR: path.join(repoRoot, 'crates/tky-runtime/csrc'),
-    TKY_RT_LIB_PATH: path.join(repoRoot, 'target/release/libtky_rt.a'),
-    TKY_STD_DIR: path.join(repoRoot, 'std'),
+    TKY_RT_INCLUDE_DIR: process.env.TKY_RT_INCLUDE_DIR ?? path.join(repoRoot, '_build/bridges/include'),
+    TKY_RT_LIB_PATH: process.env.TKY_RT_LIB_PATH ?? path.join(repoRoot, '_build/bridges/lib/libtky_rt.a'),
+    TKY_STD_DIR: process.env.TKY_STD_DIR ?? path.join(repoRoot, 'std'),
   }
 
-  runCommand(tkyBin, ['build', '--target', 'wasm', demoDir], 'build wasm_tail_opt_demo', buildEnv)
-  runCommand(tkyBin, ['build', '--target', 'wasm', jspiDemoDir], 'build wasm_jspi_demo', buildEnv)
+  runCommand(tkyBin, ['build', '--target', 'wasm-jspi', '--emit-js', demoDir], 'build wasm_tail_opt_demo', buildEnv)
+  runCommand(tkyBin, ['build', '--target', 'wasm-jspi', '--emit-js', jspiDemoDir], 'build wasm_jspi_demo', buildEnv)
 
   // 1. Optimize & verify wasm_tail_opt_demo.wasm
   const tailWasmPath = path.join(demoDir, '_build/wasm/wasm_tail_opt_demo.wasm')
@@ -542,10 +557,15 @@ try {
 
   for (const fnSuffix of ['_sumTail', '_isEvenTail', '_isOddTail']) {
     const info = tailRawScan.statsForExportSuffix(fnSuffix)
-    assert.ok(
-      info.stats.returnCallCount > 0,
-      `Expected ${info.name} to emit 0x12 (return_call), got ${JSON.stringify(info.stats)}`,
-    )
+    // The boxed export dispatches to the pure and safepoint-aware fast bodies.
+    // Both must tail-call, even when the runtime selects the less common path.
+    assert.equal(new Set(info.stats.callTargets).size, 2, `Expected both fast bodies for ${info.name}`)
+    for (const body of info.callees) {
+      assert.ok(
+        body?.returnCallCount > 0,
+        `Expected ${info.name} to emit 0x12 (return_call), got ${JSON.stringify(body)}`,
+      )
+    }
   }
   const indirectInfo = tailRawScan.statsForExportSuffix('_callThunkTail')
   assert.ok(
@@ -554,6 +574,13 @@ try {
   )
   for (const fnSuffix of ['_callerWithRcAlloc', '_callerWithScope', '_callerWithCatch']) {
     const info = tailRawScan.statsForExportSuffix(fnSuffix)
+    if (fnSuffix === '_callerWithRcAlloc') {
+      assert.equal(info.callees.length, 1)
+      const [body] = info.callees
+      assert.ok(body.callCount > 0, 'RC cleanup requires an ordinary call in the fast body')
+      assert.equal(body.returnCallCount, 0)
+      assert.equal(body.returnCallIndirectCount, 0)
+    }
     assert.ok(
       info.stats.callCount > 0,
       `Expected ${info.name} to emit normal call (0x10), got ${JSON.stringify(info.stats)}`,
@@ -583,15 +610,9 @@ try {
   const jspiExports = await import(pathToFileURL(jspiMjsPath).href)
   const jspiMetrics = await runJspiParityChecks(jspiExports, jspiOpt.outBytes)
 
-  // 3. Optimize & verify rebuilt self-hosted tky.wasm
-  const compilerWasmPath = path.join(repoRoot, '_build/wasm/tky.wasm')
-  const tkyMjsCand = path.join(repoRoot, '_build/wasm/tky.mjs')
-  const compilerMjsPath = fs.existsSync(tkyMjsCand) ? tkyMjsCand : path.join(repoRoot, '_build/wasm/tsukuyomi.mjs')
-  const compilerOptPath = path.join(tmpDir, 'tky.opt.wasm')
-  const compilerOpt = optimizeWithWasmOpt(wasmOpt, compilerWasmPath, compilerOptPath, 'tky.wasm')
-  const compilerRawScan = scanWasmOpcodes(compilerOpt.inBytes)
-  const compilerOptScan = scanWasmOpcodes(compilerOpt.outBytes)
-  await runSelfhostOptCheck(compilerMjsPath, compilerOpt.outBytes, tmpDir)
+  // JSPI opcode checks apply to the two Core modules above. The installed
+  // compiler is already a component, so exercise its WASI Command directly.
+  runSelfhostCheck(path.join(repoRoot, '_build/wasm/tky.wasm'), tmpDir, buildEnv)
 
   console.log(`[WASM-OPT] ${wasmOptVersion} (${wasmOpt.source}): ${wasmOpt.binary} ${wasmOptFlags.join(' ')}`)
   console.log(
@@ -600,9 +621,7 @@ try {
   console.log(
     `[JSPI-DEMO OK] raw=${jspiOpt.inBytes.length}B opt=${jspiOpt.outBytes.length}B saved=${jspiOpt.saved}B (${jspiOpt.pctText}) raw_rc=${jspiRawScan.totalReturnCall} raw_rci=${jspiRawScan.totalReturnCallIndirect} sleep=${jspiMetrics.sleepElapsed}ms autoYieldTicks=${jspiMetrics.interleavedTicks} slabSum=${jspiMetrics.sum1}->${jspiMetrics.sum2} cancelTky=${jspiMetrics.cancelTky}ms cancelJs=${jspiMetrics.cancelJs}ms timeoutInterrupt=${jspiMetrics.timeoutElapsed}ms fiberInterrupt=${jspiMetrics.fiberInterruptElapsed}ms liveAllocations=0n`,
   )
-  console.log(
-    `[SELFHOST-WASM OK] raw=${compilerOpt.inBytes.length}B opt=${compilerOpt.outBytes.length}B saved=${compilerOpt.saved}B (${compilerOpt.pctText}) raw_rc=${compilerRawScan.totalReturnCall} raw_rci=${compilerRawScan.totalReturnCallIndirect} opt_rc=${compilerOptScan.totalReturnCall} opt_rci=${compilerOptScan.totalReturnCallIndirect} liveAllocations=0n`,
-  )
+  console.log('[SELFHOST-WASM OK] WASI Command emitted C for a multi-package project and the binary returned 42')
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })
 }

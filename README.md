@@ -29,9 +29,9 @@ Expected result:
 0 errors
 ```
 
-Install [FSL 5.5.0](https://gitlab.com/fsl-lang/fsl/-/releases/v5.5.0) on `PATH` or set `TKY_FSLC` to the executable path. An explicit `TKY_FSLC` takes precedence. If the compiler is missing, proofs for FSL models and oracle generation fail with `TKY-FSL-002`. A test cache hit needs no compiler.
+The Nix toolchain includes [FSL 5.5.0](https://gitlab.com/fsl-lang/fsl/-/releases/v5.5.0). For other installations, put `fslc` on `PATH` or set `TKY_FSLC` to the executable path. An explicit `TKY_FSLC` takes precedence. If the compiler is missing, proofs for FSL models and oracle generation fail with `TKY-FSL-002`. A test cache hit needs no compiler.
 
-To validate the external target, install [fsl-testgen 0.2.1](https://github.com/ymm-oss/fsl-testgen/releases/tag/v0.2.1) and run `fsl-testgen plugin-check fsl-testgen-target-tky`.
+To validate the external target, run `fsl-testgen plugin-check fsl-testgen-target-tky`. The Nix bundle provides both [fsl-testgen 0.2.1](https://github.com/ymm-oss/fsl-testgen/releases/tag/v0.2.1) and the target plugin.
 
 Verify refinement types (`where`), contracts (`requires` / `ensures`), and existing co-located FSL 5 specifications (`*.fsl`). Creating a brand-new `*.fsl` is explicit opt-in via `tky fsl init <dir>` (`--init-fsl` alias). By default `tky prove` (and `tky fsl sync`) updates only packages that already have `*.fsl`, preserving handwritten `action`/`invariant`/`reachable`, then runs `fslc check`/`verify`; `--no-sync` (alias `--check-sync`) is read-only for CI (`TKY-FSL-001` on drift). `tky check` and `tky build` never rewrite `*.fsl` or test files.
 
@@ -94,7 +94,7 @@ tkyx ./scripts/test_wasm_selfhost.tkyx
 Expected result:
 
 ```text
-PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run with live_allocations=0
+PASS: tky.wasm compiled & executed multi-package project via Wasmtime with guest RC checks
 ```
 
 ## Key features
@@ -102,7 +102,7 @@ PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run wi
 - **Effect, Layer, and Scope model**: Row-polymorphic typed errors and capabilities (`A ! E with R`), `capability`, one-shot and tail-resumptive `handle`, `effect layer`, `scoped layer`, `Layer.provideMerge` pipelines, and uninterruptible LIFO `@scope.acquireRelease` finalizers on an M:N stackful fiber runtime.
 - **Perceus RC/COW and 4+1 PGO**: Atomic Perceus reference counting with `rc == 1` copy-on-write reuse for immutable-default `Array`, `Map`, and `Set` values, paired with worker/wrapper unboxed fast paths, inline safepoint fuel, portable 128-bit `@simd` auto-vectorization, and fail-closed proof-guided MIR optimization. Unproven, aliased, or budget-exceeded sites keep full runtime checks.
 - **Closed anonymous records, `@quote`, and `comptime`**: Structural closed anonymous records (`{ id = u.id, name = u.name }`), expected-type pure `@quote.Expr` auto-quoting with static-skeleton and capture-slot separation, and mandatory `comptime` folding for typed `@sql` queries and VDOM-free Signal `TemplatePlan` views in `@ui`.
-- **Native C11 and three Wasm targets**: Uses C11 for both development and release builds, and a zero-LLVM WebAssembly encoder split into three explicit targets (`wasm-core` with optional temporary `--asyncify`, `wasm-jspi`, and `wasm-cm`; no `--target wasm` alias). Supports `--emit-js`, `--emit-wit`, `wasm-opt -O3`, and single-file `tky.wasm` execution via Wasmtime.
+- **Native C11 and two Wasm targets**. Use `wasm-jspi` for synchronous functions and JSPI effects on Node.js 26, or `wasm-cm` for components on upstream Wasmtime. The `web` profile bundles Effect 4.1.5 with esbuild. The compiler emits Core Wasm internally for check plugins.
 - **Multi-language foreign ABIs**: Supports `foreign c`, `rust`, `ts` (embedded capability-sandboxed TypeScript runtime), `swift`, `kotlin`, and `go` (single unified `c-archive` plus `--emit-go`) with zero-copy `IBSL v1` `Slab` buffers. Optional native bridges link selectively only when imported.
 - **Unified tooling and compatibility**: Ships `tky check [--fix]` (no separate `lint` subcommand), single-file `tkyx` scripts, `tky prove`, `tky cf` with local multi-cluster `workerd`, declarative `tky db` migrations, `tky ide` / `tky info` / `tky explain` / `tky lsp`, and the [compatibility matrix](docs/COMPATIBILITY.md).
 
@@ -110,11 +110,15 @@ PASS: tky.wasm compiled & executed multi-package project via tky-wasmtime-run wi
 
 - **Nix flake route**: Nix with flakes enabled.
 - **Source build route**: `clang`, `rustc` and `cargo`, and `git` (plus `wasmtime`, `binaryen`, and `wasm-tools` for WebAssembly targets).
-- **Optional target toolchains**: `go` for `foreign go` unified `c-archive` builds, Swift 6.3 or JDK/Kotlin for native host bridges, and Node.js 24+ for JSPI wrapper consumers or `vp run ci`.
+- **Optional target toolchains**: `go` for `foreign go` unified `c-archive` builds, Swift 6.3 or JDK/Kotlin for native host bridges, and Node.js 24+ for JSPI wrapper consumers outside Nix.
 
 ## Setup
 
-### Run without installing
+### Work on the compiler
+
+From a checkout, run `nix develop` and then `bash scripts/dev.sh dev`. The shell provides dependencies and adds `_build/bin` to PATH. The script builds the current sources with the local compiler and reuses its cache. See [the development guide](nix/README.md) for the first CLI, isolated caches and checks.
+
+### Run the distribution without installing
 
 ```bash
 nix run github:totto2727-org/tsukuyomi-lang -- --help
@@ -126,6 +130,8 @@ nix run github:totto2727-org/tsukuyomi-lang#tkyx -- ./scripts/test_wasm_selfhost
 ```bash
 nix profile install github:totto2727-org/tsukuyomi-lang
 ```
+
+The default package includes `tky`, `tkyx`, `wasm-opt`, `fslc`, `fslc-lsp`, `fsl-testgen`, `fsl-testgen-target-tky` and `ael`. See the [task reference](nix/README.md) for CI, JavaScript dependencies and documentation builds.
 
 ### Nix flake
 
@@ -155,7 +161,7 @@ Core compiler, verifier, formatter, and build CLI. Run `tky build`, `tky run`, `
 ```bash
 tky build --backend c .
 tky build --release .
-tky build --target wasm-core --asyncify --emit-js examples/wasm_cm_demo/asyncify_demo_app
+tky build --target wasm-jspi --emit-js examples/wasm_cm_demo/async_jspi_app
 tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/core_sync_app
 ```
 
@@ -202,7 +208,7 @@ For standard library and ecosystem coverage, see [docs/COMPATIBILITY.md](docs/CO
 
 ## Development
 
-For repository layout, contributor workflows, `vp run ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For Wasm seed verification, the Stage B/C fixed point, and seed promotion, see [BOOTSTRAP.md](BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+For repository layout, contributor workflows, `nix run .#ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For Wasm seed verification, the Stage B/C fixed point, and seed promotion, see [BOOTSTRAP.md](BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 

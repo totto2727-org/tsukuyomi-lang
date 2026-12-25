@@ -69,9 +69,9 @@ ael.Invariant("perceus_mir_cow_balance") {
     scope = [ref.component("tky_compiler_core")]
 }
 
-ael.Invariant("wasm_three_target_exclusivity") {
-    title = "Explicit three-target WebAssembly matrix"
-    statement = "Builds select wasm-core, wasm-jspi, or wasm-cm explicitly with no bare wasm alias, enforce --emit-js/--emit-wit/--asyncify exclusivity, and guard async ops on sync wasm-core."
+ael.Invariant("wasm_two_target_exclusivity") {
+    title = "Explicit two-target WebAssembly matrix"
+    statement = "Select wasm-jspi for JSPI or wasm-cm for components. Only JSPI accepts --emit-js and only components accept --emit-wit. Check plugins use internal Core Wasm."
     category = "consistency"
     scope = [ref.component("tky_compiler_core")]
 }
@@ -190,7 +190,7 @@ ael.Interface("tky_optional_bridge_abi") {
 
 ael.Interface("tky_wasmtime_abi") {
     title = "Wasmtime Host Runner and Plugin Sandbox ABI"
-    statement = "Core and Component Model Wasmtime 51 execution C-ABI and tky-wasmtime-run CLI for self-hosted tky.wasm and sandboxed check plugins."
+    statement = "Wasmtime execution C-ABI and check plugin sandbox. The compiler bootstraps through the WASI Command with upstream Wasmtime."
     mechanism = "api"
     preserves = [ref.invariant("wasmtime_sandbox_and_zero_leak")]
 }
@@ -202,7 +202,7 @@ ael.Interface("tky_compiler_cli_surface") {
     preserves = [
         ref.invariant("compiler_build_cache_soundness"),
         ref.invariant("perceus_mir_cow_balance"),
-        ref.invariant("wasm_three_target_exclusivity"),
+        ref.invariant("wasm_two_target_exclusivity"),
         ref.invariant("std_core_collections_schema_cli_contracts"),
     ]
 }
@@ -238,7 +238,7 @@ ael.Component("tky_optional_bridges") {
 
 ael.Component("tky_wasmtime_host") {
     title = "Wasmtime Host Runner & Sandbox"
-    statement = "Runs Core Wasm modules (including tky.wasm), Component Model artifacts, and sandboxed check plugins via Wasmtime 51 and Tokio async fiber interleaving."
+    statement = "Provides internal Wasmtime embedding and sandboxed Core Wasm check plugins. CLI component execution uses upstream wasmtime and JSPI execution uses Node.js."
     implements = [ref.interface("tky_wasmtime_abi")]
     preserves = [ref.invariant("wasmtime_sandbox_and_zero_leak")]
 }
@@ -251,7 +251,7 @@ ael.Component("tky_compiler_core") {
         ref.invariant("mir_pgo_fail_closed"),
         ref.invariant("compiler_build_cache_soundness"),
         ref.invariant("perceus_mir_cow_balance"),
-        ref.invariant("wasm_three_target_exclusivity"),
+        ref.invariant("wasm_two_target_exclusivity"),
         ref.invariant("std_core_collections_schema_cli_contracts"),
     ]
 }
@@ -545,7 +545,6 @@ impl.Bind(ref.component("tky_wasmtime_host")) {
     code = [
         impl.file("crates/tky-wasmtime-bridge/include/tky_wasmtime_bridge.h", "Wasmtime bridge C-ABI header"),
         impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime Core/Component runner and check plugin sandbox"),
-        impl.file("crates/tky-wasmtime-bridge/src/bin/tky_wasmtime_run.rs", "tky-wasmtime-run CLI binary"),
         impl.file("compiler/wasm_runner/wasm_runner.tky", "WasmRunner capability interface"),
         impl.file("compiler/wasm_runner_native/wasm_runner_native.tky", "Native Wasmtime WasmRunner layer"),
         impl.file("compiler/wasm_runner_host/wasm_runner_host.tky", "Wasm-hosted WasmRunner layer"),
@@ -553,7 +552,7 @@ impl.Bind(ref.component("tky_wasmtime_host")) {
     ]
     verified_by = [
         impl.file("crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime async interleaving, sandbox allow-list, and Component zero-leak tests"),
-        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix specification"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm two-target matrix specification"),
         impl.file("std/wasm/wasm_test.tky", "@wasm stdlib unit tests"),
     ]
 }
@@ -578,7 +577,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.glob("compiler/mir/compiler_pgo_fact_invalidation.fsl", "Formal FSL 5 path-sensitive PGO fact invalidation spec"),
         impl.glob("compiler/prove/compiler_lia_solver_contracts.fsl", "Formal FSL 5 3-state LIA solver and contract inlining spec"),
         impl.glob("compiler/simd_opt/compiler_simd_autovec_safety.fsl", "Formal FSL 5 SIMD autovectorization and strip-mining safety spec"),
-        impl.glob("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "Formal FSL 5 Wasm three-target matrix spec"),
+        impl.glob("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "Formal FSL 5 Wasm two-target matrix spec"),
         impl.glob("std/array/array_parallel_dispatch.fsl", "Formal FSL 5 std/array data-parallel dispatch spec"),
         impl.glob("std/array/std_collections_cow.fsl", "Formal FSL 5 immutable collection COW spec"),
         impl.glob("std/cache/std_cache_pool_pubsub.fsl", "Formal FSL 5 cache, pool, and pubsub spec"),
@@ -626,7 +625,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
     verified_by = [
         impl.file("compiler/cache/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
         impl.file("compiler/mir/compiler_perceus_mir_cow.fsl", "FSL 5 MIR Perceus RC and COW proof"),
-        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm 3-target matrix proof"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm two-target matrix proof"),
         impl.file("std/cache/std_cache_pool_pubsub.fsl", "FSL 5 cache, pool, and pubsub proof"),
         impl.file("std/cli/std_cli_resolution_editor.fsl", "FSL 5 CLI resolution and Editor order proof"),
         impl.file("std/array/std_collections_cow.fsl", "FSL 5 immutable collections COW isolation proof"),
@@ -692,10 +691,10 @@ impl.Bind(ref.invariant("perceus_mir_cow_balance")) {
     ]
 }
 
-impl.Bind(ref.invariant("wasm_three_target_exclusivity")) {
+impl.Bind(ref.invariant("wasm_two_target_exclusivity")) {
     verified_by = [
-        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm three-target matrix proof"),
-        impl.file("compiler/cache/cache_conformance_wbtest.tky", "Wasm matrix exclusivity conformance tests"),
+        impl.file("compiler/codegen_wasm/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm two-target matrix proof"),
+        impl.file("compiler/codegen_wasm/wasm_target_conformance_wbtest.tky", "Wasm matrix exclusivity conformance tests"),
     ]
 }
 

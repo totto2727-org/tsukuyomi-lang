@@ -3,16 +3,24 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # The release optimization fixtures require Binaryen 129.
+    binaryenPkgs.url = "github:NixOS/nixpkgs/048a61b1bf7f1d58f3103da0f7f4b2da8e5c261c";
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      binaryenPkgs,
+    }:
     let
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];
+      jsFor = pkgs: pkgs.callPackage ./nix/javascript.nix { };
+      tasksFor = pkgs: import ./nix/tasks.nix { inherit pkgs; js = jsFor pkgs; };
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs systems (
@@ -27,69 +35,79 @@
     in
     {
       overlays.default = final: _prev: {
-        tsukuyomi = final.callPackage ./package.nix { };
+        fsl = final.callPackage ./nix/packages/fsl.nix { };
+        fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
+        ael = final.callPackage ./nix/packages/ael.nix { };
+        wasm-opt =
+          let
+            binaryen = binaryenPkgs.legacyPackages.${final.stdenv.hostPlatform.system}.binaryen;
+          in
+          final.runCommand "wasm-opt-${binaryen.version}"
+            {
+              meta.mainProgram = "wasm-opt";
+            }
+            ''
+              mkdir -p "$out/bin"
+              ln -s ${binaryen}/bin/wasm-opt "$out/bin/wasm-opt"
+            '';
+        tsukuyomi = final.callPackage ./package.nix { binaryen = final.wasm-opt; commandBinaryen = final.binaryen; };
       };
 
       packages = forAllSystems (
         pkgs:
         {
+          seed = pkgs.tsukuyomi.seedWasm;
           bridges = pkgs.tsukuyomi.bridgeBundle;
-          tsukuyomi = pkgs.tsukuyomi;
-          default = pkgs.tsukuyomi;
+          inherit (pkgs)
+            tsukuyomi
+            fsl
+            fsl-testgen
+            wasm-opt
+            ael
+            ;
+          default = pkgs.buildEnv {
+            name = "tsukuyomi-toolchain";
+            paths = with pkgs; [
+              tsukuyomi
+              wasmtime
+              fsl
+              fsl-testgen
+              wasm-opt
+              ael
+            ];
+            postBuild = ''
+              for tool in tky tkyx wasmtime wasm-opt fslc fslc-lsp fsl-testgen fsl-testgen-target-tky ael; do
+                test -x "$out/bin/$tool"
+              done
+              "$out/bin/tky" --version
+              test "$("$out/bin/wasm-opt" --version)" = "wasm-opt version 129"
+              "$out/bin/fslc" --version
+              "$out/bin/fsl-testgen" --version
+              "$out/bin/ael" --version
+            '';
+            meta.mainProgram = "tky";
+          };
         }
-        // (import ./nix/examples.nix {
-          inherit pkgs;
-          tky = pkgs.tsukuyomi;
-          bridges = pkgs.tsukuyomi.passthru.bridgeBundle;
-        })
       );
 
-      apps = forAllSystems (pkgs: rec {
-        tky = {
-          type = "app";
-          program = "${pkgs.tsukuyomi}/bin/tky";
-          meta.description = "Run the Tsukuyomi compiler and toolchain CLI";
-        };
-        tkyx = {
-          type = "app";
-          program = "${pkgs.tsukuyomi}/bin/tkyx";
-          meta.description = "Run the Tsukuyomi single-file script runner";
-        };
-        default = tky;
-      });
-
-      devShells = forAllSystems (pkgs: {
-        default =
-          let
-            bridges = pkgs.tsukuyomi.bridgeBundle;
-          in
-          pkgs.mkShell {
-            TKY_IBEX_BRIDGE_DIR = "${bridges}";
-            TKY_NATIVE_LIB_DIR = "${bridges}/lib";
-            TKY_RT_INCLUDE_DIR = "${bridges}/include";
-            TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
-            TKY_WASMTIME_RUN_BIN = "${bridges}/bin/tky-wasmtime-run";
-            TKY_OPENSSL = "${pkgs.lib.getBin pkgs.openssl}/bin/openssl";
-            shellHook = ''
-              export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD"
-            '';
-            packages = [
-              bridges
-              pkgs.clang
-              pkgs.libiconv
-              pkgs.rustc
-              pkgs.cargo
-              pkgs.wasmtime
-              pkgs.binaryen
-              pkgs.wasm-tools
-              pkgs.coreutils
-              pkgs.gzip
-              pkgs.zstd.bin
-              pkgs.go
-              pkgs.nodejs
-              pkgs.pnpm
-            ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.mold;
+      apps = forAllSystems (
+        pkgs:
+        (tasksFor pkgs).apps
+        // rec {
+          tky = {
+            type = "app";
+            program = "${pkgs.tsukuyomi}/bin/tky";
+            meta.description = "Run the Tsukuyomi compiler and toolchain CLI";
           };
-      });
+          tkyx = {
+            type = "app";
+            program = "${pkgs.tsukuyomi}/bin/tkyx";
+            meta.description = "Run the Tsukuyomi single-file script runner";
+          };
+          default = tky;
+        }
+      );
+
+      devShells = forAllSystems (pkgs: (tasksFor pkgs).shells);
     };
 }

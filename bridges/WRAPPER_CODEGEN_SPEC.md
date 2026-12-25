@@ -553,7 +553,7 @@ Live E2E runners:
 
 ## 7. Bridge regression tests
 
-`vp run test:tky` compares the compiler output with the three wrapper snapshots.
+`nix run .#test-tky` compares the compiler output with the three wrapper snapshots.
 It also runs the foreign language demos and the Swift and Kotlin runtime checks.
 The Kotlin checks require `kotlinc` and a JDK with JNI headers in `JAVA_HOME`.
 For Go, set `TKY_GO_BIN` or put Go on `PATH`.

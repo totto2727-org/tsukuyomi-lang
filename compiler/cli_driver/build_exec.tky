@@ -1,5 +1,5 @@
--- Build, run, emit-c, package, and dev executors with 3-target Wasm matrix,
--- tky.pkg `link` config integration, cache-key hashing, and WasmRunner dispatch (@cli_driver).
+-- Build, run, emit-c, package, and dev executors with a two-target Wasm matrix,
+-- tky.pkg `link` config integration, cache-key hashing, and Wasm host dispatch (@cli_driver).
 
 pub fn moduleStem : String -> String
 pub fn moduleStem modName =
@@ -113,8 +113,6 @@ fn findNodeBin () =
   let envNode = @env.getOr "TKY_NODE" ""
   if @str.len envNode > 0 && @fs.exists envNode then
     envNode
-  else if @fs.exists "/Users/totto2727/.local/share/vite-plus/bin/node" then
-    "/Users/totto2727/.local/share/vite-plus/bin/node"
   else
     "/usr/bin/env"
 
@@ -972,9 +970,9 @@ pub fn resolveNativeBackend raw =
     raise (IoError { message = "unknown backend `" ++ t ++ "` (expected `c` or `c11`)" })
 
 pub fn resolveLinkArtifactOpts :
-  @pkg.WorkspaceGraph -> String -> Option Bool -> Option Bool -> Option Bool -> Option Bool -> Bool ->
+  @pkg.WorkspaceGraph -> String -> Option Bool -> Option Bool -> Option Bool -> Bool ->
   @pkg.ResolvedArtifactOpts ! [IoError] with { Fs }
-pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit asyncify release =
+pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit release =
   let cfg =
     match findMainPkg graph.packages 0 (@list.len graph.packages) with
       | Some mainPkg ->
@@ -986,7 +984,6 @@ pub fn resolveLinkArtifactOpts graph targetName emitHeader emitJs emitWit asynci
     emitHeader = emitHeader,
     emitJs = emitJs,
     emitWit = emitWit,
-    asyncify = asyncify,
     wasmOpt = None,
     release = release
   }
@@ -1046,15 +1043,6 @@ fn joinListLoop parts i n sep buf =
     let _ = @mutableBuffer.pushStr buf (@list.at parts i)
     joinListLoop parts (i + 1) n sep buf
   )
-
-fn replaceAllStr : String -> String -> String -> String with { Mut }
-fn replaceAllStr hay needle repl =
-  if @str.len needle == 0 then hay
-  else
-    let parts = @str.split hay needle
-    let buf = @mutableBuffer.new ()
-    let _ = joinListLoop parts 0 (@list.len parts) repl buf
-    @mutableBuffer.toString buf
 
 fn removeDirQuiet : String -> Unit with { Fs }
 fn removeDirQuiet dir =
@@ -1793,7 +1781,8 @@ fn devObjectSalt tc triple inc ibex =
   let cc = @cache.computeCcIdWithCacheOs tc.prog tc.prefixArgs tc.isZig ""
   let header = @cache.fileContentSig (inc ++ "/tky_rt.h") ""
   let bridge = if ibex == "" then "" else @cache.fileContentSig (ibex ++ "/tky_ibex_bridge.h") ""
-  @cache.hashString ("dev-c11-O0-stats1|" ++ triple ++ "|" ++ cc ++ "|" ++ header ++ "|" ++ bridge)
+  let profile = if @cache.isLinuxTriple triple then "dev-c11-O0-stats1-stdin|" else "dev-c11-O0-stats1|"
+  @cache.hashString (profile ++ triple ++ "|" ++ cc ++ "|" ++ header ++ "|" ++ bridge)
 
 fn writeCUnitSources :
   List MissedNativeUnit -> Int -> Int ->
@@ -1877,22 +1866,33 @@ fn prepareUnitArgs ibexInc tc normTriple triples i incDir release seen out =
         let _ = @mutableArray.push args "-O0"
         @mutableArray.push args "-DTKY_RT_STATS=1"
     let _ = if isLinux then appendStrings ["-D_GNU_SOURCE", "-fPIC"] 0 2 args else ()
+    let source = if isLinux then "-" else cPath
     let tailArgs = [
       "-Wall", "-Wextra", "-Wno-unused-parameter",
       "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-      "-I" ++ incDir, "-x", "c", "-c", cPath, "-o", tmpObj
+      "-I" ++ incDir, "-x", "c", "-c", source, "-o", tmpObj
     ]
     let _ = appendStrings tailArgs 0 (@list.len tailArgs) args
-    let argv = ccArgsWith tc (@mutableArray.toList args)
+    let ccArgs = ccArgsWith tc (@mutableArray.toList args)
+    -- ELF STT_FILE records the input basename. Feed the private C file to
+    -- stdin so its random suffix never reaches the compiler. All paths and
+    -- toolchain arguments remain separate positional parameters.
+    let argv =
+      if isLinux then
+        let cmd = @mutableArray.fromList ["-c", "exec \"$@\" < \"$0\"", cPath, tc.prog]
+        let _ = appendStrings ccArgs 0 (@list.len ccArgs) cmd
+        @mutableArray.toList cmd
+      else ccArgs
     let _ = validateUnitArgs argv 0
     let _ = @mutableArray.push out argv
     prepareUnitArgs ibexInc tc normTriple triples (i + 1) incDir release seen out
 
 -- A spawn error belongs to one unit. Returning it keeps sibling results available.
-fn captureUnit : String -> List String -> (Bool, String, String) ! [IoError] with { Proc, Mut }
-fn captureUnit prog argv =
+fn captureUnit : String -> String -> List String -> (Bool, String, String) ! [IoError] with { Proc, Mut }
+fn captureUnit prog target argv =
   (
-    let (rc, stdout, stderr) = @proc.capture prog argv
+    let executable = if @cache.isLinuxTriple target then "/bin/sh" else prog
+    let (rc, stdout, stderr) = @proc.capture executable argv
     if rc == 0 then (true, "", stderr)
     else (false, "exit " ++ @int.toString rc, if stderr == "" then stdout else stderr)
   )
@@ -1903,8 +1903,8 @@ fn cleanUnitFile : String -> String with { @cache.CacheOs }
 fn cleanUnitFile file =
   if @cache.unlinkFile file then "" else "\nfailed to remove " ++ file
 
-fn finishUnits : List (String, String, String) -> Array (List String) -> Array (Bool, String, String) -> Int -> String -> String -> Bool -> String -> Unit ! [IoError] with { @cache.CacheOs, Io, Proc, Mut }
-fn finishUnits triples jobs results i prog target quiet errors =
+fn finishUnits : List (String, String, String) -> Array (List String) -> Array (Bool, String, String) -> Int -> String -> String -> Bool -> Bool -> String -> Unit ! [IoError] with { Fs, @cache.CacheOs, Io, Proc, Mut }
+fn finishUnits triples jobs results i prog target quiet recheck errors =
   let sequential = @array.len results == 0
   if i < 0 || i >= @list.len triples || i >= @array.len jobs then
     if errors == "" then () else raise (IoError { message = errors })
@@ -1912,10 +1912,13 @@ fn finishUnits triples jobs results i prog target quiet errors =
     raise (IoError { message = cleanUnitTriples triples i errors })
   else
     let (src, tmp, obj) = @list.at triples i
+    -- Another test batch may have published this object while earlier units compiled.
+    let reused = sequential && recheck && @fs.exists obj
     let (ok, reason, detail) =
-      if i >= 0 && i < @array.len results then @array.at results i
-      else captureUnit prog (@array.at jobs i)
-    let published = if ok then @cache.atomicRename tmp obj else false
+      if reused then (true, "", "")
+      else if i >= 0 && i < @array.len results then @array.at results i
+      else captureUnit prog target (@array.at jobs i)
+    let published = if reused then true else if ok then @cache.atomicRename tmp obj else false
     let _ = if not quiet && ok && detail != "" then @io.eprintln detail else ()
     let failure =
       if published then ""
@@ -1924,10 +1927,10 @@ fn finishUnits triples jobs results i prog target quiet errors =
         "\nC compiler failed compiling unit " ++ @int.toString i ++ " " ++ src ++ " -> " ++ obj ++ " (" ++ target ++ ", " ++ prog ++ ", " ++ stage ++ "): " ++ @str.trim detail
     let tmpError = if published then "" else cleanUnitFile tmp
     let srcError = cleanUnitFile src
-    finishUnits triples jobs results (i + 1) prog target quiet (errors ++ failure ++ tmpError ++ srcError)
+    finishUnits triples jobs results (i + 1) prog target quiet recheck (errors ++ failure ++ tmpError ++ srcError)
 
-fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Unit ! [IoError] with { Io, Proc, @cache.CacheOs, Mut, Async }
-fn compileCUnitTriples ibexInc tc normTriple triples incDir release quiet =
+fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Fs, Io, Proc, @cache.CacheOs, Mut, Async }
+fn compileCUnitTriples ibexInc tc normTriple triples incDir release quiet recheck =
   let n = @list.len triples
   let prog = tc.prog
   let (jobs, results) =
@@ -1938,11 +1941,11 @@ fn compileCUnitTriples ibexInc tc normTriple triples incDir release quiet =
       let frozen = @array.fromList (@mutableArray.toList args)
       if n <= 1 || @str.len ibexInc > 0 || @parallelism.jobs () == 1 || (not tc.isZig && @list.len tc.prefixArgs > 0) then
         (frozen, @array.empty ())
-      else (frozen, @parallelism.mapProcesses (\argv -> captureUnit prog argv) frozen)
+      else (frozen, @parallelism.mapProcesses (\argv -> captureUnit prog normTriple argv) frozen)
     )
       |> catch
         | IoError { message } -> raise (IoError { message = cleanUnitTriples triples 0 message })
-  finishUnits triples jobs results 0 prog normTriple quiet ""
+  finishUnits triples jobs results 0 prog normTriple quiet recheck ""
 
 fn tryBuildNativeIncremental : NativeInputs -> Bool ->
   @pkg.WorkspaceGraph -> @cache.CachePlan -> String -> String -> String -> String ->
@@ -1983,7 +1986,10 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
       let visited = @mutableMap.new ()
       let raw = @mir.reachableNativeBridges bridges.program unitList visited
       let ibexInc = if @list.len raw.tsForeignDecls > 0 then findIbexDir dir ++ "/include" else ""
-      let profile = (if release then "_rel_thinlto" else "_dev")
+      let profile =
+        if not release then "_dev"
+        else if @cache.isLinuxTriple normTriple then "_rel_thinlto_stdin"
+        else "_rel_thinlto"
       let mainObj = planLiveObjects unitList 0 raw visited entryByPath baseMap profile linkObjs missedUnits ""
       let tMir1 = @clock.nowMs ()
       if @str.len mainObj == 0 then
@@ -2004,7 +2010,7 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
           let salt = if release then "" else devObjectSalt tc normTriple incDir ibexInc
           let cTriples = @mutableArray.new ()
           let _ = writeCUnitSources missedList 0 (@list.len missedList) accumFastFns allArities salt linkObjs cTriples
-          compileCUnitTriples ibexInc tc normTriple (@mutableArray.toList cTriples) incDir release quiet
+          compileCUnitTriples ibexInc tc normTriple (@mutableArray.toList cTriples) incDir release quiet false
         let tCg1 = @clock.nowMs ()
         let outs = [binPath]
         let _ =
@@ -2091,17 +2097,20 @@ fn optimizeCommandCore input output =
   match @wasm_release.resolveWasmOpt () with
     | @wasm_release.WasmOptNotFound msg _ -> raise (IoError { message = msg })
     | @wasm_release.WasmOptFound binary _ ->
-      let (rc, _, err) = @proc.capture binary [
+      -- Wide SIMD values use multi-value returns in both Binaryen passes.
+      let features = @array.toList (@wasm_release.defaultFeatureFlags ())
+      let args = @mutableArray.fromList [
         "-Oz", "--always-inline-max-function-size=0", "--flexible-inline-max-function-size=0",
-        "--one-caller-inline-max-function-size=0", "--enable-simd", "--enable-tail-call", "--enable-bulk-memory", "--enable-sign-ext", "--enable-mutable-globals",
-        input, "-o", output
+        "--one-caller-inline-max-function-size=0"
       ]
+      let _ = appendStrings features 0 (@list.len features) args
+      let _ = appendStrings [input, "-o", output] 0 3 args
+      let (rc, _, err) = @proc.capture binary (@mutableArray.toList args)
       if rc != 0 then raise (IoError { message = "wasm-opt failed: " ++ err })
       else
-        let (rc2, _, err2) = @proc.capture binary [
-          "--enable-simd", "--enable-tail-call", "--enable-bulk-memory", "--enable-sign-ext", "--enable-mutable-globals",
-          "--reorder-functions-by-name", output, "-o", output
-        ]
+        let reorder = @mutableArray.fromList features
+        let _ = appendStrings ["--reorder-functions-by-name", output, "-o", output] 0 4 reorder
+        let (rc2, _, err2) = @proc.capture binary (@mutableArray.toList reorder)
         if rc2 != 0 then raise (IoError { message = "wasm-opt reorder failed: " ++ err2 })
         else ()
 
@@ -2112,6 +2121,24 @@ fn commandCachePackage packages i =
     let p = @list.at packages i
     if p.path == "tsukuyomi/compiler/cache" then p.pkgId
     else commandCachePackage packages (i + 1)
+
+-- A browser cannot resolve a bare package name. Bundle before the packager
+-- hashes the wrapper, so both the default boot and standalone islands work.
+fn bundleWebModule : String -> Unit ! [IoError] with { Fs, Env, Proc, Mut }
+fn bundleWebModule path =
+  let binary = @env.getOr "TKY_ESBUILD" "esbuild"
+  let entry = @env.getOr "TKY_EFFECT_ENTRY" ""
+  let args = @mutableArray.fromList [path, "--bundle", "--platform=browser", "--format=esm", "--target=esnext", "--minify", "--allow-overwrite", "--outfile=" ++ path]
+  -- Resolve both the package entry and self-imports such as effect/Cause.
+  let _ = if entry == "" then () else @mutableArray.push args ("--alias:effect=" ++ dirNamePath entry)
+  let rc = @proc.run binary (@mutableArray.toList args)
+  if rc == 0 then ()
+  else raise (IoError { message = "Could not bundle Effect for the browser. Install esbuild and effect@4.1.5 or configure TKY_ESBUILD and TKY_EFFECT_ENTRY." })
+
+fn wasmOutputStem : String -> String
+fn wasmOutputStem path =
+  if @str.endsWith path ".wasm" then @str.sliceClamped path 0 (@str.len path - 5)
+  else path
 
 fn emitWasmFromProgram :
   GlobalOpts -> @typ.CheckedWorkspace -> @mir.MirProgram -> @mir.MirOptMeta ->
@@ -2131,65 +2158,16 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
   let _ = rejectGoForeignForWasm checked mirProg artOpts.target
   let _ = emitUiPlansIfAny checked buildDir
   let wStem = resolveWasmArtifactStem mirProg.moduleName
-  let rawStem = moduleStem mirProg.moduleName
   let wasmDir = buildDir ++ "/wasm"
   let _ = @fs.mkdirAll wasmDir
   let finalWasm = if @str.len outOverride > 0 then outOverride else wasmDir ++ "/" ++ wStem ++ ".wasm"
-  let wasmFilename = wStem ++ ".wasm"
+  let wasmFilename = pathBaseName finalWasm
+  let outputStem = wasmOutputStem finalWasm
   let wantJs = artOpts.emitJs || forceEmitJs
-  let mjsPath = if wantJs then wasmDir ++ "/" ++ wStem ++ ".mjs" else ""
-  let dtsPath = if wantJs then wasmDir ++ "/" ++ wStem ++ ".d.ts" else ""
-  let witPath = wasmDir ++ "/" ++ wStem ++ ".wit"
-  if artOpts.target == "wasm-core" then
-    let guardReport = @wasm_cm.checkMirProgramForWasmCore mirProg artOpts.asyncify
-    if not guardReport.ok then
-      raise (IoError { message = @wasm_cm.formatSyncGuardReport guardReport })
-    else if artOpts.asyncify then
-      let tCg0 = @clock.nowMs ()
-      let stageDir = @fs.mkdtemp (buildDir ++ "/wasm_stage_XXXXXX")
-      let _ = @fs.mkdirAll (stageDir ++ "/wasm")
-      let stagedWasm = stageDir ++ "/wasm/" ++ wasmFilename
-      let _ =
-        if useWbody then @wgen.emitWasmDirectIncrementalWithWsAndMeta mirProg optMeta checked stagedWasm wasmFilename false mjsPath dtsPath rtStats pkgMetas symToPkg false
-        else @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked stagedWasm wasmFilename false mjsPath dtsPath rtStats
-      let tCg1 = @clock.nowMs ()
-      let tOpt0 = @clock.nowMs ()
-      let _ = if not g.quiet then @io.eprintln (@wasm_cm.asyncifyDeprecationNotice ()) else ()
-      let _ =
-        (
-          let _ = @wasm_cm.transformWasmWithAsyncify (@wasm_cm.defaultAsyncifyConfig artOpts.wasmOpt) stagedWasm finalWasm
-          ()
-        ) |> catch
-          | @wasm_cm.AsyncifyTransformError { message, stderr } ->
-            raise (IoError { message = message ++ ": " ++ stderr })
-      let tOpt1 = @clock.nowMs ()
-      let outputs =
-        if wantJs then (
-          let (mjsSrc, dtsSrc) = @wasm_cm.generateAsyncifyJsAndDts mirProg checked wasmFilename
-          let _ = @fs.writeFile mjsPath mjsSrc
-          let _ = @fs.writeFile dtsPath dtsSrc
-          [finalWasm, mjsPath, dtsPath]
-        ) else [finalWasm]
-      let _ = removeDirQuiet stageDir
-      (finalWasm, mjsPath, outputs, tCg1 - tCg0, tOpt1 - tOpt0)
-    else
-      let tCg0 = @clock.nowMs ()
-      let _ =
-        if useWbody then @wgen.emitWasmDirectIncrementalWithWsAndMeta mirProg optMeta checked finalWasm wasmFilename false mjsPath dtsPath rtStats pkgMetas symToPkg false
-        else @wgen.emitWasmDirectWithWsAndMeta mirProg optMeta checked finalWasm wasmFilename false mjsPath dtsPath rtStats
-      let tCg1 = @clock.nowMs ()
-      let tOpt0 = @clock.nowMs ()
-      let _ = if artOpts.wasmOpt then runWasmReleaseOpt finalWasm else ()
-      let tOpt1 = @clock.nowMs ()
-      let outputs =
-        if wantJs then (
-          let (mjsSrc, dtsSrc) = @wasm_cm.generateCoreJsAndDts mirProg checked wasmFilename
-          let _ = @fs.writeFile mjsPath mjsSrc
-          let _ = @fs.writeFile dtsPath dtsSrc
-          [finalWasm, mjsPath, dtsPath]
-        ) else [finalWasm]
-      (finalWasm, mjsPath, outputs, tCg1 - tCg0, tOpt1 - tOpt0)
-  else if artOpts.target == "wasm-cm" then
+  let mjsPath = if wantJs then outputStem ++ ".mjs" else ""
+  let dtsPath = if wantJs then outputStem ++ ".d.ts" else ""
+  let witPath = outputStem ++ ".wit"
+  if artOpts.target == "wasm-cm" then
     let tCg0 = @clock.nowMs ()
     let stageDir = @fs.mkdtemp (buildDir ++ "/wasm_stage_XXXXXX")
     let _ = @fs.mkdirAll (stageDir ++ "/wasm")
@@ -2245,12 +2223,8 @@ fn emitWasmFromProgramWithCache g checked mirProg optMeta buildDir artOpts force
     let tOpt1 = @clock.nowMs ()
     let outputs =
       if wantJs then
-        let _ =
-          if rawStem != wStem then
-            let rawMjs = @fs.readFile mjsPath
-            @fs.writeFile mjsPath (replaceAllStr rawMjs (rawStem ++ ".wasm") wasmFilename)
-          else ()
-        [finalWasm, mjsPath, dtsPath]
+        let _ = if artOpts.target == "web" then bundleWebModule mjsPath else ()
+        [finalWasm, mjsPath, dtsPath, outputStem ++ ".d.mts"]
       else [finalWasm]
     (finalWasm, mjsPath, outputs, tCg1 - tCg0, tOpt1 - tOpt0)
 
@@ -2345,7 +2319,7 @@ fn tryBuildWasmIncremental g graph plan buildDir globalV1 artOpts forceEmitJs ou
       }
       (true, resW, resS, resOuts, pt)
 
--- ---- 3-Target Wasm Builder (`wasm-core`, `wasm-jspi`, `wasm-cm`) ----
+-- ---- Wasm Builder (`wasm-jspi`, `wasm-cm`) ----
 
 fn buildWasmTarget :
   GlobalOpts -> @pkg.WorkspaceGraph -> String -> @pkg.ResolvedArtifactOpts -> Bool -> String -> Bool -> Bool ->
@@ -2405,7 +2379,7 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
   let isWasm = isWasmCompileTarget effTarget
   let fileContents = @mutableMap.new ()
   let graph = @pkg.discoverWorkspaceWithModeAndCache dir @pkg.DiscoverBuild fileContents
-  let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.asyncify bOpts.release
+  let artOpts = resolveLinkArtifactOpts graph effTarget bOpts.emitHeader bOpts.emitJs bOpts.emitWit bOpts.release
   let wStem = resolveWasmArtifactStem graph.moduleName
   let nStem = moduleStem graph.moduleName
   let effBackend =
@@ -2443,8 +2417,11 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     else tc.prog
   let rtStatsSalt = if bOpts.release then "rt_stats=0|req_mode=release-proven" else "rt_stats=1|req_mode=dev-guarded"
   let baseCompilerId = @cache.computeCompilerIdWithCacheOs dir "" rtLib extraTool cacheTarget memoDir
-  let artSalt = @pkg.formatArtifactCacheSalt artOpts ++ "|" ++ rtStatsSalt
-  let artCompilerId = @cache.combineCacheKeyWithArtifacts baseCompilerId artSalt
+  let artSalt = @pkg.formatArtifactCacheSalt artOpts ++ "|" ++ rtStatsSalt ++ (if isWasm then (if artOpts.emitJs || forceEmitJs then "|jspi=effect-v4" else "|js=off") else "")
+  let webSalt =
+    if effTarget == "web" then "|esbuild=" ++ @env.getOr "TKY_ESBUILD" "esbuild" ++ "|effect=" ++ @env.getOr "TKY_EFFECT_ENTRY" "effect"
+    else ""
+  let artCompilerId = @cache.combineCacheKeyWithArtifacts baseCompilerId (artSalt ++ webSalt)
   let inputs = nativeInputs isWasm dir effTarget graph fileContents
   -- Swift/Kotlin proxy names expose the workspace declaration ordinal.
   -- Adding or removing a declaration may renumber an otherwise unchanged caller.
@@ -2461,13 +2438,14 @@ pub fn runBuildWithCache g bOpts forceEmitJs =
     if isWasm then
       let wasmDir = buildDir ++ "/wasm"
       let wasmPath = if @str.len bOpts.outPath > 0 then bOpts.outPath else wasmDir ++ "/" ++ wStem ++ ".wasm"
-      let mjsPath = wasmDir ++ "/" ++ wStem ++ ".mjs"
-      let dtsPath = wasmDir ++ "/" ++ wStem ++ ".d.ts"
-      let witPath = wasmDir ++ "/" ++ wStem ++ ".wit"
+      let outputStem = wasmOutputStem wasmPath
+      let mjsPath = outputStem ++ ".mjs"
+      let dtsPath = outputStem ++ ".d.ts"
+      let witPath = outputStem ++ ".wit"
       let exp =
         if effTarget == "wasm-cm" then
           if artOpts.emitWit then [wasmPath, witPath] else [wasmPath]
-        else if wantJs then [wasmPath, mjsPath, dtsPath]
+        else if wantJs then [wasmPath, mjsPath, dtsPath, outputStem ++ ".d.mts"]
         else [wasmPath]
       let sec = if effTarget == "wasm-cm" then (if artOpts.emitWit then witPath else "") else (if wantJs then mjsPath else "")
       (wasmPath, exp, wasmPath, sec)
@@ -2635,14 +2613,24 @@ pub fn execBuild g bOpts =
   else
     @io.println ("Built native: " ++ primaryOut)
 
-pub fn execRun : GlobalOpts -> RunOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @wasm_runner.WasmRunner, @cache.CacheOs, Mut, Async }
+fn runWasiComponent : String -> String -> Array String -> Unit ! [IoError] with { Env, Proc, Mut }
+fn runWasiComponent path invoke argv =
+  let args = @mutableArray.fromList ["run", "-W", "component-model=y,tail-call=y,simd=y,max-memory-size=4294967296,max-wasm-stack=16777216,async-stack-size=33554432"]
+  let _ =
+    if invoke == "" then ()
+    else
+      let _ = @mutableArray.push args "--invoke"
+      @mutableArray.push args invoke
+  let _ = @mutableArray.push args path
+  let _ = appendStrings (@array.toList argv) 0 (@array.len argv) args
+  let rc = @proc.run (@env.getOr "TKY_WASMTIME" "wasmtime") (@mutableArray.toList args)
+  if rc == 0 then ()
+  else raise (IoError { message = "wasm-cm exited with code " ++ @int.toString rc })
+
+pub fn execRun : GlobalOpts -> RunOpts -> Unit ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execRun g rOpts =
   let isWasm = isWasmCompileTarget rOpts.target
-  let wantAsyncify =
-    match rOpts.asyncify with
-      | Some b -> b
-      | None -> false
-  let forceJs = rOpts.target == "wasm-jspi" || rOpts.target == "web" || (rOpts.target == "wasm-core" && wantAsyncify)
+  let forceJs = rOpts.target == "wasm-jspi" || rOpts.target == "web"
   let bOpts = BuildOpts {
     dir = rOpts.dir,
     target = rOpts.target,
@@ -2653,7 +2641,6 @@ pub fn execRun g rOpts =
     emitHeader = None,
     emitJs = rOpts.emitJs,
     emitWit = None,
-    asyncify = rOpts.asyncify,
     emitGo = false,
     release = rOpts.release,
     noCache = rOpts.noCache,
@@ -2665,31 +2652,8 @@ pub fn execRun g rOpts =
   let _ = if rOpts.buildStats then @io.eprintln (@cache.formatBuildStatsWithTimingsJson stats timings) else ()
   if g.dryRun then
     @io.println ("[dry-run] run --target " ++ rOpts.target ++ " -> " ++ primaryOut)
-  else if rOpts.target == "wasm-core" && not wantAsyncify then (
-    let req = @wasm_runner.coreRunRequest primaryOut rOpts.entry rOpts.passArgs 10000 false
-    let res =
-      @wasm_runner.runCoreModule req
-        |> catch
-          | @wasm_runner.WasmRunnerError { kind, message } ->
-            raise (IoError { message = @wasm_runner.formatRunnerError kind message })
-    let _ = if @str.len res.stdout > 0 then @io.print res.stdout else ()
-    let _ = if @str.len res.stderr > 0 then @io.eprintln res.stderr else ()
-    if res.liveAllocations != 0 then
-      raise (IoError { message = "wasm-core run leaked Perceus RC allocations: " ++ @int.toString res.liveAllocations })
-    else if res.exitCode != 0 then
-      raise (IoError { message = "wasm-core run exited with code " ++ @int.toString res.exitCode })
-    else ()
-  ) else if rOpts.target == "wasm-cm" then (
-    let req = @wasm_runner.componentRunRequest primaryOut rOpts.invoke rOpts.passArgs
-    let res =
-      @wasm_runner.runComponent req
-        |> catch
-          | @wasm_runner.WasmRunnerError { kind, message } ->
-            raise (IoError { message = @wasm_runner.formatRunnerError kind message })
-    let _ = if @str.len res.output > 0 then @io.println res.output else ()
-    if res.liveAllocations != 0 then
-      raise (IoError { message = "wasm-cm run leaked Perceus RC allocations: " ++ @int.toString res.liveAllocations })
-    else ()
+  else if rOpts.target == "wasm-cm" then (
+    runWasiComponent primaryOut rOpts.invoke rOpts.passArgs
   ) else if isWasm then (
     let nodeBin = findNodeBin ()
     let nodeArgs = @mutableArray.new ()
@@ -2804,7 +2768,7 @@ fn chmodExecArtifacts mask bundleRoot arts i n =
 pub fn execPackage : GlobalOpts -> PackageOpts -> String ! [IoError] with { Io, Fs, Env, Proc, Clock, @cache.CacheOs, Mut, Async }
 pub fn execPackage g pOpts =
   let mask = @sys.umask ()
-  let appTargetName = if pOpts.target == "native" then "headless" else if isWasmCompileTarget pOpts.target then "web" else pOpts.target
+  let appTargetName = if pOpts.target == "native" then "headless" else if pOpts.target == "wasm-jspi" then "web" else pOpts.target
   let resolved =
     match @app_cli.parseTarget appTargetName with
       | @app_cli.TargetOk r -> r
@@ -2826,7 +2790,7 @@ pub fn execPackage g pOpts =
     let bOpts = BuildOpts {
       dir = pOpts.dir,
       -- Packaged browser apps need the portable loader, without static Node imports.
-      target = if resolved.canonicalName == "web" then "wasm-core" else resolved.canonicalName,
+      target = resolved.canonicalName,
       backend = pOpts.backend,
       triple = "",
       cc = "",
@@ -2834,7 +2798,6 @@ pub fn execPackage g pOpts =
       emitHeader = None,
       emitJs = if resolved.canonicalName == "web" then Some true else None,
       emitWit = None,
-      asyncify = None,
       emitGo = false,
       release = false,
       noCache = pOpts.noCache,

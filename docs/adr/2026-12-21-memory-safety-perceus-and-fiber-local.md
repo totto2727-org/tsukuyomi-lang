@@ -31,7 +31,7 @@ Safe multi-core data parallelism is exposed in `std/array` via `parallelFill`, `
 | Option | Summary | Result | Rationale |
 | --- | --- | --- | --- |
 | Perceus RC + `rc == 1` COW + `@fiber_local` + `IBSL v1` FFI isolation | Atomic/local RC, O(1) `freeze`/`thaw`, recursive `@fiber_local` type error (`TKY-TYPE-007`), no `unsafe` in `.tky`. | Chosen | Delivers deterministic zero-GC reclamation, fast local mutation, race-free multi-core array parallelism, and clean FFI boundaries with simple functional ergonomics. |
-| Tracing garbage collector | Managed heap with mark-sweep or generational collection. | Rejected | Adds latency spikes, runtime footprint, and poor fit for compact `wasm-core` and deterministic LIFO `Scope` finalizers. |
+| Tracing garbage collector | Managed heap with mark-sweep or generational collection. | Rejected | Adds latency spikes, runtime footprint, and poor fit for compact Core Wasm and deterministic LIFO `Scope` finalizers. |
 | Rust-style borrow checker + `unsafe` in `.tky` | Static lifetime tracking with escape-hatch raw pointer blocks. | Rejected | Raises language complexity for application code and weakens memory safety guarantees across `.tky` packages. |
 | Suppressible lint or hardcoded stdlib allowlist/blocklist | Warn on mutable captures or match specific stdlib type names in the checker. | Rejected | Suppressible lints permit silent data races, and hardcoded type names break user-defined wrappers and opaque `std/` synchronization types. |
 | Unsynchronized cross-Fiber mutable containers | Allow sharing `MutableArray` or `MutableMap` directly across Fibers. | Rejected | Introduces undefined behavior and data races that break Perceus invariants and thread-safe execution. |

@@ -89,7 +89,7 @@ remaining=750
 | 標準ライブラリ | HTTP/TLS、JSON/NDJSON、SQL、Workers、サンドボックス、Markdown、CLI | [標準ライブラリ (`std/`)](stdlib.md) |
 | API 検索 | 全 `std/` 公開シンボルと `*.fsl` 状態遷移図 SVG | [`std/` API & `*.fsl` リファレンス](./api/index.html) |
 | データ境界 | `deriving (Schema)`、4 値フィールド表現、`where`、`decode` | [Schema と `deriving (Schema)`](schema-deriving.md) |
-| Wasm / Workers | `wasm-core`、`wasm-jspi`、`wasm-cm`、`--emit-js`、`tky cf` | [WebAssembly ターゲット](wasm-targets.md) |
+| Wasm / Workers | `wasm-jspi`、`wasm-cm`、`--emit-js`、`tky cf` | [WebAssembly ターゲット](wasm-targets.md) |
 | 多言語連携 | `foreign c` / `rust` / `ts` / `swift` / `kotlin` / `go`、`Slab` | [多言語 FFI とゼロコピー `Slab`](foreign-ffi.md) |
 | UI / アプリ配布 | `@ui.view`、`@ui.markdown`、Tailwind トークン、`tky dev` / `package` | [UI フレームワーク (`std/ui`) & アプリ](ui-and-apps.md) |
 | スクリプト & CLI | `.tkyx` 単一ファイル実行と全サブコマンド | [`.tkyx` スクリプトと CLI リファレンス](tkyx-scripts.md) |

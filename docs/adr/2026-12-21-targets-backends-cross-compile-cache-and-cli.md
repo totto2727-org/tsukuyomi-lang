@@ -3,7 +3,7 @@ confirmed: false
 scope: general
 ---
 
-# ADR: Wasm Three-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI
+# ADR: Wasm Two-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI
 
 > [ADR 7](2026-12-24-native-c11.md) supersedes the native backend and profile decisions below.
 
@@ -14,16 +14,15 @@ scope: general
 
 ## Context
 
-WebAssembly runtimes expose three incompatible execution and ABI models: synchronous core modules, asynchronous V8 JSPI modules, and Component Model worlds. Hiding those differences behind a bare `--target wasm` flag causes silent target mismatches and invalid wrapper generation.
+The two public execution models are JSPI modules with synchronous or suspending exports and Component Model worlds. Check plugins use a separate internal Core Wasm emitter and sandbox. Hiding those differences behind a bare `--target wasm` flag causes silent target mismatches and invalid wrapper generation.
 
 On native targets, optimizing solely for peak runtime throughput with C11 slows down iterative dev/test loops, while adding mandatory external cross-compilers (such as requiring `zig` for every local host build) burdens installation. Similarly, workspace-local caches keyed by absolute paths or file mtimes fail to reuse artifacts across Git worktrees and risk corruption under concurrent builds. Finally, splitting formatting, lint hygiene, and type checking across separate CLI subcommands adds friction and invites inconsistent checks.
 
 ## Decision
 
-WebAssembly compilation uses an explicit 3-way target split, and bare `--target wasm` is forbidden (`TKY-WASM-001`):
+WebAssembly compilation uses an explicit two-way target split, and bare `--target wasm` is forbidden (`TKY-WASM-001`):
 
-- `wasm-core`: Synchronous core Wasm (with temporary `--asyncify` pending WasmFX standardization; async calls fail with `TKY-WASM-007` unless rewritten or switched to `wasm-jspi`).
-- `wasm-jspi`: V8 JSPI Fiber suspension with `--emit-js` bindings compatible with `effect@4.1.5`.
+- `wasm-jspi`: Synchronous exports and V8 JSPI Fiber suspension with `--emit-js` bindings compatible with `effect@4.1.5`.
 - `wasm-cm`: Component Model Canonical ABI with `--emit-wit` interface emission (`TKY-WASM-004`).
 
 The self-hosted zero-LLVM compiler WebAssembly binary is canonically named `tky.wasm`.
@@ -40,8 +39,8 @@ Static verification consolidates into unified `tky check [--fix]`, covering form
 
 | Option | Summary | Result | Rationale |
 | --- | --- | --- | --- |
-| Explicit 3-way Wasm targets + Cranelift dev / C11 release + cross-only `zig cc` + path-independent atomic cache + `tky check [--fix]`/`tkyx` | Distinct Wasm ABIs, fast dev and fast release native paths, zero mandatory cross deps, cross-worktree content cache, and one static check CLI. | Chosen | Eliminates target ambiguity, keeps dev loops fast without sacrificing release speed, avoids extra host requirements, reuses worktree caches safely, and simplifies CI. |
-| Single `--target wasm` alias | Infer or default between core, JSPI, and Component Model. | Rejected | Hides incompatible suspension and ABI rules behind silent defaults and confuses `--emit-js` / `--emit-wit` flags. |
+| Explicit two-way Wasm targets + Cranelift dev / C11 release + cross-only `zig cc` + path-independent atomic cache + `tky check [--fix]`/`tkyx` | Distinct Wasm ABIs, fast dev and fast release native paths, zero mandatory cross deps, cross-worktree content cache, and one static check CLI. | Chosen | Eliminates target ambiguity, keeps dev loops fast without sacrificing release speed, avoids extra host requirements, reuses worktree caches safely, and simplifies CI. |
+| Single `--target wasm` alias | Infer or default between JSPI and Component Model. | Rejected | Hides incompatible suspension and ABI rules behind silent defaults and confuses `--emit-js` / `--emit-wit` flags. |
 | LLVM native backend or C11-only dev backend | Embed LLVM or invoke `clang` on every dev/test cycle. | Rejected | LLVM inflates compiler footprint and breaks zero-LLVM self-hosting; C11-only slows incremental dev builds. |
 | Mandatory `zig` host dependency | Require `zig cc` even for native host compilation. | Rejected | Increases baseline install weight when `clang` or `CC` already satisfies host builds. |
 | Workspace-local path/mtime cache and separate `tky lint` | Store per-checkout mtime caches and split lint from check/fmt. | Rejected | Prevents cross-worktree cache reuse, risks race corruption, and forces duplicate CLI invocations. |
@@ -50,7 +49,7 @@ Static verification consolidates into unified `tky check [--fix]`, covering form
 
 ## Consequences
 
-- **Added:** Explicit `wasm-core` / `wasm-jspi` / `wasm-cm` diagnostics (`TKY-WASM-001`..`008`), `tky.wasm` naming, Cranelift dev default with C11 `--release`, `--triple`/`--cc` cross-compilation with cross-only `zig cc` detection, user-level content-addressed cache with POSIX atomic `rename` and `tky clean`, unified `tky check [--fix]`, and single-file `tkyx`.
+- **Added:** Explicit `wasm-jspi` / `wasm-cm` diagnostics, `tky.wasm` naming, Cranelift dev default with C11 `--release`, `--triple`/`--cc` cross-compilation with cross-only `zig cc` detection, user-level content-addressed cache with POSIX atomic `rename` and `tky clean`, unified `tky check [--fix]`, and single-file `tkyx`.
 - **Existing impact:** Scripts and users must pass an explicit Wasm target and run `tky check` instead of a standalone lint command. Worktrees sharing a host cache directory reuse compiled package artifacts immediately with zero `_build/` state copied between checkouts.
 - **Future constraints:** Every new target flag, optimization flag, or `TKY_RT_STATS` mode that changes emitted code must be included in the `tky-cache-v2` cache key. Bare `--target wasm` and separate `tky lint` subcommands must not be reintroduced.
 - **Costs and limitations:** Maintaining both Cranelift and C11 native backends requires parity testing across codegen changes. Cross-compilation without a custom `--cc`/`CC` requires installing `zig`. Ultra-large monorepo speedup items (Early Cutoff, pipelined checking, and load-adaptive thread arbitration) remain deferred in `docs/ROADMAP.md` pending 64-80-package DAG profiling.

@@ -23,7 +23,6 @@ let
       embedded = name == "tky-ibex-bridge";
       tls = name == "tky-tls-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
-      binary = if name == "tky-wasmtime-bridge" then "tky-wasmtime-run" else null;
       prefix = lib.optionalString runtime "crates/${name}/";
     in
     rustPlatform.buildRustPackage {
@@ -73,10 +72,6 @@ let
         runHook preInstall
         mkdir -p "$out/lib" "$out/include"
         install -m644 "$(find target -path '*/release/${lib.optionalString runtime "build/tky-runtime-*/out/"}${archive}' -print -quit)" "$out/lib/${archive}"
-        ${lib.optionalString (binary != null) ''
-          mkdir -p "$out/bin"
-          install -m755 "$(find target -path '*/release/${binary}' -print -quit)" "$out/bin/"
-        ''}
         ${lib.optionalString runtime ''cp ${prefix}csrc/* "$out/include/"''}
         ${lib.optionalString (
           !runtime && name != "rust_helper"
@@ -130,5 +125,5 @@ in
 symlinkJoin {
   name = "tsukuyomi-bridges";
   paths = builtins.attrValues parts;
-  passthru = parts;
+  passthru = parts // { ibexSource = ibex; };
 }

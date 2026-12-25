@@ -49,7 +49,7 @@ Compile-time diagnostic counters are eliminated in `--release` builds with `-DTK
 
 - [Memory Safety, Perceus RC/COW, @fiber_local Isolation, and Data Parallelism](2026-12-21-memory-safety-perceus-and-fiber-local.md)
 - [Closed Anonymous Records, Expected-Type Expr Quoting, Staged Comptime, and Typed SQL](2026-12-21-closed-anonymous-records-expr-quoting-and-sql.md)
-- [Wasm Three-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
+- [Wasm Two-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
 - [Architecture Decision Index](../DECISIONS.md)
 - [Deferred Engineering Roadmap](../ROADMAP.md)
 - [Runtime Formal Verification Report](../../specs/VERIFICATION_REPORT.md)

@@ -134,6 +134,8 @@ pub(all) record FnInfo {
 }
 
 pub(all) record CheckedTest {
+  independent : Bool,
+  usesClock : Bool,
   pkgId : Int,
   isBlackbox : Bool,
   name : String,
@@ -227,6 +229,7 @@ pub(all) record CheckedWorkspace {
 }
 
 record CheckerCtx {
+  testOutputOnly : Ref,
   pkgs : MutableArray PackageState,
   tests : MutableArray CheckedTest,
   errorTags : MutableMap String Int,
@@ -1374,6 +1377,17 @@ fn checkMainCaps ctx ks capMap i n sp =
             recordTypeErr ctx "TKY-EFF-002" sp ("`main` may only require built-in capabilities, found `" ++ d.name ++ "`")
           else ()
     checkMainCaps ctx ks capMap (i + 1) n sp
+
+-- Captured output and clocks are local to the runner. Unknown capabilities,
+-- external resources and nested schedulers retain the existing execution plan.
+fn independentTestCaps : List String -> Map String CapId -> Int -> Bool
+fn independentTestCaps keys caps i =
+  if i < 0 || i >= @list.len keys then true
+  else
+    match @map.getOr caps (@list.at keys i) (CapBuiltin "") with
+      | CapBuiltin name ->
+        (name == "Test" || name == "Clock" || name == "Io" || name == "Mut") && independentTestCaps keys caps (i + 1)
+      | CapUser _ -> false
 
 fn checkTestCaps : CheckerCtx -> List String -> Map String CapId -> Int -> Int -> @syn.Span -> String -> Unit with { Mut }
 fn checkTestCaps ctx ks capMap i n sp testName =
@@ -3571,6 +3585,16 @@ fn checkNormalApp ctx u curPkg imports locals callee args sp =
       let (_, argEff) = checkExprList ctx u curPkg imports locals args 0 (@list.len args) (@mutableArray.new ()) (pureRow ())
       (TPoison, unionRow calleeEff argEff)
     | TFn params ret fnEff ->
+      -- Io also includes stdin. Only direct output calls can be safely
+      -- captured independently. An opaque Io helper may consume shared input.
+      let _ =
+        if @ref.get ctx.testOutputOnly == 1 && @map.has fnEff.caps (capKey (CapBuiltin "Io")) then
+          let output =
+            match callee with
+              | @syn.EVar q -> q.alias == "io" && (q.name == "println" || q.name == "print" || q.name == "eprintln")
+              | _ -> false
+          if output then () else @ref.set ctx.testOutputOnly 0
+        else ()
       let np = @list.len params
       let nargs = @list.len args
       if hasComptimeOrQuoteParam ctx u params 0 np && nargs <= np then
@@ -4377,6 +4401,9 @@ fn validateAndCheckDerives : CheckerCtx -> List String -> @syn.Span -> Bool with
 fn validateAndCheckDerives ctx ds sp =
   validateAndCheckDerivesLoop ctx ds 0 (@list.len ds) sp false
 
+fn capabilityOpName : @syn.FieldDecl -> String
+fn capabilityOpName op = op.name
+
 fn pass1aStubOne :
   PackageIds -> Int -> @syn.Decl ->
   MutableMap String AdtInfo -> MutableMap String RefinementInfo -> MutableMap String RecordInfo -> MutableMap String ErrorInfo -> MutableMap String CapInfo -> Unit with { Mut }
@@ -4392,10 +4419,12 @@ fn pass1aStubOne ids pkgId d adts refis records errors caps =
       let tag = ids.errors + @mutableMap.len errors + 1
       let did = DefId { pkg = pkgId, name = name }
       @mutableMap.set errors name (ErrorInfo { id = did, name = name, vis = vis, tag = tag, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = sp })
-    | @syn.DeclCap vis name _ sp ->
+    | @syn.DeclCap vis name ops sp ->
+      -- A layer may precede its capability. It copies the operation order
+      -- during pass 1b, before the field types have necessarily been resolved.
       let slot = ids.caps + @mutableMap.len caps + 1
       let did = DefId { pkg = pkgId, name = name }
-      @mutableMap.set caps name (CapInfo { id = did, name = name, vis = vis, capSlot = slot, opNames = [], opTys = [], opIndex = @map.empty (), span = sp })
+      @mutableMap.set caps name (CapInfo { id = did, name = name, vis = vis, capSlot = slot, opNames = @list.map capabilityOpName ops, opTys = [], opIndex = @map.empty (), span = sp })
     | _ -> ()
 
 fn pass1aStubs :
@@ -5545,7 +5574,10 @@ fn checkWbTestsPass2 ctx u pkgId imports decls i n =
           let _ = @mutableMap.clear ctx.localSpawn
           let _ = @mutableMap.clear ctx.localIsDirectLam
           let _ = clearPerFnObls ctx
+          let _ = @ref.set ctx.testOutputOnly 1
           let (_, teff) = checkExpr ctx u pkgId imports (@mutableMap.new ()) body
+          let outputOnly = @ref.get ctx.testOutputOnly == 1
+          let _ = @ref.set ctx.testOutputOnly 0
           let _ = finalizeNumericObligations ctx u []
           let eks = @map.keys teff.errors
           let cks = @map.keys teff.caps
@@ -5557,6 +5589,8 @@ fn checkWbTestsPass2 ctx u pkgId imports decls i n =
             else ()
           else
             @mutableArray.push ctx.tests (CheckedTest {
+              independent = outputOnly && independentTestCaps cks teff.caps 0,
+              usesClock = @map.has teff.caps (capKey (CapBuiltin "Clock")),
               pkgId = pkgId,
               isBlackbox = false,
               name = tname,
@@ -5581,7 +5615,10 @@ fn checkBbTestDecls ctx u bbPkgId bbImports decls i n =
           let _ = @mutableMap.clear ctx.localSpawn
           let _ = @mutableMap.clear ctx.localIsDirectLam
           let _ = clearPerFnObls ctx
+          let _ = @ref.set ctx.testOutputOnly 1
           let (_, teff) = checkExpr ctx u bbPkgId bbImports (@mutableMap.new ()) body
+          let outputOnly = @ref.get ctx.testOutputOnly == 1
+          let _ = @ref.set ctx.testOutputOnly 0
           let _ = finalizeNumericObligations ctx u []
           let eks = @map.keys teff.errors
           let cks = @map.keys teff.caps
@@ -5594,6 +5631,8 @@ fn checkBbTestDecls ctx u bbPkgId bbImports decls i n =
           else
             let _ = checkTestExprUnused ctx.diags ctx.hasSynErrFile sp.file body
             @mutableArray.push ctx.tests (CheckedTest {
+              independent = outputOnly && independentTestCaps cks teff.caps 0,
+              usesClock = @map.has teff.caps (capKey (CapBuiltin "Clock")),
               pkgId = bbPkgId,
               isBlackbox = true,
               name = tname,
@@ -5931,6 +5970,7 @@ pub(all) record WorkspaceCheckWithDiags {
 fn newCheckerCtx : Unit -> CheckerCtx with { Mut }
 fn newCheckerCtx () =
   CheckerCtx {
+    testOutputOnly = @ref.new 0,
     pkgs = @mutableArray.new (),
     tests = @mutableArray.new (),
     errorTags = @mutableMap.new (),

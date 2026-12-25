@@ -1,0 +1,70 @@
+{ pkgs, js }:
+let
+  inherit (pkgs) lib;
+  bridges = pkgs.tsukuyomi.bridgeBundle;
+  darwin = pkgs.stdenv.hostPlatform.isDarwin;
+  # The shell supplies inputs only. Never interpolate tsukuyomi, a demo or
+  # the release bundle into a shell hook or a workspace launcher.
+  common = {
+    TKY_NODE = "${pkgs.nodejs}/bin/node";
+    TKY_EFFECT_ENTRY = "${js.effect}/node_modules/effect/dist/index.js";
+    AEL_NO_DAEMON = "1";
+    packages = [ pkgs.nodejs js.oxfmt js.oxlint pkgs.ael ];
+  };
+  native = common // {
+    TKY_HOST_TRIPLE = pkgs.stdenv.hostPlatform.config;
+    TKY_FSLC = "${pkgs.fsl}/bin/fslc";
+    TKY_ESBUILD = "${pkgs.esbuild}/bin/esbuild";
+    TKY_WASM_OPT = "${pkgs.wasm-opt}/bin/wasm-opt";
+    TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
+    TKY_IBEX_BRIDGE_DIR = "${bridges}";
+    TKY_IBEX_SOURCE = "${bridges.ibexSource}";
+    TKY_NATIVE_LIB_DIR = "${bridges}/lib";
+    TKY_RT_INCLUDE_DIR = "${bridges}/include";
+    TKY_RT_LIB_PATH = "${bridges}/lib/libtky_rt.a";
+    TKY_GO_BIN = "${pkgs.go}/bin/go";
+    TKY_OPENSSL = "${lib.getBin pkgs.openssl}/bin/openssl";
+    shellHook = ''
+      # stdenv's compiler setup hook can reset CC to gcc on Linux.
+      export CC="${pkgs.clang}/bin/clang"
+      export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD"
+      export PATH="$PWD/_build/bin:$PATH"
+      export TKY_BIN="$PWD/_build/bin/tky"
+    '';
+    packages = common.packages ++ (with pkgs; [
+      bridges clang libiconv rustc cargo clippy rustfmt cmake pkg-config
+      wasmtime wasm-opt wasm-tools fsl fsl-testgen go python3 coreutils gzip zstd.bin
+    ]) ++ lib.optional (!darwin) pkgs.mold;
+  };
+  ci = native // {
+    JAVA_HOME = "${pkgs.jdk_headless}";
+    KOTLIN_LIB = "${pkgs.kotlin}/lib";
+    # The foreign emitter compiles its Swift wrapper on every test host.
+    packages = native.packages ++ [ pkgs.kotlin pkgs.jdk_headless pkgs.unzip pkgs.swift ];
+  } // lib.optionalAttrs darwin {
+    TKY_SWIFT_LIB_DIR = "${lib.getLib pkgs.swift}/lib/swift/macosx";
+  };
+  # These apps run in the caller's checkout, outside the Nix builder.
+  launcher = name: {
+    type = "app";
+    meta.description = "Run the Tsukuyomi ${name} workspace task";
+    program = toString (pkgs.writeShellScript "tky-${name}" ''
+      exec bash scripts/dev.sh ${name} "$@"
+    '');
+  };
+in
+{
+  shells = lib.mapAttrs (name: inputs: pkgs.mkShell (inputs // { TKY_DEV_ENV = name; })) {
+    default = native;
+    inherit ci;
+    tools = common;
+    vm = native // { packages = native.packages ++ [ pkgs.zig ]; };
+    deploy = native // { packages = native.packages ++ [ pkgs.wrangler ]; };
+  };
+  apps = lib.genAttrs ([
+    "dev" "check" "check-tky" "check-prove" "check-compat" "check-js" "check-ael"
+    "check-rust" "test" "test-tky" "test-rust" "ci" "ci-tky" "verify"
+    "fix" "setup-js" "docs-api" "docs-build" "docs-deploy" "test-e2e-qa" "test-e2e-vm"
+    "demo-advanced" "demo-ibex" "demo-go" "demo-kotlin"
+  ] ++ lib.optional darwin "demo-swift") launcher;
+}

@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
-import { Cause, Effect, Exit, Layer } from 'effect'
+import { Cause, Effect, Exit, Layer, Result } from 'effect'
 
 import {
   composeVscodeHostLayer,
@@ -20,7 +20,7 @@ import {
 const testDir = path.dirname(new URL(import.meta.url).pathname)
 const extDir = path.resolve(testDir, '..')
 const repoRoot = path.resolve(extDir, '../..')
-const tkyBin = path.join(repoRoot, '_build/bin/tky')
+const tkyBin = process.env.TKY_BIN || path.join(repoRoot, '_build/bin/tky')
 const wasmDir = path.join(extDir, '_build/wasm')
 const wasmPath = path.join(wasmDir, 'tsukuyomi_vscode.wasm')
 const mjsPath = path.join(wasmDir, 'tsukuyomi_vscode.mjs')
@@ -158,7 +158,7 @@ const {
   CommandFailedError,
 } = wasmApi
 
-const mod = await loadModule()
+const mod = await Effect.runPromise(loadModule())
 assert.equal(mod.liveAllocations(), 0n, 'initial liveAllocations must be 0n')
 
 const services = {
@@ -272,25 +272,24 @@ assert.equal(cfgDefault.defaultBuildTarget, 'native')
 // (3e) Command execution + typed errors
 recordedCalls.length = 0
 await Effect.runPromise(mod.effects.runCheck('').pipe(Effect.provide(realRepoLayer)))
-for (const tgt of ['native', 'wasm-core', 'wasm-jspi', 'wasm-cm']) {
+for (const tgt of ['native', 'wasm-jspi', 'wasm-cm']) {
   await Effect.runPromise(mod.effects.runBuild('', tgt).pipe(Effect.provide(realRepoLayer)))
 }
-await Effect.runPromise(mod.effects.runTest('', 'wasm').pipe(Effect.provide(realRepoLayer)))
+await Effect.runPromise(mod.effects.runTest('', 'wasm-jspi').pipe(Effect.provide(realRepoLayer)))
 await Effect.runPromise(mod.effects.runProve('').pipe(Effect.provide(realRepoLayer)))
 await Effect.runPromise(mod.effects.runTkyx('/tmp/scripts/hello.tkyx').pipe(Effect.provide(tkyxLayer)))
 
 assert.deepEqual(recordedCalls[0].args, ['check', extDir])
 assert.deepEqual(recordedCalls[1].args, ['build', '--target', 'native', extDir])
-assert.deepEqual(recordedCalls[2].args, ['build', '--target', 'wasm-core', extDir])
-assert.deepEqual(recordedCalls[3].args, ['build', '--target', 'wasm-jspi', extDir])
-assert.deepEqual(recordedCalls[4].args, ['build', '--target', 'wasm-cm', extDir])
-assert.deepEqual(recordedCalls[5].args, ['test', '--target', 'wasm', extDir])
-assert.deepEqual(recordedCalls[6].args, ['prove', extDir])
-assert.equal(recordedCalls[7].program, 'tkyx')
-assert.deepEqual(recordedCalls[7].args, ['/tmp/scripts/hello.tkyx'])
+assert.deepEqual(recordedCalls[2].args, ['build', '--target', 'wasm-jspi', extDir])
+assert.deepEqual(recordedCalls[3].args, ['build', '--target', 'wasm-cm', extDir])
+assert.deepEqual(recordedCalls[4].args, ['test', '--target', 'wasm-jspi', extDir])
+assert.deepEqual(recordedCalls[5].args, ['prove', extDir])
+assert.equal(recordedCalls[6].program, 'tkyx')
+assert.deepEqual(recordedCalls[6].args, ['/tmp/scripts/hello.tkyx'])
 
 const badTargetExit = await Effect.runPromiseExit(
-  mod.effects.runBuild('', 'not-a-target').pipe(Effect.provide(realRepoLayer)),
+  mod.effects.runBuild('', 'wasm-core').pipe(Effect.provide(realRepoLayer)),
 )
 assert.ok(Exit.isFailure(badTargetExit))
 assert.ok(Cause.squash(badTargetExit.cause) instanceof InvalidBuildTargetError)
@@ -318,9 +317,7 @@ assert.ok(Cause.squash(cmdFailExit.cause) instanceof CommandFailedError)
 
 // (3f) Diagnostics JSON helper includes LSP 3.17 fields
 const parsedDiags = JSON.parse(
-  await Effect.runPromise(
-    mod.effects.parseDiagnosticsJson('core.tky:3:5: type error\nproof.tky:9:1: COUNTEREXAMPLE x=1'),
-  ),
+  mod.fn.parseDiagnosticsJson('core.tky:3:5: type error\nproof.tky:9:1: COUNTEREXAMPLE x=1'),
 )
 assert.equal(parsedDiags.length, 2)
 assert.equal(parsedDiags[0].file, 'core.tky')
@@ -357,7 +354,8 @@ const mockHost = createMockVscodeHostEnv({
   },
   onQuickPick: async (items) => {
     assert.ok(items.includes('wasm-jspi'))
-    return 'wasm-core'
+    assert.ok(!items.includes('wasm-core'))
+    return 'wasm-jspi'
   },
 })
 
@@ -387,10 +385,10 @@ assert.ok(tkyxExecRes.stdoutText.includes('/tmp/demo.tkyx'))
 // Exercise build quickPick path via buildCommandJson
 const quickPickCmd = JSON.parse(
   await Effect.runPromise(
-    mod.effects.buildCommandJson('build', extDir, 'wasm-core').pipe(Effect.provide(realRepoLayer)),
+    mod.effects.buildCommandJson('build', extDir, 'wasm-jspi').pipe(Effect.provide(realRepoLayer)),
   ),
 )
-assert.deepEqual(quickPickCmd.args, ['build', '--target', 'wasm-core', extDir])
+assert.deepEqual(quickPickCmd.args, ['build', '--target', 'wasm-jspi', extDir])
 
 const deactRes = await deactivate()
 assert.equal(deactRes.status, 'stopped')
@@ -424,7 +422,7 @@ const launchSpec = JSON.parse(
 assert.equal(launchSpec.command, tkyBin)
 assert.deepEqual(launchSpec.args, ['lsp'])
 
-const lspInput = await Effect.runPromise(mod.effects.buildLspHandshakeInput())
+const lspInput = Result.getOrThrow(mod.fn.buildLspHandshakeInput())
 assert.ok(lspInput.includes('Content-Length:'), 'expected Content-Length framed handshake from std/lsp')
 
 const lspRes = spawnSync(launchSpec.command, launchSpec.args, {
@@ -437,7 +435,7 @@ const lspStderr = lspRes.stderr.toString('utf8')
 assert.ok(!lspStderr.includes('PERCEUS RC LEAK'), `Perceus RC leak in tky lsp:\n${lspStderr}`)
 
 const handshakeCheck = JSON.parse(
-  await Effect.runPromise(mod.effects.verifyLspHandshakeStdout(lspRes.stdout.toString('utf8'))),
+  Result.getOrThrow(mod.fn.verifyLspHandshakeStdout(lspRes.stdout.toString('utf8'))),
 )
 assert.equal(handshakeCheck.ok, true, `handshake verify failed: ${JSON.stringify(handshakeCheck)}`)
 assert.equal(handshakeCheck.hoverProvider, true, 'expected hoverProvider capability')

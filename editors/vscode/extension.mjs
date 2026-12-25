@@ -19,10 +19,8 @@ import {
 
 const BUILD_TARGET_OPTIONS = [
   'native',
-  'wasm-core',
   'wasm-jspi',
   'wasm-cm',
-  'wasm',
   'web',
   'macos',
   'linux',
@@ -37,7 +35,7 @@ let activeState = null
 export function createProcessRunnerLayer(envSource = process.env) {
   return Layer.succeed(ProcessRunner, {
     execCommand: (program, args, cwd, envJson) =>
-      new Promise((resolve) => {
+      Effect.promise(() => new Promise((resolve) => {
         let envHints = {}
         try {
           envHints = envJson ? JSON.parse(envJson) : {}
@@ -75,7 +73,7 @@ export function createProcessRunnerLayer(envSource = process.env) {
             }),
           )
         })
-      }),
+      })),
   })
 }
 
@@ -85,7 +83,7 @@ function runCoreEffect(eff, layer) {
 
 export async function activateWithHost(context, deps) {
   const { vscodeApi, languageClientModule, envSource = process.env, wasmModule = null } = deps
-  const mod = wasmModule ?? (await loadModule())
+  const mod = wasmModule ?? (await Effect.runPromise(loadModule()))
   const extScope = createExtensionScope()
   const state = {
     mod,

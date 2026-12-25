@@ -1,6 +1,6 @@
 ---
 title: "WebAssembly ターゲット"
-description: "3 つの明示ターゲット (wasm-core [--asyncify] / wasm-jspi / wasm-cm)、--emit-js、--emit-wit、--release、Cloudflare Workers (tky cf)。"
+description: "2 つの明示ターゲット (wasm-jspi / wasm-cm)、--emit-js、--emit-wit、--release、Cloudflare Workers (tky cf)。"
 section: "ターゲット & 実行環境"
 order: 8
 slug: "wasm-targets"
@@ -8,19 +8,18 @@ slug: "wasm-targets"
 
 # WebAssembly ターゲット
 
-Tsukuyomi は用途に応じた **3 つの明示的な Wasm ターゲット** を提供し、`.wasm` と合わせて JS ラッパーや WIT 定義を直接出力できます。
+Tsukuyomi は用途に応じた **2 つの明示的な Wasm ターゲット** を提供し、`.wasm` と合わせて JS ラッパーや WIT 定義を直接出力できます。
 
-## 3 つの明示ターゲット {#targets}
+## 2 つの明示ターゲット {#targets}
 
 | ターゲット | 特徴 | 非同期 / Fiber | 主な実行環境 |
 | --- | --- | --- | --- |
-| `wasm-core` | 同期 Core Wasm モジュール | 同期のみ（非 JSPI 環境向けに一時 `--asyncify` 可） | 最小 Wasm ランタイム |
-| `wasm-jspi` | JSPI 対応非同期 Wasm | 完全対応（`sleepMs`、`@fiber`、待機プリミティブ） | ブラウザ / Node / Cloudflare Workers |
-| `wasm-cm` | WebAssembly Component Model | コンポーネント WIT 境界に準拠 | コンポーネントホスト・多言語連携 |
+| `wasm-jspi` | 同期関数と JSPI による非同期処理 | 完全対応（`sleepMs`、`@fiber`、待機プリミティブ） | ブラウザ / Node / Cloudflare Workers |
+| `wasm-cm` | WebAssembly Component Model | コンポーネント WIT 境界に準拠 | Wasmtime CLI・多言語連携 |
 
 ```sh
-# 同期 Core Wasm
-tky build --target wasm-core --emit-js examples/wasm_cm_demo/core_sync_app
+# 同期関数を含む JSPI バインディング
+tky build --target wasm-jspi --emit-js examples/wasm_cm_demo/core_sync_app
 
 # 非同期 JSPI Wasm（ビルドしてそのまま実行）
 tky run --target wasm-jspi examples/wasm_jspi_demo
@@ -29,16 +28,18 @@ tky run --target wasm-jspi examples/wasm_jspi_demo
 tky build --target wasm-cm --emit-wit examples/wasm_cm_demo/minimal_pure_app
 ```
 
-> [!WARNING]
-> `--asyncify` は `wasm-core` 専用の一時的な互換オプションです。新規アプリでは `wasm-jspi` を選んでください。
+`run` と `test` は JSPI を Node.js 26 で、コンポーネントを本家の `wasmtime` CLI で実行します。コンポーネントのエクスポートは `run --target wasm-cm --invoke 'add-ints(17, 25)'` のように指定します。
+
+`wasm-jspi --emit-js` の生成物では `Effect.runPromise(loadModule())` でインスタンスを取得します。workerd などが提供するコンパイル済みの `WebAssembly.Module` は `loadModule(module)` に渡せます。バイト列を渡す同期版 `loadModuleSync(bytes)` は `Result` を返します。`mod.fn` の同期関数は値、型付き失敗は `Result`、オプション値は `Option` を返します。中断やユーザー定義 capability を伴う関数、`invoke` と `runMain` は Effect を返します。
+
+ブラウザ配布には `tky package --target web` を使います。`web` は JSPI の配布設定で、esbuild が Effect 4.1.5 をモジュールに同梱します。Workers でも JSPI を提供するホストが必要です。検査プラグイン用の Core Wasm はコンパイラが内部で生成します。
 
 ## `--emit-js`・`--emit-wit`・`--release` {#emit-flags}
 
 | フラグ | 許可ターゲット | 内容 |
 | --- | --- | --- |
-| `--emit-js` | `wasm-core`, `wasm-jspi`, `web` | `.mjs` と型定義 `.d.ts` を出力（`SlabView` 同梱） |
+| `--emit-js` | `wasm-jspi`, `web` | `.mjs` と型定義 `.d.ts` を出力（`SlabView` 同梱） |
 | `--emit-wit` | `wasm-cm` のみ | WIT インターフェースファイルを出力 |
-| `--asyncify` | `wasm-core` のみ | 非 JSPI 環境向け互換変換 |
 | `--release` | 全 Wasm ターゲット | バイナリサイズと実行速度を最適化 |
 
 ```sh
@@ -59,11 +60,6 @@ link {
   native {
     emit_header true
   }
-  wasm-core {
-    emit_js true
-    asyncify false
-    wasm_opt true
-  }
   wasm-jspi {
     emit_js true
     wasm_opt true
@@ -77,7 +73,7 @@ link {
 
 ## Cloudflare Workers と `tky cf` {#cloudflare}
 
-`std/cloudflare` と `tky cf` で、`wasm-jspi` または `wasm-core` を使った Workers アプリの開発・静的リソース確認・デプロイ計画を実行できます。
+`std/cloudflare` と `tky cf` で、`wasm-jspi` を使った Workers アプリの開発・静的リソース確認・デプロイ計画を実行できます。
 
 ```tky
 let envSnap =
@@ -119,6 +115,14 @@ tky cf rollback --worker edge-api --previous-version v1 .
 | `tail` | ログストリーム計画 |
 | `resources` | 静的リソースグラフの抽出・検証 |
 | `workerd` | マルチ Worker 用 `workerd.capnp` の生成 |
+
+### workerd でのローカル実行
+
+`tky cf workerd --worker demo --file main.tky --capnp _build/cf/workerd.capnp` は設定と `workerd.capnp.entry.mjs` を生成します。HTTP ハンドラには `tky_handle_request` を公開する Worker ABI の `demo.wasm` を同じディレクトリに置き、`workerd serve _build/cf/workerd.capnp` を実行します。
+
+通常の Tsukuyomi 関数を公開する場合は、`tky build --target web --emit-js` で作った JS と Wasm を workerd のモジュールに登録します。Worker の `fetch` で Wasm モジュールを `loadModule` に渡し、生成された関数を呼び出します。
+
+両方の実行例は `node examples/wasm_cm_demo/verify_workerd.mjs` で確認できます。JSPI と互換日付 `2026-12-01` に対応する workerd、wasm-tools、esbuild が必要です。
 
 > [!TIP]
 > すべての Workers ハンドラでは `env` をグローバル変数に保持せず、リクエストごとに分離注入して完了時に解放します。

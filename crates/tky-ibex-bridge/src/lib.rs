@@ -337,11 +337,8 @@ fn js_val_to_tky_slab(
                         }
                     }
                     let mut elems = Vec::with_capacity(count);
-                    for chunk in payload.chunks_exact(8) {
-                        elems.push(i64::from_le_bytes([
-                            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                            chunk[7],
-                        ]));
+                    for &chunk in payload.as_chunks::<8>().0 {
+                        elems.push(i64::from_le_bytes(chunk));
                     }
                     return Ok(unsafe {
                         tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64)
@@ -355,11 +352,8 @@ fn js_val_to_tky_slab(
                     }
                     let count = slice.len() / 8;
                     let mut elems = Vec::with_capacity(count);
-                    for chunk in slice.chunks_exact(8) {
-                        elems.push(i64::from_le_bytes([
-                            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                            chunk[7],
-                        ]));
+                    for &chunk in slice.as_chunks::<8>().0 {
+                        elems.push(i64::from_le_bytes(chunk));
                     }
                     return Ok(unsafe {
                         tky_slab_from_i64_slice(elems.as_ptr(), elems.len() as u64)

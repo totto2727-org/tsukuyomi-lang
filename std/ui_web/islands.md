@@ -1,6 +1,6 @@
 # Web islands
 
-Import `std/ui_web` and compile the main package with `tky build --target wasm-core --emit-js`.
+Import `std/ui_web` and compile the main package with `tky build --target web --emit-js`. The web profile uses esbuild to bundle Effect 4.1.5 and requires a JSPI-capable browser.
 Serve its generated module and Wasm file together. Copy [boot.mjs](boot.mjs) to your static assets.
 Use a same-origin module URL. Serve the script with a CSP that permits `'self'` and `'wasm-unsafe-eval'` in `script-src`.
 
@@ -19,9 +19,9 @@ Use `islandAttributes` on existing wrappers. A single empty wrapper with `data-t
 ```
 
 To start a root directly, call `await hydrate(root, context)` or `await mount(root, context)`.
-The returned client exposes `module`, `dispatch(slot, type, value)`, `refresh()`, and `dispose()`.
+The returned client exposes `module`. Await `dispatch(slot, type, value)`, `refresh()` and `dispose()` to observe the completed change. Use `await client.idle()` to wait for messages already queued from other modules.
 The boot module sends this client in the root's `tky:ready` event. It reports failures through `tky:error`.
-Dispose a client before you remove its root. Disposal releases the shared state after the last client exits.
+Await disposal of a client before you remove its root. Disposal releases the shared state after the last client exits.
 
 ## Main package hooks
 

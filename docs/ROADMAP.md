@@ -104,10 +104,10 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 ## 5. MIR Continuation-Frame Transformation
 
-- **Summary:** Lower delimited one-shot effect continuations into explicit stackless MIR state-machine frames, enabling 1M+ ultra-low-memory Fibers and a unified async model on `wasm-core` without `--asyncify`.
+- **Summary:** Lower delimited one-shot effect continuations into explicit stackless MIR state-machine frames, enabling 1M+ ultra-low-memory Fibers and a unified async model on embedded Core Wasm hosts.
 - **Why Deferred:** Stackful `mmap` Fibers on native targets and native V8 JSPI on `wasm-jspi` provide robust execution today without rewriting the MIR lowering pass and all three codegen backends.
 - **Trade-offs / Risks:** Full continuation-frame transformation impacts Perceus RC drop insertion across suspend points, debugger/stack-trace clarity, and C11/Wasm backend parity.
-- **Re-evaluation Trigger:** Real workloads requiring hundreds of thousands of concurrent suspended Fibers, or a requirement to run async effects on `wasm-core` after WasmFX maturity evaluation.
+- **Re-evaluation Trigger:** Real workloads requiring hundreds of thousands of concurrent suspended Fibers, or a requirement to run async effects on hosts without JSPI.
 
 ## 6. Optimization Round 3 Candidates
 
@@ -130,7 +130,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 ## 8. Chrome Extension (`Manifest V3` / `std/webext`)
 
-- **Summary:** Add typed `Manifest V3` declarations, service-worker lifecycle support, message-passing Effect wrappers, and bundling hooks under `std/webext` targeting `wasm-core` / `wasm-jspi`.
+- **Summary:** Add typed `Manifest V3` declarations, service-worker lifecycle support, message-passing Effect wrappers, and bundling hooks under `std/webext` targeting `wasm-jspi`.
 - **Why Deferred:** Core language, runtime, CLI, `std/sandbox*`, and `docs-site/` stability take priority over browser-specific extension SDKs.
 - **Trade-offs / Risks:** Browser extension APIs churn frequently across Chromium versions and impose strict CSP constraints on WebAssembly instantiation and worker lifetimes.
 - **Re-evaluation Trigger:** Dedicated user demand to ship a production Chrome extension built in Tsukuyomi with `tky build --target wasm-jspi --emit-js`.
@@ -195,7 +195,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 
 - **Summary:** Lift the `compiler/mir/lower.tky` (`isPureEffects`) restriction (currently `errors == 0 && caps == 0`) so capability-free fallible functions (`A -> B ! [E]`, i.e., `caps == 0 && errors > 0`) lower internally to a zero-allocation, unboxed multi-value calling convention (2-register value plus error tag/payload, `Result`-equivalent) without passing an Effect capability environment (`MirFnParamRetMeta`), while keeping dead-code elimination (DCE) and SIMD autovectorization fail-closed whenever `MRaise` may occur. Implements Target 1 of the [Zero-Cost Effect Abstraction (Effect Optimization Boundary Principle)](DECISIONS.md#zero-cost-effect-abstraction-effect-optimization-boundary-principle).
 - **Why Deferred:** Keeping initial fast-call lowering strictly limited to total pure functions (`errors == 0 && caps == 0`) stabilized MIR lowering and cross-backend ABI parity across C11 and Wasm before extending multi-value error returns.
-- **Trade-offs / Risks:** Multi-value error-return ABIs must preserve exact Perceus RC ownership transfers on both normal and `MRaise` paths across C11 and Wasm (`wasm-core` / `wasm-jspi` / `wasm-cm`), and must never allow DCE or SIMD autovectorization to hoist, drop, or reorder a reachable `MRaise`.
+- **Trade-offs / Risks:** Multi-value error-return ABIs must preserve exact Perceus RC ownership transfers on both normal and `MRaise` paths across C11 and Wasm (`wasm-jspi` / `wasm-cm`), and must never allow DCE or SIMD autovectorization to hoist, drop, or reorder a reachable `MRaise`.
 - **Re-evaluation Trigger:** Profiling showing error-only Effect call overhead in hot parsing, numeric, or validation loops (`std/json`, `std/math`, `std/binary`, CLI tools) where capability-free `! [E]` functions dominate frame setup or heap-boxing traffic.
 
 ## 18. Static `Layer` Devirtualization & Inlining + Post-Inline Automatic Side-Effect Analysis

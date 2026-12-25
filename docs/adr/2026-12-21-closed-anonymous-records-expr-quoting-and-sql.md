@@ -48,7 +48,7 @@ SQL and database tooling follow a typed functional query model in `std/sql`, bui
 ## Related records
 
 - [One-Shot Continuations, Stackful M:N Fibers, and Release Diagnostic Counter Elimination](2026-12-21-oneshot-continuations-mn-fiber-and-release-stats.md)
-- [Wasm Three-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
+- [Wasm Two-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
 - [Selective-Link rustls/HTTP2 Bridge, Syscall-First Standard Library, Neutral Naming, User-First Docs, and VM E2E Separation](2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md)
 - [Architecture Decision Index](../DECISIONS.md)
 - [Deferred Engineering Roadmap](../ROADMAP.md)

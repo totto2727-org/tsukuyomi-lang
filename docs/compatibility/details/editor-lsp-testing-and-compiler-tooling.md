@@ -185,15 +185,15 @@ Active LSP 3.17 and VS Code extension capabilities (std/lsp, std/vscode), planne
 
 - Unified sources: `totto2727-org/admiral`
 - Effect signature: ! [IoError] with { Io, Fs, Env, Proc, Clock, WasmRunner }
-- Layer / Scope / Stream contract: Unified std/cli compiler driver with 4-stage resolution, Wasm 3-target split, and check --fix.
+- Layer / Scope / Stream contract: Unified std/cli compiler driver with 4-stage resolution, Wasm two-target split, and check --fix.
 - FSL spec: none
 - Tests: `compiler/cli_driver/cli_driver_test.tky`, `compiler/cli_driver/cli_driver_wbtest.tky`
 
 #### Key APIs
 
-| Tsukuyomi API                             | Kind | Source Equivalents           | Effect Contract                                           | Notes                                                                                          |
-| ----------------------------------------- | ---- | ---------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `buildCliApp / parseDriverArgs / runMain` | `fn` | declarative CLI test harness | ! [IoError] with { Io, Fs, Env, Proc, Clock, WasmRunner } | Unified std/cli compiler driver with 4-stage resolution, Wasm 3-target split, and check --fix. |
+| Tsukuyomi API                             | Kind | Source Equivalents           | Effect Contract                                           | Notes                                                                                            |
+| ----------------------------------------- | ---- | ---------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `buildCliApp / parseDriverArgs / runMain` | `fn` | declarative CLI test harness | ! [IoError] with { Io, Fs, Env, Proc, Clock, WasmRunner } | Unified std/cli compiler driver with 4-stage resolution, Wasm two-target split, and check --fix. |
 
 #### Constraints and Differences
 
