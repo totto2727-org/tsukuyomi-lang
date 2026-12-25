@@ -10,10 +10,10 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | ---------------------- | ---------------------------------- | -------------- | ----- | ----------- | ----------- | ------- | ------------ |
 | `moonbitlang-core`     | MoonBit Core (moonbitlang/core)    | `a11aff7557b4` | 119   | 102         | 0           | 17      | 0            |
 | `moonbitlang-x`        | MoonBit Extended (moonbitlang/x)   | `b690ab151440` | 19    | 16          | 0           | 3       | 0            |
-| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 73          | 0           | 31      | 34           |
+| `moonbitstack`         | moonbitstack Organization          | `73d537355d65` | 138   | 72          | 0           | 31      | 35           |
 | `effect-ts`            | Effect TS (Effect-TS/effect)       | `e3aca1f1484e` | 228   | 143         | 0           | 78      | 7            |
 | `platform-and-editors` | Platform, Editors, and Cloud Specs | `8c3cad4a1460` | 11    | 10          | 0           | 1       | 0            |
-| **TOTAL**              | All tracked ecosystems             | -              | 515   | 344         | 0           | 130     | 41           |
+| **TOTAL**              | All tracked ecosystems             | -              | 515   | 343         | 0           | 130     | 42           |
 
 ## Domain Category Index (Tier 2 Details)
 
@@ -27,14 +27,14 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | [Serialization, Schema, and Formats](details/serialization-schema-and-formats.md)                    | 44    | 35          | 0           | 9       | 0            |
 | [Text, Unicode, Regex, and i18n](details/text-unicode-regex-and-i18n.md)                             | 21    | 17          | 0           | 4       | 0            |
 | [Crypto, Auth, and Security](details/crypto-auth-and-security.md)                                    | 30    | 22          | 0           | 8       | 0            |
-| [Networking, HTTP, and RPC](details/networking-http-and-rpc.md)                                      | 32    | 15          | 0           | 17      | 0            |
+| [Networking, HTTP, and RPC](details/networking-http-and-rpc.md)                                      | 31    | 14          | 0           | 17      | 0            |
 | [Data, SQL, and Persistence](details/data-sql-and-persistence.md)                                    | 19    | 9           | 0           | 10      | 0            |
 | [Observability, Logging, Metrics, and Tracing](details/observability-logging-metrics-and-tracing.md) | 17    | 13          | 0           | 4       | 0            |
 | [Workflows, Distributed, and Consensus](details/workflows-distributed-and-consensus.md)              | 9     | 1           | 0           | 8       | 0            |
 | [AI, Agents, and Evaluation](details/ai-agents-and-ml.md)                                            | 24    | 8           | 0           | 16      | 0            |
 | [UI, Graphics, and Media](details/ui-graphics-and-media.md)                                          | 20    | 14          | 0           | 6       | 0            |
 | [Editor, LSP, Testing, and Compiler Tooling](details/editor-lsp-testing-and-compiler-tooling.md)     | 29    | 27          | 0           | 2       | 0            |
-| [Out-of-Scope Niche Domains](details/out-of-scope-niche-domains.md)                                  | 41    | 0           | 0           | 0       | 41           |
+| [Out-of-Scope Niche Domains](details/out-of-scope-niche-domains.md)                                  | 42    | 0           | 0           | 0       | 42           |
 
 ## Full Tier 1 Namespace and Repository Matrix
 
@@ -197,7 +197,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 ### moonbitstack Organization
 
 - Repository: `moonbitstack` (default branch HEAD per repo `73d537355d650c7ded1a39eef658c6c0de909959`)
-- Coverage: 138 entries (73 implemented, 0 in_progress, 31 planned, 34 out_of_scope)
+- Coverage: 138 entries (72 implemented, 0 in_progress, 31 planned, 35 out_of_scope)
 - Notes: All 138 repositories (137 named repos + .github org profile), each pinned with its own 40-char default-branch commit SHA in namespaces.csv. Representative SHA column shows moonjrpc.
 
 | Source Package           | SHA            | Category                                    | Tsukuyomi Target   | Status         | FSL Spec                                                    | Effect / Design Notes                                                                          |
@@ -230,7 +230,7 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | `moondb`                 | `005457e5381f` | `data-sql-and-persistence`                  | `std/sql`          | `implemented`  | `std/sql_sqlite/std_sql_tx.fsl`                             | Unified SqlClient capability contract with typed SqlError and tx                               |
 | `moondi`                 | `a79acdb4f67c` | `effect-concurrency-and-resilience`         | `runtime/layers`   | `implemented`  | `specs/runtime_fiber_lifecycle.fsl`                         | Replaced by Evidence Passing capabilities and Layer.provideMerge                               |
 | `moondl`                 | `1f66194b1595` | `out-of-scope-niche-domains`                | none               | `out_of_scope` | -                                                           | Deep learning                                                                                  |
-| `moondns`                | `4a2ae36997eb` | `networking-http-and-rpc`                   | `std/dns`          | `implemented`  | `std/dns/dns_pointer_loop_guard.fsl`                        | Sans-IO DNS wire codec (RFC 1035/EDNS0/mDNS/DoT/DoH)                                           |
+| `moondns`                | `4a2ae36997eb` | `out-of-scope-niche-domains`                | none               | `out_of_scope` | -                                                           | DNS wire codec                                                                                 |
 | `moondsp`                | `14174b744eb9` | `out-of-scope-niche-domains`                | none               | `out_of_scope` | -                                                           | Signal processing                                                                              |
 | `moonecs`                | `e7003422d375` | `out-of-scope-niche-domains`                | none               | `out_of_scope` | -                                                           | Game ECS                                                                                       |
 | `moonegui`               | `cc0751dd7b43` | `ui-graphics-and-media`                     | `std/ui`           | `implemented`  | `std/ui/std_ui_signal_scope.fsl`                            | Immediate/retained UI patterns unified into zero-VDOM std/ui                                   |
@@ -379,11 +379,11 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 | `packages/sql/mysql2`              | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_drivers`       | `planned`      | -                                                | MySQL driver implementing unified std/sql capability                                                             |
 | `packages/sql/pg`                  | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_drivers`       | `planned`      | -                                                | PostgreSQL driver implementing unified std/sql capability                                                        |
 | `packages/sql/pglite`              | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_drivers`       | `planned`      | -                                                | Embedded PGlite driver implementing unified std/sql capability                                                   |
-| `packages/sql/sqlite-bun`          | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_sqlite`        | `implemented`  | `std/sql_sqlite/std_sql_tx.fsl`                  | Unified SQLite driver (native/wasm bridge)                                                                       |
+| `packages/sql/sqlite-bun`          | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_sqlite`        | `implemented`  | `std/sql_sqlite/std_sql_tx.fsl`                  | Unified native SQLite driver via tky-sqlite-bridge                                                               |
 | `packages/sql/sqlite-do`           | `53597b351b66` | `data-sql-and-persistence`                  | `std/cloudflare`        | `implemented`  | `std/cloudflare/per_request_env_isolation.fsl`   | Durable Object SQLite unified under std/cloudflare CfDurableObject                                               |
 | `packages/sql/sqlite-node`         | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_sqlite`        | `implemented`  | `std/sql_sqlite/std_sql_tx.fsl`                  | Unified native SQLite driver via tky-sqlite-bridge                                                               |
 | `packages/sql/sqlite-react-native` | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_sqlite`        | `planned`      | -                                                | Mobile SQLite bridge roadmap under std/sql_sqlite                                                                |
-| `packages/sql/sqlite-wasm`         | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql_sqlite`        | `implemented`  | `std/sql_sqlite/std_sql_tx.fsl`                  | SQLite Wasm target support via std/sql_sqlite                                                                    |
+| `packages/sql/sqlite-wasm`         | `53597b351b66` | `data-sql-and-persistence`                  | `std/sql`               | `implemented`  | `std/sql_sqlite/std_sql_tx.fsl`                  | Wasm SQL via host-injected @sql.SqlClient layer (e.g. D1 or host binding)                                        |
 | `packages/tools/ai-codegen`        | `53597b351b66` | `editor-lsp-testing-and-compiler-tooling`   | `compiler/foreign_emit` | `implemented`  | -                                                | AI-assisted binding/codegen tooling roadmap                                                                      |
 | `packages/tools/ai-docgen`         | `53597b351b66` | `editor-lsp-testing-and-compiler-tooling`   | `compiler/docgen`       | `implemented`  | -                                                | Doc generation roadmap for tky doc                                                                               |
 | `packages/tools/api-diff`          | `53597b351b66` | `editor-lsp-testing-and-compiler-tooling`   | `compiler/docgen`       | `implemented`  | -                                                | Public API diff checker roadmap                                                                                  |
@@ -600,46 +600,47 @@ Generated deterministically from `docs/compatibility/data/ecosystems.json` and `
 
 ## Out-of-Scope Rationale
 
-| Ecosystem      | Source Package               | SHA            | Rationale                                                                                 |
-| -------------- | ---------------------------- | -------------- | ----------------------------------------------------------------------------------------- |
-| `moonbitstack` | `.github`                    | `9130e7fd9b6a` | GitHub organization profile and shared CI workflow templates; not a library.              |
-| `moonbitstack` | `moon3d`                     | `6e243c7eb247` | 3D scene graph, PBR/toon materials, and GPU renderer are outside general stdlib scope.    |
-| `moonbitstack` | `moonaudio`                  | `d3ca9b10a996` | Specialized audio playback and synthesis library outside core stdlib scope.               |
-| `moonbitstack` | `moonbitstack.github.io`     | `22c8548700e4` | Static marketing website for moonbitstack; not a reusable library.                        |
-| `moonbitstack` | `moonbt`                     | `0a6a8d7794ed` | Specialized BitTorrent/Mainline DHT/uTP P2P protocol stack outside stdlib scope.          |
-| `moonbitstack` | `mooncv`                     | `45dbba6abd76` | Computer vision (ORB/SIFT/calib3d/ONNX) is a niche ML domain outside stdlib scope.        |
-| `moonbitstack` | `moondl`                     | `1f66194b1595` | Deep learning training framework (nn/ssm/kan/6D dist) is outside core stdlib scope.       |
-| `moonbitstack` | `moondsp`                    | `14174b744eb9` | 1D/2D DSP (FIR/IIR/STFT/MFCC/Haar DWT) is a niche scientific domain outside stdlib scope. |
-| `moonbitstack` | `moonecs`                    | `e7003422d375` | Game-engine Entity Component System is outside general-purpose stdlib scope.              |
-| `moonbitstack` | `moonfly`                    | `6049507224bf` | Domain-specific/experimental MoonBit library without general stdlib contract.             |
-| `moonbitstack` | `moonft`                     | `4e180fc61f0d` | Tabular ML feature engineering and Deep Feature Synthesis are outside core stdlib scope.  |
-| `moonbitstack` | `moongame`                   | `a7bb757c9d7b` | Game engine runtime is outside core stdlib scope.                                         |
-| `moonbitstack` | `moonggml`                   | `523539cfb053` | CPU/WebGPU tensor computation graph engine for ML is outside core stdlib scope.           |
-| `moonbitstack` | `moongguf`                   | `eca4e801ba40` | Local LLM weight container codec is outside core stdlib scope.                            |
-| `moonbitstack` | `moongl`                     | `388f9dbd6d20` | GNN training framework (GCN/GAT/SAGE/GIN) is outside core stdlib scope.                   |
-| `moonbitstack` | `moongltf`                   | `83b5347e0e6b` | 3D glTF 2.0/GLB mesh, skin, and animation codec is outside core stdlib scope.             |
-| `moonbitstack` | `moonhelo`                   | `5dcaf7946ff5` | Reference example application repo; not a reusable library.                               |
-| `moonbitstack` | `moonjax`                    | `1e5400b4ab16` | Differentiable tensor/JIT programming framework is outside core stdlib scope.             |
-| `moonbitstack` | `moonkit`                    | `b9aabd369f5a` | Scaffolding template repository for moonbitstack repos; not a library.                    |
-| `moonbitstack` | `moonmcl`                    | `1f8233c4caa3` | Classical and modern robotics motion control algorithms are outside stdlib scope.         |
-| `moonbitstack` | `moonmind`                   | `a8b3a419e067` | Per-frame game behavior trees, HFSM, and utility AI are outside core stdlib scope.        |
-| `moonbitstack` | `moonml`                     | `64b03db9a346` | Decision trees, GBDT, clustering, and AutoML are outside core stdlib scope.               |
-| `moonbitstack` | `moononnx`                   | `64b1791c128a` | ONNX ModelProto lowering for neural-network inference is outside core stdlib scope.       |
-| `moonbitstack` | `moonp2p`                    | `f1c3ad871d1e` | Specialized libp2p/Kademlia/GossipSub P2P networking stack outside stdlib scope.          |
-| `moonbitstack` | `moonpath`                   | `98b3a7324d94` | 3D voxel NavMesh and ORCA crowd avoidance for games are outside core stdlib scope.        |
-| `moonbitstack` | `moonphys`                   | `6a87bc649bde` | Rigid/soft-body physics simulation engine is outside core stdlib scope.                   |
-| `moonbitstack` | `moonreg`                    | `ff506f75cf15` | Embedded MMIO registers and CMSIS-SVD PAC codegen are outside core stdlib scope.          |
-| `moonbitstack` | `moonrl`                     | `212a07d99c3d` | RL training algorithms (DQN/PPO/SAC/offline RL) are outside core stdlib scope.            |
-| `moonbitstack` | `moonroll`                   | `dc99cf5dcc0a` | Specialized rollback/experimental MoonBit library outside core stdlib scope.              |
-| `moonbitstack` | `moonsft`                    | `9d89405e3378` | ML Safetensors weight shard codec is outside core stdlib scope.                           |
-| `moonbitstack` | `moonskel`                   | `5689f870ff84` | 3D/2D skeletal animation library is outside core stdlib scope.                            |
-| `moonbitstack` | `moonsym`                    | `6bfc86fc3f61` | Computer algebra system (Groebner bases, symbolic ODE) is outside core stdlib scope.      |
-| `moonbitstack` | `moontile`                   | `0de3f1d3cca3` | Hierarchical GPU tile kernel layout compiler is outside core stdlib scope.                |
-| `moonbitstack` | `moonwnpu`                   | `fbc99d5af65d` | Hardware-specific WebNN NPU compute backend is outside core stdlib scope.                 |
-| `effect-ts`    | `packages/atom/react`        | `53597b351b66` | React-specific JavaScript atom bindings are superseded by native Signal std/ui.           |
-| `effect-ts`    | `packages/atom/solid`        | `53597b351b66` | SolidJS-specific JavaScript atom bindings are superseded by native Signal std/ui.         |
-| `effect-ts`    | `packages/atom/vue`          | `53597b351b66` | Vue-specific JavaScript atom bindings are superseded by native Signal std/ui.             |
-| `effect-ts`    | `packages/tools/dprint`      | `53597b351b66` | Effect monorepo dprint plugin; Tsukuyomi uses compiler/fmt and oxfmt.                     |
-| `effect-ts`    | `packages/tools/jsdocs`      | `53597b351b66` | TypeScript JSDoc maintenance script specific to the Effect-TS monorepo.                   |
-| `effect-ts`    | `packages/tools/npm-promote` | `53597b351b66` | Effect-TS npm publishing automation; not applicable to Tsukuyomi stdlib.                  |
-| `effect-ts`    | `packages/tools/oxc`         | `53597b351b66` | Effect-specific TypeScript Oxc plugin; Tsukuyomi uses compiler/check_lint.                |
+| Ecosystem      | Source Package               | SHA            | Rationale                                                                                                                |
+| -------------- | ---------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `moonbitstack` | `.github`                    | `9130e7fd9b6a` | GitHub organization profile and shared CI workflow templates; not a library.                                             |
+| `moonbitstack` | `moon3d`                     | `6e243c7eb247` | 3D scene graph, PBR/toon materials, and GPU renderer are outside general stdlib scope.                                   |
+| `moonbitstack` | `moonaudio`                  | `d3ca9b10a996` | Specialized audio playback and synthesis library outside core stdlib scope.                                              |
+| `moonbitstack` | `moonbitstack.github.io`     | `22c8548700e4` | Static marketing website for moonbitstack; not a reusable library.                                                       |
+| `moonbitstack` | `moonbt`                     | `0a6a8d7794ed` | Specialized BitTorrent/Mainline DHT/uTP P2P protocol stack outside stdlib scope.                                         |
+| `moonbitstack` | `mooncv`                     | `45dbba6abd76` | Computer vision (ORB/SIFT/calib3d/ONNX) is a niche ML domain outside stdlib scope.                                       |
+| `moonbitstack` | `moondl`                     | `1f66194b1595` | Deep learning training framework (nn/ssm/kan/6D dist) is outside core stdlib scope.                                      |
+| `moonbitstack` | `moondns`                    | `4a2ae36997eb` | DNS resolution is delegated to host/WASI runtime capabilities; an in-stdlib DNS wire codec is outside core stdlib scope. |
+| `moonbitstack` | `moondsp`                    | `14174b744eb9` | 1D/2D DSP (FIR/IIR/STFT/MFCC/Haar DWT) is a niche scientific domain outside stdlib scope.                                |
+| `moonbitstack` | `moonecs`                    | `e7003422d375` | Game-engine Entity Component System is outside general-purpose stdlib scope.                                             |
+| `moonbitstack` | `moonfly`                    | `6049507224bf` | Domain-specific/experimental MoonBit library without general stdlib contract.                                            |
+| `moonbitstack` | `moonft`                     | `4e180fc61f0d` | Tabular ML feature engineering and Deep Feature Synthesis are outside core stdlib scope.                                 |
+| `moonbitstack` | `moongame`                   | `a7bb757c9d7b` | Game engine runtime is outside core stdlib scope.                                                                        |
+| `moonbitstack` | `moonggml`                   | `523539cfb053` | CPU/WebGPU tensor computation graph engine for ML is outside core stdlib scope.                                          |
+| `moonbitstack` | `moongguf`                   | `eca4e801ba40` | Local LLM weight container codec is outside core stdlib scope.                                                           |
+| `moonbitstack` | `moongl`                     | `388f9dbd6d20` | GNN training framework (GCN/GAT/SAGE/GIN) is outside core stdlib scope.                                                  |
+| `moonbitstack` | `moongltf`                   | `83b5347e0e6b` | 3D glTF 2.0/GLB mesh, skin, and animation codec is outside core stdlib scope.                                            |
+| `moonbitstack` | `moonhelo`                   | `5dcaf7946ff5` | Reference example application repo; not a reusable library.                                                              |
+| `moonbitstack` | `moonjax`                    | `1e5400b4ab16` | Differentiable tensor/JIT programming framework is outside core stdlib scope.                                            |
+| `moonbitstack` | `moonkit`                    | `b9aabd369f5a` | Scaffolding template repository for moonbitstack repos; not a library.                                                   |
+| `moonbitstack` | `moonmcl`                    | `1f8233c4caa3` | Classical and modern robotics motion control algorithms are outside stdlib scope.                                        |
+| `moonbitstack` | `moonmind`                   | `a8b3a419e067` | Per-frame game behavior trees, HFSM, and utility AI are outside core stdlib scope.                                       |
+| `moonbitstack` | `moonml`                     | `64b03db9a346` | Decision trees, GBDT, clustering, and AutoML are outside core stdlib scope.                                              |
+| `moonbitstack` | `moononnx`                   | `64b1791c128a` | ONNX ModelProto lowering for neural-network inference is outside core stdlib scope.                                      |
+| `moonbitstack` | `moonp2p`                    | `f1c3ad871d1e` | Specialized libp2p/Kademlia/GossipSub P2P networking stack outside stdlib scope.                                         |
+| `moonbitstack` | `moonpath`                   | `98b3a7324d94` | 3D voxel NavMesh and ORCA crowd avoidance for games are outside core stdlib scope.                                       |
+| `moonbitstack` | `moonphys`                   | `6a87bc649bde` | Rigid/soft-body physics simulation engine is outside core stdlib scope.                                                  |
+| `moonbitstack` | `moonreg`                    | `ff506f75cf15` | Embedded MMIO registers and CMSIS-SVD PAC codegen are outside core stdlib scope.                                         |
+| `moonbitstack` | `moonrl`                     | `212a07d99c3d` | RL training algorithms (DQN/PPO/SAC/offline RL) are outside core stdlib scope.                                           |
+| `moonbitstack` | `moonroll`                   | `dc99cf5dcc0a` | Specialized rollback/experimental MoonBit library outside core stdlib scope.                                             |
+| `moonbitstack` | `moonsft`                    | `9d89405e3378` | ML Safetensors weight shard codec is outside core stdlib scope.                                                          |
+| `moonbitstack` | `moonskel`                   | `5689f870ff84` | 3D/2D skeletal animation library is outside core stdlib scope.                                                           |
+| `moonbitstack` | `moonsym`                    | `6bfc86fc3f61` | Computer algebra system (Groebner bases, symbolic ODE) is outside core stdlib scope.                                     |
+| `moonbitstack` | `moontile`                   | `0de3f1d3cca3` | Hierarchical GPU tile kernel layout compiler is outside core stdlib scope.                                               |
+| `moonbitstack` | `moonwnpu`                   | `fbc99d5af65d` | Hardware-specific WebNN NPU compute backend is outside core stdlib scope.                                                |
+| `effect-ts`    | `packages/atom/react`        | `53597b351b66` | React-specific JavaScript atom bindings are superseded by native Signal std/ui.                                          |
+| `effect-ts`    | `packages/atom/solid`        | `53597b351b66` | SolidJS-specific JavaScript atom bindings are superseded by native Signal std/ui.                                        |
+| `effect-ts`    | `packages/atom/vue`          | `53597b351b66` | Vue-specific JavaScript atom bindings are superseded by native Signal std/ui.                                            |
+| `effect-ts`    | `packages/tools/dprint`      | `53597b351b66` | Effect monorepo dprint plugin; Tsukuyomi uses compiler/fmt and oxfmt.                                                    |
+| `effect-ts`    | `packages/tools/jsdocs`      | `53597b351b66` | TypeScript JSDoc maintenance script specific to the Effect-TS monorepo.                                                  |
+| `effect-ts`    | `packages/tools/npm-promote` | `53597b351b66` | Effect-TS npm publishing automation; not applicable to Tsukuyomi stdlib.                                                 |
+| `effect-ts`    | `packages/tools/oxc`         | `53597b351b66` | Effect-specific TypeScript Oxc plugin; Tsukuyomi uses compiler/check_lint.                                               |
