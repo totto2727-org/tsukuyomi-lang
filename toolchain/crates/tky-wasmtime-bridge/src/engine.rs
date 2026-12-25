@@ -201,6 +201,7 @@ mod tests {
 
     #[test]
     fn cache_evicts_least_recently_used_module() -> Result<(), BridgeError> {
+        let _compilation = crate::tests::concurrent_compilation();
         let engine = build_engine()?;
         let mut cache = ModuleCache::new();
         let source = |i| format!("(module $m{i})");

@@ -1,537 +1,3 @@
--- Whitebox tests for @cli_driver using an injectable mock WasmRunner layer
--- and live temp-workspace execution for check --fix, cf, db, go-archive, explain, icons, app targets.
-
-fn mockEvalPlugin : @wasm_runner.CheckPluginRequest -> @wasm_runner.CheckPluginResult
-fn mockEvalPlugin req =
-  @wasm_runner.CheckPluginResult {
-    diagnosticsJson = "[]",
-    cacheHit = true,
-    elapsedUs = 10,
-    liveAllocations = 0,
-    moduleSha256 = "mocksha:" ++ req.wasmPath
-  }
-
-fn mockRunCore : @wasm_runner.CoreRunRequest -> @wasm_runner.CoreRunResult
-fn mockRunCore _req =
-  @wasm_runner.CoreRunResult {
-    exitCode = 0,
-    stdout = "MOCK_CORE_OK\n",
-    stderr = "",
-    resultJson = "null",
-    liveAllocations = 0,
-    elapsedUs = 10,
-    fuelConsumed = 42
-  }
-
-fn mockRunComp : @wasm_runner.ComponentRunRequest -> @wasm_runner.ComponentRunResult
-fn mockRunComp _req =
-  @wasm_runner.ComponentRunResult {
-    output = "MOCK_CM_OK",
-    resultJson = "null",
-    liveAllocations = 0,
-    elapsedUs = 10
-  }
-
-layer MockWasmRunner : @wasm_runner.WasmRunner = {
-  evalCheckPlugin = \req -> mockEvalPlugin req,
-  runCoreModule = \req -> mockRunCore req,
-  runComponent = \req -> mockRunComp req
-}
-
-fn runArgsWithMock : Array String -> Bool with { Io, Fs, Env, Proc, Clock, Mut, Async }
-fn runArgsWithMock argv =
-  runWithDriverEnv (DriverEnv {
-    argv = argv,
-    env = @map.empty (),
-    config = @map.empty ()
-  })
-    |> Effect.provide MockWasmRunner
-    |> Effect.provide @cache.PureCacheOs
-    |> Effect.provide UnavailableDevWatch
-    |> Effect.provide @docgen.UnavailableDocPreview
-
-test "runWithDriverEnv executes explain, icons, app targets, go-archive, shell-completion, db dry-run, and rejects lint" =
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["explain", "--diagnostic", "list", "--json"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["explain", "--attribute", "requires"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["icons", "--target", "ios", "--bundle-id", "dev.tky.app"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["app", "targets", "--json"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["go-archive", "--dry-run", "--emit-go", "--emit-wit", "--json"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["shell-completion", "bash"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["shell-completion", "elvish"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["build", "--target", "wasm-jspi", "--dry-run", "--json"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["build", "--target", "wasm-cm", "--emit-wit", "--dry-run"]))
-  let _ = @test.assertTrue (runArgsWithMock (@array.fromList ["build", "--target", "wasm-jspi", "--emit-js", "--dry-run"]))
-  let _ = @test.assertTrue (not (runArgsWithMock (@array.fromList ["build", "--target", "wasm"])))
-  let _ = @test.assertTrue (not (runArgsWithMock (@array.fromList ["lint", "."])))
-  @test.assertTrue true
-
-test "live temp workspace check --fix, cf with db_cli migration plan, and db migrate lint/status" =
-  let ok =
-    (
-      -- Use a physical path because /tmp can itself be a symlink.
-      let (pwdRc, physicalDir, _) = @proc.capture "pwd" ["-P"]
-      let _ = @test.assertEq pwdRc 0
-      let tmp = @fs.mkdtemp ((@str.trim physicalDir) ++ "/tky-clidrv-wb-XXXXXX")
-      let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"clidrv_tmp\"\nversion \"0.1.0\"\n"
-      let _ = @fs.writeFile (tmp ++ "/tky.pkg") "is_main true\n"
-      let _ = @fs.writeFile (tmp ++ "/main.tky") "pub fn main () = ()   \n"
-      let cfDir = tmp ++ "/cf_src"
-      let _ = @fs.mkdirAll cfDir
-      let workerPath = cfDir ++ "/worker.tky"
-      let workerSrc =
-        "pub fn handleFetch : CfRequest -> CfResponse ! [CfError] with { CfD1, CfSecret }\n"
-          ++ "pub fn handleFetch _req =\n"
-          ++ "  let _ = CfSecret.requireNonEmpty \"API_TOKEN\"\n"
-          ++ "  let _ = registerD1Database \"DB\" \"app-db\"\n"
-          ++ "  let _ = CfD1.exec \"CREATE TABLE items (id INT)\" []\n"
-          ++ "  cfTextResponse 200 \"ok\"\n"
-      let _ = @fs.writeFile workerPath workerSrc
-      let migDir = tmp ++ "/migrations"
-      let _ = @fs.mkdirAll migDir
-      let m1 = @db_cli.makeMigrationFile (@db_cli.genesisHash ()) "0001" "init" "CREATE TABLE users (id INTEGER PRIMARY KEY);"
-      let _ = @fs.writeFile (migDir ++ "/" ++ @db_cli.migrationFilename m1) m1.sql
-      let _ = @fs.writeFile (migDir ++ "/tky_migrations.sum") (@db_cli.computeSumFile [m1])
-      let baseSql = tmp ++ "/base.sql"
-      let tgtSql = tmp ++ "/tgt.sql"
-      let _ = @fs.writeFile baseSql "CREATE TABLE users (id INTEGER PRIMARY KEY);"
-      let _ = @fs.writeFile tgtSql "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);"
-
-      let checkOk = runArgsWithMock (@array.fromList ["check", "--fix", "--no-plugins", "--json", tmp])
-      let fixedSrc = @fs.readFile (tmp ++ "/main.tky")
-      let _ = @test.assertEq (@str.trim fixedSrc) "pub fn main () = ()"
-      let alias = tmp ++ "/linked.tky"
-      let _ = @test.assertEq (@proc.run "ln" ["-s", "main.tky", alias]) 0
-      let _ = @test.assertTrue (not (runArgsWithMock (@array.fromList ["fmt", alias])))
-      let _ = @test.assertEq (@fs.readFile (tmp ++ "/main.tky")) fixedSrc
-      let _ = @fs.removeAll alias
-      let mockPluginRes =
-        evalPluginsForFile
-          (@array.fromList [@check_plugin.PreparedPlugin {
-            decl = @check_plugin.PluginDecl { rawPath = "mock.wasm", resolvedPath = "mock.wasm", kind = @check_plugin.PluginPrebuiltWasm, line = 1 },
-            contentSha256 = "abc",
-            wasmPath = "mock.wasm",
-            metaPath = "mock.meta.json",
-            exportSymbol = "check",
-            cacheHit = true,
-            compileMs = 0,
-            wasmBytes = 0
-          }])
-          0 1 (tmp ++ "/main.tky") fixedSrc (@array.empty ()) (@mutableArray.new ())
-          |> Effect.provide MockWasmRunner
-      let pluginOk =
-        match mockPluginRes with
-          | Ok ds -> @array.len ds == 0
-          | Err _ -> false
-      let cfResOk = runArgsWithMock (@array.fromList ["cf", "resources", "--file", workerPath, "--migrations-dir", migDir, "--db-name", "app-db"])
-      let cfDepOk = runArgsWithMock (@array.fromList ["cf", "deploy", "--file", workerPath, "--migrations-dir", migDir, "--db-name", "app-db", "--secret", "API_TOKEN"])
-      let cfWkOk = runArgsWithMock (@array.fromList ["cf", "workerd", "--dry-run", "--json", "--file", workerPath, "--migrations-dir", migDir, "--db-name", "app-db", "--state-dir", tmp ++ "/state", "--capnp", tmp ++ "/workerd.capnp"])
-      let dbInsOk = runArgsWithMock (@array.fromList ["db", "schema", "inspect", "--baseline", baseSql, "--json"])
-      let dbDiffOk = runArgsWithMock (@array.fromList ["db", "schema", "diff", "--baseline", baseSql, "--to", tgtSql])
-      let dbApplyOk = runArgsWithMock (@array.fromList ["db", "schema", "apply", "--dry-run", "--baseline", baseSql, "--to", tgtSql])
-      let dbLintOk = runArgsWithMock (@array.fromList ["db", "migrate", "lint", "--migrations-dir", migDir, "--json"])
-      let dbStatusOk = runArgsWithMock (@array.fromList ["db", "migrate", "status", "--migrations-dir", migDir, "--json"])
-      let dbD1Ok = runArgsWithMock (@array.fromList ["db", "migrate", "apply", "--migrations-dir", migDir, "--target-plan", "d1", "--db-name", "app-db"])
-      let _ = @fs.removeAll tmp
-      checkOk && pluginOk && cfResOk && cfDepOk && cfWkOk && dbInsOk && dbDiffOk && dbApplyOk && dbLintOk && dbStatusOk && dbD1Ok
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
-test "collectWorkspaceGoReverseExports extracts public primitive ABI functions only" =
-  let ok =
-    (
-      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-go-rev-wb-XXXXXX")
-      let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"go_rev_wb\"\nversion \"0.1.0\"\n"
-      let _ = @fs.writeFile (tmp ++ "/tky.pkg") "is_main true\n"
-      let _ = @fs.writeFile (tmp ++ "/main.tky") (
-        "fn hiddenHelper : Int -> Int\n"
-          ++ "fn hiddenHelper x = x\n"
-          ++ "pub fn double_add : Int -> Int -> Int\n"
-          ++ "pub fn double_add a b = hiddenHelper (a + b) * 2\n"
-          ++ "pub fn skipList : List Int -> Int\n"
-          ++ "pub fn skipList xs = @list.len xs\n"
-          ++ "pub fn main () = ()\n"
-      )
-      let graph = @pkg.discoverWorkspace tmp
-      let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal
-      let exports = collectWorkspaceGoReverseExports checked
-      let _ = @test.assertEq (@list.len exports) 1
-      let ex = @oracle.expectSome (@list.get exports 0)
-      let _ = @test.assertEq ex.goFuncName "DoubleAdd"
-      let _ = @test.assertEq ex.cSymbol "tky_export_double_add"
-      let _ = @test.assertEq (@list.len ex.params) 2
-      let _ = @fs.removeAll tmp
-      true
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
-fn makeTestGlobalOpts : String -> GlobalOpts
-fn makeTestGlobalOpts dir =
-  GlobalOpts {
-    dir = dir,
-    targetDir = "",
-    outputJson = false,
-    quiet = true,
-    verbose = false,
-    dryRun = false,
-    jobs = 0,
-    denyWarn = false,
-    frozen = false,
-    showSchema = false
-  }
-
-fn makeTestBuildOpts : String -> String -> String -> Bool -> Option Bool -> BuildOpts
-fn makeTestBuildOpts dir target backend release emitJs =
-  BuildOpts {
-    dir = dir,
-    target = target,
-    backend = backend,
-    triple = "",
-    cc = "",
-    outPath = "",
-    emitHeader = None,
-    emitJs = emitJs,
-    emitWit = None,
-    emitGo = false,
-    release = release,
-    noCache = false,
-    buildStats = true,
-    timings = false
-  }
-
-test "incremental cache invalidation handles leaf, mid, fast-ABI, release, emit-js, and separate objs" =
-  let ok =
-    (
-      let tmp = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-inc-wb-XXXXXX")
-      let _ = @fs.mkdirAll (tmp ++ "/mid")
-      let _ = @fs.mkdirAll (tmp ++ "/app")
-      let _ = @fs.writeFile (tmp ++ "/tky.mod") "module \"inc_wb\"\nversion \"0.1.0\"\n"
-      let _ = @fs.writeFile (tmp ++ "/mid/tky.pkg") "is_main false\n"
-      let _ = @fs.writeFile (tmp ++ "/mid/mid.tky") (
-        "pub(all) type Wrap =\n"
-          ++ "  | Val Int\n"
-          ++ "  | Pair Int Int\n"
-          ++ "pub fn compute : Int -> Int\n"
-          ++ "pub fn compute x = x * 2\n"
-          ++ "pub fn unwrap : Wrap -> Int\n"
-          ++ "pub fn unwrap w =\n"
-          ++ "  match w with\n"
-          ++ "    | Val v -> v\n"
-          ++ "    | Pair a b -> a + b\n"
-      )
-      let _ = @fs.writeFile (tmp ++ "/app/tky.pkg") "is_main true\nimport {\n  \"inc_wb/mid\" as @mid\n}\n"
-      let _ = @fs.writeFile (tmp ++ "/app/main.tky") (
-        "pub fn main () =\n"
-          ++ "  let v = @mid.compute 10 + @mid.unwrap (@mid.Pair 1 21)\n"
-          ++ "  @io.println (@int.toString v)\n"
-      )
-      let g = makeTestGlobalOpts tmp
-      let wtSalt = @pkg.sanitizeIdent tmp
-      let _ = @fs.writeFile (tmp ++ "/tky.mod") ("module \"inc_wb_" ++ wtSalt ++ "\"\nversion \"0.1.0\"\n")
-      let _ = @fs.writeFile (tmp ++ "/app/tky.pkg") ("is_main true\nimport {\n  \"inc_wb_" ++ wtSalt ++ "/mid\" as @mid\n}\n")
-      -- 1. C11 cold build (separate .o objects + cross-unit _fast call + ADT)
-      let (clBin1, _, _, clT1) =
-        runBuildWithCache g (makeTestBuildOpts tmp "native" "c" false None) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertTrue (clT1.packagesTotal <= 6)
-      let (rc1, out1, err1) = @proc.capture clBin1 []
-      let _ = @test.assertEq rc1 0
-      let _ = @test.assertEq (@str.trim err1) ""
-      let _ = @test.assertEq (@str.trim out1) "42"
-
-      -- 2. 1-leaf body edit -> only 1 package recompiled
-      let _ = @fs.writeFile (tmp ++ "/app/main.tky") (
-        "pub fn main () =\n"
-          ++ "  let v = @mid.compute 10 + @mid.unwrap (@mid.Pair 2 21)\n"
-          ++ "  @io.println (@int.toString v)\n"
-      )
-      let (clBin2, _, _, clT2) =
-        runBuildWithCache g (makeTestBuildOpts tmp "native" "c" false None) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertEq clT2.packagesCompiled 1
-      let _ = @test.assertEq clT2.packagesCached (clT2.packagesTotal - 1)
-      let (rc2, out2, _) = @proc.capture clBin2 []
-      let _ = @test.assertEq rc2 0
-      let _ = @test.assertEq (@str.trim out2) "43"
-
-      -- 3. 1-mid body edit -> mid and app rebuilt, output updated
-      let _ = @fs.writeFile (tmp ++ "/mid/mid.tky") (
-        "pub(all) type Wrap =\n"
-          ++ "  | Val Int\n"
-          ++ "  | Pair Int Int\n"
-          ++ "pub fn compute : Int -> Int\n"
-          ++ "pub fn compute x = x * 3\n"
-          ++ "pub fn unwrap : Wrap -> Int\n"
-          ++ "pub fn unwrap w =\n"
-          ++ "  match w with\n"
-          ++ "    | Val v -> v\n"
-          ++ "    | Pair a b -> a + b\n"
-      )
-      let (clBin3, _, _, clT3) =
-        runBuildWithCache g (makeTestBuildOpts tmp "native" "c" false None) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertTrue (clT3.packagesCompiled >= 2)
-      let (rc3, out3, _) = @proc.capture clBin3 []
-      let _ = @test.assertEq rc3 0
-      let _ = @test.assertEq (@str.trim out3) "53"
-
-      -- 4. 1-mid pure -> impure (_fast ABI flip) -> links cleanly with zero leaks
-      let _ = @fs.writeFile (tmp ++ "/mid/mid.tky") (
-        "pub(all) type Wrap =\n"
-          ++ "  | Val Int\n"
-          ++ "  | Pair Int Int\n"
-          ++ "pub fn compute : Int -> Int with { Io }\n"
-          ++ "pub fn compute x =\n"
-          ++ "  let _ = @io.println \"side\"\n"
-          ++ "  x * 4\n"
-          ++ "pub fn unwrap : Wrap -> Int\n"
-          ++ "pub fn unwrap w =\n"
-          ++ "  match w with\n"
-          ++ "    | Val v -> v\n"
-          ++ "    | Pair a b -> a + b\n"
-      )
-      let (clBin4, _, _, _) =
-        runBuildWithCache g (makeTestBuildOpts tmp "native" "c" false None) false
-          |> Effect.provide @cache.PureCacheOs
-      let (rc4, out4, _) = @proc.capture clBin4 []
-      let _ = @test.assertEq rc4 0
-      let _ = @test.assertEq (@str.trim out4) "side\n63"
-
-      -- 5. C11 dev vs --release toggle invalidates cache and links separate .o cleanly
-      let (cBinDev, _, _, _) =
-        runBuildWithCache g (makeTestBuildOpts tmp "native" "c" false None) false
-          |> Effect.provide @cache.PureCacheOs
-      let (rc5, out5, _) = @proc.capture cBinDev []
-      let _ = @test.assertEq rc5 0
-      let _ = @test.assertEq (@str.trim out5) "side\n63"
-      let (cBinRel, _, cStatsRel, _) =
-        runBuildWithCache g (makeTestBuildOpts tmp "native" "c" true None) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertEq cStatsRel.packagesCached 0
-      let (rc6, out6, _) = @proc.capture cBinRel []
-      let _ = @test.assertEq rc6 0
-      let _ = @test.assertEq (@str.trim out6) "side\n63"
-
-      -- 6. Wasm-jspi dev -> 1-leaf inc -> --emit-js toggle -> --release toggle
-      let (wOut1, _, _, wT1) =
-        runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" false (Some false)) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertTrue (@fs.exists wOut1)
-      let _ = @test.assertTrue (wT1.packagesTotal <= 6)
-      let _ = @fs.writeFile (tmp ++ "/app/main.tky") (
-        "pub fn main () =\n"
-          ++ "  let v = @mid.compute 10 + @mid.unwrap (@mid.Pair 3 21)\n"
-          ++ "  @io.println (@int.toString v)\n"
-      )
-      let (wOut2, _, _, wT2) =
-        runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" false (Some false)) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertTrue (@fs.exists wOut2)
-      let _ = @test.assertEq wT2.packagesCompiled 1
-      let (_, wMjs, wStatsJs, _) =
-        runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" false (Some true)) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertEq wStatsJs.packagesCached 0
-      let _ = @test.assertTrue (@fs.exists wMjs)
-      let (_, _, wStatsRel, _) =
-        runBuildWithCache g (makeTestBuildOpts tmp "wasm-jspi" "" true (Some true)) false
-          |> Effect.provide @cache.PureCacheOs
-      let _ = @test.assertEq wStatsRel.packagesCached 0
-      let _ = @fs.removeAll tmp
-      true
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
-fn runTkyWithCacheDir : String -> String -> List String -> (Int, String, String) ! [IoError] with { Proc, Mut }
-fn runTkyWithCacheDir tkyBin cacheDir args =
-  let cmdArgs = @mutableArray.new ()
-  let _ = @mutableArray.push cmdArgs "-c"
-  let _ = @mutableArray.push cmdArgs "cdir=\"$1\"; bin=\"$2\"; shift 2; TKY_CACHE_DIR=\"$cdir\" exec \"$bin\" \"$@\""
-  let _ = @mutableArray.push cmdArgs "_"
-  let _ = @mutableArray.push cmdArgs cacheDir
-  let _ = @mutableArray.push cmdArgs tkyBin
-  let _ = appendStrings args 0 (@list.len args) cmdArgs
-  @proc.capture "/bin/sh" (@mutableArray.toList cmdArgs)
-
-fn writeMultiPkgFixture : String -> Unit ! [IoError] with { Fs }
-fn writeMultiPkgFixture dir =
-  let _ = @fs.mkdirAll (dir ++ "/mid")
-  let _ = @fs.mkdirAll (dir ++ "/app")
-  let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"xwt_demo\"\nversion \"0.1.0\"\n"
-  let _ = @fs.writeFile (dir ++ "/mid/tky.pkg") "is_main false\n"
-  let _ = @fs.writeFile (dir ++ "/mid/mid.tky") "pub fn addTwo : Int -> Int\npub fn addTwo x = x + 2\n"
-  let _ = @fs.writeFile (dir ++ "/app/tky.pkg") "is_main true\nimport {\n  \"xwt_demo/mid\" as @mid\n}\n"
-  @fs.writeFile (dir ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@mid.addTwo 40))\n"
-
-test "cross-worktree cache hits across distinct paths and 1-leaf edit rebuilds only leaf" =
-  let ok =
-    (
-      let tkyBin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-      let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-xwt-test-XXXXXX")
-      let cacheDir = base ++ "/shared_cache"
-      let wtAlpha = base ++ "/wt_alpha"
-      let wtBeta = base ++ "/wt_beta"
-      let _ = writeMultiPkgFixture wtAlpha
-      -- 1. Cold C11 build in wt_alpha
-      let (rcA, outA, errA) = runTkyWithCacheDir tkyBin cacheDir ["build", "--backend", "c", "--build-stats", "--json", wtAlpha]
-      let _ = @test.assertEq rcA 0
-      let _ = if rcA != 0 then @io.eprintln errA else ()
-      let _ = @test.assertTrue (@str.contains outA "\"packages_cached\":0")
-      let (runARc, runAOut, runAErr) = @proc.capture (wtAlpha ++ "/_build/xwt_demo") []
-      let _ = @test.assertEq runARc 0
-      let _ = @test.assertEq (@str.trim runAOut) "42"
-      let _ = @test.assertEq (@str.trim runAErr) ""
-
-      -- 2. Materialize identical sources without copying any build outputs.
-      let _ = writeMultiPkgFixture wtBeta
-      let _ = @test.assertEq (@fs.exists (wtBeta ++ "/_build")) false
-      let (rcB, outB, errB) = runTkyWithCacheDir tkyBin cacheDir ["build", "--backend", "c", "--build-stats", "--json", wtBeta]
-      let _ = @test.assertEq rcB 0
-      let _ = if rcB != 0 then @io.eprintln errB else ()
-      let _ = @test.assertTrue (@str.contains outB "\"packagesCompiled\":0")
-      let _ = @test.assertTrue (@str.contains outB "\"packages_rebuilt\":0")
-      let (runBRc, runBOut, runBErr) = @proc.capture (wtBeta ++ "/_build/xwt_demo") []
-      let _ = @test.assertEq runBRc 0
-      let _ = @test.assertEq (@str.trim runBOut) "42"
-      let _ = @test.assertEq (@str.trim runBErr) ""
-
-      -- 3. Edit 1 leaf in wt_beta -> exactly 1 package compiled
-      let _ = @fs.writeFile (wtBeta ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@mid.addTwo 98))\n"
-      let (rcB2, outB2, errB2) = runTkyWithCacheDir tkyBin cacheDir ["build", "--backend", "c", "--build-stats", "--json", wtBeta]
-      let _ = @test.assertEq rcB2 0
-      let _ = if rcB2 != 0 then @io.eprintln errB2 else ()
-      let _ = @test.assertTrue (@str.contains outB2 "\"packagesCompiled\":1")
-      let (runB2Rc, runB2Out, _) = @proc.capture (wtBeta ++ "/_build/xwt_demo") []
-      let _ = @test.assertEq runB2Rc 0
-      let _ = @test.assertEq (@str.trim runB2Out) "100"
-
-      -- 4. Wasm-jspi cross-worktree hit (wt_alpha -> wt_beta with empty _build/wasm)
-      let (wARc, wAOut, wAErr) = runTkyWithCacheDir tkyBin cacheDir ["build", "--target", "wasm-jspi", "--build-stats", "--json", wtAlpha]
-      let _ = @test.assertEq wARc 0
-      let _ = if wARc != 0 then @io.eprintln wAErr else ()
-      let _ = @test.assertTrue (@str.contains wAOut "\"packages_cached\":0")
-      let _ = @fs.writeFile (wtBeta ++ "/app/main.tky") "pub fn main () = @io.println (@int.toString (@mid.addTwo 40))\n"
-      let (wBRc, wBOut, wBErr) = runTkyWithCacheDir tkyBin cacheDir ["build", "--target", "wasm-jspi", "--build-stats", "--json", wtBeta]
-      let _ = @test.assertEq wBRc 0
-      let _ = if wBRc != 0 then @io.eprintln wBErr else ()
-      let _ = @test.assertTrue (@str.contains wBOut "\"packagesCompiled\":0")
-
-      let _ = @fs.removeAll base
-      true
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
-test "4-way concurrent builds share one TKY_CACHE_DIR with zero tmp leftovers" =
-  let ok =
-    (
-      let tkyBin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-      let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-par4-test-XXXXXX")
-      let cacheDir = base ++ "/shared_cache"
-      let _ = writeMultiPkgFixture (base ++ "/wt1")
-      let _ = writeMultiPkgFixture (base ++ "/wt2")
-      let _ = writeMultiPkgFixture (base ++ "/wt3")
-      let _ = writeMultiPkgFixture (base ++ "/wt4")
-      let script =
-        "cdir=\"$1\"; bin=\"$2\"; b=\"$3\"; "
-          ++ "TKY_CACHE_DIR=\"$cdir\" \"$bin\" build --backend c \"$b/wt1\" > \"$b/1.log\" 2>&1 & p1=$!; "
-          ++ "TKY_CACHE_DIR=\"$cdir\" \"$bin\" build --backend c \"$b/wt2\" > \"$b/2.log\" 2>&1 & p2=$!; "
-          ++ "TKY_CACHE_DIR=\"$cdir\" \"$bin\" build --backend c \"$b/wt3\" > \"$b/3.log\" 2>&1 & p3=$!; "
-          ++ "TKY_CACHE_DIR=\"$cdir\" \"$bin\" build --backend c \"$b/wt4\" > \"$b/4.log\" 2>&1 & p4=$!; "
-          ++ "wait $p1 && wait $p2 && wait $p3 && wait $p4"
-      let (prc, _, perr) = @proc.capture "/bin/sh" ["-c", script, "_", cacheDir, tkyBin, base]
-      let _ = @test.assertEq prc 0
-      let _ = if prc != 0 then @io.eprintln perr else ()
-      let (_, o1, e1) = @proc.capture (base ++ "/wt1/_build/xwt_demo") []
-      let (_, o2, e2) = @proc.capture (base ++ "/wt2/_build/xwt_demo") []
-      let (_, o3, e3) = @proc.capture (base ++ "/wt3/_build/xwt_demo") []
-      let (_, o4, e4) = @proc.capture (base ++ "/wt4/_build/xwt_demo") []
-      let _ = @test.assertEq (@str.trim o1) "42"
-      let _ = @test.assertEq (@str.trim o2) "42"
-      let _ = @test.assertEq (@str.trim o3) "42"
-      let _ = @test.assertEq (@str.trim o4) "42"
-      let _ = @test.assertEq (@str.trim e1 ++ @str.trim e2 ++ @str.trim e3 ++ @str.trim e4) ""
-      let (fRc, fOut, _) = @proc.capture "find" [cacheDir, "-name", "*.tmp.*"]
-      let _ = @test.assertEq fRc 0
-      let _ = @test.assertEq (@str.trim fOut) ""
-      let _ = @fs.removeAll base
-      true
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
-test "tky clean flags and --no-cache bypass behave accurately" =
-  let ok =
-    (
-      let tkyBin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-      let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-clean-test-XXXXXX")
-      let cacheDir = base ++ "/gcache"
-      let ws = base ++ "/ws"
-      let _ = writeMultiPkgFixture ws
-
-      -- 1. --no-cache writes zero files into global cache and zero markers into _build/cache
-      let (ncRc, _, ncErr) = runTkyWithCacheDir tkyBin cacheDir ["build", "--no-cache", "--backend", "c", ws]
-      let _ = @test.assertEq ncRc 0
-      let _ = if ncRc != 0 then @io.eprintln ncErr else ()
-      let _ = @test.assertEq (@fs.exists cacheDir) false
-      let _ = @test.assertEq (@fs.exists (ws ++ "/_build/cache")) false
-
-      -- 2. Normal build populates both _build and global cache
-      let (bRc, _, bErr) = runTkyWithCacheDir tkyBin cacheDir ["build", "--backend", "c", ws]
-      let _ = @test.assertEq bRc 0
-      let _ = if bRc != 0 then @io.eprintln bErr else ()
-      let _ = @test.assertTrue (@fs.exists (ws ++ "/_build"))
-      let _ = @test.assertTrue (@fs.exists (cacheDir ++ "/v1"))
-
-      -- 3. Default `tky clean` removes _build only and preserves global cache
-      let (c1Rc, _, _) = runTkyWithCacheDir tkyBin cacheDir ["clean", ws]
-      let _ = @test.assertEq c1Rc 0
-      let _ = @test.assertEq (@fs.exists (ws ++ "/_build")) false
-      let _ = @test.assertTrue (@fs.exists (cacheDir ++ "/v1"))
-
-      -- 4. Rebuild hits global cache, then `tky clean --prune --max-size-mb 0` evicts cached files
-      let (b2Rc, _, _) = runTkyWithCacheDir tkyBin cacheDir ["build", "--backend", "c", ws]
-      let _ = @test.assertEq b2Rc 0
-      let (pRc, _, _) = runTkyWithCacheDir tkyBin cacheDir ["clean", "--prune", "--max-size-mb", "0", ws]
-      let _ = @test.assertEq pRc 0
-      let (pfRc, pfOut, _) = @proc.capture "find" [cacheDir ++ "/v1", "-type", "f", "!", "-name", ".last_prune"]
-      let _ = @test.assertEq pfRc 0
-      let _ = @test.assertEq (@str.trim pfOut) ""
-
-      -- 5. `tky clean --global-cache` removes global cache only (preserves _build)
-      let (c2Rc, _, _) = runTkyWithCacheDir tkyBin cacheDir ["clean", "--global-cache", ws]
-      let _ = @test.assertEq c2Rc 0
-      let _ = @test.assertEq (@fs.exists cacheDir) false
-      let _ = @test.assertTrue (@fs.exists (ws ++ "/_build"))
-
-      -- 6. Rebuild and `tky clean --all` removes both
-      let (b3Rc, _, _) = runTkyWithCacheDir tkyBin cacheDir ["build", "--backend", "c", ws]
-      let _ = @test.assertEq b3Rc 0
-      let (c3Rc, _, _) = runTkyWithCacheDir tkyBin cacheDir ["clean", "--all", ws]
-      let _ = @test.assertEq c3Rc 0
-      let _ = @test.assertEq (@fs.exists (ws ++ "/_build")) false
-      let _ = @test.assertEq (@fs.exists cacheDir) false
-
-      let _ = @fs.removeAll base
-      true
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
 test "cross-compile CLI parses --triple/--cc, gates codesign, and enforces schema" =
   let parsed = parseDriverArgs (DriverEnv {
     argv = @array.fromList ["build", "--triple", "x86_64-unknown-linux-musl", "--cc", "/custom/cc", "--dry-run"],
@@ -555,140 +21,6 @@ test "cross-compile CLI parses --triple/--cc, gates codesign, and enforces schem
   let _ = @test.assertTrue (@str.contains schema "\"triple\"")
   @test.assertTrue (@str.contains schema "\"cc\"")
 
-fn runTkyWithCustomEnv : String -> String -> String -> String -> List String -> (Int, String, String) ! [IoError] with { Proc, Mut }
-fn runTkyWithCustomEnv tkyBin cacheDir customPath customCc args =
-  let cmdArgs = @mutableArray.new ()
-  let _ = @mutableArray.push cmdArgs "-c"
-  let _ = @mutableArray.push cmdArgs "cdir=\"$1\"; cpath=\"$2\"; ccc=\"$3\"; bin=\"$4\"; shift 4; PATH=\"$cpath\" CC=\"$ccc\" TKY_CACHE_DIR=\"$cdir\" exec \"$bin\" \"$@\""
-  let _ = @mutableArray.push cmdArgs "_"
-  let _ = @mutableArray.push cmdArgs cacheDir
-  let _ = @mutableArray.push cmdArgs customPath
-  let _ = @mutableArray.push cmdArgs customCc
-  let _ = @mutableArray.push cmdArgs tkyBin
-  let _ = appendStrings args 0 (@list.len args) cmdArgs
-  @proc.capture "/bin/sh" (@mutableArray.toList cmdArgs)
-
-fn writeRejectingCc : String -> String ! [IoError] with { Fs }
-fn writeRejectingCc base =
-  let cc = base ++ "/mock_cc.sh"
-  let _ = @fs.writeFile cc "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nexit 73\n"
-  let _ = @fs.chmod cc 448
-  cc
-
-test "host C11 builds work and cross-OS native builds fail before invoking CC" =
-  (
-    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-    let base = @fs.mkdtemp "/tmp/tky-xtriple-XXXXXX"
-    let cacheDir = base ++ "/cache"
-    let ws = base ++ "/project"
-    let _ = writeMultiPkgFixture ws
-    let tools = @env.getOr "PATH" "/usr/bin:/bin"
-    let (hostRc, _, hostErr) = runTkyWithCustomEnv bin cacheDir tools "" ["build", "--backend", "c", ws]
-    let _ = if hostRc != 0 then raise (IoError { message = hostErr }) else ()
-    let (runRc, stdout, _) = @proc.capture (ws ++ "/_build/xwt_demo") []
-    let _ = @test.assertEq runRc 0
-    let _ = @test.assertEq (@str.trim stdout) "42"
-    let target = if @cache.isDarwinTriple (detectHostTriple ()) then "x86_64-unknown-linux-musl" else "aarch64-apple-darwin"
-    let mock = writeRejectingCc base
-    let (rc, out, err) = runTkyWithCustomEnv bin cacheDir "/usr/bin:/bin" mock [
-      "build", "--backend", "c", "--triple", target, "--cc", mock, ws
-    ]
-    let _ = @test.assertTrue (rc != 0)
-    let _ = @test.assertTrue (@str.contains (out ++ err) target)
-    let _ = @test.assertTrue (@str.contains (out ++ err) "unsupported cross-OS native build")
-    let _ = @test.assertEq (@fs.exists (mock ++ ".log")) false
-    @fs.removeAll base
-  ) |> catch
-    | IoError { message } -> @test.assertEq message ""
-
-fn makeNativeFixtureFile : String -> String -> String -> Bool -> Unit ! [IoError] with { Fs, Env, Proc, Mut }
-fn makeNativeFixtureFile ws name value archive =
-  let source = ws ++ "/" ++ name ++ ".c"
-  let obj = ws ++ "/" ++ name ++ ".o"
-  let _ = @fs.writeFile source ("long " ++ name ++ "(long x) { return x + " ++ value ++ "; }\n")
-  let host = detectHostTriple ()
-  let tc = resolveNativeToolchain host host ""
-  let (rc, _, err) = @proc.capture tc.prog (ccArgsWith tc ["-c", source, "-o", obj])
-  if rc != 0 then raise (IoError { message = "fixture cc failed: " ++ err })
-  else if archive then
-    let args = @mutableArray.fromList tc.arPrefixArgs
-    let _ = appendStrings ["rcs", ws ++ "/libfixture.a", obj] 0 3 args
-    let (arRc, _, arErr) = @proc.capture tc.arProg (@mutableArray.toList args)
-    if arRc != 0 then raise (IoError { message = "fixture ar failed: " ++ arErr }) else ()
-  else ()
-
-fn expectNativeFixture : String -> String -> String -> String -> Bool -> Unit ! [IoError] with { Proc, Mut, Test }
-fn expectNativeFixture bin cacheDir ws expected hit =
-  let (rc, out, err) = runTkyWithCacheDir bin cacheDir ["build", "--backend", "c", "--build-stats", "--json", ws]
-  let _ = if rc != 0 then raise (IoError { message = "native fixture build failed: " ++ out ++ err }) else ()
-  let _ = @test.assertTrue (@str.contains out (if hit then "\"link_skipped\":true" else "\"link_skipped\":false"))
-  let (runRc, result, _) = @proc.capture (ws ++ "/_build/native_fixture") []
-  let _ = @test.assertEq runRc 0
-  @test.assertEq (@str.trim result) expected
-
-fn expectMissingNativeFixture : String -> String -> String -> String -> Unit ! [IoError] with { Fs, Proc, Mut, Test }
-fn expectMissingNativeFixture bin cacheDir ws name =
-  let _ = @fs.removeAll (ws ++ "/" ++ name)
-  let (rc, out, err) = runTkyWithCacheDir bin cacheDir ["build", "--backend", "c", "--build-stats", "--json", ws]
-  let _ = @test.assertTrue (rc != 0)
-  let _ = @test.assertTrue (@str.contains (out ++ err) name)
-  @test.assertEq (@str.contains out "\"link_skipped\":true") false
-
-test "native_libs relinks same-path .a and .o replacements and rejects missing inputs after a full hit" =
-  (
-    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-    let base = @fs.mkdtemp "/tmp/tky-native-files-XXXXXX"
-    let cacheDir = base ++ "/cache"
-    let ws = base ++ "/project"
-    let _ = @fs.mkdirAll ws
-    let _ = @fs.writeFile (ws ++ "/tky.mod") "module \"native_fixture\"\nversion \"0.1.0\"\n"
-    let _ = @fs.writeFile (ws ++ "/tky.pkg") "is_main true\nnative_libs [\"libfixture.a\", \"fixture_object.o\"]\n"
-    let program =
-      "pub foreign c \"fixture_archive\" fn archived : Int -> Int with { Ffi }\n"
-        ++ "pub foreign c \"fixture_object\" fn direct : Int -> Int with { Ffi }\n"
-        ++ "pub fn main () = @io.println (@int.toString (direct (archived 40)))\n"
-    let _ = @fs.writeFile (ws ++ "/main.tky") program
-    let _ = makeNativeFixtureFile ws "fixture_archive" "1" true
-    let _ = makeNativeFixtureFile ws "fixture_object" "1" false
-    let _ = expectNativeFixture bin cacheDir ws "42" false
-    let _ = expectNativeFixture bin cacheDir ws "42" true
-    let published = ws ++ "/_build/native_fixture"
-    let _ = @test.assertTrue (@fs.exists published)
-    let _ = @fs.removeAll published
-    let _ = expectNativeFixture bin cacheDir ws "42" false
-    let _ = expectNativeFixture bin cacheDir ws "42" true
-    let _ = makeNativeFixtureFile ws "fixture_archive" "2" true
-    let _ = expectNativeFixture bin cacheDir ws "43" false
-    let _ = expectNativeFixture bin cacheDir ws "43" true
-    let _ = makeNativeFixtureFile ws "fixture_object" "3" false
-    let _ = expectNativeFixture bin cacheDir ws "45" false
-    let _ = expectNativeFixture bin cacheDir ws "45" true
-    let _ = expectMissingNativeFixture bin cacheDir ws "fixture_object.o"
-    let _ = makeNativeFixtureFile ws "fixture_object" "4" false
-    let _ = expectNativeFixture bin cacheDir ws "46" false
-    let _ = expectNativeFixture bin cacheDir ws "46" true
-    let _ = expectMissingNativeFixture bin cacheDir ws "libfixture.a"
-    @fs.removeAll base
-  ) |> catch
-    | IoError { message } -> @test.assertEq message ""
-
-test "retired c_sources cannot start a compiler" =
-  (
-    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-    let base = @fs.mkdtemp "/tmp/tky-no-c-sources-XXXXXX"
-    let ws = base ++ "/project"
-    let _ = writeMultiPkgFixture ws
-    let _ = @fs.writeFile (ws ++ "/mid/tky.pkg") "is_main false\nc_sources [\"unused.c\"]\n"
-    let _ = @fs.writeFile (ws ++ "/mid/unused.c") "#error unexpected C compilation\n"
-    let mock = writeRejectingCc base
-    let (rc, out, err) = runTkyWithCustomEnv bin (base ++ "/cache") "/usr/bin:/bin" mock ["build", "--backend", "c", "--cc", mock, ws]
-    let _ = @test.assertTrue (rc != 0)
-    let _ = @test.assertTrue (@str.contains (out ++ err) "c_sources")
-    let _ = @test.assertEq (@fs.exists (mock ++ ".log")) false
-    @fs.removeAll base
-  ) |> catch
-    | IoError { message } -> @test.assertEq message ""
-
 test "build --emit-bindings selects the standalone bindings command" =
   let parsed = parseDriverArgs (DriverEnv {
     argv = @array.fromList ["build", "--emit-bindings", "generated", "project"],
@@ -704,73 +36,10 @@ test "build --emit-bindings selects the standalone bindings command" =
       | _ -> false
   @test.assertTrue valid
 
-test "striped batches preserve publication order with an incomplete last round" =
-  let order = @array.map (\slot -> transposeBatch slot 3 4) (@array.fromList [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
-  let _ = @test.assertEq (@array.toList order) [0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
-  let original = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-  let restored = @array.map (\i -> @array.getOr order (transposeBatch i 4 3) (-1)) (@array.fromList original)
-  @test.assertEq (@array.toList restored) original
-
-test "dev build and native white-box tests reuse the same upstream object" =
-  (
-    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-    let base = @fs.mkdtemp "/tmp/tky-test-objs-XXXXXX"
-    let ws = base ++ "/ws"
-    let cache = base ++ "/cache"
-    let _ = writeMultiPkgFixture ws
-    -- A recursive callee stays reachable even when the test is inlined.
-    let _ = @fs.writeFile (ws ++ "/mid/mid.tky") "pub fn addTwo : Int -> Int\npub fn addTwo x = if x < 0 then addTwo (0 - x) else x + 2\n"
-    let _ = @fs.writeFile (ws ++ "/app/main.tky") "fn privateAdd x = @mid.addTwo x\npub fn main () = @io.println (@int.toString (privateAdd 40))\n"
-    let _ = @fs.writeFile (ws ++ "/app/main_wbtest.tky") "test \"call dependency\" = @test.assertEq (privateAdd 40) 42\n"
-    let cc = base ++ "/trace-cc"
-    let tools = @env.getOr "PATH" "/usr/bin:/bin"
-    let _ = @fs.writeFile cc "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nexec clang \"$@\"\n"
-    let _ = @fs.chmod cc 448
-    let (buildRc, _, buildErr) = runTkyWithCustomEnv bin cache tools cc ["build", ws]
-    let _ = if buildRc != 0 then @io.eprintln buildErr else ()
-    let _ = @test.assertEq buildRc 0
-    let linux = @cache.isLinuxTriple (detectHostTriple ())
-    let devTrace = @fs.readFile (cc ++ ".log")
-    let _ = @test.assertEq (@str.contains devTrace " -x c -c - -o ") linux
-    let _ = if linux then @test.assertEq (@str.contains devTrace ".c.tmp.") false else ()
-    let query = [cache ++ "/v1/objs", "-name", "*mid_dev_*.o", "-print"]
-    let (_, before, _) = @proc.capture "find" query
-    let _ = @test.assertTrue (@str.len before > 0)
-    let _ = @fs.writeFile (cc ++ ".log") ""
-    let (testRc, _, testErr) = runTkyWithCustomEnv bin cache tools cc ["test", "--no-sync", ws ++ "/app"]
-    let _ = if testRc != 0 then @io.eprintln testErr else ()
-    let _ = @test.assertEq testRc 0
-    let trace = @fs.readFile (cc ++ ".log")
-    let _ = @test.assertTrue (@str.contains trace (@str.trim before))
-    let _ = @test.assertEq (@str.contains trace "mid_test.c") false
-    let _ = @test.assertTrue (@str.contains trace "-O0 -DTKY_RT_STATS=1")
-    let _ = @test.assertEq (@str.contains trace "-flto") false
-    let (_, after, _) = @proc.capture "find" query
-    let _ = @test.assertEq after before
-    let (_, harness, _) = @proc.capture "find" [cache ++ "/v1/objs", "-name", "test_harness_dev_*.o", "-print"]
-    let _ = @test.assertTrue (@str.len harness > 0)
-    let (covRc, _, covErr) = runTkyWithCacheDir bin cache ["test", "--enable-coverage", "--no-sync", ws ++ "/app"]
-    let _ = if covRc != 0 then @io.eprintln covErr else ()
-    let _ = @test.assertEq covRc 0
-    let (_, instrumented, _) = @proc.capture "find" [cache ++ "/v1/objs", "-name", "cov_*mid_dev_*.o", "-print"]
-    let _ = @test.assertTrue (@str.len instrumented > 0)
-    -- A warm release still checks the workspace and links the validated objects.
-    let _ = @fs.writeFile (cc ++ ".log") ""
-    let (relRc, _, _) = runTkyWithCustomEnv bin cache tools cc ["build", "--release", ws]
-    let _ = @test.assertEq relRc 0
-    let initial = @fs.readFile (cc ++ ".log")
-    let _ = @test.assertTrue (@str.contains initial "-flto=thin")
-    let _ = @test.assertTrue (@str.contains initial " -c ")
-    let _ = @test.assertEq (@str.contains initial " -x c -c - -o ") linux
-    let _ = @fs.writeFile (cc ++ ".log") ""
-    let (warmRc, _, _) = runTkyWithCustomEnv bin cache tools cc ["build", "--release", ws]
-    let _ = @test.assertEq warmRc 0
-    let warm = @fs.readFile (cc ++ ".log")
-    let _ = @test.assertTrue (@str.contains warm "_rel_thinlto_")
-    let _ = @test.assertEq (@str.contains warm " -c ") false
-    @fs.removeAll base
-  ) |> catch
-    | IoError { message } -> @test.assertEq message ""
+test "test batches publish in discovery order after uneven workers join" =
+  let groups = @array.fromList [@array.fromList [(0, 10)], @array.fromList [(1, 11), (3, 13)], @array.fromList [(2, 12)], @array.fromList []]
+  let restored = restoreTestBatches groups 0 0 (@mutableArray.fromList [0, 0, 0, 0])
+  @test.assertEq (@array.toList restored) [10, 11, 12, 13]
 
 test "mold selection respects native targets and explicit linker overrides" =
   let tc = emptyToolchain ()
@@ -793,13 +62,15 @@ test "C unit input is stable on Linux and remains a file on Darwin" =
       prog = "/tool dir/zig", prefixArgs = ["cc", "-target", "aarch64-linux-gnu"],
       isZig = true, zigTarget = "aarch64-linux-gnu", arProg = "", arPrefixArgs = []
     }
-    let src = "with spaces/part.c.tmp.1"
+    let src = "with spaces/part $1;雪.c.tmp.1"
     let triples = [(src, "temp.o", "final.o")]
     let jobs = @mutableArray.new ()
     let _ = prepareUnitArgs "" tc "aarch64-unknown-linux-gnu" triples 0 "inc" false (@mutableMap.new ()) jobs
     let _ = prepareUnitArgs "" (emptyToolchain ()) "aarch64-apple-darwin" triples 0 "inc" false (@mutableMap.new ()) jobs
     let linux = @list.getOr (@mutableArray.toList jobs) 0 []
     let darwin = @list.getOr (@mutableArray.toList jobs) 1 []
+    let _ = @test.assertEq (@list.getOr linux 0 "") "-c"
+    let _ = @test.assertEq (@list.getOr linux 1 "") "exec \"$@\" < \"$0\""
     let _ = @test.assertEq (@list.getOr linux 2 "") src
     let _ = @test.assertEq (@list.getOr linux 3 "") tc.prog
     let _ = @test.assertEq (@list.getOr linux 4 "") "cc"
@@ -830,59 +101,6 @@ test "unit compiler rejects embedded NUL and duplicate outputs before dispatch" 
       | IoError { message } -> @str.contains message "duplicate C unit object"
   @test.assertTrue duplicate
 
-test "bundle chmod preserves permissions and adds only unmasked execute bits" =
-  (
-    let dir = @fs.mkdtemp "/tmp/tky-bundle-mode-XXXXXX"
-    let exe = dir ++ "/run"
-    let data = dir ++ "/data"
-    let _ = @fs.writeFile exe "run"
-    let _ = @fs.writeFile data "data"
-    let arts = @array.fromList [
-      @app_cli.BundleArtifact { relPath = "run", content = "run", isExecutable = true },
-      @app_cli.BundleArtifact { relPath = "data", content = "data", isExecutable = false }
-    ]
-    -- 0640 becomes 0750 under umask 0007. Data stays 0640.
-    let _ = @fs.chmod exe 416
-    let _ = @fs.chmod data 416
-    let _ = chmodExecArtifacts 7 dir arts 0 (@array.len arts)
-    let _ = @test.assertEq ((@array.getOr (@fs.stat exe) 7 (-1)) % 4096) 488
-    let _ = @test.assertEq ((@array.getOr (@fs.stat data) 7 (-1)) % 4096) 416
-    -- A restrictive mask must not clear existing execute permissions.
-    let _ = @fs.chmod exe 493
-    let _ = chmodExecArtifacts 63 dir arts 0 (@array.len arts)
-    let _ = @test.assertEq ((@array.getOr (@fs.stat exe) 7 (-1)) % 4096) 493
-    let _ = @test.assertEq ((@array.getOr (@fs.stat data) 7 (-1)) % 4096) 416
-    let _ = @fs.removeAll dir
-    let missing =
-      (
-        let _ = chmodExecArtifacts 0 dir arts 0 (@array.len arts)
-        false
-      ) |> catch
-        | IoError { message } -> @str.contains message "cannot stat"
-    @test.assertTrue missing
-  ) |> catch
-    | IoError { message } -> @test.assertEq message ""
-
-test "native test compilation skips objects published after source generation" =
-  let ok =
-    (
-      let dir = @fs.mkdtemp "/tmp/tky-late-hit-XXXXXX"
-      let src = dir ++ "/unit.c"
-      let obj = dir ++ "/unit.o"
-      let _ = @fs.writeFile src "unused"
-      let _ = @fs.writeFile obj "published"
-      let _ =
-        finishUnits [(src, obj ++ ".tmp", obj)] (@array.fromList [["unused"]]) (@array.empty ()) 0 "/usr/bin/false" "native" true true ""
-          |> Effect.provide @cache.PureCacheOs
-      let preserved = @fs.readFile obj == "published" && not (@fs.exists src)
-      let _ = @fs.removeAll dir
-      preserved
-    ) |> catch
-      | IoError { message } ->
-        let _ = @io.eprintln message
-        false
-  @test.assertTrue ok
-
 test "native case planning respects jobs, shared effects and existing batch boundaries" =
   let _ = @test.assertEq (nativeCaseBatchSize 0 4 true false) 350
   let _ = @test.assertEq (nativeCaseBatchSize 1 4 true false) 350
@@ -896,37 +114,104 @@ test "native case planning respects jobs, shared effects and existing batch boun
   let _ = @test.assertEq (nativeCaseBatchSize 5 4 false false) 350
   @test.assertEq (nativeCaseBatchSize 351 4 true false) 350
 
-test "independent case runners preserve serial output and first failure" =
-  (
-    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
-    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-case-jobs-XXXXXX")
-    let dir = base ++ "/ws"
-    let cache = base ++ "/cache"
-    let _ = @fs.mkdirAll dir
-    let _ = @fs.writeFile (dir ++ "/tky.mod") "module \"case_jobs\"\nversion \"0.1.0\"\n"
-    let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main false\n"
-    let file = dir ++ "/jobs_wbtest.tky"
-    let first = "test \"first\" =\n  let _ = @clock.sleepMs 50\n  @io.println \"one\"\n"
-    let last = "test \"last\" = @io.println \"three\"\n"
-    let _ = @fs.writeFile file (first ++ "test \"middle\" = @io.println \"two\"\n" ++ last)
-    let (rc, out, _) = runTkyWithCacheDir bin cache ["test", "--jobs", "2", dir]
-    let (serialRc, serial, _) = runTkyWithCacheDir bin cache ["test", "--jobs", "1", dir]
-    let _ = @test.assertEq rc 0
-    let _ = @test.assertEq serialRc 0
-    let _ = @test.assertEq out serial
-    let _ = @test.assertTrue (@str.contains out "PASS [whitebox] last")
-    let _ = @fs.writeFile file (first ++ "test \"middle\" = @test.assertEq 1 2\n" ++ last)
-    let (badRc, bad, _) = runTkyWithCacheDir bin cache ["test", "--jobs", "3", dir]
-    let (oneRc, one, _) = runTkyWithCacheDir bin cache ["test", "--jobs", "1", dir]
-    let _ = @test.assertTrue (badRc != 0)
-    let _ = @test.assertEq badRc oneRc
-    let _ = @test.assertEq bad one
-    let _ = @test.assertTrue (not (@str.contains bad "three"))
-    let helper = "fn put : Unit -> Unit with { Io }\nfn put () = @io.println \"shared\"\n"
-    let _ = @fs.writeFile file (helper ++ first ++ "test \"opaque\" = put ()\n" ++ last)
-    let (ioRc, _, ioTrace) = runTkyWithCacheDir bin cache ["test", "--jobs", "2", "--timings", dir]
-    let _ = @test.assertEq ioRc 0
-    let _ = @test.assertTrue (@str.contains ioTrace "test batch 1/1")
-    @fs.removeAll base
-  ) |> catch
-    | IoError { message } -> @test.assertEq message ""
+test "compiler output keeps warnings and falls back to stdout on failure" =
+  let _ = @test.assertEq (unitCompilerResult 0 "ignored" "warn") (true, "", "warn")
+  let _ = @test.assertEq (unitCompilerResult 2 "out" "err") (false, "exit 2", "err")
+  @test.assertEq (unitCompilerResult 42 "out" "") (false, "exit 42", "out")
+
+test "bundle mode adds only unmasked execute bits and retains existing permissions" =
+  let _ = @test.assertEq (executableMode 1 416) 488
+  let _ = @test.assertEq (executableMode 73 493) 493
+  @test.assertEq (executableMode 0 (32768 + 2048 + 416)) (2048 + 489)
+
+test "clean plans distinguish global and plugin caches and retain pruning limits" =
+  let parsed = parseDriverArgs (DriverEnv {
+    argv = @array.fromList ["clean", "--global-cache", "--prune", "--max-size-mb", "17", "--max-age-days", "3", "project"],
+    env = @map.empty (), config = @map.empty ()
+  })
+  match parsed with
+    | ParseOk _ cmd ->
+      match cmd with
+        | CmdClean opts ->
+          let _ = @test.assertTrue (opts.includeGlobal && opts.prune && not opts.includePlugins && not opts.cleanAll)
+          @test.assertEq (opts.dir, opts.maxSizeMb, opts.maxAgeDays) ("project", 17, 3)
+        | _ -> @test.fail "expected clean"
+    | _ -> @test.fail "clean options rejected"
+
+test "reverse Go ABI accepts primitive integers and rejects lists" =
+  let _ = @test.assertEq (tyToGoReverseAbi @typ.TInt) (Some @foreign_go.GoInt64)
+  @test.assertEq (tyToGoReverseAbi (@typ.TList @typ.TInt)) None
+
+test "diagnostic routing preserves located messages and structured severity" =
+  let _ = @test.assertTrue (isPreformattedDiag "error[TKY-TYPE-001]: mismatch")
+  let _ = @test.assertTrue (isPreformattedDiag "warning[TKY-EFF-002]: missing capability")
+  let _ = @test.assertTrue (isPreformattedDiag "missing else\n --> main.tky:2:4")
+  @test.assertEq (isPreformattedDiag "unlocated failure") false
+
+test "batch publication stops at the first failing runner" =
+  let batch = BatchOutput {
+    prepMs = 0, genMs = 0, compileMs = 0, runMs = 0, cgMs = 3, linkMs = 5,
+    rc = 42, stdout = "", stderr = ""
+  }
+  let failure = (
+    let _ = publishBatches false true (@array.fromList [Ok batch, Err "later"]) 0 0 0
+    ""
+  ) |> catch | IoError { message } -> message
+  @test.assertEq failure "tests failed with exit code 42"
+
+test "native link inputs preserve first occurrence and archive order" =
+  let out = @mutableArray.new ()
+  let _ = addLiveInputPaths "/pkg" ["a.o", "./a.o", "/pkg/a.o", "lib.a"] 0 (@mutableMap.new ()) out
+  @test.assertEq (@mutableArray.toList out) ["/pkg/a.o", "/pkg/lib.a"]
+
+fn fixtureCommand : List String -> ParseOutcome
+fn fixtureCommand args =
+  parseDriverArgs (DriverEnv { argv = @array.fromList args, env = @map.empty (), config = @map.empty () })
+
+test "check fix retains the selected project and plugin policy" =
+  match fixtureCommand ["check", "--fix", "--no-plugins", "--json", "fixture"] with
+    | ParseOk g cmd ->
+      match cmd with
+        | CmdCheck opts -> @test.assertTrue (g.outputJson && opts.fix && opts.noPlugins && opts.dir == "fixture")
+        | _ -> @test.fail "expected check"
+    | _ -> @test.fail "check options rejected"
+
+test "database dry run preserves both schema inputs" =
+  match fixtureCommand ["db", "schema", "apply", "--dry-run", "--baseline", "before.sql", "--to", "after.sql"] with
+    | ParseOk g cmd ->
+      match cmd with
+        | CmdDb opts ->
+          let _ = @test.assertTrue (g.dryRun && not opts.allowDestructive)
+          let _ = @test.assertEq (opts.group, opts.sub) ("schema", "apply")
+          @test.assertEq (opts.baselineSql, opts.targetSql) ("before.sql", "after.sql")
+        | _ -> @test.fail "expected database command"
+    | _ -> @test.fail "database options rejected"
+
+test "musl static link flags precede runtime dependencies" =
+  let args = @mutableArray.new ()
+  let triple = "x86_64-unknown-linux-musl"
+  let _ = appendTargetLinkFlags triple [] args
+  let _ = appendPostRtLinkFlags triple args
+  @test.assertEq (@mutableArray.toList args) ["-static", "-Wl,-z,noexecstack", "-lm", "-ldl"]
+
+fn selectedTests : List String -> String
+fn selectedTests args =
+  match fixtureCommand args with
+    | ParseOk _ cmd ->
+      match cmd with
+        | CmdTest opts ->
+          match opts.discovery with
+            | @pkg.DiscoverTest -> "unit"
+            | @pkg.DiscoverE2E -> "e2e"
+            | @pkg.DiscoverAllTests -> "all"
+            | _ -> "unexpected discovery"
+        | _ -> "unexpected command"
+    | ParseErr code message -> code ++ ": " ++ message
+    | _ -> "unexpected output"
+
+test "test discovery defaults to unit and selects one explicit suite" =
+  let _ = @test.assertEq (selectedTests ["test", "project"]) "unit"
+  let _ = @test.assertEq (selectedTests ["test", "--e2e", "--no-sync", "project"]) "e2e"
+  let _ = @test.assertEq (selectedTests ["test", "project", "--all"]) "all"
+  let _ = @test.assertEq (selectedTests ["test", "--e2e", "--all"]) "TKY-CLI-001: --e2e and --all are mutually exclusive"
+  @test.assertEq (selectedTests ["test", "--all", "--mutate"]) "TKY-CLI-001: --e2e and --all cannot be combined with --gen or --mutate"

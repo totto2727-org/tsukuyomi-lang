@@ -17,7 +17,7 @@ class Verification(unittest.TestCase):
         self.assertEqual(self.targets("affected", "toolchain/compiler/types/a.tky"), ["ci-tky"])
         self.assertEqual(self.targets("integration", "docs/a.md"), ["ci"])
         self.assertEqual(self.targets("affected", "docs/COMPATIBILITY.md", "docs/a.md"),
-                         ["check-compat check-js"])
+                         ["check-js test-compat"])
 
     def test_native(self):
         for path in ("toolchain/compiler/cli_driver/link.tky", "toolchain/std/os/os.tky", "toolchain/cmd/tky/main.tky"):
@@ -64,7 +64,7 @@ class Verification(unittest.TestCase):
                      "toolchain/compiler/codegen_wasm/web_bridge.tky"):
             self.assertEqual(self.targets("affected", path), ["ci-tky", "ci-tky"])
         for path in ("docs/site/verify_docs_site.mjs", "docs/site/site.css"):
-            self.assertEqual(self.targets("affected", path), ["check-compat check-js"])
+            self.assertEqual(self.targets("affected", path), ["check-js test-compat"])
         for path in ("docs/site/content/index.md", "docs/site/search/tky.mod",
                      "docs/compatibility/gen_compatibility_docs.tkyx", "toolchain/cmd/docs_site/main.tky",
                      "toolchain/scripts/wasm_cm/optimize.py", "examples/wasm_cm_demo/verify_workerd.mjs",
@@ -77,7 +77,7 @@ class Verification(unittest.TestCase):
                          ["ci-tky", "ci-tky"])
 
     def test_full(self):
-        self.assertEqual(self.targets("release", "docs/a.md"), ["ci", "ci"])
+        self.assertEqual(self.targets("release", "docs/a.md"), ["ci test-e2e", "ci test-e2e"])
         self.assertEqual(self.targets("affected"), ["ci", "ci"])
 
 

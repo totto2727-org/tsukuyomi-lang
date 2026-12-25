@@ -299,6 +299,16 @@ mod tests {
 
     use crate::engine::{DEFAULT_CORE_FUEL_LIMIT, ErrorKind, build_tokio_runtime};
 
+    // Compilation tests can overlap each other. Keep their CPU work out of
+    // the cached plugin latency measurement, including its warm-up.
+    static COMPILATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    pub(crate) fn concurrent_compilation() -> std::sync::RwLockReadGuard<'static, ()> {
+        COMPILATION
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn temp_wasm_file(label: &str, bytes: &[u8]) -> Result<std::path::PathBuf, BridgeError> {
@@ -329,6 +339,7 @@ mod tests {
 
     #[test]
     fn async_sleep_and_fuel_auto_yield_interleave_on_tokio() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let engine = build_engine()?;
         let wat = r#"
           (module
@@ -472,6 +483,9 @@ mod tests {
                 (i64.const 53)))
           )
         "#;
+        let exclusive = COMPILATION
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = plugin_sandbox::eval_check_plugin_bytes(
             &engine,
             &cache,
@@ -490,6 +504,7 @@ mod tests {
             r#"{"file":"b.tky"}"#,
             1_000_000,
         )?;
+        drop(exclusive);
         assert!(second.cache_hit);
         assert_eq!(second.module_sha256, first.module_sha256);
         assert_eq!(second.live_allocations, 0);
@@ -499,6 +514,7 @@ mod tests {
             second.elapsed_us
         );
 
+        let _compilation = concurrent_compilation();
         let disallowed_cases = [
             (
                 "tky_host",
@@ -545,6 +561,7 @@ mod tests {
 
     #[test]
     fn component_model_wasi_and_post_return_have_zero_leaks() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let engine = build_engine()?;
         let comp_wat = r#"
           (component
@@ -665,6 +682,7 @@ mod tests {
 
     #[test]
     fn c_abi_tls_envelopes_roundtrip() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let _ = tky_wasmtime_cache_clear();
         let plugin_wat = r#"
           (module
@@ -732,6 +750,7 @@ mod tests {
     #[test]
     fn core_runner_supports_phase3_host_builtins_and_readable_assert_fail()
     -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let wat = r#"
           (module
             (import "tky_host" "proc_set_exit_code" (func $set_exit (param i64)))
@@ -784,6 +803,7 @@ mod tests {
 
     #[test]
     fn plugin_sandbox_rejects_excessive_memory_and_table_growth() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let engine = build_engine()?;
         let cache = Mutex::new(ModuleCache::new());
 
@@ -885,6 +905,7 @@ mod tests {
 
     #[test]
     fn core_runner_rejects_excessive_memory_and_table_growth() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let engine = build_engine()?;
         let runtime = build_tokio_runtime()?;
 
@@ -967,6 +988,7 @@ mod tests {
 
     #[test]
     fn core_runner_respects_explicit_memory_limit_override() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let engine = build_engine()?;
         let runtime = build_tokio_runtime()?;
         let limit_bytes = 256 * 1024 * 1024;
@@ -1008,6 +1030,7 @@ mod tests {
 
     #[test]
     fn infinite_loop_traps_on_fuel_exhaustion() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let engine = build_engine()?;
         let cache = Mutex::new(ModuleCache::new());
         let loop_wat = r#"
@@ -1079,6 +1102,7 @@ mod tests {
 
     #[test]
     fn core_runner_supports_sys_exit_cleanly_with_zero_leaks() -> Result<(), BridgeError> {
+        let _compilation = concurrent_compilation();
         let wat = r#"
           (module
             (import "tky_host" "sys_exit" (func $sys_exit (param i64) (result i32)))

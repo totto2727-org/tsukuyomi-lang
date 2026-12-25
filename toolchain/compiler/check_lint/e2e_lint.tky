@@ -1,0 +1,95 @@
+-- Only resolved direct calls propagate evidence. Closure values (including
+-- Layer operations) need not be invoked by the code that constructs them.
+record ExternalCalls {
+  callers : MutableMap String (MutableArray String),
+  evidence : MutableMap String String,
+  pending : MutableArray String
+}
+
+fn markExternal : ExternalCalls -> String -> String -> Unit with { Mut }
+fn markExternal graph caller reason =
+  if @mutableMap.has graph.evidence caller then ()
+  else
+    let _ = @mutableMap.set graph.evidence caller reason
+    @mutableArray.push graph.pending caller
+
+fn scanMatchArm : ExternalCalls -> String -> @mir.MirMatchArm -> Unit with { Mut }
+fn scanMatchArm graph caller arm = collectExternal graph caller arm.body
+
+fn scanCatchArm : ExternalCalls -> String -> @mir.MirCatchArm -> Unit with { Mut }
+fn scanCatchArm graph caller arm = collectExternal graph caller arm.body
+
+fn collectExternal : ExternalCalls -> String -> List @mir.MirStmt -> Unit with { Mut }
+fn collectExternal graph caller body =
+  let scan = \stmts -> collectExternal graph caller stmts
+  let builtin = \name ->
+    if name == "proc.run" || name == "proc.capture" then markExternal graph caller name else ()
+  @list.fold (\_ stmt ->
+    match stmt with
+      | @mir.MCallDirect _ target _ _ ->
+        let callers = @mutableMap.getOr graph.callers target (@mutableArray.new ())
+        let _ = @mutableArray.push callers caller
+        @mutableMap.set graph.callers target callers
+      | @mir.MCallBuiltin _ name _ _ -> builtin name
+      | @mir.MCallBuiltinUnchecked _ name _ _ -> builtin name
+      | @mir.MCallForeign _ sym _ _ ->
+        if @str.startsWith sym "tky_go_call_" || @str.startsWith sym "tky_clipboard_" ||
+           @str.startsWith sym "tky_sqlite_" || @str.startsWith sym "tky_tls_http_send" ||
+           sym == "tky_tls_server_start" then markExternal graph caller sym else ()
+      | @mir.MCallForeignTs _ _ _ _ _ -> markExternal graph caller "TypeScript bridge"
+      | @mir.MCallForeignSwift _ _ _ _ _ -> markExternal graph caller "Swift bridge"
+      | @mir.MCallForeignKotlin _ _ _ _ _ -> markExternal graph caller "Kotlin bridge"
+      | @mir.MIf _ yes no _ _ _ ->
+        let _ = scan yes
+        scan no
+      | @mir.MMatch _ arms _ -> @list.fold (\_ arm -> scanMatchArm graph caller arm) () arms
+      | @mir.MCatch inner _ _ arms _ ->
+        let _ = scan inner
+        @list.fold (\_ arm -> scanCatchArm graph caller arm) () arms
+      | @mir.MWithLayerEnv _ _ _ inner -> scan inner
+      | @mir.MStripMinedLoop _ _ _ _ _ inner -> scan inner
+      | _ -> ()
+  ) () body
+
+fn propagateExternal : ExternalCalls -> Int -> Unit with { Mut }
+fn propagateExternal graph i =
+  if i < 0 || i >= @mutableArray.len graph.pending then ()
+  else
+    let target = @mutableArray.at graph.pending i
+    let reason = @mutableMap.getOr graph.evidence target ""
+    let _ = @list.fold (\_ caller -> markExternal graph caller reason) () (@mutableArray.toList (@mutableMap.getOr graph.callers target (@mutableArray.new ())))
+    propagateExternal graph (i + 1)
+
+fn e2eTarget : String -> String
+fn e2eTarget file =
+  if @str.endsWith file "_e2e_test.tky" || @str.endsWith file "_e2e_wbtest.tky" then ""
+  else
+    let suffix = if @str.endsWith file "_wbtest.tky" then "_wbtest.tky" else "_test.tky"
+    if @str.endsWith file suffix then @str.sliceClamped file 0 (@str.len file - @str.len suffix) ++ "_e2e" ++ suffix else ""
+
+fn scanFunction : ExternalCalls -> @mir.MirFn -> Unit with { Mut }
+fn scanFunction graph f = collectExternal graph f.symbol f.body
+
+fn reportExternal : ExternalCalls -> MutableArray CheckDiag -> Int -> @typ.CheckedTest -> Int with { Mut }
+fn reportExternal graph out i t =
+  let target = e2eTarget t.file
+  let reason = @mutableMap.getOr graph.evidence ("tky_test_" ++ @int.toString i) ""
+  let _ =
+    if target == "" || reason == "" then ()
+    else
+      let sp = layerExprSpan t.body
+      @mutableArray.push out (CheckDiag {
+        file = t.file, line = sp.line, col = sp.col, endLine = sp.line, endCol = sp.col + 1,
+        code = "TKY-LINT-010", severity = DiagWarning, fix = None,
+        message = "Test calls " ++ reason ++ ". Move it to " ++ target ++ " and run tky test --e2e."
+      })
+  i + 1
+
+pub fn lintExternalTests : List @typ.CheckedTest -> List @mir.MirFn -> MutableArray CheckDiag -> Unit with { Mut }
+pub fn lintExternalTests tests functions out =
+  let graph = ExternalCalls { callers = @mutableMap.new (), evidence = @mutableMap.new (), pending = @mutableArray.new () }
+  let _ = @list.fold (\_ f -> scanFunction graph f) () functions
+  let _ = propagateExternal graph 0
+  -- lowerTests numbers roots in checked test order for an unbatched program.
+  let _ = @list.fold (\i t -> reportExternal graph out i t) 0 tests
+  ()

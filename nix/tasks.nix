@@ -39,8 +39,8 @@ let
   ci = native // {
     JAVA_HOME = "${pkgs.jdk_headless}";
     KOTLIN_LIB = "${pkgs.kotlin}/lib";
-    packages = native.packages ++ [ pkgs.kotlin pkgs.jdk_headless pkgs.unzip ]
-      ++ lib.optional darwin pkgs.swift;
+    # The foreign emitter compiles its Swift wrapper on every test host.
+    packages = native.packages ++ [ pkgs.kotlin pkgs.jdk_headless pkgs.unzip pkgs.swift ];
   } // lib.optionalAttrs darwin {
     TKY_SWIFT_LIB_DIR = "${lib.getLib pkgs.swift}/lib/swift/macosx";
   };
@@ -62,9 +62,9 @@ in
     deploy = native // { packages = native.packages ++ [ pkgs.wrangler ]; };
   };
   apps = lib.genAttrs ([
-    "dev" "check" "check-tky" "check-prove" "check-compat" "check-js" "check-ael"
+    "dev" "check" "check-tky" "check-prove" "check-compat" "test-compat" "check-js" "check-ael"
     "check-rust" "test" "test-tky" "test-rust" "ci" "ci-tky" "verify"
-    "fix" "setup-js" "docs-api" "docs-build" "docs-deploy" "test-e2e-qa" "test-e2e-vm"
+    "fix" "setup-js" "docs-api" "docs-build" "docs-deploy" "test-e2e" "test-e2e-snapshot" "test-e2e-qa" "test-e2e-vm"
     "demo-advanced" "demo-ibex" "demo-go" "demo-kotlin"
   ] ++ lib.optional darwin "demo-swift") launcher;
 }

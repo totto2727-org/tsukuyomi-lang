@@ -26,13 +26,13 @@ def impact(path):
     # Site sources and the generator used to be outside the documentation
     # shortcuts. Keep their wider checks, including for moves and deletions.
     if path.startswith("docs/site/") and path.endswith((".mjs", ".css")):
-        return {"check-js", "check-compat"}, False
+        return {"check-js", "test-compat"}, False
     if path.startswith(("docs/site/", "toolchain/cmd/docs_site/")) or path == (
         "docs/compatibility/gen_compatibility_docs.tkyx"
     ):
         return {"ci"}, True
     if path == "docs/COMPATIBILITY.md" or path.startswith("docs/compatibility/"):
-        return {"check-js", "check-compat"}, False
+        return {"check-js", "test-compat"}, False
     if path.startswith(".ael/"):
         return {"check-ael", "check-js"}, False
     if path in ("README.md", "AGENTS.md", "THREAT-MODEL.md") or (
@@ -76,7 +76,7 @@ def plan(mode, paths):
                 if aggregate in gates:
                     gates = {aggregate}
                     break
-            jobs.append({"os": os, "targets": " ".join(sorted(gates))})
+            jobs.append({"os": os, "targets": "ci test-e2e" if mode == "release" else " ".join(sorted(gates))})
     return {"include": jobs}
 
 

@@ -279,6 +279,18 @@ fn emitCheckResult g dir rawDiags sources fixedCount =
     raise (IoError { message = "" })
   else ()
 
+-- Test checking is advisory here. Keep ordinary check diagnostics and exit
+-- status independent of any test-only type or lowering failure.
+fn checkExternalTests : String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn checkExternalTests dir out =
+  let graph = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverTest
+  let result = @typ.checkWorkspaceWithDiagnostics graph @typ.ModeTest
+  let ws = result.inc.ws
+  if @diag.hasErrorDiagnostics result.diags || @list.len ws.tests == 0 then ()
+  else
+    let (program, _) = @mir.lowerWorkspaceWithModeAndMeta ws @mir.ModeTest
+    @check_lint.lintExternalTests ws.tests program.functions out
+
 pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, Env, Clock, @wasm_runner.WasmRunner, Mut, Async }
 pub fn execCheck g cOpts =
   let t0 = @clock.nowMs ()
@@ -340,6 +352,9 @@ pub fn execCheck g cOpts =
       let pkgDiags = @mutableArray.new ()
       let _ = if not cOpts.noLint then checkPkgUnusedImportsLoop graph.packages 0 (@list.len graph.packages) pkgDiags else ()
       let _ = if not cOpts.noLint then checkPkgFloatLintLoop graph.packages checked.packages 0 (@list.len checked.packages) pkgDiags else ()
+      let _ =
+        if cOpts.noLint then ()
+        else checkExternalTests dir pkgDiags |> catch | IoError { message = _ } -> ()
       match checkFiles files preps cOpts doFix pkgDiags with
         | Err msg -> raise (IoError { message = msg })
         | Ok pair ->
@@ -726,6 +741,23 @@ fn publishBatches timings quiet outputs i cg link =
     let _ = publishBatch timings quiet i (@array.len outputs) batch
     publishBatches timings quiet outputs (i + 1) (cg + batch.cgMs) (link + batch.linkMs)
 
+-- A private directory per failed invocation keeps nested tests separate.
+-- Write the count last so a partial export cannot look complete.
+fn saveBatchEvidence : String -> Array (Result BatchOutput String) -> Int -> Unit ! [IoError] with { Fs }
+fn saveBatchEvidence dir outputs i =
+  if i < 0 then ()
+  else if i >= @array.len outputs then @fs.writeFile (dir ++ "/count") (@int.toString i)
+  else
+    let stem = dir ++ "/" ++ @int.toString i
+    let _ =
+      match @array.at outputs i with
+        | Err msg -> @fs.writeFile (stem ++ ".error") msg
+        | Ok batch ->
+          let _ = @fs.writeFile (stem ++ ".stdout") batch.stdout
+          let _ = @fs.writeFile (stem ++ ".stderr") batch.stderr
+          @fs.writeFile (stem ++ ".exit") (@int.toString batch.rc)
+    saveBatchEvidence dir outputs (i + 1)
+
 -- Parallel runners may already have written results after the first failed
 -- batch. Keep exactly the coverage a serial run could have published.
 fn trimBatchCoverage : String -> Array (Result BatchOutput String) -> Int -> Bool -> Unit ! [IoError] with { @cache.CacheOs }
@@ -753,9 +785,27 @@ fn snapshotBatches batches i out =
     let _ = @mutableArray.push out (mp, @mutableMap.toMap om.fastFns)
     snapshotBatches batches (i + 1) out
 
-fn transposeBatch : Int -> Int -> Int -> Int
-fn transposeBatch slot columns rows =
-  if columns <= 0 then -1 else slot / columns + (slot % columns) * rows
+-- Only the atomic cursor crosses workers. Keep mutable results local until join.
+fn drainTestBatches :
+  Ref -> Int -> (Int -> a with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }) ->
+  MutableArray (Int, a) -> Array (Int, a) with { Io, Fs, Env, Proc, Clock, Mut, Async, @cache.CacheOs }
+fn drainTestBatches cursor count run local =
+  let i = @ref.inc cursor - 1
+  if i >= count then @mutableArray.toArray local
+  else
+    let _ = @mutableArray.push local (i, run i)
+    drainTestBatches cursor count run local
+
+fn restoreTestBatches : Array (Array (Int, a)) -> Int -> Int -> MutableArray a -> Array a with { Mut }
+fn restoreTestBatches groups worker slot out =
+  if worker < 0 || worker >= @array.len groups then @mutableArray.toArray out
+  else
+    let group = @array.at groups worker
+    if slot < 0 || slot >= @array.len group then restoreTestBatches groups (worker + 1) 0 out
+    else
+      let (i, result) = @array.at group slot
+      let _ = @mutableArray.set out i result
+      restoreTestBatches groups worker (slot + 1) out
 
 fn runNativeTestBatchesLoop :
   Bool -> Bool -> String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> String -> String ->
@@ -774,13 +824,7 @@ fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple
     let _ = snapshotBatches batches 0 pending
     let inputs = @mutableArray.toArray pending
     let count = @array.len inputs
-    -- The runtime assigns contiguous chunks to workers. Stripe adjacent
-    -- batches across workers so a large suite does not occupy just one.
-    let chunk = @parallelism.chunk count
-    let lanes = if chunk <= 0 then 0 else (count - 1) / chunk + 1
-    let run = \slot ->
-      let i = transposeBatch slot chunk lanes
-      let _ = @parallelism.configure 1
+    let run = \i ->
       if i < 0 || i >= @array.len inputs then Err "invalid native test batch index"
       else
         let (mp, fast) = @array.at inputs i
@@ -788,13 +832,28 @@ fn runNativeTestBatchesLoop timings quiet dir buildDir pkgs incDir tc hostTriple
         let stem = "tky_test_runner_" ++ @int.toString i
         (Ok (runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib commonSalt stem mp om true))
           |> catch | IoError { message } -> Err message
-    -- Drop padding in the last round and restore discovery order before
-    -- selecting the first failure or publishing coverage.
-    let striped = @array.parallelMapChunked chunk run (@parallelism.indices (lanes * chunk))
-    let outputs = @array.map (\i ->
-      @array.getOr striped (transposeBatch i lanes chunk) (Err "missing test batch")) (@parallelism.indices count)
+    let jobs = @parallelism.jobs ()
+    let workers = if jobs < count then jobs else count
+    let cursor = @ref.new 0
+    let work = \_ ->
+      let _ = @parallelism.configure 1
+      drainTestBatches cursor count run (@mutableArray.new ())
+    let groups = @array.parallelMapChunked 1 work (@parallelism.indices workers)
+    let missing = @array.map (\_ -> Err "missing test batch") (@parallelism.indices count)
+    let outputs = restoreTestBatches groups 0 0 (@mutableArray.fromList (@array.toList missing))
     let _ = if coverage then trimBatchCoverage (buildDir ++ "/coverage") outputs 0 false else ()
     publishBatches timings quiet outputs 0 0 0
+      |> catch
+        | IoError { message } ->
+          let root = @env.getOr "TKY_TEST_BATCH_LOG_DIR" ""
+          let _ =
+            if root == "" then ()
+            else
+              (
+                let logDir = @fs.mkdtemp (root ++ "/batches-XXXXXX")
+                saveBatchEvidence logDir outputs 0
+              ) |> catch | IoError { message = _ } -> ()
+          raise (IoError { message = message })
 
 fn cleanCovBatchFiles : String -> List String -> Int -> Int -> Unit ! [IoError] with { @cache.CacheOs }
 fn cleanCovBatchFiles covDir entries i n =
@@ -841,16 +900,20 @@ fn runTestsCore g tOpts =
   let buildDir = resolveBuildDir g dir
   let covDir = buildDir ++ "/coverage"
   let _ = if tOpts.enableCoverage then prepareCovDir covDir else ()
-  let graph0 = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverTest
-  let syncRes = @prove.syncFslTestsInGraph graph0 dir true tOpts.noSync
+  let graph0 = @pkg.discoverWorkspaceWithMode dir tOpts.discovery
+  let e2eOnly =
+    match tOpts.discovery with
+      | @pkg.DiscoverE2E -> true
+      | _ -> false
+  let syncRes = if e2eOnly then Ok [] else @prove.syncFslTestsInGraph graph0 dir true tOpts.noSync
   let syncChanged =
     match syncRes with
       | Err msg -> raise (IoError { message = msg })
       | Ok rs ->
         let _ = if not g.quiet then printFslTestSyncResults rs 0 (@list.len rs) else ()
         hasFslTestSyncChanges rs 0 (@list.len rs)
-  let graph = if syncChanged then @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverTest else graph0
-  let testGraph = @prove.attachSynthesizedConstraintTestsForTarget graph buildDir tOpts.pbtRuns dir
+  let graph = if syncChanged then @pkg.discoverWorkspaceWithMode dir tOpts.discovery else graph0
+  let (testGraph, reuse) = if e2eOnly then (graph, None) else @prove.attachSynthesizedTestsWithPreparations graph buildDir tOpts.pbtRuns dir
   let covBundleOpt =
     if tOpts.enableCoverage then
       Some (@coverage.instrumentWorkspaceAst testGraph dir "")
@@ -870,7 +933,7 @@ fn runTestsCore g tOpts =
         }
       | None -> @mir.emptyCoveragePlan ()
   let tDisc1 = @clock.nowMs ()
-  let checked = @typ.checkWorkspaceWithMode testGraph @typ.ModeTest
+  let (checked, _) = @typ.checkTestWorkspace testGraph @typ.ModeTest reuse
   let _ = enforceTotality checked
   let tFe1 = @clock.nowMs ()
   let pkgCount = @list.len testGraph.packages
@@ -960,7 +1023,12 @@ pub fn execTest : GlobalOpts -> TestOpts -> Unit ! [IoError] with { Io, Fs, Env,
 pub fn execTest g tOpts =
   if g.dryRun then
     let genFlag = if tOpts.gen then "--gen " else ""
-    @io.println ("[dry-run] test " ++ genFlag ++ "--target " ++ tOpts.target ++ " " ++ tOpts.dir)
+    let modeFlag =
+      match tOpts.discovery with
+        | @pkg.DiscoverE2E -> "--e2e "
+        | @pkg.DiscoverAllTests -> "--all "
+        | _ -> ""
+    @io.println ("[dry-run] test " ++ modeFlag ++ genFlag ++ "--target " ++ tOpts.target ++ " " ++ tOpts.dir)
   else if tOpts.gen then
     let graph = discoverWorkspaceForTestGen tOpts.dir
     let checked = @typ.checkWorkspaceWithMode graph @typ.ModeNormal

@@ -854,8 +854,10 @@ pub unsafe extern "C" fn tky_tls_client_pool_clear() -> *const c_char {
 mod tests {
     use super::*;
     use serde_json::{Value as JsonValue, json};
+    #[cfg(feature = "e2e")]
     use std::collections::BTreeMap;
 
+    #[cfg(feature = "e2e")]
     fn call_tls(ptr: *const c_char) -> Result<JsonValue, String> {
         if ptr.is_null() {
             return Err("null TLS pointer".to_string());
@@ -882,6 +884,7 @@ mod tests {
         CString::new(s).map_err(|e| e.to_string())
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn loopback_handle_close_invalidates_stats_and_clears_failed_output() -> Result<(), String> {
         unsafe {
@@ -945,6 +948,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn https_h2_keepalive_and_h1_fallback_and_untrusted_ca() -> Result<(), String> {
         let certs =
@@ -1098,6 +1102,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn redirects_ssrf_headers_body_limit_timeouts_and_proxy() -> Result<(), String> {
         let certs =
@@ -1354,6 +1359,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn tky_router_mode_and_h2_header_flood_defense() -> Result<(), String> {
         let certs =
@@ -1493,6 +1499,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn real_h2_rapid_reset_and_connect_timeout() -> Result<(), String> {
         let certs =
@@ -1629,6 +1636,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn binary_wire_ffi_roundtrip_and_concurrent_h2_sharding() -> Result<(), String> {
         let certs =

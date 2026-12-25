@@ -42,6 +42,8 @@ tky fsl sync examples/advanced_demo
 tky prove --no-sync examples/advanced_demo
 ```
 
+Use `tky test` for unit tests. Use `tky test --e2e` to run only live scenarios or `tky test --all` to run both sets once. See [test selection and runner auditing](nix/README.md#test-selection).
+
 Sync split `@oracle` conformance suites from `*.fsl` (`*_fsl_oracle_test.tky` overwritten on hash change, `*_fsl_adapter_test.tky` created once with `todo` and never overwritten). Default `tky test` refreshes existing oracle suites via a SHA-256 hash-cached no-op fast path AND synthesizes `where`/`requires`/`ensures` tests inside `_build/cache/synth_constraints/` (boundary-first + deterministic seeded PRNG default `--pbt-runs 32`, excluded from coverage denominator); `--no-sync` (`--check-sync`) fails closed with `TKY-FSL-003` in CI:
 
 ```bash
@@ -85,10 +87,10 @@ examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.mjs
 examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.d.ts
 ```
 
-Run a single-file `.tkyx` script through the Wasmtime self-host verifier:
+Run the Wasmtime self-host test from a development checkout.
 
 ```bash
-(cd toolchain && tkyx ./scripts/test_wasm_selfhost.tkyx)
+(cd toolchain && tky test --e2e --no-sync cmd/tky_wasm)
 ```
 
 Expected result:
@@ -122,7 +124,7 @@ From a checkout, run `nix develop` and then `bash scripts/dev.sh dev`. The shell
 
 ```bash
 nix run github:totto2727-org/tsukuyomi-lang -- --help
-(cd toolchain && nix run github:totto2727-org/tsukuyomi-lang#tkyx -- ./scripts/test_wasm_selfhost.tkyx)
+nix run github:totto2727-org/tsukuyomi-lang#tkyx -- --help
 ```
 
 ### Install

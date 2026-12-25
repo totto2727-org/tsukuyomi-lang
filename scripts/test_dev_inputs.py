@@ -22,7 +22,7 @@ in {
   openssl=builtins.mapAttrs (_: shell: shell.TKY_OPENSSL or "") s;
   opensslInputs=builtins.mapAttrs (_: shell: builtins.attrNames (builtins.getContext (shell.TKY_OPENSSL or ""))) s;
   cliInputs=builtins.mapAttrs (_: shell: (map (x: x.outPath) shell.nativeBuildInputs)) s;
-}) ["aarch64-darwin" "x86_64-linux"]"""
+}) ["aarch64-darwin" "x86_64-linux" "aarch64-linux"]"""
 
 
 def closure(paths):
@@ -55,6 +55,9 @@ def check(row):
         if unexpected:
             raise AssertionError(f"{name} builds the distribution: {unexpected}")
         if name in ("default", "ci"):
+            has_swift = any("-swift-" in Path(p).name for p in row["cliInputs"][name])
+            if has_swift != (name == "ci"):
+                raise AssertionError(f"{name} has incorrect Swift compiler inputs")
             if row["bridges"] not in deps:
                 raise AssertionError(f"{name} lost the native bridges")
             openssl = row["openssl"][name]

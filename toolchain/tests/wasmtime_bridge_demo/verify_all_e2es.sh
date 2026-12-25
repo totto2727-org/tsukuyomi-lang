@@ -81,7 +81,7 @@ echo "[E2E 4 OK]"
 echo "=== E2E 5: Symmetric Effect.provide + cached in-process demo + zero symbol leakage ==="
 TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_LIB" \
   TKY_WT_PURE_PLUGIN_WASM="$PURE_WASM" TKY_WT_EVIL_PLUGIN_WASM="$EVIL_WASM" \
-  "$TKY_BIN" test "$DEMO_DIR"
+  "$TKY_BIN" test --all "$DEMO_DIR"
 TKY_STD_DIR="$REPO_ROOT/std" TKY_RT_INCLUDE_DIR="$RT_INC" TKY_RT_LIB_PATH="$RT_LIB" \
   "$TKY_BIN" build --no-cache -o "$TMP_DIR/demo_bin" "$DEMO_DIR"
 "$TMP_DIR/demo_bin" "$PURE_WASM" "$EVIL_WASM" "$SHOWCASE_CM" > "$TMP_DIR/demo.log"

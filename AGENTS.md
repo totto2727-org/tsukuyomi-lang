@@ -27,9 +27,10 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - `tky fsl test sync <path>` / `tky test [--no-sync] [--pbt-runs <n>]`: Target-package hash-cached sync of `*_fsl_oracle_test.tky` (overwritten on hash miss) and write-once `*_fsl_adapter_test.tky` (`todo` bridge), plus in-cache constraint test synthesis (`_build/cache/synth_constraints/`, excluded from coverage denominator; boundary-first + seeded PRNG default `32`). `--no-sync` / `--check-sync` fails closed with `TKY-FSL-003`.
 - `tky test --gen <path>`: Generates `@oracle` and constraint-based test skeletons from `.tky` and `*.fsl`.
 - `nix run .#docs-api`: Builds static 3-column HTML API docs (with `*.fsl` inline `<svg>` diagrams) under `docs/site/_site/api`.
+- Run `bash scripts/dev.sh test-e2e` explicitly for live builds, network and platform checks. Keep them out of routine integration. See [test selection](nix/README.md#test-selection).
 - `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`./scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
 - `nix run .#test-e2e-qa`: Extended host defensive QA (`./scripts/e2e_host_qa.tkyx`), separate from fast `nix run .#ci`.
-- `bash scripts/dev.sh check-ael check-compat`: Verifies AEL lock freshness (run `ael lock` after `.ael/system.k` changes) and generated compatibility docs.
+- `bash scripts/dev.sh check-ael test-compat` verifies AEL lock freshness and the slug validator. Run `ael lock` after `.ael/system.k` changes. Select `bash scripts/dev.sh check-compat` explicitly for generated compatibility docs.
 - `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: [Verified Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and the independent workspace verification suite.
 
 ## Core invariants

@@ -1037,7 +1037,7 @@ pub fn close_loopback_server(handle: i64) -> Result<(), BridgeError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "e2e"))]
 mod tests {
     use super::*;
     use std::io::{Read, Write};

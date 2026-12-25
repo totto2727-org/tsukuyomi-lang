@@ -1138,6 +1138,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "e2e")]
     fn find_erofs() -> PathBuf {
         if let Ok(path) = std::env::var("CASEYARD_UNKERNEL_EROFS")
             && !path.is_empty()
@@ -1330,6 +1331,7 @@ mod tests {
         fs::remove_dir_all(dir).expect("remove invalid snapshot");
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn live_vm_snapshot_save_load_exec_file_and_isolation() {
         let dir = make_temp_dir("live");

@@ -518,7 +518,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("toolchain/crates/tky-sqlite-bridge/src/lib.rs", "SQLite bridge unit and memory/file persistence tests"),
         impl.file("toolchain/crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 + loopback transport bridge unit and integration tests"),
         impl.file("toolchain/crates/tky-clipboard-bridge/src/lib.rs", "arboard cross-platform clipboard C-ABI bridge unit tests"),
-        impl.file("toolchain/std/clipboard/clipboard_test.tky", "@clipboard selective-link and std/ external-binary regression guardrail tests"),
+        impl.file("toolchain/std/clipboard/clipboard_e2e_test.tky", "@clipboard selective-link tests"),
+        impl.file("toolchain/std/clipboard/clipboard_wbtest.tky", "std/ external-binary regression guardrail tests"),
         impl.file("toolchain/crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs VM snapshot/clone/exec/tar/isolation integration tests"),
         impl.file("toolchain/crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
     ]
@@ -531,6 +532,7 @@ impl.Bind(ref.invariant("mir_pgo_fail_closed")) {
         impl.file("toolchain/compiler/prove/compiler_lia_solver_contracts.fsl", "FSL 5 3-state LIA solver and depth-4 contract inlining proof"),
         impl.file("toolchain/compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
         impl.file("toolchain/compiler/mir/backend_differential_test.tky", "C11 and Wasm dev/release differential, PBT, and trap parity suite"),
+        impl.file("toolchain/compiler/mir/backend_differential_e2e_test.tky", "E2E coverage for C11 and Wasm dev/release differential, PBT, and trap parity suite"),
         impl.file("toolchain/crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime parity checks"),
         impl.file("toolchain/std/simd/simd_test.tky", "SIMD unit tests"),
     ]
@@ -634,6 +636,7 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/cache/cache_conformance_wbtest.tky", "Compiler cache, Perceus, and Wasm matrix conformance tests"),
         impl.file("toolchain/compiler/syntax/qualified_operator_wbtest.tky", "Qualified predicate names and private binding rules"),
         impl.file("toolchain/compiler/docgen/docgen_test.tky", "Documentation routes, shared navigation and CLI export"),
+        impl.file("toolchain/compiler/docgen/docgen_e2e_test.tky", "E2E coverage for Documentation routes, shared navigation and CLI export"),
         impl.file("toolchain/compiler/cache/compiler_build_cache_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerBuildCache"),
         impl.file("toolchain/compiler/codegen_wasm/compiler_wasm_target_matrix_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerWasmTargetMatrix"),
         impl.file("toolchain/compiler/db_cli/db_migrate_checksum_lint_fsl_oracle_test.tky", "FSL oracle conformance suite for DbMigrateChecksumLint"),
@@ -663,14 +666,18 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.file("toolchain/compiler/simd_opt/compiler_simd_autovec_safety.fsl", "FSL 5 SIMD autovectorization and strip-mining safety proof"),
         impl.file("toolchain/compiler/simd_opt/compiler_simd_autovec_safety_fsl_oracle_test.tky", "FSL oracle conformance suite for CompilerSimdAutovecSafety"),
         impl.file("toolchain/compiler/mir/backend_differential_test.tky", "C11 and Wasm dev/release differential, PBT, and trap parity suite"),
+        impl.file("toolchain/compiler/mir/backend_differential_e2e_test.tky", "E2E coverage for C11 and Wasm dev/release differential, PBT, and trap parity suite"),
         impl.file("toolchain/crates/tky-runtime/tests/simd_helpers.rs", "SIMD runtime helper parity tests"),
         impl.file("toolchain/std/simd/simd_test.tky", "Portable @simd stdlib unit tests"),
         impl.file("toolchain/compiler/types/types_soundness_wbtest.tky", "Type checker soundness, Maranget exhaustiveness, value restriction, and effect row whitebox tests"),
+        impl.file("toolchain/compiler/types/types_soundness_e2e_wbtest.tky", "E2E coverage for Type checker soundness, Maranget exhaustiveness, value restriction, and effect row whitebox tests"),
         impl.file("toolchain/compiler/mir/mir_passes_wbtest.tky", "MIR inline, DCE, fast_analysis, lower, codec, and adversarial PGO whitebox tests"),
         impl.file("toolchain/compiler/prove/prove_wbtest.tky", "LIA solver, contracts fail-closed, and synth_constraints whitebox tests"),
         impl.file("toolchain/compiler/simd_opt/simd_opt_wbtest.tky", "SIMD autovec, tail parity, C11, and Wasm 0xFD whitebox tests"),
         impl.file("toolchain/compiler/codegen_c/codegen_c_wbtest.tky", "C11 escaping, INT64_MIN UB-free math, RC, coverage, and TKY_RT_STATS whitebox tests"),
+        impl.file("toolchain/compiler/codegen_c/codegen_c_e2e_wbtest.tky", "E2E coverage for C11 escaping, INT64_MIN UB-free math, RC, coverage, and TKY_RT_STATS whitebox tests"),
         impl.file("toolchain/compiler/codegen_wasm/codegen_wasm_wbtest.tky", "Wasm LEB128, DCE, JS wrapper, return_call, and gNeedSafepoint whitebox tests"),
+        impl.file("toolchain/compiler/codegen_wasm/codegen_wasm_e2e_wbtest.tky", "E2E coverage for Wasm LEB128, DCE, JS wrapper, return_call, and gNeedSafepoint whitebox tests"),
     ]
 }
 
@@ -679,7 +686,7 @@ impl.Bind(ref.invariant("compiler_build_cache_soundness")) {
         impl.file("toolchain/compiler/cache/compiler_build_cache.fsl", "FSL 5 incremental build cache proof"),
         impl.file("toolchain/compiler/cache/cache_conformance_wbtest.tky", "Build cache invalidation conformance tests"),
         impl.file("toolchain/compiler/cache/cache_test.tky", "Build cache hashing, BuildTimings, and stats JSON unit tests"),
-        impl.file("toolchain/compiler/cache_native/cache_native_test.tky", "NativeCacheOs atomic file, content-digest, and prune unit tests"),
+        impl.file("toolchain/compiler/cache_native/cache_native_e2e_test.tky", "NativeCacheOs atomic file, content-digest, and prune E2E tests"),
         impl.file("toolchain/crates/tky-runtime/tests/cache_atomic.rs", "C11 runtime atomic write, content-digest, and cache prune integration tests"),
     ]
 }
@@ -771,8 +778,10 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/stream/std_stream_backpressure.fsl", "FSL 5 Stream backpressure proof"),
         impl.file("toolchain/std/ui/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
         impl.file("toolchain/std/sandbox_local/sandbox_conformance_test.tky", "Sandbox conformance tests"),
+        impl.file("toolchain/std/sandbox_local/sandbox_conformance_e2e_test.tky", "E2E coverage for Sandbox conformance tests"),
         impl.file("toolchain/std/content_nav/nav_test.tky", "Shared guide and API navigation"),
         impl.file("toolchain/std/content/collection_test.tky", "Collection discovery, validation and navigation"),
+        impl.file("toolchain/std/content/collection_e2e_test.tky", "E2E coverage for Collection discovery, validation and navigation"),
         impl.file("toolchain/std/ui_test/ui_signal_conformance_test.tky", "UI Signal Scope conformance tests"),
         impl.file("toolchain/compiler/db_cli/sql_ai_conformance_test.tky", "SQL and AI conformance tests"),
         impl.file("toolchain/std/resilience/stream_resilience_conformance_test.tky", "Stream and Resilience conformance tests"),
@@ -793,6 +802,7 @@ impl.Bind(ref.invariant("std_domain_safety_contracts")) {
         impl.file("toolchain/std/stream/std_stream_backpressure.fsl", "FSL 5 Stream proof"),
         impl.file("toolchain/std/ui/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
         impl.file("toolchain/std/sandbox_local/sandbox_conformance_test.tky", "Sandbox conformance tests"),
+        impl.file("toolchain/std/sandbox_local/sandbox_conformance_e2e_test.tky", "E2E coverage for Sandbox conformance tests"),
         impl.file("toolchain/std/ui_test/ui_signal_conformance_test.tky", "UI Signal Scope conformance tests"),
         impl.file("toolchain/compiler/db_cli/sql_ai_conformance_test.tky", "SQL and AI conformance tests"),
         impl.file("toolchain/std/resilience/stream_resilience_conformance_test.tky", "Stream and Resilience conformance tests"),
@@ -943,10 +953,12 @@ impl.Bind(ref.component("std_p1_foundations")) {
         impl.file("toolchain/std/varint/std_varint_codec.fsl", "FSL 5 varint codec proof"),
         impl.file("toolchain/std/csv/p1a_conformance_test.tky", "P1-A conformance tests"),
         impl.file("toolchain/std/crypto/p1b_conformance_test.tky", "P1-B conformance tests"),
+        impl.file("toolchain/std/crypto/p1b_conformance_e2e_test.tky", "E2E coverage for P1-B conformance tests"),
         impl.file("toolchain/std/markdown/markdown_mime_conformance_test.tky", "P1-C Markdown/MIME conformance tests"),
         impl.file("toolchain/std/yaml/yaml_xml_conformance_test.tky", "P1-C YAML/XML conformance tests"),
         impl.file("toolchain/std/glob/glob_semver_ip_conformance_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
         impl.file("toolchain/std/uuid/uuid_unicode_varint_conformance_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
+        impl.file("toolchain/std/uuid/uuid_unicode_varint_conformance_e2e_test.tky", "E2E coverage for P1-D UUID/Unicode/Varint conformance tests"),
         impl.file("toolchain/std/csv/csv_test.tky", "@csv unit tests"),
         impl.file("toolchain/std/toml/toml_test.tky", "@toml unit tests"),
         impl.file("toolchain/std/encoding/encoding_test.tky", "@encoding unit tests"),
@@ -954,8 +966,11 @@ impl.Bind(ref.component("std_p1_foundations")) {
         impl.file("toolchain/std/url/url_test.tky", "@url unit tests"),
         impl.file("toolchain/std/binary/binary_test.tky", "@binary unit tests"),
         impl.file("toolchain/std/compress/compress_test.tky", "@compress unit tests"),
+        impl.file("toolchain/std/compress/compress_e2e_test.tky", "E2E coverage for @compress unit tests"),
         impl.file("toolchain/std/crypto/crypto_test.tky", "@crypto unit tests"),
+        impl.file("toolchain/std/crypto/crypto_e2e_test.tky", "E2E coverage for @crypto unit tests"),
         impl.file("toolchain/std/uuid/uuid_test.tky", "@uuid unit tests"),
+        impl.file("toolchain/std/uuid/uuid_e2e_test.tky", "E2E coverage for @uuid unit tests"),
     ]
 }
 
@@ -970,6 +985,7 @@ impl.Bind(ref.invariant("std_p1a_p1b_parsing_and_crypto_safety")) {
         impl.file("toolchain/std/crypto/std_crypto_mac_ed25519.fsl", "FSL 5 crypto MAC/Ed25519 proof"),
         impl.file("toolchain/std/csv/p1a_conformance_test.tky", "P1-A conformance tests"),
         impl.file("toolchain/std/crypto/p1b_conformance_test.tky", "P1-B conformance tests"),
+        impl.file("toolchain/std/crypto/p1b_conformance_e2e_test.tky", "E2E coverage for P1-B conformance tests"),
     ]
 }
 
@@ -989,6 +1005,7 @@ impl.Bind(ref.invariant("std_p1c_p1d_formats_and_sandbox_safety")) {
         impl.file("toolchain/std/yaml/yaml_xml_conformance_test.tky", "P1-C YAML/XML conformance tests"),
         impl.file("toolchain/std/glob/glob_semver_ip_conformance_test.tky", "P1-D Glob/SemVer/IP conformance tests"),
         impl.file("toolchain/std/uuid/uuid_unicode_varint_conformance_test.tky", "P1-D UUID/Unicode/Varint conformance tests"),
+        impl.file("toolchain/std/uuid/uuid_unicode_varint_conformance_e2e_test.tky", "E2E coverage for P1-D UUID/Unicode/Varint conformance tests"),
     ]
 }
 
@@ -1034,7 +1051,9 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("toolchain/std/resilience/p2c_compat_test.tky", "P2-C integration tests"),
         impl.file("toolchain/std/resilience/p2c_pbt_oracle_test.tky", "P2-C PBT/oracle tests"),
         impl.file("toolchain/std/http_server/ssg_test.tky", "HTTP route enumeration and deterministic export"),
+        impl.file("toolchain/std/http_server/ssg_e2e_test.tky", "E2E coverage for HTTP route enumeration and deterministic export"),
         impl.file("toolchain/std/http_server_tls/transport_test.tky", "Native TLS loopback and proxy behavior"),
+        impl.file("toolchain/std/http_server_tls/transport_e2e_test.tky", "E2E coverage for Native TLS loopback and proxy behavior"),
         impl.file("toolchain/std/http_server/http_server_test.tky", "@http_server unit tests"),
         impl.file("toolchain/std/http_server/http_security_test.tky", "@http_server security and JWT/JWKS tests"),
         impl.file("toolchain/std/http_server/http_perf_ops_test.tky", "@http_server performance and ops middleware tests"),
@@ -1050,12 +1069,14 @@ impl.Bind(ref.component("std_p2_services")) {
         impl.file("toolchain/std/num/num_test.tky", "@num unit tests"),
         impl.file("toolchain/std/parser/parser_test.tky", "@parser unit tests"),
         impl.file("toolchain/std/cred/cred_test.tky", "@cred unit tests"),
+        impl.file("toolchain/std/cred/cred_e2e_test.tky", "E2E coverage for @cred unit tests"),
         impl.file("toolchain/std/datetime/datetime_test.tky", "@datetime unit tests"),
         impl.file("toolchain/std/http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
         impl.file("toolchain/std/http_server/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
-        impl.file("toolchain/std/http_server_tls/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
+        impl.file("toolchain/std/http_server_tls/http_tls_integration_e2e_test.tky", "HTTP/TLS and loopback server integration tests"),
         impl.file("toolchain/crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 bridge tests"),
         impl.file("toolchain/std/http_tls/http_tls_test.tky", "@http_tls unit tests"),
+        impl.file("toolchain/std/http_tls/http_tls_e2e_test.tky", "E2E coverage for @http_tls unit tests"),
     ]
 }
 
@@ -1089,9 +1110,10 @@ impl.Bind(ref.invariant("std_http_tls_security_and_h2_dos_guards")) {
     verified_by = [
         impl.file("toolchain/std/http_tls/http_client_security_guard.fsl", "FSL 5 HTTP/TLS client security guard proof"),
         impl.file("toolchain/std/http_server/http2_frame_dos_guard.fsl", "FSL 5 HTTP/2 DoS guard proof"),
-        impl.file("toolchain/std/http_server_tls/http_tls_integration_test.tky", "HTTP/TLS and loopback server integration tests"),
+        impl.file("toolchain/std/http_server_tls/http_tls_integration_e2e_test.tky", "HTTP/TLS and loopback server integration tests"),
         impl.file("toolchain/crates/tky-tls-bridge/src/lib.rs", "rustls + HTTP/2 bridge tests"),
         impl.file("toolchain/std/http_tls/http_tls_test.tky", "@http_tls unit tests"),
+        impl.file("toolchain/std/http_tls/http_tls_e2e_test.tky", "E2E coverage for @http_tls unit tests"),
     ]
 }
 
@@ -1158,11 +1180,15 @@ impl.Bind(ref.component("std_cli_foundation")) {
         impl.file("toolchain/std/json/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8 surrogate-pair decoder and NDJSON carry framing proof"),
         impl.file("toolchain/std/term/std_term_color_policy.fsl", "FSL 5 terminal color policy lattice and ANSI gating proof"),
         impl.file("toolchain/std/cli/cli_foundation_pbt_test.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
+        impl.file("toolchain/std/cli/cli_foundation_pbt_e2e_test.tky", "E2E coverage for CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
         impl.file("toolchain/std/bytes/bytes_test.tky", "@bytes unit tests"),
         impl.file("toolchain/std/term/term_test.tky", "@term blackbox unit tests"),
+        impl.file("toolchain/std/term/term_e2e_test.tky", "E2E coverage for @term blackbox unit tests"),
         impl.file("toolchain/std/term/term_wbtest.tky", "@term whitebox MockTerminalLayer DI tests"),
         impl.file("toolchain/std/fs_walk/fs_walk_test.tky", "@fs_walk blackbox unit tests"),
+        impl.file("toolchain/std/fs_walk/fs_walk_e2e_test.tky", "E2E coverage for @fs_walk blackbox unit tests"),
         impl.file("toolchain/std/fs_walk/fs_walk_wbtest.tky", "@fs_walk whitebox MockFsMetadataLayer, gitignore, symlink, and parallel walk tests"),
+        impl.file("toolchain/std/fs_walk/fs_walk_e2e_wbtest.tky", "E2E coverage for @fs_walk whitebox MockFsMetadataLayer, gitignore, symlink, and parallel walk tests"),
         impl.file("toolchain/std/json/json_test.tky", "@json UTF-8 surrogate, pretty-print, JsonDoc, and NDJSON unit tests"),
     ]
 }
@@ -1174,5 +1200,6 @@ impl.Bind(ref.invariant("std_cli_foundation_contracts")) {
         impl.file("toolchain/std/json/std_json_utf8_ndjson.fsl", "FSL 5 UTF-8/NDJSON proof"),
         impl.file("toolchain/std/term/std_term_color_policy.fsl", "FSL 5 term color policy proof"),
         impl.file("toolchain/std/cli/cli_foundation_pbt_test.tky", "CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
+        impl.file("toolchain/std/cli/cli_foundation_pbt_e2e_test.tky", "E2E coverage for CLI foundation PBT, Schema round-trip, and fsl-testgen conformance tests"),
     ]
 }

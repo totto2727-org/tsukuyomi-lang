@@ -1,0 +1,111 @@
+fn writeParallelLeaves : String -> Int -> MutableBuffer -> MutableBuffer -> Unit ! [IoError] with { Fs, Mut }
+fn writeParallelLeaves root i imports calls =
+  if i >= 8 then ()
+  else
+    let name = "leaf" ++ @int.toString i
+    let dir = root ++ "/" ++ name
+    let _ = @fs.mkdirAll dir
+    let _ = @fs.writeFile (dir ++ "/tky.pkg") "is_main false\n"
+    let _ = @fs.writeFile (dir ++ "/lib.tky") ("pub fn add : Int -> Int\npub fn add x = x + " ++ @int.toString i ++ "\n")
+    let _ = @mutableBuffer.pushStr imports ("  \"units/" ++ name ++ "\" as @" ++ name ++ "\n")
+    let _ = @mutableBuffer.pushStr calls ((if i == 0 then "" else " + ") ++ "(@" ++ name ++ ".add 1)")
+    writeParallelLeaves root (i + 1) imports calls
+
+fn writeParallelProject : String -> Unit ! [IoError] with { Fs, Mut }
+fn writeParallelProject root =
+  let imports = @mutableBuffer.new ()
+  let calls = @mutableBuffer.new ()
+  let _ = @fs.mkdirAll root
+  let _ = writeParallelLeaves root 0 imports calls
+  let _ = @fs.writeFile (root ++ "/tky.mod") "module \"units\"\nversion \"0.1.0\"\n"
+  let _ = @fs.writeFile (root ++ "/tky.pkg") ("is_main true\nimport {\n" ++ @mutableBuffer.toString imports ++ "}\n")
+  @fs.writeFile (root ++ "/main.tky") ("pub fn main () = @io.println (@int.toString (" ++ @mutableBuffer.toString calls ++ "))\n")
+
+-- Validate the argument boundaries inside the child, including the Linux stdin path.
+-- Nix response files escape newlines in paths. Forward argv directly to clang and ld.
+fn parallelCcFixture : Unit -> String
+fn parallelCcFixture () =
+  "#!/bin/sh\nset -eu\nexport NIX_CC_USE_RESPONSE_FILE=0 NIX_LD_USE_RESPONSE_FILE=0\nbase=${0%/*}\n" ++
+  "case \" $* \" in *' -c '*) ;; *) exec clang \"$@\" ;; esac\n" ++
+  "if [ \"${0##*/}\" = zig ]; then [ \"$1|$2|$3|$4\" = 'cc|-target|mock-target|-leading-雪' ]; shift 4; fi\n" ++
+  "prev=; for arg do case \"$prev\" in -c) src=$arg;; -o) obj=$arg;; esac; case \"$arg\" in *mold*) exit 91;; esac; prev=$arg; done\n" ++
+  "case \"$obj\" in \"$TKY_CACHE_DIR\"/*) ;; *) exit 92;; esac\n" ++
+  "if [ \"$src\" = - ]; then name=${obj##*/}; name=${name%%_dev_*}; else\n" ++
+  "  case \"$src\" in \"$TKY_CACHE_DIR\"/*) ;; *) exit 93;; esac; test -f \"$src\"; name=${src##*/}; name=${name%%.c*}; fi\n" ++
+  "printf '%s\\n' \"$name\" >> \"$base/log\"\n" ++
+  "if [ -f \"$base/fail\" ]; then printf partial > \"$obj\"; head -c 262144 /dev/zero | tr '\\000' o; head -c 262144 /dev/zero | tr '\\000' e >&2; echo \"failed-$name\" >&2; exit 23; fi\n" ++
+  "exec clang \"$@\"\n"
+
+fn checkUniqueUnits : Array String -> Int -> Unit with { Test }
+fn checkUniqueUnits names i =
+  if i < 1 || i >= @array.len names then ()
+  else
+    let _ = @test.assertTrue (@array.at names (i - 1) != @array.at names i)
+    checkUniqueUnits names (i + 1)
+
+fn checkParallelOrder : List String -> List String -> Int -> Unit with { Test }
+fn checkParallelOrder names failures i =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let name = @list.at names i
+    let _ = @test.assertTrue (@str.startsWith (@list.getOr failures (i + 1) "") name)
+    let _ = @test.assertEq (@list.len (@str.split (@list.getOr failures (i + 1) "") "exit 23")) (if i + 1 == @list.len names then 1 else 2)
+    checkParallelOrder names failures (i + 1)
+
+test "parallel C workers retain argument boundaries, drain both pipes and report failures in serial order" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let base = @fs.mkdtemp (@env.getOr "TMPDIR" "/tmp" ++ "/tky-cc-workers-XXXXXX")
+    let dir = base ++ "/project"
+    let _ = writeParallelProject dir
+    let cc = base ++ "/cc"
+    let zig = base ++ "/zig"
+    let _ = @fs.writeFile cc (parallelCcFixture ())
+    let _ = @fs.writeFile zig (parallelCcFixture ())
+    let _ = @fs.chmod cc 448
+    let _ = @fs.chmod zig 448
+    let trap = "#!/bin/sh\ntouch \"$0.called\"\nexit 99\n"
+    let _ = @fs.writeFile (base ++ "/sh") trap
+    let _ = @fs.writeFile (base ++ "/xargs") trap
+    let _ = @fs.chmod (base ++ "/sh") 448
+    let _ = @fs.chmod (base ++ "/xargs") 448
+    let path = base ++ ":" ++ @env.getOr "PATH" ""
+    let args = ["build", "--jobs", "4", "--backend", "c", dir]
+    let (rc, _, err) = runTkyWithCustomEnv bin (base ++ "/serial ' \" 雪\nline") path cc ["build", "--jobs", "1", "--backend", "c", dir]
+    let _ = if rc != 0 then @test.fail err else ()
+    let (status, result, _) = @proc.capture (dir ++ "/_build/units") []
+    let _ = @test.assertEq (status, result) (0, "36\n")
+    let log = base ++ "/log"
+    let expected = @str.split (@str.trim (@fs.readFile log)) "\n"
+    let _ = @test.assertTrue (@list.len expected >= 8)
+    let sorted = sortStringsAsc (@array.fromList expected)
+    let _ = checkUniqueUnits sorted 1
+    let _ = @fs.writeFile log ""
+    let other = base ++ "/other"
+    let _ = writeParallelProject other
+    let script = "export TKY_CACHE_DIR=\"$1\"; \"$2\" build --jobs 4 --cc \"$3\" \"$4\" & p=$!; \"$2\" build --jobs 4 --cc \"$3\" \"$5\"; r=$?; wait $p && exit $r"
+    let (sharedRc, _, sharedErr) = @proc.capture "/bin/sh" ["-c", script, "_", base ++ "/shared ' \" 雪\nline", bin, cc, dir, other]
+    let _ = if sharedRc != 0 then @test.fail sharedErr else ()
+    let _ = @test.assertEq (@proc.capture (dir ++ "/_build/units") []) (0, "36\n", "")
+    let _ = @test.assertEq (@proc.capture (other ++ "/_build/units") []) (0, "36\n", "")
+    let _ = @fs.writeFile log ""
+    let _ = @fs.writeFile (base ++ "/fail") ""
+    let cache = base ++ "/-cache ' \" 雪\nline"
+    let (bad, _, errors) = runTkyWithCustomEnv bin cache path cc args
+    let _ = @test.assertTrue (bad != 0)
+    let actual = @str.split (@str.trim (@fs.readFile log)) "\n"
+    let _ = @test.assertEq (@array.toList (sortStringsAsc (@array.fromList actual))) (@array.toList sorted)
+    let failures = @str.split errors "failed-"
+    let _ = @test.assertEq (@list.len failures) (@list.len expected + 1)
+    let _ = checkParallelOrder expected failures 0
+    let _ = @test.assertEq (@fs.listDir (cache ++ "/v1/objs")) []
+    let _ = @fs.writeFile log ""
+    let (zigRc, _, zigErr) = runTkyWithCustomEnv bin cache path (zig ++ " cc -target mock-target -leading-雪") args
+    let _ = @test.assertTrue (zigRc != 0 && @list.len (@str.split zigErr "exit 23") >= 9)
+    let _ = @test.assertTrue (@list.len (@str.split (@str.trim (@fs.readFile log)) "\n") >= 8)
+    let _ = @test.assertTrue (not (@fs.exists (base ++ "/sh.called") || @fs.exists (base ++ "/xargs.called")))
+    let (findRc, leftovers, _) = @proc.capture "find" [base, "-name", "c_units.nul*"]
+    let _ = @test.assertEq (findRc, leftovers) (0, "")
+    @fs.removeAll base
+  ) |> catch
+    | IoError { message } -> @test.fail message

@@ -79,7 +79,7 @@ URL/URI, IP/CIDR, DNS, TCP/TLS/QUIC, unified HTTP/1-3 client/server, JSON-RPC 2.
 - Effect signature: ! [HttpError] with { HttpClient }
 - Layer / Scope / Stream contract: Selective-link native rustls/HTTP1/HTTP2 client and loopback bridge with SSRF/redirect/header security guards and zero curl subprocess dependency.
 - FSL spec: `std/http_tls/http_client_security_guard.fsl`
-- Tests: `std/http_tls/http_tls_test.tky`, `std/http_server_tls/http_tls_integration_test.tky`, `std/http_tls/http_client_security_guard.testplan.json`, `std/http_server/http2_frame_dos_guard.testplan.json`
+- Tests: `std/http_tls/http_tls_test.tky`, `std/http_server_tls/http_tls_integration_e2e_test.tky`, `std/http_tls/http_client_security_guard.testplan.json`, `std/http_server/http2_frame_dos_guard.testplan.json`
 
 #### Key APIs
 

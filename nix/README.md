@@ -33,22 +33,65 @@ TKY_CACHE_DIR="$fresh/compiler" TKYX_CACHE_DIR="$fresh/scripts" bash scripts/dev
 
 `nix build` produces the release bundle. `nix build .#tsukuyomi` and the explicit [bootstrap installer](../toolchain/scripts/bootstrap.tkyx) verify the Stage B/C fixed point and generate the distributed WASI Command. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
 
+## Test selection
+
+Run these commands from the repository root. The first command prepares the checkout tools. Run the package commands in the dependency shell.
+
+```bash
+bash scripts/dev.sh dev
+nix develop .#ci
+cd toolchain
+tky test --no-sync std/compress
+tky test --e2e --no-sync std/compress
+tky test --all --no-sync std/compress
+cd ..
+bash scripts/dev.sh ci workspace-test
+bash scripts/dev.sh test-e2e
+```
+
+In all three modes, a path containing `tky.pkg` selects only that package. A directory without a manifest selects the packages below it. From `toolchain/`, use `.` for all toolchain packages once. Imports still supply implementation code and types. Tests outside the selection are never discovered, synchronized, generated or run.
+
+For a focused unit run, use `bash scripts/dev.sh packages toolchain/compiler/cli_driver` from the repository root. Append `toolchain/compiler/foreign_emit` to test the emitter too. Neither package needs the live Swift test for this task. Select it explicitly with `tky test --e2e --no-sync compiler/foreign_emit` from `toolchain/`.
+
+The first package command runs unit cases. The second runs only files that end in `_e2e_test.tky` or `_e2e_wbtest.tky`. The third selects both sets once. Keep E2E helpers in the E2E files. Give them unique names so that both sets can compile together. Use the regular test suffixes for direct calls and tests with a substitute Layer. The E2E-only mode does not synchronize or synthesize unit tests.
+
+The `ci`, `ci-tky`, `test`, `workspace-test` and `packages` tasks run without live scenarios. Use `test-compat` to test the slug validator directly. Run `bash scripts/dev.sh check-compat` explicitly to compare generated files with their inputs. Use `test-e2e` for the same document check, the invalid-slug CLI diagnostic, toolchain cases, external projects, host bridges, demos and editor integration. It can run commands, use the network and access the clipboard. Select the E2E input on a manual CI run for the release matrix. Pull requests, pushes and merge queues do not select it. Keep the [distribution checks](../toolchain/BOOTSTRAP.md) separate.
+
+The combined `ci workspace-test` run selects the slug package and the toolchain root once, then adds the `examples/parallel_demo` directory. The E2E task selects the toolchain root and six external packages. Both `examples/domain_sql_ai_demo` and its `wasm` child have manifests, so the task names them separately. When adding an external E2E package, update the list in `scripts/dev.sh` and run `python3 -B scripts/test_dev.py`.
+
+For an isolated VM snapshot test, set `CASEYARD_UNKERNEL_EROFS` to the guest image and run `bash scripts/dev.sh test-e2e-snapshot` on a VM-capable host. The separate `test-e2e-vm` task runs defensive QA.
+
+### Audit macOS native runners
+
+Run the following commands from `toolchain/` in the dependency shell. Use an empty log for each invocation. The library records events only in processes named `tky_test_runner*`. Compiler, linker and runner startup are separate from calls inside a test. The audit is an observation tool. It does not block a call.
+
+```bash
+"$CC" -Wall -Werror -dynamiclib ../scripts/runner_audit.c -o _build/runner-audit.dylib
+export TKY_RUNNER_AUDIT="$PWD/_build/runner.audit"
+: > "$TKY_RUNNER_AUDIT"
+DYLD_INSERT_LIBRARIES="$PWD/_build/runner-audit.dylib" _build/bin/tky test --timings --no-sync .
+awk '$2 == "start" {starts++; next} {print; hits++} END {exit (!starts || hits > 0)}' "$TKY_RUNNER_AUDIT"
+```
+
+Require a successful test command and a start record for every native batch. Compare the starts with the timing report. An empty log gives no evidence. The interposed functions cover spawn, execve, system, socket, connect and address resolution. A call can enter more than one hook. Do not count hooks as distinct processes. A direct system call or an uninstrumented binary can bypass this observation. Use `--e2e std/compress` as a positive process control. Keep audit output outside the input tree for fixed-input runs.
+
 ## Checks and apps
 
-Run `bash scripts/dev.sh ci` for the VM-free suite. The dispatcher enters a dependency shell as needed and prepares the workspace tools once per invocation. `nix run .#check-tky` and the other launchers below use the same script. These gates run against the working tree. `nix flake check --no-build` evaluates the flake and does not run these tests.
+Run `bash scripts/dev.sh ci` for the unit and static checks. The dispatcher enters a dependency shell as needed and prepares the workspace tools once per invocation. `nix run .#check-tky` and the other launchers below use the same script. These gates run against the working tree. `nix flake check --no-build` evaluates the flake and does not run these tests.
 
 | Command | Result |
 | --- | --- |
 | `nix run .#check` | All six checks below |
 | `nix run .#check-js` | Formatting, lint, Node syntax and tests, Effect import and compatibility JSON parsing |
 | `nix run .#check-rust` | Workspace formatting and strict Clippy on the workspace and Ibex bridge |
-| `nix run .#check-tky` | `tky check .` and compile the test and QA scripts with `--help` |
+| `nix run .#check-tky` | `tky check .` and compile the workspace script with `--help` |
 | `nix run .#check-prove` | FSL target protocol check and read-only proofs for the root, `std/ui` and `examples/advanced_demo` |
 | `nix run .#check-ael` | Architecture and lock verification without a daemon |
-| `nix run .#check-compat` | Generated compatibility documents and invalid-slug regression test |
+| `nix run .#check-compat` | Explicit generated-document freshness check. The live invalid-slug diagnostic runs in `test-e2e` |
+| `nix run .#test-compat` | Unit tests for the category slug validator |
 | `nix run .#test` | Both test groups below |
 | `nix run .#test-rust` | Workspace and bridge tests with locked Cargo dependencies and the live VM snapshot excluded |
-| `nix run .#test-tky` | Read-only test sync, compiler tests, VS Code and LSP verification, demos and host bindings, including Swift on macOS |
+| `nix run .#test-tky` | Read-only test sync and unit cases |
 | `nix run .#fix` | Apply Oxlint fixes and Oxfmt in the checkout, then check the result |
 | `nix run .#test-e2e-qa` | Extended host QA |
 | `nix run .#test-e2e-vm` | Isolated VM QA, with a skip message if VM support is unavailable |
@@ -115,15 +158,15 @@ python3 scripts/verify.py --mode integration --base HEAD^
 python3 scripts/verify.py --mode release
 ```
 
-Run each row on the indicated OS at the same revision. Pass the selected names to one invocation, for example `with-auth-proxy bash scripts/dev.sh verify check-compat check-js`. CI uses this command with the selected targets. The release plan selects the two full test suites. It leaves distribution generation to the explicit release step.
+Run each row on the indicated OS at the same revision. Pass the selected names to one invocation, for example `with-auth-proxy bash scripts/dev.sh verify test-compat check-js`. CI uses this command with the selected targets. The release plan selects `ci test-e2e` on both hosts. It leaves distribution generation to the explicit release step.
 
 - Use `affected` for routine changes. Documentation and architecture edits select individual checks. The `ci-tky` target includes the compiler, downstream tests, proofs, JavaScript, architecture and compatibility checks. It omits the independent Cargo checks and tests.
 - Use `integration` for a merged change. macOS runs `ci`. Linux runs the affected checks for platform-sensitive changes, including linking, bridges and Nix. Only known portable paths can omit Linux. Missing history, an empty diff or an unknown path selects both full suites.
-- Before a formal release, run `release` and require successful `ci` builds on macOS and Linux for the exact release commit. Keep the separate bootstrap, host and VM procedures where required.
+- Before a formal release, run `release` and require successful `ci test-e2e` runs on macOS and Linux for the exact release commit. Keep the separate bootstrap, host and VM procedures where required.
 
 The selector prints a plan. It does not start a build. The `--matrix` option emits compact JSON for automation.
 
-Pull requests use the affected plan. Merge queues and pushes to main use the integration plan. Start the CI workflow manually at the release revision to run the release plan. The required `check` job succeeds only after every selected build succeeds.
+Pull requests use the affected plan. Merge queues and pushes to main use the integration plan. Start the CI workflow manually at the release revision and select the E2E input to run the release plan. The required `check` job succeeds only after every selected build succeeds.
 
 ## Check native bootstrap inputs
 

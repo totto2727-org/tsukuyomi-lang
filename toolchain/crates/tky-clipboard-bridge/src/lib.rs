@@ -165,6 +165,7 @@ mod tests {
         assert_eq!(parsed["text"], "line1\n\"quoted\"\t\\slash");
     }
 
+    #[cfg(feature = "e2e")]
     #[test]
     fn get_text_returns_valid_json_envelope() {
         let ptr = tky_clipboard_get_text();

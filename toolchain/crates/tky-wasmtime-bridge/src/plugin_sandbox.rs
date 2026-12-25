@@ -507,6 +507,7 @@ mod tests {
 
     #[test]
     fn println_discards_output_without_reading_guest_memory() -> Result<(), BridgeError> {
+        let _compilation = crate::tests::concurrent_compilation();
         let engine = crate::engine::build_engine()?;
         let module = br#"(module
             (import "tky_host" "io_println" (func $print (param i32 i32)))

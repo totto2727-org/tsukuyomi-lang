@@ -9,7 +9,7 @@ Use this workflow when designing, verifying, testing, or documenting Tsukuyomi (
 
 ## Compiler development and integration
 
-While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer the dedicated `nixos-server`. Do not use the shared `nixos` host or change either operating system.
+While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer a dedicated environment. Use shared environments only with explicit permission. Do not change the host operating system.
 
 If a stage fails, preserve the original SHA and isolate the fix on a separate hotfix branch. Rebase only your own unpublished downstream branches onto the fix. Never rewrite shared or published history. Retest affected code and consumers. Reuse successful results only for identical inputs. Repeat the full measurement only after you rebuild the complete stack.
 
@@ -18,7 +18,7 @@ Before publication or replacement, verify the candidate and destination against 
 1. Fetch `origin/main`. Record the base SHA, owner, files, prerequisite commits and acceptance tests for each task. Assign one integrator. Give each task a separate branch and linked worktree at its agreed base. Keep outputs and writable caches private. Budget CPU, memory and disk across all jobs on each host. Reduce `TKY_JOBS` or serialize large builds under pressure.
 2. Make each commit buildable and limit it to one purpose. Include a regression test for each fix. Separate moves and necessary path updates from behavior changes. Check links and command paths before and after a move.
 3. Run the local build below and test the changed packages and their direct consumers. For OS-specific code, linking, bridges or Nix changes, run the affected checks on macOS and Linux. Hand off the base and ordered commit SHAs, dependencies, commands, host, results and outstanding checks.
-4. In a clean integration worktree, apply reviewed commits to current `origin/main` in dependency order. Resolve conflicts against the intended interfaces. Check reverse dependencies, including indirect callers and generated bindings. Run the full regression suite once on the combined macOS tree. Use the combined `ci workspace-test` command in [AGENTS.md](../../../AGENTS.md). Before a formal release, run the full suite on both macOS and Linux.
+4. In a clean integration worktree, apply reviewed commits to current `origin/main` in dependency order. Resolve conflicts against the intended interfaces. Check reverse dependencies, including indirect callers and generated bindings. Run the unit suite once on the combined macOS tree. Keep live cases in `*_e2e_test.tky` or `*_e2e_wbtest.tky`. Select them with `tky test --e2e`, or use `tky test --all` for both sets. Use the combined `ci workspace-test` command in [AGENTS.md](../../../AGENTS.md). Before a formal release, run `bash scripts/dev.sh ci test-e2e` on macOS and Linux and follow the separate bootstrap procedure.
 5. On failure, repeat the failing command on the base and successive commits. Fix the first failing change and repeat affected checks and integration tests. Fetch again and inspect `git log origin/main..HEAD` and `git diff --check origin/main HEAD`. If main advanced, integrate again and retest. Publish only approved commits with `git push origin HEAD:main`. Verify the SHA with `git ls-remote origin refs/heads/main`. Never force a push.
 
 ### Local builds
@@ -31,7 +31,7 @@ Share an immutable native CLI as a starting compiler only when its host architec
 bash scripts/dev.sh packages toolchain/compiler/json toolchain/compiler/diag
 ```
 
-Pass repository-relative directories that contain `tky.pkg`. From `toolchain/`, this task runs a cached `tky build --backend c cmd/tky`, then uses `_build/bin/tky` for `check` and `test --timings --no-sync` on each distinct package. It stops at the first failure. It replaces only `toolchain/_build/bin/tky` so tests that start the CLI use the current compiler. Run `bash scripts/dev.sh dev` from the repository root when you need all workspace tools.
+Pass repository-relative directories that contain `tky.pkg`. From `toolchain/`, this task runs a cached `tky build --backend c cmd/tky`, then uses `_build/bin/tky` for `check` and `test --timings --no-sync` on each distinct package. Name each changed dependency and each affected consumer explicitly. A package target excludes imported and nested packages in every test mode. Use a directory without `tky.pkg` for its subtree or `.` from `toolchain/` for the full toolchain suite. The packages task stops at the first failure. It replaces only `toolchain/_build/bin/tky` so tests that start the CLI use the current compiler. Run `bash scripts/dev.sh dev` from the repository root when you need all workspace tools.
 
 To identify direct consumers of `toolchain/compiler/json`, run `git grep -l '"tsukuyomi/compiler/json"' -- '*/tky.pkg'` from the repository root. Repeat the search for each consumer to find indirect callers. Include generated bindings and host-specific tests separately. Pass the selected directories explicitly.
 
