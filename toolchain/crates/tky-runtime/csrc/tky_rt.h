@@ -6,6 +6,7 @@
 #endif
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -642,6 +643,40 @@ TkyVal tky_array_get_opt(TkyVal arr, int64_t idx);
 TkyVal tky_array_get_or(TkyVal arr, int64_t idx, TkyVal def_val);
 TkyVal tky_array_unsafe_get(TkyVal arr, int64_t idx);
 TkyVal tky_array_push(TkyVal arr, TkyVal val);
+/* Only generated callers reference the optional crypto archive. */
+size_t tky_crypto_bytes(int64_t op, const uint8_t* a, size_t al,
+    const uint8_t* b, size_t bl, const uint8_t* c, size_t cl,
+    int64_t n, uint8_t* out, size_t cap);
+
+static inline TkyVal tky_crypto_dispatch(int64_t op, TkyVal a, TkyVal b, TkyVal c, int64_t n) {
+    const TkyVal args[] = {a, b, c};
+    size_t lens[3];
+    uint8_t* data[3];
+    for (size_t i = 0; i < 3; ++i) {
+        lens[i] = (size_t)tky_array_len(args[i]);
+        data[i] = (uint8_t*)malloc(lens[i] ? lens[i] : 1);
+        if (!data[i]) abort();
+        for (size_t j = 0; j < lens[i]; ++j)
+            data[i][j] = (uint8_t)tky_array_get(args[i], (int64_t)j).i64;
+    }
+    const size_t cap = op == 9 ? 8160 : op == 13 ? 1024 : 64;
+    uint8_t* out = (uint8_t*)malloc(cap);
+    if (!out) abort();
+    size_t len = tky_crypto_bytes(op, data[0], lens[0], data[1], lens[1],
+                                 data[2], lens[2], n, out, cap);
+    for (size_t i = 0; i < 3; ++i) free(data[i]);
+    static const size_t required[] = {0, 32, 64, 32, 64, 1, 0, 64, 1, 0, 16, 20, 64};
+    if (len > cap || (op >= 1 && op <= 12 && required[op] && len != required[op])) abort();
+    TkyVal result = tky_array_empty();
+    for (size_t i = 0; i < len; ++i) {
+        TkyVal next = tky_array_push(result, tky_int(out[i]));
+        tky_release(result);
+        result = next;
+    }
+    free(out);
+    return result;
+}
+
 TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_set_opt(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_unsafe_set(TkyVal arr, int64_t idx, TkyVal val);
@@ -1598,6 +1633,9 @@ const char* tky_rt_tmp_path(const char* target);
 int64_t tky_rt_atomic_rename(const char* src, const char* dst);
 int64_t tky_rt_unlink_file(const char* path);
 int64_t tky_rt_copy_atomic(const char* src, const char* dst);
+typedef bool (*TkyFileDigest)(int fd, uint8_t* hash, uint64_t* total);
+bool tky_crypto_file_digest(int fd, uint8_t* hash, uint64_t* total);
+const char* tky_rt_file_content_sig_with(const char* path, const char* memo_dir, TkyFileDigest digest);
 const char* tky_rt_file_content_sig(const char* path, const char* memo_dir);
 const char* tky_rt_dir_stats(const char* root);
 /* max_bytes >= 0 enforces size cap (0 evicts all regular files); max_bytes < 0 disables size cap. */

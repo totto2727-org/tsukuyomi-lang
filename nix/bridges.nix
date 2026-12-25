@@ -21,7 +21,7 @@ let
     let
       runtime = name == "tky-runtime";
       embedded = name == "tky-ibex-bridge";
-      tls = name == "tky-tls-bridge";
+      awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge" || name == "tky-wasmtime-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
       prefix = lib.optionalString runtime "crates/${name}/";
     in
@@ -44,16 +44,19 @@ let
       nativeBuildInputs = [
         clang
       ]
-      ++ lib.optionals tls [
+      ++ lib.optionals awsLc [
         cmake
         pkg-config
       ];
       dontUseCmakeConfigure = true;
       # Keep the static archives self-contained, matching Cargo's bundled features.
       preBuild =
-        lib.optionalString tls "unset AWS_LC_SYS_USE_SYSTEM"
+        lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM"
         + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
-      postPatch = lib.optionalString embedded ''
+      postPatch = lib.optionalString (name == "tky-wasmtime-bridge") ''
+        cp -R ${lib.cleanSource ../toolchain/crates/tky-crypto-bridge} ./crypto
+        substituteInPlace Cargo.toml --replace-fail '../tky-crypto-bridge' './crypto'
+      '' + lib.optionalString embedded ''
         cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
         chmod -R u+w runtime
         substituteInPlace runtime/Cargo.toml \
@@ -74,7 +77,7 @@ let
         install -m644 "$(find target -path '*/release/${lib.optionalString runtime "build/tky-runtime-*/out/"}${archive}' -print -quit)" "$out/lib/${archive}"
         ${lib.optionalString runtime ''cp ${prefix}csrc/* "$out/include/"''}
         ${lib.optionalString (
-          !runtime && name != "rust_helper"
+          !runtime && name != "rust_helper" && name != "tky-crypto-bridge"
         ) ''cp ${prefix}include/*.h "$out/include/"''}
         runHook postInstall
       '';
@@ -109,6 +112,7 @@ let
     sqlite = rust "tky-sqlite-bridge" "libtky_sqlite_bridge.a";
     uiLayout = rust "tky-ui-layout-bridge" "libtky_ui_layout_bridge.a";
     wasmtime = rust "tky-wasmtime-bridge" "libtky_wasmtime_bridge.a";
+    crypto = rust "tky-crypto-bridge" "libtky_crypto_bridge.a";
     tls = rust "tky-tls-bridge" "libtky_tls_bridge.a";
     clipboard = rust "tky-clipboard-bridge" "libtky_clipboard_bridge.a";
     unkernel = rust "tky-unkernel-bridge" "libtky_unkernel_bridge.a";

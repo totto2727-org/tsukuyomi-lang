@@ -465,6 +465,32 @@ pub async fn alloc_wasm_mut_buf_bytes<T: Send + 'static>(
     Ok(buf_ptr)
 }
 
+pub fn crypto_bytes<T: 'static>(
+    store: impl AsContext<Data = T>,
+    memory: Memory,
+    ptr: u32,
+) -> Result<Vec<u8>, BridgeError> {
+    let invalid = || BridgeError::runtime_trap("invalid crypto byte array");
+    if read_u32_le(store.as_context(), memory, offset(ptr, 8)?)? != TKY_OBJ_ARRAY {
+        return Err(invalid());
+    }
+    let len = read_u32_le(store.as_context(), memory, offset(ptr, 16)?)?;
+    let data = read_u32_le(store.as_context(), memory, offset(ptr, 24)?)?;
+    let end = offset(data, len.checked_mul(16).ok_or_else(invalid)?)?;
+    if end as usize > memory.data_size(store.as_context()) {
+        return Err(invalid());
+    }
+    (0..len)
+        .map(|i| {
+            let v = read_val(store.as_context(), memory, data + i * 16)?;
+            if v.tag != TKY_TAG_INT {
+                return Err(invalid());
+            }
+            u8::try_from(v.val).map_err(|_| invalid())
+        })
+        .collect()
+}
+
 pub async fn encode_i64_array<T: Send + 'static>(
     store: &mut StoreContextMut<'_, T>,
     rt: &TkyExports,

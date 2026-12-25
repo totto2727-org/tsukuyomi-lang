@@ -803,3 +803,7 @@ EXPORT(semaphore_acquire) U semaphore_acquire(U a0, U a1, L a2) {
 EXPORT(semaphore_release) void semaphore_release(U a0, L a1) {
   REJECT(semaphore_release);
 }
+// WASI Preview 2 supplies random bytes but no synchronous crypto provider.
+EXPORT(crypto_dispatch) Obj *crypto_dispatch(I op, Obj *a, Obj *b, Obj *c, I n) {
+  REJECT(crypto_dispatch);
+}

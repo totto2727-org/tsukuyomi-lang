@@ -1755,6 +1755,35 @@ fn add_fs_env_proc_imports(linker: &mut Linker<CoreHostState>) -> Result<(), Bri
     linker
         .func_wrap_async(
             "tky_host",
+            "crypto_dispatch",
+            |mut caller: Caller<'_, CoreHostState>, (op, a, b, c, n): (i64, i32, i32, i32, i64)| {
+                Box::new(async move {
+                    let rt = caller_rt(&caller)?;
+                    let bytes = |p| {
+                        crate::tky_abi::crypto_bytes(&caller, rt.memory, p as u32)
+                            .map_err(to_wasm_err)
+                    };
+                    let result =
+                        tky_crypto_bridge::dispatch(op, &bytes(a)?, &bytes(b)?, &bytes(c)?, n);
+                    if result.is_empty() && !matches!(op, 6 | 9 | 13 | 14) {
+                        return Err(wasmtime::Error::msg(
+                            "crypto_dispatch failed or unsupported",
+                        ));
+                    }
+                    let values: Vec<_> = result.into_iter().map(i64::from).collect();
+                    let mut ctx = wasmtime::AsContextMut::as_context_mut(&mut caller);
+                    encode_i64_array(&mut ctx, &rt, &values)
+                        .await
+                        .map(|ptr| ptr as i32)
+                        .map_err(to_wasm_err)
+                })
+            },
+        )
+        .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+
+    linker
+        .func_wrap_async(
+            "tky_host",
             "sys_random_bytes",
             |mut caller: Caller<'_, CoreHostState>, (count, out_ptr): (i64, i32)| {
                 Box::new(async move {

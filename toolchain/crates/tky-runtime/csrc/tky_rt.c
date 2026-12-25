@@ -7471,6 +7471,61 @@ const char* tky_rt_file_content_sig(const char* path, const char* memo_dir) {
     return tl_cache_sig_buf;
 }
 
+const char* tky_rt_file_content_sig_with(const char* path, const char* memo_dir, TkyFileDigest digest) {
+    tl_cache_sig_buf[0] = '\0';
+    if (!path || path[0] == '\0') return tl_cache_sig_buf;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return tl_cache_sig_buf;
+
+    char memo_path[4096];
+    bool has_memo = (memo_dir != NULL && memo_dir[0] != '\0');
+    if (has_memo) {
+        int written = snprintf(
+            memo_path,
+            sizeof(memo_path),
+            "%s/%llu_%llu_%" PRId64 "_%" PRId64 "_%" PRId64 ".sig",
+            memo_dir,
+            (unsigned long long)st.st_dev,
+            (unsigned long long)st.st_ino,
+            (int64_t)st.st_size,
+            tky_stat_mtime_sec(&st),
+            tky_stat_mtime_nsec(&st)
+        );
+        if (written > 0 && (size_t)written < sizeof(memo_path)) {
+            FILE* mf = fopen(memo_path, "rb");
+            if (mf) {
+                size_t nr = fread(tl_cache_sig_buf, 1, sizeof(tl_cache_sig_buf) - 1U, mf);
+                fclose(mf);
+                tl_cache_sig_buf[nr] = '\0';
+                if (nr > 0) return tl_cache_sig_buf;
+            }
+        } else {
+            has_memo = false;
+        }
+    }
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return tl_cache_sig_buf;
+    uint8_t hash[32];
+    uint64_t total = 0;
+    bool ok = digest(fd, hash, &total);
+    close(fd);
+    if (!ok) return tl_cache_sig_buf;
+    static const char digits[] = "0123456789abcdef";
+    char hex[65];
+    for (size_t i = 0; i < sizeof(hash); ++i) {
+        hex[2 * i] = digits[hash[i] >> 4];
+        hex[2 * i + 1] = digits[hash[i] & 15];
+    }
+    hex[64] = 0;
+    int sig_len = snprintf(tl_cache_sig_buf, sizeof(tl_cache_sig_buf), "%" PRIu64 ":%s", total, hex);
+    if (has_memo && sig_len > 0 && tky_mkdir_p_c(memo_dir)) {
+        char errbuf[256];
+        (void)tky_fs_write_bytes_atomic(memo_path, (const uint8_t*)tl_cache_sig_buf, (size_t)sig_len, errbuf, sizeof(errbuf));
+    }
+    return tl_cache_sig_buf;
+}
+
 static void tky_dir_stats_walk(const char* dir, int64_t* files_out, int64_t* bytes_out) {
     DIR* d = opendir(dir);
     if (!d) return;

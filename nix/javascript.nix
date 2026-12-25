@@ -46,7 +46,9 @@ let
 in
 {
   effect = runCommand "effect-4.1.5" { } (
-    unpack "effect" "4.1.5"
+    unpack "@noble/hashes" "2.0.1"
+      "sha512-XlOlEbQcE9fmuXxrVTXCTlG2nlRXa9Rj3rr5Ue/+tX+nmkgbX720YHh0VR3hBF9xDvwnb8D2shVGOwNx+ulArw=="
+    + unpack "effect" "4.1.5"
       "sha512-xyR20KhQI0vg2gD8ILUSQRTTESEYJ0JKdP+QD8J37xbwPTqXRxFM/l0+vUVD9fuSvoYruoTqyt33C4FZv1s4TQ=="
   );
   oxfmt =
