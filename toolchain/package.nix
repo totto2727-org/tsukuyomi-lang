@@ -1,7 +1,7 @@
 {
   lib,
   stdenv,
-  requireFile,
+  fetchurl,
   callPackage,
   clang,
   mold,
@@ -17,13 +17,13 @@
   commandBinaryen ? binaryen,
   effectJs ? (callPackage ../nix/javascript.nix { }).effect,
   python3,
-  # TODO: Use the immutable URL and mirror after both published digests match.
-  seedWasm ? requireFile {
-    # Local tsukuyomi-wasm 2d502e754185a0be327387cc1bc3f05f8d259f5d public/v/0.3.0-cm.883c7db61ad2/tky.wasm
+  seedWasm ? fetchurl {
     name = "tky-command.wasm";
-    meta.license = lib.licenses.mit;
-    message = "The Command is unpublished. Supply the verified local seed as described in BOOTSTRAP.md.";
-    hash = "sha256-w9/hgK5BfrCJ53wglz72v1dGjZEXfbdJBv1dvMWX3O0=";
+    urls = [
+      "https://tsukuyomi-wasm.totto2727.dev/v/0.3.0-cm.3766ae96f9e4/tky.wasm"
+      "https://raw.githubusercontent.com/totto2727-org/tsukuyomi-wasm/a897191a051368238ce5021a247286000e4fa4f5/public/v/0.3.0-cm.3766ae96f9e4/tky.wasm"
+    ];
+    hash = "sha256-kNK4qQJojhbguXp2slt505r10vXU9nF/ulORtY825go=";
   },
 }:
 let
