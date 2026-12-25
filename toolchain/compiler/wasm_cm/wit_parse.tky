@@ -1,0 +1,854 @@
+-- Generic WIT (WebAssembly Interface Types) parser and Canonical ABI layout resolver.
+-- Parses `package`, `interface`, `use`, `enum`, `record`, `variant`, `flags`, and `func`
+-- declarations so `wasm_cm` and `codegen_wasm` can emit Component Model imports and
+-- Canonical ABI marshalling trampolines from package-declared `.wit` contracts without
+-- any hardcoded domain interfaces.
+
+pub(all) record ParsedWitUse {
+  fromIface : String,
+  names : Array String
+}
+
+pub(all) record ParsedWitInterface {
+  name : String,
+  fullName : String,
+  uses : Array ParsedWitUse,
+  types : Array WitTypeDef,
+  funcs : Array WitFunc
+}
+
+pub(all) record ParsedWitPkg {
+  pkgId : String,
+  pkgVersion : String,
+  interfaces : Array ParsedWitInterface
+}
+
+-- ---- Tokenizer ----
+
+type WpTok =
+  | WtIdent String
+  | WtLBrace
+  | WtRBrace
+  | WtLParen
+  | WtRParen
+  | WtLAngle
+  | WtRAngle
+  | WtComma
+  | WtColon
+  | WtSemi
+  | WtDot
+  | WtSlash
+  | WtAt
+  | WtArrow
+  | WtEof
+
+fn wpIsAlpha : Int -> Bool
+fn wpIsAlpha b = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+fn wpIsDigit : Int -> Bool
+fn wpIsDigit b = b >= 48 && b <= 57
+
+fn wpIsIdentStart : Int -> Bool
+fn wpIsIdentStart b = wpIsAlpha b || b == 95 || b == 37
+
+fn wpIsIdentCont : Int -> Bool
+fn wpIsIdentCont b = wpIsAlpha b || wpIsDigit b || b == 95 || b == 45
+
+fn wpSkipWsAndComments : String -> Int -> Int -> Int
+fn wpSkipWsAndComments s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 32 || b == 9 || b == 10 || b == 13 then
+      wpSkipWsAndComments s (i + 1) n
+    else if b == 47 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 47 then
+      wpSkipLineComment s (i + 2) n
+    else if b == 47 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 42 then
+      wpSkipBlockComment s (i + 2) n 1
+    else i
+
+fn wpSkipLineComment : String -> Int -> Int -> Int
+fn wpSkipLineComment s i n =
+  if i >= n then n
+  else if @str.byteAtOr s i (-1) == 10 then wpSkipWsAndComments s (i + 1) n
+  else wpSkipLineComment s (i + 1) n
+
+fn wpSkipBlockComment : String -> Int -> Int -> Int -> Int
+fn wpSkipBlockComment s i n depth =
+  if i >= n || depth <= 0 then wpSkipWsAndComments s i n
+  else if @str.byteAtOr s i (-1) == 47 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 42 then
+    wpSkipBlockComment s (i + 2) n (depth + 1)
+  else if @str.byteAtOr s i (-1) == 42 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 47 then
+    wpSkipBlockComment s (i + 2) n (depth - 1)
+  else wpSkipBlockComment s (i + 1) n depth
+
+fn wpScanIdentEnd : String -> Int -> Int -> Int
+fn wpScanIdentEnd s i n =
+  if i >= n then n
+  else if wpIsIdentCont (@str.byteAtOr s i (-1)) then wpScanIdentEnd s (i + 1) n
+  else i
+
+fn wpTokenizeLoop : String -> Int -> Int -> MutableArray WpTok -> Result (Array WpTok) String with { Mut }
+fn wpTokenizeLoop s i0 n out =
+  let i = wpSkipWsAndComments s i0 n
+  if i >= n then
+    let _ = @mutableArray.push out WtEof
+    Ok (@mutableArray.toArray out)
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 123 then
+      let _ = @mutableArray.push out WtLBrace
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 125 then
+      let _ = @mutableArray.push out WtRBrace
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 40 then
+      let _ = @mutableArray.push out WtLParen
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 41 then
+      let _ = @mutableArray.push out WtRParen
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 60 then
+      let _ = @mutableArray.push out WtLAngle
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 62 then
+      let _ = @mutableArray.push out WtRAngle
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 44 then
+      let _ = @mutableArray.push out WtComma
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 58 then
+      let _ = @mutableArray.push out WtColon
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 59 then
+      let _ = @mutableArray.push out WtSemi
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 46 then
+      let _ = @mutableArray.push out WtDot
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 47 then
+      let _ = @mutableArray.push out WtSlash
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 64 then
+      let _ = @mutableArray.push out WtAt
+      wpTokenizeLoop s (i + 1) n out
+    else if b == 45 && i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 62 then
+      let _ = @mutableArray.push out WtArrow
+      wpTokenizeLoop s (i + 2) n out
+    else if wpIsIdentStart b || wpIsDigit b then
+      let endI = wpScanIdentEnd s (i + 1) n
+      let raw = @str.sliceClamped s i endI
+      let ident = if @str.startsWith raw "%" then @str.sliceClamped raw 1 (@str.len raw) else raw
+      let _ = @mutableArray.push out (WtIdent ident)
+      wpTokenizeLoop s endI n out
+    else
+      Err ("[TKY-WIT-PARSE-001] unexpected character byte " ++ @int.toString b ++ " in WIT file")
+
+fn wpPeek : Array WpTok -> Int -> WpTok
+fn wpPeek toks i =
+  if i >= 0 && i < @array.len toks then @array.at toks i else WtEof
+
+fn wpTokStr : WpTok -> String
+fn wpTokStr t =
+  match t with
+    | WtIdent s -> "'" ++ s ++ "'"
+    | WtLBrace -> "'{'"
+    | WtRBrace -> "'}'"
+    | WtLParen -> "'('"
+    | WtRParen -> "')'"
+    | WtLAngle -> "'<'"
+    | WtRAngle -> "'>'"
+    | WtComma -> "','"
+    | WtColon -> "':'"
+    | WtSemi -> "';'"
+    | WtDot -> "'.'"
+    | WtSlash -> "'/'"
+    | WtAt -> "'@'"
+    | WtArrow -> "'->'"
+    | WtEof -> "EOF"
+
+fn wpSkipBalancedBraces : Array WpTok -> Int -> Int -> Result Int String
+fn wpSkipBalancedBraces toks i depth =
+  match wpPeek toks i with
+    | WtEof -> Err "[TKY-WIT-PARSE-001] unclosed '{' in WIT file"
+    | WtLBrace -> wpSkipBalancedBraces toks (i + 1) (depth + 1)
+    | WtRBrace ->
+      if depth <= 1 then Ok (i + 1)
+      else wpSkipBalancedBraces toks (i + 1) (depth - 1)
+    | _ -> wpSkipBalancedBraces toks (i + 1) depth
+
+fn wpParseVersion : Array WpTok -> Int -> (String, Int)
+fn wpParseVersion toks i =
+  match wpPeek toks i with
+    | WtAt -> wpCollectVersionParts toks (i + 1) ""
+    | _ -> ("", i)
+
+fn wpCollectVersionParts : Array WpTok -> Int -> String -> (String, Int)
+fn wpCollectVersionParts toks i acc =
+  match wpPeek toks i with
+    | WtIdent s -> wpCollectVersionParts toks (i + 1) (acc ++ s)
+    | WtDot -> wpCollectVersionParts toks (i + 1) (acc ++ ".")
+    | _ -> (acc, i)
+
+fn wpParsePackageHeader : Array WpTok -> Int -> Result (String, String, Int) String
+fn wpParsePackageHeader toks i =
+  match wpPeek toks i with
+    | WtIdent kw ->
+      if kw != "package" then
+        Err ("[TKY-WIT-PARSE-001] expected 'package', got " ++ wpTokStr (wpPeek toks i))
+      else
+        match wpPeek toks (i + 1) with
+          | WtIdent ns ->
+            match wpPeek toks (i + 2) with
+              | WtColon ->
+                match wpPeek toks (i + 3) with
+                  | WtIdent pkg ->
+                    let (ver, nextI) = wpParseVersion toks (i + 4)
+                    match wpPeek toks nextI with
+                      | WtSemi -> Ok (ns ++ ":" ++ pkg, ver, nextI + 1)
+                      | _ -> Err ("[TKY-WIT-PARSE-001] expected ';' after package header, got " ++ wpTokStr (wpPeek toks nextI))
+                  | _ -> Err "[TKY-WIT-PARSE-001] expected package name after ':'"
+              | _ -> Err "[TKY-WIT-PARSE-001] expected ':' in package header"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected namespace after 'package'"
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected 'package' declaration, got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseType : Array WpTok -> Int -> Result (WitTy, Int) String with { Mut }
+fn wpParseType toks i =
+  match wpPeek toks i with
+    | WtIdent name ->
+      if name == "bool" then Ok (WitBool, i + 1)
+      else if name == "u8" then Ok (WitU8, i + 1)
+      else if name == "u16" then Ok (WitU16, i + 1)
+      else if name == "u32" then Ok (WitU32, i + 1)
+      else if name == "u64" then Ok (WitU64, i + 1)
+      else if name == "s8" then Ok (WitS8, i + 1)
+      else if name == "s16" then Ok (WitS16, i + 1)
+      else if name == "s32" then Ok (WitS32, i + 1)
+      else if name == "s64" then Ok (WitS64, i + 1)
+      else if name == "f32" then Ok (WitF32, i + 1)
+      else if name == "f64" then Ok (WitF64, i + 1)
+      else if name == "char" then Ok (WitChar, i + 1)
+      else if name == "string" then Ok (WitString, i + 1)
+      else if name == "list" then
+        match wpPeek toks (i + 1) with
+          | WtLAngle ->
+            match wpParseType toks (i + 2) with
+              | Err msg -> Err msg
+              | Ok pair ->
+                let (elemTy, j) = pair
+                match wpPeek toks j with
+                  | WtRAngle -> Ok (WitList elemTy, j + 1)
+                  | _ -> Err "[TKY-WIT-PARSE-001] expected '>' after list element type"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected '<' after 'list'"
+      else if name == "option" then
+        match wpPeek toks (i + 1) with
+          | WtLAngle ->
+            match wpParseType toks (i + 2) with
+              | Err msg -> Err msg
+              | Ok pair ->
+                let (innerTy, j) = pair
+                match wpPeek toks j with
+                  | WtRAngle -> Ok (WitOption innerTy, j + 1)
+                  | _ -> Err "[TKY-WIT-PARSE-001] expected '>' after option type"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected '<' after 'option'"
+      else if name == "result" then
+        match wpPeek toks (i + 1) with
+          | WtLAngle ->
+            let okRes =
+              match wpPeek toks (i + 2) with
+                | WtIdent under ->
+                  if under == "_" then Ok (WitNoTy, i + 3)
+                  else
+                    match wpParseType toks (i + 2) with
+                      | Err msg -> Err msg
+                      | Ok p ->
+                        let (okTy, nextJ) = p
+                        Ok (WitSomeTy okTy, nextJ)
+                | _ ->
+                  match wpParseType toks (i + 2) with
+                    | Err msg -> Err msg
+                    | Ok p ->
+                      let (okTy, nextJ) = p
+                      Ok (WitSomeTy okTy, nextJ)
+            match okRes with
+              | Err msg -> Err msg
+              | Ok okPair ->
+                let (okOpt, j0) = okPair
+                match wpPeek toks j0 with
+                  | WtRAngle -> Ok (WitResult okOpt WitNoTy, j0 + 1)
+                  | WtComma ->
+                    match wpParseType toks (j0 + 1) with
+                      | Err msg -> Err msg
+                      | Ok errPair ->
+                        let (errTy, j1) = errPair
+                        match wpPeek toks j1 with
+                          | WtRAngle -> Ok (WitResult okOpt (WitSomeTy errTy), j1 + 1)
+                          | _ -> Err "[TKY-WIT-PARSE-001] expected '>' after result error type"
+                  | _ -> Err "[TKY-WIT-PARSE-001] expected ',' or '>' in result type"
+          | _ -> Ok (WitResult WitNoTy WitNoTy, i + 1)
+      else if name == "tuple" then
+        match wpPeek toks (i + 1) with
+          | WtLAngle ->
+            match wpParseTypeList toks (i + 2) (@mutableArray.new ()) with
+              | Err msg -> Err msg
+              | Ok pair ->
+                let (elems, j) = pair
+                Ok (WitTuple elems, j)
+          | _ -> Err "[TKY-WIT-PARSE-001] expected '<' after 'tuple'"
+      else
+        Ok (WitNamed name, i + 1)
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected WIT type, got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseTypeList : Array WpTok -> Int -> MutableArray WitTy -> Result (Array WitTy, Int) String with { Mut }
+fn wpParseTypeList toks i out =
+  match wpParseType toks i with
+    | Err msg -> Err msg
+    | Ok pair ->
+      let (ty, j) = pair
+      let _ = @mutableArray.push out ty
+      match wpPeek toks j with
+        | WtComma -> wpParseTypeList toks (j + 1) out
+        | WtRAngle -> Ok (@mutableArray.toArray out, j + 1)
+        | _ -> Err "[TKY-WIT-PARSE-001] expected ',' or '>' in tuple type"
+
+fn wpParseEnumBody : Array WpTok -> Int -> MutableArray String -> Result (Array String, Int) String with { Mut }
+fn wpParseEnumBody toks i out =
+  match wpPeek toks i with
+    | WtRBrace -> Ok (@mutableArray.toArray out, i + 1)
+    | WtIdent caseName ->
+      let _ = @mutableArray.push out caseName
+      match wpPeek toks (i + 1) with
+        | WtComma -> wpParseEnumBody toks (i + 2) out
+        | WtRBrace -> Ok (@mutableArray.toArray out, i + 2)
+        | _ -> Err ("[TKY-WIT-PARSE-001] expected ',' or '}' in enum, got " ++ wpTokStr (wpPeek toks (i + 1)))
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected enum case name, got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseRecordBody : Array WpTok -> Int -> MutableArray WitField -> Result (Array WitField, Int) String with { Mut }
+fn wpParseRecordBody toks i out =
+  match wpPeek toks i with
+    | WtRBrace -> Ok (@mutableArray.toArray out, i + 1)
+    | WtIdent fname ->
+      match wpPeek toks (i + 1) with
+        | WtColon ->
+          match wpParseType toks (i + 2) with
+            | Err msg -> Err msg
+            | Ok pair ->
+              let (fty, j) = pair
+              let _ = @mutableArray.push out (WitField { name = fname, ty = fty })
+              match wpPeek toks j with
+                | WtComma -> wpParseRecordBody toks (j + 1) out
+                | WtRBrace -> Ok (@mutableArray.toArray out, j + 1)
+                | _ -> Err ("[TKY-WIT-PARSE-001] expected ',' or '}' in record, got " ++ wpTokStr (wpPeek toks j))
+        | _ -> Err "[TKY-WIT-PARSE-001] expected ':' after record field name"
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected record field name, got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseVariantBody : Array WpTok -> Int -> MutableArray WitVariantCase -> Result (Array WitVariantCase, Int) String with { Mut }
+fn wpParseVariantBody toks i out =
+  match wpPeek toks i with
+    | WtRBrace -> Ok (@mutableArray.toArray out, i + 1)
+    | WtIdent cname ->
+      let nextRes =
+        match wpPeek toks (i + 1) with
+          | WtLParen ->
+            match wpParseType toks (i + 2) with
+              | Err msg -> Err msg
+              | Ok pair ->
+                let (payloadTy, j) = pair
+                match wpPeek toks j with
+                  | WtRParen -> Ok (WitSomeTy payloadTy, j + 1)
+                  | _ -> Err "[TKY-WIT-PARSE-001] expected ')' after variant payload type"
+          | _ -> Ok (WitNoTy, i + 1)
+      match nextRes with
+        | Err msg -> Err msg
+        | Ok pair ->
+          let (payload, j) = pair
+          let _ = @mutableArray.push out (WitVariantCase { name = cname, payload = payload })
+          match wpPeek toks j with
+            | WtComma -> wpParseVariantBody toks (j + 1) out
+            | WtRBrace -> Ok (@mutableArray.toArray out, j + 1)
+            | _ -> Err ("[TKY-WIT-PARSE-001] expected ',' or '}' in variant, got " ++ wpTokStr (wpPeek toks j))
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected variant case name, got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseUseNames : Array WpTok -> Int -> MutableArray String -> Result (Array String, Int) String with { Mut }
+fn wpParseUseNames toks i out =
+  match wpPeek toks i with
+    | WtRBrace -> Ok (@mutableArray.toArray out, i + 1)
+    | WtIdent nm ->
+      let _ = @mutableArray.push out nm
+      match wpPeek toks (i + 1) with
+        | WtComma -> wpParseUseNames toks (i + 2) out
+        | WtRBrace -> Ok (@mutableArray.toArray out, i + 2)
+        | _ -> Err ("[TKY-WIT-PARSE-001] expected ',' or '}' in use list, got " ++ wpTokStr (wpPeek toks (i + 1)))
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected identifier in use list, got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseParams : Array WpTok -> Int -> MutableArray WitParam -> Result (Array WitParam, Int) String with { Mut }
+fn wpParseParams toks i out =
+  match wpPeek toks i with
+    | WtRParen -> Ok (@mutableArray.toArray out, i + 1)
+    | WtIdent pname ->
+      match wpPeek toks (i + 1) with
+        | WtColon ->
+          match wpParseType toks (i + 2) with
+            | Err msg -> Err msg
+            | Ok pair ->
+              let (pty, j) = pair
+              let _ = @mutableArray.push out (WitParam { name = pname, ty = pty })
+              match wpPeek toks j with
+                | WtComma -> wpParseParams toks (j + 1) out
+                | WtRParen -> Ok (@mutableArray.toArray out, j + 1)
+                | _ -> Err ("[TKY-WIT-PARSE-001] expected ',' or ')' in func params, got " ++ wpTokStr (wpPeek toks j))
+        | _ -> Err "[TKY-WIT-PARSE-001] expected ':' after parameter name"
+    | _ -> Err ("[TKY-WIT-PARSE-001] expected parameter name or ')', got " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseIfaceItems :
+  Array WpTok -> Int -> MutableArray ParsedWitUse -> MutableArray WitTypeDef -> MutableArray WitFunc ->
+  Result Int String with { Mut }
+fn wpParseIfaceItems toks i uses types funcs =
+  match wpPeek toks i with
+    | WtRBrace -> Ok (i + 1)
+    | WtIdent kw ->
+      if kw == "use" then
+        match wpPeek toks (i + 1) with
+          | WtIdent fromIface ->
+            match wpPeek toks (i + 2) with
+              | WtDot ->
+                match wpPeek toks (i + 3) with
+                  | WtLBrace ->
+                    match wpParseUseNames toks (i + 4) (@mutableArray.new ()) with
+                      | Err msg -> Err msg
+                      | Ok pair ->
+                        let (names, j) = pair
+                        let _ = @mutableArray.push uses (ParsedWitUse { fromIface = fromIface, names = names })
+                        let nextI =
+                          match wpPeek toks j with
+                            | WtSemi -> j + 1
+                            | _ -> j
+                        wpParseIfaceItems toks nextI uses types funcs
+                  | _ -> Err "[TKY-WIT-PARSE-001] expected '{' after 'use iface.'"
+              | _ -> Err "[TKY-WIT-PARSE-001] expected '.' after interface name in 'use'"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected interface name after 'use'"
+      else if kw == "enum" then
+        match wpPeek toks (i + 1) with
+          | WtIdent tname ->
+            match wpPeek toks (i + 2) with
+              | WtLBrace ->
+                match wpParseEnumBody toks (i + 3) (@mutableArray.new ()) with
+                  | Err msg -> Err msg
+                  | Ok pair ->
+                    let (cases, j) = pair
+                    let _ = @mutableArray.push types (WitEnumDef tname cases)
+                    wpParseIfaceItems toks j uses types funcs
+              | _ -> Err "[TKY-WIT-PARSE-001] expected '{' after enum name"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected enum name"
+      else if kw == "record" then
+        match wpPeek toks (i + 1) with
+          | WtIdent tname ->
+            match wpPeek toks (i + 2) with
+              | WtLBrace ->
+                match wpParseRecordBody toks (i + 3) (@mutableArray.new ()) with
+                  | Err msg -> Err msg
+                  | Ok pair ->
+                    let (fields, j) = pair
+                    let _ = @mutableArray.push types (WitRecordDef tname fields)
+                    wpParseIfaceItems toks j uses types funcs
+              | _ -> Err "[TKY-WIT-PARSE-001] expected '{' after record name"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected record name"
+      else if kw == "variant" then
+        match wpPeek toks (i + 1) with
+          | WtIdent tname ->
+            match wpPeek toks (i + 2) with
+              | WtLBrace ->
+                match wpParseVariantBody toks (i + 3) (@mutableArray.new ()) with
+                  | Err msg -> Err msg
+                  | Ok pair ->
+                    let (cases, j) = pair
+                    let _ = @mutableArray.push types (WitVariantDef tname cases)
+                    wpParseIfaceItems toks j uses types funcs
+              | _ -> Err "[TKY-WIT-PARSE-001] expected '{' after variant name"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected variant name"
+      else
+        match wpPeek toks (i + 1) with
+          | WtColon ->
+            match wpPeek toks (i + 2) with
+              | WtIdent fkw ->
+                if fkw != "func" then
+                  Err ("[TKY-WIT-PARSE-001] expected 'func' after '" ++ kw ++ ":', got '" ++ fkw ++ "'")
+                else
+                  match wpPeek toks (i + 3) with
+                    | WtLParen ->
+                      match wpParseParams toks (i + 4) (@mutableArray.new ()) with
+                        | Err msg -> Err msg
+                        | Ok pPair ->
+                          let (params, j0) = pPair
+                          let resPair =
+                            match wpPeek toks j0 with
+                              | WtArrow ->
+                                match wpParseType toks (j0 + 1) with
+                                  | Err msg -> Err msg
+                                  | Ok rPair ->
+                                    let (retTy, nextJ) = rPair
+                                    Ok (WitSomeTy retTy, nextJ)
+                              | _ -> Ok (WitNoTy, j0)
+                          match resPair with
+                            | Err msg -> Err msg
+                            | Ok rPair ->
+                              let (retOpt, j1) = rPair
+                              match wpPeek toks j1 with
+                                | WtSemi ->
+                                  let _ = @mutableArray.push funcs (WitFunc { name = kw, params = params, result = retOpt })
+                                  wpParseIfaceItems toks (j1 + 1) uses types funcs
+                                | _ -> Err ("[TKY-WIT-PARSE-001] expected ';' after func '" ++ kw ++ "'")
+                    | _ -> Err "[TKY-WIT-PARSE-001] expected '(' after 'func'"
+              | _ -> Err ("[TKY-WIT-PARSE-001] expected 'func' after '" ++ kw ++ ":'")
+          | _ -> Err ("[TKY-WIT-PARSE-001] unsupported item '" ++ kw ++ "' inside WIT interface")
+    | _ -> Err ("[TKY-WIT-PARSE-001] unexpected token in WIT interface: " ++ wpTokStr (wpPeek toks i))
+
+fn wpParseTopLevel : String -> String -> Array WpTok -> Int -> MutableArray ParsedWitInterface -> Result (Array ParsedWitInterface) String with { Mut }
+fn wpParseTopLevel pkgId pkgVer toks i out =
+  match wpPeek toks i with
+    | WtEof -> Ok (@mutableArray.toArray out)
+    | WtIdent kw ->
+      if kw == "interface" then
+        match wpPeek toks (i + 1) with
+          | WtIdent ifaceName ->
+            match wpPeek toks (i + 2) with
+              | WtLBrace ->
+                let uses = @mutableArray.new ()
+                let types = @mutableArray.new ()
+                let funcs = @mutableArray.new ()
+                match wpParseIfaceItems toks (i + 3) uses types funcs with
+                  | Err msg -> Err msg
+                  | Ok nextI ->
+                    let suffix = if @str.len pkgVer > 0 then "@" ++ pkgVer else ""
+                    let fullName = pkgId ++ "/" ++ ifaceName ++ suffix
+                    let _ = @mutableArray.push out (ParsedWitInterface {
+                      name = ifaceName,
+                      fullName = fullName,
+                      uses = @mutableArray.toArray uses,
+                      types = @mutableArray.toArray types,
+                      funcs = @mutableArray.toArray funcs
+                    })
+                    wpParseTopLevel pkgId pkgVer toks nextI out
+              | _ -> Err "[TKY-WIT-PARSE-001] expected '{' after interface name"
+          | _ -> Err "[TKY-WIT-PARSE-001] expected interface name"
+      else if kw == "world" then
+        match wpPeek toks (i + 2) with
+          | WtLBrace ->
+            match wpSkipBalancedBraces toks (i + 3) 1 with
+              | Err msg -> Err msg
+              | Ok nextI -> wpParseTopLevel pkgId pkgVer toks nextI out
+          | _ -> Err "[TKY-WIT-PARSE-001] expected '{' after world name"
+      else
+        Err ("[TKY-WIT-PARSE-001] unexpected top-level WIT declaration '" ++ kw ++ "'")
+    | _ -> Err ("[TKY-WIT-PARSE-001] unexpected top-level WIT token " ++ wpTokStr (wpPeek toks i))
+
+pub fn parseWitPackage : String -> Result ParsedWitPkg String
+pub fn parseWitPackage src =
+  @mut.withLocalMut (\() ->
+    match wpTokenizeLoop src 0 (@str.len src) (@mutableArray.new ()) with
+      | Err msg -> Err msg
+      | Ok toks ->
+        match wpParsePackageHeader toks 0 with
+          | Err msg -> Err msg
+          | Ok hdr ->
+            let (pkgId, pkgVer, nextI) = hdr
+            match wpParseTopLevel pkgId pkgVer toks nextI (@mutableArray.new ()) with
+              | Err msg -> Err msg
+              | Ok ifaces -> Ok (ParsedWitPkg { pkgId = pkgId, pkgVersion = pkgVer, interfaces = ifaces }))
+
+-- ---- Resolution & Canonical ABI Layout Helpers ----
+
+fn wpTypeDefName : WitTypeDef -> String
+fn wpTypeDefName td =
+  match td with
+    | WitRecordDef n _ -> n
+    | WitEnumDef n _ -> n
+    | WitVariantDef n _ -> n
+
+fn wpIndexIfaceTypes : Array WitTypeDef -> Int -> MutableMap String WitTypeDef -> Unit with { Mut }
+fn wpIndexIfaceTypes tds i out =
+  if i < 0 || i >= @array.len tds then ()
+  else
+    let td = @array.at tds i
+    let _ = @mutableMap.set out (wpTypeDefName td) td
+    wpIndexIfaceTypes tds (i + 1) out
+
+fn wpFindIfaceByName : Array ParsedWitInterface -> Int -> String -> Option ParsedWitInterface
+fn wpFindIfaceByName ifaces i name =
+  if i < 0 || i >= @array.len ifaces then None
+  else
+    let inf = @array.at ifaces i
+    if inf.name == name || inf.fullName == name then Some inf
+    else wpFindIfaceByName ifaces (i + 1) name
+
+fn wpAddUsedTypes : Array ParsedWitInterface -> Array ParsedWitUse -> Int -> MutableMap String WitTypeDef -> Unit with { Mut }
+fn wpAddUsedTypes ifaces uses i out =
+  if i < 0 || i >= @array.len uses then ()
+  else
+    let u = @array.at uses i
+    let _ =
+      match wpFindIfaceByName ifaces 0 u.fromIface with
+        | Some dep ->
+          let depMap = @mutableMap.new ()
+          let _ = wpIndexIfaceTypes dep.types 0 depMap
+          wpCopyUsedNames depMap u.names 0 out
+        | None -> ()
+    wpAddUsedTypes ifaces uses (i + 1) out
+
+fn wpCopyUsedNames : MutableMap String WitTypeDef -> Array String -> Int -> MutableMap String WitTypeDef -> Unit with { Mut }
+fn wpCopyUsedNames src names i dst =
+  if i < 0 || i >= @array.len names then ()
+  else
+    let nm = @array.at names i
+    let _ =
+      if @mutableMap.has src nm then
+        @mutableMap.set dst nm (@mutableMap.getOr src nm (WitEnumDef "" (@array.empty ())))
+      else ()
+    wpCopyUsedNames src names (i + 1) dst
+
+pub fn buildWitTypeEnv : ParsedWitPkg -> ParsedWitInterface -> Map String WitTypeDef
+pub fn buildWitTypeEnv pkg iface =
+  @mut.withLocalMut (\() ->
+    let out = @mutableMap.new ()
+    let _ = wpAddUsedTypes pkg.interfaces iface.uses 0 out
+    let _ = wpIndexIfaceTypes iface.types 0 out
+    @mutableMap.toMap out)
+
+fn wpFindFuncInIface : Array WitFunc -> Int -> String -> Option WitFunc
+fn wpFindFuncInIface funcs i sym =
+  if i < 0 || i >= @array.len funcs then None
+  else
+    let f = @array.at funcs i
+    if f.name == sym then Some f
+    else wpFindFuncInIface funcs (i + 1) sym
+
+fn wpFindWitFuncInPkg : ParsedWitPkg -> String -> String -> Option (ParsedWitPkg, ParsedWitInterface, WitFunc, Map String WitTypeDef)
+fn wpFindWitFuncInPkg pkg modName sym =
+  match wpFindIfaceByName pkg.interfaces 0 modName with
+    | None -> None
+    | Some iface ->
+      match wpFindFuncInIface iface.funcs 0 sym with
+        | None -> None
+        | Some wf -> Some (pkg, iface, wf, buildWitTypeEnv pkg iface)
+
+pub fn findWitFunc : Array ParsedWitPkg -> String -> String -> Option (ParsedWitPkg, ParsedWitInterface, WitFunc, Map String WitTypeDef)
+pub fn findWitFunc pkgs modName sym =
+  wpFindWitFuncLoop pkgs 0 modName sym
+
+fn wpFindWitFuncLoop : Array ParsedWitPkg -> Int -> String -> String -> Option (ParsedWitPkg, ParsedWitInterface, WitFunc, Map String WitTypeDef)
+fn wpFindWitFuncLoop pkgs i modName sym =
+  if i < 0 || i >= @array.len pkgs then None
+  else
+    match wpFindWitFuncInPkg (@array.at pkgs i) modName sym with
+      | Some hit -> Some hit
+      | None -> wpFindWitFuncLoop pkgs (i + 1) modName sym
+
+pub fn findWitInterface : Array ParsedWitPkg -> String -> Option (ParsedWitPkg, ParsedWitInterface)
+pub fn findWitInterface pkgs modName =
+  wpFindWitIfaceLoop pkgs 0 modName
+
+fn wpFindWitIfaceLoop : Array ParsedWitPkg -> Int -> String -> Option (ParsedWitPkg, ParsedWitInterface)
+fn wpFindWitIfaceLoop pkgs i modName =
+  if i < 0 || i >= @array.len pkgs then None
+  else
+    let pkg = @array.at pkgs i
+    match wpFindIfaceByName pkg.interfaces 0 modName with
+      | Some iface -> Some (pkg, iface)
+      | None -> wpFindWitIfaceLoop pkgs (i + 1) modName
+
+fn wpMaxInt : Int -> Int -> Int
+fn wpMaxInt a b = if a > b then a else b
+
+pub fn witLayoutOf : Map String WitTypeDef -> WitTy -> CabiLayout
+pub fn witLayoutOf env ty =
+  @mut.withLocalMut (\() -> witLayoutOfMut env ty 0)
+
+fn witLayoutOfMut : Map String WitTypeDef -> WitTy -> Int -> CabiLayout with { Mut }
+fn witLayoutOfMut env ty depth =
+  if depth > 16 then CabiLayout { size = 4, align = 4, flatCount = 1, needsRetPtr = false }
+  else
+    match ty with
+      | WitBool -> cabiLayoutPrimitive CmBool
+      | WitU8 -> cabiLayoutPrimitive CmU8
+      | WitS8 -> cabiLayoutPrimitive CmS8
+      | WitU16 -> cabiLayoutPrimitive CmU16
+      | WitS16 -> cabiLayoutPrimitive CmS16
+      | WitU32 -> cabiLayoutPrimitive CmU32
+      | WitS32 -> cabiLayoutPrimitive CmS32
+      | WitU64 -> cabiLayoutPrimitive CmU64
+      | WitS64 -> cabiLayoutPrimitive CmS64
+      | WitF32 -> cabiLayoutPrimitive CmF32
+      | WitF64 -> cabiLayoutPrimitive CmF64
+      | WitChar -> cabiLayoutPrimitive CmU32
+      | WitString -> cabiLayoutPrimitive CmString
+      | WitList _ -> CabiLayout { size = 8, align = 4, flatCount = 2, needsRetPtr = true }
+      | WitOption inner ->
+        let innerLay = witLayoutOfMut env inner (depth + 1)
+        let vl = cabiLayoutVariant (@array.fromList [CabiLayout { size = 0, align = 1, flatCount = 0, needsRetPtr = false }, innerLay])
+        let fc = 1 + innerLay.flatCount
+        CabiLayout { size = vl.totalSize, align = vl.align, flatCount = fc, needsRetPtr = fc > 1 }
+      | WitResult okOpt errOpt ->
+        let okLay =
+          match okOpt with
+            | WitNoTy -> CabiLayout { size = 0, align = 1, flatCount = 0, needsRetPtr = false }
+            | WitSomeTy t -> witLayoutOfMut env t (depth + 1)
+        let errLay =
+          match errOpt with
+            | WitNoTy -> CabiLayout { size = 0, align = 1, flatCount = 0, needsRetPtr = false }
+            | WitSomeTy t -> witLayoutOfMut env t (depth + 1)
+        let vl = cabiLayoutResult okLay errLay
+        let fc = 1 + wpMaxInt okLay.flatCount errLay.flatCount
+        CabiLayout { size = vl.totalSize, align = vl.align, flatCount = fc, needsRetPtr = fc > 1 }
+      | WitTuple elems ->
+        let pairs = @mutableArray.new ()
+        let _ = wpTupleLayoutPairs env elems 0 (depth + 1) pairs
+        let (_, lay) = cabiLayoutRecord (@mutableArray.toArray pairs)
+        lay
+      | WitNamed nm ->
+        match @map.getOpt env nm with
+          | None -> CabiLayout { size = 4, align = 4, flatCount = 1, needsRetPtr = false }
+          | Some td ->
+            match td with
+              | WitEnumDef _ cases ->
+                let n = @array.len cases
+                let sz = if n <= 256 then 1 else if n <= 65536 then 2 else 4
+                CabiLayout { size = sz, align = sz, flatCount = 1, needsRetPtr = false }
+              | WitRecordDef _ fields ->
+                let pairs = @mutableArray.new ()
+                let _ = wpRecordLayoutPairs env fields 0 (depth + 1) pairs
+                let (_, lay) = cabiLayoutRecord (@mutableArray.toArray pairs)
+                lay
+              | WitVariantDef _ cases ->
+                let lays = @mutableArray.new ()
+                let _ = wpVariantCaseLayouts env cases 0 (depth + 1) lays
+                let layArr = @mutableArray.toArray lays
+                let vl = cabiLayoutVariant layArr
+                let maxFlat = wpMaxFlatCount layArr 0 0
+                let fc = 1 + maxFlat
+                CabiLayout { size = vl.totalSize, align = vl.align, flatCount = fc, needsRetPtr = fc > 1 }
+
+fn wpMaxFlatCount : Array CabiLayout -> Int -> Int -> Int
+fn wpMaxFlatCount xs i best =
+  if i < 0 || i >= @array.len xs then best
+  else wpMaxFlatCount xs (i + 1) (wpMaxInt best (@array.at xs i).flatCount)
+
+fn wpTupleLayoutPairs : Map String WitTypeDef -> Array WitTy -> Int -> Int -> MutableArray (String, CabiLayout) -> Unit with { Mut }
+fn wpTupleLayoutPairs env elems i depth out =
+  if i < 0 || i >= @array.len elems then ()
+  else
+    let _ = @mutableArray.push out (@int.toString i, witLayoutOfMut env (@array.at elems i) depth)
+    wpTupleLayoutPairs env elems (i + 1) depth out
+
+fn wpRecordLayoutPairs : Map String WitTypeDef -> Array WitField -> Int -> Int -> MutableArray (String, CabiLayout) -> Unit with { Mut }
+fn wpRecordLayoutPairs env fields i depth out =
+  if i < 0 || i >= @array.len fields then ()
+  else
+    let f = @array.at fields i
+    let _ = @mutableArray.push out (f.name, witLayoutOfMut env f.ty depth)
+    wpRecordLayoutPairs env fields (i + 1) depth out
+
+fn wpVariantCaseLayouts : Map String WitTypeDef -> Array WitVariantCase -> Int -> Int -> MutableArray CabiLayout -> Unit with { Mut }
+fn wpVariantCaseLayouts env cases i depth out =
+  if i < 0 || i >= @array.len cases then ()
+  else
+    let c = @array.at cases i
+    let lay =
+      match c.payload with
+        | WitNoTy -> CabiLayout { size = 0, align = 1, flatCount = 0, needsRetPtr = false }
+        | WitSomeTy t -> witLayoutOfMut env t depth
+    let _ = @mutableArray.push out lay
+    wpVariantCaseLayouts env cases (i + 1) depth out
+
+pub fn witTypeNeedsMemory : Map String WitTypeDef -> WitTy -> Bool
+pub fn witTypeNeedsMemory env ty =
+  witTypeNeedsMemoryDepth env ty 0
+
+fn witTypeNeedsMemoryDepth : Map String WitTypeDef -> WitTy -> Int -> Bool
+fn witTypeNeedsMemoryDepth env ty depth =
+  if depth > 16 then false
+  else
+    match ty with
+      | WitString -> true
+      | WitList _ -> true
+      | WitOption inner -> witTypeNeedsMemoryDepth env inner (depth + 1)
+      | WitResult okOpt errOpt ->
+        let okM =
+          match okOpt with
+            | WitNoTy -> false
+            | WitSomeTy t -> witTypeNeedsMemoryDepth env t (depth + 1)
+        let errM =
+          match errOpt with
+            | WitNoTy -> false
+            | WitSomeTy t -> witTypeNeedsMemoryDepth env t (depth + 1)
+        okM || errM
+      | WitTuple elems -> wpAnyTyNeedsMem env elems 0 (depth + 1)
+      | WitNamed nm ->
+        match @map.getOpt env nm with
+          | None -> false
+          | Some td ->
+            match td with
+              | WitEnumDef _ _ -> false
+              | WitRecordDef _ fields -> wpAnyFieldNeedsMem env fields 0 (depth + 1)
+              | WitVariantDef _ cases -> wpAnyCaseNeedsMem env cases 0 (depth + 1)
+      | _ -> false
+
+fn wpAnyTyNeedsMem : Map String WitTypeDef -> Array WitTy -> Int -> Int -> Bool
+fn wpAnyTyNeedsMem env xs i depth =
+  if i < 0 || i >= @array.len xs then false
+  else witTypeNeedsMemoryDepth env (@array.at xs i) depth || wpAnyTyNeedsMem env xs (i + 1) depth
+
+fn wpAnyFieldNeedsMem : Map String WitTypeDef -> Array WitField -> Int -> Int -> Bool
+fn wpAnyFieldNeedsMem env xs i depth =
+  if i < 0 || i >= @array.len xs then false
+  else witTypeNeedsMemoryDepth env (@array.at xs i).ty depth || wpAnyFieldNeedsMem env xs (i + 1) depth
+
+fn wpAnyCaseNeedsMem : Map String WitTypeDef -> Array WitVariantCase -> Int -> Int -> Bool
+fn wpAnyCaseNeedsMem env xs i depth =
+  if i < 0 || i >= @array.len xs then false
+  else
+    let m =
+      match (@array.at xs i).payload with
+        | WitNoTy -> false
+        | WitSomeTy t -> witTypeNeedsMemoryDepth env t depth
+    m || wpAnyCaseNeedsMem env xs (i + 1) depth
+
+pub fn witFuncIsIndirectResult : Map String WitTypeDef -> WitFunc -> Bool
+pub fn witFuncIsIndirectResult env wf =
+  match wf.result with
+    | WitNoTy -> false
+    | WitSomeTy ty -> (witLayoutOf env ty).flatCount > 1
+
+pub fn witFuncNeedsRealloc : Map String WitTypeDef -> WitFunc -> Bool
+pub fn witFuncNeedsRealloc env wf =
+  match wf.result with
+    | WitNoTy -> false
+    | WitSomeTy ty -> witTypeNeedsMemory env ty
+
+pub fn witFuncFlatParamCount : Map String WitTypeDef -> WitFunc -> Int
+pub fn witFuncFlatParamCount env wf =
+  wpSumParamFlats env wf.params 0 0
+
+fn wpSumParamFlats : Map String WitTypeDef -> Array WitParam -> Int -> Int -> Int
+fn wpSumParamFlats env ps i acc =
+  if i < 0 || i >= @array.len ps then acc
+  else wpSumParamFlats env ps (i + 1) (acc + (witLayoutOf env (@array.at ps i).ty).flatCount)
+
+-- Returns 0=direct, 1=indirect (memory only), 2=dynamic (memory + realloc).
+pub fn witFuncCanonOptsKind : Map String WitTypeDef -> WitFunc -> Int
+pub fn witFuncCanonOptsKind env wf =
+  if witFuncNeedsRealloc env wf then 2
+  else
+    let paramNeedsMem = wpAnyParamNeedsMem env wf.params 0
+    let retNeedsMem =
+      match wf.result with
+        | WitNoTy -> false
+        | WitSomeTy ty -> witTypeNeedsMemory env ty
+    let indirectRet = witFuncIsIndirectResult env wf
+    let indirectParams = witFuncFlatParamCount env wf > 16
+    if paramNeedsMem || retNeedsMem || indirectRet || indirectParams then 1
+    else 0
+
+fn wpAnyParamNeedsMem : Map String WitTypeDef -> Array WitParam -> Int -> Bool
+fn wpAnyParamNeedsMem env ps i =
+  if i < 0 || i >= @array.len ps then false
+  else witTypeNeedsMemory env (@array.at ps i).ty || wpAnyParamNeedsMem env ps (i + 1)

@@ -14,6 +14,8 @@
   fsl-testgen ? callPackage ../nix/packages/fsl-testgen.nix { },
   ael ? callPackage ../nix/packages/ael.nix { },
   wasm-tools,
+  wac-cli,
+  wasmComponents ? callPackage ../nix/wasm-components.nix { },
   commandBinaryen ? binaryen,
   effectJs ? (callPackage ../nix/javascript.nix { }).effect,
   nodejs,
@@ -70,6 +72,7 @@ let
       zip
       binaryen
       wasmtime
+      wac-cli
       fsl
       fsl-testgen
       ael
@@ -84,6 +87,7 @@ let
     export TKY_RT_INCLUDE_DIR="${bridgeBundle}/include"
     export TKY_RT_LIB_PATH="$TKY_NATIVE_LIB_DIR/libtky_rt.a"
     export TKY_FIBER_STACK_KB=65536
+    export TKY_JOBS="''${TKY_JOBS:-''${NIX_BUILD_CORES:-1}}"
     export TKY_WASM_OPT="${binaryen}/bin/wasm-opt"
     export TKY_REPO_ROOT="$PWD"
 
@@ -202,6 +206,9 @@ stdenv.mkDerivation {
         --set-default TKY_WASMTIME "${wasmtime}/bin/wasmtime" \
         --set-default TKY_EFFECT_ENTRY "${effectJs}/node_modules/effect/dist/index.js" \
         --set-default TKY_WASM_OPT "${binaryen}/bin/wasm-opt" \
+        --set-default TKY_WAC "${wac-cli}/bin/wac" \
+        --set-default TKY_WASM_COMPONENT_DIR "${wasmComponents}" \
+        --set-default TKY_WASM_COMPONENT_MANIFEST "${wasmComponents}/manifest.sha256" \
         --set-default TKY_FSLC "${fsl}/bin/fslc" \
         --prefix PATH : "$out/bin:${toolPath}" \
         --set-default TKY_STD_DIR "$share/std" \
@@ -219,7 +226,7 @@ stdenv.mkDerivation {
   '';
 
   passthru = {
-    inherit bridgeBundle nativeTools seedWasm;
+    inherit bridgeBundle nativeTools seedWasm wasmComponents;
     bridges = bridgeBundle.passthru;
   };
   meta = {

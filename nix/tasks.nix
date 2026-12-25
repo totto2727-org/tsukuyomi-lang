@@ -2,6 +2,7 @@
 let
   inherit (pkgs) lib;
   bridges = pkgs.tsukuyomi.bridgeBundle;
+  wasmComponents = pkgs.wasmComponents;
   darwin = pkgs.stdenv.hostPlatform.isDarwin;
   # The shell supplies inputs only. Never interpolate tsukuyomi, a demo or
   # the release bundle into a shell hook or a workspace launcher.
@@ -17,6 +18,9 @@ let
     TKY_ROLLDOWN = "${js.rolldownCli}/bin/rolldown";
     TKY_WASM_OPT = "${pkgs.wasm-opt}/bin/wasm-opt";
     TKY_WASMTIME = "${pkgs.wasmtime}/bin/wasmtime";
+    TKY_WAC = "${pkgs.wac-cli}/bin/wac";
+    TKY_WASM_COMPONENT_DIR = "${wasmComponents}";
+    TKY_WASM_COMPONENT_MANIFEST = "${wasmComponents}/manifest.sha256";
     TKY_IBEX_BRIDGE_DIR = "${bridges}";
     TKY_IBEX_SOURCE = "${bridges.ibexSource}";
     TKY_NATIVE_LIB_DIR = "${bridges}/lib";
@@ -32,8 +36,8 @@ let
       export TKY_BIN="$PWD/toolchain/_build/bin/tky"
     '';
     packages = common.packages ++ (with pkgs; [
-      bridges clang libiconv rustc cargo clippy rustfmt cmake pkg-config
-      wasmtime wasm-opt wasm-tools fsl fsl-testgen go python3 coreutils gzip zstd.bin
+      bridges clang libiconv rustc cargo lld clippy rustfmt cmake pkg-config
+      wasmtime wasm-opt wasm-tools wac-cli fsl fsl-testgen go python3 coreutils gzip zstd.bin
     ]) ++ lib.optional (!darwin) pkgs.mold;
   };
   ci = native // {

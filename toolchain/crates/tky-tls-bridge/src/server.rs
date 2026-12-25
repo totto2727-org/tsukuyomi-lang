@@ -24,20 +24,48 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::TcpListener;
 #[cfg(not(target_os = "linux"))]
 use tokio::sync::mpsc;
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::{Semaphore, TryAcquireError, oneshot, watch};
 
 use crate::h2_guard::Http2HardeningConfig;
 use crate::security::{BridgeError, ErrorKind};
 use crate::tls_roots::build_server_config;
 
-const MAX_CONNECTIONS_PER_WORKER: usize = 128;
-const MAX_ACTIVE_PER_WORKER: usize = 64;
-const MAX_QUEUED_PER_WORKER: usize = 64;
+const MAX_CONNECTIONS_PER_WORKER: usize = 1024;
+const MIN_ACTIVE_PER_WORKER: usize = 1024;
+const MIN_QUEUED_PER_WORKER: usize = 2048;
+const MAX_ACTIVE_PER_WORKER_CAP: usize = 65_536;
+const MAX_QUEUED_PER_WORKER_CAP: usize = 131_072;
+const ACTIVE_PER_STREAM_MULTIPLIER: usize = 8;
+const QUEUED_PER_STREAM_MULTIPLIER: usize = 16;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT_SECS: u16 = 10;
 const H2_INITIAL_STREAM_WINDOW_BYTES: i32 = 2 * 1024 * 1024;
 const H2_INITIAL_CONN_WINDOW_BYTES: i32 = 4 * 1024 * 1024;
 const LISTEN_BACKLOG: i32 = 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct WorkerLimits {
+    max_active: usize,
+    max_queued: usize,
+}
+
+impl WorkerLimits {
+    fn for_h2_config(h2_cfg: &Http2HardeningConfig) -> Self {
+        let streams = h2_cfg.max_concurrent_streams as usize;
+        let max_active = streams
+            .saturating_mul(ACTIVE_PER_STREAM_MULTIPLIER)
+            .clamp(MIN_ACTIVE_PER_WORKER, MAX_ACTIVE_PER_WORKER_CAP);
+        let max_queued = streams
+            .saturating_mul(QUEUED_PER_STREAM_MULTIPLIER)
+            .clamp(MIN_QUEUED_PER_WORKER, MAX_QUEUED_PER_WORKER_CAP)
+            .max(max_active);
+        Self {
+            max_active,
+            max_queued,
+        }
+    }
+}
 
 fn srv_err(msg: impl Into<String>) -> BridgeError {
     BridgeError::new(ErrorKind::ServerError, msg)
@@ -136,22 +164,32 @@ struct WorkerQueue {
     incoming: Mutex<VecDeque<RawPolledRequest>>,
     cv: Condvar,
     in_flight: Mutex<HashMap<u64, oneshot::Sender<RawServerRespond>>>,
-    request_slots: Semaphore,
+    overload_slots: Semaphore,
+    request_slots: Arc<Semaphore>,
+    max_queued: usize,
+    #[cfg(test)]
+    max_active: usize,
     requests_served: AtomicU64,
 }
 
 impl WorkerQueue {
-    fn new() -> Self {
+    fn new(limits: WorkerLimits) -> Self {
         Self {
             incoming: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
             in_flight: Mutex::new(HashMap::new()),
-            request_slots: Semaphore::new(MAX_ACTIVE_PER_WORKER),
+            overload_slots: Semaphore::new(limits.max_queued),
+            request_slots: Arc::new(Semaphore::new(limits.max_active)),
+            max_queued: limits.max_queued,
+            #[cfg(test)]
+            max_active: limits.max_active,
             requests_served: AtomicU64::new(0),
         }
     }
 
     fn clear_and_wake(&self) {
+        self.overload_slots.close();
+        self.request_slots.close();
         if let Ok(mut q) = self.incoming.lock() {
             q.clear();
             self.cv.notify_all();
@@ -349,8 +387,25 @@ async fn handle_request(
             b"header limit exceeded".to_vec(),
         ));
     }
-    let Ok(_slot) = worker.request_slots.try_acquire() else {
+    if state.closed.load(Ordering::Acquire) {
         return Ok(Response::new(StatusCode::SERVICE_UNAVAILABLE));
+    }
+    let Ok(_overload_slot) = worker.overload_slots.try_acquire() else {
+        return Ok(Response::new(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let _active_slot = match worker.request_slots.try_acquire() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::Closed) => {
+            return Ok(Response::new(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        Err(TryAcquireError::NoPermits) => {
+            match tokio::time::timeout(REQUEST_TIMEOUT, worker.request_slots.acquire()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) | Err(_) => {
+                    return Ok(Response::new(StatusCode::SERVICE_UNAVAILABLE));
+                }
+            }
+        }
     };
     let body = match read_body_limited(&mut req).await {
         Ok(b) => b,
@@ -381,7 +436,7 @@ async fn handle_request(
         let Ok(mut q) = worker.incoming.lock() else {
             return Ok(Response::new(StatusCode::SERVICE_UNAVAILABLE));
         };
-        if state.closed.load(Ordering::Acquire) || q.len() >= MAX_QUEUED_PER_WORKER {
+        if state.closed.load(Ordering::Acquire) || q.len() >= worker.max_queued {
             return Ok(Response::new(StatusCode::SERVICE_UNAVAILABLE));
         }
         let Ok(mut pending) = worker.in_flight.lock() else {
@@ -399,7 +454,7 @@ async fn handle_request(
         });
         worker.cv.notify_one();
     }
-    match tokio::time::timeout(Duration::from_secs(30), rx).await {
+    match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
         Ok(Ok(reply)) => Ok(build_response(
             StatusCode::from_u16(reply.status).unwrap_or(StatusCode::OK),
             &reply.headers,
@@ -691,11 +746,12 @@ pub fn start_loopback_server(req: ServerStartRequest) -> Result<ServerStartRespo
         }
     };
     let num_workers = resolve_worker_count(req.workers);
+    let limits = WorkerLimits::for_h2_config(&h2_cfg);
     let (actual_port, accepts) = build_worker_accepts(bind_ip, req.port, num_workers)?;
     let (shutdown_tx, _) = watch::channel(false);
     let state = Arc::new(SharedServerState {
         h2_cfg,
-        workers: (0..num_workers).map(|_| WorkerQueue::new()).collect(),
+        workers: (0..num_workers).map(|_| WorkerQueue::new(limits)).collect(),
         next_req_seq: AtomicU64::new(1),
         closed: AtomicBool::new(false),
         accepted_connections: AtomicU64::new(0),
@@ -851,7 +907,7 @@ pub(crate) fn test_with_saturated_worker<F: FnOnce()>(
     let worker = &state.workers[worker_id];
     if fill_queue {
         let mut q = worker.incoming.lock().unwrap();
-        for _ in 0..MAX_QUEUED_PER_WORKER {
+        for _ in 0..worker.max_queued {
             q.push_back(RawPolledRequest::empty());
         }
         drop(q);
@@ -859,11 +915,30 @@ pub(crate) fn test_with_saturated_worker<F: FnOnce()>(
         worker.incoming.lock().unwrap().clear();
     } else {
         let _permits = worker
-            .request_slots
-            .try_acquire_many(MAX_ACTIVE_PER_WORKER as u32)
+            .overload_slots
+            .try_acquire_many(worker.max_queued as u32)
             .unwrap();
         f();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_worker_limits(handle: i64, worker_id: usize) -> (usize, usize) {
+    let state = get_server_state(handle).unwrap();
+    let worker = &state.workers[worker_id];
+    (worker.max_active, worker.max_queued)
+}
+
+#[cfg(test)]
+pub(crate) fn test_acquire_all_active_slots(
+    handle: i64,
+    worker_id: usize,
+) -> tokio::sync::OwnedSemaphorePermit {
+    let state = get_server_state(handle).unwrap();
+    let worker = &state.workers[worker_id];
+    Arc::clone(&worker.request_slots)
+        .try_acquire_many_owned(worker.max_active as u32)
+        .unwrap()
 }
 
 #[cfg(test)]

@@ -1,0 +1,945 @@
+-- Unified Canvas/Media rendering capability, pure-.tky PNG codec, and deterministic
+-- headless/recording layers (@ui).
+--
+-- Application code depends strictly on `CanvasMediaHost` via `Effect.provide` (DI)
+-- with zero `if isBrowser` environment branches:
+--   - Generic (target-independent): `LayerOffscreen` (unified across native
+--     `tky-ui-layout-bridge`, `wasm-cm` `image.component.wasm` via `wac plug`, and
+--     `wasm-jspi` 0-import `image.core.wasm` -- 0 bytes bundled when unused) and
+--     `LayerMemory` (`LayerMemoryRecorded`).
+--   - Runtime-specific: `std/ui_web.LayerWebCanvas` (0 bytes Rust/Skia/image.core.wasm),
+--     `std/ui_desktop.LayerMacosCanvas` (macOS AppKit CGContext), and optional
+--     `std/ui_web.layerJsHostOffscreen` helper for explicit JS host adapter injection.
+
+pub(all) type MediaOutputFormat =
+  | MediaRgba8
+  | MediaPng
+
+pub fn mediaFormatToInt : MediaOutputFormat -> Int
+pub fn mediaFormatToInt fmt =
+  match fmt with
+    | MediaRgba8 -> 0
+    | MediaPng -> 1
+
+pub fn intToMediaFormat : Int -> MediaOutputFormat
+pub fn intToMediaFormat code =
+  if code == 1 then MediaPng else MediaRgba8
+
+pub(all) record MediaImageData {
+  midWidth : Int,
+  midHeight : Int,
+  midFormat : MediaOutputFormat,
+  midBytes : Array Int
+}
+
+pub(all) record SvgRenderOptions {
+  sroWidth : Int,
+  sroHeight : Int,
+  sroScale : F64,
+  sroFormat : MediaOutputFormat,
+  sroFontBytes : Array (Array Int)
+}
+
+pub fn defaultSvgRenderOptions : Int -> Int -> MediaOutputFormat -> SvgRenderOptions
+pub fn defaultSvgRenderOptions w h fmt =
+  SvgRenderOptions {
+    sroWidth = @core.maxInt 1 w,
+    sroHeight = @core.maxInt 1 h,
+    sroScale = 1.0,
+    sroFormat = fmt,
+    sroFontBytes = @array.empty ()
+  }
+
+pub fn svgRenderWithScale : F64 -> SvgRenderOptions -> SvgRenderOptions
+pub fn svgRenderWithScale scale opts =
+  let safe = if @f64.isFinite scale && scale > 0.0 then scale else 1.0
+  SvgRenderOptions {
+    sroWidth = opts.sroWidth,
+    sroHeight = opts.sroHeight,
+    sroScale = safe,
+    sroFormat = opts.sroFormat,
+    sroFontBytes = opts.sroFontBytes
+  }
+
+pub fn svgRenderWithFonts : Array (Array Int) -> SvgRenderOptions -> SvgRenderOptions
+pub fn svgRenderWithFonts fonts opts =
+  SvgRenderOptions {
+    sroWidth = opts.sroWidth,
+    sroHeight = opts.sroHeight,
+    sroScale = opts.sroScale,
+    sroFormat = opts.sroFormat,
+    sroFontBytes = fonts
+  }
+
+pub(all) record CanvasRenderRequest {
+  crrWidth : Int,
+  crrHeight : Int,
+  crrScale : F64,
+  crrFormat : MediaOutputFormat,
+  crrOps : Array CanvasOp,
+  crrSlots : Array F64
+}
+
+pub fn canvasRenderRequest : Int -> Int -> MediaOutputFormat -> Array CanvasOp -> CanvasRenderRequest
+pub fn canvasRenderRequest w h fmt ops =
+  CanvasRenderRequest {
+    crrWidth = @core.maxInt 1 w,
+    crrHeight = @core.maxInt 1 h,
+    crrScale = 1.0,
+    crrFormat = fmt,
+    crrOps = ops,
+    crrSlots = @array.empty ()
+  }
+
+pub fn canvasRenderWithScale : F64 -> CanvasRenderRequest -> CanvasRenderRequest
+pub fn canvasRenderWithScale scale req =
+  let safe = if @f64.isFinite scale && scale > 0.0 then scale else 1.0
+  CanvasRenderRequest {
+    crrWidth = req.crrWidth,
+    crrHeight = req.crrHeight,
+    crrScale = safe,
+    crrFormat = req.crrFormat,
+    crrOps = req.crrOps,
+    crrSlots = req.crrSlots
+  }
+
+pub fn canvasRenderWithSlots : Array F64 -> CanvasRenderRequest -> CanvasRenderRequest
+pub fn canvasRenderWithSlots slots req =
+  CanvasRenderRequest {
+    crrWidth = req.crrWidth,
+    crrHeight = req.crrHeight,
+    crrScale = req.crrScale,
+    crrFormat = req.crrFormat,
+    crrOps = req.crrOps,
+    crrSlots = slots
+  }
+
+pub(all) type CanvasMediaErrorKind =
+  | CmeInvalidInput
+  | CmeSanitizeFailed
+  | CmeWireFailed
+  | CmeBackendError
+  | CmeUnsupportedFormat
+
+pub(all) record CanvasMediaError {
+  cmeKind : CanvasMediaErrorKind,
+  cmeMessage : String
+}
+
+pub fn canvasMediaError : CanvasMediaErrorKind -> String -> CanvasMediaError
+pub fn canvasMediaError kind msg =
+  CanvasMediaError { cmeKind = kind, cmeMessage = msg }
+
+-- Unified capability: swap backends purely via Effect.provide.
+pub capability CanvasMediaHost {
+  backendKind : Unit -> String ! Never,
+  renderCanvas : CanvasRenderRequest -> Result MediaImageData CanvasMediaError ! Never,
+  renderSvg : String -> SvgRenderOptions -> Result MediaImageData CanvasMediaError ! Never,
+  decodeImage : Array Int -> Result MediaImageData CanvasMediaError ! Never,
+  encodeImage : MediaImageData -> MediaOutputFormat -> Result (Array Int) CanvasMediaError ! Never,
+  resizeImage : MediaImageData -> Int -> Int -> Result MediaImageData CanvasMediaError ! Never
+}
+
+-- ---- Typed UiNode -> Sanitized Inline SVG Serializer ----
+
+fn cmSerializeSvgPropsStr : Map String String -> List String -> Int -> Int -> String -> String
+fn cmSerializeSvgPropsStr props ks i n acc =
+  if i < 0 || i >= n || i >= @list.len ks then acc
+  else
+    let k = @list.at ks i
+    let part =
+      if k == "svg:markup" then ""
+      else
+        let v = @map.getOr props k ""
+        if isSafeSvgAttrName k && isSafeSvgAttrValue k v then
+          " " ++ k ++ "=\"" ++ escapeSvgXml v ++ "\""
+        else ""
+    cmSerializeSvgPropsStr props ks (i + 1) n (acc ++ part)
+
+fn cmSerializeSvgChildrenStr : Array UiNode -> Int -> Int -> String -> String
+fn cmSerializeSvgChildrenStr kids i n acc =
+  if i < 0 || i >= n || i >= @array.len kids then acc
+  else
+    let part = cmSerializeSvgNodeStr (@array.at kids i) false
+    cmSerializeSvgChildrenStr kids (i + 1) n (acc ++ part)
+
+fn cmSerializeSvgNodeStr : UiNode -> Bool -> String
+fn cmSerializeSvgNodeStr node isRoot =
+  let UiNode { unTag, unText, unStyle = _, unA11y = _, unProps, unChildren, unOnClick = _, unOnInput = _, unOnKeyDown = _, unOnLayout = _ } = node
+  if isRoot && unTag == "svg" && @map.has unProps "svg:markup" then
+    @map.getOr unProps "svg:markup" ""
+  else
+    match svgLocalTagName unTag with
+      | None -> ""
+      | Some localTag ->
+        if (not isRoot) && localTag == "svg" then ""
+        else
+          let nsAttr =
+            if isRoot && not (@map.has unProps "xmlns") then
+              " xmlns=\"http://www.w3.org/2000/svg\""
+            else ""
+          let ks = @map.keys unProps
+          let attrs = nsAttr ++ cmSerializeSvgPropsStr unProps ks 0 (@list.len ks) ""
+          let hasTxt = @str.len unText > 0
+          let hasKids = @array.len unChildren > 0
+          if not hasTxt && not hasKids then
+            "<" ++ localTag ++ attrs ++ "/>"
+          else
+            let bodyTxt = if hasTxt then escapeSvgXml unText else ""
+            let bodyKids = if hasKids then cmSerializeSvgChildrenStr unChildren 0 (@array.len unChildren) "" else ""
+            "<" ++ localTag ++ attrs ++ ">" ++ bodyTxt ++ bodyKids ++ "</" ++ localTag ++ ">"
+
+pub fn serializeSvgUiNode : UiNode -> Result String SvgSanitizeError
+pub fn serializeSvgUiNode node =
+  let UiNode { unTag, unText = _, unStyle = _, unA11y = _, unProps = _, unChildren = _, unOnClick = _, unOnInput = _, unOnKeyDown = _, unOnLayout = _ } = node
+  if unTag != "svg" then
+    Err (SvgSanitizeError { sseKind = SvgRootNotSvg, sseDetail = "expected svg UiNode" })
+  else
+    sanitizeSvg (cmSerializeSvgNodeStr node true)
+
+-- ---- Unified App-Facing Helpers (Zero Environment Branching) ----
+
+pub fn renderCanvasOpsMedia : CanvasRenderRequest -> Result MediaImageData CanvasMediaError ! Never with { CanvasMediaHost }
+pub fn renderCanvasOpsMedia req =
+  CanvasMediaHost.renderCanvas req
+
+pub fn renderSvgMarkupMedia : String -> SvgRenderOptions -> Result MediaImageData CanvasMediaError ! Never with { CanvasMediaHost }
+pub fn renderSvgMarkupMedia rawSvg opts =
+  match sanitizeSvg rawSvg with
+    | Err e -> Err (canvasMediaError CmeSanitizeFailed e.sseDetail)
+    | Ok clean -> CanvasMediaHost.renderSvg clean opts
+
+pub fn renderSvgNodeMedia : UiNode -> SvgRenderOptions -> Result MediaImageData CanvasMediaError ! Never with { CanvasMediaHost }
+pub fn renderSvgNodeMedia node opts =
+  match serializeSvgUiNode node with
+    | Err e -> Err (canvasMediaError CmeSanitizeFailed e.sseDetail)
+    | Ok clean -> CanvasMediaHost.renderSvg clean opts
+
+pub fn decodeImageMedia : Array Int -> Result MediaImageData CanvasMediaError ! Never with { CanvasMediaHost }
+pub fn decodeImageMedia bytes =
+  CanvasMediaHost.decodeImage bytes
+
+pub fn encodeImageMedia : MediaImageData -> MediaOutputFormat -> Result (Array Int) CanvasMediaError ! Never with { CanvasMediaHost }
+pub fn encodeImageMedia img fmt =
+  CanvasMediaHost.encodeImage img fmt
+
+pub fn resizeImageMedia : MediaImageData -> Int -> Int -> Result MediaImageData CanvasMediaError ! Never with { CanvasMediaHost }
+pub fn resizeImageMedia img newW newH =
+  CanvasMediaHost.resizeImage img newW newH
+
+-- ---- Pure-.tky Hex Helpers (reused by std/ui_web JSPI bridge) ----
+
+fn cmHexNibble : Int -> Int
+fn cmHexNibble d =
+  if d < 10 then 48 + d else 97 + (d - 10)
+
+fn cmHexDigit : Int -> Int
+fn cmHexDigit b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 65 && b <= 70 then b - 55
+  else if b >= 97 && b <= 102 then b - 87
+  else -1
+
+fn cmBytesToHexLoop : Array Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn cmBytesToHexLoop bs i n buf =
+  if i < 0 || i >= n || i >= @array.len bs then ()
+  else
+    let b = ((@array.at bs i % 256) + 256) % 256
+    let _ = @mutableBuffer.pushByte buf (cmHexNibble (b / 16))
+    let _ = @mutableBuffer.pushByte buf (cmHexNibble (b % 16))
+    cmBytesToHexLoop bs (i + 1) n buf
+
+pub fn mediaBytesToHex : Array Int -> String
+pub fn mediaBytesToHex bs =
+  let n = @array.len bs
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (n * 2)
+    let _ = cmBytesToHexLoop bs 0 n buf
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out)
+
+fn cmHexToBytesLoop : String -> Int -> Int -> MutableArray Int -> Bool with { Mut }
+fn cmHexToBytesLoop s i n out =
+  if i >= n then true
+  else
+    let hi = cmHexDigit (@str.byteAtOr s i (-1))
+    let lo = cmHexDigit (@str.byteAtOr s (i + 1) (-1))
+    if hi < 0 || lo < 0 then false
+    else
+      let _ = @mutableArray.push out (hi * 16 + lo)
+      cmHexToBytesLoop s (i + 2) n out
+
+pub fn mediaHexToBytes : String -> Option (Array Int)
+pub fn mediaHexToBytes hex =
+  let n = @str.len hex
+  if n % 2 != 0 then None
+  else
+    @mut.withLocalMut (\() ->
+      let out : MutableArray Int = @mutableArray.withCapacity (n / 2)
+      let ok = cmHexToBytesLoop hex 0 n out
+      let arr = @mutableArray.toArray out
+      let _ = @mutableArray.clear out
+      if ok then Some arr else None)
+
+-- ---- Pure-.tky RFC-Compliant Uncompressed PNG Encoder & Header Validator ----
+
+fn cmU32XorLoop : Int -> Int -> Int -> Int -> Int -> Int
+fn cmU32XorLoop a b bit place acc =
+  if bit >= 32 then acc
+  else
+    let ba = a % 2
+    let bb = b % 2
+    let xr = if ba != bb then place else 0
+    cmU32XorLoop (a / 2) (b / 2) (bit + 1) (place * 2) (acc + xr)
+
+fn cmU32Xor : Int -> Int -> Int
+fn cmU32Xor a b =
+  cmU32XorLoop a b 0 1 0
+
+fn cmCrcBitStep : Int -> Int -> Int
+fn cmCrcBitStep crc bit =
+  if bit >= 8 then crc
+  else
+    let next =
+      if crc % 2 == 1 then cmU32Xor (crc / 2) 3988292384
+      else crc / 2
+    cmCrcBitStep next (bit + 1)
+
+fn cmCrc32MutLoop : MutableArray Int -> Int -> Int -> Int -> Int with { Mut }
+fn cmCrc32MutLoop bs i n crc =
+  if i < 0 || i >= n || i >= @mutableArray.len bs then cmU32Xor crc 4294967295
+  else
+    let b = ((@mutableArray.at bs i % 256) + 256) % 256
+    let next = cmCrcBitStep (cmU32Xor crc b) 0
+    cmCrc32MutLoop bs (i + 1) n next
+
+fn cmAdler32Mod : Array Int -> Int -> Int -> Int -> Int -> Int
+fn cmAdler32Mod bs i n s1 s2 =
+  if i < 0 || i >= n || i >= @array.len bs then s2 * 65536 + s1
+  else
+    let b = ((@array.at bs i % 256) + 256) % 256
+    let ns1 = (s1 + b) % 65521
+    let ns2 = (s2 + ns1) % 65521
+    cmAdler32Mod bs (i + 1) n ns1 ns2
+
+fn cmPushU8 : MutableArray Int -> Int -> Unit with { Mut }
+fn cmPushU8 out b =
+  @mutableArray.push out (((b % 256) + 256) % 256)
+
+fn cmPushU16LE : MutableArray Int -> Int -> Unit with { Mut }
+fn cmPushU16LE out v =
+  let safe = @core.clampInt 0 65535 v
+  let _ = cmPushU8 out (safe % 256)
+  cmPushU8 out ((safe / 256) % 256)
+
+fn cmPushU32BE : MutableArray Int -> Int -> Unit with { Mut }
+fn cmPushU32BE out v =
+  let safe = @core.clampInt 0 4294967295 v
+  let _ = cmPushU8 out ((safe / 16777216) % 256)
+  let _ = cmPushU8 out ((safe / 65536) % 256)
+  let _ = cmPushU8 out ((safe / 256) % 256)
+  cmPushU8 out (safe % 256)
+
+fn cmCopyRange : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn cmCopyRange src i endPos dst =
+  if i < 0 || i >= endPos || i >= @array.len src then ()
+  else
+    let _ = cmPushU8 dst (@array.at src i)
+    cmCopyRange src (i + 1) endPos dst
+
+fn cmPushChunk : MutableArray Int -> Int -> Int -> Int -> Int -> Array Int -> Unit with { Mut }
+fn cmPushChunk out t0 t1 t2 t3 data =
+  let dataLen = @array.len data
+  let _ = cmPushU32BE out dataLen
+  let body : MutableArray Int = @mutableArray.withCapacity (4 + dataLen)
+  let _ = cmPushU8 body t0
+  let _ = cmPushU8 body t1
+  let _ = cmPushU8 body t2
+  let _ = cmPushU8 body t3
+  let _ = cmCopyRange data 0 dataLen body
+  let crc = cmCrc32MutLoop body 0 (4 + dataLen) 4294967295
+  let _ = cmCopyRange (@mutableArray.toArray body) 0 (4 + dataLen) out
+  let _ = @mutableArray.clear body
+  cmPushU32BE out crc
+
+fn cmBuildScanlinesRowLoop : Array Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn cmBuildScanlinesRowLoop rgba width height row stride out =
+  if row >= height then ()
+  else
+    -- PNG filter byte 0 (None)
+    let _ = cmPushU8 out 0
+    let start = row * stride
+    let _ = cmCopyRange rgba start (start + stride) out
+    cmBuildScanlinesRowLoop rgba width height (row + 1) stride out
+
+fn cmBuildZlibStoredLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn cmBuildZlibStoredLoop raw pos n out =
+  let rem = n - pos
+  let chunkLen = @core.minInt 65535 (@core.maxInt 0 rem)
+  let isFinal = if pos + chunkLen >= n then 1 else 0
+  let _ = cmPushU8 out isFinal
+  let _ = cmPushU16LE out chunkLen
+  let _ = cmPushU16LE out (65535 - chunkLen)
+  let _ = cmCopyRange raw pos (pos + chunkLen) out
+  if isFinal == 1 then ()
+  else cmBuildZlibStoredLoop raw (pos + chunkLen) n out
+
+pub fn encodeRgbaToPngPure : Int -> Int -> Array Int -> Array Int
+pub fn encodeRgbaToPngPure width height rgba =
+  let w = @core.clampInt 1 4096 width
+  let h = @core.clampInt 1 4096 height
+  let stride = w * 4
+  let expected = h * stride
+  @mut.withLocalMut (\() ->
+    let padded : MutableArray Int = @mutableArray.withCapacity expected
+    let copyLen = @core.minInt expected (@array.len rgba)
+    let _ = cmCopyRange rgba 0 copyLen padded
+    let _ = cmFillZeroLoop padded copyLen expected
+    let px = @mutableArray.toArray padded
+    let _ = @mutableArray.clear padded
+
+    let scanBuf : MutableArray Int = @mutableArray.withCapacity (h * (stride + 1))
+    let _ = cmBuildScanlinesRowLoop px w h 0 stride scanBuf
+    let scanArr = @mutableArray.toArray scanBuf
+    let _ = @mutableArray.clear scanBuf
+
+    let zlibBuf : MutableArray Int = @mutableArray.withCapacity (@array.len scanArr + 32)
+    -- zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits ok)
+    let _ = cmPushU8 zlibBuf 120
+    let _ = cmPushU8 zlibBuf 1
+    let _ = cmBuildZlibStoredLoop scanArr 0 (@array.len scanArr) zlibBuf
+    let adler = cmAdler32Mod scanArr 0 (@array.len scanArr) 1 0
+    let _ = cmPushU32BE zlibBuf adler
+    let zlibArr = @mutableArray.toArray zlibBuf
+    let _ = @mutableArray.clear zlibBuf
+
+    let ihdrBuf : MutableArray Int = @mutableArray.withCapacity 13
+    let _ = cmPushU32BE ihdrBuf w
+    let _ = cmPushU32BE ihdrBuf h
+    let _ = cmPushU8 ihdrBuf 8 -- bit depth
+    let _ = cmPushU8 ihdrBuf 6 -- color type RGBA
+    let _ = cmPushU8 ihdrBuf 0 -- compression
+    let _ = cmPushU8 ihdrBuf 0 -- filter
+    let _ = cmPushU8 ihdrBuf 0 -- interlace
+    let ihdrArr = @mutableArray.toArray ihdrBuf
+    let _ = @mutableArray.clear ihdrBuf
+
+    let out : MutableArray Int = @mutableArray.withCapacity (@array.len zlibArr + 64)
+    -- PNG signature: 137 80 78 71 13 10 26 10
+    let _ = cmPushU8 out 137
+    let _ = cmPushU8 out 80
+    let _ = cmPushU8 out 78
+    let _ = cmPushU8 out 71
+    let _ = cmPushU8 out 13
+    let _ = cmPushU8 out 10
+    let _ = cmPushU8 out 26
+    let _ = cmPushU8 out 10
+    let _ = cmPushChunk out 73 72 68 82 ihdrArr -- IHDR
+    let _ = cmPushChunk out 73 68 65 84 zlibArr -- IDAT
+    let _ = cmPushChunk out 73 69 78 68 (@array.empty ()) -- IEND
+    let result = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    result)
+
+fn cmFillZeroLoop : MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn cmFillZeroLoop arr i target =
+  if i >= target then ()
+  else
+    let _ = @mutableArray.push arr 0
+    cmFillZeroLoop arr (i + 1) target
+
+fn cmReadU32BE : Array Int -> Int -> Int
+fn cmReadU32BE bs pos =
+  if pos < 0 || pos + 4 > @array.len bs then 0
+  else
+    @array.at bs pos * 16777216
+      + @array.at bs (pos + 1) * 65536
+      + @array.at bs (pos + 2) * 256
+      + @array.at bs (pos + 3)
+
+fn cmHasTagAt : Array Int -> Int -> Int -> Int -> Int -> Int -> Bool
+fn cmHasTagAt bs pos t0 t1 t2 t3 =
+  if pos < 0 || pos + 4 > @array.len bs then false
+  else
+    @array.at bs pos == t0
+      && @array.at bs (pos + 1) == t1
+      && @array.at bs (pos + 2) == t2
+      && @array.at bs (pos + 3) == t3
+
+pub fn isValidPngBytes : Array Int -> Bool
+pub fn isValidPngBytes bs =
+  let n = @array.len bs
+  if n < 57 then false
+  else
+    let sigOk =
+      @array.at bs 0 == 137 && @array.at bs 1 == 80 && @array.at bs 2 == 78 && @array.at bs 3 == 71
+        && @array.at bs 4 == 13 && @array.at bs 5 == 10 && @array.at bs 6 == 26 && @array.at bs 7 == 10
+    let ihdrOk = cmHasTagAt bs 12 73 72 68 82
+    let iendOk = cmHasTagAt bs (n - 8) 73 69 78 68
+    let hasIdat = cmScanIdat bs 8 (n - 12)
+    sigOk && ihdrOk && iendOk && hasIdat
+
+fn cmScanIdat : Array Int -> Int -> Int -> Bool
+fn cmScanIdat bs pos limit =
+  if pos + 8 > limit then false
+  else
+    let len = cmReadU32BE bs pos
+    if cmHasTagAt bs (pos + 4) 73 68 65 84 then true
+    else
+      let next = pos + 12 + len
+      if next <= pos then false
+      else cmScanIdat bs next limit
+
+pub fn decodePngDimensionsPure : Array Int -> Option (Int, Int)
+pub fn decodePngDimensionsPure bs =
+  if not (isValidPngBytes bs) then None
+  else
+    let w = cmReadU32BE bs 16
+    let h = cmReadU32BE bs 20
+    if w > 0 && h > 0 then Some (w, h) else None
+
+-- ---- Pure-.tky Deterministic Headless Raster & Recording Layers ----
+
+fn cmFillSolidRgbaLoop : MutableArray Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
+fn cmFillSolidRgbaLoop out i total r g b a =
+  if i >= total then ()
+  else
+    let _ = cmPushU8 out r
+    let _ = cmPushU8 out g
+    let _ = cmPushU8 out b
+    let _ = cmPushU8 out a
+    cmFillSolidRgbaLoop out (i + 1) total r g b a
+
+pub fn makeSolidRgbaBuffer : Int -> Int -> ColorRgba -> Array Int
+pub fn makeSolidRgbaBuffer w h color =
+  let pixels = @core.maxInt 1 w * @core.maxInt 1 h
+  let ColorRgba { crR, crG, crB, crA } = color
+  @mut.withLocalMut (\() ->
+    let out : MutableArray Int = @mutableArray.withCapacity (pixels * 4)
+    let _ = cmFillSolidRgbaLoop out 0 pixels crR crG crB crA
+    let arr = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    arr)
+
+fn cmScaledDim : Int -> F64 -> Int
+fn cmScaledDim logical scale =
+  let s = if @f64.isFinite scale && scale > 0.0 then scale else 1.0
+  let px : Int = @numrt.cast (@f64.ceil (@numrt.cast (@core.maxInt 1 logical) * s))
+  @core.clampInt 1 4096 px
+
+fn cmFormatOutput : Int -> Int -> MediaOutputFormat -> Array Int -> MediaImageData
+fn cmFormatOutput w h fmt rgba =
+  match fmt with
+    | MediaRgba8 ->
+      MediaImageData { midWidth = w, midHeight = h, midFormat = MediaRgba8, midBytes = rgba }
+    | MediaPng ->
+      MediaImageData {
+        midWidth = w,
+        midHeight = h,
+        midFormat = MediaPng,
+        midBytes = encodeRgbaToPngPure w h rgba
+      }
+
+fn cmNearestResizeLoop : Array Int -> Int -> Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn cmNearestResizeLoop src sw sh dw dh x y out =
+  if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || x < 0 || y < 0 || y >= dh then ()
+  else if x >= dw then
+    cmNearestResizeLoop src sw sh dw dh 0 (y + 1) out
+  else
+    let sx = @core.minInt (sw - 1) (x * sw / dw)
+    let sy = @core.minInt (sh - 1) (y * sh / dh)
+    let sIdx = (sy * sw + sx) * 4
+    let _ = cmPushU8 out (if sIdx >= 0 && sIdx < @array.len src then @array.at src sIdx else 0)
+    let _ = cmPushU8 out (if sIdx + 1 >= 0 && sIdx + 1 < @array.len src then @array.at src (sIdx + 1) else 0)
+    let _ = cmPushU8 out (if sIdx + 2 >= 0 && sIdx + 2 < @array.len src then @array.at src (sIdx + 2) else 0)
+    let _ = cmPushU8 out (if sIdx + 3 >= 0 && sIdx + 3 < @array.len src then @array.at src (sIdx + 3) else 255)
+    cmNearestResizeLoop src sw sh dw dh (x + 1) y out
+
+fn cmHeadlessRenderCanvas : CanvasRenderRequest -> Result MediaImageData CanvasMediaError
+fn cmHeadlessRenderCanvas req =
+  if req.crrWidth <= 0 || req.crrHeight <= 0 then
+    Err (canvasMediaError CmeInvalidInput "canvas dimensions must be positive")
+  else if not (@f64.isFinite req.crrScale && req.crrScale > 0.0) then
+    Err (canvasMediaError CmeInvalidInput "canvas scale must be finite and positive")
+  else
+    let wire = encodeCanvasOps req.crrOps
+    match decodeCanvasOps wire with
+      | Err e -> Err (canvasMediaError CmeWireFailed e.cweDetail)
+      | Ok _ ->
+        let pxW = cmScaledDim req.crrWidth req.crrScale
+        let pxH = cmScaledDim req.crrHeight req.crrScale
+        let seedByte = (@array.len wire * 17 + @array.len req.crrSlots * 31) % 256
+        let rgba = makeSolidRgbaBuffer pxW pxH (rgba seedByte 99 235 255)
+        Ok (cmFormatOutput pxW pxH req.crrFormat rgba)
+
+fn cmHeadlessRenderSvg : String -> SvgRenderOptions -> Result MediaImageData CanvasMediaError
+fn cmHeadlessRenderSvg rawSvg opts =
+  if opts.sroWidth <= 0 || opts.sroHeight <= 0 then
+    Err (canvasMediaError CmeInvalidInput "svg dimensions must be positive")
+  else
+    match sanitizeSvg rawSvg with
+      | Err e -> Err (canvasMediaError CmeSanitizeFailed e.sseDetail)
+      | Ok clean ->
+        let pxW = cmScaledDim opts.sroWidth opts.sroScale
+        let pxH = cmScaledDim opts.sroHeight opts.sroScale
+        let g = (@str.len clean + @array.len opts.sroFontBytes * 13) % 256
+        let rgba = makeSolidRgbaBuffer pxW pxH (rgba 34 g 94 255)
+        Ok (cmFormatOutput pxW pxH opts.sroFormat rgba)
+
+fn cmHeadlessDecodeImage : Array Int -> Result MediaImageData CanvasMediaError
+fn cmHeadlessDecodeImage bytes =
+  match decodePngDimensionsPure bytes with
+    | None -> Err (canvasMediaError CmeUnsupportedFormat "expected valid PNG bytes")
+    | Some (w, h) ->
+      Ok (MediaImageData {
+        midWidth = w,
+        midHeight = h,
+        midFormat = MediaRgba8,
+        midBytes = makeSolidRgbaBuffer w h (rgba 64 128 192 255)
+      })
+
+fn cmHeadlessEncodeImage : MediaImageData -> MediaOutputFormat -> Result (Array Int) CanvasMediaError
+fn cmHeadlessEncodeImage img fmt =
+  match fmt with
+    | MediaRgba8 -> Ok img.midBytes
+    | MediaPng ->
+      match img.midFormat with
+        | MediaPng -> Ok img.midBytes
+        | MediaRgba8 -> Ok (encodeRgbaToPngPure img.midWidth img.midHeight img.midBytes)
+
+fn cmHeadlessResizeImage : MediaImageData -> Int -> Int -> Result MediaImageData CanvasMediaError
+fn cmHeadlessResizeImage img newW newH =
+  if newW <= 0 || newH <= 0 then
+    Err (canvasMediaError CmeInvalidInput "resize dimensions must be positive")
+  else
+    match img.midFormat with
+      | MediaPng ->
+        Ok (MediaImageData {
+          midWidth = newW,
+          midHeight = newH,
+          midFormat = MediaPng,
+          midBytes = encodeRgbaToPngPure newW newH (makeSolidRgbaBuffer newW newH (rgba 64 128 192 255))
+        })
+      | MediaRgba8 ->
+        let resized =
+          @mut.withLocalMut (\() ->
+            let out : MutableArray Int = @mutableArray.withCapacity (newW * newH * 4)
+            let _ = cmNearestResizeLoop img.midBytes (@core.maxInt 1 img.midWidth) (@core.maxInt 1 img.midHeight) newW newH 0 0 out
+            let arr = @mutableArray.toArray out
+            let _ = @mutableArray.clear out
+            arr)
+        Ok (MediaImageData {
+          midWidth = newW,
+          midHeight = newH,
+          midFormat = MediaRgba8,
+          midBytes = resized
+        })
+
+-- Deterministic pure-.tky test/mock layer (zero external deps, zero DOM, zero Rust).
+pub layer LayerMemory : CanvasMediaHost = {
+  backendKind = \_ -> "memory",
+  renderCanvas = \req -> cmHeadlessRenderCanvas req,
+  renderSvg = \svg opts -> cmHeadlessRenderSvg svg opts,
+  decodeImage = \bs -> cmHeadlessDecodeImage bs,
+  encodeImage = \img fmt -> cmHeadlessEncodeImage img fmt,
+  resizeImage = \img w h -> cmHeadlessResizeImage img w h
+}
+
+pub(all) record HeadlessMediaCall {
+  hmcOp : String,
+  hmcWidth : Int,
+  hmcHeight : Int,
+  hmcDetail : String
+}
+
+pub record HeadlessCanvasMediaState {
+  hcmCalls : MutableArray HeadlessMediaCall
+}
+
+fn hcmRecord : HeadlessCanvasMediaState -> String -> Int -> Int -> String -> Unit with { Mut }
+fn hcmRecord st op w h detail =
+  @mutableArray.push st.hcmCalls (HeadlessMediaCall { hmcOp = op, hmcWidth = w, hmcHeight = h, hmcDetail = detail })
+
+fn hcmRelease : HeadlessCanvasMediaState -> Unit with { Mut }
+fn hcmRelease st =
+  @mutableArray.clear st.hcmCalls
+
+pub capability MemoryMediaLog {
+  recordCall : String -> Int -> Int -> String -> Unit ! Never,
+  callCount : Unit -> Int ! Never,
+  lastOp : Unit -> String ! Never
+}
+
+pub scoped layer MemoryMediaLogLayer : MemoryMediaLog with { Mut } = {
+  acquire = HeadlessCanvasMediaState { hcmCalls = @mutableArray.new () },
+  release = \st -> hcmRelease st,
+  make = \st -> {
+    recordCall = \op w h detail -> hcmRecord st op w h detail,
+    callCount = \_ -> @mutableArray.len st.hcmCalls,
+    lastOp = \_ ->
+      let n = @mutableArray.len st.hcmCalls
+      if n == 0 then ""
+      else (@mutableArray.at st.hcmCalls (n - 1)).hmcOp
+  }
+}
+
+pub layer LayerMemoryRecorded : CanvasMediaHost with { MemoryMediaLog } = {
+  backendKind = \_ -> "memory-recorded",
+  renderCanvas = \req ->
+    let _ = MemoryMediaLog.recordCall "renderCanvas" req.crrWidth req.crrHeight (@int.toString (@array.len req.crrOps))
+    cmHeadlessRenderCanvas req,
+  renderSvg = \svg opts ->
+    let _ = MemoryMediaLog.recordCall "renderSvg" opts.sroWidth opts.sroHeight (@int.toString (@array.len opts.sroFontBytes))
+    cmHeadlessRenderSvg svg opts,
+  decodeImage = \bs ->
+    let _ = MemoryMediaLog.recordCall "decodeImage" 0 0 (@int.toString (@array.len bs))
+    cmHeadlessDecodeImage bs,
+  encodeImage = \img fmt ->
+    let _ = MemoryMediaLog.recordCall "encodeImage" img.midWidth img.midHeight (@int.toString (mediaFormatToInt fmt))
+    cmHeadlessEncodeImage img fmt,
+  resizeImage = \img w h ->
+    let _ = MemoryMediaLog.recordCall "resizeImage" w h ""
+    cmHeadlessResizeImage img w h
+}
+
+-- ---- Shared Int/String Wire Envelope & Unified Offscreen Layer ----
+-- All host boundaries pass Int / String only so the exact same OffscreenMediaHost
+-- contract serves native static libs (tky-ui-layout-bridge), wasm-cm (wac plug
+-- image.component.wasm), and wasm-jspi (separately loaded 0-import image.core.wasm).
+
+pub fn mediaScaleToMilli : F64 -> Int
+pub fn mediaScaleToMilli scale =
+  if @f64.isFinite scale && scale > 0.0 then
+    @core.maxInt 1 (@numrt.cast (@f64.round (scale * 1000.0)))
+  else 1000
+
+fn cmInt64Min : Int
+fn cmInt64Min = -9223372036854775807 - 1
+
+fn cmPushHexByte : MutableBuffer -> Int -> Unit with { Mut }
+fn cmPushHexByte buf b =
+  let safe = ((b % 256) + 256) % 256
+  let _ = @mutableBuffer.pushByte buf (cmHexNibble (safe / 16))
+  @mutableBuffer.pushByte buf (cmHexNibble (safe % 16))
+
+-- Lossless IEEE-754 binary64 LE hex encoding so slots round-trip identically on C11 and Wasm.
+fn cmPushF64LEHex : MutableBuffer -> F64 -> Unit with { Mut }
+fn cmPushF64LEHex buf x =
+  let bits = @f64.toBits x
+  let isNeg = bits < 0
+  let u = if isNeg then bits - cmInt64Min else bits
+  let b0 = u % 256
+  let u1 = u / 256
+  let b1 = u1 % 256
+  let u2 = u1 / 256
+  let b2 = u2 % 256
+  let u3 = u2 / 256
+  let b3 = u3 % 256
+  let u4 = u3 / 256
+  let b4 = u4 % 256
+  let u5 = u4 / 256
+  let b5 = u5 % 256
+  let u6 = u5 / 256
+  let b6 = u6 % 256
+  let b7 = (u6 / 256) % 128 + (if isNeg then 128 else 0)
+  let _ = cmPushHexByte buf b0
+  let _ = cmPushHexByte buf b1
+  let _ = cmPushHexByte buf b2
+  let _ = cmPushHexByte buf b3
+  let _ = cmPushHexByte buf b4
+  let _ = cmPushHexByte buf b5
+  let _ = cmPushHexByte buf b6
+  cmPushHexByte buf b7
+
+fn cmFormatSlotsCsvLoop : Array F64 -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn cmFormatSlotsCsvLoop slots i n buf =
+  if i < 0 || i >= n || i >= @array.len slots then ()
+  else
+    let _ = cmPushF64LEHex buf (@array.at slots i)
+    cmFormatSlotsCsvLoop slots (i + 1) n buf
+
+pub fn formatCanvasSlotsCsv : Array F64 -> String
+pub fn formatCanvasSlotsCsv slots =
+  let n = @array.len slots
+  if n == 0 then ""
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity (6 + n * 16)
+      let _ = @mutableBuffer.pushStr buf "f64le:"
+      let _ = cmFormatSlotsCsvLoop slots 0 n buf
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out)
+
+fn cmFormatFontsCsvLoop : Array (Array Int) -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn cmFormatFontsCsvLoop fonts i n buf =
+  if i < 0 || i >= n || i >= @array.len fonts then ()
+  else
+    let _ = if i > 0 then @mutableBuffer.pushStr buf "," else ()
+    let _ = @mutableBuffer.pushStr buf (mediaBytesToHex (@array.at fonts i))
+    cmFormatFontsCsvLoop fonts (i + 1) n buf
+
+pub fn formatFontBytesCsv : Array (Array Int) -> String
+pub fn formatFontBytesCsv fonts =
+  let n = @array.len fonts
+  if n == 0 then ""
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = cmFormatFontsCsvLoop fonts 0 n buf
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out)
+
+fn cmFindColon : String -> Int -> Int -> Int
+fn cmFindColon s i n =
+  if i < 0 || i >= n then -1
+  else if @str.byteAtOr s i (-1) == 58 then i
+  else cmFindColon s (i + 1) n
+
+pub fn decodeMediaImageEnvelope : String -> MediaOutputFormat -> Result MediaImageData CanvasMediaError
+pub fn decodeMediaImageEnvelope raw fmt =
+  if @str.startsWith raw "ERR:" then
+    Err (canvasMediaError CmeBackendError (@str.sliceClamped raw 4 (@str.len raw)))
+  else if not (@str.startsWith raw "OK:") then
+    Err (canvasMediaError CmeBackendError ("invalid media response envelope: " ++ raw))
+  else
+    let n = @str.len raw
+    let c1 = cmFindColon raw 3 n
+    if c1 < 0 then Err (canvasMediaError CmeBackendError "malformed OK response (missing width)")
+    else
+      let c2 = cmFindColon raw (c1 + 1) n
+      if c2 < 0 then Err (canvasMediaError CmeBackendError "malformed OK response (missing height)")
+      else
+        let wOpt = @str.parseInt (@str.sliceClamped raw 3 c1)
+        let hOpt = @str.parseInt (@str.sliceClamped raw (c1 + 1) c2)
+        let hex = @str.sliceClamped raw (c2 + 1) n
+        match (wOpt, hOpt, mediaHexToBytes hex) with
+          | (Some w, Some h, Some bs) ->
+            if w <= 0 || h <= 0 then
+              Err (canvasMediaError CmeBackendError "non-positive image dimensions from media host")
+            else
+              Ok (MediaImageData {
+                midWidth = w,
+                midHeight = h,
+                midFormat = fmt,
+                midBytes = bs
+              })
+          | _ ->
+            Err (canvasMediaError CmeBackendError "invalid dimensions or hex bytes in media response")
+
+pub fn decodeMediaBytesEnvelope : String -> Result (Array Int) CanvasMediaError
+pub fn decodeMediaBytesEnvelope raw =
+  match decodeMediaImageEnvelope raw MediaRgba8 with
+    | Err e -> Err e
+    | Ok img -> Ok img.midBytes
+
+-- Shared deterministic pure-.tky mock responders reused by std/ui, std/ui_media, and std/ui_web tests.
+fn cmMockEncodeOk : Int -> Int -> Array Int -> String
+fn cmMockEncodeOk w h bytes =
+  "OK:" ++ @int.toString w ++ ":" ++ @int.toString h ++ ":" ++ mediaBytesToHex bytes
+
+pub fn mockMediaRenderCanvasHex : Int -> Int -> Int -> Int -> String -> String -> Int -> Int -> Int -> String
+pub fn mockMediaRenderCanvasHex w h scaleMilli fmtCode opsHex _slotsCsv r g b =
+  if w <= 0 || h <= 0 || scaleMilli <= 0 then "ERR:invalid dimensions"
+  else
+    match decodeCanvasOpsHex opsHex with
+      | Err e -> "ERR:" ++ e.cweDetail
+      | Ok _ ->
+        let pxW = @core.maxInt 1 ((w * scaleMilli + 999) / 1000)
+        let pxH = @core.maxInt 1 ((h * scaleMilli + 999) / 1000)
+        let rgba = makeSolidRgbaBuffer pxW pxH (rgba r g b 255)
+        let out = if fmtCode == 1 then encodeRgbaToPngPure pxW pxH rgba else rgba
+        cmMockEncodeOk pxW pxH out
+
+pub fn mockMediaRenderSvgHex : Int -> Int -> Int -> Int -> String -> Int -> Int -> Int -> String
+pub fn mockMediaRenderSvgHex w h scaleMilli fmtCode svg r g b =
+  if w <= 0 || h <= 0 || scaleMilli <= 0 then "ERR:invalid svg dimensions"
+  else
+    match sanitizeSvg svg with
+      | Err e -> "ERR:" ++ e.sseDetail
+      | Ok _ ->
+        let pxW = @core.maxInt 1 ((w * scaleMilli + 999) / 1000)
+        let pxH = @core.maxInt 1 ((h * scaleMilli + 999) / 1000)
+        let rgba = makeSolidRgbaBuffer pxW pxH (rgba r g b 255)
+        let out = if fmtCode == 1 then encodeRgbaToPngPure pxW pxH rgba else rgba
+        cmMockEncodeOk pxW pxH out
+
+pub fn mockMediaDecodeHex : String -> String
+pub fn mockMediaDecodeHex hex =
+  match mediaHexToBytes hex with
+    | None -> "ERR:invalid hex"
+    | Some bs ->
+      match decodePngDimensionsPure bs with
+        | None -> "ERR:invalid png"
+        | Some (w, h) ->
+          cmMockEncodeOk w h (makeSolidRgbaBuffer w h (rgba 12 34 56 255))
+
+pub fn mockMediaEncodeHex : Int -> Int -> Int -> Int -> String -> String
+pub fn mockMediaEncodeHex w h srcFmt dstFmt hex =
+  match mediaHexToBytes hex with
+    | None -> "ERR:invalid hex"
+    | Some bs ->
+      let out =
+        if dstFmt == 1 && srcFmt == 0 then encodeRgbaToPngPure w h bs
+        else bs
+      cmMockEncodeOk w h out
+
+pub fn mockMediaResizeHex : Int -> Int -> Int -> Int -> Int -> String -> String
+pub fn mockMediaResizeHex _sw _sh dw dh fmtCode hex =
+  if dw <= 0 || dh <= 0 then "ERR:invalid target dimensions"
+  else
+    match mediaHexToBytes hex with
+      | None -> "ERR:invalid hex"
+      | Some _ ->
+        let rgba = makeSolidRgbaBuffer dw dh (rgba 90 120 150 255)
+        let out = if fmtCode == 1 then encodeRgbaToPngPure dw dh rgba else rgba
+        cmMockEncodeOk dw dh out
+
+-- Single target-independent offscreen capability backed by the shared Pure Rust core:
+--   - native: tky-ui-layout-bridge (static .a across all native OSes; Item 436)
+--   - wasm-cm: image.component.wasm (composed via `wac plug`; Item 433 / Item 436)
+--   - wasm-jspi: separately loaded 0-import image.core.wasm (0 bytes when unused)
+pub capability OffscreenMediaHost {
+  offscreenMode : Unit -> String ! Never,
+  renderCanvasHex : Int -> Int -> Int -> Int -> String -> String -> String ! Never,
+  renderSvgHex : Int -> Int -> Int -> Int -> String -> String -> String ! Never,
+  decodeImageHex : String -> String ! Never,
+  encodeImageHex : Int -> Int -> Int -> Int -> String -> String ! Never,
+  resizeImageHex : Int -> Int -> Int -> Int -> Int -> String -> String ! Never
+}
+
+pub layer LayerOffscreen : CanvasMediaHost with { OffscreenMediaHost } = {
+  backendKind = \_ -> "offscreen:" ++ OffscreenMediaHost.offscreenMode (),
+  renderCanvas = \req ->
+    let opsHex = encodeCanvasOpsHex req.crrOps
+    let slotsCsv = formatCanvasSlotsCsv req.crrSlots
+    let raw = OffscreenMediaHost.renderCanvasHex req.crrWidth req.crrHeight (mediaScaleToMilli req.crrScale) (mediaFormatToInt req.crrFormat) opsHex slotsCsv
+    decodeMediaImageEnvelope raw req.crrFormat,
+  renderSvg = \rawSvg opts ->
+    match sanitizeSvg rawSvg with
+      | Err e -> Err (canvasMediaError CmeSanitizeFailed e.sseDetail)
+      | Ok clean ->
+        let fontsCsv = formatFontBytesCsv opts.sroFontBytes
+        let raw = OffscreenMediaHost.renderSvgHex opts.sroWidth opts.sroHeight (mediaScaleToMilli opts.sroScale) (mediaFormatToInt opts.sroFormat) clean fontsCsv
+        decodeMediaImageEnvelope raw opts.sroFormat,
+  decodeImage = \bs ->
+    let raw = OffscreenMediaHost.decodeImageHex (mediaBytesToHex bs)
+    decodeMediaImageEnvelope raw MediaRgba8,
+  encodeImage = \img fmt ->
+    let raw = OffscreenMediaHost.encodeImageHex img.midWidth img.midHeight (mediaFormatToInt img.midFormat) (mediaFormatToInt fmt) (mediaBytesToHex img.midBytes)
+    decodeMediaBytesEnvelope raw,
+  resizeImage = \img newW newH ->
+    let raw = OffscreenMediaHost.resizeImageHex img.midWidth img.midHeight newW newH (mediaFormatToInt img.midFormat) (mediaBytesToHex img.midBytes)
+    decodeMediaImageEnvelope raw img.midFormat
+}
+
+pub layer MockOffscreenMediaHostLayer : OffscreenMediaHost = {
+  offscreenMode = \_ -> "core",
+  renderCanvasHex = \w h sm fmt ops slots -> mockMediaRenderCanvasHex w h sm fmt ops slots 220 38 38,
+  renderSvgHex = \w h sm fmt svg _fonts -> mockMediaRenderSvgHex w h sm fmt svg 234 179 8,
+  decodeImageHex = \hex -> mockMediaDecodeHex hex,
+  encodeImageHex = \w h sf df hex -> mockMediaEncodeHex w h sf df hex,
+  resizeImageHex = \sw sh dw dh fmt hex -> mockMediaResizeHex sw sh dw dh fmt hex
+}

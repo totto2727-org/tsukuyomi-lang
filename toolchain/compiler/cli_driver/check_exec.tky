@@ -402,25 +402,45 @@ fn emitCheckResult g dir rawDiags sources fixedCount =
 
 -- Test checking is advisory here. Keep ordinary check diagnostics and exit
 -- status independent of any test-only type or lowering failure.
-fn checkOrdinaryTests : String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
-fn checkOrdinaryTests dir out =
-  let graph = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverTest
+fn collectE2eForeignPrefixes : List @typ.CheckedPkg -> Int -> MutableArray String -> Unit with { Mut }
+fn collectE2eForeignPrefixes pkgs i out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ = appendStrList p.e2eForeign 0 (@list.len p.e2eForeign) out
+    collectE2eForeignPrefixes pkgs (i + 1) out
+
+fn collectGoShimSymsMap : List @foreign_go.GoForeignDecl -> Int -> MutableMap String Int -> Unit with { Mut }
+fn collectGoShimSymsMap decls i out =
+  if i < 0 || i >= @list.len decls then ()
+  else
+    let d = @list.at decls i
+    let _ = @mutableMap.set out (@mir.goCShimSymbol d.pkgPath d.tkyFnName) 1
+    collectGoShimSymsMap decls (i + 1) out
+
+fn checkOrdinaryTests : String -> String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn checkOrdinaryTests dir target out =
+  let graph = @pkg.discoverWorkspaceForTargetWithMode dir target @pkg.DiscoverTest
   let result = @typ.checkWorkspaceWithDiagnostics graph @typ.ModeTest
   let ws = result.inc.ws
   if @diag.hasErrorDiagnostics result.diags || @list.len ws.tests == 0 then ()
   else
     let (program, _) = @mir.lowerWorkspaceWithModeAndMeta ws @mir.ModeTest
     let _ = @check_lint.lintIsolatedTests ws out
-    @check_lint.lintExternalTests ws.tests program.functions out
+    let prefixes = @mutableArray.new ()
+    let _ = collectE2eForeignPrefixes ws.packages 0 prefixes
+    let goSyms = @mutableMap.new ()
+    let _ = collectGoShimSymsMap (@mir.collectWorkspaceGoDecls ws) 0 goSyms
+    @check_lint.lintExternalTestsWithPolicy ws.tests program.functions (@mutableArray.toList prefixes) goSyms out
 
 -- Keep E2E failures separate from ordinary test diagnostics. These tests
 -- only need the checked syntax tree, never lowering or execution.
 fn hasTestSources : @pkg.PackageInfo -> Bool
 fn hasTestSources p = @list.len p.wbtestFiles > 0 || @list.len p.bbtestFiles > 0
 
-fn checkE2ETests : String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
-fn checkE2ETests dir out =
-  let graph = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverE2E
+fn checkE2ETests : String -> String -> MutableArray @check_lint.CheckDiag -> Unit ! [IoError] with { Fs, Env, Mut, Async }
+fn checkE2ETests dir target out =
+  let graph = @pkg.discoverWorkspaceForTargetWithMode dir target @pkg.DiscoverE2E
   if not (@list.fold (\found p -> found || hasTestSources p) false graph.packages) then ()
   else
     let result = @typ.checkWorkspaceWithDiagnostics graph @typ.ModeTest
@@ -431,7 +451,8 @@ pub fn execCheck : GlobalOpts -> CheckOpts -> Unit ! [IoError] with { Io, Fs, En
 pub fn execCheck g cOpts =
   let t0 = @clock.nowMs ()
   let dir = cOpts.dir
-  let graph = @pkg.discoverWorkspaceWithMode dir @pkg.DiscoverWorkspace
+  let effTarget = if @str.len (@str.trim cOpts.target) == 0 then "native" else cOpts.target
+  let graph = @pkg.discoverWorkspaceForTargetWithMode dir effTarget @pkg.DiscoverWorkspace
   let linkErrs = @pkg.validateWorkspaceLinkConfigs graph
   let tDisc1 = @clock.nowMs ()
   if @list.len linkErrs > 0 then
@@ -491,8 +512,8 @@ pub fn execCheck g cOpts =
       let _ =
         if cOpts.noLint then ()
         else
-          let _ = checkOrdinaryTests dir pkgDiags |> catch | IoError { message = _ } -> ()
-          checkE2ETests dir pkgDiags |> catch | IoError { message = _ } -> ()
+          let _ = checkOrdinaryTests dir effTarget pkgDiags |> catch | IoError { message = _ } -> ()
+          checkE2ETests dir effTarget pkgDiags |> catch | IoError { message = _ } -> ()
       match checkFiles files preps cOpts doFix pkgDiags with
         | Err msg -> raise (IoError { message = msg })
         | Ok pair ->
@@ -802,6 +823,26 @@ fn planTestUnits pkgs i mp root stdRoot coverage groups units =
         })
     planTestUnits pkgs (i + 1) mp root stdRoot coverage groups units
 
+fn pkgUsesAnyLiveLib : List String -> Int -> List String -> Bool
+fn pkgUsesAnyLiveLib pkgLibs i liveLibs =
+  if i < 0 || i >= @list.len pkgLibs then false
+  else
+    let lib = @list.at pkgLibs i
+    let matched = @list.fold (\acc live -> acc || live == lib || @str.endsWith live ("/" ++ lib)) false liveLibs
+    matched || pkgUsesAnyLiveLib pkgLibs (i + 1) liveLibs
+
+fn collectTestLinkFlags : List @pkg.PackageInfo -> Int -> List String -> Bool -> MutableMap String Bool -> MutableArray String -> Unit with { Mut }
+fn collectTestLinkFlags pkgs i liveLibs darwin seen out =
+  if i < 0 || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if pkgUsesAnyLiveLib p.nativeLibs 0 liveLibs || (p.isMain && hasLivePkgLinkFlags p darwin) then
+        let _ = pushUniqueFlags p.linkFlags 0 seen out
+        pushUniqueFlags (if darwin then p.darwinLinkFlags else p.linuxLinkFlags) 0 seen out
+      else ()
+    collectTestLinkFlags pkgs (i + 1) liveLibs darwin seen out
+
 fn runNativeTestBatch :
   String -> String -> List @pkg.PackageInfo -> String -> ResolvedToolchain -> String -> Bool ->
   String -> String -> String -> @mir.MirProgram -> @mir.MirOptMeta -> Bool ->
@@ -841,6 +882,8 @@ fn runNativeTestBatch dir buildDir pkgs incDir tc hostTriple coverage rtLib comm
   let tCg1 = @clock.nowMs ()
   let _ = appendStrList extras 0 (@list.len extras) clangArgs
   let _ = appendStrList mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) clangArgs
+  let darwin = @cache.isDarwinTriple hostTriple
+  let _ = collectTestLinkFlags pkgs 0 mirProg.nativeLibs darwin (@mutableMap.new ()) clangArgs
   let _ =
     if hasClipboardBridgeTest mirProg.nativeLibs 0 (@list.len mirProg.nativeLibs) && @fs.isDir "/System/Library/Frameworks/AppKit.framework" then
       appendStrList ["-framework", "AppKit", "-framework", "Foundation"] 0 4 clangArgs
@@ -1048,7 +1091,8 @@ fn runTestsCore g tOpts =
   let buildDir = resolveBuildDir g dir
   let covDir = buildDir ++ "/coverage"
   let _ = if tOpts.enableCoverage then prepareCovDir covDir else ()
-  let graph0 = @pkg.discoverWorkspaceWithMode dir tOpts.discovery
+  let effTarget = if @str.len (@str.trim tOpts.target) == 0 then "native" else tOpts.target
+  let graph0 = @pkg.discoverWorkspaceForTargetWithMode dir effTarget tOpts.discovery
   let e2eOnly =
     match tOpts.discovery with
       | @pkg.DiscoverE2E -> true
@@ -1060,7 +1104,7 @@ fn runTestsCore g tOpts =
       | Ok rs ->
         let _ = if not g.quiet then printFslTestSyncResults rs 0 (@list.len rs) else ()
         hasFslTestSyncChanges rs 0 (@list.len rs)
-  let graph = if syncChanged then @pkg.discoverWorkspaceWithMode dir tOpts.discovery else graph0
+  let graph = if syncChanged then @pkg.discoverWorkspaceForTargetWithMode dir effTarget tOpts.discovery else graph0
   let (testGraph, reuse) = if e2eOnly then (graph, None) else @prove.attachSynthesizedTestsWithPreparations graph buildDir tOpts.pbtRuns dir
   let covBundleOpt =
     if tOpts.enableCoverage then

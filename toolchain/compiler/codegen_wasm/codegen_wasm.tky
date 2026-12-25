@@ -273,6 +273,8 @@ record WasmEmit {
   rt : WasmRt,
   si : StrInterner,
   fnIdx : MutableMap String Int,
+  wasmForeignDecls : List @mir.MirWasmForeignDecl,
+  wasmForeignIdx : MutableMap Int Int,
   fastFns : MutableMap String @mir.MirFnFastMeta,
   fastFnIdx : MutableMap String Int,
   fastPureFnIdx : MutableMap String Int,
@@ -869,7 +871,9 @@ fn emitWasmCatch e tryBody tryVal errLocal arms dst =
   let newStack = cloneWasmCatchStack e.catchStack
   let _ = @mutableArray.push newStack (WasmCatchFrame { handlerDepth = handlerDepth, errLocal = errLocal })
   let inner = WasmEmit {
-    fb = e.fb, rt = e.rt, si = e.si, fnIdx = e.fnIdx, fastFns = e.fastFns, fastFnIdx = e.fastFnIdx,
+    fb = e.fb, rt = e.rt, si = e.si, fnIdx = e.fnIdx,
+    wasmForeignDecls = e.wasmForeignDecls, wasmForeignIdx = e.wasmForeignIdx,
+    fastFns = e.fastFns, fastFnIdx = e.fastFnIdx,
     fastPureFnIdx = e.fastPureFnIdx, fastPureNeedsCtx = e.fastPureNeedsCtx, closTabIdx = e.closTabIdx,
     frame = e.frame, isClosure = e.isClosure, fnSym = e.fnSym, paramCount = e.paramCount,
     ownedParamsLocal = e.ownedParamsLocal, taTag = e.taTag, taVal = e.taVal, tailLoopDepth = (-1),
@@ -1265,6 +1269,7 @@ fn emitWasmStmt e stmt =
     | @mir.MCallClosure dst clos args envVar -> emitWasmCallClosure e dst clos args envVar
     | @mir.MCallBuiltin dst name args envVar -> emitWasmBuiltin e dst name args envVar
     | @mir.MCallBuiltinUnchecked dst name args envVar -> emitWasmBuiltinUnchecked e dst name args envVar
+    | @mir.MCallForeignWasm dst declId args ret -> emitCallForeignWasmStmt e dst declId args ret
     | @mir.MCapGetOp dst slot opIdx envVar ->
       let _ = emitEnvPtr e envVar
       if opIdx == @mir.capIsProvidedOp () then
@@ -3299,6 +3304,26 @@ fn emitWasmBuiltinSys e dst name args =
       let _ = localGet e.fb (emitterSlot e.vVal (mirListItem args 4))
       let _ = callFn e.fb e.rt.hostCryptoDispatch
       emitSetObj e dst
+    | "sys.compressDispatch" ->
+      if e.rt.cmCompressDispatch >= 0 then
+        let _ = localGet e.fb (emitterSlot e.vVal (mirListItem args 0))
+        let _ = emitPushObjPtr e (mirListItem args 1)
+        let _ = localGet e.fb (emitterSlot e.vVal (mirListItem args 2))
+        let _ = callFn e.fb e.rt.cmCompressDispatch
+        emitSetObj e dst
+      else
+        let _ = op e.fb 0
+        emitSetObj e dst
+    | "sys.imageDispatch" ->
+      if e.rt.cmImageDispatch >= 0 then
+        let _ = localGet e.fb (emitterSlot e.vVal (mirListItem args 0))
+        let _ = emitPushObjPtr e (mirListItem args 1)
+        let _ = emitPushObjPtr e (mirListItem args 2)
+        let _ = callFn e.fb e.rt.cmImageDispatch
+        emitSetObj e dst
+      else
+        let _ = op e.fb 0
+        emitSetObj e dst
     | "sys.randomBytes" ->
       let _ = localGet e.fb (emitterSlot e.vVal (mirListItem args 0))
       let _ = localGet e.fb e.framePtr
@@ -3526,6 +3551,7 @@ fn absMarkDirtyStmts st stmts lo hi =
       | @mir.MCallBuiltinUnchecked dst _ _ _ -> absSetDirty st dst
       | @mir.MCallForeign dst _ _ _ -> absSetDirty st dst
       | @mir.MCallForeignTs dst _ _ _ _ -> absSetDirty st dst
+      | @mir.MCallForeignWasm dst _ _ _ -> absSetDirty st dst
       | @mir.MCapGetOp dst _ _ _ -> absSetDirty st dst
       | @mir.MMakeLayerSingle dst _ _ -> absSetDirty st dst
       | @mir.MMakeLayerEffect dst _ _ -> absSetDirty st dst
@@ -3650,6 +3676,7 @@ fn absEvalStmt st stmt =
     | @mir.MCallClosure dst _ _ _ -> absSetDirty st dst
     | @mir.MCallForeign dst _ _ _ -> absSetDirty st dst
     | @mir.MCallForeignTs dst _ _ _ _ -> absSetDirty st dst
+    | @mir.MCallForeignWasm dst _ _ _ -> absSetDirty st dst
     | @mir.MCapGetOp dst _ _ _ -> absSetDirty st dst
     | @mir.MMakeLayerSingle dst _ _ -> absSetDirty st dst
     | @mir.MMakeLayerEffect dst _ _ -> absSetDirty st dst
@@ -4139,8 +4166,147 @@ fn releaseLocalsLoop fb rt vTag vVal lo hi =
       let _ = releaseLocalsLoop fb rt vTag vVal lo mid
       releaseLocalsLoop fb rt vTag vVal mid hi
 
-fn emitMirBody : WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> String -> Int -> Int -> List @mir.MirStmt -> Int -> List (Int, @simd_opt.SimdTy) -> FuncBuf with { Mut }
-fn emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx isClosure fnSym paramCount localsCount stmts retLocal simdLocalTys =
+fn wasmForeignTyCode : @mir.ForeignTy -> String
+fn wasmForeignTyCode ft =
+  match ft with
+    | @mir.FInt -> "i"
+    | @mir.FBool -> "b"
+    | @mir.FUnit -> "u"
+    | @mir.FString -> "s"
+    | @mir.FSlabInt -> "l"
+    | @mir.FMutBuf -> "m"
+    | @mir.FF64 -> "f"
+    | @mir.FVal -> "v"
+
+fn isScalarWasmForeignTy : @mir.ForeignTy -> Bool
+fn isScalarWasmForeignTy ft =
+  match ft with
+    | @mir.FInt -> true
+    | @mir.FBool -> true
+    | @mir.FUnit -> true
+    | _ -> false
+
+fn wasmForeignParamsValidForCm : List @mir.ForeignTy -> Int -> Bool
+fn wasmForeignParamsValidForCm ps i =
+  if i >= @list.len ps then true
+  else isScalarWasmForeignTy (mirListItem ps i) && wasmForeignParamsValidForCm ps (i + 1)
+
+fn appendWasmForeignParamTys : List @mir.ForeignTy -> Int -> MutableArray Int -> Unit with { Mut }
+fn appendWasmForeignParamTys ps i out =
+  if i >= @list.len ps then ()
+  else
+    let _ =
+      match mirListItem ps i with
+        | @mir.FInt -> @mutableArray.push out (vtI64 ())
+        | @mir.FBool -> @mutableArray.push out (vtI32 ())
+        | @mir.FF64 -> @mutableArray.push out (vtF64 ())
+        | @mir.FUnit -> ()
+        | _ -> @mutableArray.push out (vtI32 ())
+    appendWasmForeignParamTys ps (i + 1) out
+
+fn wasmForeignResultTys : @mir.ForeignTy -> List Int
+fn wasmForeignResultTys ft =
+  match ft with
+    | @mir.FUnit -> []
+    | @mir.FInt -> [vtI64 ()]
+    | @mir.FBool -> [vtI32 ()]
+    | @mir.FF64 -> [vtF64 ()]
+    | _ -> [vtI32 ()]
+
+fn wasmForeignSigKey : @mir.MirWasmForeignDecl -> String with { Mut }
+fn wasmForeignSigKey d =
+  let b = @mutableBuffer.new ()
+  let _ = @mutableBuffer.pushStr b d.moduleName
+  let _ = @mutableBuffer.pushStr b "|"
+  let _ = @mutableBuffer.pushStr b d.symbol
+  let _ = @mutableBuffer.pushStr b "|"
+  let _ = @mutableBuffer.pushStr b (if d.needsCtx then "c" else "n")
+  let _ = @mutableBuffer.pushStr b (if d.isAsync then "a" else "s")
+  let _ = @mutableBuffer.pushStr b ":"
+  let _ = @list.fold (\_ ft -> @mutableBuffer.pushStr b (wasmForeignTyCode ft)) () d.params
+  let _ = @mutableBuffer.pushStr b "->"
+  let _ = @mutableBuffer.pushStr b (wasmForeignTyCode d.ret)
+  @mutableBuffer.toString b
+
+fn hashWasmForeignDecls : List @mir.MirWasmForeignDecl -> Int -> String with { Mut }
+fn hashWasmForeignDecls ds i =
+  if i >= @list.len ds then ""
+  else wasmForeignSigKey (mirListItem ds i) ++ ";" ++ hashWasmForeignDecls ds (i + 1)
+
+fn declareWasmForeignLoop : WasmMod -> List @mir.MirWasmForeignDecl -> Int -> Bool -> MutableMap String Int -> MutableMap String String -> MutableMap Int Int -> Unit ! [IoError] with { Mut }
+fn declareWasmForeignLoop m ds i command seenModSym seenSig idxMap =
+  if i >= @list.len ds then ()
+  else
+    let d = mirListItem ds i
+    let _ =
+      if command && (d.isAsync || d.needsCtx || not (isScalarWasmForeignTy d.ret) || not (wasmForeignParamsValidForCm d.params 0)) then
+        raise (IoError { message = "[TKY-WASM-CM-001] foreign wasm `" ++ d.moduleName ++ "::" ++ d.symbol ++ "` is not supported on wasm-cm (only synchronous scalar Int/Bool/Unit imports are allowed)" })
+      else ()
+    let key = d.moduleName ++ "\n" ++ d.symbol
+    let sig = wasmForeignSigKey d
+    let _ =
+      if @mutableMap.has seenModSym key then
+        let prevSig = @mutableMap.getOr seenSig key ""
+        if prevSig != sig then
+          raise (IoError { message = "[TKY-WASM-HOST-002] conflicting foreign wasm signatures for `" ++ d.moduleName ++ "::" ++ d.symbol ++ "`" })
+        else
+          @mutableMap.set idxMap d.id (@mutableMap.getOr seenModSym key 0)
+      else
+        let ps = @mutableArray.new ()
+        let _ = if d.needsCtx then @mutableArray.push ps (vtI32 ()) else ()
+        let _ = appendWasmForeignParamTys d.params 0 ps
+        let fidx = addImportFunc m d.moduleName d.symbol (@mutableArray.toList ps) (wasmForeignResultTys d.ret)
+        let _ = @mutableMap.set seenModSym key fidx
+        let _ = @mutableMap.set seenSig key sig
+        @mutableMap.set idxMap d.id fidx
+    declareWasmForeignLoop m ds (i + 1) command seenModSym seenSig idxMap
+
+fn declareWasmForeignImports : WasmMod -> List @mir.MirWasmForeignDecl -> Bool -> MutableMap Int Int -> Unit ! [IoError] with { Mut }
+fn declareWasmForeignImports m ds command idxMap =
+  declareWasmForeignLoop m ds 0 command (@mutableMap.new ()) (@mutableMap.new ()) idxMap
+
+fn findWasmForeignDecl : List @mir.MirWasmForeignDecl -> Int -> Int -> @mir.MirWasmForeignDecl
+fn findWasmForeignDecl ds i targetId =
+  let d = mirListItem ds i
+  if d.id == targetId || i + 1 >= @list.len ds then d
+  else findWasmForeignDecl ds (i + 1) targetId
+
+fn emitWasmForeignArgs : WasmEmit -> List @mir.MirForeignArg -> Int -> Unit with { Mut }
+fn emitWasmForeignArgs e args i =
+  if i >= @list.len args then ()
+  else
+    let a = mirListItem args i
+    let _ =
+      match a.ty with
+        | @mir.FInt -> localGet e.fb (emitterSlot e.vVal a.local)
+        | @mir.FBool ->
+          let _ = localGet e.fb (emitterSlot e.vVal a.local)
+          op e.fb 167
+        | @mir.FF64 ->
+          let _ = localGet e.fb (emitterSlot e.vVal a.local)
+          op e.fb 191
+        | @mir.FUnit -> ()
+        | _ -> emitPushObjPtr e a.local
+    emitWasmForeignArgs e args (i + 1)
+
+fn emitCallForeignWasmStmt : WasmEmit -> Int -> Int -> List @mir.MirForeignArg -> @mir.ForeignTy -> Unit with { Mut }
+fn emitCallForeignWasmStmt e dst declId args ret =
+  let decl = findWasmForeignDecl e.wasmForeignDecls 0 declId
+  let fidx = @mutableMap.getOr e.wasmForeignIdx declId (-1)
+  let _ = if decl.needsCtx then localGet e.fb 0 else ()
+  let _ = emitWasmForeignArgs e args 0
+  let _ = callFn e.fb fidx
+  match ret with
+    | @mir.FUnit -> emitSetUnit e dst
+    | @mir.FInt -> emitSetInt e dst
+    | @mir.FBool -> emitSetBool e dst
+    | @mir.FF64 ->
+      let _ = op e.fb 189
+      emitSetF64Bits e dst
+    | _ -> emitSetObj e dst
+
+fn emitMirBody : WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> Bool -> String -> Int -> Int -> List @mir.MirStmt -> Int -> List (Int, @simd_opt.SimdTy) -> FuncBuf with { Mut }
+fn emitMirBody rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx isClosure fnSym paramCount localsCount stmts retLocal simdLocalTys =
   let frame = computeFramePlan stmts simdLocalTys
   let totalParams = if isClosure then 6 else 2 + paramCount * 2 + 1
   let outParam = if isClosure then 5 else totalParams - 1
@@ -4195,7 +4361,9 @@ fn emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx clos
   let cleanupDepth = blockEmpty fb
   let tailLoopDepth = if useTailLoop then loopEmpty fb else (-1)
   let em = WasmEmit {
-    fb = fb, rt = rt, si = si, fnIdx = fnIdx, fastFns = fastFns, fastFnIdx = fastFnIdx,
+    fb = fb, rt = rt, si = si, fnIdx = fnIdx,
+    wasmForeignDecls = wasmForeignDecls, wasmForeignIdx = wasmForeignIdx,
+    fastFns = fastFns, fastFnIdx = fastFnIdx,
     fastPureFnIdx = fastPureFnIdx, fastPureNeedsCtx = fastPureNeedsCtx, closTabIdx = closTabIdx,
     frame = frame, isClosure = isClosure, fnSym = fnSym, paramCount = paramCount,
     ownedParamsLocal = ownedParamsLocal, taTag = taTag, taVal = taVal, tailLoopDepth = tailLoopDepth,
@@ -4404,21 +4572,21 @@ fn pushWasmTysList out xs i =
     let _ = @mutableArray.push out (mirListItem xs i)
     pushWasmTysList out xs (i + 1)
 
-fn emitAllClosures : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirClosureFn -> MutableArray Int -> Int -> Int -> Unit with { Mut }
-fn emitAllClosures m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs lo hi =
+fn emitAllClosures : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirClosureFn -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn emitAllClosures m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs lo hi =
   if lo >= hi then ()
   else
     if hi - lo == 1 then
       let c = mirListItem cs lo
-      let fb = emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx true "" 0 c.localsCount c.body c.retLocal c.simdLocalTys
+      let fb = emitMirBody rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx true "" 0 c.localsCount c.body c.retLocal c.simdLocalTys
       defineFunc m (emitterSlot fidxs lo) fb
     else
       let mid = lo + (hi - lo) / 2
-      let _ = emitAllClosures m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs lo mid
-      emitAllClosures m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs mid hi
+      let _ = emitAllClosures m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs lo mid
+      emitAllClosures m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fidxs mid hi
 
-fn emitAllFns : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirFn -> MutableArray Int -> Int -> Int -> Unit with { Mut }
-fn emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs lo hi =
+fn emitAllFns : WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirFn -> MutableArray Int -> Int -> Int -> Unit with { Mut }
+fn emitAllFns m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs lo hi =
   if lo >= hi then ()
   else
     if hi - lo == 1 then
@@ -4438,12 +4606,12 @@ fn emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx clo
         let wrapFb = emitFastWasmWrapper rt ffidx pfidx f fm
         defineFunc m (emitterSlot fidxs lo) wrapFb
       else
-        let fb = emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx false f.symbol f.paramCount f.localsCount f.body f.retLocal f.simdLocalTys
+        let fb = emitMirBody rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx false f.symbol f.paramCount f.localsCount f.body f.retLocal f.simdLocalTys
         defineFunc m (emitterSlot fidxs lo) fb
     else
       let mid = lo + (hi - lo) / 2
-      let _ = emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs lo mid
-      emitAllFns m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs mid hi
+      let _ = emitAllFns m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs lo mid
+      emitAllFns m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fidxs mid hi
 
 fn moduleStem : String -> String
 fn moduleStem modName =
@@ -4499,14 +4667,27 @@ fn encodeWasmModuleWithLimit prog meta rtStats maxPages =
   let (m, _, _) = buildCoreModule prog meta rtStats false (-1)
   encodeModuleWithLimit m maxPages
 
+pub fn encodeCommandCoresWithWit : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Int -> Array @wasm_cm.ParsedWitPkg -> (MutableBuffer, MutableBuffer, Bool, Bool) ! [IoError] with { Mut }
+pub fn encodeCommandCoresWithWit prog meta rtStats cachePid witPkgs =
+  let (m, heapBase, feat) = buildCoreModuleWithWit prog meta rtStats true cachePid witPkgs
+  let prelude = commandPrelude m.initPages heapBase feat rtStats
+  (prelude, encodeCoreMemory m 65536 true, feat.usesCompress, feat.usesImage)
+
+pub fn encodeCommandCoresWithExt : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Int -> (MutableBuffer, MutableBuffer, Bool, Bool) ! [IoError] with { Mut }
+pub fn encodeCommandCoresWithExt prog meta rtStats cachePid =
+  encodeCommandCoresWithWit prog meta rtStats cachePid (@array.empty ())
+
 pub fn encodeCommandCores : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Int -> (MutableBuffer, MutableBuffer) ! [IoError] with { Mut }
 pub fn encodeCommandCores prog meta rtStats cachePid =
-  let (m, heapBase, feat) = buildCoreModule prog meta rtStats true cachePid
-  let prelude = commandPrelude m.initPages heapBase feat rtStats
-  (prelude, encodeCoreMemory m 65536 true)
+  let (prelude, body, _, _) = encodeCommandCoresWithExt prog meta rtStats cachePid
+  (prelude, body)
 
 fn buildCoreModuleRaw : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Bool -> Bool -> Int -> Int -> (WasmMod, Int, Int, WasmStdlibFeatures, WasmRt, MutableMap String Int) ! [IoError] with { Mut }
 fn buildCoreModuleRaw prog meta rtStats command cmLibrary cachePid extraScratchBytes =
+  buildCoreModuleRawWithWit prog meta rtStats command cmLibrary cachePid extraScratchBytes (@array.empty ())
+
+fn buildCoreModuleRawWithWit : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Bool -> Bool -> Int -> Int -> Array @wasm_cm.ParsedWitPkg -> (WasmMod, Int, Int, WasmStdlibFeatures, WasmRt, MutableMap String Int) ! [IoError] with { Mut }
+fn buildCoreModuleRawWithWit prog meta rtStats command cmLibrary cachePid extraScratchBytes witPkgs =
   if @list.len prog.foreignDecls > 0 || @list.len prog.tsForeignDecls > 0 then
     raise (IoError { message = "Wasm target does not support native C/Rust/TS foreign functions" })
   else
@@ -4530,7 +4711,10 @@ fn buildCoreModuleRaw prog meta rtStats command cmLibrary cachePid extraScratchB
     let allocations = if command then addImportFunc m "prelude" "adapterAllocations" [] [vtI64 ()] else (-1)
     let rename = if command && cachePid >= 0 then addImportFunc m "adapter" "cache_rename" [i, i, i, i] [i] else (-1)
     let unlink = if command && cachePid >= 0 then addImportFunc m "adapter" "cache_unlink" [i, i] [i] else (-1)
+    let wasmForeignIdx = @mutableMap.new ()
+    let witPlans0 = declareWasmForeignImportsWithWit m prog.wasmForeignDecls command witPkgs wasmForeignIdx
     let rt = declareRuntime m heapBase stdFeat rtStats command cmLibrary
+    let witPlans = declareWasmForeignTrampolines m witPlans0 wasmForeignIdx
     let closTabIdx = @mutableMap.new ()
     let closFidxs = @mutableArray.new ()
     let _ = declareAllClosures m prog.closures 0 (@list.len prog.closures) closTabIdx closFidxs
@@ -4542,8 +4726,9 @@ fn buildCoreModuleRaw prog meta rtStats command cmLibrary cachePid extraScratchB
     let exportSyms = buildWasmExportSet prog
     let _ = declareAllFns m meta.fastFns fastPureNeedsCtx exportSyms prog.functions 0 (@list.len prog.functions) fnIdx fastFnIdx fastPureFnIdx fnFidxs
     let _ = emitRtBodies m rt stdFeat
-    let _ = emitAllClosures m rt si fnIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures closFidxs 0 (@list.len prog.closures)
-    let _ = emitAllFns m rt si fnIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.functions fnFidxs 0 (@list.len prog.functions)
+    let _ = emitWasmForeignTrampolines m rt witPlans
+    let _ = emitAllClosures m rt si fnIdx prog.wasmForeignDecls wasmForeignIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures closFidxs 0 (@list.len prog.closures)
+    let _ = emitAllFns m rt si fnIdx prog.wasmForeignDecls wasmForeignIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.functions fnFidxs 0 (@list.len prog.functions)
     let _ =
       if command then
         let entry = @mutableMap.getOr fnIdx prog.entryFn (-1)
@@ -4561,7 +4746,11 @@ fn buildCoreModuleRaw prog meta rtStats command cmLibrary cachePid extraScratchB
 
 fn buildCoreModule : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Bool -> Int -> (WasmMod, Int, WasmStdlibFeatures) ! [IoError] with { Mut }
 fn buildCoreModule prog meta rtStats command cachePid =
-  let (m, _, heapBase, stdFeat, _, _) = buildCoreModuleRaw prog meta rtStats command false cachePid 0
+  buildCoreModuleWithWit prog meta rtStats command cachePid (@array.empty ())
+
+fn buildCoreModuleWithWit : @mir.MirProgram -> @mir.MirOptMeta -> Bool -> Bool -> Int -> Array @wasm_cm.ParsedWitPkg -> (WasmMod, Int, WasmStdlibFeatures) ! [IoError] with { Mut }
+fn buildCoreModuleWithWit prog meta rtStats command cachePid witPkgs =
+  let (m, _, heapBase, stdFeat, _, _) = buildCoreModuleRawWithWit prog meta rtStats command false cachePid 0 witPkgs
   (dceWasmModule m, heapBase, stdFeat)
 
 -- TypeScript resolves an explicit .mjs import to .d.mts in NodeNext mode.
@@ -4578,7 +4767,8 @@ pub fn emitWasmDirectWithWsAndMeta prog meta ws wasmPath wasmFilename wantJs mjs
   let wasmBuf = encodeWasmModuleWithLimit prog meta rtStats (wasmMaxPages mjsPath)
   let _ = @fs.writeBuffer wasmPath wasmBuf
   if wantJs then
-    let (mjsSrc, dtsSrc) = generateJsAndDts prog ws wasmFilename
+    let hosts = loadJsHostBundles prog ws
+    let (mjsSrc, dtsSrc) = generateJsAndDtsWithHosts prog ws wasmFilename hosts
     let _ = @fs.writeFile mjsPath mjsSrc
     writeJsDeclarations dtsPath dtsSrc
   else ()
@@ -4613,6 +4803,8 @@ fn wbStdFeatKey feat rtStats nImports =
   wbBoolBit feat.usesEnv ++
   wbBoolBit feat.usesProc ++
   wbBoolBit feat.usesCrypto ++
+  wbBoolBit feat.usesCompress ++
+  wbBoolBit feat.usesImage ++
   wbBoolBit feat.usesSys ++
   wbBoolBit feat.usesFiber ++
   wbBoolBit feat.usesFiberRace ++
@@ -4624,6 +4816,7 @@ fn wbStdFeatKey feat rtStats nImports =
   wbBoolBit feat.usesSimd ++
   wbBoolBit feat.hasErrBox ++
   wbBoolBit feat.hasHttpFetch ++
+  wbBoolBit feat.hasWasmForeigns ++
   wbBoolBit rtStats ++
   "|" ++ @int.toString nImports
 
@@ -4817,18 +5010,18 @@ fn wbApplyFnBodies m fns idxs fnFidxs fastFnIdx fastPureFnIdx loaded i n cursor 
       let _ = defineRawFunc m (emitterSlot fnFidxs fi) (emitterSlot loaded cursor)
       wbApplyFnBodies m fns idxs fnFidxs fastFnIdx fastPureFnIdx loaded (i + 1) n (cursor + 1)
 
-fn wbEmitClosIdxList : WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirClosureFn -> MutableArray Int -> Int -> Int -> MutableArray MutableBuffer -> Unit with { Mut }
-fn wbEmitClosIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs idxs i n collectOut =
+fn wbEmitClosIdxList : WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirClosureFn -> MutableArray Int -> Int -> Int -> MutableArray MutableBuffer -> Unit with { Mut }
+fn wbEmitClosIdxList rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs idxs i n collectOut =
   if i >= n then ()
   else
     let ci = emitterSlot idxs i
     let c = mirListItem cs ci
-    let fb = emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx true "" 0 c.localsCount c.body c.retLocal c.simdLocalTys
+    let fb = emitMirBody rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx true "" 0 c.localsCount c.body c.retLocal c.simdLocalTys
     let _ = @mutableArray.push collectOut (finishFuncBuf fb)
-    wbEmitClosIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs idxs (i + 1) n collectOut
+    wbEmitClosIdxList rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs idxs (i + 1) n collectOut
 
-fn wbEmitFnIdxList : WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirFn -> MutableArray Int -> Int -> Int -> MutableArray MutableBuffer -> Unit with { Mut }
-fn wbEmitFnIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns idxs i n collectOut =
+fn wbEmitFnIdxList : WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> List @mir.MirFn -> MutableArray Int -> Int -> Int -> MutableArray MutableBuffer -> Unit with { Mut }
+fn wbEmitFnIdxList rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns idxs i n collectOut =
   if i >= n then ()
   else
     let fi = emitterSlot idxs i
@@ -4849,9 +5042,9 @@ fn wbEmitFnIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx 
         let wrapFb = emitFastWasmWrapper rt ffidx pfidx f fm
         @mutableArray.push collectOut (finishFuncBuf wrapFb)
       else
-        let fb = emitMirBody rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx false f.symbol f.paramCount f.localsCount f.body f.retLocal f.simdLocalTys
+        let fb = emitMirBody rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx false f.symbol f.paramCount f.localsCount f.body f.retLocal f.simdLocalTys
         @mutableArray.push collectOut (finishFuncBuf fb)
-    wbEmitFnIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns idxs (i + 1) n collectOut
+    wbEmitFnIdxList rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns idxs (i + 1) n collectOut
 
 fn wbPlanPkgs :
   WasmMod -> MutableMap String @mir.MirFnFastMeta ->
@@ -4884,35 +5077,35 @@ fn wbPlanPkgs m fastFns fastFnIdx fastPureFnIdx closTabIdx cs closFidxs fns fnFi
     wbPlanPkgs m fastFns fastFnIdx fastPureFnIdx closTabIdx cs closFidxs fns fnFidxs closByPkg fnsByPkg pkgMetas (i + 1) n cumKey misses
 
 fn wbCollectBodies :
-  WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta ->
+  WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta ->
   MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
   List @mir.MirClosureFn -> List @mir.MirFn -> MutableArray Int -> MutableArray Int -> MutableArray MutableBuffer with { Mut }
-fn wbCollectBodies rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fns cIdxs fIdxs =
+fn wbCollectBodies rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fns cIdxs fIdxs =
   let out = @mutableArray.new ()
-  let _ = wbEmitClosIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs cIdxs 0 (@mutableArray.len cIdxs) out
-  let _ = wbEmitFnIdxList rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fIdxs 0 (@mutableArray.len fIdxs) out
+  let _ = wbEmitClosIdxList rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs cIdxs 0 (@mutableArray.len cIdxs) out
+  let _ = wbEmitFnIdxList rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx fns fIdxs 0 (@mutableArray.len fIdxs) out
   out
 
 fn wbPublishBodies :
-  WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta ->
+  WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta ->
   MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
   List @mir.MirClosureFn -> MutableArray Int -> List @mir.MirFn -> MutableArray Int ->
   List (WasmPkgCacheMeta, String, List Int, List Int) -> Array (Array String) -> Int -> Int -> Unit with { Fs, Mut }
-fn wbPublishBodies m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs misses generated i n =
+fn wbPublishBodies m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs misses generated i n =
   if i < 0 || i >= n || i >= @list.len misses then ()
   else
     let (pm, key, ci, fi) = @list.at misses i
     let cIdxs = @mutableArray.fromList ci
     let fIdxs = @mutableArray.fromList fi
     let bodies =
-      if i >= @array.len generated then wbCollectBodies rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fns cIdxs fIdxs
+      if i >= @array.len generated then wbCollectBodies rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs fns cIdxs fIdxs
       else
         let bytes = @array.at generated i
         @mutableArray.fromArray (@array.map (\b -> @mutableBuffer.fromString b) bytes)
     let cursor = wbApplyClosBodies m cs cIdxs closFidxs bodies 0 (@list.len ci) 0
     let _ = wbApplyFnBodies m fns fIdxs fnFidxs fastFnIdx fastPureFnIdx bodies 0 (@list.len fi) cursor
     let _ = wbStoreCache pm.cacheDir pm.cacheFile key bodies
-    wbPublishBodies m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs misses generated (i + 1) n
+    wbPublishBodies m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs misses generated (i + 1) n
 
 -- Pair each unit with the immutable metadata shared by this batch.
 fn wbQueueInputs : List a -> Int -> Int -> b -> MutableArray (a, b) -> Unit with { Mut }
@@ -4929,12 +5122,12 @@ fn wbParallelBatch misses workers =
   misses >= 4 && workers > 1
 
 fn wbEmitPkgsCached :
-  WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> MutableMap String @mir.MirFnFastMeta ->
+  WasmMod -> WasmRt -> StrInterner -> MutableMap String Int -> List @mir.MirWasmForeignDecl -> MutableMap Int Int -> MutableMap String @mir.MirFnFastMeta ->
   MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int ->
   List @mir.MirClosureFn -> MutableArray Int -> List @mir.MirFn -> MutableArray Int ->
   MutableMap Int (MutableArray Int) -> MutableMap Int (MutableArray Int) ->
   List WasmPkgCacheMeta -> Int -> Int -> String -> Unit with { Fs, Mut, Async }
-fn wbEmitPkgsCached m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs closByPkg fnsByPkg pkgMetas i n prevCumKey =
+fn wbEmitPkgsCached m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs closByPkg fnsByPkg pkgMetas i n prevCumKey =
   let pending = @mutableArray.new ()
   let _ = wbPlanPkgs m fastFns fastFnIdx fastPureFnIdx closTabIdx cs closFidxs fns fnFidxs closByPkg fnsByPkg pkgMetas i n prevCumKey pending
   let misses = @mutableArray.toList pending
@@ -4947,23 +5140,24 @@ fn wbEmitPkgsCached m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsC
       let lens = @mutableMap.toMap si.lens
       let base = si.base
       let fnIdxMap = @mutableMap.toMap fnIdx
+      let wasmForeignIdxMap = @mutableMap.toMap wasmForeignIdx
       let fastFnsMap = @mutableMap.toMap fastFns
       let fastFnIdxMap = @mutableMap.toMap fastFnIdx
       let fastPureFnIdxMap = @mutableMap.toMap fastPureFnIdx
       let fastPureNeedsCtxMap = @mutableMap.toMap fastPureNeedsCtx
       let closTabIdxMap = @mutableMap.toMap closTabIdx
       let inputs = @mutableArray.new ()
-      let _ = wbQueueInputs misses 0 count (rt, cs, fns, base, offsets, lens, fnIdxMap, fastFnsMap, fastFnIdxMap, fastPureFnIdxMap, fastPureNeedsCtxMap, closTabIdxMap) inputs
+      let _ = wbQueueInputs misses 0 count (rt, cs, fns, base, offsets, lens, fnIdxMap, wasmForeignDecls, wasmForeignIdxMap, fastFnsMap, fastFnIdxMap, fastPureFnIdxMap, fastPureNeedsCtxMap, closTabIdxMap) inputs
       let frozen = @array.fromList (@mutableArray.toList inputs)
       @parallelism.map (\input ->
         @mut.withLocalMut (\() ->
           let (item, metadata) = input
-          let (rt, cs, fns, base, offsets, lens, fnIdxMap, fastFnsMap, fastFnIdxMap, fastPureFnIdxMap, fastPureNeedsCtxMap, closTabIdxMap) = metadata
+          let (rt, cs, fns, base, offsets, lens, fnIdxMap, wasmForeignDecls, wasmForeignIdxMap, fastFnsMap, fastFnIdxMap, fastPureFnIdxMap, fastPureNeedsCtxMap, closTabIdxMap) = metadata
           let (_, _, ci, fi) = item
           let localSi = StrInterner { base = base, buf = @mutableBuffer.new (), offsets = @mutableMap.fromMap offsets, lens = @mutableMap.fromMap lens }
-          let bodies = wbCollectBodies rt localSi (@mutableMap.fromMap fnIdxMap) (@mutableMap.fromMap fastFnsMap) (@mutableMap.fromMap fastFnIdxMap) (@mutableMap.fromMap fastPureFnIdxMap) (@mutableMap.fromMap fastPureNeedsCtxMap) (@mutableMap.fromMap closTabIdxMap) cs fns (@mutableArray.fromList ci) (@mutableArray.fromList fi)
+          let bodies = wbCollectBodies rt localSi (@mutableMap.fromMap fnIdxMap) wasmForeignDecls (@mutableMap.fromMap wasmForeignIdxMap) (@mutableMap.fromMap fastFnsMap) (@mutableMap.fromMap fastFnIdxMap) (@mutableMap.fromMap fastPureFnIdxMap) (@mutableMap.fromMap fastPureNeedsCtxMap) (@mutableMap.fromMap closTabIdxMap) cs fns (@mutableArray.fromList ci) (@mutableArray.fromList fi)
           @array.map (\b -> @mutableBuffer.toString b) (@mutableArray.toArray bodies))) frozen
-  wbPublishBodies m rt si fnIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs misses generated 0 count
+  wbPublishBodies m rt si fnIdx wasmForeignDecls wasmForeignIdx fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx cs closFidxs fns fnFidxs misses generated 0 count
 
 pub fn emitWasmDirectIncrementalWithWsAndMeta :
   @mir.MirProgram -> @mir.MirOptMeta -> @typ.CheckedWorkspace -> String -> String -> Bool -> String -> String -> Bool ->
@@ -4983,6 +5177,8 @@ pub fn emitWasmDirectIncrementalWithWsAndMeta prog meta ws wasmPath wasmFilename
     let _ = addData m 64 (@mutableBuffer.toString adtBuf)
     let _ = if @mutableBuffer.len si.buf > 0 then addData m 1600 (@mutableBuffer.toString si.buf) else ()
     let stdFeat = detectStdlibFeatures prog
+    let wasmForeignIdx = @mutableMap.new ()
+    let _ = declareWasmForeignImports m prog.wasmForeignDecls false wasmForeignIdx
     let rt = declareRt m heapBase stdFeat rtStats
     let closTabIdx = @mutableMap.new ()
     let closFidxs = @mutableArray.new ()
@@ -5001,16 +5197,17 @@ pub fn emitWasmDirectIncrementalWithWsAndMeta prog meta ws wasmPath wasmFilename
     let uncachedFns = @mutableArray.new ()
     let _ = wbGroupClosures prog.closures 0 (@list.len prog.closures) symToPkg closByPkg uncachedClos
     let _ = wbGroupFns prog.functions 0 (@list.len prog.functions) symToPkg fnsByPkg uncachedFns
-    let baseKey = wbHash (wbStdFeatKey stdFeat rtStats (@mutableArray.len m.imports))
-    let _ = wbEmitPkgsCached m rt si fnIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures closFidxs prog.functions fnFidxs closByPkg fnsByPkg pkgMetas 0 (@list.len pkgMetas) baseKey
-    let uncached = wbCollectBodies rt si fnIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures prog.functions uncachedClos uncachedFns
+    let baseKey = wbHash (wbStdFeatKey stdFeat rtStats (@mutableArray.len m.imports) ++ "|" ++ hashWasmForeignDecls prog.wasmForeignDecls 0)
+    let _ = wbEmitPkgsCached m rt si fnIdx prog.wasmForeignDecls wasmForeignIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures closFidxs prog.functions fnFidxs closByPkg fnsByPkg pkgMetas 0 (@list.len pkgMetas) baseKey
+    let uncached = wbCollectBodies rt si fnIdx prog.wasmForeignDecls wasmForeignIdx meta.fastFns fastFnIdx fastPureFnIdx fastPureNeedsCtx closTabIdx prog.closures prog.functions uncachedClos uncachedFns
     let cursor = wbApplyClosBodies m prog.closures uncachedClos closFidxs uncached 0 (@mutableArray.len uncachedClos) 0
     let _ = wbApplyFnBodies m prog.functions uncachedFns fnFidxs fastFnIdx fastPureFnIdx uncached 0 (@mutableArray.len uncachedFns) cursor
     let compactMod = if skipDce then m else dceWasmModule m
     let wasmBuf = encodeModuleWithLimit compactMod (wasmMaxPages mjsPath)
     let _ = @fs.writeBuffer wasmPath wasmBuf
     if wantJs then
-      let (mjsSrc, dtsSrc) = generateJsAndDts prog ws wasmFilename
+      let hosts = loadJsHostBundles prog ws
+      let (mjsSrc, dtsSrc) = generateJsAndDtsWithHosts prog ws wasmFilename hosts
       let _ = @fs.writeFile mjsPath mjsSrc
       writeJsDeclarations dtsPath dtsSrc
     else ()
@@ -5025,7 +5222,8 @@ pub fn emitWasmProjectWithWsAndMeta prog meta ws buildDir =
   let wasmPath = wasmDir ++ "/" ++ wasmFilename
   let mjsPath = wasmDir ++ "/" ++ stem ++ ".mjs"
   let dtsPath = wasmDir ++ "/" ++ stem ++ ".d.ts"
-  let (mjsSrc, dtsSrc) = generateJsAndDts prog ws wasmFilename
+  let hosts = loadJsHostBundles prog ws
+  let (mjsSrc, dtsSrc) = generateJsAndDtsWithHosts prog ws wasmFilename hosts
   let _ = @fs.writeBuffer wasmPath wasmBuf
   let _ = @fs.writeFile mjsPath mjsSrc
   let _ = writeJsDeclarations dtsPath dtsSrc

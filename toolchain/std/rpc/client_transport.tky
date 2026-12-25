@@ -1,0 +1,53 @@
+pub(all) record RpcHttpConfig {
+  baseUrl : String,
+  headers : Map String String
+}
+
+pub capability RpcHttpSettings {
+  config : Unit -> RpcHttpConfig ! Never
+}
+
+fn mergeRpcHeaders : Map String String -> Map String String -> List String -> Int -> Map String String
+fn mergeRpcHeaders out src keys i =
+  if i < 0 || i >= @list.len keys then out
+  else
+    let k = @list.at keys i
+    mergeRpcHeaders (@map.set out k (@map.getOr src k "")) src keys (i + 1)
+
+fn postRpc : String -> Map String String -> String -> String ! [RpcError] with { RpcHttpSettings, @platform.HttpClient, @otel.Tracer }
+fn postRpc suffix headers body =
+  let cfg = RpcHttpSettings.config ()
+  let merged = mergeRpcHeaders headers cfg.headers (@map.keys cfg.headers) 0
+  let hdrs = injectActiveTraceHeaders (@map.set merged "content-type" "application/json")
+  let resp =
+    @platform.HttpClient.send (@platform.HttpRequest { method = "POST", url = cfg.baseUrl ++ suffix, headers = hdrs, body = body })
+      |> catch
+        | @platform.HttpError { kind = _, status = _, message } -> raise (rpcError TransportFailed message)
+  if @platform.httpResponseOk resp then resp.body
+  else raise (rpcError TransportFailed ("HTTP " ++ @int.toString resp.status ++ ": " ++ resp.body))
+
+fn clientBatch : RpcBatchRequest -> RpcBatchResponse ! [RpcError] with { RpcHttpSettings, @platform.HttpClient, @otel.Tracer }
+fn clientBatch batch =
+  if @array.len batch.requests == 0 then raise (rpcError BatchEmpty "RPC batch request must not be empty")
+  else
+    let first = @array.at batch.requests 0
+    let common = sharedBatchHeaders batch.requests 1 first.headers
+    orRaise (decodeBatchResponse (postRpc "/batch" common (encodeBatchRequest batch)))
+
+-- HttpClient currently delivers a complete response, so finite SSE streams
+-- have no live socket by the time the caller receives the stream.
+fn clientStream : RpcRequest -> @stream.Stream RpcStreamFrame RpcError Unit ! [RpcError] with { RpcHttpSettings, @platform.HttpClient, @otel.Tracer, Mut }
+fn clientStream req =
+  let events = @http.parseSseFrames (postRpc "/stream" req.headers (encodeRequest req))
+  @stream.fromArray (orRaise (decodeSseFramesToArray events 0 (@array.len events) (@mutableArray.new ())))
+
+fn clientUnary : RpcRequest -> RpcResponse ! [RpcError] with { RpcHttpSettings, @platform.HttpClient, @otel.Tracer }
+fn clientUnary req = orRaise (decodeResponse (postRpc "" req.headers (encodeRequest req)))
+
+pub layer HttpClientRpcTransportLayer : RpcTransport with { RpcHttpSettings, @platform.HttpClient, @otel.Tracer, Mut } = {
+  sendUnary = \req -> clientUnary req,
+  sendBatch = \batch -> clientBatch batch,
+  sendStream = \req -> clientStream req,
+  activeStreams = \_ -> 0,
+  closeStream = \_ -> ()
+}

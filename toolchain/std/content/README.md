@@ -59,7 +59,7 @@ blocks with `@ui.markdownBlocksToUiNode` or an equivalent escaping renderer.
 
 ```tky
 let guides = @content.markdownRouter pages format layout
-let router = @http_server.routerMount parent "/guides" guides
+let router = @http.routerMount parent "/guides" guides
 ```
 
 The router uses `index.md` as the home page when available. Otherwise it

@@ -301,7 +301,7 @@ if (hasApiDir) {
       check(Array.isArray(entries) && entries.length > 0, "API search index has no entries");
       check(entries.some(item => item.pkg_path === "std/content" && item.name === "markdownRouter"),
         "Missing Markdown subrouter in API search");
-      check(entries.some(item => item.pkg_path === "std/http_server" && item.name === "exportStatic"),
+      check(entries.some(item => item.pkg_path === "std/http" && item.name === "exportStatic"),
         "Missing static exporter in API search");
       for (const item of entries) {
         const [url, anchor] = item.url.split("#");

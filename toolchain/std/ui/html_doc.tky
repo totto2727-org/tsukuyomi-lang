@@ -1,0 +1,691 @@
+-- Pure, XSS-safe sanitized HTML document AST, parser, UiNode builder, and safe HTML renderer (@ui).
+-- Symmetric to markdown.tky; zero external package dependencies.
+
+pub(all) type HtmlDocNode =
+  | HdText String
+  | HdElement String (Map String String) (Array HtmlDocNode)
+
+pub(all) record HtmlDocPolicy {
+  hdpAllowImages : Bool,
+  hdpAllowTables : Bool,
+  hdpAllowLinks : Bool,
+  hdpMaxDepth : Int
+}
+
+pub fn defaultHtmlDocPolicy : Unit -> HtmlDocPolicy
+pub fn defaultHtmlDocPolicy () =
+  HtmlDocPolicy {
+    hdpAllowImages = true,
+    hdpAllowTables = true,
+    hdpAllowLinks = true,
+    hdpMaxDepth = 64
+  }
+
+-- ---- Byte & ASCII Helpers ----
+
+fn hdIsAsciiDigit : Int -> Bool
+fn hdIsAsciiDigit b = b >= 48 && b <= 57
+
+fn hdIsAsciiUpper : Int -> Bool
+fn hdIsAsciiUpper b = b >= 65 && b <= 90
+
+fn hdIsAsciiLower : Int -> Bool
+fn hdIsAsciiLower b = b >= 97 && b <= 122
+
+fn hdIsAsciiAlpha : Int -> Bool
+fn hdIsAsciiAlpha b = hdIsAsciiUpper b || hdIsAsciiLower b
+
+fn hdIsAsciiAlnum : Int -> Bool
+fn hdIsAsciiAlnum b = hdIsAsciiAlpha b || hdIsAsciiDigit b
+
+fn hdIsWsOrCtrl : Int -> Bool
+fn hdIsWsOrCtrl b = b <= 32 || b == 127
+
+fn hdIsControlByte : Int -> Bool
+fn hdIsControlByte b = b < 32 || b == 127
+
+fn hdIsTagNameChar : Int -> Bool
+fn hdIsTagNameChar b = hdIsAsciiAlnum b || b == 45 || b == 95 || b == 58
+
+fn hdToLowerLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn hdToLowerLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let outB = if hdIsAsciiUpper b then b + 32 else b
+    let _ = @mutableBuffer.pushByte buf outB
+    hdToLowerLoop s (i + 1) n buf
+
+fn hdToLowerAscii : String -> String
+fn hdToLowerAscii s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@str.len s)
+    let _ = hdToLowerLoop s 0 (@str.len s) buf
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out)
+
+fn hdFindByteFrom : String -> Int -> Int -> Int -> Int
+fn hdFindByteFrom s target i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i (-1) == target then i
+  else hdFindByteFrom s target (i + 1) n
+
+fn hdFindSubstrFrom : String -> String -> Int -> Int -> Int -> Int
+fn hdFindSubstrFrom s needle i n m =
+  if m == 0 then i
+  else if i + m > n then -1
+  else if @str.sliceClamped s i (i + m) == needle then i
+  else hdFindSubstrFrom s needle (i + 1) n m
+
+fn hdTrimLeftWsCtrl : String -> Int -> Int -> Int
+fn hdTrimLeftWsCtrl s i n =
+  if i >= n then n
+  else if hdIsWsOrCtrl (@str.byteAtOr s i (-1)) then hdTrimLeftWsCtrl s (i + 1) n
+  else i
+
+fn hdTrimRightWsCtrl : String -> Int -> Int -> Int
+fn hdTrimRightWsCtrl s lo hi =
+  if hi <= lo then lo
+  else if hdIsWsOrCtrl (@str.byteAtOr s (hi - 1) (-1)) then hdTrimRightWsCtrl s lo (hi - 1)
+  else hi
+
+fn hdTrimWsAndCtrl : String -> String
+fn hdTrimWsAndCtrl s =
+  let n = @str.len s
+  let lo = hdTrimLeftWsCtrl s 0 n
+  let hi = hdTrimRightWsCtrl s lo n
+  if lo >= hi then ""
+  else @str.sliceClamped s lo hi
+
+fn hdHasControlLoop : String -> Int -> Int -> Bool
+fn hdHasControlLoop s i n =
+  if i >= n then false
+  else if hdIsControlByte (@str.byteAtOr s i (-1)) then true
+  else hdHasControlLoop s (i + 1) n
+
+fn hdCompactLowerLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn hdCompactLowerLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if hdIsWsOrCtrl b then ()
+      else
+        let outB = if hdIsAsciiUpper b then b + 32 else b
+        @mutableBuffer.pushByte buf outB
+    hdCompactLowerLoop s (i + 1) n buf
+
+fn hdCompactLower : String -> String
+fn hdCompactLower s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@str.len s)
+    let _ = hdCompactLowerLoop s 0 (@str.len s) buf
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out)
+
+-- ---- Entity Decoding & Escaping ----
+
+fn hdParseDecimalLoop : String -> Int -> Int -> Int -> Int
+fn hdParseDecimalLoop s i n acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if hdIsAsciiDigit b then
+      let nextAcc = if acc > 1114111 then 1114112 else acc * 10 + (b - 48)
+      hdParseDecimalLoop s (i + 1) n nextAcc
+    else
+      -1
+
+fn hdHexDigitVal : Int -> Int
+fn hdHexDigitVal b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 65 && b <= 70 then 10 + (b - 65)
+  else if b >= 97 && b <= 102 then 10 + (b - 97)
+  else -1
+
+fn hdParseHexLoop : String -> Int -> Int -> Int -> Int
+fn hdParseHexLoop s i n acc =
+  if i >= n then acc
+  else
+    let v = hdHexDigitVal (@str.byteAtOr s i (-1))
+    if v < 0 then -1
+    else
+      let nextAcc = if acc > 1114111 then 1114112 else acc * 16 + v
+      hdParseHexLoop s (i + 1) n nextAcc
+
+fn hdPushCodePoint : MutableBuffer -> Int -> Unit with { Mut }
+fn hdPushCodePoint buf cp =
+  if cp >= 0 && cp <= 127 then
+    @mutableBuffer.pushByte buf cp
+  else if cp == 160 then
+    @mutableBuffer.pushByte buf 32
+  else if cp >= 128 && cp <= 2047 then
+    let _ = @mutableBuffer.pushByte buf (192 + cp / 64)
+    @mutableBuffer.pushByte buf (128 + cp % 64)
+  else
+    @mutableBuffer.pushByte buf 63
+
+fn hdDecodeEntityName : String -> Option Int
+fn hdDecodeEntityName ent =
+  let lo = hdToLowerAscii ent
+  if ent == "amp" || lo == "amp" then Some 38
+  else if ent == "lt" || lo == "lt" then Some 60
+  else if ent == "gt" || lo == "gt" then Some 62
+  else if ent == "quot" || lo == "quot" then Some 34
+  else if ent == "apos" || lo == "apos" then Some 39
+  else if ent == "nbsp" || lo == "nbsp" then Some 160
+  else if @str.startsWith ent "#x" || @str.startsWith ent "#X" then
+    let hexStr = @str.sliceClamped ent 2 (@str.len ent)
+    if @str.len hexStr == 0 then None
+    else
+      let cp = hdParseHexLoop hexStr 0 (@str.len hexStr) 0
+      if cp >= 0 && cp <= 2047 then Some cp else None
+  else if @str.startsWith ent "#" then
+    let decStr = @str.sliceClamped ent 1 (@str.len ent)
+    if @str.len decStr == 0 then None
+    else
+      let cp = hdParseDecimalLoop decStr 0 (@str.len decStr) 0
+      if cp >= 0 && cp <= 2047 then Some cp else None
+  else
+    None
+
+fn hdDecodeEntitiesLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn hdDecodeEntitiesLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 38 then
+      let semi = hdFindByteFrom s 59 (i + 1) (@core.minInt n (i + 12))
+      if semi > i + 1 then
+        let ent = @str.sliceClamped s (i + 1) semi
+        match hdDecodeEntityName ent with
+          | Some cp ->
+            let _ = hdPushCodePoint buf cp
+            hdDecodeEntitiesLoop s (semi + 1) n buf
+          | None ->
+            let _ = @mutableBuffer.pushByte buf 38
+            hdDecodeEntitiesLoop s (i + 1) n buf
+      else
+        let _ = @mutableBuffer.pushByte buf 38
+        hdDecodeEntitiesLoop s (i + 1) n buf
+    else
+      let _ = @mutableBuffer.pushByte buf b
+      hdDecodeEntitiesLoop s (i + 1) n buf
+
+pub fn decodeHtmlEntities : String -> String
+pub fn decodeHtmlEntities s =
+  if not (@str.contains s "&") then s
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity (@str.len s)
+      let _ = hdDecodeEntitiesLoop s 0 (@str.len s) buf
+      let out = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      out)
+
+fn hdEscapeLoop : String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn hdEscapeLoop s i n buf =
+  if i >= n then ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    let _ =
+      if b == 38 then @mutableBuffer.pushStr buf "&amp;"
+      else if b == 60 then @mutableBuffer.pushStr buf "&lt;"
+      else if b == 62 then @mutableBuffer.pushStr buf "&gt;"
+      else if b == 34 then @mutableBuffer.pushStr buf "&quot;"
+      else if b == 39 then @mutableBuffer.pushStr buf "&#39;"
+      else @mutableBuffer.pushByte buf b
+    hdEscapeLoop s (i + 1) n buf
+
+pub fn escapeHtmlDoc : String -> String
+pub fn escapeHtmlDoc s =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@str.len s)
+    let _ = hdEscapeLoop s 0 (@str.len s) buf
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out)
+
+-- ---- URL Sanitization ----
+
+fn hdHasSchemePrefix : String -> Bool
+fn hdHasSchemePrefix compact =
+  let colon = hdFindByteFrom compact 58 0 (@str.len compact)
+  if colon <= 0 then false
+  else
+    let q = hdFindByteFrom compact 63 0 colon
+    let h = hdFindByteFrom compact 35 0 colon
+    let sl = hdFindByteFrom compact 47 0 colon
+    q < 0 && h < 0 && sl < 0
+
+fn hdSanitizeUrlWithMailto : String -> Bool -> String
+fn hdSanitizeUrlWithMailto raw allowMailto =
+  let decoded = decodeHtmlEntities raw
+  let trimmed = hdTrimWsAndCtrl decoded
+  if @str.len trimmed == 0 then ""
+  else if hdHasControlLoop trimmed 0 (@str.len trimmed) then ""
+  else if @str.startsWith trimmed "//" || @str.startsWith trimmed "\\\\" then ""
+  else
+    let compact = hdCompactLower trimmed
+    if @str.startsWith compact "javascript:"
+      || @str.startsWith compact "vbscript:"
+      || @str.startsWith compact "data:"
+      || @str.startsWith compact "file:"
+      || @str.startsWith compact "blob:" then ""
+    else if @str.startsWith compact "http://" || @str.startsWith compact "https://" then trimmed
+    else if allowMailto && @str.startsWith compact "mailto:" then trimmed
+    else if @str.startsWith trimmed "#" && allowMailto then trimmed
+    else if @str.startsWith trimmed "/" && not (@str.startsWith trimmed "//") then trimmed
+    else if @str.startsWith trimmed "./" || @str.startsWith trimmed "../" then trimmed
+    else if hdHasSchemePrefix compact then ""
+    else ""
+
+pub fn sanitizeHtmlUrl : String -> String
+pub fn sanitizeHtmlUrl raw =
+  hdSanitizeUrlWithMailto raw true
+
+fn hdSanitizeImgSrc : String -> String
+fn hdSanitizeImgSrc raw =
+  hdSanitizeUrlWithMailto raw false
+
+fn hdIsExternalUrl : String -> Bool
+fn hdIsExternalUrl safeUrl =
+  let lo = hdToLowerAscii safeUrl
+  @str.startsWith lo "http://" || @str.startsWith lo "https://"
+
+-- ---- Tag & Attribute Allowlists ----
+
+pub fn isHtmlTagBlocked : String -> Bool
+pub fn isHtmlTagBlocked rawTag =
+  let tag = hdToLowerAscii rawTag
+  tag == "script"
+    || tag == "style"
+    || tag == "iframe"
+    || tag == "object"
+    || tag == "embed"
+    || tag == "svg"
+    || tag == "math"
+    || tag == "template"
+    || tag == "noscript"
+    || tag == "form"
+    || tag == "input"
+    || tag == "textarea"
+    || tag == "select"
+    || tag == "button"
+    || tag == "base"
+    || tag == "meta"
+    || tag == "link"
+    || tag == "applet"
+
+fn hdIsVoidTag : String -> Bool
+fn hdIsVoidTag tag =
+  tag == "br" || tag == "hr" || tag == "img"
+
+pub fn isHtmlTagAllowed : String -> HtmlDocPolicy -> Bool
+pub fn isHtmlTagAllowed rawTag policy =
+  let tag = hdToLowerAscii rawTag
+  if isHtmlTagBlocked tag then false
+  else if tag == "img" then policy.hdpAllowImages
+  else if tag == "a" then policy.hdpAllowLinks
+  else if tag == "table" || tag == "thead" || tag == "tbody" || tag == "tfoot"
+    || tag == "tr" || tag == "th" || tag == "td" then policy.hdpAllowTables
+  else
+    tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+      || tag == "p" || tag == "div" || tag == "span"
+      || tag == "strong" || tag == "b" || tag == "em" || tag == "i" || tag == "u" || tag == "s"
+      || tag == "code" || tag == "pre" || tag == "blockquote"
+      || tag == "ul" || tag == "ol" || tag == "li"
+      || tag == "dl" || tag == "dt" || tag == "dd"
+      || tag == "br" || tag == "hr" || tag == "section" || tag == "article" || tag == "aside"
+      || tag == "header" || tag == "footer" || tag == "main" || tag == "figure" || tag == "figcaption"
+      || tag == "small" || tag == "sub" || tag == "sup" || tag == "mark"
+
+pub fn isHtmlAttrAllowed : String -> String -> Bool
+pub fn isHtmlAttrAllowed rawTag rawAttr =
+  let tag = hdToLowerAscii rawTag
+  let attr = hdToLowerAscii rawAttr
+  if isHtmlTagBlocked tag then false
+  else if @str.startsWith attr "on" then false
+  else if attr == "style" || attr == "srcdoc" || attr == "formaction" || attr == "xlink:href" then false
+  else if attr == "title" || attr == "id" || attr == "class" || attr == "dir" || attr == "lang" || attr == "role" then true
+  else if @str.startsWith attr "aria-" || @str.startsWith attr "data-" then true
+  else if tag == "a" && (attr == "href" || attr == "rel") then true
+  else if tag == "img" && (attr == "src" || attr == "alt" || attr == "width" || attr == "height") then true
+  else if (tag == "th" || tag == "td") && (attr == "colspan" || attr == "rowspan" || attr == "scope") then true
+  else if tag == "ol" && attr == "start" then true
+  else false
+
+-- ---- Parser ----
+
+fn hdSkipWs : String -> Int -> Int -> Int
+fn hdSkipWs s i n =
+  if i >= n then n
+  else if hdIsWsOrCtrl (@str.byteAtOr s i (-1)) then hdSkipWs s (i + 1) n
+  else i
+
+fn hdReadNameEnd : String -> Int -> Int -> Int
+fn hdReadNameEnd s i n =
+  if i >= n then n
+  else if hdIsTagNameChar (@str.byteAtOr s i (-1)) then hdReadNameEnd s (i + 1) n
+  else i
+
+fn hdReadUnquotedAttrEnd : String -> Int -> Int -> Int
+fn hdReadUnquotedAttrEnd s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if hdIsWsOrCtrl b || b == 62 || b == 47 then i
+    else hdReadUnquotedAttrEnd s (i + 1) n
+
+fn hdFindTagClose : String -> Int -> Int -> Int
+fn hdFindTagClose s i n =
+  if i >= n then n
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b == 62 then i
+    else if b == 34 || b == 39 then
+      let qEnd = hdFindByteFrom s b (i + 1) n
+      if qEnd < 0 then n else hdFindTagClose s (qEnd + 1) n
+    else
+      hdFindTagClose s (i + 1) n
+
+fn hdParseAttrs : String -> String -> Int -> Int -> Map String String -> Map String String
+fn hdParseAttrs tag s i n acc =
+  let j = hdSkipWs s i n
+  if j >= n then acc
+  else
+    let b = @str.byteAtOr s j (-1)
+    if b == 47 || b == 62 then acc
+    else
+      let nameEnd = hdReadNameEnd s j n
+      if nameEnd == j then
+        hdParseAttrs tag s (j + 1) n acc
+      else
+        let attrName = hdToLowerAscii (@str.sliceClamped s j nameEnd)
+        let afterName = hdSkipWs s nameEnd n
+        let (rawVal, nextIdx) =
+          if afterName < n && @str.byteAtOr s afterName (-1) == 61 then
+            let valStart = hdSkipWs s (afterName + 1) n
+            if valStart >= n then ("", n)
+            else
+              let q = @str.byteAtOr s valStart (-1)
+              if q == 34 || q == 39 then
+                let qEnd = hdFindByteFrom s q (valStart + 1) n
+                if qEnd < 0 then (@str.sliceClamped s (valStart + 1) n, n)
+                else (@str.sliceClamped s (valStart + 1) qEnd, qEnd + 1)
+              else
+                let uEnd = hdReadUnquotedAttrEnd s valStart n
+                (@str.sliceClamped s valStart uEnd, uEnd)
+          else
+            ("", afterName)
+        let nextAcc =
+          if not (isHtmlAttrAllowed tag attrName) then
+            acc
+          else if tag == "a" && attrName == "href" then
+            let safeHref = sanitizeHtmlUrl rawVal
+            if @str.len safeHref == 0 then acc
+            else
+              let a1 = @map.set acc "href" safeHref
+              if hdIsExternalUrl safeHref then @map.set a1 "rel" "noopener noreferrer" else a1
+          else if tag == "a" && attrName == "rel" then
+            acc
+          else if tag == "img" && attrName == "src" then
+            let safeSrc = hdSanitizeImgSrc rawVal
+            if @str.len safeSrc == 0 then acc else @map.set acc "src" safeSrc
+          else
+            @map.set acc attrName (decodeHtmlEntities rawVal)
+        hdParseAttrs tag s nextIdx n nextAcc
+
+fn hdSkipBlockedSubtree : String -> String -> Int -> Int -> Int -> Int
+fn hdSkipBlockedSubtree s tag i n depth =
+  if i >= n then n
+  else if @str.byteAtOr s i (-1) != 60 then
+    hdSkipBlockedSubtree s tag (i + 1) n depth
+  else if i + 1 < n && @str.byteAtOr s (i + 1) (-1) == 47 then
+    let nameEnd = hdReadNameEnd s (i + 2) n
+    let closeName = hdToLowerAscii (@str.sliceClamped s (i + 2) nameEnd)
+    let gt = hdFindTagClose s nameEnd n
+    let after = if gt < n then gt + 1 else n
+    if closeName == tag then
+      if depth <= 1 then after
+      else hdSkipBlockedSubtree s tag after n (depth - 1)
+    else
+      hdSkipBlockedSubtree s tag after n depth
+  else
+    let nameEnd = hdReadNameEnd s (i + 1) n
+    let openName = hdToLowerAscii (@str.sliceClamped s (i + 1) nameEnd)
+    let gt = hdFindTagClose s nameEnd n
+    let after = if gt < n then gt + 1 else n
+    let selfClose = gt > i && @str.byteAtOr s (gt - 1) (-1) == 47
+    if openName == tag && not selfClose then
+      hdSkipBlockedSubtree s tag after n (depth + 1)
+    else
+      hdSkipBlockedSubtree s tag after n depth
+
+fn hdParseNodesLoop :
+  String -> Int -> Int -> String -> Int -> HtmlDocPolicy -> MutableArray HtmlDocNode -> Int with { Mut }
+fn hdParseNodesLoop s i n stopTag depth policy out =
+  if i >= n then n
+  else
+    let lt = hdFindByteFrom s 60 i n
+    if lt < 0 then
+      let txt = decodeHtmlEntities (@str.sliceClamped s i n)
+      let _ = if @str.len txt > 0 then @mutableArray.push out (HdText txt) else ()
+      n
+    else
+      let _ =
+        if lt > i then
+          let txt = decodeHtmlEntities (@str.sliceClamped s i lt)
+          if @str.len txt > 0 then @mutableArray.push out (HdText txt) else ()
+        else ()
+      if lt + 1 >= n then
+        let _ = @mutableArray.push out (HdText "<")
+        n
+      else if @str.startsWith (@str.sliceClamped s lt (@core.minInt n (lt + 4))) "<!--" then
+        let endC = hdFindSubstrFrom s "-->" (lt + 4) n 3
+        let nextI = if endC < 0 then n else endC + 3
+        hdParseNodesLoop s nextI n stopTag depth policy out
+      else
+        let b1 = @str.byteAtOr s (lt + 1) (-1)
+        if b1 == 33 || b1 == 63 then
+          let gt = hdFindByteFrom s 62 (lt + 2) n
+          let nextI = if gt < 0 then n else gt + 1
+          hdParseNodesLoop s nextI n stopTag depth policy out
+        else if b1 == 47 then
+          let nameEnd = hdReadNameEnd s (lt + 2) n
+          let closeName = hdToLowerAscii (@str.sliceClamped s (lt + 2) nameEnd)
+          let gt = hdFindTagClose s nameEnd n
+          if gt >= n then
+            n
+          else
+            let nextI = gt + 1
+            if @str.len stopTag > 0 && closeName == stopTag then
+              nextI
+            else
+              hdParseNodesLoop s nextI n stopTag depth policy out
+        else if not (hdIsAsciiAlpha b1) then
+          let _ = @mutableArray.push out (HdText "<")
+          hdParseNodesLoop s (lt + 1) n stopTag depth policy out
+        else
+          let nameEnd = hdReadNameEnd s (lt + 1) n
+          let tag = hdToLowerAscii (@str.sliceClamped s (lt + 1) nameEnd)
+          let gt = hdFindTagClose s nameEnd n
+          if gt >= n then
+            n
+          else
+            let afterTag = gt + 1
+            let selfClose =
+              hdIsVoidTag tag || (gt > lt && @str.byteAtOr s (gt - 1) (-1) == 47)
+            if isHtmlTagBlocked tag then
+              let nextI =
+                if selfClose then afterTag
+                else hdSkipBlockedSubtree s tag afterTag n 1
+              hdParseNodesLoop s nextI n stopTag depth policy out
+            else if depth >= @core.maxInt 1 policy.hdpMaxDepth then
+              let nextI =
+                if selfClose then afterTag
+                else hdSkipBlockedSubtree s tag afterTag n 1
+              hdParseNodesLoop s nextI n stopTag depth policy out
+            else if not (isHtmlTagAllowed tag policy) then
+              -- Unwrap unknown or policy-disabled tag: drop wrapper, sanitize children
+              hdParseNodesLoop s afterTag n stopTag depth policy out
+            else
+              let rawAttrSpan = @str.sliceClamped s nameEnd gt
+              let attrs = hdParseAttrs tag rawAttrSpan 0 (@str.len rawAttrSpan) (@map.empty ())
+              if selfClose then
+                let _ = @mutableArray.push out (HdElement tag attrs (@array.empty ()))
+                hdParseNodesLoop s afterTag n stopTag depth policy out
+              else
+                let childVec = @mutableArray.new ()
+                let nextI = hdParseNodesLoop s afterTag n tag (depth + 1) policy childVec
+                let childArr = @mutableArray.toArray childVec
+                let _ = @mutableArray.clear childVec
+                let _ = @mutableArray.push out (HdElement tag attrs childArr)
+                hdParseNodesLoop s nextI n stopTag depth policy out
+
+pub fn parseHtmlDocWithPolicy : HtmlDocPolicy -> String -> Array HtmlDocNode
+pub fn parseHtmlDocWithPolicy policy src =
+  if @str.len src == 0 then @array.empty ()
+  else
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = hdParseNodesLoop src 0 (@str.len src) "" 0 policy out
+      let arr = @mutableArray.toArray out
+      let _ = @mutableArray.clear out
+      arr)
+
+pub fn parseHtmlDoc : String -> Array HtmlDocNode
+pub fn parseHtmlDoc src =
+  parseHtmlDocWithPolicy (defaultHtmlDocPolicy ()) src
+
+-- ---- UiNode Builder ----
+
+fn hdRoleForTag : String -> AriaRole
+fn hdRoleForTag tag =
+  if tag == "a" then AriaNone
+  else if tag == "img" then AriaImage
+  else if tag == "ul" || tag == "ol" then AriaList
+  else if tag == "li" then AriaListItem
+  else if tag == "table" || tag == "blockquote" || tag == "pre" || tag == "section" || tag == "article" || tag == "aside" then AriaRegion
+  else if tag == "span" || tag == "p" || tag == "code" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" then AriaText
+  else AriaGroup
+
+fn hdNodeToUiNode : HtmlDocNode -> UiNode
+fn hdNodeToUiNode node =
+  match node with
+    | HdText txt ->
+      UiNode {
+        unTag = "span",
+        unText = txt,
+        unStyle = defaultStyle (),
+        unA11y = withRole AriaText (defaultA11y ()),
+        unProps = @map.empty (),
+        unChildren = @array.empty (),
+        unOnClick = None,
+        unOnInput = None,
+        unOnKeyDown = None,
+        unOnLayout = None
+      }
+    | HdElement tag attrs children ->
+      let uiKids = @array.map hdNodeToUiNode children
+      let base =
+        UiNode {
+          unTag = tag,
+          unText = "",
+          unStyle = defaultStyle (),
+          unA11y = withRole (hdRoleForTag tag) (defaultA11y ()),
+          unProps = attrs,
+          unChildren = uiKids,
+          unOnClick = None,
+          unOnInput = None,
+          unOnKeyDown = None,
+          unOnLayout = None
+        }
+      base
+
+pub fn htmlDocNodesToUiNode : Array HtmlDocNode -> UiNode
+pub fn htmlDocNodesToUiNode nodes =
+  let kids = @array.map hdNodeToUiNode nodes
+  let root = uiBox kids
+  nodeWithProp "class" "html-doc-root" (nodeWithStyle (withDisplay DisplayBlock (defaultStyle ())) root)
+
+pub fn htmlDoc : String -> UiNode
+pub fn htmlDoc src =
+  htmlDocNodesToUiNode (parseHtmlDoc src)
+
+-- ---- Safe HTML & Plain Text Renderers ----
+
+fn hdWriteAttrsHtml : MutableBuffer -> Map String String -> List String -> Int -> Int -> Unit with { Mut }
+fn hdWriteAttrsHtml buf attrs ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let v = @map.getOr attrs k ""
+    let _ = @mutableBuffer.pushByte buf 32
+    let _ = @mutableBuffer.pushStr buf (escapeHtmlDoc k)
+    let _ = @mutableBuffer.pushStr buf "=\""
+    let _ = @mutableBuffer.pushStr buf (escapeHtmlDoc v)
+    let _ = @mutableBuffer.pushByte buf 34
+    hdWriteAttrsHtml buf attrs ks (i + 1) n
+
+fn hdWriteNodesHtmlLoop : MutableBuffer -> Array HtmlDocNode -> Int -> Int -> Unit with { Mut }
+fn hdWriteNodesHtmlLoop buf nodes i n =
+  if i < 0 || i >= n || i >= @array.len nodes then ()
+  else
+    let _ =
+      match @array.at nodes i with
+        | HdText s -> @mutableBuffer.pushStr buf (escapeHtmlDoc s)
+        | HdElement tag attrs children ->
+          let safeTag = escapeHtmlDoc tag
+          let _ = @mutableBuffer.pushByte buf 60
+          let _ = @mutableBuffer.pushStr buf safeTag
+          let ks = @map.keys attrs
+          let _ = hdWriteAttrsHtml buf attrs ks 0 (@list.len ks)
+          if hdIsVoidTag tag then
+            @mutableBuffer.pushByte buf 62
+          else
+            let _ = @mutableBuffer.pushByte buf 62
+            let _ = hdWriteNodesHtmlLoop buf children 0 (@array.len children)
+            let _ = @mutableBuffer.pushStr buf "</"
+            let _ = @mutableBuffer.pushStr buf safeTag
+            @mutableBuffer.pushByte buf 62
+    hdWriteNodesHtmlLoop buf nodes (i + 1) n
+
+pub fn htmlDocNodesToSafeHtml : Array HtmlDocNode -> String
+pub fn htmlDocNodesToSafeHtml nodes =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = hdWriteNodesHtmlLoop buf nodes 0 (@array.len nodes)
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out)
+
+pub fn htmlDocToSafeHtml : String -> String
+pub fn htmlDocToSafeHtml src =
+  htmlDocNodesToSafeHtml (parseHtmlDoc src)
+
+fn hdWritePlainLoop : MutableBuffer -> Array HtmlDocNode -> Int -> Int -> Unit with { Mut }
+fn hdWritePlainLoop buf nodes i n =
+  if i < 0 || i >= n || i >= @array.len nodes then ()
+  else
+    let _ =
+      match @array.at nodes i with
+        | HdText s -> @mutableBuffer.pushStr buf s
+        | HdElement tag _ children ->
+          let _ = hdWritePlainLoop buf children 0 (@array.len children)
+          if tag == "p" || tag == "div" || tag == "br" || tag == "li" || tag == "tr" then
+            @mutableBuffer.pushByte buf 10
+          else ()
+    hdWritePlainLoop buf nodes (i + 1) n
+
+pub fn htmlDocPlainText : String -> String
+pub fn htmlDocPlainText src =
+  let nodes = parseHtmlDoc src
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.new ()
+    let _ = hdWritePlainLoop buf nodes 0 (@array.len nodes)
+    let out = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    out)

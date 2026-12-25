@@ -1,0 +1,184 @@
+pub(all) type HttpBody b =
+  | NoBody b
+  | JsonBody (@schema.Schema b)
+
+pub(all) record HttpEndpoint p q h b a e {
+  method : HttpMethod,
+  path : String,
+  params : @schema.Schema p,
+  query : @schema.Schema q,
+  headers : @schema.Schema h,
+  body : HttpBody b,
+  success : @schema.Schema a,
+  status : Int,
+  failure : @schema.Schema e,
+  errorStatuses : Array Int,
+  errorStatus : e -> Int
+}
+
+pub(all) record HttpInput p q h b {
+  params : p,
+  query : q,
+  headers : h,
+  body : b
+}
+
+pub(all) type HttpCallError e =
+  | DomainError e
+  | UnexpectedStatus Int
+  | InvalidResponse String
+  | NetworkError String
+
+fn apiFields : @json.JsonValue -> Map String @json.JsonValue
+fn apiFields value =
+  match value with
+    | @json.JObject fields -> fields
+    | _ -> @map.empty ()
+
+fn apiStrings : Map String @json.JsonValue -> List String -> Int -> Map String String -> Map String String
+fn apiStrings fields keys i out =
+  if i < 0 || i >= @list.len keys then out
+  else
+    let k = @list.at keys i
+    let next =
+      match @map.getOr fields k @json.JNull with
+        | @json.JString s -> @map.set out k s
+        | @json.JNull -> out
+        | v -> @map.set out k (@json.stringify v)
+    apiStrings fields keys (i + 1) next
+
+fn apiEncode : @schema.Schema a -> a -> Map String String
+fn apiEncode sch input =
+  let enc = sch.encodeJson
+  let fields = apiFields (enc input)
+  apiStrings fields (@map.keys fields) 0 (@map.empty ())
+
+fn apiPath : Array String -> Map String String -> Int -> String -> String
+fn apiPath parts params i out =
+  if i < 0 || i >= @array.len parts then if out == "" then "/" else out
+  else
+    let part = @array.at parts i
+    let segment =
+      if @str.startsWith part ":" then
+        @url.percentEncode (@map.getOr params (@str.sliceClamped part 1 (@str.len part)) "")
+      else part
+    apiPath parts params (i + 1) (out ++ "/" ++ segment)
+
+fn apiQuery : Map String String -> List String -> Int -> String -> String
+fn apiQuery fields keys i out =
+  if i < 0 || i >= @list.len keys then out
+  else
+    let k = @list.at keys i
+    let sep = if i == 0 then "?" else "&"
+    apiQuery fields keys (i + 1) (out ++ sep ++ @url.percentEncode k ++ "=" ++ @url.percentEncode (@map.getOr fields k ""))
+
+pub fn endpointRequest : HttpEndpoint p q h b a e -> String -> HttpInput p q h b -> @platform.HttpRequest
+pub fn endpointRequest ep base input =
+  let path = apiPath (splitPathSegments ep.path) (apiEncode ep.params input.params) 0 ""
+  let query = apiEncode ep.query input.query
+  let headers = apiEncode ep.headers input.headers
+  let (hdrs, body) =
+    match ep.body with
+      | NoBody _ -> (headers, "")
+      | JsonBody sch -> (@map.set headers "content-type" "application/json", @schema.encodeString sch input.body)
+  @platform.HttpRequest { method = methodToString ep.method, url = base ++ apiQuery query (@map.keys query) 0 path, headers = hdrs, body = body }
+
+fn apiHasStatus : Array Int -> Int -> Int -> Bool
+fn apiHasStatus codes status i =
+  if i < 0 || i >= @array.len codes then false
+  else if @array.at codes i == status then true
+  else apiHasStatus codes status (i + 1)
+
+pub fn callEndpoint : HttpEndpoint p q h b a e -> String -> HttpInput p q h b -> @result.Result a (HttpCallError e) ! Never with { @platform.HttpClient }
+pub fn callEndpoint ep base input =
+  (
+    let resp = @platform.HttpClient.send (endpointRequest ep base input)
+    if resp.status == ep.status then @result.Ok (@schema.decodeString ep.success resp.body)
+    else if apiHasStatus ep.errorStatuses resp.status 0 then
+      let err = @schema.decodeString ep.failure resp.body
+      let code = ep.errorStatus
+      if code err == resp.status then @result.Err (DomainError err)
+      else @result.Err (InvalidResponse "domain status mismatch")
+    else @result.Err (UnexpectedStatus resp.status)
+  )
+    |> catch
+      | @platform.HttpError { kind = _, status = _, message } -> @result.Err (NetworkError message)
+      | @schema.DecodeError { path, message } -> @result.Err (InvalidResponse (path ++ ": " ++ message))
+
+fn apiDecodePath : Map String String -> List String -> Int -> @result.Result (Map String String) ValidationErrorBody
+fn apiDecodePath fields keys i =
+  if i < 0 || i >= @list.len keys then @result.Ok fields
+  else
+    let k = @list.at keys i
+    match @url.percentDecode (@map.getOr fields k "") with
+      | @result.Err _ -> @result.Err (oaMakeValidationErr "path" 400 k "invalid escape")
+      | @result.Ok s -> apiDecodePath (@map.set fields k s) keys (i + 1)
+
+fn apiBody : HttpBody b -> HttpRequest -> @result.Result b ValidationErrorBody
+fn apiBody body req =
+  match body with
+    | NoBody value -> @result.Ok value
+    | JsonBody sch -> validateJsonBody sch req
+
+pub fn mountEndpoint : HttpRouter -> HttpEndpoint p q h b a e -> (HttpInput p q h b -> @result.Result a e ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) -> HttpRouter
+pub fn mountEndpoint router ep handler =
+  routerRoute router ep.method ep.path (HttpHandler (\req -> serveEndpoint ep handler req))
+
+fn serveEndpoint : HttpEndpoint p q h b a e -> (HttpInput p q h b -> @result.Result a e ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }) -> HttpRequest -> HttpResponse ! [HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn serveEndpoint ep handler req =
+  match apiDecodePath req.pathParams (@map.keys req.pathParams) 0 with
+    | @result.Err err -> validationErrorResponse err
+    | @result.Ok fields ->
+      match apiDecodeFields "path" ep.params fields with
+        | @result.Err err -> validationErrorResponse err
+        | @result.Ok decodedParams ->
+          let params = decodedParams
+          match apiDecodeFields "query" ep.query req.query with
+            | @result.Err err -> validationErrorResponse err
+            | @result.Ok decodedQuery ->
+              let query = decodedQuery
+              match apiDecodeFields "header" ep.headers (normalizeHeaders req.headers) with
+                | @result.Err err -> validationErrorResponse err
+                | @result.Ok decodedHeaders ->
+                  let headers = decodedHeaders
+                  match apiBody ep.body req with
+                    | @result.Err err -> validationErrorResponse err
+                    | @result.Ok body ->
+                      match handler (HttpInput { params = params, query = query, headers = headers, body = body }) with
+                        | @result.Ok value -> responseJson ep.status (@schema.encodeString ep.success value)
+                        | @result.Err err ->
+                          let code = ep.errorStatus
+                          let status = code err
+                          if apiHasStatus ep.errorStatuses status 0 then responseJson status (@schema.encodeString ep.failure err)
+                          else raise (httpError InternalError "undeclared domain status")
+
+-- Only declared fields reach a closed record decoder. HTTP headers also
+-- contain transport metadata such as Host and Content-Length.
+fn apiWireFields : String -> Map String String -> Map String @json.JsonValue -> List String -> Int -> Map String @json.JsonValue -> @json.JsonValue
+fn apiWireFields loc fields properties keys i out =
+  if i < 0 || i >= @list.len keys then @json.JObject out
+  else
+    let key = @list.at keys i
+    let wireKey = if loc == "header" then asciiLower key else key
+    let spec = apiFields (@map.getOr properties key @json.JNull)
+    let text = @map.getOr fields wireKey ""
+    let value =
+      match @map.getOr spec "type" @json.JNull with
+        | @json.JString kind ->
+          if kind == "integer" || kind == "number" || kind == "boolean" then
+            match @json.parse text with
+              | @result.Ok parsed -> parsed
+              | @result.Err _ -> @json.JString text
+          else @json.JString text
+        | _ -> @json.JString text
+    let next = if @map.has fields wireKey then @map.set out key value else out
+    apiWireFields loc fields properties keys (i + 1) next
+
+fn apiDecodeFields : String -> @schema.Schema a -> Map String String -> @result.Result a ValidationErrorBody
+fn apiDecodeFields loc sch fields =
+  let spec = apiFields sch.jsonSchema
+  let value =
+    match @map.getOr spec "properties" @json.JNull with
+      | @json.JObject props -> apiWireFields loc fields props (@map.keys props) 0 (@map.empty ())
+      | _ -> oaStringMapToJson fields
+  oaDecodeJsonWithLocation loc 400 sch value

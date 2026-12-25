@@ -1,0 +1,228 @@
+fn e2e_tperf_stepNowMs : Ref -> Int -> Int with { Mut }
+fn e2e_tperf_stepNowMs tickRef step =
+  let cur = @ref.get tickRef
+  let next = cur + step
+  let _ = @ref.set tickRef next
+  next
+
+scoped layer E2eTperfStep500TimeSourceLayer : @otel.TimeSource with { Mut } = {
+  acquire = @ref.new 1000,
+  release = \_ -> (),
+  make = \tickRef -> {
+    nowMs = \_ -> e2e_tperf_stepNowMs tickRef 500
+  }
+}
+
+fn e2e_tperf_repeatStrLoop : MutableBuffer -> String -> Int -> String with { Mut }
+fn e2e_tperf_repeatStrLoop buf chunk remaining =
+  if remaining <= 0 then
+    @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushStr buf chunk
+    e2e_tperf_repeatStrLoop buf chunk (remaining - 1)
+
+fn e2e_tperf_repeatStr : String -> Int -> String
+fn e2e_tperf_repeatStr chunk times =
+  @mut.withLocalMut (\() ->
+    e2e_tperf_repeatStrLoop (@mutableBuffer.new ()) chunk times)
+
+fn e2e_tperf_runWithMw : @http.HttpMiddleware -> @http.HttpHandler -> @http.HttpRequest -> @http.HttpResponse with { Async, Mut }
+fn e2e_tperf_runWithMw mw handler req =
+  let baseLayer =
+    E2eTperfStep500TimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let wrapped = @http.applyMiddleware mw handler
+  (
+    @http.runHandler wrapped req
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          @http.responseText s m
+  )
+    |> Effect.provide baseLayer
+
+fn tperf_isUuidV5Format : String -> Bool
+fn tperf_isUuidV5Format s =
+  @str.len s == 36
+    && @str.at s 8 == 45
+    && @str.at s 13 == 45
+    && @str.at s 18 == 45
+    && @str.at s 23 == 45
+    && @str.at s 14 == 53
+
+test "computeEtag and ifNoneMatchMatches validate strong, weak, lists, and malformed tags" =
+  let strong = @http.computeEtag "hello" false
+  let weak = @http.computeEtag "hello" true
+  let _ = @test.assertTrue (@str.startsWith strong "\"")
+  let _ = @test.assertTrue (@str.endsWith strong "\"")
+  let _ = @test.assertEq (@str.len strong) 34
+  let _ = @test.assertTrue (@str.startsWith weak "W/\"")
+  let _ = @test.assertTrue (@str.endsWith weak "\"")
+  let _ = @test.assertEq (@str.len weak) 36
+  let _ = @test.assertEq weak ("W/" ++ strong)
+  -- wildcard rules
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "*" "\"abc\"")
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "  *  " "W/\"abc\"")
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "*" ""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "*" "   "))
+  -- empty header or etag
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "" "\"abc\""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "   " "\"abc\""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"abc\"" ""))
+  -- weak comparison in both directions
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "W/\"abc\"" "\"abc\"")
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "\"abc\"" "W/\"abc\"")
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "W/\"abc\"" "W/\"abc\"")
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"abc\"" "\"def\""))
+  -- comma-separated list with quoted comma and malformed sibling
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "\"x,y\", \"abc\"" "\"abc\"")
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"x,y\", \"z\"" "\"y\""))
+  let _ = @test.assertTrue (@http.ifNoneMatchMatches "unquoted, \"abc\"" "\"abc\"")
+  -- malformed tags rejected
+  let nulTag = @binary.bytesToString (@array.fromList [34, 97, 0, 98, 34])
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"abc\"" "abc"))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"abc\"" "W/\""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"abc\"" "\"a"))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"abc\"" "a\""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"a\rb\"" "\"a\rb\""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"a\nb\"" "\"a\nb\""))
+  let _ = @test.assertTrue (not (@http.ifNoneMatchMatches "\"a\\\"b\"" "\"a\\\"b\""))
+  @test.assertTrue (not (@http.ifNoneMatchMatches nulTag nulTag))
+
+test "etagMiddleware returns 304 with preserved headers, respects existing etag, and skips non-GET/200" =
+  let defCfg = @http.defaultEtagConfig ()
+  let _ = @test.assertTrue (not defCfg.weak)
+  let strongMw = @http.etagMiddleware defCfg
+  let weakMw = @http.etagMiddleware (@http.EtagConfig { weak = true })
+  let expectedStrong = @http.computeEtag "resource-body" false
+  let expectedWeak = @http.computeEtag "resource-body" true
+  let richHandler = @http.HttpHandler (\_ ->
+    @http.responseText 200 "resource-body"
+      |> (\r -> @http.responseWithHeader r "cache-control" "public, max-age=60")
+      |> (\r -> @http.responseWithHeader r "content-location" "/res/1")
+      |> (\r -> @http.responseWithHeader r "date" "Tue, 22 Dec 2026 00:00:00 GMT")
+      |> (\r -> @http.responseWithHeader r "expires" "Tue, 22 Dec 2026 00:01:00 GMT")
+      |> (\r -> @http.responseWithHeader r "vary" "Accept-Encoding")
+      |> (\r -> @http.responseWithHeader r "x-drop" "gone")
+  )
+  -- GET 200 sets strong ETag
+  let r200 = e2e_tperf_runWithMw strongMw richHandler (@http.makeRequest @http.GET "/res" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus r200) 200
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r200) "etag") (@option.Some expectedStrong)
+  let _ = @test.assertEq (@http.responseBody r200) "resource-body"
+  -- GET 200 with non-matching if-none-match stays 200
+  let rMiss = e2e_tperf_runWithMw strongMw richHandler (@http.makeRequest @http.GET "/res" (@map.fromList [("if-none-match", "\"other\"")]) "")
+  let _ = @test.assertEq (@http.responseStatus rMiss) 200
+  let _ = @test.assertEq (@http.responseBody rMiss) "resource-body"
+  -- GET 200 matching if-none-match returns 304 with preserved headers and empty body
+  let r304 = e2e_tperf_runWithMw strongMw richHandler (@http.makeRequest @http.GET "/res" (@map.fromList [("if-none-match", expectedStrong)]) "")
+  let h304 = @http.responseHeaders r304
+  let _ = @test.assertEq (@http.responseStatus r304) 304
+  let _ = @test.assertEq (@http.responseBody r304) ""
+  let _ = @test.assertEq (@http.headerGet h304 "etag") (@option.Some expectedStrong)
+  let _ = @test.assertEq (@http.headerGet h304 "cache-control") (@option.Some "public, max-age=60")
+  let _ = @test.assertEq (@http.headerGet h304 "content-location") (@option.Some "/res/1")
+  let _ = @test.assertEq (@http.headerGet h304 "date") (@option.Some "Tue, 22 Dec 2026 00:00:00 GMT")
+  let _ = @test.assertEq (@http.headerGet h304 "expires") (@option.Some "Tue, 22 Dec 2026 00:01:00 GMT")
+  let _ = @test.assertEq (@http.headerGet h304 "vary") (@option.Some "Accept-Encoding")
+  let _ = @test.assertEq (@http.headerGet h304 "x-drop") @option.None
+  -- HEAD 200 matching weak ETag returns 304
+  let rHead304 = e2e_tperf_runWithMw weakMw richHandler (@http.makeRequest @http.HEAD "/res" (@map.fromList [("if-none-match", expectedStrong)]) "")
+  let _ = @test.assertEq (@http.responseStatus rHead304) 304
+  let _ = @test.assertEq (@http.responseBody rHead304) ""
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rHead304) "etag") (@option.Some expectedWeak)
+  -- existing handler ETag preserved
+  let hExisting = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 "resource-body") "etag" "\"custom-v9\""
+  )
+  let rExisting = e2e_tperf_runWithMw strongMw hExisting (@http.makeRequest @http.GET "/res" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rExisting) "etag") (@option.Some "\"custom-v9\"")
+  let rExisting304 = e2e_tperf_runWithMw strongMw hExisting (@http.makeRequest @http.GET "/res" (@map.fromList [("if-none-match", "\"custom-v9\"")]) "")
+  let _ = @test.assertEq (@http.responseStatus rExisting304) 304
+  -- whitespace-only existing ETag is recomputed
+  let hBlankEtag = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 "resource-body") "etag" "   "
+  )
+  let rBlankEtag = e2e_tperf_runWithMw strongMw hBlankEtag (@http.makeRequest @http.GET "/res" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rBlankEtag) "etag") (@option.Some expectedStrong)
+  -- POST 200 and GET 404 pass through untouched
+  let rPost = e2e_tperf_runWithMw strongMw richHandler (@http.makeRequest @http.POST "/res" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rPost) "etag") @option.None
+  let h404 = @http.HttpHandler (\_ -> @http.responseText 404 "not found")
+  let r404 = e2e_tperf_runWithMw strongMw h404 (@http.makeRequest @http.GET "/missing" (@map.empty ()) "")
+  @test.assertEq (@http.headerGet (@http.responseHeaders r404) "etag") @option.None
+
+test "requestIdMiddleware validates, propagates, mints distinct UUID v5 IDs, and falls back header name" =
+  let id128 = e2e_tperf_repeatStr "a" 128
+  let id129 = e2e_tperf_repeatStr "a" 129
+  let nulId = @binary.bytesToString (@array.fromList [97, 0, 98])
+  let delId = @binary.bytesToString (@array.fromList [97, 127, 98])
+  let _ = @test.assertTrue (@http.isValidRequestId "req-123_abc.456")
+  let _ = @test.assertTrue (@http.isValidRequestId id128)
+  let _ = @test.assertTrue (not (@http.isValidRequestId ""))
+  let _ = @test.assertTrue (not (@http.isValidRequestId id129))
+  let _ = @test.assertTrue (not (@http.isValidRequestId "bad id"))
+  let _ = @test.assertTrue (not (@http.isValidRequestId "bad\nid"))
+  let _ = @test.assertTrue (not (@http.isValidRequestId "bad\rid"))
+  let _ = @test.assertTrue (not (@http.isValidRequestId "bad\tid"))
+  let _ = @test.assertTrue (not (@http.isValidRequestId nulId))
+  let _ = @test.assertTrue (not (@http.isValidRequestId delId))
+  let mw = @http.requestIdMiddleware ()
+  let echoId = @http.HttpHandler (\req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = _, rawPath = _, path = _, queryString = _, query = _, pathParams = _, headers = hdrs, body = _ } = req
+    let rid =
+      match @http.headerGet hdrs "x-request-id" with
+        | @option.Some v -> v
+        | @option.None -> ""
+    @http.responseText 200 rid
+  )
+  -- valid ID propagated to downstream request and response
+  let rValid = e2e_tperf_runWithMw mw echoId (@http.makeRequest @http.GET "/id" (@map.fromList [("x-request-id", "client-req-9")]) "")
+  let _ = @test.assertEq (@http.responseBody rValid) "client-req-9"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rValid) "x-request-id") (@option.Some "client-req-9")
+  -- invalid ID and missing ID mint distinct valid UUID v5 values
+  let baseLayer =
+    E2eTperfStep500TimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let wrapped = @http.applyMiddleware mw echoId
+  let (rInv, rMiss) =
+    (
+      let a = @http.runHandler wrapped (@http.makeRequest @http.GET "/id" (@map.fromList [("x-request-id", "bad id\r\n")]) "")
+      let b = @http.runHandler wrapped (@http.makeRequest @http.GET "/id" (@map.empty ()) "")
+      (a, b)
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http.responseText s m
+          (bad, bad)
+  let gen1 = @http.responseBody rInv
+  let gen2 = @http.responseBody rMiss
+  let _ = @test.assertTrue (tperf_isUuidV5Format gen1)
+  let _ = @test.assertTrue (tperf_isUuidV5Format gen2)
+  let _ = @test.assertTrue (gen1 != gen2)
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rInv) "x-request-id") (@option.Some gen1)
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rMiss) "x-request-id") (@option.Some gen2)
+  -- custom header name
+  let mwCustom = @http.requestIdMiddlewareWith " X-Correlation-Id "
+  let echoCustom = @http.HttpHandler (\req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = _, rawPath = _, path = _, queryString = _, query = _, pathParams = _, headers = hdrs, body = _ } = req
+    let cid =
+      match @http.headerGet hdrs "x-correlation-id" with
+        | @option.Some v -> v
+        | @option.None -> ""
+    @http.responseText 200 cid
+  )
+  let rCustom = e2e_tperf_runWithMw mwCustom echoCustom (@http.makeRequest @http.GET "/c" (@map.fromList [("x-correlation-id", "corr-77")]) "")
+  let _ = @test.assertEq (@http.responseBody rCustom) "corr-77"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rCustom) "x-correlation-id") (@option.Some "corr-77")
+  -- empty and CR/LF header names fall back to x-request-id
+  let mwFallbackEmpty = @http.requestIdMiddlewareWith "   "
+  let mwFallbackCrlf = @http.requestIdMiddlewareWith "x-bad\r\nid"
+  let rFb1 = e2e_tperf_runWithMw mwFallbackEmpty echoId (@http.makeRequest @http.GET "/f" (@map.fromList [("x-request-id", "fb-1")]) "")
+  let rFb2 = e2e_tperf_runWithMw mwFallbackCrlf echoId (@http.makeRequest @http.GET "/f" (@map.fromList [("x-request-id", "fb-2")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rFb1) "x-request-id") (@option.Some "fb-1")
+  @test.assertEq (@http.headerGet (@http.responseHeaders rFb2) "x-request-id") (@option.Some "fb-2")

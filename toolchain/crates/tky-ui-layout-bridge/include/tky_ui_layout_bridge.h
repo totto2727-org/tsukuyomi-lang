@@ -50,42 +50,6 @@ _Static_assert(_Alignof(TkyUiSlabHeader) == 64, "IBSL v1 header must be 64-byte 
 
 int64_t tky_ui_layout_create(void);
 int64_t tky_ui_layout_destroy(int64_t handle);
-
-/**
- * Style slab schema (int64_t elements, trailing slots optional):
- *   [0]  display          (0=Flex, 1=Grid, 2=Block, 3=None; default 0)
- *   [1]  flex_direction   (0=Row, 1=Column, 2=RowReverse, 3=ColumnReverse; default 0)
- *   [2]  flex_wrap        (0=NoWrap, 1=Wrap, 2=WrapReverse; default 0)
- *   [3]  justify_content  (0=Start, 1=End, 2=Center, 3=SpaceBetween, 4=SpaceAround, 5=SpaceEvenly, -1=Auto; default -1)
- *   [4]  align_items      (0=Start, 1=End, 2=Center, 3=Stretch, 4=Baseline, -1=Auto; default -1)
- *   [5]  width_mode       (0=Auto, 1=Px, 2=Percent[0..100]; default 0)
- *   [6]  width_val        (default 0)
- *   [7]  height_mode      (0=Auto, 1=Px, 2=Percent[0..100]; default 0)
- *   [8]  height_val       (default 0)
- *   [9]  min_w            (-1=Auto, >=0 px; default -1)
- *   [10] min_h            (-1=Auto, >=0 px; default -1)
- *   [11] max_w            (-1=Auto, >=0 px; default -1)
- *   [12] max_h            (-1=Auto, >=0 px; default -1)
- *   [13] flex_grow_milli  (>=0, divided by 1000.0; default 0)
- *   [14] flex_shrink_milli (>=0, divided by 1000.0; default 1000)
- *   [15] pad_top          (>=0 px; default 0)
- *   [16] pad_right        (>=0 px; default 0)
- *   [17] pad_bottom       (>=0 px; default 0)
- *   [18] pad_left         (>=0 px; default 0)
- *   [19] margin_top       (px, signed; default 0)
- *   [20] margin_right     (px, signed; default 0)
- *   [21] margin_bottom    (px, signed; default 0)
- *   [22] margin_left      (px, signed; default 0)
- *   [23] gap_x            (>=0 px; default 0)
- *   [24] gap_y            (>=0 px; default 0)
- *   [25] grid_cols        (>0 creates equal 1fr columns; default 0)
- *   [26] grid_rows        (>0 creates row tracks; default 0)
- *   [27] grid_row_px      (>0 uses fixed length(px) row track, else 1fr; default 0)
- *   [28] grid_col_span    (>1 uses span(n); default 0)
- *   [29] grid_row_span    (>1 uses span(n); default 0)
- *
- * Returns sequential 0-based node index, or -1 on error.
- */
 int64_t tky_ui_layout_add_node(int64_t handle, const TkyUiSlabHeader* style_slab);
 int64_t tky_ui_layout_set_children(int64_t handle, int64_t parent_idx, const TkyUiSlabHeader* children_slab);
 int64_t tky_ui_layout_compute(int64_t handle, int64_t root_idx, int64_t avail_w, int64_t avail_h);
@@ -97,35 +61,109 @@ int64_t tky_ui_layout_get_rel_x(int64_t handle, int64_t node_idx);
 int64_t tky_ui_layout_get_rel_y(int64_t handle, int64_t node_idx);
 int64_t tky_ui_layout_active_handles(void);
 
-/* ---- Raster & Pure-Rust PNG C-ABI ---- */
+/* ---- Stateless Offscreen Core C-ABI (tky-offscreen-core) ---- */
+/* Copy returned string or buffer before the next offscreen call on this thread. */
 
-int64_t tky_ui_raster_create(int64_t width, int64_t height);
-int64_t tky_ui_raster_destroy(int64_t handle);
-int64_t tky_ui_raster_clear(int64_t handle, int64_t rgba);
-int64_t tky_ui_raster_fill_rect(int64_t handle, const TkyUiSlabHeader* rect_slab);
-int64_t tky_ui_raster_draw_text_box(int64_t handle, const TkyUiSlabHeader* box_slab, const char* text);
-int64_t tky_ui_raster_blit_rgba_slab(int64_t handle, const TkyUiSlabHeader* rgba_slab);
-int64_t tky_ui_raster_get_pixel(int64_t handle, int64_t x, int64_t y);
-int64_t tky_ui_raster_checksum(int64_t handle);
-/* Copy before the next png_bin call on this thread or thread exit. */
-int32_t tky_ui_raster_png_bin(int64_t handle, const uint8_t **out, size_t *len);
-int64_t tky_ui_raster_write_png(int64_t handle, const char* path);
-int64_t tky_ui_raster_active_handles(void);
+const char* tky_ui_offscreen_render_canvas_hex(
+    int64_t width,
+    int64_t height,
+    int64_t scale_milli,
+    int64_t fmt_code,
+    const char* ops_hex,
+    const char* slots_csv
+);
+const char* tky_ui_offscreen_render_svg_hex(
+    int64_t width,
+    int64_t height,
+    int64_t scale_milli,
+    int64_t fmt_code,
+    const char* svg,
+    const char* fonts_csv
+);
+const char* tky_ui_offscreen_decode_image_hex(const char* input_hex);
+const char* tky_ui_offscreen_encode_image_hex(
+    int64_t width,
+    int64_t height,
+    int64_t src_fmt,
+    int64_t dst_fmt,
+    const char* input_hex
+);
+const char* tky_ui_offscreen_resize_image_hex(
+    int64_t src_w,
+    int64_t src_h,
+    int64_t dst_w,
+    int64_t dst_h,
+    int64_t fmt_code,
+    const char* input_hex
+);
 
-/* ---- Icon Resizer C-ABI ---- */
-
-int64_t tky_ui_icon_resize_rgba(
+int32_t tky_ui_offscreen_render_svg_png_bin(
+    const char* svg,
+    int64_t width,
+    int64_t height,
+    const uint8_t** out,
+    size_t* len
+);
+int64_t tky_ui_offscreen_render_svg_checksum(
+    const char* svg,
+    int64_t width,
+    int64_t height
+);
+int32_t tky_ui_offscreen_encode_rgba_slab_png_bin(
+    int64_t width,
+    int64_t height,
+    const TkyUiSlabHeader* rgba_slab,
+    const uint8_t** out,
+    size_t* len
+);
+int32_t tky_ui_icon_resize_rgba_bin(
     int64_t src_w,
     int64_t src_h,
     const TkyUiSlabHeader* rgba_slab,
     int64_t dst_w,
-    int64_t dst_h
+    int64_t dst_h,
+    const uint8_t** out,
+    size_t* len
+);
+int64_t tky_ui_offscreen_write_rgba_png(
+    int64_t width,
+    int64_t height,
+    const uint8_t* rgba_ptr,
+    size_t rgba_len,
+    const char* dst_path
 );
 int64_t tky_ui_icon_resize_png(
     const char* src_path,
     int64_t dst_w,
     int64_t dst_h,
     const char* dst_path
+);
+
+int32_t tky_ui_offscreen_render_svg_rgba_buf(
+    const uint8_t* svg_ptr,
+    size_t svg_len,
+    uint32_t width,
+    uint32_t height,
+    double scale,
+    const uint8_t* fonts_pack_ptr,
+    size_t fonts_pack_len,
+    const uint8_t** out_rgba,
+    size_t* out_len,
+    uint32_t* out_px_w,
+    uint32_t* out_px_h
+);
+int32_t tky_ui_offscreen_render_canvas_rgba_buf(
+    uint32_t width,
+    uint32_t height,
+    double scale,
+    const uint8_t* ops_ptr,
+    size_t ops_len,
+    const double* slots_ptr,
+    size_t slots_len,
+    const uint8_t** out_rgba,
+    size_t* out_len,
+    uint32_t* out_px_w,
+    uint32_t* out_px_h
 );
 
 #ifdef __cplusplus

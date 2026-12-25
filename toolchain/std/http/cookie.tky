@@ -1,0 +1,406 @@
+-- RFC 6265 cookies, RFC 9110 IMF-fixdate formatting, and HMAC-SHA256 signed cookies (@http)
+
+pub(all) type SameSite =
+  | SameSiteLax
+  | SameSiteStrict
+  | SameSiteNone
+  deriving (Schema)
+
+pub(all) record CookieOptions {
+  sameSite : @option.Option SameSite,
+  httpOnly : Bool,
+  secure : Bool,
+  maxAge : @option.Option Int,
+  expires : @option.Option @datetime.DateTime,
+  path : @option.Option String,
+  domain : @option.Option String,
+  partitioned : Bool
+}
+
+pub fn defaultCookieOptions : Unit -> CookieOptions
+pub fn defaultCookieOptions () =
+  CookieOptions {
+    sameSite = @option.None,
+    httpOnly = false,
+    secure = false,
+    maxAge = @option.None,
+    expires = @option.None,
+    path = @option.Some "/",
+    domain = @option.None,
+    partitioned = false
+  }
+
+-- ---- RFC 9110 IMF-fixdate Formatting ----
+
+fn ckFloorDiv : Int -> Int -> Int
+  requires b > 0
+fn ckFloorDiv a b =
+  let q = a / b
+  let r = a % b
+  if r < 0 && b > 0 then q - 1
+  else if r > 0 && b < 0 then q - 1
+  else q
+
+fn ckFloorMod : Int -> Int -> Int
+  requires b > 0
+fn ckFloorMod a b =
+  let r = a % b
+  if r < 0 && b > 0 then r + b
+  else if r > 0 && b < 0 then r + b
+  else r
+
+-- Howard Hinnant civil-from-days (days since 1970-01-01).
+fn ckCivilFromDays : Int -> (Int, Int, Int)
+fn ckCivilFromDays days =
+  let z = days + 719468
+  let era = ckFloorDiv z 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 then mp + 3 else mp - 9
+  let year = if m <= 2 then y + 1 else y
+  (year, m, d)
+
+fn ckWeekdayName : Int -> String
+fn ckWeekdayName dow =
+  match dow with
+    | 0 -> "Sun"
+    | 1 -> "Mon"
+    | 2 -> "Tue"
+    | 3 -> "Wed"
+    | 4 -> "Thu"
+    | 5 -> "Fri"
+    | _ -> "Sat"
+
+fn ckMonthName : Int -> String
+fn ckMonthName m =
+  match m with
+    | 1 -> "Jan"
+    | 2 -> "Feb"
+    | 3 -> "Mar"
+    | 4 -> "Apr"
+    | 5 -> "May"
+    | 6 -> "Jun"
+    | 7 -> "Jul"
+    | 8 -> "Aug"
+    | 9 -> "Sep"
+    | 10 -> "Oct"
+    | 11 -> "Nov"
+    | _ -> "Dec"
+
+fn ckPushZeros : MutableBuffer -> Int -> Unit with { Mut }
+fn ckPushZeros buf count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableBuffer.pushByte buf 48
+    ckPushZeros buf (count - 1)
+
+fn ckPadPos : Int -> Int -> String
+fn ckPadPos val width =
+  let s = @int.toString val
+  let need = width - @str.len s
+  if need <= 0 then s
+  else
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity width
+      let _ = ckPushZeros buf need
+      let _ = @mutableBuffer.pushStr buf s
+      @mutableBuffer.toString buf)
+
+fn ckFormatYear : Int -> String
+fn ckFormatYear y =
+  if y < 0 then "-" ++ ckPadPos (-y) 4
+  else ckPadPos y 4
+
+pub fn formatHttpDate : @datetime.DateTime -> String
+pub fn formatHttpDate dt =
+  let ms = @datetime.toEpochMillis dt
+  let totalSec = ckFloorDiv ms 1000
+  let days = ckFloorDiv totalSec 86400
+  let sod = ckFloorMod totalSec 86400
+  let hour = sod / 3600
+  let minute = (sod % 3600) / 60
+  let second = sod % 60
+  let dow = ckFloorMod (days + 4) 7
+  let (year, month, day) = ckCivilFromDays days
+  ckWeekdayName dow ++ ", " ++ ckPadPos day 2 ++ " " ++ ckMonthName month ++ " " ++
+    ckFormatYear year ++ " " ++ ckPadPos hour 2 ++ ":" ++ ckPadPos minute 2 ++ ":" ++
+    ckPadPos second 2 ++ " GMT"
+
+-- ---- Validation Helpers ----
+
+fn ckContainsByteLoop : String -> Int -> Int -> Int -> Bool
+fn ckContainsByteLoop s target i n =
+  if i >= n then false
+  else if @str.byteAtOr s i (-1) == target then true
+  else ckContainsByteLoop s target (i + 1) n
+
+fn ckContainsByte : String -> Int -> Bool
+fn ckContainsByte s target =
+  ckContainsByteLoop s target 0 (@str.len s)
+
+fn ckFindByte : String -> Int -> Int -> Int -> Int
+fn ckFindByte s target i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i (-1) == target then i
+  else ckFindByte s target (i + 1) n
+
+fn ckFindLastByte : String -> Int -> Int -> Int
+fn ckFindLastByte s target i =
+  if i < 0 then -1
+  else if @str.byteAtOr s i (-1) == target then i
+  else ckFindLastByte s target (i - 1)
+
+-- RFC 9110 delimiter/separator characters forbidden in cookie-name tokens.
+fn ckIsSeparator : Int -> Bool
+fn ckIsSeparator b =
+  b == 40 || b == 41 || b == 60 || b == 62 || b == 64 ||
+  b == 44 || b == 59 || b == 58 || b == 92 || b == 34 ||
+  b == 47 || b == 91 || b == 93 || b == 63 || b == 61 ||
+  b == 123 || b == 125
+
+fn ckHasInvalidNameByte : String -> Int -> Int -> Bool
+fn ckHasInvalidNameByte s i n =
+  if i >= n then false
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b <= 32 || b >= 127 || ckIsSeparator b then true
+    else ckHasInvalidNameByte s (i + 1) n
+
+fn ckValidateCookieName : String -> @result.Result Unit HttpServerError
+fn ckValidateCookieName name =
+  let n = @str.len name
+  if n == 0 then
+    @result.Err (httpError BadRequest "cookie name must not be empty")
+  else if hasCrLfOrNull name || hasControlBytes name || ckHasInvalidNameByte name 0 n then
+    @result.Err (httpError BadRequest ("invalid cookie name: " ++ name))
+  else
+    @result.Ok ()
+
+fn ckValidateCookieValue : String -> @result.Result Unit HttpServerError
+fn ckValidateCookieValue value =
+  if hasCrLfOrNull value || hasControlBytes value || ckContainsByte value 59 then
+    @result.Err (httpError BadRequest "invalid byte in cookie value")
+  else
+    @result.Ok ()
+
+fn ckValidateAttrValue : String -> String -> @result.Result Unit HttpServerError
+fn ckValidateAttrValue attrName value =
+  if hasCrLfOrNull value || hasControlBytes value || ckContainsByte value 59 then
+    @result.Err (httpError BadRequest ("invalid byte in cookie attribute: " ++ attrName))
+  else
+    @result.Ok ()
+
+fn ckValidateOptAttr : String -> @option.Option String -> @result.Result Unit HttpServerError
+fn ckValidateOptAttr attrName opt =
+  match opt with
+    | @option.None -> @result.Ok ()
+    | @option.Some v -> ckValidateAttrValue attrName v
+
+fn ckSameSiteString : SameSite -> String
+fn ckSameSiteString ss =
+  match ss with
+    | SameSiteLax -> "Lax"
+    | SameSiteStrict -> "Strict"
+    | SameSiteNone -> "None"
+
+-- ---- Serialization & Parsing ----
+
+-- Note: callers using SameSiteNone should also set secure = true for browser acceptance.
+pub fn serializeSetCookie : String -> String -> CookieOptions -> @result.Result String HttpServerError
+pub fn serializeSetCookie name value opts =
+  match ckValidateCookieName name with
+    | @result.Err err -> @result.Err err
+    | @result.Ok _ ->
+      match ckValidateCookieValue value with
+        | @result.Err err -> @result.Err err
+        | @result.Ok _ ->
+          match ckValidateOptAttr "Path" opts.path with
+            | @result.Err err -> @result.Err err
+            | @result.Ok _ ->
+              match ckValidateOptAttr "Domain" opts.domain with
+                | @result.Err err -> @result.Err err
+                | @result.Ok _ ->
+                  let line =
+                    @mut.withLocalMut (\() ->
+                      let buf = @mutableBuffer.new ()
+                      let _ = @mutableBuffer.pushStr buf name
+                      let _ = @mutableBuffer.pushByte buf 61
+                      let _ = @mutableBuffer.pushStr buf value
+                      let _ =
+                        match opts.path with
+                          | @option.None -> ()
+                          | @option.Some p ->
+                            if @str.len p > 0 then
+                              let _ = @mutableBuffer.pushStr buf "; Path="
+                              @mutableBuffer.pushStr buf p
+                            else ()
+                      let _ =
+                        match opts.domain with
+                          | @option.None -> ()
+                          | @option.Some d ->
+                            if @str.len d > 0 then
+                              let _ = @mutableBuffer.pushStr buf "; Domain="
+                              @mutableBuffer.pushStr buf d
+                            else ()
+                      let _ =
+                        match opts.maxAge with
+                          | @option.None -> ()
+                          | @option.Some maxAge ->
+                            let _ = @mutableBuffer.pushStr buf "; Max-Age="
+                            @mutableBuffer.pushStr buf (@int.toString maxAge)
+                      let _ =
+                        match opts.expires with
+                          | @option.None -> ()
+                          | @option.Some dt ->
+                            let _ = @mutableBuffer.pushStr buf "; Expires="
+                            @mutableBuffer.pushStr buf (formatHttpDate dt)
+                      let _ = if opts.httpOnly then @mutableBuffer.pushStr buf "; HttpOnly" else ()
+                      let _ = if opts.secure then @mutableBuffer.pushStr buf "; Secure" else ()
+                      let _ =
+                        match opts.sameSite with
+                          | @option.None -> ()
+                          | @option.Some ss ->
+                            let _ = @mutableBuffer.pushStr buf "; SameSite="
+                            @mutableBuffer.pushStr buf (ckSameSiteString ss)
+                      let _ = if opts.partitioned then @mutableBuffer.pushStr buf "; Partitioned" else ()
+                      @mutableBuffer.toString buf)
+                  @result.Ok line
+
+fn ckParseCookiesLoop : List String -> Int -> Int -> MutableMap String String -> Map String String with { Mut }
+fn ckParseCookiesLoop parts i n out =
+  if i < 0 || i >= n || i >= @list.len parts then @mutableMap.toMap out
+  else
+    let entry = @str.trim (@list.at parts i)
+    let eqPos = ckFindByte entry 61 0 (@str.len entry)
+    let _ =
+      if eqPos > 0 then
+        let name = @str.trim (@str.sliceClamped entry 0 eqPos)
+        let val = @str.trim (@str.sliceClamped entry (eqPos + 1) (@str.len entry))
+        if @str.len name > 0 && not (@mutableMap.has out name) then
+          @mutableMap.set out name val
+        else ()
+      else ()
+    ckParseCookiesLoop parts (i + 1) n out
+
+pub fn getCookies : HttpRequest -> Map String String
+pub fn getCookies req =
+  match headerGet req.headers "cookie" with
+    | @option.None -> @map.empty ()
+    | @option.Some raw ->
+      let parts = @str.split raw ";"
+      @mut.withLocalMut (\() ->
+        ckParseCookiesLoop parts 0 (@list.len parts) (@mutableMap.new ()))
+
+pub fn getCookie : HttpRequest -> String -> @option.Option String
+pub fn getCookie req name =
+  @map.getOpt (getCookies req) name
+
+fn ckCollectNonEmptyLoop : List String -> Int -> Int -> MutableArray String -> Array String with { Mut }
+fn ckCollectNonEmptyLoop parts i n out =
+  if i < 0 || i >= n || i >= @list.len parts then @mutableArray.toArray out
+  else
+    let item = @list.at parts i
+    let _ = if @str.len item > 0 then @mutableArray.push out item else ()
+    ckCollectNonEmptyLoop parts (i + 1) n out
+
+pub fn getSetCookies : HttpResponse -> Array String
+pub fn getSetCookies resp =
+  match headerGet resp.headers "set-cookie" with
+    | @option.None -> @array.empty ()
+    | @option.Some raw ->
+      let parts = @str.split raw "\n"
+      @mut.withLocalMut (\() ->
+        ckCollectNonEmptyLoop parts 0 (@list.len parts) (@mutableArray.new ()))
+
+pub fn setCookie : HttpResponse -> String -> String -> CookieOptions -> @result.Result HttpResponse HttpServerError
+pub fn setCookie resp name value opts =
+  match serializeSetCookie name value opts with
+    | @result.Err err -> @result.Err err
+    | @result.Ok line ->
+      @result.Ok (responseWithAppendedHeader resp "set-cookie" line "\n")
+
+pub fn deleteCookie : HttpResponse -> String -> CookieOptions -> @result.Result HttpResponse HttpServerError
+pub fn deleteCookie resp name opts =
+  let delOpts = CookieOptions {
+    sameSite = opts.sameSite,
+    httpOnly = opts.httpOnly,
+    secure = opts.secure,
+    maxAge = @option.Some 0,
+    expires = @option.Some (@datetime.fromEpochMillis 0),
+    path = opts.path,
+    domain = opts.domain,
+    partitioned = opts.partitioned
+  }
+  setCookie resp name "" delOpts
+
+-- ---- HMAC-SHA256 Signed Cookies ----
+
+fn ckComputeSig : String -> String -> String
+fn ckComputeSig value secret =
+  @encoding.base64UrlEncodeRawBytes (@crypto.hmacSha256 (@binary.bytesFromString secret) (@binary.bytesFromString value))
+
+fn ckPayload : String -> String -> String
+fn ckPayload name envelope =
+  @int.toString (@str.len name) ++ ":" ++ name ++ ":" ++ envelope
+
+pub fn signCookieValue : String -> String -> String -> Int -> Int -> String
+pub fn signCookieValue name value secret issued expires =
+  let envelope = value ++ "." ++ @int.toString issued ++ "." ++ @int.toString expires
+  envelope ++ "." ++ ckComputeSig (ckPayload name envelope) secret
+
+fn ckVerifySecretsLoop : String -> String -> Array String -> Int -> Int -> Bool -> Bool
+fn ckVerifySecretsLoop rawValue providedSig secrets i n matched =
+  if i < 0 || i >= n || i >= @array.len secrets then matched
+  else
+    let secret = @array.at secrets i
+    let isHit =
+      if @str.len secret == 0 then false
+      else @crypto.timingSafeEqualStrings (ckComputeSig rawValue secret) providedSig
+    ckVerifySecretsLoop rawValue providedSig secrets (i + 1) n (matched || isHit)
+
+pub fn verifySignedCookieValue : String -> String -> Array String -> Int -> Int -> @option.Option String
+pub fn verifySignedCookieValue name signed secrets now validFrom =
+  let n = @str.len signed
+  let dot = ckFindLastByte signed 46 (n - 1)
+  if dot <= 0 then @option.None
+  else
+    let envelope = @str.sliceClamped signed 0 dot
+    let sig = @str.sliceClamped signed (dot + 1) n
+    let expiryDot = ckFindLastByte envelope 46 (dot - 1)
+    let issuedDot = ckFindLastByte envelope 46 (expiryDot - 1)
+    if issuedDot < 0 || not (ckVerifySecretsLoop (ckPayload name envelope) sig secrets 0 (@array.len secrets) false) then @option.None
+    else
+      let issued = opsParseInt (@str.sliceClamped envelope (issuedDot + 1) expiryDot)
+      let expires = opsParseInt (@str.sliceClamped envelope (expiryDot + 1) dot)
+      match (issued, expires) with
+        | (@option.Some start, @option.Some endTime) ->
+          if start >= validFrom && start <= now && now < endTime then @option.Some (@str.sliceClamped envelope 0 issuedDot)
+          else @option.None
+        | _ -> @option.None
+
+pub fn setSignedCookie : HttpResponse -> String -> String -> String -> CookieOptions -> Int -> Int -> @result.Result HttpResponse HttpServerError
+pub fn setSignedCookie resp name value secret opts now deadline =
+  let ageLimit =
+    match opts.maxAge with
+      | @option.Some age -> if age < deadline - now then now + age else deadline
+      | @option.None -> deadline
+  let expires =
+    match opts.expires with
+      | @option.Some dt ->
+        let limit = @datetime.toEpochMillis dt / 1000
+        if limit < ageLimit then limit else ageLimit
+      | @option.None -> ageLimit
+  if @str.len secret == 0 || now < 0 || expires <= now then
+    @result.Err (httpError BadRequest "cookie requires a signing secret and future expiry")
+  else
+    setCookie resp name (signCookieValue name value secret now expires) opts
+
+pub fn getSignedCookie : HttpRequest -> String -> Array String -> Int -> Int -> @option.Option String
+pub fn getSignedCookie req name secrets now validFrom =
+  match getCookie req name with
+    | @option.None -> @option.None
+    | @option.Some signed -> verifySignedCookieValue name signed secrets now validFrom

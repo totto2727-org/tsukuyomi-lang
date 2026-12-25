@@ -1,0 +1,62 @@
+record SocketPath { id : String } deriving (Schema)
+
+layer SocketRpcSettings : @rpc.RpcHttpSettings with { @http_native.LoopbackHttpServer } = {
+  config = \_ -> @rpc.RpcHttpConfig {
+    baseUrl = @http_native.LoopbackHttpServer.baseUrl () ++ "/rpc",
+    headers = @map.fromList [("authorization", "Bearer secret")]
+  }
+}
+
+test "typed endpoint and RPC share NativeHttpClient on an ephemeral socket" =
+  let layers =
+    @otel.LiveTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http_native.DefaultLoopbackServerConfigLayer
+      |> Layer.provideMerge @http_native.LoopbackHttpServerLayer
+      |> Layer.provideMerge @platform_native.NativeHttpClient
+      |> Layer.provideMerge SocketRpcSettings
+      |> Layer.provideMerge @rpc.HttpClientRpcTransportLayer
+  let fields = @schema.map (@schema.string ())
+  let ep = @http.HttpEndpoint {
+    method = @http.GET, path = "/items/:id", params = SocketPath.schema, query = fields,
+    headers = fields, body = @http.NoBody (), status = 200, success = @schema.string (),
+    failure = @schema.string (), errorStatuses = @array.fromList [404], errorStatus = \_ -> 404
+  }
+  let echo = @rpc.makeEndpoint "echo" (@schema.string ()) (@schema.string ())
+  let rpcRouter =
+    @rpc.rpcRouterEmpty ()
+      |> (\r -> @rpc.rpcRouterUse r (@rpc.rpcAuthMiddleware (\token -> token == "secret")))
+      |> (\r -> @rpc.rpcRegister r echo (\_ctx value -> value))
+  let router = @http.mountEndpoint (@rpc.rpcHttpRouter "/rpc" rpcRouter) ep socketHandler
+  let input = @http.HttpInput {
+    params = SocketPath { id = "a b" }, query = @map.empty (), headers = @map.empty (), body = ()
+  }
+  let output =
+    (
+      let base = @http_native.LoopbackHttpServer.baseUrl ()
+      let (_, values) =
+        @fiber.zip
+          (\() ->
+            (@http_native.serveLoopback router)
+              |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> ())
+          (\() ->
+            let item =
+              match @http.callEndpoint ep base input with
+                | @result.Ok value -> value
+                | @result.Err _ -> "failed"
+            let reply =
+              @rpc.rpcCall echo "socket" "hello" (@map.empty ())
+                |> catch | @rpc.RpcError { kind = _, code = _, message } -> message
+            let combined = "item=" ++ item ++ ",rpc=" ++ reply
+            let _ = @http_native.LoopbackHttpServer.close ()
+            combined)
+      values
+    )
+      |> Effect.provide layers
+      |> catch | @http.HttpServerError { kind = _, status = _, message } -> "failed:" ++ message
+  @test.assertEq output "item=a b,rpc=hello"
+
+fn socketHandler : @http.HttpInput SocketPath (Map String String) (Map String String) Unit -> @result.Result String String ! [@http.HttpServerError] with { Async, Mut, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn socketHandler input = @result.Ok input.params.id

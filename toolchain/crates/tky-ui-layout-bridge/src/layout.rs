@@ -458,7 +458,7 @@ fn get_rect_field(handle: i64, node_idx: i64, field: RectField) -> i64 {
 ///
 /// # Safety
 /// Safe to call with any arguments from C; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_create() -> i64 {
     LAYOUT_TABLES
         .insert(LayoutEngine::new())
@@ -470,7 +470,7 @@ pub unsafe extern "C" fn tky_ui_layout_create() -> i64 {
 ///
 /// # Safety
 /// Safe to call with any integer handle value; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_destroy(handle: i64) -> i64 {
     let Some(id) = HandleId::try_from_raw(handle) else {
         return ERR_INVALID;
@@ -487,7 +487,7 @@ pub unsafe extern "C" fn tky_ui_layout_destroy(handle: i64) -> i64 {
 /// # Safety
 /// If `style_slab` is non-null, it must point to a valid, initialized 64-byte aligned
 /// [`TkyUiSlabHeader`] followed by `len` initialized `i64` elements for the duration of this call.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_add_node(
     handle: i64,
     style_slab: *const TkyUiSlabHeader,
@@ -495,7 +495,7 @@ pub unsafe extern "C" fn tky_ui_layout_add_node(
     let Some(id) = HandleId::try_from_raw(handle) else {
         return ERR_INVALID;
     };
-    let Some(raw_style) = read_i64_slab(style_slab) else {
+    let Some(raw_style) = (unsafe { read_i64_slab(style_slab) }) else {
         return ERR_INVALID;
     };
     let Some(style) = ParsedStyle::try_from_slab(raw_style) else {
@@ -514,7 +514,7 @@ pub unsafe extern "C" fn tky_ui_layout_add_node(
 /// # Safety
 /// If `children_slab` is non-null, it must point to a valid, initialized 64-byte aligned
 /// [`TkyUiSlabHeader`] followed by `len` initialized `i64` elements for the duration of this call.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_set_children(
     handle: i64,
     parent_idx: i64,
@@ -523,7 +523,7 @@ pub unsafe extern "C" fn tky_ui_layout_set_children(
     let Some(id) = HandleId::try_from_raw(handle) else {
         return ERR_INVALID;
     };
-    let Some(children) = read_i64_slab(children_slab) else {
+    let Some(children) = (unsafe { read_i64_slab(children_slab) }) else {
         return ERR_INVALID;
     };
     match LAYOUT_TABLES.with_mut(id, |engine| engine.set_children(parent_idx, children)) {
@@ -536,7 +536,7 @@ pub unsafe extern "C" fn tky_ui_layout_set_children(
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_compute(
     handle: i64,
     root_idx: i64,
@@ -560,7 +560,7 @@ pub unsafe extern "C" fn tky_ui_layout_compute(
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_x(handle: i64, node_idx: i64) -> i64 {
     get_rect_field(handle, node_idx, RectField::AbsX)
 }
@@ -569,7 +569,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_x(handle: i64, node_idx: i64) -> i64 
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_y(handle: i64, node_idx: i64) -> i64 {
     get_rect_field(handle, node_idx, RectField::AbsY)
 }
@@ -578,7 +578,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_y(handle: i64, node_idx: i64) -> i64 
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_width(handle: i64, node_idx: i64) -> i64 {
     get_rect_field(handle, node_idx, RectField::Width)
 }
@@ -587,7 +587,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_width(handle: i64, node_idx: i64) -> 
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_height(handle: i64, node_idx: i64) -> i64 {
     get_rect_field(handle, node_idx, RectField::Height)
 }
@@ -596,7 +596,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_height(handle: i64, node_idx: i64) ->
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_rel_x(handle: i64, node_idx: i64) -> i64 {
     get_rect_field(handle, node_idx, RectField::RelX)
 }
@@ -605,7 +605,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_rel_x(handle: i64, node_idx: i64) -> 
 ///
 /// # Safety
 /// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_get_rel_y(handle: i64, node_idx: i64) -> i64 {
     get_rect_field(handle, node_idx, RectField::RelY)
 }
@@ -614,7 +614,7 @@ pub unsafe extern "C" fn tky_ui_layout_get_rel_y(handle: i64, node_idx: i64) -> 
 ///
 /// # Safety
 /// Safe to call from any thread; no pointers are dereferenced.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tky_ui_layout_active_handles() -> i64 {
     LAYOUT_TABLES.active_count()
 }

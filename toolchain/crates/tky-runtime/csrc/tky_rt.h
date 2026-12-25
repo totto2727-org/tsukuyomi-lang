@@ -687,6 +687,36 @@ static inline TkyVal tky_crypto_dispatch(int64_t op, TkyVal a, TkyVal b, TkyVal 
     return result;
 }
 
+/* Only generated callers reference the optional compress archive. */
+int32_t tky_compress_dispatch_raw(int64_t op, const uint8_t* input, size_t input_len,
+    int64_t limit, uint8_t** out_ptr, size_t* out_len);
+void tky_compress_free(uint8_t* ptr, size_t len);
+
+static inline TkyVal tky_compress_dispatch(int64_t op, TkyVal data, int64_t limit) {
+    size_t in_len = (size_t)tky_array_len(data);
+    uint8_t* in_buf = (uint8_t*)malloc(in_len ? in_len : 1);
+    if (!in_buf) abort();
+    for (size_t i = 0; i < in_len; ++i)
+        in_buf[i] = (uint8_t)tky_array_get(data, (int64_t)i).i64;
+    uint8_t* out_ptr = NULL;
+    size_t out_len = 0;
+    int32_t status = tky_compress_dispatch_raw(op, in_buf, in_len, limit, &out_ptr, &out_len);
+    free(in_buf);
+    TkyVal result = tky_array_empty();
+    TkyVal next = tky_array_push(result, tky_int(status));
+    tky_release(result);
+    result = next;
+    if (status == 0) {
+        for (size_t i = 0; i < out_len; ++i) {
+            next = tky_array_push(result, tky_int(out_ptr[i]));
+            tky_release(result);
+            result = next;
+        }
+    }
+    tky_compress_free(out_ptr, out_len);
+    return result;
+}
+
 TkyVal tky_array_set(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_set_opt(TkyVal arr, int64_t idx, TkyVal val);
 TkyVal tky_array_unsafe_set(TkyVal arr, int64_t idx, TkyVal val);

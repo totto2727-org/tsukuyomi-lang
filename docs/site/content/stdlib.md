@@ -1,6 +1,6 @@
 ---
 title: "標準ライブラリ (std/)"
-description: "std/array・bytes・term・fs_walk・http_tls・http_server・json (JsonDoc/NDJSON)・sql・cloudflare・sandbox・ui・oracle の実践リファレンス。"
+description: "std/array・bytes・term・fs_walk・http_native・http・json (JsonDoc/NDJSON)・sql・cloudflare・sandbox・ui・oracle の実践リファレンス。"
 section: "標準ライブラリ"
 order: 6
 slug: "stdlib"
@@ -58,9 +58,9 @@ let entries = @fs_walk.walkTree "." opts
 let _ = (label, @array.len entries)
 ```
 
-## HTTP クライアントとサーバー（`std/http_tls` / `std/http_server`） {#http}
+## HTTP クライアントとサーバー（`std/http_native` / `std/http`） {#http}
 
-`@http_tls` は TLS + HTTP/2 対応のクライアント、`@http_server` はミドルウェア合成（認証・CSRF・セキュリティヘッダー・IP 制限・Trusted Hosts・HTTPS リダイレクト・Body 制限・CORS・圧縮・ETag・Cache-Control・レスポンスキャッシュ・構造化ログ・Request ID・Server-Timing・タイムアウト・Trailing Slash・Method Override・Pretty JSON）、Cookie / 署名付き Cookie、JWT/JWKS（`HS256` / `RS256` / `EdDSA`）、Accept ネゴシエーション、SSE/チャンクストリーミング、RFC 6455 WebSocket、リバースプロキシ、静的ファイル配信、`std/schema` バリデーション + OpenAPI 3.1.0、`ConnInfo` / `TestClient`、`Scope` 管理を備えたルーターです。
+`@http_native` は TLS + HTTP/2 対応のクライアント、`@http` はミドルウェア合成（認証・CSRF・セキュリティヘッダー・IP 制限・Trusted Hosts・HTTPS リダイレクト・Body 制限・CORS・圧縮・ETag・Cache-Control・レスポンスキャッシュ・構造化ログ・Request ID・Server-Timing・タイムアウト・Trailing Slash・Method Override・Pretty JSON）、Cookie / 署名付き Cookie、JWT/JWKS（`HS256` / `RS256` / `EdDSA`）、Accept ネゴシエーション、SSE/チャンクストリーミング、RFC 6455 WebSocket、リバースプロキシ、静的ファイル配信、`std/schema` バリデーション + OpenAPI 3.1.0、`ConnInfo` / `TestClient`、`Scope` 管理を備えたルーターです。
 
 ```tky
 -- HTTP クライアント
@@ -71,19 +71,19 @@ let req = @platform.HttpRequest {
   body = ""
 }
 let resp =
-  @http_tls.sendDefault req
-    |> Effect.provide @http_tls.RustlsHttpClientLayer
+  @http_native.sendDefault req
+    |> Effect.provide @http_native.RustlsHttpClientLayer
 
 -- HTTP ルーター（セキュリティ / パフォーマンス / 運用ミドルウェア + 決定論的 TestClient）
 let router =
-  @http_server.routerEmpty ()
-    |> (\r -> @http_server.routerUse r (@http_server.requestIdMiddleware ()))
-    |> (\r -> @http_server.routerUse r (@http_server.secureHeadersMiddleware (@http_server.defaultSecureHeadersConfig ())))
-    |> (\r -> @http_server.routerUse r (@http_server.etagMiddleware (@http_server.defaultEtagConfig ())))
-    |> (\r -> @http_server.routerUse r (@http_server.compressMiddleware (@http_server.defaultCompressConfig ())))
-    |> (\r -> @http_server.routerGet r "/health" (@http_server.HttpHandler (\_ -> @http_server.responseText 200 "ok")))
-let client = @http_server.testClientNew router
-let checkResp = @http_server.testGet client "/health"
+  @http.routerEmpty ()
+    |> (\r -> @http.routerUse r (@http.requestIdMiddleware ()))
+    |> (\r -> @http.routerUse r (@http.secureHeadersMiddleware (@http.defaultSecureHeadersConfig ())))
+    |> (\r -> @http.routerUse r (@http.etagMiddleware (@http.defaultEtagConfig ())))
+    |> (\r -> @http.routerUse r (@http.compressMiddleware (@http.defaultCompressConfig ())))
+    |> (\r -> @http.routerGet r "/health" (@http.HttpHandler (\_ -> @http.responseText 200 "ok")))
+let client = @http.testClientNew router
+let checkResp = @http.testGet client "/health"
 let _ = (resp, checkResp)
 ```
 

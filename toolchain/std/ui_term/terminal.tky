@@ -1,0 +1,1184 @@
+-- Headless Terminal emulator: cell grid, bounded scrollback, cursor, alt-screen,
+-- DECSTBM scroll region, SGR/OSC/DSR, and text selection (@ui_term)
+
+pub(all) record TermCursor {
+  tcurRow : Int,
+  tcurCol : Int,
+  tcurVisible : Bool,
+  tcurPendingWrap : Bool
+}
+
+pub(all) record TermModes {
+  tmAutoWrap : Bool,
+  tmAppCursorKeys : Bool,
+  tmBracketedPaste : Bool,
+  tmAltScreen : Bool,
+  tmMouseSgr : Bool,
+  tmOriginMode : Bool
+}
+
+pub(all) record TermScreenBuf {
+  tsbCols : Int,
+  tsbRows : Int,
+  tsbLines : Array (Array TermCell),
+  tsbCursor : TermCursor,
+  tsbSavedCursor : TermCursor,
+  tsbScrollTop : Int,
+  tsbScrollBottom : Int
+}
+
+pub(all) record TermPos {
+  tposRow : Int,
+  tposCol : Int
+}
+
+pub(all) type TermSelectionMode =
+  | TsmNormal
+  | TsmLine
+  | TsmBlock
+
+pub(all) record TermSelection {
+  tselStart : TermPos,
+  tselEnd : TermPos,
+  tselMode : TermSelectionMode
+}
+
+pub(all) record TerminalState {
+  tsPrimary : TermScreenBuf,
+  tsAlt : TermScreenBuf,
+  tsScrollback : Array (Array TermCell),
+  tsScrollbackLimit : Int,
+  tsScrollOffset : Int,
+  tsPenFg : TermColor,
+  tsPenBg : TermColor,
+  tsPenAttrs : CellAttrs,
+  tsPenHyperlink : Option String,
+  tsPalette : TermPalette,
+  tsModes : TermModes,
+  tsParser : VtParserState,
+  tsTitle : String,
+  tsIconTitle : String,
+  tsCwd : String,
+  tsBellCount : Int,
+  tsClipboardEvents : Array String,
+  tsResponses : Array String,
+  tsSelection : Option TermSelection,
+  tsDirtyRows : Array Bool
+}
+
+pub fn defaultModes : Unit -> TermModes
+pub fn defaultModes () =
+  TermModes {
+    tmAutoWrap = true,
+    tmAppCursorKeys = false,
+    tmBracketedPaste = false,
+    tmAltScreen = false,
+    tmMouseSgr = false,
+    tmOriginMode = false
+  }
+
+fn makeBlankRow : Int -> Array TermCell
+fn makeBlankRow cols =
+  let c = @core.maxInt 1 cols
+  let blank = blankCell ()
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.withCapacity c
+    let _ = pushCellCopies out blank c
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res)
+
+fn pushCellCopies : MutableArray TermCell -> TermCell -> Int -> Unit with { Mut }
+fn pushCellCopies out cell count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out cell
+    pushCellCopies out cell (count - 1)
+
+fn makeScreenBuf : Int -> Int -> TermScreenBuf
+fn makeScreenBuf cols rows =
+  let c = @core.maxInt 1 cols
+  let r = @core.maxInt 1 rows
+  let lines =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity r
+      let _ = pushRowCopies out c r
+      let res = @mutableArray.toArray out
+      let _ = @mutableArray.clear out
+      res)
+  TermScreenBuf {
+    tsbCols = c,
+    tsbRows = r,
+    tsbLines = lines,
+    tsbCursor = TermCursor { tcurRow = 0, tcurCol = 0, tcurVisible = true, tcurPendingWrap = false },
+    tsbSavedCursor = TermCursor { tcurRow = 0, tcurCol = 0, tcurVisible = true, tcurPendingWrap = false },
+    tsbScrollTop = 0,
+    tsbScrollBottom = r - 1
+  }
+
+fn pushRowCopies : MutableArray (Array TermCell) -> Int -> Int -> Unit with { Mut }
+fn pushRowCopies out cols count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out (makeBlankRow cols)
+    pushRowCopies out cols (count - 1)
+
+fn makeDirtyRows : Int -> Bool -> Array Bool
+fn makeDirtyRows rows val =
+  let r = @core.maxInt 1 rows
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.withCapacity r
+    let _ = pushBoolCopies out val r
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res)
+
+fn pushBoolCopies : MutableArray Bool -> Bool -> Int -> Unit with { Mut }
+fn pushBoolCopies out val count =
+  if count <= 0 then ()
+  else
+    let _ = @mutableArray.push out val
+    pushBoolCopies out val (count - 1)
+
+pub fn termNew : Int -> Int -> Int -> TerminalState
+pub fn termNew cols rows scrollbackLimit =
+  let c = @core.maxInt 1 cols
+  let r = @core.maxInt 1 rows
+  TerminalState {
+    tsPrimary = makeScreenBuf c r,
+    tsAlt = makeScreenBuf c r,
+    tsScrollback = @array.empty (),
+    tsScrollbackLimit = @core.maxInt 0 scrollbackLimit,
+    tsScrollOffset = 0,
+    tsPenFg = TcDefault,
+    tsPenBg = TcDefault,
+    tsPenAttrs = defaultAttrs (),
+    tsPenHyperlink = None,
+    tsPalette = defaultPalette (),
+    tsModes = defaultModes (),
+    tsParser = vtParserNew (),
+    tsTitle = "",
+    tsIconTitle = "",
+    tsCwd = "",
+    tsBellCount = 0,
+    tsClipboardEvents = @array.empty (),
+    tsResponses = @array.empty (),
+    tsSelection = None,
+    tsDirtyRows = makeDirtyRows r true
+  }
+
+fn activeBuf : TerminalState -> TermScreenBuf
+fn activeBuf st =
+  if st.tsModes.tmAltScreen then st.tsAlt else st.tsPrimary
+
+fn setActiveBuf : TerminalState -> TermScreenBuf -> TerminalState
+fn setActiveBuf st buf =
+  if st.tsModes.tmAltScreen then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = buf, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else
+    TerminalState {
+      tsPrimary = buf, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+
+fn markDirtyRow : TerminalState -> Int -> TerminalState
+fn markDirtyRow st row =
+  if row < 0 || row >= @array.len st.tsDirtyRows then st
+  else
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection,
+      tsDirtyRows = @array.setAt st.tsDirtyRows row true
+    }
+
+fn markAllDirty : TerminalState -> TerminalState
+fn markAllDirty st =
+  TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = st.tsSelection,
+    tsDirtyRows = makeDirtyRows (activeBuf st).tsbRows true
+  }
+
+fn pushScrollback : TerminalState -> Array TermCell -> TerminalState
+fn pushScrollback st row =
+  if st.tsModes.tmAltScreen || st.tsScrollbackLimit <= 0 then st
+  else
+    let next0 = @array.push st.tsScrollback row
+    let n = @array.len next0
+    let capped =
+      if n <= st.tsScrollbackLimit then next0
+      else
+        let drop = n - st.tsScrollbackLimit
+        @mut.withLocalMut (\() ->
+          let out = @mutableArray.withCapacity st.tsScrollbackLimit
+          let _ = copyRowsSlice next0 drop n out
+          let res = @mutableArray.toArray out
+          let _ = @mutableArray.clear out
+          res)
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = capped,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+
+fn copyRowsSlice : Array (Array TermCell) -> Int -> Int -> MutableArray (Array TermCell) -> Unit with { Mut }
+fn copyRowsSlice src lo hi out =
+  if lo < 0 || lo >= hi || lo >= @array.len src then ()
+  else
+    let _ = @mutableArray.push out (@array.at src lo)
+    copyRowsSlice src (lo + 1) hi out
+
+fn setBufCursor : TermScreenBuf -> Int -> Int -> Bool -> TermScreenBuf
+fn setBufCursor buf row col pendingWrap =
+  let r = @core.clampInt 0 (buf.tsbRows - 1) row
+  let c = @core.clampInt 0 (buf.tsbCols - 1) col
+  TermScreenBuf {
+    tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines,
+    tsbCursor = TermCursor { tcurRow = r, tcurCol = c, tcurVisible = buf.tsbCursor.tcurVisible, tcurPendingWrap = pendingWrap },
+    tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+  }
+
+fn scrollRegionUp : TerminalState -> Int -> Int -> Int -> TerminalState
+fn scrollRegionUp st top bottom count =
+  let buf = activeBuf st
+  let t = @core.clampInt 0 (buf.tsbRows - 1) top
+  let b = @core.clampInt t (buf.tsbRows - 1) bottom
+  let steps = @core.clampInt 1 (b - t + 1) count
+  if steps <= 0 then st
+  else scrollRegionUpLoop st t b steps
+
+fn getRowOrBlank : Array (Array TermCell) -> Int -> Int -> Array TermCell
+fn getRowOrBlank lines row cols =
+  if row >= 0 && row < @array.len lines then @array.at lines row
+  else makeBlankRow cols
+
+fn setRowAt : Array (Array TermCell) -> Int -> Array TermCell -> Array (Array TermCell)
+fn setRowAt lines row newRow =
+  if row >= 0 && row < @array.len lines then @array.setAt lines row newRow
+  else lines
+
+fn scrollRegionUpLoop : TerminalState -> Int -> Int -> Int -> TerminalState
+fn scrollRegionUpLoop st t b remaining =
+  if remaining <= 0 then markAllDirty st
+  else
+    let buf = activeBuf st
+    let evicted = getRowOrBlank buf.tsbLines t buf.tsbCols
+    let st1 = if t == 0 && b == buf.tsbRows - 1 then pushScrollback st evicted else st
+    let newLines =
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity buf.tsbRows
+        let _ = copyRowsSlice buf.tsbLines 0 t out
+        let _ = copyRowsSlice buf.tsbLines (t + 1) (b + 1) out
+        let _ = @mutableArray.push out (makeBlankRow buf.tsbCols)
+        let _ = copyRowsSlice buf.tsbLines (b + 1) buf.tsbRows out
+        let res = @mutableArray.toArray out
+        let _ = @mutableArray.clear out
+        res)
+    let nextBuf = TermScreenBuf {
+      tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = newLines,
+      tsbCursor = buf.tsbCursor, tsbSavedCursor = buf.tsbSavedCursor,
+      tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+    }
+    scrollRegionUpLoop (setActiveBuf st1 nextBuf) t b (remaining - 1)
+
+fn scrollRegionDownLoop : TerminalState -> Int -> Int -> Int -> TerminalState
+fn scrollRegionDownLoop st t b remaining =
+  if remaining <= 0 then markAllDirty st
+  else
+    let buf = activeBuf st
+    let newLines =
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity buf.tsbRows
+        let _ = copyRowsSlice buf.tsbLines 0 t out
+        let _ = @mutableArray.push out (makeBlankRow buf.tsbCols)
+        let _ = copyRowsSlice buf.tsbLines t b out
+        let _ = copyRowsSlice buf.tsbLines (b + 1) buf.tsbRows out
+        let res = @mutableArray.toArray out
+        let _ = @mutableArray.clear out
+        res)
+    let nextBuf = TermScreenBuf {
+      tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = newLines,
+      tsbCursor = buf.tsbCursor, tsbSavedCursor = buf.tsbSavedCursor,
+      tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+    }
+    scrollRegionDownLoop (setActiveBuf st nextBuf) t b (remaining - 1)
+
+fn lineFeed : TerminalState -> TerminalState
+fn lineFeed st =
+  let buf = activeBuf st
+  let cur = buf.tsbCursor
+  if cur.tcurRow == buf.tsbScrollBottom then
+    let st1 = scrollRegionUp st buf.tsbScrollTop buf.tsbScrollBottom 1
+    let b1 = activeBuf st1
+    setActiveBuf st1 (setBufCursor b1 cur.tcurRow cur.tcurCol false)
+  else
+    let nextRow = @core.minInt (buf.tsbRows - 1) (cur.tcurRow + 1)
+    setActiveBuf st (setBufCursor buf nextRow cur.tcurCol false)
+
+fn reverseIndex : TerminalState -> TerminalState
+fn reverseIndex st =
+  let buf = activeBuf st
+  let cur = buf.tsbCursor
+  if cur.tcurRow == buf.tsbScrollTop then
+    scrollRegionDownLoop st buf.tsbScrollTop buf.tsbScrollBottom 1
+  else
+    let nextRow = @core.maxInt 0 (cur.tcurRow - 1)
+    setActiveBuf st (setBufCursor buf nextRow cur.tcurCol false)
+
+fn charDisplayWidth : String -> Int
+fn charDisplayWidth ch =
+  let n = @str.len ch
+  if n >= 3 then
+    let b0 = @str.byteAtOr ch 0 0
+    if b0 >= 227 && b0 <= 239 then 2 else 1
+  else 1
+
+fn writeCellAt : TermScreenBuf -> Int -> Int -> TermCell -> TermScreenBuf
+fn writeCellAt buf row col cell =
+  let lines = buf.tsbLines
+  if row < 0 || row >= buf.tsbRows || row >= @array.len lines || col < 0 || col >= buf.tsbCols then buf
+  else
+    let oldRow = @array.at lines row
+    let nextRow = if col < @array.len oldRow then @array.setAt oldRow col cell else oldRow
+    TermScreenBuf {
+      tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = @array.setAt lines row nextRow,
+      tsbCursor = buf.tsbCursor, tsbSavedCursor = buf.tsbSavedCursor,
+      tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+    }
+
+fn printGlyph : TerminalState -> String -> TerminalState
+fn printGlyph st ch =
+  let st0 =
+    let b0 = activeBuf st
+    if b0.tsbCursor.tcurPendingWrap && st.tsModes.tmAutoWrap then
+      let bCr = setBufCursor b0 b0.tsbCursor.tcurRow 0 false
+      lineFeed (setActiveBuf st bCr)
+    else st
+  let buf = activeBuf st0
+  let row = buf.tsbCursor.tcurRow
+  let col = buf.tsbCursor.tcurCol
+  let w = charDisplayWidth ch
+  let cell = TermCell {
+    tcChar = ch,
+    tcWidth = w,
+    tcFg = st0.tsPenFg,
+    tcBg = st0.tsPenBg,
+    tcAttrs = st0.tsPenAttrs,
+    tcHyperlink = st0.tsPenHyperlink
+  }
+  let buf1 = writeCellAt buf row col cell
+  let buf2 =
+    if w == 2 && col + 1 < buf1.tsbCols then
+      writeCellAt buf1 row (col + 1) (TermCell { tcChar = "", tcWidth = 0, tcFg = st0.tsPenFg, tcBg = st0.tsPenBg, tcAttrs = st0.tsPenAttrs, tcHyperlink = st0.tsPenHyperlink })
+    else buf1
+  let nextCol = col + w
+  let buf3 =
+    if nextCol >= buf2.tsbCols then
+      setBufCursor buf2 row (buf2.tsbCols - 1) st0.tsModes.tmAutoWrap
+    else
+      setBufCursor buf2 row nextCol false
+  markDirtyRow (setActiveBuf st0 buf3) row
+
+fn executeC0 : TerminalState -> Int -> TerminalState
+fn executeC0 st b =
+  let buf = activeBuf st
+  let cur = buf.tsbCursor
+  if b == 13 then
+    setActiveBuf st (setBufCursor buf cur.tcurRow 0 false)
+  else if b == 10 || b == 11 || b == 12 then
+    lineFeed st
+  else if b == 8 then
+    setActiveBuf st (setBufCursor buf cur.tcurRow (@core.maxInt 0 (cur.tcurCol - 1)) false)
+  else if b == 9 then
+    let nextTab = @core.minInt (buf.tsbCols - 1) (((cur.tcurCol / 8) + 1) * 8)
+    setActiveBuf st (setBufCursor buf cur.tcurRow nextTab false)
+  else if b == 7 then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount + 1, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else st
+
+fn paramOr : Array Int -> Int -> Int -> Int
+fn paramOr params idx def =
+  if idx < 0 || idx >= @array.len params then def
+  else
+    let v = @array.at params idx
+    if v < 0 then def else v
+
+fn eraseCellsInRow : Array TermCell -> Int -> Int -> Array TermCell
+fn eraseCellsInRow row lo hi =
+  let blank = blankCell ()
+  let n = @array.len row
+  let s = @core.clampInt 0 n lo
+  let e = @core.clampInt s n hi
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.withCapacity n
+    let _ = copyCellSlice row 0 s out
+    let _ = pushCellCopies out blank (e - s)
+    let _ = copyCellSlice row e n out
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res)
+
+fn copyCellSlice : Array TermCell -> Int -> Int -> MutableArray TermCell -> Unit with { Mut }
+fn copyCellSlice src lo hi out =
+  if lo < 0 || lo >= hi || lo >= @array.len src then ()
+  else
+    let _ = @mutableArray.push out (@array.at src lo)
+    copyCellSlice src (lo + 1) hi out
+
+fn eraseDisplay : TerminalState -> Int -> TerminalState
+fn eraseDisplay st mode =
+  let buf = activeBuf st
+  let cur = buf.tsbCursor
+  if mode == 3 then
+    let cleared = TermScreenBuf {
+      tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = (makeScreenBuf buf.tsbCols buf.tsbRows).tsbLines,
+      tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+    }
+    let st1 = setActiveBuf st cleared
+    markAllDirty (TerminalState {
+      tsPrimary = st1.tsPrimary, tsAlt = st1.tsAlt, tsScrollback = @array.empty (),
+      tsScrollbackLimit = st1.tsScrollbackLimit, tsScrollOffset = 0,
+      tsPenFg = st1.tsPenFg, tsPenBg = st1.tsPenBg, tsPenAttrs = st1.tsPenAttrs, tsPenHyperlink = st1.tsPenHyperlink,
+      tsPalette = st1.tsPalette, tsModes = st1.tsModes, tsParser = st1.tsParser,
+      tsTitle = st1.tsTitle, tsIconTitle = st1.tsIconTitle, tsCwd = st1.tsCwd,
+      tsBellCount = st1.tsBellCount, tsClipboardEvents = st1.tsClipboardEvents,
+      tsResponses = st1.tsResponses, tsSelection = st1.tsSelection, tsDirtyRows = st1.tsDirtyRows
+    })
+  else if mode == 2 then
+    let cleared = TermScreenBuf {
+      tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = (makeScreenBuf buf.tsbCols buf.tsbRows).tsbLines,
+      tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+    }
+    markAllDirty (setActiveBuf st cleared)
+  else if mode == 1 then
+    let newLines =
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity buf.tsbRows
+        let _ = pushRowCopies out buf.tsbCols cur.tcurRow
+        let _ = @mutableArray.push out (eraseCellsInRow (getRowOrBlank buf.tsbLines cur.tcurRow buf.tsbCols) 0 (cur.tcurCol + 1))
+        let _ = copyRowsSlice buf.tsbLines (cur.tcurRow + 1) buf.tsbRows out
+        let res = @mutableArray.toArray out
+        let _ = @mutableArray.clear out
+        res)
+    markAllDirty (setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = newLines, tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom }))
+  else
+    let newLines =
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity buf.tsbRows
+        let _ = copyRowsSlice buf.tsbLines 0 cur.tcurRow out
+        let _ = @mutableArray.push out (eraseCellsInRow (getRowOrBlank buf.tsbLines cur.tcurRow buf.tsbCols) cur.tcurCol buf.tsbCols)
+        let _ = pushRowCopies out buf.tsbCols (buf.tsbRows - cur.tcurRow - 1)
+        let res = @mutableArray.toArray out
+        let _ = @mutableArray.clear out
+        res)
+    markAllDirty (setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = newLines, tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom }))
+
+fn eraseLine : TerminalState -> Int -> TerminalState
+fn eraseLine st mode =
+  let buf = activeBuf st
+  let cur = buf.tsbCursor
+  let row = getRowOrBlank buf.tsbLines cur.tcurRow buf.tsbCols
+  let nextRow =
+    if mode == 2 then makeBlankRow buf.tsbCols
+    else if mode == 1 then eraseCellsInRow row 0 (cur.tcurCol + 1)
+    else eraseCellsInRow row cur.tcurCol buf.tsbCols
+  let buf1 = TermScreenBuf {
+    tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = setRowAt buf.tsbLines cur.tcurRow nextRow,
+    tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom
+  }
+  markDirtyRow (setActiveBuf st buf1) cur.tcurRow
+
+fn applySgrLoop : TerminalState -> Array Int -> Int -> Int -> TerminalState
+fn applySgrLoop st params i n =
+  if i < 0 || i >= n || i >= @array.len params then st
+  else
+    let p0 = @array.at params i
+    let code = if p0 < 0 then 0 else p0
+    let a = st.tsPenAttrs
+    if code == 0 then
+      applySgrLoop (withPen st TcDefault TcDefault (defaultAttrs ()) st.tsPenHyperlink) params (i + 1) n
+    else if code == 1 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = true, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 2 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = true, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 3 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = true, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 4 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = true, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 5 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = true, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 7 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = true, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 8 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = true, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 9 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = true }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 22 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = false, caDim = false, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 23 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = false, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 24 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = false, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 27 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = false, caHidden = a.caHidden, caStrike = a.caStrike }) st.tsPenHyperlink) params (i + 1) n
+    else if code == 29 then
+      applySgrLoop (withPen st st.tsPenFg st.tsPenBg (CellAttrs { caBold = a.caBold, caDim = a.caDim, caItalic = a.caItalic, caUnderline = a.caUnderline, caBlink = a.caBlink, caInverse = a.caInverse, caHidden = a.caHidden, caStrike = false }) st.tsPenHyperlink) params (i + 1) n
+    else if code >= 30 && code <= 37 then
+      applySgrLoop (withPen st (TcAnsi (code - 30)) st.tsPenBg a st.tsPenHyperlink) params (i + 1) n
+    else if code == 39 then
+      applySgrLoop (withPen st TcDefault st.tsPenBg a st.tsPenHyperlink) params (i + 1) n
+    else if code >= 40 && code <= 47 then
+      applySgrLoop (withPen st st.tsPenFg (TcAnsi (code - 40)) a st.tsPenHyperlink) params (i + 1) n
+    else if code == 49 then
+      applySgrLoop (withPen st st.tsPenFg TcDefault a st.tsPenHyperlink) params (i + 1) n
+    else if code >= 90 && code <= 97 then
+      applySgrLoop (withPen st (TcAnsi (code - 90 + 8)) st.tsPenBg a st.tsPenHyperlink) params (i + 1) n
+    else if code >= 100 && code <= 107 then
+      applySgrLoop (withPen st st.tsPenFg (TcAnsi (code - 100 + 8)) a st.tsPenHyperlink) params (i + 1) n
+    else if (code == 38 || code == 48) && i + 1 < n then
+      let sub = paramOr params (i + 1) 0
+      if sub == 5 && i + 2 < n then
+        let idx = @core.clampInt 0 255 (paramOr params (i + 2) 0)
+        let st1 = if code == 38 then withPen st (TcIndexed idx) st.tsPenBg a st.tsPenHyperlink else withPen st st.tsPenFg (TcIndexed idx) a st.tsPenHyperlink
+        applySgrLoop st1 params (i + 3) n
+      else if sub == 2 && i + 4 < n then
+        let r = @core.clampInt 0 255 (paramOr params (i + 2) 0)
+        let g = @core.clampInt 0 255 (paramOr params (i + 3) 0)
+        let b = @core.clampInt 0 255 (paramOr params (i + 4) 0)
+        let col = TcRgb r g b
+        let st1 = if code == 38 then withPen st col st.tsPenBg a st.tsPenHyperlink else withPen st st.tsPenFg col a st.tsPenHyperlink
+        applySgrLoop st1 params (i + 5) n
+      else
+        applySgrLoop st params (i + 2) n
+    else
+      applySgrLoop st params (i + 1) n
+
+fn withPen : TerminalState -> TermColor -> TermColor -> CellAttrs -> Option String -> TerminalState
+fn withPen st fg bg attrs link =
+  TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = fg, tsPenBg = bg, tsPenAttrs = attrs, tsPenHyperlink = link,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+  }
+
+fn withModes : TerminalState -> TermModes -> TerminalState
+fn withModes st modes =
+  TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = modes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+  }
+
+fn applyDecPrivateMode : TerminalState -> Int -> Bool -> TerminalState
+fn applyDecPrivateMode st code enable =
+  let m = st.tsModes
+  if code == 1 then
+    withModes st (TermModes { tmAutoWrap = m.tmAutoWrap, tmAppCursorKeys = enable, tmBracketedPaste = m.tmBracketedPaste, tmAltScreen = m.tmAltScreen, tmMouseSgr = m.tmMouseSgr, tmOriginMode = m.tmOriginMode })
+  else if code == 7 then
+    withModes st (TermModes { tmAutoWrap = enable, tmAppCursorKeys = m.tmAppCursorKeys, tmBracketedPaste = m.tmBracketedPaste, tmAltScreen = m.tmAltScreen, tmMouseSgr = m.tmMouseSgr, tmOriginMode = m.tmOriginMode })
+  else if code == 25 then
+    let buf = activeBuf st
+    let c = buf.tsbCursor
+    setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines, tsbCursor = TermCursor { tcurRow = c.tcurRow, tcurCol = c.tcurCol, tcurVisible = enable, tcurPendingWrap = c.tcurPendingWrap }, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })
+  else if code == 2004 then
+    withModes st (TermModes { tmAutoWrap = m.tmAutoWrap, tmAppCursorKeys = m.tmAppCursorKeys, tmBracketedPaste = enable, tmAltScreen = m.tmAltScreen, tmMouseSgr = m.tmMouseSgr, tmOriginMode = m.tmOriginMode })
+  else if code == 1006 then
+    withModes st (TermModes { tmAutoWrap = m.tmAutoWrap, tmAppCursorKeys = m.tmAppCursorKeys, tmBracketedPaste = m.tmBracketedPaste, tmAltScreen = m.tmAltScreen, tmMouseSgr = enable, tmOriginMode = m.tmOriginMode })
+  else if code == 47 || code == 1047 || code == 1049 then
+    if enable && not m.tmAltScreen then
+      let savedPrim =
+        if code == 1049 then
+          TermScreenBuf { tsbCols = st.tsPrimary.tsbCols, tsbRows = st.tsPrimary.tsbRows, tsbLines = st.tsPrimary.tsbLines, tsbCursor = st.tsPrimary.tsbCursor, tsbSavedCursor = st.tsPrimary.tsbCursor, tsbScrollTop = st.tsPrimary.tsbScrollTop, tsbScrollBottom = st.tsPrimary.tsbScrollBottom }
+        else st.tsPrimary
+      let freshAlt = if code == 1049 then makeScreenBuf st.tsPrimary.tsbCols st.tsPrimary.tsbRows else st.tsAlt
+      markAllDirty (TerminalState {
+        tsPrimary = savedPrim, tsAlt = freshAlt, tsScrollback = st.tsScrollback,
+        tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = 0,
+        tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+        tsPalette = st.tsPalette,
+        tsModes = TermModes { tmAutoWrap = m.tmAutoWrap, tmAppCursorKeys = m.tmAppCursorKeys, tmBracketedPaste = m.tmBracketedPaste, tmAltScreen = true, tmMouseSgr = m.tmMouseSgr, tmOriginMode = m.tmOriginMode },
+        tsParser = st.tsParser, tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+        tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+        tsResponses = st.tsResponses, tsSelection = None, tsDirtyRows = st.tsDirtyRows
+      })
+    else if (not enable) && m.tmAltScreen then
+      let restoredPrim =
+        if code == 1049 then
+          TermScreenBuf { tsbCols = st.tsPrimary.tsbCols, tsbRows = st.tsPrimary.tsbRows, tsbLines = st.tsPrimary.tsbLines, tsbCursor = st.tsPrimary.tsbSavedCursor, tsbSavedCursor = st.tsPrimary.tsbSavedCursor, tsbScrollTop = st.tsPrimary.tsbScrollTop, tsbScrollBottom = st.tsPrimary.tsbScrollBottom }
+        else st.tsPrimary
+      markAllDirty (TerminalState {
+        tsPrimary = restoredPrim, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+        tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = 0,
+        tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+        tsPalette = st.tsPalette,
+        tsModes = TermModes { tmAutoWrap = m.tmAutoWrap, tmAppCursorKeys = m.tmAppCursorKeys, tmBracketedPaste = m.tmBracketedPaste, tmAltScreen = false, tmMouseSgr = m.tmMouseSgr, tmOriginMode = m.tmOriginMode },
+        tsParser = st.tsParser, tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+        tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+        tsResponses = st.tsResponses, tsSelection = None, tsDirtyRows = st.tsDirtyRows
+      })
+    else st
+  else st
+
+fn applyDecPrivateModesLoop : TerminalState -> Array Int -> Bool -> Int -> Int -> TerminalState
+fn applyDecPrivateModesLoop st params enable i n =
+  if i >= n then st
+  else applyDecPrivateModesLoop (applyDecPrivateMode st (paramOr params i 0) enable) params enable (i + 1) n
+
+fn dispatchEsc : TerminalState -> String -> Int -> TerminalState
+fn dispatchEsc st _inter finalByte =
+  let buf = activeBuf st
+  if finalByte == 55 then
+    setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines, tsbCursor = buf.tsbCursor, tsbSavedCursor = buf.tsbCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })
+  else if finalByte == 56 then
+    setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines, tsbCursor = buf.tsbSavedCursor, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })
+  else if finalByte == 68 then
+    lineFeed st
+  else if finalByte == 69 then
+    let st1 = setActiveBuf st (setBufCursor buf buf.tsbCursor.tcurRow 0 false)
+    lineFeed st1
+  else if finalByte == 77 then
+    reverseIndex st
+  else if finalByte == 99 then
+    termNew buf.tsbCols buf.tsbRows st.tsScrollbackLimit
+  else st
+
+fn dispatchCsi : TerminalState -> String -> Array Int -> Int -> TerminalState
+fn dispatchCsi st inter params finalByte =
+  let buf = activeBuf st
+  let cur = buf.tsbCursor
+  if inter == "?" then
+    if finalByte == 104 then applyDecPrivateModesLoop st params true 0 (@array.len params)
+    else if finalByte == 108 then applyDecPrivateModesLoop st params false 0 (@array.len params)
+    else st
+  else if finalByte == 65 then
+    setActiveBuf st (setBufCursor buf (@core.maxInt 0 (cur.tcurRow - @core.maxInt 1 (paramOr params 0 1))) cur.tcurCol false)
+  else if finalByte == 66 then
+    setActiveBuf st (setBufCursor buf (@core.minInt (buf.tsbRows - 1) (cur.tcurRow + @core.maxInt 1 (paramOr params 0 1))) cur.tcurCol false)
+  else if finalByte == 67 then
+    setActiveBuf st (setBufCursor buf cur.tcurRow (@core.minInt (buf.tsbCols - 1) (cur.tcurCol + @core.maxInt 1 (paramOr params 0 1))) false)
+  else if finalByte == 68 then
+    setActiveBuf st (setBufCursor buf cur.tcurRow (@core.maxInt 0 (cur.tcurCol - @core.maxInt 1 (paramOr params 0 1))) false)
+  else if finalByte == 69 then
+    setActiveBuf st (setBufCursor buf (@core.minInt (buf.tsbRows - 1) (cur.tcurRow + @core.maxInt 1 (paramOr params 0 1))) 0 false)
+  else if finalByte == 70 then
+    setActiveBuf st (setBufCursor buf (@core.maxInt 0 (cur.tcurRow - @core.maxInt 1 (paramOr params 0 1))) 0 false)
+  else if finalByte == 71 then
+    setActiveBuf st (setBufCursor buf cur.tcurRow (@core.maxInt 0 (paramOr params 0 1) - 1) false)
+  else if finalByte == 72 || finalByte == 102 then
+    let r = @core.maxInt 1 (paramOr params 0 1) - 1
+    let c = @core.maxInt 1 (paramOr params 1 1) - 1
+    setActiveBuf st (setBufCursor buf r c false)
+  else if finalByte == 100 then
+    setActiveBuf st (setBufCursor buf (@core.maxInt 1 (paramOr params 0 1) - 1) cur.tcurCol false)
+  else if finalByte == 115 then
+    setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines, tsbCursor = cur, tsbSavedCursor = cur, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })
+  else if finalByte == 117 then
+    setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines, tsbCursor = buf.tsbSavedCursor, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })
+  else if finalByte == 74 then
+    eraseDisplay st (paramOr params 0 0)
+  else if finalByte == 75 then
+    eraseLine st (paramOr params 0 0)
+  else if finalByte == 83 then
+    scrollRegionUp st buf.tsbScrollTop buf.tsbScrollBottom (@core.maxInt 1 (paramOr params 0 1))
+  else if finalByte == 84 then
+    scrollRegionDownLoop st buf.tsbScrollTop buf.tsbScrollBottom (@core.maxInt 1 (paramOr params 0 1))
+  else if finalByte == 76 then
+    let top = @core.clampInt buf.tsbScrollTop buf.tsbScrollBottom cur.tcurRow
+    scrollRegionDownLoop st top buf.tsbScrollBottom (@core.maxInt 1 (paramOr params 0 1))
+  else if finalByte == 77 then
+    let top = @core.clampInt buf.tsbScrollTop buf.tsbScrollBottom cur.tcurRow
+    scrollRegionUp st top buf.tsbScrollBottom (@core.maxInt 1 (paramOr params 0 1))
+  else if finalByte == 88 then
+    let count = @core.maxInt 1 (paramOr params 0 1)
+    let nextRow = eraseCellsInRow (getRowOrBlank buf.tsbLines cur.tcurRow buf.tsbCols) cur.tcurCol (@core.minInt buf.tsbCols (cur.tcurCol + count))
+    markDirtyRow (setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = setRowAt buf.tsbLines cur.tcurRow nextRow, tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })) cur.tcurRow
+  else if finalByte == 64 then
+    let count = @core.maxInt 1 (paramOr params 0 1)
+    let oldRow = getRowOrBlank buf.tsbLines cur.tcurRow buf.tsbCols
+    let nextRow =
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity buf.tsbCols
+        let _ = copyCellSlice oldRow 0 cur.tcurCol out
+        let _ = pushCellCopies out (blankCell ()) (@core.minInt count (buf.tsbCols - cur.tcurCol))
+        let keep = @core.maxInt 0 (buf.tsbCols - cur.tcurCol - count)
+        let _ = copyCellSlice oldRow cur.tcurCol (cur.tcurCol + keep) out
+        let res = @mutableArray.toArray out
+        let _ = @mutableArray.clear out
+        res)
+    markDirtyRow (setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = setRowAt buf.tsbLines cur.tcurRow nextRow, tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })) cur.tcurRow
+  else if finalByte == 80 then
+    let count = @core.maxInt 1 (paramOr params 0 1)
+    let oldRow = getRowOrBlank buf.tsbLines cur.tcurRow buf.tsbCols
+    let nextRow =
+      @mut.withLocalMut (\() ->
+        let out = @mutableArray.withCapacity buf.tsbCols
+        let _ = copyCellSlice oldRow 0 cur.tcurCol out
+        let delEnd = @core.minInt buf.tsbCols (cur.tcurCol + count)
+        let _ = copyCellSlice oldRow delEnd buf.tsbCols out
+        let _ = pushCellCopies out (blankCell ()) (delEnd - cur.tcurCol)
+        let res = @mutableArray.toArray out
+        let _ = @mutableArray.clear out
+        res)
+    markDirtyRow (setActiveBuf st (TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = setRowAt buf.tsbLines cur.tcurRow nextRow, tsbCursor = cur, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = buf.tsbScrollTop, tsbScrollBottom = buf.tsbScrollBottom })) cur.tcurRow
+  else if finalByte == 114 then
+    let top = @core.clampInt 0 (buf.tsbRows - 1) (@core.maxInt 1 (paramOr params 0 1) - 1)
+    let bot = @core.clampInt top (buf.tsbRows - 1) (@core.maxInt 1 (paramOr params 1 buf.tsbRows) - 1)
+    let nextBuf = TermScreenBuf { tsbCols = buf.tsbCols, tsbRows = buf.tsbRows, tsbLines = buf.tsbLines, tsbCursor = TermCursor { tcurRow = 0, tcurCol = 0, tcurVisible = cur.tcurVisible, tcurPendingWrap = false }, tsbSavedCursor = buf.tsbSavedCursor, tsbScrollTop = top, tsbScrollBottom = bot }
+    setActiveBuf st nextBuf
+  else if finalByte == 109 then
+    if @array.len params == 0 then
+      withPen st TcDefault TcDefault (defaultAttrs ()) st.tsPenHyperlink
+    else
+      applySgrLoop st params 0 (@array.len params)
+  else if finalByte == 110 && paramOr params 0 0 == 6 then
+    let resp = @str.fromByte 27 ++ "[" ++ @int.toString (cur.tcurRow + 1) ++ ";" ++ @int.toString (cur.tcurCol + 1) ++ "R"
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = @array.push st.tsResponses resp, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else st
+
+fn parseHexByte : String -> Int -> Int
+fn parseHexByte s start =
+  let hi = hexNibble (@str.byteAtOr s start (-1))
+  let lo = hexNibble (@str.byteAtOr s (start + 1) (-1))
+  if hi < 0 || lo < 0 then 0 else hi * 16 + lo
+
+fn hexNibble : Int -> Int
+fn hexNibble b =
+  if b >= 48 && b <= 57 then b - 48
+  else if b >= 65 && b <= 70 then b - 55
+  else if b >= 97 && b <= 102 then b - 87
+  else -1
+
+fn parseOscRgb : String -> Option TermRgb
+fn parseOscRgb spec =
+  if @str.startsWith spec "rgb:" then
+    let parts = @str.split (@str.sliceClamped spec 4 (@str.len spec)) "/"
+    if @list.len parts == 3 then
+      let r = parseHexByte (@list.at parts 0) 0
+      let g = parseHexByte (@list.at parts 1) 0
+      let b = parseHexByte (@list.at parts 2) 0
+      Some (termRgb r g b)
+    else None
+  else if @str.startsWith spec "#" && @str.len spec >= 7 then
+    Some (termRgb (parseHexByte spec 1) (parseHexByte spec 3) (parseHexByte spec 5))
+  else None
+
+fn dispatchOsc : TerminalState -> Int -> String -> TerminalState
+fn dispatchOsc st code body =
+  if code == 0 then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = body, tsIconTitle = body, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else if code == 1 then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = body, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else if code == 2 then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = body, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else if code == 4 then
+    let parts = @str.split body ";"
+    if @list.len parts >= 2 then
+      let idx = parseDecimalInt (@list.at parts 0) 0 (@str.len (@list.at parts 0)) 0
+      match parseOscRgb (@list.at parts 1) with
+        | Some rgb ->
+          TerminalState {
+            tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+            tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+            tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+            tsPalette = paletteSetOverride st.tsPalette idx rgb, tsModes = st.tsModes, tsParser = st.tsParser,
+            tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+            tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+            tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+          }
+        | None -> st
+    else st
+  else if code == 7 then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = body,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else if code == 8 then
+    let parts = @str.split body ";"
+    if @list.len parts >= 2 then
+      let url = @list.at parts 1
+      let link = if @str.len url == 0 then None else Some url
+      withPen st st.tsPenFg st.tsPenBg st.tsPenAttrs link
+    else st
+  else if code == 52 then
+    TerminalState {
+      tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+      tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+      tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+      tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+      tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+      tsBellCount = st.tsBellCount, tsClipboardEvents = @array.push st.tsClipboardEvents body,
+      tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+    }
+  else st
+
+fn applyAction : TerminalState -> VtAction -> TerminalState
+fn applyAction st action =
+  match action with
+    | VtPrint ch -> printGlyph st ch
+    | VtExecute b -> executeC0 st b
+    | VtEscDispatch inter finalByte -> dispatchEsc st inter finalByte
+    | VtCsiDispatch inter params finalByte -> dispatchCsi st inter params finalByte
+    | VtOscDispatch code body -> dispatchOsc st code body
+
+fn applyActionsLoop : TerminalState -> Array VtAction -> Int -> Int -> TerminalState
+fn applyActionsLoop st actions i n =
+  if i < 0 || i >= n || i >= @array.len actions then st
+  else applyActionsLoop (applyAction st (@array.at actions i)) actions (i + 1) n
+
+pub fn termFeed : TerminalState -> String -> TerminalState
+pub fn termFeed st chunk =
+  let (nextParser, actions) = vtParserFeed st.tsParser chunk
+  let st1 = TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = nextParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+  }
+  applyActionsLoop st1 actions 0 (@array.len actions)
+
+fn resizeRow : Array TermCell -> Int -> Array TermCell
+fn resizeRow oldRow newCols =
+  let c = @core.maxInt 1 newCols
+  let copyN = @core.minInt c (@array.len oldRow)
+  @mut.withLocalMut (\() ->
+    let out = @mutableArray.withCapacity c
+    let _ = copyCellSlice oldRow 0 copyN out
+    let _ = pushCellCopies out (blankCell ()) (c - copyN)
+    let res = @mutableArray.toArray out
+    let _ = @mutableArray.clear out
+    res)
+
+fn resizeBuf : TermScreenBuf -> Int -> Int -> TermScreenBuf
+fn resizeBuf buf newCols newRows =
+  let c = @core.maxInt 1 newCols
+  let r = @core.maxInt 1 newRows
+  let copyR = @core.minInt r (@array.len buf.tsbLines)
+  let newLines =
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity r
+      let _ = resizeRowsLoop buf.tsbLines 0 copyR c out
+      let _ = pushRowCopies out c (r - copyR)
+      let res = @mutableArray.toArray out
+      let _ = @mutableArray.clear out
+      res)
+  TermScreenBuf {
+    tsbCols = c, tsbRows = r, tsbLines = newLines,
+    tsbCursor = TermCursor { tcurRow = @core.clampInt 0 (r - 1) buf.tsbCursor.tcurRow, tcurCol = @core.clampInt 0 (c - 1) buf.tsbCursor.tcurCol, tcurVisible = buf.tsbCursor.tcurVisible, tcurPendingWrap = false },
+    tsbSavedCursor = TermCursor { tcurRow = @core.clampInt 0 (r - 1) buf.tsbSavedCursor.tcurRow, tcurCol = @core.clampInt 0 (c - 1) buf.tsbSavedCursor.tcurCol, tcurVisible = buf.tsbSavedCursor.tcurVisible, tcurPendingWrap = false },
+    tsbScrollTop = 0, tsbScrollBottom = r - 1
+  }
+
+fn resizeRowsLoop : Array (Array TermCell) -> Int -> Int -> Int -> MutableArray (Array TermCell) -> Unit with { Mut }
+fn resizeRowsLoop src i n newCols out =
+  if i < 0 || i >= n || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push out (resizeRow (@array.at src i) newCols)
+    resizeRowsLoop src (i + 1) n newCols out
+
+pub fn termResize : TerminalState -> Int -> Int -> TerminalState
+pub fn termResize st cols rows =
+  let r = @core.maxInt 1 rows
+  TerminalState {
+    tsPrimary = resizeBuf st.tsPrimary cols r,
+    tsAlt = resizeBuf st.tsAlt cols r,
+    tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit,
+    tsScrollOffset = @core.clampInt 0 (@array.len st.tsScrollback) st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = None,
+    tsDirtyRows = makeDirtyRows r true
+  }
+
+pub fn termScrollViewport : TerminalState -> Int -> TerminalState
+pub fn termScrollViewport st delta =
+  let maxOff = @array.len st.tsScrollback
+  let nextOff = @core.clampInt 0 maxOff (st.tsScrollOffset + delta)
+  markAllDirty (TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = nextOff,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+  })
+
+pub fn termCols : TerminalState -> Int
+pub fn termCols st = (activeBuf st).tsbCols
+
+pub fn termRows : TerminalState -> Int
+pub fn termRows st = (activeBuf st).tsbRows
+
+pub fn termCursor : TerminalState -> TermCursor
+pub fn termCursor st = (activeBuf st).tsbCursor
+
+pub fn termCellAt : TerminalState -> Int -> Int -> Option TermCell
+pub fn termCellAt st row col =
+  let buf = activeBuf st
+  let lines = buf.tsbLines
+  if row < 0 || row >= buf.tsbRows || row >= @array.len lines || col < 0 || col >= buf.tsbCols then None
+  else
+    let line = @array.at lines row
+    if col < @array.len line then Some (@array.at line col) else None
+
+fn rowCellsToString : Array TermCell -> Int -> Int -> String
+fn rowCellsToString cells startCol endCol =
+  let n = @array.len cells
+  let s = @core.clampInt 0 n startCol
+  let e = @core.clampInt s n endCol
+  let raw =
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.withCapacity (e - s + 4)
+      let _ = appendCellsLoop cells s e buf
+      let res = @mutableBuffer.toString buf
+      let _ = @mutableBuffer.clear buf
+      res)
+  trimRightSpaces raw
+
+fn appendCellsLoop : Array TermCell -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn appendCellsLoop cells i hi buf =
+  if i < 0 || i >= hi || i >= @array.len cells then ()
+  else
+    let _ = @mutableBuffer.pushStr buf (@array.at cells i).tcChar
+    appendCellsLoop cells (i + 1) hi buf
+
+fn trimRightSpaces : String -> String
+fn trimRightSpaces s =
+  let n = @str.len s
+  if n == 0 then ""
+  else if @str.byteAtOr s (n - 1) (-1) == 32 then
+    trimRightSpaces (@str.sliceClamped s 0 (n - 1))
+  else s
+
+pub fn termLineText : TerminalState -> Int -> String
+pub fn termLineText st row =
+  let buf = activeBuf st
+  let lines = buf.tsbLines
+  if row < 0 || row >= buf.tsbRows || row >= @array.len lines then ""
+  else
+    let line = @array.at lines row
+    rowCellsToString line 0 (@array.len line)
+
+pub fn termScrollbackLen : TerminalState -> Int
+pub fn termScrollbackLen st = @array.len st.tsScrollback
+
+pub fn termScrollbackLineText : TerminalState -> Int -> String
+pub fn termScrollbackLineText st idx =
+  if idx < 0 || idx >= @array.len st.tsScrollback then ""
+  else
+    let line = @array.at st.tsScrollback idx
+    rowCellsToString line 0 (@array.len line)
+
+pub fn termScreenText : TerminalState -> String
+pub fn termScreenText st =
+  let rows = (activeBuf st).tsbRows
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (rows * 32)
+    let _ = screenTextLoop st 0 rows buf
+    let res = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    res)
+
+fn screenTextLoop : TerminalState -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn screenTextLoop st r total buf =
+  if r >= total then ()
+  else
+    let _ = if r > 0 then @mutableBuffer.pushByte buf 10 else ()
+    let _ = @mutableBuffer.pushStr buf (termLineText st r)
+    screenTextLoop st (r + 1) total buf
+
+-- ---- Selection (supports combined scrollback + active screen coordinates) ----
+
+fn getCombinedRow : TerminalState -> Int -> Option (Array TermCell)
+fn getCombinedRow st rowIdx =
+  let sbLen = @array.len st.tsScrollback
+  if rowIdx < 0 then None
+  else if rowIdx < sbLen then Some (@array.at st.tsScrollback rowIdx)
+  else
+    let scrRow = rowIdx - sbLen
+    let buf = activeBuf st
+    let lines = buf.tsbLines
+    if scrRow >= 0 && scrRow < buf.tsbRows && scrRow < @array.len lines then Some (@array.at lines scrRow)
+    else None
+
+fn termPosCmp : TermPos -> TermPos -> Int
+fn termPosCmp a b =
+  if a.tposRow < b.tposRow then -1
+  else if a.tposRow > b.tposRow then 1
+  else if a.tposCol < b.tposCol then -1
+  else if a.tposCol > b.tposCol then 1
+  else 0
+
+pub fn termSetSelection : TerminalState -> TermSelection -> TerminalState
+pub fn termSetSelection st sel =
+  TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = Some sel, tsDirtyRows = st.tsDirtyRows
+  }
+
+pub fn termClearSelection : TerminalState -> TerminalState
+pub fn termClearSelection st =
+  TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = None, tsDirtyRows = st.tsDirtyRows
+  }
+
+fn selectedTextLoop : TerminalState -> TermSelectionMode -> TermPos -> TermPos -> Int -> MutableBuffer -> Unit with { Mut }
+fn selectedTextLoop st mode s e r buf =
+  if r > e.tposRow then ()
+  else
+    let _ = if r > s.tposRow then @mutableBuffer.pushByte buf 10 else ()
+    let _ =
+      match getCombinedRow st r with
+        | Some cells ->
+          let n = @array.len cells
+          let (c0, c1) =
+            match mode with
+              | TsmLine -> (0, n)
+              | TsmBlock ->
+                let lo = @core.minInt s.tposCol e.tposCol
+                let hi = @core.maxInt s.tposCol e.tposCol + 1
+                (lo, hi)
+              | TsmNormal ->
+                let lo = if r == s.tposRow then s.tposCol else 0
+                let hi = if r == e.tposRow then e.tposCol + 1 else n
+                (lo, hi)
+          @mutableBuffer.pushStr buf (rowCellsToString cells c0 c1)
+        | None -> ()
+    selectedTextLoop st mode s e (r + 1) buf
+
+pub fn termSelectedText : TerminalState -> String
+pub fn termSelectedText st =
+  match st.tsSelection with
+    | None -> ""
+    | Some sel ->
+      let (s, e) = if termPosCmp sel.tselStart sel.tselEnd <= 0 then (sel.tselStart, sel.tselEnd) else (sel.tselEnd, sel.tselStart)
+      @mut.withLocalMut (\() ->
+        let buf = @mutableBuffer.withCapacity 64
+        let _ = selectedTextLoop st sel.tselMode s e s.tposRow buf
+        let res = @mutableBuffer.toString buf
+        let _ = @mutableBuffer.clear buf
+        res)
+
+pub fn termTakeResponses : TerminalState -> (TerminalState, Array String)
+pub fn termTakeResponses st =
+  let res = st.tsResponses
+  let next = TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = @array.empty (), tsSelection = st.tsSelection, tsDirtyRows = st.tsDirtyRows
+  }
+  (next, res)
+
+pub fn termClearDirty : TerminalState -> TerminalState
+pub fn termClearDirty st =
+  TerminalState {
+    tsPrimary = st.tsPrimary, tsAlt = st.tsAlt, tsScrollback = st.tsScrollback,
+    tsScrollbackLimit = st.tsScrollbackLimit, tsScrollOffset = st.tsScrollOffset,
+    tsPenFg = st.tsPenFg, tsPenBg = st.tsPenBg, tsPenAttrs = st.tsPenAttrs, tsPenHyperlink = st.tsPenHyperlink,
+    tsPalette = st.tsPalette, tsModes = st.tsModes, tsParser = st.tsParser,
+    tsTitle = st.tsTitle, tsIconTitle = st.tsIconTitle, tsCwd = st.tsCwd,
+    tsBellCount = st.tsBellCount, tsClipboardEvents = st.tsClipboardEvents,
+    tsResponses = st.tsResponses, tsSelection = st.tsSelection,
+    tsDirtyRows = makeDirtyRows (activeBuf st).tsbRows false
+  }

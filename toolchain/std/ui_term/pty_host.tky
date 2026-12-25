@@ -1,0 +1,309 @@
+-- Effect-native PtyHost capability, deterministic MockPtyHostLayer, and TermSession helpers (@ui_term)
+
+pub error PtyError {
+  kind : String,
+  ptyId : Int,
+  message : String
+}
+
+pub fn ptySpawnFailed : String -> PtyError
+pub fn ptySpawnFailed msg = PtyError { kind = "spawn_failed", ptyId = -1, message = msg }
+
+pub fn ptyNotFound : Int -> PtyError
+pub fn ptyNotFound id = PtyError { kind = "not_found", ptyId = id, message = "pty not found" }
+
+pub fn ptyClosed : Int -> PtyError
+pub fn ptyClosed id = PtyError { kind = "closed", ptyId = id, message = "pty closed" }
+
+pub capability PtyHost {
+  spawn : String -> Array String -> Int -> Int -> Int ! [PtyError],
+  write : Int -> String -> Int ! [PtyError],
+  read : Int -> Int -> String ! [PtyError],
+  resize : Int -> Int -> Int -> Unit ! [PtyError],
+  close : Int -> Unit ! [PtyError],
+  isAlive : Int -> Bool ! Never,
+  exitCode : Int -> Option Int ! [PtyError]
+}
+
+pub capability MockPtyControl {
+  mockSpawn : String -> Array String -> Int -> Int -> @result.Result Int PtyError ! Never,
+  mockWrite : Int -> String -> @result.Result Int PtyError ! Never,
+  mockRead : Int -> Int -> @result.Result String PtyError ! Never,
+  mockResize : Int -> Int -> Int -> @result.Result Unit PtyError ! Never,
+  mockClose : Int -> @result.Result Unit PtyError ! Never,
+  mockIsAlive : Int -> Bool ! Never,
+  mockExitCode : Int -> @result.Result (Option Int) PtyError ! Never,
+  enqueueOutput : Int -> String -> Unit ! Never,
+  takeWritten : Int -> Array String ! Never,
+  resizeLog : Int -> Array (Int, Int) ! Never,
+  finishProcess : Int -> Int -> Unit ! Never,
+  setEcho : Int -> Bool -> Unit ! Never,
+  failNextSpawn : String -> Unit ! Never
+}
+
+record MockPtyEntry {
+  mpeAlive : Ref,
+  mpeExitSet : Ref,
+  mpeExitCode : Ref,
+  mpeEcho : Ref,
+  mpeCols : Ref,
+  mpeRows : Ref,
+  mpeOutQueue : MutableBuffer,
+  mpeWritten : MutableArray String,
+  mpeResizes : MutableArray (Int, Int)
+}
+
+record MockPtyWorld {
+  mpwNextId : Ref,
+  mpwFailSpawn : MutableArray String,
+  mpwEntries : MutableMap Int MockPtyEntry
+}
+
+fn newMockPtyWorld : Unit -> MockPtyWorld with { Mut }
+fn newMockPtyWorld () =
+  MockPtyWorld {
+    mpwNextId = @ref.new 0,
+    mpwFailSpawn = @mutableArray.new (),
+    mpwEntries = @mutableMap.new ()
+  }
+
+fn clearEntriesLoop : MutableMap Int MockPtyEntry -> List Int -> Int -> Int -> Unit with { Mut }
+fn clearEntriesLoop entries ks i n =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let k = @list.at ks i
+    let _ =
+      match @mutableMap.getOpt entries k with
+        | Some e ->
+          let _ = @mutableBuffer.clear e.mpeOutQueue
+          let _ = @mutableArray.clear e.mpeWritten
+          @mutableArray.clear e.mpeResizes
+        | None -> ()
+    clearEntriesLoop entries ks (i + 1) n
+
+fn releaseMockPtyWorld : MockPtyWorld -> Unit with { Mut }
+fn releaseMockPtyWorld w =
+  let ks = @mutableMap.keys w.mpwEntries
+  let _ = clearEntriesLoop w.mpwEntries ks 0 (@list.len ks)
+  let _ = @mutableMap.clear w.mpwEntries
+  @mutableArray.clear w.mpwFailSpawn
+
+fn worldSpawn : MockPtyWorld -> String -> Array String -> Int -> Int -> @result.Result Int PtyError with { Mut }
+fn worldSpawn w _cmd _args cols rows =
+  if @mutableArray.len w.mpwFailSpawn > 0 then
+    let reason = @mutableArray.getOr w.mpwFailSpawn 0 "spawn rejected"
+    let _ = @mutableArray.clear w.mpwFailSpawn
+    @result.Err (ptySpawnFailed reason)
+  else
+    let id = @ref.inc w.mpwNextId
+    let entry = MockPtyEntry {
+      mpeAlive = @ref.new 1,
+      mpeExitSet = @ref.new 0,
+      mpeExitCode = @ref.new 0,
+      mpeEcho = @ref.new 0,
+      mpeCols = @ref.new (@core.maxInt 1 cols),
+      mpeRows = @ref.new (@core.maxInt 1 rows),
+      mpeOutQueue = @mutableBuffer.withCapacity 64,
+      mpeWritten = @mutableArray.new (),
+      mpeResizes = @mutableArray.new ()
+    }
+    let _ = @mutableMap.set w.mpwEntries id entry
+    @result.Ok id
+
+fn worldWrite : MockPtyWorld -> Int -> String -> @result.Result Int PtyError with { Mut }
+fn worldWrite w id data =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @result.Err (ptyNotFound id)
+    | Some e ->
+      if @ref.get e.mpeAlive == 0 then @result.Err (ptyClosed id)
+      else
+        let _ = @mutableArray.push e.mpeWritten data
+        let _ = if @ref.get e.mpeEcho != 0 then @mutableBuffer.pushStr e.mpeOutQueue data else ()
+        @result.Ok (@str.len data)
+
+fn worldRead : MockPtyWorld -> Int -> Int -> @result.Result String PtyError with { Mut }
+fn worldRead w id maxBytes =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @result.Err (ptyNotFound id)
+    | Some e ->
+      let full = @mutableBuffer.toString e.mpeOutQueue
+      let n = @str.len full
+      if n == 0 then @result.Ok ""
+      else
+        let take = if maxBytes <= 0 || maxBytes >= n then n else maxBytes
+        let chunk = @str.sliceClamped full 0 take
+        let rest = @str.sliceClamped full take n
+        let _ = @mutableBuffer.clear e.mpeOutQueue
+        let _ = if @str.len rest > 0 then @mutableBuffer.pushStr e.mpeOutQueue rest else ()
+        @result.Ok chunk
+
+fn worldResize : MockPtyWorld -> Int -> Int -> Int -> @result.Result Unit PtyError with { Mut }
+fn worldResize w id cols rows =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @result.Err (ptyNotFound id)
+    | Some e ->
+      if @ref.get e.mpeAlive == 0 then @result.Err (ptyClosed id)
+      else
+        let c = @core.maxInt 1 cols
+        let r = @core.maxInt 1 rows
+        let _ = @ref.set e.mpeCols c
+        let _ = @ref.set e.mpeRows r
+        let _ = @mutableArray.push e.mpeResizes (c, r)
+        @result.Ok ()
+
+fn worldClose : MockPtyWorld -> Int -> @result.Result Unit PtyError with { Mut }
+fn worldClose w id =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @result.Err (ptyNotFound id)
+    | Some e ->
+      let _ = @ref.set e.mpeAlive 0
+      let _ =
+        if @ref.get e.mpeExitSet == 0 then
+          let _ = @ref.set e.mpeExitSet 1
+          @ref.set e.mpeExitCode 0
+        else ()
+      @result.Ok ()
+
+fn worldIsAlive : MockPtyWorld -> Int -> Bool with { Mut }
+fn worldIsAlive w id =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> false
+    | Some e -> @ref.get e.mpeAlive != 0
+
+fn worldExitCode : MockPtyWorld -> Int -> @result.Result (Option Int) PtyError with { Mut }
+fn worldExitCode w id =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @result.Err (ptyNotFound id)
+    | Some e ->
+      if @ref.get e.mpeExitSet != 0 then @result.Ok (Some (@ref.get e.mpeExitCode))
+      else @result.Ok None
+
+fn worldEnqueue : MockPtyWorld -> Int -> String -> Unit with { Mut }
+fn worldEnqueue w id data =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> ()
+    | Some e -> @mutableBuffer.pushStr e.mpeOutQueue data
+
+fn worldTakeWritten : MockPtyWorld -> Int -> Array String with { Mut }
+fn worldTakeWritten w id =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @array.empty ()
+    | Some e ->
+      let res = @mutableArray.toArray e.mpeWritten
+      let _ = @mutableArray.clear e.mpeWritten
+      res
+
+fn worldResizeLog : MockPtyWorld -> Int -> Array (Int, Int) with { Mut }
+fn worldResizeLog w id =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> @array.empty ()
+    | Some e -> @mutableArray.toArray e.mpeResizes
+
+fn worldFinish : MockPtyWorld -> Int -> Int -> Unit with { Mut }
+fn worldFinish w id code =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> ()
+    | Some e ->
+      let _ = @ref.set e.mpeAlive 0
+      let _ = @ref.set e.mpeExitSet 1
+      @ref.set e.mpeExitCode code
+
+fn worldSetEcho : MockPtyWorld -> Int -> Bool -> Unit with { Mut }
+fn worldSetEcho w id enabled =
+  match @mutableMap.getOpt w.mpwEntries id with
+    | None -> ()
+    | Some e -> @ref.set e.mpeEcho (if enabled then 1 else 0)
+
+fn worldFailNextSpawn : MockPtyWorld -> String -> Unit with { Mut }
+fn worldFailNextSpawn w reason =
+  let _ = @mutableArray.clear w.mpwFailSpawn
+  @mutableArray.push w.mpwFailSpawn reason
+
+pub scoped layer MockPtyControlLayer : MockPtyControl with { Mut } = {
+  acquire = newMockPtyWorld (),
+  release = \w -> releaseMockPtyWorld w,
+  make = \w -> {
+    mockSpawn = \cmd args cols rows -> worldSpawn w cmd args cols rows,
+    mockWrite = \id data -> worldWrite w id data,
+    mockRead = \id maxBytes -> worldRead w id maxBytes,
+    mockResize = \id cols rows -> worldResize w id cols rows,
+    mockClose = \id -> worldClose w id,
+    mockIsAlive = \id -> worldIsAlive w id,
+    mockExitCode = \id -> worldExitCode w id,
+    enqueueOutput = \id data -> worldEnqueue w id data,
+    takeWritten = \id -> worldTakeWritten w id,
+    resizeLog = \id -> worldResizeLog w id,
+    finishProcess = \id code -> worldFinish w id code,
+    setEcho = \id enabled -> worldSetEcho w id enabled,
+    failNextSpawn = \reason -> worldFailNextSpawn w reason
+  }
+}
+
+fn unwrapPtyResult : @result.Result a PtyError -> a ! [PtyError]
+fn unwrapPtyResult res =
+  match res with
+    | @result.Ok v -> v
+    | @result.Err e -> raise e
+
+pub layer MockPtyHostLayer : PtyHost with { MockPtyControl } = {
+  spawn = \cmd args cols rows -> unwrapPtyResult (MockPtyControl.mockSpawn cmd args cols rows),
+  write = \id data -> unwrapPtyResult (MockPtyControl.mockWrite id data),
+  read = \id maxBytes -> unwrapPtyResult (MockPtyControl.mockRead id maxBytes),
+  resize = \id cols rows -> unwrapPtyResult (MockPtyControl.mockResize id cols rows),
+  close = \id -> unwrapPtyResult (MockPtyControl.mockClose id),
+  isAlive = \id -> MockPtyControl.mockIsAlive id,
+  exitCode = \id -> unwrapPtyResult (MockPtyControl.mockExitCode id)
+}
+
+-- ---- High-level TermSession integrating TerminalState with PtyHost ----
+
+pub(all) record TermSession {
+  tsPtyId : Int,
+  tsTerm : TerminalState
+}
+
+pub fn sessionSpawn : String -> Array String -> Int -> Int -> Int -> TermSession ! [PtyError] with { PtyHost }
+pub fn sessionSpawn cmd args cols rows scrollbackLimit =
+  let id = PtyHost.spawn cmd args cols rows
+  TermSession {
+    tsPtyId = id,
+    tsTerm = termNew cols rows scrollbackLimit
+  }
+
+pub fn sessionSendKey : TermSession -> TermKey -> KeyModifiers -> Int ! [PtyError] with { PtyHost }
+pub fn sessionSendKey sess key mods =
+  let encoded = encodeKey sess.tsTerm.tsModes key mods
+  PtyHost.write sess.tsPtyId encoded
+
+pub fn sessionSendPaste : TermSession -> String -> Int ! [PtyError] with { PtyHost }
+pub fn sessionSendPaste sess text =
+  let encoded = encodePaste sess.tsTerm.tsModes text
+  PtyHost.write sess.tsPtyId encoded
+
+fn flushResponsesLoop : Int -> Array String -> Int -> Int -> Unit ! [PtyError] with { PtyHost }
+fn flushResponsesLoop ptyId resps i n =
+  if i < 0 || i >= n || i >= @array.len resps then ()
+  else
+    let _ = PtyHost.write ptyId (@array.at resps i)
+    flushResponsesLoop ptyId resps (i + 1) n
+
+pub fn sessionPump : TermSession -> Int -> TermSession ! [PtyError] with { PtyHost }
+pub fn sessionPump sess maxBytes =
+  let chunk = PtyHost.read sess.tsPtyId maxBytes
+  let fed = if @str.len chunk > 0 then termFeed sess.tsTerm chunk else sess.tsTerm
+  let (cleanTerm, resps) = termTakeResponses fed
+  let _ = if @array.len resps > 0 then flushResponsesLoop sess.tsPtyId resps 0 (@array.len resps) else ()
+  TermSession { tsPtyId = sess.tsPtyId, tsTerm = cleanTerm }
+
+pub fn sessionResize : TermSession -> Int -> Int -> TermSession ! [PtyError] with { PtyHost }
+pub fn sessionResize sess cols rows =
+  let _ = PtyHost.resize sess.tsPtyId cols rows
+  TermSession { tsPtyId = sess.tsPtyId, tsTerm = termResize sess.tsTerm cols rows }
+
+pub fn sessionClose : TermSession -> Unit ! [PtyError] with { PtyHost }
+pub fn sessionClose sess =
+  PtyHost.close sess.tsPtyId
+
+pub fn sessionReadExitCode : TermSession -> Option Int ! [PtyError] with { PtyHost }
+pub fn sessionReadExitCode sess =
+  PtyHost.exitCode sess.tsPtyId

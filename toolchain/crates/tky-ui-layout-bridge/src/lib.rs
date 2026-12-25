@@ -1,21 +1,15 @@
-//! Standalone C-ABI staticlib bridge exposing Taffy layout, RGBA8 rasterization,
-//! and pure-Rust PNG encoding for Tsukuyomi UI foundations.
+//! Standalone C-ABI staticlib bridge exposing Taffy layout and thin stateless
+//! wrappers over `tky-offscreen-core` (SVG, `TCNV v1` `CanvasOp`, codecs, and resize).
 
-#[cfg(feature = "image")]
-pub mod icon_resize;
 pub mod layout;
 #[cfg(feature = "image")]
-pub mod raster;
+pub mod offscreen;
 
 use core::ffi::c_void;
-#[cfg(feature = "image")]
-use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicI64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(feature = "image")]
-pub use icon_resize::{tky_ui_icon_resize_png, tky_ui_icon_resize_rgba};
 pub use layout::{
     tky_ui_layout_active_handles, tky_ui_layout_add_node, tky_ui_layout_compute,
     tky_ui_layout_create, tky_ui_layout_destroy, tky_ui_layout_get_height, tky_ui_layout_get_rel_x,
@@ -23,11 +17,13 @@ pub use layout::{
     tky_ui_layout_set_children,
 };
 #[cfg(feature = "image")]
-pub use raster::{
-    tky_ui_raster_active_handles, tky_ui_raster_blit_rgba_slab, tky_ui_raster_checksum,
-    tky_ui_raster_clear, tky_ui_raster_create, tky_ui_raster_destroy, tky_ui_raster_draw_text_box,
-    tky_ui_raster_fill_rect, tky_ui_raster_get_pixel, tky_ui_raster_png_bin,
-    tky_ui_raster_write_png,
+pub use offscreen::{
+    tky_ui_icon_resize_png, tky_ui_icon_resize_rgba_bin, tky_ui_offscreen_decode_image_hex,
+    tky_ui_offscreen_encode_image_hex, tky_ui_offscreen_encode_rgba_slab_png_bin,
+    tky_ui_offscreen_render_canvas_hex, tky_ui_offscreen_render_canvas_rgba_buf,
+    tky_ui_offscreen_render_svg_checksum, tky_ui_offscreen_render_svg_hex,
+    tky_ui_offscreen_render_svg_png_bin, tky_ui_offscreen_render_svg_rgba_buf,
+    tky_ui_offscreen_resize_image_hex, tky_ui_offscreen_write_rgba_png,
 };
 
 const IBSL_MAGIC: [u8; 4] = *b"IBSL";
@@ -159,7 +155,7 @@ pub(crate) unsafe fn read_i64_slab<'a>(ptr: *const TkyUiSlabHeader) -> Option<&'
     if !(ptr as usize).is_multiple_of(core::mem::align_of::<TkyUiSlabHeader>()) {
         return None;
     }
-    let header = &*ptr;
+    let header = unsafe { &*ptr };
     if header.magic != IBSL_MAGIC
         || header.version != IBSL_VERSION
         || header.elem_size != IBSL_ELEM_SIZE_I64
@@ -174,27 +170,14 @@ pub(crate) unsafe fn read_i64_slab<'a>(ptr: *const TkyUiSlabHeader) -> Option<&'
     if len == 0 {
         return Some(&[]);
     }
-    let data_ptr = ptr.add(1) as *const i64;
-    Some(core::slice::from_raw_parts(data_ptr, len))
-}
-
-/// Validate a C string pointer and return a borrowed UTF-8 `&str`.
-///
-/// # Safety
-/// If `ptr` is non-null, it must point to a valid NUL-terminated C string remaining
-/// alive for lifetime `'a`.
-#[cfg(feature = "image")]
-pub(crate) unsafe fn read_c_str<'a>(ptr: *const c_char) -> Option<&'a str> {
-    if ptr.is_null() {
-        return None;
-    }
-    CStr::from_ptr(ptr).to_str().ok()
+    let data_ptr = unsafe { ptr.add(1) } as *const i64;
+    Some(unsafe { core::slice::from_raw_parts(data_ptr, len) })
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::sync::{MutexGuard, OnceLock};
 
     /// Serializes tests that assert exact global active handle counts.
@@ -233,7 +216,6 @@ pub(crate) mod test_support {
             let Ok(layout) = Layout::from_size_align(total_size, align) else {
                 panic!("invalid test slab layout");
             };
-            // SAFETY: total_size >= 64 > 0 and align is 64 (power of two).
             let ptr = unsafe { alloc_zeroed(layout) };
             if ptr.is_null() {
                 panic!("test slab allocation failed");
@@ -251,7 +233,6 @@ pub(crate) mod test_support {
                 elem_size,
                 pad: [0u8; 16],
             };
-            // SAFETY: ptr is properly aligned and allocated for header + payload.
             unsafe {
                 core::ptr::write(ptr as *mut TkyUiSlabHeader, header);
                 if !values.is_empty() {
@@ -269,7 +250,6 @@ pub(crate) mod test_support {
 
     impl Drop for TestSlab {
         fn drop(&mut self) {
-            // SAFETY: ptr was allocated with self.layout in with_header.
             unsafe {
                 dealloc(self.ptr, self.layout);
             }

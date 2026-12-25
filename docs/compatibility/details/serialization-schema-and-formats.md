@@ -252,15 +252,15 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 
 - Unified sources: `moonbitlang/core:compress/flate`, `moonbitlang/core:compress/gzip`, `moonbitlang/core:compress/zlib`
 - Effect signature: ! [CompressError]
-- Layer / Scope / Stream contract: Pure DEFLATE, gzip, zlib, and RFC 8878 Zstd (including blockType==2 compressed blocks) codecs with MutableBuffer and Stream pipeline adapters.
+- Layer / Scope / Stream contract: Capability-based CompressBackend delegation across gzip, deflate (zlib), deflate-raw, zstd, and brotli (native tky-compress-bridge using flate2/zlib-rs + zstd + brotli, wasm-jspi Web CompressionStream/DecompressionStream with node:zlib fallback, wasm-cm wac-plugged compress.component.wasm via toolchain/wit/compress.wit) with streaming maxBytes bomb guard, MutableBuffer, and Stream adapters.
 - FSL spec: `std/compress/std_compress_frame_integrity.fsl`
 - Tests: `std/compress/compress_test.tky`, `std/compress/std_compress_frame_integrity.testplan.json`
 
 #### Key APIs
 
-| Tsukuyomi API                                                                                                                     | Kind | Source Equivalents                         | Effect Contract   | Notes                                                                |
-| --------------------------------------------------------------------------------------------------------------------------------- | ---- | ------------------------------------------ | ----------------- | -------------------------------------------------------------------- |
-| `deflate / inflate / gzipEncode / gzipDecode / gzipDecompressBuf / zlibEncode / zlibDecode / zstdCompressBuf / zstdDecompressBuf` | `fn` | moonbitlang/core compress/*, RFC 8878 Zstd | ! [CompressError] | Unified pure compression codecs with Huffman+FSE Zstd block decoding |
+| Tsukuyomi API                                                                                                                                | Kind | Source Equivalents                                        | Effect Contract   | Notes                                                                                                               |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | ---- | --------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `CompressBackend / compress / decompressWithLimit / compressBuf / decompressBufWithLimit / gzip* / deflate* / deflateRaw* / zstd* / brotli*` | `fn` | moonbitlang/core compress/*, RFC 1950/1951/1952/7932/8878 | ! [CompressError] | Target-delegated compression codecs via CompressBackend capability with streaming maxBytes decompression bomb guard |
 
 #### Constraints and Differences
 
@@ -271,9 +271,9 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 | Ecosystem          | Source Package                | SHA            | Tsukuyomi Target | Status        | FSL Spec                                                    | Effect / Design Notes                                                                                          |
 | ------------------ | ----------------------------- | -------------- | ---------------- | ------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | `moonbitlang-core` | `archive/zip`                 | `a11aff7557b4` | `std/archive`    | `implemented` | `std/archive/archive_tar_zip_roundtrip_traversal_guard.fsl` | Pure archive codec returning ! [CompressError] with Stream support                                             |
-| `moonbitlang-core` | `compress/flate`              | `a11aff7557b4` | `std/compress`   | `implemented` | `std/compress/std_compress_frame_integrity.fsl`             | Pure DEFLATE codec returning ! [CompressError]                                                                 |
-| `moonbitlang-core` | `compress/gzip`               | `a11aff7557b4` | `std/compress`   | `implemented` | `std/compress/std_compress_frame_integrity.fsl`             | Pure gzip/Zstd (blockType==2) codecs with MutableBuffer and Stream pipeline adapters                           |
-| `moonbitlang-core` | `compress/zlib`               | `a11aff7557b4` | `std/compress`   | `implemented` | `std/compress/std_compress_frame_integrity.fsl`             | Pure zlib codec with Stream pipeline adapter                                                                   |
+| `moonbitlang-core` | `compress/flate`              | `a11aff7557b4` | `std/compress`   | `implemented` | `std/compress/std_compress_frame_integrity.fsl`             | Delegated DEFLATE / deflate-raw codec via CompressBackend returning ! [CompressError]                          |
+| `moonbitlang-core` | `compress/gzip`               | `a11aff7557b4` | `std/compress`   | `implemented` | `std/compress/std_compress_frame_integrity.fsl`             | Delegated gzip/zstd/brotli codecs via CompressBackend with MutableBuffer and Stream pipeline adapters          |
+| `moonbitlang-core` | `compress/zlib`               | `a11aff7557b4` | `std/compress`   | `implemented` | `std/compress/std_compress_frame_integrity.fsl`             | Delegated zlib (deflate) codec via CompressBackend with Stream pipeline adapter                                |
 | `moonbitlang-core` | `encoding/ascii`              | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Pure ASCII validation and conversion codec                                                                     |
 | `moonbitlang-core` | `encoding/base32`             | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Unified RFC 4648 base32 codec                                                                                  |
 | `moonbitlang-core` | `encoding/base64`             | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Unified RFC 4648 base64/base64url codec                                                                        |

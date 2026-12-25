@@ -21,6 +21,7 @@ let
     let
       runtime = name == "tky-runtime";
       embedded = name == "tky-ibex-bridge";
+      uiLayout = name == "tky-ui-layout-bridge";
       wasmtimeBridge = name == "tky-wasmtime-bridge";
       awsLc = name == "tky-tls-bridge" || name == "tky-crypto-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
@@ -52,8 +53,9 @@ let
       dontUseCmakeConfigure = true;
       # Keep the static archives self-contained, matching Cargo's bundled features.
       preBuild =
-        lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM"
-        + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
+        lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM\n"
+        + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG\n"
+        + lib.optionalString (name == "tky-compress-bridge") "unset ZSTD_SYS_USE_PKG_CONFIG\n";
       postPatch =
         lib.optionalString embedded ''
           cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
@@ -64,6 +66,14 @@ let
           substituteInPlace Cargo.toml \
             --replace-fail '../../_build/ibex' '${ibex}' \
             --replace-fail '../tky-runtime' './runtime'
+        ''
+        + lib.optionalString uiLayout ''
+          cp -R ${lib.cleanSource ../toolchain/crates/tky-offscreen-core} ./tky-offscreen-core
+          chmod -R u+w tky-offscreen-core
+          substituteInPlace tky-offscreen-core/Cargo.toml \
+            --replace-fail '[workspace]' ""
+          substituteInPlace Cargo.toml \
+            --replace-fail '../tky-offscreen-core' './tky-offscreen-core'
         ''
         + lib.optionalString wasmtimeBridge ''
           mkdir -p wit
@@ -120,6 +130,7 @@ let
     uiLayout = rust "tky-ui-layout-bridge" "libtky_ui_layout_bridge.a";
     wasmtime = rust "tky-wasmtime-bridge" "libtky_wasmtime_bridge.a";
     crypto = rust "tky-crypto-bridge" "libtky_crypto_bridge.a";
+    compress = rust "tky-compress-bridge" "libtky_compress_bridge.a";
     tls = rust "tky-tls-bridge" "libtky_tls_bridge.a";
     clipboard = rust "tky-clipboard-bridge" "libtky_clipboard_bridge.a";
     unkernel = rust "tky-unkernel-bridge" "libtky_unkernel_bridge.a";

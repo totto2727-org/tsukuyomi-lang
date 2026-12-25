@@ -7,9 +7,9 @@ let site = @docgen.loadDocSite "." true "std/"
 let options = @docgen.DocWebOptions {
   mountPrefix = "/api", urlFormat = @ui_web.CleanUrl, searchIsland = false
 }
-let parent = @http_server.routerUse (@http_server.routerEmpty ()) (@http_server.siteMiddleware false "")
-let router = @http_server.routerMount parent options.mountPrefix (@docgen.docRouter options site)
-@http_server.exportStatic router options.urlFormat "_build/site" false
+let parent = @http.routerUse (@http.routerEmpty ()) (@http.siteMiddleware false "")
+let router = @http.routerMount parent options.mountPrefix (@docgen.docRouter options site)
+@http.exportStatic router options.urlFormat "_build/site" false
 ```
 
 Use the same mount prefix for the router and the guide links. Place the site middleware on the parent so that all pages share its response headers. Enable `searchIsland` only when the parent serves the island scripts and permits WebAssembly.

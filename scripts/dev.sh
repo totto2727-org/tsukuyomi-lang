@@ -329,7 +329,7 @@ run_task() {
     test-rust)
       run_task check-rust
       in_toolchain cargo test --locked --workspace
-      for target in sqlite clipboard tls ui-layout wasmtime ibex; do
+      for target in compress sqlite clipboard tls ui-layout wasmtime ibex; do
         in_toolchain cargo test --locked --manifest-path "crates/tky-$target-bridge/Cargo.toml" --lib
       done
       in_toolchain cargo test --locked --manifest-path crates/tky-unkernel-bridge/Cargo.toml --lib ;;

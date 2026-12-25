@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-mbulk-memory", "-ffreestanding", "-nostdlib", "-c",
                     here / "command_adapter.c", "-o", obj], check=True)
     subprocess.run([os.getenv("WASM_LD", "wasm-ld"), "--no-entry", "--import-memory",
-                    "--no-stack-first", "--global-base=2048", "--strip-all",
+                    "--global-base=2048", "--strip-all",
                     obj, "-o", wasm], check=True)
     payload = wasm.read_bytes().hex()
 

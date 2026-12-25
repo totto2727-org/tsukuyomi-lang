@@ -1,0 +1,233 @@
+-- Streaming VT100/ANSI/CSI/OSC parser with UTF-8 multi-byte chunk buffering (@ui_term)
+
+pub(all) type VtAction =
+  | VtPrint String
+  | VtExecute Int
+  | VtEscDispatch String Int
+  | VtCsiDispatch String (Array Int) Int
+  | VtOscDispatch Int String
+
+pub(all) type VtParseMode =
+  | VpmGround
+  | VpmEscape
+  | VpmEscInter
+  | VpmCsiEntry
+  | VpmCsiParam
+  | VpmOsc
+  | VpmOscEsc
+
+pub(all) record VtParserState {
+  vpsMode : VtParseMode,
+  vpsInter : String,
+  vpsParamBuf : String,
+  vpsOscBuf : String,
+  vpsUtf8Buf : Array Int,
+  vpsUtf8Expected : Int
+}
+
+pub fn vtParserNew : Unit -> VtParserState
+pub fn vtParserNew () =
+  VtParserState {
+    vpsMode = VpmGround,
+    vpsInter = "",
+    vpsParamBuf = "",
+    vpsOscBuf = "",
+    vpsUtf8Buf = @array.empty (),
+    vpsUtf8Expected = 0
+  }
+
+fn utf8SeqLen : Int -> Int
+fn utf8SeqLen lead =
+  if lead < 128 then 1
+  else if lead >= 194 && lead <= 223 then 2
+  else if lead >= 224 && lead <= 239 then 3
+  else if lead >= 240 && lead <= 244 then 4
+  else 1
+
+fn utf8BytesToString : Array Int -> String
+fn utf8BytesToString bytes =
+  @mut.withLocalMut (\() ->
+    let buf = @mutableBuffer.withCapacity (@array.len bytes)
+    let _ = pushBytesLoop bytes 0 (@array.len bytes) buf
+    let res = @mutableBuffer.toString buf
+    let _ = @mutableBuffer.clear buf
+    res)
+
+fn pushBytesLoop : Array Int -> Int -> Int -> MutableBuffer -> Unit with { Mut }
+fn pushBytesLoop bytes i n buf =
+  if i < 0 || i >= n || i >= @array.len bytes then ()
+  else
+    let _ = @mutableBuffer.pushByte buf (@array.at bytes i)
+    pushBytesLoop bytes (i + 1) n buf
+
+fn parseDecimalInt : String -> Int -> Int -> Int -> Int
+fn parseDecimalInt s i n acc =
+  if i >= n then acc
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then parseDecimalInt s (i + 1) n (acc * 10 + (b - 48))
+    else acc
+
+fn parseCsiParamsLoop : String -> Int -> Int -> Int -> Bool -> MutableArray Int -> Unit with { Mut }
+fn parseCsiParamsLoop s i n cur hasDigit out =
+  if i >= n then
+    let _ = if hasDigit then @mutableArray.push out cur else if @mutableArray.len out > 0 then @mutableArray.push out (-1) else ()
+    ()
+  else
+    let b = @str.byteAtOr s i (-1)
+    if b >= 48 && b <= 57 then
+      let nextCur = if hasDigit then cur * 10 + (b - 48) else b - 48
+      parseCsiParamsLoop s (i + 1) n nextCur true out
+    else if b == 59 || b == 58 then
+      let _ = @mutableArray.push out (if hasDigit then cur else -1)
+      parseCsiParamsLoop s (i + 1) n 0 false out
+    else
+      parseCsiParamsLoop s (i + 1) n cur hasDigit out
+
+fn parseCsiParams : String -> Array Int
+fn parseCsiParams raw =
+  if @str.len raw == 0 then @array.empty ()
+  else
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity 6
+      let _ = parseCsiParamsLoop raw 0 (@str.len raw) 0 false out
+      let res = @mutableArray.toArray out
+      let _ = @mutableArray.clear out
+      res)
+
+fn findSemiIdx : String -> Int -> Int -> Int
+fn findSemiIdx s i n =
+  if i >= n then -1
+  else if @str.byteAtOr s i (-1) == 59 then i
+  else findSemiIdx s (i + 1) n
+
+fn emitOsc : String -> MutableArray VtAction -> Unit with { Mut }
+fn emitOsc payload out =
+  let n = @str.len payload
+  let semi = findSemiIdx payload 0 n
+  if semi < 0 then
+    let code = parseDecimalInt payload 0 n 0
+    @mutableArray.push out (VtOscDispatch code "")
+  else
+    let code = parseDecimalInt (@str.sliceClamped payload 0 semi) 0 semi 0
+    let body = @str.sliceClamped payload (semi + 1) n
+    @mutableArray.push out (VtOscDispatch code body)
+
+fn stepByte : VtParserState -> Int -> MutableArray VtAction -> VtParserState with { Mut }
+fn stepByte st b out =
+  -- Handle CAN / SUB interrupts cleanly
+  if b == 24 || b == 26 then
+    vtParserNew ()
+  else
+    match st.vpsMode with
+      | VpmGround ->
+        if st.vpsUtf8Expected > 0 then
+          if b >= 128 && b <= 191 then
+            let nextBuf = @array.push st.vpsUtf8Buf b
+            if @array.len nextBuf >= st.vpsUtf8Expected then
+              let _ = @mutableArray.push out (VtPrint (utf8BytesToString nextBuf))
+              vtParserNew ()
+            else
+              VtParserState { vpsMode = VpmGround, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = nextBuf, vpsUtf8Expected = st.vpsUtf8Expected }
+          else
+            -- Invalid continuation: drop buffered sequence and re-process byte
+            stepByte (vtParserNew ()) b out
+        else if b == 27 then
+          VtParserState { vpsMode = VpmEscape, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b < 32 || b == 127 then
+          let _ = @mutableArray.push out (VtExecute b)
+          st
+        else if b < 128 then
+          let _ = @mutableArray.push out (VtPrint (@str.fromByte b))
+          st
+        else
+          let expected = utf8SeqLen b
+          if expected <= 1 then st
+          else
+            VtParserState { vpsMode = VpmGround, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.fromList [b], vpsUtf8Expected = expected }
+      | VpmEscape ->
+        if b == 91 then
+          VtParserState { vpsMode = VpmCsiEntry, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b == 93 then
+          VtParserState { vpsMode = VpmOsc, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 32 && b <= 47 then
+          VtParserState { vpsMode = VpmEscInter, vpsInter = @str.fromByte b, vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 48 && b <= 126 then
+          let _ = @mutableArray.push out (VtEscDispatch "" b)
+          vtParserNew ()
+        else
+          vtParserNew ()
+      | VpmEscInter ->
+        if b == 27 then
+          VtParserState { vpsMode = VpmEscape, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 32 && b <= 47 then
+          VtParserState { vpsMode = VpmEscInter, vpsInter = st.vpsInter ++ @str.fromByte b, vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 48 && b <= 126 then
+          let _ = @mutableArray.push out (VtEscDispatch st.vpsInter b)
+          vtParserNew ()
+        else
+          vtParserNew ()
+      | VpmCsiEntry ->
+        if b == 27 then
+          VtParserState { vpsMode = VpmEscape, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b == 63 || b == 62 || b == 60 || b == 61 then
+          VtParserState { vpsMode = VpmCsiParam, vpsInter = @str.fromByte b, vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if (b >= 48 && b <= 57) || b == 59 || b == 58 then
+          VtParserState { vpsMode = VpmCsiParam, vpsInter = "", vpsParamBuf = @str.fromByte b, vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 32 && b <= 47 then
+          VtParserState { vpsMode = VpmCsiParam, vpsInter = @str.fromByte b, vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 64 && b <= 126 then
+          let _ = @mutableArray.push out (VtCsiDispatch "" (@array.empty ()) b)
+          vtParserNew ()
+        else
+          vtParserNew ()
+      | VpmCsiParam ->
+        if b == 27 then
+          VtParserState { vpsMode = VpmEscape, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if (b >= 48 && b <= 57) || b == 59 || b == 58 then
+          let nextBuf = if @str.len st.vpsParamBuf < 256 then st.vpsParamBuf ++ @str.fromByte b else st.vpsParamBuf
+          VtParserState { vpsMode = VpmCsiParam, vpsInter = st.vpsInter, vpsParamBuf = nextBuf, vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 32 && b <= 47 then
+          let nextInter = if @str.len st.vpsInter < 16 then st.vpsInter ++ @str.fromByte b else st.vpsInter
+          VtParserState { vpsMode = VpmCsiParam, vpsInter = nextInter, vpsParamBuf = st.vpsParamBuf, vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else if b >= 64 && b <= 126 then
+          let _ = @mutableArray.push out (VtCsiDispatch st.vpsInter (parseCsiParams st.vpsParamBuf) b)
+          vtParserNew ()
+        else
+          vtParserNew ()
+      | VpmOsc ->
+        if b == 7 then
+          let _ = emitOsc st.vpsOscBuf out
+          vtParserNew ()
+        else if b == 27 then
+          VtParserState { vpsMode = VpmOscEsc, vpsInter = "", vpsParamBuf = "", vpsOscBuf = st.vpsOscBuf, vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+        else
+          let nextOsc = if @str.len st.vpsOscBuf < 4096 then st.vpsOscBuf ++ @str.fromByte b else st.vpsOscBuf
+          VtParserState { vpsMode = VpmOsc, vpsInter = "", vpsParamBuf = "", vpsOscBuf = nextOsc, vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }
+      | VpmOscEsc ->
+        if b == 92 then
+          let _ = emitOsc st.vpsOscBuf out
+          vtParserNew ()
+        else
+          let _ = emitOsc st.vpsOscBuf out
+          stepByte (VtParserState { vpsMode = VpmEscape, vpsInter = "", vpsParamBuf = "", vpsOscBuf = "", vpsUtf8Buf = @array.empty (), vpsUtf8Expected = 0 }) b out
+
+fn feedLoop : VtParserState -> String -> Int -> Int -> MutableArray VtAction -> VtParserState with { Mut }
+fn feedLoop st raw i n out =
+  if i >= n then st
+  else
+    let b = @str.byteAtOr raw i 0
+    let nextSt = stepByte st b out
+    feedLoop nextSt raw (i + 1) n out
+
+pub fn vtParserFeed : VtParserState -> String -> (VtParserState, Array VtAction)
+pub fn vtParserFeed st raw =
+  let n = @str.len raw
+  if n == 0 then (st, @array.empty ())
+  else
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.withCapacity 16
+      let nextSt = feedLoop st raw 0 n out
+      let actions = @mutableArray.toArray out
+      let _ = @mutableArray.clear out
+      (nextSt, actions))

@@ -85,7 +85,7 @@ impl Http2HardeningConfig {
     }
 }
 
-// Frame transitions live in std/http_server/http2_guard.tky. This boundary
+// Frame transitions live in std/http/http2_guard.tky. This boundary
 // validates wire settings and supplies limits to the Hyper builders.
 #[cfg(test)]
 mod tests {

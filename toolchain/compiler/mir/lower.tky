@@ -30,6 +30,8 @@ record LowerCtx {
   swiftForeignIds : MutableMap String Int,
   kotlinForeignDecls : MutableArray MirKotlinForeignDecl,
   kotlinForeignIds : MutableMap String Int,
+  wasmForeignDecls : MutableArray MirWasmForeignDecl,
+  wasmForeignIds : MutableMap String Int,
   exports : MutableArray MirExport,
   refiDecoders : MutableArray MirRefiDecoderInfo,
   fnProofs : MutableMap String MirFnProofMeta,
@@ -160,7 +162,7 @@ fn dummyRefi : Unit -> @typ.RefinementInfo
 fn dummyRefi () = @typ.RefinementInfo { id = dummyDef (), vis = @syn.VisPrivate, baseTy = @typ.TUnit, predicate = @syn.EUnit (dummySpan ()), derivesSchema = false, isFiberLocal = false, span = dummySpan () }
 
 fn dummyForeign : Unit -> @typ.ForeignFnInfo with { Mut }
-fn dummyForeign () = @typ.ForeignFnInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, abi = @syn.AbiC, isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), span = dummySpan () }
+fn dummyForeign () = @typ.ForeignFnInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, abi = @syn.AbiC, isPure = false, isAsync = false, modulePath = "", symbol = "", paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), span = dummySpan () }
 
 fn dummyFn : Unit -> @typ.FnInfo with { Mut }
 fn dummyFn () = @typ.FnInfo { name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit, effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [], body = @syn.EUnit (dummySpan ()), span = dummySpan (), traitBounds = [], polyLitObls = [], isMonoTemplate = false }
@@ -641,6 +643,7 @@ fn tyToForeign t =
     | @typ.TUnit -> FUnit
     | @typ.TSlab _ -> FSlabInt
     | @typ.TMutableBuffer -> FMutBuf
+    | @typ.TF64 -> FF64
     | @typ.TRefined _ inner -> tyToForeign inner
     | _ -> FVal
 
@@ -1691,7 +1694,12 @@ fn lowerFieldInitValues st fs i n envVar acc =
 fn freshClosureSym : FnState -> String -> String with { Mut }
 fn freshClosureSym st prefix =
   let cid = @ref.inc st.ctx.nextClosureId
-  let ptag = if st.pkgId < 0 then "t" else "p" ++ @int.toString st.pkgId
+  let ptag =
+    if st.ctx.unitPid >= 0 && st.pkgId != st.ctx.unitPid then
+      let defTag = if st.pkgId < 0 then "t" else "p" ++ @int.toString st.pkgId
+      "u" ++ @int.toString st.ctx.unitPid ++ "_" ++ defTag
+    else if st.pkgId < 0 then "t"
+    else "p" ++ @int.toString st.pkgId
   prefix ++ ptag ++ "_" ++ @int.toString cid
 
 fn makeFnWrapperClosure : FnState -> String -> Int -> Int with { Mut }
@@ -2417,6 +2425,10 @@ fn lowerApp st callee args envVar =
                       let key = @int.toString pid ++ ":" ++ q.name
                       let declId = @mutableMap.getOr st.ctx.kotlinForeignIds key 0
                       emit st (MCallForeignKotlin d declId fargs retFty envVar)
+                    | @syn.AbiWasm ->
+                      let key = @int.toString pid ++ ":" ++ q.name
+                      let declId = @mutableMap.getOr st.ctx.wasmForeignIds key 0
+                      emit st (MCallForeignWasm d declId fargs retFty)
                     | _ ->
                       let symbol = nativeForeignSymbol pkg.path ff
                       -- Each incremental unit must declare imported native calls itself.
@@ -3993,6 +4005,28 @@ fn foreignModulePath dir path =
   if not (validModulePath path && @pkg.hasRegularEntry dir rel false) then raise (IoError { message = "expected a package-relative foreign module path" })
   else dir ++ "/" ++ rel
 
+fn wasmForeignResultTags : @typ.CheckedWorkspace -> @typ.Ty -> (Int, Int) with { Mut }
+fn wasmForeignResultTags ws retTy =
+  match retTy with
+    | @typ.TApplied d _ ->
+      if d.pkg >= 0 && d.pkg < @list.len ws.packages then
+        let p = @list.at ws.packages d.pkg
+        if @map.has p.adts d.name then
+          let adt = @map.getOr p.adts d.name (dummyAdt ())
+          let okT = findVariantTagByName adt.variants "Ok" 0 0
+          let errT = findVariantTagByName adt.variants "Err" 0 1
+          (okT, errT)
+        else (0, 1)
+      else (0, 1)
+    | _ -> (0, 1)
+
+fn findVariantTagByName : List @typ.VariantInfo -> String -> Int -> Int -> Int
+fn findVariantTagByName vs name i fallback =
+  if i < 0 || i >= @list.len vs then fallback
+  else
+    let v = @list.at vs i
+    if v.name == name then v.tag else findVariantTagByName vs name (i + 1) fallback
+
 fn collectPkgForeigns : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> Unit ! [IoError] with { Fs, Mut }
 fn collectPkgForeigns ctx pkg names i n =
   if i < 0 || i >= n || i >= @list.len names then
@@ -4054,6 +4088,23 @@ fn collectPkgForeigns ctx pkg names i n =
             ret = tyToForeign ff.retTy,
             allowedCaps = allowed,
             bridgeErrorTag = 900006
+          })
+        | @syn.AbiWasm ->
+          let declId = @mutableArray.len ctx.wasmForeignDecls
+          let needsCtx = ff.isAsync || @map.has ff.effects.caps (@typ.capKey (@typ.CapBuiltin "Async"))
+          let (okTag, errTag) = wasmForeignResultTags ctx.ws ff.retTy
+          let _ = @mutableMap.set ctx.wasmForeignIds (@int.toString pkg.pkgId ++ ":" ++ fname) declId
+          @mutableArray.push ctx.wasmForeignDecls (MirWasmForeignDecl {
+            id = declId,
+            moduleName = ff.modulePath,
+            symbol = ff.symbol,
+            isPure = ff.isPure,
+            isAsync = ff.isAsync,
+            needsCtx = needsCtx,
+            params = tyListToForeign ff.paramTys 0 (@list.len ff.paramTys) (@mutableArray.new ()),
+            ret = tyToForeign ff.retTy,
+            okTag = okTag,
+            errTag = errTag
           })
         | _ ->
           let symbol = nativeForeignSymbol pkg.path ff
@@ -4718,6 +4769,8 @@ fn newUnitCtx ws pid wsHasMain mainDirectImports =
     swiftForeignIds = @mutableMap.new (),
     kotlinForeignDecls = @mutableArray.new (),
     kotlinForeignIds = @mutableMap.new (),
+    wasmForeignDecls = @mutableArray.new (),
+    wasmForeignIds = @mutableMap.new (),
     exports = @mutableArray.new (),
     refiDecoders = @mutableArray.new (),
     fnProofs = @mutableMap.new (),
@@ -4741,7 +4794,8 @@ pub(all) record NativeBridges {
   program : MirProgram,
   tsIds : MutableMap String Int,
   swiftIds : MutableMap String Int,
-  kotlinIds : MutableMap String Int
+  kotlinIds : MutableMap String Int,
+  wasmIds : MutableMap String Int
 }
 
 fn collectBridgePackages : LowerCtx -> List @typ.CheckedPkg -> Int -> Unit ! [IoError] with { Fs, Mut }
@@ -4759,12 +4813,14 @@ pub fn collectNativeBridgeProgram ws =
   let _ = collectBridgePackages ctx ws.packages 0
   NativeBridges {
     tsIds = ctx.tsForeignIds, swiftIds = ctx.swiftForeignIds, kotlinIds = ctx.kotlinForeignIds,
+    wasmIds = ctx.wasmForeignIds,
     program = MirProgram {
       moduleName = ws.moduleName, functions = [], closures = [], exports = [],
       foreignDecls = @mutableArray.toList ctx.foreignDecls,
       tsForeignDecls = @mutableArray.toList ctx.tsForeignDecls,
       swiftForeignDecls = @mutableArray.toList ctx.swiftForeignDecls,
       kotlinForeignDecls = @mutableArray.toList ctx.kotlinForeignDecls,
+      wasmForeignDecls = @mutableArray.toList ctx.wasmForeignDecls,
       cSources = [], nativeLibs = [], entryFn = "tky_entry_main"
     }
   }
@@ -4795,6 +4851,7 @@ pub fn lowerPackageWithBridges ws pkg wsHasMain mainDirectImports accumFastFns b
         let _ = copyIntKeys bs.tsIds (@mutableMap.keys bs.tsIds) 0 (@list.len (@mutableMap.keys bs.tsIds)) ctx.tsForeignIds
         let _ = copyIntKeys bs.swiftIds (@mutableMap.keys bs.swiftIds) 0 (@list.len (@mutableMap.keys bs.swiftIds)) ctx.swiftForeignIds
         let _ = copyIntKeys bs.kotlinIds (@mutableMap.keys bs.kotlinIds) 0 (@list.len (@mutableMap.keys bs.kotlinIds)) ctx.kotlinForeignIds
+        let _ = copyIntKeys bs.wasmIds (@mutableMap.keys bs.wasmIds) 0 (@list.len (@mutableMap.keys bs.wasmIds)) ctx.wasmForeignIds
         collectUnitNativeForeigns ctx pkg pkg.foreignFnNames 0
   let _ = lowerPkgRefinements ctx pkg pkg.refinementNames 0 (@list.len pkg.refinementNames) allFnsVec
   let _ = lowerRecordDecoders ctx pkg (@map.keys pkg.records) 0 allFnsVec
@@ -4814,6 +4871,7 @@ pub fn lowerPackageWithBridges ws pkg wsHasMain mainDirectImports accumFastFns b
     tsForeignDecls = @mutableArray.toList ctx.tsForeignDecls,
     swiftForeignDecls = @mutableArray.toList ctx.swiftForeignDecls,
     kotlinForeignDecls = @mutableArray.toList ctx.kotlinForeignDecls,
+    wasmForeignDecls = @mutableArray.toList ctx.wasmForeignDecls,
     exports = @mutableArray.toList ctx.exports,
     cSources = @mutableArray.toList cSrcs,
     nativeLibs = @mutableArray.toList nLibs,
@@ -4827,6 +4885,7 @@ pub fn lowerPackageWithBridges ws pkg wsHasMain mainDirectImports accumFastFns b
     @list.len relProg.tsForeignDecls > 0
       || @list.len relProg.swiftForeignDecls > 0
       || @list.len relProg.kotlinForeignDecls > 0
+      || @list.len relProg.wasmForeignDecls > 0
   PkgMirUnit {
     pkgId = pkg.pkgId,
     pkgPath = pkg.path,
@@ -4951,6 +5010,7 @@ pub fn assembleMirProgram ws units mode =
     tsForeignDecls = [],
     swiftForeignDecls = [],
     kotlinForeignDecls = [],
+    wasmForeignDecls = [],
     exports = @mutableArray.toList exs,
     cSources = @mutableArray.toList cSrcs,
     nativeLibs = @mutableArray.toList nLibs,
@@ -4992,6 +5052,7 @@ fn finalizeMirProgram release ws ctx rawProg keepExports =
     tsForeignDecls = readLiveTs dceProg.tsForeignDecls 0 (@mutableArray.new ()),
     swiftForeignDecls = dceProg.swiftForeignDecls,
     kotlinForeignDecls = dceProg.kotlinForeignDecls,
+    wasmForeignDecls = dceProg.wasmForeignDecls,
     exports = dceProg.exports,
     cSources = @mutableArray.toList liveC,
     nativeLibs = @mutableArray.toList liveLibs,
@@ -5010,10 +5071,10 @@ fn sliceCheckedTests xs i hi out =
 fn lowerTestBatchesLoop :
   @typ.CheckedWorkspace -> LowerCtx ->
   List MirFn -> List MirClosureFn -> List MirForeignDecl ->
-  List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl ->
+  List MirTsForeignDecl -> List MirSwiftForeignDecl -> List MirKotlinForeignDecl -> List MirWasmForeignDecl ->
   List MirExport -> List MirRefiDecoderInfo -> List String -> List String ->
   Int -> Int -> Int -> Int -> MutableArray (MirProgram, MirOptMeta) -> Unit ! [IoError] with { Fs, Mut }
-fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs start batchSize total batchIdx out =
+fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseWasm baseExports baseRefis baseCSrcs baseNLibs start batchSize total batchIdx out =
   if start >= total then ()
   else
     let end = if start + batchSize < total then start + batchSize else total
@@ -5030,6 +5091,8 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       swiftForeignIds = cloneIntMap baseCtx.swiftForeignIds,
       kotlinForeignDecls = @mutableArray.fromList baseKotlin,
       kotlinForeignIds = cloneIntMap baseCtx.kotlinForeignIds,
+      wasmForeignDecls = @mutableArray.fromList baseWasm,
+      wasmForeignIds = cloneIntMap baseCtx.wasmForeignIds,
       exports = @mutableArray.fromList baseExports,
       refiDecoders = @mutableArray.fromList baseRefis,
       fnProofs = baseCtx.fnProofs,
@@ -5075,13 +5138,14 @@ fn lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs base
       tsForeignDecls = @mutableArray.toList batchCtx.tsForeignDecls,
       swiftForeignDecls = @mutableArray.toList batchCtx.swiftForeignDecls,
       kotlinForeignDecls = @mutableArray.toList batchCtx.kotlinForeignDecls,
+      wasmForeignDecls = @mutableArray.toList batchCtx.wasmForeignDecls,
       exports = @mutableArray.toList batchCtx.exports,
       cSources = baseCSrcs,
       nativeLibs = baseNLibs,
       entryFn = entrySym
     }
     let _ = @mutableArray.push out (finalizeMirProgram false ws batchCtx rawProg false)
-    lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseExports baseRefis baseCSrcs baseNLibs end batchSize total (batchIdx + 1) out
+    lowerTestBatchesLoop ws baseCtx baseFns baseClosures baseForeigns baseTs baseSwift baseKotlin baseWasm baseExports baseRefis baseCSrcs baseNLibs end batchSize total (batchIdx + 1) out
 
 pub fn lowerWorkspaceTestBatchesWithCoverage : @typ.CheckedWorkspace -> Int -> MirCoveragePlan -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs, Mut }
 pub fn lowerWorkspaceTestBatchesWithCoverage ws batchSize covPlan =
@@ -5104,6 +5168,8 @@ pub fn lowerWorkspaceTestBatchesWithCoverage ws batchSize covPlan =
       swiftForeignIds = @mutableMap.new (),
       kotlinForeignDecls = @mutableArray.new (),
       kotlinForeignIds = @mutableMap.new (),
+      wasmForeignDecls = @mutableArray.new (),
+      wasmForeignIds = @mutableMap.new (),
       exports = @mutableArray.new (),
       refiDecoders = @mutableArray.new (),
       fnProofs = @mutableMap.new (),
@@ -5127,7 +5193,7 @@ pub fn lowerWorkspaceTestBatchesWithCoverage ws batchSize covPlan =
     let baseNLibsVec = @mutableArray.new ()
     let _ = lowerPackages baseCtx ws.packages 0 (@list.len ws.packages) baseFnsVec baseCSrcsVec baseNLibsVec ""
     let out = @mutableArray.new ()
-    let _ = lowerTestBatchesLoop ws baseCtx (@mutableArray.toList baseFnsVec) (@mutableArray.toList baseCtx.closures) (@mutableArray.toList baseCtx.foreignDecls) (@mutableArray.toList baseCtx.tsForeignDecls) (@mutableArray.toList baseCtx.swiftForeignDecls) (@mutableArray.toList baseCtx.kotlinForeignDecls) (@mutableArray.toList baseCtx.exports) (@mutableArray.toList baseCtx.refiDecoders) (@mutableArray.toList baseCSrcsVec) (@mutableArray.toList baseNLibsVec) 0 batchSize total 0 out
+    let _ = lowerTestBatchesLoop ws baseCtx (@mutableArray.toList baseFnsVec) (@mutableArray.toList baseCtx.closures) (@mutableArray.toList baseCtx.foreignDecls) (@mutableArray.toList baseCtx.tsForeignDecls) (@mutableArray.toList baseCtx.swiftForeignDecls) (@mutableArray.toList baseCtx.kotlinForeignDecls) (@mutableArray.toList baseCtx.wasmForeignDecls) (@mutableArray.toList baseCtx.exports) (@mutableArray.toList baseCtx.refiDecoders) (@mutableArray.toList baseCSrcsVec) (@mutableArray.toList baseNLibsVec) 0 batchSize total 0 out
     @mutableArray.toList out
 
 pub fn lowerWorkspaceTestBatches : @typ.CheckedWorkspace -> Int -> List (MirProgram, MirOptMeta) ! [IoError] with { Fs, Mut }
@@ -5168,6 +5234,8 @@ fn lowerWorkspaceWithModeAndMetaElidingCov release ws mode elideRequiresSyms cov
     swiftForeignIds = @mutableMap.new (),
     kotlinForeignDecls = @mutableArray.new (),
     kotlinForeignIds = @mutableMap.new (),
+    wasmForeignDecls = @mutableArray.new (),
+    wasmForeignIds = @mutableMap.new (),
     exports = @mutableArray.new (),
     refiDecoders = @mutableArray.new (),
     fnProofs = @mutableMap.new (),
@@ -5258,6 +5326,7 @@ fn lowerWorkspaceWithModeAndMetaElidingCov release ws mode elideRequiresSyms cov
     tsForeignDecls = @mutableArray.toList ctx.tsForeignDecls,
     swiftForeignDecls = @mutableArray.toList ctx.swiftForeignDecls,
     kotlinForeignDecls = @mutableArray.toList ctx.kotlinForeignDecls,
+    wasmForeignDecls = @mutableArray.toList ctx.wasmForeignDecls,
     exports =
       match mode with
         | ModeCheck -> checkMainRoots ws.packages 0 (@mutableArray.new ())
@@ -5452,6 +5521,11 @@ fn collectSimpleStmtUsesDef s =
       let _ = pushUniqueUsesForeign out seen args 0 (@list.len args)
       (@mutableArray.toList out, dst)
     | MCallForeignKotlin dst _ args _ _ ->
+      let out = @mutableArray.new ()
+      let seen = @mutableMap.new ()
+      let _ = pushUniqueUsesForeign out seen args 0 (@list.len args)
+      (@mutableArray.toList out, dst)
+    | MCallForeignWasm dst _ args _ ->
       let out = @mutableArray.new ()
       let seen = @mutableMap.new ()
       let _ = pushUniqueUsesForeign out seen args 0 (@list.len args)
@@ -5788,6 +5862,7 @@ fn insertPerceusReleases prog =
     tsForeignDecls = prog.tsForeignDecls,
     swiftForeignDecls = prog.swiftForeignDecls,
     kotlinForeignDecls = prog.kotlinForeignDecls,
+    wasmForeignDecls = prog.wasmForeignDecls,
     exports = prog.exports,
     cSources = prog.cSources,
     nativeLibs = prog.nativeLibs,
@@ -5807,5 +5882,6 @@ fn collectUnitNativeForeigns ctx pkg names i =
         | @syn.AbiSwift -> ()
         | @syn.AbiKotlin -> ()
         | @syn.AbiTs -> ()
+        | @syn.AbiWasm -> ()
         | _ -> registerNativeForeign ctx (nativeForeignSymbol pkg.path ff) ff
     collectUnitNativeForeigns ctx pkg names (i + 1)

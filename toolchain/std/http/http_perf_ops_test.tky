@@ -1,0 +1,704 @@
+fn tperf_stepNowMs : Ref -> Int -> Int with { Mut }
+fn tperf_stepNowMs tickRef step =
+  let cur = @ref.get tickRef
+  let next = cur + step
+  let _ = @ref.set tickRef next
+  next
+
+scoped layer TperfStep500TimeSourceLayer : @otel.TimeSource with { Mut } = {
+  acquire = @ref.new 1000,
+  release = \_ -> (),
+  make = \tickRef -> {
+    nowMs = \_ -> tperf_stepNowMs tickRef 500
+  }
+}
+
+fn tperf_repeatStrLoop : MutableBuffer -> String -> Int -> String with { Mut }
+fn tperf_repeatStrLoop buf chunk remaining =
+  if remaining <= 0 then
+    @mutableBuffer.toString buf
+  else
+    let _ = @mutableBuffer.pushStr buf chunk
+    tperf_repeatStrLoop buf chunk (remaining - 1)
+
+fn tperf_repeatStr : String -> Int -> String
+fn tperf_repeatStr chunk times =
+  @mut.withLocalMut (\() ->
+    tperf_repeatStrLoop (@mutableBuffer.new ()) chunk times)
+
+fn tperf_runWithMw : @http.HttpMiddleware -> @http.HttpHandler -> @http.HttpRequest -> @http.HttpResponse with { Async, Mut }
+fn tperf_runWithMw mw handler req =
+  let baseLayer =
+    TperfStep500TimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let wrapped = @http.applyMiddleware mw handler
+  (
+    @http.runHandler wrapped req
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          @http.responseText s m
+  )
+    |> Effect.provide baseLayer
+
+fn tperf_runWithMwErr : @http.HttpMiddleware -> @http.HttpHandler -> @http.HttpRequest -> (Bool, Int, String) with { Async, Mut }
+fn tperf_runWithMwErr mw handler req =
+  let baseLayer =
+    TperfStep500TimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let wrapped = @http.applyMiddleware mw handler
+  (
+    let resp = @http.runHandler wrapped req
+    (false, @http.responseStatus resp, @http.responseBody resp)
+  )
+    |> Effect.provide baseLayer
+    |> catch
+      | @http.HttpServerError { kind = _, status = s, message = m } ->
+        (true, s, m)
+
+fn tperf_logField : @log.LogRecord -> String -> String
+fn tperf_logField rec key =
+  @map.getOr rec.fields key ""
+
+fn tperf_tagMw : MutableArray String -> String -> @http.HttpMiddleware
+fn tperf_tagMw trace name =
+  @http.middlewareMake name (\next ->
+    @http.HttpHandler (\req ->
+      let _ = @mutableArray.push trace (name ++ ":in")
+      let resp = @http.runHandler next req
+      let _ = @mutableArray.push trace (name ++ ":out")
+      @http.responseWithAppendedHeader resp "x-trace" name ","
+    )
+  )
+
+fn tperf_assertDecompressGzip : String -> String -> Unit with { Test }
+fn tperf_assertDecompressGzip bodyStr expected =
+  match @compress.gzipDecompressToString (@binary.bytesFromString bodyStr) with
+    | Ok decoded -> @test.assertEq decoded expected
+    | Err _ -> @test.assertTrue false
+
+fn tperf_assertDecompressDeflate : String -> String -> Unit with { Test }
+fn tperf_assertDecompressDeflate bodyStr expected =
+  match @compress.deflateDecompress (@binary.bytesFromString bodyStr) with
+    | Ok raw -> @test.assertEq (@binary.bytesToString raw) expected
+    | Err _ -> @test.assertTrue false
+
+fn tperf_assertDecompressZstd : String -> String -> Unit with { Test }
+fn tperf_assertDecompressZstd bodyStr expected =
+  match @compress.zstdDecompressToString (@binary.bytesFromString bodyStr) with
+    | Ok decoded -> @test.assertEq decoded expected
+    | Err _ -> @test.assertTrue false
+
+test "compressMiddleware round-trips gzip, deflate, zstd and merges Vary" =
+  let defCfg = @http.defaultCompressConfig ()
+  let _ = @test.assertEq defCfg.minBytes 1024
+  let _ = @test.assertEq defCfg.encodings (@array.fromList ["zstd", "gzip", "deflate"])
+  let payload = tperf_repeatStr "tsukuyomi-compress-payload-0123456789abcdef-" 30
+  let _ = @test.assertTrue (@str.len payload >= 1024)
+  let mw = @http.compressMiddleware defCfg
+  let baseHandler = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 payload) "Vary" "Origin"
+  )
+  -- gzip round-trip
+  let rGzip = tperf_runWithMw mw baseHandler (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let gzBody = @http.responseBody rGzip
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rGzip) "content-encoding") (@option.Some "gzip")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rGzip) "content-length") (@option.Some (@int.toString (@str.len gzBody)))
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rGzip) "vary") (@option.Some "Origin, Accept-Encoding")
+  let _ = tperf_assertDecompressGzip gzBody payload
+  -- deflate round-trip
+  let rDeflate = tperf_runWithMw mw baseHandler (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "deflate")]) "")
+  let dfBody = @http.responseBody rDeflate
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rDeflate) "content-encoding") (@option.Some "deflate")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rDeflate) "content-length") (@option.Some (@int.toString (@str.len dfBody)))
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rDeflate) "vary") (@option.Some "Origin, Accept-Encoding")
+  let _ = tperf_assertDecompressDeflate dfBody payload
+  -- zstd round-trip
+  let rZstd = tperf_runWithMw mw baseHandler (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "zstd")]) "")
+  let zsBody = @http.responseBody rZstd
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rZstd) "content-encoding") (@option.Some "zstd")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rZstd) "content-length") (@option.Some (@int.toString (@str.len zsBody)))
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rZstd) "vary") (@option.Some "Origin, Accept-Encoding")
+  let _ = tperf_assertDecompressZstd zsBody payload
+  -- wildcard selects first offered encoding (zstd)
+  let rWild = tperf_runWithMw mw baseHandler (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "*")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rWild) "content-encoding") (@option.Some "zstd")
+  tperf_assertDecompressZstd (@http.responseBody rWild) payload
+
+test "compressMiddleware skips ineligible responses and keeps Vary on missing or unmatched encoding" =
+  let payload = tperf_repeatStr "compressible-body-segment-" 8
+  let mw = @http.compressMiddleware (@http.CompressConfig {
+    minBytes = 32,
+    encodings = @array.fromList ["gzip", "deflate"]
+  })
+  let okHandler = @http.HttpHandler (\_ -> @http.responseText 200 payload)
+  -- HEAD skipped
+  let rHead = tperf_runWithMw mw okHandler (@http.makeRequest @http.HEAD "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rHead) "content-encoding") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rHead) "vary") @option.None
+  -- 204 skipped
+  let h204 = @http.HttpHandler (\_ -> @http.responseWithBody (@http.responseEmpty 204) payload)
+  let r204 = tperf_runWithMw mw h204 (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r204) "content-encoding") @option.None
+  -- 304 skipped
+  let h304 = @http.HttpHandler (\_ -> @http.responseWithBody (@http.responseEmpty 304) payload)
+  let r304 = tperf_runWithMw mw h304 (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r304) "content-encoding") @option.None
+  -- < 200 skipped
+  let h103 = @http.HttpHandler (\_ -> @http.responseText 103 payload)
+  let r103 = tperf_runWithMw mw h103 (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r103) "content-encoding") @option.None
+  -- existing content-encoding skipped
+  let hEncoded = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 payload) "content-encoding" "br"
+  )
+  let rEncoded = tperf_runWithMw mw hEncoded (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rEncoded) "content-encoding") (@option.Some "br")
+  let _ = @test.assertEq (@http.responseBody rEncoded) payload
+  -- whitespace-only content-encoding does not block compression
+  let hBlankEnc = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 payload) "content-encoding" "   "
+  )
+  let rBlankEnc = tperf_runWithMw mw hBlankEnc (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rBlankEnc) "content-encoding") (@option.Some "gzip")
+  -- body shorter than minBytes skipped
+  let hShort = @http.HttpHandler (\_ -> @http.responseText 200 "tiny")
+  let rShort = tperf_runWithMw mw hShort (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rShort) "content-encoding") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rShort) "vary") @option.None
+  -- missing accept-encoding leaves uncompressed and merges Vary
+  let hVaryOrigin = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 payload) "Vary" "Origin"
+  )
+  let rMissing = tperf_runWithMw mw hVaryOrigin (@http.makeRequest @http.GET "/data" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rMissing) "content-encoding") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rMissing) "vary") (@option.Some "Origin, Accept-Encoding")
+  let _ = @test.assertEq (@http.responseBody rMissing) payload
+  -- non-matching accept-encoding leaves uncompressed and merges Vary
+  let rNoMatch = tperf_runWithMw mw hVaryOrigin (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "br")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rNoMatch) "content-encoding") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rNoMatch) "vary") (@option.Some "Origin, Accept-Encoding")
+  let _ = @test.assertEq (@http.responseBody rNoMatch) payload
+  -- q=0 leaves uncompressed and merges Vary
+  let rZeroQ = tperf_runWithMw mw okHandler (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "gzip;q=0")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rZeroQ) "content-encoding") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rZeroQ) "vary") (@option.Some "Accept-Encoding")
+  -- unsupported offered encoding falls back to uncompressed with Vary
+  let mwUnsupported = @http.compressMiddleware (@http.CompressConfig {
+    minBytes = 1,
+    encodings = @array.fromList ["br"]
+  })
+  let rUnsupported = tperf_runWithMw mwUnsupported okHandler (@http.makeRequest @http.GET "/data" (@map.fromList [("accept-encoding", "br")]) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rUnsupported) "content-encoding") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rUnsupported) "vary") (@option.Some "Accept-Encoding")
+  @test.assertEq (@http.responseBody rUnsupported) payload
+
+test "cacheControlMiddleware formats all directives, clamps negatives, and merges Vary" =
+  let defCfg = @http.defaultCacheControlConfig ()
+  let _ = @test.assertEq (@http.formatCacheControl defCfg) ""
+  let baseHandler = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 "ok") "Vary" "Accept-Language"
+  )
+  let rEmpty = tperf_runWithMw (@http.cacheControlMiddleware defCfg) baseHandler (@http.makeRequest @http.GET "/" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rEmpty) "cache-control") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rEmpty) "vary") (@option.Some "Accept-Language")
+  let fullCfg = @http.CacheControlConfig {
+    isPublic = true,
+    isPrivate = true,
+    noStore = true,
+    noCache = true,
+    mustRevalidate = true,
+    immutable = true,
+    maxAgeSeconds = @option.Some 60,
+    sMaxAgeSeconds = @option.Some 120,
+    staleWhileRevalidateSeconds = @option.Some 30,
+    vary = @array.fromList ["Origin", "Accept-Encoding", "origin"]
+  }
+  let wantFull = "public, private, no-store, no-cache, max-age=60, s-maxage=120, must-revalidate, immutable, stale-while-revalidate=30"
+  let _ = @test.assertEq (@http.formatCacheControl fullCfg) wantFull
+  let rFull = tperf_runWithMw (@http.cacheControlMiddleware fullCfg) baseHandler (@http.makeRequest @http.GET "/" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rFull) "cache-control") (@option.Some wantFull)
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rFull) "vary") (@option.Some "Accept-Language, Origin, Accept-Encoding")
+  let negCfg = @http.CacheControlConfig {
+    isPublic = false,
+    isPrivate = false,
+    noStore = false,
+    noCache = false,
+    mustRevalidate = false,
+    immutable = false,
+    maxAgeSeconds = @option.Some (-10),
+    sMaxAgeSeconds = @option.Some (-5),
+    staleWhileRevalidateSeconds = @option.Some (-1),
+    vary = @array.empty ()
+  }
+  @test.assertEq (@http.formatCacheControl negCfg) "max-age=0, s-maxage=0, stale-while-revalidate=0"
+
+test "responseCacheMiddleware caches GET 200 per rawPath, skips non-GET/uncacheable, expires by TTL, and clamps config" =
+  let defCfg = @http.defaultResponseCacheConfig ()
+  let _ = @test.assertEq defCfg.maxEntries 128
+  let _ = @test.assertEq defCfg.maxBytes 1048576
+  let _ = @test.assertEq defCfg.ttlMs 60000
+  let baseLayer =
+    TperfStep500TimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  let hits = @ref.new 0
+  let mwLong = @http.responseCacheMiddleware (@http.ResponseCacheConfig {
+    maxEntries = 16,
+    maxBytes = 4096,
+    ttlMs = 10000
+  })
+  let itemHandler = @http.HttpHandler (\req ->
+    let n = @ref.inc hits
+    let a = @map.getOr (@http.requestQuery req) "a" "0"
+    @http.responseText 200 ("a=" ++ a ++ ",n=" ++ @int.toString n)
+  )
+  let wrappedLong = @http.applyMiddleware mwLong itemHandler
+  let (r1, r2, r3, r4, rPost) =
+    (
+      let a1 = @http.runHandler wrappedLong (@http.makeRequest @http.GET "/item?a=1" (@map.empty ()) "")
+      let a2 = @http.runHandler wrappedLong (@http.makeRequest @http.GET "/item?a=1" (@map.empty ()) "")
+      let b1 = @http.runHandler wrappedLong (@http.makeRequest @http.GET "/item?a=2" (@map.empty ()) "")
+      let b2 = @http.runHandler wrappedLong (@http.makeRequest @http.GET "/item?a=2" (@map.empty ()) "")
+      let authed = @http.runHandler wrappedLong (@http.makeRequest @http.GET "/item?a=1" (@map.fromList [("authorization", "Bearer user")]) "")
+      let _ = @test.assertEq (@http.headerGet authed.headers "x-cache") @option.None
+      let session = @http.runHandler wrappedLong (@http.makeRequest @http.GET "/item?a=1" (@map.fromList [("cookie", "sid=user")]) "")
+      let _ = @test.assertEq (@http.headerGet session.headers "x-cache") @option.None
+      let p1 = @http.runHandler wrappedLong (@http.makeRequest @http.POST "/item?a=1" (@map.empty ()) "")
+      (a1, a2, b1, b2, p1)
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http.responseText s m
+          (bad, bad, bad, bad, bad)
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r1) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.responseBody r1) "a=1,n=1"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r2) "x-cache") (@option.Some "HIT")
+  let _ = @test.assertEq (@http.responseBody r2) "a=1,n=1"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r3) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.responseBody r3) "a=2,n=2"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders r4) "x-cache") (@option.Some "HIT")
+  let _ = @test.assertEq (@http.responseBody r4) "a=2,n=2"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rPost) "x-cache") @option.None
+  let _ = @test.assertEq (@ref.get hits) 5
+  -- uncacheable responses: no-store, private, private="x", and non-200
+  let noStoreCount = @ref.new 0
+  let mwExcl = @http.responseCacheMiddleware (@http.ResponseCacheConfig {
+    maxEntries = 8,
+    maxBytes = 4096,
+    ttlMs = 10000
+  })
+  let wNoStore = @http.applyMiddleware mwExcl (@http.HttpHandler (\_ ->
+    let _ = @ref.inc noStoreCount
+    @http.responseWithHeader (@http.responseText 200 "ns") "cache-control" "max-age=60, no-store"
+  ))
+  let wPrivate = @http.applyMiddleware mwExcl (@http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 "priv") "cache-control" "private"
+  ))
+  let wPrivateField = @http.applyMiddleware mwExcl (@http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 "pf") "cache-control" "public, private=\"x\""
+  ))
+  let w404 = @http.applyMiddleware mwExcl (@http.HttpHandler (\_ ->
+    @http.responseText 404 "nope"
+  ))
+  let (ns1, ns2, pr2, pf2, nf2) =
+    (
+      let a = @http.runHandler wNoStore (@http.makeRequest @http.GET "/ns" (@map.empty ()) "")
+      let b = @http.runHandler wNoStore (@http.makeRequest @http.GET "/ns" (@map.empty ()) "")
+      let _ = @http.runHandler wPrivate (@http.makeRequest @http.GET "/pr" (@map.empty ()) "")
+      let c = @http.runHandler wPrivate (@http.makeRequest @http.GET "/pr" (@map.empty ()) "")
+      let _ = @http.runHandler wPrivateField (@http.makeRequest @http.GET "/pf" (@map.empty ()) "")
+      let d = @http.runHandler wPrivateField (@http.makeRequest @http.GET "/pf" (@map.empty ()) "")
+      let _ = @http.runHandler w404 (@http.makeRequest @http.GET "/nf" (@map.empty ()) "")
+      let e = @http.runHandler w404 (@http.makeRequest @http.GET "/nf" (@map.empty ()) "")
+      (a, b, c, d, e)
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http.responseText s m
+          (bad, bad, bad, bad, bad)
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders ns1) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders ns2) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@ref.get noStoreCount) 2
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders pr2) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders pf2) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders nf2) "x-cache") (@option.Some "MISS")
+  -- TTL expiry via stepping TimeSource (1500 -> 2000 exceeds ttlMs=200)
+  let ttlHits = @ref.new 0
+  let mwShortTtl = @http.responseCacheMiddleware (@http.ResponseCacheConfig {
+    maxEntries = 8,
+    maxBytes = 4096,
+    ttlMs = 200
+  })
+  let wShortTtl = @http.applyMiddleware mwShortTtl (@http.HttpHandler (\_ ->
+    let n = @ref.inc ttlHits
+    @http.responseText 200 ("v" ++ @int.toString n)
+  ))
+  let (t1, t2) =
+    (
+      let a = @http.runHandler wShortTtl (@http.makeRequest @http.GET "/ttl" (@map.empty ()) "")
+      let b = @http.runHandler wShortTtl (@http.makeRequest @http.GET "/ttl" (@map.empty ()) "")
+      (a, b)
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http.responseText s m
+          (bad, bad)
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders t1) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.responseBody t1) "v1"
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders t2) "x-cache") (@option.Some "MISS")
+  let _ = @test.assertEq (@http.responseBody t2) "v2"
+  let _ = @test.assertEq (@ref.get ttlHits) 2
+  -- clamped config caps (maxEntries=0, maxBytes=0, ttlMs=-5)
+  let mwClamped = @http.responseCacheMiddleware (@http.ResponseCacheConfig {
+    maxEntries = 0,
+    maxBytes = 0,
+    ttlMs = -5
+  })
+  let rClamped = tperf_runWithMw mwClamped (@http.HttpHandler (\_ -> @http.responseText 200 "x")) (@http.makeRequest @http.GET "/c" (@map.empty ()) "")
+  @test.assertEq (@http.headerGet (@http.responseHeaders rClamped) "x-cache") (@option.Some "MISS")
+
+test "loggerMiddleware records Info/Warn/Error, request_id fallback, raised errors, and flushes to @log.MemoryLayer" =
+  let sink : MutableArray @log.LogRecord = @mutableArray.new ()
+  let mw = @http.loggerMiddleware sink
+  let h200 = @http.HttpHandler (\_ -> @http.responseText 200 "hello")
+  let h404 = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 404 "miss") "x-request-id" "resp-id-2"
+  )
+  let h500 = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 500 "err") "x-request-id" "resp-id-3"
+  )
+  let hRaise = @http.HttpHandler (\_ ->
+    raise (@http.httpError @http.BadGateway "upstream down")
+  )
+  let _ = tperf_runWithMw mw h200 (@http.makeRequest @http.GET "/ok" (@map.fromList [("x-request-id", "req-id-1")]) "")
+  let _ = tperf_runWithMw mw h404 (@http.makeRequest @http.GET "/nf" (@map.fromList [("x-request-id", "")]) "")
+  let _ = tperf_runWithMw mw h500 (@http.makeRequest @http.GET "/boom" (@map.empty ()) "")
+  let _ = tperf_runWithMw mw h200 (@http.makeRequest @http.GET "/no-id" (@map.empty ()) "")
+  let _ = tperf_runWithMw mw h200 (@http.makeRequest @http.GET "/blank-id" (@map.fromList [("x-request-id", "")]) "")
+  let (didRaise, errStatus, errMsg) = tperf_runWithMwErr mw hRaise (@http.makeRequest @http.GET "/raise" (@map.fromList [("x-request-id", "req-err")]) "")
+  let _ = @test.assertTrue didRaise
+  let _ = @test.assertEq errStatus 502
+  let _ = @test.assertEq errMsg "upstream down"
+  let flushed =
+    (
+      let _ = @http.flushAccessLogs (@mutableArray.toArray sink)
+      @log.captured ()
+    )
+      |> Effect.provide @log.MemoryLayer
+  let _ = @test.assertEq (@array.len flushed) 6
+  let r0 = (@oracle.expectSome (@array.get flushed 0))
+  let _ = @test.assertEq (@log.levelToString r0.level) "INFO"
+  let _ = @test.assertEq r0.message "GET /ok 200"
+  let _ = @test.assertEq r0.span "http"
+  let _ = @test.assertEq (tperf_logField r0 "method") "GET"
+  let _ = @test.assertEq (tperf_logField r0 "path") "/ok"
+  let _ = @test.assertEq (tperf_logField r0 "status") "200"
+  let _ = @test.assertEq (tperf_logField r0 "duration_ms") "500"
+  let _ = @test.assertEq (tperf_logField r0 "request_id") "req-id-1"
+  let _ = @test.assertEq (tperf_logField r0 "response_bytes") "5"
+  let r1 = (@oracle.expectSome (@array.get flushed 1))
+  let _ = @test.assertEq (@log.levelToString r1.level) "WARN"
+  let _ = @test.assertEq (tperf_logField r1 "request_id") "resp-id-2"
+  let r2 = (@oracle.expectSome (@array.get flushed 2))
+  let _ = @test.assertEq (@log.levelToString r2.level) "ERROR"
+  let _ = @test.assertEq (tperf_logField r2 "request_id") "resp-id-3"
+  let r3 = (@oracle.expectSome (@array.get flushed 3))
+  let _ = @test.assertEq (tperf_logField r3 "request_id") ""
+  let r4 = (@oracle.expectSome (@array.get flushed 4))
+  let _ = @test.assertEq (tperf_logField r4 "request_id") ""
+  let r5 = (@oracle.expectSome (@array.get flushed 5))
+  let _ = @test.assertEq (@log.levelToString r5.level) "ERROR"
+  let _ = @test.assertEq r5.message "GET /raise 502"
+  let _ = @test.assertEq (tperf_logField r5 "status") "502"
+  let _ = @test.assertEq (tperf_logField r5 "request_id") "req-err"
+  let _ = @test.assertEq (tperf_logField r5 "response_bytes") "0"
+  -- direct loggerMiddlewareWithSink check
+  let seen = @mutableArray.new ()
+  let mwSink = @http.loggerMiddlewareWithSink (\rec ->
+    let @log.LogRecord { level = _, message = m, span = _, fields = _ } = rec
+    @mutableArray.push seen m
+  )
+  let _ = tperf_runWithMw mwSink h200 (@http.makeRequest @http.POST "/sink" (@map.empty ()) "")
+  let _ = tperf_runWithMw mwSink h200 (@http.makeRequest @http.POST "/sink\nunsafe" (@map.fromList [("x-request-id", "bad\nid")]) "")
+  @test.assertEq (@mutableArray.toArray seen) (@array.fromList ["POST /sink 200", "POST  200"])
+
+test "timingMiddleware formats entries, sanitizes descriptions, and appends to existing header" =
+  let entries = @array.fromList [
+    @http.ServerTimingEntry { name = "   ", durationMs = @option.Some 5, description = @option.None },
+    @http.ServerTimingEntry { name = ";,\r\n", durationMs = @option.Some 5, description = @option.None },
+    @http.ServerTimingEntry { name = "db", durationMs = @option.Some 12, description = @option.Some "db query" },
+    @http.ServerTimingEntry { name = "neg", durationMs = @option.Some (-7), description = @option.None },
+    @http.ServerTimingEntry { name = "esc", durationMs = @option.None, description = @option.Some "a\"b\\c;d,e\r\nf" },
+    @http.ServerTimingEntry { name = "ca;che,\r\n1", durationMs = @option.None, description = @option.Some ";,\r\n" },
+    @http.ServerTimingEntry { name = "bare", durationMs = @option.None, description = @option.None }
+  ]
+  let wantFmt = "db;dur=12;desc=\"db query\", neg;dur=0, esc;desc=\"a\\\"b\\\\cdef\", cache1, bare"
+  let _ = @test.assertEq (@http.formatServerTiming entries) wantFmt
+  -- timingMiddleware with no extras
+  let hPlain = @http.HttpHandler (\_ -> @http.responseText 200 "ok")
+  let rPlain = tperf_runWithMw (@http.timingMiddleware (@array.empty ())) hPlain (@http.makeRequest @http.GET "/t" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rPlain) "server-timing") (@option.Some "total;dur=500")
+  -- timingMiddleware appends comma-separated to existing server-timing header
+  let hExisting = @http.HttpHandler (\_ ->
+    @http.responseWithHeader (@http.responseText 200 "ok") "server-timing" "edge;dur=3"
+  )
+  let rMerged = tperf_runWithMw (@http.timingMiddleware entries) hExisting (@http.makeRequest @http.GET "/t" (@map.empty ()) "")
+  @test.assertEq (@http.headerGet (@http.responseHeaders rMerged) "server-timing") (@option.Some ("edge;dur=3, total;dur=500, " ++ wantFmt))
+
+test "timeoutMiddleware enforces budget, propagates minimum deadline, and ignores malformed headers" =
+  let _ = @test.assertTrue (not (@http.isDeadlineExceeded 99 100))
+  let _ = @test.assertTrue (not (@http.isDeadlineExceeded 100 100))
+  let _ = @test.assertTrue (@http.isDeadlineExceeded 101 100)
+  let runs = @ref.new 0
+  let handler = @http.HttpHandler (\req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = _, rawPath = _, path = _, queryString = _, query = _, pathParams = _, headers = hdrs, body = _ } = req
+    let _ = @ref.inc runs
+    let dl =
+      match @http.headerGet hdrs "x-request-deadline-ms" with
+        | @option.Some v -> v
+        | @option.None -> ""
+    @http.responseText 200 dl
+  )
+  -- within budget (start=1500, own=2500, end=2000)
+  let mwOk = @http.timeoutMiddleware 1000
+  let rOk = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/ok" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rOk) 200
+  let _ = @test.assertEq (@http.responseBody rOk) "2500"
+  -- exceeded budget after handler (start=1500, own=1600, end=2000)
+  let runsBefore = @ref.get runs
+  let mwShort = @http.timeoutMiddleware 100
+  let rTimeout = tperf_runWithMw mwShort handler (@http.makeRequest @http.GET "/slow" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rTimeout) 504
+  let _ = @test.assertEq (@http.responseBody rTimeout) "gateway timeout"
+  let _ = @test.assertEq (@ref.get runs) (runsBefore + 1)
+  -- pre-expired incoming deadline skips handler
+  let runsPre = @ref.get runs
+  let rPre = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/pre" (@map.fromList [("x-request-deadline-ms", "1400")]) "")
+  let _ = @test.assertEq (@http.responseStatus rPre) 504
+  let _ = @test.assertEq (@ref.get runs) runsPre
+  let atDeadline = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/" (@map.fromList [("x-request-deadline-ms", "1500")]) "")
+  let _ = @test.assertEq (@http.responseStatus atDeadline) 504
+  let _ = @test.assertEq (@ref.get runs) runsPre
+  -- negative incoming deadline parses and pre-expires
+  let rNeg = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/neg" (@map.fromList [("x-request-deadline-ms", "-5")]) "")
+  let _ = @test.assertEq (@http.responseStatus rNeg) 504
+  let _ = @test.assertEq (@ref.get runs) runsPre
+  -- earlier non-expired incoming deadline wins min
+  let rEarlier = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/min" (@map.fromList [("x-request-deadline-ms", "2100")]) "")
+  let _ = @test.assertEq (@http.responseStatus rEarlier) 200
+  let _ = @test.assertEq (@http.responseBody rEarlier) "2100"
+  -- later incoming deadline capped at ownDeadline
+  let rLater = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/cap" (@map.fromList [("x-request-deadline-ms", "99999")]) "")
+  let _ = @test.assertEq (@http.responseStatus rLater) 200
+  let _ = @test.assertEq (@http.responseBody rLater) "2500"
+  -- malformed incoming deadlines ignored
+  let rBad1 = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/b1" (@map.fromList [("x-request-deadline-ms", "")]) "")
+  let rBad2 = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/b2" (@map.fromList [("x-request-deadline-ms", "-")]) "")
+  let rBad3 = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/b3" (@map.fromList [("x-request-deadline-ms", "abc")]) "")
+  let rBad4 = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/b4" (@map.fromList [("x-request-deadline-ms", "-abc")]) "")
+  let rBad5 = tperf_runWithMw mwOk handler (@http.makeRequest @http.GET "/b5" (@map.fromList [("x-request-deadline-ms", "1234567890123456789")]) "")
+  let _ = @test.assertEq (@http.responseBody rBad1) "2500"
+  let _ = @test.assertEq (@http.responseBody rBad2) "2500"
+  let _ = @test.assertEq (@http.responseBody rBad3) "2500"
+  let _ = @test.assertEq (@http.responseBody rBad4) "2500"
+  @test.assertEq (@http.responseBody rBad5) "2500"
+
+test "trailingSlashMiddleware trims and appends slashes with 301/308 and blocks unsafe targets" =
+  let okHandler = @http.HttpHandler (\req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = _, rawPath = rp, path = _, queryString = _, query = _, pathParams = _, headers = _, body = _ } = req
+    @http.responseText 200 rp
+  )
+  let trim301 = @http.trailingSlashMiddleware @http.TrimTrailingSlash false
+  let trim308 = @http.trailingSlashMiddleware @http.TrimTrailingSlash true
+  let app301 = @http.trailingSlashMiddleware @http.AppendTrailingSlash false
+  let app308 = @http.trailingSlashMiddleware @http.AppendTrailingSlash true
+  -- TrimTrailingSlash
+  let rt1 = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET "/users/" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rt1) 301
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rt1) "location") (@option.Some "/users")
+  let rt2 = tperf_runWithMw trim308 okHandler (@http.makeRequest @http.GET "/users///?page=2" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rt2) 308
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rt2) "location") (@option.Some "/users?page=2")
+  let rtRoot = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET "/" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rtRoot) 200
+  let rtClean = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET "/users" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rtClean) 200
+  -- AppendTrailingSlash
+  let ra1 = tperf_runWithMw app301 okHandler (@http.makeRequest @http.GET "/users" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus ra1) 301
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders ra1) "location") (@option.Some "/users/")
+  let ra2 = tperf_runWithMw app308 okHandler (@http.makeRequest @http.GET "/users?page=2" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus ra2) 308
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders ra2) "location") (@option.Some "/users/?page=2")
+  let raRoot = tperf_runWithMw app301 okHandler (@http.makeRequest @http.GET "/" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus raRoot) 200
+  let raClean = tperf_runWithMw app301 okHandler (@http.makeRequest @http.GET "/users/" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus raClean) 200
+  let _ = @test.assertEq (@http.responseStatus (tperf_runWithMw app301 okHandler (@http.makeRequest @http.GET "https://example.com" (@map.empty ()) ""))) 200
+  let _ = @test.assertEq (@http.responseStatus (tperf_runWithMw app301 okHandler (@http.makeRequest @http.GET "/\\example.com" (@map.empty ()) ""))) 200
+  -- open-redirect and control-byte guards
+  let rDouble = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET "//evil.test/" (@map.empty ()) "")
+  let rCrlfPath = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET "/a\r\nb/" (@map.empty ()) "")
+  let nulPath = @binary.bytesToString (@array.fromList [47, 97, 0, 98, 47])
+  let ctlPath = @binary.bytesToString (@array.fromList [47, 97, 1, 98, 47])
+  let rNulPath = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET nulPath (@map.empty ()) "")
+  let rCtlPath = tperf_runWithMw trim301 okHandler (@http.makeRequest @http.GET ctlPath (@map.empty ()) "")
+  let rCrlfQs = tperf_runWithMw app301 okHandler (@http.makeRequest @http.GET "/ok?x=1\n2" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseStatus rDouble) 200
+  let _ = @test.assertEq (@http.responseStatus rCrlfPath) 200
+  let _ = @test.assertEq (@http.responseStatus rNulPath) 200
+  let _ = @test.assertEq (@http.responseStatus rCtlPath) 200
+  @test.assertEq (@http.responseStatus rCrlfQs) 200
+
+test "methodOverrideMiddleware overrides POST via header or query, respects precedence, and filters allowed methods" =
+  let defCfg = @http.defaultMethodOverrideConfig ()
+  let _ = @test.assertEq defCfg.headerName "x-http-method-override"
+  let _ = @test.assertEq defCfg.queryParam "_method"
+  let _ = @test.assertEq (@array.len defCfg.allowedMethods) 3
+  let mw = @http.methodOverrideMiddleware defCfg
+  let echoMethod = @http.HttpHandler (\req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = m, rawPath = _, path = _, queryString = _, query = _, pathParams = _, headers = _, body = _ } = req
+    @http.responseText 200 (@http.methodToString m)
+  )
+  -- header override PUT/PATCH/DELETE (case-insensitive)
+  let rPut = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item" (@map.fromList [("x-http-method-override", "put")]) "")
+  let rPatch = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item" (@map.fromList [("x-http-method-override", "PATCH")]) "")
+  let rDel = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item" (@map.fromList [("x-http-method-override", " delete ")]) "")
+  let _ = @test.assertEq (@http.responseBody rPut) "PUT"
+  let _ = @test.assertEq (@http.responseBody rPatch) "PATCH"
+  let _ = @test.assertEq (@http.responseBody rDel) "DELETE"
+  -- query param fallback (absent or whitespace header)
+  let rQ1 = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item?_method=delete" (@map.empty ()) "")
+  let rQ2 = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item?_method=patch" (@map.fromList [("x-http-method-override", "   ")]) "")
+  let _ = @test.assertEq (@http.responseBody rQ1) "DELETE"
+  let _ = @test.assertEq (@http.responseBody rQ2) "PATCH"
+  -- header takes precedence over query param
+  let rPrec = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item?_method=DELETE" (@map.fromList [("x-http-method-override", "PUT")]) "")
+  let _ = @test.assertEq (@http.responseBody rPrec) "PUT"
+  -- non-POST untouched
+  let rGet = tperf_runWithMw mw echoMethod (@http.makeRequest @http.GET "/item?_method=DELETE" (@map.fromList [("x-http-method-override", "PUT")]) "")
+  let _ = @test.assertEq (@http.responseBody rGet) "GET"
+  -- disallowed methods ignored
+  let rDis1 = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item" (@map.fromList [("x-http-method-override", "GET")]) "")
+  let rDis2 = tperf_runWithMw mw echoMethod (@http.makeRequest @http.POST "/item?_method=TRACE" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseBody rDis1) "POST"
+  let _ = @test.assertEq (@http.responseBody rDis2) "POST"
+  -- empty headerName and empty queryParam branches
+  let mwNone = @http.methodOverrideMiddleware (@http.MethodOverrideConfig {
+    headerName = "",
+    queryParam = "",
+    allowedMethods = @array.fromList [@http.PUT]
+  })
+  let rNone = tperf_runWithMw mwNone echoMethod (@http.makeRequest @http.POST "/item?_method=PUT" (@map.fromList [("x-http-method-override", "PUT")]) "")
+  @test.assertEq (@http.responseBody rNone) "POST"
+
+test "prettyJsonMiddleware formats JSON on truthy flags and skips falsy, non-JSON, and invalid bodies" =
+  let compact = "{\"a\":1,\"b\":[true,null]}"
+  let expectedPretty =
+    match @json.parse compact with
+      | @result.Ok jv -> @json.stringifyPretty2 jv
+      | @result.Err _ -> ""
+  let _ = @test.assertTrue (@str.contains expectedPretty "\n  ")
+  let mw = @http.prettyJsonMiddleware "pretty"
+  let jsonHandler = @http.HttpHandler (\_ -> @http.responseJson 200 compact)
+  let truthyPaths = @array.fromList [
+    "/d?pretty",
+    "/d?pretty=",
+    "/d?pretty=1",
+    "/d?pretty=true",
+    "/d?pretty=TRUE",
+    "/d?pretty=yes",
+    "/d?pretty=Yes",
+    "/d?pretty=on",
+    "/d?pretty=ON"
+  ]
+  let _ = @array.fold (\_ path ->
+    let resp = tperf_runWithMw mw jsonHandler (@http.makeRequest @http.GET path (@map.empty ()) "")
+    @test.assertEq (@http.responseBody resp) expectedPretty
+  ) () truthyPaths
+  -- falsy and absent flags stay compact
+  let rAbsent = tperf_runWithMw mw jsonHandler (@http.makeRequest @http.GET "/d" (@map.empty ()) "")
+  let rZero = tperf_runWithMw mw jsonHandler (@http.makeRequest @http.GET "/d?pretty=0" (@map.empty ()) "")
+  let rFalse = tperf_runWithMw mw jsonHandler (@http.makeRequest @http.GET "/d?pretty=false" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseBody rAbsent) compact
+  let _ = @test.assertEq (@http.responseBody rZero) compact
+  let _ = @test.assertEq (@http.responseBody rFalse) compact
+  -- empty queryFlag disables middleware
+  let mwOff = @http.prettyJsonMiddleware ""
+  let rOff = tperf_runWithMw mwOff jsonHandler (@http.makeRequest @http.GET "/d?pretty=1" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseBody rOff) compact
+  -- non-JSON and missing content-type skipped
+  let hText = @http.HttpHandler (\_ -> @http.responseText 200 compact)
+  let hNoCt = @http.HttpHandler (\_ -> @http.responseWithBody (@http.responseEmpty 200) compact)
+  let rText = tperf_runWithMw mw hText (@http.makeRequest @http.GET "/d?pretty=1" (@map.empty ()) "")
+  let rNoCt = tperf_runWithMw mw hNoCt (@http.makeRequest @http.GET "/d?pretty=1" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.responseBody rText) compact
+  let _ = @test.assertEq (@http.responseBody rNoCt) compact
+  -- invalid JSON body left untouched
+  let hBadJson = @http.HttpHandler (\_ -> @http.responseJson 200 "{bad")
+  let rBadJson = tperf_runWithMw mw hBadJson (@http.makeRequest @http.GET "/d?pretty=1" (@map.empty ()) "")
+  @test.assertEq (@http.responseBody rBadJson) "{bad"
+
+test "everyMiddleware, someMiddleware, exceptMiddleware, and combineMiddlewares gate and order execution" =
+  let trace = @mutableArray.new ()
+  let mwTag = tperf_tagMw trace "tag"
+  let isAdmin : @http.HttpRequest -> Bool = \req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = _, rawPath = _, path = p, queryString = _, query = _, pathParams = _, headers = _, body = _ } = req
+    @str.startsWith p "/admin"
+  let isDebug : @http.HttpRequest -> Bool = \req ->
+    let @http.HttpRequest { peerIp = _, secure = _, method = _, rawPath = _, path = _, queryString = _, query = _, pathParams = _, headers = hdrs, body = _ } = req
+    match @http.headerGet hdrs "x-debug" with
+      | @option.Some v -> v == "1"
+      | @option.None -> false
+  let okHandler = @http.HttpHandler (\_ ->
+    let _ = @mutableArray.push trace "handler"
+    @http.responseText 200 "ok"
+  )
+  -- everyMiddleware
+  let mwEvery = @http.everyMiddleware isAdmin mwTag
+  let _ = @test.assertEq mwEvery.name "every:tag"
+  let rEvTrue = tperf_runWithMw mwEvery okHandler (@http.makeRequest @http.GET "/admin/x" (@map.empty ()) "")
+  let rEvFalse = tperf_runWithMw mwEvery okHandler (@http.makeRequest @http.GET "/pub/x" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rEvTrue) "x-trace") (@option.Some "tag")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rEvFalse) "x-trace") @option.None
+  -- someMiddleware: empty, first match, second match, none match
+  let mwSomeEmpty = @http.someMiddleware (@array.empty ()) mwTag
+  let mwSome = @http.someMiddleware (@array.fromList [isAdmin, isDebug]) mwTag
+  let _ = @test.assertEq mwSome.name "some:tag"
+  let rSomeEmpty = tperf_runWithMw mwSomeEmpty okHandler (@http.makeRequest @http.GET "/admin/x" (@map.fromList [("x-debug", "1")]) "")
+  let rSomeFirst = tperf_runWithMw mwSome okHandler (@http.makeRequest @http.GET "/admin/x" (@map.empty ()) "")
+  let rSomeSecond = tperf_runWithMw mwSome okHandler (@http.makeRequest @http.GET "/pub/x" (@map.fromList [("x-debug", "1")]) "")
+  let rSomeNone = tperf_runWithMw mwSome okHandler (@http.makeRequest @http.GET "/pub/x" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rSomeEmpty) "x-trace") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rSomeFirst) "x-trace") (@option.Some "tag")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rSomeSecond) "x-trace") (@option.Some "tag")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rSomeNone) "x-trace") @option.None
+  -- exceptMiddleware
+  let mwExcept = @http.exceptMiddleware isAdmin mwTag
+  let _ = @test.assertEq mwExcept.name "except:tag"
+  let rExSkip = tperf_runWithMw mwExcept okHandler (@http.makeRequest @http.GET "/admin/x" (@map.empty ()) "")
+  let rExRun = tperf_runWithMw mwExcept okHandler (@http.makeRequest @http.GET "/pub/x" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rExSkip) "x-trace") @option.None
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rExRun) "x-trace") (@option.Some "tag")
+  -- combineMiddlewares preserves outer-to-inner ordering
+  let orderTrace = @mutableArray.new ()
+  let mwCombo = @http.combineMiddlewares "combo" (@array.fromList [
+    tperf_tagMw orderTrace "a",
+    tperf_tagMw orderTrace "b"
+  ])
+  let _ = @test.assertEq mwCombo.name "combo"
+  let orderedHandler = @http.HttpHandler (\_ ->
+    let _ = @mutableArray.push orderTrace "handler"
+    @http.responseText 200 "done"
+  )
+  let rCombo = tperf_runWithMw mwCombo orderedHandler (@http.makeRequest @http.GET "/combo" (@map.empty ()) "")
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rCombo) "x-trace") (@option.Some "b,a")
+  @test.assertEq (@mutableArray.toArray orderTrace) (@array.fromList ["a:in", "b:in", "handler", "b:out", "a:out"])

@@ -1,0 +1,747 @@
+use std::io::{self, ErrorKind, Read, Write};
+
+use flate2::bufread::GzDecoder;
+use flate2::read::DeflateDecoder;
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use flate2::{Compression, Crc, Decompress, FlushDecompress, Status};
+
+pub const OP_GZIP_COMPRESS: i64 = 1;
+pub const OP_GZIP_DECOMPRESS: i64 = 2;
+pub const OP_DEFLATE_COMPRESS: i64 = 3;
+pub const OP_DEFLATE_DECOMPRESS: i64 = 4;
+pub const OP_DEFLATE_RAW_COMPRESS: i64 = 5;
+pub const OP_DEFLATE_RAW_DECOMPRESS: i64 = 6;
+pub const OP_ZSTD_COMPRESS: i64 = 7;
+pub const OP_ZSTD_DECOMPRESS: i64 = 8;
+pub const OP_BROTLI_COMPRESS: i64 = 9;
+pub const OP_BROTLI_DECOMPRESS: i64 = 10;
+
+const READ_CHUNK_SIZE: usize = 16 * 1024;
+const BROTLI_BUF_SIZE: usize = 4096;
+const BROTLI_QUALITY: u32 = 6;
+const BROTLI_LGWIN: u32 = 22;
+const ZSTD_LEVEL: i32 = 3;
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressStatus {
+    Ok = 0,
+    UnexpectedEof = 1,
+    InvalidMagic = 2,
+    InvalidHeader = 3,
+    ChecksumMismatch = 4,
+    LengthMismatch = 5,
+    LimitExceeded = 6,
+    UnsupportedAlgorithm = 7,
+    CorruptStream = 8,
+    BackendFailure = 9,
+}
+
+#[derive(Debug)]
+pub enum ReadBoundedError {
+    LimitExceeded,
+    Io(io::Error),
+}
+
+/// Stream-read from `reader` without exceeding `limit` output bytes.
+///
+/// Wraps `reader.take((limit as u64).saturating_add(1))` and reads into a
+/// fixed 16 KiB buffer so decompression bombs fail immediately before
+/// allocating unbounded memory.
+pub fn read_bounded<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, ReadBoundedError> {
+    let mut out = Vec::new();
+    read_bounded_into(reader, limit, &mut out)?;
+    Ok(out)
+}
+
+fn read_bounded_into<R: Read>(
+    reader: R,
+    limit: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), ReadBoundedError> {
+    let cap = (limit as u64).saturating_add(1);
+    let mut limited = reader.take(cap);
+    let mut chunk = vec![0u8; READ_CHUNK_SIZE];
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                let next_len = match out.len().checked_add(n) {
+                    Some(v) => v,
+                    None => return Err(ReadBoundedError::LimitExceeded),
+                };
+                if next_len > limit {
+                    return Err(ReadBoundedError::LimitExceeded);
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ReadBoundedError::Io(e)),
+        }
+    }
+}
+
+fn parse_limit(limit: i64) -> Result<usize, CompressStatus> {
+    if limit < 0 {
+        return Err(CompressStatus::LimitExceeded);
+    }
+    Ok(usize::try_from(limit).unwrap_or(usize::MAX))
+}
+
+fn classify_gzip_io_error(err: &io::Error) -> CompressStatus {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("checksum") || msg.contains("data check") || msg.contains("crc") {
+        CompressStatus::ChecksumMismatch
+    } else if msg.contains("length") || msg.contains("isize") {
+        CompressStatus::LengthMismatch
+    } else if msg.contains("header") || msg.contains("method") {
+        CompressStatus::InvalidHeader
+    } else if err.kind() == ErrorKind::UnexpectedEof
+        || msg.contains("unexpected eof")
+        || msg.contains("end of file")
+        || msg.contains("truncated")
+    {
+        CompressStatus::UnexpectedEof
+    } else {
+        CompressStatus::CorruptStream
+    }
+}
+
+fn classify_deflate_raw_io_error(err: &io::Error) -> CompressStatus {
+    let msg = err.to_string().to_ascii_lowercase();
+    if err.kind() == ErrorKind::UnexpectedEof
+        || msg.contains("unexpected eof")
+        || msg.contains("end of file")
+        || msg.contains("truncated")
+    {
+        CompressStatus::UnexpectedEof
+    } else {
+        CompressStatus::CorruptStream
+    }
+}
+
+fn classify_zstd_io_error(err: &io::Error) -> CompressStatus {
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("checksum") || msg.contains("data corruption") {
+        CompressStatus::ChecksumMismatch
+    } else if msg.contains("content size") || msg.contains("length") {
+        CompressStatus::LengthMismatch
+    } else if msg.contains("unknown frame") || msg.contains("magic") {
+        CompressStatus::InvalidMagic
+    } else if err.kind() == ErrorKind::UnexpectedEof
+        || msg.contains("incomplete")
+        || msg.contains("truncated")
+        || msg.contains("unexpected eof")
+        || msg.contains("end of file")
+    {
+        CompressStatus::UnexpectedEof
+    } else {
+        CompressStatus::CorruptStream
+    }
+}
+
+fn classify_brotli_io_error(err: &io::Error) -> CompressStatus {
+    let msg = err.to_string().to_ascii_lowercase();
+    if err.kind() == ErrorKind::UnexpectedEof
+        || msg.contains("eof")
+        || msg.contains("truncated")
+        || msg.contains("incomplete")
+        || msg.contains("needs more input")
+    {
+        CompressStatus::UnexpectedEof
+    } else {
+        CompressStatus::CorruptStream
+    }
+}
+
+fn is_zstd_magic(input: &[u8]) -> bool {
+    if input.len() < 4 {
+        return false;
+    }
+    if input[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        return true;
+    }
+    (0x50..=0x5f).contains(&input[0]) && input[1..4] == [0x2a, 0x4d, 0x18]
+}
+
+fn gzip_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(input)
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.finish().map_err(|_| CompressStatus::BackendFailure)
+}
+
+fn classify_gzip_trailer_mismatch(input: &[u8], out: &[u8]) -> CompressStatus {
+    if input.len() >= 18 {
+        let n = input.len();
+        let expected_crc =
+            u32::from_le_bytes([input[n - 8], input[n - 7], input[n - 6], input[n - 5]]);
+        let expected_len =
+            u32::from_le_bytes([input[n - 4], input[n - 3], input[n - 2], input[n - 1]]);
+        let mut crc = Crc::new();
+        crc.update(out);
+        if crc.sum() != expected_crc {
+            return CompressStatus::ChecksumMismatch;
+        }
+        if crc.amount() != expected_len {
+            return CompressStatus::LengthMismatch;
+        }
+    }
+    CompressStatus::ChecksumMismatch
+}
+
+fn gzip_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    let max_bytes = parse_limit(limit)?;
+    if input.len() >= 2 && (input[0] != 0x1f || input[1] != 0x8b) {
+        return Err(CompressStatus::InvalidMagic);
+    }
+    if input.len() < 18 {
+        return Err(CompressStatus::UnexpectedEof);
+    }
+    if input[2] != 8 {
+        return Err(CompressStatus::InvalidHeader);
+    }
+    let mut dec = GzDecoder::new(io::Cursor::new(input));
+    let mut out = Vec::new();
+    match read_bounded_into(&mut dec, max_bytes, &mut out) {
+        Ok(()) => {}
+        Err(ReadBoundedError::LimitExceeded) => return Err(CompressStatus::LimitExceeded),
+        Err(ReadBoundedError::Io(e)) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("matching checksum") {
+                return Err(classify_gzip_trailer_mismatch(input, &out));
+            }
+            return Err(classify_gzip_io_error(&e));
+        }
+    }
+    if dec.into_inner().position() as usize != input.len() {
+        return Err(CompressStatus::CorruptStream);
+    }
+    Ok(out)
+}
+
+fn zlib_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(input)
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.finish().map_err(|_| CompressStatus::BackendFailure)
+}
+
+fn zlib_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    let max_bytes = parse_limit(limit)?;
+    if input.len() < 6 {
+        return Err(CompressStatus::UnexpectedEof);
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || ((u16::from(cmf) * 256 + u16::from(flg)) % 31) != 0
+        || (flg & 0x20) != 0
+    {
+        return Err(CompressStatus::InvalidHeader);
+    }
+    let mut dec = Decompress::new(true);
+    let mut chunk = vec![0u8; READ_CHUNK_SIZE];
+    let mut out = Vec::new();
+    loop {
+        let in_before = dec.total_in();
+        let out_before = dec.total_out();
+        let in_pos = in_before as usize;
+        let status = match dec.decompress(&input[in_pos..], &mut chunk, FlushDecompress::None) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.message().unwrap_or("").to_ascii_lowercase();
+                if msg.contains("data check") || msg.contains("checksum") || msg.contains("adler") {
+                    return Err(CompressStatus::ChecksumMismatch);
+                }
+                return Err(CompressStatus::CorruptStream);
+            }
+        };
+        let produced = (dec.total_out() - out_before) as usize;
+        let consumed = (dec.total_in() - in_before) as usize;
+        if produced > 0 {
+            let next_len = match out.len().checked_add(produced) {
+                Some(v) => v,
+                None => return Err(CompressStatus::LimitExceeded),
+            };
+            if next_len > max_bytes {
+                return Err(CompressStatus::LimitExceeded);
+            }
+            out.extend_from_slice(&chunk[..produced]);
+        }
+        match status {
+            Status::StreamEnd => break,
+            Status::Ok | Status::BufError => {
+                if produced == 0 && consumed == 0 {
+                    return Err(CompressStatus::UnexpectedEof);
+                }
+            }
+        }
+    }
+    if dec.total_in() as usize != input.len() {
+        return Err(CompressStatus::CorruptStream);
+    }
+    Ok(out)
+}
+
+fn deflate_raw_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(input)
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.finish().map_err(|_| CompressStatus::BackendFailure)
+}
+
+fn deflate_raw_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    let max_bytes = parse_limit(limit)?;
+    if input.is_empty() {
+        return Err(CompressStatus::UnexpectedEof);
+    }
+    let mut dec = DeflateDecoder::new(input);
+    let out = match read_bounded(&mut dec, max_bytes) {
+        Ok(v) => v,
+        Err(ReadBoundedError::LimitExceeded) => return Err(CompressStatus::LimitExceeded),
+        Err(ReadBoundedError::Io(e)) => return Err(classify_deflate_raw_io_error(&e)),
+    };
+    if dec.total_in() as usize != input.len() {
+        return Err(CompressStatus::CorruptStream);
+    }
+    Ok(out)
+}
+
+fn zstd_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
+    let mut enc = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL)
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.include_checksum(true)
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.set_pledged_src_size(Some(input.len() as u64))
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.write_all(input)
+        .map_err(|_| CompressStatus::BackendFailure)?;
+    enc.finish().map_err(|_| CompressStatus::BackendFailure)
+}
+
+fn zstd_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    let max_bytes = parse_limit(limit)?;
+    if input.len() < 4 {
+        return Err(CompressStatus::UnexpectedEof);
+    }
+    if !is_zstd_magic(input) {
+        return Err(CompressStatus::InvalidMagic);
+    }
+    let mut dec =
+        zstd::stream::read::Decoder::new(input).map_err(|e| classify_zstd_io_error(&e))?;
+    let out = match read_bounded(&mut dec, max_bytes) {
+        Ok(v) => v,
+        Err(ReadBoundedError::LimitExceeded) => return Err(CompressStatus::LimitExceeded),
+        Err(ReadBoundedError::Io(e)) => return Err(classify_zstd_io_error(&e)),
+    };
+    Ok(out)
+}
+
+fn brotli_compress(input: &[u8]) -> Result<Vec<u8>, CompressStatus> {
+    let mut out = Vec::new();
+    {
+        let mut enc =
+            brotli::CompressorWriter::new(&mut out, BROTLI_BUF_SIZE, BROTLI_QUALITY, BROTLI_LGWIN);
+        enc.write_all(input)
+            .map_err(|_| CompressStatus::BackendFailure)?;
+        enc.flush().map_err(|_| CompressStatus::BackendFailure)?;
+    }
+    Ok(out)
+}
+
+fn brotli_decompress(input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    let max_bytes = parse_limit(limit)?;
+    if input.is_empty() {
+        return Err(CompressStatus::UnexpectedEof);
+    }
+    let mut dec = brotli::Decompressor::new(input, BROTLI_BUF_SIZE);
+    let out = match read_bounded(&mut dec, max_bytes) {
+        Ok(v) => v,
+        Err(ReadBoundedError::LimitExceeded) => return Err(CompressStatus::LimitExceeded),
+        Err(ReadBoundedError::Io(e)) => return Err(classify_brotli_io_error(&e)),
+    };
+    Ok(out)
+}
+
+/// Shared by native C-ABI and Wasmtime hosts.
+pub fn dispatch(op: i64, input: &[u8], limit: i64) -> Result<Vec<u8>, CompressStatus> {
+    match op {
+        OP_GZIP_COMPRESS => gzip_compress(input),
+        OP_GZIP_DECOMPRESS => gzip_decompress(input, limit),
+        OP_DEFLATE_COMPRESS => zlib_compress(input),
+        OP_DEFLATE_DECOMPRESS => zlib_decompress(input, limit),
+        OP_DEFLATE_RAW_COMPRESS => deflate_raw_compress(input),
+        OP_DEFLATE_RAW_DECOMPRESS => deflate_raw_decompress(input, limit),
+        OP_ZSTD_COMPRESS => zstd_compress(input),
+        OP_ZSTD_DECOMPRESS => zstd_decompress(input, limit),
+        OP_BROTLI_COMPRESS => brotli_compress(input),
+        OP_BROTLI_DECOMPRESS => brotli_decompress(input, limit),
+        _ => Err(CompressStatus::UnsupportedAlgorithm),
+    }
+}
+
+/// # Safety
+/// `out_ptr` and `out_len` must be valid, writable, non-aliasing pointers.
+/// When `input_len > 0`, `input` must point to `input_len` readable bytes.
+/// Any non-null `*out_ptr` returned on status `0` must be freed via `tky_compress_free`.
+#[cfg(feature = "c-abi")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_compress_dispatch_raw(
+    op: i64,
+    input: *const u8,
+    input_len: usize,
+    limit: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if out_ptr.is_null() || out_len.is_null() {
+        return CompressStatus::BackendFailure as i32;
+    }
+    unsafe {
+        *out_ptr = std::ptr::null_mut();
+        *out_len = 0;
+    }
+    if input_len > 0 && input.is_null() {
+        return CompressStatus::BackendFailure as i32;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let slice = if input_len == 0 {
+            &[]
+        } else {
+            // SAFETY: caller guarantees `input` is valid for `input_len` readable bytes.
+            unsafe { std::slice::from_raw_parts(input, input_len) }
+        };
+        dispatch(op, slice, limit)
+    }));
+    match res {
+        Ok(Ok(bytes)) => {
+            if !bytes.is_empty() {
+                let mut boxed = bytes.into_boxed_slice();
+                let len = boxed.len();
+                let ptr = boxed.as_mut_ptr();
+                std::mem::forget(boxed);
+                unsafe {
+                    *out_ptr = ptr;
+                    *out_len = len;
+                }
+            }
+            CompressStatus::Ok as i32
+        }
+        Ok(Err(status)) => status as i32,
+        Err(_) => CompressStatus::BackendFailure as i32,
+    }
+}
+
+/// # Safety
+/// `ptr` must be null (or `len == 0`) or a buffer previously allocated by
+/// `tky_compress_dispatch_raw` with the exact returned `len`, and not yet freed.
+#[cfg(feature = "c-abi")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tky_compress_free(ptr: *mut u8, len: usize) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_OPS: &[(i64, i64, &str)] = &[
+        (OP_GZIP_COMPRESS, OP_GZIP_DECOMPRESS, "gzip"),
+        (OP_DEFLATE_COMPRESS, OP_DEFLATE_DECOMPRESS, "deflate"),
+        (
+            OP_DEFLATE_RAW_COMPRESS,
+            OP_DEFLATE_RAW_DECOMPRESS,
+            "deflate-raw",
+        ),
+        (OP_ZSTD_COMPRESS, OP_ZSTD_DECOMPRESS, "zstd"),
+        (OP_BROTLI_COMPRESS, OP_BROTLI_DECOMPRESS, "brotli"),
+    ];
+
+    fn large_payload() -> Vec<u8> {
+        let unit = b"line=tsukuyomi alpha beta gamma delta epsilon zeta 0123456789\n";
+        let mut out = Vec::with_capacity(150_000);
+        while out.len() < 145_000 {
+            out.extend_from_slice(unit);
+        }
+        out
+    }
+
+    #[test]
+    fn roundtrip_all_codecs_and_payload_shapes() {
+        let binary: Vec<u8> = (0..=255u8)
+            .flat_map(|b| [b, 0u8, 255u8, b.wrapping_mul(37)])
+            .collect();
+        let big = large_payload();
+        let payloads: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"hello world! hello world! hello world! 0123456789abcdef",
+            &binary,
+            &big,
+        ];
+        for &(enc, dec, name) in ALL_OPS {
+            for payload in payloads {
+                let comp = dispatch(enc, payload, 0).expect("compress succeeds");
+                let out = dispatch(dec, &comp, 67_108_864)
+                    .unwrap_or_else(|e| panic!("{name} decompress failed: {e:?}"));
+                assert_eq!(&out, payload, "{name} roundtrip mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn decompression_bomb_and_limit_boundaries() {
+        let bomb = vec![b'A'; 1_048_576];
+        let small = b"exact-boundary-payload";
+        let one = b"x";
+        for &(enc, dec, name) in ALL_OPS {
+            let comp_bomb = dispatch(enc, &bomb, 0).expect("compress bomb");
+            assert!(comp_bomb.len() < bomb.len(), "{name} should compress bomb");
+            assert_eq!(
+                dispatch(dec, &comp_bomb, 512),
+                Err(CompressStatus::LimitExceeded),
+                "{name} bomb must fail at 512"
+            );
+
+            let comp_small = dispatch(enc, small, 0).expect("compress small");
+            assert_eq!(
+                dispatch(dec, &comp_small, small.len() as i64).expect("exact limit"),
+                small,
+                "{name} exact limit must succeed"
+            );
+            assert_eq!(
+                dispatch(dec, &comp_small, (small.len() - 1) as i64),
+                Err(CompressStatus::LimitExceeded),
+                "{name} len-1 limit must fail"
+            );
+            assert_eq!(
+                dispatch(dec, &comp_small, -1),
+                Err(CompressStatus::LimitExceeded),
+                "{name} negative limit must fail"
+            );
+
+            let comp_empty = dispatch(enc, b"", 0).expect("compress empty");
+            assert_eq!(
+                dispatch(dec, &comp_empty, 0).expect("limit 0 empty"),
+                Vec::<u8>::new(),
+                "{name} empty with limit 0 must succeed"
+            );
+            let comp_one = dispatch(enc, one, 0).expect("compress one");
+            assert_eq!(
+                dispatch(dec, &comp_one, 0),
+                Err(CompressStatus::LimitExceeded),
+                "{name} 1-byte with limit 0 must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_error_classification_and_trailing_bytes() {
+        let payload = b"fsl-replay-payload-tsukuyomi-tsukuyomi";
+        let gz = dispatch(OP_GZIP_COMPRESS, payload, 0).expect("gzip compress");
+
+        let mut bad_magic = gz.clone();
+        bad_magic[0] = 0;
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &bad_magic, 1024),
+            Err(CompressStatus::InvalidMagic)
+        );
+
+        let mut bad_method = gz.clone();
+        bad_method[2] = 9;
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &bad_method, 1024),
+            Err(CompressStatus::InvalidHeader)
+        );
+
+        let mut bad_blk = gz.clone();
+        bad_blk[10] = 7;
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &bad_blk, 1024),
+            Err(CompressStatus::CorruptStream)
+        );
+
+        let mut bad_crc = gz.clone();
+        let crc_idx = bad_crc.len() - 5;
+        bad_crc[crc_idx] ^= 1;
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &bad_crc, 1024),
+            Err(CompressStatus::ChecksumMismatch)
+        );
+
+        let mut bad_len = gz.clone();
+        let len_idx = bad_len.len() - 1;
+        bad_len[len_idx] ^= 1;
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &bad_len, 1024),
+            Err(CompressStatus::LengthMismatch)
+        );
+
+        let trunc = &gz[..gz.len() - 3];
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, trunc, 1024),
+            Err(CompressStatus::UnexpectedEof)
+        );
+
+        let mut trailing = gz.clone();
+        trailing.push(0xaa);
+        assert_eq!(
+            dispatch(OP_GZIP_DECOMPRESS, &trailing, 1024),
+            Err(CompressStatus::CorruptStream)
+        );
+    }
+
+    #[test]
+    fn zlib_deflate_raw_zstd_brotli_error_cases() {
+        let payload = b"the quick brown fox jumps over the lazy dog! repeated repeated repeated";
+
+        // Zlib
+        let z = dispatch(OP_DEFLATE_COMPRESS, payload, 0).expect("zlib compress");
+        let mut bad_hdr = z.clone();
+        bad_hdr[0] = 0x09;
+        assert_eq!(
+            dispatch(OP_DEFLATE_DECOMPRESS, &bad_hdr, 1024),
+            Err(CompressStatus::InvalidHeader)
+        );
+        let mut bad_adler = z.clone();
+        let last = bad_adler.len() - 1;
+        bad_adler[last] ^= 1;
+        assert_eq!(
+            dispatch(OP_DEFLATE_DECOMPRESS, &bad_adler, 1024),
+            Err(CompressStatus::ChecksumMismatch)
+        );
+        let mut z_trail = z.clone();
+        z_trail.push(0);
+        assert_eq!(
+            dispatch(OP_DEFLATE_DECOMPRESS, &z_trail, 1024),
+            Err(CompressStatus::CorruptStream)
+        );
+
+        // Deflate raw
+        assert_eq!(
+            dispatch(OP_DEFLATE_RAW_DECOMPRESS, &[], 1024),
+            Err(CompressStatus::UnexpectedEof)
+        );
+        assert_eq!(
+            dispatch(OP_DEFLATE_RAW_DECOMPRESS, &[7], 1024),
+            Err(CompressStatus::CorruptStream)
+        );
+        let raw = dispatch(OP_DEFLATE_RAW_COMPRESS, payload, 0).expect("raw compress");
+        let mut raw_trail = raw.clone();
+        raw_trail.push(0);
+        assert_eq!(
+            dispatch(OP_DEFLATE_RAW_DECOMPRESS, &raw_trail, 1024),
+            Err(CompressStatus::CorruptStream)
+        );
+
+        // Zstd
+        let zst = dispatch(OP_ZSTD_COMPRESS, payload, 0).expect("zstd compress");
+        assert_eq!(&zst[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+        let mut bad_zst_magic = zst.clone();
+        bad_zst_magic[0] = 0;
+        assert_eq!(
+            dispatch(OP_ZSTD_DECOMPRESS, &bad_zst_magic, 1024),
+            Err(CompressStatus::InvalidMagic)
+        );
+        let mut bad_zst_chk = zst.clone();
+        let zlast = bad_zst_chk.len() - 1;
+        bad_zst_chk[zlast] ^= 1;
+        assert_eq!(
+            dispatch(OP_ZSTD_DECOMPRESS, &bad_zst_chk, 1024),
+            Err(CompressStatus::ChecksumMismatch)
+        );
+        assert_eq!(
+            dispatch(OP_ZSTD_DECOMPRESS, &zst[..zst.len() - 2], 1024),
+            Err(CompressStatus::UnexpectedEof)
+        );
+
+        // Brotli
+        let br = dispatch(OP_BROTLI_COMPRESS, payload, 0).expect("brotli compress");
+        assert_eq!(
+            dispatch(OP_BROTLI_DECOMPRESS, &[], 1024),
+            Err(CompressStatus::UnexpectedEof)
+        );
+        let mut bad_br = br.clone();
+        bad_br[0] ^= 0xff;
+        assert!(dispatch(OP_BROTLI_DECOMPRESS, &bad_br, 1024).is_err());
+        assert!(dispatch(OP_BROTLI_DECOMPRESS, &br[..br.len() - 2], 1024).is_err());
+
+        // Unsupported op
+        assert_eq!(
+            dispatch(99, payload, 1024),
+            Err(CompressStatus::UnsupportedAlgorithm)
+        );
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn c_abi_safety_and_roundtrip() {
+        unsafe {
+            assert_eq!(
+                tky_compress_dispatch_raw(
+                    OP_GZIP_COMPRESS,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                CompressStatus::BackendFailure as i32
+            );
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len: usize = 0;
+            assert_eq!(
+                tky_compress_dispatch_raw(
+                    OP_GZIP_COMPRESS,
+                    std::ptr::null(),
+                    4,
+                    0,
+                    &mut ptr,
+                    &mut len
+                ),
+                CompressStatus::BackendFailure as i32
+            );
+            assert!(ptr.is_null());
+            assert_eq!(len, 0);
+
+            // Empty input with null pointer is valid.
+            assert_eq!(
+                tky_compress_dispatch_raw(
+                    OP_GZIP_COMPRESS,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    &mut ptr,
+                    &mut len
+                ),
+                CompressStatus::Ok as i32
+            );
+            assert!(!ptr.is_null() && len > 0);
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            assert_eq!(
+                tky_compress_dispatch_raw(
+                    OP_GZIP_DECOMPRESS,
+                    ptr,
+                    len,
+                    16,
+                    &mut out_ptr,
+                    &mut out_len
+                ),
+                CompressStatus::Ok as i32
+            );
+            assert!(out_ptr.is_null() && out_len == 0);
+            tky_compress_free(ptr, len);
+            tky_compress_free(std::ptr::null_mut(), 0);
+        }
+    }
+}

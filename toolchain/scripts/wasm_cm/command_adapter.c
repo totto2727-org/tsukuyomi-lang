@@ -494,14 +494,35 @@ EXPORT(fs_write_file)
 int fs_write_file(char *p, U n, char *data, U len, V *out) {
   return file_io(p, n, data, len, 2, out);
 }
-EXPORT(fs_write_bytes) int fs_write_bytes(char *p, U n, Obj *o, V *out) {
-  return file_io(p, n, o->data, o->len, 2, out);
+static int file_write_bool(char *p, U n, char *data, U len, int mode) {
+  Mount m;
+  if (!resolve(p, n, &m))
+    return 0;
+  Result r = {0};
+  open_at(m.fd, 1, m.name.p, m.name.n, mode == 2 ? 9 : 1, 2, &r);
+  if ((B)r.tag)
+    return 0;
+  U fd = r.handle;
+  if (mode == 2)
+    writer(fd, 0, &r);
+  else
+    appender(fd, &r);
+  int ok = 0;
+  if (!(B)r.tag) {
+    ok = !write_all(r.handle, data, len);
+    drop_output(r.handle);
+  }
+  close_fd(fd);
+  return ok;
+}
+EXPORT(fs_write_bytes) int fs_write_bytes(char *p, U n, Obj *o) {
+  return o ? file_write_bool(p, n, o->data, o->len, 2) : 0;
 }
 EXPORT(fs_write_buffer) int fs_write_buffer(char *p, U n, Obj *o, V *out) {
-  return fs_write_bytes(p, n, o, out);
+  return file_io(p, n, o->data, o->len, 2, out);
 }
-EXPORT(fs_append_bytes) int fs_append_bytes(char *p, U n, Obj *o, V *out) {
-  return file_io(p, n, o->data, o->len, 3, out);
+EXPORT(fs_append_bytes) int fs_append_bytes(char *p, U n, Obj *o) {
+  return o ? file_write_bool(p, n, o->data, o->len, 3) : 0;
 }
 EXPORT(fs_readlink) int fs_readlink(char *p, U n, V *out) {
   Mount m;

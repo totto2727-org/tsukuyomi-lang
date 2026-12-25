@@ -5,7 +5,7 @@ set -euo pipefail
 module=$1
 project=$2
 work=$(mktemp -d)
-trap 'rm -r "$work"' EXIT
+trap 'rm -rf "$work"' EXIT
 
 wasm-tools validate "$module"
 wasm-tools component wit "$module" > "$work/world.wit"

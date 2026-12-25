@@ -1,0 +1,172 @@
+-- Real @http conformance adapter for StdHttpSecurityPipeline (std/http/std_http_security_pipeline.fsl).
+
+fn secadp_buildRouter : MutableArray Bool -> @http.HttpRouter
+fn secadp_buildRouter ranRef =
+  let ipCfg = @http.IpRestrictionConfig {
+    allowList = @array.fromList ["10.0.0.0/8"],
+    denyList = @array.empty (),
+    trustedProxies = @array.empty ()
+  }
+  @http.routerEmpty ()
+    |> (\r -> @http.routerUse r (@http.secureHeadersMiddleware (@http.defaultSecureHeadersConfig ())))
+    |> (\r -> @http.routerUse r (@http.ipRestrictionMiddleware ipCfg))
+    |> (\r -> @http.routerUse r (@http.trustedHostsMiddleware (@array.fromList ["app.example"])))
+    |> (\r -> @http.routerUse r (@http.csrfMiddleware (@array.fromList ["https://app.example"])))
+    |> (\r -> @http.routerUse r (@http.bodyLimitMiddleware 16))
+    |> (\r -> @http.routerUse r (@http.basicAuthMiddleware "api" (\u p -> u == "alice" && p == "pw")))
+    |> (\r -> @http.routerPost r "/submit" (@http.HttpHandler (\_ ->
+      let _ = @oracle.writeCell ranRef true
+      @http.responseText 200 "ok"
+    )))
+
+fn secadp_hasSecHeaders : @http.HttpResponse -> Bool
+fn secadp_hasSecHeaders resp =
+  match @http.headerGet (@http.responseHeaders resp) "x-content-type-options" with
+    | @option.Some v -> v == "nosniff"
+    | @option.None -> false
+
+fn secadp_statusName : Int -> String
+fn secadp_statusName code =
+  match code with
+    | 200 -> "SecSt200"
+    | 401 -> "SecSt401"
+    | 403 -> "SecSt403"
+    | 413 -> "SecSt413"
+    | _ -> "SecStNone"
+
+fn secadp_dispatch : MutableArray Bool -> String -> Map String String -> String -> @http.HttpResponse with { Async, Mut }
+fn secadp_dispatch ranRef peer hdrs body =
+  let _ = @oracle.writeCell ranRef false
+  let req = @http.withTransport (@http.makeRequest @http.POST "/submit" hdrs body) peer true
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+  @http.routerServe (secadp_buildRouter ranRef) req
+    |> Effect.provide baseLayer
+    |> catch
+      | @http.HttpServerError { kind = _, status, message } -> @http.responseText status message
+
+fn secadp_validHeaders : Unit -> Map String String
+fn secadp_validHeaders () =
+  @map.fromList [
+    ("host", "app.example"),
+    ("origin", "https://app.example"),
+    ("authorization", "Basic " ++ @encoding.base64Encode "alice:pw")
+  ]
+
+pub fn fsl_std_http_security_pipeline_makeAdapter : Unit -> @option.Option @oracle.ConformanceAdapter with { Mut }
+pub fn fsl_std_http_security_pipeline_makeAdapter () =
+  let ranRef : MutableArray Bool = @mutableArray.new ()
+  let stageBox : MutableArray String = @mutableArray.new ()
+  let statusBox : MutableArray String = @mutableArray.new ()
+  let secHdrBox : MutableArray Bool = @mutableArray.new ()
+  let ranOutBox : MutableArray Bool = @mutableArray.new ()
+  let _ = @mutableArray.push ranRef false
+  let _ = @mutableArray.push stageBox "SecIdle"
+  let _ = @mutableArray.push statusBox "SecStNone"
+  let _ = @mutableArray.push secHdrBox false
+  let _ = @mutableArray.push ranOutBox false
+  let resetAll = \() -> (
+    let _ = @oracle.writeCell ranRef false
+    let _ = @oracle.writeCell stageBox "SecIdle"
+    let _ = @oracle.writeCell statusBox "SecStNone"
+    let _ = @oracle.writeCell secHdrBox false
+    @oracle.writeCell ranOutBox false
+  )
+  let recordResp = \resp -> (
+    let _ = @oracle.writeCell stageBox "SecResponded"
+    let _ = @oracle.writeCell statusBox (secadp_statusName (@http.responseStatus resp))
+    let _ = @oracle.writeCell secHdrBox (secadp_hasSecHeaders resp)
+    @oracle.writeCell ranOutBox (@mutableArray.getOr ranRef 0 false)
+  )
+  @option.Some (@oracle.ConformanceAdapter {
+    reset = \() -> resetAll (),
+    step = \action _params ->
+      let stage = @mutableArray.getOr stageBox 0 "SecIdle"
+      match action with
+        | "pass_ip" ->
+          if stage != "SecIdle" then @oracle.stepRejected "requires_failed"
+          else
+            let _ = @oracle.writeCell stageBox "SecIpOk"
+            @oracle.stepOk ()
+        | "reject_ip_403" ->
+          if stage != "SecIdle" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "203.0.113.5" (secadp_validHeaders ()) "ok"
+            let _ = recordResp resp
+            @oracle.stepOk ()
+        | "pass_host" ->
+          if stage != "SecIpOk" then @oracle.stepRejected "requires_failed"
+          else
+            let _ = @oracle.writeCell stageBox "SecHostOk"
+            @oracle.stepOk ()
+        | "reject_host_403" ->
+          if stage != "SecIpOk" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "10.1.2.3" (@map.set (secadp_validHeaders ()) "host" "evil.example") "ok"
+            let _ = recordResp resp
+            @oracle.stepOk ()
+        | "pass_csrf" ->
+          if stage != "SecHostOk" then @oracle.stepRejected "requires_failed"
+          else
+            let _ = @oracle.writeCell stageBox "SecCsrfOk"
+            @oracle.stepOk ()
+        | "reject_csrf_403" ->
+          if stage != "SecHostOk" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "10.1.2.3" (@map.set (secadp_validHeaders ()) "origin" "https://evil.example") "ok"
+            let _ = recordResp resp
+            @oracle.stepOk ()
+        | "pass_body_limit" ->
+          if stage != "SecCsrfOk" then @oracle.stepRejected "requires_failed"
+          else
+            let _ = @oracle.writeCell stageBox "SecBodyOk"
+            @oracle.stepOk ()
+        | "reject_body_413" ->
+          if stage != "SecCsrfOk" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "10.1.2.3" (secadp_validHeaders ()) "0123456789abcdefX"
+            let _ = recordResp resp
+            @oracle.stepOk ()
+        | "pass_auth" ->
+          if stage != "SecBodyOk" then @oracle.stepRejected "requires_failed"
+          else
+            let _ = @oracle.writeCell stageBox "SecAuthOk"
+            @oracle.stepOk ()
+        | "reject_auth_401" ->
+          if stage != "SecBodyOk" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "10.1.2.3" (@http.headerRemove (secadp_validHeaders ()) "authorization") "ok"
+            let _ = recordResp resp
+            @oracle.stepOk ()
+        | "run_handler_200" ->
+          if stage != "SecAuthOk" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "10.1.2.3" (secadp_validHeaders ()) "ok"
+            let _ = @oracle.writeCell stageBox "SecHandled"
+            let _ = @oracle.writeCell statusBox (secadp_statusName (@http.responseStatus resp))
+            let _ = @oracle.writeCell secHdrBox false
+            let _ = @oracle.writeCell ranOutBox (@mutableArray.getOr ranRef 0 false)
+            @oracle.stepOk ()
+        | "apply_secure_headers" ->
+          if stage != "SecHandled" then @oracle.stepRejected "requires_failed"
+          else
+            let resp = secadp_dispatch ranRef "10.1.2.3" (secadp_validHeaders ()) "ok"
+            let _ = recordResp resp
+            @oracle.stepOk ()
+        | "reset" ->
+          if stage != "SecResponded" then @oracle.stepRejected "requires_failed"
+          else
+            let _ = resetAll ()
+            @oracle.stepOk ()
+        | _ -> @oracle.stepRejected "requires_failed",
+    observe = \() ->
+      @map.fromList [
+        ("handler_ran", @json.JBool (@mutableArray.getOr ranOutBox 0 false)),
+        ("secure_headers", @json.JBool (@mutableArray.getOr secHdrBox 0 false)),
+        ("stage", @json.JString (@mutableArray.getOr stageBox 0 "SecIdle")),
+        ("status", @json.JString (@mutableArray.getOr statusBox 0 "SecStNone"))
+      ]
+  })

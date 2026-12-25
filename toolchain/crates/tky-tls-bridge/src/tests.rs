@@ -25,7 +25,8 @@ use crate::security::{ErrorKind, parse_http_method, validate_header_map, validat
 use crate::server::{
     RawServerRespond, ServerStartRequest, bind_reuseport_listeners, close_loopback_server,
     poll_server_request_raw, respond_server_request_raw, server_stats, start_loopback_server,
-    test_max_body_bytes, test_with_saturated_worker,
+    test_acquire_all_active_slots, test_max_body_bytes, test_with_saturated_worker,
+    test_worker_limits,
 };
 use crate::tls_roots::{TlsClientOptions, build_root_store, build_server_config};
 use crate::{
@@ -1366,4 +1367,295 @@ fn binary_ffi_roundtrip() {
     assert_eq!(r.read_str_u32().unwrap(), "hello-bin");
     st.join().unwrap();
     close_loopback_server(srv.handle).unwrap();
+}
+
+fn spawn_async_worker_pump<F, Fut>(
+    handle: i64,
+    workers: usize,
+    stop: Arc<AtomicBool>,
+    handler: F,
+) -> Vec<std::thread::JoinHandle<()>>
+where
+    F: Fn(usize, crate::server::RawPolledRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = RawServerRespond> + Send + 'static,
+{
+    let handler = Arc::new(handler);
+    let rt = shared_runtime().unwrap();
+    (0..workers)
+        .map(|w| {
+            let stop = Arc::clone(&stop);
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok(req) = poll_server_request_raw(handle, w as i64, 50) else {
+                        break;
+                    };
+                    if !req.has_request {
+                        continue;
+                    }
+                    let h = Arc::clone(&handler);
+                    rt.spawn(async move {
+                        let reply = h(w, req).await;
+                        let _ = respond_server_request_raw(handle, reply);
+                    });
+                }
+            })
+        })
+        .collect()
+}
+
+async fn run_single_h2_burst(
+    port: u16,
+    ca_pem: &str,
+    prefix: &str,
+    count: usize,
+) -> (usize, usize) {
+    let roots = build_root_store(&TlsClientOptions {
+        ca_cert_pem: Some(ca_pem.to_owned()),
+        allow_http2: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let cfg = crate::tls_roots::build_client_config(
+        &TlsClientOptions {
+            allow_http2: true,
+            ..Default::default()
+        },
+        roots,
+    )
+    .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let sn = rustls::pki_types::ServerName::try_from("127.0.0.1".to_owned()).unwrap();
+    let tls = connector.connect(sn, tcp).await.unwrap();
+    let (send_req, conn) = h2::client::handshake(tls).await.unwrap();
+    let conn_task = tokio::spawn(conn);
+
+    // Complete one warmup request so the client processes server SETTINGS before bursting.
+    let mut ready = send_req.clone().ready().await.unwrap();
+    let warmup_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://127.0.0.1:{port}/warmup"))
+        .body(())
+        .unwrap();
+    let (warmup_fut, _) = ready.send_request(warmup_req, true).unwrap();
+    let warmup_resp = warmup_fut.await.unwrap();
+    assert_eq!(warmup_resp.status(), 200);
+    let mut warmup_body = warmup_resp.into_body();
+    while let Some(chunk) = warmup_body.data().await {
+        let chunk = chunk.unwrap();
+        let _ = warmup_body.flow_control().release_capacity(chunk.len());
+    }
+
+    let mut tasks = Vec::with_capacity(count);
+    for i in 0..count {
+        let send = send_req.clone();
+        let path = format!("/{prefix}/{i}");
+        tasks.push(tokio::spawn(async move {
+            let mut ready = send.ready().await.unwrap();
+            let req = http::Request::builder()
+                .method("GET")
+                .uri(format!("https://127.0.0.1:{port}{path}"))
+                .body(())
+                .unwrap();
+            let (resp_fut, _) = ready.send_request(req, true).unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(10), resp_fut)
+                .await
+                .unwrap()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let mut body = resp.into_body();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                bytes.extend_from_slice(&chunk);
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            (status, path, bytes)
+        }));
+    }
+
+    let mut ok = 0;
+    let mut s503 = 0;
+    for t in tasks {
+        let (status, path, bytes) = t.await.unwrap();
+        if status == 503 {
+            s503 += 1;
+        } else if status == 200 && bytes == format!("ok:{path}").into_bytes() {
+            ok += 1;
+        }
+    }
+    drop(send_req);
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn_task).await;
+    (ok, s503)
+}
+
+#[test]
+fn h2_single_connection_c128_c256_and_slot_wait_backpressure() {
+    let certs = gen_test_certs("127.0.0.1");
+
+    // 1. Default max_concurrent_streams=128 on 1 worker: c=128 simultaneous + c=256 queued over 1 conn each.
+    let srv128 = start_loopback_server(tls_srv_req(&certs, true, 1)).unwrap();
+    let (active128, queued128) = test_worker_limits(srv128.handle, 0);
+    assert!(
+        active128 >= 1024,
+        "expected active >= 1024, got {active128}"
+    );
+    assert!(
+        queued128 >= 2048,
+        "expected queued >= 2048, got {queued128}"
+    );
+    let barrier128 = Arc::new(tokio::sync::Barrier::new(128));
+    let stop128 = Arc::new(AtomicBool::new(false));
+    let pump128 = spawn_async_worker_pump(srv128.handle, 1, Arc::clone(&stop128), move |_, r| {
+        let barrier = Arc::clone(&barrier128);
+        async move {
+            if r.raw_path.starts_with("/s/") {
+                let _ = tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                    .await
+                    .expect("c=128 H2 rendezvous timed out");
+            } else if r.raw_path.starts_with("/q/") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let body = format!("ok:{}", r.raw_path);
+            resp_ok(r.request_id, 200, Vec::new(), body)
+        }
+    });
+    let (ok128, err503_128) = shared_runtime().unwrap().block_on(run_single_h2_burst(
+        srv128.port,
+        &certs.ca_pem,
+        "s",
+        128,
+    ));
+    assert_eq!(ok128, 128);
+    assert_eq!(err503_128, 0);
+    let st128 = server_stats(srv128.handle).unwrap();
+    assert_eq!(st128.accepted_connections, 1);
+    assert_eq!(st128.h2_requests, 129);
+
+    let (ok_q256, err503_q256) = shared_runtime().unwrap().block_on(run_single_h2_burst(
+        srv128.port,
+        &certs.ca_pem,
+        "q",
+        256,
+    ));
+    assert_eq!(ok_q256, 256);
+    assert_eq!(err503_q256, 0);
+    let st_q256 = server_stats(srv128.handle).unwrap();
+    assert_eq!(st_q256.accepted_connections, 2);
+    assert_eq!(st_q256.h2_requests, 386);
+    stop_pump(&stop128, pump128);
+    close_loopback_server(srv128.handle).unwrap();
+
+    // 2. max_concurrent_streams=256 on 1 worker: c=256 simultaneously active streams on 1 connection.
+    let srv256 = start_loopback_server(ServerStartRequest {
+        h2_config: Some(Http2HardeningConfig {
+            max_concurrent_streams: 256,
+            ..Default::default()
+        }),
+        ..tls_srv_req(&certs, true, 1)
+    })
+    .unwrap();
+    let (active256, queued256) = test_worker_limits(srv256.handle, 0);
+    assert!(
+        active256 >= 2048,
+        "expected active >= 2048, got {active256}"
+    );
+    assert!(
+        queued256 >= 4096,
+        "expected queued >= 4096, got {queued256}"
+    );
+    let barrier256 = Arc::new(tokio::sync::Barrier::new(256));
+    let stop256 = Arc::new(AtomicBool::new(false));
+    let pump256 = spawn_async_worker_pump(srv256.handle, 1, Arc::clone(&stop256), move |_, r| {
+        let barrier = Arc::clone(&barrier256);
+        async move {
+            if r.raw_path.starts_with("/h/") {
+                let _ = tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                    .await
+                    .expect("c=256 H2 rendezvous timed out");
+            }
+            let body = format!("ok:{}", r.raw_path);
+            resp_ok(r.request_id, 200, Vec::new(), body)
+        }
+    });
+    let (ok256, err503_256) = shared_runtime().unwrap().block_on(run_single_h2_burst(
+        srv256.port,
+        &certs.ca_pem,
+        "h",
+        256,
+    ));
+    assert_eq!(ok256, 256);
+    assert_eq!(err503_256, 0);
+    let st256 = server_stats(srv256.handle).unwrap();
+    assert_eq!(st256.accepted_connections, 1);
+    assert_eq!(st256.h2_requests, 257);
+    stop_pump(&stop256, pump256);
+    close_loopback_server(srv256.handle).unwrap();
+
+    // 3. Exhausting active slots waits without spurious 503; close wakes waiters without deadlock.
+    let wait_srv = start_loopback_server(ServerStartRequest {
+        bind_addr: "127.0.0.1".to_owned(),
+        port: 0,
+        workers: 1,
+        cert_pem: None,
+        key_pem: None,
+        enable_h2: false,
+        h2_config: None,
+    })
+    .unwrap();
+    let stop_wait = Arc::new(AtomicBool::new(false));
+    let pump_wait = spawn_worker_pump(wait_srv.handle, 1, Arc::clone(&stop_wait), |_, r| {
+        resp_ok(r.request_id, 200, Vec::new(), b"waited-ok")
+    });
+    let port = wait_srv.port;
+    let send_h1 = move |path: &'static str| -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        buf
+    };
+
+    let held = test_acquire_all_active_slots(wait_srv.handle, 0);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_c = Arc::clone(&done);
+    let waiter = std::thread::spawn(move || {
+        let resp = send_h1("/wait");
+        done_c.store(true, Ordering::Release);
+        resp
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !done.load(Ordering::Acquire),
+        "request returned prematurely instead of waiting on active slot"
+    );
+    drop(held);
+    let waited_resp = waiter.join().unwrap();
+    assert!(
+        waited_resp.starts_with("HTTP/1.1 200"),
+        "unexpected waiter response: {waited_resp}"
+    );
+
+    let held2 = test_acquire_all_active_slots(wait_srv.handle, 0);
+    let shutdown_client = std::thread::spawn(move || send_h1("/shutdown"));
+    std::thread::sleep(Duration::from_millis(60));
+    let close_t0 = Instant::now();
+    close_loopback_server(wait_srv.handle).unwrap();
+    assert!(
+        close_t0.elapsed() < Duration::from_secs(3),
+        "close_loopback_server blocked on active-slot waiter"
+    );
+    drop(held2);
+    let shutdown_resp = shutdown_client.join().unwrap();
+    assert!(
+        shutdown_resp.is_empty() || shutdown_resp.starts_with("HTTP/1.1 503"),
+        "unexpected shutdown response: {shutdown_resp}"
+    );
+    stop_pump(&stop_wait, pump_wait);
 }

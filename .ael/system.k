@@ -510,7 +510,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.glob("toolchain/crates/tky-crypto-bridge/**", "Native AWS-LC cryptography bridge and its E2E tests"),
         impl.glob("toolchain/crates/tky-clipboard-bridge/**", "Selective arboard cross-platform clipboard C-ABI bridge"),
         impl.glob("toolchain/crates/tky-unkernel-bridge/**", "Selective unkernel-rs 0.12.0 Sandbox C-ABI bridge"),
-        impl.glob("toolchain/crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout, raster, and PNG C-ABI bridge"),
+        impl.glob("toolchain/crates/tky-offscreen-core/**", "Shared pure-Rust stateless SVG, TCNV v1 CanvasOp, image codec, and Lanczos3 resize core"),
+        impl.glob("toolchain/crates/tky-ui-layout-bridge/**", "Selective Taffy 0.15.1 layout and thin stateless tky-offscreen-core C-ABI bridge"),
         impl.glob("toolchain/crates/tky-ibex-bridge/**", "Optional JS/TS engine CapSec foreign ts staticlib bridge"),
     ]
     verified_by = [
@@ -522,7 +523,8 @@ impl.Bind(ref.component("tky_optional_bridges")) {
         impl.file("toolchain/std/clipboard/clipboard_e2e_test.tky", "@clipboard selective-link tests"),
         impl.file("toolchain/std/clipboard/clipboard_wbtest.tky", "std/ external-binary regression guardrail tests"),
         impl.file("toolchain/crates/tky-unkernel-bridge/src/lib.rs", "unkernel-rs thin C-ABI snapshot/clone/exec/isolation tests"),
-        impl.file("toolchain/crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout, RGBA raster, and PNG encoder unit tests"),
+        impl.file("toolchain/crates/tky-offscreen-core/src/lib.rs", "Shared offscreen core unit tests for SVG, TCNV v1 CanvasOp, codecs, and Lanczos3 resize"),
+        impl.file("toolchain/crates/tky-ui-layout-bridge/src/lib.rs", "Taffy layout and stateless offscreen wrapper unit tests"),
     ]
 }
 
@@ -580,6 +582,8 @@ impl.Bind(ref.component("tky_compiler_core")) {
         impl.glob("toolchain/compiler/ide/hints.tky", "Scoped inferred type and effect hints"),
         impl.glob("toolchain/compiler/app_cli/webext_bundler.mjs", "Manifest V3 extension packaging and scoped browser services"),
         impl.glob("toolchain/cmd/tky/preview.c", "Native socket boundary for the documentation preview server"),
+        impl.glob("toolchain/wasm-components/**", "Zero-import pure-Rust WebAssembly Component providers for compress and image"),
+        impl.glob("toolchain/wit/**", "Canonical WIT contracts for Tsukuyomi WebAssembly Components"),
         impl.glob("toolchain/compiler/cache/compiler_build_cache.fsl", "Formal FSL 5 incremental build cache spec"),
         impl.glob("toolchain/compiler/mir/compiler_perceus_mir_cow.fsl", "Formal FSL 5 MIR Perceus RC/COW spec"),
         impl.glob("toolchain/compiler/types/compiler_effect_row_soundness.fsl", "Formal FSL 5 effect row soundness and occurs-check spec"),
@@ -794,8 +798,14 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.glob("toolchain/std/content/**", "Typed Markdown collections and route handlers"),
         impl.glob("toolchain/std/content_nav/**", "Navigation shared by guides and API references"),
         impl.glob("toolchain/std/ui_web/boot.mjs", "Browser entry point for UI island hydration"),
+        impl.glob("toolchain/std/ui_web/canvas_2d.mjs", "Browser CanvasRenderingContext2D TCNV v1 replay and SVG createElementNS DOM batch bridge"),
+        impl.glob("toolchain/std/ui_web/web_canvas.mjs", "Browser-only LayerWebCanvas service provider (zero Rust/Skia/image.core.wasm)"),
+        impl.glob("toolchain/std/ui_web/offscreen_media.mjs", "Offscreen LayerOffscreen (0-import image.core.wasm) and layerJsHostOffscreen adapter loader"),
         impl.glob("toolchain/std/ui/std_ui_markdown.fsl", "Formal FSL 5 @ui Markdown URL sanitization and HTML escaping spec"),
         impl.glob("toolchain/std/ui/std_ui_signal_scope.fsl", "Formal FSL 5 UI Signal Scope spec"),
+        impl.glob("toolchain/std/ui/svg_sanitize.fsl", "Formal FSL 5 @ui inline SVG fail-closed sanitization spec"),
+        impl.glob("toolchain/std/ui/html_doc_sanitize.fsl", "Formal FSL 5 @ui HTML document sanitization and depth bound spec"),
+        impl.glob("toolchain/std/ui/focus_overlay.fsl", "Formal FSL 5 @ui focus trap and dismissible overlay stack spec"),
     ]
     code = [
         impl.file("toolchain/std/sandbox_guest_driver/guest_sys.c", "Sandbox Linux guest syscall C implementation"),
@@ -834,6 +844,20 @@ impl.Bind(ref.component("std_domain_runtime")) {
         impl.file("toolchain/std/ui/ui_test.tky", "@ui unit tests"),
         impl.file("toolchain/std/ui/std_ui_markdown.fsl", "Co-located FSL 5 specification for @ui Markdown URL sanitization and HTML escaping"),
         impl.file("toolchain/std/ui/markdown_test.tky", "@ui Markdown XSS sanitization tests"),
+        impl.file("toolchain/std/ui/svg_sanitize.fsl", "Co-located FSL 5 specification for @ui inline SVG sanitization"),
+        impl.file("toolchain/std/ui/svg_test.tky", "@ui inline SVG sanitization and builder tests"),
+        impl.file("toolchain/std/ui/canvas_test.tky", "@ui CanvasOp display list and TCNV v1 wire tests"),
+        impl.file("toolchain/std/ui/canvas_media_test.tky", "@ui CanvasMediaHost and PNG codec tests"),
+        impl.file("toolchain/std/ui/html_doc_sanitize.fsl", "Co-located FSL 5 specification for @ui HTML document sanitization"),
+        impl.file("toolchain/std/ui/focus_overlay.fsl", "Co-located FSL 5 specification for @ui focus trap and overlay stack"),
+        impl.file("toolchain/std/ui/html_doc_test.tky", "@ui HTML document XSS sanitization tests"),
+        impl.file("toolchain/std/ui/headless_test.tky", "@ui headless keys, focus, positioning, and selection tests"),
+        impl.file("toolchain/std/ui/primitives_test.tky", "@ui nsh primitives tests"),
+        impl.file("toolchain/std/ui_base/wave_a_test.tky", "@ui_base Wave A unstyled headless component tests"),
+        impl.file("toolchain/std/ui_base/wave_b_test.tky", "@ui_base Wave B unstyled headless component tests"),
+        impl.file("toolchain/std/ui_plot/ui_plot_test.tky", "@ui_plot scales, marks, SVG, TCNV v1, and CanvasMediaHost tests"),
+        impl.file("toolchain/std/ui_editor/ui_editor_test.tky", "@ui_editor buffer, diff, and rich editor tests"),
+        impl.file("toolchain/std/ui_term/ui_term_test.tky", "@ui_term VT parser, input encoding, and PtyHost tests"),
     ]
 }
 
@@ -844,6 +868,9 @@ impl.Bind(ref.invariant("std_domain_safety_contracts")) {
         impl.file("toolchain/std/sql_sqlite/std_sql_tx.fsl", "FSL 5 SQL tx proof"),
         impl.file("toolchain/std/stream/std_stream_backpressure.fsl", "FSL 5 Stream proof"),
         impl.file("toolchain/std/ui/std_ui_signal_scope.fsl", "FSL 5 UI Signal Scope proof"),
+        impl.file("toolchain/std/ui/svg_sanitize.fsl", "FSL 5 @ui inline SVG fail-closed sanitization proof"),
+        impl.file("toolchain/std/ui/html_doc_sanitize.fsl", "FSL 5 @ui HTML document sanitization proof"),
+        impl.file("toolchain/std/ui/focus_overlay.fsl", "FSL 5 @ui focus trap and overlay stack proof"),
         impl.file("toolchain/std/sandbox_local/sandbox_conformance_test.tky", "Sandbox conformance tests"),
         impl.file("toolchain/std/sandbox_local/sandbox_conformance_e2e_test.tky", "E2E coverage for Sandbox conformance tests"),
         impl.file("toolchain/std/ui_test/ui_signal_conformance_test.tky", "ui_test contract tests"),

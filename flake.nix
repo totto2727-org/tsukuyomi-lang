@@ -34,7 +34,13 @@
         );
     in
     {
-      overlays.default = final: _prev: {
+      overlays.default = final: prev: {
+        # Cranelift in 50.0.1 and 51.0.2 can panic linking large AArch64 calls.
+        wasmtime =
+          if final.stdenv.hostPlatform.system == "aarch64-linux" then
+            final.callPackage ./nix/packages/wasmtime-aarch64-linux.nix { }
+          else
+            prev.wasmtime;
         fsl = final.callPackage ./nix/packages/fsl.nix { };
         fsl-testgen = final.callPackage ./nix/packages/fsl-testgen.nix { };
         ael = final.callPackage ./nix/packages/ael.nix { };
@@ -50,7 +56,12 @@
               mkdir -p "$out/bin"
               ln -s ${binaryen}/bin/wasm-opt "$out/bin/wasm-opt"
             '';
-        tsukuyomi = final.callPackage ./toolchain/package.nix { binaryen = final.wasm-opt; commandBinaryen = final.binaryen; };
+        wasmComponents = final.callPackage ./nix/wasm-components.nix { };
+        tsukuyomi = final.callPackage ./toolchain/package.nix {
+          binaryen = final.wasm-opt;
+          commandBinaryen = final.binaryen;
+          inherit (final) wasmComponents wac-cli;
+        };
       };
 
       packages = forAllSystems (
@@ -61,6 +72,7 @@
           bridges = pkgs.tsukuyomi.bridgeBundle;
           inherit (pkgs)
             tsukuyomi
+            wasmComponents
             fsl
             fsl-testgen
             wasm-opt

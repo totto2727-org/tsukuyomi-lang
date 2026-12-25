@@ -1,0 +1,469 @@
+-- Blackbox tests for std/http (@http)
+
+test "HttpRouter dispatches static, :param, *wildcard, query, 404, 405 Allow, and sub-routers" =
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http.MemoryHttpServerLayer
+  let sub =
+    @http.routerGet (@http.routerEmpty ()) "/users/:id" (@http.HttpHandler (\req ->
+      let uid = @map.getOr (@http.requestPathParams req) "id" ""
+      let qv = @map.getOr (@http.requestQuery req) "verbose" "false"
+      @http.responseText 200 ("user=" ++ uid ++ ",verbose=" ++ qv)
+    ))
+  let router =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerUse r (@http.errorMappingMiddleware ()))
+      |> (\r -> @http.routerGet r "/health" (@http.HttpHandler (\_ -> @http.responseText 200 "ok")))
+      |> (\r -> @http.routerGet r "/files/*rest" (@http.HttpHandler (\req ->
+        @http.responseText 200 (@map.getOr (@http.requestPathParams req) "rest" "")
+      )))
+      |> (\r -> @http.routerMount r "/api" sub)
+  let (rHealth, rUser, rWild, r404, r405) =
+    (
+      let _ = @http.HttpServer.mount router
+      let _ = @http.HttpServer.mount router
+      let batch = @http.dispatchBatch (@array.fromList [
+        @http.makeRequest @http.GET "/health" (@map.empty ()) "",
+        @http.makeRequest @http.GET "/missing" (@map.empty ()) ""
+      ])
+      let _ = @test.assertEq (@array.map @http.responseStatus batch) (@array.fromList [200, 404])
+      let _ = @test.assertEq (@http.HttpServer.requestCount ()) 2
+      let h = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/health" (@map.empty ()) "")
+      let u = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/api/users/42?verbose=true" (@map.empty ()) "")
+      let w = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/files/a/b/c.txt" (@map.empty ()) "")
+      let nf = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/missing" (@map.empty ()) "")
+      let ma = @http.HttpServer.dispatch (@http.makeRequest @http.POST "/health" (@map.empty ()) "")
+      (h, u, w, nf, ma)
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http.responseText s m
+          (bad, bad, bad, bad, bad)
+  let _ = @test.assertEq (@http.responseStatus rHealth) 200
+  let _ = @test.assertEq (@http.responseBody rHealth) "ok"
+  let _ = @test.assertEq (@http.responseStatus rUser) 200
+  let _ = @test.assertEq (@http.responseBody rUser) "user=42,verbose=true"
+  let _ = @test.assertEq (@http.responseBody rWild) "a/b/c.txt"
+  let _ = @test.assertEq (@http.responseStatus r404) 404
+  let _ = @test.assertEq (@http.responseStatus r405) 405
+  @test.assertEq (@http.headerGet (@http.responseHeaders r405) "allow") (@option.Some "GET")
+
+test "HttpMiddleware.make preserves order, auth 401/403, tracing, metrics, CORS, and error mapping" =
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http.MemoryHttpServerLayer
+  let traceLog = @mutableArray.new ()
+  let recMw = \tag ->
+    @http.middlewareMake tag (\next ->
+      @http.HttpHandler (\req ->
+        let _ = @mutableArray.push traceLog (tag ++ ":in")
+        let resp = @http.runHandler next req
+        let _ = @mutableArray.push traceLog (tag ++ ":out")
+        resp
+      )
+    )
+  let allowed = @set.add (@set.empty ()) "secret-123"
+  let router =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerUse r (@http.errorMappingMiddleware ()))
+      |> (\r -> @http.routerUse r (@http.corsMiddleware "https://app.test" (@array.fromList [@http.GET, @http.POST]) (@array.fromList ["authorization"])))
+      |> (\r -> @http.routerUse r (@http.metricsMiddleware "http"))
+      |> (\r -> @http.routerUse r (@http.tracingMiddleware "svc"))
+      |> (\r -> @http.routerUse r (recMw "outer"))
+      |> (\r -> @http.routerUse r (@http.bearerTokenSetAuthMiddleware allowed))
+      |> (\r -> @http.routerUse r (recMw "inner"))
+      |> (\r -> @http.routerGet r "/secret" (@http.HttpHandler (\_ -> @http.responseText 200 "top-secret")))
+      |> (\r -> @http.routerGet r "/metrics" (@http.prometheusMetricsHandler ()))
+  let inboundTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  let (r401, r403, r200, rPreflight, spans, prom, depth) =
+    (
+      let _ = @http.HttpServer.mount router
+      let _ = @http.HttpServer.mount router
+      let unauth = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/secret" (@map.empty ()) "")
+      let forbid = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/secret" (@map.fromList [("Authorization", "Bearer wrong")]) "")
+      let okResp = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/secret" (@map.fromList [("Authorization", "Bearer secret-123"), ("traceparent", inboundTp)]) "")
+      let optResp = @http.HttpServer.dispatch (@http.makeRequest @http.OPTIONS "/secret" (@map.empty ()) "")
+      let mResp = @metrics.Metrics.renderPrometheus ()
+      (@http.responseWithHeader unauth "x-seen" "1", forbid, okResp, optResp, @otel.Tracer.exportedSpans (), mResp, @otel.Tracer.activeDepth ())
+    )
+      |> Effect.provide baseLayer
+      |> catch
+        | @http.HttpServerError { kind = _, status = s, message = m } ->
+          let bad = @http.responseText s m
+          (bad, bad, bad, bad, @array.empty (), "", -1)
+  let _ = @test.assertEq (@http.responseStatus r401) 401
+  let _ = @test.assertEq (@http.responseStatus r403) 403
+  let _ = @test.assertEq (@http.responseStatus r200) 200
+  let _ = @test.assertEq (@http.responseBody r200) "top-secret"
+  let _ = @test.assertEq (@http.responseStatus rPreflight) 204
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders rPreflight) "access-control-allow-origin") (@option.Some "https://app.test")
+  let _ = @test.assertEq depth 0
+  let _ = @test.assertEq (@array.len spans) 3
+  let okSpan = (@oracle.expectSome (@array.get spans 2))
+  let okCtx = @otel.spanContext okSpan
+  let @otel.SpanContext { traceId = okTid, spanId = _, traceFlags = _, traceState = _, isRemote = _ } = okCtx
+  let _ = @test.assertEq okTid "4bf92f3577b34da6a3ce929d0e0e4736"
+  let _ = @test.assertEq (@otel.spanParentId okSpan) (@option.Some "00f067aa0ba902b7")
+  let _ = @test.assertTrue (not (@str.contains prom "/secret"))
+  let _ = @test.assertTrue (@str.contains prom "http_requests_total")
+  let _ = @test.assertTrue (@str.contains prom "http_request_duration_seconds")
+  @test.assertEq (@mutableArray.toArray traceLog) (@array.fromList ["outer:in", "outer:in", "outer:in", "inner:in", "inner:out", "outer:out"])
+
+test "Sans-IO HTTP/1.1 wire dispatchRaw and SSE stream round-trip" =
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http.MemoryHttpServerLayer
+  let router =
+    @http.routerPost (@http.routerEmpty ()) "/echo" (@http.HttpHandler (\req ->
+      @http.responseText 200 ("echo:" ++ @http.requestBody req)
+    ))
+  let wireReq = "POST /echo HTTP/1.1\r\nHost: local\r\nContent-Type: text/plain\r\n\r\nhello-wire"
+  let wireResp =
+    (
+      let _ = @http.HttpServer.mount router
+      let _ = @http.HttpServer.mount router
+      @http.HttpServer.dispatchRaw wireReq
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http.HttpServerError { kind = _, status = _, message = m } -> "ERR:" ++ m
+  let _ = @test.assertTrue (@str.startsWith wireResp "HTTP/1.1 200 OK\r\n")
+  let _ = @test.assertTrue (@str.contains wireResp "echo:hello-wire")
+  let evs = @array.fromList [
+    @http.SseEvent { id = @option.Some "1", event = @option.Some "msg", retryMs = @option.Some 1000, data = "line1\nline2" },
+    @http.sseData "done"
+  ]
+  let sseResp =
+    @http.sseStreamToResponse (@stream.fromArray evs)
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> @http.responseEmpty 500
+  let _ = @test.assertEq (@http.headerGet (@http.responseHeaders sseResp) "content-type") (@option.Some "text/event-stream; charset=utf-8")
+  let parsed = @stream.runCollect (@http.sseStreamFromResponse sseResp)
+  match parsed with
+    | @result.Err _ -> @test.assertTrue false
+    | @result.Ok arr ->
+      let _ = @test.assertEq (@array.len arr) 2
+      let e0 = (@oracle.expectSome (@array.get arr 0))
+      let e1 = (@oracle.expectSome (@array.get arr 1))
+      let @http.SseEvent { id = id0, event = ev0, retryMs = ret0, data = d0 } = e0
+      let @http.SseEvent { id = _, event = _, retryMs = _, data = d1 } = e1
+      let _ = @test.assertEq id0 (@option.Some "1")
+      let _ = @test.assertEq ev0 (@option.Some "msg")
+      let _ = @test.assertEq ret0 (@option.Some 1000)
+      let _ = @test.assertEq d0 "line1\nline2"
+      @test.assertEq d1 "done"
+
+test "withScopedServer closes cleanly on exit and fiber cancellation" =
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http.MemoryHttpServerLayer
+  let router = @http.routerGet (@http.routerEmpty ()) "/ping" (@http.HttpHandler (\_ -> @http.responseText 200 "pong"))
+  let (runningAfter, closedErr) =
+    (
+      let _ =
+        @http.withScopedServer router (\() ->
+          let r = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/ping" (@map.empty ()) "")
+          @http.responseBody r
+        )
+      let isRun = @http.HttpServer.isRunning ()
+      let gotClosed =
+        (
+          let _ = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/ping" (@map.empty ()) "")
+          false
+        )
+          |> catch
+            | @http.HttpServerError { kind = k, status = _, message = _ } ->
+              match k with
+                | @http.ServerClosed -> true
+                | _ -> false
+      (isRun, gotClosed)
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> (true, false)
+  let _ = @test.assertTrue (not runningAfter)
+  let _ = @test.assertTrue closedErr
+  let (timedOut, stillRunning) =
+    (
+      let t =
+        (
+          @clock.timeout 20 (\() ->
+            @http.withScopedServer router (\() ->
+              let neverDone : Deferred Unit = @deferred.make ()
+              let _ = @deferred.await neverDone
+              "never"))
+        )
+          |> catch | TimeoutError { message = _ } -> "timed-out"
+      (t, @http.HttpServer.isRunning ())
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> ("err", true)
+  let _ = @test.assertEq timedOut "timed-out"
+  @test.assertTrue (not stillRunning)
+
+test "Http2FrameDosGuard enforces Rapid Reset, CONTINUATION flood, and HPACK table caps" =
+  let defCfg = @http.defaultHttp2HardeningConfig ()
+  let _ =
+    match @http.validateHttp2HardeningConfig defCfg with
+      | @result.Ok () -> ()
+      | @result.Err _ -> @test.assertTrue false
+  let cfg = @http.Http2HardeningConfig {
+    maxConcurrentStreams = 2,
+    maxResetStreamsPerWindow = 2,
+    resetWindowMs = 1000,
+    maxContinuationFrames = 2,
+    maxHeaderListSize = 1024,
+    maxHeaderCount = 8,
+    maxDynamicTableSize = 4096,
+    maxDecodedHeaderBytes = 1024
+  }
+  -- Rapid Reset triggers EnhanceYourCalm
+  let s0 = @http.h2GuardInit cfg
+  let (s1, ok1) = @http.h2GuardOnStreamOpen s0
+  let (s2, ok2) = @http.h2GuardOnResetStream s1
+  let (s3, ok3) = @http.h2GuardOnStreamOpen s2
+  let (s4, ok4) = @http.h2GuardOnResetStream s3
+  let (s5, ok5) = @http.h2GuardOnStreamOpen s4
+  let (s6, ok6) = @http.h2GuardOnResetStream s5
+  let _ = @test.assertTrue (ok1 && ok2 && ok3 && ok4 && ok5 && (not ok6))
+  let _ = @test.assertEq (@http.h2PhaseName s6.phase) "ClosedGoAway"
+  let _ = @test.assertEq (@http.h2ErrorCodeName s6.errorCode) "EnhanceYourCalm"
+  -- CONTINUATION flood triggers EnhanceYourCalm
+  let h0 = @http.h2GuardInit cfg
+  let (h1, hok1) = @http.h2GuardOnHeadersStart h0 1 64
+  let (h2, hok2) = @http.h2GuardOnContinuation h1 1 32 false
+  let (h3, hok3) = @http.h2GuardOnContinuation h2 1 32 false
+  let (h4, hok4) = @http.h2GuardOnContinuation h3 1 32 true
+  let _ = @test.assertTrue (hok1 && hok2 && hok3 && (not hok4))
+  let _ = @test.assertEq (@http.h2ErrorCodeName h4.errorCode) "EnhanceYourCalm"
+  -- HPACK dynamic table bomb triggers CompressionError
+  let t0 = @http.h2GuardInit cfg
+  let (t1, tok1) = @http.h2GuardOnDynamicTableUpdate t0 4096
+  let (t2, tok2) = @http.h2GuardOnDynamicTableUpdate t1 4097
+  let _ = @test.assertTrue (tok1 && (not tok2))
+  @test.assertEq (@http.h2ErrorCodeName t2.errorCode) "CompressionError"
+
+test "http_server errors, http2_guard, middleware, router, sse, and types edges" =
+  -- errors.tky
+  let errKinds = [
+    (@http.BadRequest, 400),
+    (@http.MethodNotAllowed, 405),
+    (@http.Conflict, 409),
+    (@http.PayloadTooLarge, 413),
+    (@http.DecodeFailed, 422),
+    (@http.InvalidRoute, 500),
+    (@http.WireParseError, 400)
+  ]
+  let _ = @list.fold (\_ pair ->
+    let (k, s) = pair
+    @test.assertEq (@http.defaultStatusForKind k) s
+  ) () errKinds
+  let customErr = @http.httpErrorWithStatus @http.BadRequest 418 "teapot"
+  let ei = @http.toErrorInfo customErr
+  let _ = @test.assertEq ei.status 418
+  let _ = @test.assertTrue (
+    (
+      let _ = @http.orRaise (@result.Err customErr)
+      false
+    )
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> true
+  )
+
+  -- types.tky
+  let methods = [
+    (@http.PUT, "PUT"),
+    (@http.PATCH, "PATCH"),
+    (@http.DELETE, "DELETE"),
+    (@http.HEAD, "HEAD"),
+    (@http.OPTIONS, "OPTIONS")
+  ]
+  let _ = @list.fold (\_ pair ->
+    let (m, s) = pair
+    let _ = @test.assertEq (@http.methodToString m) s
+    match @http.parseMethod s with
+      | @result.Ok _ -> @test.assertTrue true
+      | @result.Err _ -> @test.assertTrue false
+  ) () methods
+  let _ =
+    match @http.parseMethod "TRACE" with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  let codes = [201, 202, 204, 301, 302, 304, 400, 401, 403, 404, 405, 409, 413, 422, 500, 502, 503, 999]
+  let _ = @list.fold (\_ code ->
+    let s = @http.formatHttp1Response (@http.responseEmpty code)
+    @test.assertTrue (@str.len s > 0)
+  ) () codes
+  let reqEmpty = @http.makeRequest @http.GET "" (@map.empty ()) ""
+  let _ = @test.assertEq reqEmpty.path "/"
+  let _ = @test.assertEq (@http.withHeaders reqEmpty (@map.fromList [("X-A", "1")])).path "/"
+  let qBad = @http.makeRequest @http.GET "/x?a=%ZZ" (@map.empty ()) ""
+  let _ = @test.assertEq (@map.len qBad.query) 0
+  let badHttp1 = [
+    "GET / HTTP/1.1\r\nno-colon\r\n\r\n",
+    "GET / HTTP/1.1\r\n: val\r\n\r\n",
+    "GET / HTTP/1.1\r\n : val\r\n\r\n",
+    "no-terminator",
+    "GET\r\n\r\n",
+    "GET / HTTP/2.0\r\n\r\n",
+    "TRACE / HTTP/1.1\r\n\r\n",
+    "GET / HTTP/1.1\r\nbad\r\n\r\n"
+  ]
+  let _ = @list.fold (\_ raw ->
+    match @http.parseHttp1Request raw with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  ) () badHttp1
+  let _ =
+    match @http.parseHttp1Request "GET / HTTP/1.1\nX-A: 1\n\n\nbody" with
+      | @result.Ok r -> @test.assertEq r.path "/"
+      | @result.Err _ -> @test.assertTrue false
+  let _ =
+    match @http.parseHttp1Request "GET / HTTP/1.1\r\nX-A: 1\r\n \r\nX-B: 2\r\n\r\n" with
+      | @result.Ok _ -> @test.assertTrue true
+      | @result.Err _ -> @test.assertTrue false
+
+  -- http2_guard.tky
+  let baseCfg = @http.defaultHttp2HardeningConfig ()
+  let badCfgs = [
+    @http.Http2HardeningConfig { maxConcurrentStreams = 0, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 0, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 0, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 0, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 0, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 0 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 0, maxDynamicTableSize = 0, maxDecodedHeaderBytes = 1 },
+    @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 1, resetWindowMs = 1, maxContinuationFrames = 1, maxHeaderListSize = 1, maxHeaderCount = 1, maxDynamicTableSize = -1, maxDecodedHeaderBytes = 1 }
+  ]
+  let _ = @list.fold (\_ cfg ->
+    match @http.validateHttp2HardeningConfig cfg with
+      | @result.Err _ -> @test.assertTrue true
+      | @result.Ok _ -> @test.assertTrue false
+  ) () badCfgs
+  let _ = @test.assertEq (@http.h2ErrorCodeName @http.H2FrameSizeError) "FrameSizeError"
+  let tinyCfg = @http.Http2HardeningConfig { maxConcurrentStreams = 1, maxResetStreamsPerWindow = 5, resetWindowMs = 1000, maxContinuationFrames = 2, maxHeaderListSize = 100, maxHeaderCount = 2, maxDynamicTableSize = 10, maxDecodedHeaderBytes = 10 }
+  let g0 = @http.h2GuardInit tinyCfg
+  let (_, cl0) = @http.h2GuardOnStreamClose g0
+  let (_, rs0) = @http.h2GuardOnResetStream g0
+  let (_, aw0) = @http.h2GuardAdvanceWindow g0
+  let (g1, _) = @http.h2GuardOnStreamOpen g0
+  let (_, o2) = @http.h2GuardOnStreamOpen g1
+  let (g1c, cl1) = @http.h2GuardOnStreamClose g1
+  let (g1r, _) = @http.h2GuardOnStreamOpen g1c
+  let (g1rst, _) = @http.h2GuardOnResetStream g1r
+  let (_, aw1) = @http.h2GuardAdvanceWindow g1rst
+  let (_, cNotHdr) = @http.h2GuardOnContinuation g0 1 1 false
+  let (_, aNotHdr) = @http.h2GuardAccumulateHeaderBytes g0 1 1
+  let (gh, _) = @http.h2GuardOnHeadersStart g0 1 2
+  let (_, aOver) = @http.h2GuardAccumulateHeaderBytes gh 5 5
+  let (_, cOver) = @http.h2GuardOnContinuation gh 5 5 false
+  let (_, hsOver) = @http.h2GuardOnHeadersStart g0 10 2
+  let (gClosed, _) = @http.h2GuardOnDynamicTableUpdate g0 99
+  let (_, hsClosed) = @http.h2GuardOnHeadersStart gClosed 1 1
+  let (_, dtClosed) = @http.h2GuardOnDynamicTableUpdate gClosed 1
+  let (_, rstOk) = @http.h2GuardReset gClosed baseCfg
+  let (_, rstOpen) = @http.h2GuardReset g0 baseCfg
+  let _ = @test.assertTrue ((not cl0) && (not rs0) && (not aw0) && (not o2) && cl1 && aw1 && (not cNotHdr) && (not aNotHdr) && (not aOver) && (not cOver) && (not hsOver) && (not hsClosed) && (not dtClosed) && rstOk && (not rstOpen))
+
+  -- sse.tky
+  let sseEv = @http.sseNamed "evt" "payload"
+  let _ = @test.assertEq sseEv.data "payload"
+  let parsedSse = @http.parseSseFrames "id:1\nid:2\nevent:a\nevent:b\nretry:5\nretry:10\n:comment\ndata:x\r\n\r\n"
+  let _ = @test.assertEq (@array.len parsedSse) 1
+  let _ = @test.assertTrue (
+    (
+      let _ = @http.sseStreamToResponse (@stream.fail (@http.httpError @http.InternalError "boom"))
+      false
+    )
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> true
+  )
+
+  -- router, middleware, server
+  let baseLayer =
+    @otel.DeterministicTimeSourceLayer
+      |> Layer.provideMerge @random.SeededLayer
+      |> Layer.provideMerge @otel.MemoryTracerLayer
+      |> Layer.provideMerge @metrics.MemoryMetricsLayer
+      |> Layer.provideMerge @http.MemoryHttpServerLayer
+  let sub =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerPut r "/" (@http.HttpHandler (\_ -> @http.responseText 500 "err")))
+      |> (\r -> @http.routerPatch r "/p" (@http.HttpHandler (\_ -> @http.responseText 200 "patch")))
+      |> (\r -> @http.routerDelete r "/d" (@http.HttpHandler (\_ -> @http.responseText 200 "del")))
+      |> (\r -> @http.routerGet r "" (@http.HttpHandler (\_ -> @http.responseText 200 "root")))
+  let router =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerUse r (@http.httpMiddlewareMake "pass" (\n -> n)))
+      |> (\r -> @http.routerUse r (@http.corsMiddleware "*" (@array.empty ()) (@array.empty ())))
+      |> (\r -> @http.routerUse r (@http.tracingMiddleware "tr"))
+      |> (\r -> @http.routerUse r (@http.metricsMiddleware "bad name"))
+      |> (\r -> @http.routerMount r "/sub/" sub)
+      |> (\r -> @http.routerMount r "" sub)
+      |> (\r -> @http.routerGet r "/multi" (@http.HttpHandler (\_ -> @http.responseText 200 "g")))
+      |> (\r -> @http.routerPost r "/multi" (@http.HttpHandler (\_ -> @http.responseText 200 "p")))
+      |> (\r -> @http.routerGet r "/slow" (@http.HttpHandler (\_ ->
+        let neverDone : Deferred Unit = @deferred.make ()
+        let _ = @deferred.await neverDone
+        @http.responseText 200 "ok")))
+      |> (\r -> @http.routerGet r "/metrics" (@http.prometheusMetricsHandler ()))
+      |> (\r -> @http.routerGet r "/auth" (@http.HttpHandler (\_ -> @http.responseText 200 "ok")))
+  let _ =
+    (
+      let _ =
+        @http.HttpServer.dispatch (@http.makeRequest @http.GET "/unmounted" (@map.empty ()) "")
+          |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> @http.responseEmpty 404
+      let _ = @http.HttpServer.mount router
+      let _ = @http.HttpServer.mount router
+      let _ = @http.HttpServer.dispatch (@http.makeRequest @http.PUT "/sub/" (@map.empty ()) "")
+      let _ = @http.HttpServer.dispatch (@http.makeRequest @http.OPTIONS "/multi" (@map.empty ()) "")
+      let _ = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/metrics" (@map.empty ()) "")
+      let _ =
+        @http.HttpServer.dispatch (@http.makeRequest @http.GET "/sub/p/extra" (@map.empty ()) "")
+          |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> @http.responseEmpty 404
+      let _ = @http.HttpServer.dispatch (@http.makeRequest @http.GET "/" (@map.empty ()) "")
+      let _ = @http.HttpServer.requestCount ()
+      let _ =
+        @clock.timeout 20 (\() -> @http.HttpServer.dispatch (@http.makeRequest @http.GET "/slow" (@map.empty ()) ""))
+          |> catch | TimeoutError { message = _ } -> @http.responseEmpty 504
+      let _ = @http.HttpServer.close ()
+      let _ =
+        @http.HttpServer.mount router
+          |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> ()
+      ()
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> ()
+  let authRouter =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerUse r (@http.bearerAuthMiddleware (\t -> t == "ok")))
+      |> (\r -> @http.routerGet r "/a" (@http.HttpHandler (\_ -> @http.responseText 200 "ok")))
+  let noCorsRouter =
+    @http.routerEmpty ()
+      |> (\r -> @http.routerGet r "/m" (@http.HttpHandler (\_ -> @http.responseText 200 "g")))
+      |> (\r -> @http.routerPost r "/m" (@http.HttpHandler (\_ -> @http.responseText 200 "p")))
+  let _ =
+    (
+      let _ = @http.HttpServer.mount noCorsRouter
+      let _ = @http.HttpServer.dispatch (@http.makeRequest @http.OPTIONS "/m" (@map.empty ()) "")
+      let _ = @http.HttpServer.mount authRouter
+      let _ =
+        @http.HttpServer.dispatch (@http.makeRequest @http.GET "/a" (@map.fromList [("Authorization", "Basic x")]) "")
+          |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> @http.responseEmpty 401
+      let _ =
+        @http.HttpServer.dispatch (@http.makeRequest @http.GET "/a" (@map.fromList [("Authorization", "Bearer   ")]) "")
+          |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> @http.responseEmpty 401
+      ()
+    )
+      |> Effect.provide baseLayer
+      |> catch | @http.HttpServerError { kind = _, status = _, message = _ } -> ()
+
+  ()
