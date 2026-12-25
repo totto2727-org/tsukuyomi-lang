@@ -1,0 +1,136 @@
+-- Emit only necessary conditions. The runtime still executes the entire
+-- checked predicate, including terms for which there is no JSON equivalent.
+fn schemaSelf : @syn.Expr -> Bool
+fn schemaSelf e =
+  match e with
+    | @syn.EVar q -> q.alias == "" && q.name == "self"
+    | _ -> false
+
+fn validationCall : @typ.CheckedWorkspace -> @typ.CheckedPkg -> @syn.Expr -> String -> Bool
+fn validationCall ws owner callee name =
+  match callee with
+    | @syn.EVar q ->
+      let pid = if q.alias == "" then owner.pkgId else @map.getOr owner.imports q.alias (-1)
+      q.name == name && pid >= 0 && pid == findStdPkgId ws "std/validation"
+    | _ -> false
+
+fn schemaIntLiteral : @syn.Expr -> Option Int
+fn schemaIntLiteral e =
+  match e with
+    | @syn.EInt n _ -> Some n
+    | @syn.EUnary @syn.OpNeg inner _ ->
+      match inner with
+        | @syn.EInt n _ -> if n >= 0 then Some (-n) else None
+        | _ -> None
+    | _ -> None
+
+fn schemaIntBase : @typ.Ty -> Bool
+fn schemaIntBase ty =
+  match ty with
+    | @typ.TInt -> true
+    | @typ.TI8 -> true
+    | @typ.TI16 -> true
+    | @typ.TI32 -> true
+    | @typ.TU8 -> true
+    | @typ.TU16 -> true
+    | @typ.TU32 -> true
+    | _ -> false
+
+fn emitBound : FnState -> Int -> Int -> String -> Int -> Int with { Mut }
+fn emitBound st pid base key n =
+  let k = emitSchemaConstStr st key
+  let v = emitSchemaConstInt st n
+  emitSchemaCall st pid "withIntConstraint" [k, v, base] ""
+
+fn projectComparison :
+  FnState -> Int -> @typ.CheckedPkg -> @typ.Ty -> Int -> @syn.BinOp -> @syn.Expr -> Int -> Bool -> Int with { Mut }
+fn projectComparison st pid owner ty base op subject n reverse =
+  let key =
+    match op with
+      | @syn.OpLt -> if reverse then "exclusiveMinimum" else "exclusiveMaximum"
+      | @syn.OpLe -> if reverse then "minimum" else "maximum"
+      | @syn.OpGt -> if reverse then "exclusiveMaximum" else "exclusiveMinimum"
+      | @syn.OpGe -> if reverse then "maximum" else "minimum"
+      | @syn.OpEq -> "equal"
+      | _ -> ""
+  if key == "" then base
+  else if schemaIntBase ty && schemaSelf subject && key != "equal" then emitBound st pid base key n
+  else
+    match (ty, subject) with
+      | (@typ.TString, @syn.EApp callee args _) ->
+        if n < 0 || @list.len args != 1 || not (schemaSelf (@list.getOr args 0 subject)) ||
+          not (validationCall st.ctx.ws owner callee "utf8Length") then base
+        else if key == "minimum" then emitBound st pid base "minLength" n
+        else if key == "maximum" then emitBound st pid base "maxLength" n
+        else if key == "exclusiveMinimum" && n < 9223372036854775807 then emitBound st pid base "minLength" (n + 1)
+        else if key == "exclusiveMaximum" && n > 0 then emitBound st pid base "maxLength" (n - 1)
+        else if key == "equal" then emitBound st pid (emitBound st pid base "minLength" n) "maxLength" n
+        else base
+      | _ -> base
+
+fn patternLiteral : Int -> Bool
+fn patternLiteral c =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 32 || c == 95
+
+-- Only positive ASCII classes/ranges, literals, anchors and simple quantifiers.
+fn portablePattern : String -> Int -> Bool -> Bool
+fn portablePattern s i canRepeat =
+  let n = @str.len s
+  if i >= n then true
+  else
+    let c = @str.byteAtOr s i (-1)
+    if c == 94 && i == 0 then portablePattern s (i + 1) false
+    else if c == 36 then i == n - 1
+    else if patternLiteral c || c == 45 then portablePattern s (i + 1) true
+    else if (c == 43 || c == 42 || c == 63) && canRepeat then portablePattern s (i + 1) false
+    else if c == 91 then portableClass s (i + 1) false
+    else false
+
+fn portableClass : String -> Int -> Bool -> Bool
+fn portableClass s i seen =
+  let c = @str.byteAtOr s i (-1)
+  if c == 93 && seen then portablePattern s (i + 1) true
+  else if not (patternLiteral c) then false
+  else if @str.byteAtOr s (i + 1) (-1) == 45 then
+    let hi = @str.byteAtOr s (i + 2) (-1)
+    if patternLiteral hi && hi >= c then portableClass s (i + 3) true else false
+  else portableClass s (i + 1) true
+
+fn projectPredicate :
+  FnState -> Int -> @typ.CheckedPkg -> @typ.Ty -> Int -> @syn.Expr -> Int with { Mut }
+fn projectPredicate st pid owner ty base expr =
+  match expr with
+    | @syn.EBinary @syn.OpAnd a b _ ->
+      let left = projectPredicate st pid owner ty base a
+      projectPredicate st pid owner ty left b
+    | @syn.EBinary op a b _ ->
+      match schemaIntLiteral b with
+        | Some n -> projectComparison st pid owner ty base op a n false
+        | None ->
+          match schemaIntLiteral a with
+            | Some n -> projectComparison st pid owner ty base op b n true
+            | None -> base
+    | @syn.EApp callee args _ ->
+      if @list.len args == 1 && validationCall st.ctx.ws owner callee "isEmail" && schemaSelf (@list.getOr args 0 expr) then
+        let format = emitSchemaConstStr st "email"
+        emitSchemaCall st pid "withFormat" [format, base] ""
+      else if @list.len args == 2 && validationCall st.ctx.ws owner callee "matchesPattern" && schemaSelf (@list.getOr args 1 expr) then
+        match @list.getOr args 0 expr with
+          | @syn.EStr s _ ->
+            if @str.len s <= 1024 && portablePattern s 0 false then
+              let pattern = emitSchemaConstStr st s
+              emitSchemaCall st pid "withPattern" [pattern, base] ""
+            else base
+          | _ -> base
+      else base
+    | _ -> base
+
+fn emitRefinedSchema : FnState -> Int -> @typ.CheckedPkg -> @typ.RefinementInfo -> String -> Int ! [IoError] with { Mut }
+fn emitRefinedSchema st pid owner refi env =
+  let base = emitSchemaForTy st pid refi.baseTy env
+  let decode = makeFnWrapperClosure st (decodeSymbol owner.pkgId refi.id.name) 1
+  let checked = emitSchemaCall st pid "makeRefinementSchema" [base, decode] env
+  let schemaPkg = requireLowerPkg st.ctx pid
+  if @map.has schemaPkg.fns "withIntConstraint" then
+    projectPredicate st pid owner refi.baseTy checked refi.predicate
+  else checked

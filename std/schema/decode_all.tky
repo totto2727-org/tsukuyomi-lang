@@ -1,0 +1,165 @@
+-- The error budget belongs to the entire input, including nested containers.
+pub fn decodeErrorParts : DecodeError -> (String, String)
+pub fn decodeErrorParts err =
+  (raise err) |> catch | DecodeError { path, message } -> (path, message)
+
+fn errorLimit : Int -> Int
+fn errorLimit n = if n < 1 then 1 else if n > 100 then 100 else n
+
+fn takeErrors : List DecodeError -> Int -> Int -> MutableArray DecodeError -> List DecodeError with { Mut }
+fn takeErrors errors n i out =
+  if i < 0 || i >= n || i >= @list.len errors then @mutableArray.toList out
+  else
+    let _ = @mutableArray.push out (@list.at errors i)
+    takeErrors errors n (i + 1) out
+
+fn invokeCollector : Schema a -> @json.JsonValue -> Int -> @result.Result a (List DecodeError)
+fn invokeCollector s j limit =
+  -- Bridge: the seed still constructs three-field schemas.
+  let _ = limit
+  (@result.Ok ((s.decodeJson) j))
+    |> catch | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+
+pub fn decodeAll : Schema a -> @json.JsonValue -> Int -> @result.Result a (List DecodeError)
+pub fn decodeAll s j maxErrors =
+  let limit = errorLimit maxErrors
+  match invokeCollector s j limit with
+    | @result.Ok value -> @result.Ok value
+    | @result.Err errors ->
+      if @list.len errors == 0 then
+        @result.Err [DecodeError { path = "$", message = "collector returned no diagnostics" }]
+      else if @list.len errors <= limit then @result.Err errors
+      else @result.Err (@mut.withLocalMut (\() -> takeErrors errors limit 0 (@mutableArray.new ())))
+
+pub fn decodeStringAll : Schema a -> String -> Int -> @result.Result a (List DecodeError)
+pub fn decodeStringAll s text maxErrors =
+  match @json.parse text with
+    | @result.Err message -> @result.Err [DecodeError { path = "$", message = message }]
+    | @result.Ok j -> decodeAll s j maxErrors
+
+-- Generated collectors keep successful values in Some until every sibling
+-- has finished. This private signal terminates traversal before unboxing.
+error StopCollect { errors : List DecodeError }
+
+fn addIssue : Array DecodeError -> Int -> DecodeError -> Array DecodeError ! [StopCollect]
+fn addIssue errors limit issue =
+  let next = @array.push errors issue
+  if @array.len next >= limit then raise (StopCollect { errors = @array.toList next })
+  else next
+
+fn appendIssues : Array DecodeError -> Int -> String -> List DecodeError -> Int -> Array DecodeError ! [StopCollect]
+fn appendIssues out limit segment errors i =
+  if i < 0 || i >= @list.len errors then out
+  else
+    let (path, message) = decodeErrorParts (@list.at errors i)
+    let next = addIssue out limit (DecodeError { path = prependPath segment path, message = message })
+    appendIssues next limit segment errors (i + 1)
+
+fn collectChild : Array DecodeError -> Int -> String -> Schema a -> @json.JsonValue -> (Array DecodeError, @option.Option a) ! [StopCollect]
+fn collectChild out limit segment s j =
+  match decodeAll s j (limit - @array.len out) with
+    | @result.Ok v -> (out, @option.Some v)
+    | @result.Err errors -> (appendIssues out limit segment errors 0, @option.None)
+
+pub fn finishCollect : Array DecodeError -> Unit ! [StopCollect]
+pub fn finishCollect out =
+  if @array.len out > 0 then raise (StopCollect { errors = @array.toList out })
+  else ()
+
+fn unknownLoop : Array DecodeError -> Int -> List String -> List String -> Int -> Array DecodeError ! [StopCollect]
+fn unknownLoop out limit allowed keys i =
+  if i < 0 || i >= @list.len keys then out
+  else
+    let k = @list.at keys i
+    let next =
+      if strListContains allowed k 0 (@list.len allowed) then out
+      else addIssue out limit (DecodeError { path = "$." ++ k, message = "unknown field " ++ k })
+    unknownLoop next limit allowed keys (i + 1)
+
+pub fn collectUnknown : Map String @json.JsonValue -> List String -> Int -> Array DecodeError ! [StopCollect]
+pub fn collectUnknown obj allowed limit = unknownLoop (@array.empty ()) limit allowed (@map.keys obj) 0
+
+pub fn collectRequired : Array DecodeError -> Int -> String -> Schema a -> Map String @json.JsonValue -> (Array DecodeError, @option.Option a) ! [StopCollect]
+pub fn collectRequired out limit key s obj =
+  if @map.has obj key then collectChild out limit ("." ++ key) s (@map.getOr obj key @json.JNull)
+  else
+    let next = addIssue out limit (DecodeError { path = "$." ++ key, message = "missing required field" })
+    (next, @option.None)
+
+pub fn collectOption : Array DecodeError -> Int -> String -> Schema a -> Map String @json.JsonValue -> (Array DecodeError, @option.Option (@option.Option a)) ! [StopCollect]
+pub fn collectOption out limit key s obj =
+  if @map.has obj key then
+    let (next, opt) = collectRequired out limit key s obj
+    (next, @option.Some opt)
+  else (out, @option.Some @option.None)
+
+pub fn collectNullish : Array DecodeError -> Int -> String -> Schema a -> Map String @json.JsonValue -> (Array DecodeError, @option.Option (@nullish.Nullish a)) ! [StopCollect]
+pub fn collectNullish out limit key s obj =
+  match @map.getOr obj key @json.JNull with
+    | @json.JNull -> (out, @option.Some @nullish.Nullish)
+    | j ->
+      let (next, opt) = collectChild out limit ("." ++ key) s j
+      match opt with
+        | @option.Some value -> (next, @option.Some (@nullish.Present value))
+        | @option.None -> (next, @option.None)
+
+pub fn collectValues : Array DecodeError -> Map String @json.JsonValue -> Int -> Array @json.JsonValue ! [StopCollect]
+pub fn collectValues out obj n =
+  expectValuesArray obj n
+    |> catch
+      | DecodeError { path, message } ->
+        raise (StopCollect { errors = @array.toList (@array.push out (DecodeError { path = path, message = message })) })
+
+pub fn collectTuple : Array DecodeError -> Int -> Int -> Schema a -> Array @json.JsonValue -> (Array DecodeError, @option.Option a) ! [StopCollect]
+pub fn collectTuple out limit i s arr =
+  collectChild out limit (".values[" ++ @int.toString i ++ "]") s (@array.getOr arr i @json.JNull)
+
+pub fn runCollection :
+  (@json.JsonValue -> Int -> a ! [StopCollect, DecodeError]) ->
+  @json.JsonValue -> Int -> @result.Result a (List DecodeError)
+pub fn runCollection collect j limit =
+  (@result.Ok (collect j limit))
+    |> catch
+      | StopCollect { errors } -> @result.Err errors
+      | DecodeError { path, message } -> @result.Err [DecodeError { path = path, message = message }]
+
+fn collectElements : Array DecodeError -> Int -> Schema a -> Array @json.JsonValue -> Int -> MutableArray a -> Unit ! [StopCollect] with { Mut }
+fn collectElements out limit s arr i values =
+  if i < 0 || i >= @array.len arr then finishCollect out
+  else
+    let (next, opt) = collectChild out limit ("[" ++ @int.toString i ++ "]") s (@array.at arr i)
+    let _ =
+      match opt with
+        | @option.Some v -> @mutableArray.push values v
+        | @option.None -> ()
+    collectElements next limit s arr (i + 1) values
+
+pub fn collectArray : Schema a -> @json.JsonValue -> Int -> Array a ! [StopCollect, DecodeError]
+pub fn collectArray inner j limit =
+  match j with
+    | @json.JArray arr ->
+      @mut.withLocalMut (\() ->
+        let values = @mutableArray.new ()
+        let _ = collectElements (@array.empty ()) limit inner arr 0 values
+        @mutableArray.toArray values)
+    | _ -> raise (DecodeError { path = "$", message = "expected array" })
+
+fn collectEntries : Array DecodeError -> Int -> Schema a -> Map String @json.JsonValue -> List String -> Int -> MutableMap String a -> Unit ! [StopCollect] with { Mut }
+fn collectEntries out limit s obj keys i values =
+  if i < 0 || i >= @list.len keys then finishCollect out
+  else
+    let k = @list.at keys i
+    let (next, opt) = collectRequired out limit k s obj
+    let _ =
+      match opt with
+        | @option.Some v -> @mutableMap.set values k v
+        | @option.None -> ()
+    collectEntries next limit s obj keys (i + 1) values
+
+pub fn collectMap : Schema a -> @json.JsonValue -> Int -> Map String a ! [StopCollect, DecodeError]
+pub fn collectMap inner j limit =
+  let obj = expectObject j
+  @mut.withLocalMut (\() ->
+    let values = @mutableMap.new ()
+    let _ = collectEntries (@array.empty ()) limit inner obj (@map.keys obj) 0 values
+    @mutableMap.toMap values)

@@ -143,7 +143,7 @@ fn dummyDef : Unit -> @typ.DefId
 fn dummyDef () = @typ.DefId { pkg = -2, name = "" }
 
 fn dummyRec : Unit -> @typ.RecordInfo with { Mut }
-fn dummyRec () = @typ.RecordInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [], fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), derivesSchema = false, isFiberLocal = false, span = dummySpan () }
+fn dummyRec () = @typ.RecordInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [], fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, isFiberLocal = false, span = dummySpan () }
 
 fn dummyErr : Unit -> @typ.ErrorInfo with { Mut }
 fn dummyErr () = @typ.ErrorInfo { id = dummyDef (), name = "", vis = @syn.VisPrivate, tag = 0, fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = dummySpan () }
@@ -400,6 +400,34 @@ fn anonFieldsMatchOrder : List @syn.FieldInit -> List String -> Bool
 fn anonFieldsMatchOrder fs order =
   let n = @list.len order
   n > 0 && @list.len fs == n && allOrderNamesPresent order fs 0 n
+
+-- Match the same result positions as checkLayerExprWithCap. An anonymous
+-- argument inside an operation still has the canonical field order, even
+-- when its keys happen to be identical to the capability's operations.
+fn isOpTableResult : @syn.Expr -> @syn.Span -> Bool
+fn isOpTableResult expr target =
+  match expr with
+    | @syn.EAnonRecord _ sp -> sp.line == target.line && sp.col == target.col && sp.file == target.file
+    | @syn.EBlock stmts _ ->
+      let last = @list.len stmts - 1
+      if last < 0 || last >= @list.len stmts then false
+      else
+        match @list.at stmts last with
+          | @syn.StmtExpr e -> isOpTableResult e target
+          | _ -> false
+    | _ -> false
+
+fn isLayerOpTable : FnState -> @syn.Span -> Bool ! [IoError] with { Mut }
+fn isLayerOpTable st sp =
+  let pkg = requireLowerPkg st.ctx st.pkgId
+  @list.fold (\found name ->
+    if found then true
+    else
+      match (@map.getOr pkg.layers name (dummyLayer ())).kind with
+        | @syn.LayerEffect body -> isOpTableResult body sp
+        | @syn.LayerScoped _ _ (@syn.ELam _ body _) -> isOpTableResult body sp
+        | _ -> false
+  ) false pkg.layerNames
 
 fn lookupParamMir : List String -> List MirType -> Int -> Int -> String -> MirType
 fn lookupParamMir ps args i n target =
@@ -901,6 +929,8 @@ fn inferExprType st expr =
           if op == "decode" && @map.has pkg.refinements q.name then
             let refi = @map.getOr pkg.refinements q.name (dummyRefi ())
             MtFn (tyToMirType refi.baseTy)
+          else if op == "decode" && @typ.hasRecordWhere (@map.getOr pkg.records q.name (dummyRec ())) then
+            MtFn (MtNamed pid q.name)
           else if @map.has pkg.caps q.name then
             let cap = @map.getOr pkg.caps q.name (dummyCap ())
             let opIdx = @map.getOr cap.opIndex op (-1)
@@ -1645,7 +1675,7 @@ fn lowerExpr st expr envVar =
     | @syn.ECapOp q op _ ->
       let pid = resolvePkg st q.alias
       let pkg = requireLowerPkg st.ctx pid
-      if op == "decode" && @map.has pkg.refinements q.name then
+      if op == "decode" && (@map.has pkg.refinements q.name || @typ.hasRecordWhere (@map.getOr pkg.records q.name (dummyRec ()))) then
         makeFnWrapperClosure st (decodeSymbol pid q.name) 1
       else if op == "schema" && (@map.has pkg.records q.name || @map.has pkg.adts q.name || @map.has pkg.refinements q.name) then
         let d = allocLocal st
@@ -1678,9 +1708,9 @@ fn lowerExpr st expr envVar =
       let _ = emit st (MMakeList d bls)
       d
     | @syn.ERecordLit q fields sp -> lowerRecordOrErrorLit st q fields sp envVar
-    | @syn.EAnonRecord fields _ ->
+    | @syn.EAnonRecord fields sp ->
       let fls =
-        if anonFieldsMatchOrder fields st.activeCapOpOrder then
+        if anonFieldsMatchOrder fields st.activeCapOpOrder && isLayerOpTable st sp then
           lowerOrderedFields st st.activeCapOpOrder 0 (@list.len st.activeCapOpOrder) fields envVar (@mutableArray.new ())
         else
           let sorted = sortAnonFieldInits fields
@@ -1886,6 +1916,7 @@ fn lowerRecordOrErrorLit st q fields sp envVar =
       let pkg = requireLowerPkg st.ctx pid
       if @map.has pkg.records q.name then
         let rec = @map.getOr pkg.records q.name (dummyRec ())
+        let _ = if @typ.hasRecordWhere rec then raise (IoError { message = "unchecked record literal: " ++ q.name }) else ()
         let fls = lowerOrderedFields st rec.fieldNames 0 (@list.len rec.fieldNames) fields envVar (@mutableArray.new ())
         let bfls = ensureBoxedSimdList st fls 0 (@list.len fls) (@mutableArray.new ())
         let d = allocLocal st
@@ -2029,7 +2060,7 @@ fn lowerFieldAccess st target fname envVar =
           | MtApplied rpid rname _ -> lookupFieldIndex st.ctx rpid rname fname
           | MtAnonRecord fields ->
             let (fidx, _) = findMirAnonField fields fname 0 (@list.len fields)
-            if fidx >= 0 then fidx else findFieldIndexFallbackForState st fname
+            if fidx >= 0 then fidx else raise (IoError { message = "unknown anonymous field: " ++ fname })
           | _ -> findFieldIndexFallbackForState st fname
     let d = allocLocal st
     let _ = emit st (MBoxGet d tl idx)
@@ -2123,7 +2154,7 @@ fn lowerApp st callee args envVar =
       else
         let pid = resolvePkg st cap.alias
         let pkg = requireLowerPkg st.ctx pid
-        if op == "decode" && @map.has pkg.refinements cap.name then
+        if op == "decode" && (@map.has pkg.refinements cap.name || @typ.hasRecordWhere (@map.getOr pkg.records cap.name (dummyRec ()))) then
           let argLocals = lowerExprList st args 0 (@list.len args) envVar (@mutableArray.new ())
           let d = allocLocal st
           let _ = emit st (MCallDirect d (decodeSymbol pid cap.name) argLocals envVar)
@@ -3872,6 +3903,72 @@ fn collectPkgForeigns ctx pkg names i n =
           registerNativeForeign ctx symbol ff
     collectPkgForeigns ctx pkg names (i + 1) n
 
+-- Anonymous records use name order, nominal records use declaration order.
+fn recordResultFields : FnState -> Int -> List String -> List (String, MirType) -> Int -> MutableArray Int -> List Int ! [IoError] with { Mut }
+fn recordResultFields st raw names layout i fields =
+  if i < 0 || i >= @list.len names then @mutableArray.toList fields
+  else
+    let name = @list.at names i
+    let (idx, _) = findMirAnonField layout name 0 (@list.len layout)
+    if idx < 0 then raise (IoError { message = "missing record input field: " ++ name })
+    else
+      let v = allocLocal st
+      let _ = emit st (MBoxGet v raw idx)
+      let _ = @mutableArray.push fields v
+      recordResultFields st raw names layout (i + 1) fields
+
+fn lowerOneDecoder : LowerCtx -> @typ.CheckedPkg -> String -> @typ.Ty -> @syn.Expr -> @syn.Span -> Option @typ.RecordInfo -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
+fn lowerOneDecoder ctx pkg rname rawTy predicate sp recOpt out =
+  let st = newSchemaFnState ctx pkg false
+  let _ = @mutableMap.set st.vars "self" (PParam 0)
+  let _ = @mutableMap.set st.varTys "self" (tyToMirType rawTy)
+  let _ = emit st MSafepoint
+  let _ = emitLineCov st sp
+  let predL = lowerExpr st predicate ""
+  let okSub = subState st (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
+  let okVal = allocLocal okSub
+  let _ =
+    match recOpt with
+      | None -> emit okSub (MAssignCopy okVal (PParam 0))
+      | Some rec ->
+        let fields = @typ.recordInputFields rec
+        let layout = namedTyListToMir fields 0 (@list.len fields) (@mutableArray.new ())
+        let raw = allocLocal okSub
+        let _ = emit okSub (MAssignCopy raw (PParam 0))
+        let values = recordResultFields okSub raw rec.fieldNames layout 0 (@mutableArray.new ())
+        emit okSub (MMakeBox okVal 2 0 values)
+  let errSub = subState st (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
+  let msgL = allocLocal errSub
+  let _ = emit errSub (MConstStr msgL ("refinement check failed for `" ++ rname ++ "`"))
+  let errL = allocLocal errSub
+  let _ = emit errSub (MMakeBox errL 8 (@typ.builtinErrTag "RefinementError") [msgL])
+  let _ = emit errSub (MRaise errL)
+  let unitL = allocLocal errSub
+  let _ = emit errSub (MConstUnit unitL)
+  let dst = allocLocal st
+  let _ = emit st (MIf predL (@mutableArray.toList okSub.stmts) (@mutableArray.toList errSub.stmts) dst okVal unitL)
+  let decSym = decodeSymbol pkg.pkgId rname
+  @mutableArray.push out (MirFn {
+    symbol = decSym,
+    paramCount = 1,
+    localsCount = @ref.get st.nextLocal,
+    body = @mutableArray.toList st.stmts,
+    retLocal = dst,
+    simdLocalTys = collectSimdLocalTys st
+  })
+
+-- Only scalar refinements are eligible for PGO's identity-copy rewrite.
+fn lowerRecordDecoders : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
+fn lowerRecordDecoders ctx pkg names i out =
+  if i < 0 || i >= @list.len names then ()
+  else
+    let rec = @map.getOr pkg.records (@list.at names i) (dummyRec ())
+    let _ =
+      match rec.whereClause with
+        | None -> ()
+        | Some w -> lowerOneDecoder ctx pkg rec.name (@typ.recordInputTy rec) w.predicate w.whereSpan (Some rec) out
+    lowerRecordDecoders ctx pkg names (i + 1) out
+
 fn lowerPkgRefinements : LowerCtx -> @typ.CheckedPkg -> List String -> Int -> Int -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
 fn lowerPkgRefinements ctx pkg names i n out =
   if i < 0 || i >= n || i >= @list.len names then
@@ -3879,38 +3976,7 @@ fn lowerPkgRefinements ctx pkg names i n out =
   else
     let rname = @list.at names i
     let refi = @map.getOr pkg.refinements rname (dummyRefi ())
-    let vars = @mutableMap.new ()
-    let _ = @mutableMap.set vars "self" (PParam 0)
-    let st = FnState {
-      ctx = ctx,
-      pkgId = pkg.pkgId,
-      imports = pkg.imports,
-      isClosure = false,
-      activeCapOpOrder = [],
-      nextLocal = @ref.new 0,
-      stmts = @mutableArray.new (),
-      vars = vars,
-      varTys = @mutableMap.new (),
-      typeEnv = @mutableMap.new (),
-      simdLocals = @mutableMap.new (),
-      paramSimdTys = []
-    }
-    let _ = emit st MSafepoint
-    let _ = emitLineCov st refi.span
-    let predL = lowerExpr st refi.predicate ""
-    let okSub = subState st (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
-    let okVal = allocLocal okSub
-    let _ = emit okSub (MAssignCopy okVal (PParam 0))
-    let errSub = subState st (@mutableArray.new ()) (@mutableMap.new ()) (@mutableMap.new ())
-    let msgL = allocLocal errSub
-    let _ = emit errSub (MConstStr msgL ("refinement check failed for `" ++ rname ++ "`"))
-    let errL = allocLocal errSub
-    let _ = emit errSub (MMakeBox errL 8 900001 [msgL])
-    let _ = emit errSub (MRaise errL)
-    let unitL = allocLocal errSub
-    let _ = emit errSub (MConstUnit unitL)
-    let dst = allocLocal st
-    let _ = emit st (MIf predL (@mutableArray.toList okSub.stmts) (@mutableArray.toList errSub.stmts) dst okVal unitL)
+    let _ = lowerOneDecoder ctx pkg rname refi.baseTy refi.predicate refi.span None out
     let decSym = decodeSymbol pkg.pkgId rname
     let (hasPred, predProp) = @prove.lookupRefinementPredicate ctx.ws refi.id (@prove.linVar "self")
     let _ = @mutableArray.push ctx.refiDecoders (MirRefiDecoderInfo {
@@ -3919,14 +3985,6 @@ fn lowerPkgRefinements ctx pkg names i n out =
       name = rname,
       predicate = predProp,
       hasPredicate = hasPred
-    })
-    let _ = @mutableArray.push out (MirFn {
-      symbol = decSym,
-      paramCount = 1,
-      localsCount = @ref.get st.nextLocal,
-      body = @mutableArray.toList st.stmts,
-      retLocal = dst,
-      simdLocalTys = collectSimdLocalTys st
     })
     lowerPkgRefinements ctx pkg names (i + 1) n out
 
@@ -4235,6 +4293,7 @@ fn lowerPackages ctx pkgs i n fns cSrcs nLibs entry =
       else ()
     let _ = collectPkgForeigns ctx pkg pkg.foreignFnNames 0 (@list.len pkg.foreignFnNames)
     let _ = lowerPkgRefinements ctx pkg pkg.refinementNames 0 (@list.len pkg.refinementNames) fns
+    let _ = lowerRecordDecoders ctx pkg (@map.keys pkg.records) 0 fns
     let _ = lowerPkgSchemas ctx pkg fns
     let _ = lowerPkgLayers ctx pkg pkg.layerNames 0 (@list.len pkg.layerNames) fns
     let _ = lowerPkgImpls ctx pkg pkg.implNames 0 (@list.len pkg.implNames) fns
@@ -4484,6 +4543,7 @@ pub fn lowerPackageWithBridges ws pkg wsHasMain mainDirectImports accumFastFns b
         let _ = copyIntKeys bs.kotlinIds (@mutableMap.keys bs.kotlinIds) 0 (@list.len (@mutableMap.keys bs.kotlinIds)) ctx.kotlinForeignIds
         collectUnitNativeForeigns ctx pkg pkg.foreignFnNames 0
   let _ = lowerPkgRefinements ctx pkg pkg.refinementNames 0 (@list.len pkg.refinementNames) allFnsVec
+  let _ = lowerRecordDecoders ctx pkg (@map.keys pkg.records) 0 allFnsVec
   let _ = lowerPkgSchemas ctx pkg allFnsVec
   let _ = lowerPkgLayers ctx pkg pkg.layerNames 0 (@list.len pkg.layerNames) allFnsVec
   let _ = lowerPkgImpls ctx pkg pkg.implNames 0 (@list.len pkg.implNames) allFnsVec

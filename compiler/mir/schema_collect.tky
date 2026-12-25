@@ -1,0 +1,82 @@
+-- Bridge: only std/schema with the fourth field has a collection closure.
+fn schemaHasCollector : FnState -> Int -> Bool ! [IoError] with { Mut }
+fn schemaHasCollector st pid =
+  let pkg = requireLowerPkg st.ctx pid
+  let rec = @map.getOr pkg.records "Schema" (dummyRec ())
+  if @list.len rec.fieldNames == 3 then false
+  else if @list.len rec.fieldNames == 4 && @map.getOr rec.fieldIndex "collect" (-1) == 3 then true
+  else raise (IoError { message = "invalid std/schema.Schema layout" })
+
+fn schemaSlot : FnState -> Int -> Int -> Int with { Mut }
+fn schemaSlot st box index =
+  let value = allocLocal st
+  let _ = emit st (MBoxGet value box index)
+  value
+
+-- The runtime raises StopCollect on budget exhaustion, before the next
+-- schema can be constructed. No optional payload is read until finishCollect.
+fn collectSchemaFields :
+  FnState -> Int -> Int -> Int -> Int -> List String -> List @typ.Ty ->
+  Bool -> Int -> MutableArray Int -> Int ! [IoError] with { Mut }
+fn collectSchemaFields st pid src limit errors names tys tuple i slots =
+  if i < 0 || i >= @list.len tys then errors
+  else
+    let ty = @list.at tys i
+    let (kind, inner) = classifyFieldKind st.ctx.ws ty
+    let key = if tuple then emitSchemaConstInt st i else emitSchemaConstStr st (@list.getOr names i "")
+    let codec = emitSchemaForTy st pid (if tuple || kind == 0 then ty else inner) ""
+    let helper =
+      if tuple then "collectTuple"
+      else if kind == 1 then "collectOption"
+      else if kind == 2 then "collectNullish"
+      else "collectRequired"
+    let pair = emitSchemaCall st pid helper [errors, limit, key, codec, src] ""
+    let _ = @mutableArray.push slots (schemaSlot st pair 1)
+    collectSchemaFields st pid src limit (schemaSlot st pair 0) names tys tuple (i + 1) slots
+
+fn unwrapCollected : FnState -> List Int -> Int -> MutableArray Int -> Unit with { Mut }
+fn unwrapCollected st slots i out =
+  if i < 0 || i >= @list.len slots then ()
+  else
+    let _ = @mutableArray.push out (schemaSlot st (@list.at slots i) 0)
+    unwrapCollected st slots (i + 1) out
+
+fn decodeSchemaFields :
+  FnState -> Int -> Int -> Int -> Int -> List String -> List @typ.Ty ->
+  Bool -> MutableArray Int -> Unit ! [IoError] with { Mut }
+fn decodeSchemaFields st pid obj allowed limit names tys tuple out =
+  let n = @list.len tys
+  if limit < 0 then
+    let _ = emitSchemaCall st pid "checkNoUnknownFields" [obj, allowed] ""
+    if tuple then
+      let len = emitSchemaConstInt st n
+      let arr = emitSchemaCall st pid "expectValuesArray" [obj, len] ""
+      let _ = emitTupleDecodeElems st pid tys 0 n arr "" out
+      ()
+    else emitDecodeFieldsIntoLocals st pid names tys 0 n obj "" out
+  else
+    let initial = emitSchemaCall st pid "collectUnknown" [obj, allowed, limit] ""
+    let src =
+      if tuple then
+        let len = emitSchemaConstInt st n
+        emitSchemaCall st pid "collectValues" [initial, obj, len] ""
+      else obj
+    let slots = @mutableArray.new ()
+    let errors = collectSchemaFields st pid src limit initial names tys tuple 0 slots
+    let _ = emitSchemaCall st pid "finishCollect" [errors] ""
+    unwrapCollected st (@mutableArray.toList slots) 0 out
+
+fn lowerSchemaImpl : @typ.CheckedPkg -> String -> MutableArray MirFn -> Unit ! [IoError] with { Mut }
+fn lowerSchemaImpl pkg name out =
+  let key = @typ.schemaImplKey name
+  if not (@map.has pkg.impls key) then ()
+  else
+    let imp = @map.getOr pkg.impls key (@typ.dummyImpl ())
+    if @list.len imp.methodSyms != 1 then raise (IoError { message = "missing Schema impl method for " ++ name })
+    else
+      let sym = @list.at imp.methodSyms 0
+      @mutableArray.push out (MirFn {
+        symbol = schemaSymbol pkg.pkgId name, paramCount = 0, localsCount = 2,
+        body = [MSafepoint, MConstUnit 0, MCallDirect 1 sym [0] ""],
+        retLocal = 1, simdLocalTys = []
+      })

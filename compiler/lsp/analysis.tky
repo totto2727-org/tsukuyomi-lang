@@ -423,7 +423,13 @@ pub fn extractSymbolAt text line0 col0 =
           ) else
             -- Check `Cap.op`
             let capStr = @str.sliceClamped line aStart aEnd
-            (true, SymRef { alias = "", name = capStr, member = word })
+            let qualifier =
+              if aStart >= 2 && @str.byteAtOr line (aStart - 1) (-1) == 46 then
+                let qStart = scanLeftIdent line (aStart - 1)
+                if qStart > 0 && @str.byteAtOr line (qStart - 1) (-1) == 64 then @str.sliceClamped line qStart (aStart - 1)
+                else ""
+              else ""
+            (true, SymRef { alias = qualifier, name = capStr, member = word })
         ) else if s0 >= 3 && @str.byteAtOr line (s0 - 1) (-1) == 58 && @str.byteAtOr line (s0 - 2) (-1) == 58 then (
           let cEnd = s0 - 2
           let cStart = scanLeftIdent line cEnd
@@ -547,6 +553,7 @@ fn formatExprBrief e =
     | @syn.EStr s _ -> "\"" ++ s ++ "\""
     | @syn.EUnit _ -> "()"
     | @syn.EVar q -> if @str.len q.alias > 0 then "@" ++ q.alias ++ "." ++ q.name else q.name
+    | @syn.EField inner field _ -> formatExprBrief inner ++ "." ++ field
     | @syn.EUnary op inner _ ->
       match op with
         | @syn.OpNeg -> "-" ++ formatExprBrief inner
@@ -722,6 +729,32 @@ fn resolveTargetPkg cache filePath sym =
       else
         (true, @list.at cache.checked.packages targetId)
 
+-- Reparse the current overlay so where/field jumps never use stale disk spans.
+fn predicateSymbol : @typ.CheckedPkg -> String -> String -> Int -> Int -> String -> (String, @syn.Span) with { Mut }
+fn predicateSymbol pkg filePath text line col member =
+  let parsed = @syn.parseSourceRecoverWithFile filePath text
+  let emptyRec = @typ.RecordInfo {
+    id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [],
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, isFiberLocal = false, span = dummySpan ()
+  }
+  @list.fold (\acc d ->
+    match d with
+      | @syn.DeclRecord _ name _ fields (Some w) _ _ _ ->
+        let start = w.whereSpan
+        let stop = w.endSpan
+        let after = line > start.line || (line == start.line && col >= start.col)
+        let before = line < stop.line || (line == stop.line && col < stop.col)
+        if not (after && before && @map.has pkg.records name) then acc
+        else
+          let rec = @map.getOr pkg.records name emptyRec
+          if member == "" then ("self : " ++ formatTyPretty (@typ.recordInputTy rec), start)
+          else
+            let idx = @map.getOr rec.fieldIndex member (-1)
+            if idx < 0 || idx >= @list.len fields || idx >= @list.len rec.fieldTys then acc
+            else ("self." ++ member ++ " : " ++ formatTyPretty (@list.at rec.fieldTys idx), (@list.at fields idx).span)
+      | _ -> acc
+  ) ("", dummySpan ()) parsed.moduleFile.decls
+
 pub fn hoverAt : AnalyzerState -> String -> Int -> Int -> (Bool, String) ! [IoError] with { Fs, Env, Mut, Async }
 pub fn hoverAt st filePath line0 col0 =
   let cache = ensureCache st filePath
@@ -731,6 +764,9 @@ pub fn hoverAt st filePath line0 col0 =
   else
     let (okPkg, pkg) = resolveTargetPkg cache filePath sym
     if not okPkg then (false, "")
+    else if sym.name == "self" && sym.alias == "" then
+      let (desc, _) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
+      if desc == "" then (false, "") else (true, "```tsukuyomi\n" ++ desc ++ "\n```")
     else if @map.has pkg.fns sym.name then (
       let dummyF = @typ.FnInfo {
         name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit,
@@ -778,7 +814,7 @@ pub fn hoverAt st filePath line0 col0 =
     ) else if @map.has pkg.records sym.name then (
       let dummyRec = @typ.RecordInfo {
         id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [],
-        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), derivesSchema = false, isFiberLocal = false, span = dummySpan ()
+        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, isFiberLocal = false, span = dummySpan ()
       }
       let rec = @map.getOr pkg.records sym.name dummyRec
       let deriv = if rec.derivesSchema then " deriving (Schema)" else ""
@@ -786,7 +822,14 @@ pub fn hoverAt st filePath line0 col0 =
         match rec.vis with
           | @syn.VisPub -> "\n\n*(opaque `pub` record)*"
           | _ -> ""
-      (true, "```tsukuyomi\n" ++ formatVis rec.vis ++ " record " ++ rec.name ++ deriv ++ "\n```" ++ note)
+      let title = @list.fold (\s param -> s ++ " " ++ param) rec.name rec.typeParams
+      let (pred, decoder) =
+        match rec.whereClause with
+          | Some w ->
+            if note != "" && sym.alias != "" then ("", "")
+            else (" where " ++ formatExprBrief w.predicate, "\n" ++ rec.name ++ ".decode : " ++ formatTyPretty (@typ.recordInputTy rec) ++ " -> " ++ title ++ " ! [RefinementError] with {}")
+          | None -> ("", "")
+      (true, "```tsukuyomi\n" ++ formatVis rec.vis ++ " record " ++ title ++ pred ++ deriv ++ decoder ++ "\n```" ++ note)
     ) else if @map.has pkg.adts sym.name then (
       let dummyA = @typ.AdtInfo {
         id = dummyDef (), vis = @syn.VisPrivate, typeParams = [], variants = [], derivesSchema = false, isFiberLocal = false, span = dummySpan ()
@@ -831,6 +874,9 @@ pub fn definitionAt st filePath line0 col0 =
   else
     let (okPkg, pkg) = resolveTargetPkg cache filePath sym
     if not okPkg then noDef
+    else if sym.name == "self" && sym.alias == "" then
+      let (desc, sp) = predicateSymbol pkg filePath text (line0 + 1) (col0 + 1) sym.member
+      if desc == "" then noDef else spanToDefLoc sp cache
     else if @map.has pkg.fns sym.name then (
       let dummyF = @typ.FnInfo {
         name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit,
@@ -864,7 +910,7 @@ pub fn definitionAt st filePath line0 col0 =
     ) else if @map.has pkg.records sym.name then (
       let dummyRec = @typ.RecordInfo {
         id = dummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [],
-        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), derivesSchema = false, isFiberLocal = false, span = dummySpan ()
+        fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), whereClause = None, derivesSchema = false, isFiberLocal = false, span = dummySpan ()
       }
       spanToDefLoc (@map.getOr pkg.records sym.name dummyRec).span cache
     ) else if @map.has pkg.adts sym.name then (
