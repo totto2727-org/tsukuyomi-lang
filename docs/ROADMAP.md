@@ -190,19 +190,30 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 - **Trade-offs / Risks:** Binary complex division, overflow/underflow scaling, and signed-zero branch cuts around `±Infinity` and `NaN` require careful cross-backend differential verification on C11 and Wasm.
 - **Re-evaluation Trigger:** FFT, audio/DSP, control-theory, or numerical-simulation packages where `BigDecimal`-backed complex arithmetic becomes a performance bottleneck.
 
-## 17. Zero-Allocation `Result`-Style Fast Calling Convention for Capability-Free Fallible Functions
+## 17. Capability-free fallible calls (implemented subset, Item 409)
 
-- **Summary:** Lift the `compiler/mir/lower.tky` (`isPureEffects`) restriction (currently `errors == 0 && caps == 0`) so capability-free fallible functions (`A -> B ! [E]`, i.e., `caps == 0 && errors > 0`) lower internally to a zero-allocation, unboxed multi-value calling convention (2-register value plus error tag/payload, `Result`-equivalent) without passing an Effect capability environment (`MirFnParamRetMeta`), while keeping dead-code elimination (DCE) and SIMD autovectorization fail-closed whenever `MRaise` may occur. Implements Target 1 of the [Zero-Cost Effect Abstraction (Effect Optimization Boundary Principle)](DECISIONS.md#zero-cost-effect-abstraction-effect-optimization-boundary-principle).
-- **Why Deferred:** Keeping initial fast-call lowering strictly limited to total pure functions (`errors == 0 && caps == 0`) stabilized MIR lowering and cross-backend ABI parity across C11 and Wasm before extending multi-value error returns.
-- **Trade-offs / Risks:** Multi-value error-return ABIs must preserve exact Perceus RC ownership transfers on both normal and `MRaise` paths across C11 and Wasm (`wasm-jspi` / `wasm-cm`), and must never allow DCE or SIMD autovectorization to hoist, drop, or reorder a reachable `MRaise`.
-- **Re-evaluation Trigger:** Profiling showing error-only Effect call overhead in hot parsing, numeric, or validation loops (`std/json`, `std/math`, `std/binary`, CLI tools) where capability-free `! [E]` functions dominate frame setup or heap-boxing traffic.
+C11 and Wasm (JSPI and CM) now use environment-free workers for eligible
+capability-free functions that can raise. C11 returns a 16-byte result.
+Wasm returns the value plus an error tag and payload. The convention allocates
+no result wrapper. User-created values and error records can still allocate.
+Perceus transfers ownership on both exits. Reachable raises remain barriers
+to elimination and automatic vectorization.
 
-## 18. Static `Layer` Devirtualization & Inlining + Post-Inline Automatic Side-Effect Analysis
+Generic boxed signatures, fallible SIMD returns, unsupported bodies and
+calls requiring a capability environment retain the ordinary ABI. See the
+[effect optimization boundary](DECISIONS.md#zero-cost-effect-abstraction-effect-optimization-boundary-principle).
 
-- **Summary:** Under `--release` whole-program compilation (without adding new surface syntax or user-written Capability annotations), when `main` or a `provide` scope resolves to a single concrete `Layer`, eliminate Capability op-table (vtable) passing and indirect dispatch by rewriting capability operation calls to direct calls and inlining small operation bodies. Post-inlining, existing MIR side-effect, DCE, and constant-folding analyses automatically inspect the inlined body (distinguishing empty `NoopTracer` or constant-returning `Config` from concrete `foreign` I/O or shared mutable operations) to eliminate no-ops and constant-fold safely—directly accelerating `std/http_server` handlers carrying `with { Tracer, Metrics, TimeSource }`. Implements Target 2 of the [Zero-Cost Effect Abstraction (Effect Optimization Boundary Principle)](DECISIONS.md#zero-cost-effect-abstraction-effect-optimization-boundary-principle).
-- **Why Deferred:** Whole-program `Layer` specialization should remain cleanly separated from separate incremental `dev` compilation and runtime-branching `Layer` selection until differential tests verify semantic parity across backends.
-- **Trade-offs / Risks:** Unsound devirtualization across runtime-branching `Layer` scopes or nested `provide` overrides would misroute capability calls, while overly aggressive inlining can inflate code size and `--release` C11/`wasm-opt` compile times.
-- **Re-evaluation Trigger:** `--release` server or service benchmarks showing measurable indirect-dispatch or no-op capability overhead in `std/http_server` or Effect-heavy handler pipelines.
+## 18. Static Layer specialization (implemented subset, Item 409)
+
+Whole-program `--release` compilation specializes a tail-position
+`provide` in a named function when a single closed Layer factory and a
+capture-free thunk are adjacent. The pass resolves operations by slot,
+inlines small supported bodies and leaves subsequent MIR passes to remove
+unused tables and simplify constants. Native foreign calls retain their order.
+
+Development builds, runtime selection, nested overrides, escaping operations,
+captures, non-tail scopes and bodies outside the inlining budget keep dynamic
+dispatch. General specialization of service graphs remains open.
 
 ## Implemented (Stage 1 — Item 343)
 
