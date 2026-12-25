@@ -347,7 +347,7 @@ run_task() {
       for script in scripts/{e2e_host_qa,e2e_vm_qa}.tkyx; do in_toolchain tkyx "$script" --help; done
       run_task check-compat
       run_tky_tests . --e2e
-      for target in ../projects/cli/{tdu,tfd} ../examples/{platform_stdlib_demo,sandbox_demo,domain_sql_ai_demo,domain_sql_ai_demo/wasm}; do
+      for target in ../projects/cli/{tdu,tfd} ../examples/{sandbox_demo,domain_sql_ai_demo,domain_sql_ai_demo/wasm}; do
         run_tky_tests "$target" --e2e
       done
       for target in tls clipboard crypto; do

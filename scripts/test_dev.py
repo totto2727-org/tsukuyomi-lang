@@ -328,7 +328,7 @@ fi
                 }))
             self.assertCountEqual([row for row in rows if row.startswith("test ") and " ci=" in row],
                                   [f"test --e2e --timings --no-sync {target} ci=" for target in targets])
-            self.assertEqual(sum("--features e2e" in row for row in rows), 2 if code == 0 else 0)
+            self.assertEqual(sum("--features e2e" in row for row in rows), 3 if code == 0 else 0)
             self.assertEqual(any("verify_foreign" in row for row in rows), code == 0)
         self.log.write_text("")
         rows = self.invoke("test-e2e", status=1, **env, MESSAGE="PERCEUS RC LEAK")

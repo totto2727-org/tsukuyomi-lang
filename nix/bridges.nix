@@ -54,8 +54,7 @@ let
         lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM"
         + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
       postPatch = lib.optionalString (name == "tky-wasmtime-bridge") ''
-        cp -R ${lib.cleanSource ../toolchain/crates/tky-crypto-bridge} ./crypto
-        substituteInPlace Cargo.toml --replace-fail '../tky-crypto-bridge' './crypto'
+        cp -R ${lib.cleanSource ../toolchain/crates/tky-crypto-bridge} ../tky-crypto-bridge
       '' + lib.optionalString embedded ''
         cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
         chmod -R u+w runtime
