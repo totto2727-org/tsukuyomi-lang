@@ -9,9 +9,11 @@ packs = { path = ".gen/packs" }
 
 [ael]
 ignore = [
-  "docs-site/**",
-  "editors/**",
+  "docs/site/**",
+  "projects/**",
   "examples/**",
   "scripts/**",
-  "vite.config.ts",
+  "toolchain/scripts/**",
+  "toolchain/tests/**",
+  "docs/compatibility/gen_compatibility_docs.tkyx",
 ]

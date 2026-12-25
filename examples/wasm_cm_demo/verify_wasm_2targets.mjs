@@ -10,7 +10,7 @@ import { Cause, Context, Effect, Exit, Layer, Result } from 'effect'
 
 const demoDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(demoDir, '../..')
-const tkyBin = process.env.TKY_BIN ?? path.join(repoRoot, '_build/bin/tky')
+const tkyBin = process.env.TKY_BIN ?? path.join(repoRoot, 'toolchain/_build/bin/tky')
 const wasmToolsBin = process.env.TKY_WASM_TOOLS ?? 'wasm-tools'
 const wasmtimeBin = process.env.TKY_WASMTIME ?? 'wasmtime'
 
@@ -43,16 +43,19 @@ function buildAndRunDriver() {
     fs.copyFileSync(path.join(demoDir, 'driver_main.tky'), path.join(stageDir, 'main.tky'))
 
     // Package discovery skips symlinked directories. Stage a self-contained workspace.
-    fs.cpSync(path.join(repoRoot, 'compiler'), path.join(stageDir, 'compiler'), {
+    fs.cpSync(path.join(repoRoot, 'toolchain/compiler'), path.join(stageDir, 'compiler'), {
       recursive: true,
       filter: (src) => path.basename(src) !== '_build',
     })
 
     const driverOut = path.join(stageDir, 'driver_bin')
+    const bridgeRuntime = path.join(repoRoot, 'toolchain/_build/bridges/lib/libtky_rt.a')
     const env = {
-      TKY_STD_DIR: path.join(repoRoot, 'std'),
-      TKY_RT_INCLUDE_DIR: process.env.TKY_RT_INCLUDE_DIR ?? path.join(repoRoot, 'crates/tky-runtime/csrc'),
-      TKY_RT_LIB_PATH: process.env.TKY_RT_LIB_PATH ?? path.join(repoRoot, 'target/release/libtky_rt.a'),
+      TKY_STD_DIR: path.join(repoRoot, 'toolchain/std'),
+      TKY_RT_INCLUDE_DIR: process.env.TKY_RT_INCLUDE_DIR ?? path.join(repoRoot, 'toolchain/crates/tky-runtime/csrc'),
+      TKY_RT_LIB_PATH:
+        process.env.TKY_RT_LIB_PATH ??
+        (fs.existsSync(bridgeRuntime) ? bridgeRuntime : path.join(repoRoot, 'toolchain/target/release/libtky_rt.a')),
     }
     runCmd(tkyBin, ['build', '--no-cache', '-o', driverOut, stageDir], 'build driver', env)
     const runRes = runCmd(driverOut, [demoDir], 'run driver', env)

@@ -88,7 +88,7 @@ examples/wasm_jspi_demo/_build/wasm/wasm_jspi_demo.d.ts
 Run a single-file `.tkyx` script through the Wasmtime self-host verifier:
 
 ```bash
-tkyx ./scripts/test_wasm_selfhost.tkyx
+(cd toolchain && tkyx ./scripts/test_wasm_selfhost.tkyx)
 ```
 
 Expected result:
@@ -116,13 +116,13 @@ PASS: tky.wasm compiled & executed multi-package project via Wasmtime with guest
 
 ### Work on the compiler
 
-From a checkout, run `nix develop` and then `bash scripts/dev.sh dev`. The shell provides dependencies and adds `_build/bin` to PATH. The script builds the current sources with the local compiler and reuses its cache. See [the development guide](nix/README.md) for the first CLI, isolated caches and checks.
+From a checkout, run `nix develop` and then `bash scripts/dev.sh dev`. The shell provides dependencies and adds `toolchain/_build/bin` to PATH. The script builds the current sources with the local compiler and reuses its cache. See [the development guide](nix/README.md) for the first CLI, isolated caches and checks.
 
 ### Run the distribution without installing
 
 ```bash
 nix run github:totto2727-org/tsukuyomi-lang -- --help
-nix run github:totto2727-org/tsukuyomi-lang#tkyx -- ./scripts/test_wasm_selfhost.tkyx
+(cd toolchain && nix run github:totto2727-org/tsukuyomi-lang#tkyx -- ./scripts/test_wasm_selfhost.tkyx)
 ```
 
 ### Install
@@ -150,7 +150,7 @@ The default package includes `tky`, `tkyx`, `wasm-opt`, `fslc`, `fslc-lsp`, `fsl
 
 ### Native bridge builds
 
-Run `nix build .#bridges --out-link _build/bridges` to prepare the host runtime, bridge archives, objects, headers and helper binaries. The flake dev shell and installed compiler set the corresponding paths. See [the native build instructions](nix/README.md) for the binding and linking steps.
+Run `nix build .#bridges --out-link toolchain/_build/bridges` to prepare the host runtime, bridge archives, objects, headers and helper binaries. The flake dev shell and installed compiler set the corresponding paths. See [the native build instructions](nix/README.md) for the binding and linking steps.
 
 ## API
 
@@ -208,7 +208,7 @@ For standard library and ecosystem coverage, see [docs/COMPATIBILITY.md](docs/CO
 
 ## Development
 
-For repository layout, contributor workflows, `nix run .#ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For Wasm seed verification, the Stage B/C fixed point, and seed promotion, see [BOOTSTRAP.md](BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
+For repository layout, contributor workflows, `bash scripts/dev.sh ci`, and architectural invariants, see [AGENTS.md](AGENTS.md). For Wasm seed verification, the Stage B/C fixed point, and seed promotion, see [BOOTSTRAP.md](toolchain/BOOTSTRAP.md). For recorded architecture decisions and deferred roadmap items, see [docs/DECISIONS.md](docs/DECISIONS.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
 

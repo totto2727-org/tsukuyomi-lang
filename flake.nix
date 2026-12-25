@@ -50,7 +50,7 @@
               mkdir -p "$out/bin"
               ln -s ${binaryen}/bin/wasm-opt "$out/bin/wasm-opt"
             '';
-        tsukuyomi = final.callPackage ./package.nix { binaryen = final.wasm-opt; commandBinaryen = final.binaryen; };
+        tsukuyomi = final.callPackage ./toolchain/package.nix { binaryen = final.wasm-opt; commandBinaryen = final.binaryen; };
       };
 
       packages = forAllSystems (

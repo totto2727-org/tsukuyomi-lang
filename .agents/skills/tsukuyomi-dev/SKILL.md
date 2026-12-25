@@ -9,7 +9,7 @@ Use this workflow when designing, verifying, testing, or documenting Tsukuyomi (
 
 ## Compiler development and integration
 
-While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer a dedicated environment. Use shared environments only with explicit permission. Do not change the host operating system.
+While dependencies build, do independent work. While a stage runs, assume success for planning and prepare the next stage in a separate worktree. Keep all inputs to the active checks fixed. Prefer the dedicated `nixos-server`. Do not use the shared `nixos` host or change either operating system.
 
 If a stage fails, preserve the original SHA and isolate the fix on a separate hotfix branch. Rebase only your own unpublished downstream branches onto the fix. Never rewrite shared or published history. Retest affected code and consumers. Reuse successful results only for identical inputs. Repeat the full measurement only after you rebuild the complete stack.
 
@@ -23,23 +23,23 @@ Before publication or replacement, verify the candidate and destination against 
 
 ### Local builds
 
-Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix from the repository root. Run the following commands from the directory containing `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md).
+Use Nix only for development dependencies. The only development exception for a full Nix release build is an explicit compiler benchmark. Run Nix, [scripts/dev.sh](../../../scripts/dev.sh) and [scripts/verify.py](../../../scripts/verify.py) from the repository root. Run direct compiler commands from [toolchain/](../../../toolchain/), which contains `cmd/tky` and `std/`. Use the local standard library, runtime headers and archive specified in [AGENTS.md](../../../AGENTS.md#standard-commands).
 
 Share an immutable native CLI as a starting compiler only when its host architecture, OS, runtime ABI and accepted source language match. Record its source SHA. Rebuild after changes to the compiler, CLI, standard library, runtime or build inputs. Refresh native dependencies first if they changed. Test with the new executable. Keep caching enabled across edits.
 
 ```sh
-bash scripts/dev.sh packages compiler/json compiler/diag
+bash scripts/dev.sh packages toolchain/compiler/json toolchain/compiler/diag
 ```
 
-Pass repository-relative directories that contain `tky.pkg`. This task runs a cached `tky build --backend c cmd/tky`, then uses `_build/bin/tky` for `check` and `test --timings --no-sync` on each distinct package. It stops at the first failure. It replaces only `_build/bin/tky` so tests that start the CLI use the current compiler. Run `bash scripts/dev.sh dev` when you need updated workspace tools.
+Pass repository-relative directories that contain `tky.pkg`. From `toolchain/`, this task runs a cached `tky build --backend c cmd/tky`, then uses `_build/bin/tky` for `check` and `test --timings --no-sync` on each distinct package. It stops at the first failure. It replaces only `toolchain/_build/bin/tky` so tests that start the CLI use the current compiler. Run `bash scripts/dev.sh dev` from the repository root when you need all workspace tools.
 
-To identify direct consumers of `compiler/json`, run `git grep -l '"tsukuyomi/compiler/json"' -- '*/tky.pkg'`. Repeat the search for each consumer to find indirect callers. Include generated bindings and host-specific tests separately. Pass the selected directories explicitly.
+To identify direct consumers of `toolchain/compiler/json`, run `git grep -l '"tsukuyomi/compiler/json"' -- '*/tky.pkg'` from the repository root. Repeat the search for each consumer to find indirect callers. Include generated bindings and host-specific tests separately. Pass the selected directories explicitly.
 
 Use `python3 scripts/verify.py --mode affected --base origin/main` to preview host gates for tracked changes. Use `--mode integration` for the combined tree and `--mode release` for both full suites. The planner prints a matrix without executing it. A missing or empty diff selects both full suites. Run the selected gates together with `bash scripts/dev.sh verify` followed by the target names for that host. Keep distribution and seed checks separate from local builds.
 
 ### Fixed points and seeds
 
-Follow the strict bridge and promotion instructions in `BOOTSTRAP.md` beside `cmd/`. For each bridge commit, build B with A and C with B using identical paths and release flags with caching disabled. Compare both executables and their emitted C byte for byte. Use the verified Stage C for tests with fresh caches and for Wasm generation.
+Follow the strict bridge and promotion instructions in [toolchain/BOOTSTRAP.md](../../../toolchain/BOOTSTRAP.md#strict-two-commit-bridge). For each bridge commit, build B with A and C with B using identical paths and release flags with caching disabled. Compare both executables and their emitted C byte for byte. Use the verified Stage C for tests with fresh caches and for Wasm generation.
 
 First support both forms while retaining old sources. Verify and publish the immutable bridge seed, check both download digests, update pins and provenance together, then repeat cold and self-host checks. Only then migrate all uses and remove old support. Build with the bridge seed, test rejection of the old form and repeat verification and promotion for the final seed.
 
@@ -97,7 +97,7 @@ Place docs, tests, and `*.fsl` specs at the smallest unit matching blast radius 
 3. **Small submodule:** Shared spec or conformance suite for a tightly coupled pair of files or subpackage.
 4. **Package:** Package-level `*.fsl`, conformance suite, and concise `README.md` rendered by `tky doc --html`.
 5. **Feature / group:** Cross-package conformance suites in the narrowest enclosing non-cyclic package (avoid import cycles with `std/oracle`, `std/pbt`, `std/expect`, and optional native bridges).
-6. **Repository root:** Reserved strictly for whole-repository consistency (`specs/runtime_*.fsl`, `specs/mn_scheduler_wakeup.{tla,cfg}`, `specs/testplans/`, `specs/VERIFICATION_REPORT.md`, `docs/adr/`, `.ael/system.k`).
+6. **Repository root:** Reserved strictly for whole-repository consistency (`toolchain/specs/runtime_*.fsl`, `toolchain/specs/mn_scheduler_wakeup.{tla,cfg}`, `toolchain/specs/testplans/`, `toolchain/specs/VERIFICATION_REPORT.md`, `docs/adr/`, `.ael/system.k`).
 
 ## `todo` placeholder rules
 

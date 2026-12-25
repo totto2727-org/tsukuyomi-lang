@@ -1,0 +1,257 @@
+-- Blackbox tests for compiler/check_plugin (@check_plugin)
+
+test "sha256Hex matches FIPS 180-4 NIST test vectors" =
+  let _ = @test.assertEq (@check_plugin.sha256Hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  let _ = @test.assertEq (@check_plugin.sha256Hex "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  @test.assertEq (@check_plugin.sha256Hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+test "parseCheckPlugins parses single-line, multi-line, comments, dirs, and prebuilt wasm" =
+  let modText = "module \"demo\"\n-- check_plugins [ \"./ignored\" ]\ncheck_plugins [\n  \"./plugins/no_todo\", -- inline comment\n  \"../prebuilt/custom.wasm\"\n]\n"
+  let decls = @check_plugin.parseCheckPluginsWithBase "/ws/app" modText
+  let _ = @test.assertEq (@array.len decls) 2
+  let d0 = @oracle.expectSome (@array.get decls 0)
+  let d1 = @oracle.expectSome (@array.get decls 1)
+  let _ = @test.assertEq d0.resolvedPath "/ws/app/plugins/no_todo"
+  let _ = @test.assertEq d1.resolvedPath "/ws/prebuilt/custom.wasm"
+  let k0Ok =
+    match d0.kind with
+      | @check_plugin.PluginTkyDir -> true
+      | _ -> false
+  let k1Ok =
+    match d1.kind with
+      | @check_plugin.PluginPrebuiltWasm -> true
+      | _ -> false
+  let _ = @test.assertTrue (k0Ok && k1Ok)
+  let inline = @check_plugin.parseCheckPlugins "module \"x\"\ncheck_plugins [ \"./a\", \"./b.wasm\" ]\n"
+  @test.assertEq (@array.len inline) 2
+
+test "validateWasmSandbox rejects env fs/proc/http, wasi, and tky_host fs imports" =
+  let mkImportWasm = \modName fieldName ->
+    let wm = @wgen.newMod 1
+    let _ = @wgen.addImportFunc wm modName fieldName [] []
+    let fnIdx = @wgen.declareFunc wm [] []
+    let fb = @wgen.FuncBuf {
+      code = @mutableBuffer.new (),
+      paramCount = 0,
+      localTypes = @mutableArray.new (),
+      depth = @ref.new 0
+    }
+    let _ = @wgen.defineFunc wm fnIdx fb
+    let _ = @wgen.addExport wm "tky_plugin_check" 0 fnIdx
+    let _ = @wgen.addExport wm "memory" 2 0
+    @mutableBuffer.toString (@wgen.encodeModule wm)
+  let cases = @array.fromList [
+    ("env", "fs_read"),
+    ("env", "proc_run"),
+    ("env", "http_fetch"),
+    ("wasi_snapshot_preview1", "fd_write"),
+    ("tky_host", "fs_read_file")
+  ]
+  let _ = @array.fold (\_ pair ->
+    let (modN, fieldN) = pair
+    let res = @check_plugin.validateWasmSandbox (mkImportWasm modN fieldN)
+    let _ = @test.assertTrue (not res.ok)
+    @test.assertTrue (@array.len res.violations >= 1)
+  ) () cases
+  ()
+
+test "validatePluginMir rejects async ops and ambient I/O builtins" =
+  let badProg = @mir.MirProgram {
+    moduleName = "bad_plugin",
+    functions = [
+      @mir.MirFn {
+        symbol = "tky_fn_p0_tky_plugin_check",
+        paramCount = 1,
+        localsCount = 2,
+        body = [
+          @mir.MCallBuiltin 1 "clock.sleepMs" [] "",
+          @mir.MCallBuiltin 1 "fiber.fork" [] "",
+          @mir.MCallBuiltin 1 "fs.readFile" [] "",
+          @mir.MCallBuiltin 1 "proc.run" [] ""
+        ],
+        retLocal = 1, simdLocalTys = []
+      }
+    ],
+    closures = [],
+    foreignDecls = [],
+    tsForeignDecls = [],
+    swiftForeignDecls = [],
+    kotlinForeignDecls = [],
+    exports = [
+      @mir.MirExport {
+        pkgPath = "bad_plugin",
+        fnName = "tky_plugin_check",
+        cSymbol = "tky_fn_p0_tky_plugin_check",
+        paramCount = 1
+      }
+    ],
+    cSources = [],
+    nativeLibs = [],
+    entryFn = ""
+  }
+  let res = @check_plugin.validatePluginMir badProg
+  let _ = @test.assertTrue (not res.ok)
+  @test.assertTrue (@array.len res.violations >= 4)
+
+test "runPluginSnapshotPure roundtrips snapshot and diagnostic JSON ABI" =
+  let src = "pub fn hello : String -> String\npub fn hello name = name\n"
+  let snap = @check_plugin.buildPluginInputSnapshot "hello.tky" src (@array.fromList ["std/log"])
+  let _ = @test.assertTrue snap.astSummary.parseOk
+  let _ = @test.assertEq (@array.len snap.astSummary.fnNames) 1
+  let encoded = @check_plugin.encodePluginInputJson snap
+  let _ = @test.assertTrue (@str.contains encoded "\"file\":\"hello.tky\"")
+  let _ = @test.assertTrue (@str.contains encoded "\"ast_summary\"")
+  let fakeCheck = \inputJson ->
+    let _ = inputJson
+    "{\"diagnostics\":[{\"line\":2,\"col\":1,\"end_line\":2,\"end_col\":4,\"code\":\"PLUGIN-001\",\"severity\":\"warning\",\"message\":\"pure check hit\",\"fix\":{\"start_line\":2,\"start_col\":1,\"end_line\":2,\"end_col\":4,\"replacement\":\"let\"}}]}"
+  match @check_plugin.runPluginSnapshotPure fakeCheck snap with
+    | Err _ -> @test.assertTrue false
+    | Ok diags ->
+      let _ = @test.assertEq (@array.len diags) 1
+      let d = @oracle.expectSome (@array.get diags 0)
+      let _ = @test.assertEq d.file "hello.tky"
+      let _ = @test.assertEq d.code "PLUGIN-001"
+      let _ = @test.assertEq d.line 2
+      match d.fix with
+        | Some e -> @test.assertEq e.replacement "let"
+        | None -> @test.assertTrue false
+
+test "live E2E caches Core Wasm plugin, hits cache, autofixes PLUGIN-001, invalidates, and runs prebuilt wasm" =
+  (
+    let (mkRc, mkOut, mkErr) = @proc.capture "/usr/bin/mktemp" ["-d", "/tmp/tky-plugin-e2e-XXXXXXXXXX"]
+    if mkRc != 0 then
+      @test.assertEq ("mktemp failed: " ++ @str.trim mkErr) ""
+    else
+      let tmpRoot = @str.trim mkOut
+      let _ = @proc.run "/bin/cp" ["-R", "tests/check_plugin_demo/sample_app", tmpRoot ++ "/sample_app"]
+      let sampleDir = tmpRoot ++ "/sample_app"
+      let pluginDir = sampleDir ++ "/plugin_no_debug_print"
+      let _ = @proc.run "/bin/cp" ["-R", "tests/check_plugin_demo/plugin_no_debug_print", pluginDir]
+      let _ = @fs.writeFile (sampleDir ++ "/tky.mod") "module \"sample_app\"\ncheck_plugins [ \"./plugin_no_debug_print\" ]\n"
+      let plugFileInit = pluginDir ++ "/plugin.tky"
+      let _ = @fs.writeFile plugFileInit (@fs.readFile plugFileInit ++ "\n-- test-run " ++ tmpRoot ++ "\n")
+      let mainFile = sampleDir ++ "/main.tky"
+      let origSrc = @fs.readFile mainFile
+      let imps = @array.fromList ["std/log"]
+
+      -- 1st run: cache miss compiles plugin to Core Wasm and caches under <globalCacheRoot>/v1/plugins/<sha256>.wasm
+      let pluginCacheDir = @cache.resolveGlobalCacheRoot sampleDir ++ "/v1/plugins"
+      let _ =
+        match @check_plugin.runWorkspacePlugins sampleDir "main.tky" origSrc imps "0.2.0" with
+          | Err msg -> @test.assertEq ("run1 err: " ++ msg) ""
+          | Ok res1 ->
+            let _ = @test.assertEq (@array.len res1) 1
+            let r1 = @oracle.expectSome (@array.get res1 0)
+            let _ = @test.assertEq r1.cacheHit false
+            let _ = @test.assertEq r1.liveAllocations 0
+            let _ = @test.assertTrue (@fs.exists r1.wasmPath)
+            let _ = @test.assertTrue (@str.contains r1.wasmPath "/v1/plugins/")
+            let _ = @test.assertTrue (@fs.exists (pluginCacheDir ++ "/" ++ r1.contentSha256 ++ ".meta.json"))
+            let _ = @test.assertEq (@array.len r1.diagnostics) 1
+            let pDiag = @oracle.expectSome (@array.get r1.diagnostics 0)
+            let _ = @test.assertEq pDiag.code "PLUGIN-001"
+            let _ = @test.assertEq pDiag.line 7
+            let _ = @test.assertEq pDiag.col 3
+            let opts = @check_lint.defaultUnifiedCheckOptions ()
+            let unified1 = @check_lint.runUnifiedCheck "main.tky" origSrc opts r1.diagnostics
+            let _ = @test.assertEq (@array.len unified1) 1
+            let rep1 = @check_lint.formatCheckReport unified1
+            let _ = @test.assertTrue (@str.contains rep1 "main.tky:7:3 [PLUGIN-001]")
+
+            -- 2nd run: cache hit skips compilation (compileMs == 0)
+            let _ =
+              match @check_plugin.runWorkspacePlugins sampleDir "main.tky" origSrc imps "0.2.0" with
+                | Err msg -> @test.assertEq ("run2 err: " ++ msg) ""
+                | Ok res2 ->
+                  let r2 = @oracle.expectSome (@array.get res2 0)
+                  let _ = @test.assertEq r2.cacheHit true
+                  let _ = @test.assertEq r2.compileMs 0
+                  let _ = @test.assertEq r2.contentSha256 r1.contentSha256
+                  let _ = @test.assertEq r2.liveAllocations 0
+
+                  -- Apply --fix edits and re-check -> 0 diagnostics
+                  match @check_lint.applyAutoFixes origSrc unified1 with
+                    | Err msg -> @test.assertEq ("autofix err: " ++ msg) ""
+                    | Ok fixPair ->
+                      let (fixedSrc, fixCount) = fixPair
+                      let _ = @test.assertEq fixCount 1
+                      let _ = @test.assertTrue (@str.contains fixedSrc "@log.debug(\"hello \" ++ name) (@map.empty ())")
+                      match @check_plugin.runWorkspacePlugins sampleDir "main.tky" fixedSrc imps "0.2.0" with
+                        | Err msg -> @test.assertEq ("run3 err: " ++ msg) ""
+                        | Ok res3 ->
+                          let r3 = @oracle.expectSome (@array.get res3 0)
+                          let _ = @test.assertEq r3.cacheHit true
+                          let _ = @test.assertEq r3.liveAllocations 0
+                          let unified3 = @check_lint.runUnifiedCheck "main.tky" fixedSrc opts r3.diagnostics
+                          @test.assertEq (@array.len unified3) 0
+
+            -- Prebuilt .wasm path skips compile completely and runs sandboxed with 0 leaks
+            let prebuilt = sampleDir ++ "/prebuilt.wasm"
+            let _ = @fs.writeFile prebuilt (@fs.readFile r1.wasmPath)
+            let preDecl = @check_plugin.PluginDecl {
+              rawPath = "prebuilt.wasm",
+              resolvedPath = prebuilt,
+              kind = @check_plugin.PluginPrebuiltWasm,
+              line = 1
+            }
+            let _ =
+              match @check_plugin.preparePlugin sampleDir preDecl "0.2.0" with
+                | Err msg -> @test.assertEq ("prebuilt prep err: " ++ msg) ""
+                | Ok prePrep ->
+                  let _ = @test.assertEq prePrep.cacheHit true
+                  let _ = @test.assertEq prePrep.compileMs 0
+                  let snap = @check_plugin.buildPluginInputSnapshot "main.tky" origSrc imps
+                  match @check_plugin.executePreparedPlugin sampleDir prePrep snap with
+                    | Err msg -> @test.assertEq ("prebuilt exec err: " ++ msg) ""
+                    | Ok preRes ->
+                      let _ = @test.assertEq preRes.liveAllocations 0
+                      @test.assertEq (@array.len preRes.diagnostics) 1
+
+            -- Modifying plugin source changes SHA-256 and triggers cache miss
+            let plugFile = pluginDir ++ "/plugin.tky"
+            let plugSrc = @fs.readFile plugFile
+            let _ = @fs.writeFile plugFile (plugSrc ++ "\n-- cache invalidation edit\n")
+            match @check_plugin.runWorkspacePlugins sampleDir "main.tky" origSrc imps "0.2.0" with
+              | Err msg -> @test.assertEq ("run4 err: " ++ msg) ""
+              | Ok res4 ->
+                let r4 = @oracle.expectSome (@array.get res4 0)
+                let _ = @test.assertEq r4.cacheHit false
+                let _ = @test.assertTrue (r4.contentSha256 != r1.contentSha256)
+                @test.assertEq r4.liveAllocations 0
+      let _ = @proc.capture "/bin/rm" ["-rf", tmpRoot]
+      ()
+  ) |> catch
+    | IoError { message } -> @test.assertEq ("io error: " ++ message) ""
+
+test "plugin preparation rejects traversal and linked files before decoding" =
+  (
+    let root = @fs.mkdtemp "/tmp/tky-plugin-path-XXXXXX"
+    let _ = @fs.mkdirAll (root ++ "/app")
+    let _ = @fs.writeFile (root ++ "/sample.wasm") "sample"
+    let _ = @test.assertEq (@proc.run "/bin/ln" ["-s", "../sample.wasm", root ++ "/app/link.wasm"]) 0
+    let reject = \raw ->
+      let decl = @check_plugin.PluginDecl {
+        rawPath = raw, resolvedPath = @check_plugin.resolvePluginPath (root ++ "/app") raw,
+        kind = @check_plugin.PluginPrebuiltWasm, line = 1
+      }
+      match @check_plugin.preparePlugin (root ++ "/app") decl "test" with
+        | Err msg -> @test.assertTrue (@str.contains msg "inside the workspace")
+        | Ok _ -> @test.assertTrue false
+    let _ = reject "../sample.wasm"
+    let _ = reject "link.wasm"
+    let _ = reject (root ++ "/sample.wasm")
+    let linked =
+      (
+        let _ = @check_plugin.computePluginContentSha256 (root ++ "/app") "test"
+        ""
+      ) |> catch | IoError { message } -> message
+    let _ = @test.assertTrue (@str.contains linked "unexpected plugin directory entry")
+    @fs.removeAll root
+  ) |> catch | IoError { message } -> @test.assertEq message ""
+
+test "plugin runner enforces wall time and memory limits in a child process" =
+  let js = @check_plugin.generateSandboxRunnerMjs ()
+  let _ = @test.assertTrue (@str.contains js "timeout: 10000")
+  let _ = @test.assertTrue (@str.contains js "killSignal: 'SIGKILL'")
+  let _ = @test.assertTrue (@str.contains js "--wasm-max-mem-pages=4096")
+  @test.assertTrue (@str.contains js "--max-old-space-size=128")

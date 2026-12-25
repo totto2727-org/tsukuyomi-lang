@@ -4,22 +4,22 @@ Item 350 への移植で、設定の取得には `Async`、作業領域を使う
 
 ## 実行条件
 
-既定の並列度は [std/parallelism](../../std/parallelism/parallelism.tky) の `jobs ()` が返す実行予算。ネイティブの [ランタイム](../../crates/tky-runtime/csrc/tky_rt.c) はオンライン CPU 数を基にワーカー数を決める。計測機は論理 CPU 10 個。明示した `-j 1` または探索オプションの `threads = 1` は直列実行を維持する。各パッケージの `tky.pkg` に直接依存を追加した。
+既定の並列度は [std/parallelism](../../toolchain/std/parallelism/parallelism.tky) の `jobs ()` が返す実行予算。ネイティブの [ランタイム](../../toolchain/crates/tky-runtime/csrc/tky_rt.c) はオンライン CPU 数を基にワーカー数を決める。計測機は論理 CPU 10 個。明示した `-j 1` または探索オプションの `threads = 1` は直列実行を維持する。各パッケージの `tky.pkg` に直接依存を追加した。
 
-| ファイルと関数                                                                                                                                          | 既定の変更と直列条件                                                                         | 分割と集約                                                                                                                                                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [std/fs_walk/fs_walk.tky](../../std/fs_walk/fs_walk.tky) の `defaultWalkOptions`、`walkTree`、`walkSubtrees`、`buildSubtreeThunks`、`walkFilesParallel` | 1 → 自動。深さ 0、直下の対象ディレクトリ 4 未満、ファイル変換 8 件未満は各段で直列           | 連続範囲を予算以内に分割。各範囲の結果を元の順に結合し、既定のソートを維持                                                                                    |
-| [tgrep/cli.tky](../../tools/tgrep/cli.tky) の `parseArgsWithTty`、[search.tky](../../tools/tgrep/search.tky) の `runSearch`                             | 4 → 自動。8 ファイル未満は直列                                                               | 探索と無視規則の処理は直列。検索結果をファイル順に連結                                                                                                        |
-| [tfd/cli.tky](../../tools/tfd/cli.tky) の `parseTfdArgs`、[walker.tky](../../tools/tfd/walker.tky) の `walkAllRoots`、`walkRoot`                        | 4 → 自動。対象 4 ディレクトリ未満と最初の一致で停止する場合は直列                            | 各範囲の探索結果を順に結合                                                                                                                                    |
-| [tdu/cli.tky](../../tools/tdu/cli.tky) の `parseTduArgs`、[scanner.tky](../../tools/tdu/scanner.tky) の `scanRoot`、`runSubdirChunk`、`mergeScanParts`  | 4 → 自動。対象 4 ディレクトリ未満は直列                                                      | 範囲ごとに集計し、警告も順に回収。ハードリンクの重複は親で照合                                                                                                |
-| [tjq/main.tky](../../tools/tjq/main.tky) の `processInputs`、`queryJobs`、`queryPart`、`mergeQueries`                                                   | 1 → 自動。標準入力を含まない 4 ファイル以上、または単一入力の NDJSON が 256 KiB 以上で並列化 | ファイル順または 64 KiB 以上を目安に LF 直後で分割。末尾は短くてもよい。分割不能なら直列。入力全体の集約が必要な slurp、null 入力、複数入力中の標準入力は直列 |
+| ファイルと関数                                                                                                                                                       | 既定の変更と直列条件                                                                         | 分割と集約                                                                                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [std/fs_walk/fs_walk.tky](../../toolchain/std/fs_walk/fs_walk.tky) の `defaultWalkOptions`、`walkTree`、`walkSubtrees`、`buildSubtreeThunks`、`walkFilesParallel`    | 1 → 自動。深さ 0、直下の対象ディレクトリ 4 未満、ファイル変換 8 件未満は各段で直列           | 連続範囲を予算以内に分割。各範囲の結果を元の順に結合し、既定のソートを維持                                                                                    |
+| [tgrep/cli.tky](../../projects/cli/tgrep/cli.tky) の `parseArgsWithTty`、[search.tky](../../projects/cli/tgrep/search.tky) の `runSearch`                            | 4 → 自動。8 ファイル未満は直列                                                               | 探索と無視規則の処理は直列。検索結果をファイル順に連結                                                                                                        |
+| [tfd/cli.tky](../../projects/cli/tfd/cli.tky) の `parseTfdArgs`、[walker.tky](../../projects/cli/tfd/walker.tky) の `walkAllRoots`、`walkRoot`                       | 4 → 自動。対象 4 ディレクトリ未満と最初の一致で停止する場合は直列                            | 各範囲の探索結果を順に結合                                                                                                                                    |
+| [tdu/cli.tky](../../projects/cli/tdu/cli.tky) の `parseTduArgs`、[scanner.tky](../../projects/cli/tdu/scanner.tky) の `scanRoot`、`runSubdirChunk`、`mergeScanParts` | 4 → 自動。対象 4 ディレクトリ未満は直列                                                      | 範囲ごとに集計し、警告も順に回収。ハードリンクの重複は親で照合                                                                                                |
+| [tjq/main.tky](../../projects/cli/tjq/main.tky) の `processInputs`、`queryJobs`、`queryPart`、`mergeQueries`                                                         | 1 → 自動。標準入力を含まない 4 ファイル以上、または単一入力の NDJSON が 256 KiB 以上で並列化 | ファイル順または 64 KiB 以上を目安に LF 直後で分割。末尾は短くてもよい。分割不能なら直列。入力全体の集約が必要な slurp、null 入力、複数入力中の標準入力は直列 |
 
 `tjq` の各ファイバーが評価コンテキスト、正規表現キャッシュ、結果配列、バッファ、カウンターを所有する。親は入力順に出力を連結し、最初の失敗までの出力と最後に出力した値の真偽を維持する。並列経路は全範囲の完了まで出力を保持するため、出力量に応じてピークメモリと初回出力までの時間が増える。
 
 ## 直列を維持した箇所
 
-- [tawk/main.tky](../../tools/tawk/main.tky) の `runTawk` と [vm/vm.tky](../../tools/tawk/vm/vm.tky) の `runProgram`、`processInputsLoop`、`runRecordBuf` は変数、レコード番号、入力位置、出力を同じ `AwkState` で更新する。ファイル境界でも状態が続くため並列度は 1。
-- [fsl_testgen_target_tky/main.tky](../../tools/fsl_testgen_target_tky/main.tky) の `runCli` は標準入力の要求 1 件またはテスト計画 1 件を変換し、出力先 1 か所に書く。独立した複数要求を受け付けないため並列度は 1。両ツールは変更がなく、前後計測の対象外。
+- [tawk/main.tky](../../projects/cli/tawk/main.tky) の `runTawk` と [vm/vm.tky](../../projects/cli/tawk/vm/vm.tky) の `runProgram`、`processInputsLoop`、`runRecordBuf` は変数、レコード番号、入力位置、出力を同じ `AwkState` で更新する。ファイル境界でも状態が続くため並列度は 1。
+- [fsl_testgen_target_tky/main.tky](../../toolchain/cmd/fsl_testgen_target_tky/main.tky) の `runCli` は標準入力の要求 1 件またはテスト計画 1 件を変換し、出力先 1 か所に書く。独立した複数要求を受け付けないため並列度は 1。両ツールは変更がなく、前後計測の対象外。
 
 ## 前後計測
 
@@ -40,8 +40,8 @@ Item 350 への移植で、設定の取得には `Async`、作業領域を使う
 
 ## 検証
 
-- [fs_walk_wbtest.tky](../../std/fs_walk/fs_walk_wbtest.tky) で 6 ディレクトリを 4 並列の上限で探索し、末尾のディレクトリも確認した。
-- [tjq_wbtest.tky](../../tools/tjq/tjq_wbtest.tky) に順序、終了判定、エラー直前の出力、CRLF と最終行の境界のテストを追加した。
+- [fs_walk_wbtest.tky](../../toolchain/std/fs_walk/fs_walk_wbtest.tky) で 6 ディレクトリを 4 並列の上限で探索し、末尾のディレクトリも確認した。
+- [tjq_wbtest.tky](../../projects/cli/tjq/tjq_wbtest.tky) に順序、終了判定、エラー直前の出力、CRLF と最終行の境界のテストを追加した。
 - ネイティブ実行で `-e` の最終値が false、複数ファイルの途中で構文エラー、CRLF の 29,000 行に続く構文エラーを比較した。標準出力、標準エラー、終了コード（順に 1、5、5）は変更前と一致した。
 - 大規模 6 ケースを `TKY_FIBER_WORKERS` が 1、2、10 の各条件で再実行した。複数ファイルの `tjq` は 64 ファイルを使用。全条件で標準出力、標準エラー、終了コードが一致した。
 - `tky test --no-sync` は各対象で成功した。PASS は fs_walk 294、tgrep 5、tfd 4、tdu 3、tjq 6、tawk 4、fsl_testgen_target_tky 3 の計 319 件。

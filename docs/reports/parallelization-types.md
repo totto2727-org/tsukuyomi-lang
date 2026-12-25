@@ -1,17 +1,17 @@
 # Item 363　依存グラフに沿った型推論
 
-[推論計画](../../compiler/types/package_inference.tky)は準備と推論をそれぞれ並列化する。4 ジョブで 48 パッケージを 2 回検査した中央値は 1,621 → 728 ms だった。依存が直列につながる層ではパッケージ間の並列化は効かない。
+[推論計画](../../toolchain/compiler/types/package_inference.tky)は準備と推論をそれぞれ並列化する。4 ジョブで 48 パッケージを 2 回検査した中央値は 1,621 → 728 ms だった。依存が直列につながる層ではパッケージ間の並列化は効かない。
 
 ## 推論と公開の順序
 
-1. 親が入力ファイルと import を確定し、[インターフェース](../../compiler/types/iface_codec.tky)を読み込む。テストモードでは再利用しない。未キャッシュのパッケージは [preparePackage](../../compiler/types/package_wave.tky) で構文解析、コンストラクター索引の作成、参照の収集を並列に行う。
+1. 親が入力ファイルと import を確定し、[インターフェース](../../toolchain/compiler/types/iface_codec.tky)を読み込む。テストモードでは再利用しない。未キャッシュのパッケージは [preparePackage](../../toolchain/compiler/types/package_wave.tky) で構文解析、コンストラクター索引の作成、参照の収集を並列に行う。
 2. `planPackages` はトポロジカル順に import 先の最大の深さから層を決める。エラーと capability の宣言数を累積し、`pass1aStubs` に各パッケージの先頭位置を渡す。キャッシュ命中時は保存した定義数を使う。実行順によって番号は変わらない。
-3. 層ごとに公開済みの [CheckedPkg](../../compiler/types/package_snapshot.tky) を不変の Map に固定する。`inferLevel` が `@parallelism.map` で型推論を実行する。各ジョブは到達可能な依存先の定義だけを取り込み、単一化、Effect 行、式の型、制約、診断をジョブ内で処理する。1 件または J = 1 では直列になる。
+3. 層ごとに公開済みの [CheckedPkg](../../toolchain/compiler/types/package_snapshot.tky) を不変の Map に固定する。`inferLevel` が `@parallelism.map` で型推論を実行する。各ジョブは到達可能な依存先の定義だけを取り込み、単一化、Effect 行、式の型、制約、診断をジョブ内で処理する。1 件または J = 1 では直列になる。
 4. 同じ層の結果がそろった時点で次の層に公開する。`publishResults` が最終結果、テスト、ソース、診断をパッケージ ID 順に集約する。ブラックボックステストはその後に検査する。
 
-[演算子の解決](../../compiler/types/checker_numeric.tky)は自パッケージ、明示 import の宣言順に実装を探す。自動 import した標準名は通常の修飾名として参照できる。推論時の探索順を `traitPackages` に保存し、[MIR 生成](../../compiler/mir/lower_numeric.tky)でも使う。
+[演算子の解決](../../toolchain/compiler/types/checker_numeric.tky)は自パッケージ、明示 import の宣言順に実装を探す。自動 import した標準名は通常の修飾名として参照できる。推論時の探索順を `traitPackages` に保存し、[MIR 生成](../../toolchain/compiler/mir/lower_numeric.tky)でも使う。
 
-`tky-iface-v8` は先行するエラータグと capability スロットの割り当てを記録する。割り当てがずれた場合は入力を再準備し、そのパッケージを推論し直す。旧形式と末尾に余分なデータを含むファイルは受理しない。[回帰テスト](../../compiler/types/package_wave_wbtest.tky)で層の深さ、採番、再利用と無効化、明示 import の有無による診断を確認する。
+`tky-iface-v8` は先行するエラータグと capability スロットの割り当てを記録する。割り当てがずれた場合は入力を再準備し、そのパッケージを推論し直す。旧形式と末尾に余分なデータを含むファイルは受理しない。[回帰テスト](../../toolchain/compiler/types/package_wave_wbtest.tky)で層の深さ、採番、再利用と無効化、明示 import の有無による診断を確認する。
 
 ## 計測
 

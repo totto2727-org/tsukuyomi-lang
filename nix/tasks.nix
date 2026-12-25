@@ -27,9 +27,9 @@ let
     shellHook = ''
       # stdenv's compiler setup hook can reset CC to gcc on Linux.
       export CC="${pkgs.clang}/bin/clang"
-      export TKY_STD_DIR="$PWD/std" TKY_REPO_ROOT="$PWD"
-      export PATH="$PWD/_build/bin:$PATH"
-      export TKY_BIN="$PWD/_build/bin/tky"
+      export TKY_STD_DIR="$PWD/toolchain/std" TKY_REPO_ROOT="$PWD/toolchain"
+      export PATH="$PWD/toolchain/_build/bin:$PATH"
+      export TKY_BIN="$PWD/toolchain/_build/bin/tky"
     '';
     packages = common.packages ++ (with pkgs; [
       bridges clang libiconv rustc cargo clippy rustfmt cmake pkg-config
@@ -39,8 +39,8 @@ let
   ci = native // {
     JAVA_HOME = "${pkgs.jdk_headless}";
     KOTLIN_LIB = "${pkgs.kotlin}/lib";
-    # The foreign emitter compiles its Swift wrapper on every test host.
-    packages = native.packages ++ [ pkgs.kotlin pkgs.jdk_headless pkgs.unzip pkgs.swift ];
+    packages = native.packages ++ [ pkgs.kotlin pkgs.jdk_headless pkgs.unzip ]
+      ++ lib.optional darwin pkgs.swift;
   } // lib.optionalAttrs darwin {
     TKY_SWIFT_LIB_DIR = "${lib.getLib pkgs.swift}/lib/swift/macosx";
   };

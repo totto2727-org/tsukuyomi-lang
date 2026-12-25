@@ -73,4 +73,4 @@ Security review of Tsukuyomi follows `cloudflare/security-audit-skill` pinned at
 - [Deferred Engineering Roadmap (`docs/ROADMAP.md`)](ROADMAP.md)
 - [Ecosystem Compatibility Matrix (`docs/COMPATIBILITY.md`)](COMPATIBILITY.md)
 - [External References & Exact Commit Hashes (`docs/REFERENCES.md`)](REFERENCES.md)
-- [Runtime Formal Verification Report (`specs/VERIFICATION_REPORT.md`)](../specs/VERIFICATION_REPORT.md)
+- [Runtime Formal Verification Report (`specs/VERIFICATION_REPORT.md`)](../toolchain/specs/VERIFICATION_REPORT.md)

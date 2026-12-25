@@ -15,7 +15,7 @@ let
     extension = "tar.gz";
     hash = "sha256-IRCQ7tsgpgmHzULyfzyOif0wtR1coIIficLYhFPBmt0=";
   };
-  crate = name: ../crates + "/${name}";
+  crate = name: ../toolchain/crates + "/${name}";
   rust =
     name: archive:
     let
@@ -31,16 +31,16 @@ let
       src =
         if runtime then
           lib.fileset.toSource {
-            root = ../.;
+            root = ../toolchain;
             fileset = lib.fileset.unions [
-              ../Cargo.toml
-              ../Cargo.lock
+              ../toolchain/Cargo.toml
+              ../toolchain/Cargo.lock
               (lib.fileset.fromSource (lib.cleanSource dir))
             ];
           }
         else
           lib.cleanSource dir;
-      cargoLock.lockFile = if runtime then ../Cargo.lock else dir + "/Cargo.lock";
+      cargoLock.lockFile = if runtime then ../toolchain/Cargo.lock else dir + "/Cargo.lock";
       nativeBuildInputs = [
         clang
       ]
@@ -54,7 +54,7 @@ let
         lib.optionalString tls "unset AWS_LC_SYS_USE_SYSTEM"
         + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
       postPatch = lib.optionalString embedded ''
-        cp -R ${lib.cleanSource ../crates/tky-runtime} ./runtime
+        cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
         chmod -R u+w runtime
         substituteInPlace runtime/Cargo.toml \
           --replace-fail 'version.workspace = true' 'version = "0.3.0"' \
@@ -93,7 +93,7 @@ let
       buildPhase = ''
         mkdir -p include
         ${lib.optionalString (header != null) "cp ${header} include/${baseNameOf header}"}
-        cp ${../crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
+        cp ${../toolchain/crates/tky-runtime/csrc/tky_rt.h} include/tky_rt.h
         $CC -std=c11 -O2 -fPIC -Iinclude \
           ${lib.optionalString jni "-I${jdk_headless}/include -I${jdk_headless}/include/${if stdenv.hostPlatform.isDarwin then "darwin" else "linux"}"} \
           -c ${source} -o ${name}.o
@@ -114,12 +114,12 @@ let
     unkernel = rust "tky-unkernel-bridge" "libtky_unkernel_bridge.a";
     ibex = rust "tky-ibex-bridge" "libtky_ibex.a";
     rustHelper = rust "rust_helper" "librust_helper.a";
-    preview = object ../cmd/tky/preview.c null;
-    guestSys = object ../std/sandbox_guest_driver/guest_sys.c null;
+    preview = object ../toolchain/cmd/tky/preview.c null;
+    guestSys = object ../toolchain/std/sandbox_guest_driver/guest_sys.c null;
     nativeHelper = object ../examples/advanced_demo/native_helper.c null;
-    go = object ../bridges/go/csrc/tky_go_bridge.c ../bridges/go/include/tky_go_bridge.h;
-    kotlin = object ../bridges/kotlin/csrc/tky_jni_bridge.c ../bridges/kotlin/csrc/tky_jni_bridge.h;
-    swift = object ../bridges/swift/csrc/tky_swift_bridge.c ../bridges/swift/include/tky_swift_bridge.h;
+    go = object ../toolchain/bridges/go/csrc/tky_go_bridge.c ../toolchain/bridges/go/include/tky_go_bridge.h;
+    kotlin = object ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.c ../toolchain/bridges/kotlin/csrc/tky_jni_bridge.h;
+    swift = object ../toolchain/bridges/swift/csrc/tky_swift_bridge.c ../toolchain/bridges/swift/include/tky_swift_bridge.h;
   };
 in
 symlinkJoin {

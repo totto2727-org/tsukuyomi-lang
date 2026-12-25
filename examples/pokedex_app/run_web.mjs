@@ -12,12 +12,13 @@ import { Effect, Layer } from "effect";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "../..");
-const tkyBin = join(repoRoot, "_build/bin/tky");
+const tkyBin = join(repoRoot, "toolchain/_build/bin/tky");
 const isOffline = process.argv.includes("--offline");
 const mode = isOffline ? "offline" : "live";
 
 execFileSync(tkyBin, ["build", "--target", "wasm-jspi", "--emit-js", "examples/pokedex_app"], {
   cwd: repoRoot,
+  env: { ...process.env, TKY_STD_DIR: join(repoRoot, "toolchain/std") },
   stdio: "inherit",
 });
 

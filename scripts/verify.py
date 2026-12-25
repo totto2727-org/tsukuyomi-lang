@@ -23,6 +23,14 @@ def impact(path):
     # A directory alone does not establish the dependency set for a new input.
     if path.endswith(".nix") or path.startswith("examples/advanced_demo/rust_helper/"):
         return {"ci"}, True
+    # Site sources and the generator used to be outside the documentation
+    # shortcuts. Keep their wider checks, including for moves and deletions.
+    if path.startswith("docs/site/") and path.endswith((".mjs", ".css")):
+        return {"check-js", "check-compat"}, False
+    if path.startswith(("docs/site/", "toolchain/cmd/docs_site/")) or path == (
+        "docs/compatibility/gen_compatibility_docs.tkyx"
+    ):
+        return {"ci"}, True
     if path == "docs/COMPATIBILITY.md" or path.startswith("docs/compatibility/"):
         return {"check-js", "check-compat"}, False
     if path.startswith(".ael/"):
@@ -31,17 +39,16 @@ def impact(path):
         path.startswith("docs/") and path.endswith(".md")
     ):
         return {"check-js"}, False
-    if path.startswith("docs-site/") and path.endswith((".mjs", ".css")):
-        return {"check-js", "check-compat"}, False
-    if path.startswith("editors/vscode/"):
+    if path.startswith("projects/vscode/"):
         return {"check-js", "test-tky"}, True
     # Compiler and library changes can affect every downstream package.
-    if path.startswith(("compiler/", "std/", "cmd/", "examples/", "tools/")) and path.endswith(
-        (".tky", ".tkyx", ".fsl", ".pkg", ".mod")
-    ):
+    if path.startswith((
+        "toolchain/compiler/", "toolchain/std/", "toolchain/cmd/", "toolchain/tests/",
+        "examples/", "projects/cli/",
+    )) and path.endswith((".tky", ".tkyx", ".fsl", ".pkg", ".mod")):
         portable = path.startswith((
-            "compiler/syntax/", "compiler/types/", "compiler/diag/",
-            "compiler/fmt/", "compiler/explain/", "compiler/check_lint/",
+            "toolchain/compiler/syntax/", "toolchain/compiler/types/", "toolchain/compiler/diag/",
+            "toolchain/compiler/fmt/", "toolchain/compiler/explain/", "toolchain/compiler/check_lint/",
         )) and path.endswith((".tky", ".fsl"))
         return {"ci-tky"}, not portable
     # Includes Rust, bridge inputs, Nix, CI configuration and unknown paths.

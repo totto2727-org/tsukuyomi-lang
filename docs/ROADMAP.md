@@ -131,7 +131,7 @@ Comparison baseline on the same 65-package DAG (recorded in `tsukuyomi-benchmark
 ## 8. Chrome Extension (`Manifest V3` / `std/webext`)
 
 - **Summary:** Add typed `Manifest V3` declarations, service-worker lifecycle support, message-passing Effect wrappers, and bundling hooks under `std/webext` targeting `wasm-jspi`.
-- **Why Deferred:** Core language, runtime, CLI, `std/sandbox*`, and `docs-site/` stability take priority over browser-specific extension SDKs.
+- **Why Deferred:** Core language, runtime, CLI, `std/sandbox*`, and `docs/site/` stability take priority over browser-specific extension SDKs.
 - **Trade-offs / Risks:** Browser extension APIs churn frequently across Chromium versions and impose strict CSP constraints on WebAssembly instantiation and worker lifetimes.
 - **Re-evaluation Trigger:** Dedicated user demand to ship a production Chrome extension built in Tsukuyomi with `tky build --target wasm-jspi --emit-js`.
 
@@ -214,7 +214,7 @@ Adopted optimizations moved from deferred to implemented in Stage 1 (verified on
 3. **Per-Package Native & `.wbody` Wasm Incremental Build Cache (§3):** Per-package native incremental cache (including `std/` native dependencies) plus per-package `.wbody` Wasm incremental build cache (`skipDce` for dev JSPI, bulk `dceCopyBytes`). Oracle Linux Stage 1: `http_app cranelift-dev` `2,294.7 -> 610.3ms` (`3.76x`, `17/17` cached), `http_app c-release` `19,130.1 -> 583.4ms` (`32.8x`, `17/17` cached), and `dag65 wasm-jspi-dev` `3,209.1 -> 703.4ms` (`4.56x`, `emit` `2,598 -> 155ms`, `65/65` cached).
 4. **64 KiB Bump-Slab Chunk Allocator & Tail-Loop `tky_obj_drop_slow`:** Runtime allocation and drop-loop optimization (`w2_adt_memory` `c-release` `60.94 -> 42.45ms` / `-30.3%`, `-5.6 MiB`; `cranelift-dev` `76.21 -> 53.24ms` / `-30.1%`, `-5.6 MiB`).
 5. **Zero-Buffer JSON String Parsing, Fast `MutableBuffer` Primitives & Fast `f64NormLoop`:** Zero-buffer JSON string parsing, `@mutableBuffer.pushStrSlice` / `@mutableBuffer.pushInt`, and fast `f64NormLoop` with `[2^50, 2^51)` boundary fix (`tjq_filter_20k` `191.82 -> 97.16ms` / `-49.3%`, `1.97x`).
-6. **Batched `readDirLstat` (`@fs.listDirLstat`):** Batched directory listing with inline `lstat` metadata (`tky_fs_list_dir_lstat` / `@fs.listDirLstat`) for `std/fs_walk` and `tools/tdu`.
+6. **Batched `readDirLstat` (`@fs.listDirLstat`):** Batched directory listing with inline `lstat` metadata (`tky_fs_list_dir_lstat` / `@fs.listDirLstat`) for `std/fs_walk` and `projects/cli/tdu`.
 
 ## Stage 1 Quantified Structural Ceilings (Oracle Linux aarch64)
 

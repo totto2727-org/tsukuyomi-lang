@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 const dir = mkdtempSync(join(tmpdir(), 'tky-workerd-'))
-const tky = process.env.TKY_BIN || resolve(import.meta.dirname, '../../_build/bin/tky')
+const tky = process.env.TKY_BIN || resolve(import.meta.dirname, '../../toolchain/_build/bin/tky')
 const workerd = process.env.WORKERD || 'workerd'
 const write = (name, content) => writeFileSync(join(dir, name), content)
 const run = (bin, ...args) =>

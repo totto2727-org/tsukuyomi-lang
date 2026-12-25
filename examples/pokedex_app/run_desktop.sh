@@ -2,7 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../../toolchain" && pwd)"
+export TKY_STD_DIR="$ROOT_DIR/std"
 TKY_BIN="${ROOT_DIR}/_build/bin/tky"
 BUILD_DIR="${SCRIPT_DIR}/build/desktop"
 WS_DIR="${SCRIPT_DIR}/build/desktop_ws"

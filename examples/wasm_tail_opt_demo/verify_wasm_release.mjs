@@ -13,7 +13,7 @@ import { Cause, Context, Duration, Effect, Exit, Fiber, Layer } from 'effect'
 
 const demoDir = path.dirname(new URL(import.meta.url).pathname)
 const repoRoot = path.resolve(demoDir, '../..')
-const tkyBin = process.env.TKY_BIN ?? path.join(repoRoot, '_build/bin/tky')
+const tkyBin = process.env.TKY_BIN ?? path.join(repoRoot, 'toolchain/_build/bin/tky')
 const jspiDemoDir = path.join(repoRoot, 'examples/wasm_jspi_demo')
 
 const wasmOptFlags = [
@@ -538,9 +538,9 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tky-wasm-tail-opt-'))
 
 try {
   const buildEnv = {
-    TKY_RT_INCLUDE_DIR: process.env.TKY_RT_INCLUDE_DIR ?? path.join(repoRoot, '_build/bridges/include'),
-    TKY_RT_LIB_PATH: process.env.TKY_RT_LIB_PATH ?? path.join(repoRoot, '_build/bridges/lib/libtky_rt.a'),
-    TKY_STD_DIR: process.env.TKY_STD_DIR ?? path.join(repoRoot, 'std'),
+    TKY_RT_INCLUDE_DIR: process.env.TKY_RT_INCLUDE_DIR ?? path.join(repoRoot, 'toolchain/_build/bridges/include'),
+    TKY_RT_LIB_PATH: process.env.TKY_RT_LIB_PATH ?? path.join(repoRoot, 'toolchain/_build/bridges/lib/libtky_rt.a'),
+    TKY_STD_DIR: process.env.TKY_STD_DIR ?? path.join(repoRoot, 'toolchain/std'),
   }
 
   runCommand(tkyBin, ['build', '--target', 'wasm-jspi', '--emit-js', demoDir], 'build wasm_tail_opt_demo', buildEnv)
@@ -612,7 +612,7 @@ try {
 
   // JSPI opcode checks apply to the two Core modules above. The installed
   // compiler is already a component, so exercise its WASI Command directly.
-  runSelfhostCheck(path.join(repoRoot, '_build/wasm/tky.wasm'), tmpDir, buildEnv)
+  runSelfhostCheck(path.join(repoRoot, 'toolchain/_build/wasm/tky.wasm'), tmpDir, buildEnv)
 
   console.log(`[WASM-OPT] ${wasmOptVersion} (${wasmOpt.source}): ${wasmOpt.binary} ${wasmOptFlags.join(' ')}`)
   console.log(

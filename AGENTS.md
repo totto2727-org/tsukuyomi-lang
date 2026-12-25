@@ -2,14 +2,14 @@
 
 ## Repository structure
 
-- `cmd/`: CLI entrypoints (`cmd/tky`, `cmd/tkyx`, `cmd/tky_wasm`).
-- `compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
-- `crates/`: Native runtime and selective Rust/C bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
-- `bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
-- `std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `std/sandbox_guest_driver/guest_sys.c`, `std/vscode/host_bridge.mjs`).
-- `specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
-- `.ael/`, `tools/`, `scripts/`, `docs/`, `examples/`: Architecture lock model, `tools/fsl_testgen_target_tky`, executable `.tkyx` scripts, ADRs/compatibility/references, and runnable demos.
-- `package.nix`, `flake.nix`, `flake.lock`: Nix packaging pinned to `nixpkgs` rev `2786a2a72088ecf32aea5b3ec52099e6a7cff78f`.
+- `toolchain/cmd/`: CLI entrypoints (`toolchain/cmd/tky`, `toolchain/cmd/tkyx`, `toolchain/cmd/tky_wasm`).
+- `toolchain/compiler/`: Self-hosted `.tky` compiler packages (`pkg`, `syntax`, `types`, `mir`, `prove`, `docgen`, `codegen_c`, `codegen_wasm`, `wasm_cm`, `wasm_release`, `cache`, `check_lint`, `check_plugin`, `fmt`, `ide`, `tkyi`, `explain`, `lsp`, `tkyx`, `cli_driver`, `cf_deploy`, `db_cli`, `foreign_go`, `ui_plan`, `simd_opt`, `wasm_runner*`, `fsl_target`, `app_cli`).
+- `toolchain/crates/`: Native runtime and selective Rust/C bridges (`tky-runtime`, `tky-wasmtime-bridge`, `tky-sqlite-bridge`, `tky-tls-bridge`, `tky-clipboard-bridge`, `tky-ui-layout-bridge`, `tky-unkernel-bridge`, optional `tky-ibex-bridge`).
+- `toolchain/bridges/`: Foreign C-ABI/host bridges (`swift`, `kotlin`, `go`) and `WRAPPER_CODEGEN_SPEC.md`.
+- `toolchain/std/`: Pure-`.tky` standard library packages with co-located `*.fsl`, tests, and `README.md` (plus `toolchain/std/sandbox_guest_driver/guest_sys.c`, `toolchain/std/vscode/host_bridge.mjs`).
+- `toolchain/specs/`: Whole-repository runtime specs (`runtime_fiber_lifecycle.fsl`, `runtime_perceus_rc.fsl`, `mn_scheduler_wakeup.{tla,cfg}`), `testplans/`, and `VERIFICATION_REPORT.md`.
+- `.ael/`, `projects/cli/`, `toolchain/scripts/`, `toolchain/tests/`, `projects/vscode/`, `docs/`, `examples/`: Architecture lock model, `toolchain/cmd/fsl_testgen_target_tky`, executable `.tkyx` scripts, ADRs/compatibility/references, and runnable demos.
+- `toolchain/package.nix`, `flake.nix`, `flake.lock`: Nix packaging pinned to `nixpkgs` rev `2786a2a72088ecf32aea5b3ec52099e6a7cff78f`.
 
 ## Development workflow
 
@@ -17,24 +17,24 @@ Follow the [compiler development and integration procedure](.agents/skills/tsuku
 
 ## Standard commands
 
-Run all commands from the repository root. Use `nix develop` for dependencies and `bash scripts/dev.sh dev` for cached workspace tools. Reuse a local CLI or set `TKY_BOOTSTRAP_CLI` as described in [the task guide](nix/README.md). Run `nix run .#setup-js` before invoking Node consumers directly. The dependency shell sets `TKY_STD_DIR`, `TKY_RT_INCLUDE_DIR`, and `TKY_RT_LIB_PATH` for the local CLI. Wrap networked Nix calls with `with-auth-proxy`.
+Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and toolchain script commands from `toolchain/`. Use `nix develop` for dependencies and `bash scripts/dev.sh dev` for cached workspace tools. Reuse a local CLI or set `TKY_BOOTSTRAP_CLI` as described in [the task guide](nix/README.md). Run `nix run .#setup-js` before invoking Node consumers directly. The dependency shell sets `TKY_STD_DIR`, `TKY_RT_INCLUDE_DIR`, and `TKY_RT_LIB_PATH` for the local CLI. Wrap networked Nix calls with `with-auth-proxy`.
 
-- Run `bash scripts/dev.sh packages compiler/json compiler/diag` to build the compiler once and check and test only the named packages. Include direct consumers when you change an interface.
+- Run `bash scripts/dev.sh packages toolchain/compiler/json toolchain/compiler/diag` with repository-relative paths to build the compiler once and check and test only the named packages. Include direct consumers when you change an interface.
 - Run `bash scripts/dev.sh ci workspace-test` once on the integrated tree to share the tool build across CI and toolchain verification. For host selection, see the [integration procedure](.agents/skills/tsukuyomi-dev/SKILL.md#compiler-development-and-integration).
 - `nix run .#check-prove`: Read-only CI proof & `*.fsl` drift check via `tky prove --no-sync` (never rewrites files).
 - `tky fsl init <path>`: Opt-in creation of a new co-located `*.fsl` skeleton from `.tky` types (`--init-fsl` alias on `prove` / `fsl sync`).
 - `tky prove <path>` / `tky fsl sync <path>`: Existing-only sync of `TKY-SYNC` blocks in co-located `*.fsl` files (never touches pure/stateless modules; `--no-sync` / `--check-sync` is read-only, failing with `TKY-FSL-001`). `tky check` and `tky build` never rewrite `*.fsl` or test files.
 - `tky fsl test sync <path>` / `tky test [--no-sync] [--pbt-runs <n>]`: Target-package hash-cached sync of `*_fsl_oracle_test.tky` (overwritten on hash miss) and write-once `*_fsl_adapter_test.tky` (`todo` bridge), plus in-cache constraint test synthesis (`_build/cache/synth_constraints/`, excluded from coverage denominator; boundary-first + seeded PRNG default `32`). `--no-sync` / `--check-sync` fails closed with `TKY-FSL-003`.
 - `tky test --gen <path>`: Generates `@oracle` and constraint-based test skeletons from `.tky` and `*.fsl`.
-- `nix run .#docs-api`: Builds static 3-column HTML API docs (with `*.fsl` inline `<svg>` diagrams) under `docs-site/_site/api`.
+- `nix run .#docs-api`: Builds static 3-column HTML API docs (with `*.fsl` inline `<svg>` diagrams) under `docs/site/_site/api`.
 - `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`./scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
 - `nix run .#test-e2e-qa`: Extended host defensive QA (`./scripts/e2e_host_qa.tkyx`), separate from fast `nix run .#ci`.
 - `bash scripts/dev.sh check-ael check-compat`: Verifies AEL lock freshness (run `ael lock` after `.ael/system.k` changes) and generated compatibility docs.
-- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: [Verified Wasm seed bootstrap](BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and the independent workspace verification suite.
+- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: [Verified Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and the independent workspace verification suite.
 
 ## Core invariants
 
-- Use the [strict two-commit bridge](BOOTSTRAP.md#strict-two-commit-bridge) for syntax, types, builtins, capabilities, `std/` APIs, and the `tky_rt` C ABI. Commit 1 keeps old sources and supports both forms. Commit 2 migrates sources and immediately removes all old support.
+- Use the [strict two-commit bridge](toolchain/BOOTSTRAP.md#strict-two-commit-bridge) for syntax, types, builtins, capabilities, `toolchain/std/` APIs, and the `tky_rt` C ABI. Commit 1 keeps old sources and supports both forms. Commit 2 migrates sources and immediately removes all old support.
   Verify the distribution fixed point explicitly for each bridge stage before promoting its seed. During development use direct, cached `tky build` commands and separate caches for independent runs. Reserve a full Nix release build for distribution verification or a compiler benchmark. Leave no compatibility code.
 - Keep pure signatures deterministic. Declare capabilities and errors on foreign operations and callbacks. Use persistent collections or `@mut.withLocalMut` only for scratch state whose captures and results contain no mutable or fiber-local state. Require `Mut` for externally observable mutation.
 - Expose partial operations through `Option`, `Result`, a typed error, or a proved precondition. Use `getOr` for an explicit default and `at` only with proven bounds. Keep trapping escape hatches under discouraged `unsafe*` names. The `no-unsafe-api` lint requires a local audit reason for any suppression.
@@ -43,7 +43,7 @@ Run all commands from the repository root. Use `nix develop` for dependencies an
 - Keep Perceus atomic RC leak-free (`live_allocations == 0`) across native C11, Wasmtime, and foreign bridges.
 - Keep `todo` release-gated: `TKY-TODO-001` warns in dev/check, traps at runtime in dev, and hard-fails `tky build --release` (native and Wasm).
 - Do not reintroduce `flow` syntax (`*_flow.tky`); model state machines in co-located `*.fsl` auto-synced by `tky prove` (`--no-sync` / `--check-sync` in CI).
-- Keep proof-guided MIR optimization (`compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.
+- Keep proof-guided MIR optimization (`toolchain/compiler/mir/pgo.tky`) fail-closed, Wasm split into `wasm-jspi` / `wasm-cm`, and linting/formatting unified under `tky check [--fix]`.
 - Keep normal tests VM-free and isolated-VM QA strictly inside `nix run .#test-e2e-vm`.
 - Compose Effect Layers sequentially with `.pipe(Layer.provideMerge(...))`; avoid lint suppressions and shell heredocs.
 - Co-locate docs, tests, and `*.fsl` specs at minimal scope (`inline` -> sibling `*_test.tky`/`*_wbtest.tky`/`*.fsl` -> small submodule -> package + `README.md` -> feature/group -> repo root only when repo-wide).
@@ -55,6 +55,6 @@ Run all commands from the repository root. Use `nix develop` for dependencies an
 
 - Development workflow skill: [`.agents/skills/tsukuyomi-dev/SKILL.md`](.agents/skills/tsukuyomi-dev/SKILL.md)
 - Decisions & roadmap: [docs/DECISIONS.md](docs/DECISIONS.md), [docs/ROADMAP.md](docs/ROADMAP.md)
-- Bootstrap, compatibility, references, verification, FFI ABI: [BOOTSTRAP.md](BOOTSTRAP.md), [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), [docs/REFERENCES.md](docs/REFERENCES.md), [specs/VERIFICATION_REPORT.md](specs/VERIFICATION_REPORT.md), [bridges/WRAPPER_CODEGEN_SPEC.md](bridges/WRAPPER_CODEGEN_SPEC.md)
+- Bootstrap, compatibility, references, verification, FFI ABI: [BOOTSTRAP.md](toolchain/BOOTSTRAP.md), [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md), [docs/REFERENCES.md](docs/REFERENCES.md), [specs/VERIFICATION_REPORT.md](toolchain/specs/VERIFICATION_REPORT.md), [bridges/WRAPPER_CODEGEN_SPEC.md](toolchain/bridges/WRAPPER_CODEGEN_SPEC.md)
 
 _This AGENTS.md was generated from the [write-agents-md skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-agents-md/SKILL.md) and [AGENTS template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-agents-md/assets/template.md.jinja)._

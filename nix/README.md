@@ -7,29 +7,31 @@ Nix supplies dependencies. Run the compiler in the checkout so its cache survive
 ```sh
 with-auth-proxy nix develop
 bash scripts/dev.sh dev
-tky check .
+(cd toolchain && tky check .)
 tky build --backend c examples/advanced_demo
 ```
 
-The shell puts `_build/bin` on PATH. [dev-cli.sh](../scripts/dev-cli.sh) selects the initial compiler in this order.
+The shell puts `toolchain/_build/bin` on PATH. [dev-cli.sh](../scripts/dev-cli.sh) selects the initial compiler in this order.
 
 1. An explicit executable at `TKY_BOOTSTRAP_CLI`.
-2. The existing `_build/bin/tky`, then an executable `TKY_BIN` or a `tky` on PATH.
-3. A local WASI Command at `TKY_COMMAND_SEED` or the fixed-output seed at `.#seed`. Until publication, provide the [verified local Command](../BOOTSTRAP.md#seed-input) or a native CLI. The bootstrap script validates the pinned digest before Wasmtime emits C and Clang links the initial executable in a temporary workspace directory.
+2. The existing `toolchain/_build/bin/tky`, then an executable `TKY_BIN` or a `tky` on PATH.
+3. A local WASI Command at `TKY_COMMAND_SEED` or the fixed-output seed at `.#seed` (from `toolchain/`, `..#seed`). Until publication, provide the [verified local Command](../toolchain/BOOTSTRAP.md#seed-input) or a native CLI. The bootstrap script validates the pinned digest before Wasmtime emits C and Clang links the initial executable in a temporary workspace directory.
 
-The selected CLI runs `tky build --backend c cmd/tky`. The newly built CLI compiles `cmd/tkyx` and `tools/fsl_testgen_target_tky`. All three use stable outputs under `_build/dev/tools`. Only after all three succeed does the script replace the executables in `_build/bin`. Run it again after source changes. Use one checkout per concurrent build.
+From `toolchain/`, the selected CLI runs `tky build --backend c cmd/tky`. The newly built CLI compiles `cmd/tkyx` and `cmd/fsl_testgen_target_tky`. All three use stable outputs under `toolchain/_build/dev/tools`. Only after all three succeed does the script replace the executables in `toolchain/_build/bin`. Run it again after source changes. Use one checkout per concurrent build.
 
-The default caches are `_build/cache` and `_build/tkyx-cache`. Leave parallelism automatic or set `TKY_JOBS` according to available resources. To regenerate independently, use another checkout or new cache directories.
+For a scoped check from the repository root, run `bash scripts/dev.sh packages toolchain/compiler/json toolchain/compiler/diag`. Pass repository-relative directories containing `tky.pkg`. This replaces only `toolchain/_build/bin/tky` and runs each package's check and tests from `toolchain/`.
+
+The default caches are `toolchain/_build/cache` and `toolchain/_build/tkyx-cache`. Leave parallelism automatic or set `TKY_JOBS` according to available resources. To regenerate independently, use another checkout or new cache directories.
 
 ```sh
-mkdir -p _build
-fresh=$(mktemp -d "$PWD/_build/independent.XXXXXXXX")
+mkdir -p toolchain/_build
+fresh=$(mktemp -d "$PWD/toolchain/_build/independent.XXXXXXXX")
 TKY_CACHE_DIR="$fresh/compiler" TKYX_CACHE_DIR="$fresh/scripts" bash scripts/dev.sh dev
 ```
 
 ## Distribution
 
-`nix build` produces the release bundle. `nix build .#tsukuyomi` and the explicit [bootstrap installer](../scripts/bootstrap.tkyx) verify the Stage B/C fixed point and generate the distributed WASI Command. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
+`nix build` produces the release bundle. `nix build .#tsukuyomi` and the explicit [bootstrap installer](../toolchain/scripts/bootstrap.tkyx) verify the Stage B/C fixed point and generate the distributed WASI Command. The default, `tky` and `tkyx` flake apps run the distribution. Use the local executables for development. Reserve a full Nix release build for the distribution itself or an explicit compiler benchmark.
 
 ## Checks and apps
 
@@ -51,7 +53,7 @@ Run `bash scripts/dev.sh ci` for the VM-free suite. The dispatcher enters a depe
 | `nix run .#test-e2e-qa` | Extended host QA |
 | `nix run .#test-e2e-vm` | Isolated VM QA, with a skip message if VM support is unavailable |
 | `nix run .#docs-api` | Generate the API reference locally |
-| `nix run .#docs-build` | Rebuild `docs-site/_site` with local URL and mount settings |
+| `nix run .#docs-build` | Rebuild `docs/site/_site` with local URL and mount settings |
 | `nix run .#docs-deploy -- --dry-run` | Validate the workspace build with Wrangler. Omit `--dry-run` only to publish. |
 
 Use `nix develop .#ci` to include the JDK, Kotlin and the platform-specific test tools. The lighter `tools` shell covers the JS and AEL checks.
@@ -72,7 +74,7 @@ Check for the final seven-probe success message. A `SKIP` means the VM suite did
 
 For native Linux builds the Nix sandbox, development shell and installed wrappers supply mold. Outside Nix, put `ld.mold` on `PATH` or set `CC="clang -fuse-ld=lld"`. A missing linker fails the build. Check the linked executable with `readelf -p .comment out` and look for the mold version. Darwin retains the system linker.
 
-The dependency shells set the runtime, include and bridge paths from [bridges.nix](bridges.nix). To prepare those paths separately, run `nix build .#bridges --out-link _build/bridges`. Nix can reuse each bridge derivation across worktrees. The workspace runners read the environment first and support the traditional link as a fallback.
+The dependency shells set the runtime, include and bridge paths from [bridges.nix](bridges.nix). To prepare those paths separately, run `nix build .#bridges --out-link toolchain/_build/bridges`. Nix can reuse each bridge derivation across worktrees. The workspace runners read the environment first and support the traditional link as a fallback.
 
 ## Linking
 
@@ -94,10 +96,10 @@ bash scripts/dev.sh demo-advanced demo-ibex demo-go demo-kotlin
 bash scripts/dev.sh demo-swift
 ```
 
-Each demo runs from `_build/demos`. See [demo.sh](demo.sh) for the inputs and [demo-bindings.sh](demo-bindings.sh) for the adapter compilers. For example, this emits only Go source, module metadata, a C adapter and its rename flags.
+Each demo runs from `toolchain/_build/demos`. See [demo.sh](demo.sh) for the inputs and [demo-bindings.sh](demo-bindings.sh) for the adapter compilers. For example, this emits only Go source, module metadata, a C adapter and its rename flags.
 
 ```sh
-tky build --emit-bindings "$PWD/_build/bindings" examples/foreign_go_demo/go_fixtures
+tky build --emit-bindings "$PWD/toolchain/_build/bindings" toolchain/tests/foreign_go_demo/go_fixtures
 ```
 
 After the external build, [demo-link.sh](demo-link.sh) passes the resulting objects to `tky build`. Kotlin uses a JNI library and a Java launcher with the generated jar. Swift uses the host Swift runtime search path from `TKY_SWIFT_LIB_DIR`. Use `--emit-header` for a C ABI header and Tsukuyomi archive, or `--emit-go` for a reverse Go client.

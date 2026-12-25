@@ -51,7 +51,7 @@ Safe multi-core data parallelism is exposed in `std/array` via `parallelFill`, `
 - [Selective-Link rustls/HTTP2 Bridge, Syscall-First Standard Library, Neutral Naming, User-First Docs, and VM E2E Separation](2026-12-21-selective-rustls-syscall-std-and-user-first-docs.md)
 - [Architecture Decision Index](../DECISIONS.md)
 - [Deferred Engineering Roadmap](../ROADMAP.md)
-- [Foreign Wrapper Codegen Spec and IBSL v1 ABI](../../bridges/WRAPPER_CODEGEN_SPEC.md)
-- [Runtime Formal Verification Report](../../specs/VERIFICATION_REPORT.md)
+- [Foreign Wrapper Codegen Spec and IBSL v1 ABI](../../toolchain/bridges/WRAPPER_CODEGEN_SPEC.md)
+- [Runtime Formal Verification Report](../../toolchain/specs/VERIFICATION_REPORT.md)
 
 _This ADR was generated from the [write-adr skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-adr/SKILL.md) and [ADR template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-adr/assets/template.md.jinja)._

@@ -26,9 +26,9 @@ Public APIs, package names, filenames, token prefixes, source comments, CLI help
 
 Documentation and standard-library design enforce three user-first pillars:
 
-- Code-first beginner and intermediate guides live in `docs-site/`.
+- Code-first beginner and intermediate guides live in `docs/site/`.
 - Every `std/` package follows Effect-native signatures (`! [DomainError]`, `with { ... }` capabilities, `Layer.provideMerge`, strict LIFO `Scope`, and pull-based `Stream`).
-- Ecosystem tracking uses an automated 2-tier compatibility matrix (`docs/COMPATIBILITY.md` and `docs/compatibility/`) generated and freshness-checked by `scripts/gen_compatibility_docs.tkyx --check`.
+- Ecosystem tracking uses an automated 2-tier compatibility matrix (`docs/COMPATIBILITY.md` and `docs/compatibility/`) generated and freshness-checked by `docs/compatibility/gen_compatibility_docs.tkyx --check`.
 
 Testing permanently separates fast VM-free normal tests from isolated-VM defensive QA end-to-end runs:
 
@@ -49,9 +49,9 @@ Testing permanently separates fast VM-free normal tests from isolated-VM defensi
 
 ## Consequences
 
-- **Added:** Selective-link `crates/tky-tls-bridge` (`rustls` + HTTP/2), syscall/crate-backed `std/` invariant (FSL verification tools exempted), neutral `std/sandbox*` naming convention, centralized SHA tracking in `docs/REFERENCES.md`, code-first `docs-site/`, mandatory Effect-ization of `std/`, automated 2-tier compatibility matrix generation, and permanent normal-test vs isolated-VM E2E separation.
+- **Added:** Selective-link `crates/tky-tls-bridge` (`rustls` + HTTP/2), syscall/crate-backed `std/` invariant (FSL verification tools exempted), neutral `std/sandbox*` naming convention, centralized SHA tracking in `docs/REFERENCES.md`, code-first `docs/site/`, mandatory Effect-ization of `std/`, automated 2-tier compatibility matrix generation, and permanent normal-test vs isolated-VM E2E separation.
 - **Existing impact:** Callers needing TLS or HTTP/2 import `std/http_tls`; unrelated programs incur zero binary bloat. Package rename migration aligns existing sandbox packages with `std/sandbox*`. Normal `tky test` / `vp run ci` runs cover `std/*_security_test.tky` without requiring a VM.
-- **Future constraints:** No new `std/` package may invoke external OS binaries at runtime. Non-dependency design-reference product names are prohibited in filenames, public identifiers, token prefixes, source comments, CLI help, and user-facing documentation; only direct dependencies remain explicit, and every upstream reference must be recorded with a 40-character commit SHA in `docs/REFERENCES.md`. Compatibility tables must be regenerated via `scripts/gen_compatibility_docs.tkyx`, never hand-edited.
+- **Future constraints:** No new `std/` package may invoke external OS binaries at runtime. Non-dependency design-reference product names are prohibited in filenames, public identifiers, token prefixes, source comments, CLI help, and user-facing documentation; only direct dependencies remain explicit, and every upstream reference must be recorded with a 40-character commit SHA in `docs/REFERENCES.md`. Compatibility tables must be regenerated via `docs/compatibility/gen_compatibility_docs.tkyx`, never hand-edited.
 - **Costs and limitations:** Enabling `std/http_tls` pulls in Rust TLS/HTTP/2 dependencies (`aws_lc_rs`, `hyper`, `h2`) for that binary. HTTP/2 multi-core connection lock contention under extreme concurrency requires follow-up scaling work (tracked in `docs/ROADMAP.md`). Isolated-VM QA coverage runs only on VM-capable runners or explicitly invoked `vp run test:e2e:vm` runs.
 
 ## Related records

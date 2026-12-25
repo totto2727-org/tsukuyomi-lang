@@ -52,6 +52,6 @@ Compile-time diagnostic counters are eliminated in `--release` builds with `-DTK
 - [Wasm Two-Target Split, Native Backends, Zero-Mandatory-Dep Cross-Compilation, Content-Addressed Cache, and Unified CLI](2026-12-21-targets-backends-cross-compile-cache-and-cli.md)
 - [Architecture Decision Index](../DECISIONS.md)
 - [Deferred Engineering Roadmap](../ROADMAP.md)
-- [Runtime Formal Verification Report](../../specs/VERIFICATION_REPORT.md)
+- [Runtime Formal Verification Report](../../toolchain/specs/VERIFICATION_REPORT.md)
 
 _This ADR was generated from the [write-adr skill](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-adr/SKILL.md) and [ADR template](https://github.com/totto2727-org/agent/blob/main/plugins/totto2727-documentation/skills/write-adr/assets/template.md.jinja)._
