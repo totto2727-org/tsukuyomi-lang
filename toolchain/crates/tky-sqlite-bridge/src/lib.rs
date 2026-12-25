@@ -7,10 +7,6 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-const STATUS_OK: i32 = 0;
-const STATUS_ERR: i32 = -1;
-const OPEN_ERR: i64 = -1;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConnectionHandle(i64);
 
@@ -297,38 +293,6 @@ fn store_tls_json(json: String) -> *const c_char {
     })
 }
 
-unsafe fn write_err_buf(err_buf: *mut c_char, err_buf_len: usize, message: &str) {
-    if err_buf.is_null() || err_buf_len == 0 {
-        return;
-    }
-    let bytes = message.as_bytes();
-    let mut safe_len = bytes.len().min(err_buf_len - 1);
-    while safe_len > 0 && !message.is_char_boundary(safe_len) {
-        safe_len -= 1;
-    }
-    unsafe {
-        let dst = err_buf as *mut u8;
-        for (i, &b) in bytes[..safe_len].iter().enumerate() {
-            dst.add(i).write(if b == 0 { b' ' } else { b });
-        }
-        dst.add(safe_len).write(0);
-    }
-}
-
-unsafe fn finish_unit_buf(
-    result: Result<(), String>,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    match result {
-        Ok(()) => STATUS_OK,
-        Err(msg) => {
-            unsafe { write_err_buf(err_buf, err_buf_len, &msg) };
-            STATUS_ERR
-        }
-    }
-}
-
 fn finish_unit_tls(result: Result<(), String>) -> *const c_char {
     match result {
         Ok(()) => store_tls_json(serialize_json(&OkResponse { ok: true })),
@@ -336,46 +300,6 @@ fn finish_unit_tls(result: Result<(), String>) -> *const c_char {
     }
 }
 
-/// Open a SQLite connection (explicit out-buffer API).
-///
-/// Returns a positive connection handle on success, or a negative value on error while writing a
-/// NUL-terminated error message into `err_buf` when `err_buf` is non-null and `err_buf_len > 0`.
-///
-/// # Safety
-/// `path` must be null or a valid NUL-terminated string. If `err_buf` is non-null, it must be
-/// writable for at least `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_open_buf(
-    path: *const c_char,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i64 {
-    let result = unsafe { cstr_to_str(path, "path") }.and_then(open_inner);
-    match result {
-        Ok(handle) => handle.id(),
-        Err(msg) => {
-            unsafe { write_err_buf(err_buf, err_buf_len, &msg) };
-            OPEN_ERR
-        }
-    }
-}
-
-/// Close a SQLite connection handle (explicit out-buffer API).
-///
-/// Returns `0` on success or `-1` on error.
-///
-/// # Safety
-/// If `err_buf` is non-null, it must be writable for at least `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_close_buf(
-    handle: i64,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    unsafe { finish_unit_buf(close_inner(handle), err_buf, err_buf_len) }
-}
-
-// Both return conventions decode the same borrowed inputs. Only the output lifetime differs.
 unsafe fn statement<T: Serialize>(
     sql: *const c_char,
     params_json: *const c_char,
@@ -384,143 +308,6 @@ unsafe fn statement<T: Serialize>(
     let sql = unsafe { cstr_to_str(sql, "sql") }?;
     let params = unsafe { cstr_to_str(params_json, "params_json") }?;
     run(sql, params).map(|response| serialize_json(&response))
-}
-
-unsafe fn statement_buf(
-    out_json: *mut *mut c_char,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-    run: impl FnOnce() -> Result<String, String>,
-) -> i32 {
-    if out_json.is_null() {
-        unsafe { write_err_buf(err_buf, err_buf_len, "out_json pointer is null") };
-        return STATUS_ERR;
-    }
-    unsafe { out_json.write(std::ptr::null_mut()) };
-    match run() {
-        Ok(resp) => {
-            let ptr = json_to_cstring(resp).into_raw();
-            unsafe { out_json.write(ptr) };
-            STATUS_OK
-        }
-        Err(msg) => {
-            unsafe { write_err_buf(err_buf, err_buf_len, &msg) };
-            STATUS_ERR
-        }
-    }
-}
-
-/// Execute a non-query SQL statement with typed JSON parameters (explicit out-buffer API).
-///
-/// On success, writes a heap-allocated JSON string (`{"ok":true,"rows_affected":...,"last_insert_id":...}`)
-/// to `*out_json` and returns `0`. Callers must free `*out_json` with `tky_sqlite_free_string`.
-///
-/// # Safety
-/// `sql` and `params_json` must be null or valid NUL-terminated strings. `out_json` must be null
-/// or a valid writable pointer. If `err_buf` is non-null, it must be writable for at least
-/// `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_exec_buf(
-    handle: i64,
-    sql: *const c_char,
-    params_json: *const c_char,
-    out_json: *mut *mut c_char,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    unsafe {
-        statement_buf(out_json, err_buf, err_buf_len, || {
-            statement(sql, params_json, |sql, params| {
-                exec_inner(handle, sql, params)
-            })
-        })
-    }
-}
-
-/// Execute a query SQL statement with typed JSON parameters (explicit out-buffer API).
-///
-/// On success, writes a heap-allocated JSON string (`{"ok":true,"columns":[...],"rows":[...]}`)
-/// to `*out_json` and returns `0`. Callers must free `*out_json` with `tky_sqlite_free_string`.
-///
-/// # Safety
-/// `sql` and `params_json` must be null or valid NUL-terminated strings. `out_json` must be null
-/// or a valid writable pointer. If `err_buf` is non-null, it must be writable for at least
-/// `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_query_buf(
-    handle: i64,
-    sql: *const c_char,
-    params_json: *const c_char,
-    out_json: *mut *mut c_char,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    unsafe {
-        statement_buf(out_json, err_buf, err_buf_len, || {
-            statement(sql, params_json, |sql, params| {
-                query_inner(handle, sql, params)
-            })
-        })
-    }
-}
-
-/// Execute `BEGIN IMMEDIATE` on the given connection handle (explicit out-buffer API).
-///
-/// # Safety
-/// If `err_buf` is non-null, it must be writable for at least `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_begin_immediate_buf(
-    handle: i64,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    unsafe {
-        finish_unit_buf(
-            tx_exec_inner(handle, "BEGIN IMMEDIATE"),
-            err_buf,
-            err_buf_len,
-        )
-    }
-}
-
-/// Execute `COMMIT` on the given connection handle (explicit out-buffer API).
-///
-/// # Safety
-/// If `err_buf` is non-null, it must be writable for at least `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_commit_buf(
-    handle: i64,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    unsafe { finish_unit_buf(tx_exec_inner(handle, "COMMIT"), err_buf, err_buf_len) }
-}
-
-/// Execute `ROLLBACK` on the given connection handle (explicit out-buffer API).
-///
-/// # Safety
-/// If `err_buf` is non-null, it must be writable for at least `err_buf_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_rollback_buf(
-    handle: i64,
-    err_buf: *mut c_char,
-    err_buf_len: usize,
-) -> i32 {
-    unsafe { finish_unit_buf(tx_exec_inner(handle, "ROLLBACK"), err_buf, err_buf_len) }
-}
-
-/// Free a string previously returned via `*out_json` by `tky_sqlite_exec_buf` or
-/// `tky_sqlite_query_buf`. Passing null is a no-op.
-///
-/// # Safety
-/// `ptr` must be null or a pointer previously allocated by this crate and not yet freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_sqlite_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            drop(CString::from_raw(ptr));
-        }
-    }
 }
 
 /// Open a SQLite connection (TLS-envelope API).
@@ -637,25 +424,13 @@ mod tests {
         ))
     }
 
-    fn read_cstr_buf(buf: &[c_char]) -> Result<String, String> {
-        let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
-        cstr.to_str()
-            .map(ToOwned::to_owned)
-            .map_err(|e| format!("non-UTF8 buffer: {e}"))
-    }
-
     #[test]
     fn null_response_is_distinct_from_invalid_json() {
         assert_eq!(
             parse_tls_ptr(std::ptr::null()).err().as_deref(),
             Some("TLS pointer was null")
         );
-        assert_eq!(
-            take_out_json(std::ptr::null_mut()).err().as_deref(),
-            Some("out_json pointer was null")
-        );
         assert!(parse_tls_ptr(c"invalid".as_ptr()).is_err());
-        assert!(take_out_json(c"invalid".to_owned().into_raw()).is_err());
     }
 
     fn parse_tls_ptr(ptr: *const c_char) -> Result<JsonValue, String> {
@@ -666,18 +441,6 @@ mod tests {
             .to_str()
             .map_err(|e| format!("TLS string was not UTF-8: {e}"))?;
         serde_json::from_str(s).map_err(|e| format!("invalid TLS JSON `{s}`: {e}"))
-    }
-
-    fn take_out_json(ptr: *mut c_char) -> Result<JsonValue, String> {
-        if ptr.is_null() {
-            return Err("out_json pointer was null".to_string());
-        }
-        let parsed = unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .map_err(|e| format!("out_json was not UTF-8: {e}"))
-            .and_then(|s| serde_json::from_str(s).map_err(|e| format!("invalid JSON `{s}`: {e}")));
-        unsafe { tky_sqlite_free_string(ptr) };
-        parsed
     }
 
     fn cstr(s: &str) -> Result<CString, String> {
@@ -697,9 +460,10 @@ mod tests {
             for step in case["steps"].as_array().ok_or("missing steps")? {
                 match step["action"].as_str().ok_or("missing action")? {
                     "acquire" => {
-                        handle = unsafe {
-                            tky_sqlite_open_buf(c":memory:".as_ptr(), std::ptr::null_mut(), 0)
-                        };
+                        let open_resp =
+                            parse_tls_ptr(unsafe { tky_sqlite_open(c":memory:".as_ptr()) })?;
+                        assert_eq!(open_resp["ok"], json!(true));
+                        handle = open_resp["handle"].as_i64().ok_or("missing handle")?;
                         connection = Arc::downgrade(&get_connection(handle)?);
                         assert!(connection.upgrade().is_some());
                     }
@@ -717,65 +481,25 @@ mod tests {
     }
 
     #[test]
-    fn owned_result_survives_close_and_stale_query_clears_output() -> Result<(), String> {
-        unsafe {
-            let handle = tky_sqlite_open_buf(c":memory:".as_ptr(), std::ptr::null_mut(), 0);
-            assert!(handle > 0);
-            let connection = Arc::downgrade(&get_connection(handle)?);
-            let query = |out: &mut *mut c_char| {
-                tky_sqlite_query_buf(
-                    handle,
-                    c"SELECT 42".as_ptr(),
-                    c"[]".as_ptr(),
-                    out,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            let mut owned = std::ptr::null_mut();
-            assert_eq!(query(&mut owned), STATUS_OK);
-            assert_eq!(
-                tky_sqlite_close_buf(handle, std::ptr::null_mut(), 0),
-                STATUS_OK
-            );
-            assert!(connection.upgrade().is_none());
-            let mut stale = owned;
-            assert_eq!(query(&mut stale), STATUS_ERR);
-            assert!(stale.is_null());
-            assert_eq!(take_out_json(owned)?["ok"], true);
-            tky_sqlite_free_string(std::ptr::null_mut());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn buf_api_crud_all_param_and_cell_types() -> Result<(), String> {
-        let mut err_buf = [0 as c_char; 512];
+    fn tls_api_crud_all_param_and_cell_types() -> Result<(), String> {
         let mem = cstr(":memory:")?;
-        let handle =
-            unsafe { tky_sqlite_open_buf(mem.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        let open_resp = parse_tls_ptr(unsafe { tky_sqlite_open(mem.as_ptr()) })?;
+        assert_eq!(open_resp["ok"], json!(true));
+        let handle = open_resp["handle"]
+            .as_i64()
+            .ok_or("missing handle in open response")?;
         assert!(handle > 0);
 
         let create_sql = cstr(
             "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER, flag INTEGER, label TEXT, note TEXT, score REAL, raw BLOB, UNIQUE(label))",
         )?;
         let empty_params = cstr("[]")?;
-        let mut out: *mut c_char = std::ptr::null_mut();
         assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    handle,
-                    create_sql.as_ptr(),
-                    empty_params.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
+            parse_tls_ptr(unsafe {
+                tky_sqlite_exec(handle, create_sql.as_ptr(), empty_params.as_ptr())
+            })?["ok"],
+            json!(true)
         );
-        let create_resp = take_out_json(out)?;
-        assert_eq!(create_resp["ok"], json!(true));
 
         let insert_sql = cstr(
             "INSERT INTO items (n, flag, label, note, score, raw) VALUES (?1, ?2, ?3, ?4, 1.5, X'0A0BFF')",
@@ -784,21 +508,9 @@ mod tests {
             r#"[{"t":"int","v":42},{"t":"bool","v":true},{"t":"str","v":"alpha"},{"t":"null"}]"#,
         )?;
         assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    handle,
-                    insert_sql.as_ptr(),
-                    insert_params.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
-        );
-        let insert_resp = take_out_json(out)?;
-        assert_eq!(
-            insert_resp,
+            parse_tls_ptr(unsafe {
+                tky_sqlite_exec(handle, insert_sql.as_ptr(), insert_params.as_ptr())
+            })?,
             json!({"ok": true, "rows_affected": 1, "last_insert_id": 1})
         );
 
@@ -806,42 +518,18 @@ mod tests {
             r#"[{"t":"int","v":-7},{"t":"bool","v":false},{"t":"str","v":"beta"},{"t":"str","v":"kept"}]"#,
         )?;
         assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    handle,
-                    insert_sql.as_ptr(),
-                    insert_params_2.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
-        );
-        let insert_resp_2 = take_out_json(out)?;
-        assert_eq!(
-            insert_resp_2,
+            parse_tls_ptr(unsafe {
+                tky_sqlite_exec(handle, insert_sql.as_ptr(), insert_params_2.as_ptr())
+            })?,
             json!({"ok": true, "rows_affected": 1, "last_insert_id": 2})
         );
 
         let query_sql =
             cstr("SELECT id, n, flag, label, note, score, raw FROM items ORDER BY id ASC")?;
         assert_eq!(
-            unsafe {
-                tky_sqlite_query_buf(
-                    handle,
-                    query_sql.as_ptr(),
-                    empty_params.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
-        );
-        let query_resp = take_out_json(out)?;
-        assert_eq!(
-            query_resp,
+            parse_tls_ptr(unsafe {
+                tky_sqlite_query(handle, query_sql.as_ptr(), empty_params.as_ptr())
+            })?,
             json!({
                 "ok": true,
                 "columns": ["id", "n", "flag", "label", "note", "score", "raw"],
@@ -869,143 +557,101 @@ mod tests {
         );
 
         // Unique constraint violation surfaces as an error.
-        let dup_rc = unsafe {
-            tky_sqlite_exec_buf(
-                handle,
-                insert_sql.as_ptr(),
-                insert_params.as_ptr(),
-                &mut out,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-            )
-        };
-        assert_eq!(dup_rc, STATUS_ERR);
-        assert!(out.is_null());
-        let dup_err = read_cstr_buf(&err_buf)?;
-        assert!(dup_err.contains("UNIQUE"));
-
-        // Freeing null is safe.
-        unsafe { tky_sqlite_free_string(std::ptr::null_mut()) };
+        let dup_resp = parse_tls_ptr(unsafe {
+            tky_sqlite_exec(handle, insert_sql.as_ptr(), insert_params.as_ptr())
+        })?;
+        assert_eq!(dup_resp["ok"], json!(false));
+        assert!(
+            dup_resp["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("UNIQUE"))
+        );
 
         assert_eq!(
-            unsafe { tky_sqlite_close_buf(handle, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_close(handle) })?,
+            json!({"ok": true})
         );
-        assert_eq!(
-            unsafe { tky_sqlite_close_buf(handle, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_ERR
+        let double_close = parse_tls_ptr(unsafe { tky_sqlite_close(handle) })?;
+        assert_eq!(double_close["ok"], json!(false));
+        assert!(
+            double_close["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("unknown SQLite handle"))
         );
-        let closed_err = read_cstr_buf(&err_buf)?;
-        assert!(closed_err.contains("unknown SQLite handle"));
+        let stale_query = parse_tls_ptr(unsafe {
+            tky_sqlite_query(handle, query_sql.as_ptr(), empty_params.as_ptr())
+        })?;
+        assert_eq!(stale_query["ok"], json!(false));
+        assert!(
+            stale_query["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("unknown SQLite handle"))
+        );
         Ok(())
     }
 
     #[test]
-    fn buf_api_transactions_and_temp_file_persistence() -> Result<(), String> {
+    fn tls_api_transactions_and_temp_file_persistence() -> Result<(), String> {
         let path = temp_db_path();
         let path_str = path
             .to_str()
             .ok_or_else(|| "temp path was not UTF-8".to_string())?;
         let path_c = cstr(path_str)?;
-        let mut err_buf = [0 as c_char; 512];
-        let mut out: *mut c_char = std::ptr::null_mut();
         let empty = cstr("[]")?;
 
-        let h1 =
-            unsafe { tky_sqlite_open_buf(path_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        let open_h1 = parse_tls_ptr(unsafe { tky_sqlite_open(path_c.as_ptr()) })?;
+        assert_eq!(open_h1["ok"], json!(true));
+        let h1 = open_h1["handle"].as_i64().ok_or("missing handle h1")?;
         assert!(h1 > 0);
         let ddl = cstr("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)")?;
         assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    h1,
-                    ddl.as_ptr(),
-                    empty.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_exec(h1, ddl.as_ptr(), empty.as_ptr()) })?["ok"],
+            json!(true)
         );
-        let _ = take_out_json(out)?;
 
         let ins = cstr("INSERT INTO kv (k, v) VALUES (?1, ?2)")?;
         let p_commit = cstr(r#"[{"t":"str","v":"keep"},{"t":"int","v":10}]"#)?;
         let p_rollback = cstr(r#"[{"t":"str","v":"drop"},{"t":"int","v":20}]"#)?;
 
         assert_eq!(
-            unsafe { tky_sqlite_begin_immediate_buf(h1, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_begin_immediate(h1) })?,
+            json!({"ok": true})
         );
         assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    h1,
-                    ins.as_ptr(),
-                    p_commit.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_exec(h1, ins.as_ptr(), p_commit.as_ptr()) })?["ok"],
+            json!(true)
         );
-        let _ = take_out_json(out)?;
         assert_eq!(
-            unsafe { tky_sqlite_commit_buf(h1, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_commit(h1) })?,
+            json!({"ok": true})
         );
 
         assert_eq!(
-            unsafe { tky_sqlite_begin_immediate_buf(h1, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_begin_immediate(h1) })?,
+            json!({"ok": true})
         );
         assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    h1,
-                    ins.as_ptr(),
-                    p_rollback.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_exec(h1, ins.as_ptr(), p_rollback.as_ptr()) })?["ok"],
+            json!(true)
         );
-        let _ = take_out_json(out)?;
         assert_eq!(
-            unsafe { tky_sqlite_rollback_buf(h1, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_rollback(h1) })?,
+            json!({"ok": true})
         );
 
         assert_eq!(
-            unsafe { tky_sqlite_close_buf(h1, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_close(h1) })?,
+            json!({"ok": true})
         );
 
         // Reopen file to verify committed row persisted and rolled-back row did not.
-        let h2 =
-            unsafe { tky_sqlite_open_buf(path_c.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
+        let open_h2 = parse_tls_ptr(unsafe { tky_sqlite_open(path_c.as_ptr()) })?;
+        assert_eq!(open_h2["ok"], json!(true));
+        let h2 = open_h2["handle"].as_i64().ok_or("missing handle h2")?;
         assert!(h2 > 0);
         let sel = cstr("SELECT k, v FROM kv ORDER BY k ASC")?;
         assert_eq!(
-            unsafe {
-                tky_sqlite_query_buf(
-                    h2,
-                    sel.as_ptr(),
-                    empty.as_ptr(),
-                    &mut out,
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_OK
-        );
-        let resp = take_out_json(out)?;
-        assert_eq!(
-            resp,
+            parse_tls_ptr(unsafe { tky_sqlite_query(h2, sel.as_ptr(), empty.as_ptr()) })?,
             json!({
                 "ok": true,
                 "columns": ["k", "v"],
@@ -1013,8 +659,8 @@ mod tests {
             })
         );
         assert_eq!(
-            unsafe { tky_sqlite_close_buf(h2, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
+            parse_tls_ptr(unsafe { tky_sqlite_close(h2) })?,
+            json!({"ok": true})
         );
         let _ = std::fs::remove_file(&path);
         Ok(())
@@ -1144,61 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn error_buffers_preserve_utf8_boundaries_and_escape_nuls() {
-        let mut buf = [1; 4];
-        unsafe { write_err_buf(buf.as_mut_ptr(), buf.len(), "x日") };
-        assert_eq!(read_cstr_buf(&buf).unwrap(), "x");
-        unsafe { write_err_buf(buf.as_mut_ptr(), buf.len(), "x\0y") };
-        assert_eq!(read_cstr_buf(&buf).unwrap(), "x y");
+    fn json_to_cstring_escapes_embedded_nuls() {
         assert_eq!(json_to_cstring("x\0y".into()).to_bytes(), br"x\u0000y");
-    }
-
-    #[test]
-    fn buf_api_null_ptr_and_error_truncation() -> Result<(), String> {
-        let mut small = [0 as c_char; 8];
-        let rc = unsafe { tky_sqlite_open_buf(std::ptr::null(), small.as_mut_ptr(), small.len()) };
-        assert_eq!(rc, OPEN_ERR);
-        let msg = read_cstr_buf(&small)?;
-        assert_eq!(msg, "path po");
-
-        let mem = cstr(":memory:")?;
-        let mut err_buf = [0 as c_char; 128];
-        let h = unsafe { tky_sqlite_open_buf(mem.as_ptr(), err_buf.as_mut_ptr(), err_buf.len()) };
-        assert!(h > 0);
-        let sel = cstr("SELECT 1")?;
-        let empty = cstr("[]")?;
-        assert_eq!(
-            unsafe {
-                tky_sqlite_exec_buf(
-                    h,
-                    sel.as_ptr(),
-                    empty.as_ptr(),
-                    std::ptr::null_mut(),
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_ERR
-        );
-        assert!(read_cstr_buf(&err_buf)?.contains("out_json pointer is null"));
-        assert_eq!(
-            unsafe {
-                tky_sqlite_query_buf(
-                    h,
-                    sel.as_ptr(),
-                    empty.as_ptr(),
-                    std::ptr::null_mut(),
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                )
-            },
-            STATUS_ERR
-        );
-        assert!(read_cstr_buf(&err_buf)?.contains("out_json pointer is null"));
-        assert_eq!(
-            unsafe { tky_sqlite_close_buf(h, err_buf.as_mut_ptr(), err_buf.len()) },
-            STATUS_OK
-        );
-        Ok(())
     }
 }

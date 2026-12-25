@@ -1,5 +1,5 @@
--- Tsukuyomi Domain Extensions Demo (Wasm: zero foreign calls, pure-tky LayerMemory)
--- Exercises: @stream, @resilience, @sql + @sql_sqlite.LayerMemory, @ai + @ai_openai (offline mock)
+-- Tsukuyomi Domain Extensions Demo (Wasm: zero foreign calls, host-injected SqlClient mock)
+-- Exercises: @stream, @resilience, @sql (mock host SqlClient via Effect.provide, e.g. D1), @ai + @ai_openai (offline mock)
 
 pub(all) record TaskRow {
   id : Int,
@@ -43,9 +43,161 @@ fn decodeAiSummary j =
 fn summaryTuple : AiSummary -> (String, Int, Bool)
 fn summaryTuple s = (s.title, s.score, s.ok)
 
+fn sqlCreateTasks : Unit -> String
+fn sqlCreateTasks () = "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL)"
+
+fn sqlInsertTask : Unit -> String
+fn sqlInsertTask () = "INSERT INTO tasks (title, done) VALUES (?, ?)"
+
+fn sqlCountTasks : Unit -> String
+fn sqlCountTasks () = "SELECT COUNT(*) AS cnt FROM tasks"
+
+fn sqlSelectTaskByTitle : Unit -> String
+fn sqlSelectTaskByTitle () = "SELECT id, title, done FROM tasks WHERE title = ?"
+
+record MockTaskStore {
+  committed : MutableArray TaskRow,
+  staged : MutableArray TaskRow,
+  inTx : Ref,
+  nextId : Ref,
+  stagedNextId : Ref
+}
+
+fn newMockTaskStore : Unit -> MockTaskStore with { Mut }
+fn newMockTaskStore () =
+  MockTaskStore {
+    committed = @mutableArray.new (),
+    staged = @mutableArray.new (),
+    inTx = @ref.new 0,
+    nextId = @ref.new 1,
+    stagedNextId = @ref.new 1
+  }
+
+fn copyTaskRows : MutableArray TaskRow -> MutableArray TaskRow -> Unit with { Mut }
+fn copyTaskRows src dst =
+  let _ = @mutableArray.clear dst
+  let items = @mutableArray.toList src
+  @list.fold (\_ r ->
+    let _ = @mutableArray.push dst r
+    ()) () items
+
+fn activeRowsArr : MockTaskStore -> MutableArray TaskRow with { Mut }
+fn activeRowsArr store =
+  if @ref.get store.inTx == 1 then store.staged else store.committed
+
+fn mockBeginTx : MockTaskStore -> Unit ! [@sql.SqlError] with { Mut }
+fn mockBeginTx store =
+  if @ref.get store.inTx == 1 then
+    raise (@sql.SqlError { message = "nested transaction not supported by mock" })
+  else
+    let _ = copyTaskRows store.committed store.staged
+    let _ = @ref.set store.stagedNextId (@ref.get store.nextId)
+    @ref.set store.inTx 1
+
+fn mockCommitTx : MockTaskStore -> Unit ! [@sql.SqlError] with { Mut }
+fn mockCommitTx store =
+  if @ref.get store.inTx == 0 then
+    raise (@sql.SqlError { message = "no active transaction in mock" })
+  else
+    let _ = copyTaskRows store.staged store.committed
+    let _ = @ref.set store.nextId (@ref.get store.stagedNextId)
+    @ref.set store.inTx 0
+
+fn mockRollbackTx : MockTaskStore -> Unit ! [@sql.SqlError] with { Mut }
+fn mockRollbackTx store =
+  if @ref.get store.inTx == 0 then
+    raise (@sql.SqlError { message = "no active transaction in mock" })
+  else
+    let _ = copyTaskRows store.committed store.staged
+    let _ = @ref.set store.stagedNextId (@ref.get store.nextId)
+    @ref.set store.inTx 0
+
+fn expectStringParam : List @sql.SqlParam -> Int -> String ! [@sql.SqlError]
+fn expectStringParam params idx =
+  match @list.get params idx with
+    | Some p ->
+      match p with
+        | @sql.PString s -> s
+        | _ -> raise (@sql.SqlError { message = "expected string param" })
+    | None -> raise (@sql.SqlError { message = "missing string param" })
+
+fn expectBoolParam : List @sql.SqlParam -> Int -> Bool ! [@sql.SqlError]
+fn expectBoolParam params idx =
+  match @list.get params idx with
+    | Some p ->
+      match p with
+        | @sql.PBool b -> b
+        | _ -> raise (@sql.SqlError { message = "expected bool param" })
+    | None -> raise (@sql.SqlError { message = "missing bool param" })
+
+fn mockExec : MockTaskStore -> String -> List @sql.SqlParam -> @sql.ExecResult ! [@sql.SqlError] with { Mut }
+fn mockExec store sql params =
+  if sql == sqlCreateTasks () then
+    @sql.ExecResult { rowsAffected = 0, lastInsertId = 0 }
+  else if sql == sqlInsertTask () then
+    let title = expectStringParam params 0
+    let done = expectBoolParam params 1
+    let txActive = @ref.get store.inTx == 1
+    let idRef = if txActive then store.stagedNextId else store.nextId
+    let rowsArr = if txActive then store.staged else store.committed
+    let id = @ref.get idRef
+    let _ = @ref.set idRef (id + 1)
+    let row = TaskRow { id = id, title = title, done = done }
+    let _ = @mutableArray.push rowsArr row
+    @sql.ExecResult { rowsAffected = 1, lastInsertId = id }
+  else
+    raise (@sql.SqlError { message = "unsupported mock SQL statement: " ++ sql })
+
+fn taskRowToSqlRow : TaskRow -> @sql.SqlRow
+fn taskRowToSqlRow row =
+  let m0 : Map String @sql.SqlValue = @map.empty ()
+  let m1 = @map.set m0 "id" (@sql.VInt row.id)
+  let m2 = @map.set m1 "title" (@sql.VString row.title)
+  let m3 = @map.set m2 "done" (@sql.VBool row.done)
+  @sql.rowFromMap m3
+
+fn collectMatchingTaskRows : List TaskRow -> Int -> Int -> String -> MutableArray @sql.SqlRow -> Unit with { Mut }
+fn collectMatchingTaskRows rows i n targetTitle out =
+  if i >= n then ()
+  else
+    let _ =
+      match @list.get rows i with
+        | Some r ->
+          if r.title == targetTitle then @mutableArray.push out (taskRowToSqlRow r) else ()
+        | None -> ()
+    collectMatchingTaskRows rows (i + 1) n targetTitle out
+
+fn mockQuery : MockTaskStore -> String -> List @sql.SqlParam -> List @sql.SqlRow ! [@sql.SqlError] with { Mut }
+fn mockQuery store sql params =
+  let rowsArr = activeRowsArr store
+  if sql == sqlCountTasks () then
+    [@sql.rowFromMap (@map.set (@map.empty ()) "cnt" (@sql.VInt (@mutableArray.len rowsArr)))]
+  else if sql == sqlSelectTaskByTitle () then
+    let targetTitle = expectStringParam params 0
+    let rows = @mutableArray.toList rowsArr
+    @mut.withLocalMut (\() ->
+      let out = @mutableArray.new ()
+      let _ = collectMatchingTaskRows rows 0 (@list.len rows) targetTitle out
+      @mutableArray.toList out)
+  else
+    raise (@sql.SqlError { message = "unsupported mock SQL query: " ++ sql })
+
+scoped layer HostMockSqlClientLayer : @sql.SqlClient with { Mut } = {
+  acquire = newMockTaskStore (),
+  release = \_ -> (),
+  make = \store -> {
+    exec = \sql params -> mockExec store sql params,
+    query = \sql params -> mockQuery store sql params,
+    queryDecode = \sql params dec -> @sql.decodeRows (mockQuery store sql params) dec,
+    beginTx = \_ -> mockBeginTx store,
+    commitTx = \_ -> mockCommitTx store,
+    rollbackTx = \_ -> mockRollbackTx store
+  }
+}
+
 fn countRows : Unit -> Int ! [@sql.SqlError] with { @sql.SqlClient }
 fn countRows () =
-  let rows = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM tasks" []
+  let rows = @sql.SqlClient.query (sqlCountTasks ()) []
   match @list.get rows 0 with
     | Some first -> @sql.rowGetInt first "cnt"
     | None -> raise (@sql.SqlError { message = "Missing task count" })
@@ -158,25 +310,23 @@ fn demoResilience () =
   @io.println "[Wasm Demo 2] @resilience (CircuitBreaker & RateLimiter) OK"
   ()
 
-fn demoSqlMemory : Unit -> Unit ! Never with { Io, Clock, Async, Mut, Proc }
-fn demoSqlMemory () =
+fn demoSqlHostInjected : Unit -> Unit ! Never with { Io, Clock, Async, Mut, Proc }
+fn demoSqlHostInjected () =
   let status =
     (
       let _ =
-        @sql.SqlClient.exec
-          "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL)"
-          []
+        @sql.SqlClient.exec (sqlCreateTasks ()) []
       let res =
         @sql.withTransaction (\() ->
           @sql.SqlClient.exec
-            "INSERT INTO tasks (title, done) VALUES (?, ?)"
+            (sqlInsertTask ())
             [@sql.PString "committed", @sql.PBool true])
       verifyEq res.rowsAffected 1
       verifyEq (countRows ()) 1
 
       let decoded =
         @sql.SqlClient.queryDecode
-          "SELECT id, title, done FROM tasks WHERE title = ?"
+          (sqlSelectTaskByTitle ())
           [@sql.PString "committed"]
           decodeTaskRow
       verifyEq (@list.len decoded) 1
@@ -190,7 +340,7 @@ fn demoSqlMemory () =
             @sql.withTransaction (\() ->
               let _ =
                 @sql.SqlClient.exec
-                  "INSERT INTO tasks (title, done) VALUES (?, ?)"
+                  (sqlInsertTask ())
                   [@sql.PString "rolled_back_err", @sql.PBool false]
               raise (@sql.SqlError { message = "simulated failure" }))
           "ok"
@@ -205,7 +355,7 @@ fn demoSqlMemory () =
         @sql.withTransactionResultAsync (\() ->
           let _ =
             @sql.SqlClient.exec
-              "INSERT INTO tasks (title, done) VALUES (?, ?)"
+              (sqlInsertTask ())
               [@sql.PString "rolled_back_cancel", @sql.PBool false]
           (
             let _ = @clock.sleepMs 500
@@ -217,12 +367,12 @@ fn demoSqlMemory () =
       verifyEq (countRows ()) 1
       "ok"
     )
-      |> Effect.provide @sql_sqlite.LayerMemory
+      |> Effect.provide HostMockSqlClientLayer
       |> catch
-        | @sql.SqlError { message } -> "mem-err:" ++ message
+        | @sql.SqlError { message } -> "mock-err:" ++ message
   verifyEq status "ok"
 
-  @io.println "[Wasm Demo 3] @sql + @sql_sqlite.LayerMemory (commit/err-rollback/timeout-rollback) OK"
+  @io.println "[Wasm Demo 3] @sql + host-injected SqlClient mock (commit/err-rollback/timeout-rollback) OK"
   ()
 
 fn demoAi : Unit -> Unit ! Never with { Io, Proc }
@@ -286,7 +436,7 @@ pub fn main () =
   @io.println "=== Tsukuyomi Domain Extensions Demo (Wasm) ==="
   let _ = demoStream ()
   let _ = demoResilience ()
-  let _ = demoSqlMemory ()
+  let _ = demoSqlHostInjected ()
   let _ = demoAi ()
   @io.println "=== All Wasm domain demos passed ==="
   ()

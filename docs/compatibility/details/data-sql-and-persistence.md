@@ -4,7 +4,7 @@
 
 [Back to Compatibility Matrix](../README.md) | [Top-Level Entry](../../COMPATIBILITY.md)
 
-Effect-native SqlClient contract (std/sql) with bound parameters and scoped transactions, native/Wasm SQLite bridge (std/sql_sqlite), and planned drivers/ORM/DataFrames.
+Effect-native SqlClient contract (std/sql) with bound parameters and scoped transactions, native SQLite bridge (std/sql_sqlite, with host-injected SqlClient on Wasm), and planned drivers/ORM/DataFrames.
 
 - Category slug: `data-sql-and-persistence`
 - Source entries: 19 (9 implemented, 0 in_progress, 10 planned, 0 out_of_scope)
@@ -32,11 +32,11 @@ Effect-native SqlClient contract (std/sql) with bound parameters and scoped tran
 
 ### `std/sql_sqlite` (`implemented`)
 
-- Unified sources: `@effect/sql-sqlite-node`, `@effect/sql-sqlite-bun`, `@effect/sql-sqlite-wasm`
+- Unified sources: `@effect/sql-sqlite-node`, `@effect/sql-sqlite-bun`
 - Effect signature: ! [SqlError] with { SqliteConfig }
-- Layer / Scope / Stream contract: Native bridge via crates/tky-sqlite-bridge; SqliteMemoryPathConfig provides isolated in-memory test Layer.
+- Layer / Scope / Stream contract: Native rusqlite bridge via crates/tky-sqlite-bridge (LayerNative, LayerNativeMemory, SqliteMemoryPathConfig); Wasm targets inject host SqlClient layers via Effect.provide.
 - FSL spec: `std/sql_sqlite/std_sql_tx.fsl`
-- Tests: `std/sql_sqlite/sql_sqlite_test.tky`, `std/sql_sqlite/transaction_conformance_e2e_test.tky`, `std/sql_sqlite/sql_rls_conformance_e2e_test.tky`, `std/sql_sqlite/std_sql_tx.testplan.json`
+- Tests: `std/sql_sqlite/sql_sqlite_test.tky`, `std/sql_sqlite/sql_sqlite_e2e_test.tky`, `std/sql_sqlite/transaction_conformance_e2e_test.tky`, `std/sql_sqlite/sql_rls_conformance_e2e_test.tky`, `std/sql_sqlite/std_sql_tx.testplan.json`
 
 #### Key APIs
 
@@ -86,24 +86,24 @@ Effect-native SqlClient contract (std/sql) with bound parameters and scoped tran
 
 ## Mapped Tier 1 Source Entries
 
-| Ecosystem              | Source Package                     | SHA            | Tsukuyomi Target  | Status        | FSL Spec                                       | Effect / Design Notes                                                 |
-| ---------------------- | ---------------------------------- | -------------- | ----------------- | ------------- | ---------------------------------------------- | --------------------------------------------------------------------- |
-| `moonbitstack`         | `moondata`                         | `4a2c44d24623` | `std/dataframe`   | `planned`     | -                                              | Columnar DataFrame and lazy query optimizer                           |
-| `moonbitstack`         | `moondb`                           | `005457e5381f` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified SqlClient capability contract with typed SqlError and tx      |
-| `moonbitstack`         | `moonorm`                          | `2d2fa80aeb21` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Bound-parameter SQL toolkit unified into std/sql + std/schema         |
-| `moonbitstack`         | `moonpgq`                          | `0978f58b7d9c` | `std/graph_query` | `planned`     | -                                              | Property graph queries (Gremlin/openCypher/GQL)                       |
-| `effect-ts`            | `packages/sql/clickhouse`          | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | ClickHouse driver implementing unified std/sql capability             |
-| `effect-ts`            | `packages/sql/d1`                  | `53597b351b66` | `std/cloudflare`  | `implemented` | `std/cloudflare/per_request_env_isolation.fsl` | Cloudflare D1 binding unified under std/cloudflare CfD1 + std/sql     |
-| `effect-ts`            | `packages/sql/libsql`              | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | libSQL/Turso driver implementing unified std/sql capability           |
-| `effect-ts`            | `packages/sql/mssql`               | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | MSSQL driver implementing unified std/sql capability                  |
-| `effect-ts`            | `packages/sql/mysql2`              | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | MySQL driver implementing unified std/sql capability                  |
-| `effect-ts`            | `packages/sql/pg`                  | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | PostgreSQL driver implementing unified std/sql capability             |
-| `effect-ts`            | `packages/sql/pglite`              | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | Embedded PGlite driver implementing unified std/sql capability        |
-| `effect-ts`            | `packages/sql/sqlite-bun`          | `53597b351b66` | `std/sql_sqlite`  | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified SQLite driver (native/wasm bridge)                            |
-| `effect-ts`            | `packages/sql/sqlite-do`           | `53597b351b66` | `std/cloudflare`  | `implemented` | `std/cloudflare/per_request_env_isolation.fsl` | Durable Object SQLite unified under std/cloudflare CfDurableObject    |
-| `effect-ts`            | `packages/sql/sqlite-node`         | `53597b351b66` | `std/sql_sqlite`  | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified native SQLite driver via tky-sqlite-bridge                    |
-| `effect-ts`            | `packages/sql/sqlite-react-native` | `53597b351b66` | `std/sql_sqlite`  | `planned`     | -                                              | Mobile SQLite bridge roadmap under std/sql_sqlite                     |
-| `effect-ts`            | `packages/sql/sqlite-wasm`         | `53597b351b66` | `std/sql_sqlite`  | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | SQLite Wasm target support via std/sql_sqlite                         |
-| `effect-ts`            | `effect/persistence`               | `53597b351b66` | `std/kv`          | `planned`     | -                                              | Key-value persistence capability (FileKV live in std/platform_native) |
-| `effect-ts`            | `effect/sql`                       | `53597b351b66` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified SqlClient capability, SqlRow, bound params, transactions      |
-| `platform-and-editors` | `acadia/quote`                     | `8c3cad4a1460` | `std/quote`       | `implemented` | `std/quote/quote_capture_purity.fsl`           | Pure typed query quotation skeleton with capture safety               |
+| Ecosystem              | Source Package                     | SHA            | Tsukuyomi Target  | Status        | FSL Spec                                       | Effect / Design Notes                                                     |
+| ---------------------- | ---------------------------------- | -------------- | ----------------- | ------------- | ---------------------------------------------- | ------------------------------------------------------------------------- |
+| `moonbitstack`         | `moondata`                         | `4a2c44d24623` | `std/dataframe`   | `planned`     | -                                              | Columnar DataFrame and lazy query optimizer                               |
+| `moonbitstack`         | `moondb`                           | `005457e5381f` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified SqlClient capability contract with typed SqlError and tx          |
+| `moonbitstack`         | `moonorm`                          | `2d2fa80aeb21` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Bound-parameter SQL toolkit unified into std/sql + std/schema             |
+| `moonbitstack`         | `moonpgq`                          | `0978f58b7d9c` | `std/graph_query` | `planned`     | -                                              | Property graph queries (Gremlin/openCypher/GQL)                           |
+| `effect-ts`            | `packages/sql/clickhouse`          | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | ClickHouse driver implementing unified std/sql capability                 |
+| `effect-ts`            | `packages/sql/d1`                  | `53597b351b66` | `std/cloudflare`  | `implemented` | `std/cloudflare/per_request_env_isolation.fsl` | Cloudflare D1 binding unified under std/cloudflare CfD1 + std/sql         |
+| `effect-ts`            | `packages/sql/libsql`              | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | libSQL/Turso driver implementing unified std/sql capability               |
+| `effect-ts`            | `packages/sql/mssql`               | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | MSSQL driver implementing unified std/sql capability                      |
+| `effect-ts`            | `packages/sql/mysql2`              | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | MySQL driver implementing unified std/sql capability                      |
+| `effect-ts`            | `packages/sql/pg`                  | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | PostgreSQL driver implementing unified std/sql capability                 |
+| `effect-ts`            | `packages/sql/pglite`              | `53597b351b66` | `std/sql_drivers` | `planned`     | -                                              | Embedded PGlite driver implementing unified std/sql capability            |
+| `effect-ts`            | `packages/sql/sqlite-bun`          | `53597b351b66` | `std/sql_sqlite`  | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified native SQLite driver via tky-sqlite-bridge                        |
+| `effect-ts`            | `packages/sql/sqlite-do`           | `53597b351b66` | `std/cloudflare`  | `implemented` | `std/cloudflare/per_request_env_isolation.fsl` | Durable Object SQLite unified under std/cloudflare CfDurableObject        |
+| `effect-ts`            | `packages/sql/sqlite-node`         | `53597b351b66` | `std/sql_sqlite`  | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified native SQLite driver via tky-sqlite-bridge                        |
+| `effect-ts`            | `packages/sql/sqlite-react-native` | `53597b351b66` | `std/sql_sqlite`  | `planned`     | -                                              | Mobile SQLite bridge roadmap under std/sql_sqlite                         |
+| `effect-ts`            | `packages/sql/sqlite-wasm`         | `53597b351b66` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Wasm SQL via host-injected @sql.SqlClient layer (e.g. D1 or host binding) |
+| `effect-ts`            | `effect/persistence`               | `53597b351b66` | `std/kv`          | `planned`     | -                                              | Key-value persistence capability (FileKV live in std/platform_native)     |
+| `effect-ts`            | `effect/sql`                       | `53597b351b66` | `std/sql`         | `implemented` | `std/sql_sqlite/std_sql_tx.fsl`                | Unified SqlClient capability, SqlRow, bound params, transactions          |
+| `platform-and-editors` | `acadia/quote`                     | `8c3cad4a1460` | `std/quote`       | `implemented` | `std/quote/quote_capture_purity.fsl`           | Pure typed query quotation skeleton with capture safety                   |

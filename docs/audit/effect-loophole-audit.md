@@ -626,8 +626,7 @@ The scan found 300 standard library files with 796 local scopes and 170 compiler
 | std/sql/sql_coverage_wbtest.tky                                         | Mut, Test                                                                                           | 0            |
 | std/sql/sql_wbtest.tky                                                  | Clock, MockSqlLog, Mut                                                                              | 0            |
 | std/sql_sqlite/json_codec.tky                                           | Mut                                                                                                 | 4            |
-| std/sql_sqlite/sqlite_coverage_wbtest.tky                               | @sql.SqlClient, Test                                                                                | 0            |
-| std/sql_sqlite/sqlite_memory.tky                                        | Async, Mut                                                                                          | 2            |
+| std/sql_sqlite/sqlite_coverage_wbtest.tky                               | Test                                                                                                | 0            |
 | std/sql_sqlite/sqlite_native.tky                                        | Async, Ffi, SqliteConfig                                                                            | 0            |
 | std/stream/stream.tky                                                   | Async, Clock, Mut                                                                                   | 3            |
 | std/term/term.tky                                                       | MockTerminalConfig, MockTerminalStore, Mut                                                          | 5            |
