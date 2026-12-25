@@ -1,10 +1,10 @@
 # Native HTTP transport
 
-Import `std/http_server_tls` to serve an `@http_server.HttpRouter` on a loopback socket.
-Use `LoopbackHttpServerLayer` with `DefaultLoopbackServerConfigLayer` for a local listener.
-Supply your own `LoopbackServerConfigProvider` for a certificate and key.
+Import `std/http_server_tls` to serve an `@http_server.HttpRouter` on a configurable `ntex(tokio)` `SO_REUSEPORT` socket.
+Use `LoopbackHttpServerLayer` with `DefaultLoopbackServerConfigLayer` for a local `127.0.0.1` listener (`workers = 0` scales to logical core count).
+Supply your own `LoopbackServerConfigProvider` to customize `bindAddr`, `port`, `workers`, or TLS certificate and key.
 
-Call `@http_server_tls.serveLoopback router` in one fiber.
+Call `@http_server_tls.serveLoopback router` in one fiber; it runs one non-blocking poller fiber per `ntex` worker and forks parallel handler fibers per request.
 A second fiber can read `@http_server_tls.LoopbackHttpServer.baseUrl ()` and send requests.
 Call `@http_server_tls.LoopbackHttpServer.close ()` to stop the listener.
 The layer also closes the socket when its scope ends.

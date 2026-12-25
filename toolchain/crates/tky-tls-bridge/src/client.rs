@@ -1,38 +1,63 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
-use std::io;
-use std::pin::Pin;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
-use http_body_util::{BodyExt, Full};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::{Connected, Connection};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use rustls::pki_types::ServerName;
-use serde::Serialize;
-use tokio::net::TcpStream;
+use http::Version;
+use reqwest::{Client, NoProxy, Proxy, redirect};
+use rustls::pki_types::TrustAnchor;
 use tokio::runtime::Runtime;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
-use tower_service::Service;
 
 use crate::h2_guard::Http2HardeningConfig;
-use crate::proxy::{
-    ProxyOptions, ResolvedProxy, establish_http_connect_tunnel, resolve_proxy_for_origin,
-};
 use crate::security::{
-    BridgeError, ErrorKind, Origin, ValidatedUrl, apply_redirect_method_and_body,
-    is_redirect_status, parse_http_method, strip_sensitive_headers_on_cross_origin,
-    validate_header_map,
+    BridgeError, ErrorKind, is_valid_http_url, parse_http_method, validate_header_map, validate_url,
 };
-use crate::tls_roots::{TlsClientOptions, build_root_store, client_config_with_roots};
+use crate::tls_roots::{TlsClientOptions, build_client_config, build_root_store};
 
-// The binary request carries explicit policy values from std/http_tls.
+const DEFAULT_H2_CLIENT_SHARDS: usize = 8;
+const DEFAULT_H2_STREAMS_PER_SHARD: usize = 32;
+const H2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
+const H2_INITIAL_CONN_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+const HTTP_PROXY_KEYS: &[&str] = &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+const HTTPS_PROXY_KEYS: &[&str] = &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+const PROXY_SIG_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+tokio::task_local! {
+    static REDIRECT_COUNT: Cell<u32>;
+}
+
+fn err(kind: ErrorKind, msg: impl Into<String>) -> BridgeError {
+    BridgeError::new(kind, msg)
+}
+
+#[derive(Debug)]
+enum RedirectError {
+    InvalidScheme(String),
+    LimitExceeded { status: u16, max: u32 },
+}
+
+impl fmt::Display for RedirectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidScheme(s) => write!(f, "disallowed redirect URL scheme: {s}"),
+            Self::LimitExceeded { max, .. } => write!(f, "exceeded max_redirects ({max})"),
+        }
+    }
+}
+
+impl std::error::Error for RedirectError {}
+
 #[derive(Debug, Clone)]
 pub struct HttpSendRequest {
     pub method: String,
@@ -55,17 +80,6 @@ pub struct HttpSendRequest {
     pub h2_config: Option<Http2HardeningConfig>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct HttpSendResponse {
-    pub ok: bool,
-    pub status: u16,
-    pub http_version: String,
-    pub final_url: String,
-    pub redirect_count: u32,
-    pub headers: BTreeMap<String, String>,
-    pub body: String,
-}
-
 #[derive(Debug, Clone)]
 pub struct RawHttpSendResponse {
     pub status: u16,
@@ -76,222 +90,210 @@ pub struct RawHttpSendResponse {
     pub body: Vec<u8>,
 }
 
-pub enum MaybeTlsStream {
-    Plain(TokioIo<TcpStream>),
-    Tls(Box<TokioIo<TlsStream<TcpStream>>>),
+#[derive(Clone)]
+struct ProxySpec {
+    http_url: Option<String>,
+    https_url: Option<String>,
+    no_proxy: Option<NoProxy>,
+    disable_proxy: bool,
 }
 
-impl hyper::rt::Read for MaybeTlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+impl ProxySpec {
+    fn from_request(req: &HttpSendRequest) -> Result<Self, BridgeError> {
+        let exp_http = trimmed_opt(&req.http_proxy);
+        let exp_https = trimmed_opt(&req.https_proxy);
+        let exp_no_proxy = trimmed_opt(&req.no_proxy);
+        if req.ignore_env_proxy && exp_http.is_none() && exp_https.is_none() {
+            return Ok(Self {
+                http_url: None,
+                https_url: None,
+                no_proxy: None,
+                disable_proxy: true,
+            });
         }
-    }
-}
-
-impl hyper::rt::Write for MaybeTlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        let use_env = !req.ignore_env_proxy;
+        let env_http = use_env.then(|| read_env_proxy(HTTP_PROXY_KEYS)).flatten();
+        let env_https = use_env.then(|| read_env_proxy(HTTPS_PROXY_KEYS)).flatten();
+        let http_raw = exp_http.or(env_http.as_deref());
+        let https_raw = exp_https.or(env_https.as_deref());
+        if http_raw.is_none() && https_raw.is_none() {
+            return Ok(Self {
+                http_url: None,
+                https_url: None,
+                no_proxy: None,
+                disable_proxy: exp_no_proxy.is_some(),
+            });
         }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
+        let no_proxy = exp_no_proxy
+            .and_then(NoProxy::from_string)
+            .or_else(|| use_env.then(NoProxy::from_env).flatten());
+        Ok(Self {
+            http_url: http_raw.map(|u| validate_proxy(u, false)).transpose()?,
+            https_url: https_raw.map(|u| validate_proxy(u, true)).transpose()?,
+            no_proxy,
+            disable_proxy: false,
+        })
     }
 
-    fn is_write_vectored(&self) -> bool {
-        match self {
-            Self::Plain(s) => s.is_write_vectored(),
-            Self::Tls(s) => s.is_write_vectored(),
+    fn apply(
+        &self,
+        mut builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, BridgeError> {
+        if self.disable_proxy {
+            return Ok(builder.no_proxy());
         }
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
-        }
-    }
-}
-
-impl Connection for MaybeTlsStream {
-    fn connected(&self) -> Connected {
-        match self {
-            Self::Plain(_) => Connected::new(),
-            Self::Tls(tls) => {
-                let conn = Connected::new();
-                if tls.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
-                    conn.negotiated_h2()
-                } else {
-                    conn
-                }
+        for (url, is_https) in [(&self.http_url, false), (&self.https_url, true)] {
+            if let Some(u) = url.as_deref() {
+                builder = builder.proxy(build_proxy(u, is_https, self.no_proxy.clone())?);
             }
         }
+        Ok(builder)
     }
 }
 
-#[derive(Clone)]
-struct TlsProxyConnector {
-    tls_connector: TlsConnector,
-    proxy: Option<ResolvedProxy>,
-    connect_timeout: Duration,
+struct ShardTemplate {
+    tls_cfg: Arc<rustls::ClientConfig>,
+    allow_http2: bool,
+    connect_timeout_ms: u64,
+    max_redirects: u32,
+    h2_max_header_count: usize,
+    h2_max_header_list_size: u32,
+    proxy: ProxySpec,
 }
 
-impl Service<Uri> for TlsProxyConnector {
-    type Response = MaybeTlsStream;
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, uri: Uri) -> Self::Future {
-        let tls_connector = self.tls_connector.clone();
-        let proxy = self.proxy.clone();
-        let connect_timeout = self.connect_timeout;
-        Box::pin(async move {
-            let fut = async move {
-                let scheme = uri.scheme_str().unwrap_or("http").to_ascii_lowercase();
-                let is_https = scheme == "https";
-                let raw_host = uri.host().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "URI missing host")
-                })?;
-                let clean_host = raw_host
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(raw_host);
-                let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
-
-                if is_https {
-                    let tcp = match proxy {
-                        Some(p) => establish_http_connect_tunnel(&p, clean_host, port)
-                            .await
-                            .map_err(|e| {
-                                io::Error::new(
-                                    io::ErrorKind::ConnectionRefused,
-                                    e.message().to_string(),
-                                )
-                            })?,
-                        None => TcpStream::connect((clean_host, port)).await?,
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    let server_name =
-                        ServerName::try_from(clean_host.to_string()).map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("invalid TLS server name '{clean_host}': {e}"),
-                            )
-                        })?;
-                    let tls_stream =
-                        tls_connector.connect(server_name, tcp).await.map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("TLS handshake failed: {e}"),
-                            )
-                        })?;
-                    Ok(MaybeTlsStream::Tls(Box::new(TokioIo::new(tls_stream))))
-                } else {
-                    let tcp = match proxy {
-                        Some(p) => {
-                            let ph = p
-                                .host()
-                                .strip_prefix('[')
-                                .and_then(|s| s.strip_suffix(']'))
-                                .unwrap_or(p.host());
-                            TcpStream::connect((ph, p.port())).await?
-                        }
-                        None => TcpStream::connect((clean_host, port)).await?,
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    Ok(MaybeTlsStream::Plain(TokioIo::new(tcp)))
-                }
-            };
-            tokio::time::timeout(connect_timeout, fut)
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout exceeded"))?
+impl ShardTemplate {
+    fn build(&self) -> Result<Client, BridgeError> {
+        let mut builder = Client::builder()
+            .tls_backend_preconfigured((*self.tls_cfg).clone())
+            .connect_timeout(Duration::from_millis(self.connect_timeout_ms.max(1)))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(128)
+            .tcp_nodelay(true)
+            .referer(false)
+            .http1_max_headers(self.h2_max_header_count)
+            .http2_max_header_list_size(self.h2_max_header_list_size)
+            .http2_initial_stream_window_size(Some(H2_INITIAL_STREAM_WINDOW_BYTES))
+            .http2_initial_connection_window_size(Some(H2_INITIAL_CONN_WINDOW_BYTES))
+            .http2_adaptive_window(true)
+            .redirect(build_redirect_policy(self.max_redirects));
+        if !self.allow_http2 {
+            builder = builder.http1_only();
+        }
+        self.proxy.apply(builder)?.build().map_err(|e| {
+            err(
+                ErrorKind::ConnectionFailed,
+                format!("client build failed: {e}"),
+            )
         })
     }
 }
 
-type PooledClient = Client<TlsProxyConnector, Full<Bytes>>;
+pub(crate) struct InFlightGuard<'a>(&'a AtomicUsize);
 
-const H2_CLIENT_SHARDS: usize = 8;
-const H2_INITIAL_STREAM_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
-const H2_INITIAL_CONN_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
-struct ShardedClient {
-    anchors: Vec<rustls::pki_types::TrustAnchor<'static>>,
-    shards: Vec<PooledClient>,
+pub(crate) struct ShardedClient {
+    pub(crate) anchors: Vec<TrustAnchor<'static>>,
+    template: ShardTemplate,
+    shards: Vec<OnceLock<Client>>,
+    streams_per_shard: usize,
     in_flight: AtomicUsize,
     rr: AtomicUsize,
 }
 
-struct InFlightGuard<'a> {
-    counter: &'a AtomicUsize,
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
-    }
-}
-
 impl ShardedClient {
-    fn acquire_shard(&self) -> (&PooledClient, InFlightGuard<'_>) {
+    fn new(
+        anchors: Vec<TrustAnchor<'static>>,
+        template: ShardTemplate,
+        max_shards: usize,
+        streams_per_shard: usize,
+    ) -> Self {
+        Self {
+            anchors,
+            template,
+            shards: (0..max_shards.max(1)).map(|_| OnceLock::new()).collect(),
+            streams_per_shard: streams_per_shard.max(1),
+            in_flight: AtomicUsize::new(0),
+            rr: AtomicUsize::new(1),
+        }
+    }
+
+    fn shard(&self, idx: usize) -> Result<&Client, BridgeError> {
+        let slot = &self.shards[idx];
+        if let Some(c) = slot.get() {
+            return Ok(c);
+        }
+        let built = self.template.build()?;
+        Ok(slot.get_or_init(|| built))
+    }
+
+    fn acquire_idx(&self) -> (usize, InFlightGuard<'_>) {
         let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-        let guard = InFlightGuard {
-            counter: &self.in_flight,
-        };
-        let shard = if active <= 1 || self.shards.len() <= 1 {
-            &self.shards[0]
+        let guard = InFlightGuard(&self.in_flight);
+        let spread = ((active - 1) / self.streams_per_shard + 1).min(self.shards.len());
+        let idx = if spread <= 1 {
+            0
         } else {
-            let spread = active.min(self.shards.len());
-            let idx = self.rr.fetch_add(1, Ordering::Relaxed) % spread;
-            &self.shards[idx]
+            self.rr.fetch_add(1, Ordering::Relaxed) % spread
         };
-        (shard, guard)
+        (idx, guard)
+    }
+
+    fn acquire_shard(&self) -> Result<(&Client, InFlightGuard<'_>), BridgeError> {
+        let (idx, guard) = self.acquire_idx();
+        Ok((self.shard(idx)?, guard))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_is_init(&self, idx: usize) -> bool {
+        self.shards[idx].get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialized_shard_count(&self) -> usize {
+        self.shards.iter().filter(|s| s.get().is_some()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn streams_per_shard(&self) -> usize {
+        self.streams_per_shard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_acquire_shard(&self) -> Result<(usize, InFlightGuard<'_>), BridgeError> {
+        let (idx, guard) = self.acquire_idx();
+        let _ = self.shard(idx)?;
+        Ok((idx, guard))
     }
 }
-
-static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 #[derive(Hash, PartialEq, Eq)]
 struct ClientKey {
     tls: TlsClientOptions,
-    proxy: Option<String>,
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    no_proxy: Option<String>,
+    ignore_env_proxy: bool,
+    env_proxy_sig: Option<String>,
     connect_timeout_ms: u64,
+    max_redirects: u32,
     h2: String,
     pool_key: Option<String>,
+    max_shards: usize,
+    streams_per_shard: usize,
 }
 
 #[derive(Default)]
-struct ClientPool {
+pub(crate) struct ClientPool {
     generation: u64,
     clients: HashMap<ClientKey, Arc<ShardedClient>>,
 }
@@ -320,467 +322,399 @@ impl ClientPool {
     }
 }
 
+static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static CLIENT_POOL: OnceLock<RwLock<ClientPool>> = OnceLock::new();
 
 pub fn shared_runtime() -> Result<&'static Runtime, BridgeError> {
-    let res = RUNTIME.get_or_init(|| {
-        let workers = std::env::var("TKY_TLS_WORKERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|n| n.clamp(1, 32))
-            .unwrap_or_else(|| {
+    RUNTIME
+        .get_or_init(|| {
+            let workers = env_usize("TKY_TLS_WORKERS", 1, 64).unwrap_or_else(|| {
                 std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(2, 4))
+                    .map(|n| n.get().clamp(2, 64))
                     .unwrap_or(2)
             });
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed initializing tokio runtime: {e}"))
-    });
-    res.as_ref()
-        .map_err(|msg| BridgeError::new(ErrorKind::ConnectionFailed, msg.clone()))
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed initializing tokio runtime: {e}"))
+        })
+        .as_ref()
+        .map_err(|msg| err(ErrorKind::ConnectionFailed, msg.clone()))
 }
 
-fn configured_h2_client_shards() -> usize {
-    std::env::var("TKY_TLS_H2_SHARDS")
+fn env_usize(name: &str, min: usize, max: usize) -> Option<usize> {
+    std::env::var(name)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .map(|n| n.clamp(1, 64))
-        .unwrap_or(H2_CLIENT_SHARDS)
+        .map(|n| n.clamp(min, max))
 }
 
-fn client_pool() -> &'static RwLock<ClientPool> {
-    CLIENT_POOL.get_or_init(RwLock::default)
+fn default_sharding() -> (usize, usize) {
+    (
+        env_usize("TKY_TLS_H2_SHARDS", 1, 64).unwrap_or(DEFAULT_H2_CLIENT_SHARDS),
+        env_usize("TKY_TLS_H2_STREAMS_PER_SHARD", 1, 1024).unwrap_or(DEFAULT_H2_STREAMS_PER_SHARD),
+    )
+}
+
+fn trimmed_opt(raw: &Option<String>) -> Option<&str> {
+    raw.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn pool_err() -> BridgeError {
+    err(ErrorKind::ConnectionFailed, "client pool lock poisoned")
 }
 
 pub fn clear_client_pool() -> Result<(), BridgeError> {
-    let mut guard = client_pool()
+    CLIENT_POOL
+        .get_or_init(RwLock::default)
         .write()
-        .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned"))?;
-    guard.clear();
+        .map_err(|_| pool_err())?
+        .clear();
     Ok(())
 }
 
-fn build_single_client(
-    connector: TlsProxyConnector,
-    h2_cfg: &Http2HardeningConfig,
-) -> PooledClient {
-    let mut builder = Client::builder(TokioExecutor::new());
-    builder
-        .pool_timer(TokioTimer::new())
-        .timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(128)
-        .http1_max_headers(h2_cfg.max_header_count as usize)
-        .http2_max_header_list_size(h2_cfg.max_header_list_size)
-        .http2_header_table_size(h2_cfg.max_dynamic_table_size)
-        .http2_max_concurrent_streams(h2_cfg.max_concurrent_streams)
-        .http2_max_concurrent_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
-        .http2_max_local_error_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
-        .http2_max_pending_accept_reset_streams(h2_cfg.max_reset_streams_per_window as usize)
-        .http2_initial_stream_window_size(Some(H2_INITIAL_STREAM_WINDOW_BYTES))
-        .http2_initial_connection_window_size(Some(H2_INITIAL_CONN_WINDOW_BYTES))
-        .http2_adaptive_window(true);
-    builder.build(connector)
+fn read_env_proxy(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
 }
 
-fn get_or_build_client(
-    tls_opts: &TlsClientOptions,
-    proxy: Option<&ResolvedProxy>,
-    connect_timeout_ms: u64,
-    h2_cfg: &Http2HardeningConfig,
-    pool_key: Option<&str>,
-) -> Result<Arc<ShardedClient>, BridgeError> {
-    let key = ClientKey {
-        tls: tls_opts.clone(),
-        proxy: proxy.map(|proxy| proxy.cache_key().to_owned()),
-        connect_timeout_ms,
-        h2: h2_cfg.cache_key(),
-        pool_key: pool_key.map(str::to_owned),
-    };
-    let (generation, cached) = {
-        let guard = client_pool().read().map_err(|_| {
-            BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned")
+fn env_proxy_signature() -> String {
+    PROXY_SIG_KEYS
+        .iter()
+        .map(|k| std::env::var(k).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn validate_proxy(raw: &str, is_https: bool) -> Result<String, BridgeError> {
+    let url = validate_url(raw.trim())
+        .map(|u| u.to_string())
+        .map_err(|e| {
+            err(
+                ErrorKind::ProxyError,
+                format!("invalid proxy URL: {}", e.message()),
+            )
         })?;
+    let _ = build_proxy(&url, is_https, None)?;
+    Ok(url)
+}
+
+fn build_proxy(url: &str, is_https: bool, no_proxy: Option<NoProxy>) -> Result<Proxy, BridgeError> {
+    let proxy = if is_https {
+        Proxy::https(url)
+    } else {
+        Proxy::http(url)
+    }
+    .map_err(|e| err(ErrorKind::ProxyError, format!("invalid proxy URL: {e}")))?;
+    Ok(proxy.no_proxy(no_proxy))
+}
+
+fn build_redirect_policy(max_redirects: u32) -> redirect::Policy {
+    let limit = max_redirects as usize;
+    redirect::Policy::custom(move |attempt| {
+        if !is_valid_http_url(attempt.url()) {
+            let scheme = attempt.url().scheme().to_owned();
+            return attempt.error(RedirectError::InvalidScheme(scheme));
+        }
+        let hops = attempt.previous().len();
+        if hops > limit {
+            let status = attempt.status().as_u16();
+            return attempt.error(RedirectError::LimitExceeded {
+                status,
+                max: max_redirects,
+            });
+        }
+        let _ = REDIRECT_COUNT.try_with(|c| c.set(hops as u32));
+        attempt.follow()
+    })
+}
+
+fn make_client_key(
+    req: &HttpSendRequest,
+    tls_opts: &TlsClientOptions,
+    h2_cfg: &Http2HardeningConfig,
+    max_shards: usize,
+    streams_per_shard: usize,
+) -> ClientKey {
+    ClientKey {
+        tls: tls_opts.clone(),
+        http_proxy: trimmed_opt(&req.http_proxy).map(str::to_owned),
+        https_proxy: trimmed_opt(&req.https_proxy).map(str::to_owned),
+        no_proxy: trimmed_opt(&req.no_proxy).map(str::to_owned),
+        ignore_env_proxy: req.ignore_env_proxy,
+        env_proxy_sig: (!req.ignore_env_proxy).then(env_proxy_signature),
+        connect_timeout_ms: req.connect_timeout_ms,
+        max_redirects: req.max_redirects,
+        h2: h2_cfg.cache_key(),
+        pool_key: req.pool_key.clone(),
+        max_shards,
+        streams_per_shard,
+    }
+}
+
+fn get_or_build_client_with_sharding(
+    req: &HttpSendRequest,
+    tls_opts: &TlsClientOptions,
+    h2_cfg: &Http2HardeningConfig,
+    max_shards: usize,
+    streams_per_shard: usize,
+) -> Result<Arc<ShardedClient>, BridgeError> {
+    let pool = CLIENT_POOL.get_or_init(RwLock::default);
+    let key = make_client_key(req, tls_opts, h2_cfg, max_shards, streams_per_shard);
+    let (generation, cached) = {
+        let guard = pool.read().map_err(|_| pool_err())?;
         (guard.generation, guard.clients.get(&key).cloned())
     };
-    // Resolve mutable files and platform anchors outside the lock. Compare
-    // exactly the same snapshot that will be installed in the connector.
     let roots = build_root_store(tls_opts)?;
     if let Some(existing) = cached
         && existing.anchors == roots.roots
     {
         return Ok(existing);
     }
-    let tls_cfg = client_config_with_roots(tls_opts, roots.clone())?;
-    let connector = TlsProxyConnector {
-        tls_connector: TlsConnector::from(tls_cfg),
-        proxy: proxy.cloned(),
-        connect_timeout: Duration::from_millis(connect_timeout_ms.max(1)),
+    let template = ShardTemplate {
+        tls_cfg: Arc::new(build_client_config(tls_opts, roots.clone())?),
+        allow_http2: tls_opts.allow_http2,
+        connect_timeout_ms: req.connect_timeout_ms,
+        max_redirects: req.max_redirects,
+        h2_max_header_count: h2_cfg.max_header_count as usize,
+        h2_max_header_list_size: h2_cfg.max_header_list_size,
+        proxy: ProxySpec::from_request(req)?,
     };
-    let shard_count = configured_h2_client_shards();
-    let mut shards = Vec::with_capacity(shard_count);
-    for _ in 0..shard_count {
-        shards.push(build_single_client(connector.clone(), h2_cfg));
-    }
-    let entry = Arc::new(ShardedClient {
-        anchors: roots.roots,
-        shards,
-        in_flight: AtomicUsize::new(0),
-        rr: AtomicUsize::new(0),
-    });
-    let mut guard = client_pool()
+    let entry = Arc::new(ShardedClient::new(
+        roots.roots,
+        template,
+        max_shards,
+        streams_per_shard,
+    ));
+    Ok(pool
         .write()
-        .map_err(|_| BridgeError::new(ErrorKind::ConnectionFailed, "client pool lock poisoned"))?;
-    Ok(guard.publish(generation, key, entry))
+        .map_err(|_| pool_err())?
+        .publish(generation, key, entry))
 }
 
-fn classify_hyper_error(err: &hyper_util::client::legacy::Error) -> BridgeError {
-    let mut chain = String::new();
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    let mut saw_timeout = false;
+fn classify_reqwest_error(err_val: &reqwest::Error) -> BridgeError {
+    let mut parts = vec![err_val.to_string()];
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err_val);
     while let Some(e) = cur {
-        if !chain.is_empty() {
-            chain.push_str(": ");
+        if let Some(re) = e.downcast_ref::<RedirectError>() {
+            return match re {
+                RedirectError::InvalidScheme(_) => err(ErrorKind::InvalidUrl, re.to_string()),
+                RedirectError::LimitExceeded { status, .. } => {
+                    BridgeError::with_status(ErrorKind::RedirectLimit, *status, re.to_string())
+                }
+            };
         }
-        chain.push_str(&e.to_string());
-        if let Some(io_err) = e.downcast_ref::<io::Error>()
-            && io_err.kind() == io::ErrorKind::TimedOut
-        {
-            saw_timeout = true;
-        }
+        parts.push(e.to_string());
         cur = e.source();
     }
-    let lower = chain.to_ascii_lowercase();
-    if saw_timeout || lower.contains("timed out") || lower.contains("timeout") {
-        BridgeError::new(ErrorKind::Timeout, chain)
-    } else if lower.contains("tls")
-        || lower.contains("certificate")
-        || lower.contains("invaliddata")
-        || lower.contains("unknownissuer")
+    let msg = parts.join(": ");
+    let lower = msg.to_ascii_lowercase();
+    let kind = if err_val.is_timeout() || lower.contains("timed out") || lower.contains("timeout") {
+        ErrorKind::Timeout
+    } else if err_val.is_redirect() {
+        ErrorKind::RedirectLimit
+    } else if [
+        "tls",
+        "certificate",
+        "unknownissuer",
+        "invalid peer",
+        "invaliddata",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
     {
-        BridgeError::new(ErrorKind::TlsError, chain)
+        ErrorKind::TlsError
     } else if lower.contains("proxy") {
-        BridgeError::new(ErrorKind::ProxyError, chain)
+        ErrorKind::ProxyError
     } else {
-        BridgeError::new(ErrorKind::ConnectionFailed, chain)
-    }
+        ErrorKind::ConnectionFailed
+    };
+    err(kind, msg)
 }
 
 fn http_version_code(version: Version) -> u8 {
-    if version == Version::HTTP_2 {
-        2
-    } else if version == Version::HTTP_3 {
-        3
-    } else {
-        1
+    match version {
+        Version::HTTP_2 => 2,
+        Version::HTTP_3 => 3,
+        _ => 1,
     }
-}
-
-fn version_code_to_str(code: u8) -> &'static str {
-    match code {
-        2 => "HTTP/2",
-        3 => "HTTP/3",
-        _ => "HTTP/1.1",
-    }
-}
-
-fn ensure_host_header(headers: &mut HeaderMap, origin: &Origin) {
-    if headers.contains_key(http::header::HOST) {
-        return;
-    }
-    let is_default = (origin.scheme() == "http" && origin.port() == 80)
-        || (origin.scheme() == "https" && origin.port() == 443);
-    let val = if is_default {
-        origin.host().to_string()
-    } else {
-        format!("{}:{}", origin.host(), origin.port())
-    };
-    if let Ok(hv) = HeaderValue::from_str(&val) {
-        headers.insert(http::header::HOST, hv);
-    }
-}
-
-struct SendParams {
-    connect_timeout_ms: u64,
-    max_redirects: u32,
-    max_response_body_bytes: usize,
-    tls_opts: TlsClientOptions,
-    proxy_opts: ProxyOptions,
-    h2_cfg: Http2HardeningConfig,
-    pool_key: Option<String>,
 }
 
 pub fn execute_http_send_raw(req: HttpSendRequest) -> Result<RawHttpSendResponse, BridgeError> {
+    let (max_shards, streams_per_shard) = default_sharding();
+    execute_http_send_with_sharding(req, max_shards, streams_per_shard)
+}
+
+fn execute_http_send_with_sharding(
+    req: HttpSendRequest,
+    max_shards: usize,
+    streams_per_shard: usize,
+) -> Result<RawHttpSendResponse, BridgeError> {
     if req.connect_timeout_ms == 0 || req.total_timeout_ms == 0 {
-        return Err(BridgeError::new(
+        return Err(err(
             ErrorKind::InvalidInput,
             "timeouts must be positive milliseconds",
         ));
     }
     if req.max_response_body_bytes == 0 {
-        return Err(BridgeError::new(
+        return Err(err(
             ErrorKind::InvalidInput,
             "max_response_body_bytes must be positive",
         ));
     }
     let h2_cfg = req.h2_config.clone().unwrap_or_default();
     h2_cfg.validate()?;
-
-    let initial_url = ValidatedUrl::parse(&req.url)?;
-    let initial_method = parse_http_method(&req.method)?;
-    let initial_headers = validate_header_map(&req.headers)?;
-    let params = SendParams {
-        connect_timeout_ms: req.connect_timeout_ms,
-        max_redirects: req.max_redirects,
-        max_response_body_bytes: req.max_response_body_bytes,
-        tls_opts: TlsClientOptions {
-            ca_cert_pem: req.ca_cert_pem,
-            ssl_cert_file: req.ssl_cert_file,
-            ssl_cert_dir: req.ssl_cert_dir,
-            allow_http2: req.allow_http2,
-        },
-        proxy_opts: ProxyOptions {
-            http_proxy: req.http_proxy,
-            https_proxy: req.https_proxy,
-            no_proxy: req.no_proxy,
-            ignore_env_proxy: req.ignore_env_proxy,
-        },
-        h2_cfg,
-        pool_key: req.pool_key,
+    let url = validate_url(&req.url)?;
+    let method = parse_http_method(&req.method)?;
+    let headers = validate_header_map(&req.headers)?;
+    let tls_opts = TlsClientOptions {
+        ca_cert_pem: req.ca_cert_pem.clone(),
+        ssl_cert_file: req.ssl_cert_file.clone(),
+        ssl_cert_dir: req.ssl_cert_dir.clone(),
+        allow_http2: req.allow_http2,
     };
-
-    let rt = shared_runtime()?;
-    let total_timeout = Duration::from_millis(req.total_timeout_ms);
-    rt.block_on(async move {
-        tokio::time::timeout(
-            total_timeout,
-            send_with_redirects(
-                initial_url,
-                initial_method,
-                initial_headers,
-                req.body,
-                params,
-            ),
-        )
-        .await
-        .map_err(|_| BridgeError::new(ErrorKind::Timeout, "total HTTP request timeout exceeded"))?
-    })
-}
-
-pub fn execute_http_send(req: HttpSendRequest) -> Result<HttpSendResponse, BridgeError> {
-    let raw = execute_http_send_raw(req)?;
-    Ok(HttpSendResponse {
-        ok: true,
-        status: raw.status,
-        http_version: version_code_to_str(raw.http_version_code).to_string(),
-        final_url: raw.final_url,
-        redirect_count: raw.redirect_count,
-        headers: raw.headers.into_iter().collect(),
-        body: String::from_utf8_lossy(&raw.body).into_owned(),
-    })
-}
-
-async fn send_with_redirects(
-    mut current_url: ValidatedUrl,
-    mut method: Method,
-    mut headers: HeaderMap,
-    mut body: String,
-    params: SendParams,
-) -> Result<RawHttpSendResponse, BridgeError> {
-    let SendParams {
-        connect_timeout_ms,
-        max_redirects,
-        max_response_body_bytes,
-        tls_opts,
-        proxy_opts,
-        h2_cfg,
-        pool_key,
-    } = params;
-    let mut redirect_count: u32 = 0;
-
-    loop {
-        let origin = current_url.origin()?;
-        let proxy = resolve_proxy_for_origin(&proxy_opts, &origin)?;
-        let pool_entry = get_or_build_client(
-            &tls_opts,
-            proxy.as_ref(),
-            connect_timeout_ms,
-            &h2_cfg,
-            pool_key.as_deref(),
-        )?;
-        let (client, _in_flight_guard) = pool_entry.acquire_shard();
-        let uri: Uri = current_url
-            .as_str()
-            .parse()
-            .map_err(|e| BridgeError::new(ErrorKind::InvalidUrl, format!("invalid URI: {e}")))?;
-
-        let no_redir_fast = max_redirects == 0;
-        let mut req_headers = if no_redir_fast {
-            std::mem::take(&mut headers)
-        } else {
-            headers.clone()
-        };
-        ensure_host_header(&mut req_headers, &origin);
-        if !current_url.is_https()
-            && let Some(ref p) = proxy
-            && let Some(auth) = p.auth_header()
-            && let Ok(hv) = HeaderValue::from_str(auth)
-        {
-            req_headers.insert(http::header::PROXY_AUTHORIZATION, hv);
-        }
-        if !body.is_empty() && !req_headers.contains_key(http::header::CONTENT_LENGTH) {
-            let len_str = body.len().to_string();
-            if let Ok(hv) = HeaderValue::from_str(&len_str) {
-                req_headers.insert(HeaderName::from_static("content-length"), hv);
+    let pool_entry =
+        get_or_build_client_with_sharding(&req, &tls_opts, &h2_cfg, max_shards, streams_per_shard)?;
+    let (max_body, max_redirects) = (req.max_response_body_bytes, req.max_redirects);
+    let (total_timeout, body) = (Duration::from_millis(req.total_timeout_ms), req.body);
+    shared_runtime()?.block_on(async move {
+        let (client, _guard) = pool_entry.acquire_shard()?;
+        let fut = REDIRECT_COUNT.scope(Cell::new(0), async move {
+            let mut rb = client.request(method, url).headers(headers);
+            if !body.is_empty() {
+                rb = rb.body(body);
             }
-        }
-
-        let req_body = if body.is_empty() {
-            Bytes::new()
-        } else if no_redir_fast {
-            Bytes::from(std::mem::take(&mut body).into_bytes())
-        } else {
-            Bytes::from(body.as_bytes().to_vec())
-        };
-        let req_method = method.clone();
-        let mut builder = Request::builder().method(req_method).uri(uri);
-        if let Some(hmap) = builder.headers_mut() {
-            *hmap = req_headers;
-        }
-        let http_req = builder.body(Full::new(req_body)).map_err(|e| {
-            BridgeError::new(
-                ErrorKind::InvalidInput,
-                format!("request build failed: {e}"),
-            )
-        })?;
-
-        let resp = client
-            .request(http_req)
-            .await
-            .map_err(|e| classify_hyper_error(&e))?;
-        let status = resp.status();
-        let http_version_code = http_version_code(resp.version());
-        let resp_headers = crate::headers_to_vec(resp.headers());
-
-        if is_redirect_status(status)
-            && let Some(loc_val) = resp.headers().get(http::header::LOCATION)
-        {
-            let loc = loc_val.to_str().map_err(|_| {
-                BridgeError::new(ErrorKind::BadResponse, "invalid Location header bytes")
-            })?;
-            if redirect_count >= max_redirects {
+            let mut resp = rb.send().await.map_err(|e| classify_reqwest_error(&e))?;
+            let status = resp.status();
+            let final_url = resp.url().as_str().to_owned();
+            // tower-http's FollowRedirect skips URIs without authority (e.g. file:///etc/passwd).
+            if max_redirects > 0
+                && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = resp
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                && let Ok(base) = url::Url::parse(&final_url)
+                && let Ok(next) = base.join(loc.trim())
+                && !is_valid_http_url(&next)
+            {
                 return Err(BridgeError::with_status(
-                    ErrorKind::RedirectLimit,
+                    ErrorKind::InvalidUrl,
                     status.as_u16(),
-                    format!("exceeded max_redirects ({max_redirects})"),
+                    format!("disallowed redirect URL scheme: {}", next.scheme()),
                 ));
             }
-            let next_url = current_url.resolve_redirect(loc)?;
-            let next_origin = next_url.origin()?;
-            let _ = strip_sensitive_headers_on_cross_origin(&mut headers, &origin, &next_origin);
-            headers.remove(http::header::HOST);
-            let (next_method, next_body) =
-                apply_redirect_method_and_body(status, method, body, &mut headers);
-            current_url = next_url;
-            method = next_method;
-            body = next_body;
-            redirect_count = redirect_count.saturating_add(1);
-            continue;
-        }
-
-        // Stream response body frame-by-frame to enforce max_response_body_bytes immediately.
-        let mut incoming = resp.into_body();
-        let mut collected = Vec::new();
-        while let Some(frame_res) = incoming.frame().await {
-            let frame = frame_res.map_err(|e| {
-                BridgeError::new(
+            let resp_headers = crate::collect_headers(
+                resp.headers()
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_bytes())),
+                false,
+            );
+            let mut collected = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                err(
                     ErrorKind::BadResponse,
                     format!("failed reading response body chunk: {e}"),
                 )
-            })?;
-            if let Ok(chunk) = frame.into_data() {
-                if collected.len().saturating_add(chunk.len()) > max_response_body_bytes {
+            })? {
+                if collected.len().saturating_add(chunk.len()) > max_body {
                     return Err(BridgeError::with_status(
                         ErrorKind::BodyTooLarge,
                         status.as_u16(),
-                        format!(
-                            "response body exceeded max_response_body_bytes ({max_response_body_bytes})"
-                        ),
+                        format!("response body exceeded max_response_body_bytes ({max_body})"),
                     ));
                 }
                 collected.extend_from_slice(&chunk);
             }
-        }
-        return Ok(RawHttpSendResponse {
-            status: status.as_u16(),
-            http_version_code,
-            final_url: current_url.as_str().to_string(),
-            redirect_count,
-            headers: resp_headers,
-            body: collected,
+            Ok(RawHttpSendResponse {
+                status: status.as_u16(),
+                http_version_code: http_version_code(resp.version()),
+                final_url,
+                redirect_count: REDIRECT_COUNT.try_with(Cell::get).unwrap_or(0),
+                headers: resp_headers,
+                body: collected,
+            })
         });
-    }
+        tokio::time::timeout(total_timeout, fut)
+            .await
+            .map_err(|_| err(ErrorKind::Timeout, "total HTTP request timeout exceeded"))?
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::server::generate_loopback_ca_and_cert;
+pub(crate) fn test_get_or_build_client(
+    req: &HttpSendRequest,
+    tls_opts: &TlsClientOptions,
+    h2_cfg: &Http2HardeningConfig,
+) -> Result<Arc<ShardedClient>, BridgeError> {
+    let (max_shards, streams_per_shard) = default_sharding();
+    get_or_build_client_with_sharding(req, tls_opts, h2_cfg, max_shards, streams_per_shard)
+}
 
-    #[test]
-    fn pool_rechecks_the_trust_store_on_each_lookup() {
-        let dir = std::env::temp_dir().join(format!(
-            "tky-roots-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("ca.pem");
-        let first = generate_loopback_ca_and_cert("localhost").unwrap();
-        let second = generate_loopback_ca_and_cert("localhost").unwrap();
-        let options = TlsClientOptions {
-            ssl_cert_file: Some(file.to_str().unwrap().to_owned()),
-            ssl_cert_dir: Some(dir.to_str().unwrap().to_owned()),
-            ..Default::default()
-        };
-        let get =
-            || get_or_build_client(&options, None, 1000, &Http2HardeningConfig::default(), None);
-        std::fs::write(&file, first.ca_cert_pem).unwrap();
-        let original = get().unwrap();
-        assert!(Arc::ptr_eq(&original, &get().unwrap()));
-        std::fs::write(&file, second.ca_cert_pem).unwrap();
-        let rotated = get().unwrap();
-        assert_ne!(original.anchors, rotated.anchors);
-        std::fs::remove_file(file).unwrap();
-        assert!(get().is_err());
-        std::fs::remove_dir(dir).unwrap();
-    }
+#[cfg(test)]
+pub(crate) fn test_get_or_build_client_with_sharding(
+    req: &HttpSendRequest,
+    tls_opts: &TlsClientOptions,
+    h2_cfg: &Http2HardeningConfig,
+    max_shards: usize,
+    streams_per_shard: usize,
+) -> Result<Arc<ShardedClient>, BridgeError> {
+    get_or_build_client_with_sharding(req, tls_opts, h2_cfg, max_shards, streams_per_shard)
+}
 
-    #[test]
-    fn pool_clear_discards_late_publication() {
-        let mut pool = ClientPool::default();
-        let generation = pool.generation;
-        let key = ClientKey {
-            tls: TlsClientOptions::default(),
-            proxy: None,
-            connect_timeout_ms: 1000,
-            h2: Http2HardeningConfig::default().cache_key(),
-            pool_key: None,
-        };
-        let client = Arc::new(ShardedClient {
-            anchors: Vec::new(),
-            shards: Vec::new(),
-            in_flight: AtomicUsize::new(0),
-            rr: AtomicUsize::new(0),
-        });
-        pool.clear();
-        pool.publish(generation, key, client);
-        assert!(pool.clients.is_empty());
-    }
+#[cfg(test)]
+pub(crate) fn test_execute_http_send_with_sharding(
+    req: HttpSendRequest,
+    max_shards: usize,
+    streams_per_shard: usize,
+) -> Result<RawHttpSendResponse, BridgeError> {
+    execute_http_send_with_sharding(req, max_shards, streams_per_shard)
+}
+
+#[cfg(test)]
+pub(crate) fn test_pool_clear_ignores_late_publish() {
+    let mut pool = ClientPool::default();
+    let generation = pool.generation;
+    let tls_opts = TlsClientOptions::default();
+    let roots = build_root_store(&tls_opts).unwrap();
+    let tls_cfg = Arc::new(build_client_config(&tls_opts, roots).unwrap());
+    let req = HttpSendRequest {
+        method: "GET".into(),
+        url: "https://example.test/".into(),
+        headers: BTreeMap::new(),
+        body: String::new(),
+        connect_timeout_ms: 1000,
+        total_timeout_ms: 1000,
+        max_redirects: 0,
+        max_response_body_bytes: 1024,
+        allow_http2: true,
+        ca_cert_pem: None,
+        ssl_cert_file: None,
+        ssl_cert_dir: None,
+        http_proxy: None,
+        https_proxy: None,
+        no_proxy: None,
+        ignore_env_proxy: true,
+        pool_key: None,
+        h2_config: None,
+    };
+    let key = make_client_key(&req, &tls_opts, &Http2HardeningConfig::default(), 1, 32);
+    let template = ShardTemplate {
+        tls_cfg,
+        allow_http2: true,
+        connect_timeout_ms: 1000,
+        max_redirects: 0,
+        h2_max_header_count: 100,
+        h2_max_header_list_size: 65_536,
+        proxy: ProxySpec::from_request(&req).unwrap(),
+    };
+    let client = Arc::new(ShardedClient::new(Vec::new(), template, 1, 32));
+    pool.clear();
+    pool.publish(generation, key, client);
+    assert!(pool.clients.is_empty());
 }

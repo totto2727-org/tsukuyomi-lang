@@ -1,8 +1,10 @@
--- Selective-link native loopback 127.0.0.1 Keep-Alive HTTP/1.1 + HTTP/2 server Layer
--- backed by crates/tky-tls-bridge via @http_tls.
+-- Selective-link native ntex(tokio) SO_REUSEPORT HTTP/1.1 + HTTP/2 server Layer
+-- backed by crates/tky-tls-bridge via @http_tls with per-worker parallel serve fibers.
 
 pub(all) record LoopbackTransportConfig {
+  bindAddr : String,
   port : Int,
+  workers : Int,
   certPem : String,
   keyPem : String,
   enableH2 : Bool,
@@ -12,7 +14,9 @@ pub(all) record LoopbackTransportConfig {
 pub fn defaultLoopbackTransportConfig : Unit -> LoopbackTransportConfig
 pub fn defaultLoopbackTransportConfig () =
   LoopbackTransportConfig {
+    bindAddr = "127.0.0.1",
     port = 0,
+    workers = 0,
     certPem = "",
     keyPem = "",
     enableH2 = true,
@@ -47,12 +51,12 @@ fn acquireLoopbackState : LoopbackTransportConfig -> LoopbackRuntimeState ! [@ht
 fn acquireLoopbackState cfg =
   let _ = @http_server.orRaise (@http_server.validateHttp2HardeningConfig cfg.h2)
   let bridgeCfg = @http_tls.LoopbackServerConfig {
-    mode = "tky_router",
+    bindAddr = if @str.len cfg.bindAddr > 0 then cfg.bindAddr else "127.0.0.1",
     port = cfg.port,
+    workers = cfg.workers,
     certPem = cfg.certPem,
     keyPem = cfg.keyPem,
     enableH2 = cfg.enableH2,
-    stallTlsHandshakeMs = 0,
     maxConcurrentStreams = cfg.h2.maxConcurrentStreams,
     maxResetStreamsPerWindow = cfg.h2.maxResetStreamsPerWindow,
     resetWindowMs = cfg.h2.resetWindowMs,
@@ -68,7 +72,8 @@ fn acquireLoopbackState cfg =
         | @platform.HttpError { kind = _, status = _, message } ->
           raise (@http_server.httpError @http_server.InternalError ("failed starting loopback HTTP server: " ++ message))
   let jobs = @parallelism.jobs ()
-  let limit = if jobs < 1 then 1 else jobs
+  let scaled = jobs * 8
+  let limit = if scaled > 64 then scaled else 64
   LoopbackRuntimeState {
     slot = @http_server.routerSlotNew (),
     srvHandle = srvHandle,
@@ -88,11 +93,13 @@ fn loopbackMountImpl st router =
 
 fn loopbackPortImpl : LoopbackRuntimeState -> Int with { Mut }
 fn loopbackPortImpl st =
-  if @http_server.routerSlotIsRunning st.slot then st.srvHandle.port else 0
+  let @http_tls.LoopbackServerHandle { serverHandle = _, bindAddr = _, port = p, workers = _, scheme = _, baseUrl = _ } = st.srvHandle
+  if @http_server.routerSlotIsRunning st.slot then p else 0
 
 fn loopbackBaseUrlImpl : LoopbackRuntimeState -> String with { Mut }
 fn loopbackBaseUrlImpl st =
-  if @http_server.routerSlotIsRunning st.slot then st.srvHandle.baseUrl else ""
+  let @http_tls.LoopbackServerHandle { serverHandle = _, bindAddr = _, port = _, workers = _, scheme = _, baseUrl = u } = st.srvHandle
+  if @http_server.routerSlotIsRunning st.slot then u else ""
 
 fn loopbackCountImpl : LoopbackRuntimeState -> Int with { Mut }
 fn loopbackCountImpl st =
@@ -105,15 +112,13 @@ fn loopbackStatsImpl st =
       | @platform.HttpError { kind = _, status = _, message } ->
         raise (@http_server.httpError @http_server.InternalError ("loopback stats failed: " ++ message))
 
--- Poll the native queue for one request. A closed server returns None so the
--- serving loop observes shutdown without raising a spurious protocol error.
-fn loopbackPoll : LoopbackRuntimeState -> Int -> @option.Option @http_tls.LoopbackPolledRequest ! [@http_server.HttpServerError] with { Ffi, Mut }
-fn loopbackPoll st timeoutMs =
+fn loopbackPollWorker : LoopbackRuntimeState -> Int -> Int -> @option.Option @http_tls.LoopbackPolledRequest ! [@http_server.HttpServerError] with { Ffi, Mut }
+fn loopbackPollWorker st workerId timeoutMs =
   if not (@http_server.routerSlotIsRunning st.slot) then
     @option.None
   else
     (
-      let polled = @http_tls.pollLoopbackRequest st.srvHandle timeoutMs
+      let polled = @http_tls.pollLoopbackRequest st.srvHandle workerId timeoutMs
       @option.Some polled
     ) |> catch
       | @platform.HttpError { kind = _, status = _, message } ->
@@ -144,15 +149,18 @@ fn loopbackReply srvHandle slot router polled =
         | @platform.HttpError { kind = _, status = _, message = _ } -> ()
   ()
 
--- Dispatch each request as soon as it is polled. Handler Fibers acquire one of
--- the J permits, so up to J requests run concurrently and a late request no
--- longer waits for an earlier batch to finish.
-fn loopbackServeLoop : LoopbackRuntimeState -> Unit ! [@http_server.HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
-fn loopbackServeLoop st =
-  match loopbackPoll st 50 with
+-- Poll one worker's dedicated queue (fast non-blocking spins while active,
+-- then a short condvar wait woken immediately on request or close) and fork
+-- each incoming request onto its own fiber.
+fn loopbackWorkerLoop : LoopbackRuntimeState -> Int -> Int -> Unit ! [@http_server.HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn loopbackWorkerLoop st workerId idleSpins =
+  let timeoutMs = if idleSpins < 4 then 0 else 2
+  match loopbackPollWorker st workerId timeoutMs with
     | @option.None -> ()
     | @option.Some polled ->
-      if not polled.hasRequest then loopbackServeLoop st
+      if not polled.hasRequest then
+        let _ = @fiber.yieldNow ()
+        loopbackWorkerLoop st workerId (if idleSpins < 4 then idleSpins + 1 else 4)
       else
         match @http_server.routerSlotSnapshotOpt st.slot with
           | @option.None -> ()
@@ -164,10 +172,26 @@ fn loopbackServeLoop st =
               @fiber.fork (\() ->
                 @semaphore.withPermits permits 1 (\() ->
                   loopbackReply srvHandle slot router polled))
-            loopbackServeLoop st
+            loopbackWorkerLoop st workerId 0
 
--- Run until another fiber closes the scoped listener. Short waits let the
--- server observe cancellation even while no clients are connected.
+fn loopbackServeRange : LoopbackRuntimeState -> Int -> Int -> Unit ! [@http_server.HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn loopbackServeRange st lo hi =
+  if lo >= hi then ()
+  else if hi - lo == 1 then
+    loopbackWorkerLoop st lo 0
+  else
+    let mid = lo + (hi - lo) / 2
+    let (_, _) =
+      @fiber.zip
+        (\() -> loopbackServeRange st lo mid)
+        (\() -> loopbackServeRange st mid hi)
+    ()
+
+fn loopbackServeImpl : LoopbackRuntimeState -> Unit ! [@http_server.HttpServerError] with { Async, Mut, Ffi, @otel.Tracer, @metrics.Metrics, @otel.TimeSource }
+fn loopbackServeImpl st =
+  let @http_tls.LoopbackServerHandle { serverHandle = _, bindAddr = _, port = _, workers = workerCount, scheme = _, baseUrl = _ } = st.srvHandle
+  loopbackServeRange st 0 (if workerCount < 1 then 1 else workerCount)
+
 pub fn serveLoopback : @http_server.HttpRouter -> Unit ! [@http_server.HttpServerError] with { LoopbackHttpServer }
 pub fn serveLoopback router =
   let _ = LoopbackHttpServer.mount router
@@ -180,7 +204,7 @@ pub scoped layer LoopbackHttpServerLayer : LoopbackHttpServer ! [@http_server.Ht
     mount = \router -> loopbackMountImpl st router,
     boundPort = \_ -> loopbackPortImpl st,
     baseUrl = \_ -> loopbackBaseUrlImpl st,
-    serve = \_ -> loopbackServeLoop st,
+    serve = \_ -> loopbackServeImpl st,
     requestCount = \_ -> loopbackCountImpl st,
     stats = \_ -> loopbackStatsImpl st,
     close = \_ -> releaseLoopbackState st

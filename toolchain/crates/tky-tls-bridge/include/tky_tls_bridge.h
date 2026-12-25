@@ -13,13 +13,8 @@ extern "C" {
  * to a TLS-envelope function on the same thread. */
 
 const char* tky_tls_server_start(const char* cfg_json);
-const char* tky_tls_server_add_route(int64_t handle, const char* route_json);
 const char* tky_tls_server_stats(int64_t handle);
 const char* tky_tls_server_close(int64_t handle);
-const char* tky_tls_proxy_start(const char* cfg_json);
-const char* tky_tls_proxy_stats(int64_t handle);
-const char* tky_tls_proxy_close(int64_t handle);
-const char* tky_tls_generate_test_ca_cert(const char* san_host);
 const char* tky_tls_client_pool_clear(void);
 
 /* Compact binary wire-frame API (zero JSON escaping/parsing).
@@ -33,6 +28,7 @@ int32_t tky_tls_http_send_bin(
 );
 int32_t tky_tls_server_poll_bin(
     int64_t handle,
+    int64_t worker_id,
     int64_t timeout_ms,
     const uint8_t** out_ptr,
     size_t* out_len

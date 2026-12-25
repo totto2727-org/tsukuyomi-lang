@@ -41,41 +41,32 @@ impl Default for Http2HardeningConfig {
 
 impl Http2HardeningConfig {
     pub fn validate(&self) -> Result<(), BridgeError> {
-        if self.max_concurrent_streams == 0 {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidInput,
+        for (ok, msg) in [
+            (
+                self.max_concurrent_streams > 0,
                 "max_concurrent_streams must be positive",
-            ));
-        }
-        if self.max_reset_streams_per_window == 0 {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidInput,
+            ),
+            (
+                self.max_reset_streams_per_window > 0,
                 "max_reset_streams_per_window must be positive",
-            ));
-        }
-        if self.reset_window_ms == 0 {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidInput,
-                "reset_window_ms must be positive",
-            ));
-        }
-        if self.max_continuation_frames == 0 {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidInput,
+            ),
+            (self.reset_window_ms > 0, "reset_window_ms must be positive"),
+            (
+                self.max_continuation_frames > 0,
                 "max_continuation_frames must be positive",
-            ));
-        }
-        if self.max_header_list_size == 0 || self.max_decoded_header_bytes == 0 {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidInput,
+            ),
+            (
+                self.max_header_list_size > 0 && self.max_decoded_header_bytes > 0,
                 "header size caps must be positive",
-            ));
-        }
-        if self.max_header_count == 0 {
-            return Err(BridgeError::new(
-                ErrorKind::InvalidInput,
+            ),
+            (
+                self.max_header_count > 0,
                 "max_header_count must be positive",
-            ));
+            ),
+        ] {
+            if !ok {
+                return Err(BridgeError::new(ErrorKind::InvalidInput, msg));
+            }
         }
         Ok(())
     }
