@@ -1004,12 +1004,23 @@ fn runWasmReleaseOpt wasmPath =
       | @wasm_release.WasmReleaseInputError { message } ->
         raise (IoError { message = message })
 
-fn cleanUnitTriples : List (String, String, String) -> Int -> String -> String with { @cache.CacheOs }
+fn cleanUnitSource : String -> String with { Fs, @cache.CacheOs }
+fn cleanUnitSource src =
+  let dir = dirNamePath src
+  if @str.startsWith (pathBaseName dir) ".tky-cc-" then
+    (
+      let _ = @fs.removeAll dir
+      ""
+    ) |> catch
+      | IoError { message } -> "\nfailed to remove " ++ dir ++ ": " ++ message
+  else cleanUnitFile src
+
+fn cleanUnitTriples : List (String, String, String) -> Int -> String -> String with { Fs, @cache.CacheOs }
 fn cleanUnitTriples triples i errors =
   if i < 0 || i >= @list.len triples then errors
   else
     let (src, tmp, _) = @list.at triples i
-    let srcError = cleanUnitFile src
+    let srcError = cleanUnitSource src
     let tmpError = cleanUnitFile tmp
     cleanUnitTriples triples (i + 1) (errors ++ srcError ++ tmpError)
 
@@ -1781,7 +1792,7 @@ fn devObjectSalt tc triple inc ibex =
   let cc = @cache.computeCcIdWithCacheOs tc.prog tc.prefixArgs tc.isZig ""
   let header = @cache.fileContentSig (inc ++ "/tky_rt.h") ""
   let bridge = if ibex == "" then "" else @cache.fileContentSig (ibex ++ "/tky_ibex_bridge.h") ""
-  let profile = if @cache.isLinuxTriple triple then "dev-c11-O0-stats1-stdin|" else "dev-c11-O0-stats1|"
+  let profile = if @cache.isLinuxTriple triple then "dev-c11-O0-stats1-file|" else "dev-c11-O0-stats1|"
   @cache.hashString (profile ++ triple ++ "|" ++ cc ++ "|" ++ header ++ "|" ++ bridge)
 
 fn writeCUnitSources :
@@ -1819,7 +1830,6 @@ fn writeCUnitSourcesOrdered units i n accumFastFns allArities salt objects tripl
     let u = @list.at units i
     let objDir = u.pkgCacheBase ++ "/objs"
     let _ = @fs.mkdirAll objDir
-    let cPath = @cache.uniqueTmpPath (objDir ++ "/" ++ u.safePath ++ "_" ++ u.unitTag ++ ".c")
     let cCode = if i - start >= 0 && i - start < @array.len generated then @array.at generated (i - start) else @cgen.generatePkgUnitCWithBridges u.fns u.closures u.foreignDecls u.entrySym accumFastFns allArities u.ts u.swift u.kotlin
     let obj =
       if salt == "" then u.objFile
@@ -1829,7 +1839,12 @@ fn writeCUnitSourcesOrdered units i n accumFastFns allArities salt objects tripl
       if @fs.exists obj then ()
       else
         let tmp = @cache.uniqueTmpPath obj
-        let _ = if @str.len tmp >= 4095 || @str.len cPath >= 4095 || tmp == obj || hasUnitNul obj 0 || hasUnitNul cPath 0 then raise (IoError { message = "invalid C unit temporary path" }) else ()
+        -- ELF STT_FILE keeps the basename. Randomize only the private directory.
+        let template = objDir ++ "/.tky-cc-XXXXXX"
+        let name = "/" ++ u.safePath ++ "_" ++ u.unitTag ++ ".c"
+        let _ = if @str.len tmp >= 4095 || @str.len template + @str.len name >= 4095 || tmp == obj || hasUnitNul obj 0 || hasUnitNul name 0 then raise (IoError { message = "invalid C unit temporary path" }) else ()
+        let stage = @fs.mkdtemp template
+        let cPath = stage ++ name
         let _ = @mutableArray.push triplesOut (cPath, tmp, obj)
         @fs.writeFile cPath cCode
     writeCUnitSourcesOrdered units (i + 1) n accumFastFns allArities salt objects triplesOut generated start
@@ -1866,23 +1881,13 @@ fn prepareUnitArgs ibexInc tc normTriple triples i incDir release seen out =
         let _ = @mutableArray.push args "-O0"
         @mutableArray.push args "-DTKY_RT_STATS=1"
     let _ = if isLinux then appendStrings ["-D_GNU_SOURCE", "-fPIC"] 0 2 args else ()
-    let source = if isLinux then "-" else cPath
     let tailArgs = [
       "-Wall", "-Wextra", "-Wno-unused-parameter",
       "-Werror=unused-variable", "-Werror=unused-label", "-Werror=unused-function",
-      "-I" ++ incDir, "-x", "c", "-c", source, "-o", tmpObj
+      "-I" ++ incDir, "-x", "c", "-c", cPath, "-o", tmpObj
     ]
     let _ = appendStrings tailArgs 0 (@list.len tailArgs) args
-    let ccArgs = ccArgsWith tc (@mutableArray.toList args)
-    -- ELF STT_FILE records the input basename. Feed the private C file to
-    -- stdin so its random suffix never reaches the compiler. All paths and
-    -- toolchain arguments remain separate positional parameters.
-    let argv =
-      if isLinux then
-        let cmd = @mutableArray.fromList ["-c", "exec \"$@\" < \"$0\"", cPath, tc.prog]
-        let _ = appendStrings ccArgs 0 (@list.len ccArgs) cmd
-        @mutableArray.toList cmd
-      else ccArgs
+    let argv = ccArgsWith tc (@mutableArray.toList args)
     let _ = validateUnitArgs argv 0
     let _ = @mutableArray.push out argv
     prepareUnitArgs ibexInc tc normTriple triples (i + 1) incDir release seen out
@@ -1893,11 +1898,10 @@ fn unitCompilerResult rc stdout stderr =
   else (false, "exit " ++ @int.toString rc, if stderr == "" then stdout else stderr)
 
 -- A spawn error belongs to one unit. Returning it keeps sibling results available.
-fn captureUnit : String -> String -> List String -> (Bool, String, String) ! [IoError] with { Proc, Mut }
-fn captureUnit prog target argv =
+fn captureUnit : String -> List String -> (Bool, String, String) ! [IoError] with { Proc, Mut }
+fn captureUnit prog argv =
   (
-    let executable = if @cache.isLinuxTriple target then "/bin/sh" else prog
-    let (rc, stdout, stderr) = @proc.capture executable argv
+    let (rc, stdout, stderr) = @proc.capture prog argv
     unitCompilerResult rc stdout stderr
   )
     |> catch
@@ -1921,7 +1925,7 @@ fn finishUnits triples jobs results i prog target quiet recheck errors =
     let (ok, reason, detail) =
       if reused then (true, "", "")
       else if i >= 0 && i < @array.len results then @array.at results i
-      else captureUnit prog target (@array.at jobs i)
+      else captureUnit prog (@array.at jobs i)
     let published = if reused then true else if ok then @cache.atomicRename tmp obj else false
     let _ = if not quiet && ok && detail != "" then @io.eprintln detail else ()
     let failure =
@@ -1930,7 +1934,7 @@ fn finishUnits triples jobs results i prog target quiet recheck errors =
         let stage = if ok then "atomic rename failed" else reason
         "\nC compiler failed compiling unit " ++ @int.toString i ++ " " ++ src ++ " -> " ++ obj ++ " (" ++ target ++ ", " ++ prog ++ ", " ++ stage ++ "): " ++ @str.trim detail
     let tmpError = if published then "" else cleanUnitFile tmp
-    let srcError = cleanUnitFile src
+    let srcError = cleanUnitSource src
     finishUnits triples jobs results (i + 1) prog target quiet recheck (errors ++ failure ++ tmpError ++ srcError)
 
 fn compileCUnitTriples : String -> ResolvedToolchain -> String -> List (String, String, String) -> String -> Bool -> Bool -> Bool -> Unit ! [IoError] with { Fs, Io, Proc, @cache.CacheOs, Mut, Async }
@@ -1945,7 +1949,7 @@ fn compileCUnitTriples ibexInc tc normTriple triples incDir release quiet rechec
       let frozen = @array.fromList (@mutableArray.toList args)
       if n <= 1 || @str.len ibexInc > 0 || @parallelism.jobs () == 1 || (not tc.isZig && @list.len tc.prefixArgs > 0) then
         (frozen, @array.empty ())
-      else (frozen, @parallelism.mapProcesses (\argv -> captureUnit prog normTriple argv) frozen)
+      else (frozen, @parallelism.mapProcesses (\argv -> captureUnit prog argv) frozen)
     )
       |> catch
         | IoError { message } -> raise (IoError { message = cleanUnitTriples triples 0 message })
@@ -1992,7 +1996,7 @@ fn tryBuildNativeIncremental inputs enableAppKit graph plan dir buildDir outBinO
       let ibexInc = if @list.len raw.tsForeignDecls > 0 then findIbexDir dir ++ "/include" else ""
       let profile =
         if not release then "_dev"
-        else if @cache.isLinuxTriple normTriple then "_rel_thinlto_stdin"
+        else if @cache.isLinuxTriple normTriple then "_rel_thinlto_file"
         else "_rel_thinlto"
       let mainObj = planLiveObjects unitList 0 raw visited entryByPath baseMap profile linkObjs missedUnits ""
       let tMir1 = @clock.nowMs ()

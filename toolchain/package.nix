@@ -19,11 +19,11 @@
   python3,
   # TODO: Use the immutable URL and mirror after both published digests match.
   seedWasm ? requireFile {
-    # Local tsukuyomi-wasm 95b2b482fb7b532f19180cebaea537bd8fb3dee4 public/v/0.3.0-cm.8a5237067fb0/tky.wasm
+    # Local tsukuyomi-wasm 78ef1696c276358a53ed1ea4d2714be84fb58e8c public/v/0.3.0-cm.604b3391321c/tky.wasm
     name = "tky-command.wasm";
     meta.license = lib.licenses.mit;
     message = "The Command is unpublished. Supply the verified local seed as described in BOOTSTRAP.md.";
-    hash = "sha256-c208/g8oR6xdWBukCchVLdREH3aSRc84d0KAq779BjQ=";
+    hash = "sha256-fZwAZP5t0vS68tzHFuQ0SBg2he13d4h5sCEwjFAYk4k=";
   },
 }:
 let
