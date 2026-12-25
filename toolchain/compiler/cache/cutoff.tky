@@ -1,13 +1,24 @@
--- The lexer restarts on every LF. Preserve line numbers, indentation of
--- tokens, string contents and every line with any non-comment token.
-fn triviaLine : String -> Int -> Bool
-fn triviaLine line i =
-  if i >= @str.len line then true
-  else if i >= 128 then false
+-- The lexer resets at LF. Keep line numbers, indentation and token columns.
+-- Only drop line comments and horizontal whitespace after the last token.
+-- A quote or escape crossing a range boundary carries its state forward.
+fn scanTrivia : String -> Int -> Int -> Int -> Int -> (Int, Int)
+fn scanTrivia line lo hi quote end =
+  if lo >= hi || quote < 0 then (quote, end)
+  else if hi - lo > 64 then
+    let mid = lo + (hi - lo) / 2
+    let (q, e) = scanTrivia line lo mid quote end
+    scanTrivia line mid hi q e
   else
-    let c = @str.byteAtOr line i (-1)
-    if c == 32 || c == 9 || c == 13 then triviaLine line (i + 1)
-    else c == 45 && @str.byteAtOr line (i + 1) (-1) == 45
+    let c = @str.byteAtOr line lo (-1)
+    let next = lo + 1
+    if quote > 255 then scanTrivia line next hi (quote - 256) next
+    else if quote != 0 then
+      let q = if c == 92 then quote + 256 else if c == quote then 0 else quote
+      scanTrivia line next hi q next
+    else if c == 34 || c == 39 then scanTrivia line next hi c next
+    else if c == 45 && @str.byteAtOr line next (-1) == 45 then (-1, end)
+    else if c == 32 || c == 9 || c == 13 then scanTrivia line next hi 0 end
+    else scanTrivia line next hi 0 next
 
 fn copySourceLines : List String -> Int -> Int -> MutableBuffer -> Unit with { Mut }
 fn copySourceLines lines lo hi buf =
@@ -18,65 +29,56 @@ fn copySourceLines lines lo hi buf =
     copySourceLines lines mid hi buf
   else
     let line = @list.at lines lo
+    let (_, end) = scanTrivia line 0 (@str.len line) 0 0
     let _ = if lo > 0 then @mutableBuffer.pushByte buf 10 else ()
-    if triviaLine line 0 then () else @mutableBuffer.pushStr buf line
+    @mutableBuffer.pushStr buf (@str.sliceClamped line 0 end)
 
 fn cacheSource : String -> String
 fn cacheSource src =
-  -- Bound the extra splitting and allocation on the discovery hot path.
-  if @str.len src > 4096 then src
-  else
-    @mut.withLocalMut (\() ->
-      let lines = @str.split src "\n"
-      let buf = @mutableBuffer.new ()
-      let _ = copySourceLines lines 0 (@list.len lines) buf
-      @mutableBuffer.toString buf)
-
--- iwFns in types/iface_codec omits non-template bodies. Recognize only
--- monomorphic Unit -> Int helpers and direct forwarding exports. Restrict
--- the entire package, so predicates, impls and annotations cannot observe
--- a helper through another file. Keep the full source in the owner's key.
-fn simpleName : String -> Int -> Bool
-fn simpleName s i =
-  if i >= @str.len s then i > 0
-  else
-    let c = @str.byteAtOr s i (-1)
-    i < 64 && ((c >= 97 && c <= 122) || (i > 0 && c >= 65 && c <= 90)) && simpleName s (i + 1)
-
-fn smallDecimal : String -> Int -> Bool
-fn smallDecimal s i =
-  if i >= @str.len s then i > 0
-  else
-    let c = @str.byteAtOr s i (-1)
-    i < 9 && c >= 48 && c <= 57 && smallDecimal s (i + 1)
-
-fn interfaceLines : List String -> Int -> MutableBuffer -> Bool with { Mut }
-fn interfaceLines lines i buf =
-  if i < 0 || i > 128 then false
-  else if i >= @list.len lines then true
-  else if @list.at lines i == "" then
-    interfaceLines lines (i + 1) buf
-  else if i + 1 >= @list.len lines then false
-  else
-    let sig = @list.at lines i
-    let body = @list.at lines (i + 1)
-    let exported = @str.startsWith sig "pub fn "
-    let decl = if exported then "pub fn " else "fn "
-    let suffix = " : Unit -> Int"
-    let name = @str.sliceClamped sig (@str.len decl) (@str.len sig - @str.len suffix)
-    let prefix = decl ++ name ++ " () = "
-    let value = @str.sliceClamped body (@str.len prefix) (@str.len body)
-    let callee = @str.sliceClamped value 0 (@str.len value - 3)
-    let literal = smallDecimal value 0
-    let direct = simpleName callee 0 && value == callee ++ " ()"
-    if not (simpleName name 0 && sig == decl ++ name ++ suffix && body == prefix ++ value && (literal || direct)) then false
-    else
-      let _ = pushTagged buf "signature" sig
-      let _ = if exported || direct then pushTagged buf "body" body else ()
-      interfaceLines lines (i + 2) buf
-
-fn forwardingInterface : String -> String
-fn forwardingInterface src =
   @mut.withLocalMut (\() ->
+    let lines = @str.split src "\n"
     let buf = @mutableBuffer.new ()
-    if interfaceLines (@str.split src "\n") 0 buf then @mutableBuffer.toString buf else "")
+    let _ = copySourceLines lines 0 (@list.len lines) buf
+    @mutableBuffer.toString buf)
+
+-- Discovery already needs the source bytes for implicit std references.
+-- Use the runtime's device/inode/size/mtime-ns SHA-256 memo as an index,
+-- never as proof of equality. A restored timestamp or concurrent rewrite
+-- cannot substitute another snapshot for the one the frontend will see.
+fn memoSource : String -> String -> String -> String with { Fs, CacheOs }
+fn memoSource dir path src =
+  (
+    let sig = fileContentSig path dir
+    if sig == "" then ""
+    else
+      let file = dir ++ "/" ++ hashString sig ++ ".source"
+      let data = if @fs.exists file then @fs.readFile file else ""
+      if @str.len data == @str.len src + 64 && @str.sliceClamped data 64 (@str.len data) == src &&
+        hashString (@str.sliceClamped data 0 32 ++ sig) == @str.sliceClamped data 32 64 then
+        @str.sliceClamped data 0 32
+      else
+        let key = hashString (cacheSource src)
+        let tmp = uniqueTmpPath file
+        let _ = @fs.writeFile tmp (key ++ hashString (key ++ sig) ++ src)
+        let _ = if atomicRename tmp file then true else unlinkFile tmp
+        key
+  ) |> catch | IoError { message = _ } -> ""
+
+fn memoFiles : String -> List String -> Int -> MutableMap String String -> MutableMap String String -> Unit with { Fs, Mut, CacheOs }
+fn memoFiles dir files i contents sigs =
+  if i < 0 || i >= @list.len files then ()
+  else
+    let path = @list.at files i
+    let _ =
+      if @mutableMap.has contents path then
+        let key = memoSource dir path (@mutableMap.getOr contents path "")
+        if key == "" then () else @mutableMap.set sigs ("source:" ++ path) key
+      else ()
+    memoFiles dir files (i + 1) contents sigs
+
+fn memoPackages : String -> List @pkg.PackageInfo -> Int -> MutableMap String String -> MutableMap String String -> Unit with { Fs, Mut, CacheOs }
+fn memoPackages dir packages i contents sigs =
+  if i < 0 || i >= @list.len packages then ()
+  else
+    let _ = memoFiles dir (@list.at packages i).sourceFiles 0 contents sigs
+    memoPackages dir packages (i + 1) contents sigs
