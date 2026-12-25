@@ -3,7 +3,7 @@
 set -euo pipefail
 seed=$1
 triple=$2
-digest=f6755f914b93fb0f62fc1dc7dc8b3206abea3153e805e15e88587515a0f78978
+digest=bf15380f1c1d00afac8a5905199a681be0f12f6387acf0c3277b31f06a8444a4
 printf '%s  %s\n' "$digest" "$seed" | sha256sum -c -
 wasm-tools validate "$seed"
 # The bridge bundle uses absolute symlinks outside its own preopen.

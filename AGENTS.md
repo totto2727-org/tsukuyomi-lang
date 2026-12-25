@@ -28,10 +28,10 @@ Run Nix and `scripts/dev.sh` from the repository root. Run compiler, Cargo and t
 - `tky test --gen <path>`: Generates `@oracle` and constraint-based test skeletons from `.tky` and `*.fsl`.
 - `nix run .#docs-api`: Builds static 3-column HTML API docs (with `*.fsl` inline `<svg>` diagrams) under `docs/site/_site/api`.
 - Run `bash scripts/dev.sh test-e2e` explicitly for live builds, network and platform checks. Keep them out of routine integration. See [test selection](nix/README.md#test-selection).
-- `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`./scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
-- `nix run .#test-e2e-qa`: Extended host defensive QA (`./scripts/e2e_host_qa.tkyx`), separate from fast `nix run .#ci`.
+- `nix run .#test-e2e-vm`: Isolated-VM defensive QA (`toolchain/scripts/e2e_vm_qa.tkyx`); skips cleanly with exit `0` without VM capability.
+- `nix run .#test-e2e-qa`: Extended host defensive QA (`toolchain/scripts/e2e_host_qa.tkyx`), separate from fast `nix run .#ci`.
 - `bash scripts/dev.sh check-ael test-compat` verifies AEL lock freshness and the slug validator. Run `ael lock` after `.ael/system.k` changes. Select `bash scripts/dev.sh check-compat` explicitly for generated compatibility docs.
-- `./scripts/bootstrap.tkyx` / `./scripts/test.tkyx`: [Verified Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and the independent workspace verification suite.
+- `(cd toolchain && tkyx scripts/bootstrap.tkyx)` / `(cd toolchain && tkyx scripts/test.tkyx)`: [Verified Wasm seed bootstrap](toolchain/BOOTSTRAP.md) (byte-identical Stage B/C C files and executables, then `_build/wasm/tky.wasm`) and the independent workspace verification suite.
 
 ## Core invariants
 
