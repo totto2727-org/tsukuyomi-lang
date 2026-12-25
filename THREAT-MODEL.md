@@ -39,11 +39,11 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 ## Not wanted
 
 - N1 Missing hardening headers, TLS termination, or authentication on the loopback-only test servers (`127.0.0.1`).
-  Reason: test helpers bind loopback only and are not an internet-facing deployment. Source: `toolchain/crates/tky-tls-bridge/src/server.rs` `start_loopback_server`, `toolchain/std/http_tls/loopback_bridge.tky`.
+  Reason: test helpers bind loopback only and are not an internet-facing deployment. Source: `toolchain/crates/tky-tls-bridge/src/server.rs` `start_loopback_server`, `toolchain/std/http_native/loopback_bridge.tky`.
 - N2 Findings in generated oracle tests, test fixtures, or example demos that do not change a shipped compiler, runtime, bridge, or stdlib path.
   Reason: generated tests and demos are not production runtime; tests are VM-free and separated from VM QA. Source: `docs/DECISIONS.md` Operational Test Separation, `AGENTS.md` Development workflow.
 - N3 A finding that only appears after the operator explicitly supplies permissive configuration or disables a gate, such as custom `ca_cert_pem` roots, `--accept-symlinks`, or non-default HTTP client redirect or body limits.
-  Reason: P4 and P5 are trusted for explicit configuration; a documented operator opt-in is accepted risk unless it violates a default path. Source: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`, `toolchain/std/http_tls/security.tky` `validateHttpClientConfig`.
+  Reason: P4 and P5 are trusted for explicit configuration; a documented operator opt-in is accepted risk unless it violates a default path. Source: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`, `toolchain/std/http_native/security.tky` `validateHttpClientConfig`.
 
 ## Validation
 
@@ -106,7 +106,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 
 ### S5 Foreign ABI bridges, database FFI, and UI/native libraries
 
-- paths: `toolchain/bridges/**`, `toolchain/compiler/foreign_emit/**`, `toolchain/compiler/foreign_go/**`, `toolchain/compiler/db_cli/**`, `toolchain/crates/tky-sqlite-bridge/**`, `toolchain/crates/tky-clipboard-bridge/**`, `toolchain/crates/tky-ui-layout-bridge/**`, `toolchain/crates/tky-ibex-bridge/**`, `toolchain/std/go_bridge/**`, `toolchain/std/sql/**`, `toolchain/std/sql_sqlite/**`, `toolchain/std/clipboard/**`
+- paths: `toolchain/bridges/**`, `toolchain/compiler/foreign_emit/**`, `toolchain/compiler/foreign_go/**`, `toolchain/compiler/db_cli/**`, `toolchain/crates/tky-compress-bridge/**`, `toolchain/crates/tky-sqlite-bridge/**`, `toolchain/crates/tky-clipboard-bridge/**`, `toolchain/crates/tky-ui-layout-bridge/**`, `toolchain/crates/tky-ibex-bridge/**`, `toolchain/std/go_bridge/**`, `toolchain/std/sql/**`, `toolchain/std/sql_sqlite/**`, `toolchain/std/clipboard/**`
 - reached by: P1, P3, P5
 - input: foreign call arguments, IBSL slab buffers, C structs and strings, SQL text and bound parameters, wrapper snapshots, and database migration files.
 - invariants:
@@ -117,14 +117,14 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 
 ### S6 Network, TLS, identity, and web server stack
 
-- paths: `toolchain/crates/tky-tls-bridge/**`, `toolchain/std/http_tls/**`, `toolchain/std/http_server/**`, `toolchain/std/cred/**`, `toolchain/std/crypto/**`, `toolchain/std/random/**`, `toolchain/std/ip/**`, `toolchain/std/resilience/**`, `toolchain/std/mcp/**`, `toolchain/std/lsp/**`, `toolchain/std/jsonrpc/**`, `toolchain/std/rpc/**`, `toolchain/std/cloudflare/**`, `toolchain/std/ai/**`, `toolchain/std/ai_openai/**`, `toolchain/compiler/cf_deploy/**`
+- paths: `toolchain/crates/tky-tls-bridge/**`, `toolchain/std/http_native/**`, `toolchain/std/http/**`, `toolchain/std/cred/**`, `toolchain/std/crypto/**`, `toolchain/std/random/**`, `toolchain/std/ip/**`, `toolchain/std/resilience/**`, `toolchain/std/mcp/**`, `toolchain/std/lsp/**`, `toolchain/std/jsonrpc/**`, `toolchain/std/rpc/**`, `toolchain/std/cloudflare/**`, `toolchain/std/ai/**`, `toolchain/std/ai_openai/**`, `toolchain/compiler/cf_deploy/**`
 - reached by: P1, P3, P4, P5
 - input: HTTP requests and responses, WebSocket frames, TLS handshakes and certificates, JWTs/JWKs, headers, URLs, RPC/MCP/LSP messages, Cloudflare env/bindings, and AI JSON.
 - invariants:
-  - I1 HTTPS requests allow only valid schemes, reject CR/LF/NUL headers, strip sensitive headers on cross-origin redirects, and bound redirects and response bodies. Enforced: `toolchain/crates/tky-tls-bridge/src/security.rs` `ValidatedUrl::parse`, `strip_sensitive_headers_on_cross_origin`, `validate_header_map`, `toolchain/std/http_tls/security.tky` `validateHttpClientConfig`.
+  - I1 HTTPS requests allow only valid schemes, reject CR/LF/NUL headers, strip sensitive headers on cross-origin redirects, and bound redirects and response bodies. Enforced: `toolchain/crates/tky-tls-bridge/src/security.rs` `ValidatedUrl::parse`, `strip_sensitive_headers_on_cross_origin`, `validate_header_map`, `toolchain/std/http_native/security.tky` `validateHttpClientConfig`.
   - I2 TLS roots come only from explicit CA PEM, configured cert files/dirs, platform anchors, or bundled roots, and an empty root set is an error. Enforced: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`.
-  - I3 JWT verification checks the algorithm-key match, signature, and clock claims through an explicit clock capability. Enforced: `toolchain/std/cred/jwt.tky` `verifyJwtWithClock`, `toolchain/std/http_server/jwt.tky` `jwtVerify`.
-  - I4 HTTP/2 hardening bounds streams, resets, continuations, header size/count, dynamic table, and decoded bytes; body limits reject oversized payloads with 413. Enforced: `toolchain/std/http_server/http2_guard.tky` `defaultHttp2HardeningConfig`, `toolchain/std/http_server/middleware_security.tky` `bodyLimitMiddleware`.
+  - I3 JWT verification checks the algorithm-key match, signature, and clock claims through an explicit clock capability. Enforced: `toolchain/std/cred/jwt.tky` `verifyJwtWithClock`, `toolchain/std/http/jwt.tky` `jwtVerify`.
+  - I4 HTTP/2 hardening bounds streams, resets, continuations, header size/count, dynamic table, and decoded bytes; body limits reject oversized payloads with 413. Enforced: `toolchain/std/http/http2_guard.tky` `defaultHttp2HardeningConfig`, `toolchain/std/http/middleware_security.tky` `bodyLimitMiddleware`.
   - I5 Per-request Cloudflare environments are scoped and secrets require the secret capability. Enforced: `toolchain/std/cloudflare/env.tky` `withPerRequestEnv`.
 - sinks: TCP and TLS sockets, HTTP client/server IO, OS/platform root loading, JWT verification, keychain and secret reads, Cloudflare bindings, and loopback proxy/server sockets.
 
@@ -135,7 +135,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - input: encoded bytes, source text, patterns, schemas, numeric strings, compressed streams, structured documents, and incremental stream records.
 - invariants:
   - I1 Regex compile and search stay within explicit instruction, work, cell, and depth limits and clamp caller values to default ceilings. Enforced: `toolchain/std/regex/regex.tky` `compileWithLimits`, `defaultCompileLimits`.
-  - I2 Decompression enforces an explicit output byte limit and returns a typed error instead of growing without bound. Enforced: `toolchain/std/compress/deflate.tky` `deflateDecompressWithLimit`, `defaultMaxDecompressBytes`.
+  - I2 Decompression enforces an explicit output byte limit during streaming reads and returns a typed error instead of growing without bound. Enforced: `toolchain/std/compress/compress.tky` `decompressWithLimit`, `defaultMaxDecompressBytes`, `toolchain/crates/tky-compress-bridge/src/lib.rs` `read_bounded`, `toolchain/std/compress/compress_host.mjs` `webDispatch`.
   - I3 JSON parsing returns `Result` and rejects malformed input instead of trapping or silently truncating. Enforced: `toolchain/std/json/json.tky` `parse`.
 - sinks: allocations, UTF-8 and byte slicing, recursive descent, decompression output, stream adapters, and generated text.
 
@@ -195,7 +195,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
 - G2 `@fiber_local` state cannot cross a fiber or parallel boundary; violations fail with `TKY-TYPE-007`. Enforced: `toolchain/compiler/types/fiber_safety.tky` `checkFiberSpawnArg`.
 - G3 `--release` fails closed on unproven `requires`/`ensures`/`where` (`TKY-PROVE-001`), on `todo` (`TKY-TODO-001`), and PGO elides checks only for proved facts. Enforced: `toolchain/compiler/cli_driver/build_exec.tky` `enforceReleaseContractsGate`, `toolchain/compiler/prove/contracts.tky` `verifyContracts`, `toolchain/compiler/mir/pgo.tky` `optimizeMirWithProofs`.
 - G4 IBSL v1 slabs keep the 64-byte header and magic/version layout, and foreign declarations require capabilities with no handler tables. Enforced: `toolchain/crates/tky-runtime/csrc/tky_rt.h` `TkySlab`, `toolchain/compiler/types/checker.tky` `validateForeignRequiresCap`.
-- G5 TLS clients validate roots and schemes, strip sensitive headers on cross-origin redirects, and OS entropy requires `PlatformRandom`. Enforced: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`, `toolchain/std/http_tls/security.tky` `validateHttpClientConfig`, `toolchain/std/crypto/csprng.tky` `osRandomBytes`.
+- G5 TLS clients validate roots and schemes, strip sensitive headers on cross-origin redirects, and OS entropy requires `PlatformRandom`. Enforced: `toolchain/crates/tky-tls-bridge/src/tls_roots.rs` `build_root_store`, `toolchain/std/http_native/security.tky` `validateHttpClientConfig`, `toolchain/std/crypto/csprng.tky` `osRandomBytes`.
 - G6 Wasm check plugins enforce import allowlists, memory/table limits, and fuel; microVM guests require `GuestEnv` and bounded timeouts. Enforced: `toolchain/crates/tky-wasmtime-bridge/src/plugin_sandbox.rs` `validate_plugin_imports`, `run_plugin_instance`, `toolchain/crates/tky-unkernel-bridge/src/lib.rs` `vm_exec_impl`.
-- G7 Untrusted input is bounded: regex has compile/search budgets, HTTP/2 has hardening limits, decompression has output limits, and runtime arithmetic/length checks trap before overflow. Enforced: `toolchain/std/regex/regex.tky` `compileWithLimits`, `toolchain/std/http_server/http2_guard.tky` `defaultHttp2HardeningConfig`, `toolchain/std/compress/deflate.tky` `deflateDecompressWithLimit`.
+- G7 Untrusted input is bounded: regex has compile/search budgets, HTTP/2 has hardening limits, decompression has output limits, and runtime arithmetic/length checks trap before overflow. Enforced: `toolchain/std/regex/regex.tky` `compileWithLimits`, `toolchain/std/http/http2_guard.tky` `defaultHttp2HardeningConfig`, `toolchain/std/compress/compress.tky` `decompressWithLimit`, `toolchain/crates/tky-compress-bridge/src/lib.rs` `read_bounded`.
 - G8 Immutable collections use Perceus `rc == 1` copy-on-write and unchecked APIs require a reasoned suppression. Enforced: `toolchain/crates/tky-runtime/csrc/tky_rt.c` `tky_array_push`, `toolchain/compiler/check_lint/check_lint.tky` `checkLint002Line`.

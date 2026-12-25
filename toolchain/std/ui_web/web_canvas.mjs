@@ -22,7 +22,7 @@ function parseSlotsCsv(csv) {
       throw new RangeError(`Expected f64le slot payload length multiple of 8, got ${bytes.length}`);
     }
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const out = new Array(bytes.length / 8);
+    const out = Array.from({ length: bytes.length / 8 });
     for (let i = 0; i < out.length; i += 1) {
       out[i] = dv.getFloat64(i * 8, true);
     }
