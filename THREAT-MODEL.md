@@ -90,7 +90,7 @@ Tsukuyomi (`tky`) is a self-hosted statically typed language toolchain: compiler
   - I1 Immutable `Array`, `Map`, and `Set` values reuse storage only when Perceus RC is exactly one. Enforced: `crates/tky-runtime/csrc/tky_rt.c` `tky_array_push`, `tky_imap_set`, `tky_set_add`.
   - I2 Out-of-bounds, overflow, zero-divisor, and SIMD byte-range failures trap instead of writing unsafe memory. Enforced: `crates/tky-runtime/csrc/tky_rt.c` `tky_bounds_trap`, `crates/tky-runtime/csrc/tky_rt.h` `tky_simd_check_bounds`.
   - I3 Fiber stacks have a `PROT_NONE` guard page and a fuel budget. Enforced: `crates/tky-runtime/csrc/tky_rt.c` `tky_fiber_stack_alloc`.
-  - I4 C11 and Wasm backends agree on trap, COW, and SIMD semantics. Enforced: `compiler/mir/backend_differential_test.tky`, `crates/tky-runtime/tests/collections_cow.rs`.
+  - I4 C11 and Wasm backends agree on trap, COW, and SIMD semantics. Enforced: `compiler/mir/backend_differential_e2e_test.tky`, `crates/tky-runtime/tests/collections_cow.rs`.
 - sinks: raw pointer and SIMD memory operations, heap allocation, `mmap`/`mprotect`, pthreads/fiber context switches, `abort`/`exit`, and syscalls emitted by generated code.
 
 ### S4 WebAssembly code generation, plugins, and isolated runners

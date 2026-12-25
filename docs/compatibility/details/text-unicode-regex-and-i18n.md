@@ -35,7 +35,7 @@ Built-in UTF-8 @str primitives, active P1 std/unicode and std/glob, and planned 
 - Effect signature: Pure UCD lookup, display width, normalization, and grapheme segmentation
 - Layer / Scope / Stream contract: Zero IO.
 - FSL spec: `std/unicode/std_unicode_grapheme.fsl`
-- Tests: `std/uuid/uuid_unicode_varint_conformance_test.tky`, `std/unicode/std_unicode_grapheme.testplan.json`
+- Tests: `std/unicode/uuid_unicode_varint_conformance_test.tky`, `std/unicode/std_unicode_grapheme.testplan.json`
 
 #### Key APIs
 

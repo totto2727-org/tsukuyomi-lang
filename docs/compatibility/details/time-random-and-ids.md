@@ -89,7 +89,7 @@ Clock-injected Duration and DateTime, Cron roadmap, deterministic seeded Random,
 - Effect signature: Pure SemVer 2.0.0 parser, comparator, and range evaluator
 - Layer / Scope / Stream contract: Zero IO; returns typed Result/SemVerError.
 - FSL spec: `std/semver/std_semver_order.fsl`
-- Tests: `std/glob/glob_semver_ip_conformance_test.tky`, `std/semver/std_semver_order.testplan.json`
+- Tests: `std/semver/glob_semver_ip_conformance_test.tky`, `std/semver/std_semver_order.testplan.json`
 
 #### Key APIs
 

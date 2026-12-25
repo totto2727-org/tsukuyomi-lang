@@ -88,6 +88,14 @@ tky test <path>                 # Run tests with automatic leak_allocations == 0
 tky doc --html -o <dir> <path>  # Emit 3-column HTML API docs + *.fsl inline SVG diagrams
 ```
 
+## Assign tests by the behavior they verify
+
+Trace each assertion through helpers, public APIs, types, constants, operators, generated code and CLI invocations. A dependency used for setup, decoding or observation does not own the test. If an assertion independently checks another package, move it with its fixtures, FSL specification, plan, adapter and generator inputs to that package. Split independent scenarios even when they share a file or test body. Regenerate outputs from their source and update verification and compatibility references.
+
+Place a contract that depends on interactions between packages in their closest non-cyclic integration package. Keep pure integration and substitute layers in the ordinary suite. Use explicit `*_e2e_test.tky` or `*_e2e_wbtest.tky` files for live effects such as processes, host services, external databases and network access. Keep E2E helpers independently compilable.
+
+Record the original and new checks and verify all affected packages. For each exception, name the file and specification and explain why splitting or moving up would lose coverage or introduce a cycle. State explicitly when there are no exceptions. Preserve uncertain cases for review. Never add a dummy reference.
+
 ## Minimal-scope co-location ladder
 
 Place docs, tests, and `*.fsl` specs at the smallest unit matching blast radius and consistency needs (`feature` is one example, not a fixed granularity):

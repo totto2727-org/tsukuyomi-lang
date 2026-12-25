@@ -1,0 +1,494 @@
+record TaskRow {
+  id : Int,
+  title : String,
+  done : Bool
+}
+
+fn decodeTaskRow : @sql.SqlRow -> TaskRow ! [@sql.SqlError]
+fn decodeTaskRow row =
+  let id = @sql.rowGetInt row "id"
+  let title = @sql.rowGetString row "title"
+  let done = @sql.rowGetBool row "done"
+  TaskRow { id = id, title = title, done = done }
+
+fn jsonStr : @ai.JsonVal -> String -> String with { Test }
+fn jsonStr obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JStr s -> s
+        | _ ->
+          let _ = @test.assertEq ("expected string for " ++ key) ""
+          ""
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      ""
+
+fn jsonInt : @ai.JsonVal -> String -> Int with { Test }
+fn jsonInt obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JInt n -> n
+        | _ ->
+          let _ = @test.assertEq ("expected int for " ++ key) ""
+          0
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      0
+
+fn jsonBool : @ai.JsonVal -> String -> Bool with { Test }
+fn jsonBool obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JBool b -> b
+        | _ ->
+          let _ = @test.assertEq ("expected bool for " ++ key) ""
+          false
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      false
+
+fn jsonArr : @ai.JsonVal -> String -> List @ai.JsonVal with { Test }
+fn jsonArr obj key =
+  match @ai.jsonGet obj key with
+    | Some val ->
+      match val with
+        | @ai.JArr xs -> xs
+        | _ ->
+          let _ = @test.assertEq ("expected array for " ++ key) ""
+          []
+    | None ->
+      let _ = @test.assertEq ("missing key " ++ key) ""
+      []
+
+fn jsonObj : @ai.JsonVal -> String -> @ai.JsonVal with { Test }
+fn jsonObj obj key =
+  match @ai.jsonGet obj key with
+    | Some val -> val
+    | None ->
+      let _ = @test.assertEq ("missing object key " ++ key) ""
+      @ai.JNull
+
+fn loadTestplanCases : String -> String -> List @ai.JsonVal with { Fs, Test }
+fn loadTestplanCases fileName expectedSpec =
+  let path = fileName
+  let raw =
+    @fs.readFile path
+      |> catch
+        | IoError { message } ->
+          let _ = @test.assertEq ("readFile failed for " ++ path ++ ": " ++ message) ""
+          ""
+  match @ai.parseJson raw with
+    | Err msg ->
+      let _ = @test.assertEq ("parseJson failed for " ++ path ++ ": " ++ msg) ""
+      []
+    | Ok root ->
+      let _ = @test.assertEq (jsonStr root "result") "testplan"
+      let _ = @test.assertEq (jsonStr root "spec") expectedSpec
+      let cov = jsonObj root "selection_coverage"
+      let selected = jsonInt cov "vectors_selected"
+      let _ = @test.assertTrue (selected > 0)
+      let cases = jsonArr root "cases"
+      let _ = @test.assertEq (@list.len cases) selected
+      cases
+
+fn assertBoolEq : Bool -> Bool -> String -> Unit with { Test }
+fn assertBoolEq actual expected label =
+  if actual == expected then ()
+  else @test.assertEq (label ++ ": bool mismatch") ""
+
+-- std_sandbox_vm (isolated @sandbox_local sandboxes), and
+-- std_ui_signal_scope (real @ui ReactiveScope + diamond Computed + VirtualListState).
+
+record SqlTxModel {
+  phase : String,
+  depth : Int,
+  committedVal : Int,
+  workingVal : Int,
+  snapOuter : Int,
+  snapInner : Int,
+  dirtyOuter : Bool,
+  dirtyInner : Bool
+}
+
+fn initSqlTxModel : Unit -> SqlTxModel
+fn initSqlTxModel () =
+  SqlTxModel {
+    phase = "Idle",
+    depth = 0,
+    committedVal = 0,
+    workingVal = 0,
+    snapOuter = 0,
+    snapInner = 0,
+    dirtyOuter = false,
+    dirtyInner = false
+  }
+
+fn readKvVal : Unit -> Int ! [@sql.SqlError] with { @sql.SqlClient, Test }
+fn readKvVal () =
+  let rows = @sql.SqlClient.query "SELECT v FROM kv WHERE k = 1" []
+  @sql.rowGetInt (@oracle.expectSome (@list.get rows 0)) "v"
+
+fn assertSqlTxState : SqlTxModel -> @ai.JsonVal -> String -> Unit ! [@sql.SqlError] with { @sql.SqlClient, Test }
+fn assertSqlTxState st exp label =
+  let _ = @test.assertEq st.phase (jsonStr exp "phase")
+  let _ = @test.assertEq st.depth (jsonInt exp "depth")
+  let _ = @test.assertEq st.committedVal (jsonInt exp "committed_val")
+  let _ = @test.assertEq st.workingVal (jsonInt exp "working_val")
+  let _ = @test.assertEq st.snapOuter (jsonInt exp "snap_outer")
+  let _ = @test.assertEq st.snapInner (jsonInt exp "snap_inner")
+  let _ = assertBoolEq st.dirtyOuter (jsonBool exp "dirty_outer") (label ++ ".dirty_outer")
+  let _ = assertBoolEq st.dirtyInner (jsonBool exp "dirty_inner") (label ++ ".dirty_inner")
+  let dbVal = readKvVal ()
+  let _ = @test.assertEq dbVal st.workingVal
+  if st.depth == 0 then
+    @test.assertEq dbVal st.committedVal
+  else ()
+
+fn stepSqlTxAction : SqlTxModel -> String -> (Bool, SqlTxModel) ! [@sql.SqlError] with { @sql.SqlClient, Test }
+fn stepSqlTxAction st act =
+  if act == "begin_outer" then
+    if st.phase == "Idle" then
+      let _ = @sql.SqlClient.beginTx ()
+      (true, SqlTxModel {
+        phase = "Active",
+        depth = 1,
+        committedVal = st.committedVal,
+        workingVal = st.committedVal,
+        snapOuter = st.committedVal,
+        snapInner = 0,
+        dirtyOuter = false,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "write_outer" then
+    if st.phase == "Active" && st.depth == 1 then
+      let _ = @sql.SqlClient.exec "UPDATE kv SET v = ? WHERE k = 1" [@sql.PInt 1]
+      (true, SqlTxModel {
+        phase = st.phase,
+        depth = st.depth,
+        committedVal = st.committedVal,
+        workingVal = 1,
+        snapOuter = st.snapOuter,
+        snapInner = st.snapInner,
+        dirtyOuter = true,
+        dirtyInner = st.dirtyInner
+      })
+    else (false, st)
+  else if act == "begin_savepoint" then
+    if st.phase == "Active" && st.depth == 1 then
+      let _ = @sql.SqlClient.exec "SAVEPOINT sp2" []
+      (true, SqlTxModel {
+        phase = st.phase,
+        depth = 2,
+        committedVal = st.committedVal,
+        workingVal = st.workingVal,
+        snapOuter = st.snapOuter,
+        snapInner = st.workingVal,
+        dirtyOuter = st.dirtyOuter,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "write_inner" then
+    if st.phase == "Active" && st.depth == 2 then
+      let _ = @sql.SqlClient.exec "UPDATE kv SET v = ? WHERE k = 1" [@sql.PInt 2]
+      (true, SqlTxModel {
+        phase = st.phase,
+        depth = st.depth,
+        committedVal = st.committedVal,
+        workingVal = 2,
+        snapOuter = st.snapOuter,
+        snapInner = st.snapInner,
+        dirtyOuter = st.dirtyOuter,
+        dirtyInner = true
+      })
+    else (false, st)
+  else if act == "release_savepoint_ok" then
+    if st.phase == "Active" && st.depth == 2 then
+      let _ = @sql.SqlClient.exec "RELEASE SAVEPOINT sp2" []
+      (true, SqlTxModel {
+        phase = st.phase,
+        depth = 1,
+        committedVal = st.committedVal,
+        workingVal = st.workingVal,
+        snapOuter = st.snapOuter,
+        snapInner = 0,
+        dirtyOuter = st.dirtyOuter || st.dirtyInner,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "rollback_savepoint_err" then
+    if st.phase == "Active" && st.depth == 2 then
+      let _ = @sql.SqlClient.exec "ROLLBACK TO SAVEPOINT sp2" []
+      let _ = @sql.SqlClient.exec "RELEASE SAVEPOINT sp2" []
+      (true, SqlTxModel {
+        phase = st.phase,
+        depth = 1,
+        committedVal = st.committedVal,
+        workingVal = st.snapInner,
+        snapOuter = st.snapOuter,
+        snapInner = 0,
+        dirtyOuter = st.dirtyOuter,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "commit_outer_ok" then
+    if st.phase == "Active" && st.depth == 1 then
+      let _ = @sql.SqlClient.commitTx ()
+      (true, SqlTxModel {
+        phase = "ExitedOk",
+        depth = 0,
+        committedVal = st.workingVal,
+        workingVal = st.workingVal,
+        snapOuter = 0,
+        snapInner = 0,
+        dirtyOuter = false,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "raise_err" then
+    if st.phase == "Active" && st.depth >= 1 then
+      (true, SqlTxModel {
+        phase = "UnwindingErr",
+        depth = st.depth,
+        committedVal = st.committedVal,
+        workingVal = st.workingVal,
+        snapOuter = st.snapOuter,
+        snapInner = st.snapInner,
+        dirtyOuter = st.dirtyOuter,
+        dirtyInner = st.dirtyInner
+      })
+    else (false, st)
+  else if act == "signal_cancel" then
+    if st.phase == "Active" && st.depth >= 1 then
+      (true, SqlTxModel {
+        phase = "UnwindingCancel",
+        depth = st.depth,
+        committedVal = st.committedVal,
+        workingVal = st.workingVal,
+        snapOuter = st.snapOuter,
+        snapInner = st.snapInner,
+        dirtyOuter = st.dirtyOuter,
+        dirtyInner = st.dirtyInner
+      })
+    else (false, st)
+  else if act == "unwind_inner_savepoint" then
+    if (st.phase == "UnwindingErr" || st.phase == "UnwindingCancel") && st.depth == 2 then
+      let _ = @sql.SqlClient.exec "ROLLBACK TO SAVEPOINT sp2" []
+      let _ = @sql.SqlClient.exec "RELEASE SAVEPOINT sp2" []
+      (true, SqlTxModel {
+        phase = st.phase,
+        depth = 1,
+        committedVal = st.committedVal,
+        workingVal = st.snapInner,
+        snapOuter = st.snapOuter,
+        snapInner = 0,
+        dirtyOuter = st.dirtyOuter,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "unwind_outer_rollback_err" then
+    if st.phase == "UnwindingErr" && st.depth == 1 then
+      let _ = @sql.SqlClient.rollbackTx ()
+      (true, SqlTxModel {
+        phase = "ExitedErr",
+        depth = 0,
+        committedVal = st.committedVal,
+        workingVal = st.snapOuter,
+        snapOuter = 0,
+        snapInner = 0,
+        dirtyOuter = false,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "unwind_outer_rollback_cancel" then
+    if st.phase == "UnwindingCancel" && st.depth == 1 then
+      let _ = @sql.SqlClient.rollbackTx ()
+      (true, SqlTxModel {
+        phase = "ExitedCancelled",
+        depth = 0,
+        committedVal = st.committedVal,
+        workingVal = st.snapOuter,
+        snapOuter = 0,
+        snapInner = 0,
+        dirtyOuter = false,
+        dirtyInner = false
+      })
+    else (false, st)
+  else if act == "reset_tx" then
+    if st.phase == "ExitedOk" || st.phase == "ExitedErr" || st.phase == "ExitedCancelled" then
+      let _ = @sql.SqlClient.exec "UPDATE kv SET v = ? WHERE k = 1" [@sql.PInt 0]
+      (true, initSqlTxModel ())
+    else (false, st)
+  else
+    let _ = @test.assertEq ("unknown sql tx action " ++ act) ""
+    (false, st)
+
+fn cleanupSqlTxCase : SqlTxModel -> Unit ! [@sql.SqlError] with { @sql.SqlClient }
+fn cleanupSqlTxCase st =
+  let _ =
+    if st.depth == 2 then
+      let _ = @sql.SqlClient.exec "ROLLBACK TO SAVEPOINT sp2" []
+      let _ = @sql.SqlClient.exec "RELEASE SAVEPOINT sp2" []
+      @sql.SqlClient.rollbackTx ()
+    else if st.depth == 1 then
+      @sql.SqlClient.rollbackTx ()
+    else
+      ()
+  let _ = @sql.SqlClient.exec "UPDATE kv SET v = ? WHERE k = 1" [@sql.PInt 0]
+  ()
+
+fn replaySqlSetup : SqlTxModel -> List @ai.JsonVal -> Int -> Int -> String -> SqlTxModel ! [@sql.SqlError] with { @sql.SqlClient, Test }
+fn replaySqlSetup st steps i n caseName =
+  if i >= n then st
+  else
+    let step = @oracle.expectSome (@list.get steps i)
+    let act = jsonStr step "action"
+    let exp = jsonObj step "expected"
+    let (ok, nextSt) = stepSqlTxAction st act
+    let _ = @test.assertTrue ok
+    let _ = assertSqlTxState nextSt exp (caseName ++ ".setup[" ++ @int.toString i ++ "]")
+    replaySqlSetup nextSt steps (i + 1) n caseName
+
+fn replaySqlCases : List @ai.JsonVal -> Int -> Int -> Int -> Int ! [@sql.SqlError] with { @sql.SqlClient, Test }
+fn replaySqlCases cases i n totalSteps =
+  if i >= n then totalSteps
+  else
+    let c = @oracle.expectSome (@list.get cases i)
+    let cname = jsonStr c "name"
+    let setup = jsonArr c "setup"
+    let stAfterSetup = replaySqlSetup (initSqlTxModel ()) setup 0 (@list.len setup) cname
+    let target = jsonObj c "target"
+    let tact = jsonStr target "action"
+    let expObj = jsonObj c "expected"
+    let _ = @test.assertEq (jsonStr expObj "outcome_kind") "requires_failed"
+    let expState = jsonObj expObj "state"
+    let (ok, stAfterTarget) = stepSqlTxAction stAfterSetup tact
+    let _ = @test.assertTrue (not ok)
+    let _ = assertSqlTxState stAfterTarget expState (cname ++ ".target")
+    let _ = cleanupSqlTxCase stAfterSetup
+    replaySqlCases cases (i + 1) n (totalSteps + @list.len setup + 1)
+
+fn replaySqlTxPlan : Unit -> (Int, Int) with { Fs, Async, Ffi, Test }
+fn replaySqlTxPlan () =
+  let cases = loadTestplanCases "std/sql_sqlite/std_sql_tx.testplan.json" "StdSqlTx"
+  let n = @list.len cases
+  let totalSteps =
+    (
+      let _ = @sql.SqlClient.exec "CREATE TABLE kv (k INTEGER PRIMARY KEY, v INTEGER NOT NULL)" []
+      let _ = @sql.SqlClient.exec "INSERT INTO kv (k, v) VALUES (1, 0)" []
+      replaySqlCases cases 0 n 0
+    )
+      |> Effect.provide @sql_sqlite.LayerNativeMemory
+      |> catch
+        | @sql.SqlError { message } ->
+          let _ = @test.assertEq ("sql replay error: " ++ message) ""
+          0
+  (n, totalSteps)
+
+test "FSL 5 testplan replay: StdSqlTx against real rusqlite LayerNativeMemory (236 cases)" =
+  let (casesCount, totalSteps) = replaySqlTxPlan ()
+  let _ = @test.assertEq casesCount 236
+  @test.assertEq totalSteps 904
+
+test "real @sql + @sql_sqlite tx atomicity, cancel rollback, and nested SAVEPOINT" =
+  let nativeOk =
+    (
+      let _ = @sql.SqlClient.exec "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL)" []
+      let _ = @sql.withTransaction (\() ->
+        @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "committed", @sql.PBool true])
+      let decoded =
+        @sql.SqlClient.queryDecode "SELECT id, title, done FROM items WHERE title = ?" [@sql.PString "committed"] decodeTaskRow
+      let _ = @test.assertEq (@list.len decoded) 1
+      let firstRow = @oracle.expectSome (@list.get decoded 0)
+      let TaskRow { id = _, title = firstTitle, done = _ } = firstRow
+      let _ = @test.assertEq firstTitle "committed"
+
+      let errCaught =
+        (
+          let _ = @sql.withTransaction (\() ->
+            let _ = @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "err-row", @sql.PBool false]
+            raise (@sql.SqlError { message = "boom" }))
+          false
+        )
+          |> catch
+            | @sql.SqlError { message = _ } -> true
+      let _ = @test.assertTrue errCaught
+      let errCnt = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM items WHERE title = ?" [@sql.PString "err-row"]
+      let _ = @test.assertEq (@sql.rowGetInt (@oracle.expectSome (@list.get errCnt 0)) "cnt") 0
+
+      let txRes = @sql.withTransactionResult (\() ->
+        let _ = @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "res-err", @sql.PBool false]
+        Err "abort")
+      let _ =
+        match txRes with
+          | Ok _ -> @test.assertTrue false
+          | Err msg -> @test.assertEq msg "abort"
+      let resErrCnt = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM items WHERE title = ?" [@sql.PString "res-err"]
+      let _ = @test.assertEq (@sql.rowGetInt (@oracle.expectSome (@list.get resErrCnt 0)) "cnt") 0
+
+      let cancelled =
+        (
+          (
+            @sql.withTransactionAsync (\() ->
+              let _ = @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "cancel-row", @sql.PBool false]
+              let _ = @clock.sleepMs 500
+              false)
+          )
+            |> Effect.timeout 25
+        )
+          |> catch
+            | TimeoutError { message = _ } -> true
+            | @sql.SqlError { message = _ } -> false
+      let _ = @test.assertTrue cancelled
+      let cancelCnt = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM items WHERE title = ?" [@sql.PString "cancel-row"]
+      let _ = @test.assertEq (@sql.rowGetInt (@oracle.expectSome (@list.get cancelCnt 0)) "cnt") 0
+
+      -- Nested SQLite SAVEPOINT: inner rollback keeps outer row, outer commit persists only outer row
+      let _ = @sql.SqlClient.beginTx ()
+      let _ = @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "outer-keep", @sql.PBool true]
+      let _ = @sql.SqlClient.exec "SAVEPOINT sp_inner" []
+      let _ = @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "inner-drop", @sql.PBool false]
+      let _ = @sql.SqlClient.exec "ROLLBACK TO SAVEPOINT sp_inner" []
+      let _ = @sql.SqlClient.exec "RELEASE SAVEPOINT sp_inner" []
+      let _ = @sql.SqlClient.commitTx ()
+      let outerCnt = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM items WHERE title = ?" [@sql.PString "outer-keep"]
+      let innerCnt = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM items WHERE title = ?" [@sql.PString "inner-drop"]
+      let _ = @test.assertEq (@sql.rowGetInt (@oracle.expectSome (@list.get outerCnt 0)) "cnt") 1
+      let _ = @test.assertEq (@sql.rowGetInt (@oracle.expectSome (@list.get innerCnt 0)) "cnt") 0
+      true
+    )
+      |> Effect.provide @sql_sqlite.LayerNativeMemory
+      |> catch
+        | @sql.SqlError { message } ->
+          let _ = @test.assertEq ("native sql error: " ++ message) ""
+          false
+  let _ = @test.assertTrue nativeOk
+
+  let memOk =
+    (
+      let _ = @sql.SqlClient.exec "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL)" []
+      let _ = @sql.withTransaction (\() ->
+        @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "mem-ok", @sql.PBool true])
+      let errRolled =
+        (
+          let _ = @sql.withTransaction (\() ->
+            let _ = @sql.SqlClient.exec "INSERT INTO items (title, done) VALUES (?, ?)" [@sql.PString "mem-err", @sql.PBool false]
+            raise (@sql.SqlError { message = "mem-rollback" }))
+          false
+        )
+          |> catch
+            | @sql.SqlError { message = _ } -> true
+      let _ = @test.assertTrue errRolled
+      let cntRows = @sql.SqlClient.query "SELECT COUNT(*) AS cnt FROM items" []
+      let _ = @test.assertEq (@sql.rowGetInt (@oracle.expectSome (@list.get cntRows 0)) "cnt") 1
+      true
+    )
+      |> Effect.provide @sql_sqlite.LayerMemory
+      |> catch
+        | @sql.SqlError { message } ->
+          let _ = @test.assertEq ("mem sql error: " ++ message) ""
+          false
+  @test.assertTrue memOk

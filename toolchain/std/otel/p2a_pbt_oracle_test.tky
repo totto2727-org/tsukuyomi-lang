@@ -1,0 +1,99 @@
+test "pbt: W3C traceparent and tracestate round-trip properties" =
+  let cfg = @pbt.CheckConfig { seed = 202601, iterations = 80, maxShrinks = 40, maxSize = 20 }
+  let hexDigit = \n ->
+    let d = n % 16
+    if d < 10 then @str.fromByte (48 + d) else @str.fromByte (97 + d - 10)
+  let mkHex = \xs len ->
+    @mut.withLocalMut (\() ->
+      let buf = @mutableBuffer.new ()
+      let _ = @pbt.runLoopMut len (\st ->
+        let i = st
+        let v = @array.getOr xs i 0
+        let _ = @mutableBuffer.pushStr buf (hexDigit v)
+        (true, i + 1)
+      ) 0
+      let s = @mutableBuffer.toString buf
+      -- ensure non-zero
+      if @str.endsWith s "0" then @str.sliceClamped s 0 (len - 1) ++ "a" else s)
+  let tpGen = @pbt.tuple3 (@pbt.arrayOf (@pbt.intRange 0 15) 32 32) (@pbt.arrayOf (@pbt.intRange 0 15) 16 16) (@pbt.intRange 0 255)
+  let _ =
+    match @pbt.checkWithConfig cfg tpGen (\tup ->
+      let (tArr, sArr, flags) = tup
+      let tid = mkHex tArr 32
+      let sid = mkHex sArr 16
+      let tp = "00-" ++ tid ++ "-" ++ sid ++ "-" ++ @otel.hexByte2 flags
+      match @otel.parseTraceParent tp with
+        | @result.Err _ -> false
+        | @result.Ok ctx ->
+          @otel.formatTraceParent ctx == tp && @otel.isSampled ctx == ((flags % 2) == 1)
+    ) with
+      | @pbt.PropPassed n -> @test.assertEq n 80
+      | @pbt.PropFailed _ -> @test.assertTrue false
+  let tsGen = @pbt.tuple2 (@pbt.intRange 1 999) (@pbt.intRange 1 999)
+  match @pbt.checkWithConfig cfg tsGen (\tup ->
+    let (v1, v2) = tup
+    let ts0 = @otel.traceStateEmpty ()
+    let ts1 = @otel.traceStateSet ts0 "kone" ("v" ++ @int.toString v1)
+    let ts2 = @otel.traceStateSet ts1 "ktwo" ("w" ++ @int.toString v2)
+    let formatted = @otel.formatTraceState ts2
+    match @otel.parseTraceState formatted with
+      | @result.Err _ -> false
+      | @result.Ok parsed ->
+        @otel.traceStateGet parsed "kone" == @option.Some ("v" ++ @int.toString v1) &&
+        @otel.traceStateGet parsed "ktwo" == @option.Some ("w" ++ @int.toString v2) &&
+        @otel.traceStateGet (@otel.traceStateDelete parsed "kone") "kone" == @option.None
+  ) with
+    | @pbt.PropPassed n -> @test.assertEq n 80
+    | @pbt.PropFailed _ -> @test.assertTrue false
+
+test "OTel span stack matches the abstract model" =
+  -- OTel span stack MBT (model = depth, sut = history of push/pop)
+  let otelSm = @oracle.StateMachine {
+    initialModel = \() -> (0, 0),
+    initialSut = \() -> @array.empty (),
+    genCmd = \_m prng -> @pbt.nextRange 0 1 prng,
+    precondition = \m cmd ->
+      let (d, _) = m
+      if cmd == 0 then d < 4 else d > 0,
+    stepModel = \m cmd ->
+      let (d, exp) = m
+      if cmd == 0 then ((d + 1, exp), (d + 1, exp))
+      else ((d - 1, exp + 1), (d - 1, exp + 1)),
+    runSut = \sut cmd ->
+      let nextHist = @array.push sut cmd
+      let (gotD, gotExp) =
+        (
+          let hStack = @mutableArray.new ()
+          let _ = @array.fold (\_ op ->
+            if op == 0 then
+              let h = @otel.Tracer.startSpan "mbt" @otel.Internal @option.None (@map.empty ())
+              @mutableArray.push hStack (@otel.spanHandleId h)
+            else
+              let sz = @mutableArray.len hStack
+              if sz > 0 then
+                let hid = @mutableArray.at hStack (sz - 1)
+                let _ = @mutableArray.pop hStack
+                @otel.endSpanSafe hid (@otel.statusOk ())
+              else ()
+          ) () nextHist
+          (@otel.Tracer.activeDepth (), @array.len (@otel.Tracer.exportedSpans ()))
+        )
+          |> Effect.provide (@otel.DeterministicTimeSourceLayer |> Layer.provideMerge @random.SeededLayer |> Layer.provideMerge @otel.MemoryTracerLayer)
+      (nextHist, (gotD, gotExp)),
+    postcondition = \_m _cmd mRes sRes -> mRes == sRes,
+    invariant = \_m _sut -> true,
+    formatCmd = \cmd -> if cmd == 0 then "startSpan()" else "endSpan()"
+  }
+  let mCfg = @oracle.ModelConfig { seed = 9001, runs = 30, maxSteps = 10, maxShrinks = 50, bfsMaxDepth = 4, bfsMaxStates = 80 }
+  let _ =
+    match @oracle.runRandomModel mCfg otelSm with
+      | @oracle.ModelPassed runs _ -> @test.assertEq runs 30
+      | @oracle.ModelFailed _ -> @test.assertTrue false
+  let _ =
+    match @oracle.runBfsModel mCfg otelSm (\_m -> @array.fromList [0, 1]) (\m ->
+      let (d, e) = m
+      @int.toString d ++ ":" ++ @int.toString e
+    ) with
+      | @oracle.ModelPassed _ _ -> ()
+      | @oracle.ModelFailed _ -> @test.assertTrue false
+  ()

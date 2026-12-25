@@ -1636,7 +1636,9 @@ int64_t tky_rt_copy_atomic(const char* src, const char* dst);
 typedef bool (*TkyFileDigest)(int fd, uint8_t* hash, uint64_t* total);
 bool tky_crypto_file_digest(int fd, uint8_t* hash, uint64_t* total);
 const char* tky_rt_file_content_sig_with(const char* path, const char* memo_dir, TkyFileDigest digest);
-const char* tky_rt_file_content_sig(const char* path, const char* memo_dir);
+static inline const char* tky_rt_file_content_sig(const char* path, const char* memo_dir) {
+    return tky_rt_file_content_sig_with(path, memo_dir, tky_crypto_file_digest);
+}
 const char* tky_rt_dir_stats(const char* root);
 /* max_bytes >= 0 enforces size cap (0 evicts all regular files); max_bytes < 0 disables size cap. */
 const char* tky_rt_prune_cache(const char* root, int64_t max_bytes, int64_t max_age_secs, int64_t tmp_min_age_secs);

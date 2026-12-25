@@ -30,7 +30,11 @@ unsafe extern "C" {
     fn tky_rt_atomic_rename(src: *const c_char, dst: *const c_char) -> i64;
     fn tky_rt_unlink_file(path: *const c_char) -> i64;
     fn tky_rt_copy_atomic(src: *const c_char, dst: *const c_char) -> i64;
-    fn tky_rt_file_content_sig(path: *const c_char, memo_dir: *const c_char) -> *const c_char;
+    fn tky_rt_file_content_sig_with(
+        path: *const c_char,
+        memo_dir: *const c_char,
+        digest: unsafe extern "C" fn(i32, *mut u8, *mut u64) -> bool,
+    ) -> *const c_char;
     fn tky_rt_dir_stats(root: *const c_char) -> *const c_char;
     fn tky_rt_prune_cache(
         root: *const c_char,
@@ -118,6 +122,18 @@ fn atomic_write_replaces_inode_and_zero_leaks() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// Exercise runtime memoization independently of the optional E2E provider.
+unsafe extern "C" fn fixture_digest(fd: i32, hash: *mut u8, total: *mut u64) -> bool {
+    use std::os::fd::{AsFd, BorrowedFd};
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let file = fs::File::from(fd.as_fd().try_clone_to_owned().unwrap());
+    unsafe {
+        *total = file.metadata().unwrap().len();
+        hash.write_bytes(0xab, 32);
+    }
+    true
+}
+
 #[test]
 fn content_sig_is_path_and_inode_independent_and_memoized() {
     let dir = make_tmp_dir("sig");
@@ -132,8 +148,10 @@ fn content_sig_is_path_and_inode_independent_and_memoized() {
     let cb = CString::new(b.to_str().expect("utf8")).expect("cb");
     let cm = CString::new(memo.to_str().expect("utf8")).expect("cm");
 
-    let sig_a = cstr(unsafe { tky_rt_file_content_sig(ca.as_ptr(), cm.as_ptr()) });
-    let sig_b = cstr(unsafe { tky_rt_file_content_sig(cb.as_ptr(), cm.as_ptr()) });
+    let sig_a =
+        cstr(unsafe { tky_rt_file_content_sig_with(ca.as_ptr(), cm.as_ptr(), fixture_digest) });
+    let sig_b =
+        cstr(unsafe { tky_rt_file_content_sig_with(cb.as_ptr(), cm.as_ptr(), fixture_digest) });
     assert_eq!(sig_a, sig_b);
     assert!(sig_a.starts_with("31:"), "unexpected sig: {}", sig_a);
     assert_eq!(sig_a.len(), 3 + 64);

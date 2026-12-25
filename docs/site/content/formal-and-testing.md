@@ -17,7 +17,7 @@ Tsukuyomi では通常の単体テスト、プロパティベーステスト（P
 1. **`.tky` に型・契約・`todo` を宣言**: `where` / `requires` / `ensures` と `todo`（または `todo "reason"`）を書き、型検査を通します。
 2. **`tky prove` / `tky fsl sync`**: すでに `*.fsl` を持つパッケージのみ `TKY-SYNC` 管理ブロックを自動同期し、`fslc check`・`fslc verify` を実行します（純粋・無状態モジュールには一切作成しません。新規作成は明示的な **`tky fsl init`** / `--init-fsl`）。CI では読み取り専用の `--no-sync`（別名 `--check-sync`）を使い、乖離すると `TKY-FSL-001` で停止します。`tky check`・`tky build` は `*.fsl` やテストファイルを書き換えません。
 3. **`fslc check` / `verify`**: 管理ブロック外に `action` / `invariant` / `reachable` を記述し、`fslc` で網羅検証します。
-4. **`tky fsl test sync` & キャッシュ内制約合成**: 状態機械には `*_fsl_oracle_test.tky`（変更時に上書き・SHA-256 ヘッダ付き）と `*_fsl_adapter_test.tky`（`todo` 付きで初回のみ生成・以後は絶対上書きしない）の 2 ファイルに分離して同期します。`where`/`requires`/`ensures` 制約テストはソースツリーを汚さず `_build/cache/synth_constraints/` に自動合成され、`tky test` / `tky coverage` 時に境界値優先＋関数名シード PRNG（既定 `--pbt-runs 32`）で実行されます（カバレッジ分母からは除外し、本体 `.tky` の実行行・分岐のみ計上）。
+4. **`tky fsl test sync` & キャッシュ内制約合成**: 状態機械には `*_fsl_oracle_test.tky`（変更時に上書き・SHA-256 ヘッダ付き）と `*_fsl_adapter_test.tky`（`todo` 付きで初回のみ生成・以後は絶対上書きしない）の 2 ファイルに分離して同期します。実際の SQLite などを使う場合は、アダプターを `*_fsl_adapter_e2e_test.tky`、生成先を `*_fsl_oracle_e2e_test.tky` とし、`tky test --e2e` で実行します。同じ仕様に通常版と E2E 版を混在させると、同期は `TKY-FSL-003` で停止します。`where`/`requires`/`ensures` 制約テストはソースツリーを汚さず `_build/cache/synth_constraints/` に自動合成され、`tky test` / `tky coverage` 時に境界値優先＋関数名シード PRNG（既定 `--pbt-runs 32`）で実行されます（カバレッジ分母からは除外し、本体 `.tky` の実行行・分岐のみ計上）。
 5. **実装・検証・100% カバレッジ**: すべての `todo` を実装に置き換え、`tky check --fix`、`tky prove`、`tky test`（既定でハッシュ一致時に `fslc` 起動と書き込みをスキップ、CI は `--no-sync` で `TKY-FSL-003`）、`tky test --enable-coverage` を通します。
 
 ```sh

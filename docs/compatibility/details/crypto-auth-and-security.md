@@ -17,7 +17,7 @@ Unified cryptographic primitives (std/crypto), non-crypto hashes (std/hash), cre
 - Effect signature: ! [CryptoError] with { CryptoRandom }
 - Layer / Scope / Stream contract: CSPRNG operations require explicit Random capability; pure hashes remain pure.
 - FSL spec: `std/crypto/std_crypto_mac_ed25519.fsl`
-- Tests: `std/crypto/crypto_test.tky`, `std/crypto/std_crypto_mac_ed25519.testplan.json`
+- Tests: `std/crypto/crypto_vectors_e2e_test.tky`, `std/crypto/std_crypto_mac_ed25519.testplan.json`
 
 #### Key APIs
 
@@ -35,7 +35,7 @@ Unified cryptographic primitives (std/crypto), non-crypto hashes (std/hash), cre
 - Effect signature: ! [CredError] with { Clock }
 - Layer / Scope / Stream contract: Expiry checks route through Clock capability for deterministic testing.
 - FSL spec: `std/cred/cred_jwt_verification.fsl`
-- Tests: `std/cred/cred_test.tky`, `std/cred/cred_wbtest.tky`, `std/cred/cred_jwt_verification.testplan.json`
+- Tests: `std/cred/cred_clock_e2e_test.tky`, `std/cred/cred_e2e_wbtest.tky`, `std/cred/cred_jwt_verification.testplan.json`
 
 #### Key APIs
 

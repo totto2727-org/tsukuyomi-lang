@@ -277,12 +277,17 @@ run_task() {
       export TKY_BIN="$PWD/toolchain/_build/bin/tky"
       record_test_cli ;;
     setup-js)
-      mkdir -p node_modules
+      mkdir -p node_modules/@noble
+      if [[ ! -e node_modules/@noble/hashes && ! -L node_modules/@noble/hashes ]]; then
+        ln -s "$(dirname "$(dirname "$(dirname "${TKY_EFFECT_ENTRY:?}")")")/@noble/hashes" node_modules/@noble/hashes
+      fi
       if [[ ! -e node_modules/effect && ! -L node_modules/effect ]]; then
         ln -s "$(dirname "$(dirname "${TKY_EFFECT_ENTRY:?}")")" node_modules/effect
       fi
       node --input-type=module -e '
         import { readFileSync } from "node:fs"
+        import { expand } from "@noble/hashes/hkdf.js"
+        if (typeof expand !== "function") throw Error("Expected @noble/hashes HKDF expand")
         import { Effect } from "effect"
         const pkg = JSON.parse(readFileSync("node_modules/effect/package.json", "utf8"))
         if (pkg.version !== "4.1.5" || !Effect) throw Error("Expected effect 4.1.5 in node_modules")
@@ -345,7 +350,7 @@ run_task() {
       for target in ../projects/cli/{tdu,tfd} ../examples/{platform_stdlib_demo,sandbox_demo,domain_sql_ai_demo,domain_sql_ai_demo/wasm}; do
         run_tky_tests "$target" --e2e
       done
-      for target in tls clipboard; do
+      for target in tls clipboard crypto; do
         in_toolchain cargo test --locked --manifest-path "crates/tky-$target-bridge/Cargo.toml" --lib --features e2e
       done
       in_toolchain node ../projects/vscode/test/verify_vscode_ext.mjs

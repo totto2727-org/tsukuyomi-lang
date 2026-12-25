@@ -78,8 +78,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `moonbitstack/moonkart`, `effect/Cache`, `effect/ScopedCache`
 - Effect signature: get : Cache k v e -> k -> Result v e ! Never with { Clock }
 - Layer / Scope / Stream contract: Bounded capacity and TTL driven strictly by Clock capability for deterministic virtual-clock testing.
-- FSL spec: `std/cache/std_cache_pool_pubsub.fsl`
-- Tests: `std/cache/cache_test.tky`, `std/cache/std_cache_pool_pubsub.testplan.json`
+- FSL spec: `std/cache/std_cache_lifecycle.fsl`
+- Tests: `std/cache/cache_test.tky`, `std/cache/std_cache_lifecycle.testplan.json`
 
 #### Key APIs
 
@@ -97,8 +97,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `moonbitstack/moonpool`, `effect/Pool`
 - Effect signature: Pure handle with scoped acquire/destroy callbacks
 - Layer / Scope / Stream contract: pool.scoped ensures LIFO shutdown of idle and newly created resources.
-- FSL spec: `std/cache/std_cache_pool_pubsub.fsl`
-- Tests: `std/pool/pool_test.tky`, `std/cache/std_cache_pool_pubsub.testplan.json`
+- FSL spec: `std/pool/std_pool_lifecycle.fsl`
+- Tests: `std/pool/pool_test.tky`, `std/pool/std_pool_lifecycle.testplan.json`
 
 #### Key APIs
 
@@ -116,8 +116,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 - Unified sources: `effect/PubSub`, `effect/SubscriptionRef`
 - Effect signature: Pure broadcast handle backed by Queue subscribers
 - Layer / Scope / Stream contract: subscribe brackets subscriber Queue lifetime inside callback scope.
-- FSL spec: `std/cache/std_cache_pool_pubsub.fsl`
-- Tests: `std/pubsub/pubsub_test.tky`, `std/cache/std_cache_pool_pubsub.testplan.json`
+- FSL spec: `std/pubsub/std_pubsub_lifecycle.fsl`
+- Tests: `std/pubsub/pubsub_test.tky`, `std/pubsub/std_pubsub_lifecycle.testplan.json`
 
 #### Key APIs
 
@@ -141,12 +141,12 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 | `moonbitlang-core` | `lazy_list`                   | `a11aff7557b4` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Replaced by pull-based Effect Stream with typed errors                     |
 | `moonbitlang-core` | `ref`                         | `a11aff7557b4` | `runtime/ref`       | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin linear/atomic @ref primitive                                       |
 | `moonbitstack`     | `moondi`                      | `a79acdb4f67c` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Replaced by Evidence Passing capabilities and Layer.provideMerge           |
-| `moonbitstack`     | `moonkart`                    | `21ae439376fd` | `std/cache`         | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Unified bounded TTL Cache with Clock capability                            |
-| `moonbitstack`     | `moonpool`                    | `493a140f4b50` | `std/pool`          | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Unified resource pool; backoff/retries mapped to std/resilience            |
+| `moonbitstack`     | `moonkart`                    | `21ae439376fd` | `std/cache`         | `implemented` | `std/cache/std_cache_lifecycle.fsl`      | Unified bounded TTL Cache with Clock capability                            |
+| `moonbitstack`     | `moonpool`                    | `493a140f4b50` | `std/pool`          | `implemented` | `std/pool/std_pool_lifecycle.fsl`        | Unified resource pool; backoff/retries mapped to std/resilience            |
 | `moonbitstack`     | `moonsync`                    | `1437b7dfc12c` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | M:N fiber concurrency, Queue/Deferred/Semaphore/Scope primitives           |
 | `moonbitstack`     | `moonward`                    | `885cbd51c518` | `std/resilience`    | `implemented` | `std/resilience/std_resilience.fsl`      | Unified circuit breaker, rate limiter, deadline, retry, and load shedding  |
 | `effect-ts`        | `packages/effect`             | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Core Effect/Layer/Scope/Stream/Schema model mapped natively to tky         |
-| `effect-ts`        | `effect/Cache`                | `53597b351b66` | `std/cache`         | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Bounded TTL Cache with Clock capability                                    |
+| `effect-ts`        | `effect/Cache`                | `53597b351b66` | `std/cache`         | `implemented` | `std/cache/std_cache_lifecycle.fsl`      | Bounded TTL Cache with Clock capability                                    |
 | `effect-ts`        | `effect/Cause`                | `53597b351b66` | `runtime/core`      | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Typed error channel + Defect + Interrupt distinction                       |
 | `effect-ts`        | `effect/Channel`              | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | Pull-based stream/channel algebra in std/stream                            |
 | `effect-ts`        | `effect/Context`              | `53597b351b66` | `runtime/layers`    | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Evidence Passing capability declarations (replaces Context.Tag/ServiceMap) |
@@ -166,8 +166,8 @@ Direct-style Effect runtime via Evidence Passing, single-chain Layer.provideMerg
 | `effect-ts`        | `effect/ManagedRuntime`       | `53597b351b66` | `runtime/fiber`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Top-level tky_runtime_run and Effect.provide lifecycle                     |
 | `effect-ts`        | `effect/MutableRef`           | `53597b351b66` | `runtime/ref`       | `implemented` | -                                        | Builtin @ref primitive                                                     |
 | `effect-ts`        | `effect/PartitionedSemaphore` | `53597b351b66` | `std/resilience`    | `planned`     | -                                        | Per-key permit partitioning atop @semaphore                                |
-| `effect-ts`        | `effect/Pool`                 | `53597b351b66` | `std/pool`          | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Unified scoped resource Pool                                               |
-| `effect-ts`        | `effect/PubSub`               | `53597b351b66` | `std/pubsub`        | `implemented` | `std/cache/std_cache_pool_pubsub.fsl`    | Scoped broadcast PubSub with Queue subscribers                             |
+| `effect-ts`        | `effect/Pool`                 | `53597b351b66` | `std/pool`          | `implemented` | `std/pool/std_pool_lifecycle.fsl`        | Unified scoped resource Pool                                               |
+| `effect-ts`        | `effect/PubSub`               | `53597b351b66` | `std/pubsub`        | `implemented` | `std/pubsub/std_pubsub_lifecycle.fsl`    | Scoped broadcast PubSub with Queue subscribers                             |
 | `effect-ts`        | `effect/Pull`                 | `53597b351b66` | `std/stream`        | `implemented` | `std/stream/std_stream_backpressure.fsl` | StreamStep pull model inside std/stream                                    |
 | `effect-ts`        | `effect/Queue`                | `53597b351b66` | `runtime/queue`     | `implemented` | `specs/runtime_fiber_lifecycle.fsl`      | Builtin @queue bounded/unbounded                                           |
 | `effect-ts`        | `effect/RcMap`                | `53597b351b66` | `std/cache`         | `planned`     | -                                        | Ref-counted scoped resource map extension                                  |

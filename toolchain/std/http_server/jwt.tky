@@ -1,6 +1,4 @@
--- Pure portable RFC 7515 / RFC 7519 JWT signing & verification (HS256, RS256, EdDSA),
--- RFC 8017 RSASSA-PKCS1-v1_5 SHA-256 over pure-.tky base-2^24 Montgomery arithmetic,
--- and RFC 7517 JWK / JWKS parsing and key lookup for @http_server.
+-- RFC 7515 / RFC 7519 JWT with backend-provided signatures and RFC 7517 JWKS.
 
 pub(all) type JwtAlg =
   | HS256
@@ -13,10 +11,10 @@ pub(all) record RsaPublicKey {
   e : Array Int
 }
 
+-- Supply unencrypted PKCS#8 DER. Legacy n/e/d-only keys are unsupported.
+-- Verification uses JwtRsaPublic with the public JWK components.
 pub(all) record RsaPrivateKey {
-  n : Array Int,
-  e : Array Int,
-  d : Array Int
+  pkcs8Der : Array Int
 }
 
 pub(all) type JwtKey =
@@ -180,23 +178,7 @@ pub fn jwtClaimsToJson claims =
       | @option.None -> m6
   @json.JObject m7
 
--- ---- Pure .tky BigUint (little-endian base-2^24) & RFC 8017 RS256 ----
-
-fn rsaBase : Unit -> Int
-fn rsaBase () = 16777216
-
-fn rsaPosMod24 : Int -> Int
-fn rsaPosMod24 x =
-  let r = x % rsaBase ()
-  if r < 0 then r + rsaBase () else r
-
-fn rsaPushZeros : MutableArray Int -> Int -> Unit with { Mut }
-fn rsaPushZeros out count =
-  if count <= 0 then
-    ()
-  else
-    let _ = @mutableArray.push out 0
-    rsaPushZeros out (count - 1)
+-- RS256 uses the shared backend. Only public key serialization lives here.
 
 fn rsaValidBytesLoop : Array Int -> Int -> Int -> Bool
 fn rsaValidBytesLoop bs i n =
@@ -225,378 +207,62 @@ fn rsaStripLeadingZeros bs =
   else if start >= n then @array.empty ()
   else @array.sliceClamped bs start n
 
-fn rsaTrimLen : Array Int -> Int -> Int
-fn rsaTrimLen limbs n =
-  if n <= 0 then 0
-  else if @array.getOr limbs (n - 1) 0 != 0 then n
-  else rsaTrimLen limbs (n - 1)
+-- Callers bound each component to 8192 bytes, so lengths fit two octets.
+fn rsaDerField : Int -> Array Int -> Array Int
+fn rsaDerField tag value =
+  let size = @array.len value
+  let header =
+    if size < 128 then @array.fromList [tag, size]
+    else if size < 256 then @array.fromList [tag, 129, size]
+    else @array.fromList [tag, 130, size / 256, size % 256]
+  @array.concat header value
 
-fn rsaTrim : Array Int -> Array Int
-fn rsaTrim limbs =
-  let n = @array.len limbs
-  let tLen = rsaTrimLen limbs n
-  if tLen == n then limbs
-  else if tLen == 0 then @array.empty ()
-  else @array.sliceClamped limbs 0 tLen
-
-fn rsaFromBeLoop : Array Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn rsaFromBeLoop bs pos out =
-  if pos <= 0 then
-    ()
+fn rsaDerPositive : Array Int -> Array Int
+fn rsaDerPositive magnitude =
+  if @array.getOr magnitude 0 0 >= 128 then
+    rsaDerField 2 (@array.concat (@array.fromList [0]) magnitude)
   else
-    let b0 = if pos - 1 >= 0 then @array.getOr bs (pos - 1) 0 else 0
-    let b1 = if pos - 2 >= 0 then @array.getOr bs (pos - 2) 0 else 0
-    let b2 = if pos - 3 >= 0 then @array.getOr bs (pos - 3) 0 else 0
-    let limb = b0 + b1 * 256 + b2 * 65536
-    let _ = @mutableArray.push out limb
-    rsaFromBeLoop bs (pos - 3) out
+    rsaDerField 2 magnitude
 
-fn rsaFromBeBytes : Array Int -> Array Int
-fn rsaFromBeBytes bs =
-  let n = @array.len bs
-  let raw =
-    @mut.withLocalMut (\() ->
-      let out = @mutableArray.withCapacity ((n + 2) / 3)
-      let _ = rsaFromBeLoop bs n out
-      @mutableArray.toArray out)
-  rsaTrim raw
-
-fn rsaToBeLoop : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn rsaToBeLoop limbs nLimbs byteIdx out =
-  if byteIdx < 0 then
-    ()
-  else
-    let limbIdx = byteIdx / 3
-    let shift = byteIdx % 3
-    let limb = if limbIdx < nLimbs then @array.getOr limbs limbIdx 0 else 0
-    let b =
-      if shift == 0 then limb % 256
-      else if shift == 1 then (limb / 256) % 256
-      else (limb / 65536) % 256
-    let _ = @mutableArray.push out b
-    rsaToBeLoop limbs nLimbs (byteIdx - 1) out
-
-fn rsaToBeBytes : Array Int -> Int -> Array Int
-fn rsaToBeBytes limbs k =
-  let nLimbs = @array.len limbs
-  @mut.withLocalMut (\() ->
-    let out = @mutableArray.withCapacity k
-    let _ = rsaToBeLoop limbs nLimbs (k - 1) out
-    @mutableArray.toArray out)
-
-fn rsaCmpLoop : Array Int -> Array Int -> Int -> Int
-fn rsaCmpLoop a b i =
-  if i < 0 then
-    0
-  else
-    let ai = @array.getOr a i 0
-    let bi = @array.getOr b i 0
-    if ai < bi then -1
-    else if ai > bi then 1
-    else rsaCmpLoop a b (i - 1)
-
-fn rsaCmp : Array Int -> Array Int -> Int
-fn rsaCmp a b =
-  let ta = rsaTrim a
-  let tb = rsaTrim b
-  let la = @array.len ta
-  let lb = @array.len tb
-  if la < lb then -1
-  else if la > lb then 1
-  else rsaCmpLoop ta tb (la - 1)
-
-fn rsaSubLoop : Array Int -> Int -> Array Int -> Int -> Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn rsaSubLoop a la b lb i maxLen borrow out =
-  if i >= maxLen then
-    ()
-  else
-    let ai = if i < la then @array.getOr a i 0 else 0
-    let bi = if i < lb then @array.getOr b i 0 else 0
-    let diff = ai - bi - borrow
-    let (limb, nextBorrow) =
-      if diff < 0 then (diff + rsaBase (), 1)
-      else (diff, 0)
-    let _ = @mutableArray.push out limb
-    rsaSubLoop a la b lb (i + 1) maxLen nextBorrow out
-
--- Requires a >= b.
-fn rsaSub : Array Int -> Array Int -> Array Int
-fn rsaSub a b =
-  let la = @array.len a
-  let lb = @array.len b
-  let raw =
-    @mut.withLocalMut (\() ->
-      let out = @mutableArray.withCapacity la
-      let _ = rsaSubLoop a la b lb 0 la 0 out
-      @mutableArray.toArray out)
-  rsaTrim raw
-
-fn rsaIsOdd : Array Int -> Bool
-fn rsaIsOdd a =
-  if @array.len a == 0 then false
-  else (@array.at a 0 % 2) == 1
-
-fn rsaHighestBit : Int -> Int -> Int
-fn rsaHighestBit val bit =
-  if bit <= 0 then 0
-  else if (@binary.divPow2 val bit) % 2 == 1 then bit
-  else rsaHighestBit val (bit - 1)
-
--- Computes (-n0^{-1}) mod 2^24 using Newton's method for odd n0.
-fn rsaMontInvLoop : Int -> Int -> Int -> Int
-fn rsaMontInvLoop n0 x iter =
-  if iter <= 0 then
-    x
-  else
-    let t = rsaPosMod24 (n0 * x)
-    let f = rsaPosMod24 (2 - t)
-    let nextX = rsaPosMod24 (x * f)
-    rsaMontInvLoop n0 nextX (iter - 1)
-
-fn rsaMontN0Inv : Int -> Int
-fn rsaMontN0Inv n0 =
-  let inv = rsaMontInvLoop n0 1 5
-  rsaPosMod24 (0 - inv)
-
-fn rsaMutGeLoop : MutableArray Int -> Array Int -> Int -> Bool with { Mut }
-fn rsaMutGeLoop r n i =
-  if i < 0 then
-    true
-  else
-    let ri = @mutableArray.getOr r i 0
-    let ni = @array.getOr n i 0
-    if ri > ni then true
-    else if ri < ni then false
-    else rsaMutGeLoop r n (i - 1)
-
-fn rsaMutDoubleLoop : MutableArray Int -> Int -> Int -> Int -> Unit with { Mut }
-fn rsaMutDoubleLoop r j k carry =
-  if j > k then
-    ()
-  else
-    let v = @mutableArray.getOr r j 0 * 2 + carry
-    let _ = @mutableArray.set r j (v % rsaBase ())
-    rsaMutDoubleLoop r (j + 1) k (v / rsaBase ())
-
-fn rsaMutSubLoop : MutableArray Int -> Array Int -> Int -> Int -> Int -> Unit with { Mut }
-fn rsaMutSubLoop r n j k borrow =
-  if j >= k then
-    let _ = @mutableArray.set r k (@mutableArray.getOr r k 0 - borrow)
-    ()
-  else
-    let diff = @mutableArray.getOr r j 0 - @array.getOr n j 0 - borrow
-    let (limb, nextBorrow) =
-      if diff < 0 then (diff + rsaBase (), 1)
-      else (diff, 0)
-    let _ = @mutableArray.set r j limb
-    rsaMutSubLoop r n (j + 1) k nextBorrow
-
-fn rsaDoubleModTimes : MutableArray Int -> Array Int -> Int -> Int -> Unit with { Mut }
-fn rsaDoubleModTimes r n k steps =
-  if steps <= 0 then
-    ()
-  else
-    let _ = rsaMutDoubleLoop r 0 k 0
-    let ge =
-      if @mutableArray.getOr r k 0 > 0 then true
-      else rsaMutGeLoop r n (k - 1)
-    let _ = if ge then rsaMutSubLoop r n 0 k 0 else ()
-    rsaDoubleModTimes r n k (steps - 1)
-
--- Computes R^2 mod n where R = (2^24)^len(n). Starts at 2^floor(log2(n)) < n.
-fn rsaComputeR2 : Array Int -> Array Int
-fn rsaComputeR2 n =
-  let k = @array.len n
-  let topBit = rsaHighestBit (@array.getOr n (k - 1) 0) 23
-  let expStart = 24 * (k - 1) + topBit
-  let raw =
-    @mut.withLocalMut (\() ->
-      let r = @mutableArray.withCapacity (k + 1)
-      let _ = rsaPushZeros r (k + 1)
-      let _ = @mutableArray.set r (k - 1) (@binary.pow2 topBit)
-      let _ = rsaDoubleModTimes r n k (48 * k - expStart)
-      @mutableArray.toArray r)
-  rsaTrim raw
-
-fn rsaMontStep1 : MutableArray Int -> Int -> Array Int -> Int -> Int -> Int -> Int -> Unit with { Mut }
-fn rsaMontStep1 t ai b lb j k carry =
-  if j >= k then
-    let s1 = @mutableArray.getOr t k 0 + carry
-    let _ = @mutableArray.set t k (s1 % rsaBase ())
-    let _ = @mutableArray.set t (k + 1) (s1 / rsaBase ())
-    ()
-  else
-    let bj = if j < lb then @array.getOr b j 0 else 0
-    let cur = @mutableArray.getOr t j 0 + ai * bj + carry
-    let _ = @mutableArray.set t j (cur % rsaBase ())
-    rsaMontStep1 t ai b lb (j + 1) k (cur / rsaBase ())
-
-fn rsaMontStep2 : MutableArray Int -> Int -> Array Int -> Int -> Int -> Int -> Unit with { Mut }
-fn rsaMontStep2 t m n j k carry =
-  if j >= k then
-    let s2 = @mutableArray.getOr t k 0 + carry
-    let _ = @mutableArray.set t (k - 1) (s2 % rsaBase ())
-    let _ = @mutableArray.set t k (@mutableArray.getOr t (k + 1) 0 + (s2 / rsaBase ()))
-    let _ = @mutableArray.set t (k + 1) 0
-    ()
-  else
-    let cur = @mutableArray.getOr t j 0 + m * @array.getOr n j 0 + carry
-    let _ = @mutableArray.set t (j - 1) (cur % rsaBase ())
-    rsaMontStep2 t m n (j + 1) k (cur / rsaBase ())
-
-fn rsaMontOuter : MutableArray Int -> Array Int -> Int -> Array Int -> Int -> Array Int -> Int -> Int -> Int -> Unit with { Mut }
-fn rsaMontOuter t a la b lb n k n0Inv i =
-  if i >= k then
-    ()
-  else
-    let ai = if i < la then @array.getOr a i 0 else 0
-    let _ = rsaMontStep1 t ai b lb 0 k 0
-    let m = rsaPosMod24 (@mutableArray.getOr t 0 0 * n0Inv)
-    let c2 = (@mutableArray.getOr t 0 0 + m * @array.getOr n 0 0) / rsaBase ()
-    let _ = rsaMontStep2 t m n 1 k c2
-    rsaMontOuter t a la b lb n k n0Inv (i + 1)
-
-fn rsaCopyMutPrefix : MutableArray Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn rsaCopyMutPrefix src i count dst =
-  if i >= count then
-    ()
-  else
-    let _ = @mutableArray.push dst (@mutableArray.getOr src i 0)
-    rsaCopyMutPrefix src (i + 1) count dst
-
--- CIOS Montgomery multiplication: computes a * b * R^{-1} mod n for 0 <= a, b < n.
-fn rsaMontMul : Array Int -> Array Int -> Array Int -> Int -> Array Int
-fn rsaMontMul a b n n0Inv =
-  let k = @array.len n
-  let la = @array.len a
-  let lb = @array.len b
-  let rawArr =
-    @mut.withLocalMut (\() ->
-      let t = @mutableArray.withCapacity (k + 2)
-      let _ = rsaPushZeros t (k + 2)
-      let _ = rsaMontOuter t a la b lb n k n0Inv 0
-      let out = @mutableArray.withCapacity (k + 1)
-      let _ = rsaCopyMutPrefix t 0 (k + 1) out
-      @mutableArray.toArray out)
-  let raw = rsaTrim rawArr
-  if rsaCmp raw n >= 0 then rsaSub raw n else raw
-
-fn rsaModPowLoop : Array Int -> Array Int -> Array Int -> Array Int -> Int -> Int -> Int -> Array Int
-fn rsaModPowLoop acc expLimbs baseMont n n0Inv limbIdx bitIdx =
-  if limbIdx < 0 then
-    acc
-  else
-    let sq = rsaMontMul acc acc n n0Inv
-    let bitVal = (@binary.divPow2 (@array.getOr expLimbs limbIdx 0) bitIdx) % 2
-    let nextAcc = if bitVal == 1 then rsaMontMul sq baseMont n n0Inv else sq
-    let nextLimb = if bitIdx > 0 then limbIdx else limbIdx - 1
-    let nextBit = if bitIdx > 0 then bitIdx - 1 else 23
-    rsaModPowLoop nextAcc expLimbs baseMont n n0Inv nextLimb nextBit
-
-fn rsaModPow : Array Int -> Array Int -> Array Int -> @result.Result (Array Int) HttpServerError
-fn rsaModPow base exp n =
-  let nTrim = rsaTrim n
-  let one = @array.fromList [1]
-  if @array.len nTrim == 0 || not (rsaIsOdd nTrim) || rsaCmp nTrim one <= 0 then
-    @result.Err (httpError BadRequest "RSA modulus must be an odd integer greater than 1")
-  else if rsaCmp base nTrim >= 0 then
-    @result.Err (httpError BadRequest "RSA base integer must be strictly less than modulus")
-  else
-    let expTrim = rsaTrim exp
-    if @array.len expTrim == 0 then
-      @result.Ok one
-    else
-      let n0Inv = rsaMontN0Inv (@array.getOr nTrim 0 0)
-      let r2 = rsaComputeR2 nTrim
-      let baseMont = rsaMontMul base r2 nTrim n0Inv
-      let topLimb = @array.len expTrim - 1
-      let topBit = rsaHighestBit (@array.at expTrim topLimb) 23
-      let startLimb = if topBit > 0 then topLimb else topLimb - 1
-      let startBit = if topBit > 0 then topBit - 1 else 23
-      let accMont = rsaModPowLoop baseMont expTrim baseMont nTrim n0Inv startLimb startBit
-      @result.Ok (rsaMontMul accMont one nTrim n0Inv)
-
-fn rsaPushBytes : MutableArray Int -> Array Int -> Int -> Int -> Unit with { Mut }
-fn rsaPushBytes out src i n =
-  if i < 0 || i >= n || i >= @array.len src then
-    ()
-  else
-    let _ = @mutableArray.push out (@array.at src i)
-    rsaPushBytes out src (i + 1) n
-
-fn rsaPushRepeatByte : MutableArray Int -> Int -> Int -> Unit with { Mut }
-fn rsaPushRepeatByte out byteVal count =
-  if count <= 0 then
-    ()
-  else
-    let _ = @mutableArray.push out byteVal
-    rsaPushRepeatByte out byteVal (count - 1)
-
--- RFC 8017 Section 9.2 EMSA-PKCS1-v1_5 encoding for SHA-256 (requires k >= 62).
-fn rsaEmsaPkcs1v15Sha256 : Array Int -> Int -> Array Int
-fn rsaEmsaPkcs1v15Sha256 msgBytes k =
-  let prefix = @array.fromList [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
-  let digest = @crypto.sha256 msgBytes
-  let tLen = @array.len prefix + @array.len digest
-  let psLen = k - tLen - 3
-  @mut.withLocalMut (\() ->
-    let out = @mutableArray.withCapacity k
-    let _ = @mutableArray.push out 0
-    let _ = @mutableArray.push out 1
-    let _ = rsaPushRepeatByte out 255 psLen
-    let _ = @mutableArray.push out 0
-    let _ = rsaPushBytes out prefix 0 (@array.len prefix)
-    let _ = rsaPushBytes out digest 0 (@array.len digest)
-    @mutableArray.toArray out)
+fn rsaPublicSpki : Array Int -> Array Int -> Array Int
+fn rsaPublicSpki modulus exponent =
+  let algorithm = @array.fromList [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0]
+  let publicKey = rsaDerField 48 (@array.concat (rsaDerPositive modulus) (rsaDerPositive exponent))
+  let bits = rsaDerField 3 (@array.concat (@array.fromList [0]) publicKey)
+  rsaDerField 48 (@array.concat algorithm bits)
 
 pub fn rsaSha256Sign : RsaPrivateKey -> Array Int -> @result.Result (Array Int) HttpServerError
 pub fn rsaSha256Sign sk msgBytes =
-  if not (rsaValidBytes sk.n) || not (rsaValidBytes sk.e) || not (rsaValidBytes sk.d) then
-    @result.Err (httpError BadRequest "RSA private key bytes must be in 0..255")
+  if @array.len sk.pkcs8Der == 0 || not (rsaValidBytes sk.pkcs8Der) || not (rsaValidBytes msgBytes) then
+    @result.Err (httpError BadRequest "RS256 requires PKCS#8 DER and byte input")
   else
-    let nNorm = rsaStripLeadingZeros sk.n
-    let k = @array.len nNorm
-    if k < 62 then
-      @result.Err (httpError BadRequest "RSA modulus must be at least 62 bytes for PKCS#1 v1.5 SHA-256")
+    let signature = @backend.dispatch 13 sk.pkcs8Der msgBytes (@array.empty ()) 0
+    if @array.len signature == 0 then
+      @result.Err (httpError InternalError "RS256 signing unavailable or PKCS#8 key rejected")
     else
-      let nLimbs = rsaFromBeBytes nNorm
-      let dLimbs = rsaFromBeBytes sk.d
-      if not (rsaIsOdd nLimbs) then
-        @result.Err (httpError BadRequest "RSA modulus must be odd")
-      else if @array.len dLimbs == 0 || rsaCmp dLimbs nLimbs >= 0 then
-        @result.Err (httpError BadRequest "RSA private exponent must be in 1..n-1")
-      else
-        let em = rsaEmsaPkcs1v15Sha256 msgBytes k
-        let mLimbs = rsaFromBeBytes em
-        match rsaModPow mLimbs dLimbs nLimbs with
-          | @result.Err err -> @result.Err err
-          | @result.Ok sLimbs -> @result.Ok (rsaToBeBytes sLimbs k)
+      @result.Ok signature
 
-pub fn rsaSha256Verify : RsaPublicKey -> Array Int -> Array Int -> Bool
+-- A rejected signature is distinct from a key or backend failure.
+pub fn rsaSha256Verify : RsaPublicKey -> Array Int -> Array Int -> @result.Result Bool HttpServerError
 pub fn rsaSha256Verify pk msgBytes sigBytes =
-  if not (rsaValidBytes pk.n) || not (rsaValidBytes pk.e) || not (rsaValidBytes sigBytes) then
-    false
+  if @array.len pk.n > 8192 || @array.len pk.e > 8192 || not (rsaValidBytes pk.n) || not (rsaValidBytes pk.e) then
+    @result.Err (httpError BadRequest "invalid RSA public key bytes")
   else
-    let nNorm = rsaStripLeadingZeros pk.n
-    let k = @array.len nNorm
-    if k < 62 || @array.len sigBytes != k then
-      false
+    let modulus = rsaStripLeadingZeros pk.n
+    let exponent = rsaStripLeadingZeros pk.e
+    if @array.len modulus == 0 || @array.len exponent == 0 then
+      @result.Err (httpError BadRequest "missing RSA public key components")
+    else if not (rsaValidBytes msgBytes) then
+      @result.Err (httpError BadRequest "invalid RSA message bytes")
+    else if @array.len sigBytes != @array.len modulus || not (rsaValidBytes sigBytes) then
+      @result.Ok false
     else
-      let nLimbs = rsaFromBeBytes nNorm
-      let eLimbs = rsaFromBeBytes pk.e
-      let sLimbs = rsaFromBeBytes sigBytes
-      let three = @array.fromList [3]
-      if not (rsaIsOdd nLimbs) || not (rsaIsOdd eLimbs) || rsaCmp eLimbs three < 0 then
-        false
-      else if rsaCmp sLimbs nLimbs >= 0 then
-        false
+      let verdict = @backend.dispatch 14 (rsaPublicSpki modulus exponent) msgBytes sigBytes 0
+      let code = @array.getOr verdict 0 (-1)
+      if @array.len verdict == 1 && (code == 0 || code == 1) then
+        @result.Ok (code == 1)
       else
-        match rsaModPow sLimbs eLimbs nLimbs with
-          | @result.Err _ -> false
-          | @result.Ok mLimbs ->
-            let computedEm = rsaToBeBytes mLimbs k
-            let expectedEm = rsaEmsaPkcs1v15Sha256 msgBytes k
-            @crypto.timingSafeEqual computedEm expectedEm
+        @result.Err (httpError InternalError "RS256 verification unavailable or public key rejected")
 
 -- ---- Core JWT Signing, Decoding, and Verification ----
 
@@ -859,18 +525,13 @@ fn jwtVerifySignatureBytes alg key signingBytes sigBytes =
               @result.Err (httpError Unauthorized "HS256 signature verification failed")
         | _ -> @result.Err (httpError Unauthorized "key type does not match HS256")
     | RS256 ->
-      let pkOpt =
-        match key with
-          | JwtRsaPublic pk -> @option.Some pk
-          | JwtRsaPrivate sk -> @option.Some (RsaPublicKey { n = sk.n, e = sk.e })
-          | _ -> @option.None
-      match pkOpt with
-        | @option.None -> @result.Err (httpError Unauthorized "RS256 verification requires an RSA key")
-        | @option.Some pk ->
-          if rsaSha256Verify pk signingBytes sigBytes then
-            @result.Ok ()
-          else
-            @result.Err (httpError Unauthorized "RS256 signature verification failed")
+      match key with
+        | JwtRsaPublic pk ->
+          match rsaSha256Verify pk signingBytes sigBytes with
+            | @result.Err err -> @result.Err err
+            | @result.Ok true -> @result.Ok ()
+            | @result.Ok false -> @result.Err (httpError Unauthorized "RS256 signature verification failed")
+        | _ -> @result.Err (httpError Unauthorized "RS256 verification requires JwtRsaPublic")
     | EdDSA ->
       let pkOpt =
         match key with

@@ -17,7 +17,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 - Effect signature: Pure recursive-descent parser and escaped serializer
 - Layer / Scope / Stream contract: No Layer or Scope required.
 - FSL spec: `std/json/std_json_utf8_ndjson.fsl`
-- Tests: `std/json/json_test.tky`, `std/cli/cli_foundation_pbt_test.tky`, `std/json/std_json_utf8_ndjson.testplan.json`, `std/schema/std_schema_nullability.testplan.json`
+- Tests: `std/json/json_test.tky`, `std/json/cli_foundation_pbt_test.tky`, `std/json/std_json_utf8_ndjson.testplan.json`, `std/schema/std_schema_nullability.testplan.json`
 
 #### Key APIs
 
@@ -74,7 +74,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 - Effect signature: Pure Sans-IO XML/HTML/SVG parser, query, and editor
 - Layer / Scope / Stream contract: Zero IO; safe escaping by default.
 - FSL spec: `std/xml/std_xml_stack.fsl`
-- Tests: `std/yaml/yaml_xml_conformance_test.tky`, `std/xml/std_xml_stack.testplan.json`
+- Tests: `std/xml/yaml_xml_conformance_test.tky`, `std/xml/std_xml_stack.testplan.json`
 
 #### Key APIs
 
@@ -110,7 +110,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 - Effect signature: Pure Sans-IO MIME, Content-Disposition, and multipart parser
 - Layer / Scope / Stream contract: Zero IO; shared by std/http.
 - FSL spec: `std/mime/std_mime_multipart.fsl`
-- Tests: `std/markdown/markdown_mime_conformance_test.tky`, `std/mime/std_mime_multipart.testplan.json`
+- Tests: `std/mime/markdown_mime_conformance_test.tky`, `std/mime/std_mime_multipart.testplan.json`
 
 #### Key APIs
 
@@ -128,7 +128,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 - Effect signature: Pure fixed-width, LEB128, and ZigZag codecs
 - Layer / Scope / Stream contract: Zero IO; shared by std/protobuf and Wasm tooling.
 - FSL spec: `std/varint/std_varint_codec.fsl`
-- Tests: `std/uuid/uuid_unicode_varint_conformance_test.tky`, `std/varint/std_varint_codec.testplan.json`
+- Tests: `std/varint/uuid_unicode_varint_conformance_test.tky`, `std/varint/std_varint_codec.testplan.json`
 
 #### Key APIs
 
@@ -145,8 +145,8 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 - Unified sources: `moonbitlang/core:encoding/csv`, `moonbitstack/mooncsv`
 - Effect signature: Streaming RFC 4180 CSV/TSV with bounded memory guards
 - Layer / Scope / Stream contract: Streams rows through std/stream with typed CsvError.
-- FSL spec: `std/csv/std_csv_toml_parser.fsl`
-- Tests: `std/csv/csv_test.tky`, `std/csv/std_csv_toml_parser.testplan.json`
+- FSL spec: `std/csv/std_csv_parser.fsl`
+- Tests: `std/csv/csv_test.tky`, `std/csv/std_csv_parser.testplan.json`
 
 #### Key APIs
 
@@ -163,8 +163,8 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 - Unified sources: `moonbitstack/moontoml`
 - Effect signature: Pure Sans-IO TOML 1.0.0 parser/serializer
 - Layer / Scope / Stream contract: Bridges into std/config and std/schema.
-- FSL spec: `std/csv/std_csv_toml_parser.fsl`
-- Tests: `std/toml/toml_test.tky`, `std/csv/std_csv_toml_parser.testplan.json`
+- FSL spec: `std/toml/std_toml_parser.fsl`
+- Tests: `std/toml/toml_test.tky`, `std/toml/std_toml_parser.testplan.json`
 
 #### Key APIs
 
@@ -277,7 +277,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 | `moonbitlang-core` | `encoding/ascii`              | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Pure ASCII validation and conversion codec                                                                     |
 | `moonbitlang-core` | `encoding/base32`             | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Unified RFC 4648 base32 codec                                                                                  |
 | `moonbitlang-core` | `encoding/base64`             | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Unified RFC 4648 base64/base64url codec                                                                        |
-| `moonbitlang-core` | `encoding/csv`                | `a11aff7557b4` | `std/csv`        | `implemented` | `std/csv/std_csv_toml_parser.fsl`                           | Unified streaming RFC 4180 CSV/TSV codec                                                                       |
+| `moonbitlang-core` | `encoding/csv`                | `a11aff7557b4` | `std/csv`        | `implemented` | `std/csv/std_csv_parser.fsl`                                | Unified streaming RFC 4180 CSV/TSV codec                                                                       |
 | `moonbitlang-core` | `encoding/hex`                | `a11aff7557b4` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Unified base16/hex codec                                                                                       |
 | `moonbitlang-core` | `encoding/html`               | `a11aff7557b4` | `std/xml`        | `implemented` | `std/xml/std_xml_stack.fsl`                                 | Unified HTML/XML/SVG Sans-IO escaping and parser                                                               |
 | `moonbitlang-core` | `json`                        | `a11aff7557b4` | `std/json`       | `implemented` | `std/json/std_json_utf8_ndjson.fsl`                         | JsonValue + order/float-preserving JsonDoc, RFC 8259 UTF-8 surrogate pairs, pretty-print, and NDJSON streaming |
@@ -286,7 +286,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 | `moonbitlang-x`    | `encoding`                    | `b690ab151440` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Unified binary/text encoding codecs                                                                            |
 | `moonbitlang-x`    | `json5`                       | `b690ab151440` | `std/json`       | `planned`     | -                                                           | JSON5 dialect extension planned atop std/json                                                                  |
 | `moonbitstack`     | `moonbase`                    | `b071f6d8af1e` | `std/encoding`   | `implemented` | `std/encoding/std_encoding_roundtrip.fsl`                   | Base16/32/36/58/62/64 codecs unified under std/encoding                                                        |
-| `moonbitstack`     | `mooncsv`                     | `74a5386e2fdf` | `std/csv`        | `implemented` | `std/csv/std_csv_toml_parser.fsl`                           | Streaming RFC 4180 CSV/TSV codec with bounded memory guards                                                    |
+| `moonbitstack`     | `mooncsv`                     | `74a5386e2fdf` | `std/csv`        | `implemented` | `std/csv/std_csv_parser.fsl`                                | Streaming RFC 4180 CSV/TSV codec with bounded memory guards                                                    |
 | `moonbitstack`     | `moonfory`                    | `1a8c91fb2745` | `std/binary`     | `implemented` | `std/binary/std_binary_bounds.fsl`                          | Cross-language binary serialization codec                                                                      |
 | `moonbitstack`     | `moonjson`                    | `420175a421fb` | `std/json`       | `implemented` | `std/schema/std_schema_nullability.fsl`                     | Pure ADT JSON codec (dialects/binary formats planned)                                                          |
 | `moonbitstack`     | `moonmd`                      | `7aef58d39279` | `std/markdown`   | `implemented` | `std/markdown/std_markdown_stream.fsl`                      | Sans-IO CommonMark/GFM batch and streaming parser                                                              |
@@ -294,7 +294,7 @@ Pure JSON and Schema with deriving (Schema), plus active P1 Sans-IO formats (YAM
 | `moonbitstack`     | `moonmodel`                   | `05b9b3664fe5` | `std/schema`     | `implemented` | `std/schema/std_schema_nullability.fsl`                     | Single schema projection unified into std/schema + deriving (Schema)                                           |
 | `moonbitstack`     | `moonproto`                   | `ab437652a32e` | `std/proto`      | `implemented` | `std/proto/proto_wire_roundtrip.fsl`                        | Unified Protocol Buffers codec with effect/protobuf                                                            |
 | `moonbitstack`     | `moonschema`                  | `f721d07243b6` | `std/schema`     | `implemented` | `std/schema/std_schema_nullability.fsl`                     | Unified JSON Schema (draft 04-2020-12) and deriving (Schema)                                                   |
-| `moonbitstack`     | `moontoml`                    | `33db031e87f0` | `std/toml`       | `implemented` | `std/csv/std_csv_toml_parser.fsl`                           | Sans-IO TOML 1.0.0 parser/serializer with schema bridge                                                        |
+| `moonbitstack`     | `moontoml`                    | `33db031e87f0` | `std/toml`       | `implemented` | `std/toml/std_toml_parser.fsl`                              | Sans-IO TOML 1.0.0 parser/serializer with schema bridge                                                        |
 | `moonbitstack`     | `moonvar`                     | `810cf07198aa` | `std/varint`     | `implemented` | `std/varint/std_varint_codec.fsl`                           | Fixed-width, LEB128, and ZigZag integer codecs                                                                 |
 | `moonbitstack`     | `moonxml`                     | `174baaf4e420` | `std/xml`        | `implemented` | `std/xml/std_xml_stack.fsl`                                 | Sans-IO XML/HTML/SVG parser, query, and editing                                                                |
 | `moonbitstack`     | `moonyaml`                    | `7c4bd3b693dd` | `std/yaml`       | `implemented` | `std/yaml/std_yaml_anchors.fsl`                             | Sans-IO YAML 1.0/1.1/1.2 parser, serializer, and schema bridge                                                 |

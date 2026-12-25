@@ -1,33 +1,3 @@
--- Effectful CSPRNG helpers built on @random and @platform for @crypto
--- Uses SHA-256 CTR-DRBG expansion so output bytes are uniformly distributed across 0..255.
-
-fn collectRandomInts : Int -> Array Int -> Array Int ! Never with { @random.Random }
-fn collectRandomInts count acc =
-  if count <= 0 then acc
-  else
-    let v = @random.Random.nextInt ()
-    collectRandomInts (count - 1) (@array.push acc v)
-
-fn pushU32BEFromArray : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn pushU32BEFromArray vals i n out =
-  if i < 0 || i >= n || i >= @array.len vals then ()
-  else
-    let _ = pushU32BE out (@array.at vals i)
-    pushU32BEFromArray vals (i + 1) n out
-
-fn expandCtrDrbg : Array Int -> Int -> Int -> MutableArray Int -> Array Int with { Mut }
-fn expandCtrDrbg seed counter remaining out =
-  if remaining <= 0 then
-    @mutableArray.toArray out
-  else
-    let blkIn = @mutableArray.withCapacity 36
-    let _ = copyArrInto seed 0 (@array.len seed) blkIn
-    let _ = pushU32BE blkIn counter
-    let digest = sha256 (@mutableArray.toArray blkIn)
-    let take = if remaining < 32 then remaining else 32
-    let _ = copyArrInto digest 0 take out
-    expandCtrDrbg seed (counter + 1) (remaining - take) out
-
 pub fn randomBytes : Int -> Array Int ! [CryptoError] with { PlatformRandom }
 pub fn randomBytes count =
   osRandomBytes count
@@ -59,99 +29,31 @@ pub fn osRandomHex : Int -> String ! [CryptoError] with { PlatformRandom }
 pub fn osRandomHex byteCount =
   @binary.bytesToHex (osRandomBytes byteCount)
 
--- Mixes direct OS CSPRNG entropy (@sys.platformRandomBytes) with @random.Random
--- through SHA-256 CTR-DRBG for live cryptographic key generation (zero subprocess spawns).
 pub fn randomBytesWithPlatform :
   Int -> Array Int ! [@platform.PlatformError] with { @random.Random, PlatformRandom }
 pub fn randomBytesWithPlatform count =
   if count <= 0 then
     @array.empty ()
   else
-    let osSeed =
-      @sys.platformRandomBytes 32
-        |> catch
-          | IoError { message } ->
-            raise (@platform.PlatformError {
-              kind = @platform.ExecutionFailed,
-              message = "OS CSPRNG failed: " ++ message
-            })
-    let rInts = collectRandomInts 8 (@array.empty ())
-    @mut.withLocalMut (\() ->
-      let seedBuf = @mutableArray.withCapacity 64
-      let _ = copyArrInto osSeed 0 (@array.len osSeed) seedBuf
-      let _ = pushU32BEFromArray rInts 0 (@array.len rInts) seedBuf
-      let seed = sha256 (@mutableArray.toArray seedBuf)
-      let out = @mutableArray.withCapacity count
-      expandCtrDrbg seed 0 count out)
+    @sys.platformRandomBytes count
+      |> catch
+        | IoError { message } ->
+          raise (@platform.PlatformError { kind = @platform.ExecutionFailed, message = message })
 
 pub fn randomHexWithPlatform :
   Int -> String ! [@platform.PlatformError] with { @random.Random, PlatformRandom }
 pub fn randomHexWithPlatform byteCount =
   @binary.bytesToHex (randomBytesWithPlatform byteCount)
 
--- ---- Effect-ized Csprng Capability, Scoped DRBG Layer (with zeroizing release), and Platform Layer ----
-
 pub capability Csprng {
   randomBytes : Int -> Array Int ! [CryptoError],
   randomHex : Int -> String ! [CryptoError]
 }
 
-pub type CsprngState =
-  | CsprngState Semaphore (MutableArray Int) Ref
-
-fn zeroizeMutArr : MutableArray Int -> Int -> Int -> Unit with { Mut }
-fn zeroizeMutArr arr i n =
-  if i < 0 || i >= n || i >= @mutableArray.len arr then ()
-  else
-    let _ = @mutableArray.setAt arr i 0
-    zeroizeMutArr arr (i + 1) n
-
-fn copySeedToMut : Array Int -> Int -> Int -> MutableArray Int -> Unit with { Mut }
-fn copySeedToMut src i n dst =
-  if i < 0 || i >= n || i >= @array.len src then ()
-  else
-    let _ = @mutableArray.push dst (@array.at src i)
-    copySeedToMut src (i + 1) n dst
-
-fn drbgDraw : CsprngState -> Int -> Array Int ! [CryptoError] with { Async, Mut }
-fn drbgDraw st count =
-  if count < 0 then
-    raise (CryptoError {
-      kind = InvalidOutputLength,
-      message = "CSPRNG byte count must be non-negative"
-    })
-  else if count == 0 then
-    @array.empty ()
-  else
-    match st with
-      | CsprngState sem seedMut counterRef ->
-        @semaphore.withPermits sem 1 (\() ->
-          let seed = @mutableArray.toArray seedMut
-          let startCtr = @ref.get counterRef
-          let blocksNeeded = (count + 31) / 32
-          let _ = @ref.set counterRef (startCtr + blocksNeeded)
-          let out = @mutableArray.withCapacity count
-          expandCtrDrbg seed startCtr count out)
-
--- Scoped CTR-DRBG layer seeded from OS entropy; deterministically zeroizes seed bytes
--- and resets the block counter on scope exit (normal return, error, or cancellation).
-pub scoped layer ScopedCsprngLayer : Csprng ! [CryptoError] with { PlatformRandom, Async, Mut } = {
-  acquire = (
-    let digest = osRandomBytes 32
-    let seedMut = @mutableArray.withCapacity 32
-    let _ = copySeedToMut digest 0 (@array.len digest) seedMut
-    CsprngState (@semaphore.make 1) seedMut (@ref.new 0)
-  ),
-  release = \st ->
-    match st with
-      | CsprngState sem seedMut counterRef ->
-        @semaphore.withPermits sem 1 (\() ->
-          let _ = zeroizeMutArr seedMut 0 (@mutableArray.len seedMut)
-          @ref.set counterRef 0),
-  make = \st -> {
-    randomBytes = \n -> drbgDraw st n,
-    randomHex = \n -> @binary.bytesToHex (drbgDraw st n)
-  }
+-- The OS owns entropy state. No local generator or seed is retained.
+pub layer ScopedCsprngLayer : Csprng with { PlatformRandom } = {
+  randomBytes = \n -> osRandomBytes n,
+  randomHex = \n -> osRandomHex n
 }
 
 -- Direct OS CSPRNG layer backed by @sys.platformRandomBytes.
@@ -160,7 +62,7 @@ pub layer OsCsprngLayer : Csprng with { PlatformRandom } = {
   randomHex = \n -> osRandomHex n
 }
 
--- Platform CSPRNG layer backed by direct OS CSPRNG (@sys.platformRandomBytes) mixed with @random.Random.
+-- Platform CSPRNG layer backed by direct OS CSPRNG (@sys.platformRandomBytes).
 -- Maps PlatformError cleanly into typed CryptoError { kind = EntropyError, ... }.
 pub layer PlatformCsprngLayer : Csprng with { @random.Random, PlatformRandom } = {
   randomBytes = \n ->

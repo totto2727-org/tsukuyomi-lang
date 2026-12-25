@@ -4,7 +4,7 @@ Baseline: commit `36f2b318` on branch `feat/regex-security-audit` (Tsukuyomi lay
 Audited surface: `std/regex/regex.tky`, `std/regex/limits_test.tky`, `std/regex/regex_test.tky`,
 `std/regex/regex_coverage_test.tky`, `std/regex/README.md`,
 `std/regex/std_regex_linear_nfa.fsl`, and the FSL conformance replay in
-`std/csv/p1a_conformance_test.tky`.
+`std/regex/p1a_conformance_test.tky`.
 
 ## 1. Summary
 
@@ -144,7 +144,7 @@ the stress probe used to time the largest source inputs.
 The compile budget sources checked include `RegexErrorKind` schema derivation and all repository
 callers of `@regex`. No caller outside `std/regex` matches `RegexErrorKind` exhaustively: they
 format errors through `@regex.toErrorInfo`. The new variant therefore needs no external match-arm
-change; `std/csv/p1a_conformance_test.tky` was updated for the expanded FSL all-match actions.
+change; `std/regex/p1a_conformance_test.tky` was updated for the expanded FSL all-match actions.
 
 ## 5. Fixes Applied
 
