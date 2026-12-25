@@ -50,7 +50,7 @@ ael.Invariant("mir_pgo_fail_closed") {
 
 ael.Invariant("wasmtime_sandbox_and_zero_leak") {
     title = "Wasmtime sandbox capability isolation and zero RC leak"
-    statement = "The Wasmtime host enforces fuel limits and import allow-lists for check plugins and verifies live_allocations returns to zero across Core and Component invocations."
+    statement = "The Wasmtime host enforces fuel limits and import allow-lists for check plugins and verifies live_allocations returns to zero after each plugin invocation that exports the counter."
     category = "security"
     scope = [ref.component("tky_wasmtime_host")]
 }
@@ -189,8 +189,8 @@ ael.Interface("tky_optional_bridge_abi") {
 }
 
 ael.Interface("tky_wasmtime_abi") {
-    title = "Wasmtime Host Runner and Plugin Sandbox ABI"
-    statement = "Wasmtime execution C-ABI and check plugin sandbox. The compiler bootstraps through the WASI Command with upstream Wasmtime."
+    title = "Wasmtime Check Plugin ABI"
+    statement = "Check plugin evaluation and module cache C ABI. The compiler bootstraps through the WASI Command with upstream Wasmtime."
     mechanism = "api"
     preserves = [ref.invariant("wasmtime_sandbox_and_zero_leak")]
 }
@@ -237,8 +237,8 @@ ael.Component("tky_optional_bridges") {
 }
 
 ael.Component("tky_wasmtime_host") {
-    title = "Wasmtime Host Runner & Sandbox"
-    statement = "Provides internal Wasmtime embedding and sandboxed Core Wasm check plugins. CLI component execution uses upstream wasmtime and JSPI execution uses Node.js."
+    title = "Wasmtime Check Plugin Sandbox"
+    statement = "Provides internal Wasmtime 51 Component Model embedding with bindgen! zero-runtime-import sandboxing, raw binary transfer, and reusable plugin sessions matching toolchain/wit/check-plugin.wit and std/check_plugin. CLI component execution uses upstream wasmtime and JSPI execution uses Node.js."
     implements = [ref.interface("tky_wasmtime_abi")]
     preserves = [ref.invariant("wasmtime_sandbox_and_zero_leak")]
 }
@@ -542,18 +542,23 @@ impl.Bind(ref.invariant("mir_pgo_fail_closed")) {
 
 impl.Bind(ref.component("tky_wasmtime_host")) {
     owns = [
-        impl.glob("toolchain/crates/tky-wasmtime-bridge/**", "Wasmtime 51 Core/Component host runner and check plugin sandbox"),
+        impl.glob("toolchain/compiler/wasm_runner/**", "Check plugin capability"),
+        impl.glob("toolchain/compiler/wasm_runner_native/**", "Check plugin native adapter"),
+        impl.glob("toolchain/compiler/wasm_runner_host/**", "Check plugin host adapter"),
+        impl.glob("toolchain/crates/tky-wasmtime-bridge/**", "Wasmtime 51 check plugin sandbox"),
     ]
     code = [
+        impl.file("toolchain/wit/check-plugin.wit", "Canonical WIT world contract for check plugins"),
+        impl.file("toolchain/std/check_plugin/check_plugin.tky", "Standard check plugin SDK and TKAR v1 ast-arena cursor"),
         impl.file("toolchain/crates/tky-wasmtime-bridge/include/tky_wasmtime_bridge.h", "Wasmtime bridge C-ABI header"),
-        impl.file("toolchain/crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime Core/Component runner and check plugin sandbox"),
-        impl.file("toolchain/compiler/wasm_runner/wasm_runner.tky", "WasmRunner capability interface"),
+        impl.file("toolchain/crates/tky-wasmtime-bridge/src/lib.rs", "Session lifecycle, raw transfer binary frames, and component cache C ABI"),
+        impl.file("toolchain/compiler/wasm_runner/wasm_runner.tky", "WasmRunner session capability interface"),
         impl.file("toolchain/compiler/wasm_runner_native/wasm_runner_native.tky", "Native Wasmtime WasmRunner layer"),
         impl.file("toolchain/compiler/wasm_runner_host/wasm_runner_host.tky", "Wasm-hosted WasmRunner layer"),
-        impl.file("toolchain/compiler/check_plugin/wasm_sandbox.tky", "Check plugin Wasm sandbox policy"),
+        impl.file("toolchain/compiler/check_plugin/wasm_sandbox.tky", "Check plugin Wasm Component Model sandbox policy"),
     ]
     verified_by = [
-        impl.file("toolchain/crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime async interleaving, sandbox allow-list, and Component zero-leak tests"),
+        impl.file("toolchain/crates/tky-wasmtime-bridge/src/lib.rs", "Plugin import, memory, table and cache tests"),
         impl.file("toolchain/compiler/pkg/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm two-target matrix specification"),
         impl.file("toolchain/std/wasm/wasm_test.tky", "@wasm stdlib unit tests"),
     ]
@@ -561,7 +566,8 @@ impl.Bind(ref.component("tky_wasmtime_host")) {
 
 impl.Bind(ref.invariant("wasmtime_sandbox_and_zero_leak")) {
     verified_by = [
-        impl.file("toolchain/crates/tky-wasmtime-bridge/src/lib.rs", "Wasmtime sandbox import rejection and zero-leak unit tests"),
+        impl.file("toolchain/crates/tky-wasmtime-bridge/src/plugin_sandbox.rs", "Plugin fuel and allocation leak tests"),
+        impl.file("toolchain/crates/tky-wasmtime-bridge/src/lib.rs", "Sandbox import and store limit tests"),
         impl.file("toolchain/compiler/pkg/compiler_wasm_target_matrix.fsl", "FSL 5 Wasm target exclusivity model"),
         impl.file("toolchain/std/wasm/wasm_test.tky", "@wasm unit tests"),
     ]

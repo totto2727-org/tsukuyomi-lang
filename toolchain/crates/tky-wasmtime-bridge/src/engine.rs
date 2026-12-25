@@ -1,22 +1,24 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-use wasmtime::{Config, Engine, Module};
+use wasmtime::component::InstancePre;
+use wasmtime::{Config, Engine};
 
-pub const DEFAULT_FUEL_YIELD_INTERVAL: u64 = 10_000;
+use crate::plugin_sandbox::PluginHostState;
+
 pub const DEFAULT_PLUGIN_FUEL_LIMIT: u64 = 100_000_000;
-pub const DEFAULT_CORE_FUEL_LIMIT: u64 = u64::MAX / 2;
+pub const MAX_CACHED_COMPONENTS: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    SandboxViolation,
-    CompileError,
-    RuntimeTrap,
-    AllocationLeak,
-    HostUnavailable,
-    InvalidInput,
-    IoFailure,
+    SandboxViolation = 0,
+    CompileError = 1,
+    RuntimeTrap = 2,
+    AllocationLeak = 3,
+    HostUnavailable = 4,
+    InvalidInput = 5,
+    IoFailure = 6,
 }
 
 impl ErrorKind {
@@ -30,6 +32,10 @@ impl ErrorKind {
             Self::InvalidInput => "invalid_input",
             Self::IoFailure => "io_failure",
         }
+    }
+
+    pub fn as_byte(self) -> u8 {
+        self as u8
     }
 }
 
@@ -88,14 +94,14 @@ pub fn build_engine() -> Result<Engine, BridgeError> {
     config.wasm_component_model(true);
     config.consume_fuel(true);
     config.max_wasm_stack(16 * 1024 * 1024);
-    config.async_stack_size(32 * 1024 * 1024);
+    // Wasmtime 51 checks `max_wasm_stack <= async_stack_size` even without the `async` feature.
+    config.async_stack_size(16 * 1024 * 1024);
     Engine::new(&config).map_err(|e| BridgeError::compile_error(format!("engine init failed: {e}")))
 }
 
 pub fn compute_sha256(bytes: &[u8]) -> [u8; 32] {
-    tky_crypto_bridge::dispatch(1, bytes, &[], &[], 0)
-        .try_into()
-        .expect("SHA-256 provider must return 32 bytes")
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
 }
 
 pub fn sha256_hex(digest: &[u8; 32]) -> String {
@@ -108,26 +114,28 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
     out
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
-    pub ok: bool,
-    pub entries: usize,
+    pub entries: u64,
     pub hits: u64,
     pub misses: u64,
 }
 
-const MAX_CACHED_MODULES: usize = 32;
+pub struct CachedComponent {
+    pub instance_pre: InstancePre<PluginHostState>,
+    pub sha256_hex: String,
+}
 
-pub struct ModuleCache {
-    modules: VecDeque<([u8; 32], Module)>,
+pub struct ComponentCache {
+    components: VecDeque<([u8; 32], Arc<CachedComponent>)>,
     hits: u64,
     misses: u64,
 }
 
-impl ModuleCache {
+impl ComponentCache {
     pub fn new() -> Self {
         Self {
-            modules: VecDeque::new(),
+            components: VecDeque::new(),
             hits: 0,
             misses: 0,
         }
@@ -137,79 +145,151 @@ impl ModuleCache {
         &mut self,
         engine: &Engine,
         bytes: &[u8],
-    ) -> Result<(Module, [u8; 32], bool), BridgeError> {
+        compile: impl FnOnce(&Engine, &[u8], [u8; 32]) -> Result<CachedComponent, BridgeError>,
+    ) -> Result<(Arc<CachedComponent>, bool), BridgeError> {
         let key = compute_sha256(bytes);
-        if let Some(index) = self.modules.iter().position(|(digest, _)| digest == &key)
-            && let Some((_, module)) = self.modules.remove(index)
+        if let Some(index) = self
+            .components
+            .iter()
+            .position(|(digest, _)| digest == &key)
+            && let Some((_, cached)) = self.components.remove(index)
         {
-            self.modules.push_back((key, module.clone()));
+            self.components.push_back((key, Arc::clone(&cached)));
             self.hits = self.hits.saturating_add(1);
-            return Ok((module, key, true));
+            return Ok((cached, true));
         }
-        let module = Module::new(engine, bytes).map_err(|e| {
-            BridgeError::compile_error(format!("failed to compile wasm module: {e}"))
-        })?;
         self.misses = self.misses.saturating_add(1);
-        if self.modules.len() == MAX_CACHED_MODULES {
-            self.modules.pop_front();
+        let cached = Arc::new(compile(engine, bytes, key)?);
+        if self.components.len() == MAX_CACHED_COMPONENTS {
+            self.components.pop_front();
         }
-        self.modules.push_back((key, module.clone()));
-        Ok((module, key, false))
+        self.components.push_back((key, Arc::clone(&cached)));
+        Ok((cached, false))
     }
 
     pub fn stats(&self) -> CacheStats {
         CacheStats {
-            ok: true,
-            entries: self.modules.len(),
+            entries: u64::try_from(self.components.len()).unwrap_or(u64::MAX),
             hits: self.hits,
             misses: self.misses,
         }
     }
 
     pub fn clear(&mut self) -> usize {
-        let count = self.modules.len();
-        self.modules.clear();
+        let count = self.components.len();
+        self.components.clear();
         count
     }
 }
 
-impl Default for ModuleCache {
+impl Default for ComponentCache {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub fn build_tokio_runtime() -> Result<tokio::runtime::Runtime, BridgeError> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(|e| {
-            BridgeError::new(
-                ErrorKind::HostUnavailable,
-                format!("tokio runtime init failed: {e}"),
-            )
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_sandbox::compile_component_for_cache;
+
+    fn minimal_component_wat(index: usize) -> String {
+        format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                  i32.const 1024)
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (i32.store (i32.const 0) (i32.const 0))
+                  (i32.store (i32.const 4) (i32.const 0))
+                  (i32.const {index}))
+              )
+              (core instance $i (instantiate $m))
+              (type $severity-def (enum "error" "warning" "info"))
+              (export $severity "severity" (type $severity-def))
+              (type $text-edit-def (record
+                (field "start-line" s64)
+                (field "start-col" s64)
+                (field "end-line" s64)
+                (field "end-col" s64)
+                (field "replacement" string)))
+              (export $text-edit "text-edit" (type $text-edit-def))
+              (type $diagnostic-def (record
+                (field "line" s64)
+                (field "col" s64)
+                (field "end-line" s64)
+                (field "end-col" s64)
+                (field "code" string)
+                (field "severity" $severity)
+                (field "message" string)
+                (field "fix" (option $text-edit))))
+              (export $diagnostic "diagnostic" (type $diagnostic-def))
+              (type $check-input-def (record
+                (field "file" string)
+                (field "source" (list u8))
+                (field "ast-arena" (list u8))))
+              (export $check-input "check-input" (type $check-input-def))
+              (type $diag-list (list $diagnostic))
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check")
+                  (memory (core memory $i "memory"))
+                  (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
+            )
+            "#
+        )
+    }
 
     #[test]
-    fn cache_evicts_least_recently_used_module() -> Result<(), BridgeError> {
+    fn error_kind_wire_bytes_are_stable() {
+        assert_eq!(ErrorKind::SandboxViolation.as_byte(), 0);
+        assert_eq!(ErrorKind::CompileError.as_byte(), 1);
+        assert_eq!(ErrorKind::RuntimeTrap.as_byte(), 2);
+        assert_eq!(ErrorKind::AllocationLeak.as_byte(), 3);
+        assert_eq!(ErrorKind::HostUnavailable.as_byte(), 4);
+        assert_eq!(ErrorKind::InvalidInput.as_byte(), 5);
+        assert_eq!(ErrorKind::IoFailure.as_byte(), 6);
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used_component() -> Result<(), BridgeError> {
         let _compilation = crate::tests::concurrent_compilation();
         let engine = build_engine()?;
-        let mut cache = ModuleCache::new();
-        let source = |i| format!("(module $m{i})");
-        for i in 0..MAX_CACHED_MODULES {
-            assert!(!cache.get_or_compile(&engine, source(i).as_bytes())?.2);
+        let mut cache = ComponentCache::new();
+        let source = minimal_component_wat;
+        for i in 0..MAX_CACHED_COMPONENTS {
+            let wat = source(i);
+            let (_, hit) =
+                cache.get_or_compile(&engine, wat.as_bytes(), compile_component_for_cache)?;
+            assert!(!hit);
         }
-        assert!(cache.get_or_compile(&engine, source(0).as_bytes())?.2);
-        cache.get_or_compile(&engine, source(MAX_CACHED_MODULES).as_bytes())?;
-        assert!(cache.get_or_compile(&engine, source(0).as_bytes())?.2);
-        assert!(!cache.get_or_compile(&engine, source(1).as_bytes())?.2);
-        assert_eq!(cache.stats().entries, MAX_CACHED_MODULES);
-        assert_eq!(cache.clear(), MAX_CACHED_MODULES);
+        let wat0 = source(0);
+        let (_, hit0) =
+            cache.get_or_compile(&engine, wat0.as_bytes(), compile_component_for_cache)?;
+        assert!(hit0);
+
+        let wat_new = source(MAX_CACHED_COMPONENTS);
+        let (_, hit_new) =
+            cache.get_or_compile(&engine, wat_new.as_bytes(), compile_component_for_cache)?;
+        assert!(!hit_new);
+
+        let (_, hit0_again) =
+            cache.get_or_compile(&engine, wat0.as_bytes(), compile_component_for_cache)?;
+        assert!(hit0_again);
+
+        let wat1 = source(1);
+        let (_, hit1) =
+            cache.get_or_compile(&engine, wat1.as_bytes(), compile_component_for_cache)?;
+        assert!(!hit1);
+
+        let stats = cache.stats();
+        assert_eq!(stats.entries, MAX_CACHED_COMPONENTS as u64);
+        assert_eq!(stats.hits, 2);
+        assert_eq!(stats.misses, (MAX_CACHED_COMPONENTS + 2) as u64);
+        assert_eq!(cache.clear(), MAX_CACHED_COMPONENTS);
+        assert_eq!(cache.stats().entries, 0);
         Ok(())
     }
 }

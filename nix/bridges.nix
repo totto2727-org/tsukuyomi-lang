@@ -21,7 +21,8 @@ let
     let
       runtime = name == "tky-runtime";
       embedded = name == "tky-ibex-bridge";
-      awsLc = name == "tky-unkernel-bridge" || name == "tky-tls-bridge" || name == "tky-crypto-bridge" || name == "tky-wasmtime-bridge";
+      wasmtimeBridge = name == "tky-wasmtime-bridge";
+      awsLc = name == "tky-unkernel-bridge" || name == "tky-tls-bridge" || name == "tky-crypto-bridge";
       dir = if name == "rust_helper" then ../examples/advanced_demo/rust_helper else crate name;
       prefix = lib.optionalString runtime "crates/${name}/";
     in
@@ -53,18 +54,23 @@ let
       preBuild =
         lib.optionalString awsLc "unset AWS_LC_SYS_USE_SYSTEM"
         + lib.optionalString (name == "tky-sqlite-bridge") "unset LIBSQLITE3_SYS_USE_PKG_CONFIG";
-      postPatch = lib.optionalString (name == "tky-wasmtime-bridge") ''
-        cp -R ${lib.cleanSource ../toolchain/crates/tky-crypto-bridge} ../tky-crypto-bridge
-      '' + lib.optionalString embedded ''
-        cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
-        chmod -R u+w runtime
-        substituteInPlace runtime/Cargo.toml \
-          --replace-fail 'version.workspace = true' 'version = "0.3.0"' \
-          --replace-fail 'edition.workspace = true' 'edition = "2021"'
-        substituteInPlace Cargo.toml \
-          --replace-fail '../../_build/ibex' '${ibex}' \
-          --replace-fail '../tky-runtime' './runtime'
-      '';
+      postPatch =
+        lib.optionalString embedded ''
+          cp -R ${lib.cleanSource ../toolchain/crates/tky-runtime} ./runtime
+          chmod -R u+w runtime
+          substituteInPlace runtime/Cargo.toml \
+            --replace-fail 'version.workspace = true' 'version = "0.3.0"' \
+            --replace-fail 'edition.workspace = true' 'edition = "2021"'
+          substituteInPlace Cargo.toml \
+            --replace-fail '../../_build/ibex' '${ibex}' \
+            --replace-fail '../tky-runtime' './runtime'
+        ''
+        + lib.optionalString wasmtimeBridge ''
+          mkdir -p wit
+          cp ${../toolchain/wit/check-plugin.wit} wit/check-plugin.wit
+          substituteInPlace src/plugin_sandbox.rs \
+            --replace-fail '../../wit/check-plugin.wit' 'wit/check-plugin.wit'
+        '';
       cargoBuildFlags = [
         "-p"
         name

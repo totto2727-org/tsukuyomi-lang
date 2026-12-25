@@ -1,33 +1,35 @@
-pub mod component_runner;
-pub mod core_runner;
-pub mod engine;
-pub mod plugin_sandbox;
-pub mod tky_abi;
+mod engine;
+mod plugin_sandbox;
 
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use serde::Serialize;
 use wasmtime::Engine;
 
-use crate::component_runner::ComponentRunResponse;
-use crate::core_runner::CoreRunResponse;
-use crate::engine::{BridgeError, CacheStats, ModuleCache, build_engine};
-use crate::plugin_sandbox::CheckPluginResponse;
+pub use crate::engine::ErrorKind;
+use crate::engine::{BridgeError, CacheStats, ComponentCache, build_engine};
+use crate::plugin_sandbox::{Diagnostic, EvalResponse, PluginSession, Severity};
+
+const STATUS_OK: i32 = 1;
+const STATUS_ERR: i32 = 0;
+const STATUS_INVALID_OUT: i32 = -1;
+
+const MAX_DIAG_COUNT: usize = 65_536;
+const MAX_OUTPUT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+type SessionTable = HashMap<i64, Arc<Mutex<PluginSession>>>;
 
 static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
-static MODULE_CACHE: OnceLock<Mutex<ModuleCache>> = OnceLock::new();
+static COMPONENT_CACHE: OnceLock<Mutex<ComponentCache>> = OnceLock::new();
+static SESSION_TABLE: OnceLock<Mutex<SessionTable>> = OnceLock::new();
+static NEXT_SESSION_ID: AtomicI64 = AtomicI64::new(1);
 
 thread_local! {
-    static LAST_JSON: RefCell<CString> = RefCell::new(CString::default());
-}
-
-#[derive(Serialize)]
-struct ErrEnvelope<'a> {
-    ok: bool,
-    error_kind: &'a str,
-    message: &'a str,
+    static LAST_BIN: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
 }
 
 fn global_engine() -> Result<&'static Engine, BridgeError> {
@@ -36,36 +38,32 @@ fn global_engine() -> Result<&'static Engine, BridgeError> {
         .map_err(|msg| BridgeError::compile_error(msg.clone()))
 }
 
-fn global_cache() -> &'static Mutex<ModuleCache> {
-    MODULE_CACHE.get_or_init(|| Mutex::new(ModuleCache::new()))
+fn global_cache() -> &'static Mutex<ComponentCache> {
+    COMPONENT_CACHE.get_or_init(|| Mutex::new(ComponentCache::new()))
 }
 
-fn serialize_json<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| {
-        r#"{"ok":false,"error_kind":"runtime_trap","message":"JSON serialization failed"}"#
-            .to_string()
-    })
+fn global_sessions() -> &'static Mutex<SessionTable> {
+    SESSION_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn error_json(err: &BridgeError) -> String {
-    serialize_json(&ErrEnvelope {
-        ok: false,
-        error_kind: err.kind.as_code(),
-        message: &err.message,
-    })
+fn alloc_session_handle(session: PluginSession) -> Result<i64, BridgeError> {
+    let handle = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    if handle <= 0 {
+        return Err(BridgeError::runtime_trap("session handle space exhausted"));
+    }
+    let mut table = global_sessions()
+        .lock()
+        .map_err(|_| BridgeError::runtime_trap("session table mutex is poisoned"))?;
+    table.insert(handle, Arc::new(Mutex::new(session)));
+    Ok(handle)
 }
 
-fn store_tls_json(json: String) -> *const c_char {
-    let sanitized = if json.as_bytes().contains(&0) {
-        json.replace('\0', "\\u0000")
-    } else {
-        json
-    };
-    let cstr = CString::new(sanitized).unwrap_or_default();
-    LAST_JSON.with(|slot| {
-        let mut buf = slot.borrow_mut();
-        *buf = cstr;
-        buf.as_ptr()
+fn get_session(handle: i64) -> Result<Arc<Mutex<PluginSession>>, BridgeError> {
+    let table = global_sessions()
+        .lock()
+        .map_err(|_| BridgeError::runtime_trap("session table mutex is poisoned"))?;
+    table.get(&handle).cloned().ok_or_else(|| {
+        BridgeError::invalid_input(format!("unknown plugin session handle {handle}"))
     })
 }
 
@@ -80,213 +78,290 @@ unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, Bri
         .map_err(|e| BridgeError::invalid_input(format!("{name} is not valid UTF-8: {e}")))
 }
 
-fn parse_string_args_json(raw: &str) -> Result<Vec<String>, BridgeError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
+unsafe fn slice_from_raw<'a>(
+    ptr: *const u8,
+    len: usize,
+    name: &str,
+) -> Result<&'a [u8], BridgeError> {
+    if len == 0 {
+        return Ok(&[]);
     }
-    serde_json::from_str::<Vec<String>>(trimmed)
-        .map_err(|e| BridgeError::invalid_input(format!("invalid args_json: {e}")))
+    if ptr.is_null() {
+        return Err(BridgeError::invalid_input(format!(
+            "{name} pointer is null with non-zero length {len}"
+        )));
+    }
+    if len > MAX_INPUT_BYTES {
+        return Err(BridgeError::invalid_input(format!(
+            "{name} exceeds maximum length ({MAX_INPUT_BYTES})"
+        )));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-pub fn eval_check_plugin(
-    wasm_path: &str,
-    input_json: &str,
-    fuel_limit: i64,
-) -> Result<CheckPluginResponse, BridgeError> {
-    let engine = global_engine()?;
-    plugin_sandbox::eval_check_plugin(engine, global_cache(), wasm_path, input_json, fuel_limit)
+fn push_bytes_u32(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BridgeError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| BridgeError::runtime_trap("output frame field exceeds u32 length"))?;
+    let next = out
+        .len()
+        .checked_add(4)
+        .and_then(|n| n.checked_add(bytes.len()))
+        .ok_or_else(|| BridgeError::runtime_trap("output frame size overflow"))?;
+    if next > MAX_OUTPUT_FRAME_BYTES {
+        return Err(BridgeError::runtime_trap(format!(
+            "output frame exceeds maximum size ({MAX_OUTPUT_FRAME_BYTES} bytes)"
+        )));
+    }
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
-pub fn run_core_module(
-    wasm_path: &str,
-    entry: &str,
-    args: Vec<String>,
-    fuel_yield_interval: i64,
-    capture_stdio: bool,
-) -> Result<CoreRunResponse, BridgeError> {
-    run_core_module_with_memory_limit(
-        wasm_path,
-        entry,
-        args,
-        fuel_yield_interval,
-        capture_stdio,
-        core_runner::resolve_core_max_memory_bytes(core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES),
-    )
+fn ensure_frame_capacity(out: &[u8], extra: usize) -> Result<(), BridgeError> {
+    let next = out
+        .len()
+        .checked_add(extra)
+        .ok_or_else(|| BridgeError::runtime_trap("output frame size overflow"))?;
+    if next > MAX_OUTPUT_FRAME_BYTES {
+        return Err(BridgeError::runtime_trap(format!(
+            "output frame exceeds maximum size ({MAX_OUTPUT_FRAME_BYTES} bytes)"
+        )));
+    }
+    Ok(())
 }
 
-pub fn run_core_module_with_memory_limit(
-    wasm_path: &str,
-    entry: &str,
-    args: Vec<String>,
-    fuel_yield_interval: i64,
-    capture_stdio: bool,
-    max_memory_bytes: usize,
-) -> Result<CoreRunResponse, BridgeError> {
-    let engine = global_engine()?;
-    core_runner::run_core_module_with_memory_limit(
-        engine,
-        wasm_path,
-        entry,
-        args,
-        fuel_yield_interval,
-        capture_stdio,
-        max_memory_bytes,
-    )
+fn write_err_frame(out: &mut Vec<u8>, err: &BridgeError) {
+    out.clear();
+    out.push(0);
+    out.push(err.kind.as_byte());
+    let max_msg = MAX_OUTPUT_FRAME_BYTES.saturating_sub(6);
+    let msg = err.message.as_bytes();
+    let len = msg.len().min(max_msg).min(u32::MAX as usize);
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&msg[..len]);
 }
 
-pub fn run_component(
-    wasm_path: &str,
-    invoke: &str,
-    args: Vec<String>,
-) -> Result<ComponentRunResponse, BridgeError> {
-    let engine = global_engine()?;
-    component_runner::run_component(engine, wasm_path, invoke, args)
+fn severity_to_byte(sev: Severity) -> u8 {
+    match sev {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        Severity::Info => 2,
+    }
 }
 
-pub fn cache_stats() -> Result<CacheStats, BridgeError> {
+fn write_open_ok_frame(
+    out: &mut Vec<u8>,
+    handle: i64,
+    cache_hit: bool,
+    sha256_hex: &str,
+) -> Result<(), BridgeError> {
+    out.clear();
+    ensure_frame_capacity(out, 1 + 8 + 1)?;
+    out.push(1);
+    out.extend_from_slice(&handle.to_le_bytes());
+    out.push(u8::from(cache_hit));
+    push_bytes_u32(out, sha256_hex.as_bytes())
+}
+
+fn write_diagnostic(out: &mut Vec<u8>, diag: &Diagnostic) -> Result<(), BridgeError> {
+    ensure_frame_capacity(out, 8 * 4 + 1)?;
+    out.extend_from_slice(&diag.line.to_le_bytes());
+    out.extend_from_slice(&diag.col.to_le_bytes());
+    out.extend_from_slice(&diag.end_line.to_le_bytes());
+    out.extend_from_slice(&diag.end_col.to_le_bytes());
+    out.push(severity_to_byte(diag.severity));
+    push_bytes_u32(out, diag.code.as_bytes())?;
+    push_bytes_u32(out, diag.message.as_bytes())?;
+    match &diag.fix {
+        None => {
+            ensure_frame_capacity(out, 1)?;
+            out.push(0);
+        }
+        Some(edit) => {
+            ensure_frame_capacity(out, 1 + 8 * 4)?;
+            out.push(1);
+            out.extend_from_slice(&edit.start_line.to_le_bytes());
+            out.extend_from_slice(&edit.start_col.to_le_bytes());
+            out.extend_from_slice(&edit.end_line.to_le_bytes());
+            out.extend_from_slice(&edit.end_col.to_le_bytes());
+            push_bytes_u32(out, edit.replacement.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn write_eval_ok_frame(out: &mut Vec<u8>, resp: &EvalResponse) -> Result<(), BridgeError> {
+    if resp.diagnostics.len() > MAX_DIAG_COUNT {
+        return Err(BridgeError::runtime_trap(format!(
+            "plugin returned {} diagnostics, exceeding limit ({MAX_DIAG_COUNT})",
+            resp.diagnostics.len()
+        )));
+    }
+    out.clear();
+    ensure_frame_capacity(out, 1 + 8 + 8 + 8 + 4)?;
+    out.push(1);
+    out.extend_from_slice(&resp.elapsed_us.to_le_bytes());
+    out.extend_from_slice(&resp.live_allocations.to_le_bytes());
+    out.extend_from_slice(&resp.eval_count.to_le_bytes());
+    out.extend_from_slice(&(resp.diagnostics.len() as u32).to_le_bytes());
+    for diag in &resp.diagnostics {
+        write_diagnostic(out, diag)?;
+    }
+    Ok(())
+}
+
+fn write_cache_stats_ok_frame(out: &mut Vec<u8>, stats: CacheStats) {
+    out.clear();
+    out.push(1);
+    out.extend_from_slice(&stats.entries.to_le_bytes());
+    out.extend_from_slice(&stats.hits.to_le_bytes());
+    out.extend_from_slice(&stats.misses.to_le_bytes());
+}
+
+unsafe fn finish_bin_frame<T>(
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+    result: Result<T, BridgeError>,
+    encode: impl FnOnce(&mut Vec<u8>, T) -> Result<(), BridgeError>,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return STATUS_INVALID_OUT;
+    }
+    let mut status = STATUS_ERR;
+    LAST_BIN.with_borrow_mut(|buf| {
+        match result {
+            Ok(value) => match encode(buf, value) {
+                Ok(()) => {
+                    status = STATUS_OK;
+                }
+                Err(err) => {
+                    write_err_frame(buf, &err);
+                    status = STATUS_ERR;
+                }
+            },
+            Err(err) => {
+                write_err_frame(buf, &err);
+                status = STATUS_ERR;
+            }
+        }
+        unsafe {
+            out_ptr.write(buf.as_ptr());
+            out_len.write(buf.len());
+        }
+    });
+    status
+}
+
+fn cache_stats() -> Result<CacheStats, BridgeError> {
     let guard = global_cache()
         .lock()
-        .map_err(|_| BridgeError::runtime_trap("module cache mutex is poisoned"))?;
+        .map_err(|_| BridgeError::runtime_trap("component cache mutex is poisoned"))?;
     Ok(guard.stats())
 }
 
-pub fn cache_clear() -> Result<usize, BridgeError> {
+fn cache_clear() -> Result<usize, BridgeError> {
     let mut guard = global_cache()
         .lock()
-        .map_err(|_| BridgeError::runtime_trap("module cache mutex is poisoned"))?;
+        .map_err(|_| BridgeError::runtime_trap("component cache mutex is poisoned"))?;
     Ok(guard.clear())
 }
 
-/// Evaluate a zero-I/O sandboxed `tky check` plugin using the process-wide SHA-256 module cache.
+/// Open a reusable, zero-import sandboxed Wasm Component Model check plugin session.
 ///
 /// # Safety
-/// `wasm_path` and `input_json` must be null or valid NUL-terminated UTF-8 strings. The returned
-/// pointer stays valid until the next TLS-envelope call on the same thread.
+/// `wasm_path` must be null or a valid NUL-terminated UTF-8 string. `out_ptr` and `out_len` must
+/// be valid writable pointers. The returned slice stays valid on the calling thread until the next
+/// binary-frame call on the same thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_wasmtime_eval_check_plugin_cstr(
+pub unsafe extern "C" fn tky_wasmtime_plugin_open(
     wasm_path: *const c_char,
-    input_json: *const c_char,
     fuel_limit: i64,
-) -> *const c_char {
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
     let result = (|| {
         let path = unsafe { cstr_to_str(wasm_path, "wasm_path") }?;
-        let input = if input_json.is_null() {
-            "{}"
-        } else {
-            unsafe { cstr_to_str(input_json, "input_json") }?
-        };
-        eval_check_plugin(path, input, fuel_limit)
+        let engine = global_engine()?;
+        let session = plugin_sandbox::open_session(engine, global_cache(), path, fuel_limit)?;
+        let cache_hit = session.cache_hit;
+        let sha256_hex = session.module_sha256.clone();
+        let handle = alloc_session_handle(session)?;
+        Ok((handle, cache_hit, sha256_hex))
     })();
-    match result {
-        Ok(resp) => store_tls_json(serialize_json(&resp)),
-        Err(err) => store_tls_json(error_json(&err)),
+    unsafe {
+        finish_bin_frame(out_ptr, out_len, result, |buf, (handle, hit, sha)| {
+            write_open_ok_frame(buf, handle, hit, &sha)
+        })
     }
 }
 
-/// Run a Core Wasm module on the async Wasmtime runtime (with fuel auto-yield and no JSPI).
+/// Evaluate an open Wasm Component Model check plugin session with raw binary slices.
 ///
 /// # Safety
-/// `wasm_path`, `entry`, and `args_json` must be null or valid NUL-terminated UTF-8 strings. The
-/// returned pointer stays valid until the next TLS-envelope call on the same thread.
+/// Each `*_ptr` must be readable for its corresponding `*_len` bytes when `*_len > 0`. `out_ptr`
+/// and `out_len` must be valid writable pointers. The returned slice stays valid on the calling
+/// thread until the next binary-frame call on the same thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_wasmtime_run_core_cstr(
-    wasm_path: *const c_char,
-    entry: *const c_char,
-    args_json: *const c_char,
-    fuel_yield_interval: i64,
-    capture_stdio: i64,
-) -> *const c_char {
+pub unsafe extern "C" fn tky_wasmtime_plugin_eval(
+    session_handle: i64,
+    file_ptr: *const u8,
+    file_len: usize,
+    source_ptr: *const u8,
+    source_len: usize,
+    ast_arena_ptr: *const u8,
+    ast_arena_len: usize,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
     let result = (|| {
-        let path = unsafe { cstr_to_str(wasm_path, "wasm_path") }?;
-        let entry_name = if entry.is_null() {
-            ""
-        } else {
-            unsafe { cstr_to_str(entry, "entry") }?
-        };
-        let args = if args_json.is_null() {
-            Vec::new()
-        } else {
-            parse_string_args_json(unsafe { cstr_to_str(args_json, "args_json") }?)?
-        };
-        run_core_module_with_memory_limit(
-            path,
-            entry_name,
-            args,
-            fuel_yield_interval,
-            capture_stdio != 0,
-            core_runner::resolve_core_max_memory_bytes(core_runner::WASM_COMPILER_MAX_MEMORY_BYTES),
-        )
+        let file = unsafe { slice_from_raw(file_ptr, file_len, "file") }?;
+        let source = unsafe { slice_from_raw(source_ptr, source_len, "source") }?;
+        let ast_arena = unsafe { slice_from_raw(ast_arena_ptr, ast_arena_len, "ast_arena") }?;
+        let session_arc = get_session(session_handle)?;
+        let mut session = session_arc
+            .lock()
+            .map_err(|_| BridgeError::runtime_trap("plugin session mutex is poisoned"))?;
+        plugin_sandbox::eval_session(&mut session, file, source, ast_arena)
     })();
-    match result {
-        Ok(resp) => store_tls_json(serialize_json(&resp)),
-        Err(err) => store_tls_json(error_json(&err)),
+    unsafe {
+        finish_bin_frame(out_ptr, out_len, result, |buf, resp| {
+            write_eval_ok_frame(buf, &resp)
+        })
     }
 }
 
-/// Run a WebAssembly Component Model module with WASI 0.2 support and Canonical ABI `post_return`.
+/// Close and drop an open plugin session.
+///
+/// Returns `1` if closed, `0` if the handle was unknown, or `-1` if the session table lock is
+/// poisoned.
+#[unsafe(no_mangle)]
+pub extern "C" fn tky_wasmtime_plugin_close(session_handle: i64) -> i64 {
+    match global_sessions().lock() {
+        Ok(mut table) => i64::from(table.remove(&session_handle).is_some()),
+        Err(_) => -1,
+    }
+}
+
+/// Return hit/miss/entry statistics for the compiled component cache as a binary frame.
 ///
 /// # Safety
-/// `wasm_path`, `invoke`, and `args_json` must be null or valid NUL-terminated UTF-8 strings. The
-/// returned pointer stays valid until the next TLS-envelope call on the same thread.
+/// `out_ptr` and `out_len` must be valid writable pointers. The returned slice stays valid on the
+/// calling thread until the next binary-frame call on the same thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_wasmtime_run_component_cstr(
-    wasm_path: *const c_char,
-    invoke: *const c_char,
-    args_json: *const c_char,
-) -> *const c_char {
-    let result = (|| {
-        let path = unsafe { cstr_to_str(wasm_path, "wasm_path") }?;
-        let invoke_expr = if invoke.is_null() {
-            ""
-        } else {
-            unsafe { cstr_to_str(invoke, "invoke") }?
-        };
-        let raw = if args_json.is_null() {
-            "[]"
-        } else {
-            unsafe { cstr_to_str(args_json, "args_json") }?
-        };
-        if raw.trim_start().starts_with('{') {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct ComponentArgs {
-                wasi: Vec<String>,
-                wave: Vec<String>,
-            }
-            let args: ComponentArgs = serde_json::from_str(raw).map_err(|e| {
-                BridgeError::invalid_input(format!("invalid component arguments: {e}"))
-            })?;
-            component_runner::run_component_fields(
-                global_engine()?,
-                path,
-                invoke_expr,
-                args.wasi,
-                Some(args.wave),
-            )
-        } else {
-            run_component(path, invoke_expr, parse_string_args_json(raw)?)
-        }
-    })();
-    match result {
-        Ok(resp) => store_tls_json(serialize_json(&resp)),
-        Err(err) => store_tls_json(error_json(&err)),
+pub unsafe extern "C" fn tky_wasmtime_cache_stats_bin(
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> i32 {
+    let result = cache_stats();
+    unsafe {
+        finish_bin_frame(out_ptr, out_len, result, |buf, stats| {
+            write_cache_stats_ok_frame(buf, stats);
+            Ok(())
+        })
     }
 }
 
-/// Return cache hit/miss statistics for the compiled plugin module cache as JSON.
-///
-/// # Safety
-/// The returned pointer stays valid until the next TLS-envelope call on the same thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_wasmtime_cache_stats_cstr() -> *const c_char {
-    match cache_stats() {
-        Ok(stats) => store_tls_json(serialize_json(&stats)),
-        Err(err) => store_tls_json(error_json(&err)),
-    }
-}
-
-/// Clear the process-wide compiled plugin module cache and return the number of evicted entries.
+/// Clear the process-wide compiled component cache and return the number of evicted entries.
 #[unsafe(no_mangle)]
 pub extern "C" fn tky_wasmtime_cache_clear() -> i64 {
     cache_clear()
@@ -294,33 +369,16 @@ pub extern "C" fn tky_wasmtime_cache_clear() -> i64 {
         .unwrap_or(-1)
 }
 
-/// Free a heap-allocated C string previously allocated by this crate. Passing null is a no-op.
-///
-/// # Safety
-/// `ptr` must be null or a valid pointer allocated via `CString::into_raw` and not yet freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tky_wasmtime_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            drop(CString::from_raw(ptr));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    use std::ffi::CString;
+    use std::sync::atomic::AtomicU64;
 
-    use serde_json::{Value as JsonValue, json};
-    use wasmtime::{Caller, Linker, Module, Store};
+    use crate::engine::ErrorKind;
 
-    use crate::engine::{DEFAULT_CORE_FUEL_LIMIT, ErrorKind, build_tokio_runtime};
-
-    // Compilation tests can overlap each other. Keep their CPU work out of
-    // the cached plugin latency measurement, including its warm-up.
     static COMPILATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     pub(crate) fn concurrent_compilation() -> std::sync::RwLockReadGuard<'static, ()> {
         COMPILATION
@@ -328,878 +386,676 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    struct TempFile(std::path::PathBuf);
 
-    fn temp_wasm_file(label: &str, bytes: &[u8]) -> Result<std::path::PathBuf, BridgeError> {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "tky_wasmtime_bridge_test_{label}_{}_{seq}.wasm",
-            std::process::id()
-        ));
-        std::fs::write(&path, bytes)
-            .map_err(|e| BridgeError::io_failure(format!("write temp wasm failed: {e}")))?;
-        Ok(path)
-    }
-
-    fn parse_tls_ptr(ptr: *const c_char) -> Result<JsonValue, BridgeError> {
-        if ptr.is_null() {
-            return Err(BridgeError::runtime_trap("TLS pointer was null"));
+    impl TempFile {
+        fn new(label: &str, bytes: &[u8]) -> Result<Self, BridgeError> {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tky_wasmtime_bridge_test_{label}_{}_{seq}.wasm",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes)
+                .map_err(|e| BridgeError::io_failure(format!("write temp file failed: {e}")))?;
+            Ok(Self(path))
         }
-        let s = unsafe { CStr::from_ptr(ptr) }
-            .to_str()
-            .map_err(|e| BridgeError::runtime_trap(format!("invalid UTF-8: {e}")))?;
-        serde_json::from_str(s)
-            .map_err(|e| BridgeError::runtime_trap(format!("invalid JSON `{s}`: {e}")))
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
     }
 
-    fn cstr(s: &str) -> Result<CString, BridgeError> {
-        CString::new(s).map_err(|e| BridgeError::invalid_input(e.to_string()))
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct FrameReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> FrameReader<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, pos: 0 }
+        }
+
+        fn u8(&mut self) -> u8 {
+            let v = self.bytes[self.pos];
+            self.pos += 1;
+            v
+        }
+
+        fn u32(&mut self) -> u32 {
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(&self.bytes[self.pos..self.pos + 4]);
+            self.pos += 4;
+            u32::from_le_bytes(arr)
+        }
+
+        fn u64(&mut self) -> u64 {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&self.bytes[self.pos..self.pos + 8]);
+            self.pos += 8;
+            u64::from_le_bytes(arr)
+        }
+
+        fn i64(&mut self) -> i64 {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&self.bytes[self.pos..self.pos + 8]);
+            self.pos += 8;
+            i64::from_le_bytes(arr)
+        }
+
+        fn string(&mut self) -> String {
+            let len = self.u32() as usize;
+            let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + len])
+                .expect("valid UTF-8 in frame")
+                .to_owned();
+            self.pos += len;
+            s
+        }
+
+        fn is_eof(&self) -> bool {
+            self.pos == self.bytes.len()
+        }
+    }
+
+    fn read_frame(ptr: *const u8, len: usize) -> Vec<u8> {
+        assert!(!ptr.is_null());
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+    }
+
+    fn wit_types_wat() -> &'static str {
+        r#"
+          (type $severity-def (enum "error" "warning" "info"))
+          (export $severity "severity" (type $severity-def))
+          (type $text-edit-def (record
+            (field "start-line" s64)
+            (field "start-col" s64)
+            (field "end-line" s64)
+            (field "end-col" s64)
+            (field "replacement" string)))
+          (export $text-edit "text-edit" (type $text-edit-def))
+          (type $diagnostic-def (record
+            (field "line" s64)
+            (field "col" s64)
+            (field "end-line" s64)
+            (field "end-col" s64)
+            (field "code" string)
+            (field "severity" $severity)
+            (field "message" string)
+            (field "fix" (option $text-edit))))
+          (export $diagnostic "diagnostic" (type $diagnostic-def))
+          (type $check-input-def (record
+            (field "file" string)
+            (field "source" (list u8))
+            (field "ast-arena" (list u8))))
+          (export $check-input "check-input" (type $check-input-def))
+          (type $diag-list (list $diagnostic))
+        "#
+    }
+
+    fn empty_check_component_wat() -> String {
+        format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (global $bump (mut i32) (i32.const 1024))
+                (func (export "realloc") (param $old i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+                  (local $p i32)
+                  (local.set $p (global.get $bump))
+                  (global.set $bump (i32.add (local.get $p) (local.get $new_size)))
+                  (local.get $p))
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (i32.store (i32.const 0) (i32.const 0))
+                  (i32.store (i32.const 4) (i32.const 0))
+                  (i32.const 0))
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check")
+                  (memory (core memory $i "memory"))
+                  (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
+            )
+            "#,
+            wit_types_wat()
+        )
+    }
+
+    fn diagnostic_stateful_component_wat() -> String {
+        // Canonical ABI layout for diagnostic (8-byte aligned):
+        //  0: line (i64)
+        //  8: col (i64)
+        // 16: end-line (i64)
+        // 24: end-col (i64)
+        // 32: code ptr (i32)
+        // 36: code len (i32)
+        // 40: severity discriminant (u8, 0=error, 1=warning, 2=info)
+        // 41..44: padding (3)
+        // 44: message ptr (i32)
+        // 48: message len (i32)
+        // 52..56: padding (4)
+        // 56: fix tag (u8, 0=none, 1=some)
+        // 57..64: padding (7)
+        // 64: fix.start-line (i64)
+        // 72: fix.start-col (i64)
+        // 80: fix.end-line (i64)
+        // 88: fix.end-col (i64)
+        // 96: fix.replacement ptr (i32)
+        // 100: fix.replacement len (i32)
+        // Total size = 104 bytes.
+        format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (global $bump (mut i32) (i32.const 4096))
+                (global $calls (mut i64) (i64.const 0))
+                (data (i32.const 64) "W001")
+                (data (i32.const 80) "use const")
+                (data (i32.const 96) "const x = 1")
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                  (local $p i32)
+                  (local.set $p (global.get $bump))
+                  (global.set $bump (i32.add (local.get $p) (local.get 3)))
+                  (local.get $p))
+                (func (export "live") (result i64)
+                  (i64.const 0))
+                (func (export "check") (param $fp i32) (param $fl i32) (param $sp i32) (param $sl i32) (param $ap i32) (param $al i32) (result i32)
+                  (local $base i32)
+                  (global.set $calls (i64.add (global.get $calls) (i64.const 1)))
+                  (local.set $base (i32.const 512))
+                  (i64.store offset=0 (local.get $base) (global.get $calls))
+                  (i64.store offset=8 (local.get $base) (i64.extend_i32_u (local.get $fl)))
+                  (i64.store offset=16 (local.get $base) (i64.extend_i32_u (local.get $sl)))
+                  (i64.store offset=24 (local.get $base) (i64.extend_i32_u (local.get $al)))
+                  (i32.store offset=32 (local.get $base) (i32.const 64))
+                  (i32.store offset=36 (local.get $base) (i32.const 4))
+                  (i32.store8 offset=40 (local.get $base) (i32.const 1))
+                  (i32.store offset=44 (local.get $base) (i32.const 80))
+                  (i32.store offset=48 (local.get $base) (i32.const 9))
+                  (i32.store8 offset=56 (local.get $base) (i32.const 1))
+                  (i64.store offset=64 (local.get $base) (i64.const 1))
+                  (i64.store offset=72 (local.get $base) (i64.const 0))
+                  (i64.store offset=80 (local.get $base) (i64.const 1))
+                  (i64.store offset=88 (local.get $base) (i64.const 3))
+                  (i32.store offset=96 (local.get $base) (i32.const 96))
+                  (i32.store offset=100 (local.get $base) (i32.const 11))
+                  (i32.store offset=0 (i32.const 256) (local.get $base))
+                  (i32.store offset=4 (i32.const 256) (i32.const 1))
+                  (i32.const 256))
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check")
+                  (memory (core memory $i "memory"))
+                  (realloc (core func $i "realloc"))))
+              (func $live (result s64)
+                (canon lift (core func $i "live")))
+              (export "check" (func $check))
+              (export "tky-live-allocations" (func $live))
+            )
+            "#,
+            wit_types_wat()
+        )
     }
 
     #[test]
-    fn async_sleep_and_fuel_auto_yield_interleave_on_tokio() -> Result<(), BridgeError> {
+    fn clean_eval_and_session_reuse_persist_guest_state() -> Result<(), BridgeError> {
         let _compilation = concurrent_compilation();
         let engine = build_engine()?;
-        let wat = r#"
-          (module
-            (import "env" "clock_sleep_ms" (func $sleep (param i64)))
-            (import "env" "clock_now_ms" (func $now (result i64)))
-            (memory (export "memory") 1)
-            (global $live (mut i64) (i64.const 0))
-            (func (export "tky_live_allocations") (result i64)
-              (global.get $live))
-            (func (export "tky_main") (result i64)
-              (local $t0 i64)
-              (local $i i64)
-              (local $acc i64)
-              (local.set $t0 (call $now))
-              (call $sleep (i64.const 25))
-              (local.set $i (i64.const 0))
-              (block $done
-                (loop $lp
-                  (br_if $done (i64.ge_u (local.get $i) (i64.const 200000)))
-                  (local.set $acc (i64.add (local.get $acc) (local.get $i)))
-                  (local.set $i (i64.add (local.get $i) (i64.const 1)))
-                  (br $lp)))
-              (i64.sub (call $now) (local.get $t0)))
-          )
-        "#;
-        let module =
-            Module::new(&engine, wat).map_err(|e| BridgeError::compile_error(e.to_string()))?;
-        let mut linker = Linker::new(&engine);
-        let started = Instant::now();
-        linker
-            .func_wrap("env", "clock_now_ms", move |_: Caller<'_, ()>| -> i64 {
-                i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)
-            })
-            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-        linker
-            .func_wrap_async(
-                "env",
-                "clock_sleep_ms",
-                |_: Caller<'_, ()>, (ms,): (i64,)| {
-                    Box::new(async move {
-                        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
-                        Ok(())
-                    })
-                },
-            )
-            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+        let cache = Mutex::new(ComponentCache::new());
 
-        let runtime = build_tokio_runtime()?;
-        let (elapsed_ms, ticks, live, fuel_consumed) = runtime.block_on(async {
-            let mut store = Store::new(&engine, ());
-            store
-                .set_fuel(DEFAULT_CORE_FUEL_LIMIT)
-                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-            store
-                .fuel_async_yield_interval(Some(10_000))
-                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-            let instance = linker
-                .instantiate_async(&mut store, &module)
-                .await
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            let main_fn = instance
-                .get_typed_func::<(), i64>(&mut store, "tky_main")
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            let live_fn = instance
-                .get_typed_func::<(), i64>(&mut store, "tky_live_allocations")
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
+        let clean_wat = empty_check_component_wat();
+        let mut clean = plugin_sandbox::open_session_wat(&engine, &cache, &clean_wat, 1_000_000)?;
+        assert!(!clean.cache_hit);
+        let resp = plugin_sandbox::eval_session(&mut clean, b"a.tky", b"fn x = 1", b"")?;
+        assert!(resp.diagnostics.is_empty());
+        assert_eq!(resp.live_allocations, 0);
+        assert_eq!(resp.eval_count, 1);
 
-            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let done_clone = std::sync::Arc::clone(&done);
-            let wasm_fut = async {
-                let elapsed = main_fn
-                    .call_async(&mut store, ())
-                    .await
-                    .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-                done_clone.store(true, Ordering::SeqCst);
-                let live_count = live_fn
-                    .call_async(&mut store, ())
-                    .await
-                    .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-                let consumed =
-                    DEFAULT_CORE_FUEL_LIMIT.saturating_sub(store.get_fuel().unwrap_or(0));
-                Ok::<(i64, i64, u64), BridgeError>((elapsed, live_count, consumed))
-            };
-            let ticker_fut = async {
-                let mut count = 0u64;
-                while !done.load(Ordering::SeqCst) {
-                    count += 1;
-                    tokio::task::yield_now().await;
-                }
-                count
-            };
-            let (wasm_res, tick_count) = tokio::join!(wasm_fut, ticker_fut);
-            let (elapsed, live_count, consumed) = wasm_res?;
-            Ok::<(i64, u64, i64, u64), BridgeError>((elapsed, tick_count, live_count, consumed))
-        })?;
+        let clean2 = plugin_sandbox::open_session_wat(&engine, &cache, &clean_wat, 1_000_000)?;
+        assert!(clean2.cache_hit);
+        assert_eq!(clean2.module_sha256, clean.module_sha256);
 
-        assert!(
-            elapsed_ms >= 20,
-            "expected sleep >= 20ms, got {elapsed_ms}ms"
-        );
-        assert!(
-            ticks > 1,
-            "expected concurrent ticks > 1 via fuel auto-yield, got {ticks}"
-        );
-        assert!(
-            fuel_consumed > 10_000,
-            "expected fuel_consumed > 10_000, got {fuel_consumed}"
-        );
-        assert_eq!(live, 0);
+        let stateful_wat = diagnostic_stateful_component_wat();
+        let mut sess = plugin_sandbox::open_session_wat(&engine, &cache, &stateful_wat, 1_000_000)?;
+        let r1 = plugin_sandbox::eval_session(&mut sess, b"file.tky", b"src", b"ast!")?;
+        assert_eq!(r1.eval_count, 1);
+        assert_eq!(r1.live_allocations, 0);
+        assert_eq!(r1.diagnostics.len(), 1);
+        let d1 = &r1.diagnostics[0];
+        assert_eq!(d1.line, 1);
+        assert_eq!(d1.col, 8);
+        assert_eq!(d1.end_line, 3);
+        assert_eq!(d1.end_col, 4);
+        assert_eq!(d1.code, "W001");
+        assert_eq!(d1.severity, Severity::Warning);
+        assert_eq!(d1.message, "use const");
+        let fix = d1.fix.as_ref().expect("expected text edit fix");
+        assert_eq!(fix.start_line, 1);
+        assert_eq!(fix.start_col, 0);
+        assert_eq!(fix.end_line, 1);
+        assert_eq!(fix.end_col, 3);
+        assert_eq!(fix.replacement, "const x = 1");
+
+        // Second call reuses the same instance: guest global $calls increments to 2.
+        let r2 = plugin_sandbox::eval_session(&mut sess, b"", b"", b"")?;
+        assert_eq!(r2.eval_count, 2);
+        assert_eq!(r2.diagnostics[0].line, 2);
+        assert_eq!(r2.diagnostics[0].col, 0);
+        assert_eq!(r2.diagnostics[0].end_line, 0);
+        assert_eq!(r2.diagnostics[0].end_col, 0);
         Ok(())
     }
 
     #[test]
-    fn check_plugin_caches_module_and_rejects_disallowed_imports() -> Result<(), BridgeError> {
-        let engine = build_engine()?;
-        let cache = Mutex::new(ModuleCache::new());
-        let pure_plugin_wat = r#"
-          (module
-            (memory (export "memory") 1)
-            (global $bump (mut i32) (i32.const 1024))
-            (global $live (mut i64) (i64.const 0))
-            (data (i32.const 64) "[{\"rule\":\"demo\",\"severity\":\"warning\",\"message\":\"ok\"}]")
-            (func (export "tky_plugin_alloc") (param $size i32) (param $align i32) (result i32)
-              (local $p i32)
-              (local.set $p (global.get $bump))
-              (global.set $bump (i32.add (local.get $p) (local.get $size)))
-              (global.set $live (i64.add (global.get $live) (i64.const 1)))
-              (local.get $p))
-            (func (export "tky_plugin_free") (param $ptr i32)
-              (global.set $live (i64.sub (global.get $live) (i64.const 1))))
-            (func (export "tky_live_allocations") (result i64)
-              (global.get $live))
-            (func (export "tky_plugin_check") (param $in_ptr i32) (param $in_len i32) (result i64)
-              (local $out i32)
-              (local.set $out (global.get $bump))
-              (global.set $bump (i32.add (local.get $out) (i32.const 64)))
-              (global.set $live (i64.add (global.get $live) (i64.const 1)))
-              (memory.copy (local.get $out) (i32.const 64) (i32.const 53))
-              (i64.or
-                (i64.shl (i64.extend_i32_u (local.get $out)) (i64.const 32))
-                (i64.const 53)))
-          )
-        "#;
-        let exclusive = COMPILATION
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let first = plugin_sandbox::eval_check_plugin_bytes(
-            &engine,
-            &cache,
-            pure_plugin_wat.as_bytes(),
-            r#"{"file":"a.tky"}"#,
-            1_000_000,
-        )?;
-        assert!(!first.cache_hit);
-        assert_eq!(first.live_allocations, 0);
-        assert!(first.diagnostics_json.contains("\"rule\":\"demo\""));
-
-        let second = plugin_sandbox::eval_check_plugin_bytes(
-            &engine,
-            &cache,
-            pure_plugin_wat.as_bytes(),
-            r#"{"file":"b.tky"}"#,
-            1_000_000,
-        )?;
-        drop(exclusive);
-        assert!(second.cache_hit);
-        assert_eq!(second.module_sha256, first.module_sha256);
-        assert_eq!(second.live_allocations, 0);
-        assert!(
-            second.elapsed_us < 2_000,
-            "expected cached plugin eval < 2ms (2000us), got {}us",
-            second.elapsed_us
-        );
-
+    fn sandbox_rejects_disallowed_imports_and_headers() -> Result<(), BridgeError> {
         let _compilation = concurrent_compilation();
-        let disallowed_cases = [
+        let engine = build_engine()?;
+        let cache = Mutex::new(ComponentCache::new());
+
+        let disallowed_imports = [
             (
-                "tky_host",
-                "fs_read_file",
-                "(param i32 i32 i32) (result i32)",
+                "wasi:filesystem/types@0.2.0",
+                r#"(import "wasi:filesystem/types@0.2.0" (instance))"#,
             ),
-            ("env", "fs_read_file", "(param i32 i32 i32) (result i32)"),
             (
-                "tky_host",
-                "proc_run",
-                "(param i32 i32 i32 i32) (result i32)",
+                "wasi-snapshot-preview1",
+                r#"(import "wasi-snapshot-preview1" (func))"#,
             ),
-            ("tky_host", "http_fetch", "(param i32 i32 i32) (result i32)"),
-            ("tky_host", "env_get_or", "(param i32 i32 i32 i64 i32)"),
             (
-                "wasi_snapshot_preview1",
-                "fd_write",
-                "(param i32 i32 i32 i32) (result i32)",
+                "host-log",
+                r#"(import "host-log" (func (param "msg" string)))"#,
             ),
+            (
+                "my-resource",
+                r#"(import "my-resource" (type (sub resource)))"#,
+            ),
+            (
+                "my-nested-resource",
+                r#"(import "my-resource" (type $res (sub resource))) (type $own-res (own $res)) (import "wrap" (type (eq $own-res)))"#,
+            ),
+            ("evil:pkg/mod", r#"(import "evil:pkg/mod" (instance))"#),
         ];
-        for (mod_name, sym_name, sig) in disallowed_cases {
-            let bad_wat = format!(
-                r#"(module (import "{mod_name}" "{sym_name}" (func $bad {sig})) (memory (export "memory") 1) (func (export "tky_plugin_check") (param i32 i32) (result i64) (i64.const 0)))"#
+        for (label, import_decl) in disallowed_imports {
+            let wat = format!(
+                r#"
+                (component
+                  {import_decl}
+                  (core module $m
+                    (memory (export "memory") 1)
+                    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                    (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32) i32.const 0)
+                  )
+                  (core instance $i (instantiate $m))
+                  {}
+                  (func $check (param "input" $check-input) (result $diag-list)
+                    (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+                  (export "check" (func $check))
+                )
+                "#,
+                wit_types_wat()
             );
-            let res = plugin_sandbox::eval_check_plugin_bytes(
-                &engine,
-                &cache,
-                bad_wat.as_bytes(),
-                "{}",
-                1_000_000,
-            );
-            let err = res.err().ok_or_else(|| {
-                BridgeError::runtime_trap(format!("expected rejection for {mod_name}::{sym_name}"))
-            })?;
-            assert_eq!(err.kind, ErrorKind::SandboxViolation);
-            assert!(
-                err.message.contains(sym_name),
-                "error `{}` must mention `{sym_name}`",
-                err.message
-            );
+            let err = plugin_sandbox::open_session_wat(&engine, &cache, &wat, 1_000_000)
+                .err()
+                .expect("disallowed import must be rejected");
+            assert_eq!(err.kind, ErrorKind::SandboxViolation, "{label}: {err}");
         }
+
+        // Core Wasm binary header must be rejected as SandboxViolation.
+        let core_err = plugin_sandbox::validate_component_binary_header(b"\0asm\x01\x00\x00\x00")
+            .expect_err("core wasm rejected");
+        assert_eq!(core_err.kind, ErrorKind::SandboxViolation);
+        assert!(core_err.message.contains("Core Wasm"));
+
+        // Truncated or bogus headers must be rejected as CompileError.
+        for bad in [b"".as_slice(), b"\0asm", b"not wasm"] {
+            let err = plugin_sandbox::validate_component_binary_header(bad)
+                .expect_err("invalid header rejected");
+            assert_eq!(err.kind, ErrorKind::CompileError);
+        }
+
+        // Valid component header passes header check.
+        plugin_sandbox::validate_component_binary_header(b"\0asm\x0d\x00\x01\x00")?;
         Ok(())
     }
 
     #[test]
-    fn component_model_wasi_and_post_return_have_zero_leaks() -> Result<(), BridgeError> {
+    fn fuel_exhaustion_leak_and_resource_limits_taint_session() -> Result<(), BridgeError> {
         let _compilation = concurrent_compilation();
         let engine = build_engine()?;
-        let comp_wat = r#"
-          (component
-            (import "wasi:clocks/monotonic-clock@0.2.0" (instance $clock
-              (export "now" (func (result u64)))))
-            (alias export $clock "now" (func $clock_now))
-            (core func $core_now (canon lower (func $clock_now)))
-            (core instance $clock_inst (export "now" (func $core_now)))
-            (core module $m
-              (import "wasi:clocks/monotonic-clock@0.2.0" "now" (func $now (result i64)))
-              (memory (export "memory") 2)
-              (global $heap (mut i32) (i32.const 65536))
-              (global $live (mut i64) (i64.const 0))
-              (data (i32.const 2048) "Hello, ")
-              (func $alloc (param $sz i32) (param $align i32) (result i32)
-                (local $p i32)
-                (local.set $p (global.get $heap))
-                (global.set $heap (i32.add (local.get $p) (i32.add (local.get $sz) (i32.const 16))))
-                (global.set $live (i64.add (global.get $live) (i64.const 1)))
-                (local.get $p))
-              (func $free (param $p i32)
-                (global.set $live (i64.sub (global.get $live) (i64.const 1))))
-              (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-                (call $alloc (local.get 3) (local.get 2)))
-              (func (export "add-ints") (param i64 i64) (result i64)
-                (i64.add (local.get 0) (local.get 1)))
-              (func (export "monotonic-now") (result i64)
-                (call $now))
-              (func (export "live-allocations") (result i64)
-                (global.get $live))
-              (func (export "greet") (param $ptr i32) (param $len i32) (result i32)
-                (local $out i32)
-                (local $out_len i32)
-                (local.set $out_len (i32.add (local.get $len) (i32.const 8)))
-                (local.set $out (call $alloc (local.get $out_len) (i32.const 1)))
-                (memory.copy (local.get $out) (i32.const 2048) (i32.const 7))
-                (if (i32.gt_u (local.get $len) (i32.const 0))
-                  (then
-                    (memory.copy (i32.add (local.get $out) (i32.const 7)) (local.get $ptr) (local.get $len))
-                    (call $free (local.get $ptr))))
-                (i32.store8 (i32.add (i32.add (local.get $out) (i32.const 7)) (local.get $len)) (i32.const 33))
-                (i32.store (i32.const 1024) (local.get $out))
-                (i32.store (i32.const 1028) (local.get $out_len))
-                (i32.const 1024))
-              (func (export "cabi_post_greet") (param $ret i32)
-                (call $free (i32.load (local.get $ret))))
+        let cache = Mutex::new(ComponentCache::new());
+
+        // Fuel exhaustion taints session.
+        let spin_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (loop br 0)
+                  unreachable)
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
             )
-            (core instance $i (instantiate $m
-              (with "wasi:clocks/monotonic-clock@0.2.0" (instance $clock_inst))))
-            (alias core export $i "memory" (core memory $mem))
-            (alias core export $i "cabi_realloc" (core func $realloc))
-            (alias core export $i "add-ints" (core func $c_add))
-            (alias core export $i "monotonic-now" (core func $c_now))
-            (alias core export $i "live-allocations" (core func $c_live))
-            (alias core export $i "greet" (core func $c_greet))
-            (alias core export $i "cabi_post_greet" (core func $c_post_greet))
-            (func (export "add-ints") (param "a" s64) (param "b" s64) (result s64)
-              (canon lift (core func $c_add)))
-            (func (export "monotonic-now") (result u64)
-              (canon lift (core func $c_now)))
-            (func (export "live-allocations") (result s64)
-              (canon lift (core func $c_live)))
-            (func (export "greet") (param "name" string) (result string)
-              (canon lift (core func $c_greet)
-                (memory $mem) (realloc $realloc) string-encoding=utf8 (post-return $c_post_greet)))
-          )
-        "#;
-        let runtime = build_tokio_runtime()?;
-        let r_add = runtime.block_on(component_runner::run_component_bytes_async(
-            &engine,
-            comp_wat.as_bytes(),
-            "add-ints(19, 23)",
-            Vec::new(),
-        ))?;
-        assert_eq!(r_add.output, "42");
-        assert_eq!(r_add.live_allocations, 0);
-
-        let fields = runtime.block_on(component_runner::run_invocation(
-            &engine,
-            comp_wat.as_bytes(),
-            "add-ints",
-            vec!["guest argv".into()],
-            Some(vec!["19".into(), "23".into()]),
-        ))?;
-        assert_eq!(fields.output, r_add.output);
-        assert_eq!(fields.result_json, r_add.result_json);
-
-        let r_greet = runtime.block_on(component_runner::run_component_bytes_async(
-            &engine,
-            comp_wat.as_bytes(),
-            "greet(\"Tsukuyomi\")",
-            Vec::new(),
-        ))?;
-        assert_eq!(r_greet.output, "\"Hello, Tsukuyomi!\"");
-        assert_eq!(r_greet.live_allocations, 0);
-
-        let r_now = runtime.block_on(component_runner::run_component_bytes_async(
-            &engine,
-            comp_wat.as_bytes(),
-            "monotonic-now()",
-            Vec::new(),
-        ))?;
-        let now_val: u64 = r_now.output.parse().map_err(|e| {
-            BridgeError::runtime_trap(format!("invalid u64 `{}`: {e}", r_now.output))
-        })?;
-        assert!(now_val > 0);
-        assert_eq!(r_now.live_allocations, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn c_abi_rejects_null_paths_and_malformed_arguments_before_loading() -> Result<(), BridgeError>
-    {
-        let null = std::ptr::null();
-        let path = c"unused.wasm".as_ptr();
-        let bad_args = c"{}".as_ptr();
-        unsafe {
-            let missing = parse_tls_ptr(tky_wasmtime_eval_check_plugin_cstr(null, null, 0))?;
-            assert_eq!(missing["error_kind"], "invalid_input");
-            let core = parse_tls_ptr(tky_wasmtime_run_core_cstr(path, null, bad_args, 0, 0))?;
-            assert_eq!(core["error_kind"], "invalid_input");
-            let component = parse_tls_ptr(tky_wasmtime_run_component_cstr(path, null, bad_args))?;
-            assert_eq!(component["error_kind"], "invalid_input");
-            tky_wasmtime_free_string(cstr("owned")?.into_raw());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn c_abi_tls_envelopes_roundtrip() -> Result<(), BridgeError> {
-        let _compilation = concurrent_compilation();
-        let _ = tky_wasmtime_cache_clear();
-        let plugin_wat = r#"
-          (module
-            (memory (export "memory") 1)
-            (data (i32.const 64) "[]")
-            (func (export "tky_plugin_alloc") (param i32 i32) (result i32) (i32.const 256))
-            (func (export "tky_plugin_check") (param i32 i32) (result i64)
-              (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 2)))
-          )
-        "#;
-        let plugin_path = temp_wasm_file("cabi_plugin", plugin_wat.as_bytes())?;
-        let path_c = cstr(plugin_path.to_str().unwrap_or(""))?;
-        let input_c = cstr("{}")?;
-        let r1 = parse_tls_ptr(unsafe {
-            tky_wasmtime_eval_check_plugin_cstr(path_c.as_ptr(), input_c.as_ptr(), 100_000)
-        })?;
-        assert_eq!(r1["ok"], json!(true));
-        assert_eq!(r1["diagnostics_json"], json!("[]"));
-        let r2 = parse_tls_ptr(unsafe {
-            tky_wasmtime_eval_check_plugin_cstr(path_c.as_ptr(), input_c.as_ptr(), 100_000)
-        })?;
-        assert_eq!(r2["ok"], json!(true));
-        assert_eq!(r2["cache_hit"], json!(true));
-
-        let stats = parse_tls_ptr(unsafe { tky_wasmtime_cache_stats_cstr() })?;
-        assert_eq!(stats["ok"], json!(true));
-        assert!(stats["hits"].as_u64().unwrap_or(0) >= 1);
-        assert!(tky_wasmtime_cache_clear() >= 1);
-        let cold = parse_tls_ptr(unsafe {
-            tky_wasmtime_eval_check_plugin_cstr(path_c.as_ptr(), std::ptr::null(), 100_000)
-        })?;
-        assert_eq!(cold["ok"], true);
-        assert_eq!(cold["cache_hit"], false);
-        assert!(tky_wasmtime_cache_clear() >= 1);
-
-        let core_wat = r#"(module (memory (export "memory") 1) (func (export "tky_main") (result i64) (i64.const 42)))"#;
-        let core_path = temp_wasm_file("cabi_core", core_wat.as_bytes())?;
-        let core_path_c = cstr(core_path.to_str().unwrap_or(""))?;
-        let empty_c = cstr("")?;
-        let args_c = cstr("[]")?;
-        let core_res = parse_tls_ptr(unsafe {
-            tky_wasmtime_run_core_cstr(
-                core_path_c.as_ptr(),
-                empty_c.as_ptr(),
-                args_c.as_ptr(),
-                10_000,
-                1,
-            )
-        })?;
-        assert_eq!(core_res["ok"], json!(true));
-        assert_eq!(core_res["result_json"], json!("42"));
-
-        let err_res = parse_tls_ptr(unsafe {
-            tky_wasmtime_run_component_cstr(empty_c.as_ptr(), empty_c.as_ptr(), args_c.as_ptr())
-        })?;
-        assert_eq!(err_res["ok"], json!(false));
-        assert_eq!(err_res["error_kind"], json!("invalid_input"));
-
-        let _ = std::fs::remove_file(plugin_path);
-        let _ = std::fs::remove_file(core_path);
-        unsafe { tky_wasmtime_free_string(std::ptr::null_mut()) };
-        Ok(())
-    }
-
-    #[test]
-    fn core_runner_supports_phase3_host_builtins_and_readable_assert_fail()
-    -> Result<(), BridgeError> {
-        let _compilation = concurrent_compilation();
-        let wat = r#"
-          (module
-            (import "tky_host" "proc_set_exit_code" (func $set_exit (param i64)))
-            (import "tky_host" "assert_fail" (func $assert_fail (param i32 i32 i64 i32 i64)))
-            (memory (export "memory") 1)
-            (func (export "tky_live_allocations") (result i64) (i64.const 0))
-            (func (export "tky_wasm_fiber_ctx_new") (result i32) (i32.const 64))
-            (func (export "tky_wasm_fiber_ctx_free") (param i32))
-            (func (export "tky_wasm_env_new") (result i32) (i32.const 128))
-            (func (export "tky_wasm_env_free") (param i32))
-            (func (export "tky_wasm_alloc_raw") (param i32 i32) (result i32) (i32.const 256))
-            (func (export "tky_wasm_free_raw") (param i32))
-            (func (export "tky_wasm_release") (param i32 i64))
-            (func (export "tky_entry_main") (param i32 i32 i32) (result i32)
-              (call $set_exit (i64.const 7))
-              (i32.const 0))
-            (func (export "tky_entry_assert") (param i32 i32 i32) (result i32)
-              (call $assert_fail (i32.const 0) (i32.const 1) (i64.const 10) (i32.const 1) (i64.const 20))
-              (i32.const 0))
-          )
-        "#;
-        let path = temp_wasm_file("phase3_builtins", wat.as_bytes())?;
-        let resp = run_core_module(
-            path.to_str().unwrap_or(""),
-            "tky_entry_main",
-            Vec::new(),
-            10_000,
-            true,
-        )?;
-        assert!(resp.ok);
-        assert_eq!(resp.exit_code, 7);
-        assert_eq!(resp.live_allocations, 0);
-
-        let err = run_core_module(
-            path.to_str().unwrap_or(""),
-            "tky_entry_assert",
-            Vec::new(),
-            10_000,
-            true,
-        )
-        .expect_err("assert_fail should trap");
-        assert!(
-            err.message.contains("expected 10 != actual 20"),
-            "unexpected assert_fail message: {}",
-            err.message
+            "#,
+            wit_types_wat()
         );
-        let _ = std::fs::remove_file(path);
-        Ok(())
-    }
-
-    #[test]
-    fn plugin_sandbox_rejects_excessive_memory_and_table_growth() -> Result<(), BridgeError> {
-        let _compilation = concurrent_compilation();
-        let engine = build_engine()?;
-        let cache = Mutex::new(ModuleCache::new());
-
-        for (label, pages) in [("128mib", 2048u32), ("4gib", 65536u32)] {
-            let wat = format!(
-                r#"
-                (module
-                  (memory (export "memory") 1)
-                  (global $live (mut i64) (i64.const 0))
-                  (data (i32.const 64) "rejected")
-                  (data (i32.const 80) "allowed!")
-                  (func (export "tky_plugin_alloc") (param i32 i32) (result i32)
-                    (global.set $live (i64.add (global.get $live) (i64.const 1)))
-                    (i32.const 256))
-                  (func (export "tky_plugin_free") (param i32)
-                    (if (i32.eq (local.get 0) (i32.const 256))
-                      (then (global.set $live (i64.sub (global.get $live) (i64.const 1))))))
-                  (func (export "tky_live_allocations") (result i64)
-                    (global.get $live))
-                  (func (export "tky_plugin_check") (param i32 i32) (result i64)
-                    (local $grown i32)
-                    (local.set $grown (memory.grow (i32.const {pages})))
-                    (if (result i64) (i32.eq (local.get $grown) (i32.const -1))
-                      (then (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 8)))
-                      (else (i64.or (i64.shl (i64.const 80) (i64.const 32)) (i64.const 8)))))
-                )
-                "#
-            );
-            let resp = plugin_sandbox::eval_check_plugin_bytes(
-                &engine,
-                &cache,
-                wat.as_bytes(),
-                "{}",
-                1_000_000,
-            )?;
-            assert!(resp.ok, "{label}: expected ok response");
-            assert_eq!(
-                resp.diagnostics_json, "rejected",
-                "{label}: memory.grow({pages}) must return -1"
-            );
-            assert_eq!(resp.live_allocations, 0, "{label}: expected zero leaks");
-        }
-
-        let table_wat = r#"
-          (module
-            (memory (export "memory") 1)
-            (table 1 funcref)
-            (global $live (mut i64) (i64.const 0))
-            (data (i32.const 64) "rejected")
-            (data (i32.const 80) "allowed!")
-            (func (export "tky_plugin_alloc") (param i32 i32) (result i32)
-              (global.set $live (i64.add (global.get $live) (i64.const 1)))
-              (i32.const 256))
-            (func (export "tky_plugin_free") (param i32)
-              (if (i32.eq (local.get 0) (i32.const 256))
-                (then (global.set $live (i64.sub (global.get $live) (i64.const 1))))))
-            (func (export "tky_live_allocations") (result i64)
-              (global.get $live))
-            (func (export "tky_plugin_check") (param i32 i32) (result i64)
-              (local $grown i32)
-              (local.set $grown (table.grow (ref.null func) (i32.const 70000)))
-              (if (result i64) (i32.eq (local.get $grown) (i32.const -1))
-                (then (i64.or (i64.shl (i64.const 64) (i64.const 32)) (i64.const 8)))
-                (else (i64.or (i64.shl (i64.const 80) (i64.const 32)) (i64.const 8)))))
-          )
-        "#;
-        let table_resp = plugin_sandbox::eval_check_plugin_bytes(
-            &engine,
-            &cache,
-            table_wat.as_bytes(),
-            "{}",
-            1_000_000,
-        )?;
-        assert!(table_resp.ok);
-        assert_eq!(
-            table_resp.diagnostics_json, "rejected",
-            "table.grow(70000) must return -1"
-        );
-        assert_eq!(table_resp.live_allocations, 0);
-
-        let initial_oom_wat = r#"
-          (module
-            (memory (export "memory") 1025)
-            (func (export "tky_plugin_alloc") (param i32 i32) (result i32) (i32.const 256))
-            (func (export "tky_plugin_check") (param i32 i32) (result i64) (i64.const 0))
-          )
-        "#;
-        let initial_err = plugin_sandbox::eval_check_plugin_bytes(
-            &engine,
-            &cache,
-            initial_oom_wat.as_bytes(),
-            "{}",
-            1_000_000,
-        )
-        .expect_err("initial memory > 64 MiB should fail instantiation");
-        assert_eq!(initial_err.kind, ErrorKind::CompileError);
-        Ok(())
-    }
-
-    #[test]
-    fn core_runner_rejects_excessive_memory_and_table_growth() -> Result<(), BridgeError> {
-        let _compilation = concurrent_compilation();
-        let engine = build_engine()?;
-        let runtime = build_tokio_runtime()?;
-
-        for (label, pages) in [("128mib", 2048u32), ("4gib", 65536u32)] {
-            let wat = format!(
-                r#"
-                (module
-                  (memory (export "memory") 1)
-                  (func (export "tky_live_allocations") (result i64) (i64.const 0))
-                  (func (export "tky_main") (result i32)
-                    (memory.grow (i32.const {pages})))
-                )
-                "#
-            );
-            let module = Module::new(&engine, wat.as_bytes())
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            let resp = runtime.block_on(core_runner::run_core_module_async(
-                &engine,
-                &module,
-                "tky_main",
-                Vec::new(),
-                10_000,
-                true,
-            ))?;
-            assert!(resp.ok, "{label}: expected ok response");
-            assert_eq!(
-                resp.result_json, "-1",
-                "{label}: memory.grow({pages}) must return -1"
-            );
-            assert_eq!(resp.live_allocations, 0, "{label}: expected zero leaks");
-        }
-
-        let table_wat = r#"
-          (module
-            (memory (export "memory") 1)
-            (table 1 funcref)
-            (func (export "tky_live_allocations") (result i64) (i64.const 0))
-            (func (export "tky_main") (result i32)
-              (table.grow (ref.null func) (i32.const 70000)))
-          )
-        "#;
-        let table_module = Module::new(&engine, table_wat.as_bytes())
-            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-        let table_resp = runtime.block_on(core_runner::run_core_module_async(
-            &engine,
-            &table_module,
-            "tky_main",
-            Vec::new(),
-            10_000,
-            true,
-        ))?;
-        assert!(table_resp.ok);
-        assert_eq!(
-            table_resp.result_json, "-1",
-            "table.grow(70000) must return -1"
-        );
-        assert_eq!(table_resp.live_allocations, 0);
-
-        let initial_oom_wat = r#"
-          (module
-            (memory (export "memory") 2049)
-            (func (export "tky_main") (result i32) (i32.const 0))
-          )
-        "#;
-        let initial_module = Module::new(&engine, initial_oom_wat.as_bytes())
-            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-        let initial_err = runtime
-            .block_on(core_runner::run_core_module_async(
-                &engine,
-                &initial_module,
-                "tky_main",
-                Vec::new(),
-                10_000,
-                true,
-            ))
-            .expect_err("initial memory > 128 MiB should fail instantiation");
-        assert_eq!(initial_err.kind, ErrorKind::CompileError);
-        Ok(())
-    }
-
-    #[test]
-    fn core_runner_respects_explicit_memory_limit_override() -> Result<(), BridgeError> {
-        let _compilation = concurrent_compilation();
-        let engine = build_engine()?;
-        let runtime = build_tokio_runtime()?;
-        let limit_bytes = 256 * 1024 * 1024;
-
-        for (label, pages, expected) in [
-            ("256mib-allowed", 2048u32, "1"),
-            ("256mib-denied", 4096u32, "-1"),
-        ] {
-            let wat = format!(
-                r#"
-                (module
-                  (memory (export "memory") 1)
-                  (func (export "tky_live_allocations") (result i64) (i64.const 0))
-                  (func (export "tky_main") (result i32)
-                    (memory.grow (i32.const {pages})))
-                )
-                "#
-            );
-            let module = Module::new(&engine, wat.as_bytes())
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            let resp = runtime.block_on(core_runner::run_core_module_async_with_memory_limit(
-                &engine,
-                &module,
-                "tky_main",
-                Vec::new(),
-                10_000,
-                true,
-                limit_bytes,
-            ))?;
-            assert!(resp.ok, "{label}: expected ok response");
-            assert_eq!(
-                resp.result_json, expected,
-                "{label}: unexpected grow result"
-            );
-            assert_eq!(resp.live_allocations, 0, "{label}: expected zero leaks");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn infinite_loop_traps_on_fuel_exhaustion() -> Result<(), BridgeError> {
-        let _compilation = concurrent_compilation();
-        let engine = build_engine()?;
-        let cache = Mutex::new(ModuleCache::new());
-        let loop_wat = r#"
-          (module
-            (memory (export "memory") 1)
-            (global $live (mut i64) (i64.const 0))
-            (func (export "tky_plugin_alloc") (param i32 i32) (result i32) (i32.const 256))
-            (func (export "tky_live_allocations") (result i64) (global.get $live))
-            (func (export "tky_plugin_check") (param i32 i32) (result i64)
-              (loop (br 0))
-              (i64.const 0))
-          )
-        "#;
-        let err = plugin_sandbox::eval_check_plugin_bytes(
-            &engine,
-            &cache,
-            loop_wat.as_bytes(),
-            "{}",
-            50_000,
-        )
-        .expect_err("infinite loop must trap on fuel exhaustion");
+        let mut spin_sess = plugin_sandbox::open_session_wat(&engine, &cache, &spin_wat, 5_000)?;
+        let err = plugin_sandbox::eval_session(&mut spin_sess, b"a.tky", b"", b"")
+            .err()
+            .expect("infinite loop must exhaust fuel");
         assert_eq!(err.kind, ErrorKind::RuntimeTrap);
+        assert!(err.message.contains("fuel"), "{err}");
+
+        let tainted_err = plugin_sandbox::eval_session(&mut spin_sess, b"a.tky", b"", b"")
+            .err()
+            .expect("tainted session must reject subsequent eval");
+        assert_eq!(tainted_err.kind, ErrorKind::RuntimeTrap);
+        assert!(tainted_err.message.contains("tainted"), "{tainted_err}");
+
+        // Allocation leak triggers AllocationLeak and taints session.
+        let leak_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                (func (export "live") (result i64) i64.const 3)
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (i32.store (i32.const 0) (i32.const 0))
+                  (i32.store (i32.const 4) (i32.const 0))
+                  i32.const 0)
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+              (func $live (result s64) (canon lift (core func $i "live")))
+              (export "check" (func $check))
+              (export "tky-live-allocations" (func $live))
+            )
+            "#,
+            wit_types_wat()
+        );
+        let mut leak_sess = plugin_sandbox::open_session_wat(&engine, &cache, &leak_wat, 100_000)?;
+        let leak_err = plugin_sandbox::eval_session(&mut leak_sess, b"a.tky", b"", b"")
+            .err()
+            .expect("non-zero live allocations must fail");
+        assert_eq!(leak_err.kind, ErrorKind::AllocationLeak);
+        assert!(leak_err.message.contains('3'), "{leak_err}");
         assert!(
-            err.message.to_lowercase().contains("fuel"),
-            "expected fuel exhaustion trap message, got: {}",
-            err.message
+            plugin_sandbox::eval_session(&mut leak_sess, b"a.tky", b"", b"")
+                .err()
+                .expect("leaked session tainted")
+                .message
+                .contains("tainted")
         );
 
-        let runtime = build_tokio_runtime()?;
-        let module = Module::new(&engine, loop_wat.as_bytes())
-            .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-        let live = runtime.block_on(async {
-            let mut store = Store::new(&engine, ());
-            store
-                .set_fuel(50_000)
-                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-            store
-                .fuel_async_yield_interval(Some(10_000))
-                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-            let instance = Linker::new(&engine)
-                .instantiate_async(&mut store, &module)
-                .await
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            let check_fn = instance
-                .get_typed_func::<(i32, i32), i64>(&mut store, "tky_plugin_check")
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            let trap_err = check_fn
-                .call_async(&mut store, (0, 0))
-                .await
-                .expect_err("infinite loop must exhaust fuel");
-            assert!(
-                format!("{trap_err:#}").to_lowercase().contains("fuel"),
-                "expected fuel trap, got: {trap_err:#}"
-            );
-            store
-                .set_fuel(1_000)
-                .map_err(|e| BridgeError::runtime_trap(e.to_string()))?;
-            let live_fn = instance
-                .get_typed_func::<(), i64>(&mut store, "tky_live_allocations")
-                .map_err(|e| BridgeError::compile_error(e.to_string()))?;
-            live_fn
-                .call_async(&mut store, ())
-                .await
-                .map_err(|e| BridgeError::runtime_trap(e.to_string()))
-        })?;
-        assert_eq!(live, 0);
+        // Memory growth past 64 MiB and table growth past 65,536 are denied (return -1, so trap here).
+        let oom_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (if (i32.eq (memory.grow (i32.const 2048)) (i32.const -1))
+                    (then unreachable))
+                  (i32.const 0))
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
+            )
+            "#,
+            wit_types_wat()
+        );
+        let mut oom_sess = plugin_sandbox::open_session_wat(&engine, &cache, &oom_wat, 100_000)?;
+        let oom_err = plugin_sandbox::eval_session(&mut oom_sess, b"a.tky", b"", b"")
+            .err()
+            .expect("memory growth > 64 MiB must be denied");
+        assert_eq!(oom_err.kind, ErrorKind::RuntimeTrap);
+
+        let table_wat = format!(
+            r#"
+            (component
+              (core module $m
+                (memory (export "memory") 1)
+                (table 1 funcref)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+                (func (export "check") (param i32 i32 i32 i32 i32 i32) (result i32)
+                  (if (i32.eq (table.grow (ref.null func) (i32.const 65536)) (i32.const -1))
+                    (then unreachable))
+                  (i32.const 0))
+              )
+              (core instance $i (instantiate $m))
+              {}
+              (func $check (param "input" $check-input) (result $diag-list)
+                (canon lift (core func $i "check") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+              (export "check" (func $check))
+            )
+            "#,
+            wit_types_wat()
+        );
+        let mut table_sess =
+            plugin_sandbox::open_session_wat(&engine, &cache, &table_wat, 100_000)?;
+        let table_err = plugin_sandbox::eval_session(&mut table_sess, b"a.tky", b"", b"")
+            .err()
+            .expect("table growth > 65536 must be denied");
+        assert_eq!(table_err.kind, ErrorKind::RuntimeTrap);
         Ok(())
     }
 
     #[test]
-    fn core_runner_supports_sys_exit_cleanly_with_zero_leaks() -> Result<(), BridgeError> {
+    fn c_abi_binary_frames_roundtrip_and_validate_inputs() -> Result<(), BridgeError> {
         let _compilation = concurrent_compilation();
-        let wat = r#"
-          (module
-            (import "tky_host" "sys_exit" (func $sys_exit (param i64) (result i32)))
-            (memory (export "memory") 1)
-            (func (export "tky_live_allocations") (result i64) (i64.const 0))
-            (func (export "tky_wasm_fiber_ctx_new") (result i32) (i32.const 64))
-            (func (export "tky_wasm_fiber_ctx_free") (param i32))
-            (func (export "tky_wasm_env_new") (result i32) (i32.const 128))
-            (func (export "tky_wasm_env_free") (param i32))
-            (func (export "tky_wasm_alloc_raw") (param i32 i32) (result i32) (i32.const 256))
-            (func (export "tky_wasm_free_raw") (param i32))
-            (func (export "tky_wasm_release") (param i32 i64))
-            (func (export "tky_entry_main") (param i32 i32 i32) (result i32)
-              (call $sys_exit (i64.const 42)))
-          )
-        "#;
-        let path = temp_wasm_file("sys_exit", wat.as_bytes())?;
-        let resp = run_core_module(
-            path.to_str().unwrap_or(""),
-            "tky_entry_main",
-            Vec::new(),
-            10_000,
-            true,
-        )?;
-        assert!(resp.ok);
-        assert_eq!(resp.exit_code, 42);
-        assert_eq!(resp.live_allocations, 0);
-        assert_eq!(resp.stderr, "");
-        let _ = std::fs::remove_file(path);
-        Ok(())
-    }
+        let mut out_ptr = std::ptr::null();
+        let mut out_len = 0usize;
 
-    #[test]
-    fn parse_env_max_memory_bytes_preserves_defaults_and_bounds() {
-        let mib = 1024 * 1024;
+        // Null output pointers return -1.
         assert_eq!(
-            core_runner::parse_env_max_memory_bytes(
-                None,
-                core_runner::DEFAULT_CORE_MAX_MEMORY_BYTES
-            ),
-            128 * mib
+            unsafe {
+                tky_wasmtime_plugin_open(std::ptr::null(), 0, std::ptr::null_mut(), &mut out_len)
+            },
+            STATUS_INVALID_OUT
         );
         assert_eq!(
-            core_runner::parse_env_max_memory_bytes(
-                None,
-                core_runner::WASM_COMPILER_MAX_MEMORY_BYTES
-            ),
-            1024 * mib
+            unsafe { tky_wasmtime_cache_stats_bin(&mut out_ptr, std::ptr::null_mut()) },
+            STATUS_INVALID_OUT
         );
-        assert_eq!(
-            core_runner::parse_env_max_memory_bytes(Some("0"), 128 * mib),
-            128 * mib
-        );
-        assert_eq!(
-            core_runner::parse_env_max_memory_bytes(Some("not-a-number"), 1024 * mib),
-            1024 * mib
-        );
-        assert_eq!(
-            core_runner::parse_env_max_memory_bytes(Some(" 512 "), 128 * mib),
-            512 * mib
-        );
-        assert_eq!(
-            core_runner::parse_env_max_memory_bytes(Some("1"), 128 * mib),
-            mib
-        );
-        assert_eq!(
-            core_runner::parse_env_max_memory_bytes(Some("9999"), 128 * mib),
-            core_runner::MAX_CORE_MEMORY_MIB * mib
-        );
+
+        // Invalid paths produce Err binary frames.
+        for path in [std::ptr::null(), c" ".as_ptr(), c"\xff".as_ptr()] {
+            let rc = unsafe { tky_wasmtime_plugin_open(path, 0, &mut out_ptr, &mut out_len) };
+            assert_eq!(rc, STATUS_ERR);
+            let frame = read_frame(out_ptr, out_len);
+            let mut r = FrameReader::new(&frame);
+            assert_eq!(r.u8(), 0);
+            assert_eq!(r.u8(), ErrorKind::InvalidInput.as_byte());
+            assert!(!r.string().is_empty());
+            assert!(r.is_eof());
+        }
+
+        // Core Wasm file is rejected via tky_wasmtime_plugin_open.
+        let core_file = TempFile::new("core_wasm", b"\0asm\x01\x00\x00\x00")?;
+        let core_c = CString::new(core_file.path().to_str().unwrap())
+            .map_err(|e| BridgeError::invalid_input(e.to_string()))?;
+        let rc =
+            unsafe { tky_wasmtime_plugin_open(core_c.as_ptr(), 0, &mut out_ptr, &mut out_len) };
+        assert_eq!(rc, STATUS_ERR);
+        let frame = read_frame(out_ptr, out_len);
+        let mut r = FrameReader::new(&frame);
+        assert_eq!(r.u8(), 0);
+        assert_eq!(r.u8(), ErrorKind::SandboxViolation.as_byte());
+        assert!(r.string().contains("Core Wasm"));
+        assert!(r.is_eof());
+
+        // Symlink file is rejected via tky_wasmtime_plugin_open.
+        #[cfg(unix)]
+        {
+            let link_path = std::env::temp_dir().join(format!(
+                "tky_wasmtime_bridge_test_symlink_{}_{}.wasm",
+                std::process::id(),
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::os::unix::fs::symlink(core_file.path(), &link_path)
+                .map_err(|e| BridgeError::io_failure(e.to_string()))?;
+            let link_c = CString::new(link_path.to_str().unwrap())
+                .map_err(|e| BridgeError::invalid_input(e.to_string()))?;
+            let rc =
+                unsafe { tky_wasmtime_plugin_open(link_c.as_ptr(), 0, &mut out_ptr, &mut out_len) };
+            let _ = std::fs::remove_file(&link_path);
+            assert_eq!(rc, STATUS_ERR);
+            let frame = read_frame(out_ptr, out_len);
+            let mut r = FrameReader::new(&frame);
+            assert_eq!(r.u8(), 0);
+            assert_eq!(r.u8(), ErrorKind::SandboxViolation.as_byte());
+            assert!(r.string().contains("symlink"));
+        }
+
+        // Empty file is rejected.
+        let empty_file = TempFile::new("empty", b"")?;
+        let empty_c = CString::new(empty_file.path().to_str().unwrap())
+            .map_err(|e| BridgeError::invalid_input(e.to_string()))?;
+        let rc =
+            unsafe { tky_wasmtime_plugin_open(empty_c.as_ptr(), 0, &mut out_ptr, &mut out_len) };
+        assert_eq!(rc, STATUS_ERR);
+        let frame = read_frame(out_ptr, out_len);
+        assert_eq!(frame[0], 0);
+        assert_eq!(frame[1], ErrorKind::InvalidInput.as_byte());
+
+        // Register a WAT session directly to test full eval/close binary ABI.
+        let engine = global_engine()?;
+        let wat = diagnostic_stateful_component_wat();
+        let sess = plugin_sandbox::open_session_wat(engine, global_cache(), &wat, 1_000_000)?;
+        let handle = alloc_session_handle(sess)?;
+
+        // Empty (NULL, 0) slices work cleanly.
+        let rc = unsafe {
+            tky_wasmtime_plugin_eval(
+                handle,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, STATUS_OK);
+        let frame = read_frame(out_ptr, out_len);
+        let mut r = FrameReader::new(&frame);
+        assert_eq!(r.u8(), 1);
+        let _elapsed = r.u64();
+        assert_eq!(r.i64(), 0);
+        assert_eq!(r.u64(), 1);
+        assert_eq!(r.u32(), 1);
+        assert_eq!(r.i64(), 1); // $calls
+        assert_eq!(r.i64(), 0); // file len
+        assert_eq!(r.i64(), 0); // source len
+        assert_eq!(r.i64(), 0); // ast len
+        assert_eq!(r.u8(), 1); // warning
+        assert_eq!(r.string(), "W001");
+        assert_eq!(r.string(), "use const");
+        assert_eq!(r.u8(), 1); // has_fix
+        assert_eq!(r.i64(), 1);
+        assert_eq!(r.i64(), 0);
+        assert_eq!(r.i64(), 1);
+        assert_eq!(r.i64(), 3);
+        assert_eq!(r.string(), "const x = 1");
+        assert!(r.is_eof());
+
+        // Invalid UTF-8 file does NOT taint session.
+        let bad_utf8 = [0xffu8, 0xfe];
+        let rc = unsafe {
+            tky_wasmtime_plugin_eval(
+                handle,
+                bad_utf8.as_ptr(),
+                bad_utf8.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, STATUS_ERR);
+        let frame = read_frame(out_ptr, out_len);
+        assert_eq!(frame[0], 0);
+        assert_eq!(frame[1], ErrorKind::InvalidInput.as_byte());
+
+        // Session is still usable after InvalidInput.
+        let rc = unsafe {
+            tky_wasmtime_plugin_eval(
+                handle,
+                b"ok.tky".as_ptr(),
+                6,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, STATUS_OK);
+        let frame = read_frame(out_ptr, out_len);
+        let mut r = FrameReader::new(&frame);
+        assert_eq!(r.u8(), 1);
+        let _elapsed = r.u64();
+        assert_eq!(r.i64(), 0);
+        assert_eq!(r.u64(), 2);
+
+        // Close returns 1 first time, 0 second time, and eval on closed handle errors.
+        assert_eq!(tky_wasmtime_plugin_close(handle), 1);
+        assert_eq!(tky_wasmtime_plugin_close(handle), 0);
+        let rc = unsafe {
+            tky_wasmtime_plugin_eval(
+                handle,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &mut out_ptr,
+                &mut out_len,
+            )
+        };
+        assert_eq!(rc, STATUS_ERR);
+        let frame = read_frame(out_ptr, out_len);
+        assert_eq!(frame[0], 0);
+        assert_eq!(frame[1], ErrorKind::InvalidInput.as_byte());
+
+        // Cache stats and clear frames.
+        let rc = unsafe { tky_wasmtime_cache_stats_bin(&mut out_ptr, &mut out_len) };
+        assert_eq!(rc, STATUS_OK);
+        let frame = read_frame(out_ptr, out_len);
+        let mut r = FrameReader::new(&frame);
+        assert_eq!(r.u8(), 1);
+        assert!(r.u64() >= 1);
+        let _hits = r.u64();
+        assert!(r.u64() >= 1);
+        assert!(r.is_eof());
+        assert!(tky_wasmtime_cache_clear() >= 1);
+        Ok(())
     }
 }

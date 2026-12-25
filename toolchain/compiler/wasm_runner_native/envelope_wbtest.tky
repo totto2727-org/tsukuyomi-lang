@@ -1,24 +1,173 @@
-test "bridge arguments and success payloads preserve escaped text and exit status" =
-  let _ = @test.assertEq (encodeStrArgsJson (@array.fromList ["a b", "c\"d"])) "[\"a b\",\"c\\\"d\"]"
-  (
-    let obj = parseEnvelope "{\"ok\":true,\"exit_code\":17,\"stdout\":\"done\"}"
-    let _ = @test.assertEq (getIntOr obj "exit_code" 0) 17
-    @test.assertEq (getStrOr obj "stdout" "") "done"
-  ) |> catch | @wasm_runner.WasmRunnerError { message, kind = _ } -> @test.assertEq message ""
+-- Whitebox tests for compact binary frame decoding in @wasm_runner_native
 
-test "bridge errors preserve the input diagnostic and reject malformed JSON" =
-  let failure = \raw ->
+fn pushU32LE : MutableBuffer -> Int -> Unit with { Mut }
+fn pushU32LE b v =
+  let u0 = v % 256
+  let q0 = v / 256
+  let u1 = q0 % 256
+  let q1 = q0 / 256
+  let u2 = q1 % 256
+  let u3 = (q1 / 256) % 256
+  let _ = @mutableBuffer.pushByte b u0
+  let _ = @mutableBuffer.pushByte b u1
+  let _ = @mutableBuffer.pushByte b u2
+  @mutableBuffer.pushByte b u3
+
+fn pushI64LE : MutableBuffer -> Int -> Unit with { Mut }
+fn pushI64LE b v =
+  if v >= 0 then
+    let lo = v % 4294967296
+    let hi = v / 4294967296
+    let _ = pushU32LE b lo
+    pushU32LE b hi
+  else
+    let shifted = v + 4294967296 * 2147483648
+    let lo = shifted % 4294967296
+    let hi = (shifted / 4294967296) + 2147483648
+    let _ = pushU32LE b lo
+    pushU32LE b hi
+
+fn pushBytesU32 : MutableBuffer -> String -> Unit with { Mut }
+fn pushBytesU32 b s =
+  let _ = pushU32LE b (@str.len s)
+  if @str.len s > 0 then @mutableBuffer.pushStr b s else ()
+
+test "decodeOpenFrame decodes valid ok frame and err frame" =
+  let ok =
     (
-      let _ = parseEnvelope raw
-      ("", "")
-    ) |> catch | @wasm_runner.WasmRunnerError { kind, message } -> (@wasm_runner.errorKindToCode kind, message)
-  let _ = @test.assertEq (failure "{\"ok\":false,\"error_kind\":\"invalid_input\",\"message\":\"missing path\"}") ("invalid_input", "missing path")
-  let (code, detail) = failure "{"
-  let _ = @test.assertEq code "runtime_trap"
-  @test.assertTrue (@str.contains detail "invalid bridge JSON response")
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushI64LE b 42
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushBytesU32 b "abc123"
+        let info = decodeOpenFrame b
+        let _ = @test.assertEq info.sessionId 42
+        let _ = @test.assertTrue info.cacheHit
+        let _ = @test.assertEq info.moduleSha256 "abc123"
+        true)
+    ) |> catch | @wasm_runner.WasmRunnerError { kind = _, message = _ } -> false
+  let _ = @test.assertTrue ok
 
-test "wrong JSON types use the caller defaults" =
-  let value = @json.JString "42"
-  let _ = @test.assertEq (getIntOr value "exit_code" 17) 17
-  let _ = @test.assertEq (getStrOr value "stdout" "fallback") "fallback"
-  @test.assertEq (getBoolOr value "ok" false) false
+  let errInfo =
+    (
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 0
+        let _ = @mutableBuffer.pushByte b 0
+        let _ = pushBytesU32 b "core wasm rejected"
+        let _ = decodeOpenFrame b
+        ("", ""))
+    ) |> catch | @wasm_runner.WasmRunnerError { kind, message } -> (@wasm_runner.errorKindToCode kind, message)
+  @test.assertEq errInfo ("sandbox_violation", "core wasm rejected")
+
+test "decodeEvalFrame roundtrips diagnostics with and without fix" =
+  let ok =
+    (
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushI64LE b 123
+        let _ = pushI64LE b 0
+        let _ = pushI64LE b 5
+        let _ = pushU32LE b 2
+        -- Diagnostic 0: warning with fix
+        let _ = pushI64LE b 10
+        let _ = pushI64LE b 2
+        let _ = pushI64LE b 10
+        let _ = pushI64LE b 8
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushBytesU32 b "W001"
+        let _ = pushBytesU32 b "msg1"
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushI64LE b 10
+        let _ = pushI64LE b 2
+        let _ = pushI64LE b 10
+        let _ = pushI64LE b 8
+        let _ = pushBytesU32 b "fixed"
+        -- Diagnostic 1: info without fix
+        let _ = pushI64LE b 12
+        let _ = pushI64LE b 1
+        let _ = pushI64LE b 12
+        let _ = pushI64LE b 4
+        let _ = @mutableBuffer.pushByte b 2
+        let _ = pushBytesU32 b "I002"
+        let _ = pushBytesU32 b "msg2"
+        let _ = @mutableBuffer.pushByte b 0
+        let res = decodeEvalFrame b
+        let _ = @test.assertEq res.elapsedUs 123
+        let _ = @test.assertEq res.liveAllocations 0
+        let _ = @test.assertEq res.evalCount 5
+        if @array.len res.diagnostics == 2 then
+          let d0 = @array.at res.diagnostics 0
+          let _ = @test.assertEq d0.line 10
+          let _ = @test.assertEq d0.code "W001"
+          let _ = @test.assertEq d0.message "msg1"
+          let _ =
+            match d0.fix with
+              | Some edit -> @test.assertEq edit.replacement "fixed"
+              | None -> @test.fail "expected fix on d0"
+          let d1 = @array.at res.diagnostics 1
+          let _ = @test.assertEq d1.code "I002"
+          let _ =
+            match d1.fix with
+              | None -> ()
+              | Some _ -> @test.fail "expected None fix on d1"
+          true
+        else
+          false)
+    ) |> catch | @wasm_runner.WasmRunnerError { kind = _, message = _ } -> false
+  @test.assertTrue ok
+
+test "decodeCacheStatsFrame decodes counts and rejects malformed frames" =
+  let ok =
+    (
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushI64LE b 3
+        let _ = pushI64LE b 10
+        let _ = pushI64LE b 4
+        let s = decodeCacheStatsFrame b
+        let _ = @test.assertEq s.entries 3
+        let _ = @test.assertEq s.hits 10
+        let _ = @test.assertEq s.misses 4
+        true)
+    ) |> catch | @wasm_runner.WasmRunnerError { kind = _, message = _ } -> false
+  let _ = @test.assertTrue ok
+
+  let truncOpen =
+    (
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = @mutableBuffer.pushByte b 2
+        let _ = decodeOpenFrame b
+        "")
+    ) |> catch | @wasm_runner.WasmRunnerError { kind, message = _ } -> @wasm_runner.errorKindToCode kind
+  let _ = @test.assertEq truncOpen "runtime_trap"
+
+  let truncEval =
+    (
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushI64LE b 0
+        let _ = pushI64LE b 0
+        let _ = pushI64LE b 1
+        let _ = pushU32LE b 1
+        let _ = decodeEvalFrame b
+        "")
+    ) |> catch | @wasm_runner.WasmRunnerError { kind, message = _ } -> @wasm_runner.errorKindToCode kind
+  let _ = @test.assertEq truncEval "runtime_trap"
+
+  let badStats =
+    (
+      @mut.withLocalMut (\() ->
+        let b = @mutableBuffer.new ()
+        let _ = @mutableBuffer.pushByte b 1
+        let _ = pushI64LE b 0
+        let _ = decodeCacheStatsFrame b
+        "")
+    ) |> catch | @wasm_runner.WasmRunnerError { kind, message = _ } -> @wasm_runner.errorKindToCode kind
+  @test.assertEq badStats "runtime_trap"

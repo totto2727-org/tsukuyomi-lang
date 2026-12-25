@@ -1069,3 +1069,659 @@ pub fn cabiSyncLower args res memory realloc =
     results = if indirectResult then @array.empty () else res.lanes,
     options = opts
   }
+
+pub(all) record CabiLift {
+  params : Array Int,
+  results : Array Int,
+  options : Array CmCanonOpt,
+  needsPostReturn : Bool
+}
+
+-- Synchronous canon lift puts indirect arguments and indirect results into memory.
+-- Post-return is required when the lifted result owns dynamic storage (strings/lists).
+pub fn cabiSyncLift : CabiFlat -> CabiFlat -> Int -> Int -> Int -> CabiLift
+pub fn cabiSyncLift args res memory realloc postReturn =
+  let indirectArgs = @array.len args.lanes > 16
+  let indirectResult = @array.len res.lanes > 1
+  let pointer = @array.fromList [127]
+  let needRealloc = args.dynamicStorage || indirectArgs
+  let needMem = needRealloc || indirectResult || res.dynamicStorage
+  let needPost = res.dynamicStorage && postReturn >= 0
+  let o0 = if needMem then @array.fromList [OptUtf8, OptMemory memory] else @array.empty ()
+  let o1 = if needRealloc then @array.concat o0 (@array.fromList [OptRealloc realloc]) else o0
+  let o2 = if needPost then @array.concat o1 (@array.fromList [OptPostReturn postReturn]) else o1
+  CabiLift {
+    params = if indirectArgs then pointer else args.lanes,
+    results = if indirectResult then pointer else res.lanes,
+    options = o2,
+    needsPostReturn = needPost
+  }
+
+-- ---- Shared Workspace Helpers & Topological Named-Type Collector ----
+
+pub(all) type CmNamedKind =
+  | CmNamedRecord
+  | CmNamedEnum
+  | CmNamedVariant
+  | CmNamedError
+
+pub(all) record CmNamedType {
+  defId : @typ.DefId,
+  name : String,
+  kind : CmNamedKind
+}
+
+pub(all) type CabiKind =
+  | CkUnit
+  | CkBool
+  | CkS8
+  | CkU8
+  | CkS16
+  | CkU16
+  | CkS32
+  | CkU32
+  | CkS64
+  | CkU64
+  | CkF32
+  | CkF64
+  | CkChar
+  | CkString
+  | CkBytes
+  | CkMutBuf
+  | CkList CabiTyLayout
+  | CkArray CabiTyLayout
+  | CkTuple (Array CabiFieldInfo)
+  | CkRecord String (Array CabiFieldInfo)
+  | CkEnum String Int
+  | CkVariant String Int Int (Array CabiCaseInfo)
+  | CkOption Int Int CabiTyLayout
+  | CkResult Int Int (Option CabiTyLayout) (Option CabiTyLayout)
+  | CkError String Int (Array CabiFieldInfo)
+
+pub(all) record CabiFieldInfo {
+  name : String,
+  offset : Int,
+  layout : CabiTyLayout
+}
+
+pub(all) record CabiCaseInfo {
+  name : String,
+  tag : Int,
+  arity : Int,
+  tupleFields : Array CabiFieldInfo,
+  payload : Option CabiTyLayout
+}
+
+pub(all) record CabiTyLayout {
+  size : Int,
+  align : Int,
+  flat : CabiFlat,
+  hasDynStorage : Bool,
+  kind : CabiKind
+}
+
+fn cabiDummySpan : Unit -> @syn.Span
+fn cabiDummySpan () = @syn.Span { file = "", line = 0, col = 0 }
+
+fn cabiDummyDef : Unit -> @typ.DefId
+fn cabiDummyDef () = @typ.DefId { pkg = (-1), name = "" }
+
+fn cabiDummyRec : Unit -> @typ.RecordInfo with { Mut }
+fn cabiDummyRec () =
+  @typ.RecordInfo {
+    id = cabiDummyDef (), name = "", vis = @syn.VisPrivate, typeParams = [],
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (),
+    whereClause = None, derivesSchema = false, isFiberLocal = false, span = cabiDummySpan ()
+  }
+
+fn cabiDummyAdt : Unit -> @typ.AdtInfo
+fn cabiDummyAdt () =
+  @typ.AdtInfo {
+    id = cabiDummyDef (), vis = @syn.VisPrivate, typeParams = [],
+    variants = [], derivesSchema = false, isFiberLocal = false, span = cabiDummySpan ()
+  }
+
+fn cabiDummyErr : Unit -> @typ.ErrorInfo with { Mut }
+fn cabiDummyErr () =
+  @typ.ErrorInfo {
+    id = cabiDummyDef (), name = "", vis = @syn.VisPrivate, tag = 0,
+    fieldNames = [], fieldTys = [], fieldIndex = @map.empty (), span = cabiDummySpan ()
+  }
+
+fn cabiDummyFn : Unit -> @typ.FnInfo with { Mut }
+fn cabiDummyFn () =
+  @typ.FnInfo {
+    name = "", vis = @syn.VisPrivate, params = [], paramTys = [], retTy = @typ.TUnit,
+    effects = @typ.pureRow (), hasExplicitSig = false, reqExprs = [], ensExprs = [],
+    body = @syn.EUnit (cabiDummySpan ()), span = cabiDummySpan (),
+    traitBounds = [], polyLitObls = [], isMonoTemplate = false
+  }
+
+pub fn cmIsStdType : @typ.CheckedWorkspace -> @typ.DefId -> String -> String -> Bool
+pub fn cmIsStdType ws d pkgPath typeName =
+  if d.pkg >= 0 && d.pkg < @list.len ws.packages then
+    let p = @list.at ws.packages d.pkg
+    p.path == pkgPath && d.name == typeName
+  else
+    false
+
+pub fn cmIsBytesTy : @typ.CheckedWorkspace -> @typ.Ty -> Bool
+pub fn cmIsBytesTy ws t =
+  match t with
+    | @typ.TNamed d -> cmIsStdType ws d "std/bytes" "Bytes"
+    | @typ.TApplied d args -> @list.len args == 0 && cmIsStdType ws d "std/bytes" "Bytes"
+    | _ -> false
+
+pub fn cmIsVisPrivate : @syn.Vis -> Bool
+pub fn cmIsVisPrivate v =
+  match v with
+    | @syn.VisPrivate -> true
+    | _ -> false
+
+pub fn cmIsUnitTy : @typ.Ty -> Bool
+pub fn cmIsUnitTy t =
+  match t with
+    | @typ.TUnit -> true
+    | _ -> false
+
+pub fn cmIsPureEnum : List @typ.VariantInfo -> Int -> Int -> Bool
+pub fn cmIsPureEnum vs i n =
+  if i < 0 || i >= n || i >= @list.len vs then true
+  else if (@list.at vs i).arity != 0 then false
+  else cmIsPureEnum vs (i + 1) n
+
+fn cmPkgHasMain : List @typ.CheckedPkg -> Int -> Int -> Bool with { Mut }
+fn cmPkgHasMain pkgs i n =
+  if i < 0 || i >= n || i >= @list.len pkgs then false
+  else
+    let p = @list.at pkgs i
+    if p.isMain && @map.has p.fns "main" then true
+    else cmPkgHasMain pkgs (i + 1) n
+
+pub fn cmWorkspaceHasMain : @typ.CheckedWorkspace -> Bool with { Mut }
+pub fn cmWorkspaceHasMain ws =
+  cmPkgHasMain ws.packages 0 (@list.len ws.packages)
+
+fn cmCollectMapKeys : List String -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn cmCollectMapKeys ks i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let _ = @mutableMap.set out (@list.at ks i) 1
+    cmCollectMapKeys ks (i + 1) n out
+
+fn cmCollectMainImportsLoop : List @typ.CheckedPkg -> Int -> Int -> MutableMap String Int -> Unit with { Mut }
+fn cmCollectMainImportsLoop pkgs i n out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if p.isMain then
+        let ks = @map.keys p.imports
+        cmCollectMapKeys ks 0 (@list.len ks) out
+      else ()
+    cmCollectMainImportsLoop pkgs (i + 1) n out
+
+pub fn cmMainDirectImports : @typ.CheckedWorkspace -> MutableMap String Int with { Mut }
+pub fn cmMainDirectImports ws =
+  let out = @mutableMap.new ()
+  let _ = cmCollectMainImportsLoop ws.packages 0 (@list.len ws.packages) out
+  out
+
+pub fn cmIsExportablePkg : @typ.CheckedPkg -> Bool -> MutableMap String Int -> Bool with { Mut }
+pub fn cmIsExportablePkg pkg hasMain mainDirectImports =
+  if hasMain then
+    pkg.isMain || (not pkg.isStd && @mutableMap.has mainDirectImports pkg.path && @list.len pkg.foreignFnNames == 0)
+  else
+    not pkg.isStd
+
+pub fn cmIsExportedFn : @typ.CheckedPkg -> String -> @typ.FnInfo -> Bool -> MutableMap String Int -> Bool with { Mut }
+pub fn cmIsExportedFn pkg fname finfo hasMain mainDirectImports =
+  if fname == "main" then false
+  else if cmIsVisPrivate finfo.vis then false
+  else if finfo.isMonoTemplate || @list.len finfo.traitBounds > 0 then false
+  else cmIsExportablePkg pkg hasMain mainDirectImports
+
+fn cmVisitDef : @typ.CheckedWorkspace -> @typ.DefId -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitDef ws d visiting visited out =
+  if d.pkg < 0 || d.pkg >= @list.len ws.packages then ()
+  else if cmIsStdType ws d "std/bytes" "Bytes" then ()
+  else if cmIsStdType ws d "std/option" "Option" then ()
+  else if cmIsStdType ws d "std/result" "Result" then ()
+  else
+    let k = @typ.defKey d
+    if @mutableMap.has visited k || @mutableMap.has visiting k then ()
+    else
+      let _ = @mutableMap.set visiting k 1
+      let pkg = @list.at ws.packages d.pkg
+      let _ =
+        if @map.has pkg.records d.name then
+          let rinfo = @map.getOr pkg.records d.name (cabiDummyRec ())
+          let _ = cmVisitTyList ws rinfo.fieldTys 0 (@list.len rinfo.fieldTys) visiting visited out
+          @mutableArray.push out (CmNamedType { defId = d, name = d.name, kind = CmNamedRecord })
+        else if @map.has pkg.adts d.name then
+          let ainfo = @map.getOr pkg.adts d.name (cabiDummyAdt ())
+          if @list.len ainfo.variants == 0 then ()
+          else if cmIsPureEnum ainfo.variants 0 (@list.len ainfo.variants) then
+            @mutableArray.push out (CmNamedType { defId = d, name = d.name, kind = CmNamedEnum })
+          else
+            let _ = cmVisitVariants ws ainfo.variants 0 (@list.len ainfo.variants) visiting visited out
+            @mutableArray.push out (CmNamedType { defId = d, name = d.name, kind = CmNamedVariant })
+        else if @map.has pkg.errors d.name then
+          let einfo = @map.getOr pkg.errors d.name (cabiDummyErr ())
+          let _ = cmVisitTyList ws einfo.fieldTys 0 (@list.len einfo.fieldTys) visiting visited out
+          @mutableArray.push out (CmNamedType { defId = d, name = d.name, kind = CmNamedError })
+        else ()
+      @mutableMap.set visited k 1
+
+fn cmVisitVariants : @typ.CheckedWorkspace -> List @typ.VariantInfo -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitVariants ws vs i n visiting visited out =
+  if i < 0 || i >= n || i >= @list.len vs then ()
+  else
+    let v = @list.at vs i
+    let _ = cmVisitTyList ws v.fieldTys 0 (@list.len v.fieldTys) visiting visited out
+    cmVisitVariants ws vs (i + 1) n visiting visited out
+
+fn cmVisitTyList : @typ.CheckedWorkspace -> List @typ.Ty -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitTyList ws ts i n visiting visited out =
+  if i < 0 || i >= n || i >= @list.len ts then ()
+  else
+    let _ = cmVisitTy ws (@list.at ts i) visiting visited out
+    cmVisitTyList ws ts (i + 1) n visiting visited out
+
+pub fn cmVisitTy : @typ.CheckedWorkspace -> @typ.Ty -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+pub fn cmVisitTy ws t visiting visited out =
+  match t with
+    | @typ.TList inner -> cmVisitTy ws inner visiting visited out
+    | @typ.TArray inner -> cmVisitTy ws inner visiting visited out
+    | @typ.TSlab inner -> cmVisitTy ws inner visiting visited out
+    | @typ.TMutableArray inner -> cmVisitTy ws inner visiting visited out
+    | @typ.TRefined _ inner -> cmVisitTy ws inner visiting visited out
+    | @typ.TSimd inner _ -> cmVisitTy ws inner visiting visited out
+    | @typ.TTuple elems -> cmVisitTyList ws elems 0 (@list.len elems) visiting visited out
+    | @typ.TApplied d args ->
+      if @list.len args == 1 && cmIsStdType ws d "std/option" "Option" then
+        cmVisitTy ws (@list.at args 0) visiting visited out
+      else if @list.len args == 2 && cmIsStdType ws d "std/result" "Result" then
+        let _ = cmVisitTy ws (@list.at args 0) visiting visited out
+        cmVisitTy ws (@list.at args 1) visiting visited out
+      else if @list.len args == 0 && cmIsStdType ws d "std/bytes" "Bytes" then ()
+      else if @list.len args == 0 then
+        cmVisitDef ws d visiting visited out
+      else
+        cmVisitTyList ws args 0 (@list.len args) visiting visited out
+    | @typ.TNamed d -> cmVisitDef ws d visiting visited out
+    | @typ.TError d -> cmVisitDef ws d visiting visited out
+    | _ -> ()
+
+fn cmVisitErrMap : @typ.CheckedWorkspace -> Map String @typ.DefId -> List String -> Int -> Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitErrMap ws errMap ks i n visiting visited out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let d = @map.getOr errMap (@list.at ks i) (cabiDummyDef ())
+    let _ = cmVisitDef ws d visiting visited out
+    cmVisitErrMap ws errMap ks (i + 1) n visiting visited out
+
+fn cmVisitPkgExports : @typ.CheckedWorkspace -> @typ.CheckedPkg -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitPkgExports ws pkg hasMain mainDirectImports visiting visited out =
+  cmVisitPkgFns ws pkg pkg.fnNames 0 (@list.len pkg.fnNames) hasMain mainDirectImports visiting visited out
+
+fn cmVisitPkgFns : @typ.CheckedWorkspace -> @typ.CheckedPkg -> List String -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitPkgFns ws pkg fnames i n hasMain mainDirectImports visiting visited out =
+  if i < 0 || i >= n || i >= @list.len fnames then ()
+  else
+    let fname = @list.at fnames i
+    let finfo = @map.getOr pkg.fns fname (cabiDummyFn ())
+    let _ =
+      if cmIsExportedFn pkg fname finfo hasMain mainDirectImports then
+        let _ = cmVisitTyList ws finfo.paramTys 0 (@list.len finfo.paramTys) visiting visited out
+        let _ = cmVisitTy ws finfo.retTy visiting visited out
+        let errKs = @map.keys finfo.effects.errors
+        cmVisitErrMap ws finfo.effects.errors errKs 0 (@list.len errKs) visiting visited out
+      else ()
+    cmVisitPkgFns ws pkg fnames (i + 1) n hasMain mainDirectImports visiting visited out
+
+fn cmVisitAllPkgs : @typ.CheckedWorkspace -> List @typ.CheckedPkg -> Int -> Int -> Bool -> MutableMap String Int -> MutableMap String Int -> MutableMap String Int -> MutableArray CmNamedType -> Unit with { Mut }
+fn cmVisitAllPkgs ws pkgs i n hasMain mainDirectImports visiting visited out =
+  if i < 0 || i >= n || i >= @list.len pkgs then ()
+  else
+    let p = @list.at pkgs i
+    let _ =
+      if cmIsExportablePkg p hasMain mainDirectImports then
+        cmVisitPkgExports ws p hasMain mainDirectImports visiting visited out
+      else ()
+    cmVisitAllPkgs ws pkgs (i + 1) n hasMain mainDirectImports visiting visited out
+
+pub fn collectReachableNamedTypes : @typ.CheckedWorkspace -> Array CmNamedType with { Mut }
+pub fn collectReachableNamedTypes ws =
+  let hasMain = cmWorkspaceHasMain ws
+  let mainImports = cmMainDirectImports ws
+  let visiting = @mutableMap.new ()
+  let visited = @mutableMap.new ()
+  let out = @mutableArray.new ()
+  let _ = cmVisitAllPkgs ws ws.packages 0 (@list.len ws.packages) hasMain mainImports visiting visited out
+  @mutableArray.toArray out
+
+-- ---- Recursive Canonical ABI Layout Calculator over @typ.Ty ----
+
+fn cabiScalarLayout : Int -> Int -> Int -> CabiKind -> CabiTyLayout
+fn cabiScalarLayout sz al lane kind =
+  CabiTyLayout { size = sz, align = al, flat = cabiFlatScalar lane, hasDynStorage = false, kind = kind }
+
+fn cabiPtrLenLayout : CabiKind -> CabiTyLayout
+fn cabiPtrLenLayout kind =
+  CabiTyLayout { size = 8, align = 4, flat = cabiFlatList (), hasDynStorage = true, kind = kind }
+
+fn cabiUnitLayout : Unit -> CabiTyLayout
+fn cabiUnitLayout () =
+  CabiTyLayout { size = 0, align = 1, flat = cabiFlatUnit (), hasDynStorage = false, kind = CkUnit }
+
+fn cabiLayoutFieldsLoop :
+  @typ.CheckedWorkspace -> List String -> List @typ.Ty -> Int -> Int -> Int ->
+  Ref -> Ref -> MutableArray Int -> Ref -> MutableArray CabiFieldInfo -> Unit with { Mut }
+fn cabiLayoutFieldsLoop ws fnames ftys i n depth cursor maxAlign flatLanes hasDyn out =
+  if i < 0 || i >= n || i >= @list.len ftys then ()
+  else
+    let nm = if i < @list.len fnames then @list.at fnames i else "field" ++ @int.toString i
+    let lay = cabiLayoutTyDepth ws (@list.at ftys i) (depth + 1)
+    let off = cabiAlignTo (@ref.get cursor) lay.align
+    let _ = @mutableArray.push out (CabiFieldInfo { name = nm, offset = off, layout = lay })
+    let _ = @ref.set cursor (off + lay.size)
+    let _ = if lay.align > @ref.get maxAlign then @ref.set maxAlign lay.align else ()
+    let _ = if lay.hasDynStorage then @ref.set hasDyn 1 else ()
+    let _ = cabiPushInts flatLanes lay.flat.lanes 0 (@array.len lay.flat.lanes)
+    cabiLayoutFieldsLoop ws fnames ftys (i + 1) n depth cursor maxAlign flatLanes hasDyn out
+
+fn cabiPushInts : MutableArray Int -> Array Int -> Int -> Int -> Unit with { Mut }
+fn cabiPushInts dst src i n =
+  if i < 0 || i >= n || i >= @array.len src then ()
+  else
+    let _ = @mutableArray.push dst (@array.at src i)
+    cabiPushInts dst src (i + 1) n
+
+fn cabiBuildFieldsLayout : @typ.CheckedWorkspace -> List String -> List @typ.Ty -> Int -> (Array CabiFieldInfo, Int, Int, CabiFlat, Bool) with { Mut }
+fn cabiBuildFieldsLayout ws fnames ftys depth =
+  let out = @mutableArray.new ()
+  let cursor = @ref.new 0
+  let maxAlign = @ref.new 1
+  let flatLanes = @mutableArray.new ()
+  let hasDyn = @ref.new 0
+  let _ = cabiLayoutFieldsLoop ws fnames ftys 0 (@list.len ftys) depth cursor maxAlign flatLanes hasDyn out
+  let al = @ref.get maxAlign
+  let sz = cabiAlignTo (@ref.get cursor) al
+  let dyn = @ref.get hasDyn != 0
+  (@mutableArray.toArray out, sz, al, CabiFlat { lanes = @mutableArray.toArray flatLanes, dynamicStorage = dyn }, dyn)
+
+fn cabiJoinFlatPair : CabiFlat -> CabiFlat -> CabiFlat with { Mut }
+fn cabiJoinFlatPair left right =
+  let out = @mutableArray.new ()
+  let _ = cabiJoinLanes left.lanes right.lanes 0 out
+  CabiFlat { lanes = @mutableArray.toArray out, dynamicStorage = left.dynamicStorage || right.dynamicStorage }
+
+fn cabiLayoutOptionInner : CabiTyLayout -> CabiTyLayout with { Mut }
+fn cabiLayoutOptionInner inner =
+  let pOff = cabiAlignTo 1 inner.align
+  let al = cabiMax 1 inner.align
+  let sz = cabiAlignTo (pOff + inner.size) al
+  let flat = cabiFlatResult (cabiFlatUnit ()) inner.flat
+  CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = inner.hasDynStorage, kind = CkOption 1 pOff inner }
+
+pub fn cabiLayoutResultTys : Option CabiTyLayout -> Option CabiTyLayout -> CabiTyLayout with { Mut }
+pub fn cabiLayoutResultTys okOpt errOpt =
+  let okSz =
+    match okOpt with
+      | Some l -> l.size
+      | None -> 0
+  let okAl =
+    match okOpt with
+      | Some l -> l.align
+      | None -> 1
+  let okFl =
+    match okOpt with
+      | Some l -> l.flat
+      | None -> cabiFlatUnit ()
+  let okDy =
+    match okOpt with
+      | Some l -> l.hasDynStorage
+      | None -> false
+  let errSz =
+    match errOpt with
+      | Some l -> l.size
+      | None -> 0
+  let errAl =
+    match errOpt with
+      | Some l -> l.align
+      | None -> 1
+  let errFl =
+    match errOpt with
+      | Some l -> l.flat
+      | None -> cabiFlatUnit ()
+  let errDy =
+    match errOpt with
+      | Some l -> l.hasDynStorage
+      | None -> false
+  let maxPAlign = cabiMax okAl errAl
+  let maxPSize = cabiMax okSz errSz
+  let pOff = cabiAlignTo 1 maxPAlign
+  let al = cabiMax 1 maxPAlign
+  let sz = cabiAlignTo (pOff + maxPSize) al
+  let flat = cabiFlatResult okFl errFl
+  CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = okDy || errDy, kind = CkResult 1 pOff okOpt errOpt }
+
+fn cabiLayoutVariantCases :
+  @typ.CheckedWorkspace -> List @typ.VariantInfo -> Int -> Int -> Int ->
+  Ref -> Ref -> CabiFlat -> Ref -> MutableArray CabiCaseInfo -> CabiFlat with { Mut }
+fn cabiLayoutVariantCases ws vs i n depth maxAlign maxSize joined dynRef out =
+  if i < 0 || i >= n || i >= @list.len vs then joined
+  else
+    let v = @list.at vs i
+    let (tf, payloadOpt) =
+      if v.arity == 0 then
+        (@array.empty (), None)
+      else if v.arity == 1 && @list.len v.fieldTys == 1 then
+        let pLay = cabiLayoutTyDepth ws (@list.at v.fieldTys 0) (depth + 1)
+        (@array.empty (), Some pLay)
+      else
+        let (tfields, tsz, tal, tflat, tdyn) = cabiBuildFieldsLayout ws [] v.fieldTys depth
+        (tfields, Some (CabiTyLayout { size = tsz, align = tal, flat = tflat, hasDynStorage = tdyn, kind = CkTuple tfields }))
+    let nextJoined =
+      match payloadOpt with
+        | None -> joined
+        | Some pLay ->
+          let _ = if pLay.align > @ref.get maxAlign then @ref.set maxAlign pLay.align else ()
+          let _ = if pLay.size > @ref.get maxSize then @ref.set maxSize pLay.size else ()
+          let _ = if pLay.hasDynStorage then @ref.set dynRef 1 else ()
+          cabiJoinFlatPair joined pLay.flat
+    let _ = @mutableArray.push out (CabiCaseInfo { name = v.name, tag = v.tag, arity = v.arity, tupleFields = tf, payload = payloadOpt })
+    cabiLayoutVariantCases ws vs (i + 1) n depth maxAlign maxSize nextJoined dynRef out
+
+fn cabiLayoutDef : @typ.CheckedWorkspace -> @typ.DefId -> Int -> CabiTyLayout with { Mut }
+fn cabiLayoutDef ws d depth =
+  if d.pkg < 0 || d.pkg >= @list.len ws.packages || depth > 64 then cabiUnitLayout ()
+  else if cmIsStdType ws d "std/bytes" "Bytes" then cabiPtrLenLayout CkBytes
+  else
+    let pkg = @list.at ws.packages d.pkg
+    if @map.has pkg.records d.name then
+      let rinfo = @map.getOr pkg.records d.name (cabiDummyRec ())
+      if @list.len rinfo.fieldNames == 0 then
+        cabiScalarLayout 1 1 127 (CkEnum d.name 1)
+      else
+        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws rinfo.fieldNames rinfo.fieldTys depth
+        CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkRecord d.name fields }
+    else if @map.has pkg.adts d.name then
+      let ainfo = @map.getOr pkg.adts d.name (cabiDummyAdt ())
+      let cnt = @list.len ainfo.variants
+      if cnt == 0 then cabiUnitLayout ()
+      else if cmIsPureEnum ainfo.variants 0 cnt then
+        let ds = cabiDiscSize cnt
+        cabiScalarLayout ds ds 127 (CkEnum d.name cnt)
+      else
+        let ds = cabiDiscSize cnt
+        let maxAlign = @ref.new 1
+        let maxSize = @ref.new 0
+        let dyn = @ref.new 0
+        let cases = @mutableArray.new ()
+        let joined = cabiLayoutVariantCases ws ainfo.variants 0 cnt depth maxAlign maxSize (cabiFlatUnit ()) dyn cases
+        let al = cabiMax ds (@ref.get maxAlign)
+        let pOff = cabiAlignTo ds (@ref.get maxAlign)
+        let sz = cabiAlignTo (pOff + @ref.get maxSize) al
+        let flat = cabiFlatPair (cabiFlatScalar 127) joined
+        let hasDyn = @ref.get dyn != 0
+        CabiTyLayout {
+          size = sz,
+          align = al,
+          flat = CabiFlat { lanes = flat.lanes, dynamicStorage = hasDyn },
+          hasDynStorage = hasDyn,
+          kind = CkVariant d.name ds pOff (@mutableArray.toArray cases)
+        }
+    else if @map.has pkg.errors d.name then
+      let einfo = @map.getOr pkg.errors d.name (cabiDummyErr ())
+      if @list.len einfo.fieldNames == 0 then
+        cabiScalarLayout 1 1 127 (CkEnum d.name 1)
+      else
+        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws einfo.fieldNames einfo.fieldTys depth
+        CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkError d.name einfo.tag fields }
+    else
+      cabiPtrLenLayout CkString
+
+fn cabiLayoutTyDepth : @typ.CheckedWorkspace -> @typ.Ty -> Int -> CabiTyLayout with { Mut }
+fn cabiLayoutTyDepth ws t depth =
+  if depth > 64 then cabiUnitLayout ()
+  else
+    match t with
+      | @typ.TUnit -> cabiUnitLayout ()
+      | @typ.TBool -> cabiScalarLayout 1 1 127 CkBool
+      | @typ.TI8 -> cabiScalarLayout 1 1 127 CkS8
+      | @typ.TU8 -> cabiScalarLayout 1 1 127 CkU8
+      | @typ.TI16 -> cabiScalarLayout 2 2 127 CkS16
+      | @typ.TU16 -> cabiScalarLayout 2 2 127 CkU16
+      | @typ.TI32 -> cabiScalarLayout 4 4 127 CkS32
+      | @typ.TU32 -> cabiScalarLayout 4 4 127 CkU32
+      | @typ.TInt -> cabiScalarLayout 8 8 126 CkS64
+      | @typ.TU64 -> cabiScalarLayout 8 8 126 CkU64
+      | @typ.TF32 -> cabiScalarLayout 4 4 125 CkF32
+      | @typ.TF64 -> cabiScalarLayout 8 8 124 CkF64
+      | @typ.TString -> cabiPtrLenLayout CkString
+      | @typ.TMutableBuffer -> cabiPtrLenLayout CkMutBuf
+      | @typ.TList inner -> cabiPtrLenLayout (CkList (cabiLayoutTyDepth ws inner (depth + 1)))
+      | @typ.TArray inner -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws inner (depth + 1)))
+      | @typ.TMutableArray inner -> cabiPtrLenLayout (CkArray (cabiLayoutTyDepth ws inner (depth + 1)))
+      | @typ.TSlab inner -> cabiPtrLenLayout (CkList (cabiLayoutTyDepth ws inner (depth + 1)))
+      | @typ.TSimd inner _ -> cabiPtrLenLayout (CkList (cabiLayoutTyDepth ws inner (depth + 1)))
+      | @typ.TRefined _ inner -> cabiLayoutTyDepth ws inner (depth + 1)
+      | @typ.TTuple elems ->
+        let (fields, sz, al, flat, dyn) = cabiBuildFieldsLayout ws [] elems depth
+        CabiTyLayout { size = sz, align = al, flat = flat, hasDynStorage = dyn, kind = CkTuple fields }
+      | @typ.TApplied d args ->
+        if @list.len args == 1 && cmIsStdType ws d "std/option" "Option" then
+          cabiLayoutOptionInner (cabiLayoutTyDepth ws (@list.at args 0) (depth + 1))
+        else if @list.len args == 2 && cmIsStdType ws d "std/result" "Result" then
+          let okLay = cabiLayoutTyDepth ws (@list.at args 0) (depth + 1)
+          let errLay = cabiLayoutTyDepth ws (@list.at args 1) (depth + 1)
+          cabiLayoutResultTys (Some okLay) (Some errLay)
+        else if @list.len args == 0 && cmIsStdType ws d "std/bytes" "Bytes" then
+          cabiPtrLenLayout CkBytes
+        else if @list.len args == 0 then
+          cabiLayoutDef ws d (depth + 1)
+        else
+          cabiPtrLenLayout CkString
+      | @typ.TNamed d -> cabiLayoutDef ws d (depth + 1)
+      | @typ.TError d -> cabiLayoutDef ws d (depth + 1)
+      | _ -> cabiPtrLenLayout CkString
+
+pub fn cabiLayoutTy : @typ.CheckedWorkspace -> @typ.Ty -> CabiTyLayout with { Mut }
+pub fn cabiLayoutTy ws t = cabiLayoutTyDepth ws t 0
+
+pub fn cabiLayoutErrorDef : @typ.CheckedWorkspace -> @typ.DefId -> CabiTyLayout with { Mut }
+pub fn cabiLayoutErrorDef ws d = cabiLayoutDef ws d 0
+
+fn cabiErrTagForDef : @typ.CheckedWorkspace -> @typ.DefId -> Int with { Mut }
+fn cabiErrTagForDef ws d =
+  if d.pkg >= 0 && d.pkg < @list.len ws.packages then
+    let pkg = @list.at ws.packages d.pkg
+    if @map.has pkg.errors d.name then (@map.getOr pkg.errors d.name (cabiDummyErr ())).tag
+    else 0
+  else 0
+
+fn cabiLayoutMultiErrCases :
+  @typ.CheckedWorkspace -> List @typ.DefId -> Int -> Int ->
+  Ref -> Ref -> CabiFlat -> Ref -> MutableArray CabiCaseInfo -> CabiFlat with { Mut }
+fn cabiLayoutMultiErrCases ws ds i n maxAlign maxSize joined dynRef out =
+  if i < 0 || i >= n || i >= @list.len ds then joined
+  else
+    let d = @list.at ds i
+    let pLay = cabiLayoutDef ws d 0
+    let _ = if pLay.align > @ref.get maxAlign then @ref.set maxAlign pLay.align else ()
+    let _ = if pLay.size > @ref.get maxSize then @ref.set maxSize pLay.size else ()
+    let _ = if pLay.hasDynStorage then @ref.set dynRef 1 else ()
+    let nextJoined = cabiJoinFlatPair joined pLay.flat
+    let _ = @mutableArray.push out (CabiCaseInfo {
+      name = d.name,
+      tag = cabiErrTagForDef ws d,
+      arity = 1,
+      tupleFields = @array.empty (),
+      payload = Some pLay
+    })
+    cabiLayoutMultiErrCases ws ds (i + 1) n maxAlign maxSize nextJoined dynRef out
+
+pub fn cabiLayoutMultiError : @typ.CheckedWorkspace -> String -> List @typ.DefId -> CabiTyLayout with { Mut }
+pub fn cabiLayoutMultiError ws fnName errDefs =
+  let ds = cabiDiscSize (@list.len errDefs)
+  let maxAlign = @ref.new 1
+  let maxSize = @ref.new 0
+  let dyn = @ref.new 0
+  let cases = @mutableArray.new ()
+  let joined = cabiLayoutMultiErrCases ws errDefs 0 (@list.len errDefs) maxAlign maxSize (cabiFlatUnit ()) dyn cases
+  let al = cabiMax ds (@ref.get maxAlign)
+  let pOff = cabiAlignTo ds (@ref.get maxAlign)
+  let sz = cabiAlignTo (pOff + @ref.get maxSize) al
+  let flat = cabiFlatPair (cabiFlatScalar 127) joined
+  let hasDyn = @ref.get dyn != 0
+  CabiTyLayout {
+    size = sz,
+    align = al,
+    flat = CabiFlat { lanes = flat.lanes, dynamicStorage = hasDyn },
+    hasDynStorage = hasDyn,
+    kind = CkVariant (fnName ++ "-error") ds pOff (@mutableArray.toArray cases)
+  }
+
+fn cabiErrDefsFromMap : List String -> Map String @typ.DefId -> Int -> Int -> MutableArray @typ.DefId -> Unit with { Mut }
+fn cabiErrDefsFromMap ks errMap i n out =
+  if i < 0 || i >= n || i >= @list.len ks then ()
+  else
+    let _ = @mutableArray.push out (@map.getOr errMap (@list.at ks i) (cabiDummyDef ()))
+    cabiErrDefsFromMap ks errMap (i + 1) n out
+
+fn cabiCollectParamLayouts : @typ.CheckedWorkspace -> List String -> List @typ.Ty -> Int -> Int -> MutableArray (Int, String, CabiTyLayout) -> Unit with { Mut }
+fn cabiCollectParamLayouts ws pnames ptys i n out =
+  if i < 0 || i >= n || i >= @list.len ptys then ()
+  else
+    let pt = @list.at ptys i
+    let _ =
+      if cmIsUnitTy pt then ()
+      else
+        let rawName = if i < @list.len pnames then @list.at pnames i else "arg" ++ @int.toString i
+        let nm = if rawName == "_" then "arg" ++ @int.toString i else rawName
+        @mutableArray.push out (i, nm, cabiLayoutTy ws pt)
+    cabiCollectParamLayouts ws pnames ptys (i + 1) n out
+
+pub fn cabiLayoutFnSignature : @typ.CheckedWorkspace -> String -> @typ.FnInfo -> (Array (Int, String, CabiTyLayout), Option CabiTyLayout) with { Mut }
+pub fn cabiLayoutFnSignature ws fnName finfo =
+  let pcnt =
+    if @list.len finfo.params < @list.len finfo.paramTys then @list.len finfo.params
+    else @list.len finfo.paramTys
+  let pvec = @mutableArray.new ()
+  let _ = cabiCollectParamLayouts ws finfo.params finfo.paramTys 0 pcnt pvec
+  let okOpt = if cmIsUnitTy finfo.retTy then None else Some (cabiLayoutTy ws finfo.retTy)
+  let errKs = @map.keys finfo.effects.errors
+  let errLen = @list.len errKs
+  let resOpt =
+    if errLen == 0 then
+      okOpt
+    else if errLen == 1 then
+      let d = @map.getOr finfo.effects.errors (@list.at errKs 0) (cabiDummyDef ())
+      Some (cabiLayoutResultTys okOpt (Some (cabiLayoutErrorDef ws d)))
+    else
+      let ds = @mutableArray.new ()
+      let _ = cabiErrDefsFromMap errKs finfo.effects.errors 0 errLen ds
+      Some (cabiLayoutResultTys okOpt (Some (cabiLayoutMultiError ws fnName (@mutableArray.toList ds))))
+  (@mutableArray.toArray pvec, resOpt)

@@ -33,7 +33,6 @@ Other unsupported operations throw. No host retries with another provider.
 The WASI Command adapter has no crypto provider. It reports
 `WASI command unsupported: crypto_dispatch` and traps when called.
 This restriction also applies to compiler paths that need a digest.
-The Wasmtime core runner uses the native bridge separately.
 
 Run `tky test --e2e --no-sync compiler/codegen_wasm` from `toolchain/`.
 The crypto host test uses a small Wasm module to call the suspending import

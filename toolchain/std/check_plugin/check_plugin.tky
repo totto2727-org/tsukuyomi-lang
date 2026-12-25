@@ -1,0 +1,420 @@
+-- Pure check-plugin ABI types, TKAR v1 ast-arena encoder/accessors, and
+-- diagnostic builders matching toolchain/wit/check-plugin.wit.
+
+-- ---- WIT 1-to-1 Public Types ----
+
+pub(all) type Severity =
+  | Error
+  | Warning
+  | Info
+
+pub(all) record TextEdit {
+  startLine : Int,
+  startCol : Int,
+  endLine : Int,
+  endCol : Int,
+  replacement : String
+}
+
+pub(all) record Diagnostic {
+  line : Int,
+  col : Int,
+  endLine : Int,
+  endCol : Int,
+  code : String,
+  severity : Severity,
+  message : String,
+  fix : Option TextEdit
+}
+
+pub(all) record CheckInput {
+  file : String,
+  source : @bytes.Bytes,
+  astArena : @bytes.Bytes
+}
+
+-- ---- TKAR v1 Format Constants ----
+
+pub fn arenaHeaderSize : Unit -> Int
+pub fn arenaHeaderSize () = 96
+
+pub fn arenaVersion : Unit -> Int
+pub fn arenaVersion () = 1
+
+-- ---- Internal Validation & Little-Endian Helpers ----
+
+fn readU32Or : @bytes.Bytes -> Int -> Int -> Int
+fn readU32Or bs off fallback =
+  match @bytes.bytesReadU32Le bs off with
+    | @option.Some v -> v
+    | @option.None -> fallback
+
+fn hasValidMagic : @bytes.Bytes -> Bool
+fn hasValidMagic arena =
+  @bytes.bytesAtOr arena 0 (-1) == 84 &&
+    @bytes.bytesAtOr arena 1 (-1) == 75 &&
+    @bytes.bytesAtOr arena 2 (-1) == 65 &&
+    @bytes.bytesAtOr arena 3 (-1) == 82
+
+fn validateSectionRange : Int -> Int -> Int -> Bool
+fn validateSectionRange entryCount start count =
+  start >= 0 && count >= 0 && start <= entryCount && count <= entryCount - start
+
+fn validateArenaBytes : @bytes.Bytes -> Bool
+fn validateArenaBytes arena =
+  let headerSize = arenaHeaderSize ()
+  let total = @bytes.bytesLen arena
+  if total < headerSize then false
+  else if not (hasValidMagic arena) then false
+  else
+    let version = readU32Or arena 4 0
+    let entryOff = readU32Or arena 16 (-1)
+    let entryCount = readU32Or arena 20 (-1)
+    let strPoolOff = readU32Or arena 24 (-1)
+    let strPoolLen = readU32Or arena 28 (-1)
+    let astNodesOff = readU32Or arena 88 (-1)
+    let astNodesLen = readU32Or arena 92 (-1)
+    if version != arenaVersion () then false
+    else if entryOff < headerSize || entryOff > total then false
+    else if entryCount < 0 || entryCount > (total - entryOff) / 8 then false
+    else
+      let entryEnd = entryOff + entryCount * 8
+      if strPoolOff < entryEnd || strPoolOff > total then false
+      else if strPoolLen < 0 || strPoolLen > total - strPoolOff then false
+      else if astNodesLen < 0 || (astNodesLen > 0 && (astNodesOff < headerSize || astNodesOff > total || astNodesLen > total - astNodesOff)) then false
+      else
+        validateSectionRange entryCount (readU32Or arena 32 (-1)) (readU32Or arena 36 (-1)) &&
+          validateSectionRange entryCount (readU32Or arena 40 (-1)) (readU32Or arena 44 (-1)) &&
+          validateSectionRange entryCount (readU32Or arena 48 (-1)) (readU32Or arena 52 (-1)) &&
+          validateSectionRange entryCount (readU32Or arena 56 (-1)) (readU32Or arena 60 (-1)) &&
+          validateSectionRange entryCount (readU32Or arena 64 (-1)) (readU32Or arena 68 (-1)) &&
+          validateSectionRange entryCount (readU32Or arena 72 (-1)) (readU32Or arena 76 (-1)) &&
+          validateSectionRange entryCount (readU32Or arena 80 (-1)) (readU32Or arena 84 (-1))
+
+fn sectionCountFromArena : @bytes.Bytes -> Int -> Int
+fn sectionCountFromArena arena countOff =
+  if not (validateArenaBytes arena) then 0
+  else readU32Or arena countOff 0
+
+fn sectionEntryAtArena : @bytes.Bytes -> Int -> Int -> Int -> @option.Option String
+fn sectionEntryAtArena arena startOff countOff idx =
+  if idx < 0 || not (validateArenaBytes arena) then @option.None
+  else
+    let start = readU32Or arena startOff (-1)
+    let count = readU32Or arena countOff 0
+    if idx >= count then @option.None
+    else
+      let entryTableOff = readU32Or arena 16 0
+      let strPoolOff = readU32Or arena 24 0
+      let strPoolLen = readU32Or arena 28 0
+      let entryOff = entryTableOff + (start + idx) * 8
+      match @bytes.bytesReadU32Le arena entryOff with
+        | @option.None -> @option.None
+        | @option.Some strOff ->
+          match @bytes.bytesReadU32Le arena (entryOff + 4) with
+            | @option.None -> @option.None
+            | @option.Some strLen ->
+              if strOff < 0 || strLen < 0 || strOff > strPoolLen || strLen > strPoolLen - strOff then @option.None
+              else
+                let absStart = strPoolOff + strOff
+                @option.Some (@bytes.bytesSliceString arena absStart (absStart + strLen))
+
+fn pushU32Le : MutableBuffer -> Int -> Unit with { Mut }
+fn pushU32Le buf value =
+  let v = if value < 0 then 0 else if value > 4294967295 then 4294967295 else value
+  let b0 = v % 256
+  let r1 = v / 256
+  let b1 = r1 % 256
+  let r2 = r1 / 256
+  let b2 = r2 % 256
+  let b3 = (r2 / 256) % 256
+  let _ = @mutableBuffer.pushByte buf b0
+  let _ = @mutableBuffer.pushByte buf b1
+  let _ = @mutableBuffer.pushByte buf b2
+  @mutableBuffer.pushByte buf b3
+
+fn appendSectionEntries : MutableBuffer -> MutableBuffer -> Array String -> Int -> Int -> Unit with { Mut }
+fn appendSectionEntries entriesBuf poolBuf items idx n =
+  if idx >= n then ()
+  else
+    let s = @array.getOr items idx ""
+    let off = @mutableBuffer.len poolBuf
+    let slen = @str.len s
+    let _ = pushU32Le entriesBuf off
+    let _ = pushU32Le entriesBuf slen
+    let _ = @mutableBuffer.pushStr poolBuf s
+    appendSectionEntries entriesBuf poolBuf items (idx + 1) n
+
+-- ---- Pure O(1) Arena Accessors on @bytes.Bytes ----
+
+pub fn arenaValidBytes : @bytes.Bytes -> Bool
+pub fn arenaValidBytes arena =
+  validateArenaBytes arena
+
+pub fn arenaParseOk : @bytes.Bytes -> Bool
+pub fn arenaParseOk arena =
+  if not (validateArenaBytes arena) then false
+  else (readU32Or arena 8 0) % 2 == 1
+
+pub fn arenaDeclCount : @bytes.Bytes -> Int
+pub fn arenaDeclCount arena =
+  if not (validateArenaBytes arena) then 0
+  else readU32Or arena 12 0
+
+pub fn arenaAstNodesOffset : @bytes.Bytes -> Int
+pub fn arenaAstNodesOffset arena =
+  if not (validateArenaBytes arena) then 0
+  else readU32Or arena 88 0
+
+pub fn arenaAstNodesLen : @bytes.Bytes -> Int
+pub fn arenaAstNodesLen arena =
+  if not (validateArenaBytes arena) then 0
+  else readU32Or arena 92 0
+
+pub fn arenaFnNameCount : @bytes.Bytes -> Int
+pub fn arenaFnNameCount arena = sectionCountFromArena arena 36
+
+pub fn arenaFnNameAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaFnNameAt arena idx = sectionEntryAtArena arena 32 36 idx
+
+pub fn arenaTypeNameCount : @bytes.Bytes -> Int
+pub fn arenaTypeNameCount arena = sectionCountFromArena arena 44
+
+pub fn arenaTypeNameAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaTypeNameAt arena idx = sectionEntryAtArena arena 40 44 idx
+
+pub fn arenaRecordNameCount : @bytes.Bytes -> Int
+pub fn arenaRecordNameCount arena = sectionCountFromArena arena 52
+
+pub fn arenaRecordNameAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaRecordNameAt arena idx = sectionEntryAtArena arena 48 52 idx
+
+pub fn arenaErrorNameCount : @bytes.Bytes -> Int
+pub fn arenaErrorNameCount arena = sectionCountFromArena arena 60
+
+pub fn arenaErrorNameAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaErrorNameAt arena idx = sectionEntryAtArena arena 56 60 idx
+
+pub fn arenaCapNameCount : @bytes.Bytes -> Int
+pub fn arenaCapNameCount arena = sectionCountFromArena arena 68
+
+pub fn arenaCapNameAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaCapNameAt arena idx = sectionEntryAtArena arena 64 68 idx
+
+pub fn arenaImportCount : @bytes.Bytes -> Int
+pub fn arenaImportCount arena = sectionCountFromArena arena 76
+
+pub fn arenaImportAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaImportAt arena idx = sectionEntryAtArena arena 72 76 idx
+
+pub fn arenaExportCount : @bytes.Bytes -> Int
+pub fn arenaExportCount arena = sectionCountFromArena arena 84
+
+pub fn arenaExportAt : @bytes.Bytes -> Int -> @option.Option String
+pub fn arenaExportAt arena idx = sectionEntryAtArena arena 80 84 idx
+
+-- ---- Pure O(1) Accessors on CheckInput ----
+
+pub fn file : CheckInput -> String
+pub fn file input = input.file
+
+pub fn sourceBytes : CheckInput -> @bytes.Bytes
+pub fn sourceBytes input = input.source
+
+pub fn sourceStr : CheckInput -> String
+pub fn sourceStr input = @bytes.bytesToString input.source
+
+pub fn sourceLen : CheckInput -> Int
+pub fn sourceLen input = @bytes.bytesLen input.source
+
+pub fn sourceByteAt : CheckInput -> Int -> @option.Option Int
+pub fn sourceByteAt input idx = @bytes.bytesAt input.source idx
+
+pub fn sourceByteAtOr : CheckInput -> Int -> Int -> Int
+pub fn sourceByteAtOr input idx fallback = @bytes.bytesAtOr input.source idx fallback
+
+pub fn sourceSlice : CheckInput -> Int -> Int -> String
+pub fn sourceSlice input start stop = @bytes.bytesSliceString input.source start stop
+
+pub fn arenaValid : CheckInput -> Bool
+pub fn arenaValid input = arenaValidBytes input.astArena
+
+pub fn parseOk : CheckInput -> Bool
+pub fn parseOk input = arenaParseOk input.astArena
+
+pub fn declCount : CheckInput -> Int
+pub fn declCount input = arenaDeclCount input.astArena
+
+pub fn fnNameCount : CheckInput -> Int
+pub fn fnNameCount input = arenaFnNameCount input.astArena
+
+pub fn fnNameAt : CheckInput -> Int -> @option.Option String
+pub fn fnNameAt input idx = arenaFnNameAt input.astArena idx
+
+pub fn typeNameCount : CheckInput -> Int
+pub fn typeNameCount input = arenaTypeNameCount input.astArena
+
+pub fn typeNameAt : CheckInput -> Int -> @option.Option String
+pub fn typeNameAt input idx = arenaTypeNameAt input.astArena idx
+
+pub fn recordNameCount : CheckInput -> Int
+pub fn recordNameCount input = arenaRecordNameCount input.astArena
+
+pub fn recordNameAt : CheckInput -> Int -> @option.Option String
+pub fn recordNameAt input idx = arenaRecordNameAt input.astArena idx
+
+pub fn errorNameCount : CheckInput -> Int
+pub fn errorNameCount input = arenaErrorNameCount input.astArena
+
+pub fn errorNameAt : CheckInput -> Int -> @option.Option String
+pub fn errorNameAt input idx = arenaErrorNameAt input.astArena idx
+
+pub fn capNameCount : CheckInput -> Int
+pub fn capNameCount input = arenaCapNameCount input.astArena
+
+pub fn capNameAt : CheckInput -> Int -> @option.Option String
+pub fn capNameAt input idx = arenaCapNameAt input.astArena idx
+
+pub fn importCount : CheckInput -> Int
+pub fn importCount input = arenaImportCount input.astArena
+
+pub fn importAt : CheckInput -> Int -> @option.Option String
+pub fn importAt input idx = arenaImportAt input.astArena idx
+
+pub fn exportCount : CheckInput -> Int
+pub fn exportCount input = arenaExportCount input.astArena
+
+pub fn exportAt : CheckInput -> Int -> @option.Option String
+pub fn exportAt input idx = arenaExportAt input.astArena idx
+
+pub fn astNodesOffset : CheckInput -> Int
+pub fn astNodesOffset input = arenaAstNodesOffset input.astArena
+
+pub fn astNodesLen : CheckInput -> Int
+pub fn astNodesLen input = arenaAstNodesLen input.astArena
+
+-- ---- Canonical TKAR v1 Arena Encoder ----
+
+pub fn encodeAstArena :
+  Bool -> Int ->
+  Array String -> Array String -> Array String -> Array String ->
+  Array String -> Array String -> Array String ->
+  @bytes.Bytes
+pub fn encodeAstArena isParseOk decls fnNames typeNames recordNames errorNames capNames imports exports =
+  @mut.withLocalMut (\() ->
+    let fnStart = 0
+    let fnCount = @array.len fnNames
+    let typeStart = fnStart + fnCount
+    let typeCount = @array.len typeNames
+    let recordStart = typeStart + typeCount
+    let recordCount = @array.len recordNames
+    let errorStart = recordStart + recordCount
+    let errorCount = @array.len errorNames
+    let capStart = errorStart + errorCount
+    let capCount = @array.len capNames
+    let importStart = capStart + capCount
+    let importCount = @array.len imports
+    let exportStart = importStart + importCount
+    let exportCount = @array.len exports
+    let entryCount = exportStart + exportCount
+    let entryTableOff = arenaHeaderSize ()
+    let strPoolOff = entryTableOff + entryCount * 8
+    let entriesBuf = @mutableBuffer.withCapacity (entryCount * 8)
+    let poolBuf = @mutableBuffer.new ()
+    let _ = appendSectionEntries entriesBuf poolBuf fnNames 0 fnCount
+    let _ = appendSectionEntries entriesBuf poolBuf typeNames 0 typeCount
+    let _ = appendSectionEntries entriesBuf poolBuf recordNames 0 recordCount
+    let _ = appendSectionEntries entriesBuf poolBuf errorNames 0 errorCount
+    let _ = appendSectionEntries entriesBuf poolBuf capNames 0 capCount
+    let _ = appendSectionEntries entriesBuf poolBuf imports 0 importCount
+    let _ = appendSectionEntries entriesBuf poolBuf exports 0 exportCount
+    let strPoolLen = @mutableBuffer.len poolBuf
+    let out = @mutableBuffer.withCapacity (strPoolOff + strPoolLen)
+    let _ = @mutableBuffer.pushByte out 84
+    let _ = @mutableBuffer.pushByte out 75
+    let _ = @mutableBuffer.pushByte out 65
+    let _ = @mutableBuffer.pushByte out 82
+    let _ = pushU32Le out (arenaVersion ())
+    let _ = pushU32Le out (if isParseOk then 1 else 0)
+    let _ = pushU32Le out decls
+    let _ = pushU32Le out entryTableOff
+    let _ = pushU32Le out entryCount
+    let _ = pushU32Le out strPoolOff
+    let _ = pushU32Le out strPoolLen
+    let _ = pushU32Le out fnStart
+    let _ = pushU32Le out fnCount
+    let _ = pushU32Le out typeStart
+    let _ = pushU32Le out typeCount
+    let _ = pushU32Le out recordStart
+    let _ = pushU32Le out recordCount
+    let _ = pushU32Le out errorStart
+    let _ = pushU32Le out errorCount
+    let _ = pushU32Le out capStart
+    let _ = pushU32Le out capCount
+    let _ = pushU32Le out importStart
+    let _ = pushU32Le out importCount
+    let _ = pushU32Le out exportStart
+    let _ = pushU32Le out exportCount
+    let _ = pushU32Le out 0
+    let _ = pushU32Le out 0
+    let _ = @mutableBuffer.pushStr out (@mutableBuffer.toString entriesBuf)
+    let _ = @mutableBuffer.pushStr out (@mutableBuffer.toString poolBuf)
+    @bytes.bytesFromMutableBuffer out)
+
+-- ---- Diagnostic & Input Builders ----
+
+pub fn makeInput : String -> String -> @bytes.Bytes -> CheckInput
+pub fn makeInput filePath source astArena =
+  CheckInput {
+    file = filePath,
+    source = @bytes.bytesFromString source,
+    astArena = astArena
+  }
+
+pub fn textEdit : Int -> Int -> Int -> Int -> String -> TextEdit
+pub fn textEdit startLine startCol endLine endCol replacement =
+  TextEdit {
+    startLine = startLine,
+    startCol = startCol,
+    endLine = endLine,
+    endCol = endCol,
+    replacement = replacement
+  }
+
+pub fn diagnostic : Int -> Int -> Int -> Int -> String -> Severity -> String -> @option.Option TextEdit -> Diagnostic
+pub fn diagnostic line col endLine endCol code severity message fix =
+  Diagnostic {
+    line = line,
+    col = col,
+    endLine = endLine,
+    endCol = endCol,
+    code = code,
+    severity = severity,
+    message = message,
+    fix = fix
+  }
+
+pub fn errorDiag : Int -> Int -> Int -> Int -> String -> String -> Diagnostic
+pub fn errorDiag line col endLine endCol code message =
+  diagnostic line col endLine endCol code Error message @option.None
+
+pub fn warning : Int -> Int -> Int -> Int -> String -> String -> Diagnostic
+pub fn warning line col endLine endCol code message =
+  diagnostic line col endLine endCol code Warning message @option.None
+
+pub fn info : Int -> Int -> Int -> Int -> String -> String -> Diagnostic
+pub fn info line col endLine endCol code message =
+  diagnostic line col endLine endCol code Info message @option.None
+
+pub fn withFix : Diagnostic -> TextEdit -> Diagnostic
+pub fn withFix diag fix =
+  Diagnostic {
+    line = diag.line,
+    col = diag.col,
+    endLine = diag.endLine,
+    endCol = diag.endCol,
+    code = diag.code,
+    severity = diag.severity,
+    message = diag.message,
+    fix = @option.Some fix
+  }

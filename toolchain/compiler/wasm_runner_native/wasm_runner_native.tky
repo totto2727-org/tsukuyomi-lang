@@ -1,112 +1,256 @@
 -- Native Wasmtime-backed layer for @wasm_runner.WasmRunner (@wasm_runner_native).
 -- All foreign rust declarations are private so MIR DCE strips every tky_wasmtime_
 -- symbol from binaries that do not use NativeWasmRunner (including Wasm targets).
+-- Uses compact binary frames with zero JSON serialization overhead.
 
-foreign rust "tky_wasmtime_eval_check_plugin_cstr" fn rtEvalCheckPlugin : String -> String -> Int -> String with { Ffi, Fs }
-foreign rust "tky_wasmtime_run_core_cstr" fn rtRunCore : String -> String -> String -> Int -> Int -> String with { Ffi, Fs, Io, Proc, Env, Clock, PlatformRandom }
-foreign rust "tky_wasmtime_run_component_cstr" fn rtRunComponent : String -> String -> String -> String with { Ffi, Fs, Proc, Env, Clock, PlatformRandom }
-foreign rust "tky_wasmtime_cache_stats_cstr" fn rtCacheStats : Unit -> String with { Ffi }
+foreign rust "tky_wasmtime_plugin_open" fn rtPluginOpen : String -> Int -> MutableBuffer with { Ffi, Fs }
+foreign rust "tky_wasmtime_plugin_eval" fn rtPluginEval : Int -> MutableBuffer -> MutableBuffer -> MutableBuffer -> MutableBuffer with { Ffi }
+foreign rust "tky_wasmtime_plugin_close" fn rtPluginClose : Int -> Int with { Ffi }
+foreign rust "tky_wasmtime_cache_stats_bin" fn rtCacheStatsBin : Unit -> MutableBuffer with { Ffi }
 foreign rust "tky_wasmtime_cache_clear" fn rtCacheClear : Unit -> Int with { Ffi }
 
-fn encodeStrArgsJson : Array String -> String
-fn encodeStrArgsJson xs =
-  @json.stringify (@json.JArray (@array.map (\s -> @json.JString s) xs))
+fn raiseTrap : String -> a ! [@wasm_runner.WasmRunnerError]
+fn raiseTrap msg =
+  raise (@wasm_runner.WasmRunnerError {
+    kind = @wasm_runner.RuntimeTrap,
+    message = msg
+  })
 
-fn getStrOr : @json.JsonValue -> String -> String -> String
-fn getStrOr obj key defVal =
-  match @json.getField obj key with
-    | @option.Some inner ->
-      match inner with
-        | @json.JString s -> s
-        | _ -> defVal
-    | _ -> defVal
+fn hasBytes : Int -> Int -> Int -> Bool
+fn hasBytes pos len total =
+  pos >= 0 && len >= 0 && pos <= total && total - pos >= len
 
-fn getIntOr : @json.JsonValue -> String -> Int -> Int
-fn getIntOr obj key defVal =
-  match @json.getField obj key with
-    | @option.Some inner ->
-      match inner with
-        | @json.JInt n -> n
-        | _ -> defVal
-    | _ -> defVal
+fn readU32LE : MutableBuffer -> Int -> Int with { Mut }
+fn readU32LE b off =
+  @mutableBuffer.byteAtOr b off 0 +
+  @mutableBuffer.byteAtOr b (off + 1) 0 * 256 +
+  @mutableBuffer.byteAtOr b (off + 2) 0 * 65536 +
+  @mutableBuffer.byteAtOr b (off + 3) 0 * 16777216
 
-fn getBoolOr : @json.JsonValue -> String -> Bool -> Bool
-fn getBoolOr obj key defVal =
-  match @json.getField obj key with
-    | @option.Some inner ->
-      match inner with
-        | @json.JBool b -> b
-        | _ -> defVal
-    | _ -> defVal
+fn readI64LE : MutableBuffer -> Int -> Int with { Mut }
+fn readI64LE b off =
+  let lo = readU32LE b off
+  let hi = readU32LE b (off + 4)
+  if hi >= 2147483648 then
+    (hi - 4294967296) * 4294967296 + lo
+  else
+    lo + hi * 4294967296
 
-fn parseEnvelope : String -> @json.JsonValue ! [@wasm_runner.WasmRunnerError]
-fn parseEnvelope raw =
-  match @json.parse raw with
-    | @result.Err parseErr ->
+fn readLenPrefixedStr : MutableBuffer -> Int -> Int -> String -> (String, Int) ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn readLenPrefixedStr b pos total label =
+  if not (hasBytes pos 4 total) then
+    raiseTrap ("truncated " ++ label ++ " length in Wasmtime binary frame")
+  else
+    let n = readU32LE b pos
+    let sp = pos + 4
+    if not (hasBytes sp n total) then
+      raiseTrap ("truncated " ++ label ++ " bytes in Wasmtime binary frame")
+    else
+      let s = if n == 0 then "" else @mutableBuffer.sliceClamped b sp (sp + n)
+      (s, sp + n)
+
+fn raiseErrFrame : MutableBuffer -> Int -> String -> a ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn raiseErrFrame b total fallback =
+  if not (hasBytes 0 6 total) then
+    raiseTrap ("truncated error frame: " ++ fallback)
+  else
+    let kindByte = @mutableBuffer.byteAtOr b 1 0
+    let (msg, endPos) = readLenPrefixedStr b 2 total "error message"
+    if endPos != total then
+      raiseTrap "trailing bytes in Wasmtime error frame"
+    else
       raise (@wasm_runner.WasmRunnerError {
-        kind = @wasm_runner.RuntimeTrap,
-        message = "invalid bridge JSON response: " ++ parseErr
+        kind = @wasm_runner.errorKindFromByte kindByte,
+        message = if @str.len msg > 0 then msg else fallback
       })
-    | @result.Ok val ->
-      if getBoolOr val "ok" false then
-        val
+
+fn decodeSeverity : Int -> @wasm_runner.PluginSeverity ! [@wasm_runner.WasmRunnerError]
+fn decodeSeverity byte =
+  match byte with
+    | 0 -> @wasm_runner.PluginSeverityError
+    | 1 -> @wasm_runner.PluginSeverityWarning
+    | 2 -> @wasm_runner.PluginSeverityInfo
+    | _ -> raiseTrap ("invalid diagnostic severity byte: " ++ @int.toString byte)
+
+fn decodeOptionalFix : MutableBuffer -> Int -> Int -> (Option @wasm_runner.PluginTextEdit, Int) ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn decodeOptionalFix b pos total =
+  if not (hasBytes pos 1 total) then
+    raiseTrap "truncated fix flag in Wasmtime eval frame"
+  else
+    let flag = @mutableBuffer.byteAtOr b pos 0
+    let p = pos + 1
+    if flag == 0 then
+      (None, p)
+    else if flag == 1 then
+      if not (hasBytes p 32 total) then
+        raiseTrap "truncated text edit span in Wasmtime eval frame"
       else
-        let kindCode = getStrOr val "error_kind" "runtime_trap"
-        let msg = getStrOr val "message" "unknown Wasmtime bridge failure"
-        raise (@wasm_runner.WasmRunnerError {
-          kind = @wasm_runner.errorKindFromCode kindCode,
-          message = msg
-        })
+        let startLine = readI64LE b p
+        let startCol = readI64LE b (p + 8)
+        let endLine = readI64LE b (p + 16)
+        let endCol = readI64LE b (p + 24)
+        let (repl, nextPos) = readLenPrefixedStr b (p + 32) total "fix replacement"
+        let edit = @wasm_runner.PluginTextEdit {
+          startLine = startLine,
+          startCol = startCol,
+          endLine = endLine,
+          endCol = endCol,
+          replacement = repl
+        }
+        (Some edit, nextPos)
+    else
+      raiseTrap ("invalid fix flag byte in Wasmtime eval frame: " ++ @int.toString flag)
 
-fn evalCheckPluginNative : @wasm_runner.CheckPluginRequest -> @wasm_runner.CheckPluginResult ! [@wasm_runner.WasmRunnerError] with { Ffi, Fs }
-fn evalCheckPluginNative req =
-  let fuel = if req.fuelLimit > 0 then req.fuelLimit else 100000000
-  let raw = rtEvalCheckPlugin req.wasmPath req.inputJson fuel
-  let obj = parseEnvelope raw
-  @wasm_runner.CheckPluginResult {
-    diagnosticsJson = getStrOr obj "diagnostics_json" "[]",
-    cacheHit = getBoolOr obj "cache_hit" false,
-    elapsedUs = getIntOr obj "elapsed_us" 0,
-    liveAllocations = getIntOr obj "live_allocations" 0,
-    moduleSha256 = getStrOr obj "module_sha256" ""
-  }
+fn decodeDiagsLoop : MutableBuffer -> Int -> Int -> Int -> MutableArray @wasm_runner.PluginDiag -> (Array @wasm_runner.PluginDiag, Int) ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn decodeDiagsLoop b pos rem total dst =
+  if rem <= 0 then
+    (@mutableArray.toArray dst, pos)
+  else if not (hasBytes pos 33 total) then
+    raiseTrap "truncated diagnostic header in Wasmtime eval frame"
+  else
+    let line = readI64LE b pos
+    let col = readI64LE b (pos + 8)
+    let endLine = readI64LE b (pos + 16)
+    let endCol = readI64LE b (pos + 24)
+    let sev = decodeSeverity (@mutableBuffer.byteAtOr b (pos + 32) 255)
+    let (code, p1) = readLenPrefixedStr b (pos + 33) total "diagnostic code"
+    let (msg, p2) = readLenPrefixedStr b p1 total "diagnostic message"
+    let (fix, p3) = decodeOptionalFix b p2 total
+    let diag = @wasm_runner.PluginDiag {
+      line = line,
+      col = col,
+      endLine = endLine,
+      endCol = endCol,
+      code = code,
+      severity = sev,
+      message = msg,
+      fix = fix
+    }
+    let _ = @mutableArray.push dst diag
+    decodeDiagsLoop b p3 (rem - 1) total dst
 
-fn runCoreNative : @wasm_runner.CoreRunRequest -> @wasm_runner.CoreRunResult ! [@wasm_runner.WasmRunnerError] with { Ffi, Fs, Io, Proc, Env, Clock, PlatformRandom }
-fn runCoreNative req =
-  let argsJson = encodeStrArgsJson req.args
-  let captureFlag = if req.captureStdio then 1 else 0
-  let raw = rtRunCore req.wasmPath req.entry argsJson req.fuelYieldInterval captureFlag
-  let obj = parseEnvelope raw
-  @wasm_runner.CoreRunResult {
-    exitCode = getIntOr obj "exit_code" 0,
-    stdout = getStrOr obj "stdout" "",
-    stderr = getStrOr obj "stderr" "",
-    resultJson = getStrOr obj "result_json" "null",
-    liveAllocations = getIntOr obj "live_allocations" 0,
-    elapsedUs = getIntOr obj "elapsed_us" 0,
-    fuelConsumed = getIntOr obj "fuel_consumed" 0
-  }
+fn decodeOpenFrame : MutableBuffer -> @wasm_runner.CheckPluginSessionInfo ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn decodeOpenFrame b =
+  let total = @mutableBuffer.len b
+  if total < 1 then
+    raiseTrap "empty Wasmtime open response frame"
+  else if @mutableBuffer.at b 0 == 0 then
+    raiseErrFrame b total "failed to open Wasmtime plugin session"
+  else if @mutableBuffer.at b 0 != 1 then
+    raiseTrap "invalid status byte in Wasmtime open response frame"
+  else if not (hasBytes 1 13 total) then
+    raiseTrap "truncated Wasmtime open response frame"
+  else
+    let sessionId = readI64LE b 1
+    let hitByte = @mutableBuffer.byteAtOr b 9 255
+    if hitByte != 0 && hitByte != 1 then
+      raiseTrap ("invalid cacheHit byte in Wasmtime open frame: " ++ @int.toString hitByte)
+    else
+      let (sha, endPos) = readLenPrefixedStr b 10 total "module sha256"
+      if endPos != total then
+        raiseTrap "trailing bytes in Wasmtime open response frame"
+      else
+        @wasm_runner.CheckPluginSessionInfo {
+          sessionId = sessionId,
+          cacheHit = hitByte == 1,
+          moduleSha256 = sha
+        }
 
-fn runComponentNative : @wasm_runner.ComponentRunRequest -> @wasm_runner.ComponentRunResult ! [@wasm_runner.WasmRunnerError] with { Ffi, Fs, Proc, Env, Clock, PlatformRandom }
-fn runComponentNative req =
-  let (name, argsJson) = invocation req.invoke req.args
-  let raw = rtRunComponent req.wasmPath name argsJson
-  let obj = parseEnvelope raw
-  @wasm_runner.ComponentRunResult {
-    output = getStrOr obj "output" "",
-    resultJson = getStrOr obj "result_json" "null",
-    liveAllocations = getIntOr obj "live_allocations" 0,
-    elapsedUs = getIntOr obj "elapsed_us" 0
-  }
+fn decodeEvalFrame : MutableBuffer -> @wasm_runner.CheckPluginEvalResult ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn decodeEvalFrame b =
+  let total = @mutableBuffer.len b
+  if total < 1 then
+    raiseTrap "empty Wasmtime eval response frame"
+  else if @mutableBuffer.at b 0 == 0 then
+    raiseErrFrame b total "Wasmtime plugin evaluation failed"
+  else if @mutableBuffer.at b 0 != 1 then
+    raiseTrap "invalid status byte in Wasmtime eval response frame"
+  else if not (hasBytes 1 28 total) then
+    raiseTrap "truncated Wasmtime eval response frame"
+  else
+    let elapsedUs = readI64LE b 1
+    let liveAllocs = readI64LE b 9
+    let evalCount = readI64LE b 17
+    let diagCount = readU32LE b 25
+    if diagCount > 65536 then
+      raiseTrap ("diagnostic count exceeds limit: " ++ @int.toString diagCount)
+    else
+      let dst = @mutableArray.withCapacity diagCount
+      let (diags, endPos) = decodeDiagsLoop b 29 diagCount total dst
+      if endPos != total then
+        raiseTrap "trailing bytes in Wasmtime eval response frame"
+      else
+        @wasm_runner.CheckPluginEvalResult {
+          diagnostics = diags,
+          liveAllocations = liveAllocs,
+          elapsedUs = elapsedUs,
+          evalCount = evalCount
+        }
 
-pub layer NativeWasmRunner : @wasm_runner.WasmRunner with { Ffi, Fs, Io, Proc, Env, Clock, PlatformRandom } = {
-  evalCheckPlugin = \req -> evalCheckPluginNative req,
-  runCoreModule = \req -> runCoreNative req,
-  runComponent = \req -> runComponentNative req
+fn decodeCacheStatsFrame : MutableBuffer -> @wasm_runner.CacheStats ! [@wasm_runner.WasmRunnerError] with { Mut }
+fn decodeCacheStatsFrame b =
+  let total = @mutableBuffer.len b
+  if total < 1 then
+    raiseTrap "empty Wasmtime cache stats frame"
+  else if @mutableBuffer.at b 0 == 0 then
+    raiseErrFrame b total "failed to read Wasmtime cache stats"
+  else if @mutableBuffer.at b 0 != 1 then
+    raiseTrap "invalid status byte in Wasmtime cache stats frame"
+  else if total != 25 then
+    raiseTrap "invalid length for Wasmtime cache stats frame"
+  else
+    @wasm_runner.CacheStats {
+      entries = readI64LE b 1,
+      hits = readI64LE b 9,
+      misses = readI64LE b 17
+    }
+
+fn openCheckPluginNative : String -> Int -> @wasm_runner.CheckPluginSessionInfo ! [@wasm_runner.WasmRunnerError] with { Ffi, Fs }
+fn openCheckPluginNative wasmPath fuelLimit =
+  if @str.len (@str.trim wasmPath) == 0 then
+    raise (@wasm_runner.WasmRunnerError {
+      kind = @wasm_runner.InvalidInput,
+      message = "wasmPath must not be empty"
+    })
+  else
+    let fuel = if fuelLimit > 0 then fuelLimit else 100000000
+    @mut.withLocalMut (\() ->
+      let raw = rtPluginOpen wasmPath fuel
+      decodeOpenFrame raw)
+
+fn evalCheckPluginSessionNative : Int -> @wasm_runner.CheckPluginInput -> @wasm_runner.CheckPluginEvalResult ! [@wasm_runner.WasmRunnerError] with { Ffi }
+fn evalCheckPluginSessionNative sessionId input =
+  @mut.withLocalMut (\() ->
+    let fileBuf = @mutableBuffer.fromString input.file
+    let sourceBuf = @mutableBuffer.fromString input.source
+    let astBuf = @mutableBuffer.fromString input.astArena
+    let raw = rtPluginEval sessionId fileBuf sourceBuf astBuf
+    decodeEvalFrame raw)
+
+fn closeCheckPluginNative : Int -> Unit ! [@wasm_runner.WasmRunnerError] with { Ffi }
+fn closeCheckPluginNative sessionId =
+  let rc = rtPluginClose sessionId
+  if rc == 1 then
+    ()
+  else if rc == 0 then
+    raise (@wasm_runner.WasmRunnerError {
+      kind = @wasm_runner.InvalidInput,
+      message = "unknown plugin session id"
+    })
+  else
+    raiseTrap "failed to close Wasmtime plugin session"
+
+pub layer NativeWasmRunner : @wasm_runner.WasmRunner with { Ffi, Fs } = {
+  openCheckPlugin = \wasmPath fuelLimit -> openCheckPluginNative wasmPath fuelLimit,
+  evalCheckPluginSession = \sessionId input -> evalCheckPluginSessionNative sessionId input,
+  closeCheckPlugin = \sessionId -> closeCheckPluginNative sessionId
 }
 
-pub fn cacheStatsJson : Unit -> String with { Ffi }
-pub fn cacheStatsJson () = rtCacheStats ()
+pub fn cacheStats : Unit -> @wasm_runner.CacheStats ! [@wasm_runner.WasmRunnerError] with { Ffi }
+pub fn cacheStats () =
+  @mut.withLocalMut (\() ->
+    let raw = rtCacheStatsBin ()
+    decodeCacheStatsFrame raw)
 
 pub fn clearModuleCache : Unit -> Int with { Ffi }
 pub fn clearModuleCache () = rtCacheClear ()

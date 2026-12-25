@@ -1,41 +1,27 @@
 -- Whitebox tests for @cli_driver using an injectable mock WasmRunner layer
 -- and live temp-workspace execution for check --fix, cf, db, go-archive, explain, icons, app targets.
 
-fn mockEvalPlugin : @wasm_runner.CheckPluginRequest -> @wasm_runner.CheckPluginResult
-fn mockEvalPlugin req =
-  @wasm_runner.CheckPluginResult {
-    diagnosticsJson = "[]",
+fn mockOpenPlugin : String -> Int -> @wasm_runner.CheckPluginSessionInfo
+fn mockOpenPlugin path _fuel =
+  @wasm_runner.CheckPluginSessionInfo {
+    sessionId = 1,
     cacheHit = true,
-    elapsedUs = 10,
-    liveAllocations = 0,
-    moduleSha256 = "mocksha:" ++ req.wasmPath
+    moduleSha256 = "mocksha:" ++ path
   }
 
-fn mockRunCore : @wasm_runner.CoreRunRequest -> @wasm_runner.CoreRunResult
-fn mockRunCore _req =
-  @wasm_runner.CoreRunResult {
-    exitCode = 0,
-    stdout = "MOCK_CORE_OK\n",
-    stderr = "",
-    resultJson = "null",
+fn mockEvalPlugin : Int -> @wasm_runner.CheckPluginInput -> @wasm_runner.CheckPluginEvalResult
+fn mockEvalPlugin _sessionId _input =
+  @wasm_runner.CheckPluginEvalResult {
+    diagnostics = @array.empty (),
     liveAllocations = 0,
     elapsedUs = 10,
-    fuelConsumed = 42
-  }
-
-fn mockRunComp : @wasm_runner.ComponentRunRequest -> @wasm_runner.ComponentRunResult
-fn mockRunComp _req =
-  @wasm_runner.ComponentRunResult {
-    output = "MOCK_CM_OK",
-    resultJson = "null",
-    liveAllocations = 0,
-    elapsedUs = 10
+    evalCount = 1
   }
 
 layer MockWasmRunner : @wasm_runner.WasmRunner = {
-  evalCheckPlugin = \req -> mockEvalPlugin req,
-  runCoreModule = \req -> mockRunCore req,
-  runComponent = \req -> mockRunComp req
+  openCheckPlugin = \path fuel -> mockOpenPlugin path fuel,
+  evalCheckPluginSession = \sessionId input -> mockEvalPlugin sessionId input,
+  closeCheckPlugin = \_sessionId -> ()
 }
 
 fn runArgsWithMock : Array String -> Bool with { Io, Fs, Env, Proc, Clock, Mut, Async }
@@ -107,17 +93,10 @@ test "live temp workspace check --fix, cf with db_cli migration plan, and db mig
       let _ = @fs.removeAll alias
       let mockPluginRes =
         evalPluginsForFile
-          (@array.fromList [@check_plugin.PreparedPlugin {
-            decl = @check_plugin.PluginDecl { rawPath = "mock.wasm", resolvedPath = "mock.wasm", kind = @check_plugin.PluginPrebuiltWasm, line = 1 },
-            contentSha256 = "abc",
-            wasmPath = "mock.wasm",
-            metaPath = "mock.meta.json",
-            exportSymbol = "check",
-            cacheHit = true,
-            compileMs = 0,
-            wasmBytes = 0
-          }])
-          0 1 (tmp ++ "/main.tky") fixedSrc (@array.empty ()) (@mutableArray.new ())
+          (@array.fromList [1])
+          0 1
+          (@wasm_runner.CheckPluginInput { file = tmp ++ "/main.tky", source = fixedSrc, astArena = "" })
+          (@mutableArray.new ())
           |> Effect.provide MockWasmRunner
       let pluginOk =
         match mockPluginRes with
@@ -866,3 +845,47 @@ test "test modes select each case once and propagate only selected failures" =
     @test.assertEq combined bad
   ) |> catch
     | IoError { message } -> @test.fail message
+
+test "check fixes a sibling source file with a standalone Wasmtime plugin" =
+  (
+    let bin = @env.getOr "TKY_BIN" "./_build/bin/tky"
+    let tmpBase = @env.getOr "TMPDIR" "/tmp"
+    let (pwdRc, physTmp, _) = @proc.capture "/bin/sh" ["-c", "cd \"$1\" && pwd -P", "_", tmpBase]
+    let _ = @test.assertEq pwdRc 0
+    let root = @fs.mkdtemp ((@str.trim physTmp) ++ "/tky-single-plugin-XXXXXX")
+    let app = root ++ "/app"
+    let cache = root ++ "/cache"
+    let _ = @fs.mkdirAll app
+    let demo = "tests/check_plugin_demo/"
+    let origMain = @fs.readFile (demo ++ "sample_app/main.tky")
+    let _ = @fs.writeFile (app ++ "/tky.mod") "module \"sample_app\"\ncheck_plugins [ \"./my_plugin.tky\" ]\n"
+    let _ = @fs.writeFile (app ++ "/tky.pkg") (@fs.readFile (demo ++ "sample_app/tky.pkg"))
+    let _ = @fs.writeFile (app ++ "/main.tky") origMain
+    let plugin = @fs.readFile (demo ++ "plugin_no_debug_print/plugin.tky")
+    let _ = @fs.writeFile (app ++ "/my_plugin.tky") plugin
+    let (rc1, out1, err1) = runTkyWithCacheDir bin cache ["check", app]
+    let _ = @test.assertEq rc1 0
+    let _ = @test.assertTrue (@str.contains (out1 ++ err1) "PLUGIN-001")
+    let (rc2, out2, err2) = runTkyWithCacheDir bin cache ["check", app]
+    let _ = @test.assertEq rc2 0
+    let _ = @test.assertTrue (@str.contains (out2 ++ err2) "PLUGIN-001")
+    let (fixRc, _, _) = runTkyWithCacheDir bin cache ["check", "--fix", app]
+    let _ = @test.assertEq fixRc 0
+    let _ = @test.assertTrue (@str.contains (@fs.readFile (app ++ "/main.tky")) "@log.debug(\"hello ")
+    let _ = @test.assertEq (@fs.readFile (app ++ "/my_plugin.tky")) plugin
+    let (cleanRc, cleanOut, cleanErr) = runTkyWithCacheDir bin cache ["check", app]
+    let _ = @test.assertEq cleanRc 0
+    let _ = @test.assertTrue (@str.contains (cleanOut ++ cleanErr) "OK: checked")
+    let plugin2 =
+      "---\nimport { \"std/check_plugin\" as @check_plugin }\n---\n" ++
+      "pub fn check : @check_plugin.CheckInput -> List @check_plugin.Diagnostic\n" ++
+      "pub fn check _input =\n" ++
+      "  [@check_plugin.warning 1 1 1 4 \"PLUGIN-002\" \"rebuilt plugin rule\"]\n"
+    let _ = @fs.writeFile (app ++ "/my_plugin.tky") plugin2
+    let _ = @fs.writeFile (app ++ "/main.tky") origMain
+    let (rc4, out4, err4) = runTkyWithCacheDir bin cache ["check", app]
+    let _ = @test.assertEq rc4 0
+    let _ = @test.assertTrue (@str.contains (out4 ++ err4) "PLUGIN-002")
+    let _ = @test.assertEq (@list.len (@fs.listDir (cache ++ "/v2/plugins-cm"))) 4
+    @fs.removeAll root
+  ) |> catch | IoError { message } -> @test.assertEq message ""
