@@ -637,6 +637,7 @@ TkyVal tky_str_parse_int_opt(TkyVal s);
 int64_t tky_str_parse_int_or(TkyVal s, int64_t def_val);
 int64_t tky_str_unsafe_parse_int(TkyVal s);
 bool tky_str_contains(TkyVal hay, TkyVal needle);
+int64_t tky_str_compare(TkyVal a, TkyVal b);
 bool tky_str_starts_with(TkyVal s, TkyVal prefix);
 bool tky_str_ends_with(TkyVal s, TkyVal suffix);
 TkyVal tky_str_trim(TkyVal s);

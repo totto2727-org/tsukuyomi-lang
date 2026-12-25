@@ -904,6 +904,20 @@ bool tky_str_contains(TkyVal hay, TkyVal needle) {
     return tky_str_index_of(hay, needle) >= 0;
 }
 
+int64_t tky_str_compare(TkyVal a, TkyVal b) {
+    size_t la = tky_str_len(a);
+    size_t lb = tky_str_len(b);
+    size_t minl = la < lb ? la : lb;
+    if (minl > 0) {
+        int c = memcmp(tky_str_cstr(a), tky_str_cstr(b), minl);
+        if (c < 0) return -1;
+        if (c > 0) return 1;
+    }
+    if (la < lb) return -1;
+    if (la > lb) return 1;
+    return 0;
+}
+
 bool tky_str_starts_with(TkyVal s, TkyVal prefix) {
     size_t slen = tky_str_len(s);
     size_t plen = tky_str_len(prefix);
