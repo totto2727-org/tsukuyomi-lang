@@ -5,8 +5,6 @@
 pub mod icon_resize;
 pub mod layout;
 #[cfg(feature = "image")]
-mod png_enc;
-#[cfg(feature = "image")]
 pub mod raster;
 
 use core::ffi::c_void;
@@ -28,8 +26,8 @@ pub use layout::{
 pub use raster::{
     tky_ui_raster_active_handles, tky_ui_raster_blit_rgba_slab, tky_ui_raster_checksum,
     tky_ui_raster_clear, tky_ui_raster_create, tky_ui_raster_destroy, tky_ui_raster_draw_text_box,
-    tky_ui_raster_encode_png, tky_ui_raster_fill_rect, tky_ui_raster_get_pixel,
-    tky_ui_raster_png_bin, tky_ui_raster_png_byte_at, tky_ui_raster_write_png,
+    tky_ui_raster_fill_rect, tky_ui_raster_get_pixel, tky_ui_raster_png_bin,
+    tky_ui_raster_write_png,
 };
 
 const IBSL_MAGIC: [u8; 4] = *b"IBSL";

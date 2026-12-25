@@ -109,8 +109,6 @@ int64_t tky_ui_raster_get_pixel(int64_t handle, int64_t x, int64_t y);
 int64_t tky_ui_raster_checksum(int64_t handle);
 /* Copy before the next png_bin call on this thread or thread exit. */
 int32_t tky_ui_raster_png_bin(int64_t handle, const uint8_t **out, size_t *len);
-int64_t tky_ui_raster_encode_png(int64_t handle);
-int64_t tky_ui_raster_png_byte_at(int64_t handle, int64_t index);
 int64_t tky_ui_raster_write_png(int64_t handle, const char* path);
 int64_t tky_ui_raster_active_handles(void);
 

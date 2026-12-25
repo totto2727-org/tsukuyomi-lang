@@ -6,7 +6,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::png_enc::{encode_rgba8, RgbaFrame};
 use crate::{read_c_str, read_i64_slab, HandleId, HandleTable, TkyUiSlabHeader};
 
 const ERR_INVALID: i64 = -1;
@@ -15,387 +14,116 @@ const MIN_DIM: i64 = 1;
 const MAX_DIM: i64 = 8192;
 const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01B3;
-const GLYPH_WIDTH: i64 = 5;
-const GLYPH_HEIGHT: i64 = 7;
-const GLYPH_ADVANCE_X: i64 = 6;
-const GLYPH_ADVANCE_Y: i64 = 8;
-
-static RASTER_TABLES: HandleTable<RasterCanvas> = HandleTable::new();
+static RASTER_TABLES: HandleTable<Pixmap> = HandleTable::new();
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Validated canvas dimensions constrained to `1..=8192` on each axis.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct CanvasDims {
-    width: u32,
-    height: u32,
+use image::ImageEncoder;
+use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
+fn color(v: i64) -> Option<Color> {
+    let [r, g, b, a] = u32::try_from(v).ok()?.to_be_bytes();
+    Some(Color::from_rgba8(r, g, b, a))
 }
-
-impl CanvasDims {
-    fn try_new(width: i64, height: i64) -> Option<Self> {
-        if !(MIN_DIM..=MAX_DIM).contains(&width) || !(MIN_DIM..=MAX_DIM).contains(&height) {
-            return None;
-        }
-        Some(Self {
-            width: u32::try_from(width).ok()?,
-            height: u32::try_from(height).ok()?,
-        })
-    }
-
-    fn pixel_count(self) -> Option<usize> {
-        (self.width as usize).checked_mul(self.height as usize)
-    }
-
-    fn byte_len(self) -> Option<usize> {
-        self.pixel_count()?.checked_mul(4)
-    }
+fn straight(p: tiny_skia::PremultipliedColorU8) -> [u8; 4] {
+    let c = p.demultiply();
+    [c.red(), c.green(), c.blue(), c.alpha()]
 }
-
-/// Straight-alpha 8-bit RGBA color decoded from packed `0xRRGGBBAA`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct RgbaColor {
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
+pub(crate) fn encode_png(w: u32, h: u32, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(bytes, w, h, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
 }
-
-impl RgbaColor {
-    fn try_from_packed(packed: i64) -> Option<Self> {
-        let bits = u32::try_from(packed).ok()?;
-        Some(Self {
-            r: ((bits >> 24) & 0xFF) as u8,
-            g: ((bits >> 16) & 0xFF) as u8,
-            b: ((bits >> 8) & 0xFF) as u8,
-            a: (bits & 0xFF) as u8,
-        })
+fn png(p: &Pixmap) -> Option<Vec<u8>> {
+    let bytes: Vec<_> = p.pixels().iter().copied().flat_map(straight).collect();
+    encode_png(p.width(), p.height(), &bytes)
+}
+pub(crate) fn insert_rgba_canvas(w: u32, h: u32, bytes: Vec<u8>) -> Option<i64> {
+    let mut p = Pixmap::new(w, h)?;
+    for (pixel, c) in p.pixels_mut().iter_mut().zip(bytes.chunks_exact(4)) {
+        *pixel = ColorU8::from_rgba(c[0], c[1], c[2], c[3]).premultiply();
     }
-
-    fn from_bytes(bytes: [u8; 4]) -> Self {
-        Self {
-            r: bytes[0],
-            g: bytes[1],
-            b: bytes[2],
-            a: bytes[3],
-        }
-    }
-
-    fn to_bytes(self) -> [u8; 4] {
-        [self.r, self.g, self.b, self.a]
-    }
-
-    fn to_packed(self) -> i64 {
-        ((i64::from(self.r)) << 24)
-            | ((i64::from(self.g)) << 16)
-            | ((i64::from(self.b)) << 8)
-            | i64::from(self.a)
-    }
-
-    /// Porter-Duff source-over composite of `self` over `dst` using integer math.
-    fn blend_over(self, dst: Self) -> Self {
-        if self.a == 0 {
-            return dst;
-        }
-        if self.a == 255 || dst.a == 0 {
-            return self;
-        }
-        let sa = u32::from(self.a);
-        let da = u32::from(dst.a);
-        let inv_sa = 255 - sa;
-        let out_a = sa + (da * inv_sa + 127) / 255;
-        if out_a == 0 {
-            return Self::from_bytes([0, 0, 0, 0]);
-        }
-        let denom = out_a * 255;
-        let blend_ch = |sc: u8, dc: u8| -> u8 {
-            let num = u32::from(sc) * sa * 255 + u32::from(dc) * da * inv_sa + denom / 2;
-            (num / denom).min(255) as u8
-        };
-        Self::from_bytes([
-            blend_ch(self.r, dst.r),
-            blend_ch(self.g, dst.g),
-            blend_ch(self.b, dst.b),
-            out_a.min(255) as u8,
-        ])
+    RASTER_TABLES.insert(p).map(HandleId::as_raw)
+}
+fn fill(p: &mut Pixmap, xywh: &[i64], c: Color) {
+    if let Some(rect) = Rect::from_xywh(
+        xywh[0] as f32,
+        xywh[1] as f32,
+        xywh[2] as f32,
+        xywh[3] as f32,
+    ) {
+        let mut paint = Paint::default();
+        paint.set_color(c);
+        p.fill_rect(rect, &paint, Transform::identity(), None);
     }
 }
-
-#[derive(Copy, Clone, Debug)]
-struct ClipRect {
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct RectOp {
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-    color: RgbaColor,
-}
-
-impl RectOp {
-    fn try_from_chunk(chunk: &[i64]) -> Option<Self> {
-        if chunk.len() != 5 {
-            return None;
-        }
-        Some(Self {
-            x: chunk[0],
-            y: chunk[1],
-            w: chunk[2],
-            h: chunk[3],
-            color: RgbaColor::try_from_packed(chunk[4])?,
-        })
+fn rectangles(p: &mut Pixmap, raw: &[i64]) -> Option<()> {
+    let ops = raw.chunks_exact(5);
+    if !ops.remainder().is_empty() || ops.clone().any(|r| color(r[4]).is_none()) {
+        return None;
     }
-
-    fn clip_to(self, dims: CanvasDims) -> Option<ClipRect> {
-        if self.w <= 0 || self.h <= 0 {
-            return None;
-        }
-        let x1_i128 = i128::from(self.x) + i128::from(self.w);
-        let y1_i128 = i128::from(self.y) + i128::from(self.h);
-        let max_x = i128::from(dims.width);
-        let max_y = i128::from(dims.height);
-        let x0 = i128::from(self.x).clamp(0, max_x) as usize;
-        let y0 = i128::from(self.y).clamp(0, max_y) as usize;
-        let x1 = x1_i128.clamp(0, max_x) as usize;
-        let y1 = y1_i128.clamp(0, max_y) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return None;
-        }
-        Some(ClipRect { x0, y0, x1, y1 })
+    for r in ops {
+        fill(p, r, color(r[4])?)
     }
+    Some(())
 }
-
-#[derive(Copy, Clone, Debug)]
-struct TextBoxSpec {
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-    fg: RgbaColor,
-    bg: RgbaColor,
-    pad_x: i64,
-    pad_y: i64,
+fn blit(p: &mut Pixmap, raw: &[i64]) -> Option<()> {
+    if raw.len() != p.pixels().len() || raw.iter().any(|&v| color(v).is_none()) {
+        return None;
+    }
+    for (pixel, &v) in p.pixels_mut().iter_mut().zip(raw) {
+        *pixel = color(v)?.to_color_u8().premultiply()
+    }
+    Some(())
 }
-
-impl TextBoxSpec {
-    fn try_from_slab(slab: &[i64]) -> Option<Self> {
-        if slab.len() < 8 {
-            return None;
+fn text_box(p: &mut Pixmap, b: &[i64], text: &str) -> Option<()> {
+    let &[x, y, w, h, fg, bg, px, py, ..] = b else {
+        return None;
+    };
+    if px < 0 || py < 0 {
+        return None;
+    }
+    let ink = color(fg)?;
+    fill(p, b, color(bg)?);
+    let (mut dx, mut dy) = (px, py);
+    for ch in text.chars() {
+        if dy >= h {
+            break;
         }
-        let pad_x = slab[6];
-        let pad_y = slab[7];
-        if pad_x < 0 || pad_y < 0 {
-            return None;
+        if ch == '\r' {
+            continue;
         }
-        Some(Self {
-            x: slab[0],
-            y: slab[1],
-            w: slab[2],
-            h: slab[3],
-            fg: RgbaColor::try_from_packed(slab[4])?,
-            bg: RgbaColor::try_from_packed(slab[5])?,
-            pad_x,
-            pad_y,
-        })
-    }
-}
-
-struct GlyphDrawParams {
-    glyph: [u8; 7],
-    origin_x: i64,
-    origin_y: i64,
-    clip: ClipRect,
-    fg: RgbaColor,
-}
-
-struct RasterCanvas {
-    dims: CanvasDims,
-    pixels: Vec<u8>,
-    cached_png: Option<Vec<u8>>,
-}
-
-impl RasterCanvas {
-    fn try_new(width: i64, height: i64) -> Option<Self> {
-        let dims = CanvasDims::try_new(width, height)?;
-        let byte_len = dims.byte_len()?;
-        Some(Self {
-            dims,
-            pixels: vec![0u8; byte_len],
-            cached_png: None,
-        })
-    }
-
-    fn clear(&mut self, color: RgbaColor) {
-        let bytes = color.to_bytes();
-        for px in self.pixels.chunks_exact_mut(4) {
-            px.copy_from_slice(&bytes);
+        if ch == '\n' {
+            dx = px;
+            dy = dy.saturating_add(8);
+            continue;
         }
-        self.cached_png = None;
-    }
-
-    fn pixel_offset(&self, x: usize, y: usize) -> usize {
-        (y * (self.dims.width as usize) + x) * 4
-    }
-
-    fn blend_pixel(&mut self, x: usize, y: usize, color: RgbaColor) {
-        let offset = self.pixel_offset(x, y);
-        let dst = RgbaColor::from_bytes([
-            self.pixels[offset],
-            self.pixels[offset + 1],
-            self.pixels[offset + 2],
-            self.pixels[offset + 3],
-        ]);
-        let blended = color.blend_over(dst).to_bytes();
-        self.pixels[offset..offset + 4].copy_from_slice(&blended);
-    }
-
-    fn fill_clipped(&mut self, clip: ClipRect, color: RgbaColor) {
-        if color.a == 0 {
-            return;
+        if dx >= w {
+            continue;
         }
-        for y in clip.y0..clip.y1 {
-            for x in clip.x0..clip.x1 {
-                self.blend_pixel(x, y, color);
+        for (row, bits) in glyph_5x7(u8::try_from(ch).unwrap_or(255))
+            .into_iter()
+            .enumerate()
+        {
+            let top = dy.saturating_add(row as i64);
+            if top >= h {
+                break;
             }
-        }
-    }
-
-    fn fill_rects(&mut self, raw: &[i64]) -> Option<()> {
-        if !raw.len().is_multiple_of(5) {
-            return None;
-        }
-        let mut ops = Vec::with_capacity(raw.len() / 5);
-        for chunk in raw.chunks_exact(5) {
-            ops.push(RectOp::try_from_chunk(chunk)?);
-        }
-        for op in ops {
-            if let Some(clip) = op.clip_to(self.dims) {
-                self.fill_clipped(clip, op.color);
-            }
-        }
-        self.cached_png = None;
-        Some(())
-    }
-
-    fn draw_glyph(&mut self, params: &GlyphDrawParams) {
-        for row in 0..GLYPH_HEIGHT {
-            let bits = params.glyph[row as usize];
-            let py = params.origin_y + row;
-            if py < params.clip.y0 as i64 || py >= params.clip.y1 as i64 {
-                continue;
-            }
-            for col in 0..GLYPH_WIDTH {
-                let mask = 1u8 << (GLYPH_WIDTH - 1 - col);
-                if (bits & mask) == 0 {
-                    continue;
-                }
-                let px = params.origin_x + col;
-                if px >= params.clip.x0 as i64 && px < params.clip.x1 as i64 {
-                    self.blend_pixel(px as usize, py as usize, params.fg);
+            for col in 0..5 {
+                let left = dx.saturating_add(col);
+                if left < w && bits & (16 >> col) != 0 {
+                    fill(
+                        p,
+                        &[x.saturating_add(left), y.saturating_add(top), 1, 1],
+                        ink,
+                    )
                 }
             }
         }
+        dx = dx.saturating_add(6);
     }
-
-    fn draw_text_box(&mut self, spec: TextBoxSpec, text: &str) {
-        let box_rect = RectOp {
-            x: spec.x,
-            y: spec.y,
-            w: spec.w,
-            h: spec.h,
-            color: spec.bg,
-        };
-        let Some(clip) = box_rect.clip_to(self.dims) else {
-            self.cached_png = None;
-            return;
-        };
-        if spec.bg.a > 0 {
-            self.fill_clipped(clip, spec.bg);
-        }
-
-        let start_x = spec.x.saturating_add(spec.pad_x);
-        let mut cursor_x = start_x;
-        let mut cursor_y = spec.y.saturating_add(spec.pad_y);
-
-        for byte in text.bytes() {
-            match byte {
-                b'\r' => continue,
-                b'\n' => {
-                    cursor_x = start_x;
-                    cursor_y = cursor_y.saturating_add(GLYPH_ADVANCE_Y);
-                }
-                ch => {
-                    let glyph = glyph_5x7(ch);
-                    self.draw_glyph(&GlyphDrawParams {
-                        glyph,
-                        origin_x: cursor_x,
-                        origin_y: cursor_y,
-                        clip,
-                        fg: spec.fg,
-                    });
-                    cursor_x = cursor_x.saturating_add(GLYPH_ADVANCE_X);
-                }
-            }
-        }
-        self.cached_png = None;
-    }
-
-    fn blit_rgba_slab(&mut self, raw: &[i64]) -> Option<()> {
-        let expected_pixels = self.dims.pixel_count()?;
-        if raw.len() != expected_pixels {
-            return None;
-        }
-        let mut staging = Vec::with_capacity(self.pixels.len());
-        for &packed in raw {
-            let color = RgbaColor::try_from_packed(packed)?;
-            staging.extend_from_slice(&color.to_bytes());
-        }
-        self.pixels = staging;
-        self.cached_png = None;
-        Some(())
-    }
-
-    fn get_pixel(&self, x: i64, y: i64) -> Option<RgbaColor> {
-        if x < 0 || y < 0 || x >= i64::from(self.dims.width) || y >= i64::from(self.dims.height) {
-            return None;
-        }
-        let offset = self.pixel_offset(x as usize, y as usize);
-        Some(RgbaColor::from_bytes([
-            self.pixels[offset],
-            self.pixels[offset + 1],
-            self.pixels[offset + 2],
-            self.pixels[offset + 3],
-        ]))
-    }
-
-    fn checksum_fnv1a_63(&self) -> i64 {
-        let mut hash = FNV_OFFSET_BASIS;
-        for &byte in &self.pixels {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-        (hash & 0x7FFF_FFFF_FFFF_FFFF) as i64
-    }
-
-    fn encode_png(&mut self) -> Option<&[u8]> {
-        let frame = RgbaFrame::try_new(self.dims.width, self.dims.height, &self.pixels)?;
-        let encoded = encode_rgba8(&frame)?;
-        self.cached_png = Some(encoded);
-        self.cached_png.as_deref()
-    }
-
-    fn ensure_png(&mut self) -> Option<&[u8]> {
-        if self.cached_png.is_none() {
-            return self.encode_png();
-        }
-        self.cached_png.as_deref()
-    }
+    Some(())
 }
-
 fn temp_sibling_path(target: &Path) -> PathBuf {
     let parent = target
         .parent()
@@ -408,19 +136,6 @@ fn temp_sibling_path(target: &Path) -> PathBuf {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     parent.join(format!(".{file_name}.tmp.{pid}.{seq}"))
-}
-
-pub(crate) fn insert_rgba_canvas(width: u32, height: u32, pixels: Vec<u8>) -> Option<i64> {
-    let dims = CanvasDims::try_new(i64::from(width), i64::from(height))?;
-    if pixels.len() != dims.byte_len()? {
-        return None;
-    }
-    let canvas = RasterCanvas {
-        dims,
-        pixels,
-        cached_png: None,
-    };
-    RASTER_TABLES.insert(canvas).map(HandleId::as_raw)
 }
 
 pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Option<()> {
@@ -561,7 +276,10 @@ fn glyph_5x7(byte: u8) -> [u8; 7] {
 /// Safe to call with any integer values; no pointers are dereferenced.
 #[no_mangle]
 pub unsafe extern "C" fn tky_ui_raster_create(width: i64, height: i64) -> i64 {
-    let Some(canvas) = RasterCanvas::try_new(width, height) else {
+    if !(MIN_DIM..=MAX_DIM).contains(&width) || !(MIN_DIM..=MAX_DIM).contains(&height) {
+        return ERR_INVALID;
+    }
+    let Some(canvas) = Pixmap::new(width as u32, height as u32) else {
         return ERR_INVALID;
     };
     RASTER_TABLES
@@ -595,10 +313,10 @@ pub unsafe extern "C" fn tky_ui_raster_clear(handle: i64, rgba: i64) -> i64 {
     let Some(id) = HandleId::try_from_raw(handle) else {
         return ERR_INVALID;
     };
-    let Some(color) = RgbaColor::try_from_packed(rgba) else {
+    let Some(color) = color(rgba) else {
         return ERR_INVALID;
     };
-    match RASTER_TABLES.with_mut(id, |canvas| canvas.clear(color)) {
+    match RASTER_TABLES.with_mut(id, |canvas| canvas.fill(color)) {
         Some(()) => STATUS_OK,
         None => ERR_INVALID,
     }
@@ -620,7 +338,7 @@ pub unsafe extern "C" fn tky_ui_raster_fill_rect(
     let Some(raw) = read_i64_slab(rect_slab) else {
         return ERR_INVALID;
     };
-    match RASTER_TABLES.with_mut(id, |canvas| canvas.fill_rects(raw)) {
+    match RASTER_TABLES.with_mut(id, |canvas| rectangles(canvas, raw)) {
         Some(Some(())) => STATUS_OK,
         Some(None) | None => ERR_INVALID,
     }
@@ -644,18 +362,14 @@ pub unsafe extern "C" fn tky_ui_raster_draw_text_box(
     let Some(raw_box) = read_i64_slab(box_slab) else {
         return ERR_INVALID;
     };
-    let Some(spec) = TextBoxSpec::try_from_slab(raw_box) else {
+    let Some(text) = read_c_str(text) else {
         return ERR_INVALID;
     };
-    let Some(text_str) = read_c_str(text) else {
-        return ERR_INVALID;
-    };
-    match RASTER_TABLES.with_mut(id, |canvas| canvas.draw_text_box(spec, text_str)) {
-        Some(()) => STATUS_OK,
-        None => ERR_INVALID,
-    }
+    RASTER_TABLES
+        .with_mut(id, |p| text_box(p, raw_box, text))
+        .flatten()
+        .map_or(ERR_INVALID, |()| STATUS_OK)
 }
-
 /// Overwrite the entire canvas with `width * height` packed RGBA integers from `rgba_slab`.
 ///
 /// # Safety
@@ -672,7 +386,7 @@ pub unsafe extern "C" fn tky_ui_raster_blit_rgba_slab(
     let Some(raw) = read_i64_slab(rgba_slab) else {
         return ERR_INVALID;
     };
-    match RASTER_TABLES.with_mut(id, |canvas| canvas.blit_rgba_slab(raw)) {
+    match RASTER_TABLES.with_mut(id, |canvas| blit(canvas, raw)) {
         Some(Some(())) => STATUS_OK,
         Some(None) | None => ERR_INVALID,
     }
@@ -689,7 +403,12 @@ pub unsafe extern "C" fn tky_ui_raster_get_pixel(handle: i64, x: i64, y: i64) ->
     };
     RASTER_TABLES
         .with(id, |canvas| {
-            canvas.get_pixel(x, y).map(RgbaColor::to_packed)
+            if x >= i64::from(canvas.width()) || y >= i64::from(canvas.height()) {
+                return None;
+            }
+            canvas
+                .pixel(x.try_into().ok()?, y.try_into().ok()?)
+                .map(|p| i64::from(u32::from_be_bytes(straight(p))))
         })
         .flatten()
         .unwrap_or(ERR_INVALID)
@@ -705,29 +424,13 @@ pub unsafe extern "C" fn tky_ui_raster_checksum(handle: i64) -> i64 {
         return ERR_INVALID;
     };
     RASTER_TABLES
-        .with(id, RasterCanvas::checksum_fnv1a_63)
-        .unwrap_or(ERR_INVALID)
-}
-
-/// Encode the canvas as an RGBA8 PNG, cache the bytes on the handle, and return byte length.
-///
-/// # Safety
-/// Safe to call with any integer handle value; no pointers are dereferenced.
-#[no_mangle]
-pub unsafe extern "C" fn tky_ui_raster_encode_png(handle: i64) -> i64 {
-    let Some(id) = HandleId::try_from_raw(handle) else {
-        return ERR_INVALID;
-    };
-    RASTER_TABLES
-        .with_mut(id, |canvas| {
-            canvas
-                .encode_png()
-                .and_then(|bytes| i64::try_from(bytes.len()).ok())
+        .with(id, |p| {
+            (p.data().iter().fold(FNV_OFFSET_BASIS, |hash, &b| {
+                (hash ^ u64::from(b)).wrapping_mul(FNV_PRIME)
+            }) & i64::MAX as u64) as i64
         })
-        .flatten()
         .unwrap_or(ERR_INVALID)
 }
-
 thread_local! {
     static LAST_PNG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -750,12 +453,7 @@ pub unsafe extern "C" fn tky_ui_raster_png_bin(
         out.write(std::ptr::null());
         len.write(0);
     }
-    let png = HandleId::try_from_raw(handle).and_then(|id| {
-        RASTER_TABLES.with(id, |canvas| {
-            let frame = RgbaFrame::try_new(canvas.dims.width, canvas.dims.height, &canvas.pixels)?;
-            encode_rgba8(&frame)
-        })?
-    });
+    let png = HandleId::try_from_raw(handle).and_then(|id| RASTER_TABLES.with(id, png)?);
     let Some(bytes) = png else { return -1 };
     LAST_PNG.with_borrow_mut(|slot| {
         *slot = bytes;
@@ -766,32 +464,7 @@ pub unsafe extern "C" fn tky_ui_raster_png_bin(
     });
     0
 }
-
-/// Return byte `index` (`0..=255`) from the cached PNG buffer, or `-1` if absent or out of bounds.
-///
-/// # Safety
-/// Safe to call with any integer values; no pointers are dereferenced.
-#[no_mangle]
-pub unsafe extern "C" fn tky_ui_raster_png_byte_at(handle: i64, index: i64) -> i64 {
-    let Some(id) = HandleId::try_from_raw(handle) else {
-        return ERR_INVALID;
-    };
-    let Ok(idx) = usize::try_from(index) else {
-        return ERR_INVALID;
-    };
-    RASTER_TABLES
-        .with(id, |canvas| {
-            canvas
-                .cached_png
-                .as_deref()
-                .and_then(|bytes| bytes.get(idx).copied())
-                .map(i64::from)
-        })
-        .flatten()
-        .unwrap_or(ERR_INVALID)
-}
-
-/// Encode the canvas to PNG if uncached and write it atomically to `path`, returning byte length.
+/// Encode the canvas to PNG and write it atomically to `path`, returning byte length.
 ///
 /// # Safety
 /// If `path` is non-null, it must point to a valid NUL-terminated C string for the duration of
@@ -809,9 +482,9 @@ pub unsafe extern "C" fn tky_ui_raster_write_png(handle: i64, path: *const c_cha
     }
     let target = Path::new(path_str);
     RASTER_TABLES
-        .with_mut(id, |canvas| {
-            let bytes = canvas.ensure_png()?;
-            write_atomic(target, bytes)?;
+        .with(id, |canvas| {
+            let bytes = png(canvas)?;
+            write_atomic(target, &bytes)?;
             i64::try_from(bytes.len()).ok()
         })
         .flatten()
@@ -845,37 +518,11 @@ mod tests {
             let mut ptr = std::ptr::null();
             let mut len = 0;
             assert_eq!(tky_ui_raster_png_bin(h, &mut ptr, &mut len), 0);
-            assert_eq!(tky_ui_raster_encode_png(h), len as i64);
-            let expected: Vec<_> = (0..len)
-                .map(|i| tky_ui_raster_png_byte_at(h, i as i64) as u8)
-                .collect();
             assert_eq!(tky_ui_raster_destroy(h), STATUS_OK);
-            assert_eq!(std::slice::from_raw_parts(ptr, len), expected);
+            assert!(image::load_from_memory(std::slice::from_raw_parts(ptr, len)).is_ok());
             assert_eq!(tky_ui_raster_png_bin(h, &mut ptr, &mut len), -1);
             assert!(ptr.is_null());
             assert_eq!(len, 0);
-        }
-    }
-
-    #[test]
-    fn mutation_invalidates_png_and_destroy_rejects_stale_handles() {
-        let _guard = handle_test_guard();
-        unsafe {
-            let baseline = tky_ui_raster_active_handles();
-            let handle = tky_ui_raster_create(1, 1);
-            assert!(handle > 0);
-            assert_eq!(tky_ui_raster_active_handles(), baseline + 1);
-            let size = tky_ui_raster_encode_png(handle);
-            assert!(size > 0);
-            assert_eq!(tky_ui_raster_png_byte_at(handle, 0), 0x89);
-            assert_eq!(tky_ui_raster_png_byte_at(handle, size), ERR_INVALID);
-            assert_eq!(tky_ui_raster_clear(handle, pack(1, 2, 3, 255)), STATUS_OK);
-            assert_eq!(tky_ui_raster_png_byte_at(handle, 0), ERR_INVALID);
-            assert!(tky_ui_raster_encode_png(handle) > 0);
-            assert_eq!(tky_ui_raster_destroy(handle), STATUS_OK);
-            assert_eq!(tky_ui_raster_destroy(handle), ERR_INVALID);
-            assert_eq!(tky_ui_raster_encode_png(handle), ERR_INVALID);
-            assert_eq!(tky_ui_raster_active_handles(), baseline);
         }
     }
 
@@ -898,13 +545,7 @@ mod tests {
 
             assert_eq!(tky_ui_raster_fill_rect(h, rects.as_ptr()), 0);
             let blended = tky_ui_raster_get_pixel(h, 3, 3);
-            let Some(c) = RgbaColor::try_from_packed(blended) else {
-                panic!("blended pixel should decode");
-            };
-            assert_eq!(c.r, 128);
-            assert_eq!(c.g, 0);
-            assert_eq!(c.b, 127);
-            assert_eq!(c.a, 255);
+            assert_eq!(blended, pack(128, 0, 127, 255));
             assert_eq!(tky_ui_raster_get_pixel(h, 1, 1), bg);
             assert_ne!(tky_ui_raster_checksum(h), sum_before);
 
@@ -971,26 +612,17 @@ mod tests {
         };
 
         unsafe {
-            assert_eq!(tky_ui_raster_png_byte_at(h, 0), -1); // not yet encoded
             assert_eq!(tky_ui_raster_blit_rgba_slab(h, slab.as_ptr()), 0);
             assert_eq!(tky_ui_raster_get_pixel(h, 1, 0), pixels[1]);
             assert_eq!(tky_ui_raster_get_pixel(h, 1, 1), pixels[3]);
 
-            let encoded_len = tky_ui_raster_encode_png(h);
-            assert!(encoded_len > 33);
-            assert_eq!(tky_ui_raster_png_byte_at(h, 0), 0x89);
-            assert_eq!(tky_ui_raster_png_byte_at(h, 1), i64::from(b'P'));
-            assert_eq!(tky_ui_raster_png_byte_at(h, 2), i64::from(b'N'));
-            assert_eq!(tky_ui_raster_png_byte_at(h, 3), i64::from(b'G'));
-            assert_eq!(tky_ui_raster_png_byte_at(h, encoded_len), -1);
-
             let written_len = tky_ui_raster_write_png(h, c_path.as_ptr());
-            assert_eq!(written_len, encoded_len);
+            assert!(written_len > 33);
 
             let Ok(disk_bytes) = fs::read(&tmp_file) else {
                 panic!("failed reading written PNG");
             };
-            assert_eq!(disk_bytes.len() as i64, encoded_len);
+            assert_eq!(disk_bytes.len() as i64, written_len);
             assert_eq!(&disk_bytes[..8], b"\x89PNG\r\n\x1a\n");
             let _ = fs::remove_file(&tmp_file);
 
@@ -1056,9 +688,6 @@ mod tests {
                 tky_ui_raster_blit_rgba_slab(handle, null),
                 tky_ui_raster_get_pixel(0, 0, 0),
                 tky_ui_raster_checksum(0),
-                tky_ui_raster_encode_png(0),
-                tky_ui_raster_png_byte_at(0, 0),
-                tky_ui_raster_png_byte_at(handle, -1),
                 tky_ui_raster_write_png(0, c"".as_ptr()),
                 tky_ui_raster_write_png(handle, c"".as_ptr()),
             ] {
